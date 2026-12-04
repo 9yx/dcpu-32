@@ -883,6 +883,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn working_directory(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials,
     ) -> Result<WorkingDirectory, u32> {
+        let mount = match &found {
+            ResolvedEntry::Path(path) => path.mount,
+            ResolvedEntry::Anchored { mount, .. } | ResolvedEntry::Walked { mount, .. } => *mount,
+            ResolvedEntry::Child { .. } => 0,
+        };
         let node = found.existing()?;
         if !node.is_directory() {
             return Err(ENOTDIR);
@@ -891,12 +896,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             let OpenTarget::File(directory) = self.open(found, credentials, O_SEARCH, 0, || 0, || Err(ENXIO))? else {
                 return Err(ENOTDIR);
             };
-            return Ok(WorkingDirectory::Remote(directory));
+            return Ok(WorkingDirectory::held(directory).in_mount(mount));
         }
         self.require_access(credentials.effective(), node, EXECUTE)?;
         match (node, found) {
-            (Node::Tmp(node), _) => Ok(WorkingDirectory::Temporary(node)),
-            (_, ResolvedEntry::Path(found)) => Ok(WorkingDirectory::at(node, found.path)),
+            (Node::Tmp(node), _) => Ok(WorkingDirectory::held(Node::Tmp(node)).in_mount(mount)),
+            (_, ResolvedEntry::Path(found)) => Ok(WorkingDirectory::at(node, found.path).in_mount(mount)),
             _ => Err(EBADF),
         }
     }

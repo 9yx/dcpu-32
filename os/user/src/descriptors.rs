@@ -127,6 +127,7 @@ impl LocalSocket {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FileDescription {
+    pub(crate) mount: usize,
     pub(crate) node: Node,
     pub(crate) linux: Option<usize>,
     pub(crate) memfd: bool,
@@ -844,6 +845,7 @@ impl Descriptors {
             }
         };
         files.file[index] = Some(FileDescription {
+            mount: 0,
             linux: None, memfd: false,
             node,
             fifo,

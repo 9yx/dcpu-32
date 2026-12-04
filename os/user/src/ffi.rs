@@ -2104,6 +2104,27 @@ pub unsafe extern "C" fn readlinkat(
     result.map_or_else(|errno| failure(errno as c_int), |count| count as isize)
 }
 
+/// # Safety
+/// Both path arguments must be readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pivot_root(new_root: *const c_char, put_old: *const c_char) -> c_int {
+    unsafe { with_path_pair(new_root, put_old, crate::pivot_root) }
+}
+
+/// # Safety
+/// For a directory bind mount the source and target must be readable C strings.
+#[no_mangle]
+pub unsafe extern "C" fn mount(
+    source: *const c_char, target: *const c_char, _filesystem: *const c_char,
+    flags: core::ffi::c_ulong, _data: *const core::ffi::c_void,
+) -> c_int {
+    const MS_BIND: core::ffi::c_ulong = 4096;
+    if flags != MS_BIND {
+        return failure(crate::EOPNOTSUPP as c_int) as c_int;
+    }
+    unsafe { with_path_pair(source, target, crate::bind_mount) }
+}
+
 unsafe fn with_path_pair(
     old: *const c_char, new: *const c_char, operation: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
 ) -> c_int {

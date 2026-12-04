@@ -352,6 +352,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         credentials: &Credentials,
         directory: bool,
     ) -> Result<(), u32> {
+        if self.mounts.is_mountpoint(&found) { return Err(crate::EBUSY); }
         let old = self.notice_target(&found);
         let result = self.remove_inner(&found, credentials, directory)?;
         if self.notices.active() {
@@ -367,6 +368,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         target: ResolvedEntry<'_>,
         credentials: &Credentials,
     ) -> Result<(), u32> {
+        if self.mounts.is_mountpoint(&source) || self.mounts.is_mountpoint(&target) { return Err(crate::EBUSY); }
         let old = self.notice_target(&source);
         let replaced = self.notice_target(&target);
         let result = self.rename_inner(&source, &target, credentials)?;

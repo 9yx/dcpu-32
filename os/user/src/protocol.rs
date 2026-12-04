@@ -391,3 +391,6 @@ pub(crate) const CLONE_THREAD_START:u32=231;
 
 pub(crate) const URING_BIND:u32=238;
 pub(crate) const URING_OP:u32=239;
+
+pub(crate) const BIND_MOUNT: u32 = 240;
+pub(crate) const PIVOT_ROOT: u32 = 241;

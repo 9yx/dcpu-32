@@ -16,28 +16,48 @@ mod anchored;
 pub(crate) mod mounts;
 
 #[derive(Clone, Copy)]
-pub(crate) enum WorkingDirectory {
+pub(crate) struct WorkingDirectory {
+    pub(crate) mount: usize,
+    backing: DirectoryBase,
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryBase {
     Archive(Node, AbsolutePath),
     Remote(Node),
     Temporary(TmpNode),
 }
 
 impl WorkingDirectory {
-    pub(crate) const ROOT: Self = Self::Archive(Node::Archive(File::ROOT), AbsolutePath::ROOT);
+    pub(crate) const ROOT: Self = Self { mount: 0, backing: DirectoryBase::Archive(Node::Archive(File::ROOT), AbsolutePath::ROOT) };
 
     pub(crate) fn at(node: Node, path: AbsolutePath) -> Self {
-        match node {
-            Node::Archive(_) => Self::Archive(node, path),
-            Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => Self::Archive(Node::Remote(stat, None), path),
-            Node::Tmp(node) | Node::TmpDevice(node, _) => Self::Temporary(node),
-        }
+        let backing = match node {
+            Node::Archive(_) => DirectoryBase::Archive(node, path),
+            Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => DirectoryBase::Archive(Node::Remote(stat, None), path),
+            Node::Tmp(node) | Node::TmpDevice(node, _) => DirectoryBase::Temporary(node),
+        };
+        Self { mount: 0, backing }
+    }
+
+    pub(crate) fn in_mount(mut self, mount: usize) -> Self {
+        self.mount = mount;
+        self
+    }
+
+    pub(crate) fn held(node: Node) -> Self {
+        let backing = match node {
+            Node::Tmp(n) => DirectoryBase::Temporary(n),
+            _ => DirectoryBase::Remote(node),
+        };
+        Self { mount: 0, backing }
     }
 
     pub(crate) fn node(&self) -> Node {
-        match *self {
-            Self::Archive(node, _) => node,
-            Self::Remote(node) => node,
-            Self::Temporary(node) => Node::Tmp(node),
+        match self.backing {
+            DirectoryBase::Archive(node, _) => node,
+            DirectoryBase::Remote(node) => node,
+            DirectoryBase::Temporary(node) => Node::Tmp(node),
         }
     }
 
@@ -46,9 +66,9 @@ impl WorkingDirectory {
     }
 
     pub(crate) fn absolute<D: BlockDevice>(&self, fs: &mut FileSystem<'_, D>) -> Result<AbsolutePath, u32> {
-        match *self {
-            Self::Archive(_, path) => Ok(path),
-            Self::Remote(_) | Self::Temporary(_) => {
+        match self.backing {
+            DirectoryBase::Archive(_, path) => Ok(path),
+            DirectoryBase::Remote(_) | DirectoryBase::Temporary(_) => {
                 let mut output = [0; ABSOLUTE_MEMBER_MAX];
                 fs.directory_path(self.node(), &mut output).map(AbsolutePath::from_member)
             }
@@ -56,15 +76,15 @@ impl WorkingDirectory {
     }
 
     pub(crate) fn tmp_pin(self) -> u32 {
-        match self {
-            Self::Archive(..) | Self::Remote(_) => 0,
-            Self::Temporary(node) => node.pin(),
+        match self.backing {
+            DirectoryBase::Archive(..) | DirectoryBase::Remote(_) => 0,
+            DirectoryBase::Temporary(node) => node.pin(),
         }
     }
 
     pub(crate) fn remote(self) -> Option<crate::filesystem::RemoteHandle> {
-        match self {
-            Self::Remote(node) => node.remote_handle(),
+        match self.backing {
+            DirectoryBase::Remote(node) => node.remote_handle(),
             _ => None,
         }
     }
@@ -104,6 +124,38 @@ impl AbsolutePath {
         path.len += member.len();
         path.bytes[1..path.len].copy_from_slice(member);
         path
+    }
+
+    /// Reconstruct the name in this namespace from the backing directory
+    /// and each covered mountpoint, including the old root after a pivot.
+    pub(crate) fn visible<D: BlockDevice>(mut self, fs: &mut FileSystem<'_, D>, mut mount: usize) -> Result<Self, u32> {
+        if !fs.mounts.translated() { return Ok(self); }
+        let mut bytes = [0; ABSOLUTE_MEMBER_MAX];
+        let mut start = bytes.len();
+        loop {
+            let (root, covered) = fs.mounts.tree().origin(mount)?;
+            let prefix = fs.mounts.anchor(root)?.absolute(fs)?;
+            let path = self.member();
+            let suffix = if prefix.member().is_empty() {
+                path
+            } else if path == prefix.member() {
+                &[]
+            } else {
+                path.strip_prefix(prefix.member()).and_then(|tail| tail.strip_prefix(b"/")).ok_or(ENOENT)?
+            };
+            if !suffix.is_empty() {
+                if start < bytes.len() {
+                    start = start.checked_sub(1).ok_or(ENAMETOOLONG)?;
+                    bytes[start] = b'/';
+                }
+                let end = start;
+                start = end.checked_sub(suffix.len()).ok_or(ENAMETOOLONG)?;
+                bytes[start..end].copy_from_slice(suffix);
+            }
+            let Some(parent) = covered else { return Ok(Self::from_member(&bytes[start..])); };
+            self = fs.mounts.anchor(parent.directory)?.absolute(fs)?;
+            mount = parent.mount;
+        }
     }
 
     pub(crate) fn c_string(&self) -> &[u8] {
@@ -211,7 +263,7 @@ impl Pathname {
         let path = self.consume()?;
         let subject = credentials.effective();
         if metadata == LookupMetadata::Full
-            && matches!(base.directory, WorkingDirectory::Temporary(_) | WorkingDirectory::Remote(_))
+            && !fs.mounts.translated() && matches!(base.directory.backing, DirectoryBase::Temporary(_) | DirectoryBase::Remote(_))
             && single_name(path)
         {
             let parent = base.directory.node();
@@ -297,6 +349,7 @@ impl FinalLink {
 }
 
 pub(crate) struct Resolved {
+    pub(crate) mount: usize,
     pub(crate) magic: Option<crate::filesystem::proc_links::Target>,
     pub(crate) path: AbsolutePath,
     pub(crate) node: Option<Node>,
@@ -317,8 +370,9 @@ impl Resolved {
 pub(crate) enum ResolvedEntry<'a> {
     Path(Resolved),
     Child { parent: Node, name: &'a [u8], node: Option<Node> },
-    Walked { node: Node, handle: Option<LookupHandle> },
+    Walked { mount: usize, node: Node, handle: Option<LookupHandle> },
     Anchored {
+        mount: usize,
         parent: Node,
         parent_handle: Option<LookupHandle>,
         name: &'a [u8],
@@ -349,6 +403,14 @@ pub(crate) fn named_object_name(name: &[u8]) -> Result<&[u8], u32> {
 }
 
 impl ResolvedEntry<'_> {
+    pub fn mount(&self, base: &SearchBase) -> usize {
+        match self {
+            Self::Path(found) => found.mount,
+            Self::Anchored { mount, .. } | Self::Walked { mount, .. } => *mount,
+            Self::Child { .. } => base.directory.mount,
+        }
+    }
+
     pub(crate) fn existing(&self) -> Result<Node, u32> {
         let (node, _, directory, _) = self.parts();
         let node = node.ok_or(ENOENT)?;
@@ -372,8 +434,8 @@ impl ResolvedEntry<'_> {
         match self {
             Self::Path(found) => (found.node, found.parent, found.directory, EntryName::Member(found.path.member())),
             Self::Child { parent, name, node } => (*node, *parent, false, EntryName::Child(name)),
-            Self::Walked { node, handle } => (Some(*node), *node, false, EntryName::Walked(*handle)),
-            Self::Anchored { parent, parent_handle, name, node, node_handle, directory } => {
+            Self::Walked { node, handle, .. } => (Some(*node), *node, false, EntryName::Walked(*handle)),
+            Self::Anchored { parent, parent_handle, name, node, node_handle, directory, .. } => {
                 let name = parent_handle.map_or(EntryName::Child(name), |parent| EntryName::AnchoredChild {
                     parent, name, node: *node_handle,
                 });
@@ -424,8 +486,8 @@ fn lookup_entry<'a, D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>,
     path: &'a [u8], final_link: FinalLink,
 ) -> Result<ResolvedEntry<'a>, u32> {
-    if let WorkingDirectory::Temporary(parent) = base.directory {
-        if single_name(path) {
+    if let DirectoryBase::Temporary(parent) = base.directory.backing {
+        if !fs.mounts.translated() && single_name(path) {
             base.require_search(fs, subject)?;
             let node = match fs.tmp_child(parent, path) {
                 Ok(node) => Some(node),
@@ -444,8 +506,8 @@ fn lookup_open<'a, D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &'a [u8], flags: u32,
 ) -> Result<ResolvedEntry<'a>, u32> {
     let final_link = FinalLink::for_open(flags);
-    if let WorkingDirectory::Remote(parent) = base.directory {
-        if flags & O_CREAT == 0 && single_name(path) {
+    if let DirectoryBase::Remote(parent) = base.directory.backing {
+        if !fs.mounts.translated() && flags & O_CREAT == 0 && single_name(path) {
             base.require_search(fs, subject)?;
             if let Some(stat) = fs.stat_child(parent, path)? {
                 if !matches!(final_link, FinalLink::Follow) || stat.st_mode & S_IFMT != S_IFLNK {
@@ -566,8 +628,11 @@ fn lookup_with_limit<D: BlockDevice>(
         return Err(ENOENT);
     }
     let absolute = path.starts_with(b"/");
-    let mut normalized = if absolute { AbsolutePath::ROOT } else { base.directory.absolute(fs)? };
-    let mut enclosing = Some(if absolute { Node::Archive(File::ROOT) } else { base.directory.node() });
+    let root = fs.mounts.tree().root();
+    let mut mount = if absolute { root.mount } else { base.directory.mount };
+    let initial = if absolute { fs.mounts.anchor(root.directory)? } else { base.directory };
+    let mut normalized = initial.absolute(fs)?;
+    let mut enclosing = Some(initial.node());
     let mut search_authorized = !absolute && base.search_authorized;
     let mut input = LinkPath::new(path);
     let mut start = 0;
@@ -578,7 +643,7 @@ fn lookup_with_limit<D: BlockDevice>(
         };
         let Some(part) = component(input.bytes(), start) else {
             return Ok(Resolved {
-                magic: None, node: Some(parent), path: normalized, directory: true, parent,
+                mount, magic: None, node: Some(parent), path: normalized, directory: true, parent,
             });
         };
         if !search_authorized && !subject.privileged() {
@@ -589,6 +654,14 @@ fn lookup_with_limit<D: BlockDevice>(
         match name {
             b"." => continue,
             b".." => {
+                if fs.mounts.translated() {
+                    let location = mounts::Location { mount, directory: mounts::DirectoryId::of(parent) };
+                    let Some(origin) = fs.mounts.tree().parent_origin(location) else { continue };
+                    if origin != location {
+                        normalized = fs.mounts.anchor(origin.directory)?.absolute(fs)?;
+                        mount = origin.mount;
+                    }
+                }
                 normalized.parent();
                 enclosing = None;
                 search_authorized = false;
@@ -597,20 +670,30 @@ fn lookup_with_limit<D: BlockDevice>(
             _ => (),
         }
         normalized.push(name)?;
-        let node = match fs.lookup_entry(normalized.member(), metadata) {
+        let mut node = match fs.lookup_entry(normalized.member(), metadata) {
             Ok(node) => node,
             Err(ENOENT) if part.last => {
-                return Ok(Resolved { magic: None, node: None, path: normalized, directory: part.trailing, parent });
+                return Ok(Resolved { mount, magic: None, node: None, path: normalized, directory: part.trailing, parent });
             }
             Err(errno) => return Err(errno),
         };
+        if fs.mounts.translated() && node.is_directory() {
+            let location = mounts::Location { mount, directory: mounts::DirectoryId::of(node) };
+            let visible = fs.mounts.tree().enter(location);
+            if visible != location {
+                let anchor = fs.mounts.anchor(visible.directory)?;
+                normalized = anchor.absolute(fs)?;
+                node = anchor.node();
+                mount = visible.mount;
+            }
+        }
         if final_link.follows(part) && fs.is_symlink(node) {
             if input.followed == link_limit {
                 return Err(ELOOP);
             }
             if let Some(target)=fs.proc_target(node)? {
                 let held=fs.proc_node(target)?;
-                if part.last {return Ok(Resolved {magic:Some(target),node:Some(held),path:normalized,directory:part.trailing,parent});}
+                if part.last {return Ok(Resolved {mount, magic:Some(target),node:Some(held),path:normalized,directory:part.trailing,parent});}
                 if !held.is_directory(){return Err(ENOTDIR)}
                 let mut member=[0;crate::protocol::ABSOLUTE_MEMBER_MAX];
                 normalized=AbsolutePath::from_member(fs.directory_path(held,&mut member)?);
@@ -624,15 +707,17 @@ fn lookup_with_limit<D: BlockDevice>(
             input.replace_link(part, target)?;
             start = 0;
             if target.starts_with(b"/") {
-                normalized = AbsolutePath::ROOT;
-                enclosing = Some(Node::Archive(File::ROOT));
+                let directory = fs.mounts.anchor(root.directory)?;
+                normalized = directory.absolute(fs)?;
+                enclosing = Some(directory.node());
+                mount = root.mount;
                 search_authorized = false;
             } else {
                 normalized.parent();
                 enclosing = Some(parent);
             }
         } else if part.last {
-            return Ok(Resolved { magic:None, node: Some(node), path: normalized, directory: part.trailing, parent });
+            return Ok(Resolved { mount, magic:None, node: Some(node), path: normalized, directory: part.trailing, parent });
         } else if !node.is_directory() {
             return Err(ENOTDIR);
         } else {

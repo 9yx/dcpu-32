@@ -542,6 +542,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.activate_fds(caller, process);
         self.activate_fs(caller,process);
         self.fs.mounts.current = self.fs.mounts.group(caller);
+        let old_root = (request[0] == PIVOT_ROOT).then(|| self.fs.mounts.tree().root());
         let reply=match self.prepare_sysname(caller,process,request) {
             Ok(group)=>{
                 let result=self.dispatch_request(caller,process,request,&mut put,get);
@@ -552,6 +553,24 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         self.restore_fds();
         self.restore_fs();
+        if self.fs.mounts.anchor_count != 0 && matches!(request[0], BIND_MOUNT | PIVOT_ROOT | UTS_SETNS | UTS_UNSHARE | CLOSE) {
+            for handle in self.fs.mounts.release_unused(&self.files).into_iter().flatten() {
+                self.fs.release_remote(handle);
+            }
+        }
+        if let Some(old) = old_root.filter(|_| reply.is_some_and(|r| r[0] == 0)) {
+            let new = self.fs.mounts.tree().root();
+            let directory = self.fs.mounts.anchor(new.directory).expect("committed mount anchor").in_mount(new.mount);
+            for member in self.fs_groups.members {
+                if member.tid == 0 || self.fs.mounts.group(member.tid) != self.fs.mounts.current { continue; }
+                let cwd = &mut self.processes[member.table].cwd;
+                if cwd.mount == old.mount && pathname::mounts::DirectoryId::of(cwd.node()) == old.directory {
+                    if let Some(handle) = directory.remote() { self.fs.retain_cwd(handle); }
+                    if let Some(handle) = cwd.remote() { self.fs.release_remote(handle); }
+                    *cwd = directory;
+                }
+            }
+        }
         self.terminal.service_output(&mut put);
         self.finish_file_releases();
         self.refresh_linux(&mut put);
@@ -619,7 +638,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 && self.transfers[endpoint_slot].process == process_id
                 && self.transfers[endpoint_slot].pathname.flags & O_CREAT != 0)
         {
-            self.processes.iter().zip(&self.transfers).fold(0, |pins, (process, transfer)| {
+            self.processes.iter().zip(&self.transfers).fold(self.fs.mounts.tmp_pins(), |pins, (process, transfer)| {
                 pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin() | process.image.map_or(0,Node::tmp_pin)
             })
         } else {
@@ -635,7 +654,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             OPENAT | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINKAT | REMOVE | CHMODAT
             | FACCESSAT | FCHOWNAT | TRUNCATE | UTIMENSAT | TMPFILE | SHM_OPEN | SHM_UNLINK
-            | SEM_OPEN | SEM_UNLINK | MQ_OPEN | MQ_UNLINK | RENAME | LINK | RENAMEAT | LINKAT
+            | SEM_OPEN | SEM_UNLINK | MQ_OPEN | MQ_UNLINK | BIND_MOUNT | PIVOT_ROOT | RENAME | LINK | RENAMEAT | LINKAT
             | SYMLINKAT | READLINKAT_FETCH | STAT_FETCH | FSTATAT_FETCH | STATVFS_FETCH
             | PATHCONF_FETCH | REALPATH | GETDENTS | GETDENTS_WIDE | EXEC_ARGS | FEXECVE
             | INOTIFY_ADD | FILE_USAGE | SOCKET_BIND | SOCKET_CONNECT => true,
@@ -755,7 +774,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | MEMFD_CREATE | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
-            | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
+            | RMDIR_BEGIN | RMDIR_PATH | REMOVE | BIND_MOUNT | PIVOT_ROOT | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | TCDRAIN
@@ -2143,7 +2162,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 self.operate_at(caller, header, fd as i32, hi as usize)
             }
             FUTIMENS | UTIMENSAT => self.file_times(caller, header, fd, hi as usize).map(|()| 0),
-            op @ (RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
+            op @ (BIND_MOUNT | PIVOT_ROOT | RENAME | LINK | RENAMEAT | LINKAT | SYMLINKAT) if header == op => {
                 self.mutate_paths(caller, op, fd as usize, hi as usize).map(|()| 0)
             }
             op @ (GETDENTS | GETDENTS_WIDE) => self.getdents(caller, fd, hi as usize, count as u32, op == GETDENTS),
@@ -2458,13 +2477,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if op == OPEN_CHUNK {
             let flags = self.pathname.flags;
             let mode = self.pathname.mode;
+            let base = self.cwd.relative();
+            let mut mount = base.directory.mount;
             let opened = self.descriptors.open(flags, self.files, |files| {
-                self.pathname.take_open(&self.cwd.relative(), self.fs, self.credentials, flags, |fs, found| {
+                self.pathname.take_open(&base, self.fs, self.credentials, flags, |fs, found| {
+                    mount = found.mount(&base);
                     fs.open(found, self.credentials, flags, mode, || files.tmp_pins() | self.process_pins,
                             || open_terminal(self.terminal_control, self.terminal_session, caller))
                 })
             })?;
             *self.fifo_wait = opened.waiting;
+            if let Ok(OpenFile::Filesystem(index)) = self.descriptors.get(opened.fd) {
+                self.files.file(index).mount = mount;
+            }
             self.attach_uts(opened.fd);
             self.attach_pty(caller, opened.fd, flags);
             return Ok(opened.fd);
@@ -2700,14 +2725,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             OPENAT => {
                 pathname::validate_open_flags(first)?;
+                let mut mount = base.directory.mount;
                 let opened = self.descriptors.open(first, self.files, |files| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
+                        mount = found.mount(&base);
                         fs.open(found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
                                 || open_terminal(self.terminal_control, self.terminal_session, caller))
                     })
                 })?;
                 *self.fifo_wait = opened.waiting;
-                self.attach_uts(opened.fd);
+                if let Ok(OpenFile::Filesystem(index)) = self.descriptors.get(opened.fd) {
+                self.files.file(index).mount = mount;
+            }
+            self.attach_uts(opened.fd);
                 self.attach_pty(caller, opened.fd, first);
                 Ok(opened.fd)
             }
@@ -2862,6 +2892,28 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let (old, new) = paths.split_at(first);
+        if matches!(op, BIND_MOUNT | PIVOT_ROOT) {
+            if !(self.capability_check)(caller, dcpu32_os_abi::capability::SYS_ADMIN, self.credentials.user.effective) {
+                return Err(EPERM);
+            }
+            let mut retained = [None; 2];
+            let result = (|| {
+                let mut dirs = [WorkingDirectory::ROOT; 2];
+                for (i, path) in [old, new].into_iter().enumerate() {
+                    let base = self.path_base(AT_FDCWD, path.starts_with(b"/"))?;
+                    let resolved = pathname::lookup(self.fs, &base, self.credentials.effective(), path, FinalLink::Follow)?;
+                    dirs[i] = self.fs.working_directory(pathname::ResolvedEntry::Path(resolved), self.credentials)?;
+                    retained[i] = dirs[i].remote();
+                }
+                let take = self.fs.mounts.attach(op == BIND_MOUNT, &dirs)?;
+                for i in 0..2 {
+                    if take[i] { retained[i] = None; }
+                }
+                Ok(())
+            })();
+            for handle in retained.into_iter().flatten() { self.fs.release_remote(handle); }
+            return result;
+        }
         if op == SYMLINKAT {
             let base = self.path_base(newfd, new.starts_with(b"/"))?;
             return pathname::with_entry(self.fs, &base, self.credentials.effective(), new, FinalLink::Entry, |fs, target| {
@@ -3006,15 +3058,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let directory = match file {
             Node::TmpDevice(..) | Node::RemoteDevice(..) => return Err(ENOTDIR),
-            Node::Tmp(node) => WorkingDirectory::Temporary(node),
-            Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::Remote(file),
+            Node::Tmp(node) => WorkingDirectory::held(Node::Tmp(node)),
+            Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::held(file),
             Node::Archive(_) | Node::Remote(..) => {
                 let mut member = [0; ABSOLUTE_MEMBER_MAX];
                 let path = fs.directory_path(file, &mut member)?;
                 WorkingDirectory::at(file, AbsolutePath::from_member(path))
             }
         };
-        Ok(SearchBase { directory, search_authorized })
+        Ok(SearchBase { directory: directory.in_mount(description.mount), search_authorized })
     }
 
     fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {
@@ -3109,7 +3161,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !allow_missing || found.node.is_some() {
             found.existing()?;
         }
-        let canonical = found.path.c_string();
+        let visible = found.path.visible(self.fs, found.mount)?;
+        let canonical = visible.c_string();
         if canonical.len() > capacity {
             return Err(ERANGE);
         }
@@ -3154,7 +3207,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if !(1..=dcpu32_os_abi::IO_BUFFER_MAX).contains(&size) {
             return Err(EINVAL);
         }
-        let path = self.cwd.absolute(self.fs)?;
+        let path = self.cwd.absolute(self.fs)?.visible(self.fs, self.cwd.mount)?;
         let bytes = path.c_string();
         if size < bytes.len() {
             return Err(ERANGE);
@@ -4035,6 +4088,43 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn bind_aliases_and_old_root_resolve_in_the_selected_namespace() {
+        let mut ram = [0; 64 * 1024];
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut []).with_tmpfs(&mut ram);
+        let fs = &mut server.fs;
+        let credentials = Credentials::BOOT;
+        let root = WorkingDirectory::ROOT.relative();
+        for path in [b"/tmp/jail".as_slice(), b"/tmp/jail/old", b"/tmp/alias"] {
+            pathname::with_entry(fs, &root, credentials.effective(), path, FinalLink::Entry, |fs, entry| {
+                fs.mkdir(entry, &credentials, 0o755, || 0).map(|_| ())
+            }).unwrap();
+        }
+        let lookup = |fs: &mut FileSystem<'_, NoDisk>, path: &[u8]| {
+            pathname::lookup(fs, &root, credentials.effective(), path, FinalLink::Follow)
+        };
+        let dir = |fs: &mut FileSystem<'_, NoDisk>, path: &[u8]| {
+            let result = lookup(fs, path).unwrap();
+            fs.working_directory(pathname::ResolvedEntry::Path(result), &credentials).unwrap()
+        };
+        let jail = dir(fs, b"/tmp/jail");
+        let alias = dir(fs, b"/tmp/alias");
+        fs.mounts.attach(true, &[jail, alias]).unwrap();
+        let private = fs.mounts.copy_group(1, &server.files).unwrap();
+        fs.mounts.assign(1, 1, private);
+        fs.mounts.current = private;
+        let new = dir(fs, b"/tmp/alias");
+        let old = dir(fs, b"/tmp/alias/old");
+        fs.mounts.attach(false, &[new, old]).unwrap();
+        for (path, expected) in [(b"/../..".as_slice(), b"".as_slice()), (b"/old/tmp/jail", b"old/tmp/jail"), (b"/old/..", b"")] {
+            let found = lookup(fs, path).unwrap();
+            found.existing().unwrap();
+            assert_eq!(found.path.visible(fs, found.mount).unwrap().member(), expected);
+        }
+        fs.mounts.current = 0;
+        assert!(lookup(fs, b"/tmp/alias/old").unwrap().existing().is_ok());
+    }
 
     #[test]
     fn capped_buffer_write_accepts_a_short_write_to_a_file() {

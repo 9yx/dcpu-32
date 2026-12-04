@@ -1133,6 +1133,16 @@ fn check_path(path: &[u8]) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn bind_mount(source: &[u8], target: &[u8]) -> Result<(), u32> {
+    path_pair(BIND_MOUNT, source, target, None)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn pivot_root(new_root: &[u8], put_old: &[u8]) -> Result<(), u32> {
+    path_pair(PIVOT_ROOT, new_root, put_old, None)
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn path_pair(op: u32, old: &[u8], new: &[u8], anchors: Option<[u32; 3]>) -> Result<(), u32> {
     if (op != SYMLINKAT && old.is_empty()) || new.is_empty() {
         return Err(crate::ENOENT);

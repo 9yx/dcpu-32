@@ -161,7 +161,35 @@ fn mount_namespace_handles() {
     close(parent).unwrap();
 }
 
+fn pivot_mount_tree() {
+    use dcpu32_user::{bind_mount, mkdir, pivot_root, stat, symlink};
+    use dcpu32_user::linux_process::CLONE_NEWNS;
+    let original = stat(b"/etc/passwd").unwrap();
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        unshare(CLONE_NEWNS).unwrap();
+        mkdir(b"/tmp/newroot", 0o755).unwrap();
+        mkdir(b"/tmp/newroot/old", 0o755).unwrap();
+        bind_mount(b"/tmp/newroot", b"/tmp/newroot").unwrap();
+        symlink(b"/old/etc/passwd", b"/tmp/newroot/passwd").unwrap();
+        pivot_root(b"/tmp/newroot", b"/tmp/newroot/old").unwrap();
+        let mut cwd = [0; 64];
+        assert_eq!(dcpu32_user::getcwd(&mut cwd).unwrap(), b"/");
+        assert_eq!(stat(b"old/etc/passwd").unwrap().st_ino, original.st_ino);
+        assert_eq!(stat(b"/etc/passwd").err(), Some(dcpu32_user::ENOENT));
+        for path in [b"/old/etc/passwd".as_slice(), b"/../../passwd", b"/old/../passwd"] {
+            assert_eq!(stat(path).unwrap().st_ino, original.st_ino);
+        }
+        dcpu32_user::exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    assert_eq!(stat(b"/etc/passwd").unwrap().st_ino, original.st_ino);
+    assert_eq!(stat(b"/old/etc/passwd").err(), Some(dcpu32_user::ENOENT));
+}
+
 fn run() -> i32 {
+    pivot_mount_tree();
+    write(1, b"Linux mount pivot ok\n").unwrap();
     mount_namespace_handles();
     shared_futex_across_fork();
     use dcpu32_user::ffi::{syscall, __dcpu_errno_location};

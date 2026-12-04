@@ -3,6 +3,7 @@ use super::{
     component, lookup_with_limit, AccessSubject, BlockDevice, FileSystem, FinalLink,
     LinkPath, LookupMetadata, ResolvedEntry, SearchBase, WorkingDirectory, EXECUTE, PATH_MAX, SYMLOOP_MAX,
 };
+use super::mounts::{DirectoryId, Location};
 use crate::{ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
 
 pub(super) fn resolve<D: BlockDevice, T>(
@@ -18,13 +19,13 @@ pub(super) fn resolve<D: BlockDevice, T>(
         let remaining = &input.bytes()[start..];
         if directory.is_root() || remaining.starts_with(b"/") {
             // Re-enter the normal namespace at its root to honor /tmp and /dev overlays.
-            let root = WorkingDirectory::ROOT.relative();
-            let remaining = if remaining.is_empty() { b"/" } else { remaining };
+            let root = WorkingDirectory::ROOT.in_mount(base.directory.mount).relative();
+            let remaining = if remaining.is_empty() { b"." } else { remaining };
             let found = lookup_with_limit(fs, &root, subject, remaining, final_link, SYMLOOP_MAX - input.followed, metadata)?;
             return use_entry(fs, ResolvedEntry::Path(found));
         }
         let Some(part) = component(input.bytes(), start) else {
-            return use_entry(fs, ResolvedEntry::Walked { node: directory.node(), handle: directory.handle() });
+            return use_entry(fs, ResolvedEntry::Walked { mount: base.directory.mount, node: directory.node(), handle: directory.handle() });
         };
         if !search_authorized && !subject.privileged() {
             fs.require_access(subject, directory.node(), EXECUTE)?;
@@ -34,9 +35,20 @@ pub(super) fn resolve<D: BlockDevice, T>(
         if name == b"." {
             continue;
         }
+        if name == b".." && fs.mounts.translated() {
+            let at = Location { mount: base.directory.mount, directory: DirectoryId::of(directory.node()) };
+            let Some(origin) = fs.mounts.tree().parent_origin(at) else { continue };
+            if origin != at {
+                let base = fs.mounts.anchor(origin.directory)?.in_mount(origin.mount).relative();
+                let found = lookup_with_limit(fs, &base, subject, &input.bytes()[part.start..], final_link,
+                    SYMLOOP_MAX - input.followed, metadata)?;
+                return use_entry(fs, ResolvedEntry::Path(found));
+            }
+        }
         let child = match fs.walk_lookup(&directory, name, metadata) {
             Err(ENOENT) if part.last => {
                 return use_entry(fs, ResolvedEntry::Anchored {
+                mount: base.directory.mount,
                     parent: directory.node(), parent_handle: directory.handle(), name,
                     node: None, node_handle: None, directory: part.trailing,
                 });
@@ -44,6 +56,19 @@ pub(super) fn resolve<D: BlockDevice, T>(
             result => result?,
         };
         let node = child.node();
+        if node.is_directory() && fs.mounts.translated() {
+            let at = Location { mount: base.directory.mount, directory: DirectoryId::of(node) };
+            let visible = fs.mounts.tree().enter(at);
+            if at != visible {
+                fs.close_lookup(child);
+                let base = fs.mounts.anchor(visible.directory)?.in_mount(visible.mount).relative();
+                let remaining = &input.bytes()[part.next..];
+                let remaining = if remaining.is_empty() { b"." } else { remaining };
+                let found = lookup_with_limit(fs, &base, subject, remaining, final_link,
+                    SYMLOOP_MAX - input.followed, metadata)?;
+                return use_entry(fs, ResolvedEntry::Path(found));
+            }
+        }
         if final_link.follows(part) && fs.is_symlink(node) {
             let mut target = [0; PATH_MAX - 1];
             let expanded = if input.followed == SYMLOOP_MAX {
@@ -71,6 +96,7 @@ pub(super) fn resolve<D: BlockDevice, T>(
                 Some(child)
             };
             let result = use_entry(fs, ResolvedEntry::Anchored {
+                mount: base.directory.mount,
                 parent: directory.node(), parent_handle: directory.handle(), name,
                 node: Some(node), node_handle: child.as_ref().and_then(|node| node.handle()),
                 directory: part.trailing,

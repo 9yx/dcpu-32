@@ -19,6 +19,8 @@ pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
             26 => linux_events::inotify_init1(arg!()),
             27 => linux_events::inotify_add_watch(arg!(), arg!(), arg!()),
             28 => linux_events::inotify_rm_watch(arg!(), arg!()),
+            40 => super::mount(arg!(), arg!(), arg!(), arg!(), arg!()),
+            41 => super::pivot_root(arg!(), arg!()),
             57 => super::close(arg!()),
             90 => super::capget(arg!(), arg!()),
             91 => super::capset(arg!(), arg!()),

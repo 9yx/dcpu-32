@@ -126,7 +126,7 @@ pub mod walk;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod temporary;
 #[cfg(target_arch = "dcpu32")]
-pub use client::{fstatvfs, mount_points, statvfs};
+pub use client::{bind_mount, fstatvfs, mount_points, pivot_root, statvfs};
 #[cfg(any(test, target_arch = "dcpu32"))]
 mod dns;
 pub mod server;

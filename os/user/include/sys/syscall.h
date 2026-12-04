@@ -7,6 +7,8 @@
 #define SYS_inotify_init1 26
 #define SYS_inotify_add_watch 27
 #define SYS_inotify_rm_watch 28
+#define SYS_mount 40
+#define SYS_pivot_root 41
 #define SYS_close 57
 #define SYS_capget 90
 #define SYS_capset 91
