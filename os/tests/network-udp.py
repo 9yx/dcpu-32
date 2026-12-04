@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             receive_udp6(peer, guest, b"C IPv6 sendmsg")
             exchange_udp6(peer, guest, b"")
             receive_udp6(peer, guest, b"")
+            wait_for_output(process, b"POSIX UDP6 scope ready\n")
+            exchange_udp6(peer, guest, b"zone", source_ip=socket.inet_pton(socket.AF_INET6, "fe80::1"))
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:

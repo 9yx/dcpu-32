@@ -1,6 +1,11 @@
 //! Socket ABI and address encoding.
 use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
+mod interface;
+pub use interface::{InterfaceInfo, IF_NAMESIZE, INTERFACE_BYTES};
+#[cfg(target_arch = "dcpu32")]
+pub use interface::network_interface;
+
 use crate::{
     EAFNOSUPPORT, EINVAL, EPROTONOSUPPORT, EPROTOTYPE, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
 };

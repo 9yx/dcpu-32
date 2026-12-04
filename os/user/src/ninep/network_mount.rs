@@ -6,7 +6,7 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{poll::{POLLERR, READ_EVENTS}, socket::{IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX},
+use crate::{poll::{POLLERR, READ_EVENTS}, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX},
     server::{InternetSocket, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
 const IPV4_HEADER: usize = 6;
@@ -63,9 +63,6 @@ impl Connection {
             if address.ip().to_ipv4_mapped().is_some() {
                 return Err(EAFNOSUPPORT);
             }
-            if address.scope_id() != 0 {
-                return Err(ENODEV);
-            }
         }
         Ok(())
     }
@@ -83,6 +80,7 @@ fn transport(socket: InternetSocket) -> &'static [u8] {
 pub struct NetworkMount<'a> {
     client: Client<'a, Exchange>,
     root: Option<Fid>,
+    identity: Option<InterfaceInfo>,
     connections: [Option<Connection>; 4],
     pending: [Option<(Connection, SocketAddr)>; 4],
     received: [[u8; UDP_RECORD_BYTES]; 4],
@@ -90,7 +88,21 @@ pub struct NetworkMount<'a> {
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4], received: [[0; UDP_RECORD_BYTES]; 4] }
+        Self { client: Client::new(frame, exchange), root: None, identity: None, connections: [None; 4], pending: [None; 4], received: [[0; UDP_RECORD_BYTES]; 4] }
+    }
+
+    fn scoped_address(&self, handle: u8, address: SocketAddr) -> Result<SocketAddr, u32> {
+        self.connection(handle)?.validate_address(address)?;
+        let SocketAddr::V6(address) = address else { return Ok(address); };
+        let index = self.interface_index();
+        if address.scope_id() != 0 && address.scope_id() != index {
+            return Err(ENODEV);
+        }
+        Ok(scoped_ipv6(*address.ip(), address.port(), index))
+    }
+
+    fn interface_index(&self) -> u32 {
+        self.identity.as_ref().map_or(0, InterfaceInfo::index)
     }
 
     fn open_file(&mut self, path: &[&[u8]], flags: u32) -> Result<Opened, u32> {
@@ -158,8 +170,26 @@ impl<'a> NetworkMount<'a> {
 }
 
 impl NetworkPort for NetworkMount<'_> {
+    fn interface(&mut self) -> Result<Option<InterfaceInfo>, u32> {
+        if self.identity.is_none() {
+            let file = match self.open_file(&[b"interfaces"], O_RDONLY) {
+                Ok(file) => file,
+                Err(ENOENT | EAFNOSUPPORT) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let mut bytes = [0; INTERFACE_BYTES];
+            let result = self.client.read(file, 0, &mut bytes);
+            let release = self.client.clunk(file.fid);
+            if result? != bytes.len() { return Err(EIO); }
+            release?;
+            self.identity = Some(InterfaceInfo::from_wire(&bytes).ok_or(EIO)?);
+        }
+        Ok(self.identity)
+    }
+
     fn open(&mut self, kind: InternetSocket) -> Result<u8, u32> {
         let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
+        if kind.ipv6() { self.interface()?; }
         let connection = self.claim(&[transport(kind), b"clone"], kind)
             .map_err(|error| if kind.ipv6() && error == ENOENT { EAFNOSUPPORT } else { error })?;
         self.connections[slot] = Some(connection);
@@ -244,7 +274,7 @@ impl NetworkPort for NetworkMount<'_> {
 
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32> {
         let connection = self.connection(handle)?;
-        connection.validate_address(peer)?;
+        let peer = self.scoped_address(handle, peer)?;
         if bytes.len() > connection.payload_max() {
             return Err(crate::EMSGSIZE);
         }
@@ -266,6 +296,7 @@ impl NetworkPort for NetworkMount<'_> {
     ) -> Result<(), u32> {
         let data = self.data(handle)?;
         let slot = handle as usize;
+        let scope = self.interface_index();
         let connection = self.connections[slot].as_mut().expect("active socket");
         let record = &mut self.received[slot];
         let header = connection.header();
@@ -276,7 +307,7 @@ impl NetworkPort for NetworkMount<'_> {
             }
             connection.read_end = length;
         }
-        let peer = decode_endpoint(&record[..header]);
+        let peer = decode_endpoint(&record[..header], scope);
         deliver(peer, &record[header..connection.read_end])?;
         if !peek {
             connection.read_end = 0;
@@ -285,13 +316,14 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn connect(&mut self, handle: u8, address: SocketAddr) -> Result<(), u32> {
-        self.connection(handle)?.validate_address(address)?;
+        let address = self.scoped_address(handle, address)?;
         self.control(handle, format_args!("connect {}!{}", address.ip(), address.port()))?;
         let slot = handle as usize;
+        let scope = self.interface_index();
         let connection = self.connections[slot].as_mut().expect("active socket");
         if connection.datagram() {
             connection.peer = Some(address);
-            if connection.read_end != 0 && decode_endpoint(&self.received[slot][..connection.header()]) != address {
+            if connection.read_end != 0 && decode_endpoint(&self.received[slot][..connection.header()], scope) != address {
                 connection.read_end = 0;
             }
         }
@@ -391,7 +423,7 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn bind(&mut self, handle: u8, address: SocketAddr) -> Result<(), u32> {
-        self.connection(handle)?.validate_address(address)?;
+        let address = self.scoped_address(handle, address)?;
         self.control(handle, format_args!("bind {}!{}", address.ip(), address.port()))
     }
 
@@ -424,18 +456,23 @@ impl NetworkMount<'_> {
             return Err(EIO);
         }
         release?;
-        Ok(decode_endpoint(bytes))
+        Ok(decode_endpoint(bytes, self.interface_index()))
     }
 }
 
-fn decode_endpoint(bytes: &[u8]) -> SocketAddr {
+fn decode_endpoint(bytes: &[u8], scope: u32) -> SocketAddr {
     let port = u16::from_be_bytes(bytes[bytes.len() - 2..].try_into().unwrap());
     if bytes.len() == IPV6_HEADER {
         let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..16]).unwrap());
-        SocketAddrV6::new(ip, port, 0, 0).into()
+        scoped_ipv6(ip, port, scope)
     } else {
         SocketAddrV4::new(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]), port).into()
     }
+}
+
+fn scoped_ipv6(ip: Ipv6Addr, port: u16, index: u32) -> SocketAddr {
+    let scope = if ip.is_unicast_link_local() { index } else { 0 };
+    SocketAddrV6::new(ip, port, 0, scope).into()
 }
 
 struct Command {

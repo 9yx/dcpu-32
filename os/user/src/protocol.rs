@@ -299,6 +299,7 @@ pub(crate) const IO_DESCRIPTION: u32 = 181;
 pub(crate) const PTY_CONTROL: u32 = 182;
 pub(crate) const SYSV_IPC_SNAPSHOT: u32 = 183;
 pub(crate) const SOCKET_SETOPT: u32 = 184;
+pub(crate) const NETWORK_INTERFACE: u32 = 185;
 pub(crate) const PTY_NAME: u32 = 0;
 pub(crate) const PTY_GRANT: u32 = 1;
 pub(crate) const PTY_UNLOCK: u32 = 2;

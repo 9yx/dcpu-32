@@ -581,7 +581,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP
-            | SOCKET | SOCKET_BIND | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE)
+            | SOCKET | SOCKET_BIND | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
+            | NETWORK_INTERFACE)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -1714,6 +1715,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             GETRLIMIT | SETRLIMIT => Err(EINVAL),
             SOCKET if header == SOCKET => self.create_socket(fd as i32, lo as i32, hi as i32),
+            NETWORK_INTERFACE if header == NETWORK_INTERFACE && fd == 0 => {
+                self.network_interface(caller, hi as usize)
+            }
             SOCKET_DISCONNECT if header == SOCKET_DISCONNECT && lo == 0 && hi == 0 => {
                 self.descriptors.socket_index(fd).and_then(|index| self.files.connect_datagram(index, None)).map(|()| 0)
             }
@@ -2678,6 +2682,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         (self.copy_caller)(caller, &output[..count])?;
         Ok(count as u32)
+    }
+
+    fn network_interface(&mut self, caller: u32, size: usize) -> Result<u32, u32> {
+        let Some(network) = self.network.as_mut() else { return Ok(0); };
+        let Some(interface) = network.interface()? else { return Ok(0); };
+        let bytes = interface.to_wire();
+        if size < bytes.len() { return Err(ERANGE); }
+        (self.copy_caller)(caller, &bytes)?;
+        Ok(bytes.len() as u32)
     }
 
     fn create_socket(&mut self, domain: i32, kind: i32, protocol: i32) -> Result<u32, u32> {

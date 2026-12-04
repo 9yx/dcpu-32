@@ -54,8 +54,19 @@ fn node_name(ip: IpAddr, scope: u32, flags: i32, out: &Output) -> Result<(), i32
         }
         if flags & NAMEREQD != 0 { return Err(EAI_NONAME); }
     }
-    let text = if scope != 0 { AddressText::format(format_args!("{ip}%{scope}")) }
-        else { AddressText::format(format_args!("{ip}")) };
+    let text = if scope == 0 {
+        AddressText::format(format_args!("{ip}"))
+    } else {
+        let interface = (flags & NUMERICSCOPE == 0 && matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local()))
+            .then(|| crate::socket::network_interface().ok().flatten()).flatten();
+        match interface.filter(|info| info.index() == scope) {
+            Some(info) => {
+                let name = core::str::from_utf8(info.name()).unwrap();
+                AddressText::format(format_args!("{ip}%{name}"))
+            }
+            None => AddressText::format(format_args!("{ip}%{scope}")),
+        }
+    };
     out.put(text.bytes()).map_err(resolve_error)
 }
 

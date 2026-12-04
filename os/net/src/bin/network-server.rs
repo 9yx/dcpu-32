@@ -10,6 +10,7 @@ mod guest {
     use dcpu32_user::{
         copy_from_caller, copy_to_caller,
         ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
+        socket::InterfaceInfo,
         time::monotonic_micros, ServerEvent, EINVAL, EIO,
     };
     use smoltcp::{
@@ -63,7 +64,8 @@ mod guest {
         let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
         let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP) };
         let mut storage = [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS];
-        let export = TcpExport::new(interface, device, &mut storage, rx, tx).with_udp(udp);
+        let identity = InterfaceInfo::new(1, b"eth0").unwrap();
+        let export = TcpExport::new(interface, device, &mut storage, rx, tx).with_udp(udp).with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];

@@ -23,11 +23,21 @@ mod guest {
         next: *mut AddrInfo,
     }
 
+    #[repr(C)]
+    struct InterfaceEntry {
+        index: u32,
+        name: *mut c_char,
+    }
+
     unsafe extern "C" {
         fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const AddrInfo, out: *mut *mut AddrInfo) -> i32;
         fn freeaddrinfo(list: *mut AddrInfo);
         fn getnameinfo(address: *const u8, len: u32, node: *mut c_char, nlen: u32,
             service: *mut c_char, slen: u32, flags: i32) -> i32;
+        fn if_nameindex() -> *mut InterfaceEntry;
+        fn if_freenameindex(list: *mut InterfaceEntry);
+        fn if_nametoindex(name: *const c_char) -> u32;
+        fn if_indextoname(index: u32, name: *mut c_char) -> *mut c_char;
     }
 
     fn hints(family: i32, flags: i32) -> AddrInfo {
@@ -85,11 +95,44 @@ mod guest {
         socket
     }
 
+    fn interface_names() {
+        let interface = dcpu32_user::socket::network_interface().unwrap().unwrap();
+        assert_eq!(interface.name(), b"eth0");
+        let index = interface.index();
+        let list = unsafe { if_nameindex() };
+        assert!(!list.is_null());
+        unsafe {
+            assert_eq!((*list).index, index);
+            assert_eq!(CStr::from_ptr((*list).name), c"eth0");
+            assert_eq!((*list.add(1)).index, 0);
+            assert!((*list.add(1)).name.is_null());
+            if_freenameindex(list);
+            assert_eq!(if_nametoindex(c"eth0".as_ptr()), index);
+            assert_eq!(if_nametoindex(c"unknown".as_ptr()), 0);
+            let mut output = [0; 16];
+            assert_eq!(if_indextoname(index, output.as_mut_ptr()), output.as_mut_ptr());
+            assert_eq!(CStr::from_ptr(output.as_ptr()), c"eth0");
+            assert!(if_indextoname(index + 1, output.as_mut_ptr()).is_null());
+        }
+
+        let hints = hints(10, 4);
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { getaddrinfo(c"fe80::1%eth0".as_ptr(), ptr::null(), &hints, &mut list) }, 0);
+        let address = unsafe { slice::from_raw_parts((*list).address, (*list).length as usize) };
+        assert_eq!(address.len(), 28);
+        assert_eq!(&address[24..28], &index.to_le_bytes());
+        reverse(address, 1, Ok(c"fe80::1%eth0"));
+        reverse(address, 1 | 32, Ok(c"fe80::1%1"));
+        unsafe { freeaddrinfo(list) };
+        assert_eq!(unsafe { getaddrinfo(c"fe80::1%unknown".as_ptr(), ptr::null(), &hints, &mut list) }, -2);
+    }
+
     fn run() -> i32 {
         const CANONNAME: i32 = 2;
         const ADDRCONFIG: i32 = 32;
         check(c"files.test", 2, CANONNAME | ADDRCONFIG, &[10, 77, 0, 77], c"files.test");
         let mut missing = ptr::null_mut();
+        interface_names();
         check(c"fd77::2", 10, CANONNAME | ADDRCONFIG, &[0xfd, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], c"fd77::2");
         dcpu32_user::write(1, b"POSIX DNS ready
 ").unwrap();

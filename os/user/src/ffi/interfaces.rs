@@ -1,8 +1,8 @@
-//! POSIX interface enumeration for the guest's current socket families.
+//! POSIX interface enumeration through the guest network service.
 
-use core::{ffi::{c_char, c_uint}, mem::size_of, ptr};
+use core::{ffi::{c_char, c_uint, CStr}, mem::size_of, ptr};
 
-use crate::{ENOBUFS, ENXIO};
+use crate::{socket::network_interface, ENOBUFS, ENXIO};
 
 #[repr(C)]
 pub struct InterfaceNameIndex {
@@ -12,12 +12,27 @@ pub struct InterfaceNameIndex {
 
 #[no_mangle]
 pub extern "C" fn if_nameindex() -> *mut InterfaceNameIndex {
-    let list = super::malloc(size_of::<InterfaceNameIndex>()).cast::<InterfaceNameIndex>();
+    let interface = match network_interface() {
+        Ok(interface) => interface,
+        Err(error) => {
+            super::failure(error as i32);
+            return ptr::null_mut();
+        }
+    };
+    let entries = if interface.is_some() { 2 } else { 1 };
+    let name = interface.as_ref().map_or(&b""[..], |info| info.name());
+    let list = super::malloc(entries * size_of::<InterfaceNameIndex>() + name.len() + 1).cast::<InterfaceNameIndex>();
     if list.is_null() {
         super::failure(ENOBUFS as i32);
-    } else {
-        // AF_UNIX sockets do not create an interface, including loopback.
-        unsafe { list.write(InterfaceNameIndex { index: 0, name: ptr::null_mut() }) };
+        return list;
+    }
+    unsafe {
+        if let Some(interface) = interface {
+            let storage = list.add(entries).cast::<c_char>();
+            write_name(name, storage);
+            list.write(InterfaceNameIndex { index: interface.index(), name: storage });
+        }
+        list.add(entries - 1).write(InterfaceNameIndex { index: 0, name: ptr::null_mut() });
     }
     list
 }
@@ -29,14 +44,47 @@ pub unsafe extern "C" fn if_freenameindex(list: *mut InterfaceNameIndex) {
     unsafe { super::free(list.cast()) };
 }
 
+/// # Safety
+/// name must point to a writable IF_NAMESIZE-byte array.
 #[no_mangle]
-pub extern "C" fn if_indextoname(_index: c_uint, _name: *mut c_char) -> *mut c_char {
-    super::failure(ENXIO as i32);
-    ptr::null_mut()
+pub unsafe extern "C" fn if_indextoname(index: c_uint, name: *mut c_char) -> *mut c_char {
+    if name.is_null() {
+        super::failure(super::EFAULT);
+        return ptr::null_mut();
+    }
+    match network_interface() {
+        Ok(Some(info)) if info.index() == index => {
+            unsafe { write_name(info.name(), name) };
+            name
+        }
+        result => {
+            super::failure(result.err().unwrap_or(ENXIO) as i32);
+            ptr::null_mut()
+        }
+    }
 }
 
+/// # Safety
+/// name must be readable through the trailing NUL.
 #[no_mangle]
-pub extern "C" fn if_nametoindex(_name: *const c_char) -> c_uint {
-    super::failure(ENXIO as i32);
-    0
+pub unsafe extern "C" fn if_nametoindex(name: *const c_char) -> c_uint {
+    if name.is_null() {
+        super::failure(super::EFAULT);
+        return 0;
+    }
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    match network_interface() {
+        Ok(Some(info)) if info.name() == name => info.index(),
+        result => {
+            super::failure(result.err().unwrap_or(ENXIO) as i32);
+            0
+        }
+    }
+}
+
+unsafe fn write_name(name: &[u8], output: *mut c_char) {
+    unsafe {
+        ptr::copy_nonoverlapping(name.as_ptr(), output.cast(), name.len());
+        output.add(name.len()).write(0);
+    }
 }

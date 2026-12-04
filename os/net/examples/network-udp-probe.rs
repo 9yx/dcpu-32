@@ -9,7 +9,7 @@ fn main() {}
 mod guest {
     use core::{ffi::c_void, net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, dup, write, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EMSGSIZE, ENOTCONN, EOPNOTSUPP,
+        close, dup, write, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
         ffi::{bind as c_bind, connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, setsockopt, MsgHdr},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         select::Timeval,
@@ -96,7 +96,10 @@ mod guest {
         let local = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8081, 0, 0);
         let peer = SocketAddrV6::new("fd77::1".parse().unwrap(), 32000, 0, 0);
         let mapped = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 32000, 0, 0);
+        let index = dcpu32_user::socket::network_interface().unwrap().unwrap().index();
         assert_eq!(connect_ipv6(fd, mapped), Err(EAFNOSUPPORT));
+        assert_eq!(connect_ipv6(fd, SocketAddrV6::new(*peer.ip(), peer.port(), 0, index + 1)), Err(ENODEV));
+        assert_eq!(connect_ipv6(fd, SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, peer.port(), 0, 0)), Err(EINVAL));
         assert_eq!(bind_ipv4(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081)), Err(EAFNOSUPPORT));
         let raw_local = sockaddr6(local);
         assert_eq!(unsafe { c_bind(fd, raw_local.as_ptr().cast(), 28) }, 0);
@@ -147,6 +150,13 @@ mod guest {
         assert_eq!(unsafe { c_connect(fd, ptr::from_ref(&unspecified).cast(), 2) }, 0);
         assert_eq!(getpeername_ipv6(fd), Err(ENOTCONN));
         assert_eq!(getsockname_ipv6(fd), Ok(local));
+        connect_ipv6(fd, SocketAddrV6::new(*peer.ip(), peer.port(), 0, index)).unwrap();
+        assert_eq!(getpeername_ipv6(fd), Ok(peer));
+        disconnect_datagram(fd).unwrap();
+        let link_local = SocketAddrV6::new("fe80::1".parse().unwrap(), 32000, 0, index);
+        write(1, b"POSIX UDP6 scope ready\n").unwrap();
+        assert_eq!(recvfrom_ipv6(fd, &mut data, 0), Ok((4, link_local)));
+        assert_eq!(&data[..4], b"zone");
         close(fd).unwrap();
     }
 

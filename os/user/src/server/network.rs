@@ -140,6 +140,7 @@ impl InternetSocket {
 }
 
 pub trait NetworkPort {
+    fn interface(&mut self) -> Result<Option<crate::socket::InterfaceInfo>, u32>;
     /// Returns a handle in the range 0..32 until the last descriptor releases it.
     fn open(&mut self, kind: InternetSocket) -> Result<u8, u32>;
     fn kind(&self, handle: u8) -> Result<InternetSocket, u32>;

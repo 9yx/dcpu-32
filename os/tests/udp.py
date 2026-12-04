@@ -62,9 +62,9 @@ HOST_IPV6 = socket.inet_pton(socket.AF_INET6, "fd77::1")
 GUEST_IPV6 = socket.inet_pton(socket.AF_INET6, "fd77::2")
 
 
-def ipv6_frame(target_mac, destination, protocol, hops, payload):
+def ipv6_frame(target_mac, destination, protocol, hops, payload, *, source_ip=HOST_IPV6):
     header = struct.pack("!IHBB", 6 << 28, len(payload), protocol, hops)
-    return target_mac + HOST_MAC + b"\x86\xdd" + header + HOST_IPV6 + destination + payload
+    return target_mac + HOST_MAC + b"\x86\xdd" + header + source_ip + destination + payload
 
 
 def ipv6_checksum(source, target, protocol, payload):
@@ -99,11 +99,11 @@ def prime_ipv6(peer, guest):
     wait_for(peer, guest, request, advertisement)
 
 
-def exchange_udp6(peer, guest, payload, source_port=32000):
+def exchange_udp6(peer, guest, payload, source_port=32000, *, source_ip=HOST_IPV6):
     udp = struct.pack("!HHHH", source_port, 8081, len(payload) + 8, 0) + payload
-    check = ipv6_checksum(HOST_IPV6, GUEST_IPV6, 17, udp) or 0xffff
+    check = ipv6_checksum(source_ip, GUEST_IPV6, 17, udp) or 0xffff
     udp = udp[:6] + struct.pack("!H", check) + payload
-    peer.sendto(ipv6_frame(GUEST_MAC, GUEST_IPV6, 17, 64, udp), guest)
+    peer.sendto(ipv6_frame(GUEST_MAC, GUEST_IPV6, 17, 64, udp, source_ip=source_ip), guest)
 
 
 def receive_udp6(peer, guest, payload):
