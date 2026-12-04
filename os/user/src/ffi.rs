@@ -1042,14 +1042,12 @@ pub unsafe extern "C" fn getsockopt(
 pub unsafe extern "C" fn setsockopt(
     fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint,
 ) -> c_int {
-    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_V6ONLY, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
-    if (level, option) == (IPPROTO_IPV6, IPV6_V6ONLY) {
+    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)) {
         if value.is_null() { return failure(EFAULT) as c_int; }
         if (length as usize) < core::mem::size_of::<c_int>() { return failure(crate::EINVAL as c_int) as c_int; }
-        let enabled = unsafe { value.cast::<c_int>().read_unaligned() } != 0;
-        return status_result(crate::socket::getsockopt(fd, level, option).and_then(|_| {
-            if enabled { Ok(()) } else { Err(crate::EOPNOTSUPP) }
-        }));
+        let value = unsafe { value.cast::<c_int>().read_unaligned() };
+        return status_result(crate::socket::setsockopt(fd, level, option, value));
     }
     if level != SOL_SOCKET || !matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
         return failure(crate::ENOPROTOOPT as c_int) as c_int;

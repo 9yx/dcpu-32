@@ -298,6 +298,7 @@ pub(crate) const IO_PIN_SYNC: u32 = 180;
 pub(crate) const IO_DESCRIPTION: u32 = 181;
 pub(crate) const PTY_CONTROL: u32 = 182;
 pub(crate) const SYSV_IPC_SNAPSHOT: u32 = 183;
+pub(crate) const SOCKET_SETOPT: u32 = 184;
 pub(crate) const PTY_NAME: u32 = 0;
 pub(crate) const PTY_GRANT: u32 = 1;
 pub(crate) const PTY_UNLOCK: u32 = 2;

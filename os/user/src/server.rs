@@ -581,7 +581,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP
-            | SOCKET | SOCKET_BIND | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE)
+            | SOCKET | SOCKET_BIND | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -1720,6 +1720,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             SOCKET_BIND if header == SOCKET_BIND => self.bind_socket(caller, fd, hi as usize).map(|()| 0),
             SOCKET_LISTEN if header == SOCKET_LISTEN => self.listen_socket(fd, lo as i32),
             SOCKET_GETOPT if header == SOCKET_GETOPT => return socket_value_reply(self.socket_option(fd, lo as i32, hi as i32)),
+            SOCKET_SETOPT => self.descriptors.socket_index(fd).and_then(|index| {
+                self.internet_option(index, (header >> 16) as i32, lo as i32, Some(hi as i32)).map(|_| 0)
+            }),
             SOCKET_SET_TIMEOUT => self.descriptors.socket_index(fd).and_then(|index| {
                 let duration = u64::from(lo) | (u64::from(hi) << 32);
                 self.files.socket(index).set_timeout((header >> 16) as i32, duration).map(|()| 0)
@@ -2759,11 +2762,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
+        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY};
         let index = self.descriptors.socket_index(fd)?;
-        if (level, option) == (crate::socket::IPPROTO_IPV6, crate::socket::IPV6_V6ONLY) {
-            let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
-            let network = self.network.as_ref().ok_or(crate::ENODEV)?;
-            return if network.kind(handle)?.ipv6() { Ok(1) } else { Err(crate::ENOPROTOOPT) };
+        if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)) {
+            return self.internet_option(index, level, option, None);
         }
         if (level, option) == (crate::socket::SOL_SOCKET, crate::socket::SO_ERROR) {
             if let Some(handle) = self.files.socket(index).internet {
@@ -2772,6 +2774,21 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
         }
         self.files.socket(index).option(level, option)
+    }
+
+    fn internet_option(&mut self, index: usize, level: i32, option: i32, value: Option<i32>) -> Result<u64, u32> {
+        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY};
+        let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
+        let network = self.network.as_mut().ok_or(crate::ENODEV)?;
+        let kind = network.kind(handle)?;
+        match (level, option) {
+            (IPPROTO_IPV6, IPV6_V6ONLY) if kind.ipv6() => {
+                if value == Some(0) { Err(crate::EOPNOTSUPP) } else { Ok(1) }
+            }
+            (IPPROTO_TCP, TCP_NODELAY) if !kind.datagram() =>
+                network.tcp_nodelay(handle, value.map(|s| s != 0)).map(u64::from),
+            _ => Err(crate::ENOPROTOOPT),
+        }
     }
 
     fn socket_name(&mut self, caller: u32, fd: u32, size: usize, peer: bool) -> Result<u32, u32> {

@@ -32,6 +32,7 @@ struct Entry {
     local: Option<IpListenEndpoint>,
     started: bool,
     receive_closed: bool,
+    nodelay: bool,
     backlog: usize,
     queued_for: u32,
     outbound: Outbound,
@@ -66,7 +67,7 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, nodelay: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
         Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6 }
     }
@@ -113,8 +114,10 @@ impl<'a> Sessions<'a> {
         let index = self.free_entry().ok_or(EMFILE)?;
         let id = self.next_id()?;
         let entry = &mut self.entries[index];
-        self.sockets.get_mut::<Socket>(entry.handle).set_timeout(None);
-        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        let socket = self.sockets.get_mut::<Socket>(entry.handle);
+        socket.set_timeout(None);
+        socket.set_nagle_enabled(true);
+        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, nodelay: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -291,6 +294,7 @@ impl<'a> Sessions<'a> {
             let binding = self.listen_binding(listener.version, listener.local.expect("listener binding"));
             let socket = self.sockets.get_mut::<Socket>(handle);
             socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
+            socket.set_nagle_enabled(!listener.nodelay);
             socket.listen(binding).expect("closed listener socket");
         }
     }
@@ -393,6 +397,16 @@ impl<'a> Sessions<'a> {
     pub fn state(&self, id: u32) -> Result<State, u32> {
         let index = self.entry(id)?;
         Ok(self.sockets.get::<Socket>(self.entries[index].handle).state())
+    }
+
+    pub fn nodelay(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
+        let index = self.entry(id)?;
+        let entry = &mut self.entries[index];
+        if let Some(value) = value {
+            entry.nodelay = value;
+            self.sockets.get_mut::<Socket>(entry.handle).set_nagle_enabled(!value);
+        }
+        Ok(entry.nodelay)
     }
 
     pub fn shutdown(&mut self, id: u32, receive: bool, send: bool) -> Result<(), u32> {

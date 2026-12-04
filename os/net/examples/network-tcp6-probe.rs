@@ -7,14 +7,14 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use core::{net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, fcntl, read, write, EAGAIN, EINPROGRESS, F_SETFL,
-        ffi::accept4,
+        close, fcntl, read, write, EAGAIN, EINPROGRESS, ENOPROTOOPT, F_SETFL,
+        ffi::{accept4, setsockopt as c_setsockopt},
         poll::{poll, PollFd, POLLOUT},
         socket::{accept4_ipv4, bind_ipv4, bind_ipv6, connect_ipv6, getpeername_ipv6, getsockname_ipv6,
-            getsockopt, listen, shutdown, socket, AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP,
-            IPV6_V6ONLY, SHUT_WR, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR},
+            getsockopt, listen, setsockopt, shutdown, socket, AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP,
+            IPV6_V6ONLY, SHUT_WR, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TCP_NODELAY},
     };
 
     dcpu32_user::entry!(run);
@@ -28,10 +28,19 @@ mod guest {
     fn run() -> i32 {
         let host: Ipv6Addr = "fd77::1".parse().unwrap();
         let address: Ipv6Addr = "fd77::2".parse().unwrap();
+        let udp = socket(AF_INET6, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(getsockopt(udp, IPPROTO_TCP, TCP_NODELAY), Err(ENOPROTOOPT));
+        assert_eq!(setsockopt(udp, IPPROTO_TCP, TCP_NODELAY, 1), Err(ENOPROTOOPT));
+        close(udp).unwrap();
         let ipv4 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+        assert_eq!(getsockopt(ipv4, IPPROTO_TCP, TCP_NODELAY), Ok(0));
+        assert_eq!(setsockopt(ipv4, IPPROTO_TCP, TCP_NODELAY, 1), Ok(()));
+        assert_eq!(getsockopt(ipv4, IPPROTO_TCP, TCP_NODELAY), Ok(1));
         bind_ipv4(ipv4, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)).unwrap();
         listen(ipv4, 1).unwrap();
         let listener = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        assert_eq!(getsockopt(listener, IPPROTO_TCP, TCP_NODELAY), Ok(0));
+        assert_eq!(unsafe { c_setsockopt(listener, IPPROTO_TCP, TCP_NODELAY, ptr::from_ref(&1i32).cast(), 4) }, 0);
         let wildcard = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8080, 0, 0);
         bind_ipv6(listener, wildcard).unwrap();
         listen(listener, 1).unwrap();
@@ -52,6 +61,7 @@ mod guest {
         assert_eq!(&source[8..24], &host.octets());
         assert_eq!(&source[24..], &[0xff; 4]);
         assert_eq!(getpeername_ipv6(connection), Ok(SocketAddrV6::new(host, 32000, 0, 0)));
+        assert_eq!(getsockopt(connection, IPPROTO_TCP, TCP_NODELAY), Ok(1));
         assert_eq!(getsockname_ipv6(connection), Ok(SocketAddrV6::new(address, 8080, 0, 0)));
         close(listener).unwrap();
         close(ipv4).unwrap();
@@ -64,6 +74,8 @@ mod guest {
         close(connection).unwrap();
 
         let outbound = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+        assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
+        assert_eq!(setsockopt(outbound, IPPROTO_TCP, TCP_NODELAY, -1), Ok(()));
         bind_ipv6(outbound, SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 49080, 0, 0)).unwrap();
         let peer = SocketAddrV6::new(host, 8081, 0, 0);
         assert_eq!(connect_ipv6(outbound, peer), Err(EINPROGRESS));
@@ -73,10 +85,15 @@ mod guest {
         assert_eq!(getsockname_ipv6(outbound), Ok(SocketAddrV6::new(address, 49080, 0, 0)));
         assert_eq!(getpeername_ipv6(outbound), Ok(peer));
         fcntl(outbound, F_SETFL, 0).unwrap();
-        assert_eq!(write(outbound, b"outbound"), Ok(8));
+        assert_eq!(write(outbound, b"out"), Ok(3));
+        assert_eq!(read(outbound, &mut data), Ok(1));
+        assert_eq!(data[0], b'!');
+        assert_eq!(write(outbound, b"bound"), Ok(5));
         assert_eq!(read(outbound, &mut data), Ok(5));
         assert_eq!(&data[..5], b"reply");
         assert_eq!(read(outbound, &mut data), Ok(0));
+        assert_eq!(setsockopt(outbound, IPPROTO_TCP, TCP_NODELAY, 0), Ok(()));
+        assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
         close(outbound).unwrap();
 
         write(1, b"POSIX TCP6 over 9P complete\n").unwrap();

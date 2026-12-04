@@ -19,7 +19,7 @@ use crate::{
     client::restart_deferred,
     protocol::{
         READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
-        SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME,
+        SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME, SOCKET_SETOPT,
         SOCKET_DISCONNECT, SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE,
         SOCKET_RECV_FULL_LENGTH, SOCKET_SEND, SOCKET_SEND_CAPPED, SOCKET_SEND_EOR, SOCKET_SET_TIMEOUT,
     },
@@ -37,6 +37,7 @@ pub const AF_LOCAL: i32 = AF_UNIX;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 10;
 pub const IPPROTO_TCP: i32 = 6;
+pub const TCP_NODELAY: i32 = 1;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
 pub const IPV6_V6ONLY: i32 = 26;
@@ -420,6 +421,13 @@ pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
         return Err(EINVAL);
     }
     call([SOCKET_GETOPT, fd as u32, level as u32, option as u32]).map(|value| value as i32)
+}
+
+/// Set an integer socket option on the shared socket description.
+#[cfg(target_arch = "dcpu32")]
+pub fn setsockopt(fd: i32, level: i32, option: i32, value: i32) -> Result<(), u32> {
+    let level = u16::try_from(level).map_err(|_| ENOPROTOOPT)?;
+    call([SOCKET_SETOPT | (u32::from(level) << 16), fd as u32, option as u32, value as u32]).map(|_| ())
 }
 
 /// Read a socket I/O timeout. Zero means no timeout.

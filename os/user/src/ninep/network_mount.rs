@@ -7,7 +7,7 @@ use core::{
 
 use super::{Client, Fid, Opened, Walk};
 use crate::{poll::{POLLERR, READ_EVENTS}, socket::{IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX},
-    server::{InternetSocket, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
+    server::{InternetSocket, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
 const IPV4_HEADER: usize = 6;
 const IPV6_HEADER: usize = 18;
@@ -329,6 +329,24 @@ impl NetworkPort for NetworkMount<'_> {
                 Ok(error)
             }
         }
+    }
+
+    fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
+        let connection = self.connection(handle)?;
+        let flags = if value.is_some() { O_WRONLY } else { O_RDONLY };
+        let file = self.open_file(&[connection.transport(), connection.name(), b"nodelay"], flags)?;
+        let mut bytes = [u8::from(value.unwrap_or(false))];
+        let transfer = if value.is_some() {
+            self.client.write(file, 0, &bytes)
+        } else {
+            self.client.read(file, 0, &mut bytes)
+        };
+        let release = self.client.clunk(file.fid);
+        if transfer? != 1 || bytes[0] > 1 {
+            return Err(EIO);
+        }
+        release?;
+        Ok(bytes[0] != 0)
     }
 
     fn events(&mut self, handle: u8) -> Result<i16, u32> {

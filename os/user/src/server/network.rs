@@ -160,6 +160,7 @@ pub trait NetworkPort {
     fn disconnect_datagram(&mut self, handle: u8) -> Result<(), u32>;
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32>;
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32>;
+    fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn events(&mut self, handle: u8) -> Result<i16, u32>;
     fn shutdown(&mut self, handle: u8, receive: bool, send: bool) -> Result<(), u32>;
     fn bind(&mut self, handle: u8, address: SocketAddr) -> Result<(), u32>;

@@ -60,7 +60,17 @@ def outbound(peer, guest):
     seq, _, _, _ = wait_segment(peer, guest, lambda frame: read_segment(frame, 49080, 8081, flags=SYN))
     syn_ack = tcp6_frame(8081, 49080, 2000, (seq + 1) & 0xFFFFFFFF, SYN | ACK)
     seq, ack, _, payload = wait_for(peer, guest, syn_ack, lambda frame: read_segment(frame, 49080, 8081, payload=True))
-    assert ack == 2001 and payload == b"outbound"
+    assert ack == 2001 and payload == b"out"
+    # Let the application issue another write without acknowledging the first payload.
+    trigger = tcp6_frame(8081, 49080, ack, seq, ACK | PSH, b"!")
+    following = (seq + len(payload)) & 0xFFFFFFFF
+
+    def next_write(frame):
+        packet = read_segment(frame, 49080, 8081, payload=True)
+        return packet if packet is not None and packet[0] == following else None
+
+    seq, ack, _, payload = wait_for(peer, guest, trigger, next_write)
+    assert ack == 2002 and payload == b"bound"
     reply = tcp6_frame(8081, 49080, ack, (seq + len(payload)) & 0xFFFFFFFF, ACK | PSH | FIN, b"reply")
     peer.sendto(reply, guest)
 
@@ -97,4 +107,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 process.kill()
         assert process.returncode == 0 and b"POSIX TCP6 over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX IPv6 TCP passed same-port listeners, accept EFAULT recovery, truncated address, connect, stream I/O and EOF")
+print("POSIX IPv6 TCP passed same-port listeners, accept EFAULT recovery, truncated address, connect, stream I/O, TCP_NODELAY and EOF")
