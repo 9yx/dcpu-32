@@ -142,6 +142,15 @@ printf '\n'
 sh -i </read-script >/tmp/read-out 2>/tmp/read-prompts
 cat /tmp/read-out /tmp/read-prompts
 printf '\n'
+ENV='/env files/session rc' sh -i </env-basic 2>/dev/null
+STARTUP_DIR='/env files' ENV='${STARTUP_DIR}/session rc' sh -i -s argument </env-input 2>/dev/null
+ENV='/env files/session rc' sh -ic 'printf "env:command=<%s>\n" "$ENV_MARK"' 2>/dev/null
+ENV='/env files/session rc' sh -c 'printf "env:noninteractive=<%s>\n" "${ENV_MARK-unset}"'
+ENV='/absent-source' sh -ic 'printf "env:missing=<%s>\n" "${ENV_MARK-unset}"' 2>/dev/null
+ENV='${ENV_SIDE_EFFECT:=/env files}/session rc' /bin/sh-euid -ic 'printf "env:uid=<%s>:%s\n" "${ENV_SIDE_EFFECT-unset}" "$(id -u)"' 2>/dev/null
+ENV='${ENV_SIDE_EFFECT:=/env files}/session rc' /bin/sh-egid -ic 'printf "env:gid=<%s>:%s\n" "${ENV_SIDE_EFFECT-unset}" "$(id -g)"' 2>/dev/null
+ENV=/env-exit sh -ic 'printf "env:unreachable\n"' 2>/dev/null
+printf 'env:exit=%s\n' "$?"
 """
 expected = b"""$ sh /checks
 function:direct
@@ -245,6 +254,18 @@ input\\
 tail
 inputtail outer
 $ more-local>\x20
+env:init
+env:input=<ready>
+env:init
+env:body=<ready>:argument:7
+env:function=ready
+env:init
+env:command=<ready>
+env:noninteractive=<unset>
+env:missing=<unset>
+env:uid=<unset>:1001
+env:gid=<unset>:42
+env:exit=23
 $ exit 0
 console: stopped
 """
@@ -254,15 +275,22 @@ with TemporaryDirectory() as temporary:
     volume = directory / "command.ustar"
     events = directory / "uart.events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for name in ("bin", "usr", "usr/bin", "tools"):
+        for name in ("bin", "usr", "usr/bin", "tools", "env files"):
             entry = tarfile.TarInfo(name)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe"):
+        for name in ("sh", "echo", "printf", "cat", "ln", "mkfifo", "chmod", "job-probe", "id"):
             path = bins / name
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
+            with path.open("rb") as program:
+                archive.addfile(entry, program)
+        for name, mode, uid, gid in (("sh-euid", 0o4755, 1001, 0), ("sh-egid", 0o2755, 0, 42)):
+            path = bins / "sh"
+            entry = tarfile.TarInfo(f"bin/{name}")
+            entry.size = path.stat().st_size
+            entry.mode, entry.uid, entry.gid = mode, uid, gid
             with path.open("rb") as program:
                 archive.addfile(entry, program)
         report = br"""/bin/printf 'environment=%s:%s\n' "$PATH" "$MARK"
@@ -294,6 +322,20 @@ printf '%s %s\n' "$LINE" "$LABEL"
 exit
 """, 0o644),
                                      ("input-line", b"payload\n", 0o644),
+                                     ("env files/session rc", br"""printf 'env:init\n'
+ENV_MARK=ready
+env_fn() { printf 'env:function=%s\n' "$ENV_MARK"; }
+return 7
+printf 'env:unreachable\n'
+""", 0o644),
+                                     ("env-input", br"""printf 'env:body=<%s>:%s:%s\n' "$ENV_MARK" "$1" "$?"
+env_fn
+exit
+""", 0o644),
+                                     ("env-basic", br"""printf 'env:input=<%s>\n' "${ENV_MARK-unset}"
+exit
+""", 0o644),
+                                     ("env-exit", b"exit 23\n", 0o644),
                                      ("stdin-script", br"""printf 'stdin=<%s>\n' "$1"
 """, 0o644),
                                      ("blocked", b"exit 0\n", 0o644)):
@@ -303,9 +345,9 @@ exit
             archive.addfile(entry, BytesIO(contents))
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
     for image in images:
-        result = run([emulator, "run", image, "400000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "900000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("command, type, and hash passed across shell and PATH lookups in both guest profiles")
+print("POSIX command lookup, interactive shell startup and prompt tests passed in both guest profiles")

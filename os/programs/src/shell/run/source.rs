@@ -1,10 +1,10 @@
 //! Load shell scripts through the guest's POSIX file interface.
 use dcpu32_user::{
-    close, fcntl, fstat, open, read, EACCES, ENAMETOOLONG, ENOENT, ENOTDIR,
+    close, fcntl, fstat, getegid, geteuid, getgid, getuid, open, read, EACCES, ENAMETOOLONG, ENOENT, ENOTDIR,
     F_DUPFD_CLOEXEC, O_CLOEXEC, O_RDONLY, PATH_MAX,
 };
 use dcpu32_user::stat::{S_IFDIR, S_IFMT};
-use super::{diagnostic, exit_status, CommandInput, Flow, Shell, Terminal, DEFAULT_PATH, REDIRECT_FDS};
+use super::{diagnostic, exit_status, syntax, CommandInput, Flow, Shell, Terminal, DEFAULT_PATH, MAX_LINE, NAME, REDIRECT_FDS};
 use super::MAX_NESTED_EXECUTION_DEPTH;
 
 const MAX_SOURCE_DEPTH: u8 = 4;
@@ -86,6 +86,45 @@ fn find_script(file: &[u8], path: &[u8]) -> Result<FileInput, u32> {
 
 impl Shell<'_> {
     #[inline(never)]
+    pub(super) fn startup_file(&mut self) -> Flow {
+        let Some(value) = self.variables.view().value(b"ENV").filter(|value| !value.is_empty()) else {
+            return Flow::Continue;
+        };
+        // Check before expansion, which can run substitutions or change variables.
+        if !matches!((getuid(), geteuid(), getgid(), getegid()),
+            (Ok(uid), Ok(euid), Ok(gid), Ok(egid)) if uid == euid && gid == egid)
+        {
+            return Flow::Continue;
+        }
+        let mut template = [0; MAX_LINE];
+        let Some(template) = template.get_mut(..value.len()) else {
+            diagnostic(NAME, b"ENV", b"startup pathname exceeds shell limits");
+            return Flow::Continue;
+        };
+        template.copy_from_slice(value);
+        let mut path = [0; PATH_MAX - 1];
+        let len = match syntax::expand_here(template, &mut self.expansion(true, None, None), &mut path) {
+            Ok(len) => len,
+            Err(_) => {
+                diagnostic(NAME, b"ENV", b"cannot expand startup pathname");
+                return Flow::Continue;
+            }
+        };
+        let path = &path[..len];
+        if !path.starts_with(b"/") {
+            return Flow::Continue;
+        }
+        match open_script(path) {
+            Ok(input) => self.run_source(input, self.terminal, true),
+            Err(ENOENT | ENOTDIR) => Flow::Continue,
+            Err(_) => {
+                diagnostic(NAME, path, b"cannot open ENV startup file");
+                Flow::Continue
+            }
+        }
+    }
+
+    #[inline(never)]
     pub(super) fn dot<'a>(
         &mut self, args: impl Iterator<Item = &'a [u8]>, terminal: Option<Terminal>, interactive: bool, fatal: bool,
     ) -> Flow {
@@ -110,6 +149,10 @@ impl Shell<'_> {
                 return if fatal { Flow::Exit } else { Flow::Continue };
             }
         };
+        self.run_source(input, terminal, interactive)
+    }
+
+    fn run_source(&mut self, input: FileInput, terminal: Option<Terminal>, interactive: bool) -> Flow {
         let original_terminal = core::mem::replace(&mut self.terminal, terminal);
         self.source_depth += 1;
         self.execution_depth += 1;

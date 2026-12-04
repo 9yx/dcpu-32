@@ -96,7 +96,7 @@ fn run_child<'a>(context: CaptureContext<'a, '_>, source: &[u8], jobs: &'a mut J
         signal_prompt: false,
         running_trap: false,
     };
-    shell.script(source, false);
+    shell.script(source, false, false);
     shell.run_exit_trap();
     exit(i32::from(shell.status))
 }

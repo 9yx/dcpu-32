@@ -206,21 +206,28 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut short = ShortOptions::default();
     let mut pipefail = false;
     let mut command_mode = false;
+    let mut force_interactive = false;
     while let Some(flag) = args.peek().copied() {
         if short.apply(flag) {
             args.next();
             continue;
         }
         if let Some(flags) = flag.strip_prefix(b"-").filter(|flags| {
-            flags.iter().filter(|&&flag| flag == b'c').count() == 1
-                && flags.iter().all(|flag| *flag == b'c' || ShortOptions::FLAGS.contains(flag))
+            !flags.is_empty() && flags.iter().filter(|&&flag| flag == b'c').count() <= 1
+                && flags.iter().all(|flag| matches!(flag, b'c' | b'i') || ShortOptions::FLAGS.contains(flag))
         }) {
-            for &flag in flags.iter().filter(|&&flag| flag != b'c') {
-                short.set(flag, true);
+            for &flag in flags {
+                match flag {
+                    b'c' => command_mode = true,
+                    b'i' => force_interactive = true,
+                    _ => short.set(flag, true),
+                }
             }
             args.next();
-            command_mode = true;
-            break;
+            if command_mode {
+                break;
+            }
+            continue;
         }
         if !matches!(flag, b"-o" | b"+o") {
             break;
@@ -238,10 +245,9 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             let Some(script) = args.next() else { return usage(); };
             (Invocation::Script(script), args.next().unwrap_or(initial_name))
         }
-        Some(b"-i") if args.peek().is_none() => (Invocation::Stdin(true), initial_name),
         Some(b"-s") => {
             args.next_if_eq(&b"--".as_slice());
-            (Invocation::Stdin(false), initial_name)
+            (Invocation::Stdin(force_interactive), initial_name)
         }
         operand => {
             let file = match operand {
@@ -251,7 +257,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             };
             match file {
                 Some(file) => (Invocation::File(file), file),
-                None => (Invocation::Stdin(isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false)), initial_name),
+                None => (Invocation::Stdin(force_interactive || (isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false))), initial_name),
             }
         }
     };
@@ -280,7 +286,8 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     }
     variables.allexport = short.allexport;
     let mut jobs = STORAGE.jobs.borrow_mut();
-    let interactive = matches!(invocation, Invocation::Stdin(true));
+    let prompt = matches!(invocation, Invocation::Stdin(true));
+    let interactive = force_interactive || prompt;
     let mut shell = Shell {
         variables, status: 0,
         noclobber: short.noclobber,
@@ -314,10 +321,20 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         diagnostic(NAME, b"", b"cannot read signal dispositions");
         return 1;
     }
-    let status = match invocation {
-        Invocation::Script(script) => shell.script(script, true),
-        Invocation::File(file) => shell.file(file),
-        Invocation::Stdin(prompt) => shell.stream(0, prompt),
+    if prompt && shell.prepare_terminal(0).is_err() {
+        return 1;
+    }
+    let status = if interactive && shell.startup_file() == Flow::Exit {
+        shell.status
+    } else {
+        match invocation {
+            Invocation::Script(script) => shell.script(script, true, interactive),
+            Invocation::File(file) => shell.file(file),
+            Invocation::Stdin(prompt) => {
+                shell.read_commands(CommandInput::Descriptor(0), prompt, interactive);
+                shell.status
+            }
+        }
     };
     shell.status = status;
     shell.run_exit_trap();
@@ -332,7 +349,7 @@ extern "C" fn interrupt_prompt(signal: i32) {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sh [-aCefnuvx] [-o option] [-i | -s [args] | file [args] | -c command [name [args]]]");
+    diagnostic(NAME, b"", b"usage: sh [-aCefinuvx] [-o option] [-s [args] | file [args] | -c command [name [args]]]");
     2
 }
 
@@ -400,7 +417,7 @@ impl Shell<'_> {
 
     fn file(&mut self, path: &[u8]) -> u8 {
         match source::open_script(path) {
-            Ok(input) => self.read_commands(CommandInput::File(input), false, false),
+            Ok(input) => self.read_commands(CommandInput::File(input), false, self.interactive),
             Err(_) => {
                 diagnostic(NAME, path, b"cannot open script");
                 self.status = 127;
@@ -410,27 +427,22 @@ impl Shell<'_> {
         self.status
     }
 
-    fn script(&mut self, script: &[u8], echo_input: bool) -> u8 {
-        self.read_commands(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, false);
+    fn script(&mut self, script: &[u8], echo_input: bool, interactive: bool) -> u8 {
+        self.read_commands(CommandInput::Bytes { bytes: script.iter(), echo_input }, false, interactive);
         self.status
     }
 
-    fn stream(&mut self, fd: i32, prompt: bool) -> u8 {
-        if prompt {
-            if sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0))).is_err() {
-                return 1;
-            }
-            self.signal_prompt = true;
-            self.terminal = Terminal::owned_by_shell(fd);
-            if self.terminal.is_some()
-                && (sigaction(SIGTSTP, Some(SigAction::handler(interrupt_prompt, 0, SA_RESTART))).is_err()
-                    || [SIGTTIN, SIGTTOU].into_iter().any(|signal| sigaction(signal, Some(SigAction::IGNORE)).is_err()))
-            {
-                return 1;
+    fn prepare_terminal(&mut self, fd: i32) -> Result<(), u32> {
+        sigaction(SIGINT, Some(SigAction::handler(interrupt_prompt, 0, 0)))?;
+        self.signal_prompt = true;
+        self.terminal = Terminal::owned_by_shell(fd);
+        if self.terminal.is_some() {
+            sigaction(SIGTSTP, Some(SigAction::handler(interrupt_prompt, 0, SA_RESTART)))?;
+            for signal in [SIGTTIN, SIGTTOU] {
+                sigaction(signal, Some(SigAction::IGNORE))?;
             }
         }
-        self.read_commands(CommandInput::Descriptor(fd), prompt, prompt);
-        self.status
+        Ok(())
     }
 
     fn prompt(&mut self, name: &[u8], default: &[u8], temporary: Option<&Edits>) {
