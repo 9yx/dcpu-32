@@ -3,6 +3,8 @@
 /// A is the word address, B the expected value, C the deadline clock.
 /// X and Y carry the absolute deadline in microseconds, low word first.
 pub const WAIT_WORD: u32 = 81;
+/// OR into the WAIT_WORD clock selector to observe deferred cancellation.
+pub const WAIT_WORD_CANCELABLE: u32 = 1 << 31;
 /// A is the word address and B the maximum number of tasks to wake.
 /// A limited wake gives precedence to higher scheduling priorities and then older waits.
 /// B returns the number of tasks made ready.

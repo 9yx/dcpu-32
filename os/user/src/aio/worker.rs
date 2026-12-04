@@ -5,7 +5,7 @@ use core::{
 };
 
 use dcpu32_os_abi::{
-    sync::{MONOTONIC, NO_DEADLINE, WAIT_WORD, WAKE_WORD},
+    sync::{MONOTONIC, NO_DEADLINE, WAIT_WORD, WAIT_WORD_CANCELABLE, WAKE_WORD},
     CALL_READ_VECTOR, CALL_WRITE_VECTOR,
 };
 
@@ -309,6 +309,7 @@ pub fn wait(keys: &[usize], timeout: Option<Timespec>) -> Result<(), u32> {
 pub(crate) fn wait_keys(
     keys: impl Iterator<Item = usize> + Clone, timeout: Option<Timespec>,
 ) -> Result<(), u32> {
+    pthread::cancellation::pthread_testcancel();
     let (clock, deadline) = match timeout {
         Some(duration) => {
             let duration = time::to_micros(duration, true)?;
@@ -317,13 +318,14 @@ pub(crate) fn wait_keys(
         }
         None => (NO_DEADLINE, 0),
     };
-    wait_until(clock, deadline, |state| {
+    let result = wait_until(clock | WAIT_WORD_CANCELABLE, deadline, |state| {
         let mut done = false;
         for key in keys.clone().filter(|&key| key != 0) {
             done |= state.queue.status(key)? != EINPROGRESS;
         }
         Ok(done.then_some(()))
-    })
+    });
+    pthread::cancellation::checkpoint(result)
 }
 
 pub(crate) fn wait_batch(index: usize) -> Result<bool, u32> {

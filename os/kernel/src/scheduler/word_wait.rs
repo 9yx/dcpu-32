@@ -3,7 +3,7 @@
 use super::{BufferOperation, Kernel, State, EFAULT, EINVAL, MAX_TASKS};
 use dcpu32_os_abi::{process::CANCEL_PENDING, sync::{
     CANCELABLE_CONDITION, CANCELABLE_ROBUST_RELEASE, MONOTONIC, MUTEX_WAITERS, NO_DEADLINE, REALTIME, ROBUST_CHECK,
-    RELEASE_CEILING_SHIFT, ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE,
+    RELEASE_CEILING_SHIFT, ROBUST_NOT_RECOVERABLE, ROBUST_OWNER_DEAD, SEM_CONTENDED, WAIT_INHERIT, WAIT_ROBUST, WAIT_ROBUST_INHERIT, WAIT_SEMAPHORE, WAIT_WORD, WAIT_WORD_CANCELABLE,
 }, task_slot};
 
 pub(super) const ETIMEDOUT: u32 = 110;
@@ -21,6 +21,7 @@ pub(super) struct WaitOrder {
 
 enum WaitKind {
     Ordinary,
+    Cancelable,
     Condition,
     Semaphore(u32),
     Mutex { owner: u32, robust: bool, inherit: bool },
@@ -28,7 +29,7 @@ enum WaitKind {
 
 impl WaitKind {
     fn cancelable(&self) -> bool {
-        matches!(self, Self::Condition | Self::Semaphore(_))
+        matches!(self, Self::Cancelable | Self::Condition | Self::Semaphore(_))
     }
 }
 
@@ -82,6 +83,8 @@ impl Kernel {
         if inherit && expected & MUTEX_WAITERS == 0 {
             return self.tasks[slot].error(EINVAL);
         }
+        let cancelable = operation == WAIT_WORD && clock & WAIT_WORD_CANCELABLE != 0;
+        let clock = if cancelable { clock & !WAIT_WORD_CANCELABLE } else { clock };
         let check_only = robust && clock == ROBUST_CHECK;
         let semaphore = operation == WAIT_SEMAPHORE;
         let deadline = u64::from(lo) | (u64::from(hi) << 32);
@@ -121,6 +124,8 @@ impl Kernel {
             WaitKind::Mutex { owner, robust, inherit: inherit && target.is_some() }
         } else if semaphore {
             WaitKind::Semaphore(address)
+        } else if cancelable {
+            WaitKind::Cancelable
         } else {
             WaitKind::Ordinary
         };

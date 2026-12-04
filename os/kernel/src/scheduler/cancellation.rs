@@ -127,6 +127,29 @@ mod tests {
     use dcpu32_os_abi::BOOT_ARCHIVE;
 
     #[test]
+    fn cancel_word_wait_with_nonzero_expected_value() {
+        use crate::scheduler::BufferOperation;
+        use dcpu32_os_abi::sync::{MONOTONIC, WAIT_WORD, WAIT_WORD_CANCELABLE};
+
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
+        let waiter = 4;
+        kernel.tasks[waiter].process_id = kernel.tasks[CLIENT].process_id;
+        let mut resolve = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ResolveWord { expected: Some(7), physical, .. } => {
+                *physical = 0x9000;
+                Ok(())
+            }
+            _ => panic!("unexpected word resolution"),
+        };
+        kernel.wait_word(waiter, 0x4000, [7, MONOTONIC | WAIT_WORD_CANCELABLE, 100, 0], WAIT_WORD, &mut resolve);
+        assert_eq!(kernel.tasks[waiter].state, State::WaitingWord(0x9000));
+        kernel.cancellation_call(CLIENT, CANCEL_REQUEST, kernel.tasks[waiter].pid);
+        assert_eq!(kernel.tasks[waiter].state, State::Ready);
+        assert_eq!(kernel.tasks[waiter].frame.payload()[0], CANCEL_PENDING);
+    }
+
+    #[test]
     fn cancel_parked_join_releases_claim_without_collecting_target() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
