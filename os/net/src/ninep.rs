@@ -18,6 +18,7 @@ pub use crate::udp::{UdpBuffers, UDP_PAYLOAD_MAX, UDP_SESSIONS};
 pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
 
 const DEVICE: u32 = 0x4e45_5400;
+const POLL_BATCH: usize = 8;
 const fn endpoint_size(version: IpVersion) -> usize {
     match version {
         IpVersion::Ipv4 => 6,
@@ -93,6 +94,7 @@ pub struct TcpExport<'a, D> {
     identity: Option<InterfaceInfo>,
     device: D,
     now: Instant,
+    egress_first: bool,
 }
 
 impl<'a, D: Device> TcpExport<'a, D> {
@@ -105,7 +107,10 @@ impl<'a, D: Device> TcpExport<'a, D> {
     ) -> Self {
         let listen_ipv4 = interface.ipv4_addr().unwrap_or(Ipv4Addr::UNSPECIFIED);
         let listen_ipv6 = interface.ipv6_addr().unwrap_or(Ipv6Addr::UNSPECIFIED);
-        Self { sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6, port_entropy), udp: None, interface, identity: None, device, now: Instant::from_micros(0) }
+        Self {
+            sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6, port_entropy),
+            udp: None, interface, identity: None, device, now: Instant::from_micros(0), egress_first: false,
+        }
     }
 
     pub fn with_identity(mut self, identity: InterfaceInfo) -> Self {
@@ -134,18 +139,30 @@ impl<'a, D: Device> TcpExport<'a, D> {
 
     pub fn poll(&mut self, now: Instant) {
         let sockets = &mut self.sessions.sockets;
-        if let Some(udp) = &mut self.udp {
-            self.interface.poll_maintenance(now);
-            loop {
-                match self.interface.poll_ingress_single(now, &mut self.device, sockets) {
-                    PollIngressSingleResult::None => break,
-                    PollIngressSingleResult::PacketProcessed => {}
-                    PollIngressSingleResult::SocketStateChanged => udp.dispatch(sockets, self.interface.ip_addrs()),
+        self.interface.poll_maintenance(now);
+        // Ingress can use the only transmit slot to send an immediate response.
+        // Alternate first use of that slot between ingress and queued output.
+        let egress_first = self.egress_first;
+        self.egress_first = !egress_first;
+        if egress_first {
+            self.interface.poll_egress(now, &mut self.device, sockets);
+        }
+        // Run socket maintenance and 9P requests between batches even with continuous ingress.
+        for _ in 0..POLL_BATCH {
+            match self.interface.poll_ingress_single(now, &mut self.device, sockets) {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => {
+                    if let Some(udp) = &mut self.udp {
+                        udp.dispatch(sockets, self.interface.ip_addrs());
+                    }
                 }
             }
-            while self.interface.poll_egress(now, &mut self.device, sockets) != PollResult::None {}
-        } else {
-            self.interface.poll(now, &mut self.device, sockets);
+        }
+        for _ in usize::from(egress_first)..POLL_BATCH {
+            if self.interface.poll_egress(now, &mut self.device, sockets) == PollResult::None {
+                break;
+            }
         }
         self.now = now;
         self.sessions.maintain(now);
@@ -642,23 +659,35 @@ mod tests {
     use super::*;
     use smoltcp::{iface::Config, phy::{DeviceCapabilities, Medium, RxToken, TxToken}, wire::{EthernetAddress, IpCidr}};
 
-    struct IdleDevice;
-    enum NoFrame {}
+    #[derive(Default)]
+    struct TestDevice {
+        incoming: usize,
+        first_transmit: Option<usize>,
+    }
+    struct EmptyFrame;
 
-    impl RxToken for NoFrame {
-        fn consume<R, F: FnOnce(&[u8]) -> R>(self, _: F) -> R { match self {} }
+    impl RxToken for EmptyFrame {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&[]) }
     }
 
-    impl TxToken for NoFrame {
-        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, _: usize, _: F) -> R { match self {} }
+    impl TxToken for EmptyFrame {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, _: usize, _: F) -> R {
+            panic!("unexpected transmission");
+        }
     }
 
-    impl Device for IdleDevice {
-        type RxToken<'a> = NoFrame;
-        type TxToken<'a> = NoFrame;
+    impl Device for TestDevice {
+        type RxToken<'a> = EmptyFrame;
+        type TxToken<'a> = EmptyFrame;
 
-        fn receive(&mut self, _: Instant) -> Option<(NoFrame, NoFrame)> { None }
-        fn transmit(&mut self, _: Instant) -> Option<NoFrame> { None }
+        fn receive(&mut self, _: Instant) -> Option<(EmptyFrame, EmptyFrame)> {
+            self.incoming = self.incoming.checked_sub(1)?;
+            Some((EmptyFrame, EmptyFrame))
+        }
+        fn transmit(&mut self, _: Instant) -> Option<EmptyFrame> {
+            self.first_transmit.get_or_insert(self.incoming);
+            None
+        }
 
         fn capabilities(&self) -> DeviceCapabilities {
             let mut capabilities = DeviceCapabilities::default();
@@ -669,8 +698,37 @@ mod tests {
     }
 
     #[test]
+    fn polling_leaves_work_for_the_next_turn_during_a_receive_burst() {
+        let now = Instant::from_micros(0);
+        for enable_udp in [false, true] {
+            let mut device = TestDevice { incoming: 16, ..TestDevice::default() };
+            let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+            let mut interface = Interface::new(config, &mut device, now);
+            interface.update_ip_addrs(|addresses| {
+                addresses.push(IpCidr::new(Ipv4Addr::new(10, 77, 0, 2).into(), 24)).unwrap();
+            });
+            let mut storage = [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS];
+            let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
+            let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
+            let mut udp = UdpBuffers::new();
+            let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx, || Ok(0));
+            if enable_udp {
+                export = export.with_udp(&mut udp);
+            }
+            let socket = export.open_io(Node::Clone(IpVersion::Ipv4), O_RDWR, 7).unwrap();
+            export.write(socket, 0, b"connect 10.77.0.1!8080").unwrap();
+            export.poll(now);
+            assert_eq!(export.device.incoming, 8);
+            assert_eq!(export.device.first_transmit.take(), Some(8));
+            export.poll(now);
+            assert_eq!(export.device.incoming, 0);
+            assert_eq!(export.device.first_transmit, Some(8));
+        }
+    }
+
+    #[test]
     fn connect_parses_ipv4_and_starts_a_single_outbound_connection() {
-        let mut device = IdleDevice;
+        let mut device = TestDevice::default();
         let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
         let mut interface = Interface::new(config, &mut device, Instant::from_micros(0));
         interface.update_ip_addrs(|addresses| {

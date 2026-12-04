@@ -75,8 +75,12 @@ def wait_for_output(process, marker):
 
 def wait_for(peer, guest, packet, decode):
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        peer.sendto(packet, guest)
+    next_send = 0.0
+    while (now := time.monotonic()) < deadline:
+        # Retry on a timer independent of incoming frames.
+        if now >= next_send:
+            peer.sendto(packet, guest)
+            next_send = now + 0.1
         try:
             frame, sender = peer.recvfrom(1514)
         except TimeoutError:
