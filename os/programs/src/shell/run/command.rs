@@ -38,8 +38,13 @@ impl Shell<'_> {
             // with utility errors handled as for regular builtins.
             return match utility {
                 b"exec" => self.exec_builtin(args, interactive, false, temporary),
-                b"." => self.dot(args, terminal, interactive, false),
-                b"eval" => self.eval(args, interactive, false),
+                b"." | b"eval" => self.with_script_assignments(utility, temporary, |shell| {
+                    if utility == b"." {
+                        shell.dot(args, terminal, interactive, false)
+                    } else {
+                        shell.eval(args, interactive, false)
+                    }
+                }),
                 b"export" | b"readonly" => self.declare(utility, args, true),
                 b"unset" => self.unset(args, true),
                 b"return" => self.return_from_call(args, true),
@@ -64,6 +69,21 @@ impl Shell<'_> {
         }
         let work = Work::Utility { name: utility, args: &operands[..count], standard_path, temporary };
         self.launch_pipeline(work, utility, false, interactive, None)
+    }
+
+    #[inline(never)]
+    fn with_script_assignments(
+        &mut self, utility: &[u8], temporary: Option<&Edits>, execute: impl FnOnce(&mut Self) -> Flow,
+    ) -> Flow {
+        let Some(overlay) = temporary else { return execute(self) };
+        let mut saved = Edits::new();
+        if self.variables.enter_temporary(overlay, &mut saved).is_err() {
+            diagnostic(b"command", utility, b"temporary variable limit exceeded");
+            return self.builtin_result(1, false);
+        }
+        let flow = execute(self);
+        self.variables.leave_temporary(overlay, &saved);
+        flow
     }
 
     pub(super) fn type_builtin<'a>(

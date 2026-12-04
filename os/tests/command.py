@@ -60,6 +60,15 @@ command exec /missing
 printf 'exec=%s\n' "$?"
 command . /missing
 printf 'source=%s\n' "$?"
+outer_path=$PATH
+VALUE=outer
+PATH=/tools VALUE=temporary command . source-scope
+printf 'source-scope=<%s>:<%s>:<%s>\n' "$VALUE" "$SOURCED" "$CHILD_VALUE"
+PATH=/tools VALUE=via-p command -p . source-scope
+printf 'source-default=<%s>:<%s>\n' "$VALUE" "$SOURCED"
+VALUE=temporary command eval '/bin/printf "eval-scope=<%s>\n" "$VALUE"; VALUE=nested command eval '\''/bin/printf "nested=<%s>\n" "$VALUE"'\''; EVALUATED=$VALUE; unset VALUE'
+printf 'eval-restored=<%s>:<%s>\n' "$VALUE" "$EVALUATED"
+test "$PATH" = "$outer_path" || exit 81
 command exec >/tmp/partial 2>/missing/partial
 printf 'redirect-rollback=%s\n' "$?"
 SOURCE='with spaces'
@@ -215,6 +224,11 @@ sh: /missing: not found
 exec=127
 .: /missing: cannot open source file
 source=1
+source-scope=<outer>:<temporary:/tools>:<temporary>
+source-default=<outer>:<via-p:/tools>
+eval-scope=<temporary>
+nested=<nested>
+eval-restored=<outer>:<temporary>
 sh: /missing/partial: cannot open output
 redirect-rollback=1
 value=<with spaces>
@@ -351,6 +365,11 @@ with TemporaryDirectory() as temporary:
 printf 'redirected\n'
 """
         for name, contents, mode in (("checks", checks, 0o644), ("dot-error", dot_error, 0o644),
+                                     ("tools/source-scope", br"""SOURCED="$VALUE:$PATH"
+CHILD_VALUE=$(/bin/sh -c '/bin/printf "%s" "$VALUE"')
+VALUE=inside
+PATH=/missing
+""", 0o644),
                                      ("usr/bin/report", report, 0o755),
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
                                      ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),

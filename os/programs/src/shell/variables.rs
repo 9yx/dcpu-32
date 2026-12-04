@@ -70,6 +70,8 @@ pub(super) struct Edits {
     entries: [Entry; ENTRIES],
     count: usize,
     used: usize,
+    restore_entries: usize,
+    restore_bytes: usize,
     option_cursor: OptionCursor,
     path_revision: u32,
 }
@@ -81,6 +83,8 @@ impl Edits {
             entries: [Entry { start: 0, key_end: 0, end: 0, flags: 0 }; ENTRIES],
             count: 0,
             used: 0,
+            restore_entries: 0,
+            restore_bytes: 0,
             option_cursor: OptionCursor::Next,
             path_revision: 0,
         }
@@ -118,7 +122,7 @@ impl Edits {
             }
             used += size;
         }
-        used <= BYTES && count <= ENTRIES
+        used + self.restore_bytes <= BYTES && count + self.restore_entries <= ENTRIES
     }
 
     #[inline(never)]
@@ -336,6 +340,53 @@ impl<'a> Variables<'a> {
         View { inherited: self.inherited, edited: Some(&*self.edited), temporary: None }
     }
 
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn enter_temporary(&mut self, overlay: &Edits, saved: &mut Edits) -> Result<(), WriteError> {
+        let edits = &mut *self.edited;
+        // Keep enough space to restore shadowed entries even if commands
+        // in this scope fill the table with new bindings.
+        if edits.used + edits.restore_bytes + overlay.used > BYTES
+            || edits.count + edits.restore_entries + overlay.count > ENTRIES
+        {
+            return Err(WriteError::Limit);
+        }
+        for variable in overlay.entries() {
+            if let Some(old) = edits.get(variable.name()) {
+                saved.store(old.name(), old.value(), old.flags)?;
+            }
+        }
+        saved.option_cursor = edits.option_cursor;
+        for variable in overlay.entries() {
+            if let Some(index) = edits.index(variable.name()) {
+                edits.remove(index);
+            }
+        }
+        edits.restore_bytes += saved.used;
+        edits.restore_entries += saved.count;
+        for variable in overlay.entries() {
+            edits.store(variable.name(), variable.value(), variable.flags).expect("temporary space checked");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(super) fn leave_temporary(&mut self, overlay: &Edits, saved: &Edits) {
+        let edits = &mut *self.edited;
+        for variable in overlay.entries() {
+            if let Some(index) = edits.index(variable.name()) {
+                edits.remove(index);
+            }
+        }
+        edits.restore_bytes -= saved.used;
+        edits.restore_entries -= saved.count;
+        for variable in saved.entries() {
+            edits.store(variable.name(), variable.value(), variable.flags).expect("restore space reserved");
+        }
+        if overlay.get(b"OPTIND").is_some() {
+            edits.option_cursor = saved.option_cursor;
+        }
+    }
+
     #[cfg(target_arch = "dcpu32")]
     pub(super) fn path_revision(&self) -> u32 {
         self.edited.path_revision
@@ -474,6 +525,32 @@ impl<'a> Variables<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_script_assignments_can_restore_after_filling_the_table() {
+        let mut edits = Edits::new();
+        let mut variables = Variables::new(&[], &mut edits);
+        variables.assign(b"VALUE", b"outer", false).unwrap();
+        variables.edited.option_cursor = OptionCursor::Within(2);
+        let mut overlay = Edits::new();
+        overlay.store(b"VALUE", Some(b"inner"), EXPORTED).unwrap();
+        overlay.store(b"OPTIND", Some(b"2"), EXPORTED).unwrap();
+        let mut saved = Edits::new();
+        variables.enter_temporary(&overlay, &mut saved).unwrap();
+        assert_eq!(variables.view().option_cursor(), OptionCursor::Next);
+        assert!(variables.view().environment().any(|entry| entry == b"VALUE=inner"));
+
+        variables.unset(b"VALUE").unwrap();
+        let space = BYTES - variables.edited.used - variables.edited.restore_bytes - b"FILL=".len();
+        let data = [b'x'; BYTES];
+        assert_eq!(variables.assign(b"FILL", &data[..space + 1], false), Err(WriteError::Limit));
+        variables.assign(b"FILL", &data[..space], false).unwrap();
+        variables.leave_temporary(&overlay, &saved);
+        assert_eq!(variables.view().value(b"VALUE"), Some(b"outer".as_slice()));
+        assert_eq!(variables.view().value(b"FILL"), Some(&data[..space]));
+        assert_eq!(variables.view().value(b"OPTIND"), Some(b"1".as_slice()));
+        assert_eq!(variables.view().option_cursor(), OptionCursor::Within(2));
+    }
 
     #[test]
     fn optind_assignment_resets_a_cluster_and_option_writes_are_atomic() {
