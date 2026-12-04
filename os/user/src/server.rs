@@ -1234,6 +1234,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.terminal.monitors_signals() || self.terminal.monitors_flow()
     }
 
+    pub fn record_console_input(&mut self, time: Timespec) {
+        self.fs.console_atime = time;
+    }
+
     pub fn poll_terminal(&mut self, get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
         self.terminal.poll_input(get)
     }
@@ -2902,6 +2906,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
                 tty.st_rdev = crate::terminal::TTY_RDEV;
+                tty.st_atim = self.fs.console_atime;
                 tty
             }
         })

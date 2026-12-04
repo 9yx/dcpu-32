@@ -28,7 +28,8 @@ static mut NETWORK: NetworkMount<'static> =
     NetworkMount::new(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAME) }, exchange_network_broker);
 
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
-static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new();
+static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()
+    .with_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME));
 static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(
         StandardDevices::with_entropy(entropy::fill)
@@ -79,7 +80,7 @@ fn put(byte: u8) {
     unsafe { (0xffff_2004 as *mut u32).write_volatile(u32::from(byte)) };
 }
 
-fn get() -> Result<Option<u8>, u32> {
+fn read_uart() -> Result<Option<u8>, u32> {
     let word = unsafe { (0xffff_2000 as *const u32).read_volatile() };
     Ok((word != u32::MAX).then_some(word as u8))
 }
@@ -152,6 +153,21 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
     if server.mount_devices(devices).is_err() {
         return 1;
     }
+    let received = core::cell::Cell::new(false);
+    let get = || {
+        let byte = read_uart()?;
+        if byte.is_some() {
+            received.set(true);
+        }
+        Ok(byte)
+    };
+    let record_input = |server: &mut Server<'_, D>| {
+        if received.replace(false) {
+            if let Ok(now) = clock_gettime(CLOCK_REALTIME) {
+                server.record_console_input(now);
+            }
+        }
+    };
     let mut enabled = false;
     loop {
         server.retry_file_mapping_releases();
@@ -176,6 +192,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 return 1;
             }
         }
+        record_input(server);
         let thread_reply = match event {
             ServerEvent::Call(caller, request) => server.thread_request(
                 caller, request, dcpu32_user::start_caller_thread, dcpu32_user::exit_caller_thread,
@@ -258,6 +275,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 return 1;
             }
         }
+        record_input(server);
     }
     if enabled {
         unsafe { UART_ENABLE.write_volatile(0) };

@@ -227,7 +227,7 @@ fn print_entry(
     calendar_format::format(&mut line, "%b %e %H:%M", &local).map_err(|_| EIO)?;
     if options.idle && entry.ut_type == USER_PROCESS {
         line.bytes(b" ")?;
-        match now.zip(info).filter(|(_, info)| info.st_atim.tv_sec > 0) {
+        match now.zip(info).filter(|(_, info)| info.st_atim.tv_sec != 0 || info.st_atim.tv_nsec != 0) {
             Some((now, info)) => {
                 let elapsed = now.saturating_sub(info.st_atim.tv_sec).max(0);
                 match elapsed {

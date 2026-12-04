@@ -490,6 +490,7 @@ void _start(void) {
     struct stat status;
     CHECK(stat(path, &status) == 0 && S_ISCHR(status.st_mode));
     CHECK(status.st_uid == getuid() && status.st_gid == getgid() && (status.st_mode & 0777) == 0600);
+    CHECK(status.st_atim.tv_sec == 0 && status.st_atim.tv_nsec == 0);
     int duplicate = dup(master);
     CHECK(duplicate >= 0 && close(master) == 0);
     CHECK(unlockpt(duplicate) == 0);
@@ -538,9 +539,16 @@ void _start(void) {
     char bytes[8];
     CHECK(read(slave, bytes, sizeof bytes) == -1 && errno == EAGAIN);
     CHECK(write(duplicate, "in", 2) == 2);
+    CHECK(stat(path, &status) == 0);
+    CHECK(status.st_atim.tv_sec != 0 || status.st_atim.tv_nsec != 0);
+    struct timespec activity = status.st_atim;
+    CHECK(fstat(slave, &status) == 0 && status.st_atim.tv_sec == activity.tv_sec &&
+          status.st_atim.tv_nsec == activity.tv_nsec);
     CHECK(read(slave, bytes, sizeof bytes) == 2 && memcmp(bytes, "in", 2) == 0);
     CHECK(write(slave, "out", 3) == 3);
     CHECK(read(duplicate, bytes, sizeof bytes) == 3 && memcmp(bytes, "out", 3) == 0);
+    CHECK(stat(path, &status) == 0 && status.st_atim.tv_sec == activity.tv_sec &&
+          status.st_atim.tv_nsec == activity.tv_nsec);
 
     char left[] = "ve", right[] = "ctor";
     struct iovec out_vec[] = {{left, 2}, {right, 4}};

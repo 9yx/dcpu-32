@@ -120,6 +120,7 @@ pub(crate) struct Pair {
     pub(crate) id: PtyId,
     pub(crate) owner: Option<(u32, u32)>,
     pub(crate) master: bool,
+    pub(crate) input_atime: crate::stat::Timespec,
     unlocked: bool,
     slaves: usize,
     opened_slave: bool,
@@ -137,6 +138,7 @@ impl Pair {
         terminal.set_attrs(Termios { c_iflag: 0, c_oflag: 0, c_lflag: 0, ..Termios::INITIAL });
         Self {
             id, owner: None, master: true, unlocked: false, slaves: 0, opened_slave: false,
+            input_atime: crate::stat::Timespec::new(0, 0),
             master_output_stopped: false,
             events: 0, to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal, received: 0,
         }

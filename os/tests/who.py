@@ -58,7 +58,7 @@ expected = (
     b" new time Nov 14 22:13\n"
     b"alice tty Nov 15 00:13\n"
     b"NAME LINE TIME IDLE PID\n"
-    b"alice tty Nov 14 22:13 ? 1\n"
+    b"alice tty Nov 14 22:13 . 1\n"
     b"bob pts/17 Nov 14 22:13 ? 14\n"
     b"$ exit $?\nconsole: stopped\n"
 )
@@ -112,7 +112,7 @@ with TemporaryDirectory() as temp:
         b"root tty Nov 14 22:13\nconsole: stopped\n"
     )
     for image in (direct, ninep):
-        boot(image, volume, b"sh /checks\nexit $?\n", expected)
+        boot(image, volume, b"sh /checks\nexit $?\n", expected, "--rtc-us", "1700000000000000")
         boot(image, configured, commands, configured_output, "--rtc-us", "1700000000000000")
 
 print("who passed with both database sources and boot console accounting in both guest profiles")

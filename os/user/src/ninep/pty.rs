@@ -4,7 +4,7 @@ use crate::{
     dirent::{DT_CHR, DT_DIR},
     filesystem::DEV_MOUNT_ID,
     pty::{End, PtyControl, PtyId, Ptys, MASTER_DEVICE},
-    stat::{Stat, S_IFCHR, S_IFDIR},
+    stat::{Stat, Timespec, S_IFCHR, S_IFDIR},
     EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
 
@@ -21,20 +21,28 @@ pub enum PtyNode {
 
 /// Device nodes for composition under /dev by the authenticated POSIX adapter.
 /// Control requests act on the pair bound to an open master fid.
-pub struct PtyExport(Ptys);
+pub struct PtyExport {
+    pairs: Ptys,
+    clock: fn() -> Result<Timespec, u32>,
+}
 
 impl PtyExport {
     pub const fn new() -> Self {
-        Self(Ptys::new())
+        Self { pairs: Ptys::new(), clock: || Err(crate::ENOSYS) }
+    }
+
+    pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn grant(&mut self, master: PtyId, uid: u32, gid: u32) -> Result<(), u32> {
-        self.0.master_mut(master)?.grant(uid, gid);
+        self.pairs.master_mut(master)?.grant(uid, gid);
         Ok(())
     }
 
     pub fn unlock(&mut self, master: PtyId) -> Result<(), u32> {
-        self.0.master_mut(master)?.unlock();
+        self.pairs.master_mut(master)?.unlock();
         Ok(())
     }
 }
@@ -64,7 +72,7 @@ impl Tree for PtyExport {
                 }
                 let number = core::str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
                 let id = PtyId::from_number(number).ok_or(ENOENT)?;
-                self.0.master_mut(id)?;
+                self.pairs.master_mut(id)?;
                 Ok(PtyNode::Slave(id))
             }
             _ => Err(ENOTDIR),
@@ -97,11 +105,15 @@ impl Tree for PtyExport {
                 stat
             }
             PtyNode::Slave(id) => {
-                let owner = self.0.get(id).ok().and_then(|pair| pair.owner);
+                let pair = self.pairs.get(id).ok();
+                let owner = pair.and_then(|pair| pair.owner);
                 let mut stat = Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | if owner.is_some() { 0o600 } else { 0 });
                 if let Some((uid, gid)) = owner {
                     stat.st_uid = uid;
                     stat.st_gid = gid;
+                }
+                if let Some(pair) = pair {
+                    stat.st_atim = pair.input_atime;
                 }
                 stat.st_rdev = id.device(End::Slave);
                 stat
@@ -111,7 +123,7 @@ impl Tree for PtyExport {
 
     fn getattr(&self, node: PtyNode) -> Result<Stat, u32> {
         if let PtyNode::Slave(id) = node {
-            if !self.0.get(id)?.master {
+            if !self.pairs.get(id)?.master {
                 return Err(ENOENT);
             }
         }
@@ -125,7 +137,7 @@ impl Tree for PtyExport {
     fn stat_fs(&mut self, _: PtyNode) -> Result<StatFs, u32> {
         let mut count = 2;
         let mut cookie = 0;
-        while let Some(id) = self.0.visible_after(cookie) {
+        while let Some(id) = self.pairs.visible_after(cookie) {
             count += 1;
             cookie = u64::from(id.number());
         }
@@ -152,9 +164,9 @@ impl Tree for PtyExport {
     fn open_io(&mut self, node: PtyNode, flags: u32, _: u32) -> Result<PtyNode, u32> {
         self.open(node, flags)?;
         match node {
-            PtyNode::Multiplexer => self.0.allocate().map(PtyNode::Master),
+            PtyNode::Multiplexer => self.pairs.allocate().map(PtyNode::Master),
             PtyNode::Slave(id) => {
-                self.0.get_mut(id)?.open_slave()?;
+                self.pairs.get_mut(id)?.open_slave()?;
                 Ok(node)
             }
             _ => Ok(node),
@@ -163,12 +175,19 @@ impl Tree for PtyExport {
 
     fn read(&mut self, node: PtyNode, _: u64, output: &mut [u8]) -> Result<usize, u32> {
         let (id, end) = stream(node)?;
-        self.0.get_mut(id)?.read(end, output)
+        self.pairs.get_mut(id)?.read(end, output)
     }
 
     fn write(&mut self, node: PtyNode, _: u64, input: &[u8]) -> Result<usize, u32> {
         let (id, end) = stream(node)?;
-        self.0.get_mut(id)?.write(end, input)
+        let pair = self.pairs.get_mut(id)?;
+        let written = pair.write(end, input)?;
+        if matches!(end, End::Master) && written != 0 {
+            if let Ok(now) = (self.clock)() {
+                pair.input_atime = now;
+            }
+        }
+        Ok(written)
     }
 
     fn append(&mut self, node: PtyNode, input: &[u8]) -> Result<usize, u32> {
@@ -177,20 +196,20 @@ impl Tree for PtyExport {
 
     fn close(&mut self, node: PtyNode) {
         if let Ok((id, end)) = stream(node) {
-            self.0.close(id, end);
+            self.pairs.close(id, end);
         }
     }
 
     fn pty_read_state(&self, node: PtyNode) -> Result<Option<crate::pty::PtyReadState>, u32> {
         let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
-        Ok(self.0.get(id)?.read_state(end))
+        Ok(self.pairs.get(id)?.read_state(end))
     }
 
     fn pty_attrs(
         &mut self, node: PtyNode, change: Option<(u32, crate::termios::Termios)>,
     ) -> Result<crate::termios::Termios, u32> {
         let (id, _) = stream(node).map_err(|_| crate::ENOTTY)?;
-        let pair = self.0.get_mut(id)?;
+        let pair = self.pairs.get_mut(id)?;
         if let Some((action, attrs)) = change {
             pair.set_attrs(action, attrs)?;
         }
@@ -199,18 +218,18 @@ impl Tree for PtyExport {
 
     fn pty_peek(&mut self, node: PtyNode, output: &mut [u8]) -> Result<usize, u32> {
         let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
-        self.0.get(id)?.peek(end, output)
+        self.pairs.get(id)?.peek(end, output)
     }
 
     fn pty_control(&mut self, node: PtyNode, control: PtyControl) -> Result<u32, u32> {
         let (id, end) = stream(node).map_err(|_| crate::ENOTTY)?;
         match (control, end) {
-            (PtyControl::Events, _) => self.0.get(id).map(|pair| pair.poll_events(end) as u32),
-            (PtyControl::Consume { count }, _) => self.0.get_mut(id)?.consume(end, count as usize).map(|()| 0),
-            (PtyControl::Name, End::Master) => self.0.master_mut(id).map(|_| id.number()),
+            (PtyControl::Events, _) => self.pairs.get(id).map(|pair| pair.poll_events(end) as u32),
+            (PtyControl::Consume { count }, _) => self.pairs.get_mut(id)?.consume(end, count as usize).map(|()| 0),
+            (PtyControl::Name, End::Master) => self.pairs.master_mut(id).map(|_| id.number()),
             (PtyControl::Grant { uid, gid }, End::Master) => self.grant(id, uid, gid).map(|()| 0),
             (PtyControl::Unlock, End::Master) => self.unlock(id).map(|()| 0),
-            (control, _) => self.0.get_mut(id)?.terminal_control(end, control),
+            (control, _) => self.pairs.get_mut(id)?.terminal_control(end, control),
         }
     }
 
@@ -231,7 +250,7 @@ impl Tree for PtyExport {
             }
             PtyNode::Slaves => {
                 let mut cookie = offset;
-                while let Some(id) = self.0.visible_after(cookie) {
+                while let Some(id) = self.pairs.visible_after(cookie) {
                     cookie = u64::from(id.number());
                     let mut digits = [0; 10];
                     if !visit(DirectoryEntry {

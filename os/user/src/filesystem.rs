@@ -597,6 +597,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
     remote: Option<&'a mut dyn ArchivePort>,
     devices: Option<&'a mut dyn ArchivePort>,
     pty_events: Option<fn(u32, u32)>,
+    pub(crate) console_atime: crate::stat::Timespec,
     tmp: TmpFs<'a>,
 }
 
@@ -689,7 +690,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { archive: Archive::new(device), remote: None, devices: None, pty_events: None, tmp: TmpFs::new(&mut []) }
+        Self { archive: Archive::new(device), remote: None, devices: None, pty_events: None,
+            console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 
     pub(crate) const fn set_pty_events(&mut self, deliver: fn(u32, u32)) {
@@ -1642,6 +1644,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => Ok(file.stat()),
             Node::Remote(stat, Some(handle)) | Node::RemoteDevice(stat, handle, _) if !node.is_device_mount() => {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
+            }
+            Node::Remote(mut stat, Some(handle)) if node.pty_slave().is_some() => {
+                if let Some(current) = self.mount(true)?.stat_open(handle)? {
+                    stat.st_atim = current.st_atim;
+                }
+                Ok(stat)
+            }
+            Node::Remote(mut stat, _) if node.terminal_device().is_some() => {
+                stat.st_atim = self.console_atime;
+                Ok(stat)
             }
             Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => Ok(stat),
             Node::Tmp(node) | Node::TmpDevice(node, _) => self.temp().stat(node),
