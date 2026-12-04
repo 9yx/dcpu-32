@@ -12,6 +12,8 @@ bins = Path(binaries)
 script = br"""set -e
 bc /setup /second </input
 bc /stop /missing </dev/null
+bc </loops
+bc /quit-block </dev/null
 if bc /missing </dev/null; then exit 31; fi
 if printf '1/0\n' | bc; then exit 32; fi
 if printf '1.2.3\n' | bc; then exit 33; fi
@@ -26,6 +28,7 @@ expected = (
     b" 01 15 24.10 00\n"
     + power[:69] + b"\\\n" + power[69:] + b"\n"
     b"quit worked\n"
+    b"6\n4\n3\n3.00\n5.00\n6\n"
     b"bc: /missing: cannot open input\n"
     b"bc: division by zero\n"
     b"bc: invalid digit for input base\n"
@@ -44,7 +47,7 @@ with TemporaryDirectory() as temporary:
         files.extend([
             ("checks", script, 0o644),
             ("setup", b"a=18446744073709551615\nscale=3\n", 0o644),
-            ("second", b"a += 1\na\n/* a multi-line\ncomment */ 6/3\n", 0o644),
+            ("second", b"a += 1\na\n/* a multi-line\ncomment */ if(1) { 6/3 }\n", 0o644),
             ("input", br"""2^3^2
 -2^2
 2^-3
@@ -57,6 +60,25 @@ ibase=A;obase=25;1024.40
 obase=A;10^\
 75
 """, 0o644),
+            ("loops", br"""s=0
+for(i=0;i<5;i++) {
+    if(i==4) break
+    s+=i
+}
+s;i
+j=0; while(j<3) j+=1
+j
+a=3.00; a++; ++a
+n=0
+for(i=0;i<2;++i) {
+    for(j=0;j<4;++j) {
+        if(j==3) break
+        n+=1
+    }
+}
+n
+""", 0o644),
+            ("quit-block", b"if(0) { quit; 98\n99\n", 0o644),
             ("stop", b'"quit worked\n"\nquit\n99\n', 0o644),
         ])
         for name, data, mode in files:
@@ -69,4 +91,4 @@ obase=A;10^\
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
-print("Guest bc arithmetic and input passed in both filesystem profiles")
+print("Guest bc arithmetic, control flow and input passed in both filesystem profiles")

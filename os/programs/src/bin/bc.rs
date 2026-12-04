@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{
-    bc::{Calculator, Input, Output},
+    bc::{Calculator, Error, Input, Output},
     io::{diagnostic, write_all},
     startup::Startup,
 };
@@ -72,17 +72,20 @@ fn process(fd: i32, path: &[u8], calculator: &mut Calculator, interactive: bool)
 }
 
 fn execute(calculator: &mut Calculator, statement: &[u8], path: &[u8], interactive: bool) -> Result<bool, ()> {
-    let result = match calculator.execute(statement) {
-        Ok(Output::None) => return Ok(false),
-        Ok(Output::Quit) => return Ok(true),
-        Ok(Output::Text(text)) => write_all(1, text),
-        Ok(Output::Number(number)) => write_number(number.as_bytes()),
+    let result = calculator.execute(statement, |output| {
+        let written = match output {
+            Output::Text(text) => write_all(1, text),
+            Output::Number(number) => write_number(number.as_bytes()),
+        };
+        written.map_err(|_| Error::Output)
+    });
+    match result {
+        Ok(quit) => Ok(quit),
         Err(error) => {
             diagnostic(NAME, path, error.message());
-            return if interactive { Ok(false) } else { Err(()) };
+            if interactive && error != Error::Output { Ok(false) } else { Err(()) }
         }
-    };
-    result.map(|()| false).map_err(|_| diagnostic(NAME, b"", b"cannot write result"))
+    }
 }
 
 fn write_number(mut bytes: &[u8]) -> Result<(), u32> {

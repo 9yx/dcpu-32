@@ -62,6 +62,10 @@ impl Number {
         u32::try_from(self.coefficient_at(0)).map_err(|_| Error::Range)
     }
 
+    pub fn is_nonzero(&self) -> bool {
+        self.coefficient.sign() != Sign::NoSign
+    }
+
     pub fn negate(mut self) -> Self {
         self.coefficient = -self.coefficient;
         self

@@ -5,6 +5,8 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use core::cmp::Ordering;
 
 mod number;
+mod statement;
+use statement::statement_list;
 use number::{Number, MAX_SCALE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub enum Error {
     Range,
     DivideByZero,
     Limit,
+    Output,
 }
 
 impl Error {
@@ -24,15 +27,14 @@ impl Error {
             Self::Range => b"number out of range",
             Self::DivideByZero => b"division by zero",
             Self::Limit => b"calculation exceeds resource limit",
+            Self::Output => b"cannot write result",
         }
     }
 }
 
 pub enum Output<'a> {
-    None,
     Number(String),
     Text(&'a [u8]),
-    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,25 +71,22 @@ impl Default for Calculator {
 }
 
 impl Calculator {
-    pub fn execute<'a>(&mut self, statement: &'a [u8]) -> Result<Output<'a>, Error> {
-        let mut tokens = Lexer(statement, 0);
-        match tokens.peek() {
-            Token::End => return Ok(Output::None),
-            Token::Name(b"quit") if matches!(tokens.next_then_peek(), Token::End) => return Ok(Output::Quit),
-            Token::Text(text) if matches!(tokens.next_then_peek(), Token::End) => return Ok(Output::Text(text)),
-            _ => (),
+    pub fn execute<'a>(
+        &mut self, source: &'a [u8], mut emit: impl FnMut(Output<'a>) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let mut tokens = Lexer(source, 0);
+        // quit is recognized even in a branch that would not execute.
+        let mut scan = tokens;
+        loop {
+            match scan.next() {
+                Token::Name(b"quit") => return Ok(true),
+                Token::End | Token::Invalid => break,
+                _ => (),
+            }
         }
-        let mut tokens = Lexer(statement, 0);
-        let expression = expression(&mut tokens, 0, 0)?;
-        if tokens.next() != Token::End {
-            return Err(Error::Syntax);
-        }
-        let result = self.evaluate(&expression)?;
-        if matches!(expression, Expression::Assign(..)) {
-            Ok(Output::None)
-        } else {
-            Ok(Output::Number(result.format(self.obase)))
-        }
+        let statements = statement_list(&mut tokens, Token::End, 0, false)?;
+        self.run_list(&statements, &mut emit)?;
+        Ok(false)
     }
 
     fn value(&self, variable: Variable) -> Number {
@@ -147,6 +146,12 @@ impl Calculator {
                     None => lhs.calculate(operator[0], rhs, self.scale),
                 }
             }
+            Increment(variable, operator, prefix) => {
+                let previous = self.value(*variable);
+                let changed = previous.clone().calculate(*operator, Number::integer(1), self.scale)?;
+                let assigned = self.assign(*variable, changed)?;
+                Ok(if *prefix { assigned } else { previous })
+            }
             Assign(variable, operator, rhs) => {
                 let rhs = match (variable, *operator, rhs.as_ref()) {
                     (Variable::InputBase | Variable::OutputBase, b"=", Literal(digits)) if digits.len() == 1 => {
@@ -172,6 +177,7 @@ enum Expression<'a> {
     Negate(Box<Self>),
     Call(&'a [u8], Box<Self>),
     Binary(&'a [u8], Box<Self>, Box<Self>),
+    Increment(Variable, u8, bool),
     Assign(Variable, &'a [u8], Box<Self>),
 }
 
@@ -189,10 +195,20 @@ fn expression<'a>(tokens: &mut Lexer<'a>, minimum: u8, depth: u8) -> Result<Expr
             Call(name, parenthesized(tokens, depth)?)
         }
         Token::Name(name) => Read(Variable::parse(name).ok_or(Error::Syntax)?),
+        Token::Symbol(operator @ (b"++" | b"--")) => {
+            let Token::Name(name) = tokens.next() else { return Err(Error::Syntax) };
+            let variable = Variable::parse(name).ok_or(Error::Syntax)?;
+            Increment(variable, operator[0], true)
+        }
         Token::Symbol(b"-") => Negate(Box::new(expression(tokens, 6, depth + 1)?)),
         Token::Symbol(b"(") => Group(parenthesized(tokens, depth)?),
         _ => return Err(Error::Syntax),
     };
+    if let Token::Symbol(operator @ (b"++" | b"--")) = tokens.peek() {
+        let Read(variable) = left else { return Err(Error::Syntax) };
+        tokens.next();
+        left = Increment(variable, operator[0], false);
+    }
     let mut operators = 0;
     while let Token::Symbol(operator) = tokens.peek() {
         let (precedence, associative) = match operator {
@@ -249,9 +265,12 @@ impl<'a> Lexer<'a> {
         copy.next()
     }
 
-    fn next_then_peek(&mut self) -> Token<'a> {
-        self.next();
-        self.peek()
+    fn expect(&mut self, symbol: &[u8]) -> Result<(), Error> {
+        if self.next() == Token::Symbol(symbol) {
+            Ok(())
+        } else {
+            Err(Error::Syntax)
+        }
     }
 
     fn next(&mut self) -> Token<'a> {
@@ -259,7 +278,9 @@ impl<'a> Lexer<'a> {
             return Token::Invalid;
         }
         self.1 += 1;
-        self.0 = self.0.trim_ascii_start();
+        while self.0.first().is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r')) {
+            self.0 = &self.0[1..];
+        }
         let Some(&first) = self.0.first() else { return Token::End };
         let digit = |byte: u8| byte.is_ascii_digit() || matches!(byte, b'A'..=b'F' | b'.');
         let (length, token) = if digit(first) {
@@ -272,7 +293,12 @@ impl<'a> Lexer<'a> {
             let Some(end) = self.0[1..].iter().position(|&byte| byte == b'"') else { return Token::Invalid };
             (end + 2, Token::Text(&self.0[1..end + 1]))
         } else {
-            let length = if self.0.get(1) == Some(&b'=') && b"+-*/%^=<>!".contains(&first) { 2 } else { 1 };
+            let pair = match self.0.get(1) {
+                Some(b'=') => b"+-*/%^=<>!".contains(&first),
+                Some(&second) => matches!(first, b'+' | b'-') && first == second,
+                None => false,
+            };
+            let length = 1 + usize::from(pair);
             (length, Token::Symbol(&self.0[..length]))
         };
         self.0 = &self.0[length..];
@@ -288,6 +314,8 @@ pub struct Input {
     quoted: bool,
     comment: bool,
     comment_star: bool,
+    parentheses: usize,
+    braces: usize,
 }
 
 impl Input {
@@ -313,8 +341,22 @@ impl Input {
                 self.comment = true;
                 return Ok(false);
             }
-            if matches!(byte, b'\n' | b';') {
+            // The lexer recognizes quit as soon as its final delimiter arrives,
+            // including while a block is still open.
+            if !byte.is_ascii_lowercase()
+                && self.statement.strip_suffix(b"quit").is_some_and(|prefix| {
+                    prefix.last().is_none_or(|previous| !previous.is_ascii_lowercase())
+                })
+            {
                 return Ok(true);
+            }
+            match byte {
+                b'(' => self.parentheses += 1,
+                b')' => self.parentheses = self.parentheses.saturating_sub(1),
+                b'{' => self.braces += 1,
+                b'}' => self.braces = self.braces.saturating_sub(1),
+                b'\n' if self.parentheses == 0 && self.braces == 0 => return Ok(true),
+                _ => (),
             }
         }
         if self.statement.len() == Self::LIMIT {
@@ -336,7 +378,7 @@ impl Input {
     }
 
     pub fn finish(&mut self) -> Result<&[u8], Error> {
-        if self.comment || self.quoted {
+        if self.comment || self.quoted || self.parentheses != 0 || self.braces != 0 {
             Err(Error::Syntax)
         } else {
             Ok(self.take())
