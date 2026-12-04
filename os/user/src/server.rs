@@ -2536,6 +2536,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ENOTDIR);
         }
         let directory = match file {
+            Node::TmpDevice(..) => return Err(ENOTDIR),
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
             Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::Remote(file),
             Node::Archive(_) | Node::Remote(..) => {
@@ -2926,7 +2927,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         match file {
             OpenFile::Filesystem(index) => {
                 let file = *self.files.file_ref(index);
-                if file.node.is_device_mount() && !file.node.is_directory() {
+                if file.node.is_device_stream() {
                     return Err(ESPIPE);
                 }
                 let allowed = if writing { file.can_write() } else { file.can_read() };
@@ -3192,7 +3193,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ESPIPE);
         };
         let file = self.files.file(index);
-        if file.fifo.is_some() || (file.node.is_device_mount() && !file.node.is_directory()) {
+        if file.fifo.is_some() || file.node.is_device_stream() {
             return Err(ESPIPE);
         }
         if file.node.is_directory() && !(whence == SEEK_SET || (whence == SEEK_CUR && offset == 0)) {

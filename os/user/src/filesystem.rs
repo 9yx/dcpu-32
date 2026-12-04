@@ -22,6 +22,7 @@ pub(crate) enum Node {
     Archive(File),
     Remote(Stat, Option<RemoteHandle>),
     Tmp(TmpNode),
+    TmpDevice(TmpNode, RemoteHandle),
 }
 
 /// Which metadata the pathname consumer needs from a remote mount.
@@ -509,12 +510,13 @@ impl Node {
             Self::Archive(file) => file.is_directory(),
             Self::Remote(stat, _) => stat.st_mode & S_IFMT == S_IFDIR,
             Self::Tmp(node) => node.is_directory(),
+            Self::TmpDevice(..) => false,
         }
     }
 
     pub(crate) fn tmp_pin(self) -> u32 {
         match self {
-            Self::Tmp(node) => node.pin(),
+            Self::Tmp(node) | Self::TmpDevice(node, _) => node.pin(),
             _ => 0,
         }
     }
@@ -538,6 +540,7 @@ impl Node {
     pub(crate) fn remote_handle(self) -> Option<RemoteHandle> {
         match self {
             Self::Remote(_, handle) => handle,
+            Self::TmpDevice(_, handle) => Some(handle),
             _ => None,
         }
     }
@@ -557,6 +560,10 @@ impl Node {
 
     pub(crate) fn is_device_mount(self) -> bool {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
+    }
+
+    pub(crate) fn is_device_stream(self) -> bool {
+        matches!(self, Self::TmpDevice(..)) || (self.is_device_mount() && !self.is_directory())
     }
 
     pub(crate) fn supports_synchronized_io(self, mode: u32) -> bool {
@@ -585,6 +592,8 @@ const TMP_PREFIX: &[u8] = b"tmp/";
 pub(crate) const DEV_MOUNT_ID: u32 = 5;
 pub(crate) const DEV_MOUNT: &[u8] = b"dev";
 pub(crate) const DEV_PREFIX: &[u8] = b"dev/";
+pub(crate) const NULL_RDEV: u32 = 0;
+pub(crate) const ENTROPY_RDEV: u32 = 0x0001_0001;
 const ROOT_END: u64 = 1 << 33;
 const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
 
@@ -593,7 +602,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, limit: VolumeLimit,
     ) -> Result<u32, u32> {
         let value = match node {
-            Node::Tmp(node) => node.path_limit(limit),
+            Node::Tmp(node) | Node::TmpDevice(node, _) => node.path_limit(limit),
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
                 crate::archive::path_limit(limit)
             }
@@ -610,7 +619,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn statvfs(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, live: u32,
     ) -> Result<crate::statvfs::StatVfs, u32> {
-        if let Node::Tmp(node) = node {
+        if let Node::Tmp(node) | Node::TmpDevice(node, _) = node {
             return self.temp().statvfs(node, live);
         }
         if matches!(node, Node::Archive(file) if !file.is_root() || self.remote.is_none()) {
@@ -953,7 +962,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
-            S_IFBLK | S_IFCHR if !node.is_device_mount() => return Err(ENXIO),
+            S_IFCHR if !node.is_device_mount() => {
+                let Node::Tmp(inode) = node else { return Err(ENXIO) };
+                return self.open_tmp_device(inode, access);
+            }
+            S_IFBLK if !node.is_device_mount() => return Err(ENXIO),
             S_IFIFO => {
                 let end = match access {
                     O_RDONLY => End::Read,
@@ -1009,6 +1022,25 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             _ => (),
         }
         Ok(OpenTarget::File(node))
+    }
+
+    fn open_tmp_device(&mut self, inode: TmpNode, access: u32) -> Result<OpenTarget, u32> {
+        if !matches!(access, O_RDONLY | O_WRONLY | O_RDWR) {
+            return Err(EACCES);
+        }
+        let number = self.temp().stat(inode)?.st_rdev;
+        let path: &[u8] = match number {
+            NULL_RDEV => b"dev/null",
+            ENTROPY_RDEV => b"dev/urandom",
+            _ => return Err(ENXIO),
+        };
+        let port = self.devices.as_deref_mut().ok_or(ENXIO)?;
+        let stat = port.stat(path).map_err(|error| if error == ENOENT { ENXIO } else { error })?;
+        if stat.st_mode & S_IFMT != S_IFCHR || stat.st_rdev != number {
+            return Err(ENXIO);
+        }
+        let handle = port.open_flags(path, stat, access)?.devices();
+        Ok(OpenTarget::File(Node::TmpDevice(inode, handle)))
     }
 
     fn open_remote(&mut self, stat: Stat, parent: Node, name: EntryName<'_>, flags: u32) -> Result<Node, u32> {
@@ -1165,6 +1197,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => file.is_symlink(),
             Node::Remote(stat, _) => stat.st_mode & S_IFMT == S_IFLNK,
             Node::Tmp(node) => self.temp().is_symlink(node),
+            Node::TmpDevice(..) => false,
         }
     }
 
@@ -1173,6 +1206,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => self.archive.read_link(file, output),
             Node::Remote(..) => self.mount(node.is_device_mount())?.read_link(path, output),
             Node::Tmp(node) => self.temp().read_link(node, output),
+            Node::TmpDevice(..) => Err(EINVAL),
         }
     }
 
@@ -1202,7 +1236,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Remote(..) if node.is_device_mount() && node.is_directory() => Err(EBUSY),
             Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
             _ if !directory && node.is_directory() => Err(EPERM),
-            Node::Tmp(_) => {
+            Node::Tmp(_) | Node::TmpDevice(..) => {
                 self.change_entry(credentials, parent, Some(node))?;
                 let Node::Tmp(parent) = parent else { return Err(ENOENT) };
                 self.temp().unlink_at(parent, name.basename()?, directory)
@@ -1306,7 +1340,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let stat = self.stat(node)?;
                 FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }
             }
-            Node::Tmp(node) => {
+            Node::Tmp(node) | Node::TmpDevice(node, _) => {
                 let stat = self.temp().stat(node)?;
                 FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }
             }
@@ -1351,7 +1385,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, mode: u32,
     ) -> Result<(), u32> {
         match node {
-            Node::Tmp(tmp) => {
+            Node::Tmp(tmp) | Node::TmpDevice(tmp, _) => {
                 let mode = credentials.change_mode(self.access(node)?, mode)?;
                 self.temp().chmod(tmp, mode)
             }
@@ -1368,7 +1402,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, uid: u32, gid: u32,
     ) -> Result<(), u32> {
         match node {
-            Node::Tmp(tmp) => {
+            Node::Tmp(tmp) | Node::TmpDevice(tmp, _) => {
                 let (uid, gid) = credentials.ownership(self.access(node)?, uid, gid)?;
                 self.temp().chown(tmp, uid, gid)
             }
@@ -1387,7 +1421,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if times == [TimeUpdate::Omit; 2] {
             return Ok(());
         }
-        let remote = if matches!(node, Node::Tmp(_)) {
+        let remote = if matches!(node, Node::Tmp(_) | Node::TmpDevice(..)) {
             None
         } else {
             Some(self.metadata_object(node, resolved)?)
@@ -1396,7 +1430,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if !subject.privileged() {
             subject.change_times(self.access(node)?, times)?;
         }
-        if let Node::Tmp(tmp) = node {
+        if let Node::Tmp(tmp) | Node::TmpDevice(tmp, _) = node {
             return self.temp().set_times(tmp, times);
         }
         let change = MetadataChange { times, ..MetadataChange::default() };
@@ -1442,7 +1476,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.mount(false)?.resize(handle, length)
             }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
-            Node::Tmp(_) => Err(EINVAL),
+            Node::Tmp(_) | Node::TmpDevice(..) => Err(EINVAL),
         }
     }
 
@@ -1491,7 +1525,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
         match node {
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => self.mount(false)?.sync(handle, data_only),
-            Node::Remote(..) => Err(EINVAL),
+            Node::Remote(..) | Node::TmpDevice(..) => Err(EINVAL),
             Node::Archive(_) => Ok(()),
             Node::Tmp(node) => self.temp().sync(node, data_only),
         }
@@ -1555,7 +1589,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
             }
             Node::Remote(stat, _) => Ok(stat),
-            Node::Tmp(node) => self.temp().stat(node),
+            Node::Tmp(node) | Node::TmpDevice(node, _) => self.temp().stat(node),
         }
     }
 
@@ -1714,8 +1748,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
-            Node::Remote(_, Some(handle)) => {
-                let result = self.mount(node.is_device_mount())?.read(handle, offset, output);
+            Node::Remote(_, Some(handle)) | Node::TmpDevice(_, handle) => {
+                let result = self.mount(handle.mount() != 0)?.read(handle, offset, output);
                 if node.is_pty() && result.is_ok() {
                     self.take_pty_events(handle);
                 }
@@ -1758,11 +1792,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn write(
         &mut self, node: Node, offset: u64, flags: u32, input: &[u8], limit: &mut FileSizeLimit,
     ) -> Result<(usize, u64), u32> {
-        if let Node::Remote(stat, Some(handle)) = node {
+        if let Some(handle) = node.remote_handle() {
             if input.is_empty() {
                 return Ok((0, offset));
             }
-            let devices = node.is_device_mount();
+            let devices = handle.mount() != 0;
             let port = self.mount(devices)?;
             // Only the POSIX service can mutate the root. Its requests run
             // serially, and F_SETFL changes append per open description.
@@ -1771,7 +1805,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             } else {
                 offset
             };
-            let input = if !devices && stat.st_mode & S_IFMT == S_IFREG {
+            let input = if !devices && matches!(node, Node::Remote(stat, _) if stat.st_mode & S_IFMT == S_IFREG) {
                 limit.clip(start, input)?
             } else {
                 input
@@ -1805,7 +1839,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.directory(handle, output),
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),
-            Node::Tmp(_) => Err(ENOTDIR),
+            Node::Tmp(_) | Node::TmpDevice(..) => Err(ENOTDIR),
         }
     }
 
@@ -1815,7 +1849,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let root = match node {
             Node::Archive(file) => file.is_root(),
             Node::Remote(stat, _) => !node.is_device_mount() && stat.st_ino == File::ROOT.inode(),
-            Node::Tmp(_) => false,
+            Node::Tmp(_) | Node::TmpDevice(..) => false,
         };
         if root && cursor == ROOT_END {
             return Ok((0, ROOT_END));
@@ -1840,7 +1874,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Tmp(node) if node.is_directory() => {
                 return self.temp().read_dir(node, cursor, output, File::ROOT.inode());
             }
-            Node::Tmp(_) => return Err(ENOTDIR),
+            Node::Tmp(_) | Node::TmpDevice(..) => return Err(ENOTDIR),
         };
         if root && at_end && output.len() - count >= DIRENT_BYTES {
             let inode = self.temp().stat(TmpNode::ROOT)?.st_ino;

@@ -8,8 +8,10 @@ dcpu32_programs::entry!(run);
 
 fn check_device_copy() -> i32 {
     use dcpu32_user::{
-        close, dirent::{DirEntry, DT_BLK, DT_CHR}, lstat, mknod, open, read_dir, seteuid,
-        stat::{S_IFBLK, S_IFCHR, S_IFMT}, ENXIO, EPERM, O_DIRECTORY, O_RDONLY,
+        close, dirent::{DirEntry, DT_BLK, DT_CHR}, dup, fchmod, fstat, lseek, lstat, mknod, open,
+        read_dir, seteuid, unlink, write,
+        stat::{S_IFBLK, S_IFCHR, S_IFMT}, EACCES, ENXIO, EPERM, ESPIPE,
+        O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET,
     };
 
     let child = fork().unwrap();
@@ -43,7 +45,8 @@ fn check_device_copy() -> i32 {
     }
     assert_eq!(lstat(b"block-copy").unwrap().st_rdev, disk_id);
     assert_eq!(open(b"block-copy", O_RDONLY), Err(ENXIO));
-    assert_ne!(lstat(b"/dev/null").unwrap().st_rdev, lstat(b"/dev/urandom").unwrap().st_rdev);
+    let random_id = lstat(b"/dev/urandom").unwrap().st_rdev;
+    assert_ne!(lstat(b"/dev/null").unwrap().st_rdev, random_id);
     let dir = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
     let mut entry = [DirEntry::EMPTY];
     let mut seen = 0;
@@ -57,6 +60,31 @@ fn check_device_copy() -> i32 {
     }
     assert_eq!(seen, 2);
     close(dir).unwrap();
+
+    let null = open(b"character-copy", O_RDWR).unwrap();
+    let node = lstat(b"character-copy").unwrap();
+    let opened = fstat(null).unwrap();
+    assert_eq!((opened.st_dev, opened.st_ino), (node.st_dev, node.st_ino));
+    assert_eq!(lseek(null, 0, SEEK_SET), Err(ESPIPE));
+    fchmod(null, 0o600).unwrap();
+    assert_eq!(lstat(b"character-copy").unwrap().st_mode, S_IFCHR | 0o600);
+    assert_eq!(lstat(b"/dev/null").unwrap().st_mode, S_IFCHR | 0o666);
+    seteuid(1000).unwrap();
+    assert_eq!(open(b"character-copy", O_RDONLY), Err(EACCES));
+    seteuid(0).unwrap();
+    let alias = dup(null).unwrap();
+    unlink(b"character-copy").unwrap();
+    close(null).unwrap();
+    mknod(b"character-copy", S_IFCHR | 0o600, random_id).unwrap();
+    let unlinked = fstat(alias).unwrap();
+    assert_eq!((unlinked.st_ino, unlinked.st_nlink, unlinked.st_rdev), (node.st_ino, 0, node.st_rdev));
+    assert_eq!(write(alias, b"discard"), Ok(7));
+    assert_eq!(read(alias, &mut [0; 8]), Ok(0));
+    close(alias).unwrap();
+    assert_eq!(open(b"character-copy", O_WRONLY), Err(EACCES));
+    let entropy = open(b"character-copy", O_RDONLY).unwrap();
+    assert_eq!(read(entropy, &mut [0; 16]), Ok(16));
+    close(entropy).unwrap();
     0
 }
 

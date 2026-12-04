@@ -2,7 +2,7 @@
 
 use super::{pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, StatFs, Tree};
 use crate::{
-    dirent::{DT_CHR, DT_DIR}, pty::PtyControl, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    dirent::{DT_CHR, DT_DIR}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -64,7 +64,8 @@ impl DeviceNode {
         stat.st_rdev = match self {
             Self::Tty => TTY_RDEV,
             Self::Console => CONSOLE_RDEV,
-            Self::Entropy => 0x0001_0001,
+            Self::Null => NULL_RDEV,
+            Self::Entropy => ENTROPY_RDEV,
             _ => 0,
         };
         stat

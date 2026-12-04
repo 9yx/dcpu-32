@@ -28,7 +28,7 @@ impl WorkingDirectory {
         match node {
             Node::Archive(_) => Self::Archive(node, path),
             Node::Remote(stat, _) => Self::Archive(Node::Remote(stat, None), path),
-            Node::Tmp(node) => Self::Temporary(node),
+            Node::Tmp(node) | Node::TmpDevice(node, _) => Self::Temporary(node),
         }
     }
 
