@@ -309,12 +309,17 @@ fn check_pathconf() {
     let directory = open(b"/docs", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(pathconf(b"/shortcut", PC_NAME_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_NAME_MAX), Ok(Some(100)));
+    assert_eq!(pathconf(b"/shortcut", PC_TEXTDOMAIN_MAX), Ok(Some(97)));
+    assert_eq!(fpathconf(directory, PC_TEXTDOMAIN_MAX), Ok(Some(97)));
     let sectors = dcpu32_user::fstatvfs(directory).unwrap().f_blocks;
     assert_eq!(fpathconf(directory, PC_LINK_MAX), Ok(Some(sectors as i32)));
     assert_eq!(fpathconf(directory, PC_SYMLINK_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_FILESIZEBITS), Ok(Some(37)));
     assert_eq!(fpathconf(directory, PC_TIMESTAMP_RESOLUTION), Ok(Some(1_000_000_000)));
     assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(Some(255)));
+    assert_eq!(pathconf(b"/tmp", PC_TEXTDOMAIN_MAX), Ok(Some(252)));
+    assert_eq!(pathconf(b"/missing", PC_TEXTDOMAIN_MAX), Err(ENOENT));
+    assert_eq!(pathconf(b"/docs/first-note.txt", PC_TEXTDOMAIN_MAX), Err(EINVAL));
     assert_eq!(pathconf(b"/tmp", PC_LINK_MAX), Ok(Some(18)));
     assert_eq!(fpathconf(directory, PC_PATH_MAX), Ok(Some(PATH_MAX as i32)));
     assert_eq!(pathconf(b"/tmp", PC_NO_TRUNC), Ok(Some(1)));
@@ -335,6 +340,7 @@ fn check_pathconf() {
     let errno = ffi::__dcpu_errno_location();
     unsafe { errno.write(ENOENT as i32) };
     assert_eq!(unsafe { ffi::pathconf(c"/docs".as_ptr(), PC_NAME_MAX) }, 100);
+    assert_eq!(ffi::fpathconf(directory, PC_TEXTDOMAIN_MAX), 97);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     assert_eq!(ffi::fpathconf(reader, PC_ASYNC_IO), -1);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);

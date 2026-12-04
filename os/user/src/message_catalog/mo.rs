@@ -1,6 +1,7 @@
 //! GNU MO revision 0 in either byte order.
 mod plural;
 
+pub(crate) const FILE_SUFFIX: &[u8] = b".mo";
 const MAGIC: u32 = 0x9504_12de;
 const HEADER: usize = 28;
 const ENTRY: usize = 8;

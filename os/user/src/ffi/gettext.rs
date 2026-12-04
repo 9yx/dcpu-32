@@ -257,7 +257,9 @@ fn locate(
         if MessageName::new(locale).is_none() {
             continue;
         }
-        let path = path_from_parts(&mut path, &[directory, b"/", locale, b"/", category, b"/", domain, b".mo"]);
+        let path = path_from_parts(
+            &mut path, &[directory, b"/", locale, b"/", category, b"/", domain, message_catalog::mo::FILE_SUFFIX],
+        );
         if let Some(path) = path {
             if let Ok(catalog) = state.catalog(path) {
                 return Ok(catalog);
