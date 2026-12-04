@@ -546,6 +546,7 @@ fn full_length_flag(flags: i32) -> i32 {
 #[cfg(target_arch = "dcpu32")]
 pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Result<usize, u32> {
     if bytes.len() > DATAGRAM_MAX {
+        crate::pthread::cancellation::pthread_testcancel();
         return Err(EMSGSIZE);
     }
     sendmsg_to(fd, &[bytes], &[], flags, address)
@@ -658,12 +659,13 @@ pub fn shutdown(fd: i32, how: i32) -> Result<(), u32> {
 /// Send bytes on a connected socket. Packet sockets send one complete record.
 #[cfg(target_arch = "dcpu32")]
 pub fn send(fd: i32, bytes: &[u8], flags: i32) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR) != 0 {
         return Err(EOPNOTSUPP);
     }
     let capped = if bytes.len() > IO_BUFFER_MAX { SOCKET_SEND_CAPPED } else { 0 };
     let eor = if flags & MSG_EOR != 0 { SOCKET_SEND_EOR } else { 0 };
-    let operation = SOCKET_SEND | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | capped | eor) as u32) << 16);
+    let operation = SOCKET_SEND | CANCELLABLE_IO | (((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | capped | eor) as u32) << 16);
     if bytes.is_empty() {
         return call([operation, fd as u32, 0, 0]).map(|count| count as usize);
     }
@@ -690,13 +692,14 @@ pub(crate) unsafe fn recv_into(
         return Err(EINVAL);
     }
     let peek = flags & MSG_PEEK;
-    let operation = SOCKET_RECV | (((peek | nonblocking_flag(flags) | full_length_flag(flags)) as u32) << 16);
-    if len == 0 {
-        return call([operation, fd as u32, 0, 0]).map(|count| (count & !READ_PIPE) as usize);
-    }
-    if flags & MSG_WAITALL != 0 && peek == 0 {
+    if len != 0 && flags & MSG_WAITALL != 0 && peek == 0 {
         let vector = IoVec { iov_base: buffer.cast(), iov_len: len };
         return unsafe { recvmsg_raw(fd, &vector, 1, flags, &mut []) }.map(|result| result.bytes);
+    }
+    crate::pthread::cancellation::pthread_testcancel();
+    let operation = SOCKET_RECV | CANCELLABLE_IO | (((peek | nonblocking_flag(flags) | full_length_flag(flags)) as u32) << 16);
+    if len == 0 {
+        return call([operation, fd as u32, 0, 0]).map(|count| (count & !READ_PIPE) as usize);
     }
     let size = len.min(IO_BUFFER_MAX);
     let count = restart_deferred(|| unsafe { call_buffer(operation, fd, buffer, size) })?;

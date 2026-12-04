@@ -12,6 +12,7 @@ use super::{
 use crate::{
     client::restart_deferred,
     protocol::{
+        CANCELLABLE_IO,
         SOCKET_RECORD, SOCKET_RECV, SOCKET_RECV_UNTIMED, SOCKET_RECV_UNTIL, SOCKET_RIGHTS_CLOEXEC, SOCKET_RIGHTS_CLOFORK,
         SOCKET_RECVFROM, SOCKET_RIGHTS_SHIFT, SOCKET_SEND, SOCKET_SENDTO, SOCKET_SEND_EOR, SOCKET_VECTOR,
     },
@@ -152,6 +153,7 @@ unsafe fn submit(
 pub(crate) unsafe fn sendmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32],
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     let operation = send_operation(SOCKET_SEND, flags, rights.len())?;
     let prefix = IoVec { iov_base: rights.as_ptr().cast_mut().cast(), iov_len: core::mem::size_of_val(rights) };
@@ -164,6 +166,7 @@ pub(crate) unsafe fn sendmsg_raw(
 pub(crate) unsafe fn sendmsg_to_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32], address: &[u8],
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     let operation = send_operation(SOCKET_SENDTO, flags, rights.len())?;
     let mut metadata = [0; DATAGRAM_METADATA_MAX];
@@ -191,7 +194,7 @@ fn send_operation(operation: u32, flags: i32, count: usize) -> Result<u32, u32> 
     }
     let eor = if flags & MSG_EOR != 0 { SOCKET_SEND_EOR } else { 0 };
     let flags = ((flags & MSG_NOSIGNAL | nonblocking_flag(flags) | eor) as u32) | ((count as u32) << SOCKET_RIGHTS_SHIFT);
-    Ok(operation | SOCKET_VECTOR | (flags << 16))
+    Ok(operation | CANCELLABLE_IO | SOCKET_VECTOR | (flags << 16))
 }
 
 const RECEIVE_FLAGS: i32 = MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_CMSG_CLOFORK | MSG_TRUNC;
@@ -201,7 +204,7 @@ fn receive_operation(operation: u32, flags: i32, capacity: usize, wait_flag: i32
         | ((capacity as u32) << SOCKET_RIGHTS_SHIFT)
         | u32::from(flags & MSG_CMSG_CLOEXEC != 0) * SOCKET_RIGHTS_CLOEXEC as u32
         | u32::from(flags & MSG_CMSG_CLOFORK != 0) * SOCKET_RIGHTS_CLOFORK as u32;
-    operation | SOCKET_VECTOR | (flags << 16)
+    operation | CANCELLABLE_IO | SOCKET_VECTOR | (flags << 16)
 }
 
 fn received_message(words: Message, capacity: usize, prefix: usize) -> Result<(ReceivedMessage, bool), u32> {
@@ -219,6 +222,7 @@ fn received_message(words: Message, capacity: usize, prefix: usize) -> Result<(R
 pub(crate) unsafe fn recvmsg_from_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
 ) -> Result<(ReceivedMessage, Option<DatagramAddress>), u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     if flags & !RECEIVE_FLAGS != 0 {
         return Err(EOPNOTSUPP);
@@ -245,6 +249,7 @@ pub(crate) unsafe fn recvmsg_from_raw(
 pub(crate) unsafe fn recvmsg_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
 ) -> Result<ReceivedMessage, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = validate_vectors(vectors, count)?;
     if flags & !RECEIVE_FLAGS != 0 {
         return Err(EOPNOTSUPP);
