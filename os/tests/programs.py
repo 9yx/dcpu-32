@@ -2071,6 +2071,17 @@ test ! -e deep && pwd
 cd /tmp
 cp /large regular
 check-cwd --same-file-bytes /large regular && pwd
+cp /short /dev/null
+check-cwd --arguments "$?"
+mkfifo channel
+cat channel >streamed &
+receiver=$!
+cp /large channel
+copied=$?
+if test "$copied" -ne 0; then kill "$receiver"; fi
+wait "$receiver"
+check-cwd --arguments "$copied" "$?"
+check-cwd --same-file-bytes /large streamed && pwd
 ln regular alias
 cp regular alias
 check-cwd --arguments "$?"
@@ -2110,8 +2121,8 @@ check-cwd --arguments "$?"
 test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
 """
             copy_volume = temp / "cp.ustar"
-            copy_programs = {name: programs[name] for name in ("bin/sh", "bin/test", "bin/touch", "bin/check-cwd")}
-            for name in ("cp", "chmod", "ln", "mkdir", "rm"):
+            copy_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/test", "bin/touch", "bin/check-cwd")}
+            for name in ("cp", "chmod", "ln", "mkdir", "mkfifo", "rm"):
                 copy_programs[f"bin/{name}"] = (args.bins / name).read_bytes()
             disk(copy_volume, copy_programs, {
                 "copy-main": copy_main, "large": bytes(range(256)) * 40, "short": b"short\x00\xff\n",
@@ -2119,7 +2130,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
             })
             commands = b"sh /copy-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /copy-main\n/tmp\ncp: regular: source and destination are the same file\n[1]\n/tmp\n"
+            expected = (b"$ sh /copy-main\n/tmp\n[0]\n[0]\n[0]\n/tmp\ncp: regular: source and destination are the same file\n[1]\n/tmp\n"
                         b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
                         b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n/tmp\n/tmp\n/tmp\n"
                         b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"

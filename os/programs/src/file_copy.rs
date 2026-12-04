@@ -6,7 +6,7 @@ use dcpu32_user::{
     AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
     SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
-    stat::{Stat, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
+    stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,7 +180,7 @@ impl Copier {
     }
 
     fn regular(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>, follow: bool) -> CopyResult<()> {
-        if dst.is_some_and(|dst| dst.st_mode & S_IFMT != S_IFREG) {
+        if dst.is_some_and(|dst| !matches!(dst.st_mode & S_IFMT, S_IFREG | S_IFIFO | S_IFCHR | S_IFBLK)) {
             return Err(Error::Unsupported);
         }
         let dangling = dst.is_none() && fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW)
@@ -201,11 +201,20 @@ impl Copier {
                 if identity(opened) == identity(source) {
                     return Err(Error::Same);
                 }
-                if opened.st_mode & S_IFMT != S_IFREG || expected.is_some_and(|id| id != identity(opened)) {
+                if expected.is_some_and(|id| id != identity(opened)) {
                     return Err(Error::Changed);
                 }
-                ftruncate(to, 0)?;
-                self.copy_contents(from, to, source.st_size)?;
+                match opened.st_mode & S_IFMT {
+                    S_IFREG => {
+                        ftruncate(to, 0)?;
+                        self.copy_contents(from, to, source.st_size)?;
+                    }
+                    S_IFIFO | S_IFCHR | S_IFBLK if expected.is_some() => {
+                        // Streams receive every byte, including zeros in sparse extents.
+                        self.copy_data(from, to, i64::MAX)?;
+                    }
+                    _ => return Err(Error::Changed),
+                }
                 if self.options.preserve {
                     self.metadata(pair.target, preserve(to, src, self.moving))?;
                 }
