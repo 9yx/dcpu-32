@@ -62,7 +62,7 @@ mod poll;
 mod terminal_io;
 use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
-use terminal_io::{OutputWait, TerminalRead};
+use terminal_io::{OutputWait, TerminalRead, TerminalWrite};
 
 
 /// Whether a reply should deliver SIGPIPE to its caller.
@@ -165,13 +165,14 @@ struct TaskTransfer {
     stream_deadline: Option<u64>,
     internet_wait: Option<InternetWait>,
     socket_wait: Option<SocketWait>,
+    terminal_write: Option<TerminalWrite>,
 }
 
 impl TaskTransfer {
     const fn new() -> Self {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
-            fifo_wait: None, file_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None,
+            fifo_wait: None, file_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None, terminal_write: None,
         }
     }
 
@@ -184,6 +185,7 @@ impl TaskTransfer {
         self.stream_deadline = None;
         self.clear_internet_wait(files);
         self.clear_socket_wait(files);
+        self.terminal_write = None;
         if let Some(wait) = self.file_wait.take() { wait.release(files); }
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
@@ -791,11 +793,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             match process.descriptors.get(fd) {
                 Err(errno) => return Some([errno, 0, 0, 0]),
-                Ok(file) if !matches!(operation, READ | READ_BUFFER | READ_VECTOR)
-                    && self.files.terminal_access(file).is_some() => {
-                    // Console writes still use the process slot.
-                    return Some([ENOSYS, 0, 0, 0]);
-                }
                 Ok(_) => (),
             }
         }
@@ -1088,6 +1085,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.pending_fifo &= !(1 << endpoint_slot);
             self.pending_io &= !(1 << endpoint_slot);
             self.terminal_drainers &= !(1 << endpoint_slot);
+            self.terminal_writers &= !(1 << endpoint_slot);
             self.terminal_waiters &= !(1 << endpoint_slot);
             self.terminal_reads[endpoint_slot].release(&mut self.files);
             transfer.endpoint = caller;
@@ -1276,6 +1274,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             scratch: self.scratch,
             terminal: &mut self.terminal,
             output_wait: None,
+            terminal_buffer: transfer.pipe.internet_buffer(),
             network: &mut self.network,
             fs: &mut self.fs,
         };
@@ -1319,8 +1318,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return None;
         }
         match request_context.output_wait {
-            Some(OutputWait::Write) if !sibling => {
-                self.terminal_writers |= 1 << slot;
+            Some(OutputWait::Write(write)) => {
+                transfer.pipe.hold(write.file, &mut self.files);
+                transfer.terminal_write = Some(write);
+                self.terminal_writers |= 1 << endpoint_slot;
                 None
             }
             Some(OutputWait::Drain) => {
@@ -1400,6 +1401,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         self.pending_fifo &= !(1 << slot);
                         self.pending_io &= !(1 << slot);
                         self.terminal_drainers &= !(1 << slot);
+                        self.terminal_writers &= !(1 << slot);
                         self.terminal_waiters &= !(1 << slot);
                         self.terminal_reads[slot].release(&mut self.files);
                         self.finish_file_releases();
@@ -1425,6 +1427,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.pending_fifo &= !(1 << endpoint_slot);
                 self.pending_io &= !(1 << endpoint_slot);
                 self.terminal_drainers &= !(1 << endpoint_slot);
+                self.terminal_writers &= !(1 << endpoint_slot);
                 self.terminal_waiters &= !(1 << endpoint_slot);
                 self.terminal_reads[endpoint_slot].release(&mut self.files);
             }
@@ -1485,6 +1488,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
+            if transfer.terminal_write.take().is_some() {
+                self.terminal_writers &= !(1 << slot);
+                transfer.pipe.reset(&mut self.files);
+                self.finish_file_releases();
+                return true;
+            }
             if self.terminal_waiters & (1 << slot) != 0 {
                 self.terminal_waiters &= !(1 << slot);
                 self.terminal_reads[slot].release(&mut self.files);
@@ -1530,10 +1539,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if self.processes[slot].pid != pid {
             return false;
         }
-        let terminal = self.terminal_writers & (1 << slot) != 0;
-        self.terminal_writers &= !(1 << slot);
         self.pending_io &= !(1 << slot);
-        self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid)) || terminal
+        self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
     }
 
     #[inline]
@@ -2010,6 +2017,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
     output_wait: Option<OutputWait>,
+    terminal_buffer: &'a mut [u8],
     network: &'a mut Option<&'ram mut dyn NetworkPort>,
     fs: &'a mut FileSystem<'ram, D>,
 }
@@ -2039,7 +2047,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         let handle = self.files.terminal_handle(file);
                         return Self::send_terminal(self.fs, self.terminal, handle, input, &mut put);
                     }
-                    return Ok(count as u32);
+                    self.terminal_buffer[..count].copy_from_slice(input);
+                    self.output_wait = Some(OutputWait::Write(TerminalWrite { file, count }));
+                    return Ok(0);
                 }
                 match file {
                     OpenFile::Filesystem(index) => Self::write_file(
@@ -3601,6 +3611,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                         return Err(EBADF);
                     }
                     if !self.can_write_terminal(caller, file, size)? {
+                        let count = size.min(self.terminal_buffer.len());
+                        (self.copy_input)(caller, &mut self.terminal_buffer[..count])?;
+                        self.output_wait = Some(OutputWait::Write(TerminalWrite { file, count }));
                         return Ok(0);
                     }
                     None
@@ -3893,7 +3906,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if self.files.is_nonblocking(file) {
             return Err(crate::EAGAIN);
         }
-        self.output_wait = Some(OutputWait::Write);
         Ok(false)
     }
 

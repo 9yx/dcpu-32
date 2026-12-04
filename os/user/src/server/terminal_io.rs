@@ -19,8 +19,14 @@ enum Delivery {
 
 #[derive(Clone, Copy)]
 pub(super) enum OutputWait {
-    Write,
+    Write(TerminalWrite),
     Drain,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TerminalWrite {
+    pub(super) file: OpenFile,
+    pub(super) count: usize,
 }
 
 #[cfg(test)]
@@ -582,15 +588,23 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         let slot = ready.trailing_zeros() as usize;
         let bit = 1 << slot;
-        let caller = if self.terminal_drainers & bit != 0 {
-            self.transfers[slot].endpoint
+        let transfer = &mut self.transfers[slot];
+        let caller = transfer.endpoint;
+        if let Some(write) = transfer.terminal_write.take() {
+            self.terminal_writers &= !bit;
+            let handle = self.files.terminal_handle(write.file);
+            let input = &transfer.pipe.internet_buffer()[..write.count];
+            let reply = super::Request::<D>::send_terminal(
+                &mut self.fs, &mut self.terminal, handle, input, &mut put,
+            ).map_or_else(|errno| [errno, 0, 0, 0], |count| [0, count, 0, 0]);
+            transfer.pipe.release_hold(&mut self.files);
+            self.finish_file_releases();
+            Some((caller, reply))
         } else {
-            self.processes[slot].pid
-        };
-        self.terminal_writers &= !bit;
-        self.terminal_drainers &= !bit;
-        // None of the deferred request's arguments or grant have been consumed.
-        Some((caller, [RESTART_DEFERRED, 0, 0, 0]))
+            self.terminal_drainers &= !bit;
+            // A deferred drain has not consumed its arguments or grant.
+            Some((caller, [RESTART_DEFERRED, 0, 0, 0]))
+        }
     }
 
     pub(super) fn begin_terminal_read(

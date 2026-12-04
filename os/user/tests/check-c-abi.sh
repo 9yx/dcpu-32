@@ -1115,6 +1115,8 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
             printf '%s\n' '<155> UTC probe[1]: 19 details Permission denied %m' '<140> UTC probe[1]: worker\x0aesc\x1b' '<11> UTC guest: default tag' 'syslog ok' 'console: stopped' | cmp - "$tmp/log"
         elif [ "$name" = pthread-cancel-terminal ] || [ "$name" = pthread-cancel-console-read ]; then
             printf 'A\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        elif [ "$name" = pthread-cancel-console-write ]; then
+            printf 'worker output\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         else
             printf '%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         fi
