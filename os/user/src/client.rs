@@ -145,51 +145,15 @@ pub fn pread(fd: i32, bytes: &mut [u8], offset: i64) -> Result<usize, u32> {
 /// The destination must be writable for len bytes and may be uninitialized.
 #[cfg(target_arch = "dcpu32")]
 pub(crate) unsafe fn pread_into(fd: i32, buffer: *mut u8, len: usize, offset: i64) -> Result<usize, u32> {
-    if offset < 0 {
-        return Err(crate::EINVAL);
-    }
-    let mut frame = [0; dcpu32_os_abi::IO_BUFFER_MAX];
-    let mut done = 0;
-    loop {
-        let size = (len - done).min(frame.len());
-        let Some(position) = offset.checked_add(done as i64) else {
-            return if done == 0 { Err(crate::EOVERFLOW) } else { Ok(done) };
-        };
-        frame[..4].copy_from_slice(&fd.to_le_bytes());
-        frame[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-        frame[8..PREAD_HEADER].copy_from_slice(&position.to_le_bytes());
-        let count = match crate::transport::call_exchange_buffer(
-            PREAD_BUFFER, &mut frame[..size.max(PREAD_HEADER)], PREAD_HEADER,
-        ) {
-            Ok(count) if count <= size => count,
-            _ if done != 0 => return Ok(done),
-            Ok(_) => return Err(EIO),
-            Err(errno) => return Err(errno),
-        };
-        if count != 0 {
-            unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), buffer.add(done), count) };
-        }
-        done += count;
-        if done == len || count < size {
-            return Ok(done);
-        }
-    }
+    let vector = crate::uio::IoVec { iov_base: buffer.cast(), iov_len: len };
+    unsafe { crate::uio::positioned_raw(fd, &vector, 1, offset, false) }
 }
 
-/// Write at an absolute offset. A transfer may be shortened to the IPC limit.
+/// Write at an absolute offset without changing the open description's cursor.
 #[cfg(target_arch = "dcpu32")]
 pub fn pwrite(fd: i32, bytes: &[u8], offset: i64) -> Result<usize, u32> {
-    if offset < 0 {
-        return Err(crate::EINVAL);
-    }
-    let mut frame = [0; dcpu32_os_abi::IO_BUFFER_MAX];
-    let count = bytes.len().min(frame.len() - PWRITE_HEADER);
-    frame[..PWRITE_HEADER].copy_from_slice(&offset.to_le_bytes());
-    frame[PWRITE_HEADER..PWRITE_HEADER + count].copy_from_slice(&bytes[..count]);
-    let written = crate::transport::call_read_buffer(
-        PWRITE_BUFFER, fd as u32, &frame[..PWRITE_HEADER + count],
-    )?;
-    if written > count { Err(EIO) } else { Ok(written) }
+    let vector = crate::uio::IoVec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    unsafe { crate::uio::positioned_raw(fd, &vector, 1, offset, true) }
 }
 
 /// Reads a batch of directory entries. Returns the number of entries,

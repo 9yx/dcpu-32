@@ -4,7 +4,7 @@
 
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, POSITIONED_VECTOR, PREFIXED_VECTOR, SERVER_PID};
 use dcpu32_user::{
-    close, dup, exit, fcntl, fork, lseek, open_mode, pipe, preadv, pwritev, read, readv, unlink, waitpid, write, writev,
+    close, dup, exit, fcntl, fork, lseek, open_mode, pipe, pread, preadv, pwrite, pwritev, read, readv, unlink, waitpid, write, writev,
     ffi, tcgetattr, tcsetattr, termios::{ECHO, TCSANOW}, uio::{IoVec, IOV_MAX}, EAGAIN, EBADF, F_SETFL, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
     ESPIPE, O_APPEND, PIPE_BUF, SEEK_CUR, SEEK_SET,
 };
@@ -29,6 +29,7 @@ fn run() -> i32 {
     assert_eq!(writev(1, &[b"" as &[u8]; IOV_MAX + 1]), Err(EINVAL));
     assert_eq!(writev(-1, &[b""]), Err(EBADF));
     file_vectors();
+    positioned_scalar();
     positioned_vectors();
     prefixed_vectors();
     file_size::check(b"/tmp/file-size-limit");
@@ -158,6 +159,29 @@ fn prefixed_vectors() {
     assert_eq!(payload_out, payload);
     close(reader).unwrap();
     close(writer).unwrap();
+}
+
+fn positioned_scalar() {
+    let name = b"/tmp/positioned-scalar";
+    let fd = open_mode(name, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o600).unwrap();
+    let alias = dup(fd).unwrap();
+    let source = [0x5a; RECORD];
+    let mut target = [0; RECORD];
+    assert_eq!(write(fd, b"head"), Ok(4));
+    assert_eq!(lseek(fd, 1, SEEK_SET), Ok(1));
+    assert_eq!(pwrite(alias, &source, 2), Ok(RECORD));
+    assert_eq!(unsafe { ffi::pread(fd, target.as_mut_ptr().cast(), target.len(), 2) }, RECORD as isize);
+    assert_eq!(target, source);
+    assert_eq!(unsafe { ffi::pwrite(alias, source.as_ptr().cast(), source.len(), 0) }, RECORD as isize);
+    assert_eq!(pread(fd, &mut target, 0), Ok(RECORD));
+    assert_eq!(target, source);
+    assert_eq!(lseek(alias, 0, SEEK_CUR), Ok(1));
+    assert_eq!(pread(fd, &mut target, RECORD as i64), Ok(2));
+    assert_eq!(unsafe { ffi::pread(fd, core::ptr::null_mut(), 0, 0) }, 0);
+    assert_eq!(unsafe { ffi::pwrite(alias, core::ptr::null(), 0, 0) }, 0);
+    close(alias).unwrap();
+    close(fd).unwrap();
+    unlink(name).unwrap();
 }
 
 fn positioned_vectors() {
