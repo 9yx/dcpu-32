@@ -482,6 +482,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tabs"
+test = false
+bench = false
+
+[[bin]]
 name = "stty"
 test = false
 bench = false

@@ -9,19 +9,43 @@ pub(crate) fn tab_padding(column: usize, width: NonZeroUsize) -> usize {
     width - column % width
 }
 
-/// Parse each decimal position. The caller supplies storage for the list.
-pub fn tab_positions(list: &[u8]) -> impl Iterator<Item = Option<NonZeroUsize>> + '_ {
+fn words(list: &[u8]) -> impl Iterator<Item = &[u8]> {
     list.split(|byte| matches!(byte, b',' | b' ' | b'\t'))
         .filter(|word| !word.is_empty())
-        .map(|word| {
-            let position = word.iter().try_fold(0usize, |position, &byte| {
-                if !byte.is_ascii_digit() {
-                    return None;
-                }
-                position.checked_mul(10)?.checked_add(usize::from(byte - b'0'))
-            })?;
-            NonZeroUsize::new(position)
-        })
+}
+
+fn decimal(word: &[u8]) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(word.iter().try_fold(0usize, |position, &byte| {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        position.checked_mul(10)?.checked_add(usize::from(byte - b'0'))
+    })?)
+}
+
+/// Parse each decimal position. The caller supplies storage for the list.
+pub fn tab_positions(list: &[u8]) -> impl Iterator<Item = Option<NonZeroUsize>> + '_ {
+    words(list).map(decimal)
+}
+
+/// Parse terminal positions in ascending order, applying increments to the previous stop.
+pub fn terminal_positions(list: &[u8]) -> impl Iterator<Item = Option<usize>> + '_ {
+    let mut previous = 0usize;
+    words(list).map(move |word| {
+        let position = if let Some(increment) = word.strip_prefix(b"+") {
+            if previous == 0 {
+                return None;
+            }
+            previous.checked_add(decimal(increment)?.get())?
+        } else {
+            decimal(word)?.get()
+        };
+        if position <= previous {
+            return None;
+        }
+        previous = position;
+        Some(position)
+    })
 }
 
 #[derive(Default)]
