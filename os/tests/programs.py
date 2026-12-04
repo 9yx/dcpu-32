@@ -2082,6 +2082,21 @@ if test "$copied" -ne 0; then kill "$receiver"; fi
 wait "$receiver"
 check-cwd --arguments "$copied" "$?"
 check-cwd --same-file-bytes /large streamed && pwd
+cp /short empty
+cp /dev/null empty
+test -f empty && test ! -s empty && pwd
+cp -R channel channel-copy
+test -p channel-copy && pwd
+ln -s channel channel-link
+cat /large >channel &
+sender=$!
+cp channel-link received
+copied=$?
+if test "$copied" -ne 0; then kill "$sender"; fi
+wait "$sender"
+check-cwd --arguments "$copied" "$?"
+check-cwd --same-file-bytes /large received && pwd
+rm -f channel channel-copy channel-link streamed empty received
 ln regular alias
 cp regular alias
 check-cwd --arguments "$?"
@@ -2130,7 +2145,8 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
             })
             commands = b"sh /copy-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /copy-main\n/tmp\n[0]\n[0]\n[0]\n/tmp\ncp: regular: source and destination are the same file\n[1]\n/tmp\n"
+            expected = (b"$ sh /copy-main\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
+                        b"cp: regular: source and destination are the same file\n[1]\n/tmp\n"
                         b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
                         b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n/tmp\n/tmp\n/tmp\n"
                         b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"

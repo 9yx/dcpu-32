@@ -98,8 +98,9 @@ impl Copier {
             return Err(Error::Changed);
         }
         let kind = src.st_mode & S_IFMT;
-        let physical = kind != S_IFREG;
-        let dst = match fstatat(pair.target_dir, pair.target, if physical { AT_SYMLINK_NOFOLLOW } else { 0 }) {
+        let contents = kind == S_IFREG || (!self.options.recursive && stream_kind(kind));
+        let flags = if contents { 0 } else { AT_SYMLINK_NOFOLLOW };
+        let dst = match fstatat(pair.target_dir, pair.target, flags) {
             Ok(info) => Some(info),
             Err(ENOENT) => None,
             Err(error) => return Err(error.into()),
@@ -107,10 +108,12 @@ impl Copier {
         if dst.is_some_and(|dst| identity(src) == identity(dst)) {
             return Err(Error::Same);
         }
+        if contents {
+            return self.contents(pair, src, dst, follow);
+        }
         match kind {
             S_IFDIR if self.options.recursive => self.directory(pair, src, dst, follow, ancestors),
             S_IFDIR => Err(Error::SourceDirectory),
-            S_IFREG => self.regular(pair, src, dst, follow),
             S_IFLNK if !follow => self.symbolic(pair, src, dst),
             S_IFIFO if self.options.recursive => self.fifo(pair, src, dst),
             _ => Err(Error::Unsupported),
@@ -179,8 +182,8 @@ impl Copier {
         })
     }
 
-    fn regular(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>, follow: bool) -> CopyResult<()> {
-        if dst.is_some_and(|dst| !matches!(dst.st_mode & S_IFMT, S_IFREG | S_IFIFO | S_IFCHR | S_IFBLK)) {
+    fn contents(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>, follow: bool) -> CopyResult<()> {
+        if dst.is_some_and(|dst| dst.st_mode & S_IFMT != S_IFREG && !stream_kind(dst.st_mode)) {
             return Err(Error::Unsupported);
         }
         let dangling = dst.is_none() && fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW)
@@ -192,7 +195,7 @@ impl Copier {
         let from = openat(pair.source_dir, pair.source, flags, 0)?;
         with_fd(from, |from| {
             let source = fstat(from)?;
-            if identity(source) != identity(src) || source.st_mode & S_IFMT != S_IFREG {
+            if identity(source) != identity(src) || source.st_mode & S_IFMT != src.st_mode & S_IFMT {
                 return Err(Error::Changed);
             }
             let (to, expected) = self.open_target(pair, dst, self.permissions(src), dangling)?;
@@ -204,16 +207,17 @@ impl Copier {
                 if expected.is_some_and(|id| id != identity(opened)) {
                     return Err(Error::Changed);
                 }
-                match opened.st_mode & S_IFMT {
-                    S_IFREG => {
-                        ftruncate(to, 0)?;
-                        self.copy_contents(from, to, source.st_size)?;
-                    }
-                    S_IFIFO | S_IFCHR | S_IFBLK if expected.is_some() => {
-                        // Streams receive every byte, including zeros in sparse extents.
-                        self.copy_data(from, to, i64::MAX)?;
-                    }
-                    _ => return Err(Error::Changed),
+                let regular_target = opened.st_mode & S_IFMT == S_IFREG;
+                if regular_target {
+                    ftruncate(to, 0)?;
+                } else if expected.is_none() || !stream_kind(opened.st_mode) {
+                    return Err(Error::Changed);
+                }
+                if regular_target && source.st_mode & S_IFMT == S_IFREG {
+                    self.copy_contents(from, to, source.st_size)?;
+                } else {
+                    // Streams receive every byte, including zeros in sparse extents.
+                    self.copy_data(from, to, i64::MAX)?;
                 }
                 if self.options.preserve {
                     self.metadata(pair.target, preserve(to, src, self.moving))?;
@@ -376,6 +380,10 @@ pub fn copy_for_move(pair: Pair<'_>, source: Stat) -> bool {
 }
 
 fn identity(info: Stat) -> Identity { (info.st_dev, info.st_ino) }
+
+fn stream_kind(mode: u32) -> bool {
+    matches!(mode & S_IFMT, S_IFIFO | S_IFCHR | S_IFBLK)
+}
 
 pub fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
     let Some(end) = path.iter().rposition(|&byte| byte != b'/').map(|index| index + 1) else {
