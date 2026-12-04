@@ -101,10 +101,11 @@ impl<'a, D: Device> TcpExport<'a, D> {
         storage: &'a mut [SocketStorage<'a>],
         receive: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         transmit: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+        port_entropy: fn() -> Result<u16, u32>,
     ) -> Self {
         let listen_ipv4 = interface.ipv4_addr().unwrap_or(Ipv4Addr::UNSPECIFIED);
         let listen_ipv6 = interface.ipv6_addr().unwrap_or(Ipv6Addr::UNSPECIFIED);
-        Self { sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6), udp: None, interface, identity: None, device, now: Instant::from_micros(0) }
+        Self { sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6, port_entropy), udp: None, interface, identity: None, device, now: Instant::from_micros(0) }
     }
 
     pub fn with_identity(mut self, identity: InterfaceInfo) -> Self {
@@ -126,8 +127,8 @@ impl<'a, D: Device> TcpExport<'a, D> {
     }
 
     /// Enable UDP in the same socket set. Storage must include UDP_SESSIONS extra slots.
-    pub fn with_udp(mut self, buffers: &'a mut UdpBuffers, port_entropy: fn() -> Result<u16, u32>) -> Self {
-        self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers, port_entropy));
+    pub fn with_udp(mut self, buffers: &'a mut UdpBuffers) -> Self {
+        self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers, self.sessions.port_entropy));
         self
     }
 
@@ -660,7 +661,7 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx);
+        let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx, || Ok(0));
         let clone = Node::Clone(IpVersion::Ipv4);
         assert!(matches!(export.open_io(clone, O_RDWR, 0), Err(EPERM)));
         let control = export.open_io(clone, O_RDWR, 7).unwrap();

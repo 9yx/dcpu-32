@@ -6,14 +6,13 @@ use smoltcp::{
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
     wire::{IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpVersion},
 };
-use crate::address_family::{Family, wildcard};
+use crate::{address_family::{Family, wildcard}, ephemeral::find_port};
 
 pub const UDP_SESSIONS: usize = 4;
 pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
 use dcpu32_user::socket::IPV6_UDP_PAYLOAD_MAX;
 const QUEUE_PACKETS: usize = 4;
 const QUEUE_BYTES: usize = QUEUE_PACKETS * UDP_PAYLOAD_MAX;
-const FIRST_EPHEMERAL: u16 = 49152;
 
 pub struct UdpBuffers {
     ingress: [[u8; UDP_PAYLOAD_MAX]; UDP_SESSIONS],
@@ -224,9 +223,7 @@ impl<'a> Sessions<'a> {
                 && !(reuseaddr && other.reuseaddr)
         });
         let port = if port == 0 {
-            let start = FIRST_EPHEMERAL | (self.port_entropy)()?;
-            (start..=u16::MAX).chain(FIRST_EPHEMERAL..start)
-                .find(|port| !busy(*port, false)).ok_or(EADDRINUSE)?
+            find_port((self.port_entropy)()?, |port| busy(port, false))?
         } else if busy(port, entry.reuseaddr) {
             return Err(EADDRINUSE);
         } else {
@@ -355,6 +352,7 @@ impl<'a> Sessions<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ephemeral::FIRST_PORT;
     use smoltcp::iface::SocketStorage;
 
     #[test]
@@ -373,7 +371,7 @@ mod tests {
         let automatic = sessions.allocate(IpVersion::Ipv4, 1).unwrap();
         sessions.reuseaddr(automatic, Some(true)).unwrap();
         sessions.bind(&mut sockets, automatic, ipv4, 0).unwrap();
-        assert_eq!(sessions.local(automatic).unwrap().port, FIRST_EPHEMERAL);
+        assert_eq!(sessions.local(automatic).unwrap().port, FIRST_PORT);
 
         let native_ipv6 = sessions.allocate(IpVersion::Ipv6, 1).unwrap();
         sessions.bind(&mut sockets, native_ipv6, ipv6, 0).unwrap();
@@ -382,7 +380,7 @@ mod tests {
         let dual_stack = sessions.allocate(IpVersion::Ipv6, 1).unwrap();
         sessions.v6only(dual_stack, Some(false)).unwrap();
         sessions.bind(&mut sockets, dual_stack, ipv6, 0).unwrap();
-        assert_eq!(sessions.local(dual_stack).unwrap().port, FIRST_EPHEMERAL + 1);
+        assert_eq!(sessions.local(dual_stack).unwrap().port, FIRST_PORT + 1);
     }
 
     #[test]
@@ -396,7 +394,7 @@ mod tests {
 
         assert_eq!(sessions.bind(&mut sockets, socket, address, 0), Err(EAGAIN));
         assert_eq!(sessions.local(socket).unwrap().port, 0);
-        sessions.bind(&mut sockets, socket, address, FIRST_EPHEMERAL).unwrap();
-        assert_eq!(sessions.local(socket).unwrap().port, FIRST_EPHEMERAL);
+        sessions.bind(&mut sockets, socket, address, FIRST_PORT).unwrap();
+        assert_eq!(sessions.local(socket).unwrap().port, FIRST_PORT);
     }
 }

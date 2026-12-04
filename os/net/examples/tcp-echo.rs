@@ -25,6 +25,14 @@ mod guest {
         fn getentropy(buffer: *mut c_void, length: usize) -> c_int;
     }
 
+    fn port_entropy() -> Result<u16, u32> {
+        let mut bytes = [0; 2];
+        if unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            return Err(EIO);
+        }
+        Ok(u16::from_ne_bytes(bytes))
+    }
+
     fn now() -> Instant {
         let time = clock_gettime(CLOCK_MONOTONIC).unwrap();
         Instant::from_micros(time.tv_sec * 1_000_000 + i64::from(time.tv_nsec) / 1000)
@@ -57,7 +65,7 @@ mod guest {
         let rx = unsafe { &mut *core::ptr::addr_of_mut!(RX) };
         let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
-        let export = TcpExport::new(iface, device, &mut storage, rx, tx);
+        let export = TcpExport::new(iface, device, &mut storage, rx, tx, port_entropy);
         let mut session = Session::new(export, 1536);
         let mut frame = [0; 1536];
         let mut response = [0; 1536];

@@ -8,11 +8,10 @@ use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
-use crate::address_family::{Family, wildcard};
+use crate::{address_family::{Family, wildcard}, ephemeral::find_port};
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
-const EPHEMERAL: u16 = 49152;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
@@ -51,6 +50,7 @@ pub(crate) struct Readiness {
 
 pub(crate) struct Sessions<'a> {
     pub sockets: SocketSet<'a>,
+    pub(crate) port_entropy: fn() -> Result<u16, u32>,
     entries: [Entry; SESSIONS],
     next: u32,
     listen_ipv4: Ipv4Addr,
@@ -65,6 +65,7 @@ impl<'a> Sessions<'a> {
         tx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         listen_ipv4: Ipv4Addr,
         listen_ipv6: Ipv6Addr,
+        port_entropy: fn() -> Result<u16, u32>,
     ) -> Self {
         let mut sockets = SocketSet::new(storage);
         let mut buffers = rx.iter_mut().zip(tx.iter_mut());
@@ -73,7 +74,7 @@ impl<'a> Sessions<'a> {
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
             Entry { handle, id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4), local: None, started: false, receive_closed: false, nodelay: false, reuseaddr: false, announcing: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
-        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6, additional_bindings: [None; 2] }
+        Self { sockets, port_entropy, entries, next: 1, listen_ipv4, listen_ipv6, additional_bindings: [None; 2] }
     }
 
     pub fn add_listen_binding(
@@ -235,9 +236,8 @@ impl<'a> Sessions<'a> {
     }
 
     fn ephemeral_port(&self, family: Family, address: Option<IpAddress>) -> Result<u16, u32> {
-        (EPHEMERAL..EPHEMERAL + SESSIONS as u16)
-            .find(|&port| !self.binding_busy(0, family, IpListenEndpoint { addr: address, port }, false))
-            .ok_or(EADDRINUSE)
+        find_port((self.port_entropy)()?, |port|
+            self.binding_busy(0, family, IpListenEndpoint { addr: address, port }, false))
     }
 
     pub fn bind(&mut self, id: u32, address: Option<IpAddress>, port: u16) -> Result<(), u32> {
@@ -679,13 +679,34 @@ impl<'a> Sessions<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ephemeral::FIRST_PORT;
+
+    #[test]
+    fn automatic_binding_uses_entropy_and_wraps_at_the_end_of_the_range() {
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut sessions = Sessions::new(
+            &mut storage, &mut rx, &mut tx, Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST, || Ok(u16::MAX),
+        );
+        let first = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
+        let second = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
+        let ipv6 = sessions.allocate(IpVersion::Ipv6, 7).unwrap();
+        for id in [first, second, ipv6] {
+            sessions.reuseaddr(id, Some(true)).unwrap();
+            sessions.bind(id, None, 0).unwrap();
+        }
+        assert_eq!(sessions.endpoint(first, false).unwrap().port, u16::MAX);
+        assert_eq!(sessions.endpoint(second, false).unwrap().port, FIRST_PORT);
+        assert_eq!(sessions.endpoint(ipv6, false).unwrap().port, u16::MAX);
+    }
 
     #[test]
     fn binding_reserves_a_port_before_connect_or_listen_and_releases_it_on_close() {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED, || Ok(0));
         let first = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         let other = sessions.allocate(IpVersion::Ipv4, 8).unwrap();
         assert_eq!(sessions.endpoint(first, false).unwrap().port, 0);
@@ -709,7 +730,7 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED, || Ok(0));
         let listener = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         let other = sessions.allocate(IpVersion::Ipv4, 8).unwrap();
         sessions.listen(listener, 8080).unwrap();
@@ -729,7 +750,7 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED, || Ok(0));
         let occupied = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         let listener = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         sessions.listen_queue(listener, 8080, 2).unwrap();
@@ -758,7 +779,7 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED, || Ok(0));
         for id in 1..=SESSIONS as u32 {
             assert_eq!(sessions.allocate(IpVersion::Ipv4, 7), Ok(id));
         }

@@ -7,10 +7,10 @@ import sys
 import tempfile
 import time
 
-from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, FIN, PSH, RST, SYN, receive_tcp, tcp_frame, wait_for, wait_for_output
+from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, FIN, PSH, RST, SYN, receive_tcp, receive_tcp_segment, tcp_frame, wait_for, wait_for_output
 
 
-def receive_syn(peer, guest, local, remote):
+def receive_syn(peer, guest, remote):
     deadline = time.monotonic() + 5
     request = (
         b"\xff" * 6 + GUEST_MAC + b"\x08\x06"
@@ -32,10 +32,12 @@ def receive_syn(peer, guest, local, remote):
         if frame.startswith(request) and frame[38:42] == HOST_IP:
             peer.sendto(reply, guest)
             continue
-        syn = receive_tcp(frame, remote, source_port=local)
-        if syn is not None and (syn[2] & (SYN | ACK)) == SYN:
-            return (syn[0] + 1) & 0xFFFFFFFF
-    raise AssertionError(f"TCP SYN from guest port {local} did not arrive")
+        syn = receive_tcp_segment(frame, remote)
+        if syn is not None and (syn[3] & (SYN | ACK)) == SYN:
+            local, sequence, _, _, _ = syn
+            assert 49152 <= local <= 65535
+            return local, (sequence + 1) & 0xFFFFFFFF
+    raise AssertionError(f"TCP SYN to port {remote} did not arrive")
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -58,29 +60,30 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
     ) as process:
         try:
             wait_for_output(process, b"POSIX connect blocking ready\n")
-            acknowledged = receive_syn(peer, guest, 49152, 8080)
-            syn_ack = tcp_frame(8080, 2000, acknowledged, SYN | ACK, destination_port=49152)
+            first_port, acknowledged = receive_syn(peer, guest, 8080)
+            syn_ack = tcp_frame(8080, 2000, acknowledged, SYN | ACK, destination_port=first_port)
 
             def read_ack(frame):
-                packet = receive_tcp(frame, 8080, source_port=49152)
+                packet = receive_tcp(frame, 8080, source_port=first_port)
                 return packet if packet is not None and packet[1] == 2001 and packet[2] == ACK else None
 
             wait_for(peer, guest, syn_ack, read_ack)
             wait_for_output(process, b"POSIX shutdown receive ready\n")
 
             def read_after_shutdown(frame):
-                packet = receive_tcp(frame, 8080, source_port=49152)
+                packet = receive_tcp(frame, 8080, source_port=first_port)
                 return packet if packet is not None and packet[3] else None
 
-            discard = tcp_frame(8080, 2001, acknowledged, ACK | PSH, b"discard", destination_port=49152)
+            discard = tcp_frame(8080, 2001, acknowledged, ACK | PSH, b"discard", destination_port=first_port)
             seq, ack, flags, payload = wait_for(peer, guest, discard, read_after_shutdown)
             assert (seq, ack, payload) == (acknowledged, 2008, b"after RD")
             assert not flags & (FIN | RST)
             peer.sendto(tcp_frame(8080, ack, (seq + len(payload)) & 0xFFFFFFFF,
-                                  ACK, destination_port=49152), guest)
+                                  ACK, destination_port=first_port), guest)
             wait_for_output(process, b"POSIX connect refusal ready\n")
-            acknowledged = receive_syn(peer, guest, 49153, 8081)
-            reset = tcp_frame(8081, 0, acknowledged, RST | ACK, destination_port=49153)
+            second_port, acknowledged = receive_syn(peer, guest, 8081)
+            assert second_port != first_port
+            reset = tcp_frame(8081, 0, acknowledged, RST | ACK, destination_port=second_port)
             peer.sendto(reset, guest)
             out, errors = process.communicate(timeout=6)
         finally:

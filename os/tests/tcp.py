@@ -39,6 +39,13 @@ def tcp_frame(port, sequence, acknowledged, flags, payload=b"", *, destination_p
 
 
 def receive_tcp(frame, port, *, source_port=DESTINATION_PORT):
+    segment = receive_tcp_segment(frame, port)
+    if segment is not None and segment[0] == source_port:
+        return segment[1:]
+    return None
+
+
+def receive_tcp_segment(frame, port):
     if frame[:14] != HOST_MAC + GUEST_MAC + b"\x08\x00":
         return None
     ip = frame[14:]
@@ -50,9 +57,9 @@ def receive_tcp(frame, port, *, source_port=DESTINATION_PORT):
     pseudo = GUEST_IP + HOST_IP + struct.pack("!BBH", 0, 6, len(tcp))
     assert checksum(pseudo + tcp) == 0
     source, destination, sequence, acknowledged, offset, flags = struct.unpack_from("!HHIIBB", tcp)
-    if (source, destination) != (source_port, port):
+    if destination != port:
         return None
-    return sequence, acknowledged, flags, tcp[(offset >> 4) * 4:]
+    return source, sequence, acknowledged, flags, tcp[(offset >> 4) * 4:]
 
 
 def wait_for_output(process, marker):

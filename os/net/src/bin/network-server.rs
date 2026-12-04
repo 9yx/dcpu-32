@@ -77,10 +77,10 @@ mod guest {
         let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP) };
         let mut storage = [SocketStorage::EMPTY; 3 * SESSIONS + UDP_SESSIONS];
         let identity = InterfaceInfo::new(1, b"eth0").unwrap();
-        let export = TcpExport::new(interface, device, &mut storage, rx, tx)
+        let export = TcpExport::new(interface, device, &mut storage, rx, tx, port_entropy)
             .with_additional_tcp_binding(link_local.into(), link_local_rx, link_local_tx)
             .with_additional_tcp_binding(ipv4.into(), ipv4_rx, ipv4_tx)
-            .with_udp(udp, port_entropy)
+            .with_udp(udp)
             .with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
         let mut input = [0; FRAME_BYTES];

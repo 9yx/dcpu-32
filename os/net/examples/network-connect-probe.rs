@@ -10,7 +10,7 @@ mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
         close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
-        socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, recv, send,
+        socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, listen, recv, send,
             setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
             SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
         poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
@@ -26,6 +26,13 @@ mod guest {
     fn run() -> i32 {
         let local = Ipv4Addr::new(10, 77, 0, 2);
         let remote = Ipv4Addr::new(10, 77, 0, 1);
+        let listener = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        listen(listener, 1).unwrap();
+        let listener_address = getsockname_ipv4(listener).unwrap();
+        assert!(listener_address.ip().is_unspecified());
+        assert!(listener_address.port() >= 49152);
+        close(listener).unwrap();
+
         let first = socket(AF_INET, SOCK_STREAM, 0).unwrap();
         setsockopt(first, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
         write(1, b"POSIX connect blocking ready\n").unwrap();
@@ -33,11 +40,13 @@ mod guest {
         assert_eq!(unsafe { connect(first, address.as_ptr().cast(), address.len() as c_uint) }, 0);
         let peer = SocketAddrV4::new(remote, 8080);
         assert_eq!(getpeername_ipv4(first), Ok(peer));
-        assert_eq!(getsockname_ipv4(first), Ok(SocketAddrV4::new(local, 49152)));
+        let first_local = getsockname_ipv4(first).unwrap();
+        assert_eq!(*first_local.ip(), local);
+        assert!(first_local.port() >= 49152);
         assert_eq!(connect_ipv4(first, peer), Err(EISCONN));
         let overlapping = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
         setsockopt(overlapping, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
-        bind_ipv4(overlapping, SocketAddrV4::new(local, 49152)).unwrap();
+        bind_ipv4(overlapping, first_local).unwrap();
         assert_eq!(connect_ipv4(overlapping, peer), Err(EADDRNOTAVAIL));
         assert_eq!(getpeername_ipv4(overlapping), Err(ENOTCONN));
         close(overlapping).unwrap();
@@ -77,7 +86,10 @@ mod guest {
         assert_eq!(ready[0].revents, POLLHUP);
         assert_eq!(select(survivor + 1, None, None, Some(&mut exceptions), immediate), Ok(0));
         assert!(!exceptions.contains(survivor));
-        assert_eq!(getsockname_ipv4(survivor), Ok(SocketAddrV4::new(local, 49153)));
+        let second_local = getsockname_ipv4(survivor).unwrap();
+        assert_eq!(*second_local.ip(), local);
+        assert!(second_local.port() >= 49152);
+        assert_ne!(second_local.port(), first_local.port());
         close(survivor).unwrap();
         shutdown(first, SHUT_RDWR).unwrap();
         assert_eq!(recv(first, &mut bytes, 0), Ok(0));

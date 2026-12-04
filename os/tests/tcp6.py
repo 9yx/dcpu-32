@@ -13,11 +13,18 @@ def tcp6_frame(source, destination, sequence, ack, flags, data=b"", *, guest_ip=
 
 
 def read_segment(frame, source, destination, *, flags=0, payload=False, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
+    packet = receive_tcp6_segment(frame, destination, guest_ip=guest_ip, host_ip=host_ip)
+    if packet is not None and packet[0] == source and packet[3] & flags == flags and (not payload or packet[4]):
+        return packet[1:]
+    return None
+
+
+def receive_tcp6_segment(frame, destination, *, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
     segment = guest_ipv6_payload(frame, 6, guest_ip=guest_ip, host_ip=host_ip)
     if segment is None:
         return None
     local, remote, seq, ack, offset, observed = struct.unpack_from("!HHIIBB", segment)
     data = segment[(offset >> 4) * 4:]
-    if (local, remote) != (source, destination) or observed & flags != flags or payload and not data:
+    if remote != destination:
         return None
-    return seq, ack, observed, data
+    return local, seq, ack, observed, data

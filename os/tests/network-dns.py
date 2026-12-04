@@ -10,13 +10,12 @@ import tarfile
 import tempfile
 import time
 
-from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, PSH, SYN, receive_tcp, tcp_frame, wait_for, wait_for_output
-from tcp6 import read_segment, tcp6_frame
+from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, PSH, SYN, receive_tcp, receive_tcp_segment, tcp_frame, wait_for, wait_for_output
+from tcp6 import read_segment, receive_tcp6_segment, tcp6_frame
 from udp import guest_ipv6_payload, prime_arp, prime_ipv6, udp_frame, udp6_frame
 
 
 DNS_PORT = 53
-CLIENT_PORT = 49152
 
 
 def receive_udp_query(peer, guest, ipv6, **ipv6_addresses):
@@ -58,15 +57,10 @@ def record(owner, kind, value):
 
 
 def tcp_answer(peer, guest, question, ipv6, **ipv6_addresses):
-    def receive(frame):
-        if ipv6:
-            return read_segment(frame, CLIENT_PORT, DNS_PORT, **ipv6_addresses)
-        return receive_tcp(frame, DNS_PORT, source_port=CLIENT_PORT)
-
-    def response(sequence, acknowledged, flags, payload=b""):
-        if ipv6:
-            return tcp6_frame(DNS_PORT, CLIENT_PORT, sequence, acknowledged, flags, payload, **ipv6_addresses)
-        return tcp_frame(DNS_PORT, sequence, acknowledged, flags, payload, destination_port=CLIENT_PORT)
+    if ipv6:
+        receive_syn = partial(receive_tcp6_segment, destination=DNS_PORT, **ipv6_addresses)
+    else:
+        receive_syn = partial(receive_tcp_segment, port=DNS_PORT)
 
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -74,12 +68,25 @@ def tcp_answer(peer, guest, question, ipv6, **ipv6_addresses):
             frame, sender = peer.recvfrom(1514)
         except TimeoutError:
             continue
-        packet = receive(frame) if sender == guest else None
-        if packet is not None and packet[2] & (SYN | ACK) == SYN:
+        packet = receive_syn(frame) if sender == guest else None
+        if packet is not None and packet[3] & (SYN | ACK) == SYN:
             break
     else:
         raise AssertionError("DNS truncation did not trigger a TCP connection")
-    client = (packet[0] + 1) & 0xFFFFFFFF
+    client_port, sequence, _, _, _ = packet
+    assert 49152 <= client_port <= 65535
+    client = (sequence + 1) & 0xFFFFFFFF
+
+    def receive(frame):
+        if ipv6:
+            return read_segment(frame, client_port, DNS_PORT, **ipv6_addresses)
+        return receive_tcp(frame, DNS_PORT, source_port=client_port)
+
+    def response(sequence, acknowledged, flags, payload=b""):
+        if ipv6:
+            return tcp6_frame(DNS_PORT, client_port, sequence, acknowledged, flags, payload, **ipv6_addresses)
+        return tcp_frame(DNS_PORT, sequence, acknowledged, flags, payload, destination_port=client_port)
+
     server = 9000
     syn_ack = response(server, client, SYN | ACK)
     server += 1
