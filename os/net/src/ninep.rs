@@ -53,7 +53,7 @@ impl Node {
 
     fn read_only(self) -> bool {
         matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::Events(_)
-            | Self::Udp(UdpNode::Local(_) | UdpNode::Events(_)))
+            | Self::Udp(UdpNode::Local(_) | UdpNode::Remote(_) | UdpNode::Events(_)))
     }
 
     fn id(self) -> Option<u32> {
@@ -93,6 +93,31 @@ impl<'a, D: Device> TcpExport<'a, D> {
         self.interface.poll(now, &mut self.device, &mut self.sessions.sockets);
         self.now = now;
         self.sessions.maintain(now);
+        if let Some(udp) = &self.udp {
+            udp.maintain(&mut self.sessions.sockets);
+        }
+    }
+
+    fn udp_control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
+        let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
+        let udp = self.udp.as_mut().ok_or(ENOENT)?;
+        let sockets = &mut self.sessions.sockets;
+        match (words.next(), words.next(), words.next()) {
+            (Some("bind"), Some(endpoint), None) => {
+                let (address, port) = address_and_port(endpoint)?;
+                if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
+                    return Err(EADDRNOTAVAIL);
+                }
+                udp.bind(sockets, id, address, port)
+            }
+            (Some("connect"), Some(endpoint), None) => {
+                let (address, port) = address_and_port(endpoint)?;
+                let source = self.interface.get_source_address_ipv4(&address);
+                udp.connect(sockets, id, core::net::SocketAddrV4::new(address, port), source)
+            }
+            (Some("disconnect"), None, None) => udp.disconnect(id),
+            _ => Err(EINVAL),
+        }
     }
 
     fn control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
@@ -195,7 +220,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         };
         let mut stat = Stat::device(DEVICE, self.qid(node).path, mode);
         stat.st_size = match node {
-            Node::Local(_) | Node::Remote(_) | Node::Udp(UdpNode::Local(_)) => ENDPOINT_BYTES as i64,
+            Node::Local(_) | Node::Remote(_) | Node::Udp(UdpNode::Local(_) | UdpNode::Remote(_)) => ENDPOINT_BYTES as i64,
             Node::ConnectResult(_) => 4,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
@@ -265,7 +290,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     }
 
     fn close(&mut self, node: Node) {
-        if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Events(id)) = node {
+        if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Remote(id) | UdpNode::Events(id)) = node {
             if let Some(sessions) = &mut self.udp {
                 sessions.close(&mut self.sessions.sockets, id);
             }
@@ -299,8 +324,13 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 udp::encode_endpoint(address, &mut endpoint);
                 &endpoint
             }
+            Node::Udp(UdpNode::Remote(id)) => {
+                let address = self.udp.as_ref().ok_or(ENOENT)?.remote(id)?;
+                udp::encode_endpoint(address, &mut endpoint);
+                &endpoint
+            }
             Node::Udp(UdpNode::Events(id)) => {
-                let (read, write) = self.udp.as_ref().ok_or(ENOENT)?.readiness(&self.sessions.sockets, id)?;
+                let (read, write) = self.udp.as_ref().ok_or(ENOENT)?.readiness(&mut self.sessions.sockets, id)?;
                 event_bytes = udp::events(read, write);
                 &event_bytes
             }
@@ -344,15 +374,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn write(&mut self, node: Node, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
-            Node::Udp(UdpNode::Control(id)) if offset == 0 => {
-                let line = str::from_utf8(input).map_err(|_| EINVAL)?;
-                let (address, port) = address_and_port(line.strip_prefix("bind ").ok_or(EINVAL)?)?;
-                if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
-                    return Err(EADDRNOTAVAIL);
-                }
-                self.udp.as_ref().ok_or(ENOENT)?.bind(&mut self.sessions.sockets, id, address, port)?;
-                Ok(input.len())
-            }
+            Node::Udp(UdpNode::Control(id)) if offset == 0 => self.udp_control(id, input).map(|()| input.len()),
             Node::Udp(UdpNode::Data(id)) if offset == 0 => {
                 let (peer, bytes) = udp::split_record(input)?;
                 self.udp.as_ref().ok_or(ENOENT)?.send(&mut self.sessions.sockets, id, peer, bytes)?;

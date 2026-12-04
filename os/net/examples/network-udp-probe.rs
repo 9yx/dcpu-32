@@ -9,15 +9,16 @@ fn main() {}
 mod guest {
     use core::{ffi::c_void, net::{Ipv4Addr, SocketAddrV4}, ptr};
     use dcpu32_user::{
-        close, dup, write, EAGAIN, EDESTADDRREQ, EMSGSIZE, EOPNOTSUPP,
-        ffi::{recvfrom, recvmsg, sendmsg, sendto, MsgHdr},
+        close, dup, write, EAGAIN, EDESTADDRREQ, EMSGSIZE, ENOTCONN, EOPNOTSUPP,
+        ffi::{connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, MsgHdr},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         select::Timeval,
-        socket::{bind_ipv4, getsockname_ipv4, getsockopt, listen, recvfrom_ipv4, recvmsg_from_ipv4,
+        socket::{bind_ipv4, connect_ipv4, disconnect_datagram, getpeername_ipv4, getsockname_ipv4, getsockopt,
+            listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
             send, sendmsg_to_ipv4, sendto_ipv4, setsockopt_timeval, socket, AF_INET, IPV4_UDP_PAYLOAD_MAX,
             IPPROTO_UDP, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET, SO_RCVTIMEO, SO_TYPE},
         time::monotonic_micros,
-        uio::{readv, IoVec},
+        uio::{readv, writev, IoVec},
     };
 
     dcpu32_user::entry!(run);
@@ -27,6 +28,57 @@ mod guest {
     }
 
     static READ_ONLY: [u8; 8] = [0xff; 8];
+
+    fn connected_io(fd: i32, alias: i32, local: SocketAddrV4, first: SocketAddrV4) {
+        let local_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let other_ip = Ipv4Addr::new(10, 77, 0, 1);
+        let second = SocketAddrV4::new(other_ip, 32001);
+        let ephemeral = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        connect_ipv4(ephemeral, first).unwrap();
+        assert_eq!(getsockname_ipv4(ephemeral), Ok(SocketAddrV4::new(local_ip, 49152)));
+        disconnect_datagram(ephemeral).unwrap();
+        assert_eq!(getsockname_ipv4(ephemeral), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 49152)));
+        close(ephemeral).unwrap();
+
+        connect_ipv4(fd, first).unwrap();
+        assert_eq!(getsockname_ipv4(alias), Ok(SocketAddrV4::new(local_ip, local.port())));
+        assert_eq!(getpeername_ipv4(alias), Ok(first));
+        assert_eq!(send(alias, b"send", 0), Ok(4));
+        assert_eq!(write(alias, b"write"), Ok(5));
+        assert_eq!(write(alias, b"long write path"), Ok(15));
+        assert_eq!(writev(alias, &[b"vec", b"tor"]), Ok(6));
+        assert_eq!(send_message(alias, &[b"mes", b"sage"], 0), Ok(7));
+        assert_eq!(send(alias, b"", 0), Ok(0));
+        assert_eq!(send(alias, &[0; IPV4_UDP_PAYLOAD_MAX + 1], 0), Err(EMSGSIZE));
+        assert_eq!(sendto_ipv4(alias, b"explicit", 0, second), Ok(8));
+        assert_eq!(getpeername_ipv4(alias), Ok(first));
+
+        setsockopt_timeval(alias, SOL_SOCKET, SO_RCVTIMEO, Timeval { tv_sec: 0, tv_usec: 0 }).unwrap();
+        let mut event = [PollFd::new(alias, POLLIN)];
+        write(1, b"POSIX UDP filter ready\n").unwrap();
+        assert_eq!(poll(&mut event, 100), Ok(0));
+        write(1, b"POSIX UDP filter checked\n").unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(recvfrom_ipv4(alias, &mut bytes, MSG_PEEK), Ok((5, first)));
+        assert_eq!(&bytes[..5], b"first");
+
+        connect_ipv4(alias, second).unwrap();
+        assert_eq!(getpeername_ipv4(fd), Ok(second));
+        assert_eq!(poll(&mut event, 0), Ok(0));
+        write(1, b"POSIX UDP reassociated\n").unwrap();
+        assert_eq!(recvfrom_ipv4(fd, &mut bytes, MSG_PEEK), Ok((6, second)));
+        assert_eq!(&bytes[..6], b"second");
+        let unspecified = 0u16;
+        assert_eq!(unsafe { c_connect(fd, ptr::from_ref(&unspecified).cast(), 2) }, 0);
+        assert_eq!(getpeername_ipv4(alias), Err(ENOTCONN));
+        assert_eq!(getsockname_ipv4(alias), Ok(local));
+        assert_eq!(recvfrom_ipv4(alias, &mut bytes, 0), Ok((6, second)));
+        assert_eq!(&bytes[..6], b"second");
+        assert_eq!(send(alias, b"x", 0), Err(EDESTADDRREQ));
+        write(1, b"POSIX UDP disconnected\n").unwrap();
+        assert_eq!(recvfrom_ipv4(alias, &mut bytes, 0), Ok((5, first)));
+        assert_eq!(&bytes[..5], b"again");
+    }
 
     fn run() -> i32 {
         let socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
@@ -96,6 +148,7 @@ mod guest {
         let start = monotonic_micros().unwrap();
         assert_eq!(recvfrom_ipv4(alias, &mut payload, 0), Err(EAGAIN));
         assert!(monotonic_micros().unwrap() >= start + 3_000);
+        connected_io(socket, alias, local, remote);
         close(alias).unwrap();
         close(socket).unwrap();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();

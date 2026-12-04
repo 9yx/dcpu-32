@@ -10,7 +10,7 @@ mod guest {
     use dcpu32_user::{
         exchange_network, getpid, ninep::{Client, Fid, Opened, Walk}, receive, reply, write,
         poll::{POLLIN, POLLOUT, POLLRDNORM}, time::monotonic_micros,
-        EADDRINUSE, EAGAIN, EMSGSIZE, EPERM, O_RDONLY, O_RDWR,
+        EADDRINUSE, EAGAIN, EMSGSIZE, ENOTCONN, EPERM, O_RDONLY, O_RDWR,
     };
 
     dcpu32_user::entry!(run);
@@ -81,7 +81,17 @@ mod guest {
         }
         assert_eq!(&record[..6], &[10, 77, 0, 1, 0x7d, 0]);
         assert_eq!(client.write(data, 0, &record[..6]), Ok(6));
-        for file in [events, data, control] {
+
+        let remote = open(client, root, &[b"udp", id, b"remote"], O_RDONLY);
+        assert_eq!(client.read(remote, 0, &mut endpoint), Err(ENOTCONN));
+        let connect = b"connect 10.77.0.1!32000";
+        assert_eq!(client.write(control, 0, connect), Ok(connect.len()));
+        assert_eq!(client.read(remote, 0, &mut endpoint), Ok(6));
+        assert_eq!(&endpoint, &record[..6]);
+        let disconnect = b"disconnect";
+        assert_eq!(client.write(control, 0, disconnect), Ok(disconnect.len()));
+        assert_eq!(client.read(remote, 0, &mut endpoint), Err(ENOTCONN));
+        for file in [remote, events, data, control] {
             client.clunk(file.fid).unwrap();
         }
     }

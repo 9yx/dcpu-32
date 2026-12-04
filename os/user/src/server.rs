@@ -552,7 +552,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SHUTDOWN | SOCKET_SENDTO | SOCKET_RECVFROM)
+        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SHUTDOWN | SOCKET_SENDTO | SOCKET_RECVFROM | SOCKET_DISCONNECT)
             || network::StreamRequest::handles(operation)
         {
             process.descriptors.socket_index(fd).ok().and_then(|index| {
@@ -721,7 +721,27 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some((file, handle)) = internet_operation {
             let OpenFile::Socket(index) = file else { unreachable!() };
             let datagram = self.files.socket(index).kind == SocketKind::Datagram;
-            if datagram && matches!(operation, SHUTDOWN | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
+            if operation == SOCKET_DISCONNECT || (datagram && operation == SOCKET_CONNECT) {
+                let result = (|| {
+                    if request[0] != operation || request[2] != 0 {
+                        return Err(EINVAL);
+                    }
+                    if !datagram {
+                        return Err(crate::EOPNOTSUPP);
+                    }
+                    let network = self.network.as_mut().ok_or(crate::ENODEV)?;
+                    if operation == SOCKET_DISCONNECT {
+                        if request[3] != 0 { return Err(EINVAL); }
+                        return network.disconnect_datagram(handle);
+                    }
+                    let mut address = [0; crate::socket::IPV4_ADDRESS_BYTES];
+                    if request[3] as usize != address.len() { return Err(EINVAL); }
+                    copy_input(caller, &mut address)?;
+                    network.connect(handle, crate::socket::decode_ipv4(&address)?)
+                })();
+                return Some([result.err().unwrap_or(0), 0, 0, 0]);
+            }
+            if datagram && matches!(operation, SHUTDOWN | SOCKET_ACCEPT | SOCKET_CONNECT_WAIT) {
                 let error = if operation == SHUTDOWN { crate::ENOTCONN } else { crate::EOPNOTSUPP };
                 return Some([error, 0, 0, 0]);
             }
@@ -749,12 +769,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     transfer.process = process_id;
                 }
                 let staged = transfer.pipe.internet_buffer();
-                let (packet, dont_wait) = match network::DatagramRequest::prepare(request, staged, |bytes| copy_input(caller, bytes)) {
+                let Some(network) = self.network.as_mut() else { return Some([crate::ENODEV, 0, 0, 0]); };
+                let (packet, dont_wait) = match network::DatagramRequest::prepare(
+                    request, staged, |bytes| copy_input(caller, bytes), || network.endpoint(handle, true)
+                        .map_err(|error| if error == crate::ENOTCONN { crate::EDESTADDRREQ } else { error }),
+                ) {
                     Ok(result) => result,
                     Err(errno) => return Some([errno, 0, 0, 0]),
                 };
                 forced_nonblocking = dont_wait;
-                let Some(network) = self.network.as_mut() else { return Some([crate::ENODEV, 0, 0, 0]); };
                 let result = packet.execute(&mut **network, handle, staged, |bytes| copy_output(caller, bytes));
                 (InternetOperation::Datagram(packet), packet.end(), result)
             } else if network::StreamRequest::handles(operation) {

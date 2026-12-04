@@ -20,13 +20,14 @@ pub enum UdpNode {
     Control(u32),
     Data(u32),
     Local(u32),
+    Remote(u32),
     Events(u32),
 }
 
 impl UdpNode {
     pub(super) fn id(self) -> Option<u32> {
         match self {
-            Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Events(id) => Some(id),
+            Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Remote(id) | Self::Events(id) => Some(id),
             Self::Directory | Self::Clone => None,
         }
     }
@@ -48,6 +49,7 @@ impl UdpNode {
             Self::Data(id) => u64::from(id) * 8 + 2,
             Self::Local(id) => u64::from(id) * 8 + 3,
             Self::Events(id) => u64::from(id) * 8 + 4,
+            Self::Remote(id) => u64::from(id) * 8 + 5,
         };
         Qid::from_dirent(self.kind(), (1 << 61) | (u64::from(DEVICE) << 32) | path)
     }
@@ -64,6 +66,7 @@ impl UdpNode {
                 b"ctl" => Ok(Self::Control(id)),
                 b"data" => Ok(Self::Data(id)),
                 b"local" => Ok(Self::Local(id)),
+                b"remote" => Ok(Self::Remote(id)),
                 b"events" => Ok(Self::Events(id)),
                 _ => Err(ENOENT),
             },
@@ -99,6 +102,7 @@ impl UdpNode {
                     (Self::Data(id), b"data"),
                     (Self::Local(id), b"local"),
                     (Self::Events(id), b"events"),
+                    (Self::Remote(id), b"remote"),
                 ].into_iter().enumerate() {
                     let next = index as u64 + 1;
                     if next > offset && !entry(file, next, name) {

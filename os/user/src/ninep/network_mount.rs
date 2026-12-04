@@ -24,6 +24,7 @@ struct Connection {
     name_length: usize,
     reported_error: bool,
     datagram: bool,
+    peer: Option<SocketAddrV4>,
 }
 
 impl Connection {
@@ -86,7 +87,7 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false, datagram }),
+            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false, datagram, peer: None }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
@@ -220,9 +221,7 @@ impl NetworkPort for NetworkMount<'_> {
             }
             connection.read_end = length;
         }
-        let peer = SocketAddrV4::new(
-            Ipv4Addr::new(record[0], record[1], record[2], record[3]), u16::from_be_bytes([record[4], record[5]]),
-        );
+        let peer = decode_endpoint(record);
         deliver(peer, &record[UDP_HEADER..connection.read_end])?;
         if !peek {
             connection.read_end = 0;
@@ -231,7 +230,22 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {
-        self.control(handle, format_args!("connect {}!{}", address.ip(), address.port()))
+        self.control(handle, format_args!("connect {}!{}", address.ip(), address.port()))?;
+        let slot = handle as usize;
+        let connection = self.connections[slot].as_mut().expect("active socket");
+        if connection.datagram {
+            connection.peer = Some(address);
+            if connection.read_end != 0 && decode_endpoint(&self.received[slot]) != address {
+                connection.read_end = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn disconnect_datagram(&mut self, handle: u8) -> Result<(), u32> {
+        self.control(handle, format_args!("disconnect"))?;
+        self.connections[handle as usize].as_mut().expect("active socket").peer = None;
+        Ok(())
     }
 
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32> {
@@ -324,7 +338,7 @@ impl NetworkMount<'_> {
     fn read_endpoint(&mut self, connection: Connection, peer: bool) -> Result<SocketAddrV4, u32> {
         let name = if peer { b"remote".as_slice() } else { b"local" };
         if peer && connection.datagram {
-            return Err(crate::ENOTCONN);
+            return connection.peer.ok_or(crate::ENOTCONN);
         }
         let file = self.open_file(&[connection.transport(), connection.name(), name], O_RDONLY)?;
         let mut bytes = [0; 6];
@@ -334,11 +348,14 @@ impl NetworkMount<'_> {
             return Err(EIO);
         }
         release?;
-        Ok(SocketAddrV4::new(
-            Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]),
-            u16::from_be_bytes([bytes[4], bytes[5]]),
-        ))
+        Ok(decode_endpoint(&bytes))
     }
+}
+
+fn decode_endpoint(bytes: &[u8]) -> SocketAddrV4 {
+    SocketAddrV4::new(
+        Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]), u16::from_be_bytes([bytes[4], bytes[5]]),
+    )
 }
 
 struct Command {

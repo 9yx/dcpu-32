@@ -6,7 +6,7 @@ use crate::{
     pipe::End, protocol::*,
     socket::{decode_ipv4, encode_ipv4, DATAGRAM_PREFIX, IPV4_ADDRESS_BYTES, IPV4_UDP_PAYLOAD_MAX,
         MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SCM_MAX_FD},
-    EDESTADDRREQ, EINVAL, EMSGSIZE, EOPNOTSUPP,
+    EINVAL, EMSGSIZE, EOPNOTSUPP,
 };
 
 use super::NetworkPort;
@@ -19,7 +19,8 @@ pub(in crate::server) enum DatagramRequest {
 
 impl DatagramRequest {
     pub(in crate::server) fn prepare(
-        [header, _, _, length]: Message, staged: &mut [u8], mut copy: impl FnMut(&mut [u8]) -> Result<(), u32>,
+        [header, _, low, length]: Message, staged: &mut [u8], mut copy: impl FnMut(&mut [u8]) -> Result<(), u32>,
+        default_peer: impl FnOnce() -> Result<SocketAddrV4, u32>,
     ) -> Result<(Self, bool), u32> {
         let op = header & 0xffff;
         let vector = header & SOCKET_VECTOR != 0;
@@ -47,7 +48,31 @@ impl DatagramRequest {
                 }
                 Self::Send { peer, count }
             }
-            SOCKET_SEND | WRITE | WRITE_FILE_BUFFER | WRITE_VECTOR => return Err(EDESTADDRREQ),
+            WRITE if !vector && (0..=INLINE as i32).contains(&flags) => {
+                let count = flags as usize;
+                let bytes = [low.to_le_bytes(), length.to_le_bytes()];
+                staged[..count].copy_from_slice(&bytes.as_flattened()[..count]);
+                Self::Send { peer: default_peer()?, count }
+            }
+            SOCKET_SEND | WRITE_FILE_BUFFER | WRITE_VECTOR => {
+                let allowed = match op {
+                    SOCKET_SEND => MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED
+                        | if vector { SOCKET_RIGHTS_MASK } else { 0 },
+                    WRITE_FILE_BUFFER => SOCKET_SEND_CAPPED,
+                    _ => 0,
+                };
+                if flags & !allowed != 0 || rights != 0 || (op != SOCKET_SEND && vector) {
+                    return Err(EOPNOTSUPP);
+                }
+                if aggregate > IPV4_UDP_PAYLOAD_MAX {
+                    return Err(EMSGSIZE);
+                }
+                let peer = default_peer()?;
+                if aggregate != 0 {
+                    copy(&mut staged[..aggregate])?;
+                }
+                Self::Send { peer, count: aggregate }
+            }
             READ if !vector && (0..=INLINE as i32).contains(&flags) => {
                 Self::Receive { count: flags as usize, inline: true, peek: false, full: false, source: false, prefix: 0, vector: false, consume_empty: false }
             }

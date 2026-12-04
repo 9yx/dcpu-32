@@ -138,6 +138,7 @@ pub trait NetworkPort {
         &mut self, handle: u8, peek: bool, deliver: &mut dyn FnMut(SocketAddrV4, &[u8]) -> Result<(), u32>,
     ) -> Result<(), u32>;
     fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32>;
+    fn disconnect_datagram(&mut self, handle: u8) -> Result<(), u32>;
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32>;
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32>;
     fn events(&mut self, handle: u8) -> Result<i16, u32>;

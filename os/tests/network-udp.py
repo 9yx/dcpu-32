@@ -36,10 +36,24 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             peer.sendto(udp_frame(b""), guest)
             assert receive_udp(peer, guest) == b""
             assert receive_udp(peer, guest) == b"C sendmsg"
+            for payload in [b"send", b"write", b"long write path", b"vector", b"message", b""]:
+                assert receive_udp(peer, guest) == payload
+            assert receive_udp(peer, guest, destination_port=32001) == b"explicit"
+
+            wait_for_output(process, b"POSIX UDP filter ready\n")
+            peer.sendto(udp_frame(b"port", source_port=32001), guest)
+            peer.sendto(udp_frame(b"address", source_ip=socket.inet_aton("10.77.0.3")), guest)
+            wait_for_output(process, b"POSIX UDP filter checked\n")
+            peer.sendto(udp_frame(b"first"), guest)
+
+            wait_for_output(process, b"POSIX UDP reassociated\n")
+            peer.sendto(udp_frame(b"second", source_port=32001), guest)
+            wait_for_output(process, b"POSIX UDP disconnected\n")
+            peer.sendto(udp_frame(b"again"), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX UDP passed C and Rust I/O, EFAULT, peek, truncation, empty packets, poll and receive timeout")
+print("POSIX UDP passed C and Rust I/O, EFAULT, peek, truncation, poll, timeouts, peer filtering and AF_UNSPEC")
