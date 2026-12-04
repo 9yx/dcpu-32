@@ -338,6 +338,8 @@ fn check_pathconf() {
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     assert_eq!(ffi::fpathconf(reader, PC_ASYNC_IO), -1);
     assert_eq!(unsafe { errno.read() }, ENOENT as i32);
+    assert_eq!(ffi::fpathconf(reader, PC_FALLOC), -1);
+    assert_eq!(unsafe { errno.read() }, ENOENT as i32);
     assert_eq!(ffi::fpathconf(reader, 999), -1);
     assert_eq!(unsafe { errno.read() }, EINVAL as i32);
 
@@ -347,6 +349,14 @@ fn check_pathconf() {
 
     let path = b"/tmp/pathconf-size";
     let fd = open_mode(path, O_CREAT | O_RDWR, 0o600).unwrap();
+    let read_only = open(path, O_RDONLY).unwrap();
+    assert_eq!(pathconf(path, PC_FALLOC), Ok(Some(1)));
+    assert_eq!(fpathconf(read_only, PC_FALLOC), Ok(Some(1)));
+    assert_eq!(fstat(fd).unwrap().st_size, 0);
+    close(read_only).unwrap();
+    assert_eq!(pathconf(b"/docs/first-note.txt", PC_FALLOC), Ok(None));
+    assert_eq!(pathconf(b"/tmp/pathconf-missing", PC_FALLOC), Err(ENOENT));
+    assert_eq!(fpathconf(-1, PC_FALLOC), Err(EBADF));
     assert_eq!(fpathconf(fd, PC_LINK_MAX), Ok(Some(32)));
     assert_eq!(fpathconf(fd, PC_FILESIZEBITS), Ok(Some(18)));
     assert_eq!(ftruncate(fd, 65536), Ok(()));

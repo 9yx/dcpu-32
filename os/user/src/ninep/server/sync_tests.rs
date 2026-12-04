@@ -85,6 +85,10 @@ impl Tree for TestTree {
         Ok(())
     }
 
+    fn supports_allocation(&self, node: Node) -> bool {
+        matches!(node, Node::File)
+    }
+
     fn read_link(&mut self, _: Node, _: &mut [u8]) -> Result<usize, u32> { unreachable!() }
     fn read(&mut self, node: Node, _: u64, output: &mut [u8]) -> Result<usize, u32> {
         assert!(matches!(node, Node::File));
@@ -159,11 +163,15 @@ fn allocation_requires_a_writable_regular_fid_and_valid_range() {
     });
     client.negotiate().unwrap();
     let (root, _) = client.attach(0, b"root", b"").unwrap();
+    assert_eq!(client.supports_allocation(root), Ok(false));
     let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };
+    assert_eq!(client.supports_allocation(fid), Ok(true));
     let reader = client.open(fid, O_RDONLY).unwrap();
+    assert_eq!(client.supports_allocation(reader.fid), Ok(true));
     assert_eq!(client.reserve_space(reader, 4096..8192), Err(EBADF));
     let Walk::Complete { fid, .. } = client.walk(root, &[b"device"]).unwrap() else { panic!("walk") };
     let device = client.open(fid, O_WRONLY).unwrap();
+    assert_eq!(client.supports_allocation(device.fid), Ok(false));
     assert_eq!(client.reserve_space(device, 4096..8192), Err(crate::ENODEV));
 
     let Walk::Complete { fid, .. } = client.walk(root, &[b"file"]).unwrap() else { panic!("walk") };

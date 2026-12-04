@@ -479,6 +479,11 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.client.reserve_space(file, range)
     }
 
+    fn supports_allocation(&mut self, node: TmpNode) -> Result<bool, u32> {
+        let anchor = self.fids(node)?.anchor;
+        self.client.supports_allocation(anchor)
+    }
+
     fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32> {
         let file = self.io(node)?;
         self.client.sync(file, data_only)

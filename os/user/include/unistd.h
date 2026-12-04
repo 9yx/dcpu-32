@@ -31,6 +31,7 @@ extern "C" {
 #define _POSIX_PRIORITY_SCHEDULING 202405L
 #define _POSIX_THREAD_PRIORITY_SCHEDULING 202405L
 #define _POSIX_FSYNC 202405L
+#define _POSIX_FALLOC 0
 #define _POSIX_MEMLOCK 202405L
 #define _POSIX_MEMLOCK_RANGE 202405L
 #define _POSIX_JOB_CONTROL 1
@@ -210,6 +211,7 @@ size_t confstr(int name, char *buffer, size_t length);
 #define _PC_FILESIZEBITS 13
 #define _PC_TIMESTAMP_RESOLUTION 14
 #define _PC_SYNC_IO 15
+#define _PC_FALLOC 16
 long pathconf(const char *path, int name);
 long fpathconf(int fd, int name);
 

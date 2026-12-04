@@ -2281,6 +2281,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn node_pathconf(
         fs: &mut FileSystem<'_, D>, node: Node, resolved: Option<RemoteObject<'_>>, name: i32,
     ) -> Result<u32, u32> {
+        if name == crate::config::PC_FALLOC {
+            return Ok(if fs.supports_allocation(node, resolved)? { 1 } else { PATH_CONF_UNAVAILABLE });
+        }
         if name == PC_SYNC_IO {
             return Ok(if node.supports_synchronized_io(fs.stat(node)?.st_mode) {
                 1

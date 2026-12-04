@@ -149,6 +149,10 @@ impl Tree for TmpExport<'_> {
         self.fs.allocate(node, range.end)
     }
 
+    fn supports_allocation(&self, _: ExportNode) -> bool {
+        true
+    }
+
     fn stat(&self, ExportNode(node): ExportNode) -> Stat {
         self.fs.stat(node)
     }

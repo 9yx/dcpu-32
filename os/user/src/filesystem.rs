@@ -284,6 +284,9 @@ pub trait ArchivePort {
     fn allocate(&mut self, _handle: RemoteHandle, _range: core::ops::Range<u64>) -> Result<(), u32> {
         Err(crate::EOPNOTSUPP)
     }
+    fn supports_allocation(&mut self, _object: RemoteObject<'_>) -> Result<bool, u32> {
+        Ok(false)
+    }
     fn sync(&mut self, _handle: RemoteHandle, _data_only: bool) -> Result<(), u32> {
         Err(crate::ENOTSUP)
     }
@@ -386,6 +389,9 @@ pub trait TemporaryPort {
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
     fn truncate_on_open(&mut self, node: TmpNode) -> Result<(), u32>;
     fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32>;
+    fn supports_allocation(&mut self, _node: TmpNode) -> Result<bool, u32> {
+        Ok(true)
+    }
     fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32>;
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
     fn write(&mut self, node: TmpNode, offset: u64, input: &[u8], append: bool) -> Result<(usize, u64), u32>;
@@ -1556,6 +1562,25 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
             Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
+        }
+    }
+
+    pub(crate) fn supports_allocation(
+        &mut self, node: Node, resolved: Option<RemoteObject<'_>>,
+    ) -> Result<bool, u32> {
+        match node {
+            Node::Tmp(node) => {
+                let tmp = self.temp();
+                if tmp.stat(node)?.st_mode & S_IFMT == S_IFREG {
+                    tmp.supports_allocation(node)
+                } else {
+                    Ok(false)
+                }
+            }
+            Node::Remote(..) if !node.is_device_mount() => {
+                self.mount(false)?.supports_allocation(Self::remote_stat_object(node, resolved)?)
+            }
+            _ => Ok(false),
         }
     }
 

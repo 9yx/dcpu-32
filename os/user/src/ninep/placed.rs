@@ -221,6 +221,10 @@ where
         self.tree.allocate(node.disk(crate::EOPNOTSUPP)?, range)
     }
 
+    fn supports_allocation(&self, node: Self::Node) -> bool {
+        node.disk(crate::EOPNOTSUPP).is_ok_and(|node| self.tree.supports_allocation(node))
+    }
+
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
         self.tree.read_link(node.disk(EINVAL)?, output)
     }

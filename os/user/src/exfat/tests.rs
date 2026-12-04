@@ -397,6 +397,7 @@ fn reserved_exfat_clusters_remain_writable_after_the_volume_fills() {
     let root = export.attach(b"root", 0, b"").unwrap();
     let name = "é".as_bytes();
     let target = export.walk(root, name).unwrap();
+    assert!(export.supports_allocation(target));
     let filler = export.create(root, Create {
         name: b"filler", mode: 0o600, gid: 0, flags: Some(crate::O_RDWR | crate::O_EXCL),
     }).unwrap();
@@ -2721,6 +2722,7 @@ fn texfat_create_publishes_directory_growth_and_child_data_together() {
         let child = export
             .create(directory, request(long_nested.as_bytes()))
             .unwrap();
+        assert!(!export.supports_allocation(child));
         assert_eq!(export.write(child, 0, b"child"), Ok(5));
         export
             .symlink(directory, b"alias", long_nested.as_bytes(), 123)

@@ -183,6 +183,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, allocate, range)
     }
 
+    fn supports_allocation(&self, node: Self::Node) -> bool {
+        visit!(self, node, supports_allocation)
+    }
+
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
         visit!(self, node, read_link, output)
     }

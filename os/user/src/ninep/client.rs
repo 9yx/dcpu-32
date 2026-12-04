@@ -599,6 +599,21 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Ok(Some(position))
     }
 
+    pub(super) fn supports_allocation(&mut self, fid: Fid) -> Result<bool, u32> {
+        let mut reply = match self.request(wire::TALLOCSUPPORT, |out| out.u32(fid.0)) {
+            Ok(reply) => reply,
+            Err(crate::ENOSYS | crate::EOPNOTSUPP) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let supported = match reply.take(1) {
+            Some([0]) => false,
+            Some([1]) => true,
+            _ => return Err(EPROTO),
+        };
+        Self::empty(reply)?;
+        Ok(supported)
+    }
+
     pub(super) fn reserve_space(&mut self, file: Opened, range: core::ops::Range<u64>) -> Result<(), u32> {
         let length = range.end.checked_sub(range.start).ok_or(crate::EINVAL)?;
         let reply = self.request(wire::TALLOCATE, |out| {

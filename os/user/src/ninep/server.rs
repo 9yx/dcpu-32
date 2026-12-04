@@ -64,6 +64,9 @@ pub trait Tree {
     fn allocate(&mut self, _node: Self::Node, _range: core::ops::Range<u64>) -> Result<(), u32> {
         Err(crate::EOPNOTSUPP)
     }
+    fn supports_allocation(&self, _node: Self::Node) -> bool {
+        false
+    }
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32>;
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32>;
     /// Return the node used for I/O and close on this open fid. Its walked
@@ -774,6 +777,16 @@ impl<T: Tree> Session<T> {
                 }
                 self.tree.allocate(node, crate::resource::allocation_range(offset, length)?)?;
                 0
+            }
+            wire::TALLOCSUPPORT => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                if !body.done() {
+                    return Err(EINVAL);
+                }
+                let node = self.entry(fid)?.node;
+                let regular = self.tree.stat(node).st_mode & S_IFMT == crate::stat::S_IFREG;
+                payload[0] = u8::from(regular && self.tree.supports_allocation(node));
+                1
             }
             wire::TCLUNK => {
                 let fid = body.u32().ok_or(EINVAL)?;

@@ -847,6 +847,10 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         self.filesystem.flush()
     }
 
+    fn supports_allocation(&self, _: ExfatNode) -> bool {
+        self.filesystem.geometry().fat_count == 1 && !self.filesystem.read_only()
+    }
+
     fn allocate(&mut self, node: ExfatNode, range: core::ops::Range<u64>) -> Result<(), u32> {
         if self.node(node).entry.is_special() {
             return Err(crate::ENXIO);
