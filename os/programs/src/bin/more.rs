@@ -10,6 +10,8 @@ mod lines;
 mod page;
 #[path = "more/editor.rs"]
 mod editor;
+#[path = "more/resize.rs"]
+mod resize;
 
 use alloc::{ffi::CString, format, vec, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, input, read_byte, write_all}, startup::Startup};
@@ -17,10 +19,11 @@ use dcpu32_user::{
     EBADF, EINTR, EINVAL, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
     close, fstat, isatty, lseek, open, read,
     regex::{MatchOptions, Regex, Syntax}, stat::{S_IFMT, S_IFREG},
-    tcgetattr, tcgetwinsize, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
+    tcgetattr, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
 };
 use lines::{BufferedOutput, LineReader};
 use page::Screen;
+use resize::{Dimensions, Signals};
 
 dcpu32_programs::entry!(run);
 
@@ -103,14 +106,11 @@ fn run(start: &Startup<'_>) -> i32 {
         return status;
     }
 
-    let size = tcgetwinsize(1).ok();
-    let rows = opts.height.or_else(|| env(b"LINES=").and_then(positive))
-        .or_else(|| size.map(|size| usize::from(size.ws_row)).filter(|&n| n != 0)).unwrap_or(24);
-    let columns = env(b"COLUMNS=").and_then(positive)
-        .or_else(|| size.map(|size| usize::from(size.ws_col)).filter(|&n| n != 0)).unwrap_or(80);
+    let dimensions = Dimensions::new(opts.height.or_else(|| env(b"LINES=").and_then(positive)),
+                                     env(b"COLUMNS=").and_then(positive));
     let styling = env(b"TERM=") != Some(b"dumb".as_slice());
     let environment: Vec<_> = start.environment().collect();
-    match interactive(&files, &opts, rows.saturating_sub(1).max(1), columns, styling, &environment) {
+    match interactive(&files, &opts, dimensions, styling, &environment) {
         Ok(status) => status,
         Err(_) => {
             diagnostic(NAME, b"", b"cannot use terminal");
@@ -190,8 +190,9 @@ impl Commands {
         tcsetattr(self.fd, TCSANOW, &self.original)
     }
 
-    fn byte(&self) -> Result<Option<u8>, u32> {
+    fn byte(&self, signals: &Signals, update: &mut impl FnMut(bool) -> Result<(), u32>) -> Result<Option<u8>, u32> {
         loop {
+            signals.watch(self.fd, update)?;
             match read_byte(self.fd) {
                 Err(EINTR) => continue,
                 result => return result,
@@ -199,9 +200,10 @@ impl Commands {
         }
     }
 
-    fn command(&self) -> Result<Vec<u8>, u32> {
+    fn command(&self, signals: &Signals, mut update: impl FnMut(bool) -> Result<(), u32>) -> Result<Vec<u8>, u32> {
+        let mut next = || self.byte(signals, &mut update);
         let mut command = Vec::new();
-        while let Some(byte) = self.byte()? {
+        while let Some(byte) = next()? {
             command.push(byte);
             if byte.is_ascii_digit() {
                 if command.len() > 20 {
@@ -211,13 +213,13 @@ impl Commands {
             }
             match byte {
                 b':' | b'm' | b'\'' | b'Z' => {
-                    let suffix = self.byte()?.ok_or(EIO)?;
+                    let suffix = next()?.ok_or(EIO)?;
                     command.push(suffix);
                     if byte == b':' && suffix == b'e' {
-                        self.line(&mut command)?;
+                        Self::line(&mut command, &mut next)?;
                     }
                 }
-                b'/' | b'?' => self.line(&mut command)?,
+                b'/' | b'?' => Self::line(&mut command, &mut next)?,
                 _ => (),
             }
             break;
@@ -225,8 +227,8 @@ impl Commands {
         Ok(command)
     }
 
-    fn line(&self, command: &mut Vec<u8>) -> Result<(), u32> {
-        while let Some(byte) = self.byte()? {
+    fn line(command: &mut Vec<u8>, next: &mut impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
+        while let Some(byte) = next()? {
             if matches!(byte, b'\r' | b'\n') {
                 break;
             }
@@ -254,11 +256,27 @@ struct Row {
     line: usize,
 }
 
+struct Line {
+    text: Vec<u8>,
+    number: usize,
+}
+
+fn append_rows(
+    rows: &mut Vec<Row>, line: &Line, source: usize, columns: usize, literal: bool, styling: bool,
+) -> Result<(), u32> {
+    let folded = page::fold(&line.text, columns, literal, styling);
+    rows.try_reserve(folded.len()).map_err(|_| ENOMEM)?;
+    rows.extend(folded.into_iter().enumerate().map(|(index, text)| Row {
+        text, source: (index == 0).then_some(source), line: line.number,
+    }));
+    Ok(())
+}
+
 struct File<'a> {
     fd: i32,
     owned: bool,
     reader: LineReader,
-    lines: Vec<Vec<u8>>,
+    lines: Vec<Line>,
     rows: Vec<Row>,
     opts: &'a Options<'a>,
     columns: usize,
@@ -306,23 +324,42 @@ impl<'a> File<'a> {
             let empty = line.is_empty();
             self.line_count += 1;
             if !self.opts.squeeze || !empty || !self.empty {
-                let folded = page::fold(line, self.columns, self.opts.literal, self.styling);
-                self.rows.try_reserve(folded.len()).map_err(|_| ENOMEM)?;
                 self.lines.try_reserve(1).map_err(|_| ENOMEM)?;
-                let source = self.lines.len();
-                self.lines.push(line.to_vec());
-                self.rows.extend(folded.into_iter().enumerate().map(|(index, text)| Row {
-                    text, source: (index == 0).then_some(source), line: self.line_count,
-                }));
+                let line = Line { text: line.to_vec(), number: self.line_count };
+                append_rows(&mut self.rows, &line, self.lines.len(), self.columns, self.opts.literal, self.styling)?;
+                self.lines.push(line);
             }
             self.empty = empty;
         }
         Ok(())
     }
 
-    fn show(&mut self, screen: &mut Screen) -> Result<(), u32> {
+    fn resize(&mut self, screen: &mut Screen, columns: usize) -> Result<(), u32> {
+        if self.columns == columns {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            append_rows(&mut rows, line, index, columns, self.opts.literal, self.styling)?;
+        }
+        screen.remap(|index| {
+            let Some(row) = self.rows.get(index) else { return 0 };
+            let old_first = self.rows.partition_point(|other| other.line < row.line);
+            let new_first = rows.partition_point(|other| other.line < row.line);
+            let new_end = rows.partition_point(|other| other.line <= row.line);
+            let offset = (index - old_first).saturating_mul(self.columns) / columns;
+            new_first.saturating_add(offset).min(new_end - 1)
+        });
+        self.rows = rows;
+        self.columns = columns;
+        Ok(())
+    }
+
+    fn show(&mut self, screen: &mut Screen, read_next: bool) -> Result<(), u32> {
         let end = screen.top.saturating_add(screen.height);
-        self.fill(end.saturating_add(usize::from(self.origin.is_some())))?;
+        if read_next || self.origin.is_some() {
+            self.fill(end.saturating_add(usize::from(self.origin.is_some())))?;
+        }
         screen.end = end.min(self.rows.len());
         let mut output = BufferedOutput::new(1);
         for row in &self.rows[screen.top.min(screen.end)..screen.end] {
@@ -347,7 +384,7 @@ impl<'a> File<'a> {
             let Some(row) = self.rows.get(candidate) else { return Ok(None) };
             if let Some(source) = row.source {
                 let options = MatchOptions { ignore_case: self.opts.insensitive, ..MatchOptions::default() };
-                if matcher.is_match(&self.lines[source], options)? != search.inverted {
+                if matcher.is_match(&self.lines[source].text, options)? != search.inverted {
                     remaining -= 1;
                     if remaining == 0 {
                         return Ok(Some(candidate));
@@ -501,10 +538,24 @@ fn select(
     }
 }
 
+fn prompt(file: &File<'_>, screen: &Screen, path: &[u8], next: Option<&&[u8]>) -> Result<(), u32> {
+    write_all(2, path)?;
+    if file.eof && screen.end == file.rows.len() {
+        write_all(2, b" (END)")?;
+        if let Some(next) = next {
+            write_all(2, b" (next: ")?;
+            write_all(2, next)?;
+            write_all(2, b")")?;
+        }
+    }
+    write_all(2, b": ")
+}
+
 fn interactive(
-    files: &[&[u8]], opts: &Options<'_>, height: usize, columns: usize, styling: bool,
+    files: &[&[u8]], opts: &Options<'_>, mut dimensions: Dimensions, styling: bool,
     environment: &[&[u8]],
 ) -> Result<i32, u32> {
+    let signals = Signals::install()?;
     let mut commands = None;
     let mut index = 0;
     let mut status = 0;
@@ -513,8 +564,8 @@ fn interactive(
     while let Some(&path) = files.get(index) {
         let mut source = Source::operand(path);
         let result = (|| {
-            let mut file = source.open(opts, columns, styling, false)?;
-            let mut screen = Screen::new(height);
+            let mut file = source.open(opts, dimensions.columns, styling, false)?;
+            let mut screen = Screen::new(dimensions.height);
             let mut initial = opts.commands.iter().copied();
             let mut redraw = true;
             loop {
@@ -527,27 +578,32 @@ fn interactive(
                         if opts.clear && styling {
                             write_all(1, b"\x1b[H\x1b[2J")?;
                         }
-                        file.show(&mut screen)?;
+                        file.show(&mut screen, true)?;
                     }
                     let eof = file.eof && screen.end == file.rows.len();
                     let next = files.get(index + 1);
                     if eof && opts.exit && next.is_none() {
                         return Ok(Action::Quit);
                     }
-                    write_all(2, &source.name)?;
-                    if eof {
-                        write_all(2, b" (END)")?;
-                        if let Some(next) = next {
-                            write_all(2, b" (next: ")?;
-                            write_all(2, next)?;
-                            write_all(2, b")")?;
-                        }
-                    }
-                    write_all(2, b": ")?;
+                    prompt(&file, &screen, &source.name, next)?;
                     if commands.is_none() {
                         commands = Some(Commands::open().map_err(|_| EBADF)?);
                     }
-                    command = commands.as_ref().unwrap().command()?;
+                    command = commands.as_ref().unwrap().command(&signals, |force| {
+                        dimensions.update();
+                        if force || screen.height != dimensions.height || file.columns != dimensions.columns {
+                            file.resize(&mut screen, dimensions.columns)?;
+                            screen.height = dimensions.height;
+                            if styling {
+                                write_all(1, b"\x1b[H\x1b[2J")?;
+                            } else {
+                                write_all(2, b"\n")?;
+                            }
+                            file.show(&mut screen, false)?;
+                            prompt(&file, &screen, &source.name, next)?;
+                        }
+                        Ok(())
+                    })?;
                     if styling {
                         write_all(2, b"\r\x1b[K")?;
                     } else {
@@ -573,7 +629,7 @@ fn interactive(
                                 EINVAL
                             }
                         } else {
-                            let row = if file.eof { row.min(file.rows.len().saturating_sub(height)) } else { row };
+                            let row = if file.eof { row.min(file.rows.len().saturating_sub(screen.height)) } else { row };
                             screen.move_to(row);
                             redraw = true;
                             continue;

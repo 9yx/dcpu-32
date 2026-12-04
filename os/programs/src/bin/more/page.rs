@@ -73,21 +73,23 @@ pub(super) struct Screen {
     pub top: usize,
     pub height: usize,
     pub end: usize,
-    half: usize,
+    half: Option<usize>,
     previous: usize,
     marks: [Option<usize>; 26],
 }
 
 impl Screen {
     pub fn new(height: usize) -> Self {
-        Self { top: 0, height, end: 0, half: (height / 2).max(1), previous: 0, marks: [None; 26] }
+        Self { top: 0, height, end: 0, half: None, previous: 0, marks: [None; 26] }
     }
 
     pub fn target(&mut self, command: u8, count: Option<usize>) -> Option<usize> {
         let forward = |lines| self.top.saturating_add(lines);
         let back = |lines| self.top.saturating_sub(lines);
+        let visible = self.end.saturating_sub(self.top);
+        let page = if visible == 0 { self.height } else { visible };
         Some(match command {
-            b'f' | 6 | b' ' => forward(count.unwrap_or(self.height)),
+            b'f' | 6 | b' ' => forward(count.unwrap_or(page)),
             b'b' | 2 => back(count.unwrap_or(self.height)),
             b'\r' | b'\n' | b'j' => forward(count.unwrap_or(1)),
             b'k' => back(count.unwrap_or(1)),
@@ -95,9 +97,10 @@ impl Screen {
             b'g' | b'G' if command == b'g' || count.is_some() => count.unwrap_or(1).saturating_sub(1),
             b'd' | 4 | b'u' | 21 => {
                 if let Some(count) = count {
-                    self.half = count;
+                    self.half = Some(count);
                 }
-                if matches!(command, b'd' | 4) { forward(self.half) } else { back(self.half) }
+                let half = self.half.unwrap_or_else(|| (self.height / 2).max(1));
+                if matches!(command, b'd' | 4) { forward(half) } else { back(half) }
             }
             b'r' | 12 => self.top,
             _ => return None,
@@ -109,6 +112,14 @@ impl Screen {
             self.previous = self.top;
         }
         self.top = row;
+    }
+
+    pub fn remap(&mut self, row: impl Fn(usize) -> usize) {
+        self.top = row(self.top);
+        self.previous = row(self.previous);
+        for mark in self.marks.iter_mut().flatten() {
+            *mark = row(*mark);
+        }
     }
 
     pub fn mark(&mut self, key: u8) {

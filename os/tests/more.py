@@ -111,6 +111,26 @@ def verify(image, volume):
         assert b"cannot run editor" in failed_editor, failed_editor
         send(master, b"q", b"$ ")
 
+        initial = send(
+            master,
+            b"stty rows 3 cols 8; (trap '' TTOU; sleep 2; stty rows 4 cols 5 </dev/tty) & more /resize-source\n",
+            b"/resize-source: ",
+        )
+        assert b"abcdefgh\r\nijklmnop\r\n" in initial, initial
+        moved = send(master, b"2g", b"/resize-source: ")
+        assert b"ijklmnop\r\nsecond-l\r\n" in moved, moved
+        os.write(master, b"/^second")
+        resized = receive(master, b"/resize-source: ")
+        assert b"fghij\r\nklmno\r\np\r\n" in resized, resized
+        found = send(master, b"\n", b"/resize-source: ")
+        assert b"secon\r\nd-lin\r\ne\r\n" in found, found
+        send(master, b"2g", b"/resize-source: ")
+        send(master, b"\x1a", b"$ ")
+        resumed = send(master, b"fg\n", b"/resize-source: ")
+        assert b"fghij\r\nklmno\r\np\r\n" in resumed, resumed
+        send(master, b"q", b"$ ")
+        send(master, b"stty rows 24 cols 80\n", b"$ ")
+
         # The producer holds its pipe open while waiting for a writer on another FIFO.
         send(master, b"mkfifo /tmp/more-release\n", b"$ ")
         streamed = send(master, b"(printf 'pipe-one\\npipe-two\\n'; read x </tmp/more-release) | more -n3\n", b"-: ")
@@ -137,7 +157,7 @@ with TemporaryDirectory() as temporary:
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
         files = [(f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
-                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo", "mv")]
+                 for name in ("sh", "more", "cat", "cmp", "printf", "mkfifo", "mv", "stty", "sleep")]
         files += [
             ("filter", br"""set -e
 more /plain - </suffix >/tmp/unchanged
@@ -154,6 +174,7 @@ printf 'more filter passed\n'
             ("other", b"other\n", 0o644),
             ("spaced name", b"with spaces\n", 0o644),
             ("editor-source", b"start\n\n\nabcdefghijklm\nomega\nlast\n", 0o644),
+            ("resize-source", b"abcdefghijklmnop\nsecond-line\nthird-line\nlast\n", 0o644),
             ("vi", br"""#!/bin/sh
 printf 'editor args:%s|%s|%s\neditor input: ' "$1" "$2" "$3"
 IFS= read -r line
@@ -166,4 +187,4 @@ printf 'editor read:%s\n' "$line"
             archive.addfile(entry, BytesIO(data))
     for image in direct, ninep:
         verify(image, volume)
-print("Guest more passed for editor invocation, file switching, reload, and streaming in both filesystem profiles")
+print("Guest more passed for resizing, editor invocation, file switching, reload, and streaming in both filesystem profiles")
