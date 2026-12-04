@@ -6,7 +6,7 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{poll::{POLLERR, READ_EVENTS}, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, udp_payload_limit},
+use crate::{poll::READ_EVENTS, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, udp_payload_limit},
     server::{InternetSocket, MulticastGroup, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
 const IPV4_HEADER: usize = 6;
@@ -24,7 +24,6 @@ struct Connection {
     read_end: usize,
     name: [u8; 11],
     name_length: usize,
-    reported_error: bool,
     kind: InternetSocket,
     peer: Option<SocketAddr>,
 }
@@ -127,7 +126,7 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false, kind, peer: None }),
+            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, kind, peer: None }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
@@ -151,6 +150,19 @@ impl<'a> NetworkMount<'a> {
         line.write_fmt(command).map_err(|_| EIO)?;
         let bytes = &line.buffer[..line.length];
         if self.client.write(file, 0, bytes)? == bytes.len() { Ok(()) } else { Err(EIO) }
+    }
+
+    fn read_socket_code(&mut self, handle: u8, name: &[u8]) -> Result<u32, u32> {
+        let connection = self.connection(handle)?;
+        let file = self.open_file(&[connection.transport(), connection.name(), name], O_RDONLY)?;
+        let mut bytes = [0; 4];
+        let result = self.client.read(file, 0, &mut bytes);
+        let release = self.client.clunk(file.fid);
+        if result? != bytes.len() {
+            return Err(EIO);
+        }
+        release?;
+        Ok(u32::from_le_bytes(bytes))
     }
 }
 
@@ -331,30 +343,14 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32> {
-        let connection = self.connection(handle)?;
-        let file = self.open_file(&[connection.transport(), connection.name(), b"connect-result"], O_RDONLY)?;
-        let mut bytes = [0; 4];
-        let result = self.client.read(file, 0, &mut bytes);
-        let release = self.client.clunk(file.fid);
-        if result? != bytes.len() {
-            return Err(EIO);
-        }
-        release?;
-        Ok(u32::from_le_bytes(bytes))
+        self.read_socket_code(handle, b"connect-result")
     }
 
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32> {
-        let connection = self.connection(handle)?;
-        if connection.datagram() || connection.reported_error {
+        if self.connection(handle)?.datagram() {
             return Ok(0);
         }
-        match self.connect_status(handle)? {
-            0 | crate::ENOTCONN | crate::EINPROGRESS => Ok(0),
-            error => {
-                self.connections[handle as usize].as_mut().expect("active socket").reported_error = true;
-                Ok(error)
-            }
-        }
+        self.read_socket_code(handle, b"error")
     }
 
     fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
@@ -417,9 +413,6 @@ impl NetworkPort for NetworkMount<'_> {
         let mut events = i16::from_le_bytes(bytes);
         if connection.read_start != connection.read_end || self.pending[slot].is_some() {
             events |= READ_EVENTS;
-        }
-        if connection.reported_error {
-            events &= !POLLERR;
         }
         Ok(events)
     }

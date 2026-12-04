@@ -2,7 +2,7 @@
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 
-use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
+use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, ECONNRESET, EINPROGRESS, EINVAL, EISCONN,
     EMFILE, ENOTCONN, EOVERFLOW, EPERM, EPIPE, ETIMEDOUT};
 use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
@@ -38,6 +38,7 @@ struct Entry {
     backlog: usize,
     queued_for: u32,
     outbound: Outbound,
+    pending_error: u32,
 }
 
 #[derive(Default)]
@@ -72,7 +73,7 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4), local: None, started: false, receive_closed: false, nodelay: false, reuseaddr: false, announcing: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4), local: None, started: false, receive_closed: false, nodelay: false, reuseaddr: false, announcing: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, pending_error: 0 }
         });
         Self { sockets, port_entropy, entries, next: 1, listen_ipv4, listen_ipv6, additional_bindings: [None; 2] }
     }
@@ -173,7 +174,7 @@ impl<'a> Sessions<'a> {
         let socket = self.sockets.get_mut::<Socket>(entry.handle);
         socket.set_timeout(None);
         socket.set_nagle_enabled(true);
-        *entry = Entry { id, owner, opens: 1, family: Family::new(version), local: None, started: false, receive_closed: false, nodelay: false, reuseaddr: false, announcing: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        *entry = Entry { id, owner, opens: 1, family: Family::new(version), local: None, started: false, receive_closed: false, nodelay: false, reuseaddr: false, announcing: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, pending_error: 0, ..*entry };
         Ok(id)
     }
 
@@ -335,6 +336,28 @@ impl<'a> Sessions<'a> {
         Ok(pending.id)
     }
 
+    /// Observe only validated ingress transitions. In these four states an incoming
+    /// segment can close a socket immediately only if the TCP stack accepts a reset.
+    pub fn observe_ingress(&mut self, previous: u8) -> u8 {
+        let mut active = 0;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.opens == 0 || !entry.started || entry.backlog != 0 {
+                continue;
+            }
+            let bit = 1 << index;
+            let state = self.sockets.get::<Socket>(entry.handle).state();
+            if matches!(state, State::Established | State::CloseWait | State::FinWait1 | State::FinWait2) {
+                active |= bit;
+                if matches!(entry.outbound, Outbound::Waiting(_)) {
+                    entry.outbound = Outbound::Done(0);
+                }
+            } else if state == State::Closed && previous & bit != 0 {
+                entry.pending_error = ECONNRESET;
+            }
+        }
+        active
+    }
+
     pub fn maintain(&mut self, now: Instant) {
         for entry in &mut self.entries {
             let socket = self.sockets.get_mut::<Socket>(entry.handle);
@@ -347,9 +370,11 @@ impl<'a> Sessions<'a> {
                     entry.outbound = Outbound::Done(0);
                 } else if state == State::Closed {
                     entry.outbound = Outbound::Done(ECONNREFUSED);
+                    entry.pending_error = ECONNREFUSED;
                 } else if now >= deadline {
                     socket.abort();
                     entry.outbound = Outbound::Done(ETIMEDOUT);
+                    entry.pending_error = ETIMEDOUT;
                 }
             }
             if entry.queued_for != 0 && state == State::Closed {
@@ -520,6 +545,11 @@ impl<'a> Sessions<'a> {
         })
     }
 
+    pub fn take_socket_error(&mut self, id: u32) -> Result<u32, u32> {
+        let index = self.entry(id)?;
+        Ok(core::mem::take(&mut self.entries[index].pending_error))
+    }
+
     pub fn readiness(&self, id: u32) -> Result<Readiness, u32> {
         let entry = self.entries[self.entry(id)?];
         if entry.backlog != 0 {
@@ -530,7 +560,7 @@ impl<'a> Sessions<'a> {
             return Ok(Readiness::default());
         }
         if matches!(entry.outbound, Outbound::Done(errno) if errno != 0) {
-            return Ok(Readiness { read: true, hangup: true, error: true, ..Readiness::default() });
+            return Ok(Readiness { read: true, hangup: true, error: entry.pending_error != 0, ..Readiness::default() });
         }
         // Closing and LastAck await acknowledgement of our FIN with both halves closed.
         let hangup = matches!(socket.state(), State::Closing | State::LastAck | State::TimeWait | State::Closed)
@@ -539,7 +569,7 @@ impl<'a> Sessions<'a> {
             read: entry.receive_closed || socket.can_recv() || !socket.may_recv(),
             write: !hangup && (socket.can_send() || !socket.may_send()),
             hangup,
-            error: false,
+            error: entry.pending_error != 0,
         })
     }
 
@@ -659,7 +689,10 @@ impl<'a> Sessions<'a> {
         } else if socket.may_recv() || Self::pending(socket) {
             Err(EAGAIN)
         } else {
-            Ok(0)
+            match self.take_socket_error(id)? {
+                0 => Ok(0),
+                error => Err(error),
+            }
         }
     }
 
@@ -672,7 +705,10 @@ impl<'a> Sessions<'a> {
         } else if socket.may_send() || Self::pending(socket) {
             Err(EAGAIN)
         } else {
-            Err(EPIPE)
+            match self.take_socket_error(id)? {
+                0 => Err(EPIPE),
+                error => Err(error),
+            }
         }
     }
 }

@@ -9,11 +9,11 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
-        close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
+        close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, ECONNRESET, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
         socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, listen, recv, send,
             sendmsg, setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
             SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
-        poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
+        poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
         select::{select, FdSet, Timeval},
     };
 
@@ -101,6 +101,41 @@ mod guest {
         assert_eq!(send(first, b"", MSG_NOSIGNAL), Err(EPIPE));
         assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Err(EPIPE));
         close(first).unwrap();
+        for (port, ready) in [
+            (8082, b"POSIX reset read ready\n".as_slice()),
+            (8083, b"POSIX reset option ready\n".as_slice()),
+            (8084, b"POSIX reset send ready\n".as_slice()),
+        ] {
+            let fd = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            connect_ipv4(fd, SocketAddrV4::new(remote, port)).unwrap();
+            let alias = dup(fd).unwrap();
+            write(1, ready).unwrap();
+            if port == 8082 {
+                let mut readable = [PollFd::new(alias, POLLIN)];
+                assert_eq!(poll(&mut readable, -1), Ok(1));
+                assert_eq!(readable[0].revents, POLLIN);
+                write(1, b"POSIX reset data queued\n").unwrap();
+            }
+            let mut events = [PollFd::new(alias, 0)];
+            assert_eq!(poll(&mut events, -1), Ok(1));
+            assert_eq!(events[0].revents, POLLERR | POLLHUP);
+            match port {
+                8082 => {
+                    assert_eq!(recv(fd, &mut bytes, 0), Ok(4));
+                    assert_eq!(&bytes[..4], b"tail");
+                    assert_eq!(recv(fd, &mut bytes, 0), Err(ECONNRESET));
+                }
+                8083 => assert_eq!(getsockopt(fd, SOL_SOCKET, SO_ERROR), Ok(ECONNRESET as i32)),
+                _ => assert_eq!(send(fd, b"x", MSG_NOSIGNAL), Err(ECONNRESET)),
+            }
+            assert_eq!(getsockopt(alias, SOL_SOCKET, SO_ERROR), Ok(0));
+            assert_eq!(poll(&mut events, 0), Ok(1));
+            assert_eq!(events[0].revents, POLLHUP);
+            assert_eq!(recv(alias, &mut bytes, 0), Ok(0));
+            assert_eq!(send(alias, b"x", MSG_NOSIGNAL), Err(EPIPE));
+            close(alias).unwrap();
+            close(fd).unwrap();
+        }
         write(1, b"POSIX connect over 9P complete\n").unwrap();
         0
     }

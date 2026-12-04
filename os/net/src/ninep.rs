@@ -55,6 +55,7 @@ pub enum Node {
     Local(u32),
     Remote(u32),
     ConnectResult(u32),
+    SocketError(u32),
     Events(u32),
     NoDelay(u32),
     V6Only(u32),
@@ -73,14 +74,14 @@ impl Node {
     }
 
     fn read_only(self) -> bool {
-        matches!(self, Self::Interfaces | Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::Events(_)
+        matches!(self, Self::Interfaces | Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::SocketError(_) | Self::Events(_)
             | Self::Udp(UdpNode::Local(_) | UdpNode::Remote(_) | UdpNode::Events(_)))
     }
 
     fn id(self) -> Option<u32> {
         match self {
             Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id)
-            | Self::Connection(id) | Self::Local(id) | Self::Remote(id) | Self::ConnectResult(id) | Self::Events(id)
+            | Self::Connection(id) | Self::Local(id) | Self::Remote(id) | Self::ConnectResult(id) | Self::SocketError(id) | Self::Events(id)
             | Self::NoDelay(id) | Self::V6Only(id) | Self::ReuseAddr(id) => Some(id),
             _ => None,
         }
@@ -138,29 +139,30 @@ impl<'a, D: Device> TcpExport<'a, D> {
     }
 
     pub fn poll(&mut self, now: Instant) {
-        let sockets = &mut self.sessions.sockets;
         self.interface.poll_maintenance(now);
         // Ingress can use the only transmit slot to send an immediate response.
         // Alternate first use of that slot between ingress and queued output.
         let egress_first = self.egress_first;
         self.egress_first = !egress_first;
         if egress_first {
-            self.interface.poll_egress(now, &mut self.device, sockets);
+            self.interface.poll_egress(now, &mut self.device, &mut self.sessions.sockets);
         }
+        let mut active = self.sessions.observe_ingress(0);
         // Run socket maintenance and 9P requests between batches even with continuous ingress.
         for _ in 0..POLL_BATCH {
-            match self.interface.poll_ingress_single(now, &mut self.device, sockets) {
+            match self.interface.poll_ingress_single(now, &mut self.device, &mut self.sessions.sockets) {
                 PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => {
+                    active = self.sessions.observe_ingress(active);
                     if let Some(udp) = &mut self.udp {
-                        udp.dispatch(sockets, self.interface.ip_addrs());
+                        udp.dispatch(&mut self.sessions.sockets, self.interface.ip_addrs());
                     }
                 }
             }
         }
         for _ in usize::from(egress_first)..POLL_BATCH {
-            if self.interface.poll_egress(now, &mut self.device, sockets) == PollResult::None {
+            if self.interface.poll_egress(now, &mut self.device, &mut self.sessions.sockets) == PollResult::None {
                 break;
             }
         }
@@ -296,6 +298,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 b"local" => Ok(Node::Local(id)),
                 b"remote" => Ok(Node::Remote(id)),
                 b"connect-result" => Ok(Node::ConnectResult(id)),
+                b"error" => Ok(Node::SocketError(id)),
                 b"events" => Ok(Node::Events(id)),
                 b"nodelay" => Ok(Node::NoDelay(id)),
                 b"v6only" if self.sessions.version(id) == Ok(IpVersion::Ipv6) => Ok(Node::V6Only(id)),
@@ -327,6 +330,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::NoDelay(id) => (7 << 34) | u64::from(id),
             Node::V6Only(id) => (9 << 34) | u64::from(id),
             Node::ReuseAddr(id) => (10 << 34) | u64::from(id),
+            Node::SocketError(id) => (11 << 34) | u64::from(id),
             Node::Udp(node) => return node.qid(),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
@@ -345,7 +349,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 .map_or(0, |version| endpoint_size(version) as i64),
             Node::Udp(UdpNode::Local(id) | UdpNode::Remote(id)) => self.udp.as_ref()
                 .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| endpoint_size(version) as i64),
-            Node::ConnectResult(_) => 4,
+            Node::ConnectResult(_) | Node::SocketError(_) => 4,
             Node::NoDelay(_) | Node::V6Only(_) | Node::ReuseAddr(_)
             | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_) | UdpNode::ReuseAddr(_)) => 1,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
@@ -404,7 +408,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Clone(version) => Ok(Node::Control(self.sessions.allocate(version, process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
             Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id)
-            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) => {
+            | Node::ConnectResult(id) | Node::SocketError(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) => {
                 self.sessions.open(id, process)?;
                 Ok(node)
             }
@@ -427,7 +431,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             return;
         }
         if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id)
-            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) = node {
+            | Node::ConnectResult(id) | Node::SocketError(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) = node {
             self.sessions.close(id);
         }
     }
@@ -499,6 +503,13 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::ConnectResult(id) => {
                 connect_result = self.sessions.connect_status(id)?.to_le_bytes();
                 &connect_result
+            }
+            Node::SocketError(id) => {
+                if offset != 0 || output.len() < 4 {
+                    return Err(EINVAL);
+                }
+                output[..4].copy_from_slice(&self.sessions.take_socket_error(id)?.to_le_bytes());
+                return Ok(4);
             }
             Node::NoDelay(id) => {
                 nodelay = [u8::from(self.sessions.nodelay(id, None)?)];
@@ -625,6 +636,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     (Node::NoDelay(id), b"nodelay"),
                     (Node::V6Only(id), b"v6only"),
                     (Node::ReuseAddr(id), b"reuseaddr"),
+                    (Node::SocketError(id), b"error"),
                 ].into_iter().enumerate() {
                     if matches!(file, Node::V6Only(_)) && self.sessions.version(id) != Ok(IpVersion::Ipv6) {
                         continue;
