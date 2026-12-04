@@ -26,7 +26,7 @@ impl Kind {
     }
 
     pub fn tracks_links(self) -> bool {
-        self == Self::File || self.device().is_some()
+        matches!(self, Self::File | Self::Symlink | Self::Fifo) || self.device().is_some()
     }
 }
 

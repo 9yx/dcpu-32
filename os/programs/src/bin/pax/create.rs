@@ -173,19 +173,19 @@ impl<'a> Walker<'a> {
                 member.kind = Kind::Hardlink;
                 member.target.clone_from(target);
             }
-            if kind == Kind::File && (member.kind == Kind::File || self.options.link_data) {
-                member.size = u64::try_from(info.st_size).map_err(|_| EINVAL)?;
-                if !self.options.link_copy {
-                    match origin.open() {
-                        Ok(fd) => source = Some(fd),
-                        Err(_) => {
-                            self.error(path, b"cannot open unchanged source member");
-                            return Ok(());
-                        }
+        }
+        if kind == Kind::File && (member.kind == Kind::File || self.options.link_data) {
+            member.size = u64::try_from(info.st_size).map_err(|_| EINVAL)?;
+            if !self.options.link_copy {
+                match origin.open() {
+                    Ok(fd) => source = Some(fd),
+                    Err(_) => {
+                        self.error(path, b"cannot open unchanged source member");
+                        return Ok(());
                     }
                 }
             }
-        } else if kind == Kind::Symlink {
+        } else if member.kind == Kind::Symlink {
             let mut buffer = [0; PATH_MAX];
             let Ok(length) = readlink(path, &mut buffer) else {
                 self.error(path, b"cannot read symbolic link");

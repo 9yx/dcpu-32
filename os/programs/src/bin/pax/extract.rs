@@ -90,7 +90,8 @@ impl<'a> Extractor<'a> {
         let name = clean(name, false).ok()?;
         let (dir, base) = parent(self.root.0, &name, false).ok()?;
         let info = fstatat(dir.0, base, AT_SYMLINK_NOFOLLOW).ok()?;
-        matches!(info.st_mode & S_IFMT, S_IFREG | S_IFCHR | S_IFBLK).then_some(identity(&info))
+        matches!(info.st_mode & S_IFMT, S_IFREG | S_IFLNK | S_IFIFO | S_IFCHR | S_IFBLK)
+            .then_some(identity(&info))
     }
 
     pub fn receive(
@@ -166,7 +167,7 @@ impl<'a> Extractor<'a> {
         }
         if let Some(source) = source.filter(|_| {
             self.options.link_copy
-                && (matches!(member.kind, Kind::File | Kind::Hardlink | Kind::Fifo) || member.kind.device().is_some())
+                && (member.kind == Kind::Hardlink || member.kind.tracks_links())
         }) {
             if let Ok(temporary) = self.stage_source_link(source, parent.0) {
                 if let Err(error) = data(None) {

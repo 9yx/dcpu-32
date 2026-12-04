@@ -475,6 +475,48 @@ printf 'interactive pax passed\n'
 """
 
 
+special_link_script = br"""set -e
+cd /tmp
+mkdir source restored copied linked
+ln -s missing-target source/sym
+ln -P source/sym source/sym-link
+mkfifo source/pipe
+ln -P source/pipe source/pipe-link
+
+inode() {
+    set -- $(ls -di "$1")
+    test "$#" -eq 2
+    printf '%s\n' "$1"
+}
+
+check_pairs() {
+    test -h "$1/sym" && test -h "$1/sym-link" || exit 71
+    test -p "$1/pipe" && test -p "$1/pipe-link" || exit 72
+    test "$(inode "$1/sym")" = "$(inode "$1/sym-link")" || exit 73
+    test "$(inode "$1/pipe")" = "$(inode "$1/pipe-link")" || exit 74
+}
+
+for format in ustar pax cpio; do
+    pax -w -x "$format" -f mixed source/sym source/sym-link source/pipe source/pipe-link
+    (cd restored && pax -r -f ../mixed)
+    check_pairs restored/source
+    printf 'FORMAT %s\n' "$format"
+    cat mixed
+    printf 'END FORMAT\n'
+    rm -r restored/source
+done
+pax -rw source copied
+check_pairs copied/source
+test "$(inode source/sym)" != "$(inode copied/source/sym)"
+test "$(inode source/pipe)" != "$(inode copied/source/pipe)"
+pax -rwl source linked
+check_pairs linked/source
+test "$(inode source/sym)" = "$(inode linked/source/sym)"
+test "$(inode source/pipe)" = "$(inode linked/source/pipe)"
+printf 'special hard links passed\n'
+"""
+
+
 link_script = b"""set -e
 cd /tmp
 mkdir source linked referred followed fallback kept
@@ -827,6 +869,7 @@ with TemporaryDirectory() as directory:
             "cpio-checks": cpio_script,
             "rename-checks": rename_script,
             "link-checks": link_script,
+            "special-link-checks": special_link_script,
             "interactive-checks": interactive_script,
             "header-name-checks": header_name_script,
             "global-options-checks": global_options_script,
@@ -996,6 +1039,32 @@ with TemporaryDirectory() as directory:
         return result.stdout
 
     for image in direct, ninep:
+        links = run(image, "special-link-checks")
+        for fmt in (b"ustar", b"pax", b"cpio"):
+            _, marker, remainder = links.partition(b"FORMAT " + fmt + b"\n")
+            assert marker, (image, fmt, links[:1000])
+            contents, end, links = remainder.partition(b"END FORMAT\n")
+            assert end, (image, fmt, remainder[:1000])
+            if fmt == b"cpio":
+                members = odc_members(contents)
+                sym, sym_data = members[b"source/sym"]
+                sym_link, sym_link_data = members[b"source/sym-link"]
+                pipe, pipe_data = members[b"source/pipe"]
+                pipe_link, pipe_link_data = members[b"source/pipe-link"]
+                assert sym[:4] == sym_link[:4] and sym[3] == 2
+                assert pipe[:4] == pipe_link[:4] and pipe[3] == 2
+                assert sym_data == sym_link_data == b"missing-target"
+                assert pipe_data == pipe_link_data == b""
+            else:
+                with tarfile.open(fileobj=BytesIO(contents)) as archive:
+                    symlink = archive.getmember("source/sym")
+                    assert symlink.issym() and symlink.linkname == "missing-target"
+                    assert archive.getmember("source/pipe").isfifo()
+                    for name in ("sym", "pipe"):
+                        alias = archive.getmember(f"source/{name}-link")
+                        assert alias.islnk() and alias.linkname == f"source/{name}" and alias.size == 0
+        assert links == b"special hard links passed\n$ exit\nconsole: stopped\n", (image, links)
+
         before, mark, listing = run(image, "device-checks").partition(b"DEVICE_LS\n")
         assert mark and b"cannot write archive member" in before, (image, before)
         listing, mark, archives = listing.partition(b"DEVICE_TAR\n")
