@@ -510,20 +510,26 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     }
 
     pub fn mknod_socket(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
-        self.mknod(directory, name, crate::stat::S_IFSOCK | mode, gid)
+        self.mknod(directory, name, crate::stat::S_IFSOCK | mode, gid, 0)
     }
 
     pub fn mknod_fifo(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
-        self.mknod(directory, name, crate::stat::S_IFIFO | mode, gid)
+        self.mknod(directory, name, crate::stat::S_IFIFO | mode, gid, 0)
     }
 
-    fn mknod(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32) -> Result<Qid, u32> {
+    pub(crate) fn mknod_device(
+        &mut self, directory: Fid, name: &[u8], mode: u32, gid: u32, device: u32,
+    ) -> Result<Qid, u32> {
+        self.mknod(directory, name, mode, gid, device)
+    }
+
+    fn mknod(&mut self, directory: Fid, name: &[u8], mode: u32, gid: u32, device: u32) -> Result<Qid, u32> {
         let mut reply = self.request(wire::TMKNOD, |out| {
             out.u32(directory.0)?;
             out.string(name)?;
             out.u32(mode)?;
-            out.u32(0)?;
-            out.u32(0)?;
+            out.u32(device >> 16)?;
+            out.u32(device & u32::from(u16::MAX))?;
             out.u32(gid)
         })?;
         let qid = Qid::decode(&mut reply).ok_or(EPROTO)?;

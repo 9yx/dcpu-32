@@ -64,6 +64,7 @@ impl DeviceNode {
         stat.st_rdev = match self {
             Self::Tty => TTY_RDEV,
             Self::Console => CONSOLE_RDEV,
+            Self::Entropy => 0x0001_0001,
             _ => 0,
         };
         stat

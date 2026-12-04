@@ -353,6 +353,16 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.publish(slot, parent, name, access, None).map(|_| ())
     }
 
+    fn create_device_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.forget_namespace();
+        let parent = self.fids(parent)?.anchor;
+        let slot = self.reserve_tmp(false, live)?;
+        self.client.mknod_device(parent, name, access.mode, access.gid, device)?;
+        self.publish(slot, parent, name, access, None).map(|_| ())
+    }
+
     fn symlink_at(
         &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {

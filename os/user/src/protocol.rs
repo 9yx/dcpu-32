@@ -304,6 +304,7 @@ pub(crate) const NETWORK_INTERFACE: u32 = 185;
 pub(crate) const SOCKET_IPV6_MEMBERSHIP: u32 = 186;
 pub(crate) const IPV6_MEMBERSHIP_BYTES: usize = 20;
 pub(crate) const SOCKET_IPV4_MEMBERSHIP: u32 = 187;
+pub(crate) const MKNOD_DEVICE_AT: u32 = 188;
 pub(crate) const IPV4_MEMBERSHIP_BYTES: usize = 8;
 pub(crate) const PTY_NAME: u32 = 0;
 pub(crate) const PTY_GRANT: u32 = 1;

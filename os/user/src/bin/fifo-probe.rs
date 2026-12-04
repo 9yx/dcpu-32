@@ -37,7 +37,7 @@ fn check_mknodat() {
     use dcpu32_user::{
         ffi, fstatat, getegid, geteuid, mknodat, setgid, setuid, symlinkat, unlinkat, umask,
         EEXIST, EPERM, O_SEARCH,
-        stat::S_IFCHR,
+        stat::{S_IFCHR, S_IFREG},
     };
 
     let dir = open(b"/tmp", O_SEARCH).unwrap();
@@ -57,7 +57,7 @@ fn check_mknodat() {
     assert_eq!(fstatat(dir, b"does-not-exist", 0), Err(ENOENT));
     assert_eq!(mknodat(-1, b"relative", S_IFIFO | 0o600, 0), Err(EBADF));
     assert_eq!(mknodat(dir, b"bad-device", S_IFIFO | 0o600, 1), Err(EINVAL));
-    assert_eq!(mknodat(dir, b"bad-type", S_IFCHR | 0o600, 0), Err(EPERM));
+    assert_eq!(mknodat(dir, b"bad-type", S_IFREG | 0o600, 0), Err(EPERM));
     for name in [b"bad-device".as_slice(), b"bad-type"] {
         assert_eq!(fstatat(dir, name, 0), Err(ENOENT));
     }

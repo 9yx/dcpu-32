@@ -512,7 +512,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Allocation and free-space accounting both need the references
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKSPECIALAT | OPENAT
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | OPENAT
             | TMPFILE | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.transfers[endpoint_slot].endpoint == caller
                 && self.transfers[endpoint_slot].process == process_id
@@ -576,7 +576,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
-            | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
+            | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
@@ -1773,7 +1773,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, Some(offset), &mut put)),
             TMPFILE if request == [TMPFILE, 0, 0, 0] => self.open_temporary_file(),
-            op @ (OPENAT | MKDIRAT | MKSPECIALAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
+            op @ (OPENAT | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
                 | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
                 if header == op || op == FCHOWNAT =>
             {
@@ -2193,7 +2193,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
         if path.contains(&0)
-            || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | MKSPECIALAT) && second != 0)
+            || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | MKSPECIALAT | MKNOD_DEVICE_AT) && second != 0)
         {
             return Err(EINVAL);
         }
@@ -2254,6 +2254,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 };
                 pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
                     fs.make_special(found, self.credentials, first, kind,
+                        || self.files.tmp_pins() | self.process_pins).map(|()| 0)
+                })
+            }
+            MKNOD_DEVICE_AT => {
+                pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
+                    fs.make_device(found, self.credentials, first, second,
                         || self.files.tmp_pins() | self.process_pins).map(|()| 0)
                 })
             }

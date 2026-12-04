@@ -7,7 +7,7 @@ use super::{
 use crate::{
     credentials::{AccessSubject, FileAccess, EXECUTE, READ, WRITE},
     dirent::{DT_DIR, DT_LNK, DT_REG},
-    stat::{Stat, TimeUpdate, Timespec, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
+    stat::{Stat, TimeUpdate, Timespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID},
     tmpfs::{TmpFs, TmpNode},
     EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EOVERFLOW, EPERM,
     O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
@@ -76,12 +76,12 @@ impl<'a> TmpExport<'a> {
     }
 
     fn create_special(
-        &mut self, parent: TmpNode, name: &[u8], mode: u32, gid: u32, kind: u32,
+        &mut self, parent: TmpNode, name: &[u8], mode: u32, gid: u32, kind: u32, device: u32,
     ) -> Result<ExportNode, u32> {
         let parent_access = self.directory(parent)?;
         self.subject.permits_entry_change(parent_access, None)?;
         let access = self.creation_access(parent_access, mode, false, gid)?;
-        self.fs.create_special_at(parent, name, access, kind, || Self::live(&self.references))
+        self.fs.create_special_at(parent, name, access, kind, device, || Self::live(&self.references))
             .map(ExportNode)
     }
 
@@ -182,7 +182,7 @@ impl Tree for TmpExport<'_> {
             return Err(ENOTDIR);
         }
         self.subject.permits(self.fs.access(node), rights)?;
-        if matches!(self.fs.access(node).mode & S_IFMT, S_IFSOCK | S_IFIFO) {
+        if matches!(self.fs.access(node).mode & S_IFMT, S_IFSOCK | S_IFIFO | S_IFCHR | S_IFBLK) {
             return Err(ENXIO);
         }
         if flags & O_TRUNC != 0 {
@@ -225,13 +225,26 @@ impl Tree for TmpExport<'_> {
     fn mknod_socket(
         &mut self, ExportNode(parent): ExportNode, name: &[u8], mode: u32, gid: u32,
     ) -> Result<ExportNode, u32> {
-        self.create_special(parent, name, mode, gid, S_IFSOCK)
+        self.create_special(parent, name, mode, gid, S_IFSOCK, 0)
+    }
+
+    fn mknod_device(
+        &mut self, ExportNode(parent): ExportNode, name: &[u8], mode: u32, gid: u32, device: u32,
+    ) -> Result<ExportNode, u32> {
+        if !self.subject.privileged() {
+            return Err(EPERM);
+        }
+        let kind = mode & S_IFMT;
+        if !matches!(kind, S_IFBLK | S_IFCHR) {
+            return Err(EINVAL);
+        }
+        self.create_special(parent, name, mode, gid, kind, device)
     }
 
     fn mknod_fifo(
         &mut self, ExportNode(parent): ExportNode, name: &[u8], mode: u32, gid: u32,
     ) -> Result<ExportNode, u32> {
-        self.create_special(parent, name, mode, gid, S_IFIFO)
+        self.create_special(parent, name, mode, gid, S_IFIFO, 0)
     }
 
     fn symlink(

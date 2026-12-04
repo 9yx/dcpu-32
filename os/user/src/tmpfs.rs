@@ -3,8 +3,8 @@
 use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
-    dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
-    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    dirent::{DirEntry, DIRENT_BYTES, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
+    stat::{Stat, TimeUpdate, Timespec, SET_ID, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EEXIST, EFBIG, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 mod ram;
@@ -70,13 +70,14 @@ struct Inode {
     links: u32,
     number: u64,
     access: FileAccess,
+    device: u32,
     size: usize,
     times: [Timespec; 3], // atime, mtime, ctime
 }
 
 impl Inode {
     const EMPTY: Self = Self {
-        allocated: false, links: 0, number: 0, access: FileAccess::root(0), size: 0,
+        allocated: false, links: 0, number: 0, access: FileAccess::root(0), device: 0, size: 0,
         times: [Timespec::new(0, 0); 3],
     };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
@@ -304,10 +305,12 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn create_special_at(
-        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, live: impl FnOnce() -> u32,
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, kind: u32, device: u32, live: impl FnOnce() -> u32,
     ) -> Result<TmpNode, u32> {
         let node = self.create_at(parent, name, access, false, live)?;
-        self.inode_mut(node).access.mode = (access.mode & !S_IFMT) | kind;
+        let inode = self.inode_mut(node);
+        inode.access.mode = (access.mode & !S_IFMT) | kind;
+        inode.device = device;
         Ok(node)
     }
 
@@ -459,6 +462,7 @@ impl<'a> TmpFs<'a> {
         let file = self.inode(node);
         let mut stat = Stat::device(DEVICE, file.number, file.access.mode);
         stat.st_uid = file.access.uid;
+        stat.st_rdev = file.device;
         stat.st_gid = file.access.gid;
         [stat.st_atim, stat.st_mtim, stat.st_ctim] = file.times;
         if node.is_directory() {
@@ -511,6 +515,9 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn resize(&mut self, node: TmpNode, length: u64, now: Timespec) -> Result<(), u32> {
+        if matches!(self.inode(node).access.mode & S_IFMT, S_IFBLK | S_IFCHR) {
+            return Err(EINVAL);
+        }
         if length > FILE_BYTES as u64 {
             return Err(EFBIG);
         }
@@ -642,6 +649,8 @@ impl<'a> TmpFs<'a> {
                         S_IFLNK => DT_LNK,
                         S_IFIFO => DT_FIFO,
                         S_IFSOCK => DT_SOCK,
+                        S_IFCHR => DT_CHR,
+                        S_IFBLK => DT_BLK,
                         _ => DT_REG,
                     };
                     (inode.number, kind, &entry.name[..entry.len])

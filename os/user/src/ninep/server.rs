@@ -7,7 +7,7 @@ use super::{
         NOTAG, VERSION,
     },
 };
-use crate::stat::{Stat, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
+use crate::stat::{Stat, S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
 use crate::{SharedExtent, AT_REMOVEDIR, EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, EROFS, O_APPEND};
 
 const DEFAULT_FIDS: usize = 16;
@@ -104,6 +104,11 @@ pub trait Tree {
         Err(EROFS)
     }
     fn mknod_socket(&mut self, _directory: Self::Node, _name: &[u8], _mode: u32, _gid: u32) -> Result<Self::Node, u32> {
+        Err(EROFS)
+    }
+    fn mknod_device(
+        &mut self, _directory: Self::Node, _name: &[u8], _mode: u32, _gid: u32, _device: u32,
+    ) -> Result<Self::Node, u32> {
         Err(EROFS)
     }
     fn mknod_fifo(&mut self, _directory: Self::Node, _name: &[u8], _mode: u32, _gid: u32) -> Result<Self::Node, u32> {
@@ -425,13 +430,15 @@ impl<T: Tree> Session<T> {
                 let major = body.u32().ok_or(EINVAL)?;
                 let minor = body.u32().ok_or(EINVAL)?;
                 let gid = body.u32().ok_or(EINVAL)?;
-                if !body.done() || major != 0 || minor != 0 {
+                if !body.done() || major > u32::from(u16::MAX) || minor > u32::from(u16::MAX) {
                     return Err(EINVAL);
                 }
                 let node = self.entry(directory)?.node;
+                let device = major << 16 | minor;
                 let special = match mode & !0o777 {
-                    S_IFSOCK => self.tree.mknod_socket(node, name, mode & 0o777, gid)?,
-                    S_IFIFO => self.tree.mknod_fifo(node, name, mode & 0o777, gid)?,
+                    S_IFSOCK if device == 0 => self.tree.mknod_socket(node, name, mode & 0o777, gid)?,
+                    S_IFIFO if device == 0 => self.tree.mknod_fifo(node, name, mode & 0o777, gid)?,
+                    S_IFCHR | S_IFBLK => self.tree.mknod_device(node, name, mode, gid, device)?,
                     _ => return Err(EINVAL),
                 };
                 self.tree.qid(special).encode(payload);

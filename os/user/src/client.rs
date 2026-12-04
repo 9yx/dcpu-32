@@ -972,13 +972,13 @@ pub fn mk_socket_at(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
     path_at(MKSPECIALAT, dirfd, path, mode, crate::stat::S_IFSOCK).map(|_| ())
 }
 
-/// Create an XSI FIFO using the current working directory for a relative path.
+/// Create a special inode using the current working directory for a relative path.
 #[cfg(target_arch = "dcpu32")]
 pub fn mknod(path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
     mknodat(crate::AT_FDCWD, path, mode, device)
 }
 
-/// Create a FIFO with the same pathname rules as `mkfifoat`.
+/// Create a FIFO or a privileged device node with the pathname rules of `mkfifoat`.
 #[cfg(target_arch = "dcpu32")]
 pub fn mknodat(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<(), u32> {
     use crate::stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG};
@@ -987,7 +987,8 @@ pub fn mknodat(dirfd: i32, path: &[u8], mode: u32, device: u32) -> Result<(), u3
     }
     match mode & S_IFMT {
         S_IFIFO if device == 0 => mkfifoat(dirfd, path, mode & !S_IFMT),
-        S_IFBLK | S_IFCHR | S_IFDIR | S_IFREG => Err(crate::EPERM),
+        S_IFBLK | S_IFCHR => path_at(MKNOD_DEVICE_AT, dirfd, path, mode, device).map(|_| ()),
+        S_IFDIR | S_IFREG => Err(crate::EPERM),
         _ => Err(crate::EINVAL),
     }
 }

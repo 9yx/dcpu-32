@@ -8,7 +8,7 @@ use crate::{
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR},
     pathname::{EntryName, ResolvedEntry, WorkingDirectory},
     pipe::{End, FifoId},
-    stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
+    stat::{Stat, TimeUpdate, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     terminal::TerminalDevice,
     tmpfs::{SharedExtent, TmpFs, TmpNode},
     EACCES, EADDRINUSE, EBADF, EBUSY, ECONNREFUSED, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT,
@@ -353,6 +353,9 @@ pub trait TemporaryPort {
     fn create_fifo_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
+    fn create_device_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32>;
     fn symlink_at(
         &mut self, parent: TmpNode, name: &[u8], target: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32>;
@@ -403,14 +406,20 @@ impl TemporaryPort for TmpFs<'_> {
     fn create_socket_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32> {
-        let node = self.create_special_at(parent, name, access, S_IFSOCK, live)?;
+        let node = self.create_special_at(parent, name, access, S_IFSOCK, 0, live)?;
         Ok(TmpFs::stat(self, node).st_ino)
     }
 
     fn create_fifo_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(), u32> {
-        self.create_special_at(parent, name, access, S_IFIFO, live).map(|_| ())
+        self.create_special_at(parent, name, access, S_IFIFO, 0, live).map(|_| ())
+    }
+
+    fn create_device_at(
+        &mut self, parent: TmpNode, name: &[u8], access: FileAccess, device: u32, live: &dyn Fn() -> u32,
+    ) -> Result<(), u32> {
+        self.create_special_at(parent, name, access, access.mode & S_IFMT, device, live).map(|_| ())
     }
 
     fn symlink_at(
@@ -944,6 +953,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
+            S_IFBLK | S_IFCHR if !node.is_device_mount() => return Err(ENXIO),
             S_IFIFO => {
                 let end = match access {
                     O_RDONLY => End::Read,
@@ -1102,6 +1112,31 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         } else {
             self.mount(false)?.create_fifo(name.remote_entry()?, access)
         }
+    }
+
+    pub(crate) fn make_device(
+        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
+        device: u32, live: impl Fn() -> u32,
+    ) -> Result<(), u32> {
+        let kind = mode & S_IFMT;
+        if !matches!(kind, S_IFBLK | S_IFCHR) || mode & !(S_IFMT | 0o7777) != 0 {
+            return Err(EINVAL);
+        }
+        if !credentials.effective().privileged() {
+            return Err(EPERM);
+        }
+        let (node, parent, directory, name) = found.parts();
+        if node.is_some() {
+            return Err(EEXIST);
+        }
+        if directory {
+            return Err(ENOENT);
+        }
+        self.change_entry(credentials, parent, None)?;
+        let Node::Tmp(directory) = parent else { return Err(EROFS) };
+        let mut access = credentials.creation_access(mode, false, self.access(parent)?);
+        access.mode |= kind;
+        self.temp().create_device_at(directory, name.basename()?, access, device, &live)
     }
 
     pub(crate) fn symlink(

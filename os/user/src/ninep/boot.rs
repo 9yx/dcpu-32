@@ -223,6 +223,13 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         remap!(self, node, mknod_socket, name, mode, gid)
     }
 
+    fn mknod_device(
+        &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32, device: u32,
+    ) -> Result<Self::Node, u32> {
+        self.protect_proc(node, name)?;
+        remap!(self, node, mknod_device, name, mode, gid, device)
+    }
+
     fn mknod_fifo(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32,
     ) -> Result<Self::Node, u32> {

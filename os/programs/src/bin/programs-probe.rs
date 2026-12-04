@@ -6,6 +6,60 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 
 dcpu32_programs::entry!(run);
 
+fn check_device_copy() -> i32 {
+    use dcpu32_user::{
+        close, dirent::{DirEntry, DT_BLK, DT_CHR}, lstat, mknod, open, read_dir, seteuid,
+        stat::{S_IFBLK, S_IFCHR, S_IFMT}, ENXIO, EPERM, O_DIRECTORY, O_RDONLY,
+    };
+
+    let child = fork().unwrap();
+    if child == 0 {
+        seteuid(1000).unwrap();
+        assert_eq!(mknod(b"denied-device", S_IFCHR | 0o600, 0), Err(EPERM));
+        exit(0);
+    }
+    assert_eq!(waitpid(child, 0).unwrap().1, 0);
+    let disk_id = 0x1234_5678;
+    mknod(b"block-device", S_IFBLK | 0o640, disk_id).unwrap();
+
+    for (source, target, kind) in [
+        (&b"/dev/null"[..], &b"character-copy"[..], S_IFCHR),
+        (&b"block-device"[..], &b"block-copy"[..], S_IFBLK),
+    ] {
+        let child = fork().unwrap();
+        if child == 0 {
+            let _ = execve(b"/bin/cp", &[b"cp", b"-Rp", source, target], &[]);
+            exit(126);
+        }
+        if waitpid(child, 0).unwrap().1 != 0 {
+            return 1;
+        }
+        let original = lstat(source).unwrap();
+        let copy = lstat(target).unwrap();
+        assert_eq!(copy.st_mode & S_IFMT, kind);
+        assert_eq!(copy.st_mode, original.st_mode);
+        assert_eq!(copy.st_rdev, original.st_rdev);
+        assert_ne!((copy.st_dev, copy.st_ino), (original.st_dev, original.st_ino));
+    }
+    assert_eq!(lstat(b"block-copy").unwrap().st_rdev, disk_id);
+    assert_eq!(open(b"block-copy", O_RDONLY), Err(ENXIO));
+    assert_ne!(lstat(b"/dev/null").unwrap().st_rdev, lstat(b"/dev/urandom").unwrap().st_rdev);
+    let dir = open(b".", O_RDONLY | O_DIRECTORY).unwrap();
+    let mut entry = [DirEntry::EMPTY];
+    let mut seen = 0;
+    while read_dir(dir, &mut entry, 0).unwrap() == 1 {
+        match entry[0].name() {
+            b"character-copy" => assert_eq!(entry[0].d_type, DT_CHR),
+            b"block-copy" => assert_eq!(entry[0].d_type, DT_BLK),
+            _ => continue,
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    close(dir).unwrap();
+    0
+}
+
 fn check_socket_copy() -> i32 {
     use dcpu32_user::{
         chmod, close, lstat, seteuid,
@@ -442,6 +496,9 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if option == Some(b"--copy-socket") {
         return check_socket_copy();
+    }
+    if option == Some(b"--copy-device") {
+        return check_device_copy();
     }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
