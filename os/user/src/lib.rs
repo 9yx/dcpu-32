@@ -6,7 +6,6 @@
 
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod accounts;
-#[cfg(any(target_arch = "dcpu32", test))]
 pub mod aio;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod protocols;
@@ -23,7 +22,6 @@ pub mod allocator;
 mod atfork;
 pub mod block;
 pub mod calendar;
-#[cfg(any(target_arch = "dcpu32", test))]
 pub mod message_catalog;
 pub mod config;
 mod credentials;
@@ -110,6 +108,7 @@ mod protocol;
 pub mod select;
 pub mod wordexp;
 pub mod socket;
+pub mod netlink;
 pub mod stat;
 pub mod statvfs;
 #[cfg(target_arch = "dcpu32")]
@@ -187,6 +186,7 @@ const ENOTSUP: u32 = EOPNOTSUPP;
 pub const EAFNOSUPPORT: u32 = 97;
 pub const EADDRINUSE: u32 = 98;
 pub const EADDRNOTAVAIL: u32 = 99;
+pub const ENETUNREACH: u32 = 101;
 pub const ECONNABORTED: u32 = 103;
 pub const EISCONN: u32 = 106;
 pub const ENOTCONN: u32 = 107;

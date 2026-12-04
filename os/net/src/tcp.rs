@@ -88,6 +88,23 @@ impl<'a> Sessions<'a> {
         *binding = Some((address, handles));
     }
 
+    pub(crate) fn has_listeners(&self) -> bool {
+        self.entries.iter().any(|entry| entry.announcing || entry.backlog != 0)
+    }
+
+    pub(crate) fn set_listen_addresses(&mut self, addresses: &[smoltcp::wire::IpCidr]) {
+        self.listen_ipv4 = addresses.iter().find_map(|cidr| match cidr.address() {
+            IpAddress::Ipv4(ip) => Some(ip), _ => None,
+        }).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        self.listen_ipv6 = addresses.iter().find_map(|cidr| match cidr.address() {
+            IpAddress::Ipv6(ip) => Some(ip), _ => None,
+        }).unwrap_or(Ipv6Addr::UNSPECIFIED);
+        let mut others = addresses.iter().map(|cidr| cidr.address()).filter(|ip| *ip != self.listen_ipv6.into());
+        for (ip, _) in self.additional_bindings.iter_mut().flatten() {
+            *ip = others.next().unwrap_or(Ipv6Addr::UNSPECIFIED.into());
+        }
+    }
+
     fn additional_listeners(&self, index: usize) -> [Option<(SocketHandle, IpListenEndpoint)>; 2] {
         let entry = self.entries[index];
         if !entry.extra_listener {
@@ -96,7 +113,7 @@ impl<'a> Sessions<'a> {
         let port = entry.local.expect("listener binding").port;
         core::array::from_fn(|slot| {
             let (address, handles) = self.additional_bindings[slot].as_ref()?;
-            entry.family.binds(None, address.version())
+            (!address.is_unspecified() && entry.family.binds(None, address.version()))
                 .then_some((handles[index], IpListenEndpoint { addr: Some(*address), port }))
         })
     }

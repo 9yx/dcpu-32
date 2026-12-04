@@ -13,6 +13,7 @@ use smoltcp::{iface::{Interface, MulticastError, PollIngressSingleResult, PollRe
 
 use crate::{tcp::Sessions, udp::Sessions as UdpSessions, Readiness};
 mod udp;
+mod route;
 pub use udp::UdpNode;
 pub use crate::udp::{UdpBuffers, UDP_PAYLOAD_MAX, UDP_SESSIONS};
 pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
@@ -45,6 +46,7 @@ fn address_and_port(endpoint: &str) -> Result<(IpAddress, u16), u32> {
 pub enum Node {
     Root,
     Interfaces,
+    Route,
     Tcp(IpVersion),
     Clone(IpVersion),
     Connection(u32),
@@ -93,6 +95,8 @@ pub struct TcpExport<'a, D> {
     udp: Option<UdpSessions<'a>>,
     interface: Interface,
     identity: Option<InterfaceInfo>,
+    route_reply: [u8; dcpu32_user::netlink::ROUTE_BYTES],
+    route_length: usize,
     device: D,
     now: Instant,
     egress_first: bool,
@@ -110,7 +114,7 @@ impl<'a, D: Device> TcpExport<'a, D> {
         let listen_ipv6 = interface.ipv6_addr().unwrap_or(Ipv6Addr::UNSPECIFIED);
         Self {
             sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6, port_entropy),
-            udp: None, interface, identity: None, device, now: Instant::from_micros(0), egress_first: false,
+            udp: None, interface, identity: None, route_reply: [0; dcpu32_user::netlink::ROUTE_BYTES], route_length: 0, device, now: Instant::from_micros(0), egress_first: false,
         }
     }
 
@@ -298,6 +302,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     fn walk(&mut self, parent: Node, name: &[u8]) -> Result<Node, u32> {
         match (parent, name) {
             (Node::Root | Node::Tcp(_), b"..") => Ok(Node::Root),
+            (Node::Root, b"route") if self.identity.is_some() => Ok(Node::Route),
             (Node::Root, b"interfaces") if self.identity.is_some() => Ok(Node::Interfaces),
             (Node::Root, b"tcp") => Ok(Node::Tcp(IpVersion::Ipv4)),
             (Node::Root, b"tcp6") if self.interface.ipv6_addr().is_some() => Ok(Node::Tcp(IpVersion::Ipv6)),
@@ -336,6 +341,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let path = match node {
             Node::Root => 0,
             Node::Interfaces => 8 << 34,
+            Node::Route => (8 << 34) | 1,
             Node::Tcp(IpVersion::Ipv4) => 1,
             Node::Clone(IpVersion::Ipv4) => 2,
             Node::Tcp(IpVersion::Ipv6) => 6 << 34,
@@ -415,6 +421,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn open_io(&mut self, node: Node, flags: u32, process: u32) -> Result<Node, u32> {
         self.open(node, flags)?;
+        if node == Node::Route && process != dcpu32_os_abi::SERVER_PID { return Err(EPERM); }
         if process == 0 && node.kind() != DT_DIR {
             return Err(EPERM);
         }
@@ -468,7 +475,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let reuseaddr;
         let broadcast;
         let identity;
-        let content = match node {
+        let content: &[u8] = match node {
+            Node::Route => &self.route_reply[..self.route_length],
             Node::Interfaces => {
                 identity = self.identity.ok_or(ENOENT)?.to_wire();
                 &identity
@@ -565,6 +573,11 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn write(&mut self, node: Node, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
+            Node::Route if offset == 0 => {
+                self.route_length = route::exchange(&mut self.interface, &mut self.sessions, self.identity.ok_or(ENOENT)?,
+                    self.device.capabilities().ip_mtu(), input, &mut self.route_reply)?;
+                Ok(input.len())
+            }
             Node::Udp(UdpNode::Control(id)) if offset == 0 => self.udp_control(id, input).map(|()| input.len()),
             Node::Udp(UdpNode::V6Only(id)) if offset == 0 => match input {
                 [value @ (0 | 1)] => self.udp.as_mut().ok_or(ENOENT)?.v6only(id, Some(*value != 0)).map(|_| 1),
@@ -625,8 +638,9 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     if !entry(Node::Tcp(IpVersion::Ipv6), 4, b"tcp6") { return Ok(()); }
                 }
                 if offset < 5 && self.identity.is_some() {
-                    entry(Node::Interfaces, 5, b"interfaces");
+                    if !entry(Node::Interfaces, 5, b"interfaces") { return Ok(()); }
                 }
+                if offset < 6 && self.identity.is_some() { entry(Node::Route, 6, b"route"); }
             }
             Node::Tcp(version) => {
                 if offset == 0 && !entry(Node::Clone(version), 1, b"clone") {
@@ -767,6 +781,35 @@ mod tests {
             export.poll(now);
             assert_eq!(export.device.incoming, 0);
             assert_eq!(export.device.first_transmit, Some(8));
+        }
+    }
+
+    #[test]
+    fn route_file_is_broker_owned_and_rejects_malformed_requests_before_mutation() {
+        let mut device = TestDevice::default();
+        let config = Config::new(EthernetAddress([2,0,0,0,0,2]).into());
+        let interface = Interface::new(config, &mut device, Instant::from_micros(0));
+        let mut storage = [SocketStorage::EMPTY; SESSIONS];
+        let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
+        let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx, || Ok(0))
+            .with_identity(InterfaceInfo::new(1,b"eth0").unwrap());
+        assert!(matches!(export.open_io(Node::Route, O_RDWR, 37), Err(EPERM)));
+        let node = export.open_io(Node::Route, O_RDWR, dcpu32_os_abi::SERVER_PID).unwrap();
+        let mut request = [0; 40];
+        request[8..12].copy_from_slice(&32u32.to_le_bytes());
+        request[12..14].copy_from_slice(&dcpu32_user::netlink::RTM_NEWADDR.to_le_bytes());
+        request[14..16].copy_from_slice(&0x605u16.to_le_bytes());
+        request[24..32].copy_from_slice(&[2,24,0,0,1,0,0,0]);
+        request[32..].copy_from_slice(&[8,0,2,0,10,77,0,3]);
+        let mut response = [0; 96];
+        for (privileged, attr_length, expected) in [(0,8,EPERM),(1,3,EINVAL),(1,8,0)] {
+            request[0] = privileged;
+            request[32] = attr_length;
+            assert_eq!(export.write(node,0,&request), Ok(request.len()));
+            assert!(export.read(node,0,&mut response).unwrap() >= 20);
+            assert_eq!(i32::from_le_bytes(response[16..20].try_into().unwrap()), -(expected as i32));
+            assert_eq!(export.interface.has_ip_addr(Ipv4Addr::new(10,77,0,3)), expected==0);
         }
     }
 
