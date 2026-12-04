@@ -23,6 +23,7 @@ static mut UPCASE: UpcaseTable = [0; 65536];
 static mut NODES: ExfatNodes = ExfatNodes::new();
 static mut TEXFAT_OWNERS: [u8; 128 * 1024] = [0; 128 * 1024];
 static mut TEXFAT_STACK: [RepairCursor; 512] = [RepairCursor::new(); 512];
+static mut MAP_FILES: [dcpu32_user::ninep::ProcMapFile; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS] = [dcpu32_user::ninep::ProcMapFile::EMPTY; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS];
 static mut PROCESS_ROWS: [ProcessStatus; MAX_TASKS] = [ProcessStatus::EMPTY; MAX_TASKS];
 
 fn run() -> i32 {
@@ -53,7 +54,8 @@ fn run() -> i32 {
     let trees = BootTrees::with_root(storage, &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_cgroups(process::cgroup_control)
-        .with_process_snapshot(process::snapshot, rows, end == b"/".len(), process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages);
+        .with_process_snapshot(process::snapshot, rows, end == b"/".len(), process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages)
+        .with_file_maps(unsafe { &mut *core::ptr::addr_of_mut!(MAP_FILES) }, process::proc_mapping);
     let trees = match host_share::connect() {
         Ok(host) => trees.with_host(host),
         Err(error) => return error as i32,

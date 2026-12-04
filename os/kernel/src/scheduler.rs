@@ -1414,7 +1414,7 @@ impl Kernel {
                 self.proc_accounting(caller, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (process_abi::PROC_MAP, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
-                self.proc_map(caller, frame.regs[A], frame.regs[B], &mut transfer);
+                self.proc_map(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
             }
             (process_abi::PROC_CMDLINE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 let [address, capacity, offset, _] = frame.payload();

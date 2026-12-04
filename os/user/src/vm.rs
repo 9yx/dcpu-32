@@ -98,7 +98,7 @@ unsafe fn map_file(
             copied += count;
         }
         let mapping = PreparedMapping {
-            address: staging as u32, length: length as u32, protection, copied: copied as u32,
+            address: staging as u32, length: length as u32, protection, offset: offset as u64, copied: copied as u32,
             destination: if fixed { address as u32 } else { 0 },
         };
         crate::transport::call_read_buffer(crate::protocol::PUBLISH_FILE_MAPPING, fd as u32, &mapping.to_bytes())

@@ -2,7 +2,7 @@
 
 use super::{
     file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest, EACCES, EINVAL,
-    EFAULT, ENOMEM, FILE_END, FRAME, PAGE,
+    EFAULT, ENOMEM, EOF_EXTENT, FILE_END, FRAME, PAGE,
 };
 use core::ptr;
 use dcpu32_os_abi::{
@@ -76,7 +76,8 @@ impl Tables {
                 }
             }
         }
-        if self.missing_tables(&target, frames) > frames.available()
+        let has_end = (length - PAGE) >= backing.bytes;
+        if self.missing_tables(&target, frames) + u32::from(has_end) > frames.available()
             || (added != 0 && request.address_limit != RLIM_INFINITY
                 && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE)
         {
@@ -88,20 +89,21 @@ impl Tables {
 
         self.allocate_tables(&target, frames);
         frames.mark_read_only_lease(lease);
+        let end_frame = has_end.then(|| self.end_extent(target.start, backing.offset, lease, frames));
         // A fixed replacement can cover the last old alias of a page needed
         // later in this range. Hold every future reference before replacing any.
         for offset in Self::pages(0..length) {
-            if offset >= backing.bytes {
-                frames.retain_lease(lease);
-            } else if let Some(frame) = frames.cached(lease, backing.offset + u64::from(offset)) {
-                frames.retain_shared(frame);
+            if offset < backing.bytes {
+                if let Some(frame) = frames.cached(lease, backing.offset + u64::from(offset)) { frames.retain_shared(frame); }
             }
         }
         for offset in Self::pages(0..length) {
             let initialized = backing.bytes.saturating_sub(offset).min(PAGE);
             let key = backing.offset + u64::from(offset);
             let pte = if initialized == 0 {
-                (lease * PAGE) | FILE_END | (rights & 0x0e)
+                let frame = end_frame.expect("EOF extent");
+                frames.retain_shared(frame);
+                frame | FILE_END | EOF_EXTENT | (rights & 0x0e)
             } else if let Some(frame) = frames.cached(lease, key) {
                 frame | rights
             } else {
@@ -123,6 +125,7 @@ impl Tables {
             };
             self.replace_mapping(target.start + offset, pte, PageGrant::default(), frames);
         }
+        if let Some(frame) = end_frame { frames.release(frame); }
         Ok(target.start)
     }
 }

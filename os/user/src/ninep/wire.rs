@@ -17,6 +17,7 @@ pub(super) const NOFID: u32 = u32::MAX;
 
 /// Publish the POSIX-owned descriptor mask for one generation-tagged task.
 pub(super) const THOLDFID: u8 = 240;
+pub(super) const TPROCMAP: u8 = 242;
 pub(super) const TPROCFDS: u8 = 238;
 pub(super) const TFILESEALS: u8 = 236;
 pub(super) const TSTATFS: u8 = 8;

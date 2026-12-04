@@ -79,6 +79,7 @@ pub trait Tree {
     fn create(&mut self, _directory: Self::Node, _request: Create<'_>) -> Result<Self::Node, u32> {
         Err(EROFS)
     }
+    fn proc_mapping(&mut self, _lease: u32, _file: crate::filesystem::MapFileIdentity, _name: &[u8]) -> Result<(), u32> { Err(crate::EOPNOTSUPP) }
     fn proc_fds(&mut self, _pid: u32, _fds: u32, _exe: bool) -> Result<(), u32> { Err(crate::EOPNOTSUPP) }
     fn file_seals(&mut self, _node: Self::Node, _op: u32, _arg: u32) -> Result<u32, u32> { Err(EINVAL) }
     fn create_unnamed(&mut self, _directory: Self::Node, _mode: u32, _uid: u32, _gid: u32) -> Result<Self::Node, u32> {
@@ -410,6 +411,17 @@ impl<T: Tree> Session<T> {
                 let node=self.entry(from)?.node;
                 let slot=self.free_fid(dest)?;
                 self.bind(slot,Fid{number:dest,node,opened:None,extent:None});
+                0
+            }
+            wire::TPROCMAP if self.local_page_grants => {
+                let lease = body.u32().ok_or(EINVAL)?;
+                let file = crate::filesystem::MapFileIdentity {
+                    device: body.u32().ok_or(EINVAL)?, inode: body.u64().ok_or(EINVAL)?,
+                    address: body.u32().ok_or(EINVAL)?, offset: body.u64().ok_or(EINVAL)?,
+                };
+                let name = body.string().ok_or(EINVAL)?;
+                if !body.done() { return Err(EINVAL); }
+                self.tree.proc_mapping(lease, file, name)?;
                 0
             }
             wire::TPROCFDS if self.local_page_grants => {

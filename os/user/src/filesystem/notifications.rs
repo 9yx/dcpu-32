@@ -392,6 +392,9 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, u32> {
+        if matches!(node, Node::Remote(stat, _) if crate::ninep::proc_maps_file(stat)) {
+            self.publish_map_names()?;
+        }
         let result = self.read_inner(node, offset, output)?;
         if result > 0 {
             self.node_event(node, IN_ACCESS);

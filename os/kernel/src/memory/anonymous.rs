@@ -1,7 +1,7 @@
 //! User mappings and their page table updates.
 use super::{
     file_end, publish_code, ForkMemory, FramePool, PageGrant, Ram, EFAULT, EINVAL, ENOMEM, ENTRIES,
-    FILE_END, FRAME, PAGE, UserPage,
+    EOF_EXTENT, FILE_END, FRAME, PAGE, UserPage,
 };
 use crate::scheduler::VmRequest;
 use core::{ops::Range, ptr};
@@ -281,6 +281,20 @@ impl Tables {
         previous
     }
 
+    /// One reference per non-present page, plus the reference returned to the
+    /// caller while replacing a fixed mapping. No user PTE maps this frame.
+    fn end_extent(&self, base: u32, offset: u64, lease: u32, frames: &mut FramePool) -> u32 {
+        let frame = frames.take().expect("preflight included EOF extent");
+        unsafe {
+            self.ram.word(frame).write(base);
+            self.ram.word(frame + 4).write(offset as u32);
+            self.ram.word(frame + 8).write((offset >> 32) as u32);
+        }
+        frames.set_shared(frame, true);
+        frames.attach_lease(frame, lease);
+        frame
+    }
+
     fn replace_mapping(&self, address: u32, pte: u32, grant: PageGrant, frames: &mut FramePool) {
         let entry = self.entry(address).expect("preallocated table");
         self.reset_mapping_lock(address, frames);
@@ -558,7 +572,7 @@ impl Tables {
             }
             if protection & (PROT_WRITE << 1) != 0 {
                 let lease = if file_end(pte) {
-                    pte / PAGE
+                    frames.end_lease(pte)
                 } else {
                     frames.frame_lease(pte & FRAME)
                 };
@@ -577,7 +591,7 @@ impl Tables {
                 self.ram.replace_grant(tags, index, grant);
             }
             let changed = if file_end(pte) {
-                (pte & FRAME) | FILE_END | (protection & 0x0e)
+                (pte & (FRAME | EOF_EXTENT)) | FILE_END | (protection & 0x0e)
             } else if grant.wants_write() {
                 (pte & FRAME) | (protection & !WRITE_PTE)
             } else {
@@ -788,6 +802,9 @@ mod tests {
         assert_eq!(unsafe { memory.virtual_memory_in(base, remap) }, Ok(START));
         assert_eq!((tables(first).mapping(START) & FRAME, tables(first).mapping(START + PAGE) & FRAME),
             (frame0, frame1));
+        let page = START / PAGE;
+        assert_eq!(tables(first).ram.next_user_map(first, page, &memory.frames),
+            Ok([page, page + 2, PROT_READ | 8, 0, 1, (offset >> 32) as u32]));
         let second_map = VmRequest {
             root: second, length: PAGE, backing: Some(MappingBacking {
                 bytes: PAGE, ..remap.backing.unwrap()

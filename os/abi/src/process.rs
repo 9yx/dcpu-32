@@ -16,6 +16,15 @@ pub const PROC_CMDLINE: u32 = 243;
 /// Next mapped run, as first and exclusive end virtual page numbers, protection
 /// (r=1, w=2, x=4, shared=8) and initial file byte offset. End zero means EOF.
 pub const PROC_MAP: u32 = 244;
+/// Additional backing information returned to the local procfs service. Private
+/// file positions are relative to the original mapping, kept with its lease.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MapBacking {
+    pub lease: u32,
+    pub offset_high: u32,
+}
+
 /// Read process resource accounting for the authenticated 9P client.
 pub const PROC_ACCOUNTING: u32 = 245;
 

@@ -38,12 +38,53 @@ pub enum ProcNode {
     MemInfo,
 }
 
+#[derive(Clone, Copy)]
+pub struct ProcMapFile {
+    device: u32,
+    inode: u64,
+    address: u32,
+    offset: u64,
+    len: usize,
+    name: [u8; crate::protocol::PATH_MAX + 10],
+}
+
+impl ProcMapFile {
+    pub const EMPTY: Self = Self { device: 0, inode: 0, address: 0, offset: 0, len: 0, name: [0; crate::protocol::PATH_MAX + 10] };
+    pub(super) fn set(&mut self, device: u32, inode: u64, address: u32, offset: u64, name: &[u8]) -> Result<(), u32> {
+        self.name.get_mut(..name.len()).ok_or(crate::ENAMETOOLONG)?.copy_from_slice(name);
+        self.device = device;
+        self.inode = inode;
+        self.address = address;
+        self.offset = offset;
+        self.len = name.len();
+        Ok(())
+    }
+}
+
+pub(super) enum MapSource {
+    Basic(fn(u32, u32) -> Result<[u32; 4], u32>),
+    Files(fn(u32, u32) -> Result<[u32; 6], u32>),
+}
+
+impl MapSource {
+    fn next(&self, pid: u32, page: u32) -> Result<[u32; 6], u32> {
+        match self {
+            Self::Basic(map) => {
+                let [start, end, flags, offset] = map(pid, page)?;
+                Ok([start, end, flags, offset, 0, 0])
+            }
+            Self::Files(map) => map(pid, page),
+        }
+    }
+}
+
 pub(super) struct ProcSources<'a> {
+    pub files: Option<&'a mut [ProcMapFile; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS]>,
     pub descriptor_views: [(u32,u32,bool); MAX_TASKS],
     pub snapshot: Snapshot,
     pub accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
     pub rows: RefCell<&'a mut SnapshotRows>,
-    pub map: fn(u32, u32) -> Result<[u32; 4], u32>,
+    pub map: MapSource,
     pub cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
     pub viewer: fn() -> Result<u32, u32>,
     pub memory: fn() -> Result<[u32; 2], u32>,
@@ -220,30 +261,49 @@ impl Tree for ProcExport<'_> {
     fn read(&mut self, node: ProcNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
 
         if let ProcNode::Maps(pid) = node {
-            let next_map = self.0.as_ref().ok_or(ENOENT)?.map;
+            let sources = self.0.as_ref().ok_or(ENOENT)?;
             let mut page = 0;
             let mut skip = offset;
             let mut copied = 0;
             while copied < output.len() {
-                let [start, end, flags, file_offset] = next_map(pid, page)
+                let [start, end, flags, low, lease, high] = sources.map.next(pid, page)
                     .map_err(|e| if e == crate::ESRCH { ENOENT } else { e })?;
                 if end == 0 { break; }
                 if start < page || end <= start { return Err(EIO); }
                 page = end;
-                let mut line = [0; 64];
+                let backing = lease.checked_sub(1).and_then(|i| sources.files.as_ref()?.get(i as usize));
+                let (dev, ino) = backing.map_or((0, 0), |f| (f.device, f.inode));
+                let raw = u64::from(low) | (u64::from(high) << 32);
+                let file_offset = match backing {
+                    Some(file) if flags & 8 == 0 => raw.checked_sub(u64::from(file.address))
+                        .and_then(|v| v.checked_add(file.offset)).ok_or(EIO)?,
+                    _ => raw,
+                };
+                let mut line = [0; 128];
                 let mut writer = Bytes(&mut line);
                 let bytes = u64::from(dcpu32_os_abi::vm::PAGE_SIZE);
-                writeln!(writer, "{:08x}-{:08x} {}{}{}{} {file_offset:08x} 00:00 0",
+                write!(writer, "{:08x}-{:08x} {}{}{}{} {file_offset:08x} {:02x}:{:02x} {ino}",
                          u64::from(start) * bytes, u64::from(end) * bytes,
                          if flags & 1 != 0 { 'r' } else { '-' }, if flags & 2 != 0 { 'w' } else { '-' },
-                         if flags & 4 != 0 { 'x' } else { '-' }, if flags & 8 != 0 { 's' } else { 'p' })
-                    .map_err(|_| EIO)?;
-                let len = 64 - writer.0.len();
-                let from = skip.min(len as u64) as usize;
-                skip -= from as u64;
-                let n = (len - from).min(output.len() - copied);
-                output[copied..copied + n].copy_from_slice(&line[from..from+n]);
-                copied += n;
+                         if flags & 4 != 0 { 'x' } else { '-' }, if flags & 8 != 0 { 's' } else { 'p' },
+                         (dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00)).map_err(|_| EIO)?;
+                let len = 128 - writer.0.len();
+                let mut emit = |part: &[u8]| {
+                    let from = skip.min(part.len() as u64) as usize;
+                    skip -= from as u64;
+                    let count = (part.len() - from).min(output.len() - copied);
+                    output[copied..copied + count].copy_from_slice(&part[from..from + count]);
+                    copied += count;
+                };
+                emit(&line[..len]);
+                if let Some(file) = backing.filter(|f| f.len != 0) {
+                    emit(b" ");
+                    for (i, part) in file.name[..file.len].split(|&c| c == b'\n').enumerate() {
+                        if i != 0 { emit(br"\012"); }
+                        emit(part);
+                    }
+                }
+                emit(b"\n");
             }
             return Ok(copied);
         }

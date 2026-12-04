@@ -518,6 +518,10 @@ impl ArchivePort for ArchiveMount<'_> {
         let dir=(stat.st_mode&S_IFMT==S_IFDIR).then_some(Directory::Anchor(held));
         self.open_walked(slot,held,stat,flags,dir)
     }
+    fn proc_mapping(&mut self, lease: u32, file: crate::filesystem::MapFileIdentity, name: &[u8]) -> Result<(), u32> {
+        self.root()?;
+        self.client.proc_mapping(lease, file, name)
+    }
     fn proc_fds(&mut self,pid:u32,mask:u32,exe:bool)->Result<(),u32>{
         self.root()?;
         self.client.proc_fds(pid,mask,exe)

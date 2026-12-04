@@ -47,12 +47,16 @@ pub(crate) struct ProcLinks {
     pub pipe_owner: [(u32, u32); crate::pipe::PIPES],
     published: [(u32, u32, bool); MAX_TASKS],
     names: [Option<Name>; NAMES],
+    mapped: [Option<(Target, MapFileIdentity)>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+    dirty_maps: u64,
 }
 impl ProcLinks {
     pub const fn new() -> Self {
         Self {
             pipe_owner: [(0, 0); crate::pipe::PIPES],
             names: [None; NAMES],
+            mapped: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+            dirty_maps: 0,
             current: false,
             rows: [Row::EMPTY; MAX_TASKS],
             published: [(0, 0, false); MAX_TASKS],
@@ -76,6 +80,44 @@ impl ProcLinks {
     }
 }
 impl<D: BlockDevice> FileSystem<'_, D> {
+    pub(crate) fn record_mapping(&mut self, lease: u32, node: Node, identity: MapFileIdentity) {
+        let slot = (lease - 1) as usize;
+        self.proc_links.mapped[slot] = Some((Target::file(node), identity));
+        self.proc_links.dirty_maps |= 1 << slot;
+        let _ = self.publish_map_names();
+    }
+
+    pub(crate) fn forget_mapping(&mut self, lease: u32) {
+        let slot = (lease - 1) as usize;
+        self.proc_links.mapped[slot] = None;
+        self.proc_links.dirty_maps &= !(1 << slot);
+    }
+
+    pub(super) fn publish_map_names(&mut self) -> Result<(), u32> {
+        while self.proc_links.dirty_maps != 0 {
+            let slot = self.proc_links.dirty_maps.trailing_zeros() as usize;
+            if let Some((target, file)) = self.proc_links.mapped[slot] {
+                let mut name = [0; crate::protocol::PATH_MAX + 10];
+                let count = self.proc_readlink(target, &mut name).unwrap_or(0);
+                if let Some(port) = self.remote.as_deref_mut() {
+                    port.proc_mapping(slot as u32 + 1, file, &name[..count])?;
+                }
+            }
+            self.proc_links.dirty_maps &= !(1 << slot);
+        }
+        Ok(())
+    }
+
+    fn changed_map_names(&mut self, changed: &[bool; NAMES]) {
+        if !changed.contains(&true) { return; }
+        for (slot, map) in self.proc_links.mapped.iter().enumerate() {
+            if map.and_then(|(target, _)| target.slot()).is_some_and(|id| changed[id]) {
+                self.proc_links.dirty_maps |= 1 << slot;
+            }
+        }
+        let _ = self.publish_map_names();
+    }
+
     pub(crate) fn proc_target(&mut self, node: Node) -> Result<Option<Target>, u32> {
         let Node::Remote(stat, _) = node else {
             return Ok(None);
@@ -144,7 +186,9 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         else {
             return Ok(());
         };
-        if let Some(b"fd" | b"exe") = parts.next() {
+        let next = parts.next();
+        if next == Some(b"maps") { self.publish_map_names()?; }
+        if let Some(b"fd" | b"exe") = next {
             self.publish_proc(pid, true)?;
         }
         Ok(())
@@ -222,11 +266,15 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         let Some(path) = self.proc_member(entry) else {
             return;
         };
-        for n in self.proc_links.names.iter_mut().flatten() {
+        let mut changed = [false; NAMES];
+        for (index, entry) in self.proc_links.names.iter_mut().enumerate() {
+            let Some(n) = entry else { continue };
             if !n.deleted && n.text.member() == path.member() {
+                changed[index] = true;
                 n.deleted = true;
             }
         }
+        self.changed_map_names(&changed);
     }
     pub(super) fn proc_move_name(&mut self, source: &ResolvedEntry<'_>, dest: &ResolvedEntry<'_>) {
         let (Some(a), Some(b)) = (self.proc_member(source), self.proc_member(dest)) else {
@@ -236,11 +284,14 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         if a.member() == b.member() {
             return;
         }
-        for n in self.proc_links.names.iter_mut().flatten() {
+        let mut changed = [false; NAMES];
+        for (index, entry) in self.proc_links.names.iter_mut().enumerate() {
+            let Some(n) = entry else { continue };
             if n.deleted {
                 continue;
             }
             if n.text.member() == b.member() {
+                changed[index] = true;
                 n.deleted = true;
                 continue;
             }
@@ -256,9 +307,11 @@ impl<D: BlockDevice> FileSystem<'_, D> {
                 }
                 bytes[..b.member().len()].copy_from_slice(b.member());
                 bytes[b.member().len()..len].copy_from_slice(rest);
+                changed[index] = true;
                 n.text = crate::pathname::AbsolutePath::from_member(&bytes[..len]);
             }
         }
+        self.changed_map_names(&changed);
     }
     pub(crate) fn proc_readlink(
         &mut self,

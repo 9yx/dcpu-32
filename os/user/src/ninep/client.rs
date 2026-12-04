@@ -474,6 +474,18 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         let reply=self.request(wire::THOLDFID, |out| {out.u32(from.0)?;out.u32(target.0)})?;
         if reply.done(){Ok(target)}else{Err(EPROTO)}
     }
+    pub(super) fn proc_mapping(&mut self, lease: u32, file: crate::filesystem::MapFileIdentity, name: &[u8]) -> Result<(), u32> {
+        let reply = self.request(wire::TPROCMAP, |out| {
+            out.u32(lease)?;
+            out.u32(file.device)?;
+            out.u64(file.inode)?;
+            out.u32(file.address)?;
+            out.u64(file.offset)?;
+            out.string(name)
+        })?;
+        if reply.done() { Ok(()) } else { Err(EPROTO) }
+    }
+
     pub(super) fn proc_fds(&mut self, pid: u32, mask: u32, exe: bool) -> Result<(),u32> {
         let reply=self.request(wire::TPROCFDS, |out| {
             out.u32(pid)?;out.u32(mask)?;out.u32(u32::from(exe))

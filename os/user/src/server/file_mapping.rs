@@ -190,16 +190,21 @@ impl<D: BlockDevice> Server<'_, D> {
     pub(super) fn publish_file_mapping(
         &mut self, slot: usize, caller: u32, fd: u32, size: usize,
     ) -> Result<u32, u32> {
-        if size != PreparedMapping::BYTES {
+        if size != PreparedMapping::BYTES && size != 20 {
             return Err(EINVAL);
         }
-        let (index, _) = self.mapping_file(slot, fd)?;
+        let (index, stat) = self.mapping_file(slot, fd)?;
         let mut bytes = [0; PreparedMapping::BYTES];
-        (self.copy_input)(caller, &mut bytes)?;
+        (self.copy_input)(caller, &mut bytes[..size])?;
         let mapping = PreparedMapping::from_bytes(bytes);
+        if mapping.offset % u64::from(PAGE_SIZE) != 0 || mapping.offset > i64::MAX as u64 - u64::from(mapping.length) { return Err(EINVAL); }
         let lease = self.files.retain_mapping(index)?;
         let result = (self.publish_mapping)(caller, mapping, lease);
-        if result.is_err() {
+        if let Ok(address) = result {
+            self.fs.record_mapping(lease, self.files.file_ref(index).node, crate::filesystem::MapFileIdentity {
+                device: stat.st_dev, inode: stat.st_ino, address, offset: mapping.offset,
+            });
+        } else {
             self.files.release_mapping(lease);
         }
         result
@@ -303,6 +308,11 @@ impl<D: BlockDevice> Server<'_, D> {
             })
         })();
         if result.is_ok() {
+            if fresh {
+                self.fs.record_mapping(lease, node, crate::filesystem::MapFileIdentity {
+                    device: stat.st_dev, inode: stat.st_ino, address: 0, offset: 0,
+                });
+            }
             // A new alias revived this lease. The kernel still owns its
             // dirty bits, so a later msync or release can publish them.
             let bit = 1 << (lease - 1);
@@ -390,6 +400,7 @@ impl<D: BlockDevice> Server<'_, D> {
         if let Some(node) = self.files.shared_mapping_node(lease) {
             self.fs.release_remote_extent(node)?;
         }
+        self.fs.forget_mapping(lease);
         self.files.release_mapping(lease);
         Ok(())
     }

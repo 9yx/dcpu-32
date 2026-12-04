@@ -111,20 +111,21 @@ pub struct PreparedMapping {
     pub protection: u32,
     pub copied: u32,
     pub destination: u32,
+    pub offset: u64,
 }
 
 impl PreparedMapping {
-    pub const BYTES: usize = 20;
+    pub const BYTES: usize = 28;
 
     pub fn to_bytes(self) -> [u8; Self::BYTES] {
-        [self.address, self.length, self.protection, self.copied, self.destination]
-            .map(u32::to_le_bytes).as_flattened().try_into().expect("five VM words")
+        [self.address, self.length, self.protection, self.copied, self.destination, self.offset as u32, (self.offset >> 32) as u32]
+            .map(u32::to_le_bytes).as_flattened().try_into().expect("seven VM words")
     }
 
     pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Self {
-        let words: &[[u8; 4]; 5] = bytes.as_chunks::<4>().0.try_into().expect("five VM words");
-        let [address, length, protection, copied, destination] = words.map(u32::from_le_bytes);
-        Self { address, length, protection, copied, destination }
+        let words: &[[u8; 4]; 7] = bytes.as_chunks::<4>().0.try_into().expect("seven VM words");
+        let [address, length, protection, copied, destination, low, high] = words.map(u32::from_le_bytes);
+        Self { address, length, protection, copied, destination, offset: u64::from(low) | u64::from(high) << 32 }
     }
 }
 

@@ -17,9 +17,12 @@ const FRAME: u32 = !(PAGE - 1);
 // A reserved, non-present PTE. Bits 1-3 retain the access rights, and the
 // unused physical-page field holds the lease number.
 const FILE_END: u32 = 0x30;
+// A shared mapping can name the same file at unrelated addresses and offsets.
+// Its non-present entries reference one metadata frame for the whole EOF tail.
+const EOF_EXTENT: u32 = 0x40;
 
 fn file_end(pte: u32) -> bool {
-    pte & (!FRAME & !0x0e) == FILE_END
+    pte & (!FRAME & !(0x0e | EOF_EXTENT)) == FILE_END
 }
 
 fn resident_pte(pte: u32) -> bool {
@@ -436,7 +439,8 @@ impl ForkMemory {
             for i in 0..ENTRIES {
                 let pte = unsafe { word(src_table + i * 4).read() };
                 if file_end(pte) {
-                    self.frames.retain_lease(pte / PAGE);
+                    if pte & EOF_EXTENT != 0 { self.frames.retain_shared(pte & FRAME); }
+                    else { self.frames.retain_lease(pte / PAGE); }
                     unsafe { word(table + i * 4).write(pte) };
                 } else if pte != 0 {
                     let source = pte & FRAME;
@@ -577,10 +581,9 @@ impl Ram {
         Ok(address)
     }
 
-    fn next_user_map(&self, root: u32, mut page: u32, frames: &FramePool) -> Result<[u32; 4], u32> {
+    fn next_user_map(&self, root: u32, mut page: u32, frames: &FramePool) -> Result<[u32; 6], u32> {
         let root = self.frame(root)?;
-        let mut run = [0; 4];
-        let mut backing = 0;
+        let mut run = [0; 6];
         while page < ENTRIES * ENTRIES {
             let directory = page / ENTRIES;
             let pde = unsafe { self.word(root + directory * 4).read() };
@@ -599,17 +602,36 @@ impl Ram {
                     if run[1] != 0 { return Ok(run); }
                 } else {
                     let grant = self.grant(tags, index);
-                    let lease = if file_end(pte) { pte / PAGE } else { grant.lease() };
-                    let shared = lease != 0 || grant.is_anonymous_alias() || frames.shared_refs(pte & FRAME) != 0;
+                    let present = !file_end(pte);
+                    let frame = pte & FRAME;
+                    let lease = if !present { frames.end_lease(pte) } else if grant.lease() != 0 {
+                        grant.lease()
+                    } else { frames.frame_lease(frame) };
+                    let shared = grant.is_anonymous_alias() || (present && frames.shared_refs(frame) != 0)
+                        || (lease != 0 && (frames.read_only_lease(lease) || frames.borrowed_lease(lease)));
                     let mut flags = (pte >> 1) & 7;
                     if grant.wants_write() { flags |= vm::PROT_WRITE; }
                     if shared { flags |= 8; }
-                    let offset = grant.file_offset();
+                    let offset = if !shared && lease != 0 {
+                        // Each private publication owns its lease. The POSIX
+                        // service knows its original virtual base and file offset.
+                        u64::from(page) * u64::from(PAGE)
+                    } else if !present && pte & EOF_EXTENT != 0 {
+                        let extent = self.frame(frame)?;
+                        let base = unsafe { self.word(extent).read() };
+                        let low = unsafe { self.word(extent + 4).read() };
+                        let high = unsafe { self.word(extent + 8).read() };
+                        (u64::from(low) | u64::from(high) << 32) + u64::from(page * PAGE - base)
+                    } else if grant.lease() != 0 {
+                        u64::from(grant.file_offset())
+                    } else if present && lease != 0 {
+                        frames.cached_offset(frame).unwrap_or(0)
+                    } else { 0 };
+                    let first_offset = u64::from(run[3]) | (u64::from(run[5]) << 32);
                     if run[1] == 0 {
-                        run = [page, page + 1, flags, offset];
-                        backing = lease;
-                    } else if flags != run[2] || backing != lease ||
-                        (lease != 0 && u64::from(offset) != u64::from(run[3]) + u64::from(page - run[0]) * u64::from(PAGE)) {
+                        run = [page, page + 1, flags, offset as u32, lease, (offset >> 32) as u32];
+                    } else if flags != run[2] || run[4] != lease ||
+                        (lease != 0 && offset != first_offset + u64::from(page - run[0]) * u64::from(PAGE)) {
                         return Ok(run);
                     } else { run[1] = page + 1; }
                 }

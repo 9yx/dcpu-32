@@ -17,6 +17,7 @@ mod ninep;
 
 dcpu32_user::entry!(run);
 
+static mut MAP_FILES: [dcpu32_user::ninep::ProcMapFile; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS] = [dcpu32_user::ninep::ProcMapFile::EMPTY; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS];
 static mut PROCESS_ROWS: [ProcessStatus; MAX_TASKS] = [ProcessStatus::EMPTY; MAX_TASKS];
 
 fn run() -> i32 {
@@ -25,7 +26,8 @@ fn run() -> i32 {
     let exports = BootExports::new(disk::Disk::new(), &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_cgroups(process::cgroup_control)
-        .with_process_snapshot(process::snapshot, rows, false, process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages);
+        .with_process_snapshot(process::snapshot, rows, false, process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages)
+        .with_file_maps(unsafe { &mut *core::ptr::addr_of_mut!(MAP_FILES) }, process::proc_mapping);
     let exports = match host_share::connect() {
         Ok(host) => exports.with_host(host),
         Err(error) => return error as i32,

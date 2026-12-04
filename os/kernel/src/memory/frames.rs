@@ -1,5 +1,5 @@
 //! Free board RAM allocation and reference counts for shared pages.
-use super::{file_end, PageGrant, ASID_LIMIT, EINVAL, ENOMEM, FRAME, PAGE};
+use super::{file_end, EOF_EXTENT, PageGrant, ASID_LIMIT, EINVAL, ENOMEM, FRAME, PAGE};
 use dcpu32_os_abi::{cgroup::GROUPS,vm::FILE_MAPPING_SLOTS};
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
@@ -378,6 +378,11 @@ impl FramePool {
         None
     }
 
+    pub fn cached_offset(&self, address: u32) -> Option<u64> {
+        if !self.contains(address) { return None; }
+        self.cache_key[(address / PAGE) as usize].checked_sub(1).map(|key| key * u64::from(PAGE))
+    }
+
     pub fn cache(&mut self, address: u32, lease: u32, offset: u64) {
         let frame = address / PAGE;
         let key = offset / u64::from(PAGE) + 1;
@@ -407,9 +412,14 @@ impl FramePool {
         }
     }
 
+    pub fn end_lease(&self, pte: u32) -> u32 {
+        if pte & EOF_EXTENT != 0 { self.frame_lease(pte & FRAME) } else { pte / PAGE }
+    }
+
     pub fn release_entry(&mut self, pte: u32, grant: PageGrant) {
         if file_end(pte) {
-            self.release_lease(pte / PAGE);
+            if pte & EOF_EXTENT != 0 { self.release(pte & FRAME); }
+            else { self.release_lease(pte / PAGE); }
         } else {
             self.release_lease(grant.lease());
             self.release(pte & FRAME);

@@ -2,7 +2,7 @@
 
 use super::{
     file_end, protection, range, rounded_length, FramePool, PageGrant, Ram, Tables, VmRequest,
-    EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, FILE_END, FRAME, PAGE, WRITE_PTE,
+    EACCES, EFAULT, EINVAL, ENOMEM, ENTRIES, EOF_EXTENT, FILE_END, FRAME, PAGE, WRITE_PTE,
 };
 use crate::memory::ASID_LIMIT;
 use core::ptr;
@@ -77,7 +77,8 @@ impl Tables {
         let missing_grants = Self::directories(&target)
             .filter(|&index| self.table(index).and_then(|table| frames.grant_table(table)).is_none())
             .count() as u32;
-        if self.missing_tables(&target, frames) + missing_grants > frames.available()
+        let has_end = (length - PAGE) >= backing.bytes;
+        if self.missing_tables(&target, frames) + missing_grants + u32::from(has_end) > frames.available()
             || (added != 0 && request.address_limit != RLIM_INFINITY
                 && self.ram.user_pages(self.root)? + added > request.address_limit / PAGE)
         {
@@ -93,10 +94,11 @@ impl Tables {
             }
         }
         frames.mark_borrowed_lease(lease);
+        let end_frame = has_end.then(|| self.end_extent(target.start, backing.offset, lease, frames));
         // Keep the lease alive even when replacing its last old alias.
         // The separate owner root keeps every source frame alive.
-        for _ in Self::pages(target.clone()) {
-            frames.retain_lease(lease);
+        for offset in Self::pages(0..length) {
+            if offset < backing.bytes { frames.retain_lease(lease); }
         }
         for page in Self::pages(target.clone()) {
             let offset = page - target.start;
@@ -117,12 +119,15 @@ impl Tables {
                 frames.retain_shared(frame);
                 frame | (rights & !WRITE_PTE)
             } else {
-                (lease * PAGE) | FILE_END | (rights & 0x0e)
+                let frame = end_frame.expect("EOF extent");
+                frames.retain_shared(frame);
+                frame | FILE_END | EOF_EXTENT | (rights & 0x0e)
             };
             let position = if offset < backing.bytes { file_page + offset / PAGE } else { 0 };
             let grant = PageGrant::new(lease, backing.max_write, position).with_write(rights & WRITE_PTE != 0);
             self.replace_mapping(page, entry, grant, frames);
         }
+        if let Some(frame) = end_frame { frames.release(frame); }
         Ok(target.start)
     }
 }

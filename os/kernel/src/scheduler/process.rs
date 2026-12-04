@@ -257,7 +257,7 @@ impl Kernel {
         }
     }
 
-    pub(super) fn proc_map(&mut self, caller: usize, pid: u32, page: u32,
+    pub(super) fn proc_map(&mut self, caller: usize, pid: u32, page: u32, backing: u32,
                           transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
@@ -267,11 +267,15 @@ impl Kernel {
             if reader != 0 && self.tasks[viewer].process_id != pid && argument_owner(target) != Some(reader) {
                 return Err(ESRCH);
             }
-            let mut run = [0; 4];
+            let mut run = [0; 6];
             if !matches!(target.state, State::Zombie(_)) {
                 transfer(BufferOperation::NextUserMap { root: target.frame.root, page, output: &mut run })?;
             }
-            Ok(run)
+            if backing != 0 {
+                let bytes = [run[4].to_le_bytes(), run[5].to_le_bytes()];
+                transfer(BufferOperation::WriteUser { root: self.tasks[caller].frame.root, address: backing, bytes: bytes.as_flattened() })?;
+            }
+            Ok([run[0], run[1], run[2], run[3]])
         })();
         match result {
             Ok(run) => self.tasks[caller].frame.complete(0, 0, run),

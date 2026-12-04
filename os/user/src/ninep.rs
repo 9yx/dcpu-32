@@ -57,6 +57,11 @@ fn proc_namespace_owner(stat: crate::stat::Stat, tag:u64, mode:u32) -> Option<u3
     dcpu32_os_abi::task_slot(pid).map(|_|pid)
 }
 
+pub(crate) fn proc_maps_file(stat: crate::stat::Stat) -> bool {
+    stat.st_dev == boot::PROC_DEVICE && stat.st_mode & crate::stat::S_IFMT == crate::stat::S_IFREG
+        && stat.st_ino >> 32 == (boot::PROC_QID | 1u64 << 36) >> 32
+}
+
 pub(crate) fn proc_fd_dir(stat:crate::stat::Stat)->Option<u32> {
     (stat.st_dev==boot::PROC_DEVICE && stat.st_mode & crate::stat::S_IFMT==crate::stat::S_IFDIR
      && stat.st_ino>>32==(boot::PROC_QID|1u64<<41)>>32).then_some(stat.st_ino as u32)
@@ -79,7 +84,7 @@ pub(crate) fn proc_directory_pid(stat: crate::stat::Stat) -> Option<u32> {
     dcpu32_os_abi::task_slot(pid).map(|_| pid)
 }
 
-pub use boot::{BootExports, BootTrees, HostNodes, HostShare};
+pub use boot::{BootExports, BootTrees, HostNodes, HostShare, ProcMapFile};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
 #[cfg(feature = "graphics")]

@@ -46,6 +46,16 @@ pub fn proc_map(pid: u32, page: u32) -> Result<[u32; 4], u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn proc_mapping(pid: u32, page: u32) -> Result<[u32; 6], u32> {
+    let mut backing = dcpu32_os_abi::process::MapBacking::default();
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_MAP, pid,
+        [page, core::ptr::from_mut(&mut backing) as u32, 0, 0]);
+    if reply.status != 0 { return Err(reply.words[0]); }
+    let [start, end, flags, offset] = reply.words;
+    Ok([start, end, flags, offset, backing.lease, backing.offset_high])
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn proc_cmdline(pid: u32, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
     let offset = u32::try_from(offset).unwrap_or(u32::MAX);
     let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_CMDLINE, pid,

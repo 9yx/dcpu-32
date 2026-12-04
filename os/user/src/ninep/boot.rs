@@ -17,6 +17,7 @@ use cgroup::{CgroupExport,CgroupNode};
 pub(super) use cgroup::{CGROUP_DEVICE,CGROUP_MAGIC};
 pub(super) const fn cgroup_inode(path:u64)->bool{path>>40==cgroup::CGROUP_QID>>40}
 mod proc;
+pub use proc::ProcMapFile;
 pub(super) use proc::{PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
 use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
 
@@ -111,8 +112,17 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
         viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
-        self.proc = ProcExport(Some(proc::ProcSources { descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map, cmdline, viewer, memory }));
+        self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, viewer, memory }));
         self.case_insensitive = case_insensitive;
+        self
+    }
+
+    pub fn with_file_maps(mut self, files: &'a mut [ProcMapFile; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+                         map: fn(u32, u32) -> Result<[u32; 6], u32>) -> Self {
+        if let Some(proc) = self.proc.0.as_mut() {
+            proc.map = proc::MapSource::Files(map);
+            proc.files = Some(files);
+        }
         self
     }
 
@@ -292,6 +302,11 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         remap!(self, node, create, request)
     }
 
+    fn proc_mapping(&mut self, lease: u32, file: crate::filesystem::MapFileIdentity, name: &[u8]) -> Result<(), u32> {
+        let slot = lease.checked_sub(1).ok_or(crate::EINVAL)? as usize;
+        let sources = self.proc.0.as_mut().ok_or(ENOENT)?;
+        sources.files.as_deref_mut().ok_or(crate::EOPNOTSUPP)?.get_mut(slot).ok_or(crate::EINVAL)?.set(file.device, file.inode, file.address, file.offset, name)
+    }
     fn proc_fds(&mut self, pid:u32, mask:u32, exe:bool) -> Result<(),u32> {
         let slot=dcpu32_os_abi::task_slot(pid).ok_or(crate::EINVAL)?;
         let sources=self.proc.0.as_mut().ok_or(ENOENT)?;

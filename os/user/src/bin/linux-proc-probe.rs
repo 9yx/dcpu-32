@@ -2,7 +2,19 @@
 #![no_main]
 use dcpu32_user::{self as os, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR};
 
-os::entry!(run);
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! { os::exit(run()) }
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    if let Some(location) = info.location() {
+        let n = location.line();
+        let _ = os::write(2, b"linux-proc-probe failed on line ");
+        let _ = os::write(2, &[b'0' + (n / 100 % 10) as u8, b'0' + (n / 10 % 10) as u8,
+            b'0' + (n % 10) as u8, b'\n']);
+    }
+    os::exit(127)
+}
 const SELF: &[u8] = b"/linux-proc-probe";
 const LINK: &[u8] = b"/proc/self/fd/20";
 fn target(path: &[u8], expected: &[u8]) {
@@ -15,6 +27,79 @@ unsafe extern "C" fn private(_: *mut core::ffi::c_void) -> *mut core::ffi::c_voi
     assert_eq!(os::open(LINK, O_RDONLY), Err(os::ENOENT));
     core::ptr::null_mut()
 }
+fn file_mapping_identity() {
+    use os::vm::{mmap, mprotect, munmap, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, PAGE_SIZE};
+    let size = PAGE_SIZE as usize;
+    let fd = os::open_mode(b"/tmp/proc-mapped", O_CREAT | O_RDWR, 0o600).unwrap();
+    os::ftruncate(fd, (3 * size) as i64).unwrap();
+    let file = os::fstat(fd).unwrap();
+    let private = unsafe {
+        mmap(core::ptr::null_mut(), 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, size as i64).unwrap()
+    };
+    let shared = unsafe { mmap(core::ptr::null_mut(), size, PROT_READ, MAP_SHARED, fd, size as i64).unwrap() };
+    let high_offset = (1u64 << 32) + size as u64;
+    let past_end = unsafe { mmap(core::ptr::null_mut(), 2 * size, PROT_READ, MAP_SHARED, fd, high_offset as i64).unwrap() };
+    unsafe { mprotect(past_end.add(size), size, os::vm::PROT_NONE).unwrap(); }
+    unsafe { mprotect(private.add(size), size, PROT_READ).unwrap(); }
+    os::close(fd).unwrap();
+    os::rename(b"/tmp/proc-mapped", b"/tmp/proc-mapped\nfile").unwrap();
+    os::unlink(b"/tmp/proc-mapped\nfile").unwrap();
+    let child = os::fork().unwrap();
+    if child != 0 {
+        assert_eq!(os::waitpid(child, 0), Ok((child, 0)));
+        unsafe { munmap(private, 2 * size).unwrap(); munmap(shared, size).unwrap(); munmap(past_end, 2 * size).unwrap(); }
+        return;
+    }
+    let maps = os::open(b"/proc/self/maps", O_RDONLY).unwrap();
+    let mut buffer = [0; 512];
+    let mut used = 0;
+    let mut seen = [false; 5];
+    loop {
+        let n = os::read(maps, &mut buffer[used..]).unwrap();
+        if n == 0 { break; }
+        used += n;
+        let mut start = 0;
+        while let Some(end) = buffer[start..used].iter().position(|&b| b == b'\n') {
+            let line = core::str::from_utf8(&buffer[start..start + end]).unwrap();
+            let mut fields = line.split_ascii_whitespace();
+            let (lo, hi) = fields.next().unwrap().split_once('-').unwrap();
+            let lo = usize::from_str_radix(lo, 16).unwrap();
+            let hi = usize::from_str_radix(hi, 16).unwrap();
+            let permissions = fields.next().unwrap();
+            let offset = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            let device = fields.next().unwrap();
+            let inode = fields.next().unwrap().parse::<u64>().unwrap();
+            for (i, (address, rights, position)) in [
+                (private as usize, "rw-p", size as u64), (private as usize + size, "r--p", (size * 2) as u64),
+                (shared as usize, "r--s", size as u64),
+                (past_end as usize, "r--s", high_offset), (past_end as usize + size, "---s", high_offset + size as u64),
+            ].into_iter().enumerate() {
+                if (lo..hi).contains(&address) {
+                    assert_eq!(permissions, rights);
+                    if offset + (address - lo) as u64 != position {
+                        os::write(2, line.as_bytes()).unwrap();
+                        os::write(2, b"\n").unwrap();
+                        panic!("incorrect file offset");
+                    }
+                    assert_eq!(inode, file.st_ino);
+                    let (major, minor) = device.split_once(':').unwrap();
+                    assert_eq!(u32::from_str_radix(major, 16).unwrap(), (file.st_dev >> 8) & 0xfff);
+                    assert_eq!(u32::from_str_radix(minor, 16).unwrap(), (file.st_dev & 0xff) | ((file.st_dev >> 12) & 0xfff00));
+                    assert!(line.ends_with(r" /tmp/proc-mapped\012file (deleted)"));
+                    seen[i] = true;
+                }
+            }
+            start += end + 1;
+        }
+        buffer.copy_within(start..used, 0);
+        used -= start;
+        assert!(used < buffer.len());
+    }
+    assert_eq!(seen, [true; 5]);
+    os::close(maps).unwrap();
+    os::exit(0);
+}
+
 fn run() -> i32 {
     if os::fstat(20).is_ok() {
         target(b"/proc/self/exe", SELF);
@@ -28,6 +113,7 @@ fn run() -> i32 {
         os::write(1, b"Linux proc fd and exe ok\n").unwrap();
         return 0;
     }
+    file_mapping_identity();
     let file = os::open_mode(b"/tmp/proc-live", O_CREAT | O_RDWR, 0o600).unwrap();
     os::dup2(file, 20).unwrap();
     os::close(file).unwrap();
@@ -76,6 +162,5 @@ fn run() -> i32 {
         os::exit(0);
     }
     assert_eq!(os::waitpid(child, 0), Ok((child, 0)));
-    let _ = os::execve(SELF, &[SELF], &[]).unwrap();
-    0
+    os::execve(SELF, &[SELF], &[]).unwrap()
 }

@@ -150,9 +150,18 @@ pub(crate) enum SpecialFile {
     Socket,
 }
 
+#[derive(Clone, Copy)]
+pub struct MapFileIdentity {
+    pub device: u32,
+    pub inode: u64,
+    pub address: u32,
+    pub offset: u64,
+}
+
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
     fn reopen(&mut self,_handle:RemoteHandle,_stat:Stat,_flags:u32)->Result<RemoteHandle,u32>{Err(crate::EOPNOTSUPP)}
+    fn proc_mapping(&mut self, _lease: u32, _file: crate::filesystem::MapFileIdentity, _name: &[u8]) -> Result<(), u32> { Err(crate::EOPNOTSUPP) }
     fn proc_fds(&mut self, _pid:u32, _mask:u32, _exe:bool)->Result<(),u32>{Ok(())}
     fn read_entropy(&mut self, _output: &mut [u8]) -> Result<(), u32> {
         Err(crate::ENOSYS)
