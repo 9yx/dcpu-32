@@ -413,7 +413,7 @@ impl Kernel {
         let caller = self.tasks[self.current].user_ids;
         if op == NICE_ADJUST {
             let delta = id as i32;
-            if delta < 0 && caller.effective != 0 {
+            if delta < 0 && !self.tasks[self.current].capable(dcpu32_os_abi::capability::SYS_NICE) {
                 return Err(EPERM);
             }
             let nice = &mut self.tasks[self.current].nice;
@@ -441,7 +441,7 @@ impl Kernel {
             if self.is_service(slot) || !task.alive() || key(task) != id {
                 continue;
             }
-            if op != PRIO_GET && caller.effective != 0 {
+            if op != PRIO_GET && !current.capable(dcpu32_os_abi::capability::SYS_NICE) {
                 let owner = if relative { task.user_ids.saved } else { task.user_ids.effective };
                 if ![caller.real, caller_owner].contains(&owner) {
                     return Err(EPERM);

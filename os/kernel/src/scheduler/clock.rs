@@ -202,7 +202,7 @@ impl Kernel {
     }
 
     pub(super) fn set_realtime(&mut self, slot: usize, lo: u32, hi: u32) {
-        if self.tasks[slot].user_ids.effective != 0 {
+        if !self.tasks[slot].capable(dcpu32_os_abi::capability::SYS_TIME) {
             return self.tasks[slot].error(EPERM);
         }
         let next = u64::from(lo) | (u64::from(hi) << 32);

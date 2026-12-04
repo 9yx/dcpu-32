@@ -163,6 +163,10 @@ pub const fn service<'a, D: BlockDevice>(
         })
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_poll_clock(monotonic_micros)
+        .with_exec_privilege_check(|tid| dcpu32_user::process::control(
+            dcpu32_os_abi::process_control::CALLER_NO_NEW_PRIVS, [tid, 0, 0, 0],
+        ) != Ok(0))
+        .with_capability_check(|tid, bit, _| dcpu32_user::capability::capable(tid, bit).unwrap_or(false))
 }
 
 fn reply_to_client(caller: u32, words: Message) -> bool {

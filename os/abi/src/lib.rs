@@ -2,7 +2,10 @@
 
 //! Launch and IPC constants shared by the image builder, kernel and userspace.
 
+pub mod capability;
 pub mod process;
+pub mod process_control;
+pub mod seccomp;
 pub mod signal;
 pub mod sync;
 pub mod terminal;

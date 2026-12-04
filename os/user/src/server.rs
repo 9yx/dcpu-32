@@ -249,6 +249,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     poll_waiters: u32,
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
+    capability_check: fn(u32, u32, u32) -> bool,
+    no_new_privs: fn(u32) -> bool,
 }
 
 impl Server<'static, NoDisk> {
@@ -317,6 +319,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             poll_waiters: 0,
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
+            capability_check: |_, _, euid| euid == 0,
+            no_new_privs: |_| false,
         }
     }
 
@@ -444,6 +448,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
         }
         Ok(())
+    }
+
+    pub const fn with_exec_privilege_check(mut self, check: fn(u32) -> bool) -> Self {
+        self.no_new_privs = check;
+        self
+    }
+
+    pub const fn with_capability_check(mut self, check: fn(u32, u32, u32) -> bool) -> Self {
+        self.capability_check = check;
+        self
     }
 
     pub const fn with_poll_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
@@ -1059,6 +1073,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
         let transfer = &mut self.transfers[endpoint_slot];
         let mut request_context = Request {
+            capability_check: self.capability_check,
+            no_new_privs: self.no_new_privs,
             files: &mut self.files,
             descriptors: &mut process.descriptors,
             file_size: &mut process.file_size,
@@ -1685,6 +1701,8 @@ fn io_description(file: OpenFile) -> u32 {
 
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
+    capability_check: fn(u32, u32, u32) -> bool,
+    no_new_privs: fn(u32) -> bool,
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     file_size: &'a mut Rlimit,
@@ -1778,16 +1796,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let Rlimit { rlim_cur, rlim_max } = self.descriptors.open_limit();
                 return [0, rlim_cur, rlim_max, 0];
             }
-            SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_NOFILE as u32 => self.descriptors
-                .set_open_limit(Rlimit { rlim_cur: lo, rlim_max: hi }, self.credentials.privileged())
-                .map(|()| 0),
+            SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_NOFILE as u32 => {
+                let allowed = hi <= self.descriptors.open_limit().rlim_max ||
+                    (self.capability_check)(caller, dcpu32_os_abi::capability::SYS_RESOURCE, self.credentials.user.effective);
+                self.descriptors.set_open_limit(Rlimit { rlim_cur: lo, rlim_max: hi }, allowed).map(|()| 0)
+            }
             GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_FSIZE as u32, 0, 0] => {
                 let Rlimit { rlim_cur, rlim_max } = *self.file_size;
                 return [0, rlim_cur, rlim_max, 0];
             }
             SETRLIMIT if header == SETRLIMIT && fd == RLIMIT_FSIZE as u32 => {
                 let requested = Rlimit { rlim_cur: lo, rlim_max: hi };
-                self.file_size.validate_change(requested, self.credentials.privileged()).map(|()| {
+                let allowed = hi <= self.file_size.rlim_max ||
+                    (self.capability_check)(caller, dcpu32_os_abi::capability::SYS_RESOURCE, self.credentials.user.effective);
+                self.file_size.validate_change(requested, allowed).map(|()| {
                     *self.file_size = requested;
                     0
                 })
@@ -2234,7 +2256,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(())
     }
 
-    fn commit_exec(&mut self, caller: u32, file: FileAccess) {
+    fn commit_exec(&mut self, caller: u32, mut file: FileAccess) {
+        let setid = crate::stat::S_ISUID | crate::stat::S_ISGID;
+        if file.mode & setid != 0 && (self.no_new_privs)(caller) {
+            file.mode &= !setid;
+        }
         *self.shared_exec_prepared = Some(caller);
         self.descriptors.close_on_exec(self.files);
         self.credentials.after_exec(file);

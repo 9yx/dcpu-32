@@ -146,7 +146,7 @@ impl Kernel {
             if soft > hard {
                 return self.tasks[slot].error(EINVAL);
             }
-            if hard > limit.hard && self.tasks[slot].user_ids.effective != 0 {
+            if hard > limit.hard && !self.tasks[slot].capable(dcpu32_os_abi::capability::SYS_RESOURCE) {
                 return self.tasks[slot].error(EPERM);
             }
             self.tasks[owner].cpu_times.limit = CpuLimit { soft, hard, warned: soft == limit.soft && limit.warned };

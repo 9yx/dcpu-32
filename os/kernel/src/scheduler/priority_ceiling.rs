@@ -92,7 +92,7 @@ impl Kernel {
             let to = level(new)?;
             let task = &self.tasks[slot];
             if expected & !MUTEX_WAITERS != task.pid
-                || (new > task.scheduling.priority as u32 && task.user_ids.effective != 0)
+                || (new > task.scheduling.priority as u32 && !task.capable(dcpu32_os_abi::capability::SYS_NICE))
             {
                 return Err(EPERM);
             }
@@ -128,7 +128,7 @@ impl Kernel {
             if ceiling < priority {
                 return Err(EINVAL);
             }
-            if ceiling > priority && self.tasks[slot].user_ids.effective != 0 {
+            if ceiling > priority && !self.tasks[slot].capable(dcpu32_os_abi::capability::SYS_NICE) {
                 return Err(EPERM);
             }
             if self.priority_ceiling.held[slot].counts[index] == u32::MAX {

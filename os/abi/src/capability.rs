@@ -1,0 +1,35 @@
+//! Kernel authorization and the Linux capability data layout used by guest libc.
+pub const GET: u32 = 246;
+pub const SET: u32 = 247;
+pub const VERSION_1: u32 = 0x19980330;
+pub const VERSION_2: u32 = 0x20071026;
+pub const VERSION_3: u32 = 0x20080522;
+
+pub const KILL: u32 = 5;
+pub const SETPCAP: u32 = 8;
+pub const NET_ADMIN: u32 = 12;
+pub const SYS_ADMIN: u32 = 21;
+pub const SYS_NICE: u32 = 23;
+pub const SYS_RESOURCE: u32 = 24;
+pub const SYS_TIME: u32 = 25;
+pub const SUPPORTED: u64 = 1 << KILL
+    | 1 << SETPCAP
+    | 1 << NET_ADMIN
+    | 1 << SYS_ADMIN
+    | 1 << SYS_NICE
+    | 1 << SYS_RESOURCE
+    | 1 << SYS_TIME;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Header {
+    pub version: u32,
+    pub pid: i32,
+}
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Data {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}

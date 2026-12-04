@@ -21,6 +21,9 @@ use dcpu32_os_abi::{
 
 mod accounting;
 mod cancellation;
+mod capability;
+mod seccomp;
+mod seccomp_filter;
 mod clock;
 mod process;
 mod priority_ceiling;
@@ -180,6 +183,9 @@ struct Task {
     job_change: Option<ChildStatus>,
     signals: Signals,
     user_ids: UserIds,
+    filter: Option<u8>,
+    no_new_privs: bool,
+    capabilities: Option<capability::Sets>,
     group_ids: [u32; 2],
     cpu_times: CpuTimes,
     thread_cpu_us: u64,
@@ -210,6 +216,9 @@ impl Task {
         job_change: None,
         signals: Signals::EMPTY,
         user_ids: UserIds::ROOT,
+        filter: None,
+        no_new_privs: false,
+        capabilities: None,
         group_ids: [0; 2],
         cpu_times: CpuTimes::ZERO,
         thread_cpu_us: 0,
@@ -320,6 +329,7 @@ enum Prepared {
 }
 
 pub struct Kernel {
+    filters: seccomp::Programs,
     tasks: [Task; MAX_TASKS],
     arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
@@ -364,6 +374,7 @@ pub struct Kernel {
 impl Kernel {
     pub const fn new() -> Self {
         Self {
+            filters: seccomp::Programs::EMPTY,
             tasks: [Task::EMPTY; MAX_TASKS],
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
@@ -845,7 +856,7 @@ impl Kernel {
             34..=65 => Scheduling::new(process_abi::SCHED_RR, code as i32 - 33).unwrap(),
             _ => return self.tasks[SERVER].error(EINVAL),
         };
-        if code != 0 && scheduling.priority != 0 && self.tasks[caller].user_ids.effective != 0 {
+        if code != 0 && scheduling.priority != 0 && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_NICE) {
             return self.tasks[SERVER].error(EPERM);
         }
         let length = (flags >> process_abi::START_STACK_PAGES_SHIFT) * vm::PAGE_SIZE;
@@ -870,6 +881,9 @@ impl Kernel {
             stack_mapping,
             join: if flags & process_abi::START_DETACHED != 0 { JoinStatus::Detached } else { JoinStatus::Joinable },
             membership: source.membership, signals: source.signals.new_thread(),
+            filter: source.filter,
+            no_new_privs: source.no_new_privs,
+            capabilities: source.capabilities,
             user_ids: source.user_ids, group_ids: source.group_ids,
             command: source.command, nice: source.nice, executed: source.executed,
             scheduling,
@@ -922,6 +936,9 @@ impl Kernel {
             stopped: false,
             job_change: None,
             signals: self.tasks[parent].signals.forked(frame.root),
+            filter: self.tasks[parent].filter,
+            no_new_privs: self.tasks[parent].no_new_privs,
+            capabilities: self.tasks[parent].capabilities,
             user_ids: self.tasks[parent].user_ids,
             group_ids: self.tasks[parent].group_ids,
             cpu_times: self.tasks[self.tasks[parent].leader_slot()].cpu_times.forked(),
@@ -1152,6 +1169,7 @@ impl Kernel {
                     launch: image.arguments,
                     owner: process::argument_owner(&self.tasks[slot]),
                 };
+                self.tasks[slot].exec_capabilities();
                 self.tasks[slot].signals.exec();
                 self.tasks[slot].cancellation = cancellation::Cancellation::DEFAULT;
             }
@@ -1176,6 +1194,7 @@ impl Kernel {
         let process = self.tasks[slot].process_id;
         for task in &mut self.tasks[..self.slot_end] {
             if task.process_id == process && task.alive() {
+                task.change_capability_uids(user);
                 task.user_ids = user;
                 task.group_ids = group;
             }
@@ -1338,7 +1357,12 @@ impl Kernel {
         mut virtual_memory: impl FnMut(VmRequest) -> Result<u32, u32>,
     ) {
         let frame = self.tasks[self.current].frame;
+        let filter = self.tasks[self.current].filter;
+        if filter.is_some() && !self.check_filter(&frame, filter) { return; }
         match (frame.regs[EX], self.current) {
+            (dcpu32_os_abi::seccomp::CALL, caller) => {
+                self.seccomp_call(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
+            }
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
             (SYSTEM_IDENTITY, caller) => {
                 let task = &mut self.tasks[caller];
@@ -1354,6 +1378,12 @@ impl Kernel {
                     Ok(()) => task.frame.complete(0, 0, [0; 4]),
                     Err(error) => task.error(error),
                 }
+            }
+            (dcpu32_os_abi::process_control::CALL, caller) => {
+                self.process_control(caller, frame.regs[A], frame.payload());
+            }
+            (op @ (dcpu32_os_abi::capability::GET | dcpu32_os_abi::capability::SET), caller) => {
+                self.capability_call(caller, op, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (process_abi::MEMORY_PAGES, caller) => {
                 let mut pages = [0; 2];
@@ -1742,7 +1772,7 @@ impl Kernel {
                     if soft > hard {
                         return self.tasks[caller].error(EINVAL);
                     }
-                    if hard > self.tasks[leader].address_limit[1] && self.tasks[caller].user_ids.effective != 0 {
+                    if hard > self.tasks[leader].address_limit[1] && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_RESOURCE) {
                         return self.tasks[caller].error(EPERM);
                     }
                     self.tasks[leader].address_limit = [soft, hard];

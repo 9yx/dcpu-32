@@ -308,3 +308,8 @@ required-features = ["exfat"]
 name = "virtio-9p-probe"
 test = false
 bench = false
+
+[[bin]]
+name = "linux-seccomp-probe"
+test = false
+bench = false

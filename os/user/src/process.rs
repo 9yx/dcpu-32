@@ -8,6 +8,12 @@ use dcpu32_os_abi::process::{
 };
 
 #[cfg(target_arch = "dcpu32")]
+pub fn control(option: u32, words: [u32; 4]) -> Result<u32, u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process_control::CALL, option, words);
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn proc_viewer() -> Result<u32, u32> {
     let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_VIEWER, 0, [0; 4]);
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }

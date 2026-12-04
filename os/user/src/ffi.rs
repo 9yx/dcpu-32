@@ -2662,3 +2662,8 @@ pub unsafe extern "C" fn clock_nanosleep(
 ) -> c_int {
     unsafe { sleep_timespec(clock, flags as u32, request, remaining) }.err().unwrap_or(0) as c_int
 }
+
+mod prctl;
+pub use prctl::{prctl, seccomp};
+mod capability;
+pub use capability::{capget, capset};

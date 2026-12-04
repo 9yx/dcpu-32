@@ -95,6 +95,8 @@ mod pty;
 pub mod pseudo_terminal;
 pub mod poll;
 pub mod process;
+#[cfg(target_arch = "dcpu32")]
+pub mod capability;
 pub mod resource;
 #[cfg(any(target_arch = "dcpu32", test))]
 mod printf;

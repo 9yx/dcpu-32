@@ -66,6 +66,8 @@ pub const SIGXFSZ: i32 = 23;
 pub const SIGWINCH: i32 = 24;
 pub const SIGRTMIN: i32 = 25;
 pub const SIGRTMAX: i32 = 32;
+/// Synchronous seccomp termination reason in the wait status.
+pub const SIGSYS: i32 = 33;
 pub const SIGQUEUE_MAX: usize = 32;
 
 pub const CLD_EXITED: u32 = 1;

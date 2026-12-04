@@ -191,6 +191,7 @@ fn signal_text(signal: c_int) -> &'static CStr {
         SIGXCPU => c"CPU time limit exceeded",
         SIGXFSZ => c"File size limit exceeded",
         SIGWINCH => c"Window size changed",
+        SIGSYS => c"Bad system call",
         SIGRTMIN..=SIGRTMAX => c"Real-time signal",
         _ => c"Unknown signal",
     }

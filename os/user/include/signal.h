@@ -82,6 +82,7 @@ typedef struct ucontext {
 #define SIGWINCH 24
 #define SIGRTMIN 25
 #define SIGRTMAX 32
+#define SIGSYS 33
 #define SIG2STR_MAX 8
 
 #define CLD_EXITED 1

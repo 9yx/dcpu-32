@@ -50,8 +50,7 @@ impl UserIds {
     pub(super) const ROOT: Self = Self { real: 0, effective: 0, saved: 0 };
 
     fn can_signal(self, target: Self) -> bool {
-        self.effective == 0
-            || [target.real, target.saved].contains(&self.real)
+        [target.real, target.saved].contains(&self.real)
             || [target.real, target.saved].contains(&self.effective)
     }
 }
@@ -725,7 +724,7 @@ mod tests {
 impl Task {
     fn can_signal(&self, target: &Self, number: i32) -> bool {
         (number == SIGCONT && self.membership.same_session(target.membership))
-            || self.user_ids.can_signal(target.user_ids)
+            || self.capable(dcpu32_os_abi::capability::KILL) || self.user_ids.can_signal(target.user_ids)
     }
 
     fn accept_pending_signal(&mut self, set: u32, info: bool) -> Option<SignalOrigin> {
