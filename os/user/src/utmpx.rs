@@ -95,6 +95,29 @@ impl Utmpx {
     }
 }
 
+/// Visit a stable view of the current accounting database, or an explicitly
+/// supplied file in the native format. An absent default database is empty.
+#[cfg(target_arch = "dcpu32")]
+pub fn visit(
+    file: Option<&[u8]>, mut record: impl FnMut(Utmpx) -> Result<(), u32>,
+) -> Result<(), u32> {
+    use database::{Database, SLOT};
+    let database = match file {
+        Some(path) => Database::open_path(path)?,
+        None => match Database::open(false) {
+            Ok(database) => database,
+            Err(crate::ENOENT) => return Ok(()),
+            Err(error) => return Err(error),
+        },
+    };
+    let mut offset = 0;
+    while offset < database.size {
+        record(database.read(offset)?)?;
+        offset += SLOT;
+    }
+    Ok(())
+}
+
 pub(crate) const fn process_record(kind: i16) -> bool {
     matches!(kind, INIT_PROCESS | LOGIN_PROCESS | USER_PROCESS | DEAD_PROCESS)
 }

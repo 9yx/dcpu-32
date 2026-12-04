@@ -462,6 +462,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "who"
+test = false
+bench = false
+
+[[bin]]
 name = "tty"
 test = false
 bench = false

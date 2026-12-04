@@ -51,6 +51,25 @@ impl Database {
         }
         let access = if writing { O_RDWR | O_CREAT } else { O_RDONLY };
         let fd = Descriptor(crate::client::openat_internal(directory.0, FILE, access | SAFE_OPEN, 0o644)?);
+        let stat = crate::fstat(fd.0)?;
+        if stat.st_uid != 0 || stat.st_mode & S_IFMT != S_IFREG
+            || stat.st_mode & 0o022 != 0 || stat.st_nlink != 1
+        {
+            return Err(EACCES);
+        }
+        Self::lock(fd, writing, stat.st_mode)
+    }
+
+    pub(super) fn open_path(path: &[u8]) -> Result<Self, u32> {
+        let fd = Descriptor(crate::open(path, O_RDONLY | O_CLOEXEC | O_CLOFORK | O_NONBLOCK)?);
+        let mode = crate::fstat(fd.0)?.st_mode;
+        Self::lock(fd, false, mode)
+    }
+
+    fn lock(fd: Descriptor, writing: bool, mode: u32) -> Result<Self, u32> {
+        if mode & S_IFMT != S_IFREG {
+            return Err(crate::EINVAL);
+        }
         let mut lock = Flock {
             l_type: if writing { F_WRLCK } else { F_RDLCK },
             l_whence: SEEK_SET as i16,
@@ -58,12 +77,6 @@ impl Database {
             l_len: 0,
             l_pid: 0,
         };
-        let stat = crate::fstat(fd.0)?;
-        if stat.st_uid != 0 || stat.st_mode & S_IFMT != S_IFREG
-            || stat.st_mode & 0o022 != 0 || stat.st_nlink != 1
-        {
-            return Err(EACCES);
-        }
         fcntl_lock_request(fd.0, F_OFD_SETLKW, &mut lock, 0)?;
         let length = crate::fstat(fd.0)?.st_size;
         if length < 0 {
