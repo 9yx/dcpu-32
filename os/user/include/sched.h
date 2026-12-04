@@ -19,6 +19,7 @@ extern "C" {
 #define CLONE_FS      0x00000200
 #define CLONE_FILES   0x00000400
 #define CLONE_SIGHAND 0x00000800
+#define CLONE_NEWNS 0x00020000
 #define CLONE_NEWUTS 0x04000000
 int unshare(int flags);
 int setns(int fd, int flags);

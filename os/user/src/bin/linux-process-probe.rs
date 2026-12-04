@@ -126,7 +126,39 @@ fn shared_futex_across_fork() {
     unsafe { munmap(page, size) }.unwrap();
 }
 
+fn mount_namespace_handles() {
+    use dcpu32_user::{fstat, open, readlink, O_RDONLY};
+    use dcpu32_user::linux_process::CLONE_NEWNS;
+    const PATH: &[u8] = b"/proc/self/ns/mnt";
+    let original = open(PATH, O_RDONLY).unwrap();
+    let before = fstat(original).unwrap();
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        unshare(CLONE_NEWNS).unwrap();
+        let private = open(PATH, O_RDONLY).unwrap();
+        let changed = fstat(private).unwrap();
+        assert_eq!(before.st_dev, changed.st_dev);
+        assert_ne!(before.st_ino, changed.st_ino);
+        let mut text = [0; 24];
+        let n = readlink(PATH, &mut text).unwrap();
+        assert!(text[..n].starts_with(b"mnt:["));
+        setns(original, CLONE_NEWNS).unwrap();
+        let restored = open(PATH, O_RDONLY).unwrap();
+        assert_eq!(fstat(restored).unwrap().st_ino, before.st_ino);
+        setns(private, 0).unwrap();
+        dcpu32_user::setuid(1234).unwrap();
+        assert_eq!(setns(original, CLONE_NEWNS), Err(dcpu32_user::EPERM));
+        dcpu32_user::exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    let current = open(PATH, O_RDONLY).unwrap();
+    assert_eq!(fstat(current).unwrap().st_ino, before.st_ino);
+    close(current).unwrap();
+    close(original).unwrap();
+}
+
 fn run() -> i32 {
+    mount_namespace_handles();
     shared_futex_across_fork();
     use dcpu32_user::ffi::{syscall, __dcpu_errno_location};
     unsafe {

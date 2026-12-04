@@ -73,11 +73,14 @@ pub unsafe extern "C" fn clone(
     {
         return pid_result(Err(EINVAL));
     }
-    let new_uts = flags & linux_process::CLONE_NEWUTS;
-    let flags = flags & !new_uts;
+    let namespaces = flags & (linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
+    if namespaces & linux_process::CLONE_NEWNS != 0 && flags & FS != 0 {
+        return pid_result(Err(EINVAL));
+    }
+    let flags = flags & !namespaces;
     if flags & !(FS|FILES) == dcpu32_os_abi::signal::SIGCHLD as u32 {
         return pid_result(
-            match crate::allocator::with_heap_lock(|| crate::client::fork_with_flags(new_uts | (flags & (FS|FILES)))) {
+            match crate::allocator::with_heap_lock(|| crate::client::fork_with_flags(namespaces | (flags & (FS|FILES)))) {
                 Ok(0) => unsafe { __dcpu_clone_child(top, entry, argument) },
                 result => result,
             },
@@ -90,8 +93,9 @@ pub unsafe extern "C" fn clone(
     unsafe {
         (record as *mut Launch).write(Launch { entry, argument });
         let options = u32::from(flags & FILES == 0)
-            | (u32::from(new_uts != 0) << 1)
-            | (u32::from(flags & FS == 0) << 2);
+            | (u32::from(namespaces & linux_process::CLONE_NEWUTS != 0) << 1)
+            | (u32::from(flags & FS == 0) << 2)
+            | (u32::from(namespaces & linux_process::CLONE_NEWNS != 0) << 3);
         let header = crate::protocol::CLONE_THREAD_START | (options << 16);
         pid_result(
             crate::transport::call_words([

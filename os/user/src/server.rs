@@ -454,7 +454,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.reset_process_transfers(caller);
                 self.reset_fd_members(caller, true);
                 self.reset_fs_members(caller,true);
-                self.uts.reset(caller,true);
+                self.uts.reset(caller,true); self.fs.mounts.reset(caller, true);
                 self.finish_file_releases();
             }
             if let Some(queues) = &mut self.named_queues {
@@ -541,6 +541,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         self.activate_fds(caller, process);
         self.activate_fs(caller,process);
+        self.fs.mounts.current = self.fs.mounts.group(caller);
         let reply=match self.prepare_sysname(caller,process,request) {
             Ok(group)=>{
                 let result=self.dispatch_request(caller,process,request,&mut put,get);
@@ -826,10 +827,28 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            if request[1] & !(crate::linux_process::CLONE_NEWUTS|crate::linux_process::CLONE_FS|crate::linux_process::CLONE_FILES) != 0 {return Some([EINVAL,0,0,0]);}
-            if request[1] & crate::linux_process::CLONE_NEWUTS != 0 && !self.may_administer_uts(caller,slot) {return Some([EPERM,0,0,0]);}
-            return Some(match self.fork(slot, caller,request[1]) {
-                Ok(child) => {if request[1]&crate::linux_process::CLONE_NEWUTS!=0 {self.uts.unshare(child,child,&self.files);} [0, child, 0, 0]},
+            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS};
+            let flags = request[1];
+            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNS | CLONE_NEWUTS) != 0
+                || flags & (CLONE_FS | CLONE_NEWNS) == (CLONE_FS | CLONE_NEWNS) {
+                return Some([EINVAL, 0, 0, 0]);
+            }
+            if flags & (CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
+                return Some([EPERM, 0, 0, 0]);
+            }
+            let mut mount_group = None;
+            if flags & CLONE_NEWNS != 0 {
+                match self.fs.mounts.copy_group(caller, &self.files) {
+                    Ok(group) => mount_group = Some(group),
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                }
+            }
+            return Some(match self.fork(slot, caller, flags) {
+                Ok(child) => {
+                    if let Some(group) = mount_group { self.fs.mounts.assign(child, child, group); }
+                    if flags & CLONE_NEWUTS != 0 { self.uts.unshare(child, child, &self.files); }
+                    [0, child, 0, 0]
+                }
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
@@ -1320,29 +1339,36 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         match header & 0xffff {
             CLONE_THREAD_START => {
                 let options=header>>16;
-                if options & !7 != 0 { return Some(Err(EINVAL)); }
+                if options & !15 != 0 || options & 8 != 0 && options & 4 == 0 { return Some(Err(EINVAL)); }
                 let slot=task_slot(process)?;
-                if options & 2 !=0 && !self.may_administer_uts(caller,slot) {return Some(Err(EPERM));}
+                if options & 10 !=0 && !self.may_administer_uts(caller,slot) {return Some(Err(EPERM));}
+                let mount_group = if options & 8 != 0 {
+                    match self.fs.mounts.copy_group(caller, &self.files) {
+                        Ok(group) => Some(group),
+                        Err(errno) => return Some(Err(errno)),
+                    }
+                } else { None };
                 Some(start(caller,[first,second,third,dcpu32_os_abi::process::START_DETACHED]).map(|child| {
                     self.start_fd_member(caller,child,process);
                     self.start_fs_member(caller,child,process);
                     if options&4!=0 {self.unshare_fs(child,process);self.restore_fs();}
                     if options&1!=0 {self.unshare_fds(child,process); self.restore_fds();}
-                    self.uts.inherit(caller,child,process);
+                    self.uts.inherit(caller,child,process); self.fs.mounts.inherit(caller, child, process);
+                    if let Some(group) = mount_group { self.fs.mounts.assign(child, process, group); }
                     if options&2!=0 {self.uts.unshare(child,process,&self.files);}
                 }))
             }
             THREAD_START => Some(start(caller, [first, second, third, header >> 16]).map(|child| {
                 self.start_fd_member(caller, child, process);
                 self.start_fs_member(caller,child,process);
-                self.uts.inherit(caller,child,process);
+                self.uts.inherit(caller,child,process); self.fs.mounts.inherit(caller, child, process);
             })),
             THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
             THREAD_EXIT => Some(exit(caller, first).map(|()| {
                 self.cancel_linux(caller);
                 self.exit_fd_member(caller, process);
                 self.exit_fs_member(caller,process);
-                if caller!=process {self.uts.exit(caller);}
+                if caller!=process {self.uts.exit(caller); self.fs.mounts.exit(caller);}
                 if let Some(slot) = task_slot(caller) {
                     if self.has_pending_poll(caller) {
                         self.clear_poll(slot);
@@ -1387,7 +1413,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.reset_fd_members(pid, false);
                 self.files.locks.clear_process(pid);
                 self.reset_fs_members(pid,false);
-                self.uts.reset(pid,false);
+                self.uts.reset(pid,false); self.fs.mounts.reset(pid, false);
             }
             let process = &mut self.processes[slot];
             if process.pid == pid {
@@ -1876,7 +1902,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some(handle) = old.cwd.remote() {
             self.fs.release_remote(handle);
         }
-        self.uts.inherit(caller,child,child);
+        self.uts.inherit(caller,child,child); self.fs.mounts.inherit(caller, child, child);
         if let Some(h)=core::mem::replace(&mut old.image,image).and_then(Node::remote_handle){self.fs.release_remote(h);}
         old.pid = child;
         old.alive = true;
@@ -2503,7 +2529,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(EINVAL),
         };
         let base = self.take_at_base(dirfd)?;
-        self.pathname.take_stat(&base, self.fs, self.credentials, final_link, metadata).map(|s| self.uts.stat(s))
+        self.pathname.take_stat(&base, self.fs, self.credentials, final_link, metadata).map(|s| self.uts.stat(s, &self.fs.mounts))
     }
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
@@ -2584,7 +2610,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let limit = capacity.min(target.len());
         let count = self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::NoFollow, |fs, found| {
             if let Node::Remote(stat,_) = found.existing()? {
-                if let Some(len)=self.uts.readlink(stat,&mut target[..limit]) {return Ok(len);}
+                if let Some(len)=self.uts.readlink(stat, &fs.mounts, &mut target[..limit]) {return Ok(len);}
             }
             fs.read_entry_link(found, &mut target[..limit])
         })?;

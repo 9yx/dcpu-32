@@ -624,6 +624,7 @@ pub(crate) mod proc_links;
 
 pub(crate) struct FileSystem<'a, D: BlockDevice> {
     pub(crate) proc_links:proc_links::ProcLinks,
+    pub(crate) mounts:crate::pathname::mounts::MountNamespaces,
     sealable_inodes:[u64;crate::tmpfs::NODES],
     pub(crate) notices:crate::linux_inotify::Hub,
     locations: notifications::Locations,
@@ -731,7 +732,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
+        Self { mounts: crate::pathname::mounts::MountNamespaces::new(), sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
             console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 

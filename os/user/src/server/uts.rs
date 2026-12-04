@@ -46,7 +46,10 @@ impl UtsNamespaces {
             0
         }
     }
-    pub(super) fn stat(&self, stat: Stat) -> Stat {
+    pub(super) fn stat(&self, stat: Stat, mounts: &crate::pathname::mounts::MountNamespaces) -> Stat {
+        if let Some(pid) = crate::ninep::proc_mount_owner(stat, false) {
+            return Stat::device(crate::pathname::mounts::MOUNT_DEVICE, mounts.group(pid) as u64, crate::stat::S_IFREG | 0o444);
+        }
         crate::ninep::proc_uts_owner(stat, false).map_or(stat, |pid| {
             Stat::device(
                 NS_DEVICE,
@@ -55,12 +58,15 @@ impl UtsNamespaces {
             )
         })
     }
-    pub(super) fn readlink(&self, stat: Stat, out: &mut [u8]) -> Option<usize> {
-        let owner = crate::ninep::proc_uts_owner(stat, true)?;
+    pub(super) fn readlink(&self, stat: Stat, mounts: &crate::pathname::mounts::MountNamespaces, out: &mut [u8]) -> Option<usize> {
+        let (prefix, mut n) = if let Some(owner) = crate::ninep::proc_mount_owner(stat, true) {
+            (b"mnt:[", mounts.group(owner))
+        } else {
+            (b"uts:[", self.group(crate::ninep::proc_uts_owner(stat, true)?))
+        };
         let mut token = [0; 24];
         let mut i = token.len() - 1;
         token[i] = b']';
-        let mut n = self.group(owner);
         loop {
             i -= 1;
             token[i] = b'0' + (n % 10) as u8;
@@ -70,7 +76,7 @@ impl UtsNamespaces {
             }
         }
         i -= 5;
-        token[i..i + 5].copy_from_slice(b"uts:[");
+        token[i..i + 5].copy_from_slice(prefix);
         let len = out.len().min(token.len() - i);
         out[..len].copy_from_slice(&token[i..i + len]);
         Some(len)
@@ -183,7 +189,7 @@ impl<D: BlockDevice> Server<'_, D> {
         slot: usize,
         request: Message,
     ) -> Result<u32, u32> {
-        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWUTS};
+        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS};
         let [op, arg, _, len] = request;
         let group = self.uts.group(tid);
         if op == UTS_UNAME {
@@ -200,16 +206,20 @@ impl<D: BlockDevice> Server<'_, D> {
             return Ok(len);
         }
         if op == UTS_UNSHARE {
-            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWUTS) != 0 {
+            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWNS | CLONE_NEWUTS) != 0 {
                 return Err(EINVAL);
             }
+            if arg & (CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(tid, slot) {
+                return Err(EPERM);
+            }
+            if arg & CLONE_NEWNS != 0 {
+                let mount_group = self.fs.mounts.copy_group(tid, &self.files)?;
+                self.fs.mounts.assign(tid, pid, mount_group);
+            }
             if arg & CLONE_NEWUTS != 0 {
-                if !self.may_administer_uts(tid, slot) {
-                    return Err(EPERM);
-                }
                 self.uts.unshare(tid, pid, &self.files);
             }
-            if arg & CLONE_FS != 0 {
+            if arg & (CLONE_FS | CLONE_NEWNS) != 0 {
                 self.unshare_fs(tid, pid);
             }
             if arg & CLONE_FILES != 0 {
@@ -235,6 +245,12 @@ impl<D: BlockDevice> Server<'_, D> {
                 let handle = self.processes[slot].descriptors.get(arg)?;
                 if let OpenFile::Filesystem(index) = handle {
                     if let Node::Remote(stat, None) = self.files.file_ref(index).node {
+                        if stat.st_dev == crate::pathname::mounts::MOUNT_DEVICE {
+                            if !matches!(request[2], 0 | CLONE_NEWNS) { return Err(EINVAL); }
+                            self.unshare_fs(tid, pid);
+                            self.fs.mounts.assign(tid, pid, stat.st_ino as usize);
+                            return Ok(0);
+                        }
                         if stat.st_dev == NS_DEVICE {
                             if !matches!(request[2], 0 | CLONE_NEWUTS) {
                                 return Err(EINVAL);
@@ -269,14 +285,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let Node::Remote(stat, Some(handle)) = description.node else {
             return;
         };
-        let Some(pid) = crate::ninep::proc_uts_owner(stat, false) else {
+        let replacement = self.uts.stat(stat, &self.fs.mounts);
+        if replacement.st_dev != NS_DEVICE && replacement.st_dev != crate::pathname::mounts::MOUNT_DEVICE {
             return;
-        };
-        let group = self.uts.group(pid);
-        description.node = Node::Remote(
-            Stat::device(NS_DEVICE, group as u64, crate::stat::S_IFREG | 0o444),
-            None,
-        );
+        }
+        description.node = Node::Remote(replacement, None);
         self.fs.release_remote(handle);
     }
 }

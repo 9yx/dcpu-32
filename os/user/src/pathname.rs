@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod anchored;
+pub(crate) mod mounts;
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkingDirectory {

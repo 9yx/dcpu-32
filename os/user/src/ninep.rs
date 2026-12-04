@@ -41,8 +41,17 @@ mod window_find;
 
 pub use archive::ArchiveExport;
 /// Decode only the authoritative proc export's generation-tagged process-directory QID.
+pub(crate) fn proc_mount_owner(stat: crate::stat::Stat, link: bool) -> Option<u32> {
+    let (tag, mode) = if link {(1<<44,crate::stat::S_IFLNK)} else {(1<<45,crate::stat::S_IFREG)};
+    proc_namespace_owner(stat, tag, mode)
+}
+
 pub(crate) fn proc_uts_owner(stat: crate::stat::Stat, link:bool) -> Option<u32> {
     let (tag, mode) = if link {(1<<39,crate::stat::S_IFLNK)} else {(1<<40,crate::stat::S_IFREG)};
+    proc_namespace_owner(stat, tag, mode)
+}
+
+fn proc_namespace_owner(stat: crate::stat::Stat, tag:u64, mode:u32) -> Option<u32> {
     if stat.st_dev!=boot::PROC_DEVICE || stat.st_mode & crate::stat::S_IFMT!=mode || stat.st_ino & !u64::from(u32::MAX)!=(boot::PROC_QID|tag) {return None;}
     let pid=stat.st_ino as u32;
     dcpu32_os_abi::task_slot(pid).map(|_|pid)

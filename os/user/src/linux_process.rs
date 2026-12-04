@@ -104,6 +104,7 @@ pub(crate) fn futex_with_layout(address: *const u32, operation: u32, value: u32,
 
 pub const CLONE_FS:u32=0x200;
 pub const CLONE_FILES: u32 = 0x400;
+pub const CLONE_NEWNS: u32 = 0x00020000;
 pub const CLONE_NEWUTS: u32 = 0x04000000;
 #[cfg(target_arch = "dcpu32")]
 pub fn unshare(flags: u32) -> Result<(), u32> {
