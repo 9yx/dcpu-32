@@ -68,6 +68,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "sysmem-shared-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "sysmem-probe"
 required-features = ["graphics"]
 test = false

@@ -108,6 +108,13 @@ graphics: $(OUT)/shell.ustar $(OUT)/graphics.bin emulator-sdl
 graphics-check: $(OUT)/shell.ustar $(OUT)/graphics.bin
 	DCPU32_GRAPHICS_IMAGE="$(OUT)/graphics.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --target-dir "$(OUT)" -p os-image --test graphics -- --ignored
 
+.PHONY: sysmem-shared-check
+sysmem-shared-check: boot-9p-binaries image-tool
+	$(GUEST) build $(FLAGS) -p dcpu32-user --bin sysmem-shared-probe
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/sysmem-shared.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sysmem-shared-probe" "$(BINS)/posix-server-9p" "$(OUT)/sysmem-shared.bin" --archive "$(BINS)/archive-server"
+	DCPU32_SHARED_IMAGE="$(OUT)/sysmem-shared.bin" DCPU32_SHARED_ARCHIVE="$(OUT)/sysmem-shared.ustar" cargo test --release --locked --target-dir "$(OUT)" -p os-image --test sysmem_shared -- --ignored
+
 .PHONY: sysmem-check
 sysmem-check: boot-9p-binaries image-tool
 	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin sysmem-probe --bin hgc-server
