@@ -460,14 +460,14 @@ impl ArchivePort for ArchiveMount<'_> {
         match (stats.kind, limit) {
             (_, VolumeLimit::NameBytes) => Ok(stats.name_max),
             (super::USTAR_SUPER_MAGIC, limit) => Ok(crate::archive::path_limit(limit, stats.blocks)),
-            (super::EXFAT_SUPER_MAGIC, VolumeLimit::Links) => Ok(crate::exfat::LINK_MAX),
+            (super::EXFAT_SUPER_MAGIC, VolumeLimit::Links) => Ok(crate::exfat_limits::LINK_MAX),
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::SymlinkBytes) => Ok((crate::PATH_MAX - 1) as u32),
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::FileSizeBits) => {
                 let bytes = stats.blocks.saturating_mul(u64::from(stats.block_size));
                 Ok(signed_file_size_bits(bytes))
             }
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::TimestampResolution) => {
-                Ok(crate::exfat::ACCESS_RESOLUTION_NS)
+                Ok(crate::exfat_limits::ACCESS_RESOLUTION_NS)
             }
             _ => Err(EINVAL),
         }

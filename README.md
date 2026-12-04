@@ -116,7 +116,8 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 |---|---|
 | [crates/domain](crates/domain/src) | ISA, CPU, MMU и контракт шины `Bus` |
 | [crates/application](crates/application/src) | Выполнение машины и загрузка процесса через порт `BootMemory` |
-| [crates/adapters](crates/adapters/src) | Плата и устройства, файловый диск, ELF и ассемблер |
+| [crates/adapters](crates/adapters/src) | Плата и устройства, файловый диск и ассемблер |
+| [crates/elf](crates/elf/src/lib.rs) | Общий формат ELF32 для линкера и загрузчика |
 | [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Буферы Ethernet PIO и внешний UDP-транспорт |
 | [os/net/](os/net/src/bin/network-server.rs) | Гостевая служба TCP через 9P. Запуск и проверка описаны в [руководстве ОС](os/README.md#гостевой-tcp). |
 | [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Модель Hercules GB101 и янтарный монитор SDL3 |

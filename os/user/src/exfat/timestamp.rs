@@ -1,4 +1,4 @@
-use crate::{stat::Timespec, EINVAL};
+use crate::{exfat_limits::ACCESS_SECONDS_PER_TICK, stat::Timespec, EINVAL};
 
 use super::volume::le32;
 
@@ -8,8 +8,6 @@ const MAX_DATE: i64 = 4_354_819_199; // 2107-12-31 23:59:59.
 const DAYS_IN_MONTH: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 pub(crate) const TIMESTAMP_BYTES: usize = 17;
-const ACCESS_SECONDS_PER_TICK: u8 = 2;
-pub(crate) const ACCESS_RESOLUTION_NS: u32 = ACCESS_SECONDS_PER_TICK as u32 * 1_000_000_000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {

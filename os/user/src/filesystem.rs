@@ -779,10 +779,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn user_message_poll(&mut self, node: Node, readable: bool, writable: bool) -> Option<i16> {
         use crate::poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS};
-        use crate::session_messages::USER_EVENT_RDEV;
-        use crate::session_input::USER_KEYBOARD_RDEV;
-        use crate::session_calls::USER_SEND_RDEV;
-        use crate::ninep::{USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV};
+        use crate::ninep::{USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV, USER_EVENT_RDEV, USER_KEYBOARD_RDEV, USER_SEND_RDEV};
 
         let Node::Remote(stat, Some(handle)) = node else { return None; };
         if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR

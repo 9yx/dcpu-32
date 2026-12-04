@@ -32,7 +32,7 @@ impl SessionControlSource {
     }
 }
 
-pub(crate) const USER_EVENT_RDEV: u32 = 3;
+
 
 /// A posted message for a session window, or for the application when window is zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

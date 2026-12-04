@@ -2,7 +2,8 @@
 
 #[cfg(target_arch = "dcpu32")]
 pub use dcpu32_user::accounts;
-pub mod bc;
+#[cfg(all(test, feature = "text-extras"))]
+mod bc;
 pub mod calendar;
 pub mod calendar_format;
 pub mod comm;
@@ -15,8 +16,10 @@ pub mod nl;
 pub mod od;
 pub mod paste;
 pub mod path;
+#[cfg(feature = "graphics")]
 pub mod gpi_path;
 pub mod printf;
+#[cfg(feature = "graphics")]
 pub mod hgc;
 pub mod listing;
 pub mod priority;
@@ -34,19 +37,19 @@ pub mod test_command;
 #[cfg(target_arch = "dcpu32")]
 pub mod pwd;
 
-#[cfg(target_arch = "dcpu32")]
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gdi_files;
 #[cfg(feature = "fontations")]
 pub mod opentype;
 #[cfg(feature = "vello-cpu")]
 pub mod vello;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_files;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_printer;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod user_files;
-#[cfg(target_arch = "dcpu32")]
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gdi_spool;
 #[cfg(target_arch = "dcpu32")]
 pub mod io;

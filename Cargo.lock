@@ -59,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "dcpu32-application",
  "dcpu32-domain",
+ "dcpu32-elf",
  "dcpu32-hgc",
  "getrandom",
 ]
@@ -75,6 +76,10 @@ name = "dcpu32-domain"
 version = "0.1.0"
 
 [[package]]
+name = "dcpu32-elf"
+version = "0.1.0"
+
+[[package]]
 name = "dcpu32-hgc"
 version = "0.1.0"
 
@@ -82,7 +87,7 @@ version = "0.1.0"
 name = "dcpu32-rust"
 version = "0.1.0"
 dependencies = [
- "dcpu32",
+ "dcpu32-elf",
 ]
 
 [[package]]

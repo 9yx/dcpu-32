@@ -1,6 +1,6 @@
 //! ELF32 tables for the DCPU32 shared-object profile.
 use super::{c_string, half, region, word, Symbol, PF_R, PF_W, PF_X, SHN_UNDEF, STB_GLOBAL, STB_WEAK};
-use dcpu32::elf::{self, Segment};
+use dcpu32_elf::{self as elf, Segment};
 use std::{collections::HashMap, path::Path};
 
 const DT_NULL: u32 = 0;

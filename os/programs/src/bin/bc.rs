@@ -1,8 +1,11 @@
 #![no_std]
 #![no_main]
 
+#[path = "../bc/mod.rs"]
+mod bc;
+
+use bc::{Calculator, Error, Input, Output};
 use dcpu32_programs::{
-    bc::{Calculator, Error, Input, Output},
     io::{diagnostic, write_all},
     startup::Startup,
 };

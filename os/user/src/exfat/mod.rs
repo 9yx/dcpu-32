@@ -5,7 +5,6 @@ mod format;
 mod mutation;
 mod repair;
 mod timestamp;
-pub(crate) use timestamp::ACCESS_RESOLUTION_NS;
 mod volume;
 pub(crate) use volume::WriteData;
 
@@ -25,8 +24,7 @@ pub use volume::{
     Stream, Volume,
 };
 
-// pathconf reports the maximum as a signed guest long.
-pub(crate) const LINK_MAX: u32 = i32::MAX as u32;
+use crate::exfat_limits::LINK_MAX;
 
 pub(crate) fn next_link_count(links: Links) -> Result<u32, u32> {
     match links {

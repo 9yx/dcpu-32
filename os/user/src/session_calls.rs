@@ -104,7 +104,7 @@ pub const USER_MODAL_WINDOW_RELEASE_BYTES: usize = USER_WINDOW_RELEASE_BYTES + 8
 pub const USER_WINDOW_RELEASE: u16 = 1;
 pub const USER_REPLY_BYTES: usize = 12;
 pub const USER_RESULT_BYTES: usize = USER_REPLY_BYTES - 4;
-pub(crate) const USER_SEND_RDEV: u32 = 4;
+
 const CALL_SLOTS: usize = 16;
 
 fn returns_text(id: u32) -> bool {

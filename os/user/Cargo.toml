@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+exfat = []
+graphics = ["dep:dcpu32-gdi", "dep:dcpu32-gpi"]
+
 [dependencies]
 dcpu32-os-abi = { path = "../abi" }
 dcpu32-guest = { path = "../../guest/sdk" }
-dcpu32-gdi = { path = "../gdi" }
-dcpu32-gpi = { path = "../gpi" }
+dcpu32-gdi = { path = "../gdi", optional = true }
+dcpu32-gpi = { path = "../gpi", optional = true }
 
 [target.'cfg(target_arch = "dcpu32")'.dependencies]
 libm = { version = "0.2.16", default-features = false }
@@ -39,6 +43,7 @@ bench = false
 
 [[bin]]
 name = "exfat-server"
+required-features = ["exfat"]
 path = "src/bin/exfat-server.rs"
 test = false
 bench = false
@@ -51,12 +56,14 @@ bench = false
 
 [[bin]]
 name = "hgc-server"
+required-features = ["graphics"]
 path = "src/bin/hgc-server.rs"
 test = false
 bench = false
 
 [[bin]]
 name = "sysmem-probe"
+required-features = ["graphics"]
 test = false
 bench = false
 
@@ -275,3 +282,7 @@ name = "dynamic-loader-probe"
 path = "src/bin/dynamic-loader-probe.rs"
 test = false
 bench = false
+
+[[example]]
+name = "exfat-image"
+required-features = ["exfat"]

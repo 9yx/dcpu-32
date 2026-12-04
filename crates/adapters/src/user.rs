@@ -5,7 +5,7 @@ use crate::elf::{self, Image, LoadOptions, Segment};
 use dcpu32_application::boot::{self, Entry, Region};
 use dcpu32_application::runtime::Machine;
 
-pub const PROGRAM_BASE: u32 = 0x0040_0000;
+pub use dcpu32_elf::PROGRAM_BASE;
 const STACK_TOP: u32 = 0x8000_0000;
 
 /// A linked single-segment RX image. The input must have been assembled at PROGRAM_BASE.

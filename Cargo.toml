@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/application", "crates/adapters", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
-default-members = [".", "crates/domain", "crates/application", "crates/adapters", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
+members = ["crates/domain", "crates/application", "crates/adapters", "crates/elf", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
+default-members = [".", "crates/domain", "crates/application", "crates/adapters", "crates/elf", "crates/hgc", "tools/dcpu32-rust", "crates/vt510", "crates/vt510-tty", "crates/vt510-window"]
 exclude = ["guest"]
 
 [workspace.package]

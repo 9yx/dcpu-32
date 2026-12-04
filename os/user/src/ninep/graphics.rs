@@ -11,7 +11,8 @@ use super::{
     devices::DeviceNode, font_session::FontSession, gre_segments::GreSegments, message_control::MessageControl,
     viewer_control::{chain_change, ViewerControl},
     window_find::WindowFind,
-    DirectoryEntry, Qid, StandardDevices, Tree,
+    DirectoryEntry, Qid, StandardDevices, Tree, USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV,
+    USER_EVENT_RDEV, USER_KEYBOARD_RDEV, USER_SEND_RDEV,
 };
 use crate::{
     clipboard::{
@@ -22,7 +23,7 @@ use crate::{
     session_calls::{
         CallResult, SessionCalls, USER_CALL_BYTES, USER_CLIPBOARD_NAME_MAX, USER_CLIPBOARD_PAINT_MAX,
         USER_CLIPBOARD_PAINT_RESULT_BYTES, USER_CLIPBOARD_RECT_BYTES, USER_CLIPBOARD_SCROLL_BYTES,
-        USER_CLIPBOARD_SIZE_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV,
+        USER_CLIPBOARD_SIZE_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES,
         USER_CLIENT_TO_SCREEN, USER_ENABLE_WINDOW, USER_SUSPEND_DIALOG_OWNER, USER_RESTORE_DIALOG_OWNER, USER_PREPARE_DIALOG_OWNER, USER_GET_CLASS_NAME, USER_GET_EDIT_LINE, USER_GET_LISTBOX_TEXT, USER_GET_WINDOW_TEXT, USER_GET_WINDOW_TEXT_LENGTH,
         USER_BASE_COVERAGE, USER_CHILD_POINTER_BOUNDS_UPDATE, USER_CHILD_RAISE, USER_CLIENT_BOUNDS_UPDATE, USER_POINTER_REPLY, USER_WINDOW_RECT_BYTES, USER_CLIENT_RECT_SCREEN, USER_QUERY_CLIENT_RECT, USER_QUERY_EDIT_RECT, USER_GET_EDIT_SELECTION, USER_SET_EDIT_RECT, USER_SET_EDIT_SELECTION, USER_SET_WINDOW_TEXT_PREFIX,
         USER_QUERY_FOREIGN_CHILD, USER_QUERY_SESSION_ANCESTOR, USER_QUERY_WINDOW_AT_POINT, USER_QUERY_WINDOW_CHILD, USER_QUERY_WINDOW_ENABLED,
@@ -32,8 +33,8 @@ use crate::{
         USER_VIEWER_SEND_BYTES, USER_WINDOW_RELEASE,
         USER_WINDOW_RELEASE_BYTES, USER_MODAL_WINDOW_RELEASE_BYTES, USER_WINDOW_TEXT_BYTES,
     },
-    session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES, USER_KEYBOARD_RDEV},
-    session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_EVENT_RDEV, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
+    session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
+    session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
     session_windows::{SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
@@ -343,8 +344,6 @@ pub const USER_TIMER_CLOCK_BYTES: usize = 16;
 pub const USER_TIMER_CONTROL_PATH: &[u8] = b"/dev/usertimerctl";
 pub const USER_TIMER_UPDATE_BYTES: usize = 11;
 pub const USER_TIMER_MISSING: u32 = u32::MAX;
-pub(crate) const USER_CAPTURE_RDEV: u32 = 7;
-pub(crate) const USER_CARET_BLINK_RDEV: u32 = 6;
 pub const USER_TOP_LEVEL_SNAPSHOT_BYTES: usize = 4 + MAX_WINDOWS * 16;
 pub const USER_TOP_LEVEL_RAISE: u32 = 1 << 31;
 pub const USER_TOP_LEVEL_NAMED: u32 = 1 << 31;

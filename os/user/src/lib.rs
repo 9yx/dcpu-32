@@ -34,7 +34,10 @@ pub mod dynamic;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod encoding;
 mod exec;
+#[cfg(feature = "exfat")]
 pub mod exfat;
+#[path = "exfat/limits.rs"]
+mod exfat_limits;
 #[cfg(target_arch = "dcpu32")]
 pub use exec::{execvp, execvp_iter};
 mod filesystem;
@@ -52,6 +55,7 @@ pub mod logging;
 pub mod login;
 mod record_locks;
 pub mod ninep;
+#[cfg(feature = "graphics")]
 mod message_atoms;
 pub mod message_queue;
 pub mod named_message_queue;
@@ -68,11 +72,17 @@ pub mod ipc_status;
 pub mod file_usage;
 #[cfg(target_arch = "dcpu32")]
 pub mod sysv_message;
+#[cfg(feature = "graphics")]
 mod clipboard;
+#[cfg(feature = "graphics")]
 mod session_messages;
+#[cfg(feature = "graphics")]
 mod session_input;
+#[cfg(feature = "graphics")]
 mod session_timers;
+#[cfg(feature = "graphics")]
 mod session_calls;
+#[cfg(feature = "graphics")]
 mod session_windows;
 pub mod options;
 pub mod pattern;

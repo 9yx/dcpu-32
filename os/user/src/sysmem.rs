@@ -12,6 +12,7 @@ pub const HGC_SCANOUT: u32 = 1;
 pub const MAX_COLLECTION_BYTES: u32 = 8 * 1024 * 1024;
 pub(crate) const CREATE: u8 = 1;
 pub(crate) const PRESENT: u8 = 2;
+#[cfg(feature = "graphics")]
 pub(crate) const PRESENT_LAYER: u8 = 3;
 pub(crate) const CREATE_BYTES: usize = 37;
 pub(crate) const INFO_BYTES: usize = 36;
@@ -218,6 +219,7 @@ mod client {
         }
 
         /// Publish an opaque or masked USER layer from this collection.
+        #[cfg(feature = "graphics")]
         pub fn present_layer(&self, header: &[u8]) -> Result<(), u32> {
             let mut packet = [0; 1 + crate::ninep::USER_CHILD_LAYER_MASKED_HEADER_BYTES];
             let payload = packet.get_mut(1..1 + header.len()).ok_or(EINVAL)?;

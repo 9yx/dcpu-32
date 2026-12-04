@@ -3,7 +3,7 @@ use crate::session_windows::MAX_WINDOWS;
 
 pub const USER_KEYBOARD_PATH: &[u8] = b"/dev/userkbd";
 pub const USER_KEYBOARD_STATE_PATH: &[u8] = b"/dev/userkbdstate";
-pub(crate) const USER_KEYBOARD_RDEV: u32 = 5;
+
 pub const SESSION_KEY_BYTES: usize = 28;
 const CAPACITY: usize = 30;
 pub(crate) type PointerAttempts = [u32; MAX_WINDOWS.div_ceil(32)];

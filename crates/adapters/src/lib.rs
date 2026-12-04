@@ -5,7 +5,7 @@ pub mod board;
 mod ethernet;
 mod disk;
 mod entropy;
-pub mod elf;
+pub use dcpu32_elf as elf;
 mod speaker;
 pub mod user;
 pub use dcpu32_hgc as hgc;

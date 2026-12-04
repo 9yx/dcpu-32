@@ -8,18 +8,19 @@ root = Path(__file__).resolve().parents[1]
 host_packages = {
     "dcpu32-domain": set(),
     "dcpu32-application": {"dcpu32-domain"},
-    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-hgc", "getrandom"},
+    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-elf", "dcpu32-hgc", "getrandom"},
+    "dcpu32-elf": set(),
     "dcpu32-hgc": set(),
     "dcpu32-vt510": set(),
     "dcpu32-vt510-window": {"dcpu32-vt510", "sdl3"},
     "dcpu32-vt510-tty": {"dcpu32-vt510", "crossterm"},
     "dcpu32": {"dcpu32-vt510", "dcpu32-vt510-window", "dcpu32-vt510-tty", "dcpu32-domain", "dcpu32-application", "dcpu32-adapters", "sdl3"},
-    "dcpu32-rust": {"dcpu32"},
+    "dcpu32-rust": {"dcpu32-elf"},
 }
 
-def check(workspace, expected):
+def check(workspace, expected, *features):
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--offline", "--all-features", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", *features],
         cwd=workspace))
     names = {p["id"]: p["name"] for p in metadata["packages"]}
     members = set(metadata["workspace_members"])
@@ -30,8 +31,13 @@ def check(workspace, expected):
     print(f"Dependency boundaries verified for {len(actual)} packages in {workspace.name}")
 
 
-check(root, host_packages)
-check(root / "os", {
+check(root, host_packages, "--all-features")
+check(root, {
+    **host_packages,
+    "dcpu32": host_packages["dcpu32"] - {"dcpu32-vt510-window", "sdl3"},
+    "dcpu32-vt510-window": {"dcpu32-vt510"},
+})
+guest_packages = {
     "dcpu32-os-abi": set(),
     "dcpu32-net": {"dcpu32-user", "smoltcp"},
     "dcpu32-microkernel": {"dcpu32-os-abi"},
@@ -43,4 +49,10 @@ check(root / "os", {
     "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi", "dcpu32-gpi", "libm"},
     "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-gpi", "dcpu32-gdi", "dcpu32-win-user", "miniz_oxide", "num-bigint", "skrifa", "vello_cpu", "zeno"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
+}
+check(root / "os", guest_packages, "--all-features")
+check(root / "os", {
+    **guest_packages,
+    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "libm"},
+    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user"},
 })

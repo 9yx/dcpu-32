@@ -4,18 +4,27 @@ mod archive;
 mod boot;
 mod attributes;
 mod client;
+#[cfg(feature = "graphics")]
 mod clipboard_control;
 mod devices;
+#[cfg(feature = "exfat")]
 mod exfat;
+#[cfg(feature = "graphics")]
 mod font_session;
+#[cfg(feature = "graphics")]
 mod gre_segments;
+#[cfg(feature = "graphics")]
 mod sysmem;
+#[cfg(feature = "graphics")]
 mod child_layers;
+#[cfg(feature = "graphics")]
 mod graphics;
+#[cfg(feature = "graphics")]
 pub use child_layers::{
     ChildLayers, USER_CHILD_LAYER_HEADER_BYTES, USER_CHILD_LAYER_MASKED,
     USER_CHILD_LAYER_MASKED_HEADER_BYTES,
 };
+#[cfg(feature = "graphics")]
 mod message_control;
 mod mount;
 mod network_mount;
@@ -23,31 +32,40 @@ mod placed;
 mod pty;
 mod server;
 mod terminal;
+#[cfg(feature = "graphics")]
 mod viewer_control;
 mod tmp_mount;
 mod tmpfs;
 mod wire;
+#[cfg(feature = "graphics")]
 mod window_find;
 
 pub use archive::ArchiveExport;
 pub use boot::{BootExports, BootTrees};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
+#[cfg(feature = "graphics")]
 pub use clipboard_control::{
     ClipboardCommand, CLIPBOARD_EMPTY_BYTES, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START, CLIPBOARD_INFO_BYTES,
     CLIPBOARD_INFO_PATH, CLIPBOARD_NATIVE_PATH, CLIPBOARD_PATH, CLIPBOARD_RENDER_BYTES, CLIPBOARD_RENDER_REQUEST,
 };
+#[cfg(feature = "graphics")]
 pub use crate::clipboard::{ClipboardOwner, CF_OWNERDISPLAY};
+#[cfg(feature = "graphics")]
 pub use viewer_control::{
     CLIPBOARD_VIEWER_BYTES, CLIPBOARD_VIEWER_PATH, CLIPBOARD_VIEWER_SET_REPLY_BYTES, CLIPBOARD_VIEWER_SET_SYNC,
     CLIPBOARD_VIEWER_SUCCESSOR,
 };
 pub use devices::{EntropySource, StandardDevices};
+#[cfg(feature = "exfat")]
 pub use exfat::{ExfatExport, ExfatNodes};
+#[cfg(feature = "graphics")]
 pub use gre_segments::{
     GRE_SEGMENT_ALLOCATE, GRE_SEGMENT_CONTROL_PATH, GRE_SEGMENT_DIRECTORY_PATH, GRE_SEGMENT_GRANT, GRE_SEGMENT_FLUSH,
 };
+#[cfg(feature = "graphics")]
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES, GPI_FONT_CATALOG_PATH, GPI_FONT_CONTROL_PATH, GPI_FONT_REFERENCE_PATH};
+#[cfg(feature = "graphics")]
 pub use graphics::{
     USER_LAYOUT_COUNTS_PATH,
     USER_SYSTEM_MENU_FLAGS_PATH,
@@ -66,15 +84,25 @@ pub use graphics::{
     USER_TOP_LEVEL_RAISE, USER_TOP_LEVEL_SNAPSHOT_BYTES,
     USER_TOP_LEVEL_TILE_ORIGINS, USER_TOP_LEVEL_TILE, USER_TOP_LEVEL_BOUNDS, USER_TOP_LEVEL_BOUNDS_BYTES, USER_TOP_LEVEL_CUSTOM_TEXT, USER_TOP_LEVEL_TEXT, USER_TOP_LEVEL_TEXT_RECORD_BYTES,
 };
-pub(crate) use graphics::{USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV};
+pub(crate) const USER_EVENT_RDEV: u32 = 3;
+pub(crate) const USER_SEND_RDEV: u32 = 4;
+pub(crate) const USER_KEYBOARD_RDEV: u32 = 5;
+pub(crate) const USER_CAPTURE_RDEV: u32 = 7;
+pub(crate) const USER_CARET_BLINK_RDEV: u32 = 6;
+#[cfg(feature = "graphics")]
 pub use crate::session_timers::{USER_APPLICATION_TIMER_SLOTS, USER_TIMER_SLOTS};
+#[cfg(feature = "graphics")]
 pub use crate::session_windows::{USER_CLASS_RECORD_BYTES, USER_CLASS_SNAPSHOT_CLEAR, USER_CLASS_SNAPSHOT_LIMIT, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES};
+#[cfg(feature = "graphics")]
 pub use window_find::{
     USER_WINDOW_FIND_CANDIDATES, USER_WINDOW_FIND_LONG_CLASS, USER_WINDOW_FIND_OEM_CLASS, USER_WINDOW_FIND_POINT, USER_WINDOW_CANDIDATE_BYTES, USER_WINDOW_FIND_PATH,
     USER_WINDOW_FIND_REPLY_BYTES, USER_WINDOW_NAME_WILDCARD,
 };
+#[cfg(feature = "graphics")]
 pub use crate::session_input::{SessionInput, SessionKey, SessionPointer, SESSION_KEY_BYTES, USER_INPUT_PATH, USER_KEYBOARD_PATH, USER_KEYBOARD_STATE_PATH};
+#[cfg(feature = "graphics")]
 pub use crate::session_messages::{PostedSessionMessage, SessionControlSource, SessionMessage, SessionMessageStamp, POSTED_USER_MESSAGE_BYTES, USER_CONTROL_COMMAND, USER_POST_CONTROL_SOURCE_BYTES, USER_MESSAGE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE};
+#[cfg(feature = "graphics")]
 pub use crate::session_calls::{
     USER_SEND_PATH, USER_CALL_BYTES, USER_CLIPBOARD_NAME_MAX, USER_CLIPBOARD_PAINT_MAX,
     USER_CLIPBOARD_PAINT_RESULT_BYTES, USER_CLIPBOARD_RECT_BYTES, USER_CLIPBOARD_SCROLL_BYTES,
@@ -92,8 +120,11 @@ pub use crate::session_calls::{
     USER_SCREEN_TO_CLIENT, USER_ADD_LISTBOX_STRING, USER_INSERT_LISTBOX_STRING, USER_SELECT_LISTBOX_STRING, USER_CHILD_SLOTS, USER_WINDOW_RECT_BYTES, USER_WINDOW_TEXT_BYTES,
     USER_WINDOW_RELEASE, USER_WINDOW_RELEASE_BYTES, USER_MODAL_WINDOW_RELEASE_BYTES,
 };
+#[cfg(feature = "graphics")]
 pub use crate::session_windows::USER_SESSION_WINDOW_LIMIT;
+#[cfg(feature = "graphics")]
 pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH, PROPERTY_ATOM_LOOKUP_PREFIX};
+#[cfg(feature = "graphics")]
 pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;
 pub use network_mount::NetworkMount;
@@ -153,4 +184,5 @@ mod tests {
     }
 }
 
+#[cfg(feature = "graphics")]
 pub use crate::session_windows::{USER_PROPERTY_ATOM_PROCESS_LIMIT, USER_PROPERTY_ATOM_UPDATE};

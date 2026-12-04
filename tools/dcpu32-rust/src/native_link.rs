@@ -14,7 +14,7 @@
 //! | 5 | LO10 | `(S + A) & 0x3ff`, low 10 bits |
 //!
 //! The finished image is serialized and validated through
-//! `dcpu32::elf::{Segment, executable, Image, LoadOptions}`.
+//! `dcpu32_elf::{Segment, executable, Image, LoadOptions}`.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -22,13 +22,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dcpu32::elf::{self, Image, LoadOptions, Segment};
+use dcpu32_elf::{self as elf, Image, LoadOptions, Segment};
 mod dynamic;
 mod program_exports;
 
-use dcpu32::user::PROGRAM_BASE as BASE;
+use dcpu32_elf::PROGRAM_BASE as BASE;
 const PAGE: u32 = 4096;
-use dcpu32::elf::PROFILE_FLAGS;
+use dcpu32_elf::PROFILE_FLAGS;
 const SHT_NULL: u32 = 0;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;

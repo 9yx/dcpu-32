@@ -8,4 +8,4 @@ rust-version = "1.89"
 description = "Ahead-of-time Rust application builder for DCPU32-ELF1"
 
 [dependencies]
-dcpu32 = { path = "../.." }
+dcpu32-elf = { path = "../../crates/elf" }

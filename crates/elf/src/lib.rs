@@ -2,7 +2,7 @@
 //! Validation borrows file data and does not mutate guest memory.
 //!
 //! ```
-//! use dcpu32_adapters::elf::{Image, LoadOptions, LoadError};
+//! use dcpu32_elf::{Image, LoadOptions, LoadError};
 //! # fn inspect(file: &[u8]) -> Result<(), LoadError> {
 //! let layout = Image::parse(file)?.validate(&LoadOptions::new(0x8000_0000))?;
 //! let start = layout.start_block(&["app"], &[])?;
@@ -11,7 +11,12 @@
 //! # }
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::{fmt, ops::Range};
+
+/// Base virtual address for a statically linked user program.
+pub const PROGRAM_BASE: u32 = 0x0040_0000;
 
 pub const PROFILE_FLAGS: u32 = 0x4443_0101;
 pub const SHARED_PROFILE_FLAGS: u32 = 0x4443_0102;
