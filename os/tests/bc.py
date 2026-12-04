@@ -13,10 +13,13 @@ script = br"""set -e
 bc /setup /second </input
 bc /stop /missing </dev/null
 bc </loops
+bc </functions
 bc /quit-block </dev/null
 if bc /missing </dev/null; then exit 31; fi
 if printf '1/0\n' | bc; then exit 32; fi
 if printf '1.2.3\n' | bc; then exit 33; fi
+if printf 'a[2048]\n' | bc; then exit 34; fi
+if printf 'f()\n' | bc; then exit 35; fi
 printf 'bc passed\n'
 """
 
@@ -29,9 +32,12 @@ expected = (
     + power[:69] + b"\\\n" + power[69:] + b"\n"
     b"quit worked\n"
     b"6\n4\n3\n3.00\n5.00\n6\n"
+    b"19\n12\n0\n21\n7\n0\n7\n1\n8\n3628800\n7\n9\n10\n16\nfunction\n0\n"
     b"bc: /missing: cannot open input\n"
     b"bc: division by zero\n"
     b"bc: invalid digit for input base\n"
+    b"bc: number out of range\n"
+    b"bc: invalid function call\n"
     b"bc passed\n$ exit $?\nconsole: stopped\n"
 )
 with TemporaryDirectory() as temporary:
@@ -78,6 +84,41 @@ for(i=0;i<2;++i) {
 }
 n
 """, 0o644),
+            ("functions", br"""a[0]=7; a[2047]=19; a[1.9]=12; a[2047]; a[1]; a[2]
+define f(a[],x) {
+    auto y[],z
+    a[0]+=x
+    y[3]=11
+    z+=1
+    return(a[0]+y[3]+z-1)
+}
+f(a[],3); a[0]; y[3]
+i=0; a[i++]++; i; a[0]
+define p(n) {
+    if(n<=1) return(1)
+    return(n*p(n-1))
+}p(10)
+define q() {
+    return(x)
+}
+define h(x) {
+    return(q())
+}
+x=9; h(7); x
+define g() {
+    ibase=16
+    return(10)
+}
+g(); ibase; ibase=A
+define r() {
+    while(1) {
+        "function
+"
+        return()
+    }
+}
+r()
+""", 0o644),
             ("quit-block", b"if(0) { quit; 98\n99\n", 0o644),
             ("stop", b'"quit worked\n"\nquit\n99\n', 0o644),
         ])
@@ -91,4 +132,4 @@ n
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
-print("Guest bc arithmetic, control flow and input passed in both filesystem profiles")
+print("Guest bc arithmetic, control flow, functions and input passed in both filesystem profiles")

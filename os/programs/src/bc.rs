@@ -1,12 +1,14 @@
 //! Numeric expressions and registers of the guest bc language.
 extern crate alloc;
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::cmp::Ordering;
 
+mod function;
 mod number;
 mod statement;
-use statement::statement_list;
+use function::{Argument, Function};
+use statement::{Context, statement_list};
 use number::{Number, MAX_SCALE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +19,7 @@ pub enum Error {
     DivideByZero,
     Limit,
     Output,
+    Function,
 }
 
 impl Error {
@@ -28,6 +31,7 @@ impl Error {
             Self::DivideByZero => b"division by zero",
             Self::Limit => b"calculation exceeds resource limit",
             Self::Output => b"cannot write result",
+            Self::Function => b"invalid function call",
         }
     }
 }
@@ -40,6 +44,7 @@ pub enum Output<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variable {
     Scalar(usize),
+    Element(usize, u32),
     Scale,
     InputBase,
     OutputBase,
@@ -59,6 +64,10 @@ impl Variable {
 
 pub struct Calculator {
     scalars: [Number; 26],
+    arrays: [BTreeMap<u32, Number>; 26],
+    functions: [Option<Rc<Function>>; 26],
+    call_depth: u8,
+    literal_base: Option<u32>,
     scale: u32,
     ibase: u32,
     obase: u32,
@@ -66,13 +75,22 @@ pub struct Calculator {
 
 impl Default for Calculator {
     fn default() -> Self {
-        Self { scalars: core::array::from_fn(|_| Number::integer(0)), scale: 0, ibase: 10, obase: 10 }
+        Self {
+            scalars: core::array::from_fn(|_| Number::integer(0)),
+            arrays: core::array::from_fn(|_| BTreeMap::new()),
+            functions: core::array::from_fn(|_| None),
+            call_depth: 0,
+            literal_base: None,
+            scale: 0,
+            ibase: 10,
+            obase: 10,
+        }
     }
 }
 
 impl Calculator {
-    pub fn execute<'a>(
-        &mut self, source: &'a [u8], mut emit: impl FnMut(Output<'a>) -> Result<(), Error>,
+    pub fn execute(
+        &mut self, source: &[u8], mut emit: impl FnMut(Output<'_>) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let mut tokens = Lexer(source, 0);
         // quit is recognized even in a branch that would not execute.
@@ -84,7 +102,16 @@ impl Calculator {
                 _ => (),
             }
         }
-        let statements = statement_list(&mut tokens, Token::End, 0, false)?;
+        if tokens.peek() == Token::Name(b"define") {
+            tokens.next();
+            let (index, function) = Function::parse(&mut tokens)?;
+            if tokens.next() != Token::End {
+                return Err(Error::Syntax);
+            }
+            self.functions[index] = Some(Rc::new(function));
+            return Ok(false);
+        }
+        let statements = statement_list(&mut tokens, Token::End, 0, Context::default())?;
         self.run_list(&statements, &mut emit)?;
         Ok(false)
     }
@@ -92,6 +119,8 @@ impl Calculator {
     fn value(&self, variable: Variable) -> Number {
         match variable {
             Variable::Scalar(index) => self.scalars[index].clone(),
+            Variable::Element(array, index) => self.arrays[array].get(&index)
+                .cloned().unwrap_or_else(|| Number::integer(0)),
             Variable::Scale => Number::integer(self.scale),
             Variable::InputBase => Number::integer(self.ibase),
             Variable::OutputBase => Number::integer(self.obase),
@@ -99,9 +128,16 @@ impl Calculator {
     }
 
     fn assign(&mut self, variable: Variable, value: Number) -> Result<Number, Error> {
-        if let Variable::Scalar(index) = variable {
-            self.scalars[index] = value.clone();
-            return Ok(value);
+        match variable {
+            Variable::Scalar(index) => {
+                self.scalars[index] = value.clone();
+                return Ok(value);
+            }
+            Variable::Element(array, index) => {
+                self.arrays[array].insert(index, value.clone());
+                return Ok(value);
+            }
+            _ => (),
         }
         let value = value.unsigned_integer()?;
         match variable {
@@ -113,15 +149,31 @@ impl Calculator {
         Ok(Number::integer(value))
     }
 
-    fn evaluate(&mut self, expression: &Expression<'_>) -> Result<Number, Error> {
+    fn resolve(&mut self, place: &Place, emit: &mut Emit<'_>) -> Result<Variable, Error> {
+        match place {
+            Place::Variable(variable) => Ok(*variable),
+            Place::Indexed(array, index) => {
+                let index = self.evaluate(index, emit)?.unsigned_integer()?;
+                if index >= 2048 {
+                    return Err(Error::Range);
+                }
+                Ok(Variable::Element(*array, index))
+            }
+        }
+    }
+
+    fn evaluate(&mut self, expression: &Expression, emit: &mut Emit<'_>) -> Result<Number, Error> {
         use Expression::*;
         match expression {
-            Literal(digits) => Number::parse(digits, self.ibase),
-            Read(variable) => Ok(self.value(*variable)),
-            Group(value) => self.evaluate(value),
-            Negate(value) => Ok(self.evaluate(value)?.negate()),
+            Literal(digits) => Number::parse(digits, self.literal_base.unwrap_or(self.ibase)),
+            Read(place) => {
+                let variable = self.resolve(place, emit)?;
+                Ok(self.value(variable))
+            }
+            Group(value) => self.evaluate(value, emit),
+            Negate(value) => Ok(self.evaluate(value, emit)?.negate()),
             Call(name, argument) => {
-                let value = self.evaluate(argument)?;
+                let value = self.evaluate(argument, emit)?;
                 match *name {
                     b"sqrt" => value.sqrt(self.scale),
                     b"scale" => Ok(Number::integer(value.scale)),
@@ -129,14 +181,15 @@ impl Calculator {
                     _ => Err(Error::Syntax),
                 }
             }
+            UserCall(index, arguments) => self.call_function(*index, arguments, emit),
             Binary(operator, lhs, rhs) => {
-                let lhs = self.evaluate(lhs)?;
-                let rhs = self.evaluate(rhs)?;
-                let relation = match *operator {
+                let lhs = self.evaluate(lhs, emit)?;
+                let rhs = self.evaluate(rhs, emit)?;
+                let relation = match operator {
                     b"==" => Some(lhs.compare(&rhs) == Ordering::Equal),
                     b"!=" => Some(lhs.compare(&rhs) != Ordering::Equal),
-                    b"<" => Some(lhs.compare(&rhs) == Ordering::Less),
-                    b">" => Some(lhs.compare(&rhs) == Ordering::Greater),
+                    [b'<', 0] => Some(lhs.compare(&rhs) == Ordering::Less),
+                    [b'>', 0] => Some(lhs.compare(&rhs) == Ordering::Greater),
                     b"<=" => Some(lhs.compare(&rhs) != Ordering::Greater),
                     b">=" => Some(lhs.compare(&rhs) != Ordering::Less),
                     _ => None,
@@ -146,59 +199,84 @@ impl Calculator {
                     None => lhs.calculate(operator[0], rhs, self.scale),
                 }
             }
-            Increment(variable, operator, prefix) => {
-                let previous = self.value(*variable);
+            Increment(place, operator, prefix) => {
+                let variable = self.resolve(place, emit)?;
+                let previous = self.value(variable);
                 let changed = previous.clone().calculate(*operator, Number::integer(1), self.scale)?;
-                let assigned = self.assign(*variable, changed)?;
+                let assigned = self.assign(variable, changed)?;
                 Ok(if *prefix { assigned } else { previous })
             }
-            Assign(variable, operator, rhs) => {
+            Assign(place, operator, rhs) => {
+                let variable = self.resolve(place, emit)?;
                 let rhs = match (variable, *operator, rhs.as_ref()) {
-                    (Variable::InputBase | Variable::OutputBase, b"=", Literal(digits)) if digits.len() == 1 => {
+                    (Variable::InputBase | Variable::OutputBase, b'=', Literal(digits)) if digits.len() == 1 => {
                         Number::parse(digits, 16)?
                     }
-                    _ => self.evaluate(rhs)?,
+                    _ => self.evaluate(rhs, emit)?,
                 };
-                let value = if *operator == b"=" {
+                let value = if *operator == b'=' {
                     rhs
                 } else {
-                    self.value(*variable).calculate(operator[0], rhs, self.scale)?
+                    self.value(variable).calculate(*operator, rhs, self.scale)?
                 };
-                self.assign(*variable, value)
+                self.assign(variable, value)
             }
         }
     }
 }
 
-enum Expression<'a> {
-    Literal(&'a [u8]),
-    Read(Variable),
-    Group(Box<Self>),
-    Negate(Box<Self>),
-    Call(&'a [u8], Box<Self>),
-    Binary(&'a [u8], Box<Self>, Box<Self>),
-    Increment(Variable, u8, bool),
-    Assign(Variable, &'a [u8], Box<Self>),
+type Emit<'a> = dyn FnMut(Output<'_>) -> Result<(), Error> + 'a;
+
+enum Place {
+    Variable(Variable),
+    Indexed(usize, Box<Expression>),
 }
 
-fn expression<'a>(tokens: &mut Lexer<'a>, minimum: u8, depth: u8) -> Result<Expression<'a>, Error> {
+enum Expression {
+    Literal(Box<[u8]>),
+    Read(Place),
+    Group(Box<Self>),
+    Negate(Box<Self>),
+    Call(&'static [u8], Box<Self>),
+    UserCall(usize, Vec<Argument>),
+    Binary([u8; 2], Box<Self>, Box<Self>),
+    Increment(Place, u8, bool),
+    Assign(Place, u8, Box<Self>),
+}
+
+fn place(tokens: &mut Lexer<'_>, name: &[u8], depth: u8) -> Result<Place, Error> {
+    let variable = Variable::parse(name).ok_or(Error::Syntax)?;
+    if tokens.peek() != Token::Symbol(b"[") {
+        return Ok(Place::Variable(variable));
+    }
+    let Variable::Scalar(array) = variable else { return Err(Error::Syntax) };
+    tokens.next();
+    let index = expression(tokens, 0, depth + 1)?;
+    tokens.expect(b"]")?;
+    Ok(Place::Indexed(array, Box::new(index)))
+}
+
+fn expression(tokens: &mut Lexer<'_>, minimum: u8, depth: u8) -> Result<Expression, Error> {
     if depth == 64 {
         return Err(Error::Limit);
     }
     use Expression::*;
     let mut left = match tokens.next() {
-        Token::Digits(digits) => Literal(digits),
-        Token::Name(name) if tokens.peek() == Token::Symbol(b"(")
-            && matches!(name, b"sqrt" | b"scale" | b"length") =>
-        {
+        Token::Digits(digits) => Literal(digits.into()),
+        Token::Name(name) if tokens.peek() == Token::Symbol(b"(") => {
             tokens.next();
-            Call(name, parenthesized(tokens, depth)?)
+            match name {
+                b"length" => Call(b"length", parenthesized(tokens, depth)?),
+                b"sqrt" => Call(b"sqrt", parenthesized(tokens, depth)?),
+                b"scale" => Call(b"scale", parenthesized(tokens, depth)?),
+                [letter] => UserCall(usize::from(letter - b'a'), function::arguments(tokens, depth + 1)?),
+                _ => return Err(Error::Syntax),
+            }
         }
-        Token::Name(name) => Read(Variable::parse(name).ok_or(Error::Syntax)?),
+        Token::Name(name) => Read(place(tokens, name, depth)?),
         Token::Symbol(operator @ (b"++" | b"--")) => {
             let Token::Name(name) = tokens.next() else { return Err(Error::Syntax) };
-            let variable = Variable::parse(name).ok_or(Error::Syntax)?;
-            Increment(variable, operator[0], true)
+            Increment(place(tokens, name, depth)?, operator[0], true)
         }
         Token::Symbol(b"-") => Negate(Box::new(expression(tokens, 6, depth + 1)?)),
         Token::Symbol(b"(") => Group(parenthesized(tokens, depth)?),
@@ -230,15 +308,15 @@ fn expression<'a>(tokens: &mut Lexer<'a>, minimum: u8, depth: u8) -> Result<Expr
         let right = Box::new(expression(tokens, precedence + u8::from(!associative), depth + 1)?);
         left = if precedence == 2 {
             let Read(variable) = left else { return Err(Error::Syntax) };
-            Assign(variable, operator, right)
+            Assign(variable, operator[0], right)
         } else {
-            Binary(operator, Box::new(left), right)
+            Binary([operator[0], operator.get(1).copied().unwrap_or(0)], Box::new(left), right)
         };
     }
     Ok(left)
 }
 
-fn parenthesized<'a>(tokens: &mut Lexer<'a>, depth: u8) -> Result<Box<Expression<'a>>, Error> {
+fn parenthesized(tokens: &mut Lexer<'_>, depth: u8) -> Result<Box<Expression>, Error> {
     let value = expression(tokens, 0, depth + 1)?;
     if tokens.next() != Token::Symbol(b")") {
         return Err(Error::Syntax);
@@ -366,7 +444,11 @@ impl Input {
             self.quoted = !self.quoted;
         }
         self.statement.push(byte);
-        Ok(false)
+        Ok(byte == b'}'
+            && !self.quoted
+            && self.parentheses == 0
+            && self.braces == 0
+            && Lexer(&self.statement, 0).next() == Token::Name(b"define"))
     }
 
     pub fn take(&mut self) -> &[u8] {
