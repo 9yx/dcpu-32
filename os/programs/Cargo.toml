@@ -23,6 +23,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "more"
+test = false
+bench = false
+
+[[bin]]
 name = "true"
 test = false
 bench = false
