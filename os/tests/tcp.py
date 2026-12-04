@@ -26,15 +26,16 @@ def checksum(data):
     return (~total) & 0xFFFF
 
 
-def tcp_frame(port, sequence, acknowledged, flags, payload=b"", *, destination_port=DESTINATION_PORT):
+def tcp_frame(port, sequence, acknowledged, flags, payload=b"", *, destination_port=DESTINATION_PORT,
+              destination_ip=GUEST_IP, destination_mac=GUEST_MAC):
     tcp = struct.pack("!HHIIBBHHH", port, destination_port, sequence,
                       acknowledged, 0x50, flags, 8192, 0, 0) + payload
-    pseudo = HOST_IP + GUEST_IP + struct.pack("!BBH", 0, 6, len(tcp))
+    pseudo = HOST_IP + destination_ip + struct.pack("!BBH", 0, 6, len(tcp))
     tcp = tcp[:16] + struct.pack("!H", checksum(pseudo + tcp)) + tcp[18:]
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0x4000,
-                     64, 6, 0, HOST_IP, GUEST_IP)
+                     64, 6, 0, HOST_IP, destination_ip)
     ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
-    return GUEST_MAC + HOST_MAC + b"\x08\x00" + ip + tcp
+    return destination_mac + HOST_MAC + b"\x08\x00" + ip + tcp
 
 
 def receive_tcp(frame, port, *, source_port=DESTINATION_PORT):
@@ -80,7 +81,7 @@ def wait_for(peer, guest, packet, decode):
     raise AssertionError("timed out waiting for guest Ethernet response")
 
 
-def handshake(peer, guest, port):
+def handshake(peer, guest, port, *, destination_port=DESTINATION_PORT):
     arp = (
         b"\xff" * 6 + HOST_MAC + b"\x08\x06"
         + struct.pack("!HHBBH", 1, 0x800, 6, 4, 1)
@@ -95,21 +96,21 @@ def handshake(peer, guest, port):
     sequence = 1000
 
     def read_syn(frame):
-        packet = receive_tcp(frame, port)
+        packet = receive_tcp(frame, port, source_port=destination_port)
         # ARP may respond while the guest is still opening its 9P listener.
         if packet is not None and (packet[1], packet[2] & (SYN | ACK)) == (sequence + 1, SYN | ACK):
             return packet
         return None
 
-    remote, _, _, _ = wait_for(peer, guest, tcp_frame(port, sequence, 0, SYN), read_syn)
+    remote, _, _, _ = wait_for(peer, guest, tcp_frame(port, sequence, 0, SYN, destination_port=destination_port), read_syn)
     local, remote = sequence + 1, (remote + 1) & 0xFFFFFFFF
     # Confirm that the guest consumed the final ACK before trying the next connection.
     # An ACK-only segment has no reply, so piggyback one byte and require its ACK.
     def read_complete_ack(frame):
-        packet = receive_tcp(frame, port)
+        packet = receive_tcp(frame, port, source_port=destination_port)
         return packet if packet is not None and packet[1] == local + 1 and packet[2] & ACK else None
 
-    wait_for(peer, guest, tcp_frame(port, local, remote, ACK | PSH, b"\0"), read_complete_ack)
+    wait_for(peer, guest, tcp_frame(port, local, remote, ACK | PSH, b"\0", destination_port=destination_port), read_complete_ack)
     return local + 1, remote
 
 

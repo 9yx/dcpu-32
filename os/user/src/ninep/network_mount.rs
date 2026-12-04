@@ -49,18 +49,6 @@ impl Connection {
     fn header(&self) -> usize {
         if self.ipv6() { IPV6_HEADER } else { IPV4_HEADER }
     }
-
-    fn validate_address(&self, address: SocketAddr) -> Result<(), u32> {
-        if address.is_ipv6() != self.ipv6() {
-            return Err(EAFNOSUPPORT);
-        }
-        if let SocketAddr::V6(address) = address {
-            if !self.datagram() && address.ip().to_ipv4_mapped().is_some() {
-                return Err(EAFNOSUPPORT);
-            }
-        }
-        Ok(())
-    }
 }
 
 fn transport(socket: InternetSocket) -> &'static [u8] {
@@ -87,7 +75,9 @@ impl<'a> NetworkMount<'a> {
     }
 
     fn scoped_address(&self, handle: u8, address: SocketAddr) -> Result<SocketAddr, u32> {
-        self.connection(handle)?.validate_address(address)?;
+        if address.is_ipv6() != self.connection(handle)?.ipv6() {
+            return Err(EAFNOSUPPORT);
+        }
         let SocketAddr::V6(address) = address else { return Ok(address); };
         let index = self.interface_index();
         if address.scope_id() != 0 && address.scope_id() != index {
@@ -367,7 +357,7 @@ impl NetworkPort for NetworkMount<'_> {
         self.boolean_option(handle, b"nodelay", value)
     }
 
-    fn udp_v6only(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
+    fn v6only(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
         self.boolean_option(handle, b"v6only", value)
     }
 

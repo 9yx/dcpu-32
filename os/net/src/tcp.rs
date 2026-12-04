@@ -8,7 +8,7 @@ use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
-use crate::wildcard;
+use crate::address_family::{Family, wildcard};
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
@@ -28,12 +28,12 @@ struct Entry {
     id: u32,
     owner: u32,
     opens: u16,
-    version: IpVersion,
+    family: Family,
     local: Option<IpListenEndpoint>,
     started: bool,
     receive_closed: bool,
     nodelay: bool,
-    dual_listener: bool,
+    extra_listener: bool,
     backlog: usize,
     queued_for: u32,
     outbound: Outbound,
@@ -53,7 +53,7 @@ pub(crate) struct Sessions<'a> {
     next: u32,
     listen_ipv4: Ipv4Addr,
     listen_ipv6: Ipv6Addr,
-    additional_ipv6: Option<(Ipv6Addr, [SocketHandle; SESSIONS])>,
+    additional_bindings: [Option<(IpAddress, [SocketHandle; SESSIONS])>; 2],
 }
 
 impl<'a> Sessions<'a> {
@@ -69,49 +69,58 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, nodelay: false, dual_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4), local: None, started: false, receive_closed: false, nodelay: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
-        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6, additional_ipv6: None }
+        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6, additional_bindings: [None; 2] }
     }
 
-    pub fn add_ipv6_binding(
+    pub fn add_listen_binding(
         &mut self,
-        address: Ipv6Addr,
+        address: IpAddress,
         rx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         tx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
     ) {
-        assert!(self.additional_ipv6.is_none() && address != self.listen_ipv6);
+        assert!(address != IpAddress::Ipv6(self.listen_ipv6) && !address.is_unspecified());
+        assert!(self.additional_bindings.iter().flatten().all(|(ip, _)| *ip != address));
+        let binding = self.additional_bindings.iter_mut().find(|binding| binding.is_none())
+            .expect("additional TCP binding capacity");
         let mut buffers = rx.iter_mut().zip(tx.iter_mut());
         let handles = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             self.sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])))
         });
-        self.additional_ipv6 = Some((address, handles));
+        *binding = Some((address, handles));
     }
 
-    fn additional_listener(&self, index: usize) -> Option<(SocketHandle, IpListenEndpoint)> {
-        if !self.entries[index].dual_listener {
-            return None;
+    fn additional_listeners(&self, index: usize) -> [Option<(SocketHandle, IpListenEndpoint)>; 2] {
+        let entry = self.entries[index];
+        if !entry.extra_listener {
+            return [None; 2];
         }
-        self.additional_ipv6.as_ref().map(|(address, handles)| {
-            let port = self.entries[index].local.expect("listener binding").port;
-            (handles[index], IpListenEndpoint { addr: Some((*address).into()), port })
+        let port = entry.local.expect("listener binding").port;
+        core::array::from_fn(|slot| {
+            let (address, handles) = self.additional_bindings[slot].as_ref()?;
+            entry.family.binds(None, address.version())
+                .then_some((handles[index], IpListenEndpoint { addr: Some(*address), port }))
         })
     }
 
     fn stop_additional_listener(&mut self, index: usize) {
-        if let Some((handle, _)) = self.additional_listener(index) {
+        for (handle, _) in self.additional_listeners(index).into_iter().flatten() {
             self.sockets.get_mut::<Socket>(handle).abort();
-            self.entries[index].dual_listener = false;
         }
+        self.entries[index].extra_listener = false;
     }
 
-    fn listen_binding(&self, version: IpVersion, mut local: IpListenEndpoint) -> IpListenEndpoint {
-        // The stack's wildcard matches both families. Bind each socket to a concrete address.
-        local.addr.get_or_insert(match version {
-            IpVersion::Ipv4 => self.listen_ipv4.into(),
-            IpVersion::Ipv6 => self.listen_ipv6.into(),
-        });
+    fn listen_binding(&self, family: Family, mut local: IpListenEndpoint) -> IpListenEndpoint {
+        // Match only configured unicast addresses, even on a dual-stack port.
+        let version = local.addr.map_or(family.version, |address| address.version());
+        local.addr = Some(local.addr.filter(|address| !address.is_unspecified()).unwrap_or_else(|| {
+            match version {
+                IpVersion::Ipv4 => self.listen_ipv4.into(),
+                IpVersion::Ipv6 => self.listen_ipv6.into(),
+            }
+        }));
         local
     }
 
@@ -124,12 +133,22 @@ impl<'a> Sessions<'a> {
     }
 
     pub fn version(&self, id: u32) -> Result<IpVersion, u32> {
-        Ok(self.entries[self.entry(id)?].version)
+        Ok(self.entries[self.entry(id)?].family.version)
+    }
+
+    pub fn native_address(&self, id: u32, address: IpAddress) -> Result<IpAddress, u32> {
+        self.entries[self.entry(id)?].family.native_address(address)
+    }
+
+    pub fn v6only(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
+        let index = self.entry(id)?;
+        let entry = &mut self.entries[index];
+        entry.family.v6only(value, entry.local.is_some() || entry.started)
     }
 
     pub fn ids(&self, version: IpVersion) -> impl Iterator<Item = u32> + '_ {
         self.entries.iter().filter(move |entry| entry.opens != 0 && entry.queued_for == 0
-            && entry.version == version).map(|entry| entry.id)
+            && entry.family.version == version).map(|entry| entry.id)
     }
 
     fn free_entry(&self) -> Option<usize> {
@@ -151,7 +170,7 @@ impl<'a> Sessions<'a> {
         let socket = self.sockets.get_mut::<Socket>(entry.handle);
         socket.set_timeout(None);
         socket.set_nagle_enabled(true);
-        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, nodelay: false, dual_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        *entry = Entry { id, owner, opens: 1, family: Family::new(version), local: None, started: false, receive_closed: false, nodelay: false, extra_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -181,10 +200,9 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn binding_busy(&self, version: IpVersion, address: Option<IpAddress>, port: u16) -> bool {
+    fn binding_busy(&self, family: Family, address: Option<IpAddress>, port: u16) -> bool {
         self.entries.iter().any(|entry| {
-            entry.version == version && entry.local.is_some_and(|local| local.port == port
-                && (local.addr.is_none() || address.is_none() || local.addr == address))
+            entry.local.is_some_and(|local| local.port == port && family.overlaps(address, entry.family, local.addr))
                 && (entry.opens != 0 || self.sockets.get::<Socket>(entry.handle).state() != State::Closed)
         })
     }
@@ -197,23 +215,23 @@ impl<'a> Sessions<'a> {
         Ok(index)
     }
 
-    fn ephemeral_port(&self, version: IpVersion, address: Option<IpAddress>) -> Result<u16, u32> {
+    fn ephemeral_port(&self, family: Family, address: Option<IpAddress>) -> Result<u16, u32> {
         (EPHEMERAL..EPHEMERAL + SESSIONS as u16)
-            .find(|&port| !self.binding_busy(version, address, port)).ok_or(EADDRINUSE)
+            .find(|&port| !self.binding_busy(family, address, port)).ok_or(EADDRINUSE)
     }
 
     pub fn bind(&mut self, id: u32, address: Option<IpAddress>, port: u16) -> Result<(), u32> {
         let index = self.start(id)?;
-        let version = self.entries[index].version;
-        if address.is_some_and(|address| address.version() != version) {
+        let family = self.entries[index].family;
+        if address.is_some_and(|address| !family.binds(None, address.version())) {
             return Err(EAFNOSUPPORT);
         }
         if self.entries[index].local.is_some() {
             return Err(EINVAL);
         }
         let port = if port == 0 {
-            self.ephemeral_port(version, address)?
-        } else if self.binding_busy(version, address, port) {
+            self.ephemeral_port(family, address)?
+        } else if self.binding_busy(family, address, port) {
             return Err(EADDRINUSE);
         } else {
             port
@@ -224,24 +242,29 @@ impl<'a> Sessions<'a> {
 
     pub fn listen(&mut self, id: u32, port: u16) -> Result<(), u32> {
         let index = self.start(id)?;
-        let version = self.entries[index].version;
+        let family = self.entries[index].family;
         if port == 0 {
             return Err(EINVAL);
         }
         let local = match self.entries[index].local {
             Some(local) if local.port == port => local,
             Some(_) => return Err(EINVAL),
-            None if self.binding_busy(version, None, port) => return Err(EADDRINUSE),
+            None if self.binding_busy(family, None, port) => return Err(EADDRINUSE),
             None => IpListenEndpoint::from(port),
         };
-        let binding = self.listen_binding(version, local);
+        if family.dual_stack() && local.addr.is_none() && !self.listen_ipv4.is_unspecified()
+            && !self.additional_bindings.iter().flatten().any(|(address, _)| *address == self.listen_ipv4.into())
+        {
+            return Err(dcpu32_user::EOPNOTSUPP);
+        }
+        let binding = self.listen_binding(family, local);
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).listen(binding).map_err(|_| EINVAL)?;
         entry.local = Some(local);
         entry.started = true;
-        entry.dual_listener = version == IpVersion::Ipv6 && local.addr.is_none() && self.additional_ipv6.is_some();
+        entry.extra_listener = family.version == IpVersion::Ipv6 && local.addr.is_none();
         let nodelay = entry.nodelay;
-        if let Some((handle, binding)) = self.additional_listener(index) {
+        for (handle, binding) in self.additional_listeners(index).into_iter().flatten() {
             self.arm_listener(handle, binding, nodelay, None);
         }
         Ok(())
@@ -257,7 +280,7 @@ impl<'a> Sessions<'a> {
         let entry = &mut self.entries[index];
         entry.backlog = backlog.clamp(1, SESSIONS - 1);
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(Some(HANDSHAKE_TIMEOUT));
-        if let Some((handle, _)) = self.additional_listener(index) {
+        for (handle, _) in self.additional_listeners(index).into_iter().flatten() {
             self.sockets.get_mut::<Socket>(handle).set_timeout(Some(HANDSHAKE_TIMEOUT));
         }
         Ok(())
@@ -312,24 +335,29 @@ impl<'a> Sessions<'a> {
         }
         for index in 0..self.entries.len() {
             let listener = self.entries[index];
-            let additional = self.additional_listener(index);
+            let additional = self.additional_listeners(index);
             if listener.backlog == 0 {
-                if let Some((handle, _)) = additional {
-                    // Direct 9P announce uses the first connected socket as its data stream.
+                // Direct 9P announce uses the first connected socket as its data stream.
+                if listener.extra_listener {
                     if self.accepted(listener.handle) {
                         self.stop_additional_listener(index);
-                    } else if self.accepted(handle) {
-                        self.swap_listener_handle(index, true, listener.handle);
+                    } else if let Some((slot, handle)) = additional.into_iter().enumerate()
+                        .filter_map(|(slot, binding)| binding.map(|(handle, _)| (slot, handle)))
+                        .find(|&(_, handle)| self.accepted(handle))
+                    {
+                        self.swap_listener_handle(index, Some(slot), listener.handle);
                         self.entries[index].handle = handle;
                         self.stop_additional_listener(index);
                     }
                 }
                 continue;
             }
-            let binding = self.listen_binding(listener.version, listener.local.expect("listener binding"));
-            self.maintain_listener(index, listener.handle, binding, false);
-            if let Some((handle, binding)) = additional {
-                self.maintain_listener(index, handle, binding, true);
+            let binding = self.listen_binding(listener.family, listener.local.expect("listener binding"));
+            self.maintain_listener(index, listener.handle, binding, None);
+            for (slot, (handle, binding)) in additional.into_iter().enumerate()
+                .filter_map(|(slot, binding)| binding.map(|binding| (slot, binding)))
+            {
+                self.maintain_listener(index, handle, binding, Some(slot));
             }
         }
     }
@@ -338,9 +366,9 @@ impl<'a> Sessions<'a> {
         matches!(self.sockets.get::<Socket>(handle).state(), State::Established | State::CloseWait)
     }
 
-    fn swap_listener_handle(&mut self, index: usize, additional: bool, replacement: SocketHandle) {
-        if additional {
-            self.additional_ipv6.as_mut().expect("additional IPv6 sockets").1[index] = replacement;
+    fn swap_listener_handle(&mut self, index: usize, additional: Option<usize>, replacement: SocketHandle) {
+        if let Some(slot) = additional {
+            self.additional_bindings[slot].as_mut().expect("additional TCP sockets").1[index] = replacement;
         } else {
             self.entries[index].handle = replacement;
         }
@@ -353,7 +381,7 @@ impl<'a> Sessions<'a> {
         socket.listen(binding).expect("closed listener socket");
     }
 
-    fn maintain_listener(&mut self, index: usize, mut handle: SocketHandle, binding: IpListenEndpoint, additional: bool) {
+    fn maintain_listener(&mut self, index: usize, mut handle: SocketHandle, binding: IpListenEndpoint, additional: Option<usize>) {
         let listener = self.entries[index];
         if self.pending_count(listener.id) >= listener.backlog {
             return;
@@ -368,7 +396,7 @@ impl<'a> Sessions<'a> {
             let replacement = self.entries[free].handle;
             self.swap_listener_handle(index, additional, replacement);
             self.entries[free] = Entry {
-                handle, id, opens: 1, local, dual_listener: false, backlog: 0, queued_for: listener.id, ..listener
+                handle, id, opens: 1, local, extra_listener: false, backlog: 0, queued_for: listener.id, ..listener
             };
             handle = replacement;
             if self.pending_count(listener.id) >= listener.backlog || self.free_entry().is_none() {
@@ -396,8 +424,9 @@ impl<'a> Sessions<'a> {
 
     pub fn connect(&mut self, id: u32, remote: IpEndpoint, context: &mut Context, now: Instant) -> Result<(), u32> {
         let index = self.entry(id)?;
-        let version = self.entries[index].version;
-        if remote.addr.version() != version {
+        let entry = self.entries[index];
+        let remote = IpEndpoint { addr: entry.family.native_address(remote.addr)?, ..remote };
+        if !entry.family.binds(entry.local.and_then(|local| local.addr), remote.addr.version()) {
             return Err(EAFNOSUPPORT);
         }
         match self.entries[index].outbound {
@@ -411,10 +440,11 @@ impl<'a> Sessions<'a> {
             return Err(EISCONN);
         }
         self.start(id)?;
-        let local = match self.entries[index].local {
+        let mut local = match entry.local {
             Some(local) => local,
-            None => IpListenEndpoint::from(self.ephemeral_port(version, None)?),
+            None => IpListenEndpoint::from(self.ephemeral_port(Family::new(remote.addr.version()), None)?),
         };
+        local.addr = local.addr.filter(|address| !address.is_unspecified());
         let entry = &mut self.entries[index];
         let socket = self.sockets.get_mut::<Socket>(entry.handle);
         socket.connect(context, remote, local).map_err(|_| EINVAL)?;
@@ -464,16 +494,16 @@ impl<'a> Sessions<'a> {
             {
                 return Err(ENOTCONN);
             }
-            return socket.remote_endpoint().ok_or(ENOTCONN);
+            return socket.remote_endpoint().map(|endpoint| entry.family.wire_endpoint(endpoint)).ok_or(ENOTCONN);
         }
         if entry.started && entry.backlog == 0 {
             if let Some(local) = socket.local_endpoint() {
-                return Ok(local);
+                return Ok(entry.family.wire_endpoint(local));
             }
         }
         let local = entry.local.unwrap_or_default();
-        let address = local.addr.unwrap_or_else(|| wildcard(entry.version));
-        Ok(IpEndpoint::new(address, local.port))
+        let address = local.addr.unwrap_or_else(|| wildcard(entry.family.version));
+        Ok(entry.family.wire_endpoint(IpEndpoint::new(address, local.port)))
     }
 
     pub fn state(&self, id: u32) -> Result<State, u32> {
@@ -486,7 +516,7 @@ impl<'a> Sessions<'a> {
         if let Some(value) = value {
             self.entries[index].nodelay = value;
             self.sockets.get_mut::<Socket>(self.entries[index].handle).set_nagle_enabled(!value);
-            if let Some((handle, _)) = self.additional_listener(index) {
+            for (handle, _) in self.additional_listeners(index).into_iter().flatten() {
                 self.sockets.get_mut::<Socket>(handle).set_nagle_enabled(!value);
             }
         }

@@ -9,7 +9,7 @@ fn main() {}
 mod guest {
     use core::{net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, fcntl, read, write, EAGAIN, EINPROGRESS, ENOPROTOOPT, F_SETFL,
+        close, fcntl, read, write, EADDRINUSE, EAGAIN, EINPROGRESS, EINVAL, ENOPROTOOPT, F_SETFL,
         ffi::{accept4, setsockopt as c_setsockopt},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         socket::{accept4_ipv4, accept4_ipv6, bind_ipv4, bind_ipv6, connect_ipv6, getpeername_ipv6, getsockname_ipv6,
@@ -33,6 +33,73 @@ mod guest {
         assert_eq!(write(connection, b"echo"), Ok(4));
         shutdown(connection, SHUT_WR).unwrap();
         close(connection).unwrap();
+    }
+
+    fn echo_ipv4(connection: i32) {
+        let mut byte = [0xff];
+        assert_eq!(read(connection, &mut byte), Ok(1));
+        assert_eq!(byte, [0]);
+        assert_eq!(read(connection, &mut byte), Ok(1));
+        assert_eq!(byte, [b'!']);
+        assert_eq!(write(connection, b"v4"), Ok(2));
+        close(connection).unwrap();
+    }
+
+    fn dual_stack_tcp() {
+        let listener = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        assert_eq!(getsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY), Ok(1));
+        setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        assert_eq!(getsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY), Ok(0));
+        setsockopt(listener, IPPROTO_TCP, TCP_NODELAY, 1).unwrap();
+        let wildcard = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8082, 0, 0);
+        let ipv4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        let wildcard4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8082);
+        bind_ipv4(ipv4, wildcard4).unwrap();
+        assert_eq!(bind_ipv6(listener, wildcard), Err(EADDRINUSE));
+        close(ipv4).unwrap();
+        bind_ipv6(listener, wildcard).unwrap();
+        let ipv4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        assert_eq!(bind_ipv4(ipv4, wildcard4), Err(EADDRINUSE));
+        close(ipv4).unwrap();
+        assert_eq!(setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, 1), Err(EINVAL));
+        listen(listener, 2).unwrap();
+        assert_eq!(getsockname_ipv6(listener), Ok(wildcard));
+        write(1, b"POSIX dual TCP listen ready\n").unwrap();
+
+        let mapped_host = Ipv4Addr::new(10, 77, 0, 1).to_ipv6_mapped();
+        let mapped_guest = Ipv4Addr::new(10, 77, 0, 2).to_ipv6_mapped();
+        for (host, address, scope) in [
+            (mapped_host, mapped_guest, 0),
+            ("fd77::1".parse().unwrap(), "fd77::2".parse().unwrap(), 0),
+            ("fe80::1".parse().unwrap(), "fe80::2".parse().unwrap(), 1),
+        ] {
+            let (connection, peer) = accept4_ipv6(listener, 0).unwrap();
+            assert_eq!(peer, SocketAddrV6::new(host, 32000, 0, scope));
+            assert_eq!(getpeername_ipv6(connection), Ok(peer));
+            assert_eq!(getsockname_ipv6(connection), Ok(SocketAddrV6::new(address, 8082, 0, scope)));
+            assert_eq!(getsockopt(connection, IPPROTO_IPV6, IPV6_V6ONLY), Ok(0));
+            assert_eq!(getsockopt(connection, IPPROTO_TCP, TCP_NODELAY), Ok(1));
+            if host == mapped_host { echo_ipv4(connection); } else { echo(connection); }
+        }
+        close(listener).unwrap();
+
+        let outbound = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+        setsockopt(outbound, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        bind_ipv6(outbound, SocketAddrV6::new(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 49081, 0, 0)).unwrap();
+        let peer = SocketAddrV6::new(mapped_host, 8081, 0, 0);
+        assert_eq!(connect_ipv6(outbound, peer), Err(EINPROGRESS));
+        write(1, b"POSIX dual TCP connect pending\n").unwrap();
+        assert_eq!(poll(&mut [PollFd::new(outbound, POLLOUT)], -1), Ok(1));
+        assert_eq!(getsockopt(outbound, SOL_SOCKET, SO_ERROR), Ok(0));
+        assert_eq!(getpeername_ipv6(outbound), Ok(peer));
+        assert_eq!(getsockname_ipv6(outbound), Ok(SocketAddrV6::new(mapped_guest, 49081, 0, 0)));
+        fcntl(outbound, F_SETFL, 0).unwrap();
+        assert_eq!(write(outbound, b"out4"), Ok(4));
+        let mut data = [0; 8];
+        assert_eq!(read(outbound, &mut data), Ok(5));
+        assert_eq!(&data[..5], b"reply");
+        assert_eq!(read(outbound, &mut data), Ok(0));
+        close(outbound).unwrap();
     }
 
     fn run() -> i32 {
@@ -91,13 +158,7 @@ mod guest {
         assert_eq!(peer, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000));
         close(listener).unwrap();
         close(ipv4).unwrap();
-        let mut byte = [0xff];
-        assert_eq!(read(connection, &mut byte), Ok(1));
-        assert_eq!(byte, [0]);
-        assert_eq!(read(connection, &mut byte), Ok(1));
-        assert_eq!(byte, [b'!']);
-        assert_eq!(write(connection, b"v4"), Ok(2));
-        close(connection).unwrap();
+        echo_ipv4(connection);
 
         let outbound = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
         assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
@@ -123,6 +184,7 @@ mod guest {
         assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
         close(outbound).unwrap();
 
+        dual_stack_tcp();
         write(1, b"POSIX TCP6 over 9P complete\n").unwrap();
         0
     }
