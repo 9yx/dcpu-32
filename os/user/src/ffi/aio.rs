@@ -180,5 +180,8 @@ unsafe fn submit_list(
 pub unsafe extern "C" fn lio_listio(
     mode: c_int, list: *const *mut Aiocb, count: c_int, event: *mut SignalEvent,
 ) -> c_int {
+    if mode == LIO_WAIT {
+        crate::pthread::cancellation::pthread_testcancel();
+    }
     status_result(unsafe { submit_list(mode, list, count, event) })
 }

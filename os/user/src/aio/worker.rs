@@ -318,7 +318,7 @@ pub(crate) fn wait_keys(
         }
         None => (NO_DEADLINE, 0),
     };
-    let result = wait_until(clock | WAIT_WORD_CANCELABLE, deadline, |state| {
+    let result = wait_until(clock, deadline, |state| {
         let mut done = false;
         for key in keys.clone().filter(|&key| key != 0) {
             done |= state.queue.status(key)? != EINPROGRESS;
@@ -333,11 +333,12 @@ pub(crate) fn wait_batch(index: usize) -> Result<bool, u32> {
         let group = state.groups[index].as_ref().expect("registered AIO waiter");
         Ok((group.remaining == 0).then_some(group.failed))
     });
+    // Drop the batch's waiter before cancellation runs the thread's cleanup.
     with_state(|state| {
         state.groups[index].as_mut().expect("registered AIO waiter").wait = false;
         notify_group(&mut state.groups, Some(index));
     })?;
-    result
+    pthread::cancellation::checkpoint(result)
 }
 
 fn wait_until<T>(
@@ -349,7 +350,7 @@ fn wait_until<T>(
             return Ok(result);
         }
         match word_call(&RUNTIME.completion, WAIT_WORD, [
-            expected, clock, deadline as u32, (deadline >> 32) as u32,
+            expected, clock | WAIT_WORD_CANCELABLE, deadline as u32, (deadline >> 32) as u32,
         ]) {
             Ok(()) | Err(EAGAIN) => (),
             Err(ETIMEDOUT) => return Err(EAGAIN),
