@@ -260,7 +260,7 @@ mod tests {
         let (_, writer) = descriptors.pipe(0, &mut files).unwrap();
         let name = UnixAddress::new(b"/sender").unwrap();
         let sender_index = descriptors.socket_index(sender).unwrap();
-        files.socket(sender_index).binding = Some((1, name));
+        files.socket(sender_index).binding = Some(((4, 1), name));
         let mut state = PipeState::new();
         let mut fs = crate::filesystem::FileSystem::new(crate::archive::NoDisk);
         let mut scratch = [0; DATAGRAM_METADATA_MAX + DATAGRAM_MAX];

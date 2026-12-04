@@ -56,6 +56,7 @@ pub struct UnixMetadata {
     pub gid: u32,
     pub symlink: bool,
     pub fifo: bool,
+    pub socket: bool,
     pub links: Links,
     pub mode: Option<u16>,
 }
@@ -80,15 +81,19 @@ impl UnixMetadata {
         }
         // Odd byte 18 denotes the original encoding. Otherwise the spare
         // bits of bytes 18/19 encode a 12-bit mode, including mode zero.
+        let kind = record[19] & 7;
+        // A set mode marker for kinds 6/7 identifies sockets. Older
+        // readers reject this combination, which they reserved.
+        let socket = kind >= 6 && record[18] & 1 != 0;
         let mode = match record[18] {
             1 if record[19] < 6 => None,
-            byte if byte & 1 == 0 => Some(u16::from(byte >> 1) | (u16::from(record[19] >> 3) << 7)),
+            byte if byte & 1 == 0 || socket => Some(u16::from(byte >> 1) | (u16::from(record[19] >> 3) << 7)),
             _ => return Err(EIO),
         };
         let extra = le32(record, 28);
         let mut uid = le32(record, 20);
         let mut gid = le32(record, 24);
-        let (symlink, links) = match record[19] & 7 {
+        let (symlink, links) = match kind {
             kind @ 0..=1 if extra == 0 => (kind == 1, Links::None),
             2 if extra == 0 => {
                 let inode = le64(record, 20);
@@ -109,7 +114,8 @@ impl UnixMetadata {
             uid,
             gid,
             symlink,
-            fifo: record[19] & 7 >= 6,
+            fifo: kind >= 6 && !socket,
+            socket,
             links,
             mode,
         })
@@ -122,20 +128,21 @@ impl UnixMetadata {
         record[18] = 1;
         record[20..24].copy_from_slice(&self.uid.to_le_bytes());
         record[24..28].copy_from_slice(&self.gid.to_le_bytes());
+        let special = self.fifo || self.socket;
         record[19] = match self.links {
-            Links::None => if self.fifo { 6 } else { u8::from(self.symlink) },
+            Links::None => if special { 6 } else { u8::from(self.symlink) },
             Links::Alias(inode) => {
                 record[20..28].copy_from_slice(&inode.to_le_bytes());
                 2
             }
             Links::Backing(count) => {
                 record[28..32].copy_from_slice(&count.to_le_bytes());
-                if self.fifo { 7 } else { 3 + u8::from(self.symlink) }
+                if special { 7 } else { 3 + u8::from(self.symlink) }
             }
             Links::Store => 5,
         };
         if let Some(mode) = self.mode {
-            record[18] = ((mode & 0x7f) << 1) as u8;
+            record[18] = ((mode & 0x7f) << 1) as u8 | u8::from(self.socket);
             record[19] |= ((mode >> 7) << 3) as u8;
         }
         record
@@ -175,6 +182,14 @@ impl Entry {
 
     pub fn is_fifo(self) -> bool {
         self.unix.is_some_and(|unix| unix.fifo)
+    }
+
+    pub fn is_socket(self) -> bool {
+        self.unix.is_some_and(|unix| unix.socket)
+    }
+
+    pub fn is_fifo_or_socket(self) -> bool {
+        self.unix.is_some_and(|unix| unix.fifo || unix.socket)
     }
 
     pub fn links(self) -> Links {
@@ -691,7 +706,7 @@ pub(super) fn read_set<D: BlockDevice>(
     {
         return Err(EIO);
     }
-    if unix.is_some_and(|unix| unix.fifo)
+    if unix.is_some_and(|unix| unix.fifo || unix.socket)
         && (attributes & 0x10 != 0
             || stream.first_cluster != 0
             || stream.data_length != 0

@@ -3480,7 +3480,7 @@ fn open_terminal(
 
 fn socket_inode<D: BlockDevice>(
     fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, credentials: &Credentials, address: &UnixAddress,
-) -> Result<u64, u32> {
+) -> Result<(u32, u64), u32> {
     pathname::with_entry(
         fs, &cwd.relative(), credentials.effective(), address.path().ok_or(EINVAL)?, FinalLink::Follow,
         |fs, found| fs.connect_socket(found, credentials),

@@ -275,16 +275,17 @@ impl<'a> ArchiveMount<'a> {
         self.walk(&path[..parent])
     }
 
-    fn with_entry_parent(
-        &mut self, entry: RemoteEntry<'_>, use_parent: impl FnOnce(&mut Self, Fid, &[u8]) -> Result<(), u32>,
-    ) -> Result<(), u32> {
+    fn with_entry_parent<T>(
+        &mut self, entry: RemoteEntry<'_>, use_parent: impl FnOnce(&mut Self, Fid, &[u8]) -> Result<T, u32>,
+    ) -> Result<T, u32> {
         match entry {
             RemoteEntry::Anchored(parent, name) => use_parent(self, Fid(parent.0), name),
             RemoteEntry::Path(path) => {
                 let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
                 let parent = self.parent(path)?;
                 let result = use_parent(self, parent, name);
-                result.and(self.client.clunk(parent))
+                let closed = self.client.clunk(parent);
+                result.and_then(|value| closed.map(|()| value))
             }
         }
     }
@@ -391,17 +392,18 @@ impl<'a> ArchiveMount<'a> {
 
     fn create_special(
         &mut self, entry: RemoteEntry<'_>, access: FileAccess, kind: SpecialFile,
-    ) -> Result<(), u32> {
+    ) -> Result<Qid, u32> {
         self.root()?;
         if !self.mutable_root {
             return Err(EROFS);
         }
         self.with_entry_parent(entry, |mount, parent, name| {
-            match kind {
+            let qid = match kind {
                 SpecialFile::Fifo => mount.client.mknod_fifo(parent, name, access.mode, access.gid)?,
                 SpecialFile::Socket => mount.client.mknod_socket(parent, name, access.mode, access.gid)?,
             };
-            mount.own_new_entry(parent, name, access.uid, 0)
+            mount.own_new_entry(parent, name, access.uid, 0)?;
+            Ok(qid)
         })
     }
 }
@@ -620,11 +622,12 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn create_fifo(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
-        self.create_special(entry, access, SpecialFile::Fifo)
+        self.create_special(entry, access, SpecialFile::Fifo).map(|_| ())
     }
 
-    fn create_socket(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
-        self.create_special(entry, access, SpecialFile::Socket)
+    fn create_socket(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(u32, u64), u32> {
+        let qid = self.create_special(entry, access, SpecialFile::Socket)?;
+        Ok((super::placed::mounted_device(qid, self.device), qid.path))
     }
 
     fn symlink(&mut self, entry: RemoteEntry<'_>, target: &[u8], access: FileAccess) -> Result<(), u32> {

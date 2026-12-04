@@ -9,7 +9,7 @@ const TIMEOUT_MICROS: u64 = 5_000_000;
 #[derive(Clone, Copy)]
 struct Attempt {
     socket: usize,
-    inode: u64,
+    inode: (u32, u64),
     deadline: u64,
     timed: bool,
 }
@@ -23,7 +23,7 @@ pub(super) struct ConnectQueue {
 
 impl ConnectQueue {
     pub(super) const fn new() -> Self {
-        Self { attempts: [Attempt { socket: 0, inode: 0, deadline: 0, timed: false }; SOCKETS], len: 0 }
+        Self { attempts: [Attempt { socket: 0, inode: (0, 0), deadline: 0, timed: false }; SOCKETS], len: 0 }
     }
 
     fn position(&self, socket: usize) -> Option<usize> {
@@ -71,7 +71,7 @@ impl OpenFiles {
 
     /// Returns true when the caller must wait for a queued attempt.
     pub(crate) fn start_connect(
-        &mut self, index: usize, inode: u64, clock: fn() -> Result<u64, u32>,
+        &mut self, index: usize, inode: (u32, u64), clock: fn() -> Result<u64, u32>,
     ) -> Result<bool, u32> {
         self.socket(index).connect_error = None;
         match self.try_connect(index, inode) {
@@ -137,7 +137,7 @@ impl OpenFiles {
         })))
     }
 
-    fn try_connect(&mut self, index: usize, inode: u64) -> Result<(), u32> {
+    fn try_connect(&mut self, index: usize, inode: (u32, u64)) -> Result<(), u32> {
         let listener = self.bound_socket_index(inode).ok_or(ECONNREFUSED)?;
         let kind = self.socket(index).kind;
         let acceptor = self.socket(listener);

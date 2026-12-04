@@ -124,7 +124,7 @@ impl OpenFiles {
         self.sockets[id.slot].as_ref()?.packet.as_ref().filter(|endpoint| endpoint.id == id)
     }
 
-    pub(crate) fn datagram_target(&self, inode: u64) -> Result<PacketSocketId, u32> {
+    pub(crate) fn datagram_target(&self, inode: (u32, u64)) -> Result<PacketSocketId, u32> {
         let index = self.bound_socket_index(inode).ok_or(ECONNREFUSED)?;
         let socket = self.sockets[index].as_ref().unwrap();
         if socket.kind != SocketKind::Datagram {

@@ -39,7 +39,7 @@ pub(crate) struct LocalSocket {
     pub(crate) kind: SocketKind,
     pub(crate) queues: Option<(usize, usize)>,
     packet: Option<packet::PacketSocket>,
-    pub(crate) binding: Option<(u64, UnixAddress)>,
+    pub(crate) binding: Option<((u32, u64), UnixAddress)>,
     pub(crate) peer: UnixAddress,
     pub(crate) internet: Option<u8>,
     connect_error: Option<(u32, bool)>,
@@ -236,7 +236,7 @@ impl OpenFiles {
         self.sockets[index].as_mut().expect("open socket")
     }
 
-    fn bound_socket_index(&self, inode: u64) -> Option<usize> {
+    fn bound_socket_index(&self, inode: (u32, u64)) -> Option<usize> {
         self.sockets.iter().position(|entry| entry.is_some_and(|socket| {
             !socket.accepted && socket.binding.is_some_and(|(bound, _)| bound == inode)
         }))

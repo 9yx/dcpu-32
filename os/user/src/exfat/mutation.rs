@@ -157,7 +157,9 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         target: Option<&[u8]>,
     ) -> Result<Entry, u32> {
         unix.symlink = target.is_some();
-        if unix.fifo && (directory || unix.symlink) {
+        if ((unix.fifo || unix.socket) && (directory || unix.symlink))
+            || (unix.socket && (unix.fifo || unix.mode.is_none()))
+        {
             return Err(EINVAL);
         }
         if let Some(target) = target {

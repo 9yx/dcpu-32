@@ -19,9 +19,14 @@ use std::{env, fs, path::Path, process::ExitCode};
 const MIN_RAM: u32 = 16 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
+// TexFAT link transactions retain several directory and sector records on the stack.
+const ARCHIVE_STACK_BYTES: u32 = 128 * 1024;
 
-fn layout<'a>(file: &'a [u8]) -> Result<Layout<'a>, String> {
-    let mut options = LoadOptions::new(USER_STACK);
+fn layout(file: &[u8]) -> Result<Layout<'_>, String> {
+    layout_with_options(file, LoadOptions::new(USER_STACK))
+}
+
+fn layout_with_options(file: &[u8], mut options: LoadOptions) -> Result<Layout<'_>, String> {
     options.reserved = vec![
         0..u64::from(PAGE), u64::from(vm::START)..u64::from(vm::END), 0xffff_0000..1u64 << 32,
     ];
@@ -108,7 +113,11 @@ fn build_with_clients(
     let extra = extra_clients.iter().map(|file| layout(file));
     for (slot, process) in [Ok(client), Ok(server)]
         .into_iter()
-        .chain(archive.map(layout))
+        .chain(archive.map(|file| {
+            let mut options = LoadOptions::new(USER_STACK);
+            options.stack_size = ARCHIVE_STACK_BYTES;
+            layout_with_options(file, options)
+        }))
         .chain(graphics.map(layout))
         .chain(network.as_ref().map(|driver| layout(driver.image)))
         .chain(extra)
@@ -396,6 +405,9 @@ mod tests {
             let root = word(&image, BOOT_TASKS + 12 * slot);
             assert_eq!((pte(&image, root, UART), pte(&image, root, DISK)), devices);
             assert_eq!(pte(&image, root, ENTROPY), if slot as usize == SERVER_SLOT { ENTROPY | 0x13 } else { 0 });
+            let extended_stack = pte(&image, root, USER_STACK - ARCHIVE_STACK_BYTES);
+            assert_eq!(extended_stack != 0, slot as usize == ARCHIVE_SLOT);
+            assert_eq!(pte(&image, root, USER_STACK - ARCHIVE_STACK_BYTES - PAGE), 0);
         }
     }
 

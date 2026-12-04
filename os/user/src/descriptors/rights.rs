@@ -273,11 +273,12 @@ mod tests {
         let listener = descriptors.socket(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let address = UnixAddress::new(b"/listener").unwrap();
         let listener_index = descriptors.socket_index(listener).unwrap();
-        files.socket(listener_index).binding = Some((1, address));
+        files.socket(listener_index).binding = Some(((4, 1), address));
         descriptors.listen(listener, 1, &mut files).unwrap();
         let client = descriptors.socket(crate::socket::SocketKind::Stream, 0, &mut files).unwrap();
         let client_index = descriptors.socket_index(client).unwrap();
-        assert_eq!(files.start_connect(client_index, 1, || Ok(0)), Ok(false));
+        assert_eq!(files.start_connect(client_index, (1, 1), || Ok(0)), Err(crate::ECONNREFUSED));
+        assert_eq!(files.start_connect(client_index, (4, 1), || Ok(0)), Ok(false));
         send_reference(&descriptors, &mut files, client, listener);
 
         descriptors.close(listener, &mut files).unwrap();

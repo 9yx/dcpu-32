@@ -213,7 +213,7 @@ pub trait ArchivePort {
     fn create_fifo(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
-    fn create_socket(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
+    fn create_socket(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(u32, u64), u32> {
         Err(EROFS)
     }
     fn unlink(&mut self, _path: &[u8], _directory: bool) -> Result<(), u32> {
@@ -1020,7 +1020,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn bind_socket(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, live: impl Fn() -> u32,
-    ) -> Result<u64, u32> {
+    ) -> Result<(u32, u64), u32> {
         let (node, parent, directory, name) = found.parts();
         if node.is_some() {
             return Err(EADDRINUSE);
@@ -1028,27 +1028,37 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if directory {
             return Err(ENOENT);
         }
-        let Node::Tmp(directory) = parent else { return Err(EROFS) };
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(0o777, false, self.access(parent)?);
-        self.temp().create_socket_at(directory, name.basename()?, access, &live).map_err(|errno| {
+        self.create_socket(parent, name, access, &live).map_err(|errno| {
             if errno == EEXIST { EADDRINUSE } else { errno }
         })
     }
 
     pub(crate) fn connect_socket(
         &mut self, found: ResolvedEntry<'_>, credentials: &Credentials,
-    ) -> Result<u64, u32> {
-        let Node::Tmp(node) = found.existing()? else {
-            return Err(ECONNREFUSED);
-        };
-        let stat = self.temp().stat(node)?;
+    ) -> Result<(u32, u64), u32> {
+        let stat = self.stat(found.existing()?)?;
         if stat.st_mode & S_IFMT != S_IFSOCK {
             return Err(ECONNREFUSED);
         }
         let access = FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid };
         credentials.effective().permits(access, WRITE)?;
-        Ok(stat.st_ino)
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    fn create_socket(
+        &mut self, parent: Node, name: EntryName<'_>, access: FileAccess, live: &dyn Fn() -> u32,
+    ) -> Result<(u32, u64), u32> {
+        if let Node::Tmp(directory) = parent {
+            let device = self.temp().stat(directory)?.st_dev;
+            let inode = self.temp().create_socket_at(directory, name.basename()?, access, live)?;
+            Ok((device, inode))
+        } else if parent.is_device_mount() {
+            Err(EROFS)
+        } else {
+            self.mount(false)?.create_socket(name.remote_entry()?, access)
+        }
     }
 
     pub(crate) fn mkdir(
@@ -1082,21 +1092,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(mode, false, self.access(parent)?);
+        if matches!(kind, SpecialFile::Socket) {
+            return self.create_socket(parent, name, access, &live).map(|_| ());
+        }
         if let Node::Tmp(directory) = parent {
-            let name = name.basename()?;
-            match kind {
-                SpecialFile::Fifo => self.temp().create_fifo_at(directory, name, access, &live),
-                SpecialFile::Socket => self.temp().create_socket_at(directory, name, access, &live).map(|_| ()),
-            }
+            self.temp().create_fifo_at(directory, name.basename()?, access, &live)
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            let entry = name.remote_entry()?;
-            let mount = self.mount(false)?;
-            match kind {
-                SpecialFile::Fifo => mount.create_fifo(entry, access),
-                SpecialFile::Socket => mount.create_socket(entry, access),
-            }
+            self.mount(false)?.create_fifo(name.remote_entry()?, access)
         }
     }
 

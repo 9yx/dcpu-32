@@ -12,14 +12,20 @@ const ANCESTOR_QID: u64 = 1 << 60;
 pub(super) const DISK_DEVICE: u32 = 3;
 pub(super) const NAMESPACE_SUPER_MAGIC: u32 = u32::from_le_bytes(*b"NMSP");
 
-pub(super) fn mounted_stat(qid: Qid, mut stat: Stat) -> Stat {
-    if stat.st_dev == 1 {
+pub(super) fn mounted_device(qid: Qid, device: u32) -> u32 {
+    if device == 1 {
         if qid.path & super::boot::PROC_QID != 0 {
-            stat.st_dev = super::boot::PROC_DEVICE;
-        } else if qid.path & DISK_QID != 0 {
-            stat.st_dev = DISK_DEVICE;
+            return super::boot::PROC_DEVICE;
+        }
+        if qid.path & DISK_QID != 0 {
+            return DISK_DEVICE;
         }
     }
+    device
+}
+
+pub(super) fn mounted_stat(qid: Qid, mut stat: Stat) -> Stat {
+    stat.st_dev = mounted_device(qid, stat.st_dev);
     stat
 }
 
@@ -232,6 +238,10 @@ where
         self.tree
             .create(directory.disk(EROFS)?, request)
             .map(PlacedNode::Disk)
+    }
+
+    fn mknod_socket(&mut self, parent: Self::Node, name: &[u8], mode: u32, gid: u32) -> Result<Self::Node, u32> {
+        self.tree.mknod_socket(parent.disk(EROFS)?, name, mode, gid).map(PlacedNode::Disk)
     }
 
     fn mknod_fifo(&mut self, parent: Self::Node, name: &[u8], mode: u32, gid: u32) -> Result<Self::Node, u32> {

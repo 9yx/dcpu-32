@@ -46,6 +46,11 @@ extern "C" fn _start(start: *const StartBlock) -> ! {
                 write(1, b"exFAT FIFO ok\n").unwrap();
                 exit(0);
             }
+            Some(b"--socket-source" | b"--socket-link" | b"--socket-reopen") => {
+                check_socket(args.get(1).unwrap());
+                write(1, b"exFAT socket node ok\n").unwrap();
+                exit(0);
+            }
             Some(b"--read-times" | b"--read-times-reopen") => {
                 check_read_times(args.get(1) == Some(b"--read-times".as_slice()));
                 write(1, b"exFAT read timestamps ok\n").unwrap();
@@ -436,6 +441,68 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
     assert_eq!(unsafe { latest.add(3).read_volatile() }, b'Q');
     unsafe { munmap(latest, PAGE).unwrap() };
+}
+
+fn check_socket(operation: &[u8]) {
+    use dcpu32_user::{
+        dirent::DT_SOCK,
+        fstatat,
+        socket::{accept, bind, connect, listen, socket, UnixAddress, AF_UNIX, SOCK_STREAM},
+        stat::S_IFSOCK,
+        ECONNREFUSED, ENXIO,
+    };
+
+    let mounted = stat(b"/storage/data/hello").is_ok();
+    let (source_dir, source, copy_dir, copy) = if mounted {
+        (&b"/storage/data/socket-source"[..], &b"/storage/data/socket-source/endpoint"[..],
+         &b"/storage/data/socket-copy"[..], &b"/storage/data/socket-copy/endpoint"[..])
+    } else {
+        (&b"/socket-source"[..], &b"/socket-source/endpoint"[..],
+         &b"/socket-copy"[..], &b"/socket-copy/endpoint"[..])
+    };
+    let original = UnixAddress::new(source).unwrap();
+    if operation == b"--socket-source" {
+        mkdir(source_dir, 0o755).unwrap();
+        let server = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        bind(server, &original).unwrap();
+        chmod(source, 0o760).unwrap();
+        listen(server, 1).unwrap();
+        let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+        connect(client, &original).unwrap();
+        let (accepted, _) = accept(server).unwrap();
+        close(accepted).unwrap();
+        close(client).unwrap();
+        close(server).unwrap();
+        return;
+    }
+
+    let directory = open(copy_dir, O_RDONLY | O_DIRECTORY).unwrap();
+    if operation == b"--socket-link" {
+        linkat(directory, b"endpoint", directory, b"alias", 0).unwrap();
+    }
+    let info = fstatat(directory, b"endpoint", 0).unwrap();
+    assert_eq!(info.st_mode, S_IFSOCK | 0o760);
+    assert_eq!(info.st_size, 0);
+    assert_eq!(info.st_nlink, 2);
+    assert_ne!(info.st_ino, lstat(source).unwrap().st_ino);
+    assert_eq!(fstatat(directory, b"alias", 0).unwrap().st_ino, info.st_ino);
+    assert_eq!(open(copy, O_RDONLY), Err(ENXIO));
+    let mut entry = [DirEntry::EMPTY];
+    let mut seen = 0;
+    while read_dir(directory, &mut entry, 0).unwrap() == 1 {
+        if matches!(entry[0].name(), b"endpoint" | b"alias") {
+            assert_eq!(entry[0].d_type, DT_SOCK);
+            assert_eq!(entry[0].d_ino, info.st_ino);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2);
+    close(directory).unwrap();
+
+    let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    assert_eq!(connect(client, &original), Err(ECONNREFUSED));
+    assert_eq!(connect(client, &UnixAddress::new(copy).unwrap()), Err(ECONNREFUSED));
+    close(client).unwrap();
 }
 
 fn check_fifo(create: bool) {
