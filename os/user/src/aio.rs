@@ -6,8 +6,8 @@ mod notification;
 mod worker;
 
 pub use queue::Cancellation;
-#[cfg(target_arch = "dcpu32")]
 pub(crate) use queue::CAPACITY as LIST_MAX;
+pub(crate) const PRIO_DELTA_MAX: i32 = 0;
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use notification::Notification;
 #[cfg(target_arch = "dcpu32")]

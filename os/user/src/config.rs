@@ -33,7 +33,11 @@ pub const EXPR_NEST_MAX: usize = 32;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
 pub const SC_ADVISORY_INFO: i32 = 9;
+pub const SC_AIO_LISTIO_MAX: i32 = 10;
+pub const SC_AIO_MAX: i32 = 11;
+pub const SC_AIO_PRIO_DELTA_MAX: i32 = 12;
 pub const SC_ARG_MAX: i32 = 13;
+pub const SC_ASYNCHRONOUS_IO: i32 = 14;
 pub const SC_ATEXIT_MAX: i32 = 15;
 pub const SC_BARRIERS: i32 = 16;
 pub const SC_CHILD_MAX: i32 = 21;
@@ -93,6 +97,8 @@ pub const SEM_VALUE_MAX: u32 = i32::MAX as u32;
 /// available value returns `Ok(None)`. Invalid selector numbers return EINVAL.
 pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
     let value = match name {
+        SC_AIO_LISTIO_MAX | SC_AIO_MAX => crate::aio::LIST_MAX,
+        SC_AIO_PRIO_DELTA_MAX => crate::aio::PRIO_DELTA_MAX as usize,
         SC_ARG_MAX => ARG_MAX,
         SC_ATEXIT_MAX => ATEXIT_MAX,
         SC_CHILD_MAX => CHILD_MAX,
@@ -111,7 +117,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
         | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
         | SC_THREAD_CPUTIME | SC_DEVICE_CONTROL | SC_THREAD_PRIO_INHERIT | SC_THREAD_ROBUST_PRIO_INHERIT
-        | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO => 202405,
+        | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO
+        | SC_ASYNCHRONOUS_IO => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -147,6 +154,7 @@ mod tests {
         for (name, selector) in [
             (b"_POSIX_PRIORITY_SCHEDULING".as_slice(), SC_PRIORITY_SCHEDULING),
             (b"_POSIX_ADVISORY_INFO", SC_ADVISORY_INFO),
+            (b"_POSIX_ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
             (b"_POSIX_THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
             (b"_POSIX_THREAD_CPUTIME", SC_THREAD_CPUTIME),
         ] {
@@ -155,6 +163,10 @@ mod tests {
         }
         assert_eq!(sysconf_selector(b"_POSIX_FSYNC"), Some(SC_FSYNC));
         assert_eq!(sysconf(SC_FSYNC), Ok(Some(202405)));
+        assert_eq!(sysconf(SC_AIO_MAX), Ok(Some(crate::aio::LIST_MAX as i32)));
+        assert_eq!(sysconf(SC_AIO_LISTIO_MAX), sysconf(SC_AIO_MAX));
+        assert_eq!(sysconf(SC_AIO_PRIO_DELTA_MAX), Ok(Some(0)));
+        assert_eq!(pathconf_selector(b"_POSIX_ASYNC_IO"), Some(PC_ASYNC_IO));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"_XOPEN_CRYPT"), Some(SC_XOPEN_CRYPT));
         assert_eq!(sysconf(SC_XOPEN_CRYPT), Ok(Some(1)));
@@ -196,7 +208,11 @@ mod tests {
         let header = include_str!("../include/unistd.h");
         for (name, number) in [
             ("ADVISORY_INFO", SC_ADVISORY_INFO),
+            ("AIO_LISTIO_MAX", SC_AIO_LISTIO_MAX),
+            ("AIO_MAX", SC_AIO_MAX),
+            ("AIO_PRIO_DELTA_MAX", SC_AIO_PRIO_DELTA_MAX),
             ("ARG_MAX", SC_ARG_MAX),
+            ("ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
             ("ATEXIT_MAX", SC_ATEXIT_MAX),
             ("CHILD_MAX", SC_CHILD_MAX),
             ("CLK_TCK", SC_CLK_TCK),

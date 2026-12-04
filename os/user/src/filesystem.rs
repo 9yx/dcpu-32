@@ -598,6 +598,10 @@ impl Node {
         mode & S_IFMT == S_IFREG && !self.is_device_mount()
     }
 
+    pub(crate) fn supports_async_io(self, mode: u32) -> bool {
+        mode & S_IFMT == S_IFREG && !self.is_device_stream()
+    }
+
     pub(crate) fn terminal_device(self) -> Option<TerminalDevice> {
         self.connected_device().and_then(TerminalDevice::from_rdev)
     }

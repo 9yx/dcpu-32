@@ -1,6 +1,7 @@
 #include <aio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -9,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#if _POSIX_ASYNCHRONOUS_IO != 202405L
+#error Missing POSIX asynchronous I/O option in unistd.h
+#endif
 
 _Static_assert(offsetof(struct aiocb, aio_offset) == 8, "aio_offset ABI");
 _Static_assert(offsetof(struct aiocb, aio_sigevent) == 28, "aio_sigevent ABI");
@@ -247,6 +252,16 @@ void _start(void)
     char output[10];
     int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0);
+    CHECK(sysconf(_SC_ASYNCHRONOUS_IO) == _POSIX_ASYNCHRONOUS_IO);
+    CHECK(sysconf(_SC_AIO_MAX) >= _POSIX_AIO_MAX);
+    CHECK(sysconf(_SC_AIO_LISTIO_MAX) >= _POSIX_AIO_LISTIO_MAX);
+    CHECK(sysconf(_SC_AIO_PRIO_DELTA_MAX) == 0);
+    CHECK(pathconf(path, _PC_ASYNC_IO) == 1 && fpathconf(fd, _PC_ASYNC_IO) == 1);
+    int channel[2];
+    CHECK(pipe(channel) == 0);
+    errno = EDOM;
+    CHECK(fpathconf(channel[0], _PC_ASYNC_IO) == -1 && errno == EDOM);
+    CHECK(close(channel[0]) == 0 && close(channel[1]) == 0);
     request.aio_fildes = fd;
     request.aio_offset = 4;
     request.aio_buf = source;

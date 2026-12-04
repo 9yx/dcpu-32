@@ -2289,6 +2289,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if name == crate::config::PC_FALLOC {
             return Ok(if fs.supports_allocation(node, resolved)? { 1 } else { PATH_CONF_UNAVAILABLE });
         }
+        if name == crate::config::PC_ASYNC_IO {
+            return Ok(if node.supports_async_io(fs.stat(node)?.st_mode) { 1 } else { PATH_CONF_UNAVAILABLE });
+        }
         if name == PC_SYNC_IO {
             return Ok(if node.supports_synchronized_io(fs.stat(node)?.st_mode) {
                 1
@@ -3083,7 +3086,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let OpenFile::Filesystem(index) = file else { return Err(ESPIPE); };
         let description = *self.files.file_ref(index);
         if description.fifo.is_some()
-            || self.fs.stat(description.node)?.st_mode & crate::stat::S_IFMT != crate::stat::S_IFREG
+            || !description.node.supports_async_io(self.fs.stat(description.node)?.st_mode)
         {
             return Err(ESPIPE);
         }

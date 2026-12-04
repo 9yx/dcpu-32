@@ -64,7 +64,8 @@ unsafe fn submit(request: *mut Aiocb, operation: Operation) -> Result<(), u32> {
 }
 
 unsafe fn transfer_operation(request: *mut Aiocb, writing: bool) -> Result<Operation, u32> {
-    if unsafe { ptr::addr_of!((*request).aio_reqprio).read() } != 0 { return Err(EINVAL); }
+    let priority_delta = unsafe { ptr::addr_of!((*request).aio_reqprio).read() };
+    if !(0..=aio::PRIO_DELTA_MAX).contains(&priority_delta) { return Err(EINVAL); }
     let buffer = unsafe { ptr::addr_of!((*request).aio_buf).read() }.cast::<u8>();
     let len = unsafe { ptr::addr_of!((*request).aio_nbytes).read() };
     let offset = unsafe { ptr::addr_of!((*request).aio_offset).read() };
