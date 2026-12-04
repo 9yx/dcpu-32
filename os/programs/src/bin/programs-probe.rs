@@ -37,7 +37,7 @@ fn check_socket_copy() -> i32 {
     assert_eq!((copy.st_uid, copy.st_gid), (original.st_uid, original.st_gid));
     assert_ne!(copy.st_ino, original.st_ino);
     let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
-    let _ = connect(client, &target);
+    assert_eq!(connect(client, &target), Err(ECONNREFUSED));
     assert!(matches!(getpeername(client), Err(ENOTCONN)));
     close(client).unwrap();
     let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();

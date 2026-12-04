@@ -1036,23 +1036,26 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         if matches!(request[0], SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
             let [operation, fd, _, size] = request;
-            let result = if operation == SOCKET_CONNECT {
-                request_context.connect_socket(caller, fd, size as usize, self.poll_clock)
-            } else {
-                request_context.descriptors.socket_index(fd).and_then(|index| {
-                    match request_context.files.connect_result(index) {
-                        Some(result) => result.map(|()| None),
-                        None => Ok(Some(index)),
-                    }
-                })
+            let index = match request_context.descriptors.socket_index(fd) {
+                Ok(index) => index,
+                Err(errno) => return Some([errno, 0, 0, 0]),
             };
-            return match result {
-                Ok(Some(index)) => {
+            let waiting = if operation == SOCKET_CONNECT {
+                request_context.connect_socket(caller, index, size as usize, self.poll_clock)
+            } else {
+                match request_context.files.connect_result(index) {
+                    None => Ok(true),
+                    Some(Ok(())) => Ok(false),
+                    Some(Err(errno)) => Err(errno),
+                }
+            };
+            return match waiting {
+                Ok(true) => {
                     process.socket_wait = Some(SocketWait::Connect(index));
                     self.pending_io |= 1 << slot;
                     None
                 }
-                Ok(None) => Some([0; 4]),
+                Ok(false) => Some([0; 4]),
                 Err(errno) => Some([errno, 0, 0, 0]),
             };
         }
@@ -2765,10 +2768,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         UnixAddress::decode(bytes)
     }
 
+    /// Returns true while a blocking connection attempt is queued.
     fn connect_socket(
-        &mut self, caller: u32, fd: u32, size: usize, clock: fn() -> Result<u64, u32>,
-    ) -> Result<Option<usize>, u32> {
-        let index = self.descriptors.socket_index(fd)?;
+        &mut self, caller: u32, index: usize, size: usize, clock: fn() -> Result<u64, u32>,
+    ) -> Result<bool, u32> {
         let datagram = self.files.socket(index).kind == SocketKind::Datagram;
         if !datagram {
             self.files.check_connect(index)?;
@@ -2778,9 +2781,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if datagram {
             let peer = self.files.datagram_target(inode)?;
             self.files.connect_datagram(index, Some(peer))?;
-            Ok(None)
+            Ok(false)
         } else {
-            self.files.start_connect(index, inode, clock).map(|wait| wait.then_some(index))
+            self.files.start_connect(index, inode, clock)
         }
     }
 
