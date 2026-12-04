@@ -102,6 +102,10 @@ impl<D: BlockDevice> Tree for ArchiveExport<'_, D> {
         file.stat()
     }
 
+    fn link_count(&mut self, ArchiveNode(file): ArchiveNode) -> Result<Option<u32>, u32> {
+        self.archive.link_count(file).map(Some)
+    }
+
     fn read_link(
         &mut self,
         ArchiveNode(file): ArchiveNode,

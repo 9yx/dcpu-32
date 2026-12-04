@@ -7,6 +7,7 @@ use crate::{
     EINVAL, ENOTSUP, EOVERFLOW,
 };
 
+pub(super) const NLINK: u64 = 0x02;
 pub(super) const BASIC: u64 = 0x7ff;
 // P9_STATS_MODE, P9_STATS_UID, P9_STATS_GID and P9_STATS_INO.
 pub(super) const ACCESS: u64 = 0x10d;

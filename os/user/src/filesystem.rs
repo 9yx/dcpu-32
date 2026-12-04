@@ -618,7 +618,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let value = match node {
             Node::Tmp(node) | Node::TmpDevice(node, _) => node.path_limit(limit),
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
-                crate::archive::path_limit(limit)
+                crate::archive::path_limit(limit, self.archive.statvfs().f_blocks)
             }
             _ => self.remote.as_deref_mut().ok_or(EINVAL)?
                 .path_limit(Self::remote_stat_object(node, resolved)?, limit)?,
@@ -1660,7 +1660,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) if file.is_root() && self.remote.is_some() => {
                 self.mount(false)?.stat(b"")
             }
-            Node::Archive(file) => Ok(file.stat()),
+            Node::Archive(file) => {
+                let mut stat = file.stat();
+                stat.st_nlink = self.archive.link_count(file)?;
+                Ok(stat)
+            }
             Node::Remote(stat, Some(handle)) | Node::RemoteDevice(stat, handle, _) if !node.is_device_mount() => {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
             }

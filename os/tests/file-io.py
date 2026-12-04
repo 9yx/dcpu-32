@@ -35,6 +35,18 @@ with tempfile.TemporaryDirectory() as tmp:
             info.type = tarfile.SYMTYPE
             info.linkname = target
             archive.addfile(info)
+        for name, target in (
+            ("docs/child/hard", "./docs/first-note.txt"),
+            ("docs/child/chain", "docs/child/hard"),
+            ("docs/child/hardsym", "docs/child/note"),
+            ("docs/child/forward", "docs/child/later"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.LNKTYPE, target
+            # Metadata comes from the inode, not this directory entry.
+            info.mode, info.uid, info.gid = 0o777, 5, 6
+            archive.addfile(info)
+        archive.addfile(tarfile.TarInfo("docs/child/later"))
         info = tarfile.TarInfo("etc")
         info.type = tarfile.DIRTYPE
         info.mode = 0o755

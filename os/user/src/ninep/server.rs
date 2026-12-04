@@ -32,6 +32,10 @@ pub trait Tree {
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32>;
     fn qid(&self, node: Self::Node) -> Qid;
     fn stat(&self, node: Self::Node) -> Stat;
+    /// Fetch link counts that require I/O only when requested by the client.
+    fn link_count(&mut self, _node: Self::Node) -> Result<Option<u32>, u32> {
+        Ok(None)
+    }
     fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
         Ok(self.stat(node))
     }
@@ -561,10 +565,15 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let entry = self.entry(fid)?;
-                let stat = match entry.opened {
+                let mut stat = match entry.opened {
                     Some((_, io_node)) => self.tree.stat_open(entry.node, io_node)?,
                     None => self.tree.getattr(entry.node)?,
                 };
+                if mask & attributes::NLINK != 0 {
+                    if let Some(links) = self.tree.link_count(entry.node)? {
+                        stat.st_nlink = links;
+                    }
+                }
                 attributes::encode(payload, mask, self.tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
             }
             wire::TGETPAGES if self.local_page_grants => {

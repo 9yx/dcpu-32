@@ -309,7 +309,8 @@ fn check_pathconf() {
     let directory = open(b"/docs", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(pathconf(b"/shortcut", PC_NAME_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_NAME_MAX), Ok(Some(100)));
-    assert_eq!(fpathconf(directory, PC_LINK_MAX), Ok(Some(1)));
+    let sectors = dcpu32_user::fstatvfs(directory).unwrap().f_blocks;
+    assert_eq!(fpathconf(directory, PC_LINK_MAX), Ok(Some(sectors as i32)));
     assert_eq!(fpathconf(directory, PC_SYMLINK_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_FILESIZEBITS), Ok(Some(37)));
     assert_eq!(fpathconf(directory, PC_TIMESTAMP_RESOLUTION), Ok(Some(1_000_000_000)));
@@ -615,6 +616,30 @@ fn check_directory(path: &[u8], file: i32) {
     assert_eq!(entries[3].d_type, dcpu32_user::dirent::DT_LNK);
     assert_eq!(entries[3].d_ino, note.st_ino);
     assert_eq!(note.st_mode & dcpu32_user::stat::S_IFMT, dcpu32_user::stat::S_IFLNK);
+    assert_eq!(note.st_nlink, 2);
+    let canonical = fstat(file).unwrap();
+    assert_eq!(canonical.st_nlink, 3);
+    for name in [b"hard".as_slice(), b"chain"] {
+        assert_eq!(read_dir(nested, &mut entries[..1], 0), Ok(1));
+        assert_eq!(entries[0].name(), name);
+        assert_eq!(entries[0].d_ino, canonical.st_ino);
+        assert_eq!(entries[0].d_type, DT_REG);
+        let hard = openat(nested, name, O_RDONLY | dcpu32_user::O_NOFOLLOW, 0).unwrap();
+        assert_eq!(fstat(hard), Ok(canonical));
+        let mut contents = [0; 8];
+        assert_eq!(pread(hard, &mut contents, 510), Ok(8));
+        assert_eq!(&contents, b"xyz12345");
+        close(hard).unwrap();
+    }
+    assert_eq!(read_dir(nested, &mut entries, 0), Ok(2));
+    assert_eq!(entries[0].name(), b"hardsym");
+    assert_eq!(entries[0].d_ino, note.st_ino);
+    assert_eq!(entries[0].d_type, dcpu32_user::dirent::DT_LNK);
+    assert_eq!(entries[1].name(), b"later");
+    assert_eq!(dcpu32_user::lstat(b"/docs/child/hardsym"), Ok(note));
+    assert_eq!(stat(b"/docs/child/hardsym"), Ok(canonical));
+    assert_eq!(stat(b"/docs/child/forward"), Err(dcpu32_user::ENOENT));
+
     assert_eq!(stat(b"/shortcut/child/note"), fstat(file));
     assert_eq!(stat(b"/tmp-link"), stat(b"/tmp"));
     let mut target = [0xff; 24];

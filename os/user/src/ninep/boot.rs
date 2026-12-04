@@ -145,6 +145,10 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         visit!(self, node, stat)
     }
 
+    fn link_count(&mut self, node: Self::Node) -> Result<Option<u32>, u32> {
+        visit!(self, node, link_count)
+    }
+
     fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
         visit!(self, node, seek_region, offset, whence)
     }

@@ -1,12 +1,12 @@
 //! Read-only POSIX ustar archive on a 512-byte sector block device.
 //!
-//! Hard links and special files yield `ENOTSUP` when requested by name.
+//! Hard links share the data and metadata of their target header.
 use crate::{
     config::VolumeLimit,
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, DT_DIR, DT_LNK, DT_REG},
     stat::{Stat, Timespec, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
-    EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP,
+    EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW,
 };
 
 pub(crate) const SECTOR: usize = 512;
@@ -18,15 +18,17 @@ const MAGIC: &[u8; 6] = b"ustar\0";
 const VERSION: &[u8; 2] = b"00";
 const TYPE_REGULAR: u8 = b'0';
 const TYPE_REGULAR_OLD: u8 = 0;
+const TYPE_HARD_LINK: u8 = b'1';
 const TYPE_SYMLINK: u8 = b'2';
 const TYPE_DIRECTORY: u8 = b'5';
-const LINK_NAME: core::ops::Range<usize> = 157..257;
+const LINK_NAME_BYTES: usize = 100;
+const LINK_NAME: core::ops::Range<usize> = 157..157 + LINK_NAME_BYTES;
 
-pub(crate) fn path_limit(limit: VolumeLimit) -> u32 {
+pub(crate) fn path_limit(limit: VolumeLimit, sectors: u64) -> u32 {
     match limit {
         VolumeLimit::NameBytes => NAME_MAX as u32,
-        VolumeLimit::Links => 1,
-        VolumeLimit::SymlinkBytes => LINK_NAME.len() as u32,
+        VolumeLimit::Links => sectors.clamp(1, i32::MAX as u64) as u32,
+        VolumeLimit::SymlinkBytes => LINK_NAME_BYTES as u32,
         // The reader accepts a full field of octal digits and one sign bit is needed.
         VolumeLimit::FileSizeBits => (SIZE_LEN * 3 + 1) as u32,
         VolumeLimit::TimestampResolution => 1_000_000_000,
@@ -115,6 +117,32 @@ pub(crate) struct Archive<D: BlockDevice> {
     device: D,
     cache: SectorCache,
     cached: Option<u64>,
+    // The disk is immutable. Cache counts once without capping visible links.
+    links: Option<LinkCounts>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinkCount {
+    start: u64,
+    count: u32,
+}
+
+#[derive(Default)]
+struct LinkCounts {
+    groups: [LinkCount; 32],
+    overflow: bool,
+}
+
+impl LinkCounts {
+    fn record(&mut self, start: u64) -> Result<(), u32> {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.start == start || group.start == 0) {
+            group.start = start;
+            group.count = group.count.checked_add(1).ok_or(EOVERFLOW)?;
+        } else {
+            self.overflow = true;
+        }
+        Ok(())
+    }
 }
 
 #[repr(align(4))]
@@ -132,6 +160,7 @@ impl<D: BlockDevice> Archive<D> {
             device,
             cache: SectorCache([0; SECTOR]),
             cached: None,
+            links: None,
         }
     }
 
@@ -154,38 +183,111 @@ impl<D: BlockDevice> Archive<D> {
     }
 
     pub(crate) fn entry(&mut self, path: &[u8]) -> Result<File, u32> {
+        let (lba, header) = self.find_before(path, self.device.capacity())?;
+        let (lba, header) = self.resolve_link(lba, header)?;
+        let block = self.sector(lba)?;
+        let (kind, size) = match header.typeflag {
+            TYPE_DIRECTORY => (S_IFDIR, 0),
+            TYPE_REGULAR | TYPE_REGULAR_OLD => (S_IFREG, header.size),
+            TYPE_SYMLINK => (S_IFLNK, trim_nul(&block[LINK_NAME]).len() as u64),
+            _ => return Err(ENOTSUP),
+        };
+        Ok(File {
+            start: lba + 1,
+            size,
+            access: FileAccess {
+                mode: kind | header.mode,
+                uid: optional_octal(&block[108..116])? as u32,
+                gid: optional_octal(&block[116..124])? as u32,
+            },
+            mtime: optional_octal(&block[136..148])? as i64,
+        })
+    }
+
+    fn header_at(&mut self, lba: u64) -> Result<Option<(Header, u64)>, u32> {
+        let block = self.sector(lba)?;
+        if block.iter().all(|&byte| byte == 0) {
+            return Ok(None);
+        }
+        let header = Header::parse(block)?;
+        let next = header.next_lba(lba)?;
+        if next > self.device.capacity() {
+            return Err(EIO);
+        }
+        Ok(Some((header, next)))
+    }
+
+    fn find_before(&mut self, path: &[u8], end: u64) -> Result<(u64, Header), u32> {
         let mut lba = 0;
-        let capacity = self.device.capacity();
-        while lba < capacity {
-            let header = self.sector(lba)?;
-            if header.iter().all(|&byte| byte == 0) {
-                return Err(ENOENT);
-            }
-            let entry = Header::parse(header)?;
-            let next = entry.next_lba(lba)?;
-            if next > capacity {
-                return Err(EIO);
-            }
-            if entry.matches(path) {
-                let (kind, size) = match entry.typeflag {
-                    TYPE_DIRECTORY => (S_IFDIR, 0),
-                    TYPE_REGULAR | TYPE_REGULAR_OLD => (S_IFREG, entry.size),
-                    TYPE_SYMLINK => (S_IFLNK, trim_nul(&header[LINK_NAME]).len() as u64),
-                    _ => return Err(ENOTSUP),
-                };
-                return Ok(File {
-                    start: lba + 1, size,
-                    access: FileAccess {
-                        mode: kind | entry.mode,
-                        uid: optional_octal(&header[108..116])? as u32,
-                        gid: optional_octal(&header[116..124])? as u32,
-                    },
-                    mtime: optional_octal(&header[136..148])? as i64,
-                });
+        while lba < end {
+            let Some((header, next)) = self.header_at(lba)? else { break };
+            if header.matches(path) {
+                return Ok((lba, header));
             }
             lba = next;
         }
         Err(ENOENT)
+    }
+
+    fn resolve_link(&mut self, mut lba: u64, mut header: Header) -> Result<(u64, Header), u32> {
+        let alias = header.typeflag == TYPE_HARD_LINK;
+        while header.typeflag == TYPE_HARD_LINK {
+            let target: [u8; LINK_NAME_BYTES] = self.sector(lba)?[LINK_NAME].try_into().unwrap();
+            let target = archive_path(trim_nul(&target));
+            if target.is_empty() {
+                return Err(ENOENT);
+            }
+            // Only earlier members can be targets. This also rules out cycles.
+            (lba, header) = self.find_before(target, lba)?;
+        }
+        if alias && !matches!(header.typeflag, TYPE_REGULAR | TYPE_REGULAR_OLD | TYPE_SYMLINK) {
+            return Err(ENOTSUP);
+        }
+        Ok((lba, header))
+    }
+
+    fn visit_links(&mut self, mut visit: impl FnMut(u64) -> Result<(), u32>) -> Result<(), u32> {
+        let mut lba = 0;
+        while lba < self.device.capacity() {
+            let Some((header, next)) = self.header_at(lba)? else { break };
+            if header.typeflag == TYPE_HARD_LINK {
+                match self.resolve_link(lba, header) {
+                    Ok((target, _)) => visit(target + 1)?,
+                    Err(ENOENT | ENOTSUP) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            lba = next;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn link_count(&mut self, file: File) -> Result<u32, u32> {
+        if file.is_directory() {
+            return Ok(1);
+        }
+        let start = file.start;
+        if self.links.is_none() {
+            let mut counts = LinkCounts::default();
+            self.visit_links(|target| counts.record(target))?;
+            self.links = Some(counts);
+        }
+        let counts = self.links.as_ref().unwrap();
+        let aliases = match counts.groups.iter().find(|group| group.start == start) {
+            Some(group) => group.count,
+            None if counts.overflow => {
+                let mut count = 0u32;
+                self.visit_links(|target| {
+                    if target == start {
+                        count = count.checked_add(1).ok_or(EOVERFLOW)?;
+                    }
+                    Ok(())
+                })?;
+                count
+            }
+            None => 0,
+        };
+        aliases.checked_add(1).ok_or(EOVERFLOW)
     }
 
     pub(crate) fn read_link(&mut self, file: File, output: &mut [u8]) -> Result<usize, u32> {
@@ -294,23 +396,11 @@ impl<D: BlockDevice> Archive<D> {
                 }
                 _ => {
                     let lba = cookie - 2;
-                    let block = self.sector(lba)?;
-                    if block.iter().all(|&byte| byte == 0) {
+                    let Some((header, next)) = self.header_at(lba)? else {
                         cookie = end;
                         break;
-                    }
-                    let header = Header::parse(block)?;
-                    let next = header.next_lba(lba)?;
-                    if next > capacity {
-                        return Err(EIO);
-                    }
-                    cookie = next + 2;
-                    let kind = match header.typeflag {
-                        TYPE_DIRECTORY => DT_DIR,
-                        TYPE_SYMLINK => DT_LNK,
-                        TYPE_REGULAR | TYPE_REGULAR_OLD => DT_REG,
-                        _ => continue,
                     };
+                    cookie = next + 2;
                     let path = header.path(&mut member);
                     let name = if directory.is_empty() {
                         path
@@ -323,7 +413,18 @@ impl<D: BlockDevice> Archive<D> {
                     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
                         continue;
                     }
-                    (lba + 2, kind, name)
+                    let (target, header) = match self.resolve_link(lba, header) {
+                        Ok(target) => target,
+                        Err(ENOENT | ENOTSUP) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let kind = match header.typeflag {
+                        TYPE_DIRECTORY => DT_DIR,
+                        TYPE_SYMLINK => DT_LNK,
+                        TYPE_REGULAR | TYPE_REGULAR_OLD => DT_REG,
+                        _ => continue,
+                    };
+                    (target + 2, kind, name)
                 }
             };
             match visit(inode, cookie, kind, name) {
@@ -374,6 +475,10 @@ impl Header {
         if !checksum_matches(block) {
             return Err(EIO);
         }
+        let size = parse_octal(&block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN])?;
+        if block[TYPE_OFFSET] == TYPE_HARD_LINK && size != 0 {
+            return Err(EIO);
+        }
         let mut name = [0u8; NAME_MAX];
         name.copy_from_slice(&block[..NAME_MAX]);
         let mut prefix = [0u8; PREFIX_MAX];
@@ -381,7 +486,7 @@ impl Header {
         Ok(Self {
             name,
             prefix,
-            size: parse_octal(&block[SIZE_OFFSET..SIZE_OFFSET + SIZE_LEN])?,
+            size,
             typeflag: block[TYPE_OFFSET],
             mode: parse_octal(&block[100..108])? as u32 & 0o7777,
         })

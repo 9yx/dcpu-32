@@ -169,6 +169,13 @@ where
         }
     }
 
+    fn link_count(&mut self, node: Self::Node) -> Result<Option<u32>, u32> {
+        match node {
+            PlacedNode::Disk(node) => self.tree.link_count(node),
+            PlacedNode::Ancestor(_) => Ok(None),
+        }
+    }
+
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
         match node {
             PlacedNode::Disk(node) => self.tree.stat_fs(node),
