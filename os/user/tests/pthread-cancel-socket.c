@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -88,11 +89,56 @@ static void *echo_descriptor(void *arg) {
     return readv(fd, vectors, 2) == 2 && writev(fd, vectors, 2) == 2 ? arg : NULL;
 }
 
+static int listener_name_matches(int fd, int peer) {
+    struct sockaddr_un named;
+    socklen_t length = sizeof named;
+    int status = peer
+        ? getpeername(fd, (struct sockaddr *)&named, &length)
+        : getsockname(fd, (struct sockaddr *)&named, &length);
+    size_t name_bytes = strlen(address.sun_path) + 1;
+    return status == 0 && named.sun_family == AF_UNIX
+        && length == sizeof(named.sun_family) + name_bytes
+        && memcmp(named.sun_path, address.sun_path, name_bytes) == 0;
+}
+
+static void *listen_from_worker(void *arg) {
+    int fd = *(const int *)arg;
+    if (listen(fd, 1) != 0 || !listener_name_matches(fd, 0))
+        return NULL;
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) != 0)
+        return NULL;
+    struct sockaddr unspecified = { .sa_family = AF_UNSPEC };
+    struct sockaddr_un peer;
+    socklen_t length = sizeof peer;
+    int valid = fcntl(pair[0], F_GETFD) == FD_CLOEXEC
+        && fcntl(pair[1], F_GETFD) == FD_CLOEXEC
+        && connect(pair[0], &unspecified, sizeof unspecified) == 0
+        && getpeername(pair[0], (struct sockaddr *)&peer, &length) == -1 && errno == ENOTCONN;
+    int first_closed = close(pair[0]) == 0;
+    int second_closed = close(pair[1]) == 0;
+    return valid && first_closed && second_closed ? arg : NULL;
+}
+
+static void *wait_for_eof(void *arg) {
+    int fd = *(const int *)arg;
+    char byte;
+    atomic_store(&entered, 1);
+    ssize_t count = read(fd, &byte, 1);
+    atomic_store(&returned, 1);
+    return count == 0 ? arg : NULL;
+}
+
+static void *shutdown_from_worker(void *arg) {
+    int fd = *(const int *)arg;
+    return listener_name_matches(fd, 1) && shutdown(fd, SHUT_WR) == 0 ? arg : NULL;
+}
+
 void _start(void) {
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
     check(listener >= 0);
     check(bind(listener, (const struct sockaddr *)&address, sizeof address) == 0);
-    check(listen(listener, 1) == 0);
 
     struct sched_param priority = { .sched_priority = 1 };
     check(sched_setscheduler(0, SCHED_FIFO, &priority) == SCHED_OTHER);
@@ -102,6 +148,11 @@ void _start(void) {
     check(pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0);
     priority.sched_priority = 2;
     check(pthread_attr_setschedparam(&attr, &priority) == 0);
+
+    pthread_t control_worker;
+    void *result;
+    check(pthread_create(&control_worker, &attr, listen_from_worker, &listener) == 0);
+    check(pthread_join(control_worker, &result) == 0 && result == &listener);
 
     cancel_waiter(&attr, ACCEPT);
     check(cleaned == 1);
@@ -163,12 +214,22 @@ void _start(void) {
     check(recv(accepted, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
 
     pthread_t echo;
-    void *result;
     char echoed[2];
     check(write(connector, "OK", 2) == 2);
     check(pthread_create(&echo, &attr, echo_descriptor, &accepted) == 0);
     check(pthread_join(echo, &result) == 0 && result == &accepted);
     check(read(connector, echoed, sizeof echoed) == 2 && echoed[0] == 'O' && echoed[1] == 'K');
+
+    pthread_t reader;
+    atomic_store(&entered, 0);
+    atomic_store(&returned, 0);
+    check(pthread_create(&reader, &attr, wait_for_eof, &accepted) == 0);
+    check(atomic_load(&entered) && !atomic_load(&returned));
+    check(pthread_create(&control_worker, &attr, shutdown_from_worker, &connector) == 0);
+    check(pthread_join(control_worker, &result) == 0 && result == &connector);
+    check(pthread_join(reader, &result) == 0 && result == &accepted);
+    check(write(accepted, "S", 1) == 1);
+    check(read(connector, &byte, 1) == 1 && byte == 'S');
 
     int datagram[2];
     check(socketpair(AF_UNIX, SOCK_DGRAM, 0, datagram) == 0);
