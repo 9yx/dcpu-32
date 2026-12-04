@@ -2,13 +2,13 @@
 #![no_main]
 
 use dcpu32_programs::{
-    file_copy::{copy_for_move, split_name, Pair},
+    file_copy::{copy_for_move, split_name, temporary_directory, Pair},
     file_remove::{identity, remove, Confirmation, Options},
     io::{diagnostic, read_confirmation, write_all},
     startup::Startup,
 };
 use dcpu32_user::{
-    close, faccessat, fstat, fstatat, getpid, isatty, mkdirat, openat, renameat, stat, umask,
+    close, faccessat, fstat, fstatat, isatty, openat, renameat, stat, umask,
     AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST,
     ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV, O_CLOEXEC,
     O_NOFOLLOW, O_SEARCH, W_OK,
@@ -123,7 +123,7 @@ fn move_between_mounts(
 
 fn stage_move(source: &[u8], src: Stat, parent: i32, target: &[u8], dst: Option<Stat>) -> Result<bool, u32> {
     let root = identity(stat(b"/")?);
-    let temporary = temporary_directory(parent)?;
+    let temporary = temporary_directory(parent, b"mv")?;
     let stage = openat(parent, &temporary, SEARCH | O_NOFOLLOW, 0)?;
     let pinned = fstat(stage).map(identity);
     let result = (|| {
@@ -144,25 +144,6 @@ fn stage_move(source: &[u8], src: Stat, parent: i32, target: &[u8], dst: Option<
     let closed = close(stage);
     let cleaned = pinned.is_ok_and(|id| remove(b"mv", parent, &temporary, root, CLEANUP, false, Some(id)));
     result.and_then(|success| closed.map(|()| success && cleaned))
-}
-
-fn temporary_directory(parent: i32) -> Result<[u8; 15], u32> {
-    let mut name = *b".mv-00000000-00";
-    let pid = getpid()?;
-    let hex = b"0123456789abcdef";
-    for (index, byte) in name[4..12].iter_mut().enumerate() {
-        *byte = hex[((pid >> ((7 - index) * 4)) & 15) as usize];
-    }
-    for attempt in 0..=u8::MAX {
-        name[13] = hex[usize::from(attempt >> 4)];
-        name[14] = hex[usize::from(attempt & 15)];
-        match mkdirat(parent, &name, 0o700) {
-            Ok(()) => return Ok(name),
-            Err(EEXIST) => (),
-            Err(error) => return Err(error),
-        }
-    }
-    Err(EEXIST)
 }
 
 fn lookup(parent: i32, path: &[u8]) -> Result<Option<Stat>, u32> {

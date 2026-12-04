@@ -8,7 +8,7 @@ dcpu32_programs::entry!(run);
 
 fn check_device_copy() -> i32 {
     use dcpu32_user::{
-        close, dirent::{DirEntry, DT_BLK, DT_CHR}, dup, fchmod, fstat, lseek, lstat, mknod, open,
+        chmod, close, dirent::{DirEntry, DT_BLK, DT_CHR}, dup, dup2, fchmod, fstat, link, lseek, lstat, mknod, open,
         read_dir, seteuid, unlink, write,
         stat::{S_IFBLK, S_IFCHR, S_IFMT}, EACCES, ENXIO, EPERM, ESPIPE,
         O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, SEEK_SET,
@@ -85,6 +85,49 @@ fn check_device_copy() -> i32 {
     let entropy = open(b"character-copy", O_RDONLY).unwrap();
     assert_eq!(read(entropy, &mut [0; 16]), Ok(16));
     close(entropy).unwrap();
+
+    mkdir(b"replace-src", 0o755).unwrap();
+    let number = lstat(b"/dev/null").unwrap().st_rdev;
+    mknod(b"replace-src/node", S_IFCHR | 0o640, number).unwrap();
+    mkdir(b"replace-dst", 0o755).unwrap();
+    mkdir(b"replace-dst/replace-src", 0o777).unwrap();
+    chmod(b"replace-dst/replace-src", 0o777).unwrap();
+    let target = b"replace-dst/replace-src/node";
+    link(b"block-copy", target).unwrap();
+    let original = lstat(target).unwrap();
+    for privileged in [false, true] {
+        let child = fork().unwrap();
+        if child == 0 {
+            if !privileged {
+                seteuid(1000).unwrap();
+                let sink = open(b"/dev/null", O_WRONLY).unwrap();
+                dup2(sink, 2).unwrap();
+                if sink != 2 {
+                    close(sink).unwrap();
+                }
+            }
+            let _ = execve(b"/bin/cp", &[b"cp", b"-Rfp", b"replace-src", b"replace-dst"], &[]);
+            exit(126);
+        }
+        let status = waitpid(child, 0).unwrap().1;
+        if !privileged {
+            assert_eq!(status, 1 << 8);
+            let unchanged = lstat(target).unwrap();
+            assert_eq!((unchanged.st_ino, unchanged.st_mode, unchanged.st_rdev),
+                       (original.st_ino, original.st_mode, original.st_rdev));
+        } else {
+            assert_eq!(status, 0);
+            let replaced = lstat(target).unwrap();
+            let device = lstat(b"replace-src/node").unwrap();
+            assert_ne!(replaced.st_ino, original.st_ino);
+            assert_eq!((replaced.st_mode, replaced.st_rdev), (device.st_mode, device.st_rdev));
+        }
+    }
+    let dir = open(b"replace-dst/replace-src", O_RDONLY | O_DIRECTORY).unwrap();
+    while read_dir(dir, &mut entry, 0).unwrap() == 1 {
+        assert!(!entry[0].name().starts_with(b".cp-"));
+    }
+    close(dir).unwrap();
     0
 }
 

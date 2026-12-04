@@ -2,9 +2,9 @@
 use crate::io::{diagnostic, read_confirmation, write_all};
 use dcpu32_user::{
     allocator::Buffer, close, dirent::{DirEntry, directory_position}, fchmod, fchmodat, fchown, fcntl,
-    fchownat, fstat, fstatat, ftruncate, futimens,
+    fchownat, fstat, fstatat, ftruncate, futimens, getpid, renameat,
     lseek, mk_socket_at, mkfifoat, mkdirat, mknodat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
-    AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
+    AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EEXIST, EFBIG, EINVAL, EISDIR, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
     F_DUPFD_CLOEXEC,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
     SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
@@ -448,9 +448,57 @@ impl Copier {
     }
 
     fn special(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
-        if dst.is_some() && self.options.interactive && !approve(pair.target)? {
-            return Ok(());
+        if let Some(dst) = dst {
+            if dst.st_mode & S_IFMT == S_IFDIR {
+                return Err(EISDIR.into());
+            }
+            if self.options.interactive && !approve(pair.target)? {
+                return Ok(());
+            }
+            if self.options.force {
+                return self.replace_special(pair, src, dst);
+            }
         }
+        self.create_special(pair, src)
+    }
+
+    fn replace_special(&self, pair: Pair<'_>, src: Stat, dst: Stat) -> CopyResult<()> {
+        let (parent, name) = split_name(pair.target);
+        let parent = DirectoryFd::open(pair.target_dir, parent, O_SEARCH | O_CLOEXEC)?;
+        let temporary = temporary_directory(parent.0, b"cp")?;
+        let opened = DirectoryFd::open(parent.0, &temporary, SEARCH_DIRECTORY)
+            .and_then(|stage| Ok((identity(fstat(stage.0)?), stage)));
+        let (stage_id, stage) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = unlinkat(parent.0, &temporary, AT_REMOVEDIR);
+                return Err(error);
+            }
+        };
+        let item = b"entry";
+        let result = (|| {
+            let staged = Pair::new(pair.source_dir, pair.source, stage.0, item);
+            self.create_special(staged, src)?;
+            if identity(fstatat(parent.0, name, AT_SYMLINK_NOFOLLOW)?) != identity(dst) {
+                return Err(Error::Changed);
+            }
+            renameat(stage.0, item, parent.0, name)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unlinkat(stage.0, item, 0);
+        }
+        drop(stage);
+        let named = fstatat(parent.0, &temporary, AT_SYMLINK_NOFOLLOW).map(identity);
+        let cleanup = if named == Ok(stage_id) {
+            unlinkat(parent.0, &temporary, AT_REMOVEDIR).map_err(Into::into)
+        } else {
+            Err(Error::Changed)
+        };
+        result.and(cleanup)
+    }
+
+    fn create_special(&self, pair: Pair<'_>, src: Stat) -> CopyResult<()> {
         let mode = self.permissions(src);
         match src.st_mode & S_IFMT {
             S_IFSOCK => mk_socket_at(pair.target_dir, pair.target, mode)?,
@@ -507,6 +555,26 @@ fn reopen_source(anchor: &DirectoryFd, levels: &[Level], flags: u32) -> CopyResu
 
 fn stream_kind(mode: u32) -> bool {
     matches!(mode & S_IFMT, S_IFIFO | S_IFCHR | S_IFBLK)
+}
+
+pub fn temporary_directory(parent: i32, prefix: &[u8; 2]) -> Result<[u8; 15], u32> {
+    let mut name = *b".cp-00000000-00";
+    name[1..3].copy_from_slice(prefix);
+    let pid = getpid()?;
+    let hex = b"0123456789abcdef";
+    for (index, byte) in name[4..12].iter_mut().enumerate() {
+        *byte = hex[((pid >> ((7 - index) * 4)) & 15) as usize];
+    }
+    for attempt in 0..=u8::MAX {
+        name[13] = hex[usize::from(attempt >> 4)];
+        name[14] = hex[usize::from(attempt & 15)];
+        match mkdirat(parent, &name, 0o700) {
+            Ok(()) => return Ok(name),
+            Err(EEXIST) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(EEXIST)
 }
 
 pub fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
@@ -580,6 +648,7 @@ fn report_for(program: &[u8], path: &[u8], error: Error) -> i32 {
     let message: &[u8] = match error {
         Error::NotDirectory | Error::Os(ENOTDIR) => b"destination is not a directory",
         Error::SourceDirectory => b"is a directory (use -R)",
+        Error::Os(EISDIR) => b"destination is a directory",
         Error::Same => b"source and destination are the same file",
         Error::Descendant => b"cannot copy a directory into itself",
         Error::Cycle => b"directory cycle",

@@ -2078,6 +2078,7 @@ rm -R socket-src socket-dst
 check-cwd --copy-device
 check-cwd --arguments "$?"
 rm character-copy block-device block-copy
+rm -R replace-src replace-dst
 mkdir -p link-source/sub external
 cp /short external/file
 ln -s ../../external link-source/sub/alias
