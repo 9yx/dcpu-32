@@ -9,7 +9,7 @@ pub(crate) use timestamp::ACCESS_RESOLUTION_NS;
 mod volume;
 pub(crate) use volume::WriteData;
 
-pub use directory::{repair_label, Entry, Filesystem, Links, UnixMetadata, UpcaseTable};
+pub use directory::{repair_label, Device, Entry, Filesystem, Links, UnixMetadata, UpcaseTable};
 pub use format::{
     format, format_texfat, format_with_options, format_with_sector_size, FormatOptions,
 };

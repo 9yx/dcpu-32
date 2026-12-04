@@ -625,6 +625,17 @@ impl ArchivePort for ArchiveMount<'_> {
         self.create_special(entry, access, SpecialFile::Fifo).map(|_| ())
     }
 
+    fn create_device(&mut self, entry: RemoteEntry<'_>, access: FileAccess, device: u32) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        self.with_entry_parent(entry, |mount, parent, name| {
+            mount.client.mknod_device(parent, name, access.mode, access.gid, device)?;
+            mount.own_new_entry(parent, name, access.uid, 0)
+        })
+    }
+
     fn create_socket(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(u32, u64), u32> {
         let qid = self.create_special(entry, access, SpecialFile::Socket)?;
         Ok((super::placed::mounted_device(qid, self.device), qid.path))

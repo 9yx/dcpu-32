@@ -6,13 +6,12 @@ mod mapping;
 use super::{wire::OPEN_LARGEFILE, Create, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
     block::BlockDevice,
-    dirent::{DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
-    filesystem::SpecialFile,
+    dirent::{DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
     exfat::{
-        encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Entry, EntryParent,
+        encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Device, Entry, EntryParent,
         Filesystem, Links, UnixMetadata, WriteData,
     },
-    stat::{Stat, TimeUpdate, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK},
+    stat::{Stat, TimeUpdate, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EACCES, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENFILE, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EROFS,
     O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDWR, O_TRUNC, O_WRONLY,
 };
@@ -186,7 +185,7 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
     }
 
     fn make_special(
-        &mut self, parent: ExfatNode, name: &[u8], mode: u32, gid: u32, kind: SpecialFile,
+        &mut self, parent: ExfatNode, name: &[u8], unix: UnixMetadata,
     ) -> Result<ExfatNode, u32> {
         let directory = self.node(parent);
         if !directory.entry.is_directory() {
@@ -197,15 +196,9 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
         }
         let name = core::str::from_utf8(name).map_err(|_| EINVAL)?;
         let slot = self.free_slot(parent)?;
-        let unix = UnixMetadata {
-            gid,
-            mode: Some((mode & 0o777) as u16),
-            fifo: matches!(kind, SpecialFile::Fifo),
-            socket: matches!(kind, SpecialFile::Socket),
-            ..Default::default()
-        };
+        let read_only = unix.mode.is_some_and(|mode| mode & 0o222 == 0);
         let entry = self.create_child(parent, name, |fs, entry, backing| {
-            fs.create_entry(entry, backing, name, false, mode & 0o222 == 0, unix, None)
+            fs.create_entry(entry, backing, name, false, read_only, unix, None)
         })?;
         self.install(slot, parent, entry)?;
         Ok(ExfatNode(slot as u16))
@@ -597,6 +590,8 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             S_IFDIR
         } else if node.entry.is_symlink() {
             S_IFLNK
+        } else if let Some(device) = unix.device {
+            if device.block { S_IFBLK } else { S_IFCHR }
         } else if node.entry.is_socket() {
             S_IFSOCK
         } else if node.entry.is_fifo() {
@@ -617,6 +612,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             mode &= !0o222;
         }
         let mut stat = Stat::device(3, node.qid, kind | mode);
+        stat.st_rdev = unix.device.map_or(0, |device| device.number);
         stat.st_uid = unix.uid;
         stat.st_gid = unix.gid;
         stat.st_nlink = match (node.linked, node.entry.links()) {
@@ -687,7 +683,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if flags & O_DIRECTORY != 0 && !entry.is_directory() {
             return Err(ENOTDIR);
         }
-        if entry.is_socket() {
+        if entry.is_socket() || entry.unix.is_some_and(|unix| unix.device.is_some()) {
             return Err(crate::ENXIO);
         }
         if entry.is_fifo() {
@@ -714,7 +710,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if file.entry.is_directory() {
             return Err(EISDIR);
         }
-        if file.entry.is_fifo_or_socket() {
+        if file.entry.is_special() {
             return Err(crate::ENXIO);
         }
         let prefix = self.read_mapping(node, offset, output);
@@ -735,7 +731,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
 
     fn seek_region(&self, node: ExfatNode, offset: u64, whence: u32) -> Result<u64, u32> {
         let entry = self.node(node).entry;
-        if entry.is_directory() || entry.is_symlink() || entry.is_fifo_or_socket() {
+        if entry.is_directory() || entry.is_symlink() || entry.is_special() {
             return crate::filesystem::seek_dense(self.stat(node), offset, whence);
         }
         let size = entry.stream.data_length;
@@ -745,7 +741,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
     }
 
     fn shared_extent(&mut self, node: ExfatNode, acquire: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
-        if self.node(node).entry.is_fifo_or_socket() {
+        if self.node(node).entry.is_special() {
             return Err(ENOTSUP);
         }
         self.acquire_mapping(node, acquire, writable)
@@ -806,15 +802,33 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
     }
 
     fn mknod_fifo(&mut self, parent: ExfatNode, name: &[u8], mode: u32, gid: u32) -> Result<ExfatNode, u32> {
-        self.make_special(parent, name, mode, gid, SpecialFile::Fifo)
+        self.make_special(parent, name, UnixMetadata {
+            gid, mode: Some((mode & 0o777) as u16), fifo: true, ..Default::default()
+        })
     }
 
     fn mknod_socket(&mut self, parent: ExfatNode, name: &[u8], mode: u32, gid: u32) -> Result<ExfatNode, u32> {
-        self.make_special(parent, name, mode, gid, SpecialFile::Socket)
+        self.make_special(parent, name, UnixMetadata {
+            gid, mode: Some((mode & 0o777) as u16), socket: true, ..Default::default()
+        })
+    }
+
+    fn mknod_device(
+        &mut self, parent: ExfatNode, name: &[u8], mode: u32, gid: u32, number: u32,
+    ) -> Result<ExfatNode, u32> {
+        let block = match mode & S_IFMT {
+            S_IFBLK => true,
+            S_IFCHR => false,
+            _ => return Err(EINVAL),
+        };
+        self.make_special(parent, name, UnixMetadata {
+            gid, mode: Some((mode & 0o777) as u16),
+            device: Some(Device { block, number }), ..Default::default()
+        })
     }
 
     fn write(&mut self, node: ExfatNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        if self.node(node).entry.is_fifo_or_socket() {
+        if self.node(node).entry.is_special() {
             return Err(crate::ENXIO);
         }
         let old_size = self.node(node).entry.stream.data_length;
@@ -832,7 +846,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
     }
 
     fn allocate(&mut self, node: ExfatNode, range: core::ops::Range<u64>) -> Result<(), u32> {
-        if self.node(node).entry.is_fifo_or_socket() {
+        if self.node(node).entry.is_special() {
             return Err(crate::ENXIO);
         }
         // TexFAT may need fresh clusters to replace already allocated data.
@@ -1040,7 +1054,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if file.entry.is_directory() && request.size.is_some() {
             return Err(EISDIR);
         }
-        if request.size.is_some() && (file.entry.is_symlink() || file.entry.is_fifo_or_socket()) {
+        if request.size.is_some() && (file.entry.is_symlink() || file.entry.is_special()) {
             return Err(EINVAL);
         }
         if request.size.is_some()
@@ -1176,6 +1190,8 @@ fn kind(entry: Entry) -> u8 {
         DT_DIR
     } else if entry.is_symlink() {
         DT_LNK
+    } else if let Some(device) = entry.unix.and_then(|unix| unix.device) {
+        if device.block { DT_BLK } else { DT_CHR }
     } else if entry.is_socket() {
         DT_SOCK
     } else if entry.is_fifo() {

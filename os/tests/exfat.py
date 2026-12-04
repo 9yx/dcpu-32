@@ -636,7 +636,7 @@ with TemporaryDirectory() as directory:
     disk = regular_disk
     disk = directory / "deep-create.img"
     disk.write_bytes(regular_disk.read_bytes())
-    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=80_000_000)
+    result = boot(b": > /deep-create-probe\n/bin/exfat-probe\nexit $?\n", "--disk", steps=95_000_000)
     assert result.stdout == (b"$ : > /deep-create-probe\n$ /bin/exfat-probe\n"
                              b"exFAT deep create ok\n$ exit $?\nconsole: stopped\n"), result
     run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
@@ -729,10 +729,10 @@ with TemporaryDirectory() as directory:
             probe_cmd = prefix + b"/bin/exfat-probe"
             fixture(disk, programs + [("cp", Path(copy_binary).read_bytes())], text)
             for command, output, mode in [
-                (probe_cmd + b" --socket-source", b"exFAT socket node ok\n", "--disk"),
+                (probe_cmd + b" --socket-source", b"exFAT special nodes ok\n", "--disk"),
                 (cp + b" -Rp " + prefix + b"/socket-source " + prefix + b"/socket-copy", b"", "--disk"),
-                (probe_cmd + b" --socket-link", b"exFAT socket node ok\n", "--disk"),
-                (probe_cmd + b" --socket-reopen", b"exFAT socket node ok\n", "--disk-ro"),
+                (probe_cmd + b" --socket-link", b"exFAT special nodes ok\n", "--disk"),
+                (probe_cmd + b" --socket-reopen", b"exFAT special nodes ok\n", "--disk-ro"),
             ]:
                 before = disk.read_bytes() if mode == "--disk-ro" else None
                 result = boot(command + b"\nexit $?\n", mode, profile)

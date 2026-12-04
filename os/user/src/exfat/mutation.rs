@@ -157,8 +157,10 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         target: Option<&[u8]>,
     ) -> Result<Entry, u32> {
         unix.symlink = target.is_some();
-        if ((unix.fifo || unix.socket) && (directory || unix.symlink))
+        if ((unix.fifo || unix.socket || unix.device.is_some()) && (directory || unix.symlink))
             || (unix.socket && (unix.fifo || unix.mode.is_none()))
+            || (unix.device.is_some()
+                && (unix.fifo || unix.socket || unix.mode.is_none() || !matches!(unix.links, Links::None)))
         {
             return Err(EINVAL);
         }
@@ -189,7 +191,8 @@ impl<D: BlockDevice> Filesystem<'_, D> {
 
         let now = self.now()?;
         let ctime = now.filter(|_| matches!(unix.links, Links::None | Links::Backing(_)));
-        let bytes = (3 + units.len().div_ceil(15) + usize::from(ctime.is_some())) as u64
+        let bytes = (3 + units.len().div_ceil(15) + usize::from(ctime.is_some())
+            + usize::from(unix.device.is_some())) as u64
             * ENTRY_SIZE as u64;
         let cluster_size = u64::from(self.cluster_size());
         let stable_backing =
@@ -721,6 +724,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
             write(volume, offset, &record)?;
             offset += SIZE;
         }
+        let new_device = extra.is_none().then(|| unix.and_then(|unix| unix.device)).flatten();
         if let Some((source, records)) = extra {
             let mut record = [0; ENTRY_SIZE];
             for from in records.step_by(ENTRY_SIZE) {
@@ -744,6 +748,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         }
         for record in [
             unix.map(UnixMetadata::encode),
+            new_device.map(super::Device::encode),
             ctime.map(ChangeTime::encode),
         ]
         .into_iter()

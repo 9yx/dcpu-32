@@ -240,6 +240,12 @@ where
             .map(PlacedNode::Disk)
     }
 
+    fn mknod_device(
+        &mut self, parent: Self::Node, name: &[u8], mode: u32, gid: u32, device: u32,
+    ) -> Result<Self::Node, u32> {
+        self.tree.mknod_device(parent.disk(EROFS)?, name, mode, gid, device).map(PlacedNode::Disk)
+    }
+
     fn mknod_socket(&mut self, parent: Self::Node, name: &[u8], mode: u32, gid: u32) -> Result<Self::Node, u32> {
         self.tree.mknod_socket(parent.disk(EROFS)?, name, mode, gid).map(PlacedNode::Disk)
     }

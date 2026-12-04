@@ -214,6 +214,9 @@ pub trait ArchivePort {
     fn create_fifo(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
+    fn create_device(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess, _device: u32) -> Result<(), u32> {
+        Err(EROFS)
+    }
     fn create_socket(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(u32, u64), u32> {
         Err(EROFS)
     }
@@ -1165,10 +1168,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(ENOENT);
         }
         self.change_entry(credentials, parent, None)?;
-        let Node::Tmp(directory) = parent else { return Err(EROFS) };
         let mut access = credentials.creation_access(mode, false, self.access(parent)?);
         access.mode |= kind;
-        self.temp().create_device_at(directory, name.basename()?, access, device, &live)
+        if let Node::Tmp(directory) = parent {
+            self.temp().create_device_at(directory, name.basename()?, access, device, &live)
+        } else if parent.is_device_mount() {
+            Err(EROFS)
+        } else {
+            self.mount(false).map_err(|_| EROFS)?.create_device(name.remote_entry()?, access, device)
+        }
     }
 
     pub(crate) fn symlink(

@@ -17,6 +17,38 @@ const UNIX_GUID: [u8; 16] = [
     0xa5, 0x33, 0xaf, 0xa1, 0x3e, 0x72, 0x47, 0x4e, 0x82, 0x7b, 0x9c, 0xa4, 0x11, 0x7e, 0x2b, 0x99,
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Device {
+    pub block: bool,
+    pub number: u32,
+}
+
+impl Device {
+    const GUID: [u8; 16] = [
+        0xd1, 0x04, 0xc3, 0x6e, 0x85, 0x11, 0x6b, 0x46, 0x84, 0x0d, 0x44, 0x43, 0x50, 0x55, 0x32, 0x01,
+    ];
+
+    fn matches(record: &[u8; ENTRY_SIZE]) -> bool {
+        record[0] == 0xe0 && record[2..18] == Self::GUID
+    }
+
+    fn decode(record: &[u8; ENTRY_SIZE]) -> Result<Self, u32> {
+        if record[1] != 0 || !matches!(record[18], 1 | 2) || record[23..] != [0; 9] {
+            return Err(EIO);
+        }
+        Ok(Self { block: record[18] == 2, number: le32(record, 19) })
+    }
+
+    pub(super) fn encode(self) -> [u8; ENTRY_SIZE] {
+        let mut record = [0; ENTRY_SIZE];
+        record[0] = 0xe0;
+        record[2..18].copy_from_slice(&Self::GUID);
+        record[18] = 1 + u8::from(self.block);
+        record[19..23].copy_from_slice(&self.number.to_le_bytes());
+        record
+    }
+}
+
 pub(super) struct ChangeTime;
 
 impl ChangeTime {
@@ -57,6 +89,7 @@ pub struct UnixMetadata {
     pub symlink: bool,
     pub fifo: bool,
     pub socket: bool,
+    pub device: Option<Device>,
     pub links: Links,
     pub mode: Option<u16>,
 }
@@ -75,7 +108,7 @@ impl UnixMetadata {
         record[0] == 0xe0 && record[2..18] == UNIX_GUID
     }
 
-    fn decode(record: &[u8; ENTRY_SIZE]) -> Result<Self, u32> {
+    fn decode(record: &[u8; ENTRY_SIZE]) -> Result<(Self, bool), u32> {
         if record[1] != 0 {
             return Err(EIO);
         }
@@ -93,7 +126,12 @@ impl UnixMetadata {
         let extra = le32(record, 28);
         let mut uid = le32(record, 20);
         let mut gid = le32(record, 24);
+        // Reserved Unix combinations make an incomplete device entry invalid
+        // and prevent readers without device support from treating it as data.
+        let has_device = matches!(kind, 2 if extra == u32::MAX) || (kind == 5 && extra != 0);
         let (symlink, links) = match kind {
+            2 if has_device => (false, Links::None),
+            5 if has_device => (false, Links::Backing(extra)),
             kind @ 0..=1 if extra == 0 => (kind == 1, Links::None),
             2 if extra == 0 => {
                 let inode = le64(record, 20);
@@ -110,15 +148,16 @@ impl UnixMetadata {
             7 if extra != 0 => (false, Links::Backing(extra)),
             _ => return Err(EIO),
         };
-        Ok(Self {
+        Ok((Self {
             uid,
             gid,
             symlink,
             fifo: kind >= 6 && !socket,
             socket,
+            device: None,
             links,
             mode,
-        })
+        }, has_device))
     }
 
     pub(super) fn encode(self) -> [u8; ENTRY_SIZE] {
@@ -130,6 +169,10 @@ impl UnixMetadata {
         record[24..28].copy_from_slice(&self.gid.to_le_bytes());
         let special = self.fifo || self.socket;
         record[19] = match self.links {
+            Links::None if self.device.is_some() => {
+                record[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+                2
+            }
             Links::None => if special { 6 } else { u8::from(self.symlink) },
             Links::Alias(inode) => {
                 record[20..28].copy_from_slice(&inode.to_le_bytes());
@@ -137,7 +180,7 @@ impl UnixMetadata {
             }
             Links::Backing(count) => {
                 record[28..32].copy_from_slice(&count.to_le_bytes());
-                if special { 7 } else { 3 + u8::from(self.symlink) }
+                if self.device.is_some() { 5 } else if special { 7 } else { 3 + u8::from(self.symlink) }
             }
             Links::Store => 5,
         };
@@ -188,8 +231,8 @@ impl Entry {
         self.unix.is_some_and(|unix| unix.socket)
     }
 
-    pub fn is_fifo_or_socket(self) -> bool {
-        self.unix.is_some_and(|unix| unix.fifo || unix.socket)
+    pub fn is_special(self) -> bool {
+        self.unix.is_some_and(|unix| unix.fifo || unix.socket || unix.device.is_some())
     }
 
     pub fn links(self) -> Links {
@@ -622,6 +665,7 @@ pub(super) fn read_set<D: BlockDevice>(
     }
     let mut supported = true;
     let mut unix = None;
+    let mut device = None;
     let mut ctime = None;
     for _ in name_entries + 1..count {
         let secondary = entries.next(volume)?.ok_or(EIO)?;
@@ -634,6 +678,9 @@ pub(super) fn read_set<D: BlockDevice>(
         {
             return Err(EIO);
         }
+        if Device::matches(&secondary) && device.replace(Device::decode(&secondary)?).is_some() {
+            return Err(EIO);
+        }
         if ChangeTime::matches(&secondary)
             && ctime.replace(ChangeTime::decode(&secondary)?).is_some()
         {
@@ -641,6 +688,17 @@ pub(super) fn read_set<D: BlockDevice>(
         }
         checksum = checksum16(checksum, &secondary);
     }
+    let unix = match unix {
+        Some((mut unix, has_device)) if has_device == device.is_some() => {
+            if has_device && unix.mode.is_none() {
+                return Err(EIO);
+            }
+            unix.device = device;
+            Some(unix)
+        }
+        None if device.is_none() => None,
+        _ => return Err(EIO),
+    };
     if name[..length] == [46] || name[..length] == [46, 46] {
         return Err(EIO);
     }
@@ -706,7 +764,7 @@ pub(super) fn read_set<D: BlockDevice>(
     {
         return Err(EIO);
     }
-    if unix.is_some_and(|unix| unix.fifo || unix.socket)
+    if unix.is_some_and(|unix| unix.fifo || unix.socket || unix.device.is_some())
         && (attributes & 0x10 != 0
             || stream.first_cluster != 0
             || stream.data_length != 0
