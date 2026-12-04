@@ -64,7 +64,7 @@ pub(crate) fn walk_with_limit(
     root: &[u8], flags: u32, fd_limit: usize,
     mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> i32,
 ) -> Result<i32, u32> {
-    traverse(root, flags, false, fd_limit >= 2, false, |path, info, visit, position, _| {
+    traverse(root, flags, false, fd_limit >= 2, false, false, |path, info, visit, position, _| {
         let visit = match visit {
             Visit::Cycle if flags & FTW_DEPTH != 0 => return Control::Continue,
             Visit::Cycle => Visit::Directory,
@@ -76,27 +76,31 @@ pub(crate) fn walk_with_limit(
 }
 
 /// Traversal with pruning, cycle notifications and optional root-only link following.
-/// Pruning is effective on preorder directory visits. Reopening a long path
-/// may temporarily require a second directory descriptor.
+/// Pruning is effective on preorder directory visits. A stat-able root
+/// that cannot be opened for listing is reported as an unreadable visit,
+/// allowing the callback to decide whether pruning makes this an error.
+/// Reopening a long path may temporarily require a second directory descriptor.
 pub fn walk_tree(
     root: &[u8], flags: u32, follow_root: bool,
     mut callback: impl FnMut(&CStr, &Stat, Visit, Location) -> Control,
 ) -> Result<i32, u32> {
-    traverse(root, flags, follow_root, true, false, |path, info, visit, location, _| {
+    traverse(root, flags, follow_root, true, false, true, |path, info, visit, location, _| {
         callback(path, info, visit, location)
     })
 }
 
-/// Like `walk_tree`, with descriptor-relative access to the reported entry.
+/// Walk with descriptor-relative access to the reported entry.
+/// Permission failure opening the root is returned to the caller.
 pub fn walk_tree_at(
     root: &[u8], flags: u32, follow_root: bool,
     callback: impl FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control,
 ) -> Result<i32, u32> {
-    traverse(root, flags, follow_root, true, true, callback)
+    traverse(root, flags, follow_root, true, true, false, callback)
 }
 
 fn traverse(
     root: &[u8], flags: u32, follow_root: bool, allow_pair: bool, keep_descriptor: bool,
+    report_unreadable_root: bool,
     callback: impl FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control,
 ) -> Result<i32, u32> {
     if flags & !(FTW_PHYS | FTW_MOUNT | FTW_CHDIR | FTW_DEPTH | FTW_XDEV) != 0 || root.contains(&0) {
@@ -110,6 +114,7 @@ fn traverse(
     let (path, position) = WalkPath::new(root, cwd)?;
     let mut walker = Walker {
         path, flags, follow_root, root_end: position.end, callback, root_device: 0, keep_descriptor,
+        report_unreadable_root,
         allow_long: allow_pair && flags & FTW_CHDIR == 0,
         levels: Buffer::new(), directory: None,
     };
@@ -205,6 +210,7 @@ struct Walker<F> {
     root_device: u32,
     allow_long: bool,
     keep_descriptor: bool,
+    report_unreadable_root: bool,
     // The active directory is the last level. Its ancestors have saved cookies.
     levels: Buffer<Level>,
     directory: Option<Directory>,
@@ -349,7 +355,9 @@ impl<F: FnMut(&CStr, &Stat, Visit, Location, Target<'_>) -> Control> Walker<F> {
         }
         let directory = match opened {
             Ok(directory) => directory,
-            Err(EACCES) if !self.levels.is_empty() => return self.report(path, &info, Visit::Unreadable, None),
+            Err(EACCES) if self.report_unreadable_root || !self.levels.is_empty() => {
+                return self.report(path, &info, Visit::Unreadable, None);
+            }
             Err(error) => return Err(error),
         };
         if relative {

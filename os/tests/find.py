@@ -52,6 +52,9 @@ cases = [
     (b"find -L /tree -mount \\( -name sub -o -name alias \\) -prune -o -name mount -print", b"", 0),
     (b"find /missing /tree/a.TXT", b"find: /missing: cannot walk\n/tree/a.TXT\n", 1),
     (b"find /tree -name", b"find: -name: invalid expression\n", 1),
+    (b"programs-probe --unprivileged-directories",
+     b"/locked\npruned:0\n/locked\nfind: /locked: cannot read directory\n"
+     b"depth:1\nfind: /locked/child: cannot walk\ninaccessible:1\n", 0),
 ]
 batch_names = [f"batch/{i:02d}-" + "a" * 89 for i in range(56)]
 cases.append((b"find /batch -type f -exec printf '%s\\n' '{}' +",
@@ -77,10 +80,20 @@ with TemporaryDirectory() as directory:
     events = path / "events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin")
-        for name in ("find", "ln", "mkdir", "printf", "sh", "test"):
+        for name in ("find", "ln", "mkdir", "printf", "programs-probe", "sh", "test"):
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
         add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
         add(archive, "find-links", data=b"\n".join((*setup, b'ln -s "$component" via', b"")), mode=0o644)
+        add(archive, "locked", mode=0o700)
+        add(archive, "locked/child", data=b"", mode=0o644)
+        add(archive, "directories-work", mode=0o644, data=br"""
+find /locked -prune -print
+printf 'pruned:%s\n' "$?"
+find /locked -depth -prune -print
+printf 'depth:%s\n' "$?"
+find /locked/child -prune -print
+printf 'inaccessible:%s\n' "$?"
+""")
         add(archive, "etc")
         add(archive, "etc/passwd", data=b"root:x:0:0:root:/:/bin/sh\n", mode=0o644)
         add(archive, "etc/group", data=b"root:x:0:\n", mode=0o644)
