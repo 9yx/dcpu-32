@@ -2536,7 +2536,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(ENOTDIR);
         }
         let directory = match file {
-            Node::TmpDevice(..) => return Err(ENOTDIR),
+            Node::TmpDevice(..) | Node::RemoteDevice(..) => return Err(ENOTDIR),
             Node::Tmp(node) => WorkingDirectory::Temporary(node),
             Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::Remote(file),
             Node::Archive(_) | Node::Remote(..) => {

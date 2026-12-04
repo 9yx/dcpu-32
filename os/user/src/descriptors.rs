@@ -303,6 +303,9 @@ impl OpenFiles {
     }
 
     fn release_remote_node(&mut self, node: Node) {
+        if let Node::RemoteDevice(_, inode, _) = node {
+            self.released_remote[inode.mount()] |= 1 << inode.index();
+        }
         if let Some(handle) = node.remote_handle() {
             let bit = 1 << handle.index();
             if node.is_pty() && node.pty_slave().is_none() {

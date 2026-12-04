@@ -683,11 +683,11 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
         if flags & O_DIRECTORY != 0 && !entry.is_directory() {
             return Err(ENOTDIR);
         }
-        if entry.is_socket() || entry.unix.is_some_and(|unix| unix.device.is_some()) {
+        if entry.is_socket() {
             return Err(crate::ENXIO);
         }
-        if entry.is_fifo() {
-            // A read-only fid pins FIFO metadata. The POSIX service owns pipe I/O.
+        if entry.is_special() {
+            // A read-only fid pins inode metadata. Data I/O takes a separate path.
             return if flags & (O_RDWR | O_WRONLY | O_TRUNC) == 0 { Ok(()) } else { Err(crate::ENXIO) };
         }
         let texfat_writable = file.linked && self.texfat_can_write_entry(file.parent, entry);

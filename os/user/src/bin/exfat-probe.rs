@@ -446,10 +446,10 @@ fn check_shared_mapping(path: &[u8], renamed: &[u8]) {
 fn check_socket(operation: &[u8]) {
     use dcpu32_user::{
         dirent::{DT_BLK, DT_CHR, DT_SOCK},
-        fstatat, mknodat,
+        fstatat, mknodat, unlinkat,
         socket::{accept, bind, connect, listen, socket, UnixAddress, AF_UNIX, SOCK_STREAM},
         stat::{S_IFBLK, S_IFCHR, S_IFSOCK},
-        ECONNREFUSED, ENXIO,
+        ECONNREFUSED, ENXIO, ESPIPE,
     };
 
     let mounted = stat(b"/storage/data/hello").is_ok();
@@ -460,8 +460,12 @@ fn check_socket(operation: &[u8]) {
         (&b"/socket-source"[..], &b"/socket-source/endpoint"[..],
          &b"/socket-copy"[..], &b"/socket-copy/endpoint"[..])
     };
-    let devices = [(b"char".as_slice(), S_IFCHR, 0x1234_5678, DT_CHR),
-                   (b"block".as_slice(), S_IFBLK, 0xffff_ffff, DT_BLK)];
+    let null = lstat(b"/dev/null").unwrap();
+    let entropy = lstat(b"/dev/urandom").unwrap();
+    let devices = [(b"char".as_slice(), S_IFCHR, null.st_rdev),
+                   (b"random".as_slice(), S_IFCHR, entropy.st_rdev),
+                   (b"unknown".as_slice(), S_IFCHR, 0x1234_5678),
+                   (b"block".as_slice(), S_IFBLK, 0xffff_ffff)];
     let original = UnixAddress::new(source).unwrap();
     if operation == b"--socket-source" {
         mkdir(source_dir, 0o755).unwrap();
@@ -479,7 +483,7 @@ fn check_socket(operation: &[u8]) {
         seteuid(1000).unwrap();
         assert_eq!(mknodat(directory, b"char", S_IFCHR | 0o640, devices[0].2), Err(dcpu32_user::EPERM));
         seteuid(0).unwrap();
-        for (name, kind, number, _) in devices {
+        for (name, kind, number) in devices {
             mknodat(directory, name, kind | 0o640, number).unwrap();
         }
         close(directory).unwrap();
@@ -490,7 +494,29 @@ fn check_socket(operation: &[u8]) {
     if operation == b"--socket-link" {
         linkat(directory, b"endpoint", directory, b"alias", 0).unwrap();
         linkat(directory, b"block", directory, b"block-alias", 0).unwrap();
+        let held = openat(directory, b"char", O_RDWR, 0).unwrap();
         renameat(directory, b"char", directory, b"char-renamed").unwrap();
+        let info = fstat(held).unwrap();
+        assert_eq!(fstatat(directory, b"char-renamed", 0).unwrap().st_ino, info.st_ino);
+        fchmod(held, 0o600).unwrap();
+        assert_eq!(fstatat(directory, b"char-renamed", 0).unwrap().st_mode, S_IFCHR | 0o600);
+        fchmod(held, 0o640).unwrap();
+        close(held).unwrap();
+
+        mknodat(directory, b"held", S_IFCHR | 0o640, null.st_rdev).unwrap();
+        let before = openat(directory, b"held", O_RDWR, 0).unwrap();
+        let inode = fstat(before).unwrap().st_ino;
+        let after = dup(before).unwrap();
+        close(before).unwrap();
+        unlinkat(directory, b"held", 0).unwrap();
+        let replaced = openat(directory, b"held", O_WRONLY | O_CREAT | O_EXCL, 0o600).unwrap();
+        assert_ne!(fstat(replaced).unwrap().st_ino, inode);
+        close(replaced).unwrap();
+        let removed = fstat(after).unwrap();
+        assert_eq!((removed.st_ino, removed.st_nlink, removed.st_rdev), (inode, 0, null.st_rdev));
+        assert_eq!(write(after, b"discard"), Ok(7));
+        assert_eq!(read(after, &mut [0; 8]), Ok(0));
+        close(after).unwrap();
     }
     let info = fstatat(directory, b"endpoint", 0).unwrap();
     assert_eq!(info.st_mode, S_IFSOCK | 0o760);
@@ -499,11 +525,32 @@ fn check_socket(operation: &[u8]) {
     assert_ne!(info.st_ino, lstat(source).unwrap().st_ino);
     assert_eq!(fstatat(directory, b"alias", 0).unwrap().st_ino, info.st_ino);
     assert_eq!(open(copy, O_RDONLY), Err(ENXIO));
-    for (name, kind, number, _) in devices {
-        let target = if kind == S_IFCHR { b"char-renamed".as_slice() } else { name };
+    for (name, kind, number) in devices {
+        let target = if name == b"char" { b"char-renamed".as_slice() } else { name };
         let stat = fstatat(directory, target, 0).unwrap();
         assert_eq!((stat.st_mode, stat.st_rdev, stat.st_size, stat.st_blocks), (kind | 0o640, number, 0, 0));
-        assert_eq!(openat(directory, target, O_RDONLY, 0), Err(ENXIO));
+        match name {
+            b"char" => {
+                let fd = openat(directory, target, O_RDWR, 0).unwrap();
+                assert_eq!(fstat(fd).unwrap().st_ino, stat.st_ino);
+                assert_ne!(fstat(fd).unwrap().st_dev, null.st_dev);
+                assert_eq!(lseek(fd, 0, SEEK_SET), Err(ESPIPE));
+                assert_eq!(write(fd, b"discard"), Ok(7));
+                assert_eq!(read(fd, &mut [0; 8]), Ok(0));
+                close(fd).unwrap();
+                // Exceed the capacity of either mount's open-file table.
+                for _ in 0..40 {
+                    close(openat(directory, target, O_RDONLY, 0).unwrap()).unwrap();
+                }
+            }
+            b"random" => {
+                assert_eq!(openat(directory, target, O_WRONLY, 0), Err(EACCES));
+                let fd = openat(directory, target, O_RDONLY, 0).unwrap();
+                assert_eq!(read(fd, &mut [0; 16]), Ok(16));
+                close(fd).unwrap();
+            }
+            _ => assert_eq!(openat(directory, target, O_RDONLY, 0), Err(ENXIO)),
+        }
         if kind == S_IFBLK {
             let alias = fstatat(directory, b"block-alias", 0).unwrap();
             assert_eq!((alias.st_ino, alias.st_rdev, alias.st_nlink), (stat.st_ino, number, 2));
@@ -516,13 +563,13 @@ fn check_socket(operation: &[u8]) {
             assert_eq!(entry[0].d_type, DT_SOCK);
             assert_eq!(entry[0].d_ino, info.st_ino);
             seen += 1;
-        } else if matches!(entry[0].name(), b"char-renamed" | b"block" | b"block-alias") {
-            let kind = if entry[0].name() == b"char-renamed" { DT_CHR } else { DT_BLK };
+        } else if matches!(entry[0].name(), b"char-renamed" | b"random" | b"unknown" | b"block" | b"block-alias") {
+            let kind = if matches!(entry[0].name(), b"block" | b"block-alias") { DT_BLK } else { DT_CHR };
             assert_eq!(entry[0].d_type, kind);
             seen += 1;
         }
     }
-    assert_eq!(seen, 5);
+    assert_eq!(seen, 7);
     close(directory).unwrap();
 
     let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
