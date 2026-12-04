@@ -2072,6 +2072,9 @@ cd /tmp
 check-cwd --deep-cp
 check-cwd --arguments "$?"
 rm -R deep-src deep-dst
+check-cwd --copy-socket
+check-cwd --arguments "$?"
+rm -R socket-src socket-dst
 mkdir -p link-source/sub external
 cp /short external/file
 ln -s ../../external link-source/sub/alias
@@ -2170,7 +2173,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
             })
             commands = b"sh /copy-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /copy-main\n[0]\n/tmp\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
+            expected = (b"$ sh /copy-main\n[0]\n[0]\n/tmp\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
                         b"cp: regular: source and destination are the same file\n[1]\n/tmp\n"
                         b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
                         b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n"
@@ -2180,7 +2183,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
                         b"cp: back: directory cycle\n[1]\n/tmp\n$ exit\n")
             for image in shell_images:
                 expect(run(image, copy_volume, 425_000_000, "--events", events), expected)
-            print("POSIX cp passed with streaming, metadata, safe overwrites, deep trees, and logical links")
+            print("POSIX cp passed with streaming, metadata, safe overwrites, deep trees, sockets, and logical links")
             printf_main = br"""
 printf '%3$s:%1$03d:%%\n' 7 unused three 2
 printf '%s|%.2s|%02d\n' one words 0x10 tail

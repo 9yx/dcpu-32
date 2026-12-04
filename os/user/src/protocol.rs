@@ -169,7 +169,8 @@ pub(crate) const FILE_LOCK: u32 = 90;
 pub(crate) const STATVFS_FETCH: u32 = 91;
 pub(crate) const FSTATVFS: u32 = 92;
 pub(crate) const GETDENTS_WIDE: u32 = 93;
-pub(crate) const MKFIFOAT: u32 = 94;
+// The second argument is zero for the original mkfifoat request.
+pub(crate) const MKSPECIALAT: u32 = 94;
 // Exchange an unterminated pathname for its NUL-terminated absolute name.
 pub(crate) const REALPATH: u32 = 95;
 pub(crate) const REALPATH_ALLOW_MISSING: u32 = 1 << 16;

@@ -6,6 +6,49 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 
 dcpu32_programs::entry!(run);
 
+fn check_socket_copy() -> i32 {
+    use dcpu32_user::{
+        chmod, close, lstat, seteuid,
+        socket::{bind, connect, getpeername, listen, socket, UnixAddress, AF_UNIX, SOCK_STREAM},
+        stat::{S_IFMT, S_IFSOCK},
+        ECONNREFUSED, ENOTCONN,
+    };
+
+    seteuid(1000).unwrap();
+    mkdir(b"socket-src", 0o700).unwrap();
+    let source = UnixAddress::new(b"socket-src/endpoint").unwrap();
+    let target = UnixAddress::new(b"socket-dst/endpoint").unwrap();
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind(listener, &source).unwrap();
+    listen(listener, 1).unwrap();
+    chmod(source.path().unwrap(), 0o760).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        let _ = execve(b"/bin/cp", &[b"cp", b"-Rp", b"socket-src", b"socket-dst"], &[]);
+        exit(126);
+    }
+    if waitpid(child, 0).unwrap().1 != 0 {
+        return 1;
+    }
+    let original = lstat(source.path().unwrap()).unwrap();
+    let copy = lstat(target.path().unwrap()).unwrap();
+    assert_eq!(copy.st_mode & (S_IFMT | 0o777), S_IFSOCK | 0o760);
+    assert_eq!((copy.st_uid, copy.st_gid), (original.st_uid, original.st_gid));
+    assert_ne!(copy.st_ino, original.st_ino);
+    let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let _ = connect(client, &target);
+    assert!(matches!(getpeername(client), Err(ENOTCONN)));
+    close(client).unwrap();
+    let client = socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let absolute = UnixAddress::new(b"/tmp/socket-dst/endpoint").unwrap();
+    assert_eq!(connect(client, &absolute), Err(ECONNREFUSED));
+    connect(client, &source).unwrap();
+    close(client).unwrap();
+    close(listener).unwrap();
+    0
+}
+
 fn check_deep_copy() -> i32 {
     use dcpu32_user::{
         close, dup2, mkdirat, openat, seteuid, AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
@@ -396,6 +439,9 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     if option == Some(b"--deep-cp") {
         return check_deep_copy();
+    }
+    if option == Some(b"--copy-socket") {
+        return check_socket_copy();
     }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};

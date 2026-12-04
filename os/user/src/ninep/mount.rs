@@ -10,7 +10,7 @@ use crate::{
     config::{signed_file_size_bits, VolumeLimit},
     credentials::FileAccess,
     dirent::{DirEntry, DIRENT_BYTES, NAME_MAX},
-    filesystem::{LinkSource, LookupHandle, LookupMetadata, MetadataChange, Node, RemoteEntry, RemoteObject, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
+    filesystem::{LinkSource, LookupHandle, LookupMetadata, MetadataChange, Node, RemoteEntry, RemoteObject, SpecialFile, TemporaryPort, DEV_MOUNT, DEV_PREFIX, DEV_MOUNT_ID},
     pathname::AbsolutePath,
     protocol::{ABSOLUTE_MEMBER_MAX, PATH_MAX},
     server::{ArchivePort, RemoteHandle},
@@ -388,6 +388,22 @@ impl<'a> ArchiveMount<'a> {
         }
         Ok(&output[result?..])
     }
+
+    fn create_special(
+        &mut self, entry: RemoteEntry<'_>, access: FileAccess, kind: SpecialFile,
+    ) -> Result<(), u32> {
+        self.root()?;
+        if !self.mutable_root {
+            return Err(EROFS);
+        }
+        self.with_entry_parent(entry, |mount, parent, name| {
+            match kind {
+                SpecialFile::Fifo => mount.client.mknod_fifo(parent, name, access.mode, access.gid)?,
+                SpecialFile::Socket => mount.client.mknod_socket(parent, name, access.mode, access.gid)?,
+            };
+            mount.own_new_entry(parent, name, access.uid, 0)
+        })
+    }
 }
 
 impl ArchivePort for ArchiveMount<'_> {
@@ -604,14 +620,11 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn create_fifo(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
-        self.root()?;
-        if !self.mutable_root {
-            return Err(EROFS);
-        }
-        self.with_entry_parent(entry, |mount, parent, name| {
-            mount.client.mknod_fifo(parent, name, access.mode, access.gid)?;
-            mount.own_new_entry(parent, name, access.uid, 0)
-        })
+        self.create_special(entry, access, SpecialFile::Fifo)
+    }
+
+    fn create_socket(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
+        self.create_special(entry, access, SpecialFile::Socket)
     }
 
     fn symlink(&mut self, entry: RemoteEntry<'_>, target: &[u8], access: FileAccess) -> Result<(), u32> {

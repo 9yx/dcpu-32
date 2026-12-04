@@ -963,7 +963,13 @@ pub fn mkfifo(path: &[u8], mode: u32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn mkfifoat(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
-    path_at(MKFIFOAT, dirfd, path, mode, 0).map(|_| ())
+    path_at(MKSPECIALAT, dirfd, path, mode, 0).map(|_| ())
+}
+
+/// Create a filesystem socket node with no bound endpoint.
+#[cfg(target_arch = "dcpu32")]
+pub fn mk_socket_at(dirfd: i32, path: &[u8], mode: u32) -> Result<(), u32> {
+    path_at(MKSPECIALAT, dirfd, path, mode, crate::stat::S_IFSOCK).map(|_| ())
 }
 
 /// Create an XSI FIFO using the current working directory for a relative path.

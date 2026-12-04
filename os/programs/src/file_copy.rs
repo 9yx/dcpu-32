@@ -3,12 +3,12 @@ use crate::io::{diagnostic, read_confirmation, write_all};
 use dcpu32_user::{
     allocator::Buffer, close, dirent::{DirEntry, directory_position}, fchmod, fchmodat, fchown, fcntl,
     fchownat, fstat, fstatat, ftruncate, futimens,
-    lseek, mkfifoat, mkdirat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
+    lseek, mk_socket_at, mkfifoat, mkdirat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
     AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
     F_DUPFD_CLOEXEC,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
     SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
-    stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
+    stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, S_ISGID, S_ISUID},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,7 +159,7 @@ impl Copier {
             }
             S_IFDIR => Err(Error::SourceDirectory),
             S_IFLNK if !follow => self.symbolic(pair, src, dst).map(|()| None),
-            S_IFIFO if self.options.recursive => self.fifo(pair, src, dst).map(|()| None),
+            S_IFIFO | S_IFSOCK if self.options.recursive => self.special(pair, src, dst).map(|()| None),
             _ => Err(Error::Unsupported),
         }
     }
@@ -445,11 +445,16 @@ impl Copier {
         Ok(())
     }
 
-    fn fifo(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
+    fn special(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
         if dst.is_some() && self.options.interactive && !approve(pair.target)? {
             return Ok(());
         }
-        mkfifoat(pair.target_dir, pair.target, self.permissions(src))?;
+        let mode = self.permissions(src);
+        if src.st_mode & S_IFMT == S_IFSOCK {
+            mk_socket_at(pair.target_dir, pair.target, mode)?;
+        } else {
+            mkfifoat(pair.target_dir, pair.target, mode)?;
+        }
         if self.options.preserve {
             let flags = AT_SYMLINK_NOFOLLOW;
             let mut mode = src.st_mode & 0o7777;

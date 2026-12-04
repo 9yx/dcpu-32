@@ -5,7 +5,7 @@ use crate::{
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
     exec::ExecTransfer,
-    filesystem::{FileSystem, Node, RemoteObject},
+    filesystem::{FileSystem, Node, RemoteObject, SpecialFile},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
     pty::PtyControl,
@@ -512,7 +512,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Allocation and free-space accounting both need the references
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
-        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKFIFOAT | OPENAT
+        let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKSPECIALAT | OPENAT
             | TMPFILE | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.transfers[endpoint_slot].endpoint == caller
                 && self.transfers[endpoint_slot].process == process_id
@@ -576,7 +576,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
-            | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKFIFOAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
+            | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
@@ -1770,7 +1770,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             PWRITE_VECTOR if header == PWRITE_VECTOR => self.positioned_vector_offset(caller, false)
                 .and_then(|offset| self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, Some(offset), &mut put)),
             TMPFILE if request == [TMPFILE, 0, 0, 0] => self.open_temporary_file(),
-            op @ (OPENAT | MKDIRAT | MKFIFOAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
+            op @ (OPENAT | MKDIRAT | MKSPECIALAT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
                 | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
                 if header == op || op == FCHOWNAT =>
             {
@@ -2189,7 +2189,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let first = u32::from_le_bytes(input[..4].try_into().unwrap());
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
-        if path.contains(&0) || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN) && second != 0) {
+        if path.contains(&0)
+            || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | MKSPECIALAT) && second != 0)
+        {
             return Err(EINVAL);
         }
         if matches!(op, SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE) {
@@ -2241,9 +2243,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     fs.mkdir(found, self.credentials, first, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
                 })
             }
-            MKFIFOAT => {
+            MKSPECIALAT => {
+                let kind = match second {
+                    0 => SpecialFile::Fifo,
+                    S_IFSOCK => SpecialFile::Socket,
+                    _ => return Err(EINVAL),
+                };
                 pathname::with_entry(self.fs, &base, subject, path, FinalLink::Entry, |fs, found| {
-                    fs.mkfifo(found, self.credentials, first, || self.files.tmp_pins() | self.process_pins).map(|()| 0)
+                    fs.make_special(found, self.credentials, first, kind,
+                        || self.files.tmp_pins() | self.process_pins).map(|()| 0)
                 })
             }
             UNLINKAT if first & !AT_REMOVEDIR == 0 => {
@@ -4010,7 +4018,7 @@ mod tests {
             server.request_for_process(endpoint, 1, request, |_| panic!(), |_| panic!())
         };
         assert_eq!(call(&mut server, 1, [GETPID, 0, 0, 0]), Some([0, 1, 0, 0]));
-        assert_eq!(server.dispatch(4, [MKFIFOAT, AT_FDCWD as u32, 0, 14], |_| panic!(), |_| panic!()), [0; 4]);
+        assert_eq!(server.dispatch(4, [MKSPECIALAT, AT_FDCWD as u32, 0, 14], |_| panic!(), |_| panic!()), [0; 4]);
         let read_begin = [OPEN_BEGIN | 6 << 16, O_RDONLY | crate::O_CLOEXEC, 0, 0];
         let read_open = [OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), u32::from_le_bytes(*b"/f\0\0")];
         let write_open = [OPENAT, AT_FDCWD as u32, 0, 14];

@@ -134,6 +134,12 @@ pub struct MetadataChange {
     pub times: [TimeUpdate; 2],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SpecialFile {
+    Fifo,
+    Socket,
+}
+
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
     fn read_entropy(&mut self, _output: &mut [u8]) -> Result<(), u32> {
@@ -205,6 +211,9 @@ pub trait ArchivePort {
         Err(EROFS)
     }
     fn create_fifo(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
+        Err(EROFS)
+    }
+    fn create_socket(&mut self, _entry: RemoteEntry<'_>, _access: FileAccess) -> Result<(), u32> {
         Err(EROFS)
     }
     fn unlink(&mut self, _path: &[u8], _directory: bool) -> Result<(), u32> {
@@ -1060,8 +1069,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn mkfifo(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32, live: impl Fn() -> u32,
+    pub(crate) fn make_special(
+        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
+        kind: SpecialFile, live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let (node, parent, directory, name) = found.parts();
         if node.is_some() {
@@ -1073,11 +1083,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(mode, false, self.access(parent)?);
         if let Node::Tmp(directory) = parent {
-            self.temp().create_fifo_at(directory, name.basename()?, access, &live)
+            let name = name.basename()?;
+            match kind {
+                SpecialFile::Fifo => self.temp().create_fifo_at(directory, name, access, &live),
+                SpecialFile::Socket => self.temp().create_socket_at(directory, name, access, &live).map(|_| ()),
+            }
         } else if parent.is_device_mount() {
             Err(EROFS)
         } else {
-            self.mount(false)?.create_fifo(name.remote_entry()?, access)
+            let entry = name.remote_entry()?;
+            let mount = self.mount(false)?;
+            match kind {
+                SpecialFile::Fifo => mount.create_fifo(entry, access),
+                SpecialFile::Socket => mount.create_socket(entry, access),
+            }
         }
     }
 
