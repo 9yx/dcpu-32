@@ -247,7 +247,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     if let Node::Remote(stat, None) = self.files.file_ref(index).node {
                         if stat.st_dev == crate::pathname::mounts::MOUNT_DEVICE {
                             if !matches!(request[2], 0 | CLONE_NEWNS) { return Err(EINVAL); }
-                            self.unshare_fs(tid, pid);
+                            self.require_private_fs(tid, pid)?;
                             self.fs.mounts.assign(tid, pid, stat.st_ino as usize);
                             return Ok(0);
                         }
@@ -260,7 +260,8 @@ impl<D: BlockDevice> Server<'_, D> {
                         }
                     }
                 }
-                if request[2] != CLONE_NEWUTS {
+                let flags = request[2];
+                if flags == 0 || flags & !(CLONE_NEWUTS | CLONE_NEWNS) != 0 {
                     return Err(EINVAL);
                 }
                 let target = self.process_handle_pid(handle).ok_or(EINVAL)?;
@@ -268,7 +269,13 @@ impl<D: BlockDevice> Server<'_, D> {
                 if owner.pid != target || !owner.alive || crate::linux_process::pidfd_events(target)!=0 {
                     return Err(crate::ESRCH);
                 }
-                self.uts.assign(tid, pid, self.uts.group(target));
+                if flags & CLONE_NEWNS != 0 {
+                    self.require_private_fs(tid, pid)?;
+                    self.fs.mounts.assign(tid, pid, self.fs.mounts.group(target));
+                }
+                if flags & CLONE_NEWUTS != 0 {
+                    self.uts.assign(tid, pid, self.uts.group(target));
+                }
             }
             _ => return Err(EINVAL),
         }

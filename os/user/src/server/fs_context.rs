@@ -32,6 +32,16 @@ impl<D: BlockDevice> Server<'_, D> {
         self.fs_groups.register(parent, pid, table);
         self.fs_groups.register(child, pid, table);
     }
+    pub(super) fn require_private_fs(&self, tid: u32, pid: u32) -> Result<(), u32> {
+        let table = self.fs_groups.logical(tid, pid);
+        if self.fs_groups.members.iter().any(|member|
+            member.tid != 0 && member.tid != tid && member.table == table
+        ) {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     pub(super) fn unshare_fs(&mut self, tid: u32, pid: u32) {
         self.restore_fs();
         let slot = task_slot(tid).unwrap();

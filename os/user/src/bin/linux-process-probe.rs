@@ -131,10 +131,11 @@ fn mount_namespace_handles() {
     use dcpu32_user::linux_process::CLONE_NEWNS;
     const PATH: &[u8] = b"/proc/self/ns/mnt";
     let original = open(PATH, O_RDONLY).unwrap();
+    let parent = pidfd_open(dcpu32_user::getpid().unwrap() as i32, 0).unwrap();
     let before = fstat(original).unwrap();
     let child = dcpu32_user::fork().unwrap();
     if child == 0 {
-        unshare(CLONE_NEWNS).unwrap();
+        unshare(CLONE_NEWNS | CLONE_NEWUTS).unwrap();
         let private = open(PATH, O_RDONLY).unwrap();
         let changed = fstat(private).unwrap();
         assert_eq!(before.st_dev, changed.st_dev);
@@ -142,7 +143,9 @@ fn mount_namespace_handles() {
         let mut text = [0; 24];
         let n = readlink(PATH, &mut text).unwrap();
         assert!(text[..n].starts_with(b"mnt:["));
-        setns(original, CLONE_NEWNS).unwrap();
+        assert_eq!(setns(original, CLONE_NEWUTS), Err(dcpu32_user::EINVAL));
+        assert_eq!(setns(parent, 0), Err(dcpu32_user::EINVAL));
+        setns(parent, CLONE_NEWNS | CLONE_NEWUTS).unwrap();
         let restored = open(PATH, O_RDONLY).unwrap();
         assert_eq!(fstat(restored).unwrap().st_ino, before.st_ino);
         setns(private, 0).unwrap();
@@ -155,6 +158,7 @@ fn mount_namespace_handles() {
     assert_eq!(fstat(current).unwrap().st_ino, before.st_ino);
     close(current).unwrap();
     close(original).unwrap();
+    close(parent).unwrap();
 }
 
 fn run() -> i32 {
