@@ -20,6 +20,7 @@ extern "C" {
 #define W_OK 2
 #define R_OK 4
 /* Options available in both guest POSIX server profiles. */
+#define _POSIX_ADVISORY_INFO 202405L
 #define _POSIX_THREAD_ATTR_STACKADDR 202405L
 #define _POSIX_THREAD_ATTR_STACKSIZE 202405L
 #define _POSIX_SPIN_LOCKS 202405L
