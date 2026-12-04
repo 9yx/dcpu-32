@@ -152,9 +152,28 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             assert query[12:] == dns_question(b"large.test", 1)
             send_udp(reply(query, 0x8380), port)
             tcp_answer(peer, guest, query[12:])
+
+            ipv6 = socket.inet_pton(socket.AF_INET6, "2001:db8::9").hex().encode()
+            ipv6_owner = b".".join(bytes([digit]) for digit in reversed(ipv6)) + b".ip6.arpa"
+            for owner, target in [
+                (b"5.2.0.192.in-addr.arpa", b"\x04node\x04test\x00"),
+                (b"6.2.0.192.in-addr.arpa", b"\x06mapped\x04test\x00"),
+                (ipv6_owner, b"\x02v6\x04test\x00"),
+            ]:
+                port, query = receive_udp_query(peer, guest)
+                assert query[12:] == dns_question(owner, 12)
+                if owner.startswith(b"5."):
+                    # Ignore a malformed PTR with trailing RDATA, and then accept a compressed owner.
+                    send_udp(reply(query, 0x8180, [record(b"\xc0\x0c", 12, target + b"\x00")]), port)
+                send_udp(reply(query, 0x8180, [record(b"\xc0\x0c", 12, target)]), port)
+
+            for address, rcode in [(8, 3), (8, 0), (10, 2), (10, 2)]:
+                port, query = receive_udp_query(peer, guest)
+                assert query[12:] == dns_question(f"{address}.2.0.192.in-addr.arpa".encode(), 12)
+                send_udp(reply(query, 0x8180 | rcode), port)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX DNS over 9P complete\n" in out, (out, errors)
-print("Guest getaddrinfo passed hosts precedence, IPv4 configuration, DNS identity, CNAME, AAAA, NXDOMAIN and TCP fallback")
+print("Guest DNS passed hosts precedence, IPv4 configuration, DNS identity, CNAME, AAAA, NXDOMAIN, TCP fallback and PTR")

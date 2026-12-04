@@ -1,4 +1,4 @@
-//! Exercise the guest getaddrinfo ABI through Ethernet and the 9P resolver configuration.
+//! Exercise the guest resolver ABI through Ethernet and the 9P resolver configuration.
 #![cfg_attr(target_arch = "dcpu32", no_std)]
 #![cfg_attr(target_arch = "dcpu32", no_main)]
 
@@ -26,6 +26,8 @@ mod guest {
     unsafe extern "C" {
         fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const AddrInfo, out: *mut *mut AddrInfo) -> i32;
         fn freeaddrinfo(list: *mut AddrInfo);
+        fn getnameinfo(address: *const u8, len: u32, node: *mut c_char, nlen: u32,
+            service: *mut c_char, slen: u32, flags: i32) -> i32;
     }
 
     fn hints(family: i32, flags: i32) -> AddrInfo {
@@ -57,6 +59,32 @@ mod guest {
         ptr::null_mut()
     }
 
+    fn reverse(address: &[u8], flags: i32, expected: Result<&CStr, i32>) {
+        let mut host = [0; 256];
+        let status = unsafe {
+            getnameinfo(address.as_ptr(), address.len() as u32, host.as_mut_ptr(), host.len() as u32,
+                ptr::null_mut(), 0, flags)
+        };
+        assert_eq!(status, expected.err().unwrap_or(0));
+        if let Ok(name) = expected {
+            assert_eq!(unsafe { CStr::from_ptr(host.as_ptr()) }, name);
+        }
+    }
+
+    fn ipv4(address: [u8; 4]) -> [u8; 16] {
+        let mut socket = [0; 16];
+        socket[0] = 2;
+        socket[4..8].copy_from_slice(&address);
+        socket
+    }
+
+    fn ipv6(address: [u8; 16]) -> [u8; 28] {
+        let mut socket = [0; 28];
+        socket[0] = 10;
+        socket[8..24].copy_from_slice(&address);
+        socket
+    }
+
     fn run() -> i32 {
         const CANONNAME: i32 = 2;
         const ADDRCONFIG: i32 = 32;
@@ -73,10 +101,22 @@ mod guest {
             assert_eq!(dcpu32_user::ffi::pthread_create(&mut thread, ptr::null(), ipv6_lookup, ptr::null_mut()), 0);
             assert_eq!(dcpu32_user::ffi::pthread_join(thread, ptr::null_mut()), 0);
         }
-        let ipv4 = hints(2, 0);
-        assert_eq!(unsafe { getaddrinfo(c"missing.test".as_ptr(), ptr::null(), &ipv4, &mut missing) }, -2);
+        let ipv4_hints = hints(2, 0);
+        assert_eq!(unsafe { getaddrinfo(c"missing.test".as_ptr(), ptr::null(), &ipv4_hints, &mut missing) }, -2);
         assert!(missing.is_null());
         check(c"large.test", 2, CANONNAME, &[192, 0, 2, 9], c"large.test");
+
+        const NUMERICHOST: i32 = 1;
+        const NAMEREQD: i32 = 8;
+        reverse(&ipv4([10, 77, 0, 77]), NAMEREQD, Ok(c"files.test"));
+        reverse(&ipv4([192, 0, 2, 5]), NUMERICHOST, Ok(c"192.0.2.5"));
+        reverse(&ipv6([0; 16]), NAMEREQD, Err(-2));
+        reverse(&ipv4([192, 0, 2, 5]), NAMEREQD, Ok(c"node.test"));
+        reverse(&ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 192, 0, 2, 6]), NAMEREQD, Ok(c"mapped.test"));
+        reverse(&ipv6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]), NAMEREQD, Ok(c"v6.test"));
+        reverse(&ipv4([192, 0, 2, 8]), 0, Ok(c"192.0.2.8"));
+        reverse(&ipv4([192, 0, 2, 8]), NAMEREQD, Err(-2));
+        reverse(&ipv4([192, 0, 2, 10]), NAMEREQD, Err(-3));
 
         dcpu32_user::write(1, b"POSIX DNS over 9P complete
 ").unwrap();

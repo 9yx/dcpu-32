@@ -3,6 +3,7 @@ use core::{ffi::{c_char, c_int}, net::{IpAddr, Ipv4Addr, Ipv6Addr}, ptr};
 use super::{
     inet::{AddressText, AF_INET, AF_INET6},
     netdb::{lookup, resolve_error, EAI_BADFLAGS, EAI_FAMILY, EAI_NONAME,},
+    resolver::Resolver,
 };
 use crate::{hosts, services, EOVERFLOW};
 
@@ -28,20 +29,28 @@ impl Output {
     }
 }
 
+fn put_name(name: &[u8], key: IpAddr, flags: i32, out: &Output) -> Result<(), u32> {
+    if flags & NOFQDN != 0 && name.contains(&b'.') {
+        let identity = crate::utsname::uname()?;
+        return out.put(hosts::local_name(name, key, identity.nodename()));
+    }
+    out.put(name)
+}
+
 fn node_name(ip: IpAddr, scope: u32, flags: i32, out: &Output) -> Result<(), i32> {
     if flags & NUMERICHOST == 0 {
-        let key = hosts::lookup_address(ip);
-        if let Some(key) = key {
+        if let Some(key) = hosts::lookup_address(ip) {
             let found = lookup(b"/etc/hosts", |line| {
-                let Some(mut name) = hosts::name(line, key) else { return Ok(false); };
-                if flags & NOFQDN != 0 && name.contains(&b'.') {
-                    let identity = crate::utsname::uname()?;
-                    name = hosts::local_name(name, key, identity.nodename());
-                }
-                out.put(name)?;
+                let Some(name) = hosts::name(line, key) else { return Ok(false); };
+                put_name(name, key, flags, out)?;
                 Ok(true)
             }).map_err(resolve_error)?;
             if found { return Ok(()); }
+            match Resolver::configured()?.reverse(key) {
+                Ok(name) => return put_name(name.to_text(&mut [0; 255]), key, flags, out).map_err(resolve_error),
+                Err(EAI_NONAME) => (),
+                Err(error) => return Err(error),
+            }
         }
         if flags & NAMEREQD != 0 { return Err(EAI_NONAME); }
     }

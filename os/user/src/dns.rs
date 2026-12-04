@@ -25,6 +25,30 @@ impl Name {
         Some(name)
     }
 
+    pub fn reverse(address: IpAddr) -> Self {
+        let mut name = Self::ROOT;
+        match address {
+            IpAddr::V4(address) => {
+                for octet in address.octets().into_iter().rev() {
+                    let digits = [b'0' + octet / 100, b'0' + octet / 10 % 10, b'0' + octet % 10];
+                    let start = if octet >= 100 { 0 } else if octet >= 10 { 1 } else { 2 };
+                    name.append(&digits[start..]).unwrap();
+                }
+                name.append(b"in-addr").unwrap();
+            }
+            IpAddr::V6(address) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for octet in address.octets().into_iter().rev() {
+                    name.append(&[HEX[usize::from(octet & 15)]]).unwrap();
+                    name.append(&[HEX[usize::from(octet >> 4)]]).unwrap();
+                }
+                name.append(b"ip6").unwrap();
+            }
+        }
+        name.append(b"arpa").unwrap();
+        name
+    }
+
     fn append(&mut self, label: &[u8]) -> Option<()> {
         if !(1..=63).contains(&label.len())
             || !label.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -95,6 +119,7 @@ impl Name {
 #[repr(u16)]
 pub enum RecordType {
     A = 1,
+    Ptr = 12,
     Aaaa = 28,
 }
 
@@ -128,6 +153,7 @@ pub enum Response {
     Retry,
     Failure,
     Alias(Name),
+    Pointer(Name),
     Addresses(Addresses),
 }
 
@@ -157,6 +183,7 @@ pub fn response(packet: &[u8], id: u16, name: Name, kind: RecordType) -> Option<
     for _ in 0..=16 {
         let mut addresses = Addresses { canonical, addresses: [None; 16], len: 0 };
         let mut alias = None;
+        let mut pointer = None;
         let mut cursor = start;
         for _ in 0..records {
             let owner = Name::decode(packet, &mut cursor)?;
@@ -180,12 +207,24 @@ pub fn response(packet: &[u8], id: u16, name: Name, kind: RecordType) -> Option<
                 let address = match kind {
                     RecordType::A => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
                     RecordType::Aaaa => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
+                    RecordType::Ptr => {
+                        let mut position = start;
+                        let target = Name::decode(packet, &mut position)?;
+                        if position != cursor || target == Name::ROOT {
+                            return None;
+                        }
+                        pointer.get_or_insert(target);
+                        continue;
+                    }
                 };
                 if addresses.len < addresses.addresses.len() && !addresses.addresses[..addresses.len].contains(&Some(address)) {
                     addresses.addresses[addresses.len] = Some(address);
                     addresses.len += 1;
                 }
             }
+        }
+        if let Some(target) = pointer {
+            return Some(Response::Pointer(target));
         }
         if addresses.len != 0 {
             return Some(Response::Addresses(addresses));

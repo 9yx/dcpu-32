@@ -1,6 +1,6 @@
 //! DNS stub using guest sockets and the process's 9P-backed resolver configuration.
 
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
 use crate::{
     close,
@@ -70,14 +70,28 @@ impl Resolver {
         Ok(Self { servers })
     }
 
-    pub fn resolve(&self, mut name: Name, kind: RecordType) -> Result<Addresses, i32> {
+    pub fn resolve(&self, name: Name, kind: RecordType) -> Result<Addresses, i32> {
+        match self.lookup(name, kind)? {
+            Response::Addresses(addresses) => Ok(addresses),
+            _ => Err(EAI_FAIL),
+        }
+    }
+
+    pub fn reverse(&self, address: IpAddr) -> Result<Name, i32> {
+        match self.lookup(Name::reverse(address), RecordType::Ptr)? {
+            Response::Pointer(name) => Ok(name),
+            _ => Err(EAI_FAIL),
+        }
+    }
+
+    fn lookup(&self, mut name: Name, kind: RecordType) -> Result<Response, i32> {
         if self.servers[0].is_none() {
             return Err(EAI_NONAME);
         }
         let deadline = now()?.saturating_add(LOOKUP_US);
         for _ in 0..8 {
             match self.attempt(name, kind, deadline)? {
-                Response::Addresses(addresses) => return Ok(addresses),
+                answer @ (Response::Addresses(_) | Response::Pointer(_)) => return Ok(answer),
                 Response::Alias(alias) => name = alias,
                 _ => return Err(EAI_FAIL),
             }
@@ -93,7 +107,7 @@ impl Resolver {
                 remaining(attempt_deadline)?;
                 match exchange(SocketAddrV4::new(*address, DNS_PORT), name, kind, attempt_deadline) {
                     Ok(Response::NoName) => return Err(EAI_NONAME),
-                    Ok(answer @ (Response::Addresses(_) | Response::Alias(_))) => return Ok(answer),
+                    Ok(answer @ (Response::Addresses(_) | Response::Pointer(_) | Response::Alias(_))) => return Ok(answer),
                     Ok(Response::Failure) | Err(EAI_FAIL) => failure = EAI_FAIL,
                     Ok(Response::Retry | Response::Truncated) | Err(EAI_AGAIN) => (),
                     Err(error) => return Err(error),
