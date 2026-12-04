@@ -487,6 +487,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "tput"
+test = false
+bench = false
+
+[[bin]]
 name = "stty"
 test = false
 bench = false
