@@ -23,7 +23,7 @@ pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_
 use crate::{
     client::restart_deferred,
     protocol::{
-        READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
+        CANCELLABLE_IO, READ_PIPE, SHUTDOWN, SOCKET, SOCKETPAIR, SOCKET_ACCEPT, SOCKET_BIND, SOCKET_CONNECT,
         SOCKET_ACCEPT_FLAGS_SHIFT, SOCKET_CONNECT_WAIT, SOCKET_GETOPT, SOCKET_LISTEN, SOCKET_NAME, SOCKET_SETOPT,
         SOCKET_DISCONNECT, SOCKET_DONTWAIT, SOCKET_PEER, SOCKET_RECV, SOCKET_RECV_DEADLINE,
         SOCKET_RECV_FULL_LENGTH, SOCKET_SEND, SOCKET_SEND_CAPPED, SOCKET_SEND_EOR, SOCKET_SET_TIMEOUT,
@@ -409,8 +409,9 @@ pub fn connect_ipv6(fd: i32, address: SocketAddrV6) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn connect_raw(fd: i32, address: &[u8]) -> Result<(), u32> {
-    match call_read_buffer(SOCKET_CONNECT, fd as u32, address) {
-        Err(RESTART_DEFERRED) => restart_deferred(|| call([SOCKET_CONNECT_WAIT, fd as u32, 0, 0]))
+    crate::pthread::cancellation::pthread_testcancel();
+    match call_read_buffer(SOCKET_CONNECT | CANCELLABLE_IO, fd as u32, address) {
+        Err(RESTART_DEFERRED) => restart_deferred(|| call([SOCKET_CONNECT_WAIT | CANCELLABLE_IO, fd as u32, 0, 0]))
             .map(|_| ()),
         result => result.map(|_| ()),
     }
@@ -631,7 +632,8 @@ pub(crate) unsafe fn accept_raw(
     if flags & !SOCKET_FLAGS != 0 {
         return Err(EINVAL);
     }
-    let operation = SOCKET_ACCEPT | (flags << SOCKET_ACCEPT_FLAGS_SHIFT);
+    crate::pthread::cancellation::pthread_testcancel();
+    let operation = SOCKET_ACCEPT | CANCELLABLE_IO | (flags << SOCKET_ACCEPT_FLAGS_SHIFT);
     let [_, accepted, count, _] = restart_deferred(|| unsafe {
         call_buffer_words(operation, fd, address, capacity.min(ADDRESS_BYTES))
     })?;

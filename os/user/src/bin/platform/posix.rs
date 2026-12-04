@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
     deferred_priority_mask, deliver_queue_signal,
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_io_defer, defer_io_reply,
-    defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
+    defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, exchange_network_broker,
     ninep::{ArchiveMount, NetworkMount, Session, StandardDevices, TerminalConnection},
     notify_graphics_keyboard, notify_graphics_reset,
@@ -269,8 +269,10 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                         Some(ids) => reply_with_credentials(caller, ids),
                         None => reply_to_client(caller, words),
                     },
+                    None if server.has_interruptible_wait(caller) => {
+                        defer_io_reply(caller, defer_mode | dcpu32_os_abi::DEFER_INTERRUPTIBLE)
+                    }
                     None if defer_mode != 0 => defer_io_reply(caller, defer_mode),
-                    None if server.has_interruptible_wait(caller) => defer_interruptible_reply(caller),
                     None => defer_reply(caller),
                 };
                 if !sent {

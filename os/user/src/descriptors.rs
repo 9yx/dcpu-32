@@ -804,13 +804,9 @@ impl Descriptors {
     }
 
     pub(crate) fn accept(
-        &mut self, fd: u32, flags: u32, files: &mut OpenFiles,
+        &mut self, listener: usize, flags: u32, files: &mut OpenFiles,
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Option<Result<(u32, u32), u32>> {
-        let listener = match self.socket_index(fd) {
-            Ok(index) => index,
-            Err(errno) => return Some(Err(errno)),
-        };
         let socket = files.socket(listener);
         if socket.kind == SocketKind::Datagram {
             return Some(Err(crate::EOPNOTSUPP));

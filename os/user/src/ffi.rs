@@ -887,6 +887,7 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
     if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == crate::socket::AF_UNSPEC as u16 {
+        crate::pthread::cancellation::pthread_testcancel();
         return status_result(crate::socket::disconnect_datagram(fd));
     }
     if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {

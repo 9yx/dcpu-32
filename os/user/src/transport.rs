@@ -290,7 +290,7 @@ fn receive_event_identity(
 pub fn decode_io_defer(request: &mut Message) -> u32 {
     use crate::protocol::{
         CANCELLABLE_IO, FILE_LOCK, IO_WITH_PROGRESS, MQ_RECEIVE, MQ_SEND, MQ_TIMEDRECEIVE, MQ_TIMEDSEND, OPENAT, OPEN_CHUNK, PIPE_WRITE_CHUNK, POLL, READ, READ_BUFFER, READ_VECTOR,
-        SYSV_MSG_RECEIVE, SYSV_MSG_SEND, WRITE, WRITE_FILE_BUFFER, WRITE_VECTOR,
+        SOCKET_ACCEPT, SOCKET_CONNECT, SOCKET_CONNECT_WAIT, SYSV_MSG_RECEIVE, SYSV_MSG_SEND, WRITE, WRITE_FILE_BUFFER, WRITE_VECTOR,
     };
     let flags = request[0] & (CANCELLABLE_IO | IO_WITH_PROGRESS);
     let operation = (request[0] & 0xffff) & !flags;
@@ -300,7 +300,8 @@ pub fn decode_io_defer(request: &mut Message) -> u32 {
             DEFER_CANCELLABLE,
         CANCELLABLE_IO if matches!(operation, POLL | FILE_LOCK | SYSV_MSG_SEND | SYSV_MSG_RECEIVE) =>
             DEFER_CANCELLABLE | DEFER_INTERRUPTIBLE,
-        CANCELLABLE_IO if matches!(operation, MQ_SEND | MQ_RECEIVE | MQ_TIMEDSEND | MQ_TIMEDRECEIVE) =>
+        CANCELLABLE_IO if matches!(operation, MQ_SEND | MQ_RECEIVE | MQ_TIMEDSEND | MQ_TIMEDRECEIVE
+            | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT) =>
             DEFER_CANCELLABLE,
         IO_WITH_PROGRESS if writing => DEFER_CANCEL_RETURN,
         _ => return 0,
