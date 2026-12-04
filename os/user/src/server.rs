@@ -33,6 +33,7 @@ use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 
 mod ipc_snapshot;
+mod file_usage;
 mod locks;
 mod message_queues;
 pub use message_queues::MessageQueueService;
@@ -86,6 +87,7 @@ struct AcceptRequest {
 
 struct ProcessFiles {
     pid: u32,
+    alive: bool,
     descriptors: Descriptors,
     file_size: Rlimit,
     cwd: WorkingDirectory,
@@ -98,6 +100,7 @@ impl ProcessFiles {
     const fn new() -> Self {
         Self {
             pid: 0,
+            alive: false,
             descriptors: Descriptors::new(),
             file_size: Rlimit::UNLIMITED,
             cwd: WorkingDirectory::ROOT,
@@ -529,10 +532,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // only enter service after fork has installed their inherited table.
         if process.pid == 0 && process_id == slot as u32 + 1 {
             process.pid = process_id;
+            process.alive = true;
             process.descriptors.bind_console(slot);
         }
         if process.pid != process_id {
             return Some([EINVAL, 0, 0, 0]);
+        }
+        if operation == FILE_USAGE {
+            let credentials = process.credentials;
+            let cwd = process.cwd;
+            return Some(self.file_usage(caller, request, credentials, cwd).map_or_else(
+                |error| [error, 0, 0, 0], |length| [0, length, 0, 0],
+            ));
         }
         let fd = request[1];
         let immediate = match operation {
@@ -1139,6 +1150,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let process = &mut self.processes[slot];
             if process.pid == pid {
+                process.alive = false;
                 process.descriptors.close_all(&mut self.files);
                 if let Some(handle) = process.cwd.remote() {
                     self.fs.release_remote(handle);
@@ -1573,6 +1585,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.fs.release_remote(handle);
         }
         old.pid = child;
+        old.alive = true;
         old.descriptors = descriptors;
         old.file_size = file_size;
         old.cwd = cwd;

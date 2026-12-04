@@ -236,6 +236,10 @@ impl OpenFiles {
         self.sockets[index].as_mut().expect("open socket")
     }
 
+    pub(crate) fn socket_binding(&self, index: usize) -> Option<(u32, u64)> {
+        self.sockets[index].as_ref()?.binding.map(|(inode, _)| inode)
+    }
+
     fn bound_socket_index(&self, inode: (u32, u64)) -> Option<usize> {
         self.sockets.iter().position(|entry| entry.is_some_and(|socket| {
             !socket.accepted && socket.binding.is_some_and(|(bound, _)| bound == inode)
@@ -486,6 +490,10 @@ pub(crate) struct Descriptors {
 }
 
 impl Descriptors {
+    pub(crate) fn open_files(&self) -> impl Iterator<Item = OpenFile> + '_ {
+        self.slots.iter().flatten().copied()
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             slots: [None; OPEN_MAX],

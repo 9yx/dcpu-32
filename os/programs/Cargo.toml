@@ -432,6 +432,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "fuser"
+test = false
+bench = false
+
+[[bin]]
 name = "getconf"
 test = false
 bench = false
