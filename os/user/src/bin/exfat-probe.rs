@@ -1466,7 +1466,7 @@ fn check_placed_mount() -> i32 {
     let mut mounts = [0; MOUNT_POINTS_MAX];
     assert_eq!(
         mount_points(&mut mounts),
-        Ok(b"/\0/tmp\0/dev\0/storage/data\0/proc\0".as_slice())
+        Ok(b"/\0/tmp\0/dev\0/storage/data\0/proc\0/sys/fs/cgroup\0".as_slice())
     );
     fn contains(directory: &[u8], name: &[u8]) -> bool {
         let fd = open(directory, O_RDONLY | O_DIRECTORY).unwrap();

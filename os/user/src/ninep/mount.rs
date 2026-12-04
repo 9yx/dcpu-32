@@ -207,9 +207,9 @@ impl<'a> ArchiveMount<'a> {
         if entry.terminal { Ok(entry.file) } else { Err(EBADF) }
     }
 
-    fn check_open_flags(&self, flags: u32) -> Result<(), u32> {
+    fn check_open_flags(&self, flags: u32, stat:Stat) -> Result<(), u32> {
         let write = flags & (O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
-        if write && self.device != DEV_MOUNT_ID && !self.mutable_root { Err(EROFS) } else { Ok(()) }
+        if write && stat.st_dev!=super::boot::CGROUP_DEVICE && self.device != DEV_MOUNT_ID && !self.mutable_root { Err(EROFS) } else { Ok(()) }
     }
 
     fn open_file(
@@ -223,7 +223,7 @@ impl<'a> ArchiveMount<'a> {
         }
         let walked = self.walk(path)?;
         let live = self.mutable_root || self.root_is_exfat
-            || matches!(stat.st_dev, super::placed::DISK_DEVICE | super::boot::PROC_DEVICE);
+            || matches!(stat.st_dev, super::placed::DISK_DEVICE | super::boot::PROC_DEVICE | super::boot::CGROUP_DEVICE);
         let directory = directory.then(|| if live {
             Directory::Anchor(walked)
         } else {
@@ -450,6 +450,10 @@ impl ArchivePort for ArchiveMount<'_> {
     fn write_pty_input(&mut self, handle: RemoteHandle, input: &[u8]) -> Result<(Result<usize, u32>, u32), u32> {
         self.client.write_pty_input(self.file(handle)?.file, input)
     }
+    fn cgroup_mount(&mut self)->bool{
+        self.file_system_stats(RemoteObject::Path(b"sys/fs/cgroup")).is_ok_and(|s|s.kind==super::boot::CGROUP_MAGIC)
+    }
+
     fn boot_mount(&mut self, output: &mut [u8]) -> Result<(usize, bool), u32> {
         let root = self.root()?;
         self.client.boot_mount(root, output)
@@ -489,7 +493,7 @@ impl ArchivePort for ArchiveMount<'_> {
             return self.client.stat_fs(root)?.posix(ST_RDONLY | ST_NOSUID);
         }
         let stats = self.file_system_stats(object)?;
-        let flags = if matches!(stats.kind, super::boot::PROC_SUPER_MAGIC | super::boot::HOST_SUPER_MAGIC) {
+        let flags = if stats.kind==super::boot::CGROUP_MAGIC {ST_NOSUID} else if matches!(stats.kind, super::boot::PROC_SUPER_MAGIC | super::boot::HOST_SUPER_MAGIC) {
             ST_RDONLY | ST_NOSUID
         } else if matches!(stats.kind, super::USTAR_SUPER_MAGIC | super::placed::NAMESPACE_SUPER_MAGIC) {
             ST_RDONLY
@@ -508,7 +512,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn reopen(&mut self,handle:RemoteHandle, stat:Stat, flags:u32)->Result<RemoteHandle,u32>{
-        self.check_open_flags(flags)?;
+        self.check_open_flags(flags,stat)?;
         let slot=self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
         let held=self.client.hold_fid(self.file(handle)?.file.fid)?;
         let dir=(stat.st_mode&S_IFMT==S_IFDIR).then_some(Directory::Anchor(held));
@@ -547,12 +551,12 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn open_flags(&mut self, path: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
-        self.check_open_flags(flags)?;
+        self.check_open_flags(flags,stat)?;
         self.open_file(path, stat, stat.st_mode & S_IFMT == S_IFDIR, flags)
     }
 
     fn open_child(&mut self, parent: RemoteHandle, name: &[u8], stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
-        self.check_open_flags(flags)?;
+        self.check_open_flags(flags,stat)?;
         let Some(Directory::Anchor(anchor)) = self.file(parent)?.directory else { return Err(EBADF) };
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
         let (walked, qid) = self.walk_from(anchor, name)?;
@@ -587,7 +591,7 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn open_lookup(&mut self, target: LookupHandle, stat: Stat, flags: u32) -> Result<RemoteHandle, u32> {
-        self.check_open_flags(flags)?;
+        self.check_open_flags(flags,stat)?;
         let slot = self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
         let (walked, _) = self.walk_from(Fid(target.0), b"")?;
         let directory = (stat.st_mode & S_IFMT == S_IFDIR).then_some(Directory::Anchor(walked));
@@ -625,10 +629,8 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn create_directory(&mut self, entry: RemoteEntry<'_>, access: FileAccess) -> Result<(), u32> {
         self.root()?;
-        if !self.mutable_root {
-            return Err(EROFS);
-        }
         self.with_entry_parent(entry, |mount, parent, name| {
+            if !mount.mutable_root && mount.client.stat_fs(parent)?.kind!=super::boot::CGROUP_MAGIC{return Err(EROFS)}
             mount.client.mkdir(parent, name, access.mode, access.gid)?;
             mount.own_new_entry(parent, name, access.uid, crate::AT_REMOVEDIR)
         })
@@ -703,7 +705,7 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn writable_at(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
         if !self.mutable_root {
-            return Ok(false);
+            return self.file_system_stats(object).map(|s|s.kind==super::boot::CGROUP_MAGIC).or_else(|e|if matches!(e,38|crate::ENOTSUP){Ok(false)}else{Err(e)});
         }
         match ArchivePort::statvfs(self, object) {
             Ok(info) => Ok(info.f_flag & crate::statvfs::ST_RDONLY == 0),
@@ -834,10 +836,8 @@ impl ArchivePort for ArchiveMount<'_> {
     }
 
     fn write(&mut self, handle: RemoteHandle, offset: u64, input: &[u8]) -> Result<usize, u32> {
-        if self.device != DEV_MOUNT_ID && !self.mutable_root {
-            return Err(EROFS);
-        }
         let file = self.file(handle)?.file;
+        if self.device!=DEV_MOUNT_ID && !self.mutable_root && !super::boot::cgroup_inode(file.qid.path){return Err(EROFS)}
         if self.device == DEV_MOUNT_ID {
             return self.client.write(file, offset, input);
         }

@@ -3,6 +3,7 @@
 //! Launch and IPC constants shared by the image builder, kernel and userspace.
 
 pub mod capability;
+pub mod cgroup;
 pub mod process;
 pub mod process_control;
 pub mod seccomp;

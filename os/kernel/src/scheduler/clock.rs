@@ -17,13 +17,13 @@ pub(super) fn quantum_us(nice: i8) -> u32 {
 
 impl Context {
     pub(crate) fn clock_call(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
+        matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
             || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
     }
 
     pub(crate) fn changes_timer(&self) -> bool {
-        matches!(self.regs[EX], CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM | TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE)
+        matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_SLEEP_US | CLOCK_SET_REALTIME_US | ALARM | TIMER_SET_RELATIVE | TIMER_SET_ABSOLUTE)
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
             || matches!(self.regs[EX], WAKE_WORD | RELEASE_WORD)
     }
@@ -55,7 +55,7 @@ impl Kernel {
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.sleeping() || self.alarming != 0 || self.event_wait().is_some() || self.network_wait().is_some()
+        self.groups.deadline(self.clock_elapsed).is_some() || self.sleeping() || self.alarming != 0 || self.event_wait().is_some() || self.network_wait().is_some()
     }
 
     fn event_wait(&self) -> Option<Receive> {
@@ -84,6 +84,7 @@ impl Kernel {
         let elapsed = raw.wrapping_sub(self.clock_raw);
         self.clock_elapsed = self.clock_elapsed.saturating_add(elapsed);
         self.clock_raw = raw;
+        self.groups.refresh(self.clock_elapsed);
         self.realtime = self.realtime.saturating_add(elapsed);
         let mut sleep = self.sleeping;
         while sleep != 0 {
@@ -146,11 +147,12 @@ impl Kernel {
 
     pub fn dispatch_quantum(&self) -> u32 {
         let task = &self.tasks[self.current];
-        task.scheduling.dispatch_limit(task.nice)
+        self.group_quantum(task.scheduling.dispatch_limit(task.nice))
     }
 
     pub fn timer_delay(&self) -> u32 {
-        let mut delay = u64::from(self.dispatch_quantum());
+        let mut delay=u64::from(self.dispatch_quantum());
+        if let Some(deadline)=self.groups.deadline(self.clock_elapsed){delay=delay.min(deadline)}
         let mut sleep = self.sleeping;
         while sleep != 0 {
             let slot = sleep.trailing_zeros() as usize;

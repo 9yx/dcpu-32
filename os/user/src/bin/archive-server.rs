@@ -24,6 +24,7 @@ fn run() -> i32 {
     let rows = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_ROWS) };
     let exports = BootExports::new(disk::Disk::new(), &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
+        .with_cgroups(process::cgroup_control)
         .with_process_snapshot(process::snapshot, rows, false, process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages);
     let exports = match host_share::connect() {
         Ok(host) => exports.with_host(host),

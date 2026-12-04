@@ -72,10 +72,11 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     let changes_timer = syscall && frame.changes_timer();
     let waiting = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
     let timer_irq = cause == interrupts::EXTERNAL_IRQ && interrupts::service(kernel);
-    if !timer_irq && (kernel.has_deadlines() || (syscall && frame.clock_call())) {
+    if !timer_irq && (kernel.has_deadlines() || kernel.sample_group_clock() || (syscall && frame.clock_call())) {
         kernel.sample_clock(interrupts::now());
     }
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
+    unsafe {(&mut *memory).set_charge_group(kernel.billing_group())};
     // Memory operations are synchronous. Neither borrow escapes the trap.
     let write_user = move |root, address, bytes: &[u8]| unsafe { (&mut *memory).write_user(root, address, bytes) };
     match cause {

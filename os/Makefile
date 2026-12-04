@@ -488,13 +488,14 @@ virtio-9p-check: boot-9p-binaries image-tool emulator
 	"$(EMU)" run "$(OUT)/virtio-9p.bin" 50000000 --ram-mib 64 --disk-ro "$(OUT)/virtio-9p.ustar" --virtio-9p "$(OUT)/virtio-host" > "$(OUT)/virtio-9p.out"
 	grep -Fx 'POSIX over VirtIO-9p ok' "$(OUT)/virtio-9p.out"
 
-LINUX_PROBES := events file process inotify capability seccomp uring
+LINUX_PROBES := events file process inotify capability seccomp uring cgroup
 LINUX_CHECKS := $(addprefix linux-,$(addsuffix -check,$(LINUX_PROBES)))
 linux-seccomp-check: marker := Linux seccomp ok
 linux-capability-check: marker := Linux capabilities ok
 linux-events-check: marker := linux events ok
 linux-inotify-check: marker := Linux inotify ok
 linux-uring-check: marker := Linux io_uring ok
+linux-cgroup-check: marker := Linux cgroups ok
 linux-file-check: marker := Linux file interfaces ok
 linux-process-check: marker := Linux futex clone pidfd ok
 

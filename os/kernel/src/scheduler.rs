@@ -20,6 +20,7 @@ use dcpu32_os_abi::{
 };
 
 mod accounting;
+mod cgroup;
 mod cancellation;
 mod capability;
 mod seccomp;
@@ -168,6 +169,7 @@ enum JoinStatus {
 
 #[derive(Clone, Copy)]
 struct Task {
+    cgroup: u8,
     join: JoinStatus,
     stack_mapping: Option<(u32, u32)>,
     frame: Context,
@@ -202,6 +204,7 @@ struct Task {
 
 impl Task {
     const EMPTY: Self = Self {
+        cgroup: 0,
         join: JoinStatus::Joinable,
         stack_mapping: None,
         frame: Context::EMPTY,
@@ -330,6 +333,7 @@ enum Prepared {
 }
 
 pub struct Kernel {
+    groups: cgroup::Groups,
     filters: seccomp::Programs,
     tasks: [Task; MAX_TASKS],
     arguments: [ProcessArguments; MAX_TASKS],
@@ -376,6 +380,7 @@ pub struct Kernel {
 impl Kernel {
     pub const fn new() -> Self {
         Self {
+            groups:cgroup::Groups::new(),
             filters: seccomp::Programs::EMPTY,
             tasks: [Task::EMPTY; MAX_TASKS],
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
@@ -444,7 +449,8 @@ impl Kernel {
     }
 
     pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
-        while self.tasks[self.current].runnable() {
+        if self.tasks[self.current].runnable() && !self.eligible(self.current) {self.rotate();}
+        while self.eligible(self.current) {
             if self.deliver_user_signal(&mut write) {
                 return &mut self.tasks[self.current].frame;
             }
@@ -493,7 +499,7 @@ impl Kernel {
             return;
         }
         let after = self.current + 1..self.slot_end;
-        if let Some(slot) = after.chain(0..=self.current).find(|&slot| self.tasks[slot].runnable()) {
+        if let Some(slot) = after.chain(0..=self.current).find(|&slot| self.eligible(slot)) {
             self.current = slot;
         }
     }
@@ -929,6 +935,7 @@ impl Kernel {
         self.tasks[slot] = Task {
             pid,
             process_id: pid,
+            cgroup:self.cgroup_slot(parent),
             parent: self.tasks[parent].process_id,
             frame,
             state: State::ForkPending,
@@ -1392,6 +1399,9 @@ impl Kernel {
             }
             (op @ (dcpu32_os_abi::capability::GET | dcpu32_os_abi::capability::SET), caller) => {
                 self.capability_call(caller, op, frame.regs[A], frame.regs[B], &mut transfer);
+            }
+            (dcpu32_os_abi::cgroup::CALL, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                self.cgroup_call(caller,frame.regs[A],frame.payload(),&mut transfer);
             }
             (process_abi::MEMORY_PAGES, caller) => {
                 let mut pages = [0; 2];

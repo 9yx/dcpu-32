@@ -13,6 +13,12 @@ pub fn control(option: u32, words: [u32; 4]) -> Result<u32, u32> {
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
+#[cfg(target_arch="dcpu32")]
+pub fn cgroup_control(op:u32,group:u32,a:u32,b:u32)->Result<[u32;4],u32>{
+    let r=crate::transport::invoke(dcpu32_os_abi::cgroup::CALL,op,[group,a,b,0]);
+    if r.status==0 {Ok(r.words)}else{Err(r.words[0])}
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub fn proc_viewer() -> Result<u32, u32> {
     let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_VIEWER, 0, [0; 4]);

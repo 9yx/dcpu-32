@@ -158,6 +158,7 @@ impl Kernel {
             if !task.thread_alive() || self.mutex_priority_floor(slot).max(inherited[slot]) == 0 {
                 continue;
             }
+            if task.runnable() && !self.eligible(slot){continue}
             if task.runnable() {
                 if task.scheduling.order == 0 && self.mutex_priority_floor(slot) != 0 {
                     self.realtime_tail(slot);

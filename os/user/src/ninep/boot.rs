@@ -12,11 +12,16 @@ pub use host::{HostNodes, HostShare};
 pub(super) use host::{HOST_DEVICE, HOST_QID, HOST_SUPER_MAGIC};
 use host::HostNode;
 
+mod cgroup;
+use cgroup::{CgroupExport,CgroupNode};
+pub(super) use cgroup::{CGROUP_DEVICE,CGROUP_MAGIC};
+pub(super) const fn cgroup_inode(path:u64)->bool{path>>40==cgroup::CGROUP_QID>>40}
 mod proc;
 pub(super) use proc::{PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
 use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
 
-const MOUNT_COOKIE: u64 = (1 << 62) + 1;
+const SYS_COOKIE:u64=(1<<62)+1;
+const MOUNT_COOKIE: u64 = (1 << 62) + 2;
 const PROC_ROOT_COOKIE: u64 = 1 << 62;
 
 #[derive(Clone, Copy)]
@@ -24,6 +29,7 @@ pub enum BootNode<N> {
     Root(N),
     Tmp(ExportNode),
     Proc(ProcNode),
+    Cgroup(CgroupNode),
     Host(HostNode),
 }
 
@@ -36,6 +42,7 @@ pub struct BootTrees<'a, A: Tree> {
     mount_parent: Option<Qid>,
     tmp: TmpExport<'a>,
     proc: ProcExport<'a>,
+    cgroup:CgroupExport,
     case_insensitive: bool,
 }
 
@@ -60,9 +67,12 @@ impl<'a, A: Tree> BootTrees<'a, A> {
             mount_parent: None,
             tmp: TmpExport::new(ram, 0, 0, &[]),
             proc: ProcExport(None),
+            cgroup:CgroupExport::new(),
             case_insensitive: false,
         }
     }
+
+    pub fn with_cgroups(mut self, control: fn(u32,u32,u32,u32)->Result<[u32;4],u32>)->Self{self.cgroup.install(control);self}
 
     pub fn with_host(mut self, host: Option<HostShare<'a>>) -> Self {
         self.host = host;
@@ -111,6 +121,7 @@ impl<'a, A: Tree> BootTrees<'a, A> {
     }
 
     fn protect_mounts(&self, node: BootNode<A::Node>, name: &[u8]) -> Result<(), u32> {
+        if self.cgroup.mounted() && matches!(node,BootNode::Root(id) if self.is_root(id)) && mount_name(name,b"sys",self.case_insensitive){return Err(EBUSY)}
         if self.host.is_some() && matches!(node, BootNode::Root(id) if
             (self.is_root(id) && mount_name(name, b"mnt", self.case_insensitive)) ||
             (self.is_mount_parent(id) && mount_name(name, b"host", self.case_insensitive))) {
@@ -143,6 +154,7 @@ macro_rules! visit {
             BootNode::Root(id) => $self.root.$method(id $(, $arg)*),
             BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*),
             BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*),
+            BootNode::Cgroup(id) => $self.cgroup.$method(id $(, $arg)*),
             BootNode::Host(id) => $self.host.$borrow().expect("mounted host").$method(id $(, $arg)*),
         }
     };
@@ -154,6 +166,7 @@ macro_rules! remap {
             BootNode::Root(id) => $self.root.$method(id $(, $arg)*).map(BootNode::Root),
             BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*).map(BootNode::Tmp),
             BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*).map(BootNode::Proc),
+            BootNode::Cgroup(id) => $self.cgroup.$method(id $(, $arg)*).map(BootNode::Cgroup),
             BootNode::Host(id) => $self.host.as_mut().expect("mounted host").$method(id $(, $arg)*).map(BootNode::Host),
         }
     };
@@ -181,6 +194,9 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
 
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32> {
         match parent {
+            BootNode::Root(id) if self.cgroup.mounted() && self.is_root(id) && mount_name(name,b"sys",self.case_insensitive)=>Ok(BootNode::Cgroup(CgroupNode::Sys)),
+            BootNode::Cgroup(CgroupNode::Sys) if name==b".."=>self.root_node.map(BootNode::Root).ok_or(ENOENT),
+            BootNode::Cgroup(id)=>self.cgroup.walk(id,name).map(BootNode::Cgroup),
             BootNode::Root(id) if self.host.is_some() && self.is_root(id) && mount_name(name, b"mnt", self.case_insensitive) => self.mount_parent(),
             BootNode::Root(id) if self.is_mount_parent(id) && mount_name(name, b"host", self.case_insensitive) => Ok(BootNode::Host(HostNode::ROOT)),
             BootNode::Host(HostNode::Parent) if name == b".." => self.root_node.map(BootNode::Root).ok_or(ENOENT),
@@ -370,9 +386,11 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         &mut self, node: Self::Node, offset: u64, mut emit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
         match node {
+            BootNode::Cgroup(id)=>self.cgroup.visit_directory(id,offset,emit),
             BootNode::Host(id) => self.host.as_mut().expect("mounted host").visit_directory(id, offset, emit),
-            BootNode::Root(id) if self.has_proc_child(id) || (self.host.is_some() && (self.is_root(id) || self.is_mount_parent(id))) => {
+            BootNode::Root(id) if (self.is_root(id)&&self.cgroup.mounted()) || self.has_proc_child(id) || (self.host.is_some() && (self.is_root(id) || self.is_mount_parent(id))) => {
                 if offset == MOUNT_COOKIE { return Ok(()); }
+                let sys=self.is_root(id)&&self.cgroup.mounted();
                 let proc = self.has_proc_child(id);
                 let is_parent = self.is_mount_parent(id);
                 let mount = self.host.as_ref().and_then(|host| {
@@ -382,11 +400,11 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
                         Some((b"mnt".as_slice(), host.qid(HostNode::Parent)))
                     } else { None }
                 });
-                if offset != PROC_ROOT_COOKIE {
+                if offset < PROC_ROOT_COOKIE {
                     let mut stopped = false;
                     let insensitive = self.case_insensitive;
                     self.root.visit_directory(id, offset, |entry| {
-                        if (proc && proc_name(entry.name, insensitive)) ||
+                        if (sys && mount_name(entry.name,b"sys",insensitive)) || (proc && proc_name(entry.name, insensitive)) ||
                             mount.is_some_and(|(name, _)| mount_name(entry.name, name, insensitive)) { return true; }
                         stopped = !emit(entry);
                         !stopped
@@ -396,6 +414,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
                         qid: self.proc.qid(ProcNode::Root), next: PROC_ROOT_COOKIE, kind: DT_DIR, name: b"proc",
                     }) { return Ok(()); }
                 }
+                if sys && offset < SYS_COOKIE && !emit(DirectoryEntry{qid:self.cgroup.qid(CgroupNode::Sys),next:SYS_COOKIE,kind:DT_DIR,name:b"sys"}){return Ok(())}
                 if let Some((name, qid)) = mount {
                     emit(DirectoryEntry { qid, next: MOUNT_COOKIE, kind: DT_DIR, name });
                 }

@@ -31,6 +31,7 @@ pub enum BufferOperation<'a> {
     ReleaseWord { root: u32, address: u32, expected: u32, replacement: u32, physical: &'a mut u32 },
     WriteUser { root: u32, address: u32, bytes: &'a [u8] },
     NextUserMap { root: u32, page: u32, output: &'a mut [u32; 4] },
+    CgroupMemory{op:u32,slot:usize,parent:usize,arg:u32,output:&'a mut [u32;4]},
     MemoryPages(&'a mut [u32; 2]),
     ProcessPageCounts { root: u32, output: &'a mut [u32; 2] },
     CountUserPages { root: u32, output: &'a mut u32 },

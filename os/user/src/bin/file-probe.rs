@@ -800,7 +800,7 @@ fn check_volume(file: i32, path: &[u8]) {
     };
 
     let mut list = [0; MOUNT_POINTS_MAX];
-    let expected = if stat(b"/proc").is_ok() { b"/\0/tmp\0/dev\0/proc\0".as_slice() } else { b"/\0/tmp\0/dev\0" };
+    let expected = if stat(b"/sys/fs/cgroup").is_ok(){b"/\0/tmp\0/dev\0/proc\0/sys/fs/cgroup\0".as_slice()}else if stat(b"/proc").is_ok() { b"/\0/tmp\0/dev\0/proc\0".as_slice() } else { b"/\0/tmp\0/dev\0" };
     assert_eq!(mount_points(&mut list), Ok(expected));
     let mut short = [0xa5; 2];
     assert_eq!(mount_points(&mut short), Err(ERANGE));

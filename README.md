@@ -147,6 +147,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.md) |
 | [os](os/README.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.md#как-запускается-новая-программа) |
 | [io_uring](os/user/src/io_uring) / [очереди POSIX-службы](os/user/src/server/io_uring.rs) | Асинхронный ввод-вывод через sysmem, общий для потоков и процессов. [Гостевая проверка](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
+| [Контроллеры cgroups v2](os/kernel/src/scheduler/cgroup.rs) / [служба 9P](os/user/src/ninep/boot/cgroup.rs) | Ограничить CPU и память группы процессов через `/sys/fs/cgroup`. [Гостевой пример](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
 | [os/rootfs](os/rootfs/etc) | Файлы `/etc` штатного диска гостевой оболочки · [первый запуск](os/README.md#первый-запуск) |
 | [verification](verification/README.md) | Исполняемая модель Lean и доказанные свойства |
 

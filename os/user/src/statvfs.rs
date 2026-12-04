@@ -4,7 +4,7 @@ pub const ST_RDONLY: u32 = 1;
 pub const ST_NOSUID: u32 = 2;
 
 /// Buffer capacity for the current boot namespace's mount point list.
-pub const MOUNT_POINTS_MAX: usize = dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES + b"/\0/tmp\0/dev\0/proc\0".len();
+pub const MOUNT_POINTS_MAX: usize = dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES + b"/\0/tmp\0/dev\0/proc\0/sys/fs/cgroup\0".len();
 const _: () = assert!(MOUNT_POINTS_MAX <= dcpu32_os_abi::IO_BUFFER_MAX);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

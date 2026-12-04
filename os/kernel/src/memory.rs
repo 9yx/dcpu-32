@@ -113,6 +113,8 @@ impl ForkMemory {
         self.frames.configure(lower, self.limit);
     }
 
+    pub fn set_charge_group(&mut self, group:u8){self.frames.set_charge_group(group);}
+
     pub fn reserve_dma(&mut self, device: usize) -> Result<(), u32> {
         self.frames.reserve_dma(device)
     }
@@ -190,6 +192,7 @@ impl ForkMemory {
                 *output = ram.next_user_map(root, page, &self.frames)?;
                 Ok(())
             }
+            BufferOperation::CgroupMemory{op,slot,parent,arg,output}=>{*output=self.frames.cgroup_memory(op,slot,parent,arg)?;Ok(())},
             BufferOperation::MemoryPages(output) => {
                 *output = self.frames.memory_pages();
                 Ok(())

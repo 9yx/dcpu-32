@@ -352,3 +352,9 @@ bench = false
 name = "linux-proc-probe"
 test = false
 bench = false
+
+[[bin]]
+name = "linux-cgroup-probe"
+path = "src/bin/linux-cgroup-probe.rs"
+test = false
+bench = false

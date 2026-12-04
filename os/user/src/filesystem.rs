@@ -159,6 +159,7 @@ pub trait ArchivePort {
     }
 
     /// Copy the absolute storage mount path and report whether proc is mounted.
+    fn cgroup_mount(&mut self) -> bool {false}
     fn boot_mount(&mut self, _output: &mut [u8]) -> Result<(usize, bool), u32> {
         Err(crate::ENOTSUP)
     }
@@ -709,6 +710,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let entry = b"/proc\0";
                 output[end..end + entry.len()].copy_from_slice(entry);
                 end += entry.len();
+            }
+            if port.cgroup_mount() {
+                let entry=b"/sys/fs/cgroup\0";
+                output[end..end+entry.len()].copy_from_slice(entry);
+                end+=entry.len();
             }
         }
         Ok(end)

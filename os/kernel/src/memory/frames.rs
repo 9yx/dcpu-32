@@ -1,6 +1,6 @@
 //! Free board RAM allocation and reference counts for shared pages.
 use super::{file_end, PageGrant, ASID_LIMIT, EINVAL, ENOMEM, FRAME, PAGE};
-use dcpu32_os_abi::vm::FILE_MAPPING_SLOTS;
+use dcpu32_os_abi::{cgroup::GROUPS,vm::FILE_MAPPING_SLOTS};
 
 const PAGES: usize = (ASID_LIMIT / PAGE) as usize;
 const WORDS: usize = PAGES / u32::BITS as usize;
@@ -8,6 +8,12 @@ const CACHE_BUCKETS: usize = 8_192;
 const _: () = assert!(PAGES - 1 <= u16::MAX as usize);
 
 pub(super) struct FramePool {
+    charge_group: u8,
+    frame_group: [u8; PAGES],
+    parents: [u8; GROUPS],
+    // Zero encodes unlimited, so the boot frame pool stays in BSS.
+    limits: [u32; GROUPS],
+    charged: [u32; GROUPS],
     used: [u32; WORDS],
     // Zero denotes an ordinary frame. A shared frame stays shared at one reference.
     shared: [u32; PAGES],
@@ -43,6 +49,8 @@ pub(super) struct FramePool {
 impl FramePool {
     pub const fn new() -> Self {
         Self {
+            charge_group: 0, frame_group: [0; PAGES],
+            parents: [0; GROUPS], limits: [0; GROUPS], charged: [0; GROUPS],
             used: [0; WORDS], shared: [0; PAGES], mappings: [0; PAGES],
             leases: [0; FILE_MAPPING_SLOTS], read_only_leases: 0, borrowed_leases: 0,
             released_leases: 0, grant_tables: [0; PAGES],
@@ -61,6 +69,11 @@ impl FramePool {
         self.dma_reserved = 0;
         self.first = lower.div_ceil(PAGE).max(1);
         self.end = if lower == 0 || lower % PAGE != 0 { 0 } else { limit / PAGE };
+        self.charge_group = 0;
+        self.frame_group[..self.end as usize].fill(0);
+        self.parents.fill(0);
+        self.limits.fill(0);
+        self.charged.fill(0);
         self.shared[..self.end as usize].fill(0);
         self.mappings[..self.end as usize].fill(0);
         self.leases.fill(0);
@@ -116,8 +129,74 @@ impl FramePool {
         [self.end.saturating_sub(self.first) - reserved, self.available]
     }
 
+    pub fn set_charge_group(&mut self, group: u8) {
+        self.charge_group = group;
+    }
     pub fn available(&self) -> u32 {
-        self.available
+        let mut pages = self.available;
+        let mut group = self.charge_group as usize;
+        while group != 0 {
+            if let Some(limit) = self.limits[group].checked_sub(1) {
+                pages = pages.min(limit.saturating_sub(self.charged[group]));
+            }
+            group = self.parents[group] as usize;
+        }
+        pages
+    }
+    fn charge(&mut self, mut group: usize, allocate: bool) {
+        loop {
+            if allocate {
+                self.charged[group] += 1;
+            } else {
+                self.charged[group] -= 1;
+            }
+            if group == 0 {
+                break;
+            }
+            group = self.parents[group] as usize;
+        }
+    }
+    pub fn cgroup_memory(
+        &mut self,
+        op: u32,
+        slot: usize,
+        parent: usize,
+        arg: u32,
+    ) -> Result<[u32; 4], u32> {
+        use dcpu32_os_abi::cgroup::*;
+        if slot >= GROUPS || parent >= GROUPS {
+            return Err(EINVAL);
+        }
+        match op {
+            CREATE => {
+                self.parents[slot] = parent as u8;
+                self.limits[slot] = 0;
+                self.charged[slot] = 0;
+            }
+            REMOVE => {
+                // Shared pages can outlive every member. The parent already
+                // includes these charges. Transfer future uncharges to it.
+                if self.charged[slot] != 0 {
+                    for owner in &mut self.frame_group[self.first as usize..self.end as usize] {
+                        if *owner as usize == slot {
+                            *owner = parent as u8;
+                        }
+                    }
+                }
+                self.charged[slot] = 0;
+                self.parents[slot] = 0;
+                self.limits[slot] = 0;
+            }
+            MEMORY_SET => {
+                if arg < self.charged[slot] {
+                    return Err(16);
+                }
+                self.limits[slot] = arg.wrapping_add(1);
+            }
+            MEMORY_GET => {}
+            _ => return Err(EINVAL),
+        }
+        Ok([self.limits[slot].wrapping_sub(1), self.charged[slot], 0, 0])
     }
 
     pub fn contains(&self, address: u32) -> bool {
@@ -390,7 +469,7 @@ impl FramePool {
     }
 
     pub fn take(&mut self) -> Result<u32, u32> {
-        if self.available == 0 {
+        if self.available() == 0 {
             return Err(ENOMEM);
         }
         let mut word = (self.next / 32) as usize;
@@ -405,6 +484,8 @@ impl FramePool {
         self.used[word] |= 1 << bit;
         self.next = page + 1;
         self.available -= 1;
+        self.frame_group[page as usize] = self.charge_group;
+        self.charge(self.charge_group as usize, true);
         Ok(page * PAGE)
     }
 
@@ -426,6 +507,42 @@ impl FramePool {
             self.used[(page / 32) as usize] &= !(1 << (page % 32));
             self.next = self.next.min(page);
             self.available += 1;
+            self.charge(self.frame_group[page as usize] as usize, false);
+            self.frame_group[page as usize] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod cgroup_tests {
+    use super::*;
+    use dcpu32_os_abi::cgroup::*;
+    #[test]
+    fn hierarchical_limit_counts_physical_page_once_until_last_unmap() {
+        let mut pool = FramePool::new();
+        pool.configure(PAGE, PAGE * 16);
+        let family = 1;
+        let a = 2;
+        let b = 3;
+        for (group, parent) in [(family, 0), (a, family), (b, family)] {
+            pool.cgroup_memory(CREATE, group, parent, 0).unwrap();
+        }
+        pool.cgroup_memory(MEMORY_SET, family, 0, 2).unwrap();
+        pool.set_charge_group(a as u8);
+        let shared = pool.take().unwrap();
+        pool.set_shared(shared, true);
+        pool.retain_shared(shared);
+        pool.set_charge_group(b as u8);
+        let private = pool.take().unwrap();
+        assert_eq!(pool.cgroup_memory(MEMORY_GET, family, 0, 0).unwrap()[1], 2);
+        assert_eq!(pool.take(), Err(ENOMEM));
+        pool.release(shared);
+        assert_eq!(pool.take(), Err(ENOMEM));
+        pool.cgroup_memory(REMOVE, a, family, 0).unwrap();
+        pool.release(shared);
+        assert_eq!(pool.cgroup_memory(MEMORY_GET, family, 0, 0).unwrap()[1], 1);
+        assert_eq!(pool.available(), 1);
+        pool.release(private);
+        assert_eq!(pool.cgroup_memory(MEMORY_GET, family, 0, 0).unwrap()[1], 0);
     }
 }
