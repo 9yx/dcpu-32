@@ -41,6 +41,7 @@ extern "C" {
 #define _POSIX_THREAD_ROBUST_PRIO_INHERIT 202405L
 #define _POSIX_THREAD_PRIO_PROTECT 202405L
 #define _POSIX_THREAD_ROBUST_PRIO_PROTECT 202405L
+#define _XOPEN_CRYPT 1
 /* Guest selector values for sysconf. */
 #define _SC_2_C_BIND 1
 #define _SC_2_C_DEV 2
@@ -215,6 +216,8 @@ long fpathconf(int fd, int name);
 ssize_t write(int fd, const void *buf, size_t count);
 ssize_t read(int fd, void *buf, size_t count);
 void swab(const void *src, void *dest, ssize_t nbytes);
+char *crypt(const char *key, const char *salt);
+void encrypt(char block[64], int flag);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
 int gethostname(char *name, size_t namelen);

@@ -84,6 +84,7 @@ pub const SC_TIMER_MAX: i32 = 91;
 pub const SC_TTY_NAME_MAX: i32 = 93;
 pub const SC_TZNAME_MAX: i32 = 95;
 pub const SC_VERSION: i32 = 104;
+pub const SC_XOPEN_CRYPT: i32 = 105;
 pub const SC_XOPEN_VERSION: i32 = 112;
 pub const SEM_VALUE_MAX: u32 = i32::MAX as u32;
 
@@ -104,7 +105,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_HOST_NAME_MAX => HOST_NAME_MAX,
         SC_IOV_MAX => IO_VECTOR_MAX,
         SC_LOGIN_NAME_MAX => LOGIN_NAME_MAX,
-        SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
+        SC_JOB_CONTROL | SC_SAVED_IDS | SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN | SC_XOPEN_CRYPT => 1,
         SC_SPIN_LOCKS | SC_BARRIERS | SC_CPUTIME | SC_FSYNC | SC_MONOTONIC_CLOCK | SC_MEMLOCK | SC_MEMLOCK_RANGE
         | SC_SHARED_MEMORY_OBJECTS | SC_THREAD_ATTR_STACKADDR | SC_THREAD_ATTR_STACKSIZE
         | SC_READER_WRITER_LOCKS | SC_PRIORITY_SCHEDULING | SC_THREAD_PRIORITY_SCHEDULING
@@ -153,6 +154,8 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_FSYNC"), Some(SC_FSYNC));
         assert_eq!(sysconf(SC_FSYNC), Ok(Some(202405)));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
+        assert_eq!(sysconf_selector(b"_XOPEN_CRYPT"), Some(SC_XOPEN_CRYPT));
+        assert_eq!(sysconf(SC_XOPEN_CRYPT), Ok(Some(1)));
         assert_eq!(sysconf_selector(b"POSIX2_C_BIND"), Some(1));
         assert_eq!(sysconf_selector(b"HOST_NAME_MAX"), Some(SC_HOST_NAME_MAX));
         assert_eq!(sysconf(SC_HOST_NAME_MAX), Ok(Some(HOST_NAME_MAX as i32)));
@@ -211,6 +214,7 @@ mod tests {
             ("TTY_NAME_MAX", SC_TTY_NAME_MAX),
             ("TZNAME_MAX", SC_TZNAME_MAX),
             ("VERSION", SC_VERSION),
+            ("XOPEN_CRYPT", SC_XOPEN_CRYPT),
             ("XOPEN_VERSION", SC_XOPEN_VERSION),
         ] {
             let value = header.lines().find_map(|line| {

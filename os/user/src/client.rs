@@ -518,6 +518,7 @@ pub fn fork() -> Result<i32, u32> {
     if pid == 0 {
         crate::ffi::reset_stream_locks_in_child();
         crate::ffi::reset_random_lock_in_child();
+        crate::ffi::reset_crypt_lock_in_child();
         crate::ffi::reset_syslog_lock_in_child();
         crate::ffi::reset_catalog_lock_in_child();
         crate::dynamic::registry::reset_in_child();

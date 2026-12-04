@@ -199,6 +199,8 @@ pub const ECANCELED: u32 = 125;
 
 #[cfg(any(target_arch = "dcpu32", test))]
 mod client;
+#[cfg(any(target_arch = "dcpu32", test))]
+mod legacy_des;
 #[cfg(target_arch = "dcpu32")]
 pub mod time;
 #[cfg(target_arch = "dcpu32")]

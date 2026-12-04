@@ -15,6 +15,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+void setkey(const char *key);
 int rand(void);
 void srand(unsigned seed);
 long random(void);

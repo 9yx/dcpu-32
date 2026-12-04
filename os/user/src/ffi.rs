@@ -10,6 +10,8 @@ mod catgets;
 pub use catgets::{catclose, catgets, catopen};
 pub(crate) use catgets::reset_lock_in_child as reset_catalog_lock_in_child;
 mod command;
+mod crypt;
+pub(crate) use crypt::reset_lock_in_child as reset_crypt_lock_in_child;
 mod ctype;
 mod devctl;
 mod directory;
@@ -99,6 +101,7 @@ pub use calendar::{
     strftime_l, strptime, tzset, wcsftime, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
+pub use crypt::{crypt, encrypt, setkey};
 pub use ctype::*;
 pub use directory::*;
 pub(crate) use environment::caller_path;
