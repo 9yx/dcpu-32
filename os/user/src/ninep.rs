@@ -13,7 +13,6 @@ mod exfat;
 mod font_session;
 #[cfg(feature = "graphics")]
 mod gre_segments;
-#[cfg(feature = "graphics")]
 mod sysmem;
 #[cfg(feature = "graphics")]
 mod child_layers;

@@ -8,6 +8,8 @@ pub const BUFFERS: &[u8] = b"/dev/sysmem-buffers";
 pub const MONO1: u32 = 1;
 pub const XRGB8888: u32 = 2;
 pub const NV12: u32 = 4;
+/// Plain byte storage. Width is the visible byte count and height is one.
+pub const BYTES: u32 = 8;
 pub const HGC_SCANOUT: u32 = 1;
 pub const GPU_SCANOUT: u32 = 2;
 pub const GPU_CONTROL: &[u8] = b"/dev/sysmem-gpu";
@@ -22,6 +24,19 @@ pub(crate) const CREATE: u8 = 1;
 pub(crate) const PRESENT: u8 = 2;
 #[cfg(feature = "graphics")]
 pub(crate) const PRESENT_LAYER: u8 = 3;
+pub(crate) const BEGIN: u8 = 5;
+pub(crate) const INVITE: u8 = 6;
+pub(crate) const JOIN: u8 = 7;
+pub(crate) const ALLOCATE: u8 = 8;
+pub(crate) const GET_INFO: u8 = 9;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Access {
+    Read = 1,
+    ReadWrite = 3,
+}
+
 pub(crate) const CREATE_BYTES: usize = 37;
 pub(crate) const INFO_BYTES: usize = 36;
 
@@ -56,43 +71,55 @@ impl Constraints {
             formats: format, row_alignment: 1 }
     }
 
-    /// Intersect participant constraints and choose a deterministic linear layout.
+    pub const fn bytes(min: u32, max: u32) -> Self {
+        Self { width: (min, max), ..Self::exact(BYTES, 1, 1, 1) }
+    }
+
+    /// Retain the full feasible range until every participant has joined.
+    pub fn intersect(self, other: Self) -> Result<Self, u32> {
+        fn bounded(a: (u32, u32), b: (u32, u32)) -> Result<(u32, u32), u32> {
+            let low = a.0.max(b.0);
+            let high = a.1.min(b.1);
+            if a.0 == 0 || b.0 == 0 || low > high { return Err(EINVAL); }
+            Ok((low, high))
+        }
+        let formats = self.formats & other.formats & (MONO1 | XRGB8888 | NV12 | BYTES);
+        let row_alignment = self.row_alignment.max(other.row_alignment);
+        if formats == 0 || row_alignment > 4096 || !self.row_alignment.is_power_of_two()
+            || !other.row_alignment.is_power_of_two() {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            width: bounded(self.width, other.width)?,
+            height: bounded(self.height, other.height)?,
+            count: bounded(self.count, other.count)?,
+            formats, row_alignment,
+        })
+    }
+
     pub fn negotiate(self, other: Self) -> Result<Layout, u32> {
         self.negotiate_limit(other, MAX_COLLECTION_BYTES)
     }
 
     pub(crate) fn negotiate_limit(self, other: Self, max_bytes: u32) -> Result<Layout, u32> {
-        fn bounded(a: (u32, u32), b: (u32, u32), limit: u32) -> Option<(u32, u32)> {
-            let low = a.0.max(b.0);
-            let high = a.1.min(b.1).min(limit);
-            (a.0 != 0 && b.0 != 0 && low <= high).then_some((low, high))
-        }
-        let (width, max_width) = bounded(self.width, other.width, 4096).ok_or(EINVAL)?;
-        let (height, max_height) = bounded(self.height, other.height, 4096).ok_or(EINVAL)?;
-        let (count, _) = bounded(self.count, other.count, 8).ok_or(EINVAL)?;
-        if !self.row_alignment.is_power_of_two() || !other.row_alignment.is_power_of_two() {
-            return Err(EINVAL);
-        }
-        let alignment = self.row_alignment.max(other.row_alignment);
-        if alignment > 4096 {
-            return Err(EINVAL);
-        }
-        let formats = self.formats & other.formats;
-        for format in [MONO1, XRGB8888, NV12] {
-            if formats & format == 0 {
-                continue;
-            }
+        let common = self.intersect(other)?;
+        let count = common.count.0;
+        if count > 8 { return Err(EINVAL); }
+        for format in [MONO1, XRGB8888, NV12, BYTES] {
+            if common.formats & format == 0 { continue; }
+            let max_width = common.width.1.min(if format == BYTES { max_bytes } else { 4096 });
+            let max_height = common.height.1.min(if format == BYTES { 1 } else { 4096 });
+            let (width, height) = (common.width.0, common.height.0);
+            if width > max_width || height > max_height { continue; }
             let (width, height) = if format == NV12 { ((width + 1) & !1, (height + 1) & !1) }
                 else { (width, height) };
-            if width > max_width || height > max_height {
-                continue;
-            }
+            if width > max_width || height > max_height { continue; }
             let row = match format {
                 MONO1 => width.div_ceil(8),
                 XRGB8888 => width * 4,
                 _ => width,
             };
-            let stride = align(row, alignment).ok_or(EINVAL)?;
+            let stride = align(row, common.row_alignment).ok_or(EINVAL)?;
             let scanlines = if format == NV12 { height + height / 2 } else { height };
             let frame_bytes = stride.checked_mul(scanlines).ok_or(EINVAL)?;
             let buffer_pitch = align(frame_bytes, 4096).ok_or(EINVAL)?;
@@ -125,7 +152,7 @@ pub(crate) fn encode(bytes: &mut [u8], words: &[u32]) {
 #[cfg(target_arch = "dcpu32")]
 mod client {
     use super::*;
-    use crate::{EBADF, EIO, O_CLOEXEC, O_RDWR, close, open, read, vm, write};
+    use crate::{EACCES, EBADF, EIO, O_CLOEXEC, O_RDONLY, O_RDWR, close, open, read, vm, write};
 
     struct Fd(i32);
 
@@ -133,10 +160,118 @@ mod client {
         fn drop(&mut self) { let _ = close(self.0); }
     }
 
+    fn send(fd: &Fd, request: &[u8]) -> Result<(), u32> {
+        if write(fd.0, request)? != request.len() { return Err(EIO); }
+        Ok(())
+    }
+
+    fn receive<const N: usize>(fd: &Fd) -> Result<[u8; N], u32> {
+        let mut bytes = [0; N];
+        let mut at = 0;
+        while at < N {
+            let count = read(fd.0, &mut bytes[at..])?;
+            if count == 0 { return Err(EIO); }
+            at += count;
+        }
+        Ok(bytes)
+    }
+
+    fn constraints_words(c: Constraints) -> [u32; 8] {
+        [c.width.0, c.width.1, c.height.0, c.height.1, c.count.0, c.count.1, c.formats, c.row_alignment]
+    }
+
+    fn buffer_fd(mut id: u32, access: Access) -> Result<i32, u32> {
+        if id == 0 { return Err(EINVAL); }
+        let mut path = [0; BUFFERS.len() + 11];
+        let mut start = path.len();
+        while id != 0 {
+            start -= 1;
+            path[start] = b'0' + (id % 10) as u8;
+            id /= 10;
+        }
+        start -= 1;
+        path[start] = b'/';
+        start -= BUFFERS.len();
+        path[start..start + BUFFERS.len()].copy_from_slice(BUFFERS);
+        let flags = match access { Access::Read => O_RDONLY, Access::ReadWrite => O_RDWR };
+        open(&path[start..], flags | O_CLOEXEC)
+    }
+
+    /// A participant's independent control descriptor. A failed allocation or map can be retried.
+    pub struct PendingCollection {
+        control: Option<Fd>,
+        id: u32,
+    }
+
+    impl PendingCollection {
+        pub fn begin(constraints: Constraints) -> Result<Self, u32> {
+            let control = Fd(open(CONTROL, O_RDWR | O_CLOEXEC)?);
+            let mut request = [0; 33];
+            request[0] = BEGIN;
+            encode(&mut request[1..], &constraints_words(constraints));
+            send(&control, &request)?;
+            let id = u32::from_le_bytes(receive(&control)?);
+            if id == 0 { return Err(EIO); }
+            Ok(Self { control: Some(control), id })
+        }
+
+        pub fn id(&self) -> u32 { self.id }
+
+        pub fn invite(&self, pid: u32, access: Access) -> Result<(), u32> {
+            let mut request = [0; 9];
+            request[0] = INVITE;
+            encode(&mut request[1..], &[pid, access as u32]);
+            send(self.fd()?, &request)
+        }
+
+        /// Join using the caller's authenticated process identity.
+        pub fn join(id: u32, constraints: Constraints) -> Result<Self, u32> {
+            let control = Fd(open(CONTROL, O_RDWR | O_CLOEXEC)?);
+            let mut request = [0; 37];
+            request[0] = JOIN;
+            encode(&mut request[1..5], &[id]);
+            encode(&mut request[5..], &constraints_words(constraints));
+            send(&control, &request)?;
+            Ok(Self { control: Some(control), id })
+        }
+
+        pub fn allocate(&self) -> Result<(), u32> { send(self.fd()?, &[ALLOCATE]) }
+
+        /// Available to each joined participant after the creator successfully allocates.
+        pub fn map(&mut self, access: Access) -> Result<Collection, u32> {
+            let fd = self.fd()?;
+            send(fd, &[GET_INFO])?;
+            let (id, layout, mapping) = map_response(fd, 0, access)?;
+            let control = self.control.take().expect("map requires an open participant");
+            Ok(Collection { control, id, layout, mapping, access })
+        }
+
+        fn fd(&self) -> Result<&Fd, u32> { self.control.as_ref().ok_or(EBADF) }
+    }
+
+    fn map_response(control: &Fd, usage: u32, access: Access) -> Result<(u32, Layout, *mut u8), u32> {
+        let response = receive::<INFO_BYTES>(control)?;
+        let [id, format, width, height, count, stride, frame_bytes, buffer_pitch, bytes] = words(&response)?;
+        let layout = Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes };
+        let limit = if usage == GPU_SCANOUT { GPU_MAX_BYTES } else { MAX_COLLECTION_BYTES };
+        if id == 0 || count == 0 || frame_bytes > buffer_pitch || buffer_pitch % 4096 != 0
+            || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=limit).contains(&bytes) {
+            return Err(EIO);
+        }
+        let pixels = Fd(buffer_fd(id, access)?);
+        let protection = if access == Access::ReadWrite { vm::PROT_READ | vm::PROT_WRITE } else { vm::PROT_READ };
+        let mapping = unsafe {
+            vm::mmap(core::ptr::null_mut(), bytes as usize, protection, vm::MAP_SHARED, pixels.0, 0)
+        }?;
+        Ok((id, layout, mapping))
+    }
+
     pub struct Collection {
         control: Fd,
+        id: u32,
         mapping: *mut u8,
         layout: Layout,
+        access: Access,
     }
 
     impl Collection {
@@ -145,45 +280,28 @@ mod client {
             let control = Fd(open(path, O_RDWR | O_CLOEXEC)?);
             let mut request = [0; CREATE_BYTES];
             request[0] = CREATE;
-            encode(&mut request[1..], &[usage, constraints.width.0, constraints.width.1,
-                constraints.height.0, constraints.height.1, constraints.count.0, constraints.count.1,
-                constraints.formats, constraints.row_alignment]);
-            if write(control.0, &request)? != request.len() {
-                return Err(EIO);
-            }
-            let mut response = [0; INFO_BYTES];
-            let mut received = 0;
-            while received < response.len() {
-                let count = read(control.0, &mut response[received..])?;
-                if count == 0 { return Err(EIO); }
-                received += count;
-            }
-            let [id, format, width, height, count, stride, frame_bytes, buffer_pitch, bytes] = words(&response)?;
-            let layout = Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes };
-            if id == 0 || count == 0 || frame_bytes > buffer_pitch || buffer_pitch % 4096 != 0
-                || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=if usage == GPU_SCANOUT { GPU_MAX_BYTES } else { MAX_COLLECTION_BYTES }).contains(&bytes) {
-                return Err(EIO);
-            }
-            let mut path = [0; BUFFERS.len() + 11];
-            path[..BUFFERS.len()].copy_from_slice(BUFFERS);
-            path[BUFFERS.len()] = b'/';
-            let mut suffix = [0; 10];
-            let mut at = suffix.len();
-            let mut id = id;
-            while id != 0 {
-                at -= 1;
-                suffix[at] = b'0' + (id % 10) as u8;
-                id /= 10;
-            }
-            let start = BUFFERS.len() + 1;
-            let end = start + suffix.len() - at;
-            path[start..end].copy_from_slice(&suffix[at..]);
-            let pixels = Fd(open(&path[..end], O_RDWR | O_CLOEXEC)?);
-            let mapping = unsafe {
-                vm::mmap(core::ptr::null_mut(), bytes as usize, vm::PROT_READ | vm::PROT_WRITE,
-                    vm::MAP_SHARED, pixels.0, 0)
-            }?;
-            Ok(Self { control, mapping, layout })
+            encode(&mut request[1..5], &[usage]);
+            encode(&mut request[5..], &constraints_words(constraints));
+            send(&control, &request)?;
+            let access = Access::ReadWrite;
+            let (id, layout, mapping) = map_response(&control, usage, access)?;
+            Ok(Self { control, id, mapping, layout, access })
+        }
+
+        /// Open the participant's backing file for POSIX I/O. The caller owns the returned descriptor.
+        pub fn open_buffer(&self, access: Access) -> Result<i32, u32> { buffer_fd(self.id, access) }
+
+        /// Read bytes from the shared mapping, including updates from other processes.
+        pub fn read_range(&self, index: u32, start: usize, bytes: &mut [u8]) -> Result<(), u32> {
+            let offset = self.range_offset(index, start, bytes.len())?;
+            unsafe { crate::shared_ram::read_mapped(self.mapping as usize + offset, bytes) };
+            Ok(())
+        }
+
+        fn range_offset(&self, index: u32, start: usize, length: usize) -> Result<usize, u32> {
+            let size = self.layout.frame_bytes as usize;
+            if index >= self.layout.count || start > size || length > size - start { return Err(EINVAL); }
+            Ok(index as usize * self.layout.buffer_pitch as usize + start)
         }
 
         pub fn layout(&self) -> Layout { self.layout }
@@ -198,26 +316,9 @@ mod client {
 
         /// Update a region inside a single buffer, including an individual video plane.
         pub fn write_range(&mut self, index: u32, start: usize, bytes: &[u8]) -> Result<(), u32> {
-            let size = self.layout.frame_bytes as usize;
-            if index >= self.layout.count || start > size || bytes.len() > size - start {
-                return Err(EINVAL);
-            }
-            let offset = index as usize * self.layout.buffer_pitch as usize + start;
-            // Avoid manufacturing a uniquely borrowed Rust slice over shared pages.
-            let head = bytes.len().min(offset.wrapping_neg() & 3);
-            let (prefix, rest) = bytes.split_at(head);
-            for (at, &byte) in prefix.iter().enumerate() {
-                unsafe { self.mapping.add(offset + at).write_volatile(byte) };
-            }
-            let offset = offset + head;
-            let (words, tail) = rest.as_chunks::<4>();
-            for (at, word) in words.iter().enumerate() {
-                unsafe { self.mapping.add(offset + at * 4).cast::<u32>()
-                    .write_volatile(u32::from_le_bytes(*word)) };
-            }
-            for (at, &byte) in tail.iter().enumerate() {
-                unsafe { self.mapping.add(offset + words.len() * 4 + at).write_volatile(byte) };
-            }
+            if self.access != Access::ReadWrite { return Err(EACCES); }
+            let offset = self.range_offset(index, start, bytes.len())?;
+            unsafe { crate::shared_ram::write_mapped(self.mapping as usize + offset, bytes) };
             Ok(())
         }
 
@@ -261,4 +362,4 @@ mod client {
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub use client::Collection;
+pub use client::{Collection, PendingCollection};

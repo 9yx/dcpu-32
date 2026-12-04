@@ -33,10 +33,11 @@ static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyEx
 static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(
         StandardDevices::with_entropy(entropy::fill)
+            .with_sysmem(dcpu32_user::SharedRam::allocate)
             .with_clock(|| clock_gettime(CLOCK_REALTIME))
             .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) }),
         IO_BUFFER_MAX as u32,
-    );
+    ).with_local_page_grants();
 static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
@@ -61,17 +62,18 @@ static mut DEVICE_MOUNT: ArchiveMount<'static> = ArchiveMount::devices(
 static mut USE_GRAPHICS_ENDPOINT: bool = false;
 // Only the POSIX service dispatches here. The kernel supplies this PID
 // separately from the application's request words.
-static GRAPHICS_CALLER: AtomicU32 = AtomicU32::new(0);
+static DEVICE_PROCESS: AtomicU32 = AtomicU32::new(0);
 
 fn exchange_devices(frame: &mut [u8], request: usize) -> Result<usize, u32> {
     // These globals belong to the single POSIX service task. The client
     // request and local server reply occupy separate buffers.
+    let process = DEVICE_PROCESS.load(Relaxed);
     if unsafe { USE_GRAPHICS_ENDPOINT } {
-        return exchange_graphics_for_process(frame, request, GRAPHICS_CALLER.load(Relaxed));
+        return exchange_graphics_for_process(frame, request, process);
     }
     let session = unsafe { &mut *core::ptr::addr_of_mut!(DEVICE_SESSION) };
     let mut reply = [0; IO_BUFFER_MAX];
-    let count = session.handle(&frame[..request], &mut reply).map_err(|_| EINVAL)?;
+    let count = session.handle_for_process(&frame[..request], &mut reply, process).map_err(|_| EINVAL)?;
     frame[..count].copy_from_slice(&reply[..count]);
     Ok(count)
 }
@@ -184,7 +186,12 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             unsafe { USE_GRAPHICS_ENDPOINT = false };
         }
     }
-    if server.mount_devices(devices).is_err() {
+    let page_owner = if unsafe { USE_GRAPHICS_ENDPOINT } {
+        dcpu32_os_abi::GRAPHICS_PID
+    } else {
+        dcpu32_os_abi::SERVER_PID
+    };
+    if server.mount_devices_from(devices, page_owner).is_err() {
         return 1;
     }
     let received = core::cell::Cell::new(false);
@@ -251,9 +258,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             }
             ServerEvent::Call(caller, mut request) => {
                 let defer_mode = decode_io_defer(&mut request);
-                GRAPHICS_CALLER.store(caller, Relaxed);
+                DEVICE_PROCESS.store(process, Relaxed);
                 let response = server.request_for_process(caller, process, request, put, |_| get());
-                GRAPHICS_CALLER.store(0, Relaxed);
+                DEVICE_PROCESS.store(0, Relaxed);
                 if server.service_terminal_handshake().is_err() {
                     return 1;
                 }

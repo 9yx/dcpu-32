@@ -607,6 +607,7 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
     archive: Archive<D>,
     remote: Option<&'a mut dyn ArchivePort>,
     devices: Option<&'a mut dyn ArchivePort>,
+    device_page_owner: u32,
     pty_events: Option<fn(u32, u32)>,
     pub(crate) console_atime: crate::stat::Timespec,
     tmp: TmpFs<'a>,
@@ -701,7 +702,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { archive: Archive::new(device), remote: None, devices: None, pty_events: None,
+        Self { archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
             console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 
@@ -730,7 +731,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     ) -> Result<Option<(u32, SharedExtent)>, u32> {
         let Node::Remote(_, Some(handle)) = node else { return Ok(None); };
         let devices = node.is_device_mount();
-        let owner = if devices { dcpu32_os_abi::GRAPHICS_PID } else { dcpu32_os_abi::ARCHIVE_PID };
+        let owner = if devices { self.device_page_owner } else { dcpu32_os_abi::ARCHIVE_PID };
         Ok(self.mount(devices)?.shared_extent(handle, writer)?.map(|extent| (owner, extent)))
     }
 
@@ -764,12 +765,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn set_devices(
-        &mut self, devices: &'a mut dyn ArchivePort,
+        &mut self, devices: &'a mut dyn ArchivePort, page_owner: u32,
     ) -> Result<[RemoteHandle; 2], u32> {
         if self.devices.is_some() {
             return Err(EBUSY);
         }
         let console = devices.boot_console()?.map(RemoteHandle::devices);
+        self.device_page_owner = page_owner;
         self.devices = Some(devices);
         Ok(console)
     }

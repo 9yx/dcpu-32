@@ -1,6 +1,6 @@
 //! The standard device tree used by the text profile and the HGC export.
 
-use super::{pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
+use super::{sysmem::VideoBuffers, pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
     dirent::{DT_CHR, DT_DIR}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, Timespec, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
@@ -15,6 +15,10 @@ pub enum DeviceNode {
     Console,
     Entropy,
     Pty(PtyNode),
+    SysmemControl,
+    SysmemLease(u32),
+    SysmemBuffers,
+    SysmemBuffer(u32),
 }
 
 impl DeviceNode {
@@ -33,6 +37,9 @@ impl DeviceNode {
             Self::Pty(PtyNode::Multiplexer) => b"ptmx",
             Self::Pty(PtyNode::Slaves) => b"pts",
             Self::Pty(_) => unreachable!(),
+            Self::SysmemControl => b"sysmem",
+            Self::SysmemBuffers => b"sysmem-buffers",
+            Self::SysmemBuffer(_) | Self::SysmemLease(_) => unreachable!(),
             Self::Null => b"null",
             Self::Entropy => b"urandom",
             Self::Tty => terminal_member(TerminalDevice::Controlling),
@@ -47,6 +54,9 @@ impl DeviceNode {
             Self::Tty => (0, 8),
             Self::Console => (0, 9),
             Self::Entropy => (0, 0x1_0000),
+            Self::SysmemControl | Self::SysmemLease(_) => (0, 46),
+            Self::SysmemBuffers => (0x80, 48),
+            Self::SysmemBuffer(id) => (0, (4u64 << 32) | u64::from(id)),
             Self::Pty(_) => unreachable!(),
         };
         Qid { kind, version: 0, path }
@@ -58,6 +68,9 @@ impl DeviceNode {
             Self::Null | Self::Tty => S_IFCHR | 0o666,
             Self::Console => S_IFCHR | 0o200,
             Self::Entropy => S_IFCHR | 0o444,
+            Self::SysmemControl | Self::SysmemLease(_) => S_IFCHR | 0o666,
+            Self::SysmemBuffers => S_IFDIR | 0o555,
+            Self::SysmemBuffer(_) => crate::stat::S_IFREG | 0o666,
             Self::Pty(_) => unreachable!(),
         };
         let mut stat = Stat::device(0, self.qid().path, mode);
@@ -73,8 +86,9 @@ impl DeviceNode {
 
     pub(super) fn open(self, flags: u32) -> Result<(), u32> {
         match self {
-            Self::Root if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
-            Self::Root => Err(EISDIR),
+            Self::Root | Self::SysmemBuffers if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
+            Self::Root | Self::SysmemBuffers => Err(EISDIR),
+            Self::SysmemControl | Self::SysmemLease(_) | Self::SysmemBuffer(_) => Err(EACCES),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             Self::Entropy if flags & (O_ACCMODE | crate::O_TRUNC) != O_RDONLY => Err(EACCES),
             Self::Console if flags & O_ACCMODE != O_WRONLY => Err(EACCES),
@@ -90,6 +104,7 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 }
 
 pub struct StandardDevices {
+    pub(super) video_buffers: Option<VideoBuffers>,
     entropy: Option<EntropySource>,
     ptys: Option<&'static mut PtyExport>,
     console_mode: u32,
@@ -100,11 +115,25 @@ pub struct StandardDevices {
 pub type EntropySource = fn(&mut [u8]) -> Result<(), u32>;
 
 impl StandardDevices {
-    pub const EMPTY: Self = Self { entropy: None, ptys: None, console_mode: 0o200,
+    pub const EMPTY: Self = Self { video_buffers: None, entropy: None, ptys: None, console_mode: 0o200,
         console_ctime: Timespec::new(0, 0), clock: || Err(crate::ENOSYS) };
 
     pub const fn with_entropy(entropy: EntropySource) -> Self {
-        Self { entropy: Some(entropy), ..Self::EMPTY }
+        Self::EMPTY.entropy_source(entropy)
+    }
+
+    pub(super) const fn entropy_source(mut self, entropy: EntropySource) -> Self {
+        self.entropy = Some(entropy);
+        self
+    }
+
+    pub const fn with_sysmem(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.video_buffers = Some(VideoBuffers::new(allocate));
+        self
+    }
+
+    pub(super) fn sysmem(&mut self) -> Result<&mut VideoBuffers, u32> {
+        self.video_buffers.as_mut().ok_or(ENOENT)
     }
 
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
@@ -123,8 +152,16 @@ impl StandardDevices {
             DeviceNode::Pty(PtyNode::Multiplexer),
             DeviceNode::Pty(PtyNode::Slaves),
         ]);
-        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten())
+        let sysmem = self.video_buffers.as_ref().map(|_| [DeviceNode::SysmemControl, DeviceNode::SysmemBuffers]);
+        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten())
     }
+}
+
+pub(super) fn decimal_id(name: &[u8]) -> Option<u32> {
+    name.iter().try_fold(0u32, |value, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&digit| digit < 10)?;
+        value.checked_mul(10)?.checked_add(u32::from(digit))
+    }).filter(|&id| id != 0)
 }
 
 pub(super) fn device_statistics(children: usize) -> StatFs {
@@ -155,6 +192,12 @@ impl Tree for StandardDevices {
     }
 
     fn walk(&mut self, parent: DeviceNode, name: &[u8]) -> Result<DeviceNode, u32> {
+        if parent == DeviceNode::SysmemBuffers {
+            if name == b".." { return Ok(DeviceNode::Root); }
+            let id = decimal_id(name).ok_or(ENOENT)?;
+            self.sysmem()?.size(id)?;
+            return Ok(DeviceNode::SysmemBuffer(id));
+        }
         if let DeviceNode::Pty(parent) = parent {
             let node = self.ptys.as_mut().unwrap().walk(parent, name)?;
             return Ok(if node == PtyNode::Root { DeviceNode::Root } else { DeviceNode::Pty(node) });
@@ -178,6 +221,11 @@ impl Tree for StandardDevices {
     fn stat(&self, node: DeviceNode) -> Stat {
         match node {
             DeviceNode::Pty(node) => self.ptys.as_ref().unwrap().stat(node),
+            DeviceNode::SysmemBuffer(id) => {
+                let mut stat = node.stat();
+                stat.st_size = self.video_buffers.as_ref().and_then(|store| store.size(id).ok()).unwrap_or(0) as i64;
+                stat
+            }
             DeviceNode::Console => {
                 let mut stat = node.stat();
                 stat.st_mode = S_IFCHR | self.console_mode;
@@ -232,6 +280,16 @@ impl Tree for StandardDevices {
     }
 
     fn open_io(&mut self, node: DeviceNode, flags: u32, process: u32) -> Result<DeviceNode, u32> {
+        match node {
+            DeviceNode::SysmemControl if flags == O_RDWR => {
+                return self.sysmem()?.open_control(process, 0).map(DeviceNode::SysmemLease);
+            }
+            DeviceNode::SysmemBuffer(id) if matches!(flags, O_RDONLY | O_RDWR) => {
+                self.sysmem()?.open_buffer(id, process, flags == O_RDWR)?;
+                return Ok(node);
+            }
+            _ => (),
+        }
         if let DeviceNode::Pty(node) = node {
             return self.ptys.as_mut().unwrap().open_io(node, flags, process).map(DeviceNode::Pty);
         }
@@ -240,9 +298,26 @@ impl Tree for StandardDevices {
     }
 
     fn close(&mut self, node: DeviceNode) {
-        if let DeviceNode::Pty(node) = node {
-            self.ptys.as_mut().unwrap().close(node);
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().close(node),
+            DeviceNode::SysmemLease(id) => self.video_buffers.as_mut().unwrap().close(id, true),
+            DeviceNode::SysmemBuffer(id) => self.video_buffers.as_mut().unwrap().close(id, false),
+            _ => (),
         }
+    }
+
+    fn shared_extent(&mut self, node: DeviceNode, _: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
+        let DeviceNode::SysmemBuffer(id) = node else { return Err(crate::ENOTSUP); };
+        self.sysmem()?.extent_for(id, writable)
+    }
+
+    fn sync(&mut self, node: DeviceNode, _: bool) -> Result<(), u32> {
+        let DeviceNode::SysmemBuffer(id) = node else { return Err(crate::ENOSYS); };
+        self.sysmem()?.size(id).map(|_| ())
+    }
+
+    fn write_extent(&mut self, node: DeviceNode, _: core::ops::Range<u32>) -> Result<(), u32> {
+        self.sync(node, true)
     }
 
     fn pty_read_state(&self, node: DeviceNode) -> Result<Option<crate::pty::PtyReadState>, u32> {
@@ -270,6 +345,10 @@ impl Tree for StandardDevices {
     fn read(&mut self, node: DeviceNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().read(node, offset, output),
+            DeviceNode::SysmemBuffer(id) => self.sysmem()?.read(id, offset, output),
+            DeviceNode::SysmemLease(id) => self.sysmem()?.info(id, offset, output),
+            DeviceNode::SysmemControl => Err(EACCES),
+            DeviceNode::SysmemBuffers => Err(EISDIR),
             DeviceNode::Null => Ok(0),
             DeviceNode::Entropy => {
                 self.entropy.ok_or(crate::ENOSYS)?(output)?;
@@ -283,6 +362,20 @@ impl Tree for StandardDevices {
     fn write(&mut self, node: DeviceNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
             DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().write(node, offset, input),
+            DeviceNode::SysmemBuffer(id) => self.sysmem()?.write(id, offset, input),
+            DeviceNode::SysmemLease(id) => {
+                use crate::sysmem;
+                let store = self.sysmem()?;
+                if let Some((&sysmem::CREATE, request)) = input.split_first() {
+                    if offset != 0 { return Err(EINVAL); }
+                    store.create(id, request, None, None)?;
+                } else {
+                    store.group_command(id, offset, input)?;
+                }
+                Ok(input.len())
+            }
+            DeviceNode::SysmemControl => Err(EACCES),
+            DeviceNode::SysmemBuffers => Err(EISDIR),
             DeviceNode::Null => Ok(input.len()),
             DeviceNode::Entropy => Err(EACCES),
             DeviceNode::Tty | DeviceNode::Console => Err(ENXIO),
@@ -300,6 +393,7 @@ impl Tree for StandardDevices {
         if let DeviceNode::Pty(node) = node {
             return self.ptys.as_mut().unwrap().visit_directory(node, offset, visit);
         }
+        if node == DeviceNode::SysmemBuffers { return Ok(()); }
         if node != DeviceNode::Root {
             return Err(ENOTDIR);
         }
@@ -307,11 +401,60 @@ impl Tree for StandardDevices {
             if (index as u64) < offset {
                 continue;
             }
-            let kind = if node == DeviceNode::Pty(PtyNode::Slaves) { DT_DIR } else { DT_CHR };
+            let kind = if self.qid(node).kind == 0x80 { DT_DIR } else { DT_CHR };
             if !visit(DirectoryEntry { qid: self.qid(node), next: index as u64 + 1, kind, name: node.name() }) {
                 break;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "dcpu32")))]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::{ninep::{Client, Session, Walk}, sysmem};
+    use core::cell::Cell;
+
+    #[test]
+    fn headless_sysmem_uses_authenticated_opens_and_local_page_grants() {
+        let mut server = Session::new(StandardDevices::EMPTY.with_sysmem(crate::SharedRam::allocate), 512)
+            .with_local_page_grants();
+        let process = Cell::new(0);
+        let mut packet = [0; 512];
+        let mut client = Client::new(&mut packet, |buffer: &mut [u8], size| {
+            let mut input = [0; 512];
+            input[..size].copy_from_slice(&buffer[..size]);
+            server.handle_for_process(&input[..size], buffer, process.get()).map_err(|_| EINVAL)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        assert_eq!(client.walk(root, &[b"sysmem-gpu"]), Err(ENOENT));
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"sysmem"]).unwrap() else { panic!() };
+        assert_eq!(client.open(fid, O_RDWR), Err(EACCES));
+        process.set(7);
+        let control = client.open(fid, O_RDWR).unwrap();
+        let mut create = [0; sysmem::CREATE_BYTES];
+        create[0] = sysmem::CREATE;
+        sysmem::encode(&mut create[1..], &[0, 4, 4, 4, 4, 1, 1, sysmem::XRGB8888, 1]);
+        client.write(control, 0, &create).unwrap();
+        let mut info = [0; sysmem::INFO_BYTES];
+        client.read(control, create.len() as u64, &mut info).unwrap();
+        let [id, _, _, _, _, _, _, _, size] = sysmem::words(&info).unwrap();
+        let name = std::format!("{id}");
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"sysmem-buffers", name.as_bytes()]).unwrap() else { panic!() };
+        process.set(8);
+        assert_eq!(client.open(fid, O_RDWR), Err(EACCES));
+        process.set(7);
+        let buffer = client.open(fid, O_RDWR).unwrap();
+        let pages = client.shared_extent(buffer, Some(buffer)).unwrap();
+        assert_eq!(pages.bytes, size);
+        client.write(buffer, 0, &[0x21]).unwrap();
+        let mut data = [0];
+        client.read(buffer, 0, &mut data).unwrap();
+        assert_eq!(data, [0x21]);
+        client.clunk(buffer.fid).unwrap();
+        client.clunk(control.fid).unwrap();
     }
 }

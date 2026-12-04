@@ -449,7 +449,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     pub fn mount_devices(&mut self, devices: &'a mut dyn ArchivePort) -> Result<(), u32> {
-        let console = self.fs.set_devices(devices)?;
+        self.mount_devices_from(devices, dcpu32_os_abi::GRAPHICS_PID)
+    }
+
+    /// The kernel borrows /dev pages from the task hosting this 9P export.
+    pub fn mount_devices_from(&mut self, devices: &'a mut dyn ArchivePort, page_owner: u32) -> Result<(), u32> {
+        let console = self.fs.set_devices(devices, page_owner)?;
         self.files.mount_boot_console(console);
         Ok(())
     }

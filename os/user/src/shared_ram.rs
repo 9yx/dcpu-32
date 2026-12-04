@@ -76,45 +76,13 @@ impl SharedRam {
     }
 
     pub(crate) fn read(&self, offset: usize, output: &mut [u8]) {
-        debug_assert!(offset <= self.bytes && output.len() <= self.bytes - offset);
-        let mut address = self.base + offset;
-        let head = output.len().min(address.wrapping_neg() & 3);
-        let (prefix, rest) = output.split_at_mut(head);
-        for byte in prefix {
-            *byte = unsafe { core::ptr::without_provenance::<u8>(address).read_volatile() };
-            address += 1;
-        }
-        let (words, tail) = rest.as_chunks_mut::<4>();
-        for word in words {
-            *word = unsafe { core::ptr::without_provenance::<u32>(address).read_volatile() }.to_le_bytes();
-            address += 4;
-        }
-        for byte in tail {
-            *byte = unsafe { core::ptr::without_provenance::<u8>(address).read_volatile() };
-            address += 1;
-        }
+        assert!(offset <= self.bytes && output.len() <= self.bytes - offset);
+        unsafe { read_mapped(self.base + offset, output) }
     }
 
     pub(crate) fn write(&self, offset: usize, input: &[u8]) {
-        debug_assert!(offset <= self.bytes && input.len() <= self.bytes - offset);
-        let mut address = self.base + offset;
-        let head = input.len().min(address.wrapping_neg() & 3);
-        let (prefix, rest) = input.split_at(head);
-        for &byte in prefix {
-            unsafe { core::ptr::without_provenance_mut::<u8>(address).write_volatile(byte) };
-            address += 1;
-        }
-        let (words, tail) = rest.as_chunks::<4>();
-        for &word in words {
-            unsafe {
-                core::ptr::without_provenance_mut::<u32>(address).write_volatile(u32::from_le_bytes(word))
-            };
-            address += 4;
-        }
-        for &byte in tail {
-            unsafe { core::ptr::without_provenance_mut::<u8>(address).write_volatile(byte) };
-            address += 1;
-        }
+        assert!(offset <= self.bytes && input.len() <= self.bytes - offset);
+        unsafe { write_mapped(self.base + offset, input) }
     }
 
     pub(crate) fn zero(&self, mut start: usize, end: usize) {
@@ -124,5 +92,45 @@ impl SharedRam {
             self.write(start, &zeros[..len]);
             start += len;
         }
+    }
+}
+
+/// The caller must provide a readable mapping of at least `output.len()` bytes.
+pub(crate) unsafe fn read_mapped(mut address: usize, output: &mut [u8]) {
+    let head = output.len().min(address.wrapping_neg() & 3);
+    let (prefix, rest) = output.split_at_mut(head);
+    for byte in prefix {
+        *byte = unsafe { core::ptr::with_exposed_provenance::<u8>(address).read_volatile() };
+        address += 1;
+    }
+    let (words, tail) = rest.as_chunks_mut::<4>();
+    for word in words {
+        *word = unsafe { core::ptr::with_exposed_provenance::<u32>(address).read_volatile() }.to_le_bytes();
+        address += 4;
+    }
+    for byte in tail {
+        *byte = unsafe { core::ptr::with_exposed_provenance::<u8>(address).read_volatile() };
+        address += 1;
+    }
+}
+
+/// The caller must provide a writable mapping of at least `input.len()` bytes.
+pub(crate) unsafe fn write_mapped(mut address: usize, input: &[u8]) {
+    let head = input.len().min(address.wrapping_neg() & 3);
+    let (prefix, rest) = input.split_at(head);
+    for &byte in prefix {
+        unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(byte) };
+        address += 1;
+    }
+    let (words, tail) = rest.as_chunks::<4>();
+    for &word in words {
+        unsafe {
+            core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(u32::from_le_bytes(word))
+        };
+        address += 4;
+    }
+    for &byte in tail {
+        unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(byte) };
+        address += 1;
     }
 }
