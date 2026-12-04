@@ -1,9 +1,11 @@
 //! Physical and logical file copying through the guest filesystem interface.
 use crate::io::{diagnostic, read_confirmation, write_all};
 use dcpu32_user::{
-    close, dirent::DirEntry, fchmod, fchmodat, fchown, fchownat, fstat, fstatat, ftruncate, futimens,
+    allocator::Buffer, close, dirent::{DirEntry, directory_position}, fchmod, fchmodat, fchown, fcntl,
+    fchownat, fstat, fstatat, ftruncate, futimens,
     lseek, mkfifoat, mkdirat, openat, read, read_dir, readlinkat, symlinkat, unlinkat, utimensat,
     AT_SYMLINK_NOFOLLOW, EACCES, EFBIG, EINVAL, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EOPNOTSUPP, ENXIO, EPERM, ESPIPE,
+    F_DUPFD_CLOEXEC,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_SEARCH, O_WRONLY,
     SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET,
     stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID},
@@ -42,9 +44,43 @@ impl<'a> Pair<'a> {
 type Identity = (u32, u64);
 type CopyResult<T> = Result<T, Error>;
 
-struct Ancestor<'a> {
-    source: Identity,
-    parent: Option<&'a Self>,
+const READ_DIRECTORY: u32 = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+const SEARCH_DIRECTORY: u32 = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+struct DirectoryFd(i32);
+
+impl DirectoryFd {
+    fn open(parent: i32, name: &[u8], flags: u32) -> CopyResult<Self> {
+        Ok(Self(openat(parent, name, flags, 0)?))
+    }
+
+    fn reopen(&self, name: &[u8], flags: u32, expected: Stat) -> CopyResult<Self> {
+        let opened = Self::open(self.0, name, flags)?;
+        if identity(fstat(opened.0)?) != identity(expected) {
+            return Err(Error::Changed);
+        }
+        Ok(opened)
+    }
+}
+
+impl Drop for DirectoryFd {
+    fn drop(&mut self) {
+        let _ = close(self.0);
+    }
+}
+
+struct Directories {
+    source: DirectoryFd,
+    target: DirectoryFd,
+}
+
+#[derive(Clone, Copy)]
+struct Level {
+    entry: DirEntry,
+    source: Stat,
+    target: Stat,
+    created: bool,
+    cursor: u64,
 }
 
 pub enum Error {
@@ -76,20 +112,28 @@ impl Copier {
     }
 
     pub fn entry(&mut self, pair: Pair<'_>) {
-        self.copy_entry(pair, None, None);
+        self.copy_entry(pair, None);
     }
 
-    fn copy_entry(&mut self, pair: Pair<'_>, ancestors: Option<&Ancestor<'_>>, expected: Option<Identity>) {
-        if let Err(error) = self.copy(pair, ancestors, expected) {
-            report_for(self.program(), pair.source, error);
-            self.failed = true;
-        }
+    fn copy_entry(&mut self, pair: Pair<'_>, expected: Option<Identity>) {
+        let result = self.copy(pair, &[], expected)
+            .and_then(|directory| match directory {
+                Some((fds, root)) => self.walk(fds, root, pair),
+                None => Ok(()),
+            });
+        if let Err(error) = result { self.report(pair.source, error); }
     }
 
-    fn copy(&mut self, pair: Pair<'_>, ancestors: Option<&Ancestor<'_>>, expected: Option<Identity>) -> CopyResult<()> {
+    fn report(&mut self, source: &[u8], error: Error) {
+        report_for(self.program(), source, error);
+        self.failed = true;
+    }
+
+    fn copy(&mut self, pair: Pair<'_>, ancestors: &[Level],
+            expected: Option<Identity>) -> CopyResult<Option<(Directories, Level)>> {
         let follow = match self.options.links {
             Links::Default => !self.options.recursive,
-            Links::Operands => ancestors.is_none(),
+            Links::Operands => ancestors.is_empty(),
             Links::Follow => true,
             Links::Physical => false,
         };
@@ -99,7 +143,7 @@ impl Copier {
         }
         let kind = src.st_mode & S_IFMT;
         if kind == S_IFREG || (!self.options.recursive && stream_kind(kind)) {
-            return self.contents(pair, src, follow);
+            return self.contents(pair, src, follow).map(|()| None);
         }
         let dst = match fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW) {
             Ok(info) => Some(info),
@@ -110,10 +154,12 @@ impl Copier {
             return Err(Error::Same);
         }
         match kind {
-            S_IFDIR if self.options.recursive => self.directory(pair, src, dst, follow, ancestors),
+            S_IFDIR if self.options.recursive => {
+                self.directory(pair, src, dst, follow, ancestors).map(Some)
+            }
             S_IFDIR => Err(Error::SourceDirectory),
-            S_IFLNK if !follow => self.symbolic(pair, src, dst),
-            S_IFIFO if self.options.recursive => self.fifo(pair, src, dst),
+            S_IFLNK if !follow => self.symbolic(pair, src, dst).map(|()| None),
+            S_IFIFO if self.options.recursive => self.fifo(pair, src, dst).map(|()| None),
             _ => Err(Error::Unsupported),
         }
     }
@@ -123,61 +169,106 @@ impl Copier {
     }
 
     fn directory(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>, follow: bool,
-                 ancestors: Option<&Ancestor<'_>>) -> CopyResult<()> {
+                 ancestors: &[Level]) -> CopyResult<(Directories, Level)> {
         if dst.is_some_and(|dst| dst.st_mode & S_IFMT != S_IFDIR) {
             return Err(Error::NotDirectory);
         }
         let source = identity(src);
-        let mut current = ancestors;
-        while let Some(level) = current {
-            if level.source == source {
-                return Err(Error::Cycle);
-            }
-            current = level.parent;
+        if ancestors.iter().any(|level| identity(level.source) == source) {
+            return Err(Error::Cycle);
         }
-        if ancestors.is_none() || self.options.links == Links::Follow {
+        if ancestors.is_empty() || self.options.links == Links::Follow {
             let path = if dst.is_some() { pair.target } else { split_name(pair.target).0 };
             guard_destination(pair.target_dir, path, source)?;
         }
-        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
-        let from = openat(pair.source_dir, pair.source, flags, 0)?;
-        with_fd(from, |from| {
-            if identity(fstat(from)?) != source {
-                return Err(Error::Changed);
-            }
-            let created = dst.is_none();
-            if created {
-                mkdirat(pair.target_dir, pair.target, self.permissions(src) | 0o700)?;
-            }
-            let to = openat(pair.target_dir, pair.target, O_SEARCH | O_NOFOLLOW | O_CLOEXEC, 0)?;
-            with_fd(to, |to| {
-                let opened = fstat(to)?;
-                if identity(opened) == source || dst.is_some_and(|dst| identity(dst) != identity(opened)) {
-                    return Err(Error::Changed);
+        let flags = READ_DIRECTORY | if follow { 0 } else { O_NOFOLLOW };
+        let from = DirectoryFd::open(pair.source_dir, pair.source, flags)?;
+        if identity(fstat(from.0)?) != source {
+            return Err(Error::Changed);
+        }
+        let created = dst.is_none();
+        if created {
+            mkdirat(pair.target_dir, pair.target, self.permissions(src) | 0o700)?;
+        }
+        let to = DirectoryFd::open(pair.target_dir, pair.target, SEARCH_DIRECTORY)?;
+        let opened = fstat(to.0)?;
+        if identity(opened) == source || dst.is_some_and(|dst| identity(dst) != identity(opened)) {
+            return Err(Error::Changed);
+        }
+        Ok((Directories { source: from, target: to },
+            Level { entry: DirEntry::EMPTY, source: src, target: opened, created, cursor: 0 }))
+    }
+
+    fn walk(&mut self, mut fds: Directories, root: Level, operand: Pair<'_>) -> CopyResult<()> {
+        let anchor = DirectoryFd(fcntl(fds.source.0, F_DUPFD_CLOEXEC, 0)?);
+        let flags = READ_DIRECTORY | if self.options.links == Links::Follow { 0 } else { O_NOFOLLOW };
+        let mut levels = Buffer::new();
+        levels.extend(&[root])?;
+        let mut entry = DirEntry::EMPTY;
+        loop {
+            let depth = levels.len() - 1;
+            let level = levels[depth];
+            match read_dir(fds.source.0, core::slice::from_mut(&mut entry), 0) {
+                Ok(0) => {}
+                Err(error) => {
+                    let name = if depth == 0 { operand.source } else { level.entry.name() };
+                    self.report(name, error.into());
                 }
-                let level = Ancestor { source, parent: ancestors };
-                let mut entry = DirEntry::EMPTY;
-                let copied = loop {
-                    match read_dir(from, core::slice::from_mut(&mut entry), 0) {
-                        Ok(0) => break Ok(()),
-                        Err(error) => break Err(error.into()),
-                        Ok(_) => {}
+                Ok(_) => {
+                    if matches!(entry.name(), b"." | b"..") {
+                        continue;
                     }
-                    let name = entry.name();
-                    if !matches!(name, b"." | b"..") {
-                        self.copy_entry(Pair::new(from, name, to, name), Some(&level), None);
+                    let pair = Pair::new(fds.source.0, entry.name(), fds.target.0, entry.name());
+                    let child = self.copy(pair, &levels, None);
+                    match child {
+                        Ok(Some((next, mut level))) => {
+                            level.entry = entry;
+                            let descend = directory_position(fds.source.0, None)
+                                .and_then(|cursor| {
+                                    levels[depth].cursor = cursor;
+                                    levels.extend(&[level])
+                                });
+                            match descend {
+                                Ok(()) => fds = next,
+                                Err(error) => {
+                                    let _ = self.finish_directory(&next, level, entry.name());
+                                    self.report(entry.name(), error.into());
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.report(entry.name(), error),
                     }
-                };
-                let metadata = if self.options.preserve {
-                    self.metadata(pair.target, preserve(to, src, self.moving))
-                } else if created && (opened.st_mode & 0o777) != self.permissions(src) {
-                    fchmod(to, self.permissions(src) | (opened.st_mode & S_ISGID)).map_err(Into::into)
-                } else {
-                    Ok(())
-                };
-                copied.and(metadata)
-            })
-        })
+                    continue;
+                }
+            }
+            let name = if depth == 0 { operand.target } else { level.entry.name() };
+            if let Err(error) = self.finish_directory(&fds, level, name) {
+                self.report(name, error);
+            }
+            if depth == 0 {
+                return Ok(());
+            }
+            levels.truncate(depth);
+            let parent = levels[depth - 1];
+            let source = fds.source.reopen(b"..", READ_DIRECTORY | O_NOFOLLOW, parent.source)
+                // A followed link or a directory without search permission can require the saved path.
+                .or_else(|_| reopen_source(&anchor, &levels, flags))?;
+            directory_position(source.0, Some(parent.cursor))?;
+            let target = fds.target.reopen(b"..", SEARCH_DIRECTORY, parent.target)?;
+            fds = Directories { source, target };
+        }
+    }
+
+    fn finish_directory(&self, fds: &Directories, level: Level, name: &[u8]) -> CopyResult<()> {
+        if self.options.preserve {
+            self.metadata(name, preserve(fds.target.0, level.source, self.moving))
+        } else if level.created && (level.target.st_mode & 0o777) != self.permissions(level.source) {
+            fchmod(fds.target.0, self.permissions(level.source) | (level.target.st_mode & S_ISGID))
+                .map_err(Into::into)
+        } else {
+            Ok(())
+        }
     }
 
     fn contents(&mut self, pair: Pair<'_>, src: Stat, follow: bool) -> CopyResult<()> {
@@ -393,11 +484,19 @@ pub fn copy_for_move(pair: Pair<'_>, source: Stat) -> bool {
         force: false, interactive: false, preserve: true, recursive: true, links: Links::Physical,
     }, 0);
     copy.moving = true;
-    copy.copy_entry(pair, None, Some(identity(source)));
+    copy.copy_entry(pair, Some(identity(source)));
     !copy.failed
 }
 
 fn identity(info: Stat) -> Identity { (info.st_dev, info.st_ino) }
+
+fn reopen_source(anchor: &DirectoryFd, levels: &[Level], flags: u32) -> CopyResult<DirectoryFd> {
+    let mut source = anchor.reopen(b".", READ_DIRECTORY, levels[0].source)?;
+    for level in &levels[1..] {
+        source = source.reopen(level.entry.name(), flags, level.source)?;
+    }
+    Ok(source)
+}
 
 fn stream_kind(mode: u32) -> bool {
     matches!(mode & S_IFMT, S_IFIFO | S_IFCHR | S_IFBLK)

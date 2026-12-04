@@ -6,6 +6,60 @@ use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT
 
 dcpu32_programs::entry!(run);
 
+fn check_deep_copy() -> i32 {
+    use dcpu32_user::{
+        close, dup2, mkdirat, openat, seteuid, AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_SEARCH,
+        O_WRONLY, PATH_MAX,
+    };
+
+    const COMPONENT: &[u8] = &[b'd'; 180];
+    const DEPTH: usize = 6;
+    const _: () = assert!(DEPTH * (COMPONENT.len() + 1) > PATH_MAX);
+    let flags = O_DIRECTORY | O_SEARCH;
+    seteuid(1000).unwrap();
+    mkdirat(AT_FDCWD, b"deep-src", 0o700).unwrap();
+    let mut parent = openat(AT_FDCWD, b"deep-src", flags, 0).unwrap();
+    mkdirat(parent, b"read-only", 0o400).unwrap();
+    for _ in 0..DEPTH {
+        mkdirat(parent, COMPONENT, 0o700).unwrap();
+        let next = openat(parent, COMPONENT, flags, 0).unwrap();
+        close(parent).unwrap();
+        parent = next;
+    }
+    let fd = openat(parent, b"end", O_WRONLY | O_CREAT, 0o600).unwrap();
+    write_all(fd, b"deep copy").unwrap();
+    close(fd).unwrap();
+    close(parent).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        // Leave eight slots in the process's 32-descriptor table.
+        for fd in 3..24 {
+            dup2(0, fd).unwrap();
+        }
+        let _ = execve(b"/bin/cp", &[b"cp", b"-R", b"deep-src", b"deep-dst"], &[]);
+        exit(126);
+    }
+    if waitpid(child, 0).unwrap().1 != 0 {
+        return 1;
+    }
+    let mut parent = openat(AT_FDCWD, b"deep-dst", flags, 0).unwrap();
+    let fd = openat(parent, b"read-only", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    close(fd).unwrap();
+    for _ in 0..DEPTH {
+        let next = openat(parent, COMPONENT, flags, 0).unwrap();
+        close(parent).unwrap();
+        parent = next;
+    }
+    let fd = openat(parent, b"end", O_RDONLY, 0).unwrap();
+    let mut bytes = [0; 9];
+    assert_eq!(read(fd, &mut bytes), Ok(bytes.len()));
+    assert_eq!(&bytes, b"deep copy");
+    close(fd).unwrap();
+    close(parent).unwrap();
+    0
+}
+
 fn check_process_snapshot() {
     use dcpu32_user::process::{snapshot, ProcessStatus, MAX_TASKS};
     use dcpu32_user::{getpid, setegid, setgid, setsid, setuid, waitid, EOVERFLOW, EPERM, P_PID, WEXITED, WNOWAIT};
@@ -339,6 +393,9 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         let _ = execve(b"/bin/rm", &[b"rm", b"-r", b"/tmp/deep"], &[]);
         return 126;
+    }
+    if option == Some(b"--deep-cp") {
+        return check_deep_copy();
     }
     if option == Some(b"--effective-test") {
         use dcpu32_user::{access, seteuid, R_OK};
