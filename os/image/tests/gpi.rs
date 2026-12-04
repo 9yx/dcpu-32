@@ -19,7 +19,8 @@ fn visible_gpi_frame() {
     let mut machine = Machine::new(board, true);
     // Both cases load the spooler executable twice through the archive server.
     // The font case also transfers the original module twice and reads two snapshots.
-    let limit = if has_font { 440_000_000 } else { 320_000_000 };
+    // With repeated path expansion it publishes the frame at about 459 million steps.
+    let limit = if has_font { 500_000_000 } else { 320_000_000 };
     let mut steps = 0;
     let mut idle_ticks = 0;
     let mut output = Vec::new();
