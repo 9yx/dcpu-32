@@ -317,7 +317,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         signal_prompt: false,
         running_trap: false,
     };
-    if traps::initialize(shell.interactive).is_err() {
+    if traps::initialize(shell.interactive, prompt).is_err() {
         diagnostic(NAME, b"", b"cannot read signal dispositions");
         return 1;
     }

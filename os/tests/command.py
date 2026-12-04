@@ -162,6 +162,8 @@ printf 'signal:exec=%s\n' "$?"
 sh -ic 'trap "" TERM; exec sh -c '\''kill -TERM "$$"; exit 19'\''' 2>/dev/null
 printf 'signal:explicit=%s\n' "$?"
 sh -ic 'exec /missing; status=$?; kill -TERM "$$"; printf "signal:exec-failed=%s\n" "$status"' 2>/dev/null
+sh -ic 'kill -INT "$$" && printf "interrupt:interactive\n"; trap "echo interrupt:trapped" INT; kill -INT "$$"; trap - INT; kill -INT "$$" && printf "interrupt:reset\n"' 2>/dev/null
+sh -ic 'sh -c '\''kill -INT "$$"; exit 91'\''; printf "interrupt:child=%s\n" "$?"' 2>/dev/null
 """
 expected = b"""$ sh /checks
 function:direct
@@ -289,6 +291,10 @@ signal:child=143
 signal:exec=131
 signal:explicit=19
 signal:exec-failed=127
+interrupt:interactive
+interrupt:trapped
+interrupt:reset
+interrupt:child=130
 $ exit 0
 console: stopped
 """

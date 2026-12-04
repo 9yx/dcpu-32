@@ -59,7 +59,7 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 static RUNNING_CHILD_TRAP: AtomicBool = AtomicBool::new(false);
 pub(super) const INTERACTIVE_IGNORES: [i32; 2] = [SIGQUIT, SIGTERM];
 
-pub(super) fn initialize(interactive: bool) -> Result<(), u32> {
+pub(super) fn initialize(interactive: bool, prompt: bool) -> Result<(), u32> {
     let mut traps = TABLE.0.borrow_mut();
     for signal in 1..=SIGRTMAX {
         if sigaction(signal, None)?.is_ignored() {
@@ -72,6 +72,9 @@ pub(super) fn initialize(interactive: bool) -> Result<(), u32> {
         }
     }
     if interactive {
+        if !prompt {
+            sigaction(SIGINT, Some(SigAction::handler(interrupt_without_prompt, 0, SA_RESTART)))?;
+        }
         for signal in INTERACTIVE_IGNORES {
             sigaction(signal, Some(SigAction::IGNORE))?;
         }
@@ -79,6 +82,8 @@ pub(super) fn initialize(interactive: bool) -> Result<(), u32> {
     }
     Ok(())
 }
+
+extern "C" fn interrupt_without_prompt(_: i32) {}
 
 extern "C" fn caught(signal: i32) {
     // External commands run by a CHLD action can themselves finish children.
@@ -246,6 +251,9 @@ impl Shell<'_> {
                 }
                 let disposition = match action {
                     None if traps.interactive && INTERACTIVE_IGNORES.contains(&(signal as i32)) => SigAction::IGNORE,
+                    None if traps.interactive && signal as i32 == SIGINT && !self.signal_prompt => {
+                        SigAction::handler(interrupt_without_prompt, 0, SA_RESTART)
+                    }
                     None => self.default_trap_action(signal as i32),
                     Some(b"") => SigAction::IGNORE,
                     Some(_) => SigAction::handler(caught, 0, 0),

@@ -261,8 +261,9 @@ def multiline_input(master):
     missing = command_at_prompt(master, b"cat /tmp/cancelled")
     assert b"cat: /tmp/cancelled:" in missing, missing
 
-    os.write(master, b"sh -s\n")
-    receive(master, lambda data: b"sh -s\r\n" in data)
+    # A positional operand keeps sh -s non-interactive on a terminal.
+    os.write(master, b"sh -s script\n")
+    receive(master, lambda data: b"sh -s script\r\n" in data)
     os.write(master, b"cat |\nwc -c\nDATA\n")
     entered = receive(master, lambda data: b"DATA\r\n" in data)
     assert b"> " not in entered, entered
@@ -389,8 +390,8 @@ def read_input(master):
 
 
 def background_script_input(master):
-    os.write(master, b"sh -s\n")
-    receive(master, lambda data: b"sh -s\r\n" in data)
+    os.write(master, b"sh -s script\n")
+    receive(master, lambda data: b"sh -s script\r\n" in data)
     os.write(master, b"cat &\n")
     receive(master, lambda data: b"cat &\r\n" in data)
     os.write(master, b"pwd\nexit 23\n")
