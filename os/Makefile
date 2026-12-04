@@ -11,7 +11,7 @@ GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
 SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod \
-	tput fuser bc more test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
+	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
 image:
@@ -119,6 +119,7 @@ shell-check: shell-image emulator
 	python3 tests/fuser.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/bc.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/more.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/ctags.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/locale-command.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/libintl.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/errexit.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"

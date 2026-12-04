@@ -28,6 +28,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "ctags"
+test = false
+bench = false
+
+[[bin]]
 name = "true"
 test = false
 bench = false
