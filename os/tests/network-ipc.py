@@ -35,6 +35,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 assert receive_udp(peer, guest) == payload
             wait_for_output(process, b"network 9P UDP6 ready\n")
             prime_ipv6(peer, guest)
+            peer.sendto(udp_frame(b"ipv4", destination_port=8081,
+                                  destination_ip=socket.inet_aton("10.77.0.255"), destination_mac=b"\xff" * 6), guest)
             exchange_udp6(peer, guest, b"unrelated port", source_port=32001)
             for payload in [bytes(i % 251 for i in range(1452)), b""]:
                 exchange_udp6(peer, guest, payload)
@@ -45,4 +47,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 process.kill()
         assert process.returncode == 0 and out == b"network 9P over IPC complete\n", (out, errors)
         assert b"Halted " in errors, errors
-print("Network IPC passed TCP control, IPv6 neighbor discovery and maximum-size and empty IPv4/IPv6 UDP datagrams through 9P")
+print("Network IPC passed TCP control, same-port UDP, IPv6 neighbor discovery and maximum-size and empty datagrams through 9P")

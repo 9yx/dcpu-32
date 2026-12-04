@@ -108,8 +108,12 @@ mod guest {
         let bind = b"bind ::!8081";
         assert_eq!(client.write(control, 0, bind), Ok(bind.len()));
         let ipv4 = open(client, root, &[b"udp", b"clone"], O_RDWR);
-        assert_eq!(client.write(ipv4, 0, b"bind 0.0.0.0!8081"), Err(EADDRINUSE));
-        client.clunk(ipv4.fid).unwrap();
+        let bind = b"bind 0.0.0.0!8081";
+        assert_eq!(client.write(ipv4, 0, bind), Ok(bind.len()));
+        let mut ipv4_number = [0; 11];
+        let size = client.read(ipv4, 0, &mut ipv4_number).unwrap();
+        let ipv4_id = ipv4_number[..size].strip_suffix(b"\n").unwrap();
+        let ipv4_data = open(client, root, &[b"udp", ipv4_id, b"data"], O_RDWR);
 
         let local = open(client, root, &[b"udp6", id, b"local"], O_RDONLY);
         let remote = open(client, root, &[b"udp6", id, b"remote"], O_RDONLY);
@@ -131,6 +135,18 @@ mod guest {
 
         console(b"network 9P UDP6 ready\n");
         let deadline = monotonic_micros().unwrap() + 1_000_000;
+        let mut broadcast = [0; 10];
+        loop {
+            match client.read(ipv4_data, 0, &mut broadcast) {
+                Err(EAGAIN) => assert!(monotonic_micros().unwrap() < deadline),
+                result => {
+                    assert_eq!(result, Ok(10));
+                    break;
+                }
+            }
+        }
+        assert_eq!(&broadcast[..6], &[10, 77, 0, 1, 0x7d, 0]);
+        assert_eq!(&broadcast[6..], b"ipv4");
         let mut record = [0; 1470];
         for expected in [record.len(), 18] {
             loop {
@@ -146,7 +162,7 @@ mod guest {
             assert!(record[18..expected].iter().enumerate().all(|(index, &byte)| byte == (index % 251) as u8));
             assert_eq!(client.write(data, 0, &record[..expected]), Ok(expected));
         }
-        for file in [local, remote, data, control] {
+        for file in [ipv4_data, ipv4, local, remote, data, control] {
             client.clunk(file.fid).unwrap();
         }
     }

@@ -9,7 +9,7 @@ fn main() {}
 mod guest {
     use core::{ffi::c_void, net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, dup, write, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
+        close, dup, write, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
         ffi::{bind as c_bind, connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, setsockopt, MsgHdr},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         select::Timeval,
@@ -92,6 +92,8 @@ mod guest {
     }
 
     fn ipv6_io() {
+        let ipv4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        bind_ipv4(ipv4, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081)).unwrap();
         let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         let local = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8081, 0, 0);
         let peer = SocketAddrV6::new("fd77::1".parse().unwrap(), 32000, 0, 0);
@@ -103,6 +105,9 @@ mod guest {
         assert_eq!(bind_ipv4(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081)), Err(EAFNOSUPPORT));
         let raw_local = sockaddr6(local);
         assert_eq!(unsafe { c_bind(fd, raw_local.as_ptr().cast(), 28) }, 0);
+        let duplicate = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        assert_eq!(dcpu32_user::socket::bind_ipv6(duplicate, local), Err(EADDRINUSE));
+        close(duplicate).unwrap();
         assert_eq!(getsockname_ipv6(fd), Ok(local));
         assert_eq!(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY), Ok(1));
         assert_eq!(unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&1i32).cast(), 4) }, 0);
@@ -113,6 +118,14 @@ mod guest {
         write(1, b"POSIX UDP6 ready\n").unwrap();
         let mut event = [PollFd::new(fd, POLLIN)];
         assert_eq!(poll(&mut event, -1), Ok(1));
+        let peer4 = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000);
+        let mut ipv4_data = [0; 8];
+        assert_eq!(recvfrom_ipv4(ipv4, &mut ipv4_data, 0), Ok((7, peer4)));
+        assert_eq!(&ipv4_data[..7], b"unicast");
+        assert_eq!(recvfrom_ipv4(ipv4, &mut ipv4_data, 0), Ok((8, peer4)));
+        assert_eq!(&ipv4_data, b"directed");
+        assert_eq!(recvfrom_ipv4(ipv4, &mut ipv4_data, MSG_DONTWAIT), Err(EAGAIN));
+        close(ipv4).unwrap();
         let mut data = [0xffu8; 8];
         let (peek, source) = recvmsg_from_ipv6(fd, &mut [&mut data], MSG_TRUNC | MSG_PEEK).unwrap();
         assert_eq!(source, peer);

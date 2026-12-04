@@ -6,14 +6,15 @@ import time
 from tcp import DESTINATION_PORT, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, SOURCE_PORT, checksum, wait_for
 
 
-def udp_frame(payload, *, source_port=SOURCE_PORT, source_ip=HOST_IP, destination_port=DESTINATION_PORT):
+def udp_frame(payload, *, source_port=SOURCE_PORT, source_ip=HOST_IP, destination_port=DESTINATION_PORT,
+              destination_ip=GUEST_IP, destination_mac=GUEST_MAC):
     length = 8 + len(payload)
     segment = struct.pack("!HHHH", source_port, destination_port, length, 0) + payload
-    pseudo = source_ip + GUEST_IP + struct.pack("!BBH", 0, 17, length)
+    pseudo = source_ip + destination_ip + struct.pack("!BBH", 0, 17, length)
     segment = segment[:6] + struct.pack("!H", checksum(pseudo + segment) or 0xffff) + segment[8:]
-    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + length, 0, 0x4000, 64, 17, 0, source_ip, GUEST_IP)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + length, 0, 0x4000, 64, 17, 0, source_ip, destination_ip)
     ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
-    return GUEST_MAC + HOST_MAC + b"\x08\x00" + ip + segment
+    return destination_mac + HOST_MAC + b"\x08\x00" + ip + segment
 
 
 def udp_response(frame, destination_port):

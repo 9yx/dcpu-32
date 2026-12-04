@@ -53,6 +53,9 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             wait_for_output(process, b"POSIX UDP6 ready\n")
             prime_ipv6(peer, guest)
             exchange_udp6(peer, guest, bytes(i % 251 for i in range(1452)))
+            peer.sendto(udp_frame(b"unicast", destination_port=8081), guest)
+            peer.sendto(udp_frame(b"directed", destination_port=8081,
+                                  destination_ip=socket.inet_aton("10.77.0.255"), destination_mac=b"\xff" * 6), guest)
             receive_udp6(peer, guest, bytes(range(8)))
             receive_udp6(peer, guest, b"C IPv6 sendmsg")
             exchange_udp6(peer, guest, b"")
@@ -65,4 +68,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX IPv4/IPv6 UDP passed C and Rust I/O, EFAULT, peek, truncation, poll, timeouts, peer filtering and AF_UNSPEC")
+print("POSIX IPv4/IPv6 UDP passed same-port bindings, directed broadcast, C and Rust I/O, EFAULT, peek, truncation, poll, timeouts and peer filtering")

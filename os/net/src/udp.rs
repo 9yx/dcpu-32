@@ -4,7 +4,7 @@ use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
-    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion},
+    wire::{IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpVersion},
 };
 use crate::wildcard;
 
@@ -16,6 +16,8 @@ const QUEUE_BYTES: usize = QUEUE_PACKETS * UDP_PAYLOAD_MAX;
 const FIRST_EPHEMERAL: u16 = 49152;
 
 pub struct UdpBuffers {
+    ingress: [[u8; UDP_PAYLOAD_MAX]; UDP_SESSIONS],
+    ingress_meta: [[PacketMetadata; 1]; UDP_SESSIONS],
     rx: [[u8; QUEUE_BYTES]; UDP_SESSIONS],
     tx: [[u8; QUEUE_BYTES]; UDP_SESSIONS],
     rx_meta: [[PacketMetadata; QUEUE_PACKETS]; UDP_SESSIONS],
@@ -25,6 +27,8 @@ pub struct UdpBuffers {
 impl UdpBuffers {
     pub const fn new() -> Self {
         Self {
+            ingress: [[0; UDP_PAYLOAD_MAX]; UDP_SESSIONS],
+            ingress_meta: [[PacketMetadata::EMPTY; 1]; UDP_SESSIONS],
             rx: [[0; QUEUE_BYTES]; UDP_SESSIONS],
             tx: [[0; QUEUE_BYTES]; UDP_SESSIONS],
             rx_meta: [[PacketMetadata::EMPTY; QUEUE_PACKETS]; UDP_SESSIONS],
@@ -45,38 +49,50 @@ struct Peer {
     source: IpAddress,
 }
 
-struct Entry {
+struct Entry<'a> {
     socket: SocketHandle,
+    receive: PacketBuffer<'a>,
     id: u32,
     owner: u32,
     opens: u16,
     version: IpVersion,
+    local: IpListenEndpoint,
     peer: Option<Peer>,
 }
 
-pub(crate) struct Sessions {
-    entries: [Entry; UDP_SESSIONS],
+pub(crate) struct Sessions<'a> {
+    entries: [Entry<'a>; UDP_SESSIONS],
     next: u32,
 }
 
-impl Sessions {
-    pub fn new<'a>(sockets: &mut SocketSet<'a>, buffers: &'a mut UdpBuffers) -> Self {
+impl<'a> Sessions<'a> {
+    pub fn new(sockets: &mut SocketSet<'a>, buffers: &'a mut UdpBuffers) -> Self {
+        let mut ingress = buffers.ingress.iter_mut().zip(&mut buffers.ingress_meta);
         let mut receive = buffers.rx.iter_mut().zip(&mut buffers.rx_meta);
         let mut transmit = buffers.tx.iter_mut().zip(&mut buffers.tx_meta);
         let entries = core::array::from_fn(|_| {
+            let (ingress, ingress_meta) = ingress.next().unwrap();
             let (rx, rx_meta) = receive.next().unwrap();
             let (tx, tx_meta) = transmit.next().unwrap();
             let socket = sockets.add(Socket::new(
-                PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
+                PacketBuffer::new(&mut ingress_meta[..], &mut ingress[..]),
                 PacketBuffer::new(&mut tx_meta[..], &mut tx[..]),
             ));
-            Entry { socket, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, peer: None }
+            Entry {
+                socket, receive: PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
+                id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4,
+                local: IpListenEndpoint::default(), peer: None,
+            }
         });
         Self { entries, next: 1 }
     }
 
-    fn find(&self, id: u32) -> Result<&Entry, u32> {
+    fn find(&self, id: u32) -> Result<&Entry<'a>, u32> {
         self.entries.iter().find(|entry| entry.opens != 0 && entry.id == id).ok_or(EBADF)
+    }
+
+    fn find_mut(&mut self, id: u32) -> Result<&mut Entry<'a>, u32> {
+        self.entries.iter_mut().find(|entry| entry.opens != 0 && entry.id == id).ok_or(EBADF)
     }
 
     pub fn exists(&self, id: u32) -> bool {
@@ -92,7 +108,7 @@ impl Sessions {
     }
 
     pub fn open(&mut self, id: u32, owner: u32) -> Result<(), u32> {
-        let entry = self.entries.iter_mut().find(|entry| entry.opens != 0 && entry.id == id).ok_or(EBADF)?;
+        let entry = self.find_mut(id)?;
         if entry.owner != owner {
             return Err(EPERM);
         }
@@ -104,7 +120,10 @@ impl Sessions {
         let entry = self.entries.iter_mut().find(|entry| entry.opens == 0).ok_or(EMFILE)?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(EOVERFLOW)?;
-        *entry = Entry { socket: entry.socket, id, owner, opens: 1, version, peer: None };
+        entry.id = id;
+        entry.owner = owner;
+        entry.opens = 1;
+        entry.version = version;
         Ok(id)
     }
 
@@ -113,25 +132,26 @@ impl Sessions {
             entry.opens -= 1;
             if entry.opens == 0 {
                 entry.peer = None;
+                entry.local = IpListenEndpoint::default();
+                while entry.receive.dequeue().is_ok() {}
                 sockets.get_mut::<Socket>(entry.socket).close();
             }
         }
     }
 
-    pub fn bind(&self, sockets: &mut SocketSet<'_>, id: u32, address: IpAddress, port: u16) -> Result<(), u32> {
+    pub fn bind(&mut self, sockets: &mut SocketSet<'_>, id: u32, address: IpAddress, port: u16) -> Result<(), u32> {
         let entry = self.find(id)?;
         if address.version() != entry.version {
             return Err(EAFNOSUPPORT);
         }
-        if sockets.get::<Socket>(entry.socket).is_open() {
+        if entry.local.port != 0 {
             return Err(EINVAL);
         }
         let address = (!address.is_unspecified()).then_some(address);
         let busy = |port| self.entries.iter().any(|other| {
-            let bound = sockets.get::<Socket>(other.socket).endpoint();
-            // smoltcp can deliver broadcast/multicast to a wildcard socket of either family.
-            bound.port == port && (entry.version != other.version
-                || bound.addr == address || bound.addr.is_none() || address.is_none())
+            let bound = other.local;
+            entry.version == other.version && bound.port == port
+                && (bound.addr == address || bound.addr.is_none() || address.is_none())
         });
         let port = if port == 0 {
             (FIRST_EPHEMERAL..FIRST_EPHEMERAL + UDP_SESSIONS as u16)
@@ -141,7 +161,10 @@ impl Sessions {
         } else {
             port
         };
-        sockets.get_mut::<Socket>(entry.socket).bind(IpListenEndpoint { addr: address, port }).map_err(|_| EINVAL)
+        let local = IpListenEndpoint { addr: address, port };
+        sockets.get_mut::<Socket>(entry.socket).bind(local).map_err(|_| EINVAL)?;
+        self.find_mut(id)?.local = local;
+        Ok(())
     }
 
     pub fn connect(
@@ -154,26 +177,26 @@ impl Sessions {
         if address.addr.version() != entry.version {
             return Err(EAFNOSUPPORT);
         }
-        let endpoint = sockets.get::<Socket>(entry.socket).endpoint();
+        let endpoint = entry.local;
         let source = endpoint.addr.or(source).filter(|source| !source.is_unspecified()).ok_or(EADDRNOTAVAIL)?;
         if endpoint.port == 0 {
             self.bind(sockets, id, wildcard(entry.version), 0)?;
         }
-        let entry = self.entries.iter_mut().find(|entry| entry.opens != 0 && entry.id == id).ok_or(EBADF)?;
+        let entry = self.find_mut(id)?;
         entry.peer = Some(Peer { address, source });
-        Self::filter(sockets.get_mut::<Socket>(entry.socket), entry);
+        Self::filter(entry);
         Ok(())
     }
 
     pub fn disconnect(&mut self, id: u32) -> Result<(), u32> {
-        let entry = self.entries.iter_mut().find(|entry| entry.opens != 0 && entry.id == id).ok_or(EBADF)?;
+        let entry = self.find_mut(id)?;
         entry.peer = None;
         Ok(())
     }
 
-    pub fn local(&self, sockets: &SocketSet<'_>, id: u32) -> Result<IpEndpoint, u32> {
+    pub fn local(&self, id: u32) -> Result<IpEndpoint, u32> {
         let entry = self.find(id)?;
-        let endpoint = sockets.get::<Socket>(entry.socket).endpoint();
+        let endpoint = entry.local;
         let address = endpoint.addr.unwrap_or_else(|| entry.peer.map_or(wildcard(entry.version), |peer| peer.source));
         Ok(IpEndpoint::new(address, endpoint.port))
     }
@@ -182,32 +205,52 @@ impl Sessions {
         self.find(id)?.peer.map(|peer| peer.address).ok_or(ENOTCONN)
     }
 
-    fn filter(socket: &mut Socket<'_>, entry: &Entry) {
-        while socket.peek().is_ok_and(|(_, metadata)| {
-            metadata.endpoint.addr.version() != entry.version || entry.peer.is_some_and(|peer| {
-                metadata.endpoint != peer.address || metadata.local_address != Some(peer.source)
-            })
-        }) {
-            let _ = socket.recv();
+    fn peer_matches(peer: Option<Peer>, metadata: &UdpMetadata) -> bool {
+        peer.is_none_or(|peer| metadata.endpoint == peer.address && metadata.local_address == Some(peer.source))
+    }
+
+    fn filter(entry: &mut Entry<'_>) {
+        while entry.receive.peek().is_ok_and(|(metadata, _)| !Self::peer_matches(entry.peer, metadata)) {
+            let _ = entry.receive.dequeue();
         }
     }
 
-    pub fn maintain(&self, sockets: &mut SocketSet<'_>) {
-        for entry in &self.entries {
-            if entry.opens != 0 {
-                Self::filter(sockets.get_mut::<Socket>(entry.socket), entry);
+    pub fn dispatch(&mut self, sockets: &mut SocketSet<'_>, addresses: &[IpCidr]) {
+        for index in 0..self.entries.len() {
+            let ingress = &self.entries[index];
+            let port = ingress.local.port;
+            let socket = sockets.get_mut::<Socket>(ingress.socket);
+            while let Ok((packet, metadata)) = socket.recv() {
+                let Some(destination) = metadata.local_address else { continue; };
+                let version = destination.version();
+                let group = destination.is_multicast() || match destination {
+                    IpAddress::Ipv4(address) => address.is_broadcast() || addresses.iter().any(|cidr| {
+                        matches!(cidr, IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(address))
+                    }),
+                    IpAddress::Ipv6(_) => false,
+                };
+                // smoltcp delivers to its first matching socket, even for the other family.
+                let target = self.entries.iter_mut().find(|entry| {
+                    entry.version == version && entry.local.port == port
+                        && (group || entry.local.addr.is_none_or(|bound| bound == destination))
+                        && Self::peer_matches(entry.peer, &metadata)
+                });
+                if let Some(target) = target {
+                    if let Ok(buffer) = target.receive.enqueue(packet.len(), metadata) {
+                        buffer.copy_from_slice(packet);
+                    }
+                }
             }
         }
     }
 
-    pub fn readiness(&self, sockets: &mut SocketSet<'_>, id: u32) -> Result<(bool, bool), u32> {
-        let entry = self.find(id)?;
-        let socket = sockets.get_mut::<Socket>(entry.socket);
-        Self::filter(socket, entry);
-        Ok((socket.can_recv(), socket.can_send()))
+    pub fn readiness(&mut self, sockets: &SocketSet<'_>, id: u32) -> Result<(bool, bool), u32> {
+        let entry = self.find_mut(id)?;
+        Self::filter(entry);
+        Ok((!entry.receive.is_empty(), sockets.get::<Socket>(entry.socket).can_send()))
     }
 
-    pub fn send(&self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8]) -> Result<(), u32> {
+    pub fn send(&mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8]) -> Result<(), u32> {
         if peer.port == 0 || peer.addr.is_unspecified() {
             return Err(EINVAL);
         }
@@ -219,9 +262,10 @@ impl Sessions {
         if bytes.len() > limit {
             return Err(dcpu32_user::EMSGSIZE);
         }
-        if !sockets.get::<Socket>(entry.socket).is_open() {
+        if entry.local.port == 0 {
             self.bind(sockets, id, wildcard(entry.version), 0)?;
         }
+        let entry = self.find(id)?;
         let mut metadata = UdpMetadata::from(peer);
         metadata.local_address = entry.peer.map(|selected| selected.source);
         sockets.get_mut::<Socket>(entry.socket).send_slice(bytes, metadata)
@@ -232,15 +276,12 @@ impl Sessions {
     }
 
     pub fn receive(
-        &self, sockets: &mut SocketSet<'_>, id: u32,
+        &mut self, id: u32,
         deliver: impl FnOnce(IpEndpoint, &[u8]) -> Result<usize, u32>,
     ) -> Result<usize, u32> {
-        let entry = self.find(id)?;
-        let socket = sockets.get_mut::<Socket>(entry.socket);
-        Self::filter(socket, entry);
-        let (bytes, metadata) = socket.peek().map_err(|_| EAGAIN)?;
-        let size = deliver(metadata.endpoint, bytes)?;
-        socket.recv().map_err(|_| EAGAIN)?;
-        Ok(size)
+        let entry = self.find_mut(id)?;
+        Self::filter(entry);
+        entry.receive.dequeue_with(|metadata, bytes| deliver(metadata.endpoint, bytes))
+            .map_err(|_| EAGAIN)?
     }
 }

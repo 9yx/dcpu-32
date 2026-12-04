@@ -9,7 +9,7 @@ use dcpu32_user::{
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
     EADDRNOTAVAIL, EAFNOSUPPORT, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
-use smoltcp::{iface::{Interface, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
+use smoltcp::{iface::{Interface, PollIngressSingleResult, PollResult, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
 
 use crate::{tcp::Sessions, udp::Sessions as UdpSessions};
 mod udp;
@@ -86,7 +86,7 @@ impl Node {
 
 pub struct TcpExport<'a, D> {
     sessions: Sessions<'a>,
-    udp: Option<UdpSessions>,
+    udp: Option<UdpSessions<'a>>,
     interface: Interface,
     identity: Option<InterfaceInfo>,
     device: D,
@@ -130,12 +130,22 @@ impl<'a, D: Device> TcpExport<'a, D> {
     }
 
     pub fn poll(&mut self, now: Instant) {
-        self.interface.poll(now, &mut self.device, &mut self.sessions.sockets);
+        let sockets = &mut self.sessions.sockets;
+        if let Some(udp) = &mut self.udp {
+            self.interface.poll_maintenance(now);
+            loop {
+                match self.interface.poll_ingress_single(now, &mut self.device, sockets) {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => udp.dispatch(sockets, self.interface.ip_addrs()),
+                }
+            }
+            while self.interface.poll_egress(now, &mut self.device, sockets) != PollResult::None {}
+        } else {
+            self.interface.poll(now, &mut self.device, sockets);
+        }
         self.now = now;
         self.sessions.maintain(now);
-        if let Some(udp) = &self.udp {
-            udp.maintain(&mut self.sessions.sockets);
-        }
     }
 
     fn udp_control(&mut self, id: u32, input: &[u8]) -> Result<(), u32> {
@@ -375,7 +385,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             }
             Node::Udp(UdpNode::Data(id)) => {
                 if offset != 0 { return Err(EINVAL); }
-                return self.udp.as_ref().ok_or(ENOENT)?.receive(&mut self.sessions.sockets, id, |peer, bytes| {
+                return self.udp.as_mut().ok_or(ENOENT)?.receive(id, |peer, bytes| {
                     udp::write_record(peer, bytes, output)
                 });
             }
@@ -386,7 +396,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 &digits[start..]
             }
             Node::Udp(UdpNode::Local(id)) => {
-                let address = self.udp.as_ref().ok_or(ENOENT)?.local(&self.sessions.sockets, id)?;
+                let address = self.udp.as_ref().ok_or(ENOENT)?.local(id)?;
                 encode_endpoint(address, &mut endpoint);
                 &endpoint[..endpoint_size(address.addr.version())]
             }
@@ -396,7 +406,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 &endpoint[..endpoint_size(address.addr.version())]
             }
             Node::Udp(UdpNode::Events(id)) => {
-                let (read, write) = self.udp.as_ref().ok_or(ENOENT)?.readiness(&mut self.sessions.sockets, id)?;
+                let (read, write) = self.udp.as_mut().ok_or(ENOENT)?.readiness(&self.sessions.sockets, id)?;
                 event_bytes = udp::events(read, write);
                 &event_bytes
             }
@@ -445,7 +455,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         match node {
             Node::Udp(UdpNode::Control(id)) if offset == 0 => self.udp_control(id, input).map(|()| input.len()),
             Node::Udp(UdpNode::Data(id)) if offset == 0 => {
-                let sessions = self.udp.as_ref().ok_or(ENOENT)?;
+                let sessions = self.udp.as_mut().ok_or(ENOENT)?;
                 let (peer, bytes) = udp::split_record(sessions.version(id)?, input)?;
                 sessions.send(&mut self.sessions.sockets, id, peer, bytes)?;
                 Ok(input.len())
