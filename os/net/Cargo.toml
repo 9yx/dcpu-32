@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 smoltcp = { version = "0.14.0", default-features = false, features = [
-    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "socket-udp",
+    "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-udp",
 ] }
 
 dcpu32-user = { path = "../user" }

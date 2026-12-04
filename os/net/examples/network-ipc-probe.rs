@@ -10,7 +10,7 @@ mod guest {
     use dcpu32_user::{
         exchange_network, getpid, ninep::{Client, Fid, Opened, Walk}, receive, reply, write,
         poll::{POLLIN, POLLOUT, POLLRDNORM}, time::monotonic_micros,
-        EADDRINUSE, EAGAIN, EMSGSIZE, ENOTCONN, EPERM, O_RDONLY, O_RDWR,
+        EADDRINUSE, EAFNOSUPPORT, EAGAIN, EMSGSIZE, ENOTCONN, EPERM, O_RDONLY, O_RDWR,
     };
 
     dcpu32_user::entry!(run);
@@ -21,17 +21,17 @@ mod guest {
         }
     }
 
-    fn udp_round_trip(
+    fn open(
         client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
-        root: Fid,
+        root: Fid, path: &[&[u8]], flags: u32,
+    ) -> Opened {
+        let Walk::Complete { fid, .. } = client.walk(root, path).unwrap() else { panic!("incomplete walk") };
+        client.open(fid, flags).unwrap()
+    }
+
+    fn udp_round_trip(
+        client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>, root: Fid,
     ) {
-        fn open(
-            client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
-            root: Fid, path: &[&[u8]], flags: u32,
-        ) -> Opened {
-            let Walk::Complete { fid, .. } = client.walk(root, path).unwrap() else { panic!("incomplete walk") };
-            client.open(fid, flags).unwrap()
-        }
         let control = open(client, root, &[b"udp", b"clone"], O_RDWR);
         let mut number = [0; 11];
         let size = client.read(control, 0, &mut number).unwrap();
@@ -96,6 +96,61 @@ mod guest {
         }
     }
 
+    fn udp6_round_trip(
+        client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>, root: Fid,
+    ) {
+        let control = open(client, root, &[b"udp6", b"clone"], O_RDWR);
+        let mut number = [0; 11];
+        let size = client.read(control, 0, &mut number).unwrap();
+        let id = number[..size].strip_suffix(b"\n").unwrap();
+        assert!(!matches!(client.walk(root, &[b"udp", id]), Ok(Walk::Complete { .. })));
+        assert_eq!(client.write(control, 0, b"bind 0.0.0.0!8081"), Err(EAFNOSUPPORT));
+        let bind = b"bind ::!8081";
+        assert_eq!(client.write(control, 0, bind), Ok(bind.len()));
+        let ipv4 = open(client, root, &[b"udp", b"clone"], O_RDWR);
+        assert_eq!(client.write(ipv4, 0, b"bind 0.0.0.0!8081"), Err(EADDRINUSE));
+        client.clunk(ipv4.fid).unwrap();
+
+        let local = open(client, root, &[b"udp6", id, b"local"], O_RDONLY);
+        let remote = open(client, root, &[b"udp6", id, b"remote"], O_RDONLY);
+        let data = open(client, root, &[b"udp6", id, b"data"], O_RDWR);
+        let mut endpoint = [0; 18];
+        assert_eq!(client.read(local, 0, &mut endpoint), Ok(18));
+        assert_eq!(&endpoint[..16], &[0; 16]);
+        assert_eq!(&endpoint[16..], &8081u16.to_be_bytes());
+        let connect = b"connect fd77::1!32000";
+        assert_eq!(client.write(control, 0, connect), Ok(connect.len()));
+        assert_eq!(client.read(local, 0, &mut endpoint), Ok(18));
+        assert_eq!(&endpoint[..16], &"fd77::2".parse::<core::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(client.read(remote, 0, &mut endpoint), Ok(18));
+        assert_eq!(&endpoint[..16], &"fd77::1".parse::<core::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(&endpoint[16..], &32000u16.to_be_bytes());
+        let mut oversized = [0; 1471];
+        oversized[..18].copy_from_slice(&endpoint);
+        assert_eq!(client.write(data, 0, &oversized), Err(EMSGSIZE));
+
+        console(b"network 9P UDP6 ready\n");
+        let deadline = monotonic_micros().unwrap() + 1_000_000;
+        let mut record = [0; 1470];
+        for expected in [record.len(), 18] {
+            loop {
+                match client.read(data, 0, &mut record) {
+                    Err(EAGAIN) => assert!(monotonic_micros().unwrap() < deadline),
+                    result => {
+                        assert_eq!(result, Ok(expected));
+                        break;
+                    }
+                }
+            }
+            assert_eq!(record[..18], endpoint);
+            assert!(record[18..expected].iter().enumerate().all(|(index, &byte)| byte == (index % 251) as u8));
+            assert_eq!(client.write(data, 0, &record[..expected]), Ok(expected));
+        }
+        for file in [local, remote, data, control] {
+            client.clunk(file.fid).unwrap();
+        }
+    }
+
     fn run() -> i32 {
         if getpid().unwrap() == 1 {
             let mut frame = [0; 1536];
@@ -138,6 +193,7 @@ mod guest {
         assert_eq!(client.open(accept, O_RDWR), Err(EAGAIN));
         client.clunk(accept).unwrap();
         udp_round_trip(&mut client, root);
+        udp6_round_trip(&mut client, root);
         client.clunk(control.fid).unwrap();
         assert!(reply(caller, [0, 1, 0, 0]));
         assert!(receive().is_none());

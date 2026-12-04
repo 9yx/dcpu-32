@@ -14,7 +14,7 @@ mod guest {
     };
     use smoltcp::{
         iface::{Config, Interface, SocketStorage}, time::Instant,
-        wire::{EthernetAddress, IpCidr, Ipv4Address},
+        wire::{EthernetAddress, IpCidr, Ipv4Address, Ipv6Address},
     };
 
     dcpu32_user::entry!(run);
@@ -55,6 +55,7 @@ mod guest {
         let mut interface = Interface::new(config, &mut device, instant(now));
         interface.update_ip_addrs(|addresses| {
             addresses.push(IpCidr::new(Ipv4Address::new(10, 77, 0, 2).into(), 24)).unwrap();
+            addresses.push(IpCidr::new(Ipv6Address::new(0xfd77, 0, 0, 0, 0, 0, 0, 2).into(), 64)).unwrap();
         });
 
         // This guest task owns the Ethernet mapping and all transport buffers.

@@ -1,6 +1,6 @@
 //! 9P nodes and record encoding for the UDP socket pool.
 
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 use dcpu32_user::{
     dirent::{DT_CHR, DT_DIR, DT_REG},
@@ -8,14 +8,15 @@ use dcpu32_user::{
     poll::{POLLIN, POLLOUT, POLLRDNORM},
     EINVAL, EMSGSIZE, ENOENT, ENOTDIR,
 };
+use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion};
 
-use super::{decimal, DEVICE, ENDPOINT_BYTES};
+use super::{decimal, DEVICE};
 use crate::udp::Sessions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UdpNode {
-    Directory,
-    Clone,
+    Directory(IpVersion),
+    Clone(IpVersion),
     Session(u32),
     Control(u32),
     Data(u32),
@@ -28,13 +29,13 @@ impl UdpNode {
     pub(super) fn id(self) -> Option<u32> {
         match self {
             Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Remote(id) | Self::Events(id) => Some(id),
-            Self::Directory | Self::Clone => None,
+            Self::Directory(_) | Self::Clone(_) => None,
         }
     }
 
     pub(super) fn kind(self) -> u8 {
         match self {
-            Self::Directory | Self::Session(_) => DT_DIR,
+            Self::Directory(_) | Self::Session(_) => DT_DIR,
             Self::Data(_) => DT_CHR,
             _ => DT_REG,
         }
@@ -42,8 +43,10 @@ impl UdpNode {
 
     pub(super) fn qid(self) -> Qid {
         let path = match self {
-            Self::Directory => 0,
-            Self::Clone => 1,
+            Self::Directory(IpVersion::Ipv4) => 0,
+            Self::Clone(IpVersion::Ipv4) => 1,
+            Self::Directory(IpVersion::Ipv6) => 2,
+            Self::Clone(IpVersion::Ipv6) => 3,
             Self::Session(id) => u64::from(id) * 8,
             Self::Control(id) => u64::from(id) * 8 + 1,
             Self::Data(id) => u64::from(id) * 8 + 2,
@@ -56,13 +59,13 @@ impl UdpNode {
 
     pub(super) fn walk(self, sessions: &Sessions, name: &[u8]) -> Result<Self, u32> {
         match (self, name) {
-            (Self::Directory, b"clone") => Ok(Self::Clone),
-            (Self::Directory, name) => {
+            (Self::Directory(version), b"clone") => Ok(Self::Clone(version)),
+            (Self::Directory(version), name) => {
                 let id = super::parse_id(name)?;
-                sessions.exists(id).then_some(Self::Session(id)).ok_or(ENOENT)
+                (sessions.version(id) == Ok(version)).then_some(Self::Session(id)).ok_or(ENOENT)
             }
             (Self::Session(id), name) if sessions.exists(id) => match name {
-                b".." => Ok(Self::Directory),
+                b".." => sessions.version(id).map(Self::Directory),
                 b"ctl" => Ok(Self::Control(id)),
                 b"data" => Ok(Self::Data(id)),
                 b"local" => Ok(Self::Local(id)),
@@ -82,12 +85,12 @@ impl UdpNode {
             visit(DirectoryEntry { qid: node.qid(), next, kind: node.kind(), name })
         };
         match self {
-            Self::Directory => {
-                if offset == 0 && !entry(Self::Clone, 1, b"clone") {
+            Self::Directory(version) => {
+                if offset == 0 && !entry(Self::Clone(version), 1, b"clone") {
                     return Ok(());
                 }
                 let mut cookie = offset.max(1);
-                while let Some(id) = sessions.ids().filter(|&id| u64::from(id) + 1 > cookie).min() {
+                while let Some(id) = sessions.ids(version).filter(|&id| u64::from(id) + 1 > cookie).min() {
                     let mut digits = [0; 10];
                     let start = decimal(id, &mut digits);
                     cookie = u64::from(id) + 1;
@@ -117,23 +120,39 @@ impl UdpNode {
     }
 }
 
-pub(super) fn encode_endpoint(socket: SocketAddrV4, output: &mut [u8]) {
-    output[..4].copy_from_slice(&socket.ip().octets());
-    output[4..ENDPOINT_BYTES].copy_from_slice(&socket.port().to_be_bytes());
+pub(super) const fn endpoint_size(version: IpVersion) -> usize {
+    match version {
+        IpVersion::Ipv4 => 6,
+        IpVersion::Ipv6 => 18,
+    }
 }
 
-pub(super) fn split_record(input: &[u8]) -> Result<(SocketAddrV4, &[u8]), u32> {
-    let (prefix, bytes) = input.split_at_checked(ENDPOINT_BYTES).ok_or(EINVAL)?;
-    let address = Ipv4Addr::new(prefix[0], prefix[1], prefix[2], prefix[3]);
-    let port = u16::from_be_bytes([prefix[4], prefix[5]]);
-    Ok((SocketAddrV4::new(address, port), bytes))
+pub(super) fn encode_endpoint(socket: IpEndpoint, output: &mut [u8]) {
+    let end = endpoint_size(socket.addr.version());
+    match socket.addr {
+        IpAddress::Ipv4(address) => output[..4].copy_from_slice(&address.octets()),
+        IpAddress::Ipv6(address) => output[..16].copy_from_slice(&address.octets()),
+    }
+    output[end - 2..end].copy_from_slice(&socket.port.to_be_bytes());
 }
 
-pub(super) fn write_record(socket: SocketAddrV4, bytes: &[u8], output: &mut [u8]) -> Result<usize, u32> {
-    let size = ENDPOINT_BYTES + bytes.len();
+pub(super) fn split_record(version: IpVersion, input: &[u8]) -> Result<(IpEndpoint, &[u8]), u32> {
+    let end = endpoint_size(version);
+    let (prefix, bytes) = input.split_at_checked(end).ok_or(EINVAL)?;
+    let address = match version {
+        IpVersion::Ipv4 => Ipv4Addr::from(<[u8; 4]>::try_from(&prefix[..4]).unwrap()).into(),
+        IpVersion::Ipv6 => Ipv6Addr::from(<[u8; 16]>::try_from(&prefix[..16]).unwrap()).into(),
+    };
+    let port = u16::from_be_bytes([prefix[end - 2], prefix[end - 1]]);
+    Ok((IpEndpoint::new(address, port), bytes))
+}
+
+pub(super) fn write_record(socket: IpEndpoint, bytes: &[u8], output: &mut [u8]) -> Result<usize, u32> {
+    let prefix = endpoint_size(socket.addr.version());
+    let size = prefix + bytes.len();
     let output = output.get_mut(..size).ok_or(EMSGSIZE)?;
     encode_endpoint(socket, output);
-    output[ENDPOINT_BYTES..].copy_from_slice(bytes);
+    output[prefix..].copy_from_slice(bytes);
     Ok(size)
 }
 
