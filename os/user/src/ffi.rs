@@ -1146,13 +1146,19 @@ pub unsafe extern "C" fn recv(
 }
 
 /// # Safety
-/// Nonempty payload and address buffers must be readable through their supplied lengths.
+/// Nonempty payloads and datagram addresses must be readable through their supplied lengths.
 #[no_mangle]
 pub unsafe extern "C" fn sendto(
     fd: c_int, buffer: *const c_void, len: usize, flags: c_int, address: *const c_void, length: c_uint,
 ) -> isize {
+    use crate::socket::{getsockopt, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_TYPE};
     if address.is_null() {
         return unsafe { send(fd, buffer, len, flags) };
+    }
+    match getsockopt(fd, SOL_SOCKET, SO_TYPE) {
+        Ok(SOCK_STREAM | SOCK_SEQPACKET) => return unsafe { send(fd, buffer, len, flags) },
+        Ok(_) => (),
+        Err(errno) => return failure(errno as c_int),
     }
     let bytes = if len == 0 {
         &[]
@@ -1178,11 +1184,23 @@ pub unsafe extern "C" fn sendto(
 pub unsafe extern "C" fn recvfrom(
     fd: c_int, buffer: *mut c_void, len: usize, flags: c_int, address: *mut c_void, length: *mut c_uint,
 ) -> isize {
+    use crate::socket::{getsockopt, SOCK_STREAM, SOL_SOCKET, SO_TYPE};
     if address.is_null() {
         return unsafe { recv(fd, buffer, len, flags) };
     }
     if (buffer.is_null() && len != 0) || length.is_null() {
         return failure(EFAULT);
+    }
+    match getsockopt(fd, SOL_SOCKET, SO_TYPE) {
+        Ok(SOCK_STREAM) => {
+            let count = unsafe { recv(fd, buffer, len, flags) };
+            if count >= 0 {
+                unsafe { length.write(0) };
+            }
+            return count;
+        }
+        Ok(_) => (),
+        Err(errno) => return failure(errno as c_int),
     }
     match unsafe { crate::socket::recvfrom_into(fd, buffer.cast(), len, flags) } {
         Ok((count, source)) => {

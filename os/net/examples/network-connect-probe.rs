@@ -10,9 +10,10 @@ mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
         close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, ECONNRESET, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
+        ffi::{recvfrom as c_recvfrom, sendto as c_sendto},
         socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, listen, recv, send,
-            sendmsg, setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
-            SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
+            sendmsg, setsockopt, shutdown, socket, socketpair, AF_INET, AF_UNIX, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK,
+            SHUT_RD, SHUT_RDWR, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
         poll::{poll, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT},
         select::{select, FdSet, Timeval},
     };
@@ -21,6 +22,7 @@ mod guest {
 
     unsafe extern "C" {
         fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int;
+        fn __dcpu_errno_location() -> *mut c_int;
     }
 
     fn run() -> i32 {
@@ -34,6 +36,10 @@ mod guest {
         close(listener).unwrap();
 
         let first = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        let ignored_destination = [0xffu8; 16];
+        let destination = ignored_destination.as_ptr().cast();
+        assert_eq!(unsafe { c_sendto(first, b"".as_ptr().cast(), 0, MSG_NOSIGNAL, destination, 16) }, -1);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, ENOTCONN as c_int);
         assert_eq!(send(first, b"", MSG_NOSIGNAL), Err(ENOTCONN));
         assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Err(ENOTCONN));
         setsockopt(first, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
@@ -57,12 +63,24 @@ mod guest {
 
         let alias = dup(first).unwrap();
         let mut bytes = [0; 7];
+        let mut from = [0xffu8; 28];
+        let mut from_len = from.len() as c_uint;
         write(1, b"POSIX shutdown receive ready\n").unwrap();
-        assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(bytes.len()));
+        assert_eq!(unsafe { c_recvfrom(alias, bytes.as_mut_ptr().cast(), bytes.len(), MSG_PEEK,
+            from.as_mut_ptr().cast(), &mut from_len) }, 7);
+        assert_eq!(from_len, 0);
+        assert_eq!(from, [0xff; 28]);
         assert_eq!(&bytes, b"discard");
+        from_len = from.len() as c_uint;
+        assert_eq!(unsafe { c_recvfrom(alias, bytes.as_mut_ptr().cast(), 2, 0,
+            from.as_mut_ptr().cast(), &mut from_len) }, 2);
+        assert_eq!(&bytes[..2], b"di");
+        assert_eq!(from_len, 0);
+        assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(5));
+        assert_eq!(&bytes[..5], b"scard");
         shutdown(first, SHUT_RD).unwrap();
         assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(0));
-        assert_eq!(send(alias, b"after RD", MSG_NOSIGNAL), Ok(8));
+        assert_eq!(unsafe { c_sendto(alias, b"after RD".as_ptr().cast(), 8, MSG_NOSIGNAL, destination, 16) }, 8);
         close(alias).unwrap();
 
         let second = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
@@ -101,6 +119,12 @@ mod guest {
         assert_eq!(send(first, b"", MSG_NOSIGNAL), Err(EPIPE));
         assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Err(EPIPE));
         close(first).unwrap();
+        let (sender, receiver) = socketpair(AF_UNIX, SOCK_SEQPACKET, 0).unwrap();
+        assert_eq!(unsafe { c_sendto(sender, b"record".as_ptr().cast(), 6, MSG_EOR, destination, 16) }, 6);
+        assert_eq!(recv(receiver, &mut bytes, 0), Ok(6));
+        assert_eq!(&bytes[..6], b"record");
+        close(sender).unwrap();
+        close(receiver).unwrap();
         for (port, ready) in [
             (8082, b"POSIX reset read ready\n".as_slice()),
             (8083, b"POSIX reset option ready\n".as_slice()),
