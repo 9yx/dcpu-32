@@ -5,9 +5,9 @@ import time
 from tcp import DESTINATION_PORT, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, SOURCE_PORT, checksum, wait_for
 
 
-def udp_frame(payload, *, source_port=SOURCE_PORT, source_ip=HOST_IP):
+def udp_frame(payload, *, source_port=SOURCE_PORT, source_ip=HOST_IP, destination_port=DESTINATION_PORT):
     length = 8 + len(payload)
-    segment = struct.pack("!HHHH", source_port, DESTINATION_PORT, length, 0) + payload
+    segment = struct.pack("!HHHH", source_port, destination_port, length, 0) + payload
     pseudo = source_ip + GUEST_IP + struct.pack("!BBH", 0, 17, length)
     segment = segment[:6] + struct.pack("!H", checksum(pseudo + segment) or 0xffff) + segment[8:]
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + length, 0, 0x4000, 64, 17, 0, source_ip, GUEST_IP)

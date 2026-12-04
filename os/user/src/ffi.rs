@@ -52,6 +52,7 @@ mod passwd;
 mod netdb;
 mod nameinfo;
 mod addrinfo;
+mod resolver;
 mod host_db;
 mod network_db;
 mod protocol_db;

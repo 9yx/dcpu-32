@@ -3,8 +3,9 @@ use core::{ffi::{c_char, CStr}, mem, net::{IpAddr, Ipv4Addr, Ipv6Addr}, ptr};
 use super::{
     inet::{AF_INET, AF_INET6},
     netdb::{lookup, resolve_error, EAI_BADFLAGS, EAI_FAMILY, EAI_NONAME, EAI_SERVICE, EAI_SOCKTYPE},
+    resolver::{self, Resolver},
 };
-use crate::{allocator::{allocate, release, ALIGN}, hosts, protocols::words, services, socket::{SOCK_DGRAM, SOCK_STREAM}, ENOMEM};
+use crate::{allocator::{allocate, release, ALIGN}, dns::{Name, RecordType}, hosts, protocols::words, services, socket::{SOCK_DGRAM, SOCK_STREAM}, ENOMEM};
 
 const PASSIVE: i32 = 1;
 const CANONNAME: i32 = 2;
@@ -108,11 +109,16 @@ fn transports(kind: i32, proto: i32, service: Option<&[u8]>, flags: i32) -> Resu
 }
 
 fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>) -> Result<List, i32> {
-    let (family, kind, proto, flags) = hints.map_or((0,0,0,0), |h| (h.family,h.kind,h.protocol,h.flags));
+    let (mut family, kind, proto, flags) = hints.map_or((0,0,0,0), |h| (h.family,h.kind,h.protocol,h.flags));
     if flags & !(PASSIVE|CANONNAME|NUMERICHOST|V4MAPPED|ALL|ADDRCONFIG|NUMERICSERV) != 0 { return Err(EAI_BADFLAGS); }
     if !matches!(family, 0 | AF_INET | AF_INET6) { return Err(EAI_FAMILY); }
-    // The guest currently configures no IP interfaces; socket transport is AF_UNIX.
-    if node.is_none() && service.is_none() || flags & ADDRCONFIG != 0 { return Err(EAI_NONAME); }
+    if node.is_none() && service.is_none() { return Err(EAI_NONAME); }
+    if flags & ADDRCONFIG != 0 {
+        if family == AF_INET6 || !resolver::ipv4_configured()? {
+            return Err(EAI_NONAME);
+        }
+        family = AF_INET;
+    }
     let choices = transports(kind, proto, service, flags)?;
     let mapped = family == AF_INET6 && flags & V4MAPPED != 0;
     let mut list = List::default();
@@ -160,6 +166,34 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>
                     found = true;
                     Ok(false)
                 }).map_err(resolve_error)?;
+            }
+            if !found {
+                let name = Name::from_text(node).ok_or(EAI_NONAME)?;
+                let dns = Resolver::configured()?;
+                let mut failure = EAI_NONAME;
+                // With AI_V4MAPPED, native IPv6 results take precedence unless AI_ALL is set.
+                for (kind, enabled) in [(RecordType::Aaaa, family != AF_INET), (RecordType::A, family != AF_INET6 || mapped)] {
+                    if !enabled || matches!(kind, RecordType::A) && mapped && found && flags & ALL == 0 {
+                        continue;
+                    }
+                    match dns.resolve(name, kind) {
+                        Ok(addresses) => {
+                            let mut canonical = [0; 255];
+                            let canonical = addresses.canonical.to_text(&mut canonical);
+                            for ip in addresses.iter() {
+                                let ip = match ip {
+                                    IpAddr::V4(v4) if mapped => IpAddr::V6(v4.to_ipv6_mapped()),
+                                    ip => ip,
+                                };
+                                emit(ip, 0, Some(canonical)).map_err(resolve_error)?;
+                                found = true;
+                            }
+                        }
+                        Err(EAI_NONAME) => (),
+                        Err(error) => failure = error,
+                    }
+                }
+                if !found { return Err(failure); }
             }
         },
     }
