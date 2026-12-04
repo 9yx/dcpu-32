@@ -5,6 +5,7 @@ use dcpu32_user::signal::{sigaction, SigAction, SIGTTIN, SIGTTOU};
 use super::{diagnostic, traps, Edits, Flow, Shell, DEFAULT_PATH, MAX_ARGS, NAME};
 
 const TERMINAL_SIGNALS: [i32; 2] = [SIGTTIN, SIGTTOU];
+const SAVED_SIGNALS: usize = traps::INTERACTIVE_IGNORES.len() + TERMINAL_SIGNALS.len();
 
 impl Shell<'_> {
     #[inline(never)]
@@ -66,13 +67,12 @@ impl Shell<'_> {
         &self, utility: &'a [u8], args: impl Iterator<Item = &'a [u8]>, interactive: bool,
         temporary: Option<&Edits>,
     ) -> u8 {
-        if !interactive || self.terminal.is_none() {
-            return self.replace_with_path(utility, args, false, temporary);
-        }
-        // A successful replacement keeps ignored dispositions. Undo the
-        // shell's internal job-control ignores before replacing its image.
-        let mut previous = [None; TERMINAL_SIGNALS.len()];
-        for (slot, signal) in previous.iter_mut().zip(TERMINAL_SIGNALS) {
+        let terminal_signals = if interactive && self.terminal.is_some() { &TERMINAL_SIGNALS[..] } else { &[] };
+        // A successful replacement keeps ignored dispositions. Only the
+        // shell's own ignores need to be removed before replacing its image.
+        let mut previous = [None; SAVED_SIGNALS];
+        let signals = traps::interactive_ignores().iter().chain(terminal_signals);
+        for (slot, &signal) in previous.iter_mut().zip(signals) {
             if traps::ignored(signal) {
                 continue;
             }
@@ -80,7 +80,7 @@ impl Shell<'_> {
                 restore_signals(previous);
                 return 126;
             };
-            *slot = Some(action);
+            *slot = Some((signal, action));
         }
         let status = self.replace_with_path(utility, args, false, temporary);
         restore_signals(previous);
@@ -96,11 +96,9 @@ pub(super) fn command_path(path: Option<&[u8]>, standard: bool) -> &[u8] {
     }
 }
 
-fn restore_signals(previous: [Option<SigAction>; TERMINAL_SIGNALS.len()]) {
-    for (signal, action) in TERMINAL_SIGNALS.into_iter().zip(previous) {
-        if let Some(action) = action {
-            let _ = sigaction(signal, Some(action));
-        }
+fn restore_signals(previous: [Option<(i32, SigAction)>; SAVED_SIGNALS]) {
+    for (signal, action) in previous.into_iter().flatten() {
+        let _ = sigaction(signal, Some(action));
     }
 }
 

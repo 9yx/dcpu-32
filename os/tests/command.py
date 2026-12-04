@@ -154,6 +154,14 @@ ENV='${ENV_SIDE_EFFECT:=/env files}/session rc' /bin/sh-egid -ic 'printf "env:gi
 ENV=/env-exit sh -ic 'printf "env:unreachable\n"' 2>/dev/null
 printf 'env:exit=%s\n' "$?"
 PS1='' ENV=/env-tty sh -s
+sh -ic 'kill -QUIT "$$"; kill -TERM "$$"; printf "signal:interactive\n"' 2>/dev/null
+sh -ic 'trap "echo signal:trapped" TERM; kill -TERM "$$"; trap - TERM; kill -TERM "$$"; printf "signal:reset\n"' 2>/dev/null
+sh -ic 'sh -c '\''kill -TERM "$$"; exit 91'\''; printf "signal:child=%s\n" "$?"' 2>/dev/null
+sh -ic 'exec sh -c '\''kill -QUIT "$$"; exit 91'\''' 2>/dev/null
+printf 'signal:exec=%s\n' "$?"
+sh -ic 'trap "" TERM; exec sh -c '\''kill -TERM "$$"; exit 19'\''' 2>/dev/null
+printf 'signal:explicit=%s\n' "$?"
+sh -ic 'exec /missing; status=$?; kill -TERM "$$"; printf "signal:exec-failed=%s\n" "$status"' 2>/dev/null
 """
 expected = b"""$ sh /checks
 function:direct
@@ -274,6 +282,13 @@ env:uid=<unset>:1001
 env:gid=<unset>:42
 env:exit=23
 env:tty=<i>
+signal:interactive
+signal:trapped
+signal:reset
+signal:child=143
+signal:exec=131
+signal:explicit=19
+signal:exec-failed=127
 $ exit 0
 console: stopped
 """

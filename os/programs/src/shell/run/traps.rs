@@ -6,7 +6,7 @@ use core::{
 use crate::io::{diagnostic, write_all};
 use dcpu32_user::signal::{
     sigaction, signal_bit, signal_name, signal_number, SigAction, SigSet,
-    SA_RESTART, SIGCHLD, SIGINT, SIGKILL, SIGRTMAX, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+    SA_RESTART, SIGCHLD, SIGINT, SIGKILL, SIGQUIT, SIGRTMAX, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
 };
 use super::{interrupt_prompt, Flow, Shell, MAX_LINE};
 
@@ -29,6 +29,7 @@ struct Traps {
     actions: [Trap; SIGRTMAX as usize + 1],
     entry_ignored: SigSet,
     inherited: bool,
+    interactive: bool,
 }
 
 impl Traps {
@@ -52,9 +53,11 @@ static TABLE: Storage = Storage(RefCell::new(Traps {
     actions: [const { Trap::new() }; SIGRTMAX as usize + 1],
     entry_ignored: 0,
     inherited: false,
+    interactive: false,
 }));
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static RUNNING_CHILD_TRAP: AtomicBool = AtomicBool::new(false);
+pub(super) const INTERACTIVE_IGNORES: [i32; 2] = [SIGQUIT, SIGTERM];
 
 pub(super) fn initialize(interactive: bool) -> Result<(), u32> {
     let mut traps = TABLE.0.borrow_mut();
@@ -67,6 +70,12 @@ pub(super) fn initialize(interactive: bool) -> Result<(), u32> {
                 traps.actions[signal as usize].length = Some(0);
             }
         }
+    }
+    if interactive {
+        for signal in INTERACTIVE_IGNORES {
+            sigaction(signal, Some(SigAction::IGNORE))?;
+        }
+        traps.interactive = true;
     }
     Ok(())
 }
@@ -113,14 +122,22 @@ pub(super) fn ignored(signal: i32) -> bool {
     TABLE.0.borrow().actions[signal as usize].length == Some(0)
 }
 
+pub(super) fn interactive_ignores() -> &'static [i32] {
+    if TABLE.0.borrow().interactive { &INTERACTIVE_IGNORES } else { &[] }
+}
+
 pub(super) fn enter_child() -> Result<(), u32> {
     let mut traps = TABLE.0.borrow_mut();
     traps.clear_inherited();
     for signal in 1..=SIGRTMAX {
-        if traps.actions[signal as usize].length.is_some_and(|length| length != 0) {
+        let action = traps.actions[signal as usize].length;
+        if action.is_some_and(|length| length != 0)
+            || (action.is_none() && traps.interactive && INTERACTIVE_IGNORES.contains(&signal))
+        {
             sigaction(signal, Some(SigAction::DEFAULT))?;
         }
     }
+    traps.interactive = false;
     // Keep an inherited listing until this shell changes a trap.
     traps.inherited = true;
     PENDING.store(0, Ordering::Relaxed);
@@ -228,6 +245,7 @@ impl Shell<'_> {
                     continue;
                 }
                 let disposition = match action {
+                    None if traps.interactive && INTERACTIVE_IGNORES.contains(&(signal as i32)) => SigAction::IGNORE,
                     None => self.default_trap_action(signal as i32),
                     Some(b"") => SigAction::IGNORE,
                     Some(_) => SigAction::handler(caught, 0, 0),
