@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "dcpu32")]
 pub use dcpu32_user::accounts;
+pub mod bc;
 pub mod calendar;
 pub mod calendar_format;
 pub mod comm;

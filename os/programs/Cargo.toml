@@ -8,11 +8,17 @@ license = "MIT"
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-user = { path = "../user" }
 miniz_oxide = "0.8.9"
+num-bigint = { version = "0.4.8", default-features = false }
 dcpu32-gdi = { path = "../gdi" }
 dcpu32-win-user = { path = "../win-user" }
 
 [[bin]]
 name = "sh"
+test = false
+bench = false
+
+[[bin]]
+name = "bc"
 test = false
 bench = false
 
