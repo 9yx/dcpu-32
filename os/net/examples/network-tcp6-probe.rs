@@ -11,7 +11,7 @@ mod guest {
     use dcpu32_user::{
         close, fcntl, read, write, EADDRINUSE, EAGAIN, EINPROGRESS, EINVAL, ENOPROTOOPT, F_SETFL,
         ffi::{accept4, setsockopt as c_setsockopt},
-        poll::{poll, PollFd, POLLIN, POLLOUT},
+        poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
         socket::{accept4_ipv4, accept4_ipv6, bind_ipv4, bind_ipv6, connect_ipv6, getpeername_ipv6, getsockname_ipv6,
             getsockopt, listen, setsockopt, shutdown, socket, AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP,
             IPV6_V6ONLY, SHUT_WR, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TCP_NODELAY},
@@ -95,10 +95,15 @@ mod guest {
         assert_eq!(getsockname_ipv6(outbound), Ok(SocketAddrV6::new(mapped_guest, 49081, 0, 0)));
         fcntl(outbound, F_SETFL, 0).unwrap();
         assert_eq!(write(outbound, b"out4"), Ok(4));
+        shutdown(outbound, SHUT_WR).unwrap();
+        let mut events = [PollFd::new(outbound, POLLIN)];
+        assert_eq!(poll(&mut events, -1), Ok(1));
+        assert_eq!(events[0].revents, POLLIN | POLLHUP);
         let mut data = [0; 8];
         assert_eq!(read(outbound, &mut data), Ok(5));
         assert_eq!(&data[..5], b"reply");
         assert_eq!(read(outbound, &mut data), Ok(0));
+        write(1, b"POSIX TCP closing before ACK\n").unwrap();
         close(outbound).unwrap();
     }
 
@@ -177,9 +182,18 @@ mod guest {
         assert_eq!(read(outbound, &mut data), Ok(1));
         assert_eq!(data[0], b'!');
         assert_eq!(write(outbound, b"bound"), Ok(5));
+        let mut events = [PollFd::new(outbound, POLLIN)];
+        assert_eq!(poll(&mut events, -1), Ok(1));
+        events[0].events |= POLLOUT;
+        assert_eq!(poll(&mut events, 0), Ok(1));
+        assert_eq!(events[0].revents, POLLIN | POLLOUT);
+        shutdown(outbound, SHUT_WR).unwrap();
+        assert_eq!(poll(&mut events, 0), Ok(1));
+        assert_eq!(events[0].revents, POLLIN | POLLHUP);
         assert_eq!(read(outbound, &mut data), Ok(5));
         assert_eq!(&data[..5], b"reply");
         assert_eq!(read(outbound, &mut data), Ok(0));
+        write(1, b"POSIX TCP last ACK pending\n").unwrap();
         assert_eq!(setsockopt(outbound, IPPROTO_TCP, TCP_NODELAY, 0), Ok(()));
         assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
         close(outbound).unwrap();

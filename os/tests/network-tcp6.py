@@ -46,7 +46,7 @@ def inbound(peer, guest, *, port=8080, **addresses):
         peer.sendto(encode(32000, port, ack, (seq + 1) & 0xFFFFFFFF, ACK), guest)
 
 
-def outbound(peer, guest):
+def outbound(peer, guest, process):
     encode = partial(tcp6_frame, **LINK_LOCAL)
     decode = partial(read_segment, source=49080, destination=8081, **LINK_LOCAL)
     seq, _, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=SYN))
@@ -65,6 +65,7 @@ def outbound(peer, guest):
     assert ack == 2002 and payload == b"bound"
     reply = encode(8081, 49080, ack, (seq + len(payload)) & 0xFFFFFFFF, ACK | PSH | FIN, b"reply")
     peer.sendto(reply, guest)
+    wait_for_output(process, b"POSIX TCP last ACK pending\n")
     fin, ack, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=FIN))
     peer.sendto(encode(8081, 49080, ack, (fin + 1) & 0xFFFFFFFF, ACK), guest)
 
@@ -90,17 +91,25 @@ def inbound_ipv4(peer, guest, *, port=8080):
         peer.sendto(tcp_frame(32000, ack, (fin + 1) & 0xFFFFFFFF, ACK, destination_port=port), guest)
 
 
-def outbound_ipv4(peer, guest):
+def outbound_ipv4(peer, guest, process):
     def decode(frame, *, flags=0, data=False):
         packet = receive_tcp(frame, 8081, source_port=49081)
         return packet if packet is not None and packet[2] & flags == flags and (not data or packet[3]) else None
 
     sequence, _, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=SYN))
     syn_ack = tcp_frame(8081, 2000, (sequence + 1) & 0xFFFFFFFF, SYN | ACK, destination_port=49081)
-    seq, ack, _, payload = wait_for(peer, guest, syn_ack, lambda frame: decode(frame, data=True))
+    seq, ack, flags, payload = wait_for(peer, guest, syn_ack, lambda frame: decode(frame, data=True))
     assert (ack, payload) == (2001, b"out4")
-    reply = tcp_frame(8081, ack, (seq + len(payload)) & 0xFFFFFFFF, ACK | PSH | FIN, b"reply", destination_port=49081)
+    if flags & FIN:
+        fin = (seq + len(payload)) & 0xFFFFFFFF
+    else:
+        fin, ack, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=FIN))
+    # Acknowledge the payload only. The guest sees two closed halves while its own FIN remains pending.
+    reply = tcp_frame(8081, ack, fin, ACK | PSH | FIN, b"reply", destination_port=49081)
     peer.sendto(reply, guest)
+    wait_for_output(process, b"POSIX TCP closing before ACK\n")
+    peer.sendto(tcp_frame(8081, (ack + len(b"reply") + 1) & 0xFFFFFFFF, (fin + 1) & 0xFFFFFFFF,
+                          ACK, destination_port=49081), guest)
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -126,7 +135,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             inbound(peer, guest, **LINK_LOCAL)
             inbound_ipv4(peer, guest)
             wait_for_output(process, b"POSIX TCP6 connect pending\n")
-            outbound(peer, guest)
+            outbound(peer, guest, process)
             wait_for_output(process, b"POSIX dual TCP listen ready\n")
             # A broadcast SYN must not occupy the IPv4 leg of the listener.
             broadcast = tcp_frame(32001, 1000, 0, SYN, destination_port=8082,
@@ -136,7 +145,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             inbound(peer, guest, port=8082)
             inbound(peer, guest, port=8082, **LINK_LOCAL)
             wait_for_output(process, b"POSIX dual TCP connect pending\n")
-            outbound_ipv4(peer, guest)
+            outbound_ipv4(peer, guest, process)
             out, errors = process.communicate(timeout=6)
         except (AssertionError, subprocess.TimeoutExpired) as error:
             if process.poll() is None:

@@ -532,7 +532,8 @@ impl<'a> Sessions<'a> {
         if matches!(entry.outbound, Outbound::Done(errno) if errno != 0) {
             return Ok(Readiness { read: true, hangup: true, error: true, ..Readiness::default() });
         }
-        let hangup = matches!(socket.state(), State::Closed | State::TimeWait)
+        // Closing and LastAck await acknowledgement of our FIN with both halves closed.
+        let hangup = matches!(socket.state(), State::Closing | State::LastAck | State::TimeWait | State::Closed)
             || (entry.receive_closed && !socket.may_send());
         Ok(Readiness {
             read: entry.receive_closed || socket.can_recv() || !socket.may_recv(),
