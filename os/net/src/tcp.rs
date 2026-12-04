@@ -33,6 +33,7 @@ struct Entry {
     started: bool,
     receive_closed: bool,
     nodelay: bool,
+    dual_listener: bool,
     backlog: usize,
     queued_for: u32,
     outbound: Outbound,
@@ -52,6 +53,7 @@ pub(crate) struct Sessions<'a> {
     next: u32,
     listen_ipv4: Ipv4Addr,
     listen_ipv6: Ipv6Addr,
+    additional_ipv6: Option<(Ipv6Addr, [SocketHandle; SESSIONS])>,
 }
 
 impl<'a> Sessions<'a> {
@@ -67,13 +69,45 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, nodelay: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, nodelay: false, dual_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
-        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6 }
+        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6, additional_ipv6: None }
+    }
+
+    pub fn add_ipv6_binding(
+        &mut self,
+        address: Ipv6Addr,
+        rx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+        tx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+    ) {
+        assert!(self.additional_ipv6.is_none() && address != self.listen_ipv6);
+        let mut buffers = rx.iter_mut().zip(tx.iter_mut());
+        let handles = core::array::from_fn(|_| {
+            let (rx, tx) = buffers.next().unwrap();
+            self.sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])))
+        });
+        self.additional_ipv6 = Some((address, handles));
+    }
+
+    fn additional_listener(&self, index: usize) -> Option<(SocketHandle, IpListenEndpoint)> {
+        if !self.entries[index].dual_listener {
+            return None;
+        }
+        self.additional_ipv6.as_ref().map(|(address, handles)| {
+            let port = self.entries[index].local.expect("listener binding").port;
+            (handles[index], IpListenEndpoint { addr: Some((*address).into()), port })
+        })
+    }
+
+    fn stop_additional_listener(&mut self, index: usize) {
+        if let Some((handle, _)) = self.additional_listener(index) {
+            self.sockets.get_mut::<Socket>(handle).abort();
+            self.entries[index].dual_listener = false;
+        }
     }
 
     fn listen_binding(&self, version: IpVersion, mut local: IpListenEndpoint) -> IpListenEndpoint {
-        // The stack's wildcard matches both families. Each has one configured local address.
+        // The stack's wildcard matches both families. Bind each socket to a concrete address.
         local.addr.get_or_insert(match version {
             IpVersion::Ipv4 => self.listen_ipv4.into(),
             IpVersion::Ipv6 => self.listen_ipv6.into(),
@@ -117,7 +151,7 @@ impl<'a> Sessions<'a> {
         let socket = self.sockets.get_mut::<Socket>(entry.handle);
         socket.set_timeout(None);
         socket.set_nagle_enabled(true);
-        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, nodelay: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, nodelay: false, dual_listener: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -138,6 +172,7 @@ impl<'a> Sessions<'a> {
                 if self.entries[index].backlog != 0 {
                     self.stop_listener(index);
                 } else {
+                    self.stop_additional_listener(index);
                     let socket = self.sockets.get_mut::<Socket>(self.entries[index].handle);
                     socket.set_timeout(Some(Duration::from_secs(30)));
                     socket.close();
@@ -204,6 +239,11 @@ impl<'a> Sessions<'a> {
         self.sockets.get_mut::<Socket>(entry.handle).listen(binding).map_err(|_| EINVAL)?;
         entry.local = Some(local);
         entry.started = true;
+        entry.dual_listener = version == IpVersion::Ipv6 && local.addr.is_none() && self.additional_ipv6.is_some();
+        let nodelay = entry.nodelay;
+        if let Some((handle, binding)) = self.additional_listener(index) {
+            self.arm_listener(handle, binding, nodelay, None);
+        }
         Ok(())
     }
 
@@ -217,6 +257,9 @@ impl<'a> Sessions<'a> {
         let entry = &mut self.entries[index];
         entry.backlog = backlog.clamp(1, SESSIONS - 1);
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(Some(HANDSHAKE_TIMEOUT));
+        if let Some((handle, _)) = self.additional_listener(index) {
+            self.sockets.get_mut::<Socket>(handle).set_timeout(Some(HANDSHAKE_TIMEOUT));
+        }
         Ok(())
     }
 
@@ -269,37 +312,76 @@ impl<'a> Sessions<'a> {
         }
         for index in 0..self.entries.len() {
             let listener = self.entries[index];
-            if listener.backlog == 0 || self.pending_count(listener.id) >= listener.backlog {
-                continue;
-            }
-            let state = self.sockets.get::<Socket>(listener.handle).state();
-            let Some(free) = self.free_entry() else { continue; };
-            if matches!(state, State::Established | State::CloseWait) {
-                let Ok(id) = self.next_id() else { continue; };
-                // Move the handle, leaving the connection's TCP state and buffers in place.
-                let socket = self.sockets.get_mut::<Socket>(listener.handle);
-                socket.set_timeout(None);
-                let local = socket.local_endpoint().map(Into::into);
-                self.entries[index].handle = self.entries[free].handle;
-                self.entries[free] = Entry {
-                    id, opens: 1, local, backlog: 0, queued_for: listener.id, ..listener
-                };
-                if self.pending_count(listener.id) >= listener.backlog || self.free_entry().is_none() {
-                    continue;
+            let additional = self.additional_listener(index);
+            if listener.backlog == 0 {
+                if let Some((handle, _)) = additional {
+                    // Direct 9P announce uses the first connected socket as its data stream.
+                    if self.accepted(listener.handle) {
+                        self.stop_additional_listener(index);
+                    } else if self.accepted(handle) {
+                        self.swap_listener_handle(index, true, listener.handle);
+                        self.entries[index].handle = handle;
+                        self.stop_additional_listener(index);
+                    }
                 }
-            } else if state != State::Closed {
                 continue;
             }
-            let handle = self.entries[index].handle;
             let binding = self.listen_binding(listener.version, listener.local.expect("listener binding"));
+            self.maintain_listener(index, listener.handle, binding, false);
+            if let Some((handle, binding)) = additional {
+                self.maintain_listener(index, handle, binding, true);
+            }
+        }
+    }
+
+    fn accepted(&self, handle: SocketHandle) -> bool {
+        matches!(self.sockets.get::<Socket>(handle).state(), State::Established | State::CloseWait)
+    }
+
+    fn swap_listener_handle(&mut self, index: usize, additional: bool, replacement: SocketHandle) {
+        if additional {
+            self.additional_ipv6.as_mut().expect("additional IPv6 sockets").1[index] = replacement;
+        } else {
+            self.entries[index].handle = replacement;
+        }
+    }
+
+    fn arm_listener(&mut self, handle: SocketHandle, binding: IpListenEndpoint, nodelay: bool, timeout: Option<Duration>) {
+        let socket = self.sockets.get_mut::<Socket>(handle);
+        socket.set_timeout(timeout);
+        socket.set_nagle_enabled(!nodelay);
+        socket.listen(binding).expect("closed listener socket");
+    }
+
+    fn maintain_listener(&mut self, index: usize, mut handle: SocketHandle, binding: IpListenEndpoint, additional: bool) {
+        let listener = self.entries[index];
+        if self.pending_count(listener.id) >= listener.backlog {
+            return;
+        }
+        let Some(free) = self.free_entry() else { return; };
+        if self.accepted(handle) {
+            let Ok(id) = self.next_id() else { return; };
+            // Transfer the connection with its TCP state and buffers.
             let socket = self.sockets.get_mut::<Socket>(handle);
-            socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
-            socket.set_nagle_enabled(!listener.nodelay);
-            socket.listen(binding).expect("closed listener socket");
+            socket.set_timeout(None);
+            let local = socket.local_endpoint().map(Into::into);
+            let replacement = self.entries[free].handle;
+            self.swap_listener_handle(index, additional, replacement);
+            self.entries[free] = Entry {
+                handle, id, opens: 1, local, dual_listener: false, backlog: 0, queued_for: listener.id, ..listener
+            };
+            handle = replacement;
+            if self.pending_count(listener.id) >= listener.backlog || self.free_entry().is_none() {
+                return;
+            }
+        }
+        if self.sockets.get::<Socket>(handle).state() == State::Closed {
+            self.arm_listener(handle, binding, listener.nodelay, Some(HANDSHAKE_TIMEOUT));
         }
     }
 
     fn stop_listener(&mut self, index: usize) {
+        self.stop_additional_listener(index);
         let listener = self.entries[index];
         self.sockets.get_mut::<Socket>(listener.handle).abort();
         self.entries[index].backlog = 0;
@@ -401,12 +483,14 @@ impl<'a> Sessions<'a> {
 
     pub fn nodelay(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
         let index = self.entry(id)?;
-        let entry = &mut self.entries[index];
         if let Some(value) = value {
-            entry.nodelay = value;
-            self.sockets.get_mut::<Socket>(entry.handle).set_nagle_enabled(!value);
+            self.entries[index].nodelay = value;
+            self.sockets.get_mut::<Socket>(self.entries[index].handle).set_nagle_enabled(!value);
+            if let Some((handle, _)) = self.additional_listener(index) {
+                self.sockets.get_mut::<Socket>(handle).set_nagle_enabled(!value);
+            }
         }
-        Ok(entry.nodelay)
+        Ok(self.entries[index].nodelay)
     }
 
     pub fn shutdown(&mut self, id: u32, receive: bool, send: bool) -> Result<(), u32> {
@@ -441,6 +525,7 @@ impl<'a> Sessions<'a> {
             self.stop_listener(index);
             return Ok(());
         }
+        self.stop_additional_listener(index);
         let socket = self.connected(id)?;
         socket.close();
         Ok(())

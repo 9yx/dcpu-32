@@ -110,6 +110,19 @@ impl<'a, D: Device> TcpExport<'a, D> {
         self
     }
 
+    /// Serve a second configured IPv6 address on wildcard TCP listeners.
+    /// Storage must include SESSIONS extra slots for the internal listeners.
+    pub fn with_additional_ipv6(
+        mut self,
+        address: Ipv6Addr,
+        receive: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+        transmit: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
+    ) -> Self {
+        assert!(self.interface.has_ip_addr(address));
+        self.sessions.add_ipv6_binding(address, receive, transmit);
+        self
+    }
+
     /// Enable UDP in the same socket set. Storage must include UDP_SESSIONS extra slots.
     pub fn with_udp(mut self, buffers: &'a mut UdpBuffers) -> Self {
         self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers));

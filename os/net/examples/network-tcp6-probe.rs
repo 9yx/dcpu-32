@@ -11,8 +11,8 @@ mod guest {
     use dcpu32_user::{
         close, fcntl, read, write, EAGAIN, EINPROGRESS, ENOPROTOOPT, F_SETFL,
         ffi::{accept4, setsockopt as c_setsockopt},
-        poll::{poll, PollFd, POLLOUT},
-        socket::{accept4_ipv4, bind_ipv4, bind_ipv6, connect_ipv6, getpeername_ipv6, getsockname_ipv6,
+        poll::{poll, PollFd, POLLIN, POLLOUT},
+        socket::{accept4_ipv4, accept4_ipv6, bind_ipv4, bind_ipv6, connect_ipv6, getpeername_ipv6, getsockname_ipv6,
             getsockopt, listen, setsockopt, shutdown, socket, AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP,
             IPV6_V6ONLY, SHUT_WR, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TCP_NODELAY},
     };
@@ -24,6 +24,16 @@ mod guest {
     }
 
     static READ_ONLY: [u8; 28] = [31; 28];
+
+    fn echo(connection: i32) {
+        let mut data = [0; 16];
+        assert_eq!(read(connection, &mut data), Ok(7));
+        assert_eq!(&data[..7], b"inbound");
+        assert_eq!(read(connection, &mut data), Ok(0));
+        assert_eq!(write(connection, b"echo"), Ok(4));
+        shutdown(connection, SHUT_WR).unwrap();
+        close(connection).unwrap();
+    }
 
     fn run() -> i32 {
         let host: Ipv6Addr = "fd77::1".parse().unwrap();
@@ -63,28 +73,45 @@ mod guest {
         assert_eq!(getpeername_ipv6(connection), Ok(SocketAddrV6::new(host, 32000, 0, 0)));
         assert_eq!(getsockopt(connection, IPPROTO_TCP, TCP_NODELAY), Ok(1));
         assert_eq!(getsockname_ipv6(connection), Ok(SocketAddrV6::new(address, 8080, 0, 0)));
+        echo(connection);
+
+        let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
+        let link_peer: Ipv6Addr = "fe80::1".parse().unwrap();
+        let (connection, peer) = accept4_ipv6(listener, 0).unwrap();
+        assert_eq!(peer, SocketAddrV6::new(link_peer, 32000, 0, 1));
+        assert_eq!(getpeername_ipv6(connection), Ok(peer));
+        assert_eq!(getsockname_ipv6(connection), Ok(SocketAddrV6::new(link_local, 8080, 0, 1)));
+        assert_eq!(getsockopt(connection, IPPROTO_TCP, TCP_NODELAY), Ok(1));
+        assert_eq!(getsockname_ipv6(listener), Ok(wildcard));
+        assert_eq!(accept4_ipv4(ipv4, 0), Err(EAGAIN));
+        echo(connection);
+
+        assert_eq!(poll(&mut [PollFd::new(ipv4, POLLIN)], -1), Ok(1));
+        let (connection, peer) = accept4_ipv4(ipv4, 0).unwrap();
+        assert_eq!(peer, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000));
         close(listener).unwrap();
         close(ipv4).unwrap();
-        let mut data = [0; 16];
-        assert_eq!(read(connection, &mut data), Ok(7));
-        assert_eq!(&data[..7], b"inbound");
-        assert_eq!(read(connection, &mut data), Ok(0));
-        assert_eq!(write(connection, b"echo"), Ok(4));
-        shutdown(connection, SHUT_WR).unwrap();
+        let mut byte = [0xff];
+        assert_eq!(read(connection, &mut byte), Ok(1));
+        assert_eq!(byte, [0]);
+        assert_eq!(read(connection, &mut byte), Ok(1));
+        assert_eq!(byte, [b'!']);
+        assert_eq!(write(connection, b"v4"), Ok(2));
         close(connection).unwrap();
 
         let outbound = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
         assert_eq!(getsockopt(outbound, IPPROTO_TCP, TCP_NODELAY), Ok(0));
         assert_eq!(setsockopt(outbound, IPPROTO_TCP, TCP_NODELAY, -1), Ok(()));
         bind_ipv6(outbound, SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 49080, 0, 0)).unwrap();
-        let peer = SocketAddrV6::new(host, 8081, 0, 0);
+        let peer = SocketAddrV6::new(link_peer, 8081, 0, 1);
         assert_eq!(connect_ipv6(outbound, peer), Err(EINPROGRESS));
         write(1, b"POSIX TCP6 connect pending\n").unwrap();
         assert_eq!(poll(&mut [PollFd::new(outbound, POLLOUT)], -1), Ok(1));
         assert_eq!(getsockopt(outbound, SOL_SOCKET, SO_ERROR), Ok(0));
-        assert_eq!(getsockname_ipv6(outbound), Ok(SocketAddrV6::new(address, 49080, 0, 0)));
+        assert_eq!(getsockname_ipv6(outbound), Ok(SocketAddrV6::new(link_local, 49080, 0, 1)));
         assert_eq!(getpeername_ipv6(outbound), Ok(peer));
         fcntl(outbound, F_SETFL, 0).unwrap();
+        let mut data = [0; 16];
         assert_eq!(write(outbound, b"out"), Ok(3));
         assert_eq!(read(outbound, &mut data), Ok(1));
         assert_eq!(data[0], b'!');

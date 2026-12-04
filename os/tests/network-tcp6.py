@@ -1,14 +1,20 @@
 """Verify POSIX inbound and outbound IPv6 TCP on the guest Ethernet."""
 from pathlib import Path
+from functools import partial
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 
-from tcp import ACK, FIN, PSH, SYN, wait_for, wait_for_output
+from tcp import ACK, FIN, PSH, SYN, handshake, receive_tcp, tcp_frame, wait_for, wait_for_output
 from tcp6 import read_segment, tcp6_frame
 from udp import prime_ipv6
+
+LINK_LOCAL = {
+    "guest_ip": socket.inet_pton(socket.AF_INET6, "fe80::2"),
+    "host_ip": socket.inet_pton(socket.AF_INET6, "fe80::1"),
+}
 
 
 def wait_segment(peer, guest, decode):
@@ -21,40 +27,57 @@ def wait_segment(peer, guest, decode):
         decoded = decode(frame) if sender == guest else None
         if decoded is not None:
             return decoded
-    raise AssertionError("timed out waiting for IPv6 TCP segment")
+    raise AssertionError("timed out waiting for TCP segment")
 
 
-def inbound(peer, guest):
-    syn = tcp6_frame(32000, 8080, 1000, 0, SYN)
-    seq, ack, _, _ = wait_for(peer, guest, syn, lambda frame: read_segment(frame, 8080, 32000, flags=SYN | ACK))
+def inbound(peer, guest, **addresses):
+    encode = partial(tcp6_frame, **addresses)
+    decode = partial(read_segment, source=8080, destination=32000, **addresses)
+    syn = encode(32000, 8080, 1000, 0, SYN)
+    seq, ack, _, _ = wait_for(peer, guest, syn, lambda frame: decode(frame, flags=SYN | ACK))
     assert ack == 1001
-    data = tcp6_frame(32000, 8080, 1001, (seq + 1) & 0xFFFFFFFF, ACK | PSH | FIN, b"inbound")
-    seq, ack, flags, payload = wait_for(peer, guest, data, lambda frame: read_segment(frame, 8080, 32000, payload=True))
+    data = encode(32000, 8080, 1001, (seq + 1) & 0xFFFFFFFF, ACK | PSH | FIN, b"inbound")
+    seq, ack, flags, payload = wait_for(peer, guest, data, lambda frame: decode(frame, payload=True))
     assert ack == 1009 and payload == b"echo"
     acknowledged = (seq + len(payload) + bool(flags & FIN)) & 0xFFFFFFFF
-    peer.sendto(tcp6_frame(32000, 8080, ack, acknowledged, ACK), guest)
+    peer.sendto(encode(32000, 8080, ack, acknowledged, ACK), guest)
     if not flags & FIN:
-        seq, ack, _, _ = wait_segment(peer, guest, lambda frame: read_segment(frame, 8080, 32000, flags=FIN))
-        peer.sendto(tcp6_frame(32000, 8080, ack, (seq + 1) & 0xFFFFFFFF, ACK), guest)
+        seq, ack, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=FIN))
+        peer.sendto(encode(32000, 8080, ack, (seq + 1) & 0xFFFFFFFF, ACK), guest)
 
 
 def outbound(peer, guest):
-    seq, _, _, _ = wait_segment(peer, guest, lambda frame: read_segment(frame, 49080, 8081, flags=SYN))
-    syn_ack = tcp6_frame(8081, 49080, 2000, (seq + 1) & 0xFFFFFFFF, SYN | ACK)
-    seq, ack, _, payload = wait_for(peer, guest, syn_ack, lambda frame: read_segment(frame, 49080, 8081, payload=True))
+    encode = partial(tcp6_frame, **LINK_LOCAL)
+    decode = partial(read_segment, source=49080, destination=8081, **LINK_LOCAL)
+    seq, _, _, _ = wait_segment(peer, guest, lambda frame: decode(frame, flags=SYN))
+    syn_ack = encode(8081, 49080, 2000, (seq + 1) & 0xFFFFFFFF, SYN | ACK)
+    seq, ack, _, payload = wait_for(peer, guest, syn_ack, lambda frame: decode(frame, payload=True))
     assert ack == 2001 and payload == b"out"
     # Let the application issue another write without acknowledging the first payload.
-    trigger = tcp6_frame(8081, 49080, ack, seq, ACK | PSH, b"!")
+    trigger = encode(8081, 49080, ack, seq, ACK | PSH, b"!")
     following = (seq + len(payload)) & 0xFFFFFFFF
 
     def next_write(frame):
-        packet = read_segment(frame, 49080, 8081, payload=True)
+        packet = decode(frame, payload=True)
         return packet if packet is not None and packet[0] == following else None
 
     seq, ack, _, payload = wait_for(peer, guest, trigger, next_write)
     assert ack == 2002 and payload == b"bound"
-    reply = tcp6_frame(8081, 49080, ack, (seq + len(payload)) & 0xFFFFFFFF, ACK | PSH | FIN, b"reply")
+    reply = encode(8081, 49080, ack, (seq + len(payload)) & 0xFFFFFFFF, ACK | PSH | FIN, b"reply")
     peer.sendto(reply, guest)
+
+
+def inbound_ipv4(peer, guest):
+    local, remote = handshake(peer, guest, 32000)
+
+    def reply(frame):
+        packet = receive_tcp(frame, 32000)
+        return packet if packet is not None and packet[3] else None
+
+    data = tcp_frame(32000, local, remote, ACK | PSH | FIN, b"!")
+    seq, ack, flags, payload = wait_for(peer, guest, data, reply)
+    assert (seq, ack, payload) == (remote, local + 2, b"v4")
+    peer.sendto(tcp_frame(32000, ack, (seq + len(payload) + bool(flags & FIN)) & 0xFFFFFFFF, ACK), guest)
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -76,6 +99,9 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             wait_for_output(process, b"POSIX TCP6 listen ready\n")
             prime_ipv6(peer, guest)
             inbound(peer, guest)
+            prime_ipv6(peer, guest, **LINK_LOCAL)
+            inbound(peer, guest, **LINK_LOCAL)
+            inbound_ipv4(peer, guest)
             wait_for_output(process, b"POSIX TCP6 connect pending\n")
             outbound(peer, guest)
             out, errors = process.communicate(timeout=6)
@@ -89,4 +115,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 process.kill()
         assert process.returncode == 0 and b"POSIX TCP6 over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX IPv6 TCP passed same-port listeners, accept EFAULT recovery, truncated address, connect, stream I/O, TCP_NODELAY and EOF")
+print("POSIX IPv6 TCP passed wildcard on both IPv6 addresses beside IPv4, scoped link-local connect, TCP_NODELAY and EOF")

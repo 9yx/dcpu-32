@@ -26,6 +26,8 @@ mod guest {
 
     static mut RX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
     static mut TX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+    static mut LINK_LOCAL_RX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+    static mut LINK_LOCAL_TX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
 
     static mut UDP: UdpBuffers = UdpBuffers::new();
 
@@ -54,18 +56,25 @@ mod guest {
         config.random_seed = seed;
         let mut device = unsafe { PioEthernet::new() };
         let mut interface = Interface::new(config, &mut device, instant(now));
+        let link_local = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
         interface.update_ip_addrs(|addresses| {
             addresses.push(IpCidr::new(Ipv4Address::new(10, 77, 0, 2).into(), 24)).unwrap();
             addresses.push(IpCidr::new(Ipv6Address::new(0xfd77, 0, 0, 0, 0, 0, 0, 2).into(), 64)).unwrap();
+            addresses.push(IpCidr::new(link_local.into(), 64)).unwrap();
         });
 
         // This guest task owns the Ethernet mapping and all transport buffers.
         let rx = unsafe { &mut *core::ptr::addr_of_mut!(RX) };
         let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
+        let link_local_rx = unsafe { &mut *core::ptr::addr_of_mut!(LINK_LOCAL_RX) };
+        let link_local_tx = unsafe { &mut *core::ptr::addr_of_mut!(LINK_LOCAL_TX) };
         let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP) };
-        let mut storage = [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS];
+        let mut storage = [SocketStorage::EMPTY; 2 * SESSIONS + UDP_SESSIONS];
         let identity = InterfaceInfo::new(1, b"eth0").unwrap();
-        let export = TcpExport::new(interface, device, &mut storage, rx, tx).with_udp(udp).with_identity(identity);
+        let export = TcpExport::new(interface, device, &mut storage, rx, tx)
+            .with_additional_ipv6(link_local, link_local_rx, link_local_tx)
+            .with_udp(udp)
+            .with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];

@@ -71,28 +71,28 @@ def ipv6_checksum(source, target, protocol, payload):
     return checksum(source + target + struct.pack("!I3xB", len(payload), protocol) + payload)
 
 
-def guest_ipv6_payload(frame, protocol):
+def guest_ipv6_payload(frame, protocol, *, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
     if (frame[:14] != HOST_MAC + GUEST_MAC + b"\x86\xdd" or len(frame) < 54
-            or frame[20] != protocol or frame[22:54] != GUEST_IPV6 + HOST_IPV6):
+            or frame[20] != protocol or frame[22:54] != guest_ip + host_ip):
         return None
     length = struct.unpack_from("!H", frame, 18)[0]
     payload = frame[54:54 + length]
     assert len(payload) == length
-    assert ipv6_checksum(GUEST_IPV6, HOST_IPV6, protocol, payload) == 0
+    assert ipv6_checksum(guest_ip, host_ip, protocol, payload) == 0
     return payload
 
 
-def prime_ipv6(peer, guest):
-    destination = socket.inet_pton(socket.AF_INET6, "ff02::1:ff00:2")
-    solicitation = b"\x87\x00\x00\x00" + bytes(4) + GUEST_IPV6 + b"\x01\x01" + HOST_MAC
-    check = ipv6_checksum(HOST_IPV6, destination, 58, solicitation)
+def prime_ipv6(peer, guest, *, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
+    destination = socket.inet_pton(socket.AF_INET6, "ff02::1:ff00:0")[:-3] + guest_ip[-3:]
+    solicitation = b"\x87\x00\x00\x00" + bytes(4) + guest_ip + b"\x01\x01" + HOST_MAC
+    check = ipv6_checksum(host_ip, destination, 58, solicitation)
     solicitation = solicitation[:2] + struct.pack("!H", check) + solicitation[4:]
-    request = ipv6_frame(b"\x33\x33\xff\x00\x00\x02", destination, 58, 255, solicitation)
+    request = ipv6_frame(b"\x33\x33\xff" + guest_ip[-3:], destination, 58, 255, solicitation, source_ip=host_ip)
 
     def advertisement(frame):
-        packet = guest_ipv6_payload(frame, 58)
+        packet = guest_ipv6_payload(frame, 58, guest_ip=guest_ip, host_ip=host_ip)
         if packet and packet[0] == 136:
-            assert frame[21] == 255 and packet[8:24] == GUEST_IPV6
+            assert frame[21] == 255 and packet[8:24] == guest_ip
             return True
         return None
 
