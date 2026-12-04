@@ -1,0 +1,198 @@
+oem_ordinal	oem_entry	sdk_101_ordinal	sdk_101_entry	sdk_101_symbol	evidence
+330	0C:0760	330	0C:0766	FARPAINTDESK	34 matching initial bytes
+331	09:064F	335	09:0677	CHANGEINHEIGHT	20 matching instructions with relocated operands normalized
+332	09:051E	331	09:0546	OPENICONSLOT	23 matching instructions with relocated operands normalized
+333	07:032D	332	07:02FD	DESTROYALLCHILDREN	49 matching initial bytes
+334	17:0136	333	17:0122	DISOWNCLIPBOARD	29 matching initial bytes
+335	0C:0000	334	0C:0000	REDRAWDESK	18 matching initial bytes
+336	09:057D	336	09:05A5	CLOSEICONSLOT	23 matching instructions with relocated operands normalized
+337	09:08DB	337	09:0903	DELICON	34 matching instructions with relocated operands normalized
+338	09:08B7	338	09:08DF	MAKEICONIC	56 matching initial bytes
+339	0C:07E1	339	0C:07E7	SCRNTOGGLE	same segment and fullscreen mode branch selecting 4 or 2
+340	0A:0098	340	0A:0098	FQUERYQUIT2	21 matching initial bytes
+341	01:347E	341	01:3781	FARCIHIDE	11 matching instructions with relocated operands normalized
+342	01:530A	342	01:57D4	FCTRLKEYUP	same ordinal and initial byte in the two-byte keyboard state before KEYBD_EVENT
+343	01:5309	343	01:57D3	FALTKEYUP	same ordinal and initial byte in the two-byte keyboard state before KEYBD_EVENT
+344	01:55BE	344	01:5BC2	MOUSE_EVENT	same ordinal and mouse driver packet dispatch after release-only stack setup
+345	01:5310	345	01:57DA	KEYBD_EVENT	same ordinal and keyboard driver callback with KEYDOWN and KEYUP construction
+346	01:530B	346	01:57D5	HQSYSQUEUE	written by INITSYSQUEUE in each binary
+347	01:3467	347	01:376A	FARCISHOW	8 matching instructions with relocated operands normalized
+348	01:589C	348	01:5EEE	READMESSAGE	76 matching initial bytes
+349	01:5A3B	349	01:608D	VALIDATEWINDOWNULL	20 matching initial bytes
+350	01:5A40	350	01:6092	VALIDATEWINDOW	9 matching instructions with relocated operands normalized
+351	01:4C7D	351	01:5126	INWND	same ordinal and 26 matching bytes after the far-frame call
+352	02:01F5	352	02:01F5	MENUPRINT	52 matching initial bytes
+353	01:4A25	353	01:4ECE	BLTCOLOR	38 matching instructions with relocated operands normalized
+354	01:4E36	354	01:52E5	PSTEXTOUT	21 matching instructions with relocated operands normalized
+355	01:4E0F	355	01:52BE	PSGETTEXTEXTENT	19 matching instructions with relocated operands normalized
+356	03:0000	356	03:0000	MENUCOMPUTE	19 matching initial bytes
+357	01:5D2D	357	01:6384	FARLOCKTASK	19 matching instructions with relocated operands normalized
+358	01:2721	358	01:27F4	FARCAPTURE	same ordinal and capture prologue passing the window argument to validation
+359	01:5D91	359	01:63EC	HIDEICONNAME	13 matching instructions with relocated operands normalized
+360	01:35A9	360	01:38E1	FARRELEASEADC	same ordinal and DC-cache scan by handle and flags after the far-frame call
+361	01:3599	361	01:38D1	FARGETSCREENDC	8 matching instructions with relocated operands normalized
+362	01:2C9B	363	01:2E12	SYSTOCHAR	15 matching instructions with relocated operands normalized
+363	01:482B	364	01:4CCC	REDRAWSCRLBAR	22 matching instructions with relocated operands normalized
+364	02:155C	365	02:15D3	ITEMSIZE	55 matching initial bytes
+365	01:4DD5	366	01:5284	FARLCOPYSTRUCT	59 matching initial bytes
+366	02:1476	367	02:14E1	MENUINVERT	22 matching initial bytes
+367	01:0C20	368	01:0C13	SZONECHAR	32 matching initial bytes
+368	02:143A	369	02:14A5	FINDCHARPOSITION	80 matching initial bytes
+369	0C:05F3	370	0C:05F3	CLOSEINCLM	20 matching initial bytes
+370	04:09A6	371	04:0A15	FARTILEFIRSTWND	30 matching initial bytes
+371	0C:04DB	372	0C:04DB	OPENINCLM	37 matching initial bytes
+372	09:0959	373	09:0981	ICONWNDOPEN	20 matching initial bytes
+373	01:1205	374	01:1202	SENDZOOM	10 matching instructions with relocated operands normalized
+374	08:0B4A	375	08:0B4A	PSFILLRECT	27 matching instructions with relocated operands normalized
+375	01:131E	376	01:1344	FARSETNEWRECT	20 matching instructions with relocated operands normalized
+376	01:4D5C	377	01:520B	FARMULTDIV	80 matching initial bytes
+377	01:372D	378	01:3A74	FARCALCALLVISRGNS	11 matching instructions with relocated operands normalized
+378	09:05FF	379	09:0627	PNTICONNEWAREA	36 matching instructions with relocated operands normalized
+379	01:1370	380	01:1396	FARSTARTRETILE	8 matching instructions with relocated operands normalized
+380	01:3976	381	01:3CEC	FAREXCLUDEPOPUPS	8 matching instructions with relocated operands normalized
+381	09:07FB	382	09:0823	MAKEICONIC1	40 matching initial bytes
+382	01:18A5	383	01:18E3	FARALLCLMSPNT	matching instructions after far-frame call and shared column-array traversal
+383	01:3551	384	01:3889	FARINVALIDATEALLDCS	9 matching instructions with relocated operands normalized
+384	01:11B0	385	01:11AD	FARUNLINKWND	24 matching bytes after the far-frame call and traversal of linked windows
+385	09:0673	386	09:069B	ICONWNDHEIGHT	16 matching instructions with relocated operands normalized
+386	01:17D2	387	01:1810	FARONEWNDPAINT	matching argument push and constant 1 before calling adjacent paint helper
+387	01:1167	388	01:1164	FARLINKWND	23 matching instructions with relocated operands normalized
+388	01:1351	389	01:1377	FARGETPREVWND	matching window-list traversal after the far-frame call
+389	01:15D0	390	01:160E	FARONEWNDREPAINT	matching repaint flag tests after the far-frame call
+390	01:0D9B	391	01:0D98	FARCLOSEWND	12 matching instructions with relocated operands normalized
+391	01:0D5E	392	01:0D5B	FAROPENWNDPROLOG	27 matching instructions with relocated operands normalized
+392	01:121D	393	01:121A	FARSHOWOWNEDWINDOWS	10 matching instructions with relocated operands normalized
+393	01:06B0	394	01:06C6	FARSWAPWINDOWS	12 matching instructions with relocated operands normalized
+394	01:0D35	395	01:0D32	OPENWND	13 matching instructions with relocated operands normalized
+395	09:00E1	396	09:00D7	MOVEICON	43 matching initial bytes
+396	09:04C3	397	09:04EB	MAPICONPOINTTOINDEX	28 matching initial bytes
+397	01:3806	398	01:3B69	FARCALCWNDVISRGN	8 matching instructions with relocated operands normalized
+398	01:3523	399	01:385B	FARINVALIDATEDC	8 matching instructions with relocated operands normalized
+399	01:1CD6	400	01:1D8C	FAROFFSETCHILDREN	16 matching instructions with relocated operands normalized
+400	0C:0BD9	401	0C:0BA9	MOVETONEWPOS	24 matching initial bytes
+401	01:55AE	402	01:5AA9	PTCURSOR	POSTMESSAGE copies the coordinate pair into the queue record in both binaries
+402	01:55AA	403	01:5AA5	PTTRUECURSOR	GETCURSORPOS reads both coordinates in both binaries
+403	0C:0718	404	0C:071E	CHGDESKHEIGHT	19 matching instructions with relocated operands normalized
+404	01:2758	405	01:2840	FARMODELOOP	29 matching instructions with relocated operands normalized
+405	09:0000	406	09:0000	ICONDRAG	same segment entry and WM_LBUTTONUP branch followed by icon placement
+406	01:3434	407	01:3737	FARCISETCURS	13 matching instructions with relocated operands normalized
+407	01:2DC8	408	01:2F79	FARACTIVATEWINDOW	same activation operation with WM_NCACTIVATE and WM_ACTIVATE in both bodies
+408	01:1485	409	01:14B8	FARSCREENUPDATERGN	9 matching instructions with relocated operands normalized
+409	01:1B10	410	01:1B6D	FERASEBACKGROUND	29 matching instructions with relocated operands normalized
+410	07:02EE	411	07:02BE	DESTROYTASKWINDOWS	32 matching instructions with relocated operands normalized
+411	07:0223	412	07:01F3	PURGECLASS	80 matching initial bytes
+412	01:259A	413	01:264F		matching callback argument sequence and success return, no SDK symbol
+413	01:25D9	414	01:269A	RGLPFNHOOK	20 matching instructions with relocated operands normalized
+414	05:0343	416	05:0343	LOADCURSORICONHANDLER	80 matching initial bytes
+415	01:2D90	415	01:2F26	ACTIVATEAPP	same task comparison and WM_ACTIVATEAPP dispatch in the per-window callback
+416	01:3274	417	01:3577	CHECKPAINT	30 matching instructions with relocated operands normalized
+417	01:4EEB	418	01:537C	TITIME	GETCURRENTTIME reads the same role and TIMERINTERRUPT increments it
+418	01:0C22	419	01:0C15	SZDISPLAY	30 matching initial bytes
+419	08:031D	420	08:0331	SBTRACKINIT	same frame setup and scrollbar hit tracking with matching capture state
+420	02:0ED6	421	02:0F14	MENULOOP	same tracking flag and special keyboard entry coordinates 7FFF:FFFF
+421	02:0BCF	422	02:0C0D	MENUKEYFILTER	44 matching initial bytes
+422	0C:1326	424	0C:12EF	INITMOVESIZETILEDWND	44 matching initial bytes
+423	08:06CF	425	08:06C6	DRAWSCROLLBAR	20 matching instructions with relocated operands normalized
+424	02:1603	426	02:167A	MENUSDRAW	22 matching initial bytes
+425	08:059A	427	08:05CD	TRACKBOX	31 matching initial bytes
+426	01:41CD	429	01:45E5	DRAWFRAME	34 matching instructions with relocated operands normalized
+427	08:01F1	430	08:01F1	TRACKTHUMB	same segment offset and thumb tracking with SB_THUMBPOSITION on release
+428	01:4760	431	01:4C01	DRAWSIZE	29 matching instructions with relocated operands normalized
+429	01:09BF	432	01:09BE	INITPWSB	15 matching instructions with relocated operands normalized
+430	09:0937	434	09:095F	ISICONSLOTUSED	20 matching initial bytes
+431	01:4B03	435	01:4FAC	FARINTILED_ICONICWINDOWS	same icon-mode bit test and column-array traversal
+432	19:0211	436	19:0211	SKIPSM2	23 matching instructions with relocated operands normalized
+433	01:0C2A	437	01:0C1D	SZOEMBIN	22 matching initial bytes
+434	0A:00E8	438	0A:00E8	INPENABLE	20 matching initial bytes
+435	01:5781	439	01:5DD3	CREATEQUEUE	21 matching instructions with relocated operands normalized
+436	01:4D9D	440	01:524C	FARMAX	80 matching initial bytes
+437	01:55A2	441	01:5A9D	Y_MICKEY_RATE	second calibration word and Y-axis carry, identified alongside X_MICKEY_RATE
+438	01:55A0	442	01:5A9B	X_MICKEY_RATE	MOUSE_EVENT loads the word as the X-axis division operand
+439	01:500F	443	01:54A0	TIMERTABLEMAX	SETTIMER compares and updates the slot limit in both binaries
+440	01:575F	444	01:5DB1	INITSYSQUEUE	same call allocating ten-byte records and storing the result to HQSYSQUEUE
+441	01:5017	445	01:54A8	TIMERINTERRUPT	increments TITIME with the matching carry path and iterates timer records
+442	01:55BC	446	01:5ABB	YMOUSETHRESHOLD	MOUSE_EVENT reads the word in the vertical threshold branch
+443	01:55BA	447	01:5AB9	XMOUSETHRESHOLD	MOUSE_EVENT reads the word in the horizontal threshold branch
+444	01:55A8	452	01:5AA3	FSWAPBUTTONS	MOUSE_EVENT tests the word before assigning left and right button codes
+445	01:0C65	454	01:0C61	SZSWAPMOUSEBUTTON	matching NUL-terminated SwapMouseButtons
+446	01:0C40	455	01:0C3A	SZWINDOWS	21 matching initial bytes
+447	01:0C75	456	01:0C72	SZDOUBLECLICKSPEED	80 matching initial bytes
+448	01:0C55	457	01:0C51	SZCURSORBLINKRATE	31 matching initial bytes
+449	01:0BE1	458	01:0BE4	RGICHCLRNAMES	47 matching initial bytes
+450	01:5C8D	459	01:62E4	SZNULL	65 matching initial bytes
+451	01:0C86	460	01:0C83	SZCLRSCROLLBAR; RGCHCLRNAMES	80 matching initial bytes
+452	01:0C48	461	01:0C42	SZCOLORS	matching NUL-terminated colors
+453	01:0C4F	462	01:0C49	SZFONTS	matching NUL-terminated fonts
+454	01:0C36	463	01:0C29	SZXCHG	matching NUL-terminated \XCHG.$$$
+455	01:5CB7	464	01:630E	EDITWNDPROC2	23 matching initial bytes
+456	01:0BF2	465	01:0BF5	SZEDIT	30 matching initial bytes
+457	01:5CAE	466	01:6305	STATICWNDPROC2	32 matching initial bytes
+458	01:0BF7	467	01:0BFA	SZSTATIC	25 matching initial bytes
+459	01:5CAB	468	01:6302	DLGWNDPROC2	35 matching initial bytes
+460	01:5CBA	469	01:6311	BUTTONWNDPROC2	20 matching initial bytes
+461	01:0BEB	470	01:0BEE	SZBUTTON; RGCHCTLCLASS	37 matching initial bytes
+462	01:5CB1	471	01:6308	ICONWNDPROC2	29 matching initial bytes
+463	01:0C06	472	01:0C09	SZSCROLLBAR	matching NUL-terminated ScrollBar in the class-name table
+464	01:5CB4	473	01:630B	SBWNDPROC2	26 matching initial bytes
+465	01:5CBD	474	01:6314	LBOXCTLWNDPROC2	17 matching initial bytes
+466	01:0BFE	475	01:0C01	SZLISTBOX	18 matching initial bytes
+467	09:0770	476	09:0798	PAINTICONICWINDOW	matching paint message setup and title-slot drawing
+468	09:09B2		09:09DA	FARDELIBERATEICONNAME	21 matching initial bytes
+469	02:107D		02:10D7	VKCONVERT	80 matching initial bytes
+470	01:6731	478	01:6DC0	NEXTTOPWINDOW3	9 matching instructions with relocated operands normalized
+471	09:0A4A	479	09:0A78	SHOWICONNAME	31 matching initial bytes
+472	01:0BDC	482	01:0BDF	RGICHCTLCLASS	52 matching initial bytes
+473	01:0C18				OEM string CtlFont, absent from the SDK executable
+474	01:763D	483	01:7F06	DRAWPUSHBUTTON	48 matching instructions with relocated operands normalized
+475	01:6590	484	01:6C09	DEFSETTEXT	26 matching instructions with relocated operands normalized
+476	15:032F	485	15:032F	STATICPRINT	80 matching initial bytes
+477	19:0000	486	19:0000	FNSKIPDLG	47 matching initial bytes
+478	11:14B7	487	11:147F	MEDCHANGECARET	25 matching initial bytes
+479	11:1CA1	497	11:1CA8	RESETUNDO	21 matching initial bytes
+480	12:0000	488	12:0000	EDCCP	same segment entry and dispatch of WM_CUT, WM_COPY, WM_PASTE and WM_CLEAR
+481	12:020E	489	12:0216	EDREPLACE	80 matching initial bytes
+482	10:0000	490	10:0000	SEDWNDPROC	21 matching initial bytes
+483	11:0000	491	11:0000	MEDWNDPROC	39 matching initial bytes
+484	11:04C1	492	11:047E	FMTINIT	80 matching initial bytes
+485	10:0541	493	10:0579	SEDINVERTSEL	49 matching instructions with relocated operands normalized
+486	11:0F2F	494	11:0ED4	MEDINVERTSELRECT	52 matching initial bytes
+487	11:1044	495	11:0FE9	MEDICHFROMPT	29 matching initial bytes
+488	1B:0000	496	1B:0000	KALIGN	43 matching initial bytes
+489	1B:007A	498	1B:007A	KBUMP	80 matching initial bytes
+490	12:0183	499	12:017F	EDITPASTE	29 matching initial bytes
+491	12:0130	500	12:012C	EDITCLEAR	25 matching initial bytes
+492	12:0105	501	12:0101	EDITCUT	26 matching instructions with relocated operands normalized
+493	11:1194	502	11:1141	MEDPAGEUPORDOWN	58 matching initial bytes
+494	11:1A44	503	11:1A53	MEDCHECKCURSORWRAP	42 matching initial bytes
+495	10:0395	504	10:03B9	SEDCHECKHSCROLL	18 matching initial bytes
+496	11:08CA	505	11:0887	ENSURESELECTIONVISIBLE	75 matching initial bytes
+497	11:074E	506	11:070B	MEDPTFROMICH	49 matching initial bytes
+498	10:0356	507	10:037A	SEDPTFROMICH	matching signature and character-width multiply followed by the same adjustment
+499	0F:01A4	508	0F:01A1	RELEASEEDDC	80 matching initial bytes
+500	0F:004E	509	0F:004E	EDINSERT	50 matching initial bytes
+501	0F:0594	510	0F:05B6	CHANGEEDSEL	38 matching instructions with relocated operands normalized
+502	0F:0172	511	0F:016F	SETUPEDDC	80 matching initial bytes
+503	1B:00C4	512	1B:00C4	KCOMBINE	80 matching initial bytes
+504	0F:0652	513	0F:0674	EDREPAINT	68 matching initial bytes
+505	0F:0683	514	0F:06A5	SETEDTEXT; LSETEDTEXT	49 matching instructions with relocated operands normalized
+506	0F:0756	515	0F:0778	EDTRACKMOUSE	34 matching initial bytes
+507	0F:010C	516	0F:0109	EDCLIP	80 matching initial bytes
+508	13:0000	517	13:0000	EDSCROLL	same segment entry and scrollbar dispatch with matching edit scroll codes
+509	0F:06E1	518	0F:0703	ICHFROMPT	57 matching initial bytes
+510	10:041C	519	10:0434	SEDDRAWLINE	matching edit drawing arguments and single-line paint sequence
+511	11:1325	520	11:12EA	MEDUPDATE	55 matching initial bytes
+512	11:07C1	521	11:077E	ILFROMICH	59 matching initial bytes
+513	10:04D6	522	10:050E	SEDDELETE	80 matching initial bytes
+514	11:0C19	523	11:0B93	MEDDRAWLINES	29 matching initial bytes
+515	1A:0424	524	1A:0467	LBDIR	80 matching initial bytes
+516	01:4D8D	525	01:523C	FARMIN	80 matching initial bytes
+517	01:0C31	526	01:0C24	SZSLASHSTARDOTSTAR	9 matching instructions with relocated operands normalized
+518	16:0817	527	16:0818	ADDSTRING	43 matching initial bytes
+519	16:1359	528	16:13A1	CHECKREDRAW	56 matching initial bytes
+520	16:10EA	529	16:1132	NOTIFYOWNER	71 matching initial bytes
+521	01:08D2	530	01:08C2	FARFREEWINDOW	matching teardown sequence: link removal, caret check and menu cleanup
+522	01:570A		01:5D49	FARMIPOSITION	13 matching instructions with relocated operands normalized
+523	0C:145D	531	0C:141E	TRACKTILEDSIZE	same sizing callback and WM_MOUSEMOVE / WM_LBUTTONUP dispatch
+524	0C:19A1	532	0C:199D	TRACKTILEDMOVE	same tiled move callback and tracking message dispatch
+525	0C:1DA9	533	0C:1DA9	TRACKPOPUP	22 matching initial bytes
+526	01:4DAD	534	01:525C	FARLFILLSTRUCT	80 matching initial bytes

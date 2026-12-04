@@ -30,6 +30,9 @@ DCPU-32 — однопроцессорная 32-битная виртуальн�
 | Обработать байтовые строки и буферы в C | [Строковые функции C](os/user/README.md#строки-и-буферы-c) |
 | Обработать сигнал и узнать его источник | [Сигналы внутри процесса](os/user/README.md#сигналы-внутри-процесса) |
 | Подключить файловый сервер или понять пространство имён ОС | [Архитектура ОС на 9P](os/9p.md) |
+| Выделить разделяемый видеобуфер и вывести кадр | [Sysmem и видеобуферы](os/sysmem.md) |
+| Открыть OpenType-шрифт и нарисовать текст в GDI | [Fontations](os/gdi.md#fontations-и-opentype) |
+| Вывести векторную сцену на Hercules | [Vello CPU](os/gdi.md#векторная-графика-с-vello-cpu) |
 | Загрузить разделяемую библиотеку в гостевом Rust | [Динамическая загрузка](os/user/README.md#динамическая-загрузка) |
 | Проследить создание пары псевдотерминалов и обмен байтами | [Экспорт псевдотерминалов](os/9p.md#экспорт-псевдотерминалов) |
 | Загрузить гостевую ОС с томом exFAT | [Сервер exFAT и гостевая проверка](os/9p.md#корень-exfat) |
@@ -92,6 +95,8 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 
 `--hgc` устанавливает карту Hercules GB101 и открывает монохромный янтарный монитор SDL3. Гостевая программа управляет 6845 и заполняет видеопамять через MMIO. Карта показывает текст 80×25 или графику 720×348. [Запуск примера и регистры HGC](docs/hgc.md)
 
+Гостевой `MessageBeep` передаёт сигнал через `/dev/speaker`. Он звучит при запуске демо USER с `--hgc` и доступным устройством аудиовывода. [Запуск демо USER](os/win-user.md) · [Аудиоадаптер SDL3](src/speaker_audio.rs)
+
 ## Запуск и устройства
 
 `dcpu32 --help` перечисляет параметры. Необязательное число сразу после имени образа в командах `run` и `trace` задаёт предел шагов (по умолчанию 10 миллионов). Завершённая инструкция и вход по исключению считаются отдельными шагами. В режиме `run` исчерпанный предел, непробуждённое ожидание и Fatal возвращают ошибку, с состоянием CPU в stderr. В режиме `trace` последние состояния, включая Fatal, остаются данными трассы.
@@ -115,11 +120,17 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Буферы Ethernet PIO и внешний UDP-транспорт |
 | [os/net/](os/net/src/bin/network-server.rs) | Гостевая служба TCP через 9P. Запуск и проверка описаны в [руководстве ОС](os/README.md#гостевой-tcp). |
 | [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Модель Hercules GB101 и янтарный монитор SDL3 |
+| [crates/adapters/src/speaker.rs](crates/adapters/src/speaker.rs) / [src/speaker_audio.rs](src/speaker_audio.rs) | Системный динамик платы и вывод звука через SDL3 |
 | [crates/vt510](crates/vt510/src) | Потоковый протокол DEC, страничная память и кодирование клавиш |
 | [crates/vt510-tty](crates/vt510-tty/src) / [crates/vt510-window](crates/vt510-window/src) | Представления терминала в TTY и окне SDL3 |
 | [src](src) | Сборка CLI из конкретных адаптеров и публичный фасад библиотеки |
 | [tools/dcpu32-rust](tools/dcpu32-rust) | Сборка Cargo-проекта и генерация машинного кода DCPU-32 |
 | [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |
+| [os/pmgre](os/pmgre/src/lib.rs) | Растровые операции PMGRE над цветом и палитрой устройства |
+| [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [пример, путь кадра через POSIX и 9P и запуск](os/gpi.md) |
+| [Печать GPI на LPT1](os/programs/src/gpi_printer.rs) | Прямой и буферизованный вывод IBM 4201 через POSIX и 9P · [открытие HDC и проверка](os/gpi.md#текущее-покрытие) |
+| [Очередь печати GPI](os/programs/src/bin/gpi-spooler.rs) | Пользовательская служба для готовых заданий IBM_Q_STD · [запуск и гостевая проверка](os/gpi.md#служба-очереди-печати) |
+| [Сегменты PMGRE](os/user/src/ninep/gre_segments.rs) | Общая память графической службы и выдача по PID · [гостевой сценарий выдачи](os/programs/src/bin/gpi-demo.rs), запуск `make -C os gpi-check` |
 | [os/gdi](os/gdi/src) | 32-битные контексты, графические объекты и растеризация GDI в гостевых приложениях |
 | [os/win-user](os/win-user/src) | 32-битные окна и перерисовка через GDI · [запуск USER, межпроцессные сообщения и буфер обмена через 9P](os/win-user.md) |
 | [os/ne-resources](os/ne-resources/src/lib.rs) | Общая таблица ресурсов NE для строк USER и шрифтов GDI |
