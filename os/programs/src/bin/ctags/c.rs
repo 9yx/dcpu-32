@@ -154,14 +154,21 @@ fn pairs(tokens: &[Token<'_>]) -> Vec<usize> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Derived {
-    Function,
+    Function(usize),
     Pointer,
     Array,
 }
 
 fn declarator<'a>(
-    tokens: &[Token<'a>], pairs: &[usize], mut at: usize, end: usize, depth: u8,
+    tokens: &[Token<'a>], pairs: &[usize], at: usize, end: usize, depth: u8,
 ) -> Option<(Token<'a>, Option<Derived>)> {
+    let (name, derived, next) = declarator_prefix(tokens, pairs, at, end, depth)?;
+    (next == end).then_some((name, derived))
+}
+
+fn declarator_prefix<'a>(
+    tokens: &[Token<'a>], pairs: &[usize], mut at: usize, end: usize, depth: u8,
+) -> Option<(Token<'a>, Option<Derived>, usize)> {
     if depth == 32 || at >= end {
         return None;
     }
@@ -193,9 +200,9 @@ fn declarator<'a>(
     };
     while at < end {
         let kind = match tokens[at].symbol {
-            b'(' => Derived::Function,
+            b'(' => Derived::Function(at),
             b'[' => Derived::Array,
-            _ => return None,
+            _ => break,
         };
         let next = pairs[at];
         if next == 0 || next > end {
@@ -207,12 +214,16 @@ fn declarator<'a>(
     if pointer {
         derived.get_or_insert(Derived::Pointer);
     }
-    Some((name, derived))
+    Some((name, derived, at))
 }
 
 fn find_declarator<'a>(
-    tokens: &[Token<'a>], pairs: &[usize], mut start: usize, end: usize,
+    tokens: &[Token<'a>], pairs: &[usize], start: usize, end: usize,
 ) -> Option<(Token<'a>, Option<Derived>)> {
+    declarator(tokens, pairs, declaration_start(tokens, pairs, start, end), end, 0)
+}
+
+fn declaration_start(tokens: &[Token<'_>], pairs: &[usize], mut start: usize, end: usize) -> usize {
     let mut typed = false;
     while start < end {
         match tokens[start].word {
@@ -243,7 +254,60 @@ fn find_declarator<'a>(
         }
         start += 1;
     }
-    declarator(tokens, pairs, start, end, 0)
+    start
+}
+
+struct OldStyle<'a> {
+    function: Token<'a>,
+    remaining: Vec<&'a [u8]>,
+}
+
+impl<'a> OldStyle<'a> {
+    fn start(tokens: &[Token<'a>], pairs: &[usize], start: usize, end: usize) -> Option<Self> {
+        let start = declaration_start(tokens, pairs, start, end);
+        let (function, Some(Derived::Function(open)), declaration) =
+            declarator_prefix(tokens, pairs, start, end, 0)? else { return None };
+        if declaration == end {
+            return None;
+        }
+        let parameters = &tokens[open + 1..pairs[open] - 1];
+        if parameters.len() % 2 == 0 {
+            return None;
+        }
+        let mut remaining = Vec::new();
+        for (index, token) in parameters.iter().enumerate() {
+            if index % 2 == 0 {
+                if token.word.is_empty() || remaining.contains(&token.word) {
+                    return None;
+                }
+                remaining.push(token.word);
+            } else if token.symbol != b',' {
+                return None;
+            }
+        }
+        let mut definition = Self { function, remaining };
+        definition.parameters(tokens, pairs, declaration, end).then_some(definition)
+    }
+
+    fn parameters(&mut self, tokens: &[Token<'a>], pairs: &[usize], start: usize, end: usize) -> bool {
+        let mut part = declaration_start(tokens, pairs, start, end);
+        if part == start || part >= end {
+            return false;
+        }
+        let mut at = part;
+        loop {
+            if at == end || tokens[at].symbol == b',' {
+                let Some((parameter, _)) = declarator(tokens, pairs, part, at, 0) else { return false };
+                let Some(index) = self.remaining.iter().position(|name| *name == parameter.word) else { return false };
+                self.remaining.swap_remove(index);
+                if at == end {
+                    return true;
+                }
+                part = at + 1;
+            }
+            at = pairs[at].max(at + 1);
+        }
+    }
 }
 
 pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
@@ -251,19 +315,37 @@ pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
     let tokens = tokens(source, &mut found);
     let pairs = pairs(&tokens);
     let mut declaration = 0;
+    let mut old_style: Option<OldStyle<'_>> = None;
     let mut at = 0;
     while at < tokens.len() {
         match tokens[at].symbol {
-            b';' => declaration = at + 1,
+            b';' => {
+                if !old_style.as_mut().is_some_and(|definition| {
+                    definition.parameters(&tokens, &pairs, declaration, at)
+                }) {
+                    old_style = OldStyle::start(&tokens, &pairs, declaration, at);
+                }
+                declaration = at + 1;
+            }
             b'(' | b'[' => {
                 at = pairs[at].max(at + 1);
                 continue;
             }
             b'{' => {
                 let end = pairs[at].max(at + 1);
-                if let Some((name, Some(Derived::Function))) = find_declarator(&tokens, &pairs, declaration, at) {
+                let old_name = old_style.as_ref().filter(|definition| {
+                    declaration == at && definition.remaining.is_empty()
+                }).map(|definition| definition.function);
+                let name = old_name.or_else(|| {
+                    match find_declarator(&tokens, &pairs, declaration, at) {
+                        Some((name, Some(Derived::Function(_)))) => Some(name),
+                        _ => None,
+                    }
+                });
+                if let Some(name) = name {
                     found.push(Definition { name: name.word, line: name.line });
                     declaration = end;
+                    old_style = None;
                 }
                 at = end;
                 continue;

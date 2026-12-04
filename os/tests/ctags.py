@@ -25,12 +25,24 @@ twice(int value)
     return SCALE(value);
 }
 int (*factory(void))(int) { return twice; }
+static int legacy(value, adjustment, apply)
+    register int value, adjustment;
+    int (*apply)(int);
+{
+    return apply(value) + adjustment;
+}
+static int (*old_factory(unused))(int)
+    int unused;
+{
+    return twice;
+}
 int main(void) { return twice(1); }
 """
 header = b"typedef unsigned Extra;\n#define/**/ INCR(x) ((x) + 1)\n"
 symbols = {
-    b"Callback": 6, b"Mexample": 18, b"Number": 5, b"NumberPtr": 5,
-    b"Pair": 9, b"SCALE": 2, b"factory": 17, b"twice": 12,
+    b"Callback": 6, b"Mexample": 29, b"Number": 5, b"NumberPtr": 5,
+    b"Pair": 9, b"SCALE": 2, b"factory": 17, b"legacy": 18,
+    b"old_factory": 24, b"twice": 12,
 }
 
 
