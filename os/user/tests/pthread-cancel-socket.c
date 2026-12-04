@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,7 +25,8 @@ static const struct sockaddr_un packet_address = { .sun_family = AF_UNIX, .sun_p
 static int listener, connector, io_socket, cleaned;
 static char waitall_bytes[2];
 enum operation {
-    ACCEPT, CONNECT, RECV, RECV_WAITALL, RECVFROM, RECVMSG, SEND, SENDMSG, SENDTO
+    ACCEPT, CONNECT, RECV, RECV_WAITALL, RECVFROM, RECVMSG, SEND, SENDMSG, SENDTO,
+    READ, READ_BUFFER, READV, WRITE, WRITE_BUFFER, WRITEV
 };
 static atomic_int entered, returned;
 
@@ -35,6 +37,7 @@ static void cleanup(void *arg) {
 
 static void *blocked_socket(void *arg) {
     char byte = 'Y';
+    char buffer[32] = { 'Y' };
     struct iovec vec = { .iov_base = &byte, .iov_len = 1 };
     struct msghdr message = { .msg_iov = &vec, .msg_iovlen = 1 };
     struct sockaddr_un source;
@@ -44,6 +47,12 @@ static void *blocked_socket(void *arg) {
     switch (*(const enum operation *)arg) {
     case ACCEPT: accept4(listener, NULL, NULL, SOCK_CLOEXEC); break;
     case CONNECT: connect(connector, (const struct sockaddr *)&address, sizeof address); break;
+    case READ: read(io_socket, &byte, 1); break;
+    case READ_BUFFER: read(io_socket, buffer, sizeof buffer); break;
+    case READV: readv(io_socket, &vec, 1); break;
+    case WRITE: write(io_socket, &byte, 1); break;
+    case WRITE_BUFFER: write(io_socket, buffer, sizeof buffer); break;
+    case WRITEV: writev(io_socket, &vec, 1); break;
     case RECV: recv(io_socket, &byte, 1, 0); break;
     case RECV_WAITALL: recv(io_socket, waitall_bytes, sizeof waitall_bytes, MSG_WAITALL); break;
     case RECVFROM: recvfrom(io_socket, &byte, 1, 0, (struct sockaddr *)&source, &length); break;
@@ -67,6 +76,16 @@ static void cancel_waiter(const pthread_attr_t *attr, enum operation operation) 
     void *result;
     check(pthread_join(waiter, &result) == 0 && result == PTHREAD_CANCELED);
     check(!atomic_load(&returned));
+}
+
+static void *echo_descriptor(void *arg) {
+    int fd = *(const int *)arg;
+    char bytes[2];
+    struct iovec vectors[] = {
+        { .iov_base = &bytes[0], .iov_len = 1 },
+        { .iov_base = &bytes[1], .iov_len = 1 },
+    };
+    return readv(fd, vectors, 2) == 2 && writev(fd, vectors, 2) == 2 ? arg : NULL;
 }
 
 void _start(void) {
@@ -104,6 +123,9 @@ void _start(void) {
     io_socket = accepted;
     cancel_waiter(&attr, RECV);
     cancel_waiter(&attr, RECVMSG);
+    cancel_waiter(&attr, READ);
+    cancel_waiter(&attr, READ_BUFFER);
+    cancel_waiter(&attr, READV);
     struct timeval timeout = { .tv_sec = 10 };
     check(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
     check(send(connector, "P", 1, 0) == 1);
@@ -128,6 +150,9 @@ void _start(void) {
     check(filled != 0 && errno == EAGAIN);
     cancel_waiter(&attr, SEND);
     cancel_waiter(&attr, SENDMSG);
+    cancel_waiter(&attr, WRITE);
+    cancel_waiter(&attr, WRITE_BUFFER);
+    cancel_waiter(&attr, WRITEV);
     while (filled != 0) {
         count = recv(accepted, buffer, sizeof buffer, 0);
         check(count > 0 && count <= filled);
@@ -136,6 +161,14 @@ void _start(void) {
         filled -= count;
     }
     check(recv(accepted, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    pthread_t echo;
+    void *result;
+    char echoed[2];
+    check(write(connector, "OK", 2) == 2);
+    check(pthread_create(&echo, &attr, echo_descriptor, &accepted) == 0);
+    check(pthread_join(echo, &result) == 0 && result == &accepted);
+    check(read(connector, echoed, sizeof echoed) == 2 && echoed[0] == 'O' && echoed[1] == 'K');
 
     int datagram[2];
     check(socketpair(AF_UNIX, SOCK_DGRAM, 0, datagram) == 0);
@@ -158,7 +191,7 @@ void _start(void) {
         check(recv(receiver, &byte, 1, 0) == 1 && byte == 'F');
     check(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     check(close(receiver) == 0 && close(io_socket) == 0 && unlink(packet_address.sun_path) == 0);
-    check(cleaned == 9);
+    check(cleaned == 15);
     check(close(accepted) == 0 && close(connector) == 0 && close(listener) == 0);
     check(unlink(address.sun_path) == 0 && pthread_attr_destroy(&attr) == 0);
     static const char ok[] = "cancel-socket ok\n";

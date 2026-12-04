@@ -655,8 +655,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             match process.descriptors.get(fd) {
                 Err(errno) => return Some([errno, 0, 0, 0]),
-                Ok(file) if matches!(file, OpenFile::Socket(_)) || self.files.terminal_access(file).is_some() => {
-                    // Terminal and socket waits still use the process slot.
+                Ok(file) if self.files.terminal_access(file).is_some() => {
+                    // Console waits still use the process slot.
                     return Some([ENOSYS, 0, 0, 0]);
                 }
                 Ok(_) => (),
