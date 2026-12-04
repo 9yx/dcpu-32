@@ -114,6 +114,7 @@ impl Lexer<'_, '_, '_> {
                     self.at += 1;
                 }
                 b'$' if quote != b'\'' => match self.peek() {
+                    Some(b'\'') if quote == 0 && !inherited_quote => self.dollar_quote(None)?,
                     Some(b'{') => {
                         self.at += 1;
                         let tail = &self.line[self.at..];

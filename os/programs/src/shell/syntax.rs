@@ -4,6 +4,7 @@ mod case;
 use super::{parameters::Expansion, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
+mod dollar_quote;
 mod for_loop;
 mod here;
 pub(super) use here::Here;
@@ -905,6 +906,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             }
             let quoted = quote != 0 || mode.inherited_quote;
             let opens_quote = quote == 0 && (byte == b'"' || (byte == b'\'' && !mode.inherited_quote));
+            let dollar_quote = !quoted && byte == b'$' && self.line.get(self.at + 1) == Some(&b'\'');
             let split = mode.replacement && !quoted && fields.arguments.is_some();
             if fields.whitespace && byte != b'$' && (!split || opens_quote || byte == b'\\') {
                 fields.flush(self.used)?;
@@ -914,7 +916,7 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
             let starts_prefix = tilde_prefix;
             let tilde = starts_prefix && !quoted && byte == b'~' && self.expand_tilde(data, mode)?;
             tilde_prefix = mode.assignment && !quoted && byte == b':';
-            let literal = quoted || byte == b'\\' || tilde;
+            let literal = quoted || byte == b'\\' || tilde || dollar_quote;
             match byte {
                 _ if tilde => {
                     if fields.whitespace {
@@ -952,6 +954,14 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                     } else {
                         Self::push(data, &mut self.used, byte)?;
                     }
+                }
+                b'$' if dollar_quote => {
+                    if fields.whitespace {
+                        fields.flush(self.used)?;
+                    }
+                    self.dollar_quote(Some(data))?;
+                    fields.keep_empty = true;
+                    inherited_content = true;
                 }
                 b'$' if quote != b'\'' => {
                     let empty_at = self.parameter(data, quoted_bits.as_deref_mut(), fields, quoted, mode.depth)?;
@@ -1134,6 +1144,15 @@ mod tests {
         assert!(p.args(0).eq([b"cmd".as_slice(), b"127", b"$?", b"\\z", b"$?"]));
         let p = Pipeline::parse(br#"cmd "$?" '$?' "\z" "\$?""#, 127).unwrap();
         assert!(p.args(0).eq([b"cmd".as_slice(), b"127", b"$?", b"\\z", b"$?"]));
+    }
+
+    #[test]
+    fn dollar_single_quotes_decode_literal_bytes() {
+        let line = br#"cmd $'two\twords' pre$'\x2a\101\'\cA\c\\'post $'' "$'a'" $'a\0ignored'b"#;
+        let parsed = Pipeline::parse(line, 0).unwrap();
+        let expected: [&[u8]; 6] = [b"cmd", b"two\twords", b"pre*A'\x01\x1cpost", b"", b"$'a'", b"ab"];
+        assert!(parsed.args(0).eq(expected));
+        assert_eq!(parse_list(br#"cmd $'unclosed\'"#), Err(Error::Incomplete));
     }
 
     #[test]

@@ -307,6 +307,10 @@ impl Lexer<'_, '_, '_> {
                         Self::push(data, &mut self.used, byte)?;
                     }
                 }
+                b'$' if quote == 0 && self.peek() == Some(b'\'') => {
+                    self.dollar_quote(Some(data))?;
+                    literal = true;
+                }
                 b'$' if quote != b'\'' => {
                     match self.peek() {
                         Some(b'{') => {
