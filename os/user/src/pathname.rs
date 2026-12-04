@@ -173,6 +173,10 @@ impl Pathname {
         self.size != 0 && self.operation == operation
     }
 
+    pub(crate) fn completes(&self, operation: u32, offset: usize, len: usize) -> bool {
+        self.is_for(operation) && offset == self.received && self.size - self.received == len
+    }
+
     pub(crate) fn append(&mut self, offset: usize, bytes: &[u8]) -> Result<bool, u32> {
         let end = self.received + bytes.len();
         if offset != self.received || bytes.is_empty() || end > self.size || bytes.contains(&0) {

@@ -626,9 +626,22 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         };
         // A path may traverse an ordinary symlink into procfs. Refresh the view
         // before resolution, including nested lookups on behalf of *at calls.
-        if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR | WRITE_VECTOR | WRITE_FILE_BUFFER
-            | SOCKET_SEND | SOCKET_SENDTO | SOCKET_RECV | SOCKET_RECVFROM | POLL | CLOSE | DUP | FCNTL) {
-            self.capture_proc_links(caller,process_id);
+        let resolve_path = match operation {
+            OPEN_CHUNK | EXEC_PATH | CHDIR_PATH | UNLINK_PATH | MKDIR_PATH | RMDIR_PATH => {
+                self.transfers[endpoint_slot].pathname.completes(
+                    operation, request[1] as usize, (request[0] >> 16) as usize,
+                )
+            }
+            OPENAT | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINKAT | REMOVE | CHMODAT
+            | FACCESSAT | FCHOWNAT | TRUNCATE | UTIMENSAT | TMPFILE | SHM_OPEN | SHM_UNLINK
+            | SEM_OPEN | SEM_UNLINK | MQ_OPEN | MQ_UNLINK | RENAME | LINK | RENAMEAT | LINKAT
+            | SYMLINKAT | READLINKAT_FETCH | STAT_FETCH | FSTATAT_FETCH | STATVFS_FETCH
+            | PATHCONF_FETCH | REALPATH | GETDENTS | GETDENTS_WIDE | EXEC_ARGS | FEXECVE
+            | INOTIFY_ADD | FILE_USAGE | SOCKET_BIND | SOCKET_CONNECT => true,
+            _ => false,
+        };
+        if resolve_path {
+            self.capture_proc_links(caller, process_id);
         }
         let process = &mut self.processes[slot];
         // Boot tasks have the first PID in their slot; later generations can
