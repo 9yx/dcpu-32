@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 
-from tcp import wait_for_output
+from tcp import GUEST_IP, checksum, wait_for_output
 from udp import exchange_udp6, ipv6_checksum, prime_arp, prime_ipv6, receive_udp, receive_udp6, udp_frame, udp6_frame
 
 
@@ -28,6 +28,27 @@ def expect_mld(peer, guest, group, expected):
             assert report[8] == expected, (report[8], expected)
             return
     raise AssertionError("no MLDv2 report for guest multicast group")
+
+
+def expect_igmp(peer, guest, group, expected, destination):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            frame, sender = peer.recvfrom(1514)
+        except TimeoutError:
+            continue
+        if sender != guest or len(frame) < 42 or frame[12:14] != b"\x08\x00":
+            continue
+        ip = frame[14:]
+        header_len = (ip[0] & 15) * 4
+        report = ip[header_len:int.from_bytes(ip[2:4], "big")]
+        if ip[9] != 2 or len(report) != 8 or report[0] != expected or report[4:] != group:
+            continue
+        assert ip[8] == 1 and ip[12:20] == GUEST_IP + destination
+        assert checksum(ip[:header_len]) == 0 and checksum(report) == 0
+        assert ip[20:header_len] == b"\x94\x04\x00\x00", "missing IPv4 Router Alert"
+        return
+    raise AssertionError(f"no IGMPv2 message type {expected:#x} for guest multicast group")
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -118,10 +139,23 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 if data == b"both":
                     receive_udp6(peer, guest, b"reply", source_port=8085, guest_ip=guest_local, host_ip=host_local)
             peer.sendto(udp6_frame(b"unicast", source_port=32000, destination_port=8085), guest)
+            group4 = socket.inet_aton("239.77.0.3")
+            mac4 = b"\x01\x00\x5e" + bytes([group4[1] & 0x7f]) + group4[2:]
+            for data in [b"first", b"second", b"closed"]:
+                wait_for_output(process, b"POSIX multicast4 " + data + b"\n")
+                if data == b"first":
+                    expect_igmp(peer, guest, group4, 0x16, group4)
+                elif data == b"closed":
+                    expect_igmp(peer, guest, group4, 0x17, socket.inet_aton("224.0.0.2"))
+                peer.sendto(udp_frame(data, destination_port=8086,
+                                      destination_ip=group4, destination_mac=mac4), guest)
+                if data == b"second":
+                    assert receive_udp(peer, guest, source_port=8086) == b"reply"
+            peer.sendto(udp_frame(b"unicast", destination_port=8086), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX UDP passed dual-stack I/O, SO_BROADCAST, SO_REUSEADDR, IPv6 multicast and MLDv2")
+print("POSIX UDP passed dual-stack I/O, SO_BROADCAST, SO_REUSEADDR, IPv4/IPv6 multicast, IGMPv2 and MLDv2")

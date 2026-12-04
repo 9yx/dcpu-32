@@ -18,7 +18,8 @@ mod guest {
             listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
             setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
-            join_ipv6_group, leave_ipv6_group, IPPROTO_IPV6, IPPROTO_UDP, IPV6_JOIN_GROUP, IPV6_V6ONLY,
+            join_ipv4_group, leave_ipv4_group, join_ipv6_group, leave_ipv6_group,
+            IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IPV6_JOIN_GROUP, IPV6_V6ONLY,
             MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
             SO_BROADCAST, SO_RCVTIMEO, SO_REUSEADDR, SO_TYPE},
         time::monotonic_micros,
@@ -331,6 +332,50 @@ mod guest {
         }
     }
 
+    fn multicast_ipv4() {
+        let group = Ipv4Addr::new(239, 77, 0, 3);
+        let interface = Ipv4Addr::new(10, 77, 0, 2);
+        let default = Ipv4Addr::UNSPECIFIED;
+        let port = 8086;
+        let first = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        let second = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        for (fd, address) in [(first, default), (second, group)] {
+            set_option(fd, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+            bind_ipv4(fd, SocketAddrV4::new(address, port)).unwrap();
+        }
+        assert_eq!(join_ipv4_group(first, group, Ipv4Addr::LOCALHOST), Err(ENODEV));
+        assert_eq!(join_ipv4_group(first, interface, default), Err(EINVAL));
+        let alias = dup(first).unwrap();
+        let request = [group.octets(), interface.octets()];
+        assert_eq!(unsafe { setsockopt(alias, IPPROTO_IP, IP_ADD_MEMBERSHIP, request.as_ptr().cast(), 7) }, -1);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, EINVAL as i32);
+        assert_eq!(unsafe { setsockopt(alias, IPPROTO_IP, IP_ADD_MEMBERSHIP, request.as_ptr().cast(), 8) }, 0);
+        assert_eq!(join_ipv4_group(first, group, default), Err(EADDRINUSE));
+        assert_eq!(getsockopt(first, IPPROTO_IP, IP_ADD_MEMBERSHIP), Err(EOPNOTSUPP));
+        let peer = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000);
+        let mut bytes = [0; 8];
+        write(1, b"POSIX multicast4 first\n").unwrap();
+        assert_eq!(recvfrom_ipv4(first, &mut bytes, 0), Ok((5, peer)));
+        assert_eq!(&bytes[..5], b"first");
+        assert_eq!(recvfrom_ipv4(second, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+
+        join_ipv4_group(second, group, default).unwrap();
+        assert_eq!(unsafe { setsockopt(alias, IPPROTO_IP, IP_DROP_MEMBERSHIP, request.as_ptr().cast(), 8) }, 0);
+        assert_eq!(leave_ipv4_group(first, group, interface), Err(dcpu32_user::EADDRNOTAVAIL));
+        close(alias).unwrap();
+        write(1, b"POSIX multicast4 second\n").unwrap();
+        assert_eq!(recvfrom_ipv4(second, &mut bytes, 0), Ok((6, peer)));
+        assert_eq!(&bytes[..6], b"second");
+        assert_eq!(sendto_ipv4(second, b"reply", 0, peer), Ok(5));
+        assert_eq!(recvfrom_ipv4(first, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+
+        close(second).unwrap();
+        write(1, b"POSIX multicast4 closed\n").unwrap();
+        let (count, _) = recvfrom_ipv4(first, &mut bytes, 0).unwrap();
+        assert_eq!(&bytes[..count], b"unicast");
+        close(first).unwrap();
+    }
+
     fn multicast_udp() {
         let group: Ipv6Addr = "ff02::1234".parse().unwrap();
         let index = dcpu32_user::socket::network_interface().unwrap().unwrap().index();
@@ -459,6 +504,7 @@ mod guest {
         broadcast_udp();
         reuse_udp();
         multicast_udp();
+        multicast_ipv4();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

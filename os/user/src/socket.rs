@@ -41,6 +41,9 @@ pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 10;
+pub const IPPROTO_IP: i32 = 0;
+pub const IP_ADD_MEMBERSHIP: i32 = 35;
+pub const IP_DROP_MEMBERSHIP: i32 = 36;
 pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
 pub const IPPROTO_UDP: i32 = 17;
@@ -444,6 +447,30 @@ pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
 pub fn setsockopt(fd: i32, level: i32, option: i32, value: i32) -> Result<(), u32> {
     let level = u16::try_from(level).map_err(|_| ENOPROTOOPT)?;
     call([SOCKET_SETOPT | (u32::from(level) << 16), fd as u32, option as u32, value as u32]).map(|_| ())
+}
+
+/// Join an IPv4 multicast group on the interface with this local address.
+/// The unspecified address selects the default interface.
+#[cfg(target_arch = "dcpu32")]
+pub fn join_ipv4_group(fd: i32, group: core::net::Ipv4Addr, interface: core::net::Ipv4Addr) -> Result<(), u32> {
+    set_ipv4_membership(fd, IP_ADD_MEMBERSHIP, group, interface)
+}
+
+/// Leave an IPv4 multicast group previously joined by this socket.
+#[cfg(target_arch = "dcpu32")]
+pub fn leave_ipv4_group(fd: i32, group: core::net::Ipv4Addr, interface: core::net::Ipv4Addr) -> Result<(), u32> {
+    set_ipv4_membership(fd, IP_DROP_MEMBERSHIP, group, interface)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn set_ipv4_membership(
+    fd: i32, option: i32, group: core::net::Ipv4Addr, interface: core::net::Ipv4Addr,
+) -> Result<(), u32> {
+    use crate::protocol::{IPV4_MEMBERSHIP_BYTES, SOCKET_IPV4_MEMBERSHIP};
+    let mut request = [0; IPV4_MEMBERSHIP_BYTES];
+    request[..4].copy_from_slice(&group.octets());
+    request[4..].copy_from_slice(&interface.octets());
+    call_read_buffer(SOCKET_IPV4_MEMBERSHIP | ((option as u32) << 16), fd as u32, &request).map(|_| ())
 }
 
 /// Join an IPv6 multicast group on the given interface, or the default interface for index zero.

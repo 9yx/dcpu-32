@@ -4,6 +4,7 @@ use core::ptr;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
+mod igmp;
 mod mld;
 
 const BASE: usize = 0xffff_7000;
@@ -80,7 +81,8 @@ impl TxToken for Transmit<'_> {
         let frame = &mut self.0[..length];
         let result = transmit(frame);
         mld::correct_filter_transition(frame);
-        for (index, chunk) in frame.chunks(4).enumerate() {
+        let length = igmp::add_router_alert(self.0, length);
+        for (index, chunk) in self.0[..length].chunks(4).enumerate() {
             let mut word = [0; 4];
             word[..chunk.len()].copy_from_slice(chunk);
             write(TX_DATA + index * 4, u32::from_le_bytes(word));

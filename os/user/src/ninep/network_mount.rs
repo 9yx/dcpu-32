@@ -7,7 +7,7 @@ use core::{
 
 use super::{Client, Fid, Opened, Walk};
 use crate::{poll::{POLLERR, READ_EVENTS}, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, udp_payload_limit},
-    server::{InternetSocket, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
+    server::{InternetSocket, MulticastGroup, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
 const IPV4_HEADER: usize = 6;
 const IPV6_HEADER: usize = 18;
@@ -365,19 +365,30 @@ impl NetworkPort for NetworkMount<'_> {
         self.boolean_option(handle, b"broadcast", value)
     }
 
-    fn ipv6_membership(&mut self, handle: u8, group: Ipv6Addr, index: u32, join: bool) -> Result<(), u32> {
+    fn multicast_membership(&mut self, handle: u8, membership: MulticastGroup, join: bool) -> Result<(), u32> {
         let connection = self.connection(handle)?;
-        if !connection.ipv6() || !connection.datagram() {
+        if !connection.datagram() {
             return Err(crate::ENOPROTOOPT);
         }
-        if index != 0 && index != self.interface_index() {
-            return Err(ENODEV);
-        }
-        if !group.is_multicast() {
-            return Err(crate::EINVAL);
-        }
         let command = if join { "join" } else { "leave" };
-        self.control(handle, format_args!("{command} {group}"))
+        match membership {
+            MulticastGroup::V4 { group, interface } if !connection.ipv6() => {
+                if !group.is_multicast() {
+                    return Err(crate::EINVAL);
+                }
+                self.control(handle, format_args!("{command} {group} {interface}"))
+            }
+            MulticastGroup::V6 { group, index } if connection.ipv6() => {
+                if index != 0 && index != self.interface_index() {
+                    return Err(ENODEV);
+                }
+                if !group.is_multicast() {
+                    return Err(crate::EINVAL);
+                }
+                self.control(handle, format_args!("{command} {group}"))
+            }
+            _ => Err(crate::ENOPROTOOPT),
+        }
     }
 
     fn reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {

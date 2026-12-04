@@ -1,5 +1,5 @@
 //! Output port for Internet socket descriptions owned by the POSIX service.
-use core::net::{Ipv6Addr, SocketAddr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 mod datagram;
 pub(super) use datagram::DatagramRequest;
@@ -139,6 +139,11 @@ impl InternetSocket {
     }
 }
 
+pub enum MulticastGroup {
+    V4 { group: Ipv4Addr, interface: Ipv4Addr },
+    V6 { group: Ipv6Addr, index: u32 },
+}
+
 pub trait NetworkPort {
     fn interface(&mut self) -> Result<Option<crate::socket::InterfaceInfo>, u32>;
     /// Returns a handle in the range 0..32 until the last descriptor releases it.
@@ -164,7 +169,7 @@ pub trait NetworkPort {
     fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn v6only(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn udp_broadcast(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
-    fn ipv6_membership(&mut self, handle: u8, group: Ipv6Addr, index: u32, join: bool) -> Result<(), u32>;
+    fn multicast_membership(&mut self, handle: u8, group: MulticastGroup, join: bool) -> Result<(), u32>;
     fn reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn events(&mut self, handle: u8) -> Result<i16, u32>;
     fn shutdown(&mut self, handle: u8, receive: bool, send: bool) -> Result<(), u32>;

@@ -1042,8 +1042,18 @@ pub unsafe extern "C" fn getsockopt(
 pub unsafe extern "C" fn setsockopt(
     fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint,
 ) -> c_int {
-    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY,
+    use crate::{select::Timeval, socket::{IPPROTO_IP, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP,
+        IPPROTO_IPV6, IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY,
         SO_BROADCAST, SO_REUSEADDR, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if level == IPPROTO_IP && matches!(option, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) {
+        if value.is_null() { return failure(EFAULT) as c_int; }
+        if (length as usize) < crate::protocol::IPV4_MEMBERSHIP_BYTES {
+            return failure(crate::EINVAL as c_int) as c_int;
+        }
+        let group = unsafe { value.cast::<[u8; 4]>().read_unaligned() };
+        let interface = unsafe { value.cast::<u8>().add(4).cast::<[u8; 4]>().read_unaligned() };
+        return status_result(crate::socket::set_ipv4_membership(fd, option, group.into(), interface.into()));
+    }
     if level == IPPROTO_IPV6 && matches!(option, IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP) {
         if value.is_null() { return failure(EFAULT) as c_int; }
         if (length as usize) < crate::protocol::IPV6_MEMBERSHIP_BYTES {

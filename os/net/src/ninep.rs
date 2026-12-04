@@ -172,39 +172,54 @@ impl<'a, D: Device> TcpExport<'a, D> {
         let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
         let udp = self.udp.as_mut().ok_or(ENOENT)?;
         let sockets = &mut self.sessions.sockets;
-        match (words.next(), words.next(), words.next()) {
-            (Some("bind"), Some(endpoint), None) => {
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("bind"), Some(endpoint), None, None) => {
                 let (address, port) = address_and_port(endpoint)?;
                 let address = udp.native_address(id, address)?;
                 if !address.is_unspecified()
-                    && !matches!(address, IpAddress::Ipv6(address) if address.is_multicast())
+                    && !address.is_multicast()
                     && !self.interface.has_ip_addr(address)
                 {
                     return Err(EADDRNOTAVAIL);
                 }
                 udp.bind(sockets, id, address, port)
             }
-            (Some("connect"), Some(endpoint), None) => {
+            (Some("connect"), Some(endpoint), None, None) => {
                 let (address, port) = address_and_port(endpoint)?;
                 let address = udp.native_address(id, address)?;
                 if address.is_unspecified() || port == 0 { return Err(EINVAL); }
                 let source = self.interface.get_source_address(&address);
                 udp.connect(sockets, id, IpEndpoint::new(address, port), source, self.interface.ip_addrs())
             }
-            (Some("disconnect"), None, None) => udp.disconnect(id),
-            (Some("join"), Some(group), None) => udp.join(id, group.parse().map_err(|_| EINVAL)?, |group| {
-                if self.interface.has_multicast_group(group) {
-                    return Ok(false);
+            (Some("disconnect"), None, None, None) => udp.disconnect(id),
+            (Some(operation @ ("join" | "leave")), Some(group), interface, None) => {
+                let group = IpAddress::from(group.parse::<IpAddr>().map_err(|_| EINVAL)?);
+                if let Some(interface) = interface {
+                    if group.version() != IpVersion::Ipv4 {
+                        return Err(EINVAL);
+                    }
+                    let address = interface.parse::<Ipv4Addr>().map_err(|_| EINVAL)?;
+                    if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
+                        return Err(dcpu32_user::ENODEV);
+                    }
                 }
-                self.interface.join_multicast_group(group).map_err(|error| match error {
-                    MulticastError::GroupTableFull => ENOBUFS,
-                    MulticastError::Unaddressable => EINVAL,
-                })?;
-                Ok(true)
-            }),
-            (Some("leave"), Some(group), None) => udp.leave(id, group.parse().map_err(|_| EINVAL)?, |group| {
-                let _ = self.interface.leave_multicast_group(group);
-            }),
+                if operation == "join" {
+                    udp.join(id, group, |group| {
+                        if self.interface.has_multicast_group(group) {
+                            return Ok(false);
+                        }
+                        self.interface.join_multicast_group(group).map_err(|error| match error {
+                            MulticastError::GroupTableFull => ENOBUFS,
+                            MulticastError::Unaddressable => EINVAL,
+                        })?;
+                        Ok(true)
+                    })
+                } else {
+                    udp.leave(id, group, |group| {
+                        let _ = self.interface.leave_multicast_group(group);
+                    })
+                }
+            }
             _ => Err(EINVAL),
         }
     }
