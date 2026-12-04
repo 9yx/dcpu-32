@@ -1,6 +1,8 @@
 //! Bounded datagram sessions sharing the network service's socket set.
 
-use dcpu32_user::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM};
+use core::net::Ipv6Addr;
+
+use dcpu32_user::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOBUFS, ENOTCONN, EOVERFLOW, EPERM};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
@@ -13,6 +15,7 @@ pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
 use dcpu32_user::socket::IPV6_UDP_PAYLOAD_MAX;
 const QUEUE_PACKETS: usize = 4;
 const QUEUE_BYTES: usize = QUEUE_PACKETS * UDP_PAYLOAD_MAX;
+const MULTICAST_GROUPS: usize = 4;
 
 pub struct UdpBuffers {
     ingress: [[u8; UDP_PAYLOAD_MAX]; UDP_SESSIONS],
@@ -48,6 +51,12 @@ struct Peer {
     source: IpAddress,
 }
 
+#[derive(Clone, Copy)]
+struct Membership {
+    address: Ipv6Addr,
+    managed: bool,
+}
+
 struct Entry<'a> {
     socket: SocketHandle,
     receive: PacketBuffer<'a>,
@@ -60,13 +69,22 @@ struct Entry<'a> {
     bind_order: u32,
     local: IpListenEndpoint,
     peer: Option<Peer>,
+    groups: [Option<Membership>; MULTICAST_GROUPS],
 }
 
 impl Entry<'_> {
     fn receives(&self, port: u16, destination: IpAddress, metadata: &UdpMetadata) -> bool {
         self.local.port == port && self.family.binds(self.local.addr, destination.version())
             && self.local.addr.is_none_or(|bound| bound.is_unspecified() || bound == destination)
+            && match destination {
+                IpAddress::Ipv6(address) if address.is_multicast() => self.membership(address).is_some(),
+                _ => true,
+            }
             && peer_matches(self.peer, metadata)
+    }
+
+    fn membership(&self, address: Ipv6Addr) -> Option<Membership> {
+        self.groups.iter().flatten().copied().find(|group| group.address == address)
     }
 
     fn queue(&mut self, packet: &[u8], metadata: UdpMetadata) {
@@ -124,6 +142,7 @@ impl<'a> Sessions<'a> {
                 socket, receive: PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
                 id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4),
                 broadcast: false, reuseaddr: false, bind_order: 0, local: IpListenEndpoint::default(), peer: None,
+                groups: [None; MULTICAST_GROUPS],
             }
         });
         Self { entries, next: 1, next_bind: 1, port_entropy }
@@ -196,7 +215,7 @@ impl<'a> Sessions<'a> {
         Ok(id)
     }
 
-    pub fn close(&mut self, sockets: &mut SocketSet<'_>, id: u32) {
+    pub fn close(&mut self, sockets: &mut SocketSet<'_>, id: u32, mut unsubscribe: impl FnMut(Ipv6Addr)) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.opens != 0 && entry.id == id) {
             entry.opens -= 1;
             if entry.opens == 0 {
@@ -204,8 +223,46 @@ impl<'a> Sessions<'a> {
                 entry.local = IpListenEndpoint::default();
                 while entry.receive.dequeue().is_ok() {}
                 sockets.get_mut::<Socket>(entry.socket).close();
+                let groups = core::mem::take(&mut entry.groups);
+                for group in groups.into_iter().flatten() {
+                    if group.managed && self.group(group.address).is_none() {
+                        unsubscribe(group.address);
+                    }
+                }
             }
         }
+    }
+
+    fn group(&self, address: Ipv6Addr) -> Option<Membership> {
+        self.entries.iter().find_map(|entry| entry.membership(address))
+    }
+
+    pub fn join(&mut self, id: u32, address: Ipv6Addr, subscribe: impl FnOnce(Ipv6Addr) -> Result<bool, u32>) -> Result<(), u32> {
+        let entry = self.find(id)?;
+        if entry.family.version != IpVersion::Ipv6 || !address.is_multicast() {
+            return Err(EINVAL);
+        }
+        if entry.membership(address).is_some() {
+            return Err(EADDRINUSE);
+        }
+        let slot = entry.groups.iter().position(Option::is_none).ok_or(ENOBUFS)?;
+        let membership = match self.group(address) {
+            Some(existing) => existing,
+            None => Membership { address, managed: subscribe(address)? },
+        };
+        self.find_mut(id)?.groups[slot] = Some(membership);
+        Ok(())
+    }
+
+    pub fn leave(&mut self, id: u32, address: Ipv6Addr, unsubscribe: impl FnOnce(Ipv6Addr)) -> Result<(), u32> {
+        let entry = self.find_mut(id)?;
+        let slot = entry.groups.iter_mut()
+            .find(|group| group.is_some_and(|group| group.address == address)).ok_or(EADDRNOTAVAIL)?;
+        let group = slot.take().unwrap();
+        if group.managed && self.group(address).is_none() {
+            unsubscribe(address);
+        }
+        Ok(())
     }
 
     pub fn bind(&mut self, sockets: &mut SocketSet<'_>, id: u32, address: IpAddress, port: u16) -> Result<(), u32> {
@@ -230,7 +287,8 @@ impl<'a> Sessions<'a> {
             port
         };
         let local = IpListenEndpoint { addr: address, port };
-        let stack_endpoint = IpListenEndpoint { addr: address.filter(|ip| !ip.is_unspecified()), port };
+        // The socket-layer filter still checks the group. The NIC must pick a unicast source for sends.
+        let stack_endpoint = IpListenEndpoint { addr: address.filter(|ip| !ip.is_unspecified() && !ip.is_multicast()), port };
         let bind_order = self.next_bind;
         let next_bind = bind_order.checked_add(1).ok_or(EOVERFLOW)?;
         sockets.get_mut::<Socket>(entry.socket).bind(stack_endpoint).map_err(|_| EINVAL)?;
@@ -248,7 +306,7 @@ impl<'a> Sessions<'a> {
         let entry = self.find(id)?;
         check_peer(entry, address, addresses)?;
         let endpoint = entry.local;
-        let source = endpoint.addr.filter(|ip| !ip.is_unspecified())
+        let source = endpoint.addr.filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
             .or(source).filter(|source| !source.is_unspecified()).ok_or(EADDRNOTAVAIL)?;
         if endpoint.port == 0 {
             self.bind(sockets, id, wildcard(entry.family.version), 0)?;
@@ -354,6 +412,26 @@ mod tests {
     use super::*;
     use crate::ephemeral::FIRST_PORT;
     use smoltcp::iface::SocketStorage;
+
+    #[test]
+    fn multicast_subscription_follows_the_last_socket_and_open_reference() {
+        let mut storage = [SocketStorage::EMPTY; UDP_SESSIONS];
+        let mut buffers = UdpBuffers::new();
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut sessions = Sessions::new(&mut sockets, &mut buffers, || Ok(0));
+        let first = sessions.allocate(IpVersion::Ipv6, 1).unwrap();
+        let second = sessions.allocate(IpVersion::Ipv6, 2).unwrap();
+        let group = "ff02::1234".parse().unwrap();
+        assert_eq!(sessions.join(first, group, |_| Err(ENOBUFS)), Err(ENOBUFS));
+        sessions.join(first, group, |_| Ok(true)).unwrap();
+        sessions.join(second, group, |_| panic!("already subscribed")).unwrap();
+        sessions.open(first, 1).unwrap();
+        sessions.close(&mut sockets, first, |_| panic!("two sockets are joined"));
+        assert!(sessions.find(first).unwrap().membership(group).is_some());
+        sessions.close(&mut sockets, first, |_| panic!("the second socket is still joined"));
+        sessions.leave(second, group, |left| assert_eq!(left, group)).unwrap();
+        assert!(sessions.group(group).is_none());
+    }
 
     #[test]
     fn automatic_bind_wraps_and_respects_address_families() {

@@ -4,9 +4,30 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from tcp import wait_for_output
-from udp import exchange_udp6, prime_arp, prime_ipv6, receive_udp, receive_udp6, udp_frame
+from udp import exchange_udp6, ipv6_checksum, prime_arp, prime_ipv6, receive_udp, receive_udp6, udp_frame, udp6_frame
+
+
+def expect_mld(peer, guest, group, expected):
+    router = socket.inet_pton(socket.AF_INET6, "ff02::16")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            frame, sender = peer.recvfrom(1514)
+        except TimeoutError:
+            continue
+        if (sender != guest or len(frame) != 90 or frame[12:14] != b"\x86\xdd"
+                or frame[20:22] != b"\x00\x01" or frame[38:54] != router or frame[54:56] != b"\x3a\x00"):
+            continue
+        report = frame[62:]
+        if report[0] == 143 and report[12:] == group:
+            assert report[4:8] == b"\x00\x00\x00\x01" and report[9:12] == b"\x00\x00\x00"
+            assert ipv6_checksum(frame[22:38], router, 58, report) == 0
+            assert report[8] == expected, (report[8], expected)
+            return
+    raise AssertionError("no MLDv2 report for guest multicast group")
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -81,10 +102,26 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 address = {"destination_ip": socket.inet_aton("10.77.0.255"),
                            "destination_mac": b"\xff" * 6} if data == b"broadcast" else {}
                 peer.sendto(udp_frame(data, destination_port=8084, **address), guest)
+            group = socket.inet_pton(socket.AF_INET6, "ff02::1234")
+            host_local = socket.inet_pton(socket.AF_INET6, "fe80::1")
+            guest_local = socket.inet_pton(socket.AF_INET6, "fe80::2")
+            for data in [b"both", b"second", b"closed"]:
+                wait_for_output(process, b"POSIX multicast " + data + b"\n")
+                if data == b"both":
+                    expect_mld(peer, guest, group, 4)
+                    prime_ipv6(peer, guest, guest_ip=guest_local, host_ip=host_local)
+                elif data == b"closed":
+                    expect_mld(peer, guest, group, 3)
+                peer.sendto(udp6_frame(data, source_port=32000, destination_port=8085,
+                                       source_ip=host_local,
+                                       guest_ip=group, destination_mac=b"\x33\x33" + group[-4:]), guest)
+                if data == b"both":
+                    receive_udp6(peer, guest, b"reply", source_port=8085, guest_ip=guest_local, host_ip=host_local)
+            peer.sendto(udp6_frame(b"unicast", source_port=32000, destination_port=8085), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX UDP passed IPv4/IPv6 same-port bindings, mapped I/O, SO_BROADCAST and SO_REUSEADDR delivery")
+print("POSIX UDP passed dual-stack I/O, SO_BROADCAST, SO_REUSEADDR, IPv6 multicast and MLDv2")

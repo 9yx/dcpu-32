@@ -45,6 +45,8 @@ pub const IPPROTO_TCP: i32 = 6;
 pub const TCP_NODELAY: i32 = 1;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
+pub const IPV6_JOIN_GROUP: i32 = 20;
+pub const IPV6_LEAVE_GROUP: i32 = 21;
 pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV4_UDP_PAYLOAD_MAX: usize = 1472;
 pub const IPV6_UDP_PAYLOAD_MAX: usize = 1452;
@@ -442,6 +444,27 @@ pub fn getsockopt(fd: i32, level: i32, option: i32) -> Result<i32, u32> {
 pub fn setsockopt(fd: i32, level: i32, option: i32, value: i32) -> Result<(), u32> {
     let level = u16::try_from(level).map_err(|_| ENOPROTOOPT)?;
     call([SOCKET_SETOPT | (u32::from(level) << 16), fd as u32, option as u32, value as u32]).map(|_| ())
+}
+
+/// Join an IPv6 multicast group on the given interface, or the default interface for index zero.
+#[cfg(target_arch = "dcpu32")]
+pub fn join_ipv6_group(fd: i32, address: Ipv6Addr, interface: u32) -> Result<(), u32> {
+    set_ipv6_membership(fd, IPV6_JOIN_GROUP, address, interface)
+}
+
+/// Leave an IPv6 multicast group previously joined by this socket.
+#[cfg(target_arch = "dcpu32")]
+pub fn leave_ipv6_group(fd: i32, address: Ipv6Addr, interface: u32) -> Result<(), u32> {
+    set_ipv6_membership(fd, IPV6_LEAVE_GROUP, address, interface)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn set_ipv6_membership(fd: i32, option: i32, address: Ipv6Addr, interface: u32) -> Result<(), u32> {
+    use crate::protocol::{IPV6_MEMBERSHIP_BYTES, SOCKET_IPV6_MEMBERSHIP};
+    let mut request = [0; IPV6_MEMBERSHIP_BYTES];
+    request[..16].copy_from_slice(&address.octets());
+    request[16..].copy_from_slice(&interface.to_le_bytes());
+    call_read_buffer(SOCKET_IPV6_MEMBERSHIP | ((option as u32) << 16), fd as u32, &request).map(|_| ())
 }
 
 /// Read a socket I/O timeout. Zero means no timeout.

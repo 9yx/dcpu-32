@@ -101,27 +101,27 @@ def prime_ipv6(peer, guest, *, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
     wait_for(peer, guest, request, advertisement)
 
 
-def udp6_frame(payload, *, source_port, destination_port, source_ip=HOST_IPV6, guest_ip=GUEST_IPV6):
+def udp6_frame(payload, *, source_port, destination_port, source_ip=HOST_IPV6, guest_ip=GUEST_IPV6, destination_mac=GUEST_MAC):
     udp = struct.pack("!HHHH", source_port, destination_port, len(payload) + 8, 0) + payload
     check = ipv6_checksum(source_ip, guest_ip, 17, udp) or 0xffff
     udp = udp[:6] + struct.pack("!H", check) + payload
-    return ipv6_frame(GUEST_MAC, guest_ip, 17, 64, udp, source_ip=source_ip)
+    return ipv6_frame(destination_mac, guest_ip, 17, 64, udp, source_ip=source_ip)
 
 
 def exchange_udp6(peer, guest, payload, source_port=32000, *, source_ip=HOST_IPV6):
     peer.sendto(udp6_frame(payload, source_port=source_port, destination_port=8081, source_ip=source_ip), guest)
 
 
-def receive_udp6(peer, guest, payload):
+def receive_udp6(peer, guest, payload, *, source_port=8081, guest_ip=GUEST_IPV6, host_ip=HOST_IPV6):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
             frame, sender = peer.recvfrom(1514)
         except TimeoutError:
             continue
-        packet = guest_ipv6_payload(frame, 17) if sender == guest else None
+        packet = guest_ipv6_payload(frame, 17, guest_ip=guest_ip, host_ip=host_ip) if sender == guest else None
         if packet is not None:
-            assert struct.unpack_from("!HHH", packet) == (8081, 32000, len(payload) + 8)
+            assert struct.unpack_from("!HHH", packet) == (source_port, 32000, len(payload) + 8)
             assert packet[8:] == payload
             return
     raise AssertionError("no guest IPv6 UDP reply")

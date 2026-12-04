@@ -365,6 +365,21 @@ impl NetworkPort for NetworkMount<'_> {
         self.boolean_option(handle, b"broadcast", value)
     }
 
+    fn ipv6_membership(&mut self, handle: u8, group: Ipv6Addr, index: u32, join: bool) -> Result<(), u32> {
+        let connection = self.connection(handle)?;
+        if !connection.ipv6() || !connection.datagram() {
+            return Err(crate::ENOPROTOOPT);
+        }
+        if index != 0 && index != self.interface_index() {
+            return Err(ENODEV);
+        }
+        if !group.is_multicast() {
+            return Err(crate::EINVAL);
+        }
+        let command = if join { "join" } else { "leave" };
+        self.control(handle, format_args!("{command} {group}"))
+    }
+
     fn reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
         self.boolean_option(handle, b"reuseaddr", value)
     }

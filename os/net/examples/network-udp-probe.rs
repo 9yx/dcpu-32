@@ -18,7 +18,8 @@ mod guest {
             listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
             setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
-            IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
+            join_ipv6_group, leave_ipv6_group, IPPROTO_IPV6, IPPROTO_UDP, IPV6_JOIN_GROUP, IPV6_V6ONLY,
+            MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
             SO_BROADCAST, SO_RCVTIMEO, SO_REUSEADDR, SO_TYPE},
         time::monotonic_micros,
         uio::{readv, writev, IoVec},
@@ -330,6 +331,58 @@ mod guest {
         }
     }
 
+    fn multicast_udp() {
+        let group: Ipv6Addr = "ff02::1234".parse().unwrap();
+        let index = dcpu32_user::socket::network_interface().unwrap().unwrap().index();
+        let wildcard = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8085, 0, 0);
+        let first = socket(AF_INET6, SOCK_DGRAM, 0).unwrap();
+        let second = socket(AF_INET6, SOCK_DGRAM, 0).unwrap();
+        let observer = socket(AF_INET6, SOCK_DGRAM, 0).unwrap();
+        for (fd, address) in [(first, wildcard), (second, SocketAddrV6::new(group, 8085, 0, index)), (observer, wildcard)] {
+            set_option(fd, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+            dcpu32_user::socket::bind_ipv6(fd, address).unwrap();
+        }
+        assert_eq!(join_ipv6_group(first, group, index + 1), Err(ENODEV));
+        assert_eq!(join_ipv6_group(first, Ipv6Addr::LOCALHOST, index), Err(EINVAL));
+        let alias = dup(first).unwrap();
+        let mut membership = [0; 20];
+        membership[..16].copy_from_slice(&group.octets());
+        membership[16..].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(unsafe { setsockopt(alias, IPPROTO_IPV6, IPV6_JOIN_GROUP, membership.as_ptr().cast(), 19) }, -1);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, EINVAL as i32);
+        assert_eq!(unsafe { setsockopt(alias, IPPROTO_IPV6, IPV6_JOIN_GROUP, membership.as_ptr().cast(), 20) }, 0);
+        assert_eq!(join_ipv6_group(first, group, 0), Err(EADDRINUSE));
+        assert_eq!(getsockopt(first, IPPROTO_IPV6, IPV6_JOIN_GROUP), Err(EOPNOTSUPP));
+        join_ipv6_group(second, group, 0).unwrap();
+        let peer = SocketAddrV6::new("fe80::1".parse().unwrap(), 32000, 0, index);
+        let mut bytes = [0; 8];
+        write(1, b"POSIX multicast both\n").unwrap();
+        for fd in [first, second] {
+            assert_eq!(recvfrom_ipv6(fd, &mut bytes, 0), Ok((4, peer)));
+            assert_eq!(&bytes[..4], b"both");
+        }
+        assert_eq!(sendto_ipv6(second, b"reply", 0, peer), Ok(5));
+        assert_eq!(recvfrom_ipv6(observer, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+
+        leave_ipv6_group(alias, group, 0).unwrap();
+        assert_eq!(leave_ipv6_group(first, group, index), Err(dcpu32_user::EADDRNOTAVAIL));
+        close(alias).unwrap();
+        write(1, b"POSIX multicast second\n").unwrap();
+        assert_eq!(recvfrom_ipv6(second, &mut bytes, 0), Ok((6, peer)));
+        assert_eq!(&bytes[..6], b"second");
+        for fd in [first, observer] {
+            assert_eq!(recvfrom_ipv6(fd, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        }
+
+        close(second).unwrap();
+        write(1, b"POSIX multicast closed\n").unwrap();
+        let (count, _) = recvfrom_ipv6(observer, &mut bytes, 0).unwrap();
+        assert_eq!(&bytes[..count], b"unicast");
+        assert_eq!(recvfrom_ipv6(first, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        close(observer).unwrap();
+        close(first).unwrap();
+    }
+
     fn run() -> i32 {
         let socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
@@ -405,6 +458,7 @@ mod guest {
         dual_stack_udp();
         broadcast_udp();
         reuse_udp();
+        multicast_udp();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

@@ -7,9 +7,9 @@ use dcpu32_user::{
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM},
     socket::{InterfaceInfo, INTERFACE_BYTES},
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
-    EADDRNOTAVAIL, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
+    EADDRNOTAVAIL, EINVAL, EISDIR, ENOBUFS, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
-use smoltcp::{iface::{Interface, PollIngressSingleResult, PollResult, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
+use smoltcp::{iface::{Interface, MulticastError, PollIngressSingleResult, PollResult, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
 
 use crate::{tcp::Sessions, udp::Sessions as UdpSessions};
 mod udp;
@@ -159,7 +159,10 @@ impl<'a, D: Device> TcpExport<'a, D> {
             (Some("bind"), Some(endpoint), None) => {
                 let (address, port) = address_and_port(endpoint)?;
                 let address = udp.native_address(id, address)?;
-                if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
+                if !address.is_unspecified()
+                    && !matches!(address, IpAddress::Ipv6(address) if address.is_multicast())
+                    && !self.interface.has_ip_addr(address)
+                {
                     return Err(EADDRNOTAVAIL);
                 }
                 udp.bind(sockets, id, address, port)
@@ -172,6 +175,19 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 udp.connect(sockets, id, IpEndpoint::new(address, port), source, self.interface.ip_addrs())
             }
             (Some("disconnect"), None, None) => udp.disconnect(id),
+            (Some("join"), Some(group), None) => udp.join(id, group.parse().map_err(|_| EINVAL)?, |group| {
+                if self.interface.has_multicast_group(group) {
+                    return Ok(false);
+                }
+                self.interface.join_multicast_group(group).map_err(|error| match error {
+                    MulticastError::GroupTableFull => ENOBUFS,
+                    MulticastError::Unaddressable => EINVAL,
+                })?;
+                Ok(true)
+            }),
+            (Some("leave"), Some(group), None) => udp.leave(id, group.parse().map_err(|_| EINVAL)?, |group| {
+                let _ = self.interface.leave_multicast_group(group);
+            }),
             _ => Err(EINVAL),
         }
     }
@@ -372,7 +388,9 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Remote(id)
             | UdpNode::Events(id) | UdpNode::V6Only(id) | UdpNode::Broadcast(id) | UdpNode::ReuseAddr(id)) = node {
             if let Some(sessions) = &mut self.udp {
-                sessions.close(&mut self.sessions.sockets, id);
+                sessions.close(&mut self.sessions.sockets, id, |group| {
+                    let _ = self.interface.leave_multicast_group(group);
+                });
             }
             return;
         }

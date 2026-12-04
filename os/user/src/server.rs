@@ -582,7 +582,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP
             | SOCKET | SOCKET_BIND | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
-            | NETWORK_INTERFACE)
+            | SOCKET_IPV6_MEMBERSHIP | NETWORK_INTERFACE)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -1727,6 +1727,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             SOCKET_SETOPT => self.descriptors.socket_index(fd).and_then(|index| {
                 self.internet_option(index, (header >> 16) as i32, lo as i32, Some(hi as i32)).map(|_| 0)
             }),
+            SOCKET_IPV6_MEMBERSHIP => self.ipv6_membership(caller, fd, (header >> 16) as i32, hi as usize).map(|()| 0),
             SOCKET_SET_TIMEOUT => self.descriptors.socket_index(fd).and_then(|index| {
                 let duration = u64::from(lo) | (u64::from(hi) << 32);
                 self.files.socket(index).set_timeout((header >> 16) as i32, duration).map(|()| 0)
@@ -2775,8 +2776,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
+        use crate::socket::{IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP};
         use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR};
         let index = self.descriptors.socket_index(fd)?;
+        if level == IPPROTO_IPV6 && matches!(option, IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP) {
+            return Err(crate::EOPNOTSUPP);
+        }
         if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)
             | (SOL_SOCKET, SO_BROADCAST | SO_REUSEADDR))
         {
@@ -2789,6 +2794,25 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
         }
         self.files.socket(index).option(level, option)
+    }
+
+    fn ipv6_membership(&mut self, caller: u32, fd: u32, option: i32, size: usize) -> Result<(), u32> {
+        use crate::socket::{IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP};
+        let join = match option {
+            IPV6_JOIN_GROUP => true,
+            IPV6_LEAVE_GROUP => false,
+            _ => return Err(crate::ENOPROTOOPT),
+        };
+        let index = self.descriptors.socket_index(fd)?;
+        let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
+        let mut bytes = [0; IPV6_MEMBERSHIP_BYTES];
+        if size != bytes.len() {
+            return Err(EINVAL);
+        }
+        (self.copy_input)(caller, &mut bytes)?;
+        let group = <[u8; 16]>::try_from(&bytes[..16]).unwrap().into();
+        let index = u32::from_le_bytes(bytes[16..].try_into().unwrap());
+        self.network.as_mut().ok_or(crate::ENODEV)?.ipv6_membership(handle, group, index, join)
     }
 
     fn internet_option(&mut self, index: usize, level: i32, option: i32, value: Option<i32>) -> Result<u64, u32> {
