@@ -27,6 +27,11 @@ fn invoke(operation: u32, address: *mut u8, arguments: [u32; 4]) -> Result<u32, 
     }
 }
 
+/// Allocate a shared DMA extent in the graphics service's isolated aperture.
+pub(crate) fn map_dma(physical: u32, bytes: usize) -> Result<u32, u32> {
+    invoke(dcpu32_os_abi::vm::DMA_MAP, physical as *mut u8, [bytes as u32, 0, 0, 0])
+}
+
 /// # Safety
 /// A fixed mapping must not replace memory referenced by any live Rust value.
 pub unsafe fn mmap(

@@ -9,6 +9,14 @@ pub const MONO1: u32 = 1;
 pub const XRGB8888: u32 = 2;
 pub const NV12: u32 = 4;
 pub const HGC_SCANOUT: u32 = 1;
+pub const GPU_SCANOUT: u32 = 2;
+pub const GPU_CONTROL: &[u8] = b"/dev/sysmem-gpu";
+pub const GPU_WIDTH: u32 = 2560;
+pub const GPU_HEIGHT: u32 = 1440;
+pub const GPU_FRAME_ADDRESS: u32 = dcpu32_os_abi::vm::GPU_FRAME_START;
+pub const GPU_MAX_BYTES: u32 = dcpu32_os_abi::vm::GPU_DMA_END - GPU_FRAME_ADDRESS;
+pub(crate) const PRESENT_RECT: u8 = 4;
+
 pub const MAX_COLLECTION_BYTES: u32 = 8 * 1024 * 1024;
 pub(crate) const CREATE: u8 = 1;
 pub(crate) const PRESENT: u8 = 2;
@@ -50,6 +58,10 @@ impl Constraints {
 
     /// Intersect participant constraints and choose a deterministic linear layout.
     pub fn negotiate(self, other: Self) -> Result<Layout, u32> {
+        self.negotiate_limit(other, MAX_COLLECTION_BYTES)
+    }
+
+    pub(crate) fn negotiate_limit(self, other: Self, max_bytes: u32) -> Result<Layout, u32> {
         fn bounded(a: (u32, u32), b: (u32, u32), limit: u32) -> Option<(u32, u32)> {
             let low = a.0.max(b.0);
             let high = a.1.min(b.1).min(limit);
@@ -85,7 +97,7 @@ impl Constraints {
             let frame_bytes = stride.checked_mul(scanlines).ok_or(EINVAL)?;
             let buffer_pitch = align(frame_bytes, 4096).ok_or(EINVAL)?;
             let bytes = buffer_pitch.checked_mul(count).ok_or(EINVAL)?;
-            if bytes <= MAX_COLLECTION_BYTES {
+            if bytes <= max_bytes {
                 return Ok(Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes });
             }
         }
@@ -129,7 +141,7 @@ mod client {
 
     impl Collection {
         pub fn create(constraints: Constraints, usage: u32) -> Result<Self, u32> {
-            let path = if usage == HGC_SCANOUT { SCANOUT_CONTROL } else { CONTROL };
+            let path = match usage { HGC_SCANOUT => SCANOUT_CONTROL, GPU_SCANOUT => GPU_CONTROL, 0 => CONTROL, _ => return Err(EINVAL) };
             let control = Fd(open(path, O_RDWR | O_CLOEXEC)?);
             let mut request = [0; CREATE_BYTES];
             request[0] = CREATE;
@@ -149,7 +161,7 @@ mod client {
             let [id, format, width, height, count, stride, frame_bytes, buffer_pitch, bytes] = words(&response)?;
             let layout = Layout { format, width, height, count, stride, frame_bytes, buffer_pitch, bytes };
             if id == 0 || count == 0 || frame_bytes > buffer_pitch || buffer_pitch % 4096 != 0
-                || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=MAX_COLLECTION_BYTES).contains(&bytes) {
+                || buffer_pitch.checked_mul(count) != Some(bytes) || !(1..=if usage == GPU_SCANOUT { GPU_MAX_BYTES } else { MAX_COLLECTION_BYTES }).contains(&bytes) {
                 return Err(EIO);
             }
             let mut path = [0; BUFFERS.len() + 11];
@@ -214,6 +226,16 @@ mod client {
             let mut packet = [0; 5];
             packet[0] = PRESENT;
             encode(&mut packet[1..], &[index]);
+            if write(self.control.0, &packet)? != packet.len() { return Err(EIO); }
+            Ok(())
+        }
+
+        /// Transfer and display a changed GPU rectangle, in physical pixels.
+        pub fn present_rect(&self, index: u32, x: u32, y: u32, width: u32, height: u32) -> Result<(), u32> {
+            if index >= self.layout.count { return Err(EBADF); }
+            let mut packet = [0; 21];
+            packet[0] = PRESENT_RECT;
+            encode(&mut packet[1..], &[index, x, y, width, height]);
             if write(self.control.0, &packet)? != packet.len() { return Err(EIO); }
             Ok(())
         }

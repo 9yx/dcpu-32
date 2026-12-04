@@ -66,7 +66,7 @@ pub use gre_segments::{
 #[cfg(feature = "graphics")]
 pub use font_session::{FontRecordHeader, FONT_CATALOG_PATH, FONT_COMMAND_BYTES, FONT_CONTROL_PATH, FONT_RECORD_BYTES, GPI_FONT_CATALOG_PATH, GPI_FONT_CONTROL_PATH, GPI_FONT_REFERENCE_PATH};
 #[cfg(feature = "graphics")]
-pub use graphics::{
+pub use graphics::{ColorScanout,
     USER_LAYOUT_COUNTS_PATH,
     USER_SYSTEM_MENU_FLAGS_PATH,
     USER_SYSTEM_MENU_ITEMS_PATH,

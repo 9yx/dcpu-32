@@ -12,6 +12,17 @@ use dcpu32_user::{
 
 dcpu32_user::entry!(run);
 
+#[path = "platform/virtio_gpu.rs"]
+mod virtio_gpu;
+static mut GPU: virtio_gpu::Driver = virtio_gpu::Driver::new();
+
+impl dcpu32_user::ninep::ColorScanout for virtio_gpu::Driver {
+    fn present(&mut self, layout: dcpu32_user::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32> {
+        virtio_gpu::Driver::present(self, layout, rect)
+    }
+    fn release(&mut self) { virtio_gpu::Driver::release(self) }
+}
+
 const REGISTER_BASE: usize = 0xffff_4000;
 const KEYBOARD_DATA: *const u32 = (REGISTER_BASE + 0x100) as *const u32;
 const POINTER_WARP: *mut u32 = (REGISTER_BASE + 0x104) as *mut u32;
@@ -81,8 +92,10 @@ impl Hercules {
 
     fn register(port: usize, value: u32) {
         // This role alone receives the framebuffer and register mappings at boot.
-        unsafe { Self::register_address(port).write_volatile(value) }
+        if Self::attached() { unsafe { Self::register_address(port).write_volatile(value) } }
     }
+
+    fn attached() -> bool { unsafe { POINTER_WARP.read_volatile() != 0 } }
 
     fn start() {
         Self::register(0x3bf, 3);
@@ -104,6 +117,7 @@ impl Hercules {
     }
 
     fn fill_page(page: usize, bytes: usize, word: u32) {
+        if !Self::attached() { return; }
         let start = PAGE_BASE + page * PAGE_BYTES;
         for address in (start..start + bytes).step_by(4) {
             unsafe { (address as *mut u32).write_volatile(word) };
@@ -112,6 +126,7 @@ impl Hercules {
 }
 
 fn wait_parallel_ready() -> Result<(), u32> {
+    if !Hercules::attached() { return Err(dcpu32_user::ENODEV); }
     for _ in 0..512 {
         let status = unsafe { Hercules::register_address(PRINTER_STATUS).read_volatile() };
         // Check error, select and paper. Readiness also requires released ACK.
@@ -154,6 +169,7 @@ impl FrameSink for Hercules {
     }
 
     fn stage(&mut self, mut offset: usize, mut input: &[u8]) {
+        if !Self::attached() { return; }
         let back_page = usize::from(self.mode & PAGE_ONE == 0);
         let page = PAGE_BASE + back_page * PAGE_BYTES;
         while !input.is_empty() {
@@ -178,7 +194,7 @@ impl FrameSink for Hercules {
     }
 
     fn graphics_mode(&self) -> bool {
-        self.mode & GRAPHICS != 0
+        Self::attached() && self.mode & GRAPHICS != 0
     }
 
     fn set_graphics_mode(&mut self, graphics: bool) {
@@ -219,8 +235,13 @@ fn move_pointer(x: u16, y: u16) {
 mod entropy;
 
 fn run() -> i32 {
-    Hercules::start();
+    if Hercules::attached() { Hercules::start(); }
     let session = unsafe { &mut *core::ptr::addr_of_mut!(GRAPHICS_SESSION) };
+    if unsafe { (dcpu32_os_abi::vm::GPU_MMIO as *const u32).read_volatile() } == 0x7472_6976 {
+        let gpu = unsafe { &mut *core::ptr::addr_of_mut!(GPU) };
+        session.export_mut().attach_color(gpu, |bytes| dcpu32_user::SharedRam::allocate_dma(
+            dcpu32_user::sysmem::GPU_FRAME_ADDRESS, bytes));
+    }
     let mut input = [0; IO_BUFFER_MAX];
     let mut output = [0; IO_BUFFER_MAX];
     while let Some((caller, [request, origin, _, capacity])) = receive() {

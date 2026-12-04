@@ -91,6 +91,10 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 
 Команда `run` выбирает VT510, когда stdin и stdout подключены к интерактивному терминалу. Работает и по SSH с выделенным TTY. Для отдельного янтарного окна установите библиотеку разработки SDL3 и соберите с `--features sdl3`. Оба варианта используют одну модель экрана, клавиатуры и ответов DEC. Пример гостевого приложения читает ответ о положении курсора и затем принимает ввод через UART. [Запуск, управление и совместимость VT510](docs/vt510.md)
 
+### Цветной дисплей VirtIO-GPU
+
+`make -C os virtio-gpu` загружает микроядро и открывает цветной монитор SDL3. Гостевой пример рисует в коллекцию sysmem через POSIX и 9P. Режим экрана — 2560×1440, 8 бит на канал RGB. [Запуск, устройство и гостевой драйвер](docs/virtio-gpu.md)
+
 ### Видеокарта Hercules
 
 `--hgc` устанавливает карту Hercules GB101 и открывает монохромный янтарный монитор SDL3. Гостевая программа управляет 6845 и заполняет видеопамять через MMIO. Карта показывает текст 80×25 или графику 720×348. [Запуск примера и регистры HGC](docs/hgc.md)
@@ -120,6 +124,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [crates/elf](crates/elf/src/lib.rs) | Общий формат ELF32 для линкера и загрузчика |
 | [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Буферы Ethernet PIO и внешний UDP-транспорт |
 | [os/net/](os/net/src/bin/network-server.rs) | Гостевая служба TCP через 9P. Запуск и проверка описаны в [руководстве ОС](os/README.md#гостевой-tcp). |
+| [crates/virtio-gpu](crates/virtio-gpu/src) / [транспорт MMIO](crates/adapters/src/virtio_gpu.rs) / [окно SDL3](src/virtio_monitor.rs) | Ресурсы VirtIO-GPU 2D, очередь команд и цветной экран |
 | [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Модель Hercules GB101 и янтарный монитор SDL3 |
 | [crates/adapters/src/speaker.rs](crates/adapters/src/speaker.rs) / [src/speaker_audio.rs](src/speaker_audio.rs) | Системный динамик платы и вывод звука через SDL3 |
 | [crates/vt510](crates/vt510/src) | Потоковый протокол DEC, страничная память и кодирование клавиш |

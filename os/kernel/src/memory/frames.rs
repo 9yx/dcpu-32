@@ -33,6 +33,7 @@ pub(super) struct FramePool {
     cache_buckets: [u16; CACHE_BUCKETS],
     cache_next: [u16; PAGES],
     cache_key: [u64; PAGES],
+    dma_reserved: bool,
     first: u32,
     end: u32,
     next: u32,
@@ -51,12 +52,13 @@ impl FramePool {
             pending_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
             mapped_write_notice: false,
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
-            first: 0, end: 0, next: 0, available: 0,
+            dma_reserved: false, first: 0, end: 0, next: 0, available: 0,
         }
     }
 
     pub fn configure(&mut self, lower: u32, limit: u32) {
         self.used.fill(0);
+        self.dma_reserved = false;
         self.first = lower.div_ceil(PAGE).max(1);
         self.end = if lower == 0 || lower % PAGE != 0 { 0 } else { limit / PAGE };
         self.shared[..self.end as usize].fill(0);
@@ -75,6 +77,37 @@ impl FramePool {
         self.cache_key[..self.end as usize].fill(0);
         self.next = self.first;
         self.available = self.end.saturating_sub(self.first);
+    }
+
+    pub fn reserve_gpu_dma(&mut self) -> Result<(), u32> {
+        use dcpu32_os_abi::vm::{GPU_DMA_END, GPU_DMA_START};
+        if self.dma_reserved {
+            return Ok(());
+        }
+        let first = GPU_DMA_START / PAGE;
+        let end = (GPU_DMA_END / PAGE).min(self.end);
+        // DMA may reach the entire aperture, even pages occupied by a boot image.
+        // Validate the complete extent before taking any frames out of the pool.
+        if self.first > first || (first..end).any(|p| self.allocated(p * PAGE)) {
+            return Err(ENOMEM);
+        }
+        for page in first..end {
+            self.used[(page / 32) as usize] |= 1 << (page % 32);
+            self.available -= 1;
+        }
+        self.dma_reserved = true;
+        Ok(())
+    }
+
+    pub fn dma_page(&self, address: u32) -> bool {
+        use dcpu32_os_abi::vm::{GPU_DMA_END, GPU_DMA_START};
+        self.dma_reserved && self.contains(address) && (GPU_DMA_START..GPU_DMA_END).contains(&address)
+    }
+
+    /// Ordinary MAP_FIXED may recycle an exclusively owned anonymous frame.
+    /// DMA frames must stay in the aperture regardless of their reference count.
+    pub fn reusable_for_map(&self, frame: u32) -> bool {
+        self.shared_refs(frame) <= 1 && !self.dma_page(frame)
     }
 
     pub fn available(&self) -> u32 {
@@ -381,6 +414,9 @@ impl FramePool {
             }
             *refs = 0;
             self.detach_lease(address);
+            if self.dma_page(address) {
+                return;
+            }
             self.used[(page / 32) as usize] &= !(1 << (page % 32));
             self.next = self.next.min(page);
             self.available += 1;

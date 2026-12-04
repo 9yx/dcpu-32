@@ -431,3 +431,16 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
+
+.PHONY: virtio-gpu-image virtio-gpu-check virtio-gpu
+virtio-gpu-image: export DCPU32_LLVM_PLUGIN ?= $(ROOT)/target/llvm-dcpu32/libDCPU32.so
+virtio-gpu-image: boot-9p-binaries image-tool
+	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin hgc-server --bin virtio-gpu-demo
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/virtio-gpu.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/virtio-gpu-demo" "$(BINS)/posix-server-9p" "$(OUT)/virtio-gpu.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+
+virtio-gpu-check: virtio-gpu-image
+	DCPU32_GPU_IMAGE="$(OUT)/virtio-gpu.bin" DCPU32_GPU_ARCHIVE="$(OUT)/virtio-gpu.ustar" cargo test --release --locked --target-dir "$(OUT)" -p os-image --test virtio_gpu -- --ignored --nocapture
+
+virtio-gpu: virtio-gpu-image emulator-sdl
+	"$(SDL_EMU)" run "$(OUT)/virtio-gpu.bin" $(INTERACTIVE_STEPS) --ram-mib 64 --virtio-gpu --disk-ro "$(OUT)/virtio-gpu.ustar"

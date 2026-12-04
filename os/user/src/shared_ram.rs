@@ -25,6 +25,15 @@ impl SharedRam {
         Ok(Self { base: address as usize, bytes })
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub fn allocate_dma(physical: u32, bytes: usize) -> Result<Self, u32> {
+        let base = crate::vm::map_dma(physical, bytes)?;
+        Ok(Self { base: base as usize, bytes })
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub fn address(&self) -> *mut u8 { self.base as *mut u8 }
+
     #[cfg(all(test, not(target_arch = "dcpu32")))]
     pub(crate) fn allocate(bytes: usize) -> Result<Self, u32> {
         let storage = std::vec![0; bytes].into_boxed_slice();

@@ -62,6 +62,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "virtio-gpu-demo"
+required-features = ["graphics"]
+test = false
+bench = false
+
+[[bin]]
 name = "sysmem-probe"
 required-features = ["graphics"]
 test = false

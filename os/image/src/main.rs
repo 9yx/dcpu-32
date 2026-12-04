@@ -88,7 +88,7 @@ fn build_with_clients(
     };
     let isolated_archive = archive.is_some();
     let isolated_graphics = graphics.is_some();
-    let mut graphics_pages = vec![DevicePage::read_write(HGC_REGS), DevicePage::read_write(SPEAKER), DevicePage::read_only(ENTROPY)];
+    let mut graphics_pages = vec![DevicePage::read_write(vm::GPU_MMIO), DevicePage::read_write(HGC_REGS), DevicePage::read_write(SPEAKER), DevicePage::read_only(ENTROPY)];
     graphics_pages.extend((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize).map(DevicePage::read_write));
     let mut high_water = PROGRAM_BASE;
     for segment in kernel.segments() {
@@ -444,7 +444,7 @@ mod tests {
             let root = word(&image, BOOT_TASKS + 12 * slot as u32);
             let entropy = if matches!(slot, SERVER_SLOT | GRAPHICS_SLOT) { ENTROPY | 0x13 } else { 0 };
             assert_eq!(pte(&image, root, ENTROPY), entropy);
-            for page in [HGC_REGS, SPEAKER].into_iter().chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
+            for page in [vm::GPU_MMIO, HGC_REGS, SPEAKER].into_iter().chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
                 assert_eq!(pte(&image, root, page), if slot == GRAPHICS_SLOT { page | 0x17 } else { 0 });
             }
             if slot == GRAPHICS_SLOT {

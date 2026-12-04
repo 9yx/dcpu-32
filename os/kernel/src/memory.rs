@@ -113,6 +113,10 @@ impl ForkMemory {
         self.frames.configure(lower, self.limit);
     }
 
+    pub fn reserve_gpu_dma(&mut self) -> Result<(), u32> {
+        self.frames.reserve_gpu_dma()
+    }
+
     /// The scheduler supplies an existing trusted root.
     /// Private pages are copied, and shared pages keep their backing frames.
     pub fn clone_process(&mut self, parent_root: u32) -> Result<u32, u32> {

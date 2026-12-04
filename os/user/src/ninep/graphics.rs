@@ -389,6 +389,12 @@ pub trait FrameSink {
     }
 }
 
+/// A color scanout consumes a sysmem allocation directly through the board DMA aperture.
+pub trait ColorScanout {
+    fn present(&mut self, layout: crate::sysmem::Layout, rect: [u32; 4]) -> Result<(), u32>;
+    fn release(&mut self);
+}
+
 pub struct GraphicsExport<'a, D> {
     standard: StandardDevices,
     display: D,
@@ -419,6 +425,9 @@ pub struct GraphicsExport<'a, D> {
     next_gre_registration: u32,
     gre_segments: Option<GreSegments>,
     video_buffers: Option<VideoBuffers>,
+    color: Option<&'a mut dyn ColorScanout>,
+    color_allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
+    color_lease: Option<u32>,
     fonts: Option<FontSession<'a>>,
     gpi_fonts: Option<FontSession<'a>>,
     messages: Option<MessageControl<'a>>,
@@ -639,7 +648,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             gre_registrations: [None; dcpu32_os_abi::MAX_TASKS],
             next_gre_registration: 1,
             gre_segments: None,
-            video_buffers: None,
+            video_buffers: None, color: None, color_allocate: None, color_lease: None,
             fonts: None,
             gpi_fonts: None,
             messages: None,
@@ -758,6 +767,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
+    pub fn attach_color(&mut self, sink: &'a mut dyn ColorScanout, allocate: fn(usize) -> Result<crate::SharedRam, u32>) {
+        self.color = Some(sink);
+        self.color_allocate = Some(allocate);
+    }
+
     fn sysmem(&mut self) -> Result<&mut VideoBuffers, u32> {
         self.video_buffers.as_mut().ok_or(ENOENT)
     }
@@ -777,6 +791,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.scanout = None;
         self.writer_process = None;
         self.input.retain(|input, _| matches!(input, SessionInput::Key(_)));
+    }
+
+    fn present_color(&mut self, id: u32, index: u32, rect: [u32;4]) -> Result<(), u32> {
+        if self.color_lease != Some(id) { return Err(EACCES); }
+        let (_, layout, _) = self.video_buffers.as_ref().ok_or(ENOENT)?.frame(id, index)?;
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 || w > layout.width || h > layout.height
+            || x > layout.width - w || y > layout.height - h { return Err(EINVAL); }
+        self.color.as_mut().ok_or(ENOENT)?.present(layout, rect)
     }
 
     fn present_sysmem(&mut self, id: u32, index: u32) -> Result<(), u32> {
@@ -1192,8 +1215,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsNode {
     Standard(DeviceNode),
-    SysmemControl(bool),
-    SysmemLease { id: u32, scanout: bool },
+    SysmemControl(u32),
+    SysmemLease { id: u32, usage: u32 },
     SysmemBuffers,
     SysmemBuffer(u32),
     #[cfg(test)]
@@ -1327,8 +1350,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"gresession" => Ok(GraphicsNode::GreSession),
             b"gresegctl" if self.gre_segments.is_some() => Ok(GraphicsNode::GreSegmentControl),
             b"gresegs" if self.gre_segments.is_some() => Ok(GraphicsNode::GreSegments),
-            b"sysmem" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(false)),
-            b"sysmem-hgc" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(true)),
+            b"sysmem" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(0)),
+            b"sysmem-hgc" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(crate::sysmem::HGC_SCANOUT)),
+            b"sysmem-gpu" if self.color.is_some() => Ok(GraphicsNode::SysmemControl(crate::sysmem::GPU_SCANOUT)),
             b"sysmem-buffers" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemBuffers),
             b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog { os2: false }),
             b"gdifontctl" if self.fonts.is_some() => Ok(GraphicsNode::FontControl { os2: false }),
@@ -1375,7 +1399,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn qid(&self, node: Self::Node) -> Qid {
         let path = match node {
             GraphicsNode::Standard(node) => return self.standard.qid(node),
-            GraphicsNode::SysmemControl(scanout) | GraphicsNode::SysmemLease { scanout, .. } => 46 + u64::from(scanout),
+            GraphicsNode::SysmemControl(usage) | GraphicsNode::SysmemLease { usage, .. } =>
+                if usage == crate::sysmem::GPU_SCANOUT { 49 } else { 46 + u64::from(usage) },
             GraphicsNode::SysmemBuffers => 48,
             GraphicsNode::SysmemBuffer(id) => (4u64 << 32) | u64::from(id),
             #[cfg(test)]
@@ -1437,8 +1462,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn stat(&self, node: Self::Node) -> Stat {
         let mode = match node {
             GraphicsNode::Standard(node) => return self.standard.stat(node),
-            GraphicsNode::SysmemControl(scanout) | GraphicsNode::SysmemLease { scanout, .. } =>
-                S_IFCHR | if scanout { 0o600 } else { 0o666 },
+            GraphicsNode::SysmemControl(usage) | GraphicsNode::SysmemLease { usage, .. } =>
+                S_IFCHR | if usage != 0 { 0o600 } else { 0o666 },
             GraphicsNode::SysmemBuffers => crate::stat::S_IFDIR | 0o555,
             GraphicsNode::SysmemBuffer(_) => crate::stat::S_IFREG | 0o666,
             #[cfg(test)]
@@ -1639,16 +1664,19 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
         match node {
-            GraphicsNode::SysmemControl(scanout) if flags == O_RDWR => {
+            GraphicsNode::SysmemControl(usage) if flags == O_RDWR => {
+                let scanout = usage == crate::sysmem::HGC_SCANOUT;
+                if usage == crate::sysmem::GPU_SCANOUT && self.color_lease.is_some() { return Err(EBUSY); }
                 if scanout && (self.scanout_active() || !self.display.graphics_mode()) {
                     return Err(EBUSY);
                 }
-                let id = self.sysmem()?.open_control(process, scanout)?;
+                let id = self.sysmem()?.open_control(process, usage)?;
+                if usage == crate::sysmem::GPU_SCANOUT { self.color_lease = Some(id); }
                 if scanout {
                     self.scanout = Some(id);
                     self.writer_process = Some(process);
                 }
-                return Ok(GraphicsNode::SysmemLease { id, scanout });
+                return Ok(GraphicsNode::SysmemLease { id, usage });
             }
             GraphicsNode::SysmemBuffer(id) if matches!(flags, O_RDONLY | O_RDWR) => {
                 self.sysmem()?.open(id, process)?;
@@ -2222,18 +2250,29 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if let GraphicsNode::SysmemBuffer(id) = node {
             return self.sysmem()?.write(id, offset, bytes);
         }
-        if let GraphicsNode::SysmemLease { id, .. } = node {
+        if let GraphicsNode::SysmemLease { id, usage } = node {
             use crate::sysmem::{self, Constraints};
             match bytes.split_first() {
                 Some((&sysmem::CREATE, request)) if offset == 0 => {
                     let mut display = Constraints::exact(sysmem::MONO1 | sysmem::NV12 | sysmem::XRGB8888,
                         HGC_WIDTH as u32, HGC_HEIGHT as u32, 1);
                     display.count.1 = 8;
-                    self.sysmem()?.create(id, request, display)?;
+                    if usage == sysmem::GPU_SCANOUT {
+                        display = Constraints::exact(sysmem::XRGB8888, sysmem::GPU_WIDTH, sysmem::GPU_HEIGHT, 1);
+                    }
+                    let allocate = self.color_allocate;
+                    self.sysmem()?.create(id, request, display, allocate)?;
                 }
                 Some((&sysmem::PRESENT, index)) if offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
                     let [index] = sysmem::words(index)?;
-                    self.present_sysmem(id, index)?;
+                    if usage == sysmem::GPU_SCANOUT {
+                        self.present_color(id, index, [0, 0, sysmem::GPU_WIDTH, sysmem::GPU_HEIGHT])?;
+                    } else { self.present_sysmem(id, index)?; }
+                }
+                Some((&sysmem::PRESENT_RECT, fields)) if usage == sysmem::GPU_SCANOUT
+                    && offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    let [index, x, y, width, height] = sysmem::words(fields)?;
+                    self.present_color(id, index, [x, y, width, height])?;
                 }
                 Some((&sysmem::PRESENT_LAYER, header)) if offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
                     if self.scanout.is_none() || !self.display.graphics_mode() {
@@ -3181,6 +3220,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn close(&mut self, node: Self::Node) {
         match node {
             GraphicsNode::SysmemLease { id, .. } => {
+                if self.color_lease == Some(id) {
+                    self.color.as_mut().unwrap().release();
+                    self.color_lease = None;
+                }
                 self.video_buffers.as_mut().unwrap().close(id, true);
                 if self.scanout == Some(id) {
                     self.release_scanout();
@@ -3302,8 +3345,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::GreSession, b"gresession")),
             self.gre_segments.as_ref().map(|_| (GraphicsNode::GreSegmentControl, b"gresegctl".as_slice())),
             self.gre_segments.as_ref().map(|_| (GraphicsNode::GreSegments, b"gresegs".as_slice())),
-            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(false), b"sysmem".as_slice())),
-            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(true), b"sysmem-hgc".as_slice())),
+            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(0), b"sysmem".as_slice())),
+            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(crate::sysmem::HGC_SCANOUT), b"sysmem-hgc".as_slice())),
+            self.color.as_ref().map(|_| (GraphicsNode::SysmemControl(crate::sysmem::GPU_SCANOUT), b"sysmem-gpu".as_slice())),
             self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemBuffers, b"sysmem-buffers".as_slice())),
             self.fonts
                 .as_ref()
@@ -3406,6 +3450,53 @@ mod tests {
     }
 
     #[test]
+    fn sysmem_gpu_authorizes_one_lease_and_checks_damage_before_publication() {
+        use crate::sysmem;
+        struct Sink<'a>(&'a Cell<Option<[u32; 4]>>);
+        impl ColorScanout for Sink<'_> {
+            fn present(&mut self, _: sysmem::Layout, rect: [u32; 4]) -> Result<(), u32> {
+                self.0.set(Some(rect));
+                Ok(())
+            }
+            fn release(&mut self) { self.0.set(None); }
+        }
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let damage = Cell::new(None);
+        let mut sink = Sink(&damage);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: false, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate);
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        assert_eq!(export.walk(root, b"sysmem-gpu").err(), Some(ENOENT));
+        export.attach_color(&mut sink, crate::SharedRam::allocate);
+        let endpoint = export.walk(root, b"sysmem-gpu").unwrap();
+        let lease = export.open_io(endpoint, O_RDWR, 7).unwrap();
+        assert_eq!(export.open_io(endpoint, O_RDWR, 8).err(), Some(EBUSY));
+        let mut create = [0; sysmem::CREATE_BYTES];
+        create[0] = sysmem::CREATE;
+        sysmem::encode(&mut create[1..], &[sysmem::GPU_SCANOUT, 2560, 2560, 1440, 1440, 1, 1, sysmem::XRGB8888, 1]);
+        assert_eq!(export.write(lease, 0, &create), Ok(create.len()));
+        let mut packet = [0; 21];
+        packet[0] = sysmem::PRESENT_RECT;
+        let offset = (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64;
+        for (fields, result) in [
+            ([0, 2559, 1439, 2, 1], Err(EINVAL)),
+            ([0, u32::MAX, 0, 1, 1], Err(EINVAL)),
+            ([1, 0, 0, 1, 1], Err(EBADF)),
+            ([0, 2559, 1439, 1, 1], Ok(packet.len())),
+        ] {
+            sysmem::encode(&mut packet[1..], &fields);
+            assert_eq!(export.write(lease, offset, &packet), result);
+            if result.is_err() { assert!(damage.get().is_none()); }
+        }
+        assert_eq!(damage.get(), Some([2559, 1439, 1, 1]));
+        export.close(lease);
+        assert_eq!(damage.get(), None);
+        assert!(export.open_io(endpoint, O_RDWR, 8).is_ok());
+    }
+
+    #[test]
     fn sysmem_presents_the_selected_buffer_after_checking_owner_and_index() {
         use crate::sysmem;
         const OWNER: u32 = 7;
@@ -3463,7 +3554,7 @@ mod tests {
             pointer_bounds: Some([0, 0, 8, 8]),
         })].into_iter()).unwrap();
 
-        let screen = export.open_io(GraphicsNode::SysmemControl(true), O_RDWR, 10).unwrap();
+        let screen = export.open_io(GraphicsNode::SysmemControl(crate::sysmem::HGC_SCANOUT), O_RDWR, 10).unwrap();
         let mut request = [0; sysmem::CREATE_BYTES];
         request[0] = sysmem::CREATE;
         sysmem::encode(&mut request[1..], &[sysmem::HGC_SCANOUT, 720, 720, 348, 348, 1, 1, sysmem::MONO1, 1]);
@@ -3475,7 +3566,7 @@ mod tests {
         packet[0] = sysmem::PRESENT_LAYER;
         sysmem::encode(&mut packet[1..], &[child, 0, 0, 8, 1, 1]);
         for owner in [10, 20] {
-            let control = export.open_io(GraphicsNode::SysmemControl(false), O_RDWR, owner).unwrap();
+            let control = export.open_io(GraphicsNode::SysmemControl(0), O_RDWR, owner).unwrap();
             sysmem::encode(&mut request[1..], &[0, 8, 8, 1, 1, 2, 2, sysmem::MONO1, 1]);
             export.write(control, 0, &request).unwrap();
             let mut info = [0; sysmem::INFO_BYTES];

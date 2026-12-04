@@ -90,6 +90,7 @@ impl ForkMemory {
         let root = ram.frame(request.root)?;
         let tables = Tables { ram, root };
         match request.operation {
+            DMA_MAP => tables.map_dma(request, &mut self.frames),
             MAP => tables.map(request, &mut self.frames),
             PUBLISH_PRIVATE => tables.publish_private(request, &mut self.frames),
             MAP_SHARED_CALLER => tables.map_shared(request, &mut self.frames),
@@ -327,6 +328,34 @@ impl Tables {
         Err(ENOMEM)
     }
 
+    fn map_dma(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
+        let start = request.address;
+        let length = rounded_length(request.length)?;
+        let end = start.checked_add(length).ok_or(EINVAL)?;
+        if start % PAGE != 0 || !frames.dma_page(start) || !frames.dma_page(end - 1) {
+            return Err(EINVAL);
+        }
+        if (start..end).step_by(PAGE as usize).any(|p| frames.shared_refs(p) != 0) {
+            return Err(EBUSY);
+        }
+        let target = self.find(0, length)?;
+        if self.missing_tables(&target, frames) > frames.available()
+            || (request.address_limit != RLIM_INFINITY
+                && self.ram.user_pages(self.root)? + length / PAGE > request.address_limit / PAGE) {
+            return Err(ENOMEM);
+        }
+        self.allocate_tables(&target, frames);
+        for page in Self::pages(target.clone()) {
+            let frame = start + (page - target.start);
+            frames.set_shared(frame, true);
+            unsafe {
+                ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize);
+                self.entry(page).unwrap().write(frame | 0x17);
+            }
+        }
+        Ok(target.start)
+    }
+
     fn map(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let flags = request.flags;
         if flags & !(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != 0
@@ -360,7 +389,7 @@ impl Tables {
                 replacements += 1;
             } else if !fixed || !frames.allocated(pte & FRAME) {
                 return Err(EFAULT);
-            } else if frames.shared_refs(pte & FRAME) > 1 {
+            } else if !frames.reusable_for_map(pte & FRAME) {
                 replacements += 1;
             }
         }
@@ -383,7 +412,7 @@ impl Tables {
             let previous_frame = old & FRAME;
             self.reset_mapping_lock(page, frames);
             let grant = self.replace_grant(page, PageGrant::default(), frames);
-            let frame = if old == 0 || file_end(old) || frames.shared_refs(previous_frame) > 1 {
+            let frame = if old == 0 || file_end(old) || !frames.reusable_for_map(previous_frame) {
                 let frame = frames.take().expect("validated mapping capacity");
                 frames.release_entry(old, grant);
                 frame
@@ -548,6 +577,91 @@ mod tests {
     use super::*;
     use crate::{memory::UserPage, scheduler::MappingBacking};
     use std::vec;
+
+    #[test]
+    fn gpu_dma_reservation_rejects_live_or_boot_frames_atomically() {
+        let mut memory = ForkMemory::new();
+        memory.configure(GPU_DMA_START + PAGE, GPU_DMA_END);
+        let before = memory.frames.available();
+        assert_eq!(memory.reserve_gpu_dma(), Err(ENOMEM));
+        assert_eq!(memory.frames.available(), before);
+        memory.configure(GPU_DMA_START, GPU_DMA_END);
+        assert_eq!(memory.frames.take(), Ok(GPU_DMA_START));
+        let before = memory.frames.available();
+        assert_eq!(memory.reserve_gpu_dma(), Err(ENOMEM));
+        assert_eq!(memory.frames.available(), before);
+        memory.frames.release(GPU_DMA_START);
+        memory.reserve_gpu_dma().unwrap();
+        memory.reserve_gpu_dma().unwrap();
+        assert_eq!(memory.frames.available(), 0);
+    }
+
+    #[test]
+    fn gpu_dma_frames_stay_reserved_across_aliases_remaps_and_release() {
+        let mut memory = ForkMemory::new();
+        let limit = GPU_DMA_END;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        let tables = |root| Tables { ram: Ram { base, limit }, root };
+        let owner = PAGE;
+        let client = 2 * PAGE;
+        let storage = VmRequest {
+            root: owner, operation: DMA_MAP, address: GPU_DMA_START, length: 2 * PAGE,
+            protection: 0, flags: 0, destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        memory.configure(8 * PAGE, limit);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Err(EINVAL));
+        memory.reserve_gpu_dma().unwrap();
+        let ordinary = (GPU_DMA_START - 8 * PAGE) / PAGE;
+        assert_eq!(memory.frames.available(), ordinary);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest {
+            address: GPU_DMA_END - PAGE, ..storage
+        }) }, Err(EINVAL));
+        let mapped = unsafe { memory.virtual_memory_in(base, storage) }.unwrap();
+        assert_eq!(tables(owner).mapping(mapped), GPU_DMA_START | 0x17);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Err(EBUSY));
+        let framebuffer = GPU_DMA_START + PAGE;
+        let borrow = VmRequest {
+            root: client, operation: BORROW_SHARED_CALLER, address: START, length: PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_FIXED,
+            backing: Some(MappingBacking {
+                root: owner, staging: mapped, bytes: PAGE, offset: 0, lease: 1, max_write: true,
+            }), ..storage
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, borrow) }, Err(EFAULT));
+        let borrow_pixel = VmRequest {
+            backing: Some(MappingBacking { staging: mapped + PAGE, ..borrow.backing.unwrap() }), ..borrow
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, borrow_pixel) }, Ok(START));
+        assert_eq!(tables(client).mapping(START) & FRAME, framebuffer);
+        assert_eq!(memory.frames.shared_refs(framebuffer), 2);
+
+        // MAP_FIXED on the only mapping of a DMA page must allocate an ordinary frame.
+        let replacement = VmRequest {
+            operation: MAP, address: mapped, length: PAGE, protection: PROT_READ | PROT_WRITE,
+            flags: MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, ..storage
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, replacement) }, Ok(mapped));
+        assert!(tables(owner).mapping(mapped) & FRAME < GPU_DMA_START);
+        assert_eq!(memory.frames.shared_refs(GPU_DMA_START), 0);
+        unsafe { memory.release_process_in(base, owner) };
+        assert_eq!(memory.frames.shared_refs(framebuffer), 1);
+        let next_owner = VmRequest { root: 3 * PAGE, ..storage };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, next_owner) }, Err(EBUSY));
+        unsafe { memory.release_process_in(base, client) };
+        assert_eq!(memory.frames.shared_refs(framebuffer), 0);
+        assert_eq!(memory.frames.available(), ordinary);
+
+        // Subsequent owners see a clean buffer while the pool still excludes DMA.
+        words[(framebuffer / 4) as usize] = 123;
+        assert_eq!(unsafe { memory.virtual_memory_in(base, next_owner) }, Ok(mapped));
+        assert_eq!(words[(framebuffer / 4) as usize], 0);
+        unsafe { memory.release_process_in(base, next_owner.root) };
+        for _ in 0..ordinary {
+            assert!(memory.frames.take().unwrap() < GPU_DMA_START);
+        }
+        assert_eq!(memory.frames.take(), Err(ENOMEM));
+    }
 
     #[test]
     fn archive_pages_share_frames_and_reject_write_upgrades() {

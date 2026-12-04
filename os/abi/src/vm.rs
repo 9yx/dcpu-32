@@ -55,6 +55,16 @@ pub const ALIAS_ANONYMOUS_CALLER: u32 = 86;
 /// X and Y must be zero.
 pub const DETACH_ANONYMOUS_CALLER: u32 = 87;
 
+/// Graphics service only. A is the physical address, B the byte length.
+/// Returns the new read/write virtual mapping in B.
+pub const DMA_MAP: u32 = 118;
+/// Board DMA aperture for the user-mode graphics driver. Queue and scanout pages
+/// are mapped separately so an application can never modify command descriptors.
+pub const GPU_DMA_START: u32 = 0x0300_0000;
+/// The first page is private queue memory. Only subsequent pages may be lent to clients.
+pub const GPU_FRAME_START: u32 = GPU_DMA_START + PAGE_SIZE;
+pub const GPU_DMA_END: u32 = 0x0400_0000;
+pub const GPU_MMIO: u32 = 0xffff_8000;
 /// A is the range address, B the byte length, C the MCL_* flags, and X the operation.
 pub const MEMORY_LOCK: u32 = 103;
 pub const LOCK_RANGE: u32 = 0;

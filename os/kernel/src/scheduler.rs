@@ -1360,7 +1360,10 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE | vm::MEMORY_LOCK), slot) => {
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE | vm::MEMORY_LOCK | vm::DMA_MAP), slot) => {
+                if operation == vm::DMA_MAP && (slot != GRAPHICS_SLOT || self.services & BOOT_GRAPHICS == 0) {
+                    return self.tasks[slot].error(EPERM);
+                }
                 let [length, protection, flags, destination] = frame.payload();
                 if operation == vm::PUBLISH_PRIVATE && destination % vm::PAGE_SIZE != 0 {
                     return self.tasks[slot].error(EINVAL);
@@ -2182,6 +2185,28 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], services);
         kernel
+    }
+
+    #[test]
+    fn only_the_enabled_graphics_service_can_request_dma_pages() {
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
+        let args = [vm::PAGE_SIZE, 0, 0, 0];
+        for slot in [CLIENT, SERVER, ARCHIVE_SLOT] {
+            run(&mut kernel, slot, vm::DMA_MAP, vm::GPU_DMA_START, args);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], EPERM);
+        }
+        kernel.current = GRAPHICS_SLOT;
+        let mut frame = kernel.tasks[GRAPHICS_SLOT].frame;
+        frame.complete(vm::DMA_MAP, vm::GPU_DMA_START, args);
+        kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |r| {
+            assert_eq!((r.root, r.operation, r.address, r.length),
+                       (frame.root, vm::DMA_MAP, vm::GPU_DMA_START, vm::PAGE_SIZE));
+            Ok(vm::START)
+        });
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload()[0], vm::START);
+        kernel.services &= !BOOT_GRAPHICS;
+        run(&mut kernel, GRAPHICS_SLOT, vm::DMA_MAP, vm::GPU_DMA_START, args);
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload()[0], EPERM);
     }
 
     #[test]

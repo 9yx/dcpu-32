@@ -16,7 +16,7 @@ struct Buffer {
 struct Lease {
     id: u32,
     owner: u32,
-    scanout: bool,
+    usage: u32,
     opens: u32,
     buffer: Option<Buffer>,
 }
@@ -40,23 +40,23 @@ impl VideoBuffers {
         self.slots.iter_mut().flatten().find(|lease| lease.id == id).ok_or(ENOENT)
     }
 
-    pub(super) fn open_control(&mut self, owner: u32, scanout: bool) -> Result<u32, u32> {
+    pub(super) fn open_control(&mut self, owner: u32, usage: u32) -> Result<u32, u32> {
         task_slot(owner).ok_or(EACCES)?;
         self.reclaim();
         let slot = self.slots.iter_mut().find(|slot| slot.is_none()).ok_or(ENOSPC)?;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(ENOSPC)?;
-        *slot = Some(Lease { id, owner, scanout, opens: 0, buffer: None });
+        *slot = Some(Lease { id, owner, usage, opens: 0, buffer: None });
         Ok(id)
     }
 
-    pub(super) fn create(&mut self, id: u32, request: &[u8], display: Constraints) -> Result<(), u32> {
+    pub(super) fn create(&mut self, id: u32, request: &[u8], display: Constraints, gpu_allocate: Option<fn(usize) -> Result<SharedRam, u32>>) -> Result<(), u32> {
         let [usage, w0, w1, h0, h1, c0, c1, formats, row_alignment] = sysmem::words(request)?;
         let lease = self.lease(id)?;
         if lease.buffer.is_some() {
             return Err(EBUSY);
         }
-        let fixed = if lease.scanout { sysmem::HGC_SCANOUT } else { 0 };
+        let fixed = lease.usage;
         if usage != fixed {
             return Err(EACCES);
         }
@@ -64,13 +64,16 @@ impl VideoBuffers {
             formats: sysmem::MONO1 | sysmem::XRGB8888 | sysmem::NV12, row_alignment: 1 };
         let request = Constraints { width: (w0, w1), height: (h0, h1), count: (c0, c1),
             formats, row_alignment };
-        let layout = request.negotiate(if lease.scanout { display } else { cpu })?;
-        let used = self.slots.iter().flatten().filter_map(|lease| lease.buffer.as_ref())
+        let gpu = usage == sysmem::GPU_SCANOUT;
+        let layout = request.negotiate_limit(if usage != 0 { display } else { cpu },
+            if gpu { sysmem::GPU_MAX_BYTES } else { sysmem::MAX_COLLECTION_BYTES })?;
+        let used = self.slots.iter().flatten().filter(|lease| (lease.usage == sysmem::GPU_SCANOUT) == gpu).filter_map(|lease| lease.buffer.as_ref())
             .map(|buffer| buffer.layout.bytes).sum::<u32>();
         if layout.bytes > BUDGET - used {
             return Err(ENOSPC);
         }
-        let ram = (self.allocate)(layout.bytes as usize)?;
+        let allocate = if gpu { gpu_allocate.ok_or(ENOENT)? } else { self.allocate };
+        let ram = allocate(layout.bytes as usize)?;
         self.lease_mut(id)?.buffer = Some(Buffer { layout, ram });
         Ok(())
     }
@@ -134,7 +137,7 @@ impl VideoBuffers {
     }
 
     pub(super) fn frame(&self, id: u32, index: u32) -> Result<(&SharedRam, Layout, usize), u32> {
-        if !self.lease(id)?.scanout {
+        if self.lease(id)?.usage == 0 {
             return Err(EACCES);
         }
         let buffer = self.buffer(id)?;
@@ -146,7 +149,7 @@ impl VideoBuffers {
 
     pub(super) fn layer(&self, id: u32) -> Result<(u32, &SharedRam, Layout), u32> {
         let lease = self.lease(id)?;
-        if lease.scanout || lease.owner == 0 {
+        if lease.usage != 0 || lease.owner == 0 {
             return Err(EACCES);
         }
         let buffer = self.buffer(id)?;
@@ -183,11 +186,11 @@ mod tests {
     #[test]
     fn backing_is_private_to_the_owner_and_lives_until_last_buffer_close() {
         let mut service = VideoBuffers::new(SharedRam::allocate);
-        let id = service.open_control(7, false).unwrap();
+        let id = service.open_control(7, 0).unwrap();
         let mut request = [0; 36];
         sysmem::encode(&mut request, &[0, 64, 64, 32, 32, 2, 2, sysmem::NV12, 16]);
         let display = Constraints::exact(sysmem::MONO1, 720, 348, 1);
-        assert_eq!(service.create(id, &request, display), Ok(()));
+        assert_eq!(service.create(id, &request, display, None), Ok(()));
         assert_eq!(service.size(id), Ok(8192));
         assert_eq!(service.open(id, 8), Err(EACCES));
         assert_eq!(service.frame(id, 0).err(), Some(EACCES));
