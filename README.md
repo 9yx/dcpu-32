@@ -36,6 +36,7 @@ DCPU-32 — однопроцессорная 32-битная виртуальн�
 | Загрузить разделяемую библиотеку в гостевом Rust | [Динамическая загрузка](os/user/README.md#динамическая-загрузка) |
 | Проследить создание пары псевдотерминалов и обмен байтами | [Экспорт псевдотерминалов](os/9p.md#экспорт-псевдотерминалов) |
 | Загрузить гостевую ОС с томом exFAT | [Сервер exFAT и гостевая проверка](os/9p.md#корень-exfat) |
+| Прочитать и изменить сетевые маршруты через AF_NETLINK | [Гостевой пример](os/net/examples/network-route-probe.rs) · [Обработка запросов сетевым сервером 9P](os/net/src/ninep/route.rs) · запуск `make -C os linux-netlink-check` |
 | Передать данные между процессами через локальный сокет | [Потоковые сокеты](os/user/README.md#локальные-потоковые-сокеты) · [Датаграммы](os/user/README.md#локальные-датаграммы) · [Соединения с границами сообщений](os/user/README.md#соединения-с-границами-сообщений) |
 | Проследить выбор сообщения в очереди System V | [Домен очередей и проверка](os/user/README.md#очереди-сообщений-system-v) |
 | Проследить выбор сообщения по приоритету | [Именованные очереди POSIX](os/user/README.md#именованные-очереди-posix) |
@@ -145,6 +146,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [os/ne-resources](os/ne-resources/src/lib.rs) | Общая таблица ресурсов NE для строк USER и шрифтов GDI |
 | [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.md) |
 | [os](os/README.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.md#как-запускается-новая-программа) |
+| [io_uring](os/user/src/io_uring) / [очереди POSIX-службы](os/user/src/server/io_uring.rs) | Асинхронный ввод-вывод через sysmem, общий для потоков и процессов. [Гостевая проверка](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
 | [os/rootfs](os/rootfs/etc) | Файлы `/etc` штатного диска гостевой оболочки · [первый запуск](os/README.md#первый-запуск) |
 | [verification](verification/README.md) | Исполняемая модель Lean и доказанные свойства |
 

@@ -94,7 +94,13 @@ mod pty;
 #[cfg(target_arch = "dcpu32")]
 pub mod pseudo_terminal;
 pub mod poll;
+pub mod linux_events;
+pub mod io_uring;
+pub mod linux_inotify;
+mod linux_counter;
+mod linux_epoll;
 pub mod process;
+pub mod linux_process;
 #[cfg(target_arch = "dcpu32")]
 pub mod capability;
 pub mod resource;
@@ -112,6 +118,8 @@ pub mod wordexp;
 pub mod socket;
 pub mod netlink;
 pub mod stat;
+pub mod linux_file;
+pub mod memfd;
 pub mod statvfs;
 #[cfg(target_arch = "dcpu32")]
 pub mod walk;
@@ -137,6 +145,7 @@ pub use protocol::Message;
 pub const E2BIG: u32 = 7;
 pub const ENOEXEC: u32 = 8;
 pub const EACCES: u32 = 13;
+pub const EFAULT: u32 = 14;
 pub const EBUSY: u32 = 16;
 pub const EPERM: u32 = 1;
 pub const EOWNERDEAD: u32 = dcpu32_os_abi::sync::ROBUST_OWNER_DEAD;

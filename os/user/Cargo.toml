@@ -310,6 +310,45 @@ test = false
 bench = false
 
 [[bin]]
+name = "linux-file-probe"
+path = "src/bin/linux-file-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-process-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-events-probe"
+path = "src/bin/linux-events-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-inotify-probe"
+path = "src/bin/linux-inotify-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-capability-probe"
+test = false
+bench = false
+
+[[bin]]
 name = "linux-seccomp-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-uring-probe"
+path = "src/bin/linux-uring-probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "linux-proc-probe"
 test = false
 bench = false

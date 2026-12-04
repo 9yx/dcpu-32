@@ -1,0 +1,278 @@
+//! Exercise the C clone callback ABI and POSIX process descriptors on the real scheduler.
+#![no_std]
+#![no_main]
+
+use core::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use dcpu32_user::{
+    close, dup, fcntl,
+    linux_process::{
+        futex, pidfd_open, pidfd_send_signal, sethostname, setns, unshare, CLONE_NEWUTS,
+    },
+    poll::{poll, PollFd, POLLHUP, POLLIN},
+    process::sched_yield,
+    signal::{self, SIGCHLD, SIGUSR1},
+    stat::Timespec,
+    waitpid, write, EAGAIN, ESRCH, ETIMEDOUT, FD_CLOEXEC, F_GETFD,
+};
+
+extern "C" {
+    fn clone(
+        entry: extern "C" fn(*mut c_void) -> i32,
+        stack: *mut u8,
+        flags: i32,
+        argument: *mut c_void,
+    ) -> i32;
+}
+#[repr(align(16))]
+struct Stack([u8; 16384]);
+static mut THREAD: Stack = Stack([0; 16384]);
+static mut PRIVATE: Stack = Stack([0; 16384]);
+static mut CHILD: Stack = Stack([0; 16384]);
+static STATE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn thread(_: *mut c_void) -> i32 {
+    STATE.store(1, Ordering::SeqCst);
+    assert_eq!(futex(STATE.as_ptr(), 128, 1, ptr::null()), Ok(0));
+    STATE.store(2, Ordering::SeqCst);
+    0
+}
+
+extern "C" fn private_thread(fd: *mut c_void) -> i32 {
+    assert_eq!(dcpu32_user::utsname::uname().unwrap().nodename(), b"parent");
+    dcpu32_user::chdir(b"/proc").unwrap();
+    dcpu32_user::umask(0o077).unwrap();
+    sethostname(b"worker").unwrap();
+    close(fd as i32).unwrap();
+    STATE.store(3, Ordering::SeqCst);
+    0
+}
+
+extern "C" fn fs_child(fd: *mut c_void)->i32 {
+    dcpu32_user::chdir(b"/proc").unwrap();
+    dcpu32_user::umask(0o077).unwrap();
+    close(fd as i32).unwrap();
+    23
+}
+
+extern "C" fn child(parent: *mut c_void) -> i32 {
+    assert_eq!(dcpu32_user::utsname::uname().unwrap().nodename(), b"parent");
+    sethostname(b"child").unwrap();
+    let mask = signal::signal_bit(SIGUSR1).unwrap();
+    let info = signal::sigwaitinfo(mask).unwrap();
+    assert_eq!((info.si_signo, info.si_code), (SIGUSR1, signal::SI_QUEUE));
+    assert_eq!(unsafe { info.si_value.sival_int }, 2718);
+    setns(parent as i32, CLONE_NEWUTS).unwrap();
+    assert_eq!(dcpu32_user::utsname::uname().unwrap().nodename(), b"parent");
+    sethostname(b"joined").unwrap();
+    dcpu32_user::setuid(65534).unwrap();
+    assert_eq!(sethostname(b"forbidden"), Err(dcpu32_user::EPERM));
+    let sysname = dcpu32_user::open(b"/dev/sysname", dcpu32_user::O_WRONLY).unwrap();
+    assert_eq!(
+        dcpu32_user::write(sysname, b"forbidden"),
+        Err(dcpu32_user::EPERM)
+    );
+    close(sysname).unwrap();
+    assert_eq!(unshare(CLONE_NEWUTS), Err(dcpu32_user::EPERM));
+    assert_eq!(setns(parent as i32, CLONE_NEWUTS), Err(dcpu32_user::EPERM));
+    STATE.store(9, Ordering::SeqCst);
+    42
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    dcpu32_user::exit(run())
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    if let Some(location) = info.location() {
+        let line = location.line();
+        let _ = write(2, b"linux-process-probe failed on line ");
+        let _ = write(
+            2,
+            &[
+                b'0' + (line / 100 % 10) as u8,
+                b'0' + (line / 10 % 10) as u8,
+                b'0' + (line % 10) as u8,
+                b'\n',
+            ],
+        );
+    }
+    dcpu32_user::exit(127)
+}
+
+fn shared_futex_across_fork() {
+    use dcpu32_user::vm::{mmap, munmap, MAP_ANONYMOUS, MAP_SHARED, PAGE_SIZE, PROT_READ, PROT_WRITE};
+    let size = PAGE_SIZE as usize;
+    let page = unsafe {
+        mmap(ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)
+    }.unwrap();
+    let word = page.cast::<u32>();
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        assert_eq!(futex(word, 0, 0, &Timespec::new(5, 0)), Ok(0));
+        dcpu32_user::exit(0);
+    }
+    loop {
+        assert_eq!(futex(word, 129, 1, ptr::null()), Ok(0));
+        if futex(word, 1, 1, ptr::null()).unwrap() == 1 { break; }
+        sched_yield().unwrap();
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    unsafe { munmap(page, size) }.unwrap();
+}
+
+fn run() -> i32 {
+    shared_futex_across_fork();
+    use dcpu32_user::ffi::{syscall, __dcpu_errno_location};
+    unsafe {
+        let time32 = [0i32, 1000];
+        let time64 = [0i64, 1000];
+        for (number, timeout) in [(98, time32.as_ptr().cast::<c_void>()), (422, time64.as_ptr().cast::<c_void>())] {
+            assert_eq!(syscall(number, STATE.as_ptr(), 0u32, 0u32, timeout), -1);
+            assert_eq!(*__dcpu_errno_location(), ETIMEDOUT as i32);
+            assert_eq!(syscall(number, STATE.as_ptr(), 129u32, 1u32), 0);
+        }
+        let invalid = [0i64, 1i64 << 32];
+        assert_eq!(syscall(422, STATE.as_ptr(), 0u32, 0u32, invalid.as_ptr()), -1);
+        assert_eq!(*__dcpu_errno_location(), dcpu32_user::EINVAL as i32);
+    }
+    assert_eq!(futex(STATE.as_ptr(), 128, 1, ptr::null()), Err(EAGAIN));
+    assert_eq!(
+        futex(STATE.as_ptr(), 0, 0, &Timespec::new(0, 1000)),
+        Err(ETIMEDOUT)
+    );
+    assert_eq!(
+        futex(1 as *const u32, 0, 0, ptr::null()),
+        Err(dcpu32_user::EINVAL)
+    );
+    assert_eq!(
+        futex(ptr::null(), 0, 0, ptr::null()),
+        Err(dcpu32_user::EFAULT)
+    );
+    assert_eq!(
+        futex(STATE.as_ptr(), 0, 0, 1 as *const Timespec),
+        Err(dcpu32_user::EFAULT)
+    );
+    let thread_top = unsafe { ptr::addr_of_mut!(THREAD.0).cast::<u8>().add(16384) };
+    assert!(unsafe { clone(thread, thread_top, 0x10f00, ptr::null_mut()) } > 0);
+    while STATE.load(Ordering::SeqCst) != 1 {
+        sched_yield().unwrap();
+    }
+    while futex(STATE.as_ptr(), 129, 1, ptr::null()).unwrap() == 0 {
+        sched_yield().unwrap();
+    }
+    while STATE.load(Ordering::SeqCst) != 2 {
+        sched_yield().unwrap();
+    }
+
+    assert_eq!(unsafe { syscall(97, CLONE_NEWUTS) }, 0);
+    assert_eq!(unsafe { syscall(161, b"retained".as_ptr(), 8usize) }, 0);
+    let namespace = b"/proc/self/ns/uts";
+    let old_namespace = dcpu32_user::open(namespace, dcpu32_user::O_RDONLY).unwrap();
+    let stat = dcpu32_user::stat(namespace).unwrap();
+    assert_eq!(
+        dcpu32_user::fstat(old_namespace).unwrap().st_ino,
+        stat.st_ino
+    );
+    let mut before = [0; 32];
+    let before_len = dcpu32_user::readlink(namespace, &mut before).unwrap();
+    assert!(before[..before_len].starts_with(b"uts:["));
+    unshare(CLONE_NEWUTS).unwrap();
+    assert_ne!(dcpu32_user::stat(namespace).unwrap().st_ino, stat.st_ino);
+    sethostname(b"second").unwrap();
+    assert_eq!(unsafe { syscall(268, old_namespace, 0u32) }, 0);
+    assert_eq!(
+        dcpu32_user::utsname::uname().unwrap().nodename(),
+        b"retained"
+    );
+    close(old_namespace).unwrap();
+    let sysname = dcpu32_user::open(b"/dev/sysname", dcpu32_user::O_WRONLY).unwrap();
+    assert_eq!(dcpu32_user::write(sysname, b"file-name"), Ok(9));
+    close(sysname).unwrap();
+    assert_eq!(
+        dcpu32_user::utsname::uname().unwrap().nodename(),
+        b"file-name"
+    );
+    let sysname = dcpu32_user::open(b"/dev/sysname", dcpu32_user::O_RDONLY).unwrap();
+    let mut name = [0; 64];
+    assert_eq!(dcpu32_user::read(sysname, &mut name), Ok(9));
+    assert_eq!(&name[..9], b"file-name");
+    close(sysname).unwrap();
+    sethostname(b"parent").unwrap();
+    assert_eq!(sethostname(&[b'x'; 65]), Err(dcpu32_user::EINVAL));
+    let self_fd = pidfd_open(dcpu32_user::getpid().unwrap() as i32, 0).unwrap();
+    dcpu32_user::chdir(b"/").unwrap();
+    dcpu32_user::umask(0o022).unwrap();
+    let private_top = unsafe { ptr::addr_of_mut!(PRIVATE.0).cast::<u8>().add(16384) };
+    assert!(
+        unsafe {
+            clone(
+                private_thread,
+                private_top,
+                0x10900 | CLONE_NEWUTS as i32,
+                self_fd as *mut c_void,
+            )
+        } > 0
+    );
+    while STATE.load(Ordering::SeqCst) != 3 {
+        sched_yield().unwrap();
+    }
+    assert_eq!(dcpu32_user::getcwd(&mut [0; 16]).unwrap(), b"/");
+    assert_eq!(dcpu32_user::current_umask(), Ok(0o022));
+    assert_eq!(fcntl(self_fd, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    assert_eq!(dcpu32_user::utsname::uname().unwrap().nodename(), b"parent");
+    let mask = signal::signal_bit(SIGUSR1).unwrap();
+    signal::sigprocmask(signal::SIG_BLOCK, Some(mask)).unwrap();
+    let procfd = dcpu32_user::open(b"/proc/self", dcpu32_user::O_DIRECTORY).unwrap();
+    pidfd_send_signal(procfd, SIGUSR1, None, 0).unwrap();
+    assert_eq!(signal::sigwait(mask), Ok(SIGUSR1));
+    close(procfd).unwrap();
+    let top = unsafe { ptr::addr_of_mut!(CHILD.0).cast::<u8>().add(16384) };
+    let pid = unsafe {
+        clone(
+            child,
+            top,
+            SIGCHLD | CLONE_NEWUTS as i32,
+            self_fd as *mut c_void,
+        )
+    };
+    assert!(pid > 0);
+    let fd = pidfd_open(pid, 0).unwrap();
+    assert_eq!(fcntl(fd, F_GETFD, 0), Ok(FD_CLOEXEC as i32));
+    let alias = dup(fd).unwrap();
+    close(fd).unwrap();
+    let mut list = [PollFd::new(alias, POLLIN)];
+    assert_eq!(poll(&mut list, 0), Ok(0));
+    pidfd_send_signal(alias, 0, None, 0).unwrap();
+    let info = signal::SigInfo {
+        si_signo: SIGUSR1,
+        si_code: signal::SI_QUEUE,
+        si_pid: dcpu32_user::getpid().unwrap() as i32,
+        si_uid: dcpu32_user::getuid().unwrap(),
+        si_value: signal::SigValue { sival_int: 2718 },
+        ..signal::SigInfo::EMPTY
+    };
+    pidfd_send_signal(alias, SIGUSR1, Some(&info), 0).unwrap();
+    assert_eq!(poll(&mut list, 5000), Ok(1));
+    assert_ne!(list[0].revents & POLLIN, 0);
+    assert_eq!(waitpid(pid, 0), Ok((pid, 42 << 8)));
+    assert_eq!(poll(&mut list, 0), Ok(1));
+    assert_eq!(list[0].revents & (POLLIN | POLLHUP), POLLIN | POLLHUP);
+    assert_eq!(pidfd_send_signal(alias, 0, None, 0), Err(ESRCH));
+    close(alias).unwrap();
+    let pid=unsafe {clone(fs_child,top,SIGCHLD|0x600,self_fd as *mut c_void)};
+    assert!(pid>0);
+    assert_eq!(waitpid(pid,0),Ok((pid,23<<8)));
+    assert_eq!(dcpu32_user::getcwd(&mut [0;16]).unwrap(), b"/proc");
+    assert_eq!(dcpu32_user::current_umask(), Ok(0o077));
+    assert_eq!(close(self_fd),Err(dcpu32_user::EBADF));
+    assert_eq!(dcpu32_user::utsname::uname().unwrap().nodename(), b"joined");
+    assert_eq!(STATE.load(Ordering::SeqCst), 3);
+    let result = b"Linux futex clone pidfd ok\n";
+    i32::from(write(1, result) != Ok(result.len()))
+}

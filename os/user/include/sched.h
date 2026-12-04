@@ -14,6 +14,17 @@ struct sched_param {
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifdef _GNU_SOURCE
+#define CLONE_VM      0x00000100
+#define CLONE_FS      0x00000200
+#define CLONE_FILES   0x00000400
+#define CLONE_SIGHAND 0x00000800
+#define CLONE_NEWUTS 0x04000000
+int unshare(int flags);
+int setns(int fd, int flags);
+#define CLONE_THREAD  0x00010000
+int clone(int (*function)(void *), void *stack, int flags, void *argument, ...);
+#endif
 int sched_yield(void);
 int sched_get_priority_min(int policy);
 int sched_get_priority_max(int policy);

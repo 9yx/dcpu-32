@@ -78,7 +78,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
     }
     // Connected stream callers may leave the name fields unused.
     let rights = &rights[..rights_count];
-    let address = if getsockopt(fd, SOL_SOCKET, SO_TYPE) == Ok(SOCK_DGRAM) {
+    let address = if matches!(getsockopt(fd, SOL_SOCKET, SO_TYPE), Ok(SOCK_DGRAM | crate::netlink::SOCK_RAW)) {
         let name = unsafe { ptr::addr_of!((*message).msg_name).read() };
         if name.is_null() { None } else {
             let length = unsafe { ptr::addr_of!((*message).msg_namelen).read() };
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) 
     };
     let capacity = if control.is_null() { 0 } else { ((control_len - CONTROL_HEADER) / 4).min(SCM_MAX_FD) };
     let mut rights = [0; SCM_MAX_FD];
-    let name = if matches!(getsockopt(fd, SOL_SOCKET, SO_TYPE), Ok(SOCK_DGRAM | SOCK_SEQPACKET)) {
+    let name = if matches!(getsockopt(fd, SOL_SOCKET, SO_TYPE), Ok(SOCK_DGRAM | SOCK_SEQPACKET | crate::netlink::SOCK_RAW)) {
         unsafe { ptr::addr_of!((*message).msg_name).read() }
     } else { ptr::null_mut() };
     let output = if name.is_null() {

@@ -79,6 +79,8 @@ pub trait Tree {
     fn create(&mut self, _directory: Self::Node, _request: Create<'_>) -> Result<Self::Node, u32> {
         Err(EROFS)
     }
+    fn proc_fds(&mut self, _pid: u32, _fds: u32, _exe: bool) -> Result<(), u32> { Err(crate::EOPNOTSUPP) }
+    fn file_seals(&mut self, _node: Self::Node, _op: u32, _arg: u32) -> Result<u32, u32> { Err(EINVAL) }
     fn create_unnamed(&mut self, _directory: Self::Node, _mode: u32, _uid: u32, _gid: u32) -> Result<Self::Node, u32> {
         Err(crate::EOPNOTSUPP)
     }
@@ -400,6 +402,32 @@ impl<T: Tree> Session<T> {
                 } else {
                     Qid::SIZE
                 }
+            }
+            wire::THOLDFID if self.local_page_grants => {
+                let from=body.u32().ok_or(EINVAL)?;
+                let dest=body.u32().ok_or(EINVAL)?;
+                if !body.done(){return Err(EINVAL)}
+                let node=self.entry(from)?.node;
+                let slot=self.free_fid(dest)?;
+                self.bind(slot,Fid{number:dest,node,opened:None,extent:None});
+                0
+            }
+            wire::TPROCFDS if self.local_page_grants => {
+                let pid=body.u32().ok_or(EINVAL)?;
+                let fds=body.u32().ok_or(EINVAL)?;
+                let exe=body.u32().ok_or(EINVAL)?;
+                if exe>1 || !body.done(){return Err(EINVAL);}
+                self.tree.proc_fds(pid,fds,exe==1)?;
+                0
+            }
+            wire::TFILESEALS if self.local_page_grants => {
+                let fid = body.u32().ok_or(EINVAL)?;
+                let op = body.u32().ok_or(EINVAL)?;
+                let arg = body.u32().ok_or(EINVAL)?;
+                if !body.done() { return Err(EINVAL); }
+                let bits = self.tree.file_seals(self.entry(fid)?.node, op, arg)?;
+                payload[..4].copy_from_slice(&bits.to_le_bytes());
+                4
             }
             wire::TTMPFILE if self.local_page_grants => {
                 let fid = body.u32().ok_or(EINVAL)?;

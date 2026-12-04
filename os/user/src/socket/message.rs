@@ -57,6 +57,10 @@ pub fn sendmsg_to_ipv6(
     sendmsg_to_internet(fd, buffers, flags, address.into())
 }
 
+pub fn sendmsg_netlink(fd:i32, buffers:&[&[u8]],flags:i32,address:crate::netlink::Address)->Result<usize,u32>{
+    with_write_vectors(buffers, |vectors| unsafe { sendmsg_to_raw(fd,vectors.as_ptr(),vectors.len() as i32,flags,&[],&address.bytes()) }).ok_or(EMSGSIZE)?
+}
+
 pub(crate) fn sendmsg_to_internet(
     fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddr,
 ) -> Result<usize, u32> {

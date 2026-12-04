@@ -73,6 +73,53 @@ impl WaitOrder {
 }
 
 impl Kernel {
+    pub(super) fn futex(
+        &mut self, slot: usize, address: u32, [op, val, timeout, layout]: [u32; 4],
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        use dcpu32_os_abi::sync::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE};
+        let command = op & !FUTEX_PRIVATE_FLAG;
+        let result = (|| {
+            if !matches!(command, FUTEX_WAIT | FUTEX_WAKE) { return Err(38); }
+            if address & 3 != 0 { return Err(EINVAL); }
+            let root = self.tasks[slot].frame.root;
+            let delay = if command == FUTEX_WAIT && timeout != 0 {
+                let mut bytes = [0; 16];
+                use dcpu32_os_abi::sync::{FUTEX_NATIVE_TIME, FUTEX_TIME32, FUTEX_TIME64};
+                let len = match layout {
+                    FUTEX_NATIVE_TIME | FUTEX_TIME64 => 16,
+                    FUTEX_TIME32 => 8,
+                    _ => return Err(EINVAL),
+                };
+                transfer(BufferOperation::ReadUser { root, address: timeout, output: &mut bytes[..len] })?;
+                let i32_at = |i: usize| i64::from(i32::from_le_bytes(bytes[i..i+4].try_into().unwrap()));
+                let i64_at = |i: usize| i64::from_le_bytes(bytes[i..i+8].try_into().unwrap());
+                let (seconds, nanos) = match layout {
+                    FUTEX_TIME32 => (i32_at(0), i32_at(4)),
+                    FUTEX_TIME64 => (i64_at(0), i64_at(8)),
+                    _ => (i64_at(0), i32_at(8)),
+                };
+                if seconds < 0 || !(0..1_000_000_000).contains(&nanos) { return Err(EINVAL); }
+                Some((seconds as u64).saturating_mul(1_000_000).saturating_add(u64::from((nanos as u32).div_ceil(1000))))
+            } else { None };
+            let mut physical = 0;
+            transfer(BufferOperation::ResolveFutex { root, address,
+                expected: (command == FUTEX_WAIT).then_some(val), physical: &mut physical })?;
+            let key = if op & FUTEX_PRIVATE_FLAG != 0 {
+                // Both virtual address and address space distinguish private aliases.
+                (u64::from(root) << 32) | u64::from(address | 1)
+            } else { u64::from(physical) };
+            if command == FUTEX_WAKE {
+                let count = self.wake_key_waiters(slot, key, val);
+                self.tasks[slot].frame.complete(0, 0, [count, 0, 0, 0]);
+            } else {
+                self.park_on_word(slot, key, MONOTONIC, 0, delay, WaitKind::Ordinary);
+            }
+            Ok(())
+        })();
+        if let Err(errno) = result { self.tasks[slot].error(errno); }
+    }
+
     pub(super) fn wait_word(
         &mut self, slot: usize, address: u32, [expected, clock, lo, hi]: [u32; 4],
         operation: u32,
@@ -129,7 +176,7 @@ impl Kernel {
         } else {
             WaitKind::Ordinary
         };
-        self.park_on_word(slot, physical, clock, deadline, delay, kind);
+        self.park_on_word(slot, u64::from(physical), clock, deadline, delay, kind);
     }
 
     pub(super) fn wait_word_releasing(
@@ -173,7 +220,7 @@ impl Kernel {
                 // No other task can run between release and registration.
                 self.wake_word_waiters(slot, released, u32::MAX);
             }
-            self.park_on_word(slot, waiting_on, clock, deadline, delay, kind);
+            self.park_on_word(slot, u64::from(waiting_on), clock, deadline, delay, kind);
             Ok(())
         })();
         if let Err(errno) = result {
@@ -191,7 +238,7 @@ impl Kernel {
     }
 
     fn park_on_word(
-        &mut self, slot: usize, physical: u32, clock: u32, deadline: u64, delay: Option<u64>, kind: WaitKind,
+        &mut self, slot: usize, physical: u64, clock: u32, deadline: u64, delay: Option<u64>, kind: WaitKind,
     ) {
         if kind.cancelable() && self.take_cancellation(slot) {
             return self.tasks[slot].error(CANCEL_PENDING);
@@ -226,7 +273,7 @@ impl Kernel {
             let mut physical = 0;
             transfer(BufferOperation::ResolveWord { root, address, expected: Some(expected), physical: &mut physical })?;
             let next = expected.checked_add(1).ok_or(EOVERFLOW)?;
-            while let Some(waiter) = self.next_word_waiter(physical, true) {
+            while let Some(waiter) = self.next_word_waiter(u64::from(physical), true) {
                 // A sibling can change the blocked task's address space.
                 let mut mapped = 0;
                 let mapping = transfer(BufferOperation::ResolveWord {
@@ -270,6 +317,10 @@ impl Kernel {
     }
 
     pub(super) fn wake_word_waiters(&mut self, slot: usize, physical: u32, limit: u32) -> u32 {
+        self.wake_key_waiters(slot, u64::from(physical), limit)
+    }
+
+    fn wake_key_waiters(&mut self, slot: usize, physical: u64, limit: u32) -> u32 {
         let mut count = 0;
         if limit >= self.slot_end as u32 {
             for waiter in (slot + 1..self.slot_end).chain(0..slot) {
@@ -289,7 +340,7 @@ impl Kernel {
         count
     }
 
-    fn next_word_waiter(&self, physical: u32, semaphore: bool) -> Option<usize> {
+    fn next_word_waiter(&self, physical: u64, semaphore: bool) -> Option<usize> {
         let (_, inherited) = self.inherited_mutex_priorities();
         (0..self.slot_end)
             .filter(|&waiter| self.tasks[waiter].state == State::WaitingWord(physical)
@@ -400,7 +451,7 @@ mod tests {
         for (waiter, target, address) in [(middle, owner, 0x1000), (high, middle, 0x2000)] {
             let expected = kernel.tasks[target].pid | (1 << 31);
             kernel.wait_word(waiter, address, [expected, MONOTONIC, if waiter == high { 100 } else { 200 }, 0], WAIT_INHERIT, &mut resolve);
-            assert_eq!(kernel.tasks[waiter].state, State::WaitingWord(address));
+            assert_eq!(kernel.tasks[waiter].state, State::WaitingWord(u64::from(address)));
         }
         assert_eq!(kernel.realtime_next(), Some(owner));
         kernel.sample_clock(100);
@@ -415,22 +466,45 @@ mod tests {
     }
 
     #[test]
+    fn private_futexes_distinguish_address_spaces_and_virtual_aliases() {
+        use dcpu32_os_abi::sync::{FUTEX_PRIVATE_FLAG as PRIVATE, FUTEX_WAIT as WAIT, FUTEX_WAKE as WAKE};
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0]; 6], 0);
+        kernel.tasks[4].frame.root = 0x3000;
+        kernel.tasks[5].frame.root = 0x3000;
+        let mut resolve = |operation: BufferOperation<'_>| match operation {
+            BufferOperation::ResolveFutex { physical, .. } => { *physical = 0x9000; Ok(()) }
+            _ => panic!("unexpected memory operation"),
+        };
+        kernel.futex(3, 0x4000, [WAIT | PRIVATE, 0, 0, 0], &mut resolve);
+        for (slot, address, command) in [(4, 0x4000, WAKE | PRIVATE), (2, 0x5000, WAKE | PRIVATE), (2, 0x4000, WAKE)] {
+            kernel.futex(slot, address, [command, 1, 0, 0], &mut resolve);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], 0);
+        }
+        kernel.futex(2, 0x4000, [WAKE | PRIVATE, 1, 0, 0], &mut resolve);
+        assert_eq!(kernel.tasks[2].frame.payload()[0], 1);
+        kernel.futex(3, 0x4000, [WAIT, 0, 0, 0], &mut resolve);
+        kernel.futex(4, 0x5000, [WAKE, 1, 0, 0], &mut resolve);
+        assert_eq!(kernel.tasks[4].frame.payload()[0], 1);
+    }
+
+    #[test]
     fn limited_wake_uses_current_priority_then_wait_order() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
-        let physical = 0x1000;
+        let physical: u32 = 0x1000;
         for (slot, policy, priority) in [(2, SCHED_FIFO, 5), (4, SCHED_RR, 1), (3, SCHED_FIFO, 10)] {
             kernel.set_scheduling(slot, Scheduling::new(policy, priority).unwrap(), false);
-            kernel.park_on_word(slot, physical, NO_DEADLINE, 0, None, WaitKind::Ordinary);
+            kernel.park_on_word(slot, u64::from(physical), NO_DEADLINE, 0, None, WaitKind::Ordinary);
         }
         kernel.set_scheduling(4, Scheduling::new(SCHED_RR, 10).unwrap(), true);
         assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
         assert_eq!(kernel.tasks[4].state, State::Ready);
-        assert_eq!(kernel.tasks[3].state, State::WaitingWord(physical));
-        assert_eq!(kernel.tasks[2].state, State::WaitingWord(physical));
+        assert_eq!(kernel.tasks[3].state, State::WaitingWord(u64::from(physical)));
+        assert_eq!(kernel.tasks[2].state, State::WaitingWord(u64::from(physical)));
         assert_eq!(kernel.wake_word_waiters(1, physical, 1), 1);
         assert_eq!(kernel.tasks[3].state, State::Ready);
-        assert_eq!(kernel.tasks[2].state, State::WaitingWord(physical));
+        assert_eq!(kernel.tasks[2].state, State::WaitingWord(u64::from(physical)));
         assert_eq!(kernel.wake_word_waiters(1, physical, u32::MAX), 1);
         assert_eq!(kernel.tasks[2].state, State::Ready);
     }
@@ -439,10 +513,10 @@ mod tests {
     fn semaphore_posts_skip_stale_waiter_mappings_and_leave_generic_waiters_alone() {
         let mut kernel = Kernel::new();
         kernel.start(&[[0x1000, 0, 0]; 5], BOOT_ARCHIVE);
-        let physical = 0x1000;
-        kernel.park_on_word(2, physical, NO_DEADLINE, 0, None, WaitKind::Semaphore(0x2000));
-        kernel.park_on_word(3, physical, NO_DEADLINE, 0, None, WaitKind::Semaphore(0x3000));
-        kernel.park_on_word(4, physical, NO_DEADLINE, 0, None, WaitKind::Ordinary);
+        let physical: u32 = 0x1000;
+        kernel.park_on_word(2, u64::from(physical), NO_DEADLINE, 0, None, WaitKind::Semaphore(0x2000));
+        kernel.park_on_word(3, u64::from(physical), NO_DEADLINE, 0, None, WaitKind::Semaphore(0x3000));
+        kernel.park_on_word(4, u64::from(physical), NO_DEADLINE, 0, None, WaitKind::Ordinary);
 
         let count = Cell::new(SEM_CONTENDED);
         let mut transfer = |operation: BufferOperation<'_>| match operation {
@@ -463,7 +537,7 @@ mod tests {
         kernel.post_semaphore(1, 0x4000, SEM_CONTENDED, &mut transfer);
         assert_eq!(kernel.tasks[2].frame.payload()[0], EFAULT);
         assert_eq!(kernel.tasks[3].state, State::Ready);
-        assert_eq!(kernel.tasks[4].state, State::WaitingWord(physical));
+        assert_eq!(kernel.tasks[4].state, State::WaitingWord(u64::from(physical)));
         assert_eq!(count.get(), SEM_CONTENDED);
         kernel.post_semaphore(1, 0x4000, SEM_CONTENDED, &mut transfer);
         assert_eq!(count.get(), SEM_CONTENDED + 1);

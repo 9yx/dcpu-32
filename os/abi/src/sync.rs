@@ -69,3 +69,14 @@ pub const ROBUST_OWNER_DEAD: u32 = 130;
 pub const NO_DEADLINE: u32 = 0;
 pub const MONOTONIC: u32 = 1;
 pub const REALTIME: u32 = 2;
+
+
+/// A=futex word; B=Linux command (WAIT/WAKE, optionally PRIVATE), C=value,
+/// X=relative timespec pointer for WAIT; Y selects its layout. Returns the wake count in B.
+pub const FUTEX: u32 = 119;
+pub const FUTEX_WAIT: u32 = 0;
+pub const FUTEX_WAKE: u32 = 1;
+pub const FUTEX_PRIVATE_FLAG: u32 = 128;
+pub const FUTEX_NATIVE_TIME: u32 = 0;
+pub const FUTEX_TIME32: u32 = 1;
+pub const FUTEX_TIME64: u32 = 2;

@@ -122,7 +122,7 @@ impl AbsolutePath {
         self.bytes[self.len] = 0;
     }
 
-    fn push(&mut self, component: &[u8]) -> Result<(), u32> {
+    pub(crate) fn push(&mut self, component: &[u8]) -> Result<(), u32> {
         let start = self.len + usize::from(self.len > 1);
         let end = start + component.len();
         if end >= self.bytes.len() {
@@ -292,6 +292,7 @@ impl FinalLink {
 }
 
 pub(crate) struct Resolved {
+    pub(crate) magic: Option<crate::filesystem::proc_links::Target>,
     pub(crate) path: AbsolutePath,
     pub(crate) node: Option<Node>,
     pub(crate) directory: bool,
@@ -572,7 +573,7 @@ fn lookup_with_limit<D: BlockDevice>(
         };
         let Some(part) = component(input.bytes(), start) else {
             return Ok(Resolved {
-                node: Some(parent), path: normalized, directory: true, parent,
+                magic: None, node: Some(parent), path: normalized, directory: true, parent,
             });
         };
         if !search_authorized && !subject.privileged() {
@@ -594,13 +595,23 @@ fn lookup_with_limit<D: BlockDevice>(
         let node = match fs.lookup_entry(normalized.member(), metadata) {
             Ok(node) => node,
             Err(ENOENT) if part.last => {
-                return Ok(Resolved { node: None, path: normalized, directory: part.trailing, parent });
+                return Ok(Resolved { magic: None, node: None, path: normalized, directory: part.trailing, parent });
             }
             Err(errno) => return Err(errno),
         };
         if final_link.follows(part) && fs.is_symlink(node) {
             if input.followed == link_limit {
                 return Err(ELOOP);
+            }
+            if let Some(target)=fs.proc_target(node)? {
+                let held=fs.proc_node(target)?;
+                if part.last {return Ok(Resolved {magic:Some(target),node:Some(held),path:normalized,directory:part.trailing,parent});}
+                if !held.is_directory(){return Err(ENOTDIR)}
+                let mut member=[0;crate::protocol::ABSOLUTE_MEMBER_MAX];
+                normalized=AbsolutePath::from_member(fs.directory_path(held,&mut member)?);
+                enclosing=Some(held);
+                search_authorized=false;
+                continue;
             }
             let mut target = [0; PATH_MAX - 1];
             let size = fs.read_link(node, normalized.member(), &mut target)?;
@@ -616,7 +627,7 @@ fn lookup_with_limit<D: BlockDevice>(
                 enclosing = Some(parent);
             }
         } else if part.last {
-            return Ok(Resolved { node: Some(node), path: normalized, directory: part.trailing, parent });
+            return Ok(Resolved { magic:None, node: Some(node), path: normalized, directory: part.trailing, parent });
         } else if !node.is_directory() {
             return Err(ENOTDIR);
         } else {

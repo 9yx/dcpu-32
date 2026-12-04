@@ -844,6 +844,25 @@ impl Kernel {
         self.queue_signal_from(slot, number, SignalOrigin::sender(source))
     }
 
+    pub(super) fn pidfd_signal_info(
+        &mut self, caller: usize, target: u32, number: u32, address: u32,
+        transfer: &mut impl FnMut(super::BufferOperation<'_>) -> Result<(), u32>,
+    ) {
+        let mut bytes = [0; SIGINFO_BYTES as usize];
+        if let Err(errno) = transfer(super::BufferOperation::ReadUser {
+            root: self.tasks[caller].frame.root, address, output: &mut bytes,
+        }) { return self.tasks[caller].error(errno); }
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        if word(0) != number { return self.tasks[caller].error(EINVAL); }
+        let code = word(4) as i32;
+        let source = &self.tasks[caller];
+        if code >= 0 && target != source.process_id { return self.tasks[caller].error(EPERM); }
+        if !matches!(code, SI_QUEUE | SI_USER) || word(8) != 0 { return self.tasks[caller].error(95); }
+        if word(12) != source.process_id || word(16) != source.user_ids.real { return self.tasks[caller].error(EPERM); }
+        if code == SI_USER { self.kill(target as i32, number as i32, false); }
+        else { self.signal_call(SIGQUEUE, target, [number, word(28), 0, 0]); }
+    }
+
     fn send_queued_signal(&mut self, pid: u32, number: i32, value: u32) -> Result<(), u32> {
         let bit = if number == 0 { 0 } else { signal_bit(number).ok_or(EINVAL)? };
         let slot = self.process_slot(pid).ok_or(ESRCH)?;
@@ -1082,6 +1101,44 @@ impl Kernel {
             _ => return task.error(EINVAL),
         }
         task.state = State::WaitingSignal(SignalWait::Suspend(old_mask));
+    }
+
+    /// The POSIX broker may inspect a caller's blocked signals while servicing its fd.
+    pub(super) fn signal_fd(&mut self, pid: u32, mask: u32, consume: u32) {
+        let Some(slot) = dcpu32_os_abi::task_slot(pid)
+            .filter(|&s| self.tasks[s].pid == pid && !self.is_service(s))
+        else {
+            return self.tasks[super::SERVER].error(ESRCH);
+        };
+        if consume > 1 {
+            return self.tasks[super::SERVER].error(EINVAL);
+        }
+        let signals = &mut self.tasks[slot].signals;
+        let set = signals.pending() & signals.mask & mask & BLOCKABLE_SIGNALS;
+        if set == 0 {
+            return self.tasks[super::SERVER].frame.complete(0, 0, [0; 4]);
+        }
+        let index = set.trailing_zeros() as usize;
+        let bit = 1 << index;
+        let origin = if consume != 0 {
+            signals.take_pending(index)
+        } else if signals.pending & bit != 0 {
+            signals.origins[index]
+        } else {
+            signals.queued.entries[..signals.queued.len]
+                .iter()
+                .find(|e| e.bit == bit)
+                .unwrap()
+                .origin
+        };
+        if consume != 0 {
+            self.record_timer_delivery(slot, origin);
+        }
+        self.tasks[super::SERVER].frame.complete(
+            0,
+            origin.status as u32,
+            [index as u32 + 1, origin.code as u32, origin.pid, origin.uid],
+        );
     }
 
     pub(super) fn wait_for_pending_signal(

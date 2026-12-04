@@ -32,7 +32,7 @@ pub(crate) fn masked_call_words(words: Message, mask: u32) -> Result<Message, u3
     call_result(invoke(MASKED_POSIX_CALL, mask, words))
 }
 
-fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
+pub(crate) fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
     match (reply.status, reply.words[0]) {
         (-1, dcpu32_os_abi::process::CANCEL_PENDING) =>
             crate::pthread::cancellation::checkpoint(Err(reply.words[0])),
@@ -419,8 +419,9 @@ pub fn exit(status: i32) -> ! {
 }
 
 /// Complete a thread lifecycle operation for the authenticated IPC caller.
-pub fn start_caller_thread(caller: u32, words: Message) -> Result<(), u32> {
-    thread_trap(dcpu32_os_abi::process::START_CALLER_THREAD, caller, words)
+pub fn start_caller_thread(caller: u32, words: Message) -> Result<u32, u32> {
+    let reply = invoke(dcpu32_os_abi::process::START_CALLER_THREAD, caller, words);
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
 }
 
 pub fn exit_caller_thread(caller: u32, value: u32) -> Result<(), u32> {

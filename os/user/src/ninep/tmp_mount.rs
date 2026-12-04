@@ -246,6 +246,10 @@ impl ArchiveMount<'_> {
 }
 
 impl TemporaryPort for ArchiveMount<'_> {
+    fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
+        let fid = self.fids(node)?.anchor;
+        self.client.file_seals(fid, op, arg)
+    }
     fn shared_extent(&mut self, node: TmpNode) -> Result<crate::SharedExtent, u32> {
         let file = self.io(node)?;
         let result = self.client.shared_extent(file, None);
@@ -391,6 +395,10 @@ impl TemporaryPort for ArchiveMount<'_> {
         let old = self.fids(old)?.anchor;
         let new = self.fids(new)?.anchor;
         self.client.rename_at(old, from, new, to)
+    }
+
+    fn identity(&mut self,node:TmpNode)->Result<(u32,u64),u32>{
+        Ok((DEVICE,self.fids(node)?.qid.path & !TMP_QID))
     }
 
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32> {

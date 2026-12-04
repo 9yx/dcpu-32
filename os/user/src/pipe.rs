@@ -201,6 +201,12 @@ impl Pipes {
         let queue = match existing { Some(queue) => queue, None => self.allocate()? };
         let pipe = &mut self.0[queue];
         pipe.fifo = Some(id);
+        self.reopen(queue,end,nonblocking)
+    }
+
+    pub(crate) fn reopen(&mut self,queue:usize,end:End,nonblocking:bool)->Result<(FifoEnd,Option<u64>),u32>{
+        let pipe=&mut self.0[queue];
+        if end==End::Write && nonblocking && pipe.readers==0{return Err(ENXIO)}
         let wait = (!nonblocking && *pipe.refs(end.other()) == 0)
             .then_some(pipe.arrivals[end.other() as usize]);
         *pipe.refs(end) += 1;
@@ -241,6 +247,11 @@ impl Pipes {
         } else {
             read | write
         }
+    }
+
+    pub(crate) fn has_reference(&self,index:usize,end:End)->bool {
+        let pipe=&self.0[index];
+        match end {End::Read=>pipe.readers!=0,End::Write=>pipe.writers!=0}
     }
 
     pub(crate) fn get(&mut self, index: usize) -> &mut Pipe {

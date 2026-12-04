@@ -67,6 +67,7 @@ pub(crate) fn seek_dense(stat: Stat, offset: u64, whence: u32) -> Result<u64, u3
 pub(crate) enum OpenTarget {
     File(Node),
     Fifo(Node, FifoId, End),
+    Pipe(Node,usize,End),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +152,8 @@ pub(crate) enum SpecialFile {
 
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
+    fn reopen(&mut self,_handle:RemoteHandle,_stat:Stat,_flags:u32)->Result<RemoteHandle,u32>{Err(crate::EOPNOTSUPP)}
+    fn proc_fds(&mut self, _pid:u32, _mask:u32, _exe:bool)->Result<(),u32>{Ok(())}
     fn read_entropy(&mut self, _output: &mut [u8]) -> Result<(), u32> {
         Err(crate::ENOSYS)
     }
@@ -362,6 +365,7 @@ pub trait TemporaryPort {
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, directory: bool, live: &dyn Fn() -> u32,
     ) -> Result<TmpNode, u32>;
     fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32>;
+    fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32>;
     fn create_socket_at(
         &mut self, parent: TmpNode, name: &[u8], access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<u64, u32>;
@@ -378,6 +382,9 @@ pub trait TemporaryPort {
     fn link_at(&mut self, node: TmpNode, parent: TmpNode, name: &[u8]) -> Result<(), u32>;
     fn rename_at(&mut self, old: (TmpNode, &[u8]), new: (TmpNode, &[u8])) -> Result<(), u32>;
     fn stat(&mut self, node: TmpNode) -> Result<Stat, u32>;
+    fn identity(&mut self,node:TmpNode)->Result<(u32,u64),u32>{
+        self.stat(node).map(|s|(s.st_dev,s.st_ino))
+    }
     fn statvfs(&mut self, node: TmpNode, live: u32) -> Result<crate::statvfs::StatVfs, u32>;
     fn stat_child(&mut self, directory: TmpNode, name: &[u8]) -> Result<Stat, u32>;
     fn is_symlink(&mut self, node: TmpNode) -> bool;
@@ -402,6 +409,9 @@ pub trait TemporaryPort {
 }
 
 impl TemporaryPort for TmpFs<'_> {
+    fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
+        TmpFs::file_seals(self, node, op, arg)
+    }
     fn create_unnamed(&mut self, access: FileAccess, live: &dyn Fn() -> u32) -> Result<TmpNode, u32> {
         TmpFs::create_unnamed(self, access, live)
     }
@@ -472,6 +482,7 @@ impl TemporaryPort for TmpFs<'_> {
 
     fn chmod(&mut self, node: TmpNode, mode: u32) -> Result<(), u32> {
         let now = self.now()?;
+        self.check_chmod(node, mode)?;
         TmpFs::chmod(self, node, mode, now);
         Ok(())
     }
@@ -575,7 +586,7 @@ impl Node {
         self.connected_device().and_then(crate::pty::PtyId::from_slave_device)
     }
 
-    fn connected_device(self) -> Option<u32> {
+    pub(crate) fn connected_device(self) -> Option<u32> {
         match self {
             Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID && stat.st_mode & S_IFMT == S_IFCHR => {
                 Some(stat.st_rdev)
@@ -607,7 +618,14 @@ impl Node {
     }
 }
 
+mod notifications;
+pub(crate) mod proc_links;
+
 pub(crate) struct FileSystem<'a, D: BlockDevice> {
+    pub(crate) proc_links:proc_links::ProcLinks,
+    sealable_inodes:[u64;crate::tmpfs::NODES],
+    pub(crate) notices:crate::linux_inotify::Hub,
+    locations: notifications::Locations,
     archive: Archive<D>,
     remote: Option<&'a mut dyn ArchivePort>,
     devices: Option<&'a mut dyn ArchivePort>,
@@ -623,6 +641,7 @@ pub(crate) const DEV_MOUNT_ID: u32 = 5;
 pub(crate) const DEV_MOUNT: &[u8] = b"dev";
 pub(crate) const DEV_PREFIX: &[u8] = b"dev/";
 pub(crate) const NULL_RDEV: u32 = 0;
+pub(crate) const SYSNAME_RDEV:u32=0x0001_0002;
 pub(crate) const ENTROPY_RDEV: u32 = 0x0001_0001;
 const ROOT_END: u64 = 1 << 33;
 const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
@@ -706,7 +725,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
+        Self { sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
             console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 
@@ -763,6 +782,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn begin_request(&mut self) {
+        self.proc_links.current=false;
         if let Some(tmp) = self.remote.as_deref_mut().and_then(ArchivePort::temporary) {
             tmp.begin_request();
         }
@@ -821,6 +841,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn close_released(&mut self, released: [u32; 2]) {
+        self.close_notices(released);
         for (mount, mut closed) in released.into_iter().enumerate() {
             let Ok(port) = self.mount(mount != 0) else { continue; };
             while closed != 0 {
@@ -890,6 +911,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn lookup_entry(&mut self, path: &[u8], metadata: LookupMetadata) -> Result<Node, u32> {
+        self.proc_path(path)?;
         if path.is_empty() {
             Ok(Node::Archive(File::ROOT))
         } else if path == TMP_MOUNT {
@@ -918,6 +940,23 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name, node })
     }
 
+    pub(crate) fn is_memfd(&self,node:Node,ino:u64)->bool{
+        matches!(node,Node::Tmp(t) if ino!=0 && self.sealable_inodes.get(t.0)==Some(&ino))
+    }
+
+    pub(crate) fn file_seals(&mut self, node: Node, op: u32, arg: u32) -> Result<u32, u32> {
+        let Node::Tmp(node) = node else { return Err(EINVAL); };
+        self.temp().file_seals(node, op, arg)
+    }
+
+    pub(crate) fn open_memfd(&mut self, credentials: &Credentials, flags: u32, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
+        let access = FileAccess { mode: 0o600, uid: credentials.user.effective, gid: credentials.group.effective };
+        let node = self.temp().create_unnamed(access, live)?;
+        self.temp().file_seals(node, crate::memfd::INIT, flags)?;
+        self.sealable_inodes[node.0]=self.temp().identity(node)?.1;
+        Ok(OpenTarget::File(Node::Tmp(node)))
+    }
+
     pub(crate) fn open_unnamed(&mut self, credentials: &Credentials, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
         let root = Node::Tmp(TmpNode::ROOT);
         self.change_entry(credentials, root, None)?;
@@ -933,8 +972,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn open(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, flags: u32, mode: u32,
+    fn open_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, flags: u32, mode: u32,
         live: impl Fn() -> u32, open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
         let (node, parent, requires_directory, name) = found.parts();
@@ -991,6 +1030,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if flags & O_RSYNC != 0 && !node.supports_synchronized_io(metadata.mode) {
             return Err(EINVAL);
         }
+        if let ResolvedEntry::Path(p)=found {
+            if let Some(proc_links::Target::Pipe(queue))=p.magic{
+                let end=match access{O_RDONLY=>End::Read,O_WRONLY=>End::Write,_=>return Err(crate::EOPNOTSUPP)};
+                return Ok(OpenTarget::Pipe(node,queue,end))
+            }
+        }
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
             S_IFCHR if !node.is_device_mount() => {
@@ -1017,8 +1062,12 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             _ => (),
         }
         match node {
+            Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
+                let handle=self.mount(false)?.reopen(handle,stat,flags&(O_WRONLY|O_RDWR|O_TRUNC|O_DIRECTORY))?;
+                return Ok(OpenTarget::File(Node::Remote(stat,Some(handle))));
+            }
             Node::Remote(stat, _) if node.is_device_mount() => {
-                let path = name.member()?;
+                let path = if matches!(found, ResolvedEntry::Path(p) if matches!(p.magic,Some(proc_links::Target::Console))) {b"dev/console"} else {name.member()?};
                 let flags = match access {
                     O_RDONLY | O_SEARCH => O_RDONLY,
                     O_WRONLY | O_RDWR => access,
@@ -1090,6 +1139,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let path: &[u8] = match number {
             NULL_RDEV => b"dev/null",
             ENTROPY_RDEV => b"dev/urandom",
+            SYSNAME_RDEV => b"dev/sysname",
             TTY_RDEV => {
                 if let Some(slave) = open_terminal()? {
                     let (stat, handle) = self.open_controlling_pty(slave, access)?;
@@ -1127,8 +1177,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(Node::Remote(stat, Some(handle)))
     }
 
-    pub(crate) fn bind_socket(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, live: impl Fn() -> u32,
+    fn bind_socket_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, live: impl Fn() -> u32,
     ) -> Result<(u32, u64), u32> {
         let (node, parent, directory, name) = found.parts();
         if node.is_some() {
@@ -1170,8 +1220,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn mkdir(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32, live: impl Fn() -> u32,
+    fn mkdir_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32, live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let (node, parent, _, name) = found.parts();
         if node.is_some() {
@@ -1188,8 +1238,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn make_special(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
+    fn make_special_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
         kind: SpecialFile, live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let (node, parent, directory, name) = found.parts();
@@ -1213,8 +1263,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn make_device(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
+    fn make_device_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, mode: u32,
         device: u32, live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let kind = mode & S_IFMT;
@@ -1243,8 +1293,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn symlink(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, target: &[u8], live: impl Fn() -> u32,
+    fn symlink_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, target: &[u8], live: impl Fn() -> u32,
     ) -> Result<(), u32> {
         let (node, parent, directory, name) = found.parts();
         if directory && !node.ok_or(ENOENT)?.is_directory() {
@@ -1284,6 +1334,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn read_entry_link(&mut self, found: ResolvedEntry<'_>, output: &mut [u8]) -> Result<usize, u32> {
         let node = found.existing()?;
+        if let Some(target)=self.proc_target(node)?{return self.proc_readlink(target,output)}
         let (_, _, _, name) = found.parts();
         match (node, name) {
             (Node::Tmp(node), _) => self.temp().read_link(node, output),
@@ -1295,8 +1346,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn remove(
-        &mut self, found: ResolvedEntry<'_>, credentials: &Credentials, directory: bool,
+    fn remove_inner(
+        &mut self, found: &ResolvedEntry<'_>, credentials: &Credentials, directory: bool,
     ) -> Result<(), u32> {
         let (node, parent, requires_directory, name) = found.parts();
         let node = node.ok_or(ENOENT)?;
@@ -1325,8 +1376,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn link(
-        &mut self, source: ResolvedEntry<'_>, target: ResolvedEntry<'_>, credentials: &Credentials,
+    fn link_inner(
+        &mut self, source: &ResolvedEntry<'_>, target: &ResolvedEntry<'_>, credentials: &Credentials,
     ) -> Result<(), u32> {
         let source_node = source.existing()?;
         let (_, _, _, old_name) = source.parts();
@@ -1356,8 +1407,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn rename(
-        &mut self, source: ResolvedEntry<'_>, target: ResolvedEntry<'_>, credentials: &Credentials,
+    fn rename_inner(
+        &mut self, source: &ResolvedEntry<'_>, target: &ResolvedEntry<'_>, credentials: &Credentials,
     ) -> Result<(), u32> {
         let src = source.existing()?;
         let (_, source_parent, _, old_name) = source.parts();
@@ -1458,7 +1509,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             .map(|stat| Node::Remote(stat, None))).transpose()
     }
 
-    pub(crate) fn chmod(
+    fn chmod_inner(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, mode: u32,
     ) -> Result<(), u32> {
         match node {
@@ -1489,7 +1540,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn chown(
+    fn chown_inner(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, uid: u32, gid: u32,
     ) -> Result<(), u32> {
         match node {
@@ -1506,7 +1557,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn set_times(
+    fn set_times_inner(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, times: [TimeUpdate; 2],
     ) -> Result<(), u32> {
         if times == [TimeUpdate::Omit; 2] {
@@ -1554,7 +1605,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn resize(&mut self, node: Node, length: u64, limit: &mut FileSizeLimit) -> Result<(), u32> {
+    fn resize_inner(&mut self, node: Node, length: u64, limit: &mut FileSizeLimit) -> Result<(), u32> {
         match node {
             Node::Tmp(node) if !node.is_directory() => {
                 limit.check_length(length)?;
@@ -1590,7 +1641,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn allocate(
+    fn allocate_inner(
         &mut self, node: Node, range: core::ops::Range<u64>, limit: &mut FileSizeLimit,
     ) -> Result<(), u32> {
         match self.stat(node)?.st_mode & S_IFMT {
@@ -1618,7 +1669,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_device_mount() || self.access(node)?.mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
-        let OpenTarget::File(opened) = self.open(found, credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
+        let OpenTarget::File(opened) = self.open_inner(&found, credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
             return Err(EINVAL);
         };
         let result = self.resize(opened, length, limit);
@@ -1667,7 +1718,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn pin_executable(&mut self, node: Node, object: Option<RemoteObject<'_>>) -> Result<Node, u32> {
-        let Node::Remote(stat, _) = node else { return Ok(node) };
+        let Node::Remote(stat, held) = node else { return Ok(node) };
+        if let Some(h)=held { self.retain_cwd(h); return Ok(node); }
         if node.is_device_mount() {
             return Err(EACCES);
         }
@@ -1752,6 +1804,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn stat_child(&mut self, parent: Node, name: &[u8]) -> Result<Option<Stat>, u32> {
+        self.proc_child(parent,name)?;
         match parent {
             Node::Tmp(directory) => {
                 TmpFs::check_name(name)?;
@@ -1781,6 +1834,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn walk_lookup(&mut self, parent: &LookupNode, name: &[u8], metadata: LookupMetadata) -> Result<LookupNode, u32> {
+        self.proc_child(parent.node(),name)?;
         match *parent {
             LookupNode::Temporary(TmpNode::ROOT) if name == b".." => Ok(LookupNode::Root),
             LookupNode::Temporary(node) => self.tmp_child(node, name).map(LookupNode::Temporary),
@@ -1882,7 +1936,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
     }
 
-    pub(crate) fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+    fn read_inner(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read(file, offset, output),
             Node::Remote(_, Some(_)) | Node::TmpDevice(..) | Node::RemoteDevice(..) => {
@@ -1927,7 +1981,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         Ok(())
     }
 
-    pub(crate) fn write(
+    fn write_inner(
         &mut self, node: Node, offset: u64, flags: u32, input: &[u8], limit: &mut FileSizeLimit,
     ) -> Result<(usize, u64), u32> {
         if let Some(handle) = node.remote_handle() {
@@ -1984,6 +2038,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read_dir(
         &mut self, node: Node, cursor: u64, output: &mut [u8],
     ) -> Result<(usize, u64), u32> {
+        if let Node::Remote(s,_) = node {
+            if let Some(pid)=crate::ninep::proc_fd_dir(s){ self.publish_proc(pid,true)?; }
+            else if let Some(pid)=crate::ninep::proc_directory_pid(s){ self.publish_proc(pid,false)?; }
+        }
+
         let root = match node {
             Node::Archive(file) => file.is_root(),
             Node::Remote(stat, _) => !node.is_device_mount() && stat.st_ino == File::ROOT.inode(),

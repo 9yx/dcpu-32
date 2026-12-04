@@ -507,6 +507,17 @@ impl ArchivePort for ArchiveMount<'_> {
         self.lookup_stat(path, LookupMetadata::Full)
     }
 
+    fn reopen(&mut self,handle:RemoteHandle, stat:Stat, flags:u32)->Result<RemoteHandle,u32>{
+        self.check_open_flags(flags)?;
+        let slot=self.files.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let held=self.client.hold_fid(self.file(handle)?.file.fid)?;
+        let dir=(stat.st_mode&S_IFMT==S_IFDIR).then_some(Directory::Anchor(held));
+        self.open_walked(slot,held,stat,flags,dir)
+    }
+    fn proc_fds(&mut self,pid:u32,mask:u32,exe:bool)->Result<(),u32>{
+        self.root()?;
+        self.client.proc_fds(pid,mask,exe)
+    }
     fn lookup_stat(&mut self, path: &[u8], metadata: LookupMetadata) -> Result<Stat, u32> {
         let device = self.device;
         if path.is_empty() {

@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+long syscall(long, ...);
+
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -230,6 +232,9 @@ char *crypt(const char *key, const char *salt);
 void encrypt(char block[64], int flag);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
+#ifdef _GNU_SOURCE
+int sethostname(const char *name, size_t length);
+#endif
 int gethostname(char *name, size_t namelen);
 long gethostid(void);
 char *getlogin(void);
@@ -285,6 +290,7 @@ int execvp(const char *file, char *const argv[]);
 int execve(const char *path, char *const argv[], char *const envp[]);
 int fexecve(int fd, char *const argv[], char *const envp[]);
 void _exit(int status);
+int close_range(unsigned int first, unsigned int last, int flags);
 int close(int fd);
 #define POSIX_CLOSE_RESTART 0
 int posix_close(int fd, int flags);

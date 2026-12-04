@@ -2,6 +2,7 @@
 
 /// A points to a writable `Utsname` in the calling address space.
 pub const SYSTEM_IDENTITY: u32 = 83;
+pub const DEFAULT_HOSTNAME: &[u8] = b"dcpu32";
 const FIELD_BYTES: usize = 65;
 
 #[repr(transparent)]
@@ -30,6 +31,11 @@ impl Utsname {
 
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_flattened()
+    }
+
+    pub fn set_nodename(&mut self, name: &[u8; 64]) {
+        self.0[1][..64].copy_from_slice(name);
+        self.0[1][64] = 0;
     }
 
     pub fn sysname(&self) -> &[u8] {

@@ -11,8 +11,8 @@ use crate::{
 };
 
 pub(super) struct PollRequest {
-    caller: u32,
-    process: u32,
+    pub(super) caller: u32,
+    pub(super) process: u32,
     deadline: u64,
     network_probe: Option<u64>,
     count: usize,
@@ -25,7 +25,7 @@ impl PollRequest {
         Self { caller: 0, process: 0, deadline: 0, network_probe: None, count: 0, select: false, fds: [PollFd::new(-1, 0); OPEN_MAX] }
     }
 
-    fn entries(&self) -> &[PollFd] {
+    pub(super) fn entries(&self) -> &[PollFd] {
         &self.fds[..self.count]
     }
 }
@@ -124,6 +124,9 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub fn next_poll_reply(&mut self, mut put: impl FnMut(u8)) -> Option<(u32, Message)> {
+        if let Some(reply)=self.next_ring_reply(&mut put){return Some(reply)}
+        self.refresh_linux(&mut put);
+        if let Some(reply)=self.next_linux_reply() {return Some(reply);}
         let mut waiters = self.poll_waiters;
         let mut now = None;
         while waiters != 0 {
@@ -154,7 +157,7 @@ impl<D: BlockDevice> Server<'_, D> {
             0
         };
         let poll = &self.polls[slot];
-        let Some(process) = task_slot(poll.process).map(|slot| &self.processes[slot])
+        let Some(_) = task_slot(poll.process).map(|slot| &self.processes[slot])
             .filter(|process| process.pid == poll.process)
         else {
             self.clear_poll(slot);
@@ -172,88 +175,14 @@ impl<D: BlockDevice> Server<'_, D> {
             let events = (if item.fd < 0 {
                 0
             } else {
-                let file = process.descriptors.get(item.fd as u32);
-                match file.map(|file| (file, self.files.terminal_access(file))) {
-                    Err(_) => POLLNVAL,
-                    Ok((_, Some((readable, writable)))) => {
-                        let input = match (readable, select) {
-                            (true, true) if terminal_events & POLLERR != 0 => READ_EVENTS,
-                            (true, _) => terminal_events,
-                            (false, true) => READ_EVENTS,
-                            (false, false) => 0,
-                        };
-                        let output = if writable { terminal_write } else if select { POLLOUT } else { 0 };
-                        input | output
-                    }
-                    Ok((OpenFile::Filesystem(index), None)) => {
-                        let file = self.files.file(index);
-                        if let Some(fifo) = file.fifo {
-                            self.files.pipes.get(fifo.queue).fifo_events(fifo.end)
-                        } else if let Some(mut events) = self.fs.pty_poll(file.node) {
-                            if !file.can_read() {
-                                events &= !READ_EVENTS;
-                            }
-                            if !file.can_write() {
-                                events &= !POLLOUT;
-                            } else if events & POLLHUP != 0 {
-                                // Writes to a disconnected PTY fail with EIO.
-                                events |= POLLERR;
-                            }
-                            if select {
-                                // EOF and immediate read/write errors cannot block select().
-                                if !file.can_read() || events & (POLLERR | POLLHUP) != 0 {
-                                    events |= READ_EVENTS;
-                                }
-                                if !file.can_write() || events & (POLLERR | POLLHUP) != 0 {
-                                    events |= POLLOUT;
-                                }
-                            }
-                            events
-                        } else if let Some(events) = self.fs.user_message_poll(file.node, file.can_read(), file.can_write()) {
-                            events | if select && events & (POLLERR | POLLHUP) != 0 { READ_EVENTS } else { 0 }
-                        } else {
-                            READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 }
-                        }
-                    }
-                    Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
-                    Ok((OpenFile::Socket(index), None)) if self.files.socket(index).internet.is_some() => {
-                        let handle = self.files.socket(index).internet.unwrap();
-                        watches_network = true;
-                        let events = *network_events[handle as usize].get_or_insert_with(|| {
-                            self.network.as_mut().and_then(|network| network.events(handle).ok())
-                                .unwrap_or(POLLERR | POLLHUP)
-                        });
-                        let select_error = select && events & POLLERR != 0;
-                        let select_closed = select && events & (POLLERR | POLLHUP) != 0;
-                        events | if select_error { POLLPRI } else { 0 }
-                            | if select_closed { READ_EVENTS | POLLOUT } else { 0 }
-                    }
-                    Ok((OpenFile::Socket(index), None)) => {
-                        let socket = *self.files.socket(index);
-                        let events = if socket.is_listening() {
-                            if socket.has_pending() { READ_EVENTS } else { 0 }
-                        } else if self.files.connecting(index) {
-                            0
-                        } else if let Some(packet) = self.files.packet_id(index) {
-                            self.files.packet_events(packet)
-                        } else if socket.has_error() {
-                            POLLOUT | POLLERR
-                        } else if let Some((input, output)) = socket.queues {
-                            self.files.pipes.socket_events(input, output)
-                        } else {
-                            0
-                        };
-                        // A broken stream write immediately reports its error in select().
-                        events | if select && events & POLLERR != 0 { POLLOUT } else { 0 }
-                    }
-                    Ok((OpenFile::Pipe(index, end), None)) => {
-                        let events = self.files.pipes.get(index).poll_events(end);
-                        events | match (select, end) {
-                            (true, End::Read) => POLLOUT,
-                            (true, End::Write) => READ_EVENTS,
-                            _ => 0,
-                        }
-                    }
+                let table = self.fd_groups.storage(poll.caller, poll.process);
+                let file = self.processes[table].descriptors.get(item.fd as u32);
+                if let Some(events)=file.ok().and_then(|f|self.rings.readiness(f,&mut self.fs)){events}
+                else if let Some(id) = file.ok().and_then(|f| self.files.linux_id(f)) {
+                    self.linux.events(id, poll.caller, self.poll_clock,&self.fs.notices)
+                } else {
+                    file_events(file, &mut self.files, &mut self.fs, &mut self.network, select,
+                        terminal_events, terminal_write, &mut network_events, &mut watches_network)
                 }
             }) & (item.events | extras);
             bytes.copy_from_slice(&events.to_le_bytes());
@@ -287,5 +216,130 @@ impl<D: BlockDevice> Server<'_, D> {
             Ok(()) => [0, ready, 0, 0],
             Err(errno) => [errno, 0, 0, 0],
         })
+    }
+}
+
+pub(super) fn file_events<D: BlockDevice>(
+    file: Result<OpenFile, u32>,
+    files: &mut crate::descriptors::OpenFiles,
+    fs: &mut crate::filesystem::FileSystem<'_, D>,
+    network: &mut Option<&mut dyn super::NetworkPort>,
+    select: bool,
+    terminal_events: i16,
+    terminal_write: i16,
+    network_events: &mut [Option<i16>; 32],
+    watches_network: &mut bool,
+) -> i16 {
+    match file.map(|file| (file, files.terminal_access(file))) {
+        Err(_) => POLLNVAL,
+        Ok((_, Some((readable, writable)))) => {
+            let input = match (readable, select) {
+                (true, true) if terminal_events & POLLERR != 0 => READ_EVENTS,
+                (true, _) => terminal_events,
+                (false, true) => READ_EVENTS,
+                (false, false) => 0,
+            };
+            let output = if writable {
+                terminal_write
+            } else if select {
+                POLLOUT
+            } else {
+                0
+            };
+            input | output
+        }
+        Ok((OpenFile::Filesystem(index), None)) => {
+            let file = files.file(index);
+            if let Some(fifo) = file.fifo {
+                files.pipes.get(fifo.queue).fifo_events(fifo.end)
+            } else if let Some(mut events) = fs.pty_poll(file.node) {
+                if !file.can_read() {
+                    events &= !READ_EVENTS;
+                }
+                if !file.can_write() {
+                    events &= !POLLOUT;
+                } else if events & POLLHUP != 0 {
+                    // Writes to a disconnected PTY fail with EIO.
+                    events |= POLLERR;
+                }
+                if select {
+                    // EOF and immediate read/write errors cannot block select().
+                    if !file.can_read() || events & (POLLERR | POLLHUP) != 0 {
+                        events |= READ_EVENTS;
+                    }
+                    if !file.can_write() || events & (POLLERR | POLLHUP) != 0 {
+                        events |= POLLOUT;
+                    }
+                }
+                events
+            } else if let Some(events) =
+                fs.user_message_poll(file.node, file.can_read(), file.can_write())
+            {
+                events
+                    | if select && events & (POLLERR | POLLHUP) != 0 {
+                        READ_EVENTS
+                    } else {
+                        0
+                    }
+            } else {
+                READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 }
+            }
+        }
+        Ok((OpenFile::Console(..), None)) => unreachable!("console access mode"),
+        Ok((OpenFile::Socket(index), None)) if files.socket(index).internet.is_some() => {
+            let handle = files.socket(index).internet.unwrap();
+            *watches_network = true;
+            let events = *network_events[handle as usize].get_or_insert_with(|| {
+                network
+                    .as_mut()
+                    .and_then(|network| network.events(handle).ok())
+                    .unwrap_or(POLLERR | POLLHUP)
+            });
+            let select_error = select && events & POLLERR != 0;
+            let select_closed = select && events & (POLLERR | POLLHUP) != 0;
+            events
+                | if select_error { POLLPRI } else { 0 }
+                | if select_closed {
+                    READ_EVENTS | POLLOUT
+                } else {
+                    0
+                }
+        }
+        Ok((OpenFile::Socket(index), None)) => {
+            let socket = *files.socket(index);
+            let events = if socket.is_listening() {
+                if socket.has_pending() {
+                    READ_EVENTS
+                } else {
+                    0
+                }
+            } else if files.connecting(index) {
+                0
+            } else if let Some(packet) = files.packet_id(index) {
+                files.packet_events(packet)
+            } else if socket.has_error() {
+                POLLOUT | POLLERR
+            } else if let Some((input, output)) = socket.queues {
+                files.pipes.socket_events(input, output)
+            } else {
+                0
+            };
+            // A broken stream write immediately reports its error in select().
+            events
+                | if select && events & POLLERR != 0 {
+                    POLLOUT
+                } else {
+                    0
+                }
+        }
+        Ok((OpenFile::Pipe(index, end), None)) => {
+            let events = files.pipes.get(index).poll_events(end);
+            events
+                | match (select, end) {
+                    (true, End::Read) => POLLOUT,
+                    (true, End::Write) => READ_EVENTS,
+                    _ => 0,
+                }
+        }
     }
 }

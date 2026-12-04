@@ -1,0 +1,7 @@
+#ifndef _DCPU32_LINUX_MEMFD_H
+#define _DCPU32_LINUX_MEMFD_H
+#define MFD_CLOEXEC 0x01U
+#define MFD_ALLOW_SEALING 0x02U
+#define MFD_NOEXEC_SEAL 0x08U
+#define MFD_EXEC 0x10U
+#endif

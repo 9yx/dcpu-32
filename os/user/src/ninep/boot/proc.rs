@@ -21,6 +21,12 @@ pub(super) type SnapshotRows = [ProcessStatus; MAX_TASKS];
 pub enum ProcNode {
     Root,
     Process(u32),
+    FileDescriptors(u32),
+    Descriptor(u32,u8),
+    Executable(u32),
+    Namespaces(u32),
+    UtsLink(u32),
+    UtsHandle(u32),
     Status(u32),
     Maps(u32),
     Stat(u32),
@@ -31,6 +37,7 @@ pub enum ProcNode {
 }
 
 pub(super) struct ProcSources<'a> {
+    pub descriptor_views: [(u32,u32,bool); MAX_TASKS],
     pub snapshot: Snapshot,
     pub accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
     pub rows: RefCell<&'a mut SnapshotRows>,
@@ -60,10 +67,23 @@ impl ProcExport<'_> {
         self.with_snapshot(|rows| rows.iter().copied().find(|row| row.pid == pid).ok_or(ENOENT))
     }
 
+    fn descriptor_view(&self, pid: u32) -> Result<(u32,bool),u32> {
+        let (owner,mask,exe)=self.0.as_ref().ok_or(ENOENT)?.descriptor_views[dcpu32_os_abi::task_slot(pid).ok_or(ENOENT)?];
+        Ok(if owner == pid {(mask,exe)} else {(0,false)})
+    }
+
     fn check(&self, node: ProcNode) -> Result<(), u32> {
         match node {
             ProcNode::Root | ProcNode::SelfLink | ProcNode::CpuInfo | ProcNode::MemInfo => Ok(()),
-            ProcNode::Process(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
+            ProcNode::Descriptor(pid,fd) => {
+                self.status(pid)?;
+                if self.descriptor_view(pid)?.0 & (1u32<<fd)!=0 {Ok(())} else {Err(ENOENT)}
+            }
+            ProcNode::Executable(pid) => {
+                self.status(pid)?;
+                if self.descriptor_view(pid)?.1 {Ok(())} else {Err(ENOENT)}
+            }
+            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
         }
     }
 }
@@ -90,12 +110,26 @@ impl Tree for ProcExport<'_> {
                 self.status(pid)?;
                 match name {
                     b".." => Ok(ProcNode::Root),
+                    b"fd" => Ok(ProcNode::FileDescriptors(pid)),
+                    b"exe" => {let n=ProcNode::Executable(pid);self.check(n)?;Ok(n)},
+                    b"ns" => Ok(ProcNode::Namespaces(pid)),
                     b"stat" => Ok(ProcNode::Stat(pid)),
                     b"maps" => Ok(ProcNode::Maps(pid)),
                     b"cmdline" => Ok(ProcNode::Cmdline(pid)),
                     b"status" => Ok(ProcNode::Status(pid)),
                     _ => Err(ENOENT),
                 }
+            }
+            ProcNode::FileDescriptors(pid) => {
+                if name==b".." {return Ok(ProcNode::Process(pid))}
+                if name.is_empty() || (name.len()>1 && name[0]==b'0') || !name.iter().all(u8::is_ascii_digit) {return Err(ENOENT)}
+                let fd=core::str::from_utf8(name).ok().and_then(|n|n.parse::<u8>().ok()).filter(|&n|n<32).ok_or(ENOENT)?;
+                let node=ProcNode::Descriptor(pid,fd);
+                self.check(node)?;Ok(node)
+            }
+            ProcNode::Namespaces(pid) => {
+                self.status(pid)?;
+                match name { b".." => Ok(ProcNode::Process(pid)), b"uts" => Ok(ProcNode::UtsLink(pid)), b".uts-handle" => Ok(ProcNode::UtsHandle(pid)), _ => Err(ENOENT) }
             }
             other => { self.check(other)?; Err(ENOTDIR) }
         }
@@ -104,6 +138,12 @@ impl Tree for ProcExport<'_> {
     fn qid(&self, node: ProcNode) -> Qid {
         let (kind, path) = match node {
             ProcNode::Root => (DT_DIR, 0),
+            ProcNode::FileDescriptors(pid) => (DT_DIR, (1<<41) | u64::from(pid)),
+            ProcNode::Descriptor(pid,fd) => (DT_LNK, (1<<42) | u64::from(fd)<<32 | u64::from(pid)),
+            ProcNode::Executable(pid) => (DT_LNK, (1<<43) | u64::from(pid)),
+            ProcNode::Namespaces(pid) => (DT_DIR, (1 << 38) | u64::from(pid)),
+            ProcNode::UtsLink(pid) => (DT_LNK, (1 << 39) | u64::from(pid)),
+            ProcNode::UtsHandle(pid) => (DT_REG, (1 << 40) | u64::from(pid)),
             ProcNode::Stat(pid) => (DT_REG, (1 << 37) | u64::from(pid)),
             ProcNode::Maps(pid) => (DT_REG, (1 << 36) | u64::from(pid)),
             ProcNode::Cmdline(pid) => (DT_REG, (1 << 35) | u64::from(pid)),
@@ -118,14 +158,21 @@ impl Tree for ProcExport<'_> {
 
     fn stat(&self, node: ProcNode) -> Stat {
         let mode = match node {
-            ProcNode::SelfLink => S_IFLNK | 0o777,
-            ProcNode::Root | ProcNode::Process(_) => S_IFDIR | 0o555,
+            ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::UtsLink(_) => S_IFLNK | 0o777,
+            ProcNode::Root | ProcNode::Process(_) | ProcNode::FileDescriptors(_) | ProcNode::Namespaces(_) => S_IFDIR | 0o555,
             _ => S_IFREG | 0o444,
         };
         Stat::device(PROC_DEVICE, self.qid(node).path, mode)
     }
 
     fn getattr(&self, node: ProcNode) -> Result<Stat, u32> {
+        if let ProcNode::Namespaces(pid) | ProcNode::FileDescriptors(pid) = node {
+            let row=self.status(pid)?;
+            let mut stat=self.stat(node);
+            stat.st_mode=S_IFDIR|0o500;
+            stat.st_uid=row.euid; stat.st_gid=row.egid;
+            return Ok(stat);
+        }
         self.check(node)?;
         Ok(self.stat(node))
     }
@@ -140,6 +187,10 @@ impl Tree for ProcExport<'_> {
 
     fn read_link(&mut self, node: ProcNode, output: &mut [u8]) -> Result<usize, u32> {
         self.check(node)?;
+        if matches!(node, ProcNode::UtsLink(_)) {
+            let target=b".uts-handle";
+            let n=output.len().min(target.len()); output[..n].copy_from_slice(&target[..n]); return Ok(n);
+        }
         if !matches!(node, ProcNode::SelfLink) { return Err(EINVAL); }
         let pid = (self.0.as_ref().ok_or(ENOENT)?.viewer)()?;
         let mut name = [0; 10];
@@ -152,7 +203,7 @@ impl Tree for ProcExport<'_> {
 
     fn open(&mut self, node: ProcNode, flags: u32) -> Result<(), u32> {
         self.check(node)?;
-        let directory = matches!(node, ProcNode::Root | ProcNode::Process(_));
+        let directory = matches!(node, ProcNode::Root | ProcNode::Process(_) | ProcNode::FileDescriptors(_) | ProcNode::Namespaces(_));
         if !directory && flags & (O_DIRECTORY | O_SEARCH) != 0 {
             return Err(ENOTDIR);
         }
@@ -215,7 +266,7 @@ impl Tree for ProcExport<'_> {
                     write!(writer, "MemTotal: {total:8} kB\nMemFree:  {free:8} kB\n",
                            total = total * kib, free = free * kib)
                 }
-                ProcNode::SelfLink => return Err(EINVAL),
+                ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::UtsHandle(_) => return Err(EINVAL),
                 dir => { self.check(dir)?; return Err(EISDIR); }
             }.map_err(|_| EIO)?;
             capacity - writer.0.len()
@@ -251,10 +302,27 @@ impl Tree for ProcExport<'_> {
             ProcNode::Process(pid) => {
                 self.status(pid)?;
                 for (i, (child, name)) in [(ProcNode::Status(pid), b"status".as_slice()),
-                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat")].into_iter().enumerate() {
+                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat"), (ProcNode::Namespaces(pid), b"ns"), (ProcNode::FileDescriptors(pid), b"fd"), (ProcNode::Executable(pid), b"exe")].into_iter().enumerate() {
                     let next = i as u64 + 1;
-                    if next > offset && !emit(DirectoryEntry { qid: self.qid(child), next, kind: DT_REG, name }) { break; }
+                    if matches!(child,ProcNode::Executable(_)) && !self.descriptor_view(pid)?.1 {continue}
+                    if next > offset && !emit(DirectoryEntry { qid: self.qid(child), next, kind: match child { ProcNode::Namespaces(_)|ProcNode::FileDescriptors(_)=>DT_DIR,ProcNode::Executable(_)=>DT_LNK,_=>DT_REG }, name }) { break; }
                 }
+            }
+            ProcNode::FileDescriptors(pid) => {
+                self.status(pid)?;
+                let (mask,_) = self.descriptor_view(pid)?;
+                for fd in 0u8..32 {
+                    let next=u64::from(fd)+1;
+                    if next<=offset || mask&(1<<fd)==0 {continue}
+                    let mut name=[0u8;2];let mut writer=Bytes(&mut name);
+                    write!(writer,"{fd}").map_err(|_|EIO)?;
+                    let n=2-writer.0.len();
+                    if !emit(DirectoryEntry{qid:self.qid(ProcNode::Descriptor(pid,fd)),next,kind:DT_LNK,name:&name[..n]}){break}
+                }
+            }
+            ProcNode::Namespaces(pid) => {
+                self.status(pid)?;
+                if offset == 0 { emit(DirectoryEntry{qid:self.qid(ProcNode::UtsLink(pid)), next:1,kind:DT_LNK,name:b"uts"}); }
             }
             other => { self.check(other)?; return Err(ENOTDIR); }
         }

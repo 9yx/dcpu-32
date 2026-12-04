@@ -314,6 +314,10 @@ pub(crate) const IPV6_MEMBERSHIP_BYTES: usize = 20;
 pub(crate) const SOCKET_IPV4_MEMBERSHIP: u32 = 187;
 pub(crate) const MKNOD_DEVICE_AT: u32 = 188;
 pub(crate) const FILE_USAGE: u32 = 189;
+pub(crate) const PIDFD_OPEN: u32 = 224;
+pub(crate) const PIDFD_TARGET: u32 = 225;
+pub(crate) const CLOSE_RANGE: u32 = 210;
+pub(crate) const FILE_TRANSFER: u32 = 211;
 pub(crate) const IPV4_MEMBERSHIP_BYTES: usize = 8;
 pub(crate) const PTY_NAME: u32 = 0;
 pub(crate) const PTY_GRANT: u32 = 1;
@@ -362,3 +366,28 @@ const _: () = assert!(AT_PAIR_HEADER + 2 * (PATH_MAX - 1) <= dcpu32_os_abi::IO_B
 pub(crate) const READ_REGULAR: u32 = 1 << 31;
 // Buffered reads from pipes and terminals complete in one request.
 pub(crate) const READ_PIPE: u32 = 1 << 30;
+
+pub(crate) const LINUX_EVENTFD:u32=212;
+pub(crate) const LINUX_TIMERFD:u32=213;
+pub(crate) const LINUX_TIMER_SET:u32=214;
+pub(crate) const LINUX_TIMER_GET:u32=215;
+pub(crate) const LINUX_SIGNALFD:u32=216;
+pub(crate) const LINUX_EPOLL_CREATE:u32=217;
+pub(crate) const LINUX_EPOLL_CTL:u32=218;
+pub(crate) const LINUX_EPOLL_FETCH:u32=219;
+
+pub(crate) const MEMFD_CREATE: u32 = 230;
+
+pub(crate) const INOTIFY_INIT:u32=235;
+pub(crate) const INOTIFY_ADD:u32=236;
+pub(crate) const INOTIFY_REMOVE:u32=237;
+
+pub(crate) const UTS_UNSHARE:u32=226;
+pub(crate) const UTS_SETNS:u32=227;
+pub(crate) const UTS_UNAME:u32=228;
+pub(crate) const UTS_SETHOSTNAME:u32=229;
+
+pub(crate) const CLONE_THREAD_START:u32=231;
+
+pub(crate) const URING_BIND:u32=238;
+pub(crate) const URING_OP:u32=239;

@@ -67,6 +67,7 @@ impl TmpNode {
 
 #[derive(Clone, Copy)]
 struct Inode {
+    seals: Option<u32>,
     allocated: bool,
     links: u32,
     number: u64,
@@ -78,7 +79,7 @@ struct Inode {
 
 impl Inode {
     const EMPTY: Self = Self {
-        allocated: false, links: 0, number: 0, access: FileAccess::root(0), device: 0, size: 0,
+        seals: None, allocated: false, links: 0, number: 0, access: FileAccess::root(0), device: 0, size: 0,
         times: [Timespec::new(0, 0); 3],
     };
     const ROOT: Self = Self { number: 1, access: FileAccess::root(S_IFDIR | 0o777), ..Self::EMPTY };
@@ -515,6 +516,35 @@ impl<'a> TmpFs<'a> {
         Ok(&output[mount_start..])
     }
 
+    pub(crate) fn file_seals(&mut self, node: TmpNode, op: u32, arg: u32) -> Result<u32, u32> {
+        use crate::memfd::*;
+        let inode = self.inode_mut(node);
+        match op {
+            INIT if inode.links == 0 && inode.access.mode & S_IFMT == S_IFREG && inode.seals.is_none() => {
+                validate_flags(arg)?;
+                let nx = arg & MFD_NOEXEC_SEAL != 0;
+                let seals = if nx { F_SEAL_EXEC } else if arg & MFD_ALLOW_SEALING == 0 { F_SEAL_SEAL } else { 0 };
+                inode.seals = Some(seals);
+                inode.access.mode = S_IFREG | if nx { 0o666 } else { 0o777 };
+                Ok(seals)
+            }
+            F_GET_SEALS => inode.seals.ok_or(EINVAL),
+            F_ADD_SEALS => {
+                let seals = merged(inode.seals.ok_or(EINVAL)?, arg, inode.access.mode & 0o111 != 0)?;
+                inode.seals = Some(seals);
+                Ok(seals)
+            }
+            _ => Err(EINVAL)
+        }
+    }
+
+    pub(crate) fn check_chmod(&self, node: TmpNode, mode: u32) -> Result<(), u32> {
+        let inode = self.inode(node);
+        if inode.seals.unwrap_or(0) & crate::memfd::F_SEAL_EXEC != 0
+            && (inode.access.mode ^ mode) & 0o111 != 0 { return Err(EPERM); }
+        Ok(())
+    }
+
     pub(crate) fn resize(&mut self, node: TmpNode, length: u64, now: Timespec) -> Result<(), u32> {
         self.set_size(node, length, now)?;
         self.inode_mut(node).access.mode &= !SET_ID;
@@ -529,6 +559,10 @@ impl<'a> TmpFs<'a> {
         if matches!(self.inode(node).access.mode & S_IFMT, S_IFBLK | S_IFCHR) {
             return Err(EINVAL);
         }
+        let inode = self.inode(node);
+        let seals = inode.seals.unwrap_or(0);
+        if (length < inode.size as u64 && seals & crate::memfd::F_SEAL_SHRINK != 0)
+            || (length > inode.size as u64 && seals & crate::memfd::F_SEAL_GROW != 0) { return Err(EPERM); }
         if length > FILE_BYTES as u64 {
             return Err(EFBIG);
         }
@@ -588,6 +622,10 @@ impl<'a> TmpFs<'a> {
             return Ok((0, offset));
         }
         let start = if append { self.nodes[node.0].size as u64 } else { offset };
+        let seals = self.nodes[node.0].seals.unwrap_or(0);
+        if seals & crate::memfd::WRITE_SEALS != 0
+            || (seals & crate::memfd::F_SEAL_GROW != 0
+                && start.saturating_add(bytes.len() as u64) > self.nodes[node.0].size as u64) { return Err(EPERM); }
         if start >= FILE_BYTES as u64 {
             return Err(EFBIG);
         }

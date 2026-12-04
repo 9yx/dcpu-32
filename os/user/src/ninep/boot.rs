@@ -101,7 +101,7 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
         viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
-        self.proc = ProcExport(Some(proc::ProcSources { snapshot, accounting, rows: RefCell::new(rows), map, cmdline, viewer, memory }));
+        self.proc = ProcExport(Some(proc::ProcSources { descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map, cmdline, viewer, memory }));
         self.case_insensitive = case_insensitive;
         self
     }
@@ -274,6 +274,17 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     fn create(&mut self, node: Self::Node, request: Create<'_>) -> Result<Self::Node, u32> {
         self.protect_mounts(node, request.name)?;
         remap!(self, node, create, request)
+    }
+
+    fn proc_fds(&mut self, pid:u32, mask:u32, exe:bool) -> Result<(),u32> {
+        let slot=dcpu32_os_abi::task_slot(pid).ok_or(crate::EINVAL)?;
+        let sources=self.proc.0.as_mut().ok_or(ENOENT)?;
+        sources.descriptor_views[slot]=(pid,mask,exe);
+        Ok(())
+    }
+
+    fn file_seals(&mut self, node: Self::Node, op: u32, arg: u32) -> Result<u32, u32> {
+        visit!(self, node, file_seals, op, arg)
     }
 
     fn create_unnamed(&mut self, node: Self::Node, mode: u32, uid: u32, gid: u32) -> Result<Self::Node, u32> {

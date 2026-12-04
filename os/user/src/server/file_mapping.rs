@@ -105,6 +105,11 @@ impl<D: BlockDevice> Server<'_, D> {
         self
     }
 
+    pub const fn with_writable_mapping_leases(mut self, query: fn(u64) -> Result<u64, u32>) -> Self {
+        self.writable_mapping_leases = query;
+        self
+    }
+
     pub const fn with_active_write_times(mut self, collect: fn(u64) -> Result<u64, u32>) -> Self {
         self.active_write_times = collect;
         self
@@ -212,7 +217,7 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub(super) fn map_shared_request(
-        &mut self, slot: usize, caller: u32, fd: u32, request: SharedMapRequest,
+        &mut self, slot: usize, caller: u32, fd: u32, mut request: SharedMapRequest,
     ) -> Result<u32, u32> {
         if request.length == 0 || request.flags & !MAP_FIXED != 0
             || request.offset % u64::from(PAGE_SIZE) != 0
@@ -233,9 +238,16 @@ impl<D: BlockDevice> Server<'_, D> {
             return Err(EACCES);
         }
         let (index, stat) = self.mapping_file(slot, fd)?;
+        if self.rings.contains(OpenFile::Filesystem(index)) {
+            if request.length > PAGE_SIZE {return Err(EINVAL)}
+            request.offset=match request.offset {crate::io_uring::SQ_RING | crate::io_uring::CQ_RING => 0, crate::io_uring::SQES => u64::from(PAGE_SIZE), _=>return Err(EINVAL)};
+        }
         let description = *self.files.file_ref(index);
         let node = description.node;
-        let max_write = description.can_write();
+        let sealed = self.fs.is_memfd(node, stat.st_ino) &&
+            self.fs.file_seals(node, crate::memfd::F_GET_SEALS, 0)? & crate::memfd::WRITE_SEALS != 0;
+        if writable && sealed { return Err(crate::EPERM); }
+        let max_write = description.can_write() && !sealed;
         let rounded = request.length.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
         if request.flags & MAP_FIXED != 0
             && (request.address < START || request.address % PAGE_SIZE != 0

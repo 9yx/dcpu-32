@@ -145,6 +145,7 @@ pub enum MulticastGroup {
 }
 
 pub trait NetworkPort {
+    fn route(&mut self, _request: &[u8], _reply: &mut [u8]) -> Result<usize,u32> { Err(crate::ENODEV) }
     fn interface(&mut self) -> Result<Option<crate::socket::InterfaceInfo>, u32>;
     /// Returns a handle in the range 0..32 until the last descriptor releases it.
     fn open(&mut self, kind: InternetSocket) -> Result<u8, u32>;

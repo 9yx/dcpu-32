@@ -2,6 +2,7 @@
 #define _DCPU32_SYS_STAT_H
 
 #include <sys/types.h>
+#include <linux/stat.h>
 #include <time.h>
 
 struct stat {
@@ -60,6 +61,7 @@ struct stat {
 #ifdef __cplusplus
 extern "C" {
 #endif
+int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *output);
 int stat(const char *path, struct stat *output);
 int lstat(const char *path, struct stat *output);
 int fstat(int fd, struct stat *output);

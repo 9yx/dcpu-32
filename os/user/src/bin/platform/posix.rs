@@ -140,6 +140,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_shared_leases(dcpu32_user::vm::shared_leases_caller)
         .with_write_times_ack(dcpu32_user::vm::acknowledge_write_times)
         .with_released_write_times(dcpu32_user::vm::released_write_times)
+        .with_writable_mapping_leases(dcpu32_user::vm::writable_mapping_leases)
         .with_active_write_times(dcpu32_user::vm::active_write_times)
         .with_mapped_write_range(dcpu32_user::vm::mapped_write_range)
         .with_terminal_foreground(terminal_foreground)
@@ -249,8 +250,8 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             return 1;
         }
         let thread_reply = match event {
-            ServerEvent::Call(caller, request) => server.thread_request(
-                caller, request, dcpu32_user::start_caller_thread, dcpu32_user::exit_caller_thread,
+            ServerEvent::Call(caller, request) => server.thread_request_for_process(
+                caller, process, request, dcpu32_user::start_caller_thread, dcpu32_user::exit_caller_thread,
             ),
             _ => None,
         };

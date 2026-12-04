@@ -18,6 +18,8 @@ pub use message::{
     sendmsg_with_rights, ReceivedMessage,
 };
 #[cfg(target_arch = "dcpu32")]
+pub use message::sendmsg_netlink;
+#[cfg(target_arch = "dcpu32")]
 pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_internet, sendmsg_to_raw};
 #[cfg(target_arch = "dcpu32")]
 use crate::{
@@ -129,6 +131,7 @@ pub(crate) fn with_internet_bytes<T>(address: SocketAddr, access: impl FnOnce(&[
 #[derive(Clone, Copy)]
 pub(crate) enum DatagramAddress {
     Unix(UnixAddress),
+    Netlink(crate::netlink::Address),
     Internet(SocketAddr),
 }
 
@@ -137,6 +140,7 @@ impl DatagramAddress {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, u32> {
         match bytes.get(..2).map(|family| u16::from_le_bytes([family[0], family[1]]) as i32) {
             Some(AF_INET | AF_INET6) => decode_internet(bytes).map(Self::Internet),
+            Some(crate::netlink::AF_NETLINK) => crate::netlink::Address::decode(bytes).map(Self::Netlink),
             Some(AF_UNIX) => UnixAddress::decode(bytes).map(Self::Unix),
             _ => Err(EAFNOSUPPORT),
         }
@@ -145,6 +149,7 @@ impl DatagramAddress {
     pub(crate) fn with_bytes<T>(self, access: impl FnOnce(&[u8]) -> T) -> T {
         match self {
             Self::Unix(address) => access(address.bytes()),
+            Self::Netlink(address) => access(&address.bytes()),
             Self::Internet(address) => with_internet_bytes(address, access),
         }
     }
@@ -152,7 +157,7 @@ impl DatagramAddress {
     fn unix(self) -> Result<UnixAddress, u32> {
         match self {
             Self::Unix(address) => Ok(address),
-            Self::Internet(_) => Err(EAFNOSUPPORT),
+            _ => Err(EAFNOSUPPORT),
         }
     }
 

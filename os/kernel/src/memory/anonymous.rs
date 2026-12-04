@@ -55,6 +55,23 @@ impl ForkMemory {
         true
     }
 
+    pub(super) fn writable_mapping_leases(&self, ram: Ram, leases: u64, roots: &[u32]) -> u64 {
+        let mut found = 0;
+        for (i, &root) in roots.iter().enumerate() {
+            if root == 0 || roots[..i].contains(&root) { continue; }
+            let tables = Tables { ram: Ram { base: ram.base, limit: ram.limit }, root };
+            for directory in Tables::directories(&(START..END)) {
+                let Some(tags) = tables.table(directory).and_then(|t| self.frames.grant_table(t)) else { continue; };
+                for i in 0..ENTRIES {
+                    let grant = ram.grant(Some(tags), i);
+                    if !grant.read_only() { found |= grant.lease_bit() & leases; }
+                    if found == leases { return found; }
+                }
+            }
+        }
+        found
+    }
+
     pub(super) fn begin_write_sync_in(&mut self, base: usize, leases: u64, roots: &[u32]) -> u64 {
         let (written, pending) = self.frames.begin_write_sync(leases);
         if written != 0 {

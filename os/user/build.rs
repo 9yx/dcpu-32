@@ -4,7 +4,7 @@ use std::{env, fmt::Write, fs, path::{Path, PathBuf}, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     configuration_names(&out);
-    let sources = [("src/ffi/jump.s", "jump.o"), ("src/ffi/errno.s", "errno.o")];
+    let sources = [("src/ffi/jump.s", "jump.o"), ("src/ffi/errno.s", "errno.o"), ("src/ffi/clone.s", "clone.o")];
     for (source, _) in sources {
         println!("cargo:rerun-if-changed={source}");
     }

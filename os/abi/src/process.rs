@@ -1,6 +1,11 @@
 //! Bounded process status snapshot shared by the kernel and guest.
 use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 
+/// Query a generation-sensitive process ID. B=0 while running, 1 when zombie.
+pub const PIDFD_STATE: u32 = 120;
+/// A=stable target PID, B=signo, C=optional siginfo_t in the caller's address space.
+pub const PIDFD_SIGNAL: u32 = 121;
+
 pub const SNAPSHOT: u32 = 68;
 /// Aggregate allocatable and currently free physical pages, in B and C.
 pub const MEMORY_PAGES: u32 = 241;

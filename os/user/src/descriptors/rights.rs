@@ -124,6 +124,11 @@ impl Descriptors {
 }
 
 impl OpenFiles {
+    pub(crate) fn queued_right(&self, file: OpenFile) -> bool {
+        self.rights.packets(self.rights.live).map(|p| &p.rights)
+            .chain(self.packets.all_rights()).any(|rights| rights.files().contains(&file))
+    }
+
     pub(crate) fn rights_full(&self) -> bool {
         self.rights.live == u32::MAX
     }

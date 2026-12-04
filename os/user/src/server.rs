@@ -33,6 +33,15 @@ use dcpu32_os_abi::signal::{SIGPIPE, SIGTTIN, SIGTTOU, SIGWINCH, SIGXFSZ};
 pub use crate::filesystem::{ArchivePort, LookupMetadata, RemoteHandle};
 
 mod ipc_snapshot;
+mod linux_fd;
+mod io_uring;
+mod uts;
+mod fs_context;
+mod file_transfer;
+mod route_socket;
+mod memfd;
+mod proc_links;
+mod fd_groups;
 mod file_usage;
 mod locks;
 mod message_queues;
@@ -93,6 +102,7 @@ struct AcceptRequest {
 }
 
 struct ProcessFiles {
+    image:Option<Node>,
     pid: u32,
     alive: bool,
     descriptors: Descriptors,
@@ -104,6 +114,7 @@ struct ProcessFiles {
 impl ProcessFiles {
     const fn new() -> Self {
         Self {
+            image:None,
             pid: 0,
             alive: false,
             descriptors: Descriptors::new(),
@@ -148,6 +159,7 @@ struct TaskTransfer {
     pathname: Pathname,
     exec: ExecTransfer,
     fifo_wait: Option<FifoOpenWait>,
+    file_wait: Option<file_transfer::Pending>,
     lock_wait: Option<locks::LockWait>,
     pipe: PipeState,
     stream_deadline: Option<u64>,
@@ -159,7 +171,7 @@ impl TaskTransfer {
     const fn new() -> Self {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
-            fifo_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None,
+            fifo_wait: None, file_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None,
         }
     }
 
@@ -172,6 +184,7 @@ impl TaskTransfer {
         self.stream_deadline = None;
         self.clear_internet_wait(files);
         self.clear_socket_wait(files);
+        if let Some(wait) = self.file_wait.take() { wait.release(files); }
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
         }
@@ -201,7 +214,12 @@ impl TaskTransfer {
 /// Descriptors and working directories belong to the process.
 /// Multipart transfers belong to the authenticated task.
 pub struct Server<'a, D: BlockDevice = NoDisk> {
+    linux: linux_fd::LinuxFds,
+    rings: io_uring::Rings,
+    uts: uts::UtsNamespaces,
     processes: [ProcessFiles; MAX_TASKS],
+    fd_groups: fd_groups::FdGroups,
+    fs_groups: fd_groups::FdGroups,
     transfers: [TaskTransfer; MAX_TASKS],
     files: OpenFiles,
     fork_caller: fn(u32) -> Result<u32, u32>,
@@ -212,6 +230,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     shared_leases: file_mapping::SharedLeases,
     acknowledge_write_times: fn(u64) -> Result<(), u32>,
     released_write_times: fn(u64) -> Result<u64, u32>,
+    writable_mapping_leases: fn(u64) -> Result<u64, u32>,
     active_write_times: fn(u64) -> Result<u64, u32>,
     mapped_write_range: fn(u32) -> Result<core::ops::Range<u32>, u32>,
     mapping_write_deadline: Option<u64>,
@@ -278,6 +297,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             shared_leases: |_, _, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
+            writable_mapping_leases: |_| Err(crate::ENOTSUP),
             active_write_times: |_| Err(ENOSYS),
             mapped_write_range: |_| Err(ENOSYS),
             mapping_write_deadline: None,
@@ -296,7 +316,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_uart_config: |_| {},
             terminal_events: |_| Err(crate::EOPNOTSUPP),
             scratch,
+            linux: linux_fd::LinuxFds::new(),
+            rings: io_uring::Rings::new(),
+            uts: uts::UtsNamespaces::new(),
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
+            fd_groups: fd_groups::FdGroups::new(),
+            fs_groups: fd_groups::FdGroups::new(),
             transfers: [const { TaskTransfer::new() }; MAX_TASKS],
             files: OpenFiles::new(),
             fork_caller,
@@ -427,6 +452,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if reply[0] == 0 {
             if exec {
                 self.reset_process_transfers(caller);
+                self.reset_fd_members(caller, true);
+                self.reset_fs_members(caller,true);
+                self.uts.reset(caller,true);
                 self.finish_file_releases();
             }
             if let Some(queues) = &mut self.named_queues {
@@ -508,13 +536,29 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.shared_exec_prepared = None;
         self.fs.begin_request();
         self.terminal.service_output(&mut put);
-        let reply = self.dispatch_request(caller, process, request, &mut put, get);
+        if matches!(request[0] & 0xffff, LINUX_EPOLL_FETCH | POLL) && self.linux.epolls_active() {
+            self.refresh_linux(&mut put);
+        }
+        self.activate_fds(caller, process);
+        self.activate_fs(caller,process);
+        let reply=match self.prepare_sysname(caller,process,request) {
+            Ok(group)=>{
+                let result=self.dispatch_request(caller,process,request,&mut put,get);
+                if let Some(group)=group.filter(|_|result.is_some_and(|r|r[0]==0)){self.commit_sysname(group);}
+                result
+            },
+            Err(errno)=>Some([errno,0,0,0]),
+        };
+        self.restore_fds();
+        self.restore_fs();
         self.terminal.service_output(&mut put);
         self.finish_file_releases();
+        self.refresh_linux(&mut put);
         reply
     }
 
     fn finish_file_releases(&mut self) {
+        self.sweep_rings();
         self.files.collect_socket_rights();
         self.close_released_files();
     }
@@ -524,6 +568,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.fs.close_pty_masters(self.files.take_closed_pty_masters(), |id| {
             let _ = control(0, [dcpu32_os_abi::terminal::HANGUP, id, 0, 0]);
         });
+        self.files.drain_closed_tmp(|i,w|self.fs.close_tmp_notice(i,w));
         self.fs.close_released(self.files.take_closed_remote());
         let mut closed = self.files.take_closed_network();
         if let Some(network) = &mut self.network {
@@ -568,17 +613,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // held by pending executable reads and working directories.
         let operation = request[0] & 0xffff;
         let process_pins = if matches!(operation, MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | OPENAT
-            | TMPFILE | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
+            | MEMFD_CREATE | TMPFILE | SHM_OPEN | SEM_OPEN | MQ_OPEN | SYMLINKAT | SOCKET_BIND | STATVFS_FETCH | FSTATVFS)
             || (operation == OPEN_CHUNK && self.transfers[endpoint_slot].endpoint == caller
                 && self.transfers[endpoint_slot].process == process_id
                 && self.transfers[endpoint_slot].pathname.flags & O_CREAT != 0)
         {
             self.processes.iter().zip(&self.transfers).fold(0, |pins, (process, transfer)| {
-                pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin()
+                pins | transfer.exec.tmp_pin() | process.cwd.tmp_pin() | process.image.map_or(0,Node::tmp_pin)
             })
         } else {
             0
         };
+        // A path may traverse an ordinary symlink into procfs. Refresh the view
+        // before resolution, including nested lookups on behalf of *at calls.
+        if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR | WRITE_VECTOR | WRITE_FILE_BUFFER
+            | SOCKET_SEND | SOCKET_SENDTO | SOCKET_RECV | SOCKET_RECVFROM | POLL | CLOSE | DUP | FCNTL) {
+            self.capture_proc_links(caller,process_id);
+        }
         let process = &mut self.processes[slot];
         // Boot tasks have the first PID in their slot; later generations can
         // only enter service after fork has installed their inherited table.
@@ -590,6 +641,28 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if process.pid != process_id {
             return Some([EINVAL, 0, 0, 0]);
         }
+        if matches!(operation, URING_BIND | URING_OP) {
+            return match self.uring_request(slot,caller,request) { Ok(Some(v))=>Some([0,v,0,0]),Ok(None)=>None,Err(e)=>Some([e,0,0,0]) };
+        }
+        if matches!(operation, UTS_UNSHARE | UTS_SETNS | UTS_UNAME | UTS_SETHOSTNAME) {
+            let result=self.uts_request(caller,process_id,slot,request);
+            return Some(result.map_or_else(|e|[e,0,0,0],|v|[0,v,0,0]));
+        }
+        if matches!(operation, PIDFD_OPEN | PIDFD_TARGET) {
+            let result = if operation == PIDFD_OPEN {
+                let [_, pid, flags, _] = request;
+                if pid == 0 || pid > i32::MAX as u32 || flags & !crate::O_NONBLOCK != 0 {
+                    Err(EINVAL)
+                } else if !crate::linux_process::pidfd_exists(pid) {
+                    Err(crate::ESRCH)
+                } else {
+                    self.new_pidfd(slot, pid, flags)
+                }
+            } else {
+                self.pidfd_target(slot, request[1])
+            };
+            return Some(result.map_or_else(|errno| [errno, 0, 0, 0], |value| [0, value, 0, 0]));
+        }
         if operation == FILE_USAGE {
             let credentials = process.credentials;
             let cwd = process.cwd;
@@ -597,13 +670,32 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 |error| [error, 0, 0, 0], |length| [0, length, 0, 0],
             ));
         }
+        if (LINUX_EVENTFD..=LINUX_EPOLL_FETCH).contains(&operation) || matches!(operation,INOTIFY_INIT|INOTIFY_ADD|INOTIFY_REMOVE) {
+            return Some(self.linux_request(slot,caller,request).map_or_else(|e|[e,0,0,0],|v|[0,v,0,0]));
+        }
         let fd = request[1];
+        if matches!(operation, READ | WRITE | READ_BUFFER | WRITE_FILE_BUFFER | READ_VECTOR | WRITE_VECTOR) {
+            if let Ok(file)=process.descriptors.get(fd) {
+                if let Some(id)=self.files.linux_id(file) {
+                    return self.linux_io(caller,process_id,file,id,request);
+                }
+            }
+        }
         let immediate = match operation {
             GETPID => Some(Ok(process_id)),
             UMASK if request == [UMASK_QUERY, 0, 0, 0] => Some(Ok(process.credentials.mask)),
             UMASK if request[0] == UMASK => Some(Ok(core::mem::replace(&mut process.credentials.mask, fd & 0o777))),
             UMASK => Some(Err(EINVAL)),
             CLOSE => Some(process.descriptors.close(fd, &mut self.files)),
+            CLOSE_RANGE => {
+                let [_, first, last, flags] = request;
+                if first <= last && flags & !6 == 0 && flags & crate::linux_file::CLOSE_RANGE_UNSHARE != 0 {
+                    self.unshare_fds(caller, process_id);
+                }
+                return Some(match self.processes[slot].descriptors.close_range(first, last, flags, &mut self.files) {
+                    Ok(_) => [0; 4], Err(errno) => [errno, 0, 0, 0],
+                });
+            }
             DUP => Some(process.descriptors.dup(fd, &mut self.files)),
             _ => None,
         };
@@ -612,6 +704,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Ok(value) => [0, value, 0, 0],
                 Err(errno) => [errno, 0, 0, 0],
             });
+        }
+        let route_op = matches!(operation, WRITE | WRITE_FILE_BUFFER | WRITE_VECTOR | SOCKET_SEND
+            | SOCKET_SENDTO | SOCKET_BIND | SOCKET_CONNECT | SOCKET_NAME | SOCKET_PEER);
+        let route = if route_op || operation == SOCKET_RECVFROM {
+            process.descriptors.socket_index(fd).ok().filter(|&i| self.files.socket(i).netlink.is_some())
+        } else { None };
+        if let Some(index) = route.filter(|_| route_op) {
+            let result = self.route_socket_request(caller, process_id, slot, index, request);
+            return Some(result.map_or_else(|e| [e,0,0,0], |n|[0,n,0,0]));
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
@@ -630,19 +731,19 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | TCFLUSH | TCDRAIN | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
         ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
             .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
-        if sibling && !sibling_terminal_request && internet_operation.is_none()
+        if sibling && route.is_none() && !sibling_terminal_request && internet_operation.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
-            | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
+            | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | MEMFD_CREATE | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
-            | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
+            | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP
             | SOCKET | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SOCKET_BIND | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
             | SOCKET_SEND | SOCKET_SENDTO | SOCKET_RECV | SOCKET_RECVFROM
@@ -710,8 +811,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            return Some(match self.fork(slot, caller) {
-                Ok(child) => [0, child, 0, 0],
+            if request[1] & !(crate::linux_process::CLONE_NEWUTS|crate::linux_process::CLONE_FS|crate::linux_process::CLONE_FILES) != 0 {return Some([EINVAL,0,0,0]);}
+            if request[1] & crate::linux_process::CLONE_NEWUTS != 0 && !self.may_administer_uts(caller,slot) {return Some([EPERM,0,0,0]);}
+            return Some(match self.fork(slot, caller,request[1]) {
+                Ok(child) => {if request[1]&crate::linux_process::CLONE_NEWUTS!=0 {self.uts.unshare(child,child,&self.files);} [0, child, 0, 0]},
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
@@ -1051,7 +1154,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 return reply;
             }
-            PipeRequest::Reply(reply) => return Some(reply),
+            PipeRequest::Reply(reply) => {
+                if operation==PIPE && reply[0]==0 {
+                    if let Ok(OpenFile::Pipe(queue,_))=process.descriptors.get(reply[1]){
+                        self.fs.proc_links.pipe_owner[queue]=(process.credentials.user.effective,process.credentials.group.effective);
+                    }
+                }
+                return Some(reply)
+            },
             PipeRequest::Other => (),
         }
         if matches!(operation, READ | READ_BUFFER | READ_VECTOR) {
@@ -1073,8 +1183,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let size_limit = FileSizeLimit::new(process.file_size.rlim_cur);
         let transfer = &mut self.transfers[endpoint_slot];
         let mut request_context = Request {
+            image:&mut process.image,
             capability_check: self.capability_check,
             no_new_privs: self.no_new_privs,
+            uts: &self.uts,
             files: &mut self.files,
             descriptors: &mut process.descriptors,
             file_size: &mut process.file_size,
@@ -1085,10 +1197,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             exec: &mut transfer.exec,
             shared_exec_prepared: &mut self.shared_exec_prepared,
             fifo_wait: &mut transfer.fifo_wait,
+            file_wait: &mut transfer.file_wait,
             process_pins,
             exec_caller: self.exec_caller,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
+            writable_mapping_leases: self.writable_mapping_leases,
             mapping_writes: file_mapping::MappingWrites {
                 active: self.active_write_times,
                 range: self.mapped_write_range,
@@ -1136,6 +1250,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             };
         }
         let reply = request_context.dispatch(caller, request, put, get);
+        if request_context.file_wait.is_some() {
+            self.pending_io |= 1 << endpoint_slot;
+            // A network peer can become ready without a local pipe operation.
+            transfer.stream_deadline = if transfer.file_wait.is_some_and(|p| p.network(&mut self.files)) {
+                (self.poll_clock)().ok().map(|t| t.saturating_add(INTERNET_POLL_US))
+            } else { None };
+            return None;
+        }
         if request_context.fifo_wait.is_some() {
             self.pending_fifo |= 1 << endpoint_slot;
             return None;
@@ -1160,20 +1282,53 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         &mut self, caller: u32, request: Message, put: impl FnMut(u8),
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Message {
-        self.request(caller, request, put, get).expect("immediate reply")
+        let reply = self.request(caller, request, put, get).expect("immediate reply");
+        self.complete_shared_memory_reply(caller, request, reply).expect("accepted reply");
+        reply
     }
 
     /// Handle thread operations that consume the caller's IPC transaction on success.
+    #[cfg(test)]
     pub fn thread_request(
         &mut self, caller: u32, request: Message,
         start: impl FnOnce(u32, Message) -> Result<(), u32>,
         exit: impl FnOnce(u32, u32) -> Result<(), u32>,
     ) -> Option<Result<(), u32>> {
+        self.thread_request_for_process(caller, caller, request, |id, words| start(id, words).map(|()| id), exit)
+    }
+
+    pub fn thread_request_for_process(
+        &mut self, caller: u32, process: u32, request: Message,
+        start: impl FnOnce(u32, Message) -> Result<u32, u32>,
+        exit: impl FnOnce(u32, u32) -> Result<(), u32>,
+    ) -> Option<Result<(), u32>> {
         let [header, first, second, third] = request;
         match header & 0xffff {
-            THREAD_START => Some(start(caller, [first, second, third, header >> 16])),
+            CLONE_THREAD_START => {
+                let options=header>>16;
+                if options & !7 != 0 { return Some(Err(EINVAL)); }
+                let slot=task_slot(process)?;
+                if options & 2 !=0 && !self.may_administer_uts(caller,slot) {return Some(Err(EPERM));}
+                Some(start(caller,[first,second,third,dcpu32_os_abi::process::START_DETACHED]).map(|child| {
+                    self.start_fd_member(caller,child,process);
+                    self.start_fs_member(caller,child,process);
+                    if options&4!=0 {self.unshare_fs(child,process);self.restore_fs();}
+                    if options&1!=0 {self.unshare_fds(child,process); self.restore_fds();}
+                    self.uts.inherit(caller,child,process);
+                    if options&2!=0 {self.uts.unshare(child,process,&self.files);}
+                }))
+            }
+            THREAD_START => Some(start(caller, [first, second, third, header >> 16]).map(|child| {
+                self.start_fd_member(caller, child, process);
+                self.start_fs_member(caller,child,process);
+                self.uts.inherit(caller,child,process);
+            })),
             THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
             THREAD_EXIT => Some(exit(caller, first).map(|()| {
+                self.cancel_linux(caller);
+                self.exit_fd_member(caller, process);
+                self.exit_fs_member(caller,process);
+                if caller!=process {self.uts.exit(caller);}
                 if let Some(slot) = task_slot(caller) {
                     if self.has_pending_poll(caller) {
                         self.clear_poll(slot);
@@ -1192,6 +1347,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn reset_process_transfers(&mut self, pid: u32) {
+        self.cancel_linux_process(pid);
         self.clear_process_polls(pid);
         if let Some(queues) = &mut self.named_queues {
             self.pending_io &= !queues.cancel_process(pid);
@@ -1212,10 +1368,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some(slot) = task_slot(pid) {
             if self.processes[slot].pid == pid {
                 self.reset_process_transfers(pid);
+                self.reset_fd_members(pid, false);
+                self.files.locks.clear_process(pid);
+                self.reset_fs_members(pid,false);
+                self.uts.reset(pid,false);
             }
             let process = &mut self.processes[slot];
             if process.pid == pid {
                 process.alive = false;
+                if let Some(h)=process.image.take().and_then(Node::remote_handle){self.fs.release_remote(h);}
                 process.descriptors.close_all(&mut self.files);
                 if let Some(handle) = process.cwd.remote() {
                     self.fs.release_remote(handle);
@@ -1245,6 +1406,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(slot) = task_slot(pid) else {
             return false;
         };
+        if self.cancel_linux(pid) {return true;}
         if self.has_pending_poll(pid) {
             return self.clear_poll(slot);
         }
@@ -1256,6 +1418,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
+            if let Some(wait) = transfer.file_wait.take() {
+                wait.release(&mut self.files);
+                transfer.stream_deadline = None;
+                self.pending_io &= !(1 << slot);
+                self.finish_file_releases();
+                return true;
+            }
             // Cancel the call, leaving any connection attempt attached to the socket.
             if transfer.clear_internet_wait(&mut self.files) || transfer.clear_socket_wait(&mut self.files) {
                 self.pending_io &= !(1 << slot);
@@ -1299,7 +1468,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     #[inline]
     pub fn watches_terminal(&self) -> bool {
-        self.waits_for_terminal() || self.terminal_pollers != 0 || self.monitors_terminal_input()
+        self.waits_for_terminal() || self.terminal_pollers != 0 || self.monitors_terminal_input() || self.epoll_watches_terminal() || self.ring_watches_terminal()
     }
 
     pub fn monitors_terminal_input(&self) -> bool {
@@ -1400,13 +1569,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     pub fn io_deadline(&self) -> Option<u64> {
-        self.poll_deadline().into_iter().chain(self.files.connect_deadline())
+        self.poll_deadline().into_iter().chain(self.linux_deadline(false)).chain(self.ring_network_deadline()).chain(self.files.connect_deadline())
             .chain(self.terminal_deadline()).chain(self.pty_read_deadline()).chain(self.mapping_release_deadline)
             .chain(self.mapping_write_deadline).chain(self.socket_io_deadline()).min()
     }
 
     pub fn realtime_io_deadline(&self) -> Option<u64> {
-        self.named_queues.as_ref()?.deadline()
+        self.named_queues.as_ref().and_then(|queues|queues.deadline()).into_iter().chain(self.linux_deadline(true)).min()
     }
 
     fn pty_read_deadline(&self) -> Option<u64> {
@@ -1475,8 +1644,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     let wait = transfer.fifo_wait.take().unwrap();
                     self.pending_fifo &= !(1 << slot);
                     let endpoint = transfer.endpoint;
-                    let process = &mut self.processes[task_slot(transfer.process).unwrap()];
-                    let reply = match wait.complete(&mut process.descriptors, &mut self.files) {
+                    let pid=transfer.process;
+                    let limit=self.processes[task_slot(pid).unwrap()].descriptors.open_limit();
+                    let process = &mut self.processes[self.fd_groups.storage(endpoint, pid)];
+                    let reply = match process.descriptors.as_caller(pid,limit,|desc|wait.complete(desc,&mut self.files)) {
                         Ok(fd) => [0, fd, 0, 0],
                         Err(errno) => [errno, 0, 0, 0],
                     };
@@ -1486,6 +1657,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
             }
             if self.pending_io & (1 << slot) == 0 {
+                continue;
+            }
+            if self.transfers[slot].file_wait.is_some() {
+                let task = &self.transfers[slot];
+                let (caller, pid) = (task.endpoint, task.process);
+                self.activate_fds(caller, pid);
+                let reply = self.dispatch_request(caller, pid, [FILE_TRANSFER,0,0,32], |_| {}, |_| Ok(None));
+                self.restore_fds();
+                if let Some(reply) = reply {
+                    self.transfers[slot].stream_deadline = None;
+                    self.pending_io &= !(1 << slot);
+                    self.next_pending = (slot + 1) % MAX_TASKS;
+                    self.finish_file_releases();
+                    return Some((caller, reply));
+                }
                 continue;
             }
             let transfer = &mut self.transfers[slot];
@@ -1531,15 +1717,17 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         let mut interrupted = false;
                         let reply = match wait.operation {
                             InternetOperation::Accept(args) => {
-                                let process = &mut self.processes[task_slot(transfer.process).unwrap()];
-                                Self::accept_internet(
-                                    &mut process.descriptors, &mut self.files, &mut self.network,
+                                let pid=transfer.process;
+                                let limit=self.processes[task_slot(pid).unwrap()].descriptors.open_limit();
+                                let process = &mut self.processes[self.fd_groups.storage(caller, pid)];
+                                process.descriptors.as_caller(pid,limit,|desc|Self::accept_internet(
+                                    desc, &mut self.files, &mut self.network,
                                     wait.handle, args, |bytes| {
                                         let result = copy_output(caller, bytes);
                                         interrupted = result == Err(crate::EAGAIN);
                                         result
                                     },
-                                )
+                                ))
                             }
                             InternetOperation::Connect => Self::internet_connect_status(&mut self.network, wait.handle),
                             InternetOperation::Datagram(packet) => match self.network.as_mut() {
@@ -1575,7 +1763,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             let pending_stream = transfer.pipe.pending();
             let task_wait = pending_stream.is_some() || transfer.socket_wait.is_some();
-            let process_slot = if task_wait { task_slot(transfer.process).unwrap() } else { slot };
+            let process_slot = if task_wait { self.fd_groups.storage(transfer.endpoint, transfer.process) } else { slot };
+            let pid=if task_wait {transfer.process} else {self.processes[slot].pid};
+            let limit=self.processes[if task_wait {task_slot(pid).unwrap()} else {slot}].descriptors.open_limit();
             let process = &mut self.processes[process_slot];
             let caller = if task_wait { transfer.endpoint } else { process.pid };
             let mut interrupted_copy = false;
@@ -1586,8 +1776,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             };
             let reply = if let Some(io) = pending_stream {
                 let reply = match io.check_pty_access(&self.files, &mut self.fs, caller, true, self.terminal_control) {
-                    Ok(()) => transfer.pipe.resume(&mut process.descriptors, &mut self.files, &mut self.fs,
-                        self.scratch, self.poll_clock, |bytes| copy(caller, bytes)),
+                    Ok(()) => process.descriptors.as_caller(pid,limit,|desc|transfer.pipe.resume(desc, &mut self.files, &mut self.fs,
+                        self.scratch, self.poll_clock, |bytes| copy(caller, bytes))),
                     Err(crate::EAGAIN) => {
                         transfer.pipe.suspend_pty_timer();
                         continue;
@@ -1601,8 +1791,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             } else {
                 match transfer.socket_wait {
                     Some(SocketWait::Accept(listener, args)) => {
-                        Self::accept_socket(&mut process.descriptors, &mut self.files, listener, args,
-                            |bytes| copy(caller, bytes))
+                        process.descriptors.as_caller(pid,limit,|desc|Self::accept_socket(desc, &mut self.files, listener, args,
+                            |bytes| copy(caller, bytes)))
                     }
                     Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
                         [result.err().unwrap_or(0), 0, 0, 0]
@@ -1641,17 +1831,25 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         None
     }
 
-    fn fork(&mut self, parent: usize, caller: u32) -> Result<u32, u32> {
+    fn fork(&mut self, parent: usize, caller: u32, sharing:u32) -> Result<u32, u32> {
         let child = (self.fork_caller)(caller)?;
         let slot = task_slot(child).ok_or(EINVAL)?;
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);
         }
-        let descriptors = self.processes[parent].descriptors.inherited(&mut self.files, child);
-        let cwd = self.processes[parent].cwd;
+        let share_files=sharing & crate::linux_process::CLONE_FILES!=0;
+        let descriptors=if share_files {self.processes[parent].descriptors.empty_for_child(child)} else {self.processes[parent].descriptors.inherited(&mut self.files,child)};
+        let table=if share_files {self.fd_groups.logical(caller,self.processes[parent].pid)} else {slot};
+        self.fd_groups.register(child,child,table);
+        let share_fs=sharing & crate::linux_process::CLONE_FS!=0;
+        let table=if share_fs {self.fs_groups.logical(caller,self.processes[parent].pid)} else {slot};
+        self.fs_groups.register(child,child,table);
+        let cwd = if share_fs {WorkingDirectory::ROOT} else {self.processes[parent].cwd};
         if let Some(handle) = cwd.remote() {
             self.fs.retain_cwd(handle);
         }
+        let image=self.processes[parent].image;
+        if let Some(h)=image.and_then(Node::remote_handle){self.fs.retain_cwd(h);}
         let credentials = self.processes[parent].credentials;
         let file_size = self.processes[parent].file_size;
         let old = &mut self.processes[slot];
@@ -1659,6 +1857,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if let Some(handle) = old.cwd.remote() {
             self.fs.release_remote(handle);
         }
+        self.uts.inherit(caller,child,child);
+        if let Some(h)=core::mem::replace(&mut old.image,image).and_then(Node::remote_handle){self.fs.release_remote(h);}
         old.pid = child;
         old.alive = true;
         old.descriptors = descriptors;
@@ -1701,8 +1901,10 @@ fn io_description(file: OpenFile) -> u32 {
 
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
+    image:&'a mut Option<Node>,
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
+    uts: &'a uts::UtsNamespaces,
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     file_size: &'a mut Rlimit,
@@ -1713,10 +1915,12 @@ struct Request<'a, 'ram, D: BlockDevice> {
     exec: &'a mut ExecTransfer,
     shared_exec_prepared: &'a mut Option<u32>,
     fifo_wait: &'a mut Option<FifoOpenWait>,
+    file_wait: &'a mut Option<file_transfer::Pending>,
     process_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
+    writable_mapping_leases: fn(u64) -> Result<u64, u32>,
     mapping_writes: file_mapping::MappingWrites,
     vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -1768,6 +1972,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     _ => Err(EBADF),
                 }
             }),
+            FILE_TRANSFER if header == FILE_TRANSFER && hi == 32 => return self.file_transfer(caller),
             GETUID => Ok(self.credentials.user.real),
             GETEUID => Ok(self.credentials.user.effective),
             GETGID => Ok(self.credentials.group.real),
@@ -1841,6 +2046,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             SHUTDOWN if header == SHUTDOWN => self.descriptors.shutdown(fd, lo as i32, self.files),
             DUP2 => self.descriptors.dup2(fd, lo, self.files),
             DUP3 => self.descriptors.dup3(fd, lo, hi, self.files),
+            MEMFD_CREATE if header == MEMFD_CREATE => self.create_memfd(caller, fd, hi as usize),
+            FCNTL if matches!(lo, crate::memfd::F_ADD_SEALS | crate::memfd::F_GET_SEALS) => self.file_seals(fd, lo, hi),
             FCNTL => self.descriptors.fcntl(fd, lo, hi, self.files),
             IO_PIN if [header, lo, hi] == [IO_PIN, 0, 0] => {
                 return match self.pin_regular_file(fd) {
@@ -2181,7 +2388,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if let Some(file) = prepared {
-                self.commit_exec(caller, file);
+                self.commit_exec(caller, file, self.exec.selected());
             }
             return Ok(0);
         }
@@ -2201,6 +2408,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             })?;
             *self.fifo_wait = opened.waiting;
+            self.attach_uts(opened.fd);
             self.attach_pty(caller, opened.fd, flags);
             return Ok(opened.fd);
         }
@@ -2252,17 +2460,18 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             file, args, self.fs, self.credentials, self.scratch,
             |elf, args| (self.exec_caller)(caller, elf, args),
         )?;
-        self.commit_exec(caller, identity);
+        self.commit_exec(caller, identity, Some(file));
         Ok(())
     }
 
-    fn commit_exec(&mut self, caller: u32, mut file: FileAccess) {
+    fn commit_exec(&mut self, caller: u32, mut file: FileAccess, image: Option<Node>) {
+        if let Some(h)=image.and_then(Node::remote_handle){self.fs.retain_cwd(h);}
+        if let Some(h)=core::mem::replace(self.image,image).and_then(Node::remote_handle){self.fs.release_remote(h);}
         let setid = crate::stat::S_ISUID | crate::stat::S_ISGID;
         if file.mode & setid != 0 && (self.no_new_privs)(caller) {
             file.mode &= !setid;
         }
         *self.shared_exec_prepared = Some(caller);
-        self.descriptors.close_on_exec(self.files);
         self.credentials.after_exec(file);
         self.exec.reset(self.fs);
     }
@@ -2275,7 +2484,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => return Err(EINVAL),
         };
         let base = self.take_at_base(dirfd)?;
-        self.pathname.take_stat(&base, self.fs, self.credentials, final_link, metadata)
+        self.pathname.take_stat(&base, self.fs, self.credentials, final_link, metadata).map(|s| self.uts.stat(s))
     }
 
     fn statvfs(&mut self, operation: u32, fd: u32) -> Result<crate::statvfs::StatVfs, u32> {
@@ -2355,6 +2564,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let mut target = [0; PATH_MAX - 1];
         let limit = capacity.min(target.len());
         let count = self.pathname.take_entry(&base, self.fs, self.credentials, FinalLink::NoFollow, |fs, found| {
+            if let Node::Remote(stat,_) = found.existing()? {
+                if let Some(len)=self.uts.readlink(stat,&mut target[..limit]) {return Ok(len);}
+            }
             fs.read_entry_link(found, &mut target[..limit])
         })?;
         if count != 0 {
@@ -2438,6 +2650,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     })
                 })?;
                 *self.fifo_wait = opened.waiting;
+                self.attach_uts(opened.fd);
                 self.attach_pty(caller, opened.fd, first);
                 Ok(opened.fd)
             }
@@ -2484,14 +2697,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             CHMODAT if second & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if second == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
                 pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
-                    fs.chmod(found.existing()?, found.remote_object(), self.credentials, first)
+                    fs.chmod_at(&found, self.credentials, first)
                         .map(|()| 0)
                 })
             }
             FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
                 let policy = if header == op { FinalLink::Follow } else { FinalLink::NoFollow };
                 pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
-                    fs.chown(found.existing()?, found.remote_object(), self.credentials, first, second)
+                    fs.chown_at(&found, self.credentials, first, second)
                         .map(|()| 0)
                 })
             }
@@ -2557,7 +2770,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let base = self.path_base(fd as i32, path.starts_with(b"/"))?;
         let policy = if flags == 0 { FinalLink::Follow } else { FinalLink::NoFollow };
         pathname::with_entry(self.fs, &base, self.credentials.effective(), path, policy, |fs, found| {
-            fs.set_times(found.existing()?, found.remote_object(), self.credentials, updates)
+            fs.times_at(&found, self.credentials, updates)
         })
     }
 
@@ -2917,6 +3130,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn create_socket(&mut self, domain: i32, kind: i32, protocol: i32) -> Result<u32, u32> {
         use crate::socket::{AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP};
+        if domain == crate::netlink::AF_NETLINK {
+            let flags = kind as u32 & SOCKET_FLAGS;
+            let base = kind & !(SOCKET_FLAGS as i32);
+            if protocol != crate::netlink::NETLINK_ROUTE { return Err(crate::EPROTONOSUPPORT); }
+            if !matches!(base, crate::netlink::SOCK_RAW | crate::socket::SOCK_DGRAM) { return Err(crate::EPROTONOSUPPORT); }
+            let fd = self.descriptors.socket(SocketKind::Datagram, flags, self.files)?;
+            let index = self.descriptors.socket_index(fd)?;
+            self.files.socket(index).netlink = Some((0,base));
+            return Ok(fd);
+        }
         if !matches!(domain, AF_INET | AF_INET6) {
             let (kind, flags) = socket_type(domain, kind, protocol)?;
             return self.descriptors.socket(kind, flags, self.files);
@@ -3099,7 +3322,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn fstat(&mut self, fd: u32) -> Result<Stat, u32> {
         Ok(match self.descriptors.get(fd)? {
             OpenFile::Filesystem(index) => self.fs.stat(self.files.file(index).node)?,
-            OpenFile::Pipe(index, _) => Stat::device(3, index as u64 + 1, S_IFIFO | 0o600),
+            OpenFile::Pipe(index, _) => {
+                let mut s=Stat::device(3,index as u64+1,S_IFIFO|0o600);
+                (s.st_uid,s.st_gid)=self.fs.proc_links.pipe_owner[index];s
+            },
             OpenFile::Socket(index) => Stat::device(5, index as u64 + 1, S_IFSOCK | 0o600),
             OpenFile::Console(..) => {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
@@ -4062,7 +4288,7 @@ mod tests {
     }
 
     #[test]
-    fn unlinked_executable_remains_pinned_until_the_image_is_prepared() {
+    fn unlinked_executable_remains_pinned_until_the_process_exits() {
         use crate::stat::{S_ISGID, S_ISUID};
         use crate::ENOSPC;
         let mut ram = [0; 64 * 1024];
@@ -4095,7 +4321,10 @@ mod tests {
         assert_eq!(call(3, [EXEC_ARGS | 4 << 16, 0, 0, 0]), [0; 4]);
         assert_eq!(call(3, [GETEUID, 0, 0, 0]), [0, 123, 0, 0]);
         assert_eq!(call(1, open), [0; 4]);
-        assert_eq!(call(1, path(OPEN_CHUNK, new)), [0, 3, 0, 0]);
+        assert_eq!(call(1, path(OPEN_CHUNK, new))[0], ENOSPC);
+        server.process_exited(3);
+        assert_eq!(server.dispatch(1,open,|_|panic!(),|_|panic!()),[0;4]);
+        assert_eq!(server.dispatch(1,path(OPEN_CHUNK,new),|_|panic!(),|_|panic!()),[0,3,0,0]);
     }
 
     #[test]

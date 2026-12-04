@@ -23,6 +23,16 @@
 #define O_RDWR 2
 #define O_ACCMODE (3 | O_SEARCH | O_EXEC)
 
+#define AT_NO_AUTOMOUNT 0x800
+#define AT_EMPTY_PATH 0x1000
+#define AT_STATX_SYNC_AS_STAT 0
+#define AT_STATX_FORCE_SYNC 0x2000
+#define AT_STATX_DONT_SYNC 0x4000
+#define AT_STATX_SYNC_TYPE 0x6000
+#define SPLICE_F_MOVE 1
+#define SPLICE_F_NONBLOCK 2
+#define SPLICE_F_MORE 4
+#define SPLICE_F_GIFT 8
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
@@ -32,6 +42,14 @@
 #define FD_CLOEXEC 1
 #define FD_CLOFORK 2
 #define F_DUPFD 0
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x01
+#define F_SEAL_SHRINK 0x02
+#define F_SEAL_GROW 0x04
+#define F_SEAL_WRITE 0x08
+#define F_SEAL_FUTURE_WRITE 0x10
+#define F_SEAL_EXEC 0x20
 #define F_GETFD 1
 #define F_SETFD 2
 #define F_GETFL 3
@@ -67,6 +85,7 @@ struct flock {
 #ifdef __cplusplus
 extern "C" {
 #endif
+ssize_t splice(int input, off_t *input_offset, int output, off_t *output_offset, size_t count, unsigned int flags);
 int creat(const char *path, mode_t mode);
 int open(const char *path, int flags, ...);
 int openat(int dirfd, const char *path, int flags, ...);

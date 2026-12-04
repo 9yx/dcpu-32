@@ -109,6 +109,8 @@ fn executable_access(stat: Stat, credentials: &Credentials) -> Result<FileAccess
 }
 
 impl ExecTransfer {
+    pub(crate) fn selected(&self)->Option<Node>{self.file}
+
     pub(crate) const fn new() -> Self {
         Self { bytes: [0; EXEC_ARG_MAX], size: 0, received: 0, file: None }
     }
@@ -151,7 +153,9 @@ impl ExecTransfer {
         if stat.st_size > EXEC_IMAGE_MAX as i64 {
             return Err(ENOMEM);
         }
-        self.file = Some(fs.pin_executable(file, found.remote_object())?);
+        let held=fs.pin_executable(file,found.remote_object())?;
+        fs.proc_opened(&found,held);
+        self.file=Some(held);
         Ok(())
     }
 

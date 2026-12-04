@@ -14,6 +14,7 @@ pub enum DeviceNode {
     Tty,
     Console,
     Entropy,
+    Sysname,
     Pty(PtyNode),
     SysmemControl,
     SysmemLease(u32),
@@ -40,6 +41,7 @@ impl DeviceNode {
             Self::SysmemControl => b"sysmem",
             Self::SysmemBuffers => b"sysmem-buffers",
             Self::SysmemBuffer(_) | Self::SysmemLease(_) => unreachable!(),
+            Self::Sysname => b"sysname",
             Self::Null => b"null",
             Self::Entropy => b"urandom",
             Self::Tty => terminal_member(TerminalDevice::Controlling),
@@ -54,6 +56,7 @@ impl DeviceNode {
             Self::Tty => (0, 8),
             Self::Console => (0, 9),
             Self::Entropy => (0, 0x1_0000),
+            Self::Sysname => (0, 0x1_0001),
             Self::SysmemControl | Self::SysmemLease(_) => (0, 46),
             Self::SysmemBuffers => (0x80, 48),
             Self::SysmemBuffer(id) => (0, (4u64 << 32) | u64::from(id)),
@@ -65,7 +68,7 @@ impl DeviceNode {
     pub(super) fn stat(self) -> Stat {
         let mode = match self {
             Self::Root => S_IFDIR | 0o755,
-            Self::Null | Self::Tty => S_IFCHR | 0o666,
+            Self::Sysname | Self::Null | Self::Tty => S_IFCHR | 0o666,
             Self::Console => S_IFCHR | 0o200,
             Self::Entropy => S_IFCHR | 0o444,
             Self::SysmemControl | Self::SysmemLease(_) => S_IFCHR | 0o666,
@@ -79,6 +82,7 @@ impl DeviceNode {
             Self::Console => CONSOLE_RDEV,
             Self::Null => NULL_RDEV,
             Self::Entropy => ENTROPY_RDEV,
+            Self::Sysname => crate::filesystem::SYSNAME_RDEV,
             _ => 0,
         };
         stat
@@ -153,8 +157,15 @@ impl StandardDevices {
             DeviceNode::Pty(PtyNode::Slaves),
         ]);
         let sysmem = self.video_buffers.as_ref().map(|_| [DeviceNode::SysmemControl, DeviceNode::SysmemBuffers]);
-        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten())
+        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten()).chain(core::iter::once(DeviceNode::Sysname))
     }
+}
+
+fn sysname_io(bytes:&mut [u8;64],write:bool)->Result<(),u32> {
+    #[cfg(target_arch="dcpu32")]
+    { let reply=crate::transport::invoke(dcpu32_os_abi::ACCESS_REQUEST_SLICE,bytes.as_mut_ptr() as u32,[u32::from(write),64,0,0]);if reply.status==0 {Ok(())}else{Err(reply.words[0])} }
+    #[cfg(not(target_arch="dcpu32"))]
+    {let _=(bytes,write);Err(EPERM)}
 }
 
 pub(super) fn decimal_id(name: &[u8]) -> Option<u32> {
@@ -349,6 +360,12 @@ impl Tree for StandardDevices {
             DeviceNode::SysmemLease(id) => self.sysmem()?.info(id, offset, output),
             DeviceNode::SysmemControl => Err(EACCES),
             DeviceNode::SysmemBuffers => Err(EISDIR),
+            DeviceNode::Sysname => {
+                let mut bytes=[0;64]; sysname_io(&mut bytes,false)?;
+                let len=bytes.iter().position(|&b|b==0).unwrap_or(64);
+                let from=usize::try_from(offset).unwrap_or(usize::MAX).min(len);
+                let n=output.len().min(len-from);output[..n].copy_from_slice(&bytes[from..from+n]);Ok(n)
+            }
             DeviceNode::Null => Ok(0),
             DeviceNode::Entropy => {
                 self.entropy.ok_or(crate::ENOSYS)?(output)?;
@@ -376,6 +393,10 @@ impl Tree for StandardDevices {
             }
             DeviceNode::SysmemControl => Err(EACCES),
             DeviceNode::SysmemBuffers => Err(EISDIR),
+            DeviceNode::Sysname => {
+                if offset!=0 || input.len()>64 {return Err(EINVAL);}
+                let mut bytes=[0;64];bytes[..input.len()].copy_from_slice(input);sysname_io(&mut bytes,true)?; Ok(input.len())
+            }
             DeviceNode::Null => Ok(input.len()),
             DeviceNode::Entropy => Err(EACCES),
             DeviceNode::Tty | DeviceNode::Console => Err(ENXIO),

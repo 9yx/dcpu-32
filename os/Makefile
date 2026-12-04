@@ -487,3 +487,41 @@ virtio-9p-check: boot-9p-binaries image-tool emulator
 	printf 'hello from host\n' > "$(OUT)/virtio-host/hello.txt"
 	"$(EMU)" run "$(OUT)/virtio-9p.bin" 50000000 --ram-mib 64 --disk-ro "$(OUT)/virtio-9p.ustar" --virtio-9p "$(OUT)/virtio-host" > "$(OUT)/virtio-9p.out"
 	grep -Fx 'POSIX over VirtIO-9p ok' "$(OUT)/virtio-9p.out"
+
+LINUX_PROBES := events file process inotify capability seccomp uring
+LINUX_CHECKS := $(addprefix linux-,$(addsuffix -check,$(LINUX_PROBES)))
+linux-seccomp-check: marker := Linux seccomp ok
+linux-capability-check: marker := Linux capabilities ok
+linux-events-check: marker := linux events ok
+linux-inotify-check: marker := Linux inotify ok
+linux-uring-check: marker := Linux io_uring ok
+linux-file-check: marker := Linux file interfaces ok
+linux-process-check: marker := Linux futex clone pidfd ok
+
+.PHONY: linux-check $(LINUX_CHECKS)
+linux-check: $(LINUX_CHECKS)
+
+$(LINUX_CHECKS): linux-%-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-user --bin linux-$*-probe
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/linux-$*.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/linux-$*-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-$*.bin" --archive "$(BINS)/archive-server"
+	"$(EMU)" run "$(OUT)/linux-$*.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-$*.ustar" < /dev/null > "$(OUT)/linux-$*.log"
+	grep -Fx '$(marker)' "$(OUT)/linux-$*.log"
+
+.PHONY: linux-netlink-check
+linux-check: linux-netlink-check
+linux-netlink-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-route-probe
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/linux-route.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-route-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-route.bin" --archive "$(BINS)/archive-server" --network-service "$(BINS)/network-server"
+	"$(EMU)" run "$(OUT)/linux-route.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-route.ustar" --ethernet 127.0.0.1:0 127.0.0.1:9 < /dev/null > "$(OUT)/linux-route.log"
+	grep -Fx 'Linux route netlink ok' "$(OUT)/linux-route.log"
+
+.PHONY: linux-proc-check
+linux-check: linux-proc-check
+linux-proc-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-user --bin linux-proc-probe
+	tar --format=ustar --mode=0755 --numeric-owner --owner=0 --group=0 -cf "$(OUT)/linux-proc.ustar" -C "$(BINS)" linux-proc-probe
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/linux-proc-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-proc.bin" --archive "$(BINS)/archive-server"
+	"$(EMU)" run "$(OUT)/linux-proc.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-proc.ustar" < /dev/null > "$(OUT)/linux-proc.log"
+	grep -Fx 'Linux proc fd and exe ok' "$(OUT)/linux-proc.log"

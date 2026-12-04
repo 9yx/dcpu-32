@@ -63,6 +63,7 @@ impl Packet {
 #[derive(Clone, Copy)]
 pub(crate) struct PacketRecord<'a> {
     pub(crate) source: Option<UnixAddress>,
+    pub(crate) netlink: bool,
     pub(crate) bytes: &'a [u8],
     pub(crate) rights: Option<&'a RightSet>,
 }
@@ -190,6 +191,13 @@ impl OpenFiles {
         }
     }
 
+    pub(crate) fn can_reply_netlink(&self, receiver: PacketSocketId) -> Result<(), u32> {
+        let socket = self.packet(receiver).ok_or(ENOTCONN)?;
+        if socket.read_closed || socket.write_closed { return Err(EPIPE); }
+        if socket.count == INBOX_LIMIT || self.packets.used == u16::MAX { return Err(EAGAIN); }
+        Ok(())
+    }
+
     pub(crate) fn send_packet(
         &mut self, sender: PacketSocketId, target: PacketSocketId, bytes: &[u8], nonblocking: bool, connected: bool,
         rights: Option<&RightSet>,
@@ -265,6 +273,7 @@ impl OpenFiles {
         if endpoint.count != 0 {
             let packet = &self.packets.packets[endpoint.inbox[0] as usize];
             return Some(Ok(Some(PacketRecord {
+                netlink: self.sockets[socket.slot].as_ref().is_some_and(|s| s.netlink.is_some()),
                 source: packet.source, bytes: &packet.bytes[..packet.len], rights: packet.rights.as_ref(),
             })));
         }

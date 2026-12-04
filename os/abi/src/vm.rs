@@ -38,7 +38,11 @@ pub const RELEASED_WRITE_TIMES: u32 = 77;
 /// Start a new write period for the POSIX service. A zero B/C mask selects
 /// active mappings. A nonzero mask selects the given leases, including a
 /// released lease whose file is still retained. Return pending writes in B/C.
+/// X selects the query. A zero X begins a write period. With
+/// QUERY_WRITE_CAPABLE_LEASES, B/C select leases and the reply reports those
+/// for which an existing shared mapping may acquire write permission.
 pub const ACTIVE_WRITE_TIMES: u32 = 78;
+pub const QUERY_WRITE_CAPABLE_LEASES: u32 = 1;
 /// Read the byte interval awaiting acknowledgment for the lease in B.
 /// Only the POSIX service may call this. Returns start and exclusive end in B/C.
 pub const MAPPED_WRITE_RANGE: u32 = 79;

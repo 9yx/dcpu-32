@@ -25,6 +25,7 @@ pub struct VectorCopy<'a> {
 pub enum BufferOperation<'a> {
     Copy(BufferCopy),
     ReadUser { root: u32, address: u32, output: &'a mut [u8] },
+    ResolveFutex { root: u32, address: u32, expected: Option<u32>, physical: &'a mut u32 },
     ResolveWord { root: u32, address: u32, expected: Option<u32>, physical: &'a mut u32 },
     CheckWordAlias { root: u32, address_hint: u32, physical: u32 },
     ReleaseWord { root: u32, address: u32, expected: u32, replacement: u32, physical: &'a mut u32 },
@@ -36,6 +37,7 @@ pub enum BufferOperation<'a> {
     SharedMappingLeases { root: u32, address: u32, length: u32, invalidate: bool, output: &'a mut u64 },
     BeginMappedWriteSync { leases: u64, roots: &'a [u32], output: &'a mut u64 },
     BeginReleasedWriteSync { leases: u64, output: &'a mut u64 },
+    WritableMappingLeases { leases: u64, roots: &'a [u32], output: &'a mut u64 },
     BeginActiveWriteSync { roots: &'a [u32], output: &'a mut u64 },
     AcknowledgeMappedWriteTimes { leases: u64 },
     MappedWriteRange { lease: u32, output: &'a mut [u32; 2] },

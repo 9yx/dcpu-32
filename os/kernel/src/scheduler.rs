@@ -33,6 +33,7 @@ mod signal;
 mod timers;
 mod vectors;
 mod word_wait;
+mod request_slice;
 pub use vectors::{BufferOperation, VectorCopy};
 #[cfg(test)]
 pub(crate) use vectors::VectorSpan;
@@ -48,7 +49,7 @@ use timers::Timers;
 // A prebuilt application reports the release of the kernel it boots with.
 const IDENTITY: Utsname = Utsname::new([
     b"DCPU-32",
-    b"dcpu32",
+    dcpu32_os_abi::utsname::DEFAULT_HOSTNAME,
     concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR")).as_bytes(),
     env!("CARGO_PKG_VERSION").as_bytes(),
     b"dcpu32",
@@ -142,7 +143,7 @@ enum State {
     WaitingForUart,
     WaitingChild(WaitTarget, u32),
     Sleeping,
-    WaitingWord(u32),
+    WaitingWord(u64),
     WaitingJoin(u32),
     ThreadExited(u32),
     ForkPending,
@@ -366,6 +367,7 @@ pub struct Kernel {
     // The POSIX task can wait for a backend while it owns an app's call.
     reply_owner: [Option<usize>; MAX_TASKS],
     services: u32,
+    request_slice: Option<request_slice::Slice>,
     prepared: Option<Prepared>,
     retired: [u32; MAX_TASKS + 1],
     retired_count: usize,
@@ -408,6 +410,7 @@ impl Kernel {
             tty_recheck: false,
             reply_owner: [None; MAX_TASKS],
             services: 0,
+            request_slice: None,
             prepared: None,
             retired: [0; MAX_TASKS + 1],
             retired_count: 0,
@@ -894,6 +897,8 @@ impl Kernel {
         self.arguments[slot] = self.arguments[caller];
         self.slot_end = self.slot_end.max(slot + 1);
         self.reply(owner, [0, pid, 0, 0], None);
+        // The POSIX service maps this endpoint to its parent's descriptor table.
+        self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
 
     fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
@@ -959,6 +964,7 @@ impl Kernel {
     }
 
     fn deliver(&mut self, server: usize, caller: usize) {
+        if server==SERVER {self.request_slice=None;}
         let frame = &self.tasks[caller].frame;
         let mut words = frame.payload();
         if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER | CALL_EXCHANGE_BUFFER) {
@@ -1364,6 +1370,8 @@ impl Kernel {
                 self.seccomp_call(caller, frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer);
             }
             (0, _) => self.terminate(ChildStatus::Exited(frame.regs[A] as i32)),
+            (dcpu32_os_abi::PUBLISH_REQUEST_SLICE, SERVER) => self.publish_request_slice(frame.regs[A],frame.payload()),
+            (dcpu32_os_abi::ACCESS_REQUEST_SLICE, caller) => self.access_request_slice(caller,frame.regs[A],frame.payload(),&mut transfer),
             (SYSTEM_IDENTITY, caller) => {
                 let task = &mut self.tasks[caller];
                 let address = frame.regs[A];
@@ -1582,13 +1590,15 @@ impl Kernel {
             }
             (vm::ACTIVE_WRITE_TIMES, SERVER) => {
                 let [low, high, x, y] = frame.payload();
-                if x != 0 || y != 0 {
+                if x > vm::QUERY_WRITE_CAPABLE_LEASES || y != 0 {
                     return self.tasks[SERVER].error(EINVAL);
                 }
                 let leases = u64::from(low) | (u64::from(high) << 32);
                 let roots = self.tasks.each_ref().map(|task| task.frame.root);
                 let mut pending = 0;
-                let operation = if leases == 0 {
+                let operation = if x == vm::QUERY_WRITE_CAPABLE_LEASES {
+                    BufferOperation::WritableMappingLeases { leases, roots: &roots, output: &mut pending }
+                } else if leases == 0 {
                     BufferOperation::BeginActiveWriteSync { roots: &roots, output: &mut pending }
                 } else {
                     BufferOperation::BeginMappedWriteSync { leases, roots: &roots, output: &mut pending }
@@ -1788,6 +1798,28 @@ impl Kernel {
             (dcpu32_os_abi::CLOCK_SLEEP_US, caller) if !self.is_service(caller) => {
                 self.sleep(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
             }
+            (dcpu32_os_abi::sync::FUTEX, caller) => {
+                self.futex(caller, frame.regs[A], frame.payload(), &mut transfer);
+            }
+            (process_abi::PIDFD_SIGNAL, caller) if !self.is_service(caller) => {
+                let [number, info, _, _] = frame.payload();
+                let target = frame.regs[A];
+                if task_slot(target).is_none() {
+                    self.tasks[caller].error(EINVAL);
+                } else if info == 0 {
+                    self.kill(target as i32, number as i32, false);
+                } else {
+                    self.pidfd_signal_info(caller, target, number, info, &mut transfer);
+                }
+            }
+            (process_abi::PIDFD_STATE, caller) => {
+                if let Some(target) = self.process_slot(frame.regs[A]) {
+                    let exited = matches!(self.tasks[target].state, State::Zombie(_));
+                    self.tasks[caller].frame.complete(0, 0, [u32::from(exited), 0, 0, 0]);
+                } else {
+                    self.tasks[caller].error(ESRCH);
+                }
+            }
             (op @ (dcpu32_os_abi::sync::WAIT_WORD | dcpu32_os_abi::sync::WAIT_SEMAPHORE
                 | dcpu32_os_abi::sync::WAIT_ROBUST | dcpu32_os_abi::sync::WAIT_INHERIT
                 | dcpu32_os_abi::sync::WAIT_ROBUST_INHERIT), caller)
@@ -1848,6 +1880,7 @@ impl Kernel {
             (SIGSUSPEND, caller) if !self.is_service(caller) => {
                 self.suspend_for_signal(caller, frame.regs[A], frame.regs[B]);
             }
+            (dcpu32_os_abi::signal::SIGNAL_FD_PENDING, SERVER) => self.signal_fd(frame.regs[A], frame.payload()[0], frame.payload()[1]),
             (SIGWAIT, caller) if !self.is_service(caller) => {
                 self.wait_for_pending_signal(caller, frame.regs[A], false, Ok(None));
             }

@@ -469,6 +469,29 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Self::opened(fid, reply)
     }
 
+    pub(super) fn hold_fid(&mut self, from:Fid)->Result<Fid,u32>{
+        let target=self.allocate()?;
+        let reply=self.request(wire::THOLDFID, |out| {out.u32(from.0)?;out.u32(target.0)})?;
+        if reply.done(){Ok(target)}else{Err(EPROTO)}
+    }
+    pub(super) fn proc_fds(&mut self, pid: u32, mask: u32, exe: bool) -> Result<(),u32> {
+        let reply=self.request(wire::TPROCFDS, |out| {
+            out.u32(pid)?;out.u32(mask)?;out.u32(u32::from(exe))
+        })?;
+        if reply.done() { Ok(()) } else { Err(EPROTO) }
+    }
+
+    pub(super) fn file_seals(&mut self, fid: Fid, op: u32, arg: u32) -> Result<u32, u32> {
+        let mut reply = self.request(wire::TFILESEALS, |out| {
+            out.u32(fid.0)?;
+            out.u32(op)?;
+            out.u32(arg)
+        })?;
+        let bits = reply.u32().ok_or(EPROTO)?;
+        if !reply.done() { return Err(EPROTO); }
+        Ok(bits)
+    }
+
     pub(super) fn create_unnamed(&mut self, fid: Fid, mode: u32, uid: u32, gid: u32) -> Result<Qid, u32> {
         let mut reply = self.request(wire::TTMPFILE, |out| {
             out.u32(fid.0)?;

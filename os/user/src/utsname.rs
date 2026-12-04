@@ -80,9 +80,15 @@ pub(crate) unsafe fn copy_hostname(output: *mut u8, length: usize) -> Result<(),
 
 /// The pointer must be writable for a full record or rejected by the kernel.
 pub(crate) unsafe fn read_identity(output: *mut Utsname) -> Result<(), u32> {
-    let reply = crate::transport::invoke(SYSTEM_IDENTITY, output as u32, [0; 4]);
+    if output.is_null() { return Err(crate::EFAULT); }
+    unsafe {crate::transport::call_buffer(crate::protocol::UTS_UNAME, 0, output.cast(), Utsname::BYTES)}.map(|_| ())
+}
+
+pub(crate) fn kernel_identity() -> Result<Utsname, u32> {
+    let mut output = core::mem::MaybeUninit::<Utsname>::uninit();
+    let reply = crate::transport::invoke(SYSTEM_IDENTITY, output.as_mut_ptr() as u32, [0; 4]);
     match (reply.status, reply.words[0]) {
-        (0, _) => Ok(()),
+        (0, _) => Ok(unsafe {output.assume_init()}),
         (_, 0) => Err(crate::EIO),
         (_, errno) => Err(errno),
     }

@@ -40,6 +40,36 @@ mod wire;
 mod window_find;
 
 pub use archive::ArchiveExport;
+/// Decode only the authoritative proc export's generation-tagged process-directory QID.
+pub(crate) fn proc_uts_owner(stat: crate::stat::Stat, link:bool) -> Option<u32> {
+    let (tag, mode) = if link {(1<<39,crate::stat::S_IFLNK)} else {(1<<40,crate::stat::S_IFREG)};
+    if stat.st_dev!=boot::PROC_DEVICE || stat.st_mode & crate::stat::S_IFMT!=mode || stat.st_ino & !u64::from(u32::MAX)!=(boot::PROC_QID|tag) {return None;}
+    let pid=stat.st_ino as u32;
+    dcpu32_os_abi::task_slot(pid).map(|_|pid)
+}
+
+pub(crate) fn proc_fd_dir(stat:crate::stat::Stat)->Option<u32> {
+    (stat.st_dev==boot::PROC_DEVICE && stat.st_mode & crate::stat::S_IFMT==crate::stat::S_IFDIR
+     && stat.st_ino>>32==(boot::PROC_QID|1u64<<41)>>32).then_some(stat.st_ino as u32)
+}
+pub(crate) fn proc_magic(stat:crate::stat::Stat)->Option<(u32,Option<usize>)> {
+    if stat.st_dev!=boot::PROC_DEVICE || stat.st_mode&crate::stat::S_IFMT!=crate::stat::S_IFLNK{return None}
+    let tag=stat.st_ino>>32;
+    if tag==(boot::PROC_QID|1u64<<43)>>32 {Some((stat.st_ino as u32,None))}
+    else if tag & !31 == (boot::PROC_QID|1u64<<42)>>32 {Some((stat.st_ino as u32,Some((tag&31)as usize)))}
+    else {None}
+}
+
+pub(crate) fn proc_directory_pid(stat: crate::stat::Stat) -> Option<u32> {
+    if stat.st_dev != boot::PROC_DEVICE || stat.st_mode & crate::stat::S_IFMT != crate::stat::S_IFDIR {
+        return None;
+    }
+    let member = stat.st_ino.checked_sub(boot::PROC_QID)?;
+    if member & 1 != 0 { return None; }
+    let pid = u32::try_from(member >> 1).ok()?;
+    dcpu32_os_abi::task_slot(pid).map(|_| pid)
+}
+
 pub use boot::{BootExports, BootTrees, HostNodes, HostShare};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};

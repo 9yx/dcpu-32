@@ -170,6 +170,10 @@ impl ForkMemory {
         match operation {
             BufferOperation::Copy(request) => unsafe { self.copy_to_caller_in(0, request) },
             BufferOperation::ReadUser { root, address, output } => ram.copy_user(root, address, output),
+            BufferOperation::ResolveFutex { root, address, expected, physical } => {
+                *physical = ram.checked_word(root, address, expected, None)?;
+                Ok(())
+            }
             BufferOperation::ResolveWord { root, address, expected, physical } => {
                 *physical = ram.resolve_word(root, address, expected, &self.frames)?;
                 Ok(())
@@ -200,6 +204,10 @@ impl ForkMemory {
             }
             BufferOperation::SharedMappingLeases { root, address, length, invalidate, output } => {
                 *output = self.shared_leases_in(ram, root, address, length, invalidate)?;
+                Ok(())
+            }
+            BufferOperation::WritableMappingLeases { leases, roots, output } => {
+                *output = self.writable_mapping_leases(ram, leases, roots);
                 Ok(())
             }
             BufferOperation::BeginMappedWriteSync { leases, roots, output } => {
@@ -681,10 +689,14 @@ impl Ram {
     }
 
     fn resolve_word(&self, root: u32, address: u32, expected: Option<u32>, frames: &FramePool) -> Result<u32, u32> {
+        self.checked_word(root, address, expected, Some(frames))
+    }
+
+    fn checked_word(&self, root: u32, address: u32, expected: Option<u32>, write: Option<&FramePool>) -> Result<u32, u32> {
         if address % 4 != 0 {
             return Err(EINVAL);
         }
-        let (frame, _) = self.user_frame(self.frame(root)?, address, Some(frames))?;
+        let (frame, _) = self.user_frame(self.frame(root)?, address, write)?;
         let physical = frame | (address & !FRAME);
         if let Some(expected) = expected {
             if unsafe { self.word(physical).read() } != expected {

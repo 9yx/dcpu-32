@@ -478,7 +478,12 @@ pub fn tcflow(fd: i32, action: u32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn fork() -> Result<i32, u32> {
-    let pid = call([FORK, 0, 0, 0])?;
+    fork_with_flags(0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn fork_with_flags(flags:u32) -> Result<i32,u32> {
+    let pid = call([FORK, flags, 0, 0])?;
     if pid == 0 {
         crate::ffi::reset_stream_locks_in_child();
         crate::ffi::reset_random_lock_in_child();

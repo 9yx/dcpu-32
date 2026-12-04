@@ -203,6 +203,12 @@ pub fn released_write_times(leases: u64) -> Result<u64, u32> {
     }
 }
 
+pub fn writable_mapping_leases(leases: u64) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(ACTIVE_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, dcpu32_os_abi::vm::QUERY_WRITE_CAPABLE_LEASES, 0]);
+    if reply.status == 0 { Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32)) }
+    else { Err(reply.words[0]) }
+}
+
 pub fn active_write_times(leases: u64) -> Result<u64, u32> {
     let reply = crate::transport::invoke(ACTIVE_WRITE_TIMES, 0, [leases as u32, (leases >> 32) as u32, 0, 0]);
     if reply.status == 0 {

@@ -109,6 +109,12 @@ impl RecordLocks {
         self.len == 0
     }
 
+    pub(crate) fn clear_process(&mut self,pid:u32) {
+        let mut n=0;
+        for i in 0..self.len {if self.entries[i].owner!=Owner::Process(pid){self.entries[n]=self.entries[i];n+=1;}}
+        self.len=n;
+    }
+
     pub(crate) fn clear(&mut self, file: LockFile, owner: Owner) {
         let mut current = 0;
         for index in 0..self.len {

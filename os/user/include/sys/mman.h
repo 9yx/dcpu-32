@@ -2,6 +2,8 @@
 #define _DCPU32_SYS_MMAN_H
 
 #include <sys/types.h>
+#include <linux/memfd.h>
+int memfd_create(const char *name, unsigned int flags);
 
 #define PROT_NONE 0
 #define PROT_READ 1

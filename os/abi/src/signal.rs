@@ -121,3 +121,5 @@ pub const fn signal_bit(signal: i32) -> Option<u32> {
     }
     None
 }
+
+pub const SIGNAL_FD_PENDING:u32=240;

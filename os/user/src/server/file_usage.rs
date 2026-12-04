@@ -63,7 +63,10 @@ impl<D: BlockDevice> Server<'_, D> {
             if target.matches(Identity::of(&mut self.fs, process.cwd.node())?, filesystem) {
                 usage |= CURRENT_DIRECTORY;
             }
-            for file in process.descriptors.open_files() {
+            let tables = self.fd_groups.for_process(process.pid);
+            for file in self.processes.iter().enumerate()
+                .filter(|(index, _)| tables & (1 << index) != 0)
+                .flat_map(|(_, owner)| owner.descriptors.open_files()) {
                 let matches = match file {
                     OpenFile::Filesystem(index) => {
                         let node = self.files.file_ref(index).node;

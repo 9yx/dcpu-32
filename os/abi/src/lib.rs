@@ -245,3 +245,7 @@ pub fn task_slot(pid: u32) -> Option<usize> {
     }
     Some((pid - 1) as usize % MAX_TASKS)
 }
+
+/// POSIX grants its device backend a bounded buffer for the active IPC request.
+pub const PUBLISH_REQUEST_SLICE:u32=250;
+pub const ACCESS_REQUEST_SLICE:u32=251;

@@ -167,6 +167,17 @@ impl<'a> NetworkMount<'a> {
 }
 
 impl NetworkPort for NetworkMount<'_> {
+    fn route(&mut self, request: &[u8], reply: &mut [u8]) -> Result<usize,u32> {
+        let file = self.open_file(&[b"route"], O_RDWR)?;
+        let result = self.client.write(file,0,request).and_then(|n| {
+            if n != request.len() { return Err(EIO); }
+            self.client.read(file,0,reply)
+        });
+        let close = self.client.clunk(file.fid);
+        let n = result?;
+        close?;
+        Ok(n)
+    }
     fn interface(&mut self) -> Result<Option<InterfaceInfo>, u32> {
         if self.identity.is_none() {
             let file = match self.open_file(&[b"interfaces"], O_RDONLY) {

@@ -325,6 +325,7 @@ impl Tree for TmpExport<'_> {
             return self.fs.mark_accessed(node);
         }
         let now = self.fs.now()?;
+        if let Some(mode) = mode { self.fs.check_chmod(node, mode)?; }
         if let Some(size) = request.size {
             // A size failure must precede ownership or permission changes.
             self.fs.resize(node, size, now)?;
@@ -339,6 +340,11 @@ impl Tree for TmpExport<'_> {
             self.fs.apply_times(node, request.times, now);
         }
         Ok(())
+    }
+
+    fn file_seals(&mut self, ExportNode(node): ExportNode, op: u32, arg: u32) -> Result<u32, u32> {
+        if !self.subject.privileged() { return Err(EPERM); }
+        self.fs.file_seals(node, op, arg)
     }
 
     fn create_unnamed(&mut self, ExportNode(parent): ExportNode, mode: u32, uid: u32, gid: u32) -> Result<ExportNode, u32> {

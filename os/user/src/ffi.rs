@@ -32,6 +32,13 @@ mod group;
 mod hash_search;
 mod iconv;
 mod integer;
+mod linux_process;
+mod prctl;
+pub use prctl::{prctl, seccomp};
+mod syscall;
+pub use syscall::syscall;
+mod capability;
+pub use capability::{capget, capset};
 mod langinfo;
 mod message_queue;
 mod named_message_queue;
@@ -41,6 +48,8 @@ mod interfaces;
 pub use inet::{inet_ntop, inet_pton};
 pub use network_order::{htonl, htons, ntohl, ntohs};
 mod libgen;
+mod linux_file;
+pub use linux_file::{close_range, memfd_create, sendfile, splice, statx};
 pub use libgen::{basename, dirname};
 mod locale;
 pub(crate) use locale::reset_lock_in_child as reset_locale_lock_in_child;
@@ -870,7 +879,7 @@ unsafe fn unix_address(
 /// The address contains a readable family and NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+    if let Some(size) = unsafe { fixed_sockaddr_size(address, length) } {
         if length as usize != size {
             return failure(crate::EINVAL as c_int) as c_int;
         }
@@ -890,7 +899,7 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         crate::pthread::cancellation::pthread_testcancel();
         return status_result(crate::socket::disconnect_datagram(fd));
     }
-    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+    if let Some(size) = unsafe { fixed_sockaddr_size(address, length) } {
         if length as usize != size {
             return failure(crate::EINVAL as c_int) as c_int;
         }
@@ -908,20 +917,21 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 }
 
 unsafe fn datagram_address(address: *const c_void, length: c_uint) -> Result<crate::socket::DatagramAddress, u32> {
-    use crate::socket::{decode_internet, DatagramAddress};
-    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+    use crate::socket::DatagramAddress;
+    if let Some(size) = unsafe { fixed_sockaddr_size(address, length) } {
         if (length as usize) < size {
             return Err(crate::EINVAL);
         }
         let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), size) };
-        return decode_internet(bytes).map(DatagramAddress::Internet);
+        return DatagramAddress::decode(bytes);
     }
     unsafe { unix_address(address, length) }.map(DatagramAddress::Unix)
 }
 
-unsafe fn internet_sockaddr_size(address: *const c_void, length: c_uint) -> Option<usize> {
+unsafe fn fixed_sockaddr_size(address: *const c_void, length: c_uint) -> Option<usize> {
     if address.is_null() || length < 2 { return None; }
-    crate::socket::internet_address_bytes(unsafe { address.cast::<u16>().read_unaligned() })
+    let family = unsafe { address.cast::<u16>().read_unaligned() };
+    if i32::from(family) == crate::netlink::AF_NETLINK { Some(12) } else { crate::socket::internet_address_bytes(family) }
 }
 
 unsafe fn output_datagram_address(address: *mut c_void, length: *mut c_uint, result: crate::socket::DatagramAddress) {
@@ -1173,6 +1183,7 @@ pub unsafe extern "C" fn sendto(
         unsafe { core::slice::from_raw_parts(buffer.cast(), len) }
     };
     let result = unsafe { datagram_address(address, length) }.and_then(|address| match address {
+        crate::socket::DatagramAddress::Netlink(address) => crate::socket::sendmsg_netlink(fd, &[bytes], flags, address),
         crate::socket::DatagramAddress::Unix(address) => crate::socket::sendto(fd, bytes, flags, &address),
         crate::socket::DatagramAddress::Internet(address) => crate::socket::sendmsg_to_internet(fd, &[bytes], flags, address),
     });
@@ -1780,7 +1791,7 @@ pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_in
         }));
     }
     let arg = match command {
-        F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETFD | F_SETFL => {
+        F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETFD | F_SETFL | crate::memfd::F_ADD_SEALS => {
             unsafe { args.next_arg::<c_int>() as u32 }
         }
         _ => 0,
@@ -2663,7 +2674,5 @@ pub unsafe extern "C" fn clock_nanosleep(
     unsafe { sleep_timespec(clock, flags as u32, request, remaining) }.err().unwrap_or(0) as c_int
 }
 
-mod prctl;
-pub use prctl::{prctl, seccomp};
-mod capability;
-pub use capability::{capget, capset};
+mod linux_events;
+mod io_uring;
