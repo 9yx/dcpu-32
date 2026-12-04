@@ -298,7 +298,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| endpoint_size(version) as i64),
             Node::ConnectResult(_) => 4,
             Node::NoDelay(_) | Node::V6Only(_) | Node::ReuseAddr(_)
-            | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_)) => 1,
+            | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_) | UdpNode::ReuseAddr(_)) => 1,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
         };
@@ -369,7 +369,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn close(&mut self, node: Node) {
         if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Remote(id)
-            | UdpNode::Events(id) | UdpNode::V6Only(id) | UdpNode::Broadcast(id)) = node {
+            | UdpNode::Events(id) | UdpNode::V6Only(id) | UdpNode::Broadcast(id) | UdpNode::ReuseAddr(id)) = node {
             if let Some(sessions) = &mut self.udp {
                 sessions.close(&mut self.sessions.sockets, id);
             }
@@ -461,6 +461,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 reuseaddr = [u8::from(self.sessions.reuseaddr(id, None)?)];
                 &reuseaddr
             }
+            Node::Udp(UdpNode::ReuseAddr(id)) => {
+                reuseaddr = [u8::from(self.udp.as_mut().ok_or(ENOENT)?.reuseaddr(id, None)?)];
+                &reuseaddr
+            }
             Node::Events(id) => {
                 let ready = self.sessions.readiness(id)?;
                 let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
@@ -508,6 +512,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             },
             Node::ReuseAddr(id) if offset == 0 => match input {
                 [value @ (0 | 1)] => self.sessions.reuseaddr(id, Some(*value != 0)).map(|_| 1),
+                _ => Err(EINVAL),
+            },
+            Node::Udp(UdpNode::ReuseAddr(id)) if offset == 0 => match input {
+                [value @ (0 | 1)] => self.udp.as_mut().ok_or(ENOENT)?.reuseaddr(id, Some(*value != 0)).map(|_| 1),
                 _ => Err(EINVAL),
             },
             Node::Data(id) => self.sessions.write(id, input),

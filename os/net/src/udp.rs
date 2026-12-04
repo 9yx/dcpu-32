@@ -57,8 +57,28 @@ struct Entry<'a> {
     opens: u16,
     family: Family,
     broadcast: bool,
+    reuseaddr: bool,
+    bind_order: u32,
     local: IpListenEndpoint,
     peer: Option<Peer>,
+}
+
+impl Entry<'_> {
+    fn receives(&self, port: u16, destination: IpAddress, metadata: &UdpMetadata) -> bool {
+        self.local.port == port && self.family.binds(self.local.addr, destination.version())
+            && self.local.addr.is_none_or(|bound| bound.is_unspecified() || bound == destination)
+            && peer_matches(self.peer, metadata)
+    }
+
+    fn queue(&mut self, packet: &[u8], metadata: UdpMetadata) {
+        if let Ok(buffer) = self.receive.enqueue(packet.len(), metadata) {
+            buffer.copy_from_slice(packet);
+        }
+    }
+}
+
+fn peer_matches(peer: Option<Peer>, metadata: &UdpMetadata) -> bool {
+    peer.is_none_or(|peer| metadata.endpoint == peer.address && metadata.local_address == Some(peer.source))
 }
 
 fn is_broadcast(destination: IpAddress, addresses: &[IpCidr]) -> bool {
@@ -84,6 +104,7 @@ fn check_peer(entry: &Entry<'_>, peer: IpEndpoint, addresses: &[IpCidr]) -> Resu
 pub(crate) struct Sessions<'a> {
     entries: [Entry<'a>; UDP_SESSIONS],
     next: u32,
+    next_bind: u32,
 }
 
 impl<'a> Sessions<'a> {
@@ -102,10 +123,10 @@ impl<'a> Sessions<'a> {
             Entry {
                 socket, receive: PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
                 id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4),
-                broadcast: false, local: IpListenEndpoint::default(), peer: None,
+                broadcast: false, reuseaddr: false, bind_order: 0, local: IpListenEndpoint::default(), peer: None,
             }
         });
-        Self { entries, next: 1 }
+        Self { entries, next: 1, next_bind: 1 }
     }
 
     fn find(&self, id: u32) -> Result<&Entry<'a>, u32> {
@@ -137,6 +158,14 @@ impl<'a> Sessions<'a> {
         Ok(entry.broadcast)
     }
 
+    pub fn reuseaddr(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
+        let entry = self.find_mut(id)?;
+        if let Some(value) = value {
+            entry.reuseaddr = value;
+        }
+        Ok(entry.reuseaddr)
+    }
+
     pub fn native_address(&self, id: u32, address: IpAddress) -> Result<IpAddress, u32> {
         self.find(id)?.family.native_address(address)
     }
@@ -163,6 +192,7 @@ impl<'a> Sessions<'a> {
         entry.opens = 1;
         entry.family = Family::new(version);
         entry.broadcast = false;
+        entry.reuseaddr = false;
         Ok(id)
     }
 
@@ -187,22 +217,28 @@ impl<'a> Sessions<'a> {
             return Err(EINVAL);
         }
         let address = (!address.is_unspecified() || address.version() != entry.family.version).then_some(address);
-        let busy = |port| self.entries.iter().any(|other| {
+        let busy = |port, reuseaddr| self.entries.iter().any(|other| {
             let bound = other.local;
             bound.port == port && entry.family.overlaps(address, other.family, bound.addr)
+                && !(reuseaddr && other.reuseaddr)
         });
         let port = if port == 0 {
             (FIRST_EPHEMERAL..FIRST_EPHEMERAL + UDP_SESSIONS as u16)
-                .find(|port| !busy(*port)).ok_or(EADDRINUSE)?
-        } else if busy(port) {
+                .find(|port| !busy(*port, false)).ok_or(EADDRINUSE)?
+        } else if busy(port, entry.reuseaddr) {
             return Err(EADDRINUSE);
         } else {
             port
         };
         let local = IpListenEndpoint { addr: address, port };
         let stack_endpoint = IpListenEndpoint { addr: address.filter(|ip| !ip.is_unspecified()), port };
+        let bind_order = self.next_bind;
+        let next_bind = bind_order.checked_add(1).ok_or(EOVERFLOW)?;
         sockets.get_mut::<Socket>(entry.socket).bind(stack_endpoint).map_err(|_| EINVAL)?;
-        self.find_mut(id)?.local = local;
+        self.next_bind = next_bind;
+        let entry = self.find_mut(id)?;
+        entry.local = local;
+        entry.bind_order = bind_order;
         Ok(())
     }
 
@@ -242,12 +278,8 @@ impl<'a> Sessions<'a> {
         entry.peer.map(|peer| entry.family.wire_endpoint(peer.address)).ok_or(ENOTCONN)
     }
 
-    fn peer_matches(peer: Option<Peer>, metadata: &UdpMetadata) -> bool {
-        peer.is_none_or(|peer| metadata.endpoint == peer.address && metadata.local_address == Some(peer.source))
-    }
-
     fn filter(entry: &mut Entry<'_>) {
-        while entry.receive.peek().is_ok_and(|(metadata, _)| !Self::peer_matches(entry.peer, metadata)) {
+        while entry.receive.peek().is_ok_and(|(metadata, _)| !peer_matches(entry.peer, metadata)) {
             let _ = entry.receive.dequeue();
         }
     }
@@ -260,17 +292,17 @@ impl<'a> Sessions<'a> {
             while let Ok((packet, metadata)) = socket.recv() {
                 let Some(destination) = metadata.local_address else { continue; };
                 let version = destination.version();
-                let group = destination.is_multicast() || is_broadcast(destination, addresses);
                 // smoltcp delivers to its first matching socket, even for the other family.
-                let target = self.entries.iter_mut().find(|entry| {
-                    entry.local.port == port && entry.family.binds(entry.local.addr, version)
-                        && (group || entry.local.addr.is_none_or(|bound| bound.is_unspecified() || bound == destination))
-                        && Self::peer_matches(entry.peer, &metadata)
-                });
-                if let Some(target) = target {
-                    if let Ok(buffer) = target.receive.enqueue(packet.len(), metadata) {
-                        buffer.copy_from_slice(packet);
+                let targets = self.entries.iter_mut().filter(|entry| entry.receives(port, destination, &metadata));
+                if destination.is_multicast() || is_broadcast(destination, addresses) {
+                    for target in targets {
+                        target.queue(packet, metadata);
                     }
+                } else if let Some(target) = targets.max_by_key(|entry| (
+                    entry.peer.is_some(), entry.local.addr == Some(destination),
+                    entry.family.version == version, entry.bind_order,
+                )) {
+                    target.queue(packet, metadata);
                 }
             }
         }

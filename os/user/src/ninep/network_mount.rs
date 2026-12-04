@@ -365,7 +365,7 @@ impl NetworkPort for NetworkMount<'_> {
         self.boolean_option(handle, b"broadcast", value)
     }
 
-    fn tcp_reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
+    fn reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
         self.boolean_option(handle, b"reuseaddr", value)
     }
 

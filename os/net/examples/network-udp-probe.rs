@@ -19,7 +19,7 @@ mod guest {
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
             setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
             IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
-            SO_BROADCAST, SO_RCVTIMEO, SO_TYPE},
+            SO_BROADCAST, SO_RCVTIMEO, SO_REUSEADDR, SO_TYPE},
         time::monotonic_micros,
         uio::{readv, writev, IoVec},
     };
@@ -267,6 +267,60 @@ mod guest {
         close(fd).unwrap();
     }
 
+    fn reuse_udp() {
+        let host = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000);
+        let exact = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        bind_ipv4(exact, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 8084)).unwrap();
+        let latest = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let older = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8084);
+        assert_eq!(getsockopt(older, SOL_SOCKET, SO_REUSEADDR), Ok(0));
+        set_option(older, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        assert_eq!(bind_ipv4(older, wildcard), Err(EADDRINUSE));
+        set_option(exact, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(older, wildcard).unwrap();
+        assert_eq!(bind_ipv4(latest, wildcard), Err(EADDRINUSE));
+        set_option(latest, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(latest, wildcard).unwrap();
+        let dual = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        set_option(dual, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        set_option(dual, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        dcpu32_user::socket::bind_ipv6(dual, SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8084, 0, 0)).unwrap();
+
+        let mut bytes = [0; 9];
+        write(1, b"POSIX UDP reuse exact\n").unwrap();
+        assert_eq!(recvfrom_ipv4(exact, &mut bytes, 0), Ok((5, host)));
+        assert_eq!(&bytes[..5], b"exact");
+        assert_eq!(recvfrom_ipv4(latest, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        assert_eq!(recvfrom_ipv4(older, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        connect_ipv4(older, host).unwrap();
+        write(1, b"POSIX UDP reuse connected\n").unwrap();
+        assert_eq!(recvfrom_ipv4(older, &mut bytes, 0), Ok((9, host)));
+        assert_eq!(&bytes, b"connected");
+        assert_eq!(recvfrom_ipv4(exact, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        disconnect_datagram(older).unwrap();
+
+        write(1, b"POSIX UDP reuse broadcast\n").unwrap();
+        for fd in [older, latest] {
+            assert_eq!(recvfrom_ipv4(fd, &mut bytes, 0), Ok((9, host)));
+            assert_eq!(&bytes, b"broadcast");
+        }
+        let mapped = SocketAddrV6::new(host.ip().to_ipv6_mapped(), host.port(), 0, 0);
+        assert_eq!(recvfrom_ipv6(dual, &mut bytes, 0), Ok((9, mapped)));
+        assert_eq!(&bytes, b"broadcast");
+        assert_eq!(recvfrom_ipv4(exact, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        close(exact).unwrap();
+
+        write(1, b"POSIX UDP reuse latest\n").unwrap();
+        assert_eq!(recvfrom_ipv4(latest, &mut bytes, 0), Ok((6, host)));
+        assert_eq!(&bytes[..6], b"latest");
+        assert_eq!(recvfrom_ipv4(older, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        assert_eq!(recvfrom_ipv6(dual, &mut bytes, MSG_DONTWAIT), Err(EAGAIN));
+        for fd in [latest, older, dual] {
+            close(fd).unwrap();
+        }
+    }
+
     fn run() -> i32 {
         let socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
@@ -341,6 +395,7 @@ mod guest {
         ipv6_io();
         dual_stack_udp();
         broadcast_udp();
+        reuse_udp();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

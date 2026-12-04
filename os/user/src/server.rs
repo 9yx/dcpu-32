@@ -2803,8 +2803,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 network.tcp_nodelay(handle, value.map(|s| s != 0)).map(u64::from),
             (SOL_SOCKET, SO_BROADCAST) if kind.datagram() =>
                 network.udp_broadcast(handle, value.map(|value| value != 0)).map(u64::from),
-            (SOL_SOCKET, SO_REUSEADDR) if !kind.datagram() =>
-                network.tcp_reuseaddr(handle, value.map(|value| value != 0)).map(u64::from),
+            (SOL_SOCKET, SO_REUSEADDR) =>
+                network.reuseaddr(handle, value.map(|value| value != 0)).map(u64::from),
             _ => Err(crate::ENOPROTOOPT),
         }
     }
