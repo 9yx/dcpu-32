@@ -63,17 +63,21 @@ fn run(start: &Startup<'_>) -> i32 {
     if follow != Follow::All {
         flags |= FTW_PHYS;
     }
-    let default = args.peek().is_none().then_some(b".".as_slice());
+    let first = args.next().unwrap_or(b".");
+    let track_all = follow == Follow::All || args.peek().is_some();
+    let mut seen = BTreeSet::new();
     let mut failed = false;
-    for root in args.chain(default) {
-        failed |= report_operand(root, flags, follow, report, kilo);
+    for root in core::iter::once(first).chain(args) {
+        failed |= report_operand(root, flags, follow, report, kilo, track_all, &mut seen);
     }
     i32::from(failed)
 }
 
-fn report_operand(root: &[u8], flags: u32, follow: Follow, report: Report, kilo: bool) -> bool {
+fn report_operand(
+    root: &[u8], flags: u32, follow: Follow, report: Report, kilo: bool, track_all: bool,
+    seen: &mut BTreeSet<(u32, u64)>,
+) -> bool {
     let mut subtotals = Vec::<u64>::new();
-    let mut seen = BTreeSet::new();
     let mut failed = false;
     let result = walk_tree(root, flags, follow == Follow::Operands, |path, stat, visit, location| {
         let path = path.to_bytes();
@@ -105,7 +109,7 @@ fn report_operand(root: &[u8], flags: u32, follow: Follow, report: Report, kilo:
             subtotals.resize(depth + 1, 0);
         }
         let children = core::mem::take(&mut subtotals[depth]);
-        if (follow == Follow::All || stat.st_nlink > 1)
+        if (track_all || stat.st_nlink > 1)
             && !seen.insert((stat.st_dev, stat.st_ino))
         {
             return Control::Continue;
