@@ -29,6 +29,7 @@ struct Entry {
     opens: u16,
     local: Option<IpListenEndpoint>,
     started: bool,
+    receive_closed: bool,
     backlog: usize,
     queued_for: u32,
     outbound: Outbound,
@@ -59,7 +60,7 @@ impl<'a> Sessions<'a> {
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
         Self { sockets, entries, next: 1 }
     }
@@ -93,7 +94,7 @@ impl<'a> Sessions<'a> {
         let id = self.next_id()?;
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(None);
-        *entry = Entry { id, owner, opens: 1, local: None, started: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        *entry = Entry { id, owner, opens: 1, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -219,6 +220,9 @@ impl<'a> Sessions<'a> {
         for entry in &mut self.entries {
             let socket = self.sockets.get_mut::<Socket>(entry.handle);
             let state = socket.state();
+            if entry.receive_closed {
+                Self::discard_received(socket);
+            }
             if let Outbound::Waiting(deadline) = entry.outbound {
                 if matches!(state, State::Established | State::CloseWait) {
                     entry.outbound = Outbound::Done(0);
@@ -324,9 +328,10 @@ impl<'a> Sessions<'a> {
         if matches!(entry.outbound, Outbound::Done(errno) if errno != 0) {
             return Ok(Readiness { read: true, hangup: true, error: true, ..Readiness::default() });
         }
-        let hangup = matches!(socket.state(), State::Closed | State::TimeWait);
+        let hangup = matches!(socket.state(), State::Closed | State::TimeWait)
+            || (entry.receive_closed && !socket.may_send());
         Ok(Readiness {
-            read: socket.can_recv() || !socket.may_recv(),
+            read: entry.receive_closed || socket.can_recv() || !socket.may_recv(),
             write: !hangup && (socket.can_send() || !socket.may_send()),
             hangup,
             error: false,
@@ -359,6 +364,32 @@ impl<'a> Sessions<'a> {
         Ok(self.sockets.get::<Socket>(self.entries[index].handle).state())
     }
 
+    pub fn shutdown(&mut self, id: u32, receive: bool, send: bool) -> Result<(), u32> {
+        let index = self.entry(id)?;
+        let entry = &mut self.entries[index];
+        let socket = self.sockets.get_mut::<Socket>(entry.handle);
+        if !entry.started || entry.backlog != 0 || Self::pending(socket) || socket.state() == State::Closed {
+            return Err(ENOTCONN);
+        }
+        if receive {
+            entry.receive_closed = true;
+            Self::discard_received(socket);
+        }
+        if send {
+            socket.close();
+        }
+        Ok(())
+    }
+
+    fn discard_received(socket: &mut Socket<'_>) {
+        // Dequeue using the TCP API so the receive window can reopen for the peer.
+        while socket.can_recv() {
+            if socket.recv(|bytes| (bytes.len(), bytes.len())).unwrap_or(0) == 0 {
+                break;
+            }
+        }
+    }
+
     pub fn hangup(&mut self, id: u32) -> Result<(), u32> {
         let index = self.entry(id)?;
         if self.entries[index].backlog != 0 {
@@ -389,6 +420,9 @@ impl<'a> Sessions<'a> {
     }
 
     pub fn read(&mut self, id: u32, output: &mut [u8]) -> Result<usize, u32> {
+        if self.entries[self.entry(id)?].receive_closed {
+            return Ok(0);
+        }
         let socket = self.connected(id)?;
         if output.is_empty() {
             Ok(0)

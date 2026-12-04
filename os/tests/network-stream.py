@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from tcp import SOURCE_PORT, echo, finish, handshake, wait_for_output
+from tcp import ACK, FIN, PSH, SOURCE_PORT, echo, handshake, receive_tcp, tcp_frame, wait_for, wait_for_output
 
 
 emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
@@ -32,10 +32,25 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             wait_for_output(process, b"POSIX stream receive ready\n")
             for payload in [bytes(i % 251 for i in range(400)), b"short", b"scalar send and recv"]:
                 local, remote = echo(peer, guest, SOURCE_PORT, local, remote, payload)
-            finish(peer, guest, SOURCE_PORT, local, remote)
+            def receive_fin(frame):
+                packet = receive_tcp(frame, SOURCE_PORT)
+                return packet if packet is not None and packet[2] & FIN else None
+
+            fin, acknowledged, _, data = wait_for(
+                peer, guest, tcp_frame(SOURCE_PORT, local, remote, ACK | PSH, b"!"), receive_fin
+            )
+            local += 1
+            assert (fin, acknowledged, data) == (remote, local, b"")
+            remote = (remote + 1) & 0xFFFFFFFF
+            def acknowledge_reverse(frame):
+                packet = receive_tcp(frame, SOURCE_PORT)
+                return packet if packet is not None and packet[1] == local + 7 and packet[2] & ACK else None
+
+            wait_for(peer, guest, tcp_frame(SOURCE_PORT, local, remote, ACK | PSH, b"reverse"), acknowledge_reverse)
+            peer.sendto(tcp_frame(SOURCE_PORT, local + 7, remote, ACK | FIN), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX stream over 9P complete\n" in out, (out, errors)
-print("Stock POSIX TCP stream passed poll/select, EFAULT recovery, peek, scalar and vector I/O, duplicate descriptors and EOF")
+print("Stock POSIX TCP stream passed poll/select, EFAULT recovery, peek, scalar and vector I/O, duplicate descriptors, SHUT_WR, SIGPIPE and EOF")

@@ -551,7 +551,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT)
+        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SHUTDOWN)
             || network::StreamRequest::handles(operation)
         {
             process.descriptors.socket_index(fd).ok().and_then(|index| {
@@ -705,6 +705,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return Some(socket_value_reply(result));
         }
         if let Some((file, handle)) = internet_operation {
+            if operation == SHUTDOWN {
+                use crate::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
+                let [header, _, how, reserved] = request;
+                let how = how as i32;
+                if header != SHUTDOWN || reserved != 0 || !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
+                    return Some([EINVAL, 0, 0, 0]);
+                }
+                let result = self.network.as_mut().ok_or(crate::ENODEV).and_then(|network| {
+                    network.shutdown(handle, how != SHUT_WR, how != SHUT_RD)
+                });
+                return Some([result.err().unwrap_or(0), 0, 0, 0]);
+            }
             let OpenFile::Socket(index) = file else { unreachable!() };
             let mut forced_nonblocking = false;
             let (action, timeout_kind, result) = if network::StreamRequest::handles(operation) {

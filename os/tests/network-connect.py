@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 
-from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, RST, SYN, receive_tcp, tcp_frame, wait_for, wait_for_output
+from tcp import ACK, GUEST_IP, GUEST_MAC, HOST_IP, HOST_MAC, FIN, PSH, RST, SYN, receive_tcp, tcp_frame, wait_for, wait_for_output
 
 
 def receive_syn(peer, guest, local, remote):
@@ -66,6 +66,18 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 return packet if packet is not None and packet[1] == 2001 and packet[2] == ACK else None
 
             wait_for(peer, guest, syn_ack, read_ack)
+            wait_for_output(process, b"POSIX shutdown receive ready\n")
+
+            def read_after_shutdown(frame):
+                packet = receive_tcp(frame, 8080, source_port=49152)
+                return packet if packet is not None and packet[3] else None
+
+            discard = tcp_frame(8080, 2001, acknowledged, ACK | PSH, b"discard", destination_port=49152)
+            seq, ack, flags, payload = wait_for(peer, guest, discard, read_after_shutdown)
+            assert (seq, ack, payload) == (acknowledged, 2008, b"after RD")
+            assert not flags & (FIN | RST)
+            peer.sendto(tcp_frame(8080, ack, (seq + len(payload)) & 0xFFFFFFFF,
+                                  ACK, destination_port=49152), guest)
             wait_for_output(process, b"POSIX connect refusal ready\n")
             acknowledged = receive_syn(peer, guest, 49153, 8081)
             reset = tcp_frame(8081, 0, acknowledged, RST | ACK, destination_port=49153)
@@ -75,4 +87,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX connect over 9P complete\n" in out, (out, errors)
-print("Stock POSIX connect passed outbound TCP, EINPROGRESS, EALREADY, poll and one-shot SO_ERROR")
+print("Stock POSIX connect passed outbound TCP, EINPROGRESS, EALREADY, poll, one-shot SO_ERROR, SHUT_RD and SHUT_RDWR")

@@ -9,9 +9,9 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
-        close, dup, write, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN,
-        socket::{connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, socket,
-            AF_INET, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR},
+        close, dup, write, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
+        socket::{connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, recv, send, shutdown, socket,
+            AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR},
         poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
         select::{select, FdSet, Timeval},
     };
@@ -34,7 +34,18 @@ mod guest {
         assert_eq!(getsockname_ipv4(first), Ok(SocketAddrV4::new(local, 49152)));
         assert_eq!(connect_ipv4(first, peer), Err(EISCONN));
 
+        let alias = dup(first).unwrap();
+        let mut bytes = [0; 7];
+        write(1, b"POSIX shutdown receive ready\n").unwrap();
+        assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(bytes.len()));
+        assert_eq!(&bytes, b"discard");
+        shutdown(first, SHUT_RD).unwrap();
+        assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(0));
+        assert_eq!(send(alias, b"after RD", MSG_NOSIGNAL), Ok(8));
+        close(alias).unwrap();
+
         let second = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+        assert_eq!(shutdown(second, SHUT_RDWR), Err(ENOTCONN));
         let peer = SocketAddrV4::new(remote, 8081);
         assert_eq!(connect_ipv4(second, peer), Err(EINPROGRESS));
         assert_eq!(connect_ipv4(second, peer), Err(EALREADY));
@@ -60,6 +71,9 @@ mod guest {
         assert!(!exceptions.contains(survivor));
         assert_eq!(getsockname_ipv4(survivor), Ok(SocketAddrV4::new(local, 49153)));
         close(survivor).unwrap();
+        shutdown(first, SHUT_RDWR).unwrap();
+        assert_eq!(recv(first, &mut bytes, 0), Ok(0));
+        assert_eq!(send(first, b"x", MSG_NOSIGNAL), Err(EPIPE));
         close(first).unwrap();
         write(1, b"POSIX connect over 9P complete\n").unwrap();
         0

@@ -239,6 +239,22 @@ impl NetworkPort for NetworkMount<'_> {
         Ok(events)
     }
 
+    fn shutdown(&mut self, handle: u8, receive: bool, send: bool) -> Result<(), u32> {
+        let direction = match (receive, send) {
+            (true, false) => "read",
+            (false, true) => "write",
+            (true, true) => "both",
+            (false, false) => return Err(crate::EINVAL),
+        };
+        self.control(handle, format_args!("shutdown {direction}"))?;
+        if receive {
+            let connection = self.connections[handle as usize].as_mut().expect("active socket");
+            connection.read_start = 0;
+            connection.read_end = 0;
+        }
+        Ok(())
+    }
+
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {
         self.control(handle, format_args!("bind {}!{}", address.ip(), address.port()))
     }

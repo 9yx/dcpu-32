@@ -104,6 +104,9 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 let (address, port) = address_and_port(endpoint)?;
                 self.sessions.connect(id, IpEndpoint::new(address.into(), port), self.interface.context(), self.now)
             }
+            (Some("shutdown"), Some("read"), None, None) => self.sessions.shutdown(id, true, false),
+            (Some("shutdown"), Some("write"), None, None) => self.sessions.shutdown(id, false, true),
+            (Some("shutdown"), Some("both"), None, None) => self.sessions.shutdown(id, true, true),
             (Some("hangup"), None, None, None) => self.sessions.hangup(id),
             _ => Err(EINVAL),
         }

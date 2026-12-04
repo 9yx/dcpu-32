@@ -7,12 +7,14 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use core::{ffi::{c_int, c_void}, net::{Ipv4Addr, SocketAddrV4}};
+    use core::{ffi::{c_int, c_void}, net::{Ipv4Addr, SocketAddrV4}, sync::atomic::{AtomicBool, Ordering}};
     use dcpu32_user::{
-        close, dup, read, write, EAGAIN,
-        poll::{poll, PollFd, POLLIN, POLLOUT},
+        close, dup, read, write, EAGAIN, EINVAL, ENOTCONN, EPIPE,
+        poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
         select::{select, FdSet, Timeval},
-        socket::{accept4_ipv4, bind_ipv4, listen, recv, send, socket, AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SOCK_STREAM},
+        signal::{sigaction, SigAction, SIGPIPE},
+        socket::{accept4_ipv4, bind_ipv4, listen, recv, send, shutdown, socket,
+            AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SHUT_WR, SOCK_STREAM},
         uio::{readv, writev},
     };
 
@@ -21,15 +23,24 @@ mod guest {
     unsafe extern "C" {
         #[link_name = "read"]
         fn c_read(fd: c_int, buffer: *mut c_void, length: usize) -> isize;
+        #[link_name = "shutdown"]
+        fn c_shutdown(fd: c_int, how: c_int) -> c_int;
         fn __dcpu_errno_location() -> *mut c_int;
     }
 
     static READ_ONLY: [u8; 16] = [31; 16];
+    static BROKEN_PIPE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn mark_pipe(_: c_int) {
+        BROKEN_PIPE.store(true, Ordering::Relaxed);
+    }
 
     fn run() -> i32 {
         let listener = socket(AF_INET, SOCK_STREAM, 0).unwrap();
         bind_ipv4(listener, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)).unwrap();
         listen(listener, 1).unwrap();
+        assert_eq!(shutdown(listener, SHUT_WR), Err(ENOTCONN));
+        assert_eq!(shutdown(listener, -1), Err(EINVAL));
         let mut ready = [PollFd::new(listener, POLLIN)];
         assert_eq!(poll(&mut ready, 2), Ok(0));
         write(1, b"POSIX stream listen ready\n").unwrap();
@@ -81,13 +92,20 @@ mod guest {
         let count = recv(alias, &mut scalar, 0).unwrap();
         assert_eq!(&scalar[..count], b"scalar send and recv");
         assert_eq!(send(stream, &scalar[..count], MSG_NOSIGNAL), Ok(count));
+        assert_eq!(read(stream, &mut marker), Ok(1));
+        assert_eq!(marker[0], b'!');
+        assert_eq!(unsafe { c_shutdown(stream, SHUT_WR) }, 0);
+        sigaction(SIGPIPE, Some(SigAction::handler(mark_pipe, 0, 0))).unwrap();
+        assert_eq!(send(alias, b"x", MSG_NOSIGNAL), Err(EPIPE));
+        assert!(!BROKEN_PIPE.load(Ordering::Relaxed));
+        assert_eq!(write(alias, b"x"), Err(EPIPE));
+        assert!(BROKEN_PIPE.load(Ordering::Relaxed));
+        assert_eq!(read(alias, &mut scalar), Ok(7));
+        assert_eq!(&scalar[..7], b"reverse");
         close(stream).unwrap();
-        ready[0] = PollFd::new(alias, POLLIN);
+        ready[0] = PollFd::new(alias, POLLIN | POLLOUT);
         assert_eq!(poll(&mut ready, -1), Ok(1));
-        assert_eq!(ready[0].revents, POLLIN);
-        ready[0].events = POLLIN | POLLOUT;
-        assert_eq!(poll(&mut ready, 0), Ok(1));
-        assert_eq!(ready[0].revents, POLLIN | POLLOUT);
+        assert_eq!(ready[0].revents, POLLIN | POLLHUP);
         assert_eq!(read(alias, &mut marker), Ok(0));
         close(alias).unwrap();
         write(1, b"POSIX stream over 9P complete\n").unwrap();

@@ -113,6 +113,7 @@ pub trait NetworkPort {
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32>;
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32>;
     fn events(&mut self, handle: u8) -> Result<i16, u32>;
+    fn shutdown(&mut self, handle: u8, receive: bool, send: bool) -> Result<(), u32>;
     fn bind(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32>;
     fn listen(&mut self, handle: u8, backlog: i32) -> Result<(), u32>;
     fn endpoint(&mut self, handle: u8, peer: bool) -> Result<SocketAddrV4, u32>;
