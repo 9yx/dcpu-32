@@ -344,6 +344,8 @@ install -m 755 target/release/dcpu32-ld "$sysroot/lib/rustlib/$host/bin/dcpu32-l
 
 `pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old)` откладывает обработку запросов до восстановления состояния и следующей точки отмены. Новый поток начинает в режиме `PTHREAD_CANCEL_ENABLE` с типом `PTHREAD_CANCEL_DEFERRED`. Запрос `PTHREAD_CANCEL_ASYNCHRONOUS` возвращает `ENOTSUP`. Остальные обязательные точки отмены POSIX предстоит подключить. [Гостевая проверка](tests/pthread-cancel.c) · [Реализация в микроядре](../kernel/src/scheduler/cancellation.rs)
 
+`pread`, `pwrite`, `preadv` и `pwritev` проверяют ожидающую отмену потока до передачи запроса POSIX-службе. Если отмена включена и уже запрошена, функция завершает поток с `PTHREAD_CANCELED` до чтения или записи. [Гостевая проверка](tests/pthread-cancel-positioned.c)
+
 В Rust используйте `pthread::create`, `pthread::thread_join` и `pthread::thread_detach`. Для собственного стека передайте его начало, длину, стартовую функцию C, аргумент и признак отсоединения в `unsafe pthread::create_on_stack`. Стек должен оставаться доступным до выхода потока. Низкоуровневая `pthread::start_on_stack` принимает точку входа, которая сама вызывает `pthread::exit_worker`.
 
 Рабочий поток может читать и записывать обычный файл по дескриптору, открытому другим потоком процесса. После `read` и `write` оба потока видят одну позицию. Вызовы `pread` и `pwrite` сохраняют её.

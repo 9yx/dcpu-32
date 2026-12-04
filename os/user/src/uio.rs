@@ -98,6 +98,7 @@ fn vector_count(count: i32) -> Result<u32, u32> {
 pub(crate) unsafe fn positioned_raw(
     fd: i32, vectors: *const IoVec, count: i32, offset: i64, writing: bool,
 ) -> Result<usize, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
     let count = vector_count(count)?;
     if offset < 0 {
         return Err(EINVAL);
