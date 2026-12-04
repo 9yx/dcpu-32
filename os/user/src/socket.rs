@@ -1,4 +1,6 @@
-//! Local stream sockets and Unix pathname addresses.
+//! Socket ABI and address encoding.
+use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
 use crate::{
     EAFNOSUPPORT, EINVAL, EPROTONOSUPPORT, EPROTOTYPE, O_CLOEXEC, O_CLOFORK, O_NONBLOCK,
 };
@@ -6,11 +8,12 @@ use crate::{
 mod message;
 #[cfg(target_arch = "dcpu32")]
 pub use message::{
-    recvmsg, recvmsg_from, recvmsg_from_ipv4, recvmsg_with_rights, sendmsg, sendmsg_to, sendmsg_to_ipv4,
+    recvmsg, recvmsg_from, recvmsg_from_ipv4, recvmsg_from_ipv6, recvmsg_with_rights, sendmsg,
+    sendmsg_to, sendmsg_to_ipv4, sendmsg_to_ipv6,
     sendmsg_with_rights, ReceivedMessage,
 };
 #[cfg(target_arch = "dcpu32")]
-pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_raw};
+pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_internet, sendmsg_to_raw};
 #[cfg(target_arch = "dcpu32")]
 use crate::{
     client::restart_deferred,
@@ -32,10 +35,15 @@ pub const AF_UNSPEC: i32 = 0;
 pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
 pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 10;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
+pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV4_UDP_PAYLOAD_MAX: usize = 1472;
+pub const IPV6_UDP_PAYLOAD_MAX: usize = 1452;
 pub(crate) const IPV4_ADDRESS_BYTES: usize = 16;
+pub(crate) const IPV6_ADDRESS_BYTES: usize = 28;
 
 pub(crate) fn decode_ipv4(bytes: &[u8]) -> Result<core::net::SocketAddrV4, u32> {
     let bytes: &[u8; IPV4_ADDRESS_BYTES] = bytes.try_into().map_err(|_| EINVAL)?;
@@ -53,18 +61,64 @@ pub(crate) fn encode_ipv4(address: core::net::SocketAddrV4) -> [u8; IPV4_ADDRESS
     bytes[4..8].copy_from_slice(&address.ip().octets());
     bytes
 }
+
+pub(crate) fn decode_ipv6(bytes: &[u8]) -> Result<SocketAddrV6, u32> {
+    let bytes: &[u8; IPV6_ADDRESS_BYTES] = bytes.try_into().map_err(|_| EINVAL)?;
+    if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET6 as u16 {
+        return Err(EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let address = Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap());
+    let scope = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    // Flow information is reserved by the guest IPv6 stack.
+    Ok(SocketAddrV6::new(address, port, 0, scope))
+}
+
+pub(crate) fn encode_ipv6(address: SocketAddrV6) -> [u8; IPV6_ADDRESS_BYTES] {
+    let mut bytes = [0; IPV6_ADDRESS_BYTES];
+    bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    bytes[8..24].copy_from_slice(&address.ip().octets());
+    bytes[24..28].copy_from_slice(&address.scope_id().to_le_bytes());
+    bytes
+}
+
+pub(crate) fn internet_address_bytes(family: u16) -> Option<usize> {
+    match i32::from(family) {
+        AF_INET => Some(IPV4_ADDRESS_BYTES),
+        AF_INET6 => Some(IPV6_ADDRESS_BYTES),
+        _ => None,
+    }
+}
+
+pub(crate) fn decode_internet(bytes: &[u8]) -> Result<SocketAddr, u32> {
+    let family: [u8; 2] = bytes.get(..2).ok_or(EINVAL)?.try_into().unwrap();
+    match i32::from(u16::from_le_bytes(family)) {
+        AF_INET => decode_ipv4(bytes).map(SocketAddr::V4),
+        AF_INET6 => decode_ipv6(bytes).map(SocketAddr::V6),
+        _ => Err(EAFNOSUPPORT),
+    }
+}
+
+pub(crate) fn with_internet_bytes<T>(address: SocketAddr, access: impl FnOnce(&[u8]) -> T) -> T {
+    match address {
+        SocketAddr::V4(address) => access(&encode_ipv4(address)),
+        SocketAddr::V6(address) => access(&encode_ipv6(address)),
+    }
+}
+
 #[cfg(target_arch = "dcpu32")]
 #[derive(Clone, Copy)]
 pub(crate) enum DatagramAddress {
     Unix(UnixAddress),
-    Ipv4(core::net::SocketAddrV4),
+    Internet(SocketAddr),
 }
 
 #[cfg(target_arch = "dcpu32")]
 impl DatagramAddress {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, u32> {
         match bytes.get(..2).map(|family| u16::from_le_bytes([family[0], family[1]]) as i32) {
-            Some(AF_INET) => decode_ipv4(bytes).map(Self::Ipv4),
+            Some(AF_INET | AF_INET6) => decode_internet(bytes).map(Self::Internet),
             Some(AF_UNIX) => UnixAddress::decode(bytes).map(Self::Unix),
             _ => Err(EAFNOSUPPORT),
         }
@@ -73,21 +127,28 @@ impl DatagramAddress {
     pub(crate) fn with_bytes<T>(self, access: impl FnOnce(&[u8]) -> T) -> T {
         match self {
             Self::Unix(address) => access(address.bytes()),
-            Self::Ipv4(address) => access(&encode_ipv4(address)),
+            Self::Internet(address) => with_internet_bytes(address, access),
         }
     }
 
     fn unix(self) -> Result<UnixAddress, u32> {
         match self {
             Self::Unix(address) => Ok(address),
-            Self::Ipv4(_) => Err(EAFNOSUPPORT),
+            Self::Internet(_) => Err(EAFNOSUPPORT),
         }
     }
 
     fn ipv4(self) -> Result<core::net::SocketAddrV4, u32> {
         match self {
-            Self::Ipv4(address) => Ok(address),
-            Self::Unix(_) => Err(EAFNOSUPPORT),
+            Self::Internet(SocketAddr::V4(address)) => Ok(address),
+            _ => Err(EAFNOSUPPORT),
+        }
+    }
+
+    fn ipv6(self) -> Result<SocketAddrV6, u32> {
+        match self {
+            Self::Internet(SocketAddr::V6(address)) => Ok(address),
+            _ => Err(EAFNOSUPPORT),
         }
     }
 }
@@ -242,6 +303,11 @@ pub fn bind_ipv4(fd: i32, address: core::net::SocketAddrV4) -> Result<(), u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn bind_ipv6(fd: i32, address: SocketAddrV6) -> Result<(), u32> {
+    bind_raw(fd, &encode_ipv6(address))
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub(crate) fn bind_raw(fd: i32, bytes: &[u8]) -> Result<(), u32> {
     call_read_buffer(SOCKET_BIND, fd as u32, bytes).map(|_| ())
 }
@@ -278,6 +344,23 @@ pub fn getpeername_ipv4(fd: i32) -> Result<core::net::SocketAddrV4, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn getsockname_ipv6(fd: i32) -> Result<SocketAddrV6, u32> {
+    socket_address_ipv6(fd, false)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn getpeername_ipv6(fd: i32) -> Result<SocketAddrV6, u32> {
+    socket_address_ipv6(fd, true)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn socket_address_ipv6(fd: i32, peer: bool) -> Result<SocketAddrV6, u32> {
+    let mut bytes = [0; ADDRESS_BYTES];
+    let length = socket_address_raw(fd, peer, &mut bytes)?;
+    decode_ipv6(&bytes[..length])
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub(crate) fn socket_address_raw(fd: i32, peer: bool, bytes: &mut [u8; ADDRESS_BYTES]) -> Result<usize, u32> {
     let op = if peer { SOCKET_PEER } else { SOCKET_NAME };
     let length = unsafe { call_buffer(op, fd, bytes.as_mut_ptr(), bytes.len()) }?;
@@ -297,6 +380,11 @@ pub fn connect(fd: i32, address: &UnixAddress) -> Result<(), u32> {
 #[cfg(target_arch = "dcpu32")]
 pub fn connect_ipv4(fd: i32, address: core::net::SocketAddrV4) -> Result<(), u32> {
     connect_raw(fd, &encode_ipv4(address))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn connect_ipv6(fd: i32, address: SocketAddrV6) -> Result<(), u32> {
+    connect_raw(fd, &encode_ipv6(address))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -408,6 +496,17 @@ pub fn sendto_ipv4(fd: i32, bytes: &[u8], flags: i32, address: core::net::Socket
 pub fn recvfrom_ipv4(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, core::net::SocketAddrV4), u32> {
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
     Ok((count, source.ok_or(EIO)?.ipv4()?))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn sendto_ipv6(fd: i32, bytes: &[u8], flags: i32, address: SocketAddrV6) -> Result<usize, u32> {
+    sendmsg_to_ipv6(fd, &[bytes], flags, address)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn recvfrom_ipv6(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, SocketAddrV6), u32> {
+    let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
+    Ok((count, source.ok_or(EIO)?.ipv6()?))
 }
 
 #[cfg(target_arch = "dcpu32")]

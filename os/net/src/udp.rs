@@ -11,7 +11,7 @@ use smoltcp::{
 
 pub const UDP_SESSIONS: usize = 4;
 pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
-pub const IPV6_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX - 20;
+use dcpu32_user::socket::IPV6_UDP_PAYLOAD_MAX;
 const QUEUE_PACKETS: usize = 4;
 const QUEUE_BYTES: usize = QUEUE_PACKETS * UDP_PAYLOAD_MAX;
 const FIRST_EPHEMERAL: u16 = 49152;
@@ -216,7 +216,7 @@ impl Sessions {
         if peer.addr.version() != entry.version {
             return Err(EAFNOSUPPORT);
         }
-        let limit = if entry.version == IpVersion::Ipv6 { IPV6_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
+        let limit = if entry.version == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
         if bytes.len() > limit {
             return Err(dcpu32_user::EMSGSIZE);
         }

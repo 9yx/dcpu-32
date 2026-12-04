@@ -1,10 +1,10 @@
 //! POSIX datagram requests backed by a checked IPC vector grant.
 
-use core::net::SocketAddrV4;
+use core::net::SocketAddr;
 
 use crate::{
     pipe::End, protocol::*,
-    socket::{decode_ipv4, encode_ipv4, DATAGRAM_PREFIX, IPV4_ADDRESS_BYTES, IPV4_UDP_PAYLOAD_MAX,
+    socket::{decode_internet, with_internet_bytes, DATAGRAM_PREFIX, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
         MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SCM_MAX_FD},
     EINVAL, EMSGSIZE, EOPNOTSUPP,
 };
@@ -13,14 +13,14 @@ use super::NetworkPort;
 
 #[derive(Clone, Copy)]
 pub(in crate::server) enum DatagramRequest {
-    Send { peer: SocketAddrV4, count: usize },
+    Send { peer: SocketAddr, count: usize },
     Receive { count: usize, inline: bool, peek: bool, full: bool, source: bool, prefix: usize, vector: bool, consume_empty: bool },
 }
 
 impl DatagramRequest {
     pub(in crate::server) fn prepare(
         [header, _, low, length]: Message, staged: &mut [u8], mut copy: impl FnMut(&mut [u8]) -> Result<(), u32>,
-        default_peer: impl FnOnce() -> Result<SocketAddrV4, u32>,
+        default_peer: impl FnOnce() -> Result<SocketAddr, u32>,
     ) -> Result<(Self, bool), u32> {
         let op = header & 0xffff;
         let vector = header & SOCKET_VECTOR != 0;
@@ -39,10 +39,8 @@ impl DatagramRequest {
                 }
                 let mut address = [0; DATAGRAM_PREFIX];
                 copy(&mut address)?;
-                if address[0] as usize != IPV4_ADDRESS_BYTES {
-                    return Err(EINVAL);
-                }
-                let peer = decode_ipv4(&address[1..1 + IPV4_ADDRESS_BYTES])?;
+                let peer = decode_internet(address.get(1..1 + address[0] as usize).ok_or(EINVAL)?)?;
+                if peer.is_ipv6() && count > IPV6_UDP_PAYLOAD_MAX { return Err(EMSGSIZE); }
                 if count != 0 {
                     copy(&mut staged[..count])?;
                 }
@@ -68,6 +66,7 @@ impl DatagramRequest {
                     return Err(EMSGSIZE);
                 }
                 let peer = default_peer()?;
+                if peer.is_ipv6() && aggregate > IPV6_UDP_PAYLOAD_MAX { return Err(EMSGSIZE); }
                 if aggregate != 0 {
                     copy(&mut staged[..aggregate])?;
                 }
@@ -132,8 +131,10 @@ impl DatagramRequest {
                         if prefix != 0 {
                             staged[..prefix].fill(0);
                             if source {
-                                staged[0] = IPV4_ADDRESS_BYTES as u8;
-                                staged[1..1 + IPV4_ADDRESS_BYTES].copy_from_slice(&encode_ipv4(peer));
+                                with_internet_bytes(peer, |address| {
+                                    staged[0] = address.len() as u8;
+                                    staged[1..1 + address.len()].copy_from_slice(address);
+                                });
                             }
                             staged[prefix..prefix + bytes.len()].copy_from_slice(bytes);
                             copy(&staged[..prefix + bytes.len()])?;

@@ -90,8 +90,7 @@ mod guest {
         const ADDRCONFIG: i32 = 32;
         check(c"files.test", 2, CANONNAME | ADDRCONFIG, &[10, 77, 0, 77], c"files.test");
         let mut missing = ptr::null_mut();
-        let unsuited = hints(10, ADDRCONFIG);
-        assert_eq!(unsafe { getaddrinfo(c"files.test".as_ptr(), ptr::null(), &unsuited, &mut missing) }, -2);
+        check(c"fd77::2", 10, CANONNAME | ADDRCONFIG, &[0xfd, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], c"fd77::2");
         dcpu32_user::write(1, b"POSIX DNS ready
 ").unwrap();
 

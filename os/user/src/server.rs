@@ -45,7 +45,7 @@ pub use named_queues::{NamedQueueService, QueueSignal};
 mod file_mapping;
 mod named_semaphores;
 mod network;
-pub use network::NetworkPort;
+pub use network::{InternetSocket, NetworkPort};
 pub(crate) use network::STREAM_BYTES;
 mod pipe_io;
 mod poll;
@@ -735,10 +735,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         if request[3] != 0 { return Err(EINVAL); }
                         return network.disconnect_datagram(handle);
                     }
-                    let mut address = [0; crate::socket::IPV4_ADDRESS_BYTES];
-                    if request[3] as usize != address.len() { return Err(EINVAL); }
-                    copy_input(caller, &mut address)?;
-                    network.connect(handle, crate::socket::decode_ipv4(&address)?)
+                    let address = internet_address(request[3] as usize, |bytes| copy_input(caller, bytes))?;
+                    network.connect(handle, address)
                 })();
                 return Some([result.err().unwrap_or(0), 0, 0, 0]);
             }
@@ -832,7 +830,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         }
                         copy_input(caller, &mut bytes)?;
                         let address = crate::socket::decode_ipv4(&bytes)?;
-                        self.network.as_mut().ok_or(crate::ENODEV)?.connect(handle, address)
+                        self.network.as_mut().ok_or(crate::ENODEV)?.connect(handle, address.into())
                     })();
                     if let Err(errno) = result {
                         return Some([errno, 0, 0, 0]);
@@ -2682,18 +2680,20 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn create_socket(&mut self, domain: i32, kind: i32, protocol: i32) -> Result<u32, u32> {
-        if domain != crate::socket::AF_INET {
+        use crate::socket::{AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP};
+        if !matches!(domain, AF_INET | AF_INET6) {
             let (kind, flags) = socket_type(domain, kind, protocol)?;
             return self.descriptors.socket(kind, flags, self.files);
         }
         let (kind, flags) = crate::socket::socket_kind(kind)?;
-        let datagram = match (kind, protocol) {
-            (SocketKind::Stream, 0 | crate::socket::IPPROTO_TCP) => false,
-            (SocketKind::Datagram, 0 | crate::socket::IPPROTO_UDP) => true,
+        let transport = match (domain, kind, protocol) {
+            (AF_INET, SocketKind::Stream, 0 | IPPROTO_TCP) => InternetSocket::Tcp4,
+            (AF_INET, SocketKind::Datagram, 0 | IPPROTO_UDP) => InternetSocket::Udp4,
+            (AF_INET6, SocketKind::Datagram, 0 | IPPROTO_UDP) => InternetSocket::Udp6,
             _ => return Err(crate::EPROTONOSUPPORT),
         };
         let network = self.network.as_mut().ok_or(crate::EAFNOSUPPORT)?;
-        self.descriptors.internet_socket(kind, flags, self.files, || network.open(datagram))
+        self.descriptors.internet_socket(kind, flags, self.files, || network.open(transport))
     }
 
     fn listen_socket(&mut self, fd: u32, backlog: i32) -> Result<u32, u32> {
@@ -2713,12 +2713,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn bind_socket(&mut self, caller: u32, fd: u32, size: usize) -> Result<(), u32> {
         let index = self.descriptors.socket_index(fd)?;
         if let Some(handle) = self.files.socket(index).internet {
-            let mut bytes = [0; crate::socket::IPV4_ADDRESS_BYTES];
-            if size != bytes.len() {
-                return Err(EINVAL);
-            }
-            (self.copy_input)(caller, &mut bytes)?;
-            let address = crate::socket::decode_ipv4(&bytes)?;
+            let address = internet_address(size, |bytes| (self.copy_input)(caller, bytes))?;
             return self.network.as_mut().ok_or(crate::ENODEV)?.bind(handle, address);
         }
         if self.files.connecting(index) {
@@ -2766,6 +2761,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
         let index = self.descriptors.socket_index(fd)?;
+        if (level, option) == (crate::socket::IPPROTO_IPV6, crate::socket::IPV6_V6ONLY) {
+            let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
+            let network = self.network.as_ref().ok_or(crate::ENODEV)?;
+            return if network.kind(handle)? == InternetSocket::Udp6 { Ok(1) } else { Err(crate::ENOPROTOOPT) };
+        }
         if (level, option) == (crate::socket::SOL_SOCKET, crate::socket::SO_ERROR) {
             if let Some(handle) = self.files.socket(index).internet {
                 let network = self.network.as_mut().ok_or(crate::ENODEV)?;
@@ -2779,12 +2779,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let index = self.descriptors.socket_index(fd)?;
         if let Some(handle) = self.files.socket(index).internet {
             let endpoint = self.network.as_mut().ok_or(crate::ENODEV)?.endpoint(handle, peer)?;
-            let bytes = crate::socket::encode_ipv4(endpoint);
-            let count = size.min(bytes.len());
-            if count != 0 {
-                (self.copy_caller)(caller, &bytes[..count])?;
-            }
-            return Ok(bytes.len() as u32);
+            return crate::socket::with_internet_bytes(endpoint, |bytes| {
+                let count = size.min(bytes.len());
+                if count != 0 {
+                    (self.copy_caller)(caller, &bytes[..count])?;
+                }
+                Ok(bytes.len() as u32)
+            });
         }
         let address = if peer && self.files.packet_id(index).is_some() {
             self.files.packet_peer_name(index)?
@@ -3401,6 +3402,16 @@ fn socket_inode<D: BlockDevice>(
         fs, &cwd.relative(), credentials.effective(), address.path().ok_or(EINVAL)?, FinalLink::Follow,
         |fs, found| fs.connect_socket(found, credentials),
     )
+}
+
+fn internet_address(size: usize, copy: impl FnOnce(&mut [u8]) -> Result<(), u32>) -> Result<core::net::SocketAddr, u32> {
+    use crate::socket::{decode_internet, IPV4_ADDRESS_BYTES, IPV6_ADDRESS_BYTES};
+    if !matches!(size, IPV4_ADDRESS_BYTES | IPV6_ADDRESS_BYTES) {
+        return Err(EINVAL);
+    }
+    let mut address = [0; IPV6_ADDRESS_BYTES];
+    copy(&mut address[..size])?;
+    decode_internet(&address[..size])
 }
 
 fn socket_value_reply(result: Result<u64, u32>) -> Message {

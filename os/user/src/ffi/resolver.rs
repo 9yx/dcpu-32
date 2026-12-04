@@ -21,8 +21,8 @@ const ATTEMPT_US: u64 = 750_000;
 const LOOKUP_US: u64 = 3_000_000;
 const TCP_MESSAGE_MAX: usize = 4096;
 
-pub(super) fn ipv4_configured() -> Result<bool, i32> {
-    match Fd::open(SOCK_DGRAM) {
+pub(super) fn family_configured(family: i32) -> Result<bool, i32> {
+    match socket(family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_CLOFORK, 0).map(Fd) {
         Ok(_) | Err(EMFILE | ENFILE | ENOMEM) => Ok(true),
         Err(EAFNOSUPPORT | ENODEV) => Ok(false),
         Err(error) => Err(resolve_error(error)),

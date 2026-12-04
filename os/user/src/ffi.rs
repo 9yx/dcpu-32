@@ -866,13 +866,12 @@ unsafe fn unix_address(
 /// The address contains a readable family and NUL-terminated pathname.
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    use crate::socket::{bind_raw, AF_INET, IPV4_ADDRESS_BYTES};
-    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
-        if length as usize != IPV4_ADDRESS_BYTES {
+    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+        if length as usize != size {
             return failure(crate::EINVAL as c_int) as c_int;
         }
-        return status_result(bind_raw(fd, unsafe {
-            core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES)
+        return status_result(crate::socket::bind_raw(fd, unsafe {
+            core::slice::from_raw_parts(address.cast::<u8>(), size)
         }));
     }
     status_result(unsafe { unix_address(address, length) }
@@ -886,13 +885,12 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
     if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == crate::socket::AF_UNSPEC as u16 {
         return status_result(crate::socket::disconnect_datagram(fd));
     }
-    use crate::socket::{connect_raw, AF_INET, IPV4_ADDRESS_BYTES};
-    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
-        if length as usize != IPV4_ADDRESS_BYTES {
+    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+        if length as usize != size {
             return failure(crate::EINVAL as c_int) as c_int;
         }
-        return status_result(connect_raw(fd, unsafe {
-            core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES)
+        return status_result(crate::socket::connect_raw(fd, unsafe {
+            core::slice::from_raw_parts(address.cast::<u8>(), size)
         }));
     }
     status_result(unsafe { unix_address(address, length) }
@@ -905,15 +903,20 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 }
 
 unsafe fn datagram_address(address: *const c_void, length: c_uint) -> Result<crate::socket::DatagramAddress, u32> {
-    use crate::socket::{decode_ipv4, DatagramAddress, AF_INET, IPV4_ADDRESS_BYTES};
-    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
-        if length < IPV4_ADDRESS_BYTES as c_uint {
+    use crate::socket::{decode_internet, DatagramAddress};
+    if let Some(size) = unsafe { internet_sockaddr_size(address, length) } {
+        if (length as usize) < size {
             return Err(crate::EINVAL);
         }
-        let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES) };
-        return decode_ipv4(bytes).map(DatagramAddress::Ipv4);
+        let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), size) };
+        return decode_internet(bytes).map(DatagramAddress::Internet);
     }
     unsafe { unix_address(address, length) }.map(DatagramAddress::Unix)
+}
+
+unsafe fn internet_sockaddr_size(address: *const c_void, length: c_uint) -> Option<usize> {
+    if address.is_null() || length < 2 { return None; }
+    crate::socket::internet_address_bytes(unsafe { address.cast::<u16>().read_unaligned() })
 }
 
 unsafe fn output_datagram_address(address: *mut c_void, length: *mut c_uint, result: crate::socket::DatagramAddress) {
@@ -1039,7 +1042,15 @@ pub unsafe extern "C" fn getsockopt(
 pub unsafe extern "C" fn setsockopt(
     fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint,
 ) -> c_int {
-    use crate::{select::Timeval, socket::{SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_V6ONLY, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if (level, option) == (IPPROTO_IPV6, IPV6_V6ONLY) {
+        if value.is_null() { return failure(EFAULT) as c_int; }
+        if (length as usize) < core::mem::size_of::<c_int>() { return failure(crate::EINVAL as c_int) as c_int; }
+        let enabled = unsafe { value.cast::<c_int>().read_unaligned() } != 0;
+        return status_result(crate::socket::getsockopt(fd, level, option).and_then(|_| {
+            if enabled { Ok(()) } else { Err(crate::EOPNOTSUPP) }
+        }));
+    }
     if level != SOL_SOCKET || !matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
         return failure(crate::ENOPROTOOPT as c_int) as c_int;
     }
@@ -1132,7 +1143,7 @@ pub unsafe extern "C" fn sendto(
     };
     let result = unsafe { datagram_address(address, length) }.and_then(|address| match address {
         crate::socket::DatagramAddress::Unix(address) => crate::socket::sendto(fd, bytes, flags, &address),
-        crate::socket::DatagramAddress::Ipv4(address) => crate::socket::sendto_ipv4(fd, bytes, flags, address),
+        crate::socket::DatagramAddress::Internet(address) => crate::socket::sendmsg_to_internet(fd, &[bytes], flags, address),
     });
     match result {
         Ok(count) => count as isize,

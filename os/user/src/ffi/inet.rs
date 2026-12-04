@@ -15,8 +15,7 @@ pub static IN6ADDR_ANY: [u8; 16] = Ipv6Addr::UNSPECIFIED.octets();
 #[unsafe(export_name = "in6addr_loopback")]
 pub static IN6ADDR_LOOPBACK: [u8; 16] = Ipv6Addr::LOCALHOST.octets();
 
-pub(super) const AF_INET: c_int = 2;
-pub(super) const AF_INET6: c_int = 10;
+pub(super) use crate::socket::{AF_INET, AF_INET6};
 
 /// # Safety
 /// For a supported family, src is a C string and dst holds the family’s address.

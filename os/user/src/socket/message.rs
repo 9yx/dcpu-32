@@ -4,7 +4,7 @@ use core::slice;
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, PREFIXED_VECTOR};
 
 use super::{
-    encode_ipv4, full_length_flag, nonblocking_flag, receive_deadline, DatagramAddress, UnixAddress,
+    with_internet_bytes, full_length_flag, nonblocking_flag, receive_deadline, DatagramAddress, UnixAddress,
     ADDRESS_BYTES, DATAGRAM_MAX, DATAGRAM_METADATA_MAX,
     DATAGRAM_PREFIX, MSG_CMSG_CLOEXEC,
     MSG_CMSG_CLOFORK, MSG_CTRUNC, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SCM_MAX_FD,
@@ -47,8 +47,20 @@ pub fn sendmsg_to(
 pub fn sendmsg_to_ipv4(
     fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddrV4,
 ) -> Result<usize, u32> {
+    sendmsg_to_internet(fd, buffers, flags, address.into())
+}
+
+pub fn sendmsg_to_ipv6(
+    fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddrV6,
+) -> Result<usize, u32> {
+    sendmsg_to_internet(fd, buffers, flags, address.into())
+}
+
+pub(crate) fn sendmsg_to_internet(
+    fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddr,
+) -> Result<usize, u32> {
     with_write_vectors(buffers, |vectors| unsafe {
-        sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &[], &encode_ipv4(address))
+        with_internet_bytes(address, |bytes| sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &[], bytes))
     }).ok_or(EMSGSIZE)?
 }
 
@@ -87,10 +99,24 @@ pub fn recvmsg_from(
 pub fn recvmsg_from_ipv4(
     fd: i32, buffers: &mut [&mut [u8]], flags: i32,
 ) -> Result<(ReceivedMessage, core::net::SocketAddrV4), u32> {
+    let (result, source) = recvmsg_from_internet(fd, buffers, flags)?;
+    Ok((result, source.ipv4()?))
+}
+
+pub fn recvmsg_from_ipv6(
+    fd: i32, buffers: &mut [&mut [u8]], flags: i32,
+) -> Result<(ReceivedMessage, core::net::SocketAddrV6), u32> {
+    let (result, source) = recvmsg_from_internet(fd, buffers, flags)?;
+    Ok((result, source.ipv6()?))
+}
+
+fn recvmsg_from_internet(
+    fd: i32, buffers: &mut [&mut [u8]], flags: i32,
+) -> Result<(ReceivedMessage, DatagramAddress), u32> {
     let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &mut [])
     }).ok_or(EMSGSIZE)??;
-    Ok((result, source.ok_or(EIO)?.ipv4()?))
+    Ok((result, source.ok_or(EIO)?))
 }
 
 fn validate_vectors(vectors: *const IoVec, count: i32) -> Result<u32, u32> {

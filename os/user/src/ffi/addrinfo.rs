@@ -113,14 +113,17 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>
     if flags & !(PASSIVE|CANONNAME|NUMERICHOST|V4MAPPED|ALL|ADDRCONFIG|NUMERICSERV) != 0 { return Err(EAI_BADFLAGS); }
     if !matches!(family, 0 | AF_INET | AF_INET6) { return Err(EAI_FAMILY); }
     if node.is_none() && service.is_none() { return Err(EAI_NONAME); }
-    if flags & ADDRCONFIG != 0 {
-        if family == AF_INET6 || !resolver::ipv4_configured()? {
-            return Err(EAI_NONAME);
-        }
-        family = AF_INET;
-    }
+    let ipv4 = flags & ADDRCONFIG == 0 || (family != AF_INET6 || flags & V4MAPPED != 0)
+        && resolver::family_configured(AF_INET)?;
+    let ipv6 = flags & ADDRCONFIG == 0 || family != AF_INET && resolver::family_configured(AF_INET6)?;
+    family = match (family, ipv4, ipv6) {
+        (AF_INET, false, _) | (AF_INET6, _, false) | (0, false, false) => return Err(EAI_NONAME),
+        (0, true, false) => AF_INET,
+        (0, false, true) => AF_INET6,
+        _ => family,
+    };
     let choices = transports(kind, proto, service, flags)?;
-    let mapped = family == AF_INET6 && flags & V4MAPPED != 0;
+    let mapped = family == AF_INET6 && flags & V4MAPPED != 0 && ipv4;
     let mut list = List::default();
     let mut emit = |ip: IpAddr, scope: u32, name: Option<&[u8]>| {
         for t in &choices {

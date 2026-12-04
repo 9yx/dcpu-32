@@ -1,4 +1,4 @@
-//! Exercise ordinary POSIX IPv4 datagrams through the guest 9P network service.
+//! Exercise POSIX IPv4 and IPv6 datagrams through the guest 9P network service.
 #![cfg_attr(target_arch = "dcpu32", no_std)]
 #![cfg_attr(target_arch = "dcpu32", no_main)]
 
@@ -7,16 +7,19 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use core::{ffi::c_void, net::{Ipv4Addr, SocketAddrV4}, ptr};
+    use core::{ffi::c_void, net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, dup, write, EAGAIN, EDESTADDRREQ, EMSGSIZE, ENOTCONN, EOPNOTSUPP,
-        ffi::{connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, MsgHdr},
+        close, dup, write, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EMSGSIZE, ENOTCONN, EOPNOTSUPP,
+        ffi::{bind as c_bind, connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, setsockopt, MsgHdr},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         select::Timeval,
-        socket::{bind_ipv4, connect_ipv4, disconnect_datagram, getpeername_ipv4, getsockname_ipv4, getsockopt,
+        socket::{bind_ipv4, connect_ipv4, connect_ipv6, disconnect_datagram, getpeername_ipv4,
+            getpeername_ipv6, getsockname_ipv4, getsockname_ipv6, getsockopt,
             listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
-            send, sendmsg_to_ipv4, sendto_ipv4, setsockopt_timeval, socket, AF_INET, IPV4_UDP_PAYLOAD_MAX,
-            IPPROTO_UDP, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET, SO_RCVTIMEO, SO_TYPE},
+            recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
+            setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
+            IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
+            SO_RCVTIMEO, SO_TYPE},
         time::monotonic_micros,
         uio::{readv, writev, IoVec},
     };
@@ -78,6 +81,73 @@ mod guest {
         write(1, b"POSIX UDP disconnected\n").unwrap();
         assert_eq!(recvfrom_ipv4(alias, &mut bytes, 0), Ok((5, first)));
         assert_eq!(&bytes[..5], b"again");
+    }
+
+    fn sockaddr6(address: SocketAddrV6) -> [u8; 28] {
+        let mut bytes = [0; 28];
+        bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+        bytes[8..24].copy_from_slice(&address.ip().octets());
+        bytes
+    }
+
+    fn ipv6_io() {
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let local = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8081, 0, 0);
+        let peer = SocketAddrV6::new("fd77::1".parse().unwrap(), 32000, 0, 0);
+        let mapped = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 32000, 0, 0);
+        assert_eq!(connect_ipv6(fd, mapped), Err(EAFNOSUPPORT));
+        assert_eq!(bind_ipv4(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081)), Err(EAFNOSUPPORT));
+        let raw_local = sockaddr6(local);
+        assert_eq!(unsafe { c_bind(fd, raw_local.as_ptr().cast(), 28) }, 0);
+        assert_eq!(getsockname_ipv6(fd), Ok(local));
+        assert_eq!(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY), Ok(1));
+        assert_eq!(unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&1i32).cast(), 4) }, 0);
+        assert_eq!(unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&0i32).cast(), 4) }, -1);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, EOPNOTSUPP as i32);
+        assert_eq!(sendto_ipv6(fd, &[0; IPV6_UDP_PAYLOAD_MAX + 1], 0, peer), Err(EMSGSIZE));
+
+        write(1, b"POSIX UDP6 ready\n").unwrap();
+        let mut event = [PollFd::new(fd, POLLIN)];
+        assert_eq!(poll(&mut event, -1), Ok(1));
+        let mut data = [0xffu8; 8];
+        let (peek, source) = recvmsg_from_ipv6(fd, &mut [&mut data], MSG_TRUNC | MSG_PEEK).unwrap();
+        assert_eq!(source, peer);
+        assert_eq!(peek.bytes, IPV6_UDP_PAYLOAD_MAX);
+        assert_eq!(peek.flags, MSG_TRUNC);
+        assert_eq!(data, [0, 1, 2, 3, 4, 5, 6, 7]);
+        let mut raw_source = [0xffu8; 28];
+        let mut length = 24;
+        assert_eq!(unsafe { recvfrom(fd, data.as_mut_ptr().cast(), data.len(), 0, raw_source.as_mut_ptr().cast(), &mut length) }, 8);
+        let mut raw_peer = sockaddr6(peer);
+        assert_eq!(length, 28);
+        assert_eq!(raw_source[..24], raw_peer[..24]);
+        assert_eq!(raw_source[24..], [0xff; 4]);
+        assert_eq!(unsafe { sendto(fd, data.as_ptr().cast(), data.len(), 0, raw_peer.as_ptr().cast(), 28) }, 8);
+        let mut outgoing = IoVec { iov_base: b"C IPv6 sendmsg".as_ptr().cast_mut().cast(), iov_len: 14 };
+        let mut message = MsgHdr {
+            msg_name: raw_peer.as_mut_ptr().cast(), msg_namelen: 28, msg_iov: &mut outgoing, msg_iovlen: 1,
+            msg_control: ptr::null_mut(), msg_controllen: 0, msg_flags: 0,
+        };
+        assert_eq!(unsafe { sendmsg(fd, &message, 0) }, 14);
+
+        assert_eq!(unsafe { c_connect(fd, raw_peer.as_ptr().cast(), 28) }, 0);
+        assert_eq!(getpeername_ipv6(fd), Ok(peer));
+        let configured = SocketAddrV6::new("fd77::2".parse().unwrap(), local.port(), 0, 0);
+        assert_eq!(getsockname_ipv6(fd), Ok(configured));
+        assert_eq!(recvfrom_ipv6(fd, &mut data, MSG_PEEK), Ok((0, peer)));
+        let mut incoming = IoVec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        message.msg_name = raw_source.as_mut_ptr().cast();
+        message.msg_iov = &mut incoming;
+        assert_eq!(unsafe { recvmsg(fd, &mut message, 0) }, 0);
+        assert_eq!(message.msg_namelen, 28);
+        assert_eq!(raw_source, raw_peer);
+        assert_eq!(send(fd, b"", 0), Ok(0));
+        let unspecified = 0u16;
+        assert_eq!(unsafe { c_connect(fd, ptr::from_ref(&unspecified).cast(), 2) }, 0);
+        assert_eq!(getpeername_ipv6(fd), Err(ENOTCONN));
+        assert_eq!(getsockname_ipv6(fd), Ok(local));
+        close(fd).unwrap();
     }
 
     fn run() -> i32 {
@@ -151,6 +221,7 @@ mod guest {
         connected_io(socket, alias, local, remote);
         close(alias).unwrap();
         close(socket).unwrap();
+        ipv6_io();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }
