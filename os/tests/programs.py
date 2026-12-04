@@ -1918,6 +1918,17 @@ rmdir blocked/remove good
 check-cwd --arguments "$?"
 check-cwd --file-mode blocked/keep
 umask
+umask 027
+mkdir -m g+w plus
+mkdir -m a-w minus
+mkdir -m a=rwx assigned
+mkdir -p -m g+w parent/leaf
+check-cwd --file-mode plus
+check-cwd --file-mode minus
+check-cwd --file-mode assigned
+check-cwd --file-mode parent
+check-cwd --file-mode parent/leaf
+umask
 """
             directories_volume = temp / "directories.ustar"
             directory_programs = {name: programs[name] for name in ("bin/sh", "bin/touch", "bin/check-cwd")}
@@ -1928,12 +1939,13 @@ umask
             })
             commands = b"sh /directories-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-            expected = (b"$ sh /directories-main\n300\n510\n510\n[0]\n750\n777\n555\n[0]\n[0]\n"
+            expected = (b"$ sh /directories-main\n300\n510\n510\n[0]\n750\n000\n000\n[0]\n[0]\n"
                         b"rmdir: link/: path component is not a directory\n[1]\n"
                         b"mkdir: blocked/keep/sub: path component is not a directory\n[1]\n000\n"
                         b"rmdir: blocked: directory not empty\n[1]\n"
                         b"rmdir: blocked/remove: directory does not exist\n"
-                        b"rmdir: good: directory does not exist\n[1]\n000\n0777\n$ exit\n")
+                        b"rmdir: good: directory does not exist\n[1]\n000\n0777\n"
+                        b"770\n550\n777\n750\n770\n0027\n$ exit\n")
             for image in shell_images:
                 expect(run(image, directories_volume, 155_000_000, "--events", events), expected)
             print("POSIX mkdir and rmdir passed with restrictive umask, symlinks and partial ancestor removal")
