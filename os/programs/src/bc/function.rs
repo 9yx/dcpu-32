@@ -114,7 +114,12 @@ impl Calculator {
         if self.call_depth == 32 {
             return Err(Error::Limit);
         }
-        let function = self.functions[index].as_ref().map(Rc::clone).ok_or(Error::Function)?;
+        let Some(function) = self.functions[index].as_ref().map(Rc::clone) else {
+            if self.math_library {
+                return self.call_math(b'a' + index as u8, arguments, emit);
+            }
+            return Err(Error::Function);
+        };
         if arguments.len() != function.parameters.len() {
             return Err(Error::Function);
         }
@@ -151,6 +156,23 @@ impl Calculator {
         match result? {
             Flow::Return(number) => Ok(number),
             _ => Ok(Number::integer(0)),
+        }
+    }
+
+    fn call_math(
+        &mut self, name: u8, arguments: &[Argument], emit: &mut Emit<'_>,
+    ) -> Result<Number, Error> {
+        match (name, arguments) {
+            (b'a' | b'c' | b'e' | b'l' | b's', [Argument::Scalar(argument)]) => {
+                let argument = self.evaluate(argument, emit)?;
+                argument.math(name, self.scale)
+            }
+            (b'j', [Argument::Scalar(order), Argument::Scalar(argument)]) => {
+                let order = self.evaluate(order, emit)?;
+                let argument = self.evaluate(argument, emit)?;
+                argument.bessel(&order, self.scale)
+            }
+            _ => Err(Error::Function),
         }
     }
 

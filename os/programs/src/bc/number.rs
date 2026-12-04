@@ -5,6 +5,8 @@ use num_bigint::{BigInt, Sign};
 
 use super::Error;
 
+mod math;
+
 const DIGITS: &[u8] = b"0123456789ABCDEF";
 pub(super) const MAX_SCALE: u32 = 4096;
 const MAX_BITS: u64 = 256 * 1024;

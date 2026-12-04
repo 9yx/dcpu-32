@@ -17,13 +17,23 @@ const NAME: &[u8] = b"bc";
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut operands = start.operands().peekable();
-    if operands.next_if_eq(&b"--".as_slice()).is_none()
-        && operands.peek().is_some_and(|arg| arg.starts_with(b"-") && arg.len() > 1)
-    {
-        diagnostic(NAME, operands.next().unwrap(), b"unsupported option");
-        return 2;
+    let mut math_library = false;
+    while let Some(&option) = operands.peek() {
+        match option {
+            b"-l" => math_library = true,
+            b"--" => {
+                operands.next();
+                break;
+            }
+            option if option.len() > 1 && option.starts_with(b"-") => {
+                diagnostic(NAME, option, b"unsupported option");
+                return 2;
+            }
+            _ => break,
+        }
+        operands.next();
     }
-    let mut calculator = Calculator::default();
+    let mut calculator = if math_library { Calculator::with_math_library() } else { Calculator::default() };
     for path in operands {
         let fd = match open(path, O_RDONLY) {
             Ok(fd) => fd,

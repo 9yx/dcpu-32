@@ -66,6 +66,7 @@ pub struct Calculator {
     scalars: [Number; 26],
     arrays: [BTreeMap<u32, Number>; 26],
     functions: [Option<Rc<Function>>; 26],
+    math_library: bool,
     call_depth: u8,
     literal_base: Option<u32>,
     scale: u32,
@@ -79,6 +80,7 @@ impl Default for Calculator {
             scalars: core::array::from_fn(|_| Number::integer(0)),
             arrays: core::array::from_fn(|_| BTreeMap::new()),
             functions: core::array::from_fn(|_| None),
+            math_library: false,
             call_depth: 0,
             literal_base: None,
             scale: 0,
@@ -89,6 +91,10 @@ impl Default for Calculator {
 }
 
 impl Calculator {
+    pub fn with_math_library() -> Self {
+        Self { math_library: true, scale: 20, ..Self::default() }
+    }
+
     pub fn execute(
         &mut self, source: &[u8], mut emit: impl FnMut(Output<'_>) -> Result<(), Error>,
     ) -> Result<bool, Error> {

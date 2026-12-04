@@ -14,12 +14,14 @@ bc /setup /second </input
 bc /stop /missing </dev/null
 bc </loops
 bc </functions
+bc -l -- /math </dev/null
 bc /quit-block </dev/null
 if bc /missing </dev/null; then exit 31; fi
 if printf '1/0\n' | bc; then exit 32; fi
 if printf '1.2.3\n' | bc; then exit 33; fi
 if printf 'a[2048]\n' | bc; then exit 34; fi
 if printf 'f()\n' | bc; then exit 35; fi
+if printf 's(1)\n' | bc; then exit 36; fi
 printf 'bc passed\n'
 """
 
@@ -33,11 +35,16 @@ expected = (
     b"quit worked\n"
     b"6\n4\n3\n3.00\n5.00\n6\n"
     b"19\n12\n0\n21\n7\n0\n7\n1\n8\n3628800\n7\n9\n10\n16\nfunction\n0\n"
+    b"20\n.84147098480789650665\n.54030230586813971740\n.78539816339744830961\n"
+    b".69314718055994530941\n2.71828182845904523536\n.11490348493190048046\n"
+    b".44005058574493351595\n-.841470\n1.000000\n1.471127\n-4.605170\n.135335\n"
+    b".007366\n6\n6\n.000999\n.000999\n0\n.78539816339744830961566084581987\n"
+    b"485165195.40979027796910683054154055868463\n-.07714535201411215803268549492723\n"
     b"bc: /missing: cannot open input\n"
     b"bc: division by zero\n"
     b"bc: invalid digit for input base\n"
     b"bc: number out of range\n"
-    b"bc: invalid function call\n"
+    b"bc: invalid function call\nbc: invalid function call\n"
     b"bc passed\n$ exit $?\nconsole: stopped\n"
 )
 with TemporaryDirectory() as temporary:
@@ -119,6 +126,17 @@ define r() {
 }
 r()
 """, 0o644),
+            ("math", b"""scale
+s(1); c(1); a(1); l(2); e(1)
+j(2,1); j(-1,-1)
+scale=6
+s(-1); c(0); a(10); l(.01); e(-2); j(0,40)
+scale(s(1)); scale
+s(.001); a(.001)
+scale=0; j(0,1)
+scale=32
+a(1); e(20); j(1,100)
+""", 0o644),
             ("quit-block", b"if(0) { quit; 98\n99\n", 0o644),
             ("stop", b'"quit worked\n"\nquit\n99\n', 0o644),
         ])
@@ -132,4 +150,4 @@ r()
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
-print("Guest bc arithmetic, control flow, functions and input passed in both filesystem profiles")
+print("Guest bc arithmetic, control flow, functions, math library and input passed in both filesystem profiles")
