@@ -322,7 +322,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 return 1;
             }
         }
-        while let Some((caller, words)) = server.next_terminal_output_reply(put) {
+        while let Some((caller, words)) = server.next_terminal_output_reply(put, &get) {
             if !reply_to_client(caller, words) {
                 return 1;
             }

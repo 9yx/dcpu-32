@@ -1097,13 +1097,16 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
             aio|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
-            pthread-cancel-terminal|pthread-cancel-console-read)
+            pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs)
                 # Inject input at the point where the guest has blocked in read.
                 "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 --rtc-us 0 \
                     < /dev/null > "$tmp/out" 2> "$tmp/status" || true
                 waiting=$(sed -n 's/^Waiting steps=\([0-9]*\) .*/\1/p' "$tmp/status")
                 test -n "$waiting"
                 printf '%s rx 65\n%s rx 10\n' "$waiting" "$waiting" > "$tmp/terminal.events"
+                if [ "$name" = pthread-terminal-attrs ]; then
+                    printf '%s rx 66\n%s rx 10\n' "$waiting" "$waiting" >> "$tmp/terminal.events"
+                fi
                 set -- --rtc-us 0 --events "$tmp/terminal.events"
                 ;;
         esac
@@ -1115,6 +1118,8 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
             printf '%s\n' '<155> UTC probe[1]: 19 details Permission denied %m' '<140> UTC probe[1]: worker\x0aesc\x1b' '<11> UTC guest: default tag' 'syslog ok' 'console: stopped' | cmp - "$tmp/log"
         elif [ "$name" = pthread-cancel-terminal ] || [ "$name" = pthread-cancel-console-read ]; then
             printf 'A\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        elif [ "$name" = pthread-terminal-attrs ]; then
+            printf 'A\nterminal-attrs ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = pthread-cancel-console-write ]; then
             printf 'worker output\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
         elif [ "$name" = pthread-terminal-controls ]; then

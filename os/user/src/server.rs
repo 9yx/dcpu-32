@@ -62,7 +62,7 @@ mod poll;
 mod terminal_io;
 use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
-use terminal_io::{OutputWait, TerminalRead, TerminalWrite};
+use terminal_io::{discard_terminal_input, OutputWait, TerminalAttrs, TerminalRead, TerminalWrite};
 
 
 /// Whether a reply should deliver SIGPIPE to its caller.
@@ -166,6 +166,7 @@ struct TaskTransfer {
     internet_wait: Option<InternetWait>,
     socket_wait: Option<SocketWait>,
     terminal_write: Option<TerminalWrite>,
+    terminal_attrs: Option<TerminalAttrs>,
 }
 
 impl TaskTransfer {
@@ -173,6 +174,7 @@ impl TaskTransfer {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
             fifo_wait: None, file_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None, terminal_write: None,
+            terminal_attrs: None,
         }
     }
 
@@ -186,6 +188,7 @@ impl TaskTransfer {
         self.clear_internet_wait(files);
         self.clear_socket_wait(files);
         self.terminal_write = None;
+        self.terminal_attrs = None;
         if let Some(wait) = self.file_wait.take() { wait.release(files); }
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
@@ -760,18 +763,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         } else {
             None
         };
-        // A console attribute change that waits for output still retries the original descriptor.
-        let sibling_set_attrs = sibling && matches!(operation, TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER) && {
-            let header = if operation == TCSETATTR_BUFFER {
-                request[0] & !(TERMIOS_ECHOCTL | TERMIOS_SPEED)
-            } else {
-                request[0]
-            };
-            let fd = if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd };
-            header >> 16 == TCSANOW || process.descriptors.get(fd)
-                .ok().is_none_or(|file| self.files.terminal_access(file).is_none())
-        };
-        if sibling && route.is_none() && !sibling_set_attrs && internet_operation.is_none()
+        if sibling && route.is_none() && internet_operation.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
@@ -785,7 +777,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
             | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | TCDRAIN
-            | TCGETATTR | TCGETATTR_BUFFER | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
+            | TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
+            | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
             | SOCKET | SOCKETPAIR | SOCKET_BIND | SOCKET_LISTEN | SOCKET_NAME | SOCKET_PEER | SHUTDOWN
             | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SOCKET_DISCONNECT
             | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
@@ -1330,7 +1323,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.terminal_writers |= 1 << endpoint_slot;
                 None
             }
-            Some(OutputWait::Drain) => {
+            Some(OutputWait::Drain(attrs)) => {
+                transfer.terminal_attrs = attrs;
                 self.terminal_drainers |= 1 << endpoint_slot;
                 None
             }
@@ -1508,6 +1502,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             if self.terminal_drainers & (1 << slot) != 0 {
                 self.terminal_drainers &= !(1 << slot);
+                transfer.terminal_attrs = None;
                 return true;
             }
             if let Some(wait) = transfer.file_wait.take() {
@@ -3928,14 +3923,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
     }
 
-    fn wait_for_drain(&mut self) -> bool {
-        if !self.terminal.output_pending() {
-            return false;
-        }
-        self.output_wait = Some(OutputWait::Drain);
-        true
-    }
-
     fn pty_description(&self, fd: u32) -> Result<Option<Node>, u32> {
         let file = self.descriptors.get(fd)?;
         Ok(match file {
@@ -3969,7 +3956,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         fd: u32,
         action: u32,
         attrs: impl FnOnce(Termios) -> Result<Termios, u32>,
-        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         let pty = self.pty_description(fd)?;
         if pty.is_none() {
@@ -3987,14 +3974,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         // A background caller may retry the original trap. Keep its grant
         // intact until the terminal access check succeeds.
         (self.terminal_access)(caller, SIGTTOU)?;
-        if action != TCSANOW && self.wait_for_drain() {
-            return Ok(0);
+        let change = TerminalAttrs {
+            attrs: attrs(self.terminal.attrs)?.apply_speeds()?,
+            flush: action == TCSAFLUSH,
+        };
+        if action != TCSANOW && self.terminal.output_pending() {
+            self.output_wait = Some(OutputWait::Drain(Some(change)));
+        } else {
+            change.apply(self.terminal, || get(false))?;
         }
-        let attrs = attrs(self.terminal.attrs)?.apply_speeds()?;
-        if action == TCSAFLUSH {
-            self.discard_terminal_input(get)?;
-        }
-        self.terminal.set_attrs(attrs);
         Ok(0)
     }
 
@@ -4005,7 +3993,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         self.check_terminal(fd)?;
         (self.terminal_access)(caller, SIGTTOU)?;
-        self.wait_for_drain();
+        if self.terminal.output_pending() {
+            self.output_wait = Some(OutputWait::Drain(None));
+        }
         Ok(0)
     }
 
@@ -4025,7 +4015,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         caller: u32,
         fd: u32,
         queue: u32,
-        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
             self.check_pty_change(caller, node)?;
@@ -4037,21 +4027,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         (self.terminal_access)(caller, SIGTTOU)?;
         if queue != TCOFLUSH {
-            self.discard_terminal_input(get)?;
+            discard_terminal_input(self.terminal, || get(false))?;
         }
         if queue != TCIFLUSH {
             self.terminal.discard_output();
         }
         Ok(0)
-    }
-
-    fn discard_terminal_input(
-        &mut self,
-        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
-    ) -> Result<(), u32> {
-        while get(false)?.is_some() {}
-        self.terminal.flush_input();
-        Ok(())
     }
 }
 

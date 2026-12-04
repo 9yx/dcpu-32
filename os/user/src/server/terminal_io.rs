@@ -4,8 +4,8 @@ use crate::{
     descriptors::{OpenFile, OpenFiles},
     filesystem::{FileSystem, RemoteHandle},
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
-    terminal::ReadTimer,
-    termios::ICANON,
+    terminal::{ReadTimer, Terminal},
+    termios::{Termios, ICANON},
     EAGAIN, EINVAL, EIO,
 };
 use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
@@ -20,13 +20,39 @@ enum Delivery {
 #[derive(Clone, Copy)]
 pub(super) enum OutputWait {
     Write(TerminalWrite),
-    Drain,
+    Drain(Option<TerminalAttrs>),
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct TerminalWrite {
     pub(super) file: OpenFile,
     pub(super) count: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TerminalAttrs {
+    pub(super) attrs: Termios,
+    pub(super) flush: bool,
+}
+
+impl TerminalAttrs {
+    pub(super) fn apply(
+        self, terminal: &mut Terminal, get: impl FnMut() -> Result<Option<u8>, u32>,
+    ) -> Result<(), u32> {
+        if self.flush {
+            discard_terminal_input(terminal, get)?;
+        }
+        terminal.set_attrs(self.attrs);
+        Ok(())
+    }
+}
+
+pub(super) fn discard_terminal_input(
+    terminal: &mut Terminal, mut get: impl FnMut() -> Result<Option<u8>, u32>,
+) -> Result<(), u32> {
+    while get()?.is_some() {}
+    terminal.flush_input();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -305,11 +331,19 @@ mod tests {
     }
 
     #[test]
-    fn a_drain_waits_for_echo_without_copying_an_attribute_grant() {
+    fn console_attributes_are_copied_at_submission_and_applied_after_drain() {
         use crate::protocol::TCFLOW;
         use crate::termios::{TCOFLUSH, TCOOFF, TCOON, TCSADRAIN};
 
-        let mut server = Server::new().with_input_copy(|_, _| panic!("grant must survive drain"));
+        static COPIES: AtomicU64 = AtomicU64::new(0);
+        let mut server = Server::new().with_input_copy(|caller, dst| {
+            assert_eq!(caller, 1);
+            COPIES.fetch_add(1, Ordering::Relaxed);
+            let mut attrs = Termios::INITIAL;
+            attrs.c_lflag = 0;
+            dst.copy_from_slice(&attrs.to_wire());
+            Ok(())
+        });
         let unopened = |_| panic!("output must remain stopped");
         assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOOFF, 0], unopened, |_| Ok(None)), [0; 4]);
         let mut input = b"a\n".iter().copied();
@@ -320,11 +354,18 @@ mod tests {
         let change = [TCSETATTR_BUFFER | TCSADRAIN << 16, 0, 0, Termios::WIRE_LEN as u32];
         assert_eq!(server.request(1, change, unopened, |_| Ok(None)), None);
         assert!(server.has_interruptible_wait(1));
-        assert_eq!(server.next_terminal_output_reply(unopened), None);
+        assert_eq!(COPIES.load(Ordering::Relaxed), 1);
+        assert_eq!(server.terminal.attrs.c_lflag, Termios::INITIAL.c_lflag);
+        assert_eq!(server.next_terminal_output_reply(unopened, || panic!()), None);
+        assert!(server.cancel_io(1));
+        assert!(server.transfers.iter().all(|transfer| transfer.terminal_attrs.is_none()));
+        assert_eq!(server.request(1, change, unopened, |_| Ok(None)), None);
         assert_eq!(server.dispatch(3, [TCFLUSH, 1, TCOFLUSH, 0], unopened, |_| Ok(None)), [0; 4]);
-        assert_eq!(server.next_terminal_output_reply(unopened), Some((1, [RESTART_DEFERRED, 0, 0, 0])));
+        assert_eq!(server.next_terminal_output_reply(unopened, || panic!()), Some((1, [0; 4])));
+        assert_eq!(server.terminal.attrs.c_lflag, Termios::INITIAL.c_lflag & ECHOCTL);
+        assert_eq!(COPIES.load(Ordering::Relaxed), 2);
         assert_eq!(server.dispatch(3, [TCFLOW, 1, TCOON, 0], unopened, |_| Ok(None)), [0; 4]);
-        assert_eq!(server.next_terminal_output_reply(unopened), None);
+        assert_eq!(server.next_terminal_output_reply(unopened, || panic!()), None);
     }
 
     #[test]
@@ -345,13 +386,13 @@ mod tests {
         assert!(server.cancel_io(3));
         assert!(!server.has_interruptible_wait(3));
         assert!(server.has_interruptible_wait(4));
-        assert_eq!(server.next_terminal_output_reply(stopped), None);
+        assert_eq!(server.next_terminal_output_reply(stopped, || panic!()), None);
 
         let mut saw_echo = false;
         let mut put = |byte| saw_echo |= byte == b'a';
         assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOON, 0], &mut put, |_| Ok(None)), [0; 4]);
-        assert_eq!(server.next_terminal_output_reply(put), Some((4, [RESTART_DEFERRED, 0, 0, 0])));
-        assert_eq!(server.next_terminal_output_reply(|_| panic!("echo delivered twice")), None);
+        assert_eq!(server.next_terminal_output_reply(put, || panic!()), Some((4, [RESTART_DEFERRED, 0, 0, 0])));
+        assert_eq!(server.next_terminal_output_reply(|_| panic!("echo delivered twice"), || panic!()), None);
         assert!(saw_echo);
     }
 
@@ -573,7 +614,7 @@ impl TerminalRead {
 
 impl<D: BlockDevice> Server<'_, D> {
     pub fn next_terminal_output_reply(
-        &mut self, mut put: impl FnMut(u8),
+        &mut self, mut put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<(u32, Message)> {
         self.terminal.service_output(&mut put);
         let mut ready = 0;
@@ -602,8 +643,12 @@ impl<D: BlockDevice> Server<'_, D> {
             Some((caller, reply))
         } else {
             self.terminal_drainers &= !bit;
-            // A deferred drain has not consumed its arguments or grant.
-            Some((caller, [RESTART_DEFERRED, 0, 0, 0]))
+            let reply = match transfer.terminal_attrs.take() {
+                Some(change) => change.apply(&mut self.terminal, get)
+                    .map_or_else(|errno| [errno, 0, 0, 0], |()| [0; 4]),
+                None => [RESTART_DEFERRED, 0, 0, 0],
+            };
+            Some((caller, reply))
         }
     }
 
