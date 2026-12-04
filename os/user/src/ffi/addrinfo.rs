@@ -108,22 +108,6 @@ fn transports(kind: i32, proto: i32, service: Option<&[u8]>, flags: i32) -> Resu
     Ok(choices)
 }
 
-fn numeric_node(node: &[u8]) -> Result<Option<(IpAddr, u32)>, i32> {
-    if let Some(address) = hosts::numeric(node) {
-        return Ok(Some(address));
-    }
-    let Some(percent) = node.iter().position(|&byte| byte == b'%') else { return Ok(None); };
-    let (IpAddr::V6(address), 0) = hosts::numeric(&node[..percent]).ok_or(EAI_NONAME)? else {
-        return Err(EAI_NONAME);
-    };
-    if !address.is_unicast_link_local() {
-        return Err(EAI_NONAME);
-    }
-    let interface = crate::socket::network_interface().map_err(resolve_error)?
-        .filter(|info| info.name() == &node[percent + 1..]).ok_or(EAI_NONAME)?;
-    Ok(Some((address.into(), interface.index())))
-}
-
 fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>) -> Result<List, i32> {
     let (mut family, kind, proto, flags) = hints.map_or((0,0,0,0), |h| (h.family,h.kind,h.protocol,h.flags));
     if flags & !(PASSIVE|CANONNAME|NUMERICHOST|V4MAPPED|ALL|ADDRCONFIG|NUMERICSERV) != 0 { return Err(EAI_BADFLAGS); }
@@ -160,7 +144,9 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>
                 emit(ip.into(), 0, None).map_err(resolve_error)?;
             }
         }
-        Some(node) => if let Some((ip, scope)) = numeric_node(node)? {
+        Some(node) => if let Some((ip, scope)) = super::interfaces::numeric_address(node)
+            .map_err(|error| if error == crate::ENXIO { EAI_NONAME } else { resolve_error(error) })?
+        {
             let ip = match ip {
                 IpAddr::V4(v4) if mapped => IpAddr::V6(v4.to_ipv6_mapped()),
                 IpAddr::V4(_) if family == AF_INET6 => return Err(EAI_NONAME),

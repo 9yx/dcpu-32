@@ -1,8 +1,23 @@
 //! POSIX interface enumeration through the guest network service.
 
-use core::{ffi::{c_char, c_uint, CStr}, mem::size_of, ptr};
+use core::{ffi::{c_char, c_uint, CStr}, mem::size_of, net::IpAddr, ptr};
 
-use crate::{socket::network_interface, ENOBUFS, ENXIO};
+use crate::{hosts, socket::network_interface, ENOBUFS, ENXIO};
+
+pub(super) fn numeric_address(text: &[u8]) -> Result<Option<(IpAddr, u32)>, u32> {
+    if let Some(address) = hosts::numeric(text) {
+        return Ok(Some(address));
+    }
+    let Some(percent) = text.iter().position(|&byte| byte == b'%') else { return Ok(None); };
+    let (IpAddr::V6(address), 0) = hosts::numeric(&text[..percent]).ok_or(ENXIO)? else {
+        return Err(ENXIO);
+    };
+    if !address.is_unicast_link_local() {
+        return Err(ENXIO);
+    }
+    let interface = network_interface()?.filter(|info| info.name() == &text[percent + 1..]).ok_or(ENXIO)?;
+    Ok(Some((address.into(), interface.index())))
+}
 
 #[repr(C)]
 pub struct InterfaceNameIndex {

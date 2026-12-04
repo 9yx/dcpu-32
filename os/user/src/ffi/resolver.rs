@@ -1,6 +1,6 @@
 //! DNS stub using guest sockets and the process's 9P-backed resolver configuration.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use crate::{
     close,
@@ -8,13 +8,13 @@ use crate::{
     poll::{poll, PollFd, POLLIN, POLLOUT},
     protocols::words,
     select::Timeval,
-    socket::{bind_ipv4, connect_ipv4, recv, send, setsockopt_timeval, socket, AF_INET, IPV4_UDP_PAYLOAD_MAX,
+    socket::{bind_raw, connect_raw, recv, send, setsockopt_timeval, socket, with_internet_bytes, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX,
         MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_SNDTIMEO},
     time::monotonic_micros,
-    EAFNOSUPPORT, EAGAIN, EMFILE, ENFILE, ENODEV, ENOMEM,
+    EAFNOSUPPORT, EAGAIN, EMFILE, ENFILE, ENODEV, ENOMEM, ENXIO,
 };
 
-use super::netdb::{lookup, resolve_error, EAI_AGAIN, EAI_FAIL, EAI_NONAME};
+use super::{interfaces::numeric_address, netdb::{lookup, resolve_error, EAI_AGAIN, EAI_FAIL, EAI_NONAME}};
 
 const DNS_PORT: u16 = 53;
 const ATTEMPT_US: u64 = 750_000;
@@ -32,8 +32,9 @@ pub(super) fn family_configured(family: i32) -> Result<bool, i32> {
 struct Fd(i32);
 
 impl Fd {
-    fn open(kind: i32) -> Result<Self, u32> {
-        socket(AF_INET, kind | SOCK_CLOEXEC | SOCK_CLOFORK, 0).map(Self)
+    fn open(peer: SocketAddr, kind: i32) -> Result<Self, u32> {
+        let family = if peer.is_ipv4() { AF_INET } else { AF_INET6 };
+        socket(family, kind | SOCK_CLOEXEC | SOCK_CLOFORK, 0).map(Self)
     }
 }
 
@@ -44,7 +45,7 @@ impl Drop for Fd {
 }
 
 pub(super) struct Resolver {
-    servers: [Option<Ipv4Addr>; 3],
+    servers: [Option<SocketAddr>; 3],
     suffixes: [Option<Name>; 6],
     ndots: usize,
 }
@@ -59,10 +60,7 @@ impl Resolver {
             let mut fields = words(line.split(|&byte| byte == b';').next().unwrap());
             match fields.next() {
                 Some(b"nameserver") if count < servers.len() => {
-                    if let Some(address) = fields.next().and_then(|text| core::str::from_utf8(text).ok())
-                        .and_then(|text| text.parse::<Ipv4Addr>().ok())
-                        .filter(|address| !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast())
-                    {
+                    if let Some(address) = fields.next().map(nameserver).transpose()?.flatten() {
                         if !servers.contains(&Some(address)) {
                             servers[count] = Some(address);
                             count += 1;
@@ -155,7 +153,7 @@ impl Resolver {
             for address in self.servers.iter().flatten() {
                 let attempt_deadline = now()?.saturating_add(ATTEMPT_US).min(deadline);
                 remaining(attempt_deadline)?;
-                match exchange(SocketAddrV4::new(*address, DNS_PORT), name, kind, attempt_deadline) {
+                match exchange(*address, name, kind, attempt_deadline) {
                     Ok(Response::NoName) => return Err(EAI_NONAME),
                     Ok(answer @ (Response::Addresses(_) | Response::Pointer(_) | Response::Alias(_))) => return Ok(answer),
                     Ok(Response::Failure) | Err(EAI_FAIL) => failure = EAI_FAIL,
@@ -166,6 +164,23 @@ impl Resolver {
         }
         Err(failure)
     }
+}
+
+fn nameserver(text: &[u8]) -> Result<Option<SocketAddr>, u32> {
+    let (address, scope) = match numeric_address(text) {
+        Ok(Some(pair)) => pair,
+        Ok(None) | Err(ENXIO) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if address.is_unspecified() || address.is_multicast() {
+        return Ok(None);
+    }
+    Ok(match address {
+        IpAddr::V4(address) if !address.is_broadcast() => Some((address, DNS_PORT).into()),
+        IpAddr::V6(address) if address.to_ipv4_mapped().is_none() =>
+            Some(SocketAddrV6::new(address, DNS_PORT, 0, scope).into()),
+        _ => None,
+    })
 }
 
 fn now() -> Result<u64, i32> {
@@ -193,7 +208,7 @@ fn socket_error(error: u32) -> i32 {
     }
 }
 
-fn exchange(peer: SocketAddrV4, name: Name, kind: RecordType, deadline: u64) -> Result<Response, i32> {
+fn exchange(peer: SocketAddr, name: Name, kind: RecordType, deadline: u64) -> Result<Response, i32> {
     let mut random = [0; 4];
     let length = unsafe {
         crate::transport::call_buffer(crate::protocol::GETENTROPY_BUFFER, 0, random.as_mut_ptr(), random.len())
@@ -213,11 +228,12 @@ fn exchange(peer: SocketAddrV4, name: Name, kind: RecordType, deadline: u64) -> 
 }
 
 fn udp(
-    peer: SocketAddrV4, source_port: u16, request: &[u8], deadline: u64, validate: impl Fn(&[u8]) -> Option<Response>,
+    peer: SocketAddr, source_port: u16, request: &[u8], deadline: u64, validate: impl Fn(&[u8]) -> Option<Response>,
 ) -> Result<Response, i32> {
-    let fd = Fd::open(SOCK_DGRAM).map_err(socket_error)?;
-    bind_ipv4(fd.0, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, source_port)).map_err(socket_error)?;
-    connect_ipv4(fd.0, peer).map_err(socket_error)?;
+    let fd = Fd::open(peer, SOCK_DGRAM).map_err(socket_error)?;
+    let local = if peer.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    with_internet_bytes(SocketAddr::new(local, source_port), |bytes| bind_raw(fd.0, bytes)).map_err(socket_error)?;
+    with_internet_bytes(peer, |bytes| connect_raw(fd.0, bytes)).map_err(socket_error)?;
     send_bytes(fd.0, request, deadline, true)?;
     let mut packet = [0; IPV4_UDP_PAYLOAD_MAX];
     loop {
@@ -233,15 +249,15 @@ fn udp(
 }
 
 fn tcp(
-    peer: SocketAddrV4, request: &[u8], deadline: u64, validate: impl FnOnce(&[u8]) -> Option<Response>,
+    peer: SocketAddr, request: &[u8], deadline: u64, validate: impl FnOnce(&[u8]) -> Option<Response>,
 ) -> Result<Response, i32> {
-    let fd = Fd::open(SOCK_STREAM).map_err(socket_error)?;
+    let fd = Fd::open(peer, SOCK_STREAM).map_err(socket_error)?;
     let micros = remaining(deadline)?;
     setsockopt_timeval(fd.0, SOL_SOCKET, SO_SNDTIMEO, Timeval {
         tv_sec: (micros / 1_000_000) as i64,
         tv_usec: (micros % 1_000_000) as i32,
     }).map_err(socket_error)?;
-    connect_ipv4(fd.0, peer).map_err(socket_error)?;
+    with_internet_bytes(peer, |bytes| connect_raw(fd.0, bytes)).map_err(socket_error)?;
     let mut frame = [0; QUERY_MAX + 2];
     frame[..2].copy_from_slice(&(request.len() as u16).to_be_bytes());
     frame[2..2 + request.len()].copy_from_slice(request);
