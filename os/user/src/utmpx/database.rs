@@ -138,17 +138,18 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn write(&self, offset: i64, record: Utmpx) -> Result<(), u32> {
+    pub(crate) fn write(&mut self, offset: i64, record: Utmpx) -> Result<(), u32> {
         let bytes = record.encode();
         if offset == self.size {
-            offset.checked_add(SLOT).ok_or(EFBIG)?;
+            let size = offset.checked_add(SLOT).ok_or(EFBIG)?;
             let mut slot = [0; SLOT_BYTES];
             slot[1..1 + RECORD_BYTES].copy_from_slice(&bytes);
-            let result = self.write_exact(offset, &slot);
-            if result.is_err() {
+            if let Err(error) = self.write_exact(offset, &slot) {
                 let _ = crate::ftruncate(self.fd.0, self.size);
+                return Err(error);
             }
-            return result;
+            self.size = size;
+            return Ok(());
         }
 
         let mut selector = [0];

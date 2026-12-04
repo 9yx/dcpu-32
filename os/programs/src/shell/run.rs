@@ -300,6 +300,10 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         }
     }
     variables.allexport = short.allexport;
+    let pid = getpid().unwrap_or(0);
+    if pid == 1 {
+        let _ = dcpu32_user::login::record_boot_console();
+    }
     let mut jobs = STORAGE.jobs.borrow_mut();
     let prompt = matches!(invocation, Invocation::Stdin(true));
     let interactive = force_interactive || prompt;
@@ -321,7 +325,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         job_subshell: false,
         loop_depth: 0,
         name,
-        pid: getpid().unwrap_or(0) as u32,
+        pid,
         interactive,
         parameters: Positionals::new(&initial[..count]),
         command_depth: 0,

@@ -157,7 +157,7 @@ unsafe fn copy_record(source: *const Utmpx) -> Result<Utmpx, u32> {
 pub unsafe extern "C" fn pututxline(source: *const Utmpx) -> *mut Utmpx {
     result_pointer(with_cursor(|cursor| {
         let record = unsafe { copy_record(source) }?;
-        let db = Database::open(true)?;
+        let mut db = Database::open(true)?;
         let matches = |entry: Utmpx| entry.matches_id(record.ut_type, record.ut_id);
         let offset = match cursor.previous.filter(|&offset| offset < db.size) {
             Some(offset) if matches(db.read(offset)?) => offset,

@@ -62,28 +62,51 @@ expected = (
     b"bob pts/17 Nov 14 22:13 ? 14\n"
     b"$ exit $?\nconsole: stopped\n"
 )
-with TemporaryDirectory() as temp:
-    temp = Path(temp)
-    volume = temp / "root.ustar"
+def archive_files(volume, programs, files):
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        directory = tarfile.TarInfo("bin")
-        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
-        archive.addfile(directory)
-        for name in ("sh", "who", "mkdir", "cat"):
+        for directory in ("bin", "etc"):
+            entry = tarfile.TarInfo(directory)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        for name in programs:
             contents = (bins / name).read_bytes()
             entry = tarfile.TarInfo(f"bin/{name}")
             entry.size, entry.mode = len(contents), 0o755
             archive.addfile(entry, BytesIO(contents))
-        for name, contents in (("records", records), ("checks", checks), ("invalid", bytes(181))):
+        for name, contents in files:
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
             archive.addfile(entry, BytesIO(contents))
-    events = temp / "events"
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit $?\n"))
-    for image in (direct, ninep):
-        result = run([emulator, "run", image, "70000000", "--ram-mib", "16",
-                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
-        assert result.returncode == 0 and b"Halted " in result.stderr, result
-        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("who passed with default and explicit accounting databases in both guest profiles")
+
+def boot(image, volume, commands, expected, *options):
+    events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
+    result = run([emulator, "run", image, "70000000", "--ram-mib", "16",
+                  "--disk-ro", volume, "--events", events, *options],
+                 capture_output=True, timeout=30)
+    assert result.returncode == 0 and b"Halted " in result.stderr, result
+    assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+
+with TemporaryDirectory() as temp:
+    temp = Path(temp)
+    volume = temp / "root.ustar"
+    configured = temp / "configured.ustar"
+    archive_files(volume, ("sh", "who", "mkdir", "cat"),
+                  (("records", records), ("checks", checks), ("invalid", bytes(181))))
+    archive_files(configured, ("sh", "who", "date"), (("etc/console-login", b"root\n"),))
+    events = temp / "events"
+    restart = b"exec /bin/sh -c 'who -q; TZ=UTC0 who -b; TZ=UTC0 who am i'"
+    commands = b"TZ=UTC0 who am i\ndate -u 111423002023 >/dev/null\n" + restart + b"\n"
+    configured_output = (
+        b"$ TZ=UTC0 who am i\nroot tty Nov 14 22:13\n"
+        b"$ date -u 111423002023 >/dev/null\n"
+        b"$ " + restart + b"\nroot\n# users=1\n"
+        b" system boot Nov 14 22:13\n"
+        b"root tty Nov 14 22:13\nconsole: stopped\n"
+    )
+    for image in (direct, ninep):
+        boot(image, volume, b"sh /checks\nexit $?\n", expected)
+        boot(image, configured, commands, configured_output, "--rtc-us", "1700000000000000")
+
+print("who passed with both database sources and boot console accounting in both guest profiles")
