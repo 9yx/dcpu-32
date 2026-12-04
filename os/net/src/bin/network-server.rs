@@ -6,7 +6,7 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use dcpu32_net::{ethernet::PioEthernet, ninep::{TcpExport, BUFFER_BYTES, SESSIONS}};
+    use dcpu32_net::{ethernet::PioEthernet, ninep::{TcpExport, UdpBuffers, BUFFER_BYTES, SESSIONS, UDP_SESSIONS}};
     use dcpu32_user::{
         copy_from_caller, copy_to_caller,
         ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
@@ -25,6 +25,8 @@ mod guest {
 
     static mut RX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
     static mut TX: [[u8; BUFFER_BYTES]; SESSIONS] = [[0; BUFFER_BYTES]; SESSIONS];
+
+    static mut UDP: UdpBuffers = UdpBuffers::new();
 
     fn seed() -> Option<u64> {
         let mut bytes = [0; 8];
@@ -55,11 +57,12 @@ mod guest {
             addresses.push(IpCidr::new(Ipv4Address::new(10, 77, 0, 2).into(), 24)).unwrap();
         });
 
-        // This guest task owns the only Ethernet mapping and both TCP buffer arrays.
+        // This guest task owns the Ethernet mapping and all transport buffers.
         let rx = unsafe { &mut *core::ptr::addr_of_mut!(RX) };
         let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX) };
-        let mut storage = [SocketStorage::EMPTY; SESSIONS];
-        let export = TcpExport::new(interface, device, &mut storage, rx, tx);
+        let udp = unsafe { &mut *core::ptr::addr_of_mut!(UDP) };
+        let mut storage = [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS];
+        let export = TcpExport::new(interface, device, &mut storage, rx, tx).with_udp(udp);
         let mut session = Session::new(export, FRAME_BYTES as u32);
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];

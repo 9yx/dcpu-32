@@ -8,10 +8,83 @@ fn main() {}
 #[cfg(target_arch = "dcpu32")]
 mod guest {
     use dcpu32_user::{
-        exchange_network, getpid, ninep::{Client, Walk}, receive, reply, write, EAGAIN, EPERM, O_RDONLY, O_RDWR,
+        exchange_network, getpid, ninep::{Client, Fid, Opened, Walk}, receive, reply, write,
+        poll::{POLLIN, POLLOUT, POLLRDNORM}, time::monotonic_micros,
+        EADDRINUSE, EAGAIN, EMSGSIZE, EPERM, O_RDONLY, O_RDWR,
     };
 
     dcpu32_user::entry!(run);
+
+    fn console(message: &[u8]) {
+        for &byte in message {
+            unsafe { (0xffff_2004 as *mut u32).write_volatile(u32::from(byte)) };
+        }
+    }
+
+    fn udp_round_trip(
+        client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
+        root: Fid,
+    ) {
+        fn open(
+            client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
+            root: Fid, path: &[&[u8]], flags: u32,
+        ) -> Opened {
+            let Walk::Complete { fid, .. } = client.walk(root, path).unwrap() else { panic!("incomplete walk") };
+            client.open(fid, flags).unwrap()
+        }
+        let control = open(client, root, &[b"udp", b"clone"], O_RDWR);
+        let mut number = [0; 11];
+        let size = client.read(control, 0, &mut number).unwrap();
+        let id = number[..size].strip_suffix(b"\n").unwrap();
+        let bind = b"bind 0.0.0.0!8080";
+        assert_eq!(client.write(control, 0, bind), Ok(bind.len()));
+        let other = open(client, root, &[b"udp", b"clone"], O_RDWR);
+        assert_eq!(client.write(other, 0, bind), Err(EADDRINUSE));
+        client.clunk(other.fid).unwrap();
+
+        let directory = open(client, root, &[b"udp", id], O_RDONLY);
+        client.clunk(directory.fid).unwrap();
+        let local = open(client, root, &[b"udp", id, b"local"], O_RDONLY);
+        let mut endpoint = [0; 6];
+        assert_eq!(client.read(local, 0, &mut endpoint), Ok(6));
+        assert_eq!(endpoint, [0, 0, 0, 0, 0x1f, 0x90]);
+        client.clunk(local.fid).unwrap();
+
+        let events = open(client, root, &[b"udp", id, b"events"], O_RDONLY);
+        let data = open(client, root, &[b"udp", id, b"data"], O_RDWR);
+        let mut record = [0; 1478];
+        assert_eq!(client.read(data, 0, &mut record), Err(EAGAIN));
+        console(b"network 9P UDP ready\n");
+        let deadline = monotonic_micros().unwrap() + 1_000_000;
+        loop {
+            let mut mask = [0; 2];
+            assert_eq!(client.read(events, 0, &mut mask), Ok(2));
+            if i16::from_le_bytes(mask) & POLLIN != 0 {
+                assert_eq!(i16::from_le_bytes(mask), POLLIN | POLLRDNORM | POLLOUT);
+                break;
+            }
+            assert!(monotonic_micros().unwrap() < deadline);
+        }
+        assert_eq!(client.read(data, 0, &mut record[..7]), Err(EMSGSIZE));
+        assert_eq!(client.read(data, 0, &mut record), Ok(record.len()));
+        assert_eq!(&record[..6], &[10, 77, 0, 1, 0x7d, 0]);
+        assert!(record[6..].iter().enumerate().all(|(index, &byte)| byte == (index % 251) as u8));
+        assert_eq!(client.write(data, 0, &record), Ok(record.len()));
+        loop {
+            match client.read(data, 0, &mut record) {
+                Err(EAGAIN) => assert!(monotonic_micros().unwrap() < deadline),
+                result => {
+                    assert_eq!(result, Ok(6));
+                    break;
+                }
+            }
+        }
+        assert_eq!(&record[..6], &[10, 77, 0, 1, 0x7d, 0]);
+        assert_eq!(client.write(data, 0, &record[..6]), Ok(6));
+        for file in [events, data, control] {
+            client.clunk(file.fid).unwrap();
+        }
+    }
 
     fn run() -> i32 {
         if getpid().unwrap() == 1 {
@@ -54,14 +127,13 @@ mod guest {
         };
         assert_eq!(client.open(accept, O_RDWR), Err(EAGAIN));
         client.clunk(accept).unwrap();
+        udp_round_trip(&mut client, root);
         client.clunk(control.fid).unwrap();
         assert!(reply(caller, [0, 1, 0, 0]));
         assert!(receive().is_none());
 
         // The probe owns the console as the image's POSIX broker.
-        for &byte in b"network 9P over IPC complete\n" {
-            unsafe { (0xffff_2004 as *mut u32).write_volatile(u32::from(byte)) };
-        }
+        console(b"network 9P over IPC complete\n");
         0
     }
 }

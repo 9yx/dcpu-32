@@ -51,11 +51,11 @@ pub(crate) struct Sessions<'a> {
 
 impl<'a> Sessions<'a> {
     pub fn new(
-        storage: &'a mut [SocketStorage<'a>; SESSIONS],
+        storage: &'a mut [SocketStorage<'a>],
         rx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         tx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
     ) -> Self {
-        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut sockets = SocketSet::new(storage);
         let mut buffers = rx.iter_mut().zip(tx.iter_mut());
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();

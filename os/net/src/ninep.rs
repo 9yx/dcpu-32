@@ -10,7 +10,10 @@ use dcpu32_user::{
 };
 use smoltcp::{iface::{Interface, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::IpEndpoint};
 
-use crate::tcp::Sessions;
+use crate::{tcp::Sessions, udp::Sessions as UdpSessions};
+mod udp;
+pub use udp::UdpNode;
+pub use crate::udp::{UdpBuffers, UDP_PAYLOAD_MAX, UDP_SESSIONS};
 pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
 
 const DEVICE: u32 = 0x4e45_5400;
@@ -35,6 +38,7 @@ pub enum Node {
     Remote(u32),
     ConnectResult(u32),
     Events(u32),
+    Udp(UdpNode),
 }
 
 impl Node {
@@ -42,12 +46,14 @@ impl Node {
         match self {
             Self::Root | Self::Tcp | Self::Connection(_) => DT_DIR,
             Self::Data(_) => DT_CHR,
+            Self::Udp(node) => node.kind(),
             _ => DT_REG,
         }
     }
 
     fn read_only(self) -> bool {
-        matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::Events(_))
+        matches!(self, Self::Local(_) | Self::Remote(_) | Self::Status(_) | Self::ConnectResult(_) | Self::Events(_)
+            | Self::Udp(UdpNode::Local(_) | UdpNode::Events(_)))
     }
 
     fn id(self) -> Option<u32> {
@@ -61,6 +67,7 @@ impl Node {
 
 pub struct TcpExport<'a, D> {
     sessions: Sessions<'a>,
+    udp: Option<UdpSessions>,
     interface: Interface,
     device: D,
     now: Instant,
@@ -69,11 +76,17 @@ pub struct TcpExport<'a, D> {
 impl<'a, D: Device> TcpExport<'a, D> {
     pub fn new(
         interface: Interface, device: D,
-        storage: &'a mut [SocketStorage<'a>; SESSIONS],
+        storage: &'a mut [SocketStorage<'a>],
         receive: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         transmit: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
     ) -> Self {
-        Self { sessions: Sessions::new(storage, receive, transmit), interface, device, now: Instant::from_micros(0) }
+        Self { sessions: Sessions::new(storage, receive, transmit), udp: None, interface, device, now: Instant::from_micros(0) }
+    }
+
+    /// Enable UDP in the same socket set. Storage must include UDP_SESSIONS extra slots.
+    pub fn with_udp(mut self, buffers: &'a mut UdpBuffers) -> Self {
+        self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers));
+        self
     }
 
     pub fn poll(&mut self, now: Instant) {
@@ -130,12 +143,12 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         match (parent, name) {
             (Node::Root | Node::Tcp, b"..") => Ok(Node::Root),
             (Node::Root, b"tcp") => Ok(Node::Tcp),
+            (Node::Root, b"udp") if self.udp.is_some() => Ok(Node::Udp(UdpNode::Directory)),
+            (Node::Udp(UdpNode::Directory), b"..") => Ok(Node::Root),
+            (Node::Udp(node), name) => node.walk(self.udp.as_ref().ok_or(ENOENT)?, name).map(Node::Udp),
             (Node::Tcp, b"clone") => Ok(Node::Clone),
             (Node::Tcp, name) => {
-                if !matches!(name.first(), Some(b'1'..=b'9')) || !name.iter().all(u8::is_ascii_digit) {
-                    return Err(ENOENT);
-                }
-                let id = str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
+                let id = parse_id(name)?;
                 self.sessions.exists(id).then_some(Node::Connection(id)).ok_or(ENOENT)
             }
             (Node::Connection(id), name) if self.sessions.exists(id) => match name {
@@ -169,6 +182,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Remote(id) => (3 << 34) | u64::from(id),
             Node::ConnectResult(id) => (4 << 34) | u64::from(id),
             Node::Events(id) => (5 << 34) | u64::from(id),
+            Node::Udp(node) => return node.qid(),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
     }
@@ -181,16 +195,21 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         };
         let mut stat = Stat::device(DEVICE, self.qid(node).path, mode);
         stat.st_size = match node {
-            Node::Local(_) | Node::Remote(_) => ENDPOINT_BYTES as i64,
+            Node::Local(_) | Node::Remote(_) | Node::Udp(UdpNode::Local(_)) => ENDPOINT_BYTES as i64,
             Node::ConnectResult(_) => 4,
-            Node::Events(_) => 2,
+            Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
         };
         stat
     }
 
     fn getattr(&self, node: Node) -> Result<Stat, u32> {
-        if node.id().is_some_and(|id| !self.sessions.exists(id)) {
+        if let Node::Udp(node) = node {
+            let sessions = self.udp.as_ref().ok_or(ENOENT)?;
+            if node.id().is_some_and(|id| !sessions.exists(id)) {
+                return Err(ENOENT);
+            }
+        } else if node.id().is_some_and(|id| !self.sessions.exists(id)) {
             return Err(ENOENT);
         }
         Ok(self.stat(node))
@@ -209,7 +228,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         if flags & O_DIRECTORY != 0 {
             return Err(ENOTDIR);
         }
-        if (matches!(node, Node::Clone | Node::Accept(_)) && access != O_RDWR)
+        if (matches!(node, Node::Clone | Node::Accept(_) | Node::Udp(UdpNode::Clone)) && access != O_RDWR)
             || (node.read_only() && access != O_RDONLY)
         {
             return Err(EINVAL);
@@ -223,6 +242,14 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             return Err(EPERM);
         }
         match node {
+            Node::Udp(UdpNode::Clone) => {
+                let id = self.udp.as_mut().ok_or(ENOENT)?.open(None, process)?;
+                Ok(Node::Udp(UdpNode::Control(id)))
+            }
+            Node::Udp(node) if node.kind() != DT_DIR => {
+                self.udp.as_mut().ok_or(ENOENT)?.open(node.id(), process)?;
+                Ok(Node::Udp(node))
+            }
             Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
             Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) | Node::Events(id) => {
@@ -238,6 +265,12 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     }
 
     fn close(&mut self, node: Node) {
+        if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Events(id)) = node {
+            if let Some(sessions) = &mut self.udp {
+                sessions.close(&mut self.sessions.sockets, id);
+            }
+            return;
+        }
         if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) | Node::Events(id) = node {
             self.sessions.close(id);
         }
@@ -249,6 +282,28 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let connect_result;
         let event_bytes;
         let content = match node {
+            Node::Udp(UdpNode::Data(id)) => {
+                if offset != 0 { return Err(EINVAL); }
+                return self.udp.as_ref().ok_or(ENOENT)?.receive(&mut self.sessions.sockets, id, |peer, bytes| {
+                    udp::write_record(peer, bytes, output)
+                });
+            }
+            Node::Udp(UdpNode::Control(id)) => {
+                if !self.udp.as_ref().is_some_and(|sessions| sessions.exists(id)) { return Err(ENOENT); }
+                digits[10] = b'\n';
+                let start = decimal(id, &mut digits[..10]);
+                &digits[start..]
+            }
+            Node::Udp(UdpNode::Local(id)) => {
+                let address = self.udp.as_ref().ok_or(ENOENT)?.local(&self.sessions.sockets, id)?;
+                udp::encode_endpoint(address, &mut endpoint);
+                &endpoint
+            }
+            Node::Udp(UdpNode::Events(id)) => {
+                let (read, write) = self.udp.as_ref().ok_or(ENOENT)?.readiness(&self.sessions.sockets, id)?;
+                event_bytes = udp::events(read, write);
+                &event_bytes
+            }
             Node::Data(id) => return self.sessions.read(id, output),
             Node::Control(id) => {
                 if !self.sessions.exists(id) {
@@ -287,8 +342,22 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         Ok(length)
     }
 
-    fn write(&mut self, node: Node, _: u64, input: &[u8]) -> Result<usize, u32> {
+    fn write(&mut self, node: Node, offset: u64, input: &[u8]) -> Result<usize, u32> {
         match node {
+            Node::Udp(UdpNode::Control(id)) if offset == 0 => {
+                let line = str::from_utf8(input).map_err(|_| EINVAL)?;
+                let (address, port) = address_and_port(line.strip_prefix("bind ").ok_or(EINVAL)?)?;
+                if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
+                    return Err(EADDRNOTAVAIL);
+                }
+                self.udp.as_ref().ok_or(ENOENT)?.bind(&mut self.sessions.sockets, id, address, port)?;
+                Ok(input.len())
+            }
+            Node::Udp(UdpNode::Data(id)) if offset == 0 => {
+                let (peer, bytes) = udp::split_record(input)?;
+                self.udp.as_ref().ok_or(ENOENT)?.send(&mut self.sessions.sockets, id, peer, bytes)?;
+                Ok(input.len())
+            }
             Node::Control(id) => self.control(id, input).map(|()| input.len()),
             Node::Data(id) => self.sessions.write(id, input),
             _ => Err(EINVAL),
@@ -307,7 +376,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         };
         match node {
             Node::Root => {
-                if offset == 0 { entry(Node::Tcp, 1, b"tcp"); }
+                if offset == 0 && !entry(Node::Tcp, 1, b"tcp") { return Ok(()); }
+                if offset < 2 && self.udp.is_some() {
+                    entry(Node::Udp(UdpNode::Directory), 2, b"udp");
+                }
             }
             Node::Tcp => {
                 if offset == 0 && !entry(Node::Clone, 1, b"clone") {
@@ -337,10 +409,18 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 }
             }
             Node::Connection(_) => return Err(ENOENT),
+            Node::Udp(node) => return node.visit(self.udp.as_ref().ok_or(ENOENT)?, offset, visit),
             _ => return Err(ENOTDIR),
         }
         Ok(())
     }
+}
+
+fn parse_id(name: &[u8]) -> Result<u32, u32> {
+    if !matches!(name.first(), Some(b'1'..=b'9')) || !name.iter().all(u8::is_ascii_digit) {
+        return Err(ENOENT);
+    }
+    str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)
 }
 
 fn decimal(mut value: u32, digits: &mut [u8]) -> usize {
