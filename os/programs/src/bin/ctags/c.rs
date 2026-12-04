@@ -1,5 +1,5 @@
 //! Collect C definitions while preserving the original source-line coordinates.
-use alloc::{vec, vec::Vec};
+use alloc::{borrow::Cow, vec, vec::Vec};
 
 #[derive(Clone, Copy)]
 pub(super) struct Definition<'a> {
@@ -21,9 +21,7 @@ fn name_byte(byte: u8) -> bool {
 fn skip_gap(mut text: &[u8]) -> &[u8] {
     loop {
         text = text.trim_ascii_start();
-        if let Some(rest) = text.strip_prefix(b"\\\n") {
-            text = rest;
-        } else if let Some(rest) = text.strip_prefix(b"/*") {
+        if let Some(rest) = text.strip_prefix(b"/*") {
             let Some(end) = rest.windows(2).position(|pair| pair == b"*/") else { return b"" };
             text = &rest[end + 2..];
         } else {
@@ -45,47 +43,62 @@ fn macro_name(mut line: &[u8]) -> Option<&[u8]> {
     (end != 0 && line.get(end) == Some(&b'(')).then_some(&line[..end])
 }
 
-fn tokens<'a>(source: &'a [u8], definitions: &mut Vec<Definition<'a>>) -> Vec<Token<'a>> {
+fn splice(source: &[u8]) -> (Cow<'_, [u8]>, Vec<usize>) {
+    let length = |at| match &source[at..] {
+        tail if tail.starts_with(b"\\\n") => 2,
+        tail if tail.starts_with(b"\\\r\n") => 3,
+        _ => 0,
+    };
+    let Some(mut at) = source.iter().enumerate().find_map(|(at, &byte)| {
+        (byte == b'\\' && length(at) != 0).then_some(at)
+    }) else {
+        return (Cow::Borrowed(source), Vec::new());
+    };
+    let mut text = source[..at].to_vec();
+    let mut joins = Vec::new();
+    while let Some(&byte) = source.get(at) {
+        let removed = if byte == b'\\' { length(at) } else { 0 };
+        if removed != 0 {
+            joins.push(text.len());
+            at += removed;
+        } else {
+            text.push(byte);
+            at += 1;
+        }
+    }
+    (Cow::Owned(text), joins)
+}
+
+fn tokens<'a>(
+    source: &'a [u8], joins: &[usize], emit: &mut impl FnMut(Definition<'_>),
+) -> Vec<Token<'a>> {
     let mut result = Vec::new();
     let mut at = 0;
     let mut line = 1;
     let mut start = true;
     while let Some(&byte) = source.get(at) {
         let begin = at;
+        let physical = |line| line + joins.partition_point(|&join| join <= begin);
         at += 1;
         match byte {
             b'\n' => {
                 line += 1;
                 start = true;
             }
-            b'\\' if source.get(at) == Some(&b'\n') => {
-                at += 1;
-                line += 1;
-            }
             byte if byte.is_ascii_whitespace() => (),
             b'#' if start => {
-                let first_line = line;
-                let mut end = at;
-                while let Some(&b) = source.get(end) {
-                    if b == b'\n' {
-                        if source.get(end.wrapping_sub(1)) != Some(&b'\\') {
-                            break;
-                        }
-                        line += 1;
-                    }
-                    end += 1;
-                }
+                let end = at + source[at..].iter().position(|&b| b == b'\n')
+                    .unwrap_or(source.len() - at);
                 if let Some(name) = macro_name(&source[at..end]) {
-                    definitions.push(Definition { name, line: first_line });
+                    emit(Definition { name, line: physical(line) });
                 }
                 at = end;
             }
             b'/' if source.get(at) == Some(&b'/') => {
                 while let Some(&b) = source.get(at) {
-                    if b == b'\n' && source.get(at - 1) != Some(&b'\\') {
+                    if b == b'\n' {
                         break;
                     }
-                    line += usize::from(b == b'\n');
                     at += 1;
                 }
             }
@@ -104,7 +117,7 @@ fn tokens<'a>(source: &'a [u8], definitions: &mut Vec<Definition<'a>>) -> Vec<To
                 }
             }
             b'"' | b'\'' => {
-                result.push(Token { word: b"", symbol: 0, line });
+                result.push(Token { word: b"", symbol: 0, line: physical(line) });
                 start = false;
                 while let Some(&b) = source.get(at) {
                     at += 1;
@@ -123,11 +136,11 @@ fn tokens<'a>(source: &'a [u8], definitions: &mut Vec<Definition<'a>>) -> Vec<To
                 while source.get(at).is_some_and(|&b| name_byte(b)) {
                     at += 1;
                 }
-                result.push(Token { word: &source[begin..at], symbol: 0, line });
+                result.push(Token { word: &source[begin..at], symbol: 0, line: physical(line) });
                 start = false;
             }
             _ => {
-                result.push(Token { word: b"", symbol: byte, line });
+                result.push(Token { word: b"", symbol: byte, line: physical(line) });
                 start = false;
             }
         }
@@ -310,9 +323,9 @@ impl<'a> OldStyle<'a> {
     }
 }
 
-pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
-    let mut found = Vec::new();
-    let tokens = tokens(source, &mut found);
+pub(super) fn scan(source: &[u8], mut emit: impl FnMut(Definition<'_>)) {
+    let (source, joins) = splice(source);
+    let tokens = tokens(&source, &joins, &mut emit);
     let pairs = pairs(&tokens);
     let mut declaration = 0;
     let mut old_style: Option<OldStyle<'_>> = None;
@@ -343,7 +356,7 @@ pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
                     }
                 });
                 if let Some(name) = name {
-                    found.push(Definition { name: name.word, line: name.line });
+                    emit(Definition { name: name.word, line: name.line });
                     declaration = end;
                     old_style = None;
                 }
@@ -363,7 +376,7 @@ pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
                 let parsed = if first { find_declarator(&tokens, &pairs, part, at) }
                     else { declarator(&tokens, &pairs, part, at, 0) };
                 if let Some((name, _)) = parsed {
-                    found.push(Definition { name: name.word, line: name.line });
+                    emit(Definition { name: name.word, line: name.line });
                 }
                 if tokens[at].symbol == b';' {
                     break;
@@ -374,5 +387,4 @@ pub(super) fn scan(source: &[u8]) -> Vec<Definition<'_>> {
             at = pairs[at].max(at + 1);
         }
     }
-    found
 }

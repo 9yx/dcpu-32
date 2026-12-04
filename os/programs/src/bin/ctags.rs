@@ -113,7 +113,7 @@ struct Record {
 
 fn collect(records: &mut Vec<Record>, path: &[u8], source: &[u8], listing: bool) {
     let lines: Vec<_> = source.split(|&byte| byte == b'\n').collect();
-    for definition in c::scan(source) {
+    c::scan(source, |definition| {
         let name = definition.name;
         let mut key = Vec::new();
         if name == b"main" && path.ends_with(b".c") {
@@ -144,7 +144,7 @@ fn collect(records: &mut Vec<Record>, path: &[u8], source: &[u8], listing: bool)
         }
         text.push(b'\n');
         records.push(Record { key, text });
-    }
+    });
 }
 
 fn publish(path: &[u8], mut records: Vec<Record>, append: bool) -> Result<(), u32> {
