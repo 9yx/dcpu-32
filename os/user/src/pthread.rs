@@ -93,7 +93,7 @@ extern "C" fn run_start_routine(address: u32) -> ! {
             StartFunction::C11(function) => function(routine.argument) as u32,
         }
     };
-    match finish_exit(result).expect("POSIX service rejected thread exit") {}
+    match finish_exit(result, false).expect("POSIX service rejected thread exit") {}
 }
 
 /// Run a pthread-style start routine and publish its return value for join.
@@ -209,11 +209,14 @@ unsafe fn create_routine(routine: StartRoutine, flags: u32, stack_size: usize, g
 
 /// Exit the calling thread. The final thread runs normal process termination.
 pub fn exit_worker(value: u32) -> Result<core::convert::Infallible, u32> {
-    crate::ffi::pthread_cleanup::run();
-    finish_exit(value)
+    finish_exit(value, true)
 }
 
-fn finish_exit(value: u32) -> Result<core::convert::Infallible, u32> {
+fn finish_exit(value: u32, run_cleanup: bool) -> Result<core::convert::Infallible, u32> {
+    cancellation::disable_for_exit()?;
+    if run_cleanup {
+        crate::ffi::pthread_cleanup::run();
+    }
     keys::destroy_values();
     match crate::transport::call_words([crate::protocol::THREAD_EXIT, value, 0, 0]) {
         Err(errno) => Err(errno),

@@ -1690,14 +1690,13 @@ pub unsafe extern "C" fn fchownat(
 
 #[no_mangle]
 pub extern "C" fn close(fd: c_int) -> c_int {
-    match crate::close(fd) {
-        Ok(()) => 0,
-        Err(errno) => failure(errno as c_int) as c_int,
-    }
+    crate::pthread::cancellation::pthread_testcancel();
+    status_result(crate::close(fd))
 }
 
 #[no_mangle]
 pub extern "C" fn posix_close(fd: c_int, flags: c_int) -> c_int {
+    crate::pthread::cancellation::pthread_testcancel();
     status_result(crate::posix_close(fd, flags))
 }
 

@@ -1,7 +1,7 @@
 //! POSIX cancellation requests and explicit checkpoints for the guest runtime.
 
 use core::ffi::c_int;
-use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST, THREAD_CANCEL};
+use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_DISABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST, THREAD_CANCEL};
 use crate::{EINVAL, ENOTSUP};
 
 pub(crate) fn checkpoint<T>(result: Result<T, u32>) -> Result<T, u32> {
@@ -18,6 +18,10 @@ fn control(operation: u32, argument: u32) -> Result<u32, u32> {
         (_, 0) => Err(crate::ENOSYS),
         (_, error) => Err(error),
     }
+}
+
+pub(super) fn disable_for_exit() -> Result<(), u32> {
+    control(CANCEL_SET_STATE, CANCEL_DISABLE).map(|_| ())
 }
 
 #[no_mangle]
