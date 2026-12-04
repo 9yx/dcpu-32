@@ -206,6 +206,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     let mut short = ShortOptions::default();
     let mut pipefail = false;
     let mut command_mode = false;
+    let mut stdin_mode = false;
     let mut force_interactive = false;
     while let Some(flag) = args.peek().copied() {
         if short.apply(flag) {
@@ -214,19 +215,17 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
         }
         if let Some(flags) = flag.strip_prefix(b"-").filter(|flags| {
             !flags.is_empty() && flags.iter().filter(|&&flag| flag == b'c').count() <= 1
-                && flags.iter().all(|flag| matches!(flag, b'c' | b'i') || ShortOptions::FLAGS.contains(flag))
+                && flags.iter().all(|flag| matches!(flag, b'c' | b'i' | b's') || ShortOptions::FLAGS.contains(flag))
         }) {
             for &flag in flags {
                 match flag {
                     b'c' => command_mode = true,
                     b'i' => force_interactive = true,
+                    b's' => stdin_mode = true,
                     _ => short.set(flag, true),
                 }
             }
             args.next();
-            if command_mode {
-                break;
-            }
             continue;
         }
         if !matches!(flag, b"-o" | b"+o") {
@@ -239,26 +238,27 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
             _ => return usage(),
         }
     }
-    let (invocation, name) = match if command_mode { Some(b"-c".as_slice()) } else { args.next() } {
-        Some(b"-c") => {
+    let (invocation, name) = if command_mode {
+        args.next_if_eq(&b"--".as_slice());
+        let Some(script) = args.next() else { return usage(); };
+        (Invocation::Script(script), args.next().unwrap_or(initial_name))
+    } else {
+        let file = if stdin_mode {
             args.next_if_eq(&b"--".as_slice());
-            let Some(script) = args.next() else { return usage(); };
-            (Invocation::Script(script), args.next().unwrap_or(initial_name))
-        }
-        Some(b"-s") => {
-            args.next_if_eq(&b"--".as_slice());
-            (Invocation::Stdin(force_interactive), initial_name)
-        }
-        operand => {
-            let file = match operand {
+            None
+        } else {
+            match args.next() {
                 Some(b"-" | b"--") => args.next(),
                 Some(option) if option.starts_with(b"-") => return usage(),
                 file => file,
-            };
-            match file {
-                Some(file) => (Invocation::File(file), file),
-                None => (Invocation::Stdin(force_interactive || (isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false))), initial_name),
             }
+        };
+        if let Some(file) = file {
+            (Invocation::File(file), file)
+        } else {
+            let interactive = force_interactive || (args.peek().is_none()
+                && isatty(0).unwrap_or(false) && isatty(2).unwrap_or(false));
+            (Invocation::Stdin(interactive), initial_name)
         }
     };
     if prepare_stdin().is_err() {

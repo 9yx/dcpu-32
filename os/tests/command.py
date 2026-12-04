@@ -144,13 +144,16 @@ cat /tmp/read-out /tmp/read-prompts
 printf '\n'
 ENV='/env files/session rc' sh -i </env-basic 2>/dev/null
 STARTUP_DIR='/env files' ENV='${STARTUP_DIR}/session rc' sh -i -s argument </env-input 2>/dev/null
+ENV='/env files/session rc' sh -s -i </env-basic 2>/dev/null
 ENV='/env files/session rc' sh -ic 'printf "env:command=<%s>\n" "$ENV_MARK"' 2>/dev/null
+ENV='/env files/session rc' sh -c -i 'printf "env:after-c=<%s>\n" "$ENV_MARK"' 2>/dev/null
 ENV='/env files/session rc' sh -c 'printf "env:noninteractive=<%s>\n" "${ENV_MARK-unset}"'
 ENV='/absent-source' sh -ic 'printf "env:missing=<%s>\n" "${ENV_MARK-unset}"' 2>/dev/null
 ENV='${ENV_SIDE_EFFECT:=/env files}/session rc' /bin/sh-euid -ic 'printf "env:uid=<%s>:%s\n" "${ENV_SIDE_EFFECT-unset}" "$(id -u)"' 2>/dev/null
 ENV='${ENV_SIDE_EFFECT:=/env files}/session rc' /bin/sh-egid -ic 'printf "env:gid=<%s>:%s\n" "${ENV_SIDE_EFFECT-unset}" "$(id -g)"' 2>/dev/null
 ENV=/env-exit sh -ic 'printf "env:unreachable\n"' 2>/dev/null
 printf 'env:exit=%s\n' "$?"
+PS1='' ENV=/env-tty sh -s
 """
 expected = b"""$ sh /checks
 function:direct
@@ -260,12 +263,17 @@ env:init
 env:body=<ready>:argument:7
 env:function=ready
 env:init
+env:input=<ready>
+env:init
 env:command=<ready>
+env:init
+env:after-c=<ready>
 env:noninteractive=<unset>
 env:missing=<unset>
 env:uid=<unset>:1001
 env:gid=<unset>:42
 env:exit=23
+env:tty=<i>
 $ exit 0
 console: stopped
 """
@@ -336,6 +344,9 @@ exit
 exit
 """, 0o644),
                                      ("env-exit", b"exit 23\n", 0o644),
+                                     ("env-tty", br"""printf 'env:tty=<%s>\n' "$-"
+exit 0
+""", 0o644),
                                      ("stdin-script", br"""printf 'stdin=<%s>\n' "$1"
 """, 0o644),
                                      ("blocked", b"exit 0\n", 0o644)):
