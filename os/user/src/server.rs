@@ -741,7 +741,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         // Console controls use process-local waits.
         let sibling_terminal_request = sibling && matches!(operation,
             TCGETATTR | TCGETATTR_BUFFER | TCSETATTR | TCSETATTR_TIMED | TCSETATTR_BUFFER
-            | TCFLUSH | TCDRAIN | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
+            | TCFLUSH | TCSENDBREAK | TCFLOW | TCGETWINSIZE | TCSETWINSIZE
         ) && process.descriptors.get(if operation == TCSETATTR_TIMED { fd & 0xffff } else { fd })
             .ok().is_none_or(|file| self.files.terminal_access(file).is_none());
         if sibling && route.is_none() && !sibling_terminal_request && internet_operation.is_none()
@@ -757,7 +757,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | FILE_TRANSFER | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
-            | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP
+            | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | TCDRAIN
             | SOCKET | SOCKETPAIR | SOCKET_BIND | SOCKET_LISTEN | SOCKET_NAME | SOCKET_PEER | SHUTDOWN
             | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SOCKET_DISCONNECT
             | SOCKET_GETOPT | SOCKET_SETOPT | SOCKET_SET_TIMEOUT | SOCKET_RECV_DEADLINE
@@ -1048,6 +1048,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             transfer.reset(&mut self.fs, &mut self.files);
             self.pending_fifo &= !(1 << endpoint_slot);
             self.pending_io &= !(1 << endpoint_slot);
+            self.terminal_drainers &= !(1 << endpoint_slot);
             transfer.endpoint = caller;
             transfer.process = process_id;
         }
@@ -1277,18 +1278,16 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.pending_fifo |= 1 << endpoint_slot;
             return None;
         }
-        if sibling {
-            return Some(reply);
-        }
-        if let Some(wait) = request_context.output_wait {
-            let pending = match wait {
-                OutputWait::Write => &mut self.terminal_writers,
-                OutputWait::Drain => &mut self.terminal_drainers,
-            };
-            *pending |= 1 << slot;
-            None
-        } else {
-            Some(reply)
+        match request_context.output_wait {
+            Some(OutputWait::Write) if !sibling => {
+                self.terminal_writers |= 1 << slot;
+                None
+            }
+            Some(OutputWait::Drain) => {
+                self.terminal_drainers |= 1 << endpoint_slot;
+                None
+            }
+            _ => Some(reply),
         }
     }
 
@@ -1353,6 +1352,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         transfer.reset(&mut self.fs, &mut self.files);
                         self.pending_fifo &= !(1 << slot);
                         self.pending_io &= !(1 << slot);
+                        self.terminal_drainers &= !(1 << slot);
                         self.finish_file_releases();
                     }
                 }
@@ -1375,6 +1375,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 transfer.reset(&mut self.fs, &mut self.files);
                 self.pending_fifo &= !(1 << endpoint_slot);
                 self.pending_io &= !(1 << endpoint_slot);
+                self.terminal_drainers &= !(1 << endpoint_slot);
             }
         }
     }
@@ -1433,6 +1434,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
+            if self.terminal_drainers & (1 << slot) != 0 {
+                self.terminal_drainers &= !(1 << slot);
+                return true;
+            }
             if let Some(wait) = transfer.file_wait.take() {
                 wait.release(&mut self.files);
                 transfer.stream_deadline = None;
@@ -1468,10 +1473,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if self.processes[slot].pid != pid {
             return false;
         }
-        let terminal = (self.terminal_waiters | self.terminal_writers | self.terminal_drainers) & (1 << slot) != 0;
+        let terminal = (self.terminal_waiters | self.terminal_writers) & (1 << slot) != 0;
         self.terminal_waiters &= !(1 << slot);
         self.terminal_writers &= !(1 << slot);
-        self.terminal_drainers &= !(1 << slot);
         self.pending_io &= !(1 << slot);
         self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid)) || terminal
     }

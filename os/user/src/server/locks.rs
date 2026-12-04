@@ -98,13 +98,12 @@ impl<D: BlockDevice> Server<'_, D> {
         self.rings.waiting(caller) || self.linux.waiting(caller) || self.has_pending_poll(caller) || task_slot(caller).is_some_and(|slot| {
             let transfer = &self.transfers[slot];
             (transfer.endpoint == caller && (transfer.stream_deadline.is_some() || transfer.file_wait.is_some() || transfer.lock_wait.is_some()
+                || self.terminal_drainers & (1 << slot) != 0
                 || transfer.internet_wait.is_some_and(|wait| wait.expires.is_some())
                 || matches!(transfer.socket_wait,
                     Some(super::SocketWait::Connect(index)) if self.files.timed_connect(index))))
                 || self.message_queues.as_ref().and_then(|queues| queues.waiting(slot))
                     .is_some_and(|(endpoint, _)| endpoint == caller)
-                || self.processes[slot].pid == caller
-                && self.terminal_drainers & (1 << slot) != 0
         })
     }
 

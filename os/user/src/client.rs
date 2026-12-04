@@ -463,7 +463,8 @@ pub fn tcflush(fd: i32, queue_selector: u32) -> Result<(), u32> {
 
 #[cfg(target_arch = "dcpu32")]
 pub fn tcdrain(fd: i32) -> Result<(), u32> {
-    call([TCDRAIN, fd as u32, 0, 0]).map(|_| ())
+    crate::pthread::cancellation::pthread_testcancel();
+    call([TCDRAIN | CANCELLABLE_IO, fd as u32, 0, 0]).map(|_| ())
 }
 
 #[cfg(target_arch = "dcpu32")]

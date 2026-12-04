@@ -321,6 +321,34 @@ mod tests {
     }
 
     #[test]
+    fn sibling_drains_cancel_and_resume_by_endpoint() {
+        use crate::protocol::TCFLOW;
+        use crate::termios::{TCOOFF, TCOON};
+
+        let mut server = Server::new();
+        let stopped = |_| panic!("output must remain stopped");
+        assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOOFF, 0], stopped, |_| Ok(None)), [0; 4]);
+        let mut input = b"a\n".iter().copied();
+        server.dispatch(1, [READ | 2 << 16, 0, 0, 0], stopped, |_| Ok(input.next()));
+
+        for caller in [3, 4] {
+            assert_eq!(server.request_for_process(caller, 1, [TCDRAIN, 1, 0, 0], stopped, |_| Ok(None)), None);
+            assert!(server.has_interruptible_wait(caller));
+        }
+        assert!(server.cancel_io(3));
+        assert!(!server.has_interruptible_wait(3));
+        assert!(server.has_interruptible_wait(4));
+        assert_eq!(server.next_terminal_output_reply(stopped), None);
+
+        let mut saw_echo = false;
+        let mut put = |byte| saw_echo |= byte == b'a';
+        assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOON, 0], &mut put, |_| Ok(None)), [0; 4]);
+        assert_eq!(server.next_terminal_output_reply(put), Some((4, [RESTART_DEFERRED, 0, 0, 0])));
+        assert_eq!(server.next_terminal_output_reply(|_| panic!("echo delivered twice")), None);
+        assert!(saw_echo);
+    }
+
+    #[test]
     fn failed_bulk_copy_leaves_raw_bytes_for_the_next_read() {
         const EFAULT: u32 = 14;
         let mut scratch = [0; 32];
@@ -545,10 +573,15 @@ impl<D: BlockDevice> Server<'_, D> {
         }
         let slot = ready.trailing_zeros() as usize;
         let bit = 1 << slot;
+        let caller = if self.terminal_drainers & bit != 0 {
+            self.transfers[slot].endpoint
+        } else {
+            self.processes[slot].pid
+        };
         self.terminal_writers &= !bit;
         self.terminal_drainers &= !bit;
         // None of the deferred request's arguments or grant have been consumed.
-        Some((self.processes[slot].pid, [RESTART_DEFERRED, 0, 0, 0]))
+        Some((caller, [RESTART_DEFERRED, 0, 0, 0]))
     }
 
     pub(super) fn begin_terminal_read(
