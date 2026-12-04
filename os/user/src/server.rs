@@ -772,8 +772,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             match process.descriptors.get(fd) {
                 Err(errno) => return Some([errno, 0, 0, 0]),
-                Ok(file) if self.files.terminal_access(file).is_some() => {
-                    // Console waits still use the process slot.
+                Ok(file) if !matches!(operation, READ | READ_BUFFER | READ_VECTOR)
+                    && self.files.terminal_access(file).is_some() => {
+                    // Console writes still use the process slot.
                     return Some([ENOSYS, 0, 0, 0]);
                 }
                 Ok(_) => (),
@@ -1068,6 +1069,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.pending_fifo &= !(1 << endpoint_slot);
             self.pending_io &= !(1 << endpoint_slot);
             self.terminal_drainers &= !(1 << endpoint_slot);
+            self.terminal_waiters &= !(1 << endpoint_slot);
+            self.terminal_reads[endpoint_slot].release(&mut self.files);
             transfer.endpoint = caller;
             transfer.process = process_id;
         }
@@ -1208,8 +1211,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     return Some([EBADF, 0, 0, 0]);
                 }
                 let nonblocking = self.files.is_nonblocking(file);
-                let handle = self.files.terminal_handle(file);
-                return self.begin_terminal_read(slot, request, handle, nonblocking, put, || get(false));
+                return self.begin_terminal_read(endpoint_slot, request, file, nonblocking, put, || get(false));
             }
             if operation == READ {
                 return Some(self.read_inline_file(file, (request[0] >> 16) as usize));
@@ -1379,6 +1381,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         self.pending_fifo &= !(1 << slot);
                         self.pending_io &= !(1 << slot);
                         self.terminal_drainers &= !(1 << slot);
+                        self.terminal_waiters &= !(1 << slot);
+                        self.terminal_reads[slot].release(&mut self.files);
                         self.finish_file_releases();
                     }
                 }
@@ -1402,6 +1406,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.pending_fifo &= !(1 << endpoint_slot);
                 self.pending_io &= !(1 << endpoint_slot);
                 self.terminal_drainers &= !(1 << endpoint_slot);
+                self.terminal_waiters &= !(1 << endpoint_slot);
+                self.terminal_reads[endpoint_slot].release(&mut self.files);
             }
         }
     }
@@ -1460,6 +1466,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let transfer = &mut self.transfers[slot];
         if transfer.endpoint == pid {
+            if self.terminal_waiters & (1 << slot) != 0 {
+                self.terminal_waiters &= !(1 << slot);
+                self.terminal_reads[slot].release(&mut self.files);
+                self.finish_file_releases();
+                return true;
+            }
             if self.terminal_drainers & (1 << slot) != 0 {
                 self.terminal_drainers &= !(1 << slot);
                 return true;
@@ -1499,8 +1511,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if self.processes[slot].pid != pid {
             return false;
         }
-        let terminal = (self.terminal_waiters | self.terminal_writers) & (1 << slot) != 0;
-        self.terminal_waiters &= !(1 << slot);
+        let terminal = self.terminal_writers & (1 << slot) != 0;
         self.terminal_writers &= !(1 << slot);
         self.pending_io &= !(1 << slot);
         self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid)) || terminal
@@ -1914,6 +1925,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.pending_fifo &= !(1 << slot);
         self.pending_io &= !(1 << slot);
         self.terminal_waiters &= !(1 << slot);
+        self.terminal_reads[slot].release(&mut self.files);
         self.terminal_writers &= !(1 << slot);
         self.terminal_drainers &= !(1 << slot);
         self.clear_poll(slot);

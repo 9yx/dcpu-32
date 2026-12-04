@@ -1,6 +1,7 @@
 //! Terminal requests keep their input queued until a read can complete.
 use super::{read_reply, BlockDevice, Server, SIGTTIN};
 use crate::{
+    descriptors::{OpenFile, OpenFiles},
     filesystem::{FileSystem, RemoteHandle},
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
     terminal::ReadTimer,
@@ -505,11 +506,12 @@ pub(super) struct TerminalRead {
     delivery: Delivery,
     timer: ReadTimer,
     handle: Option<RemoteHandle>,
+    held: Option<OpenFile>,
 }
 
 impl TerminalRead {
     pub(super) const EMPTY: Self = Self {
-        count: 0, delivery: Delivery::Inline, timer: ReadTimer::IDLE, handle: None,
+        count: 0, delivery: Delivery::Inline, timer: ReadTimer::IDLE, handle: None, held: None,
     };
 
     fn decode([header, _, _, length]: Message, handle: Option<RemoteHandle>) -> Result<Self, u32> {
@@ -523,7 +525,14 @@ impl TerminalRead {
             }
             _ => return Err(EINVAL),
         };
-        Ok(Self { count, delivery, timer: ReadTimer::IDLE, handle })
+        Ok(Self { count, delivery, timer: ReadTimer::IDLE, handle, held: None })
+    }
+
+    pub(super) fn release(&mut self, files: &mut OpenFiles) {
+        if let Some(file) = self.held.take() {
+            files.release_io(file);
+        }
+        *self = Self::EMPTY;
     }
 
     fn grant_reply(self, count: usize) -> Message {
@@ -585,17 +594,17 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub(super) fn begin_terminal_read(
-        &mut self, slot: usize, request: Message, handle: Option<RemoteHandle>, nonblocking: bool,
+        &mut self, slot: usize, request: Message, file: OpenFile, nonblocking: bool,
         put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
-        let mut read = match TerminalRead::decode(request, handle) {
+        let mut read = match TerminalRead::decode(request, self.files.terminal_handle(file)) {
             Ok(read) => read,
             Err(errno) => return Some([errno, 0, 0, 0]),
         };
         if read.count == 0 {
             return Some([0; 4]);
         }
-        let caller = self.processes[slot].pid;
+        let caller = self.transfers[slot].endpoint;
         match (self.terminal_access)(caller, SIGTTIN) {
             Ok(()) => {
                 if let Some(reply) = self.try_terminal_read(caller, &mut read, nonblocking, put, get) {
@@ -609,6 +618,8 @@ impl<D: BlockDevice> Server<'_, D> {
             Err(RESTART_DEFERRED) => (),
             Err(errno) => return Some([errno, 0, 0, 0]),
         }
+        self.files.retain(file);
+        read.held = Some(file);
         self.terminal_reads[slot] = read;
         self.terminal_waiters |= 1 << slot;
         None
@@ -626,9 +637,11 @@ impl<D: BlockDevice> Server<'_, D> {
             let slot = waiters.trailing_zeros() as usize;
             let bit = 1 << slot;
             waiters &= !bit;
-            let caller = self.processes[slot].pid;
+            let caller = self.transfers[slot].endpoint;
             if denied & bit != 0 {
                 self.terminal_waiters &= !bit;
+                self.terminal_reads[slot].release(&mut self.files);
+                self.finish_file_releases();
                 return Some((caller, [EIO, 0, 0, 0]));
             }
             if allowed & bit == 0 {
@@ -640,6 +653,8 @@ impl<D: BlockDevice> Server<'_, D> {
             self.terminal_reads[slot] = read;
             if let Some(reply) = reply {
                 self.terminal_waiters &= !bit;
+                self.terminal_reads[slot].release(&mut self.files);
+                self.finish_file_releases();
                 return Some((caller, reply));
             }
         }
