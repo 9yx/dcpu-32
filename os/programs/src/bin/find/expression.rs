@@ -76,9 +76,9 @@ pub struct Expression<'a> {
     pub flags: u32,
 }
 
-pub fn parse<'a>(args: &'a [&'a [u8]], follow: bool, mask: u32) -> Result<Expression<'a>, &'a [u8]> {
+pub fn parse<'a>(args: &'a [&'a [u8]], follow: bool) -> Result<Expression<'a>, &'a [u8]> {
     let mut parser = Parser {
-        args, code: Vec::new(), flags: 0, has_action: false, follow, mask,
+        args, code: Vec::new(), flags: 0, has_action: false, follow,
     };
     if !args.is_empty() {
         parser.alternation(0)?;
@@ -101,7 +101,6 @@ struct Parser<'a> {
     flags: u32,
     has_action: bool,
     follow: bool,
-    mask: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -202,7 +201,8 @@ impl<'a> Parser<'a> {
                 if mode.starts_with(b"-") {
                     return None;
                 }
-                Perm(octal_mode(mode).or_else(|| symbolic_mode(mode, 0, self.mask, false))?, subset.is_some())
+                // Build the comparison mode from zero, independently of umask.
+                Perm(octal_mode(mode).or_else(|| symbolic_mode(mode, 0, 0, false))?, subset.is_some())
             }
             b"-user" | b"-group" => {
                 let name = self.take()?;

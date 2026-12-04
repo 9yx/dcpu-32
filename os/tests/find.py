@@ -32,6 +32,8 @@ cases = [
     (b"find -H /tree/alias -type f", b"/tree/alias/b.txt\n", 0),
     (b"find -L /tree/dangling -type l", b"/tree/dangling\n", 0),
     (b"find /tree -type f -size +1c -perm -u=r -user root -group root -links 1", b"/tree/a.TXT\n", 0),
+    (b"umask 077; find /tree/a.TXT /tree/.hidden -perm '=r,u+w'", b"/tree/a.TXT\n", 0),
+    (b"umask 077; find /tree/a.TXT /tree/.hidden -perm '-+r'", b"/tree/a.TXT\n", 0),
     (b"find /tree -nouser -nogroup", b"/tree/.hidden\n", 0),
     (b"find /tree -type f -size 1 -mtime +1 -path '*/b.txt' -print0", b"/tree/sub/b.txt\0", 0),
     (b"umask 027; find /tree/a.TXT -exec sh -c umask ';'", b"0027\n", 0),
