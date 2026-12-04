@@ -194,6 +194,7 @@ fn run() -> i32 {
     assert_eq!(dcpu32_user::config::pathconf(b"/", name_limit), Ok(Some(space.f_namemax as i32)));
     let root = open(b"/", O_RDONLY | O_DIRECTORY).unwrap();
     assert_eq!(dcpu32_user::config::fpathconf(root, name_limit), Ok(Some(space.f_namemax as i32)));
+    check_link_limit(b"/", root);
     {
         use dcpu32_user::config::{fpathconf, PC_FILESIZEBITS, PC_SYMLINK_MAX, PC_TIMESTAMP_RESOLUTION};
         let bytes = space.f_blocks * u64::from(space.f_frsize);
@@ -1083,6 +1084,12 @@ fn check_mapped_writeback(sync: MappedSync) -> ! {
     exit(99);
 }
 
+fn check_link_limit(path: &[u8], fd: i32) {
+    use dcpu32_user::config::{fpathconf, pathconf, PC_LINK_MAX};
+    assert_eq!(pathconf(path, PC_LINK_MAX), Ok(Some(i32::MAX)));
+    assert_eq!(fpathconf(fd, PC_LINK_MAX), Ok(Some(i32::MAX)));
+}
+
 fn check_texfat_metadata(uid: u32) -> i32 {
     const ENOTEMPTY: u32 = 39;
     let path = b"/texfat-meta";
@@ -1098,6 +1105,7 @@ fn check_texfat_metadata(uid: u32) -> i32 {
     let renamed_victim = b"/legacy-dir/renamed-victim";
     let old_time = Timespec::new(1_600_000_000, 0);
     let file = open(path, if uid == 0 { O_RDWR } else { O_RDONLY }).unwrap();
+    check_link_limit(path, file);
     if uid == 0 {
         assert_eq!(dcpu32_user::posix_fallocate(file, 0, 1), Err(dcpu32_user::EOPNOTSUPP));
         chown(stable, 1001, 112).unwrap();
@@ -1442,6 +1450,9 @@ fn check_placed_mount() -> i32 {
     );
     assert_eq!(open(b"/hello", O_RDONLY), Err(ENOENT));
     let disk = statvfs(b"/storage/data").unwrap();
+    let fd = open(b"/storage/data/hello", O_RDONLY).unwrap();
+    check_link_limit(b"/storage/data/hello", fd);
+    close(fd).unwrap();
     assert_eq!(disk.f_flag, ST_NOSUID);
     assert!(disk.f_blocks > 0);
     assert_eq!(rmdir(b"/storage/data"), Err(EBUSY));

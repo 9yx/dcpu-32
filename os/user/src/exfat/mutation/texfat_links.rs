@@ -1,5 +1,4 @@
 use super::*;
-use crate::EMLINK;
 
 #[derive(Clone, Copy)]
 struct DirectoryChange {
@@ -34,6 +33,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         parents: [(Entry, Option<Stream>); 3],
         file: Entry,
         inode: u64,
+        count: u32,
         object_name: &str,
         (name, target_units): (&str, &[u16]),
     ) -> Result<([Entry; 3], Entry, Result<(), u32>), u32> {
@@ -65,10 +65,6 @@ impl<D: BlockDevice> Filesystem<'_, D> {
             Links::None => true,
             Links::Backing(_) if source == store => false,
             _ => return Err(EIO),
-        };
-        let count = match owner.links {
-            Links::Backing(count) => count.checked_add(1).ok_or(EMLINK)?,
-            _ => 2,
         };
         let alias = UnixMetadata {
             links: Links::Alias(inode),

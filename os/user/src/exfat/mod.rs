@@ -25,6 +25,17 @@ pub use volume::{
     Stream, Volume,
 };
 
+// pathconf reports the maximum as a signed guest long.
+pub(crate) const LINK_MAX: u32 = i32::MAX as u32;
+
+pub(crate) fn next_link_count(links: Links) -> Result<u32, u32> {
+    match links {
+        Links::Backing(count) if count >= LINK_MAX => Err(crate::EMLINK),
+        Links::Backing(count) => Ok(count + 1),
+        _ => Ok(2),
+    }
+}
+
 pub(crate) const LINK_STORE_NAME: &str = "$DCPU32.LINKS";
 
 pub(crate) fn link_backing_name(inode: u64) -> [u8; 16] {

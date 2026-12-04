@@ -6503,3 +6503,12 @@ fn interrupted_name_hash_repair_can_be_retried() {
     assert_eq!(sectors.borrow().0[heap], original);
     assert_ne!(sectors.borrow().0[0][106] & 2, 0);
 }
+
+#[test]
+fn link_count_respects_the_guest_pathconf_limit() {
+    use super::{next_link_count, Links, LINK_MAX};
+    assert_eq!(next_link_count(Links::None), Ok(2));
+    assert_eq!(next_link_count(Links::Backing(LINK_MAX - 1)), Ok(LINK_MAX));
+    assert_eq!(next_link_count(Links::Backing(LINK_MAX)), Err(crate::EMLINK));
+    assert_eq!(next_link_count(Links::Backing(u32::MAX)), Err(crate::EMLINK));
+}

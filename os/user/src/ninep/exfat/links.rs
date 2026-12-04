@@ -2,11 +2,11 @@ use super::{kind, location_qid, ExfatExport, ExfatNode, Qid, ROOT};
 use crate::{
     block::BlockDevice,
     exfat::{
-        encode_name, link_backing_name as backing_name, Entry, Links, Stream, UnixMetadata,
+        encode_name, link_backing_name as backing_name, next_link_count, Entry, Links, Stream, UnixMetadata,
         LINK_STORE_NAME,
     },
     stat::Timespec,
-    EACCES, EEXIST, EIO, EMLINK, ENOENT, ENOSPC, ENOTDIR, EPERM, EROFS,
+    EACCES, EEXIST, EIO, ENOENT, ENOSPC, ENOTDIR, EPERM, EROFS,
 };
 
 impl<D: BlockDevice> ExfatExport<'_, D> {
@@ -314,6 +314,8 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             Err(ENOENT) => (),
             Err(error) => return Err(error),
         }
+        let owner = file.entry.unix.unwrap_or_default();
+        let count = next_link_count(owner.links)?;
         if texfat {
             let mut units = [0; 255];
             let units = encode_name(name, &mut units)?;
@@ -334,7 +336,7 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             let object_name = core::str::from_utf8(&object_name).unwrap();
             let (updated, body, publication) =
                 self.filesystem
-                    .link_texfat(parents, source, file.qid, object_name, (name, units))?;
+                    .link_texfat(parents, source, file.qid, count, object_name, (name, units))?;
             for (node, entry) in roles.into_iter().zip(updated) {
                 self.nodes[node.0 as usize].as_mut().unwrap().entry = entry;
             }
@@ -348,9 +350,8 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             links: Links::Alias(file.qid),
             ..Default::default()
         };
-        let owner = file.entry.unix.unwrap_or_default();
-        if let Links::Backing(count) = owner.links {
-            let links = Links::Backing(count.checked_add(1).ok_or(EMLINK)?);
+        if matches!(owner.links, Links::Backing(_)) {
+            let links = Links::Backing(count);
             return self.link_update(
                 |export| export.create_raw(directory, name, alias, false),
                 |export, _| export.update_unix(target, UnixMetadata { links, ..owner }, None),
@@ -375,7 +376,7 @@ impl<D: BlockDevice> ExfatExport<'_, D> {
             |export| export.create_raw(directory, name, alias, false),
             |export, added| {
                 let owner = UnixMetadata {
-                    links: Links::Backing(2),
+                    links: Links::Backing(count),
                     ..owner
                 };
                 if let Err(error) = export.rename_raw(
