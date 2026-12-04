@@ -6,7 +6,7 @@ use super::super::{
     syntax::MAX_ARGS,
     variables::{valid_name, Edits},
 };
-use crate::io::{diagnostic, read_byte};
+use crate::io::diagnostic;
 use dcpu32_user::{isatty, signal::SIGINT, EINTR};
 
 const RECORD_BYTES: usize = 2048; // _POSIX2_LINE_MAX
@@ -59,6 +59,7 @@ enum InputError {
 fn line(
     options: Options,
     interactive: bool,
+    mut next_byte: impl FnMut() -> Result<Option<u8>, u32>,
     mut prompt: impl FnMut(),
     bytes: &mut [u8; RECORD_BYTES],
     escaped: &mut [u8],
@@ -67,7 +68,7 @@ fn line(
     let mut quoted = false;
     let mut invalid = None;
     let mut terminated = false;
-    while let Some(byte) = read_byte(0).map_err(InputError::Descriptor)? {
+    while let Some(byte) = next_byte().map_err(InputError::Descriptor)? {
         if !quoted && byte == options.delimiter {
             terminated = true;
             break;
@@ -128,7 +129,9 @@ pub(super) fn run<'a>(
 
     let mut bytes = [0; RECORD_BYTES];
     let mut escaped = [0; RECORD_BYTES.div_ceil(8)];
-    let (len, terminated) = match line(options, shell.interactive, || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped) {
+    let interruptible = shell.signal_prompt;
+    let (len, terminated) = match line(options, shell.interactive, || super::input_byte(0, interruptible),
+        || shell.prompt(b"PS2", b"> ", temporary), &mut bytes, &mut escaped) {
         Ok(input) => input,
         Err(InputError::Descriptor(EINTR)) => return 128 + SIGINT as u8,
         Err(error) => {

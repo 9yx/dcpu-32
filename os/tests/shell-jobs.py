@@ -485,6 +485,30 @@ def uart_bytes(step, data):
     return "".join(f"{step} rx {byte}\n" for byte in data)
 
 
+def interrupt_at_read(image, events):
+    command = b"read LINE; pwd\n"
+    initial = uart_bytes(0, command)
+    events.write_text(initial)
+    args = [image, "4000000", "--ram-mib", "16", "--events", str(events)]
+    requests = []
+    previous = None
+    with subprocess.Popen([emulator, "trace", *args], stdout=subprocess.PIPE) as trace:
+        for step, line in enumerate(trace.stdout):
+            current = line.split(maxsplit=16)
+            if current[1] == b"1" and previous and previous[1] == b"0":
+                # Inline one-byte READ with the cancellable I/O flag, on stdin.
+                if previous[5:7] == [b"81926", b"0"] and previous[15] in (b"1", b"116"):
+                    requests.append(step)
+            previous = current
+        assert trace.wait() == 0
+    assert len(requests) == len(command) + 1, requests
+    for step in (requests[-1] - 16000, requests[-1] - 1, requests[-1] + 1):
+        events.write_text(initial + uart_bytes(step, b"\x03"))
+        result = subprocess.run([emulator, "run", *args], capture_output=True, timeout=10)
+        assert b"Waiting " in result.stderr, result
+        assert result.stdout == b"$ " + command + b"$ ", (step, result)
+
+
 def interrupt_during_launch(image, archive, events):
     command = b"job-probe started | job-probe started\n"
     initial = uart_bytes(0, command)
@@ -522,6 +546,8 @@ def interrupt_during_launch(image, archive, events):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    for image in (direct, ninep):
+        interrupt_at_read(image, Path(tmp) / "read.events")
     archive = Path(tmp) / "job-tools.ustar"
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as disk:
         directory = tarfile.TarInfo("bin")

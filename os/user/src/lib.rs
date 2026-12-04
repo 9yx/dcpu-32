@@ -222,6 +222,8 @@ pub use atfork::fork;
 #[cfg(target_arch = "dcpu32")]
 pub use client::fork as fork_without_handlers;
 #[cfg(target_arch = "dcpu32")]
+pub use client::read_byte_with_sigmask;
+#[cfg(target_arch = "dcpu32")]
 pub use client::{
     access, chdir, chmod, chown, close, ctermid, dup, dup2, dup3, execve, faccessat, fchdir, fchmod, fchmodat,
     fchown, fchownat, fcntl, fexecve, fstat, fstatat, ftruncate, futimens, getcwd, getegid, geteuid, getgid,

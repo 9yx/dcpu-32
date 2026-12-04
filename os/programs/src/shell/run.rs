@@ -19,7 +19,7 @@ use super::redirection::{self, Failure, SavedDescriptors};
 use super::variables::{split_assignment, valid_name, Bindings, Edits, Variables, WriteError};
 use super::{syntax::{self, CaseArms, CommandList, Compound, Documents, ForItems, ForLoop, Here, Link, LoopLists, MAX_ARGS, MAX_COMPOUND_DEPTH, MAX_STAGES, REDIRECT_FDS}, Error, Pipeline, MAX_LINE};
 use crate::{io::{diagnostic, number, read_byte, write_all}, startup::Startup};
-use dcpu32_user::signal::{sigaction, SigAction, SA_RESTART, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
+use dcpu32_user::signal::{sigaction, signal_bit, sigprocmask, SigAction, SA_RESTART, SIG_BLOCK, SIG_SETMASK, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 use dcpu32_user::{
     close, dup2, exit, fork, getcwd, getpid, isatty, pipe, waitpid,
     CWD_MAX, EINTR,
@@ -107,13 +107,28 @@ impl CommandInput<'_> {
         !matches!(self, Self::Bytes { echo_input: false, .. })
     }
 
-    fn byte(&mut self) -> Result<Option<u8>, u32> {
+    fn byte(&mut self, interruptible: bool) -> Result<Option<u8>, u32> {
         match self {
             Self::Bytes { bytes, .. } => Ok(bytes.next().copied()),
-            Self::Descriptor(fd) => read_byte(*fd),
+            Self::Descriptor(fd) => input_byte(*fd, interruptible),
             Self::File(file) => file.byte(),
         }
     }
+}
+
+fn input_byte(fd: i32, interruptible: bool) -> Result<Option<u8>, u32> {
+    if !interruptible {
+        return read_byte(fd);
+    }
+    // Cover both an already-handled interrupt and one arriving before the read sleeps.
+    let mask = sigprocmask(SIG_BLOCK, signal_bit(SIGINT))?;
+    let result = if INTERRUPTED.load(Ordering::Relaxed) {
+        Err(EINTR)
+    } else {
+        dcpu32_user::read_byte_with_sigmask(fd, mask)
+    };
+    sigprocmask(SIG_SETMASK, Some(mask))?;
+    if INTERRUPTED.load(Ordering::Relaxed) { Err(EINTR) } else { result }
 }
 
 enum Invocation<'a> {
@@ -494,7 +509,7 @@ impl Shell<'_> {
                 let mut overflow = false;
                 let mut input_trace = (self.verbose && input.echoes_input()).then(trace::Input::new);
                 let eof = loop {
-                    let byte = input.byte();
+                    let byte = input.byte(self.signal_prompt);
                     if let (Some(trace), Ok(Some(byte))) = (&mut input_trace, &byte) {
                         trace.push(*byte);
                     }

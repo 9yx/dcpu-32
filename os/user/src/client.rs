@@ -115,6 +115,22 @@ pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), CANCELLABLE_IO) }
 }
 
+/// Read one byte while temporarily applying the calling thread's signal mask.
+#[cfg(target_arch = "dcpu32")]
+pub fn read_byte_with_sigmask(fd: i32, mask: crate::signal::SigSet) -> Result<Option<u8>, u32> {
+    crate::pthread::cancellation::pthread_testcancel();
+    restart_deferred(|| {
+        let [_, count, data, _] = crate::transport::masked_call_words(
+            [READ | CANCELLABLE_IO | (1 << 16), fd as u32, 0, 0], mask,
+        )?;
+        match count & !(READ_REGULAR | READ_PIPE) {
+            0 => Ok(None),
+            1 => Ok(Some(data as u8)),
+            _ => Err(EIO),
+        }
+    })
+}
+
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn read_uncancellable(fd: i32, bytes: &mut [u8]) -> Result<usize, u32> {
     unsafe { read_into(fd, bytes.as_mut_ptr(), bytes.len(), 0) }

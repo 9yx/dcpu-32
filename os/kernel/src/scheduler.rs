@@ -14,7 +14,7 @@ use dcpu32_os_abi::{
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
-    GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER,
+    GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL,
     MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
@@ -122,6 +122,10 @@ impl Context {
             self.regs[B + 2],
             self.regs[B + 3],
         ]
+    }
+
+    fn call_target(&self) -> u32 {
+        if self.regs[EX] == MASKED_POSIX_CALL { SERVER_PID } else { self.regs[A] }
     }
 }
 
@@ -730,6 +734,7 @@ impl Kernel {
 
     fn close_calls(&mut self, dead: usize, pid: u32) {
         if let Some(caller) = self.reply_owner[dead].take() {
+            self.restore_exchange_mask(caller);
             self.tasks[caller].error(if dead == SERVER { 0 } else { ESRCH });
         }
         for owner in &mut self.reply_owner {
@@ -739,9 +744,10 @@ impl Kernel {
         }
         for index in (0..self.pending_count).rev() {
             let caller = self.pending[index];
-            if caller == dead || self.tasks[caller].frame.regs[A] == pid {
+            if caller == dead || self.tasks[caller].frame.call_target() == pid {
                 self.remove_pending(index);
                 if caller != dead {
+                    self.restore_exchange_mask(caller);
                     self.tasks[caller].error(if dead == SERVER { 0 } else { ESRCH });
                 }
             }
@@ -1029,7 +1035,7 @@ impl Kernel {
         let caller = if realtime_due || (posix_deadline_due && self.event_deadline_first) {
             None
         } else {
-            self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.regs[A] == pid)
+            self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.call_target() == pid)
         };
         if let Some(index) = caller {
             let caller = self.pending[index];
@@ -1067,11 +1073,16 @@ impl Kernel {
             self.tasks[server].error(EINVAL);
             return;
         }
+        let masked_call = client.frame.regs[EX] == MASKED_POSIX_CALL;
         if let Some(signal) = signal {
             if let Err(errno) = self.queue_signal(slot, signal) {
                 self.tasks[server].error(errno);
                 return;
             }
+        }
+        if masked_call && words[0] != RESTART_DEFERRED {
+            // A completed inline call may already have consumed bytes.
+            self.restore_exchange_mask(slot);
         }
         if deferred {
             self.deferred_interrupts &= !(1 << slot);
@@ -1507,6 +1518,12 @@ impl Kernel {
             }
             (1, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 self.call(SERVER, caller)
+            }
+            (MASKED_POSIX_CALL, caller) if !self.is_service(caller) => {
+                self.call(SERVER, caller);
+                if matches!(self.tasks[caller].state, State::Sending | State::AwaitingReply) {
+                    self.mask_exchange(caller, frame.regs[A]);
+                }
             }
             (CALL_WRITE_BUFFER | CALL_READ_BUFFER, caller) if !self.is_service(caller) && frame.regs[A] == SERVER_PID => {
                 let [_, _, start, len] = frame.payload();

@@ -135,6 +135,8 @@ pub const CLOCK_SET_REALTIME_US: u32 = 36;
 pub const ALARM: u32 = 39;
 /// Interruptible exchange with the POSIX service; A holds a temporary signal mask.
 pub const MASKED_EXCHANGE_BUFFER: u32 = 40;
+/// Interruptible inline POSIX call with a temporary signal mask in A.
+pub const MASKED_POSIX_CALL: u32 = 116;
 /// Scatter/gather calls carry a pointer to pairs of little-endian u32s
 /// (address and length), and the number of pairs. The receiver sees the total.
 pub const CALL_WRITE_VECTOR: u32 = 41;

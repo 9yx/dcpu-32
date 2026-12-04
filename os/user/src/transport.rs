@@ -5,7 +5,7 @@ use dcpu32_os_abi::{
     COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY,
     EXEC_CALLER, FORK_CALLER, GETPGID, GETPPID, GETSID, RECEIVE_EVENT, SERVER_PID, SETPGID, SETSID,
     EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
-    IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_UART,
+    IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_UART,
     TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
     EVENT_REALTIME_DEADLINE, RECEIVE_REALTIME_DEADLINE,
 };
@@ -26,6 +26,10 @@ pub(crate) fn word_call(word: &core::sync::atomic::AtomicU32, operation: u32, wo
 
 pub(crate) fn call_words(words: Message) -> Result<Message, u32> {
     call_result(invoke(1, SERVER_PID, words))
+}
+
+pub(crate) fn masked_call_words(words: Message, mask: u32) -> Result<Message, u32> {
+    call_result(invoke(MASKED_POSIX_CALL, mask, words))
 }
 
 fn call_result(reply: dcpu32_guest::Reply) -> Result<Message, u32> {
