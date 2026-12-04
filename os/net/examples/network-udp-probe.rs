@@ -9,7 +9,7 @@ fn main() {}
 mod guest {
     use core::{ffi::c_void, net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, dup, write, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
+        close, dup, write, EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
         ffi::{bind as c_bind, connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, setsockopt, MsgHdr},
         poll::{poll, PollFd, POLLIN, POLLOUT},
         select::Timeval,
@@ -19,7 +19,7 @@ mod guest {
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
             setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
             IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
-            SO_RCVTIMEO, SO_TYPE},
+            SO_BROADCAST, SO_RCVTIMEO, SO_TYPE},
         time::monotonic_micros,
         uio::{readv, writev, IoVec},
     };
@@ -232,6 +232,41 @@ mod guest {
         close(mapped).unwrap();
     }
 
+    fn broadcast_udp() {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let directed = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 255), 32000);
+        let limited = SocketAddrV4::new(Ipv4Addr::BROADCAST, 32000);
+        assert_eq!(getsockopt(fd, SOL_SOCKET, SO_BROADCAST), Ok(0));
+        assert_eq!(sendto_ipv4(fd, b"blocked", 0, directed), Err(EACCES));
+        assert_eq!(connect_ipv4(fd, limited), Err(EACCES));
+        assert_eq!(getsockname_ipv4(fd), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+        assert_eq!(getpeername_ipv4(fd), Err(ENOTCONN));
+        bind_ipv4(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8083)).unwrap();
+        let alias = dup(fd).unwrap();
+        let enabled = 1i32;
+        assert_eq!(unsafe { setsockopt(alias, SOL_SOCKET, SO_BROADCAST, ptr::from_ref(&enabled).cast(), 4) }, 0);
+        assert_eq!(getsockopt(fd, SOL_SOCKET, SO_BROADCAST), Ok(1));
+        write(1, b"POSIX UDP broadcast ready\n").unwrap();
+        assert_eq!(sendto_ipv4(fd, b"directed", 0, directed), Ok(8));
+        connect_ipv4(fd, limited).unwrap();
+        assert_eq!(send(fd, b"limited", 0), Ok(7));
+        set_option(alias, SOL_SOCKET, SO_BROADCAST, 0).unwrap();
+        assert_eq!(send(fd, b"blocked", 0), Err(EACCES));
+        assert_eq!(getpeername_ipv4(fd), Ok(limited));
+        close(alias).unwrap();
+        close(fd).unwrap();
+
+        let fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        let mapped = SocketAddrV6::new(Ipv4Addr::BROADCAST.to_ipv6_mapped(), 32000, 0, 0);
+        assert_eq!(getsockopt(fd, SOL_SOCKET, SO_BROADCAST), Ok(0));
+        assert_eq!(sendto_ipv6(fd, b"blocked", 0, mapped), Err(EACCES));
+        dcpu32_user::socket::bind_ipv6(fd, SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8083, 0, 0)).unwrap();
+        set_option(fd, SOL_SOCKET, SO_BROADCAST, 1).unwrap();
+        assert_eq!(sendto_ipv6(fd, b"mapped", 0, mapped), Ok(6));
+        close(fd).unwrap();
+    }
+
     fn run() -> i32 {
         let socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
@@ -305,6 +340,7 @@ mod guest {
         close(socket).unwrap();
         ipv6_io();
         dual_stack_udp();
+        broadcast_udp();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

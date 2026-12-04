@@ -361,6 +361,10 @@ impl NetworkPort for NetworkMount<'_> {
         self.boolean_option(handle, b"v6only", value)
     }
 
+    fn udp_broadcast(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
+        self.boolean_option(handle, b"broadcast", value)
+    }
+
     fn events(&mut self, handle: u8) -> Result<i16, u32> {
         let connection = self.connection(handle)?;
         let slot = handle as usize;

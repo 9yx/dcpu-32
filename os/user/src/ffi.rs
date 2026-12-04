@@ -1042,8 +1042,8 @@ pub unsafe extern "C" fn getsockopt(
 pub unsafe extern "C" fn setsockopt(
     fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint,
 ) -> c_int {
-    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
-    if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)) {
+    use crate::{select::Timeval, socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SO_BROADCAST, SO_RCVTIMEO, SO_SNDTIMEO, SOL_SOCKET}};
+    if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY) | (SOL_SOCKET, SO_BROADCAST)) {
         if value.is_null() { return failure(EFAULT) as c_int; }
         if (length as usize) < core::mem::size_of::<c_int>() { return failure(crate::EINVAL as c_int) as c_int; }
         let value = unsafe { value.cast::<c_int>().read_unaligned() };

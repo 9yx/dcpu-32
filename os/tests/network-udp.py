@@ -71,10 +71,15 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             assert receive_udp(peer, guest, source_port=8081) == b"Z" * 1472
             exchange_udp6(peer, guest, b"wrong-family")
             peer.sendto(udp_frame(b"reply", destination_port=8081), guest)
+            wait_for_output(process, b"POSIX UDP broadcast ready\n")
+            for address, payload in [("10.77.0.255", b"directed"), ("255.255.255.255", b"limited"),
+                                     ("255.255.255.255", b"mapped")]:
+                assert receive_udp(peer, guest, source_port=8083,
+                                   destination_ip=socket.inet_aton(address), destination_mac=b"\xff" * 6) == payload
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX UDP passed IPv4/IPv6 same-port bindings, dual-stack mapped I/O, broadcast, peek, truncation and peer filtering")
+print("POSIX UDP passed IPv4/IPv6 same-port bindings, mapped I/O, SO_BROADCAST, peek, truncation and peer filtering")

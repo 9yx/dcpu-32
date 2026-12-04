@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             for payload in [bytes(i % 251 for i in range(1472)), b""]:
                 peer.sendto(udp_frame(payload), guest)
                 assert receive_udp(peer, guest) == payload
+            assert receive_udp(peer, guest, destination_ip=b"\xff" * 4, destination_mac=b"\xff" * 6) == b"broadcast"
             wait_for_output(process, b"network 9P UDP6 ready\n")
             prime_ipv6(peer, guest)
             peer.sendto(udp_frame(b"ipv4", destination_port=8081,

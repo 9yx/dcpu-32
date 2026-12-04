@@ -167,7 +167,7 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 let address = udp.native_address(id, address)?;
                 if address.is_unspecified() || port == 0 { return Err(EINVAL); }
                 let source = self.interface.get_source_address(&address);
-                udp.connect(sockets, id, IpEndpoint::new(address, port), source)
+                udp.connect(sockets, id, IpEndpoint::new(address, port), source, self.interface.ip_addrs())
             }
             (Some("disconnect"), None, None) => udp.disconnect(id),
             _ => Err(EINVAL),
@@ -292,7 +292,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Udp(UdpNode::Local(id) | UdpNode::Remote(id)) => self.udp.as_ref()
                 .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| endpoint_size(version) as i64),
             Node::ConnectResult(_) => 4,
-            Node::NoDelay(_) | Node::V6Only(_) | Node::Udp(UdpNode::V6Only(_)) => 1,
+            Node::NoDelay(_) | Node::V6Only(_) | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_)) => 1,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
         };
@@ -363,7 +363,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn close(&mut self, node: Node) {
         if let Node::Udp(UdpNode::Control(id) | UdpNode::Data(id) | UdpNode::Local(id) | UdpNode::Remote(id)
-            | UdpNode::Events(id) | UdpNode::V6Only(id)) = node {
+            | UdpNode::Events(id) | UdpNode::V6Only(id) | UdpNode::Broadcast(id)) = node {
             if let Some(sessions) = &mut self.udp {
                 sessions.close(&mut self.sessions.sockets, id);
             }
@@ -382,6 +382,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let event_bytes;
         let nodelay;
         let v6only;
+        let broadcast;
         let identity;
         let content = match node {
             Node::Interfaces => {
@@ -418,6 +419,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Udp(UdpNode::V6Only(id)) => {
                 v6only = [u8::from(self.udp.as_mut().ok_or(ENOENT)?.v6only(id, None)?)];
                 &v6only
+            }
+            Node::Udp(UdpNode::Broadcast(id)) => {
+                broadcast = [u8::from(self.udp.as_mut().ok_or(ENOENT)?.broadcast(id, None)?)];
+                &broadcast
             }
             Node::Data(id) => return self.sessions.read(id, output),
             Node::Control(id) => {
@@ -471,10 +476,14 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 [value @ (0 | 1)] => self.udp.as_mut().ok_or(ENOENT)?.v6only(id, Some(*value != 0)).map(|_| 1),
                 _ => Err(EINVAL),
             },
+            Node::Udp(UdpNode::Broadcast(id)) if offset == 0 => match input {
+                [value @ (0 | 1)] => self.udp.as_mut().ok_or(ENOENT)?.broadcast(id, Some(*value != 0)).map(|_| 1),
+                _ => Err(EINVAL),
+            },
             Node::Udp(UdpNode::Data(id)) if offset == 0 => {
                 let sessions = self.udp.as_mut().ok_or(ENOENT)?;
                 let (peer, bytes) = udp::split_record(sessions.version(id)?, input)?;
-                sessions.send(&mut self.sessions.sockets, id, peer, bytes)?;
+                sessions.send(&mut self.sessions.sockets, id, peer, bytes, self.interface.ip_addrs())?;
                 Ok(input.len())
             }
             Node::Control(id) => self.control(id, input).map(|()| input.len()),

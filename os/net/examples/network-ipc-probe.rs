@@ -10,7 +10,7 @@ mod guest {
     use dcpu32_user::{
         exchange_network, getpid, ninep::{Client, Fid, Opened, Walk}, receive, reply, write,
         poll::{POLLIN, POLLOUT, POLLRDNORM}, time::monotonic_micros,
-        EADDRINUSE, EAFNOSUPPORT, EAGAIN, EMSGSIZE, ENOTCONN, EPERM, O_RDONLY, O_RDWR,
+        EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EMSGSIZE, ENOTCONN, EPERM, O_RDONLY, O_RDWR,
     };
 
     dcpu32_user::entry!(run);
@@ -91,7 +91,18 @@ mod guest {
         let disconnect = b"disconnect";
         assert_eq!(client.write(control, 0, disconnect), Ok(disconnect.len()));
         assert_eq!(client.read(remote, 0, &mut endpoint), Err(ENOTCONN));
-        for file in [remote, events, data, control] {
+
+        let broadcast = open(client, root, &[b"udp", id, b"broadcast"], O_RDWR);
+        let mut enabled = [0xff];
+        assert_eq!(client.read(broadcast, 0, &mut enabled), Ok(1));
+        assert_eq!(enabled, [0]);
+        let connect = b"connect 255.255.255.255!32000";
+        assert_eq!(client.write(control, 0, connect), Err(EACCES));
+        let record = b"\xff\xff\xff\xff\x7d\x00broadcast";
+        assert_eq!(client.write(data, 0, record), Err(EACCES));
+        assert_eq!(client.write(broadcast, 0, &[1]), Ok(1));
+        assert_eq!(client.write(data, 0, record), Ok(record.len()));
+        for file in [broadcast, remote, events, data, control] {
             client.clunk(file.fid).unwrap();
         }
     }

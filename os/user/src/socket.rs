@@ -192,6 +192,7 @@ pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_MAX_FD: usize = 32;
 pub const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
+pub const SO_BROADCAST: i32 = 6;
 pub const SO_SNDBUF: i32 = 7;
 pub const SO_RCVBUF: i32 = 8;
 pub const SO_RCVTIMEO: i32 = 20;

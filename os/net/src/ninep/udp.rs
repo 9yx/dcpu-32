@@ -24,13 +24,14 @@ pub enum UdpNode {
     Remote(u32),
     Events(u32),
     V6Only(u32),
+    Broadcast(u32),
 }
 
 impl UdpNode {
     pub(super) fn id(self) -> Option<u32> {
         match self {
             Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Remote(id)
-            | Self::Events(id) | Self::V6Only(id) => Some(id),
+            | Self::Events(id) | Self::V6Only(id) | Self::Broadcast(id) => Some(id),
             Self::Directory(_) | Self::Clone(_) => None,
         }
     }
@@ -56,6 +57,7 @@ impl UdpNode {
             Self::Events(id) => u64::from(id) * 8 + 4,
             Self::Remote(id) => u64::from(id) * 8 + 5,
             Self::V6Only(id) => u64::from(id) * 8 + 6,
+            Self::Broadcast(id) => u64::from(id) * 8 + 7,
         };
         Qid::from_dirent(self.kind(), (1 << 61) | (u64::from(DEVICE) << 32) | path)
     }
@@ -75,6 +77,7 @@ impl UdpNode {
                 b"remote" => Ok(Self::Remote(id)),
                 b"events" => Ok(Self::Events(id)),
                 b"v6only" if sessions.version(id) == Ok(IpVersion::Ipv6) => Ok(Self::V6Only(id)),
+                b"broadcast" => Ok(Self::Broadcast(id)),
                 _ => Err(ENOENT),
             },
             (Self::Session(_), _) => Err(ENOENT),
@@ -111,6 +114,7 @@ impl UdpNode {
                     (Self::Events(id), b"events"),
                     (Self::Remote(id), b"remote"),
                     (Self::V6Only(id), b"v6only"),
+                    (Self::Broadcast(id), b"broadcast"),
                 ].into_iter().enumerate() {
                     if matches!(file, Self::V6Only(_)) && sessions.version(id) != Ok(IpVersion::Ipv6) {
                         continue;

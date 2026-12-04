@@ -1,6 +1,6 @@
 //! Bounded datagram sessions sharing the network service's socket set.
 
-use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM};
+use dcpu32_user::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
@@ -56,8 +56,29 @@ struct Entry<'a> {
     owner: u32,
     opens: u16,
     family: Family,
+    broadcast: bool,
     local: IpListenEndpoint,
     peer: Option<Peer>,
+}
+
+fn is_broadcast(destination: IpAddress, addresses: &[IpCidr]) -> bool {
+    let IpAddress::Ipv4(address) = destination else { return false; };
+    address.is_broadcast() || addresses.iter().any(|cidr| {
+        matches!(cidr, IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(address))
+    })
+}
+
+fn check_peer(entry: &Entry<'_>, peer: IpEndpoint, addresses: &[IpCidr]) -> Result<(), u32> {
+    if peer.port == 0 || peer.addr.is_unspecified() {
+        return Err(EINVAL);
+    }
+    if !entry.family.binds(entry.local.addr, peer.addr.version()) {
+        return Err(EAFNOSUPPORT);
+    }
+    if !entry.broadcast && is_broadcast(peer.addr, addresses) {
+        return Err(EACCES);
+    }
+    Ok(())
 }
 
 pub(crate) struct Sessions<'a> {
@@ -81,7 +102,7 @@ impl<'a> Sessions<'a> {
             Entry {
                 socket, receive: PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
                 id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4),
-                local: IpListenEndpoint::default(), peer: None,
+                broadcast: false, local: IpListenEndpoint::default(), peer: None,
             }
         });
         Self { entries, next: 1 }
@@ -106,6 +127,14 @@ impl<'a> Sessions<'a> {
     pub fn v6only(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
         let entry = self.find_mut(id)?;
         entry.family.v6only(value, entry.local.port != 0)
+    }
+
+    pub fn broadcast(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
+        let entry = self.find_mut(id)?;
+        if let Some(value) = value {
+            entry.broadcast = value;
+        }
+        Ok(entry.broadcast)
     }
 
     pub fn native_address(&self, id: u32, address: IpAddress) -> Result<IpAddress, u32> {
@@ -133,6 +162,7 @@ impl<'a> Sessions<'a> {
         entry.owner = owner;
         entry.opens = 1;
         entry.family = Family::new(version);
+        entry.broadcast = false;
         Ok(id)
     }
 
@@ -178,14 +208,10 @@ impl<'a> Sessions<'a> {
 
     pub fn connect(
         &mut self, sockets: &mut SocketSet<'_>, id: u32, address: IpEndpoint, source: Option<IpAddress>,
+        addresses: &[IpCidr],
     ) -> Result<(), u32> {
-        if address.port == 0 || address.addr.is_unspecified() {
-            return Err(EINVAL);
-        }
         let entry = self.find(id)?;
-        if !entry.family.binds(entry.local.addr, address.addr.version()) {
-            return Err(EAFNOSUPPORT);
-        }
+        check_peer(entry, address, addresses)?;
         let endpoint = entry.local;
         let source = endpoint.addr.filter(|ip| !ip.is_unspecified())
             .or(source).filter(|source| !source.is_unspecified()).ok_or(EADDRNOTAVAIL)?;
@@ -234,12 +260,7 @@ impl<'a> Sessions<'a> {
             while let Ok((packet, metadata)) = socket.recv() {
                 let Some(destination) = metadata.local_address else { continue; };
                 let version = destination.version();
-                let group = destination.is_multicast() || match destination {
-                    IpAddress::Ipv4(address) => address.is_broadcast() || addresses.iter().any(|cidr| {
-                        matches!(cidr, IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(address))
-                    }),
-                    IpAddress::Ipv6(_) => false,
-                };
+                let group = destination.is_multicast() || is_broadcast(destination, addresses);
                 // smoltcp delivers to its first matching socket, even for the other family.
                 let target = self.entries.iter_mut().find(|entry| {
                     entry.local.port == port && entry.family.binds(entry.local.addr, version)
@@ -261,16 +282,13 @@ impl<'a> Sessions<'a> {
         Ok((!entry.receive.is_empty(), sockets.get::<Socket>(entry.socket).can_send()))
     }
 
-    pub fn send(&mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8]) -> Result<(), u32> {
+    pub fn send(
+        &mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8], addresses: &[IpCidr],
+    ) -> Result<(), u32> {
         let peer = IpEndpoint { addr: self.native_address(id, peer.addr)?, ..peer };
-        if peer.port == 0 || peer.addr.is_unspecified() {
-            return Err(EINVAL);
-        }
         let entry = self.find(id)?;
+        check_peer(entry, peer, addresses)?;
         let family = peer.addr.version();
-        if !entry.family.binds(entry.local.addr, family) {
-            return Err(EAFNOSUPPORT);
-        }
         let limit = if family == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
         if bytes.len() > limit {
             return Err(dcpu32_user::EMSGSIZE);
