@@ -254,11 +254,13 @@ struct Row {
     text: Vec<u8>,
     source: Option<usize>,
     line: usize,
+    offset: u64,
 }
 
 struct Line {
     text: Vec<u8>,
     number: usize,
+    offset: u64,
 }
 
 fn append_rows(
@@ -266,8 +268,9 @@ fn append_rows(
 ) -> Result<(), u32> {
     let folded = page::fold(&line.text, columns, literal, styling);
     rows.try_reserve(folded.len()).map_err(|_| ENOMEM)?;
-    rows.extend(folded.into_iter().enumerate().map(|(index, text)| Row {
-        text, source: (index == 0).then_some(source), line: line.number,
+    rows.extend(folded.into_iter().enumerate().map(|(index, row)| Row {
+        text: row.text, source: (index == 0).then_some(source), line: line.number,
+        offset: line.offset + row.offset as u64,
     }));
     Ok(())
 }
@@ -285,6 +288,7 @@ struct File<'a> {
     origin: Option<i64>,
     empty: bool,
     line_count: usize,
+    next_offset: u64,
 }
 
 impl<'a> File<'a> {
@@ -295,7 +299,8 @@ impl<'a> File<'a> {
             None
         };
         Self { fd, owned, reader: LineReader::new(), lines: vec![], rows: vec![],
-            opts, columns, styling, eof: false, origin, empty: false, line_count: 0 }
+            opts, columns, styling, eof: false, origin, empty: false, line_count: 0,
+            next_offset: origin.unwrap_or_default() as u64 }
     }
 
     fn reload(&mut self, screen: &mut Screen) -> Result<(), u32> {
@@ -317,7 +322,7 @@ impl<'a> File<'a> {
 
     fn fill(&mut self, target: usize) -> Result<(), u32> {
         while self.rows.len() < target && !self.eof {
-            let Some(line) = self.reader.next(self.fd)? else {
+            let Some((line, newline)) = self.reader.next_record(self.fd)? else {
                 self.eof = true;
                 break;
             };
@@ -325,13 +330,35 @@ impl<'a> File<'a> {
             self.line_count += 1;
             if !self.opts.squeeze || !empty || !self.empty {
                 self.lines.try_reserve(1).map_err(|_| ENOMEM)?;
-                let line = Line { text: line.to_vec(), number: self.line_count };
+                let line = Line { text: line.to_vec(), number: self.line_count, offset: self.next_offset };
                 append_rows(&mut self.rows, &line, self.lines.len(), self.columns, self.opts.literal, self.styling)?;
                 self.lines.push(line);
             }
+            self.next_offset += line.len() as u64 + u64::from(newline);
             self.empty = empty;
         }
         Ok(())
+    }
+
+    fn position(&mut self, screen: &Screen, source: &Source, index: usize, total: usize) -> Result<(), u32> {
+        write_all(2, &source.name)?;
+        write_all(2, format!(" ({}/{total})", index + 1).as_bytes())?;
+        if !source.stdin && self.origin.is_some() {
+            let end = screen.top.saturating_add(screen.height);
+            self.fill(end.saturating_add(1))?;
+            if self.rows.len() >= screen.height {
+                let (line, offset) = self.rows.get(end).map_or(
+                    (self.line_count.saturating_add(1), self.next_offset),
+                    |row| (row.line, row.offset),
+                );
+                let size = fstat(self.fd)?.st_size.max(0) as u64;
+                let percent = if size == 0 { 0 } else {
+                    u128::from(offset.min(size)) * 100 / u128::from(size)
+                };
+                write_all(2, format!(" line {line}, byte {offset}/{size} ({percent}%)").as_bytes())?;
+            }
+        }
+        write_all(2, b"\n")
     }
 
     fn resize(&mut self, screen: &mut Screen, columns: usize) -> Result<(), u32> {
@@ -344,11 +371,15 @@ impl<'a> File<'a> {
         }
         screen.remap(|index| {
             let Some(row) = self.rows.get(index) else { return 0 };
-            let old_first = self.rows.partition_point(|other| other.line < row.line);
             let new_first = rows.partition_point(|other| other.line < row.line);
             let new_end = rows.partition_point(|other| other.line <= row.line);
-            let offset = (index - old_first).saturating_mul(self.columns) / columns;
-            new_first.saturating_add(offset).min(new_end - 1)
+            let first_at_offset = new_first + rows[new_first..new_end]
+                .partition_point(|other| other.offset < row.offset);
+            if first_at_offset < new_end && rows[first_at_offset].offset == row.offset {
+                first_at_offset
+            } else {
+                first_at_offset.saturating_sub(1).max(new_first)
+            }
         });
         self.rows = rows;
         self.columns = columns;
@@ -473,6 +504,7 @@ enum Action {
     Examine(Vec<u8>),
     Reload,
     Edit,
+    Position,
     Quit,
     Again,
 }
@@ -495,10 +527,7 @@ fn select(
         [b':', b'e', tail @ ..] => Ok(Action::Examine(tail.trim_ascii().to_vec())),
         [b'R'] => Ok(Action::Reload),
         [b'v'] => Ok(Action::Edit),
-        [b'=', ..] | [7, ..] => {
-            write_all(2, format!("{} ({}/{})\n", alloc::string::String::from_utf8_lossy(files[index]), index + 1, files.len()).as_bytes())?;
-            Ok(Action::Again)
-        }
+        [b'=' | 7] => Ok(Action::Position),
         [b'h'] => {
             write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   r/R redraw/reload   v edit   q quit\n")?;
             Ok(Action::Again)
@@ -654,6 +683,10 @@ fn interactive(
                         }
                     }
                     Ok(Action::Edit) if source.stdin => EINVAL,
+                    Ok(Action::Position) => {
+                        file.position(&screen, &source, index, files.len())?;
+                        continue;
+                    }
                     Ok(Action::Edit) => {
                         if let Some(commands) = &commands {
                             commands.restore()?;

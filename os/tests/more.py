@@ -131,12 +131,28 @@ def verify(image, volume):
         send(master, b"q", b"$ ")
         send(master, b"stty rows 24 cols 80\n", b"$ ")
 
+        send(master, b"COLUMNS=4 more -sn3 /position-source /short\n", b"/position-source: ")
+        wrapped_position = send(master, b"=", b"/position-source: ")
+        assert b"/position-source (1/2) line 1, byte 8/23 (34%)\r\n" in wrapped_position, wrapped_position
+        send(master, b" ", b"/position-source: ")
+        squeezed_position = send(master, b"\x07", b"/position-source: ")
+        assert b"/position-source (1/2) line 4, byte 12/23 (52%)\r\n" in squeezed_position, squeezed_position
+        send(master, b"G", b"/position-source (END) (next: /short): ")
+        end_position = send(master, b"=", b"/position-source (END) (next: /short): ")
+        assert b"/position-source (1/2) line 6, byte 23/23 (100%)\r\n" in end_position, end_position
+        send(master, b":n", b"/short (END): ")
+        short_position = send(master, b"=", b"/short (END): ")
+        assert b"/short (2/2)\r\n" in short_position and b"byte" not in short_position, short_position
+        send(master, b"q", b"$ ")
+
         # The producer holds its pipe open while waiting for a writer on another FIFO.
         send(master, b"mkfifo /tmp/more-release\n", b"$ ")
         streamed = send(master, b"(printf 'pipe-one\\npipe-two\\n'; read x </tmp/more-release) | more -n3\n", b"-: ")
         assert b"pipe-one\r\npipe-two\r\n" in streamed, streamed
         streamed = send(master, b"R", b"-: ")
         assert b"pipe-one\r\npipe-two\r\n" in streamed, streamed
+        pipe_position = send(master, b"=", b"-: ")
+        assert b"- (1/1)\r\n" in pipe_position and b"byte" not in pipe_position, pipe_position
         fifo = send(master, b":e /tmp/more-release\n", b"cannot examine or reload file\r\n-: ")
         assert b"cannot examine or reload file" in fifo, fifo
         send(master, b"\x03", b"$ ")
@@ -175,6 +191,8 @@ printf 'more filter passed\n'
             ("spaced name", b"with spaces\n", 0o644),
             ("editor-source", b"start\n\n\nabcdefghijklm\nomega\nlast\n", 0o644),
             ("resize-source", b"abcdefghijklmnop\nsecond-line\nthird-line\nlast\n", 0o644),
+            ("position-source", b"abcdefghi\n\n\nsecond\nlast", 0o644),
+            ("short", b"ok\n", 0o644),
             ("vi", br"""#!/bin/sh
 printf 'editor args:%s|%s|%s\neditor input: ' "$1" "$2" "$3"
 IFS= read -r line
@@ -187,4 +205,4 @@ printf 'editor read:%s\n' "$line"
             archive.addfile(entry, BytesIO(data))
     for image in direct, ninep:
         verify(image, volume)
-print("Guest more passed for resizing, editor invocation, file switching, reload, and streaming in both filesystem profiles")
+print("Guest more passed for position, resizing, editor invocation, file switching, reload, and streaming in both filesystem profiles")

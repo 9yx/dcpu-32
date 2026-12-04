@@ -5,13 +5,19 @@ use alloc::{vec, vec::Vec};
 struct Glyph {
     byte: u8,
     style: u8,
+    offset: usize,
 }
 
-pub(super) fn fold(line: &[u8], columns: usize, literal: bool, styling: bool) -> Vec<Vec<u8>> {
+pub(super) struct FoldedRow {
+    pub text: Vec<u8>,
+    pub offset: usize,
+}
+
+pub(super) fn fold(line: &[u8], columns: usize, literal: bool, styling: bool) -> Vec<FoldedRow> {
     let mut glyphs: Vec<Glyph> = Vec::new();
     let mut backspace = false;
     let line = if literal { line } else { line.strip_suffix(b"\r").unwrap_or(line) };
-    for &byte in line {
+    for (offset, &byte) in line.iter().enumerate() {
         if backspace {
             backspace = false;
             if let Some(previous) = glyphs.last_mut() {
@@ -33,20 +39,20 @@ pub(super) fn fold(line: &[u8], columns: usize, literal: bool, styling: bool) ->
             8 if !literal => backspace = true,
             b'\t' => {
                 let count = 8 - (glyphs.len() % columns) % 8;
-                glyphs.extend((0..count.min(columns - glyphs.len() % columns)).map(|_| Glyph { byte: b' ', style: 0 }));
+                glyphs.extend((0..count.min(columns - glyphs.len() % columns)).map(|_| Glyph { byte: b' ', style: 0, offset }));
             }
             0..=31 | 127 => {
-                glyphs.push(Glyph { byte: b'^', style: 0 });
-                glyphs.push(Glyph { byte: byte ^ 64, style: 0 });
+                glyphs.push(Glyph { byte: b'^', style: 0, offset });
+                glyphs.push(Glyph { byte: byte ^ 64, style: 0, offset });
             }
-            _ => glyphs.push(Glyph { byte, style: 0 }),
+            _ => glyphs.push(Glyph { byte, style: 0, offset }),
         }
     }
     if backspace {
         glyphs.pop();
     }
     if glyphs.is_empty() {
-        return vec![Vec::new()];
+        return vec![FoldedRow { text: Vec::new(), offset: 0 }];
     }
     glyphs.chunks(columns).map(|row| {
         let mut bytes = Vec::new();
@@ -65,7 +71,7 @@ pub(super) fn fold(line: &[u8], columns: usize, literal: bool, styling: bool) ->
         if style != 0 {
             bytes.extend_from_slice(b"\x1b[0m");
         }
-        bytes
+        FoldedRow { text: bytes, offset: row[0].offset }
     }).collect()
 }
 
