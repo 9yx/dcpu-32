@@ -168,6 +168,14 @@ mod tests {
         assert_eq!(pathconf_selector(b"_PC_TEXTDOMAIN_MAX"), Some(PC_TEXTDOMAIN_MAX));
         assert_eq!(pathconf_selector(b"POSIX_ALLOC_SIZE_MIN"), Some(PC_ALLOC_SIZE_MIN));
         assert_eq!(pathconf_selector(b"_PC_ALLOC_SIZE_MIN"), Some(PC_ALLOC_SIZE_MIN));
+        for (name, selector) in [
+            (b"POSIX_REC_INCR_XFER_SIZE".as_slice(), PC_REC_INCR_XFER_SIZE),
+            (b"POSIX_REC_MAX_XFER_SIZE", PC_REC_MAX_XFER_SIZE),
+            (b"POSIX_REC_MIN_XFER_SIZE", PC_REC_MIN_XFER_SIZE),
+            (b"POSIX_REC_XFER_ALIGN", PC_REC_XFER_ALIGN),
+        ] {
+            assert_eq!(pathconf_selector(name), Some(selector));
+        }
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
         assert_eq!(limit_constant(b"RE_DUP_MAX"), Some(i32::from(crate::regex::RE_DUP_MAX)));
         assert_eq!(sysconf(SC_RE_DUP_MAX), Ok(limit_constant(b"RE_DUP_MAX")));

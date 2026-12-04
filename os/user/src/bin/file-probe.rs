@@ -320,6 +320,10 @@ fn check_pathconf() {
     let archived = open(b"/docs/first-note.txt", O_RDONLY).unwrap();
     assert_eq!(pathconf(b"/docs/first-note.txt", PC_ALLOC_SIZE_MIN), Ok(Some(512)));
     assert_eq!(fpathconf(archived, PC_ALLOC_SIZE_MIN), Ok(Some(512)));
+    assert_eq!(pathconf(b"/docs/first-note.txt", PC_REC_MIN_XFER_SIZE), Ok(Some(512)));
+    assert_eq!(fpathconf(archived, PC_REC_INCR_XFER_SIZE), Ok(Some(512)));
+    assert_eq!(fpathconf(archived, PC_REC_MAX_XFER_SIZE), Ok(Some(4096)));
+    assert_eq!(fpathconf(archived, PC_REC_XFER_ALIGN), Ok(Some(4096)));
     close(archived).unwrap();
     assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(Some(255)));
     assert_eq!(pathconf(b"/tmp", PC_TEXTDOMAIN_MAX), Ok(Some(252)));
@@ -365,6 +369,10 @@ fn check_pathconf() {
     assert_eq!(fpathconf(read_only, PC_FALLOC), Ok(Some(1)));
     assert_eq!(pathconf(path, PC_ALLOC_SIZE_MIN), Ok(Some(65536)));
     assert_eq!(fpathconf(read_only, PC_ALLOC_SIZE_MIN), Ok(Some(65536)));
+    assert_eq!(pathconf(path, PC_REC_MIN_XFER_SIZE), Ok(Some(4096)));
+    assert_eq!(fpathconf(read_only, PC_REC_INCR_XFER_SIZE), Ok(Some(4096)));
+    assert_eq!(fpathconf(read_only, PC_REC_MAX_XFER_SIZE), Ok(Some(4096)));
+    assert_eq!(fpathconf(read_only, PC_REC_XFER_ALIGN), Ok(Some(4096)));
     assert_eq!(fstat(fd).unwrap().st_size, 0);
     close(read_only).unwrap();
     assert_eq!(pathconf(b"/docs/first-note.txt", PC_FALLOC), Ok(None));

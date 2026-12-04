@@ -214,6 +214,10 @@ size_t confstr(int name, char *buffer, size_t length);
 #define _PC_FALLOC 16
 #define _PC_TEXTDOMAIN_MAX 17
 #define _PC_ALLOC_SIZE_MIN 18
+#define _PC_REC_INCR_XFER_SIZE 19
+#define _PC_REC_MAX_XFER_SIZE 20
+#define _PC_REC_MIN_XFER_SIZE 21
+#define _PC_REC_XFER_ALIGN 22
 long pathconf(const char *path, int name);
 long fpathconf(int fd, int name);
 
