@@ -1,9 +1,10 @@
-"""Exercise who with a native accounting fixture through both guest profiles."""
+"""Exercise session accounting and terminal messaging in both guest profiles."""
 from io import BytesIO
 from pathlib import Path
 from struct import pack
 from subprocess import run
 from tempfile import TemporaryDirectory
+import re
 import sys
 import tarfile
 
@@ -89,13 +90,37 @@ def archive_files(volume, programs, files):
             archive.addfile(entry, BytesIO(contents))
 
 
-def boot(image, volume, commands, expected, *options):
-    events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
-    result = run([emulator, "run", image, "70000000", "--ram-mib", "16",
-                  "--disk-ro", volume, "--events", events, *options],
-                 capture_output=True, timeout=30)
+def receive(step, data):
+    return "".join(f"{step} rx {byte}\n" for byte in data)
+
+
+def replay(image, volume, script):
+    events.write_text(script)
+    return run([emulator, "run", image, "70000000", "--ram-mib", "16",
+                "--disk-ro", volume, "--events", events, "--rtc-us", "1700000000000000"],
+               capture_output=True, timeout=30)
+
+
+def boot(image, volume, commands, expected):
+    result = replay(image, volume, receive(0, commands))
     assert result.returncode == 0 and b"Halted " in result.stderr, result
     assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+
+def interrupt_write(image, volume):
+    command = b"TZ=UTC0 write root\n"
+    connected = b"$ " + command + b"\nMessage from root (tty) [Nov 14 22:13]...\n\x07\x07"
+    start = receive(0, command)
+    waiting = replay(image, volume, start)
+    assert waiting.stdout == connected and b"Waiting steps=" in waiting.stderr, waiting
+    step = int(re.search(rb"Waiting steps=(\d+)", waiting.stderr)[1])
+    interrupted = start + receive(step, b"\x03")
+    prompt = replay(image, volume, interrupted)
+    assert prompt.stdout == connected + b"EOT\n$ " and b"Waiting steps=" in prompt.stderr, prompt
+    step = int(re.search(rb"Waiting steps=(\d+)", prompt.stderr)[1])
+    result = replay(image, volume, interrupted + receive(step, b"echo $?\nexit 0\n"))
+    assert result.returncode == 0 and b"Halted " in result.stderr, result
+    assert result.stdout == connected + b"EOT\n$ echo $?\n0\n$ exit 0\nconsole: stopped\n", result
 
 
 with TemporaryDirectory() as temp:
@@ -104,14 +129,21 @@ with TemporaryDirectory() as temp:
     configured = temp / "configured.ustar"
     archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat"),
                   (("records", records), ("checks", checks), ("invalid", bytes(181))))
-    archive_files(configured, ("sh", "who", "date"), (("etc/console-login", b"root\n"),))
+    archive_files(configured, ("sh", "who", "date", "write", "echo"),
+                  (("etc/console-login", b"root\n"), ("message", b"hello\x1b\x07\n")))
     events = temp / "events"
     first_step = b"date -u 111423002023 >/dev/null"
     second_step = b"date -u 111423452023 >/dev/null"
     restart = b"exec /bin/sh -c 'who -q; TZ=UTC0 who -b; TZ=UTC0 who -t; TZ=UTC0 who am i'"
-    commands = b"\n".join((b"TZ=UTC0 who am i", b"who -t", first_step, second_step, restart, b""))
+    message = b"TZ=UTC0 write root /dev/tty </message"
+    missing = b"write root pts/99 </message 2>/dev/null; echo $?"
+    commands = b"\n".join((b"TZ=UTC0 who am i", message, missing, b"who -t",
+                            first_step, second_step, restart, b""))
     configured_output = (
         b"$ TZ=UTC0 who am i\nroot tty Nov 14 22:13\n"
+        b"$ " + message + b"\n\nMessage from root (tty) [Nov 14 22:13]...\n"
+        b"\x07\x07hello\\033\x07\nEOT\n"
+        b"$ " + missing + b"\n1\n"
         b"$ who -t\n"
         b"$ " + first_step + b"\n"
         b"$ " + second_step + b"\n"
@@ -122,7 +154,8 @@ with TemporaryDirectory() as temp:
         b"root tty Nov 14 22:13\nconsole: stopped\n"
     )
     for image in (direct, ninep):
-        boot(image, volume, b"sh /checks\nexit $?\n", expected, "--rtc-us", "1700000000000000")
-        boot(image, configured, commands, configured_output, "--rtc-us", "1700000000000000")
+        boot(image, volume, b"sh /checks\nexit $?\n", expected)
+        boot(image, configured, commands, configured_output)
+        interrupt_write(image, configured)
 
-print("who passed with both database sources and boot console accounting in both guest profiles")
+print("who, mesg, and write passed through both guest profiles")

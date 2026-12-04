@@ -22,6 +22,7 @@ pub mod shell;
 pub mod sort;
 pub mod split;
 pub mod tabs;
+pub mod terminal_messages;
 pub mod test_expression;
 pub mod tr;
 

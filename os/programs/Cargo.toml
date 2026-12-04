@@ -422,6 +422,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "write"
+test = false
+bench = false
+
+[[bin]]
 name = "ps"
 test = false
 bench = false

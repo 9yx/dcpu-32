@@ -7,6 +7,7 @@ use dcpu32_programs::{
     calendar_format,
     io::{diagnostic, write_all},
     startup::Startup,
+    terminal_messages::{device_path, terminal_name},
 };
 use dcpu32_user::{
     close, open, stat, tcgetsid, ttyname, EINVAL, EIO, ENODEV, ENOTTY, ENXIO,
@@ -184,19 +185,9 @@ fn text(field: &[u8]) -> &[u8] {
     field.split(|&byte| byte == 0).next().unwrap_or_default()
 }
 
-fn terminal_name(path: &[u8]) -> &[u8] {
-    path.strip_prefix(b"/dev/").unwrap_or(path)
-}
-
 fn terminal_info(line: &[u8]) -> Option<Stat> {
-    let line = if line == b"tty" { b"console".as_slice() } else { line };
-    if line.is_empty() || line.split(|&c| c == b'/').any(|part| matches!(part, b"" | b"." | b"..")) {
-        return None;
-    }
-    let mut path = [0; 5 + 32];
-    path[..5].copy_from_slice(b"/dev/");
-    path[5..5 + line.len()].copy_from_slice(line);
-    stat(&path[..5 + line.len()]).ok().filter(|info| info.st_mode & S_IFMT == S_IFCHR)
+    let mut buffer = [0; TTY_NAME_MAX];
+    stat(device_path(line, &mut buffer)?).ok().filter(|info| info.st_mode & S_IFMT == S_IFCHR)
 }
 
 fn print_entry(
