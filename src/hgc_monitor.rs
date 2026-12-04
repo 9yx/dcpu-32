@@ -1,7 +1,7 @@
 //! SDL3 presentation of the monochrome video signal from the Hercules card.
 use dcpu32::{board::Board, hgc::{Hgc, Intensity}};
-use sdl3::event::{Event, WindowEvent};
-use sdl3::keyboard::{Keycode, Mod, Scancode};
+use sdl3::event::Event;
+use sdl3::keyboard::{Mod, Scancode};
 use sdl3::mouse::{MouseButton, MouseUtil};
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::rect::Rect;
@@ -17,7 +17,7 @@ const BRIGHT_AMBER: [u8; 3] = [255, 194, 86];
 
 pub struct Monitor {
     window: sdl3::video::Window,
-    events: sdl3::EventPump,
+    exposed: bool,
     mouse: MouseUtil,
     surface: Option<Surface<'static>>,
     next_refresh: Instant,
@@ -26,8 +26,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn open() -> Result<Self, String> {
-        let sdl = sdl3::init().map_err(|e| e.to_string())?;
+    pub fn open(sdl: &sdl3::Sdl) -> Result<Self, String> {
         let video = sdl.video().map_err(|e| e.to_string())?;
         let window = video
             .window("DCPU-32 · Hercules", 960, 720)
@@ -38,7 +37,7 @@ impl Monitor {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             window,
-            events: sdl.event_pump().map_err(|e| e.to_string())?,
+            exposed: true,
             mouse: sdl.mouse(),
             surface: None,
             next_refresh: Instant::now(),
@@ -47,32 +46,29 @@ impl Monitor {
         })
     }
 
-    pub fn update(&mut self, board: &mut Board) -> io::Result<bool> {
-        let mut redraw = Instant::now() >= self.next_refresh;
-        for event in self.events.poll_iter().take(256) {
-            if closes(&event) {
-                return Ok(false);
-            }
-            let window_id = self.window.id();
-            if let Some((key, scan, modifiers)) = keyboard_sample(&event, window_id) {
-                board.receive_key(key, scan, modifiers);
-            }
-            if matches!(event, Event::MouseMotion { .. } | Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. }) {
-                if matches!(event, Event::MouseMotion { window_id: id, which: 0, .. } if id == window_id) {
-                    if let Some((at, expires)) = self.warp_echo.take() {
-                        if Instant::now() <= expires && is_warp_echo(&event, at) {
-                            continue;
-                        }
+    pub fn event(&mut self, event: &Event, board: &mut Board) {
+        self.exposed |= super::monitors::exposes(event, self.window.id());
+        let window_id = self.window.id();
+        if let Some((key, scan, modifiers)) = keyboard_sample(event, window_id) {
+            board.receive_key(key, scan, modifiers);
+        }
+        if matches!(event, Event::MouseMotion { .. } | Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. }) {
+            if matches!(*event, Event::MouseMotion { window_id: id, which: 0, .. } if id == window_id) {
+                if let Some((at, expires)) = self.warp_echo.take() {
+                    if Instant::now() <= expires && is_warp_echo(event, at) {
+                        return;
                     }
                 }
-                if let Some((x, y, action)) = pointer_sample(
-                    &event, window_id, self.window.size(), self.window.size_in_pixels(), &mut self.buttons,
-                ) {
-                    board.receive_pointer(x, y, action, self.buttons);
-                }
             }
-            redraw |= exposes(&event);
+            if let Some((x, y, action)) = pointer_sample(
+                event, window_id, self.window.size(), self.window.size_in_pixels(), &mut self.buttons,
+            ) {
+                board.receive_pointer(x, y, action, self.buttons);
+            }
         }
+    }
+
+    pub fn update(&mut self, board: &mut Board, events: &sdl3::EventPump, force: bool) -> io::Result<()> {
         if let Some(point) = board.take_pointer_warp() {
             if self.window.has_mouse_focus() {
                 if let Some(at) = window_pointer_position(point, self.window.size(), self.window.size_in_pixels()) {
@@ -81,31 +77,19 @@ impl Monitor {
                 }
             }
         }
-        if redraw {
-            self.present(board.hgc().unwrap())?;
+        if force || self.exposed || Instant::now() >= self.next_refresh {
+            self.present(board.hgc().unwrap(), events)?;
             self.next_refresh = Instant::now() + REFRESH;
+            self.exposed = false;
         }
-        Ok(true)
+        Ok(())
     }
 
-    pub fn show_final(&mut self, card: &Hgc) -> io::Result<()> {
-        self.present(card)?;
-        loop {
-            let event = self.events.wait_event();
-            if closes(&event) || matches!(event, Event::KeyDown { keycode: Some(Keycode::Escape | Keycode::Return), .. }) {
-                return Ok(());
-            }
-            if exposes(&event) {
-                self.present(card)?;
-            }
-        }
-    }
-
-    fn present(&mut self, card: &Hgc) -> io::Result<()> {
+    fn present(&mut self, card: &Hgc, events: &sdl3::EventPump) -> io::Result<()> {
         let frame = card.frame();
         let mut target = self
             .window
-            .surface(&self.events)
+            .surface(events)
             .map_err(io::Error::other)?;
         let (w, h) = (target.width(), target.height());
         if w == 0 || h == 0 {
@@ -240,17 +224,6 @@ fn pointer_sample(
     Some((scale(x, area.width(), 719), scale(y, area.height(), 347), action))
 }
 
-fn closes(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Quit { .. }
-            | Event::Window {
-                win_event: WindowEvent::CloseRequested,
-                ..
-            }
-    )
-}
-
 fn keyboard_sample(event: &Event, monitor_id: u32) -> Option<(u8, u8, u8)> {
     let (window_id, scancode, modifiers, released) = match *event {
         Event::KeyDown { window_id, scancode: Some(scan), keymod, .. } => (window_id, scan, keymod, false),
@@ -326,21 +299,6 @@ fn pc_key(scancode: Scancode) -> Option<(u8, u8)> {
     })
 }
 
-fn exposes(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Window {
-            win_event: WindowEvent::Exposed
-                | WindowEvent::Resized(..)
-                | WindowEvent::PixelSizeChanged(..)
-                | WindowEvent::Restored
-                | WindowEvent::Shown
-                | WindowEvent::DisplayChanged(..),
-            ..
-        }
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,7 +345,6 @@ mod tests {
             timestamp: 0, window_id: 3, keycode: None, scancode: Some(Scancode::Return),
             keymod: Mod::RSHIFTMOD | Mod::LCTRLMOD, repeat: false, which: 0, raw: 0,
         };
-        assert!(!closes(&event));
         assert_eq!(keyboard_sample(&event, 3), Some((0x0d, 0x1c, 3)));
         assert_eq!(keyboard_sample(&event, 4), None);
         let release = Event::KeyUp {

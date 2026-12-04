@@ -5,6 +5,10 @@ mod ethernet;
 #[cfg(feature = "sdl3")]
 mod hgc_monitor;
 #[cfg(feature = "sdl3")]
+mod monitors;
+#[cfg(feature = "sdl3")]
+mod virtio_monitor;
+#[cfg(feature = "sdl3")]
 mod speaker_audio;
 mod vt510;
 use dcpu32::assembler::assemble;
@@ -21,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
-dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
+dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--virtio-gpu] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
 Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
@@ -36,6 +40,7 @@ struct Options {
     console: bool,
     display: Option<vt510::Display>,
     hgc: bool,
+    virtio_gpu: bool,
     hgc_printer: Option<PathBuf>,
     rtc_us: Option<u64>,
     disk: Option<(PathBuf, bool)>,
@@ -56,6 +61,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         console: false,
         display: None,
         hgc: false,
+        virtio_gpu: false,
         hgc_printer: None,
         rtc_us: None,
         disk: None,
@@ -85,6 +91,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
                 });
             }
             "--hgc" if !trace && !result.hgc => result.hgc = true,
+            "--virtio-gpu" if !trace && !result.virtio_gpu => result.virtio_gpu = true,
             "--hgc-printer" if !trace && result.hgc_printer.is_none() => {
                 result.hgc_printer = Some(i.next().ok_or(HELP)?.into());
             }
@@ -124,6 +131,12 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
     if result.hgc_printer.is_some() && !result.hgc {
         return Err("--hgc-printer requires --hgc".into());
     }
+    if result.virtio_gpu && matches!(result.display, Some(vt510::Display::Sdl)) {
+        return Err("choose --virtio-gpu or the --sdl3 VT510 window".into());
+    }
+    if result.virtio_gpu && !cfg!(feature = "sdl3") {
+        return Err("--virtio-gpu requires a build with --features sdl3".into());
+    }
     if result.hgc && matches!(result.display, Some(vt510::Display::Sdl)) {
         return Err("choose one SDL3 window: --hgc or --sdl3".into());
     }
@@ -136,6 +149,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
     if !trace
         && !result.console
         && !result.hgc
+        && !result.virtio_gpu
         && result.display.is_none()
         && result.events.is_none()
         && io::stdin().is_terminal()
@@ -216,7 +230,7 @@ fn kernel_image(path: &Path, ram: usize) -> Result<Vec<u8>, String> {
 
 fn execute(opts: Options, trace: bool) -> Result<(), String> {
     let replay = opts.events.is_some();
-    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc || opts.ethernet.is_some());
+    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc || opts.virtio_gpu || opts.ethernet.is_some());
     let mut events = read_events(opts.events)?;
     let kernel = kernel_image(&opts.image, opts.ram)?;
     let mut m = if let Some(path) = &opts.user {
@@ -246,13 +260,21 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
         Ok::<_, String>(link)
     }).transpose()?;
     #[cfg(feature = "sdl3")]
-    let mut monitor = opts.hgc.then(hgc_monitor::Monitor::open).transpose()?;
+    let gpu_canvas = opts.virtio_gpu.then(virtio_monitor::open_canvas).transpose()?;
+    #[cfg(feature = "sdl3")]
+    let gpu_textures = gpu_canvas.as_ref().map(|canvas| canvas.texture_creator());
+    #[cfg(feature = "sdl3")]
+    let mut monitor = monitors::Monitors::open(opts.hgc,
+        gpu_canvas.zip(gpu_textures.as_ref()).map(virtio_monitor::Monitor::new))?;
     #[cfg(feature = "sdl3")]
     let mut speaker_audio = opts.hgc.then(speaker_audio::SpeakerAudio::open).and_then(|result| {
         result.map_err(|error| eprintln!("speaker audio unavailable: {error}")).ok()
     });
     if opts.hgc {
         m.bus.attach_hgc();
+    }
+    if opts.virtio_gpu {
+        m.bus.attach_virtio_gpu();
     }
     let mut printer = opts
         .hgc_printer
@@ -384,10 +406,10 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             #[cfg(feature = "sdl3")]
             if let Some(monitor) = &mut monitor {
                 monitor
-                    .show_final(m.bus.hgc().unwrap())
+                    .show_final(&mut m.bus)
                     .map_err(|e| e.to_string())?;
             }
-            if !opts.hgc {
+            if !opts.hgc && !opts.virtio_gpu {
                 if let Some(display) = &mut terminal {
                     display.show_final()?;
                 }

@@ -9,3 +9,4 @@ pub use dcpu32_elf as elf;
 mod speaker;
 pub mod user;
 pub use dcpu32_hgc as hgc;
+pub mod virtio_gpu;

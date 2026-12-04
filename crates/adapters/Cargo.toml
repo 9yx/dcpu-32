@@ -11,4 +11,5 @@ dcpu32-elf = { path = "../elf" }
 dcpu32-application.workspace = true
 dcpu32-domain.workspace = true
 dcpu32-hgc = { path = "../hgc" }
+dcpu32-virtio-gpu = { path = "../virtio-gpu" }
 getrandom = "0.3.4"

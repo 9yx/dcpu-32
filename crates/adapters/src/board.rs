@@ -5,6 +5,7 @@ use std::io;
 pub use crate::disk::{FileDisk, MemoryDisk};
 pub use crate::ethernet::{FRAME_MAX as ETHERNET_FRAME_MAX, FRAME_MIN as ETHERNET_FRAME_MIN};
 use crate::ethernet::Ethernet;
+use crate::virtio_gpu::{gpu::Gpu, VirtioGpu};
 pub use crate::speaker::{SpeakerPlayback, SpeakerTone, SPEAKER_PIT_HZ};
 use crate::speaker::Speaker;
 use dcpu32_application::boot::BootMemory;
@@ -25,6 +26,8 @@ pub const HGC_POINTER_WARP: u32 = HGC_REGS + 0x104;
 pub const SPEAKER: u32 = 0xffff_5000;
 pub const ENTROPY: u32 = 0xffff_6000;
 pub const ETHERNET: u32 = 0xffff_7000;
+pub const VIRTIO_GPU: u32 = 0xffff_8000;
+pub const VIRTIO_GPU_IRQ: u32 = 1 << 6;
 pub const HGC_VRAM: u32 = 0xfffe_0000;
 const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
 const HGC_PRINTER_IRQ: u32 = 1 << 3;
@@ -341,6 +344,7 @@ pub struct Board {
     disk: Disk,
     ethernet: Option<Ethernet>,
     hgc: Option<Hgc>,
+    virtio_gpu: Option<VirtioGpu>,
     entropy: crate::entropy::Entropy,
     input: VecDeque<u32>,
     pending_pointer_motion: Option<u32>,
@@ -383,6 +387,7 @@ impl Board {
             disk: Disk::default(),
             ethernet: None,
             hgc: None,
+            virtio_gpu: None,
             entropy: crate::entropy::Entropy::default(),
             input: VecDeque::new(),
             pending_pointer_motion: None,
@@ -451,6 +456,19 @@ impl Board {
         if let Some(port) = &mut self.ethernet {
             port.complete_transmit();
         }
+    }
+
+    /// Install the MMIO VirtIO-GPU during cold-start configuration.
+    pub fn attach_virtio_gpu(&mut self) -> &mut Gpu {
+        &mut self.virtio_gpu.get_or_insert_with(VirtioGpu::default).gpu
+    }
+
+    pub fn virtio_gpu(&self) -> Option<&Gpu> {
+        self.virtio_gpu.as_ref().map(|device| &device.gpu)
+    }
+
+    pub fn virtio_gpu_mut(&mut self) -> Option<&mut Gpu> {
+        self.virtio_gpu.as_mut().map(|device| &mut device.gpu)
     }
 
     /// Install the Hercules expansion card during cold-start configuration.
@@ -621,12 +639,14 @@ impl Board {
             | (u32::from(disk) << 2)
             | (u32::from(printer) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.as_ref().is_some_and(Ethernet::irq)) * ETHERNET_IRQ)
+            | (u32::from(self.virtio_gpu.as_ref().is_some_and(VirtioGpu::irq)) * VIRTIO_GPU_IRQ)
             | (u32::from(!self.input.is_empty()) * KEYBOARD_IRQ)
     }
 
     fn allowed_irq_mask(&self) -> u32 {
         7 | KEYBOARD_IRQ | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.is_some()) * ETHERNET_IRQ)
+            | (u32::from(self.virtio_gpu.is_some()) * VIRTIO_GPU_IRQ)
     }
 
     fn acknowledge(&mut self, mask: u32) {
@@ -718,6 +738,8 @@ impl Bus for Board {
             (DISK, offset) => self.disk.read(offset),
             (ENTROPY, 0) => Ok(self.entropy.read()),
             (ETHERNET, offset) => self.ethernet.as_ref().ok_or(BusError)?.read(offset),
+            (VIRTIO_GPU, 0) if self.virtio_gpu.is_none() => Ok(0),
+            (VIRTIO_GPU, offset) => self.virtio_gpu.as_ref().ok_or(BusError)?.read(offset, mode),
             (SPEAKER, offset) => self.speaker.read(offset),
             (HGC_REGS, 0x100) => Ok(self.read_input()),
             (HGC_REGS, 0x104) => Ok(u32::from(self.hgc.is_some())),
@@ -767,6 +789,7 @@ impl Bus for Board {
             (UART, offset) => self.uart.write(offset, value),
             (DISK, offset) => self.disk.write(offset, value),
             (ETHERNET, offset) => self.ethernet.as_mut().ok_or(BusError)?.write(offset, value),
+            (VIRTIO_GPU, offset) => self.virtio_gpu.as_mut().ok_or(BusError)?.write(offset, value, &mut self.ram, mode),
             (SPEAKER, offset) => self.speaker.write(offset, value),
             (HGC_REGS, 0x104) if self.hgc.is_some() => {
                 let x = value as u16;

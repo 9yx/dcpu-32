@@ -61,6 +61,7 @@ dependencies = [
  "dcpu32-domain",
  "dcpu32-elf",
  "dcpu32-hgc",
+ "dcpu32-virtio-gpu",
  "getrandom",
 ]
 
@@ -89,6 +90,10 @@ version = "0.1.0"
 dependencies = [
  "dcpu32-elf",
 ]
+
+[[package]]
+name = "dcpu32-virtio-gpu"
+version = "0.1.0"
 
 [[package]]
 name = "dcpu32-vt510"
