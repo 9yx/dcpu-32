@@ -50,6 +50,9 @@ printf 'query-miss=%s\n' "$?"
 PATH=/missing command -pv printf
 PATH=/missing command -p echo standard
 PATH=/missing MARK=value command -p report
+PATH=/missing command -p command -v printf
+PATH=/missing MARK=nested command -p command -- report
+PATH=/missing command -p command command printf 'nested default path\n' | cat
 cd /tools
 PATH=.:/bin command -v report
 command /blocked
@@ -215,6 +218,9 @@ query-miss=1
 /bin/printf
 standard
 environment=/missing:value
+/bin/printf
+environment=/missing:nested
+nested default path
 /tools/./report
 sh: /blocked: cannot execute
 permission=126

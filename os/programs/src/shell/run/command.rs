@@ -17,13 +17,15 @@ impl Shell<'_> {
         temporary: Option<&Edits>, interactive: bool, replace: bool,
     ) -> Flow {
         let mut args = arguments.peekable();
-        let (utility, standard_path, query) = loop {
-            let Some((standard_path, query)) = options(&mut args) else {
+        let mut standard_path = false;
+        let (utility, query) = loop {
+            let Some((use_default_path, query)) = options(&mut args) else {
                 diagnostic(b"command", b"", b"usage: command [-p] utility [argument...] or command [-p] [-v|-V] name");
                 return self.builtin_result(127, false);
             };
+            standard_path |= use_default_path;
             if query.is_some() || args.peek() != Some(&b"command".as_slice()) {
-                break (args.next(), standard_path, query);
+                break (args.next(), query);
             }
             args.next();
         };
