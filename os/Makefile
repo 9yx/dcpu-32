@@ -137,7 +137,7 @@ shell-check: shell-image emulator
 tcp-check: emulator
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bin microkernel --bin init --bin posix-server --bin posix-server-9p --bin archive-server
 	$(GUEST) build $(FLAGS) -p dcpu32-net --example tcp-echo
-	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-ipc-probe --example network-posix-probe --example network-accept-probe --example network-connect-probe --example network-stream-probe
+	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-ipc-probe --example network-posix-probe --example network-accept-probe --example network-connect-probe --example network-stream-probe --example network-udp-probe
 	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
 	python3 tests/tcp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/posix-server" "$(BINS)/examples/tcp-echo"
 	python3 tests/network-ipc.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-ipc-probe" "$(BINS)/network-server"
@@ -146,6 +146,8 @@ tcp-check: emulator
 	python3 tests/network-accept.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-accept-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 	python3 tests/network-connect.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-connect-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 	python3 tests/network-stream.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-stream-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
+	python3 tests/network-udp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-udp-probe" "$(BINS)/posix-server" "$(BINS)/network-server"
+	python3 tests/network-udp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-udp-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server"
 
 dynamic-loader-check: image emulator
 	cargo build --manifest-path ../Cargo.toml --locked --target-dir "$(OUT)" --release -p dcpu32-rust --bin dcpu32-ld

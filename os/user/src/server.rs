@@ -113,12 +113,13 @@ enum InternetOperation {
     Accept(AcceptRequest),
     Connect,
     Stream(network::StreamRequest),
+    Datagram(network::DatagramRequest),
 }
 
 impl InternetOperation {
     fn pending_errno(self) -> u32 {
         match self {
-            Self::Accept(_) | Self::Stream(_) => crate::EAGAIN,
+            Self::Accept(_) | Self::Stream(_) | Self::Datagram(_) => crate::EAGAIN,
             Self::Connect => crate::EINPROGRESS,
         }
     }
@@ -551,7 +552,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         // These handlers use process resources and endpoint-local transfers.
         let sibling = caller != process_id;
-        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SHUTDOWN)
+        let internet_operation = if matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT | SHUTDOWN | SOCKET_SENDTO | SOCKET_RECVFROM)
             || network::StreamRequest::handles(operation)
         {
             process.descriptors.socket_index(fd).ok().and_then(|index| {
@@ -718,6 +719,15 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             _ => return Some([EINVAL, 0, 0, 0]),
         };
         if let Some((file, handle)) = internet_operation {
+            let OpenFile::Socket(index) = file else { unreachable!() };
+            let datagram = self.files.socket(index).kind == SocketKind::Datagram;
+            if datagram && matches!(operation, SHUTDOWN | SOCKET_ACCEPT | SOCKET_CONNECT | SOCKET_CONNECT_WAIT) {
+                let error = if operation == SHUTDOWN { crate::ENOTCONN } else { crate::EOPNOTSUPP };
+                return Some([error, 0, 0, 0]);
+            }
+            if !datagram && matches!(operation, SOCKET_SENDTO | SOCKET_RECVFROM) {
+                return Some([crate::EOPNOTSUPP, 0, 0, 0]);
+            }
             if operation == SHUTDOWN {
                 use crate::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
                 let [header, _, how, reserved] = request;
@@ -730,9 +740,24 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 });
                 return Some([result.err().unwrap_or(0), 0, 0, 0]);
             }
-            let OpenFile::Socket(index) = file else { unreachable!() };
             let mut forced_nonblocking = false;
-            let (action, timeout_kind, result) = if network::StreamRequest::handles(operation) {
+            let (action, timeout_kind, result) = if datagram {
+                let transfer = &mut self.transfers[endpoint_slot];
+                if transfer.endpoint != caller || transfer.process != process_id {
+                    transfer.reset(&mut self.fs, &mut self.files);
+                    transfer.endpoint = caller;
+                    transfer.process = process_id;
+                }
+                let staged = transfer.pipe.internet_buffer();
+                let (packet, dont_wait) = match network::DatagramRequest::prepare(request, staged, |bytes| copy_input(caller, bytes)) {
+                    Ok(result) => result,
+                    Err(errno) => return Some([errno, 0, 0, 0]),
+                };
+                forced_nonblocking = dont_wait;
+                let Some(network) = self.network.as_mut() else { return Some([crate::ENODEV, 0, 0, 0]); };
+                let result = packet.execute(&mut **network, handle, staged, |bytes| copy_output(caller, bytes));
+                (InternetOperation::Datagram(packet), packet.end(), result)
+            } else if network::StreamRequest::handles(operation) {
                 let (stream, dont_wait) = match network::StreamRequest::parse(request) {
                     Ok(result) => result,
                     Err(errno) => return Some([errno, 0, 0, 0]),
@@ -1247,7 +1272,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         handle: u8, args: AcceptRequest, mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Message {
         let Some(network) = network else { return [crate::ENODEV, 0, 0, 0]; };
-        let result = descriptors.internet_socket(args.flags, files, || {
+        let result = descriptors.internet_socket(SocketKind::Stream, args.flags, files, || {
             network.accept(handle, &mut |peer| {
                 let bytes = crate::socket::encode_ipv4(peer);
                 let count = args.size.min(bytes.len());
@@ -1403,6 +1428,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                                 )
                             }
                             InternetOperation::Connect => Self::internet_connect_status(&mut self.network, wait.handle),
+                            InternetOperation::Datagram(packet) => match self.network.as_mut() {
+                                Some(network) => packet.execute(&mut **network, wait.handle, transfer.pipe.internet_buffer(), |bytes| {
+                                    let result = copy_output(caller, bytes);
+                                    interrupted = result == Err(crate::EAGAIN);
+                                    result
+                                }),
+                                None => [crate::ENODEV, 0, 0, 0],
+                            },
                             InternetOperation::Stream(stream) => match self.network.as_mut() {
                                 Some(network) => stream.execute(&mut **network, wait.handle, transfer.pipe.internet_buffer(), |bytes| {
                                     let result = copy_output(caller, bytes);
@@ -2630,16 +2663,21 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return self.descriptors.socket(kind, flags, self.files);
         }
         let (kind, flags) = crate::socket::socket_kind(kind)?;
-        if kind != SocketKind::Stream || !matches!(protocol, 0 | crate::socket::IPPROTO_TCP) {
-            return Err(crate::EPROTONOSUPPORT);
-        }
+        let datagram = match (kind, protocol) {
+            (SocketKind::Stream, 0 | crate::socket::IPPROTO_TCP) => false,
+            (SocketKind::Datagram, 0 | crate::socket::IPPROTO_UDP) => true,
+            _ => return Err(crate::EPROTONOSUPPORT),
+        };
         let network = self.network.as_mut().ok_or(crate::EAFNOSUPPORT)?;
-        self.descriptors.internet_socket(flags, self.files, || network.open())
+        self.descriptors.internet_socket(kind, flags, self.files, || network.open(datagram))
     }
 
     fn listen_socket(&mut self, fd: u32, backlog: i32) -> Result<u32, u32> {
         let index = self.descriptors.socket_index(fd)?;
         if let Some(handle) = self.files.socket(index).internet {
+            if self.files.socket(index).kind == SocketKind::Datagram {
+                return Err(crate::EOPNOTSUPP);
+            }
             self.network.as_mut().ok_or(crate::ENODEV)?.listen(handle, backlog)?;
             self.files.socket(index).internet_listening();
             Ok(0)

@@ -83,7 +83,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
         if name.is_null() { None } else {
             let length = unsafe { ptr::addr_of!((*message).msg_namelen).read() };
             if length == 0 { None } else {
-                match unsafe { super::unix_address(name, length) } {
+                match unsafe { super::datagram_address(name, length) } {
                     Ok(address) => Some(address),
                     Err(errno) => return failure(errno as c_int),
                 }
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn sendmsg(fd: c_int, message: *const MsgHdr, flags: c_int
         }
     } else { None };
     let result = if let Some(address) = address {
-        unsafe { sendmsg_to_raw(fd, vectors, count, flags, rights, &address) }
+        address.with_bytes(|bytes| unsafe { sendmsg_to_raw(fd, vectors, count, flags, rights, bytes) })
     } else {
         unsafe { sendmsg_raw(fd, vectors, count, flags, rights) }
     };
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) 
                 if !name.is_null() {
                     let length = ptr::addr_of_mut!((*message).msg_namelen);
                     if let Some(source) = source {
-                        super::output_address(name, length, &source);
+                        super::output_datagram_address(name, length, source);
                     } else {
                         length.write(0);
                     }

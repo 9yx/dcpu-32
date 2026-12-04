@@ -903,10 +903,29 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     status_result(crate::socket::listen(fd, backlog))
 }
 
+unsafe fn datagram_address(address: *const c_void, length: c_uint) -> Result<crate::socket::DatagramAddress, u32> {
+    use crate::socket::{decode_ipv4, DatagramAddress, AF_INET, IPV4_ADDRESS_BYTES};
+    if !address.is_null() && length >= 2 && unsafe { address.cast::<u16>().read_unaligned() } == AF_INET as u16 {
+        if length < IPV4_ADDRESS_BYTES as c_uint {
+            return Err(crate::EINVAL);
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), IPV4_ADDRESS_BYTES) };
+        return decode_ipv4(bytes).map(DatagramAddress::Ipv4);
+    }
+    unsafe { unix_address(address, length) }.map(DatagramAddress::Unix)
+}
+
+unsafe fn output_datagram_address(address: *mut c_void, length: *mut c_uint, result: crate::socket::DatagramAddress) {
+    result.with_bytes(|bytes| unsafe { output_address_bytes(address, length, bytes) });
+}
+
 unsafe fn output_address(
     address: *mut c_void, length: *mut c_uint, result: &crate::socket::UnixAddress,
 ) {
-    let bytes = result.bytes();
+    unsafe { output_address_bytes(address, length, result.bytes()) };
+}
+
+unsafe fn output_address_bytes(address: *mut c_void, length: *mut c_uint, bytes: &[u8]) {
     let capacity = unsafe { length.read() } as usize;
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast(), bytes.len().min(capacity));
@@ -1110,7 +1129,11 @@ pub unsafe extern "C" fn sendto(
     } else {
         unsafe { core::slice::from_raw_parts(buffer.cast(), len) }
     };
-    match unsafe { unix_address(address, length) }.and_then(|address| crate::socket::sendto(fd, bytes, flags, &address)) {
+    let result = unsafe { datagram_address(address, length) }.and_then(|address| match address {
+        crate::socket::DatagramAddress::Unix(address) => crate::socket::sendto(fd, bytes, flags, &address),
+        crate::socket::DatagramAddress::Ipv4(address) => crate::socket::sendto_ipv4(fd, bytes, flags, address),
+    });
+    match result {
         Ok(count) => count as isize,
         Err(errno) => failure(errno as c_int),
     }
@@ -1132,7 +1155,7 @@ pub unsafe extern "C" fn recvfrom(
     match unsafe { crate::socket::recvfrom_into(fd, buffer.cast(), len, flags) } {
         Ok((count, source)) => {
             if let Some(source) = source {
-                unsafe { output_address(address, length, &source) };
+                unsafe { output_datagram_address(address, length, source) };
             } else {
                 unsafe { length.write(0) };
             }

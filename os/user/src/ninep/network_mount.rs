@@ -1,4 +1,4 @@
-//! 9P exchange adapter for the guest TCP network service.
+//! 9P exchange adapter for guest TCP streams and UDP datagrams.
 
 use core::{
     fmt::{self, Write},
@@ -6,7 +6,10 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{poll::{POLLERR, READ_EVENTS}, server::{NetworkPort, STREAM_BYTES}, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
+use crate::{poll::{POLLERR, READ_EVENTS}, socket::IPV4_UDP_PAYLOAD_MAX, server::{NetworkPort, STREAM_BYTES}, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR};
+
+const UDP_HEADER: usize = 6;
+const UDP_RECORD_BYTES: usize = UDP_HEADER + IPV4_UDP_PAYLOAD_MAX;
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
@@ -20,9 +23,14 @@ struct Connection {
     name: [u8; 11],
     name_length: usize,
     reported_error: bool,
+    datagram: bool,
 }
 
 impl Connection {
+    fn transport(&self) -> &[u8] {
+        if self.datagram { b"udp" } else { b"tcp" }
+    }
+
     fn name(&self) -> &[u8] {
         &self.name[..self.name_length]
     }
@@ -33,12 +41,12 @@ pub struct NetworkMount<'a> {
     root: Option<Fid>,
     connections: [Option<Connection>; 4],
     pending: [Option<(Connection, SocketAddrV4)>; 4],
-    received: [[u8; STREAM_BYTES]; 4],
+    received: [[u8; UDP_RECORD_BYTES]; 4],
 }
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4], received: [[0; STREAM_BYTES]; 4] }
+        Self { client: Client::new(frame, exchange), root: None, connections: [None; 4], pending: [None; 4], received: [[0; UDP_RECORD_BYTES]; 4] }
     }
 
     fn open_file(&mut self, path: &[&[u8]], flags: u32) -> Result<Opened, u32> {
@@ -67,7 +75,7 @@ impl<'a> NetworkMount<'a> {
         self.connections.get(handle as usize).copied().flatten().ok_or(EBADF)
     }
 
-    fn claim(&mut self, path: &[&[u8]]) -> Result<Connection, u32> {
+    fn claim(&mut self, path: &[&[u8]], datagram: bool) -> Result<Connection, u32> {
         let control = self.open_file(path, O_RDWR)?;
         let mut name = [0; 11];
         let result = self.client.read(control, 0, &mut name).and_then(|length| {
@@ -78,7 +86,7 @@ impl<'a> NetworkMount<'a> {
             Ok(id.len())
         });
         match result {
-            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false }),
+            Ok(name_length) => Ok(Connection { control, data: None, events: None, read_start: 0, read_end: 0, name, name_length, reported_error: false, datagram }),
             Err(error) => {
                 let _ = self.client.clunk(control.fid);
                 Err(error)
@@ -91,7 +99,7 @@ impl<'a> NetworkMount<'a> {
         if let Some(data) = connection.data {
             return Ok(data);
         }
-        let data = self.open_file(&[b"tcp", connection.name(), b"data"], O_RDWR)?;
+        let data = self.open_file(&[connection.transport(), connection.name(), b"data"], O_RDWR)?;
         self.connections[handle as usize].as_mut().expect("active socket").data = Some(data);
         Ok(data)
     }
@@ -106,9 +114,10 @@ impl<'a> NetworkMount<'a> {
 }
 
 impl NetworkPort for NetworkMount<'_> {
-    fn open(&mut self) -> Result<u8, u32> {
+    fn open(&mut self, datagram: bool) -> Result<u8, u32> {
         let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
-        self.connections[slot] = Some(self.claim(&[b"tcp", b"clone"])?);
+        let transport = if datagram { b"udp" } else { b"tcp" };
+        self.connections[slot] = Some(self.claim(&[transport, b"clone"], datagram)?);
         Ok(slot as u8)
     }
 
@@ -136,7 +145,7 @@ impl NetworkPort for NetworkMount<'_> {
         let (connection, peer) = match self.pending[listener] {
             Some(pending) => pending,
             None => {
-                let connection = self.claim(&[b"tcp", parent.name(), b"accept"])?;
+                let connection = self.claim(&[b"tcp", parent.name(), b"accept"], false)?;
                 let peer = match self.read_endpoint(connection, true) {
                     Ok(peer) => peer,
                     Err(error) => {
@@ -184,6 +193,43 @@ impl NetworkPort for NetworkMount<'_> {
         self.client.write(data, 0, bytes)
     }
 
+    fn send_datagram(&mut self, handle: u8, peer: SocketAddrV4, bytes: &[u8]) -> Result<(), u32> {
+        if bytes.len() > IPV4_UDP_PAYLOAD_MAX {
+            return Err(crate::EMSGSIZE);
+        }
+        let data = self.data(handle)?;
+        let mut record = [0; UDP_RECORD_BYTES];
+        record[..4].copy_from_slice(&peer.ip().octets());
+        record[4..UDP_HEADER].copy_from_slice(&peer.port().to_be_bytes());
+        let length = UDP_HEADER + bytes.len();
+        record[UDP_HEADER..length].copy_from_slice(bytes);
+        if self.client.write(data, 0, &record[..length])? == length { Ok(()) } else { Err(EIO) }
+    }
+
+    fn receive_datagram(
+        &mut self, handle: u8, peek: bool, deliver: &mut dyn FnMut(SocketAddrV4, &[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let data = self.data(handle)?;
+        let slot = handle as usize;
+        let connection = self.connections[slot].as_mut().expect("active socket");
+        let record = &mut self.received[slot];
+        if connection.read_end == 0 {
+            let length = self.client.read(data, 0, record)?;
+            if !(UDP_HEADER..=UDP_RECORD_BYTES).contains(&length) {
+                return Err(EIO);
+            }
+            connection.read_end = length;
+        }
+        let peer = SocketAddrV4::new(
+            Ipv4Addr::new(record[0], record[1], record[2], record[3]), u16::from_be_bytes([record[4], record[5]]),
+        );
+        deliver(peer, &record[UDP_HEADER..connection.read_end])?;
+        if !peek {
+            connection.read_end = 0;
+        }
+        Ok(())
+    }
+
     fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32> {
         self.control(handle, format_args!("connect {}!{}", address.ip(), address.port()))
     }
@@ -202,7 +248,8 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32> {
-        if self.connection(handle)?.reported_error {
+        let connection = self.connection(handle)?;
+        if connection.datagram || connection.reported_error {
             return Ok(0);
         }
         match self.connect_status(handle)? {
@@ -220,7 +267,7 @@ impl NetworkPort for NetworkMount<'_> {
         let file = match connection.events {
             Some(file) => file,
             None => {
-                let file = self.open_file(&[b"tcp", connection.name(), b"events"], O_RDONLY)?;
+                let file = self.open_file(&[connection.transport(), connection.name(), b"events"], O_RDONLY)?;
                 self.connections[slot].as_mut().expect("active socket").events = Some(file);
                 file
             }
@@ -276,7 +323,10 @@ impl NetworkPort for NetworkMount<'_> {
 impl NetworkMount<'_> {
     fn read_endpoint(&mut self, connection: Connection, peer: bool) -> Result<SocketAddrV4, u32> {
         let name = if peer { b"remote".as_slice() } else { b"local" };
-        let file = self.open_file(&[b"tcp", connection.name(), name], O_RDONLY)?;
+        if peer && connection.datagram {
+            return Err(crate::ENOTCONN);
+        }
+        let file = self.open_file(&[connection.transport(), connection.name(), name], O_RDONLY)?;
         let mut bytes = [0; 6];
         let result = self.client.read(file, 0, &mut bytes);
         let release = self.client.clunk(file.fid);

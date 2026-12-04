@@ -746,12 +746,13 @@ impl Descriptors {
     }
 
     pub(crate) fn internet_socket(
-        &mut self, flags: u32, files: &mut OpenFiles, open: impl FnOnce() -> Result<u8, u32>,
+        &mut self, kind: SocketKind, flags: u32, files: &mut OpenFiles, open: impl FnOnce() -> Result<u8, u32>,
     ) -> Result<u32, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files.sockets.iter().position(Option::is_none).ok_or(crate::ENFILE)?;
         let handle = open()?;
         let mut socket = LocalSocket::new(flags & O_NONBLOCK != 0, None);
+        socket.kind = kind;
         socket.internet = Some(handle);
         files.sockets[index] = Some(socket);
         self.slots[fd] = Some(OpenFile::Socket(index));

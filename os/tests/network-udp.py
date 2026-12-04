@@ -1,0 +1,45 @@
+"""Run the POSIX UDP datagram API against real Ethernet frames."""
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+from tcp import wait_for_output
+from udp import prime_arp, receive_udp, udp_frame
+
+
+emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
+profile = ["--archive", archive[0]] if archive else []
+with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+    image = str(Path(work) / "posix-udp.bin")
+    subprocess.run(
+        [image_builder, kernel, probe, posix, image, *profile, "--network-service", network],
+        check=True,
+    )
+    peer.bind(("127.0.0.1", 0))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        guest_port = reservation.getsockname()[1]
+    peer.settimeout(0.1)
+    guest = ("127.0.0.1", guest_port)
+    with subprocess.Popen(
+        [emulator, "run", image, "50000000", "--ram-mib", "16", "--ethernet",
+         f"127.0.0.1:{guest_port}", f"127.0.0.1:{peer.getsockname()[1]}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    ) as process:
+        try:
+            wait_for_output(process, b"POSIX UDP receive ready\n")
+            prime_arp(peer, guest)
+            peer.sendto(udp_frame(bytes(i % 251 for i in range(1472))), guest)
+            assert receive_udp(peer, guest) == bytes(range(8))
+            peer.sendto(udp_frame(b""), guest)
+            assert receive_udp(peer, guest) == b""
+            assert receive_udp(peer, guest) == b"C sendmsg"
+            out, errors = process.communicate(timeout=6)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
+        assert b"Halted " in errors, errors
+print("POSIX UDP passed C and Rust I/O, EFAULT, peek, truncation, empty packets, poll and receive timeout")

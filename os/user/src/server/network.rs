@@ -1,6 +1,9 @@
 //! Output port for IPv4 TCP socket descriptions owned by the POSIX service.
 use core::net::SocketAddrV4;
 
+mod datagram;
+pub(super) use datagram::DatagramRequest;
+
 use crate::{
     pipe::End, protocol::*, socket::{MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
     EINVAL, EOPNOTSUPP,
@@ -120,7 +123,7 @@ impl StreamRequest {
 
 pub trait NetworkPort {
     /// Returns a handle in the range 0..32 until the last descriptor releases it.
-    fn open(&mut self) -> Result<u8, u32>;
+    fn open(&mut self, datagram: bool) -> Result<u8, u32>;
     fn close(&mut self, handle: u8);
     fn accept(
         &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddrV4) -> Result<(), u32>,
@@ -130,6 +133,10 @@ pub trait NetworkPort {
         deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32>;
     fn send(&mut self, handle: u8, bytes: &[u8]) -> Result<usize, u32>;
+    fn send_datagram(&mut self, handle: u8, peer: SocketAddrV4, bytes: &[u8]) -> Result<(), u32>;
+    fn receive_datagram(
+        &mut self, handle: u8, peek: bool, deliver: &mut dyn FnMut(SocketAddrV4, &[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32>;
     fn connect(&mut self, handle: u8, address: SocketAddrV4) -> Result<(), u32>;
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32>;
     fn socket_error(&mut self, handle: u8) -> Result<u32, u32>;

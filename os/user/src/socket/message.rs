@@ -1,10 +1,11 @@
-//! Scatter/gather data and ancillary rights on local sockets.
+//! Scatter/gather data and ancillary rights on sockets.
 use core::slice;
 
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR, IO_BUFFER_MAX, PREFIXED_VECTOR};
 
 use super::{
-    full_length_flag, nonblocking_flag, receive_deadline, UnixAddress, DATAGRAM_MAX, DATAGRAM_METADATA_MAX,
+    encode_ipv4, full_length_flag, nonblocking_flag, receive_deadline, DatagramAddress, UnixAddress,
+    ADDRESS_BYTES, DATAGRAM_MAX, DATAGRAM_METADATA_MAX,
     DATAGRAM_PREFIX, MSG_CMSG_CLOEXEC,
     MSG_CMSG_CLOFORK, MSG_CTRUNC, MSG_DONTWAIT, MSG_EOR, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, SCM_MAX_FD,
 };
@@ -38,7 +39,16 @@ pub fn sendmsg_to(
     fd: i32, buffers: &[&[u8]], rights: &[i32], flags: i32, address: &UnixAddress,
 ) -> Result<usize, u32> {
     with_write_vectors(buffers, |vectors| unsafe {
-        sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights, address)
+        sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights, address.bytes())
+    }).ok_or(EMSGSIZE)?
+}
+
+/// Send one IPv4 UDP datagram from successive buffers.
+pub fn sendmsg_to_ipv4(
+    fd: i32, buffers: &[&[u8]], flags: i32, address: core::net::SocketAddrV4,
+) -> Result<usize, u32> {
+    with_write_vectors(buffers, |vectors| unsafe {
+        sendmsg_to_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &[], &encode_ipv4(address))
     }).ok_or(EMSGSIZE)?
 }
 
@@ -67,9 +77,20 @@ pub fn recvmsg_with_rights(
 pub fn recvmsg_from(
     fd: i32, buffers: &mut [&mut [u8]], rights: &mut [i32], flags: i32,
 ) -> Result<(ReceivedMessage, Option<UnixAddress>), u32> {
-    with_read_vectors(buffers, |vectors| unsafe {
+    let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, rights)
-    }).ok_or(EMSGSIZE)?
+    }).ok_or(EMSGSIZE)??;
+    Ok((result, source.map(DatagramAddress::unix).transpose()?))
+}
+
+/// Receive one IPv4 UDP datagram into successive buffers and return its source.
+pub fn recvmsg_from_ipv4(
+    fd: i32, buffers: &mut [&mut [u8]], flags: i32,
+) -> Result<(ReceivedMessage, core::net::SocketAddrV4), u32> {
+    let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
+        recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &mut [])
+    }).ok_or(EMSGSIZE)??;
+    Ok((result, source.ok_or(EIO)?.ipv4()?))
 }
 
 fn validate_vectors(vectors: *const IoVec, count: i32) -> Result<u32, u32> {
@@ -115,14 +136,16 @@ pub(crate) unsafe fn sendmsg_raw(
 
 /// The vector table and its nonempty sources must be valid until the call returns.
 pub(crate) unsafe fn sendmsg_to_raw(
-    fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32], address: &UnixAddress,
+    fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &[i32], address: &[u8],
 ) -> Result<usize, u32> {
     let count = validate_vectors(vectors, count)?;
     let operation = send_operation(SOCKET_SENDTO, flags, rights.len())?;
     let mut metadata = [0; DATAGRAM_METADATA_MAX];
-    let name = address.bytes();
-    metadata[0] = name.len() as u8;
-    metadata[1..1 + name.len()].copy_from_slice(name);
+    if address.len() > ADDRESS_BYTES {
+        return Err(EINVAL);
+    }
+    metadata[0] = address.len() as u8;
+    metadata[1..1 + address.len()].copy_from_slice(address);
     let len = DATAGRAM_PREFIX + core::mem::size_of_val(rights);
     for (bytes, fd) in metadata[DATAGRAM_PREFIX..len].chunks_exact_mut(4).zip(rights) {
         bytes.copy_from_slice(&fd.to_le_bytes());
@@ -169,7 +192,7 @@ fn received_message(words: Message, capacity: usize, prefix: usize) -> Result<(R
 /// The vector table and its nonempty destinations must be valid until the call returns.
 pub(crate) unsafe fn recvmsg_from_raw(
     fd: i32, vectors: *const IoVec, count: i32, flags: i32, rights: &mut [i32],
-) -> Result<(ReceivedMessage, Option<UnixAddress>), u32> {
+) -> Result<(ReceivedMessage, Option<DatagramAddress>), u32> {
     let count = validate_vectors(vectors, count)?;
     if flags & !RECEIVE_FLAGS != 0 {
         return Err(EOPNOTSUPP);
@@ -184,7 +207,7 @@ pub(crate) unsafe fn recvmsg_from_raw(
         return Err(EIO);
     }
     let source = if metadata[0] == 0 { None } else {
-        Some(UnixAddress::decode(metadata[1..DATAGRAM_PREFIX].get(..metadata[0] as usize).ok_or(EIO)?)?)
+        Some(DatagramAddress::decode(metadata[1..DATAGRAM_PREFIX].get(..metadata[0] as usize).ok_or(EIO)?)?)
     };
     for (fd, bytes) in rights[..result.descriptors].iter_mut().zip(metadata[DATAGRAM_PREFIX..].chunks_exact(4)) {
         *fd = i32::from_le_bytes(bytes.try_into().unwrap());

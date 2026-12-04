@@ -5,7 +5,10 @@ use crate::{
 #[cfg(target_arch = "dcpu32")]
 mod message;
 #[cfg(target_arch = "dcpu32")]
-pub use message::{recvmsg, recvmsg_from, recvmsg_with_rights, sendmsg, sendmsg_to, sendmsg_with_rights, ReceivedMessage};
+pub use message::{
+    recvmsg, recvmsg_from, recvmsg_from_ipv4, recvmsg_with_rights, sendmsg, sendmsg_to, sendmsg_to_ipv4,
+    sendmsg_with_rights, ReceivedMessage,
+};
 #[cfg(target_arch = "dcpu32")]
 pub(crate) use message::{recvmsg_from_raw, recvmsg_raw, sendmsg_raw, sendmsg_to_raw};
 #[cfg(target_arch = "dcpu32")]
@@ -30,6 +33,8 @@ pub const AF_UNIX: i32 = 1;
 pub const AF_LOCAL: i32 = AF_UNIX;
 pub const AF_INET: i32 = 2;
 pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const IPV4_UDP_PAYLOAD_MAX: usize = 1472;
 pub(crate) const IPV4_ADDRESS_BYTES: usize = 16;
 
 pub(crate) fn decode_ipv4(bytes: &[u8]) -> Result<core::net::SocketAddrV4, u32> {
@@ -48,6 +53,45 @@ pub(crate) fn encode_ipv4(address: core::net::SocketAddrV4) -> [u8; IPV4_ADDRESS
     bytes[4..8].copy_from_slice(&address.ip().octets());
     bytes
 }
+#[cfg(target_arch = "dcpu32")]
+#[derive(Clone, Copy)]
+pub(crate) enum DatagramAddress {
+    Unix(UnixAddress),
+    Ipv4(core::net::SocketAddrV4),
+}
+
+#[cfg(target_arch = "dcpu32")]
+impl DatagramAddress {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, u32> {
+        match bytes.get(..2).map(|family| u16::from_le_bytes([family[0], family[1]]) as i32) {
+            Some(AF_INET) => decode_ipv4(bytes).map(Self::Ipv4),
+            Some(AF_UNIX) => UnixAddress::decode(bytes).map(Self::Unix),
+            _ => Err(EAFNOSUPPORT),
+        }
+    }
+
+    pub(crate) fn with_bytes<T>(self, access: impl FnOnce(&[u8]) -> T) -> T {
+        match self {
+            Self::Unix(address) => access(address.bytes()),
+            Self::Ipv4(address) => access(&encode_ipv4(address)),
+        }
+    }
+
+    fn unix(self) -> Result<UnixAddress, u32> {
+        match self {
+            Self::Unix(address) => Ok(address),
+            Self::Ipv4(_) => Err(EAFNOSUPPORT),
+        }
+    }
+
+    fn ipv4(self) -> Result<core::net::SocketAddrV4, u32> {
+        match self {
+            Self::Ipv4(address) => Ok(address),
+            Self::Unix(_) => Err(EAFNOSUPPORT),
+        }
+    }
+}
+
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
@@ -349,13 +393,27 @@ pub fn sendto(fd: i32, bytes: &[u8], flags: i32, address: &UnixAddress) -> Resul
 /// Receive one packet and its source pathname if the sender was bound.
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, Option<UnixAddress>), u32> {
-    unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }
+    let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
+    Ok((count, source.map(DatagramAddress::unix).transpose()?))
+}
+
+/// Send one IPv4 UDP datagram.
+#[cfg(target_arch = "dcpu32")]
+pub fn sendto_ipv4(fd: i32, bytes: &[u8], flags: i32, address: core::net::SocketAddrV4) -> Result<usize, u32> {
+    sendmsg_to_ipv4(fd, &[bytes], flags, address)
+}
+
+/// Receive one IPv4 UDP datagram and its source.
+#[cfg(target_arch = "dcpu32")]
+pub fn recvfrom_ipv4(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, core::net::SocketAddrV4), u32> {
+    let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
+    Ok((count, source.ok_or(EIO)?.ipv4()?))
 }
 
 #[cfg(target_arch = "dcpu32")]
 pub(crate) unsafe fn recvfrom_into(
     fd: i32, bytes: *mut u8, len: usize, flags: i32,
-) -> Result<(usize, Option<UnixAddress>), u32> {
+) -> Result<(usize, Option<DatagramAddress>), u32> {
     let payload = IoVec { iov_base: bytes.cast(), iov_len: len.min(DATAGRAM_MAX) };
     unsafe { recvmsg_from_raw(fd, &payload, 1, flags, &mut []) }.map(|(result, source)| (result.bytes, source))
 }

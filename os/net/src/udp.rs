@@ -10,7 +10,7 @@ use smoltcp::{
 };
 
 pub const UDP_SESSIONS: usize = 4;
-pub const UDP_PAYLOAD_MAX: usize = 1472;
+pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
 const QUEUE_PACKETS: usize = 4;
 const QUEUE_BYTES: usize = QUEUE_PACKETS * UDP_PAYLOAD_MAX;
 const FIRST_EPHEMERAL: u16 = 49152;
