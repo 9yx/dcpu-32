@@ -98,18 +98,16 @@ impl Copier {
             return Err(Error::Changed);
         }
         let kind = src.st_mode & S_IFMT;
-        let contents = kind == S_IFREG || (!self.options.recursive && stream_kind(kind));
-        let flags = if contents { 0 } else { AT_SYMLINK_NOFOLLOW };
-        let dst = match fstatat(pair.target_dir, pair.target, flags) {
+        if kind == S_IFREG || (!self.options.recursive && stream_kind(kind)) {
+            return self.contents(pair, src, follow);
+        }
+        let dst = match fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW) {
             Ok(info) => Some(info),
             Err(ENOENT) => None,
             Err(error) => return Err(error.into()),
         };
         if dst.is_some_and(|dst| identity(src) == identity(dst)) {
             return Err(Error::Same);
-        }
-        if contents {
-            return self.contents(pair, src, dst, follow);
         }
         match kind {
             S_IFDIR if self.options.recursive => self.directory(pair, src, dst, follow, ancestors),
@@ -182,13 +180,31 @@ impl Copier {
         })
     }
 
-    fn contents(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>, follow: bool) -> CopyResult<()> {
+    fn contents(&mut self, pair: Pair<'_>, src: Stat, follow: bool) -> CopyResult<()> {
+        let resolved = fstatat(pair.target_dir, pair.target, 0);
+        let leaf = if self.options.force || resolved.is_err() {
+            match fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW) {
+                Ok(info) => Some(info),
+                Err(ENOENT) => None,
+                Err(error) => return Err(resolved.err().unwrap_or(error).into()),
+            }
+        } else {
+            None
+        };
+        let dst = match resolved {
+            Ok(info) => Some(info),
+            Err(_) if leaf.is_some_and(|info| info.st_mode & S_IFMT == S_IFLNK) => None,
+            Err(ENOENT) if leaf.is_none() => None,
+            Err(ENOENT) => return Err(Error::Changed),
+            Err(error) => return Err(error.into()),
+        };
+        if dst.is_some_and(|info| identity(info) == identity(src)) {
+            return Err(Error::Same);
+        }
         if dst.is_some_and(|dst| dst.st_mode & S_IFMT != S_IFREG && !stream_kind(dst.st_mode)) {
             return Err(Error::Unsupported);
         }
-        let dangling = dst.is_none() && fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW)
-            .is_ok_and(|info| info.st_mode & S_IFMT == S_IFLNK);
-        if (dst.is_some() || dangling) && self.options.interactive && !approve(pair.target)? {
+        if (dst.is_some() || leaf.is_some()) && self.options.interactive && !approve(pair.target)? {
             return Ok(());
         }
         let flags = O_RDONLY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
@@ -198,7 +214,7 @@ impl Copier {
             if identity(source) != identity(src) || source.st_mode & S_IFMT != src.st_mode & S_IFMT {
                 return Err(Error::Changed);
             }
-            let (to, expected) = self.open_target(pair, dst, self.permissions(src), dangling)?;
+            let (to, expected) = self.open_target(pair, dst, leaf, self.permissions(src))?;
             with_fd(to, |to| {
                 let opened = fstat(to)?;
                 if identity(opened) == identity(source) {
@@ -286,24 +302,26 @@ impl Copier {
         Ok(true)
     }
 
-    fn open_target(&self, pair: Pair<'_>, dst: Option<Stat>, mode: u32, dangling: bool)
+    fn open_target(&self, pair: Pair<'_>, dst: Option<Stat>, leaf: Option<Stat>, mode: u32)
         -> CopyResult<(i32, Option<Identity>)> {
         let flags = O_WRONLY | O_CLOEXEC;
-        if let Some(dst) = dst {
-            match openat(pair.target_dir, pair.target, flags, 0) {
-                Ok(fd) => return Ok((fd, Some(identity(dst)))),
-                Err(EACCES | EPERM) if self.options.force => {
-                    let current = fstatat(pair.target_dir, pair.target, 0)?;
-                    if identity(current) != identity(dst) {
-                        return Err(Error::Changed);
-                    }
-                    unlinkat(pair.target_dir, pair.target, 0)?;
-                }
-                Err(error) => return Err(error.into()),
-            }
+        let create = flags | O_CREAT | O_EXCL;
+        let open_flags = match (dst, leaf) {
+            (Some(_), _) => flags,
+            (None, Some(_)) => flags | O_CREAT,
+            (None, None) => create,
+        };
+        match openat(pair.target_dir, pair.target, open_flags, mode) {
+            Ok(fd) => return Ok((fd, dst.map(identity))),
+            Err(error) if !self.options.force || leaf.is_none() => return Err(error.into()),
+            Err(_) => (),
         }
-        let exclusive = if dangling { 0 } else { O_EXCL };
-        let fd = openat(pair.target_dir, pair.target, flags | O_CREAT | exclusive, mode)?;
+        let current = fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW)?;
+        if Some(identity(current)) != leaf.map(identity) {
+            return Err(Error::Changed);
+        }
+        unlinkat(pair.target_dir, pair.target, 0)?;
+        let fd = openat(pair.target_dir, pair.target, create, mode)?;
         Ok((fd, None))
     }
 

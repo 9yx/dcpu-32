@@ -6,8 +6,8 @@ use dcpu32_programs::{
     io::diagnostic,
     startup::Startup,
 };
-use dcpu32_user::{close, openat, stat, umask, AT_FDCWD, ELOOP, ENOENT, O_CLOEXEC, O_SEARCH,
-                  stat::{S_IFDIR, S_IFMT}};
+use dcpu32_user::{close, lstat, openat, stat, umask, AT_FDCWD, ELOOP, ENOENT, O_CLOEXEC, O_SEARCH,
+                  stat::{S_IFDIR, S_IFLNK, S_IFMT}};
 
 dcpu32_programs::entry!(run);
 
@@ -48,6 +48,7 @@ fn run(start: &Startup<'_>) -> i32 {
         Ok(info) if info.st_mode & S_IFMT == S_IFDIR => true,
         Ok(_) if count == 1 && !options.recursive => false,
         Err(ENOENT | ELOOP) if count == 1 => false,
+        Err(_) if count == 1 && options.force && lstat(target).is_ok_and(|info| info.st_mode & S_IFMT == S_IFLNK) => false,
         Ok(_) | Err(ENOENT) => return report(target, Error::NotDirectory),
         Err(error) => return report(target, error.into()),
     };

@@ -2117,6 +2117,21 @@ ln -s dangling-data pending
 cp /short pending
 test -L pending && check-cwd --same-file-bytes /short dangling-data && pwd
 rm pending dangling-data
+ln -s forced-loop forced-loop
+cp /short forced-loop 2>/dev/null
+check-cwd --arguments "$?"
+test -L forced-loop && pwd
+cp -f /short forced-loop
+test ! -L forced-loop && check-cwd --same-file-bytes /short forced-loop && pwd
+ln -s absent-parent/item broken
+cp -fi /short broken </deny
+test -L broken && pwd
+cp -fi /short broken </allow
+test ! -L broken && check-cwd --same-file-bytes /short broken && pwd
+ln -s regular/item bad-component
+cp -f /short bad-component
+test ! -L bad-component && check-cwd --same-file-bytes /short bad-component && pwd
+rm -f forced-loop broken bad-component
 mkdir -p source/sub
 cp /short source/sub/file
 ln -s sub/file source/symlink
@@ -2148,7 +2163,9 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
             expected = (b"$ sh /copy-main\n/tmp\n[0]\n[0]\n[0]\n/tmp\n/tmp\n/tmp\n[0]\n[0]\n/tmp\n"
                         b"cp: regular: source and destination are the same file\n[1]\n/tmp\n"
                         b"641\n1704067200.000000000\n1704067200.000000000\n600\n"
-                        b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n/tmp\n/tmp\n/tmp\n"
+                        b"cp: overwrite old? /tmp\ncp: overwrite old? /tmp\n/tmp\n"
+                        b"[1]\n/tmp\n/tmp\ncp: overwrite broken? /tmp\ncp: overwrite broken? /tmp\n/tmp\n"
+                        b"/tmp\n/tmp\n/tmp\n"
                         b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"
                         b"cp: back: directory cycle\n[1]\n/tmp\n$ exit\n")
             for image in shell_images:
