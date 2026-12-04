@@ -38,9 +38,18 @@ mod guest {
         let second = SocketAddrV4::new(other_ip, 32001);
         let ephemeral = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         connect_ipv4(ephemeral, first).unwrap();
-        assert_eq!(getsockname_ipv4(ephemeral), Ok(SocketAddrV4::new(local_ip, 49152)));
+        let assigned = getsockname_ipv4(ephemeral).unwrap();
+        assert_eq!(*assigned.ip(), local_ip);
+        assert!(assigned.port() >= 49152);
+        let bound = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        bind_ipv4(bound, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let bound_address = getsockname_ipv4(bound).unwrap();
+        assert!(bound_address.ip().is_unspecified());
+        assert!(bound_address.port() >= 49152);
+        assert_ne!(bound_address.port(), assigned.port());
+        close(bound).unwrap();
         disconnect_datagram(ephemeral).unwrap();
-        assert_eq!(getsockname_ipv4(ephemeral), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 49152)));
+        assert_eq!(getsockname_ipv4(ephemeral), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, assigned.port())));
         close(ephemeral).unwrap();
 
         connect_ipv4(fd, first).unwrap();

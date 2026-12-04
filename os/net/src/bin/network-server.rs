@@ -11,7 +11,7 @@ mod guest {
         copy_from_caller, copy_to_caller,
         ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
         socket::InterfaceInfo,
-        time::monotonic_micros, ServerEvent, EINVAL, EIO,
+        time::monotonic_micros, ServerEvent, EAGAIN, EINVAL, EIO,
     };
     use smoltcp::{
         iface::{Config, Interface, SocketStorage}, time::Instant,
@@ -31,17 +31,22 @@ mod guest {
 
     static mut UDP: UdpBuffers = UdpBuffers::new();
 
+    fn entropy_word() -> Option<u32> {
+        // os-image --network-service grants a read-only mapping of the entropy page.
+        let word = unsafe { ENTROPY_DATA.read_volatile() };
+        (word & (1 << 31) != 0).then_some(word)
+    }
+
     fn seed() -> Option<u64> {
         let mut bytes = [0; 8];
-        // os-image --network-service grants a read-only mapping of the entropy page.
         for chunk in bytes.chunks_mut(3) {
-            let word = unsafe { ENTROPY_DATA.read_volatile() };
-            if word & (1 << 31) == 0 {
-                return None;
-            }
-            chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+            chunk.copy_from_slice(&entropy_word()?.to_le_bytes()[..chunk.len()]);
         }
         Some(u64::from_le_bytes(bytes))
+    }
+
+    fn port_entropy() -> Result<u16, u32> {
+        entropy_word().map(|word| word as u16).ok_or(EAGAIN)
     }
 
     fn instant(micros: u64) -> Instant {
@@ -75,7 +80,7 @@ mod guest {
         let export = TcpExport::new(interface, device, &mut storage, rx, tx)
             .with_additional_tcp_binding(link_local.into(), link_local_rx, link_local_tx)
             .with_additional_tcp_binding(ipv4.into(), ipv4_rx, ipv4_tx)
-            .with_udp(udp)
+            .with_udp(udp, port_entropy)
             .with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
         let mut input = [0; FRAME_BYTES];

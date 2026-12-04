@@ -105,10 +105,11 @@ pub(crate) struct Sessions<'a> {
     entries: [Entry<'a>; UDP_SESSIONS],
     next: u32,
     next_bind: u32,
+    port_entropy: fn() -> Result<u16, u32>,
 }
 
 impl<'a> Sessions<'a> {
-    pub fn new(sockets: &mut SocketSet<'a>, buffers: &'a mut UdpBuffers) -> Self {
+    pub fn new(sockets: &mut SocketSet<'a>, buffers: &'a mut UdpBuffers, port_entropy: fn() -> Result<u16, u32>) -> Self {
         let mut ingress = buffers.ingress.iter_mut().zip(&mut buffers.ingress_meta);
         let mut receive = buffers.rx.iter_mut().zip(&mut buffers.rx_meta);
         let mut transmit = buffers.tx.iter_mut().zip(&mut buffers.tx_meta);
@@ -126,7 +127,7 @@ impl<'a> Sessions<'a> {
                 broadcast: false, reuseaddr: false, bind_order: 0, local: IpListenEndpoint::default(), peer: None,
             }
         });
-        Self { entries, next: 1, next_bind: 1 }
+        Self { entries, next: 1, next_bind: 1, port_entropy }
     }
 
     fn find(&self, id: u32) -> Result<&Entry<'a>, u32> {
@@ -223,7 +224,8 @@ impl<'a> Sessions<'a> {
                 && !(reuseaddr && other.reuseaddr)
         });
         let port = if port == 0 {
-            (FIRST_EPHEMERAL..FIRST_EPHEMERAL + UDP_SESSIONS as u16)
+            let start = FIRST_EPHEMERAL | (self.port_entropy)()?;
+            (start..=u16::MAX).chain(FIRST_EPHEMERAL..start)
                 .find(|port| !busy(*port, false)).ok_or(EADDRINUSE)?
         } else if busy(port, entry.reuseaddr) {
             return Err(EADDRINUSE);
@@ -347,5 +349,54 @@ impl<'a> Sessions<'a> {
         let family = entry.family;
         entry.receive.dequeue_with(|metadata, bytes| deliver(family.wire_endpoint(metadata.endpoint), bytes))
             .map_err(|_| EAGAIN)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::iface::SocketStorage;
+
+    #[test]
+    fn automatic_bind_wraps_and_respects_address_families() {
+        let mut storage = [SocketStorage::EMPTY; UDP_SESSIONS];
+        let mut buffers = UdpBuffers::new();
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut sessions = Sessions::new(&mut sockets, &mut buffers, || Ok(u16::MAX));
+        let ipv4 = wildcard(IpVersion::Ipv4);
+        let ipv6 = wildcard(IpVersion::Ipv6);
+
+        let fixed = sessions.allocate(IpVersion::Ipv4, 1).unwrap();
+        sessions.reuseaddr(fixed, Some(true)).unwrap();
+        sessions.bind(&mut sockets, fixed, ipv4, u16::MAX).unwrap();
+
+        let automatic = sessions.allocate(IpVersion::Ipv4, 1).unwrap();
+        sessions.reuseaddr(automatic, Some(true)).unwrap();
+        sessions.bind(&mut sockets, automatic, ipv4, 0).unwrap();
+        assert_eq!(sessions.local(automatic).unwrap().port, FIRST_EPHEMERAL);
+
+        let native_ipv6 = sessions.allocate(IpVersion::Ipv6, 1).unwrap();
+        sessions.bind(&mut sockets, native_ipv6, ipv6, 0).unwrap();
+        assert_eq!(sessions.local(native_ipv6).unwrap().port, u16::MAX);
+
+        let dual_stack = sessions.allocate(IpVersion::Ipv6, 1).unwrap();
+        sessions.v6only(dual_stack, Some(false)).unwrap();
+        sessions.bind(&mut sockets, dual_stack, ipv6, 0).unwrap();
+        assert_eq!(sessions.local(dual_stack).unwrap().port, FIRST_EPHEMERAL + 1);
+    }
+
+    #[test]
+    fn entropy_failure_leaves_the_socket_unbound() {
+        let mut storage = [SocketStorage::EMPTY; UDP_SESSIONS];
+        let mut buffers = UdpBuffers::new();
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut sessions = Sessions::new(&mut sockets, &mut buffers, || Err(EAGAIN));
+        let socket = sessions.allocate(IpVersion::Ipv4, 1).unwrap();
+        let address = wildcard(IpVersion::Ipv4);
+
+        assert_eq!(sessions.bind(&mut sockets, socket, address, 0), Err(EAGAIN));
+        assert_eq!(sessions.local(socket).unwrap().port, 0);
+        sessions.bind(&mut sockets, socket, address, FIRST_EPHEMERAL).unwrap();
+        assert_eq!(sessions.local(socket).unwrap().port, FIRST_EPHEMERAL);
     }
 }

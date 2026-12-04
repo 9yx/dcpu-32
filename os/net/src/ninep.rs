@@ -126,8 +126,8 @@ impl<'a, D: Device> TcpExport<'a, D> {
     }
 
     /// Enable UDP in the same socket set. Storage must include UDP_SESSIONS extra slots.
-    pub fn with_udp(mut self, buffers: &'a mut UdpBuffers) -> Self {
-        self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers));
+    pub fn with_udp(mut self, buffers: &'a mut UdpBuffers, port_entropy: fn() -> Result<u16, u32>) -> Self {
+        self.udp = Some(UdpSessions::new(&mut self.sessions.sockets, buffers, port_entropy));
         self
     }
 
