@@ -349,6 +349,16 @@ impl Signals {
         Ok(())
     }
 
+    pub(super) fn process_masks(&self) -> [u32; 4] {
+        let mut ignored = 0;
+        let mut caught = 0;
+        for (index, action) in self.actions.iter().enumerate() {
+            if action.handler == SIG_IGN { ignored |= 1 << index; }
+            if action.handler > SIG_IGN { caught |= 1 << index; }
+        }
+        [self.pending(), self.mask, ignored, caught]
+    }
+
     fn pending(&self) -> u32 {
         self.pending | self.queued.mask
     }

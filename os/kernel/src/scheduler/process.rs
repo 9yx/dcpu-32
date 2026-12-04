@@ -145,11 +145,12 @@ fn process_detail(task: &Task) -> ProcessDetail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchArguments {
     bytes: [u8; ARGUMENT_BYTES],
+    pub(crate) range: [u32; 2],
     len: usize,
 }
 
 impl LaunchArguments {
-    pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], len: 0 };
+    pub const EMPTY: Self = Self { bytes: [0; ARGUMENT_BYTES], range: [0; 2], len: 0 };
 
     pub(crate) fn capture(bytes: &[u8]) -> Self {
         let mut arguments = Self::EMPTY;
@@ -214,27 +215,120 @@ impl Kernel {
         task.frame.complete(0, 0, [bytes.len() as u32, 0, 0, 0]);
     }
 
+    pub(super) fn proc_accounting(&mut self, caller: usize, pid: u32, address: u32,
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
+        use dcpu32_os_abi::process::ProcessAccounting;
+        let result = (|| {
+            let viewer = self.proc_viewer(caller)?;
+            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let task = &self.tasks[slot];
+            let reader = self.tasks[viewer].user_ids.effective;
+            if !listed(task) || !visible_to(task, reader) { return Err(ESRCH); }
+            let mut pages = [0; 2];
+            if !matches!(task.state, State::Zombie(_)) {
+                transfer(BufferOperation::ProcessPageCounts { root: task.frame.root, output: &mut pages })?;
+            }
+            let session = task.membership.session;
+            let (terminal, foreground) = if let Some(tty) = self.terminal_sessions.iter()
+                .flatten().find(|tty| tty.session == session) {
+                (tty.terminal, tty.foreground as i32)
+            } else if session == CONSOLE_SESSION && self.tasks[0].alive() {
+                (2, self.foreground_group as i32)
+            } else { (0, -1) };
+            let argv = if reader == 0 || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
+                self.arguments[slot].launch.range
+            } else { [0; 2] };
+            let record = ProcessAccounting {
+                cpu_micros: task.cpu_times.counters(), start_micros: task.started_us,
+                mapped_pages: pages[0], resident_pages: pages[1],
+                threads: self.tasks[..self.slot_end].iter().filter(|t| t.process_id == pid && t.alive()).count().max(1) as u32,
+                terminal, foreground, rt_priority: u32::from(task.scheduling.priority),
+                policy: task.scheduling.policy as u32,
+                exit_code: if let State::Zombie(status) = task.state { status.encoded() } else { 0 },
+                signal_masks: task.signals.process_masks(), argv,
+            };
+            // ProcessAccounting has no padding and the guest uses this same ABI.
+            let bytes = unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&record).cast(), core::mem::size_of_val(&record)) };
+            transfer(BufferOperation::WriteUser { root: self.tasks[caller].frame.root, address, bytes })
+        })();
+        match result {
+            Ok(()) => self.tasks[caller].frame.complete(0, 0, [0; 4]),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+
+    pub(super) fn proc_map(&mut self, caller: usize, pid: u32, page: u32,
+                          transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
+        let result = (|| {
+            let viewer = self.proc_viewer(caller)?;
+            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let target = &self.tasks[slot];
+            let reader = self.tasks[viewer].user_ids.effective;
+            if reader != 0 && self.tasks[viewer].process_id != pid && argument_owner(target) != Some(reader) {
+                return Err(ESRCH);
+            }
+            let mut run = [0; 4];
+            if !matches!(target.state, State::Zombie(_)) {
+                transfer(BufferOperation::NextUserMap { root: target.frame.root, page, output: &mut run })?;
+            }
+            Ok(run)
+        })();
+        match result {
+            Ok(run) => self.tasks[caller].frame.complete(0, 0, run),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+
+    pub(super) fn proc_cmdline(&mut self, caller: usize, pid: u32, address: u32, capacity: u32,
+                              offset: u32, transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
+        let result = (|| {
+            let viewer = self.proc_viewer(caller)?;
+            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let target = &self.tasks[slot];
+            let reader = self.tasks[viewer].user_ids.effective;
+            let args = &self.arguments[slot];
+            if reader != 0 && self.tasks[viewer].process_id != pid &&
+                (args.owner != Some(reader) || argument_owner(target) != Some(reader)) {
+                return Err(ESRCH);
+            }
+            if matches!(target.state, State::Zombie(_)) { return Ok(0); }
+            let [start, length] = args.launch.range;
+            let count = length.saturating_sub(offset).min(capacity).min(dcpu32_os_abi::IO_BUFFER_MAX as u32);
+            if count != 0 {
+                transfer(BufferOperation::Copy(super::BufferCopy {
+                    source_root: target.frame.root, source: start.checked_add(offset).ok_or(EINVAL)?,
+                    destination_root: self.tasks[caller].frame.root, destination: address, len: count,
+                }))?;
+            }
+            Ok(count)
+        })();
+        match result {
+            Ok(count) => self.tasks[caller].frame.complete(0, 0, [count, 0, 0, 0]),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+
+    pub(super) fn proc_viewer(&self, caller: usize) -> Result<usize, u32> {
+        if !self.is_service(caller) { return Ok(caller); }
+        if caller != ARCHIVE_SLOT { return Err(EPERM); }
+        self.reply_owner[SERVER].filter(|&viewer| {
+            self.reply_owner[caller] == Some(SERVER)
+                && self.tasks[SERVER].state == State::AwaitingReply
+                && !self.is_service(viewer)
+                && self.tasks[viewer].state == State::AwaitingReply
+        }).ok_or(EPERM)
+    }
+
     pub(super) fn snapshot_processes(
         &mut self, caller: usize, address: u32, capacity: usize, version: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        let viewer = if caller == ARCHIVE_SLOT && self.is_service(caller) {
-            if version != SNAPSHOT_WITH_GROUPS {
-                return self.tasks[caller].error(EPERM);
-            }
-            // Only the archive exchange nested inside a live POSIX call may
-            // borrow the application's process visibility.
-            let Some(viewer) = self.reply_owner[SERVER].filter(|&viewer| {
-                self.reply_owner[caller] == Some(SERVER)
-                    && self.tasks[SERVER].state == State::AwaitingReply
-                    && !self.is_service(viewer)
-                    && self.tasks[viewer].state == State::AwaitingReply
-            }) else {
-                return self.tasks[caller].error(EPERM);
-            };
-            viewer
-        } else {
-            caller
+        if caller == ARCHIVE_SLOT && self.is_service(caller) && version != SNAPSHOT_WITH_GROUPS {
+            return self.tasks[caller].error(EPERM);
+        }
+        let viewer = match self.proc_viewer(caller) {
+            Ok(viewer) => viewer,
+            Err(error) => return self.tasks[caller].error(error),
         };
         if capacity > MAX_TASKS {
             return self.tasks[caller].error(EINVAL);

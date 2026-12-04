@@ -423,7 +423,9 @@ impl Kernel {
         }
     }
 
-    pub fn set_boot_client_start(&mut self, start: u32) {
+    pub fn set_boot_client_start(&mut self, start: u32, argv: [u32; 2]) {
+        self.arguments[CLIENT].launch.range = argv;
+        self.arguments[CLIENT].owner = process::argument_owner(&self.tasks[CLIENT]);
         self.tasks[CLIENT].frame.regs[A] = start;
     }
 
@@ -1351,6 +1353,32 @@ impl Kernel {
                 }) {
                     Ok(()) => task.frame.complete(0, 0, [0; 4]),
                     Err(error) => task.error(error),
+                }
+            }
+            (process_abi::MEMORY_PAGES, caller) => {
+                let mut pages = [0; 2];
+                match transfer(BufferOperation::MemoryPages(&mut pages)) {
+                    Ok(()) => self.tasks[caller].frame.complete(0, 0, [pages[0], pages[1], 0, 0]),
+                    Err(error) => self.tasks[caller].error(error),
+                }
+            }
+            (process_abi::PROC_ACCOUNTING, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                self.proc_accounting(caller, frame.regs[A], frame.regs[B], &mut transfer);
+            }
+            (process_abi::PROC_MAP, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                self.proc_map(caller, frame.regs[A], frame.regs[B], &mut transfer);
+            }
+            (process_abi::PROC_CMDLINE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                let [address, capacity, offset, _] = frame.payload();
+                self.proc_cmdline(caller, frame.regs[A], address, capacity, offset, &mut transfer);
+            }
+            (process_abi::PROC_VIEWER, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                match self.proc_viewer(caller) {
+                    Ok(viewer) => {
+                        let pid = self.tasks[viewer].process_id;
+                        self.tasks[caller].frame.complete(0, 0, [pid, 0, 0, 0]);
+                    }
+                    Err(error) => self.tasks[caller].error(error),
                 }
             }
             (process_abi::SNAPSHOT, caller) if !self.is_service(caller)

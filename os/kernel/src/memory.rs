@@ -182,8 +182,20 @@ impl ForkMemory {
                 self.write_user(root, address, &replacement.to_le_bytes())
             }
             BufferOperation::WriteUser { root, address, bytes } => self.write_user(root, address, bytes),
+            BufferOperation::NextUserMap { root, page, output } => {
+                *output = ram.next_user_map(root, page, &self.frames)?;
+                Ok(())
+            }
+            BufferOperation::MemoryPages(output) => {
+                *output = self.frames.memory_pages();
+                Ok(())
+            }
+            BufferOperation::ProcessPageCounts { root, output } => {
+                *output = ram.user_page_counts(root)?;
+                Ok(())
+            }
             BufferOperation::CountUserPages { root, output } => {
-                *output = ram.user_pages(root)?;
+                *output = ram.user_page_counts(root)?[0];
                 Ok(())
             }
             BufferOperation::SharedMappingLeases { root, address, length, invalidate, output } => {
@@ -554,9 +566,55 @@ impl Ram {
         Ok(address)
     }
 
-    fn user_pages(&self, root: u32) -> Result<u32, u32> {
+    fn next_user_map(&self, root: u32, mut page: u32, frames: &FramePool) -> Result<[u32; 4], u32> {
         let root = self.frame(root)?;
-        let mut pages = 0;
+        let mut run = [0; 4];
+        let mut backing = 0;
+        while page < ENTRIES * ENTRIES {
+            let directory = page / ENTRIES;
+            let pde = unsafe { self.word(root + directory * 4).read() };
+            if pde == 0 {
+                if run[1] != 0 { break; }
+                page = (directory + 1) * ENTRIES;
+                continue;
+            }
+            if pde & !FRAME != 1 { return Err(EFAULT); }
+            let table = self.frame(pde & FRAME)?;
+            let tags = frames.grant_table(table);
+            while page / ENTRIES == directory {
+                let index = page % ENTRIES;
+                let pte = unsafe { self.word(table + 4 * index).read() };
+                if pte & 0x11 != 0x11 && !file_end(pte) {
+                    if run[1] != 0 { return Ok(run); }
+                } else {
+                    let grant = self.grant(tags, index);
+                    let lease = if file_end(pte) { pte / PAGE } else { grant.lease() };
+                    let shared = lease != 0 || grant.is_anonymous_alias() || frames.shared_refs(pte & FRAME) != 0;
+                    let mut flags = (pte >> 1) & 7;
+                    if grant.wants_write() { flags |= vm::PROT_WRITE; }
+                    if shared { flags |= 8; }
+                    let offset = grant.file_offset();
+                    if run[1] == 0 {
+                        run = [page, page + 1, flags, offset];
+                        backing = lease;
+                    } else if flags != run[2] || backing != lease ||
+                        (lease != 0 && u64::from(offset) != u64::from(run[3]) + u64::from(page - run[0]) * u64::from(PAGE)) {
+                        return Ok(run);
+                    } else { run[1] = page + 1; }
+                }
+                page += 1;
+            }
+        }
+        Ok(run)
+    }
+
+    fn user_pages(&self, root: u32) -> Result<u32, u32> {
+        Ok(self.user_page_counts(root)?[0])
+    }
+
+    fn user_page_counts(&self, root: u32) -> Result<[u32; 2], u32> {
+        let root = self.frame(root)?;
+        let mut pages = [0; 2];
         for index in 0..ENTRIES {
             let entry = unsafe { self.word(root + index * 4).read() };
             if entry == 0 {
@@ -569,7 +627,9 @@ impl Ram {
             for index in 0..ENTRIES {
                 let pte = unsafe { self.word(table + index * 4).read() };
                 // Present user mappings consume address space even with PROT_NONE.
-                pages += u32::from(pte & 0x11 == 0x11 || file_end(pte));
+                let resident = pte & 0x11 == 0x11;
+                pages[0] += u32::from(resident || file_end(pte));
+                pages[1] += u32::from(resident);
             }
         }
         Ok(pages)

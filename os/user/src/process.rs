@@ -7,6 +7,43 @@ use dcpu32_os_abi::process::{
     SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 
+#[cfg(target_arch = "dcpu32")]
+pub fn proc_viewer() -> Result<u32, u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_VIEWER, 0, [0; 4]);
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn memory_pages() -> Result<[u32; 2], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::MEMORY_PAGES, 0, [0; 4]);
+    if reply.status == 0 { Ok([reply.words[0], reply.words[1]]) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn proc_accounting(pid: u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32> {
+    let mut record = dcpu32_os_abi::process::ProcessAccounting::default();
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_ACCOUNTING, pid,
+        [core::ptr::from_mut(&mut record) as u32, 0, 0, 0]);
+    if reply.status == 0 { Ok(record) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn proc_map(pid: u32, page: u32) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_MAP, pid, [page, 0, 0, 0]);
+    if reply.status == 0 { Ok(reply.words) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn proc_cmdline(pid: u32, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
+    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_CMDLINE, pid,
+        [output.as_mut_ptr() as u32, output.len() as u32, offset, 0]);
+    if reply.status != 0 { return Err(reply.words[0]); }
+    let count = reply.words[0] as usize;
+    if count > output.len() { return Err(crate::EIO); }
+    Ok(count)
+}
+
 /// Read the available prefix of the original argv with NUL separators.
 /// The final argument may be incomplete. The returned length can be zero.
 #[cfg(target_arch = "dcpu32")]

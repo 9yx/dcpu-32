@@ -77,8 +77,8 @@ fn build_with_clients(
     let kernel = layout(kernel).map_err(|e| format!("kernel: {e}"))?;
     let client = layout(client).map_err(|e| format!("client: {e}"))?;
     let server = layout(server).map_err(|e| format!("server: {e}"))?;
-    let start = if let Some(Launch { argv, envp }) = launch {
-        let text = argv.iter().chain(envp).map(|string| string.len() + 1).sum();
+    let start = if let Some(Launch { argv, envp }) = launch.as_ref() {
+        let text = argv.iter().chain(envp.iter()).map(|string| string.len() + 1).sum();
         if exec_argument_bytes(text, argv.len() + envp.len()) > ARG_MAX {
             return Err(format!("client arguments and environment exceed {ARG_MAX} bytes"));
         }
@@ -183,6 +183,12 @@ fn build_with_clients(
     board.load_ram(BOOT_FREE_RAM, &free.to_le_bytes())?;
     if let Some(start) = start {
         board.load_ram(BOOT_CLIENT_START, &start.block_va.to_le_bytes())?;
+        if let Some(launch) = launch.filter(|l| !l.argv.is_empty()) {
+            let base = dcpu32_os_abi::BOOT_CLIENT_ARGV;
+            board.load_ram(base, &start.bytes[16..20])?; // argv[0] from the validated start block
+            let length: usize = launch.argv.iter().map(|arg| arg.len() + 1).sum();
+            board.load_ram(base + 4, &(length as u32).to_le_bytes())?;
+        }
     }
     let services = u32::from(isolated_archive) * BOOT_ARCHIVE
         | u32::from(isolated_graphics) * BOOT_GRAPHICS

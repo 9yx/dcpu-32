@@ -32,6 +32,8 @@ pub const BOOT_FREE_RAM: u32 = BOOT_TASK_COUNT + 4;
 pub const BOOT_SERVICES: u32 = BOOT_FREE_RAM + 4;
 /// Optional startup-block virtual address for the first client, zero for legacy entry.
 pub const BOOT_CLIENT_START: u32 = process::BOOT_NAMES + (MAX_BOOT_TASKS * process::NAME_BYTES) as u32;
+/// Virtual start and byte length of the boot client's argv text (excluding envp).
+pub const BOOT_CLIENT_ARGV: u32 = BOOT_CLIENT_START + 4;
 pub const BOOT_ARCHIVE: u32 = 1;
 pub const BOOT_GRAPHICS: u32 = 2;
 pub const BOOT_NETWORK: u32 = 4;

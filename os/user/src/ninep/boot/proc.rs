@@ -4,9 +4,9 @@ use core::{cell::RefCell, fmt::{self, Write}};
 
 use super::{DirectoryEntry, Qid, Stat, StatFs, Tree};
 use crate::{
-    dirent::{DT_DIR, DT_REG},
+    dirent::{DT_DIR, DT_REG, DT_LNK},
     process::{ProcessStatus, MAX_TASKS},
-    stat::{S_IFDIR, S_IFREG},
+    stat::{S_IFDIR, S_IFREG, S_IFLNK},
     EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, EROFS, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_SEARCH, O_TRUNC,
 };
 
@@ -22,17 +22,37 @@ pub enum ProcNode {
     Root,
     Process(u32),
     Status(u32),
+    Maps(u32),
+    Stat(u32),
+    Cmdline(u32),
+    SelfLink,
+    CpuInfo,
+    MemInfo,
 }
 
-pub(super) struct ProcExport<'a>(
-    pub(super) Option<(Snapshot, RefCell<&'a mut SnapshotRows>)>,
-);
+pub(super) struct ProcSources<'a> {
+    pub snapshot: Snapshot,
+    pub accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
+    pub rows: RefCell<&'a mut SnapshotRows>,
+    pub map: fn(u32, u32) -> Result<[u32; 4], u32>,
+    pub cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
+    pub viewer: fn() -> Result<u32, u32>,
+    pub memory: fn() -> Result<[u32; 2], u32>,
+}
+
+pub(super) struct ProcExport<'a>(pub(super) Option<ProcSources<'a>>);
+
+const ROOT_FILES: &[(&[u8], ProcNode, u8)] = &[
+    (b"self", ProcNode::SelfLink, DT_LNK),
+    (b"cpuinfo", ProcNode::CpuInfo, DT_REG),
+    (b"meminfo", ProcNode::MemInfo, DT_REG),
+];
 
 impl ProcExport<'_> {
     fn with_snapshot<T>(&self, visit: impl FnOnce(&mut [ProcessStatus]) -> Result<T, u32>) -> Result<T, u32> {
-        let (snapshot, rows) = self.0.as_ref().ok_or(ENOENT)?;
-        let mut rows = rows.borrow_mut();
-        let count = snapshot(rows.as_mut_slice())?;
+        let sources = self.0.as_ref().ok_or(ENOENT)?;
+        let mut rows = sources.rows.borrow_mut();
+        let count = (sources.snapshot)(rows.as_mut_slice())?;
         visit(rows.get_mut(..count).ok_or(EIO)?)
     }
 
@@ -42,8 +62,8 @@ impl ProcExport<'_> {
 
     fn check(&self, node: ProcNode) -> Result<(), u32> {
         match node {
-            ProcNode::Root => Ok(()),
-            ProcNode::Process(pid) | ProcNode::Status(pid) => self.status(pid).map(|_| ()),
+            ProcNode::Root | ProcNode::SelfLink | ProcNode::CpuInfo | ProcNode::MemInfo => Ok(()),
+            ProcNode::Process(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
         }
     }
 }
@@ -58,6 +78,7 @@ impl Tree for ProcExport<'_> {
     fn walk(&mut self, node: ProcNode, name: &[u8]) -> Result<ProcNode, u32> {
         match node {
             ProcNode::Root => {
+                if let Some((_, node, _)) = ROOT_FILES.iter().find(|e| e.0 == name) { return Ok(*node); }
                 if !matches!(name.first(), Some(b'1'..=b'9')) || !name.iter().all(u8::is_ascii_digit) {
                     return Err(ENOENT);
                 }
@@ -69,20 +90,26 @@ impl Tree for ProcExport<'_> {
                 self.status(pid)?;
                 match name {
                     b".." => Ok(ProcNode::Root),
+                    b"stat" => Ok(ProcNode::Stat(pid)),
+                    b"maps" => Ok(ProcNode::Maps(pid)),
+                    b"cmdline" => Ok(ProcNode::Cmdline(pid)),
                     b"status" => Ok(ProcNode::Status(pid)),
                     _ => Err(ENOENT),
                 }
             }
-            ProcNode::Status(pid) => {
-                self.status(pid)?;
-                Err(ENOTDIR)
-            }
+            other => { self.check(other)?; Err(ENOTDIR) }
         }
     }
 
     fn qid(&self, node: ProcNode) -> Qid {
         let (kind, path) = match node {
             ProcNode::Root => (DT_DIR, 0),
+            ProcNode::Stat(pid) => (DT_REG, (1 << 37) | u64::from(pid)),
+            ProcNode::Maps(pid) => (DT_REG, (1 << 36) | u64::from(pid)),
+            ProcNode::Cmdline(pid) => (DT_REG, (1 << 35) | u64::from(pid)),
+            ProcNode::SelfLink => (DT_LNK, 1 << 34),
+            ProcNode::CpuInfo => (DT_REG, (1 << 34) + 1),
+            ProcNode::MemInfo => (DT_REG, (1 << 34) + 2),
             ProcNode::Process(pid) => (DT_DIR, u64::from(pid) << 1),
             ProcNode::Status(pid) => (DT_REG, (u64::from(pid) << 1) | 1),
         };
@@ -90,7 +117,11 @@ impl Tree for ProcExport<'_> {
     }
 
     fn stat(&self, node: ProcNode) -> Stat {
-        let mode = if matches!(node, ProcNode::Status(_)) { S_IFREG | 0o444 } else { S_IFDIR | 0o555 };
+        let mode = match node {
+            ProcNode::SelfLink => S_IFLNK | 0o777,
+            ProcNode::Root | ProcNode::Process(_) => S_IFDIR | 0o555,
+            _ => S_IFREG | 0o444,
+        };
         Stat::device(PROC_DEVICE, self.qid(node).path, mode)
     }
 
@@ -107,14 +138,21 @@ impl Tree for ProcExport<'_> {
         })
     }
 
-    fn read_link(&mut self, node: ProcNode, _output: &mut [u8]) -> Result<usize, u32> {
+    fn read_link(&mut self, node: ProcNode, output: &mut [u8]) -> Result<usize, u32> {
         self.check(node)?;
-        Err(EINVAL)
+        if !matches!(node, ProcNode::SelfLink) { return Err(EINVAL); }
+        let pid = (self.0.as_ref().ok_or(ENOENT)?.viewer)()?;
+        let mut name = [0; 10];
+        let mut writer = Bytes(&mut name);
+        write!(writer, "{pid}").map_err(|_| EIO)?;
+        let count = output.len().min(10 - writer.0.len());
+        output[..count].copy_from_slice(&name[..count]);
+        Ok(count)
     }
 
     fn open(&mut self, node: ProcNode, flags: u32) -> Result<(), u32> {
         self.check(node)?;
-        let directory = !matches!(node, ProcNode::Status(_));
+        let directory = matches!(node, ProcNode::Root | ProcNode::Process(_));
         if !directory && flags & (O_DIRECTORY | O_SEARCH) != 0 {
             return Err(ENOTDIR);
         }
@@ -125,15 +163,61 @@ impl Tree for ProcExport<'_> {
     }
 
     fn read(&mut self, node: ProcNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
-        let ProcNode::Status(pid) = node else {
-            self.check(node)?;
-            return Err(EISDIR);
-        };
-        let mut bytes = [0; 256];
+
+        if let ProcNode::Maps(pid) = node {
+            let next_map = self.0.as_ref().ok_or(ENOENT)?.map;
+            let mut page = 0;
+            let mut skip = offset;
+            let mut copied = 0;
+            while copied < output.len() {
+                let [start, end, flags, file_offset] = next_map(pid, page)
+                    .map_err(|e| if e == crate::ESRCH { ENOENT } else { e })?;
+                if end == 0 { break; }
+                if start < page || end <= start { return Err(EIO); }
+                page = end;
+                let mut line = [0; 64];
+                let mut writer = Bytes(&mut line);
+                let bytes = u64::from(dcpu32_os_abi::vm::PAGE_SIZE);
+                writeln!(writer, "{:08x}-{:08x} {}{}{}{} {file_offset:08x} 00:00 0",
+                         u64::from(start) * bytes, u64::from(end) * bytes,
+                         if flags & 1 != 0 { 'r' } else { '-' }, if flags & 2 != 0 { 'w' } else { '-' },
+                         if flags & 4 != 0 { 'x' } else { '-' }, if flags & 8 != 0 { 's' } else { 'p' })
+                    .map_err(|_| EIO)?;
+                let len = 64 - writer.0.len();
+                let from = skip.min(len as u64) as usize;
+                skip -= from as u64;
+                let n = (len - from).min(output.len() - copied);
+                output[copied..copied + n].copy_from_slice(&line[from..from+n]);
+                copied += n;
+            }
+            return Ok(copied);
+        }
+        if let ProcNode::Cmdline(pid) = node {
+            return (self.0.as_ref().ok_or(ENOENT)?.cmdline)(pid, offset, output)
+                .map_err(|e| if e == crate::ESRCH { ENOENT } else { e });
+        }
+        let mut bytes = [0; 768];
         let length = {
             let capacity = bytes.len();
             let mut writer = Bytes(&mut bytes);
-            render_status(&mut writer, self.status(pid)?).map_err(|_| EIO)?;
+            match node {
+                ProcNode::Stat(pid) => {
+                    let row = self.status(pid)?;
+                    let accounting = (self.0.as_ref().ok_or(ENOENT)?.accounting)(pid)
+                        .map_err(|error| if error == crate::ESRCH { ENOENT } else { error })?;
+                    render_stat(&mut writer, row, accounting)
+                }
+                ProcNode::Status(pid) => render_status(&mut writer, self.status(pid)?),
+                ProcNode::CpuInfo => writer.write_str("processor\t: 0\nmodel name\t: DCPU-32\n"),
+                ProcNode::MemInfo => {
+                    let [total, free] = (self.0.as_ref().ok_or(ENOENT)?.memory)()?;
+                    let kib = dcpu32_os_abi::vm::PAGE_SIZE / 1024;
+                    write!(writer, "MemTotal: {total:8} kB\nMemFree:  {free:8} kB\n",
+                           total = total * kib, free = free * kib)
+                }
+                ProcNode::SelfLink => return Err(EINVAL),
+                dir => { self.check(dir)?; return Err(EISDIR); }
+            }.map_err(|_| EIO)?;
             capacity - writer.0.len()
         };
         let start = offset.min(length as u64) as usize;
@@ -155,24 +239,58 @@ impl Tree for ProcExport<'_> {
                         qid: self.qid(ProcNode::Process(row.pid)), next: u64::from(row.pid),
                         kind: DT_DIR, name: &name[..length],
                     }) {
-                        break;
+                        return Ok(());
                     }
+                }
+                for (i, &(name, node, kind)) in ROOT_FILES.iter().enumerate() {
+                    let next = (1u64 << 32) + i as u64;
+                    if next > offset && !emit(DirectoryEntry { qid: self.qid(node), next, kind, name }) { break; }
                 }
                 Ok(())
             })?,
             ProcNode::Process(pid) => {
                 self.status(pid)?;
-                if offset == 0 {
-                    emit(DirectoryEntry { qid: self.qid(ProcNode::Status(pid)), next: 1, kind: DT_REG, name: b"status" });
+                for (i, (child, name)) in [(ProcNode::Status(pid), b"status".as_slice()),
+                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat")].into_iter().enumerate() {
+                    let next = i as u64 + 1;
+                    if next > offset && !emit(DirectoryEntry { qid: self.qid(child), next, kind: DT_REG, name }) { break; }
                 }
             }
-            ProcNode::Status(pid) => {
-                self.status(pid)?;
-                return Err(ENOTDIR);
-            }
+            other => { self.check(other)?; return Err(ENOTDIR); }
         }
         Ok(())
     }
+}
+
+fn render_stat(output: &mut impl Write, row: ProcessStatus, usage: dcpu32_os_abi::process::ProcessAccounting) -> fmt::Result {
+    use dcpu32_os_abi::{CLK_TCK, RLIM_INFINITY, signal::SIGCHLD, vm::PAGE_SIZE};
+    write!(output, "{} (", row.pid)?;
+    for byte in row.command.into_iter().take_while(|&b| b != 0) {
+        output.write_char(if byte.is_ascii() { char::from(byte) } else { '?' })?;
+    }
+    write!(output, ") {}", char::from(row.state))?;
+    // Indices follow the Linux field numbers. Unavailable counters stay zero.
+    let mut field = [0i64; 53];
+    field[4..9].copy_from_slice(&[row.parent.into(), row.pgid.into(), row.sid.into(),
+                                  usage.terminal.into(), usage.foreground.into()]);
+    let ticks = |micros: u64| (micros / (1_000_000 / CLK_TCK as u64)) as i64;
+    field[14..18].copy_from_slice(&usage.cpu_micros.map(ticks));
+    field[18] = if usage.policy == 0 { 20 + i64::from(row.nice) } else { -1 - i64::from(usage.rt_priority) };
+    field[19] = row.nice.into();
+    field[20] = usage.threads.into();
+    field[22] = ticks(usage.start_micros);
+    field[23] = i64::from(usage.mapped_pages) * i64::from(PAGE_SIZE);
+    field[24] = usage.resident_pages.into();
+    field[25] = RLIM_INFINITY.into();
+    field[31..35].copy_from_slice(&usage.signal_masks.map(i64::from));
+    field[38] = SIGCHLD.into();
+    field[40] = usage.rt_priority.into();
+    field[41] = usage.policy.into();
+    field[48] = usage.argv[0].into();
+    field[49] = field[48] + i64::from(usage.argv[1]);
+    field[52] = usage.exit_code.into();
+    for value in &field[4..] { write!(output, " {value}")?; }
+    writeln!(output)
 }
 
 fn render_status(output: &mut impl Write, row: ProcessStatus) -> fmt::Result {

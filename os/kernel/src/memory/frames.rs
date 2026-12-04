@@ -108,6 +108,14 @@ impl FramePool {
         self.shared_refs(frame) <= 1 && !self.dma_page(frame)
     }
 
+    pub fn memory_pages(&self) -> [u32; 2] {
+        let reserved: u32 = dcpu32_os_abi::vm::VIRTIO_WINDOWS.iter().enumerate()
+            .filter(|(i, _)| self.dma_reserved & (1 << i) != 0)
+            .map(|(_, &(_, start, end))| (end / PAGE).min(self.end).saturating_sub(start / PAGE))
+            .sum();
+        [self.end.saturating_sub(self.first) - reserved, self.available]
+    }
+
     pub fn available(&self) -> u32 {
         self.available
     }

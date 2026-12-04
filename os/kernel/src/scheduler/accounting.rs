@@ -27,6 +27,10 @@ impl CpuTimes {
         Self { limit: CpuLimit { warned: false, ..self.limit }, ..Self::ZERO }
     }
 
+    pub(super) fn counters(self) -> [u64; 4] {
+        [self.user, self.system, self.children_user, self.children_system]
+    }
+
     pub(super) fn total_us(self) -> u64 {
         self.user.saturating_add(self.system)
     }

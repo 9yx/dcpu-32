@@ -329,7 +329,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/archive-ipc.bin" --archive "$(BINS)/archive-server"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/init" "$(BINS)/archive-ipc-probe" "$(OUT)/tmpfs-9p-ipc.bin" --archive "$(BINS)/tmpfs-9p-server"
 	python3 tests/archive-ipc.py "$(EMU)" "$(OUT)/archive-ipc.bin" "$(OUT)/tmpfs-9p-ipc.bin"
-	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/archive-posix-probe" "$(BINS)/posix-server-9p" "$(OUT)/archive-posix.bin" --archive "$(BINS)/archive-server"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/archive-posix-probe" "$(BINS)/posix-server-9p" "$(OUT)/archive-posix.bin" --archive "$(BINS)/archive-server" --arg proc-probe --env PRIVATE=hidden
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/archive-failed.bin" --archive "$(BINS)/init"
 	python3 tests/archive-posix.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(OUT)/archive-posix.bin" "$(OUT)/archive-failed.bin" "$(BINS)/cat"
 	python3 tests/preemption.py "$(EMU)" "$(OUT)/system.bin"

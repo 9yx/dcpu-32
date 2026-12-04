@@ -185,7 +185,11 @@ pub(super) fn load(
         Ok(())
     })?;
     let argv = &args[EXEC_ARG_HEADER_BYTES..EXEC_ARG_HEADER_BYTES + argument_bytes];
-    Ok((pc, LaunchArguments::capture(argv)))
+    let mut arguments = LaunchArguments::capture(argv);
+    if !argv.is_empty() {
+        arguments.range = [word(&launch, START_HEADER_BYTES), argument_bytes as u32];
+    }
+    Ok((pc, arguments))
 }
 
 #[cfg(test)]

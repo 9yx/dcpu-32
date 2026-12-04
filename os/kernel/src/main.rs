@@ -50,7 +50,8 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], services);
     let client_start = unsafe { ptr::read_volatile(BOOT_CLIENT_START as *const u32) };
-    kernel.set_boot_client_start(client_start);
+    let argv = unsafe { ptr::read_volatile(dcpu32_os_abi::BOOT_CLIENT_ARGV as *const [u32; 2]) };
+    kernel.set_boot_client_start(client_start, argv);
     let names = unsafe { ptr::read_volatile(BOOT_NAMES as *const [CommandName; MAX_BOOT_TASKS]) };
     kernel.set_boot_names(&names[..count]);
     kernel.init_realtime(interrupts::realtime_epoch());

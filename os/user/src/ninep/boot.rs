@@ -97,8 +97,11 @@ impl<'a, A: Tree> BootTrees<'a, A> {
 
     pub fn with_process_snapshot(
         mut self, snapshot: Snapshot, rows: &'a mut SnapshotRows, case_insensitive: bool,
+        accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
+        map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
+        viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
-        self.proc = ProcExport(Some((snapshot, RefCell::new(rows))));
+        self.proc = ProcExport(Some(proc::ProcSources { snapshot, accounting, rows: RefCell::new(rows), map, cmdline, viewer, memory }));
         self.case_insensitive = case_insensitive;
         self
     }

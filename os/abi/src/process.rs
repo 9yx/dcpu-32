@@ -2,6 +2,37 @@
 use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 
 pub const SNAPSHOT: u32 = 68;
+/// Aggregate allocatable and currently free physical pages, in B and C.
+pub const MEMORY_PAGES: u32 = 241;
+/// Archive service: process ID on whose behalf the current 9P exchange runs.
+pub const PROC_VIEWER: u32 = 242;
+/// Archive service: read a visible process's live argv bytes at the given offset.
+pub const PROC_CMDLINE: u32 = 243;
+/// Next mapped run, as first and exclusive end virtual page numbers, protection
+/// (r=1, w=2, x=4, shared=8) and initial file byte offset. End zero means EOF.
+pub const PROC_MAP: u32 = 244;
+/// Read process resource accounting for the authenticated 9P client.
+pub const PROC_ACCOUNTING: u32 = 245;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct ProcessAccounting {
+    pub cpu_micros: [u64; 4],
+    pub start_micros: u64,
+    pub mapped_pages: u32,
+    pub resident_pages: u32,
+    pub threads: u32,
+    pub terminal: u32,
+    pub foreground: i32,
+    pub rt_priority: u32,
+    pub policy: u32,
+    pub exit_code: u32,
+    pub signal_masks: [u32; 4],
+    pub argv: [u32; 2],
+}
+
+// All fields are fixed-width integers. Verify the wire layout has no padding.
+const _: () = assert!(core::mem::size_of::<ProcessAccounting>() == 96);
 pub const REPLY_CREDENTIALS: u32 = 69;
 pub const READ_ARGUMENTS: u32 = 70;
 /// Return the current task's process ID in B.
