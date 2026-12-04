@@ -431,20 +431,22 @@ impl Copier {
         if identity(fstatat(pair.source_dir, pair.source, AT_SYMLINK_NOFOLLOW)?) != identity(src) {
             return Err(Error::Changed);
         }
-        if let Some(dst) = dst {
-            let current = fstatat(pair.target_dir, pair.target, AT_SYMLINK_NOFOLLOW)?;
-            if identity(current) != identity(dst) {
-                return Err(Error::Changed);
-            }
-            unlinkat(pair.target_dir, pair.target, 0)?;
+        let create = |at: Pair<'_>| -> CopyResult<CopyResult<()>> {
+            symlinkat(&self.buffer[..count], at.target_dir, at.target)?;
+            let metadata = if self.options.preserve {
+                let owner = fchownat(at.target_dir, at.target, src.st_uid, src.st_gid, AT_SYMLINK_NOFOLLOW);
+                let times = utimensat(at.target_dir, at.target, Some([src.st_atim, src.st_mtim]), AT_SYMLINK_NOFOLLOW);
+                self.metadata(pair.target, times.and(if self.moving { owner } else { Ok(()) }).map_err(Into::into))
+            } else {
+                Ok(())
+            };
+            // Publish an already created link even if preserving attributes fails.
+            Ok(metadata)
+        };
+        match dst {
+            Some(dst) => self.replace_leaf(pair, dst, create)?,
+            None => create(pair)?,
         }
-        symlinkat(&self.buffer[..count], pair.target_dir, pair.target)?;
-        if self.options.preserve {
-            let owner = fchownat(pair.target_dir, pair.target, src.st_uid, src.st_gid, AT_SYMLINK_NOFOLLOW);
-            let times = utimensat(pair.target_dir, pair.target, Some([src.st_atim, src.st_mtim]), AT_SYMLINK_NOFOLLOW);
-            self.metadata(pair.target, times.and(if self.moving { owner } else { Ok(()) }).map_err(Into::into))?;
-        }
-        Ok(())
     }
 
     fn special(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
@@ -456,13 +458,15 @@ impl Copier {
                 return Ok(());
             }
             if self.options.force {
-                return self.replace_special(pair, src, dst);
+                return self.replace_leaf(pair, dst, |staged| self.create_special(staged, src));
             }
         }
         self.create_special(pair, src)
     }
 
-    fn replace_special(&self, pair: Pair<'_>, src: Stat, dst: Stat) -> CopyResult<()> {
+    fn replace_leaf<T>(
+        &self, pair: Pair<'_>, dst: Stat, create: impl FnOnce(Pair<'_>) -> CopyResult<T>,
+    ) -> CopyResult<T> {
         let (parent, name) = split_name(pair.target);
         let parent = DirectoryFd::open(pair.target_dir, parent, O_SEARCH | O_CLOEXEC)?;
         let temporary = temporary_directory(parent.0, b"cp")?;
@@ -478,12 +482,12 @@ impl Copier {
         let item = b"entry";
         let result = (|| {
             let staged = Pair::new(pair.source_dir, pair.source, stage.0, item);
-            self.create_special(staged, src)?;
+            let value = create(staged)?;
             if identity(fstatat(parent.0, name, AT_SYMLINK_NOFOLLOW)?) != identity(dst) {
                 return Err(Error::Changed);
             }
             renameat(stage.0, item, parent.0, name)?;
-            Ok(())
+            Ok(value)
         })();
         if result.is_err() {
             let _ = unlinkat(stage.0, item, 0);
@@ -495,7 +499,7 @@ impl Copier {
         } else {
             Err(Error::Changed)
         };
-        result.and(cleanup)
+        result.and_then(|value| cleanup.map(|()| value))
     }
 
     fn create_special(&self, pair: Pair<'_>, src: Stat) -> CopyResult<()> {
