@@ -8,11 +8,13 @@ extern crate alloc;
 mod lines;
 #[path = "more/page.rs"]
 mod page;
+#[path = "more/editor.rs"]
+mod editor;
 
 use alloc::{ffi::CString, format, vec, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, input, read_byte, write_all}, startup::Startup};
 use dcpu32_user::{
-    EBADF, EINTR, EINVAL, EIO, ENOMEM, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
+    EBADF, EINTR, EINVAL, EIO, ENOMEM, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_SET,
     close, fstat, isatty, lseek, open, read,
     regex::{MatchOptions, Regex, Syntax}, stat::{S_IFMT, S_IFREG},
     tcgetattr, tcgetwinsize, tcsetattr, termios::{ECHO, ICANON, TCSANOW, Termios, VMIN, VTIME},
@@ -158,7 +160,7 @@ impl Commands {
                 }
             }
         }
-        let fd = open(b"/dev/tty", O_RDWR)?;
+        let fd = open(b"/dev/tty", O_RDWR | O_CLOEXEC)?;
         match Self::configure(fd, true) {
             Ok(commands) => Ok(commands),
             Err(error) => {
@@ -170,12 +172,22 @@ impl Commands {
 
     fn configure(fd: i32, owned: bool) -> Result<Self, u32> {
         let original = tcgetattr(fd)?;
-        let mut mode = original;
+        let mut commands = Self { fd, owned: false, original };
+        commands.enable()?;
+        commands.owned = owned;
+        Ok(commands)
+    }
+
+    fn enable(&self) -> Result<(), u32> {
+        let mut mode = self.original;
         mode.c_lflag &= !(ICANON | ECHO);
         mode.c_cc[VMIN] = 1;
         mode.c_cc[VTIME] = 0;
-        tcsetattr(fd, TCSANOW, &mode)?;
-        Ok(Self { fd, owned, original })
+        tcsetattr(self.fd, TCSANOW, &mode)
+    }
+
+    fn restore(&self) -> Result<(), u32> {
+        tcsetattr(self.fd, TCSANOW, &self.original)
     }
 
     fn byte(&self) -> Result<Option<u8>, u32> {
@@ -229,7 +241,7 @@ impl Commands {
 
 impl Drop for Commands {
     fn drop(&mut self) {
-        let _ = tcsetattr(self.fd, TCSANOW, &self.original);
+        let _ = self.restore();
         if self.owned {
             let _ = close(self.fd);
         }
@@ -239,6 +251,7 @@ impl Drop for Commands {
 struct Row {
     text: Vec<u8>,
     source: Option<usize>,
+    line: usize,
 }
 
 struct File<'a> {
@@ -253,6 +266,7 @@ struct File<'a> {
     eof: bool,
     origin: Option<i64>,
     empty: bool,
+    line_count: usize,
 }
 
 impl<'a> File<'a> {
@@ -263,7 +277,7 @@ impl<'a> File<'a> {
             None
         };
         Self { fd, owned, reader: LineReader::new(), lines: vec![], rows: vec![],
-            opts, columns, styling, eof: false, origin, empty: false }
+            opts, columns, styling, eof: false, origin, empty: false, line_count: 0 }
     }
 
     fn reload(&mut self, screen: &mut Screen) -> Result<(), u32> {
@@ -290,6 +304,7 @@ impl<'a> File<'a> {
                 break;
             };
             let empty = line.is_empty();
+            self.line_count += 1;
             if !self.opts.squeeze || !empty || !self.empty {
                 let folded = page::fold(line, self.columns, self.opts.literal, self.styling);
                 self.rows.try_reserve(folded.len()).map_err(|_| ENOMEM)?;
@@ -297,7 +312,7 @@ impl<'a> File<'a> {
                 let source = self.lines.len();
                 self.lines.push(line.to_vec());
                 self.rows.extend(folded.into_iter().enumerate().map(|(index, text)| Row {
-                    text, source: (index == 0).then_some(source),
+                    text, source: (index == 0).then_some(source), line: self.line_count,
                 }));
             }
             self.empty = empty;
@@ -376,7 +391,7 @@ impl Source {
     }
 
     fn open<'a>(&self, opts: &'a Options<'a>, columns: usize, styling: bool, examine: bool) -> Result<File<'a>, u32> {
-        let flags = O_RDONLY | if examine { O_NONBLOCK } else { 0 };
+        let flags = O_RDONLY | O_CLOEXEC | if examine { O_NONBLOCK } else { 0 };
         let fd = if self.stdin { 0 } else { open(&self.name, flags)? };
         let file = File::new(fd, !self.stdin, opts, columns, styling);
         if examine && file.origin.is_none() {
@@ -420,6 +435,7 @@ enum Action {
     File(usize),
     Examine(Vec<u8>),
     Reload,
+    Edit,
     Quit,
     Again,
 }
@@ -441,12 +457,13 @@ fn select(
         b":p" => Ok(Action::File(index.checked_sub(default).ok_or(EINVAL)?)),
         [b':', b'e', tail @ ..] => Ok(Action::Examine(tail.trim_ascii().to_vec())),
         [b'R'] => Ok(Action::Reload),
+        [b'v'] => Ok(Action::Edit),
         [b'=', ..] | [7, ..] => {
             write_all(2, format!("{} ({}/{})\n", alloc::string::String::from_utf8_lossy(files[index]), index + 1, files.len()).as_bytes())?;
             Ok(Action::Again)
         }
         [b'h'] => {
-            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   r/R redraw/reload   q quit\n")?;
+            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   r/R redraw/reload   v edit   q quit\n")?;
             Ok(Action::Again)
         }
         [b'm', key] => {
@@ -579,6 +596,25 @@ fn interactive(
                             }
                             Err(error) => error,
                         }
+                    }
+                    Ok(Action::Edit) if source.stdin => EINVAL,
+                    Ok(Action::Edit) => {
+                        if let Some(commands) = &commands {
+                            commands.restore()?;
+                        }
+                        let line = file.rows.get(screen.top).map_or(1, |row| row.line);
+                        let result = editor::run(&source.name, line, environment);
+                        if let Some(commands) = &commands {
+                            commands.enable()?;
+                        }
+                        redraw = true;
+                        if result.is_err() && startup.is_some() {
+                            diagnostic(NAME, &source.name, b"cannot execute initial editor command");
+                            initial = [].iter().copied();
+                        } else if result.is_err() {
+                            diagnostic(NAME, &source.name, b"cannot run editor");
+                        }
+                        continue;
                     }
                     Ok(Action::Again) => continue,
                     Ok(action) => return Ok(action),

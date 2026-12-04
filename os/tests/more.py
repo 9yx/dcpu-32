@@ -92,6 +92,25 @@ def verify(image, volume):
         assert b"changed-one\r\nchanged-two\r\n" in reloaded, reloaded
         send(master, b"q", b"$ ")
 
+        send(master, b"COLUMNS=8 EDITOR=/vi more -sn3 /editor-source\n", b"/editor-source: ")
+        wrapped = send(master, b"4g", b"/editor-source: ")
+        assert b"ijklm\r\nomega\r\n" in wrapped, wrapped
+        editing = send(master, b"v", b"editor input: ")
+        assert b"editor args:-c|4|/editor-source\r\n" in editing, editing
+        echoed = send(master, b"guest", b"guest")
+        assert b"editor read:" not in echoed, echoed
+        restored = send(master, b"\n", b"/editor-source: ")
+        assert b"editor read:guest\r\n" in restored and b"ijklm\r\nomega\r\n" in restored, restored
+        send(master, b"v", b"editor input: ")
+        interrupted = send(master, b"\x03", b"/editor-source: ")
+        assert b"ijklm\r\nomega\r\n" in interrupted, interrupted
+        send(master, b"q", b"$ ")
+
+        send(master, b"EDITOR=/missing more -n3 /pages\n", b"/pages: ")
+        failed_editor = send(master, b"v", b"alpha\r\nbeta\r\n/pages: ")
+        assert b"cannot run editor" in failed_editor, failed_editor
+        send(master, b"q", b"$ ")
+
         # The producer holds its pipe open while waiting for a writer on another FIFO.
         send(master, b"mkfifo /tmp/more-release\n", b"$ ")
         streamed = send(master, b"(printf 'pipe-one\\npipe-two\\n'; read x </tmp/more-release) | more -n3\n", b"-: ")
@@ -134,6 +153,12 @@ printf 'more filter passed\n'
             ("pages", b"alpha\nbeta\ngamma\ndelta\nlast\nomega\n", 0o644),
             ("other", b"other\n", 0o644),
             ("spaced name", b"with spaces\n", 0o644),
+            ("editor-source", b"start\n\n\nabcdefghijklm\nomega\nlast\n", 0o644),
+            ("vi", br"""#!/bin/sh
+printf 'editor args:%s|%s|%s\neditor input: ' "$1" "$2" "$3"
+IFS= read -r line
+printf 'editor read:%s\n' "$line"
+""", 0o755),
         ]
         for name, data, mode in files:
             entry = tarfile.TarInfo(name)
@@ -141,4 +166,4 @@ printf 'more filter passed\n'
             archive.addfile(entry, BytesIO(data))
     for image in direct, ninep:
         verify(image, volume)
-print("Guest more passed for file switching, reload, non-terminal stdout, and a live pipe in both filesystem profiles")
+print("Guest more passed for editor invocation, file switching, reload, and streaming in both filesystem profiles")
