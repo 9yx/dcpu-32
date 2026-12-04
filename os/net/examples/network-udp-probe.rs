@@ -17,7 +17,7 @@ mod guest {
             getpeername_ipv6, getsockname_ipv4, getsockname_ipv6, getsockopt,
             listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
-            setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
+            setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
             IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
             SO_RCVTIMEO, SO_TYPE},
         time::monotonic_micros,
@@ -112,7 +112,7 @@ mod guest {
         assert_eq!(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY), Ok(1));
         assert_eq!(unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&1i32).cast(), 4) }, 0);
         assert_eq!(unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&0i32).cast(), 4) }, -1);
-        assert_eq!(unsafe { *__dcpu_errno_location() }, EOPNOTSUPP as i32);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, EINVAL as i32);
         assert_eq!(sendto_ipv6(fd, &[0; IPV6_UDP_PAYLOAD_MAX + 1], 0, peer), Err(EMSGSIZE));
 
         write(1, b"POSIX UDP6 ready\n").unwrap();
@@ -171,6 +171,65 @@ mod guest {
         assert_eq!(recvfrom_ipv6(fd, &mut data, 0), Ok((4, link_local)));
         assert_eq!(&data[..4], b"zone");
         close(fd).unwrap();
+    }
+
+    fn dual_stack_udp() {
+        let dual = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let alias = dup(dual).unwrap();
+        assert_eq!(getsockopt(dual, IPPROTO_IPV6, IPV6_V6ONLY), Ok(1));
+        set_option(alias, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        assert_eq!(getsockopt(dual, IPPROTO_IPV6, IPV6_V6ONLY), Ok(0));
+        close(alias).unwrap();
+
+        let bind6 = dcpu32_user::socket::bind_ipv6;
+        let local = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8081, 0, 0);
+        let local4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081);
+        let ipv4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        bind_ipv4(ipv4, local4).unwrap();
+        assert_eq!(bind6(dual, local), Err(EADDRINUSE));
+        close(ipv4).unwrap();
+        bind6(dual, local).unwrap();
+        assert_eq!(set_option(dual, IPPROTO_IPV6, IPV6_V6ONLY, 1), Err(EINVAL));
+        let ipv4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        assert_eq!(bind_ipv4(ipv4, local4), Err(EADDRINUSE));
+        close(ipv4).unwrap();
+
+        let host4 = SocketAddrV6::new(Ipv4Addr::new(10, 77, 0, 1).to_ipv6_mapped(), 32000, 0, 0);
+        let host6 = SocketAddrV6::new("fd77::1".parse().unwrap(), 32000, 0, 0);
+        write(1, b"POSIX dual UDP ready\n").unwrap();
+        let mut bytes = [0; IPV4_UDP_PAYLOAD_MAX];
+        let (peek, peer) = recvmsg_from_ipv6(dual, &mut [&mut bytes[..8]], MSG_PEEK | MSG_TRUNC).unwrap();
+        assert_eq!(peer, host4);
+        assert_eq!((peek.bytes, peek.flags), (bytes.len(), MSG_TRUNC));
+        assert_eq!(recvfrom_ipv6(dual, &mut bytes, 0), Ok((bytes.len(), host4)));
+        assert!(bytes.iter().enumerate().all(|(index, &byte)| byte == (index % 251) as u8));
+        assert_eq!(sendto_ipv6(dual, &bytes, 0, host4), Ok(bytes.len()));
+        assert_eq!(recvfrom_ipv6(dual, &mut bytes, 0), Ok((6, host6)));
+        assert_eq!(&bytes[..6], b"native");
+        assert_eq!(sendto_ipv6(dual, &bytes[..6], 0, host6), Ok(6));
+
+        connect_ipv6(dual, host4).unwrap();
+        assert_eq!(getpeername_ipv6(dual), Ok(host4));
+        let mapped_local = Ipv4Addr::new(10, 77, 0, 2).to_ipv6_mapped();
+        assert_eq!(getsockname_ipv6(dual), Ok(SocketAddrV6::new(mapped_local, 8081, 0, 0)));
+        bytes.fill(b'Z');
+        assert_eq!(send(dual, &bytes, 0), Ok(bytes.len()));
+        assert_eq!(recvfrom_ipv6(dual, &mut bytes, 0), Ok((5, host4)));
+        assert_eq!(&bytes[..5], b"reply");
+        disconnect_datagram(dual).unwrap();
+        assert_eq!(getsockname_ipv6(dual), Ok(local));
+        close(dual).unwrap();
+
+        let mapped = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        set_option(mapped, IPPROTO_IPV6, IPV6_V6ONLY, 0).unwrap();
+        let mapped_any = SocketAddrV6::new(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 8081, 0, 0);
+        bind6(mapped, mapped_any).unwrap();
+        assert_eq!(getsockname_ipv6(mapped), Ok(mapped_any));
+        assert_eq!(sendto_ipv6(mapped, b"bad family", 0, host6), Err(EAFNOSUPPORT));
+        let native = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        bind6(native, local).unwrap();
+        close(native).unwrap();
+        close(mapped).unwrap();
     }
 
     fn run() -> i32 {
@@ -245,6 +304,7 @@ mod guest {
         close(alias).unwrap();
         close(socket).unwrap();
         ipv6_io();
+        dual_stack_udp();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

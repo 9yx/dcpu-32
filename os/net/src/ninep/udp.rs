@@ -8,7 +8,7 @@ use dcpu32_user::{
     poll::{POLLIN, POLLOUT, POLLRDNORM},
     EINVAL, EMSGSIZE, ENOENT, ENOTDIR,
 };
-use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion};
+use smoltcp::wire::{IpEndpoint, IpVersion};
 
 use super::{decimal, encode_endpoint, endpoint_size, DEVICE};
 use crate::udp::Sessions;
@@ -23,12 +23,14 @@ pub enum UdpNode {
     Local(u32),
     Remote(u32),
     Events(u32),
+    V6Only(u32),
 }
 
 impl UdpNode {
     pub(super) fn id(self) -> Option<u32> {
         match self {
-            Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Remote(id) | Self::Events(id) => Some(id),
+            Self::Session(id) | Self::Control(id) | Self::Data(id) | Self::Local(id) | Self::Remote(id)
+            | Self::Events(id) | Self::V6Only(id) => Some(id),
             Self::Directory(_) | Self::Clone(_) => None,
         }
     }
@@ -53,6 +55,7 @@ impl UdpNode {
             Self::Local(id) => u64::from(id) * 8 + 3,
             Self::Events(id) => u64::from(id) * 8 + 4,
             Self::Remote(id) => u64::from(id) * 8 + 5,
+            Self::V6Only(id) => u64::from(id) * 8 + 6,
         };
         Qid::from_dirent(self.kind(), (1 << 61) | (u64::from(DEVICE) << 32) | path)
     }
@@ -71,6 +74,7 @@ impl UdpNode {
                 b"local" => Ok(Self::Local(id)),
                 b"remote" => Ok(Self::Remote(id)),
                 b"events" => Ok(Self::Events(id)),
+                b"v6only" if sessions.version(id) == Ok(IpVersion::Ipv6) => Ok(Self::V6Only(id)),
                 _ => Err(ENOENT),
             },
             (Self::Session(_), _) => Err(ENOENT),
@@ -106,7 +110,11 @@ impl UdpNode {
                     (Self::Local(id), b"local"),
                     (Self::Events(id), b"events"),
                     (Self::Remote(id), b"remote"),
+                    (Self::V6Only(id), b"v6only"),
                 ].into_iter().enumerate() {
+                    if matches!(file, Self::V6Only(_)) && sessions.version(id) != Ok(IpVersion::Ipv6) {
+                        continue;
+                    }
                     let next = index as u64 + 1;
                     if next > offset && !entry(file, next, name) {
                         break;

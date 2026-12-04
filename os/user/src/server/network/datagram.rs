@@ -4,7 +4,7 @@ use core::net::SocketAddr;
 
 use crate::{
     pipe::End, protocol::*,
-    socket::{decode_internet, with_internet_bytes, DATAGRAM_PREFIX, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
+    socket::{decode_internet, udp_payload_limit, with_internet_bytes, DATAGRAM_PREFIX, IPV4_UDP_PAYLOAD_MAX,
         MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SCM_MAX_FD},
     EINVAL, EMSGSIZE, EOPNOTSUPP,
 };
@@ -40,7 +40,7 @@ impl DatagramRequest {
                 let mut address = [0; DATAGRAM_PREFIX];
                 copy(&mut address)?;
                 let peer = decode_internet(address.get(1..1 + address[0] as usize).ok_or(EINVAL)?)?;
-                if peer.is_ipv6() && count > IPV6_UDP_PAYLOAD_MAX { return Err(EMSGSIZE); }
+                if count > udp_payload_limit(peer) { return Err(EMSGSIZE); }
                 if count != 0 {
                     copy(&mut staged[..count])?;
                 }
@@ -66,7 +66,7 @@ impl DatagramRequest {
                     return Err(EMSGSIZE);
                 }
                 let peer = default_peer()?;
-                if peer.is_ipv6() && aggregate > IPV6_UDP_PAYLOAD_MAX { return Err(EMSGSIZE); }
+                if aggregate > udp_payload_limit(peer) { return Err(EMSGSIZE); }
                 if aggregate != 0 {
                     copy(&mut staged[..aggregate])?;
                 }

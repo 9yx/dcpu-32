@@ -17,7 +17,7 @@ def udp_frame(payload, *, source_port=SOURCE_PORT, source_ip=HOST_IP, destinatio
     return destination_mac + HOST_MAC + b"\x08\x00" + ip + segment
 
 
-def udp_response(frame, destination_port):
+def udp_response(frame, destination_port, *, source_port=DESTINATION_PORT):
     if frame[:14] != HOST_MAC + GUEST_MAC + b"\x08\x00":
         return None
     ip = frame[14:]
@@ -26,7 +26,7 @@ def udp_response(frame, destination_port):
         return None
     assert checksum(ip[:header_end]) == 0
     source, destination, length, _ = struct.unpack_from("!HHHH", ip, header_end)
-    if (source, destination) != (DESTINATION_PORT, destination_port):
+    if (source, destination) != (source_port, destination_port):
         return None
     segment = ip[header_end:header_end + length]
     assert len(segment) == length
@@ -46,14 +46,14 @@ def prime_arp(peer, guest):
     wait_for(peer, guest, request, lambda frame: True if frame == reply else None)
 
 
-def receive_udp(peer, guest, *, destination_port=SOURCE_PORT):
+def receive_udp(peer, guest, *, destination_port=SOURCE_PORT, source_port=DESTINATION_PORT):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
             frame, sender = peer.recvfrom(1514)
         except TimeoutError:
             continue
-        response = udp_response(frame, destination_port) if sender == guest else None
+        response = udp_response(frame, destination_port, source_port=source_port) if sender == guest else None
         if response is not None:
             return response
     raise AssertionError("no guest UDP reply")

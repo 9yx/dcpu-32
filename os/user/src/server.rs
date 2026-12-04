@@ -2795,6 +2795,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let network = self.network.as_mut().ok_or(crate::ENODEV)?;
         let kind = network.kind(handle)?;
         match (level, option) {
+            (IPPROTO_IPV6, IPV6_V6ONLY) if kind.ipv6() && kind.datagram() =>
+                network.udp_v6only(handle, value.map(|value| value != 0)).map(u64::from),
             (IPPROTO_IPV6, IPV6_V6ONLY) if kind.ipv6() => {
                 if value == Some(0) { Err(crate::EOPNOTSUPP) } else { Ok(1) }
             }

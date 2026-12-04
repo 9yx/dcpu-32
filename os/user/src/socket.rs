@@ -48,6 +48,13 @@ pub const IPPROTO_IPV6: i32 = 41;
 pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV4_UDP_PAYLOAD_MAX: usize = 1472;
 pub const IPV6_UDP_PAYLOAD_MAX: usize = 1452;
+
+pub(crate) fn udp_payload_limit(address: SocketAddr) -> usize {
+    match address {
+        SocketAddr::V6(address) if address.ip().to_ipv4_mapped().is_none() => IPV6_UDP_PAYLOAD_MAX,
+        _ => IPV4_UDP_PAYLOAD_MAX,
+    }
+}
 pub(crate) const IPV4_ADDRESS_BYTES: usize = 16;
 pub(crate) const IPV6_ADDRESS_BYTES: usize = 28;
 

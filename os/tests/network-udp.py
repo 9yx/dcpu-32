@@ -62,10 +62,19 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             receive_udp6(peer, guest, b"")
             wait_for_output(process, b"POSIX UDP6 scope ready\n")
             exchange_udp6(peer, guest, b"zone", source_ip=socket.inet_pton(socket.AF_INET6, "fe80::1"))
+            wait_for_output(process, b"POSIX dual UDP ready\n")
+            full = bytes(i % 251 for i in range(1472))
+            peer.sendto(udp_frame(full, destination_port=8081), guest)
+            assert receive_udp(peer, guest, source_port=8081) == full
+            exchange_udp6(peer, guest, b"native")
+            receive_udp6(peer, guest, b"native")
+            assert receive_udp(peer, guest, source_port=8081) == b"Z" * 1472
+            exchange_udp6(peer, guest, b"wrong-family")
+            peer.sendto(udp_frame(b"reply", destination_port=8081), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX IPv4/IPv6 UDP passed same-port bindings, directed broadcast, C and Rust I/O, EFAULT, peek, truncation, poll, timeouts and peer filtering")
+print("POSIX UDP passed IPv4/IPv6 same-port bindings, dual-stack mapped I/O, broadcast, peek, truncation and peer filtering")

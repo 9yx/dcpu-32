@@ -1,6 +1,6 @@
 //! Bounded datagram sessions sharing the network service's socket set.
 
-use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM};
+use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOPROTOOPT, ENOTCONN, EOVERFLOW, EPERM};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
@@ -56,8 +56,27 @@ struct Entry<'a> {
     owner: u32,
     opens: u16,
     version: IpVersion,
+    v6only: bool,
     local: IpListenEndpoint,
     peer: Option<Peer>,
+}
+
+impl Entry<'_> {
+    fn binds_family(&self, address: Option<IpAddress>, family: IpVersion) -> bool {
+        address.map_or(
+            family == self.version || (self.version == IpVersion::Ipv6 && !self.v6only),
+            |address| address.version() == family,
+        )
+    }
+}
+
+fn wire_endpoint(version: IpVersion, mut endpoint: IpEndpoint) -> IpEndpoint {
+    if version == IpVersion::Ipv6 {
+        if let IpAddress::Ipv4(address) = endpoint.addr {
+            endpoint.addr = address.to_ipv6_mapped().into();
+        }
+    }
+    endpoint
 }
 
 pub(crate) struct Sessions<'a> {
@@ -80,7 +99,7 @@ impl<'a> Sessions<'a> {
             ));
             Entry {
                 socket, receive: PacketBuffer::new(&mut rx_meta[..], &mut rx[..]),
-                id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4,
+                id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, v6only: true,
                 local: IpListenEndpoint::default(), peer: None,
             }
         });
@@ -101,6 +120,33 @@ impl<'a> Sessions<'a> {
 
     pub fn version(&self, id: u32) -> Result<IpVersion, u32> {
         Ok(self.find(id)?.version)
+    }
+
+    pub fn v6only(&mut self, id: u32, value: Option<bool>) -> Result<bool, u32> {
+        let entry = self.find_mut(id)?;
+        if entry.version != IpVersion::Ipv6 {
+            return Err(ENOPROTOOPT);
+        }
+        if let Some(value) = value {
+            if entry.local.port != 0 && value != entry.v6only {
+                return Err(EINVAL);
+            }
+            entry.v6only = value;
+        }
+        Ok(entry.v6only)
+    }
+
+    pub fn native_address(&self, id: u32, address: IpAddress) -> Result<IpAddress, u32> {
+        let entry = self.find(id)?;
+        if address.version() != entry.version {
+            return Err(EAFNOSUPPORT);
+        }
+        if let IpAddress::Ipv6(address) = address {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return if entry.v6only { Err(EAFNOSUPPORT) } else { Ok(mapped.into()) };
+            }
+        }
+        Ok(address)
     }
 
     pub fn ids(&self, version: IpVersion) -> impl Iterator<Item = u32> + '_ {
@@ -124,6 +170,7 @@ impl<'a> Sessions<'a> {
         entry.owner = owner;
         entry.opens = 1;
         entry.version = version;
+        entry.v6only = true;
         Ok(id)
     }
 
@@ -141,17 +188,21 @@ impl<'a> Sessions<'a> {
 
     pub fn bind(&mut self, sockets: &mut SocketSet<'_>, id: u32, address: IpAddress, port: u16) -> Result<(), u32> {
         let entry = self.find(id)?;
-        if address.version() != entry.version {
+        if !entry.binds_family(None, address.version()) {
             return Err(EAFNOSUPPORT);
         }
         if entry.local.port != 0 {
             return Err(EINVAL);
         }
-        let address = (!address.is_unspecified()).then_some(address);
+        let address = (!address.is_unspecified() || address.version() != entry.version).then_some(address);
         let busy = |port| self.entries.iter().any(|other| {
             let bound = other.local;
-            entry.version == other.version && bound.port == port
-                && (bound.addr == address || bound.addr.is_none() || address.is_none())
+            bound.port == port
+                && (bound.addr == address || bound.addr.is_none_or(|ip| ip.is_unspecified())
+                    || address.is_none_or(|ip| ip.is_unspecified()))
+                && [IpVersion::Ipv4, IpVersion::Ipv6].into_iter().any(|family| {
+                    entry.binds_family(address, family) && other.binds_family(bound.addr, family)
+                })
         });
         let port = if port == 0 {
             (FIRST_EPHEMERAL..FIRST_EPHEMERAL + UDP_SESSIONS as u16)
@@ -162,7 +213,8 @@ impl<'a> Sessions<'a> {
             port
         };
         let local = IpListenEndpoint { addr: address, port };
-        sockets.get_mut::<Socket>(entry.socket).bind(local).map_err(|_| EINVAL)?;
+        let stack_endpoint = IpListenEndpoint { addr: address.filter(|ip| !ip.is_unspecified()), port };
+        sockets.get_mut::<Socket>(entry.socket).bind(stack_endpoint).map_err(|_| EINVAL)?;
         self.find_mut(id)?.local = local;
         Ok(())
     }
@@ -174,11 +226,12 @@ impl<'a> Sessions<'a> {
             return Err(EINVAL);
         }
         let entry = self.find(id)?;
-        if address.addr.version() != entry.version {
+        if !entry.binds_family(entry.local.addr, address.addr.version()) {
             return Err(EAFNOSUPPORT);
         }
         let endpoint = entry.local;
-        let source = endpoint.addr.or(source).filter(|source| !source.is_unspecified()).ok_or(EADDRNOTAVAIL)?;
+        let source = endpoint.addr.filter(|ip| !ip.is_unspecified())
+            .or(source).filter(|source| !source.is_unspecified()).ok_or(EADDRNOTAVAIL)?;
         if endpoint.port == 0 {
             self.bind(sockets, id, wildcard(entry.version), 0)?;
         }
@@ -197,12 +250,13 @@ impl<'a> Sessions<'a> {
     pub fn local(&self, id: u32) -> Result<IpEndpoint, u32> {
         let entry = self.find(id)?;
         let endpoint = entry.local;
-        let address = endpoint.addr.unwrap_or_else(|| entry.peer.map_or(wildcard(entry.version), |peer| peer.source));
-        Ok(IpEndpoint::new(address, endpoint.port))
+        let address = entry.peer.map(|peer| peer.source).or(endpoint.addr).unwrap_or_else(|| wildcard(entry.version));
+        Ok(wire_endpoint(entry.version, IpEndpoint::new(address, endpoint.port)))
     }
 
     pub fn remote(&self, id: u32) -> Result<IpEndpoint, u32> {
-        self.find(id)?.peer.map(|peer| peer.address).ok_or(ENOTCONN)
+        let entry = self.find(id)?;
+        entry.peer.map(|peer| wire_endpoint(entry.version, peer.address)).ok_or(ENOTCONN)
     }
 
     fn peer_matches(peer: Option<Peer>, metadata: &UdpMetadata) -> bool {
@@ -231,8 +285,8 @@ impl<'a> Sessions<'a> {
                 };
                 // smoltcp delivers to its first matching socket, even for the other family.
                 let target = self.entries.iter_mut().find(|entry| {
-                    entry.version == version && entry.local.port == port
-                        && (group || entry.local.addr.is_none_or(|bound| bound == destination))
+                    entry.local.port == port && entry.binds_family(entry.local.addr, version)
+                        && (group || entry.local.addr.is_none_or(|bound| bound.is_unspecified() || bound == destination))
                         && Self::peer_matches(entry.peer, &metadata)
                 });
                 if let Some(target) = target {
@@ -251,14 +305,16 @@ impl<'a> Sessions<'a> {
     }
 
     pub fn send(&mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8]) -> Result<(), u32> {
+        let peer = IpEndpoint { addr: self.native_address(id, peer.addr)?, ..peer };
         if peer.port == 0 || peer.addr.is_unspecified() {
             return Err(EINVAL);
         }
         let entry = self.find(id)?;
-        if peer.addr.version() != entry.version {
+        let family = peer.addr.version();
+        if !entry.binds_family(entry.local.addr, family) {
             return Err(EAFNOSUPPORT);
         }
-        let limit = if entry.version == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
+        let limit = if family == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
         if bytes.len() > limit {
             return Err(dcpu32_user::EMSGSIZE);
         }
@@ -267,7 +323,7 @@ impl<'a> Sessions<'a> {
         }
         let entry = self.find(id)?;
         let mut metadata = UdpMetadata::from(peer);
-        metadata.local_address = entry.peer.map(|selected| selected.source);
+        metadata.local_address = entry.peer.map(|selected| selected.source).filter(|source| source.version() == family);
         sockets.get_mut::<Socket>(entry.socket).send_slice(bytes, metadata)
             .map_err(|error| match error {
                 SendError::BufferFull => EAGAIN,
@@ -281,7 +337,8 @@ impl<'a> Sessions<'a> {
     ) -> Result<usize, u32> {
         let entry = self.find_mut(id)?;
         Self::filter(entry);
-        entry.receive.dequeue_with(|metadata, bytes| deliver(metadata.endpoint, bytes))
+        let version = entry.version;
+        entry.receive.dequeue_with(|metadata, bytes| deliver(wire_endpoint(version, metadata.endpoint), bytes))
             .map_err(|_| EAGAIN)?
     }
 }

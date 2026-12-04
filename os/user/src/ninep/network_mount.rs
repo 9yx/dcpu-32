@@ -6,13 +6,12 @@ use core::{
 };
 
 use super::{Client, Fid, Opened, Walk};
-use crate::{poll::{POLLERR, READ_EVENTS}, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX},
+use crate::{poll::{POLLERR, READ_EVENTS}, socket::{InterfaceInfo, INTERFACE_BYTES, IPV4_UDP_PAYLOAD_MAX, udp_payload_limit},
     server::{InternetSocket, NetworkPort, STREAM_BYTES}, EAFNOSUPPORT, EBADF, ENODEV, ENOENT, ENFILE, EIO, O_RDONLY, O_RDWR, O_WRONLY};
 
 const IPV4_HEADER: usize = 6;
 const IPV6_HEADER: usize = 18;
-const UDP_RECORD_BYTES: usize = IPV4_HEADER + IPV4_UDP_PAYLOAD_MAX;
-const _: () = assert!(IPV6_HEADER + IPV6_UDP_PAYLOAD_MAX <= UDP_RECORD_BYTES);
+const UDP_RECORD_BYTES: usize = IPV6_HEADER + IPV4_UDP_PAYLOAD_MAX;
 
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
@@ -51,16 +50,12 @@ impl Connection {
         if self.ipv6() { IPV6_HEADER } else { IPV4_HEADER }
     }
 
-    fn payload_max(&self) -> usize {
-        if self.ipv6() { IPV6_UDP_PAYLOAD_MAX } else { IPV4_UDP_PAYLOAD_MAX }
-    }
-
     fn validate_address(&self, address: SocketAddr) -> Result<(), u32> {
         if address.is_ipv6() != self.ipv6() {
             return Err(EAFNOSUPPORT);
         }
         if let SocketAddr::V6(address) = address {
-            if address.ip().to_ipv4_mapped().is_some() {
+            if !self.datagram() && address.ip().to_ipv4_mapped().is_some() {
                 return Err(EAFNOSUPPORT);
             }
         }
@@ -275,7 +270,7 @@ impl NetworkPort for NetworkMount<'_> {
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32> {
         let connection = self.connection(handle)?;
         let peer = self.scoped_address(handle, peer)?;
-        if bytes.len() > connection.payload_max() {
+        if bytes.len() > udp_payload_limit(peer) {
             return Err(crate::EMSGSIZE);
         }
         let data = self.data(handle)?;
@@ -300,15 +295,20 @@ impl NetworkPort for NetworkMount<'_> {
         let connection = self.connections[slot].as_mut().expect("active socket");
         let record = &mut self.received[slot];
         let header = connection.header();
-        if connection.read_end == 0 {
-            let length = self.client.read(data, 0, record)?;
-            if !(header..=header + connection.payload_max()).contains(&length) {
-                return Err(EIO);
-            }
-            connection.read_end = length;
+        let length = if connection.read_end == 0 {
+            self.client.read(data, 0, record)?
+        } else {
+            connection.read_end
+        };
+        if length < header {
+            return Err(EIO);
         }
         let peer = decode_endpoint(&record[..header], scope);
-        deliver(peer, &record[header..connection.read_end])?;
+        if length > header + udp_payload_limit(peer) {
+            return Err(EIO);
+        }
+        connection.read_end = length;
+        deliver(peer, &record[header..length])?;
         if !peek {
             connection.read_end = 0;
         }
@@ -364,21 +364,11 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
-        let connection = self.connection(handle)?;
-        let flags = if value.is_some() { O_WRONLY } else { O_RDONLY };
-        let file = self.open_file(&[connection.transport(), connection.name(), b"nodelay"], flags)?;
-        let mut bytes = [u8::from(value.unwrap_or(false))];
-        let transfer = if value.is_some() {
-            self.client.write(file, 0, &bytes)
-        } else {
-            self.client.read(file, 0, &mut bytes)
-        };
-        let release = self.client.clunk(file.fid);
-        if transfer? != 1 || bytes[0] > 1 {
-            return Err(EIO);
-        }
-        release?;
-        Ok(bytes[0] != 0)
+        self.boolean_option(handle, b"nodelay", value)
+    }
+
+    fn udp_v6only(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32> {
+        self.boolean_option(handle, b"v6only", value)
     }
 
     fn events(&mut self, handle: u8) -> Result<i16, u32> {
@@ -442,6 +432,24 @@ impl NetworkPort for NetworkMount<'_> {
 }
 
 impl NetworkMount<'_> {
+    fn boolean_option(&mut self, handle: u8, name: &[u8], value: Option<bool>) -> Result<bool, u32> {
+        let connection = self.connection(handle)?;
+        let flags = if value.is_some() { O_WRONLY } else { O_RDONLY };
+        let file = self.open_file(&[connection.transport(), connection.name(), name], flags)?;
+        let mut bytes = [u8::from(value.unwrap_or(false))];
+        let transfer = if value.is_some() {
+            self.client.write(file, 0, &bytes)
+        } else {
+            self.client.read(file, 0, &mut bytes)
+        };
+        let release = self.client.clunk(file.fid);
+        if transfer? != 1 || bytes[0] > 1 {
+            return Err(EIO);
+        }
+        release?;
+        Ok(bytes[0] != 0)
+    }
+
     fn read_endpoint(&mut self, connection: Connection, peer: bool) -> Result<SocketAddr, u32> {
         let name = if peer { b"remote".as_slice() } else { b"local" };
         if peer && connection.datagram() {
