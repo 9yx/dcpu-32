@@ -1,10 +1,10 @@
 //! Physical file removal and bounded directory traversal.
 use crate::io::{read_confirmation, write_all};
 use dcpu32_user::{
-    close, dirent::{DirEntry, directory_position}, faccessat, fstat, fstatat, openat, read_dir,
+    allocator::Buffer, close, dirent::{DirEntry, directory_position}, faccessat, fstat, fstatat, openat, read_dir,
     unlinkat, AT_EACCESS, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN,
-    ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, EPERM, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
-    O_RDONLY, PATH_MAX, W_OK,
+    EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, EPERM, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
+    O_RDONLY, W_OK,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
 };
 
@@ -45,8 +45,6 @@ struct Level {
 }
 
 impl Level {
-    const EMPTY: Self = Self::new(EntryPath::OPERAND, (0, 0));
-
     const fn new(path: EntryPath, directory: Identity) -> Self {
         Self { path, directory, cursor: 0, empty: true }
     }
@@ -60,7 +58,7 @@ struct Removal<'a> {
     operand: &'a [u8],
     root: Identity,
     expected: Option<Identity>,
-    suffix: [u8; PATH_MAX],
+    suffix: Buffer<u8>,
     failed: bool,
 }
 
@@ -69,7 +67,7 @@ pub fn remove(
     options: Options, terminal: bool, expected: Option<Identity>,
 ) -> bool {
     let mut removal = Removal {
-        program, directory, options, terminal, operand, root, expected, suffix: [0; PATH_MAX],
+        program, directory, options, terminal, operand, root, expected, suffix: Buffer::new(),
         failed: false,
     };
     removal.run();
@@ -132,10 +130,12 @@ impl Removal<'_> {
     }
 
     fn walk(&mut self, fd: &mut i32, root: Level) -> bool {
-        // One frame per possible component in the guest namespace, independent of descriptor limits.
-        let mut levels = [Level::EMPTY; PATH_MAX.div_ceil(2) + 1];
+        let mut levels = Buffer::new();
+        if let Err(error) = levels.extend(&[root]) {
+            self.report(root.path, error);
+            return false;
+        }
         let mut depth = 0;
-        levels[0] = root;
         let mut entry = DirEntry::EMPTY;
         loop {
             let current = levels[depth];
@@ -150,10 +150,13 @@ impl Removal<'_> {
                     if matches!(name, b"." | b"..") {
                         continue;
                     }
-                    let Some(child) = self.child_path(current.path, name) else {
-                        self.report(current.path, ENAMETOOLONG);
-                        levels[depth].empty = false;
-                        continue;
+                    let child = match self.child_path(current.path, name) {
+                        Ok(child) => child,
+                        Err(error) => {
+                            self.report(current.path, error);
+                            levels[depth].empty = false;
+                            continue;
+                        }
                     };
                     let info = match fstatat(*fd, name, AT_SYMLINK_NOFOLLOW) {
                         Ok(info) => info,
@@ -193,6 +196,12 @@ impl Removal<'_> {
                             return false;
                         }
                     };
+                    if let Err(error) = levels.extend(&[Level::new(child, identity(info))]) {
+                        let _ = close(next);
+                        self.report(child, error);
+                        levels[depth].empty = false;
+                        continue;
+                    }
                     let closed = close(*fd);
                     *fd = next;
                     if let Err(error) = closed {
@@ -201,7 +210,6 @@ impl Removal<'_> {
                     }
                     levels[depth].cursor = cursor;
                     depth += 1;
-                    levels[depth] = Level::new(child, identity(info));
                     continue;
                 }
             }
@@ -226,22 +234,23 @@ impl Removal<'_> {
                 return false;
             }
             depth -= 1;
+            levels.truncate(depth + 1);
             levels[depth].empty &= done.empty && self.confirm_directory(done.path)
                 && self.delete(*fd, done.path, S_IFDIR, done.directory);
         }
     }
 
-    fn child_path(&mut self, parent: EntryPath, name: &[u8]) -> Option<EntryPath> {
-        let start = parent.end + usize::from(parent.end != 0);
-        let end = start + name.len();
-        if name.is_empty() || name.contains(&b'/') || end > self.suffix.len() {
-            return None;
+    fn child_path(&mut self, parent: EntryPath, name: &[u8]) -> Result<EntryPath, u32> {
+        if name.is_empty() || name.contains(&b'/') {
+            return Err(EIO);
         }
+        self.suffix.truncate(parent.end);
         if parent.end != 0 {
-            self.suffix[parent.end] = b'/';
+            self.suffix.extend(b"/")?;
         }
-        self.suffix[start..end].copy_from_slice(name);
-        Some(EntryPath { start, end })
+        let start = self.suffix.len();
+        self.suffix.extend(name)?;
+        Ok(EntryPath { start, end: self.suffix.len() })
     }
 
     fn name(&self, entry: EntryPath) -> &[u8] {
@@ -340,6 +349,7 @@ impl Removal<'_> {
             ENOTEMPTY => b"directory not empty",
             EACCES | EPERM => b"permission denied",
             EAGAIN => b"entry changed during removal",
+            ENOMEM => b"not enough memory to continue traversal",
             ENAMETOOLONG => b"pathname too long",
             _ => b"cannot remove entry",
         });

@@ -317,17 +317,22 @@ fn run(start: &Startup<'_>) -> i32 {
         return i32::from(!same);
     }
     if option == Some(b"--deep-rm") {
-        use dcpu32_user::{dup2, mkdirat, AT_FDCWD};
+        use dcpu32_user::{close, dup2, mkdirat, openat, AT_FDCWD, O_DIRECTORY, O_SEARCH, PATH_MAX};
 
-        let mut path = [0; 64];
-        let mut length = b"/tmp/deep".len();
-        path[..length].copy_from_slice(b"/tmp/deep");
-        mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
-        for _ in 0..15 {
-            path[length..length + 2].copy_from_slice(b"/d");
-            length += 2;
-            mkdirat(AT_FDCWD, &path[..length], 0o700).unwrap();
+        let root = b"/tmp/deep";
+        const COMPONENT: &[u8] = &[b'd'; 80];
+        const DEPTH: usize = 15;
+        const _: () = assert!(DEPTH * (COMPONENT.len() + 1) > PATH_MAX);
+        let flags = O_DIRECTORY | O_SEARCH;
+        mkdirat(AT_FDCWD, root, 0o700).unwrap();
+        let mut parent = openat(AT_FDCWD, root, flags, 0).unwrap();
+        for _ in 0..DEPTH {
+            mkdirat(parent, COMPONENT, 0o700).unwrap();
+            let child = openat(parent, COMPONENT, flags, 0).unwrap();
+            close(parent).unwrap();
+            parent = child;
         }
+        close(parent).unwrap();
         // Leave exactly two slots in the process's 32-descriptor table.
         for fd in 3..30 {
             dup2(0, fd).unwrap();

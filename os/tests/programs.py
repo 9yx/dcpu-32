@@ -2066,7 +2066,7 @@ test ! -e deep && pwd
                         b"single/one\nsingle\n[0]\n/tmp\n$ exit\n")
             for image in shell_images:
                 expect(run(image, remove_volume, 275_000_000, "--events", events), expected)
-            print("POSIX rm passed with physical traversal, prompts, root guards, and 16 levels using two descriptors")
+            print("POSIX rm passed with physical traversal, prompts, root guards, and paths past PATH_MAX using two descriptors")
             copy_main = br"""
 cd /tmp
 cp /large regular

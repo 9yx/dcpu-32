@@ -31,7 +31,8 @@ impl<T: Copy> Buffer<T> {
         Ok(())
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
+    /// Keep at most `len` elements and retain the storage for reuse.
+    pub fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
 }
