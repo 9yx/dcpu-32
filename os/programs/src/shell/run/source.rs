@@ -115,7 +115,7 @@ impl Shell<'_> {
             return Flow::Continue;
         }
         match open_script(path) {
-            Ok(input) => self.run_source(input, self.terminal, true),
+            Ok(input) => self.run_source(CommandInput::File(input), self.terminal, true),
             Err(ENOENT | ENOTDIR) => Flow::Continue,
             Err(_) => {
                 diagnostic(NAME, path, b"cannot open ENV startup file");
@@ -149,14 +149,14 @@ impl Shell<'_> {
                 return if fatal { Flow::Exit } else { Flow::Continue };
             }
         };
-        self.run_source(input, terminal, interactive)
+        self.run_source(CommandInput::Dot { file: input, fatal }, terminal, interactive)
     }
 
-    fn run_source(&mut self, input: FileInput, terminal: Option<Terminal>, interactive: bool) -> Flow {
+    fn run_source(&mut self, input: CommandInput<'_>, terminal: Option<Terminal>, interactive: bool) -> Flow {
         let original_terminal = core::mem::replace(&mut self.terminal, terminal);
         self.source_depth += 1;
         self.execution_depth += 1;
-        let flow = self.read_commands(CommandInput::File(input), false, interactive);
+        let flow = self.read_commands(input, false, interactive);
         self.execution_depth -= 1;
         self.source_depth -= 1;
         self.terminal = original_terminal;

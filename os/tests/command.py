@@ -135,6 +135,12 @@ printf 'job-probe stdin-flags\n' | { job-probe nonblock-stdin; sh -s; job-probe 
 { job-probe nonblock-stdin; sh -c 'job-probe stdin-flags'; job-probe stdin-flags; } </dev/tty
 sh -c 'exit 13' 0<&-
 printf 'closed-input=%s\n' "$?"
+sh -s 0<&-
+printf 'input-error=%s\n' "$?"
+sh -i -s 0<&-
+printf 'interactive-input-error=%s\n' "$?"
+printf '%s\n' 'trap '\''printf "exit-trap=%s\n" "$?"'\'' EXIT' 'exec 0<&-' 'printf unreachable' | sh -s
+printf 'trapped-input-error=%s\n' "$?"
 sh -i </prompt-input >/tmp/prompt-out 2>/tmp/prompts
 cat /tmp/prompt-out
 cat /tmp/prompts
@@ -260,6 +266,13 @@ nonblocking
 blocking
 blocking
 closed-input=13
+sh: cannot read commands
+input-error=128
+$ sh: cannot read commands
+interactive-input-error=128
+sh: cannot read commands
+exit-trap=128
+trapped-input-error=128
 first
 second
 $ [one:0] [one:1] [two:0] more-two> [two:0] $(printf injected)$\x20
@@ -299,6 +312,16 @@ $ exit 0
 console: stopped
 """
 
+# A background read from the controlling terminal fails with EIO when SIGTTIN is ignored.
+dot_error = br"""sh -c 'trap "" TTIN; command . /dev/tty; printf "dot-recovered=%s\n" "$?"' >/tmp/dot-recovered 2>&1 &
+wait "$!"
+sh -c 'trap "" TTIN; . /dev/tty; printf "unexpected-dot-command\n"' >/tmp/dot-fatal 2>&1 &
+wait "$!"
+printf 'fatal-dot=%s\n' "$?"
+cat /tmp/dot-recovered /tmp/dot-fatal
+exit 0
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     volume = directory / "command.ustar"
@@ -327,7 +350,8 @@ with TemporaryDirectory() as temporary:
         redirect = br"""command exec >/tmp/redirect
 printf 'redirected\n'
 """
-        for name, contents, mode in (("checks", checks, 0o644), ("usr/bin/report", report, 0o755),
+        for name, contents, mode in (("checks", checks, 0o644), ("dot-error", dot_error, 0o644),
+                                     ("usr/bin/report", report, 0o755),
                                      ("tools/report", report, 0o755), ("redirect", redirect, 0o644),
                                      ("syntax-check", b"if true; then\n printf '%s' $(printf lost >/tmp/noexec) >/tmp/noexec\nfi\nexit 19\n", 0o644),
                                      ("syntax-error", b"printf lost >/tmp/noexec\nexit 19\nif true; then\n", 0o644),
@@ -375,11 +399,18 @@ exit 0
             entry.size = len(contents)
             entry.mode = mode
             archive.addfile(entry, BytesIO(contents))
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
     for image in images:
+        events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\ninput\\\ntail\nexit 0\n"))
         result = run([emulator, "run", image, "900000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+        events.write_text("".join(f"0 rx {byte}\n" for byte in b". /dot-error\n"))
+        result = run([emulator, "run", image, "90000000", "--ram-mib", "16",
+                      "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout.count(b"sh: cannot read commands\n") == 2, result
+        assert b"dot-recovered=1\n" in result.stdout and b"fatal-dot=1\n" in result.stdout, result
+        assert b"unexpected-dot-command\n" not in result.stdout, result
 
 print("POSIX command lookup, interactive shell startup and prompt tests passed in both guest profiles")

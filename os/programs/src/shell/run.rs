@@ -94,6 +94,7 @@ enum CommandInput<'a> {
     Bytes { bytes: core::slice::Iter<'a, u8>, echo_input: bool },
     Descriptor(i32),
     File(source::FileInput),
+    Dot { file: source::FileInput, fatal: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +112,7 @@ impl CommandInput<'_> {
         match self {
             Self::Bytes { bytes, .. } => Ok(bytes.next().copied()),
             Self::Descriptor(fd) => input_byte(*fd, interruptible),
-            Self::File(file) => file.byte(),
+            Self::File(file) | Self::Dot { file, .. } => file.byte(),
         }
     }
 }
@@ -542,8 +543,16 @@ impl Shell<'_> {
                         Err(EINTR) if interactive && self.interrupted() => return Flow::NextLine,
                         Err(_) => {
                             diagnostic(NAME, b"", b"cannot read commands");
-                            self.status = 1;
-                            return if interactive && !prompt { Flow::Continue } else { Flow::Exit };
+                            return match input {
+                                CommandInput::Dot { fatal, .. } => {
+                                    self.status = 1;
+                                    if fatal { Flow::Exit } else { Flow::Continue }
+                                }
+                                _ => {
+                                    self.status = 128;
+                                    Flow::Exit
+                                }
+                            };
                         }
                     }
                 };
