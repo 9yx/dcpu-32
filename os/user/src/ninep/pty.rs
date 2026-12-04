@@ -1,5 +1,5 @@
 //! A 9P export for the PTY clone device and its slave directory.
-use super::{devices::device_statistics, DirectoryEntry, Qid, StatFs, Tree};
+use super::{devices::device_statistics, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
     dirent::{DT_CHR, DT_DIR},
     filesystem::DEV_MOUNT_ID,
@@ -107,13 +107,14 @@ impl Tree for PtyExport {
             PtyNode::Slave(id) => {
                 let pair = self.pairs.get(id).ok();
                 let owner = pair.and_then(|pair| pair.owner);
-                let mut stat = Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | if owner.is_some() { 0o600 } else { 0 });
+                let mut stat = Stat::device(DEV_MOUNT_ID, inode, S_IFCHR | pair.map_or(0, |pair| pair.mode));
                 if let Some((uid, gid)) = owner {
                     stat.st_uid = uid;
                     stat.st_gid = gid;
                 }
                 if let Some(pair) = pair {
                     stat.st_atim = pair.input_atime;
+                    stat.st_ctim = pair.mode_ctime;
                 }
                 stat.st_rdev = id.device(End::Slave);
                 stat
@@ -132,6 +133,20 @@ impl Tree for PtyExport {
 
     fn stat_open(&self, _: PtyNode, io: PtyNode) -> Result<Stat, u32> {
         Ok(self.stat(io))
+    }
+
+    fn setattr(&mut self, node: PtyNode, request: SetAttributes, _: Option<bool>) -> Result<(), u32> {
+        let PtyNode::Slave(id) = node else { return Err(crate::EROFS); };
+        let mode = request.device_mode()?;
+        let pair = self.pairs.get_mut(id)?;
+        if pair.owner.is_none() {
+            return Err(crate::EACCES);
+        }
+        pair.mode = mode;
+        if let Ok(now) = (self.clock)() {
+            pair.mode_ctime = now;
+        }
+        Ok(())
     }
 
     fn stat_fs(&mut self, _: PtyNode) -> Result<StatFs, u32> {

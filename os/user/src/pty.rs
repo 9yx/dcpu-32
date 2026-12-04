@@ -121,6 +121,8 @@ pub(crate) struct Pair {
     pub(crate) owner: Option<(u32, u32)>,
     pub(crate) master: bool,
     pub(crate) input_atime: crate::stat::Timespec,
+    pub(crate) mode: u32,
+    pub(crate) mode_ctime: crate::stat::Timespec,
     unlocked: bool,
     slaves: usize,
     opened_slave: bool,
@@ -139,6 +141,7 @@ impl Pair {
         Self {
             id, owner: None, master: true, unlocked: false, slaves: 0, opened_slave: false,
             input_atime: crate::stat::Timespec::new(0, 0),
+            mode: 0, mode_ctime: crate::stat::Timespec::new(0, 0),
             master_output_stopped: false,
             events: 0, to_master: Pipe::device_stream(), to_slave: Pipe::device_stream(), terminal, received: 0,
         }
@@ -146,6 +149,7 @@ impl Pair {
 
     pub(crate) fn grant(&mut self, uid: u32, gid: u32) {
         self.owner = Some((uid, gid));
+        self.mode = 0o600;
     }
 
     pub(crate) fn unlock(&mut self) {

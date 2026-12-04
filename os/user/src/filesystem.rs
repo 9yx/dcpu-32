@@ -1438,6 +1438,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         credentials.permits_entry_change(self.access(parent)?, file)
     }
 
+    pub(crate) fn console_node(&mut self) -> Result<Option<Node>, u32> {
+        self.devices.as_deref_mut().map(|devices| devices.stat(b"dev/console")
+            .map(|stat| Node::Remote(stat, None))).transpose()
+    }
+
     pub(crate) fn chmod(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, mode: u32,
     ) -> Result<(), u32> {
@@ -1447,10 +1452,24 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().chmod(tmp, mode)
             }
             _ => {
-                let object = self.metadata_object(node, resolved)?;
+                let (node, object) = if node.is_device_mount() {
+                    if node.pty_slave().is_some() {
+                        let object = node.remote_handle().map(RemoteObject::Open).or(resolved).ok_or(EBADF)?;
+                        (node, object)
+                    } else if node.terminal_device() == Some(TerminalDevice::SystemConsole)
+                        || (node.terminal_device() == Some(TerminalDevice::Controlling) && node.remote_handle().is_some())
+                    {
+                        let console = self.console_node()?.ok_or(EROFS)?;
+                        (console, RemoteObject::Path(b"dev/console"))
+                    } else {
+                        return Err(EROFS);
+                    }
+                } else {
+                    (node, self.metadata_object(node, resolved)?)
+                };
                 let mode = credentials.change_mode(self.access(node)?, mode)?;
                 let change = MetadataChange { mode: Some(mode), ..MetadataChange::default() };
-                self.mount(false)?.set_metadata(object, change)
+                self.mount(node.is_device_mount())?.set_metadata(object, change)
             }
         }
     }
@@ -1645,13 +1664,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Remote(stat, Some(handle)) | Node::RemoteDevice(stat, handle, _) if !node.is_device_mount() => {
                 Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
             }
-            Node::Remote(mut stat, Some(handle)) if node.pty_slave().is_some() => {
-                if let Some(current) = self.mount(true)?.stat_open(handle)? {
-                    stat.st_atim = current.st_atim;
-                }
-                Ok(stat)
+            Node::Remote(stat, Some(handle)) if node.pty_slave().is_some() => {
+                Ok(self.mount(true)?.stat_open(handle)?.unwrap_or(stat))
             }
-            Node::Remote(mut stat, _) if node.terminal_device().is_some() => {
+            Node::Remote(mut stat, handle) if node.terminal_device().is_some() => {
+                if handle.is_some() {
+                    if let Some(Node::Remote(console, _)) = self.console_node()? {
+                        stat.st_mode = console.st_mode;
+                        stat.st_ctim = console.st_ctim;
+                    }
+                }
                 stat.st_atim = self.console_atime;
                 Ok(stat)
             }

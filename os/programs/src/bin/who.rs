@@ -189,6 +189,7 @@ fn terminal_name(path: &[u8]) -> &[u8] {
 }
 
 fn terminal_info(line: &[u8]) -> Option<Stat> {
+    let line = if line == b"tty" { b"console".as_slice() } else { line };
     if line.is_empty() || line.split(|&c| c == b'/').any(|part| matches!(part, b"" | b"." | b"..")) {
         return None;
     }

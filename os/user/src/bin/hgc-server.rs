@@ -170,6 +170,7 @@ fn run() -> i32 {
         monotonic_micros().map(|micros| (micros / 1_000) as u32)
     })
         .with_entropy(entropy::fill)
+        .with_terminal_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME))
         .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) })
         .with_fonts(fonts)
         .with_registered_messages(messages)

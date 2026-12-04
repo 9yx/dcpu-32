@@ -1,8 +1,8 @@
 //! The standard device tree used by the text profile and the HGC export.
 
-use super::{pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, StatFs, Tree};
+use super::{pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
-    dirent::{DT_CHR, DT_DIR}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    dirent::{DT_CHR, DT_DIR}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, Timespec, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -92,15 +92,24 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 pub struct StandardDevices {
     entropy: Option<EntropySource>,
     ptys: Option<&'static mut PtyExport>,
+    console_mode: u32,
+    console_ctime: Timespec,
+    clock: fn() -> Result<Timespec, u32>,
 }
 
 pub type EntropySource = fn(&mut [u8]) -> Result<(), u32>;
 
 impl StandardDevices {
-    pub const EMPTY: Self = Self { entropy: None, ptys: None };
+    pub const EMPTY: Self = Self { entropy: None, ptys: None, console_mode: 0o200,
+        console_ctime: Timespec::new(0, 0), clock: || Err(crate::ENOSYS) };
 
     pub const fn with_entropy(entropy: EntropySource) -> Self {
-        Self { entropy: Some(entropy), ptys: None }
+        Self { entropy: Some(entropy), ..Self::EMPTY }
+    }
+
+    pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub const fn with_ptys(mut self, ptys: &'static mut PtyExport) -> Self {
@@ -169,6 +178,12 @@ impl Tree for StandardDevices {
     fn stat(&self, node: DeviceNode) -> Stat {
         match node {
             DeviceNode::Pty(node) => self.ptys.as_ref().unwrap().stat(node),
+            DeviceNode::Console => {
+                let mut stat = node.stat();
+                stat.st_mode = S_IFCHR | self.console_mode;
+                stat.st_ctim = self.console_ctime;
+                stat
+            }
             _ => node.stat(),
         }
     }
@@ -184,6 +199,20 @@ impl Tree for StandardDevices {
         match (node, io) {
             (DeviceNode::Pty(node), DeviceNode::Pty(io)) => self.ptys.as_ref().unwrap().stat_open(node, io),
             _ => self.getattr(node),
+        }
+    }
+
+    fn setattr(&mut self, node: DeviceNode, request: SetAttributes, writable: Option<bool>) -> Result<(), u32> {
+        match node {
+            DeviceNode::Pty(node) => self.ptys.as_mut().unwrap().setattr(node, request, writable),
+            DeviceNode::Console => {
+                self.console_mode = request.device_mode()?;
+                if let Ok(now) = (self.clock)() {
+                    self.console_ctime = now;
+                }
+                Ok(())
+            }
+            _ => Err(crate::EROFS),
         }
     }
 

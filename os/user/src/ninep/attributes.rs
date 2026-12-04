@@ -128,6 +128,14 @@ pub struct SetAttributes {
 }
 
 impl SetAttributes {
+    pub(super) fn device_mode(self) -> Result<u32, u32> {
+        let mode = self.mode.ok_or(crate::EROFS)?;
+        if self != (Self { mode: Some(mode), ctime: self.ctime, ..Self::default() }) {
+            return Err(crate::EROFS);
+        }
+        Ok(mode & 0o7777)
+    }
+
     /// A mounted FIFO uses this request after completing a read in the POSIX service.
     pub(super) fn access_now() -> Self {
         Self { times: [TimeUpdate::Now, TimeUpdate::Omit], ..Self::default() }

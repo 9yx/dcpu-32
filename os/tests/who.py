@@ -30,7 +30,13 @@ records = b"".join((
 checks = br"""set -e
 who -q
 TZ=UTC0 who -qTam /records
+if mesg; then exit 33; fi
 TZ=UTC0 who -Ts /records
+mesg y </dev/null >/tmp/mesg
+mesg </dev/null
+TZ=UTC0 who -Ts /records
+if mesg n; then exit 34; fi
+if mesg </dev/null >/dev/null 2>&1; then exit 35; else test "$?" -eq 2; fi
 TZ=UTC0 who -b /records
 TZ=UTC0 who -l /records
 TZ=UTC0 who -d /records
@@ -48,6 +54,10 @@ expected = (
     b"$ sh /checks\n"
     b"\n# users=0\n"
     b"alice bob\n# users=2\n"
+    b"is n\n"
+    b"alice - tty Nov 14 22:13\n"
+    b"bob ? pts/17 Nov 14 22:13\n"
+    b"is y\n"
     b"alice + tty Nov 14 22:13\n"
     b"bob ? pts/17 Nov 14 22:13\n"
     b" system boot Nov 14 22:13\n"
@@ -92,7 +102,7 @@ with TemporaryDirectory() as temp:
     temp = Path(temp)
     volume = temp / "root.ustar"
     configured = temp / "configured.ustar"
-    archive_files(volume, ("sh", "who", "mkdir", "cat"),
+    archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat"),
                   (("records", records), ("checks", checks), ("invalid", bytes(181))))
     archive_files(configured, ("sh", "who", "date"), (("etc/console-login", b"root\n"),))
     events = temp / "events"

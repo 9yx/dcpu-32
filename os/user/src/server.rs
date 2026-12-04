@@ -2553,7 +2553,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn fchmod(&mut self, fd: u32, mode: u32) -> Result<(), u32> {
-        let node = self.filesystem_node(fd)?;
+        let node = match self.descriptors.get(fd)? {
+            OpenFile::Console(..) => self.fs.console_node()?.ok_or(crate::ENOTSUP)?,
+            _ => self.filesystem_node(fd)?,
+        };
         self.fs.chmod(node, None, self.credentials, mode)
     }
 
@@ -2907,6 +2910,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let mut tty = Stat::device(2, 1, S_IFCHR | 0o600);
                 tty.st_rdev = crate::terminal::TTY_RDEV;
                 tty.st_atim = self.fs.console_atime;
+                if let Some(Node::Remote(console, _)) = self.fs.console_node()? {
+                    tty.st_mode = console.st_mode;
+                    tty.st_ctim = console.st_ctim;
+                }
                 tty
             }
         })

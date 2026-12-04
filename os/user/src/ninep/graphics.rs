@@ -93,6 +93,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
+    pub const fn with_terminal_clock(
+        mut self, clock: fn() -> Result<crate::stat::Timespec, u32>,
+    ) -> Self {
+        self.standard = self.standard.with_clock(clock);
+        self
+    }
+
     pub const fn with_ptys(mut self, ptys: &'static mut super::PtyExport) -> Self {
         self.standard = self.standard.with_ptys(ptys);
         self
@@ -340,6 +347,11 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Standard(node) => self.standard.getattr(node),
             _ => Ok(self.stat(node)),
         }
+    }
+
+    fn setattr(&mut self, node: Self::Node, request: super::SetAttributes, writable: Option<bool>) -> Result<(), u32> {
+        let GraphicsNode::Standard(node) = node else { return Err(crate::EROFS); };
+        self.standard.setattr(node, request, writable)
     }
 
     fn stat_open(&self, node: Self::Node, io_node: Self::Node) -> Result<Stat, u32> {

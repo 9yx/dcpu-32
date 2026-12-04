@@ -33,6 +33,7 @@ static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyEx
 static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(
         StandardDevices::with_entropy(entropy::fill)
+            .with_clock(|| clock_gettime(CLOCK_REALTIME))
             .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) }),
         IO_BUFFER_MAX as u32,
     );

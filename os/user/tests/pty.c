@@ -508,6 +508,24 @@ void _start(void) {
     CHECK(pthread_join(name_thread, &name_result) == 0 && name_result == &slave);
     CHECK(unlockpt(slave) == -1 && errno == EINVAL);
 
+    CHECK(seteuid(17) == 0);
+    CHECK(fchmod(slave, 0622) == -1 && errno == EPERM);
+    CHECK(open(path, O_WRONLY | O_NOCTTY) == -1 && errno == EACCES);
+    CHECK(seteuid(getuid()) == 0 && fchmod(slave, 0622) == 0);
+    CHECK(stat(path, &status) == 0 && (status.st_mode & 0777) == 0622);
+    CHECK(status.st_ctim.tv_sec != 0 || status.st_ctim.tv_nsec != 0);
+    CHECK(seteuid(17) == 0);
+    int message = open(path, O_WRONLY | O_NOCTTY);
+    CHECK(message >= 0);
+    CHECK(seteuid(getuid()) == 0 && chmod(path, 0600) == 0);
+    CHECK(fstat(slave, &status) == 0 && (status.st_mode & 0777) == 0600);
+    CHECK(seteuid(17) == 0);
+    CHECK(open(path, O_WRONLY | O_NOCTTY) == -1 && errno == EACCES);
+    CHECK(write(message, "m", 1) == 1 && close(message) == 0);
+    CHECK(seteuid(getuid()) == 0);
+    char message_byte;
+    CHECK(read(duplicate, &message_byte, 1) == 1 && message_byte == 'm');
+
     struct pollfd ends[] = {{duplicate, POLLIN | POLLOUT, 0}, {slave, POLLIN | POLLOUT, 0}};
     CHECK(poll(ends, 2, 0) == 2 && ends[0].revents == POLLOUT && ends[1].revents == POLLOUT);
     fd_set input;
