@@ -579,7 +579,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
             | DUP2 | DUP3 | FCNTL | PIPE | PIPE_WRITE_CHUNK | FILE_LOCK | POLL | LSEEK | PREAD_BUFFER | PWRITE_BUFFER | PREAD_VECTOR | PWRITE_VECTOR
             | IO_PIN | IO_UNPIN | IO_PIN_READ | IO_PIN_WRITE | IO_PIN_SYNC | IO_DESCRIPTION
-            | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP)
+            | PTY_CONTROL | TTYNAME | CTERMID | TCGETSID | TCGETPGRP | TCSETPGRP | SOCKET_RECV_DEADLINE)
         {
             if !matches!(operation, READ | WRITE | READ_BUFFER | READ_VECTOR
                 | WRITE_FILE_BUFFER | WRITE_VECTOR | PIPE_READ_MORE | PIPE_WRITE_BEGIN)
@@ -704,6 +704,19 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             });
             return Some(socket_value_reply(result));
         }
+        let receive_wait = if operation == SOCKET_RECV && request[0] & SOCKET_VECTOR != 0 {
+            (request[0] >> 16) as i32 & (SOCKET_RECV_UNTIL | SOCKET_RECV_UNTIMED)
+        } else { 0 };
+        let fixed_deadline = match receive_wait {
+            SOCKET_RECV_UNTIL => match (self.vector_offset)(caller, true) {
+                Ok(deadline) if deadline > 0 => Some(Some(deadline as u64)),
+                Ok(_) => return Some([EINVAL, 0, 0, 0]),
+                Err(errno) => return Some([errno, 0, 0, 0]),
+            },
+            SOCKET_RECV_UNTIMED => Some(None),
+            0 => None,
+            _ => return Some([EINVAL, 0, 0, 0]),
+        };
         if let Some((file, handle)) = internet_operation {
             if operation == SHUTDOWN {
                 use crate::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
@@ -785,7 +798,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Ok(now) => now,
                 Err(errno) => return Some([errno, 0, 0, 0]),
             };
-            let timeout = self.files.socket_timeout(file, timeout_kind);
+            let expires = fixed_deadline.unwrap_or_else(|| {
+                let timeout = self.files.socket_timeout(file, timeout_kind);
+                (timeout != 0).then(|| now.saturating_add(timeout))
+            });
+            if expires.is_some_and(|expires| now >= expires) {
+                return Some(result);
+            }
             let transfer = &mut self.transfers[endpoint_slot];
             if transfer.endpoint != caller || transfer.process != process_id {
                 transfer.reset(&mut self.fs, &mut self.files);
@@ -795,7 +814,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             self.files.retain(file);
             transfer.internet_wait = Some(InternetWait {
                 file, handle, operation: action, retry_at: now.saturating_add(INTERNET_POLL_US),
-                expires: (timeout != 0).then(|| now.saturating_add(timeout)),
+                expires,
             });
             self.pending_io |= 1 << endpoint_slot;
             return None;
@@ -819,19 +838,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             return reply;
         }
-        let receive_wait = if operation == SOCKET_RECV && request[0] & SOCKET_VECTOR != 0 {
-            (request[0] >> 16) as i32 & (SOCKET_RECV_UNTIL | SOCKET_RECV_UNTIMED)
-        } else { 0 };
-        let fixed_deadline = match receive_wait {
-            SOCKET_RECV_UNTIL => match (self.vector_offset)(caller, true) {
-                Ok(deadline) if deadline > 0 => Some(Some(deadline as u64)),
-                Ok(_) => return Some([EINVAL, 0, 0, 0]),
-                Err(errno) => return Some([errno, 0, 0, 0]),
-            },
-            SOCKET_RECV_UNTIMED => Some(None),
-            0 => None,
-            _ => return Some([EINVAL, 0, 0, 0]),
-        };
         let transfer = &mut self.transfers[endpoint_slot];
         if transfer.endpoint != caller || transfer.process != process_id {
             transfer.reset(&mut self.fs, &mut self.files);

@@ -9,13 +9,16 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_void}, net::{Ipv4Addr, SocketAddrV4}, sync::atomic::{AtomicBool, Ordering}};
     use dcpu32_user::{
-        close, dup, read, write, EAGAIN, EINVAL, ENOTCONN, EPIPE,
+        close, dup, read, write, EAGAIN, EINVAL, ENOTCONN, EOPNOTSUPP, EPIPE,
+        ffi::{recvmsg as c_recvmsg, sendmsg as c_sendmsg, MsgHdr},
         poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
         select::{select, FdSet, Timeval},
         signal::{sigaction, SigAction, SIGPIPE},
-        socket::{accept4_ipv4, bind_ipv4, listen, recv, send, shutdown, socket,
-            AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SHUT_WR, SOCK_STREAM},
-        uio::{readv, writev},
+        socket::{accept4_ipv4, bind_ipv4, listen, recv, recvmsg, send, sendmsg_with_rights,
+            setsockopt_timeval, shutdown, socket, AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL,
+            MSG_PEEK, MSG_WAITALL, SHUT_WR, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO},
+        time::monotonic_micros,
+        uio::{readv, writev, IoVec},
     };
 
     dcpu32_user::entry!(run);
@@ -33,6 +36,58 @@ mod guest {
 
     extern "C" fn mark_pipe(_: c_int) {
         BROKEN_PIPE.store(true, Ordering::Relaxed);
+    }
+
+    fn message_io(stream: i32, alias: i32) {
+        let mut first = [0u8; 800];
+        let mut second = [0u8; 500];
+        let mut control = [0xa5u8; 16];
+        let mut spans = [
+            IoVec { iov_base: first.as_mut_ptr().cast(), iov_len: 8 },
+            IoVec { iov_base: READ_ONLY.as_ptr().cast_mut().cast(), iov_len: READ_ONLY.len() },
+        ];
+        let name = 1usize as *mut c_void;
+        let mut msg = MsgHdr {
+            msg_name: name, msg_namelen: 99, msg_iov: spans.as_mut_ptr(), msg_iovlen: spans.len() as i32,
+            msg_control: control.as_mut_ptr().cast(), msg_controllen: control.len() as u32, msg_flags: -1,
+        };
+        write(1, b"POSIX vector first ready\n").unwrap();
+        // Keep the first destination smaller than the available TCP data so the
+        // second span fails in the same vector copy.
+        assert_eq!(unsafe { c_recvmsg(stream, &mut msg, 0) }, -1);
+        assert_eq!(unsafe { *__dcpu_errno_location() }, 14);
+        assert_eq!(&first[..8], &[0; 8]);
+        spans = [
+            IoVec { iov_base: first.as_mut_ptr().cast(), iov_len: 8 },
+            IoVec { iov_base: second.as_mut_ptr().cast(), iov_len: 8 },
+        ];
+        msg.msg_iov = spans.as_mut_ptr();
+        assert_eq!(unsafe { c_recvmsg(alias, &mut msg, MSG_PEEK) }, 16);
+        assert_eq!(&first[..8], &[0x37; 8]);
+        assert_eq!(&second[..8], &[0x37; 8]);
+        assert_eq!((msg.msg_name, msg.msg_namelen, msg.msg_controllen, msg.msg_flags), (name, 99, 0, 0));
+        assert_eq!(control, [0xa5; 16]);
+
+        spans = [
+            IoVec { iov_base: first.as_mut_ptr().cast(), iov_len: first.len() },
+            IoVec { iov_base: second.as_mut_ptr().cast(), iov_len: second.len() },
+        ];
+        msg.msg_iov = spans.as_mut_ptr();
+        msg.msg_controllen = control.len() as u32;
+        write(1, b"POSIX vector waitall ready\n").unwrap();
+        assert_eq!(unsafe { c_recvmsg(stream, &mut msg, MSG_WAITALL) }, 1300);
+        assert_eq!(&first[..700], &[0x37; 700]);
+        assert_eq!(&first[700..], &[0xa6; 100]);
+        assert_eq!(second, [0xa6; 500]);
+        assert_eq!((msg.msg_controllen, msg.msg_flags), (0, 0));
+        assert_eq!(recvmsg(alias, &mut [&mut [0; 8]], MSG_DONTWAIT), Err(EAGAIN));
+        assert_eq!(sendmsg_with_rights(stream, &[b"x"], &[alias], MSG_NOSIGNAL), Err(EOPNOTSUPP));
+        spans = [
+            IoVec { iov_base: first.as_ptr().cast_mut().cast(), iov_len: first.len() },
+            IoVec { iov_base: second.as_ptr().cast_mut().cast(), iov_len: second.len() },
+        ];
+        msg.msg_iov = spans.as_mut_ptr();
+        assert_eq!(unsafe { c_sendmsg(alias, &msg, MSG_NOSIGNAL) }, 1024);
     }
 
     fn run() -> i32 {
@@ -92,6 +147,7 @@ mod guest {
         let count = recv(alias, &mut scalar, 0).unwrap();
         assert_eq!(&scalar[..count], b"scalar send and recv");
         assert_eq!(send(stream, &scalar[..count], MSG_NOSIGNAL), Ok(count));
+        message_io(stream, alias);
         assert_eq!(read(stream, &mut marker), Ok(1));
         assert_eq!(marker[0], b'!');
         assert_eq!(unsafe { c_shutdown(stream, SHUT_WR) }, 0);
@@ -100,8 +156,15 @@ mod guest {
         assert!(!BROKEN_PIPE.load(Ordering::Relaxed));
         assert_eq!(write(alias, b"x"), Err(EPIPE));
         assert!(BROKEN_PIPE.load(Ordering::Relaxed));
-        assert_eq!(read(alias, &mut scalar), Ok(7));
-        assert_eq!(&scalar[..7], b"reverse");
+        ready[0] = PollFd::new(alias, POLLIN);
+        assert_eq!(poll(&mut ready, -1), Ok(1));
+        setsockopt_timeval(alias, SOL_SOCKET, SO_RCVTIMEO, Timeval { tv_sec: 0, tv_usec: 6_000 }).unwrap();
+        let start = monotonic_micros().unwrap();
+        assert_eq!(recvmsg(alias, &mut [&mut scalar[..3], &mut marker], MSG_WAITALL), Ok(7));
+        assert!(monotonic_micros().unwrap() >= start + 6_000);
+        assert_eq!(&scalar[..3], b"rev");
+        assert_eq!(&marker[..4], b"erse");
+        write(1, b"POSIX vector timeout complete\n").unwrap();
         close(stream).unwrap();
         ready[0] = PollFd::new(alias, POLLIN | POLLOUT);
         assert_eq!(poll(&mut ready, -1), Ok(1));

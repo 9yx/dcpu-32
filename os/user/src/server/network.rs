@@ -2,7 +2,7 @@
 use core::net::SocketAddrV4;
 
 use crate::{
-    pipe::End, protocol::*, socket::{MSG_NOSIGNAL, MSG_PEEK},
+    pipe::End, protocol::*, socket::{MSG_NOSIGNAL, MSG_PEEK, SCM_MAX_FD},
     EINVAL, EOPNOTSUPP,
 };
 use dcpu32_os_abi::IO_BUFFER_MAX;
@@ -12,7 +12,7 @@ pub(crate) const STREAM_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum StreamRequest {
-    Receive { count: usize, inline: bool, peek: bool },
+    Receive { count: usize, inline: bool, peek: bool, prefix: usize },
     Send { count: usize, inline: bool, no_signal: bool },
 }
 
@@ -23,10 +23,13 @@ impl StreamRequest {
 
     pub(super) fn parse([header, _, _, length]: Message) -> Result<(Self, bool), u32> {
         let op = header & 0xffff;
+        let vector = matches!(op, SOCKET_RECV | SOCKET_SEND) && header & SOCKET_VECTOR != 0;
+        let header = if vector { header & !SOCKET_VECTOR } else { header };
         let flags = (header >> 16) as i32;
         let mut dont_wait = false;
         let mut peek = false;
         let mut no_signal = false;
+        let mut prefix = 0;
         let inline = matches!(op, READ | WRITE);
         let count = if inline {
             let count = flags as usize;
@@ -36,8 +39,12 @@ impl StreamRequest {
             count
         } else {
             let allowed = match op {
-                SOCKET_RECV => MSG_PEEK | SOCKET_DONTWAIT,
-                SOCKET_SEND => MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED,
+                SOCKET_RECV => MSG_PEEK | SOCKET_DONTWAIT | if vector {
+                    SOCKET_RIGHTS_MASK | SOCKET_RIGHTS_CLOEXEC | SOCKET_RIGHTS_CLOFORK
+                        | SOCKET_RECV_UNTIL | SOCKET_RECV_UNTIMED
+                } else { 0 },
+                SOCKET_SEND => MSG_NOSIGNAL | SOCKET_DONTWAIT | SOCKET_SEND_CAPPED
+                    | if vector { SOCKET_RIGHTS_MASK } else { 0 },
                 WRITE_FILE_BUFFER => SOCKET_SEND_CAPPED,
                 _ => 0,
             };
@@ -48,15 +55,24 @@ impl StreamRequest {
             peek = flags & MSG_PEEK != 0;
             no_signal = flags & MSG_NOSIGNAL != 0;
             let count = length as usize;
-            if count > IO_BUFFER_MAX && !matches!(op, READ_VECTOR | WRITE_VECTOR) {
+            if vector {
+                let rights = ((flags & SOCKET_RIGHTS_MASK) >> SOCKET_RIGHTS_SHIFT) as usize;
+                if rights > SCM_MAX_FD || count < rights * 4 {
+                    return Err(EINVAL);
+                }
+                if op == SOCKET_SEND && rights != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                prefix = rights * 4;
+            } else if count > IO_BUFFER_MAX && !matches!(op, READ_VECTOR | WRITE_VECTOR) {
                 return Err(EINVAL);
             }
-            count.min(STREAM_BYTES)
+            (count - prefix).min(STREAM_BYTES)
         };
         let request = if matches!(op, WRITE | WRITE_FILE_BUFFER | WRITE_VECTOR | SOCKET_SEND) {
             Self::Send { count, inline, no_signal }
         } else {
-            Self::Receive { count, inline, peek }
+            Self::Receive { count, inline, peek, prefix }
         };
         Ok((request, dont_wait))
     }
@@ -69,19 +85,24 @@ impl StreamRequest {
     }
 
     pub(super) fn execute(
-        self, network: &mut dyn NetworkPort, handle: u8, staged: &[u8],
+        self, network: &mut dyn NetworkPort, handle: u8, staged: &mut [u8],
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Message {
         match self {
             Self::Receive { count: 0, .. } | Self::Send { count: 0, .. } => [0; 4],
-            Self::Receive { count, inline, peek } => {
+            Self::Receive { count, inline, peek, prefix } => {
                 let mut bytes = [0; INLINE];
                 let result = network.receive(handle, count, peek, &mut |data| {
                     if inline {
                         bytes[..data.len()].copy_from_slice(data);
                         Ok(())
-                    } else {
+                    } else if prefix == 0 {
                         copy(data)
+                    } else {
+                        // Advance over the private descriptor output span with the same checked copy.
+                        staged[..prefix].fill(0);
+                        staged[prefix..prefix + data.len()].copy_from_slice(data);
+                        copy(&staged[..prefix + data.len()])
                     }
                 });
                 match result {
