@@ -131,6 +131,9 @@ pub const CLOCK_SLEEP_US: u32 = 34;
 pub const CLOCK_REALTIME_US: u32 = 35;
 /// Set the guest's Unix clock from B (low) and C (high). Requires effective UID 0.
 pub const CLOCK_SET_REALTIME_US: u32 = 36;
+/// A is 1 if the clock has stepped. B/C and X/Y carry the old and new Unix
+/// microseconds, low word first. A and all payload words are zero otherwise.
+pub const CLOCK_LAST_REALTIME_CHANGE_US: u32 = 117;
 /// A replaces the process's SIGALRM timer in seconds; B returns the previous time left.
 pub const ALARM: u32 = 39;
 /// Interruptible exchange with the POSIX service; A holds a temporary signal mask.

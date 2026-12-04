@@ -3,7 +3,8 @@ pub use crate::stat::Timespec;
 use crate::select::Timeval;
 use crate::{EINTR, EINVAL, EIO, ENOTSUP, EOVERFLOW, EPERM, ESRCH};
 use dcpu32_os_abi::{
-    ALARM, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
+    ALARM, CLOCK_LAST_REALTIME_CHANGE_US, CLOCK_MONOTONIC_US, CLOCK_REALTIME_US,
+    CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     CPU_CLOCK_THREAD, PROCESS_CPU_CLOCK, PROCESS_TIMES, PROCESS_USAGE,
     SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
     TIMER_GETTIME, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
@@ -240,6 +241,24 @@ pub fn clock_settime(clock: i32, time: Timespec) -> Result<(), u32> {
         Ok(())
     } else {
         Err(errno(reply.words[0]))
+    }
+}
+
+/// Read the previous and new realtime values of the last successful clock step.
+pub fn last_realtime_change() -> Result<Option<(Timeval, Timeval)>, u32> {
+    let reply = crate::transport::invoke(CLOCK_LAST_REALTIME_CHANGE_US, 0, [0; 4]);
+    match (reply.status, reply.endpoint, reply.words) {
+        (0, 0, _) => Ok(None),
+        (0, 1, [before_lo, before_hi, after_lo, after_hi]) => {
+            let time = |lo, hi| {
+                let micros = words_to_micros(lo, hi);
+                Timeval { tv_sec: (micros / 1_000_000) as i64, tv_usec: (micros % 1_000_000) as i32 }
+            };
+            Ok(Some((time(before_lo, before_hi), time(after_lo, after_hi))))
+        }
+        (0, _, _) => Err(EIO),
+        (_, _, [0 | crate::ENOSYS, ..]) => Ok(None), // Older kernels lack the query.
+        (_, _, [error, ..]) => Err(errno(error)),
     }
 }
 

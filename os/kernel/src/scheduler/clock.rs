@@ -194,11 +194,22 @@ impl Kernel {
         self.tasks[slot].frame.complete(0, 0, [now as u32, (now >> 32) as u32, 0, 0]);
     }
 
+    pub(super) fn realtime_change_reply(&mut self, slot: usize) {
+        let (before, after) = self.last_realtime_change.unwrap_or_default();
+        self.tasks[slot].frame.complete(0, u32::from(self.last_realtime_change.is_some()), [
+            before as u32, (before >> 32) as u32, after as u32, (after >> 32) as u32,
+        ]);
+    }
+
     pub(super) fn set_realtime(&mut self, slot: usize, lo: u32, hi: u32) {
         if self.tasks[slot].user_ids.effective != 0 {
             return self.tasks[slot].error(EPERM);
         }
-        self.realtime = u64::from(lo) | (u64::from(hi) << 32);
+        let next = u64::from(lo) | (u64::from(hi) << 32);
+        if self.realtime != next {
+            self.last_realtime_change = Some((self.realtime, next));
+            self.realtime = next;
+        }
         self.sample_clock(self.clock_raw);
         self.tasks[slot].frame.complete(0, 0, [0; 4]);
     }

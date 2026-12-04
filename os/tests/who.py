@@ -96,13 +96,19 @@ with TemporaryDirectory() as temp:
                   (("records", records), ("checks", checks), ("invalid", bytes(181))))
     archive_files(configured, ("sh", "who", "date"), (("etc/console-login", b"root\n"),))
     events = temp / "events"
-    restart = b"exec /bin/sh -c 'who -q; TZ=UTC0 who -b; TZ=UTC0 who am i'"
-    commands = b"TZ=UTC0 who am i\ndate -u 111423002023 >/dev/null\n" + restart + b"\n"
+    first_step = b"date -u 111423002023 >/dev/null"
+    second_step = b"date -u 111423452023 >/dev/null"
+    restart = b"exec /bin/sh -c 'who -q; TZ=UTC0 who -b; TZ=UTC0 who -t; TZ=UTC0 who am i'"
+    commands = b"\n".join((b"TZ=UTC0 who am i", b"who -t", first_step, second_step, restart, b""))
     configured_output = (
         b"$ TZ=UTC0 who am i\nroot tty Nov 14 22:13\n"
-        b"$ date -u 111423002023 >/dev/null\n"
+        b"$ who -t\n"
+        b"$ " + first_step + b"\n"
+        b"$ " + second_step + b"\n"
         b"$ " + restart + b"\nroot\n# users=1\n"
         b" system boot Nov 14 22:13\n"
+        b" old time Nov 14 23:00\n"
+        b" new time Nov 14 23:45\n"
         b"root tty Nov 14 22:13\nconsole: stopped\n"
     )
     for image in (direct, ninep):

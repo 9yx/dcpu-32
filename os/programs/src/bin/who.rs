@@ -12,15 +12,16 @@ use dcpu32_user::{
     close, open, stat, tcgetsid, ttyname, EINVAL, EIO, ENODEV, ENOTTY, ENXIO,
     O_NOCTTY, O_RDONLY, TTY_NAME_MAX,
     stat::{Stat, S_IFCHR, S_IFMT},
-    time::{clock_gettime, CLOCK_REALTIME},
+    time::{clock_gettime, last_realtime_change, CLOCK_REALTIME},
     utmpx::{self, Utmpx, BOOT_TIME, DEAD_PROCESS, INIT_PROCESS, LOGIN_PROCESS, NEW_TIME, OLD_TIME, USER_PROCESS},
 };
 
 dcpu32_programs::entry!(run);
 
 const USERS: u16 = 1 << USER_PROCESS;
+const CLOCK_TIMES: u16 = (1 << OLD_TIME) | (1 << NEW_TIME);
 const ALL: u16 = USERS | (1 << BOOT_TIME) | (1 << DEAD_PROCESS) | (1 << INIT_PROCESS)
-    | (1 << LOGIN_PROCESS) | (1 << OLD_TIME) | (1 << NEW_TIME);
+    | (1 << LOGIN_PROCESS) | CLOCK_TIMES;
 
 #[derive(Default)]
 struct Options {
@@ -55,7 +56,7 @@ impl Options {
                     b'p' => options.records |= 1 << INIT_PROCESS,
                     // DCPU-32 has no init run levels or corresponding records.
                     b'r' => options.records |= 1 << 1,
-                    b't' => options.records |= (1 << OLD_TIME) | (1 << NEW_TIME),
+                    b't' => options.records |= CLOCK_TIMES,
                     b'H' => options.headings = true,
                     b'm' => options.current = true,
                     b'q' => options.quick = true,
@@ -127,26 +128,39 @@ fn report(start: &Startup<'_>, options: Options, file: Option<&[u8]>) -> Result<
         }
         heading.finish()?;
     }
-    utmpx::visit(file, |entry| {
-        if options.records & (1 << entry.ut_type) == 0 {
-            return Ok(());
-        }
-        let line = terminal_name(text(&entry.ut_line));
-        if let Some((selected, sid)) = current {
-            if entry.ut_type != USER_PROCESS || (line, entry.ut_pid) != (selected, sid) {
+    let clock_change = if file.is_none() && !options.current && options.records & CLOCK_TIMES != 0 {
+        last_realtime_change()?
+    } else {
+        None
+    };
+    let records = if clock_change.is_some() { options.records & !CLOCK_TIMES } else { options.records };
+    if records != 0 {
+        utmpx::visit(file, |entry| {
+            if records & (1 << entry.ut_type) == 0 {
                 return Ok(());
             }
-        }
-        if options.quick {
-            if count != 0 {
-                write_all(1, b" ")?;
+            let line = terminal_name(text(&entry.ut_line));
+            if let Some((selected, sid)) = current {
+                if entry.ut_type != USER_PROCESS || (line, entry.ut_pid) != (selected, sid) {
+                    return Ok(());
+                }
             }
-            write_all(1, text(&entry.ut_user))?;
-            count += 1;
-            return Ok(());
+            if options.quick {
+                if count != 0 {
+                    write_all(1, b" ")?;
+                }
+                write_all(1, text(&entry.ut_user))?;
+                count += 1;
+                return Ok(());
+            }
+            print_entry(entry, line, zone, now, &options)
+        })?;
+    }
+    if let Some((before, after)) = clock_change {
+        for (ut_type, ut_tv) in [(OLD_TIME, before), (NEW_TIME, after)] {
+            print_entry(Utmpx { ut_type, ut_tv, ..Utmpx::EMPTY }, b"", zone, now, &options)?;
         }
-        print_entry(entry, line, zone, now, &options)
-    })?;
+    }
     if options.quick {
         let mut line = Line::new();
         writeln!(line, "\n# users={count}").map_err(|_| EIO)?;

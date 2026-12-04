@@ -348,6 +348,7 @@ pub struct Kernel {
     event_realtime_deadline: Option<u64>,
     event_deadline_first: bool,
     realtime: u64,
+    last_realtime_change: Option<(u64, u64)>,
     clock_raw: u64,
     clock_elapsed: u64,
     dispatched_at: u32,
@@ -389,6 +390,7 @@ impl Kernel {
             event_realtime_deadline: None,
             event_deadline_first: false,
             realtime: 0,
+            last_realtime_change: None,
             clock_raw: 0,
             clock_elapsed: 0,
             dispatched_at: 0,
@@ -1688,6 +1690,7 @@ impl Kernel {
                 self.tasks[caller].frame.complete(0, 0, [soft, hard, 0, 0]);
             }
             (dcpu32_os_abi::CLOCK_REALTIME_US, caller) => self.clock_reply(caller, self.realtime),
+            (dcpu32_os_abi::CLOCK_LAST_REALTIME_CHANGE_US, caller) => self.realtime_change_reply(caller),
             (dcpu32_os_abi::CLOCK_SET_REALTIME_US, caller) => {
                 self.set_realtime(caller, frame.regs[B], frame.regs[C]);
             }
@@ -2669,6 +2672,32 @@ mod tests {
         kernel.sample_clock(110);
         assert!(kernel.tasks[2].runnable());
         assert!(!kernel.sleeping());
+    }
+
+    #[test]
+    fn realtime_change_reports_the_last_successful_step() {
+        use dcpu32_os_abi::{CLOCK_LAST_REALTIME_CHANGE_US, CLOCK_SET_REALTIME_US};
+        let mut kernel = boot_four();
+        kernel.init_realtime(1u64 << 32);
+        kernel.sample_clock(10);
+        run(&mut kernel, CLIENT, CLOCK_LAST_REALTIME_CHANGE_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[A], 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0; 4]);
+
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [20, 2, 0, 0]);
+        kernel.sample_clock(50);
+        kernel.tasks[2].user_ids.effective = 1000;
+        run(&mut kernel, 2, CLOCK_SET_REALTIME_US, 0, [99, 3, 0, 0]);
+        assert_eq!(kernel.tasks[2].frame.payload()[0], EPERM);
+        run(&mut kernel, 2, CLOCK_LAST_REALTIME_CHANGE_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[2].frame.regs[A], 1);
+        assert_eq!(kernel.tasks[2].frame.payload(), [10, 1, 20, 2]);
+
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [0; 4]);
+        run(&mut kernel, CLIENT, CLOCK_SET_REALTIME_US, 0, [0; 4]);
+        run(&mut kernel, 2, CLOCK_LAST_REALTIME_CHANGE_US, 0, [0; 4]);
+        assert_eq!(kernel.tasks[2].frame.regs[A], 1);
+        assert_eq!(kernel.tasks[2].frame.payload(), [60, 2, 0, 0]);
     }
 
     #[test]
