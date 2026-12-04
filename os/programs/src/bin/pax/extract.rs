@@ -8,11 +8,11 @@ use super::{
 use alloc::{format, vec::Vec};
 use dcpu32_programs::io::{diagnostic, write_all};
 use dcpu32_user::{
-    AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, O_CLOEXEC,
+    AT_FDCWD, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, EEXIST, EINVAL, ENOENT, ENOSPC, EOVERFLOW, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_SEARCH, O_WRONLY, current_umask, fchmodat,
-    fchownat, fstatat, getpid, linkat, mkdirat, mkfifoat, openat, renameat,
+    fchownat, fstatat, getpid, linkat, mkdirat, mkfifoat, mknodat, openat, renameat,
     stat::{
-        S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID, S_ISVTX, Timespec, UTIME_OMIT,
+        S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_ISGID, S_ISUID, S_ISVTX, Timespec, UTIME_OMIT,
     },
     symlinkat, unlinkat, utimensat,
 };
@@ -90,7 +90,7 @@ impl<'a> Extractor<'a> {
         let name = clean(name, false).ok()?;
         let (dir, base) = parent(self.root.0, &name, false).ok()?;
         let info = fstatat(dir.0, base, AT_SYMLINK_NOFOLLOW).ok()?;
-        (info.st_mode & S_IFMT == S_IFREG).then_some(identity(&info))
+        matches!(info.st_mode & S_IFMT, S_IFREG | S_IFCHR | S_IFBLK).then_some(identity(&info))
     }
 
     pub fn receive(
@@ -166,7 +166,7 @@ impl<'a> Extractor<'a> {
         }
         if let Some(source) = source.filter(|_| {
             self.options.link_copy
-                && matches!(member.kind, Kind::File | Kind::Hardlink | Kind::Fifo)
+                && (matches!(member.kind, Kind::File | Kind::Hardlink | Kind::Fifo) || member.kind.device().is_some())
         }) {
             if let Ok(temporary) = self.stage_source_link(source, parent.0) {
                 if let Err(error) = data(None) {
@@ -174,7 +174,7 @@ impl<'a> Extractor<'a> {
                     return Err(error);
                 }
                 return match self.publish(parent.0, &temporary, base) {
-                    Ok(published) => Ok(published && member.kind == Kind::File),
+                    Ok(published) => Ok(published && member.kind.tracks_links()),
                     Err(_) => {
                         self.error(&member.name, b"cannot publish destination link");
                         Ok(false)
@@ -215,7 +215,10 @@ impl<'a> Extractor<'a> {
             .map(|fd| Some(Fd(fd))),
             Kind::Symlink => symlinkat(&member.target, parent.0, name).map(|()| None),
             Kind::Fifo => mkfifoat(parent.0, name, 0o600).map(|()| None),
-            _ => Err(EINVAL),
+            kind => {
+                let (mode, number) = kind.device().ok_or(EINVAL)?;
+                mknodat(parent.0, name, mode | 0o600, number.ok_or(EOVERFLOW)?).map(|()| None)
+            }
         }) {
             Ok(stage) => stage,
             Err(_) => {
@@ -230,7 +233,7 @@ impl<'a> Extractor<'a> {
                 self.error(&member.name, b"cannot preserve all file attributes");
             }
             match self.publish(parent.0, &temporary, base) {
-                Ok(published) => return Ok(published && member.kind == Kind::File),
+                Ok(published) => return Ok(published && member.kind.tracks_links()),
                 Err(_) => self.error(&member.name, b"cannot publish destination member"),
             }
         } else {
@@ -319,7 +322,7 @@ impl<'a> Extractor<'a> {
         let target = clean(target, false)?;
         let (source, base) = parent(self.root.0, &target, false)?;
         let info = fstatat(source.0, base, AT_SYMLINK_NOFOLLOW)?;
-        if !matches!(info.st_mode & S_IFMT, S_IFREG | S_IFLNK | S_IFIFO) {
+        if !matches!(info.st_mode & S_IFMT, S_IFREG | S_IFLNK | S_IFIFO | S_IFCHR | S_IFBLK) {
             return Err(EINVAL);
         }
         if fstatat(parent_fd, name, AT_SYMLINK_NOFOLLOW)

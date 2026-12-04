@@ -13,7 +13,7 @@ use dcpu32_user::{
     O_NONBLOCK, O_RDONLY, PATH_MAX, current_umask,
     dirent::DirEntry,
     fchmod, fstat, fsync, futimens, lstat, open, read_dir, readlink, realpath, rename, stat,
-    stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, Timespec},
+    stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat, Timespec},
     temporary::mkstemp,
     unlink, utimensat,
 };
@@ -144,6 +144,8 @@ impl<'a> Walker<'a> {
             S_IFDIR => Kind::Directory,
             S_IFLNK => Kind::Symlink,
             S_IFIFO => Kind::Fifo,
+            S_IFCHR => Kind::Character(Some(info.st_rdev)),
+            S_IFBLK => Kind::Block(Some(info.st_rdev)),
             _ => {
                 self.error(path, b"unsupported source file type");
                 return Ok(());
@@ -166,12 +168,12 @@ impl<'a> Walker<'a> {
             follow,
         };
         let mut source = None;
-        if kind == Kind::File {
+        if kind.tracks_links() {
             if let Some(target) = self.seen.get(&identity(&info)) {
                 member.kind = Kind::Hardlink;
                 member.target.clone_from(target);
             }
-            if member.kind == Kind::File || self.options.link_data {
+            if kind == Kind::File && (member.kind == Kind::File || self.options.link_data) {
                 member.size = u64::try_from(info.st_size).map_err(|_| EINVAL)?;
                 if !self.options.link_copy {
                     match origin.open() {
@@ -203,7 +205,7 @@ impl<'a> Walker<'a> {
                 self.error(path, b"cannot restore source access time");
             }
         }
-        if emitted? && self.encode_links && member.kind == Kind::File && info.st_nlink > 1 {
+        if emitted? && self.encode_links && member.kind.tracks_links() && info.st_nlink > 1 {
             self.seen.insert(identity(&info), member.name);
         }
 

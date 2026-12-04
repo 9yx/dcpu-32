@@ -8,7 +8,7 @@ use super::{
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use dcpu32_user::{
     EINVAL, ENOMEM, EOVERFLOW, PATH_MAX,
-    stat::{S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec},
+    stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec},
 };
 
 pub(super) const MAGIC: [u8; 6] = *b"070707";
@@ -69,6 +69,8 @@ impl Reader {
             S_IFDIR => Kind::Directory,
             S_IFLNK => Kind::Symlink,
             S_IFIFO => Kind::Fifo,
+            S_IFCHR => Kind::Character(Some(number(42, 48)? as u32)),
+            S_IFBLK => Kind::Block(Some(number(42, 48)? as u32)),
             _ => Kind::Unsupported,
         };
         let mut member = Member {
@@ -83,7 +85,7 @@ impl Reader {
             atime: None,
         };
         let links = number(36, 42)?;
-        self.group = (kind == Kind::File && links > 1).then_some(id);
+        self.group = (kind.tracks_links() && links > 1).then_some(id);
         self.max_id = self.max_id.max(id);
         self.advance((HEADER_SIZE + name_size) as u64)?;
         if kind == Kind::Symlink {
@@ -94,7 +96,7 @@ impl Reader {
             stream::exact(self.fd, &mut member.target)?;
             self.advance(size)?;
             member.size = 0;
-        } else if matches!(kind, Kind::Directory | Kind::Fifo) && size != 0 {
+        } else if (matches!(kind, Kind::Directory | Kind::Fifo) || kind.device().is_some()) && size != 0 {
             return Err(EINVAL);
         }
         self.last_header = header;
@@ -179,9 +181,9 @@ impl Encoder {
             Kind::Directory => S_IFDIR,
             Kind::Symlink => S_IFLNK,
             Kind::Fifo => S_IFIFO,
-            _ => return Err(EINVAL),
+            kind => kind.device().ok_or(EINVAL)?.0,
         };
-        let grouped = member.kind == Kind::File && links > 1;
+        let grouped = member.kind.tracks_links() && links > 1;
         let id = if let Some(&known) = self.groups.get(&identity) {
             known
         } else {
@@ -196,6 +198,9 @@ impl Encoder {
         } else {
             member.size
         };
+        let device = member.kind.device()
+            .map(|(_, number)| number.ok_or(EOVERFLOW))
+            .transpose()?.unwrap_or(0);
         header(
             writer,
             &member.name,
@@ -206,7 +211,7 @@ impl Encoder {
                 u64::from(member.uid),
                 u64::from(member.gid),
                 if grouped { u64::from(links) } else { 1 },
-                0,
+                u64::from(device),
                 u64::try_from(member.mtime.tv_sec).map_err(|_| EOVERFLOW)?,
                 member.name.len() as u64 + 1,
                 size,

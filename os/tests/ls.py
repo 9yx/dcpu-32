@@ -48,6 +48,8 @@ cases = [
     (b"ls -i z", re.compile(rb"[1-9]\d* z\n"), 0),
     (b"ls -q /quirks", b"a?b\n", 0),
     (b"ls -l link", re.compile(rb"lrwxrwxrwx 1 root root \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -ln /dev/null", b"crw-rw-rw- 1 0 0 0,0 Jan  1  1970 /dev/null\n", 0),
+    (b"ls -ln /dev/urandom", b"cr--r--r-- 1 0 0 1,1 Jan  1  1970 /dev/urandom\n", 0),
     (b"ls -n link", re.compile(rb"lrwxrwxrwx 1 0 0 \d+ Jan  1  1970 link -> nested\n"), 0),
     (b"ls -Cn1 link", re.compile(rb"lrwxrwxrwx 1 0 0 \d+ Jan  1  1970 link -> nested\n"), 0),
     (b"ls -ng /blocks/one", b"-rw-r--r-- 1 77 1 Jan  1  1970 /blocks/one\n", 0),

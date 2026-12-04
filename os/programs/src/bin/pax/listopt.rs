@@ -390,11 +390,8 @@ fn mode(entry: &Entry<'_, '_>, key: &[u8]) -> Result<u32, u32> {
         Kind::Symlink => S_IFLNK,
         Kind::Fifo => S_IFIFO,
         Kind::File | Kind::Hardlink => S_IFREG,
-        Kind::Unsupported => match entry.keyword(b"typeflag") {
-            Some(b"3") => S_IFCHR,
-            Some(b"4") => S_IFBLK,
-            _ => entry.keyword(b"c_mode").map_or(Ok(0), tar::octal)? as u32 & S_IFMT,
-        },
+        Kind::Unsupported => entry.keyword(b"c_mode").map_or(Ok(0), tar::octal)? as u32 & S_IFMT,
+        kind => kind.device().ok_or(EINVAL)?.0,
     };
     Ok(stored | kind)
 }

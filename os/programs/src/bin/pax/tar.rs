@@ -122,6 +122,25 @@ impl<'a> Reader<'a> {
 
             let prefix = field(&block[345..500]);
             let base = field(&block[..100]);
+            let device = || -> Result<Option<u32>, u32> {
+                let component = |key: &[u8], offset| {
+                    octal(self.value(key).unwrap_or(&block[offset..offset + 8]))
+                };
+                let major = u16::try_from(component(b"devmajor", 329)?).ok();
+                let minor = u16::try_from(component(b"devminor", 337)?).ok();
+                Ok(major.zip(minor).map(|(major, minor)| u32::from(major) << 16 | u32::from(minor)))
+            };
+            let kind = match flag {
+                0 | b'0' | b'7' => Kind::File,
+                b'1' => Kind::Hardlink,
+                b'2' => Kind::Symlink,
+                b'3' => Kind::Character(device()?),
+                b'4' => Kind::Block(device()?),
+                b'5' => Kind::Directory,
+                b'6' => Kind::Fifo,
+                _ => Kind::Unsupported,
+            };
+            let no_data = kind.device().is_some() || kind == Kind::Fifo;
             let mut member = Member {
                 name: self.value(b"path").map_or_else(
                     || {
@@ -137,17 +156,10 @@ impl<'a> Reader<'a> {
                     .value(b"linkpath")
                     .unwrap_or_else(|| field(&block[157..257]))
                     .to_vec(),
-                kind: match flag {
-                    0 | b'0' | b'7' => Kind::File,
-                    b'1' => Kind::Hardlink,
-                    b'2' => Kind::Symlink,
-                    b'5' => Kind::Directory,
-                    b'6' => Kind::Fifo,
-                    _ => Kind::Unsupported,
+                kind,
+                size: if no_data { 0 } else {
+                    self.value(b"size").map_or_else(|| octal(&block[124..136]), decimal)?
                 },
-                size: self
-                    .value(b"size")
-                    .map_or_else(|| octal(&block[124..136]), decimal)?,
                 mode: octal(&block[100..108])? as u32 & 0o7777,
                 uid: self
                     .value(b"uid")
@@ -171,9 +183,9 @@ impl<'a> Reader<'a> {
                 member.mtime = omitted_time();
             }
             self.last_header = block;
-            self.payload_size = self
-                .raw_value(b"size")
-                .map_or_else(|| octal(&block[124..136]), decimal)?;
+            self.payload_size = if no_data { 0 } else {
+                self.raw_value(b"size").map_or_else(|| octal(&block[124..136]), decimal)?
+            };
             if member.name.is_empty() {
                 return Err(EINVAL);
             }
@@ -491,7 +503,7 @@ pub(super) fn write(
             omit(b"gid"),
             supplied(b"gid"),
         )?;
-        if member.kind == Kind::Hardlink && pax.link_data && automatic(b"size") {
+        if member.kind == Kind::Hardlink && pax.link_data && source.is_some() && automatic(b"size") {
             // The explicit size distinguishes a zero-byte copy from a plain link.
             if put_octal(&mut block[124..136], member.size).is_err() {
                 put_octal(&mut block[124..136], 0)?;
@@ -560,10 +572,17 @@ pub(super) fn write(
         Kind::File => b'0',
         Kind::Hardlink => b'1',
         Kind::Symlink => b'2',
+        Kind::Character(_) => b'3',
+        Kind::Block(_) => b'4',
         Kind::Directory => b'5',
         Kind::Fifo => b'6',
         Kind::Unsupported => return Err(EINVAL),
     };
+    if let Some((_, number)) = member.kind.device() {
+        let number = number.ok_or(EOVERFLOW)?;
+        put_octal(&mut block[329..337], u64::from(number >> 16))?;
+        put_octal(&mut block[337..345], u64::from(number & u32::from(u16::MAX)))?;
+    }
     seal(writer, &mut block, kind)?;
     if member.size != 0 {
         writer.payload(source.ok_or(EINVAL)?, member.size)?;

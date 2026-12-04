@@ -1,7 +1,7 @@
 //! Shared archive member contract and input format detection.
 use super::{cpio, stream, tar};
 use alloc::vec::Vec;
-use dcpu32_user::stat::Timespec;
+use dcpu32_user::stat::{S_IFBLK, S_IFCHR, Timespec};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -10,7 +10,24 @@ pub(super) enum Kind {
     Symlink,
     Hardlink,
     Fifo,
+    // The archive number can be wider than the guest dev_t.
+    Character(Option<u32>),
+    Block(Option<u32>),
     Unsupported,
+}
+
+impl Kind {
+    pub fn device(self) -> Option<(u32, Option<u32>)> {
+        match self {
+            Self::Character(number) => Some((S_IFCHR, number)),
+            Self::Block(number) => Some((S_IFBLK, number)),
+            _ => None,
+        }
+    }
+
+    pub fn tracks_links(self) -> bool {
+        self == Self::File || self.device().is_some()
+    }
 }
 
 #[derive(Clone)]

@@ -484,7 +484,7 @@ fn read_archive(
             let original = tar_archive.then(|| tar_link_key(&member.name)).flatten();
             let group = if tar_archive {
                 match member.kind {
-                    Kind::File => original.clone(),
+                    kind if kind.tracks_links() => original.clone(),
                     Kind::Hardlink => tar_link_key(&member.target),
                     _ => None,
                 }
@@ -517,7 +517,7 @@ fn read_archive(
                         links.insert(key, (member.name.clone(), id));
                     }
                     if let Some(key) = group {
-                        if !tar_archive || member.kind == Kind::File {
+                        if !tar_archive || member.kind.tracks_links() {
                             links.insert(key, (member.name, id));
                         } else {
                             links.entry(key).or_insert((member.name, id));

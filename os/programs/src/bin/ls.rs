@@ -13,7 +13,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
     readlinkat, stat, tcgetwinsize,
-    stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
+    stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
     O_NOFOLLOW, O_RDONLY, PATH_MAX,
@@ -414,7 +414,13 @@ impl Listing<'_> {
             if !self.options.omit_group {
                 self.push_id(info.st_gid, accounts::group_name);
             }
-            self.push_number(info.st_size.max(0) as u64);
+            if matches!(info.st_mode & S_IFMT, S_IFCHR | S_IFBLK) {
+                self.line.extend_from_slice(number(u64::from(info.st_rdev >> 16), &mut [0; 20]));
+                self.line.push(b',');
+                self.push_number(u64::from(info.st_rdev & u32::from(u16::MAX)));
+            } else {
+                self.push_number(info.st_size.max(0) as u64);
+            }
             let seconds = self.options.time.select(info).tv_sec;
             let mut date = String::new();
             calendar_format::long_listing_date(&mut date, seconds, self.now, self.timezone)

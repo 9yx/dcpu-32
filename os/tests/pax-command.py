@@ -389,6 +389,32 @@ printf 'linkdata passed\n'
 """
 
 
+device_script = b"""set -e
+cd /tmp
+mkdir original restored copied cpio-copy
+pax -f /foreign-device.tar -o 'listopt=%.1M %D %F' foreign >foreign-list
+cmp foreign-list /foreign-device-list
+if pax -r -f /foreign-device.tar; then exit 89; fi
+cmp foreign-tail /local
+(cd original && pax -r -f /devices.tar)
+ln original/character original/alias
+pax -w -x pax -o linkdata -f saved.tar original
+(cd restored && pax -r -f ../saved.tar)
+pax -rw restored copied
+pax -w -x ustar -f again.tar copied/restored/original
+(cd cpio-copy && pax -r -f /devices.cpio)
+pax -w -x cpio -f roundtrip.cpio cpio-copy
+if pax -w -x cpio -f overflow.cpio original; then exit 90; fi
+printf 'DEVICE_LS\\n'
+ls -ln original/block original/character
+printf 'DEVICE_TAR\\n'
+cat again.tar
+printf 'DEVICE_CPIO\\n'
+cat roundtrip.cpio
+printf 'DEVICES_END\\n'
+"""
+
+
 filedata_script = rb"""set -e
 cd /tmp
 cat /input.cpio | pax -o 'listopt=[%(c_filedata)12.8s]%(c_name)s' package/sub/file package/link >prefix
@@ -608,7 +634,15 @@ def devices(archive):
     ):
         entry = tarfile.TarInfo(name)
         entry.type, entry.devmajor, entry.devminor = kind, major, minor
+        entry.size = 512
         archive.addfile(entry)
+
+
+def foreign_device(archive):
+    entry = tarfile.TarInfo("foreign")
+    entry.type, entry.devmajor, entry.devminor, entry.size = tarfile.CHRTYPE, 65536, 7, 512
+    archive.addfile(entry)
+    add(archive, "foreign-tail", b"local\n")
 
 
 def updates(archive):
@@ -727,9 +761,9 @@ def hostile(archive):
     add(archive, "intact", payload)
 
 
-def odc(name, mode, ino, data=b"", links=1, mtime=0):
+def odc(name, mode, ino, data=b"", links=1, mtime=0, rdev=0):
     path = name.encode() + b"\0"
-    header = f"070707{0:06o}{ino:06o}{mode:06o}{0:06o}{0:06o}{links:06o}{0:06o}{mtime:011o}{len(path):06o}{len(data):011o}"
+    header = f"070707{0:06o}{ino:06o}{mode:06o}{0:06o}{0:06o}{links:06o}{rdev:06o}{mtime:011o}{len(path):06o}{len(data):011o}"
     return header.encode() + path + data
 
 
@@ -758,7 +792,7 @@ def odc_members(data):
     members = {}
     while data:
         assert data[:6] == b"070707"
-        fields = tuple(int(data[a:b], 8) for a, b in ((6, 12), (12, 18), (18, 24), (36, 42), (59, 65), (65, 76)))
+        fields = tuple(int(data[a:b], 8) for a, b in ((6, 12), (12, 18), (18, 24), (36, 42), (42, 48), (59, 65), (65, 76)))
         start = 76 + fields[-2]
         stop = start + fields[-1]
         name = data[76:start]
@@ -785,7 +819,7 @@ with TemporaryDirectory() as directory:
         add(archive, "etc", mode=0o755, kind=tarfile.DIRTYPE)
         add(archive, "etc/passwd", b"paxuser:x:123:456:Archive user:/:/bin/sh\n")
         add(archive, "etc/group", b"paxgroup:x:456:\n")
-        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln", "head", "mkfifo"):
+        for name in ("sh", "pax", "cat", "cmp", "mkdir", "printf", "rm", "ln", "head", "mkfifo", "ls"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in {
             "checks": script,
@@ -913,6 +947,12 @@ with TemporaryDirectory() as directory:
             "filedata-escapes": b"a\n\n",
             "filedata-link": b"sub/file|package/link -> sub/item\n",
             "listopt-checks": listopt_script,
+            "device-checks": device_script,
+            "foreign-device.tar": fixture(tarfile.USTAR_FORMAT, foreign_device),
+            "foreign-device-list": b"c 65536,7 foreign\n",
+            "devices.cpio": odc("small", 0o20640, 4, links=2, rdev=0x10201)
+            + odc("small-link", 0o20640, 4, links=2, rdev=0x10201)
+            + odc("TRAILER!!!", 0, 0),
             "list-fields": f"{len(payload):05d}\t-\t1970-01-01\ttree/sub/file\n".encode(),
             "list-paths": f"tree/sub/file\ntree/{component}\n".encode(),
             "list-links": b"tree/link -> sub/file| |0|%\n",
@@ -956,6 +996,27 @@ with TemporaryDirectory() as directory:
         return result.stdout
 
     for image in direct, ninep:
+        before, mark, listing = run(image, "device-checks").partition(b"DEVICE_LS\n")
+        assert mark and b"cannot write archive member" in before, (image, before)
+        listing, mark, archives = listing.partition(b"DEVICE_TAR\n")
+        assert mark and b"7,1 " in listing and b"12,34 " in listing, (image, listing)
+        tar_data, mark, device_cpio = archives.partition(b"DEVICE_CPIO\n")
+        assert mark, image
+        device_cpio, mark, after = device_cpio.partition(b"DEVICES_END\n")
+        assert mark and after == b"$ exit\nconsole: stopped\n", (image, after)
+        with tarfile.open(fileobj=BytesIO(tar_data)) as tar:
+            members = tar.getmembers()
+            block = next(member for member in members if member.isblk())
+            char = next(member for member in members if member.ischr())
+            alias = next(member for member in members if member.islnk())
+            assert (block.devmajor, block.devminor, block.size) == (7, 1, 0)
+            assert (char.devmajor, char.devminor, char.size) == (12, 34, 0)
+            assert alias.linkname == char.name
+        members = odc_members(device_cpio)
+        c0, d0 = members[b"cpio-copy/small"]
+        c1, d1 = members[b"cpio-copy/small-link"]
+        assert c0[:5] == c1[:5] and c0[2:5] == (0o20640, 2, 0x10201) and d0 == d1 == b""
+
         before, separator, data = run(image, "checks").partition(b"ARCHIVE_START\n")
         assert separator and b"cannot open destination directory" in before, (image, before[:2000])
         assert before.count(b"unsafe archive pathname") == 2, (image, before[:2000])
