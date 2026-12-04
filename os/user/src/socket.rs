@@ -534,6 +534,11 @@ pub fn accept4_ipv4(fd: i32, flags: i32) -> Result<(i32, core::net::SocketAddrV4
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn accept4_ipv6(fd: i32, flags: i32) -> Result<(i32, SocketAddrV6), u32> {
+    accept_address(fd, flags, decode_ipv6)
+}
+
+#[cfg(target_arch = "dcpu32")]
 fn accept_address<A>(fd: i32, flags: i32, decode: fn(&[u8]) -> Result<A, u32>) -> Result<(i32, A), u32> {
     let mut bytes = [0; ADDRESS_BYTES];
     let (accepted, count) = unsafe { accept_raw(fd, flags, bytes.as_mut_ptr(), bytes.len()) }?;

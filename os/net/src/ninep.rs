@@ -1,12 +1,12 @@
 //! 9P2000.L entry adapter for the userspace network stack.
 
-use core::{net::{IpAddr, Ipv4Addr}, str::{self, FromStr}};
+use core::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, str};
 use dcpu32_user::{
     dirent::{DT_CHR, DT_DIR, DT_REG},
     ninep::{DirectoryEntry, Qid, Tree},
     poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM},
     stat::{Stat, S_IFCHR, S_IFDIR, S_IFREG},
-    EADDRNOTAVAIL, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
+    EADDRNOTAVAIL, EAFNOSUPPORT, EINVAL, EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR,
 };
 use smoltcp::{iface::{Interface, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
 
@@ -17,18 +17,33 @@ pub use crate::udp::{UdpBuffers, UDP_PAYLOAD_MAX, UDP_SESSIONS};
 pub use crate::tcp::{BUFFER_BYTES, SESSIONS};
 
 const DEVICE: u32 = 0x4e45_5400;
-const ENDPOINT_BYTES: usize = 6;
+const fn endpoint_size(version: IpVersion) -> usize {
+    match version {
+        IpVersion::Ipv4 => 6,
+        IpVersion::Ipv6 => 18,
+    }
+}
 
-fn address_and_port<A: FromStr>(endpoint: &str) -> Result<(A, u16), u32> {
+fn encode_endpoint(socket: IpEndpoint, output: &mut [u8]) {
+    let end = endpoint_size(socket.addr.version());
+    match socket.addr {
+        IpAddress::Ipv4(address) => output[..4].copy_from_slice(&address.octets()),
+        IpAddress::Ipv6(address) => output[..16].copy_from_slice(&address.octets()),
+    }
+    output[end - 2..end].copy_from_slice(&socket.port.to_be_bytes());
+}
+
+fn address_and_port(endpoint: &str) -> Result<(IpAddress, u16), u32> {
     let (address, port) = endpoint.split_once('!').ok_or(EINVAL)?;
-    Ok((address.parse().map_err(|_| EINVAL)?, port.parse().map_err(|_| EINVAL)?))
+    let address = address.parse::<IpAddr>().map_err(|_| EINVAL)?;
+    Ok((address.into(), port.parse().map_err(|_| EINVAL)?))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Node {
     Root,
-    Tcp,
-    Clone,
+    Tcp(IpVersion),
+    Clone(IpVersion),
     Connection(u32),
     Control(u32),
     Data(u32),
@@ -44,7 +59,7 @@ pub enum Node {
 impl Node {
     fn kind(self) -> u8 {
         match self {
-            Self::Root | Self::Tcp | Self::Connection(_) => DT_DIR,
+            Self::Root | Self::Tcp(_) | Self::Connection(_) => DT_DIR,
             Self::Data(_) => DT_CHR,
             Self::Udp(node) => node.kind(),
             _ => DT_REG,
@@ -80,8 +95,9 @@ impl<'a, D: Device> TcpExport<'a, D> {
         receive: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         transmit: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
     ) -> Self {
-        let listen_address = interface.ipv4_addr().unwrap_or(Ipv4Addr::UNSPECIFIED);
-        Self { sessions: Sessions::new(storage, receive, transmit, listen_address), udp: None, interface, device, now: Instant::from_micros(0) }
+        let listen_ipv4 = interface.ipv4_addr().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let listen_ipv6 = interface.ipv6_addr().unwrap_or(Ipv6Addr::UNSPECIFIED);
+        Self { sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6), udp: None, interface, device, now: Instant::from_micros(0) }
     }
 
     /// Enable UDP in the same socket set. Storage must include UDP_SESSIONS extra slots.
@@ -105,16 +121,14 @@ impl<'a, D: Device> TcpExport<'a, D> {
         let sockets = &mut self.sessions.sockets;
         match (words.next(), words.next(), words.next()) {
             (Some("bind"), Some(endpoint), None) => {
-                let (address, port) = address_and_port::<IpAddr>(endpoint)?;
-                let address = IpAddress::from(address);
+                let (address, port) = address_and_port(endpoint)?;
                 if !address.is_unspecified() && !self.interface.has_ip_addr(address) {
                     return Err(EADDRNOTAVAIL);
                 }
                 udp.bind(sockets, id, address, port)
             }
             (Some("connect"), Some(endpoint), None) => {
-                let (address, port) = address_and_port::<IpAddr>(endpoint)?;
-                let address = IpAddress::from(address);
+                let (address, port) = address_and_port(endpoint)?;
                 let source = self.interface.get_source_address(&address);
                 udp.connect(sockets, id, IpEndpoint::new(address, port), source)
             }
@@ -127,11 +141,14 @@ impl<'a, D: Device> TcpExport<'a, D> {
         let mut words = str::from_utf8(input).map_err(|_| EINVAL)?.split_ascii_whitespace();
         match (words.next(), words.next(), words.next(), words.next()) {
             (Some("bind"), Some(endpoint), None, None) => {
-                let (address, port) = address_and_port::<Ipv4Addr>(endpoint)?;
+                let (address, port) = address_and_port(endpoint)?;
+                if address.version() != self.sessions.version(id)? {
+                    return Err(EAFNOSUPPORT);
+                }
                 let address = if address.is_unspecified() {
                     None
                 } else if self.interface.has_ip_addr(address) {
-                    Some(address.into())
+                    Some(address)
                 } else {
                     return Err(EADDRNOTAVAIL);
                 };
@@ -142,8 +159,8 @@ impl<'a, D: Device> TcpExport<'a, D> {
             ),
             (Some("announce"), Some(port), None, None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
             (Some("connect"), Some(endpoint), None, None) => {
-                let (address, port) = address_and_port::<Ipv4Addr>(endpoint)?;
-                self.sessions.connect(id, IpEndpoint::new(address.into(), port), self.interface.context(), self.now)
+                let (address, port) = address_and_port(endpoint)?;
+                self.sessions.connect(id, IpEndpoint::new(address, port), self.interface.context(), self.now)
             }
             (Some("shutdown"), Some("read"), None, None) => self.sessions.shutdown(id, true, false),
             (Some("shutdown"), Some("write"), None, None) => self.sessions.shutdown(id, false, true),
@@ -169,20 +186,21 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn walk(&mut self, parent: Node, name: &[u8]) -> Result<Node, u32> {
         match (parent, name) {
-            (Node::Root | Node::Tcp, b"..") => Ok(Node::Root),
-            (Node::Root, b"tcp") => Ok(Node::Tcp),
+            (Node::Root | Node::Tcp(_), b"..") => Ok(Node::Root),
+            (Node::Root, b"tcp") => Ok(Node::Tcp(IpVersion::Ipv4)),
+            (Node::Root, b"tcp6") if self.interface.ipv6_addr().is_some() => Ok(Node::Tcp(IpVersion::Ipv6)),
             (Node::Root, b"udp") if self.udp.is_some() => Ok(Node::Udp(UdpNode::Directory(IpVersion::Ipv4))),
             (Node::Root, b"udp6") if self.udp.is_some() && self.interface.ipv6_addr().is_some() =>
                 Ok(Node::Udp(UdpNode::Directory(IpVersion::Ipv6))),
             (Node::Udp(UdpNode::Directory(_)), b"..") => Ok(Node::Root),
             (Node::Udp(node), name) => node.walk(self.udp.as_ref().ok_or(ENOENT)?, name).map(Node::Udp),
-            (Node::Tcp, b"clone") => Ok(Node::Clone),
-            (Node::Tcp, name) => {
+            (Node::Tcp(version), b"clone") => Ok(Node::Clone(version)),
+            (Node::Tcp(version), name) => {
                 let id = parse_id(name)?;
-                self.sessions.exists(id).then_some(Node::Connection(id)).ok_or(ENOENT)
+                (self.sessions.version(id) == Ok(version)).then_some(Node::Connection(id)).ok_or(ENOENT)
             }
             (Node::Connection(id), name) if self.sessions.exists(id) => match name {
-                b".." => Ok(Node::Tcp),
+                b".." => self.sessions.version(id).map(Node::Tcp),
                 b"ctl" => Ok(Node::Control(id)),
                 b"data" => Ok(Node::Data(id)),
                 b"status" => Ok(Node::Status(id)),
@@ -201,8 +219,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     fn qid(&self, node: Node) -> Qid {
         let path = match node {
             Node::Root => 0,
-            Node::Tcp => 1,
-            Node::Clone => 2,
+            Node::Tcp(IpVersion::Ipv4) => 1,
+            Node::Clone(IpVersion::Ipv4) => 2,
+            Node::Tcp(IpVersion::Ipv6) => 6 << 34,
+            Node::Clone(IpVersion::Ipv6) => (6 << 34) | 1,
             Node::Connection(id) => u64::from(id) * 4,
             Node::Control(id) => u64::from(id) * 4 + 1,
             Node::Data(id) => u64::from(id) * 4 + 2,
@@ -225,9 +245,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         };
         let mut stat = Stat::device(DEVICE, self.qid(node).path, mode);
         stat.st_size = match node {
-            Node::Local(_) | Node::Remote(_) => ENDPOINT_BYTES as i64,
+            Node::Local(id) | Node::Remote(id) => self.sessions.version(id)
+                .map_or(0, |version| endpoint_size(version) as i64),
             Node::Udp(UdpNode::Local(id) | UdpNode::Remote(id)) => self.udp.as_ref()
-                .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| udp::endpoint_size(version) as i64),
+                .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| endpoint_size(version) as i64),
             Node::ConnectResult(_) => 4,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
@@ -260,7 +281,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         if flags & O_DIRECTORY != 0 {
             return Err(ENOTDIR);
         }
-        if (matches!(node, Node::Clone | Node::Accept(_) | Node::Udp(UdpNode::Clone(_))) && access != O_RDWR)
+        if (matches!(node, Node::Clone(_) | Node::Accept(_) | Node::Udp(UdpNode::Clone(_))) && access != O_RDWR)
             || (node.read_only() && access != O_RDONLY)
         {
             return Err(EINVAL);
@@ -282,7 +303,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 self.udp.as_mut().ok_or(ENOENT)?.open(node.id().ok_or(EINVAL)?, process)?;
                 Ok(Node::Udp(node))
             }
-            Node::Clone => Ok(Node::Control(self.sessions.allocate(process)?)),
+            Node::Clone(version) => Ok(Node::Control(self.sessions.allocate(version, process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
             Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id) | Node::ConnectResult(id) | Node::Events(id) => {
                 self.sessions.open(id, process)?;
@@ -310,7 +331,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
 
     fn read(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         let mut digits = [0; 11];
-        let mut endpoint = [0; udp::endpoint_size(IpVersion::Ipv6)];
+        let mut endpoint = [0; endpoint_size(IpVersion::Ipv6)];
         let connect_result;
         let event_bytes;
         let content = match node {
@@ -328,13 +349,13 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             }
             Node::Udp(UdpNode::Local(id)) => {
                 let address = self.udp.as_ref().ok_or(ENOENT)?.local(&self.sessions.sockets, id)?;
-                udp::encode_endpoint(address, &mut endpoint);
-                &endpoint[..udp::endpoint_size(address.addr.version())]
+                encode_endpoint(address, &mut endpoint);
+                &endpoint[..endpoint_size(address.addr.version())]
             }
             Node::Udp(UdpNode::Remote(id)) => {
                 let address = self.udp.as_ref().ok_or(ENOENT)?.remote(id)?;
-                udp::encode_endpoint(address, &mut endpoint);
-                &endpoint[..udp::endpoint_size(address.addr.version())]
+                encode_endpoint(address, &mut endpoint);
+                &endpoint[..endpoint_size(address.addr.version())]
             }
             Node::Udp(UdpNode::Events(id)) => {
                 let (read, write) = self.udp.as_ref().ok_or(ENOENT)?.readiness(&mut self.sessions.sockets, id)?;
@@ -352,9 +373,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             }
             Node::Local(id) | Node::Remote(id) => {
                 let address = self.sessions.endpoint(id, matches!(node, Node::Remote(_)))?;
-                endpoint[..4].copy_from_slice(&address.ip().octets());
-                endpoint[4..ENDPOINT_BYTES].copy_from_slice(&address.port().to_be_bytes());
-                &endpoint[..ENDPOINT_BYTES]
+                encode_endpoint(address, &mut endpoint);
+                &endpoint[..endpoint_size(address.addr.version())]
             }
             Node::ConnectResult(id) => {
                 connect_result = self.sessions.connect_status(id)?.to_le_bytes();
@@ -406,20 +426,23 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         };
         match node {
             Node::Root => {
-                if offset == 0 && !entry(Node::Tcp, 1, b"tcp") { return Ok(()); }
+                if offset == 0 && !entry(Node::Tcp(IpVersion::Ipv4), 1, b"tcp") { return Ok(()); }
                 if offset < 2 && self.udp.is_some() {
                     if !entry(Node::Udp(UdpNode::Directory(IpVersion::Ipv4)), 2, b"udp") { return Ok(()); }
                 }
                 if offset < 3 && self.udp.is_some() && self.interface.ipv6_addr().is_some() {
-                    entry(Node::Udp(UdpNode::Directory(IpVersion::Ipv6)), 3, b"udp6");
+                    if !entry(Node::Udp(UdpNode::Directory(IpVersion::Ipv6)), 3, b"udp6") { return Ok(()); }
+                }
+                if offset < 4 && self.interface.ipv6_addr().is_some() {
+                    entry(Node::Tcp(IpVersion::Ipv6), 4, b"tcp6");
                 }
             }
-            Node::Tcp => {
-                if offset == 0 && !entry(Node::Clone, 1, b"clone") {
+            Node::Tcp(version) => {
+                if offset == 0 && !entry(Node::Clone(version), 1, b"clone") {
                     return Ok(());
                 }
                 let mut cookie = offset.max(1);
-                while let Some(id) = self.sessions.ids().filter(|&id| u64::from(id) + 1 > cookie).min() {
+                while let Some(id) = self.sessions.ids(version).filter(|&id| u64::from(id) + 1 > cookie).min() {
                     let mut digits = [0; 10];
                     let start = decimal(id, &mut digits);
                     cookie = u64::from(id) + 1;
@@ -520,8 +543,9 @@ mod tests {
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut export = TcpExport::new(interface, device, &mut storage, &mut rx, &mut tx);
-        assert!(matches!(export.open_io(Node::Clone, O_RDWR, 0), Err(EPERM)));
-        let control = export.open_io(Node::Clone, O_RDWR, 7).unwrap();
+        let clone = Node::Clone(IpVersion::Ipv4);
+        assert!(matches!(export.open_io(clone, O_RDWR, 0), Err(EPERM)));
+        let control = export.open_io(clone, O_RDWR, 7).unwrap();
         assert_eq!(export.write(control, 0, b"connect 10.77.0.1!0"), Err(EINVAL));
         let id = control.id().unwrap();
         assert_eq!(export.write(control, 0, b"bind 10.77.0.3!0"), Err(EADDRNOTAVAIL));

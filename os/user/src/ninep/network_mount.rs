@@ -40,11 +40,11 @@ impl Connection {
     }
 
     fn datagram(&self) -> bool {
-        self.kind != InternetSocket::Tcp4
+        self.kind.datagram()
     }
 
     fn ipv6(&self) -> bool {
-        self.kind == InternetSocket::Udp6
+        self.kind.ipv6()
     }
 
     fn header(&self) -> usize {
@@ -74,6 +74,7 @@ impl Connection {
 fn transport(socket: InternetSocket) -> &'static [u8] {
     match socket {
         InternetSocket::Tcp4 => b"tcp",
+        InternetSocket::Tcp6 => b"tcp6",
         InternetSocket::Udp4 => b"udp",
         InternetSocket::Udp6 => b"udp6",
     }
@@ -83,7 +84,7 @@ pub struct NetworkMount<'a> {
     client: Client<'a, Exchange>,
     root: Option<Fid>,
     connections: [Option<Connection>; 4],
-    pending: [Option<(Connection, SocketAddrV4)>; 4],
+    pending: [Option<(Connection, SocketAddr)>; 4],
     received: [[u8; UDP_RECORD_BYTES]; 4],
 }
 
@@ -160,7 +161,7 @@ impl NetworkPort for NetworkMount<'_> {
     fn open(&mut self, kind: InternetSocket) -> Result<u8, u32> {
         let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
         let connection = self.claim(&[transport(kind), b"clone"], kind)
-            .map_err(|error| if kind == InternetSocket::Udp6 && error == ENOENT { EAFNOSUPPORT } else { error })?;
+            .map_err(|error| if kind.ipv6() && error == ENOENT { EAFNOSUPPORT } else { error })?;
         self.connections[slot] = Some(connection);
         Ok(slot as u8)
     }
@@ -185,7 +186,7 @@ impl NetworkPort for NetworkMount<'_> {
     }
 
     fn accept(
-        &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddrV4) -> Result<(), u32>,
+        &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddr) -> Result<(), u32>,
     ) -> Result<u8, u32> {
         let slot = self.connections.iter().position(Option::is_none).ok_or(ENFILE)?;
         let parent = self.connection(listener)?;
@@ -193,16 +194,12 @@ impl NetworkPort for NetworkMount<'_> {
         let (connection, peer) = match self.pending[listener] {
             Some(pending) => pending,
             None => {
-                let connection = self.claim(&[b"tcp", parent.name(), b"accept"], InternetSocket::Tcp4)?;
+                let connection = self.claim(&[parent.transport(), parent.name(), b"accept"], parent.kind)?;
                 let peer = match self.read_endpoint(connection, true) {
-                    Ok(SocketAddr::V4(peer)) => peer,
-                    result => {
+                    Ok(peer) => peer,
+                    Err(error) => {
                         let _ = self.client.clunk(connection.control.fid);
-                        return Err(match result {
-                            Err(crate::ENOTCONN) => crate::ECONNABORTED,
-                            Err(error) => error,
-                            Ok(_) => EIO,
-                        });
+                        return Err(if error == crate::ENOTCONN { crate::ECONNABORTED } else { error });
                     }
                 };
                 self.pending[listener] = Some((connection, peer));
@@ -309,7 +306,7 @@ impl NetworkPort for NetworkMount<'_> {
 
     fn connect_status(&mut self, handle: u8) -> Result<u32, u32> {
         let connection = self.connection(handle)?;
-        let file = self.open_file(&[b"tcp", connection.name(), b"connect-result"], O_RDONLY)?;
+        let file = self.open_file(&[connection.transport(), connection.name(), b"connect-result"], O_RDONLY)?;
         let mut bytes = [0; 4];
         let result = self.client.read(file, 0, &mut bytes);
         let release = self.client.clunk(file.fid);

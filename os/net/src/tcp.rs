@@ -1,13 +1,14 @@
 //! Bounded TCP sessions independent of the file protocol.
 
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr};
 
-use dcpu32_user::{EADDRINUSE, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
+use dcpu32_user::{EADDRINUSE, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, EINPROGRESS, EINVAL, EISCONN,
     EMFILE, ENOTCONN, EOVERFLOW, EPERM, EPIPE, ETIMEDOUT};
 use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
+use crate::wildcard;
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
@@ -27,6 +28,7 @@ struct Entry {
     id: u32,
     owner: u32,
     opens: u16,
+    version: IpVersion,
     local: Option<IpListenEndpoint>,
     started: bool,
     receive_closed: bool,
@@ -47,7 +49,8 @@ pub(crate) struct Sessions<'a> {
     pub sockets: SocketSet<'a>,
     entries: [Entry; SESSIONS],
     next: u32,
-    listen_address: Ipv4Addr,
+    listen_ipv4: Ipv4Addr,
+    listen_ipv6: Ipv6Addr,
 }
 
 impl<'a> Sessions<'a> {
@@ -55,21 +58,25 @@ impl<'a> Sessions<'a> {
         storage: &'a mut [SocketStorage<'a>],
         rx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
         tx: &'a mut [[u8; BUFFER_BYTES]; SESSIONS],
-        listen_address: Ipv4Addr,
+        listen_ipv4: Ipv4Addr,
+        listen_ipv6: Ipv6Addr,
     ) -> Self {
         let mut sockets = SocketSet::new(storage);
         let mut buffers = rx.iter_mut().zip(tx.iter_mut());
         let entries = core::array::from_fn(|_| {
             let (rx, tx) = buffers.next().unwrap();
             let handle = sockets.add(Socket::new(SocketBuffer::new(&mut rx[..]), SocketBuffer::new(&mut tx[..])));
-            Entry { handle, id: 0, owner: 0, opens: 0, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
+            Entry { handle, id: 0, owner: 0, opens: 0, version: IpVersion::Ipv4, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle }
         });
-        Self { sockets, entries, next: 1, listen_address }
+        Self { sockets, entries, next: 1, listen_ipv4, listen_ipv6 }
     }
 
-    fn ipv4_binding(&self, mut local: IpListenEndpoint) -> IpListenEndpoint {
-        // A stack-level wildcard would also accept IPv6 on this IPv4-only export.
-        local.addr.get_or_insert(self.listen_address.into());
+    fn listen_binding(&self, version: IpVersion, mut local: IpListenEndpoint) -> IpListenEndpoint {
+        // The stack's wildcard matches both families. Each has one configured local address.
+        local.addr.get_or_insert(match version {
+            IpVersion::Ipv4 => self.listen_ipv4.into(),
+            IpVersion::Ipv6 => self.listen_ipv6.into(),
+        });
         local
     }
 
@@ -81,8 +88,13 @@ impl<'a> Sessions<'a> {
         self.entry(id).is_ok()
     }
 
-    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.entries.iter().filter(|entry| entry.opens != 0 && entry.queued_for == 0).map(|entry| entry.id)
+    pub fn version(&self, id: u32) -> Result<IpVersion, u32> {
+        Ok(self.entries[self.entry(id)?].version)
+    }
+
+    pub fn ids(&self, version: IpVersion) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().filter(move |entry| entry.opens != 0 && entry.queued_for == 0
+            && entry.version == version).map(|entry| entry.id)
     }
 
     fn free_entry(&self) -> Option<usize> {
@@ -97,12 +109,12 @@ impl<'a> Sessions<'a> {
         Ok(id)
     }
 
-    pub fn allocate(&mut self, owner: u32) -> Result<u32, u32> {
+    pub fn allocate(&mut self, version: IpVersion, owner: u32) -> Result<u32, u32> {
         let index = self.free_entry().ok_or(EMFILE)?;
         let id = self.next_id()?;
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).set_timeout(None);
-        *entry = Entry { id, owner, opens: 1, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
+        *entry = Entry { id, owner, opens: 1, version, local: None, started: false, receive_closed: false, backlog: 0, queued_for: 0, outbound: Outbound::Idle, ..*entry };
         Ok(id)
     }
 
@@ -131,9 +143,9 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn binding_busy(&self, address: Option<IpAddress>, port: u16) -> bool {
+    fn binding_busy(&self, version: IpVersion, address: Option<IpAddress>, port: u16) -> bool {
         self.entries.iter().any(|entry| {
-            entry.local.is_some_and(|local| local.port == port
+            entry.version == version && entry.local.is_some_and(|local| local.port == port
                 && (local.addr.is_none() || address.is_none() || local.addr == address))
                 && (entry.opens != 0 || self.sockets.get::<Socket>(entry.handle).state() != State::Closed)
         })
@@ -147,19 +159,23 @@ impl<'a> Sessions<'a> {
         Ok(index)
     }
 
-    fn ephemeral_port(&self, address: Option<IpAddress>) -> Result<u16, u32> {
+    fn ephemeral_port(&self, version: IpVersion, address: Option<IpAddress>) -> Result<u16, u32> {
         (EPHEMERAL..EPHEMERAL + SESSIONS as u16)
-            .find(|&port| !self.binding_busy(address, port)).ok_or(EADDRINUSE)
+            .find(|&port| !self.binding_busy(version, address, port)).ok_or(EADDRINUSE)
     }
 
     pub fn bind(&mut self, id: u32, address: Option<IpAddress>, port: u16) -> Result<(), u32> {
         let index = self.start(id)?;
+        let version = self.entries[index].version;
+        if address.is_some_and(|address| address.version() != version) {
+            return Err(EAFNOSUPPORT);
+        }
         if self.entries[index].local.is_some() {
             return Err(EINVAL);
         }
         let port = if port == 0 {
-            self.ephemeral_port(address)?
-        } else if self.binding_busy(address, port) {
+            self.ephemeral_port(version, address)?
+        } else if self.binding_busy(version, address, port) {
             return Err(EADDRINUSE);
         } else {
             port
@@ -170,16 +186,17 @@ impl<'a> Sessions<'a> {
 
     pub fn listen(&mut self, id: u32, port: u16) -> Result<(), u32> {
         let index = self.start(id)?;
+        let version = self.entries[index].version;
         if port == 0 {
             return Err(EINVAL);
         }
         let local = match self.entries[index].local {
             Some(local) if local.port == port => local,
             Some(_) => return Err(EINVAL),
-            None if self.binding_busy(None, port) => return Err(EADDRINUSE),
+            None if self.binding_busy(version, None, port) => return Err(EADDRINUSE),
             None => IpListenEndpoint::from(port),
         };
-        let binding = self.ipv4_binding(local);
+        let binding = self.listen_binding(version, local);
         let entry = &mut self.entries[index];
         self.sockets.get_mut::<Socket>(entry.handle).listen(binding).map_err(|_| EINVAL)?;
         entry.local = Some(local);
@@ -271,7 +288,7 @@ impl<'a> Sessions<'a> {
                 continue;
             }
             let handle = self.entries[index].handle;
-            let binding = self.ipv4_binding(listener.local.expect("listener binding"));
+            let binding = self.listen_binding(listener.version, listener.local.expect("listener binding"));
             let socket = self.sockets.get_mut::<Socket>(handle);
             socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
             socket.listen(binding).expect("closed listener socket");
@@ -293,6 +310,10 @@ impl<'a> Sessions<'a> {
 
     pub fn connect(&mut self, id: u32, remote: IpEndpoint, context: &mut Context, now: Instant) -> Result<(), u32> {
         let index = self.entry(id)?;
+        let version = self.entries[index].version;
+        if remote.addr.version() != version {
+            return Err(EAFNOSUPPORT);
+        }
         match self.entries[index].outbound {
             Outbound::Waiting(_) => return Err(EALREADY),
             Outbound::Done(0) => return Err(EISCONN),
@@ -306,7 +327,7 @@ impl<'a> Sessions<'a> {
         self.start(id)?;
         let local = match self.entries[index].local {
             Some(local) => local,
-            None => IpListenEndpoint::from(self.ephemeral_port(None)?),
+            None => IpListenEndpoint::from(self.ephemeral_port(version, None)?),
         };
         let entry = &mut self.entries[index];
         let socket = self.sockets.get_mut::<Socket>(entry.handle);
@@ -348,7 +369,7 @@ impl<'a> Sessions<'a> {
         })
     }
 
-    pub fn endpoint(&self, id: u32, peer: bool) -> Result<SocketAddrV4, u32> {
+    pub fn endpoint(&self, id: u32, peer: bool) -> Result<IpEndpoint, u32> {
         let entry = &self.entries[self.entry(id)?];
         let socket = self.sockets.get::<Socket>(entry.handle);
         if peer {
@@ -357,16 +378,16 @@ impl<'a> Sessions<'a> {
             {
                 return Err(ENOTCONN);
             }
-            return ipv4_endpoint(socket.remote_endpoint().ok_or(ENOTCONN)?);
+            return socket.remote_endpoint().ok_or(ENOTCONN);
         }
         if entry.started && entry.backlog == 0 {
             if let Some(local) = socket.local_endpoint() {
-                return ipv4_endpoint(local);
+                return Ok(local);
             }
         }
         let local = entry.local.unwrap_or_default();
-        let address = local.addr.unwrap_or(IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED));
-        ipv4_endpoint(IpEndpoint::new(address, local.port))
+        let address = local.addr.unwrap_or_else(|| wildcard(entry.version));
+        Ok(IpEndpoint::new(address, local.port))
     }
 
     pub fn state(&self, id: u32) -> Result<State, u32> {
@@ -459,11 +480,6 @@ impl<'a> Sessions<'a> {
     }
 }
 
-fn ipv4_endpoint(endpoint: IpEndpoint) -> Result<SocketAddrV4, u32> {
-    let IpAddress::Ipv4(address) = endpoint.addr else { return Err(dcpu32_user::EAFNOSUPPORT); };
-    Ok(SocketAddrV4::new(address, endpoint.port))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,21 +489,21 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2));
-        let first = sessions.allocate(7).unwrap();
-        let other = sessions.allocate(8).unwrap();
-        assert_eq!(sessions.endpoint(first, false).unwrap().port(), 0);
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let first = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
+        let other = sessions.allocate(IpVersion::Ipv4, 8).unwrap();
+        assert_eq!(sessions.endpoint(first, false).unwrap().port, 0);
         sessions.bind(first, None, 8080).unwrap();
         assert_eq!(sessions.bind(other, None, 8080), Err(EADDRINUSE));
         assert_eq!(sessions.listen(first, 8081), Err(EINVAL));
         assert_eq!(sessions.read(first, &mut [0; 1]), Err(ENOTCONN));
         assert_eq!(sessions.endpoint(first, true), Err(ENOTCONN));
-        assert_eq!(sessions.endpoint(first, false), Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)));
+        assert_eq!(sessions.endpoint(first, false), Ok(IpEndpoint::new(Ipv4Addr::UNSPECIFIED.into(), 8080)));
         sessions.close(first);
         sessions.bind(other, Some(IpAddress::v4(10, 77, 0, 2)), 8080).unwrap();
         sessions.listen_queue(other, 8080, 1).unwrap();
-        assert_eq!(sessions.endpoint(other, false), Ok(SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 8080)));
-        let distinct = sessions.allocate(7).unwrap();
+        assert_eq!(sessions.endpoint(other, false), Ok(IpEndpoint::new(IpAddress::v4(10, 77, 0, 2), 8080)));
+        let distinct = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         assert_eq!(sessions.bind(distinct, None, 8080), Err(EADDRINUSE));
         assert_eq!(sessions.bind(distinct, Some(IpAddress::v4(10, 77, 0, 3)), 8080), Ok(()));
     }
@@ -497,9 +513,9 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2));
-        let listener = sessions.allocate(7).unwrap();
-        let other = sessions.allocate(8).unwrap();
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let listener = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
+        let other = sessions.allocate(IpVersion::Ipv4, 8).unwrap();
         sessions.listen(listener, 8080).unwrap();
         assert_eq!(sessions.listen(other, 8080), Err(EADDRINUSE));
         assert_eq!(sessions.open(listener, 8), Err(EPERM));
@@ -509,7 +525,7 @@ mod tests {
         sessions.close(listener);
         assert_eq!(sessions.state(listener), Err(EBADF));
         sessions.listen(other, 8080).unwrap();
-        assert_ne!(sessions.allocate(7).unwrap(), listener);
+        assert_ne!(sessions.allocate(IpVersion::Ipv4, 7).unwrap(), listener);
     }
 
     #[test]
@@ -517,14 +533,14 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2));
-        let occupied = sessions.allocate(7).unwrap();
-        let listener = sessions.allocate(7).unwrap();
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
+        let occupied = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
+        let listener = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         sessions.listen_queue(listener, 8080, 2).unwrap();
         assert_eq!(sessions.accept(listener, 7), Err(EAGAIN));
-        let first = sessions.allocate(7).unwrap();
+        let first = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         sessions.close(occupied);
-        let second = sessions.allocate(7).unwrap();
+        let second = sessions.allocate(IpVersion::Ipv4, 7).unwrap();
         // Queue in generation order across reversed storage indexes.
         for id in [first, second] {
             let index = sessions.entry(id).unwrap();
@@ -538,7 +554,7 @@ mod tests {
         assert!(sessions.exists(first));
         assert!(!sessions.exists(second));
         assert_eq!(sessions.accept(listener, 7), Err(EBADF));
-        assert!(sessions.allocate(7).is_ok());
+        assert!(sessions.allocate(IpVersion::Ipv4, 7).is_ok());
     }
 
     #[test]
@@ -546,13 +562,13 @@ mod tests {
         let mut storage = [SocketStorage::EMPTY; SESSIONS];
         let mut rx = [[0; BUFFER_BYTES]; SESSIONS];
         let mut tx = [[0; BUFFER_BYTES]; SESSIONS];
-        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2));
+        let mut sessions = Sessions::new(&mut storage, &mut rx, &mut tx, Ipv4Addr::new(10, 77, 0, 2), Ipv6Addr::UNSPECIFIED);
         for id in 1..=SESSIONS as u32 {
-            assert_eq!(sessions.allocate(7), Ok(id));
+            assert_eq!(sessions.allocate(IpVersion::Ipv4, 7), Ok(id));
         }
-        assert_eq!(sessions.allocate(7), Err(EMFILE));
+        assert_eq!(sessions.allocate(IpVersion::Ipv4, 7), Err(EMFILE));
         sessions.close(1);
-        assert_eq!(sessions.allocate(7), Ok(SESSIONS as u32 + 1));
+        assert_eq!(sessions.allocate(IpVersion::Ipv4, 7), Ok(SESSIONS as u32 + 1));
         assert_eq!(sessions.open(1, 7), Err(EBADF));
     }
 }

@@ -10,7 +10,7 @@ use dcpu32_user::{
 };
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion};
 
-use super::{decimal, DEVICE};
+use super::{decimal, encode_endpoint, endpoint_size, DEVICE};
 use crate::udp::Sessions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,22 +118,6 @@ impl UdpNode {
         }
         Ok(())
     }
-}
-
-pub(super) const fn endpoint_size(version: IpVersion) -> usize {
-    match version {
-        IpVersion::Ipv4 => 6,
-        IpVersion::Ipv6 => 18,
-    }
-}
-
-pub(super) fn encode_endpoint(socket: IpEndpoint, output: &mut [u8]) {
-    let end = endpoint_size(socket.addr.version());
-    match socket.addr {
-        IpAddress::Ipv4(address) => output[..4].copy_from_slice(&address.octets()),
-        IpAddress::Ipv6(address) => output[..16].copy_from_slice(&address.octets()),
-    }
-    output[end - 2..end].copy_from_slice(&socket.port.to_be_bytes());
 }
 
 pub(super) fn split_record(version: IpVersion, input: &[u8]) -> Result<(IpEndpoint, &[u8]), u32> {

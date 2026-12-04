@@ -1,5 +1,5 @@
 //! Output port for Internet socket descriptions owned by the POSIX service.
-use core::net::{SocketAddr, SocketAddrV4};
+use core::net::SocketAddr;
 
 mod datagram;
 pub(super) use datagram::DatagramRequest;
@@ -124,8 +124,19 @@ impl StreamRequest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InternetSocket {
     Tcp4,
+    Tcp6,
     Udp4,
     Udp6,
+}
+
+impl InternetSocket {
+    pub(crate) fn ipv6(self) -> bool {
+        matches!(self, Self::Tcp6 | Self::Udp6)
+    }
+
+    pub(crate) fn datagram(self) -> bool {
+        matches!(self, Self::Udp4 | Self::Udp6)
+    }
 }
 
 pub trait NetworkPort {
@@ -134,7 +145,7 @@ pub trait NetworkPort {
     fn kind(&self, handle: u8) -> Result<InternetSocket, u32>;
     fn close(&mut self, handle: u8);
     fn accept(
-        &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddrV4) -> Result<(), u32>,
+        &mut self, listener: u8, deliver_peer: &mut dyn FnMut(SocketAddr) -> Result<(), u32>,
     ) -> Result<u8, u32>;
     fn receive(
         &mut self, handle: u8, count: usize, peek: bool,

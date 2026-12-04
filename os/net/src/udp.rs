@@ -1,13 +1,12 @@
 //! Bounded datagram sessions sharing the network service's socket set.
 
-use core::net::{Ipv4Addr, Ipv6Addr};
-
 use dcpu32_user::{EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOTCONN, EOVERFLOW, EPERM};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
     wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion},
 };
+use crate::wildcard;
 
 pub const UDP_SESSIONS: usize = 4;
 pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
@@ -243,12 +242,5 @@ impl Sessions {
         let size = deliver(metadata.endpoint, bytes)?;
         socket.recv().map_err(|_| EAGAIN)?;
         Ok(size)
-    }
-}
-
-fn wildcard(version: IpVersion) -> IpAddress {
-    match version {
-        IpVersion::Ipv4 => Ipv4Addr::UNSPECIFIED.into(),
-        IpVersion::Ipv6 => Ipv6Addr::UNSPECIFIED.into(),
     }
 }

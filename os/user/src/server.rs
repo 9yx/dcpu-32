@@ -824,13 +824,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 }
                 if operation == SOCKET_CONNECT {
                     let result = (|| {
-                        let mut bytes = [0; crate::socket::IPV4_ADDRESS_BYTES];
-                        if request[3] as usize != bytes.len() {
-                            return Err(EINVAL);
-                        }
-                        copy_input(caller, &mut bytes)?;
-                        let address = crate::socket::decode_ipv4(&bytes)?;
-                        self.network.as_mut().ok_or(crate::ENODEV)?.connect(handle, address.into())
+                        let address = internet_address(request[3] as usize, |bytes| copy_input(caller, bytes))?;
+                        self.network.as_mut().ok_or(crate::ENODEV)?.connect(handle, address)
                     })();
                     if let Err(errno) = result {
                         return Some([errno, 0, 0, 0]);
@@ -1294,15 +1289,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         handle: u8, args: AcceptRequest, mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Message {
         let Some(network) = network else { return [crate::ENODEV, 0, 0, 0]; };
+        let mut length = 0;
         let result = descriptors.internet_socket(SocketKind::Stream, args.flags, files, || {
             network.accept(handle, &mut |peer| {
-                let bytes = crate::socket::encode_ipv4(peer);
-                let count = args.size.min(bytes.len());
-                if count == 0 { Ok(()) } else { copy(&bytes[..count]) }
+                crate::socket::with_internet_bytes(peer, |bytes| {
+                    length = bytes.len() as u32;
+                    let count = args.size.min(bytes.len());
+                    if count == 0 { Ok(()) } else { copy(&bytes[..count]) }
+                })
             })
         });
         match result {
-            Ok(fd) => [0, fd, crate::socket::IPV4_ADDRESS_BYTES as u32, 0],
+            Ok(fd) => [0, fd, length, 0],
             Err(errno) => [errno, 0, 0, 0],
         }
     }
@@ -2688,6 +2686,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let (kind, flags) = crate::socket::socket_kind(kind)?;
         let transport = match (domain, kind, protocol) {
             (AF_INET, SocketKind::Stream, 0 | IPPROTO_TCP) => InternetSocket::Tcp4,
+            (AF_INET6, SocketKind::Stream, 0 | IPPROTO_TCP) => InternetSocket::Tcp6,
             (AF_INET, SocketKind::Datagram, 0 | IPPROTO_UDP) => InternetSocket::Udp4,
             (AF_INET6, SocketKind::Datagram, 0 | IPPROTO_UDP) => InternetSocket::Udp6,
             _ => return Err(crate::EPROTONOSUPPORT),
@@ -2764,7 +2763,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if (level, option) == (crate::socket::IPPROTO_IPV6, crate::socket::IPV6_V6ONLY) {
             let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
             let network = self.network.as_ref().ok_or(crate::ENODEV)?;
-            return if network.kind(handle)? == InternetSocket::Udp6 { Ok(1) } else { Err(crate::ENOPROTOOPT) };
+            return if network.kind(handle)?.ipv6() { Ok(1) } else { Err(crate::ENOPROTOOPT) };
         }
         if (level, option) == (crate::socket::SOL_SOCKET, crate::socket::SO_ERROR) {
             if let Some(handle) = self.files.socket(index).internet {
