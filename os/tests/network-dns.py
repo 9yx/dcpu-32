@@ -101,7 +101,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         directory.mode = 0o755
         filesystem.addfile(directory)
         for name, payload in [
-            ("etc/resolv.conf", b"# guest resolver\nnameserver 10.77.0.1\n"),
+            ("etc/resolv.conf", b"# guest resolver\nnameserver 10.77.0.1\n"
+             b"domain obsolete.test\nsearch first.test second.test ; local suffixes\noptions ndots:2\n"),
             ("etc/hosts", b"10.77.0.77 files.test\n"),
         ]:
             entry = tarfile.TarInfo(name)
@@ -139,19 +140,34 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             ]), port)
 
             port, query = receive_udp_query(peer, guest)
-            assert query[12:] == dns_question(b"v6.test", 28)
+            assert query[12:] == dns_question(b"v6.test", 28), query[12:]
             send_udp(reply(query, 0x8180, [
                 record(b"\xc0\x0c", 28, socket.inet_pton(socket.AF_INET6, "2001:db8::9")),
             ]), port)
 
             port, query = receive_udp_query(peer, guest)
-            assert query[12:] == dns_question(b"missing.test", 1)
+            assert query[12:] == dns_question(b"missing.test", 1), query[12:]
             send_udp(reply(query, 0x8183), port)
 
             port, query = receive_udp_query(peer, guest)
-            assert query[12:] == dns_question(b"large.test", 1)
+            assert query[12:] == dns_question(b"large.test", 1), query[12:]
             send_udp(reply(query, 0x8380), port)
             tcp_answer(peer, guest, query[12:])
+
+            for name, kind, value in [
+                (b"short.first.test", 28, None),
+                (b"short.first.test", 1, 11),
+                (b"low.dots.first.test", 1, None),
+                (b"low.dots.second.test", 1, 12),
+                (b"high.dot.count", 1, 13),
+                (b"bare.first.test", 1, None),
+                (b"bare.second.test", 1, None),
+                (b"bare", 1, 14),
+            ]:
+                port, query = receive_udp_query(peer, guest)
+                assert query[12:] == dns_question(name, kind), (name, kind, query[12:])
+                answers = [] if value is None else [record(b"\xc0\x0c", kind, bytes([192, 0, 2, value]))]
+                send_udp(reply(query, 0x8180, answers), port)
 
             ipv6 = socket.inet_pton(socket.AF_INET6, "2001:db8::9").hex().encode()
             ipv6_owner = b".".join(bytes([digit]) for digit in reversed(ipv6)) + b".ip6.arpa"
@@ -176,4 +192,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX DNS over 9P complete\n" in out, (out, errors)
-print("Guest DNS passed hosts precedence, IPv4 configuration, DNS identity, CNAME, AAAA, NXDOMAIN, TCP fallback and PTR")
+print("Guest DNS passed hosts precedence, IPv4 configuration, DNS identity, CNAME, AAAA, NXDOMAIN, TCP fallback, search and PTR")

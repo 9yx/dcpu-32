@@ -5,7 +5,7 @@ use super::{
     netdb::{lookup, resolve_error, EAI_BADFLAGS, EAI_FAMILY, EAI_NONAME, EAI_SERVICE, EAI_SOCKTYPE},
     resolver::{self, Resolver},
 };
-use crate::{allocator::{allocate, release, ALIGN}, dns::{Name, RecordType}, hosts, protocols::words, services, socket::{SOCK_DGRAM, SOCK_STREAM}, ENOMEM};
+use crate::{allocator::{allocate, release, ALIGN}, dns::RecordType, hosts, protocols::words, services, socket::{SOCK_DGRAM, SOCK_STREAM}, ENOMEM};
 
 const PASSIVE: i32 = 1;
 const CANONNAME: i32 = 2;
@@ -168,32 +168,34 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Option<&AddrInfo>
                 }).map_err(resolve_error)?;
             }
             if !found {
-                let name = Name::from_text(node).ok_or(EAI_NONAME)?;
                 let dns = Resolver::configured()?;
-                let mut failure = EAI_NONAME;
-                // With AI_V4MAPPED, native IPv6 results take precedence unless AI_ALL is set.
-                for (kind, enabled) in [(RecordType::Aaaa, family != AF_INET), (RecordType::A, family != AF_INET6 || mapped)] {
-                    if !enabled || matches!(kind, RecordType::A) && mapped && found && flags & ALL == 0 {
-                        continue;
-                    }
-                    match dns.resolve(name, kind) {
-                        Ok(addresses) => {
-                            let mut canonical = [0; 255];
-                            let canonical = addresses.canonical.to_text(&mut canonical);
-                            for ip in addresses.iter() {
-                                let ip = match ip {
-                                    IpAddr::V4(v4) if mapped => IpAddr::V6(v4.to_ipv6_mapped()),
-                                    ip => ip,
-                                };
-                                emit(ip, 0, Some(canonical)).map_err(resolve_error)?;
-                                found = true;
-                            }
+                dns.search(node, |name, deadline| {
+                    let mut found = false;
+                    let mut failure = EAI_NONAME;
+                    // Resolve both address families for this candidate before advancing the search.
+                    for (kind, enabled) in [(RecordType::Aaaa, family != AF_INET), (RecordType::A, family != AF_INET6 || mapped)] {
+                        if !enabled || matches!(kind, RecordType::A) && mapped && found && flags & ALL == 0 {
+                            continue;
                         }
-                        Err(EAI_NONAME) => (),
-                        Err(error) => failure = error,
+                        match dns.resolve(name, kind, deadline) {
+                            Ok(addresses) => {
+                                let mut canonical = [0; 255];
+                                let canonical = addresses.canonical.to_text(&mut canonical);
+                                for ip in addresses.iter() {
+                                    let ip = match ip {
+                                        IpAddr::V4(v4) if mapped => IpAddr::V6(v4.to_ipv6_mapped()),
+                                        ip => ip,
+                                    };
+                                    emit(ip, 0, Some(canonical)).map_err(resolve_error)?;
+                                    found = true;
+                                }
+                            }
+                            Err(EAI_NONAME) => (),
+                            Err(error) => failure = error,
+                        }
                     }
-                }
-                if !found { return Err(failure); }
+                    if found { Ok(()) } else { Err(failure) }
+                })?;
             }
         },
     }

@@ -25,6 +25,14 @@ impl Name {
         Some(name)
     }
 
+    pub fn with_suffix(mut self, suffix: Self) -> Option<Self> {
+        let start = self.len - 1;
+        let end = start + suffix.len;
+        self.wire.get_mut(start..end)?.copy_from_slice(&suffix.wire[..suffix.len]);
+        self.len = end;
+        Some(self)
+    }
+
     pub fn reverse(address: IpAddr) -> Self {
         let mut name = Self::ROOT;
         match address {

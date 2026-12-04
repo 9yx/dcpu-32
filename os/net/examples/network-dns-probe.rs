@@ -42,12 +42,12 @@ mod guest {
         let hints = hints(family, flags);
         assert_eq!(unsafe { getaddrinfo(name.as_ptr(), c"80".as_ptr(), &hints, &mut list) }, 0);
         let info = unsafe { &*list };
-        assert_eq!(info.family, family);
+        assert_eq!(info.family, if expected.len() == 4 { 2 } else { 10 });
         assert_eq!(info.socket_type, 1);
         assert_eq!(info.protocol, 6);
         assert!(info.next.is_null());
         let addr = unsafe { slice::from_raw_parts(info.address, info.length as usize) };
-        let offset = if family == 2 { 4 } else { 8 };
+        let offset = if info.family == 2 { 4 } else { 8 };
         assert_eq!(&addr[2..4], &[0, 80]);
         assert_eq!(&addr[offset..offset + expected.len()], expected);
         assert_eq!(unsafe { CStr::from_ptr(info.canonical) }, canonical);
@@ -55,7 +55,7 @@ mod guest {
     }
 
     extern "C" fn ipv6_lookup(_: *mut c_void) -> *mut c_void {
-        check(c"v6.test", 10, 2, &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], c"v6.test");
+        check(c"v6.test.", 10, 2, &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], c"v6.test");
         ptr::null_mut()
     }
 
@@ -102,9 +102,13 @@ mod guest {
             assert_eq!(dcpu32_user::ffi::pthread_join(thread, ptr::null_mut()), 0);
         }
         let ipv4_hints = hints(2, 0);
-        assert_eq!(unsafe { getaddrinfo(c"missing.test".as_ptr(), ptr::null(), &ipv4_hints, &mut missing) }, -2);
+        assert_eq!(unsafe { getaddrinfo(c"missing.test.".as_ptr(), ptr::null(), &ipv4_hints, &mut missing) }, -2);
         assert!(missing.is_null());
-        check(c"large.test", 2, CANONNAME, &[192, 0, 2, 9], c"large.test");
+        check(c"large.test.", 2, CANONNAME, &[192, 0, 2, 9], c"large.test");
+        check(c"short", 0, CANONNAME, &[192, 0, 2, 11], c"short.first.test");
+        check(c"low.dots", 2, CANONNAME, &[192, 0, 2, 12], c"low.dots.second.test");
+        check(c"high.dot.count", 2, CANONNAME, &[192, 0, 2, 13], c"high.dot.count");
+        check(c"bare", 2, CANONNAME, &[192, 0, 2, 14], c"bare");
 
         const NUMERICHOST: i32 = 1;
         const NAMEREQD: i32 = 8;

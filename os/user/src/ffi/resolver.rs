@@ -45,50 +45,100 @@ impl Drop for Fd {
 
 pub(super) struct Resolver {
     servers: [Option<Ipv4Addr>; 3],
+    suffixes: [Option<Name>; 6],
+    ndots: usize,
 }
 
 impl Resolver {
     pub fn configured() -> Result<Self, i32> {
         let mut servers = [None; 3];
         let mut count = 0;
+        let mut suffixes = [None; 6];
+        let mut ndots = 1;
         lookup(b"/etc/resolv.conf", |line| {
-            let mut fields = words(line);
-            if fields.next() != Some(b"nameserver".as_slice()) {
-                return Ok(false);
-            }
-            if let Some(address) = fields.next().and_then(|text| core::str::from_utf8(text).ok())
-                .and_then(|text| text.parse::<Ipv4Addr>().ok())
-                .filter(|address| !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast())
-            {
-                if !servers.contains(&Some(address)) {
-                    servers[count] = Some(address);
-                    count += 1;
+            let mut fields = words(line.split(|&byte| byte == b';').next().unwrap());
+            match fields.next() {
+                Some(b"nameserver") if count < servers.len() => {
+                    if let Some(address) = fields.next().and_then(|text| core::str::from_utf8(text).ok())
+                        .and_then(|text| text.parse::<Ipv4Addr>().ok())
+                        .filter(|address| !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast())
+                    {
+                        if !servers.contains(&Some(address)) {
+                            servers[count] = Some(address);
+                            count += 1;
+                        }
+                    }
                 }
+                Some(directive @ (b"search" | b"domain")) => {
+                    suffixes.fill(None);
+                    let limit = if directive == b"domain" { 1 } else { suffixes.len() };
+                    for (slot, suffix) in suffixes.iter_mut().zip(fields.filter_map(Name::from_text).take(limit)) {
+                        *slot = Some(suffix);
+                    }
+                }
+                Some(b"options") => {
+                    for setting in fields {
+                        if let Some(value) = setting.strip_prefix(b"ndots:")
+                            .and_then(|value| core::str::from_utf8(value).ok())
+                            .and_then(|value| value.parse::<usize>().ok())
+                        {
+                            ndots = value.min(15);
+                        }
+                    }
+                }
+                _ => (),
             }
-            Ok(count == servers.len())
+            Ok(false)
         }).map_err(resolve_error)?;
-        Ok(Self { servers })
+        Ok(Self { servers, suffixes, ndots })
     }
 
-    pub fn resolve(&self, name: Name, kind: RecordType) -> Result<Addresses, i32> {
-        match self.lookup(name, kind)? {
+    pub fn search(&self, text: &[u8], mut visit: impl FnMut(Name, u64) -> Result<(), i32>) -> Result<(), i32> {
+        if self.servers[0].is_none() {
+            return Err(EAI_NONAME);
+        }
+        let name = Name::from_text(text).ok_or(EAI_NONAME)?;
+        let deadline = now()?.saturating_add(LOOKUP_US);
+        if text.ends_with(b".") {
+            return visit(name, deadline);
+        }
+        let absolute_first = text.iter().filter(|&&byte| byte == b'.').count() >= self.ndots;
+        if absolute_first {
+            match visit(name, deadline) {
+                Err(EAI_NONAME) => (),
+                result => return result,
+            }
+        }
+        for suffix in self.suffixes.iter().flatten() {
+            if let Some(candidate) = name.with_suffix(*suffix) {
+                match visit(candidate, deadline) {
+                    Err(EAI_NONAME) => (),
+                    result => return result,
+                }
+            }
+        }
+        if absolute_first { Err(EAI_NONAME) } else { visit(name, deadline) }
+    }
+
+    pub fn resolve(&self, name: Name, kind: RecordType, deadline: u64) -> Result<Addresses, i32> {
+        match self.lookup(name, kind, deadline)? {
             Response::Addresses(addresses) => Ok(addresses),
             _ => Err(EAI_FAIL),
         }
     }
 
     pub fn reverse(&self, address: IpAddr) -> Result<Name, i32> {
-        match self.lookup(Name::reverse(address), RecordType::Ptr)? {
+        if self.servers[0].is_none() {
+            return Err(EAI_NONAME);
+        }
+        let deadline = now()?.saturating_add(LOOKUP_US);
+        match self.lookup(Name::reverse(address), RecordType::Ptr, deadline)? {
             Response::Pointer(name) => Ok(name),
             _ => Err(EAI_FAIL),
         }
     }
 
-    fn lookup(&self, mut name: Name, kind: RecordType) -> Result<Response, i32> {
-        if self.servers[0].is_none() {
-            return Err(EAI_NONAME);
-        }
-        let deadline = now()?.saturating_add(LOOKUP_US);
+    fn lookup(&self, mut name: Name, kind: RecordType, deadline: u64) -> Result<Response, i32> {
         for _ in 0..8 {
             match self.attempt(name, kind, deadline)? {
                 answer @ (Response::Addresses(_) | Response::Pointer(_)) => return Ok(answer),
