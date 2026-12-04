@@ -190,6 +190,7 @@ pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 pub const SOL_SOCKET: i32 = 1;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_MAX_FD: usize = 32;
+pub const SO_REUSEADDR: i32 = 2;
 pub const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
 pub const SO_BROADCAST: i32 = 6;

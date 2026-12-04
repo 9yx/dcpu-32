@@ -9,11 +9,12 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
-        close, fcntl, write, EAGAIN, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK,
+        close, fcntl, read, write, EADDRINUSE, EAGAIN, FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK,
         poll::{poll, PollFd, POLLIN},
         select::Timeval,
-        socket::{accept4_ipv4, bind_ipv4, getsockname_ipv4, listen, setsockopt_timeval, socket,
-            AF_INET, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO},
+        socket::{accept4_ipv4, bind_ipv4, getsockname_ipv4, getsockopt, listen, setsockopt, setsockopt_timeval,
+            shutdown, socket, AF_INET, SHUT_WR, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET,
+            SO_RCVTIMEO, SO_REUSEADDR},
         time::monotonic_micros,
     };
 
@@ -28,8 +29,16 @@ mod guest {
 
     fn run() -> i32 {
         let listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
-        bind_ipv4(listener, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080)).unwrap();
+        let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
+        assert_eq!(getsockopt(listener, SOL_SOCKET, SO_REUSEADDR), Ok(0));
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(listener, local).unwrap();
+        let overlapping = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        setsockopt(overlapping, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(overlapping, local).unwrap();
         listen(listener, 2).unwrap();
+        assert_eq!(listen(overlapping, 2), Err(EADDRINUSE));
+        close(overlapping).unwrap();
         assert_eq!(accept4_ipv4(listener, 0), Err(EAGAIN));
         fcntl(listener, F_SETFL, 0).unwrap();
         setsockopt_timeval(listener, SOL_SOCKET, SO_RCVTIMEO, Timeval { tv_sec: 0, tv_usec: 2000 }).unwrap();
@@ -68,8 +77,34 @@ mod guest {
         close(listener).unwrap();
         for accepted in [first, second] {
             assert_eq!(getsockname_ipv4(accepted), Ok(SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 2), 8080)));
-            close(accepted).unwrap();
+            assert_eq!(getsockopt(accepted, SOL_SOCKET, SO_REUSEADDR), Ok(1));
         }
+
+        let mut byte = [0xff];
+        assert_eq!(read(second, &mut byte), Ok(1));
+        assert_eq!(byte, [0]);
+        write(1, b"POSIX reuse TCP closing\n").unwrap();
+        assert_eq!(read(second, &mut byte), Ok(1));
+        assert_eq!(byte, [b'!']);
+        shutdown(second, SHUT_WR).unwrap();
+        assert_eq!(read(second, &mut byte), Ok(0));
+        close(second).unwrap();
+
+        let replacement = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        assert_eq!(bind_ipv4(replacement, local), Err(EADDRINUSE));
+        setsockopt(replacement, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(replacement, local).unwrap();
+        listen(replacement, 1).unwrap();
+        write(1, b"POSIX reuse accept ready\n").unwrap();
+        let (third, peer) = accept4_ipv4(replacement, 0).unwrap();
+        assert_eq!(peer, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32002));
+        assert_eq!(read(first, &mut byte), Ok(1));
+        assert_eq!(byte, [0]);
+        assert_eq!(read(third, &mut byte), Ok(1));
+        assert_eq!(byte, [0]);
+        close(third).unwrap();
+        close(first).unwrap();
+        close(replacement).unwrap();
         write(1, b"POSIX accept over 9P complete\n").unwrap();
         0
     }

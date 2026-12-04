@@ -9,9 +9,10 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_uint, c_void}, net::{Ipv4Addr, SocketAddrV4}};
     use dcpu32_user::{
-        close, dup, write, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
-        socket::{connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, recv, send, shutdown, socket,
-            AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR},
+        close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
+        socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, recv, send,
+            setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
+            SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
         poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
         select::{select, FdSet, Timeval},
     };
@@ -26,6 +27,7 @@ mod guest {
         let local = Ipv4Addr::new(10, 77, 0, 2);
         let remote = Ipv4Addr::new(10, 77, 0, 1);
         let first = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        setsockopt(first, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
         write(1, b"POSIX connect blocking ready\n").unwrap();
         let address = [2u8, 0, 0x1f, 0x90, 10, 77, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(unsafe { connect(first, address.as_ptr().cast(), address.len() as c_uint) }, 0);
@@ -33,6 +35,12 @@ mod guest {
         assert_eq!(getpeername_ipv4(first), Ok(peer));
         assert_eq!(getsockname_ipv4(first), Ok(SocketAddrV4::new(local, 49152)));
         assert_eq!(connect_ipv4(first, peer), Err(EISCONN));
+        let overlapping = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+        setsockopt(overlapping, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
+        bind_ipv4(overlapping, SocketAddrV4::new(local, 49152)).unwrap();
+        assert_eq!(connect_ipv4(overlapping, peer), Err(EADDRNOTAVAIL));
+        assert_eq!(getpeername_ipv4(overlapping), Err(ENOTCONN));
+        close(overlapping).unwrap();
 
         let alias = dup(first).unwrap();
         let mut bytes = [0; 7];

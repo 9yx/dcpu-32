@@ -30,6 +30,7 @@
 #define MSG_CMSG_CLOEXEC 0x40000000
 #define SOMAXCONN 8
 #define SOL_SOCKET 1
+#define SO_REUSEADDR 2
 #define SCM_RIGHTS 1
 #define SO_TYPE 3
 #define SO_ERROR 4

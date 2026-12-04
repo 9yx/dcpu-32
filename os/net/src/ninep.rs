@@ -57,6 +57,7 @@ pub enum Node {
     Events(u32),
     NoDelay(u32),
     V6Only(u32),
+    ReuseAddr(u32),
     Udp(UdpNode),
 }
 
@@ -79,7 +80,7 @@ impl Node {
         match self {
             Self::Control(id) | Self::Data(id) | Self::Status(id) | Self::Accept(id)
             | Self::Connection(id) | Self::Local(id) | Self::Remote(id) | Self::ConnectResult(id) | Self::Events(id)
-            | Self::NoDelay(id) | Self::V6Only(id) => Some(id),
+            | Self::NoDelay(id) | Self::V6Only(id) | Self::ReuseAddr(id) => Some(id),
             _ => None,
         }
     }
@@ -195,7 +196,9 @@ impl<'a, D: Device> TcpExport<'a, D> {
             (Some("announce"), Some(port), None, None) => self.sessions.listen(id, port.parse().map_err(|_| EINVAL)?),
             (Some("connect"), Some(endpoint), None, None) => {
                 let (address, port) = address_and_port(endpoint)?;
-                self.sessions.connect(id, IpEndpoint::new(address, port), self.interface.context(), self.now)
+                let address = self.sessions.native_address(id, address)?;
+                let source = if address.is_unspecified() { None } else { self.interface.get_source_address(&address) };
+                self.sessions.connect(id, IpEndpoint::new(address, port), source, self.interface.context(), self.now)
             }
             (Some("shutdown"), Some("read"), None, None) => self.sessions.shutdown(id, true, false),
             (Some("shutdown"), Some("write"), None, None) => self.sessions.shutdown(id, false, true),
@@ -247,6 +250,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 b"events" => Ok(Node::Events(id)),
                 b"nodelay" => Ok(Node::NoDelay(id)),
                 b"v6only" if self.sessions.version(id) == Ok(IpVersion::Ipv6) => Ok(Node::V6Only(id)),
+                b"reuseaddr" => Ok(Node::ReuseAddr(id)),
                 _ => Err(ENOENT),
             },
             (Node::Root | Node::Connection(_), _) => Err(ENOENT),
@@ -273,6 +277,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Events(id) => (5 << 34) | u64::from(id),
             Node::NoDelay(id) => (7 << 34) | u64::from(id),
             Node::V6Only(id) => (9 << 34) | u64::from(id),
+            Node::ReuseAddr(id) => (10 << 34) | u64::from(id),
             Node::Udp(node) => return node.qid(),
         };
         Qid::from_dirent(node.kind(), (u64::from(DEVICE) << 32) | path)
@@ -292,7 +297,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Udp(UdpNode::Local(id) | UdpNode::Remote(id)) => self.udp.as_ref()
                 .and_then(|sessions| sessions.version(id).ok()).map_or(0, |version| endpoint_size(version) as i64),
             Node::ConnectResult(_) => 4,
-            Node::NoDelay(_) | Node::V6Only(_) | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_)) => 1,
+            Node::NoDelay(_) | Node::V6Only(_) | Node::ReuseAddr(_)
+            | Node::Udp(UdpNode::V6Only(_) | UdpNode::Broadcast(_)) => 1,
             Node::Events(_) | Node::Udp(UdpNode::Events(_)) => 2,
             _ => stat.st_size,
         };
@@ -349,7 +355,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             Node::Clone(version) => Ok(Node::Control(self.sessions.allocate(version, process)?)),
             Node::Accept(id) => Ok(Node::Control(self.sessions.accept(id, process)?)),
             Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id)
-            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) => {
+            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) => {
                 self.sessions.open(id, process)?;
                 Ok(node)
             }
@@ -370,7 +376,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             return;
         }
         if let Node::Control(id) | Node::Data(id) | Node::Status(id) | Node::Local(id) | Node::Remote(id)
-            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) = node {
+            | Node::ConnectResult(id) | Node::Events(id) | Node::NoDelay(id) | Node::V6Only(id) | Node::ReuseAddr(id) = node {
             self.sessions.close(id);
         }
     }
@@ -382,6 +388,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let event_bytes;
         let nodelay;
         let v6only;
+        let reuseaddr;
         let broadcast;
         let identity;
         let content = match node {
@@ -450,6 +457,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 v6only = [u8::from(self.sessions.v6only(id, None)?)];
                 &v6only
             }
+            Node::ReuseAddr(id) => {
+                reuseaddr = [u8::from(self.sessions.reuseaddr(id, None)?)];
+                &reuseaddr
+            }
             Node::Events(id) => {
                 let ready = self.sessions.readiness(id)?;
                 let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
@@ -493,6 +504,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             },
             Node::V6Only(id) if offset == 0 => match input {
                 [value @ (0 | 1)] => self.sessions.v6only(id, Some(*value != 0)).map(|_| 1),
+                _ => Err(EINVAL),
+            },
+            Node::ReuseAddr(id) if offset == 0 => match input {
+                [value @ (0 | 1)] => self.sessions.reuseaddr(id, Some(*value != 0)).map(|_| 1),
                 _ => Err(EINVAL),
             },
             Node::Data(id) => self.sessions.write(id, input),
@@ -550,6 +565,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                     (Node::Events(id), b"events"),
                     (Node::NoDelay(id), b"nodelay"),
                     (Node::V6Only(id), b"v6only"),
+                    (Node::ReuseAddr(id), b"reuseaddr"),
                 ].into_iter().enumerate() {
                     if matches!(file, Node::V6Only(_)) && self.sessions.version(id) != Ok(IpVersion::Ipv6) {
                         continue;

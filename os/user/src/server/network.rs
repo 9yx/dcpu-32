@@ -164,6 +164,7 @@ pub trait NetworkPort {
     fn tcp_nodelay(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn v6only(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn udp_broadcast(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
+    fn tcp_reuseaddr(&mut self, handle: u8, value: Option<bool>) -> Result<bool, u32>;
     fn events(&mut self, handle: u8) -> Result<i16, u32>;
     fn shutdown(&mut self, handle: u8, receive: bool, send: bool) -> Result<(), u32>;
     fn bind(&mut self, handle: u8, address: SocketAddr) -> Result<(), u32>;

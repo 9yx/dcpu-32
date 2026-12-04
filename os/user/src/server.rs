@@ -2775,9 +2775,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn socket_option(&mut self, fd: u32, level: i32, option: i32) -> Result<u64, u32> {
-        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SOL_SOCKET, SO_BROADCAST};
+        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR};
         let index = self.descriptors.socket_index(fd)?;
-        if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY) | (SOL_SOCKET, SO_BROADCAST)) {
+        if matches!((level, option), (IPPROTO_IPV6, IPV6_V6ONLY) | (IPPROTO_TCP, TCP_NODELAY)
+            | (SOL_SOCKET, SO_BROADCAST | SO_REUSEADDR))
+        {
             return self.internet_option(index, level, option, None);
         }
         if (level, option) == (crate::socket::SOL_SOCKET, crate::socket::SO_ERROR) {
@@ -2790,7 +2792,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn internet_option(&mut self, index: usize, level: i32, option: i32, value: Option<i32>) -> Result<u64, u32> {
-        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SOL_SOCKET, SO_BROADCAST};
+        use crate::socket::{IPPROTO_IPV6, IPV6_V6ONLY, IPPROTO_TCP, TCP_NODELAY, SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR};
         let handle = self.files.socket(index).internet.ok_or(crate::ENOPROTOOPT)?;
         let network = self.network.as_mut().ok_or(crate::ENODEV)?;
         let kind = network.kind(handle)?;
@@ -2801,6 +2803,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 network.tcp_nodelay(handle, value.map(|s| s != 0)).map(u64::from),
             (SOL_SOCKET, SO_BROADCAST) if kind.datagram() =>
                 network.udp_broadcast(handle, value.map(|value| value != 0)).map(u64::from),
+            (SOL_SOCKET, SO_REUSEADDR) if !kind.datagram() =>
+                network.tcp_reuseaddr(handle, value.map(|value| value != 0)).map(u64::from),
             _ => Err(crate::ENOPROTOOPT),
         }
     }
