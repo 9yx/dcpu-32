@@ -1,14 +1,16 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{
     close, fcntl, open_mode, read, select::FD_SETSIZE,
-    signal::{sigaction, SigAction, SIGINT},
+    signal::{raise, sigaction, SigAction, SigInfo, UContext, SIGINT, SIGPIPE, SI_KERNEL},
     F_DUPFD, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY, PIPE_BUF,
 };
 
 const NAME: &[u8] = b"tee";
+static WRITING_OPERAND: AtomicBool = AtomicBool::new(false);
 
 dcpu32_programs::entry!(run);
 
@@ -48,6 +50,10 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
+    if files.iter().any(Option::is_some) && catch_operand_sigpipe().is_err() {
+        diagnostic(NAME, b"", b"cannot handle SIGPIPE");
+        return 1;
+    }
 
     let mut stdout = true;
     let mut buffer = [0; PIPE_BUF];
@@ -69,12 +75,14 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         for (fd, slot) in files.iter_mut().enumerate() {
             let Some(path) = *slot else { continue };
+            WRITING_OPERAND.store(true, Ordering::Relaxed);
             if write_all(fd as i32, bytes).is_err() {
                 diagnostic(NAME, path, b"cannot write output");
                 let _ = close(fd as i32);
                 *slot = None;
                 status = 1;
             }
+            WRITING_OPERAND.store(false, Ordering::Relaxed);
         }
         if !stdout && files.iter().all(Option::is_none) {
             break;
@@ -89,6 +97,23 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     status
+}
+
+fn catch_operand_sigpipe() -> Result<(), u32> {
+    if sigaction(SIGPIPE, None)?.is_default() {
+        sigaction(SIGPIPE, Some(SigAction::with_info(broken_pipe, 0, 0)))?;
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn broken_pipe(signal: i32, info: *mut SigInfo, _: *mut UContext) {
+    // The signal trampoline provides a valid SigInfo for SA_SIGINFO handlers.
+    if WRITING_OPERAND.load(Ordering::Relaxed) && unsafe { (*info).si_code } == SI_KERNEL {
+        return;
+    }
+    // Preserve the default action for stdout and for signals sent by another process.
+    let _ = sigaction(signal, Some(SigAction::DEFAULT));
+    let _ = raise(signal);
 }
 
 fn open_output(path: &[u8], flags: u32) -> Result<i32, u32> {

@@ -40,6 +40,30 @@ for name in a b c d e f g h i j k l m; do
 done
 """
 
+BROKEN_FIFO = br"""
+mkfifo /tmp/sink /tmp/input || exit 1
+# Release the only reader before tee gets its first input.
+( : </tmp/sink; printf 'fifo line\n' ) >/tmp/input &
+reader=$!
+tee /tmp/sink /tmp/copy </tmp/input
+status=$?
+wait "$reader" || exit 2
+test "$status" -eq 1 && test "$(cat /tmp/copy)" = 'fifo line' || exit 3
+( : </tmp/sink; printf 'stdout line\n' ) >/tmp/input &
+reader=$!
+tee /tmp/copy </tmp/input >/tmp/sink
+status=$?
+wait "$reader" || exit 4
+test "$status" -eq 141 || exit 5
+( : </tmp/sink; printf 'ignored line\n' ) >/tmp/input &
+reader=$!
+(trap '' PIPE; tee /tmp/copy </tmp/input >/tmp/sink)
+status=$?
+wait "$reader" || exit 6
+test "$status" -eq 1 && test "$(cat /tmp/copy)" = 'ignored line' || exit 7
+printf 'fifo recovered\n'
+"""
+
 
 def add(archive, name, data, mode=0o644):
     entry = tarfile.TarInfo(name)
@@ -121,13 +145,14 @@ def main():
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-            for name in ("tee", "sh", "cat", "wc", "test", "printf"):
+            for name in ("tee", "sh", "cat", "wc", "test", "printf", "mkfifo"):
                 add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
             add(archive, "line", b"line\n")
             add(archive, "payload", bytes(range(256)) * 50)
             add(archive, "full", b"x" * 65536)
             add(archive, "copy", COPY)
             add(archive, "many", MANY)
+            add(archive, "broken-fifo", BROKEN_FIFO)
 
         for image in direct, ninep:
             for script in b"copy", b"many":
@@ -142,6 +167,12 @@ def main():
                         b"tee: -x: unknown option\n",
                     ):
                         assert problem in output, output
+
+            output = run(emulator, image, volume, events,
+                         b"sh /broken-fifo\nprintf 'result:%s\\n' \"$?\"\nexit\n")
+            for expected in (b"\nfifo line\n", b"tee: /tmp/sink: cannot write output\n",
+                             b"tee: cannot write stdout\n", b"\nfifo recovered\n", b"\nresult:0\n"):
+                assert expected in output, output
 
             check_interrupt(emulator, image, volume)
 
