@@ -12,7 +12,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     allocator::Allocator, config::{sysconf, SC_ARG_MAX},
-    execvp_iter, exit, fork, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
+    execvp_iter, exit, fork, current_umask, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
     pattern::{fnmatch, FNM_CASEFOLD},
     stat::{Stat, Timespec, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
@@ -61,7 +61,8 @@ fn run(start: &Startup<'_>) -> i32 {
         return error(b"", b"missing path operand");
     }
     let (roots, words) = args.split_at(end);
-    let Ok(mut expression) = expression::parse(words, follow != Follow::None).inspect_err(|word| {
+    let Ok(mask) = current_umask() else { return error(b"", b"cannot read file creation mask") };
+    let Ok(mut expression) = expression::parse(words, follow != Follow::None, mask).inspect_err(|word| {
         diagnostic(NAME, word, b"invalid expression");
     }) else { return 1 };
 
