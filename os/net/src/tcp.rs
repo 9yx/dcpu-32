@@ -8,7 +8,7 @@ use smoltcp::iface::{Context, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
-use crate::{address_family::{Family, wildcard}, ephemeral::find_port};
+use crate::{address_family::{Family, wildcard}, ephemeral::find_port, Readiness};
 
 pub const SESSIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
@@ -39,14 +39,6 @@ struct Entry {
     queued_for: u32,
     outbound: Outbound,
     pending_error: u32,
-}
-
-#[derive(Default)]
-pub(crate) struct Readiness {
-    pub read: bool,
-    pub write: bool,
-    pub hangup: bool,
-    pub error: bool,
 }
 
 pub(crate) struct Sessions<'a> {

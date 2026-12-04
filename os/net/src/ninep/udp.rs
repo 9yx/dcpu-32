@@ -5,7 +5,6 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use dcpu32_user::{
     dirent::{DT_CHR, DT_DIR, DT_REG},
     ninep::{DirectoryEntry, Qid},
-    poll::{POLLIN, POLLOUT, POLLRDNORM},
     EINVAL, EMSGSIZE, ENOENT, ENOTDIR,
 };
 use smoltcp::wire::{IpEndpoint, IpVersion};
@@ -154,8 +153,4 @@ pub(super) fn write_record(socket: IpEndpoint, bytes: &[u8], output: &mut [u8]) 
     encode_endpoint(socket, output);
     output[prefix..].copy_from_slice(bytes);
     Ok(size)
-}
-
-pub(super) fn events(read: bool, write: bool) -> [u8; 2] {
-    ((if read { POLLIN | POLLRDNORM } else { 0 }) | (if write { POLLOUT } else { 0 })).to_le_bytes()
 }

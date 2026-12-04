@@ -31,7 +31,7 @@ use crate::{
     select::Timeval,
     transport::{call, call_buffer, call_buffer_words, call_read_buffer, call_words},
     uio::IoVec,
-    EDOM, EIO, EMSGSIZE, ENOPROTOOPT, EOPNOTSUPP,
+    EDOM, EIO, EMSGSIZE, ENOPROTOOPT, ENOTCONN, EOPNOTSUPP,
 };
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
@@ -567,7 +567,7 @@ pub fn sendto_ipv4(fd: i32, bytes: &[u8], flags: i32, address: core::net::Socket
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom_ipv4(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, core::net::SocketAddrV4), u32> {
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
-    Ok((count, source.ok_or(EIO)?.ipv4()?))
+    Ok((count, source.ok_or(ENOTCONN)?.ipv4()?))
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -578,7 +578,7 @@ pub fn sendto_ipv6(fd: i32, bytes: &[u8], flags: i32, address: SocketAddrV6) -> 
 #[cfg(target_arch = "dcpu32")]
 pub fn recvfrom_ipv6(fd: i32, bytes: &mut [u8], flags: i32) -> Result<(usize, SocketAddrV6), u32> {
     let (count, source) = unsafe { recvfrom_into(fd, bytes.as_mut_ptr(), bytes.len(), flags) }?;
-    Ok((count, source.ok_or(EIO)?.ipv6()?))
+    Ok((count, source.ok_or(ENOTCONN)?.ipv6()?))
 }
 
 #[cfg(target_arch = "dcpu32")]

@@ -152,10 +152,15 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 if data == b"second":
                     assert receive_udp(peer, guest, source_port=8086) == b"reply"
             peer.sendto(udp_frame(b"unicast", destination_port=8086), guest)
+            wait_for_output(process, b"POSIX UDP shutdown ready\n")
+            peer.sendto(udp_frame(b"queued", destination_port=8087), guest)
+            wait_for_output(process, b"POSIX UDP shutdown closed\n")
+            peer.sendto(udp_frame(b"late", destination_port=8087), guest)
+            peer.sendto(udp_frame(b"witness", destination_port=8088), guest)
             out, errors = process.communicate(timeout=6)
         finally:
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX UDP over 9P complete\n" in out, (out, errors)
         assert b"Halted " in errors, errors
-print("POSIX UDP passed dual-stack I/O, SO_BROADCAST, SO_REUSEADDR, IPv4/IPv6 multicast, IGMPv2 and MLDv2")
+print("POSIX UDP passed dual-stack I/O, multicast reports, broadcast, address reuse and connected shutdown")

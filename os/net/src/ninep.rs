@@ -11,7 +11,7 @@ use dcpu32_user::{
 };
 use smoltcp::{iface::{Interface, MulticastError, PollIngressSingleResult, PollResult, SocketStorage}, phy::Device, socket::tcp::State, time::Instant, wire::{IpAddress, IpEndpoint, IpVersion}};
 
-use crate::{tcp::Sessions, udp::Sessions as UdpSessions};
+use crate::{tcp::Sessions, udp::Sessions as UdpSessions, Readiness};
 mod udp;
 pub use udp::UdpNode;
 pub use crate::udp::{UdpBuffers, UDP_PAYLOAD_MAX, UDP_SESSIONS};
@@ -194,6 +194,10 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 udp.connect(sockets, id, IpEndpoint::new(address, port), source, self.interface.ip_addrs())
             }
             (Some("disconnect"), None, None, None) => udp.disconnect(id),
+            (Some("shutdown"), Some(direction), None, None) => {
+                let (receive, send) = shutdown_directions(direction)?;
+                udp.shutdown(id, receive, send)
+            }
             (Some(operation @ ("join" | "leave")), Some(group), interface, None) => {
                 let group = IpAddress::from(group.parse::<IpAddr>().map_err(|_| EINVAL)?);
                 if let Some(interface) = interface {
@@ -251,13 +255,31 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 let source = if address.is_unspecified() { None } else { self.interface.get_source_address(&address) };
                 self.sessions.connect(id, IpEndpoint::new(address, port), source, self.interface.context(), self.now)
             }
-            (Some("shutdown"), Some("read"), None, None) => self.sessions.shutdown(id, true, false),
-            (Some("shutdown"), Some("write"), None, None) => self.sessions.shutdown(id, false, true),
-            (Some("shutdown"), Some("both"), None, None) => self.sessions.shutdown(id, true, true),
+            (Some("shutdown"), Some(direction), None, None) => {
+                let (receive, send) = shutdown_directions(direction)?;
+                self.sessions.shutdown(id, receive, send)
+            }
             (Some("hangup"), None, None, None) => self.sessions.hangup(id),
             _ => Err(EINVAL),
         }
     }
+}
+
+fn shutdown_directions(direction: &str) -> Result<(bool, bool), u32> {
+    match direction {
+        "read" => Ok((true, false)),
+        "write" => Ok((false, true)),
+        "both" => Ok((true, true)),
+        _ => Err(EINVAL),
+    }
+}
+
+fn event_bytes(ready: Readiness) -> [u8; 2] {
+    let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
+        | (if ready.write { POLLOUT } else { 0 })
+        | (if ready.hangup { POLLHUP } else { 0 })
+        | (if ready.error { POLLERR } else { 0 });
+    flags.to_le_bytes()
 }
 
 impl<D: Device> Tree for TcpExport<'_, D> {
@@ -440,7 +462,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         let mut digits = [0; 11];
         let mut endpoint = [0; endpoint_size(IpVersion::Ipv6)];
         let connect_result;
-        let event_bytes;
+        let events;
         let nodelay;
         let v6only;
         let reuseaddr;
@@ -474,9 +496,9 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 &endpoint[..endpoint_size(address.addr.version())]
             }
             Node::Udp(UdpNode::Events(id)) => {
-                let (read, write) = self.udp.as_mut().ok_or(ENOENT)?.readiness(&self.sessions.sockets, id)?;
-                event_bytes = udp::events(read, write);
-                &event_bytes
+                let ready = self.udp.as_mut().ok_or(ENOENT)?.readiness(&self.sessions.sockets, id)?;
+                events = event_bytes(ready);
+                &events
             }
             Node::Udp(UdpNode::V6Only(id)) => {
                 v6only = [u8::from(self.udp.as_mut().ok_or(ENOENT)?.v6only(id, None)?)];
@@ -528,13 +550,8 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 &reuseaddr
             }
             Node::Events(id) => {
-                let ready = self.sessions.readiness(id)?;
-                let flags = (if ready.read { POLLIN | POLLRDNORM } else { 0 })
-                    | (if ready.write { POLLOUT } else { 0 })
-                    | (if ready.hangup { POLLHUP } else { 0 })
-                    | (if ready.error { POLLERR } else { 0 });
-                event_bytes = flags.to_le_bytes();
-                &event_bytes
+                events = event_bytes(self.sessions.readiness(id)?);
+                &events
             }
             Node::Status(id) => self.sessions.listener_status(id)
                 .unwrap_or(state_name(self.sessions.state(id)?)),

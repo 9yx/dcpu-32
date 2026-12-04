@@ -115,11 +115,12 @@ impl DatagramRequest {
         match self {
             Self::Send { peer, count } => match network.send_datagram(handle, peer, &staged[..count]) {
                 Ok(()) => [0, count as u32, 0, 0],
+                Err(crate::EPIPE) => [crate::EPIPE, 0, NO_SIGPIPE, 0],
                 Err(errno) => [errno, 0, 0, 0],
             },
             Self::Receive { count: 0, consume_empty: false, .. } => [0; 4],
             Self::Receive { count, inline, peek, full, source, prefix, vector, .. } => {
-                let mut reply = [0; 4];
+                let mut reply = [0, 0, 0, if vector { SOCKET_RECORD } else { 0 }];
                 let result = network.receive_datagram(handle, peek, &mut |peer, packet| {
                     let bytes = &packet[..packet.len().min(count)];
                     let reported = if full { packet.len() } else { bytes.len() } as u32;

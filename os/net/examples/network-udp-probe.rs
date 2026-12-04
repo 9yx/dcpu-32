@@ -9,18 +9,18 @@ fn main() {}
 mod guest {
     use core::{ffi::c_void, net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6}, ptr};
     use dcpu32_user::{
-        close, dup, write, EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP,
+        close, dup, write, EACCES, EADDRINUSE, EAFNOSUPPORT, EAGAIN, EDESTADDRREQ, EINVAL, EMSGSIZE, ENODEV, ENOTCONN, EOPNOTSUPP, EPIPE,
         ffi::{bind as c_bind, connect as c_connect, recvfrom, recvmsg, sendmsg, sendto, setsockopt, MsgHdr},
-        poll::{poll, PollFd, POLLIN, POLLOUT},
+        poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
         select::Timeval,
         socket::{bind_ipv4, connect_ipv4, connect_ipv6, disconnect_datagram, getpeername_ipv4,
             getpeername_ipv6, getsockname_ipv4, getsockname_ipv6, getsockopt,
-            listen, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message,
+            listen, recv, recvfrom_ipv4, recvmsg_from_ipv4, sendmsg as send_message, shutdown,
             recvfrom_ipv6, recvmsg_from_ipv6, send, sendmsg_to_ipv4, sendto_ipv4, sendto_ipv6,
             setsockopt as set_option, setsockopt_timeval, socket, AF_INET, AF_INET6, IPV4_UDP_PAYLOAD_MAX, IPV6_UDP_PAYLOAD_MAX,
             join_ipv4_group, leave_ipv4_group, join_ipv6_group, leave_ipv6_group,
             IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IPV6_JOIN_GROUP, IPV6_V6ONLY,
-            MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOL_SOCKET,
+            MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SHUT_RD, SHUT_WR, SOCK_DGRAM, SOL_SOCKET,
             SO_BROADCAST, SO_RCVTIMEO, SO_REUSEADDR, SO_TYPE},
         time::monotonic_micros,
         uio::{readv, writev, IoVec},
@@ -33,6 +33,49 @@ mod guest {
     }
 
     static READ_ONLY: [u8; 8] = [0xff; 8];
+
+    fn shutdown_datagram() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(shutdown(fd, 3), Err(EINVAL));
+        assert_eq!(shutdown(fd, SHUT_WR), Err(ENOTCONN));
+        bind_ipv4(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8087)).unwrap();
+        let peer = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000);
+        connect_ipv4(fd, peer).unwrap();
+        let alias = dup(fd).unwrap();
+        shutdown(fd, SHUT_WR).unwrap();
+        assert_eq!(send(alias, b"blocked", 0), Err(EPIPE));
+        assert_eq!(sendto_ipv4(alias, b"blocked", 0, peer), Err(EPIPE));
+        write(1, b"POSIX UDP shutdown ready\n").unwrap();
+        let mut readable = [PollFd::new(alias, POLLIN)];
+        assert_eq!(poll(&mut readable, -1), Ok(1));
+        assert_eq!(readable[0].revents, POLLIN);
+        let mut bytes = [0; 8];
+        assert_eq!(recv(alias, &mut bytes, MSG_PEEK), Ok(6));
+        assert_eq!(&bytes[..6], b"queued");
+        shutdown(alias, SHUT_RD).unwrap();
+        let mut both = [PollFd::new(fd, POLLIN | POLLOUT)];
+        assert_eq!(poll(&mut both, 0), Ok(1));
+        assert_eq!(both[0].revents, POLLIN | POLLHUP);
+        assert_eq!(recvfrom_ipv4(fd, &mut bytes, 0), Ok((6, peer)));
+        assert_eq!(&bytes[..6], b"queued");
+        let mut address = [0xffu8; 16];
+        let mut length = 16;
+        assert_eq!(unsafe { recvfrom(alias, bytes.as_mut_ptr().cast(), bytes.len(), MSG_DONTWAIT,
+            address.as_mut_ptr().cast(), &mut length) }, 0);
+        assert_eq!(length, 0);
+        assert_eq!(address, [0xff; 16]);
+        let witness = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        bind_ipv4(witness, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8088)).unwrap();
+        write(1, b"POSIX UDP shutdown closed\n").unwrap();
+        assert_eq!(recv(witness, &mut bytes, 0), Ok(7));
+        assert_eq!(&bytes[..7], b"witness");
+        assert_eq!(recv(alias, &mut bytes, MSG_DONTWAIT), Ok(0));
+        assert_eq!(recvfrom_ipv4(alias, &mut bytes, MSG_DONTWAIT), Err(ENOTCONN));
+        assert_eq!(getpeername_ipv4(alias), Ok(peer));
+        close(witness).unwrap();
+        close(alias).unwrap();
+        close(fd).unwrap();
+    }
 
     fn connected_io(fd: i32, alias: i32, local: SocketAddrV4, first: SocketAddrV4) {
         let local_ip = Ipv4Addr::new(10, 77, 0, 2);
@@ -505,6 +548,7 @@ mod guest {
         reuse_udp();
         multicast_udp();
         multicast_ipv4();
+        shutdown_datagram();
         write(1, b"POSIX UDP over 9P complete\n").unwrap();
         0
     }

@@ -9,3 +9,11 @@ mod ephemeral;
 mod tcp;
 mod udp;
 mod address_family;
+
+#[derive(Default)]
+pub(crate) struct Readiness {
+    pub read: bool,
+    pub write: bool,
+    pub hangup: bool,
+    pub error: bool,
+}

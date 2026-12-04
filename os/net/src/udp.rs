@@ -1,12 +1,12 @@
 //! Bounded datagram sessions sharing the network service's socket set.
 
-use dcpu32_user::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOBUFS, ENOTCONN, EOVERFLOW, EPERM};
+use dcpu32_user::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EMFILE, ENOBUFS, ENOTCONN, EOVERFLOW, EPERM, EPIPE};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::udp::{PacketBuffer, PacketMetadata, SendError, Socket, UdpMetadata},
     wire::{IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpVersion},
 };
-use crate::{address_family::{Family, wildcard}, ephemeral::find_port};
+use crate::{address_family::{Family, wildcard}, ephemeral::find_port, Readiness};
 
 pub const UDP_SESSIONS: usize = 4;
 pub use dcpu32_user::socket::IPV4_UDP_PAYLOAD_MAX as UDP_PAYLOAD_MAX;
@@ -68,6 +68,8 @@ struct Entry<'a> {
     local: IpListenEndpoint,
     peer: Option<Peer>,
     groups: [Option<Membership>; MULTICAST_GROUPS],
+    receive_closed: bool,
+    send_closed: bool,
 }
 
 impl Entry<'_> {
@@ -83,6 +85,10 @@ impl Entry<'_> {
     }
 
     fn queue(&mut self, packet: &[u8], metadata: UdpMetadata) {
+        // Keep normal demultiplexing even after shutdown, but queue no new records.
+        if self.receive_closed {
+            return;
+        }
         if let Ok(buffer) = self.receive.enqueue(packet.len(), metadata) {
             buffer.copy_from_slice(packet);
         }
@@ -138,6 +144,7 @@ impl<'a> Sessions<'a> {
                 id: 0, owner: 0, opens: 0, family: Family::new(IpVersion::Ipv4),
                 broadcast: false, reuseaddr: false, bind_order: 0, local: IpListenEndpoint::default(), peer: None,
                 groups: [None; MULTICAST_GROUPS],
+                receive_closed: false, send_closed: false,
             }
         });
         Self { entries, next: 1, next_bind: 1, port_entropy }
@@ -207,6 +214,8 @@ impl<'a> Sessions<'a> {
         entry.family = Family::new(version);
         entry.broadcast = false;
         entry.reuseaddr = false;
+        entry.receive_closed = false;
+        entry.send_closed = false;
         Ok(id)
     }
 
@@ -318,6 +327,16 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
+    pub fn shutdown(&mut self, id: u32, receive: bool, send: bool) -> Result<(), u32> {
+        let entry = self.find_mut(id)?;
+        if entry.peer.is_none() {
+            return Err(ENOTCONN);
+        }
+        entry.receive_closed |= receive;
+        entry.send_closed |= send;
+        Ok(())
+    }
+
     pub fn local(&self, id: u32) -> Result<IpEndpoint, u32> {
         let entry = self.find(id)?;
         let endpoint = entry.local;
@@ -360,17 +379,26 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    pub fn readiness(&mut self, sockets: &SocketSet<'_>, id: u32) -> Result<(bool, bool), u32> {
+    pub fn readiness(&mut self, sockets: &SocketSet<'_>, id: u32) -> Result<Readiness, u32> {
         let entry = self.find_mut(id)?;
         Self::filter(entry);
-        Ok((!entry.receive.is_empty(), sockets.get::<Socket>(entry.socket).can_send()))
+        let hangup = entry.receive_closed && entry.send_closed;
+        Ok(Readiness {
+            read: entry.receive_closed || !entry.receive.is_empty(),
+            write: !hangup && (entry.send_closed || sockets.get::<Socket>(entry.socket).can_send()),
+            hangup,
+            error: false,
+        })
     }
 
     pub fn send(
         &mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8], addresses: &[IpCidr],
     ) -> Result<(), u32> {
-        let peer = IpEndpoint { addr: self.native_address(id, peer.addr)?, ..peer };
         let entry = self.find(id)?;
+        if entry.send_closed {
+            return Err(EPIPE);
+        }
+        let peer = IpEndpoint { addr: entry.family.native_address(peer.addr)?, ..peer };
         check_peer(entry, peer, addresses)?;
         let family = peer.addr.version();
         let limit = if family == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
@@ -396,6 +424,9 @@ impl<'a> Sessions<'a> {
     ) -> Result<usize, u32> {
         let entry = self.find_mut(id)?;
         Self::filter(entry);
+        if entry.receive_closed && entry.receive.is_empty() {
+            return Ok(0);
+        }
         let family = entry.family;
         entry.receive.dequeue_with(|metadata, bytes| deliver(family.wire_endpoint(metadata.endpoint), bytes))
             .map_err(|_| EAGAIN)?

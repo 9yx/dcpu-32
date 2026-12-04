@@ -741,9 +741,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 })();
                 return Some([result.err().unwrap_or(0), 0, 0, 0]);
             }
-            if datagram && matches!(operation, SHUTDOWN | SOCKET_ACCEPT | SOCKET_CONNECT_WAIT) {
-                let error = if operation == SHUTDOWN { crate::ENOTCONN } else { crate::EOPNOTSUPP };
-                return Some([error, 0, 0, 0]);
+            if datagram && matches!(operation, SOCKET_ACCEPT | SOCKET_CONNECT_WAIT) {
+                return Some([crate::EOPNOTSUPP, 0, 0, 0]);
             }
             if !datagram && matches!(operation, SOCKET_SENDTO | SOCKET_RECVFROM) {
                 return Some([crate::EOPNOTSUPP, 0, 0, 0]);

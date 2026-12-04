@@ -17,7 +17,7 @@ use crate::{
     },
     transport::call_vector,
     uio::{after_prefix, call_vector_at, with_read_vectors, with_write_vectors, IoVec, IOV_MAX},
-    Message, EINVAL, EIO, EMSGSIZE, EOPNOTSUPP,
+    Message, EINVAL, EIO, EMSGSIZE, ENOTCONN, EOPNOTSUPP,
 };
 
 const EFAULT: u32 = 14;
@@ -116,7 +116,7 @@ fn recvmsg_from_internet(
     let (result, source) = with_read_vectors(buffers, |vectors| unsafe {
         recvmsg_from_raw(fd, vectors.as_ptr(), vectors.len() as i32, flags, &mut [])
     }).ok_or(EMSGSIZE)??;
-    Ok((result, source.ok_or(EIO)?))
+    Ok((result, source.ok_or(ENOTCONN)?))
 }
 
 fn validate_vectors(vectors: *const IoVec, count: i32) -> Result<u32, u32> {

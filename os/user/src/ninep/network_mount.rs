@@ -306,6 +306,9 @@ impl NetworkPort for NetworkMount<'_> {
         } else {
             connection.read_end
         };
+        if length == 0 {
+            return Ok(());
+        }
         if length < header {
             return Err(EIO);
         }
@@ -425,7 +428,7 @@ impl NetworkPort for NetworkMount<'_> {
             (false, false) => return Err(crate::EINVAL),
         };
         self.control(handle, format_args!("shutdown {direction}"))?;
-        if receive {
+        if receive && !self.connection(handle)?.datagram() {
             let connection = self.connections[handle as usize].as_mut().expect("active socket");
             connection.read_start = 0;
             connection.read_end = 0;
