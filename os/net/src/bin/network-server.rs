@@ -6,7 +6,7 @@ fn main() {}
 
 #[cfg(target_arch = "dcpu32")]
 mod guest {
-    use dcpu32_net::{ethernet::PioEthernet, ninep::{TcpExport, UdpBuffers, BUFFER_BYTES, SESSIONS, UDP_SESSIONS}};
+    use dcpu32_net::{ethernet::{virtio::VirtioEthernet, PioEthernet}, ninep::{TcpExport, UdpBuffers, BUFFER_BYTES, SESSIONS, UDP_SESSIONS}};
     use dcpu32_user::{
         copy_from_caller, copy_to_caller,
         ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
@@ -54,12 +54,19 @@ mod guest {
     }
 
     fn run() -> i32 {
+        match unsafe { VirtioEthernet::new() } {
+            Ok((link, mac)) => serve_link(link, mac),
+            Err(dcpu32_user::ENODEV) => serve_link(unsafe { PioEthernet::new() }, [2, 0, 0, 0, 0, 2]),
+            Err(errno) => errno as i32,
+        }
+    }
+
+    fn serve_link(mut device: impl smoltcp::phy::Device, mac: [u8; 6]) -> i32 {
         let (Some(seed), Ok(now)) = (seed(), monotonic_micros()) else {
             return 1;
         };
-        let mut config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+        let mut config = Config::new(EthernetAddress(mac).into());
         config.random_seed = seed;
-        let mut device = unsafe { PioEthernet::new() };
         let mut interface = Interface::new(config, &mut device, instant(now));
         let ipv4 = Ipv4Address::new(10, 77, 0, 2);
         let link_local = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);

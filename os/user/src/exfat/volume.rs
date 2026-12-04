@@ -1093,18 +1093,23 @@ impl<D: BlockDevice> Volume<D> {
         let mut block = [0; BLOCK];
         while written < count {
             let start = within % BLOCK;
-            let bytes = ((BLOCK - start) as u64).min(count - written) as usize;
             let lba = self.geometry.block_in_cluster(cluster, within);
-            if bytes < BLOCK {
-                self.disk.read_sector(lba, &mut block)?;
-            }
-            let target = &mut block[start..start + bytes];
-            if let Some((data, begin)) = input {
-                data.copy_into(begin + written as usize, target);
+            let remaining = (size - within as u64).min(count - written);
+            let sectors = (remaining / BLOCK as u64).min(crate::block::BATCH_SECTORS as u64) as usize;
+            let bytes = if let Some((WriteData::Bytes(data), base)) = input.filter(|_| start == 0 && sectors >= 2) {
+                let n = sectors * BLOCK;
+                let at = base + written as usize;
+                self.disk.write_sectors(lba, data[at..at + n].as_chunks::<BLOCK>().0)?;
+                n
             } else {
-                target.fill(0);
-            }
-            self.disk.write_sector(lba, &block)?;
+                let n = ((BLOCK - start) as u64).min(count - written) as usize;
+                if n < BLOCK { self.disk.read_sector(lba, &mut block)?; }
+                let target = &mut block[start..start + n];
+                if let Some((data, begin)) = input { data.copy_into(begin + written as usize, target); }
+                else { target.fill(0); }
+                self.disk.write_sector(lba, &block)?;
+                n
+            };
             within += bytes;
             written += bytes as u64;
             if written < count && within as u64 == size {
@@ -1142,11 +1147,23 @@ impl<D: BlockDevice> Volume<D> {
             let mut read = 0;
             let mut block = [0; BLOCK];
             while read < initialized {
-                self.disk
-                    .read_sector(self.geometry.block_in_cluster(cluster, within), &mut block)?;
+                let lba = self.geometry.block_in_cluster(cluster, within);
                 let start = within % BLOCK;
-                let bytes = (BLOCK - start).min(initialized - read);
-                output[read..read + bytes].copy_from_slice(&block[start..start + bytes]);
+                let remaining = ((size - within as u64) as usize).min(initialized - read);
+                let sectors = (remaining / BLOCK).min(crate::block::BATCH_SECTORS);
+                let n = sectors * BLOCK;
+                let bulk = if start == 0 && sectors >= 2 {
+                    self.disk.read_sectors_direct(lba, output[read..read + n].as_chunks_mut::<BLOCK>().0)
+                } else { None };
+                let bytes = if let Some(result) = bulk {
+                    result?;
+                    n
+                } else {
+                    self.disk.read_sector(lba, &mut block)?;
+                    let n = (BLOCK - start).min(initialized - read);
+                    output[read..read + n].copy_from_slice(&block[start..start + n]);
+                    n
+                };
                 within += bytes;
                 read += bytes;
                 if read < initialized && within as u64 == size {

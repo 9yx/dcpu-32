@@ -1,4 +1,6 @@
 //! Host event dispatch for the two optional graphics cards.
+#[path = "virtio_input.rs"]
+mod virtio_input;
 use crate::{hgc_monitor, virtio_monitor};
 use dcpu32::board::Board;
 use sdl3::{
@@ -69,6 +71,33 @@ impl<'a> Monitors<'a> {
     }
 
     fn event(&mut self, event: &Event, board: &mut Board) {
+        let window_id = event.get_window_id();
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map(|m| m.window())
+            .filter(|w| Some(w.id()) == window_id);
+        let hgc = self
+            .hgc
+            .as_ref()
+            .map(|m| m.window())
+            .filter(|w| Some(w.id()) == window_id);
+        if let Some(window) = gpu.or(hgc) {
+            virtio_input::dispatch(event, board, |x, y| {
+                let (pw, ph) = window.size_in_pixels();
+                if pw == 0 || ph == 0 {
+                    return (0, 0);
+                }
+                let viewport = if gpu.is_some() {
+                    let scale = (pw as f64 / 2560.).min(ph as f64 / 1440.);
+                    let (w, h) = ((2560. * scale) as u32, (1440. * scale) as u32);
+                    sdl3::rect::Rect::new(((pw - w) / 2) as i32, ((ph - h) / 2) as i32, w, h)
+                } else {
+                    hgc_monitor::viewport(pw, ph)
+                };
+                virtio_input::coordinates((x, y), window.size(), (pw, ph), viewport)
+            });
+        }
         if let Some(hgc) = &mut self.hgc {
             hgc.event(event, board);
         }

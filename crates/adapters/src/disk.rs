@@ -1,4 +1,4 @@
-//! Host implementations of the sector store used by the PIO device.
+//! Host sector stores shared by the PIO and VirtIO block devices.
 use crate::board::{Sector, SectorStore, SECTOR_SIZE};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -57,6 +57,25 @@ impl SectorStore for MemoryDisk {
     fn read_sector(&mut self, lba: u64) -> io::Result<Sector> {
         let start = self.offset(lba)?;
         Ok(self.image[start..start + SECTOR_SIZE].try_into().unwrap())
+    }
+
+    fn read_sectors(&mut self, lba: u64, blocks: &mut [Sector]) -> io::Result<()> {
+        self.check_span(lba, blocks.len())?;
+        let start = lba as usize * SECTOR_SIZE;
+        let output = blocks.as_flattened_mut();
+        output.copy_from_slice(&self.image[start..start + output.len()]);
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u64, blocks: &[Sector]) -> io::Result<()> {
+        self.check_span(lba, blocks.len())?;
+        if self.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk is read-only"));
+        }
+        let start = lba as usize * SECTOR_SIZE;
+        let bytes = blocks.as_flattened();
+        self.image[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
     }
 
     fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()> {
@@ -139,6 +158,22 @@ impl SectorStore for FileDisk {
         }
         Ok(data)
     }
+    fn read_sectors(&mut self, lba: u64, blocks: &mut [Sector]) -> io::Result<()> {
+        self.check_span(lba, blocks.len())?;
+        let end = lba + blocks.len() as u64;
+        let mut next = lba;
+        // A dirty sector shadows its disk contents. Read clean runs using one
+        // host operation each, including the usual entirely clean request.
+        for (&dirty, data) in self.dirty.range(lba..end) {
+            let first = (next - lba) as usize;
+            let index = (dirty - lba) as usize;
+            read_run(&mut self.file, next, &mut blocks[first..index])?;
+            blocks[index] = *data;
+            next = dirty + 1;
+        }
+        read_run(&mut self.file, next, &mut blocks[(next - lba) as usize..])
+    }
+
     fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()> {
         self.check_lba(lba)?;
         if self.read_only {
@@ -182,6 +217,23 @@ impl SectorStore for FileDisk {
     }
 }
 
+fn read_run(file: &mut File, lba: u64, blocks: &mut [Sector]) -> io::Result<()> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let bytes = blocks.as_flattened_mut();
+    let offset = lba * SECTOR_SIZE as u64;
+    #[cfg(unix)]
+    {
+        file.read_exact_at(bytes, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +253,12 @@ mod tests {
         let runs = (2..72).chain(76..79);
         for lba in runs.clone().rev() {
             disk.write_sector(lba, &[lba as u8; SECTOR_SIZE]).unwrap();
+        }
+
+        let mut mixed = [[0xff; SECTOR_SIZE]; 10];
+        disk.read_sectors(70, &mut mixed).unwrap();
+        for (sector, value) in mixed.iter().zip([70, 71, 0, 0, 0, 0, 76, 77, 78, 0]) {
+            assert_eq!(sector, &[value; SECTOR_SIZE]);
         }
 
         // Hold the original image lock while injecting a host write failure.

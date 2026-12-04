@@ -309,9 +309,26 @@ impl<D: BlockDevice> Archive<D> {
         let length = file.size.saturating_sub(offset).min(buf.len() as u64) as usize;
         let mut position = offset;
         let mut done = 0usize;
+        let mut try_batch = true;
         while done < length {
             let sector = file.start + position / SECTOR as u64;
             let in_sector = (position % SECTOR as u64) as usize;
+            if try_batch && in_sector == 0 && self.cached != Some(sector) {
+                let sectors = ((length - done) / SECTOR).min(crate::block::BATCH_SECTORS);
+                if sectors >= 2 {
+                    let bytes = sectors * SECTOR;
+                    let (blocks, _) = buf[done..done + bytes].as_chunks_mut::<SECTOR>();
+                    match self.device.read_sectors_direct(sector, blocks) {
+                        Some(Ok(())) => {
+                            done += bytes;
+                            position += bytes as u64;
+                            continue;
+                        }
+                        // A sector-at-a-time retry reports the readable prefix.
+                        _ => try_batch = false,
+                    }
+                }
+            }
             let count = (SECTOR - in_sector).min(length - done);
             let output = &mut buf[done..done + count];
             // Keep the last sector cached for a follow-up read. Interior
@@ -921,6 +938,7 @@ mod tests {
         struct Device {
             inner: Memory,
             direct_reads: usize,
+            batch_reads: usize,
             fail: bool,
         }
 
@@ -937,6 +955,17 @@ mod tests {
                 self.direct_reads += 1;
                 Some(if self.fail && lba == 3 { Err(EIO) } else { self.read_sector(lba, block) })
             }
+
+            fn read_sectors_direct(&mut self, lba: u64, blocks: &mut [[u8; SECTOR]]) -> Option<Result<(), u32>> {
+                self.batch_reads += 1;
+                if self.fail {
+                    return Some(Err(EIO));
+                }
+                for (i, block) in blocks.iter_mut().enumerate() {
+                    self.inner.read_sector(lba + i as u64, block).unwrap();
+                }
+                Some(Ok(()))
+            }
         }
 
         #[repr(align(4))]
@@ -947,12 +976,13 @@ mod tests {
         for lba in 1..=4 {
             disk.sectors[lba * SECTOR..(lba + 1) * SECTOR].fill(lba as u8);
         }
-        let mut archive = Archive::new(Device { inner: disk, direct_reads: 0, fail: true });
+        let mut archive = Archive::new(Device { inner: disk, direct_reads: 0, batch_reads: 0, fail: true });
         let file = archive.lookup(b"data").unwrap();
         assert_eq!(archive.read(file, 1, &mut [0; 1]), Ok(1));
         let mut output = Aligned([0xee; 4 * SECTOR]);
         assert_eq!(archive.read(file, 0, &mut output.0), Ok(2 * SECTOR));
         assert_eq!(archive.device.direct_reads, 2);
+        assert_eq!(archive.device.batch_reads, 1);
         assert_eq!(archive.cached, Some(1));
         assert_eq!(&output.0[..SECTOR], &[1; SECTOR]);
         assert_eq!(&output.0[SECTOR..2 * SECTOR], &[2; SECTOR]);
@@ -960,8 +990,9 @@ mod tests {
 
         archive.device.fail = false;
         assert_eq!(archive.read(file, (2 * SECTOR) as u64, &mut output.0[..2 * SECTOR]), Ok(2 * SECTOR));
-        assert_eq!(archive.device.direct_reads, 3);
-        assert_eq!(archive.cached, Some(4));
+        assert_eq!(archive.device.direct_reads, 2);
+        assert_eq!(archive.device.batch_reads, 2);
+        assert_eq!(archive.cached, Some(1));
         assert_eq!(&output.0[..SECTOR], &[3; SECTOR]);
         assert_eq!(&output.0[SECTOR..2 * SECTOR], &[4; SECTOR]);
     }

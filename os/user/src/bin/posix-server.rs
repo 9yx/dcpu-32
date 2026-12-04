@@ -10,8 +10,8 @@ mod disk;
 mod posix;
 
 static mut SCRATCH: [u8; EXEC_IMAGE_MAX] = [0; EXEC_IMAGE_MAX];
-static mut SERVER: Server<'static, disk::PioDisk> = posix::service(
-    disk::PioDisk,
+static mut SERVER: Server<'static, disk::Disk> = posix::service(
+    disk::Disk::new(),
     unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) },
 );
 

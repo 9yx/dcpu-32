@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[1]
 host_packages = {
     "dcpu32-domain": set(),
     "dcpu32-application": {"dcpu32-domain"},
-    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-elf", "dcpu32-hgc", "dcpu32-virtio-gpu", "getrandom"},
+    "dcpu32-adapters": {"dcpu32-application", "dcpu32-domain", "dcpu32-elf", "dcpu32-hgc", "dcpu32-virtio-gpu", "getrandom", "rustix"},
     "dcpu32-elf": set(),
     "dcpu32-hgc": set(),
     "dcpu32-virtio-gpu": set(),
@@ -40,7 +40,7 @@ check(root, {
 })
 guest_packages = {
     "dcpu32-os-abi": set(),
-    "dcpu32-net": {"dcpu32-user", "smoltcp"},
+    "dcpu32-net": {"dcpu32-os-abi", "dcpu32-user", "smoltcp"},
     "dcpu32-microkernel": {"dcpu32-os-abi"},
     "dcpu32-ne-resources": set(),
     "dcpu32-pmgre": set(),

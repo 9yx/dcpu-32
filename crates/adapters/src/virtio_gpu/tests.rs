@@ -1,6 +1,7 @@
 use super::*;
 use crate::board::{Board, VIRTIO_GPU, VIRTIO_GPU_IRQ};
-use dcpu32_domain::ports::{Bus, Width};
+use crate::virtio::NEEDS_RESET;
+use dcpu32_domain::ports::{Bus, Mode, Width};
 
 fn read(board: &mut Board, address: u32) -> u32 {
     board.read(address, Width::Word, Mode::Kernel).unwrap()

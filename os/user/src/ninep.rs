@@ -40,7 +40,7 @@ mod wire;
 mod window_find;
 
 pub use archive::ArchiveExport;
-pub use boot::{BootExports, BootTrees};
+pub use boot::{BootExports, BootTrees, HostNodes, HostShare};
 pub use attributes::SetAttributes;
 pub use client::{Client, DirectoryBatch, Fid, Opened, Walk};
 #[cfg(feature = "graphics")]

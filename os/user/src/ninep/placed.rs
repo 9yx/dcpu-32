@@ -14,6 +14,7 @@ pub(super) const NAMESPACE_SUPER_MAGIC: u32 = u32::from_le_bytes(*b"NMSP");
 
 pub(super) fn mounted_device(qid: Qid, device: u32) -> u32 {
     if device == 1 {
+        if qid.path & super::boot::HOST_QID != 0 { return super::boot::HOST_DEVICE; }
         if qid.path & super::boot::PROC_QID != 0 {
             return super::boot::PROC_DEVICE;
         }

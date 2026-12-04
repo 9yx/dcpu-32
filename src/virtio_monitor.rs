@@ -53,6 +53,8 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    pub fn window(&self) -> &sdl3::video::Window { self.canvas.window() }
+
     pub fn event(&mut self, event: &Event) {
         self.exposed |= super::monitors::exposes(event, self.canvas.window().id());
         if matches!(event, Event::RenderDeviceReset { .. }) {

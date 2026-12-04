@@ -12,6 +12,8 @@ use dcpu32_user::{
 
 dcpu32_user::entry!(run);
 
+#[path = "platform/virtio_media.rs"]
+mod virtio_media;
 #[path = "platform/virtio_gpu.rs"]
 mod virtio_gpu;
 static mut GPU: virtio_gpu::Driver = virtio_gpu::Driver::new();
@@ -237,6 +239,8 @@ mod entropy;
 fn run() -> i32 {
     if Hercules::attached() { Hercules::start(); }
     let session = unsafe { &mut *core::ptr::addr_of_mut!(GRAPHICS_SESSION) };
+    if virtio_media::initialize_input().is_ok() { session.export_mut().attach_input(virtio_media::read_input); }
+    if virtio_media::initialize_audio().is_ok() { session.export_mut().attach_audio(virtio_media::write_audio); }
     if unsafe { (dcpu32_os_abi::vm::GPU_MMIO as *const u32).read_volatile() } == 0x7472_6976 {
         let gpu = unsafe { &mut *core::ptr::addr_of_mut!(GPU) };
         session.export_mut().attach_color(gpu, |bytes| dcpu32_user::SharedRam::allocate_dma(

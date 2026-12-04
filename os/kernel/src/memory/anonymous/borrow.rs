@@ -55,7 +55,7 @@ impl Tables {
                 let pte = source.mapping(page);
                 let frame = pte & FRAME;
                 let required = source_flags | if partial && page == last { PROT_WRITE << 1 } else { 0 };
-                if (frame == dcpu32_os_abi::vm::GPU_DMA_START && frames.dma_page(frame))
+                if (frames.dma_page(frame) && !(dcpu32_os_abi::vm::GPU_FRAME_START..dcpu32_os_abi::vm::GPU_DMA_END).contains(&frame))
                     || pte & required != required || frames.shared_refs(frame) == 0
                     || frames.frame_lease(frame) != 0 || source.grant(page, frames).lease() != 0
                 {

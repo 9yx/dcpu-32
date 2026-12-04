@@ -221,9 +221,18 @@ $(OUT)/programs.bin: boot-direct-binaries test-binaries image-tool
 $(OUT)/programs-9p.bin: boot-9p-binaries test-binaries image-tool
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server"
 
-bench-wc: $(OUT)/programs.bin $(OUT)/programs-9p.bin shell-programs
-	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
-	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large --programs-9p-image "$(OUT)/programs-9p.bin"
+.PHONY: virtio-blk-check bench-virtio-blk
+virtio-blk-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-user --features exfat --bin exfat-server --bin exfat-probe
+	cargo build --locked --target-dir "$(OUT)" --release -p dcpu32-user --features exfat --example exfat-image
+	python3 tests/virtio_blk.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/release/examples/exfat-image"
+
+bench-virtio-blk: WC_BENCH_FLAGS := --compare-virtio-blk
+bench-wc bench-virtio-blk: boot-direct-binaries boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-programs --bin programs-probe --bin sh --bin cat --bin wc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$(OUT)/programs.bin"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server-9p" "$(OUT)/programs-9p.bin" --archive "$(BINS)/archive-server"
+	python3 tests/programs.py "$(EMU)" "$(OUT)/programs.bin" "$(BINS)" --large --programs-9p-image "$(OUT)/programs-9p.bin" $(WC_BENCH_FLAGS)
 
 shell-check: shell-image emulator test-binaries
 	python3 tests/shell-quoting.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
@@ -440,6 +449,18 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
 
+.PHONY: virtio-media-image virtio-media-check virtio-media-sdl-check
+virtio-media-image: boot-9p-binaries image-tool
+	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin hgc-server --bin virtio-media-probe
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/virtio-media.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/virtio-media-probe" "$(BINS)/posix-server-9p" "$(OUT)/virtio-media.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+
+virtio-media-check: virtio-media-image
+	DCPU32_MEDIA_IMAGE="$(OUT)/virtio-media.bin" DCPU32_MEDIA_ARCHIVE="$(OUT)/virtio-media.ustar" cargo test --release --locked --target-dir "$(OUT)" -p os-image --test virtio_media -- --ignored --nocapture
+
+virtio-media-sdl-check: virtio-media-image
+	SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software SDL_AUDIO_DRIVER=dummy DCPU32_MEDIA_IMAGE="$(OUT)/virtio-media.bin" DCPU32_MEDIA_ARCHIVE="$(OUT)/virtio-media.ustar" cargo test --manifest-path ../Cargo.toml --release --locked --target-dir "$(SDL_OUT)" -p dcpu32 --features sdl3 --bin dcpu32 sdl_window_input_and_audio_stream_with_real_guest -- --ignored
+
 .PHONY: virtio-gpu-image virtio-gpu-check virtio-gpu
 virtio-gpu-image: boot-9p-binaries image-tool
 	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin hgc-server --bin virtio-gpu-demo
@@ -451,3 +472,18 @@ virtio-gpu-check: virtio-gpu-image
 
 virtio-gpu: virtio-gpu-image emulator-sdl
 	"$(SDL_EMU)" run "$(OUT)/virtio-gpu.bin" $(INTERACTIVE_STEPS) --ram-mib 64 --virtio-gpu --disk-ro "$(OUT)/virtio-gpu.ustar"
+
+.PHONY: virtio-net-check
+virtio-net-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-net --bin network-server --example network-udp-probe
+	python3 tests/network-udp.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/examples/network-udp-probe" "$(BINS)/posix-server-9p" "$(BINS)/network-server" "$(BINS)/archive-server" --virtio-net
+
+.PHONY: virtio-9p-check
+virtio-9p-check: boot-9p-binaries image-tool emulator
+	$(GUEST) build $(FLAGS) -p dcpu32-user --bin virtio-9p-probe
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/virtio-9p-probe" "$(BINS)/posix-server-9p" "$(OUT)/virtio-9p.bin" --archive "$(BINS)/archive-server"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/virtio-9p.ustar" etc
+	mkdir -p "$(OUT)/virtio-host"
+	printf 'hello from host\n' > "$(OUT)/virtio-host/hello.txt"
+	"$(EMU)" run "$(OUT)/virtio-9p.bin" 50000000 --ram-mib 64 --disk-ro "$(OUT)/virtio-9p.ustar" --virtio-9p "$(OUT)/virtio-host" > "$(OUT)/virtio-9p.out"
+	grep -Fx 'POSIX over VirtIO-9p ok' "$(OUT)/virtio-9p.out"

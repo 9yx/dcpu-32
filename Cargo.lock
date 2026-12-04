@@ -63,6 +63,7 @@ dependencies = [
  "dcpu32-hgc",
  "dcpu32-virtio-gpu",
  "getrandom",
+ "rustix",
 ]
 
 [[package]]

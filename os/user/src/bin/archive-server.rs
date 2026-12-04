@@ -8,6 +8,8 @@ use dcpu32_user::{
     SharedTmpRam,
 };
 
+#[path = "platform/host_share.rs"]
+mod host_share;
 #[path = "platform/disk.rs"]
 mod disk;
 #[path = "platform/ninep.rs"]
@@ -20,12 +22,16 @@ static mut PROCESS_ROWS: [ProcessStatus; MAX_TASKS] = [ProcessStatus::EMPTY; MAX
 fn run() -> i32 {
     // This single-threaded service lends the rows to its sole session for life.
     let rows = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_ROWS) };
-    let exports = BootExports::new(disk::PioDisk, &mut [])
+    let exports = BootExports::new(disk::Disk::new(), &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_process_snapshot(process::snapshot, rows, false);
+    let exports = match host_share::connect() {
+        Ok(host) => exports.with_host(host),
+        Err(error) => return error as i32,
+    };
     let exports = match SharedTmpRam::allocate().and_then(|ram| exports.with_shared_tmpfs(ram)) {
         Ok(exports) => exports,
         Err(error) => return error as i32,
     };
-    ninep::serve_mounts(exports, BootExports::<disk::PioDisk>::FID_CAPACITY)
+    ninep::serve_mounts(exports, BootExports::<disk::Disk>::FID_CAPACITY)
 }

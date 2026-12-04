@@ -446,6 +446,8 @@ pub struct GraphicsExport<'a, D> {
     message_clock: fn() -> Result<u64, u32>,
     timer_clock: Option<fn() -> Result<u64, u32>>,
     parallel: Option<ParallelPort>,
+    input_events: Option<fn(&mut [u8]) -> Result<usize, u32>>,
+    audio_output: Option<fn(&[u8]) -> Result<usize, u32>>,
     speaker: Option<fn(u32, u32) -> Result<(), u32>>,
 }
 
@@ -667,6 +669,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             message_clock,
             timer_clock: None,
             parallel: None,
+            input_events: None,
+            audio_output: None,
             speaker: None,
         }
     }
@@ -763,6 +767,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     pub const fn with_sysmem(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
         self.standard = self.standard.with_sysmem(allocate);
         self
+    }
+
+    pub fn attach_input(&mut self, read: fn(&mut [u8]) -> Result<usize, u32>) {
+        self.input_events = Some(read);
+    }
+
+    pub fn attach_audio(&mut self, write: fn(&[u8]) -> Result<usize, u32>) {
+        self.audio_output = Some(write);
     }
 
     pub fn attach_color(&mut self, sink: &'a mut dyn ColorScanout, allocate: fn(usize) -> Result<crate::SharedRam, u32>) {
@@ -1229,6 +1241,8 @@ pub enum GraphicsNode {
     Printer,
     PrinterControl(Option<u32>),
     Speaker,
+    VirtioInput,
+    Audio,
     MessageControl,
     MessageOpen(u8),
     Clipboard(bool),
@@ -1340,6 +1354,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"gpifontctl" if self.gpi_fonts.is_some() => Ok(GraphicsNode::FontControl { os2: true }),
             b"lpt1" if self.parallel.is_some() => Ok(GraphicsNode::Printer),
             b"lpt1ctl" if self.parallel.is_some() => Ok(GraphicsNode::PrinterControl(None)),
+            b"input0" if self.input_events.is_some() => Ok(GraphicsNode::VirtioInput),
+            b"audio" if self.audio_output.is_some() => Ok(GraphicsNode::Audio),
             b"speaker" if self.speaker.is_some() => Ok(GraphicsNode::Speaker),
             b"usermsg" if self.messages.is_some() => Ok(GraphicsNode::MessageControl),
             b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(false)),
@@ -1403,6 +1419,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Printer => 6,
             GraphicsNode::PrinterControl(_) => 18,
             GraphicsNode::Speaker => 17,
+            GraphicsNode::VirtioInput => 50,
+            GraphicsNode::Audio => 51,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
             GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
             GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
@@ -1469,6 +1487,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FindWindow | GraphicsNode::FindWindowOpen(_) | GraphicsNode::FindWindowClasses(_) => S_IFCHR | 0o666,
             GraphicsNode::DoubleClickTime | GraphicsNode::MouseSwap | GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => S_IFCHR | 0o666,
             GraphicsNode::WindowCaret | GraphicsNode::UpdateCaretOwner { .. } => S_IFCHR | 0o666,
+            GraphicsNode::VirtioInput => S_IFCHR | 0o444,
+            GraphicsNode::Audio => S_IFCHR | 0o222,
             GraphicsNode::UserTimer => S_IFCHR | 0o444,
             GraphicsNode::TimerControl | GraphicsNode::TimerUpdate { .. } => S_IFCHR | 0o666,
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => S_IFCHR | 0o666,
@@ -1549,6 +1569,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::Standard(node) => self.standard.open(node, flags),
             GraphicsNode::Control if flags == O_WRONLY => Ok(()),
+            GraphicsNode::VirtioInput if flags == O_RDONLY && self.input_events.is_some() => Ok(()),
+            GraphicsNode::Audio if flags == O_WRONLY && self.audio_output.is_some() => Ok(()),
+            GraphicsNode::VirtioInput | GraphicsNode::Audio => Err(EACCES),
             GraphicsNode::Speaker if flags == O_WRONLY && self.speaker.is_some() => Ok(()),
             GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume | GraphicsNode::Speaker => Err(EACCES),
             GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. }
@@ -1875,6 +1898,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
+            GraphicsNode::VirtioInput => self.input_events.ok_or(ENOENT)?(output),
             GraphicsNode::SysmemLease { id, .. } => self.standard.sysmem()?.info(id, offset, output),
             GraphicsNode::GreSegmentAllocation(id) => self.gre_segment_storage()?.read_control(id, offset, output),
             GraphicsNode::SystemMenuTree(id) => {
@@ -2214,8 +2238,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        if node == GraphicsNode::Audio { return self.audio_output.ok_or(ENOENT)?(bytes); }
         if let GraphicsNode::Standard(DeviceNode::SysmemLease(id)) = node {
             use crate::sysmem;
+            if let Some((&sysmem::PLAY_PCM, request)) = bytes.split_first() {
+                let submit = self.audio_output.ok_or(ENOENT)?;
+                self.standard.sysmem()?.pcm_period(id, request, submit)?;
+                return Ok(bytes.len());
+            }
             if let Some((&sysmem::PRESENT_LAYER, header)) = bytes.split_first() {
                 if offset < (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 { return Err(EINVAL); }
                 if self.scanout.is_none() || !self.display.graphics_mode() { return Err(EBADF); }
@@ -3368,6 +3398,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::UserPointer, b"userpointer")),
             Some((GraphicsNode::UserSend, b"usersend")),
             self.speaker.map(|_| (GraphicsNode::Speaker, b"speaker".as_slice())),
+            self.input_events.map(|_| (GraphicsNode::VirtioInput, b"input0".as_slice())),
+            self.audio_output.map(|_| (GraphicsNode::Audio, b"audio".as_slice())),
             self.parallel.as_ref().map(|_| (GraphicsNode::PrinterControl(None), b"lpt1ctl".as_slice())),
         ];
         let standard = self.standard.children()

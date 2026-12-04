@@ -1361,10 +1361,23 @@ impl Kernel {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE | vm::MEMORY_LOCK | vm::DMA_MAP), slot) => {
-                if operation == vm::DMA_MAP && (slot != GRAPHICS_SLOT || self.services & BOOT_GRAPHICS == 0) {
-                    return self.tasks[slot].error(EPERM);
-                }
                 let [length, protection, flags, destination] = frame.payload();
+                if operation == vm::DMA_MAP {
+                    let disk = if self.services & BOOT_ARCHIVE != 0 { ARCHIVE_SLOT } else { SERVER };
+                    let start = frame.regs[A];
+                    let allowed = vm::VIRTIO_WINDOWS.iter().any(|&(mmio, first, limit)| {
+                        let owner = match mmio {
+                            vm::GPU_MMIO | vm::INPUT_MMIO | vm::SND_MMIO =>
+                                slot == GRAPHICS_SLOT && self.services & BOOT_GRAPHICS != 0,
+                            vm::BLK_MMIO => slot == disk,
+                            vm::P9_MMIO => slot == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0,
+                            vm::NET_MMIO => dcpu32_os_abi::network_slot(self.services) == Some(slot),
+                            _ => false,
+                        };
+                        owner && start >= first && start < limit && start.checked_add(length).is_some_and(|end| end <= limit)
+                    });
+                    if !allowed { return self.tasks[slot].error(EPERM); }
+                }
                 if operation == vm::PUBLISH_PRIVATE && destination % vm::PAGE_SIZE != 0 {
                     return self.tasks[slot].error(EINVAL);
                 }
@@ -2207,6 +2220,22 @@ mod tests {
         kernel.services &= !BOOT_GRAPHICS;
         run(&mut kernel, GRAPHICS_SLOT, vm::DMA_MAP, vm::GPU_DMA_START, args);
         assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload()[0], EPERM);
+    }
+
+    #[test]
+    fn dma_requests_cannot_cross_device_windows_or_service_boundaries() {
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
+        for (slot, start, length) in [
+            (SERVER, vm::BLK_DMA_START, vm::PAGE_SIZE),
+            (ARCHIVE_SLOT, vm::INPUT_DMA_START, vm::PAGE_SIZE),
+            (GRAPHICS_SLOT, vm::P9_DMA_START, vm::PAGE_SIZE),
+            (CLIENT, vm::NET_DMA_START, vm::PAGE_SIZE),
+            (ARCHIVE_SLOT, vm::BLK_DMA_END - vm::PAGE_SIZE, 2 * vm::PAGE_SIZE),
+            (GRAPHICS_SLOT, vm::INPUT_DMA_START, u32::MAX),
+        ] {
+            run(&mut kernel, slot, vm::DMA_MAP, start, [length, 0, 0, 0]);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], EPERM);
+        }
     }
 
     #[test]

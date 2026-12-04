@@ -40,11 +40,12 @@ pub unsafe extern "C" fn kernel_boot() -> *mut Context {
     let ram_bytes = unsafe { BOARD_RAM_BYTES.read_volatile() };
     let memory = unsafe { &mut *ptr::addr_of_mut!(FORK_MEMORY) };
     memory.configure(first_free, ram_bytes);
-    if services & BOOT_GRAPHICS != 0
-        && unsafe { (dcpu32_os_abi::vm::GPU_MMIO as *const u32).read_volatile() } == 0x7472_6976
-        && memory.reserve_gpu_dma().is_err()
-    {
-        return ptr::null_mut();
+    for (index, &(mmio, _, _)) in dcpu32_os_abi::vm::VIRTIO_WINDOWS.iter().enumerate() {
+        if unsafe { (mmio as *const u32).read_volatile() } == 0x7472_6976
+            && memory.reserve_dma(index).is_err()
+        {
+            return ptr::null_mut();
+        }
     }
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
     kernel.start(&entries[..count], services);

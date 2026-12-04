@@ -7,10 +7,16 @@ use super::{
 };
 use crate::{archive::BlockDevice, dirent::DT_DIR, stat::Stat, EBUSY, ENOENT, EXDEV};
 
+mod host;
+pub use host::{HostNodes, HostShare};
+pub(super) use host::{HOST_DEVICE, HOST_QID, HOST_SUPER_MAGIC};
+use host::HostNode;
+
 mod proc;
 pub(super) use proc::{PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
 use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
 
+const MOUNT_COOKIE: u64 = (1 << 62) + 1;
 const PROC_ROOT_COOKIE: u64 = 1 << 62;
 
 #[derive(Clone, Copy)]
@@ -18,6 +24,7 @@ pub enum BootNode<N> {
     Root(N),
     Tmp(ExportNode),
     Proc(ProcNode),
+    Host(HostNode),
 }
 
 /// The POSIX service is the sole caller of the boot endpoint. It applies
@@ -25,6 +32,8 @@ pub enum BootNode<N> {
 pub struct BootTrees<'a, A: Tree> {
     root: A,
     root_node: Option<A::Node>,
+    host: Option<HostShare<'a>>,
+    mount_parent: Option<Qid>,
     tmp: TmpExport<'a>,
     proc: ProcExport<'a>,
     case_insensitive: bool,
@@ -47,9 +56,32 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         Self {
             root,
             root_node: None,
+            host: None,
+            mount_parent: None,
             tmp: TmpExport::new(ram, 0, 0, &[]),
             proc: ProcExport(None),
             case_insensitive: false,
+        }
+    }
+
+    pub fn with_host(mut self, host: Option<HostShare<'a>>) -> Self {
+        self.host = host;
+        self
+    }
+
+    fn is_root(&self, node: A::Node) -> bool {
+        self.root_node.is_some_and(|root| self.root.qid(root).path == self.root.qid(node).path)
+    }
+
+    fn is_mount_parent(&self, node: A::Node) -> bool {
+        self.mount_parent.is_some_and(|qid| self.root.qid(node).path == qid.path)
+    }
+
+    fn mount_parent(&mut self) -> Result<BootNode<A::Node>, u32> {
+        if self.mount_parent.is_some() {
+            self.root.walk(self.root_node.ok_or(ENOENT)?, b"mnt").map(BootNode::Root)
+        } else {
+            Ok(BootNode::Host(HostNode::Parent))
         }
     }
 
@@ -72,10 +104,15 @@ impl<'a, A: Tree> BootTrees<'a, A> {
     }
 
     fn has_proc_child(&self, node: A::Node) -> bool {
-        self.proc.0.is_some() && self.root_node.is_some_and(|root| self.root.qid(root).path == self.root.qid(node).path)
+        self.proc.0.is_some() && self.is_root(node)
     }
 
-    fn protect_proc(&self, node: BootNode<A::Node>, name: &[u8]) -> Result<(), u32> {
+    fn protect_mounts(&self, node: BootNode<A::Node>, name: &[u8]) -> Result<(), u32> {
+        if self.host.is_some() && matches!(node, BootNode::Root(id) if
+            (self.is_root(id) && mount_name(name, b"mnt", self.case_insensitive)) ||
+            (self.is_mount_parent(id) && mount_name(name, b"host", self.case_insensitive))) {
+            return Err(EBUSY);
+        }
         if proc_name(name, self.case_insensitive) && matches!(node, BootNode::Root(id) if self.has_proc_child(id)) {
             return Err(EBUSY);
         }
@@ -83,16 +120,27 @@ impl<'a, A: Tree> BootTrees<'a, A> {
     }
 }
 
+fn mount_name(name: &[u8], expected: &[u8], insensitive: bool) -> bool {
+    name == expected || (insensitive && name.eq_ignore_ascii_case(expected))
+}
+
 fn proc_name(name: &[u8], case_insensitive: bool) -> bool {
     name == b"proc" || (case_insensitive && name.eq_ignore_ascii_case(b"proc"))
 }
 
 macro_rules! visit {
+    (ref $self:ident, $node:ident, $method:ident $(, $arg:expr)*) => {
+        visit!(as_ref; $self, $node, $method $(, $arg)*)
+    };
     ($self:ident, $node:ident, $method:ident $(, $arg:expr)*) => {
+        visit!(as_mut; $self, $node, $method $(, $arg)*)
+    };
+    ($borrow:ident; $self:ident, $node:ident, $method:ident $(, $arg:expr)*) => {
         match $node {
             BootNode::Root(id) => $self.root.$method(id $(, $arg)*),
             BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*),
             BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*),
+            BootNode::Host(id) => $self.host.$borrow().expect("mounted host").$method(id $(, $arg)*),
         }
     };
 }
@@ -103,6 +151,7 @@ macro_rules! remap {
             BootNode::Root(id) => $self.root.$method(id $(, $arg)*).map(BootNode::Root),
             BootNode::Tmp(id) => $self.tmp.$method(id $(, $arg)*).map(BootNode::Tmp),
             BootNode::Proc(id) => $self.proc.$method(id $(, $arg)*).map(BootNode::Proc),
+            BootNode::Host(id) => $self.host.as_mut().expect("mounted host").$method(id $(, $arg)*).map(BootNode::Host),
         }
     };
 }
@@ -116,12 +165,24 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         } else {
             let root = self.root.attach(user, uid, export)?;
             self.root_node = Some(root);
+            if self.host.is_some() {
+                self.mount_parent = match self.root.walk(root, b"mnt") {
+                    Ok(node) => Some(self.root.qid(node)).filter(|qid| qid.kind & 0x80 != 0),
+                    Err(ENOENT) => None,
+                    Err(error) => return Err(error),
+                };
+            }
             Ok(BootNode::Root(root))
         }
     }
 
     fn walk(&mut self, parent: Self::Node, name: &[u8]) -> Result<Self::Node, u32> {
         match parent {
+            BootNode::Root(id) if self.host.is_some() && self.is_root(id) && mount_name(name, b"mnt", self.case_insensitive) => self.mount_parent(),
+            BootNode::Root(id) if self.is_mount_parent(id) && mount_name(name, b"host", self.case_insensitive) => Ok(BootNode::Host(HostNode::ROOT)),
+            BootNode::Host(HostNode::Parent) if name == b".." => self.root_node.map(BootNode::Root).ok_or(ENOENT),
+            BootNode::Host(HostNode::ROOT) if name == b".." => self.mount_parent(),
+            BootNode::Host(id) => self.host.as_mut().expect("mounted host").walk(id, name).map(BootNode::Host),
             BootNode::Root(id) if proc_name(name, self.case_insensitive) && self.has_proc_child(id) => {
                 Ok(BootNode::Proc(ProcNode::Root))
             }
@@ -133,7 +194,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn qid(&self, node: Self::Node) -> Qid {
-        let mut qid = visit!(self, node, qid);
+        let mut qid = visit!(ref self, node, qid);
         // Qid.path identifies objects across the exports in the session.
         if matches!(node, BootNode::Tmp(_)) {
             qid.path |= 1 << 63;
@@ -142,7 +203,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn stat(&self, node: Self::Node) -> Stat {
-        visit!(self, node, stat)
+        visit!(ref self, node, stat)
     }
 
     fn link_count(&mut self, node: Self::Node) -> Result<Option<u32>, u32> {
@@ -150,11 +211,11 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn seek_region(&self, node: Self::Node, offset: u64, whence: u32) -> Result<u64, u32> {
-        visit!(self, node, seek_region, offset, whence)
+        visit!(ref self, node, seek_region, offset, whence)
     }
 
     fn getattr(&self, node: Self::Node) -> Result<Stat, u32> {
-        visit!(self, node, getattr)
+        visit!(ref self, node, getattr)
     }
 
     fn stat_fs(&mut self, node: Self::Node) -> Result<StatFs, u32> {
@@ -184,7 +245,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn supports_allocation(&self, node: Self::Node) -> bool {
-        visit!(self, node, supports_allocation)
+        visit!(ref self, node, supports_allocation)
     }
 
     fn read_link(&mut self, node: Self::Node, output: &mut [u8]) -> Result<usize, u32> {
@@ -208,7 +269,7 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn create(&mut self, node: Self::Node, request: Create<'_>) -> Result<Self::Node, u32> {
-        self.protect_proc(node, request.name)?;
+        self.protect_mounts(node, request.name)?;
         remap!(self, node, create, request)
     }
 
@@ -220,38 +281,38 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn unlink(&mut self, node: Self::Node, name: &[u8], directory: bool) -> Result<(), u32> {
-        self.protect_proc(node, name)?;
+        self.protect_mounts(node, name)?;
         visit!(self, node, unlink, name, directory)
     }
 
     fn mknod_socket(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32,
     ) -> Result<Self::Node, u32> {
-        self.protect_proc(node, name)?;
+        self.protect_mounts(node, name)?;
         remap!(self, node, mknod_socket, name, mode, gid)
     }
 
     fn mknod_device(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32, device: u32,
     ) -> Result<Self::Node, u32> {
-        self.protect_proc(node, name)?;
+        self.protect_mounts(node, name)?;
         remap!(self, node, mknod_device, name, mode, gid, device)
     }
 
     fn mknod_fifo(
         &mut self, node: Self::Node, name: &[u8], mode: u32, gid: u32,
     ) -> Result<Self::Node, u32> {
-        self.protect_proc(node, name)?;
+        self.protect_mounts(node, name)?;
         remap!(self, node, mknod_fifo, name, mode, gid)
     }
 
     fn symlink(&mut self, node: Self::Node, name: &[u8], target: &[u8], gid: u32) -> Result<Self::Node, u32> {
-        self.protect_proc(node, name)?;
+        self.protect_mounts(node, name)?;
         remap!(self, node, symlink, name, target, gid)
     }
 
     fn link(&mut self, directory: Self::Node, target: Self::Node, name: &[u8]) -> Result<(), u32> {
-        self.protect_proc(directory, name)?;
+        self.protect_mounts(directory, name)?;
         match (directory, target) {
             (BootNode::Tmp(directory), BootNode::Tmp(target)) => self.tmp.link(directory, target, name),
             (BootNode::Root(directory), BootNode::Root(target)) => self.root.link(directory, target, name),
@@ -261,8 +322,8 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
     }
 
     fn rename(&mut self, old: (Self::Node, &[u8]), new: (Self::Node, &[u8])) -> Result<(), u32> {
-        self.protect_proc(old.0, old.1)?;
-        self.protect_proc(new.0, new.1)?;
+        self.protect_mounts(old.0, old.1)?;
+        self.protect_mounts(new.0, new.1)?;
         match (old, new) {
             ((BootNode::Tmp(old), from), (BootNode::Tmp(new), to)) => self.tmp.rename((old, from), (new, to)),
             ((BootNode::Root(old), from), (BootNode::Root(new), to)) => self.root.rename((old, from), (new, to)),
@@ -295,23 +356,34 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
         &mut self, node: Self::Node, offset: u64, mut emit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
         match node {
-            BootNode::Root(id) if self.has_proc_child(id) => {
-                if offset == PROC_ROOT_COOKIE {
-                    return Ok(());
-                }
-                let mut stopped = false;
-                let case_insensitive = self.case_insensitive;
-                self.root.visit_directory(id, offset, |entry| {
-                    if proc_name(entry.name, case_insensitive) {
-                        return true;
-                    }
-                    stopped = !emit(entry);
-                    !stopped
-                })?;
-                if !stopped {
-                    emit(DirectoryEntry {
+            BootNode::Host(id) => self.host.as_mut().expect("mounted host").visit_directory(id, offset, emit),
+            BootNode::Root(id) if self.has_proc_child(id) || (self.host.is_some() && (self.is_root(id) || self.is_mount_parent(id))) => {
+                if offset == MOUNT_COOKIE { return Ok(()); }
+                let proc = self.has_proc_child(id);
+                let is_parent = self.is_mount_parent(id);
+                let mount = self.host.as_ref().and_then(|host| {
+                    if is_parent {
+                        Some((b"host".as_slice(), host.qid(HostNode::ROOT)))
+                    } else if self.is_root(id) && self.mount_parent.is_none() {
+                        Some((b"mnt".as_slice(), host.qid(HostNode::Parent)))
+                    } else { None }
+                });
+                if offset != PROC_ROOT_COOKIE {
+                    let mut stopped = false;
+                    let insensitive = self.case_insensitive;
+                    self.root.visit_directory(id, offset, |entry| {
+                        if (proc && proc_name(entry.name, insensitive)) ||
+                            mount.is_some_and(|(name, _)| mount_name(entry.name, name, insensitive)) { return true; }
+                        stopped = !emit(entry);
+                        !stopped
+                    })?;
+                    if stopped { return Ok(()); }
+                    if proc && !emit(DirectoryEntry {
                         qid: self.proc.qid(ProcNode::Root), next: PROC_ROOT_COOKIE, kind: DT_DIR, name: b"proc",
-                    });
+                    }) { return Ok(()); }
+                }
+                if let Some((name, qid)) = mount {
+                    emit(DirectoryEntry { qid, next: MOUNT_COOKIE, kind: DT_DIR, name });
                 }
                 Ok(())
             }

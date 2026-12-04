@@ -6,6 +6,8 @@ use smoltcp::time::Instant;
 
 mod igmp;
 mod mld;
+#[cfg(target_arch = "dcpu32")]
+pub mod virtio;
 
 const BASE: usize = 0xffff_7000;
 const RX_LENGTH: usize = 4;

@@ -10,6 +10,8 @@ mod monitors;
 mod virtio_monitor;
 #[cfg(feature = "sdl3")]
 mod speaker_audio;
+#[cfg(feature = "sdl3")]
+mod virtio_audio;
 mod vt510;
 use dcpu32::assembler::assemble;
 use dcpu32::board::{Board, FileDisk};
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
-dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--virtio-gpu] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
+dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--virtio-gpu] [--virtio-input] [--virtio-snd] [--virtio-9p DIRECTORY] [--virtio-blk] [--virtio-net] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
 Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
@@ -41,6 +43,11 @@ struct Options {
     display: Option<vt510::Display>,
     hgc: bool,
     virtio_gpu: bool,
+    virtio_input: bool,
+    virtio_snd: bool,
+    virtio_blk: bool,
+    virtio_net: bool,
+    share: Option<PathBuf>,
     hgc_printer: Option<PathBuf>,
     rtc_us: Option<u64>,
     disk: Option<(PathBuf, bool)>,
@@ -62,6 +69,11 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         display: None,
         hgc: false,
         virtio_gpu: false,
+        virtio_input: false,
+        virtio_snd: false,
+        virtio_blk: false,
+        virtio_net: false,
+        share: None,
         hgc_printer: None,
         rtc_us: None,
         disk: None,
@@ -92,6 +104,11 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             }
             "--hgc" if !trace && !result.hgc => result.hgc = true,
             "--virtio-gpu" if !trace && !result.virtio_gpu => result.virtio_gpu = true,
+            "--virtio-input" if !trace && !result.virtio_input => result.virtio_input = true,
+            "--virtio-snd" if !trace && !result.virtio_snd => result.virtio_snd = true,
+            "--virtio-blk" if !result.virtio_blk => result.virtio_blk = true,
+            "--virtio-net" if !trace && !result.virtio_net => result.virtio_net = true,
+            "--virtio-9p" if result.share.is_none() => result.share = Some(i.next().ok_or(HELP)?.into()),
             "--hgc-printer" if !trace && result.hgc_printer.is_none() => {
                 result.hgc_printer = Some(i.next().ok_or(HELP)?.into());
             }
@@ -128,6 +145,12 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
     if result.ethernet.is_some() && result.events.is_some() {
         return Err("choose event replay or a live Ethernet link".into());
     }
+    if result.virtio_input && !result.hgc && !result.virtio_gpu {
+        return Err("--virtio-input requires an SDL3 display (--virtio-gpu or --hgc)".into());
+    }
+    if result.virtio_snd && !cfg!(feature = "sdl3") { return Err("--virtio-snd requires SDL3".into()); }
+    if result.virtio_blk && result.disk.is_none() { return Err("--virtio-blk requires --disk or --disk-ro".into()); }
+    if result.virtio_net && result.ethernet.is_none() { return Err("--virtio-net requires --ethernet LOCAL_ADDR PEER_ADDR".into()); }
     if result.hgc_printer.is_some() && !result.hgc {
         return Err("--hgc-printer requires --hgc".into());
     }
@@ -230,7 +253,7 @@ fn kernel_image(path: &Path, ram: usize) -> Result<Vec<u8>, String> {
 
 fn execute(opts: Options, trace: bool) -> Result<(), String> {
     let replay = opts.events.is_some();
-    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc || opts.virtio_gpu || opts.ethernet.is_some());
+    let live = !replay && (opts.console || opts.display.is_some() || opts.hgc || opts.virtio_gpu || opts.virtio_snd || opts.ethernet.is_some());
     let mut events = read_events(opts.events)?;
     let kernel = kernel_image(&opts.image, opts.ram)?;
     let mut m = if let Some(path) = &opts.user {
@@ -251,12 +274,20 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     m.bus = m.bus.with_realtime_epoch(epoch);
     if let Some((path, ro)) = opts.disk {
         let disk = FileDisk::open(path, ro).map_err(|e| e.to_string())?;
-        m.bus.attach_disk(Box::new(disk))?;
+        if opts.virtio_blk { m.bus.attach_virtio_blk(Box::new(disk))?; }
+        else { m.bus.attach_disk(Box::new(disk))?; }
     }
+    if let Some(path) = opts.share {
+        m.bus.attach_virtio_9p(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if opts.virtio_input { m.bus.attach_virtio_input(); }
+    if opts.virtio_snd { m.bus.attach_virtio_sound(); }
+    #[cfg(feature = "sdl3")]
+    let mut pcm_audio = opts.virtio_snd.then(virtio_audio::PcmAudio::open).transpose().map_err(|e| e.to_string())?;
     let ethernet = opts.ethernet.map(|(local, peer)| {
         let link = ethernet::Link::bind(local, peer)
             .map_err(|error| format!("Ethernet {local} -> {peer}: {error}"))?;
-        m.bus.attach_ethernet();
+        if opts.virtio_net { m.bus.attach_virtio_net(); } else { m.bus.attach_ethernet(); }
         Ok::<_, String>(link)
     }).transpose()?;
     #[cfg(feature = "sdl3")]
@@ -349,6 +380,8 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             if let Some(link) = &ethernet {
                 link.transmit(&mut m.bus)?;
             }
+            #[cfg(feature = "sdl3")]
+            if let Some(audio) = &mut pcm_audio { audio.drain(&mut m.bus).map_err(io::Error::other)?; }
             #[cfg(feature = "sdl3")]
             if let Some(audio) = &mut speaker_audio {
                 if let Err(error) = audio.drain(|| m.bus.take_speaker_playback()) {

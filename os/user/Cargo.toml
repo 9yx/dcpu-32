@@ -62,6 +62,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "virtio-media-probe"
+path = "src/bin/virtio-media-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "virtio-gpu-demo"
 required-features = ["graphics"]
 test = false
@@ -297,3 +303,8 @@ bench = false
 [[example]]
 name = "exfat-image"
 required-features = ["exfat"]
+
+[[bin]]
+name = "virtio-9p-probe"
+test = false
+bench = false

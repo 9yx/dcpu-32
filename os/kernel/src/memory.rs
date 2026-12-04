@@ -113,8 +113,8 @@ impl ForkMemory {
         self.frames.configure(lower, self.limit);
     }
 
-    pub fn reserve_gpu_dma(&mut self) -> Result<(), u32> {
-        self.frames.reserve_gpu_dma()
+    pub fn reserve_dma(&mut self, device: usize) -> Result<(), u32> {
+        self.frames.reserve_dma(device)
     }
 
     /// The scheduler supplies an existing trusted root.

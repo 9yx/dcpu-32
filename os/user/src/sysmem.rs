@@ -29,6 +29,8 @@ pub(crate) const INVITE: u8 = 6;
 pub(crate) const JOIN: u8 = 7;
 pub(crate) const ALLOCATE: u8 = 8;
 pub(crate) const GET_INFO: u8 = 9;
+pub(crate) const PLAY_PCM: u8 = 10;
+pub const PCM_PERIOD_MAX: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -329,6 +331,14 @@ mod client {
             encode(&mut packet[1..], &[index]);
             if write(self.control.0, &packet)? != packet.len() { return Err(EIO); }
             Ok(())
+        }
+
+        /// Submit up to 4096 bytes of interleaved stereo S16LE at 48 kHz from a byte buffer.
+        pub fn play_pcm(&self, index: u32, offset: u32, length: u32) -> Result<(), u32> {
+            let mut packet = [0; 13];
+            packet[0] = PLAY_PCM;
+            encode(&mut packet[1..], &[index, offset, length]);
+            send(&self.control, &packet)
         }
 
         /// Transfer and display a changed GPU rectangle, in physical pixels.

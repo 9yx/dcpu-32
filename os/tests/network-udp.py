@@ -51,7 +51,8 @@ def expect_igmp(peer, guest, group, expected, destination):
     raise AssertionError(f"no IGMPv2 message type {expected:#x} for guest multicast group")
 
 
-emulator, image_builder, kernel, probe, posix, network, *archive = sys.argv[1:]
+virtio = "--virtio-net" in sys.argv
+emulator, image_builder, kernel, probe, posix, network, *archive = [arg for arg in sys.argv[1:] if arg != "--virtio-net"]
 profile = ["--archive", archive[0]] if archive else []
 with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
     image = str(Path(work) / "posix-udp.bin")
@@ -66,7 +67,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
     peer.settimeout(0.1)
     guest = ("127.0.0.1", guest_port)
     with subprocess.Popen(
-        [emulator, "run", image, "50000000", "--ram-mib", "16", "--ethernet",
+        [emulator, "run", image, "50000000", "--ram-mib", "64" if virtio else "16", *(["--virtio-net"] if virtio else []), "--ethernet",
          f"127.0.0.1:{guest_port}", f"127.0.0.1:{peer.getsockname()[1]}"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:

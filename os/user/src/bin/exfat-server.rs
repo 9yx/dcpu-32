@@ -10,6 +10,8 @@ use dcpu32_user::{
     SharedRam, SharedTmpRam,
 };
 
+#[path = "platform/host_share.rs"]
+mod host_share;
 #[path = "platform/disk.rs"]
 mod disk;
 #[path = "platform/ninep.rs"]
@@ -24,7 +26,7 @@ static mut TEXFAT_STACK: [RepairCursor; 512] = [RepairCursor::new(); 512];
 static mut PROCESS_ROWS: [ProcessStatus; MAX_TASKS] = [ProcessStatus::EMPTY; MAX_TASKS];
 
 fn run() -> i32 {
-    let disk = disk::PioDisk;
+    let disk = disk::Disk::new();
     let upcase = unsafe { &mut *core::ptr::addr_of_mut!(UPCASE) };
     let filesystem = match Filesystem::mount_disk(disk, upcase) {
         Ok(filesystem) => filesystem
@@ -51,12 +53,16 @@ fn run() -> i32 {
     let trees = BootTrees::with_root(storage, &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_process_snapshot(process::snapshot, rows, end == b"/".len());
+    let trees = match host_share::connect() {
+        Ok(host) => trees.with_host(host),
+        Err(error) => return error as i32,
+    };
     let trees = match SharedTmpRam::allocate().and_then(|ram| trees.with_shared_tmpfs(ram)) {
         Ok(trees) => trees,
         Err(error) => return error as i32,
     };
     ninep::serve_mounts(
         trees,
-        BootTrees::<ExfatExport<'_, disk::PioDisk>>::FID_CAPACITY,
+        BootTrees::<ExfatExport<'_, disk::Disk>>::FID_CAPACITY,
     )
 }

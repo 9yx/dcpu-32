@@ -1,6 +1,7 @@
 //! Split virtqueue with direct descriptors. All addresses are physical guest RAM.
-use super::gpu::Gpu;
+use super::Device;
 use dcpu32_domain::ports::BusError;
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub(super) const MAX_QUEUE_SIZE: u16 = 256;
@@ -86,25 +87,35 @@ impl Queue {
     }
 
     /// The table and ring bounds were checked at QueueReady and RAM cannot resize.
-    pub(super) fn process(
+    pub(super) fn process<D: Device>(
         &mut self,
         index: usize,
-        gpu: &mut Gpu,
+        device: &mut D,
         ram: &mut [u8],
         dma_start: usize,
-    ) -> Result<bool, ()> {
+        features: u64,
+    ) -> Result<bool, bool> {
         let avail = self.available as usize;
         let used = self.used as usize;
         let available_index = u16_at(ram, avail + 2);
         let count = available_index.wrapping_sub(self.next_available);
         if count > self.size {
-            return Err(());
+            return Err(false);
         }
+        let interrupt_requested = u16_at(ram, avail) & 1 == 0;
+        let mut notify = false;
         for _ in 0..count {
             let slot = usize::from(self.next_available % self.size);
             let head = u16_at(ram, avail + 4 + 2 * slot);
-            let chain = self.chain(head, ram, dma_start)?;
-            let written = chain.execute(index, gpu, ram, dma_start)?;
+            let chain = self.chain(head, ram, dma_start).map_err(|()| notify)?;
+            let Some(written) = chain
+                .execute(index, device, ram, dma_start, features)
+                .map_err(|()| notify)?
+            else {
+                // Leave this head available until the backend receives data.
+                break;
+            };
+            notify = interrupt_requested;
             let slot = usize::from(self.next_used % self.size);
             let entry = used + 4 + 8 * slot;
             ram[entry..entry + 4].copy_from_slice(&u32::from(head).to_le_bytes());
@@ -113,7 +124,7 @@ impl Queue {
             self.next_used = self.next_used.wrapping_add(1);
             ram[used + 2..used + 4].copy_from_slice(&self.next_used.to_le_bytes());
         }
-        Ok(count != 0 && u16_at(ram, avail) & 1 == 0)
+        Ok(notify)
     }
 
     fn chain(&self, mut id: u16, ram: &[u8], dma_start: usize) -> Result<Chain, ()> {
@@ -161,30 +172,37 @@ struct Chain {
 }
 
 impl Chain {
-    fn execute(
+    fn execute<D: Device>(
         self,
         index: usize,
-        gpu: &mut Gpu,
+        device: &mut D,
         ram: &mut [u8],
         dma_start: usize,
-    ) -> Result<u32, ()> {
-        let mut request = Vec::with_capacity(self.request_len);
-        for span in self.input {
-            request.extend_from_slice(&ram[span]);
+        features: u64,
+    ) -> Result<Option<u32>, ()> {
+        let writable: u64 = self.output.iter().map(|region| region.len() as u64).sum();
+        if writable > MAX_REQUEST as u64 {
+            return Err(());
         }
-        // Control commands return at least a header; GET_DISPLAY_INFO includes all 16 heads.
-        // Validate response space before any command can mutate device state.
-        if index == 0 {
-            let required = if request.starts_with(&0x0100u32.to_le_bytes()) {
-                408
-            } else {
-                24
-            };
-            if self.output.iter().map(|r| r.len() as u64).sum::<u64>() < required {
-                return Err(());
+        let request = match self.input.as_slice() {
+            [] => Cow::Borrowed(&[][..]),
+            [one] => Cow::Borrowed(&ram[one.clone()]),
+            many => {
+                let mut bytes = Vec::with_capacity(self.request_len);
+                for region in many {
+                    bytes.extend_from_slice(&ram[region.clone()]);
+                }
+                Cow::Owned(bytes)
             }
+        };
+        let Some(response) = device
+            .command(index, &request, writable as usize, ram, dma_start, features)?
+        else {
+            return Ok(None);
+        };
+        if response.len() as u64 > writable {
+            return Err(());
         }
-        let response = gpu.command(index, &request, ram, dma_start);
         let mut remaining = response.as_slice();
         for span in self.output {
             let n = span.len().min(remaining.len());
@@ -194,6 +212,6 @@ impl Chain {
                 break;
             }
         }
-        Ok((response.len() - remaining.len()) as u32)
+        Ok(Some(response.len() as u32))
     }
 }

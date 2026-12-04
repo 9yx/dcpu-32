@@ -476,7 +476,7 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn nosuid(&mut self, object: RemoteObject<'_>) -> Result<bool, u32> {
         match self.file_system_stats(object) {
-            Ok(stats) => Ok(matches!(stats.kind, super::EXFAT_SUPER_MAGIC | super::boot::PROC_SUPER_MAGIC)),
+            Ok(stats) => Ok(matches!(stats.kind, super::EXFAT_SUPER_MAGIC | super::boot::PROC_SUPER_MAGIC | super::boot::HOST_SUPER_MAGIC)),
             Err(38 | crate::ENOTSUP) => Ok(false), // ENOSYS or EOPNOTSUPP
             Err(error) => Err(error),
         }
@@ -489,7 +489,7 @@ impl ArchivePort for ArchiveMount<'_> {
             return self.client.stat_fs(root)?.posix(ST_RDONLY | ST_NOSUID);
         }
         let stats = self.file_system_stats(object)?;
-        let flags = if stats.kind == super::boot::PROC_SUPER_MAGIC {
+        let flags = if matches!(stats.kind, super::boot::PROC_SUPER_MAGIC | super::boot::HOST_SUPER_MAGIC) {
             ST_RDONLY | ST_NOSUID
         } else if matches!(stats.kind, super::USTAR_SUPER_MAGIC | super::placed::NAMESPACE_SUPER_MAGIC) {
             ST_RDONLY

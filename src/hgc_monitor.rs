@@ -46,6 +46,8 @@ impl Monitor {
         })
     }
 
+    pub fn window(&self) -> &sdl3::video::Window { &self.window }
+
     pub fn event(&mut self, event: &Event, board: &mut Board) {
         self.exposed |= super::monitors::exposes(event, self.window.id());
         let window_id = self.window.id();
@@ -138,7 +140,7 @@ impl Monitor {
     }
 }
 
-fn viewport(width: u32, height: u32) -> Rect {
+pub(super) fn viewport(width: u32, height: u32) -> Rect {
     let w = width.min(height * 4 / 3).max(1);
     let h = height.min(width * 3 / 4).max(1);
     Rect::new(((width - w) / 2) as i32, ((height - h) / 2) as i32, w, h)
@@ -239,7 +241,7 @@ fn keyboard_sample(event: &Event, monitor_id: u32) -> Option<(u8, u8, u8)> {
     Some((key, scan | (u8::from(released) << 7), u8::from(shift) | (u8::from(control) << 1)))
 }
 
-fn pc_key(scancode: Scancode) -> Option<(u8, u8)> {
+pub(crate) fn pc_key(scancode: Scancode) -> Option<(u8, u8)> {
     use Scancode::*;
     const LETTER_SCANS: [u8; 26] = [
         0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,

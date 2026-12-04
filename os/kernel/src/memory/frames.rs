@@ -33,7 +33,7 @@ pub(super) struct FramePool {
     cache_buckets: [u16; CACHE_BUCKETS],
     cache_next: [u16; PAGES],
     cache_key: [u64; PAGES],
-    dma_reserved: bool,
+    dma_reserved: u8,
     first: u32,
     end: u32,
     next: u32,
@@ -52,13 +52,13 @@ impl FramePool {
             pending_ranges: [[0; 2]; FILE_MAPPING_SLOTS],
             mapped_write_notice: false,
             cache_buckets: [0; CACHE_BUCKETS], cache_next: [0; PAGES], cache_key: [0; PAGES],
-            dma_reserved: false, first: 0, end: 0, next: 0, available: 0,
+            dma_reserved: 0, first: 0, end: 0, next: 0, available: 0,
         }
     }
 
     pub fn configure(&mut self, lower: u32, limit: u32) {
         self.used.fill(0);
-        self.dma_reserved = false;
+        self.dma_reserved = 0;
         self.first = lower.div_ceil(PAGE).max(1);
         self.end = if lower == 0 || lower % PAGE != 0 { 0 } else { limit / PAGE };
         self.shared[..self.end as usize].fill(0);
@@ -79,15 +79,12 @@ impl FramePool {
         self.available = self.end.saturating_sub(self.first);
     }
 
-    pub fn reserve_gpu_dma(&mut self) -> Result<(), u32> {
-        use dcpu32_os_abi::vm::{GPU_DMA_END, GPU_DMA_START};
-        if self.dma_reserved {
-            return Ok(());
-        }
-        let first = GPU_DMA_START / PAGE;
-        let end = (GPU_DMA_END / PAGE).min(self.end);
-        // DMA may reach the entire aperture, even pages occupied by a boot image.
-        // Validate the complete extent before taking any frames out of the pool.
+    pub fn reserve_dma(&mut self, device: usize) -> Result<(), u32> {
+        let &(_, start, limit) = dcpu32_os_abi::vm::VIRTIO_WINDOWS.get(device).ok_or(EINVAL)?;
+        let bit = 1 << device;
+        if self.dma_reserved & bit != 0 { return Ok(()); }
+        let first = start / PAGE;
+        let end = (limit / PAGE).min(self.end);
         if self.first > first || (first..end).any(|p| self.allocated(p * PAGE)) {
             return Err(ENOMEM);
         }
@@ -95,13 +92,14 @@ impl FramePool {
             self.used[(page / 32) as usize] |= 1 << (page % 32);
             self.available -= 1;
         }
-        self.dma_reserved = true;
+        self.dma_reserved |= bit;
         Ok(())
     }
 
     pub fn dma_page(&self, address: u32) -> bool {
-        use dcpu32_os_abi::vm::{GPU_DMA_END, GPU_DMA_START};
-        self.dma_reserved && self.contains(address) && (GPU_DMA_START..GPU_DMA_END).contains(&address)
+        self.dma_reserved != 0 && self.contains(address) &&
+            dcpu32_os_abi::vm::VIRTIO_WINDOWS.iter().enumerate().any(|(i, &(_, start, end))|
+                self.dma_reserved & (1 << i) != 0 && (start..end).contains(&address))
     }
 
     /// Ordinary MAP_FIXED may recycle an exclusively owned anonymous frame.

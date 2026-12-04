@@ -5,6 +5,12 @@ use std::io;
 pub use crate::disk::{FileDisk, MemoryDisk};
 pub use crate::ethernet::{FRAME_MAX as ETHERNET_FRAME_MAX, FRAME_MIN as ETHERNET_FRAME_MIN};
 use crate::ethernet::Ethernet;
+use crate::virtio::Mmio;
+use crate::virtio_blk::Block;
+use crate::virtio_input::Input;
+use crate::virtio_sound::Sound;
+use crate::virtio_9p::HostShare;
+use crate::virtio_net::Net;
 use crate::virtio_gpu::{gpu::Gpu, VirtioGpu};
 pub use crate::speaker::{SpeakerPlayback, SpeakerTone, SPEAKER_PIT_HZ};
 use crate::speaker::Speaker;
@@ -27,6 +33,11 @@ pub const SPEAKER: u32 = 0xffff_5000;
 pub const ENTROPY: u32 = 0xffff_6000;
 pub const ETHERNET: u32 = 0xffff_7000;
 pub const VIRTIO_GPU: u32 = 0xffff_8000;
+pub const VIRTIO_BLK: u32 = 0xffff_9000;
+pub const VIRTIO_INPUT: u32 = 0xffff_a000;
+pub const VIRTIO_SOUND: u32 = 0xffff_b000;
+pub const VIRTIO_9P: u32 = 0xffff_c000;
+pub const VIRTIO_NET: u32 = 0xffff_d000;
 pub const VIRTIO_GPU_IRQ: u32 = 1 << 6;
 pub const HGC_VRAM: u32 = 0xfffe_0000;
 const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
@@ -41,6 +52,26 @@ pub trait SectorStore {
     fn read_only(&self) -> bool;
     fn read_sector(&mut self, lba: u64) -> io::Result<Sector>;
     fn write_sector(&mut self, lba: u64, data: &Sector) -> io::Result<()>;
+    fn read_sectors(&mut self, lba: u64, blocks: &mut [Sector]) -> io::Result<()> {
+        self.check_span(lba, blocks.len())?;
+        for (index, block) in blocks.iter_mut().enumerate() {
+            *block = self.read_sector(lba + index as u64)?;
+        }
+        Ok(())
+    }
+    fn write_sectors(&mut self, lba: u64, blocks: &[Sector]) -> io::Result<()> {
+        self.check_span(lba, blocks.len())?;
+        for (index, block) in blocks.iter().enumerate() {
+            self.write_sector(lba + index as u64, block)?;
+        }
+        Ok(())
+    }
+    fn check_span(&self, lba: u64, count: usize) -> io::Result<()> {
+        if lba.checked_add(count as u64).is_none_or(|end| end > self.sectors()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "sector range outside disk"));
+        }
+        Ok(())
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -345,6 +376,12 @@ pub struct Board {
     ethernet: Option<Ethernet>,
     hgc: Option<Hgc>,
     virtio_gpu: Option<VirtioGpu>,
+    virtio_blk: Option<Mmio<Block>>,
+    virtio_input: Option<Mmio<Input>>,
+    virtio_sound: Option<Mmio<Sound>>,
+    virtio_9p: Option<Mmio<HostShare>>,
+    virtio_net: Option<Mmio<Net>>,
+
     entropy: crate::entropy::Entropy,
     input: VecDeque<u32>,
     pending_pointer_motion: Option<u32>,
@@ -388,6 +425,12 @@ impl Board {
             ethernet: None,
             hgc: None,
             virtio_gpu: None,
+            virtio_blk: None,
+            virtio_input: None,
+            virtio_sound: None,
+            virtio_9p: None,
+            virtio_net: None,
+
             entropy: crate::entropy::Entropy::default(),
             input: VecDeque::new(),
             pending_pointer_motion: None,
@@ -409,7 +452,7 @@ impl Board {
     }
 
     pub fn attach_disk(&mut self, disk: Box<dyn SectorStore>) -> Result<(), String> {
-        if self.disk.media.is_some() {
+        if self.disk.media.is_some() || self.virtio_blk.is_some() {
             return Err("disk slot already occupied".into());
         }
         if disk.sectors() == 0 {
@@ -420,10 +463,50 @@ impl Board {
     }
 
     pub fn flush_disk(&mut self) -> io::Result<()> {
+        if let Some(blk) = &mut self.virtio_blk { blk.device.flush()?; }
         if let Some(media) = &mut self.disk.media {
             media.flush()?;
         }
         Ok(())
+    }
+
+    pub fn attach_virtio_blk(&mut self, media: Box<dyn SectorStore>) -> Result<(), String> {
+        if self.disk.media.is_some() || self.virtio_blk.is_some() || media.sectors() == 0 {
+            return Err("disk slot occupied or medium empty".into());
+        }
+        self.virtio_blk = Some(Mmio::new(Block::new(media), 0x02c0_0000..0x02c4_0000));
+        Ok(())
+    }
+
+    pub fn attach_virtio_input(&mut self) {
+        self.virtio_input.get_or_insert_with(|| Mmio::new(Input::default(), 0x02c4_0000..0x02c8_0000));
+    }
+
+    pub fn virtio_input_push(&mut self, events: &[(u16, u16, i32)]) {
+        if let Some(port) = &mut self.virtio_input {
+            port.device.push(events);
+            port.poll(0, &mut self.ram);
+        }
+    }
+
+    pub fn attach_virtio_sound(&mut self) {
+        self.virtio_sound.get_or_insert_with(|| Mmio::new(Sound::default(), 0x02c8_0000..0x02cc_0000));
+    }
+
+    pub fn take_virtio_pcm(&mut self) -> Option<Vec<i16>> {
+        let port = self.virtio_sound.as_mut()?;
+        let block = port.device.take_pcm()?;
+        port.poll(2, &mut self.ram);
+        Some(block)
+    }
+
+    pub fn attach_virtio_9p(&mut self, root: &std::path::Path) -> io::Result<()> {
+        self.virtio_9p = Some(Mmio::new(HostShare::open(root)?, 0x02cc_0000..0x02d0_0000));
+        Ok(())
+    }
+
+    pub fn attach_virtio_net(&mut self) {
+        self.virtio_net.get_or_insert_with(|| Mmio::new(Net::default(), 0x02d0_0000..0x02d4_0000));
     }
 
     pub fn tick(&mut self, delta: u64) {
@@ -439,20 +522,31 @@ impl Board {
     }
 
     pub fn ethernet_can_receive(&self) -> bool {
-        self.ethernet.as_ref().is_some_and(Ethernet::can_receive)
+        self.virtio_net.as_ref().map_or_else(|| self.ethernet.as_ref().is_some_and(Ethernet::can_receive), |port| port.device.can_receive())
     }
 
     /// Offer a complete frame at an instruction boundary.
     pub fn receive_ethernet(&mut self, frame: &[u8]) -> bool {
+        if let Some(port) = &mut self.virtio_net {
+            let accepted = port.device.receive(frame);
+            port.poll(0, &mut self.ram);
+            return accepted;
+        }
         self.ethernet.as_mut().is_some_and(|port| port.receive(frame))
     }
 
     /// Leave the frame in its slot until the host transport accepts it.
     pub fn ethernet_transmit(&self) -> Option<&[u8]> {
+        if let Some(port) = &self.virtio_net { return port.device.transmit(); }
         self.ethernet.as_ref()?.transmit()
     }
 
     pub fn complete_ethernet_transmit(&mut self) {
+        if let Some(port) = &mut self.virtio_net {
+            port.device.complete_transmit();
+            port.poll(1, &mut self.ram);
+            return;
+        }
         if let Some(port) = &mut self.ethernet {
             port.complete_transmit();
         }
@@ -460,15 +554,15 @@ impl Board {
 
     /// Install the MMIO VirtIO-GPU during cold-start configuration.
     pub fn attach_virtio_gpu(&mut self) -> &mut Gpu {
-        &mut self.virtio_gpu.get_or_insert_with(VirtioGpu::default).gpu
+        &mut self.virtio_gpu.get_or_insert_with(VirtioGpu::default).device
     }
 
     pub fn virtio_gpu(&self) -> Option<&Gpu> {
-        self.virtio_gpu.as_ref().map(|device| &device.gpu)
+        self.virtio_gpu.as_ref().map(|device| &device.device)
     }
 
     pub fn virtio_gpu_mut(&mut self) -> Option<&mut Gpu> {
-        self.virtio_gpu.as_mut().map(|device| &mut device.gpu)
+        self.virtio_gpu.as_mut().map(|device| &mut device.device)
     }
 
     /// Install the Hercules expansion card during cold-start configuration.
@@ -640,6 +734,11 @@ impl Board {
             | (u32::from(printer) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.as_ref().is_some_and(Ethernet::irq)) * ETHERNET_IRQ)
             | (u32::from(self.virtio_gpu.as_ref().is_some_and(VirtioGpu::irq)) * VIRTIO_GPU_IRQ)
+            | (u32::from(self.virtio_net.as_ref().is_some_and(Mmio::irq)) << 11)
+            | (u32::from(self.virtio_9p.as_ref().is_some_and(Mmio::irq)) << 10)
+            | (u32::from(self.virtio_sound.as_ref().is_some_and(Mmio::irq)) << 9)
+            | (u32::from(self.virtio_input.as_ref().is_some_and(Mmio::irq)) << 8)
+            | (u32::from(self.virtio_blk.as_ref().is_some_and(Mmio::irq)) << 7)
             | (u32::from(!self.input.is_empty()) * KEYBOARD_IRQ)
     }
 
@@ -647,6 +746,11 @@ impl Board {
         7 | KEYBOARD_IRQ | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.is_some()) * ETHERNET_IRQ)
             | (u32::from(self.virtio_gpu.is_some()) * VIRTIO_GPU_IRQ)
+            | (u32::from(self.virtio_net.is_some()) << 11)
+            | (u32::from(self.virtio_9p.is_some()) << 10)
+            | (u32::from(self.virtio_sound.is_some()) << 9)
+            | (u32::from(self.virtio_input.is_some()) << 8)
+            | (u32::from(self.virtio_blk.is_some()) << 7)
     }
 
     fn acknowledge(&mut self, mask: u32) {
@@ -672,7 +776,7 @@ impl Board {
     }
 
     fn device(pa: u32, width: Width, mode: Mode) -> Result<(u32, u32), BusError> {
-        if width.bytes() != 4 || pa & 3 != 0 {
+        if (!(VIRTIO_BLK..VIRTIO_NET + 4096).contains(&pa) && width.bytes() != 4) || pa as usize % width.bytes() != 0 {
             return Err(BusError);
         }
         let page = pa & !0xfff;
@@ -738,6 +842,16 @@ impl Bus for Board {
             (DISK, offset) => self.disk.read(offset),
             (ENTROPY, 0) => Ok(self.entropy.read()),
             (ETHERNET, offset) => self.ethernet.as_ref().ok_or(BusError)?.read(offset),
+            (VIRTIO_BLK, 0) if self.virtio_blk.is_none() && width == Width::Word => Ok(0),
+            (VIRTIO_BLK, offset) => self.virtio_blk.as_ref().ok_or(BusError)?.read_width(offset, width, mode),
+            (VIRTIO_INPUT, 0) if self.virtio_input.is_none() && width == Width::Word => Ok(0),
+            (VIRTIO_INPUT, offset) => self.virtio_input.as_ref().ok_or(BusError)?.read_width(offset, width, mode),
+            (VIRTIO_SOUND, 0) if self.virtio_sound.is_none() && width == Width::Word => Ok(0),
+            (VIRTIO_SOUND, offset) => self.virtio_sound.as_ref().ok_or(BusError)?.read_width(offset, width, mode),
+            (VIRTIO_9P, 0) if self.virtio_9p.is_none() && width == Width::Word => Ok(0),
+            (VIRTIO_9P, offset) => self.virtio_9p.as_ref().ok_or(BusError)?.read_width(offset, width, mode),
+            (VIRTIO_NET, 0) if self.virtio_net.is_none() && width == Width::Word => Ok(0),
+            (VIRTIO_NET, offset) => self.virtio_net.as_ref().ok_or(BusError)?.read_width(offset, width, mode),
             (VIRTIO_GPU, 0) if self.virtio_gpu.is_none() => Ok(0),
             (VIRTIO_GPU, offset) => self.virtio_gpu.as_ref().ok_or(BusError)?.read(offset, mode),
             (SPEAKER, offset) => self.speaker.read(offset),
@@ -789,6 +903,19 @@ impl Bus for Board {
             (UART, offset) => self.uart.write(offset, value),
             (DISK, offset) => self.disk.write(offset, value),
             (ETHERNET, offset) => self.ethernet.as_mut().ok_or(BusError)?.write(offset, value),
+            (VIRTIO_BLK, offset) => self.virtio_blk.as_mut().ok_or(BusError)?.write_width(offset, width, value, &mut self.ram, mode),
+            (VIRTIO_INPUT, offset) => self.virtio_input.as_mut().ok_or(BusError)?.write_width(offset, width, value, &mut self.ram, mode),
+            (VIRTIO_SOUND, offset) => {
+                let port = self.virtio_sound.as_mut().ok_or(BusError)?;
+                port.write_width(offset, width, value, &mut self.ram, mode)?;
+                if port.device.releasing() {
+                    port.poll(2, &mut self.ram);
+                    port.poll(0, &mut self.ram);
+                }
+                Ok(())
+            }
+            (VIRTIO_9P, offset) => self.virtio_9p.as_mut().ok_or(BusError)?.write_width(offset, width, value, &mut self.ram, mode),
+            (VIRTIO_NET, offset) => self.virtio_net.as_mut().ok_or(BusError)?.write_width(offset, width, value, &mut self.ram, mode),
             (VIRTIO_GPU, offset) => self.virtio_gpu.as_mut().ok_or(BusError)?.write(offset, value, &mut self.ram, mode),
             (SPEAKER, offset) => self.speaker.write(offset, value),
             (HGC_REGS, 0x104) if self.hgc.is_some() => {

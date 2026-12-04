@@ -290,6 +290,25 @@ impl VideoBuffers {
         Ok((&buffer.ram, buffer.layout, (index * buffer.layout.buffer_pitch) as usize))
     }
 
+    pub(super) fn pcm_period(
+        &self, id: u32, packet: &[u8], submit: fn(&[u8]) -> Result<usize, u32>,
+    ) -> Result<(), u32> {
+        use crate::sysmem::{BYTES, PCM_PERIOD_MAX};
+        if self.lease(id)?.owner == 0 { return Err(EACCES); }
+        let [index, offset, len] = crate::sysmem::words(packet)?;
+        let buffer = self.buffer(id)?;
+        let layout = buffer.layout;
+        if layout.format != BYTES || index >= layout.count || len == 0 || len as usize > PCM_PERIOD_MAX ||
+            (offset | len) & 3 != 0 || offset.checked_add(len).filter(|&end| end <= layout.frame_bytes).is_none() {
+            return Err(EINVAL);
+        }
+        let mut period = [0; PCM_PERIOD_MAX];
+        let bytes = &mut period[..len as usize];
+        buffer.ram.read((index * layout.buffer_pitch + offset) as usize, bytes);
+        if submit(bytes)? != bytes.len() { return Err(crate::EIO); }
+        Ok(())
+    }
+
     pub(super) fn layer(&self, id: u32) -> Result<(u32, &SharedRam, Layout), u32> {
         let lease = self.lease(id)?;
         if lease.usage != 0 || lease.owner == 0 || !matches!(lease.participation, Participation::Private) {
@@ -395,6 +414,25 @@ mod tests {
     fn join(store: &mut VideoBuffers, member: u32, group: u32, format: u32) -> Result<(), u32> {
         let width = if format == sysmem::BYTES { 65536 } else { 64 };
         command(store, member, sysmem::JOIN, &[group, width, width, 1, 1, 4, 4, format, 4096])
+    }
+
+    #[test]
+    fn pcm_submission_validates_the_frame_and_retries_backpressure() {
+        let mut service = VideoBuffers::new(SharedRam::allocate);
+        let id = service.open_control(7, 0).unwrap();
+        let mut request = [0; 36];
+        sysmem::encode(&mut request, &[0, 12, 12, 1, 1, 2, 2, sysmem::BYTES, 1]);
+        service.create(id, &request, None, None).unwrap();
+        service.write(id, 4096 + 4, &[4,3,2,1]).unwrap();
+        let mut packet = [0; 12];
+        for fields in [[2,0,4], [1,2,4], [1,12,4], [1,u32::MAX-3,8], [0,0,0]] {
+            sysmem::encode(&mut packet, &fields);
+            assert_eq!(service.pcm_period(id, &packet, |_| panic!("invalid PCM")), Err(EINVAL));
+        }
+        sysmem::encode(&mut packet, &[1,4,4]);
+        assert_eq!(service.pcm_period(id, &packet, |_| Err(EAGAIN)), Err(EAGAIN));
+        service.pcm_period(id, &packet, |b| { assert_eq!(b,[4,3,2,1]); Ok(b.len()) }).unwrap();
+        service.close(id,true);
     }
 
     #[test]

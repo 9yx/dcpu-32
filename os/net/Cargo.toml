@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+dcpu32-os-abi = { path = "../abi" }
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "iface-max-addr-count-3", "iface-max-multicast-group-count-32", "medium-ethernet", "multicast",
     "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-reno", "socket-udp",

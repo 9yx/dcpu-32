@@ -583,16 +583,16 @@ mod tests {
         let mut memory = ForkMemory::new();
         memory.configure(GPU_DMA_START + PAGE, GPU_DMA_END);
         let before = memory.frames.available();
-        assert_eq!(memory.reserve_gpu_dma(), Err(ENOMEM));
+        assert_eq!(memory.reserve_dma(0), Err(ENOMEM));
         assert_eq!(memory.frames.available(), before);
         memory.configure(GPU_DMA_START, GPU_DMA_END);
         assert_eq!(memory.frames.take(), Ok(GPU_DMA_START));
         let before = memory.frames.available();
-        assert_eq!(memory.reserve_gpu_dma(), Err(ENOMEM));
+        assert_eq!(memory.reserve_dma(0), Err(ENOMEM));
         assert_eq!(memory.frames.available(), before);
         memory.frames.release(GPU_DMA_START);
-        memory.reserve_gpu_dma().unwrap();
-        memory.reserve_gpu_dma().unwrap();
+        memory.reserve_dma(0).unwrap();
+        memory.reserve_dma(0).unwrap();
         assert_eq!(memory.frames.available(), 0);
     }
 
@@ -611,7 +611,7 @@ mod tests {
         };
         memory.configure(8 * PAGE, limit);
         assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Err(EINVAL));
-        memory.reserve_gpu_dma().unwrap();
+        memory.reserve_dma(0).unwrap();
         let ordinary = (GPU_DMA_START - 8 * PAGE) / PAGE;
         assert_eq!(memory.frames.available(), ordinary);
         assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest {

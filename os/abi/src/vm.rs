@@ -65,6 +65,30 @@ pub const GPU_DMA_START: u32 = 0x0300_0000;
 pub const GPU_FRAME_START: u32 = GPU_DMA_START + PAGE_SIZE;
 pub const GPU_DMA_END: u32 = 0x0400_0000;
 pub const GPU_MMIO: u32 = 0xffff_8000;
+pub const BLK_MMIO: u32 = 0xffff_9000;
+pub const BLK_DMA_START: u32 = 0x02c0_0000;
+pub const BLK_DMA_END: u32 = BLK_DMA_START + 256 * 1024;
+pub const INPUT_MMIO: u32 = 0xffff_a000;
+pub const INPUT_DMA_START: u32 = 0x02c4_0000;
+pub const INPUT_DMA_END: u32 = INPUT_DMA_START + 256 * 1024;
+pub const SND_MMIO: u32 = 0xffff_b000;
+pub const SND_DMA_START: u32 = 0x02c8_0000;
+pub const SND_DMA_END: u32 = SND_DMA_START + 256 * 1024;
+pub const P9_MMIO: u32 = 0xffff_c000;
+pub const P9_DMA_START: u32 = 0x02cc_0000;
+pub const P9_DMA_END: u32 = P9_DMA_START + 256 * 1024;
+pub const NET_MMIO: u32 = 0xffff_d000;
+pub const NET_DMA_START: u32 = 0x02d0_0000;
+pub const NET_DMA_END: u32 = NET_DMA_START + 256 * 1024;
+/// (configuration page, inclusive DMA start, exclusive DMA end).
+pub const VIRTIO_WINDOWS: [(u32, u32, u32); 6] = [
+    (GPU_MMIO, GPU_DMA_START, GPU_DMA_END),
+    (BLK_MMIO, BLK_DMA_START, BLK_DMA_END),
+    (INPUT_MMIO, INPUT_DMA_START, INPUT_DMA_END),
+    (SND_MMIO, SND_DMA_START, SND_DMA_END),
+    (P9_MMIO, P9_DMA_START, P9_DMA_END),
+    (NET_MMIO, NET_DMA_START, NET_DMA_END),
+];
 /// A is the range address, B the byte length, C the MCL_* flags, and X the operation.
 pub const MEMORY_LOCK: u32 = 103;
 pub const LOCK_RANGE: u32 = 0;

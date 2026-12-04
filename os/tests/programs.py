@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import io
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -37,9 +38,9 @@ def add_file(archive, name, data, mode):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def run(image, volume, limit, *flags):
+def run(image, volume, limit, *flags, ram_mib=16):
     return subprocess.run(
-        [args.emulator, "run", image, str(limit), "--ram-mib", "16", "--disk-ro", volume, *flags],
+        [args.emulator, "run", image, str(limit), "--ram-mib", str(ram_mib), "--disk-ro", volume, *flags],
         capture_output=True,
     )
 
@@ -180,7 +181,13 @@ parser.add_argument("--shell-image")
 parser.add_argument("--shell-9p-image")
 parser.add_argument("--large", action="store_true")
 parser.add_argument("--programs-9p-image", help="9P boot image for the large-file benchmark")
+parser.add_argument("--compare-virtio-blk", action="store_true", help="time the same read on PIO and VirtIO block storage")
+parser.add_argument("--large-mib", type=int, default=8, help="size of the large read workload (default: 8 MiB)")
 args = parser.parse_args()
+if args.compare_virtio_blk and not args.large:
+    parser.error("--compare-virtio-blk requires --large")
+if args.large_mib <= 0:
+    parser.error("--large-mib must be positive")
 programs = {
     f"bin/{name}": (args.bins / name).read_bytes() for name in ("sh", "cat", "wc")
 }
@@ -190,25 +197,44 @@ with tempfile.TemporaryDirectory() as directory:
     temp = Path(directory)
     volume = temp / "test.ustar"
     if args.large:
-        payload = b"abcdefg\n" * 1_048_576
-        disk(volume, programs, {"data": payload, "script": b"wc -l /data\n"})
+        lines = args.large_mib * 131_072
+        payload = b"abcdefg\n" * lines
+        verification = b""
+        files = {"data": payload, "script": b"wc -l /data\n"}
+        if args.compare_virtio_blk:
+            # Exercise mixed sector contents, full pages and an unaligned EOF.
+            verification = bytes(33 + (i * 73 + i // 257) % 93 for i in range(8195)) + b"\n"
+            files.update({"verify": verification, "script": b"cat /verify\nwc -l /data\n"})
+        disk(volume, programs, files)
         digest = hashlib.sha256(volume.read_bytes()).hexdigest()
         profiles = [("direct", args.image)]
         if args.programs_9p_image is not None:
             profiles.append(("9P2000.L", args.programs_9p_image))
-        print(f"wc -l: 1048576 expected LF from {len(payload)} bytes")
+        print(f"wc -l: {lines} expected LF from {len(payload)} bytes")
         print("wc and dcpu32-user 0.1.0; static no_std Rust; file buffer 4096 bytes; disk sector 512 bytes")
         print(f"ustar sha256 {digest}")
         print(f"wc ELF sha256 {hashlib.sha256(programs['bin/wc']).hexdigest()}")
+        transports = [("PIO", [])]
+        if args.compare_virtio_blk:
+            transports.append(("VirtIO-blk", ["--virtio-blk"]))
         for profile, image in profiles:
-            before = perf_counter()
-            result = run(image, volume, 4_000_000_000)
-            duration = perf_counter() - before
-            expect(result, b"1048576 /data\nshell status 0\n")
-            print(f"{profile}: 1048576 LF; guest exit 0")
             print(f"RAM image sha256 {hashlib.sha256(Path(image).read_bytes()).hexdigest()}")
-            print(re.search(rb"Halted steps=\d+ retired=\d+", result.stderr)[0].decode())
-            print(f"whole emulator run: {duration:.3f} s, {len(payload) / (1 << 20) / duration:.3f} MiB/s")
+            for transport, flags in transports:
+                before = perf_counter()
+                cpu_before = os.times()
+                result = run(image, volume, 4_000_000_000, *flags,
+                             ram_mib=64 if args.compare_virtio_blk else 16)
+                duration = perf_counter() - before
+                cpu_after = os.times()
+                cpu = (cpu_after.children_user - cpu_before.children_user
+                       + cpu_after.children_system - cpu_before.children_system)
+                expect(result, verification + f"{lines} /data\nshell status 0\n".encode())
+                print(f"{profile}, {transport}: {lines} LF, guest exit 0")
+                halted = re.search(rb"Halted steps=\d+ retired=(\d+)", result.stderr)
+                retired = int(halted[1])
+                print(f"{halted[0].decode()}, {retired / args.large_mib:,.1f} retired/MiB of wc input")
+                print(f"whole emulator run: {duration:.3f} s elapsed, {cpu:.3f} s CPU, "
+                      f"{len(payload) / (1 << 20) / duration:.3f} MiB/s", flush=True)
     else:
         programs["bin/unlink"] = (args.bins / "unlink").read_bytes()
         programs["bin/touch"] = (args.bins / "touch").read_bytes()
