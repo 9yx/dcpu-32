@@ -12,6 +12,8 @@ mod page;
 mod editor;
 #[path = "more/resize.rs"]
 mod resize;
+#[path = "more/tags.rs"]
+mod tags;
 
 use alloc::{ffi::CString, format, vec, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, input, read_byte, write_all}, startup::Startup};
@@ -40,6 +42,7 @@ struct Options<'a> {
     squeeze: bool,
     literal: bool,
     height: Option<usize>,
+    tag: Option<&'a [u8]>,
     commands: Vec<&'a [u8]>,
 }
 
@@ -57,12 +60,12 @@ fn options<'a>(args: &mut core::iter::Peekable<impl Iterator<Item = &'a [u8]>>, 
                 b'i' => opts.insensitive = true,
                 b's' => opts.squeeze = true,
                 b'u' => opts.literal = true,
-                b'n' | b'p' => {
+                b'n' | b'p' | b't' => {
                     let value = if rest.is_empty() { args.next().ok_or(EINVAL)? } else { rest };
-                    if flag == b'n' {
-                        opts.height = Some(positive(value).ok_or(EINVAL)?);
-                    } else {
-                        opts.commands.push(value);
+                    match flag {
+                        b'n' => opts.height = Some(positive(value).ok_or(EINVAL)?),
+                        b't' => opts.tag = Some(value),
+                        _ => opts.commands.push(value),
                     }
                     break;
                 }
@@ -88,14 +91,14 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut defaults = env(b"MORE=".as_slice()).unwrap_or_default().split(u8::is_ascii_whitespace)
         .filter(|value| !value.is_empty()).peekable();
     if options(&mut defaults, &mut opts).is_err() || defaults.next().is_some() || options(&mut args, &mut opts).is_err() {
-        diagnostic(NAME, b"", b"usage: more [-ceisu] [-n number] [-p command] [file...]");
+        diagnostic(NAME, b"", b"usage: more [-ceisu] [-n number] [-p command] [-t tag] [file...]");
         return 2;
     }
     let mut files: Vec<_> = args.collect();
-    if files.is_empty() {
-        files.push(b"-");
-    }
     if isatty(1) != Ok(true) {
+        if files.is_empty() {
+            files.push(b"-");
+        }
         let mut status = 0;
         for file in files {
             if input(file, |fd| copy(fd, opts.squeeze)).is_err() {
@@ -105,12 +108,24 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         return status;
     }
+    let startup_tag = match opts.tag.map(tags::find).transpose() {
+        Ok(tag) => tag,
+        Err(_) => {
+            diagnostic(NAME, opts.tag.unwrap_or_default(), b"cannot find tag");
+            return 1;
+        }
+    };
+    if let Some(tag) = &startup_tag {
+        files.insert(0, &tag.path);
+    } else if files.is_empty() {
+        files.push(b"-");
+    }
 
     let dimensions = Dimensions::new(opts.height.or_else(|| env(b"LINES=").and_then(positive)),
                                      env(b"COLUMNS=").and_then(positive));
     let styling = env(b"TERM=") != Some(b"dumb".as_slice());
     let environment: Vec<_> = start.environment().collect();
-    match interactive(&files, &opts, dimensions, styling, &environment) {
+    match interactive(&files, &opts, dimensions, styling, &environment, startup_tag.as_ref()) {
         Ok(status) => status,
         Err(_) => {
             diagnostic(NAME, b"", b"cannot use terminal");
@@ -215,7 +230,7 @@ impl Commands {
                 b':' | b'm' | b'\'' | b'Z' => {
                     let suffix = next()?.ok_or(EIO)?;
                     command.push(suffix);
-                    if byte == b':' && suffix == b'e' {
+                    if byte == b':' && matches!(suffix, b'e' | b't') {
                         Self::line(&mut command, &mut next)?;
                     }
                 }
@@ -273,6 +288,17 @@ fn append_rows(
         offset: line.offset + row.offset as u64,
     }));
     Ok(())
+}
+
+fn row_at_offset(rows: &[Row], line: usize, offset: u64) -> usize {
+    let start = rows.partition_point(|row| row.line < line);
+    let end = rows.partition_point(|row| row.line <= line);
+    let first = rows[start..end].partition_point(|row| row.offset < offset) + start;
+    if first < end && rows[first].offset == offset {
+        first
+    } else {
+        first.saturating_sub(1).max(start)
+    }
 }
 
 struct File<'a> {
@@ -361,6 +387,36 @@ impl<'a> File<'a> {
         write_all(2, b"\n")
     }
 
+    fn tag_row(&mut self, address: &tags::Address) -> Result<Option<usize>, u32> {
+        if let tags::Address::Line(number) = address {
+            while self.line_count < *number && !self.eof {
+                self.fill(self.rows.len().saturating_add(1))?;
+            }
+            if self.line_count < *number {
+                return Ok(None);
+            }
+            let end = self.rows.partition_point(|row| row.line <= *number);
+            let Some(representative) = end.checked_sub(1).and_then(|row| self.rows.get(row)) else {
+                return Ok(None);
+            };
+            return Ok(Some(self.rows.partition_point(|row| row.line < representative.line)));
+        }
+
+        let mut first = 0;
+        loop {
+            for line in &self.lines[first..] {
+                if let Some(match_at) = address.offset(&line.text, line.number, self.opts.insensitive) {
+                    return Ok(Some(row_at_offset(&self.rows, line.number, line.offset + match_at as u64)));
+                }
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            first = self.lines.len();
+            self.fill(self.rows.len().saturating_add(1))?;
+        }
+    }
+
     fn resize(&mut self, screen: &mut Screen, columns: usize) -> Result<(), u32> {
         if self.columns == columns {
             return Ok(());
@@ -370,16 +426,7 @@ impl<'a> File<'a> {
             append_rows(&mut rows, line, index, columns, self.opts.literal, self.styling)?;
         }
         screen.remap(|index| {
-            let Some(row) = self.rows.get(index) else { return 0 };
-            let new_first = rows.partition_point(|other| other.line < row.line);
-            let new_end = rows.partition_point(|other| other.line <= row.line);
-            let first_at_offset = new_first + rows[new_first..new_end]
-                .partition_point(|other| other.offset < row.offset);
-            if first_at_offset < new_end && rows[first_at_offset].offset == row.offset {
-                first_at_offset
-            } else {
-                first_at_offset.saturating_sub(1).max(new_first)
-            }
+            self.rows.get(index).map_or(0, |row| row_at_offset(&rows, row.line, row.offset))
         });
         self.rows = rows;
         self.columns = columns;
@@ -492,6 +539,26 @@ fn examine(
     Ok(())
 }
 
+fn go_to_tag(
+    tag: tags::Tag, source: &mut Source, previous: &mut Option<Source>, file: &mut File<'_>,
+    screen: &mut Screen,
+) -> Result<(bool, bool), u32> {
+    let target = Source { name: tag.path, stdin: false };
+    if source.name == target.name && !source.stdin {
+        let row = file.tag_row(&tag.address)?;
+        screen.move_to(row.unwrap_or_default());
+        return Ok((false, row.is_some()));
+    }
+    let mut next = target.open(file.opts, file.columns, file.styling, true)?;
+    let row = next.tag_row(&tag.address)?;
+    let mut next_screen = Screen::new(screen.height);
+    next_screen.move_to(row.unwrap_or_default());
+    *file = next;
+    *screen = next_screen;
+    *previous = Some(core::mem::replace(source, target));
+    Ok((true, row.is_some()))
+}
+
 struct Search {
     pattern: Regex,
     inverted: bool,
@@ -502,6 +569,7 @@ enum Action {
     Move(usize),
     File(usize),
     Examine(Vec<u8>),
+    Tag(Vec<u8>),
     Reload,
     Edit,
     Position,
@@ -525,11 +593,12 @@ fn select(
         }
         b":p" => Ok(Action::File(index.checked_sub(default).ok_or(EINVAL)?)),
         [b':', b'e', tail @ ..] => Ok(Action::Examine(tail.trim_ascii().to_vec())),
+        [b':', b't', tail @ ..] => Ok(Action::Tag(tail.trim_ascii().to_vec())),
         [b'R'] => Ok(Action::Reload),
         [b'v'] => Ok(Action::Edit),
         [b'=' | 7] => Ok(Action::Position),
         [b'h'] => {
-            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   r/R redraw/reload   v edit   q quit\n")?;
+            write_all(2, b"f/Space next page   b previous page   j/k line   d/u half page\ng/G first/last   /? search   n/N repeat   m mark   ' jump\n:n/:p next/previous file   :e examine   :t tag   r/R redraw/reload   v edit   q quit\n")?;
             Ok(Action::Again)
         }
         [b'm', key] => {
@@ -582,7 +651,7 @@ fn prompt(file: &File<'_>, screen: &Screen, path: &[u8], next: Option<&&[u8]>) -
 
 fn interactive(
     files: &[&[u8]], opts: &Options<'_>, mut dimensions: Dimensions, styling: bool,
-    environment: &[&[u8]],
+    environment: &[&[u8]], startup_tag: Option<&tags::Tag>,
 ) -> Result<i32, u32> {
     let signals = Signals::install()?;
     let mut commands = None;
@@ -591,16 +660,31 @@ fn interactive(
     let mut search = None;
     let mut previous = None;
     while let Some(&path) = files.get(index) {
+        let tag = startup_tag.filter(|_| index == 0);
         let mut source = Source::operand(path);
+        if tag.is_some() {
+            source.stdin = false;
+        }
         let result = (|| {
-            let mut file = source.open(opts, dimensions.columns, styling, false)?;
+            let mut file = source.open(opts, dimensions.columns, styling, tag.is_some())?;
             let mut screen = Screen::new(dimensions.height);
             let mut initial = opts.commands.iter().copied();
+            if let Some(tag) = tag {
+                if let Some(row) = file.tag_row(&tag.address)? {
+                    screen.move_to(row);
+                } else {
+                    diagnostic(NAME, &source.name, b"tag address not found");
+                    initial = [].iter().copied();
+                }
+            }
             let mut redraw = true;
             loop {
                 let startup = initial.next();
                 let command;
                 let command = if let Some(startup) = startup {
+                    let end = screen.top.saturating_add(screen.height);
+                    file.fill(end.saturating_add(usize::from(file.origin.is_some())))?;
+                    screen.end = end.min(file.rows.len());
                     startup
                 } else {
                     if redraw {
@@ -667,11 +751,38 @@ fn interactive(
                     Ok(Action::Examine(argument)) => {
                         match examine(&argument, &mut source, &mut previous, &mut file, &mut screen, environment) {
                             Ok(()) => {
+                                if startup.is_none() {
+                                    initial = opts.commands.iter().copied();
+                                }
                                 redraw = true;
                                 continue;
                             }
                             Err(error) => error,
                         }
+                    }
+                    Ok(Action::Tag(name)) => {
+                        match tags::find(&name).and_then(|tag| {
+                            go_to_tag(tag, &mut source, &mut previous, &mut file, &mut screen)
+                        }) {
+                            Ok((changed, true)) => {
+                                if changed && startup.is_none() {
+                                    initial = opts.commands.iter().copied();
+                                }
+                                redraw = true;
+                            }
+                            Ok((_, false)) => {
+                                diagnostic(NAME, &name, b"tag address not found");
+                                initial = [].iter().copied();
+                                redraw = true;
+                            }
+                            Err(_) => {
+                                diagnostic(NAME, &name, b"cannot find or open tag");
+                                if startup.is_some() {
+                                    initial = [].iter().copied();
+                                }
+                            }
+                        }
+                        continue;
                     }
                     Ok(Action::Reload) => {
                         match file.reload(&mut screen) {

@@ -145,6 +145,32 @@ def verify(image, volume):
         assert b"/short (2/2)\r\n" in short_position and b"byte" not in short_position, short_position
         send(master, b"q", b"$ ")
 
+        tagged = send(master, b"more -n3 -t number /other\n", b"/tags-target: ")
+        assert b"numeric target\r\n  A.*[3]/\\\r\n" in tagged, tagged
+        following = send(master, b":n", b"/other (END): ")
+        assert b"other\r\n" in following, following
+        literal = send(master, b":t literal\n", b"/tags-target: ")
+        assert b"  A.*[3]/\\\r\nquestion?mark\r\n" in literal, literal
+        question = send(master, b":t question\n", b"/tags-target: ")
+        assert b"question?mark\r\nafter\r\n" in question, question
+        missing_tag = send(master, b":t missing\n", b"cannot find or open tag\r\n/tags-target: ")
+        assert b"question?mark\r\n" not in missing_tag, missing_tag
+        previous = send(master, b":e #\n", b"/other (END): ")
+        assert b"other\r\n" in previous, previous
+        send(master, b"q", b"$ ")
+
+        wrapped_tag = send(master, b"COLUMNS=8 more -n3 -t wrap\n", b"/tags-target: ")
+        assert b"needle\r\nnumeric \r\n" in wrapped_tag and b"01234567\r\n" not in wrapped_tag, wrapped_tag
+        send(master, b"q", b"$ ")
+        after_tag = send(master, b"more -n3 -t number -p j\n", b"/tags-target: ")
+        assert b"  A.*[3]/\\\r\nquestion?mark\r\n" in after_tag and b"numeric target\r\n" not in after_tag, after_tag
+        send(master, b"q", b"$ ")
+        fallback = send(master, b"more -n3 -t broken -p 4g\n", b"before\r\n01234567needle\r\n/tags-target: ")
+        assert b"tag address not found" in fallback, fallback
+        send(master, b"q", b"$ ")
+        unknown = send(master, b"more -t missing /pages\n", b"$ ")
+        assert b"cannot find tag" in unknown and b"alpha\r\n" not in unknown, unknown
+
         # The producer holds its pipe open while waiting for a writer on another FIFO.
         send(master, b"mkfifo /tmp/more-release\n", b"$ ")
         streamed = send(master, b"(printf 'pipe-one\\npipe-two\\n'; read x </tmp/more-release) | more -n3\n", b"-: ")
@@ -180,6 +206,8 @@ more /plain - </suffix >/tmp/unchanged
 cmp /tmp/unchanged /all
 more -sn2 -p invalid /plain - </suffix >/tmp/squeezed
 cmp /tmp/squeezed /expected
+more -t missing /plain >/tmp/filter-tag
+cmp /tmp/filter-tag /plain
 printf 'more filter passed\n'
 """, 0o644),
             ("plain", b"first\n\n\nmiddle\r\n", 0o644),
@@ -193,6 +221,14 @@ printf 'more filter passed\n'
             ("resize-source", b"abcdefghijklmnop\nsecond-line\nthird-line\nlast\n", 0o644),
             ("position-source", b"abcdefghi\n\n\nsecond\nlast", 0o644),
             ("short", b"ok\n", 0o644),
+            ("tags-target", b"before\n01234567needle\nnumeric target\n  A.*[3]/\\\nquestion?mark\nafter\nlast-one\nlast-two\n", 0o644),
+            ("tags", (
+                b"broken\t/tags-target\t999\n"
+                b"literal\t/tags-target\t/^  A.*[3]\\/\\\\$/\n"
+                b"number\t/tags-target\t3\n"
+                b"question\t/tags-target\t?^question\\?mark$?\n"
+                b"wrap\t/tags-target\t/needle/\n"
+            ), 0o644),
             ("vi", br"""#!/bin/sh
 printf 'editor args:%s|%s|%s\neditor input: ' "$1" "$2" "$3"
 IFS= read -r line
@@ -205,4 +241,4 @@ printf 'editor read:%s\n' "$line"
             archive.addfile(entry, BytesIO(data))
     for image in direct, ninep:
         verify(image, volume)
-print("Guest more passed for position, resizing, editor invocation, file switching, reload, and streaming in both filesystem profiles")
+print("Guest more passed for tags, position, resizing, editor invocation, reload, and streaming in both filesystem profiles")
