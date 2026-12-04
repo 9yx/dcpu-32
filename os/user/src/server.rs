@@ -2295,10 +2295,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             PathObject::Directory
         } else if node.terminal_device().is_some() {
             PathObject::Terminal
-        } else if fs.stat(node)?.st_mode & S_IFMT == S_IFIFO {
-            PathObject::Fifo
         } else {
-            PathObject::Other
+            match fs.stat(node)?.st_mode & S_IFMT {
+                S_IFIFO => PathObject::Fifo,
+                crate::stat::S_IFREG => PathObject::Regular,
+                _ => PathObject::Other,
+            }
         };
         path_value(name, object, |limit| fs.path_limit(node, resolved, limit))
     }

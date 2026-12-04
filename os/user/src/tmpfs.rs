@@ -52,6 +52,7 @@ impl TmpNode {
             VolumeLimit::SymlinkBytes => FILE_BYTES.min(crate::PATH_MAX - 1) as u32,
             VolumeLimit::FileSizeBits => signed_file_size_bits(FILE_BYTES as u64),
             VolumeLimit::TimestampResolution => 1,
+            VolumeLimit::AllocationBytes => FILE_BYTES as u32,
         }
     }
 

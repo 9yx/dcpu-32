@@ -28,7 +28,8 @@ pub fn sysconf_selector(name: &[u8]) -> Option<i32> {
 }
 
 pub fn pathconf_selector(name: &[u8]) -> Option<i32> {
-    find(PATH_NAMES, posix_suffix(name.strip_prefix(b"_PC_").unwrap_or(name)))
+    let name = posix_suffix(name.strip_prefix(b"_PC_").unwrap_or(name));
+    find(PATH_NAMES, name.strip_prefix(b"POSIX_").unwrap_or(name))
 }
 
 pub fn confstr_selector(name: &[u8]) -> Option<i32> {

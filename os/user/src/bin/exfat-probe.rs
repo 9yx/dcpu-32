@@ -1512,6 +1512,11 @@ fn check_placed_mount() -> i32 {
     let disk = statvfs(b"/storage/data").unwrap();
     let fd = open(b"/storage/data/hello", O_RDONLY).unwrap();
     check_link_limit(b"/storage/data/hello", fd);
+    {
+        use dcpu32_user::config::{fpathconf, pathconf, PC_ALLOC_SIZE_MIN};
+        assert_eq!(pathconf(b"/storage/data/hello", PC_ALLOC_SIZE_MIN), Ok(Some(disk.f_frsize as i32)));
+        assert_eq!(fpathconf(fd, PC_ALLOC_SIZE_MIN), Ok(Some(disk.f_frsize as i32)));
+    }
     close(fd).unwrap();
     assert_eq!(disk.f_flag, ST_NOSUID);
     assert!(disk.f_blocks > 0);

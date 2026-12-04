@@ -19,11 +19,12 @@ pub const PC_TIMESTAMP_RESOLUTION: i32 = 14;
 pub const PC_SYNC_IO: i32 = 15;
 pub const PC_FALLOC: i32 = 16;
 pub const PC_TEXTDOMAIN_MAX: i32 = 17;
+pub const PC_ALLOC_SIZE_MIN: i32 = 18;
 
 pub(crate) const PATH_CONF_UNAVAILABLE: u32 = u32::MAX;
 
 pub(crate) fn validate_path_variable(name: i32) -> Result<(), u32> {
-    if (PC_NAME_MAX..=PC_TEXTDOMAIN_MAX).contains(&name) { Ok(()) } else { Err(EINVAL) }
+    if (PC_NAME_MAX..=PC_ALLOC_SIZE_MIN).contains(&name) { Ok(()) } else { Err(EINVAL) }
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +34,7 @@ pub enum VolumeLimit {
     SymlinkBytes,
     FileSizeBits,
     TimestampResolution,
+    AllocationBytes,
 }
 
 pub(crate) fn signed_file_size_bits(size: u64) -> u32 {
@@ -44,6 +46,7 @@ pub(crate) enum PathObject {
     Directory,
     Fifo,
     Terminal,
+    Regular,
     Other,
 }
 
@@ -55,17 +58,18 @@ pub(crate) fn path_value(
         (PC_NAME_MAX, Directory) => volume(VolumeLimit::NameBytes),
         (PC_TEXTDOMAIN_MAX, Directory) => volume(VolumeLimit::NameBytes)
             .map(|bytes| bytes.saturating_sub(crate::message_catalog::mo::FILE_SUFFIX.len() as u32)),
-        (PC_LINK_MAX, Directory | Fifo | Other) => volume(VolumeLimit::Links),
+        (PC_LINK_MAX, Directory | Fifo | Regular | Other) => volume(VolumeLimit::Links),
         (PC_SYMLINK_MAX, Directory) => volume(VolumeLimit::SymlinkBytes),
-        (PC_FILESIZEBITS, Directory | Other) => volume(VolumeLimit::FileSizeBits),
-        (PC_TIMESTAMP_RESOLUTION, Directory | Fifo | Other) => volume(VolumeLimit::TimestampResolution),
+        (PC_FILESIZEBITS, Directory | Regular | Other) => volume(VolumeLimit::FileSizeBits),
+        (PC_TIMESTAMP_RESOLUTION, Directory | Fifo | Regular | Other) => volume(VolumeLimit::TimestampResolution),
+        (PC_ALLOC_SIZE_MIN, Regular) => volume(VolumeLimit::AllocationBytes),
         (PC_PATH_MAX, Directory) => Ok(PATH_MAX as u32),
         (PC_PIPE_BUF, Directory | Fifo) => Ok(PIPE_BUF as u32),
         (PC_MAX_CANON, Terminal) => Ok(crate::terminal::MAX_CANON as u32),
         (PC_MAX_INPUT, Terminal) => Ok(crate::terminal::INPUT_BYTES as u32),
         (PC_VDISABLE, Terminal) => Ok(0),
         (PC_CHOWN_RESTRICTED | PC_NO_TRUNC | PC_2_SYMLINKS, Directory) => Ok(1),
-        (PC_CHOWN_RESTRICTED, Other | Fifo) => Ok(1),
+        (PC_CHOWN_RESTRICTED, Regular | Other | Fifo) => Ok(1),
         (PC_ASYNC_IO | PC_SYNC_IO | PC_FALLOC, _) => Ok(PATH_CONF_UNAVAILABLE),
         _ => Err(EINVAL),
     }

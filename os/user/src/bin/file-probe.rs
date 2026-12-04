@@ -316,6 +316,11 @@ fn check_pathconf() {
     assert_eq!(fpathconf(directory, PC_SYMLINK_MAX), Ok(Some(100)));
     assert_eq!(fpathconf(directory, PC_FILESIZEBITS), Ok(Some(37)));
     assert_eq!(fpathconf(directory, PC_TIMESTAMP_RESOLUTION), Ok(Some(1_000_000_000)));
+    assert_eq!(fpathconf(directory, PC_ALLOC_SIZE_MIN), Err(EINVAL));
+    let archived = open(b"/docs/first-note.txt", O_RDONLY).unwrap();
+    assert_eq!(pathconf(b"/docs/first-note.txt", PC_ALLOC_SIZE_MIN), Ok(Some(512)));
+    assert_eq!(fpathconf(archived, PC_ALLOC_SIZE_MIN), Ok(Some(512)));
+    close(archived).unwrap();
     assert_eq!(pathconf(b"/tmp", PC_NAME_MAX), Ok(Some(255)));
     assert_eq!(pathconf(b"/tmp", PC_TEXTDOMAIN_MAX), Ok(Some(252)));
     assert_eq!(pathconf(b"/missing", PC_TEXTDOMAIN_MAX), Err(ENOENT));
@@ -358,6 +363,8 @@ fn check_pathconf() {
     let read_only = open(path, O_RDONLY).unwrap();
     assert_eq!(pathconf(path, PC_FALLOC), Ok(Some(1)));
     assert_eq!(fpathconf(read_only, PC_FALLOC), Ok(Some(1)));
+    assert_eq!(pathconf(path, PC_ALLOC_SIZE_MIN), Ok(Some(65536)));
+    assert_eq!(fpathconf(read_only, PC_ALLOC_SIZE_MIN), Ok(Some(65536)));
     assert_eq!(fstat(fd).unwrap().st_size, 0);
     close(read_only).unwrap();
     assert_eq!(pathconf(b"/docs/first-note.txt", PC_FALLOC), Ok(None));

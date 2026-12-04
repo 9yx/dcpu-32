@@ -166,6 +166,8 @@ mod tests {
         assert_eq!(pathconf_selector(b"_PC_SYNC_IO"), Some(PC_SYNC_IO));
         assert_eq!(pathconf_selector(b"TEXTDOMAIN_MAX"), Some(PC_TEXTDOMAIN_MAX));
         assert_eq!(pathconf_selector(b"_PC_TEXTDOMAIN_MAX"), Some(PC_TEXTDOMAIN_MAX));
+        assert_eq!(pathconf_selector(b"POSIX_ALLOC_SIZE_MIN"), Some(PC_ALLOC_SIZE_MIN));
+        assert_eq!(pathconf_selector(b"_PC_ALLOC_SIZE_MIN"), Some(PC_ALLOC_SIZE_MIN));
         assert_eq!(limit_constant(b"POSIX2_LINE_MAX"), Some(2048));
         assert_eq!(limit_constant(b"RE_DUP_MAX"), Some(i32::from(crate::regex::RE_DUP_MAX)));
         assert_eq!(sysconf(SC_RE_DUP_MAX), Ok(limit_constant(b"RE_DUP_MAX")));

@@ -213,6 +213,7 @@ size_t confstr(int name, char *buffer, size_t length);
 #define _PC_SYNC_IO 15
 #define _PC_FALLOC 16
 #define _PC_TEXTDOMAIN_MAX 17
+#define _PC_ALLOC_SIZE_MIN 18
 long pathconf(const char *path, int name);
 long fpathconf(int fd, int name);
 

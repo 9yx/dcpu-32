@@ -469,6 +469,7 @@ impl ArchivePort for ArchiveMount<'_> {
             (super::EXFAT_SUPER_MAGIC, VolumeLimit::TimestampResolution) => {
                 Ok(crate::exfat_limits::ACCESS_RESOLUTION_NS)
             }
+            (super::EXFAT_SUPER_MAGIC, VolumeLimit::AllocationBytes) => Ok(stats.block_size),
             _ => Err(EINVAL),
         }
     }

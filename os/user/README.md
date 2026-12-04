@@ -1126,6 +1126,8 @@ POSIX-служба разрешает компоненты от рабочего
 
 `getconf TEXTDOMAIN_MAX каталог` и запрос `_PC_TEXTDOMAIN_MAX` возвращают максимальную длину имени домена `gettext` в байтах. Служба вычитает длину суффикса `.mo` из `NAME_MAX` каталога. На tmpfs предел равен 252 байтам, на USTAR — 97. [POSIX.1-2024 limits.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/limits.h.html)
 
+`getconf POSIX_ALLOC_SIZE_MIN файл` и запрос `_PC_ALLOC_SIZE_MIN` возвращают гранулярность выделения данных обычного файла. На tmpfs это 65536 байт, в USTAR — 512 байт, на exFAT — размер кластера, который публикует сервер через `Tstatfs`. Запрос работает и с дескриптором для чтения. [POSIX.1-2024 pathconf](https://pubs.opengroup.org/onlinepubs/9799919799/functions/fpathconf.html)
+
 Селекторы `_PC_PATH_MAX`, `_PC_CHOWN_RESTRICTED`, `_PC_NO_TRUNC` и `_PC_2_SYMLINKS` описывают правила POSIX-службы. Запрос `_PC_ASYNC_IO` для неподдерживаемой опции возвращает `Ok(None)` в Rust и `-1` без изменения `errno` в C. Неизвестный селектор или неприменимый к типу объекта запрос возвращает `EINVAL`.
 
 `getconf SYMLINK_MAX /tmp` показывает предел цели ссылки в байтах без NUL. `LINK_MAX` для каталога tmpfs учитывает число возможных дочерних каталогов, а для обычного файла ограничен числом записей на томе. USTAR возвращает 1. Для exFAT и TexFAT `pathconf` и `fpathconf` возвращают общий предел жёстких ссылок 2 147 483 647. Файловый сервер возвращает `EMLINK`, когда добавление ссылки превысило бы этот предел.

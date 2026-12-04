@@ -32,6 +32,7 @@ pub(crate) fn path_limit(limit: VolumeLimit, sectors: u64) -> u32 {
         // The reader accepts a full field of octal digits and one sign bit is needed.
         VolumeLimit::FileSizeBits => (SIZE_LEN * 3 + 1) as u32,
         VolumeLimit::TimestampResolution => 1_000_000_000,
+        VolumeLimit::AllocationBytes => SECTOR as u32,
     }
 }
 const CHECKSUM_OFFSET: usize = 148;
