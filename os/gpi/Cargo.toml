@@ -1,0 +1,22 @@
+[package]
+name = "dcpu32-gpi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "OS/2 1.1 GPI presentation-space drawing core"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+dcpu32-pmgre = { path = "../pmgre" }
+dcpu32-gdi = { path = "../gdi" }
+dcpu32-ne-resources = { path = "../ne-resources" }
+
+[[example]]
+name = "pmgpi"
+crate-type = ["rlib"]
+
+[[example]]
+name = "pmgre"
+crate-type = ["rlib"]

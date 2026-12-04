@@ -70,6 +70,8 @@ pub mod file_usage;
 pub mod sysv_message;
 mod clipboard;
 mod session_messages;
+mod session_input;
+mod session_timers;
 mod session_calls;
 mod session_windows;
 pub mod options;
@@ -117,6 +119,7 @@ mod terminal;
 pub mod termios;
 mod shared_ram;
 pub use shared_ram::SharedRam;
+pub mod sysmem;
 mod tmpfs;
 pub use tmpfs::{SharedExtent, SharedTmpRam, TMPFS_BYTES};
 pub use protocol::Message;
@@ -231,7 +234,7 @@ pub use client::{
     getgroups, getpid, getuid, isatty, lchown, link, linkat, lseek, lstat, mk_socket_at, mkdir, mkdirat, mkfifo, mkfifoat, mknod, mknodat, open, open_mode,
     openat, pipe, pipe2, posix_fadvise, posix_fallocate, pread, pwrite, read, read_dir, readlink, readlinkat, realpath, rename, renameat, rmdir, setegid,
     seteuid, setgid, setgroups, setuid, shm_open, shm_unlink, stat, symlink, symlinkat, tcdrain, tcflow, tcflush, tcgetattr,
-    tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, ttyname, umask, unlink, utimensat,
+    tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr, tcsetpgrp, tcsetwinsize, terminal_input_handshake, terminal_priority_byte, terminal_queue_status, terminal_set_break, terminal_set_serial_attributes, terminal_set_modem_line, terminal_take_queue_status, terminal_take_modem_status, terminal_event_snapshot, terminal_event_snapshot_with_char, ttyname, umask, unlink, utimensat,
     unlinkat, write, fdatasync, fsync,
 };
 #[cfg(target_arch = "dcpu32")]
@@ -299,9 +302,9 @@ pub const SEEK_HOLE: u32 = 4;
 #[cfg(target_arch = "dcpu32")]
 pub use transport::{
     cancel_deferred, decode_io_defer, defer_io_reply, deferred_priority_mask, deliver_queue_signal,
-    copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exchange_archive, exchange_graphics, exchange_graphics_for_process, exec_caller, exit, fork_caller, getpgid, getpgrp, notify_graphics_reset,
-    getppid, getsid, receive, receive_event, receive_event_until, receive_event_with_deadline,
-    receive_event_with_deadlines, receive_event_with_uart, receive_process_event_until, reply, reply_with_credentials, reply_with_signal, reply_with_uids,
+    copy_from_caller, copy_to_caller, defer_interruptible_reply, defer_reply, exchange_archive, exchange_graphics, exchange_graphics_for_process, exec_caller, exit, fork_caller, getpgid, getpgrp, notify_graphics_keyboard, notify_graphics_reset,
+    getppid, getsid, receive, receive_device_event, receive_event, receive_event_until, receive_event_with_deadline,
+    receive_device_event_until, receive_event_with_uart, receive_process_event_until, reply, reply_with_credentials, reply_with_signal, reply_with_uids,
     setpgid, setsid, wait_for_uart,
     terminal_access, terminal_foreground, terminal_interrupt, terminal_readers, terminal_readiness,
     terminal_control, terminal_session, terminal_signal, waitid, waitpid, ServerEvent, WaitInfo, GRAPHICS_PROCESS_RESET,

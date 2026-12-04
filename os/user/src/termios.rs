@@ -1,4 +1,32 @@
 //! Terminal attributes shared by Rust applications and the C ABI.
+/// Bytes accepted by the terminal line discipline and its current flow state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalQueueStatus {
+    pub input_bytes: u32,
+    pub output_bytes: u32,
+    pub output_stopped: bool,
+    pub input_throttled: bool,
+    pub overrun: bool,
+    pub framing_error: bool,
+    pub parity_error: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalOutputLine {
+    Break,
+    Dtr,
+    Rts,
+}
+
+pub const UART_OVERRUN: u32 = 1 << 2;
+pub const UART_FRAMING_ERROR: u32 = 1 << 3;
+pub const UART_PARITY_ERROR: u32 = 1 << 4;
+pub const UART_BREAK_RECEIVED: u32 = 1 << 8;
+
+/// Apply explicit receive thresholds to IXOFF instead of the tty defaults.
+pub const SERIAL_SOFTWARE_FLOW_LIMITS: u8 = 4;
+pub const SERIAL_DISCARD_NUL: u8 = 8;
+
 pub const ICRNL: u32 = 1;
 pub const IGNCR: u32 = 2;
 pub const INLCR: u32 = 4;
@@ -6,6 +34,7 @@ pub const ISTRIP: u32 = 8;
 pub const IXON: u32 = 16;
 pub const IXANY: u32 = 32;
 pub const IXOFF: u32 = 64;
+pub const INPCK: u32 = 128;
 
 pub const OPOST: u32 = 1;
 pub const ONLCR: u32 = 2;
@@ -54,7 +83,7 @@ pub const NCCS: usize = 13;
 // Old requests omit presence bits for attributes that they do not support.
 const HAS_VSUSP: u32 = 1 << 21;
 const HAS_TOSTOP: u32 = 1 << 23;
-const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | FLOW_FLAGS;
+const INPUT_FLAGS: u32 = ICRNL | IGNCR | INLCR | ISTRIP | INPCK | FLOW_FLAGS;
 pub(crate) const FLOW_FLAGS: u32 = IXON | IXANY | IXOFF;
 const OUTPUT_FLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
 const LEGACY_LOCAL_FLAGS: u32 = ICANON | ECHO | ECHOE | ISIG | NOFLSH | TOSTOP;
@@ -63,7 +92,7 @@ pub(crate) const READ_CONTROLS_PRESENT: u32 = 1 << 31;
 
 mod speeds;
 pub use speeds::*;
-use speeds::{INITIAL_SPEEDS, SPEED_FIELDS};
+use speeds::{speed_fields, INITIAL_SPEEDS};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +200,7 @@ impl Termios {
         Self {
             c_iflag: self.c_iflag & INPUT_FLAGS,
             c_oflag: self.c_oflag & OUTPUT_FLAGS,
-            c_cflag: self.c_cflag & SPEED_FIELDS,
+            c_cflag: self.c_cflag & speed_fields(self.c_cflag),
             c_lflag: self.c_lflag & LOCAL_FLAGS,
             ..self
         }

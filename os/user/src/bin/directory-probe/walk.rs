@@ -3,7 +3,7 @@ use dcpu32_user::{
     chdir, chmod, close, faccessat, fchdir, fchmod, fchmodat, fchownat, fstat, fstatat, getcwd,
     linkat, lstat, mkdir, mkdirat, open, open_mode, openat, readlink, readlinkat, rename, renameat,
     rmdir, seteuid, stat, symlink, symlinkat, truncate, unlinkat, utimensat,
-    ffi::{__dcpu_errno_location, nftw},
+    ffi::{__dcpu_errno_location, ftw, nftw},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     stat::{Stat, Timespec, S_IFLNK, S_IFMT},
     walk::{walk, walk_tree, Control, Location, Visit, FTW_CHDIR, FTW_DEPTH, FTW_MOUNT, FTW_PHYS, FTW_XDEV},
@@ -27,6 +27,7 @@ pub fn check() {
     logical();
     mount_boundary();
     callback_status();
+    legacy_callback_status();
     let mut visited = 0;
     assert_eq!(walk_tree(b"/tmp/nftw", FTW_PHYS, false, |_, _, _, _| {
         visited += 1;
@@ -335,6 +336,31 @@ fn callback_status() {
     assert_eq!(unsafe { nftw(path, Some(fail), 1, flags) }, -1);
     assert_eq!(unsafe { errno.read() }, EACCES as c_int);
     assert_eq!(getcwd(&mut [0; PATH_MAX]).unwrap(), b"/");
+    let fd = open(b"/tmp", O_RDONLY).unwrap();
+    assert_eq!(fd, 3);
+    close(fd).unwrap();
+}
+
+unsafe extern "C" fn stop_at_dangling(path: *const c_char, info: *const Stat, visit: c_int) -> c_int {
+    let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if path == b"/tmp/nftw/dir/dangling" || path == b"/tmp/nftw/alias/dangling" {
+        assert_eq!(visit, Visit::Symlink as c_int);
+        assert_eq!(unsafe { (*info).st_mode } & S_IFMT, S_IFLNK);
+        unsafe { __dcpu_errno_location().write(73) };
+        return -37;
+    }
+    0
+}
+
+fn legacy_callback_status() {
+    let path = c"/tmp/nftw".as_ptr();
+    let errno = __dcpu_errno_location();
+    assert_eq!(unsafe { ftw(path, Some(stop_at_dangling), 0) }, -1);
+    assert_eq!(unsafe { errno.read() }, EINVAL as c_int);
+    assert_eq!(unsafe { ftw(c"/tmp/no-such-tree".as_ptr(), Some(stop_at_dangling), 1) }, -1);
+    assert_eq!(unsafe { errno.read() }, ENOENT as c_int);
+    assert_eq!(unsafe { ftw(path, Some(stop_at_dangling), 1) }, -37);
+    assert_eq!(unsafe { errno.read() }, 73);
     let fd = open(b"/tmp", O_RDONLY).unwrap();
     assert_eq!(fd, 3);
     close(fd).unwrap();

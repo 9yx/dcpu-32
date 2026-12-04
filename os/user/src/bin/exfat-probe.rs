@@ -665,13 +665,14 @@ fn check_fifo(create: bool) {
 
 fn check_read_times(create: bool) {
     use dcpu32_user::{
-        fstatat, preadv, readv, unlinkat,
+        fstatat, preadv, readv, truncate, unlinkat,
         time::{clock_settime, CLOCK_REALTIME},
     };
 
     let path: &[u8] = if stat(b"/storage/data/hello").is_ok() { b"/storage/data" } else { b"/" };
     let dir = open(path, O_RDONLY | O_DIRECTORY).unwrap();
     let name = b"read-times";
+    let empty = b"open-empty-times";
     let now = 1_700_000_000i64;
     let at = |seconds| Timespec::new(now + seconds, 0);
     let set_clock = |seconds| clock_settime(CLOCK_REALTIME, at(seconds)).unwrap();
@@ -680,11 +681,21 @@ fn check_read_times(create: bool) {
         let file = openat(dir, name, O_RDONLY, 0).unwrap();
         let before = fstat(file).unwrap();
         assert_eq!(before.st_atim, at(20));
+        assert_eq!(before.st_mtim, at(28));
+        assert_eq!(before.st_ctim.tv_sec, at(28).tv_sec);
         set_clock(40);
         assert_eq!(pread(file, &mut [0], 1), Ok(0));
-        assert_eq!(pread(file, &mut [0], 0), Ok(1));
+        let mut contents = [0];
+        assert_eq!(pread(file, &mut contents, 0), Ok(1));
+        assert_eq!(&contents, b"x");
         assert_eq!(fstat(file).unwrap(), before);
         close(file).unwrap();
+        let persisted = fstatat(dir, empty, 0).unwrap();
+        assert_eq!(persisted.st_size, 0);
+        assert_eq!(persisted.st_mode & 0o7777, 0o6640);
+        assert_eq!(persisted.st_atim, at(36));
+        assert_eq!(persisted.st_mtim, at(48));
+        assert_eq!(persisted.st_ctim.tv_sec, at(48).tv_sec);
         close(dir).unwrap();
         return;
     }
@@ -730,6 +741,24 @@ fn check_read_times(create: bool) {
     assert_eq!(after.st_atim, at(20));
     assert_eq!(after.st_mtim, written.st_mtim);
     assert_eq!(after.st_ctim, written.st_ctim);
+
+    set_clock(24);
+    ftruncate(file, 1).unwrap();
+    let resized = fstat(file).unwrap();
+    assert_eq!(resized.st_size, 1);
+    assert_eq!(resized.st_atim, after.st_atim);
+    assert_eq!(resized.st_mtim, at(24));
+    assert_eq!(resized.st_ctim.tv_sec, at(24).tv_sec);
+    assert_eq!(lseek(file, 0, dcpu32_user::SEEK_CUR), Ok(1));
+
+    set_clock(28);
+    let pathname: &[u8] = if path == b"/" { b"/read-times" } else { b"/storage/data/read-times" };
+    truncate(pathname, 1).unwrap();
+    let resized = fstat(file).unwrap();
+    assert_eq!(resized.st_size, 1);
+    assert_eq!(resized.st_atim, after.st_atim);
+    assert_eq!(resized.st_mtim, at(28));
+    assert_eq!(resized.st_ctim.tv_sec, at(28).tv_sec);
     close(file).unwrap();
 
     let detached = b"read-times-detached";
@@ -737,12 +766,43 @@ fn check_read_times(create: bool) {
     unlinkat(dir, detached, 0).unwrap();
     let before = fstat(file).unwrap();
     assert_eq!(before.st_nlink, 0);
-    set_clock(24);
+    set_clock(32);
     assert_eq!(read(file, &mut [0]), Ok(0));
     let after = fstat(file).unwrap();
-    assert_eq!(after.st_atim, at(24));
+    assert_eq!(after.st_atim, at(32));
     assert_eq!(after.st_mtim, before.st_mtim);
     assert_eq!(after.st_ctim, before.st_ctim);
+    close(file).unwrap();
+
+    set_clock(36);
+    let file = openat(dir, empty, O_CREAT | O_EXCL | O_RDWR, 0o640).unwrap();
+    fchmod(file, 0o4640).unwrap();
+    let before = fstat(file).unwrap();
+    assert_eq!(before.st_mode & 0o7777, 0o4640);
+    close(file).unwrap();
+    set_clock(40);
+    let file = openat(dir, empty, O_WRONLY | O_TRUNC, 0).unwrap();
+    let after = fstat(file).unwrap();
+    assert_eq!(after.st_size, 0);
+    assert_eq!(after.st_atim, before.st_atim);
+    assert_eq!(after.st_mtim, at(40));
+    assert_eq!(after.st_ctim.tv_sec, at(40).tv_sec);
+    assert_eq!((after.st_mode, after.st_uid, after.st_gid), (before.st_mode, before.st_uid, before.st_gid));
+
+    set_clock(44);
+    assert_eq!(write(file, b"x"), Ok(1));
+    fchmod(file, 0o6640).unwrap();
+    let before = fstat(file).unwrap();
+    assert_eq!(before.st_size, 1);
+    set_clock(48);
+    close(openat(dir, empty, O_WRONLY | O_TRUNC, 0).unwrap()).unwrap();
+    let after = fstat(file).unwrap();
+    assert_eq!(after.st_size, 0);
+    assert_eq!(after.st_atim, before.st_atim);
+    assert_eq!(after.st_mtim, at(48));
+    assert_eq!(after.st_ctim.tv_sec, at(48).tv_sec);
+    assert_eq!((after.st_mode, after.st_uid, after.st_gid), (before.st_mode, before.st_uid, before.st_gid));
+    assert_eq!(lseek(file, 0, dcpu32_user::SEEK_CUR), Ok(1));
     close(file).unwrap();
     close(dir).unwrap();
 }

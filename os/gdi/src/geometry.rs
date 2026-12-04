@@ -71,7 +71,7 @@ impl Rect {
         )
     }
 
-    pub(crate) fn area(self) -> u64 {
+    pub fn area(self) -> u64 {
         if self.is_empty() {
             return 0;
         }
@@ -113,7 +113,8 @@ pub enum MapMode {
 }
 
 impl MapMode {
-    pub(crate) const fn from_code(code: u32) -> Result<Self, Error> {
+    /// Decode a Windows mapping mode number.
+    pub const fn from_code(code: u32) -> Result<Self, Error> {
         Ok(match code {
             1 => Self::Text,
             2 => Self::LoMetric,

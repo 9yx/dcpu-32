@@ -4,21 +4,25 @@
 use dcpu32_os_abi::{IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
     copy_from_caller, copy_to_caller,
-    ninep::{FrameSink, GraphicsExport, Session, HGC_STRIDE},
+    ninep::{ChildLayers, FrameSink, GraphicsExport, Session, HGC_STRIDE, USER_CLIPBOARD_PAINT_MAX},
     receive, reply,
     time::monotonic_micros,
-    EIO, EPERM, GRAPHICS_PROCESS_RESET,
+    EAGAIN, EIO, EPERM, GRAPHICS_PROCESS_RESET,
 };
 
 dcpu32_user::entry!(run);
 
 const REGISTER_BASE: usize = 0xffff_4000;
+const KEYBOARD_DATA: *const u32 = (REGISTER_BASE + 0x100) as *const u32;
+const POINTER_WARP: *mut u32 = (REGISTER_BASE + 0x104) as *mut u32;
+const SPEAKER_BASE: usize = 0xffff_5000;
 const PAGE_BASE: usize = 0xfffe_0000;
 const PAGE_BYTES: usize = 0x8000;
 const BANK_BYTES: usize = 0x2000;
 const EINVAL: u32 = 22;
 const GRAPHICS: u32 = 0x02;
 const VIDEO: u32 = 0x08;
+const INITIAL_MODE: u32 = GRAPHICS | VIDEO;
 const BLINK: u32 = 0x20;
 const PAGE_ONE: u32 = 0x80;
 const PRINTER_DATA: usize = 0x3bc;
@@ -28,10 +32,38 @@ const SELECT_AND_RELEASE_INIT: u32 = 0x0c;
 const STROBE: u32 = 1;
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()
     .with_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME));
+static mut GPI_FONT_STORAGE: [u8; 512 * 1024] = [0; 512 * 1024];
 static mut FONT_STORAGE: [u8; 256 * 1024] = [0; 256 * 1024];
 static mut MESSAGE_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
 static mut CLIPBOARD_STORAGE: [u8; 64 * 1024] = [0; 64 * 1024];
 static mut CLIPBOARD_STAGING: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut CHILD_LAYERS: ChildLayers = ChildLayers::new();
+static mut CLIPBOARD_PAINT: [u8; USER_CLIPBOARD_PAINT_MAX] = [0; USER_CLIPBOARD_PAINT_MAX];
+// The service entry point runs once and owns the session and its backing buffers.
+// Constructing the session here keeps its state and builder temporaries off the guest stack.
+static mut GRAPHICS_SESSION: Session<GraphicsExport<'static, Hercules>> = Session::new(
+    GraphicsExport::new(Hercules { mode: INITIAL_MODE }, monotonic_micros)
+        .with_timer_clock(monotonic_micros)
+        .with_child_layers(unsafe { &mut *core::ptr::addr_of_mut!(CHILD_LAYERS) })
+        .with_entropy(entropy::fill)
+        .with_terminal_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME))
+        .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) })
+        .with_gre_segments(dcpu32_user::SharedRam::allocate)
+        .with_sysmem(dcpu32_user::SharedRam::allocate)
+        .with_system_menu_trees(dcpu32_user::SharedRam::allocate)
+        .with_fonts(unsafe { &mut *core::ptr::addr_of_mut!(FONT_STORAGE) })
+        .with_gpi_fonts(unsafe { &mut *core::ptr::addr_of_mut!(GPI_FONT_STORAGE) })
+        .with_registered_messages(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_STORAGE) })
+        .with_clipboard(
+            unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STORAGE) },
+            unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STAGING) },
+        )
+        .with_clipboard_paint_storage(unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_PAINT) })
+        .with_parallel_port(send_parallel, reset_parallel)
+        .with_pointer_output(move_pointer)
+        .with_speaker(submit_speaker),
+    IO_BUFFER_MAX as u32,
+).with_local_page_grants();
 // CDMAGDA.DRV mode tables at 1:017A and 1:0186, followed by start address 0.
 const GRAPHICS_TIMING: [u8; 14] = [0x35, 0x2d, 0x2e, 7, 0x5b, 2, 0x57, 0x57, 2, 3, 0, 0, 0, 0];
 const TEXT_TIMING: [u8; 14] = [
@@ -52,13 +84,11 @@ impl Hercules {
         unsafe { Self::register_address(port).write_volatile(value) }
     }
 
-    fn start() -> Self {
+    fn start() {
         Self::register(0x3bf, 3);
-        let mut display = Self { mode: 0 };
-        display.set_mode(GRAPHICS);
+        Self::register(0x3b8, INITIAL_MODE & !VIDEO);
         Self::program_timing(GRAPHICS_TIMING);
-        display.set_output_enabled(true);
-        display
+        Self::register(0x3b8, INITIAL_MODE);
     }
 
     fn program_timing(timing: [u8; 14]) {
@@ -95,6 +125,11 @@ fn wait_parallel_ready() -> Result<(), u32> {
     Err(EIO)
 }
 
+fn reset_parallel() {
+    Hercules::register(PRINTER_CONTROL, SELECT_AND_RELEASE_INIT & !4);
+    Hercules::register(PRINTER_CONTROL, SELECT_AND_RELEASE_INIT);
+}
+
 fn send_parallel(bytes: &[u8]) -> Result<usize, u32> {
     if bytes.is_empty() {
         return Ok(0);
@@ -114,6 +149,10 @@ fn send_parallel(bytes: &[u8]) -> Result<usize, u32> {
 }
 
 impl FrameSink for Hercules {
+    fn mouse_present(&self) -> bool {
+        unsafe { POINTER_WARP.read_volatile() != 0 }
+    }
+
     fn stage(&mut self, mut offset: usize, mut input: &[u8]) {
         let back_page = usize::from(self.mode & PAGE_ONE == 0);
         let page = PAGE_BASE + back_page * PAGE_BYTES;
@@ -157,26 +196,31 @@ impl FrameSink for Hercules {
     }
 }
 
+fn submit_speaker(first: u32, second: u32) -> Result<(), u32> {
+    let staging = SPEAKER_BASE as *mut u32;
+    let command = (SPEAKER_BASE + 4) as *mut u32;
+    // The image maps the speaker registers exclusively in this service.
+    unsafe {
+        if staging.read_volatile() == 0 {
+            return Err(EAGAIN);
+        }
+        staging.write_volatile(first);
+        command.write_volatile(second);
+    }
+    Ok(())
+}
+
+fn move_pointer(x: u16, y: u16) {
+    // The graphics role owns the register page and validates the screen position.
+    unsafe { POINTER_WARP.write_volatile(u32::from(x) | (u32::from(y) << 16)) }
+}
+
 #[path = "platform/entropy.rs"]
 mod entropy;
 
 fn run() -> i32 {
-    // The graphics service runs once per session and owns this storage.
-    let fonts = unsafe { &mut *core::ptr::addr_of_mut!(FONT_STORAGE) };
-    let messages = unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_STORAGE) };
-    let clipboard = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STORAGE) };
-    let staging = unsafe { &mut *core::ptr::addr_of_mut!(CLIPBOARD_STAGING) };
-    let export = GraphicsExport::new(Hercules::start(), || {
-        monotonic_micros().map(|micros| (micros / 1_000) as u32)
-    })
-        .with_entropy(entropy::fill)
-        .with_terminal_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME))
-        .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) })
-        .with_fonts(fonts)
-        .with_registered_messages(messages)
-        .with_clipboard(clipboard, staging)
-        .with_parallel_port(send_parallel);
-    let mut session = Session::new(export, IO_BUFFER_MAX as u32);
+    Hercules::start();
+    let session = unsafe { &mut *core::ptr::addr_of_mut!(GRAPHICS_SESSION) };
     let mut input = [0; IO_BUFFER_MAX];
     let mut output = [0; IO_BUFFER_MAX];
     while let Some((caller, [request, origin, _, capacity])) = receive() {
@@ -196,6 +240,33 @@ fn run() -> i32 {
                             return Err(EINVAL);
                         }
                         session.export_mut().reset_process(process);
+                        output[0] = 0;
+                        return Ok(1);
+                    }
+                    if origin == 0 && input == [0] {
+                        loop {
+                            let word = unsafe { KEYBOARD_DATA.read_volatile() };
+                            if word == 0 {
+                                break;
+                            }
+                            let export = session.export_mut();
+                            let result = if word & (1 << 31) != 0 {
+                                export.enqueue_hardware_pointer(
+                                    (word & 0x3ff) as u16,
+                                    ((word >> 10) & 0x1ff) as u16,
+                                    ((word >> 19) & 7) as u8,
+                                    ((word >> 22) & 7) as u8,
+                                )
+                            } else {
+                                let [virtual_key, scan, modifiers, _] = word.to_le_bytes().map(u32::from);
+                                export.enqueue_hardware_key(virtual_key, scan, modifiers)
+                            };
+                            // Physical devices cannot retry an edge. Drain the level IRQ.
+                            match result {
+                                Ok(()) | Err(EAGAIN) => (),
+                                Err(error) => return Err(error),
+                            }
+                        }
                         output[0] = 0;
                         return Ok(1);
                     }

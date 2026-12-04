@@ -93,6 +93,13 @@ impl FontHandle {
     pub const SYSTEM: Self = Self::from_stock(StockFont::System);
     pub const DEVICE_DEFAULT: Self = Self::from_stock(StockFont::DeviceDefault);
 
+    pub const fn from_stock_index(index: u32) -> Option<Self> {
+        match StockFont::from_index(index) {
+            Some(stock) => Some(Self::from_stock(stock)),
+            None => None,
+        }
+    }
+
     pub(crate) const fn from_stock(stock: StockFont) -> Self {
         Self(STOCK_FONT_BASE + stock.offset() as u32)
     }
@@ -324,12 +331,12 @@ pub(crate) struct State {
     pub(crate) justification: Justification,
     pub(crate) brush_origin: Point,
     pub(crate) raster_colors: RasterColors,
-    hercules_brush: bool,
+    pub(crate) hercules_brush: bool,
     abort_procedure: Option<AbortProcedure>,
 }
 
 impl State {
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         bitmap: None,
         pen: PenHandle::BLACK,
         brush: BrushHandle::WHITE,
@@ -510,9 +517,12 @@ impl Size {
 pub struct Gdi<'a> {
     next_handle: u32,
     contexts: [Option<Entry<Context>>; MAX_CONTEXTS],
+    cached_views: [Option<(DcHandle, DcHandle)>; MAX_CONTEXTS],
     saved: [Option<SavedState>; MAX_SAVED],
     saved_visible: [Option<SavedVisibility>; MAX_SAVED],
     bitmaps: [Option<Entry<Bitmap<'a>>>; MAX_BITMAPS],
+    mono_workspace: Option<&'a mut [u8]>,
+    pub(crate) snapshot_workspace: Option<&'a mut [u32]>,
     pub(crate) stock_bitmap_bits: [u8; 2],
     brushes: [Option<Entry<BrushObject>>; MAX_OBJECTS],
     pens: [Option<Entry<LogPen>>; MAX_OBJECTS],
@@ -527,10 +537,13 @@ impl<'a> Gdi<'a> {
     pub const fn new() -> Self {
         Self {
             next_handle: 10,
+            cached_views: [None; MAX_CONTEXTS],
             contexts: [const { None }; MAX_CONTEXTS],
             saved: [const { None }; MAX_SAVED],
             saved_visible: [const { None }; MAX_SAVED],
             bitmaps: [const { None }; MAX_BITMAPS],
+            mono_workspace: None,
+            snapshot_workspace: None,
             stock_bitmap_bits: [0; 2],
             brushes: [const { None }; MAX_OBJECTS],
             pens: [const { None }; MAX_OBJECTS],
@@ -542,6 +555,26 @@ impl<'a> Gdi<'a> {
         }
     }
 
+    /// Install or take back the caller-owned buffer for temporary monochrome drawing.
+    pub fn replace_mono_workspace(
+        &mut self,
+        workspace: Option<&'a mut [u8]>,
+    ) -> Option<&'a mut [u8]> {
+        core::mem::replace(&mut self.mono_workspace, workspace)
+    }
+
+    /// Install or take back the caller-owned pixel buffer for surface snapshots.
+    pub fn replace_snapshot_workspace(
+        &mut self,
+        workspace: Option<&'a mut [u32]>,
+    ) -> Option<&'a mut [u32]> {
+        core::mem::replace(&mut self.snapshot_workspace, workspace)
+    }
+
+    pub fn selected_font_handle(&self, dc: DcHandle) -> Result<Option<FontHandle>, Error> {
+        Ok(self.state(dc)?.font)
+    }
+
     pub fn create_bitmap(
         &mut self,
         width: u32,
@@ -549,6 +582,28 @@ impl<'a> Gdi<'a> {
         storage: &'a mut [u32],
     ) -> Result<BitmapHandle, Error> {
         self.add_bitmap(BitmapInfo::new(width, height, 32)?, storage)
+    }
+
+    /// Register a temporary monochrome bitmap, retaining the workspace on allocation failure.
+    /// Reclaim it via `delete_packed_bitmap` after deselecting the bitmap.
+    pub fn create_scratch_mono_bitmap(
+        &mut self,
+        width: u32,
+        height: u32,
+        scratch: &mut Option<&'a mut [u8]>,
+    ) -> Result<BitmapHandle, Error> {
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(Error::InvalidParameter);
+        }
+        let info = BitmapInfo::new(width, height, 1)?;
+        let length = info.packed_len()?;
+        if scratch.as_ref().is_none_or(|bytes| bytes.len() < length) {
+            return Err(Error::ScratchTooSmall);
+        }
+        if self.next_handle >= STOCK_FONT_BASE || self.bitmaps.iter().all(Option::is_some) {
+            return Err(Error::Capacity);
+        }
+        self.create_packed_bitmap_indirect(info, scratch.take().unwrap())
     }
 
     pub(crate) fn add_bitmap(
@@ -814,8 +869,8 @@ impl<'a> Gdi<'a> {
             8 => Object::Pen(PenHandle::NULL),
             // OEM initializes the unnamed slot with a second null pen.
             9 => Object::Pen(PenHandle::OEM_SPARE_NULL),
-            index => match StockFont::from_index(index) {
-                Some(stock) => Object::Font(FontHandle::from_stock(stock)),
+            index => match FontHandle::from_stock_index(index) {
+                Some(font) => Object::Font(font),
                 None => return None,
             },
         })
@@ -896,8 +951,22 @@ impl<'a> Gdi<'a> {
         output: ContextOutput,
         bitmap: Option<BitmapHandle>,
     ) -> Result<DcHandle, Error> {
-        self.check_context_capacity()?;
-        let visible_handle = RegionHandle(self.next_handle + 1);
+        self.allocate_context(metrics, profile, output, bitmap, None)
+    }
+
+    fn allocate_context(
+        &mut self,
+        metrics: Option<DeviceMetrics>,
+        profile: DeviceProfile,
+        output: ContextOutput,
+        bitmap: Option<BitmapHandle>,
+        reused: Option<DcHandle>,
+    ) -> Result<DcHandle, Error> {
+        if reused.is_none() {
+            self.check_context_capacity()?;
+        }
+        let dc = reused.unwrap_or(DcHandle(self.next_handle));
+        let visible_handle = RegionHandle(dc.0 + 1);
         let bounds = default_visible_bounds(&self.bitmaps, output, bitmap)?;
         let mut state = State::DEFAULT;
         state.bitmap = bitmap;
@@ -915,9 +984,12 @@ impl<'a> Gdi<'a> {
             locked: None,
             suspended: false,
         };
-        let dc = insert(&mut self.next_handle, &mut self.contexts, context)?;
-        self.next_handle += 1;
-        Ok(DcHandle(dc))
+        let vacant = self.contexts.iter_mut().find(|slot| slot.is_none()).ok_or(Error::Capacity)?;
+        *vacant = Some(Entry { id: dc.0, value: context });
+        if reused.is_none() {
+            self.next_handle += 2;
+        }
+        Ok(dc)
     }
 
     fn check_context_capacity(&self) -> Result<(), Error> {
@@ -941,6 +1013,11 @@ impl<'a> Gdi<'a> {
             return Err(Error::InUse);
         }
         self.contexts[index] = None;
+        for cached in &mut self.cached_views {
+            if cached.is_some_and(|(display, _)| display == dc) {
+                *cached = None;
+            }
+        }
         self.discard_saved(dc, i32::MIN);
         self.discard_visible(dc);
         Ok(())
@@ -966,11 +1043,16 @@ impl<'a> Gdi<'a> {
         Ok(level)
     }
 
-    /// A positive index is absolute. A negative index is relative to the latest save.
+    /// Positive levels are absolute, negative levels are relative, and zero unwinds all saves.
     pub fn restore_dc(&mut self, dc: DcHandle, index: i32) -> Result<(), Error> {
         let dc_index = self.context_index(dc)?;
         let context = &mut self.contexts[dc_index].as_mut().unwrap().value;
-        let level = if index < 0 {
+        let level = if index == 0 {
+            if context.save_level == 0 {
+                return Ok(());
+            }
+            1
+        } else if index < 0 {
             context.save_level + index + 1
         } else {
             index

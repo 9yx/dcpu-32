@@ -34,6 +34,7 @@ typedef unsigned int speed_t;
 #define IXON 16U
 #define IXANY 32U
 #define IXOFF 64U
+#define INPCK 128U
 
 #define OPOST 1U
 #define ONLCR 2U

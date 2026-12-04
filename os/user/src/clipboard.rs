@@ -1,6 +1,7 @@
 use crate::{session_windows::MAX_WINDOWS, EAGAIN, EINVAL, ENOENT, ENOSPC};
 
 const FORMATS: usize = 32;
+pub const CF_OWNERDISPLAY: u32 = 0x80;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClipboardOwner {
@@ -11,7 +12,12 @@ pub struct ClipboardOwner {
 pub(crate) const WM_RENDERFORMAT: u32 = 0x0305;
 pub(crate) const WM_DESTROYCLIPBOARD: u32 = 0x0307;
 pub(crate) const WM_DRAWCLIPBOARD: u32 = 0x0308;
+pub(crate) const WM_PAINTCLIPBOARD: u32 = 0x0309;
+pub(crate) const WM_VSCROLLCLIPBOARD: u32 = 0x030a;
+pub(crate) const WM_SIZECLIPBOARD: u32 = 0x030b;
+pub(crate) const WM_ASKCBFORMATNAME: u32 = 0x030c;
 pub(crate) const WM_CHANGECBCHAIN: u32 = 0x030d;
+pub(crate) const WM_HSCROLLCLIPBOARD: u32 = 0x030e;
 
 pub(crate) struct ClipboardViewers {
     entries: [Option<ClipboardOwner>; MAX_WINDOWS],
@@ -33,19 +39,41 @@ impl ClipboardViewers {
 
     pub(crate) fn add(
         &mut self, viewer: ClipboardOwner, notify: impl FnOnce() -> Result<(), u32>,
-    ) -> Result<(Option<ClipboardOwner>, bool), u32> {
+    ) -> Result<Option<ClipboardOwner>, u32> {
         if let Some(index) = self.position(viewer) {
-            return Ok((self.next(index), false));
+            return Ok(self.next(index));
         }
-        if self.len == self.entries.len() {
+        self.register(viewer, |_| notify())
+    }
+
+    /// Return the old head even when it is this same window.
+    pub(crate) fn register(
+        &mut self, viewer: ClipboardOwner,
+        repair: impl FnOnce(Option<(ClipboardOwner, u32)>) -> Result<(), u32>,
+    ) -> Result<Option<ClipboardOwner>, u32> {
+        let index = self.position(viewer);
+        if index.is_none() && self.len == self.entries.len() {
             return Err(ENOSPC);
         }
-        notify()?;
+        let link = index.and_then(|index| {
+            let predecessor = self.entries[index.checked_sub(1)?]?;
+            Some((predecessor, self.next(index).map_or(0, |next| next.window)))
+        });
+        repair(link)?;
         let previous = self.head();
-        self.entries.copy_within(..self.len, 1);
+        self.entries.copy_within(..index.unwrap_or(self.len), 1);
         self.entries[0] = Some(viewer);
-        self.len += 1;
-        Ok((previous, true))
+        self.len += usize::from(index.is_none());
+        Ok(previous)
+    }
+
+    pub(crate) fn clear(&mut self, mut cancel: impl FnMut(ClipboardOwner)) -> Option<ClipboardOwner> {
+        let previous = self.head();
+        for entry in &mut self.entries[..self.len] {
+            cancel(entry.take().unwrap());
+        }
+        self.len = 0;
+        previous
     }
 
     pub(crate) fn remove(
@@ -107,6 +135,32 @@ mod viewer_tests {
     use super::*;
 
     #[test]
+    fn registering_an_existing_viewer_returns_the_previous_head_and_repairs_its_old_link() {
+        let mut chain = ClipboardViewers::new();
+        let viewer = |window| ClipboardOwner { process: window, window };
+        let [first, second, third] = [viewer(1), viewer(2), viewer(3)];
+        for item in [third, second, first] {
+            chain.add(item, || Ok(())).unwrap();
+        }
+        assert_eq!(chain.register(second, |_| Err(ENOSPC)), Err(ENOSPC));
+        assert_eq!(chain.head(), Some(first));
+        assert_eq!(chain.successor(first), Some(second));
+        assert_eq!(chain.register(second, |repair| {
+            assert_eq!(repair, Some((first, third.window)));
+            Ok(())
+        }), Ok(Some(first)));
+        assert_eq!(chain.head(), Some(second));
+        assert_eq!(chain.successor(second), Some(first));
+        assert_eq!(chain.successor(first), Some(third));
+        assert_eq!(chain.successor(third), None);
+        assert_eq!(chain.register(second, |repair| {
+            assert_eq!(repair, None);
+            Ok(())
+        }), Ok(Some(second)));
+        assert_eq!(chain.successor(second), Some(first));
+    }
+
+    #[test]
     fn discarding_a_process_notifies_only_surviving_predecessors() {
         let mut chain = ClipboardViewers::new();
         let viewer = |window| ClipboardOwner {
@@ -129,7 +183,7 @@ mod viewer_tests {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Entry {
     format: u32,
     start: usize,
@@ -155,9 +209,9 @@ pub(crate) struct Clipboard<'a> {
 }
 
 impl<'a> Clipboard<'a> {
-    pub(crate) fn new(committed: &'a mut [u8], staging: &'a mut [u8]) -> Self {
+    pub(crate) const fn new(committed: &'a mut [u8], staging: &'a mut [u8]) -> Self {
         Self {
-            entries: [Entry::default(); FORMATS],
+            entries: [Entry { format: 0, start: 0, len: 0, deferred: false }; FORMATS],
             count: 0,
             committed,
             staging,
@@ -169,6 +223,10 @@ impl<'a> Clipboard<'a> {
 
     pub(crate) fn owner(&self) -> Option<ClipboardOwner> {
         self.owner
+    }
+
+    pub(crate) fn owner_display(&self) -> Option<ClipboardOwner> {
+        self.owner.filter(|_| self.index(CF_OWNERDISPLAY).is_some())
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -195,7 +253,7 @@ impl<'a> Clipboard<'a> {
         let mut count = 0;
         for index in 0..self.count {
             let entry = self.entries[index];
-            if !entry.deferred {
+            if !entry.deferred && entry.format != CF_OWNERDISPLAY {
                 self.entries[count] = entry;
                 count += 1;
             }
@@ -228,6 +286,9 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn defer(&mut self, format: u32) -> Result<(), u32> {
+        if format == CF_OWNERDISPLAY {
+            return Err(EINVAL);
+        }
         self.begin(format, 0)?;
         let index = self.index(format).unwrap();
         self.entries[index].deferred = true;
@@ -235,7 +296,9 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn begin(&mut self, format: u32, len: usize) -> Result<(), u32> {
-        if format == 0 || self.upload.is_some() {
+        if format == 0 || self.upload.is_some()
+            || format == CF_OWNERDISPLAY && (len != 0 || self.owner.is_none())
+        {
             return Err(EINVAL);
         }
         let index = self.index(format).unwrap_or(self.count);
@@ -297,5 +360,32 @@ impl<'a> Clipboard<'a> {
         self.used += upload.len;
         self.committed[start..self.used].copy_from_slice(&self.staging[..upload.len]);
         self.entries[upload.index] = Entry { format: upload.format, start, len: upload.len, deferred: false };
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn owner_display_expires_when_its_process_resets() {
+        let mut committed = [0; 8];
+        let mut staging = [0; 8];
+        let mut clipboard = Clipboard::new(&mut committed, &mut staging);
+        let owner = ClipboardOwner { process: 10, window: 2 };
+        assert_eq!(clipboard.begin(CF_OWNERDISPLAY, 0), Err(EINVAL));
+        clipboard.empty(Some(owner));
+        assert_eq!(clipboard.begin(CF_OWNERDISPLAY, 1), Err(EINVAL));
+        assert_eq!(clipboard.defer(CF_OWNERDISPLAY), Err(EINVAL));
+        clipboard.begin(CF_OWNERDISPLAY, 0).unwrap();
+        clipboard.begin(1, 3).unwrap();
+        clipboard.upload(b"abc").unwrap();
+        assert_eq!(clipboard.owner_display(), Some(owner));
+        assert_eq!(clipboard.reset_process(20), None);
+        assert_eq!(clipboard.reset_process(10), Some(true));
+        assert_eq!(clipboard.owner_display(), None);
+        assert_eq!(clipboard.data(CF_OWNERDISPLAY), Err(ENOENT));
+        assert_eq!(clipboard.next_format(0), 1);
+        assert_eq!(clipboard.data(1), Ok(b"abc".as_slice()));
     }
 }

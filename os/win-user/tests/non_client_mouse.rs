@@ -159,8 +159,11 @@ fn caption_menu_and_capture_keep_32_bit_coordinates_and_separate_message_ids() {
             (Some(hwnd), expected, hit as u32, point)
         );
     }
-    user.post_mouse(WM_MOUSEMOVE, Point::new(70_099, 80_062), 0)
-        .unwrap();
+    let right_border = Point::new(70_099, 80_062);
+    user.post_mouse(WM_MOUSEMOVE, right_border, 0).unwrap();
+    let message = read_mouse(&mut user).unwrap();
+    assert_eq!((message.window, message.id, message.screen_point), (Some(hwnd), WM_MOUSEMOVE, right_border));
+    user.post_mouse(WM_MOUSEMOVE, Point::new(70_000, 80_062), 0).unwrap();
     assert_eq!(read_mouse(&mut user), None);
 
     user.set_capture(hwnd).unwrap();
@@ -208,6 +211,37 @@ fn synchronous_hit_test_skips_transparent_and_destroyed_candidates() {
         .unwrap();
     assert!(!user.is_window(top));
     assert_eq!(read_mouse(&mut user).unwrap().window, Some(bottom));
+}
+
+#[test]
+fn disabled_child_is_skipped_but_disabled_top_level_blocks_the_pointer() {
+    let mut user = User::new(200, 100);
+    let parent = make_window(
+        &mut user, b"Parent", Rect::new(10, 10, 140, 90), User::def_window_proc, 0,
+    );
+    let class = user.register_class(b"Child", Class { procedure: User::def_window_proc }).unwrap();
+    let child = user.create_window(WindowSpec {
+        class,
+        parent: Some(parent),
+        rect: Rect::new(0, 0, 40, 30),
+        title: b"",
+        visible: true,
+    }).unwrap();
+    let point = Point::new(20, 20);
+    assert_eq!(user.query_window_from_point_in(parent, point), Some(child));
+
+    user.enable_window(child, false).unwrap();
+    assert_eq!(user.query_window_from_point_in(parent, point), Some(parent));
+    user.post_mouse(WM_MOUSEMOVE, point, 0).unwrap();
+    assert_eq!(read_mouse(&mut user).unwrap().window, Some(parent));
+
+    user.enable_window(parent, false).unwrap();
+    assert_eq!(user.query_window_from_point_in(parent, point), Some(parent));
+    user.enable_window(child, true).unwrap();
+    assert_eq!(user.query_window_from_point_in(child, point), None);
+    assert_eq!(user.query_session_window_from_point_in(child, point, false), None);
+    user.post_mouse(WM_MOUSEMOVE, point, 0).unwrap();
+    assert_eq!(read_mouse(&mut user), None);
 }
 
 fn move_mouse(user: &mut User, raw: u32, expected: u32, point: Point) {
@@ -290,6 +324,70 @@ fn caption_move_previews_then_commits_parent_relative_geometry_once() {
     assert_eq!(user.get_capture(), None);
     assert_eq!(user.get_window_rect(child), Ok(preview));
     assert_eq!(user.window_data(child), Ok(1));
+}
+
+#[test]
+fn display_dispatch_copies_pixels_on_drag_commit_and_preserves_resize_damage() {
+    use dcpu32_gdi::{ColorRef, Gdi};
+
+    let mut user = User::new(100, 100);
+    let original = Rect::new(10, 10, 60, 67);
+    let window = make_window(&mut user, b"Drag", original, User::def_window_proc, WS_CAPTION);
+    let mut gdi = Gdi::new();
+    let mut pixels = [0; 100 * 100];
+    let bitmap = gdi.create_bitmap(100, 100, &mut pixels).unwrap();
+    let display = gdi.create_compatible_dc().unwrap();
+    gdi.select_bitmap(display, bitmap).unwrap();
+    let mouse = |user: &mut User, gdi: &mut Gdi<'_>, id, point| {
+        user.post_mouse(id, point, 0).unwrap();
+        let event = read_mouse(user).unwrap();
+        user.dispatch_message_on_display(event, gdi, display).unwrap();
+    };
+    let key = |user: &mut User, gdi: &mut Gdi<'_>, key| {
+        user.post_key(key, true).unwrap();
+        let event = user.peek_message(MessageFilter {
+            window: None, range: Some((WM_KEYDOWN, WM_KEYDOWN)),
+        }, true).unwrap();
+        user.dispatch_message_on_display(event, gdi, display).unwrap();
+    };
+    let source = user.client_to_screen(window, Point::new(2, 4)).unwrap();
+    let destination = Point::new(source.x + 12, source.y + 9);
+    gdi.set_pixel(display, source, ColorRef::WHITE).unwrap();
+    gdi.set_pixel(display, destination, ColorRef::BLACK).unwrap();
+    user.validate_rect(window, None).unwrap();
+    let start = Point::new(13, 14);
+    let end = Point::new(25, 23);
+    let moved = Rect::new(22, 19, 72, 76);
+    for commit in [false, true] {
+        mouse(&mut user, &mut gdi, WM_LBUTTONDOWN, start);
+        mouse(&mut user, &mut gdi, WM_MOUSEMOVE, end);
+        assert_eq!(user.window_move_outline(), Some(moved));
+        assert_eq!(user.get_window_rect(window), Ok(original));
+        assert_eq!(gdi.get_pixel(display, destination), Ok(ColorRef::BLACK));
+        if commit {
+            mouse(&mut user, &mut gdi, WM_LBUTTONUP, end);
+        } else {
+            key(&mut user, &mut gdi, 0x1b);
+            assert_eq!(user.get_window_rect(window), Ok(original));
+            assert_eq!(gdi.get_pixel(display, destination), Ok(ColorRef::BLACK));
+        }
+        assert_eq!(user.window_move_outline(), None);
+        assert_eq!(user.get_capture(), None);
+    }
+    assert_eq!(user.get_window_rect(window), Ok(moved));
+    assert_eq!(gdi.get_pixel(display, destination), Ok(ColorRef::WHITE));
+    assert_eq!(user.get_update_rect(window), Ok(None));
+
+    let client = user.get_client_rect(window).unwrap();
+    user.send_message(window, WM_SYSCOMMAND, SC_SIZE, 0).unwrap();
+    for code in [0x28, 0x28, 0x0d] {
+        key(&mut user, &mut gdi, code);
+    }
+    assert_eq!(user.get_window_rect(window), Ok(Rect::new(22, 19, 72, 84)));
+    assert_eq!(gdi.get_pixel(display, destination), Ok(ColorRef::WHITE));
+    assert_eq!(user.get_update_rect(window), Ok(Some(Rect::new(
+        0, client.bottom, client.right, client.bottom + 8,
+    ))));
 }
 
 #[test]
@@ -453,4 +551,28 @@ fn already_queued_caption_release_finishes_the_move() {
     }
     assert_eq!(user.get_capture(), None);
     assert_eq!(user.get_window_rect(window), Ok(Rect::new(17, 14, 87, 94)));
+}
+
+#[test]
+fn hit_test_observes_driver_motion_before_message_stamps_adopt_it() {
+    let mut user = User::new(100, 80);
+    let at = Point::new(50, 40);
+    let previous = user.routed_mouse_position();
+    let window = make_window(&mut user, b"Input", Rect::new(0, 0, 90, 75),
+        |user, message| {
+            if message.id == WM_NCHITTEST {
+                assert_eq!(user.get_cursor_pos(), message.screen_point);
+                user.post_message(Message::application(WM_USER, 0, 0)).unwrap();
+                return HTCLIENT;
+            }
+            user.def_window_proc(message)
+        }, 0);
+    user.post_absolute_mouse(32768, 32768).unwrap();
+    assert_eq!(user.routed_mouse_position(), at);
+    let filter = MessageFilter { window: None, range: Some((WM_USER, WM_USER)) };
+    assert_eq!(user.peek_message(filter, true).unwrap().screen_point, previous);
+    assert_eq!(user.get_message_pos(), previous);
+    let motion = read_mouse(&mut user).unwrap();
+    assert_eq!((motion.window, motion.screen_point), (Some(window), at));
+    assert_eq!(user.get_message_pos(), at);
 }

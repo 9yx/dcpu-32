@@ -1,22 +1,151 @@
-use crate::{ENOENT, ENOSPC, EOVERFLOW, EPERM};
+use core::{cmp::Ordering, num::NonZeroU32};
 
-pub(crate) const MAX_WINDOWS: usize = 128;
+use crate::message_atoms::same_name;
+use crate::session_messages::SessionMessage;
+use crate::session_calls::{
+    USER_CLIENT_BOUNDS_RECORD_BYTES, USER_DESTROY_ORPHANED_CHILD, USER_PARENT_CLIENT_CHANGED, USER_RECOVER_DIALOG_OWNER,
+    USER_POPUP_OWNER_OPENED, USER_POPUP_OWNER_CLOSED,
+};
+use crate::{EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, EPERM};
+
+pub const USER_SESSION_WINDOW_LIMIT: usize = 128;
+pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
+pub const USER_WINDOW_CLASS_BYTES: usize = 32;
+pub const USER_CLASS_RECORD_BYTES: usize = USER_WINDOW_CLASS_BYTES + 1;
+pub const USER_CLASS_SNAPSHOT_CLEAR: u8 = 0;
+pub const USER_CLASS_SNAPSHOT_LIMIT: usize = 16;
+pub const USER_PROPERTY_ATOM_UPDATE: u8 = 0;
+pub const USER_PROPERTY_ATOM_PROCESS_LIMIT: usize = 32;
+const PROPERTY_ATOM_SLOTS: usize = 256;
+
+struct PropertyAtom {
+    process: u32,
+    window: u32,
+    len: u8,
+    name: [u8; u8::MAX as usize],
+}
+
+impl PropertyAtom {
+    fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.len)]
+    }
+}
+
+pub const USER_WINDOW_CAPTION_BYTES: usize = 96;
+
+#[derive(Clone, Copy)]
+struct DialogRecovery {
+    caller: Option<u32>,
+    pending_reply: Option<u32>,
+    focus: u32,
+    active: bool,
+}
 
 #[derive(Clone, Copy)]
 struct Window {
     id: u32,
     process: u32,
-    published: bool,
+    registration: Option<NonZeroU32>,
+    top_level: Option<TopLevelOrder>,
+    structural_parent: Option<(u32, u32)>,
+    popup_owner: Option<(u32, u32)>,
+    popup_owner_visibility: Option<bool>,
+    sibling_order: u32,
+    parent_lost: bool,
+    client_bounds: Option<[i32; 4]>,
+    parent_client_changed: bool,
+    names: Option<WindowNames>,
+    pointer_bounds: Option<[i32; 4]>,
+    child_pointer_bounds: Option<[i32; 4]>,
+    modal_predecessor: Option<(u32, u32)>,
+    dialog_recovery: Option<DialogRecovery>,
+}
+
+impl Window {
+    fn is_published(&self) -> bool {
+        self.registration.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowLabels<'a> {
+    pub(crate) class: &'a [u8],
+    pub(crate) caption: &'a [u8],
+    pub(crate) raw_caption: &'a [u8],
+    pub(crate) custom_text: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WindowNames {
+    class: [u8; USER_WINDOW_CLASS_BYTES + 1],
+    caption: [u8; USER_WINDOW_CAPTION_BYTES + 1],
+    raw_caption: [u8; USER_WINDOW_CAPTION_BYTES],
+    caption_len: u8,
+    custom_text: bool,
+}
+
+impl WindowNames {
+    fn from_labels(labels: WindowLabels<'_>) -> Self {
+        let mut names = Self {
+            class: [0; USER_WINDOW_CLASS_BYTES + 1],
+            caption: [0; USER_WINDOW_CAPTION_BYTES + 1],
+            raw_caption: [0; USER_WINDOW_CAPTION_BYTES],
+            caption_len: labels.raw_caption.len() as u8,
+            custom_text: labels.custom_text,
+        };
+        names.class[..labels.class.len()].copy_from_slice(labels.class);
+        names.caption[..labels.caption.len()].copy_from_slice(labels.caption);
+        names.raw_caption[..labels.raw_caption.len()].copy_from_slice(labels.raw_caption);
+        names
+    }
+
+    fn matches(&self, class: Option<&[u8]>, caption: Option<&[u8]>) -> bool {
+        let matches = |field: &[u8], key: &[u8]| {
+            field.strip_prefix(key).is_some_and(|rest| rest.first() == Some(&0))
+        };
+        class.is_none_or(|key| matches(&self.class, key))
+            && caption.is_none_or(|key| !self.custom_text && matches(&self.caption, key))
+    }
+}
+
+pub(crate) struct WindowCandidate<'a> {
+    pub(crate) process: u32,
+    pub(crate) caption: Option<&'a [u8]>,
+}
+
+pub(crate) struct TopLevelUpdate<'a> {
+    pub(crate) tile_origin: Option<[i32; 2]>,
+    pub(crate) id: u32,
+    pub(crate) group: u32,
+    pub(crate) raise: bool,
+    pub(crate) labels: Option<WindowLabels<'a>>,
+    pub(crate) pointer_bounds: Option<[i32; 4]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TopLevelOrder {
+    tile_origin: Option<[i32; 2]>,
+    pub(crate) group: u32,
+    pub(crate) rank: u32,
 }
 
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
+    stack: [Option<usize>; MAX_WINDOWS],
     next: u32,
+    next_sibling_order: u32,
+    focus: Option<(u32, u32)>,
+    system_modal: Option<(u32, u32)>,
+    capture: Option<(u32, u32)>,
+    caret: Option<(u32, u32)>,
+    caret_position: [i32; 2],
+    property_atoms: [Option<PropertyAtom>; PROPERTY_ATOM_SLOTS],
+    classes: [Option<(u32, [u8; USER_CLASS_RECORD_BYTES])>; MAX_WINDOWS * 2],
 }
 
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
-        Self { windows: [None; MAX_WINDOWS], next: 1 }
+        Self { windows: [None; MAX_WINDOWS], stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None, capture: None, caret: None, caret_position: [0; 2], property_atoms: [const { None }; PROPERTY_ATOM_SLOTS], classes: [None; MAX_WINDOWS * 2] }
     }
 
     pub(crate) fn reserve(&mut self, process: u32) -> Result<u32, u32> {
@@ -26,51 +155,1267 @@ impl SessionWindows {
         let slot = self.windows.iter_mut().find(|slot| slot.is_none()).ok_or(ENOSPC)?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(EOVERFLOW)?;
-        *slot = Some(Window { id, process, published: false });
+        *slot = Some(Window { id, process, registration: None, top_level: None, structural_parent: None, popup_owner: None, popup_owner_visibility: None, sibling_order: 0, parent_lost: false, client_bounds: None, parent_client_changed: false, names: None, pointer_bounds: None, child_pointer_bounds: None, modal_predecessor: None, dialog_recovery: None });
         Ok(id)
     }
 
     pub(crate) fn publish(&mut self, id: u32) -> Result<(), u32> {
-        let window = self.windows.iter_mut().flatten().find(|window| window.id == id).ok_or(ENOENT)?;
-        window.published = true;
+        let index = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id))
+            .ok_or(ENOENT)?;
+        let process = self.windows[index].unwrap().process;
+        let registration = self.process_registration(process).unwrap_or_else(|| NonZeroU32::new(id).unwrap());
+        self.windows[index].as_mut().unwrap().registration = Some(registration);
         Ok(())
     }
 
     pub(crate) fn owns(&self, process: u32, id: u32) -> bool {
         self.windows.iter().flatten().any(|window| {
-            window.id == id && window.process == process && window.published
+            window.id == id && window.process == process && window.is_published()
         })
     }
 
+    pub(crate) fn set_structural_parent(
+        &mut self, process: u32, id: u32, parent: (u32, u32),
+    ) -> Result<(), u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        let parent = match parent {
+            (0, 0) => None,
+            (0, _) | (_, 0) => return Err(EINVAL),
+            parent if self.owns(parent.0, parent.1) => Some(parent),
+            _ => return Err(ENOENT),
+        };
+        let child = (process, id);
+        self.check_parent_chain(child, parent)?;
+        let index = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
+        if parent.is_some() && self.windows[index].unwrap().popup_owner.is_some() {
+            return Err(EINVAL);
+        }
+        self.apply_structural_parent(index, parent)
+    }
+
+    fn apply_structural_parent(&mut self, index: usize, parent: Option<(u32, u32)>) -> Result<(), u32> {
+        let window = self.windows[index].as_mut().unwrap();
+        if parent.is_some() && window.structural_parent != parent {
+            let order = self.next_sibling_order;
+            self.next_sibling_order = order.checked_add(1).ok_or(EOVERFLOW)?;
+            window.sibling_order = order;
+        }
+        window.structural_parent = parent;
+        window.child_pointer_bounds = None;
+        window.parent_client_changed = false;
+        window.parent_lost = false;
+        if parent.is_some() {
+            self.remove_top_level(index);
+        }
+        Ok(())
+    }
+
+    fn remove_top_level(&mut self, index: usize) {
+        let window = self.windows[index].as_mut().unwrap();
+        if window.top_level.take().is_some() {
+            window.names = None;
+            window.pointer_bounds = None;
+            if let Some(slot) = self.stack.iter_mut().find(|slot| **slot == Some(index)) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Replace the role of a window relation in one registry write.
+    pub(crate) fn replace_window_relation(
+        &mut self, process: u32, id: u32, related: (u32, u32), structural: bool,
+    ) -> Result<(), u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        let related = match related {
+            (0, 0) => None,
+            (0, _) | (_, 0) => return Err(EINVAL),
+            related if self.owns(related.0, related.1) => Some(related),
+            _ => return Err(ENOENT),
+        };
+        self.check_parent_chain((process, id), related)?;
+        let index = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
+        let parent = related.filter(|_| structural);
+        if self.windows[index].unwrap().structural_parent != parent {
+            self.apply_structural_parent(index, parent)?;
+        }
+        if structural && parent.is_none() {
+            self.remove_top_level(index);
+        }
+        let window = self.windows[index].as_mut().unwrap();
+        let owner = related.filter(|_| !structural);
+        if window.popup_owner != owner {
+            window.popup_owner = owner;
+            window.popup_owner_visibility = None;
+        }
+        window.parent_lost = false;
+        Ok(())
+    }
+
+    fn check_parent_chain(&self, child: (u32, u32), mut parent: Option<(u32, u32)>) -> Result<(), u32> {
+        for _ in 0..MAX_WINDOWS {
+            let Some(current) = parent else { return Ok(()) };
+            if current == child {
+                return Err(EINVAL);
+            }
+            parent = self.parent_or_owner(current);
+        }
+        Err(EINVAL)
+    }
+
+    pub(crate) fn set_popup_owner(&mut self, process: u32, id: u32, owner: (u32, u32)) -> Result<(), u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        let owner = match owner {
+            (0, 0) => None,
+            (0, _) | (_, 0) => return Err(EINVAL),
+            owner if self.owns(owner.0, owner.1) => Some(owner),
+            _ => return Err(ENOENT),
+        };
+        self.check_parent_chain((process, id), owner)?;
+        let popup = self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap();
+        if owner.is_some() && popup.structural_parent.is_some() {
+            return Err(EINVAL);
+        }
+        if popup.popup_owner != owner {
+            popup.popup_owner = owner;
+            popup.popup_owner_visibility = None;
+            popup.parent_lost = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn notify_popup_owner_visibility(&mut self, process: u32, id: u32, show: bool) -> Result<(), u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        for popup in self.windows.iter_mut().flatten().filter(|popup| {
+            popup.process != process && popup.popup_owner == Some((process, id))
+        }) {
+            popup.popup_owner_visibility = Some(show);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_popup_owner_visibility(&mut self, process: u32) -> Option<SessionMessage> {
+        let popup = self.windows.iter_mut().flatten().find(|popup| {
+            popup.process == process && popup.popup_owner_visibility.is_some() && !popup.parent_lost
+        })?;
+        let (owner_process, owner) = popup.popup_owner?;
+        let show = popup.popup_owner_visibility.take()?;
+        Some(SessionMessage {
+            process, window: popup.id,
+            id: if show { USER_POPUP_OWNER_OPENED } else { USER_POPUP_OWNER_CLOSED },
+            wparam: owner, lparam: owner_process as i32,
+        })
+    }
+
+    pub(crate) fn raise_child(&mut self, process: u32, id: u32) -> Result<(), u32> {
+        let window = self.windows.iter_mut().flatten().find(|window| {
+            window.id == id && window.process == process && window.is_published()
+        }).ok_or(EPERM)?;
+        if window.structural_parent.is_none() {
+            return Err(EINVAL);
+        }
+        let order = self.next_sibling_order;
+        self.next_sibling_order = order.checked_add(1).ok_or(EOVERFLOW)?;
+        window.sibling_order = order;
+        Ok(())
+    }
+
+    /// Compare back to front within one top-level tree. Descendants stay in their branch.
+    pub(crate) fn compare_branches(
+        &self, (left_depth, left_id, left_process): (usize, u32, u32),
+        (right_depth, right_id, right_process): (usize, u32, u32),
+    ) -> Ordering {
+        let mut left = (left_process, left_id);
+        let mut right = (right_process, right_id);
+        for _ in right_depth..left_depth {
+            left = self.structural_parent(left).unwrap_or(left);
+        }
+        for _ in left_depth..right_depth {
+            right = self.structural_parent(right).unwrap_or(right);
+        }
+        if left == right {
+            return left_depth.cmp(&right_depth);
+        }
+        let order = |(process, id)| self.windows.iter().flatten()
+            .find(|window| window.is_published() && (window.process, window.id) == (process, id))
+            .map_or(0, |window| window.sibling_order);
+        for _ in 0..left_depth.min(right_depth) {
+            let left_parent = self.structural_parent(left);
+            let right_parent = self.structural_parent(right);
+            if left_parent == right_parent {
+                return (order(left), left.1).cmp(&(order(right), right.1));
+            }
+            match (left_parent, right_parent) {
+                (Some(a), Some(b)) => (left, right) = (a, b),
+                _ => break,
+            }
+        }
+        left_id.cmp(&right_id)
+    }
+
+    pub(crate) fn publish_bounds(&mut self, process: u32, bytes: &[u8], pointer: bool) -> Result<(), u32> {
+        let (records, tail) = bytes.as_chunks::<USER_CLIENT_BOUNDS_RECORD_BYTES>();
+        if records.is_empty() || records.len() > MAX_WINDOWS || !tail.is_empty() {
+            return Err(EINVAL);
+        }
+        let decode = |record: &[u8; USER_CLIENT_BOUNDS_RECORD_BYTES]| {
+            let (id, rect) = record.split_at(4);
+            let id = u32::from_le_bytes(id.try_into().unwrap());
+            let bounds = core::array::from_fn(|i| i32::from_le_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+            (id, bounds)
+        };
+        for (index, record) in records.iter().enumerate() {
+            let (id, [left, top, right, bottom]) = decode(record);
+            if !self.owns(process, id) || pointer && !self.structural_parent((process, id))
+                .is_some_and(|parent| self.owns(parent.0, parent.1))
+            {
+                return Err(EPERM);
+            }
+            if left > right || top > bottom || records[..index].iter().any(|prior| prior[..4] == record[..4]) {
+                return Err(EINVAL);
+            }
+        }
+        for record in records {
+            let (id, bounds) = decode(record);
+            let window = self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap();
+            if pointer {
+                window.child_pointer_bounds = (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds);
+            } else if window.client_bounds.replace(bounds) != Some(bounds) {
+                for child in self.windows.iter_mut().flatten() {
+                    if child.process != process && child.structural_parent == Some((process, id)) {
+                        child.parent_client_changed = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_parent_client_notice(
+        &mut self, process: u32, can_read_bounds: bool,
+    ) -> Result<Option<(SessionMessage, [i32; 4])>, u32> {
+        let Some(index) = self.windows.iter().position(|window| window.is_some_and(|window| {
+            window.process == process && window.parent_client_changed && !window.parent_lost
+        })) else { return Ok(None) };
+        if !can_read_bounds {
+            return Err(EINVAL);
+        }
+        let window = self.windows[index].as_mut().unwrap();
+        window.parent_client_changed = false;
+        let child = window.id;
+        let Some((owner, parent)) = window.structural_parent else { return Ok(None) };
+        let Some(bounds) = self.windows.iter().flatten()
+            .find(|window| window.process == owner && window.id == parent && window.is_published())
+            .and_then(|window| window.client_bounds)
+        else { return Ok(None) };
+        Ok(Some((SessionMessage {
+            process, window: child, id: USER_PARENT_CLIENT_CHANGED, wparam: parent, lparam: owner as i32,
+        }, bounds)))
+    }
+
+    pub(crate) fn structural_parent(&self, child: (u32, u32)) -> Option<(u32, u32)> {
+        self.windows.iter().flatten()
+            .find(|window| window.is_published() && (window.process, window.id) == child)?
+            .structural_parent
+    }
+
+    pub(crate) fn parent_or_owner(&self, child: (u32, u32)) -> Option<(u32, u32)> {
+        let window = self.windows.iter().flatten()
+            .find(|window| window.is_published() && (window.process, window.id) == child)?;
+        window.structural_parent.or(window.popup_owner)
+    }
+
+    pub(crate) fn next_foreign_child(
+        &self, parent: (u32, u32), after: u32,
+    ) -> Option<(u32, u32)> {
+        self.windows.iter().flatten()
+            .filter(|window| window.is_published() && window.process != parent.0
+                && window.id > after && window.structural_parent == Some(parent))
+            .min_by_key(|window| window.id)
+            .map(|window| (window.process, window.id))
+    }
+
+    pub(crate) fn next_foreign_refresh_root(&self, caller: u32, after: u32) -> Option<(u32, u32)> {
+        self.windows.iter().flatten()
+            .filter(|window| window.is_published() && window.process != caller && window.id > after
+                && (window.top_level.is_some() || window.structural_parent
+                    .is_some_and(|(owner, parent)| owner != window.process && self.owns(owner, parent))))
+            .min_by_key(|window| window.id)
+            .map(|window| (window.process, window.id))
+    }
+
+    pub(crate) fn is_structural_descendant(
+        &self, ancestor: (u32, u32), mut child: (u32, u32),
+    ) -> bool {
+        if child == ancestor || !self.owns(ancestor.0, ancestor.1) {
+            return false;
+        }
+        for _ in 0..MAX_WINDOWS {
+            let Some(parent) = self.structural_parent(child) else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            child = parent;
+        }
+        false
+    }
+
+    fn first_published_window(&self, process: u32) -> Option<&Window> {
+        self.windows.iter().flatten().find(|window| window.process == process && window.is_published())
+    }
+
     pub(crate) fn first_published(&self, process: u32) -> Option<u32> {
-        self.windows.iter().flatten().find(|window| window.process == process && window.published)
+        self.first_published_window(process).map(|window| window.id)
+    }
+
+    pub(crate) fn process_registration(&self, process: u32) -> Option<NonZeroU32> {
+        self.first_published_window(process)?.registration
+    }
+
+    pub(crate) fn first_process(&self) -> Option<u32> {
+        self.windows.iter().flatten().next().map(|window| window.process)
+            .or_else(|| self.classes.iter().flatten().next().map(|&(process, _)| process))
+    }
+
+    pub(crate) fn replace_classes(&mut self, process: u32, bytes: &[u8]) -> Result<(), u32> {
+        let (records, tail) = bytes.as_chunks::<USER_CLASS_RECORD_BYTES>();
+        if !tail.is_empty() || records.len() > USER_CLASS_SNAPSHOT_LIMIT || records.iter().any(|entry| {
+            let len = usize::from(entry[0]);
+            len == 0 || len > USER_WINDOW_CLASS_BYTES || entry[1..=len].contains(&0)
+        }) {
+            return Err(EINVAL);
+        }
+        let available = |slot: &Option<(u32, [u8; USER_CLASS_RECORD_BYTES])>| {
+            slot.is_none_or(|(owner, _)| owner == process)
+        };
+        if self.classes.iter().filter(|slot| available(slot)).count() < records.len() {
+            return Err(ENOSPC);
+        }
+        let mut records = records.iter().copied();
+        for slot in self.classes.iter_mut().filter(|slot| available(slot)) {
+            *slot = records.next().map(|record| (process, record));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_property_atom(&mut self, process: u32, bytes: &[u8]) -> Result<(), u32> {
+        let (&[operation, a, b, c, d], name) = bytes.split_first_chunk::<5>().ok_or(EINVAL)?;
+        let window = u32::from_le_bytes([a, b, c, d]);
+        if operation > 1 || name.is_empty() || name.len() > u8::MAX as usize || name.contains(&0) {
+            return Err(EINVAL);
+        }
+        if !self.owns(process, window) {
+            return Err(EPERM);
+        }
+        let existing = self.property_atoms.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|atom| atom.window == window && same_name(atom.name(), name))
+        });
+        if let Some(slot) = existing {
+            if operation == 0 {
+                *slot = None;
+            }
+        } else if operation == 1 {
+            let owned = self.property_atoms.iter().flatten().filter(|atom| atom.process == process).count();
+            if owned >= USER_PROPERTY_ATOM_PROCESS_LIMIT {
+                return Err(ENOSPC);
+            }
+            // Every owner carries the first spelling, so it survives the first owner's exit.
+            let name = self.property_atom_name(name).unwrap_or(name);
+            let mut atom = PropertyAtom { process, window, len: name.len() as u8, name: [0; u8::MAX as usize] };
+            atom.name[..name.len()].copy_from_slice(name);
+            let slot = self.property_atoms.iter_mut().find(|slot| slot.is_none()).ok_or(ENOSPC)?;
+            *slot = Some(atom);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn known_property_atom(&self, name: &[u8]) -> bool {
+        self.property_atom_name(name).is_some()
+    }
+
+    pub(crate) fn property_atom_name(&self, name: &[u8]) -> Option<&[u8]> {
+        self.property_atoms.iter().flatten().map(PropertyAtom::name)
+            .find(|candidate| same_name(candidate, name))
+    }
+
+    pub(crate) fn known_class(&self, name: &[u8]) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        self.classes.iter().flatten().any(|(_, record)| &record[1..=usize::from(record[0])] == name)
+            || self.windows.iter().flatten().any(|window| {
+                window.names.as_ref().is_some_and(|labels| labels.matches(Some(name), None))
+            })
+    }
+
+    pub(crate) fn system_modal(&self) -> Option<(u32, u32)> {
+        self.system_modal
+    }
+
+    pub(crate) fn exchange_system_modal(
+        &mut self,
+        process: u32,
+        id: u32,
+        active: bool,
+    ) -> Result<Option<(u32, u32)>, u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        let previous = self.system_modal;
+        if active {
+            if previous.is_some_and(|(owner, _)| owner != process) {
+                return Err(EBUSY);
+            }
+            self.system_modal = Some((process, id));
+        } else if previous == Some((process, id)) {
+            self.system_modal = None;
+        } else {
+            return Ok(None);
+        }
+        Ok(previous)
+    }
+
+    pub(crate) fn replace_system_modal(
+        &mut self,
+        target: Option<(u32, u32)>,
+    ) -> Result<Option<(u32, u32)>, u32> {
+        if target.is_some_and(|(process, id)| !self.owns(process, id)) {
+            return Err(ENOENT);
+        }
+        Ok(core::mem::replace(&mut self.system_modal, target))
+    }
+
+    pub(crate) fn activate_system_modal(&mut self, process: u32, id: u32) -> Result<Option<(u32, u32)>, u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        let previous = self.system_modal;
+        self.system_modal = previous.map(|_| (process, id));
+        Ok(previous)
+    }
+
+    pub(crate) fn enter_dialog_system_modal(
+        &mut self, process: u32, id: u32,
+    ) -> Result<Option<(u32, u32)>, u32> {
+        let window = self.windows.iter_mut().flatten()
+            .find(|window| window.is_published() && window.process == process && window.id == id)
+            .ok_or(EPERM)?;
+        let previous = self.system_modal;
+        if let Some(previous) = previous.filter(|&window| window != (process, id)) {
+            window.modal_predecessor = Some(previous);
+            self.system_modal = Some((process, id));
+        }
+        Ok(previous)
+    }
+
+    pub(crate) fn leave_dialog_system_modal(&mut self, process: u32, id: u32) -> Result<Option<(u32, u32)>, u32> {
+        let window = self.windows.iter_mut().flatten()
+            .find(|window| window.is_published() && window.process == process && window.id == id)
+            .ok_or(EPERM)?;
+        let previous = window.modal_predecessor.take()
+            .filter(|&identity| identity != (process, id));
+        if self.system_modal == Some((process, id)) {
+            self.system_modal = previous.filter(|&(owner, window)| self.owns(owner, window));
+        }
+        self.splice_modal_predecessor((process, id), previous);
+        Ok(self.system_modal)
+    }
+
+    fn splice_modal_predecessor(&mut self, removed: (u32, u32), previous: Option<(u32, u32)>) {
+        for window in self.windows.iter_mut().flatten() {
+            if window.modal_predecessor == Some(removed) {
+                window.modal_predecessor = previous.filter(|&identity| identity != (window.process, window.id));
+            }
+        }
+    }
+
+    pub(crate) fn transfer_system_modal(
+        &mut self,
+        source: (u32, u32),
+        target: Option<(u32, u32)>,
+    ) -> Result<(u32, u32), u32> {
+        if !self.owns(source.0, source.1) {
+            return Err(EPERM);
+        }
+        if self.system_modal != Some(source) {
+            return Err(EAGAIN);
+        }
+        self.replace_system_modal(target)?;
+        Ok(source)
+    }
+
+    pub(crate) fn accepts_hardware_input(&self, process: u32) -> bool {
+        self.system_modal.is_none_or(|(owner, _)| owner == process)
+    }
+
+    pub(crate) fn focus(&self) -> Option<(u32, u32)> {
+        self.focus
+    }
+
+    pub(crate) fn update_focus(&mut self, process: u32, id: u32, focused: bool) -> Result<(), u32> {
+        if focused {
+            if !self.accepts_hardware_input(process) {
+                return Err(EBUSY);
+            }
+            if !self.owns(process, id) {
+                return Err(EPERM);
+            }
+            self.focus = Some((process, id));
+        } else if self.focus == Some((process, id)) {
+            self.focus = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(&self) -> Option<(u32, u32)> {
+        self.capture
+    }
+
+    pub(crate) fn update_capture(&mut self, process: u32, id: u32, captured: bool) -> Result<(), u32> {
+        if captured {
+            if !self.accepts_hardware_input(process) {
+                return Err(EBUSY);
+            }
+            if !self.owns(process, id) {
+                return Err(EPERM);
+            }
+            self.capture = Some((process, id));
+        } else if self.capture == Some((process, id)) {
+            self.capture = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn caret(&self) -> Option<(u32, u32)> {
+        self.caret
+    }
+
+    pub(crate) fn caret_position(&self) -> [i32; 2] {
+        self.caret_position
+    }
+
+    pub(crate) fn claim_caret(&mut self, process: u32, id: u32, position: [i32; 2]) -> Result<(), u32> {
+        if !self.owns(process, id) {
+            return Err(EPERM);
+        }
+        if position != self.caret_position {
+            return Err(EAGAIN);
+        }
+        self.caret = Some((process, id));
+        Ok(())
+    }
+
+    pub(crate) fn move_caret(&mut self, process: u32, id: u32, position: [i32; 2]) -> Result<(), u32> {
+        if self.caret != Some((process, id)) {
+            return Err(EPERM);
+        }
+        self.caret_position = position;
+        Ok(())
+    }
+
+    pub(crate) fn release_caret(&mut self, process: u32, id: u32) {
+        if self.caret == Some((process, id)) {
+            self.caret = None;
+        }
+    }
+
+    pub(crate) fn reset_caret_position(&mut self) {
+        self.caret_position = [0; 2];
+    }
+
+    pub(crate) fn replace_top_level<'a>(
+        &mut self, process: u32, order: impl Iterator<Item = Result<TopLevelUpdate<'a>, u32>>,
+    ) -> Result<(), u32> {
+        let mut next = [None; MAX_WINDOWS];
+        let mut labels = [None; MAX_WINDOWS];
+        let mut bounds = [None; MAX_WINDOWS];
+        let mut requested = [0; MAX_WINDOWS];
+        let mut requested_len = 0;
+        let mut moved = [false; MAX_WINDOWS];
+        for (rank, update) in order.enumerate() {
+            let TopLevelUpdate { id, group, raise, labels: update_labels, pointer_bounds, tile_origin } = update?;
+            let slot = self.windows.iter().position(|window| {
+                window.is_some_and(|window| window.id == id && window.process == process && window.is_published())
+            }).ok_or(EPERM)?;
+            if self.windows[slot].is_some_and(|window| window.structural_parent.is_some()) {
+                return Err(EINVAL);
+            }
+            if group > 3 || (tile_origin.is_some() && group != 0) || next[slot].is_some() || update_labels.is_some_and(|names| {
+                names.class.len() > USER_WINDOW_CLASS_BYTES || names.caption.len() > USER_WINDOW_CAPTION_BYTES
+                    || names.raw_caption.len() != names.caption.len()
+                    || names.class.contains(&0) || names.caption.contains(&0) || names.raw_caption.contains(&0)
+            }) {
+                return Err(EINVAL);
+            }
+            if pointer_bounds.is_some_and(|[left, top, right, bottom]| left >= right || top >= bottom) {
+                return Err(EINVAL);
+            }
+            next[slot] = Some(TopLevelOrder { group, rank: rank as u32, tile_origin });
+            labels[slot] = update_labels;
+            bounds[slot] = pointer_bounds;
+            requested[rank] = slot;
+            requested_len += 1;
+            moved[slot] = raise || self.windows[slot].unwrap().top_level.is_none_or(|old| old.group != group);
+        }
+        self.stack = self.merge_top_level(process, &requested[..requested_len], &next, &moved);
+        for (((slot, order), labels), pointer_bounds) in self.windows.iter_mut().zip(next).zip(labels).zip(bounds) {
+            if let Some(window) = slot.as_mut().filter(|window| window.process == process) {
+                window.top_level = order;
+                window.names = labels.map(WindowNames::from_labels);
+                window.pointer_bounds = pointer_bounds;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_top_level(
+        &self, process: u32, requested: &[usize], next: &[Option<TopLevelOrder>; MAX_WINDOWS],
+        moved: &[bool; MAX_WINDOWS],
+    ) -> [Option<usize>; MAX_WINDOWS] {
+        let mut stack = [None; MAX_WINDOWS];
+        let mut end = 0;
+        for group in 0..4 {
+            let mut insertion = end;
+            let requested_group = requested.iter().copied()
+                .filter(|&slot| next[slot].unwrap().group == group);
+            let mut staying = requested_group.clone().filter(|&slot| !moved[slot]);
+            // Same-group survivors occupy the process's old positions. Other
+            // processes retain their positions relative to each other.
+            for &slot in self.stack.iter().flatten() {
+                let window = self.windows[slot].unwrap();
+                if window.top_level.unwrap().group != group {
+                    continue;
+                }
+                if window.process != process {
+                    stack[end] = Some(slot);
+                } else if !moved[slot] && next[slot].is_some() {
+                    stack[end] = Some(staying.next().unwrap());
+                } else {
+                    continue;
+                }
+                end += 1;
+            }
+            for slot in requested_group {
+                if moved[slot] {
+                    stack.copy_within(insertion..end, insertion + 1);
+                    stack[insertion] = Some(slot);
+                    end += 1;
+                    insertion += 1;
+                } else {
+                    let position = stack[insertion..end].iter().position(|&entry| entry == Some(slot)).unwrap();
+                    insertion += position + 1;
+                }
+            }
+        }
+        stack
+    }
+
+    pub(crate) fn top_level(&self) -> impl Iterator<Item = (u32, u32, TopLevelOrder)> + '_ {
+        self.stack.iter().flatten().map(|&slot| {
+            let window = self.windows[slot].as_ref().unwrap();
+            (window.process, window.id, window.top_level.unwrap())
+        })
+    }
+
+    pub(crate) fn layout_counts(&self) -> (u32, u32) {
+        let (mut tiles, mut ordinary) = (0, 0);
+        for (_, _, order) in self.top_level() {
+            tiles += u32::from(order.tile_origin.is_some());
+            // Groups 0 (ordinary) and 1 (iconic) both belong to the desktop window list.
+            ordinary += u32::from(order.group <= 1);
+        }
+        (tiles, ordinary)
+    }
+
+    pub(crate) fn enumerated_top_level(&self) -> impl Iterator<Item = (u32, u32, TopLevelOrder)> + '_ {
+        self.enumerated_windows().map(|window| (window.process, window.id, window.top_level.unwrap()))
+    }
+
+    fn enumerated_windows(&self) -> impl Iterator<Item = &Window> {
+        let mut indices = [0; MAX_WINDOWS];
+        let mut count = 0;
+        for (index, slot) in self.stack.iter().enumerate() {
+            if slot.is_some() {
+                indices[count] = index;
+                count += 1;
+            }
+        }
+        indices[..count].sort_unstable_by_key(|&index| {
+            let window = self.windows[self.stack[index].unwrap()].as_ref().unwrap();
+            let origin = window.top_level.unwrap().tile_origin;
+            (origin.is_none(), origin, index)
+        });
+        indices.into_iter().take(count).map(|index| self.windows[self.stack[index].unwrap()].as_ref().unwrap())
+    }
+
+    pub(crate) fn top_level_at(&self, x: i32, y: i32) -> Option<(u32, u32)> {
+        self.top_levels_at(x, y).next()
+    }
+
+    pub(crate) fn owns_foreign_child(&self, process: u32, window: u32) -> bool {
+        self.structural_parent((process, window))
+            .is_some_and(|(owner, id)| owner != process && self.owns(owner, id))
+    }
+
+    pub(crate) fn foreign_layer_clip(
+        &self, process: u32, window: u32, bounds: [i32; 4],
+        ancestor_mask_bounds: impl FnMut((u32, u32)) -> Option<[i32; 4]>,
+    ) -> Option<((u32, u32), usize, [i32; 4])> {
+        self.owns_foreign_child(process, window).then_some(())?;
+        self.structural_layer_clip((process, window), bounds, ancestor_mask_bounds)
+    }
+
+    pub(crate) fn structural_layer_clip(
+        &self, mut identity: (u32, u32), mut bounds: [i32; 4],
+        mut ancestor_mask_bounds: impl FnMut((u32, u32)) -> Option<[i32; 4]>,
+    ) -> Option<((u32, u32), usize, [i32; 4])> {
+        if self.windows.iter().flatten().any(|window|
+            (window.process, window.id) == identity && window.top_level.is_some()
+        ) {
+            return None;
+        }
+        let mut clip = |[left, top, right, bottom]: [i32; 4]| {
+            bounds = [bounds[0].max(left), bounds[1].max(top), bounds[2].min(right), bounds[3].min(bottom)];
+        };
+        for depth in 1..MAX_WINDOWS {
+            identity = self.structural_parent(identity)?;
+            let ancestor = self.windows.iter().flatten().find(|ancestor| {
+                ancestor.is_published() && (ancestor.process, ancestor.id) == identity
+            })?;
+            if let Some(client) = ancestor.client_bounds {
+                clip(client);
+            }
+            if ancestor.top_level.is_some() {
+                clip(ancestor.pointer_bounds?);
+                return Some((identity, depth, bounds));
+            }
+            if let Some(mask) = ancestor_mask_bounds(identity) {
+                clip(mask);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn foreign_pointer_candidates<'a>(
+        &'a self, root: (u32, u32), x: i32, y: i32, covers: impl Fn((u32, u32)) -> bool + 'a,
+    ) -> impl Iterator<Item = (usize, u32, u32)> + 'a {
+        let contains = move |[left, top, right, bottom]: [i32; 4]| (left..right).contains(&x) && (top..bottom).contains(&y);
+        self.windows.iter().flatten().filter_map(move |window| {
+            if !window.is_published() || window.top_level.is_some() || !window.child_pointer_bounds.is_some_and(contains)
+                || !window.structural_parent.is_some_and(|parent| parent.0 != window.process)
+                || !self.accepts_hardware_input(window.process)
+            {
+                return None;
+            }
+            let mut identity = (window.process, window.id);
+            if !covers(identity) {
+                return None;
+            }
+            for depth in 1..MAX_WINDOWS {
+                identity = self.structural_parent(identity)?;
+                let ancestor = self.windows.iter().flatten().find(|ancestor| {
+                    ancestor.is_published() && (ancestor.process, ancestor.id) == identity
+                })?;
+                if ancestor.client_bounds.is_some_and(|bounds| !contains(bounds))
+                    || ancestor.structural_parent.is_some_and(|parent| parent.0 != ancestor.process)
+                        && (!ancestor.child_pointer_bounds.is_some_and(contains) || !covers(identity))
+                {
+                    return None;
+                }
+                if identity == root {
+                    return Some((depth, window.id, window.process));
+                }
+                if ancestor.top_level.is_some() {
+                    return None;
+                }
+            }
+            None
+        })
+    }
+
+    pub(crate) fn child_accepts_pointer(&self, process: u32, id: u32, x: i32, y: i32) -> bool {
+        self.windows.iter().flatten().any(|window| {
+            window.process == process && window.id == id && window.is_published()
+                && window.child_pointer_bounds.is_some_and(|[left, top, right, bottom]| {
+                    (left..right).contains(&x) && (top..bottom).contains(&y)
+                })
+        })
+    }
+
+    pub(crate) fn pointer_slot(&self, process: u32, id: u32) -> Option<usize> {
+        self.windows.iter().position(|window| window.is_some_and(|window| {
+            window.process == process && window.id == id && window.is_published()
+        }))
+    }
+
+    pub(crate) fn top_levels_at(&self, x: i32, y: i32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        // Icons overlay the tiled area and ordinary popups. Popup menus use capture.
+        [1, 2, 0].into_iter().flat_map(move |group| {
+            self.stack.iter().flatten().map(move |&slot| self.windows[slot].as_ref().unwrap())
+                .filter(move |window| window.top_level.unwrap().group == group
+                    && window.pointer_bounds.is_some_and(|[left, top, right, bottom]| {
+                        (left..right).contains(&x) && (top..bottom).contains(&y)
+                    }))
+                .map(|window| (window.process, window.id))
+        })
+    }
+
+    pub(crate) fn published_process(&self, id: u32) -> Option<u32> {
+        self.windows.iter().flatten().find(|window| window.id == id && window.is_published())
+            .map(|window| window.process)
+    }
+
+    pub(crate) fn find_top_level(&self, class: Option<&[u8]>, caption: Option<&[u8]>) -> Option<(u32, u32)> {
+        self.enumerated_windows().find(|window| {
+            (class.is_none() && caption.is_none()) || window.names.as_ref().is_some_and(|names| {
+                names.matches(class, caption)
+            })
+        }).map(|window| (window.process, window.id))
+    }
+
+    pub(crate) fn named_top_level<'a>(&'a self, class: Option<&'a [u8]>) -> impl Iterator<Item = u32> + 'a {
+        self.enumerated_windows()
+            .filter(move |window| window.names.as_ref().is_some_and(|names| names.matches(class, None)))
             .map(|window| window.id)
+    }
+
+    pub(crate) fn candidate(&self, id: u32) -> Option<WindowCandidate<'_>> {
+        let window = self.windows.iter().flatten().find(|window| window.id == id)?;
+        let names = window.names.as_ref()?;
+        Some(WindowCandidate {
+            process: window.process,
+            caption: (!names.custom_text).then(|| &names.raw_caption[..usize::from(names.caption_len)]),
+        })
     }
 
     pub(crate) fn cancel_reservation(&mut self, id: u32) {
         if let Some(slot) = self.windows.iter_mut().find(|slot| {
-            slot.is_some_and(|window| window.id == id && !window.published)
+            slot.is_some_and(|window| window.id == id && !window.is_published())
         }) {
             *slot = None;
         }
     }
 
-    pub(crate) fn remove(&mut self, process: u32, id: u32) -> Result<bool, u32> {
-        let Some(slot) = self.windows.iter_mut().find(|slot| slot.is_some_and(|window| window.id == id)) else {
+    pub(crate) fn remove(
+        &mut self, process: u32, id: u32, modal_predecessor: Option<(u32, u32)>,
+    ) -> Result<bool, u32> {
+        let Some(slot) = self.windows.iter().position(|slot| slot.is_some_and(|window| window.id == id)) else {
             return Ok(false);
         };
-        if !slot.is_some_and(|window| window.process == process && window.published) {
+        if !self.windows[slot].is_some_and(|window| window.process == process && window.is_published()) {
             return Err(EPERM);
         }
-        *slot = None;
+        let removed = self.windows[slot].take().unwrap();
+        for atom in &mut self.property_atoms {
+            if atom.as_ref().is_some_and(|atom| atom.window == id) {
+                *atom = None;
+            }
+        }
+        for child in self.windows.iter_mut().flatten() {
+            if child.process != process
+                && child.structural_parent.or(child.popup_owner) == Some((process, id))
+            {
+                child.parent_lost = true;
+                child.parent_client_changed = false;
+                child.popup_owner_visibility = None;
+            }
+        }
+        let previous = removed.modal_predecessor.filter(|&(owner, window)| self.owns(owner, window));
+        self.splice_modal_predecessor((process, id), previous);
+        if self.system_modal == Some((process, id)) {
+            self.system_modal = previous.or_else(|| modal_predecessor
+                .filter(|&(owner, window)| self.owns(owner, window)));
+        }
+        if self.focus == Some((process, id)) {
+            self.focus = None;
+        }
+        if self.capture == Some((process, id)) {
+            self.capture = None;
+        }
+        if self.caret == Some((process, id)) {
+            self.caret = None;
+        }
+        if let Some(position) = self.stack.iter_mut().find(|entry| **entry == Some(slot)) {
+            *position = None;
+        }
         Ok(true)
     }
 
+    pub(crate) fn prepare_dialog_recovery(
+        &mut self, caller: u32, token: u32, target: SessionMessage, focus: u32, active: bool,
+    ) -> Result<(), u32> {
+        if focus != 0 && !self.owns(target.process, focus) {
+            return Err(ENOENT);
+        }
+        let window = self.windows.iter_mut().flatten()
+            .find(|window| window.is_published() && window.process == target.process && window.id == target.window)
+            .ok_or(ENOENT)?;
+        if window.dialog_recovery.is_some() {
+            return Err(EBUSY);
+        }
+        window.dialog_recovery = Some(DialogRecovery { caller: Some(caller), pending_reply: Some(token), focus, active });
+        Ok(())
+    }
+
+    pub(crate) fn finish_dialog_recovery(&mut self, caller: u32, target: SessionMessage, token: Option<u32>) {
+        if let Some(window) = self.windows.iter_mut().flatten().find(|window|
+            window.process == target.process && window.id == target.window)
+        {
+            if window.dialog_recovery.is_some_and(|state| state.caller == Some(caller) && token.is_none_or(|token| state.pending_reply == Some(token))) {
+                window.dialog_recovery = None;
+            }
+        }
+    }
+
+    pub(crate) fn resolve_dialog_suspend(
+        &mut self, caller: u32, token: u32, target: SessionMessage, delivered: bool,
+    ) {
+        let recovery = self.windows.iter_mut().flatten()
+            .find(|window| window.process == target.process && window.id == target.window)
+            .and_then(|window| window.dialog_recovery.as_mut());
+        if let Some(state) = recovery.filter(|state| state.caller == Some(caller) && state.pending_reply == Some(token)) {
+            if delivered {
+                state.pending_reply = None;
+            } else {
+                state.caller = None;
+            }
+        }
+    }
+
+    pub(crate) fn take_orphan_notice(&mut self, process: u32) -> Option<SessionMessage> {
+        let window = self.windows.iter_mut().flatten()
+            .find(|window| window.process == process && window.parent_lost)?;
+        window.parent_lost = false;
+        Some(SessionMessage { process, window: window.id, id: USER_DESTROY_ORPHANED_CHILD, wparam: 0, lparam: 0 })
+    }
+
+    pub(crate) fn lifecycle_notice_ready(&self, process: u32) -> bool {
+        self.windows.iter().flatten().any(|window| window.process == process
+            && (window.parent_lost || window.parent_client_changed
+                || window.popup_owner_visibility.is_some()
+                || window.dialog_recovery.is_some_and(|state| state.caller.is_none())))
+    }
+
+    pub(crate) fn take_dialog_recovery(&mut self, process: u32) -> Option<SessionMessage> {
+        let window = self.windows.iter_mut().flatten().find(|window|
+            window.process == process && window.dialog_recovery.is_some_and(|state| state.caller.is_none()))?;
+        let state = window.dialog_recovery.take()?;
+        Some(SessionMessage {
+            process, window: window.id, id: USER_RECOVER_DIALOG_OWNER,
+            wparam: state.focus, lparam: i32::from(state.active),
+        })
+    }
+
+    fn modal_after_process_reset(
+        &self, mut current: Option<(u32, u32)>, process: u32,
+    ) -> Option<(u32, u32)> {
+        for _ in 0..MAX_WINDOWS {
+            let (owner, id) = current?;
+            let window = self.windows.iter().flatten()
+                .find(|window| window.is_published() && window.process == owner && window.id == id)?;
+            if owner != process {
+                return current;
+            }
+            current = window.modal_predecessor;
+        }
+        None
+    }
+
     pub(crate) fn reset_process(&mut self, process: u32) {
+        for entry in &mut self.classes {
+            if entry.is_some_and(|(owner, _)| owner == process) {
+                *entry = None;
+            }
+        }
+        if self.system_modal.is_some_and(|(owner, _)| owner == process) {
+            self.system_modal = self.modal_after_process_reset(self.system_modal, process);
+        }
+        if self.focus.is_some_and(|(owner, _)| owner == process) {
+            self.focus = None;
+        }
+        if self.capture.is_some_and(|(owner, _)| owner == process) {
+            self.capture = None;
+        }
+        if self.caret.is_some_and(|(owner, _)| owner == process) {
+            self.caret = None;
+        }
+        for index in 0..self.windows.len() {
+            let Some(window) = self.windows[index] else { continue };
+            if window.process != process && window.structural_parent.or(window.popup_owner).is_some_and(|(owner, id)| {
+                owner == process && self.owns(owner, id)
+            }) {
+                let child = self.windows[index].as_mut().unwrap();
+                child.parent_lost = true;
+                child.parent_client_changed = false;
+                child.popup_owner_visibility = None;
+            }
+            if window.process != process && window.modal_predecessor.is_some_and(|(owner, _)| owner == process) {
+                let previous = self.modal_after_process_reset(window.modal_predecessor, process);
+                self.windows[index].as_mut().unwrap().modal_predecessor =
+                    previous.filter(|&identity| identity != (window.process, window.id));
+            }
+        }
+        for atom in &mut self.property_atoms {
+            if atom.as_ref().is_some_and(|atom| atom.process == process) {
+                *atom = None;
+            }
+        }
         for slot in &mut self.windows {
             if slot.is_some_and(|window| window.process == process) {
                 *slot = None;
             }
         }
+        for state in self.windows.iter_mut().flatten().filter_map(|window| window.dialog_recovery.as_mut()) {
+            if state.caller == Some(process) {
+                state.caller = None;
+            }
+        }
+        for entry in &mut self.stack {
+            if entry.is_some_and(|slot| self.windows[slot].is_none()) {
+                *entry = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_middle_dialog_keeps_the_live_modal_chain() {
+        for end_middle in [0, 1, 2] {
+            let mut windows = SessionWindows::new();
+            let first = windows.reserve(10).unwrap();
+            let middle = windows.reserve(20).unwrap();
+            let last = windows.reserve(30).unwrap();
+            for id in [first, middle, last] {
+                windows.publish(id).unwrap();
+            }
+            windows.replace_system_modal(Some((10, first))).unwrap();
+            assert_eq!(windows.enter_dialog_system_modal(20, middle), Ok(Some((10, first))));
+            assert_eq!(windows.enter_dialog_system_modal(30, last), Ok(Some((20, middle))));
+            match end_middle {
+                0 => windows.reset_process(20),
+                1 => { assert_eq!(windows.remove(20, middle, None), Ok(true)); }
+                _ => { assert_eq!(windows.leave_dialog_system_modal(20, middle), Ok(Some((30, last)))); }
+            }
+            assert_eq!(windows.system_modal(), Some((30, last)));
+            assert_eq!(windows.leave_dialog_system_modal(30, last), Ok(Some((10, first))));
+        }
+    }
+
+    #[test]
+    fn resetting_process_unwinds_nested_dialogs_to_a_live_modal_predecessor() {
+        let mut windows = SessionWindows::new();
+        let owner = windows.reserve(10).unwrap();
+        let outer = windows.reserve(20).unwrap();
+        let inner = windows.reserve(20).unwrap();
+        let newer = windows.reserve(30).unwrap();
+        for id in [owner, outer, inner, newer] {
+            windows.publish(id).unwrap();
+        }
+
+        windows.replace_system_modal(Some((10, owner))).unwrap();
+        assert_eq!(windows.enter_dialog_system_modal(20, outer), Ok(Some((10, owner))));
+        assert_eq!(windows.enter_dialog_system_modal(20, inner), Ok(Some((20, outer))));
+        windows.reset_process(20);
+        assert_eq!(windows.system_modal(), Some((10, owner)));
+
+        let dialog = windows.reserve(20).unwrap();
+        windows.publish(dialog).unwrap();
+        assert_eq!(windows.enter_dialog_system_modal(20, dialog), Ok(Some((10, owner))));
+        windows.replace_system_modal(Some((30, newer))).unwrap();
+        windows.reset_process(20);
+        assert_eq!(windows.system_modal(), Some((30, newer)));
+
+        let dialog = windows.reserve(20).unwrap();
+        windows.publish(dialog).unwrap();
+        assert_eq!(windows.enter_dialog_system_modal(20, dialog), Ok(Some((30, newer))));
+        windows.reset_process(30);
+        windows.reset_process(20);
+        assert_eq!(windows.system_modal(), None);
+    }
+
+    #[test]
+    fn removal_restores_modality_only_for_the_current_dialog_and_live_predecessor() {
+        let mut windows = SessionWindows::new();
+        let owner = windows.reserve(10).unwrap();
+        let dialog = windows.reserve(20).unwrap();
+        let newer = windows.reserve(30).unwrap();
+        for id in [owner, dialog, newer] {
+            windows.publish(id).unwrap();
+        }
+        windows.replace_system_modal(Some((20, dialog))).unwrap();
+        assert_eq!(windows.remove(10, dialog, Some((10, owner))), Err(EPERM));
+        assert_eq!(windows.system_modal(), Some((20, dialog)));
+        assert_eq!(windows.remove(20, dialog, Some((10, owner))), Ok(true));
+        assert_eq!(windows.system_modal(), Some((10, owner)));
+
+        let dialog = windows.reserve(20).unwrap();
+        windows.publish(dialog).unwrap();
+        windows.replace_system_modal(Some((30, newer))).unwrap();
+        assert_eq!(windows.remove(20, dialog, Some((10, owner))), Ok(true));
+        assert_eq!(windows.system_modal(), Some((30, newer)));
+
+        let dialog = windows.reserve(20).unwrap();
+        windows.publish(dialog).unwrap();
+        windows.replace_system_modal(Some((20, dialog))).unwrap();
+        assert_eq!(windows.remove(10, owner, None), Ok(true));
+        assert_eq!(windows.remove(20, dialog, Some((10, owner))), Ok(true));
+        assert_eq!(windows.system_modal(), None);
+    }
+
+    #[test]
+    fn property_atom_quota_is_per_process_and_releases_slots() {
+        let mut windows = SessionWindows::new();
+        let first = windows.reserve(10).unwrap();
+        let second = windows.reserve(20).unwrap();
+        windows.publish(first).unwrap();
+        windows.publish(second).unwrap();
+        let update = |windows: &mut SessionWindows, process, window: u32, op, name| {
+            let [a, b, c, d] = window.to_le_bytes();
+            windows.update_property_atom(process, &[op, a, b, c, d, name])
+        };
+
+        for name in 1..=32 {
+            assert_eq!(update(&mut windows, 10, first, 1, name), Ok(()));
+        }
+        assert_eq!(update(&mut windows, 10, first, 1, 33), Err(ENOSPC));
+        assert_eq!(update(&mut windows, 10, first, 1, 32), Ok(()));
+        assert_eq!(update(&mut windows, 20, second, 1, 33), Ok(()));
+        assert_eq!(update(&mut windows, 10, first, 0, 1), Ok(()));
+        assert_eq!(update(&mut windows, 10, first, 1, 33), Ok(()));
+        windows.reset_process(10);
+        assert!(!windows.known_property_atom(&[32]));
+        assert!(windows.known_property_atom(&[33]));
+        assert_eq!(windows.remove(20, second, None), Ok(true));
+        assert!(!windows.known_property_atom(&[33]));
+    }
+
+    #[test]
+    fn tile_enumeration_preserves_pointer_stacking() {
+        let mut windows = SessionWindows::new();
+        let mut publish = |process, x| {
+            let id = windows.reserve(process).unwrap();
+            windows.publish(id).unwrap();
+            windows.replace_top_level(process, [Ok(TopLevelUpdate {
+                id, group: 0, raise: true, labels: Some(WindowLabels {
+                    class: b"tile", caption: b"shared", raw_caption: b"Shared", custom_text: false,
+                }),
+                tile_origin: Some([x, 0]), pointer_bounds: Some([0, 0, 16, 16]),
+            })].into_iter()).unwrap();
+            id
+        };
+        let left = publish(10, -5);
+        let right = publish(20, 10);
+        assert!(windows.enumerated_top_level().map(|(_, id, _)| id).eq([left, right]));
+        assert_eq!(windows.find_top_level(Some(b"tile"), Some(b"shared")), Some((10, left)));
+        assert!(windows.named_top_level(Some(b"tile")).eq([left, right]));
+        assert_eq!(windows.top_level_at(4, 4), Some((20, right)));
+    }
+
+    #[test]
+    fn structural_parent_changes_remove_top_level_entries_and_validate_the_edge() {
+        let mut windows = SessionWindows::new();
+        let child = windows.reserve(10).unwrap();
+        let parent = windows.reserve(20).unwrap();
+        windows.publish(child).unwrap();
+        windows.publish(parent).unwrap();
+        let root = || Ok(TopLevelUpdate {
+            id: child, group: 0, raise: false, labels: None,
+            tile_origin: None, pointer_bounds: Some([0, 0, 16, 16]),
+        });
+        windows.replace_top_level(10, [root()].into_iter()).unwrap();
+        assert_eq!(windows.top_level_at(4, 4), Some((10, child)));
+        assert_eq!(windows.set_structural_parent(20, child, (20, parent)), Err(EPERM));
+        assert_eq!(windows.set_structural_parent(10, child, (0, parent)), Err(EINVAL));
+        assert_eq!(windows.top_level_at(4, 4), Some((10, child)));
+        assert_eq!(windows.set_structural_parent(10, child, (20, parent)), Ok(()));
+        assert_eq!(windows.top_level_at(4, 4), None);
+        assert_eq!(windows.structural_parent((10, child)), Some((20, parent)));
+        assert_eq!(windows.replace_top_level(10, [root()].into_iter()), Err(EINVAL));
+        assert_eq!(windows.set_structural_parent(20, parent, (10, child)), Err(EINVAL));
+        assert_eq!(windows.set_structural_parent(10, child, (0, 0)), Ok(()));
+        assert_eq!(windows.structural_parent((10, child)), None);
+        windows.replace_top_level(10, [root()].into_iter()).unwrap();
+        assert_eq!(windows.top_level_at(4, 4), Some((10, child)));
+    }
+
+    #[test]
+    fn refresh_roots_include_foreign_children_and_exclude_same_owner_descendants() {
+        let mut windows = SessionWindows::new();
+        let ids = [10, 20, 20, 30, 30, 40].map(|process| {
+            let id = windows.reserve(process).unwrap();
+            windows.publish(id).unwrap();
+            id
+        });
+        for (process, id) in [(10, ids[0]), (20, ids[1])] {
+            windows.replace_top_level(process, core::iter::once(Ok(TopLevelUpdate {
+                id, group: 0, raise: false, labels: None, tile_origin: None, pointer_bounds: None,
+            }))).unwrap();
+        }
+        windows.set_structural_parent(20, ids[2], (20, ids[1])).unwrap();
+        windows.set_structural_parent(30, ids[3], (20, ids[2])).unwrap();
+        windows.set_structural_parent(30, ids[4], (30, ids[3])).unwrap();
+        assert_eq!(windows.next_foreign_refresh_root(10, 0), Some((20, ids[1])));
+        assert_eq!(windows.next_foreign_refresh_root(10, ids[1]), Some((30, ids[3])));
+        assert_eq!(windows.next_foreign_refresh_root(10, ids[3]), None);
+        assert_eq!(windows.next_foreign_refresh_root(30, ids[1]), None);
+        windows.reset_process(20);
+        assert_eq!(windows.next_foreign_refresh_root(10, 0), None);
+    }
+
+    #[test]
+    fn top_level_stack_preserves_other_processes_on_reorder_and_group_changes() {
+        let mut windows = SessionWindows::new();
+        let register = |windows: &mut SessionWindows, process| {
+            let window = windows.reserve(process).unwrap();
+            windows.publish(window).unwrap();
+            window
+        };
+        let update = |windows: &mut SessionWindows, process, entries: &[(u32, u32, bool)]| {
+            let updates = entries.iter().map(|&(id, group, raise)| {
+                Ok(TopLevelUpdate { id, group, raise, labels: None, tile_origin: None, pointer_bounds: None })
+            });
+            windows.replace_top_level(process, updates).unwrap();
+        };
+        let check = |windows: &SessionWindows, expected: &[u32]| {
+            assert!(windows.top_level().map(|(_, id, _)| id).eq(expected.iter().copied()));
+        };
+        let first = register(&mut windows, 10);
+        let second = register(&mut windows, 10);
+        let foreign_first = register(&mut windows, 20);
+        let foreign_second = register(&mut windows, 20);
+        let foreign = [(foreign_first, 0, false), (foreign_second, 0, false)];
+        update(&mut windows, 10, &[(first, 0, false), (second, 0, false)]);
+        update(&mut windows, 20, &foreign);
+        check(&windows, &[foreign_first, foreign_second, first, second]);
+
+        update(&mut windows, 10, &[(second, 0, true), (first, 0, false)]);
+        update(&mut windows, 20, &foreign);
+        check(&windows, &[second, foreign_first, foreign_second, first]);
+
+        update(&mut windows, 10, &[(first, 0, false), (second, 0, false)]);
+        check(&windows, &[first, foreign_first, foreign_second, second]);
+        update(&mut windows, 10, &[(second, 1, false), (first, 1, false)]);
+        check(&windows, &[foreign_first, foreign_second, second, first]);
+
+        assert_eq!(windows.remove(20, foreign_first, None), Ok(true));
+        let replacement = register(&mut windows, 20);
+        check(&windows, &[foreign_second, second, first]);
+        update(&mut windows, 20, &[(replacement, 0, false), (foreign_second, 0, false)]);
+        check(&windows, &[replacement, foreign_second, second, first]);
+        windows.reset_process(20);
+        check(&windows, &[second, first]);
     }
 }

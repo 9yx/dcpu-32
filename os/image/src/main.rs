@@ -1,7 +1,7 @@
 //! Build the cold RAM image consumed directly by the DCPU-32 emulator.
 use dcpu32_adapters::{
     assembler,
-    board::{Board, DISK, ENTROPY, ETHERNET, HGC_REGS, HGC_VRAM, UART},
+    board::{Board, DISK, ENTROPY, ETHERNET, HGC_REGS, HGC_VRAM, SPEAKER, UART},
     elf::{Image, Layout, LoadOptions},
     hgc::VRAM_SIZE,
     user::PROGRAM_BASE,
@@ -17,6 +17,8 @@ use dcpu32_os_abi::{
 use std::{env, fs, path::Path, process::ExitCode};
 
 const MIN_RAM: u32 = 16 << 20;
+// The emulator and Hercules checks use GRAPHICS_RAM_MIB in os/Makefile.
+const GRAPHICS_RAM: u32 = 40 << 20;
 const PAGE: u32 = vm::PAGE_SIZE;
 const USER_STACK: u32 = 0x8000_0000;
 // TexFAT link transactions retain several directory and sector records on the stack.
@@ -86,7 +88,7 @@ fn build_with_clients(
     };
     let isolated_archive = archive.is_some();
     let isolated_graphics = graphics.is_some();
-    let mut graphics_pages = vec![DevicePage::read_write(HGC_REGS), DevicePage::read_only(ENTROPY)];
+    let mut graphics_pages = vec![DevicePage::read_write(HGC_REGS), DevicePage::read_write(SPEAKER), DevicePage::read_only(ENTROPY)];
     graphics_pages.extend((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize).map(DevicePage::read_write));
     let mut high_water = PROGRAM_BASE;
     for segment in kernel.segments() {
@@ -104,7 +106,8 @@ fn build_with_clients(
 
     // The assembler takes numeric JMP operands as signed word displacements.
     let jump = assembler::assemble(&format!("JMP {}", (kernel.entry() - 4) / 4))?;
-    let mut board = Board::new(MIN_RAM as usize, &jump)?;
+    let ram = if isolated_graphics { GRAPHICS_RAM } else { MIN_RAM };
+    let mut board = Board::new(ram as usize, &jump)?;
     for segment in kernel.segments() {
         board.load_ram(segment.va, segment.file)?;
     }
@@ -441,7 +444,7 @@ mod tests {
             let root = word(&image, BOOT_TASKS + 12 * slot as u32);
             let entropy = if matches!(slot, SERVER_SLOT | GRAPHICS_SLOT) { ENTROPY | 0x13 } else { 0 };
             assert_eq!(pte(&image, root, ENTROPY), entropy);
-            for page in core::iter::once(HGC_REGS).chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
+            for page in [HGC_REGS, SPEAKER].into_iter().chain((HGC_VRAM..HGC_VRAM + VRAM_SIZE as u32).step_by(PAGE as usize)) {
                 assert_eq!(pte(&image, root, page), if slot == GRAPHICS_SLOT { page | 0x17 } else { 0 });
             }
             if slot == GRAPHICS_SLOT {
@@ -490,6 +493,21 @@ mod tests {
             assert_eq!(pte(&image, next_client, ETHERNET), 0);
             assert_eq!(pte(&image, next_client, ENTROPY), 0);
         }
+    }
+
+    #[test]
+    fn graphics_boot_can_preload_more_than_sixteen_mib() {
+        let small = example(PROGRAM_BASE, b"boot", PAGE);
+        let large = example(PROGRAM_BASE, b"app!", MIN_RAM);
+        assert_eq!(
+            build(&small, &large, &small).unwrap_err(),
+            "insufficient guest RAM for ELF",
+        );
+        let image = build_with_clients(
+            &small, &large, &small, Some(&small), Some(&small), &[], b"/", None, None,
+        ).unwrap();
+        assert!(image.len() > MIN_RAM as usize && image.len() < GRAPHICS_RAM as usize);
+        assert_eq!(word(&image, BOOT_FREE_RAM) as usize, image.len());
     }
 
     #[test]

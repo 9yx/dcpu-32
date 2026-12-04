@@ -4,6 +4,8 @@ mod console;
 mod ethernet;
 #[cfg(feature = "sdl3")]
 mod hgc_monitor;
+#[cfg(feature = "sdl3")]
+mod speaker_audio;
 mod vt510;
 use dcpu32::assembler::assemble;
 use dcpu32::board::{Board, FileDisk};
@@ -245,6 +247,10 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     }).transpose()?;
     #[cfg(feature = "sdl3")]
     let mut monitor = opts.hgc.then(hgc_monitor::Monitor::open).transpose()?;
+    #[cfg(feature = "sdl3")]
+    let mut speaker_audio = opts.hgc.then(speaker_audio::SpeakerAudio::open).and_then(|result| {
+        result.map_err(|error| eprintln!("speaker audio unavailable: {error}")).ok()
+    });
     if opts.hgc {
         m.bus.attach_hgc();
     }
@@ -291,7 +297,7 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             }
             #[cfg(feature = "sdl3")]
             if let Some(monitor) = &mut monitor {
-                if !monitor.update(m.bus.hgc().unwrap())? {
+                if !monitor.update(&mut m.bus)? {
                     closed = true;
                     break;
                 }
@@ -320,6 +326,20 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
             retired += done;
             if let Some(link) = &ethernet {
                 link.transmit(&mut m.bus)?;
+            }
+            #[cfg(feature = "sdl3")]
+            if let Some(audio) = &mut speaker_audio {
+                if let Err(error) = audio.drain(|| m.bus.take_speaker_playback()) {
+                    eprintln!("speaker audio stopped: {error}");
+                    speaker_audio = None;
+                }
+            }
+            #[cfg(feature = "sdl3")]
+            let discard_speaker = speaker_audio.is_none();
+            #[cfg(not(feature = "sdl3"))]
+            let discard_speaker = true;
+            if discard_speaker {
+                while m.bus.take_speaker_playback().is_some() {}
             }
             if let Some(hgc) = m.bus.hgc_mut() {
                 let printed = hgc.take_printed();

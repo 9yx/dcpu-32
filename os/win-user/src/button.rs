@@ -21,25 +21,40 @@ const VK_SPACE: u32 = 0x20;
 pub(crate) const BUTTON_CLASS: (Name<MAX_CLASS_NAME_BYTES>, Class) = (
     Name::literal(b"BUTTON"),
     Class {
-        procedure: button_window_proc,
+        procedure: |user, message| user.dispatch_builtin_class(ClassHandle::BUTTON, button_window_proc, message),
     },
 );
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ButtonKind {
-    Push,
-    DefaultPush,
-    Check,
-    AutoCheck,
-    Radio,
-    ThreeState,
-    AutoThreeState,
-    GroupBox,
-    UserDefined,
+    Push = 0,
+    DefaultPush = 1,
+    Check = 2,
+    AutoCheck = 3,
+    Radio = 4,
+    ThreeState = 5,
+    AutoThreeState = 6,
+    GroupBox = 7,
+    UserDefined = 8,
 }
 
 impl ButtonKind {
+    pub(crate) fn from_style(style: u32) -> Result<Self, Error> {
+        Ok(match style & 0xf {
+            0 => Self::Push,
+            1 => Self::DefaultPush,
+            2 => Self::Check,
+            3 => Self::AutoCheck,
+            4 => Self::Radio,
+            5 => Self::ThreeState,
+            6 => Self::AutoThreeState,
+            7 => Self::GroupBox,
+            8 => Self::UserDefined,
+            _ => return Err(Error::Unsupported),
+        })
+    }
+
     fn max_check(self) -> u32 {
         match self {
             Self::Push | Self::DefaultPush | Self::GroupBox | Self::UserDefined => 0,
@@ -97,6 +112,11 @@ impl Button {
 
 impl User {
     pub fn create_button(&mut self, spec: ButtonSpec<'_>) -> Result<WindowHandle, Error> {
+        let handle = self.insert_button(spec)?;
+        self.finish_control_creation(handle, spec.text, spec.visible, &[])
+    }
+
+    pub(crate) fn insert_button(&mut self, spec: ButtonSpec<'_>) -> Result<WindowHandle, Error> {
         if self.window(spec.parent)?.class.is_none() {
             return Err(Error::InvalidWindow);
         }
@@ -113,10 +133,16 @@ impl User {
             caption_height: 14,
             notifying_paint: false,
         });
-        if spec.visible {
-            self.show_window(handle, true)?;
-        }
         Ok(handle)
+    }
+
+    pub(crate) fn change_button_kind(&mut self, handle: WindowHandle, kind: ButtonKind) -> Result<(), Error> {
+        self.button_mut(handle)?.kind = kind;
+        if kind == ButtonKind::GroupBox {
+            self.finish_button_press(handle, false)?;
+        }
+        self.invalidate_desktop();
+        Ok(())
     }
 
     fn button_mut(&mut self, handle: WindowHandle) -> Result<&mut Button, Error> {
@@ -145,15 +171,15 @@ impl User {
     }
 
     fn notify_user_button_paint(&mut self, handle: WindowHandle) -> Result<(), Error> {
-        if !self.is_window_visible(handle) || self.button_mut(handle)?.notifying_paint {
+        if !self.is_window_content_displayed(handle) || self.button_mut(handle)?.notifying_paint {
             return Ok(());
         }
         self.button_mut(handle)?.notifying_paint = true;
         self.notify_control(handle, BN_PAINT);
-        if self.is_window_visible(handle) && self.button_mut(handle)?.pressed {
+        if self.is_window_content_displayed(handle) && self.button_mut(handle)?.pressed {
             self.notify_control(handle, BN_HILITE);
         }
-        if self.is_window_visible(handle) && !self.is_window_enabled(handle) {
+        if self.is_window_content_displayed(handle) && !self.is_input_enabled(handle) {
             self.notify_control(handle, BN_DISABLE);
         }
         if let Ok(button) = self.button_mut(handle) {
@@ -192,7 +218,7 @@ impl User {
             self.release_capture();
         }
         self.set_button_pressed(handle, false)?;
-        if activate && self.is_window_enabled(handle) && self.is_window_visible(handle) {
+        if activate && self.is_input_enabled(handle) && self.is_window_content_displayed(handle) {
             self.invalidate_rect(handle, None, true)?;
             self.notify_control(handle, BN_CLICKED);
         }
@@ -213,7 +239,7 @@ impl User {
             });
         }
         let focused = self.get_focus() == Some(handle);
-        let available = self.is_window_enabled(handle) && self.is_window_visible(handle);
+        let available = self.is_input_enabled(handle) && self.is_window_content_displayed(handle);
         match msg.id {
             BM_GETCHECK => return Ok(Some(button.checked as i32)),
             BM_SETCHECK => {
@@ -245,8 +271,8 @@ impl User {
                 }
                 self.set_focus(Some(handle))?;
                 if self.get_focus() == Some(handle)
-                    && self.is_window_enabled(handle)
-                    && self.is_window_visible(handle)
+                    && self.is_input_enabled(handle)
+                    && self.is_window_content_displayed(handle)
                 {
                     self.set_capture(handle)?;
                     self.button_mut(handle)?.press = Some(Press::Mouse);
@@ -285,13 +311,13 @@ impl User {
     ) -> Result<(), dcpu32_gdi::Error> {
         let window = self.window(handle).unwrap();
         let button = window.button.unwrap();
-        let text = window.title.as_bytes();
-        let enabled = self.is_window_enabled(handle);
+        let text = self.caption_name(window).as_bytes();
+        let enabled = self.is_input_enabled(handle);
         if let Some([caption, ..]) = button.group_coverage(bounds) {
             return render_group_box(bounds, caption, text, enabled, gdi, dc, colors);
         }
         gdi.set_background_mode(dc, BackgroundMode::Transparent)?;
-        let extent = gdi.text_extent(dc, text)?;
+        let extent = crate::buffered_text_extent(gdi, dc, text)?;
         let y = bounds.bottom.saturating_sub(extent.y).max(0) / 2;
         let x = if button.kind.max_check() == 0 {
             let width = if button.kind == ButtonKind::DefaultPush {
@@ -343,7 +369,7 @@ impl User {
         };
         gdi.set_text_color(dc, color)?;
         if !text.is_empty() {
-            gdi.text_out(dc, Point::new(x, y), text)?;
+            crate::buffered_text_out(gdi, dc, Point::new(x, y), text)?;
         }
         let underline = y.saturating_add(extent.y);
         if self.get_focus() == Some(handle) && underline < bounds.bottom - 1 {
@@ -389,7 +415,7 @@ fn render_group_box(
         }
     }
     if !text.is_empty() && caption.right - caption.left > 2 {
-        let extent = gdi.text_extent(dc, text)?;
+        let extent = crate::buffered_text_extent(gdi, dc, text)?;
         let x = (caption.left + 6).min(caption.right - 2);
         let left = (x - 2).max(caption.left + 1);
         let right = x
@@ -415,7 +441,7 @@ fn render_group_box(
                 ColorRef::rgb(85, 85, 85)
             },
         )?;
-        gdi.text_out(dc, Point::new(x, caption.top), text)?;
+        crate::buffered_text_out(gdi, dc, Point::new(x, caption.top), text)?;
     }
     Ok(())
 }

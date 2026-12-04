@@ -1,0 +1,27 @@
+basename	Print the final component of a pathname	basename string [suffix]	Discard trailing slashes and directory components from string. Remove suffix if it matches the end of the resulting component without consuming it entirely.
+cat	Copy files to standard output	cat [-u] [file...]	Use -u for unbuffered output. Each file is read in order. With no file operands, or with a file operand of -, input is read from standard input.
+cd	Change the shell working directory	cd [-L|-P] [directory]	Use -L to resolve the path logically or -P to follow the physical path. With no directory operand, use HOME. A directory operand of - selects OLDPWD.
+cksum	Print checksums and byte counts	cksum [file...]	Calculate the POSIX CRC and byte count for each file. With no file operands, read standard input.
+cmp	Compare two files byte for byte	cmp [-l|-s] file1 file2	Use -l to list differing bytes or -s to report the result only through the exit status. Either file operand can be - for standard input.
+ctags	Index definitions in source files	ctags [-a] [-f tagsfile] file... | ctags -x file...	Use -a to merge with an existing tags file, -f to select its path, or -x to print a cross-reference. File operands name source files.
+dirname	Print the directory portion of a pathname	dirname string	Remove the final component and its separator from string. The usual result for a pathname with no directory portion is a dot.
+echo	Write arguments to standard output	echo [string...]	Write the strings in order separated by spaces and normally end with a newline. Interpret backslash escapes. A backslash followed by c stops output without a final newline.
+false	Return an unsuccessful status	false	Exit with status 1 and produce no output.
+head	Write the beginning of files	head [-c number|-n number] [file...]	Use -c for a byte count or -n for a line count. The default is ten lines. Read standard input when no file is supplied or a file operand is -.
+link	Create a hard link to a file	link source target	Create target as a second directory entry for source. The target name must be new.
+logname	Print the session login name	logname	Read the login name associated with the current session.
+man	Display system documentation	man [-k] name...	Without -k, each name selects a command page. With -k, each name is a case-insensitive extended regular expression searched in the command summaries.
+mkdir	Create directories	mkdir [-p] [-m mode] dir...	Create each directory named by dir. Use -p to create missing parents and accept existing directories, or -m to specify the permissions of each requested directory.
+more	Display text a screen at a time	more [-ceisu] [-n number] [-p command] [-t tag] [file...]	Use -c to repaint from the top, -e to exit at end of input, -i for case-insensitive search, -s to combine blank lines, or -u to show control characters literally. -n sets the screen height, -p supplies a starting command, and -t jumps to a source tag. Read file operands in order, or standard input when none are given.
+pwd	Print the working directory	pwd [-L|-P]	Use -L for the logical path or -P for the physical path with symbolic links resolved.
+readlink	Print the target stored in a symbolic link	readlink [-n] file	Read the link named by file. Use -n to omit the final newline.
+realpath	Print a canonical absolute pathname	realpath [-E|-e] file	Resolve symbolic links and normalize the pathname. The default and -e require existing components. Use -E to allow the final component to be missing.
+rmdir	Remove empty directories	rmdir [-p] dir...	Remove each empty directory named by dir. Use -p to continue removing its empty parent directories.
+sh	Run commands using the system shell	sh [-c command_string [command_name [argument...]]] | sh [command_file [argument...]]	Use -c to execute a command string. Otherwise a command file supplies the script. With neither, read commands from standard input. Additional arguments become shell positional parameters.
+sync	Synchronize filesystems	sync	Request that the POSIX file service synchronize pending filesystem changes.
+tail	Write the end of a file	tail [-f] [-c number|-n number] [file]	Use -c for bytes or -n for lines. A leading plus counts from the beginning. The default is the last ten lines. With -f, continue reading new data from a regular file or named FIFO. If file is omitted or is -, read standard input.
+tee	Copy standard input to standard output and files	tee [-ai] [file...]	Use -a to append to the file operands and -i to ignore SIGINT. By default, named output files are created or truncated.
+true	Return a successful status	true	Exit with status zero and produce no output.
+tty	Print the terminal name for standard input	tty	Print the path of the terminal connected to standard input. If standard input is not a terminal, report this and return an unsuccessful status.
+uname	Print the system identity	uname [-amnrsv]	Select the system name with -s, node name with -n, release with -r, version with -v, or machine type with -m. Use -a for all fields. The default is -s.
+unlink	Remove one directory entry	unlink file	Remove the name given by file. Other hard links and open descriptors can still refer to the object.

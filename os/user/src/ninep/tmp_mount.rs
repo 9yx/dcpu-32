@@ -8,7 +8,7 @@ use crate::{
     stat::Stat,
     tmpfs::{TmpNode, FILES, NODES, ROOTS},
     AT_REMOVEDIR, EBADF, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOSPC,
-    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR,
+    O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 
 const DEVICE: u32 = 4;
@@ -462,6 +462,15 @@ impl TemporaryPort for ArchiveMount<'_> {
         self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
         let anchor = self.fids(node)?.anchor;
         self.client.setattr(anchor, SetAttributes { size: Some(length), ..SetAttributes::default() })
+    }
+
+    fn truncate_on_open(&mut self, node: TmpNode) -> Result<(), u32> {
+        self.tmp.as_mut().ok_or(EIO)?.attributes.clear();
+        let anchor = self.fids(node)?.anchor;
+        let (fid, _) = self.walk_from(anchor, b"")?;
+        let result = self.client.open(fid, O_WRONLY | O_TRUNC);
+        let _ = self.client.clunk(fid);
+        result.map(|_| ())
     }
 
     fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32> {

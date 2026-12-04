@@ -2,7 +2,7 @@ use crate::{
     cursors::CURSOR_SIDE, icon_size, menu_bar::BAR_HEIGHT, rects::FRAME_STROKE,
     scrollbar::STANDARD_THICKNESS, User, WindowHandle,
 };
-use dcpu32_gdi::DeviceProfile;
+use dcpu32_gdi::{DeviceProfile, Rop3};
 
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
@@ -28,6 +28,7 @@ pub const SM_CYVSCROLL: i32 = 20;
 pub const SM_CXHSCROLL: i32 = 21;
 pub const SM_DEBUG: i32 = 22;
 pub const SM_SWAPBUTTON: i32 = 23;
+/// SDK index 24. CompuData OEM reads the low word of PATCOPY at this index.
 pub const SM_FULLSCREEN: i32 = 24;
 pub const SM_CURSORLEVEL: i32 = 25;
 /// Number of metric indices defined by the Windows 1.x SDK header.
@@ -39,7 +40,7 @@ pub(crate) const CAPTION_HEIGHT: i32 = 14 + 2 * FRAME_STROKE;
 pub(crate) const DIALOG_FRAME_STROKE: i32 = 5 * FRAME_STROKE;
 
 impl User {
-    /// Read a metric in pixels, a Boolean flag, or a native window handle for SM_FULLSCREEN.
+    /// Read a metric from the native CompuData OEM profile.
     /// Unknown indices and metrics for unavailable facilities return zero.
     pub fn get_system_metrics(&self, index: i32) -> u32 {
         match index {
@@ -47,7 +48,9 @@ impl User {
                 self.get_client_rect(WindowHandle::DESKTOP).unwrap().right as u32
             }
             SM_CYSCREEN | SM_CYFULLSCREEN => {
-                self.get_client_rect(WindowHandle::DESKTOP).unwrap().bottom as u32
+                let height = self.get_client_rect(WindowHandle::DESKTOP).unwrap().bottom as u32;
+                let caption = if index == SM_CYFULLSCREEN { CAPTION_HEIGHT as u32 } else { 0 };
+                height.saturating_sub(caption)
             }
             SM_CXVSCROLL | SM_CYHSCROLL | SM_CYVTHUMB | SM_CXHTHUMB | SM_CYVSCROLL
             | SM_CXHSCROLL => STANDARD_THICKNESS as u32,
@@ -58,11 +61,16 @@ impl User {
             SM_CYICON => icon_size(DeviceProfile::Hercules).y as u32,
             SM_CXCURSOR | SM_CYCURSOR => CURSOR_SIDE,
             SM_CYMENU => BAR_HEIGHT as u32,
-            SM_MOUSEPRESENT => u32::from(self.mouse_present),
+            SM_MOUSEPRESENT => {
+                let present = self.pointer_session
+                    .and_then(|session| (session.positions)().ok()?.mouse_present)
+                    .unwrap_or(self.mouse_present);
+                u32::from(present)
+            }
+            // CompuData OEM initialization sets the SM_DEBUG entry to one.
+            SM_DEBUG => 1,
             SM_SWAPBUTTON => u32::from(self.mouse_buttons_swapped),
-            SM_FULLSCREEN => self
-                .visible_fullscreen_window()
-                .map_or(0, WindowHandle::raw),
+            SM_FULLSCREEN => Rop3::PATCOPY.code() & 0xffff,
             _ => 0,
         }
     }

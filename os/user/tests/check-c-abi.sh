@@ -523,6 +523,8 @@ _Static_assert(_Generic(&regcomp, int (*)(regex_t *, const char *, int): 1, defa
 _Static_assert(FNM_IGNORECASE == FNM_CASEFOLD && FNM_CASEFOLD == 16 && FNM_NOMATCH == 1 &&
                FNM_NOESCAPE == 2 && (FNM_PATHNAME | FNM_PERIOD) == 5, "fnmatch flags");
 typedef int (*visit_file)(const char *, const struct stat *, int, struct FTW *);
+typedef int (*visit_legacy_file)(const char *, const struct stat *, int);
+_Static_assert(_Generic(&ftw, int (*)(const char *, visit_legacy_file, int): 1, default: 0), "ftw ABI");
 _Static_assert(_Generic(&nftw, int (*)(const char *, visit_file, int, int): 1, default: 0), "nftw ABI");
 _Static_assert(sizeof(struct FTW) == 8 && __builtin_offsetof(struct FTW, level) == 4 &&
                FTW_DP == 5 && FTW_XDEV == 16, "nftw layout and selectors");

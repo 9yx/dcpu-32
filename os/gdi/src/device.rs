@@ -131,7 +131,7 @@ impl DeviceProfile {
         }
     }
 
-    fn metrics(self) -> Option<DeviceMetrics> {
+    pub fn metrics(self) -> Option<DeviceMetrics> {
         match self {
             Self::Hercules => {
                 let value = |item: DeviceCap| i32::from(HERCULES_CAPS[item as usize / 2]);
@@ -162,16 +162,43 @@ impl Gdi<'_> {
     /// Give a window fresh drawing state on an already opened display surface.
     /// The owner DC controls driver activation and outlives its views.
     pub fn create_display_view(&mut self, display: DcHandle) -> Result<DcHandle, Error> {
+        self.acquire_display_view(display, None)
+    }
+
+    /// Reissue a cached handle only in the display namespace that retired it.
+    pub fn acquire_display_view(
+        &mut self,
+        display: DcHandle,
+        preferred: Option<DcHandle>,
+    ) -> Result<DcHandle, Error> {
         let context = get(&self.contexts, display.0)?;
         if context.output != ContextOutput::Display || context.suspended {
             return Err(Error::InvalidParameter);
         }
-        self.new_context(
-            context.metrics,
-            context.profile,
-            ContextOutput::DisplayView(display),
-            context.state.bitmap,
-        )
+        let cached = preferred.and_then(|dc| {
+            self.cached_views.iter().position(|entry| *entry == Some((display, dc)))
+        });
+        let dc = self.allocate_context(
+            context.metrics, context.profile, ContextOutput::DisplayView(display),
+            context.state.bitmap, cached.and(preferred),
+        )?;
+        if let Some(slot) = cached {
+            self.cached_views[slot] = None;
+        }
+        Ok(dc)
+    }
+
+    /// Drop drawing state and references while retaining the HDC for reacquisition.
+    pub fn cache_display_view(&mut self, dc: DcHandle) -> Result<(), Error> {
+        let ContextOutput::DisplayView(display) = get(&self.contexts, dc.0)?.output else {
+            return Err(Error::InvalidParameter);
+        };
+        self.delete_dc(dc)?;
+        let slot = self.cached_views.iter().position(Option::is_none)
+            .unwrap_or(self.cached_views.len() - 1);
+        self.cached_views[..=slot].rotate_right(1);
+        self.cached_views[0] = Some((display, dc));
+        Ok(())
     }
 
     pub fn internal_create_dc(

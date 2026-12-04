@@ -13,9 +13,9 @@ use dcpu32_os_abi::{
     network_slot, task_slot, BootTask, NETWORK_ENDPOINT, ALARM, ARCHIVE_PID, ARCHIVE_SLOT, BOOT_ARCHIVE, BOOT_GRAPHICS,
     CALL_EXCHANGE_BUFFER, CALL_READ_BUFFER, CALL_READ_VECTOR, CALL_WRITE_VECTOR,
     CALL_WRITE_BUFFER, COPY_FROM_CALLER, COPY_TO_CALLER, DEFER_CANCELLABLE, DEFER_CANCEL_RETURN, DEFER_INTERRUPTIBLE, DEFER_REPLY, EXEC_CALLER, FORK_CALLER,
-    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_TTY_RECHECK, EVENT_UART,
+    EVENT_DEADLINE, EVENT_FILE_MAPPING_RELEASE, EVENT_FILE_MAPPING_WRITE, EVENT_KEYBOARD, EVENT_TTY_RECHECK, EVENT_UART,
     GETPGID, GETPPID, GETSID, GRAPHICS_PID, GRAPHICS_SLOT, IO_BUFFER_MAX, MASKED_EXCHANGE_BUFFER, MASKED_POSIX_CALL,
-    MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_UART, SERVER_PID,
+    MAX_TASKS, RECEIVE_DEADLINE, RECEIVE_DEADLINE_FIRST, RECEIVE_EVENT, RECEIVE_KEYBOARD, RECEIVE_UART, SERVER_PID,
     SERVER_SLOT as SERVER, SETPGID, SETSID, TTY_ACCESS, TTY_FOREGROUND, TTY_INTERRUPT, TTY_READERS, WAITPID,
 };
 
@@ -152,8 +152,7 @@ enum State {
 enum Receive {
     Plain,
     Until(u64),
-    Events,
-    EventsAndUart,
+    Events { devices: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -484,23 +483,39 @@ impl Kernel {
     }
 
     pub fn can_wait(&self) -> bool {
-        self.has_deadlines() || self.waiting_for_uart()
+        self.has_deadlines() || self.waiting_for_uart() || self.waiting_for_keyboard()
             || self.tasks.iter().any(|task| matches!(task.state, State::WaitingSignal(_) | State::WaitingWord(_)))
     }
 
     pub fn waiting_for_uart(&self) -> bool {
-        matches!(
-            self.tasks[SERVER].state,
-            State::WaitingForUart | State::Receiving(Receive::EventsAndUart)
-        )
+        self.tasks[SERVER].state == State::WaitingForUart
+            || self.waiting_for_device(RECEIVE_UART)
     }
 
     pub fn uart_ready(&mut self) {
         let event = match self.tasks[SERVER].state {
             State::WaitingForUart => [0; 4],
-            State::Receiving(Receive::EventsAndUart) => [0, EVENT_UART, 0, 0],
+            State::Receiving(Receive::Events { devices }) if devices & RECEIVE_UART != 0 => [0, EVENT_UART, 0, 0],
             _ => return,
         };
+        self.wake_device_receiver(event);
+    }
+
+    pub fn waiting_for_keyboard(&self) -> bool {
+        self.waiting_for_device(RECEIVE_KEYBOARD)
+    }
+
+    fn waiting_for_device(&self, device: u32) -> bool {
+        matches!(self.tasks[SERVER].state, State::Receiving(Receive::Events { devices }) if devices & device != 0)
+    }
+
+    pub fn keyboard_ready(&mut self) {
+        if self.waiting_for_keyboard() {
+            self.wake_device_receiver([0, EVENT_KEYBOARD, 0, 0]);
+        }
+    }
+
+    fn wake_device_receiver(&mut self, event: [u32; 4]) {
         self.tasks[SERVER].frame.complete(0, 0, event);
         self.tasks[SERVER].state = State::Ready;
         if !self.tasks[self.current].runnable() {
@@ -969,7 +984,7 @@ impl Kernel {
     }
 
     fn wake_posix_receiver(&mut self) {
-        if let State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart)) =
+        if let State::Receiving(mode @ Receive::Events { .. }) =
             self.tasks[SERVER].state
         {
             self.receive(SERVER, mode);
@@ -1408,6 +1423,8 @@ impl Kernel {
                         SERVER_PID => SERVER,
                         ARCHIVE_PID if self.services & BOOT_ARCHIVE != 0
                             && self.tasks[ARCHIVE_SLOT].alive() => ARCHIVE_SLOT,
+                        GRAPHICS_PID if self.services & BOOT_GRAPHICS != 0
+                            && self.tasks[GRAPHICS_SLOT].alive() => GRAPHICS_SLOT,
                         _ => return self.tasks[SERVER].error(EPERM),
                     };
                     if !matches!(ceiling, 0 | vm::PROT_WRITE) {
@@ -1601,7 +1618,7 @@ impl Kernel {
             (RECEIVE_EVENT | process_abi::RECEIVE_PROCESS_EVENT, SERVER) => {
                 use dcpu32_os_abi::RECEIVE_REALTIME_DEADLINE;
                 let interest = frame.regs[B];
-                if interest & !(RECEIVE_UART | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE) != 0
+                if interest & !(RECEIVE_UART | RECEIVE_KEYBOARD | RECEIVE_DEADLINE | RECEIVE_DEADLINE_FIRST | RECEIVE_REALTIME_DEADLINE) != 0
                     || interest & RECEIVE_DEADLINE_FIRST != 0 && interest & RECEIVE_DEADLINE == 0
                 {
                     return self.tasks[SERVER].error(EINVAL);
@@ -1614,7 +1631,7 @@ impl Kernel {
                 self.event_deadline_first = interest & RECEIVE_DEADLINE_FIRST != 0;
                 self.event_realtime_deadline = (interest & RECEIVE_REALTIME_DEADLINE != 0)
                     .then(|| u64::from(frame.regs[Y]) | (u64::from(frame.regs[A]) << 32));
-                let mode = if interest & RECEIVE_UART != 0 { Receive::EventsAndUart } else { Receive::Events };
+                let mode = Receive::Events { devices: interest & (RECEIVE_UART | RECEIVE_KEYBOARD) };
                 self.receive(SERVER, mode);
             }
             (3, receiver) if self.is_service(receiver) => self.reply(frame.regs[A], frame.payload(), None),
@@ -2303,7 +2320,7 @@ mod tests {
 
     #[test]
     fn shared_page_grants_choose_only_a_trusted_source_for_the_active_caller() {
-        let mut kernel = boot_four_with_archive(true);
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
         run(&mut kernel, CLIENT, vm::BORROW_SHARED_CALLER, 1, [0; 4]);
         assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], u32::MAX);
         run(&mut kernel, SERVER, vm::BORROW_SHARED_CALLER, 1, [0; 4]);
@@ -2312,10 +2329,15 @@ mod tests {
         assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[EX], u32::MAX);
         run(&mut kernel, CLIENT, 1, SERVER_PID, [77; 4]);
         run(&mut kernel, SERVER, 2, 0, [0; 4]);
-        run(&mut kernel, SERVER, vm::BORROW_SHARED_CALLER, 1, [0x8000, 4, vm::PROT_WRITE, 0]);
+        run(&mut kernel, SERVER, vm::BORROW_SHARED_CALLER, 1, [0x8000, 1, vm::PROT_WRITE, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EPERM);
         run(&mut kernel, SERVER, vm::BORROW_SHARED_CALLER, 1, [0x8000, ARCHIVE_PID, vm::PROT_EXEC, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+
+        kernel.services &= !BOOT_GRAPHICS;
+        run(&mut kernel, SERVER, vm::BORROW_SHARED_CALLER, 1, [0x8000, GRAPHICS_PID, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EPERM);
+        kernel.services |= BOOT_GRAPHICS;
 
         let mapping = vm::SharedMapping {
             request: vm::SharedMapRequest {
@@ -2324,7 +2346,11 @@ mod tests {
             },
             lease: 1, bytes: 42, staging: vm::START + vm::PAGE_SIZE,
         };
-        for (endpoint, root, max_write) in [(SERVER_PID, 0x3000, 0), (ARCHIVE_PID, 0x4000, vm::PROT_WRITE)] {
+        for (endpoint, root, max_write) in [
+            (SERVER_PID, 0x3000, 0),
+            (ARCHIVE_PID, 0x4000, vm::PROT_WRITE),
+            (GRAPHICS_PID, 0x5000, vm::PROT_WRITE),
+        ] {
             kernel.current = SERVER;
             let mut context = kernel.tasks[SERVER].frame;
             context.complete(vm::BORROW_SHARED_CALLER, 1, [0x8000, endpoint, max_write, 0]);
@@ -2950,7 +2976,24 @@ mod tests {
 
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         k.uart_ready();
-        assert_eq!(k.tasks[SERVER].state, State::Receiving(Receive::Events));
+        assert_eq!(k.tasks[SERVER].state, State::Receiving(Receive::Events { devices: 0 }));
+    }
+
+    #[test]
+    fn keyboard_irq_wakes_only_a_receiver_watching_keyboard() {
+        let mut kernel = boot_four();
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_UART, 0, 0, 0]);
+        kernel.keyboard_ready();
+        assert!(kernel.waiting_for_uart());
+        kernel.uart_ready();
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [RECEIVE_KEYBOARD, 0, 0, 0]);
+        assert!(!kernel.waiting_for_uart());
+        assert!(kernel.waiting_for_keyboard());
+        kernel.uart_ready();
+        assert!(kernel.waiting_for_keyboard());
+        kernel.keyboard_ready();
+        assert!(!kernel.waiting_for_keyboard());
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0, EVENT_KEYBOARD, 0, 0]);
     }
 
     #[test]
@@ -3226,7 +3269,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[A], 1);
         run(&mut kernel, SERVER, 3, 1, [0; 4]);
         run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
-        assert_eq!(kernel.tasks[SERVER].state, State::Receiving(Receive::Events));
+        assert_eq!(kernel.tasks[SERVER].state, State::Receiving(Receive::Events { devices: 0 }));
         run(&mut kernel, 3, 0, 0, [0; 4]);
         assert_eq!(kernel.tasks[SERVER].state, State::Ready);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [4, 0, 0, 0]);

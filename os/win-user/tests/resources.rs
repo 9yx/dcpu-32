@@ -71,8 +71,9 @@ fn accelerator_messages_match_distinct_input_types_and_dispatch_synchronously() 
                         assert_eq!(message.lparam, 1 << 16);
                         user.set_window_data(message.window.unwrap(), message.wparam)
                             .unwrap();
+                        return 0;
                     }
-                    0
+                    user.def_window_proc(message)
                 },
             },
         )
@@ -160,6 +161,24 @@ fn accelerator_messages_match_distinct_input_types_and_dispatch_synchronously() 
     );
     assert_eq!(user.window_data(window), Ok(1));
 
+    let mut duplicates = *MODULE;
+    // The second entry normally binds 'q'; make it match the first entry.
+    duplicates[0x132] = b'c';
+    let resources = Resources::parse(&duplicates).unwrap();
+    let table = load_accelerators(&resources, ResourceId::Number(1)).unwrap().unwrap();
+    user.set_window_procedure(window, |user, message| {
+        let window = message.window.unwrap();
+        if message.id == WM_COMMAND {
+            let commands = user.window_data(window).unwrap();
+            user.set_window_data(window, (commands << 8) | message.wparam).unwrap();
+            return 0;
+        }
+        user.def_window_proc(message)
+    }).unwrap();
+    user.set_window_data(window, 0).unwrap();
+    assert_eq!(user.translate_accelerator(window, table, &text, no_modifiers), Ok(true));
+    assert_eq!(user.window_data(window), Ok(0x0102));
+
     let mut broken = *MODULE;
     broken[315] &= !0x80;
     let resources = Resources::parse(&broken).unwrap();
@@ -192,4 +211,25 @@ fn rectangle_helpers_preserve_half_open_edges_and_checked_coordinates() {
     assert_eq!(copied, rect);
     set_rect_empty(&mut copied);
     assert_eq!(copied, Rect::default());
+}
+
+#[test]
+fn oem_byte_ranges_and_signed_extrema_use_32_bit_arguments() {
+    use dcpu32_win_user::utilities::{fill_bytes, max_signed, min_signed, move_bytes};
+
+    let mut memory = vec![0; 65_550];
+    let start = 65_540;
+    memory[start..start + 8].copy_from_slice(b"abcdefgh");
+    move_bytes(&mut memory, start as u32, start as u32 + 2, 6).unwrap();
+    assert_eq!(&memory[start..start + 8], b"ababcdef");
+    move_bytes(&mut memory, start as u32 + 2, start as u32, 6).unwrap();
+    assert_eq!(&memory[start..start + 8], b"abcdefef");
+    assert_eq!(move_bytes(&mut memory, 0, u32::MAX, 2), Err(Error::InvalidParameter));
+    assert_eq!(move_bytes(&mut memory, u32::MAX, 0, 0), Ok(()));
+    let bytes = &mut memory[start..start + 8];
+    assert_eq!(fill_bytes(bytes, 9, 0), Err(Error::InvalidParameter));
+    assert_eq!(fill_bytes(bytes, 3, 0x1234_5678), Ok(0x1234_5678));
+    assert_eq!(bytes, b"xxxdefef");
+    assert_eq!(min_signed(-90_000, 70_000), -90_000);
+    assert_eq!(max_signed(-90_000, 70_000), 70_000);
 }

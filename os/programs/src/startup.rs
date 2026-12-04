@@ -60,7 +60,7 @@ mod tests {
 
 #[macro_export]
 macro_rules! entry {
-    ($run:path) => {
+    ($run:path $(, $report_panic:path)?) => {
         #[no_mangle]
         unsafe extern "C" fn _start(block: *const dcpu32_guest::StartBlock) -> ! {
             let Some(startup) = (unsafe { $crate::startup::Startup::new(block) }) else {
@@ -70,7 +70,8 @@ macro_rules! entry {
         }
 
         #[panic_handler]
-        fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+            $($report_panic(_info);)?
             dcpu32_user::exit(125)
         }
     };

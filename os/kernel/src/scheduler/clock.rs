@@ -60,7 +60,7 @@ impl Kernel {
 
     fn event_wait(&self) -> Option<Receive> {
         match self.tasks[SERVER].state {
-            State::Receiving(mode @ (Receive::Events | Receive::EventsAndUart))
+            State::Receiving(mode @ Receive::Events { .. })
                 if self.event_deadline != 0 || self.event_realtime_deadline.is_some() => Some(mode),
             _ => None,
         }

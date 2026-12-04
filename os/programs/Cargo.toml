@@ -4,13 +4,33 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+fontations = ["dep:skrifa", "dep:zeno"]
+vello-cpu = ["dep:vello_cpu"]
+
 [dependencies]
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-user = { path = "../user" }
 miniz_oxide = "0.8.9"
 num-bigint = { version = "0.4.8", default-features = false }
+dcpu32-gpi = { path = "../gpi" }
 dcpu32-gdi = { path = "../gdi" }
 dcpu32-win-user = { path = "../win-user" }
+skrifa = { version = "0.47", default-features = false, features = ["libm"], optional = true }
+zeno = { version = "0.3.3", default-features = false, features = ["eval", "libm"], optional = true }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["libm", "u8_pipeline"], optional = true }
+
+[[bin]]
+name = "vello-demo"
+required-features = ["vello-cpu"]
+test = false
+bench = false
+
+[[bin]]
+name = "font-demo"
+required-features = ["fontations"]
+test = false
+bench = false
 
 [[bin]]
 name = "sh"
@@ -19,6 +39,11 @@ bench = false
 
 [[bin]]
 name = "bc"
+test = false
+bench = false
+
+[[bin]]
+name = "man"
 test = false
 bench = false
 
@@ -438,11 +463,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "write"
-test = false
-bench = false
-
-[[bin]]
 name = "ps"
 test = false
 bench = false
@@ -494,6 +514,11 @@ bench = false
 
 [[bin]]
 name = "mesg"
+test = false
+bench = false
+
+[[bin]]
+name = "write"
 test = false
 bench = false
 
@@ -584,6 +609,16 @@ bench = false
 
 [[bin]]
 name = "gettext-probe"
+test = false
+bench = false
+
+[[bin]]
+name = "gpi-demo"
+test = false
+bench = false
+
+[[bin]]
+name = "gpi-spooler"
 test = false
 bench = false
 

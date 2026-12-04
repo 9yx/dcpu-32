@@ -10,10 +10,11 @@ FLAGS := --locked --target-dir "$(OUT)" --release --target $(TARGET)
 GRAPHICS_RAM_MIB := 40
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
-SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod \
+MAN_CATALOG := usr/share/man/commands.tsv
+SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 
-.PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check bench-wc c-runtime
+.PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check user-system-menu-check bench-wc c-runtime
 image:
 	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user --bins
 	$(GUEST) build $(FLAGS) -p dcpu32-programs --bins
@@ -34,14 +35,15 @@ $(OUT)/shell-9p.bin: image
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
-$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group rootfs/etc/hosts rootfs/etc/networks rootfs/etc/protocols rootfs/etc/services rootfs/etc/console-login
+$(OUT)/shell.ustar: image rootfs/etc/passwd rootfs/etc/group rootfs/etc/hosts rootfs/etc/networks rootfs/etc/protocols rootfs/etc/services rootfs/etc/console-login rootfs/$(MAN_CATALOG)
 	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"
 	install -d -m 700 "$(SHELL_ROOT)/root"
 	install -m 755 $(foreach program,$(SHELL_TOOLS),"$(BINS)/$(program)") "$(SHELL_ROOT)/bin"
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["
+	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"
 	install -m 644 rootfs/etc/passwd rootfs/etc/group rootfs/etc/hosts rootfs/etc/networks rootfs/etc/protocols rootfs/etc/services rootfs/etc/console-login "$(SHELL_ROOT)/etc"
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$@" \
-	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group etc/hosts etc/networks etc/protocols etc/services etc/console-login root
+	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc etc/passwd etc/group etc/hosts etc/networks etc/protocols etc/services etc/console-login root usr usr/share usr/share/man "$(MAN_CATALOG)"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32
@@ -71,20 +73,114 @@ $(OUT)/graphics.bin: image
 
 graphics: $(OUT)/shell.ustar $(OUT)/graphics.bin
 	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
-	"$(EMU)" run "$(OUT)/graphics.bin" 46000000 --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(OUT)/shell.ustar"
+	"$(EMU)" run "$(OUT)/graphics.bin" 100000000 --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(OUT)/shell.ustar"
 
 graphics-check: $(OUT)/shell.ustar $(OUT)/graphics.bin
 	DCPU32_GRAPHICS_IMAGE="$(OUT)/graphics.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --target-dir "$(OUT)" -p os-image --test graphics -- --ignored
 
+.PHONY: sysmem-check
+sysmem-check:
+	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user \
+		--bin microkernel --bin sysmem-probe --bin posix-server-9p --bin archive-server --bin hgc-server
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/sysmem.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sysmem-probe" "$(BINS)/posix-server-9p" "$(OUT)/sysmem.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+	DCPU32_SYSMEM_IMAGE="$(OUT)/sysmem.bin" DCPU32_SYSMEM_ARCHIVE="$(OUT)/sysmem.ustar" cargo test --locked --target-dir "$(OUT)" -p os-image --test sysmem -- --ignored
+
+.PHONY: fontations-check
+fontations-check:
+	test -r "$(FONT_FILE)"
+	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
+		--features dcpu32-programs/fontations --bin microkernel --bin font-demo --bin posix-server-9p --bin archive-server --bin hgc-server
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	install -D -m 644 "$(FONT_FILE)" "$(OUT)/fontations-root/font.ttf"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/fontations.ustar" -C rootfs etc -C "$(OUT)/fontations-root" font.ttf
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/font-demo" "$(BINS)/posix-server-9p" "$(OUT)/fontations.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+	DCPU32_FONT_IMAGE="$(OUT)/fontations.bin" DCPU32_FONT_ARCHIVE="$(OUT)/fontations.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test fontations -- --ignored
+
+.PHONY: vello-check
+vello-check:
+	$(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
+		--features dcpu32-programs/vello-cpu --bin microkernel --bin vello-demo --bin posix-server-9p --bin archive-server --bin hgc-server
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/vello.ustar" etc
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/vello-demo" "$(BINS)/posix-server-9p" "$(OUT)/vello.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+	DCPU32_VELLO_IMAGE="$(OUT)/vello.bin" DCPU32_VELLO_ARCHIVE="$(OUT)/vello.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test vello -- --ignored
+
+.PHONY: gpi gpi-check gpi-image
+# The graphics profile only needs the guest client and its three servers.
+gpi-image:
+	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) build $(FLAGS) -p dcpu32-microkernel -p dcpu32-user -p dcpu32-programs \
+		--bin microkernel --bin gpi-demo --bin posix-server-9p --bin archive-server --bin hgc-server
+	cargo build --locked --target-dir "$(OUT)" --release --bin os-image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/gpi-demo" "$(BINS)/posix-server-9p" "$(OUT)/gpi.bin" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
+
+.PHONY: gpi-root
+GPI_SPOOLER_OUT := $(OUT)/gpi-spooler
+gpi-root:
+	mkdir -p "$(OUT)/gpi-modules/native"
+	# Keep the executable within the guest's exec image limit.
+	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 $(GUEST) build --locked --target-dir "$(GPI_SPOOLER_OUT)" --release --target $(TARGET) -p dcpu32-programs --bin gpi-spooler
+	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgpi -- -C codegen-units=1
+	DCPU32_LLVM_PLUGIN="$${DCPU32_LLVM_PLUGIN:-$(ROOT)/target/llvm-dcpu32/libDCPU32.so}" $(GUEST) rustc $(FLAGS) -p dcpu32-gpi --example pmgre -- -C codegen-units=1
+	@set -e; for pair in pmgpi:PMGPI pmgre:PMGRE; do \
+	    archive="$(BINS)/examples/lib$${pair%:*}.rlib"; \
+	    set -- $$(ar t "$$archive" | sed -n '/\.o$$/p'); test "$$#" -eq 1; \
+	    ar p "$$archive" "$$1" > "$(OUT)/gpi-modules/native/$${pair#*:}.DLL"; \
+	done
+	mkdir -p "$(OUT)"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/gpi.ustar" etc CONFIG.SYS
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(OUT)/gpi.ustar" -C gpi/tests/fixtures ibm4201-std-line.met
+	tar --format=ustar --numeric-owner --owner=0 --group=0 --mode=0755 -rf "$(OUT)/gpi.ustar" -C "$(GPI_SPOOLER_OUT)/$(TARGET)/release" gpi-spooler
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(OUT)/gpi.ustar" -C "$(OUT)/gpi-modules" native
+ifneq ($(strip $(GPI_FONT_DLL) $(GPI_MODULE_DIR)),)
+	mkdir -p "$(OUT)/gpi-modules/OS2/DLL"
+	tar --no-recursion --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(OUT)/gpi.ustar" -C "$(OUT)/gpi-modules" OS2 OS2/DLL
+endif
+ifneq ($(GPI_FONT_DLL),)
+	cp "$(GPI_FONT_DLL)" "$(OUT)/gpi-modules/OS2/DLL/FONTS.DLL"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -rf "$(OUT)/gpi.ustar" -C "$(OUT)/gpi-modules" OS2/DLL/FONTS.DLL
+endif
+ifneq ($(GPI_MODULE_DIR),)
+	tar --format=ustar --numeric-owner --owner=0 --group=0 --transform='s|^|OS2/DLL/|' -rf "$(OUT)/gpi.ustar" -C "$(GPI_MODULE_DIR)" PMGPI.DLL PMGRE.DLL
+endif
+
+gpi: gpi-image gpi-root
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
+	"$(EMU)" run "$(OUT)/gpi.bin" $(INTERACTIVE_STEPS) --ram-mib $(GRAPHICS_RAM_MIB) --hgc --disk-ro "$(OUT)/gpi.ustar"
+
+gpi-check: gpi-image gpi-root
+	DCPU32_GPI_MODULES="$(if $(GPI_MODULE_DIR),1,0)" DCPU32_GPI_FONT="$(if $(GPI_FONT_DLL),1,0)" DCPU32_GPI_IMAGE="$(OUT)/gpi.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/gpi.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test gpi -- --ignored
+
 $(OUT)/user-window.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/user-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server"
 
-user-window: $(OUT)/shell.ustar $(OUT)/user-window.bin
-	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
-	"$(EMU)" run "$(OUT)/user-window.bin" $(INTERACTIVE_STEPS) --ram-mib $(GRAPHICS_RAM_MIB) --hgc --console --disk-ro "$(OUT)/shell.ustar"
+USER_WINDOW_ARCHIVE := $(OUT)/shell.ustar
+ifneq ($(strip $(USER_OEM_EXE)),)
+USER_WINDOW_ARCHIVE := $(OUT)/user-window.ustar
+.PHONY: $(USER_WINDOW_ARCHIVE)
+$(USER_WINDOW_ARCHIVE): $(OUT)/shell.ustar
+	mkdir -p "$(OUT)/user-modules/windows"
+	cp "$(USER_OEM_EXE)" "$(OUT)/user-modules/windows/USER.EXE"
+	cp "$<" "$@"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 --no-recursion -rf "$@" -C "$(OUT)/user-modules" windows windows/USER.EXE
+endif
 
-user-window-check: $(OUT)/shell.ustar $(OUT)/user-window.bin
-	DCPU32_USER_WINDOW_IMAGE="$(OUT)/user-window.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/shell.ustar" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored
+user-window: $(USER_WINDOW_ARCHIVE) $(OUT)/user-window.bin
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32 --features sdl3
+	"$(EMU)" run "$(OUT)/user-window.bin" $(INTERACTIVE_STEPS) --ram-mib $(GRAPHICS_RAM_MIB) --hgc --console --disk-ro "$(USER_WINDOW_ARCHIVE)"
+
+user-window-check: $(USER_WINDOW_ARCHIVE) $(OUT)/user-window.bin
+	DCPU32_USER_WINDOW_IMAGE="$(OUT)/user-window.bin" DCPU32_GRAPHICS_ARCHIVE="$(USER_WINDOW_ARCHIVE)" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored console_event_closes_the_window_and_user_repaints_hercules
+ifneq ($(strip $(USER_OEM_EXE)),)
+	DCPU32_USER_CREDITS=1 DCPU32_USER_WINDOW_IMAGE="$(OUT)/user-window.bin" DCPU32_GRAPHICS_ARCHIVE="$(USER_WINDOW_ARCHIVE)" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored console_event_closes_the_window_and_user_repaints_hercules
+endif
+
+$(OUT)/user-system-menu.bin: image
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/user-demo" "$(BINS)/posix-server-9p" "$@" --archive "$(BINS)/archive-server" --graphics "$(BINS)/hgc-server" --arg --system-menu-check
+
+user-system-menu-check: $(USER_WINDOW_ARCHIVE) $(OUT)/user-system-menu.bin
+	DCPU32_USER_MENU_IMAGE="$(OUT)/user-system-menu.bin" DCPU32_GRAPHICS_ARCHIVE="$(USER_WINDOW_ARCHIVE)" DCPU32_GRAPHICS_RAM_MIB=$(GRAPHICS_RAM_MIB) cargo test --locked --release --target-dir "$(OUT)" -p os-image --test user_window -- --ignored system_menu_bitmap_survives_posix_publication_and_repaint
 
 $(OUT)/programs.bin: image
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/programs-probe" "$(BINS)/posix-server" "$@"
@@ -119,6 +215,7 @@ shell-check: shell-image emulator
 	python3 tests/fuser.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/bc.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/more.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/man.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/ctags.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/locale-command.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/libintl.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"

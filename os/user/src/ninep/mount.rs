@@ -716,7 +716,9 @@ impl ArchivePort for ArchiveMount<'_> {
         &mut self, handle: RemoteHandle, writer: Option<RemoteHandle>,
     ) -> Result<Option<crate::SharedExtent>, u32> {
         let file = self.file(handle)?.file;
-        if !self.mutable_root && !self.root_is_exfat && file.qid.path & super::placed::DISK_QID == 0 {
+        if self.device != DEV_MOUNT_ID && !self.mutable_root && !self.root_is_exfat
+            && file.qid.path & super::placed::DISK_QID == 0
+        {
             return Ok(None);
         }
         let writer = writer.map(|handle| self.file(handle).map(|entry| entry.file)).transpose()?;
@@ -786,7 +788,7 @@ impl ArchivePort for ArchiveMount<'_> {
             return Err(EROFS);
         }
         let file = self.file(handle)?.file;
-        self.client.setattr(file.fid, super::SetAttributes { size: Some(length), ..Default::default() })
+        self.client.setattr(file.fid, super::SetAttributes::truncate(length))
     }
 
     fn allocate(&mut self, handle: RemoteHandle, range: core::ops::Range<u64>) -> Result<(), u32> {

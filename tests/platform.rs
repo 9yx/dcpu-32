@@ -1,4 +1,4 @@
-use dcpu32::board::{Board, FileDisk, MemoryDisk, Sector, SectorStore, DEFAULT_RAM, ENTROPY};
+use dcpu32::board::{Board, FileDisk, MemoryDisk, Sector, SectorStore, UartFrame, UartOutput, DEFAULT_RAM, ENTROPY};
 use dcpu32::ports::{Bus, Mode, Width};
 use std::io;
 
@@ -109,7 +109,7 @@ fn uart_is_fifo_with_non_destructive_invalid_access_and_level_irq() {
     }
     b.receive(8);
     assert_eq!(read(&mut b, UART + 8), 7);
-    assert!(b.write(UART + 16, Width::Word, 3, Mode::User).is_err());
+    assert!(b.write(UART + 16, Width::Word, 8, Mode::User).is_err());
     assert_eq!(read(&mut b, UART + 8), 7);
     write(&mut b, UART + 16, 1);
     assert_eq!(read(&mut b, UART + 8), 3);
@@ -121,6 +121,53 @@ fn uart_is_fifo_with_non_destructive_invalid_access_and_level_irq() {
     write(&mut b, UART + 4, 65);
     assert_eq!(b.take_output(), [65]);
     assert!(b.take_output().is_empty());
+}
+
+#[test]
+fn uart_sampled_frames_check_enabled_parity_and_the_first_stop_bit() {
+    let mut b = board();
+    // 7 data bits, even parity, two transmitted stop bits.
+    write(&mut b, UART + 0x28, 0x0c1e);
+    let data = u16::from(b'A') << 1; // A has two set bits.
+    b.receive_uart_frame(data | (1 << 9));
+    assert_eq!(read(&mut b, UART + 8), 3);
+    assert_eq!(read(&mut b, UART), u32::from(b'A'));
+
+    b.receive_uart_frame(data | (1 << 8));
+    assert_eq!(read(&mut b, UART + 8), 27);
+    write(&mut b, UART + 16, 6);
+    assert_eq!(read(&mut b, UART), u32::from(b'A'));
+    assert_eq!(read(&mut b, UART + 8), 2);
+
+    b.receive_uart_frame(0);
+    assert_eq!(read(&mut b, UART + 0x1c), 0x100);
+    assert_eq!(read(&mut b, UART + 0x1c), 0);
+    assert_eq!(read(&mut b, UART), u32::MAX);
+}
+
+#[test]
+fn uart_output_keeps_frame_timing_and_break_order_across_register_changes() {
+    let mut b = board();
+    write(&mut b, UART + 0x28, 0x0c1e);
+    write(&mut b, UART + 4, 0xc1);
+    write(&mut b, UART + 0x14, 1);
+    write(&mut b, UART + 0x14, 1);
+    write(&mut b, UART + 0x28, 0x5d04);
+    write(&mut b, UART + 4, 0xff);
+    write(&mut b, UART + 0x14, 0);
+    assert_eq!(
+        b.take_uart_output(),
+        [
+            UartOutput::Frame(UartFrame { data: b'A', bits: 0x682, half_bits: 22, divisor: 12 }),
+            UartOutput::Break(true),
+            UartOutput::Frame(UartFrame { data: 0x1f, bits: 0xfe, half_bits: 15, divisor: 93 }),
+            UartOutput::Break(false),
+        ]
+    );
+    assert!(b.take_output().is_empty());
+    write(&mut b, UART + 4, 0x41);
+    assert_eq!(b.take_output(), [1]);
+    assert!(b.take_uart_output().is_empty());
 }
 
 #[test]

@@ -62,6 +62,42 @@ fn notice(user: &mut User, message: Message) -> i32 {
 }
 
 #[test]
+fn button_styles_report_the_control_type_with_the_window_flags() {
+    let mut user = User::new(120, 60);
+    let parent = parent(&mut user, User::def_window_proc);
+    for (bits, kind) in [
+        (0, ButtonKind::Push), (1, ButtonKind::DefaultPush), (2, ButtonKind::Check),
+        (3, ButtonKind::AutoCheck), (4, ButtonKind::Radio), (5, ButtonKind::ThreeState),
+        (6, ButtonKind::AutoThreeState), (7, ButtonKind::GroupBox), (8, ButtonKind::UserDefined),
+    ] {
+        let handle = button(&mut user, parent, kind);
+        assert_eq!(user.get_window_long(handle, GWL_STYLE), Ok(WS_CHILD | 0x1000_0000 | bits));
+        user.destroy_window(handle).unwrap();
+    }
+}
+
+#[test]
+fn replacing_button_type_changes_activation_and_releases_a_group_box_press() {
+    let mut user = User::new(120, 60);
+    let parent = parent(&mut user, notice);
+    let handle = button(&mut user, parent, ButtonKind::Push);
+    let style = user.get_window_long(handle, GWL_STYLE).unwrap();
+    assert_eq!(user.set_window_long(handle, GWL_STYLE, style | 15 | WS_GROUP), Err(Error::Unsupported));
+    assert_eq!(user.get_window_long(handle, GWL_STYLE), Ok(style));
+    assert_eq!(user.set_window_word(handle, GWL_STYLE, style | 3 | WS_TABSTOP), Ok(style));
+    let inside = Point::new(7, 7);
+    send_mouse(&mut user, WM_LBUTTONDOWN, inside);
+    send_mouse(&mut user, WM_LBUTTONUP, inside);
+    assert_eq!(user.send_message(handle, BM_GETCHECK, 0, 0), Ok(1));
+    send_mouse(&mut user, WM_LBUTTONDOWN, inside);
+    assert_eq!(user.get_capture(), Some(handle));
+    assert_eq!(user.set_window_long(handle, GWL_STYLE, style | 7), Ok(style | 3 | WS_TABSTOP));
+    assert_eq!(user.get_capture(), None);
+    assert_eq!(user.send_message(handle, WM_NCHITTEST, 0, 0), Ok(HTTRANSPARENT));
+    assert_eq!(user.window_data(parent), Ok(0x101));
+}
+
+#[test]
 fn mouse_capture_can_cancel_or_activate_a_checkbox() {
     let mut user = User::new(120, 60);
     let parent = parent(&mut user, notice);

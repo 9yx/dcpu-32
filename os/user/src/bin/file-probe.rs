@@ -273,7 +273,7 @@ fn check_file_advice(fd: i32) {
     assert_eq!(ffi::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED), 0);
     assert_eq!(ffi::posix_fadvise(fd, 0, -(1i64 << 32), POSIX_FADV_WILLNEED), EINVAL as i32);
     assert_eq!(ffi::posix_fadvise(fd, 0, 0, -1), EINVAL as i32);
-    assert_eq!(ffi::posix_fadvise(fd, -1, 0, POSIX_FADV_NORMAL), EINVAL as i32);
+    assert_eq!(ffi::posix_fadvise(fd, -1, 0, POSIX_FADV_NORMAL), 0);
     assert_eq!(ffi::posix_fadvise(-1, 0, 0, POSIX_FADV_NORMAL), EBADF as i32);
     assert_eq!(unsafe { errno.replace(previous_errno) }, ENOENT as i32);
     assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(3));

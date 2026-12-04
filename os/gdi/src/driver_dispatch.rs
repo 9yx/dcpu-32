@@ -504,7 +504,7 @@ fn require_bitmap(gdi: &Gdi<'_>, dc: DcHandle) -> Result<(), Error> {
     }
 }
 
-fn dither_brush(color: ColorRef) -> [u8; 8] {
+pub(crate) fn dither_brush(color: ColorRef) -> [u8; 8] {
     let [r, g, b, _] = color.raw().to_le_bytes();
     let intensity = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
     let dots = (intensity + 1) / 4;

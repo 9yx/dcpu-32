@@ -121,12 +121,12 @@ fn click_pairs_require_the_same_target_button_release_and_distance() {
 
 #[test]
 fn a_failed_enqueue_does_not_consume_the_click_pair() {
-    let (mut user, class, _, _) = setup();
+    let (mut user, class, window, _) = setup();
+    user.set_focus(Some(window)).unwrap();
     user.set_class_double_clicks(class, true).unwrap();
     click(&mut user, 10, 10, WM_LBUTTONDOWN);
-    for _ in 0..MAX_MESSAGE_QUEUE {
-        user.post_message(Message::application(WM_USER, 0, 0))
-            .unwrap();
+    for _ in 0..MAX_DEVICE_MESSAGE_QUEUE {
+        user.post_character('a').unwrap();
     }
     assert_eq!(
         user.post_mouse(WM_LBUTTONDOWN, Point::new(10, 10), MK_LBUTTON),
@@ -136,7 +136,95 @@ fn a_failed_enqueue_does_not_consume_the_click_pair() {
         user.peek_message(MessageFilter::default(), true)
             .unwrap()
             .id,
-        WM_USER
+        WM_CHAR
     );
     click(&mut user, 10, 10, WM_LBUTTONDBLCLK);
+}
+
+#[test]
+fn capture_mode_one_recognizes_client_double_clicks_without_class_style() {
+    let (mut user, _, left, right) = setup();
+    assert_eq!(user.set_capture_mode(Some(left), 1), Ok(None));
+    click(&mut user, 75, 20, WM_LBUTTONDOWN);
+    let double = mouse(&mut user, WM_LBUTTONDOWN, 75, 20, MK_LBUTTON);
+    assert_eq!((double.window, double.id), (Some(left), WM_LBUTTONDBLCLK));
+    mouse(&mut user, WM_LBUTTONUP, 75, 20, 0);
+    assert_eq!(user.set_capture(right), Ok(Some(left)));
+    click(&mut user, 75, 20, WM_LBUTTONDOWN);
+    click(&mut user, 75, 20, WM_LBUTTONDOWN);
+    assert_eq!(user.set_capture_mode(None, 1), Ok(Some(right)));
+    click(&mut user, 20, 20, WM_LBUTTONDOWN);
+    click(&mut user, 20, 20, WM_LBUTTONDOWN);
+    assert_eq!(user.release_capture(), None);
+    click(&mut user, 20, 20, WM_LBUTTONDOWN);
+    click(&mut user, 20, 20, WM_LBUTTONDOWN);
+}
+
+#[test]
+fn filtered_capture_tracks_mouse_then_keyboard_and_leaves_other_posts() {
+    let (mut user, _, left, right) = setup();
+    let marker = WM_USER + 1;
+    for message in [
+        Message::window(right, marker, 0, 0),
+        Message::window(right, WM_SYSKEYUP, 7, 0),
+        Message::window(left, WM_LBUTTONUP, 0, 0),
+    ] {
+        user.post_message(message).unwrap();
+    }
+    let mut ids = Vec::new();
+    user.track_capture(
+        Message::window(left, WM_LBUTTONDOWN, 0, 0), 1, 3,
+        |user, message| {
+            assert_eq!(message.window, Some(left));
+            ids.push(message.id);
+            if message.id == WM_KEYUP {
+                assert_eq!(user.set_capture(right), Ok(Some(left)));
+            }
+        },
+        |_| -> Result<bool, Error> { panic!("input already queued") },
+        |_, _| panic!("unrelated posts must remain queued"),
+    ).unwrap();
+    assert_eq!(ids, [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_KEYUP]);
+    assert_eq!(user.get_capture(), Some(right));
+    assert_eq!(user.peek_message(MessageFilter::default(), true).unwrap().id, marker);
+}
+
+#[test]
+fn unfiltered_capture_dispatches_other_windows_and_stops_on_quit() {
+    let (mut user, _, left, right) = setup();
+    user.post_message(Message::window(right, WM_LBUTTONUP, 0, 0)).unwrap();
+    let mut dispatched = false;
+    user.track_capture(
+        Message::window(left, WM_LBUTTONDOWN, 0, 0), 2, 0,
+        |_, message| assert_eq!(message.id, WM_LBUTTONDOWN),
+        |_| -> Result<bool, Error> { panic!("no wait expected") },
+        |user, message| {
+            assert_eq!((message.window, message.id), (Some(right), WM_LBUTTONUP));
+            dispatched = true;
+            user.post_quit_message(3);
+            Ok(())
+        },
+    ).unwrap();
+    assert!(dispatched);
+    assert_eq!(user.get_capture(), Some(left));
+}
+
+#[test]
+fn mouse_only_capture_waits_and_observes_capture_loss_without_eating_keys() {
+    let (mut user, _, left, right) = setup();
+    user.post_message(Message::window(right, WM_KEYDOWN, 0x41, 0)).unwrap();
+    let mut waits = 0;
+    user.track_capture(
+        Message::window(left, WM_LBUTTONDOWN, 0, 0), 2, 2,
+        |_, message| assert_eq!(message.id, WM_LBUTTONDOWN),
+        |user| -> Result<bool, Error> {
+            waits += 1;
+            assert_eq!(user.release_capture(), Some(left));
+            Ok(true)
+        },
+        |_, _| panic!("keyboard input must remain queued"),
+    ).unwrap();
+    assert_eq!(waits, 1);
+    let key = user.peek_message(MessageFilter::default(), true).unwrap();
+    assert_eq!((key.window, key.id, key.wparam), (Some(right), WM_KEYDOWN, 0x41));
 }

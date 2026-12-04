@@ -104,6 +104,7 @@ impl Planar {
 pub(crate) enum ReadPixels<'a> {
     Colors(&'a [u32]),
     Planes(Planar, &'a [u8]),
+    PackedRgb(BitmapInfo, &'a [u8]),
 }
 
 impl ReadPixels<'_> {
@@ -112,6 +113,13 @@ impl ReadPixels<'_> {
         match self {
             Self::Colors(colors) => colors[index],
             Self::Planes(layout, bytes) => layout.read(bytes, index),
+            Self::PackedRgb(info, bytes) => {
+                let width = info.width as usize;
+                let stride = info.width_bytes as usize;
+                let pixel_bytes = info.bits_per_pixel as usize / 8;
+                let offset = index / width * stride + index % width * pixel_bytes;
+                ColorRef::rgb(bytes[offset], bytes[offset + 1], bytes[offset + 2]).raw()
+            }
         }
     }
 }

@@ -209,7 +209,7 @@ impl<D: BlockDevice> Server<'_, D> {
                                 }
                             }
                             events
-                        } else if let Some(events) = self.fs.user_message_poll(file.node, file.can_read()) {
+                        } else if let Some(events) = self.fs.user_message_poll(file.node, file.can_read(), file.can_write()) {
                             events | if select && events & (POLLERR | POLLHUP) != 0 { READ_EVENTS } else { 0 }
                         } else {
                             READ_EVENTS | POLLOUT | if select { POLLPRI } else { 0 }

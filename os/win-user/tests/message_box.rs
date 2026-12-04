@@ -41,6 +41,33 @@ fn owner(user: &mut User, procedure: WindowProc) -> WindowHandle {
 }
 
 #[test]
+fn message_box_filter_has_its_own_context_code() {
+    let mut user = User::new(400, 220);
+    let mut pixels = vec![0; 400 * 220];
+    let (mut gdi, dc) = screen(&mut pixels);
+    user.set_windows_hook(WH_MSGFILTER, Some(|_, message, code| {
+        if message.id == WM_KEYDOWN {
+            assert_eq!((code, message.wparam), (MSGF_MESSAGEBOX, 0x58));
+            message.wparam = 0x0d;
+        }
+        false
+    })).unwrap();
+    let mut sent = false;
+    let result = user.message_box(
+        MessageBoxSpec { owner: None, text: b"Test", caption: None, style: MB_OK },
+        &mut gdi, dc,
+        |user| {
+            assert!(!sent);
+            sent = true;
+            user.post_key(0x58, true)?;
+            Ok(true)
+        },
+        |user, gdi, message| dispatch(user, gdi, dc, message),
+    ).unwrap();
+    assert_eq!(result, Some(IDOK as i32));
+}
+
+#[test]
 fn six_button_sets_return_the_focused_command_and_restore_the_owner() {
     let mut user = User::new(400, 220);
     let mut pixels = vec![0; 400 * 220];

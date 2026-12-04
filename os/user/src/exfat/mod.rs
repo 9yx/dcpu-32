@@ -14,7 +14,7 @@ pub use format::{
     format, format_texfat, format_with_options, format_with_sector_size, FormatOptions,
 };
 pub(crate) use mutation::{
-    encode_name, stream_and_checksum_fit_sector, validate_symlink_target, EntryParent,
+    encode_name, stream_and_checksum_fit_sector, validate_symlink_target, EntryParent, Resize,
 };
 pub use repair::{
     find_orphan_extents, find_unlinked_backings, repair_allocation_bitmap, repair_clean,

@@ -47,6 +47,27 @@ pub(crate) enum EntryParent<'a> {
     Directory(&'a mut Entry, Option<Stream>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Resize {
+    Length(u64),
+    TruncateOnOpen,
+}
+
+impl Resize {
+    pub(crate) fn length(self) -> u64 {
+        match self {
+            Self::Length(length) => length,
+            Self::TruncateOnOpen => 0,
+        }
+    }
+
+    fn apply_mode(self, entry: &mut Entry) {
+        if matches!(self, Self::Length(_)) {
+            clear_set_id(entry);
+        }
+    }
+}
+
 impl EntryParent<'_> {
     fn stream(&self) -> Stream {
         match self {
@@ -1659,21 +1680,21 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         if entry.attributes & 1 != 0 {
             return Err(EROFS);
         }
-        self.resize_data(Some(EntryParent::Stream(parent)), entry, length)
+        self.resize_data(Some(EntryParent::Stream(parent)), entry, Resize::Length(length))
     }
 
     pub(crate) fn resize_data(
         &mut self,
         parent: Option<EntryParent<'_>>,
         entry: &mut Entry,
-        length: u64,
+        resize: Resize,
     ) -> Result<(), u32> {
         if self.geometry().fat_count == 2 {
             return self.set_texfat_attributes(
                 parent,
                 entry,
                 None,
-                Some(length),
+                Some(resize),
                 [TimeUpdate::Omit; 2],
                 false,
             );
@@ -1681,7 +1702,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         self.set_attributes(
             parent.as_ref().map(EntryParent::stream),
             entry,
-            Some(length),
+            Some(resize),
             [TimeUpdate::Omit; 2],
             true,
         )
@@ -1782,28 +1803,29 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         &mut self,
         parent: Option<Stream>,
         entry: &mut Entry,
-        size: Option<u64>,
+        resize: Option<Resize>,
         times: [TimeUpdate; 2],
         status_changed: bool,
     ) -> Result<(), u32> {
         if self.read_only() {
             return Err(EROFS);
         }
-        if size.is_some() {
+        if resize.is_some() {
             self.check_file(*entry)?;
         }
         let mut updated = *entry;
         if status_changed {
             self.mark_status(&mut updated)?;
         }
-        let changed_size = size.filter(|&length| length != entry.stream.data_length);
-        if changed_size.is_some() && times[1] == TimeUpdate::Omit {
+        let changed_size = resize.filter(|resize| resize.length() != entry.stream.data_length);
+        let opening = matches!(resize, Some(Resize::TruncateOnOpen));
+        if (changed_size.is_some() || opening) && times[1] == TimeUpdate::Omit {
             self.mark_modified(&mut updated)?;
         }
         self.apply_times(&mut updated, times)?;
-        if let Some(length) = changed_size {
-            clear_set_id(&mut updated);
-            return self.resize_entry(parent, entry, updated, length);
+        if let Some(resize) = changed_size {
+            resize.apply_mode(&mut updated);
+            return self.resize_entry(parent, entry, updated, resize.length());
         }
         if updated == *entry {
             return Ok(());
@@ -1822,12 +1844,12 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         mut parent: Option<EntryParent<'_>>,
         entry: &mut Entry,
         unix: Option<UnixMetadata>,
-        length: Option<u64>,
+        resize: Option<Resize>,
         times: [TimeUpdate; 2],
         status_changed: bool,
     ) -> Result<(), u32> {
         let mut updated =
-            self.prepare_texfat_attributes(*entry, unix, length, times, status_changed)?;
+            self.prepare_texfat_attributes(*entry, unix, resize, times, status_changed)?;
         if entry.ctime.is_none() && matches!(parent, Some(EntryParent::Stream(_))) {
             updated.ctime = None;
         }
@@ -2475,7 +2497,7 @@ impl<D: BlockDevice> Filesystem<'_, D> {
         &self,
         entry: Entry,
         unix: Option<UnixMetadata>,
-        length: Option<u64>,
+        resize: Option<Resize>,
         times: [TimeUpdate; 2],
         status_changed: bool,
     ) -> Result<Entry, u32> {
@@ -2489,16 +2511,19 @@ impl<D: BlockDevice> Filesystem<'_, D> {
             }
             updated.unix = Some(unix);
         }
-        let changed_length = length.filter(|&length| length != entry.stream.data_length);
-        if status_changed || unix.is_some() || changed_length.is_some() {
+        let changed_length = resize.filter(|resize| resize.length() != entry.stream.data_length);
+        let opening = matches!(resize, Some(Resize::TruncateOnOpen));
+        if status_changed || unix.is_some() || changed_length.is_some() || opening {
             updated.ctime = self.change_time(entry, None)?;
         }
-        if let Some(length) = changed_length {
+        if let Some(resize) = changed_length {
             if entry.is_directory() {
                 return Err(EISDIR);
             }
-            self.set_texfat_length(&mut updated, length)?;
-            clear_set_id(&mut updated);
+            self.set_texfat_length(&mut updated, resize.length())?;
+            resize.apply_mode(&mut updated);
+        }
+        if changed_length.is_some() || opening {
             if times[1] == TimeUpdate::Omit {
                 self.mark_modified(&mut updated)?;
             } else {

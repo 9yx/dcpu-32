@@ -515,6 +515,16 @@ impl<'a> TmpFs<'a> {
     }
 
     pub(crate) fn resize(&mut self, node: TmpNode, length: u64, now: Timespec) -> Result<(), u32> {
+        self.set_size(node, length, now)?;
+        self.inode_mut(node).access.mode &= !SET_ID;
+        Ok(())
+    }
+
+    pub(crate) fn truncate_on_open(&mut self, node: TmpNode) -> Result<(), u32> {
+        self.set_size(node, 0, self.now()?)
+    }
+
+    fn set_size(&mut self, node: TmpNode, length: u64, now: Timespec) -> Result<(), u32> {
         if matches!(self.inode(node).access.mode & S_IFMT, S_IFBLK | S_IFCHR) {
             return Err(EINVAL);
         }
@@ -526,7 +536,6 @@ impl<'a> TmpFs<'a> {
         let base = node.0 * FILE_BYTES;
         self.ram.zero(base + file.size.min(length), base + file.size.max(length));
         file.size = length;
-        file.access.mode &= !SET_ID;
         file.set_modified(now);
         Ok(())
     }

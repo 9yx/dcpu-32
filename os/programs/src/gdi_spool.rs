@@ -248,17 +248,8 @@ impl<D: FnMut(&[u8]) -> Result<DialogResponse, u32>> Backend for PosixSpoolBacke
                 .unwrap_or(path)
                 .eq_ignore_ascii_case(b"LPT1")
         {
-            stat(LPT1_PATH)?;
-            let mut temporary = [0; PATH_MAX];
-            let (fd, length) = begin_file(b"/tmp/lpt1", &mut temporary, 0o600, O_RDWR)?;
-            // Keep a private open description until the job finishes. An abort
-            // closes it without sending any of the staged bytes to the device.
-            if let Err(error) = unlink(&temporary[..length]) {
-                let _ = close(fd);
-                return Err(error);
-            }
             return Ok(PosixSpoolJob {
-                fd,
+                fd: begin_parallel_job()?,
                 target: PosixPrintTarget::Parallel,
             });
         }
@@ -352,14 +343,7 @@ impl<D: FnMut(&[u8]) -> Result<DialogResponse, u32>> Backend for PosixSpoolBacke
                     (end == JobEnd::Complete).then_some(path),
                 )
             }
-            PosixPrintTarget::Parallel => {
-                let submitted = if end == JobEnd::Complete {
-                    submit_parallel(job.fd)
-                } else {
-                    Ok(())
-                };
-                submitted.and(close(job.fd))
-            }
+            PosixPrintTarget::Parallel => finish_parallel_job(&[job.fd], end == JobEnd::Complete),
         }
     }
 
@@ -372,21 +356,41 @@ impl<D: FnMut(&[u8]) -> Result<DialogResponse, u32>> Backend for PosixSpoolBacke
     }
 }
 
-fn submit_parallel(spool: i32) -> Result<(), u32> {
-    lseek(spool, 0, SEEK_SET)?;
+pub(crate) fn begin_parallel_job() -> Result<i32, u32> {
+    stat(LPT1_PATH)?;
+    let mut temporary = [0; PATH_MAX];
+    let (fd, length) = begin_file(b"/tmp/lpt1", &mut temporary, 0o600, O_RDWR)?;
+    // Keep a private open description until submission or cancellation.
+    if let Err(error) = unlink(&temporary[..length]) {
+        let _ = close(fd);
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+pub(crate) fn finish_parallel_job(spools: &[i32], submit: bool) -> Result<(), u32> {
+    let mut result = if submit && !spools.is_empty() { submit_parallel(spools) } else { Ok(()) };
+    for &spool in spools {
+        result = result.and(close(spool));
+    }
+    result
+}
+
+fn submit_parallel(spools: &[i32]) -> Result<(), u32> {
     let port = open(LPT1_PATH, O_WRONLY)?;
+    let result = spools.iter().try_for_each(|&spool| copy_parallel(spool, port));
+    result.and(close(port))
+}
+
+fn copy_parallel(spool: i32, port: i32) -> Result<(), u32> {
+    lseek(spool, 0, SEEK_SET)?;
     let mut buffer = [0; 512];
-    let result = loop {
+    loop {
         match read(spool, &mut buffer) {
             Err(EINTR) => continue,
-            Err(error) => break Err(error),
-            Ok(0) => break Ok(()),
-            Ok(count) => {
-                if let Err(error) = write_all(port, &buffer[..count]) {
-                    break Err(error);
-                }
-            }
+            Err(error) => return Err(error),
+            Ok(0) => return Ok(()),
+            Ok(count) => write_all(port, &buffer[..count])?,
         }
-    };
-    result.and(close(port))
+    }
 }

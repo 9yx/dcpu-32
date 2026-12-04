@@ -43,6 +43,10 @@ fn draw_icon_combines_msb_first_masks_and_preserves_dc_colors() {
     assert_eq!(gdi.text_color(dc), Ok(inverse));
     assert_eq!(gdi.background_color(dc), Ok(bg));
 
+    gdi.set_bitmap_pixels(bitmap, &[bg.raw(); 32]).unwrap();
+    assert_eq!(user.draw_static_output(&mut gdi, dc, dcpu32_win_user::StaticOutput::Icon(handle)), Ok(false));
+    assert_eq!(&gdi.bitmap_pixels(bitmap).unwrap()[..4], &expected);
+
     let mut recording = [0; 640];
     let record = gdi.create_metafile(&mut recording).unwrap();
     user.draw_icon(handle, &mut gdi, record, Point::new(0, 0))
@@ -100,6 +104,58 @@ fn hercules_compacts_both_masks_and_reports_the_nominal_size() {
 }
 
 #[test]
+fn dialog_static_icons_resolve_names_and_numbers_and_use_display_metrics() {
+    use dcpu32_win_user::{DialogSpec, DialogTemplate, DialogUnits};
+
+    let resources = Resources::parse(MODULE).unwrap();
+    let mut bytes = 0x1000_0000u32.to_le_bytes().to_vec();
+    bytes.push(3);
+    for word in [4i16, 4, 76, 76] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.extend([0, 0, 0]);
+    for (x, y, id, title) in [
+        (2i16, 2i16, 11u16, &b"GLYPH\0"[..]),
+        (36, 2, 12, &b"\xff\x01\x00"[..]),
+        (2, 36, 13, &b"missing\0"[..]),
+    ] {
+        for word in [x, y, 0, -4] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(id.to_le_bytes());
+        bytes.extend(0x5000_0003u32.to_le_bytes());
+        bytes.push(0x82);
+        bytes.extend_from_slice(title);
+        bytes.push(0);
+    }
+    let mut user = User::new(720, 348);
+    let dialog = user.create_dialog_from_template(
+        &resources,
+        DialogTemplate::parse(&bytes).unwrap(),
+        DialogSpec { owner: None, units: DialogUnits::new(4, 8).unwrap(), procedure: None },
+    ).unwrap();
+    let mut pixels = vec![0; 720 * 348];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(720, 348, &mut pixels).unwrap();
+    let display = gdi.create_dc(DeviceProfile::Hercules, bitmap).unwrap();
+    let (white, black) = (ColorRef::WHITE, ColorRef::BLACK);
+    for (id, expected) in [(11, [white, black, black, white]), (12, [white, white, black, black]), (13, [white; 4])] {
+        let icon = user.get_dlg_item(dialog, id).unwrap().unwrap();
+        assert_eq!(user.get_client_rect(icon), Ok(Rect::new(0, 0, 32, 32)));
+        let style = user.get_window_long(icon, dcpu32_win_user::GWL_STYLE).unwrap();
+        assert_eq!(style & 0x1f, 3);
+        let text = style & !0x1f;
+        assert_eq!(user.set_window_long(icon, dcpu32_win_user::GWL_STYLE, text), Ok(style));
+        assert_eq!(user.set_window_long(icon, dcpu32_win_user::GWL_STYLE, style), Ok(text));
+        let origin = user.client_to_screen(icon, Point::default()).unwrap();
+        user.paint(icon, &mut gdi, display, |_, _, _| unreachable!()).unwrap();
+        for (x, color) in expected.into_iter().enumerate() {
+            assert_eq!(gdi.get_pixel(display, Point::new(origin.x + x as i32, origin.y)), Ok(color));
+        }
+    }
+}
+
+#[test]
 fn class_icon_replaces_the_default_glyph_when_minimized() {
     let resources = Resources::parse(MODULE).unwrap();
     let mut user = User::new(120, 100);
@@ -113,11 +169,12 @@ fn class_icon_replaces_the_default_glyph_when_minimized() {
         .unwrap()
         .unwrap();
     let class = user
-        .register_class(
-            b"Icons",
+        .register_class_fields(
+            dcpu32_win_user::ClassSelector::Name(b"Icons"),
             Class {
                 procedure: User::def_window_proc,
             },
+            dcpu32_win_user::ClassRegistration { icon: Some(icon), ..Default::default() },
         )
         .unwrap();
     let window = user
@@ -129,7 +186,8 @@ fn class_icon_replaces_the_default_glyph_when_minimized() {
             visible: true,
         })
         .unwrap();
-    assert_eq!(user.set_class_icon(class, Some(icon)), Ok(None));
+    assert_eq!(user.get_class_word(window, GCW_HICON), Ok(icon.raw()));
+    assert_eq!(user.set_class_word(window, GCW_HICON, u32::MAX), Err(Error::InvalidResource));
     assert_eq!(user.get_class_word(window, GCW_HICON), Ok(icon.raw()));
     user.close_window(window).unwrap();
     let rect = user.get_window_rect(window).unwrap();
@@ -147,8 +205,10 @@ fn class_icon_replaces_the_default_glyph_when_minimized() {
         &gdi.bitmap_pixels(bitmap).unwrap()[index..index + 4],
         &[0, 0x00ff_ffff, 0, 0x00ff_ffff]
     );
-    assert_eq!(user.set_class_icon(class, None), Ok(Some(icon)));
+    assert_eq!(user.set_class_word(window, GCW_HICON, 0), Ok(icon.raw()));
     assert_eq!(user.get_class_word(window, GCW_HICON), Ok(0));
+    assert_eq!(user.set_class_icon(class, Some(icon)), Ok(None));
+    assert_eq!(user.set_class_word(window, GCW_HICON, 0), Ok(icon.raw()));
 }
 
 #[test]

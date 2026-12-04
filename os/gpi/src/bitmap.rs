@@ -1,0 +1,868 @@
+//! GpiBitBlt works in device coordinates regardless of the modelling transform.
+use crate::{point_bounds, transform::Space, Gpi, GpiError, GpiResult, Point, Rect, Rgb};
+use crate::device::DriverKind;
+use dcpu32_gdi::{ColorRef, Rop3};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Or,
+    And,
+    Ignore,
+}
+
+struct Image<'a> {
+    pixels: &'a [u8],
+    printer_pels: Option<&'a [core::cell::Cell<u8>]>,
+    width: i32,
+    height: i32,
+    palette: &'a [Rgb],
+    background: Rgb,
+}
+
+impl Image<'_> {
+    fn sample(&self, x: i32, y: i32, target_mono: bool, ink: Rgb, paper: Rgb) -> u32 {
+        let index = (self.height - 1 - y) as usize * self.width as usize + x as usize;
+        let pel = usize::from(match self.printer_pels {
+            Some(pixels) => pixels[index].get(),
+            None => self.pixels[index],
+        });
+        let color = self.palette.get(pel).copied().unwrap_or(self.palette[0]);
+        let color = match (self.palette.len() <= 2, target_mono) {
+            (true, false) => {
+                if pel == 1 {
+                    ink
+                } else {
+                    paper
+                }
+            }
+            (false, true) => {
+                if color == self.background {
+                    paper
+                } else {
+                    ink
+                }
+            }
+            _ => color,
+        };
+        color.to_u32()
+    }
+}
+
+enum Source<'a> {
+    Surface(Image<'a>),
+    Bitmap(&'a Bitmap<'a>),
+}
+
+impl Source<'_> {
+    fn size(&self) -> (i32, i32) {
+        match self {
+            Self::Surface(image) => (image.width, image.height),
+            Self::Bitmap(bitmap) => (i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
+        }
+    }
+
+    fn sample(&self, x: i32, y: i32, mono: bool, ink: Rgb, paper: Rgb) -> u32 {
+        match self {
+            Self::Surface(image) => image.sample(x, y, mono, ink, paper),
+            Self::Bitmap(bitmap) => {
+                let row = &bitmap.bytes[y as usize * bitmap.stride..];
+                let x = x as usize;
+                let rgb = if bitmap.info.bits == 1 {
+                    if bitmap.info.index(row, x) == 1 {
+                        ink
+                    } else {
+                        paper
+                    }
+                } else {
+                    bitmap.info.rgb(row, x, bitmap.palette)
+                };
+                rgb.to_u32()
+            }
+        }
+    }
+}
+
+impl Gpi<'_> {
+    /// Transfer from another PS, or use None for a source-independent operation.
+    pub fn bit_blt(
+        &mut self,
+        source: Option<&Gpi<'_>>,
+        points: &[Point],
+        rop: u8,
+        compression: Compression,
+    ) -> GpiResult<()> {
+        let image = source.map(|ps| Image {
+            pixels: ps.pixels(),
+            printer_pels: ps.surface.printer.map(|(_, pels)| pels),
+            width: ps.width(),
+            height: ps.height(),
+            palette: ps.device_palette(),
+            background: ps.resolve(ps.background()).unwrap(),
+        });
+        self.blit(
+            image.map(Source::Surface),
+            points,
+            Rop3::from_index(rop),
+            compression,
+            None,
+        )
+    }
+
+    /// Transfer a bitmap to a world-coordinate rectangle. Only the two target
+    /// corners pass through the PS transforms. The bitmap stays in device pels.
+    pub fn wc_bit_blt(
+        &mut self,
+        bitmap: Option<&Bitmap<'_>>,
+        points: &[Point; 4],
+        rop: u8,
+        compression: Compression,
+    ) -> GpiResult<()> {
+        if let Some(recorder) = self.record_graphics()? {
+            return recorder.wc_bit_blt(bitmap, points, rop, compression);
+        }
+        let mut points = *points;
+        let mut model_target = None;
+        for (stage, mut matrix) in [self.state.model, self.state.view, self.state.default_view].into_iter().enumerate() {
+            // Remove rotation while retaining the length of each transformed unit axis.
+            let m = &mut matrix.0;
+            for i in [0, 3] {
+                let x = i64::from(m[i]);
+                let y = i64::from(m[i + 1]);
+                let length = ((x * x) as u64 + (y * y) as u64).isqrt();
+                m[i] = 0;
+                m[i + 1] = 0;
+                m[if i == 0 { 0 } else { 4 }] =
+                    i32::try_from(length).map_err(|_| GpiError::INVALID_PARAMETER)?;
+            }
+            for point in &mut points[..2] {
+                *point = matrix.convert(*point)?;
+            }
+            if stage == 0 {
+                model_target = Some(Rect::new(points[0].x, points[0].y, points[1].x, points[1].y));
+            }
+        }
+        for point in &mut points[..2] {
+            *point = self.viewport_convert(*point, false)?;
+        }
+        self.blit(
+            bitmap.map(Source::Bitmap),
+            &points,
+            Rop3::from_index(rop),
+            compression,
+            model_target,
+        )
+    }
+
+    /// Copy within the selected bitmap. The caller supplies one byte per
+    /// surface pel to preserve the original source for overlapping transfers.
+    pub fn bit_blt_within(
+        &mut self,
+        points: &[Point],
+        rop: u8,
+        compression: Compression,
+        scratch: &mut [u8],
+    ) -> GpiResult<()> {
+        let rop = Rop3::from_index(rop);
+        if !rop.uses_source() {
+            return self.blit(None, points, rop, compression, None);
+        }
+        let copy = scratch
+            .get_mut(..self.width() as usize * self.height() as usize)
+            .ok_or(GpiError::INVALID_PARAMETER)?;
+        if self.surface.printer.is_some() {
+            for (index, pel) in copy.iter_mut().enumerate() {
+                *pel = self.surface.pel_at(index);
+            }
+        } else {
+            copy.copy_from_slice(self.pixels());
+        }
+        // Self-blitting borrows the destination mutably; snapshot the source palette too.
+        let mut palette = [Rgb::BLACK; 256];
+        let palette = &mut palette[..self.device_palette().len()];
+        palette.copy_from_slice(self.device_palette());
+        let image = Image {
+            pixels: copy,
+            printer_pels: None,
+            width: self.width(),
+            height: self.height(),
+            palette,
+            background: self.resolve(self.background())?,
+        };
+        self.blit(Some(Source::Surface(image)), points, rop, compression, None)
+    }
+
+    fn model_bounds_of_device_pels(&self, device: Rect) -> GpiResult<Rect> {
+        let mut corners = [
+            Point::new(device.left, device.bottom),
+            Point::new(device.left, device.top),
+            Point::new(device.right, device.bottom),
+            Point::new(device.right, device.top),
+        ];
+        for p in &mut corners {
+            *p = self.convert_point(Space::Device, Space::Model, *p)?;
+        }
+        Ok(point_bounds(&corners))
+    }
+
+    fn include_blt_bounds(&mut self, device: Rect, model: Option<Rect>, rop: Rop3) -> GpiResult<()> {
+        if !self.boundary_enabled
+            || self.picking.is_some()
+            || device.is_empty()
+            || model.is_some() && rop.index() == 0xaa
+        {
+            return Ok(());
+        }
+        let target = model.unwrap_or(device);
+        if target.is_empty() {
+            return Ok(());
+        }
+        // The transfer rectangles are half-open in their respective spaces.
+        let pels = Rect::new(target.left, target.bottom, target.right - 1, target.top - 1);
+        let bounds = if model.is_some() { pels } else { self.model_bounds_of_device_pels(pels)? };
+        self.include_model_bounds(bounds);
+        Ok(())
+    }
+
+    fn blit(
+        &mut self,
+        image: Option<Source<'_>>,
+        points: &[Point],
+        rop: Rop3,
+        mode: Compression,
+        model_target: Option<Rect>,
+    ) -> GpiResult<()> {
+        if !(2..=4).contains(&points.len()) {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let dest = Rect::new(points[0].x, points[0].y, points[1].x, points[1].y);
+        let width = dest
+            .right
+            .checked_sub(dest.left)
+            .ok_or(GpiError::INVALID_PARAMETER)?;
+        let height = dest
+            .top
+            .checked_sub(dest.bottom)
+            .ok_or(GpiError::INVALID_PARAMETER)?;
+        if width < 0 || height < 0 {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let source = if rop.uses_source() {
+            let image = image.ok_or(GpiError::INVALID_PARAMETER)?;
+            let start = *points.get(2).ok_or(GpiError::INVALID_PARAMETER)?;
+            let (sw, sh) = points
+                .get(3)
+                .map_or((i64::from(width), i64::from(height)), |end| {
+                    (
+                        i64::from(end.x) - i64::from(start.x),
+                        i64::from(end.y) - i64::from(start.y),
+                    )
+                });
+            if sw < 0 || sh < 0 {
+                return Err(GpiError::INVALID_PARAMETER);
+            }
+            if sw == 0 || sh == 0 {
+                return Ok(());
+            }
+            Some((image, start, sw, sh))
+        } else {
+            None
+        };
+        let Some(bounds) = self.state.clip.intersection(dest) else {
+            return self.include_blt_bounds(dest, model_target, rop);
+        };
+        let pattern = if rop.uses_pattern() {
+            Some(self.fill_pattern()?)
+        } else {
+            None
+        };
+        let foreground = self.ink();
+        let background = self.resolve(self.background())?;
+        self.include_blt_bounds(dest, model_target, rop)?;
+        let visible_pel = |rect: Rect| {
+            (rect.bottom..rect.top).any(|y| {
+                (rect.left..rect.right).any(|x| self.device_visible(Point::new(x, y)))
+            })
+        };
+        if let Some(hit) = self.picking {
+            self.picking = Some(hit || visible_pel(bounds));
+            return Ok(());
+        }
+        if self.direct_pick.as_ref().and_then(|pick| bounds.intersection(pick.aperture)).is_some_and(visible_pel) {
+            self.record_pick();
+        }
+        if !self.display_enabled {
+            return Ok(());
+        }
+        let target_mono = self.device_palette().len() <= 2;
+        for y in bounds.bottom..bounds.top {
+            for x in bounds.left..bounds.right {
+                let p = Point::new(x, y);
+                if !self.device_visible(p) {
+                    continue;
+                }
+                let mut sample = 0;
+                if let Some((image, start, sw, sh)) = &source {
+                    let span = |index: i32, origin: i32, src: i64, dst: i32, limit: i32| {
+                        let map = |i: i32| i64::from(origin) + i64::from(i) * src / i64::from(dst);
+                        let first = map(index);
+                        let last = if mode == Compression::Ignore {
+                            first + 1
+                        } else {
+                            map(index + 1).max(first + 1)
+                        };
+                        let limit = i64::from(limit);
+                        let clipped = first.clamp(0, limit) as i32..last.clamp(0, limit) as i32;
+                        (clipped, first >= 0 && last <= limit)
+                    };
+                    let (source_width, source_height) = image.size();
+                    let (rows, whole_y) =
+                        span(y - dest.bottom, start.y, *sh, height, source_height);
+                    let (cols, whole_x) = span(x - dest.left, start.x, *sw, width, source_width);
+                    // The specification leaves samples outside the source undefined.
+                    // This device supplies zero, including in AND/OR compression.
+                    if mode == Compression::And && whole_x && whole_y {
+                        sample = 0xffffff;
+                    }
+                    for row in rows {
+                        for col in cols.clone() {
+                            let rgb = image.sample(col, row, target_mono, foreground, background);
+                            if mode == Compression::And {
+                                sample &= rgb;
+                            } else {
+                                sample |= rgb;
+                            }
+                        }
+                    }
+                }
+                let index = self.surface.index(p).unwrap();
+                // Dynamic replay XORs a mask independent of the current raster,
+                // so that removing the segment applies the same mask again.
+                let dst = if self.dynamic_mix {
+                    ColorRef::BLACK
+                } else {
+                    ColorRef::from_raw(self.surface.color_at(index).to_u32())
+                };
+                let result = rop.apply(
+                    ColorRef::from_raw(
+                        pattern
+                            .as_ref()
+                            .and_then(|pat| pat.sample(p, foreground))
+                            .unwrap_or(background)
+                            .to_u32(),
+                    ),
+                    ColorRef::from_raw(sample),
+                    dst,
+                );
+                let color = Rgb::from_u32(result.raw());
+                if self.dynamic_mix {
+                    self.surface.mix_pel(p, color, crate::MixMode::Xor);
+                } else {
+                    self.surface.store_pel(index, self.surface.pel_for(color));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// OS/2 1.x BITMAPINFOHEADER. Table entries following the twelve-byte
+/// header are blue, green, red triples. All scan lines start on a DWORD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapInfo {
+    pub width: u16,
+    pub height: u16,
+    pub bits: u16,
+}
+
+impl BitmapInfo {
+    pub fn parse(bytes: &[u8]) -> GpiResult<Self> {
+        let h = bytes.get(..12).ok_or(GpiError::INVALID_PARAMETER)?;
+        let word = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]);
+        if h[..4] != 12u32.to_le_bytes() || word(8) != 1 || !matches!(word(10), 1 | 4 | 8 | 24) {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        Ok(Self {
+            width: word(4),
+            height: word(6),
+            bits: word(10),
+        })
+    }
+
+    fn stride(self) -> GpiResult<usize> {
+        if !matches!(self.bits, 1 | 4 | 8 | 24) {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        Ok((usize::from(self.width) * usize::from(self.bits)).div_ceil(32) * 4)
+    }
+
+    pub(super) fn byte_len(self) -> GpiResult<usize> {
+        if self.width == 0 || self.height == 0 {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        self.stride()?
+            .checked_mul(usize::from(self.height))
+            .ok_or(GpiError::INVALID_PARAMETER)
+    }
+
+    pub(super) fn colors(self) -> usize {
+        if self.bits == 24 {
+            0
+        } else {
+            1 << self.bits
+        }
+    }
+
+    // Copy complete pels, preserving the destination's unused bits and row padding.
+    fn copy_row(self, source: &[u8], dest: &mut [u8]) {
+        let bits = usize::from(self.width) * usize::from(self.bits);
+        let whole = bits / 8;
+        dest[..whole].copy_from_slice(&source[..whole]);
+        if bits % 8 != 0 {
+            let mask = 255u8 << (8 - bits % 8);
+            dest[whole] = (dest[whole] & !mask) | (source[whole] & mask);
+        }
+    }
+
+    fn rgb(self, row: &[u8], x: usize, palette: &[Rgb]) -> Rgb {
+        if self.bits == 24 {
+            Rgb::new(row[x * 3 + 2], row[x * 3 + 1], row[x * 3])
+        } else {
+            palette[self.index(row, x) as usize]
+        }
+    }
+
+    fn index(self, row: &[u8], x: usize) -> u8 {
+        let bits = usize::from(self.bits);
+        (row[x * bits / 8] >> (8 - bits - (x * bits) % 8)) & (255 >> (8 - bits))
+    }
+}
+
+enum BitmapBytes<'a> {
+    Borrowed(&'a [u8]),
+    Writable(&'a mut [u8]),
+}
+
+impl core::ops::Deref for BitmapBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Writable(bytes) => bytes,
+        }
+    }
+}
+
+/// Borrowed handle to a validated, bottom-up OS/2 bitmap.
+pub struct Bitmap<'a> {
+    dimension: core::cell::Cell<(i32, i32)>,
+    pub(crate) driver: DriverKind,
+    pub(crate) driver_info: core::cell::Cell<u32>,
+    info: BitmapInfo,
+    stride: usize,
+    palette: &'a [Rgb],
+    bytes: BitmapBytes<'a>,
+}
+
+/// Delete the bitmap and clear its handle. A PS that still uses the bitmap
+/// holds a shared borrow, preventing deletion while it remains in use.
+///
+/// ```compile_fail
+/// use dcpu32_gpi::{bitmap::{delete_bitmap, Bitmap}, Gpi};
+/// fn delete_in_use<'a>(ps: &mut Gpi<'a>, handle: &'a mut Option<Bitmap<'a>>) {
+///     ps.set_bitmap_id(1, handle.as_ref().unwrap()).unwrap();
+///     delete_bitmap(handle).unwrap();
+///     ps.query_bitmap_handle(1).unwrap();
+/// }
+/// ```
+pub fn delete_bitmap(handle: &mut Option<Bitmap<'_>>) -> GpiResult<()> {
+    crate::pmgre::gre_entry3_delete_bitmap(handle, 0, crate::pmgre::DELETE_BITMAP).map(|_| ())
+}
+
+impl<'a> Bitmap<'a> {
+    pub fn new(info: BitmapInfo, palette: &'a [Rgb], bytes: &'a [u8]) -> GpiResult<Self> {
+        let stride = info.stride()?;
+        let size = info.byte_len()?;
+        if info.bits != 1 && palette.len() < info.colors() {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        Ok(Self {
+            dimension: core::cell::Cell::new((0, 0)),
+            driver: DriverKind::Raster,
+            driver_info: core::cell::Cell::new(0),
+            info,
+            stride,
+            palette,
+            bytes: BitmapBytes::Borrowed(bytes.get(..size).ok_or(GpiError::INVALID_PARAMETER)?),
+        })
+    }
+
+    pub(super) fn from_initialized(
+        info: BitmapInfo, palette: &'a [Rgb], bytes: &'a mut [u8], driver: DriverKind,
+    ) -> GpiResult<Self> {
+        Ok(Self {
+            dimension: core::cell::Cell::new((0, 0)),
+            driver,
+            driver_info: core::cell::Cell::new(0),
+            info,
+            stride: info.stride()?,
+            palette,
+            bytes: BitmapBytes::Writable(bytes),
+        })
+    }
+
+    fn raster_offset(&self, index: usize) -> (usize, usize) {
+        let width = usize::from(self.info.width);
+        let y = usize::from(self.info.height) - 1 - index / width;
+        (y * self.stride, index % width)
+    }
+
+    pub(super) fn write_pixel(&mut self, index: usize, color: Rgb) -> Rgb {
+        let (row, x) = self.raster_offset(index);
+        let BitmapBytes::Writable(bytes) = &mut self.bytes else { unreachable!() };
+        if self.info.bits == 24 {
+            let at = row + x * 3;
+            bytes[at..at + 3].copy_from_slice(&[color.blue, color.green, color.red]);
+            color
+        } else {
+            let index = dcpu32_pmgre::nearest_index(self.palette, color);
+            let bits = usize::from(self.info.bits);
+            let shift = 8 - bits - x * bits % 8;
+            let mask = (255u8 >> (8 - bits)) << shift;
+            let byte = &mut bytes[row + x * bits / 8];
+            *byte = (*byte & !mask) | (index << shift);
+            self.palette[usize::from(index)]
+        }
+    }
+
+    /// Optional physical dimensions in tenths of a millimetre.
+    #[inline]
+    pub fn set_dimension(&self, width: i32, height: i32) {
+        self.dimension.set((width, height));
+    }
+
+    #[inline]
+    pub fn dimension(&self) -> (i32, i32) {
+        self.dimension.get()
+    }
+
+    #[inline]
+    pub fn parameters(&self) -> BitmapInfo {
+        self.info
+    }
+
+    pub(crate) fn raster(&self) -> (&[u8], &[Rgb]) {
+        (&self.bytes, self.palette)
+    }
+
+    pub(crate) fn tile(&self, x: i64, y: i64, ink: Rgb) -> Option<Rgb> {
+        let x = x.rem_euclid(i64::from(self.info.width)) as usize;
+        let y = y.rem_euclid(i64::from(self.info.height)) as usize;
+        let row = &self.bytes[y * self.stride..][..self.stride];
+        if self.info.bits == 1 {
+            (self.info.index(row, x) != 0).then_some(ink)
+        } else {
+            Some(self.info.rgb(row, x, self.palette))
+        }
+    }
+}
+
+impl<'a> Gpi<'a> {
+    /// Exchange the application's handle (None releases) with the bitmap in the memory DC.
+    pub fn set_bitmap(&mut self, handle: &mut Option<Bitmap<'a>>) -> GpiResult<()> {
+        crate::pmgre::gre_entry4_set_bitmap(self, handle, 0, crate::pmgre::SET_BITMAP)
+    }
+
+    pub(super) fn exchange_bitmap(&mut self, handle: &mut Option<Bitmap<'a>>) -> GpiResult<()> {
+        if self.surface.memory_extent.is_none() || self.surface.metafile_device {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+        let (width, height) = if let Some(bitmap) = handle {
+            if !matches!(bitmap.bytes, BitmapBytes::Writable(_)) {
+                return Err(GpiError::UNSUPPORTED);
+            }
+            let info = bitmap.info;
+            let count = usize::from(info.width) * usize::from(info.height);
+            let pixels = self.surface.pixels.get_mut(..count).ok_or(GpiError::CAPACITY)?;
+            for (index, pel) in pixels.iter_mut().enumerate() {
+                let (row, x) = bitmap.raster_offset(index);
+                let rgb = info.rgb(&bitmap.bytes[row..], x, bitmap.palette);
+                *pel = dcpu32_pmgre::nearest_index(self.surface.colors, rgb);
+            }
+            (i32::from(info.width), i32::from(info.height))
+        } else {
+            (0, 0)
+        };
+        self.surface.width = width;
+        self.surface.height = height;
+        core::mem::swap(&mut self.surface.selected_bitmap, handle);
+        Ok(())
+    }
+}
+
+impl Gpi<'_> {
+    /// Create a bitmap in caller-owned storage. Some supplies the CBM_INIT
+    /// scan lines and RGB table for the requested format.
+    pub fn create_bitmap<'a>(
+        &self,
+        format: BitmapInfo,
+        initial: Option<(&[u8], &[Rgb])>,
+        pixels: &'a mut [u8],
+        palette: &'a mut [Rgb],
+    ) -> GpiResult<Bitmap<'a>> {
+        crate::pmgre::gre_entry7_create_bitmap(
+            self, format, initial, pixels, palette, 0, crate::pmgre::CREATE_BITMAP,
+        )
+    }
+
+    /// Draw top-down, MSB-first image rows starting at the current position.
+    /// Image dimensions count device pels, independently of page units.
+    pub fn image(&mut self, format: i32, width: i32, height: i32, data: &[u8]) -> GpiResult<()> {
+        if format != 0 || !(1..=2040).contains(&width) || height <= 0 {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let stride = (width as usize).div_ceil(8);
+        if stride.checked_mul(height as usize) != Some(data.len()) {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        self.image_rows(width, height, data.chunks_exact(stride))
+    }
+
+    pub(crate) fn image_rows<'b>(
+        &mut self, width: i32, height: i32, rows: impl Iterator<Item = &'b [u8]>,
+    ) -> GpiResult<()> {
+        if let Some(recorder) = self.record_graphics()? {
+            return recorder.image(width, height, rows);
+        }
+        let origin = self.to_device(self.position())?;
+        if self.boundary_enabled && self.picking.is_none() {
+            let right = origin.x.checked_add(width - 1).ok_or(GpiError::INVALID_PARAMETER)?;
+            let bottom = origin.y.checked_sub(height - 1).ok_or(GpiError::INVALID_PARAMETER)?;
+            let footprint = Rect::new(origin.x, bottom, right, origin.y);
+            self.include_model_bounds(self.model_bounds_of_device_pels(footprint)?);
+        }
+        let left = i64::from(origin.x);
+        let top = i64::from(origin.y);
+        let clip = self.state.clip;
+        let xs =
+            left.max(i64::from(clip.left))..(left + i64::from(width)).min(i64::from(clip.right));
+        let first = (top + 1 - i64::from(clip.top)).clamp(0, i64::from(height)) as usize;
+        let end = (top + 1 - i64::from(clip.bottom)).clamp(0, i64::from(height)) as usize;
+        let ink = self.ink();
+        for (row, data) in rows.enumerate().take(end).skip(first) {
+            let y = top - row as i64;
+            for x in xs.clone() {
+                let col = (x - left) as usize;
+                let p = Point::new(x as i32, y as i32);
+                if data[col / 8] & (0x80 >> (col % 8)) != 0 {
+                    self.plot(p, ink);
+                } else {
+                    self.plot_background(p);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return plane/depth pairs, reporting the closest palette format first.
+    pub fn query_device_bitmap_formats(&self, out: &mut [i32]) -> GpiResult<()> {
+        if out.len() % 2 != 0 {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let depths = self.query_device().bitmap_depths();
+        out.fill(0);
+        for (pair, depth) in out.chunks_exact_mut(2).zip(depths) {
+            pair.copy_from_slice(&[1, depth]);
+        }
+        Ok(())
+    }
+
+    pub fn bitmap_parameters(&self, bits: u16) -> GpiResult<BitmapInfo> {
+        let info = BitmapInfo {
+            width: self
+                .width()
+                .try_into()
+                .map_err(|_| GpiError::INVALID_SURFACE)?,
+            height: self
+                .height()
+                .try_into()
+                .map_err(|_| GpiError::INVALID_SURFACE)?,
+            bits,
+        };
+        info.stride()?;
+        Ok(info)
+    }
+
+    /// Convert scan lines into the selected device bitmap. Bitmap transfers
+    /// operate directly on storage, independently of clipping and line mix.
+    pub fn set_bitmap_bits(
+        &mut self,
+        start: u16,
+        count: u16,
+        info: BitmapInfo,
+        palette: &[Rgb],
+        bytes: &[u8],
+    ) -> GpiResult<usize> {
+        crate::pmgre::gre_entry8_set_bitmap_bits(self, 0, start, count, info, palette, bytes, 0, crate::pmgre::SET_BITMAP_BITS)
+    }
+
+    pub(super) fn write_bitmap_scans(
+        &mut self,
+        start: u16,
+        count: u16,
+        info: BitmapInfo,
+        palette: &[Rgb],
+        bytes: &[u8],
+    ) -> GpiResult<usize> {
+        if self.surface.hercules_display
+            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none())
+        {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+
+        let stride = info.stride()?;
+        if i32::from(info.width) != self.width()
+            || palette.len() < info.colors()
+            || i32::from(start) > self.height()
+        {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let rows = usize::from(count).min((self.height() - i32::from(start)) as usize);
+        let len = rows
+            .checked_mul(stride)
+            .ok_or(GpiError::INVALID_PARAMETER)?;
+        let data = bytes.get(..len).ok_or(GpiError::INVALID_PARAMETER)?;
+        if stride == 0 {
+            return Ok(0);
+        }
+        for (dy, row) in data.chunks_exact(stride).enumerate() {
+            let device_row =
+                (self.height() as usize - 1 - usize::from(start) - dy) * usize::from(info.width);
+            if let Some(bitmap) = &mut self.surface.selected_bitmap {
+                let same_format = info.bits == bitmap.info.bits && &palette[..info.colors()] == bitmap.palette;
+                if same_format {
+                    let BitmapBytes::Writable(dest) = &mut bitmap.bytes else { unreachable!() };
+                    let at = (usize::from(start) + dy) * bitmap.stride;
+                    info.copy_row(row, &mut dest[at..]);
+                }
+                for x in 0..usize::from(info.width) {
+                    let rgb = info.rgb(row, x, palette);
+                    let stored = if same_format { rgb } else { bitmap.write_pixel(device_row + x, rgb) };
+                    self.surface.pixels[device_row + x] = dcpu32_pmgre::nearest_index(self.surface.colors, stored);
+                }
+            } else {
+                for x in 0..usize::from(info.width) {
+                    let rgb = info.rgb(row, x, palette);
+                    self.surface.store_pel(device_row + x, self.surface.pel_for(rgb));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn query_bitmap_bits(
+        &self,
+        start: u16,
+        count: u16,
+        bits: u16,
+        palette: &mut [Rgb],
+        out: &mut [u8],
+    ) -> GpiResult<usize> {
+        crate::pmgre::gre_entry8_query_bitmap_bits(self, 0, start, count, bits, palette, out, 0, crate::pmgre::QUERY_BITMAP_BITS)
+    }
+
+    pub(super) fn read_bitmap_scans(
+        &self,
+        start: u16,
+        count: u16,
+        bits: u16,
+        palette: &mut [Rgb],
+        out: &mut [u8],
+    ) -> GpiResult<usize> {
+        if self.surface.hercules_display
+            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none())
+        {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+
+        let info = self.bitmap_parameters(bits)?;
+        let stride = info.stride()?;
+        if i32::from(start) > self.height() || palette.len() < info.colors() {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let rows = usize::from(count).min((self.height() - i32::from(start)) as usize);
+        let data = out
+            .get_mut(
+                ..rows
+                    .checked_mul(stride)
+                    .ok_or(GpiError::INVALID_PARAMETER)?,
+            )
+            .ok_or(GpiError::INVALID_PARAMETER)?;
+        let table = &mut palette[..info.colors()];
+        let bitmap = self.surface.selected_bitmap.as_ref();
+        if let Some(bitmap) = bitmap.filter(|b| b.info.bits == bits) {
+            table.copy_from_slice(bitmap.palette);
+            for (dy, row) in data.chunks_exact_mut(stride).enumerate() {
+                let at = (usize::from(start) + dy) * bitmap.stride;
+                row.fill(0);
+                info.copy_row(&bitmap.bytes[at..], row);
+            }
+            return Ok(rows);
+        }
+        let source_table = bitmap.filter(|b| b.info.bits < bits).map(|b| b.palette);
+        for (i, color) in table.iter_mut().enumerate() {
+            *color = if let Some(entries) = source_table {
+                entries.get(i).copied().unwrap_or(Rgb::BLACK)
+            } else if bits == 1 {
+                if i == 0 {
+                    Rgb::BLACK
+                } else {
+                    Rgb::WHITE
+                }
+            } else if self.device_palette().len() <= info.colors() {
+                self.device_palette().get(i).copied().unwrap_or(Rgb::BLACK)
+            } else {
+                self.state.palette[i].rgb
+            };
+        }
+        if stride == 0 {
+            return Ok(0);
+        }
+        for (dy, row) in data.chunks_exact_mut(stride).enumerate() {
+            row.fill(0);
+            let device_row =
+                (self.height() as usize - 1 - usize::from(start) - dy) * usize::from(info.width);
+            for x in 0..usize::from(info.width) {
+                let color = if let Some(bitmap) = bitmap {
+                    let at = (usize::from(start) + dy) * bitmap.stride;
+                    bitmap.info.rgb(&bitmap.bytes[at..], x, bitmap.palette)
+                } else {
+                    self.surface.color_at(device_row + x)
+                };
+                if bits == 24 {
+                    row[x * 3..x * 3 + 3].copy_from_slice(&[color.blue, color.green, color.red]);
+                } else {
+                    let index = table
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, c)| color.distance(**c))
+                        .unwrap()
+                        .0;
+                    let shift = x * usize::from(bits);
+                    row[shift / 8] |= (index as u8) << (8 - usize::from(bits) - shift % 8);
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+impl crate::DeviceContext<'_> {
+    pub(crate) fn bitmap_depths(&self) -> [i32; 4] {
+        match self.colors.len() {
+            0..=2 => [1, 4, 8, 24],
+            3..=16 => [4, 8, 1, 24],
+            _ => [8, 4, 1, 24],
+        }
+    }
+}

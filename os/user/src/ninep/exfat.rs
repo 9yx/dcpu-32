@@ -9,7 +9,7 @@ use crate::{
     dirent::{DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK},
     exfat::{
         encode_name, stream_and_checksum_fit_sector, validate_symlink_target, Device, Entry, EntryParent,
-        Filesystem, Links, UnixMetadata, WriteData,
+        Filesystem, Links, Resize, UnixMetadata, WriteData,
     },
     stat::{Stat, TimeUpdate, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK},
     EACCES, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENFILE, ENOENT, ENOTDIR, ENOTSUP, EOVERFLOW, EROFS,
@@ -204,15 +204,17 @@ impl<'a, D: BlockDevice> ExfatExport<'a, D> {
         Ok(ExfatNode(slot as u16))
     }
 
-    fn resize(&mut self, node: ExfatNode, size: u64) -> Result<(), u32> {
+    fn resize(&mut self, node: ExfatNode, resize: Resize) -> Result<(), u32> {
         let file = self.node(node);
-        let changed = file.entry.stream.data_length != size;
-        if changed {
+        let changed = file.entry.stream.data_length != resize.length();
+        let update = changed
+            || (matches!(resize, Resize::TruncateOnOpen) && self.filesystem.has_clock());
+        if update {
             self.ensure_ctime(node)?;
         }
-        let prepare_parent = changed && !self.texfat_update_can_skip_conversion(file, true);
+        let prepare_parent = update && !self.texfat_update_can_skip_conversion(file, changed);
         self.update_entry(node, prepare_parent, |fs, parent, entry| {
-            fs.resize_data(parent, entry, size)
+            fs.resize_data(parent, entry, resize)
         })?;
         self.mirror_resize(node, file.entry.stream.data_length);
         Ok(())
@@ -700,7 +702,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             if !writes {
                 return Err(EINVAL);
             }
-            self.resize(node, 0)?;
+            self.resize(node, Resize::TruncateOnOpen)?;
         }
         Ok(())
     }
@@ -857,7 +859,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             return Err(EROFS);
         }
         if range.end > self.node(node).entry.stream.data_length {
-            self.resize(node, range.end)?;
+            self.resize(node, Resize::Length(range.end))?;
         }
         Ok(())
     }
@@ -1077,7 +1079,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
                     parent,
                     entry,
                     (unix != previous).then_some(unix),
-                    request.size,
+                    request.size.map(Resize::Length),
                     request.times,
                     status_changed,
                 )
@@ -1107,7 +1109,7 @@ impl<D: BlockDevice> Tree for ExfatExport<'_, D> {
             self.filesystem.set_attributes(
                 parent,
                 entry,
-                request.size,
+                request.size.map(Resize::Length),
                 request.times,
                 status_changed,
             )?;

@@ -67,11 +67,14 @@ impl Region {
 
     pub fn rectangle(rect: Rect) -> Self {
         let mut region = Self::EMPTY;
-        if !rect.is_empty() {
-            region.rects[0] = rect;
-            region.len = 1;
-        }
+        region.set_rectangle(rect);
         region
+    }
+
+    /// Replace the geometry without moving a full backing array onto the stack.
+    pub fn set_rectangle(&mut self, rect: Rect) {
+        self.rects[0] = rect;
+        self.len = usize::from(!rect.is_empty());
     }
 
     pub fn ellipse(rect: Rect) -> Result<Self, Error> {
@@ -167,6 +170,14 @@ impl Region {
 
     pub fn rectangles(&self) -> &[Rect] {
         &self.rects[..self.len]
+    }
+
+    /// Form a region from nonempty, nonoverlapping rectangles.
+    #[inline(never)]
+    pub fn from_disjoint_rects(rects: impl Iterator<Item = Rect>) -> Result<Self, Error> {
+        let mut region = Self::EMPTY;
+        region.load_disjoint_rects(rects)?;
+        Ok(region)
     }
 
     pub(crate) fn load_disjoint_rects(
@@ -290,27 +301,66 @@ impl Region {
 
     #[inline(never)]
     pub fn union(&self, other: &Self) -> Result<Self, Error> {
-        self.append_disjoint(other.difference(self)?)
+        // Keep only one subtraction buffer live across the guest call.
+        let mut remainder = *other;
+        remainder.subtract(self)?;
+        self.append_disjoint(&remainder)
+    }
+
+    /// Append a separate region without allocating temporary regions.
+    pub fn extend_disjoint(&mut self, other: &Self) -> Result<(), Error> {
+        let length = self.len + other.len;
+        if length > MAX_RECTS {
+            return Err(Error::Capacity);
+        }
+        if other.rectangles().iter().any(|&rect| self.intersects(rect)) {
+            return Err(Error::InvalidParameter);
+        }
+        self.rects[self.len..length].copy_from_slice(other.rectangles());
+        self.len = length;
+        Ok(())
     }
 
     #[inline(never)]
     fn symmetric_difference(&self, other: &Self) -> Result<Self, Error> {
-        self.difference(other)?
-            .append_disjoint(other.difference(self)?)
+        let mut left = *self;
+        let mut right = *other;
+        left.subtract(other)?;
+        right.subtract(self)?;
+        left.append_disjoint(&right)
     }
 
     #[inline(never)]
     pub fn difference(&self, other: &Self) -> Result<Self, Error> {
         let mut current = *self;
-        for &cut in other.rectangles() {
-            current = current.difference_rect(cut)?;
-        }
+        current.subtract(other)?;
         Ok(current)
+    }
+
+    fn subtract(&mut self, other: &Self) -> Result<(), Error> {
+        for &cut in other.rectangles() {
+            self.exclude_rect(cut)?;
+        }
+        Ok(())
     }
 
     #[inline(never)]
     pub fn difference_rect(&self, cut: Rect) -> Result<Self, Error> {
         let mut next = Self::EMPTY;
+        self.write_difference_rect(cut, &mut next)?;
+        Ok(next)
+    }
+
+    /// Remove a rectangle while leaving the original region intact on error.
+    #[inline(never)]
+    pub fn exclude_rect(&mut self, cut: Rect) -> Result<(), Error> {
+        let mut next = Self::EMPTY;
+        self.write_difference_rect(cut, &mut next)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn write_difference_rect(&self, cut: Rect, next: &mut Self) -> Result<(), Error> {
         for &rect in self.rectangles() {
             let overlap = rect.intersection(cut);
             if overlap.is_empty() {
@@ -337,7 +387,7 @@ impl Region {
                 overlap.bottom,
             ))?;
         }
-        Ok(next)
+        Ok(())
     }
 
     fn inset(&self, thickness_x: u32, thickness_y: u32) -> Result<Self, Error> {
@@ -399,7 +449,7 @@ impl Region {
         Ok(interior)
     }
 
-    fn append_disjoint(&self, other: Self) -> Result<Self, Error> {
+    fn append_disjoint(&self, other: &Self) -> Result<Self, Error> {
         let mut result = *self;
         for &rect in other.rectangles() {
             result.push(rect)?;

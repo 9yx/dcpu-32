@@ -26,6 +26,7 @@ struct FTW {
 extern "C" {
 #endif
 
+int ftw(const char *path, int (*callback)(const char *, const struct stat *, int), int fd_limit);
 int nftw(const char *path, int (*callback)(const char *, const struct stat *, int, struct FTW *),
          int fd_limit, int flags);
 

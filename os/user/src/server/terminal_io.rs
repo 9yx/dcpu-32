@@ -231,6 +231,73 @@ mod tests {
     }
 
     #[test]
+    fn uart_errors_are_latched_until_a_successful_acknowledgement() {
+        use crate::protocol::TERMINAL_QUEUE_STATUS;
+
+        let mut server = Server::new();
+        server.record_uart_errors(crate::termios::UART_OVERRUN);
+        server.record_uart_errors(crate::termios::UART_FRAMING_ERROR);
+        let mut status = |fd, acknowledge| server.dispatch(
+            1, [TERMINAL_QUEUE_STATUS, fd, acknowledge, 0], |_| panic!(), |_| Ok(None),
+        );
+        assert_eq!(status(100, 1)[0], crate::EBADF);
+        assert_eq!(status(0, 0), [0, 0, 0, 12]);
+        assert_eq!(status(0, 0), [0, 0, 0, 12]);
+        assert_eq!(status(0, 1), [0, 0, 0, 12]);
+        assert_eq!(status(0, 1), [0; 4]);
+    }
+
+    #[test]
+    fn uart_parity_is_checked_when_the_error_arrives() {
+        use crate::termios::{INPCK, UART_PARITY_ERROR};
+
+        let mut server = Server::new();
+        server.record_uart_errors(UART_PARITY_ERROR);
+        assert!(!server.terminal.queue_status(false).parity_error);
+        server.terminal.attrs.c_iflag |= INPCK;
+        server.record_uart_errors(UART_PARITY_ERROR);
+        server.terminal.attrs.c_iflag &= !INPCK;
+        assert!(server.terminal.queue_status(true).parity_error);
+        assert!(!server.terminal.queue_status(false).parity_error);
+    }
+
+    #[test]
+    fn break_control_requires_terminal_write_access_and_job_control() {
+        use crate::protocol::TERMINAL_SET_BREAK;
+
+        let mut server = Server::new();
+        server.terminal_output_line = |line, asserted| {
+            assert_eq!(line, crate::termios::TerminalOutputLine::Break);
+            assert!(asserted);
+            Ok(())
+        };
+        let mut set = |fd, asserted| server.dispatch(
+            1, [TERMINAL_SET_BREAK, fd, asserted, 0], |_| panic!(), |_| Ok(None),
+        )[0];
+        assert_eq!(set(0, 0), crate::EBADF);
+        assert_eq!(set(1, 1), 0);
+        server.terminal_access = |_, signal| {
+            assert_eq!(signal, dcpu32_os_abi::signal::SIGTTOU);
+            Err(crate::EIO)
+        };
+        assert_eq!(server.dispatch(
+            1, [TERMINAL_SET_BREAK, 1, 0, 0], |_| panic!(), |_| Ok(None),
+        )[0], crate::EIO);
+    }
+
+    #[test]
+    fn priority_byte_reaches_stopped_terminal_without_translation_or_resume() {
+        use crate::protocol::{TCFLOW, TERMINAL_PRIORITY_BYTE};
+        let mut server = Server::new();
+        assert_eq!(server.dispatch(1, [TCFLOW, 1, crate::termios::TCOOFF, 0], |_| panic!(), |_| Ok(None)), [0; 4]);
+        let mut output = None;
+        assert_eq!(server.dispatch(1, [TERMINAL_PRIORITY_BYTE, 1, 10, 0], |b| assert!(output.replace(b).is_none()), |_| Ok(None)), [0; 4]);
+        assert_eq!(output, Some(10));
+        assert!(server.terminal.output_stopped());
+        assert_eq!(server.dispatch(1, [TERMINAL_PRIORITY_BYTE, 0, 0, 0], |_| panic!(), |_| Ok(None))[0], crate::EBADF);
+    }
+
+    #[test]
     fn a_drain_waits_for_echo_without_copying_an_attribute_grant() {
         use crate::protocol::TCFLOW;
         use crate::termios::{TCOFLUSH, TCOOFF, TCOON, TCSADRAIN};
@@ -345,6 +412,22 @@ mod tests {
         }, |_| Ok(None));
         assert_eq!(reply, [0, OUTPUT.len() as u32, 0, 0]);
         assert_eq!(&output, OUTPUT);
+    }
+
+    #[test]
+    fn queue_status_snapshots_accepted_input_and_deferred_echo_without_consuming_them() {
+        use crate::protocol::{TCFLOW, TERMINAL_QUEUE_STATUS};
+        use crate::termios::TCOOFF;
+
+        let mut server = Server::new();
+        let mut bytes = b"abc".iter().copied();
+        server.poll_terminal(|| Ok(bytes.next())).unwrap();
+        assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOOFF, 0], |_| {}, |_| panic!()), [0; 4]);
+        server.terminal.write(b"xy", &mut |_| panic!());
+        for fd in [0, 1] {
+            assert_eq!(server.dispatch(1, [TERMINAL_QUEUE_STATUS, fd, 0, 0], |_| {}, |_| panic!()), [0, 3, 2, 1]);
+        }
+        assert_eq!(server.dispatch(1, [TERMINAL_QUEUE_STATUS, u32::MAX, 0, 0], |_| {}, |_| panic!()), [EBADF, 0, 0, 0]);
     }
 
     #[test]

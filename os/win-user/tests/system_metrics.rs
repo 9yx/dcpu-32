@@ -26,8 +26,9 @@ fn metrics_report_native_dimensions_and_the_live_fullscreen_handle() {
     assert_eq!(user.get_system_metrics(SM_CXSCREEN), 80_000);
     assert_eq!(user.get_system_metrics(SM_CYSCREEN), 72_000);
     assert_eq!(user.get_system_metrics(SM_CXFULLSCREEN), 80_000);
-    assert_eq!(user.get_system_metrics(SM_CYFULLSCREEN), 72_000);
+    assert_eq!(user.get_system_metrics(SM_CYFULLSCREEN), 71_984);
     assert_eq!(user.get_system_metrics(SM_CYCAPTION), 16);
+    assert_eq!(user.get_system_metrics(SM_DEBUG), 1);
     assert_eq!(user.get_system_metrics(SM_CXDLGFRAME), 5);
     assert_eq!(user.get_system_metrics(SM_CYDLGFRAME), 5);
     user.set_system_menu_enabled(window, true).unwrap();
@@ -44,20 +45,29 @@ fn metrics_report_native_dimensions_and_the_live_fullscreen_handle() {
         user.get_system_metrics(SM_CXHTHUMB),
         user.get_system_metrics(SM_CYHSCROLL)
     );
-    for index in [-1, SM_CMETRICS, i32::MAX] {
+    for index in [-1, SM_CURSORLEVEL, SM_CMETRICS, i32::MAX] {
         assert_eq!(user.get_system_metrics(index), 0);
     }
 
-    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), 0);
+    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), 0x21);
+    assert_eq!(user.visible_fullscreen_window(), None);
     user.show_window_mode(window, ShowWindowMode::Fullscreen)
         .unwrap();
-    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), window.raw());
+    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), 0x21);
+    assert_eq!(user.visible_fullscreen_window(), Some(window));
     user.show_window(window, false).unwrap();
-    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), 0);
+    assert_eq!(user.visible_fullscreen_window(), None);
     user.show_window(window, true).unwrap();
-    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), window.raw());
+    assert_eq!(user.visible_fullscreen_window(), Some(window));
     user.destroy_window(window).unwrap();
-    assert_eq!(user.get_system_metrics(SM_FULLSCREEN), 0);
+    assert_eq!(user.visible_fullscreen_window(), None);
+}
+
+#[test]
+fn fullscreen_height_is_zero_when_the_caption_exceeds_the_desktop() {
+    let user = User::new(32, 8);
+    assert_eq!(user.get_system_metrics(SM_CYSCREEN), 8);
+    assert_eq!(user.get_system_metrics(SM_CYFULLSCREEN), 0);
 }
 
 #[test]

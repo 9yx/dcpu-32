@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod bitmap_packet;
+pub use bitmap_packet::decode_bitmap_packet;
 mod call_frame;
 mod color;
 mod context;
@@ -14,6 +16,7 @@ pub mod metafile;
 mod objects;
 mod priority_queue;
 mod raster;
+pub use raster::SurfaceSnapshot;
 mod region;
 mod shapes;
 pub mod spool;

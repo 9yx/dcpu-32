@@ -384,6 +384,7 @@ pub trait TemporaryPort {
     fn set_times(&mut self, node: TmpNode, times: [crate::stat::TimeUpdate; 2]) -> Result<(), u32>;
     fn chown(&mut self, node: TmpNode, uid: u32, gid: u32) -> Result<(), u32>;
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32>;
+    fn truncate_on_open(&mut self, node: TmpNode) -> Result<(), u32>;
     fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32>;
     fn sync(&mut self, node: TmpNode, data_only: bool) -> Result<(), u32>;
     fn read(&mut self, node: TmpNode, offset: u64, output: &mut [u8]) -> Result<usize, u32>;
@@ -488,6 +489,10 @@ impl TemporaryPort for TmpFs<'_> {
     fn resize(&mut self, node: TmpNode, length: u64) -> Result<(), u32> {
         let now = self.now()?;
         TmpFs::resize(self, node, length, now)
+    }
+
+    fn truncate_on_open(&mut self, node: TmpNode) -> Result<(), u32> {
+        TmpFs::truncate_on_open(self, node)
     }
 
     fn allocate(&mut self, node: TmpNode, range: core::ops::Range<u64>) -> Result<(), u32> {
@@ -717,17 +722,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn shared_remote_extent(
         &mut self, node: Node, writer: Option<RemoteHandle>,
     ) -> Result<Option<(u32, SharedExtent)>, u32> {
-        match node {
-            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                Ok(self.mount(false)?.shared_extent(handle, writer)?.map(|extent| (dcpu32_os_abi::ARCHIVE_PID, extent)))
-            }
-            _ => Ok(None),
-        }
+        let Node::Remote(_, Some(handle)) = node else { return Ok(None); };
+        let devices = node.is_device_mount();
+        let owner = if devices { dcpu32_os_abi::GRAPHICS_PID } else { dcpu32_os_abi::ARCHIVE_PID };
+        Ok(self.mount(devices)?.shared_extent(handle, writer)?.map(|extent| (owner, extent)))
     }
 
     pub(crate) fn release_remote_extent(&mut self, node: Node) -> Result<(), u32> {
         match node {
-            Node::Remote(_, Some(handle)) if !node.is_device_mount() => self.mount(false)?.release_extent(handle),
+            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.release_extent(handle),
             _ => Ok(()),
         }
     }
@@ -774,14 +777,17 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             .and_then(|events| i16::try_from(events).ok()).unwrap_or(POLLERR))
     }
 
-    pub(crate) fn user_message_poll(&mut self, node: Node, readable: bool) -> Option<i16> {
+    pub(crate) fn user_message_poll(&mut self, node: Node, readable: bool, writable: bool) -> Option<i16> {
         use crate::poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS};
         use crate::session_messages::USER_EVENT_RDEV;
+        use crate::session_input::USER_KEYBOARD_RDEV;
         use crate::session_calls::USER_SEND_RDEV;
+        use crate::ninep::{USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV};
 
         let Node::Remote(stat, Some(handle)) = node else { return None; };
         if stat.st_dev != DEV_MOUNT_ID || stat.st_mode & S_IFMT != crate::stat::S_IFCHR
-            || !matches!(stat.st_rdev, USER_EVENT_RDEV | USER_SEND_RDEV)
+            || (stat.st_rdev == USER_CAPTURE_RDEV && writable)
+            || !matches!(stat.st_rdev, USER_CAPTURE_RDEV | USER_EVENT_RDEV | USER_SEND_RDEV | USER_KEYBOARD_RDEV | USER_CARET_BLINK_RDEV)
         {
             return None;
         }
@@ -1027,7 +1033,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let handle = self.open_remote_handle(stat, parent, name, flags)?;
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
-            Node::Tmp(node) if truncate => self.temp().resize(node, 0)?,
+            Node::Tmp(node) if truncate => self.temp().truncate_on_open(node)?,
             _ => (),
         }
         Ok(OpenTarget::File(node))
@@ -1600,7 +1606,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
         match node {
-            Node::Remote(_, Some(handle)) if !node.is_device_mount() => self.mount(false)?.sync(handle, data_only),
+            Node::Remote(stat, Some(handle)) if !node.is_device_mount() || stat.st_mode & S_IFMT == S_IFREG => {
+                self.mount(node.is_device_mount())?.sync(handle, data_only)
+            }
             Node::Remote(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
             Node::Archive(_) => Ok(()),
             Node::Tmp(node) => self.temp().sync(node, data_only),
@@ -1615,8 +1623,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().set_times(node, [TimeUpdate::Omit, TimeUpdate::Now])?;
                 Ok(false)
             }
-            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                self.mount(false)?.write_extent(handle, range.ok_or(crate::EIO)?)?;
+            Node::Remote(_, Some(handle)) => {
+                self.mount(node.is_device_mount())?.write_extent(handle, range.ok_or(crate::EIO)?)?;
                 Ok(true)
             }
             _ => Err(EINVAL),

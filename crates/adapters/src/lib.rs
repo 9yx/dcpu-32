@@ -6,5 +6,6 @@ mod ethernet;
 mod disk;
 mod entropy;
 pub mod elf;
+mod speaker;
 pub mod user;
 pub use dcpu32_hgc as hgc;

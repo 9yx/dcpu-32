@@ -270,6 +270,11 @@ impl<'a> Gdi<'a> {
         self.font_catalog.install_hercules_fonts(bytes)
     }
 
+    /// Whether the device's built-in System strike has been installed.
+    pub fn has_system_font(&self) -> bool {
+        self.font_catalog.has_system_font()
+    }
+
     pub fn remove_font_resource(&mut self, name: &[u8]) -> bool {
         !name.is_empty() && self.font_catalog.remove(name)
     }
@@ -398,7 +403,20 @@ impl<'a> Gdi<'a> {
             self.state_mut_for_metafile(dc)?.justification = spacing;
             return Ok(());
         }
-        self.draw_text(dc, origin, bytes, false)
+        self.draw_text(dc, origin, bytes, false, None)
+    }
+
+    /// Draw only foreground pixels where the repeating mask is zero. The
+    /// mask starts at the mapped text origin and leaves other pixels intact.
+    pub fn text_out_masked(
+        &mut self,
+        dc: DcHandle,
+        origin: Point,
+        bytes: &[u8],
+        mask: [u8; 8],
+    ) -> Result<(), Error> {
+        self.metafiles.reject_recording(dc)?;
+        self.draw_text(dc, origin, bytes, false, Some(mask))
     }
 
     pub(crate) fn draw_driver_text(
@@ -407,7 +425,7 @@ impl<'a> Gdi<'a> {
         origin: Point,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        self.draw_text(dc, origin, bytes, true)
+        self.draw_text(dc, origin, bytes, true, None)
     }
 
     fn draw_text(
@@ -416,12 +434,17 @@ impl<'a> Gdi<'a> {
         origin: Point,
         bytes: &[u8],
         driver: bool,
+        mask: Option<[u8; 8]>,
     ) -> Result<(), Error> {
-        let state = self.drawing_state(dc)?;
+        let mut state = State::DEFAULT;
+        self.prepare_drawing_state(dc, &mut state)?;
         let font = self.font_for_text(dc, &state)?;
         let target = self.target(dc)?;
         let size = self.size(target);
-        let (catalog, mut pixels) = self.pixels_for_text(target);
+        let mask = mask.map(|rows| state.mapping.logical_to_device(origin).map(|origin| (origin, rows)))
+            .transpose()?;
+        let (catalog, surface) = self.pixels_for_text(target);
+        let mut pixels = TextPixels { surface, size, mask };
         let font = font.resolve(catalog)?;
         let metrics = font.metrics()?;
         let height = i32::try_from(metrics.height).map_err(|_| Error::Overflow)?;
@@ -463,7 +486,7 @@ impl<'a> Gdi<'a> {
             x = next;
         }
 
-        if state.background_mode == BackgroundMode::Opaque {
+        if mask.is_none() && state.background_mode == BackgroundMode::Opaque {
             spacing = state.justification;
             x = start.x;
             for &byte in bytes {
@@ -473,7 +496,6 @@ impl<'a> Gdi<'a> {
                 let background = placement.shape(Point::new(x, start.y), cell)?;
                 paint_text_rect(
                     &mut pixels,
-                    size,
                     clip,
                     background,
                     &state,
@@ -498,7 +520,7 @@ impl<'a> Gdi<'a> {
                         || u32::from(byte) != metrics.break_char
                     {
                         let rect = raster_rect(font, glyph, &placement, cell)?;
-                        draw_raster(&mut pixels, size, clip, rect, &state, glyph, font);
+                        draw_raster(&mut pixels, clip, rect, &state, glyph, font);
                     }
                 }
                 Glyph::Stroke(glyph) => {
@@ -519,14 +541,14 @@ impl<'a> Gdi<'a> {
                                 raster_line(clip, from, to, |point| {
                                     if state.visible(point) {
                                         pixels.write(
-                                            size.unchecked_index(point),
+                                            point,
                                             state.render_color(state.text).raw(),
                                         );
                                     }
                                 });
                                 if clip.contains(to) && state.visible(to) {
                                     pixels.write(
-                                        size.unchecked_index(to),
+                                        to,
                                         state.render_color(state.text).raw(),
                                     );
                                 }
@@ -539,7 +561,6 @@ impl<'a> Gdi<'a> {
             decorations(&placement, font, metrics, cell, |rect| {
                 paint_text_rect(
                     &mut pixels,
-                    size,
                     clip,
                     rect,
                     &state,
@@ -673,9 +694,27 @@ fn decorations(
     Ok(())
 }
 
-fn paint_text_rect(
-    pixels: &mut DrawPixels<'_>,
+struct TextPixels<'a> {
+    surface: DrawPixels<'a>,
     size: Size,
+    mask: Option<(Point, [u8; 8])>,
+}
+
+impl TextPixels<'_> {
+    fn write(&mut self, point: Point, color: u32) {
+        if let Some((origin, rows)) = &self.mask {
+            let x = point.x.wrapping_sub(origin.x) & 7;
+            let y = point.y.wrapping_sub(origin.y) & 7;
+            if rows[y as usize] & (0x80 >> x) != 0 {
+                return;
+            }
+        }
+        self.surface.write(self.size.unchecked_index(point), color);
+    }
+}
+
+fn paint_text_rect(
+    pixels: &mut TextPixels<'_>,
     clip: Rect,
     shape: Shape,
     state: &State,
@@ -686,15 +725,14 @@ fn paint_text_rect(
         for x in draw.left..draw.right {
             let point = Point::new(x, y);
             if state.visible(point) && shape.covers(point) {
-                pixels.write(size.unchecked_index(point), color);
+                pixels.write(point, color);
             }
         }
     }
 }
 
 fn draw_raster(
-    pixels: &mut DrawPixels<'_>,
-    size: Size,
+    pixels: &mut TextPixels<'_>,
     clip: Rect,
     shape: Shape,
     state: &State,
@@ -718,7 +756,7 @@ fn draw_raster(
                 || (font.style.bold && gx > 0 && glyph.pixel((gx - 1) as u32, gy))
             {
                 pixels.write(
-                    size.unchecked_index(point),
+                    point,
                     state.render_color(state.text).raw(),
                 );
             }

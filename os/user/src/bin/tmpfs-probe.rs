@@ -984,8 +984,13 @@ fn check_set_id_bits() {
     ftruncate(fd, 8).unwrap();
     assert_eq!(mode(), 0);
     fchmod(fd, SET_ID | 0o700).unwrap();
+    let before = fstat(fd).unwrap();
     close(open(b"mode-check", O_RDWR | O_TRUNC).unwrap()).unwrap();
-    assert_eq!(mode(), 0);
+    let after = fstat(fd).unwrap();
+    assert_eq!(after.st_size, 0);
+    assert_eq!(after.st_mode, before.st_mode);
+    assert_eq!((after.st_uid, after.st_gid), (before.st_uid, before.st_gid));
+    assert_eq!(lseek(fd, 0, SEEK_CUR), Ok(16));
     fchmod(fd, SET_ID | 0o700).unwrap();
     fchown(fd, 100, 200).unwrap();
     assert_eq!(mode(), 0);

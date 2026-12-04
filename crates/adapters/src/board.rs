@@ -5,6 +5,8 @@ use std::io;
 pub use crate::disk::{FileDisk, MemoryDisk};
 pub use crate::ethernet::{FRAME_MAX as ETHERNET_FRAME_MAX, FRAME_MIN as ETHERNET_FRAME_MIN};
 use crate::ethernet::Ethernet;
+pub use crate::speaker::{SpeakerPlayback, SpeakerTone, SPEAKER_PIT_HZ};
+use crate::speaker::Speaker;
 use dcpu32_application::boot::BootMemory;
 
 use dcpu32_domain::ports::{Bus, BusError, Mode, Width};
@@ -18,12 +20,17 @@ const TIMER: u32 = 0xffff_1000;
 pub const UART: u32 = 0xffff_2000;
 pub const DISK: u32 = 0xffff_3000;
 pub const HGC_REGS: u32 = 0xffff_4000;
+pub const KEYBOARD_DATA: u32 = HGC_REGS + 0x100;
+pub const HGC_POINTER_WARP: u32 = HGC_REGS + 0x104;
+pub const SPEAKER: u32 = 0xffff_5000;
 pub const ENTROPY: u32 = 0xffff_6000;
 pub const ETHERNET: u32 = 0xffff_7000;
 pub const HGC_VRAM: u32 = 0xfffe_0000;
 const HGC_VRAM_END: u32 = HGC_VRAM + VRAM_SIZE as u32;
 const HGC_PRINTER_IRQ: u32 = 1 << 3;
 pub const ETHERNET_IRQ: u32 = 1 << 5;
+const KEYBOARD_IRQ: u32 = 1 << 4;
+const INPUT_CAPACITY: usize = 30;
 
 /// Geometry is fixed at attachment. A failed write leaves the old sector intact.
 pub trait SectorStore {
@@ -92,31 +99,138 @@ impl Timer {
     }
 }
 
+/// Serial output in the order written to the UART.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UartOutput {
+    Frame(UartFrame),
+    Break(bool),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UartFrame {
+    pub data: u8,
+    /// Wire levels in transmission order, with the start bit at bit 0.
+    pub bits: u16,
+    /// Number of half-bit intervals, including a possible 1.5-bit stop.
+    pub half_bits: u8,
+    /// One bit interval lasts divisor / 115200 seconds.
+    pub divisor: u16,
+}
+
 #[derive(Default)]
 struct Uart {
     rx: VecDeque<u8>,
-    tx: Vec<u8>,
+    tx: Vec<UartOutput>,
     enabled: bool,
     overrun: bool,
+    framing_error: bool,
+    parity_error: bool,
+    break_asserted: bool,
+    break_received: bool,
+    modem_outputs: u8,
+    modem_inputs: u8,
+    modem_changes: u8,
+    received: u32,
+    configuration: u32,
 }
 
 impl Uart {
     fn read(&mut self, offset: u32) -> Result<u32, BusError> {
         Ok(match offset {
             0 => self.rx.pop_front().map(u32::from).unwrap_or(u32::MAX),
-            8 => u32::from(!self.rx.is_empty()) | 2 | (u32::from(self.overrun) << 2),
+            8 => u32::from(!self.rx.is_empty()) | 2
+                | (u32::from(self.overrun) << 2)
+                | (u32::from(self.framing_error) << 3)
+                | (u32::from(self.parity_error) << 4),
             12 => u32::from(self.enabled),
+            20 => u32::from(self.break_asserted),
+            24 => u32::from(self.modem_outputs),
+            28 => {
+                let modem = self.modem_inputs | std::mem::take(&mut self.modem_changes);
+                u32::from(modem) | (u32::from(std::mem::take(&mut self.break_received)) << 8)
+            }
+            32 => self.received,
+            36 => u32::from(self.modem_inputs),
+            40 => self.uart_configuration(),
             _ => return Err(BusError),
         })
     }
 
+    fn uart_configuration(&self) -> u32 {
+        if self.configuration == 0 {
+            // Console reset uses 9600 baud, eight data bits and one stop bit.
+            (12 << 8) | 3
+        } else {
+            self.configuration
+        }
+    }
+
+    fn parity_bit(&self, byte: u8) -> Option<bool> {
+        let config = self.uart_configuration();
+        if config & 8 == 0 {
+            return None;
+        }
+        let even = config & 0x10 != 0;
+        if config & 0x20 != 0 {
+            return Some(!even);
+        }
+        Some((byte.count_ones() & 1 != 0) ^ !even)
+    }
+
+    fn frame_data(&self, byte: u8) -> u8 {
+        byte & (u8::MAX >> (3 - (self.uart_configuration() & 3)))
+    }
+
+    fn transmit_frame(&self, byte: u8) -> UartFrame {
+        let config = self.uart_configuration();
+        let data = self.frame_data(byte);
+        let width = 5 + (config & 3) as u8;
+        let mut stop_position = 1 + width;
+        let mut bits = u16::from(data) << 1;
+        if let Some(parity) = self.parity_bit(data) {
+            bits |= u16::from(parity) << stop_position;
+            stop_position += 1;
+        }
+        let stop_half_bits = match (config & 4 != 0, width) {
+            (false, _) => 2,
+            (true, 5) => 3,
+            (true, _) => 4,
+        };
+        let stop_bits = if stop_half_bits == 2 { 1 } else { 3 };
+        bits |= stop_bits << stop_position;
+        UartFrame {
+            data,
+            bits,
+            half_bits: stop_position * 2 + stop_half_bits,
+            divisor: (config >> 8) as u16,
+        }
+    }
+
     fn write(&mut self, offset: u32, value: u32) -> Result<(), BusError> {
         match offset {
-            4 => self.tx.push(u8::try_from(value).map_err(|_| BusError)?),
+            4 => {
+                let byte = u8::try_from(value).map_err(|_| BusError)?;
+                self.tx.push(UartOutput::Frame(self.transmit_frame(byte)));
+            }
+            20 if value <= 1 => {
+                let asserted = value != 0;
+                if self.break_asserted != asserted {
+                    self.break_asserted = asserted;
+                    self.tx.push(UartOutput::Break(asserted));
+                }
+            }
+            40 if value & !0x00ff_ff3f == 0 && value >> 8 != 0 => self.configuration = value,
+            24 if value <= 3 => self.modem_outputs = value as u8,
             12 if value <= 1 => self.enabled = value == 1,
-            16 if value <= 1 => {
-                if value == 1 {
+            16 if value <= 7 => {
+                if value & 1 != 0 {
                     self.overrun = false;
+                }
+                if value & 2 != 0 {
+                    self.framing_error = false;
+                }
+                if value & 4 != 0 {
+                    self.parity_error = false;
                 }
             }
             _ => return Err(BusError),
@@ -228,6 +342,10 @@ pub struct Board {
     ethernet: Option<Ethernet>,
     hgc: Option<Hgc>,
     entropy: crate::entropy::Entropy,
+    input: VecDeque<u32>,
+    pending_pointer_motion: Option<u32>,
+    pointer_warp: Option<(u16, u16)>,
+    speaker: Speaker,
 }
 
 impl BootMemory for Board {
@@ -266,6 +384,10 @@ impl Board {
             ethernet: None,
             hgc: None,
             entropy: crate::entropy::Entropy::default(),
+            input: VecDeque::new(),
+            pending_pointer_motion: None,
+            pointer_warp: None,
+            speaker: Speaker::default(),
         })
     }
 
@@ -344,13 +466,68 @@ impl Board {
         self.hgc.as_mut()
     }
 
+    /// Queue a Win16 virtual key, PC scan byte and Shift/Ctrl flags.
+    pub fn receive_key(&mut self, virtual_key: u8, scan: u8, modifiers: u8) -> bool {
+        if virtual_key == 0 || modifiers & !3 != 0 {
+            return false;
+        }
+        self.push_input(u32::from_le_bytes([virtual_key, scan, modifiers, 0]))
+    }
+
+    /// Queue a pointer position, button transition and current buttons.
+    pub fn receive_pointer(&mut self, x: u16, y: u16, action: u8, buttons: u8) -> bool {
+        if self.hgc.is_none() || x >= 720 || y >= 348 || action > 6 || buttons & !7 != 0 {
+            return false;
+        }
+        let word = (1 << 31) | u32::from(x) | (u32::from(y) << 10)
+            | (u32::from(action) << 19) | (u32::from(buttons) << 22);
+        const MOTION_MASK: u32 = (1 << 31) | (7 << 19);
+        if action == 0 {
+            if let Some(tail) = self.input.back_mut().filter(|tail| **tail & MOTION_MASK == 1 << 31) {
+                *tail = word;
+                return true;
+            }
+            if self.input.len() == INPUT_CAPACITY {
+                self.pending_pointer_motion = Some(word);
+                return true;
+            }
+        }
+        self.push_input(word)
+    }
+
+    fn push_input(&mut self, word: u32) -> bool {
+        if self.hgc.is_none() || self.input.len() == INPUT_CAPACITY {
+            return false;
+        }
+        self.input.push_back(word);
+        true
+    }
+
+    fn read_input(&mut self) -> u32 {
+        let word = self.input.pop_front().unwrap_or(0);
+        if let Some(pending) = self.pending_pointer_motion.take() {
+            self.input.push_back(pending);
+        }
+        word
+    }
+
+    pub fn take_speaker_playback(&mut self) -> Option<SpeakerPlayback> {
+        self.speaker.take_playback()
+    }
+
+    /// Take the latest guest request to move the monitor's host pointer.
+    pub fn take_pointer_warp(&mut self) -> Option<(u16, u16)> {
+        self.pointer_warp.take()
+    }
+
     /// Accept a byte when the UART has room. A sender that can wait may
     /// retry later without setting the overrun flag.
     pub fn try_receive(&mut self, byte: u8) -> bool {
         if self.uart.rx.len() == 256 {
             return false;
         }
-        self.uart.rx.push_back(byte);
+        self.uart.rx.push_back(self.uart.frame_data(byte));
+        self.uart.received = self.uart.received.wrapping_add(1);
         true
     }
 
@@ -360,12 +537,83 @@ impl Board {
         }
     }
 
+    /// Receive sampled wire bits, starting with the start bit in bit 0.
+    /// Data follows least significant bit first, then optional parity and the first stop bit.
+    pub fn receive_uart_frame(&mut self, bits: u16) {
+        if bits & 1 != 0 {
+            return;
+        }
+        let length = 5 + (self.uart.uart_configuration() & 3);
+        let byte = self.uart.frame_data((bits >> 1) as u8);
+        let parity = self.uart.parity_bit(byte);
+        let stop_position = length + 1 + u32::from(parity.is_some());
+        let stop = 1 << stop_position;
+        if bits & (stop | (stop - 1)) == 0 {
+            self.receive_uart_break();
+            return;
+        }
+        if bits & stop == 0 {
+            self.receive_uart_framing_error();
+        }
+        if parity.is_some_and(|expected| expected != (bits & (1 << (length + 1)) != 0)) {
+            self.receive_uart_parity_error();
+        }
+        self.receive(byte);
+    }
+
+    /// Latch an incoming serial BREAK independently of the transmit line.
+    pub fn receive_uart_break(&mut self) {
+        self.uart.break_received = true;
+    }
+
+    /// Latch a framing error reported by the attached serial endpoint.
+    pub fn receive_uart_framing_error(&mut self) {
+        self.uart.framing_error = true;
+    }
+
+    /// Latch a parity error reported by the attached serial endpoint.
+    pub fn receive_uart_parity_error(&mut self) {
+        self.uart.parity_error = true;
+    }
+
+    pub fn uart_break_asserted(&self) -> bool {
+        self.uart.break_asserted
+    }
+
+    /// Input levels use the UART MSR bits 4 through 7 (CTS, DSR, RI and DCD).
+    pub fn set_uart_modem_inputs(&mut self, levels: u8) {
+        let levels = levels & 0xf0;
+        let old = self.uart.modem_inputs;
+        let changed = (old ^ levels) & 0xb0;
+        let ring_ended = old & !levels & 0x40;
+        self.uart.modem_changes |= (changed | ring_ended) >> 4;
+        self.uart.modem_inputs = levels;
+    }
+
+    pub fn uart_configuration(&self) -> u32 {
+        self.uart.uart_configuration()
+    }
+
+    pub fn uart_modem_outputs(&self) -> u8 {
+        self.uart.modem_outputs
+    }
+
+    /// Drain the same output through the byte-oriented console interface.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.take_uart_output().into_iter().filter_map(|event| match event {
+            UartOutput::Frame(frame) => Some(frame.data),
+            UartOutput::Break(_) => None,
+        }).collect()
+    }
+
+    /// Drain frames and BREAK transitions for a serial endpoint.
+    /// While BREAK is asserted, the endpoint holds the wire low.
+    pub fn take_uart_output(&mut self) -> Vec<UartOutput> {
         std::mem::take(&mut self.uart.tx)
     }
 
     fn raw(&self) -> u32 {
-        let uart = self.uart.enabled && (self.uart.overrun || !self.uart.rx.is_empty());
+        let uart = self.uart.enabled && (self.uart.overrun || self.uart.framing_error || self.uart.parity_error || !self.uart.rx.is_empty());
         let disk = self.disk.enabled && self.disk.done;
         let printer = self.hgc.as_ref().is_some_and(Hgc::printer_irq);
         u32::from(self.timer.pending)
@@ -373,10 +621,11 @@ impl Board {
             | (u32::from(disk) << 2)
             | (u32::from(printer) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.as_ref().is_some_and(Ethernet::irq)) * ETHERNET_IRQ)
+            | (u32::from(!self.input.is_empty()) * KEYBOARD_IRQ)
     }
 
     fn allowed_irq_mask(&self) -> u32 {
-        7 | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
+        7 | KEYBOARD_IRQ | (u32::from(self.hgc.is_some()) * HGC_PRINTER_IRQ)
             | (u32::from(self.ethernet.is_some()) * ETHERNET_IRQ)
     }
 
@@ -469,6 +718,9 @@ impl Bus for Board {
             (DISK, offset) => self.disk.read(offset),
             (ENTROPY, 0) => Ok(self.entropy.read()),
             (ETHERNET, offset) => self.ethernet.as_ref().ok_or(BusError)?.read(offset),
+            (SPEAKER, offset) => self.speaker.read(offset),
+            (HGC_REGS, 0x100) => Ok(self.read_input()),
+            (HGC_REGS, 0x104) => Ok(u32::from(self.hgc.is_some())),
             (HGC_REGS, offset) => self
                 .hgc
                 .as_ref()
@@ -515,6 +767,16 @@ impl Bus for Board {
             (UART, offset) => self.uart.write(offset, value),
             (DISK, offset) => self.disk.write(offset, value),
             (ETHERNET, offset) => self.ethernet.as_mut().ok_or(BusError)?.write(offset, value),
+            (SPEAKER, offset) => self.speaker.write(offset, value),
+            (HGC_REGS, 0x104) if self.hgc.is_some() => {
+                let x = value as u16;
+                let y = (value >> 16) as u16;
+                if x >= 720 || y >= 348 {
+                    return Err(BusError);
+                }
+                self.pointer_warp = Some((x, y));
+                Ok(())
+            }
             (HGC_REGS, offset) => {
                 let byte = u8::try_from(value).map_err(|_| BusError)?;
                 let hgc = self.hgc.as_mut().ok_or(BusError)?;

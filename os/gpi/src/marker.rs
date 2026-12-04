@@ -1,0 +1,229 @@
+//! Built-in marker strike for the DCPU device, in top-down row order.
+use crate::{Gpi, GpiError, GpiResult, Point};
+
+pub(crate) const DEFAULT_MARKER_SIZE: i32 = 7;
+
+const SYMBOLS: [[u8; 7]; 10] = [
+    [0x82, 0x44, 0x28, 0x10, 0x28, 0x44, 0x82], // cross
+    [0x10, 0x10, 0x10, 0xfe, 0x10, 0x10, 0x10], // plus
+    [0x10, 0x28, 0x44, 0x82, 0x44, 0x28, 0x10], // diamond
+    [0xfe, 0x82, 0x82, 0x82, 0x82, 0x82, 0xfe], // square
+    [0x92, 0x54, 0x38, 0x10, 0x38, 0x54, 0x92], // six-point star
+    [0x92, 0x54, 0x38, 0xfe, 0x38, 0x54, 0x92], // eight-point star
+    [0x10, 0x38, 0x7c, 0xfe, 0x7c, 0x38, 0x10], // solid diamond
+    [0xfe; 7],                                  // solid square
+    [0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00], // dot
+    [0x00, 0x38, 0x44, 0x44, 0x44, 0x38, 0x00], // small circle
+];
+
+const EGA_MARKER_SIZE: i32 = 9;
+// OS/2 4.99 memory DC strikes measured from top to bottom, with the left pel at bit 8.
+const EGA_SYMBOLS: [[u16; EGA_MARKER_SIZE as usize]; 10] = [
+    [0x101, 0x082, 0x044, 0x028, 0x010, 0x028, 0x044, 0x082, 0x101],
+    [0x010, 0x010, 0x010, 0x010, 0x1ff, 0x010, 0x010, 0x010, 0x010],
+    [0x010, 0x028, 0x044, 0x082, 0x101, 0x082, 0x044, 0x028, 0x010],
+    [0x1ff, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x1ff],
+    [0x010, 0x038, 0x1ff, 0x0fe, 0x07c, 0x0fe, 0x1ff, 0x038, 0x010],
+    [0x010, 0x0d6, 0x0fe, 0x07c, 0x1ff, 0x07c, 0x0fe, 0x0d6, 0x010],
+    [0x010, 0x038, 0x07c, 0x0fe, 0x1ff, 0x0fe, 0x07c, 0x038, 0x010],
+    [0x1ff; 9],
+    [0, 0, 0, 0x038, 0x038, 0x038, 0, 0, 0],
+    [0, 0, 0x038, 0x06c, 0x044, 0x06c, 0x038, 0, 0],
+];
+
+/// OS/2 1.1 MARKERBUNDLE passed to GREENTRY7 for PRIM_MARKER.
+#[repr(C)]
+#[derive(Default)]
+pub struct MarkerBundle {
+    pub color: i32,
+    pub back_color: i32,
+    pub mix: u16,
+    pub back_mix: u16,
+    pub set: u16,
+    pub symbol: u16,
+    pub cell: Point,
+}
+
+pub const SET_MASK: u32 = 0x10;
+pub const SYMBOL_MASK: u32 = 0x20;
+pub const BOX_MASK: u32 = 0x40;
+
+impl crate::DeviceContext<'_> {
+    fn uses_ega_markers(&self) -> bool {
+        self.memory_extent.is_some() && !self.metafile_device
+    }
+
+    pub(crate) fn default_marker_box(&self) -> (i32, i32) {
+        let size = if self.uses_ega_markers() {
+            EGA_MARKER_SIZE
+        } else {
+            DEFAULT_MARKER_SIZE
+        } << 16;
+        (size, size)
+    }
+}
+
+impl Gpi<'_> {
+    pub fn set_marker(&mut self, symbol: u8) -> GpiResult<()> {
+        self.apply_marker(symbol, self.attr_mode() == crate::AM_PRESERVE)
+    }
+
+    pub(super) fn apply_marker(&mut self, symbol: u8, preserve: bool) -> GpiResult<()> {
+        if preserve {
+            self.push_attribute(crate::SavedAttribute::MarkerSymbol(self.state.marker_symbol))?;
+        }
+        self.state.marker_symbol = symbol;
+        Ok(())
+    }
+
+    pub fn query_marker(&self) -> u8 {
+        self.state.marker_symbol
+    }
+
+    /// Width and height in 16.16 world units.
+    pub fn set_marker_box(&mut self, width: i32, height: i32) -> GpiResult<()> {
+        let size = Point::new(width, height);
+        self.validate_marker_box(size)?;
+        self.apply_marker_box(size, self.attr_mode() == crate::AM_PRESERVE)
+    }
+
+    pub(super) fn validate_marker_box(&self, size: Point) -> GpiResult<()> {
+        if !self.surface.uses_ega_markers() && (size.x <= 0 || size.y <= 0) {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_marker_box(&mut self, size: Point, preserve: bool) -> GpiResult<()> {
+        if preserve {
+            let (width, height) = self.marker_box();
+            self.push_attribute(crate::SavedAttribute::MarkerBox(Point::new(width, height)))?;
+        }
+        self.state.marker_box = (size.x, size.y);
+        Ok(())
+    }
+
+    pub fn marker_box(&self) -> (i32, i32) {
+        self.state.marker_box
+    }
+
+    // Transform a displacement without translations, retaining sub-pel dimensions.
+    fn marker_axis(&self, mut x: i128, mut y: i128) -> GpiResult<(i128, i128)> {
+        for m in [self.state.model, self.state.view, self.state.default_view] {
+            let axis = |c: usize| (x * i128::from(m.0[c]) + y * i128::from(m.0[c + 3])) >> 16;
+            (x, y) = (axis(0), axis(1));
+        }
+        let v = self.state.viewport;
+        let scale = |d: i128, a: i32, b: i32, n: i32| {
+            let value = d * (i128::from(b) - i128::from(a)) / i128::from(n);
+            if value.abs() > (i128::from(i32::MAX) << 16) {
+                return Err(GpiError::INVALID_PARAMETER);
+            }
+            Ok(value)
+        };
+        Ok((
+            scale(x, v.left, v.right, self.page_size.x)?,
+            scale(y, v.bottom, v.top, self.page_size.y)?,
+        ))
+    }
+
+    pub fn marker(&mut self, point: Point) -> GpiResult<()> {
+        let symbol = self.query_marker();
+        let builtin = self.marker_set() == 0;
+        if self.state.clip.is_empty()
+            || (builtin && symbol == 64 && self.back_mix() == crate::MixMode::Leave)
+        {
+            return self.set_position(point);
+        }
+        if builtin && self.surface.uses_ega_markers() {
+            return self.ega_marker(point, symbol);
+        }
+        let (w, h) = self.marker_box();
+        if w == 0 || h == 0 {
+            return self.set_position(point);
+        }
+        let glyph = if builtin {
+            let rows = if symbol == 64 {
+                &[0; 7]
+            } else {
+                SYMBOLS
+                    .get(usize::from(symbol.max(1)) - 1)
+                    .ok_or(GpiError::INVALID_PARAMETER)?
+            };
+            crate::font::Glyph::marker_strike(rows)
+        } else {
+            self.set_glyph(self.marker_set(), symbol)?
+        };
+        let (cols, rows) = (glyph.width, glyph.height);
+        let center = self.to_device(point)?;
+        let (ax, ay) = self.marker_axis(i128::from(w), 0)?;
+        let (bx, by) = self.marker_axis(0, i128::from(h))?;
+        let det = ax * by - ay * bx;
+        if det != 0 && cols != 0 && rows != 0 {
+            let clip = self.state.clip;
+            let bounds = |c: i32, a: i128, b: i128, lo: i32, hi: i32| {
+                let radius = ((a.abs() + b.abs() + 131071) >> 17) as i64;
+                (i64::from(c) - radius).max(i64::from(lo))
+                    ..(i64::from(c) + radius + 1).min(i64::from(hi))
+            };
+            let xs = bounds(center.x, ax, bx, clip.left, clip.right);
+            let ink = self.ink();
+            for y in bounds(center.y, ay, by, clip.bottom, clip.top) {
+                for x in xs.clone() {
+                    let dx = i128::from(x - i64::from(center.x)) << 17;
+                    let dy = i128::from(y - i64::from(center.y)) << 17;
+                    let u = (dx * by - dy * bx) * det.signum() + det.abs();
+                    let v = (ax * dy - ay * dx) * det.signum() + det.abs();
+                    let range = 2 * det.abs();
+                    if !(0..range).contains(&u) || !(0..range).contains(&v) {
+                        continue;
+                    }
+                    let col = (u * i128::from(cols) / range) as u16;
+                    let row = rows - 1 - (v * i128::from(rows) / range) as u16;
+                    let p = Point::new(x as i32, y as i32);
+                    if glyph.pixel(col, row) {
+                        self.plot(p, ink);
+                    } else {
+                        self.plot_background(p);
+                    }
+                }
+            }
+        }
+        self.set_position(point)
+    }
+
+    fn ega_marker(&mut self, point: Point, symbol: u8) -> GpiResult<()> {
+        let rows = if symbol == 64 {
+            &[0; EGA_MARKER_SIZE as usize]
+        } else {
+            EGA_SYMBOLS.get(usize::from(symbol.max(1)) - 1).ok_or(GpiError::INVALID_PARAMETER)?
+        };
+        let center = self.to_device(point)?;
+        let size = i64::from(EGA_MARKER_SIZE);
+        let left = i64::from(center.x) - size / 2;
+        let bottom = i64::from(center.y) - size / 2;
+        let clip = self.state.clip;
+        let xs = left.max(i64::from(clip.left))..(left + size).min(i64::from(clip.right));
+        let ys = bottom.max(i64::from(clip.bottom))..(bottom + size).min(i64::from(clip.top));
+        let ink = self.ink();
+        for y in ys {
+            let mask = rows[(bottom + size - 1 - y) as usize];
+            for x in xs.clone() {
+                let pel = Point::new(x as i32, y as i32);
+                if mask & (1 << (left + size - 1 - x)) != 0 {
+                    self.plot(pel, ink);
+                } else {
+                    self.plot_background(pel);
+                }
+            }
+        }
+        self.set_position(point)
+    }
+
+    pub fn poly_marker(&mut self, points: &[Point]) -> GpiResult<()> {
+        for &p in points {
+            self.marker(p)?;
+        }
+        Ok(())
+    }
+}

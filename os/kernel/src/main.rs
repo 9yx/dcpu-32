@@ -62,7 +62,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     kernel.account_trap(entered, syscall);
     let frame = unsafe { ptr::read(saved) };
     let changes_timer = syscall && frame.changes_timer();
-    let waiting = kernel.waiting_for_uart();
+    let waiting = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
     let timer_irq = cause == interrupts::EXTERNAL_IRQ && interrupts::service(kernel);
     if !timer_irq && (kernel.has_deadlines() || (syscall && frame.clock_call())) {
         kernel.sample_clock(interrupts::now());
@@ -97,8 +97,9 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
-    if waiting != kernel.waiting_for_uart() {
-        interrupts::uart_mask(kernel.waiting_for_uart());
+    let devices = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
+    if waiting != devices {
+        interrupts::device_mask(devices.0, devices.1);
     }
     kernel.account_dispatch(interrupts::now_low());
     selected
@@ -114,7 +115,7 @@ pub extern "C" fn kernel_can_wait() -> u32 {
 #[no_mangle]
 pub extern "C" fn kernel_wake() -> *mut Context {
     let kernel = unsafe { &mut *ptr::addr_of_mut!(KERNEL) };
-    let waiting = kernel.waiting_for_uart();
+    let waiting = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
     let quantum = kernel.dispatch_quantum();
     let timer_irq = interrupts::service(kernel);
     if !timer_irq && kernel.has_deadlines() {
@@ -126,8 +127,9 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     if timer_irq || kernel.dispatch_quantum() != quantum {
         interrupts::arm(kernel.timer_delay());
     }
-    if waiting != kernel.waiting_for_uart() {
-        interrupts::uart_mask(kernel.waiting_for_uart());
+    let devices = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
+    if waiting != devices {
+        interrupts::device_mask(devices.0, devices.1);
     }
     kernel.account_dispatch(interrupts::now_low());
     selected

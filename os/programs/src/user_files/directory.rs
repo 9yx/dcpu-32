@@ -1,11 +1,11 @@
 use dcpu32_user::{
     close,
     dirent::DirEntry,
-    fchdir, fstatat, getcwd, open, read_dir,
+    fchdir, fstatat, getcwd, lseek, open, read_dir,
     stat::{S_IFDIR, S_IFMT, S_IFREG},
-    EIO, ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY,
+    EIO, ENOENT, ENOTDIR, O_CLOEXEC, O_DIRECTORY, O_RDONLY, SEEK_SET,
 };
-use dcpu32_win_user::{Directory, DirectoryEntry, DDL_DIRECTORY, DDL_HIDDEN, DDL_READONLY};
+use dcpu32_win_user::{Directory, DirectoryEntry, RewindableDirectory, DDL_DIRECTORY, DDL_HIDDEN, DDL_READONLY};
 
 pub struct PosixDirectory {
     fd: i32,
@@ -18,6 +18,14 @@ impl PosixDirectory {
             fd: open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)?,
             entry: DirEntry::EMPTY,
         })
+    }
+
+    pub fn open_for_dialog(path: &[u8]) -> Result<Option<Self>, u32> {
+        match Self::open(path) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(ENOENT | ENOTDIR) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -65,5 +73,11 @@ impl Directory for PosixDirectory {
 impl Drop for PosixDirectory {
     fn drop(&mut self) {
         let _ = close(self.fd);
+    }
+}
+
+impl RewindableDirectory for PosixDirectory {
+    fn rewind(&mut self) -> Result<(), u32> {
+        lseek(self.fd, 0, SEEK_SET).map(|_| ())
     }
 }

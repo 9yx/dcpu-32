@@ -7,12 +7,13 @@ use crate::{
 pub const CLIPBOARD_VIEWER_PATH: &[u8] = b"/dev/userclipview";
 pub const CLIPBOARD_VIEWER_BYTES: usize = 8;
 pub const CLIPBOARD_VIEWER_SET_SYNC: u8 = 1;
+pub const CLIPBOARD_VIEWER_SUCCESSOR: u8 = 2;
 pub const CLIPBOARD_VIEWER_SET_REPLY_BYTES: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Reply {
     Window(Option<ClipboardOwner>),
-    Registration { next: Option<ClipboardOwner>, owner_to_draw: Option<u32> },
+    Registration { previous: Option<ClipboardOwner>, owner: Option<u32> },
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +49,7 @@ impl ViewerControl {
 
     pub(super) fn write(
         &mut self, index: u8, offset: u64, input: &[u8], windows: &SessionWindows,
-        events: &mut SessionMessages, owner: u32, clock: fn() -> Result<u32, u32>,
+        events: &mut SessionMessages, owner: u32, stamp: impl FnOnce() -> Result<crate::session_messages::SessionMessageStamp, u32>,
     ) -> Result<usize, u32> {
         let request = self.requests[usize::from(index)].as_mut().ok_or(EBADF)?;
         if !windows.owns(request.process, request.registration) {
@@ -59,26 +60,40 @@ impl ViewerControl {
         }
         let window = u32::from_le_bytes(input[..4].try_into().unwrap());
         let viewer = ClipboardOwner { process: request.process, window };
-        if !windows.owns(viewer.process, viewer.window) {
+        let reset = window == 0 && input[4..] == [CLIPBOARD_VIEWER_SET_SYNC];
+        if !reset && !windows.owns(viewer.process, viewer.window) {
             return Err(ENOENT);
         }
         let response = match &input[4..] {
             [] => {
-                let (next, _) = self.chain.add(viewer, || {
-                    events.draw_clipboard(viewer, owner, clock()?);
+                let next = self.chain.add(viewer, || {
+                    events.draw_clipboard(viewer, owner, stamp()?);
                     Ok(())
                 })?;
                 Reply::Window(next)
             }
-            [CLIPBOARD_VIEWER_SET_SYNC] => {
-                let (next, added) = self.chain.add(viewer, || Ok(()))?;
-                Reply::Registration { next, owner_to_draw: added.then_some(owner) }
+            [CLIPBOARD_VIEWER_SET_SYNC] if reset => {
+                let previous = self.chain.clear(|viewer| events.cancel_viewer_notifications(viewer.window));
+                Reply::Registration { previous, owner: None }
             }
+            [CLIPBOARD_VIEWER_SET_SYNC] => {
+                let previous = self.chain.register(viewer, |repair| {
+                    if let Some((predecessor, next)) = repair {
+                        let stamp = stamp()?;
+                        // The caller receives the new successor and a fresh draw in this call.
+                        events.cancel_viewer_notifications(viewer.window);
+                        events.change_viewer_link(predecessor, viewer.window, next, stamp);
+                    }
+                    Ok(())
+                })?;
+                Reply::Registration { previous, owner: Some(owner) }
+            }
+            [CLIPBOARD_VIEWER_SUCCESSOR] => Reply::Window(self.chain.successor(viewer)),
             &[a, b, c, d] => {
                 let next = u32::from_le_bytes([a, b, c, d]);
                 let removed = self.chain.remove(viewer, next, |_, head| {
                     if let Some(head) = head {
-                        events.post(chain_change(head, viewer.window, next), clock()?)?;
+                        events.post(chain_change(head, viewer.window, next), stamp()?)?;
                     }
                     Ok(())
                 })?;
@@ -105,11 +120,11 @@ impl ViewerControl {
         }
         match reply {
             Reply::Window(viewer) => read_window(viewer, start, offset, output),
-            Reply::Registration { next, owner_to_draw } => {
+            Reply::Registration { previous, owner } => {
                 let output = output.get_mut(..CLIPBOARD_VIEWER_SET_REPLY_BYTES).ok_or(EINVAL)?;
-                output[..8].copy_from_slice(&window_bytes(next));
-                output[8..12].copy_from_slice(&u32::from(owner_to_draw.is_some()).to_le_bytes());
-                output[12..].copy_from_slice(&owner_to_draw.unwrap_or(0).to_le_bytes());
+                output[..8].copy_from_slice(&window_bytes(previous));
+                output[8..12].copy_from_slice(&u32::from(owner.is_some()).to_le_bytes());
+                output[12..].copy_from_slice(&owner.unwrap_or(0).to_le_bytes());
                 Ok(output.len())
             }
         }
@@ -137,4 +152,56 @@ fn window_bytes(viewer: Option<ClipboardOwner>) -> [u8; CLIPBOARD_VIEWER_BYTES] 
     output[..4].copy_from_slice(&process.to_le_bytes());
     output[4..].copy_from_slice(&window.to_le_bytes());
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{session_messages::SessionMessageStamp, EAGAIN};
+
+    #[test]
+    fn authenticated_viewer_reset_returns_the_head_and_cancels_pending_notifications() {
+        let mut windows = SessionWindows::new();
+        let [first, second] = [7, 8].map(|process| {
+            let window = windows.reserve(process).unwrap();
+            windows.publish(window).unwrap();
+            ClipboardOwner { process, window }
+        });
+        let mut control = ViewerControl::new();
+        let mut events = SessionMessages::new();
+        let stamp = SessionMessageStamp { time_us: 0, position: [0; 2] };
+        let first_registration = control.open(7, &windows).unwrap();
+        assert_eq!(control.write(first_registration, 0, &first.window.to_le_bytes(), &windows, &mut events, 42,
+            || Ok(stamp)), Ok(4));
+        let second_registration = control.open(8, &windows).unwrap();
+        assert_eq!(control.write(second_registration, 0, &second.window.to_le_bytes(), &windows, &mut events, 42,
+            || Ok(stamp)), Ok(4));
+        assert!(events.pending_bytes(7) != 0 && events.pending_bytes(8) != 0);
+        events.change_viewer_link(first, 90, 0, stamp);
+        let promoted = control.open(7, &windows).unwrap();
+        let [a, b, c, d] = first.window.to_le_bytes();
+        assert_eq!(control.write(promoted, 0, &[a, b, c, d, CLIPBOARD_VIEWER_SET_SYNC],
+            &windows, &mut events, 42, || Ok(stamp)), Ok(5));
+        let mut reply = [0xff; CLIPBOARD_VIEWER_SET_REPLY_BYTES];
+        assert_eq!(control.read(promoted, 5, &mut reply), Ok(reply.len()));
+        assert_eq!(&reply[..8], &window_bytes(Some(second)));
+        assert_eq!(events.take(7).err(), Some(EAGAIN));
+        assert_eq!(events.take(8).unwrap().message.id, crate::clipboard::WM_DRAWCLIPBOARD);
+        let repair = events.take(8).unwrap().message;
+        assert_eq!((repair.id, repair.wparam, repair.lparam), (WM_CHANGECBCHAIN, first.window, 0));
+        events.draw_clipboard(first, 42, stamp);
+        events.draw_clipboard(second, 42, stamp);
+
+        assert_eq!(control.open(9, &windows), Err(ENOENT));
+        let reset = control.open(8, &windows).unwrap();
+        assert_eq!(control.write(reset, 0, &[0; 4], &windows, &mut events, 42, || Ok(stamp)), Err(ENOENT));
+        assert_eq!(control.write(reset, 0, &[0, 0, 0, 0, CLIPBOARD_VIEWER_SET_SYNC],
+            &windows, &mut events, 42, || Ok(stamp)), Ok(5));
+        assert_eq!(control.read(reset, 5, &mut reply), Ok(reply.len()));
+        assert_eq!(&reply[..8], &window_bytes(Some(first)));
+        assert_eq!(&reply[8..], &[0; 8]);
+        assert_eq!(control.chain.head(), None);
+        assert_eq!(events.take(7).err(), Some(EAGAIN));
+        assert_eq!(events.take(8).err(), Some(EAGAIN));
+    }
 }

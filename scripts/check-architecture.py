@@ -36,9 +36,11 @@ check(root / "os", {
     "dcpu32-net": {"dcpu32-user", "smoltcp"},
     "dcpu32-microkernel": {"dcpu32-os-abi"},
     "dcpu32-ne-resources": set(),
+    "dcpu32-pmgre": set(),
+    "dcpu32-gpi": {"dcpu32-gdi", "dcpu32-pmgre", "dcpu32-ne-resources"},
     "dcpu32-gdi": {"dcpu32-ne-resources"},
     "dcpu32-win-user": {"dcpu32-gdi", "dcpu32-ne-resources"},
-    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi", "libm"},
-    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-gdi", "dcpu32-win-user", "miniz_oxide", "num-bigint"},
+    "dcpu32-user": {"dcpu32-guest", "dcpu32-os-abi", "dcpu32-gdi", "dcpu32-gpi", "libm"},
+    "dcpu32-programs": {"dcpu32-guest", "dcpu32-user", "dcpu32-gpi", "dcpu32-gdi", "dcpu32-win-user", "miniz_oxide", "num-bigint", "skrifa", "vello_cpu", "zeno"},
     "os-image": {"dcpu32-adapters", "dcpu32-application", "dcpu32-os-abi"},
 })

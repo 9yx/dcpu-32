@@ -97,6 +97,24 @@ fn enumeration_observes_reentrant_removal_and_stops_on_zero() {
     assert_eq!(seen, [3, 4]);
 }
 
+#[test]
+fn compudata_enumeration_ignores_zero_and_preserves_wide_callback_results() {
+    let mut user = User::new(40, 40);
+    let window = WindowHandle::DESKTOP;
+    assert_eq!(user.enum_props_oem(window, |_, _, _, _| panic!("empty list")), Ok(0));
+    user.set_prop(window, Name(b"First"), 0).unwrap();
+    user.set_prop(window, IntegerAtom(42), 0x8123_4567).unwrap();
+
+    let mut seen = Vec::new();
+    let result = user.enum_props_oem(window, |_, handle, name, value| {
+        assert_eq!(handle, window);
+        seen.push((name.to_vec(), value));
+        value as i32
+    });
+    assert_eq!(seen, [(b"First".to_vec(), 0), (b"#42".to_vec(), 0x8123_4567)]);
+    assert_eq!(result, Ok(0x8123_4567_u32 as i32));
+}
+
 fn check_destroy(user: &mut User, message: Message) -> i32 {
     if message.id == WM_DESTROY {
         let handle = message.window.unwrap();
@@ -141,6 +159,25 @@ fn destroying_window_reclaims_capacity_after_destroy_callback() {
     for atom in 1..=MAX_PROPERTIES as u32 {
         user.set_prop(second, IntegerAtom(atom), atom).unwrap();
     }
+}
+
+#[test]
+fn property_decimal_names_use_oem_word_accumulation() {
+    let mut user = User::new(40, 40);
+    let window = WindowHandle::DESKTOP;
+    user.set_prop(window, Name(b"#65578"), 1).unwrap();
+    assert_eq!(user.get_prop(window, IntegerAtom(42)), Ok(Some(1)));
+    assert_eq!(user.get_prop(window, IntegerAtom(65578)), Err(Error::InvalidParameter));
+    user.set_prop(window, IntegerAtom(42), 2).unwrap();
+    assert_eq!(user.get_prop(window, Name(b"#4294967338")), Ok(Some(2)));
+    assert_eq!(user.remove_prop(window, Name(b"#4294967338")), Ok(Some(2)));
+    assert_eq!(user.get_prop(window, IntegerAtom(42)), Ok(None));
+
+    user.set_prop(window, Name(b"#65578x"), 3).unwrap();
+    assert_eq!(user.get_prop(window, Name(b"#65578X")), Ok(Some(3)));
+    assert_eq!(user.get_prop(window, IntegerAtom(42)), Ok(None));
+    assert_eq!(user.set_prop(window, Name(b"#65536"), 1), Err(Error::InvalidParameter));
+    assert_eq!(user.set_prop(window, Name(b"#114688"), 1), Err(Error::InvalidParameter));
 }
 
 #[test]

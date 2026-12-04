@@ -186,7 +186,7 @@ impl Tree for TmpExport<'_> {
             return Err(ENXIO);
         }
         if flags & O_TRUNC != 0 {
-            self.fs.resize(node, 0, self.fs.now()?)?;
+            self.fs.truncate_on_open(node)?;
         }
         Ok(())
     }

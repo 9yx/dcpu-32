@@ -129,6 +129,15 @@ pub struct SetAttributes {
 }
 
 impl SetAttributes {
+    pub(super) fn truncate(size: u64) -> Self {
+        Self {
+            size: Some(size),
+            times: [TimeUpdate::Omit, TimeUpdate::Now],
+            ctime: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn device_mode(self) -> Result<u32, u32> {
         let mode = self.mode.ok_or(crate::EROFS)?;
         if self != (Self { mode: Some(mode), ctime: self.ctime, ..Self::default() }) {

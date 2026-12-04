@@ -1,6 +1,22 @@
 use core::num::NonZeroU32;
 use dcpu32_gdi::{DcHandle, Error, Gdi, Point, Rect};
 
+pub(crate) const OEM_TEXT_BUFFER_BYTES: usize = 128;
+
+fn buffered_text(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.len().min(OEM_TEXT_BUFFER_BYTES)]
+}
+
+/// USER.354 draws the counted prefix that fits in the OEM text buffer.
+pub fn buffered_text_out(gdi: &mut Gdi<'_>, dc: DcHandle, origin: Point, bytes: &[u8]) -> Result<(), Error> {
+    gdi.text_out(dc, origin, buffered_text(bytes))
+}
+
+/// USER.355 measures the same prefix as USER.354.
+pub fn buffered_text_extent(gdi: &Gdi<'_>, dc: DcHandle, bytes: &[u8]) -> Result<Point, Error> {
+    gdi.text_extent(dc, buffered_text(bytes))
+}
+
 pub const DEFAULT_TAB_COLUMNS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -135,3 +135,145 @@ fn metafiles_record_rectangles_without_leaking_a_failed_brush_change() {
     assert_eq!(pixel(10, 0), ColorRef::BLACK);
     assert_eq!(pixel(14, 0), ColorRef::BLACK);
 }
+
+#[test]
+fn system_frame_styles_follow_the_palette_and_oem_border_widths() {
+    use dcpu32_win_user::{rects::SystemFrameStyle::*, *};
+    let mut user = User::new(16, 16);
+    let mut pixels = [0; 16 * 16];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(16, 16, &mut pixels).unwrap();
+    let dc = gdi.create_dc(DeviceProfile::MemoryRgb, bitmap).unwrap();
+    let bounds = Rect::new(0, 0, 16, 16);
+    let rect = Rect::new(2, 1, 15, 13);
+    for index in 0..10 {
+        user.set_sys_colors(&[(index, ColorRef::rgb(index as u8 + 1, 20, 200))]).unwrap();
+    }
+    for (style, width, index) in [
+        (Window, 1, COLOR_WINDOWFRAME),
+        (ActiveCaption, 2, COLOR_ACTIVECAPTION),
+        (InactiveCaption, 2, COLOR_INACTIVECAPTION),
+        (CaptionText, 4, COLOR_CAPTIONTEXT),
+        (Static(StaticColor::Black), 1, COLOR_WINDOWFRAME),
+        (Static(StaticColor::Gray), 1, COLOR_BACKGROUND),
+        (Static(StaticColor::White), 1, COLOR_WINDOW),
+    ] {
+        gdi.pat_blt(dc, bounds, Rop3::BLACKNESS).unwrap();
+        user.draw_system_frame(&mut gdi, dc, rect, style).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let point = Point::new(x, y);
+                let interior = Rect::new(2 + width, 1 + width, 15 - width, 13 - width);
+                let expected = if rect.contains(point) && !interior.contains(point) {
+                    user.get_sys_color(index)
+                } else {
+                    ColorRef::BLACK
+                };
+                assert_eq!(gdi.get_pixel(dc, point), Ok(expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn recorded_system_frames_replay_with_the_original_palette_and_brush_phase() {
+    use dcpu32_win_user::{rects::SystemFrameStyle, User, COLOR_WINDOWFRAME};
+    let mut user = User::new(16, 16);
+    let ink = ColorRef::rgb(20, 40, 60);
+    user.set_sys_colors(&[(COLOR_WINDOWFRAME, ink)]).unwrap();
+    let mut storage = [0; 1024];
+    let mut pixels = [0; 16 * 16];
+    let mut gdi = Gdi::new();
+    let record = gdi.create_metafile(&mut storage).unwrap();
+    gdi.select_brush(record, BrushHandle::WHITE).unwrap();
+    gdi.set_brush_origin(record, Point::new(1, 0)).unwrap();
+    let rect = Rect::new(2, 2, 12, 12);
+    for style in [SystemFrameStyle::Window, SystemFrameStyle::Tracking] {
+        user.draw_system_frame(&mut gdi, record, rect, style).unwrap();
+    }
+    gdi.pat_blt(record, Rect::new(6, 6, 7, 7), Rop3::PATCOPY).unwrap();
+    let file = gdi.close_metafile(record).unwrap();
+    user.set_sys_colors(&[(COLOR_WINDOWFRAME, ColorRef::BLACK)]).unwrap();
+    let bitmap = gdi.create_bitmap(16, 16, &mut pixels).unwrap();
+    let dc = gdi.create_dc(DeviceProfile::MemoryRgb, bitmap).unwrap();
+    gdi.play_metafile(dc, file).unwrap();
+    assert_eq!(gdi.get_pixel(dc, Point::new(2, 2)), Ok(ColorRef::from_raw(ink.raw() ^ 0xffffff)));
+    assert_eq!(gdi.get_pixel(dc, Point::new(3, 2)), Ok(ink));
+    assert_eq!(gdi.get_pixel(dc, Point::new(3, 3)), Ok(ColorRef::BLACK));
+    assert_eq!(gdi.get_pixel(dc, Point::new(6, 6)), Ok(ColorRef::WHITE));
+}
+
+#[test]
+fn short_recording_can_continue_after_either_frame_style_runs_out_of_space() {
+    use dcpu32_win_user::{rects::SystemFrameStyle, User};
+    let user = User::new(8, 8);
+    for style in [SystemFrameStyle::Window, SystemFrameStyle::Tracking] {
+        let mut storage = [0; 128];
+        let mut pixels = [0xffffff; 64];
+        let mut gdi = Gdi::new();
+        let record = gdi.create_metafile(&mut storage).unwrap();
+        gdi.select_brush(record, BrushHandle::BLACK).unwrap();
+        let rect = Rect::new(1, 1, 7, 7);
+        assert_eq!(user.draw_system_frame(&mut gdi, record, rect, style), Err(dcpu32_gdi::Error::Capacity));
+        gdi.pat_blt(record, Rect::new(0, 0, 1, 1), Rop3::PATCOPY).unwrap();
+        let file = gdi.close_metafile(record).unwrap();
+        let bitmap = gdi.create_bitmap(8, 8, &mut pixels).unwrap();
+        let dc = gdi.create_dc(DeviceProfile::MemoryRgb, bitmap).unwrap();
+        gdi.play_metafile(dc, file).unwrap();
+        let pixels = gdi.bitmap_pixels(bitmap).unwrap();
+        assert_eq!(pixels[0], ColorRef::BLACK.raw());
+        assert!(pixels[1..].iter().all(|&pixel| pixel == ColorRef::WHITE.raw()));
+    }
+}
+
+#[test]
+fn system_frame_preserves_oem_signed_edges_in_the_metafile() {
+    use dcpu32_win_user::{rects::SystemFrameStyle::*, User};
+    let user = User::new(16, 16);
+    for (rect, style, calls) in [
+        (Rect::new(4,4,5,5), Tracking, [(4,4,1,1),(4,4,1,1),(4,5,1,-1),(4,5,1,-1)]),
+        (Rect::new(4,4,4,4), Tracking, [(4,4,0,1),(4,3,0,1),(4,5,1,-2),(3,5,1,-2)]),
+        (Rect::new(4,4,3,7), Window, [(4,4,-1,1),(4,6,-1,1),(4,5,1,1),(2,5,1,1)]),
+        (Rect::new(4,4,6,6), CaptionText, [(4,4,2,4),(4,2,2,4),(4,8,4,-6),(2,8,4,-6)]),
+    ] {
+        let mut storage = [0; 256];
+        let mut pixels = [0xabcdef; 16 * 16];
+        let mut gdi = Gdi::new();
+        let recorder = gdi.create_metafile(&mut storage).unwrap();
+        user.draw_system_frame(&mut gdi, recorder, rect, style).unwrap();
+        let file = gdi.close_metafile(recorder).unwrap();
+        let bytes = gdi.metafile_bytes(file).unwrap();
+        let mut records = &bytes[8..];
+        for (x, y, width, height) in calls {
+            let word = |i: usize| i32::from_le_bytes(records[i*4..i*4+4].try_into().unwrap());
+            assert_eq!([word(2), word(3), word(4), word(5)], [x, y, x + width, y + height]);
+            records = &records[8 + word(1) as usize * 4..];
+        }
+        assert_eq!(records, [0; 8]);
+
+        let bitmap = gdi.create_bitmap(16, 16, &mut pixels).unwrap();
+        let dc = gdi.create_dc(DeviceProfile::MemoryRgb, bitmap).unwrap();
+        gdi.play_metafile(dc, file).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let mut expected = 0xabcdef;
+                for (left, top, width, height) in calls {
+                    let right = left + width;
+                    let bottom = top + height;
+                    if (left.min(right)..left.max(right)).contains(&x)
+                        && (top.min(bottom)..top.max(bottom)).contains(&y)
+                    {
+                        match style {
+                            Tracking if (x + y) % 2 == 1 => expected ^= 0xffffff,
+                            Tracking => (),
+                            Window => expected = ColorRef::BLACK.raw(),
+                            CaptionText => expected = ColorRef::WHITE.raw(),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                assert_eq!(gdi.get_pixel(dc, Point::new(x, y)), Ok(ColorRef::from_raw(expected)));
+            }
+        }
+    }
+}

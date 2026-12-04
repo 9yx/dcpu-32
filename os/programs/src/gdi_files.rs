@@ -39,20 +39,20 @@ pub fn add_font_resource(path: &[u8], storage: &mut [u8]) -> Result<u32, Graphic
 pub fn add_font_module(name: &[u8], module: &[u8]) -> Result<u32, GraphicsFileError> {
     let count = font_module_count(module).map_err(GraphicsFileError::Gdi)?;
     if count != 0 {
-        change_font_catalog(name, module)?;
+        change_font_catalog(FONT_CONTROL_PATH, name, module)?;
     }
     Ok(count)
 }
 
 pub fn remove_font_resource(name: &[u8]) -> Result<bool, GraphicsFileError> {
-    match change_font_catalog(name, &[]) {
+    match change_font_catalog(FONT_CONTROL_PATH, name, &[]) {
         Ok(()) => Ok(true),
         Err(GraphicsFileError::Posix(ENOENT)) => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-fn change_font_catalog(name: &[u8], module: &[u8]) -> Result<(), GraphicsFileError> {
+pub(crate) fn change_font_catalog(control: &[u8], name: &[u8], module: &[u8]) -> Result<(), GraphicsFileError> {
     if name.is_empty() || name.len() > PATH_MAX || name.contains(&0) {
         return Err(GraphicsFileError::Gdi(Error::InvalidParameter));
     }
@@ -62,7 +62,7 @@ fn change_font_catalog(name: &[u8], module: &[u8]) -> Result<(), GraphicsFileErr
     header[..4].copy_from_slice(&(name.len() as u32).to_le_bytes());
     header[4..FONT_COMMAND_BYTES].copy_from_slice(&module_bytes.to_le_bytes());
     header[FONT_COMMAND_BYTES..FONT_COMMAND_BYTES + name.len()].copy_from_slice(name);
-    let fd = open(FONT_CONTROL_PATH, O_WRONLY).map_err(GraphicsFileError::Posix)?;
+    let fd = open(control, O_WRONLY).map_err(GraphicsFileError::Posix)?;
     let result = write_all(fd, &header[..FONT_COMMAND_BYTES + name.len()])
         .and_then(|()| write_all(fd, module));
     let closed = close(fd);
@@ -230,7 +230,7 @@ pub fn record_file_metafile<'a>(
     Ok(file)
 }
 
-fn save_file(path: &[u8], bytes: &[u8]) -> Result<(), u32> {
+pub(crate) fn save_file(path: &[u8], bytes: &[u8]) -> Result<(), u32> {
     let mut temporary = [0; PATH_MAX];
     let (fd, length) = begin_file(path, &mut temporary, 0o666, O_WRONLY)?;
     let written = write_all(fd, bytes);

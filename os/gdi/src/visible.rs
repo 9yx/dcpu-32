@@ -275,19 +275,31 @@ impl Gdi<'_> {
     }
 
     pub(crate) fn drawing_state(&self, dc: DcHandle) -> Result<State, Error> {
+        let mut state = State::DEFAULT;
+        self.prepare_drawing_state(dc, &mut state)?;
+        Ok(state)
+    }
+
+    /// Fill the caller's state directly so nested text drawing keeps one clip on its stack.
+    pub(crate) fn prepare_drawing_state(&self, dc: DcHandle, state: &mut State) -> Result<(), Error> {
         let context = get(&self.contexts, dc.0)?;
         self.check_drawable(context)?;
-        let mut state = context.state;
+        *state = context.state;
         state.raster_colors = self.raster_profile(context)?;
         state.hercules_brush = context.profile == crate::DeviceProfile::Hercules;
         state.mapping = state.mapping.with_device_origin(context.device_origin);
         state.brush_origin = context.brush_draw_origin();
-        if context.visible.clip().is_some()
+        if let Some(visible) = context.visible.clip().filter(|_| context.state.clip.is_none()) {
+            // With no application clip, only the surface bounds limit visibility.
+            // Keep the region-algebra workspace off the guest's nested blit path.
+            state.clip = Some(*visible);
+            state.clip.as_mut().unwrap().intersect_rect(self.surface_bounds(dc)?);
+        } else if context.visible.clip().is_some()
             || context.device_origin != Point::default() && state.clip.is_some()
         {
             state.clip = Some(self.effective_region(dc, context)?);
         }
-        Ok(state)
+        Ok(())
     }
 
     /// Return the DC-owned visible region. Selecting a region copies its

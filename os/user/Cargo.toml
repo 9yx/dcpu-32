@@ -8,6 +8,7 @@ license = "MIT"
 dcpu32-os-abi = { path = "../abi" }
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-gdi = { path = "../gdi" }
+dcpu32-gpi = { path = "../gpi" }
 
 [target.'cfg(target_arch = "dcpu32")'.dependencies]
 libm = { version = "0.2.16", default-features = false }
@@ -51,6 +52,11 @@ bench = false
 [[bin]]
 name = "hgc-server"
 path = "src/bin/hgc-server.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sysmem-probe"
 test = false
 bench = false
 

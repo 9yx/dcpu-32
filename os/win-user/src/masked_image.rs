@@ -1,4 +1,5 @@
 use dcpu32_gdi::{BitmapInfo, DcHandle, Gdi};
+use dcpu32_ne_resources::{Resource, ResourceKey};
 
 use crate::{Error, Point, Rect};
 
@@ -11,14 +12,17 @@ pub(crate) struct MaskedImage {
     info: BitmapInfo,
     and_mask: [u8; MAX_MASK_BYTES],
     xor_mask: [u8; MAX_MASK_BYTES],
+    resource: Option<ResourceKey>,
 }
 
 impl MaskedImage {
     pub(crate) fn parse(
-        data: &[u8],
+        resource: Resource<'_>,
         marker: u8,
         reduce: bool,
     ) -> Result<(Self, Point), Error> {
+        let key = resource.key();
+        let data = resource.data().map_err(|_| Error::InvalidResource)?;
         let (header, data) = data
             .split_at_checked(HEADER_BYTES)
             .ok_or(Error::InvalidResource)?;
@@ -47,6 +51,7 @@ impl MaskedImage {
             info: source,
             and_mask: [0; MAX_MASK_BYTES],
             xor_mask: [0; MAX_MASK_BYTES],
+            resource: key,
         };
         if divisor == 1 {
             image.info.width_bytes = stride;

@@ -7,6 +7,7 @@ pub const PAGE_WRITE: u32 = 9;
 pub const EXTERNAL_IRQ: u32 = 0x8000_0000;
 const TIMER: u32 = 1;
 const UART: u32 = 2;
+const KEYBOARD: u32 = 16;
 const MASK: *mut u32 = 0xffff_000c as *mut u32;
 const PENDING: *const u32 = 0xffff_0010 as *const u32;
 const NOW_LO: *const u32 = 0xffff_1000 as *const u32;
@@ -39,8 +40,9 @@ pub fn user_fault(
     UserFault { kind, address }
 }
 
-pub fn uart_mask(armed: bool) {
-    unsafe { MASK.write_volatile(TIMER | if armed { UART } else { 0 }) };
+pub fn device_mask(uart: bool, keyboard: bool) {
+    let mask = TIMER | u32::from(uart) * UART | u32::from(keyboard) * KEYBOARD;
+    unsafe { MASK.write_volatile(mask) };
 }
 
 pub fn now() -> u64 {
@@ -75,6 +77,9 @@ pub fn service(kernel: &mut Kernel) -> bool {
     }
     if pending & UART != 0 {
         kernel.uart_ready();
+    }
+    if pending & KEYBOARD != 0 {
+        kernel.keyboard_ready();
     }
     pending & TIMER != 0
 }

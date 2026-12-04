@@ -1,10 +1,10 @@
 use dcpu32_gdi::{DcHandle, Gdi, Rop3};
 
 use crate::{
-    messages::CONTROL_REPEAT_TIMER, rects::frame_edges, Class, ClassHandle, Error, Message,
+    rects::frame_edges, Class, ClassHandle, Error, Message,
     Name, Point, Rect, User, Window, WindowHandle, GRAY_PATTERN, MAX_CLASS_NAME_BYTES,
     WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_SETFOCUS, WM_TIMER, WM_USER, WM_VSCROLL,
+    WM_SETFOCUS, WM_USER, WM_VSCROLL,
 };
 
 pub const SB_LINEUP: u32 = 0;
@@ -20,15 +20,20 @@ pub const SB_ENDSCROLL: u32 = 8;
 pub const SBM_SETPOS: u32 = WM_USER;
 pub const SBM_GETPOS: u32 = WM_USER + 1;
 pub const SBM_SETRANGE: u32 = WM_USER + 2;
+pub const SBS_SIZEBOX: u32 = 8;
+pub(crate) const SBS_ALIGN: u32 = 6;
+pub(crate) const SBS_STYLES: u32 = 1 | SBS_ALIGN | SBS_SIZEBOX;
 
-const REPEAT_DELAY_MS: u32 = 350;
-const REPEAT_PERIOD_MS: u32 = 60;
+const SCROLL_REPEAT_TIMER: u32 = 0xfffe;
+static SCROLL_REPEAT_PROC: crate::WindowProc = User::cont_scroll;
+const REPEAT_DELAY_MS: u32 = 200;
+const REPEAT_PERIOD_MS: u32 = 50;
 pub(crate) const STANDARD_THICKNESS: i32 = 12;
 
 pub(crate) const SCROLLBAR_CLASS: (Name<MAX_CLASS_NAME_BYTES>, Class) = (
     Name::literal(b"SCROLLBAR"),
     Class {
-        procedure: scrollbar_window_proc,
+        procedure: |user, message| user.dispatch_builtin_class(ClassHandle::SCROLLBAR, scrollbar_window_proc, message),
     },
 );
 
@@ -36,6 +41,15 @@ pub(crate) const SCROLLBAR_CLASS: (Name<MAX_CLASS_NAME_BYTES>, Class) = (
 pub enum ScrollOrientation {
     Horizontal,
     Vertical,
+}
+
+impl ScrollOrientation {
+    pub const fn notification_message(self) -> u32 {
+        match self {
+            Self::Horizontal => WM_HSCROLL,
+            Self::Vertical => WM_VSCROLL,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,10 +74,12 @@ pub struct ScrollBarSpec {
 
 #[derive(Clone, Copy)]
 enum Press {
-    Request(u32),
+    Request { code: u32, bounds: Rect, inside: bool, interval: u32, armed: bool },
     Thumb {
         grab: i32,
-        along: i32,
+        origin: i32,
+        pixel: i32,
+        bounds: Rect,
         position: i32,
     },
 }
@@ -71,6 +87,7 @@ enum Press {
 #[derive(Clone, Copy)]
 pub(crate) struct ScrollBar {
     orientation: ScrollOrientation,
+    size_box: bool,
     min: i32,
     max: i32,
     position: i32,
@@ -85,6 +102,10 @@ impl ScrollOrientation {
             Self::Horizontal => 0,
             Self::Vertical => 1,
         }
+    }
+
+    fn from_style(style: u32) -> Self {
+        if style & 1 == 0 { Self::Horizontal } else { Self::Vertical }
     }
 
     fn style(self) -> u32 {
@@ -120,8 +141,8 @@ impl Window {
         client
     }
 
-    pub(crate) fn scroll_frame(&self, bounds: Rect) -> ScrollFrame {
-        let inner = self.frame_body(bounds);
+    pub(crate) fn scroll_frame(&self, bounds: Rect, menus: &crate::menus::Menus) -> ScrollFrame {
+        let inner = self.frame_body(bounds, menus);
         let client = self.reserve_scrollbars(inner);
         ScrollFrame {
             bars: [
@@ -133,12 +154,10 @@ impl Window {
     }
 
     pub(crate) fn sync_frame_scrollbars(&mut self) {
-        for orientation in ScrollOrientation::BOTH {
-            let slot = &mut self.frame_scrollbars[orientation.index()];
-            if self.frame_style & orientation.style() != 0
-                && !slot.is_some_and(ScrollBar::is_active)
-            {
-                *slot = Some(ScrollBar::new(orientation, 100));
+        if self.frame_style & (crate::WS_HSCROLL | crate::WS_VSCROLL) != 0 {
+            for orientation in ScrollOrientation::BOTH {
+                self.frame_scrollbars[orientation.index()]
+                    .get_or_insert_with(|| ScrollBar::new(orientation, 100));
             }
         }
     }
@@ -214,16 +233,25 @@ impl Layout {
         })
     }
 
-    fn position(&self, bar: ScrollBar, point: Point, grab: i32, previous: i32) -> i32 {
+    fn position(&self, bar: ScrollBar, pixel: i32, previous: i32) -> i32 {
         let travel = i64::from(self.length - 2 * self.arrow - self.extent);
         if travel == 0 {
             return previous;
         }
-        let (along, _) = self.orientation.axes(point);
-        let offset =
-            (i64::from(along) - i64::from(grab) - i64::from(self.arrow)).clamp(0, travel);
+        let offset = (i64::from(pixel) - i64::from(self.arrow)).clamp(0, travel);
         let range = i64::from(bar.max) - i64::from(bar.min);
         (i64::from(bar.min) + (offset * range + travel / 2) / travel) as i32
+    }
+
+    fn request_bounds(&self, code: u32) -> Rect {
+        let far = self.length - self.arrow;
+        let (start, end) = match code {
+            SB_LINEUP => (1, self.arrow - 1),
+            SB_LINEDOWN => (far + 1, self.length - 1),
+            SB_PAGEUP => (self.arrow, self.thumb),
+            _ => (self.thumb + self.extent, far),
+        };
+        self.orientation.rect(start, 1, end, self.thickness - 1)
     }
 
     fn strip(&self, start: i32, end: i32) -> Rect {
@@ -232,9 +260,15 @@ impl Layout {
 }
 
 impl ScrollBar {
+    pub(crate) fn style(self) -> u32 {
+        u32::from(self.orientation == ScrollOrientation::Vertical)
+            | if self.size_box { SBS_SIZEBOX } else { 0 }
+    }
+
     pub(crate) const fn new(orientation: ScrollOrientation, max: i32) -> Self {
         Self {
             orientation,
+            size_box: false,
             min: 0,
             max,
             position: 0,
@@ -255,6 +289,15 @@ impl ScrollBar {
         dc: DcHandle,
         colors: crate::control_color::ControlPaint,
     ) -> Result<(), dcpu32_gdi::Error> {
+        if self.size_box {
+            let corner = Rect::new(
+                bounds.right.saturating_sub(STANDARD_THICKNESS),
+                bounds.bottom.saturating_sub(STANDARD_THICKNESS),
+                bounds.right,
+                bounds.bottom,
+            );
+            return draw_scroll_corner(gdi, dc, corner, colors, true);
+        }
         let background = colors.background;
         let frame = user.get_sys_color(crate::COLOR_WINDOWFRAME);
         let track = user.get_sys_color(crate::COLOR_SCROLLBAR);
@@ -262,11 +305,7 @@ impl ScrollBar {
         if self.min == self.max {
             return Ok(());
         }
-        let position = match self.press {
-            Some(Press::Thumb { position, .. }) => position,
-            _ => self.position,
-        };
-        let layout = Layout::with_position(self, bounds, position);
+        let layout = Layout::with_position(self, bounds, self.position);
         let far = layout.length - layout.arrow;
         let track_bounds = layout.strip(layout.arrow, far);
         if colors.brush.is_some() {
@@ -311,14 +350,11 @@ impl ScrollBar {
                 }
             }
         }
-        if let Some(Press::Request(code)) = self.press {
-            let pressed = match code {
-                SB_LINEUP => layout.strip(0, layout.arrow),
-                SB_LINEDOWN => layout.strip(far, layout.length),
-                SB_PAGEUP => layout.strip(layout.arrow, layout.thumb),
-                _ => layout.strip(layout.thumb + layout.extent, far),
-            };
-            gdi.pat_blt(dc, pressed, Rop3::DSTINVERT)?;
+        if let Some(Press::Request { bounds, inside: true, .. }) = self.press {
+            gdi.pat_blt(dc, bounds, Rop3::DSTINVERT)?;
+        } else if let Some(Press::Thumb { pixel, .. }) = self.press {
+            let outline = layout.strip(pixel, pixel.saturating_add(layout.extent));
+            user.draw_system_frame(gdi, dc, outline, crate::rects::SystemFrameStyle::Tracking)?;
         }
         Ok(())
     }
@@ -326,6 +362,11 @@ impl ScrollBar {
 
 impl User {
     pub fn create_scrollbar(&mut self, spec: ScrollBarSpec) -> Result<WindowHandle, Error> {
+        let window = self.insert_scrollbar(spec)?;
+        self.finish_control_creation(window, b"", spec.visible, &[])
+    }
+
+    pub(crate) fn insert_scrollbar(&mut self, spec: ScrollBarSpec) -> Result<WindowHandle, Error> {
         if self.window(spec.parent)?.class.is_none() {
             return Err(Error::InvalidWindow);
         }
@@ -338,10 +379,38 @@ impl User {
         let node = self.window_mut(window)?;
         node.control_id = Some(spec.id);
         node.scrollbar = Some(ScrollBar::new(spec.orientation, 100));
-        if spec.visible {
-            self.show_window(window, true)?;
+        Ok(window)
+    }
+
+    pub(crate) fn insert_styled_scrollbar(
+        &mut self, parent: WindowHandle, rect: Rect, id: u32, style: u32, visible: bool,
+    ) -> Result<WindowHandle, Error> {
+        let rect = scrollbar_control_rect(rect, style & 0xffff)?;
+        let window = self.insert_scrollbar(ScrollBarSpec {
+            parent, rect, id, visible, orientation: ScrollOrientation::from_style(style),
+        })?;
+        let node = self.window_mut(window)?;
+        node.apply_creation_style(style & !0xffff);
+        node.style_metadata |= style & SBS_ALIGN;
+        if style & SBS_SIZEBOX != 0 {
+            let bar = node.scrollbar.as_mut().unwrap();
+            bar.size_box = true;
+            bar.max = 0;
         }
         Ok(window)
+    }
+
+    pub(crate) fn change_scrollbar_kind(&mut self, window: WindowHandle, style: u32) -> Result<(), Error> {
+        if self.get_capture() == Some(window) {
+            self.release_capture();
+        }
+        if self.is_window(window) {
+            let bar = self.window_mut(window)?.scrollbar.as_mut().ok_or(Error::InvalidClass)?;
+            bar.orientation = ScrollOrientation::from_style(style);
+            bar.size_box = style & SBS_SIZEBOX != 0;
+            self.invalidate_rect(window, None, true)?;
+        }
+        Ok(())
     }
 
     fn scrollbar(
@@ -490,6 +559,11 @@ impl User {
         target: ScrollBarTarget,
     ) -> Result<(), Error> {
         match target {
+            ScrollBarTarget::Control if self.window(window)?.class == Some(ClassHandle::LISTBOX) => {
+                let strip = vertical_scrollbar_rect(self.get_client_rect(window)?);
+                self.invalidate_rect_or_client(window, strip);
+                Ok(())
+            }
             ScrollBarTarget::Control => self.invalidate_rect(window, None, false),
             ScrollBarTarget::Window(axis) => {
                 let node = self.window_mut(window)?;
@@ -509,15 +583,14 @@ impl User {
             Frame(ScrollOrientation::Horizontal),
             Frame(ScrollOrientation::Vertical),
         ] {
-            if let Ok(node) = self.window_mut(window) {
-                if node
-                    .scrollbar_slot(target)
-                    .as_mut()
-                    .is_some_and(|bar| bar.press.take().is_some())
-                {
-                    let _ = self.cancel_window_timer(window, CONTROL_REPEAT_TIMER);
-                    let _ = self.invalidate_scrollbar(window, target);
+            let press = self.window_mut(window).ok()
+                .and_then(|node| node.scrollbar_slot(target).as_mut())
+                .and_then(|bar| bar.press.take());
+            if let Some(press) = press {
+                if matches!(press, Press::Request { armed: true, .. }) {
+                    let _ = self.kill_system_timer(Some(window), SCROLL_REPEAT_TIMER);
                 }
+                let _ = self.invalidate_scrollbar(window, target);
             }
         }
     }
@@ -528,22 +601,20 @@ impl User {
         bar_target: ScrollBarTarget,
         code: u32,
         position: i32,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<(), Error> {
         let node = self.window(window)?;
         let orientation = match bar_target {
             ScrollBarTarget::Control => self.scrollbar(window, bar_target)?.orientation,
             ScrollBarTarget::Window(orientation) => orientation,
         };
-        let id = match orientation {
-            ScrollOrientation::Horizontal => WM_HSCROLL,
-            ScrollOrientation::Vertical => WM_VSCROLL,
-        };
         let attached = bar_target != ScrollBarTarget::Control
             || node.class != Some(ClassHandle::SCROLLBAR);
         let target = if attached { window } else { node.parent };
-        let mut message = Message::window(target, id, code, position);
+        let mut message = Message::window(target, orientation.notification_message(), code, position);
         message.source_window = (!attached).then_some(window);
-        self.dispatch_message(self.stamp(message))?;
+        let display = display.as_mut().map(|(gdi, dc)| (&mut **gdi, *dc));
+        self.dispatch_local_message(self.stamp(message), display)?;
         Ok(())
     }
 
@@ -552,14 +623,16 @@ impl User {
         window: WindowHandle,
         target: ScrollBarTarget,
         point: Point,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<(), Error> {
-        if target == ScrollBarTarget::Control {
+        let node = self.window(window)?;
+        if target == ScrollBarTarget::Control && (node.class != Some(ClassHandle::SCROLLBAR) || node.dialog_tab) {
             self.set_focus(Some(window))?;
+            if self.get_focus() != Some(window) {
+                return Ok(());
+            }
         }
-        if (target == ScrollBarTarget::Control && self.get_focus() != Some(window))
-            || !self.is_window_enabled(window)
-            || !self.is_window_visible(window)
-        {
+        if !self.is_input_enabled(window) || !self.is_window_content_displayed(window) {
             return Ok(());
         }
         let bar = self.scrollbar(window, target)?;
@@ -570,26 +643,51 @@ impl User {
         let Some(code) = layout.part(point) else {
             return Ok(());
         };
-        let press = if code == SB_THUMBTRACK {
+        let mut press = if code == SB_THUMBTRACK {
+            let previous_capture = self.get_capture();
+            self.notify_scroll(window, target, SB_THUMBTRACK, bar.position, display)?;
+            // The synchronous owner callback can close the control or cancel tracking.
+            if self.get_capture() != previous_capture
+                || !self.is_input_enabled(window)
+                || !self.is_window_content_displayed(window)
+            {
+                return Ok(());
+            }
+            if let ScrollBarTarget::Window(axis) = target {
+                if self.window(window)?.frame_style & axis.style() == 0 {
+                    return Ok(());
+                }
+            }
+            let current = self.scrollbar(window, target)?;
+            if current.min == current.max || current.press.is_some() {
+                return Ok(());
+            }
             let along = bar.orientation.axes(point).0;
+            let strip = layout.strip(0, layout.length);
+            let bounds = Rect::new(-8, -4, strip.right.saturating_add(8), strip.bottom.saturating_add(4));
             Press::Thumb {
                 grab: along - layout.thumb,
-                along,
-                position: bar.position,
+                origin: layout.thumb,
+                pixel: layout.thumb,
+                bounds,
+                position: bar.position.clamp(current.min, current.max),
             }
         } else {
-            Press::Request(code)
+            let bounds = layout.request_bounds(code);
+            Press::Request { code, bounds, inside: bounds.contains(point), interval: REPEAT_DELAY_MS, armed: false }
         };
         self.set_capture(window)?;
+        if let Press::Request { inside: true, armed, .. } = &mut press {
+            *armed = self.arm_scroll_repeat(window, REPEAT_DELAY_MS);
+        }
         self.window_mut(window)?
             .scrollbar_slot(target)
             .as_mut()
             .unwrap()
             .press = Some(press);
         self.invalidate_scrollbar(window, target)?;
-        if let Press::Request(code) = press {
-            let _ = self.arm_window_timer(window, CONTROL_REPEAT_TIMER, REPEAT_DELAY_MS);
-            self.notify_scroll(window, target, code, 0)?;
+        if let Press::Request { code, inside: true, .. } = press {
+            self.notify_scroll(window, target, code, 0, display)?;
         }
         Ok(())
     }
@@ -604,7 +702,7 @@ impl User {
         if let ScrollBarTarget::Window(axis) = target {
             let rect = self
                 .window(window)?
-                .scroll_frame(self.get_window_rect(window)?)
+                .scroll_frame(self.get_window_rect(window)?, &self.menus)
                 .bars[axis.index()];
             let local = Point::new(
                 point.x.saturating_sub(rect.left),
@@ -627,6 +725,7 @@ impl User {
         &mut self,
         window: WindowHandle,
         message: Message,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<bool, Error> {
         let node = self.window(window)?;
         let Some(bar) = node.scrollbar.filter(|bar| bar.is_active()) else {
@@ -640,11 +739,10 @@ impl User {
                             .contains(message.client_point))
             }
             WM_MOUSEMOVE | WM_LBUTTONUP => bar.press.is_some(),
-            WM_TIMER => bar.press.is_some() && message.wparam == CONTROL_REPEAT_TIMER,
             _ => false,
         };
         if process {
-            self.dispatch_scrollbar(window, ScrollBarTarget::Control, message)?;
+            self.dispatch_scrollbar(window, ScrollBarTarget::Control, message, display)?;
         }
         Ok(process)
     }
@@ -653,6 +751,7 @@ impl User {
         &mut self,
         window: WindowHandle,
         message: Message,
+        mut display: Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<(), Error> {
         let axis = if message.wparam as i32 == crate::HTHSCROLL {
             ScrollOrientation::Horizontal
@@ -661,7 +760,7 @@ impl User {
         };
         if self.get_capture().is_none() && self.window(window)?.frame_style & axis.style() != 0
         {
-            self.press_scrollbar(window, ScrollBarTarget::Window(axis), message.screen_point)?;
+            self.press_scrollbar(window, ScrollBarTarget::Window(axis), message.screen_point, &mut display)?;
         }
         Ok(())
     }
@@ -671,12 +770,13 @@ impl User {
         &mut self,
         window: WindowHandle,
         message: Message,
+        mut display: Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<bool, Error> {
         if self.get_capture() != Some(window)
-            || !(matches!(
+            || !matches!(
                 message.id,
                 WM_MOUSEMOVE | WM_LBUTTONUP | crate::WM_NCMOUSEMOVE | crate::WM_NCLBUTTONUP
-            ) || message.id == WM_TIMER && message.wparam == CONTROL_REPEAT_TIMER)
+            )
         {
             return Ok(false);
         }
@@ -685,9 +785,78 @@ impl User {
             node.frame_scrollbars[axis.index()].is_some_and(|bar| bar.press.is_some())
         });
         if let Some(axis) = axis {
-            self.dispatch_scrollbar(window, ScrollBarTarget::Window(axis), message)?;
+            self.dispatch_scrollbar(window, ScrollBarTarget::Window(axis), message, &mut display)?;
         }
         Ok(axis.is_some())
+    }
+
+    fn arm_scroll_repeat(&mut self, window: WindowHandle, interval: u32) -> bool {
+        self.set_system_timer(Some(window), SCROLL_REPEAT_TIMER, interval, Some(SCROLL_REPEAT_PROC)).is_ok()
+    }
+
+    pub(crate) fn dispatch_scroll_repeat_on_display(
+        &mut self, message: Message, gdi: &mut Gdi<'_>, dc: DcHandle,
+    ) -> Option<i32> {
+        if message.id == crate::WM_SYSTIMER && message.wparam == SCROLL_REPEAT_TIMER
+            && message.timer_proc == Some(crate::TimerProc(SCROLL_REPEAT_PROC))
+        {
+            Some(self.repeat_scroll(message, Some((gdi, dc))))
+        } else {
+            None
+        }
+    }
+
+    fn cont_scroll(&mut self, message: Message) -> i32 {
+        self.repeat_scroll(message, None)
+    }
+
+    fn repeat_scroll(&mut self, message: Message, mut display: Option<(&mut Gdi<'_>, DcHandle)>) -> i32 {
+        let Some(window) = message.window.filter(|&window| self.get_capture() == Some(window)) else {
+            return 0;
+        };
+        use ScrollBarTarget::{Control, Window as Frame};
+        for target in [Control, Frame(ScrollOrientation::Horizontal), Frame(ScrollOrientation::Vertical)] {
+            if let Ok(bar) = self.scrollbar(window, target) {
+                if matches!(bar.press, Some(Press::Request { armed: true, .. })) {
+                    let point = self.get_message_pos();
+                    let point = if target == Control { self.screen_to_client(window, point) } else { Ok(point) };
+                    if let Ok(point) = point {
+                        let _ = self.track_scroll_request(window, target, bar, point, false, true, &mut display);
+                    }
+                    break;
+                }
+            }
+        }
+        0
+    }
+
+    fn track_scroll_request(
+        &mut self, window: WindowHandle, target: ScrollBarTarget, bar: ScrollBar,
+        point: Point, release: bool, timer: bool,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
+    ) -> Result<(), Error> {
+        let Some(Press::Request { code, bounds, inside, interval, armed }) = bar.press else {
+            return Ok(());
+        };
+        let (_, point) = self.scrollbar_layout(window, target, bar, point)?;
+        let hit = bounds.contains(point);
+        if release {
+            self.release_capture();
+            return self.notify_scroll(window, target, SB_ENDSCROLL, i32::from(hit), display);
+        }
+        let interval = if timer { REPEAT_PERIOD_MS } else { interval };
+        if hit != inside || timer {
+            let armed = if hit { self.arm_scroll_repeat(window, interval) } else { armed };
+            self.window_mut(window)?.scrollbar_slot(target).as_mut().unwrap().press =
+                Some(Press::Request { code, bounds, inside: hit, interval, armed });
+            if hit != inside {
+                self.invalidate_scrollbar(window, target)?;
+            }
+            if hit {
+                self.notify_scroll(window, target, code, 0, display)?;
+            }
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -696,6 +865,7 @@ impl User {
         window: WindowHandle,
         target: ScrollBarTarget,
         message: Message,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<Option<i32>, Error> {
         let bar = self.scrollbar(window, target)?;
         let point = if target == ScrollBarTarget::Control {
@@ -715,7 +885,12 @@ impl User {
                 self.set_scroll_range(window, message.wparam as i32, message.lparam, true)?
             }
             WM_SETFOCUS | WM_KILLFOCUS => self.invalidate_rect(window, None, false)?,
-            _ if bar.min == bar.max || !self.is_window_enabled(window) => return Ok(None),
+            WM_LBUTTONDOWN | crate::WM_LBUTTONDBLCLK if bar.size_box => {
+                if self.is_input_enabled(window) {
+                    self.send_size_box_command(window, point, message.id == crate::WM_LBUTTONDBLCLK, display)?;
+                }
+            }
+            _ if bar.min == bar.max || !self.is_input_enabled(window) => return Ok(None),
             WM_KEYDOWN => {
                 let code = match message.wparam {
                     0x21 => SB_PAGEUP,
@@ -726,70 +901,72 @@ impl User {
                     0x27 | 0x28 => SB_LINEDOWN,
                     _ => return Ok(None),
                 };
-                self.notify_scroll(window, target, code, 0)?;
+                self.notify_scroll(window, target, code, 0, display)?;
             }
             WM_LBUTTONDOWN | crate::WM_LBUTTONDBLCLK => {
-                self.press_scrollbar(window, target, point)?
+                self.press_scrollbar(window, target, point, display)?
             }
             WM_MOUSEMOVE | WM_LBUTTONUP | crate::WM_NCMOUSEMOVE | crate::WM_NCLBUTTONUP
                 if bar.press.is_some() =>
             {
                 let release = matches!(message.id, WM_LBUTTONUP | crate::WM_NCLBUTTONUP);
-                if let Some(Press::Thumb {
-                    grab,
-                    along,
-                    position,
-                }) = bar.press
-                {
+                if let Some(Press::Thumb { grab, origin, pixel, bounds, position }) = bar.press {
                     let (layout, point) = self.scrollbar_layout(window, target, bar, point)?;
-                    let pointer = bar.orientation.axes(point).0;
-                    let next = if pointer == along {
-                        position
+                    let next_pixel = if bounds.contains(point) {
+                        let along = bar.orientation.axes(point).0;
+                        along.saturating_sub(grab).clamp(layout.arrow, layout.length - layout.arrow - layout.extent)
                     } else {
-                        layout.position(bar, point, grab, position)
+                        origin
                     };
-                    if release {
-                        self.release_capture();
-                        self.notify_scroll(window, target, SB_THUMBPOSITION, next)?;
-                    } else if next != position {
+                    let mut next = position;
+                    if next_pixel != pixel {
+                        next = layout.position(bar, next_pixel, position);
                         self.window_mut(window)?
                             .scrollbar_slot(target)
                             .as_mut()
                             .unwrap()
-                            .press = Some(Press::Thumb {
-                            grab,
-                            along: pointer,
-                            position: next,
-                        });
+                            .press = Some(Press::Thumb { grab, origin, bounds, pixel: next_pixel, position: next });
                         self.invalidate_scrollbar(window, target)?;
-                        self.notify_scroll(window, target, SB_THUMBTRACK, next)?;
+                        if next != position {
+                            self.notify_scroll(window, target, SB_THUMBTRACK, next, display)?;
+                        }
                     }
-                } else if release {
-                    self.release_capture();
-                }
-                if release && self.is_window(window) {
-                    self.notify_scroll(window, target, SB_ENDSCROLL, 0)?;
-                }
-            }
-            WM_TIMER if message.wparam == CONTROL_REPEAT_TIMER => {
-                if let Some(Press::Request(code)) = bar.press {
-                    let _ =
-                        self.arm_window_timer(window, CONTROL_REPEAT_TIMER, REPEAT_PERIOD_MS);
-                    let point = self.get_cursor_pos();
-                    let point = if target == ScrollBarTarget::Control {
-                        self.screen_to_client(window, point)?
-                    } else {
-                        point
-                    };
-                    let (layout, point) = self.scrollbar_layout(window, target, bar, point)?;
-                    if layout.part(point) == Some(code) {
-                        self.notify_scroll(window, target, code, 0)?;
+                    if release && self.get_capture() == Some(window)
+                        && self.scrollbar(window, target)?.press.is_some_and(|press| matches!(press, Press::Thumb { .. }))
+                    {
+                        self.release_capture();
+                        self.notify_scroll(window, target, SB_THUMBPOSITION, next, display)?;
                     }
+                } else {
+                    self.track_scroll_request(window, target, bar, point, release, false, display)?;
                 }
             }
             _ => return Ok(None),
         }
         Ok(Some(0))
+    }
+
+    fn send_size_box_command(
+        &mut self,
+        window: WindowHandle,
+        point: Point,
+        double_click: bool,
+        display: &mut Option<(&mut Gdi<'_>, DcHandle)>,
+    ) -> Result<(), Error> {
+        let point = self.client_to_screen(window, point)?;
+        let code = (if double_click { crate::SC_ZOOM } else { crate::SC_SIZE }) | crate::HTGROWBOX as u32;
+        let node = self.window(window)?;
+        if let Some(parent) = node.session_parent {
+            let session = self.window_session.ok_or(Error::Unsupported)?;
+            let source = self.session_window(window)?;
+            return (session.send_size_box_command)(self, source, parent.window, code, point);
+        }
+        let mut message = self.stamp(Message::window(node.parent, crate::WM_SYSCOMMAND, code, 0));
+        message.source_window = Some(window);
+        message.screen_point = point;
+        let display = display.as_mut().map(|(gdi, dc)| (&mut **gdi, *dc));
+        self.dispatch_local_message(message, display)?;
+        Ok(())
     }
 }
 
@@ -802,20 +979,29 @@ pub(crate) fn vertical_scrollbar_rect(bounds: Rect) -> Rect {
     )
 }
 
-pub(crate) fn dialog_scrollbar_rect(
-    rect: Rect,
-    style: u32,
-) -> Result<(Rect, ScrollOrientation), Error> {
-    if style & !7 != 0 || style & 6 == 6 {
+pub(crate) fn scroll_style_is_valid(style: u32) -> bool {
+    style & !SBS_STYLES == 0 && style & SBS_ALIGN != SBS_ALIGN
+}
+
+fn scrollbar_control_rect(rect: Rect, style: u32) -> Result<Rect, Error> {
+    if !scroll_style_is_valid(style) {
         return Err(Error::Unsupported);
     }
-    let orientation = if style & 1 == 0 {
-        ScrollOrientation::Horizontal
-    } else {
-        ScrollOrientation::Vertical
-    };
+    let align = style & SBS_ALIGN;
+    if style & SBS_SIZEBOX != 0 && align != 0 {
+        let side = STANDARD_THICKNESS;
+        return match align {
+            2 => Ok(Rect::new(rect.left, rect.top,
+                rect.left.checked_add(side).ok_or(Error::InvalidParameter)?,
+                rect.top.checked_add(side).ok_or(Error::InvalidParameter)?)),
+            _ => Ok(Rect::new(
+                rect.right.checked_sub(side).ok_or(Error::InvalidParameter)?,
+                rect.bottom.checked_sub(side).ok_or(Error::InvalidParameter)?,
+                rect.right, rect.bottom)),
+        };
+    }
     let mut rect = rect;
-    match (orientation, style & 6) {
+    match (ScrollOrientation::from_style(style), align) {
         (ScrollOrientation::Horizontal, 2) => {
             rect.bottom = rect
                 .top
@@ -842,14 +1028,28 @@ pub(crate) fn dialog_scrollbar_rect(
         }
         _ => {}
     }
-    Ok((rect, orientation))
+    Ok(rect)
+}
+
+pub(crate) fn draw_scroll_corner(
+    gdi: &mut Gdi<'_>, dc: DcHandle, bounds: Rect,
+    colors: crate::control_color::ControlPaint, glyph: bool,
+) -> Result<(), dcpu32_gdi::Error> {
+    gdi.fill_solid_rect(dc, bounds, colors.background)?;
+    if glyph && bounds.right - bounds.left > 4 && bounds.bottom - bounds.top > 4 {
+        let glyph = Rect::new(bounds.left + 2, bounds.top + 2, bounds.right - 2, bounds.bottom - 2);
+        for edge in frame_edges(glyph) {
+            gdi.fill_solid_rect(dc, edge, colors.text)?;
+        }
+    }
+    Ok(())
 }
 
 fn scrollbar_window_proc(user: &mut User, message: Message) -> i32 {
     let Some(window) = message.window else {
         return -1;
     };
-    match user.dispatch_scrollbar(window, ScrollBarTarget::Control, message) {
+    match user.dispatch_scrollbar(window, ScrollBarTarget::Control, message, &mut None) {
         Ok(Some(value)) => value,
         Ok(None) => user.def_window_proc(message),
         Err(_) => -1,

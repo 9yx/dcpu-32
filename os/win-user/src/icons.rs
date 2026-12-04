@@ -2,7 +2,7 @@ use dcpu32_gdi::{DcHandle, DeviceProfile, Gdi};
 
 use crate::{
     masked_image::MaskedImage,
-    resources::{display_bitmap_divisor, find_display_resource, ResourceId, Resources},
+    resources::{display_bitmap_divisor, find_display_entry, ResourceId, Resources},
     Error, Point, User,
 };
 
@@ -15,6 +15,10 @@ pub(crate) const MAX_ICONS: usize = 16;
 pub struct IconHandle(u32);
 
 impl IconHandle {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -35,11 +39,11 @@ impl User {
         id: ResourceId<'_>,
         profile: DeviceProfile,
     ) -> Result<Option<IconHandle>, Error> {
-        let Some(data) = find_display_resource(application, display_driver, RT_ICON, id)?
+        let Some(entry) = find_display_entry(application, display_driver, RT_ICON, id)?
         else {
             return Ok(None);
         };
-        let (icon, _) = MaskedImage::parse(data, 1, display_bitmap_divisor(profile) == 2)?;
+        let (icon, _) = MaskedImage::parse(entry, 1, display_bitmap_divisor(profile) == 2)?;
         let index = if let Some(index) = self
             .icons
             .iter()

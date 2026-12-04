@@ -1,7 +1,7 @@
 //! Buffered I/O shared by guest text utilities.
 use alloc::vec::Vec;
 use dcpu32_programs::io::write_all;
-use dcpu32_user::{lseek, read, ENOMEM, ESPIPE, SEEK_CUR};
+use dcpu32_user::{ENOMEM, ESPIPE, SEEK_CUR, lseek, read};
 
 const BLOCK: usize = 4096;
 
@@ -15,11 +15,17 @@ pub struct LineReader {
 
 impl LineReader {
     pub fn new() -> Self {
-        Self { block: [0; BLOCK], start: 0, end: 0, pending: Vec::new() }
+        Self {
+            block: [0; BLOCK],
+            start: 0,
+            end: 0,
+            pending: Vec::new(),
+        }
     }
 
     pub fn next(&mut self, fd: i32) -> Result<Option<&[u8]>, u32> {
-        self.next_record(fd).map(|record| record.map(|(line, _)| line))
+        self.next_record(fd)
+            .map(|record| record.map(|(line, _)| line))
     }
 
     /// Return the line bytes and whether the input contained a trailing LF.
@@ -30,7 +36,9 @@ impl LineReader {
                 self.end = read(fd, &mut self.block)?;
                 self.start = 0;
                 if self.end == 0 {
-                    return Ok((!self.pending.is_empty()).then_some((self.pending.as_slice(), false)));
+                    return Ok(
+                        (!self.pending.is_empty()).then_some((self.pending.as_slice(), false))
+                    );
                 }
             }
 
@@ -80,7 +88,11 @@ pub struct BufferedOutput {
 
 impl BufferedOutput {
     pub fn new(fd: i32) -> Self {
-        Self { fd, bytes: [0; BLOCK], used: 0 }
+        Self {
+            fd,
+            bytes: [0; BLOCK],
+            used: 0,
+        }
     }
 
     pub fn append(&mut self, mut bytes: &[u8]) -> Result<(), u32> {

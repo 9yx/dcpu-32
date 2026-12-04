@@ -70,6 +70,8 @@ const SELECT_BRUSH: u32 = 0x10002;
 const SELECT_PATTERN: u32 = 0x10003;
 const SELECT_FONT: u32 = 0x10006;
 const SELECT_STOCK_FONT: u32 = 0x10007;
+const FILL_DEVICE_BRUSH_RECT: u32 = 0x10008;
+const PATTERN_MASK_BLT: u32 = 0x10009;
 const FONT_FIELDS_BYTES: usize = 13 * 4;
 const LOG_FONT_BYTES: usize = FONT_FIELDS_BYTES + 32;
 
@@ -125,6 +127,8 @@ pub(crate) enum Command<'a> {
     Pie(Rect, Point, Point),
     RoundRect(Rect, Point),
     PatBlt(Rect, Rop3),
+    FillDeviceBrushRect(Rect, ColorRef, Point),
+    PatternMaskBlt(Rect, [u8; 8], Rop3),
     TextOut(Point, &'a [u8]),
     Escape(u32, &'a [u8]),
     Polygon(PathData<'a>),
@@ -270,6 +274,16 @@ impl Command<'_> {
                     other.code(),
                 ],
             ),
+            Self::FillDeviceBrushRect(rect, color, origin) => encode(
+                FILL_DEVICE_BRUSH_RECT,
+                [rect.left as u32, rect.top as u32, rect.right as u32, rect.bottom as u32,
+                 color.raw(), origin.x as u32, origin.y as u32],
+            ),
+            Self::PatternMaskBlt(rect, rows, rop) => {
+                let pattern = u64::from_le_bytes(rows);
+                encode(PATTERN_MASK_BLT, [rect.left as u32, rect.top as u32, rect.right as u32,
+                    rect.bottom as u32, rop.code(), pattern as u32, (pattern >> 32) as u32])
+            }
             Self::TextOut(value, other) => encode(
                 TEXT_OUT,
                 [value.x as u32, value.y as u32, other.len() as u32],
@@ -386,6 +400,8 @@ impl Command<'_> {
             Self::Pie(rect, start, end) => gdi.pie(dc, rect, start, end),
             Self::RoundRect(value, other) => gdi.round_rect(dc, value, other),
             Self::PatBlt(value, other) => gdi.pat_blt(dc, value, other),
+            Self::FillDeviceBrushRect(rect, color, origin) => gdi.fill_device_brush_rect(dc, rect, color, origin),
+            Self::PatternMaskBlt(rect, rows, rop) => gdi.pattern_mask_blt(dc, rect, rows, rop),
             Self::TextOut(value, other) => gdi.text_out(dc, value, other),
             Self::Escape(code, input) => match driver {
                 Some(control) => control(&mut MetafileOutput { gdi, dc }, code, input),
@@ -604,12 +620,22 @@ fn decode(bytes: &[u8]) -> Result<(Option<Command<'_>>, usize), Error> {
             Rect::new(a as i32, b as i32, c as i32, d as i32),
             Point::new(e as i32, f as i32),
         ),
-        (PAT_BLT, 5) => {
+        (FILL_DEVICE_BRUSH_RECT, 7) => Command::FillDeviceBrushRect(
+            Rect::new(a as i32, b as i32, c as i32, d as i32),
+            decode_color(e)?, Point::new(f as i32, g as i32),
+        ),
+        (PAT_BLT, 5) | (PATTERN_MASK_BLT, 7) => {
             let rop = Rop3::new(e)?;
             if rop.uses_source() {
                 return Err(Error::InvalidParameter);
             }
-            Command::PatBlt(Rect::new(a as i32, b as i32, c as i32, d as i32), rop)
+            let rect = Rect::new(a as i32, b as i32, c as i32, d as i32);
+            if opcode == PAT_BLT {
+                Command::PatBlt(rect, rop)
+            } else {
+                let pattern = u64::from(f) | (u64::from(g) << 32);
+                Command::PatternMaskBlt(rect, pattern.to_le_bytes(), rop)
+            }
         }
         (SET_BRUSH_ORIGIN, 2) => Command::SetBrushOrigin(Point::new(a as i32, b as i32)),
         (EXCLUDE_CLIP_RECT, 4) => {
@@ -959,6 +985,18 @@ impl<'a> Gdi<'a> {
         self.play_metafile_inner(dc, handle, scratch, None)
     }
 
+    /// Validate and play metafile bytes from a borrowed buffer.
+    pub fn play_metafile_bytes(
+        &mut self, dc: DcHandle, bytes: &[u8], scratch: &mut [u32],
+    ) -> Result<(), Error> {
+        self.state(dc)?;
+        self.metafiles.reject_recording(dc)?;
+        if bytes.starts_with(HEADER) {
+            validate(bytes)?;
+        }
+        self.play_metafile_stream(dc, bytes, scratch, &mut None)
+    }
+
     /// Replay either format with the selected device control callback.
     /// A recorded escape supplies its input bytes and no output buffer.
     pub fn play_metafile_with_driver(
@@ -996,23 +1034,28 @@ impl<'a> Gdi<'a> {
         let slot = self.metafiles.slot(Kind::Metafile(handle))?;
         // Keep the entry alive outside the table while replay borrows its payload.
         let entry = self.metafiles.entries[slot].take().unwrap();
-        let bytes = entry.bytes();
-        let result = if bytes.starts_with(HEADER) {
-            self.play_native_stream(dc, bytes, scratch, &mut driver)
+        let result = self.play_metafile_stream(dc, entry.bytes(), scratch, &mut driver);
+        self.metafiles.entries[slot] = Some(entry);
+        result
+    }
+
+    fn play_metafile_stream(
+        &mut self, dc: DcHandle, bytes: &[u8], scratch: &mut [u32], driver: &mut Option<&mut MetafileDevice<'_>>,
+    ) -> Result<(), Error> {
+        if bytes.starts_with(HEADER) {
+            self.play_native_stream(dc, bytes, scratch, driver)
         } else {
             legacy::Metafile::parse(bytes)
                 .map_err(|_| Error::InvalidParameter)
                 .and_then(|metafile| {
-                    self.play_legacy_stream(dc, metafile, scratch, &mut driver)
+                    self.play_legacy_stream(dc, metafile, scratch, driver)
                         .map_err(|error| match error {
                             LegacyPlaybackError::Drawing(error) => error,
                             LegacyPlaybackError::Malformed(_)
                             | LegacyPlaybackError::Unsupported(_) => Error::InvalidParameter,
                         })
                 })
-        };
-        self.metafiles.entries[slot] = Some(entry);
-        result
+        }
     }
 
     fn play_native_stream(

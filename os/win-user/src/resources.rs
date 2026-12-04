@@ -1,6 +1,7 @@
 //! USER's payload formats over resources already loaded by the caller.
 pub use crate::bitmap_resource::{bitmap_resource, load_bitmap, BitmapResource};
-pub use dcpu32_ne_resources::{InvalidResource, ResourceId, Resources};
+pub use dcpu32_ne_resources::{InvalidResource, ModuleIdentity, ResourceId, Resources};
+use dcpu32_ne_resources::Resource;
 
 use crate::Error;
 use dcpu32_gdi::DeviceProfile;
@@ -22,9 +23,20 @@ pub(crate) fn find_display_resource<'a>(
     kind: ResourceId<'_>,
     id: ResourceId<'_>,
 ) -> Result<Option<&'a [u8]>, Error> {
+    find_display_entry(application, display_driver, kind, id)?
+        .map(|entry| entry.data().map_err(|_| Error::InvalidResource))
+        .transpose()
+}
+
+pub(crate) fn find_display_entry<'a>(
+    application: Option<&Resources<'a>>,
+    display_driver: Option<&Resources<'a>>,
+    kind: ResourceId<'_>,
+    id: ResourceId<'_>,
+) -> Result<Option<Resource<'a>>, Error> {
     for module in [application, display_driver].into_iter().flatten() {
-        if let Some(data) = module.find(kind, id).map_err(|_| Error::InvalidResource)? {
-            return Ok(Some(data));
+        if let Some(entry) = module.find_entry(kind, id).map_err(|_| Error::InvalidResource)? {
+            return Ok(Some(entry));
         }
     }
     Ok(None)

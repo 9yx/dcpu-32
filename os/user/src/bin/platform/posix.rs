@@ -13,7 +13,7 @@ use dcpu32_user::{
     defer_interruptible_reply, defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, exchange_network_broker,
     ninep::{ArchiveMount, NetworkMount, Session, StandardDevices, TerminalConnection},
-    notify_graphics_reset,
+    notify_graphics_keyboard, notify_graphics_reset,
     receive_process_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, realtime_micros, CLOCK_REALTIME},
     terminal_access, terminal_control, terminal_foreground, terminal_readiness, terminal_session, terminal_signal,
@@ -86,7 +86,29 @@ fn read_uart() -> Result<Option<u8>, u32> {
     Ok((word != u32::MAX).then_some(word as u8))
 }
 
+fn set_terminal_output_line(
+    line: dcpu32_user::termios::TerminalOutputLine,
+    asserted: bool,
+) -> Result<(), u32> {
+    use dcpu32_user::termios::TerminalOutputLine;
+    let bit = match line {
+        TerminalOutputLine::Break => {
+            unsafe { (0xffff_2014 as *mut u32).write_volatile(u32::from(asserted)) };
+            return Ok(());
+        }
+        TerminalOutputLine::Dtr => 1,
+        TerminalOutputLine::Rts => 2,
+    };
+    let register = 0xffff_2018 as *mut u32;
+    unsafe {
+        let old = register.read_volatile();
+        register.write_volatile(if asserted { old | bit } else { old & !bit });
+    }
+    Ok(())
+}
+
 const UART_ENABLE: *mut u32 = 0xffff_200c as *mut u32;
+const UART_STATUS: *const u32 = 0xffff_2008 as *const u32;
 const UART_ACK: *mut u32 = 0xffff_2010 as *mut u32;
 
 fn reset_graphics(process: u32) {
@@ -126,6 +148,17 @@ pub const fn service<'a, D: BlockDevice>(
         .with_terminal_session(terminal_session)
         .with_terminal_signal(terminal_signal)
         .with_terminal_access(terminal_access, terminal_readiness)
+        .with_terminal_output_line(set_terminal_output_line)
+        .with_terminal_uart_config(|value| unsafe { (0xffff_2028 as *mut u32).write_volatile(value) })
+        .with_terminal_events(|take_modem| {
+            let modem = if take_modem {
+                unsafe { (0xffff_201c as *const u32).read_volatile() }
+            } else {
+                unsafe { (0xffff_2024 as *const u32).read_volatile() }
+            };
+            let received = unsafe { (0xffff_2020 as *const u32).read_volatile() };
+            Ok((modem, received))
+        })
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_poll_clock(monotonic_micros)
 }
@@ -182,8 +215,15 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
         let wait_for_mapping_batch = server.is_mapping_write_deadline(deadline);
         let priority_deadline = wait_for_mapping_batch || server.is_socket_io_deadline(deadline);
         let Some((event, process)) = receive_process_event_until(
-            watch_uart, deadline, priority_deadline, server.realtime_io_deadline(),
+            watch_uart, unsafe { USE_GRAPHICS_ENDPOINT }, deadline, priority_deadline,
+            server.realtime_io_deadline(),
         ) else { break; };
+        use dcpu32_user::termios::{UART_FRAMING_ERROR, UART_OVERRUN, UART_PARITY_ERROR};
+        let errors = unsafe { UART_STATUS.read_volatile() } & (UART_OVERRUN | UART_FRAMING_ERROR | UART_PARITY_ERROR);
+        if errors != 0 {
+            server.record_uart_errors(errors);
+            unsafe { UART_ACK.write_volatile(errors >> 2) };
+        }
         let deadline_event = matches!(event, ServerEvent::Deadline);
         if watch_uart {
             if server.poll_terminal(get).is_err() {
@@ -194,6 +234,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             }
         }
         record_input(server);
+        if server.service_terminal_handshake().is_err() {
+            return 1;
+        }
         let thread_reply = match event {
             ServerEvent::Call(caller, request) => server.thread_request(
                 caller, request, dcpu32_user::start_caller_thread, dcpu32_user::exit_caller_thread,
@@ -211,6 +254,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                 GRAPHICS_CALLER.store(caller, Relaxed);
                 let response = server.request_for_process(caller, process, request, put, |_| get());
                 GRAPHICS_CALLER.store(0, Relaxed);
+                if server.service_terminal_handshake().is_err() {
+                    return 1;
+                }
                 let sent = match response {
                     Some(words) => match server.reply_credentials(caller, request, words) {
                         Some(ids) => reply_with_credentials(caller, ids),
@@ -240,7 +286,12 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                     return 1;
                 }
             }
-            ServerEvent::Uart => unsafe { UART_ACK.write_volatile(1) },
+            ServerEvent::Uart => (),
+            ServerEvent::Keyboard => {
+                if notify_graphics_keyboard().is_err() {
+                    return 1;
+                }
+            }
             ServerEvent::Deadline if wait_for_mapping_batch => server.flush_active_mapping_writes(),
             ServerEvent::TerminalRecheck | ServerEvent::Deadline | ServerEvent::RealtimeDeadline => (),
         }
@@ -261,6 +312,9 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
             if !reply_to_client(caller, words) {
                 return 1;
             }
+        }
+        if server.service_terminal_handshake().is_err() {
+            return 1;
         }
         let next_pipe = if deadline_event { Server::next_pipe_deadline_reply } else { Server::next_pipe_reply };
         while let Some((caller, words)) = next_pipe(server) {

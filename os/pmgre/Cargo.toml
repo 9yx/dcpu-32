@@ -1,0 +1,6 @@
+[package]
+name = "dcpu32-pmgre"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native OS/2 graphics engine device colour operations"

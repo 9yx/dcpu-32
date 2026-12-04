@@ -1,4 +1,4 @@
-use dcpu32::board::{Board, HGC_REGS, HGC_VRAM};
+use dcpu32::board::{Board, HGC_POINTER_WARP, HGC_REGS, HGC_VRAM, KEYBOARD_DATA};
 use dcpu32::cpu::RunState;
 use dcpu32::hgc::{Intensity, FIRST_PORT};
 use dcpu32::ports::{Bus, BusError, Mode, Width};
@@ -43,6 +43,56 @@ fn setup(board: &mut Board, registers: &[u8], mode: u8) {
         crtc(board, register as u8, value);
     }
     write(board, 0x3b8, mode);
+}
+
+#[test]
+fn keyboard_mailbox_keeps_order_and_asserts_a_level_irq() {
+    let mut board = Board::new(16 << 20, &[]).unwrap();
+    assert!(!board.receive_key(b'A', 0x1e, 1));
+    board.attach_hgc();
+    board.write(IRQ_MASK, Width::Word, 16, Mode::Kernel).unwrap();
+    assert!(board.receive_key(b'A', 0x1e, 1));
+    for _ in 1..30 {
+        assert!(board.receive_key(b'A', 0x9e, 0));
+    }
+    assert!(!board.receive_key(b'B', 0x30, 0));
+    assert!(board.receive_pointer(1, 0, 0, 0));
+    assert!(board.receive_pointer(2, 0, 0, 0));
+    assert!(!board.receive_pointer(2, 0, 1, 1));
+    assert_eq!(board.pending(), 16);
+    board.write(IRQ_ACK, Width::Word, 16, Mode::Kernel).unwrap();
+    assert_eq!(board.pending(), 16);
+    assert_eq!(board.read(KEYBOARD_DATA, Width::Word, Mode::User), Ok(0x0001_1e41));
+    for _ in 1..30 {
+        assert_eq!(board.read(KEYBOARD_DATA, Width::Word, Mode::User), Ok(0x0000_9e41));
+    }
+    assert_eq!(board.pending(), 16);
+    assert_eq!(board.read(KEYBOARD_DATA, Width::Word, Mode::User), Ok(0x8000_0002));
+    assert_eq!(board.pending(), 0);
+    assert_eq!(board.read(KEYBOARD_DATA, Width::Word, Mode::User), Ok(0));
+    assert!(board.receive_pointer(1, 0, 0, 0));
+    assert!(board.receive_pointer(2, 0, 0, 0));
+    assert!(board.receive_key(b'A', 0x1e, 0));
+    assert!(board.receive_pointer(3, 0, 0, 0));
+    assert!(board.receive_pointer(3, 0, 1, 1));
+    for word in [0x8000_0002, 0x0000_1e41, 0x8000_0003, 0x8048_0003] {
+        assert_eq!(board.read(KEYBOARD_DATA, Width::Word, Mode::User), Ok(word));
+    }
+    assert_eq!(board.pending(), 0);
+}
+
+#[test]
+fn pointer_warps_publish_the_latest_valid_position_without_asserting_input_irq() {
+    let mut board = Board::new(16 << 20, &[]).unwrap();
+    assert_eq!(board.write(HGC_POINTER_WARP, Width::Word, 0, Mode::User), Err(BusError));
+    board.attach_hgc();
+    board.write(IRQ_MASK, Width::Word, 16, Mode::Kernel).unwrap();
+    board.write(HGC_POINTER_WARP, Width::Word, 16, Mode::User).unwrap();
+    board.write(HGC_POINTER_WARP, Width::Word, 719 | (347 << 16), Mode::User).unwrap();
+    assert_eq!(board.write(HGC_POINTER_WARP, Width::Word, 720, Mode::User), Err(BusError));
+    assert_eq!(board.pending(), 0);
+    assert_eq!(board.take_pointer_warp(), Some((719, 347)));
+    assert_eq!(board.take_pointer_warp(), None);
 }
 
 #[test]

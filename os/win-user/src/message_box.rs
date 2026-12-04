@@ -118,6 +118,7 @@ impl User {
         )?;
         let result = self.run_modal(
             spec.owner,
+            None,
             spec.style & MB_SYSTEMMODAL != 0,
             |user| {
                 let window = user.insert_window(
@@ -131,32 +132,30 @@ impl User {
                     node.owner = spec.owner;
                     node.popup = true;
                     node.message_box = Some(box_);
-                    node.dialog = Some(Dialog {
-                        units,
-                        procedure: Some(message_box_window_proc),
-                    });
                 }
+                user.initialize_window_creation(window, None, title.as_bytes(), true, 0)?;
+                user.window_mut(window)?.dialog = Some(Dialog::new(units, Some(message_box_window_proc)));
                 if let Err(error) =
                     user.create_message_box_buttons(window, ids, button_rect, default_button)
                 {
                     user.destroy_window(window)?;
                     return Err(error);
                 }
-                Ok(window)
+                Ok((window, true))
             },
             &mut wait,
             &mut |user, message| dispatch(user, gdi, message),
         )?;
         if result.is_some() {
             if let Some(owner) = spec.owner.filter(|&owner| {
-                self.is_window_visible(owner)
-                    && self.is_window_enabled(owner)
+                self.is_window_content_displayed(owner)
+                    && self.is_input_enabled(owner)
                     && !self.is_iconic(owner)
             }) {
-                if self.get_parent(owner)?.is_none() {
+                if !self.window(owner)?.is_child_window() {
                     self.set_active_window(Some(owner))?;
                 }
-                if self.is_window_visible(owner) && self.is_window_enabled(owner) {
+                if self.is_window_content_displayed(owner) && self.is_input_enabled(owner) {
                     self.set_focus(Some(owner))?;
                 }
             }
@@ -222,7 +221,7 @@ impl User {
             vertical: TextVertical::Center,
             ..TextFormat::default()
         };
-        draw_text(gdi, dc, box_.title_area, node.title.as_bytes(), single_line)?;
+        draw_text(gdi, dc, box_.title_area, self.caption_name(node).as_bytes(), single_line)?;
         gdi.set_text_color(dc, colors.text)?;
         if let Some(icon) = box_.icon {
             let top = box_.text_area.top;

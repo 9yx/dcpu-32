@@ -1,4 +1,4 @@
-use dcpu32_gdi::{DcHandle, Gdi, Region, RegionKind, Rop3};
+use dcpu32_gdi::{DcHandle, Gdi, Region, RegionKind, Rop3, SurfaceSnapshot};
 
 use crate::{
     paint::with_client_dc, rects::offset_rect, windows::origin, Error, Point, Rect, User,
@@ -37,24 +37,34 @@ impl User {
         if spec.delta == Point::default() {
             return Ok(());
         }
+        if spec.area.is_none() {
+            return self.scroll_window_with_children(window, spec, client, gdi, dc);
+        }
+        self.scroll_window_area(window, spec, client, &[], gdi, dc)
+    }
+
+    // A clipped scroll never moves children. Keep this array off its stack,
+    // particularly when a frame scrollbar calls into EDIT during dispatch.
+    #[inline(never)]
+    fn scroll_window_with_children(
+        &mut self, window: WindowHandle, spec: ScrollWindowSpec, client: Rect,
+        gdi: &mut Gdi<'_>, dc: DcHandle,
+    ) -> Result<(), Error> {
+        let moved = self.scroll_child_positions(window, spec.delta)?;
+        self.scroll_window_area(window, spec, client, &moved, gdi, dc)
+    }
+
+    #[inline(never)]
+    fn scroll_window_area(
+        &mut self, window: WindowHandle, spec: ScrollWindowSpec, client: Rect,
+        moved: &[Option<ChildMove>], gdi: &mut Gdi<'_>, dc: DcHandle,
+    ) -> Result<(), Error> {
         let area = spec.area.unwrap_or(client).intersection(client);
         let affected = area.intersection(spec.clip.unwrap_or(client));
         let whole = spec.area.is_none();
         if affected.is_empty() && !whole {
             return Ok(());
         }
-        let moved = if whole {
-            self.scroll_child_positions(window, spec.delta)?
-        } else {
-            [None; MAX_WINDOWS]
-        };
-        let caret = if whole {
-            self.caret_rect(window)
-                .map(|rect| translate(rect, spec.delta))
-                .transpose()?
-        } else {
-            None
-        };
         let screen_origin = origin(self.client_screen_rect(window)?);
         let mut copied = self.visible_region(window)?;
         self.clip_scroll_copy(
@@ -66,22 +76,22 @@ impl User {
             &mut copied,
         )?;
         let damage =
-            self.scroll_damage(window, screen_origin, affected, &copied, whole, &moved)?;
-        scroll_pixels(gdi, dc, &copied, spec.delta)?;
+            self.scroll_damage(window, screen_origin, affected, &copied, whole, moved)?;
+        copy_screen_pixels(gdi, dc, &copied, spec.delta, None)?;
         let repaint = damage.kind() != RegionKind::Empty;
         let node = self.window_mut(window)?;
         node.damage = damage;
         node.erase = repaint;
         self.new_message |= repaint;
-        self.discard_copied_caret(dc, &copied);
-        if let Some(caret) = caret {
-            self.move_caret_rect(window, caret);
+        self.discard_copied_caret(dc, copied.rectangles());
+        if whole {
+            self.move_caret_with_scroll(window, spec.delta);
         } else if let Some(image) = self.caret_image(window) {
             if !image.rect.intersection(affected).is_empty() {
-                self.invalidate_caret(window, image.rect);
+                self.invalidate_rect_or_client(window, image.rect);
             }
         }
-        self.apply_scroll_child_positions(window, &moved)?;
+        self.apply_scroll_child_positions(window, moved)?;
         Ok(())
     }
 
@@ -129,7 +139,7 @@ impl User {
         affected: Rect,
         copied: &Region,
         whole: bool,
-        moved: &[Option<ChildMove>; MAX_WINDOWS],
+        moved: &[Option<ChildMove>],
     ) -> Result<Region, Error> {
         let mut damage = Region::rectangle(affected);
         if copied.kind() != RegionKind::Empty {
@@ -141,11 +151,18 @@ impl User {
                 subtract_scroll_rect(&mut damage, rect, reverse)?;
             }
         }
-        merge_scroll_damage(
-            &mut damage,
-            &self.window(window)?.damage,
-            whole.then_some(affected),
-        )?;
+        let pending = &self.window(window)?.damage;
+        if pending.kind() != RegionKind::Empty {
+            if whole {
+                merge_exterior_scroll_damage(&mut damage, pending, affected)?;
+            } else if damage.kind() == RegionKind::Empty {
+                damage = *pending;
+            } else if damage.kind() != RegionKind::Simple
+                || !pending.rectangles().iter().all(|rect| rect.intersection(damage.bounds()) == *rect)
+            {
+                merge_scroll_damage(&mut damage, pending)?;
+            }
+        }
         let client = self.get_client_rect(window)?;
         for child in moved.iter().flatten() {
             add_scroll_damage(&mut damage, child.old.intersection(client))?;
@@ -159,7 +176,7 @@ impl User {
         delta: Point,
     ) -> Result<[Option<ChildMove>; MAX_WINDOWS], Error> {
         for handle in self.order.into_iter().flatten() {
-            if self.is_child(window, handle) {
+            if self.is_descendant(window, handle) {
                 translate(self.get_window_rect(handle)?, delta)?;
             }
         }
@@ -178,26 +195,27 @@ impl User {
     fn apply_scroll_child_positions(
         &mut self,
         window: WindowHandle,
-        moved: &[Option<ChildMove>; MAX_WINDOWS],
+        moved: &[Option<ChildMove>],
     ) -> Result<(), Error> {
-        if moved[0].is_none() {
+        if moved.first().is_none_or(Option::is_none) {
             return Ok(());
         }
         self.new_message = true;
         for child in moved.iter().flatten() {
-            self.window_mut(child.handle)?.rect = child.new;
+            self.window_mut(child.handle)?.replace_rect(child.new);
         }
         for handle in self.order.into_iter().flatten() {
-            if self.is_child(window, handle) {
+            if self.is_descendant(window, handle) {
+                let bounds = self.get_client_rect(handle)?;
                 let node = self.window_mut(handle)?;
-                node.damage = Region::rectangle(node.client_rect());
+                node.damage = Region::rectangle(bounds);
                 node.erase = true;
                 node.non_client_dirty = node.has_non_client();
             }
         }
         if self
             .menu_popup
-            .is_some_and(|popup| self.is_child(window, popup.owner))
+            .is_some_and(|popup| self.is_descendant(window, popup.owner))
         {
             self.end_menu();
         }
@@ -214,7 +232,7 @@ impl User {
 }
 
 #[inline(never)]
-fn remove_scroll_damage(
+pub(crate) fn remove_scroll_damage(
     source: &mut Region,
     damage: &Region,
     screen_origin: Point,
@@ -229,27 +247,23 @@ fn remove_scroll_damage(
 }
 
 #[inline(never)]
-fn subtract_scroll_rect(region: &mut Region, rect: Rect, offset: Point) -> Result<(), Error> {
+pub(crate) fn subtract_scroll_rect(region: &mut Region, rect: Rect, offset: Point) -> Result<(), Error> {
     if !rect.is_empty() {
-        *region = region.difference_rect(translate(rect, offset)?)?;
+        region.exclude_rect(translate(rect, offset)?)?;
     }
     Ok(())
 }
 
 #[inline(never)]
-fn merge_scroll_damage(
-    damage: &mut Region,
-    pending: &Region,
-    affected: Option<Rect>,
-) -> Result<(), Error> {
-    if pending.kind() != RegionKind::Empty {
-        if let Some(affected) = affected {
-            *damage = damage.union(&pending.difference_rect(affected)?)?;
-        } else {
-            *damage = damage.union(pending)?;
-        }
-    }
+fn merge_scroll_damage(damage: &mut Region, pending: &Region) -> Result<(), Error> {
+    *damage = damage.union(pending)?;
     Ok(())
+}
+
+#[inline(never)]
+fn merge_exterior_scroll_damage(damage: &mut Region, pending: &Region, affected: Rect) -> Result<(), Error> {
+    let exterior = pending.difference_rect(affected)?;
+    merge_scroll_damage(damage, &exterior)
 }
 
 #[inline(never)]
@@ -261,11 +275,12 @@ fn add_scroll_damage(damage: &mut Region, rect: Rect) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn scroll_pixels(
+pub(crate) fn copy_screen_pixels(
     gdi: &mut Gdi<'_>,
     dc: DcHandle,
     copied: &Region,
     delta: Point,
+    snapshot: Option<&SurfaceSnapshot<'_>>,
 ) -> Result<(), Error> {
     if copied.kind() != RegionKind::Empty {
         let bounds = copied.bounds();
@@ -274,7 +289,11 @@ fn scroll_pixels(
             coord(i64::from(bounds.top) - i64::from(delta.y))?,
         );
         with_client_dc(gdi, dc, Point::default(), copied, |gdi, dc| {
-            gdi.bit_blt(dc, bounds, dc, source, Rop3::SRCCOPY)
+            if let Some(snapshot) = snapshot {
+                gdi.copy_surface_snapshot(dc, bounds, source, snapshot)
+            } else {
+                gdi.bit_blt(dc, bounds, dc, source, Rop3::SRCCOPY)
+            }
         })?;
     }
     Ok(())

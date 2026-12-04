@@ -8,7 +8,7 @@ use dcpu32_user::{tcgetattr, tcgetwinsize, tcsetattr, tcsetwinsize, termios::*};
 dcpu32_programs::entry!(run);
 
 const MODES: [&[(&str, u32)]; 3] = [
-    &[("icrnl", ICRNL), ("igncr", IGNCR), ("inlcr", INLCR), ("istrip", ISTRIP),
+    &[("icrnl", ICRNL), ("igncr", IGNCR), ("inlcr", INLCR), ("istrip", ISTRIP), ("inpck", INPCK),
       ("ixon", IXON), ("ixany", IXANY), ("ixoff", IXOFF)],
     &[("opost", OPOST), ("onlcr", ONLCR), ("ocrnl", OCRNL), ("onocr", ONOCR), ("onlret", ONLRET)],
     &[("icanon", ICANON), ("echo", ECHO), ("echoe", ECHOE), ("echok", ECHOK),

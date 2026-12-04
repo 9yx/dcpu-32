@@ -16,7 +16,7 @@ use crate::{
     stat::{Stat, TimeUpdate, Timespec, STAT_BYTES, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK},
     terminal::Terminal,
     termios::{
-        Termios, WinSize, FLOW_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
+        TerminalOutputLine, Termios, WinSize, FLOW_FLAGS, READ_CONTROLS_PRESENT, TCIFLUSH, TCIOFF, TCIOFLUSH,
         TCION, TCOFLUSH, TCOOFF, TCOON, TCSADRAIN, TCSAFLUSH,
         TCSANOW, TOSTOP,
     },
@@ -214,6 +214,9 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_signal: fn(i32) -> bool,
     terminal_readers: fn(u32) -> (u32, u32),
     terminal_access: fn(u32, i32) -> Result<(), u32>,
+    terminal_output_line: fn(TerminalOutputLine, bool) -> Result<(), u32>,
+    terminal_uart_config: fn(u32),
+    terminal_events: fn(bool) -> Result<(u32, u32), u32>,
     scratch: &'a mut [u8],
     terminal: Terminal,
     network: Option<&'a mut dyn NetworkPort>,
@@ -275,6 +278,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_signal: |_| false,
             terminal_readers: |waiters| (waiters, 0),
             terminal_access: |_, _| Ok(()),
+            terminal_output_line: |_, _| Err(crate::EOPNOTSUPP),
+            terminal_uart_config: |_| {},
+            terminal_events: |_| Err(crate::EOPNOTSUPP),
             scratch,
             processes: [const { ProcessFiles::new() }; MAX_TASKS],
             transfers: [const { TaskTransfer::new() }; MAX_TASKS],
@@ -339,6 +345,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_terminal_signal(mut self, signal: fn(i32) -> bool) -> Self {
         self.terminal_signal = signal;
+        self
+    }
+
+    pub const fn with_terminal_uart_config(mut self, set: fn(u32)) -> Self {
+        self.terminal_uart_config = set;
+        self
+    }
+
+    pub const fn with_terminal_events(mut self, status: fn(bool) -> Result<(u32, u32), u32>) -> Self {
+        self.terminal_events = status;
+        self
+    }
+
+    pub const fn with_terminal_output_line(mut self, set_line: fn(TerminalOutputLine, bool) -> Result<(), u32>) -> Self {
+        self.terminal_output_line = set_line;
         self
     }
 
@@ -1039,6 +1060,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_session: self.terminal_session,
             terminal_signal: self.terminal_signal,
             terminal_access: self.terminal_access,
+            terminal_output_line: self.terminal_output_line,
+            terminal_uart_config: self.terminal_uart_config,
+            terminal_events: self.terminal_events,
             scratch: self.scratch,
             terminal: &mut self.terminal,
             output_wait: None,
@@ -1248,6 +1272,23 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub fn record_console_input(&mut self, time: Timespec) {
         self.fs.console_atime = time;
+    }
+
+    pub fn record_uart_errors(&mut self, errors: u32) {
+        self.terminal.record_uart_errors(errors);
+    }
+
+    pub fn service_terminal_handshake(&mut self) -> Result<(), u32> {
+        if let Some(owner @ OpenFile::Console(..)) = self.files.terminal_handshake_owner {
+            if !self.processes.iter().any(|process| process.descriptors.contains(owner)) {
+                self.files.terminal_handshake_owner = None;
+            }
+        }
+        if self.files.terminal_handshake_owner.is_none() {
+            self.terminal.set_input_handshake(0, 0, 0, self.terminal_output_line)
+        } else {
+            self.terminal.service_input_handshake(self.terminal_output_line)
+        }
     }
 
     pub fn poll_terminal(&mut self, get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
@@ -1649,6 +1690,9 @@ struct Request<'a, 'ram, D: BlockDevice> {
     terminal_session: fn(u32) -> Result<u32, u32>,
     terminal_signal: fn(i32) -> bool,
     terminal_access: fn(u32, i32) -> Result<(), u32>,
+    terminal_output_line: fn(TerminalOutputLine, bool) -> Result<(), u32>,
+    terminal_uart_config: fn(u32),
+    terminal_events: fn(bool) -> Result<(u32, u32), u32>,
     scratch: &'a mut [u8],
     terminal: &'a mut Terminal,
     output_wait: Option<OutputWait>,
@@ -1662,7 +1706,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         caller: u32,
         request: Message,
         mut put: impl FnMut(u8),
-        get: impl FnMut(bool) -> Result<Option<u8>, u32>,
+        mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Message {
         let [header, fd, lo, hi] = request;
         let count = (header >> 16) as usize;
@@ -1894,6 +1938,95 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     Ok(offset) => [0, offset as u32, (offset >> 32) as u32, 0],
                     Err(errno) => [errno, 0, 0, 0],
                 };
+            }
+            TERMINAL_INPUT_HANDSHAKE if count <= 3 => {
+                self.terminal_config_owner(caller, fd).and_then(|file| {
+                    self.apply_terminal_handshake(file, count as u8, lo, hi)?;
+                    Ok(0)
+                })
+            }
+            TERMINAL_SET_SERIAL_ATTRIBUTES
+                if lo == 0 && matches!(hi as usize, LEGACY_SERIAL_ATTRIBUTES_LEN | SERIAL_ATTRIBUTES_LEN) =>
+            {
+                let discard_bit = usize::from(crate::termios::SERIAL_DISCARD_NUL);
+                let mode = count & !discard_bit;
+                if mode > usize::from(crate::termios::SERIAL_SOFTWARE_FLOW_LIMITS) {
+                    return [EINVAL, 0, 0, 0];
+                }
+                self.terminal_config_owner(caller, fd).and_then(|file| {
+                    let mut data = [0; SERIAL_ATTRIBUTES_LEN];
+                    (self.copy_input)(caller, &mut data[..hi as usize])?;
+                    let (wire, limits) = data.split_at(Termios::WIRE_LEN);
+                    let attrs = Termios::from_wire(wire.try_into().unwrap()).apply_speeds()?.supported();
+                    let resume_at = u32::from_le_bytes(limits[..4].try_into().unwrap());
+                    let stop_at = u32::from_le_bytes(limits[4..8].try_into().unwrap());
+                    let config = u32::from_le_bytes(limits[8..].try_into().unwrap());
+                    if hi as usize == SERIAL_ATTRIBUTES_LEN
+                        && (config & !0x00ff_ff3f != 0 || config >> 8 == 0)
+                    {
+                        return Err(EINVAL);
+                    }
+                    self.apply_terminal_handshake(file, mode as u8, resume_at, stop_at)?;
+                    if hi as usize == SERIAL_ATTRIBUTES_LEN {
+                        (self.terminal_uart_config)(config);
+                    }
+                    self.terminal.set_serial_attrs(attrs, count & discard_bit != 0);
+                    Ok(0)
+                })
+            }
+            TERMINAL_TAKE_MODEM_STATUS if header == TERMINAL_TAKE_MODEM_STATUS && lo <= 1 && hi <= 256 => {
+                if let Err(error) = self.check_terminal(fd) {
+                    return [error, 0, 0, 0];
+                }
+                let mut matching = 0;
+                if hi != 0 {
+                    if let Err(error) = self.terminal.poll_input(|| get(false)) {
+                        return [error, 0, 0, 0];
+                    }
+                    matching = self.terminal.received_byte_count((hi - 1) as u8);
+                }
+                return match (self.terminal_events)(lo == 0) {
+                    Ok((modem, received)) => [0, modem, received, matching],
+                    Err(error) => [error, 0, 0, 0],
+                };
+            }
+            TERMINAL_SET_BREAK | TERMINAL_SET_MODEM_LINE if header <= u16::MAX as u32 => {
+                let line = match (header, lo, hi) {
+                    (TERMINAL_SET_BREAK, 0 | 1, 0) => TerminalOutputLine::Break,
+                    (TERMINAL_SET_MODEM_LINE, 0 | 1, 0) => TerminalOutputLine::Dtr,
+                    (TERMINAL_SET_MODEM_LINE, 0 | 1, 1) => TerminalOutputLine::Rts,
+                    _ => return [EINVAL, 0, 0, 0],
+                };
+                self.descriptors.get(fd).and_then(|file| {
+                    let (_, writable) = self.files.terminal_access(file).ok_or(ENOTTY)?;
+                    if !writable { return Err(EBADF); }
+                    (self.terminal_access)(caller, SIGTTOU)?;
+                    (self.terminal_output_line)(line, lo != 0)?;
+                    Ok(0)
+                })
+            }
+            TERMINAL_PRIORITY_BYTE if header == TERMINAL_PRIORITY_BYTE && hi == 0 => self.descriptors.get(fd).and_then(|file| {
+                let byte = u8::try_from(lo).map_err(|_| EINVAL)?;
+                let (_, writable) = self.files.terminal_access(file).ok_or(ENOTTY)?;
+                if !writable { return Err(EBADF); }
+                (self.terminal_access)(caller, SIGTTOU)?;
+                if let Some(handle) = self.files.terminal_handle(file) {
+                    let count = self.fs.write_terminal(handle, &[byte], &mut |bytes| {
+                        for &b in bytes { put(b); }
+                    })?;
+                    if count != 1 { return Err(EIO); }
+                } else {
+                    put(byte);
+                }
+                Ok(0)
+            }),
+            TERMINAL_QUEUE_STATUS if header == TERMINAL_QUEUE_STATUS && lo <= 1 && hi == 0 => {
+                if let Err(errno) = self.check_terminal(fd) {
+                    return [errno, 0, 0, 0];
+                }
+                let status = self.terminal.queue_status(lo != 0);
+                let flags = u32::from(status.output_stopped) | (u32::from(status.input_throttled) << 1) | (u32::from(status.overrun) << 2) | (u32::from(status.framing_error) << 3) | (u32::from(status.parity_error) << 4);
+                return [0, status.input_bytes, status.output_bytes, flags];
             }
             TCGETATTR => {
                 let attrs = match self.get_terminal_attrs(fd) {
@@ -2472,10 +2605,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let mut bytes = [0; FADVISE_BYTES];
         (self.copy_input)(caller, &mut bytes)?;
-        let offset = i64::from_le_bytes(bytes[..8].try_into().unwrap());
         let length = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let advice = i32::from_le_bytes(bytes[16..].try_into().unwrap());
-        if offset < 0 || length < 0 || !matches!(advice,
+        if length < 0 || !matches!(advice,
             POSIX_FADV_NORMAL | POSIX_FADV_RANDOM | POSIX_FADV_SEQUENTIAL
             | POSIX_FADV_WILLNEED | POSIX_FADV_DONTNEED | POSIX_FADV_NOREUSE
         ) {
@@ -3251,6 +3383,31 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.files.terminal_access(self.descriptors.get(fd)?).map(|_| ()).ok_or(ENOTTY)
     }
 
+    fn terminal_config_owner(&self, caller: u32, fd: u32) -> Result<OpenFile, u32> {
+        let file = self.descriptors.get(fd)?;
+        let (_, writable) = self.files.terminal_access(file).ok_or(ENOTTY)?;
+        if !writable {
+            return Err(EBADF);
+        }
+        (self.terminal_access)(caller, SIGTTOU)?;
+        if self.files.terminal_handshake_owner.is_some_and(|owner| owner != file) {
+            return Err(crate::EBUSY);
+        }
+        Ok(file)
+    }
+
+    fn apply_terminal_handshake(
+        &mut self,
+        file: OpenFile,
+        lines: u8,
+        resume_at: u32,
+        stop_at: u32,
+    ) -> Result<(), u32> {
+        self.terminal.set_input_handshake(lines, resume_at, stop_at, self.terminal_output_line)?;
+        self.files.terminal_handshake_owner = (lines != 0).then_some(file);
+        Ok(())
+    }
+
     fn attach_pty(&self, caller: u32, fd: u32, flags: u32) {
         if flags & crate::O_NOCTTY == 0 {
             if let Ok(Some(slave)) = self.pty_description(fd).map(|node| node.and_then(Node::pty_slave)) {
@@ -3545,6 +3702,34 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn capped_buffer_write_accepts_a_short_write_to_a_file() {
+        const SIZE: usize = dcpu32_os_abi::IO_BUFFER_MAX;
+        let mut ram = [0; 64 * 1024];
+        let mut scratch = [0; SIZE];
+        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_tmpfs(&mut ram)
+            .with_input_copy(|_, input| {
+                assert_eq!(input.len(), SIZE);
+                input.fill(0xa7);
+                Ok(())
+            })
+            .with_buffer_copy(|_, output| {
+                assert_eq!(output, &[0xa7; SIZE]);
+                Ok(())
+            });
+        let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
+        assert_eq!(call([OPEN_BEGIN | 8 << 16, O_CREAT | O_RDWR, 0o600, 0]), [0; 4]);
+        let path = [u32::from_le_bytes(*b"/tmp"), u32::from_le_bytes(*b"/buf")];
+        let [0, fd, 0, 0] = call([OPEN_CHUNK | 8 << 16, 0, path[0], path[1]]) else {
+            panic!("unable to open /tmp/buf")
+        };
+        let header = WRITE_FILE_BUFFER | ((SOCKET_SEND_CAPPED as u32) << 16);
+        assert_eq!(call([header, fd, 0, SIZE as u32]), [0, SIZE as u32, 0, 0]);
+        assert_eq!(call([LSEEK, fd, 0, 0]), [0; 4]);
+        assert_eq!(call([READ_BUFFER, fd, 0, SIZE as u32]), [0, SIZE as u32, 0, 0]);
+    }
 
     #[test]
     fn worker_reads_its_process_ids_and_group_list() {

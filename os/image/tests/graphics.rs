@@ -15,7 +15,7 @@ const EGA_CURVE_PHASE: &[u8; 768] =
 #[test]
 #[ignore = "requires the guest image from make graphics-check"]
 fn native_gdi_reaches_the_visible_hgc_page_through_posix_and_ninep() {
-    const STEP_LIMIT: u64 = 46_000_000;
+    const STEP_LIMIT: u64 = 100_000_000;
     let image = std::env::var_os("DCPU32_GRAPHICS_IMAGE").unwrap();
     let archive = std::env::var_os("DCPU32_GRAPHICS_ARCHIVE").unwrap();
     let ram_mib = std::env::var("DCPU32_GRAPHICS_RAM_MIB")

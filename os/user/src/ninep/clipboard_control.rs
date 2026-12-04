@@ -1,6 +1,6 @@
 use crate::{clipboard::Clipboard, EAGAIN, EBADF, EBUSY, EINVAL, EMFILE, ENOENT, EOVERFLOW, EPERM};
 
-use crate::clipboard::ClipboardOwner;
+use crate::clipboard::{ClipboardOwner, CF_OWNERDISPLAY};
 
 pub const CLIPBOARD_PATH: &[u8] = b"/dev/userclipboard";
 pub const CLIPBOARD_NATIVE_PATH: &[u8] = b"/dev/userclipopen";
@@ -74,7 +74,7 @@ pub(super) struct ClipboardControl<'a> {
 }
 
 impl<'a> ClipboardControl<'a> {
-    pub(super) fn new(committed: &'a mut [u8], staging: &'a mut [u8]) -> Self {
+    pub(super) const fn new(committed: &'a mut [u8], staging: &'a mut [u8]) -> Self {
         Self { clipboard: Clipboard::new(committed, staging), opened: None, streams: [None; 16], next_lease: 1 }
     }
 
@@ -133,8 +133,16 @@ impl<'a> ClipboardControl<'a> {
         if state.process == Some(process) && state.window.is_some() { Ok(()) } else { Err(EPERM) }
     }
 
+    pub(super) fn open_lease(&self) -> Option<u32> {
+        self.opened.as_ref().map(|state| state.lease)
+    }
+
     pub(super) fn owner_window(&self) -> u32 {
         self.clipboard.owner().map_or(0, |owner| owner.window)
+    }
+
+    pub(super) fn owner_display(&self) -> Option<ClipboardOwner> {
+        self.clipboard.owner_display()
     }
 
     pub(super) fn begin_empty(
@@ -186,15 +194,14 @@ impl<'a> ClipboardControl<'a> {
             return Err(EBUSY);
         }
         match self.clipboard.data(format) {
-            Ok(_) => notify(None),
-            Err(EAGAIN) => {
-                let owner = self.clipboard.owner().ok_or(ENOENT)?;
-                notify(Some(owner))?;
-                state.render = Some(Render { call: slot, owner, format });
-                Ok(())
-            }
-            Err(errno) => Err(errno),
+            Ok(_) if format != CF_OWNERDISPLAY => return notify(None),
+            Ok(_) | Err(EAGAIN) => (),
+            Err(errno) => return Err(errno),
         }
+        let owner = self.clipboard.owner().ok_or(ENOENT)?;
+        notify(Some(owner))?;
+        state.render = Some(Render { call: slot, owner, format });
+        Ok(())
     }
 
     fn cancel_render(&mut self, matches: impl FnOnce(Render) -> bool) {
@@ -260,11 +267,7 @@ impl<'a> ClipboardControl<'a> {
             if !native {
                 return Err(EINVAL);
             }
-            let lease = match &self.opened {
-                Some(state) if state.native && state.process == Some(process) && state.window == Some(window) => state.lease,
-                Some(_) => return Err(EBUSY),
-                None => self.acquire(process, Some(window), true)?,
-            };
+            let lease = self.acquire_native(process, window)?;
             stream.lease = Some(lease);
             Reply::Number(lease)
         };
@@ -273,6 +276,29 @@ impl<'a> ClipboardControl<'a> {
         stream.reply = reply;
         self.streams[index] = Some(stream);
         Ok(input.len())
+    }
+
+    fn acquire_native(&mut self, process: u32, window: u32) -> Result<u32, u32> {
+        let Some(state) = &self.opened else {
+            return self.acquire(process, Some(window), true);
+        };
+        if state.native && state.process == Some(process) && state.window == Some(window) {
+            return Ok(state.lease);
+        }
+        if state.native && state.process.is_some() && state.window == Some(0) && window == 0
+            && state.empty_call.is_none() && state.render.is_none()
+        {
+            let dirty = state.dirty;
+            let lease = self.acquire(process, Some(0), true)?;
+            self.clipboard.cancel_upload();
+            self.opened.as_mut().unwrap().dirty = dirty;
+            return Ok(lease);
+        }
+        // The native client yields once for contention with a different process.
+        if state.process.is_some_and(|opener| opener != process) {
+            return Err(EAGAIN);
+        }
+        Err(EBUSY)
     }
 
     fn start_render_upload(&mut self, slot: u8, process: u32, payload: &[u8]) -> Result<(), u32> {
@@ -285,7 +311,8 @@ impl<'a> ClipboardControl<'a> {
         if !state.render.is_some_and(|render| render.owner == owner && render.format == format) {
             return Err(EPERM);
         }
-        if self.clipboard.data(format) != Err(EAGAIN) || state.upload_stream.is_some() {
+        let owner_display = format == CF_OWNERDISPLAY && self.clipboard.owner_display() == Some(owner);
+        if (!owner_display && self.clipboard.data(format) != Err(EAGAIN)) || state.upload_stream.is_some() {
             return Err(EBUSY);
         }
         self.clipboard.begin(format, word(&payload[8..]) as usize)?;
@@ -350,7 +377,11 @@ impl<'a> ClipboardControl<'a> {
         match (verb, payload.len()) {
             (verb, 0) if verb == ClipboardCommand::Empty as u8 => clipboard.empty(opener),
             (verb, 8) if verb == ClipboardCommand::Set as u8 => {
-                clipboard.begin(word(&payload[..4]), word(&payload[4..]) as usize)?;
+                let format = word(&payload[..4]);
+                if format == CF_OWNERDISPLAY && (opener.is_none() || clipboard.owner() != opener) {
+                    return Err(EPERM);
+                }
+                clipboard.begin(format, word(&payload[4..]) as usize)?;
             }
             (verb, 4) if verb == ClipboardCommand::Defer as u8 => {
                 if opener.is_none() || clipboard.owner() != opener {
@@ -436,7 +467,8 @@ mod tests {
         let foreign = export.open(8, true).unwrap();
         assert_eq!(export.write(first, 0, &native_open, |_, _| false), Ok(5));
         assert_eq!(export.write(alias, 0, &native_open, |_, _| false), Ok(5));
-        assert_eq!(export.write(foreign, 0, &native_open, |_, _| false), Err(EBUSY));
+        let foreign_window = [ClipboardCommand::OpenNative as u8, 15, 0, 0, 0];
+        assert_eq!(export.write(foreign, 0, &foreign_window, |process, window| (process, window) == (8, 15)), Err(EAGAIN));
         let mut lease = [0; 4];
         let mut repeated = [0; 4];
         assert_eq!(export.read(first, 5, &mut lease), Ok(4));
@@ -454,6 +486,46 @@ mod tests {
         assert_ne!(lease, repeated);
         assert_eq!(export.close(first), None);
         assert_eq!(export.check_lease(8, word(&repeated)), Ok(()));
+    }
+
+    #[test]
+    fn native_null_open_transfers_the_lease_and_keeps_only_committed_formats() {
+        let mut bytes = [0; 8];
+        let mut scratch = [0; 8];
+        let mut export = ClipboardControl::new(&mut bytes, &mut scratch);
+        let open = [ClipboardCommand::OpenNative as u8, 0, 0, 0, 0];
+        let first = export.open(7, true).unwrap();
+        let next = export.open(8, true).unwrap();
+        let stranger = export.open(9, true).unwrap();
+        let owns = |_, _| false;
+        assert_eq!(export.write(first, 0, &open, owns), Ok(5));
+        let mut reply = [0; 6];
+        assert_eq!(export.read(first, 5, &mut reply), Ok(4));
+        let old = word(&reply[..4]);
+        export.begin_empty(7, old, 0, |_| Ok(())).unwrap();
+        assert_eq!(export.write(next, 0, &open, owns), Err(EAGAIN));
+        export.finish_empty(7, old, 0).unwrap();
+        assert_eq!(export.write(first, 9, &[3, 1, 0, 0, 0, 2, 0, 0, 0], owns), Ok(9));
+        assert_eq!(export.write(first, 18, b"AB", owns), Ok(2));
+        assert_eq!(export.write(first, 20, &[3, 2, 0, 0, 0, 2, 0, 0, 0], owns), Ok(9));
+        assert_eq!(export.write(first, 29, b"X", owns), Ok(1));
+        assert_eq!(export.write(stranger, 0, &[6, 42, 0, 0, 0], owns), Err(ENOENT));
+        assert_eq!(export.check_lease(7, old), Ok(()));
+
+        assert_eq!(export.write(next, 0, &open, owns), Ok(5));
+        assert_eq!(export.read(next, 5, &mut reply), Ok(4));
+        let new = word(&reply[..4]);
+        assert_ne!(old, new);
+        assert_eq!(export.check_lease(7, old), Err(EBADF));
+        assert_eq!(export.check_lease(7, new), Err(EPERM));
+        assert_eq!(export.read(first, 30, &mut reply), Err(EBADF));
+        assert_eq!(export.write(first, 30, b"Y", owns), Err(EBADF));
+        assert_eq!(export.close(first), None);
+        assert_eq!(export.write(next, 9, &[4, 2, 0, 0, 0], owns), Err(ENOENT));
+        assert_eq!(export.write(next, 9, &[4, 1, 0, 0, 0], owns), Ok(5));
+        assert_eq!(export.read(next, 14, &mut reply), Ok(6));
+        assert_eq!(reply, *b"\x02\0\0\0AB");
+        assert_eq!(export.close(next), Some((new, true, None)));
     }
 
     #[test]

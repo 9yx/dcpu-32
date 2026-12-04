@@ -1,3 +1,5 @@
+use dcpu32_gdi::{DcHandle, Gdi};
+
 use crate::{
     messages::is_input,
     windows::{check_rect, translate_rect},
@@ -139,6 +141,7 @@ impl User {
         window: WindowHandle,
         anchor: Point,
         command: u32,
+        display: Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<(), Error> {
         let node = self.window(window)?;
         let sizing = command & !0xf == SC_SIZE;
@@ -169,7 +172,7 @@ impl User {
                     x: Some(Edge::Far),
                     y: Some(
                         if self.get_window_rect(window).is_ok_and(|bounds| {
-                            node.scroll_frame(bounds).corner.contains(anchor)
+                            node.scroll_frame(bounds, &self.menus).corner.contains(anchor)
                         }) {
                             Edge::Far
                         } else {
@@ -181,7 +184,7 @@ impl User {
                 ResizeEdges::default()
             }
         });
-        self.set_window_move_capture(window, iconic)?;
+        self.capture_window(window, 2, iconic)?;
         self.window_move = Some(WindowMove {
             window,
             original,
@@ -191,6 +194,12 @@ impl User {
             tiled,
             iconic,
         });
+        if iconic {
+            self.invalidate_rect(window, None, true)?;
+            if let Some((gdi, dc)) = display {
+                let _ = self.repaint_icon_slot(window, true, gdi, dc);
+            }
+        }
         Ok(())
     }
 
@@ -225,11 +234,11 @@ impl User {
     }
 
     pub(crate) fn cancel_window_move(&mut self, window: WindowHandle) {
-        if self
-            .window_move
-            .is_some_and(|tracking| tracking.window == window)
-        {
+        if let Some(tracking) = self.window_move.filter(|tracking| tracking.window == window) {
             self.window_move = None;
+            if tracking.iconic && self.is_iconic(window) {
+                let _ = self.invalidate_rect(window, None, true);
+            }
         }
     }
 
@@ -237,6 +246,7 @@ impl User {
         &mut self,
         window: WindowHandle,
         message: Message,
+        display: Option<(&mut Gdi<'_>, DcHandle)>,
     ) -> Result<bool, Error> {
         let Some(mut tracking) = self
             .window_move
@@ -254,7 +264,7 @@ impl User {
         let limits = tracking.tiled.then(|| self.tiled_area());
         let previous = tracking;
         match (message.id, message.wparam) {
-            (WM_KEYDOWN, 0x0d) => self.finish_window_move(tracking)?,
+            (WM_KEYDOWN, 0x0d) => self.finish_window_move(tracking, display)?,
             (WM_KEYDOWN, 0x1b) => {
                 self.release_capture();
             }
@@ -268,7 +278,7 @@ impl User {
                     tracking = previous;
                 }
                 if matches!(message.id, WM_LBUTTONUP | WM_NCLBUTTONUP) {
-                    self.finish_window_move(tracking)?;
+                    self.finish_window_move(tracking, display)?;
                 } else {
                     self.window_move = Some(tracking);
                 }
@@ -320,12 +330,16 @@ impl User {
         })
     }
 
-    fn finish_window_move(&mut self, tracking: WindowMove) -> Result<(), Error> {
+    fn finish_window_move(
+        &mut self,
+        tracking: WindowMove,
+        display: Option<(&mut Gdi<'_>, DcHandle)>,
+    ) -> Result<(), Error> {
         self.release_capture();
         if tracking.managed() {
             if self.window_move_origin_matches(tracking) {
                 if let Some(drop) = self.plan_tiled_drop(tracking.window, tracking.position) {
-                    self.apply_tiled_drop(tracking.window, drop)?;
+                    self.apply_tiled_drop(tracking.window, drop, display)?;
                 }
             }
             return Ok(());
@@ -334,11 +348,12 @@ impl User {
             if tracking.tiled {
                 if rect != tracking.original {
                     let mut layout = self.plan_tiled_resize(tracking.window, rect)?;
-                    layout.commit(self);
+                    layout.prepare(self)?;
+                    layout.commit_on_display(self, display)?;
                     layout.notify(self);
                 }
             } else {
-                self.move_window(tracking.window, rect)?;
+                self.move_window_impl(tracking.window, rect, display)?;
             }
         }
         Ok(())

@@ -101,11 +101,29 @@ fn frame_keeps_the_interior_visible_and_passes_pointer_input_through() {
     })
     .unwrap();
     assert_eq!(gdi.get_pixel(dc, interior), Ok(tint));
+    let style = user.get_window_long(frame, GWL_STYLE).unwrap();
+    assert_eq!(style & 0x1f, 7);
+    let fill = (style & !0x1f) | 4;
+    assert_eq!(user.set_window_long(frame, GWL_STYLE, fill), Ok(style));
+    assert!(!user.visible_region(under).unwrap().contains(interior));
+    user.paint(frame, &mut gdi, dc, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(gdi.get_pixel(dc, interior), Ok(ColorRef::BLACK));
+    assert_eq!(user.set_window_word(frame, GWL_STYLE, style), Ok(fill));
+    assert!(user.visible_region(under).unwrap().contains(interior));
     assert_eq!(gdi.get_pixel(dc, border), Ok(ColorRef::BLACK));
+    let user_item = (style & !0x1f) | 10;
+    assert_eq!(user.set_window_long(frame, GWL_STYLE, user_item), Ok(style));
+    let ink = ColorRef::rgb(120, 45, 80);
+    user.paint(frame, &mut gdi, dc, |gdi, dc, paint| {
+        gdi.fill_solid_rect(dc, paint.rect, ink)
+    }).unwrap();
+    assert_eq!(gdi.get_pixel(dc, interior), Ok(ink));
+    assert_eq!(user.set_window_long(frame, GWL_STYLE, (style & !0x1f) | 11), Err(Error::Unsupported));
+    assert_eq!(user.get_window_word(frame, GWL_STYLE), Ok(user_item));
 }
 
 #[test]
-fn static_text_and_gray_fill_render_with_the_source_font_and_pattern() {
+fn static_text_uses_the_source_font_and_gray_fill_tracks_the_system_background() {
     let mut user = User::new(60, 60);
     let class = user
         .register_class(
@@ -146,8 +164,59 @@ fn static_text_and_gray_fill_render_with_the_source_font_and_pattern() {
     }
     assert_eq!(gdi.get_pixel(dc, Point::new(2, 2)), Ok(ColorRef::BLACK));
     assert_eq!(gdi.get_pixel(dc, Point::new(3, 2)), Ok(ColorRef::WHITE));
-    assert_eq!(gdi.get_pixel(dc, Point::new(2, 18)), Ok(ColorRef::BLACK));
-    assert_eq!(gdi.get_pixel(dc, Point::new(3, 18)), Ok(ColorRef::WHITE));
+    let sample = Point::new(2, 18);
+    assert_eq!(gdi.get_pixel(dc, sample), Ok(ColorRef::rgb(128, 128, 128)));
+    let tint = ColorRef::rgb(20, 74, 152);
+    user.set_sys_colors(&[(COLOR_BACKGROUND, tint)]).unwrap();
+    user.paint(gray, &mut gdi, dc, |_, _, _| unreachable!()).unwrap();
+    assert_eq!(gdi.get_pixel(dc, sample), Ok(tint));
+    assert_eq!(gdi.get_pixel(dc, Point::new(3, 18)), Ok(tint));
+}
+
+#[test]
+fn hercules_static_fill_uses_the_oem_quarter_intensity_pattern() {
+    let mut user = User::new(720, 348);
+    let class = user.register_class(b"Panel", Class { procedure: User::def_window_proc }).unwrap();
+    let parent = window(&mut user, class, None, Rect::new(0, 0, 32, 32));
+    let rect = Rect::new(8, 8, 16, 16);
+    let control = user.create_static(StaticSpec {
+        parent, rect, text: b"", visible: true, kind: StaticKind::Filled(StaticColor::White),
+    }).unwrap();
+    user.set_sys_colors(&[(COLOR_WINDOW, ColorRef::rgb(64, 64, 64))]).unwrap();
+    let mut pixels = vec![0; 720 * 348];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(720, 348, &mut pixels).unwrap();
+    let dc = gdi.create_dc(dcpu32_gdi::DeviceProfile::Hercules, bitmap).unwrap();
+    user.paint(control, &mut gdi, dc, |_, _, _| unreachable!()).unwrap();
+    for y in rect.top..rect.bottom {
+        let row: u8 = if y % 2 == 0 { 0x88 } else { 0x22 };
+        for x in rect.left..rect.right {
+            let color = if row & (0x80 >> (x % 8)) == 0 { ColorRef::BLACK } else { ColorRef::WHITE };
+            assert_eq!(gdi.get_pixel(dc, Point::new(x, y)), Ok(color));
+        }
+    }
+}
+
+#[test]
+fn static_output_expands_default_tabs_and_draws_the_nul_terminated_title_without_rect_clipping() {
+    let user = User::new(192, 32);
+    let mut pixels = [ColorRef::WHITE.raw(); 192 * 32];
+    let mut gdi = Gdi::new();
+    let bitmap = gdi.create_bitmap(192, 32, &mut pixels).unwrap();
+    let dc = make_dc(&mut gdi, bitmap);
+    let metrics = gdi.text_metrics(dc).unwrap();
+    let stop = metrics.average_width as i32 * DEFAULT_TAB_COLUMNS as i32;
+    let clip = gdi.clip_box(dc).unwrap();
+    assert_eq!(user.draw_static_output(&mut gdi, dc, StaticOutput::Text {
+        bounds: Rect::new(2, 1, 180, 2),
+        title: b"A\tA\r\nA\0A",
+        alignment: TextAlignment::Left,
+    }), Ok(true));
+    let cell = gdi.text_extent(dc, b"A").unwrap();
+    assert_eq!(gdi.get_pixel(dc, Point::new(2 + stop, 1)), Ok(ColorRef::BLACK));
+    assert_eq!(gdi.get_pixel(dc, Point::new(2, 1 + cell.y)), Ok(ColorRef::BLACK));
+    assert_eq!(gdi.get_pixel(dc, Point::new(2 + cell.x, 1 + cell.y)), Ok(ColorRef::WHITE));
+    assert_eq!(gdi.clip_box(dc), Ok(clip));
 }
 
 #[test]

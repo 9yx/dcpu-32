@@ -607,6 +607,16 @@ with TemporaryDirectory() as directory:
              "--events", str(events)], capture_output=True, check=True,
         )
 
+    def check_read_times(prefix, profile, steps=55_000_000):
+        for option, mode in [(b" --read-times", "--disk"), (b" --read-times-reopen", "--disk-ro")]:
+            command = prefix + b"/bin/exfat-probe" + option
+            before = disk.read_bytes() if mode == "--disk-ro" else None
+            result = boot(command + b"\nexit $?\n", mode, profile, steps)
+            assert result.stdout == (b"$ " + command + b"\nexFAT read timestamps ok\n"
+                                     b"$ exit $?\nconsole: stopped\n"), result
+            if before is not None:
+                assert disk.read_bytes() == before
+
     def check_mapped_writeback(prefix, profile, option, steps=55_000_000):
         command = prefix + b"/bin/exfat-probe --map-write" + option
         events.write_text("".join(f"0 rx {byte}\n" for byte in command + b"\n"))
@@ -705,14 +715,7 @@ with TemporaryDirectory() as directory:
         run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         disk = directory / "read-times.img"
         disk.write_bytes(regular_disk.read_bytes())
-        for option, mode in [(b" --read-times", "--disk"), (b" --read-times-reopen", "--disk-ro")]:
-            command = prefix + b"/bin/exfat-probe" + option
-            before = disk.read_bytes() if mode == "--disk-ro" else None
-            result = boot(command + b"\nexit $?\n", mode, profile)
-            assert result.stdout == (b"$ " + command + b"\nexFAT read timestamps ok\n"
-                                     b"$ exit $?\nconsole: stopped\n"), result
-            if before is not None:
-                assert disk.read_bytes() == before
+        check_read_times(prefix, profile)
         run(["fsck.exfat", "-n", str(disk)], capture_output=True, check=True)
         disk = directory / "persistent-fifo.img"
         disk.write_bytes(regular_disk.read_bytes())
@@ -905,6 +908,11 @@ with TemporaryDirectory() as directory:
 
     fixture(disk, [("exfat-probe", Path(probe).read_bytes())], text)
     disk.write_bytes(texfat_metadata_fixture(disk.read_bytes()))
+    texfat_disk = disk
+    disk = directory / "texfat-read-times.img"
+    disk.write_bytes(texfat_disk.read_bytes())
+    check_read_times(b"", image, steps=100_000_000)
+    disk = texfat_disk
     if len(mounted) > 1:
         clean = disk.read_bytes()
         heap, _, root = unpack_from("<III", clean, 88)

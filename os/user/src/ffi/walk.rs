@@ -5,6 +5,24 @@ use crate::{stat::Stat, walk::{self, Location, Visit}, EACCES, EINVAL, ENAMETOOL
 use super::{__dcpu_errno_location, bounded_string, failure};
 
 type Callback = unsafe extern "C" fn(*const c_char, *const Stat, c_int, *mut Location) -> c_int;
+type LegacyCallback = unsafe extern "C" fn(*const c_char, *const Stat, c_int) -> c_int;
+
+/// # Safety
+/// `path` must point to a readable C string. The callback's borrowed path
+/// and stat data are valid for the duration of each invocation.
+#[no_mangle]
+pub unsafe extern "C" fn ftw(path: *const c_char, callback: Option<LegacyCallback>, fd_limit: c_int) -> c_int {
+    let Some(callback) = callback.filter(|_| fd_limit > 0) else {
+        return failure(EINVAL as c_int) as c_int;
+    };
+    let result = unsafe { bounded_string(path, PATH_MAX, ENAMETOOLONG) }.and_then(|path| {
+        walk::walk_with_limit(path, 0, fd_limit as usize, |path, stat, visit, _| {
+            let visit = if visit == Visit::Dangling { Visit::Symlink } else { visit };
+            unsafe { callback(path.as_ptr(), stat, visit as c_int) }
+        })
+    });
+    result.unwrap_or_else(|error| failure(error as c_int) as c_int)
+}
 
 /// # Safety
 /// `path` must point to a readable C string. The callback's borrowed path,

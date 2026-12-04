@@ -1,35 +1,371 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
+use core::num::NonZeroU32;
+use dcpu32_gdi::Rect;
+
 use super::{
     clipboard_control::{
         ClipboardControl, CLIPBOARD_EMPTY_BYTES, CLIPBOARD_EMPTY_FINISH, CLIPBOARD_EMPTY_START,
         CLIPBOARD_RENDER_BYTES, CLIPBOARD_RENDER_REQUEST,
     },
-    devices::DeviceNode, font_session::FontSession, message_control::MessageControl,
+    devices::DeviceNode, font_session::FontSession, gre_segments::GreSegments, message_control::MessageControl,
     viewer_control::{chain_change, ViewerControl},
+    window_find::WindowFind,
     DirectoryEntry, Qid, StandardDevices, Tree,
 };
 use crate::{
-    clipboard::{ClipboardOwner, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD, WM_RENDERFORMAT},
+    clipboard::{
+        ClipboardOwner, WM_ASKCBFORMATNAME, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD,
+        WM_HSCROLLCLIPBOARD, WM_PAINTCLIPBOARD, WM_RENDERFORMAT, WM_SIZECLIPBOARD, WM_VSCROLLCLIPBOARD,
+    },
     dirent::DT_CHR,
     session_calls::{
-        CallResult, SessionCalls, USER_CALL_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV,
-        USER_VIEWER_REMOVE_BYTES, USER_VIEWER_SEND_BYTES, USER_WINDOW_RELEASE, USER_WINDOW_RELEASE_BYTES,
+        CallResult, SessionCalls, USER_CALL_BYTES, USER_CLIPBOARD_NAME_MAX, USER_CLIPBOARD_PAINT_MAX,
+        USER_CLIPBOARD_PAINT_RESULT_BYTES, USER_CLIPBOARD_RECT_BYTES, USER_CLIPBOARD_SCROLL_BYTES,
+        USER_CLIPBOARD_SIZE_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES, USER_SEND_RDEV,
+        USER_CLIENT_TO_SCREEN, USER_ENABLE_WINDOW, USER_SUSPEND_DIALOG_OWNER, USER_RESTORE_DIALOG_OWNER, USER_PREPARE_DIALOG_OWNER, USER_GET_CLASS_NAME, USER_GET_EDIT_LINE, USER_GET_LISTBOX_TEXT, USER_GET_WINDOW_TEXT, USER_GET_WINDOW_TEXT_LENGTH,
+        USER_BASE_COVERAGE, USER_CHILD_POINTER_BOUNDS_UPDATE, USER_CHILD_RAISE, USER_CLIENT_BOUNDS_UPDATE, USER_POINTER_REPLY, USER_WINDOW_RECT_BYTES, USER_CLIENT_RECT_SCREEN, USER_QUERY_CLIENT_RECT, USER_QUERY_EDIT_RECT, USER_GET_EDIT_SELECTION, USER_SET_EDIT_RECT, USER_SET_EDIT_SELECTION, USER_SET_WINDOW_TEXT_PREFIX,
+        USER_QUERY_FOREIGN_CHILD, USER_QUERY_SESSION_ANCESTOR, USER_QUERY_WINDOW_AT_POINT, USER_QUERY_WINDOW_CHILD, USER_QUERY_WINDOW_ENABLED,
+        USER_QUERY_CHILDREN, USER_QUERY_WINDOW_EXISTS, USER_QUERY_WINDOW_PARENT, USER_PARENT_IDENTITY, USER_QUERY_WINDOW_RECT, USER_QUERY_WINDOW_VISIBILITY, USER_REFRESH_WINDOW_TREE, USER_QUERY_REFRESH_ROOT,
+        USER_UPDATE_WINDOW, USER_UPDATE_FLAGS,
+        USER_SCREEN_TO_CLIENT, USER_SCROLL_EDIT, USER_SCROLL_EDIT_VERTICAL, USER_SET_EDIT_REDRAW, USER_VIEWER_REMOVE_BYTES,
+        USER_VIEWER_SEND_BYTES, USER_WINDOW_RELEASE,
+        USER_WINDOW_RELEASE_BYTES, USER_MODAL_WINDOW_RELEASE_BYTES, USER_WINDOW_TEXT_BYTES,
     },
-    session_messages::{SessionMessage, SessionMessages, POSTED_USER_MESSAGE_BYTES, USER_EVENT_RDEV, USER_MESSAGE_BYTES},
-    session_windows::SessionWindows,
+    session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES, USER_KEYBOARD_RDEV},
+    session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_EVENT_RDEV, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
+    session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
+    session_windows::{SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
-    EACCES, EBADF, EBUSY, EINVAL, ENOENT, ENOTDIR, EOVERFLOW, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
+    EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
 pub const HGC_WIDTH: usize = 720;
 pub const HGC_HEIGHT: usize = 348;
 pub const HGC_STRIDE: usize = HGC_WIDTH / 8;
 pub const HGC_FRAME_BYTES: usize = HGC_STRIDE * HGC_HEIGHT;
+use super::child_layers::ChildLayers;
+use super::sysmem::VideoBuffers;
+pub const LPT1_CONTROL_PATH: &[u8] = b"/dev/lpt1ctl";
 pub const LPT1_PATH: &[u8] = b"/dev/lpt1";
+pub const SPEAKER_PATH: &[u8] = b"/dev/speaker";
+/// The two SOUND.17 speaker words encode duration in milliseconds and PIT divisor.
+pub const OEM_MESSAGE_BEEP: [u32; 2] = [(33 << 16) | 0x0533, (47 << 16) | 0x0633];
 pub const USER_WINDOW_PATH: &[u8] = b"/dev/userwindow";
+pub const USER_TOP_LEVEL_PATH: &[u8] = b"/dev/usertoplevel";
+pub const USER_LAYOUT_COUNTS_PATH: &[u8] = b"/dev/userlayout";
+pub const USER_SYSTEM_MENU_FLAGS_PATH: &[u8] = b"/dev/usermenuflags";
+pub const USER_SYSTEM_MENU_ITEMS_PATH: &[u8] = b"/dev/usermenuitems";
+pub const USER_SYSTEM_MENU_COMMANDS_PATH: &[u8] = b"/dev/usermenucommands";
+pub const USER_SYSTEM_MENU_MAX_WRITE: usize = dcpu32_os_abi::IO_BUFFER_MAX - 23;
+pub const USER_SYSTEM_MENU_MAX_PAYLOAD: usize = 64 * 1024;
+pub const USER_SYSTEM_MENU_UPLOAD: u8 = 0x80;
+const SYSTEM_MENU_MAX_REQUEST: usize = USER_SYSTEM_MENU_MAX_PAYLOAD + 24 + 96;
+const SYSTEM_MENU_UPLOAD_HEADER: usize = 5;
+pub const USER_SYSTEM_MENU_REMOVE: u32 = 1 << 31;
+const SYSTEM_MENU_FLAG_COUNT: usize = 6;
+const SYSTEM_MENU_FLAG_MASK: u32 = 0xeb;
+const SYSTEM_MENU_LABEL_BYTES: usize = 96;
+
+const SYSTEM_MENU_MAX_ITEMS: usize = 24;
+const SYSTEM_MENU_ORDER_RECORD_BYTES: usize = 110;
+const SYSTEM_MENU_ORDER_END: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct InsertedSystemMenuItem {
+    flags: u32,
+    kind: [u8; 5],
+    label: [u8; SYSTEM_MENU_LABEL_BYTES],
+    label_len: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SystemMenuOrderEntry {
+    id: u32,
+    item: Option<InsertedSystemMenuItem>,
+}
+
+struct SystemMenuPayload {
+    id: u32,
+    bytes: crate::SharedRam,
+}
+
+impl Drop for SystemMenuPayload {
+    fn drop(&mut self) {
+        let _ = self.bytes.release();
+    }
+}
+
+struct SystemMenuUpload {
+    request: crate::SharedRam,
+    written: usize,
+}
+
+impl Drop for SystemMenuUpload {
+    fn drop(&mut self) {
+        let _ = self.request.release();
+    }
+}
+
+struct SystemMenuOrder {
+    entries: [[Option<SystemMenuOrderEntry>; SYSTEM_MENU_MAX_ITEMS]; 2],
+    payloads: [Option<SystemMenuPayload>; 2 * SYSTEM_MENU_MAX_ITEMS],
+    allocate_payload: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
+    next_id: u32,
+}
+
+impl SystemMenuOrder {
+    const fn new() -> Self {
+        let mut entries = [[None; SYSTEM_MENU_MAX_ITEMS]; 2];
+        let mut index = 0;
+        while index < SYSTEM_MENU_FLAG_COUNT {
+            let child = index == SYSTEM_MENU_FLAG_COUNT - 1;
+            entries[child as usize][if child { 0 } else { index }] =
+                Some(SystemMenuOrderEntry { id: index as u32, item: None });
+            index += 1;
+        }
+        Self {
+            entries,
+            payloads: [const { None }; 2 * SYSTEM_MENU_MAX_ITEMS],
+            allocate_payload: None,
+            next_id: SYSTEM_MENU_FLAG_COUNT as u32,
+        }
+    }
+
+    fn remove_at(entries: &mut [Option<SystemMenuOrderEntry>; SYSTEM_MENU_MAX_ITEMS], index: usize) {
+        entries.copy_within(index + 1.., index);
+        entries[SYSTEM_MENU_MAX_ITEMS - 1] = None;
+    }
+
+    fn remove_builtin(&mut self, slot: usize) {
+        let child = slot == SYSTEM_MENU_FLAG_COUNT - 1;
+        let entries = &mut self.entries[usize::from(child)];
+        if let Some(index) = entries.iter().position(|entry| entry.is_some_and(|entry| entry.id == slot as u32)) {
+            Self::remove_at(entries, index);
+        }
+    }
+
+    fn clear(&mut self) {
+        let mut defaults = Self::new();
+        defaults.allocate_payload = self.allocate_payload;
+        defaults.next_id = self.next_id;
+        *self = defaults;
+    }
+
+    fn payload(&self, id: u32) -> Option<&crate::SharedRam> {
+        self.payloads.iter().flatten().find(|payload| payload.id == id).map(|payload| &payload.bytes)
+    }
+
+    fn edit(
+        &mut self, child: bool, bytes: &[u8], builtin: Option<InsertedSystemMenuItem>,
+    ) -> Result<((u32, u32), Option<InsertedSystemMenuItem>), u32> {
+        let (header, payload) = bytes.split_at_checked(5).ok_or(EINVAL)?;
+        let id = u32::from_le_bytes(header[1..].try_into().unwrap());
+        let entries = &mut self.entries[usize::from(child)];
+        let matching = entries.iter().position(|entry| entry.is_some_and(|entry| entry.id == id));
+        if header[0] == 1 && payload.is_empty() {
+            let index = matching.ok_or(ENOENT)?;
+            if id < SYSTEM_MENU_FLAG_COUNT as u32 {
+                return Err(EINVAL);
+            }
+            let item = entries[index].and_then(|entry| entry.item);
+            Self::remove_at(entries, index);
+            if let Some(item) = item {
+                Self::remove_payload(&mut self.payloads, item.kind);
+            }
+            return Ok(((id, 0), None));
+        }
+        if header[0] == 2 {
+            let &[a, b, c, d, e, f, g, h] = payload else { return Err(EINVAL) };
+            let previous = u32::from_le_bytes([a, b, c, d]);
+            let next = u32::from_le_bytes([e, f, g, h]);
+            if (previous | next) & !SYSTEM_MENU_FLAG_MASK != 0 {
+                return Err(EINVAL);
+            }
+            let item = entries[matching.ok_or(ENOENT)?].as_mut()
+                .and_then(|entry| entry.item.as_mut()).ok_or(EINVAL)?;
+            if item.flags != previous {
+                return Err(crate::EAGAIN);
+            }
+            item.flags = next;
+            return Ok(((id, 0), None));
+        }
+        let (expected, payload) = match header[0] {
+            0 => (None, payload),
+            3 => {
+                let (expected, payload) = payload.split_at_checked(9).ok_or(EINVAL)?;
+                (Some(expected), payload)
+            }
+            _ => return Err(EINVAL),
+        };
+        let (fields, payload) = payload.split_at_checked(9).ok_or(EINVAL)?;
+        let flags = u32::from_le_bytes(fields[..4].try_into().unwrap());
+        let mut kind: [u8; 5] = fields[4..].try_into().unwrap();
+        let (label, data) = if matches!(kind, [4..=6, 0, 0, 0, 0]) {
+            let (&len, rest) = payload.split_first().ok_or(EINVAL)?;
+            let (label, data) = rest.split_at_checked(usize::from(len)).ok_or(EINVAL)?;
+            validate_system_menu_payload(kind[0], label, data)?;
+            (label, Some(data))
+        } else {
+            let (tag, _) = decode_system_menu_command(&kind)?.ok_or(EINVAL)?;
+            if matches!(tag, 2 | 3) && (flags != 2 || !payload.is_empty()) {
+                return Err(EINVAL);
+            }
+            (payload, None)
+        };
+        if flags & !SYSTEM_MENU_FLAG_MASK != 0 || label.len() > SYSTEM_MENU_LABEL_BYTES || label.contains(&0) {
+            return Err(EINVAL);
+        }
+        let len = entries.iter().position(Option::is_none).unwrap_or(entries.len());
+        let (position, old) = if let Some(expected) = expected {
+            let position = matching.ok_or(ENOENT)?;
+            let old = entries[position].and_then(|entry| entry.item).or(builtin).ok_or(EINVAL)?;
+            if old.flags.to_le_bytes() != expected[..4] || old.kind != expected[4..] {
+                return Err(crate::EAGAIN);
+            }
+            (position, Some(old))
+        } else {
+            let position = if id == SYSTEM_MENU_ORDER_END { len } else { matching.ok_or(ENOENT)? };
+            if len == SYSTEM_MENU_MAX_ITEMS || self.next_id == SYSTEM_MENU_ORDER_END {
+                return Err(ENOSPC);
+            }
+            (position, None)
+        };
+
+        // Create the new immutable payload before retiring the old one.
+        let mut next = self.next_id;
+        let entry_id = if old.is_some() {
+            id
+        } else {
+            next += 1;
+            self.next_id
+        };
+        let published_payload = if let Some(packet) = data {
+            let payload_id = next;
+            next = next.checked_add(1).ok_or(ENOSPC)?;
+            let replacement_slot = old.and_then(|item| Self::payload_slot(&self.payloads, item.kind));
+            let slot = replacement_slot.or_else(|| self.payloads.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+            let ram = self.allocate_payload.ok_or(crate::ENOTSUP)?(packet.len())?;
+            ram.write(0, packet);
+            self.payloads[slot] = Some(SystemMenuPayload { id: payload_id, bytes: ram });
+            kind[1..].copy_from_slice(&payload_id.to_le_bytes());
+            payload_id
+        } else {
+            if let Some(item) = old {
+                Self::remove_payload(&mut self.payloads, item.kind);
+            }
+            0
+        };
+
+        let mut name = [0; SYSTEM_MENU_LABEL_BYTES];
+        name[..label.len()].copy_from_slice(label);
+        let replacement = InsertedSystemMenuItem { flags, kind, label: name, label_len: label.len() as u8 };
+        if old.is_none() {
+            entries.copy_within(position..len, position + 1);
+        }
+        let builtin = if builtin.is_some() && old.is_some() {
+            Some(replacement)
+        } else {
+            entries[position] = Some(SystemMenuOrderEntry { id: entry_id, item: Some(replacement) });
+            None
+        };
+        self.next_id = next;
+        Ok(((entry_id, published_payload), builtin))
+    }
+
+    fn payload_slot(payloads: &[Option<SystemMenuPayload>], kind: [u8; 5]) -> Option<usize> {
+        let [tag, a, b, c, d] = kind;
+        let id = u32::from_le_bytes([a, b, c, d]);
+        if !matches!(tag, 4..=6) {
+            return None;
+        }
+        payloads.iter().position(|payload| payload.as_ref().is_some_and(|payload| payload.id == id))
+    }
+
+    fn remove_payload(payloads: &mut [Option<SystemMenuPayload>], kind: [u8; 5]) {
+        if let Some(slot) = Self::payload_slot(payloads, kind) {
+            payloads[slot] = None;
+        }
+    }
+
+}
+
+
+fn validate_system_menu_payload(tag: u8, label: &[u8], data: &[u8]) -> Result<(), u32> {
+    if data.is_empty() || data.len() > USER_SYSTEM_MENU_MAX_PAYLOAD {
+        return Err(EINVAL);
+    }
+    if tag == 4 {
+        return Ok(());
+    }
+    if !label.is_empty() {
+        return Err(EINVAL);
+    }
+    let (header, bytes) = data.split_first_chunk::<4>().ok_or(EINVAL)?;
+    let bitmap = if tag == 6 {
+        let len = u32::from_le_bytes(*header) as usize;
+        let (bitmap, submenu) = bytes.split_at_checked(len).ok_or(EINVAL)?;
+        if submenu.is_empty() {
+            return Err(EINVAL);
+        }
+        bitmap
+    } else {
+        bytes
+    };
+    let (info, _) = dcpu32_gdi::decode_bitmap_packet(bitmap).map_err(|_| EINVAL)?;
+    if !matches!((info.planes, info.bits_per_pixel), (1, 1 | 24 | 32) | (3, 1)) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+fn decode_system_menu_command(bytes: &[u8]) -> Result<Option<(u8, u32)>, u32> {
+    let &[tag, a, b, c, d] = bytes else { return Err(EINVAL) };
+    let id = u32::from_le_bytes([a, b, c, d]);
+    match (tag, id) {
+        (0, 0) => Ok(None),
+        (1 | 3, _) | (2, 0) => Ok(Some((tag, id))),
+        _ => Err(EINVAL),
+    }
+}
+pub const USER_CAPTURE_PATH: &[u8] = b"/dev/usercapture";
+pub const USER_SYSTEM_MODAL_REPLACE_BYTES: usize = 8;
+pub const USER_SYSTEM_MODAL_TRANSFER_BYTES: usize = 12;
+pub const USER_SYSTEM_MODAL_PATH: &[u8] = b"/dev/usersysmodal";
+pub const USER_FOCUS_PATH: &[u8] = b"/dev/userfocus";
+pub const USER_MOUSE_SWAP_PATH: &[u8] = b"/dev/usermouseswap";
+pub const USER_DOUBLE_CLICK_PATH: &[u8] = b"/dev/userdblclick";
+pub const USER_CARET_BLINK_PATH: &[u8] = b"/dev/usercaretblink";
+pub const USER_CARET_BLINK_BYTES: usize = 20;
+pub const USER_CARET_PATH: &[u8] = b"/dev/usercaret";
+pub const USER_TIMER_CLOCK_PATH: &[u8] = b"/dev/usertimer";
+pub const USER_TIMER_CLOCK_BYTES: usize = 16;
+pub const USER_TIMER_CONTROL_PATH: &[u8] = b"/dev/usertimerctl";
+pub const USER_TIMER_UPDATE_BYTES: usize = 11;
+pub const USER_TIMER_MISSING: u32 = u32::MAX;
+pub(crate) const USER_CAPTURE_RDEV: u32 = 7;
+pub(crate) const USER_CARET_BLINK_RDEV: u32 = 6;
+pub const USER_TOP_LEVEL_SNAPSHOT_BYTES: usize = 4 + MAX_WINDOWS * 16;
+pub const USER_TOP_LEVEL_RAISE: u32 = 1 << 31;
+pub const USER_TOP_LEVEL_NAMED: u32 = 1 << 31;
+pub const USER_TOP_LEVEL_NAMED_RECORD_BYTES: usize = 10 + USER_WINDOW_CLASS_BYTES + USER_WINDOW_CAPTION_BYTES;
+pub const USER_TOP_LEVEL_TEXT: u32 = 1 << 30;
+pub const USER_TOP_LEVEL_TEXT_RECORD_BYTES: usize = USER_TOP_LEVEL_NAMED_RECORD_BYTES + USER_WINDOW_CAPTION_BYTES;
+pub const USER_TOP_LEVEL_BOUNDS: u32 = 1 << 29;
+pub const USER_TOP_LEVEL_TILE_ORIGINS: u32 = 1 << 28;
+pub const USER_TOP_LEVEL_TILE: u32 = 1 << 30;
+pub const USER_TOP_LEVEL_BOUNDS_BYTES: usize = 16;
+pub const USER_TOP_LEVEL_CUSTOM_TEXT: u8 = 0x80;
 pub const USER_EVENT_PATH: &[u8] = b"/dev/userevent";
+pub const USER_POINTER_PATH: &[u8] = b"/dev/userpointer";
+pub const USER_POINTER_MOVE: u8 = 1;
+const POINTER_SCREEN: Rect = Rect::new(0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32);
+const WM_SYSTEMERROR: u32 = 0x0017;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_USER: u32 = 0x0400;
+const SB_THUMBPOSITION: u32 = 4;
+const DEFAULT_DOUBLE_CLICK_TIME: u32 = 500;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -38,6 +374,7 @@ pub enum HgcControl {
     Unblank = 1,
     Text = 2,
     Graphics = 3,
+    EndSession = 4,
 }
 
 /// A complete, row-major 1-bit framebuffer becomes visible on present.
@@ -47,45 +384,309 @@ pub trait FrameSink {
     fn set_output_enabled(&mut self, enabled: bool);
     fn graphics_mode(&self) -> bool;
     fn set_graphics_mode(&mut self, graphics: bool);
+
+    fn mouse_present(&self) -> bool {
+        false
+    }
 }
 
 pub struct GraphicsExport<'a, D> {
     standard: StandardDevices,
     display: D,
-    // The single writer owns this stream offset until its fid is clunked.
+    resume: DisplayResume,
+    scanout: Option<u32>,
+    // Offset for the pre-Sysmem fixtures below.
+    #[cfg(test)]
     writer: Option<u64>,
+    writer_process: Option<u32>,
+    child_layers: Option<&'a mut ChildLayers>,
+    session_ended: bool,
+    double_click_time: u32,
+    mouse_button_swap: i32,
+    system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
+    system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
+    removed_system_items: [bool; SYSTEM_MENU_FLAG_COUNT],
+    system_menu_order: SystemMenuOrder,
+    system_menu_commands: [Option<(u8, u32)>; SYSTEM_MENU_FLAG_COUNT],
+    caret_blink_time: u32,
+    caret_blink_revision: u32,
+    caret_blink_changed_at: u32,
+    session_timer_origin: Option<u64>,
+    timers: SessionTimers,
+    timer_replies: [TimerReply; USER_TIMER_SLOTS],
+    exchange_replies: [ExchangeReply; 16],
+    system_menu_uploads: [Option<SystemMenuUpload>; 16],
+    gre_registrations: [Option<(u32, u32)>; dcpu32_os_abi::MAX_TASKS],
+    next_gre_registration: u32,
+    gre_segments: Option<GreSegments>,
+    video_buffers: Option<VideoBuffers>,
     fonts: Option<FontSession<'a>>,
+    gpi_fonts: Option<FontSession<'a>>,
     messages: Option<MessageControl<'a>>,
     clipboard: Option<ClipboardControl<'a>>,
     viewers: ViewerControl,
     windows: SessionWindows,
+    window_find: WindowFind,
     events: SessionMessages,
-    calls: SessionCalls,
-    message_clock: fn() -> Result<u32, u32>,
+    input: SessionDeviceInput,
+    physical_keyboard: PhysicalKeyboard,
+    modifier_scans: [u8; 2],
+    pointer: [i32; 2],
+    routed_pointer: [i32; 2],
+    pointer_clip: Rect,
+    pointer_buttons: u8,
+    pointer_output: Option<fn(u16, u16)>,
+    calls: SessionCalls<'a>,
+    message_clock: fn() -> Result<u64, u32>,
+    timer_clock: Option<fn() -> Result<u64, u32>>,
     parallel: Option<ParallelPort>,
+    speaker: Option<fn(u32, u32) -> Result<(), u32>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayResume {
+    Closed,
+    Open,
+    Pending,
+    Complete(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimerReply {
+    Free,
+    Waiting,
+    Ready(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExchangeReply {
+    Free,
+    Waiting,
+    Ready { values: (u32, u32), request_bytes: u32 },
 }
 
 struct ParallelPort {
     send: fn(&[u8]) -> Result<usize, u32>,
-    open: bool,
+    reset: fn(),
+    owner: Option<u32>,
 }
 
 impl<'a, D: FrameSink> GraphicsExport<'a, D> {
-    pub const fn new(display: D, message_clock: fn() -> Result<u32, u32>) -> Self {
+    /// Accept a board key using the graphical session's focus.
+    pub fn enqueue_hardware_key(&mut self, virtual_key: u32, scan: u32, modifiers: u32) -> Result<(), u32> {
+        self.enqueue_key(virtual_key, scan, modifiers, true)
+    }
+
+    fn enqueue_key(&mut self, virtual_key: u32, scan: u32, modifiers: u32, physical: bool) -> Result<(), u32> {
+        if virtual_key == 0 || virtual_key > 0xff || scan > 0xff || modifiers & !3 != 0 {
+            return Err(EINVAL);
+        }
+        let previous_flags = self.physical_keyboard.bios_flags();
+        let previous_key_down = physical.then(|| self.physical_keyboard.update(virtual_key, scan));
+        if self.display.graphics_mode() {
+            if physical {
+                match virtual_key {
+                    0x11 => self.modifier_scans[0] = scan as u8,
+                    0x12 => self.modifier_scans[1] = scan as u8,
+                    _ => {}
+                }
+            }
+            if let Some((process, window)) = self.windows.focus()
+                .filter(|&(process, _)| self.windows.accepts_hardware_input(process))
+                .or_else(|| self.windows.system_modal())
+            {
+                let time_us = (self.message_clock)()?;
+                let mut key = SessionKey { process, window, virtual_key, scan, modifiers, time_us };
+                if let Some(was_down) = previous_key_down {
+                    key = key.with_hardware_context(previous_flags, was_down);
+                }
+                self.push_device_input(SessionInput::Key(key), physical)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve session capture or the frontmost published window at this point.
+    pub fn enqueue_hardware_pointer(&mut self, x: u16, y: u16, action: u8, buttons: u8) -> Result<(), u32> {
+        if x >= HGC_WIDTH as u16 || y >= HGC_HEIGHT as u16 || action > 6 || buttons > 7 {
+            return Err(EINVAL);
+        }
+        if self.display.graphics_mode() {
+            let time_us = (self.message_clock)()?;
+            self.pointer_buttons = buttons;
+            self.pointer = self.clip_pointer([x.into(), y.into()]);
+            self.routed_pointer = self.pointer;
+            self.route_pointer(action, time_us, true)?;
+        }
+        Ok(())
+    }
+
+    fn route_pointer(&mut self, action: u8, time_us: u64, physical: bool) -> Result<(), u32> {
+        let [x, y] = self.pointer;
+        if let Some((process, target, target_subtree)) = self.pointer_receiver(x, y, NO_POINTER_ATTEMPTS) {
+            self.push_device_input(SessionInput::Pointer(SessionPointer {
+                process, capture: 0, target, target_subtree, x: x as u16, y: y as u16,
+                action, buttons: self.pointer_buttons, time_us,
+                swapped: self.mouse_button_swap != 0,
+            }), physical)?;
+        }
+        Ok(())
+    }
+
+    fn push_device_input(&mut self, input: SessionInput, physical: bool) -> Result<(), u32> {
+        if !physical {
+            return self.input.push(input);
+        }
+        let speaker = self.speaker;
+        self.input.push_hardware(input, || {
+            if let Some(speaker) = speaker {
+                let [first, second] = OEM_MESSAGE_BEEP;
+                let _ = speaker(first, second);
+            }
+        })
+    }
+
+    fn pointer_receiver(&self, x: i32, y: i32, attempts: PointerAttempts) -> Option<(u32, u32, bool)> {
+        let attempted = |process, id| self.windows.pointer_slot(process, id)
+            .is_some_and(|slot| attempts[slot / 32] & (1 << (slot % 32)) != 0);
+        self.windows.capture()
+            .filter(|&(process, _)| self.windows.accepts_hardware_input(process))
+            .map(|(process, _)| (process, 0, false))
+            .or_else(|| {
+                let mut roots = self.windows.top_levels_at(x, y);
+                let root = roots.find(|&(process, id)| !attempted(process, id))?;
+                let layers = self.child_layers.as_deref();
+                let mut foreign = self.windows.foreign_pointer_candidates(root, x, y, |window| {
+                    layers.is_none_or(|layers| layers.covers_pointer(window, x, y))
+                }).peekable();
+                if foreign.peek().is_none() {
+                    if attempts == NO_POINTER_ATTEMPTS && !roots.any(|(process, _)| process != root.0) {
+                        return Some((root.0, 0, false));
+                    }
+                    return Some((root.0, root.1, true));
+                }
+                let local = layers.into_iter()
+                    .flat_map(|layers| layers.base_point_candidates(&self.windows, root, x, y))
+                    .filter(|&(_, id, process)| !attempted(process, id)
+                        && self.windows.child_accepts_pointer(process, id, x, y));
+                let candidate = foreign.filter(|&(_, id, process)| !attempted(process, id))
+                    .chain(local).max_by(|&left, &right| self.windows.compare_branches(left, right));
+                Some(candidate.map_or((root.0, root.1, false), |(_, id, process)| (process, id, false)))
+            })
+            .or_else(|| {
+                (attempts == NO_POINTER_ATTEMPTS).then_some(self.writer_process).flatten()
+                    .map(|process| (process, 0, false))
+            })
+            .filter(|&(process, _, _)| {
+            process != 0 && self.windows.accepts_hardware_input(process)
+        })
+    }
+
+    fn reply_pointer_offer(&mut self, process: u32, bytes: &[u8]) -> Result<(), u32> {
+        let (&[declined, 0, 0, 0], packet) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?
+        else { return Err(EINVAL) };
+        let SessionInput::Pointer(sample) = SessionInput::from_bytes(packet.try_into().map_err(|_| EINVAL)?)
+            .ok_or(EINVAL)? else { return Err(EINVAL) };
+        if sample.process != process {
+            return Err(EPERM);
+        }
+        if declined > 1 {
+            return Err(EINVAL);
+        }
+        let (index, attempts) = self.input.pointer_offer(sample).ok_or(ENOENT)?;
+        let target = if declined == 1 {
+            self.pointer_receiver(sample.x.into(), sample.y.into(), attempts)
+                .map(|(process, target, target_subtree)| SessionPointer { process, target, target_subtree, ..sample })
+        } else {
+            None
+        };
+        self.input.resolve_pointer_offer(index, target);
+        Ok(())
+    }
+
+    fn clip_pointer(&self, [x, y]: [i32; 2]) -> [i32; 2] {
+        [
+            x.clamp(self.pointer_clip.left, self.pointer_clip.right - 1),
+            y.clamp(self.pointer_clip.top, self.pointer_clip.bottom - 1),
+        ]
+    }
+
+    pub const fn new(display: D, message_clock: fn() -> Result<u64, u32>) -> Self {
         Self {
             standard: StandardDevices::EMPTY,
             display,
+            resume: DisplayResume::Closed,
+            scanout: None,
+            #[cfg(test)]
             writer: None,
+            writer_process: None,
+            child_layers: None,
+            session_ended: false,
+            double_click_time: DEFAULT_DOUBLE_CLICK_TIME,
+            mouse_button_swap: 0,
+            system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
+            system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
+            removed_system_items: [false; SYSTEM_MENU_FLAG_COUNT],
+            system_menu_order: SystemMenuOrder::new(),
+            system_menu_commands: [None; SYSTEM_MENU_FLAG_COUNT],
+            caret_blink_time: 500,
+            caret_blink_revision: 0,
+            caret_blink_changed_at: 0,
+            session_timer_origin: None,
+            timers: SessionTimers::new(),
+            timer_replies: [TimerReply::Free; USER_TIMER_SLOTS],
+            exchange_replies: [ExchangeReply::Free; 16],
+            system_menu_uploads: [const { None }; 16],
+            gre_registrations: [None; dcpu32_os_abi::MAX_TASKS],
+            next_gre_registration: 1,
+            gre_segments: None,
+            video_buffers: None,
             fonts: None,
+            gpi_fonts: None,
             messages: None,
             clipboard: None,
             viewers: ViewerControl::new(),
             windows: SessionWindows::new(),
+            window_find: WindowFind::new(),
             events: SessionMessages::new(),
+            input: SessionDeviceInput::new(),
+            pointer: [0; 2],
+            routed_pointer: [0; 2],
+            pointer_clip: POINTER_SCREEN,
+            physical_keyboard: PhysicalKeyboard::new(),
+            modifier_scans: [0x80; 2],
+            pointer_buttons: 0,
+            pointer_output: None,
             calls: SessionCalls::new(),
             message_clock,
+            timer_clock: None,
             parallel: None,
+            speaker: None,
         }
+    }
+
+    pub const fn with_child_layers(mut self, layers: &'a mut ChildLayers) -> Self {
+        self.child_layers = Some(layers);
+        self
+    }
+
+    fn redraw_child_layers(&mut self, force: bool) {
+        if let Some(layers) = self.child_layers.as_ref() {
+            if self.display.graphics_mode() && (force || layers.has_layers()) {
+                layers.present(&self.windows, &mut self.display);
+            }
+        }
+    }
+
+    fn refresh_window_relation(&mut self, process: u32, id: u32, old_parent: Option<(u32, u32)>) {
+        let changed = self.windows.structural_parent((process, id)) != old_parent;
+        let removed = changed && self.child_layers.as_mut().is_some_and(|layers| layers.remove_window(id));
+        self.redraw_child_layers(removed);
+    }
+
+    pub const fn with_timer_clock(mut self, clock: fn() -> Result<u64, u32>) -> Self {
+        self.timer_clock = Some(clock);
+        self
     }
 
     pub const fn with_entropy(mut self, source: super::EntropySource) -> Self {
@@ -105,24 +706,169 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
-    pub fn with_fonts(mut self, storage: &'a mut [u8]) -> Self {
+    pub const fn with_fonts(mut self, storage: &'a mut [u8]) -> Self {
         self.fonts = Some(FontSession::new(storage));
         self
     }
 
-    pub fn with_registered_messages(mut self, storage: &'a mut [u8]) -> Self {
+    pub const fn with_gpi_fonts(mut self, storage: &'a mut [u8]) -> Self {
+        self.gpi_fonts = Some(FontSession::with_validator(storage, |module| {
+            dcpu32_gpi::font::visit_image_fonts(module, |_| Ok(())).is_ok()
+        }));
+        self
+    }
+
+    fn font_session(&mut self, os2: bool) -> Result<&mut FontSession<'a>, u32> {
+        if os2 { self.gpi_fonts.as_mut() } else { self.fonts.as_mut() }.ok_or(ENOENT)
+    }
+
+    fn commit_system_menu_order(&mut self, child: bool, bytes: &[u8]) -> Result<(u32, u32), u32> {
+        let builtin_slot = bytes.get(1..5)
+            .map(|field| u32::from_le_bytes(field.try_into().unwrap()) as usize)
+            .filter(|&slot| slot < SYSTEM_MENU_FLAG_COUNT);
+        let builtin = builtin_slot.map(|slot| {
+            let (tag, id) = self.system_menu_commands[slot].unwrap_or_default();
+            let [a, b, c, d] = id.to_le_bytes();
+            InsertedSystemMenuItem {
+                flags: self.system_menu_flags[slot], kind: [tag, a, b, c, d],
+                label: [0; SYSTEM_MENU_LABEL_BYTES], label_len: 0,
+            }
+        });
+        let (values, updated) = self.system_menu_order.edit(child, bytes, builtin)?;
+        if let Some((slot, updated)) = builtin_slot.zip(updated) {
+            let [tag, a, b, c, d] = updated.kind;
+            self.system_menu_flags[slot] = updated.flags;
+            self.system_menu_commands[slot] = Some((tag, u32::from_le_bytes([a, b, c, d])));
+            self.system_menu_labels[slot] = Some((updated.label, updated.label_len));
+        }
+        Ok(values)
+    }
+
+    pub const fn with_system_menu_trees(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.system_menu_order.allocate_payload = Some(allocate);
+        self
+    }
+
+    pub const fn with_gre_segments(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.gre_segments = Some(GreSegments::new(allocate));
+        self
+    }
+
+    pub const fn with_sysmem(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.video_buffers = Some(VideoBuffers::new(allocate));
+        self
+    }
+
+    fn sysmem(&mut self) -> Result<&mut VideoBuffers, u32> {
+        self.video_buffers.as_mut().ok_or(ENOENT)
+    }
+
+    fn scanout_active(&self) -> bool {
+        #[cfg(test)]
+        if self.writer.is_some() {
+            return true;
+        }
+        self.scanout.is_some()
+    }
+
+    fn release_scanout(&mut self) {
+        if let Some(layers) = self.child_layers.as_mut() {
+            layers.reset_display();
+        }
+        self.scanout = None;
+        self.writer_process = None;
+        self.input.retain(|input, _| matches!(input, SessionInput::Key(_)));
+    }
+
+    fn present_sysmem(&mut self, id: u32, index: u32) -> Result<(), u32> {
+        if self.scanout != Some(id) || !self.display.graphics_mode() {
+            return Err(EBUSY);
+        }
+        let (ram, layout, start) = self.video_buffers.as_ref().ok_or(ENOENT)?.frame(id, index)?;
+        let mut row = [0; HGC_STRIDE];
+        let mut pixels = [0; HGC_WIDTH * 4];
+        for y in 0..HGC_HEIGHT {
+            let source = start + y * layout.stride as usize;
+            match layout.format {
+                crate::sysmem::MONO1 => ram.read(source, &mut row),
+                crate::sysmem::NV12 => {
+                    // A monochrome sink uses the luma plane. Chroma stays in shared memory.
+                    ram.read(source, &mut pixels[..HGC_WIDTH]);
+                    for (dst, group) in row.iter_mut().zip(pixels[..HGC_WIDTH].chunks_exact(8)) {
+                        *dst = group.iter().fold(0, |bits, &y| (bits << 1) | u8::from(y >= 128));
+                    }
+                }
+                crate::sysmem::XRGB8888 => {
+                    ram.read(source, &mut pixels);
+                    for (dst, group) in row.iter_mut().zip(pixels.chunks_exact(32)) {
+                        *dst = group.chunks_exact(4).fold(0, |bits, pixel| {
+                            let luminance = 299 * u32::from(pixel[2])
+                                + 587 * u32::from(pixel[1]) + 114 * u32::from(pixel[0]);
+                            (bits << 1) | u8::from(luminance >= 128_000)
+                        });
+                    }
+                }
+                _ => return Err(EINVAL),
+            }
+            if let Some(layers) = self.child_layers.as_mut() {
+                layers.stage_base(y * HGC_STRIDE, &row);
+            } else {
+                self.display.stage(y * HGC_STRIDE, &row);
+            }
+        }
+        if let Some(layers) = self.child_layers.as_mut() {
+            layers.present(&self.windows, &mut self.display);
+        } else {
+            self.display.present();
+        }
+        Ok(())
+    }
+
+    fn gre_segment_storage(&mut self) -> Result<&mut GreSegments, u32> {
+        self.gre_segments.as_mut().ok_or(ENOENT)
+    }
+
+    pub const fn with_registered_messages(mut self, storage: &'a mut [u8]) -> Self {
         self.messages = Some(MessageControl::new(storage));
         self
     }
 
-    pub fn with_clipboard(mut self, bytes: &'a mut [u8], staging: &'a mut [u8]) -> Self {
+    pub const fn with_clipboard(mut self, bytes: &'a mut [u8], staging: &'a mut [u8]) -> Self {
         self.clipboard = Some(ClipboardControl::new(bytes, staging));
         self
     }
 
+    pub const fn with_clipboard_paint_storage(mut self, bytes: &'a mut [u8]) -> Self {
+        self.calls = self.calls.with_paint_storage(bytes);
+        self
+    }
+
     pub fn reset_process(&mut self, process: u32) {
+        if let Some(segments) = self.gre_segments.as_mut() {
+            segments.reset_process(process);
+        }
+        for entry in &mut self.gre_registrations {
+            if entry.is_some_and(|(owner, _)| owner == process) {
+                *entry = None;
+            }
+        }
+        let previous_modal = self.windows.system_modal();
+        let had_layers = self.child_layers.as_ref().is_some_and(|layers| layers.has_layers());
         self.windows.reset_process(process);
+        if let Some(layers) = self.child_layers.as_mut() {
+            layers.reset_process(process);
+        }
+        if had_layers {
+            self.redraw_child_layers(true);
+        }
+        let restored_modal = self.windows.system_modal().filter(|&current| Some(current) != previous_modal);
+        self.timers.remove_process(process);
+        if self.writer_process == Some(process) {
+            self.writer_process = None;
+        }
         self.events.reset_process(process);
+        self.input.retain(|input, offered| input.process() != process
+            && (offered || restored_modal.is_none_or(|(owner, _)| owner == input.process())));
         self.calls.reset_process(process);
         self.discard_viewers(|viewer| viewer.process == process);
         if self.clipboard.as_mut().is_some_and(|clipboard| clipboard.reset_process(process)) {
@@ -130,40 +876,177 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         }
     }
 
-    pub fn with_parallel_port(mut self, send: fn(&[u8]) -> Result<usize, u32>) -> Self {
-        self.parallel = Some(ParallelPort { send, open: false });
+    fn read_top_level(&self, output: &mut [u8]) -> Result<usize, u32> {
+        let count = self.windows.top_level().count();
+        let size = 4 + count * 16;
+        let (header, records) = output.get_mut(..size).ok_or(EINVAL)?.split_at_mut(4);
+        header.copy_from_slice(&(count as u32).to_le_bytes());
+        for ((process, id, order), record) in self.windows.enumerated_top_level().zip(records.chunks_exact_mut(16)) {
+            record[..4].copy_from_slice(&process.to_le_bytes());
+            record[4..8].copy_from_slice(&id.to_le_bytes());
+            record[8..12].copy_from_slice(&order.group.to_le_bytes());
+            record[12..].copy_from_slice(&order.rank.to_le_bytes());
+        }
+        Ok(size)
+    }
+
+    fn read_layout_counts(&self, output: &mut [u8]) -> Result<usize, u32> {
+        let output = output.get_mut(..8).ok_or(EINVAL)?;
+        let (tiles, ordinary) = self.windows.layout_counts();
+        output[..4].copy_from_slice(&tiles.to_le_bytes());
+        output[4..].copy_from_slice(&ordinary.to_le_bytes());
+        Ok(output.len())
+    }
+
+    fn write_top_level(&mut self, process: u32, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        let (header, entries) = bytes.split_at_checked(4).ok_or(EINVAL)?;
+        let header = u32::from_le_bytes(header.try_into().unwrap());
+        let named = header & USER_TOP_LEVEL_NAMED != 0;
+        let text = header & USER_TOP_LEVEL_TEXT != 0;
+        let bounds = header & USER_TOP_LEVEL_BOUNDS != 0;
+        let tile_origins = header & USER_TOP_LEVEL_TILE_ORIGINS != 0;
+        let count = (header & !(USER_TOP_LEVEL_NAMED | USER_TOP_LEVEL_TEXT | USER_TOP_LEVEL_BOUNDS | USER_TOP_LEVEL_TILE_ORIGINS)) as usize;
+        let metadata_bytes = match (named, text) {
+            (true, true) => USER_TOP_LEVEL_TEXT_RECORD_BYTES,
+            (true, false) => USER_TOP_LEVEL_NAMED_RECORD_BYTES,
+            (false, false) => 8,
+            (false, true) => return Err(EINVAL),
+        };
+        let geometry_bytes = usize::from(bounds) * USER_TOP_LEVEL_BOUNDS_BYTES;
+        let record_bytes = metadata_bytes + geometry_bytes + usize::from(tile_origins) * 8;
+        if offset != 0 || count > MAX_WINDOWS || entries.len() != count * record_bytes {
+            return Err(EINVAL);
+        }
+        let order = entries.chunks_exact(record_bytes).map(|entry| {
+            let (entry, geometry) = entry.split_at(metadata_bytes);
+            let (geometry, origin) = geometry.split_at(geometry_bytes);
+            let pointer_bounds = if bounds {
+                let edges: [i32; 4] = core::array::from_fn(|i| {
+                    i32::from_le_bytes(geometry[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                (edges != [0; 4]).then_some(edges)
+            } else {
+                None
+            };
+            let id = u32::from_le_bytes(entry[..4].try_into().unwrap());
+            let placement = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            let labels = if named {
+                let (class, caption) = entry[10..USER_TOP_LEVEL_NAMED_RECORD_BYTES].split_at(USER_WINDOW_CLASS_BYTES);
+                let custom_text = text && entry[9] & USER_TOP_LEVEL_CUSTOM_TEXT != 0;
+                let length = usize::from(if text { entry[9] & !USER_TOP_LEVEL_CUSTOM_TEXT } else { entry[9] });
+                let caption = caption.get(..length).ok_or(EINVAL)?;
+                Some(WindowLabels {
+                    class: class.get(..usize::from(entry[8])).ok_or(EINVAL)?,
+                    caption,
+                    raw_caption: if text {
+                        &entry[USER_TOP_LEVEL_NAMED_RECORD_BYTES..][..length]
+                    } else {
+                        caption
+                    },
+                    custom_text,
+                })
+            } else {
+                None
+            };
+            Ok(TopLevelUpdate {
+                id,
+                group: placement & !(USER_TOP_LEVEL_RAISE | USER_TOP_LEVEL_TILE),
+                tile_origin: if placement & USER_TOP_LEVEL_TILE != 0 {
+                    if !tile_origins { return Err(EINVAL); }
+                    Some([i32::from_le_bytes(origin[..4].try_into().unwrap()), i32::from_le_bytes(origin[4..].try_into().unwrap())])
+                } else { None },
+                raise: placement & USER_TOP_LEVEL_RAISE != 0,
+                labels,
+                pointer_bounds,
+            })
+        });
+        self.windows.replace_top_level(process, order)?;
+        self.redraw_child_layers(false);
+        Ok(bytes.len())
+    }
+
+    pub const fn with_parallel_port(mut self, send: fn(&[u8]) -> Result<usize, u32>, reset: fn()) -> Self {
+        self.parallel = Some(ParallelPort { send, reset, owner: None });
+        self
+    }
+
+    pub const fn with_speaker(mut self, submit: fn(u32, u32) -> Result<(), u32>) -> Self {
+        self.speaker = Some(submit);
+        self
+    }
+
+    pub const fn with_pointer_output(mut self, move_pointer: fn(u16, u16)) -> Self {
+        self.pointer_output = Some(move_pointer);
         self
     }
 
     fn discard_viewers(&mut self, remove: impl Fn(ClipboardOwner) -> bool) {
         let events = &mut self.events;
         let clock = self.message_clock;
-        let mut time = None;
+        let position = self.routed_pointer;
+        let mut stamp = None;
         self.viewers.chain.discard(remove, |viewer, removed, next| {
-            let time = *time.get_or_insert_with(|| clock().unwrap_or_default());
-            events.change_viewer_link(viewer, removed, next, time);
+            let stamp = *stamp.get_or_insert_with(|| SessionMessageStamp {
+                time_us: clock().unwrap_or_default(), position,
+            });
+            events.change_viewer_link(viewer, removed, next, stamp);
         });
+    }
+
+    fn message_stamp(&self) -> Result<SessionMessageStamp, u32> {
+        Ok(SessionMessageStamp { time_us: (self.message_clock)()?, position: self.routed_pointer })
+    }
+
+    fn reserve_window(&mut self, process: u32) -> Result<u32, u32> {
+        let result = self.windows.reserve(process);
+        if result == Err(ENOSPC) && self.windows.first_published(process).is_none() {
+            if let Ok(stamp) = self.message_stamp() {
+                for (process, window, _) in self.windows.top_level() {
+                    let _ = self.events.post(SessionMessage {
+                        process, window, id: WM_SYSTEMERROR, wparam: 8, lparam: 0,
+                    }, stamp);
+                }
+            }
+        }
+        result
     }
 
     fn check_registration(&self, process: u32, registration: u32) -> Result<(), u32> {
         if self.windows.owns(process, registration) { Ok(()) } else { Err(EBADF) }
     }
 
+    fn check_input_registration(&self, process: u32, registration: NonZeroU32) -> Result<(), u32> {
+        if self.windows.process_registration(process) == Some(registration) { Ok(()) } else { Err(EBADF) }
+    }
+
     fn enqueue_clipboard_draw(&mut self, owner: u32) {
-        if let (Some(viewer), Ok(time)) = (self.viewers.chain.head(), (self.message_clock)()) {
-            self.events.draw_clipboard(viewer, owner, time);
+        if let (Some(viewer), Ok(stamp)) = (self.viewers.chain.head(), self.message_stamp()) {
+            self.events.draw_clipboard(viewer, owner, stamp);
         }
     }
 
-    fn release_window(&mut self, process: u32, window: u32) -> Result<bool, u32> {
-        if !self.windows.remove(process, window)? {
+    fn release_window(
+        &mut self, process: u32, window: u32, modal_predecessor: Option<(u32, u32)>,
+    ) -> Result<bool, u32> {
+        let prior_modal = self.windows.system_modal();
+        if !self.windows.remove(process, window, modal_predecessor)? {
             return Ok(false);
         }
+        if let Some((owner, _)) = self.windows.system_modal().filter(|&current| Some(current) != prior_modal) {
+            self.input.retain(|input, offered| offered || input.process() == owner);
+        }
+        let removed_layer = self.child_layers.as_mut().is_some_and(|layers| layers.remove_window(window));
+        self.redraw_child_layers(removed_layer);
         self.events.remove_window(window);
+        self.timers.remove_window(process, window);
+        let process_has_windows = self.windows.first_published(process).is_some();
+        self.input.retain(|input, offered| (process_has_windows || input.process() != process)
+            && (offered || input.window() != window));
         self.calls.remove_window(window);
         self.discard_viewers(|viewer| viewer.window == window);
-        if self.windows.first_published(process).is_none() {
+        if !process_has_windows {
             self.events.reset_process(process);
+            self.timers.remove_process(process);
         }
         Ok(self.clipboard.as_mut().is_some_and(|clipboard| clipboard.window_destroyed(window)))
     }
@@ -209,6 +1092,40 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn call_clipboard_display(
+        &mut self, slot: u8, process: u32, request: [u8; USER_CLIPBOARD_SCROLL_BYTES],
+        rectangle: Option<[u8; USER_CLIPBOARD_RECT_BYTES]>,
+    ) -> Result<(), u32> {
+        let [viewer, id, packed] = core::array::from_fn(|i| {
+            u32::from_le_bytes(request[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        let (wparam, lparam) = match (id, rectangle) {
+            (WM_SIZECLIPBOARD, Some(_)) if packed == 0 => (viewer, 0),
+            (WM_PAINTCLIPBOARD, Some(_)) if (packed >> 1) as usize <= USER_CLIPBOARD_PAINT_MAX => (viewer, (packed & 1) as i32),
+            (WM_ASKCBFORMATNAME, None) if packed as usize <= USER_CLIPBOARD_NAME_MAX => (packed, 0),
+            (WM_HSCROLLCLIPBOARD | WM_VSCROLLCLIPBOARD, None) => match packed & 0xffff {
+                SB_THUMBPOSITION => (viewer, packed as i32),
+                code @ (0..=3 | 6..=8) => (viewer, code as i32),
+                _ => return Err(EINVAL),
+            },
+            _ => return Err(EINVAL),
+        };
+        if !self.windows.owns(process, viewer) {
+            return Err(EPERM);
+        }
+        let owner = self.clipboard.as_ref().and_then(ClipboardControl::owner_display).ok_or(ENOENT)?;
+        let message = SessionMessage {
+            process: owner.process, window: owner.window, id, wparam, lparam,
+        };
+        match rectangle {
+            Some(rectangle) if id == WM_PAINTCLIPBOARD => self.calls.initiate_paint(slot, message, rectangle, (packed >> 1) as usize),
+            Some(rectangle) => self.calls.notify_rectangle(slot, message, rectangle),
+            // Name replies always use a call token, including when both windows are local.
+            None if id == WM_ASKCBFORMATNAME => self.calls.initiate(slot, message),
+            None => self.calls.notify(slot, Some(message), 0),
+        }
+    }
+
     fn call_target(&self, process: u32, bytes: &[u8]) -> Result<SessionMessage, u32> {
         let (target, source) = bytes.split_at_checked(USER_MESSAGE_BYTES).ok_or(EINVAL)?;
         let target = SessionMessage::from_bytes(target.try_into().unwrap());
@@ -217,6 +1134,45 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         }
         match source {
             [] if target.id >= WM_USER => (),
+            [] if matches!(target.id, USER_SCROLL_EDIT | USER_SCROLL_EDIT_VERTICAL)
+                && matches!(target.wparam, 0..=4 | 0x0406 | 0x040e) => (),
+            [] if target.id == USER_SET_EDIT_REDRAW && target.lparam == 0 => (),
+            [] if target.id == USER_UPDATE_WINDOW && target.wparam & !USER_UPDATE_FLAGS == 0 && target.lparam == 0 => (),
+            [] if target.id == USER_REFRESH_WINDOW_TREE && target.wparam == 0 && target.lparam == 0 => (),
+            [] if target.id == USER_QUERY_REFRESH_ROOT && target.process == process && target.lparam == 0 => (),
+            [] if target.lparam == 0 && ((target.id == WM_QUERYENDSESSION && target.wparam == 2)
+                || (target.id == WM_ENDSESSION && target.wparam <= 1)) => {
+                if self.windows.first_published(process).is_none() {
+                    return Err(EPERM);
+                }
+            }
+            [] if matches!(target.id, USER_CLIENT_TO_SCREEN | USER_SCREEN_TO_CLIENT | USER_QUERY_WINDOW_AT_POINT) => (),
+            [] if target.id == USER_ENABLE_WINDOW && target.wparam <= 1 && target.lparam == 0 => (),
+            [] if target.id == USER_SUSPEND_DIALOG_OWNER && target.wparam == 0 && target.lparam == 0 => (),
+            [] if target.id == USER_RESTORE_DIALOG_OWNER && matches!(target.lparam, 0..=3) => (),
+            [] if target.id == USER_GET_CLASS_NAME && target.lparam == 0
+                && target.wparam as usize <= USER_WINDOW_CLASS_BYTES + 1 => (),
+            [] if target.id == USER_QUERY_WINDOW_PARENT
+                && matches!(target.wparam, 0 | USER_PARENT_IDENTITY) && target.lparam == 0 => (),
+            [] if target.id == USER_QUERY_CLIENT_RECT
+                && matches!(target.wparam, 0 | USER_CLIENT_RECT_SCREEN) && target.lparam == 0 => (),
+            [] if matches!(target.id, USER_QUERY_CHILDREN | USER_QUERY_WINDOW_EXISTS
+                | USER_QUERY_WINDOW_ENABLED | USER_QUERY_WINDOW_VISIBILITY | USER_QUERY_WINDOW_RECT
+                | USER_GET_WINDOW_TEXT_LENGTH | USER_QUERY_EDIT_RECT | USER_GET_EDIT_SELECTION)
+                && target.wparam == 0 && target.lparam == 0 => (),
+            [] if target.id == USER_SET_EDIT_SELECTION => (),
+            [] if target.id == USER_QUERY_FOREIGN_CHILD && target.lparam == 0 => (),
+            [] if target.id == USER_QUERY_SESSION_ANCESTOR && target.wparam != 0 && target.lparam != 0 => (),
+            [] if target.id == USER_QUERY_WINDOW_CHILD && target.wparam != 0 && target.lparam == 0 => {
+                if !self.windows.owns(target.process, target.wparam) {
+                    return Err(ENOENT);
+                }
+            }
+            [] if target.id == USER_GET_WINDOW_TEXT && target.lparam == 0
+                && target.wparam as usize <= USER_WINDOW_TEXT_BYTES => (),
+            [] if target.id == USER_GET_EDIT_LINE
+                && (1..=USER_WINDOW_TEXT_BYTES as u32).contains(&target.wparam) => (),
+            [] if target.id == USER_GET_LISTBOX_TEXT && target.wparam as usize <= USER_WINDOW_TEXT_BYTES => (),
             &[a, b, c, d] if matches!(target.id, WM_DRAWCLIPBOARD | WM_CHANGECBCHAIN) => {
                 let window = u32::from_le_bytes([a, b, c, d]);
                 let viewer = ClipboardOwner { process, window };
@@ -237,11 +1193,28 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsNode {
     Standard(DeviceNode),
+    SysmemControl(bool),
+    SysmemLease { id: u32, scanout: bool },
+    SysmemBuffers,
+    SysmemBuffer(u32),
+    #[cfg(test)]
     Hgc,
     Control,
-    FontCatalog,
-    FontControl,
+    ControlWriter(u32),
+    ControlResume,
+    GreSession,
+    GreRegistration { process: u32, id: u32 },
+    GreSegmentControl,
+    GreSegmentAllocation(u32),
+    GreSegments,
+    GreSegment(u32),
+    FontCatalog { os2: bool },
+    FontControl { os2: bool },
+    FontReferences,
+    FontReference(u32),
     Printer,
+    PrinterControl(Option<u32>),
+    Speaker,
     MessageControl,
     MessageOpen(u8),
     Clipboard(bool),
@@ -252,13 +1225,62 @@ pub enum GraphicsNode {
     WindowIdentity,
     WindowRead(u32),
     WindowRelease(u32),
+    #[cfg(test)]
+    ChildLayer,
+    #[cfg(test)]
+    ChildLayerWriter(u32),
+    TopLevelWindows,
+    LayoutCounts,
+    SystemMenuFlags,
+    SystemMenuItems,
+    SystemMenuCommands,
+    SystemMenuOrder(bool),
+    SystemMenuTrees,
+    SystemMenuTree(u32),
+    SystemMenuOrderWriter { child: bool, process: u32, registration: u32, reply: Option<u8> },
+    SystemMenuWriter { process: u32, registration: u32, items: bool },
+    SystemMenuCommandWriter { process: u32, registration: u32 },
+    UpdateTopLevelWindows { process: u32, registration: u32 },
+    WindowFocus,
+    WindowSystemModal,
+    SystemModalExchange { process: u32, registration: u32, slot: u8 },
+    DoubleClickTime,
+    MouseSwap,
+    CaretBlinkTime,
+    CaretBlinkWatch(u32, Option<(u32, u32)>),
+    WindowCaret,
+    UserTimer,
+    TimerControl,
+    TimerUpdate { process: u32, registration: u32, reply: Option<u8> },
+    UpdateCaretOwner { process: u32, registration: u32 },
+    WindowCapture,
+    CaptureWatch(Option<(u32, u32)>),
+    InputOwnerExchange { process: u32, registration: u32, capture: bool, slot: u8 },
+    UpdateInputOwner { process: u32, registration: u32, capture: bool },
+    FindWindow,
+    FindWindowOpen(u8),
+    FindWindowClasses(u32),
     UserEvent,
     EventRead { process: u32, lease: u32 },
-    EventPost,
+    EventPost { process: u32, registration: Option<u32> },
+    UserKeyboard,
+    UserKeyboardState,
+    UserInput,
+    InputRead { process: u32, registration: NonZeroU32, keys_only: bool },
+    KeyWrite(u32),
+    UserPointer,
+    PointerWrite { process: u32, registration: u32 },
     UserSend,
     SentRead { process: u32, registration: u32 },
     SentReply { process: u32, registration: u32 },
     SentCall(u8),
+}
+
+fn decimal_id(name: &[u8]) -> Option<u32> {
+    name.iter().try_fold(0u32, |value, &byte| {
+        let digit = byte.checked_sub(b'0').filter(|&digit| digit < 10)?;
+        value.checked_mul(10)?.checked_add(u32::from(digit))
+    }).filter(|&id| id != 0)
 }
 
 impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
@@ -274,22 +1296,78 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 return self.standard.walk(node, name).map(GraphicsNode::Standard);
             }
         }
+        if matches!(parent, GraphicsNode::FontReferences | GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees | GraphicsNode::SysmemBuffers) && name == b".." {
+            return Ok(GraphicsNode::Standard(DeviceNode::Root));
+        }
+        if parent == GraphicsNode::SysmemBuffers {
+            let id = decimal_id(name).ok_or(ENOENT)?;
+            self.video_buffers.as_ref().ok_or(ENOENT)?.size(id)?;
+            return Ok(GraphicsNode::SysmemBuffer(id));
+        }
+        if parent == GraphicsNode::SystemMenuTrees {
+            let id = decimal_id(name).ok_or(ENOENT)?;
+            return self.system_menu_order.payload(id).map(|_| GraphicsNode::SystemMenuTree(id)).ok_or(ENOENT);
+        }
+        if parent == GraphicsNode::GreSegments {
+            let id = decimal_id(name).ok_or(ENOENT)?;
+            return self.gre_segments.as_ref().and_then(|store| store.size(id))
+                .map(|_| GraphicsNode::GreSegment(id)).ok_or(ENOENT);
+        }
+        if parent == GraphicsNode::FontReferences {
+            let id = decimal_id(name).ok_or(ENOENT)?;
+            return self.gpi_fonts.as_ref()
+                .filter(|fonts| fonts.modules().any(|module| module == id))
+                .map(|_| GraphicsNode::FontReference(id))
+                .ok_or(ENOENT);
+        }
         if parent != GraphicsNode::Standard(DeviceNode::Root) {
             return Err(ENOTDIR);
         }
         match name {
-            b"hgc" => Ok(GraphicsNode::Hgc),
             b"hgcctl" => Ok(GraphicsNode::Control),
-            b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog),
-            b"gdifontctl" if self.fonts.is_some() => Ok(GraphicsNode::FontControl),
+            b"gresession" => Ok(GraphicsNode::GreSession),
+            b"gresegctl" if self.gre_segments.is_some() => Ok(GraphicsNode::GreSegmentControl),
+            b"gresegs" if self.gre_segments.is_some() => Ok(GraphicsNode::GreSegments),
+            b"sysmem" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(false)),
+            b"sysmem-hgc" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemControl(true)),
+            b"sysmem-buffers" if self.video_buffers.is_some() => Ok(GraphicsNode::SysmemBuffers),
+            b"gdifonts" if self.fonts.is_some() => Ok(GraphicsNode::FontCatalog { os2: false }),
+            b"gdifontctl" if self.fonts.is_some() => Ok(GraphicsNode::FontControl { os2: false }),
+            b"gpifonts" if self.gpi_fonts.is_some() => Ok(GraphicsNode::FontCatalog { os2: true }),
+            b"gpifontref" if self.gpi_fonts.is_some() => Ok(GraphicsNode::FontReferences),
+            b"gpifontctl" if self.gpi_fonts.is_some() => Ok(GraphicsNode::FontControl { os2: true }),
             b"lpt1" if self.parallel.is_some() => Ok(GraphicsNode::Printer),
+            b"lpt1ctl" if self.parallel.is_some() => Ok(GraphicsNode::PrinterControl(None)),
+            b"speaker" if self.speaker.is_some() => Ok(GraphicsNode::Speaker),
             b"usermsg" if self.messages.is_some() => Ok(GraphicsNode::MessageControl),
             b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(false)),
             b"userclipopen" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(true)),
             b"userclipinfo" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardInfo),
             b"userclipview" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardViewer),
             b"userwindow" => Ok(GraphicsNode::WindowIdentity),
+            b"usertoplevel" => Ok(GraphicsNode::TopLevelWindows),
+            b"userlayout" => Ok(GraphicsNode::LayoutCounts),
+            b"usermenuflags" => Ok(GraphicsNode::SystemMenuFlags),
+            b"usermenuitems" => Ok(GraphicsNode::SystemMenuItems),
+            b"usermenucommands" => Ok(GraphicsNode::SystemMenuCommands),
+            b"usermenutoporder" => Ok(GraphicsNode::SystemMenuOrder(false)),
+            b"usermenuchildorder" => Ok(GraphicsNode::SystemMenuOrder(true)),
+            b"usermenutrees" => Ok(GraphicsNode::SystemMenuTrees),
+            b"usersysmodal" => Ok(GraphicsNode::WindowSystemModal),
+            b"userfocus" => Ok(GraphicsNode::WindowFocus),
+            b"userdblclick" => Ok(GraphicsNode::DoubleClickTime),
+            b"usermouseswap" => Ok(GraphicsNode::MouseSwap),
+            b"usercaretblink" => Ok(GraphicsNode::CaretBlinkTime),
+            b"usercaret" => Ok(GraphicsNode::WindowCaret),
+            b"usertimer" if self.timer_clock.is_some() => Ok(GraphicsNode::UserTimer),
+            b"usertimerctl" if self.timer_clock.is_some() => Ok(GraphicsNode::TimerControl),
+            b"usercapture" => Ok(GraphicsNode::WindowCapture),
+            b"userfind" => Ok(GraphicsNode::FindWindow),
             b"userevent" => Ok(GraphicsNode::UserEvent),
+            b"userkbd" => Ok(GraphicsNode::UserKeyboard),
+            b"userkbdstate" => Ok(GraphicsNode::UserKeyboardState),
+            b"userinput" => Ok(GraphicsNode::UserInput),
+            b"userpointer" => Ok(GraphicsNode::UserPointer),
             b"usersend" => Ok(GraphicsNode::UserSend),
             _ => self.standard.walk(DeviceNode::Root, name).map(GraphicsNode::Standard),
         }
@@ -298,22 +1376,60 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn qid(&self, node: Self::Node) -> Qid {
         let path = match node {
             GraphicsNode::Standard(node) => return self.standard.qid(node),
+            GraphicsNode::SysmemControl(scanout) | GraphicsNode::SysmemLease { scanout, .. } => 46 + u64::from(scanout),
+            GraphicsNode::SysmemBuffers => 48,
+            GraphicsNode::SysmemBuffer(id) => (4u64 << 32) | u64::from(id),
+            #[cfg(test)]
             GraphicsNode::Hgc => 2,
-            GraphicsNode::Control => 3,
-            GraphicsNode::FontCatalog => 4,
-            GraphicsNode::FontControl => 5,
+            GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume => 3,
+            GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. } => 33,
+            GraphicsNode::GreSegmentControl | GraphicsNode::GreSegmentAllocation(_) => 37,
+            GraphicsNode::GreSegments => 38,
+            GraphicsNode::LayoutCounts => 39,
+            GraphicsNode::SystemMenuFlags | GraphicsNode::SystemMenuWriter { items: false, .. } => 40,
+            GraphicsNode::SystemMenuItems | GraphicsNode::SystemMenuWriter { items: true, .. } => 41,
+            GraphicsNode::SystemMenuCommands | GraphicsNode::SystemMenuCommandWriter { .. } => 42,
+            GraphicsNode::SystemMenuOrder(child) | GraphicsNode::SystemMenuOrderWriter { child, .. } => 43 + u64::from(child),
+            GraphicsNode::SystemMenuTrees => 45,
+            GraphicsNode::SystemMenuTree(id) => (3u64 << 32) | u64::from(id),
+            GraphicsNode::GreSegment(id) => (2u64 << 32) | u64::from(id),
+            GraphicsNode::FontCatalog { os2: false } => 4,
+            GraphicsNode::FontControl { os2: false } => 5,
+            GraphicsNode::FontCatalog { os2: true } => 34,
+            GraphicsNode::FontControl { os2: true } => 35,
+            GraphicsNode::FontReferences => 36,
+            GraphicsNode::FontReference(id) => (1u64 << 32) | u64::from(id),
             GraphicsNode::Printer => 6,
+            GraphicsNode::PrinterControl(_) => 18,
+            GraphicsNode::Speaker => 17,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
             GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
             GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
             GraphicsNode::ClipboardInfo => 9,
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => 10,
-            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => 11,
+            GraphicsNode::TopLevelWindows | GraphicsNode::UpdateTopLevelWindows { .. } => 15,
+            #[cfg(test)]
+            GraphicsNode::ChildLayer | GraphicsNode::ChildLayerWriter(_) => 30,
+            GraphicsNode::WindowFocus | GraphicsNode::InputOwnerExchange { capture: false, .. } | GraphicsNode::UpdateInputOwner { capture: false, .. } => 19,
+            GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::InputOwnerExchange { capture: true, .. } | GraphicsNode::UpdateInputOwner { capture: true, .. } => 22,
+            GraphicsNode::WindowSystemModal | GraphicsNode::SystemModalExchange { .. } => 29,
+            GraphicsNode::DoubleClickTime => 23,
+            GraphicsNode::MouseSwap => 32,
+            GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => 24,
+            GraphicsNode::WindowCaret | GraphicsNode::UpdateCaretOwner { .. } => 25,
+            GraphicsNode::UserTimer => 26,
+            GraphicsNode::TimerControl | GraphicsNode::TimerUpdate { .. } => 27,
+            GraphicsNode::FindWindow | GraphicsNode::FindWindowOpen(_) | GraphicsNode::FindWindowClasses(_) => 16,
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => 11,
+            GraphicsNode::UserKeyboard | GraphicsNode::InputRead { keys_only: true, .. } | GraphicsNode::KeyWrite(_) => 20,
+            GraphicsNode::UserKeyboardState => 31,
+            GraphicsNode::UserInput | GraphicsNode::InputRead { keys_only: false, .. } => 21,
+            GraphicsNode::UserPointer | GraphicsNode::PointerWrite { .. } => 28,
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => 12,
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => 13,
         };
         Qid {
-            kind: 0,
+            kind: if matches!(node, GraphicsNode::FontReferences | GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees | GraphicsNode::SysmemBuffers) { 0x80 } else { 0 },
             version: 0,
             path,
         }
@@ -322,21 +1438,62 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn stat(&self, node: Self::Node) -> Stat {
         let mode = match node {
             GraphicsNode::Standard(node) => return self.standard.stat(node),
-            GraphicsNode::Hgc | GraphicsNode::Control => S_IFCHR | 0o200,
-            GraphicsNode::FontCatalog => S_IFCHR | 0o444,
-            GraphicsNode::FontControl | GraphicsNode::Printer => S_IFCHR | 0o222,
+            GraphicsNode::SysmemControl(scanout) | GraphicsNode::SysmemLease { scanout, .. } =>
+                S_IFCHR | if scanout { 0o600 } else { 0o666 },
+            GraphicsNode::SysmemBuffers => crate::stat::S_IFDIR | 0o555,
+            GraphicsNode::SysmemBuffer(_) => crate::stat::S_IFREG | 0o666,
+            #[cfg(test)]
+            GraphicsNode::Hgc => S_IFCHR | 0o200,
+            GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume => S_IFCHR | 0o600,
+            GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. } => S_IFCHR | 0o444,
+            GraphicsNode::FontReferences | GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees => crate::stat::S_IFDIR | 0o555,
+            GraphicsNode::GreSegmentControl | GraphicsNode::GreSegmentAllocation(_) => S_IFCHR | 0o666,
+            GraphicsNode::SystemMenuTree(_) => crate::stat::S_IFREG | 0o444,
+            GraphicsNode::GreSegment(_) => crate::stat::S_IFREG | 0o666,
+            GraphicsNode::FontCatalog { .. } | GraphicsNode::FontReference(_) => S_IFCHR | 0o444,
+            GraphicsNode::FontControl { .. } | GraphicsNode::Printer | GraphicsNode::PrinterControl(_) | GraphicsNode::Speaker => S_IFCHR | 0o222,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => S_IFCHR | 0o666,
             GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } => S_IFCHR | 0o666,
             GraphicsNode::ClipboardInfo => S_IFCHR | 0o444,
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => S_IFCHR | 0o666,
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => S_IFCHR | 0o666,
-            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => S_IFCHR | 0o666,
+            GraphicsNode::TopLevelWindows | GraphicsNode::UpdateTopLevelWindows { .. } => S_IFCHR | 0o666,
+            GraphicsNode::LayoutCounts => S_IFCHR | 0o444,
+            GraphicsNode::SystemMenuFlags | GraphicsNode::SystemMenuItems
+            | GraphicsNode::SystemMenuWriter { .. } | GraphicsNode::SystemMenuCommands
+            | GraphicsNode::SystemMenuCommandWriter { .. } | GraphicsNode::SystemMenuOrder(_)
+            | GraphicsNode::SystemMenuOrderWriter { .. } => S_IFCHR | 0o666,
+            #[cfg(test)]
+            GraphicsNode::ChildLayer | GraphicsNode::ChildLayerWriter(_) => S_IFCHR | 0o222,
+            GraphicsNode::WindowSystemModal | GraphicsNode::SystemModalExchange { .. }
+            | GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::InputOwnerExchange { .. } | GraphicsNode::UpdateInputOwner { .. } => S_IFCHR | 0o666,
+            GraphicsNode::FindWindow | GraphicsNode::FindWindowOpen(_) | GraphicsNode::FindWindowClasses(_) => S_IFCHR | 0o666,
+            GraphicsNode::DoubleClickTime | GraphicsNode::MouseSwap | GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => S_IFCHR | 0o666,
+            GraphicsNode::WindowCaret | GraphicsNode::UpdateCaretOwner { .. } => S_IFCHR | 0o666,
+            GraphicsNode::UserTimer => S_IFCHR | 0o444,
+            GraphicsNode::TimerControl | GraphicsNode::TimerUpdate { .. } => S_IFCHR | 0o666,
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => S_IFCHR | 0o666,
+            GraphicsNode::UserKeyboard | GraphicsNode::InputRead { keys_only: true, .. } | GraphicsNode::KeyWrite(_) => S_IFCHR | 0o666,
+            GraphicsNode::UserInput | GraphicsNode::UserKeyboardState | GraphicsNode::InputRead { keys_only: false, .. } => S_IFCHR | 0o444,
+            GraphicsNode::UserPointer | GraphicsNode::PointerWrite { .. } => S_IFCHR | 0o666,
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => S_IFCHR | 0o666,
         };
         let mut stat = Stat::device(0, self.qid(node).path, mode);
+        if let GraphicsNode::SystemMenuTree(id) = node {
+            stat.st_size = self.system_menu_order.payload(id).map_or(0, |tree| tree.len() as i64);
+        }
+        if let GraphicsNode::GreSegment(id) = node {
+            stat.st_size = self.gre_segments.as_ref().and_then(|store| store.size(id)).unwrap_or(0) as i64;
+        }
+        if let GraphicsNode::SysmemBuffer(id) = node {
+            stat.st_size = self.video_buffers.as_ref().and_then(|store| store.size(id).ok()).unwrap_or(0) as i64;
+        }
         stat.st_rdev = match node {
-            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => USER_EVENT_RDEV,
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => USER_EVENT_RDEV,
+            GraphicsNode::UserKeyboard | GraphicsNode::UserInput | GraphicsNode::InputRead { .. } | GraphicsNode::KeyWrite(_) => USER_KEYBOARD_RDEV,
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => USER_SEND_RDEV,
+            GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => USER_CARET_BLINK_RDEV,
+            GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) => USER_CAPTURE_RDEV,
             _ => stat.st_rdev,
         };
         stat
@@ -360,13 +1517,23 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         let mut stat = self.stat(node);
         stat.st_size = match io_node {
+            GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
+            GraphicsNode::CaretBlinkWatch(revision, owner) => {
+                i64::from(revision != self.caret_blink_revision || owner != self.windows.caret())
+                    * USER_CARET_BLINK_BYTES as i64
+            }
             GraphicsNode::EventRead { process, lease } => {
                 self.check_registration(process, lease)?;
                 self.events.pending_bytes(process) as i64
             }
+            GraphicsNode::InputRead { process, registration, keys_only } => {
+                self.check_input_registration(process, registration)?;
+                self.input.pending_bytes(process, keys_only) as i64
+            }
             GraphicsNode::SentRead { process, registration } => {
                 self.check_registration(process, registration)?;
-                self.calls.pending_bytes(process) as i64
+                (self.calls.pending_bytes(process)
+                    + usize::from(self.windows.lifecycle_notice_ready(process)) * USER_CALL_BYTES) as i64
             }
             GraphicsNode::SentCall(slot) => {
                 let (process, registration) = self.calls.sender(slot)?;
@@ -386,22 +1553,38 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::Standard(node) => self.standard.open(node, flags),
             GraphicsNode::Control if flags == O_WRONLY => Ok(()),
-            GraphicsNode::Control => Err(EACCES),
-            GraphicsNode::FontCatalog if flags == O_RDONLY => {
-                self.fonts.as_mut().ok_or(ENOENT)?.open_reader()
+            GraphicsNode::Speaker if flags == O_WRONLY && self.speaker.is_some() => Ok(()),
+            GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume | GraphicsNode::Speaker => Err(EACCES),
+            GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. }
+            | GraphicsNode::GreSegmentControl | GraphicsNode::GreSegmentAllocation(_) | GraphicsNode::GreSegment(_) => Err(EACCES),
+            GraphicsNode::SystemMenuTrees | GraphicsNode::GreSegments | GraphicsNode::SysmemBuffers
+                if matches!(flags, O_RDONLY | crate::O_DIRECTORY) => Ok(()),
+            GraphicsNode::SystemMenuTrees | GraphicsNode::SysmemBuffers => Err(crate::EISDIR),
+            GraphicsNode::SysmemControl(_) | GraphicsNode::SysmemLease { .. } | GraphicsNode::SysmemBuffer(_) => Err(EACCES),
+            GraphicsNode::SystemMenuTree(id) if flags == O_RDONLY => {
+                self.system_menu_order.payload(id).map(|_| ()).ok_or(ENOENT)
             }
-            GraphicsNode::FontControl if flags == O_WRONLY => {
-                self.fonts.as_mut().ok_or(ENOENT)?.open_writer()
+            GraphicsNode::SystemMenuTree(_) => Err(EACCES),
+            GraphicsNode::GreSegments => Err(crate::EISDIR),
+            GraphicsNode::FontReferences if matches!(flags, O_RDONLY | crate::O_DIRECTORY) => Ok(()),
+            GraphicsNode::FontReferences => Err(crate::EISDIR),
+            GraphicsNode::FontReference(id) if flags == O_RDONLY => self.font_session(true)?.retain(id),
+            GraphicsNode::FontReference(_) => Err(EACCES),
+            GraphicsNode::FontCatalog { os2 } if flags == O_RDONLY => {
+                self.font_session(os2)?.open_reader()
+            }
+            GraphicsNode::FontControl { os2 } if flags == O_WRONLY => {
+                self.font_session(os2)?.open_writer()
             }
             GraphicsNode::Printer if flags == O_WRONLY => {
                 let port = self.parallel.as_mut().ok_or(ENOENT)?;
-                if port.open {
+                if port.owner.is_some() {
                     return Err(EBUSY);
                 }
-                port.open = true;
+                port.owner = Some(0);
                 Ok(())
             }
-            GraphicsNode::FontCatalog | GraphicsNode::FontControl | GraphicsNode::Printer => {
+            GraphicsNode::FontCatalog { .. } | GraphicsNode::FontControl { .. } | GraphicsNode::Printer | GraphicsNode::PrinterControl(_) => {
                 Err(EACCES)
             }
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => Err(EACCES),
@@ -410,12 +1593,44 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::ClipboardViewer if flags == O_RDONLY => Ok(()),
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => Err(EACCES),
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => Err(EACCES),
-            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost => Err(EACCES),
+            #[cfg(test)]
+            GraphicsNode::ChildLayer | GraphicsNode::ChildLayerWriter(_) => Err(EACCES),
+            GraphicsNode::TopLevelWindows | GraphicsNode::LayoutCounts if flags == O_RDONLY => Ok(()),
+            GraphicsNode::SystemMenuFlags | GraphicsNode::SystemMenuItems | GraphicsNode::SystemMenuCommands
+                if flags == O_RDONLY => Ok(()),
+            GraphicsNode::SystemMenuOrder(_) if flags == O_RDONLY => Ok(()),
+            GraphicsNode::SystemMenuOrder(_) | GraphicsNode::SystemMenuOrderWriter { .. } => Err(EACCES),
+            GraphicsNode::SystemMenuFlags | GraphicsNode::SystemMenuItems | GraphicsNode::SystemMenuCommands
+            | GraphicsNode::SystemMenuWriter { .. } | GraphicsNode::SystemMenuCommandWriter { .. } => Err(EACCES),
+            GraphicsNode::TopLevelWindows | GraphicsNode::LayoutCounts
+            | GraphicsNode::UpdateTopLevelWindows { .. } => Err(EACCES),
+            GraphicsNode::DoubleClickTime | GraphicsNode::MouseSwap if matches!(flags, O_RDONLY | O_WRONLY) => Ok(()),
+            GraphicsNode::DoubleClickTime | GraphicsNode::MouseSwap => Err(EACCES),
+            GraphicsNode::CaretBlinkTime if flags == O_WRONLY => Ok(()),
+            GraphicsNode::WindowCaret if flags == O_RDONLY => Ok(()),
+            GraphicsNode::UserTimer if flags == O_RDONLY => Ok(()),
+            GraphicsNode::UserTimer => Err(EACCES),
+            GraphicsNode::TimerControl if flags == O_RDONLY => Ok(()),
+            GraphicsNode::TimerControl | GraphicsNode::TimerUpdate { .. } => Err(EACCES),
+            GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..)
+            | GraphicsNode::WindowCaret | GraphicsNode::UpdateCaretOwner { .. } => Err(EACCES),
+            GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::WindowSystemModal if flags == O_RDONLY => Ok(()),
+            GraphicsNode::WindowSystemModal | GraphicsNode::SystemModalExchange { .. }
+            | GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::InputOwnerExchange { .. } | GraphicsNode::UpdateInputOwner { .. } => Err(EACCES),
+            GraphicsNode::FindWindow | GraphicsNode::FindWindowOpen(_) | GraphicsNode::FindWindowClasses(_) => Err(EACCES),
+            GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => Err(EACCES),
+            GraphicsNode::UserKeyboardState if flags == O_RDONLY => Ok(()),
+            GraphicsNode::UserKeyboard | GraphicsNode::UserKeyboardState | GraphicsNode::UserInput | GraphicsNode::InputRead { .. } | GraphicsNode::KeyWrite(_) => Err(EACCES),
+            GraphicsNode::UserPointer if flags == O_RDONLY => Ok(()),
+            GraphicsNode::UserPointer | GraphicsNode::PointerWrite { .. } => Err(EACCES),
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => Err(EACCES),
+            #[cfg(test)]
             GraphicsNode::Hgc if flags != O_WRONLY => Err(EACCES),
+            #[cfg(test)]
             GraphicsNode::Hgc if self.writer.is_some() || !self.display.graphics_mode() => {
                 Err(EBUSY)
             }
+            #[cfg(test)]
             GraphicsNode::Hgc => {
                 self.writer = Some(0);
                 Ok(())
@@ -424,8 +1639,91 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
+        match node {
+            GraphicsNode::SysmemControl(scanout) if flags == O_RDWR => {
+                if scanout && (self.scanout_active() || !self.display.graphics_mode()) {
+                    return Err(EBUSY);
+                }
+                let id = self.sysmem()?.open_control(process, scanout)?;
+                if scanout {
+                    self.scanout = Some(id);
+                    self.writer_process = Some(process);
+                }
+                return Ok(GraphicsNode::SysmemLease { id, scanout });
+            }
+            GraphicsNode::SysmemBuffer(id) if matches!(flags, O_RDONLY | O_RDWR) => {
+                self.sysmem()?.open(id, process)?;
+                return Ok(node);
+            }
+            _ => (),
+        }
         if let GraphicsNode::Standard(node) = node {
             return self.standard.open_io(node, flags, process).map(GraphicsNode::Standard);
+        }
+        if node == GraphicsNode::GreSession && flags == O_RDONLY && process != 0 {
+            if self.gpi_fonts.is_none() || self.gre_segments.is_none() {
+                return Err(ENOENT);
+            }
+            let entry = self.gre_registrations.iter_mut().find(|entry| entry.is_none()).ok_or(ENOSPC)?;
+            let id = self.next_gre_registration;
+            self.next_gre_registration = id.checked_add(1).ok_or(crate::EOVERFLOW)?;
+            *entry = Some((process, id));
+            return Ok(GraphicsNode::GreRegistration { process, id });
+        }
+        if matches!(node, GraphicsNode::GreSegmentControl | GraphicsNode::GreSegment(_)) {
+            if !self.gre_registrations.iter().flatten().any(|&(pid, _)| pid == process) {
+                return Err(EACCES);
+            }
+            return match node {
+                GraphicsNode::GreSegmentControl if flags == O_RDWR => self.gre_segment_storage()?.open_control(process)
+                    .map(GraphicsNode::GreSegmentAllocation),
+                GraphicsNode::GreSegment(id) if matches!(flags, O_RDONLY | O_RDWR) => {
+                    self.gre_segment_storage()?.open(id, process)?;
+                    Ok(node)
+                }
+                _ => Err(EACCES),
+            };
+        }
+        if node == GraphicsNode::UserPointer && flags == O_WRONLY {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::PointerWrite { process, registration });
+        }
+        if node == GraphicsNode::TimerControl && matches!(flags, O_WRONLY | O_RDWR) {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            let reply = if flags == O_RDWR {
+                let slot = self.timer_replies.iter().position(|&entry| entry == TimerReply::Free).ok_or(ENOSPC)?;
+                self.timer_replies[slot] = TimerReply::Waiting;
+                Some(slot as u8)
+            } else {
+                None
+            };
+            return Ok(GraphicsNode::TimerUpdate { process, registration, reply });
+        }
+        if node == GraphicsNode::WindowCapture && flags == O_RDONLY {
+            return Ok(GraphicsNode::CaptureWatch(self.windows.capture()));
+        }
+        if node == GraphicsNode::CaretBlinkTime && flags == O_RDONLY {
+            return Ok(GraphicsNode::CaretBlinkWatch(self.caret_blink_revision, self.windows.caret()));
+        }
+        if node == GraphicsNode::WindowCaret && flags == O_WRONLY {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::UpdateCaretOwner { process, registration });
+        }
+        if node == GraphicsNode::Control && flags == O_WRONLY {
+            return Ok(GraphicsNode::ControlWriter(process));
+        }
+        if node == GraphicsNode::Control && flags == O_RDWR {
+            if self.resume != DisplayResume::Closed {
+                return Err(EBUSY);
+            }
+            self.resume = DisplayResume::Open;
+            return Ok(GraphicsNode::ControlResume);
+        }
+        if node == GraphicsNode::FindWindow && flags == O_RDWR {
+            return self.window_find.open().map(GraphicsNode::FindWindowOpen);
+        }
+        if node == GraphicsNode::FindWindow && flags == O_WRONLY && process != 0 {
+            return Ok(GraphicsNode::FindWindowClasses(process));
         }
         if node == GraphicsNode::MessageControl && flags == O_RDWR {
             let slot = self.messages.as_mut().ok_or(ENOENT)?.open()?;
@@ -443,11 +1741,53 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         if node == GraphicsNode::WindowIdentity {
             return match flags {
-                O_RDONLY => self.windows.reserve(process).map(GraphicsNode::WindowRead),
+                O_RDONLY if self.session_ended => Err(EBADF),
+                O_RDONLY => self.reserve_window(process).map(GraphicsNode::WindowRead),
                 O_WRONLY if process != 0 => Ok(GraphicsNode::WindowRelease(process)),
                 O_WRONLY => Err(EPERM),
                 _ => Err(EACCES),
             };
+        }
+        if node == GraphicsNode::TopLevelWindows && flags == O_WRONLY {
+            if process == 0 {
+                return Err(EPERM);
+            }
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::UpdateTopLevelWindows { process, registration });
+        }
+        if matches!(node, GraphicsNode::SystemMenuFlags | GraphicsNode::SystemMenuItems) && flags == O_WRONLY {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::SystemMenuWriter { process, registration, items: node == GraphicsNode::SystemMenuItems });
+        }
+        if let GraphicsNode::SystemMenuOrder(child) = node {
+            if matches!(flags, O_WRONLY | O_RDWR) {
+                let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+                let reply = if flags == O_RDWR {
+                    let slot = self.exchange_replies.iter().position(|&entry| entry == ExchangeReply::Free).ok_or(ENOSPC)?;
+                    self.exchange_replies[slot] = ExchangeReply::Waiting;
+                    Some(slot as u8)
+                } else {
+                    None
+                };
+                return Ok(GraphicsNode::SystemMenuOrderWriter { child, process, registration, reply });
+            }
+        }
+        if node == GraphicsNode::SystemMenuCommands && flags == O_WRONLY {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::SystemMenuCommandWriter { process, registration });
+        }
+        if matches!(node, GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::WindowSystemModal) && flags == O_RDWR {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            let slot = self.exchange_replies.iter().position(|&entry| entry == ExchangeReply::Free).ok_or(ENOSPC)?;
+            self.exchange_replies[slot] = ExchangeReply::Waiting;
+            if node == GraphicsNode::WindowSystemModal {
+                return Ok(GraphicsNode::SystemModalExchange { process, registration, slot: slot as u8 });
+            }
+            return Ok(GraphicsNode::InputOwnerExchange { process, registration, capture: node == GraphicsNode::WindowCapture, slot: slot as u8 });
+        }
+        if matches!(node, GraphicsNode::WindowFocus | GraphicsNode::WindowCapture) && flags == O_WRONLY {
+            let registration = self.windows.first_published(process).ok_or(ENOENT)?;
+            return Ok(GraphicsNode::UpdateInputOwner { process, registration, capture: node == GraphicsNode::WindowCapture });
         }
         if node == GraphicsNode::UserEvent {
             if process == 0 {
@@ -458,9 +1798,33 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let lease = self.windows.first_published(process).ok_or(ENOENT)?;
                     Ok(GraphicsNode::EventRead { process, lease })
                 }
-                O_WRONLY => Ok(GraphicsNode::EventPost),
+                O_WRONLY => Ok(GraphicsNode::EventPost { process, registration: self.windows.first_published(process) }),
                 _ => Err(EACCES),
             };
+        }
+        if matches!(node, GraphicsNode::UserKeyboard | GraphicsNode::UserInput) {
+            return match flags {
+                O_RDONLY => {
+                    let registration = self.windows.process_registration(process).ok_or(ENOENT)?;
+                    Ok(GraphicsNode::InputRead { process, registration, keys_only: node == GraphicsNode::UserKeyboard })
+                }
+                O_WRONLY if node == GraphicsNode::UserInput => Err(EACCES),
+                O_WRONLY if process != 0 && self.writer_process == Some(process) => {
+                    Ok(GraphicsNode::KeyWrite(process))
+                }
+                O_WRONLY => Err(EPERM),
+                _ => Err(EACCES),
+            };
+        }
+        #[cfg(test)]
+        if node == GraphicsNode::ChildLayer {
+            if flags != O_WRONLY {
+                return Err(EACCES);
+            }
+            if !self.display.graphics_mode() || self.writer.is_none() {
+                return Err(EBADF);
+            }
+            return self.child_layers.as_mut().ok_or(ENOENT)?.open(process).map(GraphicsNode::ChildLayerWriter);
         }
         if node == GraphicsNode::UserSend {
             if process == 0 {
@@ -474,18 +1838,120 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 _ => Err(EACCES),
             };
         }
+        if node == GraphicsNode::PrinterControl(None) {
+            if flags != O_WRONLY {
+                return Err(EACCES);
+            }
+            if self.parallel.as_ref().and_then(|port| port.owner) != Some(process) {
+                return Err(EPERM);
+            }
+            return Ok(GraphicsNode::PrinterControl(Some(process)));
+        }
         self.open(node, flags)?;
+        #[cfg(test)]
+        if node == GraphicsNode::Hgc {
+            self.writer_process = Some(process);
+        }
+        if node == GraphicsNode::Printer {
+            self.parallel.as_mut().unwrap().owner = Some(process);
+        }
         Ok(node)
+    }
+
+    fn shared_extent(&mut self, node: Self::Node, _: bool, _: bool) -> Result<crate::SharedExtent, u32> {
+        if let GraphicsNode::SysmemBuffer(id) = node {
+            return self.sysmem()?.extent(id);
+        }
+        let GraphicsNode::GreSegment(id) = node else { return Err(crate::ENOTSUP); };
+        self.gre_segment_storage()?.extent(id)
+    }
+
+    fn write_extent(&mut self, node: Self::Node, _: core::ops::Range<u32>) -> Result<(), u32> {
+        self.sync(node, true)
+    }
+
+    fn sync(&mut self, node: Self::Node, _: bool) -> Result<(), u32> {
+        if let GraphicsNode::SysmemBuffer(id) = node {
+            return self.sysmem()?.size(id).map(|_| ());
+        }
+        let GraphicsNode::GreSegment(id) = node else { return Err(crate::ENOSYS); };
+        self.gre_segment_storage()?.size(id).map(|_| ()).ok_or(ENOENT)
     }
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::FontCatalog => {
-                Ok(self.fonts.as_ref().ok_or(ENOENT)?.read(offset, output))
+            GraphicsNode::SysmemLease { id, .. } => self.sysmem()?.info(id, offset, output),
+            GraphicsNode::SysmemBuffer(id) => self.sysmem()?.read(id, offset, output),
+            GraphicsNode::GreSegmentAllocation(id) => self.gre_segment_storage()?.read_control(id, offset, output),
+            GraphicsNode::SystemMenuTree(id) => {
+                let tree = self.system_menu_order.payload(id).ok_or(ENOENT)?;
+                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(tree.len());
+                let count = output.len().min(tree.len() - start);
+                tree.read(start, &mut output[..count]);
+                Ok(count)
+            }
+            GraphicsNode::GreSegment(id) => self.gre_segment_storage()?.read(id, offset, output),
+            GraphicsNode::GreRegistration { process, id } => {
+                if !self.gre_registrations.contains(&Some((process, id))) {
+                    return Err(ENOENT);
+                }
+                let bytes = process.to_le_bytes();
+                let start = offset.min(bytes.len() as u64) as usize;
+                let count = output.len().min(bytes.len() - start);
+                output[..count].copy_from_slice(&bytes[start..start + count]);
+                Ok(count)
+            }
+            GraphicsNode::ControlResume => {
+                let Some(byte) = output.first_mut().filter(|_| offset == 1) else {
+                    return Ok(0);
+                };
+                *byte = match self.resume {
+                    DisplayResume::Pending => {
+                        self.write(GraphicsNode::Control, 0, &[HgcControl::Graphics as u8])?;
+                        let flags = self.physical_keyboard.bios_flags();
+                        self.resume = DisplayResume::Complete(flags);
+                        flags
+                    }
+                    DisplayResume::Complete(flags) => flags,
+                    _ => return Err(EINVAL),
+                };
+                Ok(1)
+            }
+            GraphicsNode::UserKeyboardState => match (offset, output.first_mut()) {
+                (0, Some(byte)) => {
+                    *byte = self.physical_keyboard.bios_flags();
+                    if let Some(scans) = output.get_mut(1..3) {
+                        scans.copy_from_slice(&self.modifier_scans);
+                        Ok(3)
+                    } else {
+                        Ok(1)
+                    }
+                }
+                _ => Ok(0),
+            },
+            GraphicsNode::UserPointer if offset == 0 => {
+                let include_presence = output.len() >= 17;
+                let len = if output.len() >= 16 { 16 } else { 8 };
+                let record = output.get_mut(..len).ok_or(EINVAL)?;
+                for (field, value) in record.chunks_exact_mut(4).zip(
+                    self.pointer.into_iter().chain(self.routed_pointer),
+                ) {
+                    field.copy_from_slice(&value.to_le_bytes());
+                }
+                if include_presence {
+                    output[16] = u8::from(self.display.mouse_present());
+                    return Ok(17);
+                }
+                Ok(len)
+            }
+            GraphicsNode::UserPointer => Ok(0),
+            GraphicsNode::FontReference(_) => Ok(0),
+            GraphicsNode::FontCatalog { os2 } => {
+                Ok(self.font_session(os2)?.read(offset, output))
             }
             GraphicsNode::Standard(node) => self.standard.read(node, offset, output),
             GraphicsNode::MessageOpen(slot) => {
-                self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output)
+                self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output, &self.windows)
             }
             GraphicsNode::ClipboardStream { slot, .. } => self.clipboard.as_mut().ok_or(ENOENT)?.read(slot, offset, output),
             GraphicsNode::ClipboardInfo => self.clipboard.as_ref().ok_or(ENOENT)?.read_info(offset, output),
@@ -493,36 +1959,259 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.read(index, offset, output),
             GraphicsNode::WindowRead(id) if offset == 0 => {
                 let result = output.get_mut(..4).ok_or(EINVAL)?;
+                let origin = if self.session_timer_origin.is_none() {
+                    self.timer_clock.map(|clock| clock()).transpose()?
+                } else {
+                    self.session_timer_origin
+                };
                 self.windows.publish(id)?;
+                self.session_timer_origin = origin;
                 result.copy_from_slice(&id.to_le_bytes());
                 Ok(4)
             }
             GraphicsNode::WindowRead(_) => Ok(0),
+            GraphicsNode::TopLevelWindows if offset == 0 => self.read_top_level(output),
+            GraphicsNode::TopLevelWindows => Ok(0),
+            GraphicsNode::LayoutCounts if offset == 0 => self.read_layout_counts(output),
+            GraphicsNode::LayoutCounts => Ok(0),
+            GraphicsNode::SystemMenuOrder(child) if offset == 0 => {
+                let mut len = 0;
+                for entry in self.system_menu_order.entries[usize::from(child)].iter().flatten() {
+                    let slot = entry.id as usize;
+                    let next = len + SYSTEM_MENU_ORDER_RECORD_BYTES;
+                    let record = output.get_mut(len..next).ok_or(EINVAL)?;
+                    record.fill(0);
+                    record[..4].copy_from_slice(&entry.id.to_le_bytes());
+                    let (flags, kind, label) = if let Some(item) = &entry.item {
+                        (item.flags, Some(item.kind), Some(&item.label[..usize::from(item.label_len)]))
+                    } else {
+                        let kind = self.system_menu_commands[slot].map(|(tag, id)| {
+                            let [a, b, c, d] = id.to_le_bytes();
+                            [tag, a, b, c, d]
+                        });
+                        let label = self.system_menu_labels[slot].as_ref()
+                            .map(|(label, len)| &label[..usize::from(*len)]);
+                        (self.system_menu_flags[slot], kind, label)
+                    };
+                    record[4..8].copy_from_slice(&flags.to_le_bytes());
+                    if let Some(label) = label {
+                        record[8] = label.len() as u8;
+                        record[9..9 + label.len()].copy_from_slice(label);
+                    } else {
+                        record[8] = u8::MAX;
+                    }
+                    if let Some(kind) = kind {
+                        record[105..].copy_from_slice(&kind);
+                    }
+                    len = next;
+                }
+                Ok(len)
+            }
+            GraphicsNode::SystemMenuOrder(_) => Ok(0),
+            GraphicsNode::SystemMenuFlags if offset == 0 => {
+                let size = SYSTEM_MENU_FLAG_COUNT * 4;
+                let output = output.get_mut(..size).ok_or(EINVAL)?;
+                for (field, flags) in output.chunks_exact_mut(4).zip(self.system_menu_flags) {
+                    field.copy_from_slice(&flags.to_le_bytes());
+                }
+                Ok(size)
+            }
+            GraphicsNode::SystemMenuFlags => Ok(0),
+            GraphicsNode::SystemMenuItems | GraphicsNode::SystemMenuCommands if offset == 0 => {
+                const ITEM_BYTES: usize = 5 + SYSTEM_MENU_LABEL_BYTES;
+                let record_bytes = ITEM_BYTES + 5 * usize::from(node == GraphicsNode::SystemMenuCommands);
+                let size = record_bytes * SYSTEM_MENU_FLAG_COUNT;
+                let output = output.get_mut(..size).ok_or(EINVAL)?;
+                for (slot, record) in output.chunks_exact_mut(record_bytes).enumerate() {
+                    record[..4].copy_from_slice(&self.system_menu_flags[slot].to_le_bytes());
+                    record[4..].fill(0);
+                    if self.removed_system_items[slot] {
+                        record[4] = 0xfe;
+                    } else if let Some((label, len)) = self.system_menu_labels[slot] {
+                        record[4] = len;
+                        record[5..5 + usize::from(len)].copy_from_slice(&label[..usize::from(len)]);
+                    } else {
+                        record[4] = u8::MAX;
+                    }
+                    if node == GraphicsNode::SystemMenuCommands {
+                        if let Some((tag, id)) = self.system_menu_commands[slot] {
+                            record[ITEM_BYTES] = tag;
+                            record[ITEM_BYTES + 1..].copy_from_slice(&id.to_le_bytes());
+                        }
+                    }
+                }
+                Ok(size)
+            }
+            GraphicsNode::SystemMenuItems | GraphicsNode::SystemMenuCommands => Ok(0),
+            GraphicsNode::MouseSwap if offset == 0 => {
+                output.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&self.mouse_button_swap.to_le_bytes());
+                Ok(4)
+            }
+            GraphicsNode::MouseSwap => Ok(0),
+            GraphicsNode::DoubleClickTime if offset == 0 => {
+                output.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&self.double_click_time.to_le_bytes());
+                Ok(4)
+            }
+            GraphicsNode::DoubleClickTime => Ok(0),
+            GraphicsNode::CaretBlinkWatch(..) if offset == 0 => {
+                let record = output.get_mut(..USER_CARET_BLINK_BYTES).ok_or(EINVAL)?;
+                record[..4].copy_from_slice(&self.caret_blink_revision.to_le_bytes());
+                record[4..8].copy_from_slice(&self.caret_blink_time.to_le_bytes());
+                record[8..12].copy_from_slice(&self.caret_blink_changed_at.to_le_bytes());
+                let (process, window) = self.windows.caret().unwrap_or_default();
+                record[12..16].copy_from_slice(&process.to_le_bytes());
+                record[16..].copy_from_slice(&window.to_le_bytes());
+                Ok(record.len())
+            }
+            GraphicsNode::CaretBlinkWatch(..) => Ok(0),
+            GraphicsNode::WindowCaret if offset == 0 => {
+                let record = output.get_mut(..8).ok_or(EINVAL)?;
+                let [x, y] = self.windows.caret_position();
+                record[..4].copy_from_slice(&x.to_le_bytes());
+                record[4..].copy_from_slice(&y.to_le_bytes());
+                Ok(record.len())
+            }
+            GraphicsNode::WindowCaret => Ok(0),
+            GraphicsNode::UserTimer if offset == 0 => {
+                let record = output.get_mut(..USER_TIMER_CLOCK_BYTES).ok_or(EINVAL)?;
+                let origin = self.session_timer_origin.ok_or(ENOENT)?;
+                let now = self.timer_clock.ok_or(ENOENT)?()?;
+                record[..8].copy_from_slice(&origin.to_le_bytes());
+                record[8..].copy_from_slice(&now.to_le_bytes());
+                Ok(record.len())
+            }
+            GraphicsNode::UserTimer => Ok(0),
+            GraphicsNode::TimerControl if offset == 0 => {
+                output.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&self.timers.occupied().to_le_bytes());
+                Ok(4)
+            }
+            GraphicsNode::TimerControl => Ok(0),
+            GraphicsNode::TimerUpdate { process, registration, reply: Some(slot) } => {
+                self.check_registration(process, registration)?;
+                let TimerReply::Ready(boundary) = self.timer_replies[slot as usize] else { return Err(EAGAIN) };
+                let bytes = boundary.to_le_bytes();
+                let start = offset.checked_sub(USER_TIMER_UPDATE_BYTES as u64).ok_or(EINVAL)?;
+                let remaining = &bytes[start.min(bytes.len() as u64) as usize..];
+                let size = remaining.len().min(output.len());
+                output[..size].copy_from_slice(&remaining[..size]);
+                Ok(size)
+            }
+            GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::WindowSystemModal if offset == 0 => {
+                let result = output.get_mut(..8).ok_or(EINVAL)?;
+                let owner = match node {
+                    GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) => self.windows.capture(),
+                    GraphicsNode::WindowSystemModal => self.windows.system_modal(),
+                    _ => self.windows.focus(),
+                };
+                let (process, id) = owner.unwrap_or_default();
+                result[..4].copy_from_slice(&process.to_le_bytes());
+                result[4..].copy_from_slice(&id.to_le_bytes());
+                Ok(result.len())
+            }
+            GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::WindowSystemModal => Ok(0),
+            GraphicsNode::InputOwnerExchange { process, registration, slot, .. }
+            | GraphicsNode::SystemModalExchange { process, registration, slot }
+            | GraphicsNode::SystemMenuOrderWriter { process, registration, reply: Some(slot), .. } => {
+                self.check_registration(process, registration)?;
+                let ExchangeReply::Ready { values: (first, second), request_bytes } = self.exchange_replies[slot as usize] else {
+                    return Err(EAGAIN);
+                };
+                let mut reply = [0; 8];
+                reply[..4].copy_from_slice(&first.to_le_bytes());
+                reply[4..].copy_from_slice(&second.to_le_bytes());
+                let start = offset.checked_sub(u64::from(request_bytes)).ok_or(EINVAL)?;
+                let remaining = &reply[start.min(reply.len() as u64) as usize..];
+                let len = remaining.len().min(output.len());
+                output[..len].copy_from_slice(&remaining[..len]);
+                Ok(len)
+            }
+            GraphicsNode::FindWindowOpen(slot) => self.window_find.read(slot, offset, output, &self.windows),
             GraphicsNode::EventRead { process, lease } => {
                 self.check_registration(process, lease)?;
-                let result = output.get_mut(..POSTED_USER_MESSAGE_BYTES).ok_or(EINVAL)?;
-                result.copy_from_slice(&self.events.take(process)?.to_bytes());
+                // Keep the minimum read size independent of queue contents.
+                output.get(..crate::ninep::POSTED_USER_MESSAGE_BYTES).ok_or(EINVAL)?;
+                self.events.read(process, output)
+            }
+            GraphicsNode::InputRead { process, registration, keys_only } => {
+                self.check_input_registration(process, registration)?;
+                let result = output.get_mut(..SESSION_KEY_BYTES).ok_or(EINVAL)?;
+                let input = self.input.take_for_delivery(process, keys_only, |pointer| {
+                    pointer.capture = self.windows.capture()
+                        .filter(|&(owner, _)| owner == process)
+                        .map_or(0, |(_, id)| id);
+                    if pointer.capture != 0 {
+                        pointer.target = 0;
+                        pointer.target_subtree = false;
+                    }
+                    self.windows.pointer_slot(process, pointer.target)
+                })?;
+                result.copy_from_slice(&input.to_bytes());
                 Ok(result.len())
             }
             GraphicsNode::SentRead { process, registration } => {
                 self.check_registration(process, registration)?;
-                let record = output.get_mut(..USER_CALL_BYTES).ok_or(EINVAL)?;
-                let (token, message) = self.calls.receive(process)?;
-                record[..4].copy_from_slice(&token.to_le_bytes());
-                record[4..].copy_from_slice(&message.to_bytes());
-                Ok(record.len())
+                if output.len() < USER_CALL_BYTES {
+                    return Err(EINVAL);
+                }
+                if let Some(message) = self.windows.take_dialog_recovery(process)
+                    .or_else(|| self.windows.take_orphan_notice(process))
+                    .or_else(|| self.windows.take_popup_owner_visibility(process))
+                {
+                    output[..4].fill(0);
+                    output[4..USER_CALL_BYTES].copy_from_slice(&message.to_bytes());
+                    return Ok(USER_CALL_BYTES);
+                }
+                if let Some((message, bounds)) = self.windows.take_parent_client_notice(
+                    process, output.len() >= USER_CALL_BYTES + USER_WINDOW_RECT_BYTES,
+                )? {
+                    output[..4].fill(0);
+                    output[4..USER_CALL_BYTES].copy_from_slice(&message.to_bytes());
+                    for (field, value) in output[USER_CALL_BYTES..][..USER_WINDOW_RECT_BYTES]
+                        .chunks_exact_mut(4).zip(bounds)
+                    {
+                        field.copy_from_slice(&value.to_le_bytes());
+                    }
+                    return Ok(USER_CALL_BYTES + USER_WINDOW_RECT_BYTES);
+                }
+                let (token, message, text) = self.calls.receive(process, output.len())?;
+                output[..4].copy_from_slice(&token.to_le_bytes());
+                let start = 4 + message.write(&mut output[4..]);
+                let end = start + text.len();
+                output[start..end].copy_from_slice(text);
+                Ok(end)
             }
             GraphicsNode::SentCall(slot) => {
                 let (process, registration) = self.calls.sender(slot)?;
                 self.check_registration(process, registration)?;
+                if offset != USER_CLIPBOARD_SIZE_BYTES as u64 {
+                    if let Some(paint) = self.calls.clipboard_paint_result(slot) {
+                        let header_end = (USER_CLIPBOARD_SIZE_BYTES + USER_CLIPBOARD_PAINT_RESULT_BYTES) as u64;
+                        let start = usize::try_from(offset.checked_sub(header_end).ok_or(EINVAL)?)
+                            .map_err(|_| EINVAL)?;
+                        let remain = paint.get(start..).unwrap_or_default();
+                        let count = output.len().min(remain.len());
+                        output[..count].copy_from_slice(&remain[..count]);
+                        return Ok(count);
+                    }
+                }
                 let record = output.get_mut(..self.calls.result_size(slot)).ok_or(EINVAL)?;
                 match self.calls.result(slot)? {
                     CallResult::Returned(errno, result) => {
-                        debug_assert_eq!(record.len(), USER_RESULT_BYTES);
-                        record[..4].copy_from_slice(&errno.to_le_bytes());
-                        record[4..].copy_from_slice(&result.to_le_bytes());
+                        let (header, extra) = record.split_at_mut(USER_RESULT_BYTES);
+                        header[..4].copy_from_slice(&errno.to_le_bytes());
+                        header[4..].copy_from_slice(&result.to_le_bytes());
+                        if let Some(paint) = self.calls.clipboard_paint_result(slot) {
+                            extra.copy_from_slice(&(paint.len() as u32).to_le_bytes());
+                        } else {
+                            extra.copy_from_slice(self.calls.reply_payload(slot));
+                            if errno == 0 && extra.len() == 12 && offset == USER_MESSAGE_BYTES as u64 {
+                                if let Some((caller, token, target)) = self.calls.dialog_suspend(slot) {
+                                    self.windows.resolve_dialog_suspend(caller, token, target, true);
+                                }
+                            }
+                        }
                     }
-                    CallResult::Local(message) => record.copy_from_slice(&message.to_bytes()),
+                    CallResult::Local(message) => return Ok(message.write(record)),
                 }
                 Ok(record.len())
             }
@@ -531,30 +2220,621 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        if let GraphicsNode::SysmemBuffer(id) = node {
+            return self.sysmem()?.write(id, offset, bytes);
+        }
+        if let GraphicsNode::SysmemLease { id, .. } = node {
+            use crate::sysmem::{self, Constraints};
+            match bytes.split_first() {
+                Some((&sysmem::CREATE, request)) if offset == 0 => {
+                    let mut display = Constraints::exact(sysmem::MONO1 | sysmem::NV12 | sysmem::XRGB8888,
+                        HGC_WIDTH as u32, HGC_HEIGHT as u32, 1);
+                    display.count.1 = 8;
+                    self.sysmem()?.create(id, request, display)?;
+                }
+                Some((&sysmem::PRESENT, index)) if offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    let [index] = sysmem::words(index)?;
+                    self.present_sysmem(id, index)?;
+                }
+                Some((&sysmem::PRESENT_LAYER, header)) if offset >= (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 => {
+                    if self.scanout.is_none() || !self.display.graphics_mode() {
+                        return Err(EBADF);
+                    }
+                    let (owner, ram, layout) = self.video_buffers.as_ref().ok_or(ENOENT)?.layer(id)?;
+                    let changed = self.child_layers.as_mut().ok_or(ENOENT)?
+                        .submit(owner, header, ram, layout, &self.windows)?;
+                    if changed {
+                        self.redraw_child_layers(true);
+                    }
+                }
+                _ => return Err(EINVAL),
+            }
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::SystemMenuOrderWriter { child, process, registration, reply } = node {
+            self.check_registration(process, registration)?;
+            if let Some(slot) = reply.map(usize::from) {
+                if self.exchange_replies[slot] != ExchangeReply::Waiting {
+                    return Err(EINVAL);
+                }
+                if let Some(upload) = self.system_menu_uploads[slot].as_mut() {
+                    let len = upload.request.len();
+                    if offset != (SYSTEM_MENU_UPLOAD_HEADER + upload.written) as u64
+                        || bytes.is_empty() || bytes.len() > len - upload.written
+                    {
+                        return Err(EINVAL);
+                    }
+                    upload.request.write(upload.written, bytes);
+                    upload.written += bytes.len();
+                    if upload.written == len {
+                        let mut upload = self.system_menu_uploads[slot].take().unwrap();
+                        // The staging allocation was never published or mapped into another task.
+                        let request = unsafe { upload.request.unpublished_bytes(len) };
+                        let values = self.commit_system_menu_order(child, request)?;
+                        self.exchange_replies[slot] = ExchangeReply::Ready {
+                            values, request_bytes: (SYSTEM_MENU_UPLOAD_HEADER + len) as u32,
+                        };
+                    }
+                    return Ok(bytes.len());
+                }
+                if offset == 0 && bytes.first() == Some(&USER_SYSTEM_MENU_UPLOAD) {
+                    let &[_, a, b, c, d] = bytes else { return Err(EINVAL) };
+                    let len = u32::from_le_bytes([a, b, c, d]) as usize;
+                    if !(USER_SYSTEM_MENU_MAX_WRITE + 1..=SYSTEM_MENU_MAX_REQUEST).contains(&len) {
+                        return Err(EINVAL);
+                    }
+                    let request = self.system_menu_order.allocate_payload.ok_or(crate::ENOTSUP)?(len)?;
+                    self.system_menu_uploads[slot] = Some(SystemMenuUpload { request, written: 0 });
+                    return Ok(bytes.len());
+                }
+            }
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let values = self.commit_system_menu_order(child, bytes)?;
+            if let Some(slot) = reply {
+                self.exchange_replies[slot as usize] = ExchangeReply::Ready {
+                    values, request_bytes: bytes.len() as u32,
+                };
+            }
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::SystemMenuWriter { process, registration, .. }
+            | GraphicsNode::SystemMenuCommandWriter { process, registration } = node
+        {
+            self.check_registration(process, registration)?;
+            let (header, payload) = bytes.split_at_checked(12).ok_or(EINVAL)?;
+            let ([index, previous, next], []) = header.as_chunks::<4>() else { return Err(EINVAL) };
+            let [index, previous, next] = [*index, *previous, *next].map(u32::from_le_bytes);
+            let remove = index & USER_SYSTEM_MENU_REMOVE != 0;
+            let slot = (index & !USER_SYSTEM_MENU_REMOVE) as usize;
+            let legacy_items = matches!(node, GraphicsNode::SystemMenuWriter { items: true, .. });
+            let (command, label) = if matches!(node, GraphicsNode::SystemMenuCommandWriter { .. }) {
+                let (kinds, label) = payload.split_at_checked(10).ok_or(EINVAL)?;
+                let expected = if matches!(kinds[0], 4..=6) {
+                    let id = u32::from_le_bytes(kinds[1..5].try_into().unwrap());
+                    if id == 0 { return Err(EINVAL); }
+                    Some((kinds[0], id))
+                } else {
+                    decode_system_menu_command(&kinds[..5])?
+                };
+                let replacement = decode_system_menu_command(&kinds[5..])?.ok_or(EINVAL)?;
+                if replacement.0 != 1 && (!label.is_empty() || next != 2) {
+                    return Err(EINVAL);
+                }
+                (Some((expected, replacement)), label)
+            } else {
+                (None, payload)
+            };
+            if offset != 0 || (previous | next) & !SYSTEM_MENU_FLAG_MASK != 0
+                || slot >= SYSTEM_MENU_FLAG_COUNT
+                || (remove && (!legacy_items || previous != 0 || next != 0 || !label.is_empty()))
+                || (!legacy_items && command.is_none() && !label.is_empty())
+                || label.len() > SYSTEM_MENU_LABEL_BYTES || label.contains(&0)
+            {
+                return Err(EINVAL);
+            }
+            if remove {
+                self.removed_system_items[slot] = true;
+                if let Some((tag @ 4..=6, id)) = self.system_menu_commands[slot] {
+                    self.system_menu_commands[slot] = None;
+                    let [a, b, c, d] = id.to_le_bytes();
+                    SystemMenuOrder::remove_payload(&mut self.system_menu_order.payloads, [tag, a, b, c, d]);
+                }
+                self.system_menu_order.remove_builtin(slot);
+                return Ok(bytes.len());
+            }
+            if self.removed_system_items[slot] {
+                return Err(ENOENT);
+            }
+            if legacy_items && !label.is_empty()
+                && self.system_menu_commands[slot].is_some_and(|(tag, _)| matches!(tag, 2 | 3 | 5 | 6))
+            {
+                return Err(EINVAL);
+            }
+            if self.system_menu_flags[slot] != previous
+                || command.is_some_and(|(expected, _)| self.system_menu_commands[slot] != expected)
+            {
+                return Err(crate::EAGAIN);
+            }
+            self.system_menu_flags[slot] = next;
+            if let Some((expected, replacement)) = command {
+                if let Some((tag @ 4..=6, id)) = expected {
+                    let [a, b, c, d] = id.to_le_bytes();
+                    SystemMenuOrder::remove_payload(&mut self.system_menu_order.payloads, [tag, a, b, c, d]);
+                }
+                self.system_menu_commands[slot] = Some(replacement);
+            }
+            if legacy_items || command.is_some() {
+                let mut name = [0; SYSTEM_MENU_LABEL_BYTES];
+                name[..label.len()].copy_from_slice(label);
+                self.system_menu_labels[slot] = Some((name, label.len() as u8));
+            }
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::GreSegmentAllocation(id) = node {
+            let registrations = &self.gre_registrations;
+            return self.gre_segments.as_mut().ok_or(ENOENT)?.write_control(id, offset, bytes, |process| {
+                registrations.iter().flatten().any(|&(pid, _)| pid == process)
+            });
+        }
+        if let GraphicsNode::PointerWrite { process, registration } = node {
+            self.check_registration(process, registration)?;
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            if bytes.len() == 16 {
+                let mut fields = bytes.chunks_exact(4).map(|field| i32::from_le_bytes(field.try_into().unwrap()));
+                let clip = Rect::new(
+                    fields.next().unwrap(), fields.next().unwrap(),
+                    fields.next().unwrap(), fields.next().unwrap(),
+                ).intersection(POINTER_SCREEN);
+                if clip.is_empty() {
+                    return Err(EINVAL);
+                }
+                self.pointer_clip = clip;
+                self.pointer = self.clip_pointer(self.pointer);
+                return Ok(bytes.len());
+            }
+            let [a, b, c, d, e, f, g, h, operation @ ..] = bytes else { return Err(EINVAL) };
+            let x = i32::from_le_bytes([*a, *b, *c, *d]);
+            let y = i32::from_le_bytes([*e, *f, *g, *h]);
+            if !POINTER_SCREEN.contains(dcpu32_gdi::Point::new(x, y)) {
+                return Err(EINVAL);
+            }
+            match operation {
+                [USER_POINTER_MOVE] if self.display.graphics_mode() => {
+                    self.enqueue_hardware_pointer(x as u16, y as u16, 0, self.pointer_buttons)?;
+                    if let Some(move_pointer) = self.pointer_output {
+                        move_pointer(self.pointer[0] as u16, self.pointer[1] as u16);
+                    }
+                }
+                [] | [USER_POINTER_MOVE] => {
+                    self.pointer = self.clip_pointer([x, y]);
+                    self.routed_pointer = self.pointer;
+                }
+                _ => return Err(EINVAL),
+            }
+            return Ok(bytes.len());
+        }
+        if node == GraphicsNode::CaretBlinkTime {
+            if self.session_ended {
+                return Err(EBADF);
+            }
+            let millis = u32::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
+            if offset != 0 || millis > i32::MAX as u32 {
+                return Err(EINVAL);
+            }
+            self.caret_blink_changed_at = ((self.message_clock)()? / 1_000) as u32;
+            self.caret_blink_time = millis;
+            self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
+            return Ok(4);
+        }
+        if node == GraphicsNode::MouseSwap {
+            if self.session_ended {
+                return Err(EBADF);
+            }
+            let (expected, desired) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?;
+            let desired = i32::from_le_bytes(desired.try_into().map_err(|_| EINVAL)?);
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            if i32::from_le_bytes(*expected) != self.mouse_button_swap {
+                return Ok(0);
+            }
+            self.mouse_button_swap = desired;
+            return Ok(8);
+        }
+        if node == GraphicsNode::DoubleClickTime {
+            if self.session_ended {
+                return Err(EBADF);
+            }
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let millis = u32::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
+            self.double_click_time = if millis == 0 { DEFAULT_DOUBLE_CLICK_TIME } else { millis };
+            return Ok(4);
+        }
+        if let GraphicsNode::KeyWrite(owner) = node {
+            if self.writer_process != Some(owner) {
+                return Err(EPERM);
+            }
+            let [key, scan, modifiers] = bytes.as_chunks::<4>().0 else {
+                return Err(EINVAL);
+            };
+            if bytes.len() != 12 {
+                return Err(EINVAL);
+            }
+            let [virtual_key, scan, modifiers] = [*key, *scan, *modifiers].map(u32::from_le_bytes);
+            self.enqueue_key(virtual_key, scan, modifiers, false)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::FindWindowOpen(slot) = node {
+            let layers = self.child_layers.as_deref();
+            return self.window_find.write(slot, offset, bytes, &self.windows, layers, |name| {
+                self.windows.known_property_atom(name)
+                    || self.messages.as_ref().is_some_and(|messages| messages.contains_name(name))
+            });
+        }
+        if let GraphicsNode::FindWindowClasses(process) = node {
+            if self.session_ended {
+                return Err(EBADF);
+            }
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let snapshot = match bytes {
+                [USER_CLASS_SNAPSHOT_CLEAR] => &[][..],
+                [crate::ninep::USER_PROPERTY_ATOM_UPDATE, update @ ..] => {
+                    // Retire stale names before an addition can make the same spelling live again.
+                    if update.first() == Some(&1) {
+                        if let Some(messages) = &mut self.messages {
+                            messages.retain(&self.windows);
+                        }
+                    }
+                    self.windows.update_property_atom(process, update)?;
+                    return Ok(bytes.len());
+                }
+                snapshot => snapshot,
+            };
+            self.windows.replace_classes(process, snapshot)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::UpdateTopLevelWindows { process, registration } = node {
+            self.check_registration(process, registration)?;
+            return self.write_top_level(process, offset, bytes);
+        }
+        if let GraphicsNode::TimerUpdate { process, registration, reply } = node {
+            self.check_registration(process, registration)?;
+            let &[operation, slot, kind, a, b, c, d, e, f, g, h] = bytes else { return Err(EINVAL) };
+            if offset != 0 || operation > 1 || kind > 1 {
+                return Err(EINVAL);
+            }
+            if let Some(slot) = reply {
+                if operation != 0 {
+                    return Err(EINVAL);
+                }
+                if self.timer_replies[slot as usize] != TimerReply::Waiting {
+                    return Err(EBUSY);
+                }
+            }
+            let owner = TimerOwner {
+                process,
+                window: u32::from_le_bytes([a, b, c, d]),
+                id: u32::from_le_bytes([e, f, g, h]),
+                system: kind != 0,
+            };
+            if operation != 0 && owner.system && owner.id == u32::MAX
+                && self.windows.caret() != Some((process, owner.window))
+            {
+                return Err(EPERM);
+            }
+            let matched = self.timers.update(usize::from(slot), owner, operation != 0, |window| self.windows.owns(process, window))?;
+            if let Some(slot) = reply {
+                let boundary = if matched {
+                    u32::BITS - self.timers.occupied().leading_zeros()
+                } else {
+                    USER_TIMER_MISSING
+                };
+                self.timer_replies[slot as usize] = TimerReply::Ready(boundary);
+            }
+            return Ok(USER_TIMER_UPDATE_BYTES);
+        }
+        if let GraphicsNode::UpdateCaretOwner { process, registration } = node {
+            self.check_registration(process, registration)?;
+            let (id, command) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?;
+            let id = u32::from_le_bytes(*id);
+            if offset != 0 || id == 0 {
+                return Err(EINVAL);
+            }
+            match command {
+                [0] => {
+                    if self.windows.caret() == Some((process, id)) {
+                        self.timers.remove_caret(process, id);
+                    }
+                    self.windows.release_caret(process, id);
+                }
+                [kind @ (1 | 2), position @ ..] if position.len() == 8 => {
+                    let position = [
+                        i32::from_le_bytes(position[..4].try_into().unwrap()),
+                        i32::from_le_bytes(position[4..].try_into().unwrap()),
+                    ];
+                    if *kind == 1 {
+                        let previous = self.windows.caret();
+                        self.windows.claim_caret(process, id, position)?;
+                        if let Some((owner, window)) = previous.filter(|&old| old != (process, id)) {
+                            self.timers.remove_caret(owner, window);
+                        }
+                    } else {
+                        self.windows.move_caret(process, id, position)?;
+                    }
+                }
+                _ => return Err(EINVAL),
+            }
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::SystemModalExchange { process, registration, slot } = node {
+            self.check_registration(process, registration)?;
+            let reply = &mut self.exchange_replies[slot as usize];
+            if offset != 0 || *reply != ExchangeReply::Waiting {
+                return Err(EINVAL);
+            }
+            let (first, command) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?;
+            let first = u32::from_le_bytes(*first);
+            let (previous, next_owner) = match command {
+                [active @ (0 | 1)] if first != 0 => {
+                    let previous = self.windows.exchange_system_modal(process, first, *active == 1)?;
+                    (previous, (*active == 1).then_some(process))
+                }
+                [2] if first != 0 => {
+                    let previous = self.windows.activate_system_modal(process, first)?;
+                    (previous, previous.map(|_| process))
+                }
+                [3] if first != 0 => {
+                    let previous = self.windows.enter_dialog_system_modal(process, first)?;
+                    (previous, previous.map(|_| process))
+                }
+                [4] if first != 0 => {
+                    let before = self.windows.system_modal();
+                    let current = self.windows.leave_dialog_system_modal(process, first)?;
+                    (current, current.filter(|&owner| Some(owner) != before).map(|(owner, _)| owner))
+                }
+                command if bytes.len() == USER_SYSTEM_MODAL_REPLACE_BYTES => {
+                    let id = u32::from_le_bytes(command.try_into().map_err(|_| EINVAL)?);
+                    let target = match (first, id) {
+                        (0, 0) => None,
+                        (0, _) | (_, 0) => return Err(EINVAL),
+                        target => Some(target),
+                    };
+                    (self.windows.replace_system_modal(target)?, target.map(|(owner, _)| owner))
+                }
+                command if first != 0 && bytes.len() == USER_SYSTEM_MODAL_TRANSFER_BYTES => {
+                    let [target_process, target_id] = command.as_chunks::<4>().0 else {
+                        return Err(EINVAL);
+                    };
+                    let target = match (u32::from_le_bytes(*target_process), u32::from_le_bytes(*target_id)) {
+                        (0, 0) => None,
+                        (0, _) | (_, 0) => return Err(EINVAL),
+                        target => Some(target),
+                    };
+                    (Some(self.windows.transfer_system_modal((process, first), target)?), target.map(|(owner, _)| owner))
+                }
+                _ => return Err(EINVAL),
+            };
+            if let Some(owner) = next_owner {
+                self.input.retain(|input, offered| offered || input.process() == owner);
+            }
+            *reply = ExchangeReply::Ready { values: previous.unwrap_or_default(), request_bytes: bytes.len() as u32 };
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::InputOwnerExchange { process, registration, capture, slot } = node {
+            self.check_registration(process, registration)?;
+            let (id, command) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?;
+            let id = u32::from_le_bytes(*id);
+            if offset != 0 || id == 0 || self.exchange_replies[slot as usize] != ExchangeReply::Waiting {
+                return Err(EINVAL);
+            }
+            let previous = if capture {
+                if !command.is_empty() {
+                    return Err(EINVAL);
+                }
+                let previous = self.windows.capture();
+                self.windows.update_capture(process, id, true)?;
+                previous
+            } else {
+                let active = match command {
+                    [0] => false,
+                    [1] => true,
+                    _ => return Err(EINVAL),
+                };
+                let previous = self.windows.focus();
+                self.windows.update_focus(process, id, active)?;
+                previous.filter(|&owner| active || owner == (process, id))
+            };
+            self.exchange_replies[slot as usize] = ExchangeReply::Ready { values: previous.unwrap_or_default(), request_bytes: bytes.len() as u32 };
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::UpdateInputOwner { process, registration, capture } = node {
+            self.check_registration(process, registration)?;
+            let (id, command) = bytes.split_first_chunk::<4>().ok_or(EINVAL)?;
+            let id = u32::from_le_bytes(*id);
+            if offset != 0 || id == 0 {
+                return Err(EINVAL);
+            }
+            let active = match command {
+                [0] => false,
+                [2] if capture => {
+                    if self.windows.capture() != Some((process, id)) {
+                        return Ok(0);
+                    }
+                    false
+                }
+                [1] => true,
+                _ => return Err(EINVAL),
+            };
+            if capture {
+                let releasing = !active && self.windows.capture() == Some((process, id));
+                let time = (releasing && self.display.graphics_mode()).then(self.message_clock).transpose()?;
+                self.windows.update_capture(process, id, active)?;
+                if let Some(time) = time {
+                    self.route_pointer(0, time, false)?;
+                }
+            } else {
+                self.windows.update_focus(process, id, active)?;
+            }
+            return Ok(bytes.len());
+        }
         if let GraphicsNode::ClipboardStream { slot, .. } = node {
             let windows = &self.windows;
-            return self.clipboard.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes, |process, id| windows.owns(process, id));
+            let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
+            let previous = clipboard.open_lease();
+            let count = clipboard.write(slot, offset, bytes, |process, id| windows.owns(process, id))?;
+            if let Some(lease) = previous.filter(|lease| clipboard.open_lease() != Some(*lease)) {
+                self.calls.clipboard_closed(lease, None);
+            }
+            return Ok(count);
         }
         if let GraphicsNode::ClipboardViewerEdit(index) = node {
             let owner = self.clipboard.as_ref().ok_or(ENOENT)?.owner_window();
-            return self.viewers.write(index, offset, bytes, &self.windows, &mut self.events, owner, self.message_clock);
+            let clock = self.message_clock;
+            let position = self.routed_pointer;
+            return self.viewers.write(index, offset, bytes, &self.windows, &mut self.events, owner,
+                || Ok(SessionMessageStamp { time_us: clock()?, position }));
+        }
+        #[cfg(test)]
+        if let GraphicsNode::ChildLayerWriter(lease) = node {
+            let (count, changed) = self.child_layers.as_mut().ok_or(EBADF)?
+                .write(lease, offset, bytes, &self.windows)?;
+            if changed {
+                self.redraw_child_layers(true);
+            }
+            return Ok(count);
         }
         if let GraphicsNode::WindowRelease(process) = node {
             if offset != 0 {
                 return Err(EINVAL);
             }
+            if let Some((&kind, records)) = bytes.split_first() {
+                if kind == USER_POINTER_REPLY && bytes.len() % 4 == 1 {
+                    if self.session_ended || !self.display.graphics_mode() {
+                        return Err(EBADF);
+                    }
+                    self.reply_pointer_offer(process, records)?;
+                    return Ok(bytes.len());
+                }
+                if kind == USER_BASE_COVERAGE && bytes.len() % 4 == 1 {
+                    if self.writer_process != Some(process) {
+                        return Err(EPERM);
+                    }
+                    #[cfg(test)]
+                    if self.writer.is_some_and(|offset| offset % HGC_FRAME_BYTES as u64 != 0) {
+                        return Err(EBUSY);
+                    }
+                    self.child_layers.as_mut().ok_or(ENOENT)?
+                        .stage_base_coverage(process, records, &self.windows)?;
+                    return Ok(bytes.len());
+                }
+                if kind == USER_CHILD_RAISE && bytes.len() % 4 == 1 {
+                    let id = u32::from_le_bytes(records.try_into().map_err(|_| EINVAL)?);
+                    self.windows.raise_child(process, id)?;
+                    self.redraw_child_layers(false);
+                    return Ok(bytes.len());
+                }
+                if kind == crate::session_calls::USER_WINDOW_RELATION_UPDATE && bytes.len() == 17 {
+                    let ([id, related_process, related, structural], []) = records.as_chunks::<4>() else {
+                        return Err(EINVAL);
+                    };
+                    let id = u32::from_le_bytes(*id);
+                    let structural = match u32::from_le_bytes(*structural) {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(EINVAL),
+                    };
+                    let previous = self.windows.structural_parent((process, id));
+                    self.windows.replace_window_relation(process, id,
+                        (u32::from_le_bytes(*related_process), u32::from_le_bytes(*related)), structural)?;
+                    self.refresh_window_relation(process, id, previous);
+                    return Ok(bytes.len());
+                }
+                if matches!(kind, crate::session_calls::USER_POPUP_OWNER_UPDATE | crate::session_calls::USER_POPUP_OWNER_VISIBILITY)
+                    && bytes.len() % 4 == 1
+                {
+                    let (words, tail) = records.as_chunks::<4>();
+                    match (kind, words, tail) {
+                        (crate::session_calls::USER_POPUP_OWNER_UPDATE, [popup, owner_process, owner], []) => {
+                            self.windows.set_popup_owner(process, u32::from_le_bytes(*popup),
+                                (u32::from_le_bytes(*owner_process), u32::from_le_bytes(*owner)))?;
+                        }
+                        (crate::session_calls::USER_POPUP_OWNER_VISIBILITY, [owner, show], []) if u32::from_le_bytes(*show) <= 1 => {
+                            self.windows.notify_popup_owner_visibility(process, u32::from_le_bytes(*owner), u32::from_le_bytes(*show) != 0)?;
+                        }
+                        _ => return Err(EINVAL),
+                    }
+                    return Ok(bytes.len());
+                }
+                if bytes.len() % 4 == 1 && matches!(kind, USER_CLIENT_BOUNDS_UPDATE | USER_CHILD_POINTER_BOUNDS_UPDATE) {
+                    self.windows.publish_bounds(process, records, kind == USER_CHILD_POINTER_BOUNDS_UPDATE)?;
+                    self.redraw_child_layers(false);
+                    return Ok(bytes.len());
+                }
+            }
+            let (words, tail) = bytes.as_chunks::<4>();
+            if let ([child, parent_process, parent_id], []) = (words, tail) {
+                let child = u32::from_le_bytes(*child);
+                let previous = self.windows.structural_parent((process, child));
+                self.windows.set_structural_parent(
+                    process, child,
+                    (u32::from_le_bytes(*parent_process), u32::from_le_bytes(*parent_id)),
+                )?;
+                self.refresh_window_relation(process, child, previous);
+                return Ok(bytes.len());
+            }
             let window = u32::from_le_bytes(bytes.try_into().map_err(|_| EINVAL)?);
-            if self.release_window(process, window)? {
+            if self.release_window(process, window, None)? {
                 self.enqueue_clipboard_draw(0);
             }
             return Ok(bytes.len());
         }
-        if node == GraphicsNode::EventPost {
-            let message = SessionMessage::from_bytes(bytes.try_into().map_err(|_| EINVAL)?);
-            // Reserved messages may carry local handles or driver state.
-            if message.id < WM_USER {
-                return Err(EINVAL);
+        if let GraphicsNode::EventPost { process, registration } = node {
+            if let Ok(bytes) = <[u8; USER_POST_QUEUE_BYTES]>::try_from(bytes) {
+                if offset != 0 {
+                    return Err(EINVAL);
+                }
+                self.check_registration(process, registration.ok_or(ENOENT)?)?;
+                let flags = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let capacity = (flags & !USER_POST_QUEUE_RESERVE) as usize;
+                let local = u32::from_le_bytes(bytes[4..].try_into().unwrap()) as usize;
+                if flags & USER_POST_QUEUE_RESERVE != 0 {
+                    self.events.reserve_local(process, capacity, local)?;
+                } else {
+                    self.events.update_queue(process, capacity, local)?;
+                }
+                return Ok(bytes.len());
             }
+            let (header, extension) = bytes.split_at_checked(USER_MESSAGE_BYTES).ok_or(EINVAL)?;
+            let message = SessionMessage::from_bytes(header.try_into().unwrap());
+            let source = if extension.is_empty() {
+                // A window procedure can interpret reserved arguments as local resources.
+                if message.window != 0 && !message.can_post_to_window() {
+                    return Err(EINVAL);
+                }
+                None
+            } else {
+                if !message.can_have_control_source() || message.window == 0
+                    || extension.len() != USER_POST_CONTROL_SOURCE_BYTES
+                {
+                    return Err(EINVAL);
+                }
+                let source = SessionControlSource::from_bytes(extension.try_into().unwrap());
+                self.check_registration(process, registration.ok_or(ENOENT)?)?;
+                if source.process != process || !self.windows.owns(process, source.window)
+                    || self.windows.structural_parent((process, source.window)) != Some((message.process, message.window))
+                {
+                    return Err(EPERM);
+                }
+                Some(source)
+            };
             let exists = if message.window == 0 {
                 self.windows.first_published(message.process).is_some()
             } else {
@@ -563,7 +2843,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             if !exists {
                 return Err(ENOENT);
             }
-            self.events.post(message, (self.message_clock)()?)?;
+            self.events.post_with_source(message, self.message_stamp()?, source)?;
             return Ok(bytes.len());
         }
         if let GraphicsNode::SentCall(slot) = node {
@@ -575,15 +2855,68 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             if offset != 0 {
                 return Err(EINVAL);
             }
-            if bytes.len() == USER_WINDOW_RELEASE_BYTES {
-                let window = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-                let retained = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                if bytes[8..] != USER_WINDOW_RELEASE.to_le_bytes() || window == retained {
+            if let Some(request) = bytes.strip_prefix(&USER_SET_WINDOW_TEXT_PREFIX)
+                .filter(|request| request.len() >= USER_MESSAGE_BYTES)
+            {
+                let (header, text) = request.split_at(USER_MESSAGE_BYTES);
+                let target = SessionMessage::from_bytes(header.try_into().unwrap());
+                if !self.windows.owns(target.process, target.window) {
+                    return Err(ENOENT);
+                }
+                self.calls.initiate_text(slot, target, text)?;
+            } else if bytes.len() == USER_MESSAGE_BYTES + USER_WINDOW_RECT_BYTES {
+                let (header, rectangle) = bytes.split_at(USER_MESSAGE_BYTES);
+                let target = SessionMessage::from_bytes(header.try_into().unwrap());
+                if target.id == crate::session_calls::USER_SIZE_BOX_COMMAND {
+                    if !matches!(target.wparam, 0xf004 | 0xf034) || target.lparam != 0 || rectangle[4..8] != [0; 4] {
+                        return Err(EINVAL);
+                    }
+                    let source = u32::from_le_bytes(rectangle[..4].try_into().unwrap());
+                    let receiver = (target.process, target.window);
+                    if !self.windows.owns(process, source)
+                        || self.windows.structural_parent((process, source)) != Some(receiver)
+                    {
+                        return Err(EPERM);
+                    }
+                    if !self.windows.owns(receiver.0, receiver.1) {
+                        return Err(ENOENT);
+                    }
+                    let mut payload: [u8; USER_WINDOW_RECT_BYTES] = rectangle.try_into().unwrap();
+                    payload[4..8].copy_from_slice(&process.to_le_bytes());
+                    self.calls.initiate_rectangle(slot, target, payload)?;
+                    return Ok(bytes.len());
+                }
+                let valid = match target.id {
+                    USER_SET_EDIT_RECT => target.wparam <= 1,
+                    USER_UPDATE_WINDOW => target.wparam & !USER_UPDATE_FLAGS == 0,
+                    _ => false,
+                };
+                if !valid || target.lparam != 0 {
                     return Err(EINVAL);
                 }
+                if !self.windows.owns(target.process, target.window) {
+                    return Err(ENOENT);
+                }
+                self.calls.initiate_rectangle(slot, target, rectangle.try_into().unwrap())?;
+            } else if matches!(bytes.len(), USER_WINDOW_RELEASE_BYTES | USER_MODAL_WINDOW_RELEASE_BYTES) {
+                let window = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let retained = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                if bytes[8..USER_WINDOW_RELEASE_BYTES] != USER_WINDOW_RELEASE.to_le_bytes() || window == retained {
+                    return Err(EINVAL);
+                }
+                let modal_predecessor = if bytes.len() == USER_MODAL_WINDOW_RELEASE_BYTES {
+                    let owner = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
+                    let id = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+                    if owner == 0 || id == 0 {
+                        return Err(EINVAL);
+                    }
+                    Some((owner, id))
+                } else {
+                    None
+                };
                 self.check_registration(process, retained)?;
                 self.calls.begin_window_release(slot, retained)?;
-                if self.release_window(process, window)? {
+                if self.release_window(process, window, modal_predecessor)? {
                     if let Some(viewer) = self.viewers.chain.head() {
                         self.calls.notify_window_released(slot, SessionMessage {
                             process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: 0, lparam: 0,
@@ -608,9 +2941,39 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 let window = u32::from_le_bytes(bytes[..4].try_into().unwrap());
                 let next = u32::from_le_bytes(bytes[4..].try_into().unwrap());
                 self.change_clipboard_chain(slot, process, window, next)?;
+            } else if let Ok(request) = <[u8; USER_CLIPBOARD_SCROLL_BYTES]>::try_from(bytes) {
+                self.call_clipboard_display(slot, process, request, None)?;
+            } else if bytes.len() == USER_CLIPBOARD_SIZE_BYTES {
+                let (request, rectangle) = bytes.split_at(USER_CLIPBOARD_SCROLL_BYTES);
+                self.call_clipboard_display(slot, process, request.try_into().unwrap(), Some(rectangle.try_into().unwrap()))?;
             } else {
                 let message = self.call_target(process, bytes)?;
-                if bytes.len() == USER_VIEWER_SEND_BYTES {
+                let structural_parent = if message.id == USER_QUERY_WINDOW_PARENT {
+                    self.windows.parent_or_owner((message.process, message.window))
+                } else {
+                    None
+                };
+                if message.id == USER_QUERY_WINDOW_EXISTS {
+                    self.calls.notify(slot, None, 1)?;
+                } else if message.id == USER_QUERY_SESSION_ANCESTOR {
+                    let is_child = self.windows.is_structural_descendant(
+                        (message.lparam as u32, message.wparam), (message.process, message.window),
+                    );
+                    self.calls.notify(slot, None, i32::from(is_child))?;
+                } else if message.id == USER_QUERY_FOREIGN_CHILD {
+                    let child = self.windows.next_foreign_child((message.process, message.window), message.wparam);
+                    self.calls.answer_words(slot, message, child.map_or([0, 0], |(process, id)| [process, id]))?;
+                } else if message.id == USER_QUERY_REFRESH_ROOT {
+                    let root = self.windows.next_foreign_refresh_root(process, message.wparam);
+                    self.calls.answer_words(slot, message, root.map_or([0, 0], |(process, id)| [process, id]))?;
+                } else if let Some((process, id)) = structural_parent {
+                    let (process, id) = if self.windows.owns(process, id) { (process, id) } else { (0, 0) };
+                    if message.wparam == USER_PARENT_IDENTITY {
+                        self.calls.answer_words(slot, message, [process, id])?;
+                    } else {
+                        self.calls.notify(slot, None, if process == message.process { id as i32 } else { 0 })?;
+                    }
+                } else if bytes.len() == USER_VIEWER_SEND_BYTES {
                     self.calls.notify(slot, Some(message), 0)?;
                 } else {
                     self.calls.initiate(slot, message)?;
@@ -620,35 +2983,119 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         if let GraphicsNode::SentReply { process, registration } = node {
             self.check_registration(process, registration)?;
-            if offset != 0 || bytes.len() != USER_REPLY_BYTES {
+            if offset != 0 || bytes.len() < USER_REPLY_BYTES {
                 return Err(EINVAL);
             }
             let [token, errno, value] = core::array::from_fn(|i| {
                 u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            self.calls.reply(process, token, errno, value as i32)?;
+            let payload = &bytes[USER_REPLY_BYTES..];
+            if payload.is_empty() {
+                let (caller, target) = self.calls.reply_context(process, token)?;
+                self.calls.reply(process, token, errno, value as i32)?;
+                if target.id == USER_RESTORE_DIALOG_OWNER && errno == 0 && target.lparam & 2 != 0 {
+                    self.windows.finish_dialog_recovery(caller, target, None);
+                }
+                if target.id == USER_SUSPEND_DIALOG_OWNER && errno != 0 {
+                    self.windows.finish_dialog_recovery(caller, target, Some(token));
+                }
+            } else if (errno, value) == (USER_PREPARE_DIALOG_OWNER, 0) {
+                let (caller, target) = self.calls.reply_context(process, token)?;
+                let (words, tail) = payload.as_chunks::<4>();
+                let [active, focus] = words else { return Err(EINVAL) };
+                let active = u32::from_le_bytes(*active);
+                if target.id != USER_SUSPEND_DIALOG_OWNER || !tail.is_empty() || active > 1 {
+                    return Err(EINVAL);
+                }
+                self.windows.prepare_dialog_recovery(caller, token, target, u32::from_le_bytes(*focus), active != 0)?;
+            } else if (errno, value) == (0, 0) {
+                self.calls.write_payload(process, token, payload)?;
+            } else if value != 0 {
+                self.calls.write_clipboard_paint(process, token, errno as usize, value as usize, payload)?;
+            } else {
+                return Err(EINVAL);
+            }
             return Ok(bytes.len());
         }
         if let GraphicsNode::MessageOpen(slot) = node {
-            return self.messages.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes);
+            return self.messages.as_mut().ok_or(ENOENT)?.write(slot, offset, bytes, &self.windows);
         }
         if let GraphicsNode::Standard(node) = node {
             return self.standard.write(node, offset, bytes);
+        }
+        if node == GraphicsNode::Speaker {
+            let (words, tail) = bytes.as_chunks::<4>();
+            let &[first, second] = words else { return Err(EINVAL) };
+            let (first, second) = (u32::from_le_bytes(first), u32::from_le_bytes(second));
+            let valid = |word: u32| word as u16 != 0 && (1..=255).contains(&(word >> 16));
+            if offset != 0 || !tail.is_empty() || !valid(first) || (second != 0 && !valid(second)) {
+                return Err(EINVAL);
+            }
+            self.speaker.ok_or(ENOENT)?(first, second)?;
+            return Ok(bytes.len());
+        }
+        if let GraphicsNode::PrinterControl(Some(process)) = node {
+            let port = self.parallel.as_ref().ok_or(ENOENT)?;
+            if port.owner != Some(process) {
+                return Err(EPERM);
+            }
+            if offset != 0 || bytes != b"reset" {
+                return Err(EINVAL);
+            }
+            (port.reset)();
+            return Ok(bytes.len());
         }
         if node == GraphicsNode::Printer {
             let port = self
                 .parallel
                 .as_ref()
-                .filter(|port| port.open)
+                .filter(|port| port.owner.is_some())
                 .ok_or(EBADF)?;
             return (port.send)(bytes);
         }
-        if node == GraphicsNode::FontControl {
-            return self.fonts.as_mut().ok_or(ENOENT)?.write(offset, bytes);
+        if let GraphicsNode::FontControl { os2 } = node {
+            return self.font_session(os2)?.write(offset, bytes);
         }
-        if node == GraphicsNode::Control {
+        if node == GraphicsNode::ControlResume {
+            if offset != 0 || bytes != [HgcControl::Graphics as u8] || self.resume != DisplayResume::Open {
+                return Err(EINVAL);
+            }
+            self.resume = DisplayResume::Pending;
+            return Ok(1);
+        }
+        if matches!(node, GraphicsNode::Control | GraphicsNode::ControlWriter(_)) {
             match *bytes {
                 [] => return Ok(0),
+                [command] if command == HgcControl::EndSession as u8 => {
+                    let GraphicsNode::ControlWriter(process) = node else { return Err(EPERM) };
+                    if process == 0 || self.writer_process != Some(process) || !self.display.graphics_mode() {
+                        return Err(EPERM);
+                    }
+                    self.session_ended = true;
+                    self.session_timer_origin = None;
+                    self.double_click_time = DEFAULT_DOUBLE_CLICK_TIME;
+                    self.mouse_button_swap = 0;
+                    self.system_menu_flags.fill(0);
+                    self.system_menu_labels.fill(None);
+                    self.removed_system_items.fill(false);
+                    self.system_menu_commands.fill(None);
+                    self.system_menu_order.clear();
+                    self.system_menu_uploads.fill_with(|| None);
+                    self.modifier_scans = [0x80; 2];
+                    self.caret_blink_time = 500;
+                    self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
+                    self.caret_blink_changed_at = ((self.message_clock)().unwrap_or_default() / 1_000) as u32;
+                    while let Some(process) = self.windows.first_process() {
+                        self.reset_process(process);
+                    }
+                    self.windows.reset_caret_position();
+                    self.input = SessionDeviceInput::new();
+                    self.pointer = [0; 2];
+                    self.routed_pointer = [0; 2];
+                    self.pointer_clip = POINTER_SCREEN;
+                    self.pointer_buttons = 0;
+                    self.display.set_graphics_mode(false);
+                }
                 [command] if command == HgcControl::Blank as u8 => {
                     self.display.set_output_enabled(false);
                 }
@@ -659,31 +3106,48 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     if command == HgcControl::Text as u8
                         || command == HgcControl::Graphics as u8 =>
                 {
-                    if self.writer.is_some() {
+                    if self.scanout_active() {
                         return Err(EBUSY);
                     }
                     self.display
                         .set_graphics_mode(command == HgcControl::Graphics as u8);
+                    if command == HgcControl::Text as u8 {
+                        self.input = SessionDeviceInput::new();
+                        self.pointer_buttons = 0;
+                    } else {
+                        self.session_ended = false;
+                    }
                 }
                 _ => return Err(EINVAL),
             }
             return Ok(1);
         }
-        if node != GraphicsNode::Hgc || self.writer.is_none() {
-            return Err(EBADF);
+        #[cfg(test)]
+        if node == GraphicsNode::Hgc {
+            if self.writer.is_none() || !self.display.graphics_mode() {
+                return Err(EBADF);
+            }
+            if self.writer != Some(offset) {
+                return Err(EINVAL);
+            }
+            let position = (offset % HGC_FRAME_BYTES as u64) as usize;
+            let count = bytes.len().min(HGC_FRAME_BYTES - position);
+            let next = offset.checked_add(count as u64).ok_or(crate::EOVERFLOW)?;
+            if let Some(layers) = self.child_layers.as_mut() {
+                layers.stage_base(position, &bytes[..count]);
+                if position + count == HGC_FRAME_BYTES {
+                    layers.present(&self.windows, &mut self.display);
+                }
+            } else {
+                self.display.stage(position, &bytes[..count]);
+                if position + count == HGC_FRAME_BYTES {
+                    self.display.present();
+                }
+            }
+            self.writer = Some(next);
+            return Ok(count);
         }
-        if self.writer != Some(offset) {
-            return Err(EINVAL);
-        }
-        let position = (offset % HGC_FRAME_BYTES as u64) as usize;
-        let count = bytes.len().min(HGC_FRAME_BYTES - position);
-        let next = offset.checked_add(count as u64).ok_or(EOVERFLOW)?;
-        self.display.stage(position, &bytes[..count]);
-        if position + count == HGC_FRAME_BYTES {
-            self.display.present();
-        }
-        self.writer = Some(next);
-        Ok(count)
+        Err(EBADF)
     }
 
     fn append(&mut self, node: Self::Node, input: &[u8]) -> Result<usize, u32> {
@@ -717,11 +3181,35 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn close(&mut self, node: Self::Node) {
         match node {
+            GraphicsNode::SysmemLease { id, .. } => {
+                self.video_buffers.as_mut().unwrap().close(id, true);
+                if self.scanout == Some(id) {
+                    self.release_scanout();
+                }
+            }
+            GraphicsNode::SysmemBuffer(id) => self.video_buffers.as_mut().unwrap().close(id, false),
+            GraphicsNode::GreSegmentAllocation(id) => self.gre_segments.as_mut().unwrap().close_control(id),
+            GraphicsNode::GreSegment(id) => self.gre_segments.as_mut().unwrap().close(id),
+            GraphicsNode::GreRegistration { process, id } => {
+                if let Some(entry) = self.gre_registrations.iter_mut().find(|entry| **entry == Some((process, id))) {
+                    *entry = None;
+                }
+            }
             GraphicsNode::Standard(node) => self.standard.close(node),
-            GraphicsNode::Hgc => self.writer = None,
-            GraphicsNode::FontCatalog => self.fonts.as_mut().unwrap().close_reader(),
-            GraphicsNode::FontControl => self.fonts.as_mut().unwrap().close_writer(),
-            GraphicsNode::Printer => self.parallel.as_mut().unwrap().open = false,
+            GraphicsNode::ControlResume => self.resume = DisplayResume::Closed,
+            #[cfg(test)]
+            GraphicsNode::ChildLayerWriter(lease) => {
+                self.child_layers.as_mut().unwrap().close(lease);
+            }
+            #[cfg(test)]
+            GraphicsNode::Hgc => {
+                self.writer = None;
+                self.release_scanout();
+            }
+            GraphicsNode::FontReference(id) => self.font_session(true).unwrap().release(id),
+            GraphicsNode::FontCatalog { os2 } => self.font_session(os2).unwrap().close_reader(),
+            GraphicsNode::FontControl { os2 } => self.font_session(os2).unwrap().close_writer(),
+            GraphicsNode::Printer => self.parallel.as_mut().unwrap().owner = None,
             GraphicsNode::MessageOpen(slot) => self.messages.as_mut().unwrap().close(slot),
             GraphicsNode::ClipboardStream { slot, .. } => {
                 let clipboard = self.clipboard.as_mut().unwrap();
@@ -740,12 +3228,26 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.close(index),
             GraphicsNode::SentCall(slot) => {
+                if let Some((caller, token, target)) = self.calls.dialog_suspend(slot) {
+                    self.windows.resolve_dialog_suspend(caller, token, target, false);
+                }
                 if let Some(clipboard) = self.clipboard.as_mut() {
                     clipboard.cancel_call(slot);
                 }
                 self.calls.close(slot);
             }
             GraphicsNode::WindowRead(id) => self.windows.cancel_reservation(id),
+            GraphicsNode::FindWindowOpen(slot) => self.window_find.close(slot),
+            GraphicsNode::SystemMenuOrderWriter { reply: Some(slot), .. } => {
+                self.system_menu_uploads[slot as usize] = None;
+                self.exchange_replies[slot as usize] = ExchangeReply::Free;
+            }
+            GraphicsNode::InputOwnerExchange { slot, .. } | GraphicsNode::SystemModalExchange { slot, .. } => {
+                self.exchange_replies[slot as usize] = ExchangeReply::Free;
+            }
+            GraphicsNode::TimerUpdate { reply: Some(slot), .. } => {
+                self.timer_replies[slot as usize] = TimerReply::Free;
+            }
             _ => (),
         }
     }
@@ -765,21 +3267,58 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         offset: u64,
         mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
+        if matches!(node, GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees | GraphicsNode::SysmemBuffers) {
+            return Ok(());
+        }
+        if node == GraphicsNode::FontReferences {
+            let fonts = self.gpi_fonts.as_ref().ok_or(ENOENT)?;
+            for id in fonts.modules().filter(|&id| u64::from(id) > offset) {
+                let mut name = [0; 10];
+                let mut first = name.len();
+                let mut number = id;
+                while number != 0 {
+                    first -= 1;
+                    name[first] = b'0' + (number % 10) as u8;
+                    number /= 10;
+                }
+                if !visit(DirectoryEntry {
+                    qid: self.qid(GraphicsNode::FontReference(id)),
+                    next: u64::from(id),
+                    kind: DT_CHR,
+                    name: &name[first..],
+                }) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         if node != GraphicsNode::Standard(DeviceNode::Root) {
             return match node {
                 GraphicsNode::Standard(node) => self.standard.visit_directory(node, offset, visit),
                 _ => Err(ENOTDIR),
             };
         }
-        let entries: [Option<(GraphicsNode, &[u8])>; 13] = [
-            Some((GraphicsNode::Hgc, b"hgc")),
+        let entries: &[Option<(GraphicsNode, &[u8])>] = &[
             Some((GraphicsNode::Control, b"hgcctl")),
+            Some((GraphicsNode::GreSession, b"gresession")),
+            self.gre_segments.as_ref().map(|_| (GraphicsNode::GreSegmentControl, b"gresegctl".as_slice())),
+            self.gre_segments.as_ref().map(|_| (GraphicsNode::GreSegments, b"gresegs".as_slice())),
+            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(false), b"sysmem".as_slice())),
+            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemControl(true), b"sysmem-hgc".as_slice())),
+            self.video_buffers.as_ref().map(|_| (GraphicsNode::SysmemBuffers, b"sysmem-buffers".as_slice())),
             self.fonts
                 .as_ref()
-                .map(|_| (GraphicsNode::FontCatalog, b"gdifonts".as_slice())),
+                .map(|_| (GraphicsNode::FontCatalog { os2: false }, b"gdifonts".as_slice())),
             self.fonts
                 .as_ref()
-                .map(|_| (GraphicsNode::FontControl, b"gdifontctl".as_slice())),
+                .map(|_| (GraphicsNode::FontControl { os2: false }, b"gdifontctl".as_slice())),
+            self.gpi_fonts
+                .as_ref()
+                .map(|_| (GraphicsNode::FontCatalog { os2: true }, b"gpifonts".as_slice())),
+            self.gpi_fonts
+                .as_ref()
+                .map(|_| (GraphicsNode::FontControl { os2: true }, b"gpifontctl".as_slice())),
+            self.gpi_fonts.as_ref().map(|_| (GraphicsNode::FontReferences, b"gpifontref".as_slice())),
             self.parallel
                 .as_ref()
                 .map(|_| (GraphicsNode::Printer, b"lpt1".as_slice())),
@@ -799,14 +3338,39 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 .as_ref()
                 .map(|_| (GraphicsNode::ClipboardViewer, b"userclipview".as_slice())),
             Some((GraphicsNode::WindowIdentity, b"userwindow")),
+            Some((GraphicsNode::TopLevelWindows, b"usertoplevel")),
+            Some((GraphicsNode::LayoutCounts, b"userlayout")),
+            Some((GraphicsNode::SystemMenuFlags, b"usermenuflags")),
+            Some((GraphicsNode::SystemMenuItems, b"usermenuitems")),
+            Some((GraphicsNode::SystemMenuCommands, b"usermenucommands")),
+            Some((GraphicsNode::SystemMenuOrder(false), b"usermenutoporder")),
+            Some((GraphicsNode::SystemMenuOrder(true), b"usermenuchildorder")),
+            Some((GraphicsNode::SystemMenuTrees, b"usermenutrees")),
+            Some((GraphicsNode::WindowFocus, b"userfocus")),
+            Some((GraphicsNode::WindowSystemModal, b"usersysmodal")),
+            Some((GraphicsNode::DoubleClickTime, b"userdblclick")),
+            Some((GraphicsNode::MouseSwap, b"usermouseswap")),
+            Some((GraphicsNode::CaretBlinkTime, b"usercaretblink")),
+            Some((GraphicsNode::WindowCaret, b"usercaret")),
+            self.timer_clock.map(|_| (GraphicsNode::UserTimer, b"usertimer".as_slice())),
+            self.timer_clock.map(|_| (GraphicsNode::TimerControl, b"usertimerctl".as_slice())),
+            Some((GraphicsNode::WindowCapture, b"usercapture")),
+            Some((GraphicsNode::FindWindow, b"userfind")),
             Some((GraphicsNode::UserEvent, b"userevent")),
+            Some((GraphicsNode::UserKeyboard, b"userkbd")),
+            Some((GraphicsNode::UserKeyboardState, b"userkbdstate")),
+            Some((GraphicsNode::UserInput, b"userinput")),
+            Some((GraphicsNode::UserPointer, b"userpointer")),
             Some((GraphicsNode::UserSend, b"usersend")),
+            self.speaker.map(|_| (GraphicsNode::Speaker, b"speaker".as_slice())),
+            self.parallel.as_ref().map(|_| (GraphicsNode::PrinterControl(None), b"lpt1ctl".as_slice())),
         ];
         let standard = self.standard.children()
             .map(|node| (GraphicsNode::Standard(node), node.name()));
         let max_offset = (entries.len() + self.standard.children().count()) as u64;
         for (index, (node, name)) in entries
-            .into_iter()
+            .iter()
+            .copied()
             .flatten()
             .chain(standard)
             .enumerate()
@@ -827,16 +3391,108 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use crate::EPERM;
     use super::*;
-    use crate::ninep::{Client, Fid, Session, Walk};
+    use crate::ninep::{Client, Session, Walk};
     use core::cell::Cell;
+    use self::std::vec::Vec;
 
     struct Probe<'a> {
         visible: &'a Cell<(u8, u8)>,
         enabled: &'a Cell<bool>,
         graphics: bool,
         staging: [u8; HGC_FRAME_BYTES],
+    }
+
+    #[test]
+    fn sysmem_presents_the_selected_buffer_after_checking_owner_and_index() {
+        use crate::sysmem;
+        const OWNER: u32 = 7;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate);
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        assert_eq!(export.walk(root, b"hgc").err(), Some(ENOENT));
+        assert_eq!(export.walk(root, b"userlayer").err(), Some(ENOENT));
+        let control = export.walk(root, b"sysmem-hgc").unwrap();
+        let control = export.open_io(control, O_RDWR, OWNER).unwrap();
+        let endpoint = export.walk(root, b"sysmem-hgc").unwrap();
+        assert_eq!(export.open_io(endpoint, O_RDWR, OWNER + 1).err(), Some(EBUSY));
+        let mut request = [0; sysmem::CREATE_BYTES];
+        request[0] = sysmem::CREATE;
+        sysmem::encode(&mut request[1..], &[sysmem::HGC_SCANOUT, 720, 720, 348, 348, 2, 2, sysmem::MONO1, 1]);
+        assert_eq!(export.write(control, 0, &request), Ok(request.len()));
+        let mut info = [0; sysmem::INFO_BYTES];
+        assert_eq!(export.read(control, request.len() as u64, &mut info), Ok(info.len()));
+        let [id, _, _, _, _, _, _, pitch, _] = sysmem::words(&info).unwrap();
+        let dir = export.walk(root, b"sysmem-buffers").unwrap();
+        let name = std::format!("{id}");
+        let buffer = export.walk(dir, name.as_bytes()).unwrap();
+        assert_eq!(export.open_io(buffer, O_RDWR, OWNER + 1).err(), Some(EACCES));
+        let buffer = export.open_io(buffer, O_RDWR, OWNER).unwrap();
+        assert_eq!(export.write(buffer, u64::from(pitch), &[128]), Ok(1));
+        assert_eq!(export.write(buffer, u64::from(pitch) + HGC_FRAME_BYTES as u64 - 1, &[1]), Ok(1));
+        let offset = (request.len() + info.len()) as u64;
+        assert_eq!(export.write(control, offset, &[sysmem::PRESENT, 2, 0, 0, 0]), Err(EBADF));
+        assert_eq!(visible.get(), (0, 0));
+        assert_eq!(export.write(control, offset, &[sysmem::PRESENT, 1, 0, 0, 0]), Ok(5));
+        assert_eq!(visible.get(), (128, 1));
+        export.close(buffer);
+        export.close(control);
+    }
+
+    #[test]
+    fn sysmem_child_layer_checks_owner_and_reads_its_mask_from_a_second_buffer() {
+        use crate::sysmem;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate).with_child_layers(&mut layers);
+        let parent = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        export.windows.publish(parent).unwrap();
+        export.windows.publish(child).unwrap();
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        export.windows.replace_top_level(10, [Ok(TopLevelUpdate {
+            id: parent, group: 0, raise: false, labels: None, tile_origin: None,
+            pointer_bounds: Some([0, 0, 8, 8]),
+        })].into_iter()).unwrap();
+
+        let screen = export.open_io(GraphicsNode::SysmemControl(true), O_RDWR, 10).unwrap();
+        let mut request = [0; sysmem::CREATE_BYTES];
+        request[0] = sysmem::CREATE;
+        sysmem::encode(&mut request[1..], &[sysmem::HGC_SCANOUT, 720, 720, 348, 348, 1, 1, sysmem::MONO1, 1]);
+        export.write(screen, 0, &request).unwrap();
+        let offset = (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64;
+        export.write(screen, offset, &[sysmem::PRESENT, 0, 0, 0, 0]).unwrap();
+
+        let mut packet = [0; 25];
+        packet[0] = sysmem::PRESENT_LAYER;
+        sysmem::encode(&mut packet[1..], &[child, 0, 0, 8, 1, 1]);
+        for owner in [10, 20] {
+            let control = export.open_io(GraphicsNode::SysmemControl(false), O_RDWR, owner).unwrap();
+            sysmem::encode(&mut request[1..], &[0, 8, 8, 1, 1, 2, 2, sysmem::MONO1, 1]);
+            export.write(control, 0, &request).unwrap();
+            let mut info = [0; sysmem::INFO_BYTES];
+            export.read(control, sysmem::CREATE_BYTES as u64, &mut info).unwrap();
+            let [id, _, _, _, _, _, _, pitch, _] = sysmem::words(&info).unwrap();
+            let buffer = export.open_io(GraphicsNode::SysmemBuffer(id), O_RDWR, owner).unwrap();
+            export.write(buffer, 0, &[0xff]).unwrap();
+            export.write(buffer, u64::from(pitch), &[0x80]).unwrap();
+            assert_eq!(visible.get().0, 0);
+            assert_eq!(export.write(control, offset, &packet),
+                if owner == 20 { Ok(packet.len()) } else { Err(EPERM) });
+            export.close(buffer);
+            export.close(control);
+        }
+        assert_eq!(visible.get().0, 0x80);
+        export.close(screen);
     }
 
     impl FrameSink for Probe<'_> {
@@ -863,14 +3519,87 @@ mod tests {
         }
     }
 
-    fn walk(
-        client: &mut Client<'_, impl FnMut(&mut [u8], usize) -> Result<usize, u32>>,
-        root: Fid,
-    ) -> Fid {
-        match client.walk(root, &[b"hgc"]).unwrap() {
-            Walk::Complete { fid, .. } => fid,
-            other => panic!("unexpected walk result {other:?}"),
-        }
+    #[test]
+    fn gre_session_reset_invalidates_only_the_owner_and_stale_clunks() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: false,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        let session = export.walk(root, b"gresession").unwrap();
+        assert!(matches!(export.open_io(session, O_RDONLY, 7), Err(ENOENT)));
+        let mut font_storage = [0; 8];
+        let mut export = export.with_gpi_fonts(&mut font_storage);
+        assert!(matches!(export.open_io(session, O_RDONLY, 7), Err(ENOENT)));
+        let mut export = export.with_gre_segments(|_| Err(crate::ENOMEM));
+        assert!(matches!(export.open_io(session, O_RDONLY, 0), Err(EACCES)));
+        let first = export.open_io(session, O_RDONLY, 7).unwrap();
+        let other = export.open_io(session, O_RDONLY, 8).unwrap();
+        export.reset_process(7);
+        let replacement = export.open_io(session, O_RDONLY, 7).unwrap();
+        export.close(first);
+        let mut pid = [0; 4];
+        assert_eq!(export.read(first, 0, &mut pid), Err(ENOENT));
+        assert_eq!(export.read(replacement, 0, &mut pid), Ok(4));
+        assert_eq!(u32::from_le_bytes(pid), 7);
+        assert_eq!(export.read(other, 0, &mut pid), Ok(4));
+        assert_eq!(u32::from_le_bytes(pid), 8);
+        export.close(other);
+        assert_eq!(export.read(other, 0, &mut pid), Err(ENOENT));
+    }
+
+    #[test]
+    fn printer_reset_requires_the_current_writer() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: false,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_parallel_port(|bytes| Ok(bytes.len()), || {});
+        let control = GraphicsNode::PrinterControl(None);
+        assert!(matches!(export.open_io(control, O_WRONLY, 7), Err(EPERM)));
+        assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 7).is_ok());
+        assert!(matches!(export.open_io(control, O_WRONLY, 8), Err(EPERM)));
+        let opened = export.open_io(control, O_WRONLY, 7).unwrap();
+        assert_eq!(export.write(opened, 0, b"wrong"), Err(EINVAL));
+        assert_eq!(export.write(opened, 0, b"reset"), Ok(5));
+        export.close(GraphicsNode::Printer);
+        assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
+        assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn speaker_export_accepts_one_atomic_sequence_on_a_write_only_fid() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        assert!(matches!(export.walk(root, b"speaker"), Err(ENOENT)));
+        let mut export = export.with_speaker(|first, second| {
+            assert_eq!((first, second), ((33 << 16) | 0x0533, (47 << 16) | 0x0633));
+            Ok(())
+        });
+        let node = export.walk(root, b"speaker").unwrap();
+        assert_eq!(export.open(node, O_RDONLY), Err(EACCES));
+        assert_eq!(export.open(node, O_WRONLY), Ok(()));
+        let mut packet = [0; 8];
+        packet[..4].copy_from_slice(&((33_u32 << 16) | 0x0533).to_le_bytes());
+        packet[4..].copy_from_slice(&(47_u32 << 16).to_le_bytes());
+        assert_eq!(export.write(node, 0, &packet), Err(EINVAL));
+        packet[4..].copy_from_slice(&((47_u32 << 16) | 0x0633).to_le_bytes());
+        assert_eq!(export.write(node, 1, &packet), Err(EINVAL));
+        assert_eq!(export.write(node, 0, &packet), Ok(8));
     }
 
     #[test]
@@ -932,9 +3661,1278 @@ mod tests {
     }
 
     #[test]
+    fn window_existence_is_answered_by_the_registry() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let target = export.windows.reserve(20).unwrap();
+        export.windows.publish(caller).unwrap();
+        let request = SessionMessage {
+            process: 20, window: target, id: USER_QUERY_WINDOW_EXISTS, wparam: 0, lparam: 0,
+        };
+        let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let post = export.open_io(GraphicsNode::UserEvent, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(post, 0, &request.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Err(ENOENT));
+        export.windows.publish(target).unwrap();
+        assert_eq!(export.write(send, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+        assert_eq!(export.write(send, 0, &SessionMessage { wparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        let mut result = [0; USER_RESULT_BYTES];
+        assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
+        assert_eq!(result, [0, 0, 0, 0, 1, 0, 0, 0]);
+        assert!(export.release_window(20, target, None).is_ok());
+        let next = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        assert_eq!(export.write(next, 0, &request.to_bytes()), Err(ENOENT));
+    }
+
+    #[test]
+    fn session_end_calls_require_a_registered_sender_and_valid_parameters() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let target = export.windows.reserve(20).unwrap();
+        export.windows.publish(target).unwrap();
+        let query = SessionMessage {
+            process: 20, window: target, id: WM_QUERYENDSESSION, wparam: 2, lparam: 0,
+        };
+        assert_eq!(export.call_target(10, &query.to_bytes()), Err(EPERM));
+        let caller = export.windows.reserve(10).unwrap();
+        export.windows.publish(caller).unwrap();
+        assert_eq!(export.call_target(10, &query.to_bytes()), Ok(query));
+        assert_eq!(export.call_target(10, &SessionMessage { wparam: 1, ..query }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.call_target(10, &SessionMessage { lparam: -1, ..query }.to_bytes()), Err(EINVAL));
+        for wparam in 0..=2 {
+            let notice = SessionMessage { id: WM_ENDSESSION, wparam, ..query };
+            assert_eq!(export.call_target(10, &notice.to_bytes()),
+                if wparam <= 1 { Ok(notice) } else { Err(EINVAL) });
+        }
+    }
+
+    #[test]
+    fn window_text_calls_reach_a_registered_child_without_top_level_publication() {
+        use crate::session_calls::{
+            USER_ADD_LISTBOX_STRING, USER_INSERT_LISTBOX_STRING, USER_REPLACE_EDIT_SELECTION,
+            USER_SELECT_LISTBOX_STRING, USER_SET_WINDOW_TEXT,
+        };
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        for id in [caller, child] {
+            export.windows.publish(id).unwrap();
+        }
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let reply = export.open_io(GraphicsNode::UserSend, O_WRONLY, 20).unwrap();
+        let scroll = SessionMessage { process: 20, window: child, id: USER_SCROLL_EDIT, wparam: 0x0406, lparam: i32::MIN };
+        assert_eq!(export.call_target(10, &scroll.to_bytes()), Ok(scroll));
+        let vertical = SessionMessage { id: USER_SCROLL_EDIT_VERTICAL, ..scroll };
+        assert_eq!(export.call_target(10, &vertical.to_bytes()), Ok(vertical));
+        let redraw = SessionMessage { id: USER_SET_EDIT_REDRAW, wparam: 2, lparam: 0, ..scroll };
+        assert_eq!(export.call_target(10, &redraw.to_bytes()), Ok(redraw));
+        assert_eq!(export.call_target(10, &SessionMessage { lparam: 1, ..redraw }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.call_target(10, &SessionMessage { process: 10, ..redraw }.to_bytes()), Err(ENOENT));
+        let selection = SessionMessage { id: USER_SET_EDIT_SELECTION, wparam: 0x1_0000, lparam: i32::MIN, ..scroll };
+        assert_eq!(export.call_target(10, &selection.to_bytes()), Ok(selection));
+        assert_eq!(export.call_target(10, &SessionMessage { wparam: 0x0407, ..scroll }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.call_target(10, &SessionMessage { process: 10, ..scroll }.to_bytes()), Err(ENOENT));
+        for (id, wparam) in [(USER_GET_WINDOW_TEXT, USER_WINDOW_TEXT_BYTES as u32),
+            (USER_GET_WINDOW_TEXT, 0), (USER_GET_WINDOW_TEXT_LENGTH, 0),
+            (USER_GET_EDIT_LINE, USER_WINDOW_TEXT_BYTES as u32),
+            (USER_GET_LISTBOX_TEXT, USER_WINDOW_TEXT_BYTES as u32),
+            (USER_GET_LISTBOX_TEXT, 0)]
+        {
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            let lparam = match id {
+                USER_GET_EDIT_LINE => -1,
+                USER_GET_LISTBOX_TEXT => 11,
+                _ => 0,
+            };
+            let request = SessionMessage { process: 20, window: child, id, wparam, lparam };
+            if id == USER_GET_EDIT_LINE {
+                for bad in [0, USER_WINDOW_TEXT_BYTES as u32 + 1] {
+                    assert_eq!(export.write(send, 0, &SessionMessage { wparam: bad, ..request }.to_bytes()), Err(EINVAL));
+                }
+            }
+            if id == USER_GET_LISTBOX_TEXT {
+                let bad = SessionMessage { wparam: USER_WINDOW_TEXT_BYTES as u32 + 1, ..request };
+                assert_eq!(export.write(send, 0, &bad.to_bytes()), Err(EINVAL));
+            }
+            assert_eq!(export.write(send, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+            assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+            let mut incoming = [0; USER_CALL_BYTES];
+            assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+            assert_eq!(&incoming[4..], &request.to_bytes());
+            let mut response = [b'X'; USER_REPLY_BYTES + USER_WINDOW_TEXT_BYTES];
+            response[..4].copy_from_slice(&incoming[..4]);
+            response[4..USER_REPLY_BYTES].fill(0);
+            if wparam != 0 {
+                *response.last_mut().unwrap() = 0;
+                assert_eq!(export.write(reply, 0, &response), Ok(response.len()));
+            }
+            assert_eq!(export.write(reply, 0, &response[..USER_REPLY_BYTES]), Ok(USER_REPLY_BYTES));
+            let mut result = [0xff; USER_RESULT_BYTES + USER_WINDOW_TEXT_BYTES];
+            assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(USER_RESULT_BYTES + wparam as usize));
+            assert_eq!(&result[USER_RESULT_BYTES..USER_RESULT_BYTES + wparam as usize], &response[USER_REPLY_BYTES..USER_REPLY_BYTES + wparam as usize]);
+            export.close(send);
+        }
+
+        let text = b"O\xc9M";
+        let request = SessionMessage { process: 20, window: child, id: USER_SET_WINDOW_TEXT, wparam: text.len() as u32, lparam: 0 };
+        let start = USER_SET_WINDOW_TEXT_PREFIX.len() + USER_MESSAGE_BYTES;
+        let mut response = [0; USER_REPLY_BYTES];
+        for request in [
+            request,
+            SessionMessage { id: USER_REPLACE_EDIT_SELECTION, ..request },
+            SessionMessage { id: USER_SELECT_LISTBOX_STRING, lparam: 70_000, ..request },
+            SessionMessage { id: USER_ADD_LISTBOX_STRING, ..request },
+            SessionMessage { id: USER_INSERT_LISTBOX_STRING, lparam: -1, ..request },
+        ] {
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            let mut bytes = [0; USER_SET_WINDOW_TEXT_PREFIX.len() + USER_MESSAGE_BYTES + 3];
+            assert_eq!(export.write(send, 0, &request.to_bytes()), Err(EINVAL));
+            bytes[USER_SET_WINDOW_TEXT_PREFIX.len()..start].copy_from_slice(&request.to_bytes());
+            assert_eq!(export.write(send, 0, &bytes), Err(EINVAL));
+            bytes[start..].copy_from_slice(text);
+            assert_eq!(export.write(send, 0, &bytes[..bytes.len() - 1]), Err(EINVAL));
+            assert_eq!(export.write(send, 0, &bytes), Ok(bytes.len()));
+            assert_eq!(export.read(receive, 0, &mut [0; USER_CALL_BYTES]), Err(EINVAL));
+            let mut incoming = [0; USER_CALL_BYTES + 3];
+            assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+            assert_eq!(&incoming[4..USER_CALL_BYTES], &request.to_bytes());
+            assert_eq!(&incoming[USER_CALL_BYTES..], text);
+            response[..4].copy_from_slice(&incoming[..4]);
+            assert_eq!(export.write(reply, 0, &response), Ok(response.len()));
+            assert_eq!(export.read(send, bytes.len() as u64, &mut [0; USER_RESULT_BYTES]), Ok(USER_RESULT_BYTES));
+            export.close(send);
+        }
+
+        let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let rect = [-70_000_i32, -1, 150_000, 80_000];
+        let mut bytes = [0; USER_MESSAGE_BYTES + USER_WINDOW_RECT_BYTES];
+        let coordinates = &mut bytes[USER_MESSAGE_BYTES..];
+        for (field, coordinate) in coordinates.chunks_exact_mut(4).zip(rect) {
+            field.copy_from_slice(&coordinate.to_le_bytes());
+        }
+        let request = SessionMessage { id: USER_SET_EDIT_RECT, wparam: 0, ..request };
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Err(EINVAL));
+        for invalid in [
+            SessionMessage { process: 10, ..request },
+            SessionMessage { wparam: 2, ..request },
+            SessionMessage { lparam: 1, ..request },
+        ] {
+            bytes[..USER_MESSAGE_BYTES].copy_from_slice(&invalid.to_bytes());
+            assert_eq!(export.write(send, 0, &bytes), Err(if invalid.process == 10 { ENOENT } else { EINVAL }));
+        }
+        bytes[..USER_MESSAGE_BYTES].copy_from_slice(&request.to_bytes());
+        assert_eq!(export.write(send, 0, &bytes), Ok(bytes.len()));
+        let mut incoming = [0; USER_CALL_BYTES + USER_WINDOW_RECT_BYTES];
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+        assert_eq!(&incoming[4..], &bytes);
+        response[..4].copy_from_slice(&incoming[..4]);
+        assert_eq!(export.write(reply, 0, &response), Ok(response.len()));
+        assert_eq!(export.read(send, bytes.len() as u64, &mut [0; USER_RESULT_BYTES]), Ok(USER_RESULT_BYTES));
+    }
+
+    #[test]
+    fn enable_window_requires_a_boolean_and_routes_to_the_registered_owner() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        export.windows.publish(caller).unwrap();
+        export.windows.publish(child).unwrap();
+        let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let request = SessionMessage { process: 20, window: child, id: USER_ENABLE_WINDOW, wparam: 1, lparam: 0 };
+        assert_eq!(export.write(send, 0, &SessionMessage { wparam: 2, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        let mut incoming = [0; USER_CALL_BYTES];
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+        assert_eq!(&incoming[4..], &request.to_bytes());
+    }
+
+    #[test]
+    fn class_name_requests_are_bounded_and_accept_registered_child_windows() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        export.windows.publish(caller).unwrap();
+        export.windows.publish(child).unwrap();
+        let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let reply = export.open_io(GraphicsNode::UserSend, O_WRONLY, 20).unwrap();
+        let request = SessionMessage { process: 20, window: child, id: USER_GET_CLASS_NAME, wparam: 4, lparam: 0 };
+        assert_eq!(export.write(send, 0, &SessionMessage {
+            wparam: USER_WINDOW_CLASS_BYTES as u32 + 2, ..request
+        }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        assert_eq!(export.write(send, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+        let mut incoming = [0; USER_CALL_BYTES];
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+        assert_eq!(&incoming[4..], &request.to_bytes());
+        let mut response = [0; USER_REPLY_BYTES + 5];
+        response[..4].copy_from_slice(&incoming[..4]);
+        response[USER_REPLY_BYTES..].copy_from_slice(b"ABCD\0");
+        assert_eq!(export.write(reply, 0, &response), Err(EINVAL));
+        response[USER_REPLY_BYTES..USER_REPLY_BYTES + 4].copy_from_slice(b"#51\0");
+        assert_eq!(export.write(reply, 0, &response[..USER_REPLY_BYTES + 4]), Ok(USER_REPLY_BYTES + 4));
+        assert_eq!(export.write(reply, 0, &response[..USER_REPLY_BYTES]), Ok(USER_REPLY_BYTES));
+        let mut output = [0; USER_RESULT_BYTES + 4];
+        assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut output), Ok(output.len()));
+        assert_eq!(&output[USER_RESULT_BYTES..], b"#51\0");
+    }
+
+    #[test]
+    fn geometry_queries_deliver_one_authenticated_binary_reply() {
+        use crate::session_calls::{USER_EDIT_SELECTION_BYTES, USER_WINDOW_POINT_BYTES, USER_WINDOW_RECT_BYTES};
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let target = export.windows.reserve(20).unwrap();
+        for id in [caller, target] {
+            export.windows.publish(id).unwrap();
+        }
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let reply = export.open_io(GraphicsNode::UserSend, O_WRONLY, 20).unwrap();
+        let other = export.open_io(GraphicsNode::UserSend, O_WRONLY, 10).unwrap();
+        for (id, wparam, lparam, size, include_payload) in [
+            (USER_CLIENT_TO_SCREEN, (-90_000_i32) as u32, 130_000, USER_WINDOW_POINT_BYTES, true),
+            (USER_SCREEN_TO_CLIENT, (-155_540_i32) as u32, 211_271, USER_WINDOW_POINT_BYTES, false),
+            (USER_QUERY_WINDOW_RECT, 0, 0, USER_WINDOW_RECT_BYTES, true),
+            (USER_QUERY_CLIENT_RECT, 0, 0, USER_WINDOW_RECT_BYTES, false),
+            (USER_QUERY_CLIENT_RECT, USER_CLIENT_RECT_SCREEN, 0, USER_WINDOW_RECT_BYTES, true),
+            (USER_QUERY_EDIT_RECT, 0, 0, USER_WINDOW_RECT_BYTES, true),
+            (USER_GET_EDIT_SELECTION, 0, 0, USER_EDIT_SELECTION_BYTES, true),
+        ] {
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            let request = SessionMessage { process: 20, window: target, id, wparam, lparam };
+            if size == USER_WINDOW_RECT_BYTES || id == USER_GET_EDIT_SELECTION {
+                assert_eq!(export.write(send, 0, &SessionMessage { wparam: 2, ..request }.to_bytes()), Err(EINVAL));
+            }
+            assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+            let mut incoming = [0; USER_CALL_BYTES];
+            assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+            assert_eq!(&incoming[4..], &request.to_bytes());
+            let mut packet = [0; USER_REPLY_BYTES + USER_WINDOW_RECT_BYTES];
+            let response = &mut packet[..USER_REPLY_BYTES + size];
+            response[..4].copy_from_slice(&incoming[..4]);
+            for (field, value) in response[USER_REPLY_BYTES..].chunks_exact_mut(4)
+                .zip([-65_540_i32, 81_271, -65_525, 81_288]) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(export.write(other, 0, response), Err(EPERM));
+            assert_eq!(export.write(reply, 0, &response[..response.len() - 1]), Err(EINVAL));
+            let mut result = [0; USER_RESULT_BYTES + USER_WINDOW_RECT_BYTES];
+            if include_payload {
+                assert_eq!(export.write(reply, 0, response), Ok(response.len()));
+                let expected = &response[4..];
+                assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(expected.len()));
+                assert_eq!(&result[..expected.len()], expected);
+            } else {
+                assert_eq!(export.write(reply, 0, &response[..USER_REPLY_BYTES]), Ok(USER_REPLY_BYTES));
+                assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(USER_RESULT_BYTES));
+                assert_eq!(&result[..4], &crate::EIO.to_le_bytes());
+            }
+            export.close(send);
+        }
+    }
+
+    #[test]
+    fn window_queries_check_identity_and_use_a_scalar_reply() {
+        check_scalar_window_query(USER_QUERY_WINDOW_VISIBILITY, 1);
+        check_scalar_window_query(USER_QUERY_WINDOW_ENABLED, 1);
+        check_scalar_window_query(USER_QUERY_WINDOW_PARENT, 0xfedc_ba98);
+        check_scalar_window_query(USER_QUERY_WINDOW_CHILD, 1);
+    }
+
+    #[test]
+    fn detaching_a_foreign_window_discards_its_surface_and_in_flight_upload() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_child_layers(&mut layers);
+        let parent = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        export.windows.publish(parent).unwrap();
+        export.windows.publish(child).unwrap();
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        export.windows.replace_top_level(10, [Ok(TopLevelUpdate {
+            id: parent, group: 0, raise: false, labels: None, tile_origin: None,
+            pointer_bounds: Some([0, 0, 8, 8]),
+        })].into_iter()).unwrap();
+
+        let display = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(display, 0, &[0; HGC_FRAME_BYTES]), Ok(HGC_FRAME_BYTES));
+        let mut header = [0; 20];
+        for (field, word) in header.chunks_exact_mut(4).zip([child, 0, 0, 8, 2]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let layer = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        export.write(layer, 0, &header).unwrap();
+        export.write(layer, 20, &[0xff, 0xff]).unwrap();
+        export.close(layer);
+        assert_eq!(visible.get().0, 0xff);
+        let pending = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        export.write(pending, 0, &header).unwrap();
+        export.write(pending, 20, &[0xff]).unwrap();
+        let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        let mut detach = [0; 12];
+        detach[..4].copy_from_slice(&child.to_le_bytes());
+        assert_eq!(export.write(writer, 0, &detach), Ok(detach.len()));
+        assert_eq!(visible.get().0, 0);
+        assert_eq!(export.write(pending, 21, &[0xff]), Err(EBADF));
+        assert!(export.windows.owns(20, child));
+    }
+
+    #[test]
+    fn child_layers_clip_and_commit_without_exposing_partial_base_or_layer_uploads() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_child_layers(&mut layers);
+        let parent = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        export.windows.publish(parent).unwrap();
+        export.windows.publish(child).unwrap();
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        export.windows.replace_top_level(10, core::iter::once(Ok(TopLevelUpdate {
+            id: parent, group: 0, raise: false, labels: None, tile_origin: None, pointer_bounds: Some([0, 0, 4, 3]),
+        }))).unwrap();
+
+        let display = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let mut base = [0; HGC_FRAME_BYTES];
+        base[0] = 0xa1;
+        assert_eq!(export.write(display, 0, &base), Ok(base.len()));
+        assert_eq!(export.write(display, HGC_FRAME_BYTES as u64, &[0x42]), Ok(1));
+
+        let mut header = [0; 20];
+        for (field, word) in header.chunks_exact_mut(4).zip([child, 2, 0, 6, 2]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let foreign = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(foreign, 0, &header), Err(EPERM));
+        export.close(foreign);
+        let partial = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(partial, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(partial, 20, &[0xff]), Ok(1));
+        assert_eq!(visible.get(), (0xa1, 0));
+        export.close(partial);
+
+        let upload = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(upload, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(upload, 20, &[0xff, 0xff]), Ok(2));
+        export.close(upload);
+        assert_eq!(visible.get(), (0xb1, 0));
+
+        let mut masked = [0; super::super::USER_CHILD_LAYER_MASKED_HEADER_BYTES];
+        masked[..header.len()].copy_from_slice(&header);
+        masked[header.len()..].copy_from_slice(&super::super::USER_CHILD_LAYER_MASKED.to_le_bytes());
+        let upload = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(upload, 0, &masked), Ok(masked.len()));
+        assert_eq!(export.write(upload, 24, &[0x40, 0xff]), Ok(2));
+        assert_eq!(visible.get(), (0xb1, 0));
+        assert_eq!(export.write(upload, 26, &[0x80]), Ok(1));
+        assert_eq!(visible.get(), (0xb1, 0));
+        assert_eq!(export.write(upload, 27, &[0x00]), Ok(1));
+        assert_eq!(visible.get(), (0x81, 0));
+        export.close(upload);
+
+        let nested = export.windows.reserve(30).unwrap();
+        export.windows.publish(nested).unwrap();
+        export.windows.set_structural_parent(30, nested, (20, child)).unwrap();
+        for (field, word) in header.chunks_exact_mut(4).zip([nested, 1, 0, 5, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let upload = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 30).unwrap();
+        assert_eq!(export.write(upload, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(upload, header.len() as u64, &[0xf0]), Ok(1));
+        export.close(upload);
+        assert_eq!(visible.get(), (0xa1, 0));
+
+        let front = export.windows.reserve(40).unwrap();
+        export.windows.publish(front).unwrap();
+        export.windows.set_structural_parent(40, front, (10, parent)).unwrap();
+        for (process, id) in [(20, child), (30, nested), (40, front)] {
+            let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, process).unwrap();
+            let mut packet = [0; 21];
+            packet[0] = USER_CHILD_POINTER_BOUNDS_UPDATE;
+            for (field, word) in packet[1..].chunks_exact_mut(4).zip([id, 1, 0, 4, 1]) {
+                field.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+            export.close(writer);
+        }
+        for (field, word) in header.chunks_exact_mut(4).zip([front, 2, 0, 4, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let upload = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 40).unwrap();
+        assert_eq!(export.write(upload, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(upload, header.len() as u64, &[0]), Ok(1));
+        export.close(upload);
+
+        let mut raise = [0; 5];
+        raise[0] = USER_CHILD_RAISE;
+        raise[1..].copy_from_slice(&child.to_le_bytes());
+        let wrong_owner = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 40).unwrap();
+        assert_eq!(export.write(wrong_owner, 0, &raise), Err(EPERM));
+        export.close(wrong_owner);
+        let owner = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        for (process, target, visible_byte) in [(40u32, front, 0x81), (30, nested, 0xa1)] {
+            if target == nested {
+                assert_eq!(export.write(owner, 0, &raise), Ok(raise.len()));
+            }
+            assert_eq!(visible.get(), (visible_byte, 0));
+            export.enqueue_hardware_pointer(2, 0, 1, 1).unwrap();
+            let SessionInput::Pointer(pointer) = export.input.take(process, false).unwrap() else { panic!() };
+            assert_eq!(pointer.target, target);
+
+            let query = export.open_io(GraphicsNode::FindWindow, O_RDWR, 10).unwrap();
+            let mut request = [0; 9];
+            request[0] = super::super::USER_WINDOW_FIND_POINT;
+            request[1..5].copy_from_slice(&2i32.to_le_bytes());
+            assert_eq!(export.write(query, 0, &request), Ok(request.len()));
+            let mut identity = [0; 8];
+            assert_eq!(export.read(query, request.len() as u64, &mut identity), Ok(8));
+            assert_eq!(identity[..4], process.to_le_bytes());
+            assert_eq!(identity[4..], target.to_le_bytes());
+            export.close(query);
+        }
+        export.close(owner);
+        export.reset_process(40);
+        export.reset_process(30);
+        assert_eq!(visible.get(), (0x81, 0));
+        export.reset_process(20);
+        assert_eq!(visible.get(), (0xa1, 0));
+        assert_eq!(export.write(display, HGC_FRAME_BYTES as u64 + 1, &base[1..]), Ok(base.len() - 1));
+        assert_eq!(visible.get(), (0x42, 0));
+    }
+
+    #[test]
+    fn base_child_coverage_commits_with_the_complete_frame() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_child_layers(&mut layers);
+        let [root, foreign, local] = [10, 20, 10].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        export.windows.set_structural_parent(20, foreign, (10, root)).unwrap();
+        export.windows.set_structural_parent(10, local, (10, root)).unwrap();
+        let pointer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        let mut pointer_bounds = [0; 21];
+        pointer_bounds[0] = USER_CHILD_POINTER_BOUNDS_UPDATE;
+        for (field, word) in pointer_bounds[1..].chunks_exact_mut(4).zip([foreign, 1, 0, 3, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        export.close(pointer);
+        let local_pointer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        pointer_bounds[1..5].copy_from_slice(&local.to_le_bytes());
+        assert_eq!(export.write(local_pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        export.windows.replace_top_level(10, core::iter::once(Ok(TopLevelUpdate {
+            id: root, group: 0, raise: false, labels: None, tile_origin: None, pointer_bounds: Some([0, 0, 4, 3]),
+        }))).unwrap();
+        let display = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let base = [0; HGC_FRAME_BYTES];
+        assert_eq!(export.write(display, 0, &base), Ok(base.len()));
+
+        let upload = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        let mut header = [0; 20];
+        for (field, word) in header.chunks_exact_mut(4).zip([foreign, 1, 0, 3, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(upload, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(upload, 20, &[0xc0]), Ok(1));
+        export.close(upload);
+        assert_eq!(visible.get(), (0x60, 0));
+
+        let query_point = |export: &mut GraphicsExport<'_, Probe<'_>>, expected: &[(u32, u32)]| {
+            let query = export.open_io(GraphicsNode::FindWindow, O_RDWR, 10).unwrap();
+            let mut request = [0; 9];
+            request[0] = super::super::USER_WINDOW_FIND_POINT;
+            request[1..5].copy_from_slice(&1i32.to_le_bytes());
+            assert_eq!(export.write(query, 0, &request), Ok(request.len()));
+            let mut offset = request.len() as u64;
+            let mut identity = [0; 8];
+            for &(process, window) in expected {
+                assert_eq!(export.read(query, offset, &mut identity), Ok(8));
+                assert_eq!(identity[..4], process.to_le_bytes());
+                assert_eq!(identity[4..], window.to_le_bytes());
+                offset += identity.len() as u64;
+            }
+            assert_eq!(export.read(query, offset, &mut identity), Ok(0));
+            export.close(query);
+        };
+        let mut packet = [0; 41];
+        packet[0] = USER_BASE_COVERAGE;
+        for (field, word) in packet[1..].chunks_exact_mut(4).zip([local, 1, 0, 2, 1].into_iter().cycle()) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let foreign_writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(foreign_writer, 0, &packet), Err(EPERM));
+        export.close(foreign_writer);
+        let local_writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(local_writer, 0, &packet), Ok(packet.len()));
+        assert_eq!(export.write(display, base.len() as u64, &base[..1]), Ok(1));
+        assert_eq!(export.write(local_writer, 0, &[USER_BASE_COVERAGE]), Err(EBUSY));
+        export.redraw_child_layers(false);
+        assert_eq!(visible.get(), (0x60, 0));
+        query_point(&mut export, &[(20, foreign), (10, root)]);
+        export.enqueue_hardware_pointer(1, 0, 0, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, foreign);
+        assert_eq!(export.write(display, base.len() as u64 + 1, &base[1..]), Ok(base.len() - 1));
+        assert_eq!(visible.get(), (0x20, 0));
+        query_point(&mut export, &[(10, local), (20, foreign), (10, root)]);
+        export.enqueue_hardware_pointer(1, 0, 0, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(10, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, local);
+
+        export.windows.update_capture(20, foreign, true).unwrap();
+        export.enqueue_hardware_pointer(1, 0, 0, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, 0);
+        export.windows.update_capture(20, foreign, false).unwrap();
+        pointer_bounds[5..].fill(0);
+        assert_eq!(export.write(local_pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        export.enqueue_hardware_pointer(1, 0, 0, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, foreign);
+
+        for (field, word) in pointer_bounds[1..].chunks_exact_mut(4).zip([local, 1, 0, 3, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(local_pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        let foreign_pointer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        pointer_bounds[1..5].copy_from_slice(&foreign.to_le_bytes());
+        pointer_bounds[5..].fill(0);
+        assert_eq!(export.write(foreign_pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        export.enqueue_hardware_pointer(1, 0, 0, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(10, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, 0);
+        for (field, word) in pointer_bounds[1..].chunks_exact_mut(4).zip([foreign, 1, 0, 3, 1]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(foreign_pointer, 0, &pointer_bounds), Ok(pointer_bounds.len()));
+        export.close(foreign_pointer);
+        export.close(local_pointer);
+
+        assert_eq!(export.write(display, (2 * base.len()) as u64, &base), Ok(base.len()));
+        assert_eq!(visible.get(), (0x60, 0));
+        query_point(&mut export, &[(20, foreign), (10, root)]);
+    }
+
+    #[test]
+    fn a_top_level_pointer_offer_falls_through_only_after_the_owner_declines() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let [back, front] = [10, 20].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            export.windows.replace_top_level(process, core::iter::once(Ok(TopLevelUpdate {
+                id, group: 0, raise: true, labels: None, tile_origin: None, pointer_bounds: Some([0, 0, 4, 3]),
+            }))).unwrap();
+            id
+        });
+        let front_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        let front_reply = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        let back_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 10).unwrap();
+        let back_reply = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        for decline in [0, 1] {
+            export.enqueue_hardware_pointer(1, 2, 1, 1).unwrap();
+            let mut reply = [0; 5 + SESSION_KEY_BYTES];
+            reply[0] = USER_POINTER_REPLY;
+            reply[1] = decline;
+            assert_eq!(export.read(front_input, 0, &mut reply[5..]), Ok(SESSION_KEY_BYTES));
+            let Some(SessionInput::Pointer(sample)) = SessionInput::from_bytes(reply[5..].try_into().unwrap()) else { panic!() };
+            assert_eq!((sample.target, sample.target_subtree), (front, true));
+            let mut bytes = [0; SESSION_KEY_BYTES];
+            assert_eq!(export.read(back_input, 0, &mut bytes), Err(EAGAIN));
+            assert_eq!(export.write(front_reply, 0, &reply), Ok(reply.len()));
+            if decline == 0 {
+                assert_eq!(export.read(back_input, 0, &mut bytes), Err(EAGAIN));
+            } else {
+                assert_eq!(export.read(back_input, 0, &mut bytes), Ok(bytes.len()));
+                assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+                    process: 10, target: back, target_subtree: true, ..sample
+                })));
+            }
+        }
+        for (action, buttons) in [(1, 1), (2, 0)] {
+            export.enqueue_hardware_pointer(1, 2, action, buttons).unwrap();
+        }
+        for _ in 0..2 {
+            let mut reply = [0; 5 + SESSION_KEY_BYTES];
+            reply[0] = USER_POINTER_REPLY;
+            reply[1] = 1;
+            assert_eq!(export.read(front_input, 0, &mut reply[5..]), Ok(SESSION_KEY_BYTES));
+            assert_eq!(export.write(front_reply, 0, &reply), Ok(reply.len()));
+        }
+        for (action, buttons) in [(1, 1), (2, 0)] {
+            let mut accepted = [0; 5 + SESSION_KEY_BYTES];
+            accepted[0] = USER_POINTER_REPLY;
+            assert_eq!(export.read(back_input, 0, &mut accepted[5..]), Ok(SESSION_KEY_BYTES));
+            let Some(SessionInput::Pointer(sample)) = SessionInput::from_bytes(accepted[5..].try_into().unwrap()) else { panic!() };
+            assert_eq!((sample.target, sample.action, sample.buttons, sample.time_us), (back, action, buttons, 42));
+            assert_eq!(export.write(back_reply, 0, &accepted), Ok(accepted.len()));
+        }
+
+        export.enqueue_hardware_pointer(1, 2, 1, 1).unwrap();
+        let next = SessionInput::Key(SessionKey {
+            process: 10, window: back, virtual_key: 65, scan: 0x9e, modifiers: 0, time_us: 42,
+        });
+        for _ in 0..29 {
+            export.input.push(next).unwrap();
+        }
+        assert_eq!(export.input.push(next), Err(EAGAIN));
+        export.enqueue_hardware_pointer(2, 2, 0, 1).unwrap();
+
+        let mut reply = [0; 5 + SESSION_KEY_BYTES];
+        reply[0] = USER_POINTER_REPLY;
+        reply[1] = 1;
+        assert_eq!(export.read(front_input, 0, &mut reply[5..]), Ok(SESSION_KEY_BYTES));
+        assert_eq!(export.write(front_reply, 0, &reply), Ok(reply.len()));
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        assert_eq!(export.read(back_input, 0, &mut bytes), Ok(bytes.len()));
+        let Some(SessionInput::Pointer(sample)) = SessionInput::from_bytes(bytes) else { panic!() };
+        assert_eq!((sample.target, sample.action, sample.buttons), (back, 1, 1));
+        assert_eq!(export.input.push(next), Err(EAGAIN));
+        reply[1] = 0;
+        reply[5..].copy_from_slice(&bytes);
+        assert_eq!(export.read(front_input, 0, &mut bytes), Err(EAGAIN));
+        assert_eq!(export.write(back_reply, 0, &reply), Ok(reply.len()));
+        assert_eq!(export.read(front_input, 0, &mut bytes), Ok(bytes.len()));
+        let Some(SessionInput::Pointer(motion)) = SessionInput::from_bytes(bytes) else { panic!() };
+        assert_eq!((motion.target, motion.x, motion.action), (front, 2, 0));
+        let other_front_window = export.windows.reserve(20).unwrap();
+        export.windows.publish(other_front_window).unwrap();
+        export.release_window(20, front, None).unwrap();
+        reply[1] = 1;
+        reply[5..].copy_from_slice(&bytes);
+        assert_eq!(export.write(front_reply, 0, &reply), Ok(reply.len()));
+        assert_eq!(export.input.pending_bytes(10, false), 30 * SESSION_KEY_BYTES);
+    }
+
+    #[test]
+    fn pointer_reply_continues_one_authentic_sample_through_remaining_branches() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let [root, back, middle, front] = [10, 20, 30, 40].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        for (process, id) in [(20, back), (30, middle), (40, front)] {
+            export.windows.set_structural_parent(process, id, (10, root)).unwrap();
+            let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, process).unwrap();
+            let mut packet = [0; 21];
+            packet[0] = USER_CHILD_POINTER_BOUNDS_UPDATE;
+            for (field, word) in packet[1..].chunks_exact_mut(4).zip([id, 0, 0, 4, 3]) {
+                field.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+            export.close(writer);
+        }
+        export.windows.replace_top_level(10, core::iter::once(Ok(TopLevelUpdate {
+            id: root, group: 0, raise: false, labels: None, tile_origin: None, pointer_bounds: Some([0, 0, 4, 3]),
+        }))).unwrap();
+        export.enqueue_hardware_pointer(1, 2, 3, 2).unwrap();
+        for (process, id) in [(40, front), (30, middle), (20, back)] {
+            let reader = export.open_io(GraphicsNode::UserInput, O_RDONLY, process).unwrap();
+            let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, process).unwrap();
+            let mut packet = [0; 5 + SESSION_KEY_BYTES];
+            packet[0] = USER_POINTER_REPLY;
+            packet[1] = 1;
+            assert_eq!(export.read(reader, 0, &mut packet[5..]), Ok(SESSION_KEY_BYTES));
+            let wire = packet[5..].try_into().unwrap();
+            assert_eq!(SessionInput::from_bytes(wire), Some(SessionInput::Pointer(SessionPointer {
+                process, capture: 0, target: id, target_subtree: false, x: 1, y: 2, action: 3, buttons: 2, swapped: false, time_us: 42,
+            })));
+            if process == 40 {
+                let wrong = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+                assert_eq!(export.write(wrong, 0, &packet), Err(EPERM));
+                export.close(wrong);
+                packet[5 + 12] = 3;
+                assert_eq!(export.write(writer, 0, &packet), Err(ENOENT));
+                packet[5..].copy_from_slice(&wire);
+            }
+            if process == 20 {
+                export.windows.update_capture(10, root, true).unwrap();
+            }
+            assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+            assert_eq!(export.write(writer, 0, &packet), Err(ENOENT));
+            export.close(reader);
+            export.close(writer);
+        }
+        let reader = export.open_io(GraphicsNode::UserInput, O_RDONLY, 10).unwrap();
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        assert_eq!(export.read(reader, 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+            process: 10, capture: root, target: 0, target_subtree: false, x: 1, y: 2, action: 3, buttons: 2, swapped: false, time_us: 42,
+        })));
+        assert_eq!(export.read(reader, 0, &mut bytes), Err(EAGAIN));
+
+        export.windows.update_capture(10, root, false).unwrap();
+        export.enqueue_hardware_pointer(1, 2, 0, 0).unwrap();
+        let reader = export.open_io(GraphicsNode::UserInput, O_RDONLY, 40).unwrap();
+        let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 40).unwrap();
+        let mut accepted = [0; 5 + SESSION_KEY_BYTES];
+        accepted[0] = USER_POINTER_REPLY;
+        assert_eq!(export.read(reader, 0, &mut accepted[5..]), Ok(SESSION_KEY_BYTES));
+        assert_eq!(export.write(writer, 0, &accepted), Ok(accepted.len()));
+        accepted[1] = 1;
+        assert_eq!(export.write(writer, 0, &accepted), Err(ENOENT));
+        assert_eq!(export.input.take(30, false), Err(EAGAIN));
+        export.close(reader);
+        export.close(writer);
+
+        export.enqueue_hardware_pointer(1, 2, 1, 1).unwrap();
+        for (process, id) in [(40, front), (30, middle), (20, back), (10, root)] {
+            let reader = export.open_io(GraphicsNode::UserInput, O_RDONLY, process).unwrap();
+            let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, process).unwrap();
+            assert_eq!(export.read(reader, 0, &mut accepted[5..]), Ok(SESSION_KEY_BYTES));
+            let wire = accepted[5..].try_into().unwrap();
+            assert_eq!(SessionInput::from_bytes(wire), Some(SessionInput::Pointer(SessionPointer {
+                process, capture: 0, target: id, target_subtree: false, x: 1, y: 2, action: 1, buttons: 1, swapped: false, time_us: 42,
+            })));
+            assert_eq!(export.write(writer, 0, &accepted), Ok(accepted.len()));
+            export.close(reader);
+            export.close(writer);
+        }
+        for process in [10, 20, 30, 40] {
+            assert_eq!(export.input.take(process, false), Err(EAGAIN));
+        }
+    }
+
+    #[test]
+    fn foreign_child_pointer_routing_respects_capture_and_top_level_occlusion() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_child_layers(&mut layers);
+        let [root, child, overlay] = [10, 20, 30].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        export.windows.set_structural_parent(20, child, (10, root)).unwrap();
+        let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        let mut packet = [0; 21];
+        packet[0] = USER_CHILD_POINTER_BOUNDS_UPDATE;
+        for (field, word) in packet[1..].chunks_exact_mut(4).zip([child, 10, 10, 30, 30]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+        let top = |id, group, pointer_bounds| TopLevelUpdate {
+            id, group, raise: false, labels: None, tile_origin: None, pointer_bounds: Some(pointer_bounds),
+        };
+        export.windows.replace_top_level(10, core::iter::once(Ok(top(root, 0, [0, 0, 40, 40])))).unwrap();
+        export.enqueue_hardware_pointer(20, 20, 1, 1).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, child);
+
+        let _display = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let mut header = [0; super::super::USER_CHILD_LAYER_MASKED_HEADER_BYTES];
+        for (field, word) in header.chunks_exact_mut(4).zip([
+            child, 20, 20, 22, 21, super::super::USER_CHILD_LAYER_MASKED,
+        ]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        let layer = export.open_io(GraphicsNode::ChildLayer, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(layer, 0, &header), Ok(header.len()));
+        assert_eq!(export.write(layer, header.len() as u64, &[0]), Ok(1));
+        export.enqueue_hardware_pointer(21, 20, 2, 0).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, child);
+        assert_eq!(export.write(layer, header.len() as u64 + 1, &[0x80]), Ok(1));
+        export.close(layer);
+        export.enqueue_hardware_pointer(20, 20, 1, 1).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, child);
+        let nested = export.windows.reserve(40).unwrap();
+        export.windows.publish(nested).unwrap();
+        export.windows.set_structural_parent(40, nested, (20, child)).unwrap();
+        let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 40).unwrap();
+        for (field, word) in packet[1..].chunks_exact_mut(4).zip([nested, 20, 20, 22, 21]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+        export.enqueue_hardware_pointer(20, 20, 1, 1).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(40, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, nested);
+        export.enqueue_hardware_pointer(21, 20, 2, 0).unwrap();
+        assert_eq!(export.input.take(20, false), Err(EAGAIN));
+        assert_eq!(export.input.take(40, false), Err(EAGAIN));
+        let SessionInput::Pointer(pointer) = export.input.take(10, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, 0);
+
+        for (x, expected) in [(20i32, &[(40, nested), (20, child), (10, root)][..]), (21, &[(10, root)][..])] {
+            let query = export.open_io(GraphicsNode::FindWindow, O_RDWR, 10).unwrap();
+            let mut request = [super::super::USER_WINDOW_FIND_POINT; 9];
+            request[1..5].copy_from_slice(&x.to_le_bytes());
+            request[5..].copy_from_slice(&20i32.to_le_bytes());
+            assert_eq!(export.write(query, 0, &request), Ok(request.len()));
+            let mut offset = request.len() as u64;
+            let mut identity = [0; 8];
+            for &(process, id) in expected {
+                assert_eq!(export.read(query, offset, &mut identity), Ok(8));
+                assert_eq!(identity[..4], u32::to_le_bytes(process));
+                assert_eq!(identity[4..], id.to_le_bytes());
+                offset += identity.len() as u64;
+            }
+            assert_eq!(export.read(query, offset, &mut identity), Ok(0));
+            export.close(query);
+        }
+
+        export.windows.replace_top_level(30, core::iter::once(Ok(top(overlay, 2, [0, 0, 40, 40])))).unwrap();
+        export.enqueue_hardware_pointer(20, 20, 2, 0).unwrap();
+        assert_eq!(export.input.take(20, false), Err(EAGAIN));
+        let SessionInput::Pointer(pointer) = export.input.take(30, false).unwrap() else { panic!() };
+        assert_eq!((pointer.target, pointer.target_subtree), (overlay, true));
+        export.windows.update_capture(20, child, true).unwrap();
+        export.enqueue_hardware_pointer(21, 20, 1, 1).unwrap();
+        let SessionInput::Pointer(pointer) = export.input.take(20, false).unwrap() else { panic!() };
+        assert_eq!(pointer.target, 0);
+    }
+
+    #[test]
+    fn client_bounds_updates_are_owned_and_coalesce_for_foreign_children() {
+        use crate::session_calls::USER_PARENT_CLIENT_CHANGED;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [parent, child, local] = [10, 20, 10].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        export.windows.set_structural_parent(10, local, (10, parent)).unwrap();
+        let writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        let foreign_writer = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 20).unwrap();
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let local_receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 10).unwrap();
+        let mut packet = [0; 21];
+        let bounds = |bytes: &mut [u8; 21], [left, top, right, bottom]: [i32; 4]| {
+            bytes[0] = USER_CLIENT_BOUNDS_UPDATE;
+            for (field, word) in bytes[1..].chunks_exact_mut(4).zip([parent, left as u32, top as u32, right as u32, bottom as u32]) {
+                field.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        bounds(&mut packet, [0, 0, 20, 20]);
+        assert_eq!(export.write(foreign_writer, 0, &packet), Err(EPERM));
+        assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+        let latest = [-20, 6, 62, 71];
+        bounds(&mut packet, latest);
+        assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+        assert!(export.stat_open(GraphicsNode::UserSend, receive).unwrap().st_size > 0);
+        let mut notice = [0; USER_CALL_BYTES + USER_WINDOW_RECT_BYTES];
+        assert_eq!(export.read(receive, 0, &mut notice[..USER_CALL_BYTES]), Err(EINVAL));
+        assert_eq!(export.read(receive, 0, &mut notice), Ok(notice.len()));
+        assert_eq!(&notice[..4], &[0; 4]);
+        let message = SessionMessage { process: 20, window: child, id: USER_PARENT_CLIENT_CHANGED, wparam: parent, lparam: 10 };
+        assert_eq!(&notice[4..USER_CALL_BYTES], &message.to_bytes());
+        for (field, word) in notice[USER_CALL_BYTES..].chunks_exact(4).zip(latest) {
+            assert_eq!(field, &word.to_le_bytes());
+        }
+        assert_eq!(export.write(writer, 0, &packet), Ok(packet.len()));
+        assert_eq!(export.read(receive, 0, &mut notice), Err(EAGAIN));
+        assert_eq!(export.read(local_receive, 0, &mut notice), Err(EAGAIN));
+    }
+
+    #[test]
+    fn foreign_parent_loss_notifies_the_child_process_on_release_and_reset() {
+        use crate::session_calls::USER_DESTROY_ORPHANED_CHILD;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [first, child, second, replacement] = [10, 20, 10, 30].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        let node = GraphicsNode::UserSend;
+        let receive = export.open_io(node, O_RDONLY, 20).unwrap();
+        let other_receive = export.open_io(node, O_RDONLY, 30).unwrap();
+        let owner_send = export.open_io(node, O_RDWR, 30).unwrap();
+        let release = export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, 10).unwrap();
+        let mut incoming = [0; USER_CALL_BYTES];
+        export.windows.set_structural_parent(20, child, (10, first)).unwrap();
+        let forged = SessionMessage { process: 20, window: child, id: USER_DESTROY_ORPHANED_CHILD, wparam: 0, lparam: 0 };
+        assert_eq!(export.write(owner_send, 0, &forged.to_bytes()), Err(EINVAL));
+        assert_eq!(export.stat_open(node, receive).unwrap().st_size, 0);
+        assert_eq!(export.write(release, 0, &first.to_le_bytes()), Ok(4));
+        assert_eq!(export.stat_open(node, receive).unwrap().st_size, USER_CALL_BYTES as i64);
+        assert_eq!(export.stat_open(node, other_receive).unwrap().st_size, 0);
+        assert_eq!(export.read(receive, 0, &mut incoming[..4]), Err(EINVAL));
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(USER_CALL_BYTES));
+        assert_eq!(&incoming[..4], &[0; 4]);
+        assert_eq!(&incoming[4..], &forged.to_bytes());
+        assert_eq!(export.read(receive, 0, &mut incoming), Err(EAGAIN));
+
+        export.windows.set_structural_parent(20, child, (10, second)).unwrap();
+        export.reset_process(10);
+        assert_eq!(export.stat_open(node, receive).unwrap().st_size, USER_CALL_BYTES as i64);
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(USER_CALL_BYTES));
+        export.reset_process(10);
+        assert_eq!(export.read(receive, 0, &mut incoming), Err(EAGAIN));
+
+        let last = export.windows.reserve(10).unwrap();
+        export.windows.publish(last).unwrap();
+        export.windows.set_structural_parent(20, child, (10, last)).unwrap();
+        export.reset_process(10);
+        export.windows.set_structural_parent(20, child, (30, replacement)).unwrap();
+        assert_eq!(export.read(receive, 0, &mut incoming), Err(EAGAIN));
+    }
+
+    #[test]
+    fn size_box_command_requires_its_registered_structural_parent() {
+        use crate::session_calls::USER_SIZE_BOX_COMMAND;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [parent, child, unrelated] = [10, 20, 10].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        let caller = export.open_io(GraphicsNode::UserSend, O_RDWR, 20).unwrap();
+        let foreign = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let receiver = export.open_io(GraphicsNode::UserSend, O_RDONLY, 10).unwrap();
+        let mut request = [0; USER_MESSAGE_BYTES + USER_WINDOW_RECT_BYTES];
+        let mut message = SessionMessage { process: 10, window: unrelated, id: USER_SIZE_BOX_COMMAND, wparam: 0xf004, lparam: 0 };
+        request[..USER_MESSAGE_BYTES].copy_from_slice(&message.to_bytes());
+        for (field, word) in request[USER_MESSAGE_BYTES..].chunks_exact_mut(4).zip([child, 0, (-90_000_i32) as u32, 130_000]) {
+            field.copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(export.write(caller, 0, &request), Err(EPERM));
+        message.window = parent;
+        request[..USER_MESSAGE_BYTES].copy_from_slice(&message.to_bytes());
+        assert_eq!(export.write(foreign, 0, &request), Err(EPERM));
+        assert_eq!(export.write(caller, 0, &request), Ok(request.len()));
+        let mut delivered = [0; USER_CALL_BYTES + USER_WINDOW_RECT_BYTES];
+        assert_eq!(export.read(receiver, 0, &mut delivered), Ok(delivered.len()));
+        assert_eq!(&delivered[4..USER_CALL_BYTES], &message.to_bytes());
+        assert_eq!(&delivered[USER_CALL_BYTES..USER_CALL_BYTES + 4], &child.to_le_bytes());
+        assert_eq!(&delivered[USER_CALL_BYTES + 4..USER_CALL_BYTES + 8], &20u32.to_le_bytes());
+        assert_eq!(&delivered[USER_CALL_BYTES + 8..], &request[USER_MESSAGE_BYTES + 8..]);
+    }
+
+    #[test]
+    fn foreign_popup_ownership_validates_mixed_cycles_and_notifies_the_popup_process() {
+        use crate::session_calls::{
+            USER_DESTROY_ORPHANED_CHILD, USER_POPUP_OWNER_CLOSED, USER_POPUP_OWNER_OPENED,
+            USER_POPUP_OWNER_UPDATE, USER_POPUP_OWNER_VISIBILITY, USER_WINDOW_RELATION_UPDATE,
+        };
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [owner, popup, child, replacement] = [10, 20, 20, 30].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        let node = GraphicsNode::WindowIdentity;
+        let popup_writer = export.open_io(node, O_WRONLY, 20).unwrap();
+        let owner_writer = export.open_io(node, O_WRONLY, 10).unwrap();
+        let reader = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let packet = |kind, fields: &[u32], output: &mut [u8]| {
+            output[0] = kind;
+            for (field, word) in output[1..].chunks_exact_mut(4).zip(fields) {
+                field.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        let mut link = [0; 13];
+        packet(USER_POPUP_OWNER_UPDATE, &[popup, 10, owner], &mut link);
+        assert_eq!(export.write(owner_writer, 0, &link), Err(EPERM));
+        assert_eq!(export.write(popup_writer, 0, &link), Ok(link.len()));
+        assert_eq!(export.windows.structural_parent((20, popup)), None);
+        assert_eq!(export.windows.parent_or_owner((20, popup)), Some((10, owner)));
+        export.windows.set_structural_parent(20, child, (20, popup)).unwrap();
+        assert_eq!(export.windows.set_structural_parent(10, owner, (20, child)), Err(EINVAL));
+        packet(USER_POPUP_OWNER_UPDATE, &[owner, 20, child], &mut link);
+        assert_eq!(export.write(owner_writer, 0, &link), Err(EINVAL));
+
+        let mut role = [0; 17];
+        packet(USER_WINDOW_RELATION_UPDATE, &[popup, 10, owner, 1], &mut role);
+        assert_eq!(export.write(owner_writer, 0, &role), Err(EPERM));
+        assert_eq!(export.write(popup_writer, 0, &role), Ok(role.len()));
+        assert_eq!(export.windows.structural_parent((20, popup)), Some((10, owner)));
+        assert_eq!(export.windows.parent_or_owner((20, popup)), Some((10, owner)));
+        packet(USER_WINDOW_RELATION_UPDATE, &[popup, 20, child, 0], &mut role);
+        assert_eq!(export.write(popup_writer, 0, &role), Err(EINVAL));
+        assert_eq!(export.windows.structural_parent((20, popup)), Some((10, owner)));
+        packet(USER_WINDOW_RELATION_UPDATE, &[popup, 10, owner, 0], &mut role);
+        assert_eq!(export.write(popup_writer, 0, &role), Ok(role.len()));
+        assert_eq!(export.windows.structural_parent((20, popup)), None);
+        assert_eq!(export.windows.parent_or_owner((20, popup)), Some((10, owner)));
+
+        let mut bytes = [0; USER_CALL_BYTES];
+        let mut visibility = [0; 9];
+        for (show, id) in [(0, USER_POPUP_OWNER_CLOSED), (1, USER_POPUP_OWNER_OPENED)] {
+            packet(USER_POPUP_OWNER_VISIBILITY, &[owner, show], &mut visibility);
+            assert_eq!(export.write(popup_writer, 0, &visibility), Err(EPERM));
+            assert_eq!(export.write(owner_writer, 0, &visibility), Ok(visibility.len()));
+            assert_eq!(export.read(reader, 0, &mut bytes), Ok(USER_CALL_BYTES));
+            assert_eq!(&bytes[..4], &[0; 4]);
+            assert_eq!(&bytes[4..], &SessionMessage { process: 20, window: popup, id, wparam: owner, lparam: 10 }.to_bytes());
+        }
+        assert_eq!(export.write(owner_writer, 0, &owner.to_le_bytes()), Ok(4));
+        assert_eq!(export.read(reader, 0, &mut bytes), Ok(USER_CALL_BYTES));
+        assert_eq!(SessionMessage::from_bytes(bytes[4..].try_into().unwrap()).id, USER_DESTROY_ORPHANED_CHILD);
+
+        packet(USER_POPUP_OWNER_UPDATE, &[popup, 30, replacement], &mut link);
+        assert_eq!(export.write(popup_writer, 0, &link), Ok(link.len()));
+        export.reset_process(30);
+        packet(USER_POPUP_OWNER_UPDATE, &[popup, 0, 0], &mut link);
+        assert_eq!(export.write(popup_writer, 0, &link), Ok(link.len()));
+        assert_eq!(export.read(reader, 0, &mut bytes), Err(EAGAIN));
+    }
+
+    #[test]
+    fn foreign_child_cursor_skips_local_and_removed_children() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [root, local, first, second] = [10, 10, 20, 30].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        for (process, child) in [(10, local), (20, first), (30, second)] {
+            export.windows.set_structural_parent(process, child, (10, root)).unwrap();
+        }
+        let query = |export: &mut GraphicsExport<'_, Probe<'_>>, after, expected: [u32; 2]| {
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            let request = SessionMessage {
+                process: 10, window: root, id: USER_QUERY_FOREIGN_CHILD, wparam: after, lparam: 0,
+            };
+            assert_eq!(export.write(send, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+            assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+            let mut result = [0; USER_RESULT_BYTES + 8];
+            assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
+            assert_eq!(&result[..USER_RESULT_BYTES], &[0; USER_RESULT_BYTES]);
+            for (field, word) in result[USER_RESULT_BYTES..].chunks_exact(4).zip(expected) {
+                assert_eq!(field, &word.to_le_bytes());
+            }
+            export.close(send);
+        };
+        query(&mut export, 0, [20, first]);
+        export.reset_process(20);
+        query(&mut export, first, [30, second]);
+        query(&mut export, second, [0, 0]);
+    }
+
+    #[test]
+    fn session_ancestry_follows_live_structural_parents_across_processes() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let [root, middle, leaf] = [10, 20, 30].map(|process| {
+            let id = export.windows.reserve(process).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        let [root_writer, middle_writer, leaf_writer] = [10, 20, 30].map(|process| {
+            export.open_io(GraphicsNode::WindowIdentity, O_WRONLY, process).unwrap()
+        });
+        let edge = |child, process, parent| {
+            let mut bytes = [0; 12];
+            for (field, value) in bytes.chunks_exact_mut(4).zip([child, process, parent]) {
+                field.copy_from_slice(&u32::to_le_bytes(value));
+            }
+            bytes
+        };
+        assert_eq!(export.write(root_writer, 0, &edge(middle, 10, root)), Err(EPERM));
+        assert_eq!(export.write(middle_writer, 0, &edge(middle, 20, root)), Err(ENOENT));
+        assert_eq!(export.write(middle_writer, 1, &edge(middle, 10, root)), Err(EINVAL));
+        assert_eq!(export.write(middle_writer, 0, &edge(middle, 10, root)), Ok(12));
+        assert_eq!(export.write(leaf_writer, 0, &edge(leaf, 20, middle)), Ok(12));
+        assert_eq!(export.write(root_writer, 0, &edge(root, 30, leaf)), Err(EINVAL));
+        let query = |export: &mut GraphicsExport<'_, Probe<'_>>, parent_process, parent_id, expected: u32| {
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            let request = SessionMessage {
+                process: 30, window: leaf, id: USER_QUERY_SESSION_ANCESTOR,
+                wparam: parent_id, lparam: parent_process,
+            };
+            assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+            let mut result = [0; USER_RESULT_BYTES];
+            assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
+            assert_eq!(&result[..4], &[0; 4]);
+            assert_eq!(&result[4..], &expected.to_le_bytes());
+            export.close(send);
+        };
+        let get_parent = |export: &mut GraphicsExport<'_, Probe<'_>>, process: u32, id: u32| {
+            let parent_query = SessionMessage {
+                process: 30, window: leaf, id: USER_QUERY_WINDOW_PARENT, wparam: USER_PARENT_IDENTITY, lparam: 0,
+            };
+            let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+            assert_eq!(export.write(send, 0, &parent_query.to_bytes()), Ok(USER_MESSAGE_BYTES));
+            let mut result = [0; USER_RESULT_BYTES + 8];
+            assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
+            assert_eq!(&result[..USER_RESULT_BYTES], &[0; USER_RESULT_BYTES]);
+            assert_eq!(&result[USER_RESULT_BYTES..][..4], &process.to_le_bytes());
+            assert_eq!(&result[USER_RESULT_BYTES + 4..], &id.to_le_bytes());
+            export.close(send);
+        };
+        get_parent(&mut export, 20, middle);
+
+        query(&mut export, 10, root, 1);
+        query(&mut export, 20, middle, 1);
+        query(&mut export, 30, leaf, 0);
+        export.reset_process(20);
+        get_parent(&mut export, 0, 0);
+        query(&mut export, 10, root, 0);
+        query(&mut export, 20, middle, 0);
+    }
+
+    fn check_scalar_window_query(query_id: u32, scalar: u32) {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let caller = export.windows.reserve(10).unwrap();
+        let target = export.windows.reserve(20).unwrap();
+        for id in [caller, target] {
+            export.windows.publish(id).unwrap();
+        }
+        let send = export.open_io(GraphicsNode::UserSend, O_RDWR, 10).unwrap();
+        let receive = export.open_io(GraphicsNode::UserSend, O_RDONLY, 20).unwrap();
+        let reply = export.open_io(GraphicsNode::UserSend, O_WRONLY, 20).unwrap();
+        let other = export.open_io(GraphicsNode::UserSend, O_WRONLY, 10).unwrap();
+        let post = export.open_io(GraphicsNode::UserEvent, O_WRONLY, 10).unwrap();
+        let wparam = if query_id == USER_QUERY_WINDOW_CHILD {
+            let ancestor = export.windows.reserve(20).unwrap();
+            export.windows.publish(ancestor).unwrap();
+            ancestor
+        } else {
+            0
+        };
+        let request = SessionMessage { process: 20, window: target, id: query_id, wparam, lparam: 0 };
+        assert_eq!(export.write(post, 0, &request.to_bytes()), Err(EINVAL));
+        let invalid_wparam = if query_id == USER_QUERY_WINDOW_PARENT { 2 } else { u32::from(wparam == 0) };
+        let malformed = SessionMessage { wparam: invalid_wparam, ..request };
+        assert_eq!(export.write(send, 0, &malformed.to_bytes()), Err(EINVAL));
+        if query_id == USER_QUERY_WINDOW_CHILD {
+            assert_eq!(export.write(send, 0, &SessionMessage { wparam: caller, ..request }.to_bytes()), Err(ENOENT));
+        }
+        assert_eq!(export.write(send, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(export.write(send, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        let mut incoming = [0; USER_CALL_BYTES];
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(incoming.len()));
+        assert_eq!(&incoming[4..], &request.to_bytes());
+        let mut response = [0; USER_REPLY_BYTES];
+        response[..4].copy_from_slice(&incoming[..4]);
+        response[8..].copy_from_slice(&scalar.to_le_bytes());
+        assert_eq!(export.write(other, 0, &response), Err(EPERM));
+        assert_eq!(export.write(reply, 0, &response), Ok(response.len()));
+        let mut result = [0; USER_RESULT_BYTES];
+        assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
+        assert_eq!(&result, &response[4..]);
+    }
+
+    #[test]
     fn posted_messages_preserve_records_and_revoke_read_leases() {
         use crate::EAGAIN;
-        use crate::ninep::{PostedSessionMessage, USER_MESSAGE_BYTES};
+        use crate::ninep::{PostedSessionMessage, POSTED_USER_MESSAGE_BYTES, USER_MESSAGE_BYTES};
         use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
         static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -946,7 +4944,7 @@ mod tests {
             enabled: &enabled,
             graphics: true,
             staging: [0; HGC_FRAME_BYTES],
-        }, || Ok(NOW.load(Relaxed)));
+        }, || Ok(u64::from(NOW.load(Relaxed))));
         let register = |export: &mut GraphicsExport<'_, _>, process| {
             let handle = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, process).unwrap();
             let mut id = [0; 4];
@@ -962,17 +4960,23 @@ mod tests {
         let other = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 20).unwrap();
         let message = SessionMessage { process: 10, window, id: WM_USER, wparam: 0, lparam: -1 };
         assert_eq!(export.write(post, 0, &message.to_bytes()[..19]), Err(EINVAL));
+        export.enqueue_hardware_pointer(14, 22, 0, 0).unwrap();
         for wparam in 0..64 {
             let pending = SessionMessage { wparam, ..message };
             assert_eq!(export.write(post, 0, &pending.to_bytes()), Ok(USER_MESSAGE_BYTES));
         }
         assert_eq!(export.write(post, 0, &message.to_bytes()), Err(EAGAIN));
+        assert_eq!(export.open_io(GraphicsNode::UserPointer, O_WRONLY, 30).err(), Some(ENOENT));
+        let pointer = export.open_io(GraphicsNode::UserPointer, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(pointer, 0, &[33, 0, 0, 0, 55, 0, 0, 0]), Ok(8));
         NOW.store(0, Relaxed);
         let mut record = [0; POSTED_USER_MESSAGE_BYTES];
         assert_eq!(export.read(other, 0, &mut record), Err(EAGAIN));
         assert_eq!(export.read(reader, 0, &mut record[..USER_MESSAGE_BYTES]), Err(EINVAL));
         assert_eq!(export.read(reader, 0, &mut record), Ok(POSTED_USER_MESSAGE_BYTES));
-        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage { message, time: u32::MAX });
+        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage {
+            message, stamp: SessionMessageStamp { time_us: u64::from(u32::MAX), position: [14, 22] },
+        });
 
         let another = register(&mut export, 10);
         let app = SessionMessage { window: 0, ..message };
@@ -982,7 +4986,9 @@ mod tests {
         assert_eq!(export.read(reader, 0, &mut record), Err(EBADF));
         let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
         assert_eq!(export.read(reader, 0, &mut record), Ok(POSTED_USER_MESSAGE_BYTES));
-        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage { message: app, time: 0 });
+        assert_eq!(PostedSessionMessage::from_bytes(record), PostedSessionMessage {
+            message: app, stamp: SessionMessageStamp { time_us: 0, position: [33, 55] },
+        });
         assert_eq!(export.read(reader, 0, &mut record), Err(EAGAIN));
 
         assert_eq!(export.write(post, 0, &SessionMessage { window: another, ..message }.to_bytes()), Ok(USER_MESSAGE_BYTES));
@@ -991,6 +4997,1780 @@ mod tests {
         assert_eq!(export.read(reader, 0, &mut record), Err(EBADF));
         let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
         assert_eq!(export.read(reader, 0, &mut record), Err(EAGAIN));
+    }
+
+    #[test]
+    fn control_posts_require_the_child_owner_and_preserve_the_extended_record_on_short_read() {
+        use crate::ninep::{PostedSessionMessage, POSTED_USER_MESSAGE_BYTES};
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(77));
+        let parent = export.windows.reserve(10).unwrap();
+        let other_parent = export.windows.reserve(10).unwrap();
+        let child = export.windows.reserve(20).unwrap();
+        let foreign_writer = export.windows.reserve(30).unwrap();
+        for window in [parent, other_parent, child, foreign_writer] {
+            export.windows.publish(window).unwrap();
+        }
+        export.windows.set_structural_parent(20, child, (10, parent)).unwrap();
+        let post = export.open_io(GraphicsNode::UserEvent, O_WRONLY, 20).unwrap();
+        let forged = export.open_io(GraphicsNode::UserEvent, O_WRONLY, 30).unwrap();
+        let reader = export.open_io(GraphicsNode::UserEvent, O_RDONLY, 10).unwrap();
+        let message = SessionMessage { process: 10, window: parent, id: crate::session_messages::USER_CONTROL_COMMAND, wparam: u32::MAX, lparam: -19 };
+        let source = SessionControlSource { process: 20, window: child };
+        let mut request = [0; USER_MESSAGE_BYTES + USER_POST_CONTROL_SOURCE_BYTES];
+        request[..USER_MESSAGE_BYTES].copy_from_slice(&message.to_bytes());
+        request[USER_MESSAGE_BYTES..].copy_from_slice(&source.to_bytes());
+        assert_eq!(export.write(forged, 0, &request), Err(EPERM));
+        request[..USER_MESSAGE_BYTES].copy_from_slice(&SessionMessage { window: other_parent, ..message }.to_bytes());
+        assert_eq!(export.write(post, 0, &request), Err(EPERM));
+        request[..USER_MESSAGE_BYTES].copy_from_slice(&message.to_bytes());
+        assert_eq!(export.write(post, 0, &request), Ok(request.len()));
+        let mut record = [0; POSTED_USER_MESSAGE_BYTES + USER_POST_CONTROL_SOURCE_BYTES];
+        assert_eq!(export.read(reader, 0, &mut record[..POSTED_USER_MESSAGE_BYTES]), Err(EINVAL));
+        assert_eq!(export.read(reader, 0, &mut record), Ok(record.len()));
+        let (header, extension) = record.split_at(POSTED_USER_MESSAGE_BYTES);
+        assert_eq!(PostedSessionMessage::from_bytes(header.try_into().unwrap()).message, message);
+        assert_eq!(SessionControlSource::from_bytes(extension.try_into().unwrap()), source);
+        assert_eq!(export.read(reader, 0, &mut record), Err(EAGAIN));
+    }
+
+    #[test]
+    fn focus_updates_verify_ownership_and_follow_window_lifetime() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        for id in [first, second] {
+            export.windows.publish(id).unwrap();
+        }
+        let reader = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"userfocus").unwrap();
+        let writer = export.open_io(reader, O_WRONLY, 10).unwrap();
+        let other = export.open_io(reader, O_WRONLY, 20).unwrap();
+        let request = |id: u32, command| {
+            let [a, b, c, d] = id.to_le_bytes();
+            [a, b, c, d, command]
+        };
+        assert_eq!(export.write(writer, 0, &request(second, 1)), Err(EPERM));
+        assert_eq!(export.write(writer, 1, &request(first, 1)), Err(EINVAL));
+        assert_eq!(export.write(writer, 0, &request(first, 2)), Err(EINVAL));
+        assert_eq!(export.write(writer, 0, &request(first, 1)), Ok(5));
+        assert_eq!(export.write(other, 0, &request(second, 1)), Ok(5));
+        assert_eq!(export.write(writer, 0, &request(first, 0)), Ok(5));
+        let mut focus = [0; 8];
+        assert_eq!(export.read(reader, 0, &mut focus), Ok(8));
+        assert_eq!(&focus[..4], &20u32.to_le_bytes());
+        assert_eq!(&focus[4..], &second.to_le_bytes());
+        export.release_window(20, second, None).unwrap();
+        assert_eq!(export.write(other, 0, &request(second, 1)), Err(EBADF));
+        assert_eq!(export.read(reader, 0, &mut focus), Ok(8));
+        assert_eq!(focus, [0; 8]);
+        assert_eq!(export.write(writer, 0, &request(first, 1)), Ok(5));
+        export.reset_process(10);
+        assert_eq!(export.read(reader, 0, &mut focus), Ok(8));
+        assert_eq!(focus, [0; 8]);
+    }
+
+    #[test]
+    fn graphics_resume_commits_on_read_and_latches_the_keyboard_at_transition() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let screen = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let exchange = export.open_io(GraphicsNode::Control, O_RDWR, 10).unwrap();
+        assert!(matches!(export.open_io(GraphicsNode::Control, O_RDWR, 20), Err(EBUSY)));
+        let graphics = [HgcControl::Graphics as u8];
+        let text = [HgcControl::Text as u8];
+        let mut flags = [0xff];
+        assert_eq!(export.read(exchange, 1, &mut flags), Err(EINVAL));
+        assert_eq!(export.write(exchange, 0, &text), Err(EINVAL));
+        assert_eq!(export.write(exchange, 0, &graphics), Ok(1));
+        assert_eq!(export.read(exchange, 1, &mut flags), Err(EBUSY));
+        assert_eq!(flags, [0xff]);
+        export.close(screen);
+        assert_eq!(export.write(GraphicsNode::Control, 0, &text), Ok(1));
+        assert_eq!(export.read(exchange, 1, &mut []), Ok(0));
+        assert!(!export.display.graphics_mode());
+        export.enqueue_hardware_key(0x14, 0x3a, 0).unwrap();
+        export.enqueue_hardware_key(0x14, 0xba, 0).unwrap();
+        assert_eq!(export.read(exchange, 1, &mut flags), Ok(1));
+        assert!(export.display.graphics_mode());
+        assert_eq!(flags, [0x40]);
+        export.enqueue_hardware_key(0x14, 0x3a, 0).unwrap();
+        assert_eq!(export.read(GraphicsNode::UserKeyboardState, 0, &mut flags), Ok(1));
+        assert_eq!(flags, [0]);
+        assert_eq!(export.read(exchange, 1, &mut flags), Ok(1));
+        assert_eq!(flags, [0x40]);
+        assert_eq!(export.read(exchange, 2, &mut flags), Ok(0));
+        export.close(exchange);
+        let next = export.open_io(GraphicsNode::Control, O_RDWR, 20).unwrap();
+        assert_eq!(export.read(next, 1, &mut flags), Err(EINVAL));
+        assert_eq!(export.write(next, 0, &graphics), Ok(1));
+        export.close(next);
+        assert!(matches!(export.open_io(GraphicsNode::Control, O_RDWR, 10), Ok(GraphicsNode::ControlResume)));
+    }
+
+    #[test]
+    fn keyboard_state_tracks_hardware_during_text_mode_without_queuing_input() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        export.enqueue_hardware_key(0x11, 0x9d, 0).unwrap();
+        let window = export.windows.reserve(10).unwrap();
+        export.windows.publish(window).unwrap();
+        export.windows.update_focus(10, window, true).unwrap();
+        let screen = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let producer = export.open_io(GraphicsNode::UserKeyboard, O_WRONLY, 10).unwrap();
+        let state = GraphicsNode::UserKeyboardState;
+        assert!(matches!(export.open_io(state, O_WRONLY, 10), Err(EACCES)));
+        assert!(matches!(export.open_io(state, O_RDONLY, 10), Ok(GraphicsNode::UserKeyboardState)));
+        let mut injected = [0; 12];
+        injected[0] = 0x90;
+        injected[4] = 0x45;
+        assert_eq!(export.write(producer, 0, &injected), Ok(12));
+        let mut snapshot = [0xff];
+        assert_eq!(export.read(state, 0, &mut snapshot), Ok(1));
+        assert_eq!(snapshot, [0]);
+        let mut scans = [0xff; 3];
+        assert_eq!(export.read(state, 0, &mut scans), Ok(3));
+        assert_eq!(scans, [0, 0x9d, 0x80]);
+
+        export.close(screen);
+        assert_eq!(export.write(GraphicsNode::Control, 0, &[HgcControl::Text as u8]), Ok(1));
+        for (key, scan) in [(0x10, 0x2a), (0x10, 0x36), (0x10, 0xaa),
+                            (0x12, 0x38), (0x14, 0x3a), (0x14, 0x3a), (0x14, 0xba)] {
+            export.enqueue_hardware_key(key, scan, 0).unwrap();
+        }
+        assert_eq!(export.read(state, 0, &mut snapshot), Ok(1));
+        assert_eq!(snapshot, [0x49]);
+        assert_eq!(export.read(state, 0, &mut scans), Ok(3));
+        assert_eq!(scans, [0x49, 0x9d, 0x80]);
+        assert_eq!(export.read(state, 1, &mut snapshot), Ok(0));
+        assert_eq!(export.input.take(10, false), Err(EAGAIN));
+        export.enqueue_hardware_key(0x14, 0x3a, 0).unwrap();
+        assert_eq!(export.read(state, 0, &mut snapshot), Ok(1));
+        assert_eq!(snapshot, [0x09]);
+    }
+
+    #[test]
+    fn hardware_keys_keep_the_modifier_context_from_before_focus_changes() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(second).unwrap();
+        export.windows.update_focus(10, first, true).unwrap();
+        export.enqueue_hardware_key(0x12, 0x38, 0).unwrap();
+        export.enqueue_hardware_key(0x11, 0x1d, 0).unwrap();
+        export.enqueue_hardware_key(0x78, 0x43, 0).unwrap();
+        export.windows.update_focus(20, second, true).unwrap();
+        export.enqueue_hardware_key(0x78, 0x43, 0).unwrap();
+        export.enqueue_hardware_key(0x11, 0x9d, 0).unwrap();
+        export.enqueue_hardware_key(0x79, 0x44, 0).unwrap();
+
+        for (vk, control, alt, previous_down) in [
+            (0x78, true, true, true), (0x11, true, true, true), (0x79, false, true, false),
+        ] {
+            let record = export.input.take(20, true).unwrap();
+            let key = SessionKey::from_bytes(record.to_bytes());
+            assert_eq!((key.window, key.virtual_key), (second, vk));
+            assert_eq!(key.hardware_context(), Some((control, alt)));
+            assert_eq!(key.previous_key_down(), Some(previous_down));
+        }
+    }
+
+    #[test]
+    fn session_keyboard_routes_to_focus_and_limits_total_pending_records() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(second).unwrap();
+        let screen = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let node = GraphicsNode::UserKeyboard;
+        assert!(matches!(export.open_io(node, O_WRONLY, 20), Err(EPERM)));
+        let writer = export.open_io(node, O_WRONLY, 10).unwrap();
+        let first_reader = export.open_io(node, O_RDONLY, 10).unwrap();
+        let second_reader = export.open_io(node, O_RDONLY, 20).unwrap();
+        let mut down = [0; 12];
+        down[0] = 0x41;
+        down[4] = 0x1e;
+        down[8] = 1;
+        let mut up = down;
+        up[4] |= 0x80;
+        assert_eq!(export.write(writer, 0, &[0; 12]), Err(EINVAL));
+        assert_eq!(export.write(writer, 0, &down), Ok(12));
+        assert_eq!(export.stat_open(node, first_reader).unwrap().st_size, 0);
+        export.windows.update_focus(10, first, true).unwrap();
+        for index in 0..29 {
+            down[4] = 0x1e + index;
+            assert_eq!(export.write(writer, 0, &down), Ok(12));
+        }
+        export.windows.update_focus(20, second, true).unwrap();
+        assert_eq!(export.write(writer, 0, &up), Ok(12));
+        assert_eq!(export.write(writer, 0, &up), Err(crate::EAGAIN));
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        assert_eq!(export.read(second_reader, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionKey::from_bytes(bytes), SessionKey {
+            process: 20, window: second, virtual_key: 0x41, scan: 0x9e, modifiers: 1, time_us: 42,
+        });
+        assert_eq!(export.read(second_reader, 0, &mut bytes), Err(crate::EAGAIN));
+        assert_eq!(export.write(writer, 0, &up), Ok(12));
+        export.reset_process(20);
+        assert_eq!(export.stat_open(node, first_reader).unwrap().st_size, (29 * SESSION_KEY_BYTES) as i64);
+        export.close(screen);
+        assert_eq!(export.write(writer, 0, &down), Err(EPERM));
+        export.write(GraphicsNode::Control, 0, &[HgcControl::Text as u8]).unwrap();
+        assert_eq!(export.stat_open(node, first_reader).unwrap().st_size, 0);
+    }
+
+    #[test]
+    fn hardware_overrun_reports_each_failed_insertion_and_does_not_replay_stale_motion() {
+        std::thread_local! {
+            static BEEPS: Cell<u32> = const { Cell::new(0) };
+        }
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_speaker(|first, second| {
+            assert_eq!((first, second), ((33 << 16) | 0x0533, (47 << 16) | 0x0633));
+            BEEPS.set(BEEPS.get() + 1);
+            Err(EAGAIN)
+        });
+        let window = export.windows.reserve(20).unwrap();
+        export.windows.publish(window).unwrap();
+        export.windows.update_focus(20, window, true).unwrap();
+        export.windows.update_capture(20, window, true).unwrap();
+
+        for _ in 0..29 {
+            export.enqueue_hardware_key(65, 0x9e, 0).unwrap();
+        }
+        export.enqueue_hardware_pointer(20, 30, 0, 0).unwrap();
+        export.enqueue_hardware_pointer(25, 30, 0, 0).unwrap();
+        assert_eq!(export.enqueue_hardware_pointer(25, 30, 1, 1), Err(EAGAIN));
+        assert_eq!(BEEPS.get(), 1);
+        for _ in 0..29 {
+            assert!(matches!(export.input.take(20, false), Ok(SessionInput::Key(_))));
+        }
+        let Ok(SessionInput::Pointer(motion)) = export.input.take(20, false) else { panic!() };
+        assert_eq!((motion.x, motion.action), (25, 0));
+        assert_eq!(export.input.take(20, false), Err(EAGAIN));
+
+        for _ in 0..29 {
+            export.enqueue_hardware_key(65, 0x9e, 0).unwrap();
+        }
+        export.enqueue_hardware_key(65, 0x1e, 0).unwrap();
+        export.enqueue_hardware_pointer(40, 30, 0, 0).unwrap();
+        export.enqueue_hardware_key(65, 0x1e, 0).unwrap();
+        assert_eq!(BEEPS.get(), 1);
+        assert_eq!(export.enqueue_hardware_key(65, 0x9e, 0), Err(EAGAIN));
+        assert_eq!(BEEPS.get(), 3);
+        for _ in 0..29 {
+            assert!(matches!(export.input.take(20, false), Ok(SessionInput::Key(_))));
+        }
+        let Ok(SessionInput::Key(key)) = export.input.take(20, true) else { panic!() };
+        assert_eq!(key.repeat_count(), 2);
+        assert_eq!(export.input.take(20, false), Err(EAGAIN));
+    }
+
+    #[test]
+    fn input_readers_follow_the_process_registration_across_window_replacement() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let [first, second] = [(); 2].map(|()| {
+            let id = export.windows.reserve(20).unwrap();
+            export.windows.publish(id).unwrap();
+            id
+        });
+        let input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        let keyboard = export.open_io(GraphicsNode::UserKeyboard, O_RDONLY, 20).unwrap();
+        export.windows.update_focus(20, second, true).unwrap();
+        export.release_window(20, first, None).unwrap();
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        for (reader, node) in [(input, GraphicsNode::UserInput), (keyboard, GraphicsNode::UserKeyboard)] {
+            export.enqueue_hardware_key(65, 30, 0).unwrap();
+            assert_eq!(export.stat_open(node, reader).unwrap().st_size, SESSION_KEY_BYTES as i64);
+            assert_eq!(export.read(reader, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+            let key = SessionKey::from_bytes(bytes);
+            assert_eq!((key.process, key.window), (20, second));
+        }
+
+        let replacement = export.windows.reserve(20).unwrap();
+        export.release_window(20, second, None).unwrap();
+        export.windows.publish(replacement).unwrap();
+        export.windows.update_focus(20, replacement, true).unwrap();
+        export.enqueue_hardware_key(65, 30, 0).unwrap();
+        assert_eq!(export.stat_open(GraphicsNode::UserInput, input).map(|stat| stat.st_size), Err(EBADF));
+        assert_eq!(export.read(keyboard, 0, &mut bytes), Err(EBADF));
+        let fresh = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        assert_eq!(export.read(fresh, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionKey::from_bytes(bytes).window, replacement);
+        export.reset_process(20);
+        assert_eq!(export.read(fresh, 0, &mut bytes), Err(EBADF));
+    }
+
+    #[test]
+    fn ending_the_session_revokes_peer_registrations_and_keeps_the_writer_barrier() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19_000));
+        let owner = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let control = export.open_io(GraphicsNode::Control, O_WRONLY, 10).unwrap();
+        let foreign = export.open_io(GraphicsNode::Control, O_WRONLY, 20).unwrap();
+        let config = export.open_io(GraphicsNode::DoubleClickTime, O_WRONLY, 20).unwrap();
+        let read_config = export.open_io(GraphicsNode::DoubleClickTime, O_RDONLY, 10).unwrap();
+        let blink = export.open_io(GraphicsNode::CaretBlinkTime, O_RDONLY, 10).unwrap();
+        let blink_writer = export.open_io(GraphicsNode::CaretBlinkTime, O_WRONLY, 20).unwrap();
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, blink).unwrap().st_size, 0);
+        assert_eq!(export.write(blink_writer, 0, &u32::MAX.to_le_bytes()), Err(EINVAL));
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, blink).unwrap().st_size, 0);
+        assert_eq!(export.write(blink_writer, 0, &0u32.to_le_bytes()), Ok(4));
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, blink).unwrap().st_size, USER_CARET_BLINK_BYTES as i64);
+        let mut blink_snapshot = [0; USER_CARET_BLINK_BYTES];
+        assert_eq!(export.read(blink, 0, &mut blink_snapshot), Ok(USER_CARET_BLINK_BYTES));
+        assert_eq!(blink_snapshot, [1, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(export.write(config, 0, &[1, 2, 3]), Err(EINVAL));
+        assert_eq!(export.write(config, 0, &u32::MAX.to_le_bytes()), Ok(4));
+        let mut interval = [0; 4];
+        assert_eq!(export.read(read_config, 0, &mut interval), Ok(4));
+        assert_eq!(u32::from_le_bytes(interval), u32::MAX);
+        let peer = export.windows.reserve(20).unwrap();
+        export.windows.publish(peer).unwrap();
+        let menu_writer = export.open_io(GraphicsNode::SystemMenuFlags, O_WRONLY, 20).unwrap();
+        let mut menu_update = [0; 12];
+        menu_update[8] = 8;
+        assert_eq!(export.write(menu_writer, 0, &menu_update), Ok(12));
+        export.windows.update_focus(20, peer, true).unwrap();
+        export.windows.update_capture(20, peer, true).unwrap();
+        let input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        export.enqueue_hardware_key(65, 30, 0).unwrap();
+
+        assert_eq!(export.write(foreign, 0, &[HgcControl::EndSession as u8]), Err(EPERM));
+        assert!(export.windows.owns(20, peer));
+        assert_eq!(export.write(control, 0, &[HgcControl::EndSession as u8]), Ok(1));
+        assert_eq!(export.write(menu_writer, 0, &menu_update), Err(EBADF));
+        let mut menu_flags = [0xff; SYSTEM_MENU_FLAG_COUNT * 4];
+        assert_eq!(export.read(GraphicsNode::SystemMenuFlags, 0, &mut menu_flags), Ok(menu_flags.len()));
+        assert_eq!(menu_flags, [0; SYSTEM_MENU_FLAG_COUNT * 4]);
+        assert_eq!(export.read(read_config, 0, &mut interval), Ok(4));
+        assert_eq!(u32::from_le_bytes(interval), DEFAULT_DOUBLE_CLICK_TIME);
+        assert_eq!(export.read(blink, 0, &mut blink_snapshot), Ok(USER_CARET_BLINK_BYTES));
+        assert_eq!(u32::from_le_bytes(blink_snapshot[4..8].try_into().unwrap()), 500);
+        assert_eq!(export.write(config, 0, &700u32.to_le_bytes()), Err(EBADF));
+        assert!(!export.display.graphics_mode());
+        assert!(!export.windows.owns(20, peer));
+        assert_eq!(export.windows.focus(), None);
+        assert_eq!(export.windows.capture(), None);
+        assert_eq!(export.read(input, 0, &mut [0; SESSION_KEY_BYTES]), Err(EBADF));
+        assert_eq!(export.write(owner, 0, &[0]), Err(EBADF));
+        assert_eq!(export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, 20).err(), Some(EBADF));
+        assert_eq!(export.write(foreign, 0, &[HgcControl::Graphics as u8]), Err(EBUSY));
+
+        export.close(owner);
+        assert_eq!(export.write(foreign, 0, &[HgcControl::Graphics as u8]), Ok(1));
+        let window = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, 20).unwrap();
+        let mut identity = [0; 4];
+        assert_eq!(export.read(window, 0, &mut identity), Ok(4));
+        assert_ne!(u32::from_le_bytes(identity), peer);
+        assert_eq!(export.read(input, 0, &mut [0; SESSION_KEY_BYTES]), Err(EBADF));
+    }
+
+    #[test]
+    fn timer_cancellation_reply_keeps_its_boundary_across_peer_allocations() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19)).with_timer_clock(|| Ok(1_000));
+        for process in [10, 20] {
+            let window = export.windows.reserve(process).unwrap();
+            export.windows.publish(window).unwrap();
+        }
+        let request = |active, slot, kind| {
+            let mut record = [0; USER_TIMER_UPDATE_BYTES];
+            record[..3].copy_from_slice(&[active, slot, kind]);
+            record[7..].copy_from_slice(&(u32::from(slot) + 1).to_le_bytes());
+            record
+        };
+        let writer = export.open_io(GraphicsNode::TimerControl, O_WRONLY, 10).unwrap();
+        let cancel = export.open_io(GraphicsNode::TimerControl, O_RDWR, 10).unwrap();
+        let peer = export.open_io(GraphicsNode::TimerControl, O_WRONLY, 20).unwrap();
+        let mut reply = [0; 4];
+        assert_eq!(export.read(cancel, 0, &mut reply), Err(EAGAIN));
+        assert_eq!(export.write(writer, 0, &request(1, 0, 0)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.write(cancel, 0, &request(0, 0, 0)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.write(peer, 0, &request(1, 16, 1)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.timers.occupied(), 1 << 16);
+        assert_eq!(export.read(cancel, USER_TIMER_UPDATE_BYTES as u64, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 0);
+        assert_eq!(export.write(cancel, 0, &request(0, 0, 0)), Err(EBUSY));
+        export.close(cancel);
+
+        let retry = export.open_io(GraphicsNode::TimerControl, O_RDWR, 10).unwrap();
+        assert_eq!(export.read(retry, 0, &mut reply), Err(EAGAIN));
+        assert_eq!(export.write(retry, 0, &request(0, 16, 1)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.read(retry, USER_TIMER_UPDATE_BYTES as u64, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), USER_TIMER_MISSING);
+        assert_eq!(export.timers.occupied(), 1 << 16);
+    }
+
+    #[test]
+    fn timer_slots_qualify_owners_and_release_on_window_and_process_teardown() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19)).with_timer_clock(|| Ok(1_000));
+        let first = export.windows.reserve(10).unwrap();
+        let peer = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(peer).unwrap();
+        let first_fd = export.open_io(GraphicsNode::TimerControl, O_WRONLY, 10).unwrap();
+        let peer_fd = export.open_io(GraphicsNode::TimerControl, O_WRONLY, 20).unwrap();
+        let request = |active, slot, kind, window: u32, id: u32| {
+            let mut record = [0; USER_TIMER_UPDATE_BYTES];
+            record[..3].copy_from_slice(&[active, slot, kind]);
+            record[3..7].copy_from_slice(&window.to_le_bytes());
+            record[7..].copy_from_slice(&id.to_le_bytes());
+            record
+        };
+        assert_eq!(export.write(first_fd, 0, &request(1, 0, 0, first, 12)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.write(peer_fd, 0, &request(1, 0, 0, peer, 12)), Err(crate::EAGAIN));
+        assert_eq!(export.write(peer_fd, 0, &request(1, 1, 0, first, 12)), Err(EPERM));
+        assert_eq!(export.write(peer_fd, 0, &request(1, 16, 0, peer, 12)), Err(EINVAL));
+        assert_eq!(export.write(peer_fd, 0, &request(0, 0, 0, first, 12)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.write(peer_fd, 0, &request(1, 16, 1, 0, 17)), Ok(USER_TIMER_UPDATE_BYTES));
+        assert_eq!(export.timers.occupied(), 1 | (1 << 16));
+        export.release_window(10, first, None).unwrap();
+        assert_eq!(export.timers.occupied(), 1 << 16);
+        export.reset_process(20);
+        assert_eq!(export.timers.occupied(), 0);
+        assert_eq!(export.write(peer_fd, 0, &request(1, 16, 1, 0, 17)), Err(EBADF));
+    }
+
+    #[test]
+    fn timer_epoch_starts_at_first_publication_and_resets_at_session_end() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static NOW: AtomicU32 = AtomicU32::new(0);
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19)).with_timer_clock(|| Ok(u64::from(NOW.load(Relaxed))));
+        let mut record = [0; USER_TIMER_CLOCK_BYTES];
+        assert_eq!(export.open_io(GraphicsNode::UserTimer, O_WRONLY, 30).err(), Some(EACCES));
+        let timer = export.open_io(GraphicsNode::UserTimer, O_RDONLY, 30).unwrap();
+        assert_eq!(export.read(timer, 0, &mut record), Err(ENOENT));
+        let writer = export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let control = export.open_io(GraphicsNode::Control, O_WRONLY, 10).unwrap();
+        let first = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, 10).unwrap();
+        NOW.store(30_001, Relaxed);
+        assert_eq!(export.read(first, 0, &mut [0; 4]), Ok(4));
+        NOW.store(90_005, Relaxed);
+        let peer = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, 20).unwrap();
+        assert_eq!(export.read(peer, 0, &mut [0; 4]), Ok(4));
+        assert_eq!(export.read(timer, 0, &mut record), Ok(USER_TIMER_CLOCK_BYTES));
+        assert_eq!(&record[..8], &30_001u64.to_le_bytes());
+        assert_eq!(&record[8..], &90_005u64.to_le_bytes());
+        export.reset_process(20);
+        assert_eq!(export.read(timer, 0, &mut record), Ok(USER_TIMER_CLOCK_BYTES));
+        assert_eq!(&record[..8], &30_001u64.to_le_bytes());
+
+        assert_eq!(export.write(control, 0, &[HgcControl::EndSession as u8]), Ok(1));
+        assert_eq!(export.read(timer, 0, &mut record), Err(ENOENT));
+        export.close(writer);
+        assert_eq!(export.write(control, 0, &[HgcControl::Graphics as u8]), Ok(1));
+        NOW.store(150_009, Relaxed);
+        let next = export.open_io(GraphicsNode::WindowIdentity, O_RDONLY, 30).unwrap();
+        assert_eq!(export.read(next, 0, &mut [0; 4]), Ok(4));
+        assert_eq!(export.read(timer, 0, &mut record), Ok(USER_TIMER_CLOCK_BYTES));
+        assert_eq!(&record[..8], &150_009u64.to_le_bytes());
+        assert_eq!(&record[8..], &150_009u64.to_le_bytes());
+    }
+
+    #[test]
+    fn caret_transfer_wakes_watchers_and_a_stale_release_keeps_the_new_owner() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(19));
+        let first = export.windows.reserve(10).unwrap();
+        let next = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(next).unwrap();
+        let first_fd = export.open_io(GraphicsNode::WindowCaret, O_WRONLY, 10).unwrap();
+        let next_fd = export.open_io(GraphicsNode::WindowCaret, O_WRONLY, 20).unwrap();
+        let reader = export.open_io(GraphicsNode::WindowCaret, O_RDONLY, 30).unwrap();
+        let command = |id: u32, operation, (x, y): (i32, i32)| {
+            let mut record = [0; 13];
+            record[..4].copy_from_slice(&id.to_le_bytes());
+            record[4] = operation;
+            record[5..9].copy_from_slice(&x.to_le_bytes());
+            record[9..].copy_from_slice(&y.to_le_bytes());
+            record
+        };
+        assert_eq!(export.write(first_fd, 0, &command(first, 1, (0, 0))), Ok(13));
+        let watch = export.open_io(GraphicsNode::CaretBlinkTime, O_RDONLY, 10).unwrap();
+        assert_eq!(export.write(first_fd, 0, &command(next, 1, (0, 0))), Err(EPERM));
+        assert_eq!(export.write(first_fd, 0, &command(first, 2, (-2, 8))), Ok(13));
+        assert_eq!(export.write(next_fd, 0, &command(next, 1, (0, 0))), Err(crate::EAGAIN));
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, watch).unwrap().st_size, 0);
+        assert_eq!(export.write(next_fd, 0, &command(next, 1, (-2, 8))), Ok(13));
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, watch).unwrap().st_size, USER_CARET_BLINK_BYTES as i64);
+        assert_eq!(export.write(first_fd, 0, &command(first, 2, (0, 0))), Err(EPERM));
+        assert_eq!(export.write(first_fd, 0, &command(first, 0, (0, 0))[..5]), Ok(5));
+        assert_eq!(export.windows.caret(), Some((20, next)));
+        let watch = export.open_io(GraphicsNode::CaretBlinkTime, O_RDONLY, 10).unwrap();
+        assert!(export.release_window(20, next, None).is_ok());
+        assert_eq!(export.stat_open(GraphicsNode::CaretBlinkTime, watch).unwrap().st_size, USER_CARET_BLINK_BYTES as i64);
+        assert_eq!(export.windows.caret(), None);
+        let mut saved = [0; 8];
+        assert_eq!(export.read(reader, 0, &mut saved), Ok(8));
+        assert_eq!(saved, [254, 255, 255, 255, 8, 0, 0, 0]);
+        assert_eq!(export.write(first_fd, 0, &command(first, 1, (-2, 8))), Ok(13));
+        export.reset_process(10);
+        assert_eq!(export.windows.caret(), None);
+    }
+
+    #[test]
+    fn clearing_class_snapshot_keeps_other_processes_registered() {
+        use crate::session_windows::USER_CLASS_RECORD_BYTES;
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let mut data = [0; USER_CLASS_RECORD_BYTES];
+        data[0] = 1;
+        let writer_a = export.open_io(GraphicsNode::FindWindow, O_WRONLY, 10).unwrap();
+        let writer_b = export.open_io(GraphicsNode::FindWindow, O_WRONLY, 20).unwrap();
+        data[1] = b'a';
+        export.write(writer_a, 0, &data).unwrap();
+        data[1] = b'b';
+        export.write(writer_b, 0, &data).unwrap();
+        assert!(export.windows.known_class(b"a"));
+        assert!(export.windows.known_class(b"b"));
+        assert_eq!(export.write(writer_a, 0, &[USER_CLASS_SNAPSHOT_CLEAR]), Ok(1));
+        assert!(!export.windows.known_class(b"a"));
+        assert!(export.windows.known_class(b"b"));
+    }
+
+    #[test]
+    fn exhausted_first_registration_posts_system_error_only_to_top_level_windows() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        for process in [10, 20] {
+            let top = export.windows.reserve(process).unwrap();
+            let child = export.windows.reserve(process).unwrap();
+            export.windows.publish(top).unwrap();
+            export.windows.publish(child).unwrap();
+            export.windows.replace_top_level(process, core::iter::once(Ok(TopLevelUpdate {
+                id: top, group: 0, raise: false, labels: None, tile_origin: None, pointer_bounds: None,
+            }))).unwrap();
+        }
+        for _ in 4..MAX_WINDOWS {
+            export.windows.reserve(20).unwrap();
+        }
+        let identity = GraphicsNode::WindowIdentity;
+        assert_eq!(export.open_io(identity, O_RDONLY, 10).err(), Some(ENOSPC));
+        assert_eq!(export.events.pending_bytes(10), 0);
+        assert_eq!(export.open_io(identity, O_RDONLY, 30).err(), Some(ENOSPC));
+        for (process, window, _) in export.windows.top_level() {
+            let posted = export.events.take(process).unwrap();
+            assert_eq!(posted.message, SessionMessage {
+                process, window, id: WM_SYSTEMERROR, wparam: 8, lparam: 0,
+            });
+            assert_eq!(posted.stamp.time_us, 42);
+            assert_eq!(export.events.pending_bytes(process), 0);
+        }
+    }
+
+    #[test]
+    fn focus_exchange_returns_the_owner_at_commit_and_rejects_stale_clear() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(second).unwrap();
+        let update = |id: u32, active| {
+            let [a, b, c, d] = id.to_le_bytes();
+            [a, b, c, d, active]
+        };
+        let node = GraphicsNode::WindowFocus;
+        let original = export.open_io(node, O_WRONLY, 10).unwrap();
+        export.write(original, 0, &update(first, 1)).unwrap();
+        let exchange = export.open_io(node, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(exchange, 0, &update(first, 1)), Err(EPERM));
+        assert_eq!(export.write(exchange, 0, &update(second, 1)), Ok(5));
+        let stale_clear = export.open_io(node, O_RDWR, 10).unwrap();
+        assert_eq!(export.write(stale_clear, 0, &update(first, 0)), Ok(5));
+        let mut reply = [0; 8];
+        assert_eq!(export.read(stale_clear, 5, &mut reply), Ok(8));
+        assert_eq!(reply, [0; 8]);
+        assert_eq!(export.windows.focus(), Some((20, second)));
+        let clear = export.open_io(node, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(clear, 0, &update(second, 0)), Ok(5));
+        assert_eq!(export.windows.focus(), None);
+        assert_eq!(export.read(clear, 5, &mut reply), Ok(8));
+        assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(reply[4..].try_into().unwrap()), second);
+        assert_eq!(export.read(exchange, 5, &mut reply), Ok(8));
+        assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(reply[4..].try_into().unwrap()), first);
+    }
+
+    #[test]
+    fn system_modal_exchange_blocks_peer_hardware_input_until_owner_exits() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let peer = export.windows.reserve(10).unwrap();
+        let dialog = export.windows.reserve(20).unwrap();
+        let nested = export.windows.reserve(20).unwrap();
+        for window in [peer, dialog, nested] {
+            export.windows.publish(window).unwrap();
+        }
+        export.windows.replace_top_level(20, core::iter::once(Ok(TopLevelUpdate {
+            id: nested, group: 2, raise: false, labels: None, tile_origin: None, pointer_bounds: Some([10, 10, 50, 50]),
+        }))).unwrap();
+        let peer_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 10).unwrap();
+        let dialog_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        export.windows.update_focus(10, peer, true).unwrap();
+        export.windows.update_capture(10, peer, true).unwrap();
+        export.enqueue_hardware_key(0x41, 0x1e, 0).unwrap();
+        let modal = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"usersysmodal").unwrap();
+        let peer_modal = export.open_io(modal, O_RDWR, 10).unwrap();
+        let request = |id: u32, active| {
+            let [a, b, c, d] = id.to_le_bytes();
+            [a, b, c, d, active]
+        };
+        assert_eq!(export.write(peer_modal, 0, &request(dialog, 1)), Err(EPERM));
+        let activation = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(activation, 0, &request(dialog, 2)), Ok(5));
+        let mut reply = [0xff; 8];
+        assert_eq!(export.read(activation, 5, &mut reply), Ok(8));
+        assert_eq!(reply, [0; 8]);
+        assert_eq!(export.windows.system_modal(), None);
+        export.close(activation);
+        let claim = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(claim, 0, &request(dialog, 1)), Ok(5));
+        assert_eq!(export.write(peer_modal, 0, &request(peer, 1)), Err(EBUSY));
+        assert_eq!(export.write(peer_modal, 0, &request(peer, 0)), Ok(5));
+        assert_eq!(export.windows.update_focus(10, peer, true), Err(EBUSY));
+        assert_eq!(export.windows.update_capture(10, peer, true), Err(EBUSY));
+        let mut owner = [0; 8];
+        assert_eq!(export.read(modal, 0, &mut owner), Ok(8));
+        assert_eq!(&owner[..4], &20u32.to_le_bytes());
+        assert_eq!(&owner[4..], &dialog.to_le_bytes());
+        let next = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(next, 0, &request(nested, 1)), Ok(5));
+        let mut previous = [0; 8];
+        assert_eq!(export.read(next, 5, &mut previous), Ok(8));
+        assert_eq!(previous, owner);
+
+        assert_eq!(export.windows.capture(), Some((10, peer)));
+        export.enqueue_hardware_key(0x42, 0x30, 0).unwrap();
+        export.enqueue_hardware_pointer(700, 300, 1, 1).unwrap();
+        let mut input = [0; SESSION_KEY_BYTES];
+        assert_eq!(export.read(peer_input, 0, &mut input), Err(EAGAIN));
+        assert_eq!(export.read(dialog_input, 0, &mut input), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionKey::from_bytes(input).window, nested);
+        export.enqueue_hardware_pointer(20, 20, 1, 1).unwrap();
+        assert_eq!(export.read(dialog_input, 0, &mut input), Ok(SESSION_KEY_BYTES));
+        assert!(matches!(SessionInput::from_bytes(input), Some(SessionInput::Pointer(pointer))
+            if pointer.x == 20 && pointer.capture == 0));
+        export.windows.update_capture(20, nested, true).unwrap();
+        export.enqueue_hardware_pointer(700, 300, 2, 0).unwrap();
+        assert_eq!(export.read(dialog_input, 0, &mut input), Ok(SESSION_KEY_BYTES));
+        assert!(matches!(SessionInput::from_bytes(input), Some(SessionInput::Pointer(pointer))
+            if pointer.capture == nested));
+        assert_eq!(export.read(dialog_input, 0, &mut input), Err(EAGAIN));
+
+        let transfer = export.open_io(modal, O_RDWR, 20).unwrap();
+        let transfer_request = |source: u32, target_process: u32, target: u32| {
+            let mut request = [0; USER_SYSTEM_MODAL_TRANSFER_BYTES];
+            for (field, value) in request.chunks_exact_mut(4).zip([source, target_process, target]) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+            request
+        };
+        assert_eq!(export.write(transfer, 0, &transfer_request(dialog, 10, peer)), Err(EAGAIN));
+        assert_eq!(export.write(transfer, 0, &transfer_request(nested, 20, peer)), Err(ENOENT));
+        assert_eq!(export.write(transfer, 0, &transfer_request(nested, 10, peer)), Ok(12));
+        assert_eq!(export.read(transfer, 12, &mut previous), Ok(8));
+        assert_eq!(&previous[..4], &20u32.to_le_bytes());
+        assert_eq!(&previous[4..], &nested.to_le_bytes());
+        export.close(transfer);
+        let stale_clear = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(stale_clear, 0, &request(nested, 0)), Ok(5));
+        assert_eq!(export.windows.system_modal(), Some((10, peer)));
+        export.close(stale_clear);
+        export.enqueue_hardware_key(0x43, 0x2e, 0).unwrap();
+        assert_eq!(export.read(dialog_input, 0, &mut input), Err(EAGAIN));
+        assert_eq!(export.read(peer_input, 0, &mut input), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionKey::from_bytes(input).window, peer);
+        let activation = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(activation, 0, &request(peer, 2)), Err(EPERM));
+        assert_eq!(export.write(activation, 0, &request(nested, 2)), Ok(5));
+        assert_eq!(export.read(activation, 5, &mut owner), Ok(8));
+        assert_eq!(&owner[..4], &10u32.to_le_bytes());
+        assert_eq!(&owner[4..], &peer.to_le_bytes());
+        assert_eq!(export.windows.system_modal(), Some((20, nested)));
+
+        let rollback = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(rollback, 0, &transfer_request(dialog, 0, 0)), Err(EAGAIN));
+        assert_eq!(export.write(rollback, 0, &transfer_request(nested, 0, 0)), Ok(12));
+        assert_eq!(export.windows.system_modal(), None);
+        export.close(rollback);
+        let reclaim = export.open_io(modal, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(reclaim, 0, &request(nested, 1)), Ok(5));
+        export.close(reclaim);
+
+        export.reset_process(20);
+        assert_eq!(export.read(modal, 0, &mut owner), Ok(8));
+        assert_eq!(owner, [0; 8]);
+        export.enqueue_hardware_key(0x43, 0x2e, 0).unwrap();
+        assert_eq!(export.read(peer_input, 0, &mut input), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionKey::from_bytes(input).window, peer);
+    }
+
+    #[test]
+    fn unfinished_dialog_suspensions_recover_on_close_or_exit() {
+        for finish in [None, Some(false), Some(true)] {
+            check_dialog_suspension_recovery(finish);
+        }
+    }
+
+    fn check_dialog_suspension_recovery(reply_read: Option<bool>) {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let caller = export.windows.reserve(10).unwrap();
+        let owner = export.windows.reserve(20).unwrap();
+        let focus = export.windows.reserve(20).unwrap();
+        for window in [caller, owner, focus] {
+            export.windows.publish(window).unwrap();
+        }
+        let node = GraphicsNode::UserSend;
+        let send = export.open_io(node, O_RDWR, 10).unwrap();
+        let receive = export.open_io(node, O_RDONLY, 20).unwrap();
+        let reply = export.open_io(node, O_WRONLY, 20).unwrap();
+        let request = SessionMessage {
+            process: 20, window: owner, id: USER_SUSPEND_DIALOG_OWNER, wparam: 0, lparam: 0,
+        };
+        assert_eq!(export.write(send, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        let mut incoming = [0; USER_CALL_BYTES];
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(USER_CALL_BYTES));
+        let mut prepare = [0; USER_REPLY_BYTES + 8];
+        prepare[..4].copy_from_slice(&incoming[..4]);
+        prepare[4..8].copy_from_slice(&USER_PREPARE_DIALOG_OWNER.to_le_bytes());
+        prepare[12..16].copy_from_slice(&1u32.to_le_bytes());
+        prepare[16..].copy_from_slice(&focus.to_le_bytes());
+        assert_eq!(export.write(reply, 0, &prepare), Ok(prepare.len()));
+        assert_eq!(export.stat_open(node, receive).unwrap().st_size, 0);
+        if let Some(reply_read) = reply_read {
+            let mut answer = [0; USER_REPLY_BYTES + 12];
+            answer[..4].copy_from_slice(&incoming[..4]);
+            answer[12..16].copy_from_slice(&1u32.to_le_bytes());
+            answer[16..20].copy_from_slice(&1u32.to_le_bytes());
+            answer[20..].copy_from_slice(&focus.to_le_bytes());
+            assert_eq!(export.write(reply, 0, &answer), Ok(answer.len()));
+            let mut result = [0; USER_RESULT_BYTES + 12];
+            let offset = USER_MESSAGE_BYTES as u64;
+            assert_eq!(export.read(send, offset, &mut result[..4]), Err(EINVAL));
+            if reply_read {
+                assert_eq!(export.read(send, offset, &mut result), Ok(result.len()));
+            }
+            export.close(send);
+            if reply_read {
+                assert_eq!(export.stat_open(node, receive).unwrap().st_size, 0);
+                assert_eq!(export.read(receive, 0, &mut incoming), Err(EAGAIN));
+                return;
+            }
+        } else {
+            export.reset_process(10);
+        }
+        assert_eq!(export.stat_open(node, receive).unwrap().st_size, USER_CALL_BYTES as i64);
+        assert_eq!(export.read(receive, 0, &mut incoming), Ok(USER_CALL_BYTES));
+        assert_eq!(&incoming[..4], &[0; 4]);
+        assert_eq!(SessionMessage::from_bytes(incoming[4..].try_into().unwrap()), SessionMessage {
+            id: crate::session_calls::USER_RECOVER_DIALOG_OWNER, wparam: focus, lparam: 1, ..request
+        });
+        assert_eq!(export.read(receive, 0, &mut incoming), Err(EAGAIN));
+    }
+
+    #[test]
+    fn direct_system_modal_exchange_returns_and_replaces_the_session_owner() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(second).unwrap();
+        let node = GraphicsNode::WindowSystemModal;
+        let writer = export.open_io(node, O_RDWR, 10).unwrap();
+        let identity = |process: u32, id: u32| {
+            let mut wire = [0; USER_SYSTEM_MODAL_REPLACE_BYTES];
+            wire[..4].copy_from_slice(&process.to_le_bytes());
+            wire[4..].copy_from_slice(&id.to_le_bytes());
+            wire
+        };
+
+        assert_eq!(export.write(writer, 0, &identity(20, first)), Err(ENOENT));
+        assert_eq!(export.write(writer, 0, &identity(0, second)), Err(EINVAL));
+        assert_eq!(export.write(writer, 0, &identity(20, second)), Ok(8));
+        let mut reply = [0xff; 8];
+        assert_eq!(export.read(writer, 8, &mut reply), Ok(8));
+        assert_eq!(reply, [0; 8]);
+
+        let replace = export.open_io(node, O_RDWR, 10).unwrap();
+        assert_eq!(export.write(replace, 0, &identity(10, first)), Ok(8));
+        assert_eq!(export.read(replace, 8, &mut reply), Ok(8));
+        assert_eq!(reply, identity(20, second));
+
+        let clear = export.open_io(node, O_RDWR, 20).unwrap();
+        assert_eq!(export.write(clear, 0, &[0; USER_SYSTEM_MODAL_REPLACE_BYTES]), Ok(8));
+        assert_eq!(export.read(clear, 8, &mut reply), Ok(8));
+        assert_eq!(reply, identity(10, first));
+        assert_eq!(export.windows.system_modal(), None);
+    }
+
+    #[test]
+    fn capture_exchange_returns_each_displaced_owner_on_its_own_fid() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let first = export.windows.reserve(10).unwrap();
+        let second = export.windows.reserve(20).unwrap();
+        export.windows.publish(first).unwrap();
+        export.windows.publish(second).unwrap();
+        assert_eq!(export.open_io(GraphicsNode::WindowCapture, O_RDWR, 30).err(), Some(ENOENT));
+        let first_fd = export.open_io(GraphicsNode::WindowCapture, O_RDWR, 10).unwrap();
+        let second_fd = export.open_io(GraphicsNode::WindowCapture, O_RDWR, 20).unwrap();
+        let mut reply = [0; 8];
+        assert_eq!(export.read(first_fd, 4, &mut reply), Err(EAGAIN));
+        assert_eq!(export.write(first_fd, 0, &second.to_le_bytes()), Err(EPERM));
+        assert_eq!(export.write(first_fd, 0, &first.to_le_bytes()), Ok(4));
+        let watch = export.open_io(GraphicsNode::WindowCapture, O_RDONLY, 10).unwrap();
+        assert_eq!(export.stat_open(GraphicsNode::WindowCapture, watch).unwrap().st_size, 0);
+        assert_eq!(export.write(second_fd, 0, &second.to_le_bytes()), Ok(4));
+        assert_eq!(export.stat_open(GraphicsNode::WindowCapture, watch).unwrap().st_size, 8);
+        let fresh = export.open_io(GraphicsNode::WindowCapture, O_RDONLY, 20).unwrap();
+        assert_eq!(export.stat_open(GraphicsNode::WindowCapture, fresh).unwrap().st_size, 0);
+        assert_eq!(export.read(watch, 0, &mut reply), Ok(8));
+        assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(reply[4..].try_into().unwrap()), second);
+        assert_eq!(export.write(first_fd, 0, &first.to_le_bytes()), Err(EINVAL));
+        assert_eq!(export.read(first_fd, 4, &mut reply), Ok(8));
+        assert_eq!(reply, [0; 8]);
+        assert_eq!(export.read(second_fd, 4, &mut reply[..3]), Ok(3));
+        assert_eq!(export.read(second_fd, 7, &mut reply[3..]), Ok(5));
+        assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(reply[4..].try_into().unwrap()), first);
+        assert_eq!(export.read(second_fd, 12, &mut reply), Ok(0));
+        let [a, b, c, d] = first.to_le_bytes();
+        let stale_release = export.open_io(GraphicsNode::WindowCapture, O_WRONLY, 10).unwrap();
+        assert_eq!(export.write(stale_release, 0, &[a, b, c, d, 2]), Ok(0));
+        assert_eq!(export.windows.capture(), Some((20, second)));
+        let [a, b, c, d] = second.to_le_bytes();
+        let release = export.open_io(GraphicsNode::WindowCapture, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(release, 0, &[a, b, c, d, 2]), Ok(5));
+        assert_eq!(export.windows.capture(), None);
+        export.reset_process(20);
+        assert_eq!(export.stat_open(GraphicsNode::WindowCapture, fresh).unwrap().st_size, 8);
+        assert_eq!(export.read(watch, 0, &mut reply), Ok(8));
+        assert_eq!(reply, [0; 8]);
+        assert_eq!(export.read(second_fd, 4, &mut reply), Err(EBADF));
+        export.close(first_fd);
+        assert!(export.open_io(GraphicsNode::WindowCapture, O_RDWR, 10) == Ok(first_fd));
+    }
+
+    #[test]
+    fn capture_routes_pointer_to_an_owned_window_in_another_process() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        static WARP: AtomicU32 = AtomicU32::new(0);
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42)).with_pointer_output(|x, y| {
+            WARP.store(u32::from(x) | (u32::from(y) << 16), Relaxed);
+        });
+        let renderer = export.windows.reserve(10).unwrap();
+        let target = export.windows.reserve(20).unwrap();
+        export.windows.publish(renderer).unwrap();
+        export.windows.publish(target).unwrap();
+        export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let capture = GraphicsNode::WindowCapture;
+        let client = export.open_io(capture, O_WRONLY, 20).unwrap();
+        let former = export.open_io(capture, O_WRONLY, 10).unwrap();
+        let request = |id: u32, active| {
+            let [a, b, c, d] = id.to_le_bytes();
+            [a, b, c, d, active]
+        };
+        assert_eq!(export.write(former, 0, &request(target, 1)), Err(EPERM));
+        export.write(former, 0, &request(renderer, 1)).unwrap();
+        export.write(client, 0, &request(target, 1)).unwrap();
+        export.write(former, 0, &request(renderer, 0)).unwrap();
+        let display_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 10).unwrap();
+        let target_input = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        export.enqueue_hardware_pointer(700, 300, 1, 1).unwrap();
+        let swap = export.open_io(GraphicsNode::MouseSwap, O_WRONLY, 10).unwrap();
+        let change = |expected: i32, desired: i32| {
+            let mut request = [0; 8];
+            request[..4].copy_from_slice(&expected.to_le_bytes());
+            request[4..].copy_from_slice(&desired.to_le_bytes());
+            request
+        };
+        assert_eq!(export.write(swap, 0, &[0, 2]), Err(EINVAL));
+        assert_eq!(export.write(swap, 0, &change(0, -7)), Ok(8));
+        assert_eq!(export.write(swap, 0, &change(0, 0)), Ok(0));
+        let read_swap = export.open_io(GraphicsNode::MouseSwap, O_RDONLY, 20).unwrap();
+        let mut previous = [0; 4];
+        assert_eq!(export.read(read_swap, 0, &mut previous), Ok(4));
+        assert_eq!(i32::from_le_bytes(previous), -7);
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        assert_eq!(export.read(display_input, 0, &mut bytes), Err(crate::EAGAIN));
+        assert_eq!(export.read(target_input, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+            process: 20, capture: target, target: 0, target_subtree: false, x: 700, y: 300, action: 1, buttons: 1, swapped: false, time_us: 42,
+        })));
+        let writer = export.open_io(GraphicsNode::UserPointer, O_WRONLY, 10).unwrap();
+        let mut move_request = [0; 9];
+        move_request[..4].copy_from_slice(&700i32.to_le_bytes());
+        move_request[4..8].copy_from_slice(&300i32.to_le_bytes());
+        move_request[8] = USER_POINTER_MOVE;
+        assert_eq!(export.write(writer, 0, &move_request), Ok(move_request.len()));
+        assert_eq!(WARP.load(Relaxed), 700 | (300 << 16));
+        assert_eq!(export.read(display_input, 0, &mut bytes), Err(crate::EAGAIN));
+        assert_eq!(export.read(target_input, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+            process: 20, capture: target, target: 0, target_subtree: false, x: 700, y: 300, action: 0, buttons: 1, swapped: true, time_us: 42,
+        })));
+        assert_eq!(export.write(swap, 0, &change(-7, 0)), Ok(8));
+        let mut clip = [0; 16];
+        for (field, value) in clip.chunks_exact_mut(4).zip([600i32, 200, 650, 250]) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(export.write(writer, 0, &clip), Ok(clip.len()));
+        assert_eq!(export.pointer, [649, 249]);
+        assert_eq!(export.message_stamp().unwrap().position, [700, 300]);
+        assert_eq!(export.read(target_input, 0, &mut bytes), Err(crate::EAGAIN));
+        export.write(client, 0, &request(target, 0)).unwrap();
+        assert_eq!(export.read(target_input, 0, &mut bytes), Err(crate::EAGAIN));
+        assert_eq!(export.read(display_input, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+            process: 10, capture: 0, target: 0, target_subtree: false, x: 649, y: 249, action: 0, buttons: 1, swapped: false, time_us: 42,
+        })));
+        assert_eq!(export.message_stamp().unwrap().position, [700, 300]);
+        export.write(client, 0, &request(target, 0)).unwrap();
+        assert_eq!(export.read(display_input, 0, &mut bytes), Err(crate::EAGAIN));
+        export.release_window(20, target, None).unwrap();
+        export.enqueue_hardware_pointer(701, 301, 2, 0).unwrap();
+        assert_eq!(export.read(display_input, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(SessionInput::from_bytes(bytes), Some(SessionInput::Pointer(SessionPointer {
+            process: 10, capture: 0, target: 0, target_subtree: false, x: 649, y: 249, action: 2, buttons: 0, swapped: false, time_us: 42,
+        })));
+        assert_eq!(export.message_stamp().unwrap().position, [649, 249]);
+        assert_eq!(WARP.load(Relaxed), 700 | (300 << 16));
+        assert_eq!(export.write(writer, 0, &move_request), Ok(move_request.len()));
+        assert_eq!(WARP.load(Relaxed), 649 | (249 << 16));
+    }
+
+    #[test]
+    fn published_bounds_route_pointer_before_display_owner_fallback() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let front = export.windows.reserve(20).unwrap();
+        let back = export.windows.reserve(30).unwrap();
+        let renderer = export.windows.reserve(10).unwrap();
+        for id in [front, back, renderer] {
+            export.windows.publish(id).unwrap();
+        }
+        export.open_io(GraphicsNode::Hgc, O_WRONLY, 10).unwrap();
+        let record = |id, order, rect: [i32; 4]| {
+            let mut bytes = [0; 28];
+            for (field, value) in bytes.chunks_exact_mut(4).zip(
+                [USER_TOP_LEVEL_BOUNDS | 1, id, order].into_iter().chain(rect.map(|edge| edge as u32)),
+            ) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        };
+        export.write_top_level(30, 0, &record(back, 0, [0, 0, 80, 90])).unwrap();
+        export.write_top_level(20, 0, &record(front, 2, [-5, -6, 40, 50])).unwrap();
+        assert_eq!(export.write_top_level(20, 0, &record(front, 2, [10, 0, 0, 10])), Err(EINVAL));
+        let query = export.open_io(GraphicsNode::FindWindow, O_RDWR, 10).unwrap();
+        let mut request = [0; 9];
+        request[0] = super::super::USER_WINDOW_FIND_POINT;
+        request[1..5].copy_from_slice(&(-2i32).to_le_bytes());
+        request[5..].copy_from_slice(&25i32.to_le_bytes());
+        assert_eq!(export.write(query, 0, &request[..8]), Err(EINVAL));
+        assert_eq!(export.write(query, 0, &request), Ok(9));
+        let mut identity = [0; 8];
+        assert_eq!(export.read(query, 9, &mut identity), Ok(8));
+        assert_eq!(&identity[..4], &20u32.to_le_bytes());
+        assert_eq!(&identity[4..], &front.to_le_bytes());
+        assert_eq!(export.read(query, 17, &mut identity), Ok(0));
+        export.close(query);
+        let query = export.open_io(GraphicsNode::FindWindow, O_RDWR, 10).unwrap();
+        request[1..5].copy_from_slice(&20i32.to_le_bytes());
+        assert_eq!(export.write(query, 0, &request), Ok(9));
+        assert_eq!(export.read(query, 9, &mut identity), Ok(8));
+        assert_eq!(&identity[..4], &20u32.to_le_bytes());
+        assert_eq!(&identity[4..], &front.to_le_bytes());
+        assert_eq!(export.read(query, 17, &mut identity), Ok(8));
+        assert_eq!(&identity[..4], &30u32.to_le_bytes());
+        assert_eq!(&identity[4..], &back.to_le_bytes());
+        assert_eq!(export.read(query, 25, &mut identity), Ok(0));
+        let display = export.open_io(GraphicsNode::UserInput, O_RDONLY, 10).unwrap();
+        let remote_front = export.open_io(GraphicsNode::UserInput, O_RDONLY, 20).unwrap();
+        let remote_back = export.open_io(GraphicsNode::UserInput, O_RDONLY, 30).unwrap();
+        let mut bytes = [0; SESSION_KEY_BYTES];
+        export.enqueue_hardware_pointer(20, 25, 1, 1).unwrap();
+        assert_eq!(export.read(remote_front, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        assert_eq!(export.read(remote_back, 0, &mut bytes), Err(crate::EAGAIN));
+        export.enqueue_hardware_pointer(40, 25, 2, 0).unwrap();
+        assert_eq!(export.read(remote_back, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        export.write_top_level(20, 0, &record(front, 3, [0; 4])).unwrap();
+        export.enqueue_hardware_pointer(20, 25, 1, 1).unwrap();
+        assert_eq!(export.read(remote_front, 0, &mut bytes), Err(crate::EAGAIN));
+        assert_eq!(export.read(remote_back, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+        export.enqueue_hardware_pointer(80, 25, 2, 0).unwrap();
+        assert_eq!(export.read(display, 0, &mut bytes), Ok(SESSION_KEY_BYTES));
+    }
+
+    #[test]
+    fn top_level_snapshot_uses_only_validated_owned_windows_and_clears_on_release() {
+        const MSIZE: usize = dcpu32_os_abi::IO_BUFFER_MAX;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut atom_storage = [0; 512];
+        let export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_registered_messages(&mut atom_storage).with_system_menu_trees(crate::SharedRam::allocate);
+        let mut server = Session::new(export, MSIZE as u32);
+        let process = Cell::new(0);
+        let reset = Cell::new(None);
+        let mut buffer = [0; MSIZE];
+        let mut client = Client::new(&mut buffer, |output: &mut [u8], length| {
+            if let Some(pid) = reset.take() {
+                server.export_mut().reset_process(pid);
+            }
+            let mut input = [0; MSIZE];
+            input[..length].copy_from_slice(&output[..length]);
+            server.handle_for_process(&input[..length], output, process.get()).map_err(|_| EINVAL)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let open = |client: &mut Client<'_, _>, name: &[u8], flags| {
+            let Walk::Complete { fid, .. } = client.walk(root, &[name]).unwrap() else { panic!("missing device") };
+            let result = client.open(fid, flags);
+            if result.is_err() {
+                client.clunk(fid).unwrap();
+            }
+            result
+        };
+        assert_eq!(open(&mut client, b"usertoplevel", O_WRONLY), Err(EPERM));
+        assert_eq!(open(&mut client, b"usertoplevel", O_RDWR), Err(EACCES));
+        assert_eq!(open(&mut client, b"usermenuflags", O_WRONLY), Err(ENOENT));
+        let register = |client: &mut Client<'_, _>| {
+            let file = open(client, b"userwindow", O_RDONLY).unwrap();
+            let mut id = [0; 4];
+            assert_eq!(client.read(file, 0, &mut id), Ok(4));
+            client.clunk(file.fid).unwrap();
+            u32::from_le_bytes(id)
+        };
+        let encode = |entries: &[(u32, u32)]| {
+            let mut bytes = Vec::from((entries.len() as u32).to_le_bytes());
+            for &(id, group) in entries {
+                bytes.extend_from_slice(&id.to_le_bytes());
+                bytes.extend_from_slice(&group.to_le_bytes());
+            }
+            bytes
+        };
+        let reader = open(&mut client, b"usertoplevel", O_RDONLY).unwrap();
+        let layout = open(&mut client, b"userlayout", O_RDONLY).unwrap();
+        assert_eq!(open(&mut client, b"userlayout", O_WRONLY), Err(EACCES));
+        let counts = |client: &mut Client<'_, _>| {
+            let mut bytes = [0; 8];
+            assert_eq!(client.read(layout, 0, &mut bytes), Ok(bytes.len()));
+            let (tiles, ordinary) = bytes.split_at(4);
+            (u32::from_le_bytes(tiles.try_into().unwrap()), u32::from_le_bytes(ordinary.try_into().unwrap()))
+        };
+        let snapshot = |client: &mut Client<'_, _>| {
+            let mut bytes = [0; USER_TOP_LEVEL_SNAPSHOT_BYTES];
+            let length = client.read(reader, 0, &mut bytes).unwrap();
+            let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert_eq!(length, 4 + 16 * count);
+            let records: Vec<[u32; 4]> = bytes[4..length].chunks_exact(16).map(|record| {
+                core::array::from_fn(|field| u32::from_le_bytes(record[field * 4..][..4].try_into().unwrap()))
+            }).collect();
+            records
+        };
+
+        process.set(10);
+        assert_eq!(open(&mut client, b"usertoplevel", O_WRONLY), Err(ENOENT));
+        let desktop = register(&mut client);
+        let first = register(&mut client);
+        let second = register(&mut client);
+        let own = open(&mut client, b"usertoplevel", O_WRONLY).unwrap();
+        let menu_writer = open(&mut client, b"usermenuflags", O_WRONLY).unwrap();
+        let mut flags_update = [0; 12];
+        flags_update[8] = 8;
+        assert_eq!(client.write(menu_writer, 0, &flags_update), Ok(12));
+        assert_eq!(client.write(menu_writer, 0, &flags_update), Err(crate::EAGAIN));
+        flags_update[8] = 0xff;
+        assert_eq!(client.write(menu_writer, 0, &flags_update), Err(EINVAL));
+        client.clunk(menu_writer.fid).unwrap();
+        process.set(20);
+        let flags_reader = open(&mut client, b"usermenuflags", O_RDONLY).unwrap();
+        let mut flags = [0; SYSTEM_MENU_FLAG_COUNT * 4];
+        assert_eq!(client.read(flags_reader, 0, &mut flags), Ok(flags.len()));
+        assert_eq!(&flags[..4], &[8, 0, 0, 0]);
+        assert_eq!(client.write(flags_reader, 0, &flags_update), Err(EBADF));
+        client.clunk(flags_reader.fid).unwrap();
+        assert_eq!(open(&mut client, b"usermenuitems", O_WRONLY), Err(ENOENT));
+        assert_eq!(open(&mut client, b"usermenutoporder", O_WRONLY), Err(ENOENT));
+        let ordered = open(&mut client, b"usermenutoporder", O_RDONLY).unwrap();
+        let children = open(&mut client, b"usermenuchildorder", O_RDONLY).unwrap();
+        process.set(10);
+        let order_writer = open(&mut client, b"usermenutoporder", O_WRONLY).unwrap();
+        let mut insertion = [0; 17];
+        insertion[5] = 8;
+        insertion[9] = 1;
+        insertion[10..14].copy_from_slice(&0x1_0156_u32.to_le_bytes());
+        insertion[14..].copy_from_slice(b"New");
+        assert_eq!(client.write(order_writer, 1, &insertion), Err(EINVAL));
+        assert_eq!(client.write(order_writer, 0, &insertion), Ok(insertion.len()));
+        process.set(20);
+        let mut ordered_items = [0; SYSTEM_MENU_MAX_ITEMS * SYSTEM_MENU_ORDER_RECORD_BYTES];
+        assert_eq!(client.read(ordered, 0, &mut ordered_items), Ok(6 * SYSTEM_MENU_ORDER_RECORD_BYTES));
+        let inserted = &ordered_items[..SYSTEM_MENU_ORDER_RECORD_BYTES];
+        assert_eq!(&inserted[..12], b"\x06\0\0\0\x08\0\0\0\x03New");
+        assert_eq!(&inserted[105..], &[1, 0x56, 1, 1, 0]);
+        process.set(10);
+        let mut inserted_flags = [2, 6, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0];
+        let mut inserted_kind = [0; 23];
+        inserted_kind[0] = 3;
+        inserted_kind[1] = 6;
+        inserted_kind[9..14].copy_from_slice(&[1, 0x56, 1, 1, 0]);
+        inserted_kind[14] = 2;
+        inserted_kind[18] = 2;
+        assert_eq!(client.write(order_writer, 0, &inserted_flags), Ok(13));
+        assert_eq!(client.write(order_writer, 0, &inserted_flags), Err(crate::EAGAIN));
+        assert_eq!(client.write(order_writer, 0, &inserted_kind), Ok(23));
+        inserted_kind[5] = 2;
+        assert_eq!(client.write(order_writer, 0, &inserted_kind), Err(crate::EAGAIN));
+        inserted_flags[5] = 2;
+        assert_eq!(client.write(order_writer, 0, &inserted_flags), Ok(13));
+        assert_eq!(client.read(ordered, 0, &mut ordered_items), Ok(6 * SYSTEM_MENU_ORDER_RECORD_BYTES));
+        assert_eq!(&ordered_items[105..110], &[2, 0, 0, 0, 0]);
+        process.set(20);
+        assert_eq!(&ordered_items[SYSTEM_MENU_ORDER_RECORD_BYTES..][..4], &[0; 4]);
+        assert_eq!(client.read(children, 0, &mut ordered_items), Ok(SYSTEM_MENU_ORDER_RECORD_BYTES));
+        assert_eq!(&ordered_items[..4], &[5, 0, 0, 0]);
+        client.clunk(children.fid).unwrap();
+        process.set(10);
+        let items_writer = open(&mut client, b"usermenuitems", O_WRONLY).unwrap();
+        let mut item_update = [0; 17];
+        item_update[4] = 8;
+        item_update[8] = 0x88;
+        item_update[12..].copy_from_slice(b"Label");
+        assert_eq!(client.write(items_writer, 0, &item_update), Ok(item_update.len()));
+        assert_eq!(client.write(items_writer, 0, &item_update), Err(crate::EAGAIN));
+        item_update[4] = 0x88;
+        item_update[12] = 0;
+        assert_eq!(client.write(items_writer, 0, &item_update), Err(EINVAL));
+        process.set(20);
+        let items_reader = open(&mut client, b"usermenuitems", O_RDONLY).unwrap();
+        let mut records = [0; SYSTEM_MENU_FLAG_COUNT * (5 + SYSTEM_MENU_LABEL_BYTES)];
+        assert_eq!(client.read(items_reader, 0, &mut records), Ok(records.len()));
+        assert_eq!(&records[..10], b"\x88\0\0\0\x05Label");
+        process.set(10);
+        let command_writer = open(&mut client, b"usermenucommands", O_WRONLY).unwrap();
+        let mut replacement = [0; 22];
+        replacement[4] = 0x88;
+        replacement[8] = 2;
+        replacement[17] = 3;
+        replacement[18..].copy_from_slice(&0x1_0156_u32.to_le_bytes());
+        assert_eq!(client.write(command_writer, 0, &replacement), Ok(22));
+        replacement[4] = 2;
+        assert_eq!(client.write(command_writer, 0, &replacement), Err(crate::EAGAIN));
+        client.clunk(command_writer.fid).unwrap();
+        process.set(20);
+        let command_reader = open(&mut client, b"usermenucommands", O_RDONLY).unwrap();
+        let mut commands = [0; SYSTEM_MENU_FLAG_COUNT * (10 + SYSTEM_MENU_LABEL_BYTES)];
+        assert_eq!(client.read(command_reader, 0, &mut commands), Ok(commands.len()));
+        assert_eq!(&commands[..5], &[2, 0, 0, 0, 0]);
+        assert_eq!(&commands[101..106], &[3, 0x56, 1, 1, 0]);
+        client.clunk(command_reader.fid).unwrap();
+        process.set(10);
+        let mut removal = [0; 12];
+        removal[..4].copy_from_slice(&USER_SYSTEM_MENU_REMOVE.to_le_bytes());
+        assert_eq!(client.write(items_writer, 0, &removal), Ok(12));
+        assert_eq!(client.write(items_writer, 0, &removal), Ok(12));
+        assert_eq!(client.write(order_writer, 0, &insertion), Err(ENOENT));
+        assert_eq!(client.write(order_writer, 0, &[1, 6, 0, 0, 0]), Ok(5));
+        assert_eq!(client.write(order_writer, 0, &[1, 6, 0, 0, 0]), Err(ENOENT));
+        insertion[1..5].copy_from_slice(&SYSTEM_MENU_ORDER_END.to_le_bytes());
+        assert_eq!(client.write(order_writer, 0, &insertion), Ok(insertion.len()));
+        assert_eq!(client.read(ordered, 0, &mut ordered_items), Ok(5 * SYSTEM_MENU_ORDER_RECORD_BYTES));
+        assert_eq!(&ordered_items[4 * SYSTEM_MENU_ORDER_RECORD_BYTES..][..4], &[7, 0, 0, 0]);
+        let mut popup = [0; 20];
+        popup[1..5].copy_from_slice(&SYSTEM_MENU_ORDER_END.to_le_bytes());
+        popup[9] = 4;
+        popup[14..].copy_from_slice(b"\x04More\0");
+        let insert_exchange = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        let mut reply = [0; 8];
+        assert_eq!(client.read(insert_exchange, 0, &mut reply), Err(EAGAIN));
+        assert_eq!(client.write(insert_exchange, 0, &popup[..19]), Err(EINVAL));
+        assert_eq!(client.write(insert_exchange, 0, &popup), Ok(20));
+        assert_eq!(client.write(insert_exchange, 0, &popup), Err(EINVAL));
+        client.clunk(order_writer.fid).unwrap();
+        process.set(20);
+        assert_eq!(client.read(ordered, 0, &mut ordered_items), Ok(6 * SYSTEM_MENU_ORDER_RECORD_BYTES));
+        let popup_row = &ordered_items[5 * SYSTEM_MENU_ORDER_RECORD_BYTES..][..SYSTEM_MENU_ORDER_RECORD_BYTES];
+        assert_eq!(&popup_row[..4], &[8, 0, 0, 0]);
+        assert_eq!(&popup_row[105..], &[4, 9, 0, 0, 0]);
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"9"]).unwrap() else { panic!("missing tree") };
+        assert_eq!(client.open(fid, O_WRONLY), Err(EACCES));
+        let tree = client.open(fid, O_RDONLY).unwrap();
+        let mut packet = [0xff; 16];
+        assert_eq!(client.read(tree, 0, &mut packet), Ok(1));
+        assert_eq!(packet[0], 0);
+        assert_eq!(client.read(tree, 1, &mut packet), Ok(0));
+        process.set(10);
+        let order_writer = open(&mut client, b"usermenutoporder", O_WRONLY).unwrap();
+        let mut replace_popup = [0; 30];
+        replace_popup[0] = 3;
+        replace_popup[1] = 8;
+        replace_popup[9..14].copy_from_slice(&[4, 9, 0, 0, 0]);
+        replace_popup[18] = 4;
+        replace_popup[23..29].copy_from_slice(b"\x05Other");
+        let replace_exchange = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        assert_eq!(client.write(replace_exchange, 0, &replace_popup), Ok(30));
+        assert_eq!(client.write(order_writer, 0, &replace_popup), Err(crate::EAGAIN));
+        assert_eq!(client.read(replace_exchange, 30, &mut reply), Ok(8));
+        assert_eq!(reply, [8, 0, 0, 0, 10, 0, 0, 0]);
+        assert_eq!(client.read(insert_exchange, 20, &mut reply[..4]), Ok(4));
+        assert_eq!(client.read(insert_exchange, 24, &mut reply[4..]), Ok(4));
+        assert_eq!(reply, [8, 0, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(client.read(insert_exchange, 28, &mut reply), Ok(0));
+        client.clunk(replace_exchange.fid).unwrap();
+        client.clunk(insert_exchange.fid).unwrap();
+        process.set(20);
+        assert_eq!(client.read(tree, 0, &mut packet), Err(ENOENT));
+        client.clunk(tree.fid).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"10"]).unwrap() else { panic!("missing replacement") };
+        let tree = client.open(fid, O_RDONLY).unwrap();
+        assert_eq!(client.read(tree, 0, &mut packet), Ok(1));
+        process.set(10);
+        assert_eq!(client.write(order_writer, 0, &[1, 8, 0, 0, 0]), Ok(5));
+        assert_eq!(client.read(tree, 0, &mut packet), Err(ENOENT));
+        client.clunk(tree.fid).unwrap();
+        let exchange = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        replace_popup[1] = 1;
+        replace_popup[9..14].fill(0);
+        assert_eq!(client.write(exchange, 0, &replace_popup), Ok(30));
+        assert_eq!(client.read(exchange, 30, &mut reply), Ok(8));
+        assert_eq!(reply, [1, 0, 0, 0, 11, 0, 0, 0]);
+        client.clunk(exchange.fid).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"11"]).unwrap() else { panic!("missing tree") };
+        let builtin_tree = client.open(fid, O_RDONLY).unwrap();
+        let legacy = open(&mut client, b"usermenuflags", O_WRONLY).unwrap();
+        let mut check = [0; 12];
+        check[0] = 1;
+        check[8] = 8;
+        assert_eq!(client.write(legacy, 0, &check), Ok(12));
+        client.clunk(legacy.fid).unwrap();
+        let commands = open(&mut client, b"usermenucommands", O_RDONLY).unwrap();
+        let mut legacy_records = [0; 6 * 106];
+        assert_eq!(client.read(commands, 0, &mut legacy_records), Ok(legacy_records.len()));
+        assert_eq!(&legacy_records[106..110], &[8, 0, 0, 0]);
+        assert_eq!(&legacy_records[207..212], &[4, 11, 0, 0, 0]);
+        client.clunk(commands.fid).unwrap();
+        let mut restore = [0; 23];
+        restore[0] = 3;
+        restore[1] = 1;
+        restore[9..14].copy_from_slice(&[4, 11, 0, 0, 0]);
+        restore[18..23].copy_from_slice(&[1, 0x10, 0xf0, 0, 0]);
+        assert_eq!(client.write(order_writer, 0, &restore), Err(crate::EAGAIN));
+        restore[5] = 8;
+        assert_eq!(client.write(order_writer, 0, &restore), Ok(23));
+        assert_eq!(client.read(builtin_tree, 0, &mut packet), Err(ENOENT));
+        client.clunk(builtin_tree.fid).unwrap();
+        let mut bitmap = [0; 30];
+        bitmap[..4].copy_from_slice(b"D32B");
+        bitmap[8] = 2;
+        bitmap[12] = 1;
+        bitmap[16] = 2;
+        bitmap[20] = 1;
+        bitmap[24] = 1;
+        bitmap[28] = 0x80;
+        let mut bitmap_command = [0; 58];
+        bitmap_command[0] = 3;
+        bitmap_command[1] = 1;
+        bitmap_command[9..14].copy_from_slice(&[1, 0x10, 0xf0, 0, 0]);
+        bitmap_command[18] = 5;
+        bitmap_command[24..28].copy_from_slice(&0x1_0156_u32.to_le_bytes());
+        bitmap_command[28..].copy_from_slice(&bitmap);
+        let bitmap_exchange = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        assert_eq!(client.write(bitmap_exchange, 0, &bitmap_command[..57]), Err(EINVAL));
+        assert_eq!(client.write(bitmap_exchange, 0, &bitmap_command), Ok(58));
+        assert_eq!(client.read(bitmap_exchange, 58, &mut reply), Ok(8));
+        assert_eq!(reply, [1, 0, 0, 0, 12, 0, 0, 0]);
+        client.clunk(bitmap_exchange.fid).unwrap();
+        process.set(20);
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"12"]).unwrap() else { panic!("missing bitmap") };
+        let raster = client.open(fid, O_RDONLY).unwrap();
+        let mut bitmap_bytes = [0; 34];
+        assert_eq!(client.read(raster, 0, &mut bitmap_bytes), Ok(34));
+        assert_eq!(&bitmap_bytes[..4], &0x1_0156_u32.to_le_bytes());
+        assert_eq!(&bitmap_bytes[4..], &bitmap);
+        process.set(10);
+        let mut bitmap_submenu = [0; 59];
+        bitmap_submenu[..24].copy_from_slice(&bitmap_command[..24]);
+        bitmap_submenu[9..14].copy_from_slice(&[5, 12, 0, 0, 0]);
+        bitmap_submenu[18] = 6;
+        bitmap_submenu[24..28].copy_from_slice(&(bitmap.len() as u32).to_le_bytes());
+        bitmap_submenu[28..58].copy_from_slice(&bitmap);
+        assert_eq!(client.write(order_writer, 0, &bitmap_submenu[..58]), Err(EINVAL));
+        assert_eq!(client.read(raster, 0, &mut bitmap_bytes), Ok(34));
+        assert_eq!(client.write(order_writer, 0, &bitmap_submenu), Ok(59));
+        assert_eq!(client.read(raster, 0, &mut bitmap_bytes), Err(ENOENT));
+        client.clunk(raster.fid).unwrap();
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"13"]).unwrap() else { panic!("missing bitmap subtree") };
+        let raster = client.open(fid, O_RDONLY).unwrap();
+        assert_eq!(client.read(raster, 34, &mut bitmap_bytes), Ok(1));
+        assert_eq!(bitmap_bytes[0], 0);
+        restore[5] = 0;
+        restore[9..14].copy_from_slice(&[6, 13, 0, 0, 0]);
+        assert_eq!(client.write(order_writer, 0, &restore), Ok(23));
+        assert_eq!(client.read(raster, 0, &mut bitmap_bytes), Err(ENOENT));
+        client.clunk(raster.fid).unwrap();
+        let mut large_request = [0; 5056];
+        large_request[..24].copy_from_slice(&bitmap_command[..24]);
+        large_request[28..56].copy_from_slice(&bitmap[..28]);
+        large_request[24..28].copy_from_slice(&0x1_0156_u32.to_le_bytes());
+        large_request[36..40].copy_from_slice(&8_u32.to_le_bytes());
+        large_request[40..44].copy_from_slice(&2500_u32.to_le_bytes());
+        large_request[5055] = 0x7e;
+        let [a, b, c, d] = (large_request.len() as u32).to_le_bytes();
+        let start = [USER_SYSTEM_MENU_UPLOAD, a, b, c, d];
+        let abandoned = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        assert_eq!(client.write(abandoned, 0, &start), Ok(5));
+        assert_eq!(client.write(abandoned, 5, &large_request[..800]), Ok(800));
+        assert_eq!(client.read(abandoned, 805, &mut reply), Err(EAGAIN));
+        client.clunk(abandoned.fid).unwrap();
+
+        let original = open(&mut client, b"usermenucommands", O_RDONLY).unwrap();
+        assert_eq!(client.read(original, 0, &mut legacy_records), Ok(legacy_records.len()));
+        assert_eq!(&legacy_records[207..212], &[1, 0x10, 0xf0, 0, 0]);
+        let complete = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        let stale = open(&mut client, b"usermenutoporder", O_RDWR).unwrap();
+        for writer in [complete, stale] {
+            assert_eq!(client.write(writer, 0, &start), Ok(5));
+            assert_eq!(client.write(writer, 6, &large_request[..3000]), Err(EINVAL));
+            assert_eq!(client.write(writer, 5, &large_request[..3000]), Ok(3000));
+        }
+        assert_eq!(client.read(original, 0, &mut legacy_records), Ok(legacy_records.len()));
+        assert_eq!(&legacy_records[207..212], &[1, 0x10, 0xf0, 0, 0]);
+        assert_eq!(client.write(complete, 3005, &large_request[3000..]), Ok(2056));
+        assert_eq!(client.read(complete, 5061, &mut reply), Ok(8));
+        assert_eq!(reply, [1, 0, 0, 0, 14, 0, 0, 0]);
+        assert_eq!(client.write(stale, 3005, &large_request[3000..]), Err(EAGAIN));
+        assert_eq!(client.read(stale, 5061, &mut reply), Err(EAGAIN));
+        client.clunk(stale.fid).unwrap();
+        client.clunk(complete.fid).unwrap();
+        client.clunk(original.fid).unwrap();
+        process.set(20);
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"usermenutrees", b"14"]).unwrap() else { panic!("missing large image") };
+        let large_image = client.open(fid, O_RDONLY).unwrap();
+        let mut last = [0; 2];
+        assert_eq!(client.read(large_image, 5030, &mut last), Ok(2));
+        assert_eq!(last, [0, 0x7e]);
+        client.clunk(large_image.fid).unwrap();
+        process.set(10);
+        restore[9..14].copy_from_slice(&[5, 14, 0, 0, 0]);
+        assert_eq!(client.write(order_writer, 0, &restore), Ok(23));
+        client.clunk(ordered.fid).unwrap();
+        client.clunk(order_writer.fid).unwrap();
+        item_update[12] = b'L';
+        assert_eq!(client.write(items_writer, 0, &item_update), Err(ENOENT));
+        client.clunk(items_writer.fid).unwrap();
+        process.set(20);
+        assert_eq!(client.read(items_reader, 0, &mut records), Ok(records.len()));
+        assert_eq!(&records[..10], b"\x02\0\0\0\xfe\0\0\0\0\0");
+        client.clunk(items_reader.fid).unwrap();
+        process.set(10);
+        assert!(snapshot(&mut client).is_empty());
+        assert_eq!(counts(&mut client), (0, 0));
+        let order = encode(&[(second, 1), (first, 3)]);
+        assert_eq!(client.write(own, 0, &order), Ok(order.len()));
+
+        process.set(20);
+        let foreign = register(&mut client);
+        let other = open(&mut client, b"usertoplevel", O_WRONLY).unwrap();
+        let invalid = encode(&[(foreign, 0), (desktop, 2)]);
+        assert_eq!(client.write(other, 0, &invalid), Err(EPERM));
+        let order = encode(&[(foreign, 0)]);
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+        assert_eq!(client.read(reader, 0, &mut [0; 4]), Err(EINVAL));
+
+        process.set(10);
+        assert_eq!(client.write(own, 0, &encode(&[(first, 0), (first, 1)])), Err(EINVAL));
+        assert_eq!(client.write(own, 0, &encode(&[(first, 4)])), Err(EINVAL));
+        assert_eq!(client.write(own, 0, &[1, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(client.write(own, 4, &encode(&[])), Err(EINVAL));
+        assert_eq!(snapshot(&mut client), [[20, foreign, 0, 0], [10, second, 1, 0], [10, first, 3, 1]]);
+
+        let order = encode(&[(first, 2)]);
+        assert_eq!(client.write(own, 0, &order), Ok(order.len()));
+        assert_eq!(snapshot(&mut client), [[20, foreign, 0, 0], [10, first, 2, 0]]);
+        let release = open(&mut client, b"userwindow", O_WRONLY).unwrap();
+        assert_eq!(client.write(release, 0, &first.to_le_bytes()), Ok(4));
+        assert_eq!(snapshot(&mut client), [[20, foreign, 0, 0]]);
+        reset.set(Some(20));
+        assert!(snapshot(&mut client).is_empty());
+        process.set(20);
+        let replacement = register(&mut client);
+        let order = encode(&[(replacement, 0)]);
+        assert_eq!(client.write(other, 0, &order), Err(EBADF));
+        let other = open(&mut client, b"usertoplevel", O_WRONLY).unwrap();
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+        assert_eq!(snapshot(&mut client), [[20, replacement, 0, 0]]);
+
+        process.set(10);
+        let updated = encode(&[(second, 0)]);
+        assert_eq!(client.write(own, 0, &updated), Ok(updated.len()));
+        assert_eq!(snapshot(&mut client), [[10, second, 0, 0], [20, replacement, 0, 0]]);
+        process.set(20);
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+        assert_eq!(snapshot(&mut client), [[10, second, 0, 0], [20, replacement, 0, 0]]);
+        let raised = encode(&[(replacement, USER_TOP_LEVEL_RAISE)]);
+        assert_eq!(client.write(other, 0, &raised), Ok(raised.len()));
+        assert_eq!(snapshot(&mut client), [[20, replacement, 0, 0], [10, second, 0, 0]]);
+
+        // A tile's normal origin determines enumeration even when a foreign tile is raised.
+        let tile = |id: u32, x: i32| {
+            let mut packet = Vec::from((USER_TOP_LEVEL_TILE_ORIGINS | 1).to_le_bytes());
+            for field in [id, USER_TOP_LEVEL_TILE, x as u32, 0] {
+                packet.extend_from_slice(&field.to_le_bytes());
+            }
+            packet
+        };
+        let right = tile(replacement, 40);
+        assert_eq!(client.write(other, 0, &right), Ok(right.len()));
+        process.set(10);
+        let left = tile(second, -12);
+        assert_eq!(client.write(own, 0, &left), Ok(left.len()));
+        assert_eq!(snapshot(&mut client), [[10, second, 0, 0], [20, replacement, 0, 0]]);
+        assert_eq!(counts(&mut client), (2, 2));
+        assert_eq!(client.write(own, 0, &left[..16]), Err(EINVAL));
+        assert_eq!(client.write(own, 0, &encode(&[(second, USER_TOP_LEVEL_TILE)])), Err(EINVAL));
+        process.set(20);
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+
+        let named = |id, caption: &[u8]| {
+            let mut packet = [0; 4 + USER_TOP_LEVEL_NAMED_RECORD_BYTES];
+            packet[..4].copy_from_slice(&(USER_TOP_LEVEL_NAMED | 1).to_le_bytes());
+            packet[4..8].copy_from_slice(&u32::to_le_bytes(id));
+            packet[12] = 5;
+            packet[13] = caption.len() as u8;
+            packet[14..19].copy_from_slice(b"panel");
+            let start = 14 + USER_WINDOW_CLASS_BYTES;
+            packet[start..start + caption.len()].copy_from_slice(caption);
+            packet
+        };
+        let lookup = |client: &mut Client<'_, _>, query: &[u8]| {
+            let file = open(client, b"userfind", O_RDWR).unwrap();
+            assert_eq!(client.write(file, 0, query), Ok(query.len()));
+            let offset = query.len() as u64;
+            let mut reply = [0; 8];
+            assert_eq!(client.read(file, offset, &mut reply[..3]), Ok(3));
+            assert_eq!(client.read(file, offset + 3, &mut reply[3..]), Ok(5));
+            assert_eq!(client.read(file, offset + 8, &mut reply), Ok(0));
+            client.clunk(file.fid).unwrap();
+            (u32::from_le_bytes(reply[..4].try_into().unwrap()), u32::from_le_bytes(reply[4..].try_into().unwrap()))
+        };
+        let packet = named(second, b"sample");
+        assert_eq!(client.write(own, 0, &packet), Ok(packet.len()));
+        let packet = named(replacement, b"sample");
+        assert_eq!(client.write(other, 0, &packet), Ok(packet.len()));
+        assert_eq!(lookup(&mut client, b"\x05\x06panelsample"), (20, replacement));
+        assert_eq!(lookup(&mut client, b"\xff\x05sampl"), (0, 0));
+        assert_eq!(lookup(&mut client, b"\x04\x06idlesample"), (0, 0));
+        assert_eq!(lookup(&mut client, b"\x84\x06idlesample"), (20, replacement));
+        let mut long_query = Vec::from([crate::ninep::USER_WINDOW_FIND_LONG_CLASS, 0xff, 255]);
+        long_query.extend_from_slice(&[b'z'; 255]);
+        assert_eq!(lookup(&mut client, &long_query), (20, replacement));
+        process.set(30);
+        for name in [b"EVENT".as_slice(), &[b'Z'; 255]] {
+            let message = open(&mut client, b"usermsg", O_RDWR).unwrap();
+            assert_eq!(client.write(message, 0, name), Ok(name.len()));
+            client.clunk(message.fid).unwrap();
+        }
+        process.set(20);
+        assert_eq!(lookup(&mut client, b"\x85\xffevent"), (0, 0));
+        assert_eq!(lookup(&mut client, &long_query), (0, 0));
+        let malformed = open(&mut client, b"userfind", O_RDWR).unwrap();
+        for query in [&long_query[..2], &long_query[..long_query.len() - 1], &[0xfc, 0xff, 1, b'a']] {
+            assert_eq!(client.write(malformed, 0, query), Err(EINVAL));
+        }
+        client.clunk(malformed.fid).unwrap();
+        let classes = open(&mut client, b"userfind", O_WRONLY).unwrap();
+        let property_packet = |window: u32, add: bool, name: &[u8]| {
+            let mut packet = Vec::from([crate::ninep::USER_PROPERTY_ATOM_UPDATE, u8::from(add)]);
+            packet.extend_from_slice(&window.to_le_bytes());
+            packet.extend_from_slice(name);
+            packet
+        };
+        let property_query = b"\x84\xffprop";
+        assert_eq!(lookup(&mut client, property_query), (20, replacement));
+        assert_eq!(client.write(classes, 0, &property_packet(second, true, b"PROP")), Err(EPERM));
+        let add = property_packet(replacement, true, b"Prop");
+        assert_eq!(client.write(classes, 0, &add), Ok(add.len()));
+        // Retries on the same window hold a single reference.
+        assert_eq!(client.write(classes, 0, &add), Ok(add.len()));
+        process.set(10);
+        let owner = open(&mut client, b"userfind", O_WRONLY).unwrap();
+        let other_add = property_packet(second, true, b"PROP");
+        assert_eq!(client.write(owner, 0, &other_add), Ok(other_add.len()));
+        assert_eq!(lookup(&mut client, property_query), (0, 0));
+        let find_atom = |client: &mut Client<'_, _>| {
+            let file = open(client, b"usermsg", O_RDWR).unwrap();
+            let query = b"\0\0\0\0\0Prop";
+            assert_eq!(client.write(file, 0, query), Ok(query.len()));
+            let mut id = [0; 4];
+            assert_eq!(client.read(file, query.len() as u64, &mut id), Ok(4));
+            client.clunk(file.fid).unwrap();
+            u32::from_le_bytes(id)
+        };
+        let remove_first = property_packet(replacement, false, b"prop");
+        process.set(20);
+        assert_eq!(client.write(classes, 0, &remove_first), Ok(remove_first.len()));
+        process.set(10);
+        let shared = find_atom(&mut client);
+        assert!(shared >= 0xc000);
+        let file = open(&mut client, b"usermsg", O_RDWR).unwrap();
+        let request = crate::ninep::clipboard_name_request(shared);
+        assert_eq!(client.write(file, 0, &request), Ok(request.len()));
+        let mut atom_name = [0; 4];
+        assert_eq!(client.read(file, request.len() as u64, &mut atom_name), Ok(4));
+        assert_eq!(&atom_name, b"Prop");
+        client.clunk(file.fid).unwrap();
+        process.set(20);
+        assert_eq!(client.write(classes, 0, &add), Ok(add.len()));
+        process.set(10);
+        let remove = property_packet(second, false, b"PROP");
+        assert_eq!(client.write(owner, 0, &remove), Ok(remove.len()));
+        assert_eq!(lookup(&mut client, property_query), (0, 0));
+        process.set(20);
+        let remove = property_packet(replacement, false, b"prop");
+        assert_eq!(client.write(classes, 0, &remove), Ok(remove.len()));
+        assert_eq!(lookup(&mut client, property_query), (20, replacement));
+        assert_eq!(client.write(classes, 0, &add), Ok(add.len()));
+        client.clunk(owner.fid).unwrap();
+        let mut idle = [0; crate::ninep::USER_CLASS_RECORD_BYTES];
+        idle[..5].copy_from_slice(b"\x04idle");
+        assert_eq!(client.write(classes, 0, &idle), Ok(idle.len()));
+        assert_eq!(client.write(classes, 0, &[33; crate::ninep::USER_CLASS_RECORD_BYTES]), Err(EINVAL));
+        assert_eq!(lookup(&mut client, b"\x84\x06idlesample"), (0, 0));
+        assert_eq!(lookup(&mut client, b"\x85\x06panelsample"), (20, replacement));
+
+        let mut invalid = named(replacement, b"rename");
+        invalid[14] = 0;
+        assert_eq!(client.write(other, 0, &invalid), Err(EINVAL));
+        assert_eq!(lookup(&mut client, b"\xff\x06sample"), (20, replacement));
+        let packet = named(replacement, b"rename");
+        assert_eq!(client.write(other, 0, &packet), Ok(packet.len()));
+        assert_eq!(lookup(&mut client, b"\x05\x06panelsample"), (10, second));
+        assert_eq!(lookup(&mut client, b"\xff\x06rename"), (20, replacement));
+        assert_eq!(snapshot(&mut client), [[20, replacement, 0, 0], [10, second, 0, 0]]);
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+        assert_eq!(lookup(&mut client, b"\xff\x06rename"), (0, 0));
+        assert_eq!(lookup(&mut client, b"\xff\xff"), (20, replacement));
+
+        use crate::ninep::{USER_WINDOW_CANDIDATE_BYTES, USER_WINDOW_FIND_CANDIDATES, USER_WINDOW_NAME_WILDCARD};
+        let mut live = [0; 4 + USER_TOP_LEVEL_TEXT_RECORD_BYTES];
+        live[..4 + USER_TOP_LEVEL_NAMED_RECORD_BYTES].copy_from_slice(&named(replacement, b"store"));
+        live[..4].copy_from_slice(&(USER_TOP_LEVEL_NAMED | USER_TOP_LEVEL_TEXT | 1).to_le_bytes());
+        live[13] |= USER_TOP_LEVEL_CUSTOM_TEXT;
+        live[4 + USER_TOP_LEVEL_NAMED_RECORD_BYTES..][..5].copy_from_slice(b"STORE");
+        assert_eq!(client.write(other, 0, &live), Ok(live.len()));
+        assert_eq!(lookup(&mut client, b"\x05\x05panelstore"), (0, 0));
+        assert_eq!(lookup(&mut client, b"\x05\xffpanel"), (20, replacement));
+        let find = open(&mut client, b"userfind", O_RDWR).unwrap();
+        let query = [USER_WINDOW_FIND_CANDIDATES, 5, b'p', b'a', b'n', b'e', b'l'];
+        assert_eq!(client.write(find, 0, &query), Ok(query.len()));
+        let offset = query.len() as u64;
+        let mut record = [0; USER_WINDOW_CANDIDATE_BYTES];
+        assert_eq!(client.read(find, offset, &mut record), Ok(record.len()));
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), replacement);
+        assert_eq!(record[8], USER_WINDOW_NAME_WILDCARD);
+
+        let receiver = open(&mut client, b"usersend", O_RDONLY).unwrap();
+        let reply = open(&mut client, b"usersend", O_WRONLY).unwrap();
+        process.set(10);
+        let sender = open(&mut client, b"usersend", O_RDWR).unwrap();
+        let request = SessionMessage { process: 20, window: replacement, id: USER_GET_WINDOW_TEXT, wparam: 5, lparam: 0 };
+        assert_eq!(client.write(sender, 0, &SessionMessage { lparam: 1, ..request }.to_bytes()), Err(EINVAL));
+        assert_eq!(client.write(sender, 0, &SessionMessage { process: 10, ..request }.to_bytes()), Err(ENOENT));
+        assert_eq!(client.write(sender, 0, &request.to_bytes()), Ok(USER_MESSAGE_BYTES));
+        process.set(20);
+        let mut incoming = [0; USER_CALL_BYTES];
+        assert_eq!(client.read(receiver, 0, &mut incoming), Ok(incoming.len()));
+        assert_eq!(&incoming[4..], &request.to_bytes());
+        let mut response = [0; USER_REPLY_BYTES + 5];
+        response[..4].copy_from_slice(&incoming[..4]);
+        response[USER_REPLY_BYTES..].copy_from_slice(b"live\0");
+        assert_eq!(client.write(reply, 0, &response), Ok(response.len()));
+        assert_eq!(client.write(reply, 0, &response[..USER_REPLY_BYTES]), Ok(USER_REPLY_BYTES));
+        let mut text = [0; USER_RESULT_BYTES + 5];
+        assert_eq!(client.read(sender, USER_MESSAGE_BYTES as u64, &mut text), Ok(text.len()));
+        assert_eq!(&text[USER_RESULT_BYTES..], b"live\0");
+
+        assert_eq!(client.write(other, 0, &order), Ok(order.len()));
+        assert_eq!(client.read(find, offset, &mut record), Ok(record.len()));
+        assert_eq!(record, [0; USER_WINDOW_CANDIDATE_BYTES]);
+        assert_eq!(client.read(find, offset + record.len() as u64, &mut record), Ok(record.len()));
+        assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), second);
+        assert_eq!(&record[8..15], b"\x06sample");
+        process.set(10);
+        assert_eq!(lookup(&mut client, property_query), (0, 0));
+        let atom = find_atom(&mut client);
+        assert!(atom >= 0xc000);
+        reset.set(Some(20));
+        assert_eq!(lookup(&mut client, property_query), (10, second));
+        assert_eq!(find_atom(&mut client), 0);
+        let owner = open(&mut client, b"userfind", O_WRONLY).unwrap();
+        assert_eq!(client.write(owner, 0, &other_add), Ok(other_add.len()));
+        let readded = find_atom(&mut client);
+        assert!(readded >= 0xc000);
+        assert_ne!(readded, atom);
+        for (group, ordinary) in [(1, 1), (2, 0), (0, 1)] {
+            let placement = encode(&[(second, group)]);
+            assert_eq!(client.write(own, 0, &placement), Ok(placement.len()));
+            assert_eq!(counts(&mut client), (0, ordinary));
+        }
+        let release = open(&mut client, b"userwindow", O_WRONLY).unwrap();
+        assert_eq!(client.write(release, 0, &second.to_le_bytes()), Ok(4));
+        assert_eq!(counts(&mut client), (0, 0));
+        assert_eq!(find_atom(&mut client), 0);
+        assert_eq!(client.write(owner, 0, &other_add), Err(EPERM));
     }
 
     #[test]
@@ -1131,7 +6911,8 @@ mod tests {
     }
 
     #[test]
-    fn write_publishes_only_complete_frames_and_clunk_releases_writer() {
+    fn sysmem_wire_presents_only_on_command_and_clunk_releases_scanout() {
+        use crate::sysmem;
         const MSIZE: usize = 512;
         let visible = Cell::new((0, 0));
         let enabled = Cell::new(true);
@@ -1141,7 +6922,7 @@ mod tests {
             enabled: &enabled,
             graphics: true,
             staging: [0; HGC_FRAME_BYTES],
-        }, || Ok(0));
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate);
         let mut server = Session::new(export, MSIZE as u32);
         let mut storage = [0; MSIZE];
         let mut client = Client::new(&mut storage, |buffer: &mut [u8], input_len| {
@@ -1152,7 +6933,7 @@ mod tests {
                 input[19..23].copy_from_slice(&u32::MAX.to_le_bytes());
             }
             server
-                .handle(&input[..input_len], buffer)
+                .handle_for_process(&input[..input_len], buffer, 10)
                 .map_err(|_| EINVAL)
         });
         client.negotiate().unwrap();
@@ -1176,59 +6957,44 @@ mod tests {
         assert!(!enabled.get());
         assert_eq!(client.write(control_open, 1, &[1]), Ok(1));
         assert!(enabled.get());
-        let fid = walk(&mut client, root);
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"sysmem-hgc"]).unwrap() else {
+            panic!("missing Sysmem scanout");
+        };
         assert_eq!(client.open(fid, O_RDONLY), Err(EACCES));
-        assert_eq!(
-            client.write(control_open, 2, &[HgcControl::Text as u8]),
-            Ok(1)
-        );
-        assert_eq!(client.open(fid, O_WRONLY), Err(EBUSY));
-        assert_eq!(
-            client.write(control_open, 3, &[HgcControl::Graphics as u8]),
-            Ok(1)
-        );
-        let writer = client.open(fid, O_WRONLY).unwrap();
-        assert_eq!(
-            client.write(control_open, 4, &[HgcControl::Text as u8]),
-            Err(EBUSY)
-        );
-        assert_eq!(
-            client.write(control_open, 4, &[HgcControl::Graphics as u8]),
-            Err(EBUSY)
-        );
-        client.clunk(control).unwrap();
-        let second = walk(&mut client, root);
-        assert_eq!(client.open(second, O_WRONLY), Err(EBUSY));
-        assert_eq!(client.read(writer, 0, &mut [0]), Err(EBADF));
-        assert_eq!(client.write(writer, 1, &[4]), Err(EINVAL));
+        assert_eq!(client.write(control_open, 2, &[HgcControl::Text as u8]), Ok(1));
+        assert_eq!(client.open(fid, O_RDWR), Err(EBUSY));
+        assert_eq!(client.write(control_open, 3, &[HgcControl::Graphics as u8]), Ok(1));
+        let scanout = client.open(fid, O_RDWR).unwrap();
+        assert_eq!(client.write(control_open, 4, &[HgcControl::Text as u8]), Err(EBUSY));
+        assert_eq!(client.write(control_open, 4, &[HgcControl::Graphics as u8]), Err(EBUSY));
 
+        let mut request = [0; sysmem::CREATE_BYTES];
+        request[0] = sysmem::CREATE;
+        sysmem::encode(&mut request[1..], &[sysmem::HGC_SCANOUT, 720, 720, 348, 348, 1, 1, sysmem::MONO1, 1]);
         invalid_count.set(true);
-        assert_eq!(client.write(writer, 0, &[9]), Err(EINVAL));
-        let data = [0x81; MSIZE];
-        let mut offset = 0;
-        while offset < HGC_FRAME_BYTES - 1 {
-            let remaining = HGC_FRAME_BYTES - 1 - offset;
-            offset += client
-                .write(writer, offset as u64, &data[..remaining.min(MSIZE)])
-                .unwrap();
-        }
+        assert_eq!(client.write(scanout, 0, &request), Err(EINVAL));
+        assert_eq!(client.write(scanout, 0, &request), Ok(request.len()));
+        let mut info = [0; sysmem::INFO_BYTES];
+        assert_eq!(client.read(scanout, request.len() as u64, &mut info), Ok(info.len()));
+        let [id, _, _, _, _, _, _, _, _] = sysmem::words(&info).unwrap();
+        let name = std::format!("{id}");
+        let Walk::Complete { fid: pixels, .. } = client.walk(root, &[b"sysmem-buffers", name.as_bytes()]).unwrap() else {
+            panic!("missing Sysmem buffer");
+        };
+        let buffer = client.open(pixels, O_RDWR).unwrap();
+        assert_eq!(client.write(buffer, 0, &[0x81]), Ok(1));
+        assert_eq!(client.write(buffer, HGC_FRAME_BYTES as u64 - 1, &[0x25]), Ok(1));
         assert_eq!(visible.get(), (0, 0));
-        // This write would straddle frames. Only the final byte is consumed.
-        assert_eq!(client.write(writer, offset as u64, &[0x25, 0x42]), Ok(1));
+        let offset = (request.len() + info.len()) as u64;
+        assert_eq!(client.write(scanout, offset, &[sysmem::PRESENT, 0, 0, 0, 0]), Ok(5));
         assert_eq!(visible.get(), (0x81, 0x25));
-        assert_eq!(client.write(writer, HGC_FRAME_BYTES as u64, &[0x42]), Ok(1));
-        assert_eq!(visible.get(), (0x81, 0x25));
-        client.clunk(fid).unwrap();
-        assert_eq!(client.write(writer, 0, &[1]), Err(EBADF));
-
-        let writer = client.open(second, O_WRONLY).unwrap();
-        assert_eq!(client.write(writer, 0, &[0x92]), Ok(1));
-        // A new protocol version also clunks all open fids.
+        assert_eq!(client.write(buffer, 0, &[0x42]), Ok(1));
         client.negotiate().unwrap();
         assert_eq!(visible.get(), (0x81, 0x25));
         let (root, _) = client.attach(0, b"root", b"").unwrap();
-        let last = walk(&mut client, root);
-        let writer = client.open(last, O_WRONLY).unwrap();
-        assert_eq!(client.write(writer, 0, &[0x21]), Ok(1));
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"sysmem-hgc"]).unwrap() else {
+            panic!("missing Sysmem scanout");
+        };
+        client.open(fid, O_RDWR).unwrap();
     }
 }

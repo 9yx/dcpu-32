@@ -1,9 +1,11 @@
-use crate::{Error, Name, User, WindowHandle};
+use crate::{
+    oem_text::{integer_atom_name, parse_oem_integer_atom},
+    Error, Name, User, WindowHandle, INTEGER_ATOM_NAME_BYTES,
+};
 
 /// Property slots shared by the windows in one USER instance.
 pub const MAX_PROPERTIES: usize = 32;
 pub const MAX_PROPERTY_NAME_BYTES: usize = 255;
-const MAX_INTEGER_ATOM: u32 = 0xbfff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PropertyKey<'a> {
@@ -29,10 +31,12 @@ impl User {
     ) -> Result<(), Error> {
         self.window(window)?;
         let mut name = property_name(key)?;
-        for property in self.properties.iter_mut().flatten() {
-            if same_name(&property.name, &name) {
+        for (index, slot) in self.properties.iter().enumerate() {
+            if let Some(property) = slot.filter(|property| same_name(property.name.as_bytes(), name.as_bytes())) {
                 if property.window == window {
-                    property.value = value;
+                    // After fork a new session identity must publish the inherited name.
+                    self.property_session(window, name.as_bytes())?;
+                    self.properties[index].as_mut().unwrap().value = value;
                     return Ok(());
                 }
                 name = property.name;
@@ -40,12 +44,14 @@ impl User {
         }
         let slot = self
             .properties
-            .iter_mut()
-            .find(|slot| slot.is_none())
+            .iter()
+            .position(Option::is_none)
             .ok_or(Error::Capacity)?;
         let serial = self.next_property;
-        self.next_property = serial.checked_add(1).ok_or(Error::Capacity)?;
-        *slot = Some(Property {
+        let next = serial.checked_add(1).ok_or(Error::Capacity)?;
+        self.publish_property_atom(window, name.as_bytes(), true)?;
+        self.next_property = next;
+        self.properties[slot] = Some(Property {
             window,
             name,
             value,
@@ -70,10 +76,37 @@ impl User {
         window: WindowHandle,
         key: PropertyKey<'_>,
     ) -> Result<Option<u32>, Error> {
-        Ok(self
-            .property_index(window, key)?
-            .and_then(|index| self.properties[index].take())
-            .map(|property| property.value))
+        let Some(index) = self.property_index(window, key)? else { return Ok(None) };
+        let property = self.properties[index].unwrap();
+        self.publish_property_atom(window, property.name.as_bytes(), false)?;
+        self.properties[index] = None;
+        Ok(Some(property.value))
+    }
+
+    fn publish_property_atom(&mut self, window: WindowHandle, name: &[u8], add: bool) -> Result<(), Error> {
+        if let Some((session, identity)) = self.property_session(window, name)? {
+            (session.update_property_atom)(identity, name, add)?;
+        }
+        Ok(())
+    }
+
+    fn property_session(&mut self, window: WindowHandle, name: &[u8]) -> Result<Option<(crate::WindowSession, crate::SessionWindow)>, Error> {
+        let Some(session) = self.window_session else { return Ok(None) };
+        if self.window(window)?.destroying || parse_oem_integer_atom(name).is_some() {
+            return Ok(None);
+        }
+        Ok(Some((session, self.session_window(window)?)))
+    }
+
+    pub(crate) fn publish_inherited_property_atoms(&self, handle: WindowHandle, identity: crate::SessionWindow) -> Result<(), Error> {
+        let Some(session) = self.window_session else { return Ok(()) };
+        for property in self.properties.iter().flatten().filter(|property| property.window == handle) {
+            let name = property.name.as_bytes();
+            if parse_oem_integer_atom(name).is_none() {
+                (session.update_property_atom)(identity, name, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Visit remaining properties in insertion order. The callback may remove
@@ -83,6 +116,51 @@ impl User {
         &mut self,
         window: WindowHandle,
         mut visit: impl FnMut(&mut Self, WindowHandle, &[u8], u32) -> i32,
+    ) -> Result<i32, Error> {
+        self.walk_properties(window, |user, property| {
+            Ok(visit(user, window, property.name.as_bytes(), property.value))
+        }, true)
+    }
+
+    /// Use the stored property names and continue after a zero callback result.
+    pub fn enum_props_oem(
+        &mut self,
+        window: WindowHandle,
+        mut visit: impl FnMut(&mut Self, WindowHandle, &[u8], u32) -> i32,
+    ) -> Result<i32, Error> {
+        self.walk_properties(window, |user, property| {
+            Ok(visit(user, window, property.name.as_bytes(), property.value))
+        }, false)
+    }
+
+    /// CompuData OEM USER.27 looks up the property value as an atom for the callback name.
+    pub fn enum_props_compudata(
+        &mut self,
+        window: WindowHandle,
+        mut read_string_atom: impl FnMut(u32, &mut [u8]) -> Result<usize, Error>,
+        mut visit: impl FnMut(&mut Self, WindowHandle, &[u8], u32) -> i32,
+    ) -> Result<i32, Error> {
+        self.walk_properties(window, |user, property| {
+            let value = property.value;
+            let mut decimal = [0; INTEGER_ATOM_NAME_BYTES];
+            let mut string = [0; MAX_PROPERTY_NAME_BYTES];
+            let name = match value {
+                1..=0xbfff => integer_atom_name(value, &mut decimal)?,
+                0xc000..=0xffff => {
+                    let count = read_string_atom(value, &mut string)?;
+                    string.get(..count).ok_or(Error::InvalidParameter)?
+                }
+                _ => &[],
+            };
+            Ok(visit(user, window, name, value))
+        }, false)
+    }
+
+    fn walk_properties(
+        &mut self,
+        window: WindowHandle,
+        mut visit: impl FnMut(&mut Self, Property) -> Result<i32, Error>,
+        stop_on_zero: bool,
     ) -> Result<i32, Error> {
         self.window(window)?;
         let end = self.next_property;
@@ -96,13 +174,18 @@ impl User {
             .min_by_key(|p| p.serial)
             .copied()
         {
-            result = visit(self, window, property.name.as_bytes(), property.value);
-            if result == 0 {
+            result = visit(self, property)?;
+            if stop_on_zero && result == 0 {
                 break;
             }
             start = property.serial + 1;
         }
         Ok(result)
+    }
+
+    /// Whether a live property holds the canonical atom name in this USER instance.
+    pub fn has_property_atom(&self, name: &[u8]) -> bool {
+        self.properties.iter().flatten().any(|property| same_name(property.name.as_bytes(), name))
     }
 
     pub(crate) fn clear_window_properties(&mut self, window: WindowHandle) {
@@ -122,7 +205,7 @@ impl User {
         let name = property_name(key)?;
         Ok(self.properties.iter().position(|slot| {
             slot.as_ref()
-                .is_some_and(|p| p.window == window && same_name(&p.name, &name))
+                .is_some_and(|p| p.window == window && same_name(p.name.as_bytes(), name.as_bytes()))
         }))
     }
 }
@@ -133,47 +216,19 @@ fn property_name(key: PropertyKey<'_>) -> Result<Name<MAX_PROPERTY_NAME_BYTES>, 
             if name.is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES {
                 return Err(Error::InvalidParameter);
             }
-            match name.strip_prefix(b"#") {
-                Some(digits) if digits.iter().all(u8::is_ascii_digit) => digits
-                    .iter()
-                    .try_fold(0u32, |n, &digit| {
-                        n.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
-                    })
-                    .ok_or(Error::InvalidParameter)?,
-                _ => return Name::new(name),
-            }
+            let Some(atom) = parse_oem_integer_atom(name) else {
+                return Name::new(name);
+            };
+            atom
         }
         PropertyKey::IntegerAtom(atom) => atom,
     };
-    if !(1..=MAX_INTEGER_ATOM).contains(&atom) {
-        return Err(Error::InvalidParameter);
-    }
-    let mut decimal = [b'#'; 6];
-    let mut index = decimal.len();
-    let mut digits = atom;
-    while digits != 0 {
-        index -= 1;
-        decimal[index] = b'0' + (digits % 10) as u8;
-        digits /= 10;
-    }
-    Name::new(&decimal[index - 1..])
+    let mut decimal = [0; INTEGER_ATOM_NAME_BYTES];
+    Name::new(integer_atom_name(atom, &mut decimal)?)
 }
 
-fn same_name(
-    left: &Name<MAX_PROPERTY_NAME_BYTES>,
-    right: &Name<MAX_PROPERTY_NAME_BYTES>,
-) -> bool {
-    fn uppercase(byte: u8) -> u8 {
-        match byte {
-            b'a'..=b'z' | 0xe0..=0xfe => byte - 0x20,
-            _ => byte,
-        }
-    }
-
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(&left, &right)| uppercase(left) == uppercase(right))
+fn same_name(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(&left, &right)| {
+        crate::fold_window_caption_byte(left) == crate::fold_window_caption_byte(right)
+    })
 }

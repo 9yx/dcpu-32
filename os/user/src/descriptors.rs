@@ -188,6 +188,7 @@ pub(crate) struct OpenFiles {
     console: [[bool; 2]; MAX_TASKS],
     // The two transport fids live until the device mount shuts down.
     boot_console: Option<[RemoteHandle; 2]>,
+    pub(crate) terminal_handshake_owner: Option<OpenFile>,
     sockets: [Option<LocalSocket>; SOCKETS],
     packets: packet::PacketSockets,
     rights: rights::Queues,
@@ -213,6 +214,7 @@ impl OpenFiles {
             released_pty_masters: 0,
             console: [[false; 2]; MAX_TASKS],
             boot_console: None,
+            terminal_handshake_owner: None,
             sockets: [None; SOCKETS],
             packets: packet::PacketSockets::new(),
             rights: rights::Queues::new(),
@@ -428,6 +430,9 @@ impl OpenFiles {
                 }
                 if description.refs == 0 {
                     self.file[index] = None;
+                    if self.terminal_handshake_owner == Some(file) {
+                        self.terminal_handshake_owner = None;
+                    }
                     if let Some(fifo) = description.fifo {
                         self.pipes.release(fifo.queue, fifo.end);
                     }
@@ -574,6 +579,10 @@ impl Descriptors {
                 files.release_io(pin.file);
             }
         }
+    }
+
+    pub(crate) fn contains(&self, file: OpenFile) -> bool {
+        self.slots.contains(&Some(file))
     }
 
     pub(crate) fn get(&self, fd: u32) -> Result<OpenFile, u32> {

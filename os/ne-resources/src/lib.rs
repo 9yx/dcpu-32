@@ -1,6 +1,7 @@
 //! Read-only resource directory of a segmented Windows NE module.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod os2;
 
 const TYPE_BYTES: usize = 8;
 const RECORD_BYTES: usize = 12;
@@ -14,12 +15,25 @@ pub enum ResourceId<'a> {
     Name(&'a [u8]),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleIdentity {
+    pub device: u32,
+    pub inode: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceKey {
+    module: ModuleIdentity,
+    record_offset: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Resources<'a> {
     file: &'a [u8],
     table: &'a [u8],
     names_start: usize,
     unit: usize,
+    module: Option<ModuleIdentity>,
 }
 
 impl<'a> Resources<'a> {
@@ -42,6 +56,7 @@ impl<'a> Resources<'a> {
                 table: &[],
                 names_start: 0,
                 unit: 1,
+                module: None,
             });
         }
         let table = ne.get(start..end).ok_or(InvalidResource)?;
@@ -61,7 +76,13 @@ impl<'a> Resources<'a> {
             table,
             names_start: table.len() - remaining.len() + 2,
             unit: 1usize << shift,
+            module: None,
         })
+    }
+
+    pub fn with_module_identity(mut self, module: ModuleIdentity) -> Self {
+        self.module = Some(module);
+        self
     }
 
     pub fn group(&self, kind: ResourceId<'_>) -> Result<ResourceGroup<'a>, InvalidResource> {
@@ -84,13 +105,21 @@ impl<'a> Resources<'a> {
         kind: ResourceId<'_>,
         id: ResourceId<'_>,
     ) -> Result<Option<&'a [u8]>, InvalidResource> {
+        self.find_entry(kind, id)?.map(|entry| entry.data()).transpose()
+    }
+
+    pub fn find_entry(
+        &self,
+        kind: ResourceId<'_>,
+        id: ResourceId<'_>,
+    ) -> Result<Option<Resource<'a>>, InvalidResource> {
         let mut found = None;
         for resource in self.group(kind)?.iter() {
             if self.matches(word(resource.record, 6), id)? {
                 if found.is_some() {
                     return Err(InvalidResource);
                 }
-                found = Some(resource.data()?);
+                found = Some(resource);
             }
         }
         Ok(found)
@@ -135,6 +164,14 @@ pub struct Resource<'a> {
 }
 
 impl<'a> Resource<'a> {
+    /// Identify this resource table entry, including aliases of the same payload.
+    pub fn key(&self) -> Option<ResourceKey> {
+        let module = self.resources.module?;
+        // The parser constructs record from a subslice of this exact module.
+        let record_offset = self.record.as_ptr() as usize - self.resources.file.as_ptr() as usize;
+        Some(ResourceKey { module, record_offset })
+    }
+
     pub fn number(&self) -> Option<u32> {
         numeric_id(word(self.record, 6))
     }

@@ -225,6 +225,14 @@ pub(crate) const SEM_UNLINK: u32 = 127;
 // FADVISE takes an fd in C and a read grant with signed offset, length and advice.
 pub(crate) const FADVISE: u32 = 128;
 pub(crate) const FADVISE_BYTES: usize = 20;
+// Terminal line-discipline queue lengths and software flow state in a single reply.
+pub(crate) const TERMINAL_QUEUE_STATUS: u32 = 129;
+pub(crate) const TERMINAL_PRIORITY_BYTE: u32 = 130;
+pub(crate) const TERMINAL_SET_BREAK: u32 = 131;
+pub(crate) const TERMINAL_SET_MODEM_LINE: u32 = 132;
+pub(crate) const TERMINAL_TAKE_MODEM_STATUS: u32 = 133;
+pub(crate) const TERMINAL_INPUT_HANDSHAKE: u32 = 134;
+pub(crate) const TERMINAL_SET_SERIAL_ATTRIBUTES: u32 = 135;
 // Copy the complete NUL-separated mount point list to a caller buffer.
 pub(crate) const MOUNT_POINTS: u32 = 136;
 pub(crate) const TMPFILE: u32 = 137;
@@ -319,6 +327,8 @@ pub(crate) const MQ_TIMED_HEADER: usize = 12;
 pub(crate) const MQ_INVALID_DEADLINE: u64 = u64::MAX;
 pub(crate) const MQ_ATTR_BYTES: usize = 16;
 pub(crate) const MQ_OPEN_HEADER: usize = 12;
+pub(crate) const LEGACY_SERIAL_ATTRIBUTES_LEN: usize = crate::termios::Termios::WIRE_LEN + 8;
+pub(crate) const SERIAL_ATTRIBUTES_LEN: usize = LEGACY_SERIAL_ATTRIBUTES_LEN + 4;
 // Mode, initial value, number of already mapped inodes, inode list, then name.
 pub(crate) const SEM_OPEN_HEADER: usize = 12;
 pub(crate) const SEM_OPEN_BYTES: usize =

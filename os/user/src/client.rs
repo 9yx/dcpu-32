@@ -330,6 +330,111 @@ fn decode_terminal_path(device: u32) -> Result<&'static CStr, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn terminal_queue_status(fd: i32) -> Result<crate::termios::TerminalQueueStatus, u32> {
+    read_terminal_queue_status(fd, false)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_take_queue_status(fd: i32) -> Result<crate::termios::TerminalQueueStatus, u32> {
+    read_terminal_queue_status(fd, true)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn read_terminal_queue_status(fd: i32, acknowledge_errors: bool) -> Result<crate::termios::TerminalQueueStatus, u32> {
+    let [_, input_bytes, output_bytes, flags] = call_words([
+        TERMINAL_QUEUE_STATUS, fd as u32, u32::from(acknowledge_errors), 0,
+    ])?;
+    Ok(crate::termios::TerminalQueueStatus {
+        input_bytes,
+        output_bytes,
+        output_stopped: flags & 1 != 0,
+        input_throttled: flags & 2 != 0,
+        overrun: flags & 4 != 0,
+        framing_error: flags & 8 != 0,
+        parity_error: flags & 16 != 0,
+    })
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_priority_byte(fd: i32, byte: u8) -> Result<(), u32> {
+    call([TERMINAL_PRIORITY_BYTE, fd as u32, u32::from(byte), 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_set_break(fd: i32, asserted: bool) -> Result<(), u32> {
+    call([TERMINAL_SET_BREAK, fd as u32, u32::from(asserted), 0]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_set_modem_line(
+    fd: i32,
+    line: crate::termios::TerminalOutputLine,
+    asserted: bool,
+) -> Result<(), u32> {
+    use crate::termios::TerminalOutputLine;
+    let selector = match line {
+        TerminalOutputLine::Dtr => 0,
+        TerminalOutputLine::Rts => 1,
+        TerminalOutputLine::Break => return terminal_set_break(fd, asserted),
+    };
+    call([TERMINAL_SET_MODEM_LINE, fd as u32, u32::from(asserted), selector]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_take_modem_status(fd: i32) -> Result<u32, u32> {
+    terminal_event_snapshot(fd, true).map(|(modem, _)| modem)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_event_snapshot(fd: i32, take_modem: bool) -> Result<(u32, u32), u32> {
+    terminal_event_snapshot_with_char(fd, take_modem, None)
+        .map(|(modem, received, _)| (modem, received))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_event_snapshot_with_char(
+    fd: i32,
+    take_modem: bool,
+    character: Option<u8>,
+) -> Result<(u32, u32, u32), u32> {
+    let [_, modem, received, matching] = call_words([
+        TERMINAL_TAKE_MODEM_STATUS, fd as u32, u32::from(!take_modem),
+        character.map_or(0, |byte| u32::from(byte) + 1),
+    ])?;
+    Ok((modem, received, matching))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_input_handshake(
+    fd: i32,
+    lines: u8,
+    resume_at: u32,
+    stop_at: u32,
+) -> Result<(), u32> {
+    let header = TERMINAL_INPUT_HANDSHAKE | (u32::from(lines) << 16);
+    call([header, fd as u32, resume_at, stop_at]).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub fn terminal_set_serial_attributes(
+    fd: i32,
+    attrs: &crate::termios::Termios,
+    lines: u8,
+    resume_at: u32,
+    stop_at: u32,
+    uart_configuration: u32,
+) -> Result<(), u32> {
+    use crate::termios::Termios;
+    let mut buffer = [0; SERIAL_ATTRIBUTES_LEN];
+    buffer[..Termios::WIRE_LEN].copy_from_slice(&attrs.to_wire());
+    buffer[Termios::WIRE_LEN..Termios::WIRE_LEN + 4].copy_from_slice(&resume_at.to_le_bytes());
+    buffer[Termios::WIRE_LEN + 4..LEGACY_SERIAL_ATTRIBUTES_LEN].copy_from_slice(&stop_at.to_le_bytes());
+    buffer[LEGACY_SERIAL_ATTRIBUTES_LEN..].copy_from_slice(&uart_configuration.to_le_bytes());
+    let header = TERMINAL_SET_SERIAL_ATTRIBUTES | (u32::from(lines) << 16);
+    crate::transport::call_read_buffer(header, fd as u32, &buffer).map(|_| ())
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn tcgetwinsize(fd: i32) -> Result<crate::termios::WinSize, u32> {
     call([TCGETWINSIZE, fd as u32, 0, 0]).map(crate::termios::WinSize::decode)
 }

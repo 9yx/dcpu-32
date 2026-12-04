@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 use dcpu32_gdi::metafile::MetafileHandle;
 use dcpu32_gdi::spool::{printer, DialogResponse, Spooler};
 use dcpu32_gdi::{
@@ -18,7 +21,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::ninep::{HGC_FRAME_BYTES, HGC_HEIGHT as HEIGHT, HGC_WIDTH as WIDTH, LPT1_PATH};
 use dcpu32_user::{
-    close, dup, exit, fork, open, open_mode, read, setuid, unlink, waitpid, EACCES, EBUSY, ENOENT,
+    close, exit, fork, open, open_mode, read, setuid, unlink, waitpid, EACCES, EBUSY, ENOENT,
     O_CREAT, O_EXCL, O_RDONLY, O_WRONLY,
 };
 
@@ -266,7 +269,7 @@ fn run(_: &Startup<'_>) -> i32 {
     assert!(pack_frame(gdi.bitmap_pixels(bitmap).unwrap(), frame));
     let position = gdi.current_position(dc).unwrap();
     gdi.death(dc, deactivate_device).unwrap();
-    assert_eq!(open(DEVICE, O_WRONLY), Err(EBUSY));
+    assert_eq!(dcpu32_programs::hgc::scanout().err(), Some(EBUSY));
     write_all(1, b"GDI display returned to text\n").unwrap();
     gdi.resurrect_device_context(dc, request, activate_device)
         .unwrap();
@@ -275,34 +278,28 @@ fn run(_: &Startup<'_>) -> i32 {
     assert_eq!(gdi.get_pixel(dc, Point::new(1, 0)), Ok(ColorRef::WHITE));
     write_all(1, b"GDI graphics mode restored\n").unwrap();
 
-    assert!(open(DEVICE, O_RDONLY).is_err());
-    let fd = open(DEVICE, O_WRONLY).unwrap();
-    let shared = dup(fd).unwrap();
-    assert_eq!(open(DEVICE, O_WRONLY), Err(EBUSY));
+    assert_eq!(open(DEVICE, O_WRONLY), Err(ENOENT));
+    assert_eq!(open(b"/dev/userlayer", O_WRONLY), Err(ENOENT));
+    let mut buffers = dcpu32_programs::hgc::scanout().unwrap();
+    assert_eq!(dcpu32_programs::hgc::scanout().err(), Some(EBUSY));
     assert_eq!(
         gdi.death(dc, deactivate_device),
         Err(DeviceLifecycleError::Driver(EBUSY))
     );
-    write_all(fd, &frame[..1024]).unwrap();
-    close(fd).unwrap();
     let child = fork().unwrap();
     if child == 0 {
         setuid(1000).unwrap();
-        assert_eq!(open(DEVICE, O_WRONLY), Err(EACCES));
+        assert_eq!(dcpu32_programs::hgc::scanout().err(), Some(EACCES));
         assert_eq!(set_output_enabled(false), Err(EACCES));
         assert_eq!(deactivate_device(DeviceProfile::Hercules), Err(EACCES));
-        // A new open needs permission. An inherited description retains it.
-        write_all(shared, &frame[1024..]).unwrap();
-        close(shared).unwrap();
         exit(0);
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
-    assert_eq!(open(DEVICE, O_WRONLY), Err(EBUSY));
-    close(shared).unwrap();
-
-    let incomplete = open(DEVICE, O_WRONLY).unwrap();
-    write_all(incomplete, &[0xff; 257]).unwrap();
-    close(incomplete).unwrap();
+    dcpu32_programs::hgc::present_frame(&mut buffers, frame).unwrap();
+    drop(buffers);
+    let mut unpublished = dcpu32_programs::hgc::scanout().unwrap();
+    unpublished.write_range(0, 0, &[0xff; 257]).unwrap();
+    drop(unpublished);
     write_all(1, b"native GDI frame published\n").unwrap();
     0
 }

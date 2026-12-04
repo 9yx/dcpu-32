@@ -8,6 +8,7 @@ use crate::{BrushHandle, DcHandle, Error, Gdi, LogPen, Object, Region};
 
 #[derive(Clone, Copy)]
 enum Step<'a> {
+    Noop,
     Fixed(Command<'a>),
     Define,
     Clip(RegionObject<'a>),
@@ -91,6 +92,8 @@ impl<'a> Step<'a> {
             Legacy::OffsetViewportOrigin(value) => Command::OffsetViewportOrigin(value),
             Legacy::ScaleViewportExtent(num, den) => Command::ScaleViewportExtent(num, den),
             Legacy::SaveDc => Command::SaveDc,
+            Legacy::RestoreDc(0) if depth == 0 => return Ok(Self::Noop),
+            Legacy::RestoreDc(0) => Command::RestoreDc(-depth),
             Legacy::RestoreDc(level) if level > 0 && level <= depth => {
                 Command::RestoreDc(level - depth - 1)
             }
@@ -164,7 +167,7 @@ impl<'a> Step<'a> {
         match self {
             Self::Fixed(command) => command.play(gdi, dc, scratch, driver),
             Self::Transfer(transfer) => transfer.play(gdi, dc, scratch),
-            Self::Define => Ok(()),
+            Self::Define | Self::Noop => Ok(()),
             Self::Clip(region) => play_region(gdi, dc, region, None),
             Self::Draw(region, operation) => {
                 let operation = operation.map_brush(|brush| brush.resolve(objects, gdi))?;
@@ -261,6 +264,25 @@ mod tests {
     const SHAPES: &[u8; 220] = include_bytes!("../../tests/fixtures/win101-oem-shapes.met");
     const PATHS: &[u8; 58] = include_bytes!("../../tests/fixtures/win101-oem-path.met");
     const FLOOD: &[u8; 30] = include_bytes!("../../tests/fixtures/win101-oem-flood.met");
+
+    #[test]
+    fn zero_restore_unwinds_only_the_metafiles_saves() {
+        let words: [u16; 23] = [
+            2, 5, 0, 18, 0, 4, 0,
+            3, 0x0127, 0, 2, 0x001e, 2, 0x001e,
+            4, 0x0214, 7, 8, 3, 0x0127, 0, 2, 0,
+        ];
+        let bytes = words.map(u16::to_le_bytes);
+        let file = Metafile::parse(bytes.as_flattened()).unwrap();
+        let mut gdi = Gdi::new();
+        let dc = gdi.create_compatible_dc().unwrap();
+        let caller = gdi.save_dc(dc).unwrap();
+        gdi.move_to(dc, Point::new(4, 6)).unwrap();
+        gdi.play_legacy_metafile(dc, file).unwrap();
+        assert_eq!(gdi.current_position(dc), Ok(Point::new(4, 6)));
+        gdi.restore_dc(dc, caller).unwrap();
+        assert_eq!(gdi.current_position(dc), Ok(Point::default()));
+    }
 
     #[test]
     fn plays_the_color_pattern_written_by_the_oem_ega_driver() {

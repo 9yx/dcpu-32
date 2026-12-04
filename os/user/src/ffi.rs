@@ -136,7 +136,7 @@ pub use strings::*;
 pub use temporary::{mkdtemp, mkostemp, mkstemp, tmpnam};
 pub use tree_search::{tdelete, tfind, tsearch, twalk, Visit};
 pub use vm::{mlock, mlockall, mmap, mprotect, munlock, munlockall, munmap, posix_madvise, shm_open, shm_unlink};
-pub use walk::nftw;
+pub use walk::{ftw, nftw};
 pub use wctype::*;
 pub use wide_strings::*;
 

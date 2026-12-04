@@ -6,6 +6,9 @@ use crate::{EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, PATH_MAX};
 
 pub const FONT_CATALOG_PATH: &[u8] = b"/dev/gdifonts";
 pub const FONT_CONTROL_PATH: &[u8] = b"/dev/gdifontctl";
+pub const GPI_FONT_CATALOG_PATH: &[u8] = b"/dev/gpifonts";
+pub const GPI_FONT_REFERENCE_PATH: &[u8] = b"/dev/gpifontref";
+pub const GPI_FONT_CONTROL_PATH: &[u8] = b"/dev/gpifontctl";
 pub const FONT_COMMAND_BYTES: usize = 8;
 pub const FONT_RECORD_BYTES: usize = 16;
 
@@ -54,19 +57,27 @@ enum Upload {
 
 pub(super) struct FontSession<'a> {
     bytes: &'a mut [u8],
+    validate: fn(&[u8]) -> bool,
     used: usize,
     next_id: u32,
     readers: u32,
+    references: [Option<(u32, u32)>; MAX_SESSION_FONTS],
     upload: Option<Upload>,
 }
 
 impl<'a> FontSession<'a> {
     pub(super) const fn new(bytes: &'a mut [u8]) -> Self {
+        Self::with_validator(bytes, |module| font_module_count(module).is_ok_and(|count| count != 0))
+    }
+
+    pub(super) const fn with_validator(bytes: &'a mut [u8], validate: fn(&[u8]) -> bool) -> Self {
         Self {
             bytes,
+            validate,
             used: 0,
             next_id: 1,
             readers: 0,
+            references: [None; MAX_SESSION_FONTS],
             upload: None,
         }
     }
@@ -93,13 +104,97 @@ impl<'a> FontSession<'a> {
 
     pub(super) fn close_writer(&mut self) {
         self.upload = None;
+        self.reclaim();
     }
 
-    pub(super) fn read(&self, offset: u64, output: &mut [u8]) -> usize {
-        let start = offset.min(self.used as u64) as usize;
-        let count = output.len().min(self.used - start);
-        output[..count].copy_from_slice(&self.bytes[start..start + count]);
-        count
+    fn record_end(&self, start: usize) -> usize {
+        start + FONT_RECORD_BYTES + word(self.bytes, start + 8) as usize
+            + word(self.bytes, start + 12) as usize
+    }
+
+    fn records(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut start = 0;
+        core::iter::from_fn(move || {
+            if start == self.used {
+                return None;
+            }
+            let record = (start, self.record_end(start));
+            start = record.1;
+            Some(record)
+        })
+    }
+
+    pub(super) fn modules(&self) -> impl Iterator<Item = u32> + '_ {
+        self.records().filter_map(|(start, _)| {
+            (word(self.bytes, start + 4) != 0).then(|| word(self.bytes, start))
+        })
+    }
+
+    pub(super) fn retain(&mut self, id: u32) -> Result<(), u32> {
+        if !self.modules().any(|module| module == id) {
+            return Err(ENOENT);
+        }
+        if let Some((_, count)) = self.references.iter_mut().flatten().find(|(module, _)| *module == id) {
+            *count = count.checked_add(1).ok_or(EOVERFLOW)?;
+        } else {
+            *self.references.iter_mut().find(|entry| entry.is_none()).ok_or(ENOSPC)? = Some((id, 1));
+        }
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, id: u32) {
+        if let Some(entry) = self.references.iter_mut().find(|entry| entry.is_some_and(|(module, _)| module == id)) {
+            if let Some((module, count)) = *entry {
+                *entry = (count > 1).then(|| (module, count - 1));
+            }
+        }
+        if self.upload.is_none() {
+            self.reclaim();
+        }
+    }
+
+    fn has_reference(&self, id: u32) -> bool {
+        self.references.iter().flatten().any(|&(module, _)| module == id)
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        self.bytes.copy_within(end..self.used, start);
+        self.used -= end - start;
+    }
+
+    fn reclaim(&mut self) {
+        let mut start = 0;
+        while start < self.used {
+            let end = self.record_end(start);
+            if word(self.bytes, start + 4) == 0 && !self.has_reference(word(self.bytes, start)) {
+                self.remove(start, end);
+            } else {
+                start = end;
+            }
+        }
+    }
+
+    pub(super) fn read(&self, mut offset: u64, output: &mut [u8]) -> usize {
+        let mut used = 0;
+        for (start, end) in self.records() {
+            if word(self.bytes, start + 4) == 0 {
+                continue;
+            }
+            let length = end - start;
+            if offset >= length as u64 {
+                offset -= length as u64;
+                continue;
+            }
+            let start = start + offset as usize;
+            let count = (end - start).min(output.len() - used);
+            output[used..used + count].copy_from_slice(&self.bytes[start..start + count]);
+            used += count;
+            if used == output.len() {
+                break;
+            }
+            offset = 0;
+        }
+        used
     }
 
     pub(super) fn write(&mut self, offset: u64, input: &[u8]) -> Result<usize, u32> {
@@ -135,7 +230,7 @@ impl<'a> FontSession<'a> {
                             .ok_or(EOVERFLOW)?;
                         self.bytes[start + 4..start + 8].copy_from_slice(&loads.to_le_bytes());
                     } else {
-                        if font_module_count(&self.bytes[data..end]).map_err(|_| EINVAL)? == 0 {
+                        if !(self.validate)(&self.bytes[data..end]) {
                             return Err(EINVAL);
                         }
                         self.next_id += 1;
@@ -179,9 +274,11 @@ impl<'a> FontSession<'a> {
             let end = data + len;
             if self.bytes[key..data].eq_ignore_ascii_case(name) {
                 if module_bytes == 0 {
-                    if loads == 1 {
-                        self.bytes.copy_within(end..self.used, start);
-                        self.used -= end - start;
+                    if loads == 0 {
+                        return Err(ENOENT);
+                    }
+                    if loads == 1 && !self.has_reference(word(self.bytes, start)) {
+                        self.remove(start, end);
                     } else {
                         self.bytes[start + 4..start + 8]
                             .copy_from_slice(&(loads - 1).to_le_bytes());
@@ -298,6 +395,44 @@ mod tests {
         upload(&mut session, &add);
         assert_eq!(session.read(0, &mut record), FONT_RECORD_BYTES);
         assert_eq!(FontRecordHeader::decode(&record).id, 2);
+    }
+
+    #[test]
+    fn last_unload_hides_a_referenced_module_until_its_last_reference_closes() {
+        let mut storage = [0; FONT_RECORD_BYTES + 9 + MODULE.len()];
+        let mut session = FontSession::new(&mut storage);
+        let add = header(b"probe.fon", MODULE.len());
+        let remove = header(b"probe.fon", 0);
+        let upload = |session: &mut FontSession<'_>| {
+            session.open_writer().unwrap();
+            session.write(0, &add).unwrap();
+            session.write(add.len() as u64, MODULE).unwrap();
+            session.close_writer();
+        };
+        upload(&mut session);
+        let id = session.modules().next().unwrap();
+        session.retain(id).unwrap();
+        session.retain(id).unwrap();
+        session.open_writer().unwrap();
+        session.write(0, &remove).unwrap();
+        session.close_writer();
+        assert!(session.modules().next().is_none());
+        assert_eq!(session.read(0, &mut [0; FONT_RECORD_BYTES]), 0);
+        assert_eq!(session.retain(id), Err(ENOENT));
+        assert_ne!(session.used, 0);
+
+        upload(&mut session);
+        assert_eq!(session.modules().next(), Some(id));
+        session.open_writer().unwrap();
+        session.write(0, &remove).unwrap();
+        session.release(id);
+        session.close_writer();
+        assert_ne!(session.used, 0);
+        session.release(id);
+        assert_eq!(session.used, 0);
+
+        upload(&mut session);
+        assert_ne!(session.modules().next(), Some(id));
     }
 
     #[test]

@@ -46,19 +46,21 @@ pub fn input<T>(file: &[u8], mut read: impl FnMut(i32) -> Result<T, u32>) -> Res
 /// Read one file and detect an oversized input even when the buffer fills.
 pub fn read_bounded_file(path: &[u8], output: &mut [u8]) -> Result<Option<usize>, u32> {
     let fd = open(path, O_RDONLY)?;
-    let result = (|| {
-        let mut used = 0;
-        while used < output.len() {
-            let count = read(fd, &mut output[used..])?;
-            if count == 0 {
-                return Ok(Some(used));
-            }
-            used += count;
-        }
-        Ok((read(fd, &mut [0])? == 0).then_some(used))
-    })();
+    let result = read_bounded(fd, output);
     let closed = close(fd);
     result.and_then(|value| closed.map(|()| value))
+}
+
+pub(crate) fn read_bounded(fd: i32, output: &mut [u8]) -> Result<Option<usize>, u32> {
+    let mut used = 0;
+    while used < output.len() {
+        let count = read(fd, &mut output[used..])?;
+        if count == 0 {
+            return Ok(Some(used));
+        }
+        used += count;
+    }
+    Ok((read(fd, &mut [0])? == 0).then_some(used))
 }
 
 pub fn diagnostic(program: &[u8], object: &[u8], message: &[u8]) {

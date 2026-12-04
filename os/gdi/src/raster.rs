@@ -14,6 +14,14 @@ enum BlitInput<'a> {
     Embedded(BlitBitmap<'a>),
 }
 
+/// Read-only, device-coordinate pixels captured before a batch of drawing.
+pub struct SurfaceSnapshot<'a> {
+    size: Size,
+    colors: RasterColors,
+    background: ColorRef,
+    pixels: &'a [u32],
+}
+
 enum BlitPixels<'a> {
     Surface(Target, Size),
     Scratch(&'a [u32]),
@@ -68,6 +76,13 @@ impl<'a> Gdi<'a> {
         }
         self.draw_pixel(dc, point, color)?
             .ok_or(Error::InvalidParameter)
+    }
+
+    /// Draw a point if it is inside the current DC's clip region.
+    pub fn draw_pixel_clipped(
+        &mut self, dc: DcHandle, point: Point, color: ColorRef,
+    ) -> Result<(), Error> {
+        self.draw_pixel(dc, point, color).map(|_| ())
     }
 
     pub(crate) fn draw_pixel(
@@ -399,7 +414,31 @@ impl<'a> Gdi<'a> {
         rect: Rect,
         brush: BrushHandle,
     ) -> Result<bool, Error> {
-        let mut brush = self.brush(brush)?;
+        let brush = self.brush(brush)?;
+        self.erase_client_with_brush(dc, rect, brush)
+    }
+
+    /// Erase with a system color realized for the destination device.
+    pub fn erase_client_background_color(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        color: ColorRef,
+    ) -> Result<bool, Error> {
+        let brush = if self.drawing_state(dc)?.hercules_brush {
+            monochrome_pattern(crate::driver_dispatch::dither_brush(color))
+        } else {
+            Brush::Solid(color)
+        };
+        self.erase_client_with_brush(dc, rect, brush)
+    }
+
+    fn erase_client_with_brush(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        mut brush: Brush,
+    ) -> Result<bool, Error> {
         if matches!(brush, Brush::Null) {
             return Ok(false);
         }
@@ -415,6 +454,43 @@ impl<'a> Gdi<'a> {
         Ok(true)
     }
 
+    /// Fill with a device-realized color brush at an explicit screen-space origin.
+    /// On Hercules the driver realizes an ordered monochrome pattern.
+    pub fn fill_device_brush_rect(
+        &mut self,
+        dc: DcHandle,
+        rect: Rect,
+        color: ColorRef,
+        origin: Point,
+    ) -> Result<(), Error> {
+        self.fill_device_brush_rects(dc, &[rect], color, origin)
+    }
+
+    pub fn fill_device_brush_rects(
+        &mut self, dc: DcHandle, rects: &[Rect], color: ColorRef, origin: Point,
+    ) -> Result<(), Error> {
+        if self.metafiles.is_recording(dc) {
+            let commands = rects.iter().map(|&rect| MetafileCommand::FillDeviceBrushRect(rect, color, origin));
+            return self.metafiles.record_all(dc, commands);
+        }
+        let mut state = self.drawing_state(dc)?;
+        for &rect in rects {
+            state.mapping.map_rect(rect)?;
+        }
+        if state.hercules_brush && !matches!(color, ColorRef::BLACK | ColorRef::WHITE) {
+            state.brush_origin = origin;
+            let brush = monochrome_pattern(crate::driver_dispatch::dither_brush(color));
+            for &rect in rects {
+                self.blit_with_state(dc, rect, None, Some(brush), Rop3::PATCOPY, &mut [], &state)?;
+            }
+        } else {
+            for &rect in rects {
+                self.fill_solid_rect(dc, rect, color)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Apply an 8×8 device-space pattern of black and white pixels, using
     /// eight MSB-first rows. This immediate operation leaves the DC's brush
     /// selection in place.
@@ -425,21 +501,107 @@ impl<'a> Gdi<'a> {
         rows: [u8; 8],
         rop: Rop3,
     ) -> Result<(), Error> {
+        self.pattern_mask_blt_rects(dc, &[rect], rows, rop)
+    }
+
+    pub fn pattern_mask_blt_rects(
+        &mut self, dc: DcHandle, rects: &[Rect], rows: [u8; 8], rop: Rop3,
+    ) -> Result<(), Error> {
         if rop.uses_source() {
             return Err(Error::InvalidParameter);
         }
-        let brush = Brush::Pattern {
-            pixels: core::array::from_fn(|index| {
-                if rows[index / 8] & (0x80 >> (index % 8)) != 0 {
-                    ColorRef::WHITE.raw()
-                } else {
-                    ColorRef::BLACK.raw()
+        if self.metafiles.is_recording(dc) {
+            let commands = rects.iter().map(|&rect| MetafileCommand::PatternMaskBlt(rect, rows, rop));
+            return self.metafiles.record_all(dc, commands);
+        }
+        let state = self.drawing_state(dc)?;
+        for &rect in rects {
+            state.mapping.map_rect(rect)?;
+        }
+        let brush = monochrome_pattern(rows);
+        for &rect in rects {
+            self.blit_with_state(dc, rect, None, Some(brush), rop, &mut [], &state)?;
+        }
+        Ok(())
+    }
+
+    /// Bounds of the selected drawing surface in device coordinates.
+    pub fn dc_surface_bounds(&self, dc: DcHandle) -> Result<Rect, Error> {
+        Ok(self.size(self.target(dc)?).bounds())
+    }
+
+    /// Freeze a surface in the caller's workspace before performing several blits.
+    /// A snapshot occupies one 32-bit value per device pixel.
+    pub fn with_surface_snapshot<R>(
+        &mut self,
+        dc: DcHandle,
+        draw: impl FnOnce(&mut Self, &SurfaceSnapshot<'_>) -> R,
+    ) -> Result<R, Error> {
+        let target = self.target(dc)?;
+        let size = self.size(target);
+        let colors = self.dc_raster_profile(dc)?;
+        let background = colors.nearest_color(self.background_color(dc)?);
+        let length = usize::try_from(size.bounds().area()).map_err(|_| Error::Overflow)?;
+        if self.snapshot_workspace.as_ref().is_none_or(|workspace| workspace.len() < length) {
+            return Err(Error::ScratchTooSmall);
+        }
+        let workspace = self.snapshot_workspace.take().unwrap();
+        let pixels = &mut workspace[..length];
+        match self.pixels(target) {
+            ReadPixels::Colors(source) => pixels.copy_from_slice(&source[..length]),
+            source => {
+                for (index, pixel) in pixels.iter_mut().enumerate() {
+                    *pixel = source.read(index);
                 }
-            }),
-            monochrome: false,
-            alignment: Brush::UNREALIZED,
+            }
+        }
+        let result = draw(self, &SurfaceSnapshot { size, colors, background, pixels });
+        self.snapshot_workspace = Some(workspace);
+        Ok(result)
+    }
+
+    pub fn copy_surface_snapshot(
+        &mut self,
+        dc: DcHandle,
+        destination: Rect,
+        source: Point,
+        snapshot: &SurfaceSnapshot<'_>,
+    ) -> Result<(), Error> {
+        let last = |position: i32, first, last| {
+            i32::try_from(i64::from(position) + i64::from(last) - i64::from(first))
+                .map_err(|_| Error::Overflow)
         };
-        self.blit(dc, rect, None, Some(brush), rop, &mut [])
+        let source = Rect::new(
+            source.x, source.y,
+            last(source.x, destination.left, destination.right)?,
+            last(source.y, destination.top, destination.bottom)?,
+        );
+        self.blit(dc, destination, Some(BlitInput::Embedded(BlitBitmap::capture(
+            source, snapshot.size, snapshot.colors, snapshot.background,
+            ReadPixels::Colors(snapshot.pixels),
+        ))), None, Rop3::SRCCOPY, &mut [])
+    }
+
+    /// Draw a packed bitmap packet at its original scale, clipped to the
+    /// requested destination. The source bytes are borrowed for this call.
+    pub fn copy_bitmap_packet(
+        &mut self, dc: DcHandle, destination: Rect, packet: &[u8],
+    ) -> Result<(), Error> {
+        let (info, bytes) = crate::decode_bitmap_packet(packet)?;
+        info.validate()?;
+        if destination.is_empty() {
+            return Ok(());
+        }
+        let size = packed_blit_size(info.width, info.height)?;
+        let width = destination.right.checked_sub(destination.left).ok_or(Error::Overflow)?;
+        let height = destination.bottom.checked_sub(destination.top).ok_or(Error::Overflow)?;
+        let source = Rect::new(0, 0, width, height);
+        let pixels = match Planar::from_info(info) {
+            Some(layout) => ReadPixels::Planes(layout, bytes),
+            None => ReadPixels::PackedRgb(info, bytes),
+        };
+        let bitmap = BlitBitmap::capture(source, size, info.raster_colors(), ColorRef::WHITE, pixels);
+        self.blit(dc, destination, Some(BlitInput::Embedded(bitmap)), None, Rop3::SRCCOPY, &mut [])
     }
 
     pub fn bit_blt(
@@ -651,6 +813,9 @@ impl<'a> Gdi<'a> {
         Ok(())
     }
 
+    // Keep the drawing state's clip storage out of the public blit wrappers.
+    // Their calls can nest on the guest's 64 KiB stack.
+    #[inline(never)]
     fn blit(
         &mut self,
         dc: DcHandle,
@@ -859,6 +1024,20 @@ impl<'a> Gdi<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn monochrome_pattern(rows: [u8; 8]) -> Brush {
+    Brush::Pattern {
+        pixels: core::array::from_fn(|index| {
+            if rows[index / 8] & (0x80 >> (index % 8)) != 0 {
+                ColorRef::WHITE.raw()
+            } else {
+                ColorRef::BLACK.raw()
+            }
+        }),
+        monochrome: false,
+        alignment: Brush::UNREALIZED,
     }
 }
 

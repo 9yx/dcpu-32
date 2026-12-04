@@ -1,0 +1,20 @@
+ordinal	os2_110_499_export	native_entry
+3	INNERGREENTRY	examples/pmgre.rs::INNERGREENTRY (native GREENTRY2–GREENTRY10 selectors)
+4	GREINITIALIZE	examples/pmgre.rs::GREINITIALIZE (POSIX/9P; requires session font catalog and segment service)
+12	GREENTRY2	pmgre.rs::gre_entry2 (0x020a, 0x420a)
+13	GREENTRY3	pmgre.rs::gre_entry3 (0x404a, 0x40a7, 0x40c6, 0x40c7, 0x4205 display, boundary and correlate bits), gre_entry3_delete_bitmap (0x0211)
+14	GREENTRY4	pmgre.rs::gre_entry4 (0x4018, 0x4027, 0x4028), gre_entry4_rect (0x40ac, 0x40ad), gre_entry4_query_ps (0x4083), gre_entry4_set_bitmap (0x4212), gre_entry4_reset_bounds (0x40ae), DC data (0x4203, lifecycle flags)
+15	GREENTRY5	pmgre.rs::gre_entry5 (0x400c, 0x4019, 0x403a), gre_entry5_modify_path (0x404d), gre_entry5_draw_control (0x4206 display, boundary and correlate bits), gre_entry5_query_bounds (0x40af), DC data (0x4204, lifecycle flags)
+16	GREENTRY6	pmgre.rs::gre_entry6 (0x4084, page geometry; 0x4219, attributes 1–4), gre_entry6_query (0x4217, line and character bundles), gre_entry6_caps (0x40d1)
+17	GREENTRY7	pmgre.rs::gre_entry7 (0x4218, line masks 0x10, 0x20, 0x40, 0x80, 0x100 and character masks 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200), gre_entry7_convert (0x4096), gre_entry7_create_bitmap (0x4210)
+18	GREENTRY8	device.rs::DeviceNames::query_hercules (0x0209), DeviceCaps::escape (0x40d2), pmgre.rs::gre_entry8_query_bitmap_bits (0x4030), gre_entry8_set_bitmap_bits (0x4031)
+19	GREENTRY9	examples/pmgre.rs::GREENTRY9 (0x4026)
+20	GREENTRY10	examples/pmgre.rs::GREENTRY10 (0x4036)
+30	GETDRIVERINFO	device.rs::NativeDc::driver_info
+31	SETDRIVERINFO	device.rs::NativeDc::driver_info
+32	POSTDEVICEMODES	device.rs::DeviceModes::post_hercules
+100	SSALLOCSEG	segment_memory.rs::allocation_size; gpi_segment_memory.rs (POSIX/9P shared mapping)
+101	SSALLOCHUGE	segment_memory.rs::allocation_size; gpi_segment_memory.rs (POSIX/9P shared mapping)
+102	SSFREESEG	gpi_segment_memory.rs::change (POSIX munmap)
+103	SSFLUSHSEGS	examples/pmgre.rs::SSFLUSHSEGS (local mappings and received grants)
+104	SSSERVER	examples/pmgre.rs::SSSERVER (POSIX/9P PID-targeted grants)

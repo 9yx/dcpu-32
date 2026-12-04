@@ -15,6 +15,7 @@ pub mod nl;
 pub mod od;
 pub mod paste;
 pub mod path;
+pub mod gpi_path;
 pub mod printf;
 pub mod hgc;
 pub mod listing;
@@ -35,6 +36,14 @@ pub mod pwd;
 
 #[cfg(target_arch = "dcpu32")]
 pub mod gdi_files;
+#[cfg(feature = "fontations")]
+pub mod opentype;
+#[cfg(feature = "vello-cpu")]
+pub mod vello;
+#[cfg(target_arch = "dcpu32")]
+pub mod gpi_files;
+#[cfg(target_arch = "dcpu32")]
+pub mod gpi_printer;
 #[cfg(target_arch = "dcpu32")]
 pub mod user_files;
 #[cfg(target_arch = "dcpu32")]

@@ -1,0 +1,452 @@
+use super::graphics::{FrameSink, HGC_FRAME_BYTES, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH};
+use crate::session_windows::SessionWindows;
+use crate::session_calls::{USER_BASE_COVERAGE_LIMIT, USER_CLIENT_BOUNDS_RECORD_BYTES};
+use crate::{EINVAL, ENOSPC, EPERM};
+#[cfg(test)]
+use crate::{EBADF, EBUSY, EOVERFLOW};
+use crate::{SharedRam, sysmem::{Layout, MONO1}};
+
+pub const USER_CHILD_LAYER_HEADER_BYTES: usize = 20;
+pub const USER_CHILD_LAYER_MASKED_HEADER_BYTES: usize = 24;
+pub const USER_CHILD_LAYER_MASKED: u32 = 1;
+const LAYER_LIMIT: usize = 4;
+const SCREEN: [i32; 4] = [0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32];
+
+#[derive(Clone, Copy)]
+struct Surface {
+    owner: u32,
+    window: u32,
+    bounds: [i32; 4],
+    masked: bool,
+}
+
+impl Surface {
+    fn stride(self) -> usize {
+        ((self.bounds[2] - self.bounds[0]) as usize).div_ceil(8)
+    }
+
+    fn len(self) -> usize {
+        self.stride() * (self.bounds[3] - self.bounds[1]) as usize
+    }
+
+    #[cfg(test)]
+    fn header_len(self) -> usize {
+        if self.masked { USER_CHILD_LAYER_MASKED_HEADER_BYTES } else { USER_CHILD_LAYER_HEADER_BYTES }
+    }
+
+    #[cfg(test)]
+    fn payload_len(self) -> usize {
+        self.len() * if self.masked { 2 } else { 1 }
+    }
+
+    fn coverage_row(self, bytes: &[u8], y: i32) -> Option<&[u8]> {
+        self.masked.then(|| &bytes[self.len() + (y - self.bounds[1]) as usize * self.stride()..])
+    }
+}
+
+#[cfg(test)]
+struct Upload {
+    owner: u32,
+    lease: u32,
+    surface: Option<Surface>,
+    received: usize,
+    complete: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BaseCover {
+    identity: (u32, u32),
+    bounds: [i32; 4],
+}
+
+impl BaseCover {
+    const EMPTY: Self = Self { identity: (0, 0), bounds: [0; 4] };
+
+    fn tree(self, windows: &SessionWindows) -> Result<((u32, u32), usize, [i32; 4]), u32> {
+        let process = self.identity.0;
+        let mut local = true;
+        let (root, depth, bounds) = windows.structural_layer_clip(self.identity, self.bounds, |ancestor| {
+            local &= ancestor.0 == process;
+            None
+        }).ok_or(EINVAL)?;
+        (local && root.0 == process).then_some((root, depth, bounds)).ok_or(EPERM)
+    }
+}
+
+pub struct ChildLayers {
+    surfaces: [Option<Surface>; LAYER_LIMIT],
+    pixels: [[u8; 2 * HGC_FRAME_BYTES]; LAYER_LIMIT],
+    #[cfg(test)]
+    staging: [u8; 2 * HGC_FRAME_BYTES],
+    base: [[u8; HGC_FRAME_BYTES]; 2],
+    base_coverage: [[BaseCover; USER_BASE_COVERAGE_LIMIT]; 2],
+    base_coverage_count: [usize; 2],
+    visible_base: Option<usize>,
+    #[cfg(test)]
+    upload: Option<Upload>,
+    #[cfg(test)]
+    next_lease: u32,
+}
+
+impl ChildLayers {
+    pub const fn new() -> Self {
+        Self {
+            surfaces: [None; LAYER_LIMIT],
+            pixels: [[0; 2 * HGC_FRAME_BYTES]; LAYER_LIMIT],
+            #[cfg(test)]
+            staging: [0; 2 * HGC_FRAME_BYTES],
+            base: [[0; HGC_FRAME_BYTES]; 2],
+            base_coverage: [[BaseCover::EMPTY; USER_BASE_COVERAGE_LIMIT]; 2],
+            base_coverage_count: [0; 2],
+            visible_base: None,
+            #[cfg(test)]
+            upload: None,
+            #[cfg(test)]
+            next_lease: 1,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open(&mut self, owner: u32) -> Result<u32, u32> {
+        if owner == 0 {
+            return Err(EPERM);
+        }
+        if self.upload.is_some() {
+            return Err(EBUSY);
+        }
+        let lease = self.next_lease;
+        self.next_lease = lease.checked_add(1).ok_or(EOVERFLOW)?;
+        self.upload = Some(Upload { owner, lease, surface: None, received: 0, complete: false });
+        Ok(lease)
+    }
+
+    #[cfg(test)]
+    pub(super) fn close(&mut self, lease: u32) {
+        if self.upload.as_ref().is_some_and(|upload| upload.lease == lease) {
+            self.upload = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn write(
+        &mut self, lease: u32, offset: u64, bytes: &[u8], windows: &SessionWindows,
+    ) -> Result<(usize, bool), u32> {
+        let upload = self.upload.as_mut().filter(|upload| upload.lease == lease).ok_or(EBADF)?;
+        if upload.complete {
+            return Err(EBUSY);
+        }
+        if upload.surface.is_none() {
+            if offset != 0 {
+                return Err(EINVAL);
+            }
+            let (window, surface) = Self::surface(upload.owner, bytes, windows)?;
+            if surface.is_none() {
+                upload.complete = true;
+                return Ok((bytes.len(), self.remove_window(window)));
+            }
+            if self.surfaces.iter().flatten().all(|surface| surface.window != window)
+                && self.surfaces.iter().all(Option::is_some)
+            {
+                return Err(ENOSPC);
+            }
+            upload.surface = surface;
+            return Ok((bytes.len(), false));
+        }
+        let surface = upload.surface.unwrap();
+        if offset != (surface.header_len() + upload.received) as u64 {
+            return Err(EINVAL);
+        }
+        let count = bytes.len().min(surface.payload_len() - upload.received);
+        let end = upload.received + count;
+        let complete = end == surface.payload_len();
+        if complete && !windows.owns_foreign_child(surface.owner, surface.window) {
+            return Err(EPERM);
+        }
+        self.staging[upload.received..end].copy_from_slice(&bytes[..count]);
+        upload.received = end;
+        if complete {
+            let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == surface.window))
+                .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+            self.pixels[slot][..end].copy_from_slice(&self.staging[..end]);
+            self.surfaces[slot] = Some(surface);
+            upload.complete = true;
+        }
+        Ok((count, complete))
+    }
+
+    fn surface(owner: u32, header: &[u8], windows: &SessionWindows) -> Result<(u32, Option<Surface>), u32> {
+        let (words, tail) = header.as_chunks::<4>();
+        if !tail.is_empty() {
+            return Err(EINVAL);
+        }
+        let (id, bounds, masked) = match words {
+            [id, left, top, right, bottom] => (id, [left, top, right, bottom], false),
+            [id, left, top, right, bottom, flags]
+                if u32::from_le_bytes(*flags) == USER_CHILD_LAYER_MASKED =>
+            {
+                (id, [left, top, right, bottom], true)
+            }
+            _ => return Err(EINVAL),
+        };
+        let window = u32::from_le_bytes(*id);
+        if !windows.owns_foreign_child(owner, window) {
+            return Err(EPERM);
+        }
+        let bounds = bounds.map(|word| i32::from_le_bytes(*word));
+        if bounds == [0; 4] && !masked {
+            return Ok((window, None));
+        }
+        if intersect(bounds, SCREEN) != bounds || empty(bounds) {
+            return Err(EINVAL);
+        }
+        Ok((window, Some(Surface { owner, window, bounds, masked })))
+    }
+
+    pub(super) fn submit(
+        &mut self, owner: u32, header: &[u8], ram: &SharedRam, layout: Layout,
+        windows: &SessionWindows,
+    ) -> Result<bool, u32> {
+        let (window, surface) = Self::surface(owner, header, windows)?;
+        let Some(surface) = surface else {
+            return Ok(self.remove_window(window));
+        };
+        if layout.format != MONO1 || layout.width != (surface.bounds[2] - surface.bounds[0]) as u32
+            || layout.height != (surface.bounds[3] - surface.bounds[1]) as u32
+            || layout.stride as usize != surface.stride()
+            || layout.count != if surface.masked { 2 } else { 1 }
+        {
+            return Err(EINVAL);
+        }
+        let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
+            .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        let len = surface.len();
+        ram.read(0, &mut self.pixels[slot][..len]);
+        if surface.masked {
+            ram.read(layout.buffer_pitch as usize, &mut self.pixels[slot][len..2 * len]);
+        }
+        self.surfaces[slot] = Some(surface);
+        Ok(true)
+    }
+
+    pub(super) fn has_layers(&self) -> bool {
+        self.surfaces.iter().any(Option::is_some)
+    }
+
+    /// Opaque layers and windows without a layer use their published pointer bounds.
+    pub(super) fn covers_pointer(&self, (process, window): (u32, u32), x: i32, y: i32) -> bool {
+        let Some((slot, surface)) = self.masked_surface((process, window)) else { return true };
+        let [left, top, right, bottom] = surface.bounds;
+        (left..right).contains(&x) && (top..bottom).contains(&y)
+            && bit_is_set(surface.coverage_row(&self.pixels[slot], y).unwrap(), (x - left) as usize)
+    }
+
+    fn masked_surface(&self, identity: (u32, u32)) -> Option<(usize, Surface)> {
+        self.surfaces.iter().enumerate().find_map(|(slot, &surface)| {
+            surface.filter(|surface| surface.masked && (surface.owner, surface.window) == identity)
+                .map(|surface| (slot, surface))
+        })
+    }
+
+    pub(super) fn remove_window(&mut self, window: u32) -> bool {
+        #[cfg(test)]
+        if self.upload.as_ref().is_some_and(|upload| upload.surface.is_some_and(|surface| surface.window == window)) {
+            self.upload = None;
+        }
+        let Some(slot) = self.surfaces.iter_mut().find(|entry| entry.is_some_and(|entry| entry.window == window))
+        else { return false };
+        *slot = None;
+        true
+    }
+
+    pub(super) fn reset_process(&mut self, owner: u32) {
+        #[cfg(test)]
+        if self.upload.as_ref().is_some_and(|upload| upload.owner == owner) {
+            self.upload = None;
+        }
+        for entry in &mut self.surfaces {
+            if entry.is_some_and(|entry| entry.owner == owner) {
+                *entry = None;
+            }
+        }
+    }
+
+    pub(super) fn reset_display(&mut self) {
+        self.visible_base = None;
+        self.base_coverage_count = [0; 2];
+        self.surfaces.fill(None);
+        #[cfg(test)]
+        { self.upload = None; }
+    }
+
+    pub(super) fn stage_base_coverage(
+        &mut self, process: u32, bytes: &[u8], windows: &SessionWindows,
+    ) -> Result<(), u32> {
+        let (records, tail) = bytes.as_chunks::<USER_CLIENT_BOUNDS_RECORD_BYTES>();
+        if !tail.is_empty() || records.len() > USER_BASE_COVERAGE_LIMIT {
+            return Err(EINVAL);
+        }
+        let mut coverage = [BaseCover::EMPTY; USER_BASE_COVERAGE_LIMIT];
+        for (entry, record) in coverage.iter_mut().zip(records) {
+            let id = u32::from_le_bytes(record[..4].try_into().unwrap());
+            let identity = (process, id);
+            if !windows.structural_parent(identity).is_some_and(|parent| {
+                parent.0 == process && windows.owns(parent.0, parent.1)
+            }) {
+                return Err(EPERM);
+            }
+            let bounds = core::array::from_fn(|edge| {
+                let offset = 4 + edge * 4;
+                i32::from_le_bytes(record[offset..offset + 4].try_into().unwrap())
+            });
+            if empty(bounds) || intersect(bounds, SCREEN) != bounds {
+                return Err(EINVAL);
+            }
+            let (_, _, bounds) = (BaseCover { identity, bounds }).tree(windows)?;
+            *entry = BaseCover { identity, bounds };
+        }
+        let index = self.visible_base.map_or(0, |index| 1 - index);
+        self.base_coverage[index] = coverage;
+        self.base_coverage_count[index] = records.len();
+        Ok(())
+    }
+
+    pub(super) fn stage_base(&mut self, position: usize, bytes: &[u8]) {
+        let index = self.visible_base.map_or(0, |index| 1 - index);
+        self.base[index][position..position + bytes.len()].copy_from_slice(bytes);
+        if position + bytes.len() == HGC_FRAME_BYTES {
+            self.visible_base = Some(index);
+            self.base_coverage_count[1 - index] = 0;
+        }
+    }
+
+    fn visible_base_coverage(&self) -> &[BaseCover] {
+        self.visible_base.map_or(&[], |index| &self.base_coverage[index][..self.base_coverage_count[index]])
+    }
+
+    pub(super) fn base_point_candidates<'a>(
+        &'a self, windows: &'a SessionWindows, root: (u32, u32), x: i32, y: i32,
+    ) -> impl Iterator<Item = (usize, u32, u32)> + 'a {
+        self.visible_base_coverage().iter().filter_map(move |cover| {
+            let (process, window) = cover.identity;
+            let [left, top, right, bottom] = cover.bounds;
+            if process != root.0 || !windows.accepts_hardware_input(process)
+                || !(left..right).contains(&x) || !(top..bottom).contains(&y)
+            {
+                return None;
+            }
+            let (owner, depth, _) = cover.tree(windows).ok()?;
+            (owner == root).then_some((depth, window, process))
+        })
+    }
+
+    pub(super) fn present(&self, windows: &SessionWindows, display: &mut impl FrameSink) {
+        let Some(index) = self.visible_base else { return };
+        let base = &self.base[index];
+        let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); LAYER_LIMIT];
+        let mut count = 0;
+        for (slot, &surface) in self.surfaces.iter().enumerate() {
+            let Some(surface) = surface else { continue };
+            let mut ancestor_masks = 0u8;
+            let Some((root, depth, bounds)) = windows.foreign_layer_clip(
+                surface.owner, surface.window, surface.bounds, |identity| {
+                    let (slot, ancestor) = self.masked_surface(identity)?;
+                    ancestor_masks |= 1 << slot;
+                    Some(ancestor.bounds)
+                },
+            ) else { continue };
+            if !empty(bounds) {
+                order[count] = (depth, surface.window, slot, root, bounds, ancestor_masks);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            display.stage(0, base);
+            display.present();
+            return;
+        }
+        order[..count].sort_unstable_by(|&(a_depth, a_id, a_slot, a_root, ..), &(b_depth, b_id, b_slot, b_root, ..)| {
+            a_root.cmp(&b_root).then_with(|| windows.compare_branches(
+                (a_depth, a_id, self.surfaces[a_slot].unwrap().owner),
+                (b_depth, b_id, self.surfaces[b_slot].unwrap().owner),
+            ))
+        });
+        let base_coverage = self.visible_base_coverage();
+        let mut blockers = [0u64; LAYER_LIMIT];
+        for (cover_index, cover) in base_coverage.iter().enumerate() {
+            let Ok((root, depth, _)) = cover.tree(windows) else { continue };
+            if empty(cover.bounds) {
+                continue;
+            }
+            for &(layer_depth, layer_id, slot, layer_root, bounds, _) in &order[..count] {
+                if layer_root == root && !empty(intersect(bounds, cover.bounds)) && windows.compare_branches(
+                    (layer_depth, layer_id, self.surfaces[slot].unwrap().owner),
+                    (depth, cover.identity.1, cover.identity.0),
+                ).is_lt() {
+                    blockers[slot] |= 1 << cover_index;
+                }
+            }
+        }
+        let mut row = [0; HGC_STRIDE];
+        for (y, line) in base.chunks_exact(HGC_STRIDE).enumerate() {
+            row.copy_from_slice(line);
+            for &(_, _, slot, root, [left, top, right, bottom], ancestor_masks) in &order[..count] {
+                let y = y as i32;
+                if !(top..bottom).contains(&y) {
+                    continue;
+                }
+                let surface = self.surfaces[slot].unwrap();
+                let offset = (y - surface.bounds[1]) as usize * surface.stride();
+                let source = &self.pixels[slot][offset..];
+                let coverage = surface.coverage_row(&self.pixels[slot], y);
+                let masks = core::array::from_fn::<_, LAYER_LIMIT, _>(|slot| {
+                    let ancestor = self.surfaces[slot].filter(|_| ancestor_masks & (1 << slot) != 0)?;
+                    ancestor.coverage_row(&self.pixels[slot], y).map(|row| (ancestor.bounds[0], row))
+                });
+                for x in left..right {
+                    if windows.top_level_at(x, y) != Some(root) {
+                        continue;
+                    }
+                    if base_covers(base_coverage, blockers[slot], x, y) {
+                        continue;
+                    }
+                    let source_x = (x - surface.bounds[0]) as usize;
+                    if coverage.is_some_and(|coverage| !bit_is_set(coverage, source_x))
+                        || masks.iter().flatten().any(|&(left, mask)| !bit_is_set(mask, (x - left) as usize))
+                    {
+                        continue;
+                    }
+                    let light = bit_is_set(source, source_x);
+                    let screen_x = x as usize;
+                    let mask = 0x80 >> (screen_x % 8);
+                    let pixel = &mut row[screen_x / 8];
+                    *pixel = (*pixel & !mask) | if light { mask } else { 0 };
+                }
+            }
+            display.stage(y * HGC_STRIDE, &row);
+        }
+        display.present();
+    }
+}
+
+fn base_covers(coverage: &[BaseCover], mut blockers: u64, x: i32, y: i32) -> bool {
+    while blockers != 0 {
+        let [left, top, right, bottom] = coverage[blockers.trailing_zeros() as usize].bounds;
+        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+            return true;
+        }
+        blockers &= blockers - 1;
+    }
+    false
+}
+
+fn bit_is_set(row: &[u8], column: usize) -> bool {
+    row[column / 8] & (0x80 >> (column % 8)) != 0
+}
+
+fn empty([left, top, right, bottom]: [i32; 4]) -> bool {
+    left >= right || top >= bottom
+}
+
+fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}

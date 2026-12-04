@@ -75,6 +75,31 @@ enum Received {
     Signal,
 }
 
+struct InputHandshake {
+    lines: u8,
+    resume_at: usize,
+    stop_at: usize,
+    stopped: bool,
+}
+
+impl InputHandshake {
+    const OFF: Self = Self { lines: 0, resume_at: 0, stop_at: 0, stopped: false };
+
+    fn drive(
+        lines: u8,
+        ready: bool,
+        mut set: impl FnMut(TerminalOutputLine, bool) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if lines & 1 != 0 {
+            set(TerminalOutputLine::Dtr, ready)?;
+        }
+        if lines & 2 != 0 {
+            set(TerminalOutputLine::Rts, ready)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Terminal {
     pub attrs: Termios,
     pub window_size: WinSize,
@@ -87,14 +112,18 @@ pub(crate) struct Terminal {
     first: usize,
     count: usize,
     received: u32,
+    received_by_byte: [u32; 256],
     literal_next: bool,
     column: usize,
     software_stopped: bool,
     application_stopped: bool,
     input_restart: Option<u8>,
+    handshake: InputHandshake,
+    serial_discard_nul: Option<bool>,
     pending_echo: [u8; INPUT_BYTES],
     echo_len: usize,
     signal: Option<i32>,
+    uart_errors: u32,
 }
 
 impl Terminal {
@@ -111,14 +140,18 @@ impl Terminal {
             first: 0,
             count: 0,
             received: 0,
+            received_by_byte: [0; 256],
             literal_next: false,
             column: 0,
             software_stopped: false,
             application_stopped: false,
             input_restart: None,
+            handshake: InputHandshake::OFF,
+            serial_discard_nul: None,
             pending_echo: [0; INPUT_BYTES],
             echo_len: 0,
             signal: None,
+            uart_errors: 0,
         }
     }
 
@@ -141,7 +174,7 @@ impl Terminal {
     }
 
     pub(crate) fn monitors_flow(&self) -> bool {
-        self.attrs.c_iflag & (IXON | IXOFF) != 0
+        self.attrs.c_iflag & (IXON | IXOFF) != 0 || self.handshake.lines != 0
     }
 
     pub(crate) fn output_stopped(&self) -> bool {
@@ -152,11 +185,42 @@ impl Terminal {
         self.echo_len != 0
     }
 
+    pub(crate) fn record_uart_errors(&mut self, errors: u32) {
+        let accepted = if self.attrs.c_iflag & INPCK != 0 {
+            errors
+        } else {
+            errors & !UART_PARITY_ERROR
+        };
+        self.uart_errors |= accepted;
+    }
+
+    pub(crate) fn queue_status(&mut self, acknowledge_errors: bool) -> crate::termios::TerminalQueueStatus {
+        let errors = self.uart_errors;
+        if acknowledge_errors {
+            self.uart_errors = 0;
+        }
+        crate::termios::TerminalQueueStatus {
+            input_bytes: self.raw_available() as u32,
+            output_bytes: self.echo_len as u32,
+            output_stopped: self.output_stopped(),
+            input_throttled: self.input_restart.is_some() || self.handshake.stopped,
+            overrun: errors & crate::termios::UART_OVERRUN != 0,
+            framing_error: errors & UART_FRAMING_ERROR != 0,
+            parity_error: errors & UART_PARITY_ERROR != 0,
+        }
+    }
+
     pub(crate) fn discard_output(&mut self) {
         self.echo_len = 0;
     }
 
+    pub(crate) fn set_serial_attrs(&mut self, attrs: Termios, discard_nul: bool) {
+        self.set_attrs(attrs);
+        self.serial_discard_nul = Some(discard_nul);
+    }
+
     pub(crate) fn set_attrs(&mut self, attrs: Termios) {
+        self.serial_discard_nul = None;
         if attrs.c_cc[VLNEXT] != self.attrs.c_cc[VLNEXT]
             || attrs.c_lflag & (ICANON | IEXTEN) != (ICANON | IEXTEN)
         {
@@ -170,6 +234,9 @@ impl Terminal {
 
     fn receive_byte(&mut self, byte: u8) -> Received {
         let byte = self.strip_input(byte);
+        if byte == 0 && self.serial_discard_nul == Some(true) {
+            return Received::Ignored;
+        }
         if core::mem::take(&mut self.literal_next) {
             return Received::Data(InputByte { byte, literal: true });
         }
@@ -239,11 +306,16 @@ impl Terminal {
         if self.attrs.c_iflag & IXON == 0 {
             return false;
         }
-        if byte != 0 && byte == self.attrs.c_cc[VSTART] {
+        let serial = self.serial_discard_nul.is_some();
+        if serial && byte == self.attrs.c_cc[VSTOP] {
+            self.software_stopped = true;
+            return true;
+        }
+        if (serial || byte != 0) && byte == self.attrs.c_cc[VSTART] {
             self.software_stopped = false;
             return true;
         }
-        if byte != 0 && byte == self.attrs.c_cc[VSTOP] {
+        if !serial && byte != 0 && byte == self.attrs.c_cc[VSTOP] {
             self.software_stopped = true;
             return true;
         }
@@ -257,6 +329,7 @@ impl Terminal {
     /// character for the next pass so the signal can be posted first.
     pub(crate) fn poll_input(&mut self, mut get: impl FnMut() -> Result<Option<u8>, u32>) -> Result<(), u32> {
         let report_pressure = self.input_restart.is_none() && self.input_flow_enabled();
+        let (_, stop_at) = self.software_flow_limits();
         for _ in 0..256 {
             let Some(byte) = get()? else { break; };
             let byte = match self.receive_byte(byte) {
@@ -268,7 +341,8 @@ impl Terminal {
                 self.queued[(self.first + self.count) % INPUT_BYTES] = byte;
                 self.count += 1;
                 self.received = self.received.wrapping_add(1);
-                if report_pressure && self.count == INPUT_STOP_AT {
+                self.record_received_byte(byte);
+                if report_pressure && self.software_flow_depth() == stop_at {
                     break;
                 }
             }
@@ -285,7 +359,10 @@ impl Terminal {
         }
         while let Some(byte) = get()? {
             match self.receive_byte(byte) {
-                Received::Data(byte) => return Ok(Some(byte)),
+                Received::Data(byte) => {
+                    self.record_received_byte(byte);
+                    return Ok(Some(byte));
+                }
                 Received::Ignored => (),
                 Received::Signal => break,
             }
@@ -442,6 +519,15 @@ impl Terminal {
         self.length - self.consumed + self.count
     }
 
+    fn record_received_byte(&mut self, byte: InputByte) {
+        let count = &mut self.received_by_byte[usize::from(byte.byte)];
+        *count = count.wrapping_add(1);
+    }
+
+    pub(crate) fn received_byte_count(&self, byte: u8) -> u32 {
+        self.received_by_byte[usize::from(byte)]
+    }
+
     pub(crate) fn received(&self) -> u32 {
         self.received
     }
@@ -529,6 +615,52 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn set_input_handshake(
+        &mut self,
+        lines: u8,
+        resume_at: u32,
+        stop_at: u32,
+        mut set: impl FnMut(TerminalOutputLine, bool) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if lines == 0 && self.handshake.lines == 0 {
+            return Ok(());
+        }
+        let stop_at = (stop_at as usize).clamp(1, INPUT_BYTES);
+        let resume_at = (resume_at as usize).min(stop_at - 1);
+        if lines == self.handshake.lines
+            && stop_at == self.handshake.stop_at
+            && resume_at == self.handshake.resume_at
+        {
+            return Ok(());
+        }
+        let stopped = lines & 3 != 0 && self.raw_available() >= stop_at;
+        InputHandshake::drive(self.handshake.lines & !lines, true, &mut set)?;
+        InputHandshake::drive(lines, !stopped, set)?;
+        self.handshake = InputHandshake { lines, resume_at, stop_at, stopped };
+        Ok(())
+    }
+
+    pub(crate) fn service_input_handshake(
+        &mut self,
+        set: impl FnMut(TerminalOutputLine, bool) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let count = self.raw_available();
+        let handshake = &mut self.handshake;
+        if handshake.lines & 3 == 0 {
+            return Ok(());
+        }
+        let stopped = if handshake.stopped {
+            count > handshake.resume_at
+        } else {
+            count >= handshake.stop_at
+        };
+        if stopped != handshake.stopped {
+            InputHandshake::drive(handshake.lines, !stopped, set)?;
+            handshake.stopped = stopped;
+        }
+        Ok(())
+    }
+
     pub(crate) fn service_output(&mut self, put: &mut impl FnMut(u8)) {
         self.report_input_pressure(put);
         self.flush_output(put);
@@ -542,26 +674,48 @@ impl Terminal {
         let start = self.attrs.c_cc[VSTART];
         let stop = self.attrs.c_cc[VSTOP];
         let active = self.input_flow_enabled();
+        let (resume_at, stop_at) = self.software_flow_limits();
+        let mut can_throttle = true;
         if active && self.attrs.c_lflag & ICANON != 0
-            && (self.count >= INPUT_STOP_AT || self.input_restart.is_some())
+            && (self.software_flow_depth() >= stop_at || self.input_restart.is_some())
         {
             // Keep accepting the delimiter when the queue only contains
             // an incomplete record.
-            self.readable(put);
+            let line_ready = self.readable(put);
+            can_throttle = line_ready || !self.has_software_flow_limits();
         }
+        let count = self.software_flow_depth();
         if let Some(restart) = self.input_restart {
-            if !active || self.count <= INPUT_START_AT {
+            if !active || !can_throttle || count <= resume_at {
                 self.input_restart = None;
                 put(restart);
             }
-        } else if active && self.count >= INPUT_STOP_AT {
+        } else if active && can_throttle && count >= stop_at {
             self.input_restart = Some(start);
             put(stop);
         }
     }
 
+    fn has_software_flow_limits(&self) -> bool {
+        self.handshake.lines == SERIAL_SOFTWARE_FLOW_LIMITS
+    }
+
+    fn software_flow_limits(&self) -> (usize, usize) {
+        if self.has_software_flow_limits() {
+            (self.handshake.resume_at, self.handshake.stop_at)
+        } else {
+            (INPUT_START_AT, INPUT_STOP_AT)
+        }
+    }
+
+    fn software_flow_depth(&self) -> usize {
+        if self.has_software_flow_limits() { self.raw_available() } else { self.count }
+    }
+
     fn input_flow_enabled(&self) -> bool {
-        self.attrs.c_iflag & IXOFF != 0 && self.attrs.c_cc[VSTART] != 0 && self.attrs.c_cc[VSTOP] != 0
+        self.attrs.c_iflag & IXOFF != 0
+            && (self.serial_discard_nul.is_some()
+                || (self.attrs.c_cc[VSTART] != 0 && self.attrs.c_cc[VSTOP] != 0))
     }
 
     fn flush_output(&mut self, put: &mut impl FnMut(u8)) {
@@ -850,6 +1004,28 @@ mod tests {
         let mut output = [0; 2];
         assert_eq!(tty.raw_prefix(&mut output), output.len());
         assert_eq!(&output, b"a\x17");
+    }
+
+    #[test]
+    fn custom_ixoff_waits_for_the_canonical_delimiter() {
+        let mut tty = Terminal::new();
+        tty.attrs.c_iflag |= IXOFF;
+        tty.set_input_handshake(SERIAL_SOFTWARE_FLOW_LIMITS, 2, 5, |_, _| unreachable!()).unwrap();
+        let mut control = std::vec::Vec::new();
+        let mut put = |byte| {
+            if matches!(byte, 0x11 | 0x13) {
+                control.push(byte);
+            }
+        };
+        let mut input = b"abcde".iter().copied();
+        tty.poll_input(|| Ok(input.next())).unwrap();
+        tty.service_output(&mut put);
+        assert!(tty.input_restart.is_none());
+        let mut delimiter = Some(b'\n');
+        tty.poll_input(|| Ok(delimiter.take())).unwrap();
+        tty.service_output(&mut put);
+        assert_eq!(tty.input_restart, Some(0x11));
+        assert_eq!(control, [0x13]);
     }
 
     #[test]

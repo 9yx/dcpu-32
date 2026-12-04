@@ -82,6 +82,7 @@ pub const RECEIVE_UART: u32 = 1;
 pub const RECEIVE_DEADLINE: u32 = 2;
 /// Deliver a due RECEIVE_DEADLINE before queued client calls.
 pub const RECEIVE_DEADLINE_FIRST: u32 = 4;
+pub const RECEIVE_KEYBOARD: u32 = 8;
 /// Also wait for an absolute CLOCK_REALTIME deadline in Y (low) and A (high).
 pub const RECEIVE_REALTIME_DEADLINE: u32 = 16;
 /// DEFER_REPLY suppresses SA_RESTART for this request.
@@ -100,6 +101,8 @@ pub const EVENT_DEADLINE: u32 = 4;
 pub const EVENT_FILE_MAPPING_RELEASE: u32 = 5;
 /// A live shared file mapping may have unreported writes.
 pub const EVENT_FILE_MAPPING_WRITE: u32 = 6;
+/// The graphical keyboard mailbox can be drained by the graphics service.
+pub const EVENT_KEYBOARD: u32 = 7;
 pub const EVENT_REALTIME_DEADLINE: u32 = 8;
 pub const CALL_WRITE_BUFFER: u32 = 10;
 pub const COPY_TO_CALLER: u32 = 11;
