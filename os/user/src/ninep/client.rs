@@ -619,7 +619,13 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
     /// Send one write, bounded by the negotiated msize and iounit.
     pub fn write(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
         let limit = self.write_limit(file)?;
+        if input.is_empty() { return Ok(0); }
         self.write_packet(file, offset, &input[..input.len().min(limit)])
+    }
+
+    /// Ask the server to validate a zero-byte stream write.
+    pub(super) fn write_empty(&mut self, file: Opened) -> Result<usize, u32> {
+        self.write_packet(file, 0, &[])
     }
 
     pub(super) fn write_pty_input(&mut self, file: Opened, input: &[u8]) -> Result<(Result<usize, u32>, u32), u32> {
@@ -667,7 +673,6 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
 
     fn write_packet(&mut self, file: Opened, offset: u64, input: &[u8]) -> Result<usize, u32> {
         let count = input.len();
-        if count == 0 { return Ok(0); }
         let mut reply = self.request(wire::TWRITE, |out| {
             out.u32(file.fid.0)?;
             out.u64(offset)?;

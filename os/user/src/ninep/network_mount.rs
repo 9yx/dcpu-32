@@ -254,7 +254,11 @@ impl NetworkPort for NetworkMount<'_> {
 
     fn send(&mut self, handle: u8, bytes: &[u8]) -> Result<usize, u32> {
         let data = self.data(handle)?;
-        self.client.write(data, 0, bytes)
+        if bytes.is_empty() {
+            self.client.write_empty(data)
+        } else {
+            self.client.write(data, 0, bytes)
+        }
     }
 
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32> {

@@ -408,6 +408,8 @@ Rust-вызов `waitpid(pid, options)` возвращает пару из PID �
 
 Для коротких TCP-записей подключите `<netinet/tcp.h>` и задайте `setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof enabled)`. Ненулевое значение отключает алгоритм Нейгла, ноль восстанавливает его. Текущее значение возвращает `getsockopt()`. Опция общая для дубликатов дескриптора, а принятые соединения наследуют настройку слушателя. В Rust используются `dcpu32_user::socket::{getsockopt, setsockopt, TCP_NODELAY}`. Служба читает и записывает один байт 0 или 1 в `tcp/N/nodelay` или `tcp6/N/nodelay` через 9P. [Проверка TCP по Ethernet](../tests/network-tcp6.py)
 
+У TCP пустые `send` и `sendmsg` проверяют состояние записи через 9P. На сокете, который ещё не устанавливал соединение, они возвращают `ENOTCONN`, на соединении с открытой записью — ноль, после `shutdown(SHUT_WR)` или `shutdown(SHUT_RDWR)` — `EPIPE`. Флаг `MSG_NOSIGNAL` подавляет `SIGPIPE`. [Гостевая проверка](../tests/network-connect.py)
+
 ### Датаграммы IPv6
 
 Гостевые приложения открывают `socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)` и передают `struct sockaddr_in6` в `bind`, `connect`, `sendto` и `sendmsg`. `recvfrom` и `recvmsg` возвращают адрес отправителя. `getsockname` и `getpeername` сообщают локальный и удалённый адреса. В Rust доступны `bind_ipv6`, `connect_ipv6`, `sendto_ipv6`, `recvfrom_ipv6` и их варианты с векторами ввода-вывода. Операции используют [экспорт `udp6` сетевой службы 9P](../README.md#ipv6-в-сетевой-службе).

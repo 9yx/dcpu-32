@@ -92,7 +92,7 @@ impl StreamRequest {
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Message {
         match self {
-            Self::Receive { count: 0, .. } | Self::Send { count: 0, .. } => [0; 4],
+            Self::Receive { count: 0, .. } => [0; 4],
             Self::Receive { count, inline, peek, prefix } => {
                 let mut bytes = [0; INLINE];
                 let result = network.receive(handle, count, peek, &mut |data| {

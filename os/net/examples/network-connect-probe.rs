@@ -11,7 +11,7 @@ mod guest {
     use dcpu32_user::{
         close, dup, write, EADDRNOTAVAIL, EALREADY, ECONNREFUSED, EINPROGRESS, EISCONN, ENOTCONN, EPIPE,
         socket::{bind_ipv4, connect_ipv4, getpeername_ipv4, getsockname_ipv4, getsockopt, listen, recv, send,
-            setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
+            sendmsg, setsockopt, shutdown, socket, AF_INET, MSG_NOSIGNAL, MSG_PEEK, SHUT_RD, SHUT_RDWR,
             SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_REUSEADDR},
         poll::{poll, PollFd, POLLERR, POLLHUP, POLLOUT},
         select::{select, FdSet, Timeval},
@@ -34,12 +34,16 @@ mod guest {
         close(listener).unwrap();
 
         let first = socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        assert_eq!(send(first, b"", MSG_NOSIGNAL), Err(ENOTCONN));
+        assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Err(ENOTCONN));
         setsockopt(first, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
         write(1, b"POSIX connect blocking ready\n").unwrap();
         let address = [2u8, 0, 0x1f, 0x90, 10, 77, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(unsafe { connect(first, address.as_ptr().cast(), address.len() as c_uint) }, 0);
         let peer = SocketAddrV4::new(remote, 8080);
         assert_eq!(getpeername_ipv4(first), Ok(peer));
+        assert_eq!(send(first, b"", MSG_NOSIGNAL), Ok(0));
+        assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Ok(0));
         let first_local = getsockname_ipv4(first).unwrap();
         assert_eq!(*first_local.ip(), local);
         assert!(first_local.port() >= 49152);
@@ -94,6 +98,8 @@ mod guest {
         shutdown(first, SHUT_RDWR).unwrap();
         assert_eq!(recv(first, &mut bytes, 0), Ok(0));
         assert_eq!(send(first, b"x", MSG_NOSIGNAL), Err(EPIPE));
+        assert_eq!(send(first, b"", MSG_NOSIGNAL), Err(EPIPE));
+        assert_eq!(sendmsg(first, &[b""], MSG_NOSIGNAL), Err(EPIPE));
         close(first).unwrap();
         write(1, b"POSIX connect over 9P complete\n").unwrap();
         0

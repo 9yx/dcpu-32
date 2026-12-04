@@ -664,7 +664,7 @@ impl<'a> Sessions<'a> {
 
     pub fn write(&mut self, id: u32, input: &[u8]) -> Result<usize, u32> {
         let socket = self.connected(id)?;
-        if input.is_empty() {
+        if input.is_empty() && socket.may_send() {
             Ok(0)
         } else if socket.can_send() {
             socket.send_slice(input).map_err(|_| EPIPE)
