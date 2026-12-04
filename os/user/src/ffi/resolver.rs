@@ -19,6 +19,8 @@ use super::{interfaces::numeric_address, netdb::{lookup, resolve_error, EAI_AGAI
 const DNS_PORT: u16 = 53;
 const ATTEMPT_US: u64 = 750_000;
 const LOOKUP_US: u64 = 3_000_000;
+const ATTEMPT_ROUNDS: u64 = 2;
+const MAX_TIMEOUT_SECS: u64 = 30;
 const TCP_MESSAGE_MAX: usize = 4096;
 
 pub(super) fn family_configured(family: i32) -> Result<bool, i32> {
@@ -48,6 +50,8 @@ pub(super) struct Resolver {
     servers: [Option<SocketAddr>; 3],
     suffixes: [Option<Name>; 6],
     ndots: usize,
+    attempt_us: u64,
+    lookup_us: u64,
 }
 
 impl Resolver {
@@ -56,6 +60,7 @@ impl Resolver {
         let mut count = 0;
         let mut suffixes = [None; 6];
         let mut ndots = 1;
+        let mut timeout_us = None;
         lookup(b"/etc/resolv.conf", |line| {
             let mut fields = words(line.split(|&byte| byte == b';').next().unwrap());
             match fields.next() {
@@ -81,6 +86,12 @@ impl Resolver {
                             .and_then(|value| value.parse::<usize>().ok())
                         {
                             ndots = value.min(15);
+                        } else if let Some(seconds) = setting.strip_prefix(b"timeout:")
+                            .and_then(|value| core::str::from_utf8(value).ok())
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .filter(|&value| value != 0)
+                        {
+                            timeout_us = Some(seconds.min(MAX_TIMEOUT_SECS) * 1_000_000);
                         }
                     }
                 }
@@ -88,7 +99,10 @@ impl Resolver {
             }
             Ok(false)
         }).map_err(resolve_error)?;
-        Ok(Self { servers, suffixes, ndots })
+        let lookup_us = timeout_us.map_or(LOOKUP_US, |timeout| {
+            LOOKUP_US.max(timeout * count as u64 * ATTEMPT_ROUNDS)
+        });
+        Ok(Self { servers, suffixes, ndots, attempt_us: timeout_us.unwrap_or(ATTEMPT_US), lookup_us })
     }
 
     pub fn search(&self, text: &[u8], mut visit: impl FnMut(Name, u64) -> Result<(), i32>) -> Result<(), i32> {
@@ -96,7 +110,7 @@ impl Resolver {
             return Err(EAI_NONAME);
         }
         let name = Name::from_text(text).ok_or(EAI_NONAME)?;
-        let deadline = now()?.saturating_add(LOOKUP_US);
+        let deadline = now()?.saturating_add(self.lookup_us);
         if text.ends_with(b".") {
             return visit(name, deadline);
         }
@@ -129,7 +143,7 @@ impl Resolver {
         if self.servers[0].is_none() {
             return Err(EAI_NONAME);
         }
-        let deadline = now()?.saturating_add(LOOKUP_US);
+        let deadline = now()?.saturating_add(self.lookup_us);
         match self.lookup(Name::reverse(address), RecordType::Ptr, deadline)? {
             Response::Pointer(name) => Ok(name),
             _ => Err(EAI_FAIL),
@@ -149,9 +163,9 @@ impl Resolver {
 
     fn attempt(&self, name: Name, kind: RecordType, deadline: u64) -> Result<Response, i32> {
         let mut failure = EAI_AGAIN;
-        for _ in 0..2 {
+        for _ in 0..ATTEMPT_ROUNDS {
             for address in self.servers.iter().flatten() {
-                let attempt_deadline = now()?.saturating_add(ATTEMPT_US).min(deadline);
+                let attempt_deadline = now()?.saturating_add(self.attempt_us).min(deadline);
                 remaining(attempt_deadline)?;
                 match exchange(*address, name, kind, attempt_deadline) {
                     Ok(Response::NoName) => return Err(EAI_NONAME),

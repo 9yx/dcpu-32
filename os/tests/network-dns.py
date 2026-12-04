@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         filesystem.addfile(directory)
         for name, payload in [
             ("etc/resolv.conf", b"nameserver ::\nnameserver ff02::1\n" + b"".join(nameservers)
-             + b"domain obsolete.test\nsearch first.test second.test ; local suffixes\noptions ndots:2\n"),
+             + b"domain obsolete.test\nsearch first.test second.test ; local suffixes\noptions ndots:2 timeout:2\n"),
             ("etc/hosts", b"10.77.0.77 files.test\n"),
         ]:
             entry = tarfile.TarInfo(name)
@@ -183,6 +183,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
 
             port, query = receive_query(ipv6_first)
             assert query[12:] == dns_question(b"v6.test", 28), query[12:]
+            # This answer arrives after the default attempt deadline.
+            time.sleep(0.9)
             send_udp(reply(query, 0x8180, [
                 record(b"\xc0\x0c", 28, socket.inet_pton(socket.AF_INET6, "2001:db8::9")),
             ]), port)
