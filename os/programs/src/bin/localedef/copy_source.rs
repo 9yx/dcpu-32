@@ -8,7 +8,7 @@ use super::{charmap_file::Symbols, read_source, source::{self, Definition}};
 
 pub(super) fn resolve(
     category: &[u8], mut definition: Definition, symbols: Option<&Symbols>, codeset: LocaleCodeset,
-    source_path: &[u8], installed_path: &[u8],
+    source_path: &[u8], installed_path: &[u8], warn: &mut dyn FnMut(&'static [u8]),
 ) -> Result<Definition, &'static [u8]> {
     let mut visited = BTreeSet::new();
     while let Definition::Copy(name) = definition {
@@ -24,7 +24,7 @@ pub(super) fn resolve(
             };
         };
         visited.insert(name);
-        let mut definitions = source::parse(&text, symbols, codeset, Some(category))?;
+        let mut definitions = source::parse(&text, symbols, codeset, Some(category), warn)?;
         definition = definitions.pop().ok_or(b"copied locale lacks the requested category".as_slice())?.1;
     }
     Ok(definition)

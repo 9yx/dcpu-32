@@ -28,6 +28,7 @@ pub(super) enum Definition {
 
 pub(super) fn parse(
     text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodeset, only: Option<&[u8]>,
+    warn: &mut dyn FnMut(&'static [u8]),
 ) -> Result<Vec<(&'static [u8], Definition)>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
@@ -73,9 +74,9 @@ pub(super) fn parse(
             lines = copied_lines;
             Definition::Copy(name)
         } else if category == CTYPE_CATEGORY {
-            Definition::Ctype(ctype_source::parse(&mut lines, escape, comment, symbols, codeset)?)
+            Definition::Ctype(ctype_source::parse(&mut lines, escape, comment, symbols, codeset, warn)?)
         } else if category == COLLATE_CATEGORY {
-            Definition::Collate(collate_source::parse(&mut lines, escape, comment, symbols, codeset)?)
+            Definition::Collate(collate_source::parse(&mut lines, escape, comment, symbols, codeset, warn)?)
         } else {
             section(&mut lines, category, escape, comment, symbols)?
         };

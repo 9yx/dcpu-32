@@ -45,9 +45,14 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut input_path = None;
     let mut charmap = None;
     let mut target_codeset = None;
+    let mut allow_warnings = false;
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && *argument != b"-") {
         if option == b"--" {
             break;
+        }
+        if option == b"-c" {
+            allow_warnings = true;
+            continue;
         }
         let (&kind, attached) = match option[1..].split_first() {
             Some(parts) => parts,
@@ -110,7 +115,12 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let records = match source::parse(&data, symbols, codeset, None).and_then(|definitions| {
+    let mut warned = false;
+    let mut warn = |message| {
+        diagnostic(NAME, input_path, message);
+        warned = true;
+    };
+    let records = match source::parse(&data, symbols, codeset, None, &mut warn).and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
         let mut width_buffer = [0; RECORD_MAX];
         let widths = if let Some(widths) = widths {
@@ -124,7 +134,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let source_path = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
         let installed_path = start.environment_value(c"LOCPATH").map(CStr::to_bytes).unwrap_or_default();
         for (category, definition) in definitions {
-            let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path)?;
+            let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path, &mut warn)?;
             let bytes = match definition {
                 source::Definition::Compiled(record) => compiled::copy(category, record, codeset, widths, &mut buffer)?,
                 definition => compile(definition, codeset, widths, &mut buffer)?.1,
@@ -142,13 +152,16 @@ fn run(start: &Startup<'_>) -> i32 {
             return 2;
         }
     };
+    if warned && !allow_warnings {
+        return 4;
+    }
     for (category, record) in records {
         if install(destination, category, &record).is_err() {
             diagnostic(NAME, destination, b"cannot install locale category");
             return 2;
         }
     }
-    0
+    i32::from(warned)
 }
 
 fn compile<'a>(
@@ -251,7 +264,7 @@ fn compile<'a>(
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: localedef [-f charmap] [-i source] [-u codeset] name");
+    diagnostic(NAME, b"", b"usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name");
     2
 }
 

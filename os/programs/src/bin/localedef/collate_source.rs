@@ -44,6 +44,7 @@ pub(super) struct Definition {
 pub(super) fn parse<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
     symbols: Option<&Symbols>, codeset: LocaleCodeset,
+    warn: &mut dyn FnMut(Error),
 ) -> Result<Definition, Error> {
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let mut definition = Definition::default();
@@ -51,6 +52,7 @@ pub(super) fn parse<'a>(
     let mut order = BTreeMap::new();
     let mut rows = Vec::new();
     let mut finished = false;
+    let mut declared_levels = 0;
 
     loop {
         let logical = logical_line(lines, escape, comment, b"incomplete LC_COLLATE category")?;
@@ -101,7 +103,14 @@ pub(super) fn parse<'a>(
                     };
                     names.insert(name.to_vec(), element);
                 }
-                b"order_start" => definition.flags = levels(uncomment(tail, comment))?,
+                b"order_start" => {
+                    definition.flags = levels(uncomment(tail, comment))?;
+                    declared_levels = definition.flags.len();
+                    if declared_levels > MAX_LEVELS {
+                        warn(b"too many LC_COLLATE sort levels");
+                        definition.flags.truncate(MAX_LEVELS);
+                    }
+                }
                 _ => return Err(b"expected collating declaration or order_start in LC_COLLATE"),
             }
             continue;
@@ -123,7 +132,7 @@ pub(super) fn parse<'a>(
         if order.insert(element.clone(), rank).is_some() {
             return Err(b"duplicate LC_COLLATE element");
         }
-        let weights = if uncomment(tail, comment).is_empty() {
+        let mut weights = if uncomment(tail, comment).is_empty() {
             Vec::new()
         } else {
             if matches!(element, Element::Symbol(_)) {
@@ -131,7 +140,8 @@ pub(super) fn parse<'a>(
             }
             parse_weights(tail, comment, escape, &element, |token| identify(token, &names, symbols, escape, decoder))?
         };
-        if weights.len() > definition.flags.len() { return Err(b"too many weights for LC_COLLATE element"); }
+        if weights.len() > declared_levels { return Err(b"too many weights for LC_COLLATE element"); }
+        weights.truncate(MAX_LEVELS);
         rows.push((element, weights));
     }
 
@@ -319,7 +329,6 @@ fn levels(source: &[u8]) -> Result<Vec<u8>, Error> {
             }
         }
         flags.push(direction.unwrap_or(0) | if position { POSITION } else { 0 });
-        if flags.len() > MAX_LEVELS { return Err(b"too many LC_COLLATE sort levels"); }
     }
     Ok(flags)
 }

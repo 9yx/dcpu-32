@@ -12,6 +12,7 @@ bins = Path(binaries)
 
 script = b"""set -e
 localedef -i /collation /tmp/custom
+if localedef -i /collation-warning /tmp/custom; then exit 150; else case $? in 4) ;; *) exit 151;; esac; fi
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
@@ -143,7 +144,7 @@ LOCPATH=/tmp LC_CTYPE=classes-copy grep -ix '\xd0\xb0' /named-lines-utf8
 LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:CyrTest:]]' /named-lines-utf8
 unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-copy /tmp/classes-copy
-if localedef -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
+if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
 if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 109; fi
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
@@ -152,12 +153,20 @@ LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
 LOCPATH=/tmp LC_CTYPE=classes grep -ix '\xe0' /named-lines
 LOCPATH=/tmp LC_CTYPE=classes grep -Fix '\xe0' /named-lines
 LC_ALL=C sh /named-shell
+unlink /tmp/classes-copy/LC_CTYPE
+if localedef -f /charmap-classes -i /classes-warning /tmp/classes; then exit 152; else case $? in 4) ;; *) exit 153;; esac; fi
+LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
+if localedef -c -f /charmap-classes -i /classes-warning /tmp/classes; then exit 154; else case $? in 1) ;; *) exit 155;; esac; fi
+LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
+if localedef -c -i /collation-warning /tmp/custom; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
+LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
 echo localedef-ok
 """
 expected = b"""$ sh /checks
+localedef: /collation-warning: too many LC_COLLATE sort levels
 localedef: /collation-invalid: weight missing from collation order
 -a
 \xc3\xa4
@@ -341,6 +350,13 @@ locale widths ok
 shell-class-ok
 shell-glob-ok
 shell-parameter-ok
+localedef: /classes-warning: undefined LC_CTYPE symbolic name
+\xc1
+localedef: /classes-warning: undefined LC_CTYPE symbolic name
+A
+localedef: /collation-warning: too many LC_COLLATE sort levels
+b
+a
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -377,6 +393,9 @@ with TemporaryDirectory() as temporary:
                      b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
+        add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
+            + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
+        add("warning-order", b"a\nb\n")
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
         add("collating-shell", b"""set -e
 LOCPATH=/tmp
@@ -618,6 +637,7 @@ echo ifs-characters-ok
         add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
         add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
+        add("classes-warning", b'LC_CTYPE\ncharclass "CyrTest"\nCyrTest <missing>;A\nEND LC_CTYPE\n')
         add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
         add("class-name-invalid", b'LC_CTYPE\ncharclass "alpha"\nEND LC_CTYPE\n')
         add("named-bytes", b"\xc09\xc1\n")

@@ -215,7 +215,7 @@ fn column_count(value: &[u8]) -> Result<i32, Error> {
     str::from_utf8(value).map_err(|_| invalid)?.parse().map_err(|_| invalid)
 }
 
-fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {
+pub(super) fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {
     word.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">"))
         .filter(|name| !name.is_empty() && name.iter().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>')))
         .ok_or(b"expected charmap symbolic name".as_slice())

@@ -8,12 +8,13 @@ use dcpu32_user::{
 };
 
 use super::{
-    charmap_file::{Symbols, encoded_bytes},
+    charmap_file::{Symbols, encoded_bytes, symbolic_name},
     source::{keyword, logical_line, quoted, uncomment, unicode_name},
 };
 
 type Error = &'static [u8];
 type Mappings = BTreeMap<char, char>;
+const UNDEFINED_SYMBOL: Error = b"undefined LC_CTYPE symbolic name";
 
 pub(super) struct Definition {
     pub entries: BTreeMap<char, u16>,
@@ -24,6 +25,7 @@ pub(super) struct Definition {
 pub(super) fn parse<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
     symbols: Option<&Symbols>, codeset: LocaleCodeset,
+    warn: &mut dyn FnMut(Error),
 ) -> Result<Definition, Error> {
     let mut entries: BTreeMap<char, u16> = (0u8..=127).map(|byte| (char::from(byte), 0)).collect();
     let mut defined = 0;
@@ -33,6 +35,13 @@ pub(super) fn parse<'a>(
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
+    let mut resolve = |name: &[u8]| match character(name, symbols, escape, decoder) {
+        Err(message) if message == UNDEFINED_SYMBOL => {
+            warn(message);
+            Ok(None)
+        }
+        result => result.map(Some),
+    };
     loop {
         let logical = logical_line(lines, escape, comment, b"incomplete LC_CTYPE category")?;
         let line = logical.trim_ascii();
@@ -62,7 +71,7 @@ pub(super) fn parse<'a>(
         if let Some(slot) = named.get_mut(key) {
             if slot.is_some() { return Err(b"duplicate LC_CTYPE keyword"); }
             let mut members = BTreeSet::new();
-            parse_members(uncomment(tail, comment), symbols, escape, (encoder, decoder), |ch| {
+            parse_members(uncomment(tail, comment), &mut resolve, (encoder, decoder), |ch| {
                 named_members += usize::from(members.insert(ch));
                 if named_members > MAX_CLASS_ENTRIES {
                     return Err(b"LC_CTYPE classes exceed the record size");
@@ -80,13 +89,13 @@ pub(super) fn parse<'a>(
         if let Some(case) = case {
             let slot = &mut mappings[case as usize];
             if slot.is_some() { return Err(b"duplicate LC_CTYPE case keyword"); }
-            *slot = Some(parse_mapping(uncomment(tail, comment), symbols, escape, decoder)?);
+            *slot = Some(parse_mapping(uncomment(tail, comment), &mut resolve)?);
             continue;
         }
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
         if defined & class.bit() != 0 { return Err(b"duplicate LC_CTYPE keyword"); }
         defined |= class.bit();
-        parse_members(uncomment(tail, comment), symbols, escape, (encoder, decoder), |ch| {
+        parse_members(uncomment(tail, comment), &mut resolve, (encoder, decoder), |ch| {
             *entries.entry(ch).or_default() |= class.bit();
             if entries.len() > MAX_CLASS_ENTRIES { return Err(b"LC_CTYPE classes exceed the record size".as_slice()); }
             Ok(())
@@ -117,20 +126,28 @@ pub(super) fn parse<'a>(
 }
 
 fn parse_members(
-    text: &[u8], symbols: Option<&Symbols>, escape: u8, (encoder, decoder): (Converter, Converter),
+    text: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>, (encoder, decoder): (Converter, Converter),
     mut insert: impl FnMut(char) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut names = text.split(|&byte| byte == b';').map(<[u8]>::trim_ascii);
-    let mut previous = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
-    insert(previous)?;
+    let mut previous = resolve(names.next().unwrap_or_default())?;
+    if let Some(ch) = previous {
+        insert(ch)?;
+    }
     while let Some(name) = names.next() {
         if name == b"..." {
-            let end = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
-            range(previous, end, encoder, decoder, &mut insert)?;
+            let end = resolve(names.next().unwrap_or_default())?;
+            if let (Some(first), Some(last)) = (previous, end) {
+                range(first, last, encoder, decoder, &mut insert)?;
+            } else if let Some(last) = end {
+                insert(last)?;
+            }
             previous = end;
         } else {
-            previous = character(name, symbols, escape, decoder)?;
-            insert(previous)?;
+            previous = resolve(name)?;
+            if let Some(ch) = previous {
+                insert(ch)?;
+            }
         }
     }
     Ok(())
@@ -145,15 +162,16 @@ fn operand_list(text: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
     }).map(<[u8]>::trim_ascii)
 }
 
-fn parse_mapping(input: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<Mappings, Error> {
+fn parse_mapping(input: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>) -> Result<Mappings, Error> {
     let invalid = b"invalid LC_CTYPE case pair".as_slice();
     let mut mappings = BTreeMap::new();
     for item in operand_list(input, b';') {
         let inside = item.strip_prefix(b"(").and_then(|item| item.strip_suffix(b")")).ok_or(invalid)?;
         let mut pair = operand_list(inside, b',');
-        let from = character(pair.next().ok_or(invalid)?, symbols, escape, decoder)?;
-        let to = character(pair.next().ok_or(invalid)?, symbols, escape, decoder)?;
+        let from = resolve(pair.next().ok_or(invalid)?)?;
+        let to = resolve(pair.next().ok_or(invalid)?)?;
         if pair.next().is_some() { return Err(invalid); }
+        let (Some(from), Some(to)) = (from, to) else { continue };
         if mappings.insert(from, to).is_some() { return Err(b"duplicate LC_CTYPE case mapping"); }
         if mappings.len() > MAX_CLASS_ENTRIES { return Err(b"LC_CTYPE case mappings exceed the record size"); }
     }
@@ -161,14 +179,15 @@ fn parse_mapping(input: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: C
 }
 
 pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
-    if let Some(name) = name.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">")) {
+    if name.starts_with(b"<") && name.ends_with(b">") {
+        let name = symbolic_name(name)?;
         return match symbols {
             Some(symbols) => symbols.get(name).copied(),
             None => unicode_name(name).or_else(|| {
                 let [byte] = name else { return None };
                 byte.is_ascii_alphanumeric().then_some(char::from(*byte))
             }),
-        }.ok_or(b"undefined LC_CTYPE symbolic name".as_slice());
+        }.ok_or(UNDEFINED_SYMBOL);
     }
     if name.first() == Some(&escape) {
         let mut bytes = [0; 4];
