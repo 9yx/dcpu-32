@@ -71,6 +71,12 @@ pub const QUERY_KEY_STATE_TABLE: u32 = 64;
 pub const SET_KEY_STATE_TABLE: u32 = 65;
 pub const REGISTER_WINDOW_DESTROY: u32 = 66;
 pub const SEND_WINDOW_DESTROYING: u32 = 67;
+pub const BROADCAST: u32 = 68;
+pub const BMSG_SEND: u32 = 1;
+pub const BMSG_POSTQUEUE: u32 = 2;
+pub const BMSG_DESCENDANTS: u32 = 4;
+pub const BMSG_FRAMEONLY: u32 = 8;
+pub const BROADCAST_BYTES: usize = 28;
 pub const KEY_STATE_BYTES: usize = 256;
 pub const WM_SYSCOLORCHANGE: u16 = 0x002b;
 pub const WM_MOUSEMOVE: u16 = 0x0070;
@@ -162,6 +168,15 @@ pub fn post_window(window: u32, id: u16, first: u32, second: u32) -> [u8; 20] {
     out[..16].copy_from_slice(&post(0, id, first, second));
     out[16..].copy_from_slice(&window.to_le_bytes());
     out
+}
+
+pub fn broadcast(source: u32, parent: u32, id: u16, first: u32, second: u32, flags: u16) -> [u8; BROADCAST_BYTES] {
+    let words = [source, BROADCAST, parent, u32::from(id), first, second, u32::from(flags)];
+    let mut record = [0; BROADCAST_BYTES];
+    for (field, word) in record.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        field.copy_from_slice(&word.to_le_bytes());
+    }
+    record
 }
 
 pub fn send_message(queue: u32, window: u32, id: u16, first: u32, second: u32) -> [u8; SEND_BYTES] {
@@ -648,6 +663,15 @@ impl Queues {
             window, id, first: u32::from_le_bytes(*first), second: u32::from_le_bytes(*second), time, x, y,
         })?;
         Ok(bytes.len())
+    }
+
+    pub(crate) fn post_to_every_queue(&mut self, mut record: [u8; 16], time: u32, x: i32, y: i32) -> bool {
+        let mut success = true;
+        for queue in self.queues.into_iter().flatten().filter(|queue| queue.thread != 0 && !queue.handle_pending) {
+            record[..4].copy_from_slice(&queue.handle.to_le_bytes());
+            success &= self.post(&record, None, time, x, y).is_ok();
+        }
+        success
     }
 
     pub(crate) fn post_input(&mut self, handle: u32, message: Message) -> Result<(), u32> {

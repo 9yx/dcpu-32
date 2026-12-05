@@ -49,6 +49,7 @@ static VIEWER_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 static REGISTERED_DESTROY_TRACE: AtomicU32 = AtomicU32::new(0);
+static BROADCAST_COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
@@ -100,6 +101,10 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             FOCUS_PEER.store(first as u32, Relaxed);
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
+        0x0409 if first == 19 && second == 31 => {
+            BROADCAST_COUNT.fetch_add(1, Relaxed);
             0
         }
         0x0003 if first as u32 == LOCK_TEST_WINDOW.load(Relaxed) && second == 0 => {
@@ -1026,6 +1031,7 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
+    check_broadcast(&entry, api, thread, hab, root, child, grandchild)?;
     check_window_enabled(&entry, thread, root, Some(child))?;
     check_window_update(&entry, thread, root, child, visible)?;
     check_window_focus(&entry, thread, child, grandchild)?;
@@ -1143,6 +1149,39 @@ fn check_system_modal(
         || query(thread, HWND_DESKTOP, 0) != root
         || set(thread, HWND_DESKTOP, 0) != 1
         || query(thread, DESKTOP_WINDOW, 0) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_broadcast(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, root: u32, child: u32, grandchild: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{BMSG_DESCENDANTS, BMSG_FRAMEONLY, BMSG_POST, BMSG_POSTQUEUE, BMSG_SEND};
+    let broadcast: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(63, b"WINBROADCASTMSG")?) };
+    BROADCAST_COUNT.store(0, Relaxed);
+    if broadcast(thread, root, 0x0409, 19, 31, BMSG_SEND) != 1
+        || BROADCAST_COUNT.load(Relaxed) != 1
+        || broadcast(thread, root, 0x0409, 19, 31, BMSG_SEND | BMSG_FRAMEONLY) != 1
+        || BROADCAST_COUNT.load(Relaxed) != 1
+        || broadcast(thread, root, 0x040a, 19, 31, BMSG_POST | BMSG_DESCENDANTS) != 1
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    for hwnd in [child, grandchild] {
+        if (api.peek)(thread, hab, Some(&mut message), 0, 0x040a, 0x040a, PM_REMOVE) != 1
+            || (message.window, message.param1, message.param2) != (hwnd, 19, 31)
+        {
+            return Err(line!());
+        }
+    }
+    if broadcast(thread, root, 0x040b, 23, 45, BMSG_POSTQUEUE) != 1
+        || (api.peek)(thread, hab, Some(&mut message), 0, 0x040b, 0x040b, PM_REMOVE) != 1
+        || (message.window, message.param1, message.param2) != (0, 23, 45)
     {
         return Err(line!());
     }

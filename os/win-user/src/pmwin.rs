@@ -10,6 +10,11 @@ mod paint;
 pub use paint::Paint;
 
 pub const PM_REMOVE: u32 = 1;
+pub const BMSG_POST: u16 = 0;
+pub const BMSG_SEND: u16 = 1;
+pub const BMSG_POSTQUEUE: u16 = 2;
+pub const BMSG_DESCENDANTS: u16 = 4;
+pub const BMSG_FRAMEONLY: u16 = 8;
 pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
@@ -307,6 +312,7 @@ pub struct QueueApi {
     pub create_window: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32,
     pub destroy_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub register_window_destroy: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub broadcast_message: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, u16) -> u32,
     pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
     pub query_class_info: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32,

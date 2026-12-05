@@ -559,7 +559,7 @@ impl SessionWindows {
             .map(|(window, _)| window.id | PM_HWND)
     }
 
-    pub(crate) fn pm_ordered_children(&self, parent: u32) -> impl Iterator<Item = (u32, u16)> {
+    pub(crate) fn pm_ordered_children(&self, parent: u32) -> impl DoubleEndedIterator<Item = (u32, u16)> {
         let mut order = [((0, core::cmp::Reverse(0)), 0); MAX_WINDOWS];
         let mut len = 0;
         for (window, pm) in self.pm_children(parent) {
@@ -570,14 +570,37 @@ impl SessionWindows {
         order.into_iter().take(len).map(|((_, id), child_id)| (id.0 | PM_HWND, child_id))
     }
 
-    pub(crate) fn begin_pm_enumeration(&mut self, process: u32, parent: u32) -> Result<u32, u32> {
+    pub(crate) fn pm_window_snapshot(&self, parent: u32, descendants: bool) -> Result<[u32; MAX_WINDOWS], u32> {
         if !self.pm_exists(parent) { return Err(ENOENT); }
+        let mut pending = [0; MAX_WINDOWS];
+        let mut count = 0;
+        for (window, _) in self.pm_ordered_children(parent).rev() {
+            pending[count] = window;
+            count += 1;
+        }
+        let mut windows = [0; MAX_WINDOWS];
+        for window in &mut windows {
+            if count == 0 { break; }
+            count -= 1;
+            *window = pending[count];
+            if descendants {
+                for (child, _) in self.pm_ordered_children(*window).rev() {
+                    pending[count] = child;
+                    count += 1;
+                }
+            }
+        }
+        Ok(windows)
+    }
+
+    pub(crate) fn begin_pm_enumeration(&mut self, process: u32, parent: u32) -> Result<u32, u32> {
+        let windows = self.pm_window_snapshot(parent, false)?;
+        self.begin_pm_snapshot(process, windows)
+    }
+
+    pub(crate) fn begin_pm_snapshot(&mut self, process: u32, windows: [u32; MAX_WINDOWS]) -> Result<u32, u32> {
         let slot = self.pm_enumerations.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let handle = self.next_pm_enumeration;
-        let mut windows = [0; MAX_WINDOWS];
-        for (slot, (hwnd, _)) in windows.iter_mut().zip(self.pm_ordered_children(parent)) {
-            *slot = hwnd;
-        }
         self.next_pm_enumeration = handle.checked_add(1).ok_or(EOVERFLOW)?;
         self.pm_enumerations[slot] = Some(PmEnumeration { handle, process, windows, next: 0 });
         Ok(handle)

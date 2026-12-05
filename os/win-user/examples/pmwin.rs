@@ -649,3 +649,11 @@ pub extern "C" fn WINSETKEYBOARDSTATETABLE(
 pub extern "C" fn WINREGISTERWINDOWDESTROY(thread: &Thread<'_>, hwnd: u32, register: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.register_window_destroy)(thread, hwnd, register) }
 }
+
+#[link_section = ".text.os2.63"]
+#[no_mangle]
+pub extern "C" fn WINBROADCASTMSG(
+    thread: &mut Thread<'_>, parent: u32, id: u16, first: u32, second: u32, flags: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.broadcast_message)(thread, parent, id, first, second, flags) }
+}

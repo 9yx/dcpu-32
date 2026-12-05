@@ -469,13 +469,15 @@ struct DesktopNotification {
 enum DesktopNotificationKind {
     SystemColors { changed: bool },
     WindowDestroying { destroyed: u32 },
+    Broadcast { id: u16, first: u32, second: u32 },
 }
 
 impl DesktopNotificationKind {
-    fn message(self) -> (u16, u32) {
+    fn message(self) -> (u16, u32, u32) {
         match self {
-            Self::SystemColors { .. } => (pm_queue::WM_SYSCOLORCHANGE, 0),
-            Self::WindowDestroying { destroyed } => (pm_queue::WM_OTHERWINDOWDESTROYED, destroyed),
+            Self::SystemColors { .. } => (pm_queue::WM_SYSCOLORCHANGE, 0, 0),
+            Self::WindowDestroying { destroyed } => (pm_queue::WM_OTHERWINDOWDESTROYED, destroyed, 0),
+            Self::Broadcast { id, first, second } => (id, first, second),
         }
     }
 }
@@ -1037,6 +1039,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         for entry in &mut self.gre_registrations {
             if entry.is_some_and(|(owner, _)| owner == process) {
                 *entry = None;
+            }
+        }
+        for slot in 0..self.pm_desktop_notifications.len() {
+            if self.pm_desktop_notifications[slot].is_some_and(|batch| batch.process == process) {
+                self.finish_pm_desktop_notification(slot as u8);
             }
         }
         let previous_modal = self.windows.system_modal();
@@ -1869,6 +1876,67 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.next_pm_desktop_notification(slot)
     }
 
+    fn broadcast_pm(&mut self, slot: u8, request: &[u8; pm_queue::BROADCAST_BYTES]) -> Result<(), u32> {
+        use pm_queue::{BMSG_DESCENDANTS, BMSG_FRAMEONLY, BMSG_POSTQUEUE, BMSG_SEND};
+        let [source, _, parent, id, first, second, flags] = request.as_chunks::<4>().0 else { unreachable!() };
+        let (source, parent, id, first, second, flags) = (
+            u32::from_le_bytes(*source), u32::from_le_bytes(*parent), u32::from_le_bytes(*id),
+            u32::from_le_bytes(*first), u32::from_le_bytes(*second), u32::from_le_bytes(*flags),
+        );
+        let id = u16::try_from(id).map_err(|_| EINVAL)?;
+        let (process, _) = self.calls.sender(slot)?;
+        if flags & !(BMSG_SEND | BMSG_POSTQUEUE | BMSG_DESCENDANTS | BMSG_FRAMEONLY) != 0
+            || flags & (BMSG_SEND | BMSG_POSTQUEUE) == (BMSG_SEND | BMSG_POSTQUEUE)
+        {
+            return Err(EINVAL);
+        }
+        if self.pm_queues.owner_for_window_request(source)? != process { return Err(EPERM); }
+
+        self.calls.notify(slot, None, 0)?;
+        if flags & BMSG_POSTQUEUE != 0 {
+            let stamp = self.message_stamp()?;
+            let [x, y] = stamp.position;
+            let y = self.pointer_clip.bottom - 1 - y;
+            let record = pm_queue::post(0, id, first, second);
+            let accepted = self.pm_queues.post_to_every_queue(record, (stamp.time_us / 1_000) as u32, x, y);
+            return self.calls.replace_local_result(slot, i32::from(accepted));
+        }
+
+        let mut windows = self.windows.pm_window_snapshot(parent, flags & BMSG_DESCENDANTS != 0)?;
+        if flags & BMSG_FRAMEONLY != 0 {
+            let mut retained = 0;
+            for index in 0..windows.len() {
+                let window = windows[index];
+                if window == 0 { break; }
+                if self.windows.pm_class_name(window) == Some(b"#1") {
+                    windows[retained] = window;
+                    retained += 1;
+                }
+            }
+            windows[retained..].fill(0);
+        }
+        if flags & BMSG_SEND != 0 {
+            let enumeration = self.windows.begin_pm_snapshot(process, windows)?;
+            self.pm_desktop_notifications[usize::from(slot)] = Some(DesktopNotification {
+                process, enumeration, source, kind: DesktopNotificationKind::Broadcast { id, first, second },
+            });
+            return self.next_pm_desktop_notification(slot);
+        }
+
+        let stamp = self.message_stamp()?;
+        let [x, y] = stamp.position;
+        let y = self.pointer_clip.bottom - 1 - y;
+        let time = (stamp.time_us / 1000) as u32;
+        let record = pm_queue::post(0, id, first, second);
+        let mut accepted = true;
+        for window in windows.into_iter().take_while(|&window| window != 0) {
+            if let Some(queue) = self.windows.pm_queue(window) {
+                accepted &= self.pm_queues.post(&record, Some((queue, window)), time, x, y).is_ok();
+            }
+        }
+        self.calls.replace_local_result(slot, i32::from(accepted))
+    }
+
     fn notify_pm_window_destroying(&mut self, slot: u8, source: u32, destroyed: u32) -> Result<(), u32> {
         let (process, _) = self.calls.sender(slot)?;
         if self.pm_queues.owner_for_window_request(source)? != process
@@ -1895,9 +1963,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         )? {
             let Some(queue) = self.windows.pm_queue(window) else { continue; };
             let Ok(process) = self.pm_queues.bound_process(queue) else { continue; };
-            let (id, wparam) = batch.kind.message();
+            let (id, wparam, second) = batch.kind.message();
             return self.calls.initiate_pm(slot, batch.source, queue, SessionMessage {
-                process, window, id: u32::from(id), wparam, lparam: 0,
+                process, window, id: u32::from(id), wparam, lparam: second as i32,
             });
         }
         let changed = self.finish_pm_desktop_notification(slot);
@@ -1912,7 +1980,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 self.windows.invalidate_pm_desktop();
                 changed
             }
-            DesktopNotificationKind::WindowDestroying { .. } => true,
+            DesktopNotificationKind::WindowDestroying { .. } | DesktopNotificationKind::Broadcast { .. } => true,
         }
     }
 
@@ -3270,6 +3338,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
+                if let Ok(request) = <&[u8; pm_queue::BROADCAST_BYTES]>::try_from(bytes) {
+                    if request[4..8] == pm_queue::BROADCAST.to_le_bytes() {
+                        if offset != 0 { return Err(EINVAL); }
+                        self.broadcast_pm(slot, request)?;
+                        return Ok(request.len());
+                    }
+                }
                 if let Ok(request) = <&[u8; pm_queue::SET_SYS_COLORS_BYTES]>::try_from(bytes) {
                     let (header, data) = request.split_at(12);
                     let [source, verb, desktop] = *header.as_chunks::<4>().0 else { unreachable!() };
@@ -5161,6 +5236,79 @@ mod tests {
         assert_eq!(export.windows.pm_system_modal(), Some(other));
         export.close(other_fd);
         assert_eq!(export.windows.pm_system_modal(), None);
+    }
+
+    #[test]
+    fn pm_broadcast_targets_descendants_or_thread_queues() {
+        use pm_queue::{BMSG_DESCENDANTS, BMSG_FRAMEONLY, BMSG_POSTQUEUE, BMSG_SEND, MESSAGE_BYTES};
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut bind = |process, thread| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(thread, 8)).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            (fd, u32::from_le_bytes(field))
+        };
+        let (source, queue) = bind(30, 2);
+        let (other, other_queue) = bind(40, 3);
+        let root = export.windows.reserve_pm(30, queue, 1, 0).unwrap();
+        let child = export.windows.reserve_pm(30, queue, root, 0).unwrap();
+        let frame = export.windows.reserve_pm_configured(30, queue, PmWindowSpec {
+            parent: child, class: b"#1", ..PmWindowSpec::default()
+        }).unwrap();
+        let other_root = export.windows.reserve_pm(40, other_queue, 1, 0).unwrap();
+
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        let request = pm_queue::broadcast(queue, root, 0x401, 13, 27, (BMSG_SEND | BMSG_DESCENDANTS | BMSG_FRAMEONLY) as u16);
+        assert_eq!(export.write(call, 0, &request), Ok(request.len()));
+        // The intermediate ordinary window is traversed to reach its frame descendant.
+        export.write(source, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        let mut sent = [0; pm_queue::SEND_BYTES];
+        assert_eq!(export.read(source, 0, &mut sent), Ok(sent.len()));
+        let message = SessionMessage::from_bytes(sent);
+        assert_eq!((message.window, message.id, message.wparam, message.lparam), (frame, 0x401, 13, 27));
+        export.write(source, 0, &pm_queue::sent_reply(message.process, 55)).unwrap();
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES];
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(result[4..], 1u32.to_le_bytes());
+        export.close(call);
+
+        for (parent, flags, expected) in [(root, 0, child), (root, BMSG_POSTQUEUE, 0), (1, 0, root)] {
+            let request = pm_queue::broadcast(queue, parent, 0x402, 17, 29, flags as u16);
+            let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+            export.write(call, 0, &request).unwrap();
+            assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+            assert_eq!(result[4..], 1u32.to_le_bytes());
+            export.close(call);
+            let mut read = |fd| {
+                export.write(fd, 0, &pm_queue::select(0x402, 0x402, pm_queue::GET)).unwrap();
+                let mut posted = [0; MESSAGE_BYTES];
+                export.read(fd, 0, &mut posted).map(|_| pm_queue::Message::from_bytes(posted))
+            };
+            let posted = read(source).unwrap();
+            assert_eq!((posted.window, posted.first, posted.second, posted.time), (expected, 17, 29, 42));
+            match (parent, flags) {
+                (1, _) => assert_eq!(read(other).unwrap().window, other_root),
+                (_, BMSG_POSTQUEUE) => assert_eq!(read(other).unwrap().window, 0),
+                _ => assert_eq!(read(other), Err(EAGAIN)),
+            }
+            assert_eq!(read(source), Err(EAGAIN));
+        }
+
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        let request = pm_queue::broadcast(queue, 1, 0x403, 0, 0, BMSG_SEND as u16);
+        export.write(call, 0, &request).unwrap();
+        export.reset_process(30);
+        assert!(!export.calls.pm_call_pending(other_queue));
+        let query = pm_queue::window_relation(pm_queue::QUERY_SYS_VALUE, 1, 20);
+        export.write(call, 0, &query).unwrap();
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(result[4..], (HGC_WIDTH as u32).to_le_bytes());
+        export.close(call);
     }
 
     #[test]

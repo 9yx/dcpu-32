@@ -32,6 +32,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     create_window: window::create_window,
     destroy_window: window::destroy_window,
     register_window_destroy: window::register_window_destroy,
+    broadcast_message,
     dispatch_message: window::dispatch_message,
     query_window_pos: window::query_window_pos,
     query_class_info: window::query_class_info,
@@ -198,6 +199,18 @@ extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: us
         .and_then(|()| await_send(thread, Some(queue), call));
     let _ = close(call);
     result.unwrap_or_default() as usize
+}
+
+extern "C" fn broadcast_message(
+    thread: &mut Thread<'_>, parent: u32, id: u16, first: u32, second: u32, flags: u16,
+) -> u32 {
+    let Some(queue) = window::queue_descriptor(thread) else { return 0; };
+    let parent = if parent == 0 { 1 } else { window::session_window(parent) };
+    let record = wire::broadcast(queue.0, parent, id, first, second, flags);
+    let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(call, &record).and_then(|()| await_send(thread, Some(queue), call));
+    let _ = close(call);
+    result.unwrap_or_default()
 }
 
 fn await_send(thread: &mut Thread<'_>, queue: Option<(u32, i32)>, call: i32) -> Result<u32, u32> {
