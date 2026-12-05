@@ -75,6 +75,14 @@ pub(super) struct UserNamespace {
 
 impl UserNamespace {
     pub(super) const ROOT: Self = Self { parent: 0, owner: 0, allow_setgroups: true, creator_setfcap: true, maps: [IdMap::ROOT; 2] };
+    pub(super) fn root_uid(&self) -> Option<u32> {
+        self.maps[abi::UID as usize].translate(0, 1, true)
+    }
+
+    pub(super) fn may_setgroups(&self) -> bool {
+        self.allow_setgroups && self.maps[abi::GID as usize].len != 0
+    }
+
     pub(super) const fn child(parent: u8, owner: u32, allow_setgroups: bool, creator_setfcap: bool) -> Self {
         Self { parent, owner, allow_setgroups, creator_setfcap, maps: [IdMap::EMPTY; 2] }
     }
@@ -282,6 +290,21 @@ mod tests {
         assert_eq!(kernel.translate_ids(0, reverse | 2, [1, 2, u32::MAX]), Ok([1001, 2002, u32::MAX]));
         assert_eq!(kernel.translate_ids(0, 2, [1001, 2002, 9]), Ok([1, 2, 65534]));
         assert_eq!(kernel.translate_ids(0, reverse | 2, [1, 8, u32::MAX]), Err(EINVAL));
+    }
+
+    #[test]
+    fn only_mapped_root_can_restore_effective_capabilities_at_exec() {
+        let mut kernel = Kernel::new();
+        let task = &mut kernel.tasks[0];
+        task.user_namespace = 1;
+        task.user_ids.effective = 1000;
+        task.exec_capabilities(Some(1000));
+        assert_eq!(task.sets().effective, cap::SUPPORTED);
+        task.user_ids.effective = 0;
+        task.exec_capabilities(Some(1000));
+        assert_eq!(task.sets().effective, 0);
+        task.exec_capabilities(None);
+        assert_eq!(task.sets().effective, 0);
     }
 
     #[test]

@@ -39,6 +39,11 @@ fn run() -> i32 {
         assert_eq!(capget(&mut header, data.as_mut_ptr()), 0);
         assert_eq!(data[0].effective & mask, 0);
         assert_ne!(data[0].permitted & mask, 0);
+        data[0].effective &= !((1 << dcpu32_os_abi::capability::SETUID) | (1 << dcpu32_os_abi::capability::SETGID));
+        assert_eq!(capset(&mut header, data.as_ptr()), 0);
+        assert_eq!(dcpu32_user::setuid(1234), Err(EPERM));
+        assert_eq!(dcpu32_user::setgid(1234), Err(EPERM));
+        assert_eq!(dcpu32_user::setgroups(&[]), Err(EPERM));
         data[0].permitted &= !mask;
         assert_eq!(capset(&mut header, data.as_ptr()), 0);
         assert_eq!(capset(&mut header, saved.as_ptr()), -1);

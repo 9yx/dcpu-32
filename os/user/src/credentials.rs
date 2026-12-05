@@ -103,33 +103,27 @@ impl Credentials {
         self.user.effective == 0
     }
 
-    pub(crate) fn set_user(&mut self, id: u32, effective_only: bool) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_user(&mut self, id: u32, effective_only: bool, privileged: bool) -> Result<(), u32> {
         self.user.set(id, effective_only, privileged)
     }
 
-    pub(crate) fn set_group(&mut self, id: u32, effective_only: bool) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_group(&mut self, id: u32, effective_only: bool, privileged: bool) -> Result<(), u32> {
         self.group.set(id, effective_only, privileged)
     }
 
-    pub(crate) fn set_user_ids(&mut self, ids: [u32; 3]) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_user_ids(&mut self, ids: [u32; 3], privileged: bool) -> Result<(), u32> {
         self.user.set_all(ids, privileged)
     }
 
-    pub(crate) fn set_group_ids(&mut self, ids: [u32; 3]) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_group_ids(&mut self, ids: [u32; 3], privileged: bool) -> Result<(), u32> {
         self.group.set_all(ids, privileged)
     }
 
-    pub(crate) fn set_user_pair(&mut self, real: u32, effective: u32) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_user_pair(&mut self, real: u32, effective: u32, privileged: bool) -> Result<(), u32> {
         self.user.set_pair(real, effective, self.user.effective, privileged)
     }
 
-    pub(crate) fn set_group_pair(&mut self, real: u32, effective: u32) -> Result<(), u32> {
-        let privileged = self.privileged();
+    pub(crate) fn set_group_pair(&mut self, real: u32, effective: u32, privileged: bool) -> Result<(), u32> {
         self.group.set_pair(real, effective, self.group.saved, privileged)
     }
 
@@ -138,7 +132,7 @@ impl Credentials {
             if file.mode & S_ISUID != 0 {
                 self.user.effective = file.uid;
             }
-            if file.mode & S_ISGID != 0 {
+            if file.mode & (S_ISGID | 0o010) == (S_ISGID | 0o010) {
                 self.group.effective = file.gid;
             }
         }
@@ -157,9 +151,6 @@ impl Credentials {
     }
 
     pub(crate) fn set_groups(&mut self, groups: &[u32]) -> Result<(), u32> {
-        if !self.privileged() {
-            return Err(EPERM);
-        }
         if groups.len() > NGROUPS_MAX || groups.contains(&u32::MAX) {
             return Err(EINVAL);
         }
@@ -293,8 +284,8 @@ mod tests {
         let file = FileAccess { mode: S_IFREG | 0o046, uid: 12, gid: 34 };
         assert_eq!(credentials.effective().permits(file, EXECUTE), Err(EACCES));
         assert_eq!(credentials.effective().permits(FileAccess::root(S_IFDIR), EXECUTE), Ok(()));
-        credentials.set_group(34, false).unwrap();
-        credentials.set_user(12, false).unwrap();
+        credentials.set_group(34, false, credentials.privileged()).unwrap();
+        credentials.set_user(12, false, credentials.privileged()).unwrap();
         assert_eq!(credentials.effective().permits(file, READ), Err(EACCES));
         assert_eq!(credentials.effective().permits(FileAccess { uid: 56, ..file }, READ), Ok(()));
         assert_eq!(credentials.effective().permits(FileAccess { uid: 56, ..file }, WRITE), Err(EACCES));
@@ -304,10 +295,10 @@ mod tests {
     #[test]
     fn real_and_effective_group_views_share_supplementary_membership() {
         let mut credentials = Credentials::BOOT;
-        credentials.set_group(12, false).unwrap();
-        credentials.set_group(34, true).unwrap();
+        credentials.set_group(12, false, credentials.privileged()).unwrap();
+        credentials.set_group(34, true, credentials.privileged()).unwrap();
         credentials.set_groups(&[45]).unwrap();
-        credentials.set_user(56, false).unwrap();
+        credentials.set_user(56, false, credentials.privileged()).unwrap();
         let file = FileAccess { mode: S_IFREG | 0o040, uid: 1, gid: 12 };
         assert_eq!(credentials.real().permits(file, READ), Ok(()));
         assert_eq!(credentials.effective().permits(file, READ), Err(EACCES));
@@ -322,18 +313,18 @@ mod tests {
     #[test]
     fn set_id_modes_select_each_effective_id_and_save_the_result() {
         let mut credentials = Credentials::BOOT;
-        credentials.set_group(12, false).unwrap();
-        credentials.set_user(13, false).unwrap();
+        credentials.set_group(12, false, credentials.privileged()).unwrap();
+        credentials.set_user(13, false, credentials.privileged()).unwrap();
         let executable = FileAccess { mode: S_IFREG | S_ISUID | 0o755, uid: 31, gid: 32 };
         credentials.after_exec(executable);
         assert_eq!((credentials.user.effective, credentials.group.effective), (31, 12));
-        credentials.set_user(13, true).unwrap();
-        credentials.set_user(31, true).unwrap();
+        credentials.set_user(13, true, credentials.privileged()).unwrap();
+        credentials.set_user(31, true, credentials.privileged()).unwrap();
         credentials.after_exec(FileAccess { mode: S_IFREG | S_ISGID | 0o755, ..executable });
         assert_eq!((credentials.user.effective, credentials.group.effective), (31, 32));
         assert_eq!((credentials.user.real, credentials.group.real), (13, 12));
-        credentials.set_group(12, true).unwrap();
-        credentials.set_group(32, true).unwrap();
+        credentials.set_group(12, true, credentials.privileged()).unwrap();
+        credentials.set_group(32, true, credentials.privileged()).unwrap();
     }
 
     #[test]
@@ -341,12 +332,12 @@ mod tests {
         let executable = FileAccess { mode: S_IFREG | 0o755, uid: 31, gid: 32 };
         for (mode, expected) in [(0, true), (S_ISUID, false), (S_ISGID, false)] {
             let mut credentials = Credentials::BOOT;
-            credentials.set_group(12, false).unwrap();
-            credentials.set_user(13, false).unwrap();
+            credentials.set_group(12, false, credentials.privileged()).unwrap();
+            credentials.set_user(13, false, credentials.privileged()).unwrap();
             credentials.after_exec(FileAccess { mode: executable.mode | mode, ..executable });
             assert_eq!(credentials.startup_ids_match(), expected);
-            credentials.set_user(13, true).unwrap();
-            credentials.set_group(12, true).unwrap();
+            credentials.set_user(13, true, credentials.privileged()).unwrap();
+            credentials.set_group(12, true, credentials.privileged()).unwrap();
             assert_eq!(credentials.startup_ids_match(), expected);
             let mut child = credentials;
             child.after_exec(executable);
@@ -355,7 +346,7 @@ mod tests {
         }
 
         let mut credentials = Credentials::BOOT;
-        credentials.set_group(42, true).unwrap();
+        credentials.set_group(42, true, credentials.privileged()).unwrap();
         assert!(credentials.startup_ids_match());
         credentials.after_exec(executable);
         assert!(!credentials.startup_ids_match());

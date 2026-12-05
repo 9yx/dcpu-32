@@ -276,8 +276,9 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
+    identity_check: fn(u32, u32, bool, u32) -> bool,
     capability_check: fn(u32, u32, u32) -> bool,
-    no_new_privs: fn(u32) -> bool,
+    may_exec_setid: fn(u32, u32, u32) -> bool,
 }
 
 impl Server<'static, NoDisk> {
@@ -353,8 +354,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
             translate_ids: |_, _, ids| Ok(ids),
+            identity_check: |_, _, _, euid| euid == 0,
             capability_check: |_, _, euid| euid == 0,
-            no_new_privs: |_| false,
+            may_exec_setid: |_, _, _| true,
         }
     }
 
@@ -491,13 +493,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         Ok(())
     }
 
-    pub const fn with_exec_privilege_check(mut self, check: fn(u32) -> bool) -> Self {
-        self.no_new_privs = check;
+    pub const fn with_exec_privilege_check(mut self, check: fn(u32, u32, u32) -> bool) -> Self {
+        self.may_exec_setid = check;
         self
     }
 
     pub const fn with_translate_ids(mut self, translate: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>) -> Self {
         self.translate_ids = translate;
+        self
+    }
+
+    pub const fn with_identity_check(mut self, check: fn(u32, u32, bool, u32) -> bool) -> Self {
+        self.identity_check = check;
         self
     }
 
@@ -1265,8 +1272,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let mut request_context = Request {
             image:&mut process.image,
             translate_ids: self.translate_ids,
+            identity_check: self.identity_check,
             capability_check: self.capability_check,
-            no_new_privs: self.no_new_privs,
+            may_exec_setid: self.may_exec_setid,
             uts: &self.uts,
             network_group: self.uts.network(caller),
             files: &mut self.files,
@@ -2029,8 +2037,9 @@ fn io_description(file: OpenFile) -> u32 {
 struct Request<'a, 'ram, D: BlockDevice> {
     image:&'a mut Option<Node>,
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
+    identity_check: fn(u32, u32, bool, u32) -> bool,
     capability_check: fn(u32, u32, u32) -> bool,
-    no_new_privs: fn(u32) -> bool,
+    may_exec_setid: fn(u32, u32, u32) -> bool,
     uts: &'a uts::UtsNamespaces,
     network_group: usize,
     files: &'a mut OpenFiles,
@@ -2611,7 +2620,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if let Some(h)=image.and_then(Node::remote_handle){self.fs.retain_cwd(h);}
         if let Some(h)=core::mem::replace(self.image,image).and_then(Node::remote_handle){self.fs.release_remote(h);}
         let setid = crate::stat::S_ISUID | crate::stat::S_ISGID;
-        if file.mode & setid != 0 && (self.no_new_privs)(caller) {
+        if file.mode & setid != 0 && !(self.may_exec_setid)(caller, file.uid, file.gid) {
             file.mode &= !setid;
         }
         *self.shared_exec_prepared = Some(caller);
@@ -3148,13 +3157,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             _ => [a, u32::MAX, u32::MAX],
         };
         let ids = (self.translate_ids)(caller, flags, ids)?;
+        use dcpu32_os_abi::capability::{SETUID as CAP_SETUID, SETGID as CAP_SETGID};
+        let bit = if group { CAP_SETGID } else { CAP_SETUID };
+        let privileged = (self.identity_check)(caller, bit, false, self.credentials.user.effective);
         match op {
-            SETRESUID => self.credentials.set_user_ids(ids),
-            SETRESGID => self.credentials.set_group_ids(ids),
-            SETREUID => self.credentials.set_user_pair(ids[0], ids[1]),
-            SETREGID => self.credentials.set_group_pair(ids[0], ids[1]),
-            SETUID | SETEUID => self.credentials.set_user(ids[0], op == SETEUID),
-            SETGID | SETEGID => self.credentials.set_group(ids[0], op == SETEGID),
+            SETRESUID => self.credentials.set_user_ids(ids, privileged),
+            SETRESGID => self.credentials.set_group_ids(ids, privileged),
+            SETREUID => self.credentials.set_user_pair(ids[0], ids[1], privileged),
+            SETREGID => self.credentials.set_group_pair(ids[0], ids[1], privileged),
+            SETUID | SETEUID => self.credentials.set_user(ids[0], op == SETEUID, privileged),
+            SETGID | SETEGID => self.credentials.set_group(ids[0], op == SETEGID, privileged),
             _ => Err(EINVAL),
         }
     }
@@ -3217,7 +3229,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn setgroups(&mut self, caller: u32, size: usize) -> Result<(), u32> {
-        if !self.credentials.privileged() {
+        if !(self.identity_check)(caller, dcpu32_os_abi::capability::SETGID, true, self.credentials.user.effective) {
             return Err(EPERM);
         }
         if !size.is_multiple_of(4) || size > NGROUPS_MAX * 4 {

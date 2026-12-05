@@ -1269,7 +1269,8 @@ impl Kernel {
                     launch: image.arguments,
                     owner: process::argument_owner(&self.tasks[slot]),
                 };
-                self.tasks[slot].exec_capabilities();
+                let root_uid = self.user_namespaces[self.tasks[slot].user_namespace as usize].root_uid();
+                self.tasks[slot].exec_capabilities(root_uid);
                 self.tasks[slot].signals.exec();
                 self.tasks[slot].cancellation = cancellation::Cancellation::DEFAULT;
             }
@@ -1294,7 +1295,8 @@ impl Kernel {
         let process = self.tasks[slot].process_id;
         for task in &mut self.tasks[..self.slot_end] {
             if task.process_id == process && task.alive() {
-                task.change_capability_uids(user);
+                let root_uid = self.user_namespaces[task.user_namespace as usize].root_uid();
+                task.change_capability_uids(user, root_uid);
                 task.user_ids = user;
                 task.group_ids = group;
             }
@@ -3952,6 +3954,18 @@ mod tests {
         let endpoint = kernel.tasks[child].pid;
         run(&mut kernel, child, 1, SERVER_PID, [0; 4]);
         run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        use dcpu32_os_abi::{capability::SYS_ADMIN, process_control as ctl};
+        run(&mut kernel, SERVER, ctl::CALL, ctl::CALLER_MAY_EXEC_SETID, [endpoint, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
+        for (bit, policy, expected) in [(dcpu32_os_abi::capability::SETUID, 0, 1),
+            (dcpu32_os_abi::capability::SETGID, 0, 1), (dcpu32_os_abi::capability::SETGID, 1, 0)] {
+            run(&mut kernel, SERVER, ctl::CALL, ctl::CALLER_ID_CAPABLE, [endpoint, bit, policy, 0]);
+            assert_eq!(kernel.tasks[SERVER].frame.payload(), [expected, 0, 0, 0]);
+        }
+        run(&mut kernel, SERVER, ctl::CALL, ctl::CALLER_GLOBAL_CAPABLE, [endpoint, SYS_ADMIN, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [0; 4]);
+        run(&mut kernel, SERVER, ctl::CALL, ctl::CALLER_GLOBAL_CAPABLE, [endpoint + 1, SYS_ADMIN, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ESRCH);
         run(&mut kernel, SERVER, process_abi::CALLER_TRANSLATE_IDS, endpoint, [2, 10, 20, 30]);
         assert_eq!(kernel.tasks[SERVER].frame.payload(), [65534, 65534, 65534, 0]);
         let reverse = process_abi::IDS_TO_CANONICAL;

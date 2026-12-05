@@ -46,25 +46,26 @@ impl Task {
         self.user_namespace == 0 && self.sets().effective & (1 << bit) != 0
     }
 
-    pub(super) fn change_capability_uids(&mut self, user: UserIds) {
+    pub(super) fn change_capability_uids(&mut self, user: UserIds, root_uid: Option<u32>) {
+        let Some(root) = root_uid else { return };
         let old = self.user_ids;
         let mut sets = self.sets();
-        if [old.real, old.effective, old.saved].contains(&0)
-            && ![user.real, user.effective, user.saved].contains(&0)
+        if [old.real, old.effective, old.saved].contains(&root)
+            && ![user.real, user.effective, user.saved].contains(&root)
         {
             sets.permitted = 0;
             sets.effective = 0;
-        } else if old.effective == 0 && user.effective != 0 {
+        } else if old.effective == root && user.effective != root {
             sets.effective = 0;
-        } else if old.effective != 0 && user.effective == 0 {
+        } else if old.effective != root && user.effective == root {
             sets.effective = sets.permitted;
         }
         self.capabilities = Some(sets);
     }
 
-    pub(super) fn exec_capabilities(&mut self) {
+    pub(super) fn exec_capabilities(&mut self, root_uid: Option<u32>) {
         let mut sets = self.sets();
-        sets.permitted = if self.user_ids.real == 0 || self.user_ids.effective == 0 {
+        sets.permitted = if Some(self.user_ids.real) == root_uid || Some(self.user_ids.effective) == root_uid {
             if self.no_new_privs {
                 sets.permitted
             } else {
@@ -73,7 +74,7 @@ impl Task {
         } else {
             0
         };
-        sets.effective = if self.user_ids.effective == 0 {
+        sets.effective = if Some(self.user_ids.effective) == root_uid {
             sets.permitted
         } else {
             0
@@ -96,6 +97,24 @@ impl Kernel {
                 Ok(0)
             }
             (ctl::GET_NO_NEW_PRIVS, [0, 0, 0, 0]) => Ok(u32::from(self.tasks[caller].no_new_privs)),
+            (ctl::CALLER_ID_CAPABLE, [tid, bit, groups, 0]) if caller == super::SERVER
+                && matches!((bit, groups), (abi::SETUID | abi::SETGID, 0) | (abi::SETGID, 1)) => {
+                self.credential_reply_owner(tid).map(|owner| {
+                    let task = &self.tasks[owner];
+                    let ns = &self.user_namespaces[task.user_namespace as usize];
+                    u32::from(task.sets().effective & (1 << bit) != 0 && (groups == 0 || ns.may_setgroups()))
+                }).ok_or(3)
+            }
+            (ctl::CALLER_MAY_EXEC_SETID, [tid, uid, gid, 0]) if caller == super::SERVER => {
+                self.credential_reply_owner(tid).map(|owner| {
+                    let task = &self.tasks[owner];
+                    let maps = &self.user_namespaces[task.user_namespace as usize].maps;
+                    u32::from(!task.no_new_privs && maps[0].local(uid).is_some() && maps[1].local(gid).is_some())
+                }).ok_or(3)
+            }
+            (ctl::CALLER_GLOBAL_CAPABLE, [tid, bit, 0, 0]) if caller == super::SERVER && bit < 64 =>
+                self.credential_reply_owner(tid)
+                    .map(|owner| u32::from(self.tasks[owner].capable(bit))).ok_or(3),
             (ctl::CALLER_NO_NEW_PRIVS, [tid, 0, 0, 0]) if caller == super::SERVER => self
                 .reply_owner[caller]
                 .filter(|&owner| self.tasks[owner].pid == tid)

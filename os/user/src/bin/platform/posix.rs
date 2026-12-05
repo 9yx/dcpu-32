@@ -196,11 +196,16 @@ pub const fn service<'a, D: BlockDevice>(
         })
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_poll_clock(monotonic_micros)
-        .with_exec_privilege_check(|tid| dcpu32_user::process::control(
-            dcpu32_os_abi::process_control::CALLER_NO_NEW_PRIVS, [tid, 0, 0, 0],
-        ) != Ok(0))
+        .with_exec_privilege_check(|tid, uid, gid| dcpu32_user::process::control(
+            dcpu32_os_abi::process_control::CALLER_MAY_EXEC_SETID, [tid, uid, gid, 0],
+        ) == Ok(1))
         .with_translate_ids(dcpu32_user::process::caller_translate_ids)
-        .with_capability_check(|tid, bit, _| dcpu32_user::capability::capable(tid, bit).unwrap_or(false))
+        .with_identity_check(|tid, bit, groups, _| dcpu32_user::process::control(
+            dcpu32_os_abi::process_control::CALLER_ID_CAPABLE, [tid, bit, groups as u32, 0],
+        ) == Ok(1))
+        .with_capability_check(|tid, bit, _| dcpu32_user::process::control(
+            dcpu32_os_abi::process_control::CALLER_GLOBAL_CAPABLE, [tid, bit, 0, 0],
+        ) == Ok(1))
 }
 
 fn reply_to_client(caller: u32, words: Message) -> bool {
