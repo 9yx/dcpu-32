@@ -1472,7 +1472,7 @@ impl Kernel {
             (process_abi::PROC_VIEWER, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 match self.proc_viewer(caller) {
                     Ok(viewer) => {
-                        let pid = self.tasks[viewer].process_id;
+                        let pid = self.visible_process_id(viewer, self.tasks[viewer].process_id);
                         self.tasks[caller].frame.complete(0, 0, [pid, 0, 0, 0]);
                     }
                     Err(error) => self.tasks[caller].error(error),
@@ -3079,6 +3079,41 @@ mod tests {
         kernel.reply_owner[SERVER] = None;
         run(&mut kernel, ARCHIVE_SLOT, SNAPSHOT, 0x70000, request);
         assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], EPERM);
+    }
+
+    #[test]
+    fn procfs_snapshot_binds_local_names_to_endpoints_in_the_authenticated_view() {
+        use process_abi::{FORK_NEW_PID_NAMESPACE, PROCFS_RECORD_BYTES, SNAPSHOT, SNAPSHOT_PROCFS};
+        let mut kernel = boot_four_with_archive(true);
+        let (viewer, endpoint) = fork_with_pid_flags(&mut kernel, CLIENT, FORK_NEW_PID_NAMESPACE);
+        let (_, child) = fork(&mut kernel, viewer);
+        let (_, hidden) = fork(&mut kernel, CLIENT);
+        let request = [MAX_TASKS as u32, SNAPSHOT_PROCFS, 0, 0];
+        run(&mut kernel, viewer, SNAPSHOT, 0x70000, request);
+        assert_eq!(kernel.tasks[viewer].frame.payload()[0], EPERM);
+        run(&mut kernel, viewer, CALL_WRITE_BUFFER, SERVER_PID, [42, 0, 0x50000, 16]);
+        run(&mut kernel, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [17, 0, 0x60000, 128]);
+        run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
+        run(&mut kernel, ARCHIVE_SLOT, process_abi::PROC_VIEWER, 0, [0; 4]);
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], 1);
+        for op in [process_abi::PROC_ACCOUNTING, process_abi::PROC_CMDLINE, process_abi::PROC_MAP] {
+            run(&mut kernel, ARCHIVE_SLOT, op, hidden, [0; 4]);
+            assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload()[0], ESRCH);
+        }
+        let mut frame = kernel.tasks[ARCHIVE_SLOT].frame;
+        frame.complete(SNAPSHOT, 0x70000, request);
+        kernel.current = ARCHIVE_SLOT;
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::WriteUser { bytes, .. } = op else { unreachable!() };
+            assert_eq!(bytes.len(), 2 * PROCFS_RECORD_BYTES);
+            for (record, expected) in bytes.chunks_exact(PROCFS_RECORD_BYTES).zip([(1, 0, endpoint), (2, 1, child)]) {
+                let row = process_abi::ProcessStatus::decode_procfs(record.try_into().unwrap());
+                assert_eq!((row.pid, row.parent, row.endpoint), expected);
+            }
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.payload(), [2, PROCFS_RECORD_BYTES as u32, 0, 0]);
     }
 
     #[test]

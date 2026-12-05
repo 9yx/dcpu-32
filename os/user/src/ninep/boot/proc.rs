@@ -109,7 +109,7 @@ impl ProcExport<'_> {
     }
 
     fn status(&self, pid: u32) -> Result<ProcessStatus, u32> {
-        self.with_snapshot(|rows| rows.iter().copied().find(|row| row.pid == pid).ok_or(ENOENT))
+        self.with_snapshot(|rows| rows.iter().copied().find(|row| row.endpoint == pid).ok_or(ENOENT))
     }
 
     fn descriptor_view(&self, pid: u32) -> Result<(u32,bool),u32> {
@@ -148,8 +148,9 @@ impl Tree for ProcExport<'_> {
                     return Err(ENOENT);
                 }
                 let pid = core::str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
-                self.status(pid)?;
-                Ok(ProcNode::Process(pid))
+                let endpoint = self.with_snapshot(|rows| rows.iter().find(|row| row.pid == pid)
+                    .map(|row| row.endpoint).ok_or(ENOENT))?;
+                Ok(ProcNode::Process(endpoint))
             }
             ProcNode::Process(pid) => {
                 self.status(pid)?;
@@ -355,7 +356,7 @@ impl Tree for ProcExport<'_> {
                     write!(writer, "{}", row.pid).map_err(|_| EIO)?;
                     let length = 10 - writer.0.len();
                     if !emit(DirectoryEntry {
-                        qid: self.qid(ProcNode::Process(row.pid)), next: u64::from(row.pid),
+                        qid: self.qid(ProcNode::Process(row.endpoint)), next: u64::from(row.pid),
                         kind: DT_DIR, name: &name[..length],
                     }) {
                         return Ok(());
@@ -456,6 +457,35 @@ impl Write for Bytes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_fids_keep_the_endpoint_when_another_view_reuses_the_local_pid() {
+        let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
+        let mut tree = ProcExport(Some(ProcSources {
+            rows: RefCell::new(&mut rows), files: None, descriptor_views: [(0, 0, false); MAX_TASKS],
+            snapshot: |rows| {
+                rows[0] = ProcessStatus { pid: 1, endpoint: 8, ..ProcessStatus::EMPTY };
+                Ok(1)
+            },
+            viewer: || Ok(1), accounting: |_| unreachable!(), map: MapSource::Basic(|_, _| unreachable!()),
+            cmdline: |_, _, _| unreachable!(), memory: || unreachable!(),
+        }));
+        let original = tree.walk(ProcNode::Root, b"1").unwrap();
+        let original_qid = tree.qid(original).path;
+        tree.visit_directory(ProcNode::Root, 0, |entry| {
+            assert_eq!(entry.name, b"1");
+            assert_eq!(entry.qid.path, original_qid);
+            false
+        }).unwrap();
+        tree.0.as_mut().unwrap().snapshot = |rows| {
+            rows[0] = ProcessStatus { pid: 1, endpoint: 9, ..ProcessStatus::EMPTY };
+            Ok(1)
+        };
+        assert!(matches!(tree.walk(original, b"status"), Err(ENOENT)));
+        let replacement = tree.walk(ProcNode::Root, b"1").unwrap();
+        assert_ne!(tree.qid(replacement).path, original_qid);
+        assert!(matches!(tree.walk(replacement, b"status"), Ok(ProcNode::Status(9))));
+    }
 
     #[test]
     fn a_command_name_cannot_inject_status_fields() {

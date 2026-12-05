@@ -3,7 +3,7 @@
 use super::{task_slot, BufferOperation, Kernel, State, Task, ARCHIVE_SLOT, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
     ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
-    LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
+    PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
     SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 use super::signal::SignalOrigin;
@@ -190,9 +190,7 @@ impl Kernel {
         &mut self, caller: usize, pid: u32, address: u32, capacity: usize,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        let Some(slot) = task_slot(pid).filter(|&slot| {
-            self.tasks[slot].pid == pid && listed(&self.tasks[slot]) && !self.is_service(slot)
-        }) else {
+        let Some(slot) = self.resolve_process_id(caller, pid).and_then(|endpoint| self.process_slot(endpoint)) else {
             return self.tasks[caller].error(ESRCH);
         };
         let arguments = &self.arguments[slot];
@@ -220,7 +218,7 @@ impl Kernel {
         use dcpu32_os_abi::process::ProcessAccounting;
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
-            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let slot = self.proc_target(viewer, pid)?;
             let task = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
             if !listed(task) || !visible_to(task, reader) { return Err(ESRCH); }
@@ -231,9 +229,9 @@ impl Kernel {
             let session = task.membership.session;
             let (terminal, foreground) = if let Some(tty) = self.terminal_sessions.iter()
                 .flatten().find(|tty| tty.session == session) {
-                (tty.terminal, tty.foreground as i32)
+                (tty.terminal, self.visible_process_id(viewer, tty.foreground) as i32)
             } else if session == CONSOLE_SESSION && self.tasks[0].alive() {
-                (2, self.foreground_group as i32)
+                (2, self.visible_process_id(viewer, self.foreground_group) as i32)
             } else { (0, -1) };
             let argv = if reader == 0 || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
                 self.arguments[slot].launch.range
@@ -261,7 +259,7 @@ impl Kernel {
                           transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
-            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let slot = self.proc_target(viewer, pid)?;
             let target = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
             if reader != 0 && self.tasks[viewer].process_id != pid && argument_owner(target) != Some(reader) {
@@ -287,7 +285,7 @@ impl Kernel {
                               offset: u32, transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
-            let slot = self.process_slot(pid).ok_or(ESRCH)?;
+            let slot = self.proc_target(viewer, pid)?;
             let target = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
             let args = &self.arguments[slot];
@@ -312,6 +310,10 @@ impl Kernel {
         }
     }
 
+    fn proc_target(&self, viewer: usize, endpoint: u32) -> Result<usize, u32> {
+        self.process_slot(endpoint).filter(|_| self.visible_process_id(viewer, endpoint) != 0).ok_or(ESRCH)
+    }
+
     pub(super) fn proc_viewer(&self, caller: usize) -> Result<usize, u32> {
         if !self.is_service(caller) { return Ok(caller); }
         if caller != ARCHIVE_SLOT { return Err(EPERM); }
@@ -327,7 +329,9 @@ impl Kernel {
         &mut self, caller: usize, address: u32, capacity: usize, version: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        if caller == ARCHIVE_SLOT && self.is_service(caller) && version != SNAPSHOT_WITH_GROUPS {
+        let archive = caller == ARCHIVE_SLOT && self.is_service(caller);
+        if (archive && !matches!(version, SNAPSHOT_WITH_GROUPS | SNAPSHOT_PROCFS))
+            || (!archive && version == SNAPSHOT_PROCFS) {
             return self.tasks[caller].error(EPERM);
         }
         let viewer = match self.proc_viewer(caller) {
@@ -339,6 +343,7 @@ impl Kernel {
         }
         let stride = match version {
             0 => LEGACY_RECORD_BYTES,
+            SNAPSHOT_PROCFS => PROCFS_RECORD_BYTES,
             SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
             SNAPSHOT_WITH_MEMORY => MEMORY_RECORD_BYTES,
             SNAPSHOT_WITH_START_TIME => START_TIME_RECORD_BYTES,
@@ -352,7 +357,8 @@ impl Kernel {
             if self.is_service(slot) || !listed(task) {
                 continue;
             }
-            if !visible_to(task, euid) {
+            let pid = self.visible_process_id(viewer, task.pid);
+            if pid == 0 || !visible_to(task, euid) {
                 continue;
             }
             let ids = task.user_ids;
@@ -382,8 +388,9 @@ impl Kernel {
                 None
             };
             let record = ProcessStatus {
-                pid: task.pid, parent: task.parent, pgid: task.membership.group,
-                sid: task.membership.session, uid: ids.real, euid: ids.effective,
+                endpoint: task.pid, pid, parent: self.visible_process_id(viewer, task.parent),
+                pgid: self.visible_process_id(viewer, task.membership.group),
+                sid: self.visible_process_id(viewer, task.membership.session), uid: ids.real, euid: ids.effective,
                 gid: task.group_ids[0], egid: task.group_ids[1],
                 nice: i32::from(task.nice), state,
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
@@ -396,6 +403,7 @@ impl Kernel {
             let offset = count * stride;
             let bytes = &mut records[offset..offset + stride];
             match version {
+                SNAPSHOT_PROCFS => record.encode_procfs(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_MEMORY => record.encode_memory(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_START_TIME => record.encode_start_time(bytes.try_into().unwrap()),
                 SNAPSHOT_LONG => record.encode_long(bytes.try_into().unwrap()),

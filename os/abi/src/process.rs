@@ -108,6 +108,9 @@ pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;
 pub const SNAPSHOT_WITH_START_TIME: u32 = 3;
 pub const SNAPSHOT_LONG: u32 = 4;
+/// Archive-service snapshot for binding a procfs fid to a stable endpoint.
+pub const SNAPSHOT_PROCFS: u32 = 5;
+pub const PROCFS_RECORD_BYTES: usize = RECORD_BYTES + 4;
 pub const NAME_BYTES: usize = 32;
 pub type CommandName = [u8; NAME_BYTES];
 pub const BOOT_NAMES: u32 = BOOT_SERVICES + 4;
@@ -192,6 +195,7 @@ impl CredentialIds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessStatus {
+    pub endpoint: u32,
     pub pid: u32,
     pub parent: u32,
     pub pgid: u32,
@@ -216,10 +220,21 @@ pub struct ProcessStatus {
 
 impl ProcessStatus {
     pub const EMPTY: Self = Self {
-        pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, gid: 0, egid: 0, nice: 0,
+        endpoint: 0, pid: 0, parent: 0, pgid: 0, sid: 0, uid: 0, euid: 0, gid: 0, egid: 0, nice: 0,
         state: 0, console: false, elapsed_us: 0, cpu_us: 0, command: [0; NAME_BYTES],
         virtual_kib: None, started_realtime_us: None, detail: None,
     };
+
+    pub fn encode_procfs(self, output: &mut [u8; PROCFS_RECORD_BYTES]) {
+        let (row, endpoint) = output.split_at_mut(RECORD_BYTES);
+        self.encode(row.try_into().unwrap());
+        endpoint.copy_from_slice(&self.endpoint.to_le_bytes());
+    }
+
+    pub fn decode_procfs(input: &[u8; PROCFS_RECORD_BYTES]) -> Self {
+        let (row, endpoint) = input.split_at(RECORD_BYTES);
+        Self { endpoint: u32::from_le_bytes(endpoint.try_into().unwrap()), ..Self::decode(row.try_into().unwrap()) }
+    }
 
     pub fn encode_long(self, output: &mut [u8; LONG_RECORD_BYTES]) {
         let (process, extra) = output.split_at_mut(START_TIME_RECORD_BYTES);
@@ -265,7 +280,7 @@ impl ProcessStatus {
         let word = |offset| u32::from_le_bytes(input[offset..offset + 4].try_into().unwrap());
         let micros = |offset| u64::from_le_bytes(input[offset..offset + 8].try_into().unwrap());
         Self {
-            pid: word(0), parent: word(4), pgid: word(8), sid: word(12),
+            endpoint: 0, pid: word(0), parent: word(4), pgid: word(8), sid: word(12),
             uid: word(16), euid: word(20), nice: word(24) as i32,
             state: input[28], console: input[29] != 0,
             elapsed_us: micros(32), cpu_us: micros(40),
