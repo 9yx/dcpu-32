@@ -378,6 +378,8 @@ pub enum HgcControl {
 /// A complete, row-major 1-bit framebuffer becomes visible on present.
 pub trait FrameSink {
     fn stage(&mut self, offset: usize, bytes: &[u8]);
+    fn read_visible_row(&self, y: usize, row: &mut [u8; HGC_STRIDE]);
+    fn write_visible_row(&mut self, y: usize, row: &[u8; HGC_STRIDE]);
     fn present(&mut self);
     fn set_output_enabled(&mut self, enabled: bool);
     fn graphics_mode(&self) -> bool;
@@ -1311,7 +1313,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pm_window_dc_reads[slot] = None;
             let geometry = self.pm_window_dc_span(window, read.position, read.length, &mut clip)?;
             let layers = self.child_layers.as_ref().ok_or(ENOENT)?;
-            layers.read_pm_span(window, geometry, read.position, &clip, output);
+            layers.read_pm_span(&self.display, geometry, read.position, &clip, output);
             return Ok(output.len());
         }
         let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
@@ -1356,9 +1358,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let mut clip = dcpu32_gdi::Region::EMPTY;
                 let geometry = self.pm_window_dc_span(window, position, length, &mut clip)?;
                 let layers = self.child_layers.as_mut().ok_or(ENOENT)?;
-                if layers.write_pm_span(process, window, geometry, position, &clip, input)? {
-                    self.redraw_child_layers(true);
-                }
+                layers.write_pm_span(
+                    &self.windows, &mut self.display, process, window, geometry, position, &clip, input,
+                )?;
             }
             _ => return Err(EINVAL),
         }
@@ -5661,6 +5663,16 @@ mod tests {
             self.staging[offset..offset + bytes.len()].copy_from_slice(bytes);
         }
 
+        fn read_visible_row(&self, y: usize, row: &mut [u8; HGC_STRIDE]) {
+            let start = y * HGC_STRIDE;
+            row.copy_from_slice(&self.staging[start..start + HGC_STRIDE]);
+        }
+
+        fn write_visible_row(&mut self, y: usize, row: &[u8; HGC_STRIDE]) {
+            self.stage(y * HGC_STRIDE, row);
+            self.present();
+        }
+
         fn present(&mut self) {
             self.visible
                 .set((self.staging[0], self.staging[HGC_FRAME_BYTES - 1]));
@@ -8222,6 +8234,59 @@ mod tests {
         assert_eq!(read(&mut export, desktop, 240, 5, &mut pels), Ok(5));
         assert_eq!(pels, [1, 0, 0, 0, 0]);
         assert_eq!(export.display.staging[row + 30], 0x80);
+    }
+
+    #[test]
+    fn window_dc_overdraws_child_on_screen_without_changing_either_backing_surface() {
+        use super::super::pm_window_dc::{span_header, READ_SPAN, WRITE_SPAN};
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = ChildLayers::new();
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_child_layers(&mut layers);
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        let directory = export.walk(root, b"pmwindowdc").unwrap();
+        let parent = export.windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = export.windows.reserve_pm(10, 20, parent, 12).unwrap();
+        export.windows.position_pm(parent, [0, 0, 30, 20], true, false, 0).unwrap();
+        export.windows.position_pm(child, [4, 5, 6, 8], true, false, 0).unwrap();
+        let open = |export: &mut GraphicsExport<'_, Probe<'_>>, window| {
+            let path = std::format!("{window}");
+            let node = export.walk(directory, path.as_bytes()).unwrap();
+            export.open_io(node, O_RDWR, 10).unwrap()
+        };
+        let parent_dc = open(&mut export, parent);
+        let child_dc = open(&mut export, child);
+        let draw = |export: &mut GraphicsExport<'_, Probe<'_>>, dc, x, y, pel| {
+            let header = span_header(WRITE_SPAN, x, y, 1);
+            let request = [&header[..], &[pel]].concat();
+            assert_eq!(export.write(dc, 0, &request), Ok(request.len()));
+        };
+        let read = |export: &mut GraphicsExport<'_, Probe<'_>>, dc, x, y| {
+            let header = span_header(READ_SPAN, x, y, 1);
+            assert_eq!(export.write(dc, 0, &header), Ok(header.len()));
+            let mut pel = [0xff];
+            assert_eq!(export.read(dc, 0, &mut pel), Ok(1));
+            pel[0]
+        };
+        let row = (HGC_HEIGHT - 1 - 5) * HGC_STRIDE;
+        draw(&mut export, parent_dc, 4, 5, 0);
+        draw(&mut export, child_dc, 0, 0, 0);
+
+        draw(&mut export, parent_dc, 4, 5, 1);
+        assert_eq!(read(&mut export, child_dc, 0, 0), 1);
+        assert_eq!(export.display.staging[row] & 8, 8);
+        draw(&mut export, parent_dc, 3, 5, 1);
+        assert_eq!(read(&mut export, child_dc, 0, 0), 1);
+
+        export.redraw_child_layers(false);
+        assert_eq!(read(&mut export, child_dc, 0, 0), 0);
+        export.windows.position_pm(child, [4, 5, 6, 8], false, false, 0).unwrap();
+        export.redraw_child_layers(false);
+        assert_eq!(read(&mut export, parent_dc, 4, 5), 0);
+        assert_eq!(read(&mut export, parent_dc, 3, 5), 1);
     }
 
     #[test]

@@ -102,6 +102,10 @@ impl Hercules {
 
     fn attached() -> bool { unsafe { POINTER_WARP.read_volatile() != 0 } }
 
+    fn row_address(page: usize, y: usize) -> usize {
+        PAGE_BASE + page * PAGE_BYTES + (y % 4) * BANK_BYTES + (y / 4) * HGC_STRIDE
+    }
+
     fn start() {
         Self::register(0x3bf, 3);
         Self::register(0x3b8, INITIAL_MODE & !VIDEO);
@@ -176,17 +180,34 @@ impl FrameSink for Hercules {
     fn stage(&mut self, mut offset: usize, mut input: &[u8]) {
         if !Self::attached() { return; }
         let back_page = usize::from(self.mode & PAGE_ONE == 0);
-        let page = PAGE_BASE + back_page * PAGE_BYTES;
         while !input.is_empty() {
             let row = offset / HGC_STRIDE;
             let x = offset % HGC_STRIDE;
             let count = (HGC_STRIDE - x).min(input.len());
-            let address = page + (row % 4) * BANK_BYTES + (row / 4) * HGC_STRIDE + x;
+            let address = Self::row_address(back_page, row) + x;
             for (index, &byte) in input[..count].iter().enumerate() {
                 unsafe { ((address + index) as *mut u8).write_volatile(byte) };
             }
             offset += count;
             input = &input[count..];
+        }
+    }
+
+    fn read_visible_row(&self, y: usize, row: &mut [u8; HGC_STRIDE]) {
+        if !self.graphics_mode() { row.fill(0); return; }
+        let page = usize::from(self.mode & PAGE_ONE != 0);
+        let address = Self::row_address(page, y);
+        for (index, byte) in row.iter_mut().enumerate() {
+            *byte = unsafe { ((address + index) as *const u8).read_volatile() };
+        }
+    }
+
+    fn write_visible_row(&mut self, y: usize, row: &[u8; HGC_STRIDE]) {
+        if !Self::attached() { return; }
+        let page = usize::from(self.mode & PAGE_ONE != 0);
+        let address = Self::row_address(page, y);
+        for (index, &byte) in row.iter().enumerate() {
+            unsafe { ((address + index) as *mut u8).write_volatile(byte) };
         }
     }
 
