@@ -23,16 +23,31 @@ impl CaseMapping {
         self.charmap == Charmap::Utf8
     }
 
-    pub(crate) fn has_local_case(self) -> bool {
+    pub fn has_local_case(self) -> bool {
         self.classes.is_some() || !matches!(self.charmap, Charmap::Latin1 | Charmap::Ascii)
     }
 
-    pub(crate) fn decode(self, bytes: &[u8]) -> Option<(char, usize)> {
+    pub fn decode(self, bytes: &[u8]) -> Option<(char, usize)> {
         if self.is_utf8() {
             decode_utf8(bytes).ok()
         } else {
             self.charmap.decode_byte(*bytes.first()?).map(|ch| (ch, 1))
         }
+    }
+
+    /// The installed case pairs. An empty table disables the built-in rules.
+    pub fn custom_pairs(self) -> Option<impl Iterator<Item = (u32, u32)> + Clone> {
+        self.classes?.case_pairs()
+    }
+
+    /// The common key for a character and its built-in Unicode case variants.
+    /// Callers use `custom_pairs` for explicitly installed mappings.
+    pub fn builtin_fold_key(self, ch: char) -> u32 {
+        if ch.is_ascii() {
+            return ch.to_ascii_lowercase() as u32;
+        }
+        let upper = self.map(ch as u32, Case::Upper);
+        self.map(upper, Case::Lower)
     }
 
     pub(crate) fn map(self, value: u32, case: Case) -> u32 {
@@ -73,4 +88,33 @@ pub(crate) fn properties(value: u32) -> u16 {
 pub(crate) fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], value: u32) -> T {
     let index = table.partition_point(|&(_, end, _)| end < value);
     table.get(index).filter(|&&(start, _, _)| start <= value).map_or_else(T::default, |&(_, _, item)| item)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_fold_keys_agree_for_every_encoded_case_pair() {
+        let utf8 = CaseMapping::UTF8;
+        for table in [unicode17::LOWER, unicode17::UPPER] {
+            for &(start, end, delta) in table {
+                for value in start..=end {
+                    let source = char::from_u32(value).unwrap();
+                    let target = char::from_u32(value.wrapping_add_signed(delta)).unwrap();
+                    assert_eq!(utf8.builtin_fold_key(source), utf8.builtin_fold_key(target), "{source:?}, {target:?}");
+                }
+            }
+        }
+        for charmap in Charmap::ALL.into_iter().filter(|map| *map != Charmap::Utf8) {
+            let mapping = CaseMapping::new(charmap, None);
+            for source in (0..=u8::MAX).filter_map(|byte| charmap.decode_byte(byte)) {
+                for target in mapping.variants(source) {
+                    assert_eq!(mapping.builtin_fold_key(source), mapping.builtin_fold_key(target),
+                               "{} {source:?}, {target:?}", charmap.name().to_str().unwrap());
+                }
+            }
+        }
+    }
 }

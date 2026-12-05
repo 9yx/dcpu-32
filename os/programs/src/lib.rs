@@ -11,6 +11,9 @@ pub mod count;
 pub mod expr;
 pub mod file_mode;
 pub mod fold;
+#[cfg(test)]
+#[path = "bin/grep/fixed.rs"]
+mod grep_fixed;
 pub mod join;
 pub mod nl;
 pub mod od;

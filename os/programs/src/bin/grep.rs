@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "common/lines.rs"]
 mod lines;
+#[path = "grep/fixed.rs"]
+mod fixed;
 #[path = "grep/patterns.rs"]
 mod patterns;
 
@@ -14,6 +16,7 @@ use dcpu32_user::{
     ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
     ENOMEM, EOVERFLOW,
 };
+use fixed::Fold;
 use lines::{BufferedOutput, LineReader};
 use patterns::{Matcher, Pattern, Syntax};
 
@@ -103,10 +106,16 @@ fn run(start: &Startup<'_>) -> i32 {
             _ => None,
         }
     };
+    let fold = if syntax == Syntax::Fixed && ignore_case {
+        let Ok(fold) = Fold::new(dcpu32_user::ffi::locale_regex_case()) else { return exhausted(); };
+        fold
+    } else {
+        None
+    };
     let mut compiled = Vec::new();
     for source in sources {
         let mut add = |line: &[u8]| -> Result<(), u32> {
-            let pattern = Pattern::compile(line, syntax, ignore_case, whole, collation).map_err(|error| {
+            let pattern = Pattern::compile(line, syntax, ignore_case, whole, collation, fold.as_ref()).map_err(|error| {
                 diagnostic(NAME, b"", error.message());
                 error.code()
             })?;

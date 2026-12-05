@@ -119,7 +119,7 @@ fn entry(bytes: &[u8; ENTRY_SIZE]) -> (u32, u16) {
     (u32::from_le_bytes(bytes[..4].try_into().unwrap()), u16::from_le_bytes(bytes[4..].try_into().unwrap()))
 }
 
-impl ClassRecord<'_> {
+impl<'a> ClassRecord<'a> {
     pub(crate) fn contains(self, character: u32, class: Class) -> bool {
         self.entries.binary_search_by_key(&character, |bytes| entry(bytes).0)
             .is_ok_and(|index| entry(&self.entries[index]).1 & class.bit() != 0)
@@ -129,6 +129,10 @@ impl ClassRecord<'_> {
         let pairs = self.mappings?[case as usize];
         Some(pairs.binary_search_by_key(&character, |bytes| pair(bytes).0)
             .map_or(character, |index| pair(&pairs[index]).1))
+    }
+
+    pub(crate) fn case_pairs(self) -> Option<impl Iterator<Item = (u32, u32)> + Clone + 'a> {
+        Some(self.mappings?.into_iter().flatten().map(pair))
     }
 
     fn valid_mappings(self, pairs: &[[u8; PAIR_SIZE]], case: Case) -> bool {
