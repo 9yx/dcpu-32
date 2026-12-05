@@ -152,7 +152,12 @@ impl Gpi<'_> {
             };
             crate::font::Glyph::marker_strike(rows)
         } else {
-            self.set_glyph(self.marker_set(), symbol)?
+            let (font, glyph) = self.font_set_glyph(self.marker_set(), symbol)?;
+            if font.is_outline() {
+                self.draw_outline_marker(point, Point::new(w, h), font, &glyph)?;
+                return self.set_position(point);
+            }
+            glyph
         };
         let (cols, rows) = (glyph.width, glyph.height);
         let center = self.to_device(point)?;
@@ -167,7 +172,7 @@ impl Gpi<'_> {
                     ..(i64::from(c) + radius + 1).min(i64::from(hi))
             };
             let xs = bounds(center.x, ax, bx, clip.left, clip.right);
-            let ink = self.ink();
+            let (ink, background) = self.paint_colors()?;
             for y in bounds(center.y, ay, by, clip.bottom, clip.top) {
                 for x in xs.clone() {
                     let dx = i128::from(x - i64::from(center.x)) << 17;
@@ -184,7 +189,7 @@ impl Gpi<'_> {
                     if glyph.pixel(col, row) {
                         self.plot(p, ink);
                     } else {
-                        self.plot_background(p);
+                        self.plot_background(p, background);
                     }
                 }
             }
@@ -205,7 +210,7 @@ impl Gpi<'_> {
         let clip = self.state.clip;
         let xs = left.max(i64::from(clip.left))..(left + size).min(i64::from(clip.right));
         let ys = bottom.max(i64::from(clip.bottom))..(bottom + size).min(i64::from(clip.top));
-        let ink = self.ink();
+        let (ink, background) = self.paint_colors()?;
         for y in ys {
             let mask = rows[(bottom + size - 1 - y) as usize];
             for x in xs.clone() {
@@ -213,7 +218,7 @@ impl Gpi<'_> {
                 if mask & (1 << (left + size - 1 - x)) != 0 {
                     self.plot(pel, ink);
                 } else {
-                    self.plot_background(pel);
+                    self.plot_background(pel, background);
                 }
             }
         }

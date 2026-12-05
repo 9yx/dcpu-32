@@ -1,4 +1,4 @@
-use super::{join_planes, visit_stroke, Gpi, LineEnd, LineJoin, Point, Rect, Stroke, StrokePart, NORMAL_UNIT};
+use super::{join_planes, visit_stroke, Gpi, LineEnd, LineJoin, Path, Point, Rect, Stroke, StrokePart, NORMAL_UNIT};
 
 type Vector = (f64, f64);
 
@@ -173,13 +173,13 @@ impl Bounds {
     }
 }
 
-pub(super) fn model_bounds(ps: &Gpi<'_>, stroke: Stroke) -> Option<Rect> {
+pub(super) fn model_bounds(ps: &Gpi<'_>, path: &Path, stroke: Stroke) -> Option<Rect> {
     if stroke.diameter == 0 {
         return None;
     }
     let radius = f64::from(stroke.diameter) / 2.0;
     let mut bounds = Bounds::new(ps)?;
-    for (figure, closed) in ps.path.figures() {
+    for (figure, closed) in path.figures() {
         visit_stroke(figure, closed, stroke.end, stroke.join, |part| {
             match part {
                 StrokePart::Edge(a, b, first, last) => bounds.edge(coords(a), coords(b), first, last, radius),

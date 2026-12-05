@@ -749,16 +749,37 @@ impl Gpi<'_> {
             return Ok(());
         }
         match self.path.bracket {
-            Bracket::Widened(stroke) => self.paint_stroke(stroke)?,
+            Bracket::Widened(stroke) => self.paint_stroke(stroke, None)?,
             Bracket::Ready => {
                 let region = self.path.interior(mode)?;
                 self.paint_rectangles(region.rectangles().iter().copied().map(Rect::from))?;
-                self.include_path_fill_bounds(false);
+                self.include_path_output_bounds(self.path.model_bounds);
             }
             _ => return Err(GpiError::INVALID_PARAMETER),
         }
         self.path.bracket = Bracket::Empty;
         Ok(())
+    }
+
+    pub(super) fn paint_outline_background(&mut self, corners: [Point; 4], color: crate::Rgb) {
+        let extent = crate::point_bounds(&corners);
+        let bounds = self.drawable_bounds();
+        let side = |a: Point, b: Point, p: Point| {
+            let delta = |x, y| i128::from(x) - i128::from(y);
+            delta(b.x, a.x) * delta(p.y, a.y) - delta(b.y, a.y) * delta(p.x, a.x)
+        };
+        let direction = side(corners[0], corners[1], corners[3]).signum();
+        if direction == 0 {
+            return;
+        }
+        for y in extent.bottom.max(bounds.bottom)..=extent.top.min(bounds.top.saturating_sub(1)) {
+            for x in extent.left.max(bounds.left)..=extent.right.min(bounds.right.saturating_sub(1)) {
+                let point = Point::new(x, y);
+                if (0..4).all(|i| direction * side(corners[i], corners[(i + 1) % 4], point) >= 0) {
+                    self.plot_background(point, color);
+                }
+            }
+        }
     }
 
     pub(super) fn paint_character_path(
@@ -792,7 +813,7 @@ impl Gpi<'_> {
                 next = next.max(end);
             }
         }
-        self.include_path_fill_bounds(false);
+        self.include_path_output_bounds(self.path.filled_bounds());
         Ok(())
     }
 
@@ -821,13 +842,7 @@ impl Gpi<'_> {
         if id != 1 || mode != MPATH_STROKE {
             return Err(GpiError::INVALID_PARAMETER);
         }
-        let outline = match self.path.bracket {
-            Bracket::Ready => None,
-            Bracket::Widened(stroke) => Some(stroke_outline::trace(&self.path, stroke)?),
-            _ => return Err(GpiError::INVALID_PARAMETER),
-        };
-        let len = outline.as_ref().map_or(self.path.len, |path| path.len);
-        let stroke = self.current_stroke(len)?;
+        let (stroke, outline) = self.prepare_stroke()?;
         if let Some(recorder) = self.record_graphics()? {
             recorder.path(crate::metafile::PathOrder::Widen)?;
         }
@@ -838,15 +853,14 @@ impl Gpi<'_> {
         Ok(())
     }
 
-    fn path_stroke(&self) -> GpiResult<Stroke> {
-        if self.path.bracket != Bracket::Ready {
-            return Err(if matches!(self.path.bracket, Bracket::Widened(_)) {
-                GpiError::UNSUPPORTED
-            } else {
-                GpiError::INVALID_PARAMETER
-            });
-        }
-        self.current_stroke(self.path.len)
+    fn prepare_stroke(&self) -> GpiResult<(Stroke, Option<Path>)> {
+        let outline = match self.path.bracket {
+            Bracket::Ready => None,
+            Bracket::Widened(stroke) => Some(stroke_outline::trace(&self.path, stroke)?),
+            _ => return Err(GpiError::INVALID_PARAMETER),
+        };
+        let len = outline.as_ref().map_or(self.path.len, |path| path.len);
+        Ok((self.current_stroke(len)?, outline))
     }
 
     fn current_stroke(&self, len: usize) -> GpiResult<Stroke> {
@@ -873,26 +887,27 @@ impl Gpi<'_> {
         Ok(Stroke { diameter, end: self.state.line_end, join: self.state.line_join })
     }
 
-    fn paint_stroke(&mut self, stroke: Stroke) -> GpiResult<()> {
-        if let Some(bounds) = stroke.bounds(&self.path).intersection(self.drawable_bounds()) {
+    fn paint_stroke(&mut self, stroke: Stroke, outline: Option<&Path>) -> GpiResult<()> {
+        let bounds = stroke.bounds(outline.unwrap_or(&self.path));
+        if let Some(bounds) = bounds.intersection(self.drawable_bounds()) {
             let pattern = self.fill_pattern()?;
-            let ink = self.ink();
+            let (ink, background) = self.paint_colors()?;
             for y in bounds.bottom..bounds.top {
                 for x in bounds.left..bounds.right {
                     let p = Point::new(x, y);
-                    if self.device_visible(p) && stroke.contains(&self.path, p) {
+                    if self.device_visible(p) && stroke.contains(outline.unwrap_or(&self.path), p) {
                         if let Some(color) = pattern.sample(p, ink) {
                             self.plot(p, color);
                         } else {
                             self.note_pick(p);
-                            self.plot_background(p);
+                            self.plot_background(p, background);
                         }
                     }
                 }
             }
         }
         if self.boundary_enabled && self.picking.is_none() {
-            if let Some(bounds) = stroke_bounds::model_bounds(self, stroke) {
+            if let Some(bounds) = stroke_bounds::model_bounds(self, outline.unwrap_or(&self.path), stroke) {
                 self.include_model_bounds(bounds);
             }
         }
@@ -903,11 +918,11 @@ impl Gpi<'_> {
         if id != 1 || options != 0 {
             return Err(GpiError::INVALID_PARAMETER);
         }
-        let stroke = self.path_stroke()?;
+        let (stroke, outline) = self.prepare_stroke()?;
         if let Some(recorder) = self.record_graphics()? {
             recorder.path(crate::metafile::PathOrder::Stroke)?;
         } else {
-            self.paint_stroke(stroke)?;
+            self.paint_stroke(stroke, outline.as_ref())?;
         }
         self.path.bracket = Bracket::Empty;
         Ok(())
@@ -934,10 +949,10 @@ impl Gpi<'_> {
                 } else {
                     i + 1
                 };
-                self.device_line(self.path.vertices[i], self.path.vertices[next]);
+                self.device_line(self.path.vertices[i], self.path.vertices[next])?;
             }
         }
-        self.include_path_fill_bounds(boundary);
+        self.include_path_output_bounds(self.path.model_bounds);
         if !self.path.new_figure {
             self.state.position = self.path.start_world;
         }
@@ -945,9 +960,8 @@ impl Gpi<'_> {
         Ok(())
     }
 
-    fn include_path_fill_bounds(&mut self, outline: bool) {
+    fn include_path_output_bounds(&mut self, bounds: Rect) {
         if self.boundary_enabled && self.picking.is_none() {
-            let bounds = if outline { self.path.model_bounds } else { self.path.filled_bounds() };
             self.include_model_bounds(bounds);
         }
     }
@@ -958,7 +972,7 @@ impl Gpi<'_> {
 
     pub(crate) fn paint_rectangles(&mut self, rects: impl Iterator<Item = Rect>) -> GpiResult<()> {
         let pattern = self.fill_pattern()?;
-        let ink = self.ink();
+        let (ink, background) = self.paint_colors()?;
         for r in rects {
             if let Some(bounds) = self.state.clip.intersection(r) {
                 for y in bounds.bottom..bounds.top {
@@ -970,7 +984,7 @@ impl Gpi<'_> {
                             if self.direct_pick.is_some() && self.device_visible(p) {
                                 self.note_pick(p);
                             }
-                            self.plot_background(p);
+                            self.plot_background(p, background);
                         }
                     }
                 }

@@ -7,7 +7,30 @@ use crate::{
 pub(crate) struct FillPattern<'a> {
     origin: Point,
     source: Source<'a>,
+    ega: bool,
 }
+
+// EGA pattern rows in ascending device Y, with the left pel in the high bit.
+const EGA_PATTERNS: [[u8; 8]; 18] = [
+    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    [0xff, 0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0x77],
+    [0xff, 0xdd, 0xff, 0x77, 0xff, 0xdd, 0xff, 0x77],
+    [0xdd, 0x77, 0xdd, 0x77, 0xdd, 0x77, 0xdd, 0x77],
+    [0xaa, 0xdd, 0xaa, 0x77, 0xaa, 0xdd, 0xaa, 0x77],
+    [0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa],
+    [0x55, 0x22, 0x55, 0x88, 0x55, 0x22, 0x55, 0x88],
+    [0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88],
+    [0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00, 0x88],
+    [0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88],
+    [0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff],
+    [0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11, 0x88],
+    [0x60, 0x18, 0x06, 0x81, 0x60, 0x18, 0x06, 0x81],
+    [0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88, 0x11],
+    [0x06, 0x18, 0x60, 0x81, 0x06, 0x18, 0x60, 0x81],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55],
+];
 
 enum Source<'a> {
     Builtin(u8),
@@ -16,22 +39,40 @@ enum Source<'a> {
 }
 
 impl FillPattern<'_> {
+    fn tile_position(&self, x: i64, y: i64, width: u16, height: u16) -> Option<(u16, u16)> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (period_x, period_y) = if self.ega { (8, 8) } else { (width, height) };
+        let x = x.rem_euclid(i64::from(period_x)) as u16;
+        let y = y.rem_euclid(i64::from(period_y)) as u16;
+        (x < width && y < height).then_some((x, y))
+    }
+
     pub(crate) fn sample(&self, p: Point, ink: Rgb) -> Option<Rgb> {
         let x = i64::from(p.x) - i64::from(self.origin.x);
         let y = i64::from(p.y) - i64::from(self.origin.y);
         let symbol = match &self.source {
-            Source::Bitmap(bitmap) => return bitmap.tile(x, y, ink),
+            Source::Bitmap(bitmap) => {
+                let info = bitmap.parameters();
+                let (x, y) = self.tile_position(x, y, info.width, info.height)?;
+                return bitmap.pattern_pel(x, y, ink);
+            }
             Source::Glyph(g) => {
-                return (g.width != 0
-                    && g.height != 0
-                    && g.pixel(
-                        x.rem_euclid(i64::from(g.width)) as u16,
-                        g.height - 1 - y.rem_euclid(i64::from(g.height)) as u16,
-                    ))
-                .then_some(ink)
+                let (x, y) = self.tile_position(x, y, g.width, g.height)?;
+                return g.pixel(x, g.height - 1 - y).then_some(ink);
             }
             Source::Builtin(symbol) => *symbol,
         };
+        if self.ega {
+            let rows = match symbol {
+                0..=17 => &EGA_PATTERNS[usize::from(symbol)],
+                64 => &EGA_PATTERNS[15],
+                _ => &EGA_PATTERNS[0],
+            };
+            let row = rows[(y & 7) as usize];
+            return (row & (0x80 >> (x & 7)) != 0).then_some(ink);
+        }
         let lit = match symbol {
             1..=8 => {
                 // Ordered 4x4 halftone screen, from 15/16 to 1/16 coverage.
@@ -106,9 +147,10 @@ impl<'a> Gpi<'a> {
         if self.dynamic_mix { MixMode::Leave } else { self.state.back_mix }
     }
 
-    pub(crate) fn plot_background(&mut self, p: Point) {
-        if self.back_mix() != MixMode::Leave {
-            self.plot_mix(p, self.resolve(self.background()).unwrap(), self.back_mix());
+    pub(crate) fn plot_background(&mut self, p: Point, color: Rgb) {
+        let mix = self.back_mix();
+        if mix != MixMode::Leave {
+            self.plot_mix(p, color, mix);
         }
     }
 
@@ -128,6 +170,6 @@ impl<'a> Gpi<'a> {
         } else {
             self.to_device(self.pattern_ref_point())?
         };
-        Ok(FillPattern { source, origin })
+        Ok(FillPattern { source, origin, ega: self.surface.selected_bitmap.is_some() })
     }
 }

@@ -511,9 +511,10 @@ pub fn gre_entry4(ps: &mut Gpi<'_>, point: Point, reserved: u32, selector: u32) 
             if let Some(recorder) = ps.record_graphics()? {
                 return recorder.set_pel(point);
             }
+            let (ink, _) = ps.paint_colors()?;
             let device = ps.to_device(point)?;
             ps.include_world_points(&[point])?;
-            ps.plot(device, ps.ink());
+            ps.plot(device, ink);
             Ok(())
         }),
         _ => Err(GpiError::UNSUPPORTED),

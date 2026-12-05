@@ -24,7 +24,9 @@ static STROKE: GraphicsElement = GraphicsElement {
     wide_coordinates: true,
 };
 static mut SEGMENTS: SegmentStore<'static> = SegmentStore::new();
-static mut RETAINED_METAFILE_BYTES: [u8; 18] = [0; 18];
+const RETAINED_METAFILE_ORDER_BYTES: usize = 28;
+static mut RETAINED_METAFILE_BYTES: [u8; RETAINED_METAFILE_ORDER_BYTES] =
+    [0; RETAINED_METAFILE_ORDER_BYTES];
 static mut RETAINED_METAFILE_CLIP_BYTES: [u8; 256] = [0; 256];
 static mut POLYLINE_ORDERS: [u8; 260] = [0; 260];
 static mut SPLINE_ORDERS: [u8; 26] = [0; 26];
@@ -1595,9 +1597,14 @@ fn check_metafile_retention(
         0, 8, 0xd3, 0xa8, 0xa8, 0, 0, 0,
         0, 8, 0xd3, 0xa8, 0xbb, 0, 0, 0,
         0, 17, 0xd3, 0xa6, 0xbb, 0, 0, 0, 0xf7, 7, 0xb0, 0, 0, 0x23, 1, 1, 4,
-        0, 42, 0xd3, 0xee, 0xbb, 0, 0, 0,
-        0x70, 0x0e, 0, 0, 0, 199, 0x51, 0, 0, 18, 0, 0, 0, 0, 0, 0,
-        0xa6, 4, 0x40, 2, 0, 0,
+        0, (24 + RETAINED_METAFILE_ORDER_BYTES) as u8, 0xd3, 0xee, 0xbb, 0, 0, 0,
+        0x70, 0x0e, 0, 0, 0, 199, 0x51, 0, 0, RETAINED_METAFILE_ORDER_BYTES as u8, 0, 0, 0, 0, 0, 0,
+        0x0a, 9,
+        // GpiPop discards both unavailable color indices before drawing.
+        0x66, 2, 0xff, 2,
+        0xe7, 4, 0, 0xff, 2, 0,
+        0x3f, 0,
+        0x3f, 0,
         0x21, 4, 120, 0, 100, 0,
         0x81, 4, 140, 0, 100, 0,
         0, 8, 0xd3, 0xa9, 0xbb, 0, 0, 0,
@@ -1610,7 +1617,7 @@ fn check_metafile_retention(
         printer: None, options: &[],
         renumbered_segments: None,
         description: &mut [],
-        scratch: &mut [0; 34],
+        scratch: &mut [0; 16 + RETAINED_METAFILE_ORDER_BYTES],
     };
     let probe = Point::new(130, 100);
     if ps.pel_at(probe) != Ok(Rgb::BLACK)
@@ -2144,6 +2151,8 @@ fn check_native_metafile(
     let mut copied = None;
     let mut first = 0xff;
     let mut changed = 0xff;
+    let comment = loaded.as_ref()?.bytes().windows(10).position(|bytes| bytes == b"\x0a\x65GPI demo")?;
+    let comment_id = i32::try_from(comment + 1).ok()?;
     let handle = core::ptr::from_ref(&loaded).cast();
     if !start_read(Some(&copied)).is_null() || !start_read(None).is_null()
         || start_read(Some(&loaded)) != handle || start_read(Some(&loaded)) != handle
@@ -2167,7 +2176,7 @@ fn check_native_metafile(
     end_read(Some(&loaded));
     if unsafe { query(&loaded, 0, 1, &mut first) } != 1
         || unsafe { set(&mut loaded, 0, 1, &first) } != 1
-        || unsafe { set(&mut copied, 19, 1, &0x66) } != 1
+        || unsafe { set(&mut copied, comment_id, 1, &0x66) } != 1
         || unsafe { describe(&copied, description.as_mut_ptr(), &mut description_len) } != 1
         || description_len != 1 || description[0] != 0
         || unsafe { query(&loaded, 0, 1, &mut first) } != 1
@@ -3308,6 +3317,23 @@ fn check_native_outline_font(gpi: &gpi_files::NativeModule<'_>, ps: &mut Gpi<'_>
     if set_shear(ps, Some(&Point::new(0, 1)), None) != 1 {
         return None;
     }
+    let address = gpi.entry_by_ordinal(199)?;
+    if Some(address) != gpi.entry(b"GPIMARKER") {
+        return None;
+    }
+    let marker: extern "C" fn(&mut Gpi<'_>, Option<&Point>, Option<&mut SegmentStore<'_>>) -> i32 =
+        unsafe { core::mem::transmute(address) };
+    ps.set_marker_set(id).ok()?;
+    ps.set_marker(b'A').ok()?;
+    ps.set_marker_box(12 << 16, 12 << 16).ok()?;
+    let before_marker = ps.pel_at(start).ok()?;
+    if marker(ps, Some(&start), None) != 1 || ps.position() != start
+        || ps.pel_at(start).ok()? == before_marker
+        || marker(ps, Some(&start), None) != 1 || ps.pel_at(start).ok()? != before_marker
+    {
+        return None;
+    }
+    ps.set_marker_set(0).ok()?;
     ps.set_char_box(32 << 16, 32 << 16).ok()?;
     ps.set_char_set(0).ok()?;
     ps.delete_set_id(i32::from(id)).ok()?;
@@ -3856,7 +3882,7 @@ fn check_native_modules(
         || query_bounds(ps, Some(&mut bounds)) != 1 || bounds != empty
         || unsafe { fillet(ps, 2, fillet_points.as_ptr(), None, None) } != 1
         || ps.position() != fillet_points[1]
-        || query_bounds(ps, Some(&mut bounds)) != 1 || bounds != Rect::new(0, 0, 16, 4)
+        || query_bounds(ps, Some(&mut bounds)) != 1 || bounds != Rect::new(0, 0, 16, 3)
         || reset_bounds(ps) != 1
     {
         return None;
@@ -4193,7 +4219,7 @@ fn check_native_modules(
     segments.close().ok()?;
     segments.draw_segment(fillet_segment, ps).ok()?;
     if ps.position() != fillet_points[1] || query_bounds(ps, Some(&mut bounds)) != 1
-        || bounds != Rect::new(0, 0, 16, 4) || reset_bounds(ps) != 1
+        || bounds != Rect::new(0, 0, 16, 3) || reset_bounds(ps) != 1
     {
         return None;
     }
@@ -4435,12 +4461,15 @@ fn check_native_modules(
     let foreground: QueryAttribute = unsafe { core::mem::transmute(front) };
     let background: QueryAttribute = unsafe { core::mem::transmute(back) };
     let flags: GreEntry3 = unsafe { core::mem::transmute(engine) };
-    if set_color(ps, 1, None) != 1 || foreground(ps) != 1 || set_color(ps, i32::MAX, None) != 0
-        || foreground(ps) != 1 || set_color(ps, -3, None) != 1 || foreground(ps) != -3
+    if set_color(ps, 1, None) != 1 || foreground(ps) != 1
+        || set_color(ps, 767, None) != 1 || foreground(ps) != 767
+        || set_color(ps, i32::MAX, None) != 0 || foreground(ps) != 767
+        || set_color(ps, -3, None) != 1 || foreground(ps) != -3
         || set_color(ps, original_ink, None) != 1
         || set_back_color(ps, -2, None) != 1 || background(ps) != -2
         || set_back_color(ps, i32::MAX, None) != 0 || background(ps) != -2
-        || set_back_color(ps, -3, None) != 1 || background(ps) != 0
+        || set_back_color(ps, 767, None) != 1 || background(ps) != 767
+        || set_back_color(ps, -3, None) != 1 || background(ps) != -3
     {
         return None;
     }
@@ -4605,7 +4634,7 @@ fn check_native_transforms(
     if segments.get_data(1, &mut 0, &mut None, &mut order).ok()? != order.len()
         || order[..6] != [0x64, 28, 0, 3, 0xcc, 0x0c]
         || order[22..26] != 120i32.to_le_bytes()
-        || order[30..] != [0xe6, 4, 0x40, 1, 0, 0, 0x4d, 2, 0x3f, 0, 0x3f, 0, 0x3f, 0]
+        || order[30..] != [0xe6, 4, 1, 1, 0, 0, 0x4d, 2, 0x3f, 0, 0x3f, 0, 0x3f, 0]
         || set_attr_mode(ps, 0) != 1
     {
         return None;
@@ -6856,7 +6885,7 @@ fn run(_: &Startup<'_>) -> i32 {
         return 1;
     }
     ps.set_line_width_geom(3).unwrap();
-    if modify_path(&mut ps, 1, dcpu32_gpi::path::MPATH_STROKE) != 1 || fill_path(&mut ps, 1, 2) != 1
+    if stroke_path(&mut ps, 1, 0) != 1
         || ps.query_boundary_data() != Ok(Rect::new(3, 13, 35, 25))
     {
         return 1;

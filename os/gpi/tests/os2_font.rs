@@ -692,6 +692,162 @@ fn outline_mask_hash(ps: &Gpi<'_>) -> u64 {
 
 #[test]
 #[ignore = "requires OS/2 1.10 build 4.99 FONTS.DLL"]
+fn ega_font_patterns_use_eight_device_pels_and_reject_outline_sets() {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::PU_PELS, logical_font::FontAttrs,
+        segments::{DrawMode, SegmentStore}, BoxStyle, GpiError, AM_PRESERVE,
+    };
+    let bytes = std::fs::read(std::env::var_os("OS2_FONTS_DLL").unwrap()).unwrap();
+    let fonts = [1002, 1016].map(|id| ImageFont::from_module(&bytes, id).unwrap());
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 16 * 16];
+    let mut raster = [0; 8 * 16];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut store = SegmentStore::new();
+    let mut ps = Gpi::new_memory(&mut surface, 16, 16, &colors).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 16, height: 16, bits: 4 }, None, &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut store, Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+    ps.load_private_fonts(&fonts).unwrap();
+    for (id, font_use) in [(1, 0), (2, 4)] {
+        ps.create_log_font(id, None, &FontAttrs {
+            face: b"Courier", code_page: 850, font_use, ..FontAttrs::default()
+        }).unwrap();
+    }
+    ps.set_pattern_set(1).unwrap();
+    ps.set_pattern(b'A').unwrap();
+    ps.set_attr_mode(AM_PRESERVE).unwrap();
+    assert_eq!(ps.set_pattern_set(2), Err(GpiError::UNSUPPORTED));
+    assert_eq!(ps.pattern_set(), 1);
+    assert_eq!(ps.pop_attributes(1), Err(GpiError::INVALID_PARAMETER));
+    store.set_draw_mode(DrawMode::Retain).unwrap();
+    store.open(1).unwrap();
+    store.set_pattern_set(&mut ps, 2).unwrap();
+    assert_eq!(store.element_pointer(), 1);
+    assert_eq!(ps.pattern_set(), 1);
+    store.close().unwrap();
+    store.set_draw_mode(DrawMode::Draw).unwrap();
+    assert_eq!(store.draw_segment(1, &mut ps), Err(GpiError::UNSUPPORTED));
+    ps.draw_box(Point::new(16, 16), BoxStyle::Fill).unwrap();
+    // Courier A in the lower-left eight rows, read in ascending device Y.
+    let rows = [0, 0xee, 0x44, 0x7c, 0x28, 0x28, 0x10, 0x70];
+    for y in 0..16 {
+        for x in 0..16 {
+            let ink = rows[(y % 8) as usize] & (0x80 >> (x % 8)) != 0;
+            let expected = if ink { Rgb::WHITE } else { Rgb::BLACK };
+            assert_eq!(ps.pel_at(Point::new(x, y)), Ok(expected), "{x},{y}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires OS/2 1.10 build 4.99 FONTS.DLL"]
+fn foca_outline_markers_match_original_os2() {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::PU_PELS, logical_font::FontAttrs,
+        segments::{SegmentAttr, SegmentStore}, transform::MatrixMode,
+    };
+    let bytes = std::fs::read(std::env::var_os("OS2_FONTS_DLL").unwrap()).unwrap();
+    let fonts = [ImageFont::from_module(&bytes, 1016).unwrap()];
+    let red = Rgb::new(255, 0, 0);
+    let cyan = Rgb::new(0, 255, 255);
+    let colors = [Rgb::BLACK, Rgb::WHITE, red, cyan];
+    let mut surface = [0; 64 * 64];
+    let mut raster = [0; 32 * 64];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut segments = SegmentStore::new();
+    let mut ps = Gpi::new_memory(&mut surface, 64, 64, &colors).unwrap();
+    let mut physical = [Rgb::BLACK; 16];
+    physical[..colors.len()].copy_from_slice(&colors);
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 64, height: 64, bits: 4 },
+        Some((&[0; 32 * 64], &physical)), &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut segments, Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+    ps.load_private_fonts(&fonts).unwrap();
+    ps.create_log_font(1, None, &FontAttrs {
+        face: b"Courier", code_page: 850, font_use: 4, ..FontAttrs::default()
+    }).unwrap();
+    ps.set_marker_set(1).unwrap();
+    let center = Point::new(24, 26);
+    let capital_a = 0xbe51_f3ce_0a5b_24e6;
+    for (symbol, width, height, expected) in [
+        (b'A', 12 << 16, 12 << 16, capital_a),
+        (b'A', 20 << 16, 8 << 16, 0x7b47_e424_d04e_2217),
+        (b'g', 12 << 16, 12 << 16, 0xec14_3254_0165_465f),
+        (b'A', 11 << 16, 9 << 16, 0x9624_2c16_b7e9_83c5),
+        (b'A', (11 << 16) + 32768, (9 << 16) + 32768, 0x24d5_e4b1_b62d_2de2),
+    ] {
+        ps.erase();
+        ps.set_marker(symbol).unwrap();
+        ps.set_marker_box(width, height).unwrap();
+        ps.marker(center).unwrap();
+        assert_eq!(ps.position(), center);
+        assert_eq!(outline_mask_hash(&ps), expected, "{symbol} at {width}×{height}");
+    }
+
+    ps.erase();
+    ps.set_marker_box(12 << 16, 12 << 16).unwrap();
+    ps.set_model_transform(&[0, 65536, 0, -65536, 0, 0, 48, 0, 1], MatrixMode::Replace).unwrap();
+    ps.marker(center).unwrap();
+    ps.set_model_transform(&[], MatrixMode::Replace).unwrap();
+    let rotated: Vec<_> = (0..64).flat_map(|y| (0..64).map(move |x| (x, y)))
+        .filter(|&(x, y)| ps.pel_at(Point::new(x, y)) == Ok(Rgb::WHITE)).collect();
+    assert_eq!(rotated.iter().map(|&(x, _)| x).min(), Some(15));
+    assert_eq!(rotated.iter().map(|&(x, _)| x).max(), Some(27));
+    assert_eq!(rotated.first().map(|&(_, y)| y), Some(18));
+    assert_eq!(rotated.last().map(|&(_, y)| y), Some(30));
+
+    ps.erase();
+    ps.set_rgb_mode(true);
+    ps.set_background(red.to_u32() as i32).unwrap();
+    ps.set_back_mix(2);
+    ps.marker(center).unwrap();
+    assert_eq!(outline_mask_hash(&ps), capital_a);
+    let mut background_hash = 0xcbf2_9ce4_8422_2325u64;
+    for y in 4..60 {
+        for x in 4..60 {
+            let pel = ps.pel_at(Point::new(x, y)).unwrap();
+            let background = u64::from(pel == red);
+            background_hash = (background_hash ^ background).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    assert_eq!(background_hash, 0xba68_7c96_500b_dedf);
+
+    ps.erase();
+    ps.set_mix(dcpu32_gpi::MixMode::Xor).unwrap();
+    ps.marker(center).unwrap();
+    let mut xor_hash = 0xcbf2_9ce4_8422_2325u64;
+    for y in 4..60 {
+        for x in 4..60 {
+            let ink = u64::from(ps.pel_at(Point::new(x, y)).unwrap() == cyan);
+            xor_hash = (xor_hash ^ ink).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    assert_eq!(xor_hash, capital_a);
+
+    ps.erase();
+    ps.set_mix(dcpu32_gpi::MixMode::Overwrite).unwrap();
+    ps.set_back_mix(5);
+    ps.set_marker_set(0).unwrap();
+    segments.set_initial_segment_attr(SegmentAttr::Dynamic, false);
+    segments.open(1).unwrap();
+    segments.set_marker_set(&mut ps, 1).unwrap();
+    segments.set_marker_box(&mut ps, Point::new(12 << 16, 12 << 16)).unwrap();
+    segments.set_marker_symbol(&mut ps, b'A').unwrap();
+    segments.marker(&mut ps, center).unwrap();
+    segments.close().unwrap();
+    segments.draw_segment(1, &mut ps).unwrap();
+    assert_eq!(outline_mask_hash(&ps), capital_a);
+}
+
+#[test]
+#[ignore = "requires OS/2 1.10 build 4.99 FONTS.DLL"]
 fn foca_transformed_outlines_match_original_os2() {
     let bytes = std::fs::read(std::env::var_os("OS2_FONTS_DLL").unwrap()).unwrap();
     let [courier, helvetica] = [1016, 1018].map(|id| ImageFont::from_module(&bytes, id).unwrap());

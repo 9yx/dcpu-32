@@ -877,26 +877,45 @@ impl<'a> SegmentStore<'a> {
         Ok(())
     }
 
-    pub(crate) fn validate_metafile_orders(mut bytes: &[u8], format: CoordinateFormat) -> GpiResult<()> {
+    /// Validate retained orders and measure or copy the bytes saved by MET import.
+    pub(crate) fn metafile_order_bytes(
+        mut bytes: &[u8], format: CoordinateFormat, mut output: Option<&mut [u8]>,
+    ) -> GpiResult<usize> {
         let mut count = 0;
+        let mut length = 0;
         while !bytes.is_empty() {
             let (_, used) = decode_segment_element(bytes, format, true)?;
-            bytes = &bytes[used..];
+            let (order, rest) = bytes.split_at(used);
+            bytes = rest;
+            // The import consumes the graphics marker without storing it.
+            if order == [0x3e, 0] {
+                continue;
+            }
             count += 1;
             if count > ELEMENT_CAPACITY {
                 return Err(GpiError::CAPACITY);
             }
+            let end = length + used;
+            if let Some(output) = output.as_deref_mut() {
+                output.get_mut(length..end).ok_or(GpiError::CAPACITY)?.copy_from_slice(order);
+            }
+            length = end;
         }
-        Ok(())
+        Ok(length)
     }
 
     pub(crate) fn retain_metafile_segment(
         &mut self, id: u32, flags: [u8; 2], format: CoordinateFormat, bytes: &[u8], view: MatrixLf,
     ) -> GpiResult<()> {
-        self.check_metafile_capacity(1, bytes.len())?;
+        let length = Self::metafile_order_bytes(bytes, format, None)?;
+        self.check_metafile_capacity(1, length)?;
         let slot = self.segments.iter().position(Option::is_none).ok_or(GpiError::CAPACITY)?;
-        let (output, remaining) = self.metafile_storage.take().unwrap_or_default().split_at_mut(bytes.len());
-        output.copy_from_slice(bytes);
+        let storage = self.metafile_storage.take().unwrap_or_default();
+        if let Err(error) = Self::metafile_order_bytes(bytes, format, Some(&mut *storage)) {
+            self.metafile_storage = Some(storage);
+            return Err(error);
+        }
+        let (output, remaining) = storage.split_at_mut(length);
         self.metafile_storage = Some(remaining);
 
         let mut attrs = 0;
@@ -1100,15 +1119,21 @@ impl<'a> SegmentStore<'a> {
     }
 
     pub fn set_color(&mut self, ps: &mut crate::Gpi<'_>, color: i32, background: bool) -> GpiResult<()> {
-        ps.resolve(color)?;
         let preserve = ps.attr_mode() == crate::AM_PRESERVE;
-        let element = match (preserve, background) {
-            (true, _) => Element::PreservedColor { index: color, background },
-            (false, true) => Element::Background(color),
-            (false, false) => Element::Color(color),
-        };
-        self.record_with(element, |_| {
-            ps.apply_color(color, background, preserve)
+        self.record_prepared(|_, retain, visible| {
+            // Retain-only setters copy the low three bytes of a positive color.
+            let color = if retain && !visible && color >= 0 { color & 0x00ff_ffff } else { color };
+            if retain {
+                crate::metafile::color_order(0xa6 + u8::from(background), color)?;
+            }
+            if visible {
+                ps.apply_color(color, background, preserve)?;
+            }
+            Ok(retain.then_some(match (preserve, background) {
+                (true, _) => Element::PreservedColor { index: color, background },
+                (false, true) => Element::Background(color),
+                (false, false) => Element::Color(color),
+            }))
         })?;
         Ok(())
     }

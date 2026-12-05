@@ -26,6 +26,11 @@ const PICTURE_UNITS: [(u32, u8, u8, u32); 7] = [
     (PU_HIMETRIC, 0x40, 1, 10000),
 ];
 const LONG_SUBSET: [u8; 9] = [0xf7, 7, 0xb0, 0, 0, 0x23, 1, 1, 5];
+const RESOURCE_DOCUMENT_TRIPLETS: [u8; 11] = [
+    5, 0x18, 3, 0x0c, 0, // Resource document, base interchange set level 12.
+    6, 0x01, 0x03, 0xaa, 0x03, 0x52, // Graphic character set 938, code page 850.
+];
+const DESCRIBED_DOCUMENT_MIN_SIZE: usize = 85 + RESOURCE_DOCUMENT_TRIPLETS.len();
 const PS_DESCRIPTOR_SIZE: usize = 90;
 const OS2_BEGIN_SEGMENT: [u8; 16] = [0x70, 0x0e, 0, 0, 0, 0, 0x70, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const OS2_DISPLAY: [u8; 6] = [0xfe, 0xd5, 0, 6, 6, 0];
@@ -770,7 +775,8 @@ pub(crate) fn first_order(bytes: &[u8]) -> Option<&[u8]> {
             len => len.max(2),
         },
         0xfe => 4 + usize::from(u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?)),
-        0x08 | 0x48 | 0x28 | 0x09 | 0x0c | 0x0d | 0x4c | 0x4d | 0x18 | 0x58 | 0x19 | 0x59
+        0x08 | 0x48 | 0x28 | 0x09 | 0x0a | 0x4a | 0x0b | 0x4b | 0x0c | 0x0d | 0x4c | 0x4d
+        | 0x18 | 0x58 | 0x19 | 0x59
         | 0x1a | 0x5a | 0x1b | 0x5b | 0x29 | 0x69 | 0x38 | 0x78 | 0x39 | 0x79 | 0x3a | 0x7a
         | 0x3c | 0x7c | 0x3e | 0x68 => 2,
         _ => 2 + usize::from(*bytes.get(1)?),
@@ -1218,10 +1224,8 @@ impl PathPreview {
             (Self::Empty | Self::Ready | Self::Widened, PathOrder::Begin) => Self::Open,
             (Self::Open, PathOrder::Close) => Self::Open,
             (Self::Open, PathOrder::End) => Self::Ready,
-            (Self::Ready, PathOrder::Fill(_) | PathOrder::Stroke) => Self::Empty,
+            (Self::Ready | Self::Widened, PathOrder::Fill(_) | PathOrder::Stroke | PathOrder::Clip(_)) => Self::Empty,
             (Self::Ready | Self::Widened, PathOrder::Widen) => Self::Widened,
-            (Self::Widened, PathOrder::Fill(_)) => Self::Empty,
-            (Self::Ready | Self::Widened, PathOrder::Clip(_)) => Self::Empty,
             (current, PathOrder::ResetClip) => current,
             _ => return Err(INVALID),
         };
@@ -1376,7 +1380,8 @@ impl Order<'_> {
             ).map(|_| ()),
             Order::GraphicsField(field) => ps.set_graphics_field(field),
             Order::DefaultView(matrix, mode) => ps.set_default_view(&matrix.0, mode),
-            Order::Color { index, background, preserve } => ps.apply_color(index, background, preserve),
+            // Color orders store logical indices before the rasterizer resolves them.
+            Order::Color { index, background, preserve } => ps.store_color(index, background, preserve),
             Order::Mix { mode, background, preserve } => ps.apply_mix_index(u16::from(mode), background, preserve),
             Order::Move(p) => ps.set_position(p),
             Order::PushPosition(p) => ps.push_position(p),
@@ -1460,6 +1465,12 @@ impl Order<'_> {
 pub struct Metafile<'a> {
     bytes: &'a mut [u8],
     readers: core::sync::atomic::AtomicU32,
+}
+
+enum OrderSource {
+    Element,
+    Retained,
+    Metafile { interrupted: bool },
 }
 
 /// Read a consecutive run of Graphics Data fields without copying the metafile.
@@ -2131,8 +2142,9 @@ impl<'a> Metafile<'a> {
             *ids.get_mut(count).ok_or(GpiError::CAPACITY)? = id;
             count += 1;
             let bytes = bytes.ok_or(INVALID)?;
-            length = length.checked_add(bytes.len()).ok_or(GpiError::CAPACITY)?;
-            SegmentStore::validate_metafile_orders(bytes, format)
+            let size = SegmentStore::metafile_order_bytes(bytes, format, None)?;
+            length = length.checked_add(size).ok_or(GpiError::CAPACITY)?;
+            Ok(())
         })?;
         segments.check_metafile_capacity(count, length)
     }
@@ -2230,7 +2242,7 @@ impl<'a> Metafile<'a> {
                 ps.display_enabled &= visible;
                 let result = match order {
                     Order::DeviceEscape(code, input) => printer.map_or(Ok(()), |dc| dc.play_escape(code, input)),
-                    Order::WorldBlt(command) => self.play_world_blt(command, raster, Some(ps)),
+                    Order::WorldBlt(command) if draws => self.play_world_blt(command, raster, Some(ps)),
                     Order::CodePage(_) | Order::CreateFont(_) | Order::DeleteSetId(_) if !import_fonts => Ok(()),
                     Order::CreateFont(font) => font.install(ps),
                     Order::DeleteSetId(id) => ps.delete_set_id(id),
@@ -2317,46 +2329,58 @@ impl<'a> Metafile<'a> {
         let mut input = &self.bytes[..];
         let mut used = 0usize;
         let mut graphic = false;
+        let mut data_started = false;
+        let mut interrupted = false;
         let mut format = CoordinateFormat::PcLong;
         while !input.is_empty() {
             let (kind, payload) = field(&mut input)?;
+            // Only consecutive Graphics Data fields contribute to this object.
+            interrupted |= data_started && !matches!(kind, 0xeebb | 0xa9bb);
             match kind {
                 0xa8bb if !graphic => {
                     graphic = true;
+                    data_started = false;
+                    interrupted = false;
                     format = CoordinateFormat::PcLong;
                     used = 0;
                 }
                 0xa6bb if graphic => {
+                    if interrupted {
+                        continue;
+                    }
                     let mut d = payload;
                     let mut geometry = None;
+                    let mut subset_geometry = None;
+                    let mut has_picture = false;
                     while !d.is_empty() {
                         let (parameter, data) = descriptor_parameter(&mut d)?;
                         match parameter {
-                            0xf7 => {
-                                format = match data.get(6) {
-                                    Some(4) => CoordinateFormat::PcShort,
-                                    Some(5) => CoordinateFormat::PcLong,
-                                    _ => return Err(INVALID),
-                                }
-                            }
-                            // Page units and bounding box in the picture descriptor.
-                            0xf6 => (),
+                            0xf6 => has_picture = true,
+                            0xf7 => subset_geometry = Some(*data.get(6).ok_or(INVALID)?),
                             0x21 => match data.first() {
                                 Some(0x07) => { viewing_transform_bytes(data)?; }
-                                Some(0x08) => geometry = Some(match data.get(6) {
-                                    Some(4) => CoordinateFormat::PcShort,
-                                    Some(5) => CoordinateFormat::PcLong,
-                                    _ => return Err(INVALID),
-                                }),
+                                Some(0x08) => geometry = Some(*data.get(6).ok_or(INVALID)?),
                                 Some(0x0f) => emit(Order::Display(descriptor_display_enabled(data)?), &mut [], true)?,
-                                _ => return Err(GpiError::UNSUPPORTED),
+                                _ => (),
                             },
-                            _ => return Err(GpiError::UNSUPPORTED),
+                            _ => (),
                         }
                     }
-                    format = geometry.unwrap_or(format);
+                    // The GVM subset byte is also accepted in compact DCPU-32
+                    // files, which have neither a picture nor geometry defaults.
+                    format = match geometry.or(has_picture.then_some(4)).or(subset_geometry) {
+                        Some(4) => CoordinateFormat::PcShort,
+                        Some(5) => CoordinateFormat::PcLong,
+                        Some(_) if geometry.is_some() => CoordinateFormat::PcShort,
+                        Some(_) => return Err(INVALID),
+                        None => format,
+                    };
                 }
                 0xeebb if graphic => {
+                    if interrupted {
+                        continue;
+                    }
+                    data_started = true;
                     let out = scratch
                         .get_mut(used..)
                         .and_then(|b| b.get_mut(..payload.len()))
@@ -2366,13 +2390,15 @@ impl<'a> Metafile<'a> {
                 }
                 0xa9bb if graphic => {
                     let (orders, raster) = scratch.split_at_mut(used);
-                    Self::decode_orders(orders, format, true, true, &mut |order, visible| emit(order, raster, visible))?;
+                    Self::decode_orders(orders, format, OrderSource::Metafile { interrupted }, &mut |order, visible| {
+                        emit(order, raster, visible)
+                    })?;
                     graphic = false;
+                    data_started = false;
                 }
                 0xa8fb if !graphic => skip_bitmap_image(&mut input, payload)?,
-                0xa8a8 | 0xa9a8 | 0xa8c6 | 0xa9c6 | 0xa8c7 | 0xa9c7
-                | 0xa877 | 0xb077 | 0xa977 | 0xab77 | 0xab8a => (),
-                _ => return Err(GpiError::UNSUPPORTED),
+                0xa8bb | 0xa6bb | 0xeebb | 0xa9bb | 0xa8fb | 0xa9fb => return Err(GpiError::UNSUPPORTED),
+                _ => (),
             }
         }
         if graphic {
@@ -2403,7 +2429,7 @@ impl<'a> Metafile<'a> {
         format: CoordinateFormat,
         emit: &mut impl FnMut(Order<'b>) -> GpiResult<()>,
     ) -> GpiResult<()> {
-        Self::decode_orders(bytes, format, false, false, &mut |order, _| emit(order))
+        Self::decode_orders(bytes, format, OrderSource::Element, &mut |order, _| emit(order))
     }
 
     pub(crate) fn retained_orders<'b>(
@@ -2411,20 +2437,25 @@ impl<'a> Metafile<'a> {
         format: CoordinateFormat,
         emit: &mut impl FnMut(Order<'b>) -> GpiResult<()>,
     ) -> GpiResult<()> {
-        Self::decode_orders(bytes, format, false, true, &mut |order, _| emit(order))
+        Self::decode_orders(bytes, format, OrderSource::Retained, &mut |order, _| emit(order))
     }
 
     fn decode_orders<'b>(
         mut bytes: &'b [u8],
         format: CoordinateFormat,
-        metafile: bool,
-        metafile_orders: bool,
+        source: OrderSource,
         emit: &mut impl FnMut(Order<'b>, bool) -> GpiResult<()>,
     ) -> GpiResult<()> {
+        let metafile = matches!(source, OrderSource::Metafile { .. });
+        let metafile_orders = !matches!(source, OrderSource::Element);
+        let interrupted = matches!(source, OrderSource::Metafile { interrupted: true });
+        let start = bytes.len();
         let mut visible = true;
         let mut spool_indexed_colors = false;
         while !bytes.is_empty() {
-            let order = first_order(bytes).ok_or(INVALID)?;
+            let Some(order) = first_order(bytes) else {
+                return if interrupted && bytes.len() < start { Ok(()) } else { Err(INVALID) };
+            };
             bytes = &bytes[order.len()..];
             if metafile && order.starts_with(&[0x70, 0x0e]) {
                 let id = u32::from_be_bytes([order[2], order[3], order[4], order[5]]);
@@ -2433,10 +2464,21 @@ impl<'a> Metafile<'a> {
                 let high = usize::from(u16::from_be_bytes([order[14], order[15]]));
                 let len = high << 16 | low;
                 if id != 0 {
-                    emit(Order::NamedSegment { id, flags, format, bytes: bytes.get(..len) }, true)?;
+                    let body = bytes.get(..len).or_else(|| interrupted.then(|| {
+                        let mut tail = bytes;
+                        while let Some(order) = first_order(tail) {
+                            tail = &tail[order.len()..];
+                        }
+                        &bytes[..bytes.len() - tail.len()]
+                    }));
+                    emit(Order::NamedSegment { id, flags, format, bytes: body }, true)?;
                 }
                 if flags[1] & 0x80 != 0 {
-                    bytes = bytes.get(len..).ok_or(INVALID)?;
+                    bytes = match bytes.get(len..) {
+                        Some(rest) => rest,
+                        None if interrupted => break,
+                        None => return Err(INVALID),
+                    };
                 } else {
                     if flags[0] & 1 == 0 {
                         emit(Order::ResetSegmentAttributes, true)?;
@@ -2482,6 +2524,9 @@ impl<'a> Metafile<'a> {
                 continue;
             }
             if op == 0xfe {
+                if metafile_orders && order[1] == 0xff {
+                    continue;
+                }
                 if metafile_orders && order.get(1) == Some(&0xd5) && order.get(4..6) == Some(&OS2_DEVICE_ESCAPE) {
                     let code = i32::from_le_bytes(order.get(6..10).ok_or(INVALID)?.try_into().map_err(|_| INVALID)?);
                     let length = u32::from_le_bytes(order.get(10..14).ok_or(INVALID)?.try_into().map_err(|_| INVALID)?);
@@ -2556,7 +2601,25 @@ impl<'a> Metafile<'a> {
                 emit(Order::PositionedText(PositionedText::read(order, format)?))?;
                 continue;
             }
-            if matches!(op, 0 | 0x04) || order == [0x3e, 0] {
+            // OS/2 consumes the short background-color orders as no-ops.
+            if matches!(op, 0 | 0x04 | 0x0b | 0x4b) || order == [0x3e, 0] {
+                continue;
+            }
+            if matches!(op, 0x0a | 0x4a | 0x26 | 0x66) {
+                let color = match order {
+                    [0x0a | 0x4a, code] => 0xff00 | u16::from(*code),
+                    [0x26 | 0x66, 2, low, high] => u16::from_le_bytes([*low, *high]),
+                    _ => return Err(INVALID),
+                };
+                let index = match color {
+                    0 | 0xff00 => -3,
+                    0xff01..=0xff07 => i32::from(color & 0xff),
+                    0xff08 => 0,
+                    0xff09 => -4,
+                    0xff0a => -5,
+                    _ => i32::from(color),
+                };
+                emit(Order::Color { index, background: false, preserve: op & 0x40 != 0 })?;
                 continue;
             }
             if matches!(op, 0x0c | 0x0d | 0x4c | 0x4d) {
@@ -2904,7 +2967,7 @@ fn indexed_color(data: &[u8]) -> GpiResult<i32> {
     let &[flags, a, b, c] = data else { return Err(INVALID); };
     match (flags, a, b, c) {
         (0, a, b, c) => Ok(i32::from_le_bytes([a, b, c, 0])),
-        (0x40, 1 | 2 | 4 | 5, 0, 0) => Ok(-i32::from(a)),
+        (0x01, 1..=5, 0, 0) | (0x40, 1 | 2 | 4 | 5, 0, 0) => Ok(-i32::from(a)),
         (0x80, 0, 0, 0) => Ok(-3),
         _ => Err(INVALID),
     }
@@ -3070,8 +3133,7 @@ pub(crate) fn write_line_attribute(
 
 pub(crate) fn color_order(op: u8, value: i32) -> GpiResult<[u8; 6]> {
     let [flags, a, b, c] = match value {
-        -3 => [0x80, 0, 0, 0],
-        -5 | -4 | -2 | -1 => [0x40, (-value) as u8, 0, 0],
+        -5..=-1 => [0x01, (-value) as u8, 0, 0],
         0..=0xffffff => {
             let [a, b, c, _] = value.to_le_bytes();
             [0, a, b, c]
@@ -3232,7 +3294,7 @@ impl<'a> Recorder<'a> {
             return Err(INVALID);
         }
         // Begin Document, Begin Graphics, GDD and the two closing fields.
-        if storage.len() < 85 + description.len() {
+        if storage.len() < DESCRIBED_DOCUMENT_MIN_SIZE + description.len() {
             return Err(GpiError::CAPACITY);
         }
         Ok(())
@@ -3297,7 +3359,7 @@ impl<'a> Recorder<'a> {
             let entries = Self::snapshot_color_count(state);
             8 + OS2_BEGIN_SEGMENT.len() + OS2_VIEW_PROLOG_SIZE + 22 + entries * 8
         };
-        if storage.len() < 85 + description.len() + (PS_DESCRIPTOR_SIZE - LONG_SUBSET.len()) + colors {
+        if storage.len() < DESCRIBED_DOCUMENT_MIN_SIZE + description.len() + (PS_DESCRIPTOR_SIZE - LONG_SUBSET.len()) + colors {
             return Err(GpiError::CAPACITY);
         }
         Ok(())
@@ -3328,12 +3390,15 @@ impl<'a> Recorder<'a> {
         storage: &'a mut [u8], description: &[u8], descriptor: &[u8],
     ) -> GpiResult<Self> {
         Self::check_open(storage, description)?;
-        let mut document = [0; 264];
+        const COMMENT: usize = 10 + RESOURCE_DOCUMENT_TRIPLETS.len();
+        let mut document = [0; COMMENT + 2 + 252];
         document[..8].copy_from_slice(b"00000001");
-        document[10] = (2 + description.len()) as u8;
-        document[11] = 0x65;
-        let end = 12 + description.len();
-        document[12..end].copy_from_slice(description);
+        document[10..COMMENT].copy_from_slice(&RESOURCE_DOCUMENT_TRIPLETS);
+        document[COMMENT] = (2 + description.len()) as u8;
+        document[COMMENT + 1] = 0x65;
+        let text = COMMENT + 2;
+        let end = text + description.len();
+        document[text..end].copy_from_slice(description);
         Self::begin_document(storage, &document[..end], descriptor)
     }
 

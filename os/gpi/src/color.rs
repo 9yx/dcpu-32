@@ -8,6 +8,13 @@ pub(crate) const STANDARD: [u32; 16] = [
 
 pub(crate) const DEFAULT_LOADED: [u32; 8] = [0xffff, 0, 0, 0, 0, 0, 0, 0];
 
+// Desktop system RGB defaults queried from OS/2 4.99, in order -10 through -26.
+pub(super) const SYSTEM_COLORS: [u32; 17] = [
+    0x007f00, 0x0000ff, 0xffffff, 0xffffff, 0xdfdfdf, 0xffff3f, 0xffffff,
+    0x000000, 0x000000, 0x000000, 0xffffff, 0xffffff, 0xdfdfdf, 0x7fbfff,
+    0xbfbfbf, 0xdfdfdf, 0x00007f,
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ColorFormat {
@@ -264,6 +271,7 @@ impl Gpi<'_> {
         let requested = match index {
             -5 | -1 => Rgb::BLACK,
             -4 | -2 => Rgb::WHITE,
+            -26..=-10 => Rgb::from_u32(SYSTEM_COLORS[(-10 - index) as usize]),
             0..=255 => self.state.palette[index as usize].rgb,
             _ => return Err(GpiError::INVALID_COLOR),
         };

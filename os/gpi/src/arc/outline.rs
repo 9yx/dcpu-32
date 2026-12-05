@@ -1,10 +1,12 @@
-//! Device-space scan conversion for the rational quadratic arcs in FOCA glyphs.
+//! Device-space scan conversion for rational quadratic arcs in bitmaps and FOCA glyphs.
 use super::{fillet_point, ONE};
 use crate::{path::OUTLINE_SAMPLE_LIMIT, Gpi, GpiError, GpiResult, Point};
 
 // Extra parameter precision keeps sub-arc controls stable at half-pel boundaries.
 const PARAMETER: i128 = 1 << 24;
 const MAX_SHARPNESS: i128 = 0xf000;
+// Cap octant walking even when the entire curve lies beyond the device clip.
+const BITMAP_SCAN_SPAN: i64 = 4096;
 
 fn tangent_changes(points: [Point; 3], sharpness: i32) -> ([i128; 10], usize) {
     let mut breaks = [0; 10];
@@ -66,16 +68,24 @@ fn weight_ratio(sharpness: i128) -> (i128, i128) {
 }
 
 impl Gpi<'_> {
-    pub(super) fn outline_fillet(&mut self, world: [Point; 3], sharpness: i32) -> GpiResult<()> {
-        let [a, b, c] = world.map(|p| self.to_device(p));
-        let (a, b, c) = (a?, b?, c?);
-        let device = [a, b, c];
+    pub(super) fn scan_fillet(&mut self, world: [Point; 3], sharpness: i32) -> GpiResult<bool> {
+        let outline = self.path.outline_samples.is_some();
+        let device = match world.map(|p| self.to_device(p)) {
+            [Ok(a), Ok(b), Ok(c)] => [a, b, c],
+            [a, b, c] if outline => [a?, b?, c?],
+            _ => return Ok(false),
+        };
         let span = |points: [i32; 3]| {
             let [a, b, c] = points.map(i64::from);
             a.max(b).max(c) - a.min(b).min(c)
         };
-        if span(device.map(|p| p.x)).max(span(device.map(|p| p.y))) > OUTLINE_SAMPLE_LIMIT as i64 {
-            return Err(GpiError::CAPACITY);
+        let span = span(device.map(|p| p.x)).max(span(device.map(|p| p.y)));
+        if outline {
+            if span > OUTLINE_SAMPLE_LIMIT as i64 {
+                return Err(GpiError::CAPACITY);
+            }
+        } else if span > BITMAP_SCAN_SPAN {
+            return Ok(false);
         }
 
         // Restrict the homogeneous quadratic to each subinterval using its
@@ -95,6 +105,24 @@ impl Gpi<'_> {
             (position, weight / PARAMETER)
         };
         let (breaks, count) = tangent_changes(device, sharpness);
+        let round = |position: [i128; 2]| {
+            let [x, y] = position.map(|value| {
+                (value + i128::from(ONE / 2)).div_euclid(i128::from(ONE)) as i32
+            });
+            Point::new(x, y)
+        };
+        let bounds = if !outline && self.boundary_enabled && self.picking.is_none() {
+            // The octant endpoints include the extrema. Invert the entire
+            // device rectangle before drawing, even when the curve is clipped.
+            let mut device_bounds = crate::EMPTY_BOUNDARY;
+            for &t in &breaks[..count] {
+                let point = round(blossom(t, t).0);
+                device_bounds = device_bounds.enclosing(crate::point_bounds(&[point]));
+            }
+            Some(self.model_bounds_of_device_pels(device_bounds)?)
+        } else {
+            None
+        };
         for pair in breaks[..count].windows(2) {
             let (lo, hi) = (pair[0], pair[1]);
             if lo == hi {
@@ -116,16 +144,20 @@ impl Gpi<'_> {
                 }
             }
 
-            let rounded = [a, b, c].map(|p| {
-                let [x, y] = p.map(|v| (v + i128::from(ONE / 2)).div_euclid(i128::from(ONE)) as i32);
-                Point::new(x, y)
-            });
-            self.scan_outline_fillet(world, sharpness, rounded, (lo, hi), weight)?;
+            let rounded = [a, b, c].map(round);
+            self.scan_fillet_octant(world, sharpness, rounded, (lo, hi), weight)?;
         }
-        Ok(())
+        self.state.position = world[2];
+        if let Some(bounds) = bounds {
+            self.include_model_bounds(bounds);
+        }
+        if !outline && (!self.display_enabled || self.picking.is_some()) {
+            self.state.line_joint = None;
+        }
+        Ok(true)
     }
 
-    fn scan_outline_fillet(
+    fn scan_fillet_octant(
         &mut self,
         world: [Point; 3],
         sharpness: i32,
@@ -145,15 +177,14 @@ impl Gpi<'_> {
         let (dx, dy) = (i64::from(c.x) - i64::from(a.x), i64::from(c.y) - i64::from(a.y));
         let x_major = dx.abs() >= dy.abs();
         let steps = i128::from(dx.abs().max(dy.abs()));
-        let samples = self.path.outline_samples.as_mut().ok_or(GpiError::INVALID_PARAMETER)?;
-        *samples = samples.checked_sub((dx.abs() + dy.abs()) as usize).ok_or(GpiError::CAPACITY)?;
+        let outline = self.path.outline_samples.is_some();
+        if let Some(samples) = &mut self.path.outline_samples {
+            *samples = samples.checked_sub((dx.abs() + dy.abs()) as usize).ok_or(GpiError::CAPACITY)?;
+        }
 
         let world_at = |t| fillet_point(world, sharpness, (t * i128::from(ONE) / PARAMETER) as i32);
         if steps == 0 || alpha[2] == 0 || num == 0 {
-            let world_end = world_at(hi);
-            self.capture_line(a, c, world_end)?;
-            self.state.position = world_end;
-            return Ok(());
+            return self.fillet_scan_line(a, c, || world_at(hi));
         }
         let dx = dx.signum() as i32;
         let dy = dy.signum() as i32;
@@ -189,16 +220,26 @@ impl Gpi<'_> {
             } else {
                 i128::from(to.y) - i128::from(a.y)
             };
-            let world_end = world_at(lo + (hi - lo) * progress.abs() / steps);
-            if from.y == a.y && to.y < from.y && from.x != a.x {
+            if outline && from.y == a.y && to.y < from.y && from.x != a.x {
                 self.path.mark_outline_upper_row();
             }
-            self.capture_line(from, to, world_end)?;
-            if to.y == c.y && from.y < to.y && to.x != c.x {
+            self.fillet_scan_line(from, to, || world_at(lo + (hi - lo) * progress.abs() / steps))?;
+            if outline && to.y == c.y && from.y < to.y && to.x != c.x {
                 self.path.mark_outline_upper_row();
             }
-            self.state.position = world_end;
             from = to;
+        }
+        Ok(())
+    }
+
+    fn fillet_scan_line(&mut self, start: Point, end: Point, world_end: impl FnOnce() -> Point) -> GpiResult<()> {
+        if self.path.outline_samples.is_some() {
+            let world_end = world_end();
+            self.capture_line(start, end, world_end)?;
+            self.state.position = world_end;
+        } else {
+            self.raster_line(start, end, self.state.line_joint == Some(start), true)?;
+            self.state.line_joint = Some(end);
         }
         Ok(())
     }

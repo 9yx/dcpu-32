@@ -405,7 +405,7 @@ impl<'storage> Gpi<'storage> {
 enum SavedAttribute {
     Model(MatrixLf),
     Position(Point),
-    Color { index: i32, character: Option<i32>, background: bool },
+    Color { index: i32, character: Option<i32>, background: bool, validate_index: bool },
     Mix { mode: MixMode, character: Option<MixMode>, background: bool },
     LineStyle(LineStyle),
     CosmeticWidth(i32),
@@ -504,7 +504,7 @@ impl SavedState<'_> {
             realizable: false,
             loaded_colors: color::DEFAULT_LOADED,
             foreground: -3,
-            background: 0,
+            background: -3,
             mix: MixMode::Overwrite,
             position: Point::default(),
             line: LineStyle::Solid,
@@ -847,7 +847,7 @@ impl<'a> Gpi<'a> {
 
     fn reset_paint_colors(&mut self) {
         self.state.foreground = -3;
-        self.state.background = 0;
+        self.state.background = -3;
         self.state.char_paint.foreground = None;
         self.state.char_paint.background = None;
     }
@@ -858,6 +858,7 @@ impl<'a> Gpi<'a> {
             -4 | -2 => Ok(self.surface.nearest(Rgb::WHITE)),
             -3 if self.surface.printer.is_some() || self.surface.queued_metafile => Ok(self.surface.nearest(Rgb::BLACK)),
             -3 => Ok(self.state.palette[7].nearest),
+            -26..=-10 => Ok(self.surface.nearest(Rgb::from_u32(color::SYSTEM_COLORS[(-10 - value) as usize]))),
             0..=0xffffff if self.state.color_format == color::ColorFormat::Rgb => {
                 Ok(self.surface.nearest(Rgb::from_u32(value as u32)))
             }
@@ -866,8 +867,12 @@ impl<'a> Gpi<'a> {
         }
     }
 
-    fn ink(&self) -> Rgb {
-        self.resolve(self.state.foreground).unwrap()
+    fn paint_colors(&self) -> GpiResult<(Rgb, Rgb)> {
+        Ok((self.resolve(self.foreground())?, self.resolve_background(self.background())?))
+    }
+
+    fn resolve_background(&self, index: i32) -> GpiResult<Rgb> {
+        self.resolve(if index == -3 { 0 } else { index })
     }
 
     pub fn foreground(&self) -> i32 {
@@ -887,8 +892,13 @@ impl<'a> Gpi<'a> {
     }
 
     fn apply_color(&mut self, index: i32, background: bool, preserve: bool) -> GpiResult<()> {
-        let index = if background && index == -3 { 0 } else { index };
-        self.resolve(index)?;
+        if !(-26..=0x00ff_ffff).contains(&index) {
+            return Err(GpiError::INVALID_COLOR);
+        }
+        self.store_color(index, background, preserve)
+    }
+
+    fn store_color(&mut self, index: i32, background: bool, preserve: bool) -> GpiResult<()> {
         if preserve && self.attr_depth >= self.attr_stack.len() {
             return Err(GpiError::STACK_OVERFLOW);
         }
@@ -901,7 +911,8 @@ impl<'a> Gpi<'a> {
             } else {
                 (self.state.foreground, self.state.char_paint.foreground)
             };
-            self.push_attribute(SavedAttribute::Color { index, character, background })?;
+            let validate_index = self.resolve(index).is_ok();
+            self.push_attribute(SavedAttribute::Color { index, character, background, validate_index })?;
         }
         self.replace_color(index, None, background);
         Ok(())
@@ -1305,8 +1316,10 @@ impl<'a> Gpi<'a> {
         let depth = self.attr_depth - count;
         let attributes = &self.attr_stack[depth..self.attr_depth];
         for attr in attributes {
-            if let SavedAttribute::Color { index, character, .. } = *attr {
-                self.resolve(index)?;
+            if let SavedAttribute::Color { index, character, validate_index, .. } = *attr {
+                if validate_index {
+                    self.resolve(index)?;
+                }
                 if let Some(index) = character {
                     self.resolve(index)?;
                 }
@@ -1339,7 +1352,7 @@ impl<'a> Gpi<'a> {
                     self.state.phase = 0;
                 }
                 SavedAttribute::Position(point) => self.replace_position(point),
-                SavedAttribute::Color { index, character, background } => self.replace_color(index, character, background),
+                SavedAttribute::Color { index, character, background, .. } => self.replace_color(index, character, background),
                 SavedAttribute::Mix { mode, character, background } => self.replace_mix(mode, character, background),
                 SavedAttribute::LineStyle(style) => {
                     self.state.line = style;
@@ -1491,7 +1504,7 @@ impl<'a> Gpi<'a> {
         } else {
             self.include_world_points(&[self.position(), end])?;
             let skip_start = joins_line_orders && self.state.line_joint == Some(start);
-            self.raster_line(start, device_end, skip_start, include_end);
+            self.raster_line(start, device_end, skip_start, include_end)?;
             self.state.line_joint =
                 (joins_line_orders && self.display_enabled && self.picking.is_none()).then_some(device_end);
         }
@@ -1499,11 +1512,12 @@ impl<'a> Gpi<'a> {
         Ok(())
     }
 
-    fn device_line(&mut self, start: Point, end: Point) {
-        self.raster_line(start, end, false, false);
+    fn device_line(&mut self, start: Point, end: Point) -> GpiResult<()> {
+        self.raster_line(start, end, false, false)
     }
 
-    fn raster_line(&mut self, start: Point, end: Point, skip_start: bool, include_end: bool) {
+    fn raster_line(&mut self, start: Point, end: Point, skip_start: bool, include_end: bool) -> GpiResult<()> {
+        let (ink, _) = self.paint_colors()?;
         let dx = i64::from(end.x) - i64::from(start.x);
         let dy = i64::from(end.y) - i64::from(start.y);
         let horizontal = dx.abs() >= dy.abs();
@@ -1540,7 +1554,7 @@ impl<'a> Gpi<'a> {
         let minor_len = minor.unsigned_abs();
         self.state.phase = ((phase + major_len * major_weight + minor_len * minor_weight) % modulus) as u32;
         if style == LineStyle::Invisible {
-            return;
+            return Ok(());
         }
         let length = major_len + u64::from(include_end);
         let divisor = major_len.max(1);
@@ -1570,9 +1584,10 @@ impl<'a> Gpi<'a> {
                     (i64::from(start.x) + x) as i32,
                     (i64::from(start.y) + y) as i32,
                 ),
-                self.ink(),
+                ink,
             );
         }
+        Ok(())
     }
 
     pub fn poly_line(&mut self, ends: &[Point]) -> GpiResult<()> {
@@ -1648,7 +1663,7 @@ impl<'a> Gpi<'a> {
                         if self.path.capturing() {
                             self.path.line(origin, previous, point)?;
                         } else {
-                            self.device_line(previous, point);
+                            self.device_line(previous, point)?;
                         }
                     }
                     previous = point;
@@ -1727,7 +1742,7 @@ impl<'a> Gpi<'a> {
         }
         if style != BoxStyle::Fill {
             for i in 0..N {
-                self.device_line(corners[i], corners[(i + 1) % N]);
+                self.device_line(corners[i], corners[(i + 1) % N])?;
             }
         }
         Ok(())

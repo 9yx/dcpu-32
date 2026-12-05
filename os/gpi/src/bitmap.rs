@@ -91,14 +91,16 @@ impl Gpi<'_> {
         rop: u8,
         compression: Compression,
     ) -> GpiResult<()> {
-        let image = source.map(|ps| Image {
-            pixels: ps.pixels(),
-            printer_pels: ps.surface.printer.map(|(_, pels)| pels),
-            width: ps.width(),
-            height: ps.height(),
-            palette: ps.device_palette(),
-            background: ps.resolve(ps.background()).unwrap(),
-        });
+        let image = source.map(|ps| -> GpiResult<_> {
+            Ok(Image {
+                pixels: ps.pixels(),
+                printer_pels: ps.surface.printer.map(|(_, pels)| pels),
+                width: ps.width(),
+                height: ps.height(),
+                palette: ps.device_palette(),
+                background: ps.resolve_background(ps.background())?,
+            })
+        }).transpose()?;
         self.blit(
             image.map(Source::Surface),
             points,
@@ -186,12 +188,12 @@ impl Gpi<'_> {
             width: self.width(),
             height: self.height(),
             palette,
-            background: self.resolve(self.background())?,
+            background: self.resolve_background(self.background())?,
         };
         self.blit(Some(Source::Surface(image)), points, rop, compression, None)
     }
 
-    fn model_bounds_of_device_pels(&self, device: Rect) -> GpiResult<Rect> {
+    pub(super) fn model_bounds_of_device_pels(&self, device: Rect) -> GpiResult<Rect> {
         let mut corners = [
             Point::new(device.left, device.bottom),
             Point::new(device.left, device.top),
@@ -275,8 +277,7 @@ impl Gpi<'_> {
         } else {
             None
         };
-        let foreground = self.ink();
-        let background = self.resolve(self.background())?;
+        let (foreground, background) = self.paint_colors()?;
         self.include_blt_bounds(dest, model_target, rop)?;
         let visible_pel = |rect: Rect| {
             (rect.bottom..rect.top).any(|y| {
@@ -555,9 +556,8 @@ impl<'a> Bitmap<'a> {
         (&self.bytes, self.palette)
     }
 
-    pub(crate) fn tile(&self, x: i64, y: i64, ink: Rgb) -> Option<Rgb> {
-        let x = x.rem_euclid(i64::from(self.info.width)) as usize;
-        let y = y.rem_euclid(i64::from(self.info.height)) as usize;
+    pub(super) fn pattern_pel(&self, x: u16, y: u16, ink: Rgb) -> Option<Rgb> {
+        let (x, y) = (usize::from(x), usize::from(y));
         let row = &self.bytes[y * self.stride..][..self.stride];
         if self.info.bits == 1 {
             (self.info.index(row, x) != 0).then_some(ink)
@@ -634,6 +634,7 @@ impl Gpi<'_> {
         if let Some(recorder) = self.record_graphics()? {
             return recorder.image(width, height, rows);
         }
+        let (ink, background) = self.paint_colors()?;
         let origin = self.to_device(self.position())?;
         if self.boundary_enabled && self.picking.is_none() {
             let right = origin.x.checked_add(width - 1).ok_or(GpiError::INVALID_PARAMETER)?;
@@ -648,7 +649,6 @@ impl Gpi<'_> {
             left.max(i64::from(clip.left))..(left + i64::from(width)).min(i64::from(clip.right));
         let first = (top + 1 - i64::from(clip.top)).clamp(0, i64::from(height)) as usize;
         let end = (top + 1 - i64::from(clip.bottom)).clamp(0, i64::from(height)) as usize;
-        let ink = self.ink();
         for (row, data) in rows.enumerate().take(end).skip(first) {
             let y = top - row as i64;
             for x in xs.clone() {
@@ -657,7 +657,7 @@ impl Gpi<'_> {
                 if data[col / 8] & (0x80 >> (col % 8)) != 0 {
                     self.plot(p, ink);
                 } else {
-                    self.plot_background(p);
+                    self.plot_background(p, background);
                 }
             }
         }

@@ -117,7 +117,11 @@ impl Gpi<'_> {
         let r = self.state.aperture;
         let low = self.viewport_convert(Point::new(r.left, r.bottom), false)?;
         let high = self.viewport_convert(Point::new(r.right, r.top), false)?;
-        Ok(Rect::new(low.x, low.y, high.x, high.y))
+        // Bitmap correlation includes the upper and right device pels.
+        let inclusive = i32::from(self.surface.selected_bitmap.is_some());
+        Ok(Rect::new(
+            low.x, low.y, high.x.saturating_add(inclusive), high.y.saturating_add(inclusive),
+        ))
     }
 
     pub fn pick_aperture_position(&self) -> Point {

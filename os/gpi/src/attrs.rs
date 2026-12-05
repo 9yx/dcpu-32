@@ -511,7 +511,7 @@ impl Gpi<'_> {
             let mut defaults = 0;
             for (bit, is_default) in [
                 (1, fg == -3),
-                (2, bg == 0),
+                (2, matches!(bg, -3 | 0)),
                 (4, mix == MixMode::Overwrite),
                 (8, back_mix == MixMode::Leave),
                 (CHAR_SET, self.char_set() == 0),

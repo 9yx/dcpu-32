@@ -358,13 +358,23 @@ impl<'a> Gpi<'a> {
     }
 
     pub(super) fn apply_pattern_set(&mut self, id: u8, preserve: bool) -> GpiResult<()> {
-        if id != 0 {
-            self.set_binding(id)?;
-        }
+        self.validate_pattern_set(id)?;
         if preserve {
             self.push_attribute(crate::SavedAttribute::PatternSet(self.state.pattern_set))?;
         }
         self.state.pattern_set = id;
+        Ok(())
+    }
+
+    fn validate_pattern_set(&self, id: u8) -> GpiResult<()> {
+        if id != 0 {
+            if let SetBinding::Font { binding, .. } = self.set_binding(id)? {
+                let font = self.fonts.font(binding.index).ok_or(GpiError::INVALID_HANDLE)?;
+                if font.is_outline() {
+                    return Err(GpiError::UNSUPPORTED);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -373,20 +383,27 @@ impl<'a> Gpi<'a> {
     }
 
     pub(crate) fn set_glyph(&self, id: u8, symbol: u8) -> GpiResult<crate::font::Glyph<'a>> {
+        let (font, glyph) = self.font_set_glyph(id, symbol)?;
+        if font.is_outline() {
+            return Err(GpiError::UNSUPPORTED);
+        }
+        Ok(glyph)
+    }
+
+    pub(super) fn font_set_glyph(
+        &self, id: u8, symbol: u8,
+    ) -> GpiResult<(&'a ImageFont<'a>, crate::font::Glyph<'a>)> {
         let binding = self.binding(id)?;
         let font = self
             .fonts
             .font(binding.index)
             .ok_or(GpiError::INVALID_HANDLE)?;
-        if font.is_outline() {
-            return Err(GpiError::UNSUPPORTED);
-        }
         let page = if binding.code_page == 0 {
             self.query_cp()
         } else {
             binding.code_page
         };
-        Ok(font.encoded_glyph(page, symbol))
+        Ok((font, font.encoded_glyph(page, symbol)))
     }
 
     pub(crate) fn text_code_page(&self) -> u16 {

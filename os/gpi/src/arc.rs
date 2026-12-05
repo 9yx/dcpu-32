@@ -7,9 +7,17 @@ use crate::{
 mod outline;
 
 const ONE: i32 = 1 << 16;
+const QUARTER_ELLIPSE_WEIGHT: i32 = 46_341; // 1 / sqrt(2) in 16.16
 pub(crate) const QUARTER: i32 = 90 * ONE;
 pub(crate) const TURN: i32 = 4 * QUARTER;
 const UNIT: i64 = 1 << 30;
+
+#[derive(Clone, Copy)]
+enum CurveEndpoint {
+    Excluded,
+    Included,
+    Shared,
+}
 
 pub(crate) fn fillet_midpoint(a: Point, b: Point) -> Point {
     let mid = |a: i32, b: i32| ((i64::from(a) + i64::from(b)) / 2) as i32;
@@ -376,7 +384,7 @@ impl Gpi<'_> {
     }
 
     fn curve_piece<F>(
-        &mut self, lo: i32, hi: i32, end: Point, include_end: bool, point: &F,
+        &mut self, lo: i32, hi: i32, end: Point, endpoint: CurveEndpoint, point: &F,
     ) -> GpiResult<()>
     where
         F: Fn(i32) -> GpiResult<Point>,
@@ -390,12 +398,17 @@ impl Gpi<'_> {
             let bend =
                 |x: i32, y: i32, z: i32| (2 * i64::from(y) - i64::from(x) - i64::from(z)).abs();
             if bend(a.x, b.x, c.x) > 1 || bend(a.y, b.y, c.y) > 1 {
-                self.curve_piece(lo, mid, middle, false, point)?;
-                return self.curve_piece(mid, hi, end, include_end, point);
+                let join = match endpoint {
+                    CurveEndpoint::Shared => CurveEndpoint::Shared,
+                    _ => CurveEndpoint::Excluded,
+                };
+                self.curve_piece(lo, mid, middle, join, point)?;
+                return self.curve_piece(mid, hi, end, endpoint, point);
             }
         }
+        let include_end = !matches!(endpoint, CurveEndpoint::Excluded);
         if self.position() != end || include_end {
-            self.line_with_endpoint(end, include_end)?;
+            self.trace_line(end, include_end, matches!(endpoint, CurveEndpoint::Shared))?;
         }
         Ok(())
     }
@@ -412,7 +425,7 @@ impl Gpi<'_> {
         while sweep > 0 {
             let step = sweep.min(QUARTER - angle % QUARTER);
             let end = point(angle + step)?;
-            self.curve_piece(angle, angle + step, end, false, &point)?;
+            self.curve_piece(angle, angle + step, end, CurveEndpoint::Excluded, &point)?;
             sweep -= step;
             angle = (angle + step) % TURN;
         }
@@ -511,13 +524,16 @@ impl Gpi<'_> {
         let middle_offset = sweep(initial, middle);
         let end_offset = middle_offset + sweep(middle, final_angle);
         let mut angle = 0;
-        for (limit, last, include_end) in [(middle_offset, through, false), (end_offset, end, true)] {
+        for (limit, last, endpoint) in [
+            (middle_offset, through, CurveEndpoint::Excluded),
+            (end_offset, end, CurveEndpoint::Included),
+        ] {
             while limit - angle > QUARTER {
                 let next = angle + QUARTER;
-                self.curve_piece(angle, next, point(next)?, false, &point)?;
+                self.curve_piece(angle, next, point(next)?, CurveEndpoint::Excluded, &point)?;
                 angle = next;
             }
-            self.curve_piece(angle, limit, last, include_end, &point)?;
+            self.curve_piece(angle, limit, last, endpoint, &point)?;
             angle = limit;
         }
         Ok(())
@@ -528,10 +544,17 @@ impl Gpi<'_> {
     fn fillet(&mut self, control: Point, end: Point, sharpness: i32) -> GpiResult<()> {
         let start = self.position();
         let world = [start, control, end];
-        if self.path.outline_samples.is_some() && sharpness != 0 {
-            return self.outline_fillet(world, sharpness);
+        if sharpness != 0 {
+            let bitmap = self.surface.selected_bitmap.is_some()
+                && !self.path.capturing()
+                && self.surface.metafile_recorder().is_none();
+            if (self.path.outline_samples.is_some() || bitmap) && self.scan_fillet(world, sharpness)? {
+                return Ok(());
+            }
         }
-        self.curve_piece(0, ONE, end, false, &|t| Ok(fillet_point(world, sharpness, t)))
+        self.curve_piece(0, ONE, end, CurveEndpoint::Shared, &|t| {
+            Ok(fillet_point(world, sharpness, t))
+        })
     }
 
     pub fn poly_fillet(&mut self, points: &[Point]) -> GpiResult<()> {
@@ -545,7 +568,7 @@ impl Gpi<'_> {
             } else {
                 fillet_midpoint(control, end)
             };
-            self.fillet(control, end, ONE)?;
+            self.fillet(control, end, QUARTER_ELLIPSE_WEIGHT)?;
         }
         Ok(())
     }

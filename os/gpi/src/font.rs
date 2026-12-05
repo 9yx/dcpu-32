@@ -611,6 +611,37 @@ impl<'a> Gpi<'a> {
             fixed(slant(xx) - scale_y(sin))?, fixed(slant(xy) + scale_y(cos))?, 0,
             at.x, at.y, 1,
         ]);
+        self.paint_outline_orders(matrix, orders, color, mix, clip, None)
+    }
+
+    pub(super) fn draw_outline_marker(
+        &mut self, point: Point, size: Point, font: &ImageFont<'_>, glyph: &Glyph<'_>,
+    ) -> GpiResult<()> {
+        if self.surface.metafile_recorder().is_some() {
+            return Err(GpiError::UNSUPPORTED);
+        }
+        let orders = glyph.outline.ok_or(INVALID)?;
+        // The baseline is one pel above the lower edge of the marker box.
+        let tx = ((1_i64 << 16) - i64::from(size.x)).div_euclid(1 << 17) as i32;
+        let ty = ((2_i64 << 16) - i64::from(size.y)).div_euclid(1 << 17) as i32;
+        let matrix = MatrixLf([
+            size.x / i32::from(short(font.metrics, 96)), 0, 0,
+            0, size.y / i32::from(short(font.metrics, 76)), 0,
+            point.x.checked_add(tx).ok_or(INVALID)?,
+            point.y.checked_add(ty).ok_or(INVALID)?, 1,
+        ]);
+        let (ink, background) = self.paint_colors()?;
+        let background = (self.back_mix() != crate::MixMode::Leave).then(|| {
+            (Rect::new(0, -i32::from(short(font.metrics, 82)), glyph.advance,
+                i32::from(short(font.metrics, 80))), background)
+        });
+        self.paint_outline_orders(matrix, orders, ink, self.mix(), None, background)
+    }
+
+    fn paint_outline_orders(
+        &mut self, matrix: MatrixLf, orders: &[u8], color: crate::Rgb,
+        mix: crate::MixMode, clip: Option<Rect>, background: Option<(Rect, crate::Rgb)>,
+    ) -> GpiResult<()> {
         let model = self.state.model;
         let placed = matrix.then(model)?;
         let position = self.state.position;
@@ -637,6 +668,14 @@ impl<'a> Gpi<'a> {
                 }
             } else {
                 trace(self)?;
+            }
+            if let Some((rect, color)) = background.filter(|_| saved_path.is_some()) {
+                let corners = [
+                    Point::new(rect.left, rect.bottom), Point::new(rect.right, rect.bottom),
+                    Point::new(rect.right, rect.top), Point::new(rect.left, rect.top),
+                ];
+                let [a, b, c, d] = corners.map(|point| self.to_device(point));
+                self.paint_outline_background([a?, b?, c?, d?], color);
             }
             self.path.rounding_outline = false;
             self.state.model = model;
@@ -916,7 +955,7 @@ impl<'a> Gpi<'a> {
     ) -> GpiResult<()> {
         let (fg, bg, mix, back_mix) = self.character_paint();
         let fg = self.resolve(fg)?;
-        let bg = self.resolve(bg)?;
+        let bg = self.resolve_background(bg)?;
         if self.surface.metafile_recorder().is_some() {
             let layout = font.layout(
                 self.text_code_page(), self.text_baseline(font), self.char_direction(), TextLayout::Draw,

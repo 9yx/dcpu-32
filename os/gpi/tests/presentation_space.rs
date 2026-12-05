@@ -218,7 +218,7 @@ fn static_segment_draw_resets_primitive_attributes_unless_fastchain() {
             segments.draw_segment(2, &mut ps).unwrap();
         }
         assert_eq!(ps.foreground(), if fast { 6 } else { -3 });
-        assert_eq!(ps.background(), if fast { 3 } else { 0 });
+        assert_eq!(ps.background(), if fast { 3 } else { -3 });
         assert_eq!(ps.line_style(), if fast { LineStyle::DashDot } else { LineStyle::Solid });
         assert_eq!(ps.line_width_geom(), if fast { 5 } else { 1 });
         assert_eq!(ps.position(), if fast { pen } else { Point::default() });
@@ -425,7 +425,8 @@ fn metafile_bitmap_uses_the_referenced_color_table() {
 #[test]
 fn recorder_embeds_bitmap_snapshots_before_their_graphics_object() {
     use dcpu32_gpi::bitmap::{Bitmap, BitmapInfo, Compression};
-    use dcpu32_gpi::metafile::{Metafile, Recorder};
+    use dcpu32_gpi::metafile::{Metafile, PlayMetafile, Recorder};
+    use dcpu32_gpi::segments::{DrawMode, SegmentStore};
 
     let red = Rgb::new(255, 0, 0);
     let blue = Rgb::new(0, 0, 255);
@@ -453,8 +454,17 @@ fn recorder_embeds_bitmap_snapshots_before_their_graphics_object() {
     let mut ps = Gpi::new(&mut output, 3, 1, &colors).unwrap();
     ps.set_foreground(-2).unwrap();
     ps.set_background(0).unwrap();
-    met.play(&mut ps, &mut vec![0; 128 * 260 + 108]).unwrap();
-    assert_eq!(ps.pixels(), &[1, 2, 3]);
+    let mut scratch = vec![0; 128 * 260 + 108];
+    let mut segments = SegmentStore::new();
+    let mut request = PlayMetafile {
+        printer: None, options: &[], renumbered_segments: None, description: &mut [], scratch: &mut scratch,
+    };
+    for mode in [DrawMode::Draw, DrawMode::Retain, DrawMode::DrawAndRetain] {
+        ps.erase();
+        segments.set_draw_mode(mode).unwrap();
+        met.play_with_options(&mut ps, &mut segments, &mut request).unwrap();
+        assert_eq!(ps.pixels(), if mode.draws() { &[1, 2, 3] } else { &[0, 0, 0] }, "{mode:?}");
+    }
 }
 
 #[test]
@@ -512,6 +522,7 @@ fn metafile_output_follows_the_hdc_through_disassociation() {
     assert!(dc.close_metafile().is_err());
     dc.destroy(None).unwrap();
     dc.close().unwrap();
+    assert_eq!(&met.bytes()[18..29], &[5, 0x18, 3, 0x0c, 0, 6, 1, 3, 0xaa, 3, 0x52]);
     let mut desc = [0; 16];
     assert_eq!(met.query_description(&mut desc).unwrap(), 11);
     assert_eq!(&desc[..11], b"HDC output\0");
@@ -527,8 +538,8 @@ fn metafile_device_open_and_close_manage_the_document() {
     use dcpu32_gpi::metafile::GraphicsDescriptorInfo;
 
     let mut storage = [0; 832];
-    let mut short = [0; 84];
-    let mut header_only = [0; 128];
+    let mut short = [0; 95];
+    let mut header_only = [0; 96];
     let device = NativeDc::default();
     let mut slot = None;
     let mut dc = NativeDevice::unopened(&device, &mut slot).unwrap();
@@ -1105,7 +1116,7 @@ fn metafile_output_replays_splines_and_widened_paths() {
 fn metafile_spline_capacity_failure_keeps_the_contour_open() {
     use dcpu32_gpi::device::{DeviceOpen, NativeDc, NativeDevice, GPIA_ASSOC, OD_METAFILE, PU_PELS};
 
-    let mut storage = [0; 737];
+    let mut storage = [0; 748];
     let device = NativeDc::default();
     let mut slot = None;
     let mut dc = NativeDevice::unopened(&device, &mut slot).unwrap();
@@ -1170,6 +1181,222 @@ fn metafile_play_options_validate_document_triplets_and_reject_open_segments() {
     assert!(malformed.play_with_options(&mut ps, &mut segments, &mut request).is_err());
     assert_eq!(request.description, b"demo\0\xff\xff\xff");
     assert_eq!(ps.pixels(), &[0]);
+}
+
+#[test]
+fn short_goca_color_survives_retention_conversion_and_metafile_playback() {
+    use dcpu32_gpi::{metafile::{CoordinateFormat, Metafile}, segments::SegmentStore};
+
+    let colors = [Rgb::BLACK, Rgb::new(0, 0, 255), Rgb::new(255, 0, 0)];
+    let short = [0x0a, 2, 0x81, 4, 3, 0, 0, 0];
+    let mut surface = [0; 5];
+    let mut ps = Gpi::new(&mut surface, 5, 1, &colors).unwrap();
+    let mut store = SegmentStore::new();
+    let mut consumed = 0;
+    store.open(1).unwrap();
+    store.put_data(CoordinateFormat::PcShort, &short, &mut consumed, &mut ps).unwrap();
+    assert_eq!(consumed, short.len());
+    store.close().unwrap();
+    store.draw_segment(1, &mut ps).unwrap();
+    assert_eq!(ps.pixels(), &[2, 2, 2, 2, 0]);
+
+    let mut wide = [0; 12];
+    assert_eq!(store.get_data(1, &mut 0, &mut Some(CoordinateFormat::PcLong), &mut wide), Ok(12));
+    assert_eq!(wide, [0x0a, 2, 0x81, 8, 3, 0, 0, 0, 0, 0, 0, 0]);
+
+    let mut bytes = Vec::new();
+    append_met_field(&mut bytes, 0xa8a8, &[]);
+    append_met_field(&mut bytes, 0xa8bb, &[]);
+    append_met_field(&mut bytes, 0xeebb, &wide);
+    append_met_field(&mut bytes, 0xa9bb, &[]);
+    append_met_field(&mut bytes, 0xa9a8, &[]);
+    let met = Metafile::load(&mut bytes).unwrap();
+    ps.erase();
+    ps.set_position(Point::default()).unwrap();
+    met.play(&mut ps, &mut [0; 16]).unwrap();
+    assert_eq!(ps.pixels(), &[2, 2, 2, 2, 0]);
+}
+
+#[test]
+fn color_setters_preserve_indices_until_drawing_or_segment_encoding() {
+    use dcpu32_gpi::{
+        metafile::CoordinateFormat::PcShort, segments::{DrawMode, SegmentStore}, GpiError,
+    };
+
+    let blue = Rgb::new(0, 0, 255);
+    let mut surface = [0; 9];
+    let system_blue = Rgb::new(0, 0, 127);
+    let colors = [Rgb::BLACK, Rgb::WHITE, blue, system_blue];
+    let mut ps = Gpi::new(&mut surface, 3, 3, &colors).unwrap();
+    assert_eq!(ps.background(), -3);
+    ps.set_foreground(-26).unwrap();
+    assert_eq!(ps.foreground(), -26);
+    assert_eq!(ps.set_foreground(-27), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.foreground(), -26);
+    assert_eq!(ps.query_rgb_color(0, -26), Ok(system_blue));
+    ps.set_pel_at(Point::default()).unwrap();
+    assert_eq!(ps.pel_at(Point::default()), Ok(system_blue));
+    ps.set_foreground(-6).unwrap();
+    assert_eq!(ps.set_pel_at(Point::default()), Err(GpiError::INVALID_COLOR));
+
+    ps.set_foreground(0xffffff).unwrap();
+    assert_eq!(ps.foreground(), 0xffffff);
+    assert_eq!(ps.set_foreground(0x1000000), Err(GpiError::INVALID_COLOR));
+    ps.set_foreground(-2).unwrap();
+    ps.set_background(767).unwrap();
+    assert_eq!(ps.background(), 767);
+    assert_eq!(ps.line(Point::new(2, 0)), Err(GpiError::INVALID_COLOR));
+    ps.set_logical_color(0, blue).unwrap();
+    ps.set_background(-3).unwrap();
+    assert_eq!(ps.background(), -3);
+    ps.set_back_mix(2);
+    ps.image(0, 1, 1, &[0]).unwrap();
+    assert_eq!(ps.pel_at(Point::default()), Ok(blue));
+
+    let mut store = SegmentStore::new();
+    store.open(1).unwrap();
+    store.set_color(&mut ps, 0x1000000, false).unwrap();
+    store.set_color(&mut ps, 767, true).unwrap();
+    assert_eq!(store.set_color(&mut ps, -6, false), Err(GpiError::INVALID_COLOR));
+    store.close().unwrap();
+    let mut bytes = [0; 12];
+    assert_eq!(store.get_data(1, &mut 0, &mut Some(PcShort), &mut bytes), Ok(12));
+    assert_eq!(bytes, [0xa6, 4, 0, 0, 0, 0, 0xa7, 4, 0, 0xff, 2, 0]);
+    store.draw_segment(1, &mut ps).unwrap();
+    assert_eq!((ps.foreground(), ps.background()), (0, 767));
+    assert_eq!(ps.set_pel_at(Point::default()), Err(GpiError::INVALID_COLOR));
+
+    store.set_initial_segment_attr(dcpu32_gpi::segments::SegmentAttr::Dynamic, false);
+    store.set_draw_mode(DrawMode::DrawAndRetain).unwrap();
+    store.open(2).unwrap();
+    assert_eq!(store.set_color(&mut ps, 0x1000000, false), Err(GpiError::INVALID_COLOR));
+    assert_eq!(store.set_color(&mut ps, -6, false), Err(GpiError::INVALID_COLOR));
+    assert_eq!(store.element_pointer(), 0);
+    store.set_color(&mut ps, 767, false).unwrap();
+    assert_eq!(ps.foreground(), 767);
+    store.close().unwrap();
+}
+
+#[test]
+fn goca_color_orders_map_system_colors_and_restore_saved_foreground() {
+    use dcpu32_gpi::{
+        metafile::CoordinateFormat::PcShort, segments::SegmentStore, GpiError,
+    };
+
+    let mut surface = [0];
+    let mut ps = Gpi::new(&mut surface, 1, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    let mut store = SegmentStore::new();
+    let mut consumed = 0;
+    for (code, index) in [-3, 1, 2, 3, 4, 5, 6, 7, 0, -4, -5].into_iter().enumerate() {
+        let short = [0x0a, code as u8];
+        SegmentStore::new().put_data(PcShort, &short, &mut consumed, &mut ps).unwrap();
+        assert_eq!(ps.foreground(), index);
+        assert_eq!(consumed, 2);
+    }
+
+    store.put_data(PcShort, &[0x4a, 2], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), 2);
+    store.put_data(PcShort, &[0x3f, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), -5);
+    store.put_data(PcShort, &[0x26, 2, 9, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), 9);
+    store.put_data(PcShort, &[0x66, 2, 9, 0xff], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), -4);
+    let background = ps.background();
+    store.put_data(PcShort, &[0x0b, 2, 0x4b, 8, 0x3f, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(consumed, 6);
+    assert_eq!(ps.background(), background);
+    assert_eq!(ps.foreground(), 9);
+    store.put_data(PcShort, &[0x66, 2, 0xff, 2], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), 767);
+    assert_eq!(ps.line(Point::new(1, 0)), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.pixels(), &[0]);
+    store.put_data(PcShort, &[0x3f, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.foreground(), 9);
+
+    store.put_data(PcShort, &[0x0a, 11, 0x4a, 2, 0x3f, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(consumed, 6);
+    assert_eq!(ps.foreground(), 0xff0b);
+    assert_eq!(ps.set_pel_at(Point::default()), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.marker(Point::default()), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.draw_box(Point::new(1, 1), BoxStyle::Fill), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.pixels(), &[0]);
+    ps.set_foreground(-2).unwrap();
+    ps.set_pel_at(Point::default()).unwrap();
+    assert_eq!(ps.pixels(), &[1]);
+}
+
+#[test]
+fn goca_background_is_checked_at_rasterization_and_survives_pop() {
+    use dcpu32_gpi::{
+        bitmap::Compression, metafile::CoordinateFormat::PcShort, segments::SegmentStore, GpiError,
+    };
+
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 9];
+    let mut ps = Gpi::new(&mut surface, 3, 3, &colors).unwrap();
+    let mut store = SegmentStore::new();
+    let mut consumed = 0;
+    ps.set_foreground(-2).unwrap();
+    store.put_data(PcShort, &[0xe7, 4, 0, 0xff, 2, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(consumed, 6);
+    assert_eq!(ps.background(), 767);
+    assert_eq!(ps.line(Point::new(2, 0)), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.set_pel_at(Point::default()), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.image(0, 1, 1, &[0x80]), Err(GpiError::INVALID_COLOR));
+    assert_eq!(ps.pixels(), &[0; 9]);
+
+    let mut target = [0; 9];
+    let mut dst = Gpi::new(&mut target, 3, 3, &colors).unwrap();
+    let copy = [Point::default(), Point::new(2, 2), Point::default()];
+    assert_eq!(
+        dst.bit_blt(Some(&ps), &copy, 0xcc, Compression::Ignore),
+        Err(GpiError::INVALID_COLOR),
+    );
+    store.put_data(PcShort, &[0x3f, 0], &mut consumed, &mut ps).unwrap();
+    assert_eq!(ps.background(), -3);
+    ps.line(Point::new(2, 0)).unwrap();
+    assert_eq!(ps.pel_at(Point::new(1, 0)), Ok(Rgb::WHITE));
+
+    let orders = [0xa7, 4, 0, 0xff, 2, 0, 0xe7, 4, 0, 0, 0, 0, 0x3f, 0];
+    store.put_data(PcShort, &orders, &mut consumed, &mut ps).unwrap();
+    assert_eq!(consumed, orders.len());
+    assert_eq!(ps.background(), 767);
+}
+
+#[test]
+fn metafile_rerecording_preserves_deferred_color_indices() {
+    use dcpu32_gpi::{
+        device::{DeviceOpen, NativeDc, NativeDevice, GPIA_ASSOC, OD_METAFILE, PU_PELS},
+        metafile::CoordinateFormat::PcShort,
+        segments::SegmentStore,
+    };
+
+    let mut storage = [0; 1024];
+    let device = NativeDc::default();
+    let mut slot = None;
+    let mut dc = NativeDevice::unopened(&device, &mut slot).unwrap();
+    let size = Point::new(4, 1);
+    dc.open(OD_METAFILE, &mut DeviceOpen { pixels: Some(&mut storage), size, colors: &[] }).unwrap();
+    let ps = dc.create(size, GPIA_ASSOC | PU_PELS).unwrap();
+    let orders = [
+        0x0a, 9, 0x66, 2, 0xff, 2, 0xe7, 4, 0, 0xff, 2, 0, 0x3f, 0, 0x3f, 0,
+        0x81, 4, 3, 0, 0, 0,
+    ];
+    let mut consumed = 0;
+    SegmentStore::new().put_data(PcShort, &orders, &mut consumed, ps).unwrap();
+    assert_eq!(consumed, orders.len());
+    dc.destroy(None).unwrap();
+    dc.close().unwrap();
+    let met = dc.close_metafile().unwrap();
+    assert!(met.bytes().windows(6).any(|bytes| bytes == [0xe6, 4, 0, 0xff, 2, 0]));
+    assert!(met.bytes().windows(6).any(|bytes| bytes == [0xe7, 4, 0, 0xff, 2, 0]));
+    let mut surface = [0; 4];
+    let mut ps = Gpi::new(&mut surface, 4, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    met.play(&mut ps, &mut [0; 256]).unwrap();
+    assert_eq!(ps.foreground(), -4);
+    assert_eq!(ps.background(), -3);
+    assert_eq!(ps.pel_at(Point::new(2, 0)), Ok(Rgb::WHITE));
 }
 
 #[test]
@@ -1375,6 +1602,62 @@ fn metafile_graphics_descriptor_sets_display_control() {
         assert_eq!(ps.pixels(), &[0, enabled as u8, enabled as u8, enabled as u8, 0]);
         assert_eq!(ps.position(), Point::new(3, 0));
         assert_eq!(ps.query_draw_control(DCTL_DISPLAY), Ok(enabled));
+    }
+}
+
+#[test]
+fn metafile_skips_unknown_fields_and_defaults_without_joining_interrupted_data() {
+    use dcpu32_gpi::metafile::Metafile;
+
+    let data = [
+        0x70, 0x0e, 0, 0, 0, 0, 0x70, 0, 0, 24, 0, 0, 0, 0, 0, 0,
+        0xa6, 4, 0, 2, 0, 0,
+        0x21, 4, 10, 0, 49, 0,
+        0x3e, 0,
+        0xfe, 0xff, 0, 0,
+        0x81, 4, 30, 0, 49, 0,
+    ];
+    let descriptor = [
+        0xf7, 7, 0xb0, 0, 0, 0x23, 1, 1, 9,
+        0x21, 7, 8, 0xe0, 0, 0x8f, 0, 5, 4,
+        0x21, 4, 0x7f, 0, 0, 0x8f,
+        0x21, 0,
+        0xf5, 2, 0x12, 0x34,
+    ];
+    let red = Rgb::new(255, 0, 0);
+    let colors = [Rgb::BLACK, Rgb::WHITE, red];
+    for (split, separator, valid, end, pel) in [
+        (25, None, true, Point::new(30, 49), red),
+        (0, Some(0xfafa), true, Point::default(), Rgb::BLACK),
+        (8, Some(0xfafa), false, Point::default(), Rgb::BLACK),
+        (16, Some(0xfafa), true, Point::default(), Rgb::BLACK),
+        (25, Some(0xeeee), true, Point::default(), Rgb::BLACK),
+        (25, Some(0xab77), true, Point::default(), Rgb::BLACK),
+        (28, Some(0xfafa), true, Point::new(10, 49), Rgb::BLACK),
+        (39, Some(0xfafa), true, Point::new(10, 49), Rgb::BLACK),
+        (40, Some(0xfafa), true, Point::new(30, 49), red),
+    ] {
+        let mut bytes = Vec::new();
+        append_met_field(&mut bytes, 0xa8a8, b"00000001\0\0");
+        append_met_field(&mut bytes, 0xfafa, b"opaque");
+        append_met_field(&mut bytes, 0xa8bb, b"00000002");
+        append_met_field(&mut bytes, 0xa6bb, &descriptor);
+        append_met_field(&mut bytes, 0xeebb, &data[..split]);
+        if let Some(kind) = separator {
+            append_met_field(&mut bytes, kind, b"ignored");
+        }
+        if split != data.len() {
+            append_met_field(&mut bytes, 0xeebb, &data[split..]);
+        }
+        append_met_field(&mut bytes, 0xa9bb, b"00000002");
+        append_met_field(&mut bytes, 0xa9a8, b"00000001");
+        let metafile = Metafile::load(&mut bytes).unwrap();
+        let mut pixels = [0; 64 * 64];
+        let mut ps = Gpi::new(&mut pixels, 64, 64, &colors).unwrap();
+        ps.set_logical_color(2, red).unwrap();
+        assert_eq!(metafile.play(&mut ps, &mut [0; 64]).is_ok(), valid, "split {split}");
+        assert_eq!(ps.pel_at(Point::new(18, 49)), Ok(pel), "split {split}");
+        assert_eq!(ps.position(), end, "split {split}");
     }
 }
 
@@ -1662,6 +1945,67 @@ fn metafile_retains_named_segments_in_the_requested_mode() {
             ps.erase();
             segments.draw_segment(7, &mut ps).unwrap();
             assert_eq!(ps.pel_at(Point::new(2, 0)), Ok(Rgb::WHITE));
+        }
+    }
+}
+
+#[test]
+fn metafile_retains_complete_commands_from_an_interrupted_segment() {
+    use dcpu32_gpi::metafile::{Metafile, PlayMetafile};
+    use dcpu32_gpi::segments::{DrawMode, SegmentStore};
+
+    let orders = [
+        0xa6, 4, 0, 2, 0, 0,
+        0x21, 4, 1, 0, 0, 0,
+        0x3e, 0,
+        0xfe, 0xff, 0, 0,
+        0x81, 4, 3, 0, 0, 0,
+    ];
+    let canonical = [&orders[..12], &orders[14..]].concat();
+    for mode in [DrawMode::Retain, DrawMode::DrawAndRetain] {
+        for chained in [false, true] {
+            for (cut, length) in [(0, 0), (3, 0), (9, 6), (13, 12), (17, 12), (23, 16), (24, 22)] {
+                let mut data = vec![0x70, 0x0e, 0, 0, 0, 1, 0x51, 0, 0, 24, 0, 0, 0, 0, 0, 0];
+                if !chained {
+                    data[7] = 0x80;
+                }
+                data.extend_from_slice(&orders[..cut]);
+                let mut bytes = Vec::new();
+                append_met_field(&mut bytes, 0xa8a8, b"00000001\0\0");
+                append_met_field(&mut bytes, 0xa8bb, b"00000002");
+                append_met_field(&mut bytes, 0xa6bb, &[0xf7, 7, 0xb0, 0, 0, 0x23, 1, 1, 4]);
+                append_met_field(&mut bytes, 0xeebb, &data);
+                append_met_field(&mut bytes, 0xfafa, b"gap");
+                append_met_field(&mut bytes, 0xeebb, &orders[cut..]);
+                append_met_field(&mut bytes, 0xa9bb, b"00000002");
+                append_met_field(&mut bytes, 0xa9a8, b"00000001");
+
+                let mut backing = vec![0; length];
+                let mut segments = SegmentStore::new();
+                segments.provide_metafile_storage(&mut backing);
+                segments.set_draw_mode(mode).unwrap();
+                let mut pixels = [0; 5];
+                let mut ps = Gpi::new(&mut pixels, 5, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+                ps.set_logical_color(2, Rgb::WHITE).unwrap();
+                let mut request = PlayMetafile {
+                    printer: None, options: &[], renumbered_segments: None,
+                    description: &mut [], scratch: &mut [0; 96],
+                };
+                Metafile::load(&mut bytes).unwrap().play_with_options(&mut ps, &mut segments, &mut request).unwrap();
+                bytes.fill(0);
+
+                assert_eq!(segments.segment_names(1, 16).collect::<Vec<_>>(), [1]);
+                assert_eq!(segments.native_segment_length(1), Ok(length as i32));
+                let mut exported = [0; 32];
+                let written = segments.get_data(1, &mut 0, &mut None, &mut exported).unwrap();
+                assert_eq!(&exported[..written], &canonical[..length]);
+                let fills = cut == orders.len();
+                let drawn = if fills && mode.draws() && chained { Rgb::WHITE } else { Rgb::BLACK };
+                assert_eq!(ps.pel_at(Point::new(2, 0)), Ok(drawn));
+                ps.erase();
+                segments.draw_segment(1, &mut ps).unwrap();
+                assert_eq!(ps.pel_at(Point::new(2, 0)), Ok(if fills { Rgb::WHITE } else { Rgb::BLACK }));
+            }
         }
     }
 }
@@ -2322,6 +2666,221 @@ fn fillet_sharpness_controls_the_midpoint_and_joins_follow_the_control_polygon()
         .unwrap();
     assert_eq!(ps.pel_at(Point::new(8, 12)).unwrap(), Rgb::WHITE);
     assert_eq!(ps.position(), pair[1]);
+}
+
+#[test]
+fn smooth_fillet_uses_quarter_ellipse_geometry() {
+    use dcpu32_gpi::{segments::SegmentStore, DCTL_BOUNDARY, DCTL_DISPLAY};
+    let segments = SegmentStore::new();
+    let mut pixels = [0; 4];
+    let mut ps = Gpi::new(&mut pixels, 2, 2, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    ps.set_draw_control(&segments, DCTL_BOUNDARY, 1).unwrap();
+    ps.set_draw_control(&segments, DCTL_DISPLAY, 0).unwrap();
+
+    for (height, smooth_max, sharp_max) in [(8, 3, 4), (16, 7, 8), (10_000, 4142, 5000)] {
+        let points = [Point::new(8, height), Point::new(16, 0)];
+        ps.set_position(Point::default()).unwrap();
+        ps.poly_fillet(&points).unwrap();
+        assert_eq!(ps.query_boundary_data(), Ok(Rect::new(0, 0, 16, smooth_max)));
+        assert_eq!(ps.position(), points[1]);
+
+        ps.reset_boundary_data().unwrap();
+        ps.set_position(Point::default()).unwrap();
+        ps.poly_fillet_sharp(&points, &[1 << 16]).unwrap();
+        assert_eq!(ps.query_boundary_data(), Ok(Rect::new(0, 0, 16, sharp_max)));
+        assert_eq!(ps.position(), points[1]);
+        ps.reset_boundary_data().unwrap();
+    }
+}
+
+#[test]
+fn fillets_draw_the_final_pel_and_share_joints_until_the_pen_moves() {
+    let mut surface = [0; 17 * 9];
+    let mut ps = Gpi::new(&mut surface, 17, 9, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    let start = Point::default();
+    let end = Point::new(16, 0);
+    let joint = Point::new(8, 8);
+    let control_a = Point::new(4, 8);
+    let control_b = Point::new(12, 8);
+    ps.set_mix(MixMode::Xor).unwrap();
+    ps.poly_fillet(&[control_a, control_b, end]).unwrap();
+    assert_eq!(ps.pel_at(end), Ok(Rgb::WHITE));
+    assert_eq!(ps.pel_at(joint), Ok(Rgb::WHITE));
+
+    #[derive(Clone, Copy, Debug)]
+    enum Primitive {
+        Line,
+        Smooth,
+        Sharp,
+    }
+    use Primitive::{Line, Sharp, Smooth};
+    let draw = |ps: &mut Gpi<'_>, primitive, control, end| match primitive {
+        Line => ps.line(end),
+        Smooth => ps.poly_fillet(&[control, end]),
+        Sharp => ps.poly_fillet_sharp(&[control, end], &[1 << 16]),
+    };
+    for (first, second, move_pen) in [
+        (Smooth, Smooth, false),
+        (Smooth, Smooth, true),
+        (Sharp, Sharp, false),
+        (Sharp, Sharp, true),
+        (Line, Smooth, false),
+        (Smooth, Line, false),
+    ] {
+        ps.erase();
+        ps.set_position(start).unwrap();
+        draw(&mut ps, first, control_a, joint).unwrap();
+        if move_pen {
+            ps.set_position(joint).unwrap();
+        }
+        draw(&mut ps, second, control_b, end).unwrap();
+        let expected = if move_pen { Rgb::BLACK } else { Rgb::WHITE };
+        assert_eq!(ps.pel_at(end), Ok(Rgb::WHITE), "{first:?} to {second:?}");
+        assert_eq!(ps.pel_at(joint), Ok(expected), "{first:?} to {second:?}");
+    }
+}
+
+#[test]
+fn bitmap_fillets_match_ega_coverage_and_line_styles() {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::PU_PELS, metafile::CoordinateFormat::PcShort,
+        segments::SegmentStore, LineStyle, DCTL_CORRELATE,
+    };
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 18 * 8];
+    let mut raster = [0; 12 * 8];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut segments = SegmentStore::new();
+    let mut ps = Gpi::new_memory(&mut surface, 18, 8, &colors).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 18, height: 8, bits: 4 }, None, &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut segments, Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+
+    let rows = |ps: &Gpi<'_>| -> [u32; 5] {
+        core::array::from_fn(|y| (0..18).fold(0, |row, x| {
+            row | (u32::from(ps.pel_at(Point::new(x, y as i32)) == Ok(Rgb::WHITE)) << x)
+        }))
+    };
+    let points = [Point::new(8, 8), Point::new(16, 0)];
+    let solid = [0x10001, 0x8002, 0x701c, 0xfe0, 0];
+    // Each bit denotes an inked pel in the corresponding EGA scanline.
+    for (style, sharp, mask) in [
+        (LineStyle::Solid, false, solid),
+        (LineStyle::Solid, true, [0x10001, 0x8002, 0x600c, 0x1830, 0x7c0]),
+        (LineStyle::Dot, false, [0x1, 0x2, 0x7000, 0x1e0, 0]),
+        (LineStyle::ShortDash, false, [0x10001, 0x8002, 0x701c, 0, 0]),
+        (LineStyle::Alternate, false, [0x10001, 0, 0x5014, 0x540, 0]),
+        (LineStyle::Invisible, false, [0; 5]),
+    ] {
+        ps.erase();
+        ps.set_line_style(style).unwrap();
+        ps.set_position(Point::default()).unwrap();
+        if sharp {
+            ps.poly_fillet_sharp(&points, &[1 << 16]).unwrap();
+        } else {
+            ps.poly_fillet(&points).unwrap();
+        }
+        assert_eq!(rows(&ps), mask, "{style:?}, sharp {sharp}");
+        assert_eq!(ps.position(), points[1]);
+    }
+
+    ps.erase();
+    ps.set_line_style(LineStyle::Solid).unwrap();
+    ps.set_position(Point::default()).unwrap();
+    let orders = [0x85, 8, 8, 0, 8, 0, 16, 0, 0, 0];
+    segments.put_data(PcShort, &orders, &mut 0, &mut ps).unwrap();
+    assert_eq!(rows(&ps), solid);
+
+    ps.erase();
+    ps.set_clip(Rect::new(0, 0, 9, 8)).unwrap();
+    ps.set_draw_control(&segments, DCTL_CORRELATE, 1).unwrap();
+    ps.set_pick_aperture_size(2, Some(Point::new(1, 1))).unwrap();
+    for (pel, status) in [(Point::new(5, 3), 2), (points[1], 1)] {
+        ps.set_position(Point::default()).unwrap();
+        ps.set_pick_aperture_position(pel).unwrap();
+        assert_eq!(ps.draw_status(|ps| ps.poly_fillet(&points)), Ok(status));
+    }
+    ps.reset_clip(Rect::new(0, 0, 18, 8)).unwrap();
+    assert_eq!(rows(&ps), solid.map(|mask| mask & 0x1ff));
+}
+
+#[test]
+fn bitmap_fillet_bounds_inverse_map_the_unclipped_device_rectangle() {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::PU_PELS, segments::SegmentStore, transform::MatrixMode,
+        GpiError, DCTL_BOUNDARY,
+    };
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 18 * 12];
+    let mut raster = [0; 12 * 12];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut segments = SegmentStore::new();
+    let mut ps = Gpi::new_memory(&mut surface, 18, 12, &colors).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 18, height: 12, bits: 4 }, None, &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut segments, Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+
+    let points = [Point::new(8, 8), Point::new(16, 0)];
+    let shear = [32768, 32768, 0, 0, 65536, 0, 4, 0, 1];
+    let expected = [
+        (4, 0), (4, 1), (5, 2), (5, 3), (6, 4), (6, 5), (7, 6), (8, 7),
+        (9, 8), (12, 8), (10, 9), (11, 9),
+    ];
+    let pels = |ps: &Gpi<'_>| {
+        (0..12).flat_map(|y| (0..18).map(move |x| (x, y)))
+            .filter(|&(x, y)| ps.pel_at(Point::new(x, y)) == Ok(Rgb::WHITE))
+            .collect::<Vec<_>>()
+    };
+    ps.set_draw_control(&segments, DCTL_BOUNDARY, 1).unwrap();
+    for (model, view, bounds) in [
+        (&shear[..], &[][..], Rect::new(4, 0, 12, 9)),
+        (&[][..], &shear[..], Rect::new(0, -8, 16, 9)),
+    ] {
+        ps.erase();
+        ps.set_model_transform(model, MatrixMode::Replace).unwrap();
+        ps.set_default_view(view, MatrixMode::Replace).unwrap();
+        ps.reset_boundary_data().unwrap();
+        ps.set_position(Point::default()).unwrap();
+        ps.poly_fillet(&points).unwrap();
+        assert_eq!(ps.query_boundary_data(), Ok(bounds));
+        ps.set_model_transform(&[], MatrixMode::Replace).unwrap();
+        ps.set_default_view(&[], MatrixMode::Replace).unwrap();
+        assert_eq!(pels(&ps), expected);
+    }
+
+    ps.erase();
+    ps.reset_clip(Rect::new(0, 10, 18, 12)).unwrap();
+    ps.set_default_view(&shear, MatrixMode::Replace).unwrap();
+    ps.reset_boundary_data().unwrap();
+    ps.set_position(Point::default()).unwrap();
+    ps.poly_fillet(&points).unwrap();
+    assert_eq!(ps.query_boundary_data(), Ok(Rect::new(0, -8, 16, 9)));
+    ps.set_default_view(&[], MatrixMode::Replace).unwrap();
+    ps.reset_clip(Rect::new(0, 0, 18, 12)).unwrap();
+    assert!(pels(&ps).is_empty());
+
+    let singular = [65536, 0, 0, 0, 0, 0, 0, 5, 1];
+    ps.set_default_view(&singular, MatrixMode::Replace).unwrap();
+    ps.reset_boundary_data().unwrap();
+    let empty = ps.query_boundary_data().unwrap();
+    ps.set_position(Point::default()).unwrap();
+    assert_eq!(ps.poly_fillet(&points), Err(GpiError::INVALID_PARAMETER));
+    assert_eq!(ps.query_boundary_data(), Ok(empty));
+    assert_eq!(ps.position(), Point::default());
+    ps.set_default_view(&[], MatrixMode::Replace).unwrap();
+    assert!(pels(&ps).is_empty());
+
+    ps.set_draw_control(&segments, DCTL_BOUNDARY, 0).unwrap();
+    ps.set_default_view(&singular, MatrixMode::Replace).unwrap();
+    ps.poly_fillet(&points).unwrap();
+    ps.set_default_view(&[], MatrixMode::Replace).unwrap();
+    assert_eq!(pels(&ps), (0..=16).map(|x| (x, 5)).collect::<Vec<_>>());
 }
 
 #[test]
@@ -3681,7 +4240,7 @@ fn gre_entry6_sets_colors_and_mix_and_restores_each_default() {
     for (attr, value) in [(1, -3), (2, -3), (3, 0), (4, 0)] {
         assert_eq!(entry(&mut ps, attr, value, 1, 0, 0x4219), Ok(1));
     }
-    assert_eq!((ps.foreground(), ps.background()), (-3, 0));
+    assert_eq!((ps.foreground(), ps.background()), (-3, -3));
     assert_eq!(
         (ps.mix(), ps.back_mix()),
         (MixMode::Overwrite, MixMode::Leave)
@@ -3694,7 +4253,7 @@ fn gre_entry6_sets_colors_and_mix_and_restores_each_default() {
         entry(&mut ps, 2, -2, 0, 1, 0x4219),
         Err(GpiError::INVALID_PARAMETER)
     );
-    assert_eq!((ps.background(), ps.mix()), (0, MixMode::Overwrite));
+    assert_eq!((ps.background(), ps.mix()), (-3, MixMode::Overwrite));
 }
 
 #[test]
@@ -3986,6 +4545,78 @@ fn pick_aperture_keeps_page_center_and_converts_default_cell_extent() {
     assert!(ps.set_pick_aperture_size(2, None).is_err());
     assert_eq!(ps.pick_aperture_size(), Point::new(5, 5));
     assert_eq!(ps.pick_aperture_position(), Point::new(3, -1));
+}
+
+#[test]
+fn bitmap_pick_apertures_include_the_upper_and_right_device_pels() {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::PU_PELS,
+        segments::{Element, PointOrderStorage, SegmentAttr, SegmentStore},
+        DCTL_CORRELATE, DCTL_DISPLAY,
+    };
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 18 * 8];
+    let mut raster = [0; 12 * 8];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut segments = SegmentStore::new();
+    let mut ps = Gpi::new_memory(&mut surface, 18, 8, &colors).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 18, height: 8, bits: 4 }, None, &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut segments, Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_draw_control(&segments, DCTL_CORRELATE, 1).unwrap();
+    ps.set_draw_control(&segments, DCTL_DISPLAY, 0).unwrap();
+
+    let pel = Point::new(8, 4);
+    for (size, center, status) in [
+        (Point::new(1, 1), Point::new(7, 3), 2),
+        (Point::new(1, 1), Point::new(6, 3), 1),
+        (Point::new(0, 0), pel, 2),
+        (Point::new(0, 0), Point::new(7, 4), 1),
+        (Point::new(3, 3), Point::new(6, 2), 2),
+        (Point::new(3, 3), Point::new(10, 5), 1),
+    ] {
+        ps.set_pick_aperture_size(2, Some(size)).unwrap();
+        ps.set_pick_aperture_position(center).unwrap();
+        assert_eq!(ps.pick_aperture_size(), size);
+        assert_eq!(ps.pick_aperture_position(), center);
+        assert_eq!(ps.draw_status(|ps| ps.set_pel_at(pel)), Ok(status));
+    }
+
+    ps.set_page_viewport(Rect::new(0, 0, 9, 4)).unwrap();
+    ps.set_pick_aperture_size(2, Some(Point::default())).unwrap();
+    for (center, status) in [(Point::new(9, 5), 2), (Point::new(10, 5), 1)] {
+        ps.set_pick_aperture_position(center).unwrap();
+        assert_eq!(ps.draw_status(|ps| ps.set_pel_at(pel)), Ok(status));
+    }
+    ps.set_page_viewport(Rect::new(0, 0, 18, 8)).unwrap();
+
+    ps.set_draw_control(&segments, DCTL_CORRELATE, 0).unwrap();
+    let mut fillet_bytes = [0; 18];
+    segments.set_initial_segment_attr(SegmentAttr::Dynamic, false);
+    segments.set_initial_segment_attr(SegmentAttr::Detectable, true);
+    segments.open(1).unwrap();
+    segments.record(Element::Tag(32)).unwrap();
+    segments.record(Element::Move(Point::default())).unwrap();
+    segments.poly_fillet(
+        &mut ps, &[Point::new(8, 8), Point::new(16, 0)],
+        Some(&mut PointOrderStorage { bytes: Some(&mut fillet_bytes) }),
+    ).unwrap();
+    segments.close().unwrap();
+    for (size, center, hits) in [
+        (Point::new(1, 1), Point::new(8, 2), 1),
+        (Point::new(1, 1), Point::new(8, 1), 0),
+        (Point::new(0, 0), Point::new(8, 3), 1),
+        (Point::new(0, 0), Point::new(8, 2), 0),
+    ] {
+        ps.set_pick_aperture_size(2, Some(size)).unwrap();
+        let mut pairs = [[0; 2]];
+        assert_eq!(segments.correlate_segment(1, 1, center, 1, 1, &mut pairs, &mut ps), Ok(hits));
+        if hits == 1 {
+            assert_eq!(pairs, [[1, 32]]);
+        }
+    }
 }
 
 #[test]
@@ -4679,6 +5310,8 @@ fn retained_fillets_keep_tangency_across_goca_order_boundaries() {
     let mut ps = Gpi::new(&mut retained, WIDTH as u32, 16, &palette).unwrap();
     expected.set_foreground(-2).unwrap();
     ps.set_foreground(-2).unwrap();
+    expected.set_mix(MixMode::Xor).unwrap();
+    ps.set_mix(MixMode::Xor).unwrap();
     expected.poly_fillet(&points).unwrap();
     let mut bytes = [0; 268];
     let mut short = [0; 134];
@@ -5401,7 +6034,7 @@ fn preserved_paint_round_trips_with_model_and_restores_called_segments() {
     store.line_to(&mut ps, Point::new(2, 1)).unwrap();
     store.close().unwrap();
     assert_eq!(store.get_data(1, &mut 0, &mut None, &mut stream), Ok(96));
-    assert_eq!(&stream[..16], &[0xe6, 4, 0x40, 1, 0, 0, 0xe7, 4, 0x40, 2, 0, 0, 0x4c, 4, 0x4d, 2]);
+    assert_eq!(&stream[..16], &[0xe6, 4, 1, 1, 0, 0, 0xe7, 4, 1, 2, 0, 0, 0x4c, 4, 0x4d, 2]);
     assert_eq!(stream[16], 0x64);
     assert_eq!(&stream[66..76], &[0x3f, 0].repeat(5));
 
@@ -5542,6 +6175,110 @@ fn preserved_position_round_trips_and_restores_before_relative_drawing() {
     assert_eq!(ps.position(), Point::new(2, 0));
     assert_eq!(ps.pixels(), &[0, 1, 1, 0, 0]);
     assert!(ps.pop_attributes(1).is_err());
+}
+
+#[test]
+fn ega_builtin_patterns_match_os2_masks_and_reference_point() {
+    use dcpu32_gpi::{bitmap::BitmapInfo, device::PU_PELS, segments::SegmentStore};
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 16 * 16];
+    let mut raster = [0; 8 * 16];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut ps = Gpi::new_memory(&mut surface, 16, 16, &colors).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 16, height: 16, bits: 4 }, None, &mut raster, &mut palette,
+    ).unwrap());
+    ps.set_ps(&mut SegmentStore::new(), Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+
+    // Sampled from OS/2 4.99. Each byte is one row, starting at device Y = 0.
+    let masks = [
+        0xffff_ffff_ffff_ffffu64, 0xffff_ffdd_ffff_ff77,
+        0xffdd_ff77_ffdd_ff77, 0xdd77_dd77_dd77_dd77,
+        0xaadd_aa77_aadd_aa77, 0x55aa_55aa_55aa_55aa,
+        0x5522_5588_5522_5588, 0x2288_2288_2288_2288,
+        0x0022_0088_0022_0088, 0x8888_8888_8888_8888,
+        0x0000_00ff_0000_00ff, 0x4422_1188_4422_1188,
+        0x6018_0681_6018_0681, 0x2244_8811_2244_8811,
+        0x0618_6081_0618_6081, 0,
+        u64::MAX, 0xaa55_aa55_aa55_aa55,
+    ];
+    let unshifted = (0u8..).zip(masks).chain([(64, 0), (18, u64::MAX)])
+        .map(|(symbol, mask)| (symbol, Point::default(), mask));
+    let shifted = (9u8..).zip([
+        0x1111_1111_1111_1111, 0x00ff_0000_00ff_0000,
+        0x2211_8844_2211_8844, 0xc030_0c03_c030_0c03,
+    ]).map(|(symbol, mask)| (symbol, Point::new(3, 2), mask));
+    for (symbol, origin, mask) in unshifted.chain(shifted) {
+        ps.erase();
+        ps.set_pattern(symbol).unwrap();
+        ps.set_pattern_ref_point(origin).unwrap();
+        ps.set_position(Point::default()).unwrap();
+        ps.draw_box(Point::new(16, 16), BoxStyle::Fill).unwrap();
+        let rows = mask.to_be_bytes();
+        for y in 0..16 {
+            for x in 0..16 {
+                let ink = rows[(y % 8) as usize] & (0x80 >> (x % 8)) != 0;
+                let expected = if ink { Rgb::WHITE } else { Rgb::BLACK };
+                assert_eq!(ps.pel_at(Point::new(x, y)), Ok(expected), "{symbol} at {origin:?}, {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ega_tagged_bitmaps_repeat_the_lower_left_eight_pels_with_padding() {
+    use dcpu32_gpi::{bitmap::BitmapInfo, device::PU_PELS, segments::SegmentStore};
+    let colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut surface = [0; 16 * 16];
+    let mut target_raster = [0; 8 * 16];
+    let mut target_palette = [Rgb::BLACK; 16];
+    let mut small_raster = [0; 8];
+    let mut small_palette = [Rgb::BLACK; 2];
+    let mut large_raster = [0; 36];
+    let mut large_palette = [Rgb::BLACK; 2];
+    let mut large_bits = [0; 36];
+    large_bits[0] = 0x80;
+    large_bits[1] = 0x80;
+    large_bits[28] = 0x01;
+    large_bits[32] = 0x80;
+    let mut ps = Gpi::new_memory(&mut surface, 16, 16, &colors).unwrap();
+    let small = ps.create_bitmap(
+        BitmapInfo { width: 3, height: 2, bits: 1 },
+        Some((&[0xa0, 0, 0, 0, 0x60, 0, 0, 0], &colors)), &mut small_raster, &mut small_palette,
+    ).unwrap();
+    let large = ps.create_bitmap(
+        BitmapInfo { width: 10, height: 9, bits: 1 },
+        Some((&large_bits, &colors)), &mut large_raster, &mut large_palette,
+    ).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 16, height: 16, bits: 4 }, None, &mut target_raster, &mut target_palette,
+    ).unwrap());
+    ps.set_ps(&mut SegmentStore::new(), Point::default(), PU_PELS).unwrap();
+    ps.set_bitmap(&mut bitmap).unwrap();
+    ps.set_foreground(-2).unwrap();
+    ps.set_bitmap_id(1, &small).unwrap();
+    ps.set_bitmap_id(2, &large).unwrap();
+    let origin = Point::new(1, 3);
+    ps.set_pattern_ref_point(origin).unwrap();
+    for (id, rows) in [
+        (1, [0xa0, 0x60, 0, 0, 0, 0, 0, 0]),
+        (2, [0x80, 0, 0, 0, 0, 0, 0, 0x01]),
+    ] {
+        ps.erase();
+        ps.set_pattern_set(id).unwrap();
+        ps.set_position(Point::default()).unwrap();
+        ps.draw_box(Point::new(16, 16), BoxStyle::Fill).unwrap();
+        for y in 0i32..16 {
+            for x in 0i32..16 {
+                let bit = 0x80 >> (x - origin.x).rem_euclid(8);
+                let ink = rows[(y - origin.y).rem_euclid(8) as usize] & bit != 0;
+                let expected = if ink { Rgb::WHITE } else { Rgb::BLACK };
+                assert_eq!(ps.pel_at(Point::new(x, y)), Ok(expected), "{id} at {x},{y}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -5806,27 +6543,32 @@ fn retained_colors_keep_their_order_and_special_values_after_export() {
     store.move_to(&mut ps, Point::new(2, 2)).unwrap();
     store.line_to(&mut ps, Point::new(7, 2)).unwrap();
     store.set_color(&mut ps, -2, true).unwrap();
-    assert!(store.set_color(&mut ps, 0x1000000, true).is_err());
+    assert!(store.set_color(&mut ps, -6, true).is_err());
     assert_eq!(store.query_element_info(), Ok((0xa7, &[][..], 6)));
     let marker = Point::new(16, 8);
     store.marker(&mut ps, marker).unwrap();
     store.set_color(&mut ps, -3, true).unwrap();
     store.close().unwrap();
-    assert_eq!((ps.foreground(), ps.background()), (-3, 0));
+    assert_eq!((ps.foreground(), ps.background()), (-3, -3));
     store.draw_segment(1, &mut ps).unwrap();
     assert_eq!(ps.pel_at(Point::new(4, 2)), Ok(blue));
     assert_eq!(ps.pel_at(marker), Ok(Rgb::WHITE));
-    assert_eq!((ps.foreground(), ps.background()), (0x2080c0, 0));
+    assert_eq!((ps.foreground(), ps.background()), (0x2080c0, -3));
     let expected = ps.pixels().to_vec();
     assert_eq!(store.get_data(1, &mut 0, &mut Some(PcShort), &mut bytes), Ok(36));
     assert_eq!(&bytes[..6], &[0xa6, 4, 0, 0xc0, 0x80, 0x20]);
-    assert_eq!(&bytes[18..24], &[0xa7, 4, 0x40, 2, 0, 0]);
-    assert_eq!(&bytes[30..], &[0xa7, 4, 0x80, 0, 0, 0]);
-    ps.erase();
-    ps.set_foreground(-3).unwrap();
-    store.put_data(PcShort, &bytes, &mut 0, &mut ps).unwrap();
-    assert_eq!(ps.pixels(), expected);
-    assert_eq!((ps.foreground(), ps.background()), (0x2080c0, 0));
+    assert_eq!(&bytes[18..24], &[0xa7, 4, 1, 2, 0, 0]);
+    assert_eq!(&bytes[30..], &[0xa7, 4, 1, 3, 0, 0]);
+    let mut legacy = bytes;
+    legacy[20] = 0x40;
+    legacy[32..34].copy_from_slice(&[0x80, 0]);
+    for orders in [&bytes, &legacy] {
+        ps.erase();
+        ps.set_foreground(-3).unwrap();
+        store.put_data(PcShort, orders, &mut 0, &mut ps).unwrap();
+        assert_eq!(ps.pixels(), expected);
+        assert_eq!((ps.foreground(), ps.background()), (0x2080c0, -3));
+    }
 }
 
 #[test]
@@ -7583,7 +8325,7 @@ fn repeated_modify_path_strokes_boundaries_and_leaves_the_interior_open() {
         segments::SegmentStore, DCTL_BOUNDARY,
     };
     let segments = SegmentStore::new();
-    let mut surfaces = [[0; 40 * 32]; 2];
+    let mut surfaces = [[0; 40 * 32]; 3];
     let colors = [Rgb::BLACK, Rgb::WHITE];
     let outline = |ps: &mut Gpi<'_>| {
         ps.set_line_end(2).unwrap();
@@ -7594,7 +8336,6 @@ fn repeated_modify_path_strokes_boundaries_and_leaves_the_interior_open() {
         ps.end_path().unwrap();
         ps.modify_path(1, MPATH_STROKE).unwrap();
         ps.set_line_width_geom(3).unwrap();
-        ps.modify_path(1, MPATH_STROKE).unwrap();
         ps.set_foreground(-2).unwrap();
     };
     for (i, pixels) in surfaces.iter_mut().enumerate() {
@@ -7602,39 +8343,56 @@ fn repeated_modify_path_strokes_boundaries_and_leaves_the_interior_open() {
         let mut ps = Gpi::new(pixels, 40, 32, &colors).unwrap();
         ps.set_draw_control(&segments, DCTL_BOUNDARY, 1).unwrap();
         outline(&mut ps);
-        if i == 0 {
-            ps.fill_path(1, FillMode::Winding).unwrap();
-            assert_eq!(ps.query_boundary_data(), Ok(Rect::new(3, 13, 35, 25)));
-            assert_eq!(ps.pel_at(Point::new(20, 20)), Ok(Rgb::BLACK));
-            assert_eq!(ps.pel_at(Point::new(20, 15)), Ok(Rgb::WHITE));
-            assert_eq!(ps.pel_at(Point::new(20, 24)), Ok(Rgb::WHITE));
-        } else {
+        if i == 1 {
+            ps.modify_path(1, MPATH_STROKE).unwrap();
             ps.set_clip_path(1, FillMode::Winding, Some(&mut clip)).unwrap();
             for y in 0..32 {
                 for x in 0..40 {
                     ps.set_pel_at(Point::new(x, y)).unwrap();
                 }
             }
+        } else {
+            if i == 0 {
+                ps.modify_path(1, MPATH_STROKE).unwrap();
+                ps.fill_path(1, FillMode::Winding).unwrap();
+            } else {
+                assert_eq!(ps.stroke_path(1, 1), Err(GpiError::INVALID_PARAMETER));
+                ps.stroke_path(1, 0).unwrap();
+            }
+            assert_eq!(ps.fill_path(1, FillMode::Winding), Err(GpiError::INVALID_PARAMETER));
+            assert_eq!(ps.position(), Point::new(30, 20));
+            assert_eq!(ps.query_boundary_data(), Ok(Rect::new(3, 13, 35, 25)));
+            assert_eq!(ps.pel_at(Point::new(20, 20)), Ok(Rgb::BLACK));
+            assert_eq!(ps.pel_at(Point::new(20, 15)), Ok(Rgb::WHITE));
+            assert_eq!(ps.pel_at(Point::new(20, 24)), Ok(Rgb::WHITE));
         }
     }
     assert_eq!(surfaces[0], surfaces[1]);
+    assert_eq!(surfaces[0], surfaces[2]);
 
-    let mut storage = [0; 2048];
-    let device = NativeDc::default();
-    let mut slot = None;
-    let mut dc = NativeDevice::unopened(&device, &mut slot).unwrap();
-    let size = Point::new(40, 32);
-    dc.open(OD_METAFILE, &mut DeviceOpen { pixels: Some(&mut storage), size, colors: &[] }).unwrap();
-    let recording = dc.create(size, GPIA_ASSOC | PU_PELS).unwrap();
-    outline(recording);
-    recording.fill_path(1, FillMode::Winding).unwrap();
-    dc.destroy(None).unwrap();
-    dc.close().unwrap();
-    let met = dc.close_metafile().unwrap();
-    let mut actual = [0; 40 * 32];
-    let mut replay = Gpi::new(&mut actual, 40, 32, &colors).unwrap();
-    met.play(&mut replay, &mut [0; 512]).unwrap();
-    assert_eq!(replay.pixels(), &surfaces[0]);
+    for stroke in [false, true] {
+        let mut storage = [0; 2048];
+        let device = NativeDc::default();
+        let mut slot = None;
+        let mut dc = NativeDevice::unopened(&device, &mut slot).unwrap();
+        let size = Point::new(40, 32);
+        dc.open(OD_METAFILE, &mut DeviceOpen { pixels: Some(&mut storage), size, colors: &[] }).unwrap();
+        let recording = dc.create(size, GPIA_ASSOC | PU_PELS).unwrap();
+        outline(recording);
+        if stroke {
+            recording.stroke_path(1, 0).unwrap();
+        } else {
+            recording.modify_path(1, MPATH_STROKE).unwrap();
+            recording.fill_path(1, FillMode::Winding).unwrap();
+        }
+        dc.destroy(None).unwrap();
+        dc.close().unwrap();
+        let met = dc.close_metafile().unwrap();
+        let mut actual = [0; 40 * 32];
+        let mut replay = Gpi::new(&mut actual, 40, 32, &colors).unwrap();
+        met.play(&mut replay, &mut [0; 512]).unwrap();
+        assert_eq!(replay.pixels(), &surfaces[0]);
+    }
 }
 
 #[test]
@@ -8465,7 +9223,7 @@ fn path_fill_and_area_publish_model_bounds_only_when_rendered() {
     ps.set_draw_control(&segments, DCTL_BOUNDARY, 1).unwrap();
     assert_eq!(ps.query_boundary_data(), Ok(empty));
     ps.fill_path(1, FillMode::Alternate).unwrap();
-    assert_eq!(ps.query_boundary_data(), Ok(Rect::new(0, -9, 12, 9)));
+    assert_eq!(ps.query_boundary_data(), Ok(Rect::new(0, -9, 150, 100)));
 
     ps.reset_boundary_data().unwrap();
     ps.begin_area(FillMode::Winding, false).unwrap();
@@ -8477,17 +9235,70 @@ fn path_fill_and_area_publish_model_bounds_only_when_rendered() {
 
     ps.reset_boundary_data().unwrap();
     ps.begin_path(1).unwrap();
-    ps.poly_line(&[Point::new(9, 8), Point::new(15, 14)]).unwrap();
+    ps.set_position(Point::new(8, 8)).unwrap();
+    ps.line(Point::new(20, 8)).unwrap();
     ps.end_path().unwrap();
     ps.fill_path(1, FillMode::Winding).unwrap();
-    assert_eq!(ps.query_boundary_data(), Ok(empty));
+    assert_eq!(ps.query_boundary_data(), Ok(Rect::new(8, 8, 20, 8)));
 
+    ps.reset_boundary_data().unwrap();
     ps.begin_area(FillMode::Winding, true).unwrap();
     ps.set_position(Point::new(4, 7)).unwrap();
     ps.line(Point::new(9, 7)).unwrap();
     ps.end_area().unwrap();
     assert_eq!(ps.query_boundary_data(), Ok(Rect::new(4, 7, 9, 7)));
     assert_eq!(ps.pixels(), &[0; 9]);
+}
+
+#[test]
+fn fill_path_and_area_measure_geometry_that_has_no_interior() {
+    use dcpu32_gpi::{path::FillMode, segments::SegmentStore, DCTL_BOUNDARY};
+
+    let segments = SegmentStore::new();
+    let mut surface = [0; 32 * 32];
+    let mut ps = Gpi::new(&mut surface, 32, 32, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    ps.set_draw_control(&segments, DCTL_BOUNDARY, 1).unwrap();
+    ps.set_foreground(-2).unwrap();
+
+    for mode in [FillMode::Alternate, FillMode::Winding] {
+        for area in [false, true] {
+            let empty = Rect::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            let corner = Point::new(8, 8);
+            let top_right = Point::new(20, 20);
+            let point = [corner];
+            let rectangle = [Point::new(20, 8), top_right, Point::new(8, 20), corner];
+            let reversed = [Point::new(8, 20), top_right, Point::new(20, 8), corner];
+            let second = if mode == FillMode::Alternate { &rectangle } else { &reversed };
+
+            for (figures, bounds) in [
+                (&[&[][..]][..], empty),
+                (&[&point[..]][..], Rect::new(8, 8, 8, 8)),
+                (&[&rectangle[..], &second[..]][..], Rect::new(8, 8, 20, 20)),
+            ] {
+                ps.reset_boundary_data().unwrap();
+                if area {
+                    ps.begin_area(mode, false).unwrap();
+                } else {
+                    ps.begin_path(1).unwrap();
+                }
+                for figure in figures {
+                    ps.set_position(corner).unwrap();
+                    for &end in *figure {
+                        ps.line(end).unwrap();
+                    }
+                }
+                assert_eq!(ps.query_boundary_data(), Ok(empty));
+                if area {
+                    ps.end_area().unwrap();
+                } else {
+                    ps.end_path().unwrap();
+                    ps.fill_path(1, mode).unwrap();
+                }
+                assert_eq!(ps.query_boundary_data(), Ok(bounds));
+                assert_eq!(ps.pel_at(Point::new(10, 10)), Ok(Rgb::BLACK));
+            }
+        }
+    }
 }
 
 #[test]
