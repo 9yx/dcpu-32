@@ -138,6 +138,8 @@ pub const SNAPSHOT_WITH_START_TIME: u32 = 3;
 pub const SNAPSHOT_LONG: u32 = 4;
 /// Archive-service snapshot for binding a procfs fid to a stable endpoint.
 pub const SNAPSHOT_PROCFS: u32 = 5;
+/// Same wire layout, with credentials projected for user-visible procfs text.
+pub const SNAPSHOT_PROCFS_LOCAL: u32 = 6;
 pub const PROCFS_RECORD_BYTES: usize = RECORD_BYTES + 4;
 pub const NAME_BYTES: usize = 32;
 pub type CommandName = [u8; NAME_BYTES];

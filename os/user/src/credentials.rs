@@ -84,6 +84,7 @@ pub(crate) struct Credentials {
     pub(crate) user: Identity,
     pub(crate) group: Identity,
     pub(crate) mask: u32,
+    pub(crate) private_user_namespace: bool,
     pub(crate) file_authority: Option<(u32, FileCaps)>,
     groups: [u32; NGROUPS_MAX],
     group_count: usize,
@@ -93,7 +94,7 @@ pub(crate) struct Credentials {
 impl Credentials {
     pub(crate) const BOOT: Self = Self {
         user: Identity::ROOT, group: Identity::ROOT, mask: 0,
-        file_authority: None, groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
+        private_user_namespace: false, file_authority: None, groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
     };
 
     pub(crate) fn ids(&self) -> dcpu32_os_abi::process::CredentialIds {
@@ -104,7 +105,7 @@ impl Credentials {
     }
 
     pub(crate) fn privileged(&self) -> bool {
-        self.user.effective == 0
+        self.user.effective == 0 && !self.private_user_namespace
     }
 
     pub(crate) fn set_user(&mut self, id: u32, effective_only: bool, privileged: bool) -> Result<(), u32> {

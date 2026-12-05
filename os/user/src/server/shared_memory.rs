@@ -35,6 +35,7 @@ impl SharedMemoryService {
 
     fn caller(&self, pid: u32, credentials: Credentials) -> Caller {
         Caller {
+            privileged: credentials.privileged(),
             pid: pid as i32, effective_uid: credentials.user.effective,
             effective_gid: credentials.group.effective,
             now: (self.clock)().map_or(0, |time| time.tv_sec),

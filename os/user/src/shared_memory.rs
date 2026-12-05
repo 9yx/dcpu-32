@@ -313,8 +313,8 @@ mod tests {
     use super::*;
     use crate::{EACCES, EIO, ENOMEM};
 
-    const OWNER: Caller = Caller { pid: 3, effective_uid: 1000, effective_gid: 200, now: 101 };
-    const MEMBER: Caller = Caller { pid: 4, effective_uid: 1001, effective_gid: 200, now: 102 };
+    const OWNER: Caller = Caller { pid: 3, effective_uid: 1000, privileged: false, effective_gid: 200, now: 101 };
+    const MEMBER: Caller = Caller { pid: 4, effective_uid: 1001, privileged: false, effective_gid: 200, now: 102 };
 
     #[test]
     fn allocation_precedes_publication_and_preserves_exact_size() {

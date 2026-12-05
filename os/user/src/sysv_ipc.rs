@@ -15,6 +15,7 @@ pub struct Caller {
     pub pid: i32,
     pub effective_uid: u32,
     pub effective_gid: u32,
+    pub privileged: bool,
     pub now: i64,
 }
 
@@ -40,7 +41,7 @@ impl Permissions {
     }
 
     pub(crate) fn can_administer(self, caller: Caller) -> bool {
-        caller.effective_uid == 0 || self.user_matches(caller)
+        caller.privileged || self.user_matches(caller)
     }
 
     pub(crate) fn can_report(self, caller: Caller) -> bool {
@@ -56,7 +57,7 @@ impl Permissions {
     }
 
     pub(crate) fn require(self, caller: Caller, rights: u32) -> Result<(), u32> {
-        if caller.effective_uid == 0 {
+        if caller.privileged {
             return Ok(());
         }
         let shift = if self.user_matches(caller) {

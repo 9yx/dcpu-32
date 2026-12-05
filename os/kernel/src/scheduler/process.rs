@@ -3,7 +3,7 @@
 use super::{task_slot, BufferOperation, Kernel, State, Task, ARCHIVE_SLOT, ECHILD, EINVAL, SERVER};
 use dcpu32_os_abi::process::{
     ProcessDetail, ProcessStatus, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED,
-    PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
+    PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, SNAPSHOT_PROCFS_LOCAL, LEGACY_RECORD_BYTES, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT_LONG,
     SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY, SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 use super::signal::SignalOrigin;
@@ -182,9 +182,16 @@ pub(super) fn argument_owner(task: &Task) -> Option<u32> {
         .then_some(ids.effective)
 }
 
-pub(super) fn visible_to(task: &Task, euid: u32) -> bool {
+impl Task {
+    pub(super) fn initial_root(&self) -> bool {
+        self.user_namespace == 0 && self.user_ids.effective == 0
+    }
+}
+
+pub(super) fn visible_to(task: &Task, viewer: &Task) -> bool {
+    let euid = viewer.user_ids.effective;
     let ids = task.user_ids;
-    euid == 0 || euid == ids.real || euid == ids.effective
+    viewer.initial_root() || euid == ids.real || euid == ids.effective
 }
 
 impl Kernel {
@@ -197,7 +204,7 @@ impl Kernel {
         };
         let arguments = &self.arguments[slot];
         let reader = self.tasks[caller].user_ids.effective;
-        if reader != 0 && caller != slot &&
+        if !self.tasks[caller].initial_root() && caller != slot &&
             (arguments.owner != Some(reader) || argument_owner(&self.tasks[slot]) != Some(reader))
         {
             return self.tasks[caller].error(ESRCH);
@@ -223,7 +230,7 @@ impl Kernel {
             let slot = self.proc_target(viewer, pid)?;
             let task = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
-            if !listed(task) || !visible_to(task, reader) { return Err(ESRCH); }
+            if !listed(task) || !visible_to(task, &self.tasks[viewer]) { return Err(ESRCH); }
             let mut pages = [0; 2];
             if !matches!(task.state, State::Zombie(_)) {
                 transfer(BufferOperation::ProcessPageCounts { root: task.frame.root, output: &mut pages })?;
@@ -235,7 +242,7 @@ impl Kernel {
             } else if session == CONSOLE_SESSION && self.tasks[0].alive() {
                 (2, self.visible_job_id(viewer, self.foreground_group) as i32)
             } else { (0, -1) };
-            let argv = if reader == 0 || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
+            let argv = if self.tasks[viewer].initial_root() || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
                 self.arguments[slot].launch.range
             } else { [0; 2] };
             let record = ProcessAccounting {
@@ -264,7 +271,7 @@ impl Kernel {
             let slot = self.proc_target(viewer, pid)?;
             let target = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
-            if reader != 0 && self.tasks[viewer].process_id != pid && argument_owner(target) != Some(reader) {
+            if !self.tasks[viewer].initial_root() && self.tasks[viewer].process_id != pid && argument_owner(target) != Some(reader) {
                 return Err(ESRCH);
             }
             let mut run = [0; 6];
@@ -291,7 +298,7 @@ impl Kernel {
             let target = &self.tasks[slot];
             let reader = self.tasks[viewer].user_ids.effective;
             let args = &self.arguments[slot];
-            if reader != 0 && self.tasks[viewer].process_id != pid &&
+            if !self.tasks[viewer].initial_root() && self.tasks[viewer].process_id != pid &&
                 (args.owner != Some(reader) || argument_owner(target) != Some(reader)) {
                 return Err(ESRCH);
             }
@@ -316,7 +323,7 @@ impl Kernel {
         let result = (|| {
             let viewer = self.proc_viewer(caller)?;
             let slot = self.proc_target(viewer, target)?;
-            if !visible_to(&self.tasks[slot], self.tasks[viewer].user_ids.effective) { return Err(ESRCH); }
+            if !visible_to(&self.tasks[slot], &self.tasks[viewer]) { return Err(ESRCH); }
             self.map_row(viewer, slot, kind, index)
         })();
         match result {
@@ -345,8 +352,8 @@ impl Kernel {
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let archive = caller == ARCHIVE_SLOT && self.is_service(caller);
-        if (archive && !matches!(version, SNAPSHOT_WITH_GROUPS | SNAPSHOT_PROCFS))
-            || (!archive && version == SNAPSHOT_PROCFS) {
+        if (archive && !matches!(version, SNAPSHOT_WITH_GROUPS | SNAPSHOT_PROCFS | SNAPSHOT_PROCFS_LOCAL))
+            || (!archive && matches!(version, SNAPSHOT_PROCFS | SNAPSHOT_PROCFS_LOCAL)) {
             return self.tasks[caller].error(EPERM);
         }
         let viewer = match self.proc_viewer(caller) {
@@ -358,7 +365,7 @@ impl Kernel {
         }
         let stride = match version {
             0 => LEGACY_RECORD_BYTES,
-            SNAPSHOT_PROCFS => PROCFS_RECORD_BYTES,
+            SNAPSHOT_PROCFS | SNAPSHOT_PROCFS_LOCAL => PROCFS_RECORD_BYTES,
             SNAPSHOT_WITH_GROUPS => RECORD_BYTES,
             SNAPSHOT_WITH_MEMORY => MEMORY_RECORD_BYTES,
             SNAPSHOT_WITH_START_TIME => START_TIME_RECORD_BYTES,
@@ -367,13 +374,12 @@ impl Kernel {
         };
         let mut records = [0; MAX_TASKS * LONG_RECORD_BYTES];
         let mut count = 0;
-        let euid = self.tasks[viewer].user_ids.effective;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
             if self.is_service(slot) || !listed(task) {
                 continue;
             }
             let pid = self.visible_process_id(viewer, task.pid);
-            if pid == 0 || !visible_to(task, euid) {
+            if pid == 0 || !visible_to(task, &self.tasks[viewer]) {
                 continue;
             }
             let ids = task.user_ids;
@@ -402,7 +408,7 @@ impl Kernel {
             } else {
                 None
             };
-            let record = ProcessStatus {
+            let mut record = ProcessStatus {
                 endpoint: task.pid, pid, parent: self.visible_process_id(viewer, task.parent),
                 pgid: self.visible_job_id(viewer, task.membership.group),
                 sid: self.visible_job_id(viewer, task.membership.session), uid: ids.real, euid: ids.effective,
@@ -415,10 +421,17 @@ impl Kernel {
                     .then_some(task.started_realtime_us),
                 detail: (version == SNAPSHOT_LONG).then(|| process_detail(task)),
             };
+            if version != SNAPSHOT_PROCFS && self.tasks[viewer].user_namespace != 0 {
+                let maps = &self.user_namespaces[self.tasks[viewer].user_namespace as usize].maps;
+                record.uid = maps[0].local(record.uid).unwrap_or(65534);
+                record.euid = maps[0].local(record.euid).unwrap_or(65534);
+                record.gid = maps[1].local(record.gid).unwrap_or(65534);
+                record.egid = maps[1].local(record.egid).unwrap_or(65534);
+            }
             let offset = count * stride;
             let bytes = &mut records[offset..offset + stride];
             match version {
-                SNAPSHOT_PROCFS => record.encode_procfs(bytes.try_into().unwrap()),
+                SNAPSHOT_PROCFS | SNAPSHOT_PROCFS_LOCAL => record.encode_procfs(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_MEMORY => record.encode_memory(bytes.try_into().unwrap()),
                 SNAPSHOT_WITH_START_TIME => record.encode_start_time(bytes.try_into().unwrap()),
                 SNAPSHOT_LONG => record.encode_long(bytes.try_into().unwrap()),
@@ -527,8 +540,7 @@ impl Kernel {
             Ok(slot) => slot,
             Err(error) => return self.tasks[caller].error(error),
         };
-        let euid = self.tasks[caller].user_ids.effective;
-        if !visible_to(&self.tasks[slot], euid) {
+        if !visible_to(&self.tasks[slot], &self.tasks[caller]) {
             return self.tasks[caller].error(EPERM);
         }
         let previous = self.tasks[slot].scheduling;
@@ -542,7 +554,7 @@ impl Kernel {
             let Some(scheduling) = Scheduling::new(policy, priority as i32) else {
                 return self.tasks[caller].error(EINVAL);
             };
-            if scheduling.priority != 0 && euid != 0 {
+            if scheduling.priority != 0 && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_NICE) {
                 return self.tasks[caller].error(EPERM);
             }
             self.set_scheduling(slot, scheduling, priority_only);

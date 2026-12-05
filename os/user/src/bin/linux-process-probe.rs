@@ -59,6 +59,78 @@ extern "C" fn fs_child(fd: *mut c_void)->i32 {
     23
 }
 
+fn write_user_map(path: &[u8], value: &[u8]) -> Result<usize, u32> {
+    let fd = dcpu32_user::open(path, dcpu32_user::O_WRONLY)?;
+    let result = write(fd, value);
+    close(fd).unwrap();
+    result
+}
+
+extern "C" fn user_namespace_child(_: *mut c_void) -> i32 {
+    use dcpu32_user::{getuid, getgid, open, read, stat, EACCES, EPERM, O_RDONLY};
+    assert_eq!((getuid(), getgid()), (Ok(65534), Ok(65534)));
+    let uid_map = b"/proc/self/uid_map";
+    let gid_map = b"/proc/self/gid_map";
+    let map = open(uid_map, O_RDONLY).unwrap();
+    let mut row = [0; 33];
+    assert_eq!(read(map, &mut row), Ok(0));
+    close(map).unwrap();
+    assert_eq!(open(b"/tmp/userns-owned", O_RDONLY), Err(EACCES));
+    assert_eq!(write_user_map(uid_map, b"0 0 1\n"), Err(EPERM));
+    assert_eq!(write_user_map(uid_map, b"0 1000 1\n"), Ok(9));
+    assert_eq!(write_user_map(uid_map, b"0 1000 1\n"), Err(EPERM));
+    assert_eq!(write_user_map(gid_map, b"0 1000 1\n"), Err(EPERM));
+    assert_eq!(write_user_map(b"/proc/self/setgroups", b"deny"), Ok(4));
+    assert_eq!(write_user_map(gid_map, b"0 1000 1\n"), Ok(9));
+    assert_eq!((getuid(), getgid()), (Ok(0), Ok(0)));
+    let status = open(b"/proc/self/status", O_RDONLY).unwrap();
+    let mut buffer = [0; 384];
+    let length = read(status, &mut buffer).unwrap();
+    close(status).unwrap();
+    for field in [b"Uid:\t0\t0\n", b"Gid:\t0\t0\n"] {
+        assert!(buffer[..length].windows(field.len()).any(|bytes| bytes == field));
+    }
+    let map = open(uid_map, O_RDONLY).unwrap();
+    assert_eq!(read(map, &mut row), Ok(row.len()));
+    assert_eq!(&row, b"         0       1000          1\n");
+    close(map).unwrap();
+    assert_eq!(dcpu32_user::setgroups(&[]), Err(EPERM));
+    let owned = stat(b"/tmp/userns-owned").unwrap();
+    assert_eq!((owned.st_uid, owned.st_gid), (0, 0));
+    close(open(b"/tmp/userns-owned", O_RDONLY).unwrap()).unwrap();
+    assert_eq!(open(b"/tmp/userns-foreign", O_RDONLY), Err(EACCES));
+    let child = dcpu32_user::fork().unwrap();
+    if child == 0 {
+        assert_eq!((getuid(), getgid()), (Ok(0), Ok(0)));
+        dcpu32_user::exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    41
+}
+
+fn private_user_namespace() {
+    use dcpu32_user::{fchown, open_mode, O_CREAT, O_RDWR};
+    for (name, id) in [(b"/tmp/userns-owned".as_slice(), 1000), (b"/tmp/userns-foreign", 0)] {
+        let fd = open_mode(name, O_CREAT | O_RDWR, 0).unwrap();
+        fchown(fd, id, id).unwrap();
+        close(fd).unwrap();
+    }
+    let parent = dcpu32_user::fork().unwrap();
+    if parent == 0 {
+        dcpu32_user::setgid(1000).unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        let top = unsafe { ptr::addr_of_mut!(CHILD.0).cast::<u8>().add(16384) };
+        let flags = SIGCHLD | dcpu32_user::linux_process::CLONE_NEWUSER as i32;
+        let child = unsafe { clone(user_namespace_child, top, flags, ptr::null_mut()) };
+        assert!(child > 0);
+        assert_eq!(waitpid(child, 0), Ok((child, 41 << 8)));
+        assert_eq!(dcpu32_user::getuid(), Ok(1000));
+        dcpu32_user::exit(0);
+    }
+    assert_eq!(waitpid(parent, 0), Ok((parent, 0)));
+    write(1, b"Linux user namespace ok\n").unwrap();
+}
+
 extern "C" fn pid_namespace_worker(_: *mut c_void) -> i32 {
     assert_eq!(dcpu32_user::getpid(), Ok(1));
     STATE.store(unsafe { gettid() } as u32, Ordering::Release);
@@ -233,6 +305,7 @@ fn pivot_mount_tree() {
 }
 
 fn run() -> i32 {
+    private_user_namespace();
     pivot_mount_tree();
     write(1, b"Linux mount pivot ok\n").unwrap();
     mount_namespace_handles();

@@ -184,7 +184,7 @@ impl Kernel {
         if kind > abi::SETGROUPS { return Err(EINVAL); }
         let target = self.proc_target(viewer, endpoint)?;
         let opener = Authority::from_task(&self.tasks[viewer]);
-        if !super::process::visible_to(&self.tasks[target], opener.uid) { return Err(ESRCH); }
+        if !super::process::visible_to(&self.tasks[target], &self.tasks[viewer]) { return Err(ESRCH); }
         let (slot, file) = self.map_files.iter_mut().enumerate()
             .find(|(_, f)| !f.open && f.id <= u32::MAX - MAX_TASKS as u32).ok_or(23u32)?;
         let id = if file.id == 0 { slot as u32 + 1 } else { file.id + MAX_TASKS as u32 };

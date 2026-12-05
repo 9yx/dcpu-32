@@ -195,7 +195,7 @@ impl Kernel {
 
     pub(super) fn cpu_clock_target(&self, caller: usize, pid: u32) -> Result<usize, u32> {
         let target = if pid == 0 { self.tasks[caller].leader_slot() } else { self.visible_process_slot(caller, pid).ok_or(ESRCH)? };
-        if !visible_to(&self.tasks[target], self.tasks[caller].user_ids.effective) {
+        if !visible_to(&self.tasks[target], &self.tasks[caller]) {
             return Err(EPERM);
         }
         Ok(target)

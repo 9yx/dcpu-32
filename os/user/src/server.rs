@@ -795,7 +795,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         } else {
             None
         };
-        if sibling && request != [FORK, 0, 0, 0] && route.is_none() && internet_operation.is_none()
+        if sibling && request[0] != FORK && route.is_none() && internet_operation.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
@@ -875,13 +875,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUTS};
+            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS};
             let flags = request[1];
-            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0
-                || flags & (CLONE_FS | CLONE_NEWNS) == (CLONE_FS | CLONE_NEWNS) {
+            if request[2..] != [0, 0] || flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS) != 0
+                || (flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0) {
                 return Some([EINVAL, 0, 0, 0]);
             }
-            if flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
+            if flags & CLONE_NEWUSER == 0 && flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
                 return Some([EPERM, 0, 0, 0]);
             }
             let net = if flags & CLONE_NEWNET != 0 {
@@ -1279,7 +1279,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let transfer = &mut self.transfers[endpoint_slot];
         let mut request_context = Request {
             image:&mut process.image,
-            translate_ids: self.translate_ids,
+            translate_ids: if process.credentials.private_user_namespace { self.translate_ids } else {
+                |_, flags, ids| Ok(if flags & dcpu32_os_abi::process::IDS_TO_CANONICAL != 0 { ids }
+                    else { ids.map(|id| if id == u32::MAX { 65534 } else { id }) })
+            },
             identity_check: self.identity_check,
             capability_check: self.capability_check,
             may_exec_setid: self.may_exec_setid,
@@ -1973,7 +1976,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn fork(&mut self, parent: usize, caller: u32, sharing:u32) -> Result<u32, u32> {
-        let child = (self.fork_caller)(caller, sharing & crate::linux_process::CLONE_NEWPID)?;
+        let child = (self.fork_caller)(caller, sharing & (crate::linux_process::CLONE_NEWPID | crate::linux_process::CLONE_NEWUSER))?;
         let slot = task_slot(child).ok_or(EINVAL)?;
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);
@@ -1991,7 +1994,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         let image=self.processes[parent].image;
         if let Some(h)=image.and_then(Node::remote_handle){self.fs.retain_cwd(h);}
-        let credentials = self.processes[parent].credentials;
+        let mut credentials = self.processes[parent].credentials;
+        credentials.private_user_namespace |= sharing & crate::linux_process::CLONE_NEWUSER != 0;
         let file_size = self.processes[parent].file_size;
         let old = &mut self.processes[slot];
         old.descriptors.close_all(&mut self.files);
@@ -4318,6 +4322,7 @@ mod tests {
             assert_eq!(tid, 3);
             Ok(ids.map(|value| value + if groups == 7 { 100 } else { 200 }))
         });
+        server.processes[0].credentials.private_user_namespace = true;
         let mut call = |op| server.request_for_process(3, 1, [op, 0, 0, 0],
             |_| unreachable!(), |_| unreachable!()).unwrap();
         assert_eq!(call(GETUID), [0, 200, 0, 0]);

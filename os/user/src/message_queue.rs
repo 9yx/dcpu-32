@@ -160,7 +160,7 @@ impl MessageQueues {
         let index = self.queue_index(id)?;
         let status = &mut self.queues[index].as_mut().unwrap().status;
         if !status.permissions.can_administer(caller)
-            || (byte_limit > status.byte_limit && caller.effective_uid != 0)
+            || (byte_limit > status.byte_limit && !caller.privileged)
         {
             return Err(EPERM);
         }
@@ -255,10 +255,10 @@ mod tests {
     use super::*;
     use crate::{EACCES, EIO};
 
-    const OWNER: Caller = Caller { pid: 14, effective_uid: 1000, effective_gid: 200, now: 101 };
-    const GROUP: Caller = Caller { pid: 15, effective_uid: 1001, effective_gid: 200, now: 102 };
-    const OTHER: Caller = Caller { pid: 16, effective_uid: 1002, effective_gid: 300, now: 103 };
-    const ROOT: Caller = Caller { pid: 1, effective_uid: 0, effective_gid: 0, now: 104 };
+    const OWNER: Caller = Caller { pid: 14, effective_uid: 1000, privileged: false, effective_gid: 200, now: 101 };
+    const GROUP: Caller = Caller { pid: 15, effective_uid: 1001, privileged: false, effective_gid: 200, now: 102 };
+    const OTHER: Caller = Caller { pid: 16, effective_uid: 1002, privileged: false, effective_gid: 300, now: 103 };
+    const ROOT: Caller = Caller { pid: 1, effective_uid: 0, privileged: true, effective_gid: 0, now: 104 };
 
     #[test]
     fn key_lookup_uses_permissions_and_private_creates_distinct_queues() {

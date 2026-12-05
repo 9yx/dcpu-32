@@ -167,7 +167,7 @@ impl Kernel {
             let i = self.groups.resolve(group)?;
             let viewer = self.proc_viewer(caller)?;
             if matches!(op, CREATE | REMOVE | MOVE | CPU_SET | MEMORY_SET)
-                && self.tasks[viewer].user_ids.effective != 0
+                && !self.tasks[viewer].initial_root()
             {
                 return Err(1);
             }

@@ -79,11 +79,11 @@ pub unsafe extern "C" fn clone(
     {
         return pid_result(Err(EINVAL));
     }
-    if flags & linux_process::CLONE_NEWPID != 0 && flags & THREAD != 0 {
+    if flags & (linux_process::CLONE_NEWPID | linux_process::CLONE_NEWUSER) != 0 && flags & THREAD != 0 {
         return pid_result(Err(EINVAL));
     }
-    let namespaces = flags & (linux_process::CLONE_NEWPID | linux_process::CLONE_NEWNET | linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
-    if namespaces & linux_process::CLONE_NEWNS != 0 && flags & FS != 0 {
+    let namespaces = flags & (linux_process::CLONE_NEWUSER | linux_process::CLONE_NEWPID | linux_process::CLONE_NEWNET | linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
+    if namespaces & (linux_process::CLONE_NEWNS | linux_process::CLONE_NEWUSER) != 0 && flags & FS != 0 {
         return pid_result(Err(EINVAL));
     }
     let flags = flags & !namespaces;

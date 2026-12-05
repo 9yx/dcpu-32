@@ -16,7 +16,7 @@ pub(in super::super) const PROC_QID: u64 = 1 << 59;
 pub(in super::super) const PROC_DEVICE: u32 = 6;
 pub(in super::super) const PROC_SUPER_MAGIC: u32 = 0x9fa0;
 
-pub(super) type Snapshot = fn(&mut [ProcessStatus]) -> Result<usize, u32>;
+pub(super) type Snapshot = fn(&mut [ProcessStatus], bool) -> Result<usize, u32>;
 pub(super) type SnapshotRows = [ProcessStatus; MAX_TASKS];
 
 #[derive(Clone, Copy)]
@@ -105,15 +105,15 @@ const ROOT_FILES: &[(&[u8], ProcNode, u8)] = &[
 ];
 
 impl ProcExport<'_> {
-    fn with_snapshot<T>(&self, visit: impl FnOnce(&mut [ProcessStatus]) -> Result<T, u32>) -> Result<T, u32> {
+    fn with_snapshot<T>(&self, local_ids: bool, visit: impl FnOnce(&mut [ProcessStatus]) -> Result<T, u32>) -> Result<T, u32> {
         let sources = self.0.as_ref().ok_or(ENOENT)?;
         let mut rows = sources.rows.borrow_mut();
-        let count = (sources.snapshot)(rows.as_mut_slice())?;
+        let count = (sources.snapshot)(rows.as_mut_slice(), local_ids)?;
         visit(rows.get_mut(..count).ok_or(EIO)?)
     }
 
     fn status(&self, pid: u32) -> Result<ProcessStatus, u32> {
-        self.with_snapshot(|rows| rows.iter().copied().find(|row| row.endpoint == pid).ok_or(ENOENT))
+        self.with_snapshot(false, |rows| rows.iter().copied().find(|row| row.endpoint == pid).ok_or(ENOENT))
     }
 
     fn descriptor_view(&self, pid: u32) -> Result<(u32,bool),u32> {
@@ -152,7 +152,7 @@ impl Tree for ProcExport<'_> {
                     return Err(ENOENT);
                 }
                 let pid = core::str::from_utf8(name).map_err(|_| ENOENT)?.parse().map_err(|_| ENOENT)?;
-                let endpoint = self.with_snapshot(|rows| rows.iter().find(|row| row.pid == pid)
+                let endpoint = self.with_snapshot(false, |rows| rows.iter().find(|row| row.pid == pid)
                     .map(|row| row.endpoint).ok_or(ENOENT))?;
                 Ok(ProcNode::Process(endpoint))
             }
@@ -413,7 +413,11 @@ impl Tree for ProcExport<'_> {
                         .map_err(|error| if error == crate::ESRCH { ENOENT } else { error })?;
                     render_stat(&mut writer, row, accounting)
                 }
-                ProcNode::Status(pid) => render_status(&mut writer, self.status(pid)?),
+                ProcNode::Status(pid) => {
+                    let row = self.with_snapshot(true, |rows| rows.iter().copied()
+                        .find(|row| row.endpoint == pid).ok_or(ENOENT))?;
+                    render_status(&mut writer, row)
+                }
                 ProcNode::CpuInfo => writer.write_str("processor\t: 0\nmodel name\t: DCPU-32\n"),
                 ProcNode::MemInfo => {
                     let [total, free] = (self.0.as_ref().ok_or(ENOENT)?.memory)()?;
@@ -434,7 +438,7 @@ impl Tree for ProcExport<'_> {
 
     fn visit_directory(&mut self, node: ProcNode, offset: u64, mut emit: impl FnMut(DirectoryEntry<'_>) -> bool) -> Result<(), u32> {
         match node {
-            ProcNode::Root => self.with_snapshot(|rows| {
+            ProcNode::Root => self.with_snapshot(false, |rows| {
                 rows.sort_unstable_by_key(|row| row.pid);
                 for row in rows.iter().filter(|row| u64::from(row.pid) > offset) {
                     let mut name = [0; 10];
@@ -550,7 +554,7 @@ mod tests {
         let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
         let mut tree = ProcExport(Some(ProcSources {
             rows: RefCell::new(&mut rows), files: None, descriptor_views: [(0, 0, false); MAX_TASKS],
-            snapshot: |rows| {
+            snapshot: |rows, _| {
                 rows[0] = ProcessStatus { pid: 1, endpoint: 8, ..ProcessStatus::EMPTY };
                 Ok(1)
             },
@@ -564,7 +568,7 @@ mod tests {
             assert_eq!(entry.qid.path, original_qid);
             false
         }).unwrap();
-        tree.0.as_mut().unwrap().snapshot = |rows| {
+        tree.0.as_mut().unwrap().snapshot = |rows, _| {
             rows[0] = ProcessStatus { pid: 1, endpoint: 9, ..ProcessStatus::EMPTY };
             Ok(1)
         };
@@ -579,7 +583,7 @@ mod tests {
         let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
         let mut tree = ProcExport(Some(ProcSources {
             rows: RefCell::new(&mut rows), files: None, descriptor_views: [(0, 0, false); MAX_TASKS],
-            snapshot: |_| unreachable!(), viewer: || unreachable!(), accounting: |_| unreachable!(),
+            snapshot: |_, _| unreachable!(), viewer: || unreachable!(), accounting: |_| unreachable!(),
             map: MapSource::Basic(|_, _| unreachable!()), cmdline: |_, _, _| unreachable!(),
             memory: || unreachable!(), id_map: |handle, op| {
                 let IdMapOp::Read(index) = op else { unreachable!() };

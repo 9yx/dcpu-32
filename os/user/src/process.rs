@@ -3,7 +3,7 @@ pub use dcpu32_os_abi::{process::ProcessStatus, MAX_TASKS};
 pub use dcpu32_os_abi::process::{ProcessDetail, WaitChannel, ARGUMENT_BYTES, FLAG_ADOPTED, FLAG_EXECUTED, FLAG_STOPPED};
 #[cfg(target_arch = "dcpu32")]
 use dcpu32_os_abi::process::{
-    PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_LONG, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
+    PROCFS_RECORD_BYTES, SNAPSHOT_PROCFS, SNAPSHOT_PROCFS_LOCAL, LONG_RECORD_BYTES, MEMORY_RECORD_BYTES, RECORD_BYTES, SNAPSHOT, SNAPSHOT_LONG, SNAPSHOT_WITH_GROUPS, SNAPSHOT_WITH_MEMORY,
     SNAPSHOT_WITH_START_TIME, START_TIME_RECORD_BYTES,
 };
 
@@ -117,8 +117,8 @@ pub fn arguments(pid: u32, output: &mut [u8]) -> Result<usize, u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub fn procfs_snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
-    snapshot_inner(output, SNAPSHOT_PROCFS, PROCFS_RECORD_BYTES)
+pub fn procfs_snapshot(output: &mut [ProcessStatus], local_ids: bool) -> Result<usize, u32> {
+    snapshot_inner(output, if local_ids { SNAPSHOT_PROCFS_LOCAL } else { SNAPSHOT_PROCFS }, PROCFS_RECORD_BYTES)
 }
 
 #[cfg(target_arch = "dcpu32")]
@@ -217,7 +217,7 @@ fn snapshot_inner(output: &mut [ProcessStatus], version: u32, stride: usize) -> 
         *row = match version {
             SNAPSHOT_WITH_MEMORY => ProcessStatus::decode_memory(encoded.try_into().unwrap()),
             SNAPSHOT_WITH_START_TIME => ProcessStatus::decode_start_time(encoded.try_into().unwrap()),
-            SNAPSHOT_PROCFS => ProcessStatus::decode_procfs(encoded.try_into().unwrap()),
+            SNAPSHOT_PROCFS | SNAPSHOT_PROCFS_LOCAL => ProcessStatus::decode_procfs(encoded.try_into().unwrap()),
             SNAPSHOT_LONG => ProcessStatus::decode_long(encoded.try_into().unwrap()),
             _ => ProcessStatus::decode(encoded.try_into().unwrap()),
         };
