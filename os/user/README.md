@@ -747,6 +747,8 @@ An `LC_CTYPE` class range such as `<U017E>;...;<U0181>` includes every valid cha
 
 Symbolic names can contain escaped punctuation. For example, a charmap with `<escape_char> /` can declare `<end/>name>`, and a locale source using the default backslash can refer to it as `<end\>name>`. Both spellings refer to the name `end>name`.
 
+With a built-in codeset, locale sources can use POSIX portable names such as `<period>`, `<full-stop>` and `<A>` as well as Unicode names such as `<U002E>`.
+
 The name in a `copy` statement and names of custom `LC_CTYPE` classes can be written with or without double quotes. For example, `charclass Vowel;"Separator"` declares two classes, and `"Vowel" a;e;i;o;u` assigns members to the first one.
 
 For `LC_NUMERIC`, the source requires `decimal_point`. If omitted, `thousands_sep` is empty and `grouping` specifies no digit grouping. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.

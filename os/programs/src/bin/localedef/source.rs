@@ -440,11 +440,67 @@ pub(super) fn unicode_name(symbol: &[u8]) -> Option<char> {
 pub(super) fn named_character(name: &[u8], symbols: Option<&Symbols>) -> Option<char> {
     match symbols {
         Some(symbols) => symbols.get(name).copied(),
-        None => unicode_name(name).or_else(|| {
-            let [byte] = name else { return None };
-            byte.is_ascii_alphanumeric().then_some(char::from(*byte))
-        }),
+        None => unicode_name(name).or_else(|| portable_character(name)),
     }
+}
+
+// Symbolic names and aliases from the POSIX Portable Character Set.
+fn portable_character(name: &[u8]) -> Option<char> {
+    Some(char::from(match name {
+        [byte] if byte.is_ascii_alphanumeric() => *byte,
+        b"NUL" => 0,
+        b"alert" | b"BEL" => b'\x07',
+        b"backspace" | b"BS" => b'\x08',
+        b"tab" | b"HT" => b'\t',
+        b"newline" | b"LF" => b'\n',
+        b"vertical-tab" | b"VT" => b'\x0b',
+        b"form-feed" | b"FF" => b'\x0c',
+        b"carriage-return" | b"CR" => b'\r',
+        b"space" => b' ',
+        b"exclamation-mark" => b'!',
+        b"quotation-mark" => b'"',
+        b"number-sign" => b'#',
+        b"dollar-sign" => b'$',
+        b"percent-sign" => b'%',
+        b"ampersand" => b'&',
+        b"apostrophe" => b'\'',
+        b"left-parenthesis" => b'(',
+        b"right-parenthesis" => b')',
+        b"asterisk" => b'*',
+        b"plus-sign" => b'+',
+        b"comma" => b',',
+        b"hyphen" | b"hyphen-minus" => b'-',
+        b"full-stop" | b"period" => b'.',
+        b"slash" | b"solidus" => b'/',
+        b"zero" => b'0',
+        b"one" => b'1',
+        b"two" => b'2',
+        b"three" => b'3',
+        b"four" => b'4',
+        b"five" => b'5',
+        b"six" => b'6',
+        b"seven" => b'7',
+        b"eight" => b'8',
+        b"nine" => b'9',
+        b"colon" => b':',
+        b"semicolon" => b';',
+        b"less-than-sign" => b'<',
+        b"equals-sign" => b'=',
+        b"greater-than-sign" => b'>',
+        b"question-mark" => b'?',
+        b"commercial-at" => b'@',
+        b"left-square-bracket" => b'[',
+        b"backslash" | b"reverse-solidus" => b'\\',
+        b"right-square-bracket" => b']',
+        b"circumflex" | b"circumflex-accent" => b'^',
+        b"low-line" | b"underscore" => b'_',
+        b"grave-accent" => 0x60,
+        b"left-brace" | b"left-curly-bracket" => b'{',
+        b"vertical-line" => b'|',
+        b"right-brace" | b"right-curly-bracket" => b'}',
+        b"tilde" => b'~',
+        _ => return None,
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -492,12 +548,14 @@ impl<'a> SourceCharacters<'a> {
 fn quoted_prefix<'a>(
     tail: &'a [u8], escape: u8, characters: SourceCharacters<'_>,
 ) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
-    quoted_symbols(tail, escape, characters, |tail| characters.symbols.is_some() || tail.first() == Some(&b'U'), |name| {
-        match characters.symbols {
-            Some(symbols) => symbols.get(name).copied().map(Some).ok_or(b"undefined charmap symbolic name".as_slice()),
-            None => unicode_name(name).map(Some).ok_or(b"invalid Unicode name".as_slice()),
-        }
-    })
+    quoted_symbols(
+        tail, escape, characters,
+        |name| characters.symbols.is_some() || name.starts_with(b"U") || portable_character(name).is_some(),
+        |name| named_character(name, characters.symbols).map(Some).ok_or(
+            if characters.symbols.is_some() { b"undefined charmap symbolic name".as_slice() }
+            else { b"invalid Unicode name".as_slice() },
+        ),
+    )
 }
 
 pub(super) fn quoted_symbols<'a>(
@@ -525,13 +583,18 @@ pub(super) fn quoted_symbols<'a>(
                 tail = rest;
                 result.push(literal);
             }
-        } else if byte == b'<' && recognizes_symbol(tail) {
-            let (name, rest) = symbolic_prefix(input, escape)?;
-            if let Some(scalar) = resolve(&name)? {
-                let mut utf8 = [0; 4];
-                result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
+        } else if byte == b'<' {
+            match symbolic_prefix(input, escape) {
+                Ok((name, rest)) if recognizes_symbol(&name) => {
+                    if let Some(scalar) = resolve(&name)? {
+                        let mut utf8 = [0; 4];
+                        result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
+                    }
+                    tail = rest;
+                }
+                Err(error) if recognizes_symbol(tail) => return Err(error),
+                _ => result.push(byte),
             }
-            tail = rest;
         } else {
             result.push(byte);
         }

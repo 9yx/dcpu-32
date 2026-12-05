@@ -688,10 +688,11 @@ echo ifs-characters-ok
         add("collation-import-utf8-words", "А\nє\n№\nя\nё\n".encode())
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
         add("collation-copy-words", b"a\nA\n")
-        add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
-                         b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\n'
+                         b'yesexpr "<circumflex><left-square-bracket><s><U0053><right-square-bracket>"\n'
+                         b'noexpr "<circumflex-accent><left-square-bracket><n><N><right-square-bracket>"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
-        add("number-minimal", b'LC_NUMERIC\ndecimal_point ":"\nEND LC_NUMERIC\n')
+        add("number-minimal", b'LC_NUMERIC\ndecimal_point "<co\\lon>"\nEND LC_NUMERIC\n')
         add("number-missing-radix", b'LC_NUMERIC\nthousands_sep "."\nEND LC_NUMERIC\n')
         add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
