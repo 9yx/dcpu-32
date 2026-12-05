@@ -113,12 +113,21 @@ if LOCPATH=/tmp LC_NUMERIC=fresh locale -k decimal_point; then exit 98; fi
 if localedef -i /duplicate /tmp/custom; then exit 99; fi
 if localedef -i /mismatched /tmp/custom; then exit 100; fi
 LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k decimal_point yesexpr
+localedef -u CP1251 -i /unicode-source /tmp/symbolic
+LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr
+localedef -uCP1251 -f /charmap-unicode -i /symbolic /tmp/symbolic
+if localedef -u ASCII -f /charmap-unicode -i /symbolic /tmp/symbolic; then exit 111; fi
+if localedef -u UTF-8 -f /charmap -i /symbolic /tmp/symbolic; then exit 112; fi
+if localedef -u unknown -i /symbolic /tmp/symbolic; then exit 113; fi
+LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f /charmap -i /symbolic /tmp/symbolic
 if localedef -f /charmap-conflict -i /symbolic /tmp/symbolic; then exit 101; fi
 if localedef -f /charmap -i /undefined-symbol /tmp/symbolic; then exit 102; fi
 if localedef -f /charmap-duplicate -i /symbolic /tmp/symbolic; then exit 104; fi
 if localedef -f /charmap-overflow -i /symbolic /tmp/symbolic; then exit 105; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
+localedef -u UTF-8 -f /charmap-unicode-utf8 -i /symbolic-number /tmp/symbolic
+LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
@@ -301,12 +310,19 @@ localedef: /duplicate: duplicate locale category
 localedef: /mismatched: mismatched END locale category
 decimal_point=":"
 yesexpr="^[jJ]"
+yesexpr="^[\xc4\xe4]"
+localedef: /charmap-unicode: Unicode charmap value cannot be encoded in target codeset
+localedef: /charmap: charmap codeset conflicts with -u
+localedef: unknown: unsupported target codeset
+yesexpr="^[\xc0\xe4]"
+noexpr="^[\xcd\xed]"
 localedef: /charmap-conflict: charmap mapping conflicts with its Unicode name
 localedef: /undefined-symbol: undefined charmap symbolic name
 localedef: /charmap-duplicate: duplicate charmap symbolic name
 localedef: /charmap-overflow: charmap range exceeds encoded byte width
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-width-duplicate: duplicate charmap character width
@@ -568,6 +584,10 @@ echo ifs-characters-ok
                    b'CHARMAP\n<upper009>...<upper011> /xc3\n<da> /d228\n'
                    b'<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
         add("charmap", charmap)
+        add("charmap-unicode", b'<escape_char> /\nCHARMAP\n<upper009>...<upper011> <U040F>\n'
+                              b'<da> <U0434>\n<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
+        add("charmap-unicode-utf8", b'CHARMAP\n<U202F> <U202F>\n<face> <U0001F600>\nEND CHARMAP\n')
+        add("unicode-source", b'LC_MESSAGES\nyesexpr "^[<U0414><U0434>]"\nnoexpr "n"\nEND LC_MESSAGES\n')
         add("charmap-conflict", charmap.replace(b"/315", b"/316"))
         add("charmap-duplicate", charmap.replace(b"END CHARMAP", b"<upper010> /xc4\nEND CHARMAP"))
         add("charmap-overflow", charmap.replace(b"END CHARMAP", b"<last0>...<last1> /xff\nEND CHARMAP"))

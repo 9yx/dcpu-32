@@ -21,7 +21,7 @@ pub(super) struct Widths {
     pub entries: BTreeMap<char, i32>,
 }
 
-pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
+pub(super) fn parse(text: &[u8], requested: Option<LocaleCodeset>) -> Result<Charmap, Error> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut codeset = None;
@@ -55,14 +55,18 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
         };
     }
 
-    let codeset = codeset.ok_or(b"missing charmap codeset".as_slice())?;
-    let maximum = maximum.unwrap_or(1);
+    let codeset = codeset.or(requested).ok_or(b"missing charmap codeset".as_slice())?;
+    if requested.is_some_and(|target| target.name() != codeset.name()) {
+        return Err(b"charmap codeset conflicts with -u");
+    }
+    let maximum = maximum.unwrap_or(if requested.is_some() && codeset.name() == b"UTF-8" { 4 } else { 1 });
     let minimum = minimum.unwrap_or(1);
     if minimum > maximum || (codeset.name() != b"UTF-8" && maximum != 1) {
         return Err(b"invalid charmap byte limits");
     }
 
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
+    let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
     let mut symbols = BTreeMap::new();
     let mut remaining = SYMBOL_BYTES_MAX;
     let mut ended = false;
@@ -78,23 +82,49 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
             break;
         }
         let mut storage = [0; 4];
-        let length = encoded_bytes(value, escape, &mut storage)?.len();
-        let encoded = &mut storage[..length];
-        if !(minimum..=maximum).contains(&encoded.len()) {
-            return Err(b"charmap byte sequence outside declared limits");
-        }
-        let mut insert = |symbol: &[u8], bytes: &[u8]| {
+        let unicode = if requested.is_some() && value.starts_with(b"<U") {
+            Some(unicode_name(symbolic_name(value)?).ok_or(b"invalid Unicode charmap value".as_slice())?)
+        } else {
+            None
+        };
+        let encoded = match unicode {
+            Some(_) => &mut storage[..0],
+            None => {
+                let length = encoded_bytes(value, escape, &mut storage)?.len();
+                &mut storage[..length]
+            }
+        };
+        let mut insert = |symbol: &[u8], offset| -> Result<(), Error> {
             let size = symbol.len() + core::mem::size_of::<(Box<[u8]>, char)>();
             remaining = remaining.checked_sub(size).ok_or(b"charmap expands beyond symbol limit".as_slice())?;
+            let mut utf8 = [0; 4];
+            let mut output = [MaybeUninit::uninit(); 4];
+            let bytes = if let Some(first) = unicode {
+                let scalar = u32::from(first).checked_add(offset).and_then(char::from_u32)
+                    .ok_or(b"invalid Unicode charmap value".as_slice())?;
+                let progress = encoder.convert(scalar.encode_utf8(&mut utf8).as_bytes(), &mut output);
+                if progress.error.is_some() || progress.nonidentical != 0 {
+                    return Err(b"Unicode charmap value cannot be encoded in target codeset");
+                }
+                progress.output
+            } else {
+                if offset != 0 {
+                    increment(encoded)?;
+                }
+                &*encoded
+            };
+            if !(minimum..=maximum).contains(&bytes.len()) {
+                return Err(b"charmap byte sequence outside declared limits");
+            }
             insert_symbol(&mut symbols, symbol, bytes, decoder)
         };
         let first = key.iter().position(|&byte| byte == b'>').ok_or(b"expected charmap symbolic name".as_slice())?;
         let symbol = symbolic_name(&key[..=first])?;
         let suffix = &key[first + 1..];
         if suffix.is_empty() {
-            insert(symbol, encoded)?;
+            insert(symbol, 0)?;
         } else {
-            expand_range(symbol, suffix, encoded, insert)?;
+            expand_range(symbol, suffix, insert)?;
         }
     }
     if !ended || symbols.is_empty() {
@@ -192,7 +222,7 @@ fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {
 }
 
 fn expand_range(
-    first: &[u8], suffix: &[u8], encoded: &mut [u8], mut insert: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+    first: &[u8], suffix: &[u8], mut insert: impl FnMut(&[u8], u32) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let invalid = b"invalid charmap symbolic range".as_slice();
     let (radix, last) = if let Some(last) = suffix.strip_prefix(b"...") {
@@ -220,10 +250,7 @@ fn expand_range(
     let prefix = str::from_utf8(prefix).map_err(|_| invalid)?;
     for value in start..=end {
         let name = if radix == 10 { format!("{prefix}{value:0width$}") } else { format!("{prefix}{value:0width$X}") };
-        insert(name.as_bytes(), encoded)?;
-        if value < end {
-            increment(encoded)?;
-        }
+        insert(name.as_bytes(), value - start)?;
     }
     Ok(())
 }

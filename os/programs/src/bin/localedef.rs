@@ -44,6 +44,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
     let mut input_path = None;
     let mut charmap = None;
+    let mut target_codeset = None;
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && *argument != b"-") {
         if option == b"--" {
             break;
@@ -56,6 +57,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let slot = match kind {
             b'i' => &mut input_path,
             b'f' => &mut charmap,
+            b'u' => &mut target_codeset,
             _ => return usage(),
         };
         if value.is_none() || slot.is_some() {
@@ -68,9 +70,23 @@ fn run(start: &Startup<'_>) -> i32 {
         return usage();
     }
 
-    let charmap = charmap.unwrap_or(b"UTF-8");
+    let requested = match target_codeset {
+        Some(name) => match LocaleCodeset::named(name) {
+            Some(codeset) => Some(codeset),
+            None => {
+                diagnostic(NAME, name, b"unsupported target codeset");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let charmap = charmap.unwrap_or_else(|| requested.unwrap_or(LocaleCodeset::UTF8).name());
     let charmap_file;
     let (codeset, symbols, widths) = if let Some(codeset) = LocaleCodeset::named(charmap) {
+        if requested.is_some_and(|target| target.name() != codeset.name()) {
+            diagnostic(NAME, charmap, b"charmap codeset conflicts with -u");
+            return 2;
+        }
         (codeset, None, None)
     } else {
         let charmap_data = match input(charmap, read_source) {
@@ -80,7 +96,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 return 2;
             }
         };
-        charmap_file = match charmap_file::parse(&charmap_data) {
+        charmap_file = match charmap_file::parse(&charmap_data, requested) {
             Ok(file) => file,
             Err(message) => {
                 diagnostic(NAME, charmap, message);
@@ -235,7 +251,7 @@ fn compile<'a>(
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: localedef [-f charmap] [-i source] name");
+    diagnostic(NAME, b"", b"usage: localedef [-f charmap] [-i source] [-u codeset] name");
     2
 }
 
