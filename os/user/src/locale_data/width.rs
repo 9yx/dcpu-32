@@ -15,6 +15,14 @@ pub struct WidthRecord<'a> {
 }
 
 impl WidthRecord<'_> {
+    pub(super) fn reencode(self, codeset: LocaleCodeset, output: &mut [u8]) -> Option<&[u8]> {
+        let widths = self.entries.iter().map(|entry| {
+            let (scalar, width) = fields(entry);
+            (char::from_u32(scalar).expect("validated width scalar"), width)
+        });
+        write_width_record(codeset, self.default, widths, output)
+    }
+
     pub(crate) fn columns(self, character: u32) -> i32 {
         self.entries.binary_search_by_key(&character, |entry| fields(entry).0)
             .map_or(self.default, |index| fields(&self.entries[index]).1)

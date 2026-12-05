@@ -50,7 +50,7 @@ LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
 LOCPATH=/shadow:/fixtures localedef -f CP1251 -i /copy-compiled-cp1251 /tmp/custom
 LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 if LOCPATH=/fixtures localedef -i /copy-compiled-corrupt /tmp/custom; then exit 140; fi
-if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-ctype /tmp/classes-copy; then exit 141; fi
+if LOCPATH=/fixtures localedef -f ASCII -i /copy-compiled-ctype /tmp/classes-copy; then exit 141; fi
 if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-untagged /tmp/custom; then exit 142; fi
 LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f CP1251 -i /tagged-values /tmp/custom
@@ -123,6 +123,12 @@ if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; f
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
 localedef -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
 localedef -f /charmap-classes -i /classes /tmp/classes
+LOCPATH=/tmp localedef -i /copy-classes-source /tmp/classes-copy
+if LOCPATH=/tmp localedef -f ASCII -i /copy-classes-source /tmp/classes-copy; then exit 144; fi
+LOCPATH=/tmp LC_CTYPE=classes-copy locale charmap
+LOCPATH=/tmp LC_CTYPE=classes-copy grep -ix '\xd0\xb0' /named-lines-utf8
+LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:CyrTest:]]' /named-lines-utf8
+unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-copy /tmp/classes-copy
 if localedef -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
@@ -293,6 +299,10 @@ noexpr="^[\xcd\xed]"
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-width-duplicate: duplicate charmap character width
+localedef: /copy-classes-source: invalid or incompatible copied locale record
+UTF-8
+\xd0\x91
+\xd0\x91
 localedef: /classes-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 localedef: /class-name-invalid: invalid LC_CTYPE class name
@@ -570,6 +580,8 @@ echo ifs-characters-ok
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
                        b'blank \\xa0\npunct !\ntoupper (<U0430>, <U0411>)\n'
                        b'charclass "CyrTest";"Empty"\nCyrTest <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
+        add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
+        add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
         add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')

@@ -159,15 +159,29 @@ fn take_section(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     tail.split_at_checked(usize::from(u16::from_le_bytes(*length)))
 }
 
-pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
-    if record.len() > RECORD_MAX { return None; }
-    let (tail, version) = if let Some(tail) = record.strip_prefix(MAGIC) { (tail, 3) }
-        else if let Some(tail) = record.strip_prefix(CASE_MAGIC) { (tail, 2) }
-        else { (record.strip_prefix(CLASS_MAGIC)?, 1) };
+struct ClassSections<'a> {
+    magic: &'static [u8],
+    version: u8,
+    codeset: LocaleCodeset,
+    widths: &'a [u8],
+    rules: &'a [u8],
+}
+
+fn class_sections(record: &[u8]) -> Option<ClassSections<'_>> {
+    if record.len() > RECORD_MAX {
+        return None;
+    }
+    let (magic, version) = [(MAGIC, 3), (CASE_MAGIC, 2), (CLASS_MAGIC, 1)].into_iter()
+        .find(|(magic, _)| record.starts_with(magic))?;
+    let tail = &record[magic.len()..];
     let name = CStr::from_bytes_until_nul(tail).ok()?;
     let codeset = LocaleCodeset::named(name.to_bytes())?;
-    let tail = &tail[name.to_bytes_with_nul().len()..];
-    let (widths, mut tail) = take_section(tail)?;
+    let (widths, rules) = take_section(&tail[name.to_bytes_with_nul().len()..])?;
+    Some(ClassSections { magic, version, codeset, widths, rules })
+}
+
+pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
+    let ClassSections { version, codeset, widths, rules: mut tail, .. } = class_sections(record)?;
     let widths = if widths.is_empty() {
         None
     } else {
@@ -208,6 +222,35 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
         return None;
     }
     Some(profile)
+}
+
+/// Retag Unicode tables for another codeset, rejecting unrepresentable entries.
+pub fn reencode_ctype_record<'a>(
+    record: &[u8], codeset: LocaleCodeset, replacement_widths: &[u8], output: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if let Some(widths) = read_width_record(record) {
+        if replacement_widths.is_empty() {
+            return widths.reencode(codeset, output);
+        }
+        let record = write_parts(output, &[replacement_widths])?;
+        read_width_record(record).filter(|widths| widths.codeset.name() == codeset.name())?;
+        return Some(record);
+    }
+
+    let sections = class_sections(record)?;
+    let source = read_class_record(record)?;
+    let mut width_buffer = [0; RECORD_MAX];
+    let widths = if !replacement_widths.is_empty() {
+        replacement_widths
+    } else if let Some(widths) = source.widths {
+        widths.reencode(codeset, &mut width_buffer)?
+    } else {
+        &[]
+    };
+    let length = u16::try_from(widths.len()).ok()?.to_le_bytes();
+    let record = write_parts(output, &[sections.magic, codeset.name(), b"\0", &length, widths, sections.rules])?;
+    read_class_record(record)?;
+    Some(record)
 }
 
 pub fn write_class_record<'a, 'names>(
@@ -258,4 +301,61 @@ pub fn write_class_record<'a, 'names>(
     let record = &output[..length];
     read_class_record(record)?;
     Some(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale_data::write_width_record;
+
+    #[test]
+    fn reencoding_ctype_preserves_unicode_tables_and_rejects_lost_members() {
+        let cp1251 = LocaleCodeset::named(b"CP1251").unwrap();
+        let ascii = LocaleCodeset::named(b"ASCII").unwrap();
+        let mut widths = [0; 128];
+        let widths = write_width_record(cp1251, 2, [('А', 4)].into_iter(), &mut widths).unwrap();
+        let mut original = [0; 256];
+        let original = write_class_record(
+            cp1251,
+            widths,
+            [('А', complete_mask('А', Upper.bit(), 0).unwrap()),
+             ('а', complete_mask('а', Lower.bit(), 0).unwrap())].into_iter(),
+            [[('А', 'а')].into_iter(), [('а', 'А')].into_iter()],
+            [(b"CyrTest".as_slice(), ['А', 'а'].into_iter())].into_iter(),
+            &mut original,
+        ).unwrap();
+        let mut output = [0; 256];
+        let converted = reencode_ctype_record(original, LocaleCodeset::UTF8, &[], &mut output).unwrap();
+        let profile = read_class_record(converted).unwrap();
+        assert_eq!(profile.codeset.name(), b"UTF-8");
+        assert!(profile.contains('А' as u32, Upper));
+        assert_eq!(profile.map_case('а' as u32, Case::Upper), Some('А' as u32));
+        assert!(profile.named.iter().next().unwrap().contains('а' as u32));
+        assert_eq!(profile.widths.unwrap().columns('А' as u32), 4);
+        assert!(reencode_ctype_record(original, ascii, &[], &mut output).is_none());
+        assert!(reencode_ctype_record(widths, ascii, &[], &mut output).is_none());
+
+        let mut replacement = [0; 128];
+        let replacement = write_width_record(LocaleCodeset::UTF8, 3, [('А', 5)].into_iter(), &mut replacement).unwrap();
+        let converted = reencode_ctype_record(original, LocaleCodeset::UTF8, replacement, &mut output).unwrap();
+        assert_eq!(read_class_record(converted).unwrap().widths.unwrap().columns('А' as u32), 5);
+        let converted = reencode_ctype_record(widths, LocaleCodeset::UTF8, &[], &mut output).unwrap();
+        assert_eq!(read_width_record(converted).unwrap().columns('А' as u32), 4);
+    }
+
+    #[test]
+    fn reencoding_version_one_preserves_implicit_case_mapping() {
+        let mask = complete_mask('Б', Upper.bit(), 0).unwrap().to_le_bytes();
+        let mut original = [0; 128];
+        let original = write_parts(&mut original, &[
+            CLASS_MAGIC, b"UTF-8\0", b"\0\0", &('Б' as u32).to_le_bytes(), &mask,
+        ]).unwrap();
+        let mut output = [0; 128];
+        let cp1251 = LocaleCodeset::named(b"CP1251").unwrap();
+        let converted = reencode_ctype_record(original, cp1251, &[], &mut output).unwrap();
+        let profile = read_class_record(converted).unwrap();
+        assert_eq!(profile.codeset.name(), b"WINDOWS-1251");
+        assert!(profile.contains('Б' as u32, Upper));
+        assert_eq!(profile.map_case('Б' as u32, Case::Lower), None);
+    }
 }

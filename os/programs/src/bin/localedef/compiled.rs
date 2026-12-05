@@ -7,7 +7,7 @@ use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
     ffi::InstalledLocaleRecord,
     locale_data::{CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY,
-        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, read_time_record, write_time_record},
+        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::reencode_ctype_record, read_time_record, write_time_record},
 };
 
 use super::{compile, source::Definition};
@@ -18,10 +18,11 @@ pub(super) fn copy<'a>(
     category: &[u8], record: InstalledLocaleRecord, codeset: LocaleCodeset,
     widths: &[u8], output: &'a mut [u8],
 ) -> Result<&'a [u8], &'static [u8]> {
-    if category == CTYPE_CATEGORY && !widths.is_empty() {
-        return Err(b"copy a locale source to apply new character widths");
+    let source_codeset = record.codeset.filter(|source| source.name() != codeset.name());
+    if category == CTYPE_CATEGORY && (source_codeset.is_some() || !widths.is_empty()) {
+        return reencode_ctype_record(record.bytes, codeset, widths, output).ok_or(INVALID);
     }
-    let Some(source_codeset) = record.codeset.filter(|source| source.name() != codeset.name()) else {
+    let Some(source_codeset) = source_codeset else {
         return Ok(record.bytes);
     };
     let decoder = Converter::new(b"UTF-8", source_codeset.name()).ok_or(INVALID)?;
