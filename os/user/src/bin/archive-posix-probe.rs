@@ -20,6 +20,7 @@ fn run() -> i32 {
     let shared_root = dup(root).unwrap();
     let tmp_inode = stat(b"/tmp").unwrap().st_ino;
     let dev_inode = stat(b"/dev").unwrap().st_ino;
+    let sys_inode = stat(b"/sys").unwrap().st_ino;
     let proc_inode = stat(b"/proc").unwrap().st_ino;
     let mut entries = [DirEntry::EMPTY; 1];
     let mut after_proc = None;
@@ -31,12 +32,14 @@ fn run() -> i32 {
         b"data",
         b"alias",
         b"proc",
+        b"sys",
         b"tmp",
         b"dev",
     ] {
         assert_eq!(read_dir(shared_root, &mut entries, 0), Ok(1));
         assert_eq!(entries[0].name(), name);
         match name {
+            b"sys" => assert_eq!((entries[0].d_ino, entries[0].d_type), (sys_inode, DT_DIR)),
             b"tmp" => assert_eq!((entries[0].d_ino, entries[0].d_type), (tmp_inode, DT_DIR)),
             b"dev" => assert_eq!((entries[0].d_ino, entries[0].d_type), (dev_inode, DT_DIR)),
             b"proc" => {
@@ -53,7 +56,7 @@ fn run() -> i32 {
     let after_proc = after_proc.unwrap();
     assert_eq!(lseek(root, after_proc, SEEK_SET), Ok(after_proc));
     assert_eq!(read_dir(shared_root, &mut entries, 0), Ok(1));
-    assert_eq!((entries[0].name(), entries[0].d_ino), (b"tmp".as_slice(), tmp_inode));
+    assert_eq!((entries[0].name(), entries[0].d_ino), (b"sys".as_slice(), sys_inode));
     close(shared_root).unwrap();
     close(root).unwrap();
 
