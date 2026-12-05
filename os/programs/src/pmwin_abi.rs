@@ -4,7 +4,8 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, Thread, PM_REMOVE, WM_QUIT};
+use dcpu32_gpi::{Gpi, Rect};
+use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::Point;
 
 mod window;
@@ -61,7 +62,24 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     get_current_time,
     in_send_message,
     query_queue_status: window::query_queue_status,
+    fill_rect, invert_rect,
 };
+
+fn device_rect(rect: RectL) -> Rect {
+    let rect = rect.word_coordinates();
+    Rect::new(rect.left, rect.bottom, rect.right, rect.top)
+}
+
+extern "C" fn fill_rect(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, color: i32) -> u32 {
+    let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
+    u32::from(ps.fill_device_rectangle(device_rect(*rect), color).is_ok())
+}
+
+extern "C" fn invert_rect(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>) -> u32 {
+    let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
+    ps.invert_device_rectangle(device_rect(*rect));
+    1
+}
 
 fn owner() -> Option<(u32, u32)> {
     let thread = thread_self();

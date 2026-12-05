@@ -891,6 +891,22 @@ impl DeviceContext<'_> {
         };
     }
 
+    pub(super) fn invert_pel(&mut self, index: usize) {
+        if let Some(bitmap) = &mut self.selected_bitmap {
+            let color = bitmap.invert_pixel(index);
+            self.pixels[index] = dcpu32_pmgre::nearest_index(self.colors, color);
+            return;
+        }
+        let size = self.palette().len();
+        let pel = if size.is_power_of_two() {
+            self.pel_at(index) ^ (size - 1) as u8
+        } else {
+            let color = self.color_at(index);
+            self.pel_for(Rgb::from_u32(!color.to_u32() & 0x00ff_ffff))
+        };
+        self.store_pel(index, pel);
+    }
+
     pub(super) fn index(&self, point: Point) -> Option<usize> {
         if point.x < 0 || point.y < 0 || point.x >= self.width || point.y >= self.height {
             return None;

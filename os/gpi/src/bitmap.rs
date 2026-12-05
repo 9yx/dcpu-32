@@ -1,5 +1,5 @@
 //! GpiBitBlt works in device coordinates regardless of the modelling transform.
-use crate::{point_bounds, transform::Space, Gpi, GpiError, GpiResult, Point, Rect, Rgb};
+use crate::{point_bounds, transform::Space, DeviceContext, Gpi, GpiError, GpiResult, Point, Rect, Rgb};
 use crate::device::DriverKind;
 use dcpu32_gdi::{ColorRef, Rop3};
 
@@ -83,6 +83,42 @@ impl Source<'_> {
 }
 
 impl Gpi<'_> {
+    /// Fill a half-open device rectangle with a logical colour, independent of the current mix and pattern.
+    pub fn fill_device_rectangle(&mut self, rect: Rect, color: i32) -> GpiResult<()> {
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let pel = self.surface.pel_for(self.resolve(color)?);
+        self.draw_device_rectangle(rect, |surface, index| surface.store_pel(index, pel));
+        Ok(())
+    }
+
+    /// Complement the stored device pels inside a half-open device rectangle.
+    pub fn invert_device_rectangle(&mut self, rect: Rect) {
+        self.draw_device_rectangle(rect, |surface, index| surface.invert_pel(index));
+    }
+
+    fn draw_device_rectangle(
+        &mut self, rect: Rect, mut draw: impl FnMut(&mut DeviceContext<'_>, usize),
+    ) {
+        let Some(bounds) = self.drawable_bounds().intersection(rect) else { return; };
+        for y in bounds.bottom..bounds.top {
+            for x in bounds.left..bounds.right {
+                let point = Point::new(x, y);
+                if !self.device_visible(point) { continue; }
+                if let Some(hit) = &mut self.picking {
+                    *hit = true;
+                } else {
+                    self.note_pick(point);
+                    if self.display_enabled {
+                        let index = self.surface.index(point).unwrap();
+                        draw(&mut self.surface, index);
+                    }
+                }
+            }
+        }
+    }
+
     /// Transfer from another PS, or use None for a source-independent operation.
     pub fn bit_blt(
         &mut self,
@@ -534,6 +570,22 @@ impl<'a> Bitmap<'a> {
             *byte = (*byte & !mask) | (index << shift);
             self.palette[usize::from(index)]
         }
+    }
+
+    pub(super) fn invert_pixel(&mut self, index: usize) -> Rgb {
+        let (row, x) = self.raster_offset(index);
+        let BitmapBytes::Writable(bytes) = &mut self.bytes else { unreachable!() };
+        let row = &mut bytes[row..row + self.stride];
+        if self.info.bits == 24 {
+            for channel in &mut row[x * 3..x * 3 + 3] {
+                *channel = !*channel;
+            }
+        } else {
+            let bits = usize::from(self.info.bits);
+            let shift = 8 - bits - x * bits % 8;
+            row[x * bits / 8] ^= (255u8 >> (8 - bits)) << shift;
+        }
+        self.info.rgb(row, x, self.palette)
     }
 
     /// Optional physical dimensions in tenths of a millimetre.

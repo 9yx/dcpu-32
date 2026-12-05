@@ -9370,3 +9370,42 @@ fn presentation_request_checks_drawing_mode_segments_and_elements() {
     assert_eq!(ps.start_request(&segments, 0x0100).err(), Some(GpiError(0x2079)));
     assert!(ps.start_request(&segments, 0).is_ok());
 }
+
+#[test]
+fn pm_rectangle_raster_preserves_attributes_and_complements_device_indices() {
+    use dcpu32_gpi::{bitmap::BitmapInfo, transform::MatrixMode};
+
+    let palette = [
+        Rgb::BLACK, Rgb::new(0, 0, 255), Rgb::new(255, 0, 0), Rgb::new(255, 0, 255),
+        Rgb::new(0, 255, 0), Rgb::new(0, 255, 255), Rgb::new(255, 255, 0), Rgb::WHITE,
+        Rgb::new(128, 128, 128), Rgb::new(0, 0, 128), Rgb::new(128, 0, 0), Rgb::new(128, 0, 128),
+        Rgb::new(0, 128, 0), Rgb::new(0, 128, 128), Rgb::new(128, 64, 0), Rgb::new(192, 192, 192),
+    ];
+    let mut surface = [0; 8];
+    let mut backing = [0; 8];
+    let mut entries = [Rgb::BLACK; 16];
+    let mut ps = Gpi::new_memory(&mut surface, 4, 2, &palette).unwrap();
+    let mut bitmap = Some(ps.create_bitmap(
+        BitmapInfo { width: 4, height: 2, bits: 4 }, Some((&[0; 8], &palette)), &mut backing, &mut entries,
+    ).unwrap());
+    ps.set_bitmap(&mut bitmap).unwrap();
+    let position = Point::new(27, 11);
+    ps.set_position(position).unwrap();
+    ps.set_foreground(3).unwrap();
+    ps.set_mix(MixMode::Leave).unwrap();
+    ps.set_model_transform(&[65536, 0, 0, 0, 65536, 0, 20, 0, 1], MatrixMode::Replace).unwrap();
+    ps.set_clip(Rect::new(1, 0, 3, 2)).unwrap();
+
+    let rect = Rect::new(0, 0, 2, 1);
+    ps.fill_device_rectangle(rect, 2).unwrap();
+    assert!(ps.fill_device_rectangle(rect, 256).is_err());
+    let mut rows = [0; 8];
+    let mut colors = [Rgb::BLACK; 16];
+    assert_eq!(ps.query_bitmap_bits(0, 2, 4, &mut colors, &mut rows), Ok(2));
+    assert_eq!(rows, [2, 0, 0, 0, 0, 0, 0, 0]);
+
+    ps.invert_device_rectangle(rect);
+    assert_eq!(ps.query_bitmap_bits(0, 2, 4, &mut colors, &mut rows), Ok(2));
+    assert_eq!(rows, [13, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!((ps.foreground(), ps.mix(), ps.position(), ps.save_depth()), (3, MixMode::Leave, position, 0));
+}

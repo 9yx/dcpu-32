@@ -145,6 +145,11 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let address = dll.entry_by_ordinal(ordinal).ok_or(u32::from(ordinal))?;
         (dll.entry(name) == Some(address)).then_some(address).ok_or(u32::from(ordinal))
     };
+    let query_version: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(250, b"WINQUERYVERSION")?) };
+    if query_version(0) != 0x0000_0a0a || query_version(u32::MAX) != 0x0000_0a0a {
+        return Err(line!());
+    }
     let initialize: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) };
     let create: extern "C" fn(&mut Thread<'_>, u32, i32) -> u32 =
@@ -195,6 +200,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     }
 
     expect!(anchor != 0 && queue != 0);
+    expect!(query_version(anchor) == 0x0000_0a0a);
     let before = millis()?;
     let sampled = get_current_time(anchor);
     expect!(sampled.wrapping_sub(before) <= millis()?.wrapping_sub(before));
@@ -1010,7 +1016,7 @@ fn check_window_surface(
 ) -> Result<(), u32> {
     use dcpu32_gpi::{
         bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
-        DeviceContext, Point, Rect, Rgb,
+        DeviceContext, Gpi, MixMode, Point, Rect, Rgb,
     };
     use dcpu32_user::time::Timespec;
 
@@ -1023,6 +1029,10 @@ fn check_window_surface(
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
 
+    let fill: extern "C" fn(Option<&mut Gpi<'_>>, Option<&RectL>, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(173, b"WINFILLRECT")?) };
+    let invert: extern "C" fn(Option<&mut Gpi<'_>>, Option<&RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(172, b"WININVERTRECT")?) };
     let full = RectL::new(0, 0, 50, 60);
     let patch = RectL::new(3, 59, 5, 60);
     let mut pels = [0; 50 * 60];
@@ -1046,8 +1056,21 @@ fn check_window_surface(
     if invalidate(thread, hwnd, Some(&patch), 0) != 1 { return Err(line!()); }
     if begin(thread, hwnd, &mut paint, None) != 0 { return Err(line!()); }
     let ps = paint.presentation_space();
-    ps.set_foreground(-2).map_err(|_| line!())?;
-    ps.set_pel_at(Point::new(0, 59)).map_err(|_| line!())?;
+    ps.set_foreground(-1).map_err(|_| line!())?;
+    ps.set_mix(MixMode::Leave).map_err(|_| line!())?;
+    ps.set_position(Point::new(10, 11)).map_err(|_| line!())?;
+    let first_pel = RectL::new(0, 59, 1, 60);
+    if fill(Some(ps), Some(&first_pel), -2) != 1
+        || ps.pel_at(Point::new(0, 59)) != Ok(Rgb::WHITE)
+        || ps.pel_at(Point::new(1, 59)) != Ok(Rgb::BLACK)
+        || invert(Some(ps), Some(&first_pel)) != 1
+        || ps.pel_at(Point::new(0, 59)) != Ok(Rgb::BLACK)
+        || invert(Some(ps), Some(&first_pel)) != 1
+        || ps.pel_at(Point::new(0, 59)) != Ok(Rgb::WHITE)
+        || ps.position() != Point::new(10, 11) || ps.mix() != MixMode::Leave || ps.foreground() != -1
+    {
+        return Err(line!());
+    }
     if end(thread, &mut paint) != 1
         || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != patch
     {
@@ -1074,9 +1097,10 @@ fn check_window_surface(
         return Err(line!());
     }
     let ps = paint.presentation_space();
-    ps.set_foreground(-2).map_err(|_| line!())?;
-    ps.set_pel_at(Point::new(3, 59)).map_err(|_| line!())?;
-    ps.set_pel_at(Point::new(1, 59)).map_err(|_| line!())?;
+    let clipped_fill = RectL::new(1, 59, 4, 60);
+    if fill(Some(ps), Some(&clipped_fill), -2) != 1 || invert(None, Some(&clipped_fill)) != 0 {
+        return Err(line!());
+    }
     if end(thread, &mut paint) != 1 || paint.presentation_space().clip() != Rect::new(0, 0, 50, 60)
         || query(thread, hwnd, Some(&mut bounds)) != 0 || bounds != RectL::EMPTY
         || end(thread, &mut paint) != 0

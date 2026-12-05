@@ -267,4 +267,6 @@ pub struct QueueApi {
     pub get_current_time: extern "C" fn(u32) -> u32,
     pub in_send_message: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub query_queue_status: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub fill_rect: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>, i32) -> u32,
+    pub invert_rect: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>) -> u32,
 }

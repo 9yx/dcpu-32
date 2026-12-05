@@ -2,6 +2,7 @@
 #![no_std]
 
 use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
+use dcpu32_gpi::Gpi;
 use dcpu32_win_user::Point;
 
 #[path = "pmwin/rects.rs"]
@@ -407,4 +408,22 @@ pub extern "C" fn WININSENDMSG(thread: &Thread<'_>, anchor: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn WINQUERYQUEUESTATUS(thread: &Thread<'_>, desktop: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_queue_status)(thread, desktop) }
+}
+
+#[link_section = ".text.os2.250"]
+#[no_mangle]
+pub extern "C" fn WINQUERYVERSION(_anchor: u32) -> u32 {
+    0x0000_0a0a
+}
+
+#[link_section = ".text.os2.172"]
+#[no_mangle]
+pub extern "C" fn WININVERTRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.invert_rect)(ps, rect) }
+}
+
+#[link_section = ".text.os2.173"]
+#[no_mangle]
+pub extern "C" fn WINFILLRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, color: i32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.fill_rect)(ps, rect, color) }
 }
