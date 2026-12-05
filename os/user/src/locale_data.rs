@@ -5,11 +5,81 @@ use core::ffi::CStr;
 pub const DIRECTORY: &[u8] = b"/usr/lib/locale";
 pub const MESSAGE_CATEGORY: &[u8] = b"LC_MESSAGES";
 pub const NUMERIC_CATEGORY: &[u8] = b"LC_NUMERIC";
+pub const MONETARY_CATEGORY: &[u8] = b"LC_MONETARY";
 pub const NAME_CAPACITY: usize = 64;
 pub const RECORD_MAX: usize = 4096;
 pub const STOP_GROUPING: u8 = 0xff;
 const MESSAGE_MAGIC: &[u8] = b"DCPU32-LOCALE\x01M";
 const NUMERIC_MAGIC: &[u8] = b"DCPU32-LOCALE\x01N";
+const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
+
+pub const MONETARY_STRINGS: [&[u8]; 7] = [
+    b"int_curr_symbol", b"currency_symbol", b"mon_decimal_point", b"mon_thousands_sep",
+    b"mon_grouping", b"positive_sign", b"negative_sign",
+];
+pub const MONETARY_SETTINGS: [(&[u8], u8); 14] = [
+    (b"int_frac_digits", 126), (b"frac_digits", 126),
+    (b"p_cs_precedes", 1), (b"p_sep_by_space", 2), (b"p_sign_posn", 4),
+    (b"n_cs_precedes", 1), (b"n_sep_by_space", 2), (b"n_sign_posn", 4),
+    (b"int_p_cs_precedes", 1), (b"int_p_sep_by_space", 2), (b"int_p_sign_posn", 4),
+    (b"int_n_cs_precedes", 1), (b"int_n_sep_by_space", 2), (b"int_n_sign_posn", 4),
+];
+
+#[derive(Clone, Copy)]
+pub struct Monetary<'a> {
+    pub international: &'a CStr,
+    pub currency: &'a CStr,
+    pub radix: &'a CStr,
+    pub thousands: &'a CStr,
+    pub grouping: &'a CStr,
+    pub positive: &'a CStr,
+    pub negative: &'a CStr,
+    pub settings: [u8; MONETARY_SETTINGS.len()],
+}
+
+impl<'a> Monetary<'a> {
+    pub fn from_record(record: &'a [u8]) -> Option<Self> {
+        if record.len() > RECORD_MAX {
+            return None;
+        }
+        let payload = record.strip_prefix(MONETARY_MAGIC)?;
+        let (settings, mut tail) = payload.split_first_chunk()?;
+        let mut strings = [c""; MONETARY_STRINGS.len()];
+        for field in &mut strings {
+            *field = CStr::from_bytes_until_nul(tail).ok()?;
+            tail = &tail[field.to_bytes_with_nul().len()..];
+        }
+        let money = Self::from_fields(strings, *settings);
+        (tail.is_empty() && money.valid()).then_some(money)
+    }
+
+    pub fn from_fields(
+        [international, currency, radix, thousands, grouping, positive, negative]: [&'a CStr; MONETARY_STRINGS.len()],
+        settings: [u8; MONETARY_SETTINGS.len()],
+    ) -> Self {
+        Self { international, currency, radix, thousands, grouping, positive, negative, settings }
+    }
+
+    fn valid(self) -> bool {
+        let international = self.international.to_bytes();
+        (international.is_empty()
+            || (matches!(international.len(), 4..=7) && international[..3].iter().all(u8::is_ascii_uppercase)))
+            && (self.radix.is_empty() || self.radix != self.thousands)
+            && valid_grouping(self.grouping)
+            && self.settings.iter().zip(MONETARY_SETTINGS).all(|(&value, (_, max))| value <= max || value == u8::MAX)
+    }
+
+    pub fn write_record<'out>(self, output: &'out mut [u8]) -> Option<&'out [u8]> {
+        if !self.valid() {
+            return None;
+        }
+        write_parts(output, &[
+            MONETARY_MAGIC, &self.settings, self.international.to_bytes_with_nul(), self.currency.to_bytes_with_nul(),
+            self.radix.to_bytes_with_nul(), self.thousands.to_bytes_with_nul(), self.grouping.to_bytes_with_nul(),
+            self.positive.to_bytes_with_nul(), self.negative.to_bytes_with_nul(),
+        ])
+    }
+}
 
 pub fn valid_name(name: &[u8]) -> bool {
     !name.is_empty() && name.len() < NAME_CAPACITY && !matches!(name, b"." | b"..")
@@ -74,14 +144,12 @@ impl Numeric<'_> {
     }
 
     fn valid(self) -> bool {
-        let groups = self.grouping.to_bytes();
-        let explicit = groups.strip_suffix(&[STOP_GROUPING]).unwrap_or(groups);
         matches!(self.radix.to_bytes(), [byte] if byte.is_ascii())
             && self.thousands.to_bytes().len() <= 4
             && self.thousands.is_empty() == self.separator.is_none()
             && self.separator != Some('\0')
             && self.radix != self.thousands
-            && explicit.iter().all(|&group| (1..=126).contains(&group))
+            && valid_grouping(self.grouping)
     }
 
     pub fn write_record<'a>(self, output: &'a mut [u8]) -> Option<&'a [u8]> {
@@ -94,6 +162,11 @@ impl Numeric<'_> {
             self.thousands.to_bytes_with_nul(), self.grouping.to_bytes_with_nul(),
         ])
     }
+}
+
+fn valid_grouping(grouping: &CStr) -> bool {
+    let groups = grouping.to_bytes();
+    groups.strip_suffix(&[STOP_GROUPING]).unwrap_or(groups).iter().all(|&group| (1..=126).contains(&group))
 }
 
 fn write_parts<'a>(output: &'a mut [u8], parts: &[&[u8]]) -> Option<&'a [u8]> {

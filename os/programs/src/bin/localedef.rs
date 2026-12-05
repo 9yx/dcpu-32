@@ -14,7 +14,7 @@ use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
     encoding::conversion::Converter,
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, Messages, Numeric, valid_name},
+    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX, Messages, Monetary, Numeric, valid_name},
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
 };
@@ -109,6 +109,27 @@ fn compile(
             let grouping = CStr::from_bytes_with_nul(&grouping).map_err(|_| invalid)?;
             let record = (Numeric { radix, thousands, grouping, separator }).write_record(output).ok_or(invalid)?;
             Ok((NUMERIC_CATEGORY, record))
+        }
+        source::Definition::Monetary(strings, settings) => {
+            let invalid = b"invalid or unrepresentable monetary conventions".as_slice();
+            if !strings[0].is_empty() && core::str::from_utf8(&strings[0]).map_err(|_| invalid)?.chars().count() != 4 {
+                return Err(invalid);
+            }
+            let mut fields = [c""; MONETARY_STRINGS.len()];
+            let mut storage: [Vec<u8>; MONETARY_STRINGS.len()] = Default::default();
+            let mut buffer = [MaybeUninit::uninit(); RECORD_MAX];
+            for (index, ((field, bytes), source)) in fields.iter_mut().zip(&mut storage).zip(&strings).enumerate() {
+                *field = if MONETARY_STRINGS[index] == b"mon_grouping" {
+                    CStr::from_bytes_with_nul(source).map_err(|_| invalid)?
+                } else {
+                    let encoded = encoded_string(source, converter, &mut buffer).ok_or(invalid)?.to_bytes_with_nul();
+                    bytes.try_reserve_exact(encoded.len()).map_err(|_| invalid)?;
+                    bytes.extend_from_slice(encoded);
+                    CStr::from_bytes_with_nul(bytes).map_err(|_| invalid)?
+                };
+            }
+            let record = Monetary::from_fields(fields, settings).write_record(output).ok_or(invalid)?;
+            Ok((MONETARY_CATEGORY, record))
         }
     }
 }

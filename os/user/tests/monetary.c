@@ -25,7 +25,7 @@ void _start(void) {
 
     errno = EBUSY;
     CHECK(strfmon(buffer, 1, "") == 0 && buffer[0] == 0 && errno == EBUSY);
-    CHECK(strfmon(buffer, sizeof buffer, "%+n", 1.0) == -1 && errno == EINVAL);
+    EXPECT("1.00", "%+n", 1.0);
     CHECK(strfmon(buffer, sizeof buffer, "%#n", 1.0) == -1 && errno == EINVAL);
     char bounded[6] = {'x', 'x', 'x', 'x', 'x', 'z'};
     CHECK(strfmon(bounded, 4, "%n", 1.0) == -1 && errno == E2BIG);

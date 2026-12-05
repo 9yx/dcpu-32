@@ -29,6 +29,7 @@ pub const RADIXCHAR: c_int = 75;
 pub const THOUSEP: c_int = 76;
 pub const YESEXPR: c_int = 77;
 pub const NOEXPR: c_int = 78;
+pub const CRNCYSTR: c_int = 79;
 
 fn value(item: c_int, charmap: Charmap, time: &TimeLocale, numeric: &NumericLocale) -> &'static CStr {
     match item {
@@ -59,6 +60,9 @@ pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
         let current = unsafe { locale::uselocale(core::ptr::null_mut()) };
         return message_item(item, current);
     }
+    if item == CRNCYSTR {
+        return unsafe { locale::currency_string(locale::uselocale(core::ptr::null_mut())) }.as_ptr().cast_mut();
+    }
     value(item, if item == CODESET { locale::charmap() } else { Charmap::Latin1 }, locale::time_locale(), locale::numeric_locale()).as_ptr().cast_mut()
 }
 
@@ -71,6 +75,9 @@ pub unsafe extern "C" fn nl_langinfo_l(item: c_int, locale: *mut Locale) -> *mut
     }
     if matches!(item, YESEXPR | NOEXPR) {
         return message_item(item, locale);
+    }
+    if item == CRNCYSTR {
+        return unsafe { locale::currency_string(locale) }.as_ptr().cast_mut();
     }
     value(item, if item == CODESET { unsafe { locale::locale_charmap(locale) } } else { Charmap::Latin1 }, unsafe { locale::time_locale_for(locale) }, unsafe { locale::numeric_locale_for(locale) }).as_ptr().cast_mut()
 }

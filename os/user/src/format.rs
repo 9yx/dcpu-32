@@ -85,22 +85,6 @@ mod grouping_tests {
     }
 }
 
-pub(crate) fn group_count(digits: usize, every: usize) -> usize {
-    (digits.saturating_sub(1)) / every
-}
-
-pub(crate) fn write_digit_groups<E>(
-    mut digits: &[u8], every: usize, mut write: impl FnMut(&[u8], bool) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut length = digits.len().saturating_sub(1) % every + 1;
-    while digits.len() > length {
-        write(&digits[..length], true)?;
-        digits = &digits[length..];
-        length = every;
-    }
-    write(digits, false)
-}
-
 pub trait Output {
     type Error;
 

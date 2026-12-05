@@ -4,53 +4,41 @@ use core::{ffi::{c_char, CStr}, mem::size_of, ptr, slice};
 
 use crate::{
     format::NumericLocale,
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING, Messages, Numeric},
+    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING, Messages, Monetary, Numeric},
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
     EFBIG, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
     PATH_MAX, close, fstat, open, read,
 };
-use super::{Lconv, POSIX_CONVENTIONS, RUSSIAN_MONEY_CONVENTIONS, numeric_conventions};
+
 
 struct Record {
     next: *mut Record,
     length: usize,
-    numeric: *const NumericProfile,
+    numeric: *const NumericLocale,
+    monetary: *const MonetaryProfile,
 }
 
-pub(super) struct NumericProfile {
-    pub data: NumericLocale,
-    conventions: [Lconv; 2],
+pub(super) struct MonetaryProfile {
+    pub data: Monetary<'static>,
+    pub grouping: &'static CStr,
+    pub currency_string: &'static CStr,
 }
 
-impl NumericProfile {
-    pub fn conventions(&self, russian_money: bool) -> *mut Lconv {
-        ptr::from_ref(&self.conventions[usize::from(russian_money)]).cast_mut()
+fn profile_storage<T>(grouping: &'static CStr, extra: usize) -> Result<(*mut T, &'static CStr), u32> {
+    let groups = grouping.to_bytes_with_nul();
+    let node = super::super::malloc(size_of::<T>() + groups.len() + extra).cast::<T>();
+    if node.is_null() {
+        return Err(ENOMEM);
     }
-
-    fn new(number: Numeric<'static>) -> Result<&'static Self, u32> {
-        let groups = number.grouping.to_bytes_with_nul();
-        let node = super::super::malloc(size_of::<Self>() + groups.len()).cast::<Self>();
-        if node.is_null() {
-            return Err(ENOMEM);
+    unsafe {
+        let bytes = node.add(1).cast::<u8>();
+        ptr::copy_nonoverlapping(groups.as_ptr(), bytes, groups.len());
+        if groups.len() >= 2 && groups[groups.len() - 2] == STOP_GROUPING {
+            bytes.add(groups.len() - 2).write(c_char::MAX as u8);
         }
-        unsafe {
-            let bytes = node.add(1).cast::<u8>();
-            ptr::copy_nonoverlapping(groups.as_ptr(), bytes, groups.len());
-            if groups.len() >= 2 && groups[groups.len() - 2] == STOP_GROUPING {
-                bytes.add(groups.len() - 2).write(c_char::MAX as u8);
-            }
-            let grouping = CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, groups.len()));
-            let data = NumericLocale {
-                radix: number.radix, thousands: number.thousands, grouping, separator: number.separator,
-            };
-            let conventions = [
-                numeric_conventions(&data, POSIX_CONVENTIONS),
-                numeric_conventions(&data, RUSSIAN_MONEY_CONVENTIONS),
-            ];
-            node.write(Self { data, conventions });
-            Ok(&*node)
-        }
+        let grouping = CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, groups.len()));
+        Ok((node, grouping))
     }
 }
 
@@ -71,15 +59,49 @@ pub(super) fn messages(name: &[u8]) -> Result<Messages<'static>, u32> {
     }).map(|data| data.unwrap_or(Messages::POSIX))
 }
 
-pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericProfile, u32> {
+pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericLocale, u32> {
     lookup(name, NUMERIC_CATEGORY, |bytes| Numeric::from_record(bytes).is_some(), |record| {
         // The record cache lock serializes publication of the profile.
         unsafe {
             if (*record).numeric.is_null() {
                 let number = Numeric::from_record(payload(record)).ok_or(EINVAL)?;
-                (*record).numeric = NumericProfile::new(number)?;
+                let (node, grouping) = profile_storage::<NumericLocale>(number.grouping, 0)?;
+                node.write(NumericLocale {
+                    radix: number.radix, thousands: number.thousands, grouping, separator: number.separator,
+                });
+                (*record).numeric = node;
             }
             Ok(&*(*record).numeric)
+        }
+    })?.ok_or(ENOENT)
+}
+
+pub(super) fn monetary(name: &[u8]) -> Result<&'static MonetaryProfile, u32> {
+    lookup(name, MONETARY_CATEGORY, |bytes| Monetary::from_record(bytes).is_some(), |record| {
+        unsafe {
+            if (*record).monetary.is_null() {
+                let data = Monetary::from_record(payload(record)).ok_or(EINVAL)?;
+                let symbol = data.currency.to_bytes();
+                let prefix = match (data.settings[2], data.settings[5]) {
+                    (1, 1) => Some(b'-'),
+                    (0, 0) => Some(b'+'),
+                    _ => None,
+                }.filter(|_| !symbol.is_empty());
+                let extra = prefix.map_or(0, |_| symbol.len() + 2);
+                let (node, grouping) = profile_storage::<MonetaryProfile>(data.grouping, extra)?;
+                let currency_string = if let Some(prefix) = prefix {
+                    let bytes = node.add(1).cast::<u8>().add(grouping.to_bytes_with_nul().len());
+                    bytes.write(prefix);
+                    ptr::copy_nonoverlapping(symbol.as_ptr(), bytes.add(1), symbol.len());
+                    bytes.add(extra - 1).write(0);
+                    CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, extra))
+                } else {
+                    c""
+                };
+                node.write(MonetaryProfile { data, grouping, currency_string });
+                (*record).monetary = node;
+            }
+            Ok(&*(*record).monetary)
         }
     })?.ok_or(ENOENT)
 }
@@ -173,7 +195,7 @@ unsafe fn intern(bytes: &[u8]) -> Result<*mut Record, u32> {
         if node.is_null() {
             return Err(ENOMEM);
         }
-        node.write(Record { next: RECORDS, length: bytes.len(), numeric: ptr::null() });
+        node.write(Record { next: RECORDS, length: bytes.len(), numeric: ptr::null(), monetary: ptr::null() });
         let payload = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());
         RECORDS = node;

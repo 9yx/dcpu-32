@@ -1,4 +1,4 @@
-"""Compile, replace, and load guest LC_MESSAGES records through POSIX files."""
+"""Compile, replace, and load guest locale categories through POSIX files."""
 from io import BytesIO
 from pathlib import Path
 import subprocess
@@ -16,6 +16,10 @@ localedef -i /number /tmp/custom
 LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k LC_NUMERIC yesexpr
 localedef -i /number-stop /tmp/custom
 LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k LC_NUMERIC yesexpr
+localedef -i /money /tmp/custom
+LOCPATH=/tmp LC_MONETARY=custom LC_NUMERIC=custom locale -k currency_symbol mon_decimal_point mon_grouping n_sign_posn int_frac_digits decimal_point
+if localedef -i /money-invalid /tmp/custom; then exit 92; fi
+LOCPATH=/tmp LC_MONETARY=custom locale -k currency_symbol
 if localedef -i /invalid /tmp/custom; then exit 90; fi
 LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
 localedef /tmp/custom </replacement
@@ -39,6 +43,14 @@ decimal_point=","
 thousands_sep="\xe2\x80\xaf"
 grouping=3;-1
 yesexpr="^[sS]"
+decimal_point=","
+currency_symbol="T$"
+mon_decimal_point=":"
+mon_grouping=3;-1
+int_frac_digits=3
+n_sign_posn=4
+localedef: /money-invalid: invalid monetary setting
+currency_symbol="T$"
 localedef: /invalid: invalid or unrepresentable response expression
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -81,6 +93,10 @@ with TemporaryDirectory() as temporary:
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
         add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;2\nEND LC_NUMERIC\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
+        add("money", b'LC_MONETARY\nint_curr_symbol "USD "\ncurrency_symbol "T$"\n'
+                     b'mon_decimal_point ":"\nmon_thousands_sep "."\nmon_grouping 3;-1\n'
+                     b'negative_sign "~"\nfrac_digits 2\nint_frac_digits 3\nn_sign_posn 4\nEND LC_MONETARY\n')
+        add("money-invalid", b'LC_MONETARY\nn_sign_posn 5\nEND LC_MONETARY\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
@@ -94,4 +110,4 @@ with TemporaryDirectory() as temporary:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("localedef installed and reloaded LC_MESSAGES and LC_NUMERIC in both boot profiles")
+print("localedef installed and reloaded LC_MESSAGES, LC_NUMERIC and LC_MONETARY in both boot profiles")
