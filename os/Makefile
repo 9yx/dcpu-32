@@ -523,6 +523,7 @@ linux-check: linux-proc-check
 linux-proc-check: boot-9p-binaries image-tool emulator
 	$(GUEST) build $(FLAGS) -p dcpu32-user --bin linux-proc-probe
 	tar --format=ustar --mode=0755 --numeric-owner --owner=0 --group=0 -cf "$(OUT)/linux-proc.ustar" -C "$(BINS)" linux-proc-probe
+	tar --format=ustar --mode=6755 --numeric-owner --owner=1234 --group=2345 --transform='s/linux-proc-probe/setid-probe/' -rf "$(OUT)/linux-proc.ustar" -C "$(BINS)" linux-proc-probe
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/linux-proc-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-proc.bin" --archive "$(BINS)/archive-server"
 	"$(EMU)" run "$(OUT)/linux-proc.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-proc.ustar" < /dev/null > "$(OUT)/linux-proc.log"
 	grep -Fx 'Linux proc fd and exe ok' "$(OUT)/linux-proc.log"

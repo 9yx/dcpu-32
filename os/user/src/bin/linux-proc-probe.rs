@@ -3,7 +3,16 @@
 use dcpu32_user::{self as os, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR};
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! { os::exit(run()) }
+pub unsafe extern "C" fn _start(block: *const dcpu32_guest::StartBlock) -> ! {
+    let args = unsafe { block.as_ref().and_then(|block| dcpu32_guest::Args::from_start(block)) };
+    if let Some(mode @ (b"mapped" | b"locked")) = args.as_ref().and_then(|args| args.get(0)) {
+        let (uid, gid) = if mode == b"mapped" { (1234, 2345) } else { (1000, 1000) };
+        assert_eq!(os::getresuid(), Ok([1000, uid, uid]));
+        assert_eq!(os::getresgid(), Ok([1000, gid, gid]));
+        os::exit(0);
+    }
+    os::exit(run())
+}
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -129,6 +138,19 @@ fn run() -> i32 {
         assert_eq!(os::open(LINK, O_RDONLY), Err(os::ENOENT));
         os::write(1, b"Linux proc fd and exe ok\n").unwrap();
         return 0;
+    }
+    for mode in [b"mapped", b"locked"] {
+        let child = os::fork().unwrap();
+        if child == 0 {
+            os::setgid(1000).unwrap();
+            os::setuid(1000).unwrap();
+            if mode == b"locked" {
+                os::process::control(dcpu32_os_abi::process_control::SET_NO_NEW_PRIVS, [1, 0, 0, 0]).unwrap();
+            }
+            os::execve(b"/setid-probe", &[mode], &[]).unwrap();
+            os::exit(126);
+        }
+        assert_eq!(os::waitpid(child, 0), Ok((child, 0)));
     }
     file_mapping_identity();
     let file = os::open_mode(b"/tmp/proc-live", O_CREAT | O_RDWR, 0o600).unwrap();
