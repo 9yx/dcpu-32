@@ -644,3 +644,9 @@ bench = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("dcpu32"))'] }
+
+[[bin]]
+name = "pmwin-probe"
+required-features = ["graphics"]
+test = false
+bench = false

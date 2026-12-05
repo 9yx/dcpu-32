@@ -28,6 +28,7 @@ mod message_box;
 mod messages;
 mod modal_dialog;
 pub mod oem_data;
+pub mod pmwin;
 mod oem_text;
 mod paint;
 mod properties;

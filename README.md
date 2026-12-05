@@ -142,6 +142,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [пример, путь кадра через POSIX и 9P и запуск](os/gpi.md) |
 | [Печать GPI на LPT1](os/programs/src/gpi_printer.rs) | Прямой и буферизованный вывод IBM 4201 через POSIX и 9P · [открытие HDC и проверка](os/gpi.md#текущее-покрытие) |
 | [Очередь печати GPI](os/programs/src/bin/gpi-spooler.rs) | Пользовательская служба для готовых заданий IBM_Q_STD · [запуск и гостевая проверка](os/gpi.md#служба-очереди-печати) |
+| [PMWIN.DLL](os/pmwin.md) | Нативная очередь сообщений Presentation Manager · загрузка DLL через POSIX и 9P · `make -C os pmwin-check` |
 | [Сегменты PMGRE](os/user/src/ninep/gre_segments.rs) | Общая память графической службы и выдача по PID · [гостевой сценарий выдачи](os/programs/src/bin/gpi-demo.rs), запуск `make -C os gpi-check` |
 | [os/gdi](os/gdi/src) | 32-битные контексты, графические объекты и растеризация GDI в гостевых приложениях |
 | [os/win-user](os/win-user/src) | 32-битные окна и перерисовка через GDI · [запуск USER, межпроцессные сообщения и буфер обмена через 9P](os/win-user.md) |

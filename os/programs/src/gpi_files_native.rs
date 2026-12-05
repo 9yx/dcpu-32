@@ -2046,10 +2046,19 @@ fn relocate(file: &[u8], output: &mut [u8], dependency: Option<&NativeModule<'_>
                     let section_index = half(symbol, 14)?;
                     let address = if section_index == 0 {
                         let name = string_at(contents(file, strings)?, word(symbol, 0)?)?;
-                        if addend != 0 || symbol[12] >> 4 != 1 {
+                        if symbol[12] >> 4 != 1 {
                             return None;
                         }
                         match name {
+                            b"DCPU32_PMWIN_QUEUE" if module == b"PMWIN" => {
+                                let slot_size = core::mem::size_of::<usize>();
+                                let table_size = core::mem::size_of::<dcpu32_win_user::pmwin::QueueApi>();
+                                if addend % slot_size != 0 || addend >= table_size {
+                                    return None;
+                                }
+                                (core::ptr::addr_of!(crate::pmwin_abi::QUEUE_API) as usize).checked_add(addend)?
+                            }
+                            _ if addend != 0 => return None,
                             b"DCPU32_GPI_CLIP_PATH" if bind_raster => core::ptr::addr_of!(SET_CLIP_PATH) as usize,
                             b"DCPU32_GPI_SET_ATTRS" if bind_raster => core::ptr::addr_of!(SET_ATTRS) as usize,
                             b"DCPU32_GPI_QUERY_ATTRS" if bind_raster => core::ptr::addr_of!(QUERY_ATTRS) as usize,

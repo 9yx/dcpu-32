@@ -46,6 +46,8 @@ pub mod vello;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_files;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
+mod pmwin_abi;
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_printer;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod user_files;

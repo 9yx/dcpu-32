@@ -182,6 +182,20 @@ gpi: gpi-image gpi-root emulator-sdl
 gpi-check: gpi-image gpi-root
 	DCPU32_GPI_MODULES="$(if $(GPI_MODULE_DIR),1,0)" DCPU32_GPI_FONT="$(if $(GPI_FONT_DLL),1,0)" DCPU32_GPI_IMAGE="$(OUT)/gpi.bin" DCPU32_GRAPHICS_ARCHIVE="$(OUT)/gpi.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test gpi -- --ignored
 
+.PHONY: pmwin-root pmwin-check
+pmwin-root:
+	$(GUEST) rustc $(FLAGS) -p dcpu32-win-user --example pmwin -- -C codegen-units=1
+	mkdir -p "$(OUT)/pmwin-modules/native"
+	@set -e; archive="$(BINS)/examples/libpmwin.rlib"; \
+	    set -- $$(ar t "$$archive" | sed -n '/\.o$$/p'); test "$$#" -eq 1; \
+	    ar p "$$archive" "$$1" > "$(OUT)/pmwin-modules/native/PMWIN.DLL"
+	tar --format=ustar --numeric-owner --owner=0 --group=0 -cf "$(OUT)/pmwin.ustar" -C "$(OUT)/pmwin-modules" native
+
+pmwin-check: boot-9p-binaries image-tool pmwin-root
+	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin pmwin-probe
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/pmwin-probe" "$(BINS)/posix-server-9p" "$(OUT)/pmwin.bin" --archive "$(BINS)/archive-server"
+	DCPU32_PMWIN_IMAGE="$(OUT)/pmwin.bin" DCPU32_PMWIN_ARCHIVE="$(OUT)/pmwin.ustar" cargo test --locked --release --target-dir "$(OUT)" -p os-image --test pmwin -- --ignored
+
 .PHONY: user-window-binaries
 user-window-binaries:
 	$(GUEST) build $(FLAGS) $(GRAPHICS_CLIENTS) --bin user-demo --bin hgc-server
