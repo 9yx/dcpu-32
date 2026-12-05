@@ -124,9 +124,16 @@ fn fixed_reply_len(message: SessionMessage) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum PmLockRequest {
+    Update(u32),
+    VisibleRegions(bool),
+    WaitForVisibleRegions,
+}
+
+#[derive(Clone, Copy)]
 enum State {
     ArmedClipboard(u32),
-    PmUpdateLock,
+    PmLock(PmLockRequest),
     Pending,
     Delivered,
     Answered(u32, i32),
@@ -390,22 +397,21 @@ impl<'a> SessionCalls<'a> {
         })
     }
 
-    pub(crate) fn begin_pm_update_lock(&mut self, slot: u8, source: u32, window: u32) -> Result<(), u32> {
-        let message = SessionMessage { window, ..SessionMessage::EMPTY };
-        self.begin(slot, message.into(), State::PmUpdateLock)?;
+    pub(crate) fn begin_pm_lock(&mut self, slot: u8, source: u32, request: PmLockRequest) -> Result<(), u32> {
+        self.begin(slot, SessionMessage::EMPTY.into(), State::PmLock(request))?;
         self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap().pm =
             Some(PmRoute { source, target: 0 });
         Ok(())
     }
 
-    pub(crate) fn pending_pm_update_lock(&self, slot: u8) -> Option<(u32, u32, u32)> {
+    pub(crate) fn pending_pm_lock(&self, slot: u8) -> Option<(u32, u32, PmLockRequest)> {
         let sender = self.senders[usize::from(slot)]?;
         let call = sender.invocation?;
-        matches!(call.state, State::PmUpdateLock)
-            .then_some((sender.process, call.pm?.source, call.message.header.window))
+        let State::PmLock(request) = call.state else { return None; };
+        Some((sender.process, call.pm?.source, request))
     }
 
-    pub(crate) fn finish_pm_update_lock(&mut self, slot: u8, result: Result<(), u32>) {
+    pub(crate) fn finish_pm_lock(&mut self, slot: u8, result: Result<(), u32>) {
         let call = self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap();
         call.state = match result {
             Ok(()) => State::Answered(0, 1),
@@ -556,7 +562,7 @@ impl<'a> SessionCalls<'a> {
             return Err(EPERM);
         }
         match call.state {
-            State::Pending | State::ArmedClipboard(_) | State::PmUpdateLock => Err(EPERM),
+            State::Pending | State::ArmedClipboard(_) | State::PmLock(_) => Err(EPERM),
             State::Answered(..) | State::DispatchLocal => Err(EBUSY),
             State::Canceled => Err(ENOENT),
             State::Delivered => Ok(index),

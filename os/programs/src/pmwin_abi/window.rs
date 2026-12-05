@@ -171,6 +171,54 @@ fn window_query<const N: usize>(thread: &Thread<'_>, request: &[u8]) -> Option<[
     result
 }
 
+fn wait_visibility_change(queue: u32) -> Result<(), u32> {
+    let fd = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC)?;
+    let result = (|| {
+        use dcpu32_user::EIO;
+
+        write_record(fd, &wire::window_relation(wire::WAIT_VIS_REGIONS, 0, queue))?;
+        let mut fds = [PollFd { fd, events: POLLIN, revents: 0 }];
+        let mut reply = [0; wire::SEND_RESULT_BYTES];
+        loop {
+            match poll(&mut fds, -1) {
+                Err(EINTR) => continue,
+                Ok(_) if fds[0].revents & POLLIN != 0 => (),
+                Ok(_) => return Err(EIO),
+                Err(error) => return Err(error),
+            }
+            match read(fd, &mut reply) {
+                Ok(length) if length == reply.len() => {
+                    let errno = u32::from_le_bytes(reply[..4].try_into().unwrap());
+                    return if errno == 0 { Ok(()) } else { Err(errno) };
+                }
+                Ok(_) => return Err(EIO),
+                Err(EINTR | EAGAIN) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+    let _ = close(fd);
+    result
+}
+
+pub(super) fn write_visibility_change(thread: &Thread<'_>, queue: (u32, i32), request: &[u8]) -> Result<(), u32> {
+    loop {
+        if queue_descriptor(thread) != Some(queue) { return Err(dcpu32_user::EBADF); }
+        match write_record(queue.1, request) {
+            Err(EAGAIN) => wait_visibility_change(queue.0)?,
+            result => return result,
+        }
+    }
+}
+
+fn visibility_change_reply(thread: &Thread<'_>, request: &[u8]) -> u32 {
+    let Some(queue) = queue_descriptor(thread) else {
+        return window_query(thread, request).map(u32::from_le_bytes).unwrap_or_default();
+    };
+    if write_visibility_change(thread, queue, request).is_err() { return 0; }
+    super::read_record(queue.1).map(u32::from_le_bytes).unwrap_or_default()
+}
+
 pub(super) fn session_window(hwnd: u32) -> u32 {
     match hwnd {
         DESKTOP_WINDOW => HWND_DESKTOP,
@@ -342,7 +390,7 @@ pub(super) extern "C" fn set_parent(thread: &Thread<'_>, hwnd: u32, parent: u32,
     let request = wire::window_request_with_value(
         u16::from(redraw != 0), 0, wire::SET_WINDOW_PARENT, session_window(hwnd), session_window(parent),
     );
-    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+    visibility_change_reply(thread, &request)
 }
 
 pub(super) extern "C" fn set_owner(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {
@@ -393,6 +441,7 @@ fn query_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16) -> 
 
 fn set_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16, value: u32) -> u32 {
     let request = wire::window_request_with_value(index as u16, bytes, wire::SET_WINDOW_DATA, session_window(hwnd), value);
+    if index == -2 && bytes == 4 { return visibility_change_reply(thread, &request); }
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
@@ -418,6 +467,7 @@ pub(super) extern "C" fn set_window_bits(thread: &Thread<'_>, hwnd: u32, index: 
         index as u16, 0, wire::SET_WINDOW_BITS, session_window(hwnd), value,
     ));
     request[16..].copy_from_slice(&mask.to_le_bytes());
+    if index == -2 { return visibility_change_reply(thread, &request); }
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
@@ -729,7 +779,7 @@ fn notify_remote_destroy(thread: &mut Thread<'_>, queue: (u32, i32), window: u32
 
 pub(super) fn notify_queue_destroy(thread: &mut Thread<'_>, queue: (u32, i32)) {
     let request = wire::window_request(0, 0, wire::PREPARE_QUEUE_DESTROY, 0);
-    if write_record(queue.1, &request).is_err() { return; }
+    if write_visibility_change(thread, queue, &request).is_err() { return; }
     let Some((windows, count)) = read_window_scope(queue.1) else {
         let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, wire::WHOLE_QUEUE_SCOPE));
         return;
@@ -745,7 +795,7 @@ pub(super) fn notify_queue_destroy(thread: &mut Thread<'_>, queue: (u32, i32)) {
 fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     let Some(queue) = queue_descriptor(thread) else { return false; };
     let prepare = wire::window_request(0, 0, wire::PREPARE_WINDOW_DESTROY, hwnd);
-    if write_record(queue.1, &prepare).is_err() { return false; }
+    if write_visibility_change(thread, queue, &prepare).is_err() { return false; }
     let cancel = || { let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, hwnd)); };
     let Some((windows, count)) = read_window_scope(queue.1) else {
         cancel();
@@ -865,7 +915,9 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         || !thread.remember_window(hwnd, parent, proc, position, class.style)
     {
         forget_window_proc(hwnd);
-        let _ = write_record(queue, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd));
+        if let Some(queue) = queue_descriptor(thread) {
+            let _ = write_visibility_change(thread, queue, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd));
+        }
         return 0;
     }
 
@@ -908,11 +960,11 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
 }
 
 fn commit_position(thread: &mut Thread<'_>, position: WindowPos, redraw: bool, behind: u32) -> bool {
-    let Some((_, fd)) = queue_descriptor(thread) else { return false; };
+    let Some(queue) = queue_descriptor(thread) else { return false; };
     if thread.window_proc(position.window).is_none() { return false; }
     let bounds = [position.x, position.y, position.width, position.height];
     let request = wire::position_window(position.window, bounds, position.flags & SWP_SHOW != 0, redraw, behind);
-    write_record(fd, &request).is_ok() && thread.set_window_position(position.window, position)
+    write_visibility_change(thread, queue, &request).is_ok() && thread.set_window_position(position.window, position)
 }
 
 fn notify_position(thread: &mut Thread<'_>, position: WindowPos, previous: WindowPos, changes: u32, style: u32) {
@@ -1074,7 +1126,7 @@ pub(super) unsafe extern "C" fn set_mult_window_pos(
             request[length..length + fields.len()].copy_from_slice(&fields);
             length += fields.len();
         }
-        if write_record(queue.1, &request[..length]).is_err() {
+        if write_visibility_change(thread, queue, &request[..length]).is_err() {
             if streaming { let _ = write_record(queue.1, &wire::CANCEL_POSITION_BATCH); }
             return 0;
         }
@@ -1407,6 +1459,16 @@ pub(super) extern "C" fn lock_window_update(thread: &mut Thread<'_>, desktop: u3
     let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
     let record = wire::window_relation(wire::LOCK_WINDOW_UPDATE, session_window(hwnd), queue.0);
     let result = write_record(call, &record).and_then(|()| super::await_send(thread, Some(queue), call));
+    let _ = close(call);
+    result.unwrap_or_default()
+}
+
+pub(super) extern "C" fn lock_vis_regions(thread: &mut Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    if session_window(desktop) != HWND_DESKTOP { return 0; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let request = wire::window_relation(wire::LOCK_VIS_REGIONS, u32::from(lock != 0), queue.0);
+    let result = write_record(call, &request).and_then(|()| super::await_send(thread, Some(queue), call));
     let _ = close(call);
     result.unwrap_or_default()
 }

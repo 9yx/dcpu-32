@@ -232,6 +232,7 @@ struct PmWindow {
     style: u32,
     bounds: [i32; 4],
     visible: bool,
+    positioned: bool,
     paint_generation: u64,
     destroy_registrations: u16,
 }
@@ -545,6 +546,7 @@ pub(crate) struct SessionWindows {
     pm_root_enabled: [bool; 2],
     pm_root_visible: [bool; 2],
     pm_update_lock: Option<PmUpdateLock>,
+    pm_visibility_lock: Option<(u32, u32, NonZeroU32)>,
     pm_focus: u32,
     pm_paint_generation: u64,
     pm_focus_change: Option<PmFocusChange>,
@@ -568,7 +570,7 @@ impl SessionWindows {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
             pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
-            pm_update_lock: None,
+            pm_update_lock: None, pm_visibility_lock: None,
             pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
             pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
@@ -608,7 +610,7 @@ impl SessionWindows {
         let id = self.reserve(process)?;
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
-            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false,
+            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, positioned: false,
                 paint_generation: 0, destroy_registrations: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
@@ -1029,6 +1031,33 @@ impl SessionWindows {
         }
     }
 
+    pub(crate) fn pm_visibility_change(&self, queue: u32) -> Result<(), u32> {
+        if self.pm_visibility_lock.is_some_and(|(_, owner, _)| owner != queue) {
+            return Err(crate::EAGAIN);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock_pm_visibility(&mut self, process: u32, queue: u32, lock: bool) -> Result<(), u32> {
+        if lock {
+            self.pm_visibility_change(queue)?;
+            let depth = match self.pm_visibility_lock {
+                Some((_, _, depth)) => depth.checked_add(1).ok_or(EOVERFLOW)?,
+                None => NonZeroU32::MIN,
+            };
+            self.pm_visibility_lock = Some((process, queue, depth));
+        } else {
+            let Some((owner, holder, depth)) = self.pm_visibility_lock else { return Err(EINVAL); };
+            if (owner, holder) != (process, queue) { return Err(EPERM); }
+            self.pm_visibility_lock = NonZeroU32::new(depth.get() - 1).map(|depth| (owner, holder, depth));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pm_initial_hidden_position(&self, window: u32) -> bool {
+        self.pm_window(window).is_some_and(|pm| !pm.positioned && !pm.visible)
+    }
+
     pub(crate) fn pm_update_lock_available(&self, queue: u32) -> bool {
         self.pm_update_lock.is_none_or(|lock| lock.queue == queue)
     }
@@ -1219,6 +1248,7 @@ impl SessionWindows {
         let window = self.pm_window_mut(hwnd).unwrap();
         window.bounds = bounds;
         window.visible = visible;
+        window.positioned = true;
         window.style = (window.style & !PM_VISIBLE) | if visible { PM_VISIBLE } else { 0 };
         let [_, _, width, height] = bounds;
         let resized = (old.bounds[2], old.bounds[3]) != (width, height);
@@ -1608,6 +1638,9 @@ impl SessionWindows {
     }
 
     pub(crate) fn reset_pm_queue(&mut self, queue: u32) -> [u32; MAX_WINDOWS] {
+        if self.pm_visibility_lock.is_some_and(|(_, owner, _)| owner == queue) {
+            self.pm_visibility_lock = None;
+        }
         let scope = self.pm_queue_scope(queue);
         if self.pm_update_lock.is_some_and(|lock| lock.queue == queue) {
             self.release_pm_update_lock();
@@ -2670,6 +2703,9 @@ impl SessionWindows {
     }
 
     pub(crate) fn reset_process(&mut self, process: u32) {
+        if self.pm_visibility_lock.is_some_and(|(owner, _, _)| owner == process) {
+            self.pm_visibility_lock = None;
+        }
         for entry in &mut self.pm_enumerations {
             if entry.as_ref().is_some_and(|enumeration| enumeration.process == process) {
                 *entry = None;

@@ -352,6 +352,12 @@ pub extern "C" fn WINLOCKWINDOWUPDATE(thread: &mut Thread<'_>, desktop: u32, hwn
     unsafe { (DCPU32_PMWIN_QUEUE.lock_window_update)(thread, desktop, hwnd) }
 }
 
+#[link_section = ".text.os2.56"]
+#[no_mangle]
+pub extern "C" fn WINLOCKVISREGIONS(thread: &mut Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.lock_vis_regions)(thread, desktop, lock) }
+}
+
 #[link_section = ".text.os2.68"]
 #[no_mangle]
 pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

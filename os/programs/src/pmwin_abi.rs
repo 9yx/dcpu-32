@@ -55,6 +55,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_update_region: window::query_update_region,
     exclude_update_region: window::exclude_update_region,
     lock_window_update: window::lock_window_update,
+    lock_vis_regions: window::lock_vis_regions,
     update_window: window::update_window,
     begin_paint: window::begin_paint,
     end_paint: window::end_paint,
@@ -183,7 +184,7 @@ extern "C" fn destroy(thread: &mut Thread<'_>, queue: u32) -> u32 {
     };
     window::notify_queue_destroy(thread, (queue, fd));
     if window::queue_descriptor(thread) != Some((queue, fd)) { return 1; }
-    if write_record(fd, &wire::select(0, 0, wire::DESTROY)).is_err() { return 0; }
+    if window::write_visibility_change(thread, (queue, fd), &wire::select(0, 0, wire::DESTROY)).is_err() { return 0; }
     u32::from(thread.destroy_queue(queue))
 }
 

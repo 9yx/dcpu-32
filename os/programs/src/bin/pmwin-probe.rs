@@ -1066,8 +1066,76 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     }
     REPARENT_DESTROY_TARGET.store(0, Relaxed);
     check_timers(&entry, test, &mut thread, hab, local)?;
+    check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+type LockVisRegions = extern "C" fn(&mut Thread<'_>, u32, u32) -> u32;
+type SetWindowPos = extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32;
+
+struct VisibilityTest {
+    api: SendTest,
+    set_pos: SetWindowPos,
+    lock: LockVisRegions,
+    phase: AtomicU32,
+}
+
+unsafe extern "C" fn visibility_waiter(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let test = unsafe { &*arg.cast::<VisibilityTest>() };
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let (_, _, hwnd) = test.api.create_object(&mut thread);
+    if hwnd == 0 || (test.lock)(&mut thread, HWND_DESKTOP, 0) != 0 {
+        test.phase.store(3, Release);
+        return 1_usize as *mut _;
+    }
+    test.phase.store(1, Release);
+    let result = (test.set_pos)(&mut thread, &WindowPos {
+        flags: SWP_MOVE | SWP_NOADJUST, window: hwnd, x: 37, y: 29, ..WindowPos::default()
+    });
+    test.phase.store(2, Release);
+    usize::from(result != 1) as *mut _
+}
+
+#[inline(never)]
+fn check_visibility_lock(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest,
+    thread: &mut Thread<'_>, hwnd: u32,
+) -> Result<(), u32> {
+    let lock: LockVisRegions = unsafe { core::mem::transmute(entry(56, b"WINLOCKVISREGIONS")?) };
+    let set_pos: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    if lock(thread, 0, 1) != 0 || lock(thread, HWND_DESKTOP, 0) != 0
+        || lock(thread, HWND_DESKTOP, 1) != 1 || lock(thread, DESKTOP_WINDOW, 1) != 1
+    {
+        return Err(line!());
+    }
+    let own = WindowPos {
+        flags: SWP_MOVE | SWP_NOADJUST, window: hwnd, x: 10, y: 11, ..WindowPos::default()
+    };
+    let owner_moved = set_pos(thread, &own) == 1;
+    let mut test = VisibilityTest { api, set_pos, lock, phase: AtomicU32::new(0) };
+    let mut waiter = 0;
+    let arg = (&mut test as *mut VisibilityTest).cast();
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut waiter, core::ptr::null(), visibility_waiter, arg) } != 0 {
+        lock(thread, HWND_DESKTOP, 0);
+        lock(thread, HWND_DESKTOP, 0);
+        return Err(line!());
+    }
+    let delay = dcpu32_user::time::Timespec::new(0, 5_000_000);
+    let pause = || dcpu32_user::time::nanosleep(delay, None).is_ok();
+    for _ in 0..50 {
+        if test.phase.load(Acquire) != 0 || !pause() { break; }
+    }
+    let waiting = pause() && test.phase.load(Acquire) == 1;
+    let partial = lock(thread, HWND_DESKTOP, 0) == 1;
+    let still_waiting = pause() && test.phase.load(Acquire) == 1;
+    let released = lock(thread, HWND_DESKTOP, 0) == 1;
+    let joined = dcpu32_user::pthread::thread_join(waiter);
+    if !(owner_moved && waiting && partial && still_waiting && released) || joined != Ok(0) {
         return Err(line!());
     }
     Ok(())

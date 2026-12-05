@@ -1280,6 +1280,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn pm_lock_ready(&self, queue: u32, request: crate::session_calls::PmLockRequest) -> bool {
+        use crate::session_calls::PmLockRequest::*;
+        match request {
+            Update(window) => self.windows.pm_update_lock_available(queue)
+                || window != 0 && !self.windows.pm_in_subtree(1, window),
+            VisibleRegions(false) => true,
+            VisibleRegions(true) | WaitForVisibleRegions => self.windows.pm_visibility_change(queue).is_ok(),
+        }
+    }
+
     fn pm_create_window(&mut self, queue: u32, data_bytes: u16, mut spec: PmWindowSpec<'_>) -> Result<(), u32> {
         let process = self.pm_queues.owner_for_window_request(queue)?;
         if Self::pm_destruction_pending(&self.pm_queues, &self.windows, spec.parent) { return Err(EBUSY); }
@@ -1432,6 +1442,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let mask = u32::from_le_bytes(*y);
                 let current = self.windows.query_pm_data(hwnd, index, 4)?;
                 let value = (current & !mask) | (u32::from_le_bytes(*x) & mask);
+                if index == -2 && (current ^ value) & (1 << 31) != 0 {
+                    self.windows.pm_visibility_change(queue)?;
+                }
                 self.windows.set_pm_data(process, hwnd, index, 4, value)?;
                 if index == -2 { self.redraw_child_layers(false); }
                 self.pm_queues.set_reply(queue, 1);
@@ -1453,6 +1466,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             let (records, tail) = fields.as_chunks::<{pm_queue::POSITION_FIELDS_BYTES}>();
             if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
             self.pm_queues.owner_for_window_request(queue)?;
+            self.windows.pm_visibility_change(queue)?;
             self.windows.position_pm_batch(queue, records.iter().map(Self::decode_pm_placement))?;
             self.redraw_child_layers(false);
             return Ok(bytes.len());
@@ -1477,6 +1491,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             return Ok(bytes.len());
         }
         if let Some(fields) = bytes.strip_prefix(&pm_queue::POSITION_BATCH_CHUNK) {
+            self.windows.pm_visibility_change(queue)?;
             if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
                 self.windows.position_pm_batch(queue, upload.records().map(|record| Self::decode_pm_placement(&record)))?;
                 self.redraw_child_layers(false);
@@ -1499,6 +1514,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             }
             self.pm_queues.owner_for_window_request(queue)?;
             if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
+            if flags & 1 != 0 || !self.windows.pm_initial_hidden_position(hwnd) {
+                self.windows.pm_visibility_change(queue)?;
+            }
             self.windows.position_pm(hwnd, bounds, flags & 1 != 0, flags & 2 != 0, u32::from_le_bytes(behind))?;
             self.redraw_child_layers(false);
             return Ok(record.len());
@@ -1537,6 +1555,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     })?;
                 } else {
                     let process = self.pm_queues.query_process(queue)?;
+                    if (first as i16, last) == (-2, 4)
+                        && (self.windows.query_pm_data(window, -2, 4)? ^ value) & (1 << 31) != 0
+                    {
+                        self.windows.pm_visibility_change(queue)?;
+                    }
                     self.windows.set_pm_data(process, window, first as i16, usize::from(last), value)?;
                     if (first as i16, last) == (-2, 4) { self.redraw_child_layers(false); }
                     self.pm_queues.set_reply(queue, 1);
@@ -1553,6 +1576,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 {
                     return Err(EBUSY);
                 }
+                self.windows.pm_visibility_change(queue)?;
                 self.windows.reparent_pm_window(window, parent, redraw != 0)?;
                 self.redraw_child_layers(false);
                 self.pm_queues.set_reply(queue, 1);
@@ -1963,6 +1987,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     }
                     pm_queue::PREPARE_QUEUE_DESTROY if range == [0; 4] && window == 0 => {
                         let scope = self.windows.pm_queue_scope(queue);
+                        if scope[0] != 0 { self.windows.pm_visibility_change(queue)?; }
                         if scope.into_iter().take_while(|&hwnd| hwnd != 0).any(|hwnd| self.pm_destruction_overlaps(hwnd, None)) {
                             return Err(EBUSY);
                         }
@@ -1972,6 +1997,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     pm_queue::PREPARE_WINDOW_DESTROY if range == [0; 4] => {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         if self.pm_destruction_overlaps(window, None) { return Err(EBUSY); }
+                        self.windows.pm_visibility_change(queue)?;
                         self.pm_queues.prepare_destroy(queue, window)?;
                         return Ok(record.len());
                     }
@@ -1991,6 +2017,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                             return Err(EBUSY);
                         }
                         if range[0] == 0 {
+                            self.windows.pm_visibility_change(queue)?;
                             self.destroy_pm_window(window)?;
                         } else {
                             self.pm_queues.begin_destroy(queue, window);
@@ -2009,6 +2036,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             Err(_) => 0,
         };
         let request = if bytes.len() == 12 { &bytes[..8] } else { bytes };
+        if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) && self.windows.pm_queue_scope(queue)[0] != 0 {
+            self.windows.pm_visibility_change(queue)?;
+        }
         let size = self.pm_queues.request(queue, request, window)?;
         if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) {
             self.discard_pm_queue_windows(queue);
@@ -2910,7 +2940,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 => pm_queue::SEND_BYTES as i64,
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(window) = self.pm_queues.pending_destroy(handle) {
-                    if self.windows.pm_subtree_locked(window) { 0 } else { 4 }
+                    if self.windows.pm_subtree_locked(window) || self.windows.pm_visibility_change(handle).is_err() {
+                        0
+                    } else { 4 }
                 } else {
                     let ready = self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
                         self.windows.pm_in_subtree(parent, hwnd)
@@ -2919,10 +2951,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 }
             }
             GraphicsNode::PmCall(slot) => {
-                if let Some((_, queue, window)) = self.calls.pending_pm_update_lock(slot) {
-                    let ready = self.windows.pm_update_lock_available(queue)
-                        || window != 0 && !self.windows.pm_in_subtree(1, window);
-                    i64::from(ready) * pm_queue::SEND_RESULT_BYTES as i64
+                if let Some((_, queue, request)) = self.calls.pending_pm_lock(slot) {
+                    i64::from(self.pm_lock_ready(queue, request)) * pm_queue::SEND_RESULT_BYTES as i64
                 } else {
                     self.calls.result_size(slot) as i64
                 }
@@ -3322,11 +3352,16 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmCall(slot) => {
-                if let Some((process, queue, window)) = self.calls.pending_pm_update_lock(slot) {
+                if let Some((process, queue, request)) = self.calls.pending_pm_lock(slot) {
+                    use crate::session_calls::PmLockRequest::*;
                     if output.len() < pm_queue::SEND_RESULT_BYTES { return Err(EINVAL); }
-                    let result = self.windows.lock_pm_update(process, queue, window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+                    let result = match request {
+                        Update(window) => self.windows.lock_pm_update(process, queue, window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]),
+                        VisibleRegions(lock) => self.windows.lock_pm_visibility(process, queue, lock),
+                        WaitForVisibleRegions => self.windows.pm_visibility_change(queue),
+                    };
                     if result == Err(EAGAIN) { return Err(EAGAIN); }
-                    self.calls.finish_pm_update_lock(slot, result);
+                    self.calls.finish_pm_lock(slot, result);
                 }
                 if let Some(transfer) = self.pm_text_transfers[usize::from(slot)].as_mut() {
                     if let Some((offset, length)) = transfer.chunk_reply {
@@ -3427,6 +3462,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 if let Some(window) = self.pm_queues.pending_destroy(handle) {
                     let reply = output.get_mut(..4).ok_or(EINVAL)?;
                     if self.windows.pm_subtree_locked(window) { return Err(EAGAIN); }
+                    self.windows.pm_visibility_change(handle)?;
                     self.destroy_pm_window(window)?;
                     self.pm_queues.clear_destroy(handle, window)?;
                     reply.copy_from_slice(&window.to_le_bytes());
@@ -3901,11 +3937,19 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             self.calls.replace_local_result(slot, i32::from(played))?;
                             return Ok(request.len());
                         }
-                        pm_queue::LOCK_WINDOW_UPDATE => {
+                        pm_queue::LOCK_WINDOW_UPDATE | pm_queue::LOCK_VIS_REGIONS | pm_queue::WAIT_VIS_REGIONS => {
+                            use crate::session_calls::PmLockRequest::*;
                             let (process, _) = self.calls.sender(slot)?;
                             let source = u32::from_le_bytes(*source);
                             if self.pm_queues.owner_for_window_request(source)? != process { return Err(EPERM); }
-                            self.calls.begin_pm_update_lock(slot, source, u32::from_le_bytes(*window))?;
+                            let argument = u32::from_le_bytes(*window);
+                            let lock = match u32::from_le_bytes(*verb) {
+                                pm_queue::LOCK_WINDOW_UPDATE => Update(argument),
+                                pm_queue::LOCK_VIS_REGIONS if argument <= 1 => VisibleRegions(argument != 0),
+                                pm_queue::WAIT_VIS_REGIONS if argument == 0 => WaitForVisibleRegions,
+                                _ => return Err(EINVAL),
+                            };
+                            self.calls.begin_pm_lock(slot, source, lock)?;
                             return Ok(request.len());
                         }
                         pm_queue::NOTIFY_WINDOW_DESTROY => {
@@ -7999,6 +8043,69 @@ mod tests {
         assert_eq!(export.read(owner, 0, &mut reply), Ok(4));
         assert_eq!(u32::from_le_bytes(reply), parent);
         assert!(!export.windows.pm_exists(parent) && !export.windows.pm_exists(child));
+    }
+
+    #[test]
+    fn visibility_lock_serializes_geometry_and_preserves_paint_and_hidden_creation() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        let queue_node = export.walk(root, b"pmqueue").unwrap();
+        let send_node = export.walk(root, b"pmsend").unwrap();
+        let mut open_queue = |process, thread| {
+            let fd = export.open_io(queue_node, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(thread, 1)).unwrap();
+            let mut queue = [0; 4];
+            export.read(fd, 0, &mut queue).unwrap();
+            (fd, u32::from_le_bytes(queue))
+        };
+        let (holder, hmq) = open_queue(10, 5);
+        let (other, other_hmq) = open_queue(20, 6);
+        let lock = |export: &mut GraphicsExport<'_, _>, process, source, argument| {
+            let fd = export.open_io(send_node, O_RDWR, process).unwrap();
+            let request = pm_queue::window_relation(pm_queue::LOCK_VIS_REGIONS, argument, source);
+            export.write(fd, 0, &request).unwrap();
+            let mut answer = [0; pm_queue::SEND_RESULT_BYTES];
+            export.read(fd, 0, &mut answer).unwrap();
+            export.close(fd);
+            u32::from_le_bytes(answer[..4].try_into().unwrap())
+        };
+        assert_eq!(lock(&mut export, 10, hmq, 1), 0);
+        assert_eq!(lock(&mut export, 10, hmq, 1), 0);
+        assert_eq!(lock(&mut export, 20, other_hmq, 0), EPERM);
+
+        let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1);
+        assert_eq!(export.write(other, 0, &create), Ok(12));
+        let mut word = [0; 4];
+        assert_eq!(export.read(other, 0, &mut word), Ok(4));
+        let target = u32::from_le_bytes(word);
+        let hidden = pm_queue::position_window(target, [0, 0, 20, 20], false, false, 0);
+        assert_eq!(export.write(other, 0, &hidden), Ok(hidden.len()));
+        let show = pm_queue::position_window(target, [20, 10, 20, 20], true, true, 0);
+        assert_eq!(export.write(other, 0, &show), Err(EAGAIN));
+        let prep = pm_queue::window_request(0, 0, pm_queue::PREPARE_WINDOW_DESTROY, target);
+        assert_eq!(export.write(other, 0, &prep), Err(EAGAIN));
+        let take = pm_queue::window_request(0, 0, pm_queue::TAKE_DAMAGE, target);
+        assert_eq!(export.write(other, 0, &take), Ok(12));
+        assert_eq!(export.read(other, 0, &mut word), Ok(4));
+        assert_eq!(word, [0; 4]);
+
+        let wait = export.open_io(send_node, O_RDWR, 20).unwrap();
+        let request = pm_queue::window_relation(pm_queue::WAIT_VIS_REGIONS, 0, other_hmq);
+        assert_eq!(export.write(wait, 0, &request), Ok(12));
+        assert_eq!(export.stat_open(send_node, wait).unwrap().st_size, 0);
+        assert_eq!(lock(&mut export, 10, hmq, 0), 0);
+        assert_eq!(export.stat_open(send_node, wait).unwrap().st_size, 0);
+        export.close(holder);
+        assert_eq!(export.stat_open(send_node, wait).unwrap().st_size, 8);
+        let mut answer = [0; pm_queue::SEND_RESULT_BYTES];
+        assert_eq!(export.read(wait, 0, &mut answer), Ok(8));
+        assert_eq!(answer, [0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(export.write(other, 0, &show), Ok(show.len()));
+        assert!(export.windows.pm_visible(target));
     }
 
     #[test]
