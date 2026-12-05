@@ -79,6 +79,7 @@ pub struct File {
     access: u8,
     mode: Buffering,
     orientation: Orientation,
+    wide_utf8: bool,
     used: bool,
     supplied: *mut u8,
     capacity: usize,
@@ -94,7 +95,7 @@ impl File {
     const fn with_backing(backing: Backing, access: u8, mode: Buffering) -> Self {
         Self {
             backing, child: 0, access, mode, orientation: Orientation::Unoriented,
-            used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
+            wide_utf8: false, used: false, supplied: ptr::null_mut(), capacity: BUFSIZ,
             storage: [0; BUFSIZ], state: Stream::new(),
         }
     }
@@ -237,6 +238,7 @@ fn with_oriented_file<T>(
 fn orient(file: &mut File, orientation: Orientation) -> Result<(), u32> {
     if file.orientation == Orientation::Unoriented {
         file.orientation = orientation;
+        file.wide_utf8 = orientation == Orientation::Wide && super::locale::uses_utf8();
     } else if file.orientation != orientation {
         file.state.error = true;
         return Err(EINVAL);

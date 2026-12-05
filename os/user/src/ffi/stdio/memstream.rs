@@ -121,7 +121,7 @@ fn open_memory_stream<T: Copy + Default>(
         output_buffer: buffer, output_length: length,
     };
     let mut stream = File::with_backing(backing(memory), WRITE, Buffering::None);
-    stream.orientation = orientation;
+    super::orient(&mut stream, orientation)?;
     unsafe { address.write(T::default()) };
     Ok(reservation.install(stream))
 }

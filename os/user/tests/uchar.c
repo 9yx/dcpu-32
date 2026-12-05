@@ -1,6 +1,7 @@
 #include <uchar.h>
 #include <wchar.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
@@ -69,6 +70,51 @@ static void check_utf8(void) {
     freelocale(utf8);
 }
 
+static void check_utf8_streams(void) {
+    FILE *stream = tmpfile();
+    fpos_t position;
+    wchar_t line[3];
+    if (stream == NULL || setlocale(LC_CTYPE, "C.UTF-8") == NULL ||
+        fwide(stream, 1) <= 0 || setlocale(LC_CTYPE, "C") == NULL ||
+        fputwc(0x20ac, stream) != 0x20ac || fwprintf(stream, L"%d%lc\n", 42, (wint_t)0x1f980) != 4 ||
+        fflush(stream) != 0 || ftell(stream) != 10) _Exit(105);
+    rewind(stream);
+    int number = 0;
+    if (fgetwc(stream) != 0x20ac || fgetpos(stream, &position) != 0 ||
+        fwscanf(stream, L"%d", &number) != 1 || number != 42 ||
+        fgetwc(stream) != 0x1f980 || ungetwc(0x1f980, stream) != 0x1f980 ||
+        ftell(stream) != 5 || fgetws(line, 3, stream) != line ||
+        line[0] != 0x1f980 || line[1] != L'\n' || line[2] != 0 ||
+        fsetpos(stream, &position) != 0 || fgetwc(stream) != L'4' || fclose(stream) != 0) _Exit(106);
+
+    char latin[] = "\xe9";
+    stream = fmemopen(latin, 1, "r");
+    if (stream == NULL || fwide(stream, 1) <= 0 || setlocale(LC_CTYPE, "C.UTF-8") == NULL ||
+        fgetwc(stream) != 0xe9 || fclose(stream) != 0) _Exit(107);
+
+    char output[10];
+    stream = fmemopen(output, sizeof(output), "w");
+    if (stream == NULL || fputws(L"\x20ac\x1f980", stream) < 0 || fclose(stream) != 0 ||
+        memcmp(output, "\xe2\x82\xac\xf0\x9f\xa6\x80", 8) != 0) _Exit(108);
+
+    char truncated[] = "\xe2\x82";
+    stream = fmemopen(truncated, 2, "r");
+    errno = 0;
+    if (stream == NULL || fgetwc(stream) != WEOF || errno != EILSEQ || !ferror(stream) ||
+        fclose(stream) != 0 || setlocale(LC_CTYPE, "C") == NULL) _Exit(109);
+
+    int channel[2];
+    if (setlocale(LC_CTYPE, "C.UTF-8") == NULL || pipe(channel) != 0 ||
+        fcntl(channel[0], F_SETFL, O_NONBLOCK) != 0) _Exit(110);
+    stream = fdopen(channel[0], "r");
+    if (stream == NULL || write(channel[1], "\xe2", 1) != 1) _Exit(111);
+    errno = 0;
+    if (fgetwc(stream) != WEOF || errno != EAGAIN) _Exit(112);
+    clearerr(stream);
+    if (write(channel[1], "\x82\xac", 2) != 2 || fgetwc(stream) != 0x20ac ||
+        fclose(stream) != 0 || close(channel[1]) != 0 || setlocale(LC_CTYPE, "C") == NULL) _Exit(113);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -108,6 +154,7 @@ void _start(void) {
     if (c16rtomb(&out, 0xdc00, &(mbstate_t){0}) != (size_t)-1 || errno != EILSEQ || out != 'a')
         _Exit(95);
     check_utf8();
+    check_utf8_streams();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }

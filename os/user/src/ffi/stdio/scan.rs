@@ -9,7 +9,8 @@ use crate::{
     EINVAL, ENOMEM, EOVERFLOW,
 };
 
-use super::{c_string, get_byte, report, stdin, with_oriented_file, File, Orientation, EOF};
+use super::{c_string, get_byte, report, stdin, wide::{get_character, push_character},
+    with_oriented_file, File, Orientation, EOF};
 
 struct TokenBuffer<T> {
     local: [T; 128],
@@ -206,19 +207,20 @@ unsafe fn string(input: *const c_char, format: *const c_char, args: &mut VaList<
     })(), EOF)
 }
 
-unsafe fn stream_units<T: Copy + Default + From<u8> + Into<i32>>(
+unsafe fn stream_units<T: Copy + Default + Into<i32>>(
     stream: *mut File, format: &[T], args: &mut VaList<'_>, orientation: Orientation,
+    read: fn(&mut File, usize) -> Result<Option<T>, u32>,
+    push_back: fn(&mut File, T) -> Result<bool, u32>,
     decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
     with_oriented_file(stream, orientation, |file, index| {
         let (result, pending) = {
-            let mut input = Input::new(|| get_byte(file, index).map(|byte| byte.map(T::from)));
+            let mut input = Input::new(|| read(file, index));
             let result = unsafe { scan(&mut input, format, args, decimal) };
             (result, input.pending())
         };
         if let Some(value) = pending {
-            // The input port only widens bytes taken from this stream.
-            let restored = file.state.push_back(value.into() as u8);
+            let restored = push_back(file, value)?;
             debug_assert!(restored, "the cursor consumed its lookahead");
         }
         let result = result?;
@@ -233,7 +235,10 @@ unsafe fn stream_units<T: Copy + Default + From<u8> + Into<i32>>(
 unsafe fn stream(file: *mut File, format: *const c_char, args: &mut VaList<'_>) -> c_int {
     report((|| {
         let format = unsafe { c_string(format) }?;
-        unsafe { stream_units(file, format, args, Orientation::Byte, byte_decimal) }
+        unsafe {
+            stream_units(file, format, args, Orientation::Byte, get_byte,
+                |file, byte| Ok(file.state.push_back(byte)), byte_decimal)
+        }
     })(), EOF)
 }
 
@@ -255,7 +260,7 @@ unsafe fn wide_string(input: *const Wchar, format: *const Wchar, args: &mut VaLi
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {
     report((|| {
         let format = unsafe { wide_c_string(format) }?;
-        unsafe { stream_units(file, format, args, Orientation::Wide, wide_decimal) }
+        unsafe { stream_units(file, format, args, Orientation::Wide, get_character, push_character, wide_decimal) }
     })(), EOF)
 }
 

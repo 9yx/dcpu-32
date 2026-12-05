@@ -1,32 +1,63 @@
-//! Wide input and output in the guest's single-byte C locale.
+//! Wide input and output using the encoding selected when FILE is oriented.
 
 use core::{ffi::c_int, ptr, slice};
 
-use crate::{encoding::encode_wide, ffi::{wcslen, Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
+use crate::{encoding::multibyte::{decode, encode}, ffi::{wcslen, Wchar, Wint, WEOF}, EBADF, EILSEQ, EINVAL};
 
 use super::{
-    get_byte, report, stdin, stdout, with_file, with_oriented_file, write_bytes, Backing, File,
+    get_byte, orient, report, stdin, stdout, with_file, with_oriented_file, write_bytes, Backing, File,
     Orientation, EOF, READ,
 };
 
 #[no_mangle]
 pub unsafe extern "C" fn fwide(stream: *mut File, mode: c_int) -> c_int {
     report(with_file(stream, |file, _| {
-        if file.orientation == Orientation::Unoriented {
-            file.orientation = match mode.cmp(&0) {
-                core::cmp::Ordering::Less => Orientation::Byte,
-                core::cmp::Ordering::Equal => Orientation::Unoriented,
-                core::cmp::Ordering::Greater => Orientation::Wide,
-            };
+        if file.orientation == Orientation::Unoriented && mode != 0 {
+            orient(file, if mode < 0 { Orientation::Byte } else { Orientation::Wide })?;
         }
         Ok(file.orientation as c_int)
     }), 0)
 }
 
+pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wchar>, u32> {
+    if !file.wide_utf8 {
+        return get_byte(file, index).map(|byte| byte.map(Wchar::from));
+    }
+    let mut state = 0;
+    let mut prefix = [0; 4];
+    let mut length = 0;
+    let mut read_error = false;
+    let result = decode(true, &mut state, || {
+        let next = get_byte(file, index).inspect_err(|_| read_error = true)?;
+        if let Some(byte) = next {
+            prefix[length] = byte;
+            length += 1;
+        }
+        Ok(next)
+    });
+    match result {
+        Ok(None) if state != 0 => {
+            file.state.error = true;
+            Err(EILSEQ)
+        }
+        Ok(character) => Ok(character.map(|character| character as Wchar)),
+        Err(error) => {
+            if read_error && length != 0 {
+                // A failed read has no complete character to return. Retain
+                // its prefix so retry and fgetpos see the previous boundary.
+                let restored = file.state.push_back_bytes(&prefix[..length]);
+                debug_assert!(restored, "a partial character cannot leave unread pushback");
+            }
+            file.state.error = true;
+            Err(error)
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fgetwc(stream: *mut File) -> Wint {
-    let result = with_oriented_file(stream, Orientation::Wide, get_byte);
-    report(result.map(|byte| byte.map_or(WEOF, Wint::from)), WEOF)
+    let result = with_oriented_file(stream, Orientation::Wide, get_character);
+    report(result.map(|value| value.map_or(WEOF, |character| character as Wint)), WEOF)
 }
 
 #[no_mangle]
@@ -50,15 +81,15 @@ pub unsafe extern "C" fn fgetws(output: *mut Wchar, size: c_int, stream: *mut Fi
         }
         let mut written = 0;
         while written < size as usize - 1 {
-            let Some(byte) = get_byte(file, index)? else {
+            let Some(character) = get_character(file, index)? else {
                 if written == 0 {
                     return Ok(ptr::null_mut());
                 }
                 break;
             };
-            unsafe { output.add(written).write(Wchar::from(byte)) };
+            unsafe { output.add(written).write(character) };
             written += 1;
-            if byte == b'\n' {
+            if character == Wchar::from(b'\n') {
                 break;
             }
         }
@@ -76,16 +107,21 @@ pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar]) -> Resul
         return write_bytes(file, index, &[]).map(|_| ()).map_err(|(_, error)| error);
     }
     let mut bytes = [0; 128];
-    for chunk in data.chunks(bytes.len()) {
-        for (dst, &wc) in bytes.iter_mut().zip(chunk) {
-            *dst = encode_wide(wc).ok_or_else(|| {
-                file.state.error = true;
-                EILSEQ
-            })?;
+    let mut length = 0;
+    let mut scalar = [0; 4];
+    for &character in data {
+        let encoded = encode(file.wide_utf8, character, &mut scalar).ok_or_else(|| {
+            file.state.error = true;
+            EILSEQ
+        })?;
+        if encoded.len() > bytes.len() - length {
+            write_bytes(file, index, &bytes[..length]).map_err(|(_, error)| error)?;
+            length = 0;
         }
-        write_bytes(file, index, &bytes[..chunk.len()]).map_err(|(_, error)| error)?;
+        bytes[length..length + encoded.len()].copy_from_slice(encoded);
+        length += encoded.len();
     }
-    Ok(())
+    write_bytes(file, index, &bytes[..length]).map(|_| ()).map_err(|(_, error)| error)
 }
 
 #[no_mangle]
@@ -117,17 +153,20 @@ pub unsafe extern "C" fn fputws(input: *const Wchar, stream: *mut File) -> c_int
     }), EOF)
 }
 
+pub(super) fn push_character(file: &mut File, character: Wchar) -> Result<bool, u32> {
+    if file.access & READ == 0 {
+        return Err(EBADF);
+    }
+    let mut bytes = [0; 4];
+    let encoded = encode(file.wide_utf8, character, &mut bytes).ok_or(EILSEQ)?;
+    file.used = true;
+    Ok(file.state.push_back_bytes(encoded))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ungetwc(wc: Wint, stream: *mut File) -> Wint {
-    if wc == WEOF {
-        return WEOF;
-    }
+    if wc == WEOF { return WEOF; }
     report(with_oriented_file(stream, Orientation::Wide, |file, _| {
-        if file.access & READ == 0 {
-            return Err(EBADF);
-        }
-        let byte = u8::try_from(wc).map_err(|_| EILSEQ)?;
-        file.used = true;
-        Ok(if file.state.push_back(byte) { wc } else { WEOF })
+        Ok(if push_character(file, wc as Wchar)? { wc } else { WEOF })
     }), WEOF)
 }

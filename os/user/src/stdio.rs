@@ -21,7 +21,8 @@ pub(crate) struct Stream {
     direction: Direction,
     start: usize,
     end: usize,
-    pushback: Option<u8>,
+    pushback: [u8; 4],
+    pushed: usize,
     pub(crate) eof: bool,
     pub(crate) error: bool,
 }
@@ -30,12 +31,12 @@ type Transfer = Result<usize, (usize, u32)>;
 
 impl Stream {
     pub(crate) const fn new() -> Self {
-        Self { direction: Direction::Idle, start: 0, end: 0, pushback: None, eof: false, error: false }
+        Self { direction: Direction::Idle, start: 0, end: 0, pushback: [0; 4], pushed: 0, eof: false, error: false }
     }
 
     fn unread(&self) -> i64 {
         if self.direction == Direction::Reading {
-            (self.end - self.start) as i64 + i64::from(self.pushback.is_some())
+            (self.end - self.start + self.pushed) as i64
         } else {
             0
         }
@@ -44,16 +45,23 @@ impl Stream {
     fn reset_buffer(&mut self) {
         self.start = 0;
         self.end = 0;
-        self.pushback = None;
+        self.pushed = 0;
         self.direction = Direction::Idle;
     }
 
     pub(crate) fn push_back(&mut self, byte: u8) -> bool {
-        if self.direction == Direction::Writing || self.pushback.is_some() {
+        self.push_back_bytes(&[byte])
+    }
+
+    pub(crate) fn push_back_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.direction == Direction::Writing || self.pushed != 0 || bytes.len() > self.pushback.len() {
             return false;
         }
         self.direction = Direction::Reading;
-        self.pushback = Some(byte);
+        for (slot, &byte) in self.pushback.iter_mut().zip(bytes.iter().rev()) {
+            *slot = byte;
+        }
+        self.pushed = bytes.len();
         self.eof = false;
         true
     }
@@ -142,12 +150,14 @@ impl Stream {
         self.flush_output(io, buffer).map_err(|error| (0, error))?;
         self.direction = Direction::Reading;
         let mut done = 0;
-        if let Some(byte) = self.pushback.take() {
-            output[0].write(byte);
+        while self.pushed != 0 && done < output.len() {
+            self.pushed -= 1;
+            let byte = self.pushback[self.pushed];
+            output[done].write(byte);
+            done += 1;
             if delimiter == Some(byte) {
-                return Ok(1);
+                return Ok(done);
             }
-            done = 1;
         }
         while done < output.len() {
             let available = self.end - self.start;
