@@ -12,6 +12,7 @@ use dcpu32_user::{
 
 struct WindowDcFile {
     fd: i32,
+    hwnd: u32,
     packet: RefCell<Vec<u8>>,
 }
 
@@ -46,6 +47,8 @@ impl WindowDcFile {
 }
 
 impl WindowRaster for WindowDcFile {
+    fn window(&self) -> Option<u32> { Some(self.hwnd) }
+
     fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry> {
         let mut packet = self.packet.try_borrow_mut().map_err(|_| GpiError::DEVICE_ERROR)?;
         let reply = &mut packet[..wire::GEOMETRY_BYTES];
@@ -122,5 +125,5 @@ fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<WindowDcFile>> {
     packet.try_reserve_exact(packet_size).map_err(|_| GpiError::CAPACITY)?;
     packet.resize(packet_size, 0);
     let fd = open(&path[..length], O_RDWR | O_CLOEXEC).map_err(|_| GpiError::INVALID_HANDLE)?;
-    Ok(Rc::new(WindowDcFile { fd, packet: RefCell::new(packet) }))
+    Ok(Rc::new(WindowDcFile { fd, hwnd, packet: RefCell::new(packet) }))
 }

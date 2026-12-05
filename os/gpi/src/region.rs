@@ -590,6 +590,35 @@ impl<'a> Gpi<'a> {
         })
     }
 
+    #[cfg(feature = "pm-paint")]
+    pub fn raster_window(&self) -> Option<u32> {
+        self.surface.window.as_ref()?.window()
+    }
+
+    #[cfg(feature = "pm-paint")]
+    pub fn device_clip_bounds(&self) -> GpiResult<Rect> {
+        self.surface.refresh_window()?;
+        let mut bounds = None::<Rect>;
+        self.for_clip_spans(&mut |rect| {
+            bounds = Some(bounds.map_or(rect, |current| current.enclosing(rect)));
+            Ok(())
+        })?;
+        Ok(bounds.unwrap_or_default())
+    }
+
+    fn for_clip_spans(&self, span: &mut impl FnMut(Rect) -> GpiResult<()>) -> GpiResult<()> {
+        ClipRegion::with_region(self.state.region, |region| {
+            if let Some(region) = region {
+                for rect in region.rectangles() {
+                    self.visible_spans(rect, span)?;
+                }
+                Ok(())
+            } else {
+                self.visible_spans(self.state.clip, span)
+            }
+        })
+    }
+
     /// Enclose the visible device pels in world coordinates. Convert every
     /// contributing span, so a shear of a disconnected region stays tight.
     pub fn query_clip_box(&self) -> GpiResult<(RegionKind, Rect)> {
@@ -611,16 +640,7 @@ impl<'a> Gpi<'a> {
             }
             Ok(())
         };
-        ClipRegion::with_region(self.state.region, |region| {
-            if let Some(region) = region {
-                for rect in region.rectangles() {
-                    self.visible_spans(rect, &mut span)?;
-                }
-                Ok(())
-            } else {
-                self.visible_spans(self.state.clip, &mut span)
-            }
-        })?;
+        self.for_clip_spans(&mut span)?;
         let kind = match device {
             None => RegionKind::Empty,
             Some(d) if raster::Rect::from(d).area() == count => RegionKind::Simple,

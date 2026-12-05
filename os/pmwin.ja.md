@@ -46,6 +46,8 @@ WinFillRect は論理テーブルからの色で半開矩形を塗りつぶす�
 
 WinBeginPaint はデスクトップウィンドウまたはその子孫のクライアント領域にサイズを合わせた借用 GPI プレゼンテーション空間を持つ [Paint](win-user/src/pmwin/paint.rs) を受け入れる。メモリコンテキストの場合、アプリケーションはまず [guest example](programs/src/bin/pmwin-probe.rs) のようにビットマップを選択する。`/dev/pmqueue` を介して、WinBeginPaint は更新領域を取得し、描画をその領域に制限する。WinEndPaint は GPI 状態を復元し、変更された領域を MONO1 形式で 9P と Sysmem を介して転送する。呼び出し間の新しい無効化は次の WM_PAINT のために保持される。転送が失敗した場合、DLL はその領域を再び無効化する。
 
+ラスタ HPS には `Paint::new` で既存の GPI プレゼンテーションスペースを渡すか、`Paint::cached` で空の `CachedWindowPs` を指定して WinBeginPaint に一時 HPS を開かせる。別ウィンドウの HPS を渡した場合、WinBeginPaint は更新領域をその HPS の座標に変換して現在のクリップ領域との交差を取る。描画にはウィンドウのラスタストリームを使う。WinEndPaint は渡された HPS を復元し、一時 HPS を解放する。
+
 WinInvalidateRegion は GPI 領域をウィンドウの未処理の更新領域に追加する。ヌルの HRGN はクライアント領域全体を指定する。子ウィンドウを含める場合、グラフィックスサービスは影響を受ける各子孫の座標に領域を変換してクリップする。完全な 9P リクエストを受信してからまとめて適用する。呼び出し元スレッドの描画可能な WS_SYNCPAINT ウィンドウは呼び出しが戻る前に WM_PAINT を受け取る。
 
 WinValidateRect は指定された矩形を更新領域から差し引く。ヌルポインターを指定すると領域全体を有効にする。子ウィンドウを含める場合、グラフィックスサービスは矩形を各子孫のクライアント座標に変換する。起点がデスクトップの場合も同様に処理する。WinQueryUpdateRect と WinBeginPaint は更新領域の外接矩形を返す。プレゼンテーション空間は描画を再描画対象の個々の矩形に制限し、WinEndPaint はそれらの矩形をコンポジターに転送する。

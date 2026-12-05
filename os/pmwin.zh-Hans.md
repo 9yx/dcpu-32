@@ -46,6 +46,8 @@ WinFillRect 用逻辑表中的颜色填充半开矩形。WinInvertRect 反转像
 
 WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 GPI 呈现空间大小与桌面窗口或其子窗口的客户区一致。对于内存上下文，应用程序首先选择位图，如[客户机示例](programs/src/bin/pmwin-probe.rs)中所示。通过 `/dev/pmqueue`，WinBeginPaint 获取更新区域并将绘制限制在该区域。WinEndPaint 恢复 GPI 状态，并通过 9P 和 Sysmem 以 MONO1 格式传输更改的区域。调用之间的新无效化会保留到下一次 WM_PAINT。如果传输失败，DLL 会再次使该区域无效。
 
+对于栅格 HPS，可以使用 `Paint::new` 包装已有的 GPI 表示空间，也可以通过 `Paint::cached` 传入空的 `CachedWindowPs`，由 WinBeginPaint 打开临时窗口 HPS。如果 HPS 属于另一个窗口，WinBeginPaint 会将更新区域转换到该 HPS 的坐标系，并与当前裁剪区域求交。绘制通过窗口栅格流完成。WinEndPaint 恢复传入的 HPS，并释放临时 HPS。
+
 WinInvalidateRegion 将 GPI 区域添加到窗口的待处理更新区域。空 HRGN 表示整个客户区。启用子窗口无效化时，图形服务为每个受影响的后代窗口裁剪并转换区域。服务收到完整的 9P 请求后一次性应用。调用线程中已就绪的 WS_SYNCPAINT 窗口在调用返回前收到 WM_PAINT。
 
 WinValidateRect 从待处理的更新区域中减去指定矩形。传入空指针时，整个区域都标记为有效。启用子窗口验证后，图形服务会将矩形转换为每个后代窗口的客户区坐标，起始窗口为桌面时也适用。WinQueryUpdateRect 和 WinBeginPaint 返回外接矩形。呈现空间将绘制限制在各个需要重绘的矩形内，WinEndPaint 将这些矩形提交给合成器。

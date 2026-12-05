@@ -2056,7 +2056,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         if operation == pm_queue::TAKE_DAMAGE {
                             let [_, _, width, height] = self.windows.pm_desktop_surface(process, window).ok_or(EINVAL)?;
-                            if !(1..=HGC_WIDTH as i32).contains(&width) || !(1..=HGC_HEIGHT as i32).contains(&height) {
+                            let coordinates = 1..=i32::from(u16::MAX);
+                            if !coordinates.contains(&width) || !coordinates.contains(&height) {
                                 return Err(EINVAL);
                             }
                             self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::PaintDamage(window));
@@ -7955,6 +7956,16 @@ mod tests {
         assert_eq!(&bytes[..4], &2u32.to_le_bytes());
         let rects = bytes[4..20].as_chunks::<2>().0;
         assert_eq!(core::array::from_fn::<_, 8, _>(|i| u16::from_le_bytes(rects[i])), [0, 0, 5, 20, 15, 0, 20, 20]);
+        assert_eq!(export.windows.pm_damage(window), Ok(None));
+
+        let width = HGC_WIDTH as i32 + 5;
+        let height = HGC_HEIGHT as i32 + 5;
+        export.windows.position_pm(window, [0, 0, width, height], true, true, 0).unwrap();
+        export.windows.invalidate_pm(window, None, false).unwrap();
+        export.write(fd, 0, &take).unwrap();
+        assert_eq!(export.read(fd, 0, &mut bytes), Ok(12));
+        let rect = bytes[4..12].as_chunks::<2>().0;
+        assert_eq!(core::array::from_fn::<_, 4, _>(|i| u16::from_le_bytes(rect[i])), [0, 0, width as u16, height as u16]);
         assert_eq!(export.windows.pm_damage(window), Ok(None));
     }
 

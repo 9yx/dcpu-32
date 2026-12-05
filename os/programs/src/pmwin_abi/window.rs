@@ -1531,10 +1531,12 @@ pub(super) extern "C" fn lock_vis_regions(thread: &mut Thread<'_>, desktop: u32,
     result.unwrap_or_default()
 }
 
-fn take_damage_region(fd: i32, hwnd: u32, empty_bounds: &mut Option<RectL>) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
+fn take_damage_region(
+    fd: i32, hwnd: u32, offset: Point, empty_bounds: &mut Option<RectL>,
+) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
     // Reserve storage before asking the service to take the window's damage.
     let mut region = empty_region_storage()?;
-    read_paint_region(fd, hwnd, &mut region, empty_bounds)?;
+    read_paint_region(fd, hwnd, offset, &mut region, empty_bounds)?;
     Some(region)
 }
 
@@ -1554,7 +1556,7 @@ fn empty_region_storage() -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region
 }
 
 fn read_paint_region(
-    fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region, empty_bounds: &mut Option<RectL>,
+    fd: i32, hwnd: u32, offset: Point, region: &mut dcpu32_gpi::region::Region, empty_bounds: &mut Option<RectL>,
 ) -> Option<()> {
     use dcpu32_gpi::Rect;
 
@@ -1583,8 +1585,15 @@ fn read_paint_region(
     region.load_disjoint_rects(records.iter().map(|record| {
         let fields = record.as_chunks::<2>().0;
         let [left, bottom, right, top] = core::array::from_fn(|i| i32::from(u16::from_le_bytes(fields[i])));
-        Rect::new(left, bottom, right, top)
+        Rect::new(left.saturating_add(offset.x), bottom.saturating_add(offset.y),
+            right.saturating_add(offset.x), top.saturating_add(offset.y))
     })).ok()
+}
+
+fn paint_offset(fd: i32, from: u32, to: u32) -> Option<Point> {
+    let reply = queue_record::<8>(fd, &wire::window_relation(wire::MAP_OFFSET, from, to))?;
+    let [x, y] = reply.as_chunks::<4>().0 else { unreachable!() };
+    Some(Point::new(i32::from_le_bytes(*x), i32::from_le_bytes(*y)))
 }
 
 fn paint_surface_matches(thread: &Thread<'_>, hwnd: u32, ps: &dcpu32_gpi::Gpi<'_>) -> bool {
@@ -1600,22 +1609,61 @@ pub(super) extern "C" fn begin_paint(
     thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, output: Option<&mut RectL>,
 ) -> u32 {
     let Some((queue, fd)) = queue_descriptor(thread) else { return 0; };
-    if !paint_surface_matches(thread, hwnd, paint.presentation_space()) {
+    let Some(colors) = system_colors() else { return 0; };
+    let hwnd = session_window(hwnd);
+    if !paint.prepare(|slot| crate::gpi_window_dc::open_cached_ps(hwnd, None, slot).is_ok()) {
         return 0;
     }
-    let Some(colors) = system_colors() else { return 0; };
-    let mut empty_bounds = None;
-    let Some(bounds) = paint.begin_region(queue, hwnd, || take_damage_region(fd, hwnd, &mut empty_bounds)) else {
+    let bounds = begin_prepared_paint(thread, queue, fd, hwnd, paint);
+    let Some(bounds) = bounds else {
+        paint.cancel_preparation();
         return 0;
     };
     paint.presentation_space().set_system_colors(colors);
-    if let Some(output) = output { *output = empty_bounds.unwrap_or(bounds); }
+    if let Some(output) = output { *output = bounds; }
     1
+}
+
+fn begin_prepared_paint(
+    thread: &Thread<'_>, queue: u32, fd: i32, hwnd: u32, paint: &mut Paint<'_, '_>,
+) -> Option<RectL> {
+    let ps = paint.presentation_space();
+    let raster = ps.raster_window();
+    let mut offset = Point::default();
+    let mut empty_bounds = None;
+    let empty_raster = if let Some(window) = raster {
+        offset = paint_offset(fd, hwnd, window)?;
+        let Point { x, y } = paint_offset(fd, HWND_DESKTOP, window)?;
+        RectL::new(x, y, x, y)
+    } else {
+        if !paint_surface_matches(thread, hwnd, ps) { return None; }
+        RectL::EMPTY
+    };
+    let bounds = paint.begin_region(queue, hwnd, || take_damage_region(fd, hwnd, offset, &mut empty_bounds))?;
+    if raster.is_none() { return Some(empty_bounds.unwrap_or(bounds)); }
+    match paint.presentation_space().device_clip_bounds() {
+        Ok(rect) if rect.is_empty() => Some(empty_raster),
+        Ok(rect) => Some(RectL::new(rect.left, rect.bottom, rect.right, rect.top)),
+        Err(_) => {
+            paint.end(queue, |hwnd, _, ps| {
+                if let Some(region) = ps.paint_damage_clip() {
+                    for rect in region.rectangles() {
+                        let bounds = [rect.left.saturating_sub(offset.x), rect.bottom.saturating_sub(offset.y),
+                            rect.right.saturating_sub(offset.x), rect.top.saturating_sub(offset.y)];
+                        let _ = write_record(fd, &wire::invalidate(hwnd, Some(bounds), false));
+                    }
+                }
+                false
+            });
+            None
+        }
+    }
 }
 
 pub(super) extern "C" fn end_paint(thread: &Thread<'_>, paint: &mut Paint<'_, '_>) -> u32 {
     let Some((queue, fd)) = queue_descriptor(thread) else { return 0; };
     u32::from(paint.end(queue, |hwnd, _, ps| {
+        if ps.raster_window().is_some() { return true; }
         let Some(region) = ps.paint_damage_clip() else { return false; };
         let published = paint_surface_matches(thread, hwnd, ps) && region.rectangles().all(|rect| {
             let bounds = RectL::new(rect.left, rect.bottom, rect.right, rect.top);

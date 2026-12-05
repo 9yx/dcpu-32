@@ -2485,6 +2485,7 @@ fn check_cached_window_ps(
     }
     check_clipped_window_ps(entry, thread, child)?;
     check_screen_ps(entry, thread, child)?;
+    check_raster_paint(entry, thread, parent, child)?;
     let dc = NativeDc::default();
     let persistent = (dc_api.open)(child, Some(&dc));
     let mut first = cached_ps_storage();
@@ -2629,6 +2630,122 @@ fn check_screen_ps(
             return Err(line!());
         }
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_raster_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, parent: u32, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Point, Rect, Rgb};
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+
+    let a = RectL::new(1, 1, 4, 4);
+    let b = RectL::new(16, 16, 18, 19);
+    let mut bounds = RectL::EMPTY;
+    let mut slot = cached_ps_storage();
+    {
+        let mut paint = Paint::cached(&mut slot);
+        if validate(thread, parent, None, 0) != 1
+            || invalidate(thread, parent, Some(&a), 0) != 1
+            || invalidate(thread, parent, Some(&b), 0) != 1
+            || begin(thread, parent, &mut paint, Some(&mut bounds)) != 1
+            || bounds != RectL::new(1, 1, 18, 19)
+            || begin(thread, parent, &mut paint, None) != 0
+        {
+            return Err(line!());
+        }
+        let ps = paint.presentation_space();
+        let sample = Point::new(2, 2);
+        if ps.point_visible(sample) != Ok(true)
+            || ps.point_visible(Point::new(10, 4)) != Ok(false)
+            || ps.point_visible(Point::new(17, 17)) != Ok(true)
+        {
+            return Err(line!());
+        }
+        let before = ps.pel_at(sample).map_err(|_| line!())?;
+        let (color, expected, restore) = if before == Rgb::WHITE {
+            (-1, Rgb::BLACK, -2)
+        } else {
+            (-2, Rgb::WHITE, -1)
+        };
+        let pixel = Rect::new(2, 2, 3, 3);
+        ps.fill_device_rectangle(pixel, color).map_err(|_| line!())?;
+        if ps.pel_at(sample) != Ok(expected) { return Err(line!()); }
+        ps.fill_device_rectangle(pixel, restore).map_err(|_| line!())?;
+        if query(thread, parent, Some(&mut bounds)) != 0
+            || end(thread, &mut paint) != 1
+            || paint.try_presentation_space().is_some()
+            || end(thread, &mut paint) != 0
+            || begin(thread, parent, &mut paint, Some(&mut bounds)) != 1
+            || bounds != RectL::new(-20, -30, -20, -30)
+            || end(thread, &mut paint) != 1
+        {
+            return Err(line!());
+        }
+    }
+
+    // The parent is the source of damage, but the supplied HPS draws in child coordinates.
+    let hps = get(child, 0, 0, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    let prior = Rect::new(1, 0, 7, 8);
+    ps.reset_clip(prior).map_err(|_| line!())?;
+    {
+        let mut paint = Paint::new(ps);
+        let overlap = RectL::new(4, 5, 8, 10);
+        if hps.is_null()
+            || invalidate(thread, parent, Some(&overlap), 0) != 1
+            || invalidate(thread, parent, Some(&b), 0) != 1
+            || begin(thread, parent, &mut paint, Some(&mut bounds)) != 1
+            || bounds != RectL::new(1, 0, 3, 4)
+            || core::ptr::from_mut(paint.presentation_space()).cast::<()>() != hps
+            || paint.presentation_space().point_visible(Point::new(0, 0)) != Ok(false)
+            || paint.presentation_space().point_visible(Point::new(2, 2)) != Ok(true)
+            || paint.presentation_space().point_visible(Point::new(5, 5)) != Ok(false)
+            || end(thread, &mut paint) != 1
+            || paint.presentation_space().clip() != prior
+            || query(thread, parent, Some(&mut bounds)) != 0
+        {
+            return Err(line!());
+        }
+    }
+    if release(hps, Some(&mut slot)) != 1 { return Err(line!()); }
+
+    let (screen_width, screen_height) = (HGC_WIDTH as i32, HGC_HEIGHT as i32);
+    let mut resize = WindowPos {
+        flags: SWP_SIZE | SWP_NOADJUST, window: parent,
+        width: screen_width + 5, height: screen_height + 5, ..WindowPos::default()
+    };
+    let offscreen = RectL::new(screen_width, screen_height, screen_width + 1, screen_height + 1);
+    let mut paint = Paint::cached(&mut slot);
+    if set_pos(thread, &resize) != 1 || validate(thread, parent, None, 0) != 1
+        || invalidate(thread, parent, Some(&a), 0) != 1
+        || invalidate(thread, parent, Some(&offscreen), 0) != 1
+        || begin(thread, parent, &mut paint, Some(&mut bounds)) != 1 || bounds != a
+        || end(thread, &mut paint) != 1
+    {
+        return Err(line!());
+    }
+    resize.width = 20;
+    resize.height = 20;
+    if set_pos(thread, &resize) != 1 { return Err(line!()); }
     Ok(())
 }
 

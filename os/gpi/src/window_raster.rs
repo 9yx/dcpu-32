@@ -13,6 +13,9 @@ pub struct WindowGeometry {
 
 /// Supplies the current clip and transfers indexed pels in client coordinates.
 pub trait WindowRaster {
+    /// Window identity of this raster when it belongs to a PM window.
+    fn window(&self) -> Option<u32> { None }
+
     /// Replace the clip with the current visible region in client coordinates.
     fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry>;
     fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()>;
@@ -40,6 +43,10 @@ pub(crate) struct WindowTarget {
 }
 
 impl WindowTarget {
+    pub(crate) fn window(&self) -> Option<u32> {
+        self.raster.window()
+    }
+
     pub(crate) fn new(raster: Rc<dyn WindowRaster>, cache_display: Option<Point>) -> GpiResult<Self> {
         let mut clip = Box::new(Region::EMPTY);
         let (WindowGeometry { size, handle }, bounds) = Self::snapshot(&*raster, &mut clip, cache_display)?;
