@@ -48,6 +48,21 @@ unlink /tmp/builtin-ctype/LC_CTYPE
 unlink /tmp/builtin-cp1251/LC_CTYPE
 rmdir /tmp/builtin-ctype
 rmdir /tmp/builtin-cp1251
+localedef -i /copy-russian-collation /tmp/builtin-collation
+LOCPATH=/tmp localedef -i /copy-installed-russian-collation /tmp/builtin-collation-copy
+LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
+if LOCPATH=/tmp localedef -f CP1251 -i /copy-installed-russian-collation /tmp/builtin-collation-copy; then
+    exit 185
+else
+    case $? in 4) ;; *) exit 186;; esac
+fi
+LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
+localedef -f CP1251 -i /copy-byte-collation /tmp/builtin-collation-copy
+LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
+unlink /tmp/builtin-collation/LC_COLLATE
+unlink /tmp/builtin-collation-copy/LC_COLLATE
+rmdir /tmp/builtin-collation
+rmdir /tmp/builtin-collation-copy
 localedef -i /collation /tmp/custom
 if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
 if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
@@ -255,6 +270,19 @@ LC_TIME
 LC_CTYPE
 LC_CTYPE
 built-in character types ok
+LC_COLLATE
+LC_COLLATE
+\xd0\xb5
+\xd1\x91
+\xd0\xb6
+localedef: /copy-installed-russian-collation: invalid or incompatible copied locale record
+\xd0\xb5
+\xd1\x91
+\xd0\xb6
+LC_COLLATE
+\xd0\xb5
+\xd0\xb6
+\xd1\x91
 LC_COLLATE
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
@@ -850,6 +878,10 @@ echo ifs-characters-ok
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
         add("copy-builtin-ctype", b'LC_CTYPE\ncopy "ru_RU.UTF-8"\nEND LC_CTYPE\n')
         add("copy-builtin-ctype-installed", b'LC_CTYPE\ncopy "builtin-ctype"\nEND LC_CTYPE\n')
+        add("copy-russian-collation", b'LC_COLLATE\ncopy "ru_RU.UTF-8"\nEND LC_COLLATE\n')
+        add("copy-installed-russian-collation", b'LC_COLLATE\ncopy "builtin-collation"\nEND LC_COLLATE\n')
+        add("copy-byte-collation", b'LC_COLLATE\ncopy "C.UTF-8"\nEND LC_COLLATE\n')
+        add("russian-collation-words", "ж\nё\nе\n".encode())
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'

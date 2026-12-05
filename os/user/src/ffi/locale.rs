@@ -5,7 +5,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::encoding::Charmap;
-use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::CollationRecord};
+use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::{BuiltinOrder, CollationRecord}};
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -146,6 +146,9 @@ pub fn write_builtin_locale_category<'a>(
     let locale = Locale { categories: [builtin; LC_MESSAGES as usize], ..Locale::POSIX };
     let utf8 = LocaleCodeset::UTF8;
     let record = match category {
+        locale_data::collation::COLLATE_CATEGORY => {
+            locale_data::collation::write_builtin_record(builtin_order(builtin), output)
+        }
         locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
         locale_data::NUMERIC_CATEGORY => {
             let NumericLocale { radix, thousands, grouping, separator } = *locale.numeric();
@@ -672,8 +675,21 @@ pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
     matches!(unsafe { collation_profile(locale) }, CollationProfile::Russian)
 }
 
+fn builtin_order(builtin: Builtin) -> BuiltinOrder {
+    if matches!(builtin, Builtin::Russian) { BuiltinOrder::Russian } else { BuiltinOrder::Byte }
+}
+
+impl BuiltinOrder {
+    fn profile(self) -> &'static CollationProfile {
+        match self {
+            Self::Byte => &BYTE_COLLATION,
+            Self::Russian => &RUSSIAN_COLLATION,
+        }
+    }
+}
+
 fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
-    if matches!(builtin, Builtin::Russian) { &RUSSIAN_COLLATION } else { &BYTE_COLLATION }
+    builtin_order(builtin).profile()
 }
 
 /// A checked installed category, with its codeset if the bytes depend on one.

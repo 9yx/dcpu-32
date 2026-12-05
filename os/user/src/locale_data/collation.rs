@@ -20,8 +20,31 @@ const WITH_CONTRACTIONS: &[u8] = b"DCPU32-LOCALE\x02L";
 const WITH_EXPANSIONS: &[u8] = b"DCPU32-LOCALE\x03L";
 const WITH_RANGES: &[u8] = b"DCPU32-LOCALE\x04L";
 const WITH_INPUT_CODESET: &[u8] = b"DCPU32-LOCALE\x05L";
+const BUILTIN_MAGIC: &[u8] = b"DCPU32-LOCALE\x01O";
 const INVALID: u32 = 0x11_0000;
 const KEY_BASE: u32 = 254;
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltinOrder {
+    Byte,
+    Russian,
+}
+
+pub(crate) fn read_builtin_record(record: &[u8]) -> Option<BuiltinOrder> {
+    match record.strip_prefix(BUILTIN_MAGIC)? {
+        b"B" => Some(BuiltinOrder::Byte),
+        b"R" => Some(BuiltinOrder::Russian),
+        _ => None,
+    }
+}
+
+pub(crate) fn write_builtin_record(order: BuiltinOrder, output: &mut [u8]) -> Option<&[u8]> {
+    let tag = match order {
+        BuiltinOrder::Byte => b"B",
+        BuiltinOrder::Russian => b"R",
+    };
+    write_parts(output, &[BUILTIN_MAGIC, tag])
+}
 
 #[derive(Clone, Copy)]
 pub struct CollationRecord<'a> {
@@ -62,6 +85,12 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
 
 /// Copy the ordering rules while changing how byte strings are decoded.
 pub fn reencode_record<'a>(record: &[u8], codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
+    if let Some(builtin) = read_builtin_record(record) {
+        return match builtin {
+            BuiltinOrder::Russian if codeset.name() != b"UTF-8" => None,
+            _ => write_parts(output, &[record]),
+        };
+    }
     let (_, payload) = split_input_codeset(record)?;
     let profile = read_record(record)?;
     if profile.codeset.name() == codeset.name() {

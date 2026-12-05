@@ -11,7 +11,8 @@ use crate::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
-        classes::{read_builtin_ctype_record, read_class_record}, collation::{COLLATE_CATEGORY, read_record as read_collation},
+        classes::{read_builtin_ctype_record, read_class_record},
+        collation::{COLLATE_CATEGORY, read_builtin_record as read_builtin_collation, read_record as read_collation},
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -99,10 +100,14 @@ pub(super) fn collation(name: &[u8]) -> Result<&'static super::CollationProfile,
 pub(super) fn collation_at(
     name: &[u8], search: Option<&[u8]>,
 ) -> Result<&'static super::CollationProfile, u32> {
-    lookup_at(name, COLLATE_CATEGORY, search, |bytes| read_collation(bytes).is_some(), |record| {
+    lookup_at(name, COLLATE_CATEGORY, search, |bytes| collation_codeset(bytes).is_some(), |record| {
         unsafe {
+            let bytes = payload(record);
+            if let Some(builtin) = read_builtin_collation(bytes) {
+                return Ok(builtin.profile());
+            }
             if (*record).collation.is_null() {
-                let data = read_collation(payload(record)).ok_or(EINVAL)?;
+                let data = read_collation(bytes).ok_or(EINVAL)?;
                 let profile = super::super::malloc(size_of::<super::CollationProfile>()).cast::<super::CollationProfile>();
                 if profile.is_null() {
                     return Err(ENOMEM);
@@ -240,10 +245,18 @@ fn ctype_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
         .or_else(|| read_width_record(bytes).map(|widths| widths.codeset))
 }
 
+fn collation_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
+    if read_builtin_collation(bytes).is_some() {
+        Some(LocaleCodeset::UTF8)
+    } else {
+        read_collation(bytes).map(|record| record.codeset())
+    }
+}
+
 fn valid_record(category: &[u8], bytes: &[u8]) -> bool {
     match category {
         CTYPE_CATEGORY => ctype_codeset(bytes).is_some(),
-        COLLATE_CATEGORY => read_collation(bytes).is_some(),
+        COLLATE_CATEGORY => collation_codeset(bytes).is_some(),
         TIME_CATEGORY => read_time_record(bytes).is_some(),
         MESSAGE_CATEGORY => Messages::from_record(bytes).is_some(),
         NUMERIC_CATEGORY => Numeric::from_record(bytes).is_some(),
@@ -322,7 +335,7 @@ pub(super) fn record_for_copy(
     let ascii = |text: &CStr| text.to_bytes().is_ascii();
     let (encoding, portable) = match category {
         CTYPE_CATEGORY => (ctype_codeset(bytes), false),
-        COLLATE_CATEGORY => (read_collation(bytes).map(|record| record.codeset()), false),
+        COLLATE_CATEGORY => (collation_codeset(bytes), false),
         TIME_CATEGORY => (read_time_record(bytes).map(|record| record.codeset), false),
         MESSAGE_CATEGORY => (None, Messages::from_record(bytes).is_some_and(|messages| {
             ascii(messages.yes) && ascii(messages.no)
