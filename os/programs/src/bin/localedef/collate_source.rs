@@ -9,7 +9,7 @@ use super::{
     charmap_file::{Symbols, symbolic_name, symbolic_prefix},
     ctype_source::character,
     failure::Failure,
-    source::{SourceCharacters, keyword, logical_line, named_character, quoted, quoted_symbols, symbolic_separator, uncomment},
+    source::{SourceCharacters, keyword, logical_line, name_operand, named_character, quoted_symbols, symbolic_separator, uncomment},
 };
 
 type Error = &'static [u8];
@@ -72,7 +72,7 @@ pub(super) fn parse<'a>(
         if definition.flags.is_empty() {
             match key {
                 b"copy" if names.is_empty() => {
-                    if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
+                    if !matches!(name_operand(tail, escape, comment, characters)?.as_ref(), b"C" | b"POSIX") {
                         return Err(Failure::Invalid(b"unsupported locale in copy"));
                     }
                     finished = true;

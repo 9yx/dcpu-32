@@ -13,7 +13,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::{Symbols, encoded_bytes, symbolic_name},
     failure::Failure,
-    source::{SourceCharacters, keyword, logical_line, named_character, quoted, symbolic_separator, uncomment},
+    source::{SourceCharacters, keyword, logical_line, name_operand, named_character, symbolic_separator, uncomment},
 };
 
 type Error = &'static [u8];
@@ -57,7 +57,7 @@ pub(super) fn parse<'a>(
         }
         if copied { return Err(Failure::Invalid(b"copy must be the only locale category keyword")); }
         if key == b"copy" && defined == 0 && named.is_empty() && mappings.iter().all(Option::is_none) {
-            if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
+            if !matches!(name_operand(tail, escape, comment, characters)?.as_ref(), b"C" | b"POSIX") {
                 return Err(Failure::Invalid(b"unsupported locale in copy"));
             }
             copied = true;
@@ -66,14 +66,15 @@ pub(super) fn parse<'a>(
         let operands = || tail[..symbolic_separator(tail, escape, |byte| byte == comment)].trim_ascii();
         if key == b"charclass" {
             for value in operand_list(operands(), escape, b';') {
-                let name = quoted(value, escape, comment, characters)?;
+                let name = name_operand(value, escape, comment, characters)?;
                 if !valid_class_name(&name) { return Err(Failure::Invalid(b"invalid LC_CTYPE class name")); }
-                if named.insert(name, None).is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE class name")); }
+                if named.insert(name.into_owned(), None).is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE class name")); }
                 if named.len() > MAX_CLASS_ENTRIES { return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size")); }
             }
             continue;
         }
-        if let Some(slot) = named.get_mut(key) {
+        let name = name_operand(key, escape, comment, characters)?;
+        if let Some(slot) = named.get_mut(name.as_ref()) {
             if slot.is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
             let mut members = BTreeSet::new();
             parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {

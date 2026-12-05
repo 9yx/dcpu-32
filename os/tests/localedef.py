@@ -166,6 +166,7 @@ localedef -i /classes-copy /tmp/classes-copy
 if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
 if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 109; fi
+if localedef -i /class-name-duplicate /tmp/classes; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/tmp LC_CTYPE=classes tr -d '[:CyrTest:]' </named-bytes
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
@@ -430,6 +431,7 @@ LC_CTYPE
 localedef: /classes-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 localedef: /class-name-invalid: invalid LC_CTYPE class name
+localedef: /class-name-duplicate: duplicate LC_CTYPE class name
 locale widths ok
 9
 \xc1
@@ -702,7 +704,7 @@ echo ifs-characters-ok
                         b'% Responses\nLC_MESSAGES % responses\n'
                         b'yesexpr "^[j<U004A>]"\nnoexpr "^[nN]"\nEND LC_MESSAGES % end\n')
         number_copy = b'LC_NUMERIC\ncopy "C"\nEND LC_NUMERIC\n'
-        add("copy-named", b'LC_NUMERIC\ncopy "numeric-source"\nEND LC_NUMERIC\n'
+        add("copy-named", b'LC_NUMERIC\ncopy numeric-source\nEND LC_NUMERIC\n'
                           b'LC_MESSAGES\ncopy "message-alias"\nEND LC_MESSAGES\n')
         add("copy-cycle", number_copy + b'LC_MESSAGES\ncopy "cycle-a"\nEND LC_MESSAGES\n')
         add("copy-missing", b'LC_MESSAGES\ncopy "missing-source"\nEND LC_MESSAGES\n')
@@ -755,10 +757,10 @@ echo ifs-characters-ok
             b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
                        b'blank \\xa0\npunct !\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
-                       b'charclass "CyrTest";"Empty"\nCyrTest <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
+                       b'charclass CyrTest;"Empty"\n"CyrTest" <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
         add("named-lines-utf8", "A\nБ\n".encode())
-        add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
+        add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'
         add("classes-range-utf8", range_class % b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>")
         add("class-range-utf8-lines", "\u017d\n\u017f\n\u0180\n\u0182\n\ue000\n\ue002\n".encode())
@@ -769,7 +771,8 @@ echo ifs-characters-ok
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("classes-warning", b'LC_CTYPE\ncharclass "CyrTest"\nCyrTest <missing>;A\nEND LC_CTYPE\n')
         add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
-        add("class-name-invalid", b'LC_CTYPE\ncharclass "alpha"\nEND LC_CTYPE\n')
+        add("class-name-invalid", b'LC_CTYPE\ncharclass alpha\nEND LC_CTYPE\n')
+        add("class-name-duplicate", b'LC_CTYPE\ncharclass RangeTest;"RangeTest"\nEND LC_CTYPE\n')
         add("named-bytes", b"\xc09\xc1\n")
         add("named-lines", b"A\n\xc1\n")
         add("named/Q", b"")

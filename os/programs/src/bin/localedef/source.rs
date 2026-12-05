@@ -99,8 +99,8 @@ fn named_copy<'a>(
     if key != b"copy" {
         return Ok(None);
     }
-    let name = quoted(tail, escape, comment, characters)?;
-    if matches!(name.as_slice(), b"C" | b"POSIX") {
+    let name = name_operand(tail, escape, comment, characters)?;
+    if matches!(name.as_ref(), b"C" | b"POSIX") {
         return Ok(None);
     }
     if !valid_name(&name) {
@@ -112,7 +112,7 @@ fn named_copy<'a>(
         return Err(Failure::Invalid(b"copy must be the only locale category keyword"));
     }
     check_end(category, uncomment(tail, comment))?;
-    Ok(Some(name))
+    Ok(Some(name.into_owned()))
 }
 
 fn next_keyword<'a>(
@@ -168,7 +168,7 @@ fn section<'a>(
             && money_strings.iter().all(Option::is_none) && money_settings.iter().all(Option::is_none)
             && time_fields.iter().all(Option::is_none) && alternate_digits.is_none() && era.iter().all(Option::is_none)
         {
-            if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
+            if !matches!(name_operand(tail, escape, comment, characters)?.as_ref(), b"C" | b"POSIX") {
                 return Err(Failure::Invalid(b"unsupported locale in copy"));
             }
             copied = true;
@@ -380,6 +380,15 @@ pub(super) fn quoted(tail: &[u8], escape: u8, comment: u8, characters: SourceCha
         return Err(b"unexpected text after quoted string");
     }
     Ok(value)
+}
+
+pub(super) fn name_operand<'a>(
+    tail: &'a [u8], escape: u8, comment: u8, characters: SourceCharacters<'_>,
+) -> Result<Cow<'a, [u8]>, &'static [u8]> {
+    if tail.starts_with(b"\"") {
+        return quoted(tail, escape, comment, characters).map(Cow::Owned);
+    }
+    Ok(Cow::Borrowed(uncomment(tail, comment)))
 }
 
 fn quoted_list(
