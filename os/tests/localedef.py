@@ -130,6 +130,8 @@ remove:tail:head
 glob:/locale-path/ch
 order:/locale-path/b /locale-path/ch /locale-path/c /locale-path/y
 byte:/locale-path/b /locale-path/c /locale-path/ch /locale-path/y
+ru:/russian-path/\xd0\xb5 /russian-path/\xd1\x91 /russian-path/\xd0\xb6
+ru-arguments-ok
 utf8-case-ok
 utf8-class-ok
 utf8-remove:\xf0\x9f\x99\x82\xce\xb2:\xc3\xa4\xf0\x9f\x99\x82
@@ -274,7 +276,7 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path", "utf8-path"):
+        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -305,9 +307,29 @@ echo "$(show_order)"
 LC_ALL=C
 set -- /locale-path/*
 echo "byte:$*"
+LC_COLLATE=ru_RU.UTF-8
+set -- /russian-path/*
+[ "$*" = '/russian-path/\xd0\xb5 /russian-path/\xd0\xb6 /russian-path/\xd1\x91' ] || exit 133
+unset LC_ALL
+set -- /russian-path/*
+echo "ru:$*"
+joined=
+for name in /russian-path/*; do joined="$joined${name##*/}"; done
+[ "$joined" = '\xd0\xb5\xd1\x91\xd0\xb6' ] || exit 134
+saved_path=$PATH
+PATH=/missing
+set -- /russian-bytes/*
+PATH=$saved_path
+[ "$#:$1:$2:$3" = '3:/russian-bytes/\xd1\x91:/russian-bytes/\xd0\xb5
+line:/russian-bytes/\xff' ] || exit 135
+echo ru-arguments-ok
 """)
         for name in ("b", "c", "ch", "y"):
             add(f"locale-path/{name}", b"")
+        for name in ("е", "ё", "ж"):
+            add(f"russian-path/{name}", b"")
+        for name in ("е\nline", "ё", "\udcff"):
+            add(f"russian-bytes/{name}", b"")
         add("utf8-shell", b"""set -e
 case \xf0\x9f\x99\x82 in ?) echo utf8-case-ok;; *) exit 124;; esac
 case \xce\xb2 in [[:alpha:]]) echo utf8-class-ok;; *) exit 125;; esac
@@ -506,8 +528,8 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "870000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
+            [emulator, "run", image, "950000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

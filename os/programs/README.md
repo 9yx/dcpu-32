@@ -558,7 +558,7 @@ cat /tools/*.txt
 for file in /tools/*/report?.txt; do cat "$file"; done
 ```
 
-After substitutions and word splitting, `sh` expands `*`, `?` and bracket patterns in command arguments and `for` lists. Matches use the selected installed `LC_COLLATE` order, with byte order in the C locale. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
+After substitutions and word splitting, `sh` expands `*`, `?` and bracket patterns in command arguments and `for` lists. Matches are sorted using `LC_COLLATE`. In `ru_RU.UTF-8`, the shell uses `/bin/sort` once for each list of two or more matches and keeps the original filename bytes. An installed locale uses its `localedef` collation, and the C locale orders names by bytes. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
 
 The shell and `glob()` use a shared traversal via the POSIX file client. It keeps one directory open at a time, so multi-level substitution works with a single free descriptor. [Path traversal](../user/src/glob.rs)
 

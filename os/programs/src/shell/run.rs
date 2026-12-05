@@ -426,14 +426,15 @@ fn lookup_pattern_locale(
     };
     let path = variables.value(b"LOCPATH").unwrap_or_default();
     let ctype = named_pattern_ctype_at(name(b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
-    let collation = match purpose {
-        super::parameters::LocaleUse::Characters => None,
-        super::parameters::LocaleUse::Pattern => match named_collation_at(name(b"LC_COLLATE"), path) {
-            Ok(CollationProfile::Installed(record)) => Some(*record),
-            _ => None,
-        },
-    };
-    super::syntax::PatternLocale { ctype, collation }
+    let mut locale = super::syntax::PatternLocale { ctype, ..super::syntax::PatternLocale::PORTABLE };
+    if matches!(purpose, super::parameters::LocaleUse::Pattern) {
+        match named_collation_at(name(b"LC_COLLATE"), path) {
+            Ok(CollationProfile::Installed(record)) => locale.collation = Some(*record),
+            Ok(CollationProfile::Russian) => locale.path_sort = Some(pathname::sort_russian),
+            _ => (),
+        }
+    }
+    locale
 }
 
 impl Shell<'_> {

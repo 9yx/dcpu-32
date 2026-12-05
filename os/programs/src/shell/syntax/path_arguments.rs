@@ -1,4 +1,6 @@
 //! Replace expanded fields with sorted paths. The caller supplies the lookup.
+use core::cmp::Ordering;
+
 use super::{pattern::{Pattern, PatternLocale}, Error, Word};
 
 pub(in crate::shell) type PathLookup =
@@ -55,23 +57,32 @@ impl<'a> Output<'a> {
             }
             if self.len == start {
                 self.push(pattern.bytes())?;
-            } else {
-                // Each group fits the shell's fixed argument table.
-                for index in start + 1..self.len {
-                    let word = self.words[index];
-                    let mut slot = index;
-                    while slot > start {
-                        let left = self.words[slot - 1].get(self.text);
-                        let right = word.get(self.text);
-                        let order = locale.collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right));
-                        if !order.is_gt() { break; }
-                        self.words[slot] = self.words[slot - 1];
-                        slot -= 1;
-                    }
-                    self.words[slot] = word;
+            } else if self.len > start + 1 {
+                let paths = &mut self.words[start..self.len];
+                if let Some(sort) = locale.path_sort {
+                    sort(self.text, paths)?;
+                } else {
+                    sort_paths(self.text, paths, |left, right| {
+                        locale.collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right))
+                    });
                 }
             }
         }
         Ok(())
+    }
+}
+
+// Each group fits the shell's fixed argument table. Equal paths keep their input order.
+fn sort_paths(
+    text: &[u8], paths: &mut [Word], mut compare: impl FnMut(&[u8], &[u8]) -> Ordering,
+) {
+    for index in 1..paths.len() {
+        let path = paths[index];
+        let mut slot = index;
+        while slot > 0 && compare(paths[slot - 1].get(text), path.get(text)).is_gt() {
+            paths[slot] = paths[slot - 1];
+            slot -= 1;
+        }
+        paths[slot] = path;
     }
 }

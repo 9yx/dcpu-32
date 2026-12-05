@@ -68,7 +68,7 @@ impl From<WriteError> for Error {
 }
 
 #[derive(Clone, Copy)]
-struct Word {
+pub(super) struct Word {
     start: u16,
     end: u16,
 }
@@ -76,7 +76,7 @@ struct Word {
 impl Word {
     const EMPTY: Self = Self { start: 0, end: 0 };
 
-    fn get(self, text: &[u8]) -> &[u8] {
+    pub(super) fn get(self, text: &[u8]) -> &[u8] {
         &text[usize::from(self.start)..usize::from(self.end)]
     }
 }

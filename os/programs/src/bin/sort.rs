@@ -11,7 +11,7 @@ use core::{cmp::Ordering, ops::Range};
 use dcpu32_collation::Russian;
 use dcpu32_programs::{
     io::{diagnostic, input, number, write_all},
-    sort::{Key, Modifiers, Order},
+    sort::{Key, Modifiers, Order, PATHNAME_ORDER_OPTION},
     startup::Startup,
 };
 use dcpu32_user::{
@@ -92,8 +92,30 @@ impl<'a> Options<'a> {
     }
 }
 
+fn pathname_order<'a>(paths: impl Iterator<Item = &'a [u8]>) -> i32 {
+    use dcpu32_user::wordexp::MAX_WORDS;
+
+    let mut names = [&[][..]; MAX_WORDS];
+    let mut indices = [0; MAX_WORDS];
+    let mut count = 0;
+    for path in paths {
+        let Some(name) = names.get_mut(count) else { return 2; };
+        *name = path;
+        indices[count] = count as u8;
+        count += 1;
+    }
+    let russian = Russian::new();
+    indices[..count].sort_unstable_by(|&left, &right| {
+        russian.compare(names[usize::from(left)], names[usize::from(right)]).then(left.cmp(&right))
+    });
+    if write_all(1, &indices[..count]).is_ok() { 0 } else { 2 }
+}
+
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
+    if args.next_if_eq(&PATHNAME_ORDER_OPTION).is_some() {
+        return pathname_order(args);
+    }
     let Some(options) = Options::parse(&mut args) else { return usage() };
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));

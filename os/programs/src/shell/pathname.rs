@@ -1,5 +1,5 @@
 //! Adapt shell quote metadata to the shared guest pathname expansion.
-use super::syntax::{Error, Pattern, PatternLocale};
+use super::syntax::{Error, Pattern, PatternLocale, Word};
 use dcpu32_user::{glob::expand_shell, PATH_MAX};
 
 type Emit<'a> = dyn FnMut(&[u8]) -> Result<(), Error> + 'a;
@@ -36,4 +36,65 @@ pub(super) fn lookup(
         }
     });
     if complete { Ok(()) } else { Err(error) }
+}
+
+/// Order one list without encoding pathnames as lines or shell source.
+pub(super) fn sort_russian(text: &[u8], paths: &mut [Word]) -> Result<(), Error> {
+    use dcpu32_user::{close, dup2, execve, exit, fork, pipe, waitpid, wordexp::MAX_WORDS, EINTR};
+
+    let mut argv = [&[][..]; MAX_WORDS + 2];
+    argv[0] = b"sort";
+    argv[1] = crate::sort::PATHNAME_ORDER_OPTION;
+    let argc = paths.len() + 2;
+    let arguments = argv.get_mut(2..argc).ok_or(Error::Limit)?;
+    for (argument, path) in arguments.iter_mut().zip(paths.iter()) {
+        *argument = path.get(text);
+    }
+
+    let (reader, writer) = pipe().map_err(|_| Error::Capture)?;
+    let child = match fork() {
+        Ok(0) => {
+            let _ = close(reader);
+            if writer != 1 {
+                if dup2(writer, 1).is_err() {
+                    exit(1);
+                }
+                let _ = close(writer);
+            }
+            let _ = execve(b"/bin/sort", &argv[..argc], &[]);
+            exit(1);
+        }
+        Ok(child) => child,
+        Err(_) => {
+            let _ = close(reader);
+            let _ = close(writer);
+            return Err(Error::Capture);
+        }
+    };
+    let _ = close(writer);
+
+    let mut indices = [0; MAX_WORDS];
+    let count = crate::io::read_bounded(reader, &mut indices[..paths.len()]);
+    let _ = close(reader);
+    let status = loop {
+        match waitpid(child, 0) {
+            Err(EINTR) => continue,
+            result => break result.map_err(|_| Error::Capture)?.1,
+        }
+    };
+    if status != 0 || count != Ok(Some(paths.len())) {
+        return Err(Error::Capture);
+    }
+
+    let mut sorted = [paths[0]; MAX_WORDS];
+    let mut seen = [false; MAX_WORDS];
+    for (slot, &index) in indices[..paths.len()].iter().enumerate() {
+        let index = usize::from(index);
+        sorted[slot] = *paths.get(index).ok_or(Error::Capture)?;
+        if core::mem::replace(&mut seen[index], true) {
+            return Err(Error::Capture);
+        }
+    }
+    paths.copy_from_slice(&sorted[..paths.len()]);
+    Ok(())
 }

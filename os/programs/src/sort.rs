@@ -1,4 +1,7 @@
 //! POSIX sort keys and comparison.
+/// Internal option used by the shell to request a permutation of raw pathnames.
+pub const PATHNAME_ORDER_OPTION: &[u8] = b"--dcpu32-pathname-order";
+
 use core::{cmp::Ordering, ops::Range};
 
 const BLANKS: u8 = 1 << 0;
