@@ -10,7 +10,7 @@ use dcpu32_user::locale_data::{
 };
 
 pub(super) enum Definition {
-    Ctype(ctype_source::Classes),
+    Ctype(ctype_source::Definition),
     Messages(Vec<u8>, Vec<u8>),
     Numeric(Vec<u8>, Vec<u8>, Vec<u8>),
     Monetary([Vec<u8>; MONETARY_STRINGS.len()], [u8; MONETARY_SETTINGS.len()]),

@@ -128,8 +128,9 @@ fn compile<'a>(
 ) -> Result<(&'static [u8], &'a [u8]), &'static [u8]> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
-        source::Definition::Ctype(classes) => {
-            let record = write_class_record(codeset, widths, classes.into_iter(), output)
+        source::Definition::Ctype(data) => {
+            let record = write_class_record(codeset, widths, data.entries.into_iter(),
+                data.mappings.map(|pairs| pairs.into_iter()), output)
                 .ok_or(b"invalid or oversized character classifications".as_slice())?;
             Ok((CTYPE_CATEGORY, record))
         }

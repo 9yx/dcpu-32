@@ -1,10 +1,10 @@
-//! Compile LC_CTYPE source declarations into portable character classes.
+//! Compile LC_CTYPE character classes and case mappings.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::{mem::MaybeUninit, str};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
-    locale_data::{CTYPE_CATEGORY, classes::{Class, MAX_CLASS_ENTRIES, complete_mask}},
+    locale_data::{CTYPE_CATEGORY, classes::{Case, Class, MAX_CLASS_ENTRIES, complete_mask}},
 };
 
 use super::{
@@ -13,14 +13,20 @@ use super::{
 };
 
 type Error = &'static [u8];
-pub(super) type Classes = BTreeMap<char, u16>;
+type Mappings = BTreeMap<char, char>;
+
+pub(super) struct Definition {
+    pub entries: BTreeMap<char, u16>,
+    pub mappings: [Mappings; 2],
+}
 
 pub(super) fn parse<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
     symbols: Option<&Symbols>, codeset: LocaleCodeset,
-) -> Result<Classes, Error> {
-    let mut entries: Classes = (0u8..=127).map(|byte| (char::from(byte), 0)).collect();
+) -> Result<Definition, Error> {
+    let mut entries: BTreeMap<char, u16> = (0u8..=127).map(|byte| (char::from(byte), 0)).collect();
     let mut defined = 0;
+    let mut mappings = [None, None];
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
@@ -42,11 +48,22 @@ pub(super) fn parse<'a>(
             break;
         }
         if copied { return Err(b"copy must be the only locale category keyword"); }
-        if key == b"copy" && defined == 0 {
+        if key == b"copy" && defined == 0 && mappings.iter().all(Option::is_none) {
             if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
                 return Err(b"unsupported locale in copy");
             }
             copied = true;
+            continue;
+        }
+        let case = match key {
+            b"tolower" => Some(Case::Lower),
+            b"toupper" => Some(Case::Upper),
+            _ => None,
+        };
+        if let Some(case) = case {
+            let slot = &mut mappings[case as usize];
+            if slot.is_some() { return Err(b"duplicate LC_CTYPE case keyword"); }
+            *slot = Some(parse_mapping(uncomment(tail, comment), symbols, escape, decoder)?);
             continue;
         }
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
@@ -75,7 +92,47 @@ pub(super) fn parse<'a>(
         *mask = complete_mask(ch, *mask, defined).ok_or(b"incompatible character classes".as_slice())?;
     }
     entries.retain(|_, mask| *mask != 0);
-    Ok(entries)
+    let [lower, upper] = mappings;
+    let upper = upper.unwrap_or_else(|| ('a'..='z').map(|ch| (ch, ch.to_ascii_uppercase())).collect());
+    let lower = lower.unwrap_or_else(|| {
+        let mut reversed = BTreeMap::new();
+        for (&source, &target) in &upper {
+            reversed.insert(target, source);
+        }
+        reversed
+    });
+    let mappings = [lower, upper];
+    for (case, pairs) in Case::ALL.into_iter().zip(&mappings) {
+        let contains = |ch, class: Class| entries.get(&ch).is_some_and(|mask| mask & class.bit() != 0);
+        if pairs.iter().any(|(&from, &to)| !contains(from, case.from_class()) || !contains(to, case.to_class())) {
+            return Err(b"LC_CTYPE case pair conflicts with character classes");
+        }
+    }
+    Ok(Definition { entries, mappings })
+}
+
+fn operand_list(text: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
+    let mut symbolic = false;
+    text.split(move |&byte| match byte {
+        b'<' => { symbolic = true; false }
+        b'>' => { symbolic = false; false }
+        _ => byte == separator && !symbolic,
+    }).map(<[u8]>::trim_ascii)
+}
+
+fn parse_mapping(input: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<Mappings, Error> {
+    let invalid = b"invalid LC_CTYPE case pair".as_slice();
+    let mut mappings = BTreeMap::new();
+    for item in operand_list(input, b';') {
+        let inside = item.strip_prefix(b"(").and_then(|item| item.strip_suffix(b")")).ok_or(invalid)?;
+        let mut pair = operand_list(inside, b',');
+        let from = character(pair.next().ok_or(invalid)?, symbols, escape, decoder)?;
+        let to = character(pair.next().ok_or(invalid)?, symbols, escape, decoder)?;
+        if pair.next().is_some() { return Err(invalid); }
+        if mappings.insert(from, to).is_some() { return Err(b"duplicate LC_CTYPE case mapping"); }
+        if mappings.len() > MAX_CLASS_ENTRIES { return Err(b"LC_CTYPE case mappings exceed the record size"); }
+    }
+    Ok(mappings)
 }
 
 fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {

@@ -1,11 +1,12 @@
-//! Byte-oriented C string functions and C-locale comparisons.
+//! Byte-oriented C string functions and locale-aware case comparisons.
 use core::{
     ffi::{c_char, c_int, c_long, c_longlong, c_void},
     ptr, slice,
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
 
-use super::{ctype::lower_byte, locale::{charmap, locale_charmap, Locale}};
+use crate::locale_data::classes::Case;
+use super::{ctype::case_byte, locale::{ctype_for, ctype_profile, Locale}};
 
 mod errors;
 pub use errors::{perror, psiginfo, psignal, strerror, strerror_l, strerror_r, strsignal};
@@ -58,8 +59,8 @@ pub unsafe extern "C" fn strcasecmp(left: *const c_char, right: *const c_char) -
 
 #[no_mangle]
 pub unsafe extern "C" fn strncasecmp(left: *const c_char, right: *const c_char, limit: usize) -> c_int {
-    let map = charmap();
-    unsafe { compare(left, right, limit, |byte| lower_byte(byte, map)) }
+    let profile = ctype_profile();
+    unsafe { compare(left, right, limit, |byte| case_byte(byte, profile, Case::Lower)) }
 }
 
 /// # Safety
@@ -77,8 +78,8 @@ pub unsafe extern "C" fn strcasecmp_l(
 pub unsafe extern "C" fn strncasecmp_l(
     left: *const c_char, right: *const c_char, limit: usize, locale: *mut Locale,
 ) -> c_int {
-    let map = unsafe { locale_charmap(locale) };
-    unsafe { compare(left, right, limit, |byte| lower_byte(byte, map)) }
+    let profile = unsafe { ctype_for(locale) };
+    unsafe { compare(left, right, limit, |byte| case_byte(byte, profile, Case::Lower)) }
 }
 
 #[no_mangle]

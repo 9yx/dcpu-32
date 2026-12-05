@@ -1,9 +1,9 @@
-//! Wide-character classes and case mappings for the built-in locales.
+//! Wide-character classes and case mappings for the selected locale.
 
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
-use crate::{encoding::Charmap, locale_data::classes::Class};
-use super::{ctype, locale::{charmap, ctype_for, ctype_profile, locale_charmap, CtypeProfile, Locale}};
+use crate::{encoding::Charmap, locale_data::classes::{Case, Class}};
+use super::locale::{ctype_for, ctype_profile, CtypeProfile, Locale};
 
 mod unicode17;
 
@@ -118,20 +118,16 @@ pub unsafe extern "C" fn iswctype_l(wc: Wint, desc: Wctype, locale: *mut Locale)
     classify(wc, desc, unsafe { ctype_for(locale) })
 }
 
-pub(super) fn lower_in(wc: Wint, charmap: Charmap) -> Wint {
-    if wc < 128 {
-        ctype::tolower(wc as c_int) as Wint
-    } else {
-        map_case(wc, charmap, unicode17::LOWER)
+pub(super) fn case_in(wc: Wint, profile: &CtypeProfile, case: Case) -> Wint {
+    if let Some(mapped) = profile.classes.and_then(|table| table.map_case(wc, case)) {
+        return mapped;
     }
-}
-
-pub(super) fn upper_in(wc: Wint, charmap: Charmap) -> Wint {
     if wc < 128 {
-        ctype::toupper(wc as c_int) as Wint
-    } else {
-        map_case(wc, charmap, unicode17::UPPER)
+        let byte = wc as u8;
+        return u32::from(match case { Case::Lower => byte.to_ascii_lowercase(), Case::Upper => byte.to_ascii_uppercase() });
     }
+    let mapping = match case { Case::Lower => unicode17::LOWER, Case::Upper => unicode17::UPPER };
+    map_case(wc, profile.charmap, mapping)
 }
 
 fn map_case(wc: Wint, charmap: Charmap, mapping: &[(u32, u32, i32)]) -> Wint {
@@ -144,26 +140,26 @@ fn map_case(wc: Wint, charmap: Charmap, mapping: &[(u32, u32, i32)]) -> Wint {
 
 #[no_mangle]
 pub extern "C" fn towlower(wc: Wint) -> Wint {
-    lower_in(wc, charmap())
+    case_in(wc, ctype_profile(), Case::Lower)
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towlower_l(wc: Wint, locale: *mut Locale) -> Wint {
-    lower_in(wc, unsafe { locale_charmap(locale) })
+    case_in(wc, unsafe { ctype_for(locale) }, Case::Lower)
 }
 
 #[no_mangle]
 pub extern "C" fn towupper(wc: Wint) -> Wint {
-    upper_in(wc, charmap())
+    case_in(wc, ctype_profile(), Case::Upper)
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towupper_l(wc: Wint, locale: *mut Locale) -> Wint {
-    upper_in(wc, unsafe { locale_charmap(locale) })
+    case_in(wc, unsafe { ctype_for(locale) }, Case::Upper)
 }
 
 const LOWER: Wctrans = 1;
@@ -190,10 +186,10 @@ pub unsafe extern "C" fn wctrans_l(property: *const c_char, _locale: *mut Locale
     unsafe { wctrans(property) }
 }
 
-fn transform(wc: Wint, desc: Wctrans, charmap: Charmap) -> Wint {
+fn transform(wc: Wint, desc: Wctrans, profile: &CtypeProfile) -> Wint {
     match desc {
-        LOWER => lower_in(wc, charmap),
-        UPPER => upper_in(wc, charmap),
+        LOWER => case_in(wc, profile, Case::Lower),
+        UPPER => case_in(wc, profile, Case::Upper),
         0 => wc,
         _ => {
             super::failure(crate::EINVAL as c_int);
@@ -204,14 +200,14 @@ fn transform(wc: Wint, desc: Wctrans, charmap: Charmap) -> Wint {
 
 #[no_mangle]
 pub extern "C" fn towctrans(wc: Wint, desc: Wctrans) -> Wint {
-    transform(wc, desc, charmap())
+    transform(wc, desc, ctype_profile())
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towctrans_l(wc: Wint, desc: Wctrans, locale: *mut Locale) -> Wint {
-    transform(wc, desc, unsafe { locale_charmap(locale) })
+    transform(wc, desc, unsafe { ctype_for(locale) })
 }
 
 pub(super) fn width(wc: Wint, utf8: bool) -> c_int {

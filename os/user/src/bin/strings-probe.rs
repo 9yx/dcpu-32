@@ -865,6 +865,8 @@ fn installed_widths() {
         assert!(!setlocale(LC_CTYPE, c"width-ascii".as_ptr()).is_null());
         assert_eq!(CStr::from_ptr(nl_langinfo(CODESET)), c"ASCII");
         assert_eq!(wcwidth(columns[0]), 5);
+        assert_eq!(tolower(i32::from(b'A')), i32::from(b'b'));
+        assert_eq!(toupper(i32::from(b'a')), i32::from(b'A'));
         assert_eq!(btowc(0x7f), 0x7f);
         assert_eq!(btowc(0x80), WEOF);
         assert_eq!(wctob(0x80), -1);
@@ -895,7 +897,19 @@ fn installed_widths() {
         assert_eq!(iswalpha_l(0x0411, compiled), 1);
         assert_eq!(iswctype_l(0x0412, wctype_l(c"graph".as_ptr(), compiled), compiled), 1);
         assert_eq!(iswctype_l(0x0401, wctype_l(c"alpha".as_ptr(), compiled), compiled), 0);
+        assert_eq!(toupper_l(0xe0, compiled), 0xc1);
+        assert_eq!(tolower_l(0xc1, compiled), 0xe0);
+        assert_eq!(towupper_l(0x0430, compiled), 0x0411);
+        assert_eq!(towlower_l(0x0411, compiled), 0x0430);
+        assert_eq!(towctrans_l(0x0430, wctrans_l(c"toupper".as_ptr(), compiled), compiled), 0x0411);
+        assert_eq!(strcasecmp_l(c"\xc1".as_ptr(), c"\xe0".as_ptr(), compiled), 0);
+        assert_eq!(wcscasecmp_l([0x0411, 0].as_ptr(), [0x0430, 0].as_ptr(), compiled), 0);
         assert_eq!(uselocale(compiled), LC_GLOBAL_LOCALE);
+        assert_eq!(strcasecmp(c"\xc1".as_ptr(), c"\xe0".as_ptr()), 0);
+        assert_ne!(strcasecmp(c"\xc0".as_ptr(), c"\xe0".as_ptr()), 0);
+        assert_ne!(strcasecmp(c"A".as_ptr(), c"a".as_ptr()), 0);
+        assert_eq!(wcscasecmp([0x0411, 0].as_ptr(), [0x0430, 0].as_ptr()), 0);
+        assert_eq!(towctrans(WEOF, wctrans(c"tolower".as_ptr())), WEOF);
         assert_eq!(isalpha(0xc1), 1);
         assert_eq!(iswalpha(0x0411), 1);
         assert_eq!(isalnum(0xc1), 1);
@@ -909,6 +923,13 @@ fn installed_widths() {
         assert!(!setlocale(LC_CTYPE, c"classes-copy".as_ptr()).is_null());
         assert_eq!(isalpha(i32::from(b'A')), 1);
         assert_eq!(iswalpha(0x0411), 0);
+        assert_eq!(towlower(0x0411), 0x0411);
+        assert_eq!(towlower(u32::from(b'A')), u32::from(b'a'));
+        assert!(setlocale(LC_CTYPE, c"bad-case".as_ptr()).is_null());
+        assert_eq!(towlower(0x0411), 0x0411);
+        assert!(!setlocale(LC_CTYPE, c"readonly".as_ptr()).is_null());
+        assert_eq!(iswupper(0x0411), 1);
+        assert_eq!(towlower(0x0411), 0x0431);
     }
 }
 

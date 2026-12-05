@@ -3,12 +3,12 @@
 use core::{cmp::Ordering, ffi::c_int, mem::size_of, ptr};
 
 use super::{
-    locale::Locale,
+    locale::{ctype_for, ctype_profile, Locale},
     malloc,
     multibyte::Wchar,
-    wctype::lower_in,
+    wctype::case_in,
 };
-use crate::ENOMEM;
+use crate::{ENOMEM, locale_data::classes::Case};
 
 #[no_mangle]
 pub unsafe extern "C" fn wcsnlen(string: *const Wchar, limit: usize) -> usize {
@@ -173,8 +173,8 @@ pub unsafe extern "C" fn wcscmp(left: *const Wchar, right: *const Wchar) -> c_in
 
 #[no_mangle]
 pub unsafe extern "C" fn wcsncasecmp(left: *const Wchar, right: *const Wchar, limit: usize) -> c_int {
-    let charmap = super::locale::charmap();
-    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, charmap) as Wchar) }
+    let profile = ctype_profile();
+    unsafe { compare(left, right, limit, true, |wc| case_in(wc as u32, profile, Case::Lower) as Wchar) }
 }
 
 #[no_mangle]
@@ -191,8 +191,8 @@ pub unsafe extern "C" fn wcscasecmp_l(left: *const Wchar, right: *const Wchar, l
 pub unsafe extern "C" fn wcsncasecmp_l(
     left: *const Wchar, right: *const Wchar, limit: usize, locale: *mut Locale,
 ) -> c_int {
-    let charmap = unsafe { super::locale::locale_charmap(locale) };
-    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, charmap) as Wchar) }
+    let profile = unsafe { ctype_for(locale) };
+    unsafe { compare(left, right, limit, true, |wc| case_in(wc as u32, profile, Case::Lower) as Wchar) }
 }
 
 #[no_mangle]

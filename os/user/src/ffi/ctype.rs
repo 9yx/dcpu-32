@@ -2,8 +2,8 @@
 
 use core::ffi::c_int;
 
-use crate::{encoding::Charmap, locale_data::classes::Class};
-use super::{locale::{charmap, ctype_for, ctype_profile, locale_charmap, CtypeProfile, Locale}, wctype};
+use crate::{encoding::Charmap, locale_data::classes::{Case, Class}};
+use super::{locale::{ctype_for, ctype_profile, CtypeProfile, Locale}, wctype};
 
 macro_rules! class {
     ($name:ident, $localized:ident, $builtin:ident, $class:ident) => {
@@ -49,50 +49,36 @@ fn classify(c: c_int, profile: &CtypeProfile, class: Class, builtin: fn(u32, boo
     profile.charmap.decode_byte(byte).map_or(0, |character| builtin(character as u32, true))
 }
 
-pub(super) fn lower_byte(byte: u8, map: Charmap) -> u8 {
-    if byte.is_ascii() {
-        return byte.to_ascii_lowercase();
+pub(super) fn case_byte(byte: u8, profile: &CtypeProfile, case: Case) -> u8 {
+    if byte.is_ascii() && profile.classes.is_none() {
+        return wctype::case_in(u32::from(byte), profile, case) as u8;
     }
-    map_case(byte, map, wctype::lower_in)
-}
-
-fn upper_byte(byte: u8, map: Charmap) -> u8 {
-    if byte.is_ascii() {
-        return byte.to_ascii_uppercase();
-    }
-    map_case(byte, map, wctype::upper_in)
-}
-
-fn map_case(byte: u8, map: Charmap, case: fn(u32, Charmap) -> u32) -> u8 {
-    if matches!(map, Charmap::Latin1 | Charmap::Utf8) {
-        return byte;
-    }
-    map.decode_byte(byte)
-        .and_then(|character| char::from_u32(case(character as u32, map)))
-        .and_then(|character| map.encode_byte(character))
+    profile.charmap.decode_byte(byte)
+        .and_then(|character| char::from_u32(wctype::case_in(character as u32, profile, case)))
+        .and_then(|character| profile.charmap.encode_byte(character))
         .unwrap_or(byte)
 }
 
 #[no_mangle]
 pub extern "C" fn tolower(c: c_int) -> c_int {
-    u8::try_from(c).map_or(c, |byte| c_int::from(lower_byte(byte, charmap())))
+    u8::try_from(c).map_or(c, |byte| c_int::from(case_byte(byte, ctype_profile(), Case::Lower)))
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn tolower_l(c: c_int, locale: *mut Locale) -> c_int {
-    u8::try_from(c).map_or(c, |byte| c_int::from(lower_byte(byte, unsafe { locale_charmap(locale) })))
+    u8::try_from(c).map_or(c, |byte| c_int::from(case_byte(byte, unsafe { ctype_for(locale) }, Case::Lower)))
 }
 
 #[no_mangle]
 pub extern "C" fn toupper(c: c_int) -> c_int {
-    u8::try_from(c).map_or(c, |byte| c_int::from(upper_byte(byte, charmap())))
+    u8::try_from(c).map_or(c, |byte| c_int::from(case_byte(byte, ctype_profile(), Case::Upper)))
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn toupper_l(c: c_int, locale: *mut Locale) -> c_int {
-    u8::try_from(c).map_or(c, |byte| c_int::from(upper_byte(byte, unsafe { locale_charmap(locale) })))
+    u8::try_from(c).map_or(c, |byte| c_int::from(case_byte(byte, unsafe { ctype_for(locale) }, Case::Upper)))
 }

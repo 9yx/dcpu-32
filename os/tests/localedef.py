@@ -2,6 +2,7 @@
 from io import BytesIO
 from pathlib import Path
 import subprocess
+from struct import pack
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -61,10 +62,11 @@ LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-width -i /number /tmp/width
 if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
-localedef -f /charmap-width-ascii -i /classes-copy /tmp/width-ascii
+localedef -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
 localedef -f /charmap-classes -i /classes /tmp/classes
 localedef -i /classes-copy /tmp/classes-copy
 if localedef -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
+if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
@@ -136,6 +138,7 @@ localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-width-duplicate: duplicate charmap character width
 localedef: /classes-invalid: incompatible character classes
+localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 locale widths ok
 yesexpr="^[oO]"
 noexpr="^[nN]"
@@ -159,7 +162,7 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt"):
+        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -224,12 +227,18 @@ with TemporaryDirectory() as temporary:
             b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\nEND CHARMAP\n'
             b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
-                       b'blank \\xa0\npunct !\nEND LC_CTYPE\n')
+                       b'blank \\xa0\npunct !\ntoupper (<U0430>, <U0411>)\nEND LC_CTYPE\n')
         add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
+        add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
+        add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
         add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
+        # Version 1 classified characters without a case-mapping table.
+        upper = (1 << 10) | (1 << 7) | (1 << 5) | (1 << 1) | 1
+        add("fixtures/readonly/LC_CTYPE", b"DCPU32-LOCALE\x01KUTF-8\0\0\0" + pack("<IH", 0x0411, upper))
+        add("fixtures/bad-case/LC_CTYPE", b"DCPU32-LOCALE\x02KUTF-8\0\0\0\x08\0" + pack("<II", 0x0411, 0x0431) + b"\0\0")
 
     for image in (direct, ninep):
         result = subprocess.run(
