@@ -55,7 +55,7 @@ pub(super) fn parse(text: &[u8], requested: Option<LocaleCodeset>) -> Result<Cha
         };
     }
 
-    let codeset = codeset.or(requested).ok_or(b"missing charmap codeset".as_slice())?;
+    let codeset = codeset.or(requested).unwrap_or(LocaleCodeset::UTF8);
     if requested.is_some_and(|target| target.name() != codeset.name()) {
         return Err(Failure::Invalid(b"charmap codeset conflicts with -u"));
     }

@@ -755,6 +755,8 @@ The guest shell image includes the US-ASCII charmap at `/usr/share/i18n/charmaps
 
 `locale -m` lists built-in codeset names and paths to character maps installed under `/usr/share/i18n/charmaps`. Both forms can be passed to `localedef -f`.
 
+A charmap without `<code_set_name>` uses the target encoding selected by `localedef -u`, or UTF-8 by default. To declare multibyte values in a UTF-8 charmap without `-u`, set `<mb_cur_max>` to the required byte width.
+
 `_POSIX2_LOCALEDEF` in `<unistd.h>`, `sysconf(_SC_2_LOCALEDEF)` and `getconf POSIX2_LOCALEDEF` report the value `202405` for locale creation.
 
 The name in a `copy` statement and names of custom `LC_CTYPE` classes can be written with or without double quotes. For example, `charclass Vowel;"Separator"` declares two classes, and `"Vowel" a;e;i;o;u` assigns members to the first one.

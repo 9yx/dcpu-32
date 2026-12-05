@@ -203,7 +203,7 @@ LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-width -i /width-builtin /tmp/width
 if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
-localedef -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
+localedef -u ASCII -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
 localedef -f /charmap-classes -i /classes /tmp/classes
 LOCPATH=/tmp localedef -i /copy-classes-source /tmp/classes-copy
 if LOCPATH=/tmp localedef -f ASCII -i /copy-classes-source /tmp/classes-copy; then exit 144; fi
@@ -882,7 +882,7 @@ echo ifs-characters-ok
         symbolic = b'LC_MESSAGES\nyesexpr "^[<upper010><d\\>;a>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
         add("symbolic", symbolic)
         add("undefined-symbol", symbolic.replace(b"<upper010>", b"<upper012>"))
-        charmap_utf8 = b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
+        charmap_utf8 = b'<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
         add("charmap-utf8", charmap_utf8)
         add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
         add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
@@ -898,7 +898,7 @@ echo ifs-characters-ok
         add("charmap-width-cp1251",
             b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
             b'<U0451> /xb8\n<U2116> /xb9\n<U0410> /xc0\nEND CHARMAP\nWIDTH\n<U0451>...<U0410> 4\nEND WIDTH\n')
-        add("charmap-width-ascii", b'<code_set_name> US-ASCII\n<escape_char> /\nCHARMAP\n'
+        add("charmap-width-ascii", b'<escape_char> /\nCHARMAP\n'
             b'<A> /x41\nEND CHARMAP\nWIDTH\n<A> 5\nEND WIDTH\n')
         charmap_classes = (b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
             b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\n<lo/>,a> /xe0\n<up/>;b> /xc1\nEND CHARMAP\n'
