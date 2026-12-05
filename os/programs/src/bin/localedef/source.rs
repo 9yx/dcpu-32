@@ -1,16 +1,17 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::vec::Vec;
-use super::{charmap_file::Symbols, ctype_source};
+use super::{charmap_file::Symbols, collate_source, ctype_source};
 use dcpu32_user::encoding::conversion::LocaleCodeset;
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
     ALT_DIGITS_MAX, CTYPE_CATEGORY, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
-    STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages,
+    STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages, collation::COLLATE_CATEGORY,
 };
 
 pub(super) enum Definition {
     Ctype(ctype_source::Definition),
+    Collate(collate_source::Definition),
     Messages(Vec<u8>, Vec<u8>),
     Numeric(Vec<u8>, Vec<u8>, Vec<u8>),
     Monetary([Vec<u8>; MONETARY_STRINGS.len()], [u8; MONETARY_SETTINGS.len()]),
@@ -41,7 +42,7 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodes
                 escape = directive(tail, comment)?;
                 continue;
             }
-            CTYPE_CATEGORY | MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
+            COLLATE_CATEGORY | CTYPE_CATEGORY | MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
                 if terminator(tail, comment) => key,
             _ => return Err(b"expected a supported locale category"),
         };
@@ -50,6 +51,8 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodes
         }
         let definition = if category == CTYPE_CATEGORY {
             Definition::Ctype(ctype_source::parse(&mut lines, escape, comment, symbols, codeset)?)
+        } else if category == COLLATE_CATEGORY {
+            Definition::Collate(collate_source::parse(&mut lines, escape, comment, symbols, codeset)?)
         } else {
             section(&mut lines, category, escape, comment, symbols)?
         };

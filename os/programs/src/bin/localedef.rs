@@ -7,6 +7,8 @@ extern crate alloc;
 mod atomic_file;
 #[path = "localedef/charmap.rs"]
 mod charmap_file;
+#[path = "localedef/collate_source.rs"]
+mod collate_source;
 #[path = "localedef/ctype_source.rs"]
 mod ctype_source;
 #[path = "localedef/source.rs"]
@@ -21,7 +23,7 @@ use dcpu32_user::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
-        write_width_record, classes::write_class_record,
+        write_width_record, classes::write_class_record, collation::{COLLATE_CATEGORY, write_record as write_collation},
     },
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
@@ -134,6 +136,11 @@ fn compile<'a>(
                 data.mappings.map(|pairs| pairs.into_iter()), named, output)
                 .ok_or(b"invalid or oversized character classifications".as_slice())?;
             Ok((CTYPE_CATEGORY, record))
+        }
+        source::Definition::Collate(data) => {
+            let record = write_collation(codeset, &data.flags, &data.undefined[..data.flags.len()],
+                data.rows.into_iter(), output).ok_or(b"invalid or oversized collation rules".as_slice())?;
+            Ok((COLLATE_CATEGORY, record))
         }
         source::Definition::Messages(yes, no) => {
             let mut yes_bytes = [MaybeUninit::uninit(); RECORD_MAX];

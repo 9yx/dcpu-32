@@ -5,6 +5,7 @@ use crate::encoding::conversion::LocaleCodeset;
 
 mod width;
 pub mod classes;
+pub mod collation;
 pub use width::{CTYPE_CATEGORY, WidthRecord, read_width_record, write_width_record};
 
 pub const DIRECTORY: &[u8] = b"/usr/lib/locale";

@@ -168,7 +168,7 @@ fn parse_mapping(input: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: C
     Ok(mappings)
 }
 
-fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
+pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
     if let Some(name) = name.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">")) {
         return match symbols {
             Some(symbols) => symbols.get(name).copied(),

@@ -96,6 +96,11 @@ impl LocaleCodeset {
     pub(crate) fn represents(self, text: &str) -> bool {
         matches!(self.0, Encoding::Utf8) || text.chars().all(|ch| self.0.encode(ch, &mut [0; 4]).is_some())
     }
+
+    pub(crate) fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {
+        bytes.first()?;
+        self.0.decode(bytes).ok()
+    }
 }
 
 pub(crate) enum DecodeError {

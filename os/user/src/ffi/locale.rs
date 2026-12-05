@@ -2,10 +2,10 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::encoding::Charmap;
-use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}};
+use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::CollationRecord};
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -31,6 +31,7 @@ pub const LC_ALL_MASK: c_int = (1 << LC_ALL) - 1;
 #[derive(Clone, Copy)]
 pub struct Locale {
     categories: [Builtin; LC_MESSAGES as usize],
+    collation: Option<(MessageName, &'static CollationProfile)>,
     ctype: Option<(MessageName, &'static CtypeProfile)>,
     messages: MessageName,
     message_patterns: Messages<'static>,
@@ -271,11 +272,20 @@ static GLOBAL_CTYPE: AtomicPtr<CtypeProfile> = AtomicPtr::new(ptr::addr_of!(BUIL
 static GLOBAL_TIME: AtomicPtr<TimeLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_TIME).cast_mut());
 static GLOBAL_NUMERIC: AtomicPtr<NumericLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_NUMERIC).cast_mut());
 static GLOBAL_MONETARY: AtomicPtr<MonetaryLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_MONETARY).cast_mut());
-static GLOBAL_RUSSIAN_COLLATION: AtomicBool = AtomicBool::new(false);
+pub enum CollationProfile {
+    Byte,
+    Russian,
+    Installed(CollationRecord<'static>),
+}
+
+static BYTE_COLLATION: CollationProfile = CollationProfile::Byte;
+static RUSSIAN_COLLATION: CollationProfile = CollationProfile::Russian;
+static GLOBAL_COLLATION: AtomicPtr<CollationProfile> = AtomicPtr::new(ptr::addr_of!(BYTE_COLLATION).cast_mut());
 
 impl Locale {
     const POSIX: Self = Self {
         categories: [Builtin::Posix; LC_MESSAGES as usize],
+        collation: None,
         ctype: None,
         messages: MessageName::C,
         message_patterns: Messages::POSIX,
@@ -310,6 +320,10 @@ impl Locale {
                     CStr::from_bytes_until_nul(&name.bytes).unwrap()
                 }),
             category if category == LC_MONETARY as usize => self.monetary.as_ref()
+                .map_or_else(|| self.categories[category].name(), |(name, _)| {
+                    CStr::from_bytes_until_nul(&name.bytes).unwrap()
+                }),
+            category if category == LC_COLLATE as usize => self.collation.as_ref()
                 .map_or_else(|| self.categories[category].name(), |(name, _)| {
                     CStr::from_bytes_until_nul(&name.bytes).unwrap()
                 }),
@@ -352,8 +366,12 @@ impl Locale {
                 let name = MessageName::new(name).ok_or(ENOENT)?;
                 self.time = Some((name, installed::time(name.bytes())?));
             }
+        } else if let Some(builtin) = Builtin::named(name) {
+            self.categories[index] = builtin;
+            self.collation = None;
         } else {
-            self.categories[index] = Builtin::named(name).ok_or(ENOENT)?;
+            let name = MessageName::new(name).ok_or(ENOENT)?;
+            self.collation = Some((name, installed::collation(name.bytes())?));
         }
         Ok(())
     }
@@ -367,6 +385,10 @@ impl Locale {
             self.ctype = Some((name, installed::ctype(name.bytes())?));
         }
         Ok(())
+    }
+
+    fn collation(&self) -> &'static CollationProfile {
+        self.collation.map_or_else(|| builtin_collation(self.categories[LC_COLLATE as usize]), |(_, profile)| profile)
     }
 
     fn ctype(&self) -> &'static CtypeProfile {
@@ -591,16 +613,35 @@ pub(super) unsafe fn currency_string(locale: *mut Locale) -> &'static CStr {
 
 /// # Safety
 /// An explicit handle must be a live locale. A null handle selects the current thread locale.
-pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
+pub unsafe fn collation_profile(locale: *mut Locale) -> &'static CollationProfile {
     let locale = if locale.is_null() {
         unsafe { uselocale(ptr::null_mut()) }
     } else {
         locale
     };
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
-        GLOBAL_RUSSIAN_COLLATION.load(Ordering::Acquire)
+        unsafe { &*GLOBAL_COLLATION.load(Ordering::Acquire) }
     } else {
-        matches!(unsafe { (*locale).categories[LC_COLLATE as usize] }, Builtin::Russian)
+        unsafe { (*locale).collation() }
+    }
+}
+
+/// # Safety
+/// An explicit handle must be a live locale. A null handle selects the current thread locale.
+pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
+    matches!(unsafe { collation_profile(locale) }, CollationProfile::Russian)
+}
+
+fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
+    if matches!(builtin, Builtin::Russian) { &RUSSIAN_COLLATION } else { &BYTE_COLLATION }
+}
+
+pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {
+    if let Some(builtin) = Builtin::named(name.to_bytes()) {
+        Ok(builtin_collation(builtin))
+    } else {
+        let name = MessageName::new(name.to_bytes()).ok_or(ENOENT)?;
+        installed::collation(name.bytes())
     }
 }
 
@@ -630,7 +671,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             let locale = unsafe { selected(mask, CStr::from_ptr(name), GLOBAL) }?;
             unsafe { GLOBAL = locale };
             GLOBAL_MONETARY.store(ptr::from_ref(locale.monetary()).cast_mut(), Ordering::Release);
-            GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
+            GLOBAL_COLLATION.store(ptr::from_ref(locale.collation()).cast_mut(), Ordering::Release);
             GLOBAL_NUMERIC.store(ptr::from_ref(locale.numeric()).cast_mut(), Ordering::Release);
             GLOBAL_TIME.store(ptr::from_ref(locale.time()).cast_mut(), Ordering::Release);
             GLOBAL_CTYPE.store(ptr::from_ref(locale.ctype()).cast_mut(), Ordering::Release);

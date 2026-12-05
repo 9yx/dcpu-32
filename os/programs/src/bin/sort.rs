@@ -16,7 +16,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     close, fstat, ftruncate, open, open_mode, ENOMEM, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    ffi::{locale_name_from_environment, russian_collation_name, LC_COLLATE},
+    ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
     stat::{S_IFMT, S_IFREG},
 };
 use lines::{for_each_line, BufferedOutput, LineReader};
@@ -97,12 +97,13 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some(options) = Options::parse(&mut args) else { return usage() };
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));
-    let russian = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
-        .is_some_and(russian_collation_name)
-        .then(Russian::new);
-    let collate = |left: &[u8], right: &[u8]| match &russian {
-        Some(russian) => russian.compare(left, right),
-        None => left.cmp(right),
+    let profile = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        .and_then(|name| named_collation(name).ok()).unwrap_or(&CollationProfile::Byte);
+    let russian = matches!(profile, CollationProfile::Russian).then(Russian::new);
+    let collate = |left: &[u8], right: &[u8]| match profile {
+        CollationProfile::Byte => left.cmp(right),
+        CollationProfile::Russian => russian.as_ref().unwrap().compare(left, right),
+        CollationProfile::Installed(record) => record.compare_bytes(left, right),
     };
     let order = Order {
         modifiers: options.modifiers,

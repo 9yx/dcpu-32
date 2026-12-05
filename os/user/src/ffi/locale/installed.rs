@@ -9,7 +9,7 @@ use crate::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record,
-        classes::read_class_record,
+        classes::read_class_record, collation::{COLLATE_CATEGORY, read_record as read_collation},
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -25,6 +25,7 @@ struct Record {
     monetary: *const MonetaryProfile,
     time: *const TimeLocale,
     ctype: *const super::CtypeProfile,
+    collation: *const super::CollationProfile,
 }
 
 pub(super) struct MonetaryProfile {
@@ -79,6 +80,23 @@ pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
                 (*record).ctype = profile;
             }
             Ok(&*(*record).ctype)
+        }
+    })?.ok_or(ENOENT)
+}
+
+pub(super) fn collation(name: &[u8]) -> Result<&'static super::CollationProfile, u32> {
+    lookup(name, COLLATE_CATEGORY, |bytes| read_collation(bytes).is_some(), |record| {
+        unsafe {
+            if (*record).collation.is_null() {
+                let data = read_collation(payload(record)).ok_or(EINVAL)?;
+                let profile = super::super::malloc(size_of::<super::CollationProfile>()).cast::<super::CollationProfile>();
+                if profile.is_null() {
+                    return Err(ENOMEM);
+                }
+                profile.write(super::CollationProfile::Installed(data));
+                (*record).collation = profile;
+            }
+            Ok(&*(*record).collation)
         }
     })?.ok_or(ENOENT)
 }
@@ -292,7 +310,7 @@ unsafe fn intern(bytes: &[u8]) -> Result<*mut Record, u32> {
         }
         node.write(Record {
             next: RECORDS, length: bytes.len(), numeric: ptr::null(), monetary: ptr::null(), time: ptr::null(),
-            ctype: ptr::null(),
+            ctype: ptr::null(), collation: ptr::null(),
         });
         let payload = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());

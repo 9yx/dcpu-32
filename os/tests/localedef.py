@@ -11,6 +11,15 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
 
 script = b"""set -e
+localedef -i /collation /tmp/custom
+if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
+LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
+if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
+localedef -f CP1251 -i /collation-cp1251 /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
+localedef -i /collation-copy /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
+unlink /tmp/custom/LC_COLLATE
 localedef -i /responses /tmp/custom
 LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
 localedef -i /number /tmp/custom
@@ -78,6 +87,19 @@ LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
 echo localedef-ok
 """
 expected = b"""$ sh /checks
+localedef: /collation-invalid: weight missing from collation order
+-a
+\xc3\xa4
+a-
+\xc3\xa4a
+a\xc3\xa4
+b
+x
+y
+\xff
+\xc0
+A
+a
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -177,9 +199,19 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep"):
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "unlink"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
+        collation = (b"LC_COLLATE\ncollating-symbol <base>\norder_start forward;backward,position\n"
+                     b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
+                     b"<b>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
+        add("collation", collation)
+        add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
+        add("collation-words", b"y\na\xc3\xa4\na-\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
+        add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0410>\norder_end\nEND LC_COLLATE\n")
+        add("collation-cp1251-words", b"\xc0\n\xff\n")
+        add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
+        add("collation-copy-words", b"a\nA\n")
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
                          b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
