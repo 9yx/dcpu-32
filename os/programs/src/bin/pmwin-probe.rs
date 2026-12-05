@@ -190,14 +190,14 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let mut unused = [];
         let mut registrar = Thread::new(&mut unused);
         let registration_anchor = initialize(&mut registrar, 0);
-        expect!(unsafe { register_class(&registrar, registration_anchor, class, Some(window_proc), 0x2000_0004, 0) } == 1);
+        expect!(unsafe { register_class(&registrar, registration_anchor, class, Some(window_proc), 0x2000_0004, 8) } == 1);
     }
     expect!(unsafe { register_class(&thread, anchor, class, Some(window_proc), 0, 0) } == 0);
     expect!(unsafe { register_class(&thread, anchor, c"probewindow".as_ptr().cast(), None, 0, 0) } == 1);
     let mut definition = ClassInfo::default();
     expect!(unsafe { query_class_info(&thread, anchor, class, Some(&mut definition)) } == 1);
     expect!((definition.style, definition.window_data, definition.proc.map(|proc| proc as usize))
-        == (0x2000_0004, 0, Some(window_proc as WindowProc as usize)));
+        == (0x2000_0004, 8, Some(window_proc as WindowProc as usize)));
     let create_hwnd = |thread: &mut Thread<'_>, parent, id| unsafe {
         create_window(thread, &CreateWindow {
             presentation: core::ptr::null(), control: id as usize as *const _, id, behind: HWND_TOP,
@@ -469,6 +469,7 @@ fn check_window_state(
     check_window_queries(&entry, thread, root, child, grandchild)?;
     let sister = new_window(thread, root, 31);
     if sister == 0 { return Err(line!()); }
+    check_window_data(&entry, thread, sister, query_pos, show, visible)?;
     check_window_relations(
         &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33),
     )?;
@@ -580,6 +581,44 @@ fn check_window_queries(
 type LockWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
 
+fn check_window_data(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hwnd: u32,
+    query_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
+    show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    visible: extern "C" fn(&Thread<'_>, u32) -> u32,
+) -> Result<(), u32> {
+    let set_short: extern "C" fn(&Thread<'_>, u32, i16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(28, b"WINSETWINDOWUSHORT")?) };
+    let get_short: extern "C" fn(&Thread<'_>, u32, i16) -> u16 =
+        unsafe { core::mem::transmute(entry(29, b"WINQUERYWINDOWUSHORT")?) };
+    let set_long: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(30, b"WINSETWINDOWULONG")?) };
+    let get_long: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let set_bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
+    if get_short(thread, hwnd, -1) != 31 || get_long(thread, hwnd, 0) != 0
+        || set_short(thread, hwnd, 1, 0x1234) != 1 || get_long(thread, hwnd, 0) != 0x0012_3400
+        || set_long(thread, hwnd, 4, 0x7654_3210) != 1 || get_long(thread, hwnd, 5) != 0
+        || set_short(thread, hwnd, 7, 0xffff) != 0 || get_long(thread, hwnd, 4) != 0x7654_3210
+        || set_bits(thread, hwnd, 4, 0xabcd_0000, 0xff00_ff00) != 1
+        || get_long(thread, hwnd, 4) != 0xab54_0010 || get_long(thread, hwnd, -4) == 0
+    {
+        return Err(line!());
+    }
+    let mut position = WindowPos::default();
+    let initial_style = get_long(thread, hwnd, -2);
+    if set_long(thread, hwnd, -2, initial_style | 0x8000_0000) != 1 || visible(thread, hwnd) != 1
+        || query_pos(thread, hwnd, Some(&mut position)) != 1 || position.flags & 8 == 0
+        || set_bits(thread, hwnd, -2, 0, 0x8000_0000) != 1 || visible(thread, hwnd) != 0
+        || show(thread, hwnd, 1) != 1 || get_long(thread, hwnd, -2) != (initial_style | 0x8000_0000)
+        || show(thread, hwnd, 0) != 1 || get_long(thread, hwnd, -2) != initial_style
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
 fn check_window_relations(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     parent: u32, child: u32, sister: u32, set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32,
@@ -590,6 +629,10 @@ fn check_window_relations(
         unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
     let from_id: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
         unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let mult_ids: unsafe extern "C" fn(&Thread<'_>, u32, *mut u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(20, b"WINMULTWINDOWFROMIDS")?) };
+    let set_id: extern "C" fn(&Thread<'_>, u32, i16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(28, b"WINSETWINDOWUSHORT")?) };
     let begin: EnumerationCall = unsafe { core::mem::transmute(entry(32, b"WINBEGINENUMWINDOWS")?) };
     let next: EnumerationCall = unsafe { core::mem::transmute(entry(33, b"WINGETNEXTWINDOW")?) };
     let end: EnumerationCall = unsafe { core::mem::transmute(entry(34, b"WINENDENUMWINDOWS")?) };
@@ -605,6 +648,10 @@ fn check_window_relations(
         || lock(thread, sister, 0) != sister
         || from_id(&unbound, parent, 31) != sister || from_id(thread, parent, 32) != 0
     {
+        return Err(line!());
+    }
+    let mut ids = [u32::MAX; 4];
+    if unsafe { mult_ids(&unbound, parent, ids.as_mut_ptr(), 30, 33) } != 2 || ids != [0, child, 0, 0] {
         return Err(line!());
     }
     let snapshot = begin(&unbound, parent);
@@ -623,6 +670,13 @@ fn check_window_relations(
     if set_pos(thread, &reorder) != 1 || query(thread, parent, QW_TOP, 0) != child
         || query(&unbound, child, QW_NEXT, 0) != sister || query(thread, child, QW_PREV, 0) != 0
         || query(thread, sister, QW_PARENT, 0) != parent || from_id(thread, parent, 31) != child
+    {
+        return Err(line!());
+    }
+    if unsafe { mult_ids(thread, parent, ids.as_mut_ptr(), 30, 33) } != 2 || ids != [0, sister, 0, 0]
+        || set_id(&unbound, sister, -1, 33) != 1 || from_id(thread, parent, 33) != sister
+        || unsafe { mult_ids(thread, parent, ids.as_mut_ptr(), 30, 33) } != 2 || ids != [0, child, 0, sister]
+        || set_id(thread, sister, -1, 31) != 1
     {
         return Err(line!());
     }

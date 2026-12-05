@@ -87,6 +87,16 @@ pub extern "C" fn WINWINDOWFROMID(thread: &Thread<'_>, parent: u32, id: u16) -> 
     unsafe { (DCPU32_PMWIN_QUEUE.window_from_id)(thread, parent, id) }
 }
 
+/// # Safety
+/// For a nonempty ID range, output must point to a writable HWND per ID.
+#[link_section = ".text.os2.20"]
+#[no_mangle]
+pub unsafe extern "C" fn WINMULTWINDOWFROMIDS(
+    thread: &Thread<'_>, parent: u32, output: *mut u32, first: u16, last: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.mult_window_from_ids)(thread, parent, output, first, last) }
+}
+
 #[link_section = ".text.os2.21"]
 #[no_mangle]
 pub extern "C" fn WINISWINDOW(thread: &Thread<'_>, anchor: u32, hwnd: u32) -> u32 {
@@ -109,6 +119,36 @@ pub extern "C" fn WINQUERYWINDOW(thread: &Thread<'_>, hwnd: u32, relation: u16, 
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.28"]
+#[no_mangle]
+pub extern "C" fn WINSETWINDOWUSHORT(thread: &Thread<'_>, hwnd: u32, index: i16, value: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_window_ushort)(thread, hwnd, index, value) }
+}
+
+#[link_section = ".text.os2.29"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWUSHORT(thread: &Thread<'_>, hwnd: u32, index: i16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_ushort)(thread, hwnd, index) }
+}
+
+#[link_section = ".text.os2.30"]
+#[no_mangle]
+pub extern "C" fn WINSETWINDOWULONG(thread: &Thread<'_>, hwnd: u32, index: i16, value: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_window_ulong)(thread, hwnd, index, value) }
+}
+
+#[link_section = ".text.os2.31"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWULONG(thread: &Thread<'_>, hwnd: u32, index: i16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_ulong)(thread, hwnd, index) }
+}
+
+#[link_section = ".text.os2.278"]
+#[no_mangle]
+pub extern "C" fn WINSETWINDOWBITS(thread: &Thread<'_>, hwnd: u32, index: i16, value: u32, mask: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_window_bits)(thread, hwnd, index, value, mask) }
 }
 
 #[link_section = ".text.os2.32"]

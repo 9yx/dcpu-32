@@ -167,6 +167,73 @@ pub(super) extern "C" fn window_from_id(thread: &Thread<'_>, parent: u32, id: u1
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+/// # Safety
+/// For a nonempty ID range, output must point to a writable HWND per ID.
+pub(super) unsafe extern "C" fn mult_window_from_ids(
+    thread: &Thread<'_>, parent: u32, output: *mut u32, first: u16, last: u16,
+) -> u32 {
+    let Some(span) = last.checked_sub(first) else { return 0; };
+    if output.is_null() { return 0; }
+    let request = wire::window_request(first, last, wire::WINDOWS_FROM_IDS, session_window(parent));
+    let Some(reply) = window_query::<{ wire::CHILD_IDS_BYTES }>(thread, &request) else { return 0; };
+    let (header, records) = reply.split_first_chunk::<4>().unwrap();
+    let count = u32::from_le_bytes(*header);
+    let Some(records) = records.as_chunks::<8>().0.get(..count as usize) else { return 0; };
+    let word = |record: &[u8]| u32::from_le_bytes(record.try_into().unwrap());
+    if records.iter().any(|record| !(u32::from(first)..=u32::from(last)).contains(&word(&record[..4]))) {
+        return 0;
+    }
+    let output = unsafe { core::slice::from_raw_parts_mut(output, usize::from(span) + 1) };
+    output.fill(0);
+    for record in records {
+        output[(word(&record[..4]) - u32::from(first)) as usize] = word(&record[4..]);
+    }
+    count
+}
+
+fn query_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16) -> Option<u32> {
+    let request = wire::window_request(index as u16, bytes, wire::QUERY_WINDOW_DATA, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes)
+}
+
+fn set_window_data(thread: &Thread<'_>, hwnd: u32, index: i16, bytes: u16, value: u32) -> u32 {
+    let request = wire::window_request_with_value(index as u16, bytes, wire::SET_WINDOW_DATA, session_window(hwnd), value);
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn set_window_ushort(thread: &Thread<'_>, hwnd: u32, index: i16, value: u16) -> u32 {
+    set_window_data(thread, hwnd, index, 2, u32::from(value))
+}
+
+pub(super) extern "C" fn query_window_ushort(thread: &Thread<'_>, hwnd: u32, index: i16) -> u16 {
+    query_window_data(thread, hwnd, index, 2).unwrap_or_default() as u16
+}
+
+pub(super) extern "C" fn set_window_ulong(thread: &Thread<'_>, hwnd: u32, index: i16, value: u32) -> u32 {
+    set_window_data(thread, hwnd, index, 4, value)
+}
+
+pub(super) extern "C" fn query_window_ulong(thread: &Thread<'_>, hwnd: u32, index: i16) -> u32 {
+    query_window_data(thread, hwnd, index, 4).unwrap_or_default()
+}
+
+pub(super) extern "C" fn set_window_bits(thread: &Thread<'_>, hwnd: u32, index: i16, value: u32, mask: u32) -> u32 {
+    let mut request = [0; 20];
+    request[..16].copy_from_slice(&wire::window_request_with_value(
+        index as u16, 0, wire::SET_WINDOW_BITS, session_window(hwnd), value,
+    ));
+    request[16..].copy_from_slice(&mask.to_le_bytes());
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+fn current_window_position(thread: &Thread<'_>, hwnd: u32) -> Option<WindowPos> {
+    let mut position = thread.window_position(hwnd)?;
+    let style = query_window_data(thread, hwnd, -2, 4)?;
+    let visibility = if style & WS_VISIBLE != 0 { SWP_SHOW } else { SWP_HIDE };
+    position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
+    Some(position)
+}
+
 fn enum_request(thread: &Thread<'_>, operation: u32, handle: u32) -> u32 {
     let request = wire::window_request(0, 0, operation, handle);
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
@@ -211,7 +278,7 @@ pub(super) unsafe extern "C" fn map_window_points(
 pub(super) unsafe extern "C" fn register_class(
     thread: &Thread<'_>, anchor: u32, name: *const u8, proc: Option<WindowProc>, style: u32, window_data: u32,
 ) -> u32 {
-    if !thread.valid_anchor(anchor) || style & !PRIVATE_OBJECT_CLASS_STYLES != 0 || window_data != 0 {
+    if !thread.valid_anchor(anchor) || style & !PRIVATE_OBJECT_CLASS_STYLES != 0 || window_data > u32::from(u16::MAX) {
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
@@ -300,7 +367,11 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         value => value,
     };
     let mut reply = [0; 4];
-    if write_record(queue, &wire::window_request(create.id as u16, 0, wire::CREATE_WINDOW, parent)).is_err() {
+    let request = wire::window_request_with_value(
+        create.id as u16, class.window_data as u16, wire::CREATE_WINDOW, parent,
+        create.style | (class.style & CLASS_WINDOW_STYLES),
+    );
+    if write_record(queue, &request).is_err() {
         return 0;
     }
     loop {
@@ -394,7 +465,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         return 0;
     }
     let (Some(proc), Some(previous), Some(style)) =
-        (thread.window_proc(hwnd), thread.window_position(hwnd), thread.window_class_style(hwnd))
+        (thread.window_proc(hwnd), current_window_position(thread, hwnd), thread.window_class_style(hwnd))
     else { return 0; };
     let mut change = *request;
     if change.flags & SWP_NOADJUST == 0 {
@@ -435,7 +506,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         proc(thread, hwnd, WM_CALCVALIDRECTS, &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
     }
     let behind = if changed & SWP_ZORDER != 0 { position.behind } else { 0 };
-    if thread.window_position(hwnd) != Some(previous)
+    if current_window_position(thread, hwnd) != Some(previous)
         || !commit_position(thread, position, change.flags & SWP_NOREDRAW == 0, behind)
     {
         return 0;
@@ -544,7 +615,7 @@ pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, 
 
 pub(super) extern "C" fn query_window_pos(thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>) -> u32 {
     if queue_descriptor(thread).is_none() { return 0; }
-    let (Some(position), Some(output)) = (thread.window_position(hwnd), output) else { return 0; };
+    let (Some(position), Some(output)) = (current_window_position(thread, hwnd), output) else { return 0; };
     *output = position;
     1
 }

@@ -31,6 +31,11 @@ pub const WINDOW_FROM_ID: u32 = 25;
 pub const BEGIN_WINDOW_ENUM: u32 = 26;
 pub const NEXT_WINDOW_ENUM: u32 = 27;
 pub const END_WINDOW_ENUM: u32 = 28;
+pub const WINDOWS_FROM_IDS: u32 = 29;
+pub const QUERY_WINDOW_DATA: u32 = 30;
+pub const SET_WINDOW_DATA: u32 = 31;
+pub const SET_WINDOW_BITS: u32 = 32;
+pub const CHILD_IDS_BYTES: usize = 4 + 8 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
@@ -52,6 +57,13 @@ pub fn window_request(first: u16, last: u16, operation: u32, window: u32) -> [u8
     let mut out = [0; 12];
     out[..8].copy_from_slice(&select(first, last, operation));
     out[8..].copy_from_slice(&window.to_le_bytes());
+    out
+}
+
+pub fn window_request_with_value(first: u16, last: u16, operation: u32, window: u32, value: u32) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..12].copy_from_slice(&window_request(first, last, operation, window));
+    out[12..].copy_from_slice(&value.to_le_bytes());
     out
 }
 
@@ -197,11 +209,17 @@ enum Reply {
     Point([i32; 2]),
     Rect([i32; 4]),
     Destroy(u32),
+    ChildIds { parent: u32, first: u16, last: u16 },
 }
 
 impl Reply {
     fn size(self) -> usize {
-        match self { Self::Word(_) | Self::Destroy(_) => 4, Self::Point(_) => 8, Self::Rect(_) => 16 }
+        match self {
+            Self::Word(_) | Self::Destroy(_) => 4,
+            Self::Point(_) => 8,
+            Self::Rect(_) => 16,
+            Self::ChildIds { .. } => CHILD_IDS_BYTES,
+        }
     }
 
     fn write(self, output: &mut [u8]) -> Result<usize, u32> {
@@ -213,7 +231,7 @@ impl Reply {
             }
             Self::Point(point) => &point[..],
             Self::Rect(rect) => &rect[..],
-            Self::Destroy(_) => return Err(EAGAIN),
+            Self::Destroy(_) | Self::ChildIds { .. } => return Err(EAGAIN),
         };
         for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *field = value.to_le_bytes();
@@ -396,6 +414,19 @@ impl Queues {
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Word(value));
     }
 
+    pub fn set_child_ids_reply(&mut self, handle: u32, parent: u32, first: u16, last: u16) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::ChildIds { parent, first, last });
+    }
+
+    pub fn take_child_ids_reply(&mut self, handle: u32, capacity: usize) -> Result<Option<(u32, u16, u16)>, u32> {
+        let slot = self.index(handle)?;
+        let queue = self.queues[slot].as_mut().ok_or(EBADF)?;
+        let Some(Reply::ChildIds { parent, first, last }) = queue.reply else { return Ok(None); };
+        if capacity < CHILD_IDS_BYTES { return Err(EINVAL); }
+        queue.reply = None;
+        Ok(Some((parent, first, last)))
+    }
     pub fn set_point_reply(&mut self, handle: u32, point: [i32; 2]) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Point(point));

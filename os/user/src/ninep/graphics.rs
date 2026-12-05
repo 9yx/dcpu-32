@@ -432,6 +432,7 @@ pub struct GraphicsExport<'a, D> {
     clipboard: Option<ClipboardControl<'a>>,
     viewers: ViewerControl,
     windows: SessionWindows,
+    pm_data_allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
     window_find: WindowFind,
     events: SessionMessages,
     pm_queues: pm_queue::Queues,
@@ -659,6 +660,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             window_find: WindowFind::new(),
             events: SessionMessages::new(),
             pm_queues: pm_queue::Queues::new(),
+            pm_data_allocate: None,
             input: SessionDeviceInput::new(),
             pointer: [0; 2],
             routed_pointer: [0; 2],
@@ -767,6 +769,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     pub const fn with_sysmem(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.pm_data_allocate = Some(allocate);
         self.standard = self.standard.with_sysmem(allocate);
         self
     }
@@ -1060,11 +1063,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if let Ok(record) = <&[u8; 20]>::try_from(bytes) {
             let [flags, op, hwnd, x, y] = record.as_chunks::<4>().0 else { unreachable!() };
             let flags = u32::from_le_bytes(*flags);
-            if u32::from_le_bytes(*op) != pm_queue::WINDOW_FROM_POINT || flags > 3 {
+            let operation = u32::from_le_bytes(*op);
+            let hwnd = u32::from_le_bytes(*hwnd);
+            if operation == pm_queue::SET_WINDOW_BITS && flags <= u32::from(u16::MAX) {
+                let process = self.pm_queues.query_process(queue)?;
+                let index = flags as i16;
+                let mask = u32::from_le_bytes(*y);
+                let current = self.windows.query_pm_data(hwnd, index, 4)?;
+                let value = (current & !mask) | (u32::from_le_bytes(*x) & mask);
+                self.windows.set_pm_data(process, hwnd, index, 4, value)?;
+                if index == -2 { self.redraw_child_layers(false); }
+                self.pm_queues.set_reply(queue, 1);
+                return Ok(record.len());
+            }
+            if operation != pm_queue::WINDOW_FROM_POINT || flags > 3 {
                 return Err(EINVAL);
             }
             let process = self.pm_queues.query_process(queue)?;
-            let hwnd = u32::from_le_bytes(*hwnd);
             let point = [*x, *y].map(|coord| i32::from(i32::from_le_bytes(coord) as i16));
             let hit = self.windows.pm_window_from_point(hwnd, point, flags & 1 != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
             if let Some(window) = hit.filter(|_| flags & 2 != 0) {
@@ -1102,11 +1117,32 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         }
         if let Ok(record) = <&[u8; 16]>::try_from(bytes) {
             let [id, operation, window, interval] = *record.as_chunks::<4>().0 else { unreachable!() };
-            if u32::from_le_bytes(operation) != pm_queue::START_TIMER {
-                return Err(EINVAL);
-            }
-            self.pm_queues.owner_for_window_request(queue)?;
+            let operation = u32::from_le_bytes(operation);
             let window = u32::from_le_bytes(window);
+            if matches!(operation, pm_queue::CREATE_WINDOW | pm_queue::SET_WINDOW_DATA) {
+                let [first, last] = id.as_chunks::<2>().0 else { unreachable!() };
+                let (first, last) = (u16::from_le_bytes(*first), u16::from_le_bytes(*last));
+                let value = u32::from_le_bytes(interval);
+                if operation == pm_queue::CREATE_WINDOW {
+                    let process = self.pm_queues.owner_for_window_request(queue)?;
+                    let data = if last == 0 { None } else {
+                        let allocate = self.pm_data_allocate.ok_or(ENOSPC)?;
+                        let data = allocate(usize::from(last))?;
+                        data.zero(0, usize::from(last));
+                        Some(data)
+                    };
+                    let hwnd = self.windows.reserve_pm_with_data(process, queue, window, first, value, data)?;
+                    self.pm_queues.set_reply(queue, hwnd);
+                } else {
+                    let process = self.pm_queues.query_process(queue)?;
+                    self.windows.set_pm_data(process, window, first as i16, usize::from(last), value)?;
+                    if (first as i16, last) == (-2, 4) { self.redraw_child_layers(false); }
+                    self.pm_queues.set_reply(queue, 1);
+                }
+                return Ok(record.len());
+            }
+            if operation != pm_queue::START_TIMER { return Err(EINVAL); }
+            self.pm_queues.owner_for_window_request(queue)?;
             if window != 0 && self.windows.pm_queue(window) != Some(queue) {
                 return Err(EPERM);
             }
@@ -1120,6 +1156,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_WINDOW_DATA {
+                    self.pm_queues.query_process(queue)?;
+                    let [index, bytes] = range.as_chunks::<2>().0 else { unreachable!() };
+                    let value = self.windows.query_pm_data(
+                        window, i16::from_le_bytes(*index), usize::from(u16::from_le_bytes(*bytes)),
+                    )?;
+                    self.pm_queues.set_reply(queue, value);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::WINDOWS_FROM_IDS {
+                    self.pm_queues.query_process(queue)?;
+                    let [first, last] = range.as_chunks::<2>().0 else { unreachable!() };
+                    let (first, last) = (u16::from_le_bytes(*first), u16::from_le_bytes(*last));
+                    if first > last { return Err(EINVAL); }
+                    self.pm_queues.set_child_ids_reply(queue, window, first, last);
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::CANCEL_DESTROY_WINDOW && range == [0; 4] {
                     if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                     self.pm_queues.clear_destroy(queue, window)?;
@@ -2207,6 +2260,21 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmQueueOwner(handle) => {
+                if let Some((parent, first, last)) = self.pm_queues.take_child_ids_reply(handle, output.len())? {
+                    let reply = &mut output[..pm_queue::CHILD_IDS_BYTES];
+                    reply.fill(0);
+                    let (header, records) = reply.split_at_mut(4);
+                    let mut count = 0u32;
+                    let children = self.windows.pm_ordered_children(parent)
+                        .filter(|&(_, id)| (first..=last).contains(&id));
+                    for ((window, id), record) in children.zip(records.chunks_exact_mut(8)) {
+                        record[..4].copy_from_slice(&u32::from(id).to_le_bytes());
+                        record[4..].copy_from_slice(&window.to_le_bytes());
+                        count += 1;
+                    }
+                    header.copy_from_slice(&count.to_le_bytes());
+                    return Ok(reply.len());
+                }
                 if let Some(window) = self.pm_queues.pending_destroy(handle) {
                     let reply = output.get_mut(..4).ok_or(EINVAL)?;
                     if self.windows.pm_subtree_locked(window) { return Err(EAGAIN); }

@@ -234,4 +234,10 @@ pub struct QueueApi {
     pub begin_enum_windows: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub get_next_window: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub end_enum_windows: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub mult_window_from_ids: unsafe extern "C" fn(&Thread<'_>, u32, *mut u32, u16, u16) -> u32,
+    pub set_window_ushort: extern "C" fn(&Thread<'_>, u32, i16, u16) -> u32,
+    pub query_window_ushort: extern "C" fn(&Thread<'_>, u32, i16) -> u16,
+    pub set_window_ulong: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32,
+    pub query_window_ulong: extern "C" fn(&Thread<'_>, u32, i16) -> u32,
+    pub set_window_bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32,
 }
