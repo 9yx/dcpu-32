@@ -69,6 +69,8 @@ localedef -i /number-minimal /tmp/custom
 if localedef -i /number-missing-radix /tmp/custom; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point thousands_sep grouping
 (cd /usr/share/i18n/charmaps && localedef -f US-ASCII -i /number-ascii /tmp/custom)
+localedef -f US-ASCII -i /number-ascii /tmp/custom
+I18NPATH=/missing:/i18n localedef -f ascii-alias -i number-from-catalog /tmp/custom
 mkdir /tmp/custom/LC_MESSAGES
 if localedef -i /combined /tmp/custom; then exit 164; else case $? in 4) ;; *) exit 165;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
@@ -317,6 +319,8 @@ localedef: /number-missing-radix: incomplete locale category
 decimal_point=":"
 thousands_sep=""
 grouping=-1
+LC_NUMERIC
+LC_NUMERIC
 LC_NUMERIC
 localedef: /tmp/custom: cannot install locale category
 decimal_point=","
@@ -649,7 +653,7 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "i18n", "i18n/locales", "usr", "usr/lib", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
+        for folder in ("bin", "i18n", "i18n/locales", "i18n/charmaps", "usr", "usr/lib", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
                        "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
                        "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes", "encoded-russian"):
             entry = tarfile.TarInfo(folder)
@@ -665,7 +669,9 @@ with TemporaryDirectory() as temporary:
         add("checks", script)
         charmap_path = "usr/share/i18n/charmaps/US-ASCII"
         charmap_ascii = (Path(__file__).resolve().parents[1] / "rootfs" / charmap_path).read_bytes()
-        add(charmap_path, charmap_ascii.replace(b"END CHARMAP", b"<radix-test> \\x2c\nEND CHARMAP"))
+        charmap_ascii = charmap_ascii.replace(b"END CHARMAP", b"<radix-test> \\x2c\nEND CHARMAP")
+        add(charmap_path, charmap_ascii)
+        add("i18n/charmaps/ascii-alias", charmap_ascii)
         add("overlong-class", b"LC_CTYPE\nalpha <U0800>;...;<U0FFF>\nEND LC_CTYPE\n")
         collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"\\143\\d104\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
@@ -858,7 +864,9 @@ echo ifs-characters-ok
                          b'yesexpr "<circumflex><left-square-bracket><s><U0053><right-square-bracket>"\n'
                          b'noexpr "<circumflex-accent><left-square-bracket><n><N><right-square-bracket>"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
-        add("number-ascii", b'LC_NUMERIC\ndecimal_point "<radix-test>"\nthousands_sep "<U002E>"\ngrouping 3;2\nEND LC_NUMERIC\n')
+        number_ascii = b'LC_NUMERIC\ndecimal_point "<radix-test>"\nthousands_sep "<U002E>"\ngrouping 3;2\nEND LC_NUMERIC\n'
+        add("number-ascii", number_ascii)
+        add("i18n/locales/number-from-catalog", number_ascii)
         add("number-minimal", b'LC_NUMERIC\ndecimal_point "<co\\lon>"\nEND LC_NUMERIC\n')
         add("number-missing-radix", b'LC_NUMERIC\nthousands_sep "."\nEND LC_NUMERIC\n')
         copy_builtin_time = b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n'
@@ -1021,8 +1029,8 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "2800000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=115,
+            [emulator, "run", image, "3000000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=120,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

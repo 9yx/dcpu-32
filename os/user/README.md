@@ -751,7 +751,7 @@ Symbolic names can contain escaped punctuation. For example, a charmap with `<es
 
 With a built-in codeset, locale sources can use POSIX portable names such as `<period>`, `<full-stop>` and `<A>` as well as Unicode names such as `<U002E>`.
 
-The guest shell image includes the US-ASCII charmap at `/usr/share/i18n/charmaps/US-ASCII`. Use `localedef -f /usr/share/i18n/charmaps/US-ASCII -i numbers /tmp/example` to compile a locale source against that file. A relative path is resolved from the current directory. If no file exists and the argument names a built-in codeset, `localedef` uses that codeset's built-in mapping.
+The guest shell image includes the US-ASCII charmap at `/usr/share/i18n/charmaps/US-ASCII`. Use `localedef -f US-ASCII -i numbers /tmp/example` to compile a locale against that charmap. For a bare filename, `-f` and `-i` look in the current directory, then in each `I18NPATH` directory and finally in the system `/usr/share/i18n/charmaps` or `/usr/share/i18n/locales` directory. Within an `I18NPATH` directory the `charmaps/` or `locales/` subdirectory is checked first. If no file matches `-f` and the argument names a built-in codeset, `localedef` uses its built-in mapping.
 
 `locale -m` lists built-in codeset names and paths to character maps installed under `/usr/share/i18n/charmaps`. Both forms can be passed to `localedef -f`.
 

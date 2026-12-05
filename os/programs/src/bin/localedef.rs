@@ -23,10 +23,12 @@ mod failure;
 mod installation;
 #[path = "localedef/source.rs"]
 mod source;
+#[path = "localedef/source_file.rs"]
+mod source_file;
 
 use alloc::vec::Vec;
 use core::{ffi::CStr, mem::MaybeUninit};
-use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use failure::Failure;
 use dcpu32_user::{
     EINTR, ENOENT, ENOMEM,
@@ -85,10 +87,11 @@ fn run(start: &Startup<'_>) -> i32 {
         },
         None => None,
     };
+    let source_path = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
     let (builtin, file) = match charmap {
         Some(path) => {
             let builtin = LocaleCodeset::named(path);
-            match input(path, read_source) {
+            match source_file::read(path, source_path, source_file::Kind::Charmap) {
                 Ok(data) => match charmap_file::parse(&data, requested) {
                     Ok(file) => (None, Some(file)),
                     Err(failure) => {
@@ -116,7 +119,7 @@ fn run(start: &Startup<'_>) -> i32 {
         None => (builtin.unwrap_or(LocaleCodeset::UTF8), None, None),
     };
     let input_path = input_path.unwrap_or(b"-");
-    let data = match input(input_path, read_source) {
+    let data = match source_file::read(input_path, source_path, source_file::Kind::Locale) {
         Ok(data) => data,
         Err(error) => {
             diagnostic(NAME, input_path, b"cannot read locale source");
@@ -141,7 +144,6 @@ fn run(start: &Startup<'_>) -> i32 {
             &[]
         };
         let mut records = Vec::new();
-        let source_path = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
         let installed_path = start.environment_value(c"LOCPATH").map(CStr::to_bytes).unwrap_or_default();
         for (category, definition) in definitions {
             let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path, &mut warn)?;
