@@ -487,3 +487,21 @@ pub unsafe extern "C" fn WINQUERYATOMNAME(table: u32, atom: u16, output: *mut u8
 pub extern "C" fn WINQUERYSYSTEMATOMTABLE() -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_system_atom_table)() }
 }
+
+#[link_section = ".text.os2.111"]
+#[no_mangle]
+pub extern "C" fn WINOPENCLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.open_clipboard)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.112"]
+#[no_mangle]
+pub extern "C" fn WINCLOSECLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.close_clipboard)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.118"]
+#[no_mangle]
+pub extern "C" fn WINENUMCLIPBRDFMTS(thread: &Thread<'_>, anchor: u32, last: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.enum_clipboard_formats)(thread, anchor, last) }
+}

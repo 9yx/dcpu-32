@@ -9,6 +9,7 @@ use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Th
 use dcpu32_win_user::Point;
 
 mod atoms;
+mod clipboard;
 mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
@@ -73,6 +74,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_atom_length: atoms::length,
     query_atom_name: atoms::name,
     query_system_atom_table: atoms::system,
+    open_clipboard: clipboard::open_clipboard,
+    close_clipboard: clipboard::close_clipboard,
+    enum_clipboard_formats: clipboard::enum_formats,
 };
 
 fn device_rect(rect: RectL) -> Rect {

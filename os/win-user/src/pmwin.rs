@@ -60,6 +60,7 @@ pub struct Thread<'a> {
     last_message: PostStamp,
     in_send_message: bool,
     lease: Option<QueueLease>,
+    clipboard: Option<QueueLease>,
     windows: window::Windows,
 }
 
@@ -68,6 +69,7 @@ impl<'a> Thread<'a> {
         Self {
             messages, last_handle: 0, anchor: 0, queue: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
+            clipboard: None,
             windows: window::Windows::new(),
         }
     }
@@ -123,6 +125,19 @@ impl<'a> Thread<'a> {
         self.lease = Some(lease);
         self.last_message = PostStamp::default();
         self.queue
+    }
+
+    pub fn clipboard_descriptor(&self, owner: (u32, u32)) -> Option<i32> {
+        self.clipboard.as_ref().filter(|lease| lease.owner == owner).map(|lease| lease.descriptor)
+    }
+
+    pub fn bind_clipboard(&mut self, lease: QueueLease) {
+        self.clipboard = Some(lease);
+    }
+
+    pub fn take_clipboard(&mut self, owner: (u32, u32)) -> Option<QueueLease> {
+        self.clipboard_descriptor(owner)?;
+        self.clipboard.take()
     }
 
     pub fn descriptor(&self, anchor: u32, owner: (u32, u32)) -> Option<i32> {
@@ -278,4 +293,7 @@ pub struct QueueApi {
     pub query_atom_length: extern "C" fn(u32, u16) -> u16,
     pub query_atom_name: unsafe extern "C" fn(u32, u16, *mut u8, u16) -> u16,
     pub query_system_atom_table: extern "C" fn() -> u32,
+    pub open_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
+    pub close_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
+    pub enum_clipboard_formats: extern "C" fn(&Thread<'_>, u32, u16) -> u16,
 }

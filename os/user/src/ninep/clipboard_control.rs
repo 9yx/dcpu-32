@@ -22,6 +22,8 @@ pub enum ClipboardCommand {
     OpenNative = 6,
     Defer = 7,
     Render = 8,
+    OpenPm = 9,
+    ClosePm = 10,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +38,7 @@ struct OpenClipboard {
     process: Option<u32>,
     window: Option<u32>,
     native: bool,
+    pm_thread: Option<u32>,
     dirty: bool,
     empty_call: Option<u8>,
     render: Option<Render>,
@@ -64,6 +67,7 @@ struct Stream {
     reply_start: u64,
     reply: Reply,
     rendering: bool,
+    waiting_pm: Option<u32>,
 }
 
 pub(super) struct ClipboardControl<'a> {
@@ -88,7 +92,8 @@ impl<'a> ClipboardControl<'a> {
         let index = self.streams.iter().position(Option::is_none).ok_or(EMFILE)?;
         let lease = if native { None } else { Some(self.acquire(process, None, false)?) };
         self.streams[index] = Some(Stream {
-            process: Some(process), lease, offset: 0, reply_start: 0, reply: Reply::None, rendering: false,
+            process: Some(process), lease, offset: 0, reply_start: 0, reply: Reply::None,
+            rendering: false, waiting_pm: None,
         });
         Ok(index as u8)
     }
@@ -101,6 +106,7 @@ impl<'a> ClipboardControl<'a> {
             process: Some(process),
             window,
             native,
+            pm_thread: None,
             dirty: false,
             empty_call: None,
             render: None,
@@ -111,6 +117,10 @@ impl<'a> ClipboardControl<'a> {
 
     pub(super) fn close(&mut self, slot: u8) -> Option<(u32, bool, Option<u8>)> {
         let stream = self.streams[usize::from(slot)].take()?;
+        self.release(slot, stream)
+    }
+
+    fn release(&mut self, slot: u8, stream: Stream) -> Option<(u32, bool, Option<u8>)> {
         if stream.rendering {
             if let Some(state) = self.opened.as_mut().filter(|state| state.upload_stream == Some(slot)) {
                 state.upload_stream = None;
@@ -126,6 +136,53 @@ impl<'a> ClipboardControl<'a> {
         self.clipboard.cancel_upload();
         let call = state.empty_call.or_else(|| state.render.map(|render| render.call));
         Some((state.lease, state.dirty, call))
+    }
+
+    pub(super) fn close_pm(&mut self, slot: u8, offset: u64) -> Result<Option<(u32, bool, Option<u8>)>, u32> {
+        let stream = self.streams[usize::from(slot)].as_mut().ok_or(EBADF)?;
+        if stream.offset != offset { return Err(EINVAL); }
+        let end = offset.checked_add(1).ok_or(EOVERFLOW)?;
+        let state = *stream;
+        stream.lease = None;
+        stream.waiting_pm = None;
+        stream.reply = Reply::None;
+        stream.offset = end;
+        stream.reply_start = end;
+        Ok(self.release(slot, state))
+    }
+
+    pub(super) fn write_pm(&mut self, slot: u8, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        let index = usize::from(slot);
+        let stream = self.streams[index].as_mut().ok_or(EBADF)?;
+        if stream.offset != offset { return Err(EINVAL); }
+        if stream.lease.is_some() && input.first() == Some(&(ClipboardCommand::Next as u8)) {
+            return self.write(slot, offset, input, |_, _| false);
+        }
+        let (&verb, body) = input.split_first().ok_or(EINVAL)?;
+        if verb != ClipboardCommand::OpenPm as u8 || body.len() != 4
+            || stream.lease.is_some() || stream.waiting_pm.is_some() || stream.process.is_none()
+        {
+            return Err(EINVAL);
+        }
+        let thread = word(body);
+        if thread == 0 { return Err(EINVAL); }
+        stream.offset = offset.checked_add(input.len() as u64).ok_or(EOVERFLOW)?;
+        stream.reply_start = stream.offset;
+        stream.waiting_pm = Some(thread);
+        Ok(input.len())
+    }
+
+    pub(super) fn pm_ready(&self, slot: u8) -> Result<i64, u32> {
+        let stream = self.streams[usize::from(slot)].ok_or(EBADF)?;
+        let process = stream.process.ok_or(EBADF)?;
+        if let Some(thread) = stream.waiting_pm {
+            let ready = self.opened.as_ref().is_none_or(|state| {
+                state.process == Some(process) && state.pm_thread == Some(thread)
+            });
+            return Ok(i64::from(ready) * 4);
+        }
+        let ready = self.open_lease() == stream.lease && stream.lease.is_some() && matches!(stream.reply, Reply::Number(_));
+        Ok(if ready { 4u64.saturating_sub(stream.offset - stream.reply_start) as i64 } else { 0 })
     }
 
     pub(super) fn check_lease(&self, process: u32, lease: u32) -> Result<(), u32> {
@@ -219,11 +276,18 @@ impl<'a> ClipboardControl<'a> {
         for stream in self.streams.iter_mut().flatten().filter(|stream| stream.process == Some(process)) {
             stream.process = None;
         }
+        let mut dirty = false;
         if let Some(state) = self.opened.as_mut().filter(|state| state.process == Some(process)) {
-            state.process = None;
-            state.empty_call = None;
+            if state.pm_thread.is_some() {
+                dirty = state.dirty;
+                self.opened = None;
+                self.clipboard.cancel_upload();
+            } else {
+                state.process = None;
+                state.empty_call = None;
+            }
         }
-        self.owner_released(released)
+        self.owner_released(released) || dirty
     }
 
     pub(super) fn window_destroyed(&mut self, window: u32) -> bool {
@@ -403,7 +467,26 @@ impl<'a> ClipboardControl<'a> {
     }
 
     pub(super) fn read(&mut self, slot: u8, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
-        let stream = self.streams[usize::from(slot)].as_mut().ok_or(EBADF)?;
+        let index = usize::from(slot);
+        let pending = self.streams[index].ok_or(EBADF)?;
+        if let Some(thread) = pending.waiting_pm {
+            if pending.offset != offset || output.len() < 4 { return Err(EINVAL); }
+            let process = pending.process.ok_or(EBADF)?;
+            let lease = match &self.opened {
+                None => {
+                    let lease = self.acquire(process, Some(0), false)?;
+                    self.opened.as_mut().unwrap().pm_thread = Some(thread);
+                    lease
+                }
+                Some(state) if state.process == Some(process) && state.pm_thread == Some(thread) => state.lease,
+                Some(_) => return Err(EAGAIN),
+            };
+            let stream = self.streams[index].as_mut().unwrap();
+            stream.waiting_pm = None;
+            stream.lease = Some(lease);
+            stream.reply = Reply::Number(lease);
+        }
+        let stream = self.streams[index].as_mut().unwrap();
         let state = self.opened.as_ref().filter(|state| Some(state.lease) == stream.lease).ok_or(EBADF)?;
         if stream.offset != offset || state.window.is_none() {
             return Err(EINVAL);
@@ -582,5 +665,52 @@ mod tests {
         assert_eq!(write(&mut export, 46, &[4, 1, 0, 0, 0]), Err(ENOENT));
         assert_eq!(export.read_info(0, &mut info), Ok(12));
         assert_eq!(info, [0; 12]);
+    }
+}
+
+#[cfg(test)]
+mod pm_tests {
+    use super::*;
+
+    #[test]
+    fn pm_clipboard_waits_for_exclusive_access_and_enumerates_shared_formats() {
+        let mut contents = [0; 256];
+        let mut staging = [0; 256];
+        let mut control = ClipboardControl::new(&mut contents, &mut staging);
+        control.clipboard.begin(1, 4).unwrap();
+        control.clipboard.upload(b"abc\0").unwrap();
+        control.clipboard.begin(13, 1).unwrap();
+        control.clipboard.upload(b"x").unwrap();
+
+        let first = control.open(10, true).unwrap();
+        let other_thread = control.open(10, true).unwrap();
+        let other_process = control.open(11, true).unwrap();
+        let mut lease = [0; 4];
+        let open = |thread| [ClipboardCommand::OpenPm as u8, thread, 0, 0, 0];
+        assert_eq!(control.write_pm(first, 0, &open(4)), Ok(5));
+        assert_eq!(control.pm_ready(first), Ok(4));
+        assert_eq!(control.read(first, 5, &mut lease), Ok(4));
+        let first_lease = u32::from_le_bytes(lease);
+        assert_eq!(control.write_pm(other_thread, 0, &open(5)), Ok(5));
+        assert_eq!(control.write_pm(other_process, 0, &open(4)), Ok(5));
+        assert_eq!(control.pm_ready(other_thread), Ok(0));
+        assert_eq!(control.pm_ready(other_process), Ok(0));
+        assert_eq!(control.read(other_process, 5, &mut lease), Err(EAGAIN));
+        assert_eq!(control.write_pm(first, 9, &[ClipboardCommand::Next as u8, 0, 0, 0, 0]), Ok(5));
+        assert_eq!(control.read(first, 14, &mut lease), Ok(4));
+        assert_eq!(u32::from_le_bytes(lease), 1);
+
+        assert_eq!(control.close_pm(first, 18), Ok(Some((first_lease, false, None))));
+        assert_eq!(control.pm_ready(other_process), Ok(4));
+        assert_eq!(control.read(other_process, 5, &mut lease), Ok(4));
+        let second_lease = u32::from_le_bytes(lease);
+        assert_ne!(second_lease, first_lease);
+        assert_eq!(control.close(first), None);
+        assert_eq!(control.pm_ready(other_thread), Ok(0));
+        assert_eq!(control.write_pm(other_process, 9, &[ClipboardCommand::Next as u8, 1, 0, 0, 0]), Ok(5));
+        assert_eq!(control.read(other_process, 14, &mut lease), Ok(4));
+        assert_eq!(u32::from_le_bytes(lease), 13);
+        assert!(!control.reset_process(11));
+        assert_eq!(control.pm_ready(other_thread), Ok(4));
     }
 }

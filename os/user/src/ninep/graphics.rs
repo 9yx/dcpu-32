@@ -1522,6 +1522,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if self.windows.process_registration(process) == Some(registration) { Ok(()) } else { Err(EBADF) }
     }
 
+    fn notify_clipboard_closed(&mut self, closed: Option<(u32, bool, Option<u8>)>) {
+        let Some((lease, dirty, empty_call)) = closed else { return; };
+        if let Some(slot) = empty_call {
+            self.calls.cancel(slot);
+        }
+        let viewer = self.viewers.chain.head().filter(|_| dirty);
+        let owner = self.clipboard.as_ref().unwrap().owner_window();
+        let message = viewer.map(|viewer| SessionMessage {
+            process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: owner, lparam: 0,
+        });
+        if !self.calls.clipboard_closed(lease, message) && dirty {
+            self.enqueue_clipboard_draw(owner);
+        }
+    }
+
     fn enqueue_clipboard_draw(&mut self, owner: u32) {
         if let (Some(viewer), Ok(stamp)) = (self.viewers.chain.head(), self.message_stamp()) {
             self.events.draw_clipboard(viewer, owner, stamp);
@@ -1722,6 +1737,8 @@ pub enum GraphicsNode {
     MessageOpen(u8),
     Clipboard(bool),
     ClipboardStream { slot: u8, native: bool },
+    PmClipboard,
+    PmClipboardStream(u8),
     ClipboardInfo,
     ClipboardViewer,
     ClipboardViewerEdit(u8),
@@ -1840,6 +1857,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"usermsg" if self.messages.is_some() => Ok(GraphicsNode::MessageControl),
             b"userclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(false)),
             b"userclipopen" if self.clipboard.is_some() => Ok(GraphicsNode::Clipboard(true)),
+            b"pmclipboard" if self.clipboard.is_some() => Ok(GraphicsNode::PmClipboard),
             b"userclipinfo" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardInfo),
             b"userclipview" if self.clipboard.is_some() => Ok(GraphicsNode::ClipboardViewer),
             b"userwindow" => Ok(GraphicsNode::WindowIdentity),
@@ -1905,6 +1923,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Audio => 51,
             GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => 52,
             GraphicsNode::PmSend | GraphicsNode::PmCall(_) => 53,
+            GraphicsNode::PmClipboard | GraphicsNode::PmClipboardStream(_) => 54,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
             GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
             GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
@@ -1954,7 +1973,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontCatalog { .. } | GraphicsNode::FontReference(_) => S_IFCHR | 0o444,
             GraphicsNode::FontControl { .. } | GraphicsNode::Printer | GraphicsNode::PrinterControl(_) | GraphicsNode::Speaker => S_IFCHR | 0o222,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => S_IFCHR | 0o666,
-            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } => S_IFCHR | 0o666,
+            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. }
+            | GraphicsNode::PmClipboard | GraphicsNode::PmClipboardStream(_) => S_IFCHR | 0o666,
             GraphicsNode::ClipboardInfo => S_IFCHR | 0o444,
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => S_IFCHR | 0o666,
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => S_IFCHR | 0o666,
@@ -1993,7 +2013,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         stat.st_rdev = match node {
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => USER_EVENT_RDEV,
             GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost
-            | GraphicsNode::PmSend | GraphicsNode::PmCall(_) => PM_QUEUE_RDEV,
+            | GraphicsNode::PmSend | GraphicsNode::PmCall(_)
+            | GraphicsNode::PmClipboard | GraphicsNode::PmClipboardStream(_) => PM_QUEUE_RDEV,
             GraphicsNode::UserKeyboard | GraphicsNode::UserInput | GraphicsNode::InputRead { .. } | GraphicsNode::KeyWrite(_) => USER_KEYBOARD_RDEV,
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => USER_SEND_RDEV,
             GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => USER_CARET_BLINK_RDEV,
@@ -2035,6 +2056,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 }
             }
             GraphicsNode::PmCall(slot) => self.calls.result_size(slot) as i64,
+            GraphicsNode::PmClipboardStream(slot) => self.clipboard.as_ref().ok_or(EBADF)?.pm_ready(slot)?,
             GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
             GraphicsNode::CaretBlinkWatch(revision, owner) => {
                 i64::from(revision != self.caret_blink_revision || owner != self.windows.caret())
@@ -2110,7 +2132,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => Err(EACCES),
             GraphicsNode::ClipboardInfo if flags == O_RDONLY => Ok(()),
-            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } | GraphicsNode::ClipboardInfo => Err(EACCES),
+            GraphicsNode::Clipboard(_) | GraphicsNode::ClipboardStream { .. } | GraphicsNode::ClipboardInfo
+            | GraphicsNode::PmClipboard | GraphicsNode::PmClipboardStream(_) => Err(EACCES),
             GraphicsNode::ClipboardViewer if flags == O_RDONLY => Ok(()),
             GraphicsNode::ClipboardViewer | GraphicsNode::ClipboardViewerEdit(_) => Err(EACCES),
             GraphicsNode::WindowIdentity | GraphicsNode::WindowRead(_) | GraphicsNode::WindowRelease(_) => Err(EACCES),
@@ -2263,6 +2286,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         if node == GraphicsNode::MessageControl && flags == O_RDWR {
             let slot = self.messages.as_mut().ok_or(ENOENT)?.open()?;
             return Ok(GraphicsNode::MessageOpen(slot));
+        }
+        if node == GraphicsNode::PmClipboard && flags == O_RDWR {
+            let slot = self.clipboard.as_mut().ok_or(ENOENT)?.open(process, true)?;
+            return Ok(GraphicsNode::PmClipboardStream(slot));
         }
         if let GraphicsNode::Clipboard(native) = node {
             if flags != O_RDWR {
@@ -2553,7 +2580,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::MessageOpen(slot) => {
                 self.messages.as_ref().ok_or(ENOENT)?.read(slot, offset, output, &self.windows)
             }
-            GraphicsNode::ClipboardStream { slot, .. } => self.clipboard.as_mut().ok_or(ENOENT)?.read(slot, offset, output),
+            GraphicsNode::ClipboardStream { slot, .. } | GraphicsNode::PmClipboardStream(slot) =>
+                self.clipboard.as_mut().ok_or(ENOENT)?.read(slot, offset, output),
             GraphicsNode::ClipboardInfo => self.clipboard.as_ref().ok_or(ENOENT)?.read_info(offset, output),
             GraphicsNode::ClipboardViewer => self.viewers.read_head(offset, output),
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.read(index, offset, output),
@@ -3332,6 +3360,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             return Ok(bytes.len());
         }
+        if let GraphicsNode::PmClipboardStream(slot) = node {
+            let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
+            if bytes == [super::ClipboardCommand::ClosePm as u8] {
+                let closed = clipboard.close_pm(slot, offset)?;
+                self.notify_clipboard_closed(closed);
+                return Ok(1);
+            }
+            return clipboard.write_pm(slot, offset, bytes);
+        }
         if let GraphicsNode::ClipboardStream { slot, .. } = node {
             let windows = &self.windows;
             let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
@@ -3869,20 +3906,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::FontControl { os2 } => self.font_session(os2).unwrap().close_writer(),
             GraphicsNode::Printer => self.parallel.as_mut().unwrap().owner = None,
             GraphicsNode::MessageOpen(slot) => self.messages.as_mut().unwrap().close(slot),
-            GraphicsNode::ClipboardStream { slot, .. } => {
-                let clipboard = self.clipboard.as_mut().unwrap();
-                let Some((lease, dirty, empty_call)) = clipboard.close(slot) else { return };
-                if let Some(slot) = empty_call {
-                    self.calls.cancel(slot);
-                }
-                let viewer = self.viewers.chain.head().filter(|_| dirty);
-                let owner = clipboard.owner_window();
-                let message = viewer.map(|viewer| SessionMessage {
-                    process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: owner, lparam: 0,
-                });
-                if !self.calls.clipboard_closed(lease, message) && dirty {
-                    self.enqueue_clipboard_draw(owner);
-                }
+            GraphicsNode::ClipboardStream { slot, .. } | GraphicsNode::PmClipboardStream(slot) => {
+                let closed = self.clipboard.as_mut().unwrap().close(slot);
+                self.notify_clipboard_closed(closed);
             }
             GraphicsNode::ClipboardViewerEdit(index) => self.viewers.close(index),
             GraphicsNode::SentCall(slot) => {
@@ -3988,6 +4014,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             self.clipboard
                 .as_ref()
                 .map(|_| (GraphicsNode::Clipboard(true), b"userclipopen".as_slice())),
+            self.clipboard.as_ref().map(|_| (GraphicsNode::PmClipboard, b"pmclipboard".as_slice())),
             self.clipboard
                 .as_ref()
                 .map(|_| (GraphicsNode::ClipboardInfo, b"userclipinfo".as_slice())),

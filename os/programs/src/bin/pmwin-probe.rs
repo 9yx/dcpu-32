@@ -140,6 +140,48 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
     }
 }
 
+fn check_clipboard(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_user::poll::{poll, PollFd, POLLIN};
+
+    let open: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(111, b"WINOPENCLIPBRD")?) };
+    let close: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(112, b"WINCLOSECLIPBRD")?) };
+    let enumerate: extern "C" fn(&Thread<'_>, u32, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(118, b"WINENUMCLIPBRDFMTS")?) };
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    if close(&mut thread, 0) != 1 || open(&mut thread, 0) != 1
+        || open(&mut thread, u32::MAX) != 1 || enumerate(&thread, 0, 0) != 0
+    {
+        return Err(line!());
+    }
+
+    let (reader, writer) = dcpu32_user::pipe().map_err(|_| line!())?;
+    let child = dcpu32_user::fork().map_err(|_| line!())?;
+    if child == 0 {
+        let _ = dcpu32_user::close(reader);
+        let committed = dcpu32_user::write(writer, b"w") == Ok(1)
+            && open(&mut thread, 0) == 1
+            && dcpu32_user::write(writer, b"a") == Ok(1)
+            && close(&mut thread, 0) == 1;
+        dcpu32_user::exit(i32::from(!committed));
+    }
+
+    dcpu32_user::close(writer).map_err(|_| line!())?;
+    let mut mark = [0u8];
+    let mut poll_fd = [PollFd { fd: reader, events: POLLIN, revents: 0 }];
+    let wait = dcpu32_user::read(reader, &mut mark) == Ok(1) && mark == *b"w"
+        && poll(&mut poll_fd, 25) == Ok(0);
+    if close(&mut thread, 0) != 1 || !wait || poll(&mut poll_fd, 500) != Ok(1)
+        || dcpu32_user::read(reader, &mut mark) != Ok(1) || mark != *b"a"
+        || dcpu32_user::waitpid(child, 0) != Ok((child, 0))
+    {
+        return Err(line!());
+    }
+    dcpu32_user::close(reader).map_err(|_| line!())
+}
+
 fn check_atoms(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
     let create: extern "C" fn(u16, u16) -> u32 =
         unsafe { core::mem::transmute(entry(233, b"WINCREATEATOMTABLE")?) };
@@ -205,6 +247,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         (dll.entry(name) == Some(address)).then_some(address).ok_or(u32::from(ordinal))
     };
     check_atoms(&entry)?;
+    check_clipboard(&entry)?;
     let query_version: extern "C" fn(u32) -> u32 =
         unsafe { core::mem::transmute(entry(250, b"WINQUERYVERSION")?) };
     if query_version(0) != 0x0000_0a0a || query_version(u32::MAX) != 0x0000_0a0a {

@@ -2,6 +2,7 @@
 
 pub const PATH: &[u8] = b"/dev/pmqueue";
 pub const SEND_PATH: &[u8] = b"/dev/pmsend";
+pub const CLIPBOARD_PATH: &[u8] = b"/dev/pmclipboard";
 pub const PEEK: u32 = 0;
 pub const GET: u32 = 1;
 pub const WAIT: u32 = 2;
@@ -251,7 +252,7 @@ enum Reply {
     Rect([i32; 4]),
     Destroy(u32),
     Window(WindowReply),
-    AtomName([u8; ATOM_NAME_BYTES]),
+    AtomName,
 }
 
 #[derive(Clone, Copy)]
@@ -268,11 +269,11 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
-            Self::AtomName(_) => ATOM_NAME_BYTES,
+            Self::AtomName => ATOM_NAME_BYTES,
         }
     }
 
-    fn write(self, output: &mut [u8]) -> Result<usize, u32> {
+    fn write(self, output: &mut [u8], atom_name: &[u8; ATOM_NAME_BYTES]) -> Result<usize, u32> {
         let output = output.get_mut(..self.size()).ok_or(EINVAL)?;
         let words = match &self {
             Self::Word(word) => {
@@ -284,8 +285,8 @@ impl Reply {
                 output[4..].copy_from_slice(&second.to_le_bytes());
                 return Ok(output.len());
             }
-            Self::AtomName(name) => {
-                output.copy_from_slice(name);
+            Self::AtomName => {
+                output.copy_from_slice(atom_name);
                 return Ok(output.len());
             }
             Self::Rect(rect) => &rect[..],
@@ -325,6 +326,7 @@ impl Timer {
 
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
+    atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     messages: [Option<Queued>; MESSAGES],
     timers: [Option<Timer>; TIMERS],
     len: usize,
@@ -334,7 +336,8 @@ pub(super) struct Queues {
 
 impl Queues {
     pub const fn new() -> Self {
-        Self { queues: [None; QUEUES], messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
+        Self { queues: [None; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
+            messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: 0, last_sequence: 0 }
     }
 
@@ -481,7 +484,8 @@ impl Queues {
 
     pub fn set_atom_name_reply(&mut self, handle: u32, name: [u8; ATOM_NAME_BYTES]) {
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().reply = Some(Reply::AtomName(name));
+        self.atom_names[slot] = name;
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::AtomName);
     }
 
     pub fn set_window_reply(&mut self, handle: u32, request: WindowReply) {
@@ -645,7 +649,7 @@ impl Queues {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
         if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(Reply::Word(handle))) {
-            let size = reply.write(out)?;
+            let size = reply.write(out, &self.atom_names[slot])?;
             queue.handle_pending = false;
             queue.reply = None;
             self.queues[slot] = Some(queue);
