@@ -3938,6 +3938,34 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_members_cpu_clocks_and_scheduling_use_the_viewers_pid() {
+        use dcpu32_os_abi::{cgroup, PROCESS_CPU_CLOCK};
+        let mut k = boot_four_with_archive(true);
+        let (viewer, _) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (child, endpoint) = fork(&mut k, viewer);
+        let (_, hidden) = fork(&mut k, CLIENT);
+        run(&mut k, viewer, PROCESS_CPU_CLOCK, 2, [0; 4]);
+        assert_eq!(k.tasks[viewer].frame.payload()[2], 2);
+        for id in [2, hidden] {
+            run(&mut k, viewer, process_abi::SCHEDULING_INFO, id, [process_abi::SCHED_PROCESS_GET, 0, 0, 0]);
+            assert_eq!(k.tasks[viewer].frame.regs[EX], if id == 2 { 0 } else { u32::MAX });
+        }
+        run(&mut k, viewer, PROCESS_CPU_CLOCK, hidden, [0; 4]);
+        assert_eq!(k.tasks[viewer].frame.payload()[0], ESRCH);
+        run(&mut k, viewer, CALL_WRITE_BUFFER, SERVER_PID, [42, 0, 0x50000, 16]);
+        run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
+        run(&mut k, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [17, 0, 0x60000, 128]);
+        run(&mut k, ARCHIVE_SLOT, 2, 0, [0; 4]);
+        run(&mut k, ARCHIVE_SLOT, cgroup::CALL, cgroup::MOVE, [0, hidden, 0, 0]);
+        assert_eq!(k.tasks[ARCHIVE_SLOT].frame.payload()[0], ESRCH);
+        run(&mut k, ARCHIVE_SLOT, cgroup::CALL, cgroup::MOVE, [0, 2, 0, 0]);
+        assert_eq!(k.tasks[ARCHIVE_SLOT].frame.regs[EX], 0);
+        run(&mut k, ARCHIVE_SLOT, cgroup::CALL, cgroup::MEMBER, [0, child as u32, 0, 0]);
+        assert_ne!(endpoint, 2);
+        assert_eq!(k.tasks[ARCHIVE_SLOT].frame.payload(), [2, 0, 0, 0]);
+    }
+
+    #[test]
     fn priority_changes_are_atomic_across_group_members() {
         use dcpu32_os_abi::{PRIO_GET, PRIO_PGRP, PRIO_PROCESS, PRIO_SET, PRIO_USER};
 

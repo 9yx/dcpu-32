@@ -190,7 +190,7 @@ impl Kernel {
         &mut self, caller: usize, pid: u32, address: u32, capacity: usize,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
-        let Some(slot) = self.resolve_process_id(caller, pid).and_then(|endpoint| self.process_slot(endpoint)) else {
+        let Some(slot) = self.visible_process_slot(caller, pid) else {
             return self.tasks[caller].error(ESRCH);
         };
         let arguments = &self.arguments[slot];
@@ -496,7 +496,7 @@ impl Kernel {
         let target = match op {
             SCHED_PROCESS_GET | SCHED_PROCESS_SET | SCHED_PROCESS_PRIORITY => {
                 if id == 0 { Ok(self.tasks[caller].leader_slot()) } else {
-                    self.process_slot(id).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)
+                    self.visible_process_slot(caller, id).filter(|&slot| self.tasks[slot].alive()).ok_or(ESRCH)
                 }
             }
             SCHED_THREAD_GET | SCHED_THREAD_SET | SCHED_THREAD_PRIORITY => self.join_target(caller, id)

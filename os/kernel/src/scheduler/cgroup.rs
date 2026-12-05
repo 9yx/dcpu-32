@@ -212,12 +212,11 @@ impl Kernel {
                     self.groups.limited &= !(1 << i);
                 }
                 MOVE => {
-                    let pid = if a == 0 {
-                        self.tasks[viewer].process_id
+                    let slot = if a == 0 {
+                        self.tasks[viewer].leader_slot()
                     } else {
-                        a
+                        self.visible_process_slot(viewer, a).ok_or(super::ESRCH)?
                     };
-                    let slot = self.process_slot(pid).ok_or(3u32)?;
                     if self.is_service(slot) {
                         return Err(1);
                     }
@@ -232,7 +231,7 @@ impl Kernel {
                                     && t.cgroup as usize == i
                                     && !self.is_service(slot)
                             }) {
-                                *pid = t.pid;
+                                *pid = self.visible_process_id(viewer, t.pid);
                             }
                         }
                     }

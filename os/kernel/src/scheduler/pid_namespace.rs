@@ -61,6 +61,10 @@ impl Kernel {
             .map(|task| task.pid)
     }
 
+    pub(super) fn visible_process_slot(&self, viewer: usize, pid: u32) -> Option<usize> {
+        self.resolve_process_id(viewer, pid).and_then(|endpoint| self.process_slot(endpoint))
+    }
+
     pub(super) fn child_pid_path(&self, parent: usize, endpoint: u32, new_namespace: bool)
         -> Result<PidPath, u32>
     {

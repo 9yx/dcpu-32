@@ -194,7 +194,7 @@ impl Kernel {
     }
 
     pub(super) fn cpu_clock_target(&self, caller: usize, pid: u32) -> Result<usize, u32> {
-        let target = if pid == 0 { self.tasks[caller].leader_slot() } else { self.process_slot(pid).ok_or(ESRCH)? };
+        let target = if pid == 0 { self.tasks[caller].leader_slot() } else { self.visible_process_slot(caller, pid).ok_or(ESRCH)? };
         if !visible_to(&self.tasks[target], self.tasks[caller].user_ids.effective) {
             return Err(EPERM);
         }
@@ -215,7 +215,7 @@ impl Kernel {
             Err(error) => return self.tasks[caller].error(error),
         };
         let task = &self.tasks[target];
-        let id = task.pid;
+        let id = if kind == CPU_CLOCK_THREAD { task.pid } else { self.visible_process_id(caller, task.pid) };
         let micros = if kind == CPU_CLOCK_THREAD { task.thread_cpu_us } else { task.cpu_times.total_us() };
         self.tasks[caller].frame.complete(0, 0, [micros as u32, (micros >> 32) as u32, id, 0]);
     }
