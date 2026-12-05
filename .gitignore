@@ -1,2 +1,13 @@
 target/
 /verification/.lake/
+
+# Local reference manuals and floppy disk images.
+/docs/**/*.[pP][dD][fF]
+/docs/**/*.[iI][mM][gG]
+/docs/**/*.[iI][mM][aA]
+/docs/**/*.[fF][lL][pP]
+/docs/**/*.[dD][sS][kK]
+/docs/**/*.[vV][fF][dD]
+/docs/**/*.[iI][mM][dD]
+/docs/**/*.[tT][dD]0
+/docs/win1_0/Microsoft Windows 1.01  SDK.7z
