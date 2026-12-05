@@ -1245,6 +1245,38 @@ pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: O
     u32::from(write_record(fd, &wire::window_request(flags, 0, wire::VALIDATE_WINDOW, hwnd)).is_ok())
 }
 
+pub(super) extern "C" fn validate_region(
+    thread: &Thread<'_>, hwnd: u32, source: Option<&dcpu32_gpi::region::RegionHandle>, children: u32,
+) -> u32 {
+    let Some(source) = source else { return validate_rect(thread, hwnd, None, children); };
+    let (Some((_, fd)), Ok(region)) = (queue_descriptor(thread), source.window_region()) else { return 0; };
+    let request = wire::window_request(
+        u16::from(children != 0), region.rectangles().count() as u16,
+        wire::BEGIN_VALIDATE_REGION, session_window(hwnd),
+    );
+    if write_record(fd, &request).is_err() { return 0; }
+    u32::from(write_validation_region(fd, &region).is_ok())
+}
+
+fn write_validation_region(fd: i32, region: &dcpu32_gpi::region::Region) -> Result<(), u32> {
+    const HEADER: usize = wire::VALIDATE_REGION_CHUNK.len();
+    let mut buffer = [0; wire::UPDATE_REGION_PAGE];
+    buffer[..HEADER].copy_from_slice(&wire::VALIDATE_REGION_CHUNK);
+    let mut used = HEADER;
+    for rect in region.rectangles() {
+        if used + wire::UPDATE_REGION_RECTANGLE > buffer.len() {
+            write_record(fd, &buffer[..used])?;
+            used = HEADER;
+        }
+        for coordinate in [rect.left, rect.bottom, rect.right, rect.top] {
+            buffer[used..used + 4].copy_from_slice(&coordinate.to_le_bytes());
+            used += 4;
+        }
+    }
+    if used > HEADER { write_record(fd, &buffer[..used])?; }
+    Ok(())
+}
+
 pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
     let request = wire::window_request(0, 0, wire::QUERY_DAMAGE, hwnd);

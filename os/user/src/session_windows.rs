@@ -281,6 +281,27 @@ impl PmDamage {
         Ok(())
     }
 
+    #[inline(never)]
+    fn after_validation(&self, cuts: &Region, [dx, dy]: [i64; 2]) -> Result<Option<Self>, u32> {
+        let translated = cuts.rectangles().iter().filter_map(|rect| {
+            let shift = |value: i32, delta: i64| {
+                (i64::from(value) + delta).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            };
+            let rect = RasterRect::new(shift(rect.left, dx), shift(rect.top, dy),
+                                       shift(rect.right, dx), shift(rect.bottom, dy));
+            (!rect.is_empty()).then_some(rect)
+        });
+        let cuts = Region::from_disjoint_rects(translated).map_err(|_| EINVAL)?;
+        let current = Region::from_disjoint_rects(self.rectangles().iter()
+            .map(|&[l, b, r, t]| RasterRect::new(l, b, r, t))).map_err(|_| EINVAL)?;
+        if !current.rectangles().iter().any(|&rect| cuts.intersects(rect)) {
+            return Ok(None);
+        }
+        let next = current.combine(&cuts, CombineMode::Diff).map_err(|_| ENOSPC)?;
+        Self::from_rectangles(next.rectangles().iter().map(|rect| [rect.left, rect.top, rect.right, rect.bottom]))
+            .map(Some)
+    }
+
     fn from_rectangles(mut rects: impl ExactSizeIterator<Item = [i32; 4]>) -> Result<Self, u32> {
         let count = rects.len();
         Ok(match count {
@@ -1234,6 +1255,28 @@ impl SessionWindows {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pm_region(&mut self, hwnd: u32, region: &Region, children: bool) -> Result<(), u32> {
+        if hwnd != 1 && self.pm_slot(hwnd).is_none() {
+            return Err(ENOENT);
+        }
+        let [from_x, from_y] = self.pm_origin(hwnd).ok_or(ENOENT)?;
+        let mut updates = [const { None }; MAX_WINDOWS];
+        for (slot, update) in updates.iter_mut().enumerate() {
+            let Some(window) = self.windows[slot].as_ref() else { continue; };
+            let damage = &self.pm_damage[slot];
+            if damage.rectangles().is_empty() { continue; }
+            let target = window.id | PM_HWND;
+            if target == hwnd || (children && self.pm_in_subtree(hwnd, target)) {
+                let [to_x, to_y] = self.pm_origin(target).ok_or(ENOENT)?;
+                *update = damage.after_validation(region, [from_x - to_x, from_y - to_y])?;
+            }
+        }
+        for (damage, update) in self.pm_damage.iter_mut().zip(updates) {
+            if let Some(update) = update { *damage = update; }
         }
         Ok(())
     }
@@ -2589,6 +2632,34 @@ mod tests {
         assert_eq!(windows.pm_damage[parent_slot].rectangles(), &[[0, 0, 30, 40], [40, 0, 45, 40]]);
         windows.validate_pm(parent, true).unwrap();
         assert_eq!(windows.pending_pm_paint(20), 0);
+    }
+
+    #[test]
+    fn pm_validate_region_changes_only_the_selected_window_and_intersecting_descendants() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let sibling = windows.reserve_pm(10, 20, parent, 13).unwrap();
+        for (hwnd, bounds) in [(parent, [20, 30, 100, 100]), (child, [5, 6, 15, 15]), (sibling, [30, 30, 20, 20])] {
+            windows.position_pm(hwnd, bounds, true, false, 0).unwrap();
+        }
+        windows.invalidate_pm(parent, None, true).unwrap();
+        let local = Region::from_disjoint_rects([
+            RasterRect::new(5, 6, 20, 21), RasterRect::new(40, 70, 60, 90),
+        ].into_iter()).unwrap();
+        windows.validate_pm_region(parent, &local, false).unwrap();
+        assert_eq!(windows.pm_damage(child), Ok(Some([0, 0, 15, 15])));
+        windows.validate_pm_region(parent, &local, true).unwrap();
+        assert_eq!(windows.pm_damage(child), Ok(None));
+        assert_eq!(windows.pm_damage(sibling), Ok(Some([0, 0, 20, 20])));
+        assert!(windows.pm_damage_rectangles(parent).unwrap().len() > 2);
+
+        windows.invalidate_pm(child, None, false).unwrap();
+        let desk = Region::rectangle(RasterRect::new(25, 36, 40, 51));
+        windows.validate_pm_region(1, &desk, false).unwrap();
+        assert_eq!(windows.pm_damage(child), Ok(Some([0, 0, 15, 15])));
+        windows.validate_pm_region(1, &desk, true).unwrap();
+        assert_eq!(windows.pm_damage(child), Ok(None));
     }
 
     #[test]

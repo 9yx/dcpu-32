@@ -48,6 +48,8 @@ WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 G
 
 WinValidateRect 从待处理的更新区域中减去指定矩形。传入空指针时，整个区域都标记为有效。启用子窗口验证后，图形服务会将矩形转换为每个后代窗口的客户区坐标，起始窗口为桌面时也适用。WinQueryUpdateRect 和 WinBeginPaint 返回外接矩形。呈现空间将绘制限制在各个需要重绘的矩形内，WinEndPaint 将这些矩形提交给合成器。
 
+WinValidateRegion 从窗口的待处理更新区域中减去 GPI 区域。空 HRGN 将整个区域标记为有效。启用子窗口验证时，图形服务将区域转换为各后代窗口的客户区坐标。服务收到并验证所有矩形记录后才应用请求。
+
 WinQueryUpdateRegion 将待处理更新区域的快照复制到调用方的 GPI 区域，保留彼此分离的矩形，并返回区域复杂度。更新区域仍可供 WinBeginPaint 使用。图形服务在同一请求的所有 9P 读取操作中使用同一份快照。
 
 WinUpdateWindow 为调用方队列中的窗口同步调用 WM_PAINT，前提是更新区域与屏幕以及祖先窗口的客户区相交。它先处理父窗口，再按 Z 序处理后代，并在每次调用前检查当前更新区域。父窗口没有 WS_CLIPCHILDREN 样式且仍需重绘时，后代窗口会等待。窗口过程通过常规绘制 API 将更新区域标记为有效。

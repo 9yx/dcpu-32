@@ -1444,6 +1444,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.redraw_child_layers(false);
             return Ok(bytes.len());
         }
+        if let Some(fields) = bytes.strip_prefix(&pm_queue::VALIDATE_REGION_CHUNK) {
+            if let Some(upload) = self.pm_queues.append_validation(queue, fields)? {
+                if upload.window != 1 && self.windows.pm_queue(upload.window) != Some(queue) {
+                    return Err(EPERM);
+                }
+                let region = dcpu32_gdi::Region::from_disjoint_rects(upload.rectangles.records().map(|record| {
+                    let [left, bottom, right, top] = core::array::from_fn(|i| {
+                        i32::from_le_bytes(record.as_chunks::<4>().0[i])
+                    });
+                    dcpu32_gdi::Rect::new(left, bottom, right, top)
+                })).map_err(|_| EINVAL)?;
+                self.windows.validate_pm_region(upload.window, &region, upload.children)?;
+            }
+            return Ok(bytes.len());
+        }
         if let Some(fields) = bytes.strip_prefix(&pm_queue::POSITION_BATCH_CHUNK) {
             if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
                 self.windows.position_pm_batch(queue, upload.records().map(|record| Self::decode_pm_placement(&record)))?;
@@ -1556,6 +1571,20 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 if operation == pm_queue::QUERY_UPDATE_REGION && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
                     self.pm_queues.begin_damage_region(queue, self.windows.snapshot_pm_damage(window)?)?;
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::BEGIN_VALIDATE_REGION {
+                    self.pm_queues.owner_for_window_request(queue)?;
+                    if window != 1 && self.windows.pm_queue(window) != Some(queue) {
+                        return Err(EPERM);
+                    }
+                    let fields = range.as_chunks::<2>().0;
+                    let children = u16::from_le_bytes(fields[0]);
+                    let count = usize::from(u16::from_le_bytes(fields[1]));
+                    if children > 1 || count > dcpu32_gdi::Region::RECTANGLE_LIMIT {
+                        return Err(EINVAL);
+                    }
+                    self.pm_queues.begin_region_validation(queue, window, children != 0, count, self.pm_data_allocate)?;
                     return Ok(record.len());
                 }
                 if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
@@ -7654,6 +7683,49 @@ mod tests {
         let rects = bytes[4..20].as_chunks::<2>().0;
         assert_eq!(core::array::from_fn::<_, 8, _>(|i| u16::from_le_bytes(rects[i])), [0, 0, 5, 20, 15, 0, 20, 20]);
         assert_eq!(export.windows.pm_damage(window), Ok(None));
+    }
+
+    #[test]
+    fn pm_validation_upload_changes_damage_only_after_the_complete_valid_region() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(owner, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(owner, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let target = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        export.windows.position_pm(target, [0, 0, 520, 20], true, false, 0).unwrap();
+        export.windows.invalidate_pm(target, None, false).unwrap();
+        let start = pm_queue::window_request(0, 260, pm_queue::BEGIN_VALIDATE_REGION, target);
+        let pack = |range: core::ops::Range<i32>| {
+            let mut chunk = pm_queue::VALIDATE_REGION_CHUNK.to_vec();
+            for index in range {
+                for coordinate in [index * 2, 0, index * 2 + 1, 20] {
+                    chunk.extend_from_slice(&coordinate.to_le_bytes());
+                }
+            }
+            chunk
+        };
+        let first = pack(0..250);
+        let last = pack(250..260);
+        let overlapping = pack(249..259);
+        for (page, valid) in [(&overlapping, false), (&last, true)] {
+            export.write(owner, 0, &start).unwrap();
+            assert_eq!(export.write(owner, 12, &first), Ok(first.len()));
+            assert_eq!(export.windows.pm_damage(target), Ok(Some([0, 0, 520, 20])));
+            let applied = export.write(owner, 12 + first.len() as u64, page);
+            assert_eq!(applied, if valid { Ok(page.len()) } else { Err(EINVAL) });
+        }
+        let remaining = export.windows.pm_damage_rectangles(target).unwrap();
+        assert_eq!(remaining.len(), 260);
+        assert!(remaining.iter().enumerate().all(|(index, rect)| {
+            let x = index as i32 * 2 + 1;
+            *rect == [x, 0, x + 1, 20]
+        }));
     }
 
     #[test]

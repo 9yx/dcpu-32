@@ -96,6 +96,8 @@ pub const PREPARE_QUEUE_DESTROY: u32 = 84;
 pub const WINDOW_UPDATE_SCOPE: u32 = 85;
 pub const WINDOW_UPDATE_TARGET: u32 = 86;
 pub const QUERY_UPDATE_REGION: u32 = 87;
+pub const BEGIN_VALIDATE_REGION: u32 = 88;
+pub const VALIDATE_REGION_CHUNK: [u8; 8] = select(0, 0, 89);
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
 pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const PAINT_RECTANGLE_BYTES: usize = 8;
@@ -486,30 +488,48 @@ impl Timer {
     }
 }
 
-pub(super) struct PositionUpload {
+pub(super) struct RecordUpload<const BYTES: usize> {
     storage: crate::SharedRam,
     received: usize,
 }
 
-impl PositionUpload {
-    pub fn records(&self) -> impl Iterator<Item = [u8; POSITION_FIELDS_BYTES]> + Clone + '_ {
-        (0..self.received / POSITION_FIELDS_BYTES).map(|index| {
-            let mut record = [0; POSITION_FIELDS_BYTES];
-            self.storage.read(index * POSITION_FIELDS_BYTES, &mut record);
+impl<const BYTES: usize> RecordUpload<BYTES> {
+    pub fn records(&self) -> impl Iterator<Item = [u8; BYTES]> + Clone + '_ {
+        (0..self.received / BYTES).map(|index| {
+            let mut record = [0; BYTES];
+            self.storage.read(index * BYTES, &mut record);
             record
         })
     }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<bool, u32> {
+        if bytes.is_empty() || bytes.len() % BYTES != 0
+            || bytes.len() > self.storage.len() - self.received
+        {
+            return Err(EINVAL);
+        }
+        self.storage.write(self.received, bytes);
+        self.received += bytes.len();
+        Ok(self.received == self.storage.len())
+    }
 }
 
-impl Drop for PositionUpload {
+impl<const BYTES: usize> Drop for RecordUpload<BYTES> {
     fn drop(&mut self) {
         let _ = self.storage.release();
     }
 }
 
+pub(super) struct ValidationUpload {
+    pub window: u32,
+    pub children: bool,
+    pub rectangles: RecordUpload<UPDATE_REGION_RECTANGLE>,
+}
+
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
-    position_uploads: [Option<PositionUpload>; QUEUES],
+    position_uploads: [Option<RecordUpload<POSITION_FIELDS_BYTES>>; QUEUES],
+    validation_uploads: [Option<ValidationUpload>; QUEUES],
     damage_regions: [Option<crate::session_windows::PmDamage>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
@@ -524,6 +544,7 @@ impl Queues {
     pub const fn new() -> Self {
         Self { queues: [None; QUEUES], position_uploads: [const { None }; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
             damage_regions: [const { None }; QUEUES],
+            validation_uploads: [const { None }; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: HMQ_CURRENT, last_sequence: 0 }
@@ -548,6 +569,7 @@ impl Queues {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
             self.position_uploads[index] = None;
+            self.validation_uploads[index] = None;
             self.damage_regions[index] = None;
             self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
@@ -644,24 +666,51 @@ impl Queues {
         let index = self.index(handle)?;
         self.position_uploads[index] = None;
         let storage = allocate(usize::from(count) * POSITION_FIELDS_BYTES)?;
-        self.position_uploads[index] = Some(PositionUpload { storage, received: 0 });
+        self.position_uploads[index] = Some(RecordUpload { storage, received: 0 });
         Ok(())
     }
 
-    pub fn append_positions(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<PositionUpload>, u32> {
+    pub fn append_positions(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<RecordUpload<POSITION_FIELDS_BYTES>>, u32> {
         self.owner_for_window_request(handle)?;
         let index = self.index(handle)?;
         let slot = &mut self.position_uploads[index];
-        let upload = slot.as_mut().ok_or(ENOENT)?;
-        if bytes.is_empty() || bytes.len() % POSITION_FIELDS_BYTES != 0
-            || bytes.len() > upload.storage.len() - upload.received
-        {
-            *slot = None;
-            return Err(EINVAL);
+        match slot.as_mut().ok_or(ENOENT)?.append(bytes) {
+            Ok(true) => Ok(slot.take()),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                *slot = None;
+                Err(error)
+            }
         }
-        upload.storage.write(upload.received, bytes);
-        upload.received += bytes.len();
-        if upload.received == upload.storage.len() { Ok(slot.take()) } else { Ok(None) }
+    }
+
+    pub fn begin_region_validation(
+        &mut self, handle: u32, window: u32, children: bool, count: usize,
+        allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
+    ) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        let index = self.index(handle)?;
+        self.validation_uploads[index] = None;
+        if count == 0 { return Ok(()); }
+        let storage = allocate.ok_or(crate::ENOSPC)?(count * UPDATE_REGION_RECTANGLE)?;
+        self.validation_uploads[index] = Some(ValidationUpload {
+            window, children, rectangles: RecordUpload { storage, received: 0 },
+        });
+        Ok(())
+    }
+
+    pub fn append_validation(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<ValidationUpload>, u32> {
+        self.owner_for_window_request(handle)?;
+        let index = self.index(handle)?;
+        let slot = &mut self.validation_uploads[index];
+        match slot.as_mut().ok_or(ENOENT)?.rectangles.append(bytes) {
+            Ok(true) => Ok(slot.take()),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                *slot = None;
+                Err(error)
+            }
+        }
     }
 
     pub fn cancel_position_batch(&mut self, handle: u32) -> Result<(), u32> {

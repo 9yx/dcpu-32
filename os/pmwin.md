@@ -46,6 +46,8 @@ WinBeginPaint accepts a [Paint](win-user/src/pmwin/paint.rs) with a borrowed GPI
 
 WinValidateRect subtracts a rectangle from the pending update region. A null rectangle validates the whole region. With child validation enabled, the graphics service translates the rectangle into each descendant's client coordinates, including when the starting window is the desktop. WinQueryUpdateRect and WinBeginPaint return the enclosing rectangle. The presentation space clips drawing to the individual damaged rectangles, and WinEndPaint publishes those rectangles to the compositor.
 
+WinValidateRegion subtracts a GPI region from pending window damage. A null region validates the whole area. With child validation enabled, the graphics service translates the region into each descendant's client coordinates. The service applies the request after it receives and validates all rectangle records.
+
 WinQueryUpdateRegion copies a snapshot of the pending update region into the caller's GPI region. It preserves disjoint rectangles and returns the region's complexity. The pending update remains available for WinBeginPaint. The graphics service keeps one snapshot across all 9P reads for the request.
 
 WinUpdateWindow calls WM_PAINT synchronously for windows in the caller's queue when their update region intersects the screen and their ancestors' client areas. It visits the parent first, then descendants in Z-order, and checks current damage before each call. If a parent without WS_CLIPCHILDREN still needs repainting, its descendants wait. Window procedures validate their update regions through the usual paint API.

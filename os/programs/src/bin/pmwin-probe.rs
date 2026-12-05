@@ -2214,6 +2214,8 @@ fn check_window_update_region(
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let validate_region: extern "C" fn(&Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(50, b"WINVALIDATEREGION")?) };
     let query_region: extern "C" fn(u32, Option<&dcpu32_gpi::region::RegionHandle>) -> i16 =
         unsafe { core::mem::transmute(entry(52, b"WINQUERYUPDATEREGION")?) };
 
@@ -2284,7 +2286,11 @@ fn check_window_update_region(
         }
     }
     if query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != full
-        || validate(thread, hwnd, None, 0) != 1
+        || validate_region(thread, hwnd, Some(&region), 0) != 1
+        || query_region(hwnd, Some(&region)) != 1
+        || invalidate(thread, hwnd, None, 0) != 1
+        || validate_region(thread, hwnd, None, 0) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 0
     {
         return Err(line!());
     }
