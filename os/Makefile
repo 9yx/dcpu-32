@@ -15,10 +15,11 @@ INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
 MAN_CATALOG := usr/share/man/commands.tsv
 ASCII_CHARMAP := usr/share/i18n/charmaps/US-ASCII
+LOCALE_SOURCES := $(addprefix usr/share/i18n/locales/,de_DE en_US)
 SHELL_ETC := passwd group hosts networks protocols services console-login
-SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP)
+SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
 TEXT_EXTRAS := bc compress uncompress zcat
-SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
+SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time bpfprof timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
 SHELL_EXES := $(addprefix $(BINS)/,$(SHELL_TOOLS))
 
@@ -73,12 +74,13 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES)
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
+	install -D -m 644 $(addprefix rootfs/,$(LOCALE_SOURCES)) -t "$(SHELL_ROOT)/usr/share/i18n/locales"; \
 	install -m 644 $(addprefix rootfs/etc/,$(SHELL_ETC)) "$(SHELL_ROOT)/etc"; \
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
-	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)"; \
+	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" usr/share/i18n/locales $(LOCALE_SOURCES); \
 	mv "$$temp" "$@"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar emulator
@@ -339,7 +341,7 @@ dynamic-loader-check: boot-9p-binaries image-tool emulator
 	"$(OUT)/release/dcpu32-ld" -shared -Bsymbolic --gc-sections -o "$(OUT)/libprogram-symbolic.so" "$(OUT)/dynamic-program.o"
 	python3 tests/dynamic-loader.py "$(EMU)" "$(OUT)/dynamic-loader.bin" "$(OUT)/libfixture.so" "$(OUT)/libprovider.so" "$(OUT)/libneeded.so" "$(OUT)/libcycle_link.so" "$(OUT)/libbroken.so" "$(OUT)/libprogram.so" "$(OUT)/libprogram-symbolic.so"
 
-check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
+check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfprof-fixture
 	RUST_MIN_STACK="$${RUST_MIN_STACK:-33554432}" cargo test --locked --target-dir "$(OUT)" --workspace --features dcpu32-user/exfat,dcpu32-programs/graphics,dcpu32-programs/text-extras
 	python3 tests/boot-arguments.py "$(EMU)" "$(OUT)/release/os-image" "$(BINS)" "$(OUT)/shell.ustar"
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/isolation-probe" "$(BINS)/posix-server" "$(OUT)/isolation.bin"
@@ -399,6 +401,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/foreground-probe" "$(BINS)/posix-server-9p" "$(OUT)/foreground-9p.bin" --archive "$(BINS)/archive-server"
 	python3 tests/foreground.py "$(EMU)" "$(OUT)/foreground-9p.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/shell-jobs.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/bpfprof.py "$(EMU)" "$(BINS)" "$(OUT)/shell-9p.bin"
 	python3 tests/time.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/timeout.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
 	python3 tests/sleep.py "$(EMU)" "$(BINS)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin"
@@ -514,13 +517,37 @@ virtio-9p-check: boot-9p-binaries image-tool emulator
 	$(GUEST) build $(FLAGS) -p dcpu32-user --bin virtio-9p-probe
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/virtio-9p-probe" "$(BINS)/posix-server-9p" "$(OUT)/virtio-9p.bin" --archive "$(BINS)/archive-server"
 	tar --format=ustar --numeric-owner --owner=0 --group=0 -C rootfs -cf "$(OUT)/virtio-9p.ustar" etc
-	mkdir -p "$(OUT)/virtio-host"
-	printf 'hello from host\n' > "$(OUT)/virtio-host/hello.txt"
-	"$(EMU)" run "$(OUT)/virtio-9p.bin" 50000000 --ram-mib 64 --disk-ro "$(OUT)/virtio-9p.ustar" --virtio-9p "$(OUT)/virtio-host" > "$(OUT)/virtio-9p.out"
-	grep -Fx 'POSIX over VirtIO-9p ok' "$(OUT)/virtio-9p.out"
+	python3 tests/virtio-9p.py "$(EMU)" "$(OUT)/virtio-9p.bin" "$(OUT)/virtio-9p.ustar"
 
-LINUX_PROBES := events file process inotify capability seccomp uring cgroup
+LINUX_PROBES := bpf events file process inotify capability seccomp uring cgroup
 LINUX_CHECKS := $(addprefix linux-,$(addsuffix -check,$(LINUX_PROBES)))
+.PHONY: bpfprof-check bpfprof-fixture
+bpfprof-fixture:
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32-rust --bin dcpu32-ld
+	DCPU32_RUNTIME="$$("$(GUEST_RUSTC)" --print target-libdir)/../bin/dcpu32-runtime.o" \
+		$(GUEST) rustc $(FLAGS) -p dcpu32-programs --example profile-hot -- -C linker="$(ROOT)/target/release/dcpu32-ld" -C strip=none -C link-arg=--profile-symbols
+	DCPU32_RUNTIME="$$("$(GUEST_RUSTC)" --print target-libdir)/../bin/dcpu32-runtime.o" \
+		$(GUEST) rustc $(FLAGS) -p dcpu32-programs --example profile-latency -- -C linker="$(ROOT)/target/release/dcpu32-ld" -C strip=none -C link-arg=--profile-symbols
+
+.PHONY: bpfprof-symbols-fixture
+bpfprof-symbols-fixture:
+	cargo build --manifest-path ../Cargo.toml --release --locked -p dcpu32-rust --bin dcpu32-ld
+	DCPU32_LLVM_PLUGIN="$$($(GUEST) --backend)" "$(GUEST_RUSTC)" --target $(TARGET) --edition 2021 --crate-type lib --emit=obj -C panic=abort -C opt-level=s -C debuginfo=2 -C force-frame-pointers=yes tests/profile-library.rs -o "$(OUT)/profile-library.o"
+	"$(ROOT)/target/release/dcpu32-ld" --shared --gc-sections --profile-symbols -o "$(OUT)/libhot.so" "$(OUT)/profile-library.o"
+	DCPU32_RUNTIME="$$("$(GUEST_RUSTC)" --print target-libdir)/../bin/dcpu32-runtime.o" \
+		$(GUEST) rustc $(FLAGS) -p dcpu32-programs --example profile-library -- -C linker="$(ROOT)/target/release/dcpu32-ld" -C strip=none -C link-arg=--profile-symbols
+
+bpfprof-check: boot-9p-binaries image-tool emulator bpfprof-fixture bpfprof-symbols-fixture
+	rustc --edition 2021 --test tests/bpfprof-options.rs -o "$(OUT)/bpfprof-options-test"
+	"$(OUT)/bpfprof-options-test"
+	rustc --edition 2021 --test tests/bpfprof-unwind.rs -o "$(OUT)/bpfprof-unwind-test"
+	"$(OUT)/bpfprof-unwind-test"
+	$(GUEST) build $(FLAGS) -p dcpu32-programs --bin bpfprof --bin sh --bin cat --bin echo
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/sh" "$(BINS)/posix-server-9p" "$(OUT)/bpfprof.bin" --archive "$(BINS)/archive-server" --env HOME=/root
+	python3 tests/bpfprof.py "$(EMU)" "$(BINS)" "$(OUT)/bpfprof.bin"
+	python3 tests/bpfprof-symbols.py "$(EMU)" "$(BINS)" "$(OUT)/bpfprof.bin" "$(OUT)/libhot.so"
+
+linux-bpf-check: marker := Linux eBPF ok
 linux-seccomp-check: marker := Linux seccomp ok
 linux-capability-check: marker := Linux capabilities ok
 linux-events-check: marker := linux events ok
@@ -539,6 +566,7 @@ $(LINUX_CHECKS): linux-%-check: boot-9p-binaries image-tool emulator
 	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(BINS)/linux-$*-probe" "$(BINS)/posix-server-9p" "$(OUT)/linux-$*.bin" --archive "$(BINS)/archive-server"
 	"$(EMU)" run "$(OUT)/linux-$*.bin" 90000000 --ram-mib 64 --console --disk-ro "$(OUT)/linux-$*.ustar" < /dev/null > "$(OUT)/linux-$*.log"
 	grep -Fx '$(marker)' "$(OUT)/linux-$*.log"
+	$(if $(filter seccomp,$*),grep -Ex 'seccomp audit tid=[0-9]+ syscall=36 dropped=0' "$(OUT)/linux-$*.log")
 
 .PHONY: linux-netlink-check
 linux-check: linux-netlink-check

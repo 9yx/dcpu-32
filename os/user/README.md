@@ -759,6 +759,8 @@ When `localedef -f` installs an `LC_CTYPE` record, it saves the charmap operand 
 
 A charmap without `<code_set_name>` uses the target encoding selected by `localedef -u`, or UTF-8 by default. To declare multibyte values in a UTF-8 charmap without `-u`, set `<mb_cur_max>` to the required byte width.
 
+The shell image includes the `en_US` and `de_DE` locale sources. Compile and select either profile, for example with `localedef -f UTF-8 -i de_DE /tmp/de_DE.UTF-8` followed by `LOCPATH=/tmp LC_ALL=de_DE.UTF-8 locale -k decimal_point currency_symbol d_fmt`. These profiles supply regional formatting and response patterns, and inherit character classification and byte collation from `C.UTF-8`.
+
 `_POSIX2_LOCALEDEF` in `<unistd.h>`, `sysconf(_SC_2_LOCALEDEF)` and `getconf POSIX2_LOCALEDEF` report the value `202405` for locale creation.
 
 The name in a `copy` statement and names of custom `LC_CTYPE` classes can be written with or without double quotes. For example, `charclass Vowel;"Separator"` declares two classes, and `"Vowel" a;e;i;o;u` assigns members to the first one.

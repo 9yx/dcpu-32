@@ -57,6 +57,11 @@ locale -c LC_COLLATE
 if LC_NUMERIC=invalid locale -k decimal_point; then exit 90; fi
 if locale missing-keyword; then exit 91; fi
 if locale -am; then exit 92; fi
+for profile in en_US de_DE; do
+    localedef -f UTF-8 -i "$profile" "/tmp/$profile.UTF-8"
+    LOCPATH=/tmp LC_ALL="$profile.UTF-8" locale -k charmap d_fmt decimal_point currency_symbol yesexpr
+    LOCPATH=/tmp LC_ALL="$profile.UTF-8" date -u '+%A %B %x %X'
+done
 printf 'locale passed\n'
 """
 expected = """$ sh /checks
@@ -177,6 +182,30 @@ LC_COLLATE
 locale: LC_NUMERIC: unsupported locale
 locale: missing-keyword: unknown category or keyword
 locale: usage: locale [-a|-m] | locale [-ck] name ...
+LC_CTYPE
+LC_COLLATE
+LC_NUMERIC
+LC_MONETARY
+LC_TIME
+LC_MESSAGES
+charmap="UTF-8"
+d_fmt="%m/%d/%Y"
+decimal_point="."
+currency_symbol="$"
+yesexpr="^[yY]"
+Tuesday January 01/02/2024 03:04:05 AM
+LC_CTYPE
+LC_COLLATE
+LC_NUMERIC
+LC_MONETARY
+LC_TIME
+LC_MESSAGES
+charmap="UTF-8"
+d_fmt="%d.%m.%Y"
+decimal_point=","
+currency_symbol="€"
+yesexpr="^[jJ]"
+Dienstag Januar 02.01.2024 03:04:05
 locale passed
 $ exit
 console: stopped
@@ -199,7 +228,7 @@ with TemporaryDirectory() as directory:
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         for directory in (
             "bin", "usr", "usr/lib", "usr/lib/locale", "usr/lib/locale/system-test",
-            "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps", "usr/share/i18n/charmaps/directory",
+            "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps", "usr/share/i18n/charmaps/directory", "usr/share/i18n/locales",
             "locale-catalog", "locale-fallback", "locale-catalog/catalog-test",
             "locale-catalog/duplicate", "locale-fallback/duplicate", "locale-catalog/invalid!",
             "locale-catalog/empty", "locale-catalog/corrupt", "locale-catalog/shadowed",
@@ -210,6 +239,9 @@ with TemporaryDirectory() as directory:
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         charmap = "usr/share/i18n/charmaps/US-ASCII"
         add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
+        for profile in ("en_US", "de_DE"):
+            source = f"usr/share/i18n/locales/{profile}"
+            add(archive, source, (Path(__file__).resolve().parents[1] / "rootfs" / source).read_bytes())
         messages = b"DCPU32-LOCALE\x01M^[sS]\0^[nN]\0"
         for directory in ("usr/lib/locale/system-test", "locale-catalog/catalog-test",
                           "locale-catalog/duplicate", "locale-fallback/duplicate",
@@ -224,7 +256,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "850000000", "--ram-mib", "16",
+            [emulator, "run", image, "1200000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
