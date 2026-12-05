@@ -707,8 +707,8 @@ fn send_registered_destroy(thread: &mut Thread<'_>, queue: (u32, i32), hwnd: u32
     let _ = close(fd);
 }
 
-fn read_destroy_scope(fd: i32) -> Option<([u32; dcpu32_win_user::pmwin::WINDOW_CAPACITY], usize)> {
-    let scope = super::read_record::<{wire::DESTROY_SCOPE_BYTES}>(fd)?;
+fn read_window_scope(fd: i32) -> Option<([u32; dcpu32_win_user::pmwin::WINDOW_CAPACITY], usize)> {
+    let scope = super::read_record::<{wire::WINDOW_SCOPE_BYTES}>(fd)?;
     let (header, handles) = scope.split_first_chunk::<4>()?;
     let len = u32::from_le_bytes(*header) as usize;
     let mut windows = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
@@ -728,7 +728,7 @@ fn notify_remote_destroy(thread: &mut Thread<'_>, queue: (u32, i32), window: u32
 pub(super) fn notify_queue_destroy(thread: &mut Thread<'_>, queue: (u32, i32)) {
     let request = wire::window_request(0, 0, wire::PREPARE_QUEUE_DESTROY, 0);
     if write_record(queue.1, &request).is_err() { return; }
-    let Some((windows, count)) = read_destroy_scope(queue.1) else {
+    let Some((windows, count)) = read_window_scope(queue.1) else {
         let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, wire::WHOLE_QUEUE_SCOPE));
         return;
     };
@@ -745,7 +745,7 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     let prepare = wire::window_request(0, 0, wire::PREPARE_WINDOW_DESTROY, hwnd);
     if write_record(queue.1, &prepare).is_err() { return false; }
     let cancel = || { let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, hwnd)); };
-    let Some((windows, count)) = read_destroy_scope(queue.1) else {
+    let Some((windows, count)) = read_window_scope(queue.1) else {
         cancel();
         return false;
     };
@@ -1244,6 +1244,26 @@ pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, outpu
     let Some(bounds) = damage_rect(fd, hwnd, wire::QUERY_DAMAGE) else { return 0; };
     *output = bounds;
     u32::from(bounds.left < bounds.right && bounds.bottom < bounds.top)
+}
+
+pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let root = session_window(hwnd);
+    let request = wire::window_request(0, 0, wire::WINDOW_UPDATE_SCOPE, root);
+    if write_record(queue.1, &request).is_err() { return 0; }
+    let Some((windows, count)) = read_window_scope(queue.1) else { return 0; };
+    let mut painted = false;
+    for &window in &windows[..count] {
+        if queue_descriptor(thread) != Some(queue) { break; }
+        let Some(proc) = thread.window_proc(window) else { continue; };
+        // A preceding window procedure may have changed damage or window ancestry.
+        let request = wire::window_relation(wire::WINDOW_UPDATE_TARGET, window, root);
+        if queue_reply(queue.1, &request) == Some(1) {
+            proc(thread, window, u32::from(wire::WM_PAINT), 0, 0);
+            painted = true;
+        }
+    }
+    u32::from(painted)
 }
 
 fn damage_rect(fd: i32, hwnd: u32, operation: u32) -> Option<RectL> {

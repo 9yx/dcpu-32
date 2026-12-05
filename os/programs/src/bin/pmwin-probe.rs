@@ -44,6 +44,8 @@ static BATCH_QUERY_POSITION: AtomicUsize = AtomicUsize::new(0);
 static BATCH_OTHER_X: AtomicU32 = AtomicU32::new(0);
 static REPARENT_DESTROY_TARGET: AtomicU32 = AtomicU32::new(0);
 static REPARENT_DESTROY_THREAD: AtomicU32 = AtomicU32::new(0);
+static UPDATE_PAINT_TRACE: AtomicU32 = AtomicU32::new(0);
+static UPDATE_VALIDATE: AtomicUsize = AtomicUsize::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_TRACE: AtomicU32 = AtomicU32::new(0);
@@ -1242,6 +1244,7 @@ fn check_window_state(
     check_dialog_item_enum(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, u32::from(id), 0))?;
     check_mult_window_pos(&entry, thread, hab, destroy, |thread, parent, id| new_window(thread, parent, id, 0))?;
     check_window_reparent(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, id, 0))?;
+    check_update_window(&entry, thread, root, child, grandchild, invalidate, validate)?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -1665,6 +1668,87 @@ fn check_window_reparent(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+extern "C" fn update_probe_proc(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    if message != WM_PAINT { return window_proc(thread, hwnd, message, first, second); }
+    let delivery = (hwnd & 0x7f) | if thread.in_send_message() { 0x80 } else { 0 };
+    UPDATE_PAINT_TRACE.store((UPDATE_PAINT_TRACE.load(Relaxed) << 8) | delivery, Relaxed);
+    let address = UPDATE_VALIDATE.load(Relaxed);
+    if address != 0 {
+        let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+            unsafe { core::mem::transmute(address) };
+        validate(thread, hwnd, None, 0);
+    }
+    0
+}
+
+fn check_update_window(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    root: u32, child: u32, grandchild: u32,
+    invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
+    validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
+) -> Result<(), u32> {
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let style: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let set_bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
+    let query_update: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    const WS_CLIPCHILDREN: u32 = 0x2000_0000;
+    let original = [root, child].map(|hwnd| (hwnd, style(thread, hwnd, -2)));
+    for (hwnd, _) in original {
+        if set_bits(thread, hwnd, -2, 0, WS_CLIPCHILDREN) != 1 { return Err(line!()); }
+    }
+    for hwnd in [root, child, grandchild] {
+        if subclass(hwnd, Some(update_probe_proc)).is_none() { return Err(line!()); }
+    }
+    if validate(thread, root, None, 1) != 1 || invalidate(thread, root, None, 1) != 1 {
+        return Err(line!());
+    }
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    UPDATE_VALIDATE.store(0, Relaxed);
+    if update(thread, child) != 0 { return Err(line!()); }
+    if update(thread, root) != 1 { return Err(line!()); }
+    if UPDATE_PAINT_TRACE.load(Relaxed) != (root & 0x7f) { return Err(line!()); }
+    UPDATE_VALIDATE.store(validate as usize, Relaxed);
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    let order = ((root & 0x7f) << 16) | ((child & 0x7f) << 8) | (grandchild & 0x7f);
+    if update(thread, root) != 1 { return Err(line!()); }
+    if UPDATE_PAINT_TRACE.load(Relaxed) != order { return Err(line!()); }
+    if update(thread, root) != 0 || update(thread, HWND_OBJECT) != 0 || update(thread, 0) != 0 {
+        return Err(line!());
+    }
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    if invalidate(thread, child, None, 0) != 1 || update(thread, root) != 1
+        || UPDATE_PAINT_TRACE.load(Relaxed) != (child & 0x7f)
+    {
+        return Err(line!());
+    }
+    for (hwnd, previous) in original {
+        if set_bits(thread, hwnd, -2, previous & WS_CLIPCHILDREN, WS_CLIPCHILDREN) != 1 {
+            return Err(line!());
+        }
+    }
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    let mut bounds = RectL::EMPTY;
+    if style(thread, root, -2) & WS_CLIPCHILDREN == 0
+        || invalidate(thread, root, None, 1) != 1 || update(thread, child) != 1
+        || UPDATE_PAINT_TRACE.load(Relaxed) != (order & 0xffff)
+        || query_update(thread, root, Some(&mut bounds)) != 1
+        || validate(thread, root, None, 1) != 1
+    {
+        return Err(line!());
+    }
+    for hwnd in [root, child, grandchild] { subclass(hwnd, Some(window_proc)); }
+    UPDATE_VALIDATE.store(0, Relaxed);
     Ok(())
 }
 

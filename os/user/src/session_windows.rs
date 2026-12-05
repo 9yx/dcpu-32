@@ -279,6 +279,7 @@ pub(crate) struct PmSurfacePlacement {
 pub(crate) const PM_HWND: u32 = 1 << 31;
 const PM_VISIBLE: u32 = 1 << 31;
 const PM_DISABLED: u32 = 1 << 30;
+const PM_CLIP_CHILDREN: u32 = 1 << 29;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
     let bounds = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
@@ -1119,6 +1120,27 @@ impl SessionWindows {
 
     pub(crate) fn pm_damage(&self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
         Ok(self.pm_window(hwnd).ok_or(ENOENT)?.damage)
+    }
+
+    pub(crate) fn pm_ready_for_update(&self, hwnd: u32, [width, height]: [i32; 2]) -> bool {
+        let Some(window) = self.pm_window(hwnd) else { return false; };
+        let Some([l, b, r, t]) = window.damage.map(|rect| rect.map(i64::from)) else { return false; };
+        let Some(placement) = self.pm_surface_placement(hwnd) else { return false; };
+        let [x, top] = placement.top_left;
+        let y = top - i64::from(window.bounds[3]);
+        let [left, bottom, right, top] = placement.clip;
+        if (l + x).max(left).max(0) >= (r + x).min(right).min(i64::from(width))
+            || (b + y).max(bottom).max(0) >= (t + y).min(top).min(i64::from(height))
+        {
+            return false;
+        }
+        let mut ancestor = window.parent;
+        // A dirty ancestor without WS_CLIPCHILDREN paints first.
+        while let Some(parent) = self.pm_window(ancestor) {
+            if parent.damage.is_some() && parent.style & PM_CLIP_CHILDREN == 0 { return false; }
+            ancestor = parent.parent;
+        }
+        true
     }
 
     pub(crate) fn take_pm_damage(&mut self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {

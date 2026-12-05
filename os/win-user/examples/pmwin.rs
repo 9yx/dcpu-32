@@ -310,6 +310,12 @@ pub extern "C" fn WINQUERYUPDATERECT(thread: &Thread<'_>, hwnd: u32, output: Opt
     unsafe { (DCPU32_PMWIN_QUEUE.query_update_rect)(thread, hwnd, output) }
 }
 
+#[link_section = ".text.os2.53"]
+#[no_mangle]
+pub extern "C" fn WINUPDATEWINDOW(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.update_window)(thread, hwnd) }
+}
+
 #[link_section = ".text.os2.68"]
 #[no_mangle]
 pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

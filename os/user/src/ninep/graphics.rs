@@ -1818,6 +1818,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.windows.validate_pm(window, range[0] != 0)?;
                         return Ok(record.len());
                     }
+                    pm_queue::WINDOW_UPDATE_SCOPE if range == [0; 4] => {
+                        if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::UpdateScope(window));
+                        return Ok(record.len());
+                    }
+                    pm_queue::WINDOW_UPDATE_TARGET => {
+                        let root = u32::from_le_bytes(range);
+                        let ready = self.windows.pm_queue(window) == Some(queue)
+                            && self.windows.pm_in_subtree(root, window)
+                            && self.windows.pm_ready_for_update(window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+                        self.pm_queues.set_reply(queue, u32::from(ready));
+                        return Ok(record.len());
+                    }
                     pm_queue::QUERY_DAMAGE | pm_queue::TAKE_DAMAGE if range == [0; 4] => {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         let bounds = if operation == pm_queue::TAKE_DAMAGE {
@@ -3239,18 +3252,19 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(request) = self.pm_queues.take_window_reply(handle, output.len())? {
                     return match request {
-                        pm_queue::WindowReply::DestroyScope(root) => {
-                            let windows = if root == pm_queue::WHOLE_QUEUE_SCOPE {
+                        pm_queue::WindowReply::DestroyScope(root) | pm_queue::WindowReply::UpdateScope(root) => {
+                            let windows = if matches!(request, pm_queue::WindowReply::DestroyScope(pm_queue::WHOLE_QUEUE_SCOPE)) {
                                 self.windows.pm_queue_scope(handle)
                             } else {
                                 let mut children = self.windows.pm_window_snapshot(root, true)?;
-                                children.rotate_right(1);
-                                children[0] = root;
+                                if root != 1 {
+                                    children.rotate_right(1);
+                                    children[0] = root;
+                                }
                                 children
                             };
-                            // The scope may shrink if another queue drops during destruction.
                             let count = windows.iter().take_while(|&&hwnd| hwnd != 0).count();
-                            let reply = &mut output[..pm_queue::DESTROY_SCOPE_BYTES];
+                            let reply = &mut output[..pm_queue::WINDOW_SCOPE_BYTES];
                             reply.fill(0);
                             reply[..4].copy_from_slice(&(count as u32).to_le_bytes());
                             for (field, hwnd) in reply[4..].as_chunks_mut::<4>().0.iter_mut().zip(windows) {
@@ -7528,6 +7542,61 @@ mod tests {
     }
 
     #[test]
+    fn pmqueue_window_update_rechecks_damage_and_ownership_between_callbacks() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let owner = export.open_io(node, O_RDWR, 10).unwrap();
+        let foreign = export.open_io(node, O_RDWR, 20).unwrap();
+        let mut reply = [0; 4];
+        export.write(owner, 0, &pm_queue::bind(5, 2)).unwrap();
+        export.read(owner, 0, &mut reply).unwrap();
+        let queue = u32::from_le_bytes(reply);
+        export.write(foreign, 0, &pm_queue::bind(6, 2)).unwrap();
+        export.read(foreign, 0, &mut reply).unwrap();
+        let foreign_queue = u32::from_le_bytes(reply);
+        let parent = export.windows.reserve_pm(10, queue, 1, 0).unwrap();
+        let child = export.windows.reserve_pm(10, queue, parent, 12).unwrap();
+        let other = export.windows.reserve_pm(20, foreign_queue, 1, 13).unwrap();
+        export.windows.reparent_pm_window(other, parent, false).unwrap();
+        for hwnd in [parent, child, other] {
+            export.windows.position_pm(hwnd, [0, 0, 20, 20], true, true, 3).unwrap();
+        }
+        let scope = pm_queue::window_request(0, 0, pm_queue::WINDOW_UPDATE_SCOPE, parent);
+        assert_eq!(export.write(foreign, 0, &scope), Err(EPERM));
+        assert_eq!(export.write(owner, 0, &scope), Ok(scope.len()));
+        let mut windows = [0; pm_queue::WINDOW_SCOPE_BYTES];
+        assert_eq!(export.read(owner, 0, &mut windows), Ok(windows.len()));
+        let fields = windows.as_chunks::<4>().0;
+        assert_eq!([fields[0], fields[1], fields[2], fields[3]].map(u32::from_le_bytes), [3, parent, other, child]);
+
+        let mut ready = |export: &mut GraphicsExport<'_, Probe<'_>>, hwnd| {
+            let request = pm_queue::window_relation(pm_queue::WINDOW_UPDATE_TARGET, hwnd, parent);
+            assert_eq!(export.write(owner, 0, &request), Ok(request.len()));
+            assert_eq!(export.read(owner, 0, &mut reply), Ok(4));
+            u32::from_le_bytes(reply)
+        };
+        assert_eq!(ready(&mut export, parent), 1);
+        assert_eq!(ready(&mut export, child), 0);
+        export.windows.set_pm_data(10, parent, -2, 4, 0xa000_0000).unwrap();
+        assert_eq!(ready(&mut export, child), 1);
+        export.windows.set_pm_data(10, parent, -2, 4, 0x8000_0000).unwrap();
+        export.windows.validate_pm(parent, false).unwrap();
+        assert_eq!(ready(&mut export, child), 1);
+        assert_eq!(ready(&mut export, other), 0);
+        export.windows.position_pm(child, [21, 0, 20, 20], true, false, 0).unwrap();
+        assert_eq!(ready(&mut export, child), 0);
+        export.windows.position_pm(parent, [HGC_WIDTH as i32, 0, 40, 20], true, false, 0).unwrap();
+        export.windows.validate_pm(parent, false).unwrap();
+        assert_eq!(ready(&mut export, child), 0);
+        export.windows.reparent_pm_window(child, 1, false).unwrap();
+        assert_eq!(ready(&mut export, child), 0);
+    }
+
+    #[test]
     fn pmqueue_waits_for_locked_descendants_and_reaps_process_locks() {
         let visible = Cell::new((0, 0));
         let enabled = Cell::new(false);
@@ -7554,7 +7623,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(reply), child);
         let prepare = pm_queue::window_request(0, 0, pm_queue::PREPARE_WINDOW_DESTROY, parent);
         export.write(owner, 0, &prepare).unwrap();
-        let mut scope = [0; pm_queue::DESTROY_SCOPE_BYTES];
+        let mut scope = [0; pm_queue::WINDOW_SCOPE_BYTES];
         assert_eq!(export.read(owner, 0, &mut scope), Ok(scope.len()));
         assert_eq!(export.write(other, 0, &lock), Ok(lock.len()));
         assert_eq!(export.read(other, 0, &mut reply), Ok(4));

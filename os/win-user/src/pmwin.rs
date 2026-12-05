@@ -343,6 +343,7 @@ pub struct QueueApi {
     pub invalidate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     pub validate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     pub query_update_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
+    pub update_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub begin_paint: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32,
     pub end_paint: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32,
     pub is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,

@@ -93,8 +93,10 @@ pub const SET_WINDOW_PARENT: u32 = 81;
 pub const PREPARE_WINDOW_DESTROY: u32 = 82;
 pub const NOTIFY_WINDOW_DESTROY: u32 = 83;
 pub const PREPARE_QUEUE_DESTROY: u32 = 84;
+pub const WINDOW_UPDATE_SCOPE: u32 = 85;
+pub const WINDOW_UPDATE_TARGET: u32 = 86;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
-pub const DESTROY_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
+pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
@@ -364,6 +366,7 @@ pub(super) enum WindowReply {
     ChildIds { parent: u32, first: u16, last: u16 },
     ClassName(u32),
     DestroyScope(u32),
+    UpdateScope(u32),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
 
@@ -376,7 +379,7 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
-            Self::Window(WindowReply::DestroyScope(_)) => DESTROY_SCOPE_BYTES,
+            Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_)) => WINDOW_SCOPE_BYTES,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
             Self::KeyStateTable => KEY_STATE_BYTES,
