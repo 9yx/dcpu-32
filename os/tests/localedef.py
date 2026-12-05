@@ -448,9 +448,11 @@ echo ifs-characters-ok
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
                          b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
-        add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;2\nEND LC_NUMERIC\n')
+        add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
-        add("money", b'LC_MONETARY\nint_curr_symbol "USD "\ncurrency_symbol "T$"\n'
+        add("money", b'comment_char $\nescape_char /\nLC_MONETARY\n'
+                     b'$ comment ending in /\nint_curr_symbol "USD/\n "\n'
+                     b'currency_symbol "T/\n$/\n"\n'
                      b'mon_decimal_point ":"\nmon_thousands_sep "."\nmon_grouping 3;-1\n'
                      b'negative_sign "~"\nfrac_digits 2\nint_frac_digits 3\nn_sign_posn 4\nEND LC_MONETARY\n')
         add("money-invalid", b'LC_MONETARY\nn_sign_posn 5\nEND LC_MONETARY\n')

@@ -1,6 +1,6 @@
 //! Read supported category sections from a POSIX locale source.
 
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use super::{charmap_file::Symbols, collate_source, ctype_source};
 use dcpu32_user::encoding::conversion::LocaleCodeset;
 use core::ops::RangeInclusive;
@@ -27,8 +27,9 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodes
     let mut escape = b'\\';
     let mut definitions = Vec::new();
     let mut categories = Vec::new();
-    let mut lines = text.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii);
+    let mut lines = text.split_inclusive(|&byte| byte == b'\n');
     while let Some(line) = lines.next() {
+        let line = line.trim_ascii();
         if line.is_empty() || line[0] == comment {
             continue;
         }
@@ -85,16 +86,8 @@ fn section<'a>(
     let mut copied = false;
 
     loop {
-        let mut line = lines.next().ok_or(b"incomplete locale category".as_slice())?;
-        let mut continued = Vec::new();
-        while active == TIME_CATEGORY && continues(line, escape, comment) {
-            continued.extend_from_slice(&line[..line.len() - 1]);
-            line = lines.next().ok_or(b"unfinished line continuation".as_slice())?;
-        }
-        if !continued.is_empty() {
-            continued.extend_from_slice(line);
-            line = &continued;
-        }
+        let logical = logical_line(lines, escape, comment, b"incomplete locale category")?;
+        let line = logical.trim_ascii();
         if line.is_empty() || line[0] == comment {
             continue;
         }
@@ -225,11 +218,39 @@ pub(super) fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
     tail.split(|&byte| byte == comment).next().unwrap_or_default().trim_ascii()
 }
 
-pub(super) fn continues(line: &[u8], escape: u8, comment: u8) -> bool {
+pub(super) fn logical_line<'a>(
+    lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8, missing: &'static [u8],
+) -> Result<Cow<'a, [u8]>, &'static [u8]> {
+    let mut logical = None::<Vec<u8>>;
     let mut quoted = false;
+    loop {
+        let physical = lines.next().ok_or(if logical.is_some() {
+            b"unfinished line continuation".as_slice()
+        } else {
+            missing
+        })?;
+        let mut line = physical.strip_suffix(b"\n").unwrap_or(physical);
+        if line.len() != physical.len() {
+            line = line.strip_suffix(b"\r").unwrap_or(line);
+            if continues(line, escape, comment, &mut quoted) {
+                logical.get_or_insert_with(Vec::new).extend_from_slice(&line[..line.len() - 1]);
+                continue;
+            }
+        }
+        return Ok(match logical {
+            Some(mut bytes) => {
+                bytes.extend_from_slice(line);
+                Cow::Owned(bytes)
+            }
+            None => Cow::Borrowed(line),
+        });
+    }
+}
+
+fn continues(line: &[u8], escape: u8, comment: u8, quoted: &mut bool) -> bool {
     let mut bytes = line.iter().copied();
     while let Some(byte) = bytes.next() {
-        if byte == comment && !quoted {
+        if byte == comment && !*quoted {
             return false;
         }
         if byte == escape {
@@ -237,7 +258,7 @@ pub(super) fn continues(line: &[u8], escape: u8, comment: u8) -> bool {
                 return true;
             }
         } else if byte == b'"' {
-            quoted = !quoted;
+            *quoted = !*quoted;
         }
     }
     false

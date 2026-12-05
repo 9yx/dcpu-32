@@ -9,7 +9,7 @@ use dcpu32_user::{
 
 use super::{
     charmap_file::{Symbols, encoded_bytes},
-    source::{continues, keyword, quoted, uncomment, unicode_name},
+    source::{keyword, logical_line, quoted, uncomment, unicode_name},
 };
 
 type Error = &'static [u8];
@@ -34,16 +34,8 @@ pub(super) fn parse<'a>(
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
     loop {
-        let mut line = lines.next().ok_or(b"incomplete LC_CTYPE category".as_slice())?;
-        let mut joined = Vec::new();
-        while continues(line, escape, comment) {
-            joined.extend_from_slice(&line[..line.len() - 1]);
-            line = lines.next().ok_or(b"unfinished line continuation".as_slice())?;
-        }
-        if !joined.is_empty() {
-            joined.extend_from_slice(line);
-            line = &joined;
-        }
+        let logical = logical_line(lines, escape, comment, b"incomplete LC_CTYPE category")?;
+        let line = logical.trim_ascii();
         if line.is_empty() || line[0] == comment { continue; }
         let (key, tail) = keyword(line, comment);
         if key == b"END" {

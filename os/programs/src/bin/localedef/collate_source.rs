@@ -8,7 +8,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::Symbols,
     ctype_source::character,
-    source::{continues, keyword, quoted, quoted_symbols, uncomment, unicode_name},
+    source::{keyword, logical_line, quoted, quoted_symbols, uncomment, unicode_name},
 };
 
 type Error = &'static [u8];
@@ -53,16 +53,8 @@ pub(super) fn parse<'a>(
     let mut finished = false;
 
     loop {
-        let mut line = lines.next().ok_or(b"incomplete LC_COLLATE category".as_slice())?;
-        let mut continued = Vec::new();
-        while continues(line, escape, comment) {
-            continued.extend_from_slice(&line[..line.len() - 1]);
-            line = lines.next().ok_or(b"unfinished line continuation".as_slice())?;
-        }
-        if !continued.is_empty() {
-            continued.extend_from_slice(line);
-            line = &continued;
-        }
+        let logical = logical_line(lines, escape, comment, b"incomplete LC_COLLATE category")?;
+        let line = logical.trim_ascii();
         let (key, tail) = keyword(line, comment);
         if key.is_empty() { continue; }
         if key == b"END" && uncomment(tail, comment) == COLLATE_CATEGORY && finished {
