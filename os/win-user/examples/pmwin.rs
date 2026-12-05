@@ -506,6 +506,12 @@ pub extern "C" fn WINENUMCLIPBRDFMTS(thread: &Thread<'_>, anchor: u32, last: u16
     unsafe { (DCPU32_PMWIN_QUEUE.enum_clipboard_formats)(thread, anchor, last) }
 }
 
+#[link_section = ".text.os2.119"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCLIPBRDFMTINFO(thread: &Thread<'_>, anchor: u32, format: u16, flags: Option<&mut u16>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_format_info)(thread, anchor, format, flags) }
+}
+
 #[link_section = ".text.os2.113"]
 #[no_mangle]
 pub extern "C" fn WINEMPTYCLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {

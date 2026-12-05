@@ -81,10 +81,29 @@ pub(super) extern "C" fn close_clipboard(thread: &mut Thread<'_>, _anchor: u32) 
     u32::from(closed)
 }
 
+fn query_format(thread: &Thread<'_>, command: ClipboardCommand, format: u16) -> Option<u16> {
+    let request = request(command, u32::from(format));
+    let value = if let Some(fd) = owner().and_then(|owner| thread.clipboard_descriptor(owner)) {
+        queue_reply(fd, &request)
+    } else {
+        let fd = open(wire::CLIPBOARD_PATH, O_RDWR | O_CLOEXEC).ok()?;
+        let value = queue_reply(fd, &request);
+        let _ = close(fd);
+        value
+    }?;
+    u16::try_from(value).ok()
+}
+
 pub(super) extern "C" fn enum_formats(thread: &Thread<'_>, _anchor: u32, last: u16) -> u16 {
-    let Some(descriptor) = owner().and_then(|owner| thread.clipboard_descriptor(owner)) else { return 0; };
-    queue_reply(descriptor, &request(ClipboardCommand::Next, u32::from(last)))
-        .and_then(|format| u16::try_from(format).ok()).unwrap_or_default()
+    query_format(thread, ClipboardCommand::Next, last).unwrap_or_default()
+}
+
+pub(super) extern "C" fn query_format_info(
+    thread: &Thread<'_>, _anchor: u32, format: u16, flags: Option<&mut u16>,
+) -> u32 {
+    let Some(info) = query_format(thread, ClipboardCommand::PmFormatInfo, format) else { return 0; };
+    if let Some(flags) = flags { *flags = info; }
+    1
 }
 
 fn empty_with_lease(thread: &mut Thread<'_>, lease: u32) -> Result<(), u32> {

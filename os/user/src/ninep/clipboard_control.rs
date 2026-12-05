@@ -24,12 +24,14 @@ pub enum ClipboardCommand {
     Render = 8,
     OpenPm = 9,
     ClosePm = 10,
+    PmFormatInfo = 11,
 }
 
 #[derive(Clone, Copy)]
 enum Reply {
     None,
     Number(u32),
+    PmQuery(u32),
     Data(u32),
 }
 
@@ -155,10 +157,22 @@ impl<'a> ClipboardControl<'a> {
         let index = usize::from(slot);
         let stream = self.streams[index].as_mut().ok_or(EBADF)?;
         if stream.offset != offset { return Err(EINVAL); }
-        if stream.lease.is_some() && input.first() == Some(&(ClipboardCommand::Next as u8)) {
-            return self.write(slot, offset, input, |_, _| false);
-        }
         let (&verb, body) = input.split_first().ok_or(EINVAL)?;
+        if matches!(verb, v if v == ClipboardCommand::PmFormatInfo as u8 || v == ClipboardCommand::Next as u8) {
+            if body.len() != 4 || stream.process.is_none() || stream.waiting_pm.is_some() {
+                return Err(EINVAL);
+            }
+            let format = u16::try_from(word(body)).map_err(|_| EINVAL)?;
+            let value = if verb == ClipboardCommand::PmFormatInfo as u8 {
+                self.clipboard.pm_format_info(format).map_or(u32::MAX, u32::from)
+            } else {
+                u32::from(self.clipboard.next_pm_format(format))
+            };
+            stream.offset = offset.checked_add(input.len() as u64).ok_or(EOVERFLOW)?;
+            stream.reply_start = stream.offset;
+            stream.reply = Reply::PmQuery(value);
+            return Ok(input.len());
+        }
         if verb != ClipboardCommand::OpenPm as u8 || body.len() != 4
             || stream.lease.is_some() || stream.waiting_pm.is_some() || stream.process.is_none()
         {
@@ -181,7 +195,8 @@ impl<'a> ClipboardControl<'a> {
             });
             return Ok(i64::from(ready) * 4);
         }
-        let ready = self.open_lease() == stream.lease && stream.lease.is_some() && matches!(stream.reply, Reply::Number(_));
+        let ready = matches!(stream.reply, Reply::PmQuery(_))
+            || self.open_lease() == stream.lease && stream.lease.is_some() && matches!(stream.reply, Reply::Number(_));
         Ok(if ready { 4u64.saturating_sub(stream.offset - stream.reply_start) as i64 } else { 0 })
     }
 
@@ -505,14 +520,17 @@ impl<'a> ClipboardControl<'a> {
             stream.reply = Reply::Number(lease);
         }
         let stream = self.streams[index].as_mut().unwrap();
-        let state = self.opened.as_ref().filter(|state| Some(state.lease) == stream.lease).ok_or(EBADF)?;
-        if stream.offset != offset || state.window.is_none() {
-            return Err(EINVAL);
+        if stream.offset != offset { return Err(EINVAL); }
+        if matches!(stream.reply, Reply::PmQuery(_)) {
+            stream.process.ok_or(EBADF)?;
+        } else {
+            let state = self.opened.as_ref().filter(|state| Some(state.lease) == stream.lease).ok_or(EBADF)?;
+            if state.window.is_none() { return Err(EINVAL); }
         }
         let position = usize::try_from(offset - stream.reply_start).map_err(|_| EOVERFLOW)?;
         let count = match stream.reply {
             Reply::None => 0,
-            Reply::Number(value) => copy_at(&value.to_le_bytes(), position, output),
+            Reply::Number(value) | Reply::PmQuery(value) => copy_at(&value.to_le_bytes(), position, output),
             Reply::Data(format) => {
                 let data = self.clipboard.data(format)?;
                 let header = (data.len() as u32).to_le_bytes();

@@ -3,6 +3,17 @@ use crate::{session_windows::MAX_WINDOWS, EAGAIN, EINVAL, ENOENT, ENOSPC};
 const FORMATS: usize = 32;
 pub const CF_OWNERDISPLAY: u32 = 0x80;
 
+const SHARED_PM_FORMATS: [u32; 6] = [1, 2, 0x81, 0x82, 3, 0x83];
+const CFI_HANDLE: u16 = 0x0200;
+const CFI_POINTER: u16 = 0x0400;
+
+fn pm_format(format: u32) -> Option<u16> {
+    if let Some(index) = SHARED_PM_FORMATS.iter().position(|&shared| shared == format) {
+        return Some((index + 1) as u16);
+    }
+    u16::try_from(format).ok().filter(|&id| id > 6 && id != CF_OWNERDISPLAY as u16)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClipboardOwner {
     pub process: u32,
@@ -291,6 +302,20 @@ impl<'a> Clipboard<'a> {
         next.map_or(0, |entry| entry.format)
     }
 
+    pub(crate) fn next_pm_format(&self, previous: u16) -> u16 {
+        let mut formats = self.entries[..self.count].iter().filter_map(|entry| pm_format(entry.format));
+        if previous == 0 {
+            formats.next()
+        } else {
+            formats.skip_while(|&format| format != previous).nth(1)
+        }.unwrap_or_default()
+    }
+
+    pub(crate) fn pm_format_info(&self, format: u16) -> Option<u16> {
+        self.entries[..self.count].iter().any(|entry| pm_format(entry.format) == Some(format))
+            .then_some(if matches!(format, 2 | 4 | 5 | 6) { CFI_HANDLE } else { CFI_POINTER })
+    }
+
     pub(crate) fn data(&self, format: u32) -> Result<&[u8], u32> {
         let entry = self.entries[self.index(format).ok_or(ENOENT)?];
         if entry.deferred {
@@ -380,6 +405,28 @@ impl<'a> Clipboard<'a> {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+
+    #[test]
+    fn os2_and_win32_agree_on_clipboard_data_with_different_format_ids() {
+        let mut committed = [0; 8];
+        let mut staging = [0; 8];
+        let mut clipboard = Clipboard::new(&mut committed, &mut staging);
+        for id in [1, 3, 13, 0x81, 0xc123] {
+            clipboard.begin(id, 1).unwrap();
+            clipboard.upload(&[1]).unwrap();
+        }
+        assert_eq!(clipboard.next_pm_format(0), 1);
+        assert_eq!(clipboard.next_pm_format(1), 5);
+        assert_eq!(clipboard.next_pm_format(5), 13);
+        assert_eq!(clipboard.next_pm_format(13), 3);
+        assert_eq!(clipboard.next_pm_format(3), 0xc123);
+        assert_eq!(clipboard.next_pm_format(0xc123), 0);
+        assert_eq!(clipboard.pm_format_info(1), Some(CFI_POINTER));
+        assert_eq!(clipboard.pm_format_info(5), Some(CFI_HANDLE));
+        assert_eq!(clipboard.pm_format_info(3), Some(CFI_POINTER));
+        assert_eq!(clipboard.pm_format_info(13), Some(CFI_POINTER));
+        assert_eq!(clipboard.pm_format_info(0xc123), Some(CFI_POINTER));
+    }
 
     #[test]
     fn owner_display_expires_when_its_process_resets() {

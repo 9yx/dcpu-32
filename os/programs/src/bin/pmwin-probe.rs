@@ -246,7 +246,31 @@ fn check_clipboard(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Res
     {
         return Err(line!());
     }
-    dcpu32_user::close(reader).map_err(|_| line!())
+    dcpu32_user::close(reader).map_err(|_| line!())?;
+
+    let info: extern "C" fn(&Thread<'_>, u32, u16, Option<&mut u16>) -> u32 =
+        unsafe { core::mem::transmute(entry(119, b"WINQUERYCLIPBRDFMTINFO")?) };
+    let mut flags = u16::MAX;
+    let mut win_clipboard = dcpu32_programs::user_files::open_clipboard(None).map_err(|_| line!())?;
+    win_clipboard.set_clipboard_data(0x81, b"display text\0").map_err(|_| line!())?;
+    if info(&thread, 0, 3, Some(&mut flags)) != 1 || flags != 0x0400
+        || info(&thread, 0, 3, None) != 1 || info(&thread, 0, 0x81, Some(&mut flags)) != 0
+        || flags != 0x0400 || enumerate(&thread, 0, 0) != 3 || enumerate(&thread, 0, 3) != 0
+    {
+        return Err(line!());
+    }
+    drop(win_clipboard);
+    if open(&mut thread, 0) != 1 || enumerate(&thread, 0, 0) != 3 || enumerate(&thread, 0, 3) != 0
+        || info(&thread, 0, 3, Some(&mut flags)) != 1 || flags != 0x0400
+    {
+        return Err(line!());
+    }
+    let empty: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(113, b"WINEMPTYCLIPBRD")?) };
+    if empty(&mut thread, 0) != 1 || close(&mut thread, 0) != 1 || info(&thread, 0, 3, None) != 0 {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 fn check_atoms(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {

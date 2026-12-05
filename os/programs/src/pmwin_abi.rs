@@ -77,6 +77,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     open_clipboard: clipboard::open_clipboard,
     close_clipboard: clipboard::close_clipboard,
     enum_clipboard_formats: clipboard::enum_formats,
+    query_clipboard_format_info: clipboard::query_format_info,
     set_clipboard_owner: window::set_clipboard_owner,
     query_clipboard_owner: window::query_clipboard_owner,
     empty_clipboard: clipboard::empty_clipboard,
