@@ -275,7 +275,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     poll_waiters: u32,
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
-    local_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
+    translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
 }
@@ -352,7 +352,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             poll_waiters: 0,
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
-            local_ids: |_, _, ids| Ok(ids),
+            translate_ids: |_, _, ids| Ok(ids),
             capability_check: |_, _, euid| euid == 0,
             no_new_privs: |_| false,
         }
@@ -496,8 +496,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub const fn with_local_ids(mut self, translate: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>) -> Self {
-        self.local_ids = translate;
+    pub const fn with_translate_ids(mut self, translate: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>) -> Self {
+        self.translate_ids = translate;
         self
     }
 
@@ -1264,7 +1264,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let transfer = &mut self.transfers[endpoint_slot];
         let mut request_context = Request {
             image:&mut process.image,
-            local_ids: self.local_ids,
+            translate_ids: self.translate_ids,
             capability_check: self.capability_check,
             no_new_privs: self.no_new_privs,
             uts: &self.uts,
@@ -2028,7 +2028,7 @@ fn io_description(file: OpenFile) -> u32 {
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
     image:&'a mut Option<Node>,
-    local_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
+    translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
     uts: &'a uts::UtsNamespaces,
@@ -2108,31 +2108,27 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 let group = matches!(op, GETGID | GETEGID);
                 let ids = if group { self.credentials.group } else { self.credentials.user };
                 let effective = matches!(op, GETEUID | GETEGID);
-                (self.local_ids)(caller, if group { 7 } else { 0 }, ids.values())
+                (self.translate_ids)(caller, if group { 7 } else { 0 }, ids.values())
                     .map(|values| values[effective as usize])
             }
             op @ (GETRESUID | GETRESGID) if [header, fd, lo, hi] == [op, 0, 0, 0] => {
                 let identity = if op == GETRESUID { self.credentials.user } else { self.credentials.group };
-                return match (self.local_ids)(caller, if op == GETRESGID { 7 } else { 0 }, identity.values()) {
+                return match (self.translate_ids)(caller, if op == GETRESGID { 7 } else { 0 }, identity.values()) {
                     Ok([real, effective, saved]) => [0, real, effective, saved],
                     Err(error) => [error, 0, 0, 0],
                 };
             }
-            SETRESUID if header == SETRESUID => self.credentials.set_user_ids([fd, lo, hi]).map(|()| 0),
-            SETRESGID if header == SETRESGID => self.credentials.set_group_ids([fd, lo, hi]).map(|()| 0),
-            SETREUID if header == SETREUID && hi == 0 => self.credentials.set_user_pair(fd, lo).map(|()| 0),
-            SETREGID if header == SETREGID && hi == 0 => self.credentials.set_group_pair(fd, lo).map(|()| 0),
+            op @ (SETRESUID | SETRESGID | SETUID | SETEUID | SETGID | SETEGID) if header == op => {
+                self.set_identity(caller, op, [fd, lo, hi]).map(|()| 0)
+            }
+            op @ (SETREUID | SETREGID) if header == op && hi == 0 => {
+                self.set_identity(caller, op, [fd, lo, hi]).map(|()| 0)
+            }
             STARTUP_IDS_MATCH if [header, fd, lo, hi] == [STARTUP_IDS_MATCH, 0, 0, 0] => {
                 Ok(u32::from(self.credentials.startup_ids_match()))
             }
             GETGROUPS if header == GETGROUPS => self.getgroups(caller, hi as usize),
             SETGROUPS if header == SETGROUPS => self.setgroups(caller, hi as usize).map(|()| 0),
-            op @ (SETUID | SETEUID) if header == op => {
-                self.credentials.set_user(fd, op == SETEUID).map(|()| 0)
-            }
-            op @ (SETGID | SETEGID) if header == op => {
-                self.credentials.set_group(fd, op == SETEGID).map(|()| 0)
-            }
             GETRLIMIT if [header, fd, lo, hi] == [GETRLIMIT, RLIMIT_NOFILE as u32, 0, 0] => {
                 let Rlimit { rlim_cur, rlim_max } = self.descriptors.open_limit();
                 return [0, rlim_cur, rlim_max, 0];
@@ -2267,7 +2263,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     _ => Err(EINVAL),
                 };
                 metadata.and_then(|mut value| {
-                    let [uid, gid, _] = (self.local_ids)(caller, 2, [value.st_uid, value.st_gid, 0])?;
+                    let [uid, gid, _] = (self.translate_ids)(caller, 2, [value.st_uid, value.st_gid, 0])?;
                     value.st_uid = uid;
                     value.st_gid = gid;
                     (self.copy_caller)(caller, value.bytes())
@@ -2300,7 +2296,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             FCHDIR if header == FCHDIR => self.fchdir(fd).map(|()| 0),
             FCHMOD if header == FCHMOD => self.fchmod(fd, lo).map(|()| 0),
-            FCHOWN if header == FCHOWN => self.fchown(fd, lo, hi).map(|()| 0),
+            FCHOWN if header == FCHOWN => self.fchown(caller, fd, lo, hi).map(|()| 0),
             FTRUNCATE if header == FTRUNCATE => {
                 let length = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
                 self.ftruncate(fd, length).map(|()| 0)
@@ -2854,9 +2850,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 })
             }
             FCHOWNAT if (header >> 16) & !AT_SYMLINK_NOFOLLOW == 0 => {
+                let [uid, gid] = self.canonical_owners(caller, first, second)?;
                 let policy = if header == op { FinalLink::Follow } else { FinalLink::NoFollow };
                 pathname::with_entry(self.fs, &base, subject, path, policy, |fs, found| {
-                    fs.chown_at(&found, self.credentials, first, second)
+                    fs.chown_at(&found, self.credentials, uid, gid)
                         .map(|()| 0)
                 })
             }
@@ -3142,8 +3139,35 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         self.fs.chmod(node, None, self.credentials, mode)
     }
 
-    fn fchown(&mut self, fd: u32, uid: u32, gid: u32) -> Result<(), u32> {
+    fn set_identity(&mut self, caller: u32, op: u32, [a, b, c]: [u32; 3]) -> Result<(), u32> {
+        let group = matches!(op, SETGID | SETEGID | SETREGID | SETRESGID);
+        let flags = dcpu32_os_abi::process::IDS_TO_CANONICAL | if group { 7 } else { 0 };
+        let ids = match op {
+            SETRESUID | SETRESGID => [a, b, c],
+            SETREUID | SETREGID => [a, b, u32::MAX],
+            _ => [a, u32::MAX, u32::MAX],
+        };
+        let ids = (self.translate_ids)(caller, flags, ids)?;
+        match op {
+            SETRESUID => self.credentials.set_user_ids(ids),
+            SETRESGID => self.credentials.set_group_ids(ids),
+            SETREUID => self.credentials.set_user_pair(ids[0], ids[1]),
+            SETREGID => self.credentials.set_group_pair(ids[0], ids[1]),
+            SETUID | SETEUID => self.credentials.set_user(ids[0], op == SETEUID),
+            SETGID | SETEGID => self.credentials.set_group(ids[0], op == SETEGID),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn canonical_owners(&self, caller: u32, uid: u32, gid: u32) -> Result<[u32; 2], u32> {
+        let flags = dcpu32_os_abi::process::IDS_TO_CANONICAL | 2;
+        let [uid, gid, _] = (self.translate_ids)(caller, flags, [uid, gid, u32::MAX])?;
+        Ok([uid, gid])
+    }
+
+    fn fchown(&mut self, caller: u32, fd: u32, uid: u32, gid: u32) -> Result<(), u32> {
         let node = self.filesystem_node(fd)?;
+        let [uid, gid] = self.canonical_owners(caller, uid, gid)?;
         self.fs.chown(node, None, self.credentials, uid, gid)
     }
 
@@ -3181,7 +3205,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 for (chunk, out) in groups.chunks(3).zip(bytes.chunks_mut(12)) {
                     let mut canonical = [0; 3];
                     canonical[..chunk.len()].copy_from_slice(chunk);
-                    let local = (self.local_ids)(caller, 7, canonical)?;
+                    let local = (self.translate_ids)(caller, 7, canonical)?;
                     for (word, id) in out.chunks_exact_mut(4).zip(local) {
                         word.copy_from_slice(&id.to_le_bytes());
                     }
@@ -3203,8 +3227,14 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let mut bytes = [0; NGROUPS_MAX * 4];
         if size != 0 {
             (self.copy_input)(caller, &mut bytes[..size])?;
-            for (id, word) in groups.iter_mut().zip(bytes[..size].chunks_exact(4)) {
-                *id = u32::from_le_bytes(word.try_into().unwrap());
+            let flags = dcpu32_os_abi::process::IDS_TO_CANONICAL | 7;
+            for (out, chunk) in groups[..size / 4].chunks_mut(3).zip(bytes[..size].chunks(12)) {
+                let mut ids = [u32::MAX; 3];
+                for (id, word) in ids.iter_mut().zip(chunk.chunks_exact(4)) {
+                    *id = u32::from_le_bytes(word.try_into().unwrap());
+                }
+                let canonical = (self.translate_ids)(caller, flags, ids)?;
+                out.copy_from_slice(&canonical[..out.len()]);
             }
         }
         self.credentials.set_groups(&groups[..size / 4])
@@ -4264,7 +4294,7 @@ mod tests {
 
     #[test]
     fn worker_reads_uid_and_gid_in_its_own_namespace() {
-        let mut server = Server::new().with_local_ids(|tid, groups, ids| {
+        let mut server = Server::new().with_translate_ids(|tid, groups, ids| {
             assert_eq!(tid, 3);
             Ok(ids.map(|value| value + if groups == 7 { 100 } else { 200 }))
         });

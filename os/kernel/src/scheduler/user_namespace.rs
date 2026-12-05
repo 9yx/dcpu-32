@@ -81,10 +81,20 @@ impl UserNamespace {
 }
 
 impl Kernel {
-    pub(super) fn local_ids(&self, owner: usize, groups: u32, ids: [u32; 3]) -> Result<[u32; 3], u32> {
-        if groups > 7 { return Err(EINVAL); }
+    pub(super) fn translate_ids(&self, owner: usize, groups: u32, ids: [u32; 3]) -> Result<[u32; 3], u32> {
+        let reverse = dcpu32_os_abi::process::IDS_TO_CANONICAL;
+        if groups & !(reverse | 7) != 0 { return Err(EINVAL); }
         let maps = &self.user_namespaces[self.tasks[owner].user_namespace as usize].maps;
-        Ok(core::array::from_fn(|i| maps[((groups >> i) & 1) as usize].local(ids[i]).unwrap_or(65534)))
+        let mut result = ids;
+        for (i, id) in result.iter_mut().enumerate() {
+            let map = &maps[((groups >> i) & 1) as usize];
+            if groups & reverse == 0 {
+                *id = map.local(*id).unwrap_or(65534);
+            } else if *id != u32::MAX {
+                *id = map.translate(*id, 1, true).ok_or(EINVAL)?;
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn free_user_namespace(&self, caller: usize) -> Result<u8, u32> {
@@ -258,6 +268,20 @@ mod tests {
 
     fn extent(inside: u32, outside: u32, count: u32) -> Extent {
         Extent { inside, outside, count }
+    }
+
+    #[test]
+    fn file_ownership_translates_each_id_in_its_own_map() {
+        let mut kernel = Kernel::new();
+        let mut ns = UserNamespace::child(0, 1000, false, false);
+        ns.maps[0].install(&IdMap::ROOT, &[extent(0, 1000, 8)]).unwrap();
+        ns.maps[1].install(&IdMap::ROOT, &[extent(0, 2000, 8)]).unwrap();
+        kernel.user_namespaces[1] = ns;
+        kernel.tasks[0].user_namespace = 1;
+        let reverse = dcpu32_os_abi::process::IDS_TO_CANONICAL;
+        assert_eq!(kernel.translate_ids(0, reverse | 2, [1, 2, u32::MAX]), Ok([1001, 2002, u32::MAX]));
+        assert_eq!(kernel.translate_ids(0, 2, [1001, 2002, 9]), Ok([1, 2, 65534]));
+        assert_eq!(kernel.translate_ids(0, reverse | 2, [1, 8, u32::MAX]), Err(EINVAL));
     }
 
     #[test]

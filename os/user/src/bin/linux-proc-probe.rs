@@ -132,6 +132,10 @@ fn run() -> i32 {
     }
     file_mapping_identity();
     let file = os::open_mode(b"/tmp/proc-live", O_CREAT | O_RDWR, 0o600).unwrap();
+    os::fchown(file, 1200, 1300).unwrap();
+    os::chown(b"/tmp/proc-live", u32::MAX, 1400).unwrap();
+    let owner = os::fstat(file).unwrap();
+    assert_eq!((owner.st_uid, owner.st_gid), (1200, 1400));
     os::dup2(file, 20).unwrap();
     os::close(file).unwrap();
     os::write(20, b"held").unwrap();
