@@ -146,6 +146,44 @@ pub(super) extern "C" fn alarm(desktop: u32, style: u16) -> u32 {
     desktop_result(&request).unwrap_or_default()
 }
 
+pub(super) extern "C" fn query_sys_color(desktop: u32, index: i32, _reserved: i32) -> i32 {
+    let request = wire::window_relation(wire::QUERY_SYS_COLOR, session_window(desktop), index as u32);
+    desktop_result(&request).unwrap_or(u32::MAX) as i32
+}
+
+pub(super) fn system_colors() -> Option<[u32; wire::SYSTEM_COLOR_COUNT]> {
+    let descriptor = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let request = wire::window_relation(wire::SYS_COLORS_SNAPSHOT, HWND_DESKTOP, 0);
+    let response = queue_record::<{wire::SEND_RESULT_BYTES + wire::SYSTEM_COLOR_BYTES}>(descriptor, &request);
+    let _ = close(descriptor);
+    let response = response?;
+    if response[..8] != [0; 8] { return None; }
+    let colors = response[8..].as_chunks::<4>().0;
+    Some(core::array::from_fn(|i| u32::from_le_bytes(colors[i])))
+}
+
+pub(super) unsafe extern "C" fn set_sys_colors(
+    thread: &mut Thread<'_>, desktop: u32, options: u32, format: u32,
+    first: i32, count: usize, colors: *const i32,
+) -> u32 {
+    if count > isize::MAX as usize / core::mem::size_of::<i32>() || count != 0 && colors.is_null() {
+        return 0;
+    }
+    let colors = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(colors, count) } };
+    let queue = queue_descriptor(thread);
+    let source = queue.map_or(0, |(queue, _)| queue);
+    let mut request = [0xff; wire::SET_SYS_COLORS_BYTES];
+    request[..12].copy_from_slice(&wire::window_relation(wire::SET_SYS_COLORS, session_window(desktop), source));
+    if let Some(update) = wire::SystemColorChange::parse(options, format, first, colors) {
+        update.write((&mut request[12..]).try_into().unwrap());
+    }
+    let Ok(descriptor) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(descriptor, &request)
+        .and_then(|()| super::await_send(thread, queue, descriptor));
+    let _ = close(descriptor);
+    result.unwrap_or_default()
+}
+
 fn public_window(hwnd: u32) -> u32 {
     match hwnd {
         HWND_DESKTOP => DESKTOP_WINDOW,
@@ -738,9 +776,11 @@ pub(super) extern "C" fn begin_paint(
     if !paint_surface_matches(thread, hwnd, paint.presentation_space()) {
         return 0;
     }
+    let Some(colors) = system_colors() else { return 0; };
     let Some(bounds) = paint.begin(queue, hwnd, || damage_rect(fd, hwnd, wire::TAKE_DAMAGE)) else {
         return 0;
     };
+    paint.presentation_space().set_system_colors(colors);
     if let Some(output) = output { *output = bounds; }
     1
 }

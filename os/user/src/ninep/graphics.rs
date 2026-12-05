@@ -21,7 +21,7 @@ use crate::{
     },
     dirent::DT_CHR,
     session_calls::{
-        CallResult, SessionCalls, USER_CALL_BYTES, USER_CLIPBOARD_NAME_MAX, USER_CLIPBOARD_PAINT_MAX,
+        CallResult, SessionCalls, CALL_SLOTS, USER_CALL_BYTES, USER_CLIPBOARD_NAME_MAX, USER_CLIPBOARD_PAINT_MAX,
         USER_CLIPBOARD_PAINT_RESULT_BYTES, USER_CLIPBOARD_RECT_BYTES, USER_CLIPBOARD_SCROLL_BYTES,
         USER_CLIPBOARD_SIZE_BYTES, USER_REPLY_BYTES, USER_RESULT_BYTES,
         USER_CLIENT_TO_SCREEN, USER_ENABLE_WINDOW, USER_SUSPEND_DIALOG_OWNER, USER_RESTORE_DIALOG_OWNER, USER_PREPARE_DIALOG_OWNER, USER_GET_CLASS_NAME, USER_GET_EDIT_LINE, USER_GET_LISTBOX_TEXT, USER_GET_WINDOW_TEXT, USER_GET_WINDOW_TEXT_LENGTH,
@@ -36,7 +36,7 @@ use crate::{
     session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
-    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::SystemValues, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
+    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::{SystemColors, SystemValues}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
     EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -408,6 +408,8 @@ pub struct GraphicsExport<'a, D> {
     double_click_time: u32,
     mouse_button_swap: i32,
     pm_system_values: SystemValues,
+    pm_system_colors: SystemColors,
+    pm_color_notifications: [Option<ColorNotification>; CALL_SLOTS],
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
     removed_system_items: [bool; SYSTEM_MENU_FLAG_COUNT],
@@ -453,6 +455,14 @@ pub struct GraphicsExport<'a, D> {
     input_events: Option<fn(&mut [u8]) -> Result<usize, u32>>,
     audio_output: Option<fn(&[u8]) -> Result<usize, u32>>,
     speaker: Option<fn(u32, u32) -> Result<(), u32>>,
+}
+
+#[derive(Clone, Copy)]
+struct ColorNotification {
+    process: u32,
+    enumeration: u32,
+    source: u32,
+    changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -650,6 +660,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             double_click_time: DEFAULT_DOUBLE_CLICK_TIME,
             mouse_button_swap: 0,
             pm_system_values: SystemValues::new(),
+            pm_system_colors: SystemColors::new(),
+            pm_color_notifications: [None; CALL_SLOTS],
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
             removed_system_items: [false; SYSTEM_MENU_FLAG_COUNT],
@@ -1650,6 +1662,44 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(self.clipboard.as_mut().is_some_and(|clipboard| clipboard.window_destroyed(window)))
     }
 
+    fn set_pm_system_colors(
+        &mut self, slot: u8, source: u32, data: &[u8; pm_queue::SYSTEM_COLOR_BYTES + 4],
+    ) -> Result<(), u32> {
+        if self.session_ended { return Err(EBADF); }
+        let (process, _) = self.calls.sender(slot)?;
+        if source != 0 && self.pm_queues.owner_for_window_request(source)? != process { return Err(EPERM); }
+        self.calls.notify(slot, None, 0)?;
+        let enumeration = self.windows.begin_pm_enumeration(process, 1)?;
+        let changed = self.pm_system_colors.update(data);
+        self.pm_color_notifications[usize::from(slot)] = Some(ColorNotification { process, enumeration, source, changed });
+        self.next_pm_color_notification(slot)
+    }
+
+    fn next_pm_color_notification(&mut self, slot: u8) -> Result<(), u32> {
+        self.calls.consume_immediate_result(slot)?;
+        let batch = self.pm_color_notifications[usize::from(slot)].ok_or(EBADF)?;
+        while let Some(window) = self.windows.next_pm_snapshot_window(
+            batch.process, batch.enumeration, false, |windows, hwnd| {
+                Self::pm_destruction_pending(&self.pm_queues, windows, hwnd)
+            },
+        )? {
+            let Some(queue) = self.windows.pm_queue(window) else { continue; };
+            let Ok(process) = self.pm_queues.bound_process(queue) else { continue; };
+            return self.calls.initiate_pm(slot, batch.source, queue, SessionMessage {
+                process, window, id: u32::from(pm_queue::WM_SYSCOLORCHANGE), wparam: 0, lparam: 0,
+            });
+        }
+        let changed = self.finish_pm_color_notification(slot);
+        self.calls.notify(slot, None, i32::from(changed))
+    }
+
+    fn finish_pm_color_notification(&mut self, slot: u8) -> bool {
+        let Some(batch) = self.pm_color_notifications[usize::from(slot)].take() else { return false; };
+        self.windows.end_pm_enumeration(batch.process, batch.enumeration);
+        self.windows.invalidate_pm_desktop();
+        batch.changed
+    }
+
     fn set_caret_blink_time(&mut self, millis: u32) -> Result<(), u32> {
         self.caret_blink_changed_at = ((self.message_clock)()? / 1_000) as u32;
         self.caret_blink_time = millis;
@@ -2599,10 +2649,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmCall(slot) => {
-                let record = output.get_mut(..pm_queue::SEND_RESULT_BYTES).ok_or(EINVAL)?;
+                if self.pm_color_notifications[usize::from(slot)].is_some() && self.calls.result_size(slot) != 0 {
+                    self.next_pm_color_notification(slot)?;
+                }
                 let CallResult::Returned(errno, result) = self.calls.result(slot)? else { return Err(EINVAL); };
+                let payload = self.calls.reply_payload(slot);
+                let record = output.get_mut(..pm_queue::SEND_RESULT_BYTES + payload.len()).ok_or(EINVAL)?;
                 record[..4].copy_from_slice(&errno.to_le_bytes());
-                record[4..].copy_from_slice(&result.to_le_bytes());
+                record[4..8].copy_from_slice(&result.to_le_bytes());
+                record[8..].copy_from_slice(payload);
                 Ok(record.len())
             }
             GraphicsNode::PmQueueOwner(handle) => {
@@ -2999,6 +3054,17 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
+                if let Ok(request) = <&[u8; pm_queue::SET_SYS_COLORS_BYTES]>::try_from(bytes) {
+                    let (header, data) = request.split_at(12);
+                    let [source, verb, desktop] = *header.as_chunks::<4>().0 else { unreachable!() };
+                    if offset != 0 || u32::from_le_bytes(verb) != pm_queue::SET_SYS_COLORS
+                        || u32::from_le_bytes(desktop) != 1
+                    {
+                        return Err(EINVAL);
+                    }
+                    self.set_pm_system_colors(slot, u32::from_le_bytes(source), data.try_into().unwrap())?;
+                    return Ok(request.len());
+                }
                 if let Ok(request) = <&[u8; 16]>::try_from(bytes) {
                     let [index, verb, desktop, value] = request.as_chunks::<4>().0 else { unreachable!() };
                     if offset != 0 || u32::from_le_bytes(*verb) != pm_queue::SET_SYS_VALUE
@@ -3037,6 +3103,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let [source, verb, window] = request.as_chunks::<4>().0 else { unreachable!() };
                     if offset != 0 { return Err(EINVAL); }
                     match u32::from_le_bytes(*verb) {
+                        pm_queue::QUERY_SYS_COLOR if u32::from_le_bytes(*window) == 1 => {
+                            let index = i32::from_le_bytes(*source);
+                            self.calls.notify(slot, None, self.pm_system_colors.query(index))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::SYS_COLORS_SNAPSHOT if u32::from_le_bytes(*window) == 1 && *source == [0; 4] => {
+                            self.calls.answer_words(slot, SessionMessage::EMPTY, self.pm_system_colors.snapshot())?;
+                            return Ok(request.len());
+                        }
                         pm_queue::QUERY_SYS_VALUE if u32::from_le_bytes(*window) == 1 => {
                             let index = i16::try_from(i32::from_le_bytes(*source)).map_err(|_| EINVAL)?;
                             self.calls.notify(slot, None, self.pm_sys_value(index))?;
@@ -3967,6 +4042,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     self.double_click_time = DEFAULT_DOUBLE_CLICK_TIME;
                     self.mouse_button_swap = 0;
                     self.pm_system_values = SystemValues::new();
+                    self.pm_system_colors = SystemColors::new();
                     self.system_menu_flags.fill(0);
                     self.system_menu_labels.fill(None);
                     self.removed_system_items.fill(false);
@@ -4081,6 +4157,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 self.reap_pm_window_resources();
             }
             GraphicsNode::PmCall(slot) => {
+                self.finish_pm_color_notification(slot);
                 if let Some(clipboard) = self.clipboard.as_mut() { clipboard.cancel_call(slot); }
                 self.calls.close(slot);
             }
@@ -4680,6 +4757,82 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_system_colors_notify_every_desktop_window_before_invalidation() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut create = |process, thread| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            assert_eq!(export.write(fd, 0, &pm_queue::bind(thread, 1)), Ok(8));
+            let mut field = [0; 4];
+            assert_eq!(export.read(fd, 0, &mut field), Ok(4));
+            let queue = u32::from_le_bytes(field);
+            let request = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1);
+            export.write(fd, 0, &request).unwrap();
+            assert_eq!(export.read(fd, 0, &mut field), Ok(4));
+            let hwnd = u32::from_le_bytes(field);
+            let mut position = [0; 32];
+            crate::sysmem::encode(&mut position, &[1, pm_queue::POSITION_WINDOW, hwnd, 0, 0, 8, 8, 3]);
+            export.write(fd, 0, &position).unwrap();
+            export.windows.validate_pm(hwnd, true).unwrap();
+            export.write(fd, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+            (fd, queue, hwnd)
+        };
+        let recipients = [create(30, 2), create(40, 3)];
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 50).unwrap();
+        let mut request = [0; pm_queue::SET_SYS_COLORS_BYTES];
+        request[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::SET_SYS_COLORS, 1, 0));
+        pm_queue::SystemColorChange::parse(0, 2, -15, &[0x123456]).unwrap()
+            .write((&mut request[12..]).try_into().unwrap());
+        export.write(call, 0, &request).unwrap();
+        assert_eq!(export.pm_system_colors.query(-15), 0x123456);
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES];
+        let mut delivered = [0; 2];
+        for (index, window) in delivered.iter_mut().enumerate() {
+            let (fd, _, hwnd) = recipients.iter().copied()
+                .find(|&(_, queue, _)| export.calls.pm_call_pending(queue)).unwrap();
+            let mut message = [0; pm_queue::SEND_BYTES];
+            assert_eq!(export.read(fd, 0, &mut message), Ok(message.len()));
+            let message = SessionMessage::from_bytes(message);
+            assert_eq!((message.window, message.id, message.wparam, message.lparam),
+                (hwnd, u32::from(pm_queue::WM_SYSCOLORCHANGE), 0, 0));
+            *window = hwnd;
+            for (_, _, hwnd) in recipients { assert_eq!(export.windows.pm_damage(hwnd), Ok(None)); }
+            let reply = pm_queue::sent_reply(message.process, 9);
+            assert_eq!(export.write(fd, 0, &reply), Ok(reply.len()));
+            let expected = if index == 0 { Err(EAGAIN) } else { Ok(result.len()) };
+            assert_eq!(export.read(call, 0, &mut result), expected);
+        }
+        assert_ne!(delivered[0], delivered[1]);
+        assert_eq!(result, [0, 0, 0, 0, 1, 0, 0, 0]);
+        for (_, _, hwnd) in recipients {
+            assert_eq!(export.windows.pm_damage(hwnd), Ok(Some([0, 0, 8, 8])));
+        }
+        export.close(call);
+
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 50).unwrap();
+        export.write(call, 0, &request).unwrap();
+        let (gone, _, gone_window) = recipients.iter().copied()
+            .find(|&(_, queue, _)| export.calls.pm_call_pending(queue)).unwrap();
+        export.close(gone);
+        assert_eq!(export.read(call, 0, &mut result), Err(EAGAIN));
+        let (remaining, _, _) = recipients.iter().copied().find(|&(_, _, hwnd)| hwnd != gone_window).unwrap();
+        let mut message = [0; pm_queue::SEND_BYTES];
+        assert_eq!(export.read(remaining, 0, &mut message), Ok(message.len()));
+        let message = SessionMessage::from_bytes(message);
+        let reply = pm_queue::sent_reply(message.process, 0);
+        assert_eq!(export.write(remaining, 0, &reply), Ok(reply.len()));
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(result, [0, 0, 0, 0, 1, 0, 0, 0]);
+        export.close(call);
     }
 
     #[test]

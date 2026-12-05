@@ -105,7 +105,7 @@ pub const USER_WINDOW_RELEASE: u16 = 1;
 pub const USER_REPLY_BYTES: usize = 12;
 pub const USER_RESULT_BYTES: usize = USER_REPLY_BYTES - 4;
 
-const CALL_SLOTS: usize = 16;
+pub(crate) const CALL_SLOTS: usize = 16;
 
 fn returns_text(id: u32) -> bool {
     matches!(id, WM_ASKCBFORMATNAME | USER_GET_WINDOW_TEXT | USER_GET_CLASS_NAME | USER_GET_EDIT_LINE | USER_GET_LISTBOX_TEXT)
@@ -285,6 +285,15 @@ impl<'a> SessionCalls<'a> {
         self.begin(slot, message.into(), state)
     }
 
+    pub(crate) fn consume_immediate_result(&mut self, slot: u8) -> Result<(), u32> {
+        let sender = self.senders[usize::from(slot)].as_mut().ok_or(EBADF)?;
+        if !sender.invocation.is_some_and(|call| matches!(call.state, State::Answered(..))) {
+            return Err(EAGAIN);
+        }
+        sender.invocation = None;
+        Ok(())
+    }
+
     pub(crate) fn replace_local_result(&mut self, slot: u8, value: i32) -> Result<(), u32> {
         let call = self.senders[usize::from(slot)].as_mut().and_then(|sender| sender.invocation.as_mut()).ok_or(EBADF)?;
         let State::Answered(0, result) = &mut call.state else { return Err(EINVAL); };
@@ -292,12 +301,14 @@ impl<'a> SessionCalls<'a> {
         Ok(())
     }
 
-    pub(crate) fn answer_words(
-        &mut self, slot: u8, message: SessionMessage, words: [u32; 2],
+    pub(crate) fn answer_words<const N: usize>(
+        &mut self, slot: u8, message: SessionMessage, words: [u32; N],
     ) -> Result<(), u32> {
         let index = usize::from(slot);
+        let size = core::mem::size_of_val(&words);
+        if size > self.payloads[index].len() { return Err(EINVAL); }
         self.begin(slot, message.into(), State::Answered(0, 0))?;
-        let payload = &mut self.payloads[index][..8];
+        let payload = &mut self.payloads[index][..size];
         for (field, word) in payload.chunks_exact_mut(4).zip(words) {
             field.copy_from_slice(&word.to_le_bytes());
         }
@@ -525,7 +536,7 @@ impl<'a> SessionCalls<'a> {
         }
         if call.payload_length != 0 {
             &self.payloads[index][..call.payload_length]
-        } else if returns_text(call.message.header.id) && call.message.header.wparam != 0 {
+        } else if call.pm.is_none() && returns_text(call.message.header.id) && call.message.header.wparam != 0 {
             b"\0"
         } else {
             &[]

@@ -583,3 +583,19 @@ pub extern "C" fn WINQUERYSYSVALUE(desktop: u32, index: i16) -> i32 {
 pub extern "C" fn WINSETSYSVALUE(desktop: u32, index: i16, value: i32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.set_sys_value)(desktop, index, value) }
 }
+
+/// # Safety
+/// For a nonempty table, colors must point to count readable i32 values.
+#[link_section = ".text.os2.151"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETSYSCOLORS(
+    thread: &mut Thread<'_>, desktop: u32, options: u32, format: u32, first: i32, count: usize, colors: *const i32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_sys_colors)(thread, desktop, options, format, first, count, colors) }
+}
+
+#[link_section = ".text.os2.152"]
+#[no_mangle]
+pub extern "C" fn WINQUERYSYSCOLOR(desktop: u32, index: i32, reserved: i32) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_sys_color)(desktop, index, reserved) }
+}

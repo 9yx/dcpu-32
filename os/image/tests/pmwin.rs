@@ -15,7 +15,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut painted = false;
     let mut child_painted = false;
     // Includes the cross-process system atom test before the window and paint checks.
-    for _ in 0..40_000 {
+    for _ in 0..50_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let surface = b"native PMWIN surface visible\n";

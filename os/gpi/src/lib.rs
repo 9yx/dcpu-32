@@ -303,6 +303,7 @@ enum SurfaceKind {
 }
 
 pub struct Gpi<'a> {
+    system_colors: [u32; color::SYSTEM_COLORS.len()],
     boundary_enabled: bool,
     boundary: Rect,
     erase_before_draw: bool,
@@ -753,6 +754,7 @@ impl<'a> Gpi<'a> {
         let clip = Rect::new(0, 0, extent.x, extent.y);
         let marker_box = surface.default_marker_box();
         Self {
+            system_colors: color::SYSTEM_COLORS,
             page_size: extent,
             page_units: device::PU_PELS,
             coordinate_format: metafile::CoordinateFormat::PcLong,
@@ -852,13 +854,17 @@ impl<'a> Gpi<'a> {
         self.state.char_paint.background = None;
     }
 
+    pub fn set_system_colors(&mut self, colors: [u32; color::SYSTEM_COLORS.len()]) {
+        self.system_colors = colors;
+    }
+
     fn resolve(&self, value: i32) -> GpiResult<Rgb> {
         match value {
             -5 | -1 => Ok(self.surface.nearest(Rgb::BLACK)),
             -4 | -2 => Ok(self.surface.nearest(Rgb::WHITE)),
             -3 if self.surface.printer.is_some() || self.surface.queued_metafile => Ok(self.surface.nearest(Rgb::BLACK)),
             -3 => Ok(self.state.palette[7].nearest),
-            -26..=-10 => Ok(self.surface.nearest(Rgb::from_u32(color::SYSTEM_COLORS[(-10 - value) as usize]))),
+            -26..=-10 => Ok(self.surface.nearest(Rgb::from_u32(self.system_colors[(-10 - value) as usize]))),
             0..=0xffffff if self.state.color_format == color::ColorFormat::Rgb => {
                 Ok(self.surface.nearest(Rgb::from_u32(value as u32)))
             }

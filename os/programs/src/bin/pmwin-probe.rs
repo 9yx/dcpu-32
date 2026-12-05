@@ -43,6 +43,8 @@ type SetClipboardData = unsafe extern "C" fn(&mut Thread<'_>, u32, &mut Clipboar
 type QueryClipboardData = unsafe extern "C" fn(&mut Thread<'_>, u32, u16, ClipboardOutput<'_, '_>) -> u32;
 static SET_CLIPBOARD_DATA: AtomicUsize = AtomicUsize::new(0);
 static RENDERED: AtomicU32 = AtomicU32::new(0);
+static QUERY_SYS_COLOR: AtomicUsize = AtomicUsize::new(0);
+static COLOR_NOTIFICATION: AtomicU32 = AtomicU32::new(0);
 static VIEWER_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
@@ -97,6 +99,14 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             FOCUS_PEER.store(first as u32, Relaxed);
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
+        0x002b if first == 0 && second == 0 => {
+            let address = QUERY_SYS_COLOR.load(Acquire);
+            if address != 0 {
+                let query: extern "C" fn(u32, i32, i32) -> i32 = unsafe { core::mem::transmute(address) };
+                COLOR_NOTIFICATION.store(query(HWND_DESKTOP, -15, 0) as u32, Release);
+            }
             0
         }
         0x0060 if first == 1 && second == 0 => {
@@ -168,6 +178,32 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
 }
 
 type QueryClipboardOwner = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+
+fn check_desktop_colors(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    let set: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, u32, i32, usize, *const i32) -> u32 =
+        unsafe { core::mem::transmute(entry(151, b"WINSETSYSCOLORS")?) };
+    let query: extern "C" fn(u32, i32, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(152, b"WINQUERYSYSCOLOR")?) };
+    QUERY_SYS_COLOR.store(query as usize, Release);
+    let initial = query(HWND_DESKTOP, -15, 0);
+    let changed = 0x123456;
+    let indexed = [-15, 0x654321];
+    if initial != 0xffff3f || query(HWND_OBJECT, -15, 0) != -1 { return Err(line!()); }
+    if unsafe { set(thread, HWND_DESKTOP, 0, 2, -15, 1, &changed) } != 1 { return Err(line!()); }
+    if COLOR_NOTIFICATION.load(Acquire) != changed as u32 { return Err(line!()); }
+    if unsafe { set(thread, DESKTOP_WINDOW, 0, 1, 0, indexed.len(), indexed.as_ptr()) } != 1 { return Err(line!()); }
+    if COLOR_NOTIFICATION.load(Acquire) != indexed[1] as u32 { return Err(line!()); }
+    if unsafe { set(thread, HWND_DESKTOP, 0, 1, 0, 1, indexed.as_ptr()) } != 0 { return Err(line!()); }
+    if query(HWND_DESKTOP, -15, 0) != indexed[1] { return Err(line!()); }
+    if unsafe { set(thread, HWND_DESKTOP, 1, 2, 0, 0, core::ptr::null()) } != 1 { return Err(line!()); }
+    if COLOR_NOTIFICATION.load(Acquire) != indexed[1] as u32 { return Err(line!()); }
+    if unsafe { set(thread, HWND_DESKTOP, 0, 2, -15, 1, &initial) } != 1 { return Err(line!()); }
+    if COLOR_NOTIFICATION.load(Acquire) != initial as u32 { return Err(line!()); }
+    QUERY_SYS_COLOR.store(0, Release);
+    Ok(())
+}
 
 fn check_desktop_settings(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>,
@@ -886,6 +922,7 @@ fn check_window_state(
     {
         return Err(line!());
     }
+    check_desktop_colors(&entry, thread)?;
     let paint = WM_PAINT as u16;
     let mut message = Message::default();
     let mut rect = RectL::EMPTY;

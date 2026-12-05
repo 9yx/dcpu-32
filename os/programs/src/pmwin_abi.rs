@@ -17,6 +17,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_desktop_window: window::query_desktop_window,
     query_sys_value: window::query_sys_value,
     set_sys_value: window::set_sys_value,
+    query_sys_color: window::query_sys_color,
+    set_sys_colors: window::set_sys_colors,
     alarm: window::alarm,
     query_object_window: window::query_object_window,
     register_class: window::register_class,
@@ -97,6 +99,10 @@ fn device_rect(rect: RectL) -> Rect {
 
 extern "C" fn fill_rect(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, color: i32) -> u32 {
     let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
+    if (-26..=-10).contains(&color) {
+        let Some(colors) = window::system_colors() else { return 0; };
+        ps.set_system_colors(colors);
+    }
     u32::from(ps.fill_device_rectangle(device_rect(*rect), color).is_ok())
 }
 

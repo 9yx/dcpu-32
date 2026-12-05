@@ -4,6 +4,92 @@ pub(crate) mod atoms;
 pub(crate) mod settings {
     const SPEAKER_PIT_HZ: u32 = 1_193_182;
 
+    pub use dcpu32_gpi::color::SYSTEM_COLORS;
+    pub const SYSTEM_COLOR_COUNT: usize = SYSTEM_COLORS.len();
+    pub const SYSTEM_COLOR_BYTES: usize = SYSTEM_COLOR_COUNT * 4;
+    const COLOR_MASK: u32 = (1 << SYSTEM_COLOR_COUNT) - 1;
+
+    pub(crate) struct SystemColors([u32; SYSTEM_COLOR_COUNT]);
+    pub struct SystemColorChange {
+        mask: u32,
+        colors: [u32; SYSTEM_COLOR_COUNT],
+    }
+
+    fn color_slot(index: i32) -> Option<usize> {
+        (-26..=-10).contains(&index).then(|| (-10 - index) as usize)
+    }
+
+    impl SystemColorChange {
+        /// Normalize the two PM table formats while retaining the last update to a repeated index.
+        pub fn parse(options: u32, format: u32, first: i32, table: &[i32]) -> Option<Self> {
+            // PMWIN 4.99 accepts these options without resetting unlisted colors.
+            if options & !0xf != 0 { return None; }
+            let mut change = Self { mask: 0, colors: SYSTEM_COLORS };
+            match format {
+                1 => {
+                    let (pairs, remainder) = table.as_chunks::<2>();
+                    if !remainder.is_empty() { return None; }
+                    for &[index, color] in pairs { change.insert(index, color)?; }
+                }
+                2 => {
+                    for (offset, &color) in table.iter().enumerate() {
+                        let index = first.checked_add(i32::try_from(offset).ok()?)?;
+                        change.insert(index, color)?;
+                    }
+                }
+                _ => return None,
+            }
+            Some(change)
+        }
+
+        fn insert(&mut self, index: i32, rgb: i32) -> Option<()> {
+            let slot = color_slot(index)?;
+            self.colors[slot] = rgb as u32 & 0x00ff_ffff;
+            self.mask |= 1 << slot;
+            Some(())
+        }
+
+        pub fn write(self, records: &mut [u8; SYSTEM_COLOR_BYTES + 4]) {
+            records[..4].copy_from_slice(&self.mask.to_le_bytes());
+            for (field, color) in records[4..].as_chunks_mut::<4>().0.iter_mut().zip(self.colors) {
+                *field = color.to_le_bytes();
+            }
+        }
+
+        fn read(record: &[u8; SYSTEM_COLOR_BYTES + 4]) -> Option<Self> {
+            let (mask, fields) = record.as_chunks::<4>().0.split_first()?;
+            let mask = u32::from_le_bytes(*mask);
+            if mask & !COLOR_MASK != 0 { return None; }
+            let colors = core::array::from_fn(|i| u32::from_le_bytes(fields[i]));
+            colors.iter().all(|&rgb| rgb <= 0x00ff_ffff).then_some(Self { mask, colors })
+        }
+    }
+
+    impl SystemColors {
+        pub(crate) const fn new() -> Self { Self(SYSTEM_COLORS) }
+
+        pub(crate) fn snapshot(&self) -> [u32; SYSTEM_COLOR_COUNT] { self.0 }
+
+        pub(crate) fn query(&self, index: i32) -> i32 {
+            match index {
+                -26..=-10 => self.0[(-10 - index) as usize] as i32,
+                -5 | -1 => 0,
+                -4 | -2 | 0 => 0xffffff,
+                1..=15 => dcpu32_gpi::color::standard_rgb(index as usize).unwrap_or_default() as i32,
+                _ => -1,
+            }
+        }
+
+        pub(crate) fn update(&mut self, record: &[u8; SYSTEM_COLOR_BYTES + 4]) -> bool {
+            let Some(change) = SystemColorChange::read(record) else { return false; };
+            for (index, color) in self.0.iter_mut().enumerate() {
+                if change.mask & (1 << index) != 0 { *color = change.colors[index]; }
+            }
+            true
+        }
+    }
+
+
     pub(crate) struct SystemValues([i32; 14]);
 
     impl SystemValues {
@@ -476,6 +562,12 @@ impl SessionWindows {
     pub(crate) fn next_pm_enumeration_window(
         &mut self, process: u32, handle: u32, destroying: impl Fn(&Self, u32) -> bool,
     ) -> Result<Option<u32>, u32> {
+        self.next_pm_snapshot_window(process, handle, true, destroying)
+    }
+
+    pub(crate) fn next_pm_snapshot_window(
+        &mut self, process: u32, handle: u32, lock: bool, destroying: impl Fn(&Self, u32) -> bool,
+    ) -> Result<Option<u32>, u32> {
         let Some(slot) = self.pm_enumeration(process, handle) else { return Ok(None); };
         let mut next = self.pm_enumerations[slot].as_ref().unwrap().next;
         loop {
@@ -486,7 +578,7 @@ impl SessionWindows {
             };
             next += 1;
             if self.pm_exists(hwnd) && !destroying(self, hwnd) {
-                self.lock_pm_window(process, hwnd, true)?;
+                if lock { self.lock_pm_window(process, hwnd, true)?; }
                 self.pm_enumerations[slot].as_mut().unwrap().next = next;
                 return Ok(Some(hwnd));
             }
@@ -865,6 +957,17 @@ impl SessionWindows {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn invalidate_pm_desktop(&mut self) {
+        for slot in 0..self.windows.len() {
+            let Some(window) = self.windows[slot].as_ref() else { continue; };
+            let Some(pm) = window.pm else { continue; };
+            let [_, _, width, height] = pm.bounds;
+            if width > 0 && height > 0 {
+                let _ = self.invalidate_pm_window(window.id | PM_HWND, [0, 0, width, height]);
+            }
+        }
     }
 
     pub(crate) fn validate_pm(&mut self, hwnd: u32, children: bool) -> Result<(), u32> {
