@@ -15,6 +15,8 @@ localedef -i /collation /tmp/custom
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[.ch.]]' /collation-words
+LOCPATH=/tmp LC_COLLATE=custom grep -Ex '(b|[[=a=]])' /collation-words
 localedef -i /collation-expansion /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
@@ -26,6 +28,7 @@ LOCPATH=/tmp LC_COLLATE=custom sort -C /range-equivalence
 LOCPATH=/tmp LC_COLLATE=custom sort /range-words
 localedef -f CP1251 -i /collation-cp1251 /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xc0=]]' /collation-cp1251-words
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
@@ -107,6 +110,9 @@ ch
 c
 x
 y
+ch
+b
+\xc3\xa4
 a
 ba
 x
@@ -126,6 +132,7 @@ S
 \xb8
 \xb9
 \xba
+\xc0
 \xc0
 A
 a

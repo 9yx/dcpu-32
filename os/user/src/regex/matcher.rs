@@ -14,6 +14,10 @@ use crate::allocator::Buffer;
 
 use super::{Bracket, Syntax, SyntaxError};
 use core::{mem, ops::Range};
+use crate::{
+    locale_data::collation::CollationRecord,
+    pattern::{collating::Term, FNM_CASEFOLD, FNM_NOESCAPE, Pattern},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompileError {
@@ -34,6 +38,8 @@ enum Instruction {
     Literal(u8),
     Any,
     Bracket(usize),
+    Byte,
+    Collating { index: usize, width: usize },
     Start,
     End,
     Jump(usize),
@@ -46,9 +52,21 @@ enum Instruction {
     Accept,
 }
 
+#[derive(Clone, Copy)]
+struct LocalizedBracket {
+    offset: usize,
+    start: usize,
+    end: usize,
+    negated: bool,
+}
+
 pub struct Regex {
     code: Buffer<Instruction>,
     brackets: Buffer<Bracket>,
+    localized: Buffer<LocalizedBracket>,
+    terms: Buffer<Term<'static>>,
+    pattern: Buffer<u8>,
+    collation: Option<CollationRecord<'static>>,
     references: bool,
     groups: usize,
     shortest_limit: usize,
@@ -80,8 +98,8 @@ impl Regex {
         })
     }
 
-    fn consumes(&self, instruction: Instruction, byte: Option<u8>, options: MatchOptions) -> bool {
-        let Some(byte) = byte else { return false; };
+    fn consumes(&self, instruction: Instruction, input: &[u8], offset: usize, options: MatchOptions) -> bool {
+        let Some(&byte) = input.get(offset) else { return false; };
         match instruction {
             Instruction::Literal(literal) => {
                 if options.ignore_case { literal.eq_ignore_ascii_case(&byte) } else { literal == byte }
@@ -90,12 +108,37 @@ impl Regex {
             Instruction::Bracket(index) => {
                 self.brackets[index].matches(byte, options.ignore_case, options.newline_sensitive)
             }
+            Instruction::Byte => byte != 0,
+            Instruction::Collating { index, width } => {
+                let end = offset + 1;
+                self.matches_collating(index, &input[end - width..end], options)
+            }
             _ => false,
         }
     }
 
+    fn matches_collating(&self, index: usize, input: &[u8], options: MatchOptions) -> bool {
+        let record = self.collation.unwrap();
+        let bracket = self.localized[index];
+        let Some((scalar, width)) = record.character(input) else { return false; };
+        let single = (width == input.len()).then_some(scalar);
+        if bracket.negated && (single.is_none() || (options.newline_sensitive && scalar == '\n')) {
+            return false;
+        }
+        if input.last() == Some(&0) { return false; }
+        let flags = FNM_NOESCAPE | if options.ignore_case { FNM_CASEFOLD } else { 0 };
+        let pattern = Pattern::posix(&self.pattern[bracket.offset..], flags);
+        let terms = &self.terms[bracket.start..bracket.end];
+        let primary = if terms.iter().any(|term| matches!(term, Term::Equivalent(_))) {
+            record.primary_element(input)
+        } else {
+            None
+        };
+        terms.iter().any(|term| term.matches(&pattern, record, input, single, primary)) != bracket.negated
+    }
+
     fn advance(
-        &self, seen: &mut [usize], work: &mut Buffer<usize>, position: Position,
+        &self, seen: &mut [usize], work: &mut Buffer<usize>, position: Position, input: &[u8],
         options: MatchOptions, accept: bool, stop_at_match: bool,
         mut seed: impl FnMut(usize) -> Result<(), u32>,
     ) -> Result<bool, u32> {
@@ -119,7 +162,7 @@ impl Regex {
                 Instruction::End if position.line_end => follow(pc + 1)?,
                 Instruction::CaptureStart { .. } | Instruction::CaptureEnd { .. }
                 | Instruction::RankStart { .. } | Instruction::RankEnd => follow(pc + 1)?,
-                instruction if self.consumes(instruction, position.byte, options) => seed(pc + 1)?,
+                instruction if self.consumes(instruction, input, position.offset, options) => seed(pc + 1)?,
                 _ => {}
             }
         }
@@ -212,7 +255,7 @@ impl Matcher<'_> {
                 }
                 enqueue(&mut self.seen, &mut self.work, offset, pc)?;
                 let matched = self.regex.advance(
-                    &mut self.seen, &mut self.work, position, options, true, false,
+                    &mut self.seen, &mut self.work, position, input, options, true, false,
                     |pc| next.extend(&[Origin { pc, start }]),
                 )?;
                 if matched {
@@ -245,7 +288,7 @@ impl Matcher<'_> {
             self.seeds.truncate(0);
             let position = Position::new(input, offset, options);
             if self.regex.advance(
-                &mut self.seen, &mut self.work, position, options, !whole || position.byte.is_none(),
+                &mut self.seen, &mut self.work, position, input, options, !whole || position.byte.is_none(),
                 true, |pc| self.seeds.extend(&[pc]),
             )? {
                 return Ok(true);

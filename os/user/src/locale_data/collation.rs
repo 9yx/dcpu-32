@@ -352,6 +352,20 @@ impl<'a> CollationRecord<'a> {
         self.codeset.decode_first(input)
     }
 
+    pub(crate) fn scalar_width(self) -> usize {
+        if matches!(self.codeset.charmap(), crate::encoding::Charmap::Utf8) { 4 } else { 1 }
+    }
+
+    pub(crate) fn equivalent_width(self, primary: Weights<'a>) -> usize {
+        // Stored UTF-8 is an upper bound even for a single-byte codeset.
+        (0..self.contraction_offsets.len() / 2)
+            .filter_map(|index| {
+                let (text, weights) = self.contraction_at(index);
+                self.weights(weight(weights)).eq(primary).then_some(text.len())
+            })
+            .fold(self.scalar_width(), usize::max)
+    }
+
     /// Visit every collating element that starts at this position. A
     /// bracket can accept either a character or a longer named element.
     pub(crate) fn primary_prefixes(

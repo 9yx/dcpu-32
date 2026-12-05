@@ -1,5 +1,9 @@
-use super::{references::CAPTURES, Buffer, CompileError, Instruction, Regex, Syntax};
-use crate::{pattern::ClassLookup, regex::{parse_with_classes, Error, Token}};
+use super::{references::CAPTURES, Buffer, CompileError, Instruction, LocalizedBracket, Regex, Syntax};
+use crate::{
+    locale_data::collation::CollationRecord,
+    pattern::{collating::{BracketError, Term}, ClassLookup, FNM_NOESCAPE, Pattern},
+    regex::{bracket, parse_with_brackets, Error, ErrorKind, SyntaxError, Token},
+};
 
 // Bound expansion of nested intervals before allocating or copying their code.
 const MAX_INSTRUCTIONS: usize = 65_536;
@@ -23,17 +27,24 @@ struct Compiler {
 }
 
 pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Result<Regex, CompileError> {
-    compile_with_classes(pattern, syntax, capture_all, crate::pattern::portable_class)
+    compile_with_locale(pattern, syntax, capture_all, crate::pattern::portable_class, None)
 }
 
 impl Regex {
     pub fn compile_with_classes(pattern: &[u8], syntax: Syntax, classes: ClassLookup) -> Result<Self, CompileError> {
-        compile_with_classes(pattern, syntax, false, classes)
+        Self::compile_with_locale(pattern, syntax, classes, None)
+    }
+
+    pub fn compile_with_locale(
+        pattern: &[u8], syntax: Syntax, classes: ClassLookup, collation: Option<CollationRecord<'static>>,
+    ) -> Result<Self, CompileError> {
+        compile_with_locale(pattern, syntax, false, classes, collation)
     }
 }
 
-pub(super) fn compile_with_classes(
+pub(super) fn compile_with_locale(
     pattern: &[u8], syntax: Syntax, capture_all: bool, classes: ClassLookup,
+    collation: Option<CollationRecord<'static>>,
 ) -> Result<Regex, CompileError> {
     let has_reference_syntax = syntax == Syntax::Basic
         && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9']));
@@ -41,17 +52,32 @@ pub(super) fn compile_with_classes(
         else if has_reference_syntax { CAPTURES }
         else { 0 };
     let mut compiler = Compiler {
-        regex: Regex { code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0, shortest_limit: 0 },
+        regex: Regex {
+            code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0, shortest_limit: 0,
+            collation, localized: Buffer::new(), terms: Buffer::new(), pattern: Buffer::new(),
+        },
         groups: Buffer::new(),
         capture_limit,
         rank: capture_all,
         last_group: 0,
     };
     compiler.open_group(None)?;
-    compiler.regex.groups = parse_with_classes(pattern, syntax, classes, |token| compiler.token(token)).map_err(|error| match error {
+    let groups = parse_with_brackets(pattern, syntax, &mut compiler, Compiler::token, |compiler, text, offset| {
+        if let Some(record) = collation {
+            return compiler.localized_bracket(text, offset, classes, record);
+        }
+        let (bracket, length) = bracket::parse(text, classes)
+            .map_err(|kind| Error::Syntax(SyntaxError { offset, kind }))?;
+        compiler.token(Token::Bracket(bracket)).map_err(Error::Output)?;
+        Ok(length)
+    }).map_err(|error| match error {
         Error::Syntax(error) => CompileError::Syntax(error),
         Error::Output(error) => error,
     })?;
+    compiler.regex.groups = groups;
+    if !compiler.regex.localized.is_empty() {
+        compiler.regex.pattern.extend(pattern).map_err(|_| CompileError::Space)?;
+    }
     compiler.close_group()?;
     compiler.emit(Instruction::Accept)?;
     Ok(compiler.regex)
@@ -166,6 +192,55 @@ impl Compiler {
         };
         self.atom()?;
         self.emit(instruction)
+    }
+
+    fn localized_bracket(
+        &mut self, text: &[u8], offset: usize, classes: ClassLookup, record: CollationRecord<'static>,
+    ) -> Result<usize, Error<CompileError>> {
+        let start = self.regex.terms.len();
+        let pattern = Pattern::posix(text, FNM_NOESCAPE).with_classes(classes);
+        let (negated, length) = pattern.visit_bracket(0, b'^', record, |term| self.regex.terms.extend(&[term]))
+            .map_err(|error| {
+                let kind = match error {
+                    BracketError::Bracket => ErrorKind::Bracket,
+                    BracketError::Class => ErrorKind::CharacterClass,
+                    BracketError::Element => ErrorKind::CollatingElement,
+                    BracketError::Range => ErrorKind::Range,
+                    BracketError::Resource(_) => return Error::Output(CompileError::Space),
+                };
+                Error::Syntax(SyntaxError { offset, kind })
+            })?;
+        let terms = start..self.regex.terms.len();
+        let width = if negated {
+            record.scalar_width()
+        } else {
+            self.regex.terms[terms.clone()].iter().map(|term| match *term {
+                Term::Symbol { start, end } => end - start,
+                Term::Equivalent(weights) => record.equivalent_width(weights),
+                _ => record.scalar_width(),
+            }).max().unwrap()
+        };
+        let index = self.regex.localized.len();
+        self.regex.localized.extend(&[LocalizedBracket {
+            offset: offset + 1, start: terms.start, end: terms.end, negated,
+        }]).map_err(|_| Error::Output(CompileError::Space))?;
+        self.emit_localized(index, width).map_err(Error::Output)?;
+        Ok(length)
+    }
+
+    fn emit_localized(&mut self, index: usize, max_width: usize) -> Result<(), CompileError> {
+        self.atom()?;
+        // Width branches share their byte prefix. The final consuming test
+        // validates that entire prefix against the bracket.
+        let exit = self.regex.code.len() + (max_width - 1) * 4 + 1;
+        for width in 1..max_width {
+            let longer = self.regex.code.len() + 3;
+            self.emit(Instruction::Split(longer))?;
+            self.emit(Instruction::Collating { index, width })?;
+            self.emit(Instruction::Jump(exit))?;
+            self.emit(Instruction::Byte)?;
+        }
+        self.emit(Instruction::Collating { index, width: max_width })
     }
 
     fn repeat(&mut self, min: usize, max: Option<usize>, shortest: bool) -> Result<(), CompileError> {

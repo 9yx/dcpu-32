@@ -1,4 +1,4 @@
-//! POSIX regular expressions in the guest's single-byte C locale.
+//! POSIX basic and extended regular expressions.
 
 mod bracket;
 #[cfg(any(target_arch = "dcpu32", test))]
@@ -74,13 +74,20 @@ enum Tail {
 /// On error it may already have received a prefix. On success the result is
 /// the number of capture groups.
 pub fn parse<E>(
-    pattern: &[u8], syntax: Syntax, emit: impl FnMut(Token) -> Result<(), E>,
+    pattern: &[u8], syntax: Syntax, mut emit: impl FnMut(Token) -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
-    parse_with_classes(pattern, syntax, crate::pattern::portable_class, emit)
+    parse_with_brackets(pattern, syntax, &mut emit, |emit, token| emit(token), |emit, text, offset| {
+        let (bracket, length) = bracket::parse(text, crate::pattern::portable_class)
+            .map_err(|kind| Error::Syntax(SyntaxError { offset, kind }))?;
+        emit(Token::Bracket(bracket)).map_err(Error::Output)?;
+        Ok(length)
+    })
 }
 
-fn parse_with_classes<E>(
-    pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup, mut emit: impl FnMut(Token) -> Result<(), E>,
+fn parse_with_brackets<E, S>(
+    pattern: &[u8], syntax: Syntax, state: &mut S,
+    mut emit: impl FnMut(&mut S, Token) -> Result<(), E>,
+    mut bracket: impl FnMut(&mut S, &[u8], usize) -> Result<usize, Error<E>>,
 ) -> Result<usize, Error<E>> {
     let invalid = |offset, kind| Error::Syntax(SyntaxError { offset, kind });
     if let Some(offset) = pattern.iter().position(|&byte| byte == 0) {
@@ -135,9 +142,9 @@ fn parse_with_classes<E>(
                 Token::BackReference(group)
             }
             (b'[', false) => {
-                let (bracket, length) = bracket::parse(&pattern[at..], classes).map_err(|kind| invalid(offset, kind))?;
-                at += length;
-                Token::Bracket(bracket)
+                at += bracket(state, &pattern[at..], offset)?;
+                tail = Tail::Atom;
+                continue;
             }
             (b'.', false) => Token::Any,
             (b'^', false) if extended || tail == Tail::Empty => Token::Start,
@@ -172,7 +179,7 @@ fn parse_with_classes<E>(
             Token::Repeat { .. } => Tail::Repeated,
             _ => Tail::Atom,
         };
-        emit(token).map_err(Error::Output)?;
+        emit(state, token).map_err(Error::Output)?;
     }
     if depth != 0 {
         return Err(invalid(at, ErrorKind::Parenthesis));

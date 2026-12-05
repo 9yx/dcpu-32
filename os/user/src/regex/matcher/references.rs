@@ -226,7 +226,7 @@ impl Workspace {
                         self.record(&mut state, Action::RankEnd(end))?;
                     }
                 }
-                instruction if regex.consumes(instruction, byte, options) => state.position += 1,
+                instruction if regex.consumes(instruction, input, state.position, options) => state.position += 1,
                 _ => return Ok(None),
             }
             state.pc += 1;

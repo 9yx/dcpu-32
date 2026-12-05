@@ -11,12 +11,20 @@ use super::{ByteClass, FNM_CASEFOLD, FNM_NOESCAPE, FNM_PATHNAME, Pattern};
 use crate::{ENOMEM, locale_data::{RECORD_MAX, collation::{CollationRecord, Weights}}};
 
 #[derive(Clone, Copy)]
-enum Term<'a> {
+pub(crate) enum Term<'a> {
     Character(char),
     Symbol { start: usize, end: usize },
     Equivalent(Weights<'a>),
     Class(ByteClass),
     Range(char, char),
+}
+
+pub(crate) enum BracketError {
+    Bracket,
+    Class,
+    Element,
+    Range,
+    Resource(u32),
 }
 
 struct Bracket<'a> {
@@ -137,36 +145,50 @@ impl Pattern<'_> {
     }
 
     fn locale_bracket<'a>(
-        &self, mut at: usize, collation: CollationRecord<'a>,
+        &self, at: usize, collation: CollationRecord<'a>,
     ) -> Result<Option<Bracket<'a>>, u32> {
-        let start = at;
-        let negated = self.special(at, b'!');
-        at += usize::from(negated);
         let mut terms = Scratch::new();
+        let parsed = self.visit_bracket(at, b'!', collation, |term| push(&mut terms, term));
+        match parsed {
+            Ok((negated, end)) => Ok(Some(Bracket { terms, negated, end })),
+            Err(BracketError::Resource(error)) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn visit_bracket<'a>(
+        &self, mut at: usize, negation: u8, collation: CollationRecord<'a>,
+        mut emit: impl FnMut(Term<'a>) -> Result<(), u32>,
+    ) -> Result<(bool, usize), BracketError> {
+        let start = at;
+        let negated = self.special(at, negation);
+        at += usize::from(negated);
         loop {
-            let Some((mut term, next)) = self.locale_term(at, collation) else { return Ok(None); };
+            let (mut term, next) = self.locale_term(at, collation)?;
             at = next;
-            if let Term::Character(start) = term {
-                if self.special(at, b'-') && !self.special(at + 1, b']') {
-                    let Some((Term::Character(end), next)) = self.locale_term(at + 1, collation) else {
-                        return Ok(None);
-                    };
-                    if start > end { return Ok(None); }
+            if (negation == b'^' || matches!(term, Term::Character(_)))
+                && self.special(at, b'-') && !self.special(at + 1, b']')
+            {
+                let (end, next) = self.locale_term(at + 1, collation)?;
+                if let (Term::Character(start), Term::Character(end)) = (term, end) {
+                    if start > end { return Err(BracketError::Range); }
                     term = Term::Range(start, end);
                     at = next;
+                } else {
+                    return Err(BracketError::Range);
                 }
             }
-            push(&mut terms, term)?;
+            emit(term).map_err(BracketError::Resource)?;
             if self.special(at, b']') {
                 if self.flags & FNM_PATHNAME != 0 && self.text[start..at].contains(&b'/') {
-                    return Ok(None);
+                    return Err(BracketError::Bracket);
                 }
-                return Ok(Some(Bracket { terms, negated, end: at + 1 }));
+                return Ok((negated, at + 1));
             }
         }
     }
 
-    fn locale_term<'a>(&self, at: usize, collation: CollationRecord<'a>) -> Option<(Term<'a>, usize)> {
+    fn locale_term<'a>(&self, at: usize, collation: CollationRecord<'a>) -> Result<(Term<'a>, usize), BracketError> {
         let kind = self.text.get(at + 1).copied().filter(|kind| {
             self.special(at, b'[') && matches!(kind, b':' | b'.' | b'=') && self.unquoted(at + 1)
         });
@@ -174,19 +196,19 @@ impl Pattern<'_> {
             let start = at + 2;
             let mut end = start;
             while !(self.special(end, kind) && self.special(end + 1, b']')) {
-                end = self.literal(end)?.1;
+                end = self.literal(end).ok_or(BracketError::Bracket)?.1;
             }
             let name = &self.text[start..end];
             let term = if kind == b':' {
-                Term::Class((self.classes)(name)?)
+                Term::Class((self.classes)(name).ok_or(BracketError::Class)?)
             } else {
                 let mut decoded = [0; RECORD_MAX];
                 let key = if self.flags & FNM_NOESCAPE == 0 && name.contains(&b'\\') {
                     let mut source = start;
                     let mut length = 0;
                     while source < end {
-                        let (byte, next) = self.literal(source)?;
-                        *decoded.get_mut(length)? = byte;
+                        let (byte, next) = self.literal(source).ok_or(BracketError::Bracket)?;
+                        *decoded.get_mut(length).ok_or(BracketError::Element)? = byte;
                         source = next;
                         length += 1;
                     }
@@ -194,7 +216,7 @@ impl Pattern<'_> {
                 } else {
                     name
                 };
-                let weights = collation.primary_element(key)?;
+                let weights = collation.primary_element(key).ok_or(BracketError::Element)?;
                 if kind == b'=' {
                     Term::Equivalent(weights)
                 } else if let Some((character, _)) = collation.character(key).filter(|(_, width)| *width == key.len()) {
@@ -203,12 +225,12 @@ impl Pattern<'_> {
                     Term::Symbol { start, end }
                 }
             };
-            Some((term, end + 2))
+            Ok((term, end + 2))
         } else {
-            let (_, next) = self.literal(at)?;
+            let (_, next) = self.literal(at).ok_or(BracketError::Bracket)?;
             let start = next - 1;
-            let (character, length) = collation.character(&self.text[start..])?;
-            Some((Term::Character(character), start + length))
+            let (character, length) = collation.character(&self.text[start..]).ok_or(BracketError::Element)?;
+            Ok((Term::Character(character), start + length))
         }
     }
 
@@ -230,6 +252,24 @@ impl Pattern<'_> {
     }
 }
 
+impl Term<'_> {
+    pub(crate) fn matches(
+        self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8],
+        single: Option<char>, primary: Option<Weights<'_>>,
+    ) -> bool {
+        match self {
+            Self::Character(character) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| ch == character)),
+            Self::Range(start, end) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| (start..=end).contains(&ch))),
+            Self::Class(class) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| class.contains_scalar(ch))),
+            Self::Symbol { start, end } => pattern.symbol_prefix(start, end, input) == Some(input.len()),
+            Self::Equivalent(weights) => primary.is_some_and(|primary| primary.eq(weights)) || single.is_some_and(|ch| {
+                pattern.flags & FNM_CASEFOLD != 0 && ch.is_ascii_alphabetic()
+                    && collation.primary_element(&[ch as u8 ^ 0x20]).is_some_and(|other| other.eq(weights))
+            }),
+        }
+    }
+}
+
 impl Bracket<'_> {
     fn advance(&self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8], next: &mut [u8]) {
         let Some((scalar, width)) = collation.character(input) else { return };
@@ -237,16 +277,7 @@ impl Bracket<'_> {
             if self.negated && len != width { return; }
             if pattern.flags & FNM_PATHNAME != 0 && input[..len].contains(&b'/') { return; }
             let single = (len == width).then_some(scalar);
-            let matched = self.terms.iter().any(|term| match *term {
-                Term::Character(character) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| ch == character)),
-                Term::Range(start, end) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| (start..=end).contains(&ch))),
-                Term::Class(class) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| class.contains_scalar(ch))),
-                Term::Symbol { start, end } => pattern.symbol_prefix(start, end, &input[..len]) == Some(len),
-                Term::Equivalent(weights) => primary.eq(weights) || single.is_some_and(|ch| {
-                    pattern.flags & FNM_CASEFOLD != 0 && ch.is_ascii_alphabetic()
-                        && collation.primary_element(&[ch as u8 ^ 0x20]).is_some_and(|other| other.eq(weights))
-                }),
-            });
+            let matched = self.terms.iter().any(|term| term.matches(pattern, collation, &input[..len], single, Some(primary)));
             if matched != self.negated { next[len] = 1; }
         });
         if !self.negated && pattern.flags & FNM_CASEFOLD != 0 {

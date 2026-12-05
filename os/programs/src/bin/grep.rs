@@ -10,7 +10,10 @@ mod patterns;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number}, startup::Startup};
-use dcpu32_user::{ENOMEM, EOVERFLOW};
+use dcpu32_user::{
+    ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
+    ENOMEM, EOVERFLOW,
+};
 use lines::{BufferedOutput, LineReader};
 use patterns::{Matcher, Pattern, Syntax};
 
@@ -90,10 +93,20 @@ fn run(start: &Startup<'_>) -> i32 {
         sources.push(Source::List(list));
     }
 
+    let collation = if syntax == Syntax::Fixed {
+        None
+    } else {
+        match locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+            .and_then(|name| named_collation(name).ok())
+        {
+            Some(CollationProfile::Installed(record)) => Some(*record),
+            _ => None,
+        }
+    };
     let mut compiled = Vec::new();
     for source in sources {
         let mut add = |line: &[u8]| -> Result<(), u32> {
-            let pattern = Pattern::compile(line, syntax, ignore_case, whole).map_err(|error| {
+            let pattern = Pattern::compile(line, syntax, ignore_case, whole, collation).map_err(|error| {
                 diagnostic(NAME, b"", error.message());
                 error.code()
             })?;

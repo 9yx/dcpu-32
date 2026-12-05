@@ -278,3 +278,62 @@ fn shortest_repetitions_affect_whole_spans_and_nested_captures() {
     assert_eq!(regex.matcher().unwrap().find_captures(b"aab", options, &mut groups), Ok(true));
     assert_eq!(groups, [Some(0..3), Some(1..2), Some(1..2), Some(2..2)]);
 }
+
+
+#[test]
+fn localized_brackets_preserve_alternative_widths_and_capture_offsets() {
+    use crate::{
+        encoding::conversion::LocaleCodeset,
+        locale_data::{RECORD_MAX, collation::{MAX_LEVELS, read_record, write_record}},
+        pattern::portable_class,
+    };
+    fn rank(rank: u16) -> [u16; MAX_LEVELS] {
+        let mut weights = [0; MAX_LEVELS];
+        weights[0] = rank;
+        weights
+    }
+
+    extern crate std;
+    use std::boxed::Box;
+    let bytes = Box::leak(Box::new([0; RECORD_MAX]));
+    let record = write_record(
+        LocaleCodeset::UTF8, &[0], &[8],
+        [('a', rank(1)), ('c', rank(2)), ('h', rank(3)), ('ä', rank(1))].into_iter(),
+        [("ch", rank(2)), ("hchch", rank(3))].into_iter(),
+        &[], &[], bytes,
+    ).and_then(read_record);
+    let collation = Some(record.unwrap());
+    let options = MatchOptions::default();
+    for (pattern, input, expected) in [
+        ("[c[.ch.]]h", "ch", Some(0..2)),
+        ("[c[.ch.]]h", "chh", Some(0..3)),
+        ("[[=c=]]", "ch", Some(0..2)),
+        ("[[=a=]]", "zzä", Some(2..4)),
+        ("[[=h=]]{2}$", "hhchch", Some(0..6)),
+        ("^[[.ch.]]{2}$", "chch", Some(0..4)),
+        ("^[^c[.ch.]]", "ch", None),
+        ("^[^[.ch.]]", "ch", Some(0..1)),
+        ("^[^a]", "ä", Some(0..2)),
+        ("^[[:alpha:][.ch.]]$", "ch", Some(0..2)),
+        ("^[.]", "", None),
+    ] {
+        let regex = Regex::compile_with_locale(pattern.as_bytes(), ERE, portable_class, collation).unwrap();
+        assert_eq!(regex.matcher().unwrap().find_longest(input.as_bytes(), options).unwrap(), expected, "{pattern:?} on {input:?}");
+    }
+    let symbol = Regex::compile_with_locale(b"^[[.ch.]]$", ERE, portable_class, collation).unwrap();
+    let ignore_case = MatchOptions { ignore_case: true, ..options };
+    assert!(symbol.matcher().unwrap().is_match(b"CH", ignore_case).unwrap());
+    assert!(!symbol.matcher().unwrap().is_match(b"c\0", options).unwrap());
+
+    let capture = CaptureRegex::compile_with_locale(b"([c[.ch.]])(h?)", ERE, portable_class, collation).unwrap();
+    let mut output = [None, None, None];
+    assert!(capture.matcher().unwrap().find_captures(b"ch", options, &mut output).unwrap());
+    assert_eq!(output, [Some(0..2), Some(0..2), Some(2..2)]);
+
+    let backref = CaptureRegex::compile_with_locale(br"^\([[=c=]]\)\1$", Syntax::Basic, portable_class, collation).unwrap();
+    assert!(backref.matcher().unwrap().find_captures(b"chch", options, &mut output).unwrap());
+    assert_eq!(output, [Some(0..4), Some(0..2), None]);
+
+    assert!(matches!(Regex::compile_with_locale(b"[[.unknown.]]", ERE, portable_class, collation),
+        Err(CompileError::Syntax(error)) if error.kind == crate::regex::ErrorKind::CollatingElement));
+}

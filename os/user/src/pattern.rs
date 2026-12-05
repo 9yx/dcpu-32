@@ -3,7 +3,7 @@
 #[cfg(target_arch = "dcpu32")]
 use crate::{encoding::Charmap, locale_data::classes::{Class, ClassRecord, NamedClass}};
 
-mod collating;
+pub(crate) mod collating;
 
 pub const FNM_PATHNAME: u32 = 1 << 0;
 pub const FNM_NOESCAPE: u32 = 1 << 1;

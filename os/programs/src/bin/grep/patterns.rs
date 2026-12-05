@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use dcpu32_user::{
+    locale_data::collation::CollationRecord,
     regex::{self, CompileError, MatchOptions, Regex},
     EINVAL, ENOMEM,
 };
@@ -42,13 +43,14 @@ pub(super) enum Matcher<'a> {
 impl Pattern {
     pub(super) fn compile(
         line: &[u8], syntax: Syntax, ignore_case: bool, whole: bool,
+        collation: Option<CollationRecord<'static>>,
     ) -> Result<Self, Error> {
         let syntax = match syntax {
             Syntax::Basic => regex::Syntax::Basic,
             Syntax::Extended => regex::Syntax::Extended { minimal: false },
             Syntax::Fixed => return Fixed::new(line, ignore_case, whole).map(Self::Fixed),
         };
-        Regex::compile_with_classes(line, syntax, dcpu32_user::ffi::locale_byte_class).map(Self::Regex).map_err(|error| match error {
+        Regex::compile_with_locale(line, syntax, dcpu32_user::ffi::locale_byte_class, collation).map(Self::Regex).map_err(|error| match error {
             CompileError::Syntax(_) => Error::Syntax,
             CompileError::Space => Error::Space,
         })
