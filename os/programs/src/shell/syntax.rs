@@ -1,7 +1,7 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod arithmetic;
 mod case;
-use super::{parameters::{LocaleLookup, Expansion}, variables::{name_byte, valid_name, WriteError}};
+use super::{parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
 mod dollar_quote;
@@ -516,7 +516,7 @@ impl Pipeline {
         if !path_arguments::has_patterns(&self.text, &self.quoted, &self.words[..end]) {
             return Ok(());
         }
-        self.repack_paths(lookup, locale(variables))
+        self.repack_paths(lookup, locale(variables, LocaleUse::Pattern))
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]

@@ -591,7 +591,7 @@ shell 通过通道捕获 stdout 并移除末尾换行符。内部换行符保留
 
 ## 参数长度和修剪
 
-`${#NAME}` 返回 C 区域设置中值的字节长度。`${NAME#pattern}` 移除最短匹配前缀，`${NAME##pattern}` 移除最长匹配前缀。`${NAME%pattern}` 和 `${NAME%%pattern}` 对后缀应用相同规则。例如，`${path##*/}` 保留路径的最后部分，`${archive%.tar.gz}` 移除指定扩展名。如果没有匹配，值保留。
+`${#NAME}` 按当前 shell 的 `LC_CTYPE` 计算字符数。C 区域设置逐字节计数。使用 UTF-8 时，每个有效字符计一次，无效字节逐一计数。`${NAME#pattern}` 移除最短匹配前缀，`${NAME##pattern}` 移除最长匹配前缀。`${NAME%pattern}` 和 `${NAME%%pattern}` 对后缀应用相同规则。例如，`${path##*/}` 保留路径的最后部分，`${archive%.tar.gz}` 移除指定扩展名。如果没有匹配，值保留。
 
 在 `"${path##*/}"` 中，双引号将结果保持为单个参数，而在模式内 `*` 继续匹配任意字符串。在 `"${path#"$prefix"}"` 中，模式内的引号使值成为 `prefix` 字面量。模式允许嵌套替换，深度最多为 16 个修剪运算符。[实现](src/shell/syntax/substring.rs) · [POSIX.1-2024, §2.6.2](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_06_02)
 

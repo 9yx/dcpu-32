@@ -545,7 +545,7 @@ An empty `HOME` yields an empty argument for a separate `~`. If `HOME` is missin
 
 ## Parameter length and trimming
 
-`${#NAME}` returns the length of the value in bytes in the C locale. `${NAME#pattern}` removes the shortest matching prefix, and `${NAME##pattern}` the longest. `${NAME%pattern}` and `${NAME%%pattern}` apply the same rules to the suffix. For example, `${path##*/}` leaves the last part of the path, and `${archive%.tar.gz}` removes the specified extension. If there is no match, the value is preserved.
+`${#NAME}` counts characters using the shell’s current `LC_CTYPE`. The C locale counts one character per byte. In UTF-8, a valid encoded character counts once and each invalid byte counts separately. `${NAME#pattern}` removes the shortest matching prefix, and `${NAME##pattern}` the longest. `${NAME%pattern}` and `${NAME%%pattern}` apply the same rules to the suffix. For example, `${path##*/}` leaves the last part of the path, and `${archive%.tar.gz}` removes the specified extension. If there is no match, the value is preserved.
 
 In `"${path##*/}"`, double quotes keep the result as a single argument, while inside the pattern `*` continues to match any string. In `"${path#"$prefix"}"`, quotes inside the pattern make the value `prefix` literal. The pattern allows nested substitutions with a depth of up to 16 trimming operators. [Implementation](src/shell/syntax/substring.rs) · [POSIX.1-2024, §2.6.2](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_06_02)
 

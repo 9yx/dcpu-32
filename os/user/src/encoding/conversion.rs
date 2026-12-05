@@ -101,6 +101,20 @@ impl LocaleCodeset {
         matches!(self.0, Encoding::Utf8) || text.chars().all(|ch| self.0.encode(ch, &mut [0; 4]).is_some())
     }
 
+    /// Count characters in a byte string, counting each undecodable byte separately.
+    pub fn character_count(self, mut bytes: &[u8]) -> usize {
+        if !matches!(self.0, Encoding::Utf8) {
+            return bytes.len();
+        }
+        let mut count = 0;
+        while !bytes.is_empty() {
+            let width = self.decode_first(bytes).map_or(1, |(_, width)| width);
+            bytes = &bytes[width..];
+            count += 1;
+        }
+        count
+    }
+
     pub(crate) fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {
         bytes.first()?;
         self.0.decode(bytes).ok()

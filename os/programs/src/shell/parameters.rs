@@ -97,7 +97,13 @@ pub(super) struct WordExpansion {
     pub require_defined: bool,
 }
 
-pub(super) type LocaleLookup = fn(View<'_>) -> super::syntax::PatternLocale<'static>;
+#[derive(Clone, Copy)]
+pub(super) enum LocaleUse {
+    Characters,
+    Pattern,
+}
+
+pub(super) type LocaleLookup = fn(View<'_>, LocaleUse) -> super::syntax::PatternLocale<'static>;
 
 pub(super) struct Expansion<'a> {
     pub status: u8,
@@ -180,7 +186,23 @@ impl<'a> Expansion<'a> {
     }
 
     pub(super) fn pattern_locale(&self) -> super::syntax::PatternLocale<'static> {
-        self.locale_lookup.map_or(super::syntax::PatternLocale::PORTABLE, |lookup| lookup(self.variables.view()))
+        self.locale(LocaleUse::Pattern)
+    }
+
+    pub(super) fn character_count(&self, value: &[u8]) -> usize {
+        use dcpu32_user::encoding::conversion::LocaleCodeset;
+
+        if value.is_ascii() || !self.locale(LocaleUse::Characters).ctype.is_multibyte() {
+            value.len()
+        } else {
+            LocaleCodeset::UTF8.character_count(value)
+        }
+    }
+
+    fn locale(&self, purpose: LocaleUse) -> super::syntax::PatternLocale<'static> {
+        self.locale_lookup.map_or(super::syntax::PatternLocale::PORTABLE, |lookup| {
+            lookup(self.variables.view(), purpose)
+        })
     }
 
     pub(super) fn ifs(&self, split: bool) -> &[u8] {

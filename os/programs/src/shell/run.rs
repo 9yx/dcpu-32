@@ -414,7 +414,9 @@ struct Shell<'a> {
     running_trap: bool,
 }
 
-fn lookup_pattern_locale(variables: super::variables::View<'_>) -> super::syntax::PatternLocale<'static> {
+fn lookup_pattern_locale(
+    variables: super::variables::View<'_>, purpose: super::parameters::LocaleUse,
+) -> super::syntax::PatternLocale<'static> {
     use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile}, pattern::PatternCtype};
 
     let name = |category| {
@@ -424,9 +426,12 @@ fn lookup_pattern_locale(variables: super::variables::View<'_>) -> super::syntax
     };
     let path = variables.value(b"LOCPATH").unwrap_or_default();
     let ctype = named_pattern_ctype_at(name(b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
-    let collation = match named_collation_at(name(b"LC_COLLATE"), path) {
-        Ok(CollationProfile::Installed(record)) => Some(*record),
-        _ => None,
+    let collation = match purpose {
+        super::parameters::LocaleUse::Characters => None,
+        super::parameters::LocaleUse::Pattern => match named_collation_at(name(b"LC_COLLATE"), path) {
+            Ok(CollationProfile::Installed(record)) => Some(*record),
+            _ => None,
+        },
     };
     super::syntax::PatternLocale { ctype, collation }
 }

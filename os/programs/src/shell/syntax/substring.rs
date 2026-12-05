@@ -33,7 +33,7 @@ impl Lexer<'_, '_, '_> {
                 let key = &rest[..len];
                 let length = match key {
                     b"@" | b"*" => self.expansion.values.len(),
-                    _ => self.expansion.required_scalar(key, &mut value_buffer)?.map_or(0, <[u8]>::len),
+                    _ => self.expansion.required_scalar(key, &mut value_buffer)?.map_or(0, |value| self.expansion.character_count(value)),
                 };
                 let value = decimal(length as u32, &mut value_buffer);
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;

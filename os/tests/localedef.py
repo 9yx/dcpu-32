@@ -137,6 +137,7 @@ utf8-glob:/utf8-path/\xce\xb2 /utf8-path/\xf0\x9f\x99\x82
 utf8-range:/utf8-path/\xce\xb2
 utf8-job-ok
 ctype-live-ok
+character-length-ok
 ch
 b
 \xc3\xa4
@@ -338,6 +339,21 @@ case \xce\xb2 in ?) :;; *) exit 131;; esac
 LC_CTYPE=ru_RU.CP1251
 case \xc1 in [[:upper:]]) :;; *) exit 132;; esac
 echo ctype-live-ok
+LC_CTYPE=C
+set -- "$value" x
+[ "${#value}:${#1}:${#@}:${#*}" = '8:8:2:2' ]
+LC_CTYPE=C.UTF-8
+[ "${#value}:${#1}:${#@}:${#*}" = '3:3:2:2' ]
+combining=e\xcc\x81
+malformed=\xce\xce\xb2\xe2\x82
+[ "${#combining}:${#malformed}:${#missing}" = '2:4:0' ]
+LC_ALL=C
+[ "${#value}" = 8 ]
+unset LC_ALL
+LC_CTYPE=readonly
+LOCPATH=/fixtures
+[ "${#value}" = 3 ]
+echo character-length-ok
 """)
         for name in ("β", "🙂", "aa", ".ä"):
             add(f"utf8-path/{name}", b"")
