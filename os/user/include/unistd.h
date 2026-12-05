@@ -22,6 +22,7 @@ long syscall(long, ...);
 #define W_OK 2
 #define R_OK 4
 /* Options available in both guest POSIX server profiles. */
+#define _POSIX2_LOCALEDEF 202405L
 #define _POSIX_ADVISORY_INFO 202405L
 #define _POSIX_ASYNCHRONOUS_IO 202405L
 #define _POSIX_THREAD_ATTR_STACKADDR 202405L

@@ -751,6 +751,8 @@ With a built-in codeset, locale sources can use POSIX portable names such as `<p
 
 The guest shell image includes the US-ASCII charmap at `/usr/share/i18n/charmaps/US-ASCII`. Use `localedef -f /usr/share/i18n/charmaps/US-ASCII -i numbers /tmp/example` to compile a locale source against that file.
 
+`_POSIX2_LOCALEDEF` in `<unistd.h>`, `sysconf(_SC_2_LOCALEDEF)` and `getconf POSIX2_LOCALEDEF` report the value `202405` for locale creation.
+
 The name in a `copy` statement and names of custom `LC_CTYPE` classes can be written with or without double quotes. For example, `charclass Vowel;"Separator"` declares two classes, and `"Vowel" a;e;i;o;u` assigns members to the first one.
 
 For `LC_NUMERIC`, the source requires `decimal_point`. If omitted, `thousands_sep` is empty and `grouping` specifies no digit grouping. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.

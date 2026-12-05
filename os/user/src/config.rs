@@ -32,6 +32,7 @@ pub const LOGIN_NAME_MAX: usize = 256;
 pub const EXPR_NEST_MAX: usize = 32;
 
 // Selector numbers are part of the guest C ABI in <unistd.h>.
+pub const SC_2_LOCALEDEF: i32 = 5;
 pub const SC_ADVISORY_INFO: i32 = 9;
 pub const SC_AIO_LISTIO_MAX: i32 = 10;
 pub const SC_AIO_MAX: i32 = 11;
@@ -120,7 +121,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         | SC_THREAD_CPUTIME | SC_THREAD_PROCESS_SHARED | SC_DEVICE_CONTROL
         | SC_THREAD_PRIO_INHERIT | SC_THREAD_ROBUST_PRIO_INHERIT
         | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO
-        | SC_ASYNCHRONOUS_IO => 202405,
+        | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF => 202405,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -155,6 +156,8 @@ mod tests {
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
         for (name, selector) in [
             (b"_POSIX_PRIORITY_SCHEDULING".as_slice(), SC_PRIORITY_SCHEDULING),
+            (b"_POSIX2_LOCALEDEF", SC_2_LOCALEDEF),
+            (b"POSIX2_LOCALEDEF", SC_2_LOCALEDEF),
             (b"_POSIX_ADVISORY_INFO", SC_ADVISORY_INFO),
             (b"_POSIX_ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
             (b"_POSIX_THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
