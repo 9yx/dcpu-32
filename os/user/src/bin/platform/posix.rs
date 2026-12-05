@@ -321,7 +321,7 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
                     return 1;
                 }
                 if let Some(words) = response {
-                    if server.complete_shared_memory_reply(caller, request, words).is_err() {
+                    if server.complete_shared_memory_reply(caller, process, request, words).is_err() {
                         return 1;
                     }
                 }

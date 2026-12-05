@@ -486,6 +486,7 @@ pub fn fork() -> Result<i32, u32> {
 pub(crate) fn fork_with_flags(flags:u32) -> Result<i32,u32> {
     let pid = call([FORK, flags, 0, 0])?;
     if pid == 0 {
+        crate::ffi::reset_system_in_child();
         crate::ffi::reset_stream_locks_in_child();
         crate::ffi::reset_random_lock_in_child();
         crate::ffi::reset_crypt_lock_in_child();

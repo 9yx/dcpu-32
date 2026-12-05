@@ -110,6 +110,7 @@ pub use calendar::{
     strftime_l, strptime, tzset, wcsftime, Tm, GETDATE_ERR, TZ_HAS_DAYLIGHT, TZ_NAMES, TZ_STANDARD_WEST,
 };
 pub use command::system;
+pub(crate) use command::reset_system_in_child;
 pub use crypt::{crypt, encrypt, setkey};
 pub use ctype::*;
 pub use directory::*;

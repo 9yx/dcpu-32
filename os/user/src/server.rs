@@ -460,7 +460,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     /// Publish lifecycle changes after the kernel accepts the prepared reply.
-    pub fn complete_shared_memory_reply(&mut self, caller: u32, request: Message, reply: Message) -> Result<(), u32> {
+    pub fn complete_shared_memory_reply(&mut self, caller: u32, process: u32, request: Message, reply: Message) -> Result<(), u32> {
         let exec = self.shared_exec_prepared.take() == Some(caller);
         if reply[0] == 0 {
             if exec {
@@ -471,7 +471,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.finish_file_releases();
             }
             if let Some(queues) = &mut self.named_queues {
-                let slot = task_slot(caller).ok_or(EINVAL)?;
+                let slot = task_slot(process).ok_or(EINVAL)?;
                 if request[0] == FORK {
                     queues.inherit(slot, task_slot(reply[1]).ok_or(EINVAL)?)?;
                 } else if exec {
@@ -482,7 +482,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(service) = &mut self.shared_memory else { return Ok(()) };
         if reply[0] == 0 {
             if request[0] == FORK {
-                service.inherit(caller, reply[1])?;
+                service.inherit(process, reply[1])?;
             } else if exec {
                 let slot = task_slot(caller).ok_or(EINVAL)?;
                 service.address_space_released(caller, self.processes[slot].credentials);
@@ -780,7 +780,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         } else {
             None
         };
-        if sibling && route.is_none() && internet_operation.is_none()
+        if sibling && request != [FORK, 0, 0, 0] && route.is_none() && internet_operation.is_none()
             && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
@@ -1370,7 +1370,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Message {
         let reply = self.request(caller, request, put, get).expect("immediate reply");
-        self.complete_shared_memory_reply(caller, request, reply).expect("accepted reply");
+        self.complete_shared_memory_reply(caller, caller, request, reply).expect("accepted reply");
         reply
     }
 
@@ -4843,7 +4843,7 @@ mod tests {
         assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
         assert_eq!(call(&mut server, 3, [READ | 1 << 16, 3, 0, 0]), None);
         server.shared_exec_prepared = Some(1);
-        server.complete_shared_memory_reply(1, [EXEC_ARGS, 0, 0, 0], [0; 4]).unwrap();
+        server.complete_shared_memory_reply(1, 1, [EXEC_ARGS, 0, 0, 0], [0; 4]).unwrap();
         assert!(!server.cancel_io(3));
         assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]), Some([0, 1, 0, 0]));
         assert_eq!(server.next_pipe_reply(), None);

@@ -4,10 +4,63 @@ use core::{ffi::{c_char, c_int}, ptr};
 
 use super::{exec::execv, failure};
 use crate::{
-    signal::{sigaction, signal_bit, sigprocmask, SigAction, SIGCHLD, SIGINT, SIGQUIT, SIG_BLOCK, SIG_SETMASK},
+    pthread::{cancellation::{checkpoint, pthread_testcancel}, Mutex},
+    signal::{kill, sigaction, signal_bit, sigprocmask, SigAction, SIGCHLD, SIGINT, SIGKILL, SIGQUIT,
+             SIG_BLOCK, SIG_SETMASK},
     spawn::{spawn_with, Attributes, FileActions, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK},
-    waitpid, EINTR,
+    transport::waitpid_result, EINTR, ESRCH, WNOHANG,
 };
+use dcpu32_os_abi::process::CANCEL_PENDING;
+
+struct SignalState {
+    users: usize,
+    interrupt: SigAction,
+    quit: SigAction,
+}
+
+static SIGNAL_LOCK: Mutex = Mutex::new();
+static mut SIGNALS: SignalState = SignalState {
+    users: 0, interrupt: SigAction::DEFAULT, quit: SigAction::DEFAULT,
+};
+
+pub(crate) fn reset_system_in_child() {
+    // The child inherits the actual dispositions, but no other callers of system().
+    unsafe { SIGNALS.users = 0; }
+    SIGNAL_LOCK.reset_in_child();
+}
+
+fn with_signals<T>(action: impl FnOnce(&mut SignalState) -> Result<T, u32>) -> Result<T, u32> {
+    SIGNAL_LOCK.lock()?;
+    let result = action(unsafe { &mut *ptr::addr_of_mut!(SIGNALS) });
+    let unlocked = SIGNAL_LOCK.unlock();
+    result.and_then(|value| unlocked.map(|()| value))
+}
+
+fn ignore_command_signals() -> Result<[SigAction; 2], u32> {
+    with_signals(|state| {
+        if state.users == 0 {
+            let interrupt = sigaction(SIGINT, Some(SigAction::IGNORE))?;
+            state.quit = sigaction(SIGQUIT, Some(SigAction::IGNORE)).inspect_err(|_| {
+                let _ = sigaction(SIGINT, Some(interrupt));
+            })?;
+            state.interrupt = interrupt;
+        }
+        state.users += 1;
+        Ok([state.interrupt, state.quit])
+    })
+}
+
+fn restore_command_signals() -> Result<(), u32> {
+    with_signals(|state| {
+        state.users -= 1;
+        if state.users == 0 {
+            let interrupt = sigaction(SIGINT, Some(state.interrupt));
+            let quit = sigaction(SIGQUIT, Some(state.quit));
+            interrupt.and(quit)?;
+        }
+        Ok(())
+    })
+}
 
 /// The command and C environment must remain readable through the fork.
 pub(super) unsafe fn spawn_shell(
@@ -20,8 +73,12 @@ pub(super) unsafe fn spawn_shell(
 }
 
 pub(super) fn wait(pid: c_int) -> Result<c_int, u32> {
+    checkpoint(wait_for_shell(pid))
+}
+
+fn wait_for_shell(pid: c_int) -> Result<c_int, u32> {
     loop {
-        match waitpid(pid, 0) {
+        match waitpid_result(pid, 0) {
             Err(EINTR) => continue,
             result => return result.map(|(_, status)| status),
         }
@@ -29,14 +86,8 @@ pub(super) fn wait(pid: c_int) -> Result<c_int, u32> {
 }
 
 fn run(command: *const c_char) -> Result<c_int, u32> {
-    let interrupt = sigaction(SIGINT, Some(SigAction::IGNORE))?;
-    let quit = match sigaction(SIGQUIT, Some(SigAction::IGNORE)) {
-        Ok(action) => action,
-        Err(error) => {
-            let _ = sigaction(SIGINT, Some(interrupt));
-            return Err(error);
-        }
-    };
+    pthread_testcancel();
+    let [interrupt, quit] = ignore_command_signals()?;
     let mask = sigprocmask(SIG_BLOCK, signal_bit(SIGCHLD));
     let status = mask.and_then(|signal_mask| {
         let mut attrs = Attributes {
@@ -49,14 +100,24 @@ fn run(command: *const c_char) -> Result<c_int, u32> {
                 attrs.signal_default |= signal_bit(signal).unwrap();
             }
         }
-        unsafe { spawn_shell(command, None, Some(&attrs)) }.and_then(wait)
+        let pid = unsafe { spawn_shell(command, None, Some(&attrs)) }?;
+        let result = wait_for_shell(pid);
+        if result == Err(CANCEL_PENDING) {
+            // The kernel has disabled cancellation for cleanup. Only signal
+            // a child that still belongs to this process and needs reaping.
+            if matches!(waitpid_result(pid, WNOHANG), Ok((0, _)))
+                && matches!(kill(pid, SIGKILL), Ok(()) | Err(ESRCH))
+            {
+                let _ = wait_for_shell(pid);
+            }
+        }
+        result
     });
 
     // Restore dispositions before unblocking a pending SIGCHLD handler.
-    let interrupt = sigaction(SIGINT, Some(interrupt));
-    let quit = sigaction(SIGQUIT, Some(quit));
+    let signals = restore_command_signals();
     let mask = mask.and_then(|mask| sigprocmask(SIG_SETMASK, Some(mask)));
-    status.and_then(|status| interrupt.and(quit).and(mask).map(|_| status))
+    checkpoint(status.and_then(|status| signals.and(mask).map(|_| status)))
 }
 
 /// # Safety

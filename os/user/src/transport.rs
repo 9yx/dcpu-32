@@ -459,11 +459,15 @@ pub fn fork_caller(caller: u32, flags: u32) -> Result<u32, u32> {
 
 /// Return the reaped PID and its encoded status. WNOHANG can return (0, 0).
 pub fn waitpid(pid: i32, options: u32) -> Result<(i32, i32), u32> {
+    crate::pthread::cancellation::checkpoint(waitpid_result(pid, options))
+}
+
+pub(crate) fn waitpid_result(pid: i32, options: u32) -> Result<(i32, i32), u32> {
     let reply = invoke(WAITPID, pid as u32, [options, 0, 0, 0]);
     if reply.status == 0 {
         Ok((reply.words[0] as i32, reply.words[1] as i32))
     } else {
-        crate::pthread::cancellation::checkpoint(Err(reply.words[0]))
+        Err(reply.words[0])
     }
 }
 
