@@ -33,6 +33,7 @@ struct Stack([u8; 16384]);
 static mut THREAD: Stack = Stack([0; 16384]);
 static mut PRIVATE: Stack = Stack([0; 16384]);
 static mut CHILD: Stack = Stack([0; 16384]);
+static SHARED_MAPPING: AtomicU32 = AtomicU32::new(0);
 static STATE: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn thread(_: *mut c_void) -> i32 {
@@ -50,6 +51,17 @@ extern "C" fn private_thread(fd: *mut c_void) -> i32 {
     close(fd as i32).unwrap();
     STATE.store(3, Ordering::SeqCst);
     0
+}
+
+extern "C" fn shared_vm_child(argument: *mut c_void) -> i32 {
+    let (parent, segment) = unsafe { *argument.cast::<(u32, i32)>() };
+    let pid = dcpu32_user::getpid().unwrap();
+    assert_ne!(parent, pid);
+    signal::sigaction(SIGUSR1, Some(signal::SigAction::IGNORE)).unwrap();
+    let pointer = dcpu32_user::sysv_shared_memory::shmat(segment, ptr::null(), 0).unwrap();
+    unsafe { pointer.cast::<u32>().write_volatile(pid) };
+    SHARED_MAPPING.store(pointer as u32, Ordering::Release);
+    29
 }
 
 extern "C" fn fs_child(fd: *mut c_void)->i32 {
@@ -415,6 +427,26 @@ fn run() -> i32 {
     assert_eq!(signal::sigwait(mask), Ok(SIGUSR1));
     close(procfd).unwrap();
     let top = unsafe { ptr::addr_of_mut!(CHILD.0).cast::<u8>().add(16384) };
+    let parent = dcpu32_user::getpid().unwrap();
+    let saved = signal::sigaction(SIGUSR1, Some(signal::SigAction::DEFAULT)).unwrap();
+    use dcpu32_user::sysv_shared_memory as shm;
+    let segment = shm::shmget(shm::IPC_PRIVATE, 4, 0o600).unwrap();
+    let mut launch = (parent, segment);
+    for share_signals in [false, true] {
+        let flags = SIGCHLD | dcpu32_user::linux_process::CLONE_VM as i32
+            | if share_signals { dcpu32_user::linux_process::CLONE_SIGHAND as i32 } else { 0 };
+        let pid = unsafe { clone(shared_vm_child, top, flags, ptr::addr_of_mut!(launch).cast()) };
+        assert!(pid > 0);
+        assert_eq!(waitpid(pid, 0), Ok((pid, 29 << 8)));
+        let pointer = SHARED_MAPPING.swap(0, Ordering::Acquire) as *mut u32;
+        assert!(!pointer.is_null());
+        assert_eq!(unsafe { pointer.read_volatile() }, pid as u32);
+        assert_eq!(shm::status(segment).unwrap().attachments, 1);
+        unsafe { shm::shmdt(pointer.cast()).unwrap() };
+        assert_eq!(signal::sigaction(SIGUSR1, None).unwrap().is_ignored(), share_signals);
+    }
+    shm::remove(segment).unwrap();
+    signal::sigaction(SIGUSR1, Some(saved)).unwrap();
     let pid = unsafe { clone(pid_namespace_child, top, SIGCHLD | dcpu32_user::linux_process::CLONE_NEWPID as i32, self_fd as *mut c_void) };
     assert!(pid > 1);
     assert_eq!(waitpid(pid, 0), Ok((pid, 37 << 8)));

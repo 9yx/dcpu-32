@@ -48,12 +48,10 @@ struct Attachment {
 #[derive(Clone, Copy)]
 struct Process {
     pid: i32,
-    attachments: [Option<Attachment>; ATTACHMENTS_MAX],
+    space: usize,
 }
 
-impl Process {
-    const EMPTY: Self = Self { pid: 0, attachments: [None; ATTACHMENTS_MAX] };
-}
+type Attachments = [Option<Attachment>; ATTACHMENTS_MAX];
 
 struct Segment {
     id: i32,
@@ -66,13 +64,14 @@ struct Segment {
 
 pub struct SharedMemory {
     segments: [Option<Segment>; SEGMENTS_MAX],
-    processes: [Process; MAX_TASKS],
+    processes: [Option<Process>; MAX_TASKS],
+    spaces: [Attachments; MAX_TASKS],
     last_id: i32,
 }
 
 impl SharedMemory {
     pub const fn new() -> Self {
-        Self { segments: [const { None }; SEGMENTS_MAX], processes: [Process::EMPTY; MAX_TASKS], last_id: 0 }
+        Self { segments: [const { None }; SEGMENTS_MAX], processes: [None; MAX_TASKS], spaces: [[None; ATTACHMENTS_MAX]; MAX_TASKS], last_id: 0 }
     }
 
     /// Reserve zeroed storage before publishing the new identifier or key.
@@ -124,8 +123,8 @@ impl SharedMemory {
             let Some(segment) = segment else { continue; };
             let status = segment.status;
             if !status.permissions.can_report(caller) { continue; }
-            let count = self.processes.iter().filter(|process| {
-                process.attachments.iter().flatten().any(|attachment| attachment.segment == index)
+            let count = self.processes.iter().flatten().filter(|process| {
+                self.spaces[process.space].iter().flatten().any(|attachment| attachment.segment == index)
             }).count() as u32;
             emit(Entry {
                 facility: Facility::Memory, id: segment.id,
@@ -177,14 +176,15 @@ impl SharedMemory {
         let length = rounded(segment.status.size);
         let address = placement(address, length, round_down)?;
         let process_slot = process_slot(caller.pid)?;
-        let process = self.processes[process_slot];
-        if process.pid != 0 && process.pid != caller.pid {
-            return Err(EINVAL);
-        }
-        let entry = process.attachments.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let space = match self.space(caller.pid)? {
+            Some(space) => space,
+            None => self.free_space()?,
+        };
+        let attachments = &self.spaces[space];
+        let entry = attachments.iter().position(Option::is_none).ok_or(EMFILE)?;
         if let Some(address) = address {
             let end = address + length;
-            if process.attachments.iter().flatten().any(|attachment| {
+            if attachments.iter().flatten().any(|attachment| {
                 let other = self.segments[attachment.segment].as_ref().unwrap();
                 address < attachment.address + rounded(other.status.size) && attachment.address < end
             }) {
@@ -193,9 +193,8 @@ impl SharedMemory {
         }
 
         let address = map(AttachMapping { storage: segment.storage, length, address, writable: !read_only })?;
-        let process = &mut self.processes[process_slot];
-        process.pid = caller.pid;
-        process.attachments[entry] = Some(Attachment { segment: slot, address });
+        self.processes[process_slot] = Some(Process { pid: caller.pid, space });
+        self.spaces[space][entry] = Some(Attachment { segment: slot, address });
         let segment = self.segments[slot].as_mut().unwrap();
         segment.report_flags |= FIRST_EVENT;
         segment.status.attachments += 1;
@@ -208,11 +207,8 @@ impl SharedMemory {
         &mut self, address: u32, caller: Caller,
         unmap: impl FnOnce(u32, u32) -> Result<(), u32>,
     ) -> Result<(), u32> {
-        let process = &mut self.processes[process_slot(caller.pid)?];
-        if process.pid != caller.pid {
-            return Err(EINVAL);
-        }
-        let entry = process.attachments.iter_mut()
+        let space = self.space(caller.pid)?.ok_or(EINVAL)?;
+        let entry = self.spaces[space].iter_mut()
             .find(|entry| entry.is_some_and(|attachment| attachment.address == address))
             .ok_or(EINVAL)?;
         let index = entry.unwrap().segment;
@@ -223,36 +219,57 @@ impl SharedMemory {
         Ok(())
     }
 
-    /// Record the aliases copied by a successful address-space clone.
-    pub fn inherit(&mut self, parent_pid: i32, child: i32) -> Result<(), u32> {
-        let parent = self.processes[process_slot(parent_pid)?];
+    fn space(&self, pid: i32) -> Result<Option<usize>, u32> {
+        match self.processes[process_slot(pid)?] {
+            Some(process) if process.pid != pid => Err(EINVAL),
+            process => Ok(process.map(|process| process.space)),
+        }
+    }
+
+    fn free_space(&self) -> Result<usize, u32> {
+        let used = self.processes.iter().flatten().fold(0u32, |mask, p| mask | (1 << p.space));
+        let space = used.trailing_ones() as usize;
+        if space < MAX_TASKS { Ok(space) } else { Err(ENOSPC) }
+    }
+
+    pub fn inherit(&mut self, parent_pid: i32, child: i32, share_vm: bool) -> Result<(), u32> {
+        let parent_slot = process_slot(parent_pid)?;
         let child_slot = process_slot(child)?;
-        if self.processes[child_slot].pid != 0 {
+        if child_slot == parent_slot || self.processes[child_slot].is_some() {
             return Err(EINVAL);
         }
-        if parent.pid == 0 {
-            return Ok(());
-        }
-        if parent.pid != parent_pid {
-            return Err(EINVAL);
-        }
-        let child = Process { pid: child, ..parent };
-        for attachment in child.attachments.iter().flatten() {
-            self.segments[attachment.segment].as_mut().unwrap().status.attachments += 1;
-        }
-        self.processes[child_slot] = child;
+        let parent = self.space(parent_pid)?;
+        let space = if share_vm {
+            match parent {
+                Some(space) => space,
+                None => {
+                    let space = self.free_space()?;
+                    self.processes[parent_slot] = Some(Process { pid: parent_pid, space });
+                    space
+                }
+            }
+        } else {
+            let Some(parent) = parent else { return Ok(()) };
+            let space = self.free_space()?;
+            self.spaces[space] = self.spaces[parent];
+            for attachment in self.spaces[space].iter().flatten() {
+                self.segments[attachment.segment].as_mut().unwrap().status.attachments += 1;
+            }
+            space
+        };
+        self.processes[child_slot] = Some(Process { pid: child, space });
         Ok(())
     }
 
-    /// Drop attachment records after the VM has destroyed or replaced the
-    /// address space. The same transition handles both exit and exec.
+    /// Exec and exit release the aliases when the last user leaves the space.
     pub fn address_space_released(&mut self, caller: Caller) {
-        let Ok(slot) = process_slot(caller.pid) else { return };
-        if self.processes[slot].pid != caller.pid {
+        let Ok(Some(space)) = self.space(caller.pid) else { return };
+        self.processes[process_slot(caller.pid).unwrap()] = None;
+        if self.processes.iter().flatten().any(|process| process.space == space) {
             return;
         }
-        let process = core::mem::replace(&mut self.processes[slot], Process::EMPTY);
-        for attachment in process.attachments.into_iter().flatten() {
+        let attachments = core::mem::replace(&mut self.spaces[space], [None; ATTACHMENTS_MAX]);
+        for attachment in attachments.into_iter().flatten() {
             mark_detached(self.segments[attachment.segment].as_mut().unwrap(), caller);
         }
     }
@@ -374,7 +391,7 @@ mod tests {
         assert_eq!(memory.status(old, OWNER).unwrap().attachments, 2);
         assert_eq!(memory.remove(old, MEMBER, |_, _| panic!()), Err(EPERM));
         memory.remove(old, OWNER, |_, _| panic!()).unwrap();
-        memory.inherit(OWNER.pid, MEMBER.pid).unwrap();
+        memory.inherit(OWNER.pid, MEMBER.pid, false).unwrap();
         assert_eq!(memory.attach(old, OWNER, 0, false, false, |_| panic!()), Err(EINVAL));
         assert_eq!(memory.status(old, OWNER), Err(EINVAL));
         assert_eq!(memory.get(6, 0, 0, OWNER, |_| panic!()), Err(ENOENT));
@@ -409,16 +426,40 @@ mod tests {
             Ok(START)
         }).unwrap();
         let stale = Caller { pid: OWNER.pid + MAX_TASKS as i32, ..OWNER };
-        assert_eq!(memory.inherit(stale.pid, MEMBER.pid), Err(EINVAL));
+        assert_eq!(memory.inherit(stale.pid, MEMBER.pid, false), Err(EINVAL));
         memory.address_space_released(stale);
         assert_eq!(memory.status(id, OWNER).unwrap().attachments, 1);
-        memory.inherit(OWNER.pid, MEMBER.pid).unwrap();
+        memory.inherit(OWNER.pid, MEMBER.pid, false).unwrap();
         assert_eq!(memory.status(id, OWNER).unwrap().attachments, 2);
         memory.address_space_released(Caller { now: 120, ..MEMBER });
         let status = memory.status(id, OWNER).unwrap();
         assert_eq!((status.attachments, status.detach_time, status.last_pid), (1, 120, MEMBER.pid));
         memory.attach(id, MEMBER, START, false, false, |_| Ok(START)).unwrap();
         assert_eq!(memory.status(id, OWNER).unwrap().attachments, 2);
+    }
+
+    #[test]
+    fn shared_vm_members_see_late_attachments_and_fork_copies_them_once() {
+        let mut memory = SharedMemory::new();
+        let id = memory.get(IPC_PRIVATE, 1, 0o660, OWNER, |_| Ok(10)).unwrap();
+        memory.inherit(OWNER.pid, MEMBER.pid, true).unwrap();
+        memory.attach(id, OWNER, START, false, false, |_| Ok(START)).unwrap();
+        memory.detach(START, MEMBER, |_, _| Ok(())).unwrap();
+        assert_eq!(memory.detach(START, OWNER, |_, _| panic!()), Err(EINVAL));
+        memory.attach(id, MEMBER, START, false, false, |_| Ok(START)).unwrap();
+        let forked = Caller { pid: 5, ..OWNER };
+        memory.inherit(OWNER.pid, forked.pid, false).unwrap();
+        assert_eq!(memory.status(id, OWNER).unwrap().attachments, 2);
+        memory.address_space_released(OWNER);
+        assert_eq!(memory.status(id, OWNER).unwrap().attachments, 2);
+        let reused = Caller { pid: OWNER.pid + MAX_TASKS as i32, ..OWNER };
+        assert_eq!(memory.detach(START, reused, |_, _| panic!()), Err(EINVAL));
+        memory.attach(id, reused, START, false, false, |_| Ok(START)).unwrap();
+        memory.address_space_released(MEMBER);
+        assert_eq!(memory.status(id, OWNER).unwrap().attachments, 2);
+        memory.detach(START, forked, |_, _| Ok(())).unwrap();
+        memory.address_space_released(reused);
+        assert_eq!(memory.status(id, OWNER).unwrap().attachments, 0);
     }
 
     #[test]

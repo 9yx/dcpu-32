@@ -82,6 +82,8 @@ pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// X=entry argument, Y=detach flag and optional stack mapping page count. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
 /// Private FORK_CALLER flags for creating child namespaces.
+pub const FORK_SHARE_SIGHAND: u32 = 0x800;
+pub const FORK_SHARE_VM: u32 = 0x100;
 pub const FORK_NEW_USER_NAMESPACE: u32 = 0x1000_0000;
 pub const FORK_NEW_PID_NAMESPACE: u32 = 0x2000_0000;
 

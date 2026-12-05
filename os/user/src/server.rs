@@ -229,7 +229,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     fs_groups: fd_groups::FdGroups,
     transfers: [TaskTransfer; MAX_TASKS],
     files: OpenFiles,
-    fork_caller: fn(u32, u32) -> Result<u32, u32>,
+    fork_caller: fn(u32, Message) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
@@ -289,13 +289,13 @@ impl Server<'static, NoDisk> {
 }
 
 impl<'a, D: BlockDevice> Server<'a, D> {
-    pub const fn with_disk(disk: D, fork_caller: fn(u32, u32) -> Result<u32, u32>) -> Self {
+    pub const fn with_disk(disk: D, fork_caller: fn(u32, Message) -> Result<u32, u32>) -> Self {
         Self::with_process_ops(disk, fork_caller, |_, _, _| Err(ENOSYS), &mut [])
     }
 
     pub const fn with_process_ops(
         disk: D,
-        fork_caller: fn(u32, u32) -> Result<u32, u32>,
+        fork_caller: fn(u32, Message) -> Result<u32, u32>,
         exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
         scratch: &'a mut [u8],
     ) -> Self {
@@ -486,7 +486,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let Some(service) = &mut self.shared_memory else { return Ok(()) };
         if reply[0] == 0 {
             if request[0] == FORK {
-                service.inherit(process, reply[1])?;
+                service.inherit(process, reply[1], request[1] & crate::linux_process::CLONE_VM != 0)?;
             } else if exec {
                 let slot = task_slot(caller).ok_or(EINVAL)?;
                 service.address_space_released(caller, self.processes[slot].credentials);
@@ -875,9 +875,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS};
+            use crate::linux_process::{CLONE_SIGHAND, CLONE_VM, CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS};
             let flags = request[1];
-            if request[2..] != [0, 0] || flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS) != 0
+            if (flags & CLONE_VM == 0 && (flags & CLONE_SIGHAND != 0 || request[2..] != [0, 0])) || flags & !(CLONE_SIGHAND | CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS) != 0
                 || (flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0) {
                 return Some([EINVAL, 0, 0, 0]);
             }
@@ -894,7 +894,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     Err(errno) => return Some([errno, 0, 0, 0]),
                 }
             }
-            return Some(match self.fork(slot, caller, flags) {
+            return Some(match self.fork(slot, caller, request) {
                 Ok(child) => {
                     if let Some(group) = net { self.start_network_group(child, child, group); }
                     if let Some(group) = mount_group { self.fs.mounts.assign(child, child, group); }
@@ -1975,8 +1975,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         None
     }
 
-    fn fork(&mut self, parent: usize, caller: u32, sharing:u32) -> Result<u32, u32> {
-        let child = (self.fork_caller)(caller, sharing & (crate::linux_process::CLONE_NEWPID | crate::linux_process::CLONE_NEWUSER))?;
+    fn fork(&mut self, parent: usize, caller: u32, [_, sharing, entry, top]: Message) -> Result<u32, u32> {
+        let flags = sharing & (crate::linux_process::CLONE_SIGHAND | crate::linux_process::CLONE_VM | crate::linux_process::CLONE_NEWPID | crate::linux_process::CLONE_NEWUSER);
+        let child = (self.fork_caller)(caller, [flags, entry, top, top])?;
         let slot = task_slot(child).ok_or(EINVAL)?;
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);

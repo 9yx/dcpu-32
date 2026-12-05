@@ -182,6 +182,7 @@ struct Task {
     next_namespace_pid: u32,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
     process_id: u32,
+    sighand_group: u8, // Owned by the process leader.
     parent: u32,
     membership: Membership,
     adopted: bool,
@@ -220,6 +221,7 @@ impl Task {
         next_namespace_pid: 2,
         pid: 0,
         process_id: 0,
+        sighand_group: 0,
         parent: 0,
         membership: Membership::new(0),
         adopted: false,
@@ -448,6 +450,7 @@ impl Kernel {
             task.state = State::Ready;
             task.pid = slot as u32 + 1;
             task.process_id = task.pid;
+            task.sighand_group = slot as u8;
             task.membership = Membership::new(if slot == SERVER || backend_enabled(services, slot) {
                 slot as u32 + 1
             } else {
@@ -959,7 +962,14 @@ impl Kernel {
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
 
-    fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>) {
+    fn private_sighand_group(&self, slot: usize) -> u8 {
+        let used = self.tasks[..self.slot_end].iter().enumerate()
+            .filter(|(index, task)| *index != slot && task.state != State::Dead && task.pid == task.process_id)
+            .fold(0u32, |used, (_, task)| used | (1 << task.sighand_group));
+        used.trailing_ones() as u8
+    }
+
+    fn fork_caller(&mut self, mut copy: impl FnMut(u32, usize) -> Result<u32, u32>, transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
         let Some(parent) = self.transaction_owner() else {
             return;
         };
@@ -975,8 +985,13 @@ impl Kernel {
         let Some((slot, pid)) = self.free_task() else {
             return self.tasks[SERVER].error(EAGAIN);
         };
-        let flags = self.tasks[SERVER].frame.payload()[0];
-        if flags & !(process_abi::FORK_NEW_PID_NAMESPACE | process_abi::FORK_NEW_USER_NAMESPACE) != 0 {
+        let [flags, entry, top, argument] = self.tasks[SERVER].frame.payload();
+        let share_vm = flags & process_abi::FORK_SHARE_VM != 0;
+        const START_BYTES: u32 = dcpu32_os_abi::ENTRY_ARGUMENT_HOME_BYTES + dcpu32_os_abi::THREAD_CONTROL_BYTES;
+        let share_sighand = flags & process_abi::FORK_SHARE_SIGHAND != 0;
+        if share_sighand && !share_vm || share_vm && (entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0)
+            || !share_vm && [entry, top, argument] != [0; 3]
+            || flags & !(process_abi::FORK_SHARE_SIGHAND | process_abi::FORK_SHARE_VM | process_abi::FORK_NEW_PID_NAMESPACE | process_abi::FORK_NEW_USER_NAMESPACE) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
         let new_user = flags & process_abi::FORK_NEW_USER_NAMESPACE != 0;
@@ -995,13 +1010,23 @@ impl Kernel {
             Ok(path) => path,
             Err(errno) => return self.tasks[SERVER].error(errno),
         };
-        let mut frame = self.tasks[parent].frame;
-        frame.root = match copy(frame.root, slot) {
-            Ok(root) => root,
-            Err(errno) => {
-                self.tasks[SERVER].error(errno);
-                return;
+        let parent_frame = self.tasks[parent].frame;
+        let frame = if share_vm {
+            let frame = Context::launch(parent_frame.root, entry, top, argument);
+            if let Err(errno) = transfer(BufferOperation::WriteUser {
+                root: frame.root, address: frame.regs[SP], bytes: &[0; START_BYTES as usize],
+            }) {
+                return self.tasks[SERVER].error(errno);
             }
+            frame
+        } else {
+            let mut frame = parent_frame;
+            frame.root = match copy(frame.root, slot) {
+                Ok(root) => root,
+                Err(errno) => return self.tasks[SERVER].error(errno),
+            };
+            frame.complete(0, SERVER_PID, [0; 4]);
+            frame
         };
         self.consume_namespace_pids(leader);
         if new_user {
@@ -1011,13 +1036,13 @@ impl Kernel {
                 self.user_namespaces[parent_ns as usize].allow_setgroups,
                 self.tasks[parent].sets().effective & (1 << dcpu32_os_abi::capability::SETFCAP) != 0);
         }
-        frame.complete(0, SERVER_PID, [0; 4]);
         self.tasks[slot] = Task {
             user_namespace,
             pid_path: path,
             next_namespace_pid: 2,
             pid,
             process_id: pid,
+            sighand_group: if share_sighand { self.tasks[leader].sighand_group } else { self.private_sighand_group(slot) },
             cgroup:self.cgroup_slot(parent),
             parent: self.tasks[parent].process_id,
             frame,
@@ -1030,7 +1055,7 @@ impl Kernel {
             executed: false,
             stopped: false,
             job_change: None,
-            signals: self.tasks[parent].signals.forked(frame.root),
+            signals: if share_vm { self.tasks[parent].signals.new_thread() } else { self.tasks[parent].signals.forked(frame.root) },
             filter: self.tasks[parent].filter,
             no_new_privs: self.tasks[parent].no_new_privs,
             capabilities: if new_user { Some(capability::Sets::NEW_NAMESPACE) } else { self.tasks[parent].capabilities },
@@ -1271,6 +1296,7 @@ impl Kernel {
                 };
                 let root_uid = self.user_namespaces[self.tasks[slot].user_namespace as usize].root_uid();
                 self.tasks[slot].exec_capabilities(root_uid);
+                self.tasks[slot].sighand_group = self.private_sighand_group(slot);
                 self.tasks[slot].signals.exec();
                 self.tasks[slot].cancellation = cancellation::Cancellation::DEFAULT;
             }
@@ -1863,7 +1889,7 @@ impl Kernel {
                 self.cancellation_call(caller, frame.regs[B], frame.regs[A]);
             }
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
-            (FORK_CALLER, SERVER) => self.fork_caller(copy),
+            (FORK_CALLER, SERVER) => self.fork_caller(copy, &mut transfer),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
                 self.copy_client_buffer(op == COPY_TO_CALLER, transfer)
@@ -4905,6 +4931,43 @@ mod tests {
             assert_eq!(retired, [root]);
             k.release_retired(|_| panic!("root already retired"));
         }
+    }
+
+    #[test]
+    fn clone_vm_validates_the_new_stack_and_exec_separates_signal_handlers() {
+        let mut kernel = boot();
+        let owner = kernel.tasks[CLIENT].pid;
+        let root = kernel.tasks[CLIENT].frame.root;
+        let group = kernel.tasks[CLIENT].sighand_group;
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        let flags = process_abi::FORK_SHARE_VM | process_abi::FORK_SHARE_SIGHAND;
+        for outcome in [Err(EFAULT), Ok(())] {
+            kernel.current = SERVER;
+            kernel.tasks[SERVER].frame.complete(FORK_CALLER, owner, [flags, 0x402000, 0x9000, 0x1234]);
+            kernel.syscall(|_, _| panic!("shared VM was copied"), |_| unreachable!(), |op| {
+                let BufferOperation::WriteUser { root: target, address, bytes } = op else { unreachable!() };
+                assert_eq!((target, address, bytes), (root, 0x8fe0, &[0; 32][..]));
+                outcome
+            }, |_| unreachable!());
+            if outcome.is_err() {
+                assert_eq!(kernel.tasks[SERVER].frame.regs[B], EFAULT);
+                assert!(kernel.prepared.is_none());
+            }
+        }
+        let pid = kernel.tasks[SERVER].frame.regs[B];
+        let child = task_slot(pid).unwrap();
+        run(&mut kernel, SERVER, 3, owner, [0, pid, 0, 0]);
+        let frame = kernel.tasks[child].frame;
+        assert_eq!((frame.root, frame.pc, frame.regs[A], frame.regs[SP]), (root, 0x402000, 0x1234, 0x8fe0));
+        assert_eq!(kernel.tasks[child].sighand_group, group);
+        run(&mut kernel, child, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, pid, |_| Ok(NEW_IMAGE));
+        run(&mut kernel, SERVER, 3, pid, [0; 4]);
+        assert_ne!(kernel.tasks[child].sighand_group, group);
+        assert_eq!(kernel.tasks[CLIENT].frame.root, root);
+        kernel.release_retired(|_| panic!("parent still uses the original image"));
     }
 
     #[test]

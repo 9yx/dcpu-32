@@ -83,8 +83,8 @@ impl SharedMemoryService {
         }
     }
 
-    pub(super) fn inherit(&mut self, parent: u32, child: u32) -> Result<(), u32> {
-        self.memory.inherit(parent as i32, child as i32)
+    pub(super) fn inherit(&mut self, parent: u32, child: u32, share_vm: bool) -> Result<(), u32> {
+        self.memory.inherit(parent as i32, child as i32, share_vm)
     }
 
     pub(super) fn address_space_released(&mut self, pid: u32, credentials: Credentials) {

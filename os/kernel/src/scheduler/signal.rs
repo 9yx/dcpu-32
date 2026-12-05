@@ -1063,11 +1063,13 @@ impl Kernel {
     }
 
     fn publish_sibling_action(&mut self, slot: usize, number: i32) {
-        let process = self.tasks[slot].process_id;
+        let group = self.tasks[self.tasks[slot].leader_slot()].sighand_group;
         let action = self.tasks[slot].signals.actions[number as usize - 1];
-        for (index, sibling) in self.tasks.iter_mut().enumerate() {
-            if index != slot && sibling.process_id == process && sibling.alive() {
-                sibling.signals.install_action(number, action);
+        for index in 0..self.slot_end {
+            let sibling = &self.tasks[index];
+            if index != slot && (sibling.alive() || sibling.state == State::ForkPending)
+                && self.tasks[sibling.leader_slot()].sighand_group == group {
+                self.tasks[index].signals.install_action(number, action);
             }
         }
     }

@@ -104,6 +104,8 @@ pub(crate) fn futex_with_layout(address: *const u32, operation: u32, value: u32,
     }
 }
 
+pub const CLONE_VM: u32 = dcpu32_os_abi::process::FORK_SHARE_VM;
+pub const CLONE_SIGHAND: u32 = dcpu32_os_abi::process::FORK_SHARE_SIGHAND;
 pub const CLONE_FS:u32=0x200;
 pub const CLONE_FILES: u32 = 0x400;
 pub const CLONE_NEWNS: u32 = 0x00020000;

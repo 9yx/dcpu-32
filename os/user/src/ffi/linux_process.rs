@@ -46,6 +46,11 @@ struct Launch {
     argument: *mut c_void,
 }
 
+extern "C" fn shared_process(pointer: u32) -> ! {
+    let launch = unsafe { (pointer as *const Launch).read() };
+    crate::exit(unsafe { (launch.entry)(launch.argument) })
+}
+
 extern "C" fn worker(pointer: u32) -> ! {
     let launch = unsafe { (pointer as *const Launch).read() };
     let status = unsafe { (launch.entry)(launch.argument) };
@@ -64,10 +69,10 @@ pub unsafe extern "C" fn clone(
     flags: u32,
     argument: *mut c_void,
 ) -> c_int {
-    const VM: u32 = 0x100;
+    const VM: u32 = linux_process::CLONE_VM;
     const FS: u32 = 0x200;
     const FILES: u32 = 0x400;
-    const SIGHAND: u32 = 0x800;
+    const SIGHAND: u32 = linux_process::CLONE_SIGHAND;
     const THREAD: u32 = 0x10000;
     let Some(entry) = start else {
         return pid_result(Err(EINVAL));
@@ -95,12 +100,19 @@ pub unsafe extern "C" fn clone(
             },
         );
     }
-    if flags & !(FS | FILES) != (VM | SIGHAND | THREAD) {
+    let shared_child = flags & !(FS | FILES | SIGHAND) == (VM | dcpu32_os_abi::signal::SIGCHLD as u32);
+    if !shared_child && flags & !(FS | FILES) != (VM | SIGHAND | THREAD) {
         return pid_result(Err(EOPNOTSUPP));
     }
     let record = (top - core::mem::size_of::<Launch>()) & !15;
     unsafe {
         (record as *mut Launch).write(Launch { entry, argument });
+        if shared_child {
+            return pid_result(crate::transport::call_words([
+                crate::protocol::FORK, namespaces | VM | (flags & (FS | FILES | SIGHAND)),
+                shared_process as *const () as usize as u32, record as u32,
+            ]).map(|reply| reply[1] as i32));
+        }
         let options = u32::from(flags & FILES == 0)
             | (u32::from(namespaces & linux_process::CLONE_NEWUTS != 0) << 1)
             | (u32::from(flags & FS == 0) << 2)
