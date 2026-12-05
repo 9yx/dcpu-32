@@ -1,4 +1,4 @@
-[English](isa.md) · Русский
+[English](isa.md) · Русский · [简体中文](isa.zh-Hans.md) · [日本語](isa.ja.md)
 
 # DCPU-32 ISA 1.0-draft
 

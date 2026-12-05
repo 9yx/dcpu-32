@@ -1,4 +1,4 @@
-[English](sysmem.md) · Русский
+[English](sysmem.md) · Русский · [简体中文](sysmem.zh-Hans.md) · [日本語](sysmem.ja.md)
 
 # Sysmem и разделяемые буферы
 

@@ -1,4 +1,4 @@
-English · [Русский](linux.ru.md)
+English · [Русский](linux.ru.md) · [简体中文](linux.zh-Hans.md) · [日本語](linux.ja.md)
 
 <a id="дорожная-карта-внедрения-linuxisms-в-микроядерную-ос-с-9p"></a>
 

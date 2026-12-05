@@ -1,4 +1,4 @@
-English · [Русский](README.ru.md)
+English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [日本語](README.ja.md)
 
 <a id="пользовательские-программы"></a>
 
@@ -553,16 +553,16 @@ In `"${path##*/}"`, double quotes keep the result as a single argument, while in
 
 ## Filename substitution
 
-§§§sh
+```sh
 cat /tools/*.txt
 for file in /tools/*/report?.txt; do cat "$file"; done
-§§§
+```
 
-After substitutions and word splitting, §sh§ expands §*§, §?§ and bracket patterns in command arguments and §for§ lists. Matches use the selected installed `LC_COLLATE` order, with byte order in the C locale. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
+After substitutions and word splitting, `sh` expands `*`, `?` and bracket patterns in command arguments and `for` lists. Matches use the selected installed `LC_COLLATE` order, with byte order in the C locale. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
 
 The shell and `glob()` use a shared traversal via the POSIX file client. It keeps one directory open at a time, so multi-level substitution works with a single free descriptor. [Path traversal](../user/src/glob.rs)
 
-§set -f§, §set -o noglob§ and §sh -f§ disable filename substitution. §set +f§ and §set +o noglob§ enable it again. Names in redirections remain literal after quote removal and variable substitution. The result of substitution fits within the shell's existing limits on size and number of arguments. [Matching rules](src/shell/syntax/pattern.rs) · [Reading directories](src/shell/pathname.rs) · [POSIX.1‑2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_14_03)
+`set -f`, `set -o noglob` and `sh -f` disable filename substitution. `set +f` and `set +o noglob` enable it again. Names in redirections remain literal after quote removal and variable substitution. The result of substitution fits within the shell's existing limits on size and number of arguments. [Matching rules](src/shell/syntax/pattern.rs) · [Reading directories](src/shell/pathname.rs) · [POSIX.1‑2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#tag_19_14_03)
 
 <a id="чтение-строк"></a>
 

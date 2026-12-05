@@ -1,4 +1,4 @@
-English · [Русский](virtio-gpu.ru.md)
+English · [Русский](virtio-gpu.ru.md) · [简体中文](virtio-gpu.zh-Hans.md) · [日本語](virtio-gpu.ja.md)
 
 <a id="цветной-экран-virtio-gpu"></a>
 

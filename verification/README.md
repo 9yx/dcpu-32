@@ -1,4 +1,4 @@
-English · [Русский](README.ru.md)
+English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [日本語](README.ja.md)
 
 <a id="исполняемая-спецификация-на-lean"></a>
 

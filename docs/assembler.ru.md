@@ -1,4 +1,4 @@
-[English](assembler.md) · Русский
+[English](assembler.md) · Русский · [简体中文](assembler.zh-Hans.md) · [日本語](assembler.ja.md)
 
 # Ассемблер DCPU-32
 

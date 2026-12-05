@@ -1,4 +1,4 @@
-[English](win-user.md) · Русский
+[English](win-user.md) · Русский · [简体中文](win-user.zh-Hans.md) · [日本語](win-user.ja.md)
 
 # USER в гостевой ОС DCPU-32
 

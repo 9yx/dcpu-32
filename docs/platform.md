@@ -1,4 +1,4 @@
-English · [Русский](platform.ru.md)
+English · [Русский](platform.ru.md) · [简体中文](platform.zh-Hans.md) · [日本語](platform.ja.md)
 
 <a id="dcpu-32--спецификация-платформы-v1"></a>
 

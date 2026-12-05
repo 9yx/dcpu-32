@@ -1,4 +1,4 @@
-[English](pmwin.md) · Русский
+[English](pmwin.md) · Русский · [简体中文](pmwin.zh-Hans.md) · [日本語](pmwin.ja.md)
 
 # Presentation Manager в DCPU-32
 

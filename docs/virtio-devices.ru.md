@@ -1,4 +1,4 @@
-[English](virtio-devices.md) · Русский
+[English](virtio-devices.md) · Русский · [简体中文](virtio-devices.zh-Hans.md) · [日本語](virtio-devices.ja.md)
 
 # Устройства VirtIO в DCPU-32
 

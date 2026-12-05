@@ -1,4 +1,4 @@
-English · [Русский](guest-sdk.ru.md)
+English · [Русский](guest-sdk.ru.md) · [简体中文](guest-sdk.zh-Hans.md) · [日本語](guest-sdk.ja.md)
 
 <a id="rust-приложения-для-dcpu-32"></a>
 

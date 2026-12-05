@@ -1,4 +1,4 @@
-English · [Русский](pmwin.ru.md)
+English · [Русский](pmwin.ru.md) · [简体中文](pmwin.zh-Hans.md) · [日本語](pmwin.ja.md)
 
 <a id="presentation-manager-в-dcpu-32"></a>
 

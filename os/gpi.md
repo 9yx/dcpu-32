@@ -1,4 +1,4 @@
-English · [Русский](gpi.ru.md)
+English · [Русский](gpi.ru.md) · [简体中文](gpi.zh-Hans.md) · [日本語](gpi.ja.md)
 
 <a id="gpi-os2-11-в-dcpu-32"></a>
 

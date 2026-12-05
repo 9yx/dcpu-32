@@ -1,4 +1,4 @@
-[English](guest-sdk.md) · Русский
+[English](guest-sdk.md) · Русский · [简体中文](guest-sdk.zh-Hans.md) · [日本語](guest-sdk.ja.md)
 
 # Rust-приложения для DCPU-32
 

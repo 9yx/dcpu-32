@@ -1,4 +1,4 @@
-English · [Русский](rust-apps.ru.md)
+English · [Русский](rust-apps.ru.md) · [简体中文](rust-apps.zh-Hans.md) · [日本語](rust-apps.ja.md)
 
 <a id="компиляция-rust-для-dcpu-32"></a>
 

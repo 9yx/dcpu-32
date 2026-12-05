@@ -1,4 +1,4 @@
-[English](llvm.md) · Русский
+[English](llvm.md) · Русский · [简体中文](llvm.zh-Hans.md) · [日本語](llvm.ja.md)
 
 # Нативный backend DCPU-32 для LLVM 23.1.6
 

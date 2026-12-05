@@ -1,4 +1,4 @@
-[English](linux.md) · Русский
+[English](linux.md) · Русский · [简体中文](linux.zh-Hans.md) · [日本語](linux.ja.md)
 
 # Дорожная карта внедрения Linuxisms в микроядерную ОС с 9P
 

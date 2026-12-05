@@ -1,4 +1,4 @@
-English · [Русский](gdi.ru.md)
+English · [Русский](gdi.ru.md) · [简体中文](gdi.zh-Hans.md) · [日本語](gdi.ja.md)
 
 <a id="gdi-в-гостевой-ос-dcpu-32"></a>
 

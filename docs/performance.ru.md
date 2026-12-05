@@ -1,4 +1,4 @@
-[English](performance.md) · Русский
+[English](performance.md) · Русский · [简体中文](performance.zh-Hans.md) · [日本語](performance.ja.md)
 
 # Измерения эмулятора DCPU-32
 
