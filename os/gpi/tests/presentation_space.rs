@@ -9428,12 +9428,14 @@ fn window_dc_associates_a_live_raster_and_batches_contiguous_writes() {
     }
 
     impl WindowRaster for Raster {
-        fn geometry(&self, clip: &mut Region) -> GpiResult<Point> {
+        fn geometry(&self, clip: &mut Region) -> GpiResult<dcpu32_gpi::window_raster::WindowGeometry> {
             if self.removed.get() { return Err(GpiError::INVALID_HANDLE); }
             let size = self.size.get();
             let rect = Rect::new(i32::from(self.clipped.get()) * 2, 0, size.x, size.y);
             clip.load_disjoint_rects(core::iter::once(rect)).map_err(|_| GpiError::INVALID_SURFACE)?;
-            Ok(size)
+            Ok(dcpu32_gpi::window_raster::WindowGeometry {
+                size, handle: core::num::NonZeroU32::new(33),
+            })
         }
 
         fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()> {
@@ -9463,6 +9465,7 @@ fn window_dc_associates_a_live_raster_and_batches_contiguous_writes() {
     let dc = NativeDc::default();
     assert_eq!(dc.open_window(23, raster.clone()), Ok(()));
     assert_eq!(dc.window_handle(), Some(23));
+    assert_eq!(dc.handle().addr(), 33);
     assert_eq!(dc.open_window(24, raster.clone()), Err(GpiError::INVALID_HANDLE));
     let mut slot = None;
     let mut device = NativeDevice::unopened(&dc, &mut slot).unwrap();

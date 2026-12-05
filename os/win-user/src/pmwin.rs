@@ -409,4 +409,7 @@ pub struct QueueApi {
     pub set_mult_window_pos: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32,
     pub set_parent: extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32,
     pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub open_window_dc: extern "C" fn(u32, Option<&dcpu32_gpi::device::NativeDc<'_>>) -> *const (),
+    pub query_window_dc: extern "C" fn(&Thread<'_>, u32) -> *const (),
+    pub window_from_dc: extern "C" fn(&Thread<'_>, *const ()) -> u32,
 }

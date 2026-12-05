@@ -1324,7 +1324,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let [width, height] = geometry.size;
         let [x, y] = geometry.origin;
         for (field, value) in reply[..GEOMETRY_HEADER_BYTES].as_chunks_mut::<4>().0.iter_mut()
-            .zip([width, height, x, y, clip.len() as i32])
+            .zip([width as u32, height as u32, x as u32, y as u32, clip.len() as u32, lease.get()])
         {
             *field = value.to_le_bytes();
         }
@@ -1879,6 +1879,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.query_process(queue)?;
                     self.windows.pm_class_name(window).ok_or(ENOENT)?;
                     self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::ClassName(window));
+                    return Ok(record.len());
+                }
+                if matches!(operation, pm_queue::QUERY_WINDOW_DC | pm_queue::WINDOW_FROM_DC)
+                    && range == [0; 4]
+                {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let value = if operation == pm_queue::QUERY_WINDOW_DC {
+                        self.windows.query_pm_window_dc(process, window).map(NonZeroU32::get)
+                    } else {
+                        self.windows.pm_window_from_dc(process, window)
+                    };
+                    self.pm_queues.set_reply(queue, value.unwrap_or_default());
                     return Ok(record.len());
                 }
                 if operation == pm_queue::QUERY_WINDOW_PROCESS && range == [0; 4] {
@@ -8316,6 +8328,12 @@ mod tests {
         assert_eq!(export.read(open, 0, &mut record), Ok(GEOMETRY_HEADER_BYTES + 4 * CLIP_RECTANGLE_BYTES));
         let head = record[..GEOMETRY_HEADER_BYTES].as_chunks::<4>().0;
         assert_eq!(core::array::from_fn::<_, 5, _>(|i| i32::from_le_bytes(head[i])), [30, 40, -5, 25, 4]);
+        let hdc = u32::from_le_bytes(head[5]);
+        assert_eq!(hdc % super::super::pm_window_dc::HANDLE_STEP, 1);
+        assert_eq!(export.windows.query_pm_window_dc(10, parent).map(NonZeroU32::get), Some(hdc));
+        assert_eq!(export.windows.pm_window_from_dc(10, hdc), Some(parent));
+        assert_eq!(export.windows.query_pm_window_dc(11, parent), None);
+        assert_eq!(export.windows.pm_window_from_dc(11, hdc), None);
         let rectangles = record[GEOMETRY_HEADER_BYTES..GEOMETRY_HEADER_BYTES + 4 * CLIP_RECTANGLE_BYTES]
             .as_chunks::<CLIP_RECTANGLE_BYTES>().0;
         let drawn = |x, y| rectangles.iter().any(|rect| {
@@ -8339,7 +8357,12 @@ mod tests {
         let current = export.open_io(node, O_RDWR, 10).unwrap();
         export.close(open);
         assert!(export.read(current, 0, &mut record).is_ok());
+        assert_eq!(export.windows.pm_window_from_dc(10, hdc), None);
+        let reopened = export.windows.query_pm_window_dc(10, parent).unwrap().get();
+        assert_ne!(hdc, reopened);
+        assert_eq!(export.windows.pm_window_from_dc(10, reopened), Some(parent));
         export.destroy_pm_window(parent).unwrap();
+        assert_eq!(export.windows.pm_window_from_dc(10, reopened), None);
         assert_eq!(export.read(current, 0, &mut record), Err(EBADF));
         assert_eq!(export.open_io(node, O_RDWR, 10).err(), Some(ENOENT));
 

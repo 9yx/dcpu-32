@@ -115,6 +115,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_mult_window_pos: window::set_mult_window_pos,
     set_parent: window::set_parent,
     query_clipboard_viewer: window::query_clipboard_viewer,
+    open_window_dc: window::open_window_dc,
+    query_window_dc: window::query_window_dc,
+    window_from_dc: window::window_from_dc,
 };
 
 fn device_rect(rect: RectL) -> Rect {

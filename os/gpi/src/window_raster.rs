@@ -1,14 +1,20 @@
 //! The raster port used by presentation spaces associated with a window DC.
 
 use alloc::{boxed::Box, rc::Rc};
-use core::cell::{Cell, RefCell};
+use core::{cell::{Cell, RefCell}, num::NonZeroU32};
 
 use crate::{region::Region, GpiError, GpiResult, Point, Rect};
+
+/// Size of the client and the optional opaque HDC assigned by its device service.
+pub struct WindowGeometry {
+    pub size: Point,
+    pub handle: Option<NonZeroU32>,
+}
 
 /// Supplies the current clip and transfers indexed pels in client coordinates.
 pub trait WindowRaster {
     /// Replace the clip with the current visible region in client coordinates.
-    fn geometry(&self, clip: &mut Region) -> GpiResult<Point>;
+    fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry>;
     fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()>;
     fn write_span(&self, start: Point, pels: &[u8]) -> GpiResult<()>;
 }
@@ -25,6 +31,7 @@ pub(crate) struct WindowTarget {
     raster: Rc<dyn WindowRaster>,
     geometry: RefCell<Box<Region>>,
     size: Cell<Point>,
+    handle: Option<NonZeroU32>,
     depth: Cell<usize>,
     error: Cell<Option<GpiError>>,
     row: RefCell<PendingRow>,
@@ -32,33 +39,45 @@ pub(crate) struct WindowTarget {
 
 impl WindowTarget {
     pub(crate) fn new(raster: Rc<dyn WindowRaster>) -> GpiResult<Self> {
-        let target = Self {
+        let mut clip = Box::new(Region::EMPTY);
+        let WindowGeometry { size, handle } = Self::snapshot(&*raster, &mut clip)?;
+        Ok(Self {
             raster,
-            geometry: RefCell::new(Box::new(Region::EMPTY)),
-            size: Cell::new(Point::default()),
+            geometry: RefCell::new(clip),
+            size: Cell::new(size),
+            handle,
             depth: Cell::new(0),
             error: Cell::new(None),
             row: RefCell::new(PendingRow { start: Point::default(), length: 0, pels: [0; ROW_PELS] }),
-        };
-        target.refresh()?;
-        Ok(target)
+        })
+    }
+
+    fn snapshot(raster: &dyn WindowRaster, clip: &mut Region) -> GpiResult<WindowGeometry> {
+        let geometry = raster.geometry(clip)?;
+        let size = geometry.size;
+        let bounds = Rect::new(0, 0, size.x, size.y);
+        if size.x < 0 || size.y < 0 || clip.rectangles().any(|r| r.intersection(bounds) != Some(r)) {
+            return Err(GpiError::INVALID_SURFACE);
+        }
+        Ok(geometry)
     }
 
     pub(crate) fn refresh(&self) -> GpiResult<()> {
         if self.depth.get() != 0 { return Ok(()); }
         let mut clip = self.geometry.borrow_mut();
         clip.load_disjoint_rects(core::iter::empty()).map_err(|_| GpiError::INVALID_SURFACE)?;
-        let size = self.raster.geometry(&mut clip)?;
-        let bounds = Rect::new(0, 0, size.x, size.y);
-        if size.x < 0 || size.y < 0 || clip.rectangles().any(|r| r.intersection(bounds) != Some(r)) {
-            return Err(GpiError::INVALID_SURFACE);
-        }
+        let WindowGeometry { size, handle } = Self::snapshot(&*self.raster, &mut clip)?;
+        if self.handle != handle { return Err(GpiError::INVALID_HANDLE); }
         self.size.set(size);
         Ok(())
     }
 
     pub(crate) fn size(&self) -> Point {
         self.size.get()
+    }
+
+    pub(crate) fn handle(&self) -> Option<NonZeroU32> {
+        self.handle
     }
 
     pub(crate) fn contains(&self, point: Point) -> bool {

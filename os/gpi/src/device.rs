@@ -126,6 +126,8 @@ pub struct NativeDc<'a> {
     window: RefCell<Option<(u32, alloc::rc::Rc<crate::window_raster::WindowTarget>)>>,
 }
 
+const _: () = assert!(core::mem::align_of::<NativeDc<'_>>() >= 4);
+
 impl<'a> Default for NativeDc<'a> {
     fn default() -> Self {
         Self {
@@ -215,7 +217,12 @@ impl<'a> NativeDc<'a> {
         Some(*window)
     }
 
+    /// Opaque HDC used by GpiQueryDevice and PMWIN.
     pub fn handle(&self) -> *const () {
+        #[cfg(feature = "pm-paint")]
+        if let Some(handle) = self.window.borrow().as_ref().and_then(|(_, target)| target.handle()) {
+            return core::ptr::without_provenance(handle.get() as usize);
+        }
         core::ptr::from_ref(self).cast()
     }
 

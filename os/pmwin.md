@@ -58,7 +58,9 @@ WinLockWindowUpdate suppresses drawing for the target window and its descendants
 
 WinLockVisRegions holds a recursive desktop lock for the calling message queue. Other queues wait before moving, showing, hiding, reparenting or destroying windows. Drawing, position queries and initial placement of hidden windows continue. The owning queue releases one level per unlock and closing it releases the lock.
 
-The graphics service exposes window device contexts at `/dev/pmwindowdc/<HWND>`. An open file holds one context for its window. Reading the stream returns the current client size and visible region. Stream commands read and write monochrome spans on the shared compositor surface. Destroying the HWND revokes its context.
+The graphics service exposes window device contexts at `/dev/pmwindowdc/<HWND>`. An open file holds one context for its window. Reading the stream returns the current client size, visible region and opaque HDC. Stream commands read and write monochrome spans on the shared compositor surface. Destroying the HWND revokes its context.
+
+WinOpenWindowDC binds a caller-provided `NativeDc` to a window and returns an opaque HDC. Keep that storage alive while using the context. WinQueryWindowDC and WinWindowFromDC resolve the same HDC across threads in its process. GpiQueryDevice returns that HDC when its presentation space is associated. A second open fails while the lease is live. Destroying the window revokes it, and DevCloseDC rejects window device contexts.
 
 The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
 

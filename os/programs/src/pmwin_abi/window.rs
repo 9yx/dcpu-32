@@ -348,6 +348,26 @@ pub(super) extern "C" fn lock_window(thread: &Thread<'_>, hwnd: u32, acquire: u3
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
 }
 
+pub(super) extern "C" fn open_window_dc(
+    hwnd: u32, dc: Option<&dcpu32_gpi::device::NativeDc<'_>>,
+) -> *const () {
+    let Some(dc) = dc else { return core::ptr::null(); };
+    crate::gpi_window_dc::open_window_device(session_window(hwnd), dc)
+        .map_or(core::ptr::null(), |()| dc.handle())
+}
+
+pub(super) extern "C" fn query_window_dc(thread: &Thread<'_>, hwnd: u32) -> *const () {
+    let request = wire::window_request(0, 0, wire::QUERY_WINDOW_DC, session_window(hwnd));
+    let handle = window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default();
+    core::ptr::without_provenance(handle as usize)
+}
+
+pub(super) extern "C" fn window_from_dc(thread: &Thread<'_>, dc: *const ()) -> u32 {
+    let Ok(handle) = u32::try_from(dc.addr()) else { return 0; };
+    let request = wire::window_request(0, 0, wire::WINDOW_FROM_DC, handle);
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
 pub(super) extern "C" fn query_window_lock_count(thread: &Thread<'_>, hwnd: u32) -> u32 {
     let request = wire::window_request(0, 0, wire::QUERY_LOCK_COUNT, session_window(hwnd));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

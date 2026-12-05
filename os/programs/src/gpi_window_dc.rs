@@ -3,9 +3,9 @@
 extern crate alloc;
 
 use alloc::{rc::Rc, vec::Vec};
-use core::cell::RefCell;
+use core::{cell::RefCell, num::NonZeroU32};
 
-use dcpu32_gpi::{device::NativeDc, region::Region, window_raster::WindowRaster, GpiError, GpiResult, Point, Rect};
+use dcpu32_gpi::{device::NativeDc, region::Region, window_raster::{WindowGeometry, WindowRaster}, GpiError, GpiResult, Point, Rect};
 use dcpu32_user::{
     close, ninep::pm_window_dc as wire, open, read, write, EBADF, EINTR, O_CLOEXEC, O_RDWR,
 };
@@ -46,14 +46,14 @@ impl WindowDcFile {
 }
 
 impl WindowRaster for WindowDcFile {
-    fn geometry(&self, clip: &mut Region) -> GpiResult<Point> {
+    fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry> {
         let mut packet = self.packet.try_borrow_mut().map_err(|_| GpiError::DEVICE_ERROR)?;
         let reply = &mut packet[..wire::GEOMETRY_BYTES];
         let length = self.read_record(reply)?;
         let (header, bytes) = reply.get(..length)
             .and_then(|reply| reply.split_first_chunk::<{wire::GEOMETRY_HEADER_BYTES}>())
             .ok_or(GpiError::DEVICE_ERROR)?;
-        let [w, h, x, y, count] = header.as_chunks::<4>().0 else { unreachable!() };
+        let [w, h, x, y, count, handle] = header.as_chunks::<4>().0 else { unreachable!() };
         let (rects, tail) = bytes.as_chunks::<{wire::CLIP_RECTANGLE_BYTES}>();
         if !tail.is_empty() || u32::from_le_bytes(*count) as usize != rects.len() {
             return Err(GpiError::DEVICE_ERROR);
@@ -64,7 +64,11 @@ impl WindowRaster for WindowDcFile {
             let [l, b, r, t] = core::array::from_fn(|i| i32::from(u16::from_le_bytes(fields[i])));
             Rect::new(l.saturating_sub(x), b.saturating_sub(y), r.saturating_sub(x), t.saturating_sub(y))
         })).map_err(|_| GpiError::DEVICE_ERROR)?;
-        Ok(Point::new(i32::from_le_bytes(*w), i32::from_le_bytes(*h)))
+        let handle = NonZeroU32::new(u32::from_le_bytes(*handle))
+            .filter(|handle| handle.get() % wire::HANDLE_STEP == wire::FIRST_HANDLE.get())
+            .ok_or(GpiError::DEVICE_ERROR)?;
+        Ok(WindowGeometry { size: Point::new(i32::from_le_bytes(*w), i32::from_le_bytes(*h)),
+            handle: Some(handle) })
     }
 
     fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()> {

@@ -280,6 +280,26 @@ pub extern "C" fn WINQUERYWINDOWLOCKCOUNT(thread: &Thread<'_>, hwnd: u32) -> u32
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_lock_count)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.41"]
+#[no_mangle]
+pub extern "C" fn WINOPENWINDOWDC(
+    hwnd: u32, dc: Option<&dcpu32_gpi::device::NativeDc<'_>>,
+) -> *const () {
+    unsafe { (DCPU32_PMWIN_QUEUE.open_window_dc)(hwnd, dc) }
+}
+
+#[link_section = ".text.os2.57"]
+#[no_mangle]
+pub extern "C" fn WINWINDOWFROMDC(thread: &Thread<'_>, dc: *const ()) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.window_from_dc)(thread, dc) }
+}
+
+#[link_section = ".text.os2.265"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWDC(thread: &Thread<'_>, hwnd: u32) -> *const () {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_dc)(thread, hwnd) }
+}
+
 #[link_section = ".text.os2.45"]
 #[no_mangle]
 pub extern "C" fn WINBEGINPAINT(thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, rect: Option<&mut RectL>) -> u32 {

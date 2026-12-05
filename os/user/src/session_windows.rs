@@ -583,7 +583,7 @@ pub(crate) struct SessionWindows {
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
-            pm_window_dcs: [None; MAX_WINDOWS + 2], next_pm_window_dc: NonZeroU32::MIN,
+            pm_window_dcs: [None; MAX_WINDOWS + 2], next_pm_window_dc: crate::ninep::pm_window_dc::FIRST_HANDLE,
             pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
             pm_update_lock: None, pm_visibility_lock: None,
@@ -996,7 +996,7 @@ impl SessionWindows {
         }
         if self.pm_window_dcs[slot].is_some() { return Err(EBUSY); }
         let id = self.next_pm_window_dc;
-        self.next_pm_window_dc = id.checked_add(1).ok_or(EOVERFLOW)?;
+        self.next_pm_window_dc = id.checked_add(crate::ninep::pm_window_dc::HANDLE_STEP).ok_or(EOVERFLOW)?;
         self.pm_window_dcs[slot] = Some(PmWindowDcLease { id, process });
         Ok(id)
     }
@@ -1005,6 +1005,21 @@ impl SessionWindows {
         let slot = self.pm_window_dc_slot(hwnd).ok_or(crate::EBADF)?;
         self.pm_window_dcs[slot].filter(|lease| lease.id == id)
             .map(|lease| (slot, lease.process)).ok_or(crate::EBADF)
+    }
+
+    pub(crate) fn query_pm_window_dc(&self, process: u32, hwnd: u32) -> Option<NonZeroU32> {
+        let slot = self.pm_window_dc_slot(hwnd)?;
+        self.pm_window_dcs[slot].filter(|lease| lease.process == process).map(|lease| lease.id)
+    }
+
+    pub(crate) fn pm_window_from_dc(&self, process: u32, handle: u32) -> Option<u32> {
+        let slot = self.pm_window_dcs.iter().position(|entry| {
+            entry.is_some_and(|lease| lease.id.get() == handle && lease.process == process)
+        })?;
+        if slot >= MAX_WINDOWS {
+            return Some((slot - MAX_WINDOWS + 1) as u32);
+        }
+        self.windows[slot].filter(|window| window.pm.is_some()).map(|window| window.id | PM_HWND)
     }
 
     pub(crate) fn close_pm_window_dc(&mut self, hwnd: u32, id: NonZeroU32) {

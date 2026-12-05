@@ -1286,7 +1286,8 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, root, (20, 30), b"native PMWIN surface visible\n")?;
-    check_window_dc_gpi(root)?;
+    let dc_api = WindowDcApi::load(&entry)?;
+    check_window_dc_gpi(dc_api.open, root)?;
     let grandchild = new_window(thread, child, 32, 0);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
@@ -1332,8 +1333,8 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, child, (19, 30), b"native PMWIN child surface visible\n")?;
-    check_window_dc_gpi(child)?;
-    check_window_dc_overdraw(&entry, thread, root, child)?;
+    check_window_dc_gpi(dc_api.open, child)?;
+    check_window_dc_overdraw(&entry, thread, dc_api.open, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
     });
@@ -1372,7 +1373,8 @@ fn check_window_state(
     {
         return Err(line!());
     }
-    Ok(())
+    let dc_window = new_window(thread, HWND_DESKTOP, 31, 0);
+    check_window_dc_handles(dc_api, thread, dc_window, destroy)
 }
 
 fn check_pointer_capture(
@@ -2334,8 +2336,8 @@ fn check_window_dc_transport(hwnd: u32, (screen_x, screen_y): (i32, i32)) -> Res
             return Err(line!());
         }
         let fields = reply[..pm_window_dc::GEOMETRY_HEADER_BYTES].as_chunks::<4>().0;
-        let [width, height, x, y, count] = core::array::from_fn(|i| i32::from_le_bytes(fields[i]));
-        if [width, height, x, y] != [50, 60, screen_x, screen_y] || count == 0 {
+        let [width, height, x, y, count, hdc] = core::array::from_fn(|i| i32::from_le_bytes(fields[i]));
+        if [width, height, x, y] != [50, 60, screen_x, screen_y] || count == 0 || hdc & 3 != 1 {
             return Err(line!());
         }
         let sample = || {
@@ -2361,10 +2363,93 @@ fn check_window_dc_transport(hwnd: u32, (screen_x, screen_y): (i32, i32)) -> Res
     result.and(closed)
 }
 
-fn check_window_dc_gpi(hwnd: u32) -> Result<(), u32> {
+type OpenWindowDc = extern "C" fn(u32, Option<&dcpu32_gpi::device::NativeDc<'_>>) -> *const ();
+
+#[derive(Clone, Copy)]
+struct WindowDcApi {
+    open: OpenWindowDc,
+    query: extern "C" fn(&Thread<'_>, u32) -> *const (),
+    window: extern "C" fn(&Thread<'_>, *const ()) -> u32,
+}
+
+impl WindowDcApi {
+    fn load(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<Self, u32> {
+        Ok(Self {
+            open: unsafe { core::mem::transmute(entry(41, b"WINOPENWINDOWDC")?) },
+            query: unsafe { core::mem::transmute(entry(265, b"WINQUERYWINDOWDC")?) },
+            window: unsafe { core::mem::transmute(entry(57, b"WINWINDOWFROMDC")?) },
+        })
+    }
+}
+
+struct WindowDcLookup {
+    api: WindowDcApi,
+    hwnd: u32,
+    handle: usize,
+}
+
+unsafe extern "C" fn lookup_window_dc(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let lookup = unsafe { Box::from_raw(argument.cast::<WindowDcLookup>()) };
+    let mut messages = [];
+    let thread = Thread::new(&mut messages);
+    let handle = (lookup.api.query)(&thread, lookup.hwnd);
+    let found = handle.addr() == lookup.handle && (lookup.api.window)(&thread, handle) == lookup.hwnd;
+    core::ptr::without_provenance_mut(usize::from(!found))
+}
+
+#[inline(never)]
+fn check_window_dc_handles(
+    api: WindowDcApi, thread: &mut Thread<'_>, hwnd: u32, destroy: DestroyWindow,
+) -> Result<(), u32> {
+    use dcpu32_gpi::device::NativeDc;
+    use dcpu32_win_user::pmwin::OBJECT_WINDOW;
+
+    let dc = NativeDc::default();
+    let extra = NativeDc::default();
+    if hwnd == 0 || !(api.query)(thread, hwnd).is_null() || !(api.open)(0, Some(&dc)).is_null()
+        || !(api.open)(hwnd, None).is_null() || (api.window)(thread, extra.handle()) != 0
+    {
+        return Err(line!());
+    }
+    let handle = (api.open)(hwnd, Some(&dc));
+    if handle.is_null() || (api.query)(thread, hwnd) != handle || (api.window)(thread, handle) != hwnd
+        || !(api.open)(hwnd, Some(&extra)).is_null()
+    {
+        return Err(line!());
+    }
+
+    let mut worker = 0;
+    let lookup = Box::into_raw(Box::new(WindowDcLookup { api, hwnd, handle: handle.addr() }));
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut worker, core::ptr::null(), lookup_window_dc, lookup.cast()) } != 0 {
+        drop(unsafe { Box::from_raw(lookup) });
+        return Err(line!());
+    }
+    if dcpu32_user::pthread::thread_join(worker) != Ok(0) || destroy(thread, hwnd) != 1
+        || !(api.query)(thread, hwnd).is_null() || (api.window)(thread, handle) != 0 || dc.window_handle().is_some()
+    {
+        return Err(line!());
+    }
+
+    let desktop = (api.open)(DESKTOP_WINDOW, Some(&extra));
+    if desktop.is_null() || (api.query)(thread, HWND_DESKTOP) != desktop
+        || (api.window)(thread, desktop) != DESKTOP_WINDOW
+    {
+        return Err(line!());
+    }
+    let object_dc = NativeDc::default();
+    let object = (api.open)(HWND_OBJECT, Some(&object_dc));
+    if object.is_null() || object == desktop || (api.query)(thread, OBJECT_WINDOW) != object
+        || (api.window)(thread, object) != OBJECT_WINDOW
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_window_dc_gpi(open: OpenWindowDc, hwnd: u32) -> Result<(), u32> {
     use dcpu32_gpi::{Point, Rgb};
 
-    with_window_raster(hwnd, |ps| {
+    with_window_raster(open, hwnd, |ps| {
         let sample = Point::new(3, 59);
         if ps.point_visible(sample) != Ok(true) || ps.pel_at(sample) != Ok(Rgb::WHITE) {
             return Err(line!());
@@ -2381,7 +2466,8 @@ fn check_window_dc_gpi(hwnd: u32) -> Result<(), u32> {
 
 #[inline(never)]
 fn check_window_dc_overdraw(
-    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, parent: u32, child: u32,
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    open: OpenWindowDc, parent: u32, child: u32,
 ) -> Result<(), u32> {
     use dcpu32_gpi::{Point, Rgb};
 
@@ -2390,16 +2476,16 @@ fn check_window_dc_overdraw(
         unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
     // The child is at (-1, 0), and the preceding paint test leaves WS_CLIPCHILDREN set.
     let sample = Point::new(2, 59);
-    with_window_raster(parent, |ps| {
+    with_window_raster(open, parent, |ps| {
         if ps.point_visible(sample) != Ok(false) { return Err(line!()); }
         Ok(())
     })?;
     if set_bits(thread, parent, -2, 0, WS_CLIPCHILDREN) != 1 { return Err(line!()); }
-    let result = with_window_raster(parent, |ps| {
+    let result = with_window_raster(open, parent, |ps| {
         if ps.point_visible(sample) != Ok(true) { return Err(line!()); }
         ps.set_foreground(-1).map_err(|_| line!())?;
         ps.set_pel_at(sample).map_err(|_| line!())
-    }).and_then(|()| with_window_raster(child, |ps| {
+    }).and_then(|()| with_window_raster(open, child, |ps| {
         let sample = Point::new(3, 59);
         if ps.pel_at(sample) != Ok(Rgb::BLACK) { return Err(line!()); }
         ps.set_foreground(-2).map_err(|_| line!())?;
@@ -2412,16 +2498,17 @@ fn check_window_dc_overdraw(
 
 #[inline(never)]
 fn with_window_raster(
-    hwnd: u32, visit: impl FnOnce(&mut dcpu32_gpi::Gpi<'_>) -> Result<(), u32>,
+    open: OpenWindowDc, hwnd: u32, visit: impl FnOnce(&mut dcpu32_gpi::Gpi<'_>) -> Result<(), u32>,
 ) -> Result<(), u32> {
     use dcpu32_gpi::{device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS}, Point};
 
     let dc = NativeDc::default();
-    dcpu32_programs::gpi_window_dc::open_window_device(hwnd, &dc).map_err(|_| line!())?;
-    if dc.window_handle() != Some(hwnd) { return Err(line!()); }
+    let handle = open(hwnd, Some(&dc));
+    if handle.is_null() || dc.window_handle() != Some(hwnd) { return Err(line!()); }
     let mut storage = paint_storage();
     let mut device = NativeDevice::unopened(&dc, &mut storage).map_err(|_| line!())?;
     let ps = device.create(Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+    if ps.native_device_handle() != handle { return Err(line!()); }
     visit(ps)?;
     device.destroy(None).map_err(|_| line!())
 }

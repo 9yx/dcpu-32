@@ -1,7 +1,7 @@
 //! Open /dev/pmwindowdc/<HWND> with O_RDWR to hold one window device context.
 //!
 //! Read the stream to get the current client size, client
-//! origin and rectangle count as five little-endian 32-bit words. Rectangles
+//! origin, rectangle count and opaque native HDC as six little-endian words. Rectangles
 //! are packed as four u16 edges in desktop coordinates with the y axis up.
 //! Subtract the origin from each edge to recover window-local coordinates.
 //!
@@ -11,7 +11,11 @@
 //! as zero and ignore writes.
 
 pub const PATH: &[u8] = b"/dev/pmwindowdc/";
-pub const GEOMETRY_HEADER_BYTES: usize = 20;
+pub const GEOMETRY_HEADER_BYTES: usize = 24;
+
+// Ordinary native DC storage is at least four-byte aligned.
+pub const FIRST_HANDLE: core::num::NonZeroU32 = core::num::NonZeroU32::MIN;
+pub const HANDLE_STEP: u32 = 4;
 pub const CLIP_RECTANGLE_BYTES: usize = 8;
 pub const GEOMETRY_BYTES: usize =
     GEOMETRY_HEADER_BYTES + CLIP_RECTANGLE_BYTES * dcpu32_gdi::Region::RECTANGLE_LIMIT;
