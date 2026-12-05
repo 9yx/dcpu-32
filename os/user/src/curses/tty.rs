@@ -61,15 +61,7 @@ impl Window {
 
     fn put(&mut self, cell: u32) -> c_int {
         let cells = unsafe { cells_mut(self.cells, self.grid) };
-        let row = self.grid.row;
-        let result = self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes);
-        if self.dirty.is_empty() {
-            self.dirty = row..self.grid.row + 1;
-        } else {
-            self.dirty.start = self.dirty.start.min(row);
-            self.dirty.end = self.dirty.end.max(self.grid.row + 1);
-        }
-        status(result)
+        status(self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes, &mut self.dirty))
     }
 }
 
@@ -430,6 +422,45 @@ pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
     window.grid.move_to(0, 0);
     window.dirty = 0..window.grid.rows;
     OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scrollok(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.grid.scroll_enabled = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wsetscrreg(window: *mut Window, top: c_int, bottom: c_int) -> c_int {
+    status(unsafe { window.as_mut() }
+        .is_some_and(|window| window.grid.set_scroll_region(top as usize, bottom as usize)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wscrl(window: *mut Window, lines: c_int) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    let cells = unsafe { cells_mut(window.cells, window.grid) };
+    status(window.grid.scroll(cells, lines, &mut window.dirty))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setscrreg(top: c_int, bottom: c_int) -> c_int {
+    unsafe { wsetscrreg(stdscr, top, bottom) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scrl(lines: c_int) -> c_int {
+    unsafe { wscrl(stdscr, lines) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scroll(window: *mut Window) -> c_int {
+    unsafe { wscrl(window, 1) }
 }
 
 #[no_mangle]

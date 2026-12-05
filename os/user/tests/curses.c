@@ -77,6 +77,27 @@ static void check_terminfo(void) {
     check(del_curterm(cur_term) == OK);
 }
 
+static void check_scrolling(void) {
+    WINDOW *window = newwin(4, 8, 8, 3);
+    check(window != NULL);
+    check(wscrl(window, 1) == ERR);
+    check(wsetscrreg(window, -1, 2) == ERR && wsetscrreg(window, 1, 4) == ERR);
+    check(wsetscrreg(window, 1, 2) == OK && scrollok(window, true) == OK);
+    const char *rows[] = {"TOP", "aaa", "bbb", "BOT"};
+    for (int row = 0; row < 4; ++row) {
+        check(wmove(window, row, 0) == OK && waddstr(window, rows[row]) == OK);
+    }
+    check(wrefresh(window) == OK);
+    check(wmove(window, 2, 7) == OK && waddch(window, '!') == OK);
+    check(wrefresh(window) == OK);
+    check(wmove(window, 1, 2) == OK && wscrl(window, -1) == OK);
+    check(wrefresh(window) == OK);
+    check(wscrl(window, 0) == OK && scroll(window) == OK && wrefresh(window) == OK);
+    check(scrollok(window, false) == OK && scroll(window) == ERR);
+    check(setscrreg(0, LINES - 1) == OK && scrl(1) == ERR);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
     check_terminfo();
     struct termios before, during, after;
@@ -109,6 +130,7 @@ void _start(void) {
     check(ungetch(KEY_UP) == OK && ungetch('x') == OK);
     check(wgetch(window) == 'x' && getch() == KEY_UP);
     check(delwin(window) == OK);
+    check_scrolling();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
