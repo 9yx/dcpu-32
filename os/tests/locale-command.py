@@ -23,6 +23,14 @@ LOCPATH=/tmp:/locale-catalog:/locale-fallback locale -a
 LOCPATH=/tmp LC_NUMERIC=user-test locale -k decimal_point
 LC_MESSAGES=system-test locale -k yesexpr
 LC_ALL=C.UTF-8 locale -m
+for map in $(locale -m); do
+    case $map in
+        */US-ASCII)
+            localedef -f "$map" -i /user-locale-source /tmp/map-test
+            LOCPATH=/tmp LC_NUMERIC=map-test locale -k decimal_point
+            ;;
+    esac
+done
 LANG=C.UTF-8 locale charmap
 LANG=C.ASCII locale charmap
 LANG=C.UTF-8 LC_CTYPE= LC_ALL=C locale charmap
@@ -109,6 +117,9 @@ KOI8-R
 CP866
 ISO-8859-5
 ASCII
+/usr/share/i18n/charmaps/US-ASCII
+LC_NUMERIC
+decimal_point=","
 UTF-8
 ASCII
 ISO-8859-1
@@ -181,6 +192,7 @@ with TemporaryDirectory() as directory:
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         for directory in (
             "bin", "usr", "usr/lib", "usr/lib/locale", "usr/lib/locale/system-test",
+            "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps", "usr/share/i18n/charmaps/directory",
             "locale-catalog", "locale-fallback", "locale-catalog/catalog-test",
             "locale-catalog/duplicate", "locale-fallback/duplicate", "locale-catalog/invalid!",
             "locale-catalog/empty", "locale-catalog/corrupt", "locale-catalog/shadowed",
@@ -189,6 +201,8 @@ with TemporaryDirectory() as directory:
             add(archive, directory)
         for name in ("sh", "locale", "printf", "date", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        charmap = "usr/share/i18n/charmaps/US-ASCII"
+        add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
         messages = b"DCPU32-LOCALE\x01M^[sS]\0^[nN]\0"
         for directory in ("usr/lib/locale/system-test", "locale-catalog/catalog-test",
                           "locale-catalog/duplicate", "locale-fallback/duplicate",

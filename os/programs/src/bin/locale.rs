@@ -9,11 +9,16 @@ mod keywords;
 #[allow(dead_code)]
 mod lines;
 
-use alloc::collections::BTreeSet;
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::ffi::{CStr, c_char};
 use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
-use dcpu32_user::ffi::{
-    builtin_charmap_names, builtin_locale_names, locale_name_from_environment, visit_installed_locale_names, localeconv, setlocale, Lconv,
+use dcpu32_user::{
+    EINTR, ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, close, fstatat, open, read_dir,
+    dirent::{DT_LNK, DT_REG, DT_UNKNOWN, DirEntry},
+    ffi::{builtin_charmap_names, builtin_locale_names, locale_name_from_environment,
+        visit_installed_locale_names, localeconv, setlocale, Lconv},
+    locale_data::valid_name,
+    stat::{S_IFMT, S_IFREG},
 };
 use keywords::{CATEGORIES, Category, Keyword, Kind, langinfo};
 use lines::BufferedOutput;
@@ -24,6 +29,7 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 const NAME: &[u8] = b"locale";
+const CHARMAP_DIRECTORY: &[u8] = b"/usr/share/i18n/charmaps";
 
 #[derive(Clone, Copy, Default)]
 struct Selection {
@@ -74,7 +80,15 @@ fn run(start: &Startup<'_>) -> i32 {
             }
             write_names(names.iter().map(|name| name.as_slice()), &mut output)
         } else {
+            let files = match charmap_files() {
+                Ok(files) => files,
+                Err(_) => {
+                    diagnostic(NAME, CHARMAP_DIRECTORY, b"cannot list installed charmaps");
+                    return 1;
+                }
+            };
             write_names(builtin_charmap_names().map(CStr::to_bytes), &mut output)
+                .and_then(|()| write_names(files.iter().map(Vec::as_slice), &mut output))
         }
     } else if args.peek().is_none() {
         if show_categories || show_keywords { return usage(); }
@@ -102,6 +116,47 @@ fn write_names<'a>(names: impl Iterator<Item = &'a [u8]>, output: &mut BufferedO
         output.append(b"\n")?;
     }
     Ok(())
+}
+
+fn charmap_files() -> Result<BTreeSet<Vec<u8>>, u32> {
+    let fd = match open(CHARMAP_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC) {
+        Err(ENOENT) => return Ok(BTreeSet::new()),
+        result => result?,
+    };
+    let result = collect_charmap_files(fd);
+    let closed = close(fd);
+    result.and_then(|files| closed.map(|()| files))
+}
+
+fn collect_charmap_files(fd: i32) -> Result<BTreeSet<Vec<u8>>, u32> {
+    let mut files = BTreeSet::new();
+    let mut entries = [DirEntry::EMPTY; 4];
+    loop {
+        let count = match read_dir(fd, &mut entries, 0) {
+            Err(EINTR) => continue,
+            result => result?,
+        };
+        if count == 0 { return Ok(files); }
+        for entry in &entries[..count] {
+            let name = entry.name();
+            if !valid_name(name) { continue; }
+            let regular = match entry.d_type {
+                DT_REG => true,
+                DT_LNK | DT_UNKNOWN => match fstatat(fd, name, 0) {
+                    Ok(stat) => stat.st_mode & S_IFMT == S_IFREG,
+                    Err(ENOENT) => false,
+                    Err(error) => return Err(error),
+                },
+                _ => false,
+            };
+            if regular {
+                let mut path = CHARMAP_DIRECTORY.to_vec();
+                path.push(b'/');
+                path.extend_from_slice(name);
+                files.insert(path);
+            }
+        }
+    }
 }
 
 struct Environment<'a, 'b> {
