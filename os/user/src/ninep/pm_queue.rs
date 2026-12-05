@@ -35,6 +35,11 @@ pub const WINDOWS_FROM_IDS: u32 = 29;
 pub const QUERY_WINDOW_DATA: u32 = 30;
 pub const SET_WINDOW_DATA: u32 = 31;
 pub const SET_WINDOW_BITS: u32 = 32;
+pub const QUERY_CLASS_NAME: u32 = 33;
+pub const QUERY_WINDOW_PROCESS: u32 = 34;
+pub const CREATE_NAMED_WINDOW: u32 = 35;
+pub const SET_WINDOW_OWNER: u32 = 36;
+pub const CLASS_NAME_BYTES: usize = crate::session_windows::PM_CLASS_BYTES;
 pub const CHILD_IDS_BYTES: usize = 4 + 8 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
@@ -206,19 +211,26 @@ struct Queue {
 #[derive(Clone, Copy)]
 enum Reply {
     Word(u32),
-    Point([i32; 2]),
+    Pair([u32; 2]),
     Rect([i32; 4]),
     Destroy(u32),
+    Window(WindowReply),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WindowReply {
     ChildIds { parent: u32, first: u16, last: u16 },
+    ClassName(u32),
 }
 
 impl Reply {
     fn size(self) -> usize {
         match self {
             Self::Word(_) | Self::Destroy(_) => 4,
-            Self::Point(_) => 8,
+            Self::Pair(_) => 8,
             Self::Rect(_) => 16,
-            Self::ChildIds { .. } => CHILD_IDS_BYTES,
+            Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
+            Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
         }
     }
 
@@ -229,9 +241,13 @@ impl Reply {
                 output.copy_from_slice(&word.to_le_bytes());
                 return Ok(output.len());
             }
-            Self::Point(point) => &point[..],
+            Self::Pair([first, second]) => {
+                output[..4].copy_from_slice(&first.to_le_bytes());
+                output[4..].copy_from_slice(&second.to_le_bytes());
+                return Ok(output.len());
+            }
             Self::Rect(rect) => &rect[..],
-            Self::Destroy(_) | Self::ChildIds { .. } => return Err(EAGAIN),
+            Self::Destroy(_) | Self::Window(_) => return Err(EAGAIN),
         };
         for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *field = value.to_le_bytes();
@@ -377,6 +393,12 @@ impl Queues {
         Ok(queue.process)
     }
 
+    pub fn window_creator(&self, handle: u32) -> Result<[u32; 2], u32> {
+        let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
+        if queue.thread == 0 { return Err(EINVAL); }
+        Ok([queue.process, queue.thread])
+    }
+
     pub fn begin_destroy(&mut self, handle: u32, hwnd: u32) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Destroy(hwnd));
@@ -414,22 +436,22 @@ impl Queues {
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Word(value));
     }
 
-    pub fn set_child_ids_reply(&mut self, handle: u32, parent: u32, first: u16, last: u16) {
+    pub fn set_window_reply(&mut self, handle: u32, request: WindowReply) {
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().reply = Some(Reply::ChildIds { parent, first, last });
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Window(request));
     }
 
-    pub fn take_child_ids_reply(&mut self, handle: u32, capacity: usize) -> Result<Option<(u32, u16, u16)>, u32> {
+    pub fn take_window_reply(&mut self, handle: u32, capacity: usize) -> Result<Option<WindowReply>, u32> {
         let slot = self.index(handle)?;
         let queue = self.queues[slot].as_mut().ok_or(EBADF)?;
-        let Some(Reply::ChildIds { parent, first, last }) = queue.reply else { return Ok(None); };
-        if capacity < CHILD_IDS_BYTES { return Err(EINVAL); }
+        let Some(reply @ Reply::Window(request)) = queue.reply else { return Ok(None); };
+        if capacity < reply.size() { return Err(EINVAL); }
         queue.reply = None;
-        Ok(Some((parent, first, last)))
+        Ok(Some(request))
     }
-    pub fn set_point_reply(&mut self, handle: u32, point: [i32; 2]) {
+    pub fn set_pair_reply(&mut self, handle: u32, pair: [u32; 2]) {
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Point(point));
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Pair(pair));
     }
 
     pub fn set_rect_reply(&mut self, handle: u32, rect: [i32; 4]) {

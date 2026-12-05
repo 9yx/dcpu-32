@@ -9,6 +9,7 @@ use crate::session_calls::{
 use crate::{EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, EPERM, SharedRam};
 
 pub const USER_SESSION_WINDOW_LIMIT: usize = 128;
+pub(crate) const PM_CLASS_BYTES: usize = 256;
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
 pub const USER_WINDOW_CLASS_BYTES: usize = 32;
 pub const USER_CLASS_RECORD_BYTES: usize = USER_WINDOW_CLASS_BYTES + 1;
@@ -67,11 +68,22 @@ struct Window {
 struct PmWindow {
     queue: u32,
     parent: u32,
+    owner: u32,
     child_id: u16,
     style: u32,
     bounds: [i32; 4],
     visible: bool,
     damage: Option<[i32; 4]>,
+}
+
+#[derive(Default)]
+pub(crate) struct PmWindowSpec<'a> {
+    pub(crate) parent: u32,
+    pub(crate) owner: u32,
+    pub(crate) child_id: u16,
+    pub(crate) style: u32,
+    pub(crate) class: &'a [u8],
+    pub(crate) data: Option<SharedRam>,
 }
 
 struct PmWindowData(SharedRam);
@@ -199,6 +211,7 @@ pub(crate) struct TopLevelOrder {
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
+    pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
     pm_enumerations: [Option<PmEnumeration>; PM_ENUMERATIONS],
     next_pm_enumeration: u32,
@@ -216,7 +229,8 @@ pub(crate) struct SessionWindows {
 
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
-        Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS],
+        Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
+            pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
             stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
             capture: None, caret: None, caret_position: [0; 2],
@@ -235,25 +249,29 @@ impl SessionWindows {
     }
 
     pub(crate) fn reserve_pm(&mut self, process: u32, queue: u32, parent: u32, child_id: u16) -> Result<u32, u32> {
-        self.reserve_pm_with_data(process, queue, parent, child_id, 0, None)
+        self.reserve_pm_configured(process, queue, PmWindowSpec { parent, child_id, ..PmWindowSpec::default() })
     }
 
-    pub(crate) fn reserve_pm_with_data(
-        &mut self, process: u32, queue: u32, parent: u32, child_id: u16, style: u32,
-        data: Option<SharedRam>,
+    pub(crate) fn reserve_pm_configured(
+        &mut self, process: u32, queue: u32, spec: PmWindowSpec<'_>,
     ) -> Result<u32, u32> {
+        let PmWindowSpec { parent, owner, child_id, style, class, data } = spec;
         let data = data.map(PmWindowData);
         if !matches!(parent, 1 | 2) && self.pm_queue(parent) != Some(queue) {
             return Err(EPERM);
         }
+        if owner != 0 && self.pm_queue(owner) != Some(queue) { return Err(EPERM); }
+        if class.len() >= PM_CLASS_BYTES || class.contains(&0) { return Err(EINVAL); }
         if self.next >= PM_HWND {
             return Err(EOVERFLOW);
         }
         let id = self.reserve(process)?;
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
-            Some(PmWindow { queue, parent, child_id, style, bounds: [0; 4], visible: false, damage: None });
+            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, damage: None });
         self.pm_data[slot] = data;
+        self.pm_classes[slot].fill(0);
+        self.pm_classes[slot][..class.len()].copy_from_slice(class);
         Ok(PM_HWND | id)
     }
 
@@ -261,6 +279,22 @@ impl SessionWindows {
         if hwnd & PM_HWND == 0 { return None; }
         let id = hwnd & !PM_HWND;
         self.windows.iter().position(|window| window.is_some_and(|window| window.id == id && window.pm.is_some()))
+    }
+
+    pub(crate) fn pm_class_name(&self, hwnd: u32) -> Option<&[u8]> {
+        if matches!(hwnd, 1 | 2) { return Some(b"#32766"); }
+        let name = &self.pm_classes[self.pm_slot(hwnd)?];
+        let len = name.iter().position(|&byte| byte == 0)?;
+        Some(&name[..len])
+    }
+
+    pub(crate) fn set_pm_owner(&mut self, process: u32, hwnd: u32, owner: u32) -> Result<(), u32> {
+        let (window, pm) = self.pm_entry(hwnd).ok_or(ENOENT)?;
+        if window.process != process || (owner != 0 && self.pm_queue(owner) != Some(pm.queue)) {
+            return Err(EPERM);
+        }
+        self.pm_window_mut(hwnd).unwrap().owner = owner;
+        Ok(())
     }
 
     pub(crate) fn query_pm_data(&self, hwnd: u32, index: i16, bytes: usize) -> Result<u32, u32> {
@@ -398,7 +432,17 @@ impl SessionWindows {
                 (pm.parent, Some(window.pm_z_order()), relation == 1)
             }
             2 | 3 if self.pm_exists(hwnd) => (hwnd, None, relation == 3),
+            4 => return Some(self.pm_window(hwnd)?.owner).filter(|&owner| owner != 0),
             5 => return Some(self.pm_window(hwnd)?.parent),
+            8 => {
+                let window = self.pm_window(hwnd)?;
+                let mut owner = window.owner;
+                while let Some(candidate) = self.pm_window(owner) {
+                    if candidate.parent == window.parent { return Some(owner); }
+                    owner = candidate.parent;
+                }
+                return None;
+            }
             _ => return None,
         };
         let candidates = self.pm_children(parent).map(|(window, _)| window);
@@ -1790,10 +1834,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pm_window_classes_and_owner_relationships_are_bound_to_live_handles() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let owner = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let nested_owner = windows.reserve_pm(10, 20, owner, 14).unwrap();
+        let other_queue = windows.reserve_pm(10, 21, 1, 15).unwrap();
+        let owned = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent, owner, class: b"ProbeWindow", ..PmWindowSpec::default()
+        }).unwrap();
+        assert_eq!(windows.pm_class_name(owned), Some(&b"ProbeWindow"[..]));
+        assert_eq!(windows.pm_class_name(1), Some(&b"#32766"[..]));
+        assert_eq!(windows.pm_class_name(2), Some(&b"#32766"[..]));
+        assert_eq!(windows.query_pm_window(owned, 4), Some(owner));
+        assert_eq!(windows.set_pm_owner(9, owned, nested_owner), Err(EPERM));
+        assert_eq!(windows.set_pm_owner(10, owned, other_queue), Err(EPERM));
+        assert_eq!(windows.set_pm_owner(10, owned, nested_owner), Ok(()));
+        assert_eq!(windows.query_pm_window(owned, 4), Some(nested_owner));
+        assert_eq!(windows.query_pm_window(owned, 8), Some(owner));
+        windows.release_pm(nested_owner);
+        assert_eq!(windows.query_pm_window(owned, 4), Some(nested_owner));
+        assert_eq!(windows.query_pm_window(owned, 8), None);
+        assert_eq!(windows.set_pm_owner(10, owned, 0), Ok(()));
+        assert_eq!(windows.query_pm_window(owned, 4), None);
+        windows.release_pm(owned);
+        assert_eq!(windows.pm_class_name(owned), None);
+    }
+
+    #[test]
     fn pm_window_data_is_bounded_shared_by_width_and_released_with_window() {
         let mut windows = SessionWindows::new();
         let data = SharedRam::allocate(8).unwrap();
-        let hwnd = windows.reserve_pm_with_data(10, 20, 1, 12, 0, Some(data)).unwrap();
+        let hwnd = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent: 1, child_id: 12, data: Some(data), ..PmWindowSpec::default()
+        }).unwrap();
         assert_eq!(windows.query_pm_data(hwnd, 0, 4), Ok(0));
         assert_eq!(windows.set_pm_data(9, hwnd, 1, 2, 0x1234), Err(EPERM));
         assert_eq!(windows.set_pm_data(10, hwnd, 1, 2, 0x1234), Ok(()));

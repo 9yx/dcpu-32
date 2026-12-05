@@ -45,6 +45,16 @@ pub unsafe extern "C" fn WINQUERYCLASSINFO(
 
 /// # Safety
 /// The class name must be readable. The window procedure defines the validity requirements for control data.
+/// # Safety
+/// Output must hold at least capacity bytes, or a full class name plus NUL when capacity is zero.
+#[link_section = ".text.os2.4"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYCLASSNAME(
+    thread: &Thread<'_>, hwnd: u32, capacity: i16, output: *mut u8,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_class_name)(thread, hwnd, capacity, output) }
+}
+
 #[link_section = ".text.os2.6"]
 #[no_mangle]
 pub unsafe extern "C" fn WINCREATEWINDOW(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
@@ -109,6 +119,12 @@ pub extern "C" fn WINISCHILD(thread: &Thread<'_>, hwnd: u32, parent: u32) -> u32
     unsafe { (DCPU32_PMWIN_QUEUE.is_child)(thread, hwnd, parent) }
 }
 
+#[link_section = ".text.os2.24"]
+#[no_mangle]
+pub extern "C" fn WINSETOWNER(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_owner)(thread, hwnd, owner) }
+}
+
 #[link_section = ".text.os2.25"]
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOW(thread: &Thread<'_>, hwnd: u32, relation: u16, lock: u32) -> u32 {
@@ -119,6 +135,14 @@ pub extern "C" fn WINQUERYWINDOW(thread: &Thread<'_>, hwnd: u32, relation: u16, 
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.27"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWPROCESS(
+    thread: &Thread<'_>, hwnd: u32, pid: Option<&mut u32>, tid: Option<&mut u32>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_process)(thread, hwnd, pid, tid) }
 }
 
 #[link_section = ".text.os2.28"]

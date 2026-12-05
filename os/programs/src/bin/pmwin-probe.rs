@@ -8,7 +8,7 @@ use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup:
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
-    HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
+    HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_FRAMEOWNER, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
     SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY,
     WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
@@ -367,6 +367,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     if dcpu32_user::read(input, &mut handles) != Ok(handles.len()) { return Err(line!()); }
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
+    check_window_metadata(&entry, &thread, local, remote, receiver)?;
     SEND_TRACE.store(1, Relaxed);
     if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
         || SEND_TRACE.load(Relaxed) != 0x1234
@@ -384,6 +385,46 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_timers(&entry, test, &mut thread, hab, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_window_metadata(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    local: u32, remote: u32, receiver: u32,
+) -> Result<(), u32> {
+    let proc: extern "C" fn(&Thread<'_>, u32, Option<&mut u32>, Option<&mut u32>) -> u32 =
+        unsafe { core::mem::transmute(entry(27, b"WINQUERYWINDOWPROCESS")?) };
+    let class: unsafe extern "C" fn(&Thread<'_>, u32, i16, *mut u8) -> u32 =
+        unsafe { core::mem::transmute(entry(4, b"WINQUERYCLASSNAME")?) };
+    let set_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(24, b"WINSETOWNER")?) };
+    let (mut pid, mut tid) = (0, 0);
+    if proc(thread, remote, Some(&mut pid), Some(&mut tid)) != 1
+        || dcpu32_user::getpid() != Ok(pid) || tid != receiver
+        || proc(thread, local, None, Some(&mut tid)) != 1 || tid != dcpu32_user::pthread::thread_self()
+        || proc(thread, remote, None, None) != 1
+        || proc(thread, 0, Some(&mut pid), Some(&mut tid)) != 0
+        || dcpu32_user::getpid() != Ok(pid) || tid != dcpu32_user::pthread::thread_self()
+        || proc(thread, HWND_DESKTOP, Some(&mut pid), Some(&mut tid)) != 1
+        || pid == 0 || dcpu32_user::getpid() == Ok(pid) || tid != 1
+        || set_owner(thread, local, remote) != 0
+    {
+        return Err(line!());
+    }
+    let desktop_owner = (pid, tid);
+    if proc(thread, HWND_OBJECT, Some(&mut pid), Some(&mut tid)) != 1 || (pid, tid) != desktop_owner {
+        return Err(line!());
+    }
+
+    let mut name = [b'!'; 16];
+    if unsafe { class(thread, remote, 5, name.as_mut_ptr()) } != 4 || &name[..6] != b"Prob\0!"
+        || unsafe { class(thread, remote, 1, name.as_mut_ptr()) } != 0 || name[0] != 0
+        || unsafe { class(thread, remote, 0, name.as_mut_ptr()) } != 11 || &name[..12] != b"ProbeWindow\0"
+        || unsafe { class(thread, 0, 16, name.as_mut_ptr()) } != 0 || &name[..12] != b"ProbeWindow\0"
+        || unsafe { class(thread, HWND_OBJECT, 16, name.as_mut_ptr()) } != 6 || &name[..7] != b"#32766\0"
+    {
         return Err(line!());
     }
     Ok(())
@@ -410,16 +451,16 @@ fn check_window_state(
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
 
-    let new_window = |thread: &mut Thread<'_>, parent, id: u32| unsafe {
+    let new_window = |thread: &mut Thread<'_>, parent, id: u32, owner| unsafe {
         (api.create_window)(thread, &CreateWindow {
             presentation: core::ptr::null(), control: id as usize as *const _, id, behind: HWND_TOP,
-            owner: 0, height: 20, width: 30, y: 8, x: -5, style: 0,
+            owner, height: 20, width: 30, y: 8, x: -5, style: 0,
             text: c"Position test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent,
         })
     };
     // The test window procedure checks a zero style during WM_CREATE.
-    let root = new_window(thread, HWND_DESKTOP, 31);
-    let child = new_window(thread, root, 31);
+    let root = new_window(thread, HWND_DESKTOP, 31, 0);
+    let child = new_window(thread, root, 31, 0);
     if root == 0 || child == 0 || show(thread, child, 1) != 1
         || visible(thread, HWND_DESKTOP) != 1 || visible(thread, root) != 0 || visible(thread, child) != 0
     {
@@ -457,7 +498,7 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, root, b"native PMWIN surface visible\n")?;
-    let grandchild = new_window(thread, child, 32);
+    let grandchild = new_window(thread, child, 32, 0);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
             flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, window, x, y, width, height, ..WindowPos::default()
@@ -467,11 +508,11 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
-    let sister = new_window(thread, root, 31);
+    let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
     check_window_data(&entry, thread, sister, query_pos, show, visible)?;
     check_window_relations(
-        &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33),
+        &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33, 0),
     )?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
@@ -633,6 +674,8 @@ fn check_window_relations(
         unsafe { core::mem::transmute(entry(20, b"WINMULTWINDOWFROMIDS")?) };
     let set_id: extern "C" fn(&Thread<'_>, u32, i16, u16) -> u32 =
         unsafe { core::mem::transmute(entry(28, b"WINSETWINDOWUSHORT")?) };
+    let set_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(24, b"WINSETOWNER")?) };
     let begin: EnumerationCall = unsafe { core::mem::transmute(entry(32, b"WINBEGINENUMWINDOWS")?) };
     let next: EnumerationCall = unsafe { core::mem::transmute(entry(33, b"WINGETNEXTWINDOW")?) };
     let end: EnumerationCall = unsafe { core::mem::transmute(entry(34, b"WINENDENUMWINDOWS")?) };
@@ -644,7 +687,10 @@ fn check_window_relations(
         || query(&unbound, parent, QW_TOP, 1) != sister || count(thread, sister) != 1
         || query(thread, parent, QW_BOTTOM, 0) != child || query(thread, sister, QW_NEXT, 0) != child
         || query(thread, child, QW_PREV, 0) != sister || query(thread, child, QW_NEXT, 0) != 0
-        || query(thread, sister, QW_OWNER, 0) != 0 || query(thread, 0, QW_PARENT, 1) != 0
+        || query(thread, sister, QW_OWNER, 0) != child || query(thread, sister, QW_FRAMEOWNER, 0) != child
+        || set_owner(&unbound, sister, 0) != 1 || query(thread, sister, QW_OWNER, 0) != 0
+        || set_owner(thread, sister, child) != 1 || query(thread, sister, QW_OWNER, 0) != child
+        || query(thread, 0, QW_PARENT, 1) != 0
         || lock(thread, sister, 0) != sister
         || from_id(&unbound, parent, 31) != sister || from_id(thread, parent, 32) != 0
     {

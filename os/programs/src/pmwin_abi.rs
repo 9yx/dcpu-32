@@ -48,6 +48,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_window_ulong: window::set_window_ulong,
     query_window_ulong: window::query_window_ulong,
     set_window_bits: window::set_window_bits,
+    query_class_name: window::query_class_name,
+    query_window_process: window::query_window_process,
+    set_owner: window::set_owner,
 };
 
 fn owner() -> Option<(u32, u32)> {

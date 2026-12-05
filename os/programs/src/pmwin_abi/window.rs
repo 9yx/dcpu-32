@@ -13,7 +13,7 @@ use dcpu32_win_user::Point;
 
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
-const CLASS_NAME_LIMIT: usize = 255;
+const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
 const CLASS_WINDOW_STYLES: u32 = 0x2000_0000 | 0x1000_0000 | 0x0800_0000 | 0x0400_0000 | 0x0200_0000;
 const PRIVATE_OBJECT_CLASS_STYLES: u32 = CLASS_WINDOW_STYLES | 0x0001 | 0x0004 | 0x0008;
@@ -160,6 +160,39 @@ pub(super) extern "C" fn query_window_lock_count(thread: &Thread<'_>, hwnd: u32)
 pub(super) extern "C" fn query_window(thread: &Thread<'_>, hwnd: u32, relation: u16, lock: u32) -> u32 {
     let request = wire::window_request(relation, u16::from(lock != 0), wire::QUERY_WINDOW, session_window(hwnd));
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
+/// # Safety
+/// Output must hold at least capacity bytes, or a full class name plus NUL when capacity is zero.
+pub(super) unsafe extern "C" fn query_class_name(
+    thread: &Thread<'_>, hwnd: u32, capacity: i16, output: *mut u8,
+) -> u32 {
+    if output.is_null() || capacity < 0 { return 0; }
+    let request = wire::window_request(0, 0, wire::QUERY_CLASS_NAME, session_window(hwnd));
+    let Some(reply) = window_query::<{ wire::CLASS_NAME_BYTES }>(thread, &request) else { return 0; };
+    let Some(len) = reply.iter().position(|&byte| byte == 0) else { return 0; };
+    let len = if capacity == 0 { len } else { len.min(capacity as usize - 1) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(reply.as_ptr(), output, len);
+        output.add(len).write(0);
+    }
+    len as u32
+}
+
+pub(super) extern "C" fn query_window_process(
+    thread: &Thread<'_>, hwnd: u32, process: Option<&mut u32>, task: Option<&mut u32>,
+) -> u32 {
+    let request = wire::window_request(0, 0, wire::QUERY_WINDOW_PROCESS, session_window(hwnd));
+    let Some(reply) = window_query::<8>(thread, &request) else { return 0; };
+    let [pid, tid] = reply.as_chunks::<4>().0 else { unreachable!() };
+    if let Some(process) = process { *process = u32::from_le_bytes(*pid); }
+    if let Some(task) = task { *task = u32::from_le_bytes(*tid); }
+    1
+}
+
+pub(super) extern "C" fn set_owner(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {
+    let request = wire::window_relation(wire::SET_WINDOW_OWNER, session_window(hwnd), session_window(owner));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
 pub(super) extern "C" fn window_from_id(thread: &Thread<'_>, parent: u32, id: u16) -> u32 {
@@ -350,7 +383,7 @@ fn wait_for_destroy(fd: i32, hwnd: u32) -> bool {
 }
 
 pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
-    if !thread.window_child_allowed(create.parent) || create.owner != 0
+    if !thread.window_child_allowed(create.parent)
         || !create.presentation.is_null() || create.width < 0 || create.height < 0
         || !matches!(create.behind, HWND_TOP | HWND_BOTTOM)
     {
@@ -367,11 +400,14 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         value => value,
     };
     let mut reply = [0; 4];
-    let request = wire::window_request_with_value(
-        create.id as u16, class.window_data as u16, wire::CREATE_WINDOW, parent,
+    let mut request = [0; 20 + CLASS_NAME_LIMIT];
+    request[..16].copy_from_slice(&wire::window_request_with_value(
+        create.id as u16, class.window_data as u16, wire::CREATE_NAMED_WINDOW, parent,
         create.style | (class.style & CLASS_WINDOW_STYLES),
-    );
-    if write_record(queue, &request).is_err() {
+    ));
+    request[16..20].copy_from_slice(&session_window(create.owner).to_le_bytes());
+    request[20..20 + name.len()].copy_from_slice(name);
+    if write_record(queue, &request[..20 + name.len()]).is_err() {
         return 0;
     }
     loop {
