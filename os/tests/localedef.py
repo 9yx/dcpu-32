@@ -222,6 +222,8 @@ localedef -i /classes-copy /tmp/classes-copy
 if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -i /xdigit-invalid /tmp/classes; then exit 185; else case $? in 4) ;; *) exit 186;; esac; fi
 if localedef -c -i /blank-invalid /tmp/classes; then exit 187; else case $? in 4) ;; *) exit 188;; esac; fi
+if localedef -i /digit-out-of-order /tmp/classes; then exit 189; else case $? in 4) ;; *) exit 190;; esac; fi
+if localedef -c -i /digit-with-gap /tmp/classes; then exit 191; else case $? in 4) ;; *) exit 192;; esac; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
 if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 109; fi
 if localedef -i /class-name-duplicate /tmp/classes; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
@@ -534,6 +536,8 @@ LC_CTYPE
 localedef: /classes-invalid: incompatible character classes
 localedef: /xdigit-invalid: incompatible character classes
 localedef: /blank-invalid: incompatible character classes
+localedef: /digit-out-of-order: invalid LC_CTYPE digit sequence
+localedef: /digit-with-gap: invalid LC_CTYPE digit sequence
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 localedef: /class-name-invalid: invalid LC_CTYPE class name
 localedef: /class-name-duplicate: duplicate LC_CTYPE class name
@@ -905,10 +909,12 @@ echo ifs-characters-ok
         add("classes-range-width", range_class % b"<U007F>;...;<U0080>")
         add("classes-range-cp1251", range_class % b"<U2014>;...;<U2122>")
         add("class-range-cp1251-lines", b"\x96\n\x97\n\x99\n\x9a\n")
-        add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
+        add("classes-ascii", b'LC_CTYPE\ndigit 0;1;...;8;9\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("xdigit-invalid", b'LC_CTYPE\nxdigit G\nEND LC_CTYPE\n')
         add("blank-invalid", b'LC_CTYPE\nblank <newline>\nEND LC_CTYPE\n')
+        add("digit-out-of-order", b'LC_CTYPE\ndigit <one>;<zero>\nEND LC_CTYPE\n')
+        add("digit-with-gap", b'LC_CTYPE\ndigit <zero>;<two>\nEND LC_CTYPE\n')
         add("classes-warning", b'LC_CTYPE\ncharclass "CyrTest"\nCyrTest <missing>;A\nEND LC_CTYPE\n')
         add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
         add("class-name-invalid", b'LC_CTYPE\ncharclass alpha\nEND LC_CTYPE\n')

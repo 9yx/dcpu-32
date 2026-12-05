@@ -101,8 +101,16 @@ pub(super) fn parse<'a>(
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
         if defined & class.bit() != 0 { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
         defined |= class.bit();
+        let mut previous_digit = None;
         parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
             let invalid = match class {
+                Class::Digit => {
+                    if !ch.is_ascii_digit() || previous_digit.is_some_and(|previous| u32::from(ch) != previous + 1) {
+                        return Err(Failure::Invalid(b"invalid LC_CTYPE digit sequence"));
+                    }
+                    previous_digit = Some(u32::from(ch));
+                    false
+                }
                 Class::Xdigit => !ch.is_ascii_hexdigit(),
                 Class::Blank => matches!(ch, '\n'..='\r'),
                 _ => false,
