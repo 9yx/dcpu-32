@@ -280,6 +280,37 @@ pub extern "C" fn WINSENDMSG(thread: &mut Thread<'_>, hwnd: u32, id: u16, first:
     unsafe { (DCPU32_PMWIN_QUEUE.send_window)(thread, hwnd, id, first, second) }
 }
 
+#[link_section = ".text.os2.127"]
+#[no_mangle]
+pub extern "C" fn WINSENDDLGITEMMSG(
+    thread: &mut Thread<'_>, dialog: u32, item: u16, message: u16, first: usize, second: usize,
+) -> usize {
+    let child = WINWINDOWFROMID(thread, dialog, item);
+    WINSENDMSG(thread, child, message, first, second)
+}
+
+/// # Safety
+/// A non-null text pointer must refer to a readable, NUL-terminated string.
+#[link_section = ".text.os2.134"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETDLGITEMTEXT(
+    thread: &mut Thread<'_>, dialog: u32, item: u16, text: *const u8,
+) -> u32 {
+    let child = WINWINDOWFROMID(thread, dialog, item);
+    unsafe { WINSETWINDOWTEXT(thread, child, text) }
+}
+
+/// # Safety
+/// A positive capacity requires that text point to that many writable bytes.
+#[link_section = ".text.os2.135"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYDLGITEMTEXT(
+    thread: &mut Thread<'_>, dialog: u32, item: u16, capacity: i16, text: *mut u8,
+) -> u16 {
+    let child = WINWINDOWFROMID(thread, dialog, item);
+    unsafe { WINQUERYWINDOWTEXT(thread, child, capacity, text) as u16 }
+}
+
 #[link_section = ".text.os2.84"]
 #[no_mangle]
 pub extern "C" fn WINSTARTTIMER(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16, milliseconds: u32) -> u32 {

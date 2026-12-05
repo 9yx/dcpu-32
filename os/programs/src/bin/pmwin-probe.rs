@@ -140,6 +140,7 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             BROADCAST_COUNT.fetch_add(1, Relaxed);
             0
         }
+        0x040a if first == 19 && second == 31 => hwnd as usize,
         0x0003 if first as u32 == LOCK_TEST_WINDOW.load(Relaxed) && second == 0 => {
             REGISTERED_DESTROY_TRACE.fetch_add(1, Relaxed);
             0
@@ -1506,6 +1507,31 @@ fn check_window_relations(
     if unsafe { mult_ids(&unbound, parent, ids.as_mut_ptr(), 30, 33) } != 2 || ids != [0, child, 0, 0] {
         return Err(line!());
     }
+    let send_item: extern "C" fn(&mut Thread<'_>, u32, u16, u16, usize, usize) -> usize =
+        unsafe { core::mem::transmute(entry(127, b"WINSENDDLGITEMMSG")?) };
+    if send_item(thread, parent, 31, 0x040a, 19, 31) != sister as usize
+        || send_item(thread, parent, 32, 0x040a, 19, 31) != 0
+    {
+        return Err(line!());
+    }
+    let set_item: unsafe extern "C" fn(&mut Thread<'_>, u32, u16, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(134, b"WINSETDLGITEMTEXT")?) };
+    let item_text = c"native caption".as_ptr().cast();
+    if unsafe { set_item(thread, parent, 31, item_text) } != 1
+        || unsafe { set_item(thread, parent, 32, item_text) } != 0
+    {
+        return Err(line!());
+    }
+    let query_item: unsafe extern "C" fn(&mut Thread<'_>, u32, u16, i16, *mut u8) -> u16 =
+        unsafe { core::mem::transmute(entry(135, b"WINQUERYDLGITEMTEXT")?) };
+    let mut buffer = [b'!'; 5];
+    if unsafe { query_item(thread, parent, 32, 4, buffer.as_mut_ptr()) } != 4
+        || &buffer != b"!!!!!"
+        || unsafe { query_item(thread, parent, 31, 4, buffer.as_mut_ptr()) } != 3
+        || &buffer != b"QQQ\0!"
+    {
+        return Err(line!());
+    }
     let snapshot = begin(&unbound, parent);
     let skipping = begin(thread, parent);
     let desktop = begin(thread, 0);
@@ -1523,6 +1549,9 @@ fn check_window_relations(
         || query(&unbound, child, QW_NEXT, 0) != sister || query(thread, child, QW_PREV, 0) != 0
         || query(thread, sister, QW_PARENT, 0) != parent || from_id(thread, parent, 31) != child
     {
+        return Err(line!());
+    }
+    if send_item(thread, parent, 31, 0x040a, 19, 31) != child as usize {
         return Err(line!());
     }
     if unsafe { mult_ids(thread, parent, ids.as_mut_ptr(), 30, 33) } != 2 || ids != [0, sister, 0, 0]
