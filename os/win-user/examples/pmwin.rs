@@ -93,6 +93,12 @@ pub extern "C" fn WINISCHILD(thread: &Thread<'_>, hwnd: u32, parent: u32) -> u32
     unsafe { (DCPU32_PMWIN_QUEUE.is_child)(thread, hwnd, parent) }
 }
 
+#[link_section = ".text.os2.25"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOW(thread: &Thread<'_>, hwnd: u32, relation: u16, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window)(thread, hwnd, relation, lock) }
+}
+
 #[link_section = ".text.os2.26"]
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {

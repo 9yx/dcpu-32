@@ -229,4 +229,5 @@ pub struct QueueApi {
     pub map_window_points: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32,
     pub lock_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_window_lock_count: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub query_window: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32,
 }

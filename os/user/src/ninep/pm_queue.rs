@@ -26,6 +26,7 @@ pub const WINDOW_FROM_POINT: u32 = 20;
 pub const LOCK_WINDOW: u32 = 21;
 pub const QUERY_LOCK_COUNT: u32 = 22;
 pub const CANCEL_DESTROY_WINDOW: u32 = 23;
+pub const QUERY_WINDOW: u32 = 24;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;

@@ -1122,7 +1122,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     return Ok(record.len());
                 }
                 if matches!(operation, pm_queue::IS_WINDOW | pm_queue::IS_CHILD | pm_queue::MAP_OFFSET
-                    | pm_queue::LOCK_WINDOW | pm_queue::QUERY_LOCK_COUNT)
+                    | pm_queue::LOCK_WINDOW | pm_queue::QUERY_LOCK_COUNT | pm_queue::QUERY_WINDOW)
                 {
                     let process = self.pm_queues.query_process(queue)?;
                     let related = u32::from_le_bytes(range);
@@ -1143,6 +1143,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         }
                         pm_queue::QUERY_LOCK_COUNT if related == 0 => {
                             self.pm_queues.set_reply(queue, self.windows.pm_lock_count(window));
+                        }
+                        pm_queue::QUERY_WINDOW if related >> 16 <= 1 => {
+                            let found = self.windows.query_pm_window(window, related as u16);
+                            if let Some(hwnd) = found.filter(|_| related >> 16 != 0) {
+                                self.lock_pm_window(process, hwnd, true)?;
+                            }
+                            self.pm_queues.set_reply(queue, found.unwrap_or_default());
                         }
                         _ => return Err(EINVAL),
                     }

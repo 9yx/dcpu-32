@@ -7,9 +7,10 @@ use alloc::boxed::Box;
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
-    HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
-    WM_DESTROY, WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
+    HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
+    SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY,
+    WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -466,6 +467,10 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
+    let sister = new_window(thread, root, 0);
+    if sister == 0 { return Err(line!()); }
+    check_window_relations(&entry, thread, root, child, sister, set_pos)?;
+    if destroy(thread, sister) != 1 { return Err(line!()); }
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -573,6 +578,37 @@ fn check_window_queries(
 
 type LockWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
+
+fn check_window_relations(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    parent: u32, child: u32, sister: u32, set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32,
+) -> Result<(), u32> {
+    let query: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let mut buffer = [];
+    let unbound = Thread::new(&mut buffer);
+    if query(thread, parent, QW_PARENT, 0) != DESKTOP_WINDOW
+        || query(&unbound, parent, QW_TOP, 1) != sister || count(thread, sister) != 1
+        || query(thread, parent, QW_BOTTOM, 0) != child || query(thread, sister, QW_NEXT, 0) != child
+        || query(thread, child, QW_PREV, 0) != sister || query(thread, child, QW_NEXT, 0) != 0
+        || query(thread, sister, QW_OWNER, 0) != 0 || query(thread, 0, QW_PARENT, 1) != 0
+        || lock(thread, sister, 0) != sister
+    {
+        return Err(line!());
+    }
+    let reorder = WindowPos {
+        flags: SWP_ZORDER | SWP_NOADJUST, window: child, behind: HWND_TOP, ..WindowPos::default()
+    };
+    if set_pos(thread, &reorder) != 1 || query(thread, parent, QW_TOP, 0) != child
+        || query(&unbound, child, QW_NEXT, 0) != sister || query(thread, child, QW_PREV, 0) != 0
+        || query(thread, sister, QW_PARENT, 0) != parent
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
 type IsWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 
 #[derive(Clone, Copy)]

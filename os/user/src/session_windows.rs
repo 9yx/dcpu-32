@@ -106,6 +106,10 @@ fn pm_uncovered(area: [i32; 4], covered: Option<[i32; 4]>) -> Option<[i32; 4]> {
 }
 
 impl Window {
+    fn pm_z_order(&self) -> (u32, core::cmp::Reverse<u32>) {
+        (self.sibling_order, core::cmp::Reverse(self.id))
+    }
+
     fn is_published(&self) -> bool {
         self.registration.is_some()
     }
@@ -236,6 +240,28 @@ impl SessionWindows {
 
     pub(crate) fn pm_exists(&self, hwnd: u32) -> bool {
         matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
+    }
+
+    pub(crate) fn query_pm_window(&self, hwnd: u32, relation: u16) -> Option<u32> {
+        let (parent, reference, highest_key) = match relation {
+            0 | 1 => {
+                let (window, pm) = self.pm_entry(hwnd)?;
+                (pm.parent, Some(window.pm_z_order()), relation == 1)
+            }
+            2 | 3 if self.pm_exists(hwnd) => (hwnd, None, relation == 3),
+            5 => return Some(self.pm_window(hwnd)?.parent),
+            _ => return None,
+        };
+        let candidates = self.windows.iter().flatten()
+            .filter(|window| window.pm.is_some_and(|pm| pm.parent == parent));
+        let window = if highest_key {
+            candidates.filter(|window| reference.is_none_or(|key| window.pm_z_order() < key))
+                .max_by_key(|window| window.pm_z_order())
+        } else {
+            candidates.filter(|window| reference.is_none_or(|key| window.pm_z_order() > key))
+                .min_by_key(|window| window.pm_z_order())
+        }?;
+        Some(window.id | PM_HWND)
     }
 
     pub(crate) fn pm_lock_count(&self, hwnd: u32) -> u32 {
@@ -370,7 +396,7 @@ impl SessionWindows {
             let (left, left_pm) = self.pm_entry(a).unwrap();
             let (right, right_pm) = self.pm_entry(b).unwrap();
             if left_pm.parent == right_pm.parent {
-                return right.sibling_order.cmp(&left.sibling_order).then_with(|| a.cmp(&b));
+                return right.pm_z_order().cmp(&left.pm_z_order());
             }
             a = left_pm.parent;
             b = right_pm.parent;
@@ -1607,6 +1633,30 @@ impl SessionWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm_relationships_follow_z_order_even_when_siblings_are_hidden() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1).unwrap();
+        let first = windows.reserve_pm(10, 20, parent).unwrap();
+        let second = windows.reserve_pm(10, 20, parent).unwrap();
+        let grandchild = windows.reserve_pm(10, 20, first).unwrap();
+        for hwnd in [parent, first, second, grandchild] {
+            windows.position_pm(hwnd, [0; 4], false, false, 3).unwrap();
+        }
+        assert_eq!(windows.query_pm_window(parent, 2), Some(second));
+        assert_eq!(windows.query_pm_window(parent, 3), Some(first));
+        assert_eq!(windows.query_pm_window(second, 0), Some(first));
+        assert_eq!(windows.query_pm_window(first, 1), Some(second));
+        assert_eq!(windows.query_pm_window(first, 0), None);
+        assert_eq!(windows.query_pm_window(grandchild, 5), Some(first));
+        assert_eq!(windows.query_pm_window(parent, 5), Some(1));
+        assert_eq!(windows.query_pm_window(1, 2), Some(parent));
+        windows.position_pm(first, [0; 4], false, false, 3).unwrap();
+        assert_eq!(windows.query_pm_window(first, 0), Some(second));
+        windows.release_pm(second);
+        assert_eq!(windows.query_pm_window(first, 0), None);
+    }
 
     #[test]
     fn closing_a_middle_dialog_keeps_the_live_modal_chain() {

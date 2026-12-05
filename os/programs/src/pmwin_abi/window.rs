@@ -157,6 +157,11 @@ pub(super) extern "C" fn query_window_lock_count(thread: &Thread<'_>, hwnd: u32)
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn query_window(thread: &Thread<'_>, hwnd: u32, relation: u16, lock: u32) -> u32 {
+    let request = wire::window_request(relation, u16::from(lock != 0), wire::QUERY_WINDOW, session_window(hwnd));
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
 /// # Safety
 /// For nonzero count, points must refer to that many writable POINTL values.
 pub(super) unsafe extern "C" fn map_window_points(
