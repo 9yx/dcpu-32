@@ -129,8 +129,9 @@ fn compile<'a>(
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
         source::Definition::Ctype(data) => {
+            let named = data.named.iter().map(|(name, members)| (name.as_slice(), members.iter().copied()));
             let record = write_class_record(codeset, widths, data.entries.into_iter(),
-                data.mappings.map(|pairs| pairs.into_iter()), output)
+                data.mappings.map(|pairs| pairs.into_iter()), named, output)
                 .ok_or(b"invalid or oversized character classifications".as_slice())?;
             Ok((CTYPE_CATEGORY, record))
         }

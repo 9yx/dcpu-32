@@ -12,6 +12,7 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: Allocator = Allocator;
 
 fn run(start: &Startup<'_>) -> i32 {
+    let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };
     let entries = start.environment();
     let mut environment = Vec::new();
     if environment.try_reserve_exact(entries.len() + 1).is_err() {

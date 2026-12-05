@@ -80,9 +80,9 @@ pub unsafe extern "C" fn regcomp(result: *mut RegexResult, pattern: *const c_cha
         else { Syntax::Extended { minimal: flags & REG_MINIMAL != 0 } };
     let source = unsafe { CStr::from_ptr(pattern) }.to_bytes();
     let pattern = if flags & REG_NOSUB != 0 {
-        Regex::compile(source, syntax).map(Pattern::Test)
+        Regex::compile_with_classes(source, syntax, super::locale_byte_class).map(Pattern::Test)
     } else {
-        CaptureRegex::compile(source, syntax).map(Pattern::Capture)
+        CaptureRegex::compile_with_classes(source, syntax, super::locale_byte_class).map(Pattern::Capture)
     };
     let pattern = match pattern {
         Ok(pattern) => pattern,

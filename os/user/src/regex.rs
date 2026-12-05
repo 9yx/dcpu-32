@@ -74,7 +74,13 @@ enum Tail {
 /// On error it may already have received a prefix. On success the result is
 /// the number of capture groups.
 pub fn parse<E>(
-    pattern: &[u8], syntax: Syntax, mut emit: impl FnMut(Token) -> Result<(), E>,
+    pattern: &[u8], syntax: Syntax, emit: impl FnMut(Token) -> Result<(), E>,
+) -> Result<usize, Error<E>> {
+    parse_with_classes(pattern, syntax, crate::pattern::portable_class, emit)
+}
+
+fn parse_with_classes<E>(
+    pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup, mut emit: impl FnMut(Token) -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
     let invalid = |offset, kind| Error::Syntax(SyntaxError { offset, kind });
     if let Some(offset) = pattern.iter().position(|&byte| byte == 0) {
@@ -129,7 +135,7 @@ pub fn parse<E>(
                 Token::BackReference(group)
             }
             (b'[', false) => {
-                let (bracket, length) = bracket::parse(&pattern[at..]).map_err(|kind| invalid(offset, kind))?;
+                let (bracket, length) = bracket::parse(&pattern[at..], classes).map_err(|kind| invalid(offset, kind))?;
                 at += length;
                 Token::Bracket(bracket)
             }

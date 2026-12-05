@@ -35,6 +35,7 @@ enum Source<'a> {
 }
 
 fn run(start: &Startup<'_>) -> i32 {
+    let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };
     let mut args = start.operands().peekable();
     let mut sources = Vec::new();
     let mut syntax = Syntax::Basic;

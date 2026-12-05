@@ -1,6 +1,13 @@
 //! Selection of a prefix or suffix for shell parameter expansion.
 pub(in crate::shell) use dcpu32_user::pattern::Pattern;
 
+pub(super) fn shell_pattern<'a>(text: &'a [u8], quoted: &'a [u8]) -> Pattern<'a> {
+    let pattern = Pattern::new(text, quoted);
+    #[cfg(target_arch = "dcpu32")]
+    let pattern = pattern.with_classes(dcpu32_user::ffi::locale_byte_class);
+    pattern
+}
+
 pub(super) fn remove<'b>(pattern: Pattern<'_>, value: &'b [u8], prefix: bool, longest: bool) -> &'b [u8] {
     if !pattern.has_wildcard() {
         return if prefix { value.strip_prefix(pattern.bytes()) } else { value.strip_suffix(pattern.bytes()) }

@@ -327,13 +327,7 @@ impl Locale {
             self.message_patterns = installed::messages(name.bytes())?;
             self.messages = name;
         } else if index == LC_CTYPE as usize {
-            if let Some(builtin) = Builtin::named_ctype(name) {
-                self.categories[index] = builtin;
-                self.ctype = None;
-            } else {
-                let name = MessageName::new(name).ok_or(ENOENT)?;
-                self.ctype = Some((name, installed::ctype(name.bytes())?));
-            }
+            self.select_ctype(name)?;
         } else if index == LC_NUMERIC as usize {
             if let Some(builtin) = Builtin::named(name) {
                 self.categories[index] = builtin;
@@ -360,6 +354,17 @@ impl Locale {
             }
         } else {
             self.categories[index] = Builtin::named(name).ok_or(ENOENT)?;
+        }
+        Ok(())
+    }
+
+    fn select_ctype(&mut self, name: &[u8]) -> Result<(), u32> {
+        if let Some(builtin) = Builtin::named_ctype(name) {
+            self.categories[LC_CTYPE as usize] = builtin;
+            self.ctype = None;
+        } else {
+            let name = MessageName::new(name).ok_or(ENOENT)?;
+            self.ctype = Some((name, installed::ctype(name.bytes())?));
         }
         Ok(())
     }
@@ -398,7 +403,7 @@ impl Locale {
         }
     }
 
-    fn summarize(&mut self) {
+    fn summarize_name(&mut self) {
         let mut composite = [0; COMPOSITE_CAPACITY];
         let mut cursor = 0;
         for (index, variable) in LOCALE_ENV.iter().enumerate() {
@@ -409,6 +414,10 @@ impl Locale {
             }
         }
         self.composite = composite;
+    }
+
+    fn summarize(&mut self) {
+        self.summarize_name();
         let money = self.monetary();
         let grouping = self.monetary.map_or(money.grouping, |(_, profile)| profile.grouping);
         self.conventions = monetary_conventions(money, grouping, numeric_conventions(self.numeric(), POSIX_CONVENTIONS));
@@ -436,6 +445,25 @@ pub fn locale_name_from_environment<'a>(
     Some([c"LC_ALL", category, c"LANG"].into_iter()
         .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
         .unwrap_or(c"C"))
+}
+
+/// Load LC_CTYPE at utility startup without linking the other category loaders.
+///
+/// # Safety
+/// The process environment must contain readable C strings.
+pub unsafe fn select_environment_ctype() -> Result<(), u32> {
+    LOCALE_LOCK.lock()?;
+    let result = (|| {
+        let name = locale_name_from_environment(LC_CTYPE, |key| unsafe { environment_value(key) })
+            .ok_or(EINVAL)?;
+        let mut locale = unsafe { GLOBAL };
+        locale.select_ctype(name.to_bytes())?;
+        locale.summarize_name();
+        unsafe { GLOBAL = locale };
+        GLOBAL_CTYPE.store(ptr::from_ref(locale.ctype()).cast_mut(), Ordering::Release);
+        Ok(())
+    })();
+    result.and(LOCALE_LOCK.unlock())
 }
 
 unsafe fn selected(mask: c_int, name: &CStr, mut locale: Locale) -> Result<Locale, u32> {

@@ -897,6 +897,14 @@ fn installed_widths() {
         assert_eq!(iswalpha_l(0x0411, compiled), 1);
         assert_eq!(iswctype_l(0x0412, wctype_l(c"graph".as_ptr(), compiled), compiled), 1);
         assert_eq!(iswctype_l(0x0401, wctype_l(c"alpha".as_ptr(), compiled), compiled), 0);
+        let cyrillic = wctype_l(c"CyrTest".as_ptr(), compiled);
+        let empty = wctype_l(c"Empty".as_ptr(), compiled);
+        assert_ne!(cyrillic, 0);
+        assert_ne!(empty, 0);
+        assert_eq!(wctype(c"CyrTest".as_ptr()), 0);
+        assert_eq!(iswctype_l(0x0411, cyrillic, compiled), 1);
+        assert_eq!(iswctype_l(0x0401, cyrillic, compiled), 0);
+        assert_eq!(iswctype_l(0x0411, empty, compiled), 0);
         assert_eq!(toupper_l(0xe0, compiled), 0xc1);
         assert_eq!(tolower_l(0xc1, compiled), 0xe0);
         assert_eq!(towupper_l(0x0430, compiled), 0x0411);
@@ -905,6 +913,16 @@ fn installed_widths() {
         assert_eq!(strcasecmp_l(c"\xc1".as_ptr(), c"\xe0".as_ptr(), compiled), 0);
         assert_eq!(wcscasecmp_l([0x0411, 0].as_ptr(), [0x0430, 0].as_ptr(), compiled), 0);
         assert_eq!(uselocale(compiled), LC_GLOBAL_LOCALE);
+        assert_eq!(iswctype(0x0411, wctype(c"CyrTest".as_ptr())), 1);
+        assert_eq!(fnmatch(c"[[:CyrTest:]]".as_ptr(), c"\xc1".as_ptr(), 0), 0);
+        assert_ne!(fnmatch(c"[[:Empty:]]".as_ptr(), c"\xc1".as_ptr(), 0), 0);
+        for flags in [REG_EXTENDED, REG_EXTENDED | REG_NOSUB] {
+            let mut regex = core::mem::MaybeUninit::<RegexResult>::uninit();
+            assert_eq!(regcomp(regex.as_mut_ptr(), c"^[[:CyrTest:]]$".as_ptr(), flags), 0);
+            assert_eq!(regexec(regex.as_ptr(), c"\xc1".as_ptr(), 0, ptr::null_mut(), 0), 0);
+            assert_eq!(regexec(regex.as_ptr(), c"A".as_ptr(), 0, ptr::null_mut(), 0), REG_NOMATCH);
+            regfree(regex.as_mut_ptr());
+        }
         assert_eq!(strcasecmp(c"\xc1".as_ptr(), c"\xe0".as_ptr()), 0);
         assert_ne!(strcasecmp(c"\xc0".as_ptr(), c"\xe0".as_ptr()), 0);
         assert_ne!(strcasecmp(c"A".as_ptr(), c"a".as_ptr()), 0);

@@ -67,7 +67,11 @@ localedef -f /charmap-classes -i /classes /tmp/classes
 localedef -i /classes-copy /tmp/classes-copy
 if localedef -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
+if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 109; fi
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
+LOCPATH=/tmp LC_CTYPE=classes tr -d '[:CyrTest:]' </named-bytes
+LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
+LOCPATH=/tmp LC_CTYPE=classes sh /named-shell
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -139,7 +143,13 @@ thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-width-duplicate: duplicate charmap character width
 localedef: /classes-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
+localedef: /class-name-invalid: invalid LC_CTYPE class name
 locale widths ok
+9
+\xc1
+shell-class-ok
+shell-glob-ok
+shell-parameter-ok
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -162,12 +172,12 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case"):
+        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe"):
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
@@ -227,11 +237,20 @@ with TemporaryDirectory() as temporary:
             b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\nEND CHARMAP\n'
             b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
-                       b'blank \\xa0\npunct !\ntoupper (<U0430>, <U0411>)\nEND LC_CTYPE\n')
+                       b'blank \\xa0\npunct !\ntoupper (<U0430>, <U0411>)\n'
+                       b'charclass "CyrTest";"Empty"\nCyrTest <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
         add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
         add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
+        add("class-name-invalid", b'LC_CTYPE\ncharclass "alpha"\nEND LC_CTYPE\n')
+        add("named-bytes", b"\xc09\xc1\n")
+        add("named-lines", b"A\n\xc1\n")
+        add("named/Q", b"")
+        add("named/R", b"")
+        add("named-shell", b"case \xc1 in [[:CyrTest:]]) echo shell-class-ok;; *) exit 110;; esac\n"
+            b"for name in /named/[[:CyrTest:]]; do case $name in /named/Q) echo shell-glob-ok;; *) exit 111;; esac; done\n"
+            b"value=Qsuffix\ncase ${value#[[:CyrTest:]]} in suffix) echo shell-parameter-ok;; *) exit 112;; esac\n")
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
         add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
@@ -242,7 +261,7 @@ with TemporaryDirectory() as temporary:
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "420000000", "--ram-mib", "16",
+            [emulator, "run", image, "480000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

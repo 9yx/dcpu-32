@@ -3,6 +3,7 @@
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
 use crate::{encoding::Charmap, locale_data::classes::{Case, Class}};
+use crate::pattern::{self, ByteClass};
 use super::locale::{ctype_for, ctype_profile, CtypeProfile, Locale};
 
 mod unicode17;
@@ -82,19 +83,26 @@ pub(super) fn utf8_whitespace(wc: i32) -> bool {
 /// A non-null property must point to a readable NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn wctype(property: *const c_char) -> Wctype {
+    unsafe { class_descriptor(property, ctype_profile()) }
+}
+
+unsafe fn class_descriptor(property: *const c_char, profile: &CtypeProfile) -> Wctype {
     if property.is_null() {
         return 0;
     }
     let name = unsafe { CStr::from_ptr(property) }.to_bytes();
-    Class::NAMES.iter().position(|&property| property == name)
-        .map_or(0, |index| index as Wctype + 1)
+    if let Some(index) = Class::NAMES.iter().position(|&property| property == name) {
+        return index as Wctype + 1;
+    }
+    profile.classes.and_then(|table| table.named.iter().position(|class| class.name == name))
+        .map_or(0, |index| (CLASSES.len() + index + 1) as Wctype)
 }
 
 /// # Safety
 /// Property must satisfy the requirements of wctype.
 #[no_mangle]
-pub unsafe extern "C" fn wctype_l(property: *const c_char, _locale: *mut Locale) -> Wctype {
-    unsafe { wctype(property) }
+pub unsafe extern "C" fn wctype_l(property: *const c_char, locale: *mut Locale) -> Wctype {
+    unsafe { class_descriptor(property, ctype_for(locale)) }
 }
 
 fn in_profile(wc: Wint, class: Class, builtin: BuiltinClass, profile: &CtypeProfile) -> c_int {
@@ -102,8 +110,23 @@ fn in_profile(wc: Wint, class: Class, builtin: BuiltinClass, profile: &CtypeProf
         |classes| c_int::from(classes.contains(wc, class)))
 }
 
+/// Resolve one byte-oriented character class in the current locale.
+pub fn locale_byte_class(name: &[u8]) -> Option<ByteClass> {
+    let profile = ctype_profile();
+    if let Some(record) = profile.classes {
+        ByteClass::installed(name, profile.charmap, record)
+    } else {
+        pattern::portable_class(name)
+    }
+}
+
 fn classify(wc: Wint, desc: Wctype, profile: &CtypeProfile) -> c_int {
-    CLASSES.get(desc.wrapping_sub(1) as usize).map_or(0, |&(class, builtin)| in_profile(wc, class, builtin, profile))
+    let Some(index) = desc.checked_sub(1).map(|index| index as usize) else { return 0; };
+    if let Some(&(class, builtin)) = CLASSES.get(index) {
+        return in_profile(wc, class, builtin, profile);
+    }
+    c_int::from(profile.classes.and_then(|table| table.named.iter().nth(index - CLASSES.len()))
+        .is_some_and(|class| class.contains(wc)))
 }
 
 #[no_mangle]

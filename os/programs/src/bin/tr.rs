@@ -11,6 +11,7 @@ use dcpu32_user::{EINTR, read};
 dcpu32_programs::entry!(run);
 
 fn run(start: &Startup<'_>) -> i32 {
+    let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };
     let mut args = start.operands().peekable();
     let mut options = Options::default();
     while let Some(option) = args.next_if(|word| word.len() > 1 && word[0] == b'-') {
@@ -30,7 +31,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(first), second, None) = (args.next(), args.next(), args.next()) else {
         return usage();
     };
-    let Ok(mut translator) = Translator::new(options, first, second) else {
+    let Ok(mut translator) = Translator::new_with_classes(options, first, second, dcpu32_user::ffi::locale_byte_class) else {
         return usage();
     };
     let mut block = [0; 4096];

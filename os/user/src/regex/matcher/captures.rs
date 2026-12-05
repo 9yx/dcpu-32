@@ -15,6 +15,12 @@ impl CaptureRegex {
         compiler::compile(pattern, syntax, true).map(Self)
     }
 
+    pub fn compile_with_classes(
+        pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup,
+    ) -> Result<Self, CompileError> {
+        compiler::compile_with_classes(pattern, syntax, true, classes).map(Self)
+    }
+
     pub fn capture_count(&self) -> usize {
         self.0.capture_count()
     }

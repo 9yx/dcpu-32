@@ -1,5 +1,5 @@
 use super::ErrorKind;
-use crate::pattern::character_class;
+use crate::pattern::{ByteClass, ClassLookup};
 
 /// A bracket expression in the single-byte C locale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,7 +31,7 @@ impl Bracket {
 enum Element {
     Literal(u8),
     Equivalent(u8),
-    Class(fn(u8) -> bool),
+    Class(ByteClass),
 }
 
 impl Element {
@@ -40,7 +40,7 @@ impl Element {
             Self::Literal(byte) | Self::Equivalent(byte) => bracket.insert(byte),
             Self::Class(accepts) => {
                 for byte in 1..=u8::MAX {
-                    if accepts(byte) {
+                    if accepts.contains(byte) {
                         bracket.insert(byte);
                     }
                 }
@@ -49,16 +49,16 @@ impl Element {
     }
 }
 
-pub(super) fn parse(text: &[u8]) -> Result<(Bracket, usize), ErrorKind> {
+pub(super) fn parse(text: &[u8], classes: ClassLookup) -> Result<(Bracket, usize), ErrorKind> {
     let negated = text.starts_with(b"^");
     let mut bracket = Bracket { bytes: [0; 8], negated };
     let mut at = usize::from(negated);
 
     loop {
-        let (start, next) = element(text, at)?;
+        let (start, next) = element(text, at, classes)?;
         at = next;
         if text.get(at) == Some(&b'-') && text.get(at + 1) != Some(&b']') {
-            let (end, next) = element(text, at + 1)?;
+            let (end, next) = element(text, at + 1, classes)?;
             let (Element::Literal(start), Element::Literal(end)) = (start, end) else {
                 return Err(ErrorKind::Range);
             };
@@ -78,7 +78,7 @@ pub(super) fn parse(text: &[u8]) -> Result<(Bracket, usize), ErrorKind> {
     }
 }
 
-fn element(text: &[u8], at: usize) -> Result<(Element, usize), ErrorKind> {
+fn element(text: &[u8], at: usize, classes: ClassLookup) -> Result<(Element, usize), ErrorKind> {
     let byte = *text.get(at).ok_or(ErrorKind::Bracket)?;
     let marker = match text.get(at..) {
         Some([b'[', marker @ (b'.' | b'=' | b':'), ..]) => *marker,
@@ -88,7 +88,7 @@ fn element(text: &[u8], at: usize) -> Result<(Element, usize), ErrorKind> {
     let end = body.windows(2).position(|pair| pair == [marker, b']']).ok_or(ErrorKind::Bracket)?;
     let name = &body[..end];
     let entry = if marker == b':' {
-        Element::Class(character_class(name).ok_or(ErrorKind::CharacterClass)?)
+        Element::Class(classes(name).ok_or(ErrorKind::CharacterClass)?)
     } else {
         let &[byte] = name else { return Err(ErrorKind::CollatingElement); };
         if marker == b'.' { Element::Literal(byte) } else { Element::Equivalent(byte) }

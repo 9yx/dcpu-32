@@ -1,10 +1,10 @@
 //! Compile LC_CTYPE character classes and case mappings.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 use core::{mem::MaybeUninit, str};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
-    locale_data::{CTYPE_CATEGORY, classes::{Case, Class, MAX_CLASS_ENTRIES, complete_mask}},
+    locale_data::{CTYPE_CATEGORY, classes::{Case, Class, MAX_CLASS_ENTRIES, complete_mask, valid_class_name}},
 };
 
 use super::{
@@ -18,6 +18,7 @@ type Mappings = BTreeMap<char, char>;
 pub(super) struct Definition {
     pub entries: BTreeMap<char, u16>,
     pub mappings: [Mappings; 2],
+    pub named: BTreeMap<Vec<u8>, BTreeSet<char>>,
 }
 
 pub(super) fn parse<'a>(
@@ -26,6 +27,8 @@ pub(super) fn parse<'a>(
 ) -> Result<Definition, Error> {
     let mut entries: BTreeMap<char, u16> = (0u8..=127).map(|byte| (char::from(byte), 0)).collect();
     let mut defined = 0;
+    let mut named = BTreeMap::<Vec<u8>, Option<BTreeSet<char>>>::new();
+    let mut named_members = 0;
     let mut mappings = [None, None];
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
@@ -48,11 +51,33 @@ pub(super) fn parse<'a>(
             break;
         }
         if copied { return Err(b"copy must be the only locale category keyword"); }
-        if key == b"copy" && defined == 0 && mappings.iter().all(Option::is_none) {
+        if key == b"copy" && defined == 0 && named.is_empty() && mappings.iter().all(Option::is_none) {
             if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
                 return Err(b"unsupported locale in copy");
             }
             copied = true;
+            continue;
+        }
+        if key == b"charclass" {
+            for value in operand_list(uncomment(tail, comment), b';') {
+                let name = quoted(value, escape, comment, symbols)?;
+                if !valid_class_name(&name) { return Err(b"invalid LC_CTYPE class name"); }
+                if named.insert(name, None).is_some() { return Err(b"duplicate LC_CTYPE class name"); }
+                if named.len() > MAX_CLASS_ENTRIES { return Err(b"LC_CTYPE classes exceed the record size"); }
+            }
+            continue;
+        }
+        if let Some(slot) = named.get_mut(key) {
+            if slot.is_some() { return Err(b"duplicate LC_CTYPE keyword"); }
+            let mut members = BTreeSet::new();
+            parse_members(uncomment(tail, comment), symbols, escape, (encoder, decoder), |ch| {
+                named_members += usize::from(members.insert(ch));
+                if named_members > MAX_CLASS_ENTRIES {
+                    return Err(b"LC_CTYPE classes exceed the record size");
+                }
+                Ok(())
+            })?;
+            *slot = Some(members);
             continue;
         }
         let case = match key {
@@ -69,24 +94,11 @@ pub(super) fn parse<'a>(
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
         if defined & class.bit() != 0 { return Err(b"duplicate LC_CTYPE keyword"); }
         defined |= class.bit();
-        let mut insert = |ch| {
+        parse_members(uncomment(tail, comment), symbols, escape, (encoder, decoder), |ch| {
             *entries.entry(ch).or_default() |= class.bit();
             if entries.len() > MAX_CLASS_ENTRIES { return Err(b"LC_CTYPE classes exceed the record size".as_slice()); }
             Ok(())
-        };
-        let mut names = uncomment(tail, comment).split(|&byte| byte == b';').map(<[u8]>::trim_ascii);
-        let mut previous = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
-        insert(previous)?;
-        while let Some(name) = names.next() {
-            if name == b"..." {
-                let end = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
-                range(previous, end, encoder, decoder, &mut insert)?;
-                previous = end;
-            } else {
-                previous = character(name, symbols, escape, decoder)?;
-                insert(previous)?;
-            }
-        }
+        })?;
     }
     for (&ch, mask) in &mut entries {
         *mask = complete_mask(ch, *mask, defined).ok_or(b"incompatible character classes".as_slice())?;
@@ -108,7 +120,28 @@ pub(super) fn parse<'a>(
             return Err(b"LC_CTYPE case pair conflicts with character classes");
         }
     }
-    Ok(Definition { entries, mappings })
+    let named = named.into_iter().map(|(name, members)| (name, members.unwrap_or_default())).collect();
+    Ok(Definition { entries, mappings, named })
+}
+
+fn parse_members(
+    text: &[u8], symbols: Option<&Symbols>, escape: u8, (encoder, decoder): (Converter, Converter),
+    mut insert: impl FnMut(char) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut names = text.split(|&byte| byte == b';').map(<[u8]>::trim_ascii);
+    let mut previous = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
+    insert(previous)?;
+    while let Some(name) = names.next() {
+        if name == b"..." {
+            let end = character(names.next().unwrap_or_default(), symbols, escape, decoder)?;
+            range(previous, end, encoder, decoder, &mut insert)?;
+            previous = end;
+        } else {
+            previous = character(name, symbols, escape, decoder)?;
+            insert(previous)?;
+        }
+    }
+    Ok(())
 }
 
 fn operand_list(text: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {

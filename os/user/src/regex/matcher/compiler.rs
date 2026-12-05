@@ -1,5 +1,5 @@
 use super::{references::CAPTURES, Buffer, CompileError, Instruction, Regex, Syntax};
-use crate::regex::{parse, Error, Token};
+use crate::{pattern::ClassLookup, regex::{parse_with_classes, Error, Token}};
 
 // Bound expansion of nested intervals before allocating or copying their code.
 const MAX_INSTRUCTIONS: usize = 65_536;
@@ -23,6 +23,18 @@ struct Compiler {
 }
 
 pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Result<Regex, CompileError> {
+    compile_with_classes(pattern, syntax, capture_all, crate::pattern::portable_class)
+}
+
+impl Regex {
+    pub fn compile_with_classes(pattern: &[u8], syntax: Syntax, classes: ClassLookup) -> Result<Self, CompileError> {
+        compile_with_classes(pattern, syntax, false, classes)
+    }
+}
+
+pub(super) fn compile_with_classes(
+    pattern: &[u8], syntax: Syntax, capture_all: bool, classes: ClassLookup,
+) -> Result<Regex, CompileError> {
     let has_reference_syntax = syntax == Syntax::Basic
         && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9']));
     let capture_limit = if capture_all { u16::MAX as usize }
@@ -36,7 +48,7 @@ pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Resu
         last_group: 0,
     };
     compiler.open_group(None)?;
-    compiler.regex.groups = parse(pattern, syntax, |token| compiler.token(token)).map_err(|error| match error {
+    compiler.regex.groups = parse_with_classes(pattern, syntax, classes, |token| compiler.token(token)).map_err(|error| match error {
         Error::Syntax(error) => CompileError::Syntax(error),
         Error::Output(error) => error,
     })?;

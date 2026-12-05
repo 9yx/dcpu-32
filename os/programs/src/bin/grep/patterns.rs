@@ -48,7 +48,7 @@ impl Pattern {
             Syntax::Extended => regex::Syntax::Extended { minimal: false },
             Syntax::Fixed => return Fixed::new(line, ignore_case, whole).map(Self::Fixed),
         };
-        Regex::compile(line, syntax).map(Self::Regex).map_err(|error| match error {
+        Regex::compile_with_classes(line, syntax, dcpu32_user::ffi::locale_byte_class).map(Self::Regex).map_err(|error| match error {
             CompileError::Syntax(_) => Error::Syntax,
             CompileError::Space => Error::Space,
         })

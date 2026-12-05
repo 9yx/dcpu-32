@@ -2,6 +2,7 @@
 
 mod operand;
 
+use dcpu32_user::pattern::{ClassLookup, portable_class};
 use operand::{Array, Case, Role};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,12 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(options: Options, first: &[u8], second: Option<&[u8]>) -> Result<Self, Invalid> {
+        Self::new_with_classes(options, first, second, portable_class)
+    }
+
+    pub fn new_with_classes(
+        options: Options, first: &[u8], second: Option<&[u8]>, classes: ClassLookup,
+    ) -> Result<Self, Invalid> {
         if (options.delete && options.squeeze && second.is_none())
             || (options.delete && !options.squeeze && second.is_some())
             || (!options.delete && !options.squeeze && second.is_none())
@@ -30,7 +37,7 @@ impl Translator {
             return Err(Invalid);
         }
 
-        let first = Array::parse(first, Role::First)?;
+        let first = Array::parse(first, Role::First, classes)?;
         let mut selected = first.mask(0);
         if options.complement {
             selected.iter_mut().for_each(|entry| *entry = !*entry);
@@ -49,7 +56,7 @@ impl Translator {
 
         if let Some(second) = second {
             let role = if options.delete { Role::Squeeze } else { Role::Translation };
-            let second = Array::parse(second, role)?;
+            let second = Array::parse(second, role, classes)?;
             if options.squeeze {
                 translator.squeezing = second.mask(length);
             }

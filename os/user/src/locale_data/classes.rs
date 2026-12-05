@@ -3,6 +3,9 @@
 use super::{LocaleCodeset, RECORD_MAX, WidthRecord, read_width_record, write_parts};
 use core::ffi::CStr;
 
+mod named;
+pub use named::{NamedClass, NamedClasses, valid_name as valid_class_name};
+
 #[derive(Clone, Copy)]
 pub enum Class { Alnum, Alpha, Blank, Cntrl, Digit, Graph, Lower, Print, Punct, Space, Upper, Xdigit }
 
@@ -82,7 +85,8 @@ fn valid_mask(ch: char, mask: u16) -> bool {
 }
 
 const CLASS_MAGIC: &[u8] = b"DCPU32-LOCALE\x01K";
-const MAGIC: &[u8] = b"DCPU32-LOCALE\x02K";
+const CASE_MAGIC: &[u8] = b"DCPU32-LOCALE\x02K";
+const MAGIC: &[u8] = b"DCPU32-LOCALE\x03K";
 const ENTRY_SIZE: usize = 6;
 const PAIR_SIZE: usize = 8;
 pub const MAX_CLASS_ENTRIES: usize = RECORD_MAX / ENTRY_SIZE;
@@ -106,6 +110,7 @@ impl Case {
 pub struct ClassRecord<'a> {
     pub codeset: LocaleCodeset,
     pub widths: Option<WidthRecord<'a>>,
+    pub named: NamedClasses<'a>,
     entries: &'a [[u8; ENTRY_SIZE]],
     mappings: Option<[&'a [[u8; PAIR_SIZE]]; 2]>,
 }
@@ -152,8 +157,9 @@ fn take_section(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 
 pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
     if record.len() > RECORD_MAX { return None; }
-    let (tail, has_mappings) = if let Some(tail) = record.strip_prefix(MAGIC) { (tail, true) }
-        else { (record.strip_prefix(CLASS_MAGIC)?, false) };
+    let (tail, version) = if let Some(tail) = record.strip_prefix(MAGIC) { (tail, 3) }
+        else if let Some(tail) = record.strip_prefix(CASE_MAGIC) { (tail, 2) }
+        else { (record.strip_prefix(CLASS_MAGIC)?, 1) };
     let name = CStr::from_bytes_until_nul(tail).ok()?;
     let codeset = LocaleCodeset::named(name.to_bytes())?;
     let tail = &tail[name.to_bytes_with_nul().len()..];
@@ -164,7 +170,7 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
         Some(read_width_record(widths).filter(|table| table.codeset.name() == codeset.name())?)
     };
     let mut mappings = [&[][..]; 2];
-    if has_mappings {
+    if version >= 2 {
         for mapping in &mut mappings {
             let (section, rest) = take_section(tail)?;
             let (pairs, extra) = section.as_chunks::<PAIR_SIZE>();
@@ -173,6 +179,13 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
             tail = rest;
         }
     }
+    let named = if version >= 3 {
+        let (section, rest) = take_section(tail)?;
+        tail = rest;
+        NamedClasses::read(section, codeset)?
+    } else {
+        NamedClasses::EMPTY
+    };
     let (entries, rest) = tail.as_chunks::<ENTRY_SIZE>();
     if !rest.is_empty() { return None; }
     let mut previous = None;
@@ -186,19 +199,23 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
         }
         previous = Some(scalar);
     }
-    let profile = ClassRecord { codeset, widths, entries, mappings: has_mappings.then_some(mappings) };
-    if has_mappings && !Case::ALL.into_iter().zip(mappings).all(|(case, pairs)| profile.valid_mappings(pairs, case)) {
+    let profile = ClassRecord { codeset, widths, named, entries, mappings: (version >= 2).then_some(mappings) };
+    if version >= 2 && !Case::ALL.into_iter().zip(mappings).all(|(case, pairs)| profile.valid_mappings(pairs, case)) {
         return None;
     }
     Some(profile)
 }
 
-pub fn write_class_record<'a>(
+pub fn write_class_record<'a, 'names>(
     codeset: LocaleCodeset, widths: &[u8], classes: impl Iterator<Item = (char, u16)>,
-    mappings: [impl ExactSizeIterator<Item = (char, char)>; 2], output: &'a mut [u8],
+    mappings: [impl ExactSizeIterator<Item = (char, char)>; 2],
+    named: impl ExactSizeIterator<Item = (&'names [u8], impl ExactSizeIterator<Item = char>)>,
+    output: &'a mut [u8],
 ) -> Option<&'a [u8]> {
+    let has_names = named.len() != 0;
+    let magic = if has_names { MAGIC } else { CASE_MAGIC };
     let width_length = u16::try_from(widths.len()).ok()?.to_le_bytes();
-    let mut length = write_parts(output, &[MAGIC, codeset.name(), b"\0", &width_length, widths])?.len();
+    let mut length = write_parts(output, &[magic, codeset.name(), b"\0", &width_length, widths])?.len();
     for pairs in mappings {
         let bytes = u16::try_from(pairs.len().checked_mul(PAIR_SIZE)?).ok()?.to_le_bytes();
         let end = length.checked_add(bytes.len())?;
@@ -211,6 +228,21 @@ pub fn write_class_record<'a>(
             slot[4..].copy_from_slice(&(target as u32).to_le_bytes());
             length = end;
         }
+    }
+    if has_names {
+        let start = length.checked_add(2)?;
+        length = start;
+        for (name, members) in named {
+            let bytes = u16::try_from(members.len().checked_mul(4)?).ok()?.to_le_bytes();
+            let tail = output.get_mut(length..)?;
+            length += write_parts(tail, &[name, b"\0", &bytes])?.len();
+            for character in members {
+                let end = length.checked_add(4)?;
+                output.get_mut(length..end)?.copy_from_slice(&(character as u32).to_le_bytes());
+                length = end;
+            }
+        }
+        output.get_mut(start - 2..start)?.copy_from_slice(&u16::try_from(length - start).ok()?.to_le_bytes());
     }
     for (character, mask) in classes {
         let end = length.checked_add(ENTRY_SIZE)?;

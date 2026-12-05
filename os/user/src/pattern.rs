@@ -1,4 +1,7 @@
-//! Single-byte C-locale pattern matching for POSIX fnmatch and the shell.
+//! Byte-oriented pattern matching for POSIX fnmatch and the shell.
+
+#[cfg(target_arch = "dcpu32")]
+use crate::{encoding::Charmap, locale_data::classes::{Class, ClassRecord, NamedClass}};
 
 pub const FNM_PATHNAME: u32 = 1 << 0;
 pub const FNM_NOESCAPE: u32 = 1 << 1;
@@ -9,7 +12,11 @@ pub const FNM_NOMATCH: i32 = 1;
 
 /// Match a POSIX pattern in the C locale. The slices omit any C terminators.
 pub fn fnmatch(pattern: &[u8], string: &[u8], flags: u32) -> bool {
-    Pattern::posix(pattern, flags).matches(string)
+    fnmatch_with_classes(pattern, string, flags, portable_class)
+}
+
+pub fn fnmatch_with_classes(pattern: &[u8], string: &[u8], flags: u32, classes: ClassLookup) -> bool {
+    Pattern::posix(pattern, flags).with_classes(classes).matches(string)
 }
 
 /// A shell pattern with one quote bit per byte. Slicing retains the quote offset.
@@ -19,16 +26,21 @@ pub struct Pattern<'a> {
     quoted: &'a [u8],
     offset: usize,
     flags: u32,
+    classes: ClassLookup,
 }
 
 impl<'a> Pattern<'a> {
     pub(crate) fn posix(text: &'a [u8], flags: u32) -> Self {
-        Self { text, quoted: &[], offset: 0, flags }
+        Self { text, quoted: &[], offset: 0, flags, classes: portable_class }
     }
 
     #[inline]
     pub fn new(text: &'a [u8], quoted: &'a [u8]) -> Self {
-        Self { text, quoted, offset: 0, flags: FNM_NOESCAPE }
+        Self { text, quoted, offset: 0, flags: FNM_NOESCAPE, classes: portable_class }
+    }
+
+    pub fn with_classes(self, classes: ClassLookup) -> Self {
+        Self { classes, ..self }
     }
 
     #[inline]
@@ -211,8 +223,8 @@ impl<'a> Pattern<'a> {
             end = self.literal(end)?.1;
         }
         if kind == b':' {
-            let class = character_class(&self.text[start..end])?;
-            return Some((None, self.any_case(value, class), end + 2));
+            let class = (self.classes)(&self.text[start..end])?;
+            return Some((None, self.any_case(value, |byte| class.contains(byte)), end + 2));
         }
         let (symbol, after) = self.literal(start)?;
         (after == end).then(|| {
@@ -226,6 +238,48 @@ pub(crate) enum Component<'a> {
     Literal(usize),
     Wildcard(Pattern<'a>),
     NoMatch,
+}
+
+pub type ClassLookup = fn(&[u8]) -> Option<ByteClass>;
+
+#[derive(Clone, Copy)]
+pub struct ByteClass(ByteClassKind);
+
+#[derive(Clone, Copy)]
+enum ByteClassKind {
+    Portable(fn(u8) -> bool),
+    #[cfg(target_arch = "dcpu32")]
+    Installed(Charmap, ClassRecord<'static>, Class),
+    #[cfg(target_arch = "dcpu32")]
+    Named(Charmap, NamedClass<'static>),
+}
+
+impl ByteClass {
+    pub fn contains(self, byte: u8) -> bool {
+        match self.0 {
+            ByteClassKind::Portable(class) => class(byte),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Installed(map, record, class) =>
+                map.decode_byte(byte).is_some_and(|ch| record.contains(ch as u32, class)),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Named(map, class) =>
+                map.decode_byte(byte).is_some_and(|ch| class.contains(ch as u32)),
+        }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn installed(name: &[u8], map: Charmap, record: ClassRecord<'static>) -> Option<Self> {
+        if let Some(class) = Class::named(name) {
+            Some(Self(ByteClassKind::Installed(map, record, class)))
+        } else {
+            record.named.iter().find(|class| class.name == name)
+                .map(|class| Self(ByteClassKind::Named(map, class)))
+        }
+    }
+}
+
+pub fn portable_class(name: &[u8]) -> Option<ByteClass> {
+    character_class(name).map(|test| ByteClass(ByteClassKind::Portable(test)))
 }
 
 /// Look up a single-byte POSIX character class in the C locale.

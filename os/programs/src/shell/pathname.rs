@@ -24,7 +24,7 @@ pub(super) fn lookup(pattern: Pattern<'_>, emit: &mut Emit<'_>) -> Result<(), Er
         len += 1;
         escape = false;
     }
-    let pattern = Pattern::new(&bytes[..len], &quoted);
+    let pattern = Pattern::new(&bytes[..len], &quoted).with_classes(dcpu32_user::ffi::locale_byte_class);
     let mut error = Error::Limit;
     let complete = expand_shell(pattern, |path| match emit(path) {
         Ok(()) => true,

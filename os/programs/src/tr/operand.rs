@@ -1,5 +1,5 @@
 use core::ops::RangeInclusive;
-use dcpu32_user::pattern::character_class;
+use dcpu32_user::pattern::{ByteClass, ClassLookup};
 
 use super::Invalid;
 
@@ -28,7 +28,7 @@ impl Case {
 enum Part {
     Range(u8, u8),
     Equivalent(u8),
-    Class(fn(u8) -> bool, Case),
+    Class(ByteClass, Case),
     Repeat(u8, usize),
     Fill(u8),
 }
@@ -47,7 +47,7 @@ impl Part {
 
 enum Run {
     Range(RangeInclusive<u8>),
-    Class(RangeInclusive<u8>, fn(u8) -> bool, Case),
+    Class(RangeInclusive<u8>, ByteClass, Case),
     Repeat(u8, usize),
 }
 
@@ -57,7 +57,7 @@ impl Iterator for Run {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Range(bytes) => bytes.next().map(|byte| (byte, Case::Plain)),
-            Self::Class(bytes, contains, case) => bytes.find(|&byte| contains(byte)).map(|byte| (byte, *case)),
+            Self::Class(bytes, contains, case) => bytes.find(|&byte| contains.contains(byte)).map(|byte| (byte, *case)),
             Self::Repeat(byte, count) => {
                 *count = count.checked_sub(1)?;
                 Some((*byte, Case::Plain))
@@ -77,12 +77,13 @@ pub(super) struct Array<'a> {
     pub(super) length: usize,
     mask: [bool; 256],
     fill: Option<u8>,
+    classes: ClassLookup,
 }
 
 impl<'a> Array<'a> {
-    pub(super) fn parse(text: &'a [u8], role: Role) -> Result<Self, Invalid> {
-        let mut array = Self { text, length: 0, mask: [false; 256], fill: None };
-        for part in parts(text) {
+    pub(super) fn parse(text: &'a [u8], role: Role, classes: ClassLookup) -> Result<Self, Invalid> {
+        let mut array = Self { text, length: 0, mask: [false; 256], fill: None, classes };
+        for part in parts(text, classes) {
             let part = part?;
             let count = match part {
                 Part::Equivalent(_) | Part::Class(_, Case::Plain) if matches!(role, Role::Translation) => {
@@ -115,16 +116,16 @@ impl<'a> Array<'a> {
     pub(super) fn bytes(&self, source_length: usize) -> impl Iterator<Item = (u8, Case)> + '_ {
         let fill = source_length.saturating_sub(self.length);
         // parse() already validated the same immutable byte slice.
-        parts(self.text).map_while(Result::ok).flat_map(move |part| part.run(fill))
+        parts(self.text, self.classes).map_while(Result::ok).flat_map(move |part| part.run(fill))
     }
 }
 
-fn parts(mut input: &[u8]) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
+fn parts(mut input: &[u8], classes: ClassLookup) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
     core::iter::from_fn(move || {
         if input.is_empty() {
             return None;
         }
-        let part = parse_part(&mut input);
+        let part = parse_part(&mut input, classes);
         if part.is_err() {
             input = &[];
         }
@@ -132,13 +133,13 @@ fn parts(mut input: &[u8]) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
     })
 }
 
-fn parse_part(input: &mut &[u8]) -> Result<Part, Invalid> {
+fn parse_part(input: &mut &[u8], classes: ClassLookup) -> Result<Part, Invalid> {
     if let [b'[', marker @ (b':' | b'='), body @ ..] = *input {
         let end = body.windows(2).position(|pair| pair == [*marker, b']']).ok_or(Invalid)?;
         let mut name = &body[..end];
         *input = &body[end + 2..];
         if *marker == b':' {
-            return Ok(Part::Class(character_class(name).ok_or(Invalid)?, Case::named(name)));
+            return Ok(Part::Class(classes(name).ok_or(Invalid)?, Case::named(name)));
         }
         let byte = take_byte(&mut name)?;
         if !name.is_empty() {
