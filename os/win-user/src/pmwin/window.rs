@@ -1,0 +1,167 @@
+use super::Thread;
+use core::ffi::c_void;
+
+pub const HWND_DESKTOP: u32 = 1;
+pub const HWND_OBJECT: u32 = 2;
+pub const HWND_TOP: u32 = 3;
+pub const HWND_BOTTOM: u32 = 4;
+pub const DESKTOP_WINDOW: u32 = 0x7fff_fffe;
+pub const OBJECT_WINDOW: u32 = 0x7fff_fffd;
+pub const WM_CREATE: u32 = 1;
+pub const WM_DESTROY: u32 = 2;
+pub const WM_ADJUSTWINDOWPOS: u32 = 8;
+pub const SWP_SIZE: u32 = 1;
+pub const SWP_MOVE: u32 = 2;
+pub const SWP_ZORDER: u32 = 4;
+pub const SWP_HIDE: u32 = 0x0010;
+pub const SWP_NOADJUST: u32 = 0x0040;
+pub const SWP_RESTORE: u32 = 0x1000;
+
+pub type WindowProc = extern "C" fn(&mut Thread<'_>, u32, u32, usize, usize) -> usize;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ClassInfo {
+    pub style: u32,
+    pub proc: Option<WindowProc>,
+    pub window_data: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CreateWindow {
+    pub presentation: *const c_void,
+    pub control: *const c_void,
+    pub id: u32,
+    pub behind: u32,
+    pub owner: u32,
+    pub height: i32,
+    pub width: i32,
+    pub y: i32,
+    pub x: i32,
+    pub style: u32,
+    pub text: *const u8,
+    pub class: *const u8,
+    pub parent: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPos {
+    pub flags: u32,
+    pub height: i32,
+    pub width: i32,
+    pub y: i32,
+    pub x: i32,
+    pub behind: u32,
+    pub window: u32,
+    pub reserved: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    handle: u32,
+    parent: u32,
+    proc: WindowProc,
+    position: WindowPos,
+    destroying: u32,
+}
+
+// Matches the shared session registry's limit per graphical session.
+const CAPACITY: usize = 128;
+
+pub(super) struct Windows([Option<Window>; CAPACITY]);
+
+impl Windows {
+    pub const fn new() -> Self {
+        Self([None; CAPACITY])
+    }
+
+    fn find(&self, handle: u32) -> Option<&Window> {
+        self.0.iter().flatten().find(|window| window.handle == handle)
+    }
+
+    fn find_mut(&mut self, handle: u32) -> Option<&mut Window> {
+        self.0.iter_mut().flatten().find(|window| window.handle == handle)
+    }
+
+    fn contains(&self, root: u32, mut handle: u32) -> bool {
+        while let Some(window) = self.find(handle) {
+            if window.handle == root {
+                return true;
+            }
+            handle = window.parent;
+        }
+        false
+    }
+}
+
+impl Thread<'_> {
+    pub fn window_child_allowed(&self, parent: u32) -> bool {
+        matches!(parent, HWND_OBJECT | OBJECT_WINDOW)
+            || self.windows.find(parent).is_some_and(|window| window.destroying == 0)
+    }
+
+    pub fn remember_window(&mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos) -> bool {
+        if handle <= parent || self.windows.find(handle).is_some() || !self.window_child_allowed(parent) {
+            return false;
+        }
+        let Some(slot) = self.windows.0.iter_mut().find(|slot| slot.is_none()) else { return false; };
+        *slot = Some(Window { handle, parent, proc, position, destroying: 0 });
+        true
+    }
+
+    pub fn window_proc(&self, hwnd: u32) -> Option<WindowProc> {
+        Some(self.windows.find(hwnd)?.proc)
+    }
+
+    pub fn window_position(&self, hwnd: u32) -> Option<WindowPos> {
+        Some(self.windows.find(hwnd)?.position)
+    }
+
+    pub fn set_window_position(&mut self, hwnd: u32, position: WindowPos) -> bool {
+        let Some(window) = self.windows.find_mut(hwnd) else { return false; };
+        window.position = position;
+        true
+    }
+
+    pub fn begin_window_destruction(&mut self, root: u32) -> bool {
+        if self.windows.find(root).is_none() {
+            return false;
+        }
+        let mut subtree = [false; CAPACITY];
+        for (index, window) in self.windows.0.iter().enumerate() {
+            if let Some(window) = window.filter(|window| self.windows.contains(root, window.handle)) {
+                if window.destroying != 0 {
+                    return false;
+                }
+                subtree[index] = true;
+            }
+        }
+        for (slot, selected) in self.windows.0.iter_mut().zip(subtree) {
+            if selected {
+                slot.as_mut().unwrap().destroying = root;
+            }
+        }
+        true
+    }
+
+    pub fn next_destroying_window(&self, root: u32, after: u32) -> Option<(u32, WindowProc)> {
+        self.windows.0.iter().flatten()
+            .filter(|window| window.destroying == root && window.handle > after)
+            .min_by_key(|window| window.handle)
+            .map(|window| (window.handle, window.proc))
+    }
+
+    pub fn end_window_destruction(&mut self, root: u32, removed: bool) {
+        for slot in &mut self.windows.0 {
+            if let Some(window) = slot.as_mut().filter(|window| window.destroying == root) {
+                if removed {
+                    *slot = None;
+                } else {
+                    window.destroying = 0;
+                }
+            }
+        }
+    }
+}

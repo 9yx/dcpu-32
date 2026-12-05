@@ -7,8 +7,18 @@ use dcpu32_user::{
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::Point;
 
+mod window;
+
 pub(super) static QUEUE_API: QueueApi = QueueApi {
     initialize, terminate, create, destroy, post, peek, query_pos, query_time, get, wait, post_window,
+    query_desktop_window: window::query_desktop_window,
+    query_object_window: window::query_object_window,
+    register_class: window::register_class,
+    create_window: window::create_window,
+    destroy_window: window::destroy_window,
+    dispatch_message: window::dispatch_message,
+    query_window_pos: window::query_window_pos,
+    query_class_info: window::query_class_info,
 };
 
 fn owner() -> Option<(u32, u32)> {

@@ -1,7 +1,7 @@
 //! Native DCPU-32 PMWIN entry points using the OS/2 4.99 export ordinals.
 #![no_std]
 
-use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, Thread};
+use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, PostStamp, QueueApi, Thread, WindowPos, WindowProc};
 use dcpu32_win_user::Point;
 
 #[path = "pmwin/rects.rs"]
@@ -9,6 +9,64 @@ mod rects;
 
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;
+}
+
+#[link_section = ".text.os2.1"]
+#[no_mangle]
+pub extern "C" fn WINQUERYDESKTOPWINDOW(thread: &Thread<'_>, anchor: u32, device: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_desktop_window)(thread, anchor, device) }
+}
+
+#[link_section = ".text.os2.2"]
+#[no_mangle]
+pub extern "C" fn WINQUERYOBJECTWINDOW(desktop: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_object_window)(desktop) }
+}
+
+/// # Safety
+/// The class name must point to a readable NUL-terminated string.
+#[link_section = ".text.os2.3"]
+#[no_mangle]
+pub unsafe extern "C" fn WINREGISTERCLASS(
+    thread: &Thread<'_>, anchor: u32, name: *const u8, proc: Option<WindowProc>, style: u32, window_data: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.register_class)(thread, anchor, name, proc, style, window_data) }
+}
+
+/// # Safety
+/// The class name must point to a readable NUL-terminated string.
+#[link_section = ".text.os2.5"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYCLASSINFO(
+    thread: &Thread<'_>, anchor: u32, name: *const u8, output: Option<&mut ClassInfo>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_class_info)(thread, anchor, name, output) }
+}
+
+/// # Safety
+/// The class name must be readable. The window procedure defines the validity requirements for control data.
+#[link_section = ".text.os2.6"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATEWINDOW(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_window)(thread, create) }
+}
+
+#[link_section = ".text.os2.7"]
+#[no_mangle]
+pub extern "C" fn WINDESTROYWINDOW(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.destroy_window)(thread, hwnd) }
+}
+
+#[link_section = ".text.os2.10"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWPOS(thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_pos)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.68"]
+#[no_mangle]
+pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.dispatch_message)(thread, anchor, message) }
 }
 
 #[link_section = ".text.os2.246"]

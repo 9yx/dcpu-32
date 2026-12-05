@@ -4,6 +4,8 @@ use crate::Point;
 
 mod rect;
 pub use rect::RectL;
+mod window;
+pub use window::*;
 
 pub const PM_REMOVE: u32 = 1;
 pub const WM_QUIT: u32 = 0x002a;
@@ -53,13 +55,14 @@ pub struct Thread<'a> {
     len: usize,
     last_message: PostStamp,
     lease: Option<QueueLease>,
+    windows: window::Windows,
 }
 
 impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
             messages, last_handle: 0, anchor: 0, queue: 0,
-            capacity: 0, len: 0, last_message: PostStamp::default(), lease: None,
+            capacity: 0, len: 0, last_message: PostStamp::default(), lease: None, windows: window::Windows::new(),
         }
     }
 
@@ -81,6 +84,10 @@ impl<'a> Thread<'a> {
     pub fn terminate(&self, _anchor: u32) -> bool {
         // Build 4.99 reports success and leaves the queue available to its thread.
         true
+    }
+
+    pub fn valid_anchor(&self, anchor: u32) -> bool {
+        anchor != 0 && anchor == self.anchor
     }
 
     pub fn create_queue(&mut self, anchor: u32, count: i32) -> u32 {
@@ -132,6 +139,7 @@ impl<'a> Thread<'a> {
         }
         self.queue = 0;
         self.len = 0;
+        self.windows = window::Windows::new();
         self.lease = None;
         true
     }
@@ -191,4 +199,12 @@ pub struct QueueApi {
     pub get: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32,
     pub wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32,
     pub post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32,
+    pub query_desktop_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_object_window: extern "C" fn(u32) -> u32,
+    pub register_class: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32,
+    pub create_window: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32,
+    pub destroy_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
+    pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
+    pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
+    pub query_class_info: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32,
 }
