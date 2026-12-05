@@ -28,6 +28,7 @@ mod seccomp_filter;
 mod clock;
 mod process;
 mod pid_namespace;
+mod user_namespace;
 mod priority_ceiling;
 mod realtime;
 use realtime::{RealtimeQueue, Scheduling};
@@ -176,6 +177,7 @@ struct Task {
     frame: Context,
     state: State,
     cancellation: cancellation::Cancellation,
+    user_namespace: u8,
     pid_path: pid_namespace::PidPath,
     next_namespace_pid: u32,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
@@ -213,6 +215,7 @@ impl Task {
         frame: Context::EMPTY,
         state: State::Dead,
         cancellation: cancellation::Cancellation::DEFAULT,
+        user_namespace: 0,
         pid_path: pid_namespace::PidPath::ROOT,
         next_namespace_pid: 2,
         pid: 0,
@@ -341,6 +344,8 @@ pub struct Kernel {
     groups: cgroup::Groups,
     filters: seccomp::Programs,
     tasks: [Task; MAX_TASKS],
+    user_namespaces: [user_namespace::UserNamespace; MAX_TASKS],
+    map_files: [user_namespace::MapFile; MAX_TASKS],
     retired_jobs: [(u32, pid_namespace::PidPath); 2 * MAX_TASKS],
     arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
@@ -389,6 +394,8 @@ impl Kernel {
             groups:cgroup::Groups::new(),
             filters: seccomp::Programs::EMPTY,
             tasks: [Task::EMPTY; MAX_TASKS],
+            user_namespaces: [user_namespace::UserNamespace::ROOT; MAX_TASKS],
+            map_files: [user_namespace::MapFile::EMPTY; MAX_TASKS],
             retired_jobs: [(0, pid_namespace::PidPath::ROOT); 2 * MAX_TASKS],
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
@@ -613,6 +620,9 @@ impl Kernel {
     }
 
     fn terminate_process(&mut self, dead: usize, status: ChildStatus) {
+        if dead == ARCHIVE_SLOT && self.is_service(dead) {
+            self.map_files.fill(user_namespace::MapFile::EMPTY);
+        }
         let process = self.tasks[dead].process_id;
         let linked_jobs = self.linked_stopped_groups();
         self.retire_sibling_tasks(dead);
@@ -926,6 +936,7 @@ impl Kernel {
         let owner = source.pid;
         self.tasks[slot] = Task {
             pid_path: path,
+            user_namespace: source.user_namespace,
             frame, pid, process_id: source.process_id, parent: source.parent, state: State::Ready,
             stack_mapping,
             join: if flags & process_abi::START_DETACHED != 0 { JoinStatus::Detached } else { JoinStatus::Joinable },
@@ -965,14 +976,22 @@ impl Kernel {
             return self.tasks[SERVER].error(EAGAIN);
         };
         let flags = self.tasks[SERVER].frame.payload()[0];
-        if flags & !process_abi::FORK_NEW_PID_NAMESPACE != 0 {
+        if flags & !(process_abi::FORK_NEW_PID_NAMESPACE | process_abi::FORK_NEW_USER_NAMESPACE) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
-        if flags != 0 && !self.tasks[parent].capable(dcpu32_os_abi::capability::SYS_ADMIN) {
+        let new_user = flags & process_abi::FORK_NEW_USER_NAMESPACE != 0;
+        let new_pid = flags & process_abi::FORK_NEW_PID_NAMESPACE != 0;
+        let user_namespace = if new_user {
+            match self.free_user_namespace(parent) {
+                Ok(slot) => slot,
+                Err(errno) => return self.tasks[SERVER].error(errno),
+            }
+        } else { self.tasks[parent].user_namespace };
+        if new_pid && !new_user && !self.tasks[parent].capable(dcpu32_os_abi::capability::SYS_ADMIN) {
             return self.tasks[SERVER].error(EPERM);
         }
         let leader = self.tasks[parent].leader_slot();
-        let path = match self.child_pid_path(leader, pid, flags != 0) {
+        let path = match self.child_pid_path(leader, pid, new_pid) {
             Ok(path) => path,
             Err(errno) => return self.tasks[SERVER].error(errno),
         };
@@ -985,8 +1004,16 @@ impl Kernel {
             }
         };
         self.consume_namespace_pids(leader);
+        if new_user {
+            let parent_ns = self.tasks[parent].user_namespace;
+            self.user_namespaces[user_namespace as usize] = user_namespace::UserNamespace::child(
+                parent_ns, self.tasks[parent].user_ids.effective,
+                self.user_namespaces[parent_ns as usize].allow_setgroups,
+                self.tasks[parent].sets().effective & (1 << dcpu32_os_abi::capability::SETFCAP) != 0);
+        }
         frame.complete(0, SERVER_PID, [0; 4]);
         self.tasks[slot] = Task {
+            user_namespace,
             pid_path: path,
             next_namespace_pid: 2,
             pid,
@@ -1006,7 +1033,7 @@ impl Kernel {
             signals: self.tasks[parent].signals.forked(frame.root),
             filter: self.tasks[parent].filter,
             no_new_privs: self.tasks[parent].no_new_privs,
-            capabilities: self.tasks[parent].capabilities,
+            capabilities: if new_user { Some(capability::Sets::NEW_NAMESPACE) } else { self.tasks[parent].capabilities },
             user_ids: self.tasks[parent].user_ids,
             group_ids: self.tasks[parent].group_ids,
             cpu_times: self.tasks[self.tasks[parent].leader_slot()].cpu_times.forked(),
@@ -1479,6 +1506,9 @@ impl Kernel {
             (process_abi::PROC_CMDLINE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 let [address, capacity, offset, _] = frame.payload();
                 self.proc_cmdline(caller, frame.regs[A], address, capacity, offset, &mut transfer);
+            }
+            (process_abi::PROC_MAP_FILE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                self.proc_map_file(caller, frame.regs[A], frame.payload(), &mut transfer);
             }
             (process_abi::PROC_ID_MAP, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 self.proc_id_map(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
@@ -3896,6 +3926,21 @@ mod tests {
         let endpoint = k.tasks[SERVER].frame.regs[B];
         run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
         (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
+    }
+
+    #[test]
+    fn fork_inherits_empty_private_user_maps_and_scoped_capabilities() {
+        let mut kernel = boot();
+        let (owner, _) = fork_with_pid_flags(&mut kernel, CLIENT, process_abi::FORK_NEW_USER_NAMESPACE);
+        let (child, _) = fork_with_pid_flags(&mut kernel, owner, 0);
+        let namespace = kernel.tasks[owner].user_namespace;
+        assert_ne!(namespace, kernel.tasks[CLIENT].user_namespace);
+        assert_eq!(kernel.tasks[child].user_namespace, namespace);
+        assert!(!kernel.tasks[child].capable(dcpu32_os_abi::capability::SYS_ADMIN));
+        for kind in [process_abi::id_map::UID, process_abi::id_map::GID] {
+            assert_eq!(kernel.map_row(CLIENT, child, kind, 0), Ok([0; 4]));
+        }
+        assert_eq!(kernel.free_user_namespace(child), Err(EPERM));
     }
 
     #[test]

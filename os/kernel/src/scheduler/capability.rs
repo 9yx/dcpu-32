@@ -1,15 +1,16 @@
 //! Per-thread privilege sets and checked access to the guest C representation.
-use super::{ BufferOperation, Kernel, Task, UserIds};
+use super::{BufferOperation, Kernel, Task, UserIds};
 use dcpu32_os_abi::capability as abi;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Sets {
-    effective: u64,
+    pub(super) effective: u64,
     permitted: u64,
     inheritable: u64,
 }
 
 impl Sets {
+    pub(super) const NEW_NAMESPACE: Self = Self { effective: abi::SUPPORTED, permitted: abi::SUPPORTED, inheritable: 0 };
     fn from_ids(ids: UserIds) -> Self {
         Self {
             effective: if ids.effective == 0 {
@@ -36,13 +37,13 @@ impl Sets {
 }
 
 impl Task {
-    fn sets(&self) -> Sets {
+    pub(super) fn sets(&self) -> Sets {
         self.capabilities
             .unwrap_or_else(|| Sets::from_ids(self.user_ids))
     }
 
     pub(super) fn capable(&self, bit: u32) -> bool {
-        self.sets().effective & (1 << bit) != 0
+        self.user_namespace == 0 && self.sets().effective & (1 << bit) != 0
     }
 
     pub(super) fn change_capability_uids(&mut self, user: UserIds) {

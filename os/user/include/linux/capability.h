@@ -8,6 +8,9 @@
 #define _LINUX_CAPABILITY_U32S_2 2
 #define _LINUX_CAPABILITY_U32S_3 2
 #define CAP_KILL 5
+#define CAP_SETGID 6
+#define CAP_SETUID 7
+#define CAP_SETFCAP 31
 #define CAP_SETPCAP 8
 #define CAP_NET_ADMIN 12
 #define CAP_SYS_ADMIN 21

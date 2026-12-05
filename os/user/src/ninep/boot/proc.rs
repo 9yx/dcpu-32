@@ -2,6 +2,8 @@
 
 use core::{cell::RefCell, fmt::{self, Write}};
 
+use dcpu32_os_abi::process::id_map as ids;
+use crate::process::IdMapOp;
 use super::{DirectoryEntry, Qid, Stat, StatFs, Tree};
 use crate::{
     dirent::{DT_DIR, DT_REG, DT_LNK},
@@ -35,7 +37,7 @@ pub enum ProcNode {
     Maps(u32),
     Stat(u32),
     Cmdline(u32),
-    IdMap(u32, bool),
+    IdMap(u32, u32, u32), // endpoint, kind, open handle (zero for a walked fid)
     SelfLink,
     CpuInfo,
     MemInfo,
@@ -89,7 +91,7 @@ pub(super) struct ProcSources<'a> {
     pub rows: RefCell<&'a mut SnapshotRows>,
     pub map: MapSource,
     pub cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
-    pub id_map: fn(u32, bool, u32) -> Result<[u32; 3], u32>,
+    pub id_map: fn(u32, IdMapOp<'_>) -> Result<[u32; 3], u32>,
     pub viewer: fn() -> Result<u32, u32>,
     pub memory: fn() -> Result<[u32; 2], u32>,
 }
@@ -130,7 +132,7 @@ impl ProcExport<'_> {
                 self.status(pid)?;
                 if self.descriptor_view(pid)?.1 {Ok(())} else {Err(ENOENT)}
             }
-            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::NetLink(pid) | ProcNode::NetHandle(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::IdMap(pid, _) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
+            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::NetLink(pid) | ProcNode::NetHandle(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::IdMap(pid, _, _) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
         }
     }
 }
@@ -163,8 +165,9 @@ impl Tree for ProcExport<'_> {
                     b"ns" => Ok(ProcNode::Namespaces(pid)),
                     b"stat" => Ok(ProcNode::Stat(pid)),
                     b"maps" => Ok(ProcNode::Maps(pid)),
-                    b"uid_map" => Ok(ProcNode::IdMap(pid, false)),
-                    b"gid_map" => Ok(ProcNode::IdMap(pid, true)),
+                    b"setgroups" => Ok(ProcNode::IdMap(pid, ids::SETGROUPS, 0)),
+                    b"uid_map" => Ok(ProcNode::IdMap(pid, ids::UID, 0)),
+                    b"gid_map" => Ok(ProcNode::IdMap(pid, ids::GID, 0)),
                     b"cmdline" => Ok(ProcNode::Cmdline(pid)),
                     b"status" => Ok(ProcNode::Status(pid)),
                     _ => Err(ENOENT),
@@ -198,7 +201,7 @@ impl Tree for ProcExport<'_> {
             ProcNode::MountHandle(pid) => (DT_REG, (1 << 45) | u64::from(pid)),
             ProcNode::UtsLink(pid) => (DT_LNK, (1 << 39) | u64::from(pid)),
             ProcNode::UtsHandle(pid) => (DT_REG, (1 << 40) | u64::from(pid)),
-            ProcNode::IdMap(pid, groups) => (DT_REG, (1 << 48) | (u64::from(groups) << 32) | u64::from(pid)),
+            ProcNode::IdMap(pid, kind, _) => (DT_REG, (1 << 48) | (u64::from(kind) << 32) | u64::from(pid)),
             ProcNode::Stat(pid) => (DT_REG, (1 << 37) | u64::from(pid)),
             ProcNode::Maps(pid) => (DT_REG, (1 << 36) | u64::from(pid)),
             ProcNode::Cmdline(pid) => (DT_REG, (1 << 35) | u64::from(pid)),
@@ -215,12 +218,20 @@ impl Tree for ProcExport<'_> {
         let mode = match node {
             ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) => S_IFLNK | 0o777,
             ProcNode::Root | ProcNode::Process(_) | ProcNode::FileDescriptors(_) | ProcNode::Namespaces(_) => S_IFDIR | 0o555,
+            ProcNode::IdMap(..) => S_IFREG | 0o644,
             _ => S_IFREG | 0o444,
         };
         Stat::device(PROC_DEVICE, self.qid(node).path, mode)
     }
 
     fn getattr(&self, node: ProcNode) -> Result<Stat, u32> {
+        if let ProcNode::IdMap(pid, _, _) = node {
+            let row = self.status(pid)?;
+            let mut stat = self.stat(node);
+            stat.st_uid = row.euid;
+            stat.st_gid = row.egid;
+            return Ok(stat);
+        }
         if let ProcNode::Namespaces(pid) | ProcNode::FileDescriptors(pid) = node {
             let row=self.status(pid)?;
             let mut stat=self.stat(node);
@@ -262,21 +273,70 @@ impl Tree for ProcExport<'_> {
         if !directory && flags & (O_DIRECTORY | O_SEARCH) != 0 {
             return Err(ENOTDIR);
         }
+        if matches!(node, ProcNode::IdMap(..)) { return Ok(()); }
         if flags & O_TRUNC != 0 || !matches!(flags & O_ACCMODE, O_RDONLY | O_SEARCH) {
             return Err(EROFS);
         }
         Ok(())
     }
 
+    fn open_io(&mut self, node: ProcNode, flags: u32, _process: u32) -> Result<ProcNode, u32> {
+        self.open(node, flags)?;
+        if let ProcNode::IdMap(pid, kind, _) = node {
+            let [handle, _, _] = (self.0.as_ref().ok_or(ENOENT)?.id_map)(pid, IdMapOp::Open(kind))?;
+            return Ok(ProcNode::IdMap(pid, kind, handle));
+        }
+        Ok(node)
+    }
+
+    fn close(&mut self, node: ProcNode) {
+        if let (ProcNode::IdMap(_, _, handle), Some(source)) = (node, self.0.as_ref()) {
+            let _ = (source.id_map)(handle, IdMapOp::Close);
+        }
+    }
+
+    fn write(&mut self, node: ProcNode, offset: u64, input: &[u8]) -> Result<usize, u32> {
+        let ProcNode::IdMap(_, kind, handle) = node else { return Err(EROFS) };
+        if offset != 0 || input.is_empty() || input.len() >= dcpu32_os_abi::vm::PAGE_SIZE as usize { return Err(EINVAL); }
+        let map = self.0.as_ref().ok_or(ENOENT)?.id_map;
+        if kind == ids::SETGROUPS {
+            let allow = match input.trim_ascii_end() { b"allow" => true, b"deny" => false, _ => return Err(EINVAL) };
+            map(handle, IdMapOp::SetGroups(allow))?;
+        } else {
+            let text = core::str::from_utf8(input).map_err(|_| EINVAL)?;
+            let mut ranges = [[0; 3]; ids::MAX_EXTENTS];
+            let mut count = 0;
+            for line in text.split_terminator('\n') {
+                let row = ranges.get_mut(count).ok_or(EINVAL)?;
+                let mut fields = line.split_ascii_whitespace();
+                for word in row {
+                    *word = fields.next().ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
+                }
+                if fields.next().is_some() { return Err(EINVAL); }
+                count += 1;
+            }
+            map(handle, IdMapOp::Write(&ranges[..count]))?;
+        }
+        Ok(input.len())
+    }
+
     fn read(&mut self, node: ProcNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
 
-        if let ProcNode::IdMap(pid, groups) = node {
+        if let ProcNode::IdMap(_, kind, handle) = node {
             let map = self.0.as_ref().ok_or(ENOENT)?.id_map;
+            if kind == ids::SETGROUPS {
+                let [allow, _, _] = map(handle, IdMapOp::Read(0))?;
+                let text: &[u8] = if allow == 0 { b"deny\n" } else { b"allow\n" };
+                let bytes = &text[offset.min(text.len() as u64) as usize..];
+                let count = bytes.len().min(output.len());
+                output[..count].copy_from_slice(&bytes[..count]);
+                return Ok(count);
+            }
             let mut skip = offset;
             let mut copied = 0;
             let mut index = 0;
             while copied < output.len() {
-                let [inside, outside, count] = map(pid, groups, index)
+                let [inside, outside, count] = map(handle, IdMapOp::Read(index))
                     .map_err(|error| if error == crate::ESRCH { ENOENT } else { error })?;
                 if count == 0 { break; }
                 let mut line = [0; 33];
@@ -397,8 +457,8 @@ impl Tree for ProcExport<'_> {
             ProcNode::Process(pid) => {
                 self.status(pid)?;
                 for (i, (child, name)) in [(ProcNode::Status(pid), b"status".as_slice()),
-                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat"), (ProcNode::Namespaces(pid), b"ns"), (ProcNode::FileDescriptors(pid), b"fd"), (ProcNode::Executable(pid), b"exe"), (ProcNode::IdMap(pid, false), b"uid_map"),
-                                          (ProcNode::IdMap(pid, true), b"gid_map")].into_iter().enumerate() {
+                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat"), (ProcNode::Namespaces(pid), b"ns"), (ProcNode::FileDescriptors(pid), b"fd"), (ProcNode::Executable(pid), b"exe"), (ProcNode::IdMap(pid, ids::UID, 0), b"uid_map"),
+                                          (ProcNode::IdMap(pid, ids::GID, 0), b"gid_map"), (ProcNode::IdMap(pid, ids::SETGROUPS, 0), b"setgroups")].into_iter().enumerate() {
                     let next = i as u64 + 1;
                     if matches!(child,ProcNode::Executable(_)) && !self.descriptor_view(pid)?.1 {continue}
                     if next > offset && !emit(DirectoryEntry { qid: self.qid(child), next, kind: match child { ProcNode::Namespaces(_)|ProcNode::FileDescriptors(_)=>DT_DIR,ProcNode::Executable(_)=>DT_LNK,_=>DT_REG }, name }) { break; }
@@ -494,7 +554,7 @@ mod tests {
                 rows[0] = ProcessStatus { pid: 1, endpoint: 8, ..ProcessStatus::EMPTY };
                 Ok(1)
             },
-            id_map: |_, _, _| unreachable!(), viewer: || Ok(1), accounting: |_| unreachable!(), map: MapSource::Basic(|_, _| unreachable!()),
+            id_map: |_, _| unreachable!(), viewer: || Ok(1), accounting: |_| unreachable!(), map: MapSource::Basic(|_, _| unreachable!()),
             cmdline: |_, _, _| unreachable!(), memory: || unreachable!(),
         }));
         let original = tree.walk(ProcNode::Root, b"1").unwrap();
@@ -521,8 +581,9 @@ mod tests {
             rows: RefCell::new(&mut rows), files: None, descriptor_views: [(0, 0, false); MAX_TASKS],
             snapshot: |_| unreachable!(), viewer: || unreachable!(), accounting: |_| unreachable!(),
             map: MapSource::Basic(|_, _| unreachable!()), cmdline: |_, _, _| unreachable!(),
-            memory: || unreachable!(), id_map: |endpoint, groups, index| {
-                assert_eq!(endpoint, 17);
+            memory: || unreachable!(), id_map: |handle, op| {
+                let IdMapOp::Read(index) = op else { unreachable!() };
+                let groups = handle == 8;
                 Ok(match (groups, index) {
                     (false, 0) => [0, 1000, 1],
                     (false, 1) => [20, 2000, 12],
@@ -532,11 +593,11 @@ mod tests {
             },
         }));
         let mut out = [0; 35];
-        assert_eq!(tree.read(ProcNode::IdMap(17, false), 31, &mut out), Ok(35));
+        assert_eq!(tree.read(ProcNode::IdMap(17, ids::UID, 7), 31, &mut out), Ok(35));
         assert_eq!(&out, b"1\n        20       2000         12\n");
-        assert_eq!(tree.read(ProcNode::IdMap(17, true), 11, &mut out), Ok(22));
+        assert_eq!(tree.read(ProcNode::IdMap(17, ids::GID, 8), 11, &mut out), Ok(22));
         assert_eq!(&out[..22], b"        21          4\n");
-        assert_eq!(tree.read(ProcNode::IdMap(17, true), u64::MAX, &mut out), Ok(0));
+        assert_eq!(tree.read(ProcNode::IdMap(17, ids::GID, 8), u64::MAX, &mut out), Ok(0));
     }
 
     #[test]

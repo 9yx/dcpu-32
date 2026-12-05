@@ -317,9 +317,7 @@ impl Kernel {
             let viewer = self.proc_viewer(caller)?;
             let slot = self.proc_target(viewer, target)?;
             if !visible_to(&self.tasks[slot], self.tasks[viewer].user_ids.effective) { return Err(ESRCH); }
-            if kind > 1 { return Err(EINVAL); }
-            // The initial namespace maps every ID except the all-ones sentinel.
-            Ok(if index == 0 { [0, 0, u32::MAX, 0] } else { [0; 4] })
+            self.map_row(viewer, slot, kind, index)
         })();
         match result {
             Ok(words) => self.tasks[caller].frame.complete(0, 0, words),
@@ -327,7 +325,7 @@ impl Kernel {
         }
     }
 
-    fn proc_target(&self, viewer: usize, endpoint: u32) -> Result<usize, u32> {
+    pub(super) fn proc_target(&self, viewer: usize, endpoint: u32) -> Result<usize, u32> {
         self.process_slot(endpoint).filter(|_| self.visible_process_id(viewer, endpoint) != 0).ok_or(ESRCH)
     }
 

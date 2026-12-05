@@ -26,7 +26,7 @@ fn run() -> i32 {
     let exports = BootExports::new(disk::Disk::new(), &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_cgroups(process::cgroup_control)
-        .with_process_snapshot(process::procfs_snapshot, rows, false, process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_id_map, process::proc_viewer, process::memory_pages)
+        .with_process_snapshot(process::procfs_snapshot, rows, false, process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_map_file, process::proc_viewer, process::memory_pages)
         .with_file_maps(unsafe { &mut *core::ptr::addr_of_mut!(MAP_FILES) }, process::proc_mapping);
     let exports = match host_share::connect() {
         Ok(host) => exports.with_host(host),

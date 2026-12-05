@@ -110,6 +110,14 @@ fn run() -> i32 {
         assert_eq!(os::read(fd, &mut bytes), Ok(0));
         os::close(fd).unwrap();
     }
+    let uid_map = os::open(b"/proc/self/uid_map", os::O_WRONLY).unwrap();
+    assert_eq!(os::write(uid_map, b"0 0 1\n"), Err(os::EPERM));
+    os::close(uid_map).unwrap();
+    let groups = os::open(b"/proc/self/setgroups", O_RDONLY).unwrap();
+    let mut policy = [0; 6];
+    assert_eq!(os::read(groups, &mut policy), Ok(6));
+    assert_eq!(&policy, b"allow\n");
+    os::close(groups).unwrap();
     if os::fstat(20).is_ok() {
         target(b"/proc/self/exe", SELF);
         let exe = os::open(b"/proc/self/exe", O_RDONLY).unwrap();

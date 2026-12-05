@@ -19,11 +19,27 @@ pub fn cgroup_control(op:u32,group:u32,a:u32,b:u32)->Result<[u32;4],u32>{
     if r.status==0 {Ok(r.words)}else{Err(r.words[0])}
 }
 
+pub enum IdMapOp<'a> {
+    Open(u32),
+    Read(u32),
+    Write(&'a [[u32; 3]]),
+    SetGroups(bool),
+    Close,
+}
+
 #[cfg(target_arch = "dcpu32")]
-pub fn proc_id_map(pid: u32, groups: bool, index: u32) -> Result<[u32; 3], u32> {
-    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_ID_MAP, pid, [u32::from(groups), index, 0, 0]);
-    let [inside, outside, count, _] = reply.words;
-    if reply.status == 0 { Ok([inside, outside, count]) } else { Err(reply.words[0]) }
+pub fn proc_map_file(id: u32, op: IdMapOp<'_>) -> Result<[u32; 3], u32> {
+    use dcpu32_os_abi::process::{id_map as abi, PROC_MAP_FILE};
+    let words = match op {
+        IdMapOp::Open(kind) => [abi::OPEN, kind, 0, 0],
+        IdMapOp::Read(index) => [abi::READ, index, 0, 0],
+        IdMapOp::Write(ranges) => [abi::WRITE, ranges.as_ptr() as u32, ranges.len() as u32, 0],
+        IdMapOp::SetGroups(allow) => [abi::WRITE, u32::from(allow), 0, 0],
+        IdMapOp::Close => [abi::CLOSE, 0, 0, 0],
+    };
+    let reply = crate::transport::invoke(PROC_MAP_FILE, id, words);
+    let [a, b, c, _] = reply.words;
+    if reply.status == 0 { Ok([a, b, c]) } else { Err(a) }
 }
 
 #[cfg(target_arch = "dcpu32")]

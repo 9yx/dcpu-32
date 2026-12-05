@@ -17,6 +17,18 @@ pub const PROC_VIEWER: u32 = 242;
 /// Archive service: A=target endpoint, B=0 for uid_map or 1 for gid_map,
 /// C=range index. Reply: local start, parent start and range length (zero at EOF).
 pub const PROC_ID_MAP: u32 = 255;
+/// Private archive port for an open uid_map, gid_map, or setgroups fid.
+pub const PROC_MAP_FILE: u32 = 256;
+pub mod id_map {
+    pub const OPEN: u32 = 0;
+    pub const READ: u32 = 1;
+    pub const WRITE: u32 = 2;
+    pub const CLOSE: u32 = 3;
+    pub const UID: u32 = 0;
+    pub const GID: u32 = 1;
+    pub const SETGROUPS: u32 = 2;
+    pub const MAX_EXTENTS: usize = 5;
+}
 /// Archive service: read a visible process's live argv bytes at the given offset.
 pub const PROC_CMDLINE: u32 = 243;
 /// Next mapped run, as first and exclusive end virtual page numbers, protection
@@ -64,7 +76,8 @@ pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
 /// X=entry argument, Y=detach flag and optional stack mapping page count. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
-/// Private FORK_CALLER request bit for a new child PID namespace.
+/// Private FORK_CALLER flags for creating child namespaces.
+pub const FORK_NEW_USER_NAMESPACE: u32 = 0x1000_0000;
 pub const FORK_NEW_PID_NAMESPACE: u32 = 0x2000_0000;
 
 /// Start with no joinable result. The scheduler releases the task slot at exit.

@@ -722,7 +722,7 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
         Ok(done)
     }
 
-    fn write_limit(&self, file: Opened) -> Result<usize, u32> {
+    pub(super) fn write_limit(&self, file: Opened) -> Result<usize, u32> {
         let limit = Self::limit(self.state.msize, wire::WRITE_HEADER, file.iounit);
         if limit == 0 { Err(EPROTO) } else { Ok(limit) }
     }

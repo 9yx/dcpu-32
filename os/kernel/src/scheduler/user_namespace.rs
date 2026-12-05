@@ -1,0 +1,290 @@
+//! User and group IDs in tasks and filesystem credentials are canonical.
+//! Map extents translate namespace IDs directly to those canonical IDs.
+use super::{BufferOperation, Kernel, State, Task, EINVAL, EPERM, ESRCH, MAX_TASKS};
+use dcpu32_os_abi::{capability as cap, process::id_map as abi};
+
+const EXTENTS: usize = abi::MAX_EXTENTS;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Extent {
+    pub inside: u32,
+    pub outside: u32,
+    pub count: u32,
+}
+
+impl Extent {
+    const EMPTY: Self = Self { inside: 0, outside: 0, count: 0 };
+    const IDENTITY: Self = Self { inside: 0, outside: 0, count: u32::MAX };
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct IdMap {
+    extents: [Extent; EXTENTS],
+    len: usize,
+}
+
+impl IdMap {
+    const EMPTY: Self = Self { extents: [Extent::EMPTY; EXTENTS], len: 0 };
+    const ROOT: Self = {
+        let mut map = Self::EMPTY;
+        map.extents[0] = Extent::IDENTITY;
+        map.len = 1;
+        map
+    };
+
+    fn translate(&self, id: u32, count: u32, outward: bool) -> Option<u32> {
+        self.extents[..self.len].iter().find_map(|e| {
+            let (from, to) = if outward { (e.inside, e.outside) } else { (e.outside, e.inside) };
+            let offset = id.checked_sub(from)?;
+            (offset.checked_add(count)? <= e.count).then(|| to + offset)
+        })
+    }
+
+    pub(super) fn local(&self, id: u32) -> Option<u32> {
+        self.translate(id, 1, false)
+    }
+
+    pub(super) fn install(&mut self, parent: &Self, requested: &[Extent]) -> Result<(), u32> {
+        if self.len != 0 { return Err(EPERM); }
+        if requested.is_empty() || requested.len() > EXTENTS { return Err(EINVAL); }
+        let mut map = Self::EMPTY;
+        for &e in requested {
+            if e.count == 0 || e.inside.checked_add(e.count).is_none() || e.outside.checked_add(e.count).is_none() {
+                return Err(EINVAL);
+            }
+            let outside = parent.translate(e.outside, e.count, true).ok_or(EPERM)?;
+            let overlaps = |first: u32, old: u32, length: u32| first < old + length && old < first + e.count;
+            if map.extents[..map.len].iter().any(|old| overlaps(e.inside, old.inside, old.count)
+                || overlaps(outside, old.outside, old.count)) { return Err(EINVAL); }
+            map.extents[map.len] = Extent { outside, ..e };
+            map.len += 1;
+        }
+        *self = map;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UserNamespace {
+    pub parent: u8,
+    pub owner: u32,
+    pub allow_setgroups: bool,
+    pub creator_setfcap: bool,
+    pub maps: [IdMap; 2],
+}
+
+impl UserNamespace {
+    pub(super) const ROOT: Self = Self { parent: 0, owner: 0, allow_setgroups: true, creator_setfcap: true, maps: [IdMap::ROOT; 2] };
+    pub(super) const fn child(parent: u8, owner: u32, allow_setgroups: bool, creator_setfcap: bool) -> Self {
+        Self { parent, owner, allow_setgroups, creator_setfcap, maps: [IdMap::EMPTY; 2] }
+    }
+}
+
+impl Kernel {
+    pub(super) fn free_user_namespace(&self, caller: usize) -> Result<u8, u32> {
+        let task = &self.tasks[caller];
+        let maps = &self.user_namespaces[task.user_namespace as usize].maps;
+        if maps[0].local(task.user_ids.effective).is_none() || maps[1].local(task.group_ids[1]).is_none() {
+            return Err(EPERM);
+        }
+        let mut used = 1u32;
+        let tasks = self.tasks[..self.slot_end].iter().filter(|task| task.state != State::Dead)
+            .map(|task| task.user_namespace);
+        let files = self.map_files.iter().filter(|file| file.open).flat_map(|file| [file.target, file.opener.namespace]);
+        for mut slot in tasks.chain(files) {
+            while used & (1 << slot) == 0 {
+                used |= 1 << slot;
+                slot = self.user_namespaces[slot as usize].parent;
+            }
+        }
+        let index = used.trailing_ones() as usize;
+        if index < MAX_TASKS { Ok(index as u8) } else { Err(28) }
+    }
+
+    pub(super) fn map_row(&self, viewer: usize, target: usize, kind: u32, index: u32) -> Result<[u32; 4], u32> {
+        let ns = self.tasks[target].user_namespace;
+        self.map_row_in(self.tasks[viewer].user_namespace, ns, kind, index)
+    }
+
+    fn map_row_in(&self, viewer: u8, ns: u8, kind: u32, index: u32) -> Result<[u32; 4], u32> {
+        let target = &self.user_namespaces[ns as usize];
+        let map = target.maps.get(kind as usize).ok_or(EINVAL)?;
+        let Some(e) = map.extents[..map.len].get(index as usize) else { return Ok([0; 4]) };
+        let outside = if viewer == ns { target.parent } else { viewer };
+        let local = self.user_namespaces[outside as usize].maps[kind as usize].local(e.outside);
+        Ok([e.inside, local.unwrap_or(u32::MAX), e.count, 0])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Authority {
+    namespace: u8,
+    uid: u32,
+    gid: u32,
+    capabilities: u64,
+}
+
+impl Authority {
+    fn from_task(task: &Task) -> Self {
+        Self { namespace: task.user_namespace, uid: task.user_ids.effective,
+            gid: task.group_ids[1], capabilities: task.sets().effective }
+    }
+
+    fn capable(self, namespaces: &[UserNamespace; MAX_TASKS], mut target: u8, capability: u32) -> bool {
+        while target != self.namespace {
+            if target == 0 { return false; }
+            let ns = &namespaces[target as usize];
+            if ns.parent == self.namespace && ns.owner == self.uid { return true; }
+            target = ns.parent;
+        }
+        self.capabilities & (1 << capability) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MapFile {
+    id: u32,
+    open: bool,
+    kind: u32,
+    target: u8,
+    opener: Authority,
+}
+
+impl MapFile {
+    pub(super) const EMPTY: Self = Self { id: 0, open: false, kind: 0, target: 0,
+        opener: Authority { namespace: 0, uid: 0, gid: 0, capabilities: 0 } };
+}
+
+impl Kernel {
+    fn open_map_file(&mut self, viewer: usize, endpoint: u32, kind: u32) -> Result<u32, u32> {
+        if kind > abi::SETGROUPS { return Err(EINVAL); }
+        let target = self.proc_target(viewer, endpoint)?;
+        let opener = Authority::from_task(&self.tasks[viewer]);
+        if !super::process::visible_to(&self.tasks[target], opener.uid) { return Err(ESRCH); }
+        let (slot, file) = self.map_files.iter_mut().enumerate()
+            .find(|(_, f)| !f.open && f.id <= u32::MAX - MAX_TASKS as u32).ok_or(23u32)?;
+        let id = if file.id == 0 { slot as u32 + 1 } else { file.id + MAX_TASKS as u32 };
+        *file = MapFile { id, open: true, kind, target: self.tasks[target].user_namespace, opener };
+        Ok(id)
+    }
+
+    fn install_map(&mut self, file: MapFile, writer: Authority, requested: &[Extent]) -> Result<(), u32> {
+        let ns = &self.user_namespaces[file.target as usize];
+        if file.target == 0 || (file.opener.namespace != file.target && file.opener.namespace != ns.parent)
+            || !file.opener.capable(&self.user_namespaces, file.target, cap::SYS_ADMIN) { return Err(EPERM); }
+        let group = file.kind == abi::GID;
+        let parent = self.user_namespaces[ns.parent as usize].maps[file.kind as usize];
+        if !group && requested.iter().any(|e| e.outside == 0) {
+            let can_map_root = if file.opener.namespace == file.target { ns.creator_setfcap }
+                else { file.opener.capable(&self.user_namespaces, ns.parent, cap::SETFCAP) };
+            if !can_map_root { return Err(EPERM); }
+        }
+        let own = matches!(requested, [e] if e.count == 1 && file.opener.uid == ns.owner
+            && (!group || !ns.allow_setgroups)
+            && parent.translate(e.outside, 1, true) == Some(if group { file.opener.gid } else { file.opener.uid }));
+        let cap = if group { cap::SETGID } else { cap::SETUID };
+        if !own && !(writer.capable(&self.user_namespaces, ns.parent, cap)
+            && file.opener.capable(&self.user_namespaces, ns.parent, cap)) { return Err(EPERM); }
+        self.user_namespaces[file.target as usize].maps[file.kind as usize].install(&parent, requested)
+    }
+
+    pub(super) fn proc_map_file(&mut self, caller: usize, id: u32, [op, arg, count, _]: [u32; 4],
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>) {
+        let result = (|| {
+            if op == abi::OPEN {
+                let viewer = self.proc_viewer(caller)?;
+                return self.open_map_file(viewer, id, arg).map(|id| [id, 0, 0, 0]);
+            }
+            let index = id.checked_sub(1).ok_or(EINVAL)? as usize % MAX_TASKS;
+            let file = self.map_files[index];
+            if !file.open || file.id != id { return Err(EINVAL); }
+            match op {
+                abi::CLOSE => {
+                    self.map_files[index].open = false;
+                    Ok([0; 4])
+                }
+                abi::READ => {
+                    self.proc_viewer(caller)?;
+                    if file.kind == abi::SETGROUPS {
+                        return Ok([self.user_namespaces[file.target as usize].allow_setgroups as u32, 0, 0, 0]);
+                    }
+                    self.map_row_in(file.opener.namespace, file.target, file.kind, arg)
+                }
+                abi::WRITE => {
+                    let viewer = self.proc_viewer(caller)?;
+                    if file.target == 0 { return Err(EPERM); }
+                    if file.kind == abi::SETGROUPS {
+                        if !file.opener.capable(&self.user_namespaces, file.target, cap::SYS_ADMIN) { return Err(EPERM); }
+                        let ns = &mut self.user_namespaces[file.target as usize];
+                        match arg {
+                            0 if ns.maps[1].len == 0 => ns.allow_setgroups = false,
+                            1 if ns.allow_setgroups => (),
+                            0 | 1 => return Err(EPERM),
+                            _ => return Err(EINVAL),
+                        }
+                    } else {
+                        if count == 0 || count as usize > EXTENTS { return Err(EINVAL); }
+                        let mut bytes = [0; EXTENTS * 12];
+                        let bytes = &mut bytes[..count as usize * 12];
+                        transfer(BufferOperation::ReadUser { root: self.tasks[caller].frame.root, address: arg, output: bytes })?;
+                        let mut ranges = [Extent::EMPTY; EXTENTS];
+                        for (e, row) in ranges.iter_mut().zip(bytes.chunks_exact(12)) {
+                            let word = |n: usize| u32::from_le_bytes(row[n..n + 4].try_into().unwrap());
+                            *e = Extent { inside: word(0), outside: word(4), count: word(8) };
+                        }
+                        self.install_map(file, Authority::from_task(&self.tasks[viewer]), &ranges[..count as usize])?;
+                    }
+                    Ok([0; 4])
+                }
+                _ => Err(EINVAL),
+            }
+        })();
+        match result {
+            Ok(words) => self.tasks[caller].frame.complete(0, 0, words),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extent(inside: u32, outside: u32, count: u32) -> Extent {
+        Extent { inside, outside, count }
+    }
+
+    #[test]
+    fn delegated_map_file_keeps_its_openers_authority() {
+        let mut kernel = Kernel::new();
+        kernel.user_namespaces[1] = UserNamespace::child(0, 1000, true, false);
+        let owner = Authority { namespace: 0, uid: 1000, gid: 2000, capabilities: 0 };
+        let admin = Authority { capabilities: 1 << cap::SETUID, ..owner };
+        let mut file = MapFile { opener: owner, kind: abi::UID, target: 1, ..MapFile::EMPTY };
+        let other_uid = [extent(0, 3000, 2)];
+        assert_eq!(kernel.install_map(file, admin, &other_uid), Err(EPERM));
+        file.opener = admin;
+        assert_eq!(kernel.install_map(file, owner, &other_uid), Err(EPERM));
+        assert_eq!(kernel.install_map(file, admin, &other_uid), Ok(()));
+        file.opener = owner;
+        file.kind = abi::GID;
+        let own_gid = [extent(0, 2000, 1)];
+        assert_eq!(kernel.install_map(file, owner, &own_gid), Err(EPERM));
+        kernel.user_namespaces[1].allow_setgroups = false;
+        assert_eq!(kernel.install_map(file, owner, &own_gid), Ok(()));
+    }
+
+    #[test]
+    fn nested_map_validates_all_rows_before_installing() {
+        let mut parent = IdMap::EMPTY;
+        parent.install(&IdMap::ROOT, &[extent(0, 1000, 4), extent(4, 8000, 4)]).unwrap();
+        let mut child = IdMap::EMPTY;
+        assert_eq!(child.install(&parent, &[extent(0, 0, 1), extent(2, 3, 2)]), Err(EPERM));
+        assert_eq!(child.install(&parent, &[extent(0, 0, 2), extent(3, 1, 1)]), Err(EINVAL));
+        assert_eq!(child.install(&parent, &[extent(u32::MAX, 0, 1)]), Err(EINVAL));
+        child.install(&parent, &[extent(10, 4, 2)]).unwrap();
+        assert_eq!(child.local(8001), Some(11));
+        assert_eq!(child.local(1000), None);
+        assert_eq!(child.install(&parent, &[extent(0, 0, 1)]), Err(EPERM));
+    }
+}

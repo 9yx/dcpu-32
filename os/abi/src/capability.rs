@@ -6,6 +6,9 @@ pub const VERSION_2: u32 = 0x20071026;
 pub const VERSION_3: u32 = 0x20080522;
 
 pub const KILL: u32 = 5;
+pub const SETGID: u32 = 6;
+pub const SETUID: u32 = 7;
+pub const SETFCAP: u32 = 31;
 pub const SETPCAP: u32 = 8;
 pub const NET_ADMIN: u32 = 12;
 pub const SYS_ADMIN: u32 = 21;
@@ -13,6 +16,7 @@ pub const SYS_NICE: u32 = 23;
 pub const SYS_RESOURCE: u32 = 24;
 pub const SYS_TIME: u32 = 25;
 pub const SUPPORTED: u64 = 1 << KILL
+    | 1 << SETGID | 1 << SETUID | 1 << SETFCAP
     | 1 << SETPCAP
     | 1 << NET_ADMIN
     | 1 << SYS_ADMIN

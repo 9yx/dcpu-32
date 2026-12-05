@@ -15,6 +15,7 @@ use host::HostNode;
 mod cgroup;
 use cgroup::{CgroupExport,CgroupNode};
 pub(super) use cgroup::{CGROUP_DEVICE,CGROUP_MAGIC};
+pub(super) fn proc_map_inode(path: u64) -> bool { path >> 48 == (PROC_QID | (1 << 48)) >> 48 }
 pub(super) const fn cgroup_inode(path:u64)->bool{path>>40==cgroup::CGROUP_QID>>40}
 mod proc;
 pub use proc::ProcMapFile;
@@ -110,7 +111,7 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         mut self, snapshot: Snapshot, rows: &'a mut SnapshotRows, case_insensitive: bool,
         accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
         map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
-        id_map: fn(u32, bool, u32) -> Result<[u32; 3], u32>,
+        id_map: fn(u32, crate::process::IdMapOp<'_>) -> Result<[u32; 3], u32>,
         viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
         self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, id_map, viewer, memory }));
@@ -284,6 +285,14 @@ impl<A: Tree> Tree for BootTrees<'_, A> {
 
     fn open(&mut self, node: Self::Node, flags: u32) -> Result<(), u32> {
         visit!(self, node, open, flags)
+    }
+
+    fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
+        if let BootNode::Proc(node) = node {
+            return self.proc.open_io(node, flags, process).map(BootNode::Proc);
+        }
+        self.open(node, flags)?;
+        Ok(node)
     }
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {

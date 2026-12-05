@@ -217,7 +217,7 @@ impl<'a> ArchiveMount<'a> {
 
     fn check_open_flags(&self, flags: u32, stat:Stat) -> Result<(), u32> {
         let write = flags & (O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
-        if write && stat.st_dev!=super::boot::CGROUP_DEVICE && self.device == 1 && !self.mutable_root { Err(EROFS) } else { Ok(()) }
+        if write && stat.st_dev!=super::boot::CGROUP_DEVICE && !(stat.st_dev == super::boot::PROC_DEVICE && super::boot::proc_map_inode(stat.st_ino)) && self.device == 1 && !self.mutable_root { Err(EROFS) } else { Ok(()) }
     }
 
     fn open_file(
@@ -857,7 +857,15 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn write(&mut self, handle: RemoteHandle, offset: u64, input: &[u8]) -> Result<usize, u32> {
         let file = self.file(handle)?.file;
-        if self.device!=DEV_MOUNT_ID && !self.mutable_root && !super::boot::cgroup_inode(file.qid.path){return Err(EROFS)}
+        if self.device == 1 && super::boot::proc_map_inode(file.qid.path) {
+            if input.len() > self.client.write_limit(file)? {
+                return Err(crate::EINVAL);
+            }
+            return self.client.write(file, offset, input);
+        }
+        if self.device != DEV_MOUNT_ID && !self.mutable_root && !super::boot::cgroup_inode(file.qid.path) {
+            return Err(EROFS);
+        }
         if self.device == DEV_MOUNT_ID {
             return self.client.write(file, offset, input);
         }
