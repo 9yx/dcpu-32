@@ -84,6 +84,20 @@ fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
     (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
 }
 
+fn pm_union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The bounding rectangle of the part of `area` outside `covered`.
+fn pm_uncovered(area: [i32; 4], covered: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let Some([l, b, r, t]) = covered.and_then(|covered| pm_clip(area, covered)) else {
+        return Some(area);
+    };
+    let [left, bottom, right, top] = area;
+    [[left, bottom, l, top], [r, bottom, right, top], [l, bottom, r, b], [l, t, r, top]]
+        .into_iter().filter(|rect| rect[0] < rect[2] && rect[1] < rect[3]).reduce(pm_union)
+}
+
 impl Window {
     fn is_published(&self) -> bool {
         self.registration.is_some()
@@ -283,6 +297,38 @@ impl SessionWindows {
         hwnd == 1
     }
 
+    fn pm_parent_coverage(&self, child: PmWindow) -> Option<[i32; 4]> {
+        if !child.visible { return None; }
+        let parent = self.pm_window(child.parent)?;
+        let placement = self.pm_surface_placement(child.parent)?;
+        let [parent_x, parent_top] = placement.top_left;
+        let parent_y = parent_top - i64::from(parent.bounds[3]);
+        let [l, b, r, t] = placement.clip;
+        let clip = [(l - parent_x) as i32, (b - parent_y) as i32, (r - parent_x) as i32, (t - parent_y) as i32];
+        let [x, y, width, height] = child.bounds;
+        pm_clip([x, y, x.saturating_add(width), y.saturating_add(height)], clip)
+    }
+
+    fn pm_invalidate_exposure(&mut self, hwnd: u32, old: PmWindow, new: PmWindow) -> Result<(), u32> {
+        let old_cover = self.pm_parent_coverage(old);
+        let new_cover = self.pm_parent_coverage(new);
+        if let Some(exposed) = old_cover.and_then(|cover| pm_uncovered(cover, new_cover)) {
+            self.invalidate_pm_window(old.parent, exposed)?;
+        }
+
+        let [x, y, width, height] = new.bounds;
+        let [old_x, old_y, old_width, old_height] = old.bounds;
+        let moved = (x, y) != (old_x, old_y) && (width, height) == (old_width, old_height);
+        if let Some([l, b, r, t]) = new_cover.filter(|_| moved && old.visible) {
+            let old_local = old_cover.map(|[l, b, r, t]| [l - old_x, b - old_y, r - old_x, t - old_y]);
+            if let Some([l, b, r, t]) = pm_uncovered([l - x, b - y, r - x, t - y], old_local) {
+                self.invalidate_pm_window(hwnd, [l, b, r, t])?;
+                self.invalidate_pm_window(old.parent, [l + x, b + y, r + x, t + y])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn position_pm(
         &mut self, hwnd: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32,
     ) -> Result<(), u32> {
@@ -317,19 +363,23 @@ impl SessionWindows {
         window.bounds = bounds;
         window.visible = visible;
         let [_, _, width, height] = bounds;
+        let resized = (old.bounds[2], old.bounds[3]) != (width, height);
+        let moved_root_window = matches!(old.parent, 1 | 2) && old.bounds != bounds;
         let client = [0, 0, width, height];
         window.damage = window.damage.and_then(|damage| pm_clip(damage, client));
-        if visible && redraw && (old.bounds != bounds || !old.visible || behind != 0) {
+        if visible && redraw && (resized || moved_root_window || !old.visible || behind != 0) {
             window.damage = pm_clip(client, client);
+        }
+        if redraw {
+            let new = *window;
+            self.pm_invalidate_exposure(hwnd, old, new)?;
         }
         Ok(())
     }
 
     fn invalidate_pm_window(&mut self, hwnd: u32, rect: [i32; 4]) -> Result<(), u32> {
         let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
-        window.damage = Some(window.damage.map_or(rect, |old| [
-            rect[0].min(old[0]), rect[1].min(old[1]), rect[2].max(old[2]), rect[3].max(old[3]),
-        ]));
+        window.damage = Some(window.damage.map_or(rect, |old| pm_union(old, rect)));
         Ok(())
     }
 
@@ -414,6 +464,14 @@ impl SessionWindows {
         }) {
             *slot = None;
         }
+    }
+
+    pub(crate) fn expose_pm_parent(&mut self, hwnd: u32) -> Result<(), u32> {
+        let window = self.pm_window(hwnd).ok_or(ENOENT)?;
+        if let Some(cover) = self.pm_parent_coverage(window) {
+            self.invalidate_pm_window(window.parent, cover)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reset_pm_queue(&mut self, queue: u32) {

@@ -1133,6 +1133,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         if self.windows.pm_queue(window) != Some(queue) {
                             return Err(EPERM);
                         }
+                        self.windows.expose_pm_parent(window)?;
                         while let Some(hwnd) = self.windows.pm_subtree_leaf(window) {
                             self.pm_queues.discard_window(hwnd);
                             self.calls.remove_window(hwnd);
@@ -3892,6 +3893,21 @@ mod tests {
         assert_eq!(visible.get().0, 0x90);
         export.write(queue, 0, &position(front, 1, 0, 0)).unwrap();
         assert_eq!(visible.get().0, 0x80);
+        export.write(queue, 0, &position(front, 1, 1, 0)).unwrap();
+        export.write(queue, 0, &position(child, 2, 3, 0)).unwrap();
+        assert_eq!(query_damage(&mut export, front), [0, 0, 4, 1]);
+        assert_eq!(query_damage(&mut export, child), [0, 0, 2, 1]);
+        export.write(queue, 0, &validate).unwrap();
+        export.write(queue, 0, &position(child, 3, 1, 0)).unwrap();
+        assert_eq!(query_damage(&mut export, front), [0; 4]);
+        assert_eq!(query_damage(&mut export, child), [0; 4]);
+        export.write(queue, 0, &position(child, 3, 2, 0)).unwrap();
+        assert_eq!(query_damage(&mut export, front), [3, 0, 8, 1]);
+        export.write(queue, 0, &validate).unwrap();
+        export.write(queue, 0, &position(child, 3, 1, 0)).unwrap();
+        let destroy = pm_queue::window_request(0, 0, pm_queue::DESTROY_WINDOW, child);
+        export.write(queue, 0, &destroy).unwrap();
+        assert_eq!(query_damage(&mut export, front), [3, 0, 8, 1]);
         export.close(queue);
         assert_eq!(visible.get().0, 0);
     }

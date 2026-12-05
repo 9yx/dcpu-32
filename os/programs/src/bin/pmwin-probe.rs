@@ -8,7 +8,7 @@ use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup:
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
-    HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
+    HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
     WM_DESTROY, WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
@@ -465,6 +465,34 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, child, b"native PMWIN child surface visible\n")?;
+    let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
+        flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
+    });
+    if move_child(thread, 4, 0) != 1
+        || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 0, 5, 60)
+        || query_update(thread, child, Some(&mut rect)) != 1 || rect != RectL::new(0, 0, 1, 60)
+        || validate(thread, root, None, 1) != 1
+    {
+        return Err(line!());
+    }
+    if move_child(thread, 6, SWP_NOREDRAW) != 1
+        || query_update(thread, root, Some(&mut rect)) != 0 || rect != RectL::EMPTY
+        || query_update(thread, child, Some(&mut rect)) != 0 || rect != RectL::EMPTY
+        || show(thread, child, 0) != 1
+        || (api.peek)(thread, hab, Some(&mut message), root, paint, paint, PM_REMOVE) != 1
+        || message.window != root
+        || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(6, 0, 50, 60)
+        || validate(thread, root, None, 1) != 1
+    {
+        return Err(line!());
+    }
+    if show(thread, child, 1) != 1 || validate(thread, root, None, 1) != 1
+        || destroy(thread, child) != 1
+        || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(6, 0, 50, 60)
+        || validate(thread, root, None, 0) != 1
+    {
+        return Err(line!());
+    }
     if invalidate(thread, root, Some(&RectL::new(-3, 5, 10, 70)), 0) != 1
         || invalidate(thread, root, Some(&RectL::new(8, 2, 20, 8)), 0) != 1
         || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 2, 20, 60)
