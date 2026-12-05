@@ -312,6 +312,14 @@ pub extern "C" fn WINRELEASEPS(hps: *const (), slot: Option<&mut dcpu32_gpi::dev
     unsafe { (DCPU32_PMWIN_QUEUE.release_ps)(hps, slot) }
 }
 
+#[link_section = ".text.os2.279"]
+#[no_mangle]
+pub extern "C" fn WINGETCLIPPS(
+    hwnd: u32, clip_window: u32, flags: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> *mut () {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_clip_ps)(hwnd, clip_window, flags, slot) }
+}
+
 #[link_section = ".text.os2.45"]
 #[no_mangle]
 pub extern "C" fn WINBEGINPAINT(thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, rect: Option<&mut RectL>) -> u32 {

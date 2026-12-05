@@ -395,10 +395,11 @@ struct PmFocusChange {
 }
 
 #[derive(Clone, Copy)]
-struct PmWindowDcLease {
+pub(crate) struct PmWindowDcLease {
     id: NonZeroU32,
-    process: u32,
+    pub process: u32,
     window: u32,
+    pub clip_flags: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -1010,18 +1011,31 @@ impl SessionWindows {
         };
         let id = self.next_pm_window_dc;
         self.next_pm_window_dc = id.checked_add(crate::ninep::pm_window_dc::HANDLE_STEP).ok_or(EOVERFLOW)?;
-        self.pm_window_dcs[slot] = Some(PmWindowDcLease { id, process, window: hwnd });
+        self.pm_window_dcs[slot] = Some(PmWindowDcLease { id, process, window: hwnd, clip_flags: None });
         Ok(id)
     }
 
-    pub(crate) fn pm_window_dc_access(&self, hwnd: u32, id: NonZeroU32) -> Result<(usize, u32), u32> {
+    pub(crate) fn pm_window_dc_access(&self, hwnd: u32, id: NonZeroU32) -> Result<(usize, PmWindowDcLease), u32> {
         let slot = self.pm_window_dc_slot(hwnd).ok_or(crate::EBADF)?;
         if let Some(lease) = self.pm_window_dcs[slot].filter(|lease| lease.id == id) {
-            return Ok((slot, lease.process));
+            return Ok((slot, lease));
         }
         self.pm_window_dcs.iter().enumerate().skip(PERSISTENT_WINDOW_DCS).find_map(|(slot, entry)| {
-            entry.filter(|lease| lease.id == id && lease.window == hwnd).map(|lease| (slot, lease.process))
+            entry.filter(|lease| lease.id == id && lease.window == hwnd).map(|lease| (slot, lease))
         }).ok_or(crate::EBADF)
+    }
+
+    pub(crate) fn set_pm_window_dc_clip(&mut self, slot: usize, flags: u32) -> Result<(), u32> {
+        use crate::ninep::pm_window_dc::{CACHE_CLIP_FLAGS, PSF_CLIPDOWNWARDS, PSF_CLIPUPWARDS};
+
+        let directions = PSF_CLIPUPWARDS | PSF_CLIPDOWNWARDS;
+        if slot < PERSISTENT_WINDOW_DCS || flags & !CACHE_CLIP_FLAGS != 0 || flags & directions == directions {
+            return Err(EINVAL);
+        }
+        let lease = self.pm_window_dcs[slot].as_mut().ok_or(crate::EBADF)?;
+        if lease.clip_flags.is_some() { return Err(EBUSY); }
+        lease.clip_flags = Some(flags);
+        Ok(())
     }
 
     pub(crate) fn query_pm_window_dc(&self, process: u32, hwnd: u32) -> Option<NonZeroU32> {
@@ -1041,8 +1055,13 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_window_dc_geometry(
-        &self, hwnd: u32, cached: bool, screen: [i32; 2], visible: &mut Region,
+        &self, hwnd: u32, cached: bool, flags: Option<u32>, screen: [i32; 2], visible: &mut Region,
     ) -> Result<PmWindowDcGeometry, u32> {
+        use crate::ninep::pm_window_dc::{
+            PSF_CLIPCHILDREN, PSF_CLIPDOWNWARDS, PSF_CLIPSIBLINGS, PSF_CLIPUPWARDS,
+            PSF_LOCKWINDOWUPDATE, PSF_PARENTCLIP,
+        };
+
         *visible = Region::EMPTY;
         let size = match hwnd {
             1 => screen,
@@ -1052,15 +1071,24 @@ impl SessionWindows {
                 [width, height]
             }
         };
+        let options = flags.unwrap_or_default();
+        let children = options & PSF_CLIPCHILDREN != 0;
+        let siblings = options & PSF_CLIPSIBLINGS != 0;
+        let structural_clip = children || siblings;
         let mut clip_window = hwnd;
-        if cached {
+        if !structural_clip && options & PSF_PARENTCLIP != 0 {
+            if let Some(window) = self.pm_window(hwnd) { clip_window = window.parent; }
+        }
+        if cached && (flags.is_none() || clip_window != hwnd) {
             while let Some(window) = self.pm_window(clip_window).filter(|window| window.style & PM_PARENT_CLIP != 0) {
                 clip_window = window.parent;
             }
         }
         let parent_clip = clip_window != hwnd;
         let empty = PmWindowDcGeometry { size, origin: [0; 2], parent_clip };
-        if clip_window == 2 || !self.pm_root_visible[0] || !self.pm_visible(hwnd) || self.pm_output_locked(hwnd) {
+        if clip_window == 2 || !self.pm_root_visible[0] || !self.pm_visible(hwnd)
+            || options & PSF_LOCKWINDOWUPDATE == 0 && self.pm_output_locked(hwnd)
+        {
             return Ok(empty);
         }
         let screen_clip = [0, 0, i64::from(screen[0]), i64::from(screen[1])];
@@ -1087,16 +1115,30 @@ impl SessionWindows {
             }
             Ok::<(), u32>(())
         };
-        if clip_window == 1 || self.pm_window(clip_window).is_some_and(|window| window.style & PM_CLIP_CHILDREN != 0) {
+        let custom = flags.is_some() && !parent_clip;
+        let exclude_children = if custom {
+            children
+        } else {
+            clip_window == 1 || self.pm_window(clip_window).is_some_and(|window| window.style & PM_CLIP_CHILDREN != 0)
+        };
+        if exclude_children {
             for (child, _) in self.pm_children(clip_window) {
                 exclude(child.id | PM_HWND)?;
             }
         }
         let mut node = clip_window;
         while let Some((window, pm)) = self.pm_entry(node) {
-            if pm.style & PM_CLIP_SIBLINGS != 0 {
+            let (above, below) = if custom && node == hwnd {
+                let above = siblings || !structural_clip && options & PSF_CLIPUPWARDS != 0;
+                let below = !structural_clip && options & PSF_CLIPDOWNWARDS != 0;
+                (above, below)
+            } else {
+                (pm.style & PM_CLIP_SIBLINGS != 0, false)
+            };
+            if above || below {
                 for (sibling, _) in self.pm_children(pm.parent) {
-                    if sibling.pm_z_order() < window.pm_z_order() {
+                    let order = sibling.pm_z_order().cmp(&window.pm_z_order());
+                    if above && order.is_lt() || below && order.is_gt() {
                         exclude(sibling.id | PM_HWND)?;
                     }
                 }

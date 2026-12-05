@@ -371,9 +371,22 @@ pub(super) extern "C" fn window_from_dc(thread: &Thread<'_>, dc: *const ()) -> u
 pub(super) extern "C" fn get_ps(
     hwnd: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
 ) -> *mut () {
+    cached_ps(hwnd, None, slot)
+}
+
+pub(super) extern "C" fn get_clip_ps(
+    hwnd: u32, _clip_window: u32, flags: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> *mut () {
+    // OS/2 4.99 uses the target window as the Z-order reference.
+    cached_ps(hwnd, Some(flags), slot)
+}
+
+fn cached_ps(
+    hwnd: u32, flags: Option<u32>, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> *mut () {
     let Some(slot) = slot else { return core::ptr::null_mut(); };
     let Some(colors) = system_colors() else { return core::ptr::null_mut(); };
-    let Ok(ps) = crate::gpi_window_dc::open_cached_ps(session_window(hwnd), slot) else {
+    let Ok(ps) = crate::gpi_window_dc::open_cached_ps(session_window(hwnd), flags, slot) else {
         return core::ptr::null_mut();
     };
     ps.set_system_colors(colors);

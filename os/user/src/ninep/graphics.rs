@@ -1306,18 +1306,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     fn read_pm_window_dc(&mut self, window: u32, cached: bool, lease: NonZeroU32, output: &mut [u8]) -> Result<usize, u32> {
         use super::pm_window_dc::{CLIP_RECTANGLE_BYTES, GEOMETRY_HEADER_BYTES};
 
-        let (slot, _) = self.windows.pm_window_dc_access(window, lease)?;
+        let (slot, dc) = self.windows.pm_window_dc_access(window, lease)?;
         let mut clip = dcpu32_gdi::Region::EMPTY;
         if let Some(read) = self.pm_window_dc_reads[slot].filter(|read| read.lease == lease) {
             let output = output.get_mut(..read.length).ok_or(EINVAL)?;
             self.pm_window_dc_reads[slot] = None;
-            let geometry = self.pm_window_dc_span(window, cached, read.position, read.length, &mut clip)?;
+            let geometry = self.pm_window_dc_span(window, cached, dc.clip_flags, read.position, read.length, &mut clip)?;
             let layers = self.child_layers.as_ref().ok_or(ENOENT)?;
             layers.read_pm_span(&self.display, geometry, read.position, &clip, output);
             return Ok(output.len());
         }
         let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
-        let geometry = self.windows.pm_window_dc_geometry(window, cached, screen, &mut clip)?;
+        let geometry = self.windows.pm_window_dc_geometry(window, cached, dc.clip_flags, screen, &mut clip)?;
         let clip = clip.rectangles();
         let length = GEOMETRY_HEADER_BYTES + clip.len() * CLIP_RECTANGLE_BYTES;
         let reply = output.get_mut(..length).ok_or(EINVAL)?;
@@ -1340,12 +1340,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     #[inline(never)]
     fn write_pm_window_dc(&mut self, window: u32, cached: bool, lease: NonZeroU32, bytes: &[u8]) -> Result<usize, u32> {
-        use super::pm_window_dc::{MAX_SPAN, READ_SPAN, SPAN_HEADER_BYTES, WRITE_SPAN};
+        use super::pm_window_dc::{MAX_SPAN, READ_SPAN, SET_CACHE_CLIP, SPAN_HEADER_BYTES, WRITE_SPAN};
 
-        let (slot, process) = self.windows.pm_window_dc_access(window, lease)?;
+        let (slot, dc) = self.windows.pm_window_dc_access(window, lease)?;
         if self.pm_window_dc_reads[slot].is_some_and(|read| read.lease == lease) { return Err(EBUSY); }
         let (header, input) = bytes.split_first_chunk::<SPAN_HEADER_BYTES>().ok_or(EINVAL)?;
         let [op, x, y, length] = *header.as_chunks::<4>().0 else { unreachable!() };
+        if u32::from_le_bytes(op) == SET_CACHE_CLIP && y == [0; 4] && length == [0; 4] && input.is_empty() {
+            self.windows.set_pm_window_dc_clip(slot, u32::from_le_bytes(x))?;
+            return Ok(bytes.len());
+        }
         let position = [i32::from_le_bytes(x), i32::from_le_bytes(y)];
         let length = u32::from_le_bytes(length) as usize;
         if !(1..=MAX_SPAN).contains(&length) { return Err(EINVAL); }
@@ -1356,10 +1360,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             WRITE_SPAN if input.len() == length && input.iter().all(|&pel| pel <= 1) => {
                 if !self.display.graphics_mode() { return Err(EBADF); }
                 let mut clip = dcpu32_gdi::Region::EMPTY;
-                let geometry = self.pm_window_dc_span(window, cached, position, length, &mut clip)?;
+                let geometry = self.pm_window_dc_span(window, cached, dc.clip_flags, position, length, &mut clip)?;
                 let layers = self.child_layers.as_mut().ok_or(ENOENT)?;
                 layers.write_pm_span(
-                    &self.windows, &mut self.display, process, window, geometry, position, &clip, input,
+                    &self.windows, &mut self.display, dc.process, window, geometry, position, &clip, input,
                 )?;
             }
             _ => return Err(EINVAL),
@@ -1368,10 +1372,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_window_dc_span(
-        &self, window: u32, cached: bool, [x, y]: [i32; 2], length: usize, clip: &mut dcpu32_gdi::Region,
+        &self, window: u32, cached: bool, flags: Option<u32>, [x, y]: [i32; 2], length: usize,
+        clip: &mut dcpu32_gdi::Region,
     ) -> Result<crate::session_windows::PmWindowDcGeometry, u32> {
         let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
-        let geometry = self.windows.pm_window_dc_geometry(window, cached, screen, clip)?;
+        let geometry = self.windows.pm_window_dc_geometry(window, cached, flags, screen, clip)?;
         let [width, height] = geometry.size;
         let valid = if geometry.parent_clip {
             let [ox, oy] = geometry.origin.map(i64::from);
@@ -8372,8 +8377,70 @@ mod tests {
     }
 
     #[test]
+    fn clipped_cache_profiles_match_pm499_directions_precedence_and_update_lock() {
+        use super::super::pm_window_dc::*;
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let parent = export.windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let spec = PmWindowSpec { parent, style: 0x3000_0000, ..PmWindowSpec::default() };
+        let target = export.windows.reserve_pm_configured(10, 20, spec).unwrap();
+        let front = export.windows.reserve_pm(10, 20, parent, 0).unwrap();
+        let back = export.windows.reserve_pm(10, 20, parent, 0).unwrap();
+        let nested = export.windows.reserve_pm(10, 20, target, 0).unwrap();
+        for (window, bounds, behind) in [
+            (parent, [20, 30, 100, 100], 3),
+            (target, [5, 6, 15, 15], 3),
+            (front, [10, 6, 6, 6], 3),
+            (back, [15, 16, 5, 5], 4),
+            (nested, [0, 0, 3, 3], 3),
+        ] {
+            export.windows.position_pm(window, bounds, true, false, behind).unwrap();
+        }
+
+        let root = GraphicsNode::Standard(DeviceNode::Root);
+        let directory = export.walk(root, b"pmwindowps").unwrap();
+        let node = export.walk(directory, std::format!("{target}").as_bytes()).unwrap();
+        let visible = |export: &mut GraphicsExport<'_, Probe<'_>>, flags| {
+            let open = export.open_io(node, O_RDWR, 10).unwrap();
+            if let Some(flags) = flags {
+                let setup = cache_clip(flags);
+                assert_eq!(export.write(open, 0, &setup), Ok(setup.len()));
+            }
+            let mut record = [0; GEOMETRY_BYTES];
+            let length = export.read(open, 0, &mut record).unwrap();
+            export.close(open);
+            let rectangles = record[GEOMETRY_HEADER_BYTES..length].as_chunks::<CLIP_RECTANGLE_BYTES>().0;
+            [(26, 37), (31, 37), (35, 46), (42, 53)].map(|(x, y)| rectangles.iter().any(|rect| {
+                let edges = rect.as_chunks::<2>().0;
+                let [left, bottom, right, top] = core::array::from_fn(|i| u16::from_le_bytes(edges[i]));
+                (left..right).contains(&x) && (bottom..top).contains(&y)
+            }))
+        };
+
+        assert_eq!(visible(&mut export, None), [false, false, true, false]);
+        assert_eq!(visible(&mut export, Some(0)), [true, true, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_CLIPCHILDREN | PSF_PARENTCLIP | PSF_CLIPUPWARDS)),
+            [false, true, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_CLIPSIBLINGS | PSF_CLIPDOWNWARDS)), [true, false, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_CLIPCHILDREN | PSF_CLIPSIBLINGS | PSF_PARENTCLIP)),
+            [false, false, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_PARENTCLIP | PSF_CLIPSIBLINGS)), [true, false, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_CLIPUPWARDS)), [true, false, true, false]);
+        assert_eq!(visible(&mut export, Some(PSF_CLIPDOWNWARDS)), [true, true, false, false]);
+        assert_eq!(visible(&mut export, Some(PSF_PARENTCLIP | PSF_CLIPUPWARDS)), [true, true, true, true]);
+
+        export.windows.lock_pm_update(10, 20, target, [HGC_WIDTH as i32, HGC_HEIGHT as i32]).unwrap();
+        assert_eq!(visible(&mut export, Some(0)), [false; 4]);
+        assert_eq!(visible(&mut export, Some(PSF_LOCKWINDOWUPDATE | PSF_CLIPCHILDREN)), [false, true, true, false]);
+    }
+
+    #[test]
     fn cached_pm_dc_fids_share_output_but_hold_independent_leases() {
-        use super::super::pm_window_dc::{span_header, GEOMETRY_HEADER_BYTES, READ_SPAN, WRITE_SPAN};
+        use super::super::pm_window_dc::{cache_clip, span_header, GEOMETRY_HEADER_BYTES, PSF_CLIPUPWARDS, PSF_CLIPDOWNWARDS, READ_SPAN, WRITE_SPAN};
 
         const MSIZE: usize = 512;
         let visible = Cell::new((0, 0));
@@ -8412,6 +8479,13 @@ mod tests {
         let first = open(&mut client, b"pmwindowps");
         let second = open(&mut client, b"pmwindowps");
         let persistent = open(&mut client, b"pmwindowdc");
+        let setup = cache_clip(0);
+        assert_eq!(client.write(persistent, 0, &setup), Err(EINVAL));
+        assert_eq!(client.write(first, 0, &cache_clip(PSF_CLIPUPWARDS | PSF_CLIPDOWNWARDS)), Err(EINVAL));
+        assert_eq!(client.write(first, 0, &cache_clip(0x40)), Err(EINVAL));
+        assert_eq!(client.write(first, 0, &setup), Ok(setup.len()));
+        assert_eq!(client.write(first, 0, &setup), Err(EBUSY));
+
         let geometry_handle = |client: &mut Client<'_, _>, fid| {
             let mut response = [0; GEOMETRY_HEADER_BYTES + 8];
             assert_eq!(client.read(fid, 0, &mut response), Ok(response.len()));

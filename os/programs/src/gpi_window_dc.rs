@@ -101,15 +101,16 @@ pub fn open_window_device(hwnd: u32, dc: &NativeDc<'_>) -> GpiResult<()> {
 }
 
 pub(crate) fn open_cached_ps<'slot, 'storage>(
-    hwnd: u32, slot: &'slot mut CachedWindowPs<'storage>,
+    hwnd: u32, flags: Option<u32>, slot: &'slot mut CachedWindowPs<'storage>,
 ) -> GpiResult<&'slot mut dcpu32_gpi::Gpi<'storage>> {
     use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
 
     let raster = open_window_raster(wire::CACHE_PATH, hwnd)?;
+    if let Some(flags) = flags { raster.write_record(&wire::cache_clip(flags))?; }
     slot.open(Point::new(HGC_WIDTH as i32, HGC_HEIGHT as i32), raster)
 }
 
-fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<dyn WindowRaster>> {
+fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<WindowDcFile>> {
     let mut digits = [0; 20];
     let id = crate::io::number(u64::from(hwnd), &mut digits);
     let mut path = [0; wire::PATH.len() + wire::CACHE_PATH.len() + 10];

@@ -66,6 +66,8 @@ The graphics service reserves independent temporary raster leases at `/dev/pmwin
 
 WinGetPS uses a temporary lease to open a micro presentation space in caller-provided `CachedWindowPs` storage at a stable address. Its page size is the display size. The window’s visible region still clips drawing in client coordinates. Two spaces for the same window can be active together. WinReleasePS returns the space’s lease and clears its storage.
 
+WinGetClipPS uses an explicit clipping profile for its temporary HPS. In build 4.99 the target window is the Z-order reference. PSF_CLIPSIBLINGS and PSF_CLIPUPWARDS exclude windows above it, and PSF_CLIPDOWNWARDS excludes windows below it. PSF_CLIPCHILDREN and PSF_CLIPSIBLINGS combine and take precedence over the parent and directional flags. PSF_LOCKWINDOWUPDATE permits drawing while WinLockWindowUpdate holds the window.
+
 The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
 
 Window DC reads sample the displayed pixels inside the client clip. When the clip allows a window to draw over a child or sibling, the drawing appears immediately on the screen. A subsequent composition restores the covered window’s stored pixels.

@@ -2483,6 +2483,7 @@ fn check_cached_window_ps(
         };
         if set_pos(thread, &pos) != 1 { return Err(line!()); }
     }
+    check_clipped_window_ps(entry, thread, child)?;
     let dc = NativeDc::default();
     let persistent = (dc_api.open)(child, Some(&dc));
     let mut first = cached_ps_storage();
@@ -2523,6 +2524,56 @@ fn check_cached_window_ps(
         || ps.pel_at(sample) != Err(GpiError::INVALID_HANDLE)
         || release(two, Some(&mut second)) != 1 || !(dc_api.query)(thread, child).is_null()
     {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_clipped_window_ps(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, region::RegionKind, Point, Rect, Rgb};
+    use dcpu32_user::ninep::pm_window_dc::{PSF_CLIPDOWNWARDS, PSF_CLIPUPWARDS, PSF_LOCKWINDOWUPDATE};
+
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let lock: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(55, b"WINLOCKWINDOWUPDATE")?) };
+    let mut slot = cached_ps_storage();
+    if !get(child, 0, PSF_CLIPDOWNWARDS | PSF_CLIPUPWARDS, Some(&mut slot)).is_null()
+        || !get(child, 0, 0x40, Some(&mut slot)).is_null()
+    {
+        return Err(line!());
+    }
+
+    // Explicit flags replace ProbeWindow's style and the manually set WS_PARENTCLIP.
+    let plain = get(child, 0, 0, Some(&mut slot));
+    if plain.is_null() || slot.presentation().ok_or(line!())?.query_clip_box()
+        != Ok((RegionKind::Simple, Rect::new(0, 0, 7, 8))) || release(plain, Some(&mut slot)) != 1
+        || lock(thread, HWND_DESKTOP, child) != 1
+    {
+        return Err(line!());
+    }
+
+    let locked = get(child, HWND_TOP, 0, Some(&mut slot));
+    if locked.is_null() || slot.presentation().ok_or(line!())?.point_visible(Point::default()) != Ok(false)
+        || release(locked, Some(&mut slot)) != 1
+    {
+        return Err(line!());
+    }
+    let bypass = get(child, HWND_TOP, PSF_LOCKWINDOWUPDATE, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    if bypass.is_null() || ps.point_visible(Point::default()) != Ok(true) {
+        return Err(line!());
+    }
+    let pixel = Rect::new(0, 0, 1, 1);
+    ps.fill_device_rectangle(pixel, -2).map_err(|_| line!())?;
+    if ps.pel_at(Point::default()) != Ok(Rgb::WHITE) { return Err(line!()); }
+    ps.fill_device_rectangle(pixel, -1).map_err(|_| line!())?;
+    if release(bypass, Some(&mut slot)) != 1 || lock(thread, HWND_DESKTOP, 0) != 1 {
         return Err(line!());
     }
     Ok(())

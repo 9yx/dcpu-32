@@ -68,6 +68,8 @@ WinOpenWindowDC 将调用方提供的 `NativeDc` 与窗口关联，并返回不�
 
 WinGetPS 使用临时租约在调用方提供且地址固定的 `CachedWindowPs` 存储中打开微型呈现空间。页面大小等于显示区域的大小，绘制仍按窗口可见区域在本地客户坐标中裁剪。同一窗口可以同时使用两个呈现空间。WinReleasePS 释放相应租约并清空存储。
 
+WinGetClipPS 为临时 HPS 指定显式裁剪规则。与 4.99 版相同，Z 顺序以目标窗口为基准。PSF_CLIPSIBLINGS 和 PSF_CLIPUPWARDS 排除其上方的窗口，PSF_CLIPDOWNWARDS 排除其下方的窗口。PSF_CLIPCHILDREN 和 PSF_CLIPSIBLINGS 可以组合使用，优先于父窗口和方向裁剪标志。PSF_LOCKWINDOWUPDATE 允许在 WinLockWindowUpdate 锁定期间绘制。
+
 原生 GPI 窗口光栅适配器将调用方持有的 HDC 与该流关联。适配器在绘制和查询可见性时刷新客户区裁剪，并将相邻写入合并为扫描线片段。客户区尺寸改变时，呈现空间保留其页面设置。
 
 窗口 HDC 读取客户区裁剪范围内当前显示的像素。如果裁剪规则允许绘制覆盖子窗口或同级窗口，绘制结果会立即出现在屏幕上。下一次合成时会恢复被覆盖窗口保存的像素。
