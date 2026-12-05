@@ -151,7 +151,8 @@ pub(super) fn parse<'a>(
         rows.push((element, weights));
     }
 
-    definition.undefined.fill((rows.len() + 1) as u16);
+    let undefined_default = if declared_levels == 1 { UNIQUE } else { 0 };
+    definition.undefined.fill((rows.len() + 1) as u16 | undefined_default);
     let mut intervals = BTreeMap::new();
     let mut bounds_by_rank = BTreeMap::new();
     for (index, (element, _)) in rows.iter().enumerate() {
@@ -199,7 +200,11 @@ pub(super) fn parse<'a>(
     for (element, weights) in rows {
         if element == Element::Missing { continue; }
         let own = order[&element];
-        let default = if matches!(element, Element::Ellipsis(_)) { own | UNIQUE } else { own };
+        let default = own | match element {
+            Element::Ellipsis(_) => UNIQUE,
+            Element::Undefined => undefined_default,
+            _ => 0,
+        };
         let mut resolved = [default; MAX_LEVELS];
         for (slot, weight) in resolved.iter_mut().zip(weights) {
             *slot = match weight {

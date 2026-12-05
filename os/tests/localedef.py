@@ -105,10 +105,15 @@ LOCPATH=/tmp LC_COLLATE=custom sort /range-words
 localedef -f CP1251 -i /collation-cp1251 /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xc0=]]' /collation-cp1251-words
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
 LOCPATH=/tmp localedef -i /copy-collate-installed /tmp/custom
 if LOCPATH=/tmp localedef -f ASCII -i /copy-collate-installed /tmp/custom; then exit 145; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-import-utf8-words
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xd0\x90=]]' /collation-import-utf8-words
+localedef -i /collation-undefined-single /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
+localedef -i /collation-undefined-multi /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
@@ -377,6 +382,7 @@ LC_COLLATE
 \xba
 \xc0
 \xc0
+D
 LC_COLLATE
 localedef: /copy-collate-installed: invalid or incompatible copied locale record
 \xd1\x8f
@@ -385,6 +391,11 @@ localedef: /copy-collate-installed: invalid or incompatible copied locale record
 \xd1\x94
 \xd0\x90
 \xd0\x90
+LC_COLLATE
+D
+LC_COLLATE
+D
+C
 LC_COLLATE
 A
 a
@@ -811,6 +822,10 @@ echo ifs-characters-ok
         add("collation-cp1251-words", b"\xc0\n\xba\n\xb9\n\xff\n\xb8\n")
         add("copy-collate-installed", b'LC_COLLATE\ncopy "custom"\nEND LC_COLLATE\n')
         add("collation-import-utf8-words", "А\nє\n№\nя\nё\n".encode())
+        undefined = b"LC_COLLATE\norder_start%s\nUNDEFINED\n<A>\norder_end\nEND LC_COLLATE\n"
+        add("collation-undefined-single", undefined % b"")
+        add("collation-undefined-multi", undefined % b" forward;forward")
+        add("undefined-pair", b"D\nC\n")
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
         add("collation-copy-words", b"a\nA\n")
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\n'
