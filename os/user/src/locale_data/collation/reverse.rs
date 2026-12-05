@@ -4,12 +4,15 @@ const BATCH: usize = 32;
 
 /// Visit the right half of each range first, keeping a checkpoint for its
 /// left half. Small ranges are scanned once into a fixed-size stack buffer.
-pub(super) fn ranks<I: Iterator<Item = u32> + Clone>(input: I) -> impl Iterator<Item = u32> {
+pub(super) fn ranks<I: Iterator + Clone>(input: I) -> impl Iterator<Item = I::Item>
+where
+    I::Item: Copy,
+{
     let count = input.clone().count();
     let mut pending = [const { None }; usize::BITS as usize];
     let mut depth = 1usize;
     pending[0] = Some((input, count));
-    let mut batch = [0; BATCH];
+    let mut batch = [None; BATCH];
     let mut remaining = 0usize;
     core::iter::from_fn(move || {
         if remaining == 0 {
@@ -25,11 +28,11 @@ pub(super) fn ranks<I: Iterator<Item = u32> + Clone>(input: I) -> impl Iterator<
                 count -= left;
             }
             for slot in &mut batch[..count] {
-                *slot = input.next()?;
+                *slot = Some(input.next()?);
             }
             remaining = count;
         }
         remaining = remaining.checked_sub(1)?;
-        Some(batch[remaining])
+        batch[remaining].take()
     })
 }

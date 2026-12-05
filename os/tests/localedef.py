@@ -15,6 +15,11 @@ localedef -i /collation /tmp/custom
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
+localedef -i /collation-expansion /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
+LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
+localedef -i /collation-expansion-position /tmp/custom
+LOCPATH=/tmp LC_COLLATE=custom sort /expansion-words
 localedef -f CP1251 -i /collation-cp1251 /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
 localedef -i /collation-copy /tmp/custom
@@ -97,6 +102,13 @@ b
 ch
 c
 x
+y
+a
+ba
+x
+b
+ab
+#;
 y
 \xff
 \xc0
@@ -210,6 +222,13 @@ with TemporaryDirectory() as temporary:
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
+        expansion = (b'LC_COLLATE\norder_start backward\n<a>\n<b>\n<U003B>\n<U0023>\n'
+                     b'<x> "<a><b>"\n<y> ";#" # literal weights\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
+        add("collation-expansion", expansion)
+        add("collation-expansion-position", expansion.replace(b"backward\n", b"backward,position\n"))
+        add("expansion-equivalence-a", b"ba\nx\n")
+        add("expansion-equivalence-b", b"x\nba\n")
+        add("expansion-words", b"y\nab\nx\nba\na\n#;\nb\n")
         add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0410>\norder_end\nEND LC_COLLATE\n")
         add("collation-cp1251-words", b"\xc0\n\xff\n")
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
@@ -295,7 +314,7 @@ with TemporaryDirectory() as temporary:
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "480000000", "--ram-mib", "16",
+            [emulator, "run", image, "560000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
-    locale_data::collation::{BACKWARD, COLLATE_CATEGORY, MAX_LEVELS, MAX_RANK, POSITION, UNIQUE},
+    locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, UNIQUE}},
 };
 use super::{
     charmap_file::Symbols,
@@ -27,6 +27,7 @@ enum Weight {
     Ignore,
     Unique,
     Reference(Element),
+    Expansion(Vec<Element>),
 }
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ pub(super) struct Definition {
     pub undefined: Weights,
     pub rows: BTreeMap<char, Weights>,
     pub contractions: BTreeMap<String, Weights>,
+    pub expansions: Vec<u16>,
 }
 
 pub(super) fn parse<'a>(
@@ -111,8 +113,7 @@ pub(super) fn parse<'a>(
             continue;
         }
 
-        let tail = uncomment(tail, comment);
-        if key == b"order_end" && tail.is_empty() {
+        if key == b"order_end" && uncomment(tail, comment).is_empty() {
             finished = true;
             continue;
         }
@@ -124,25 +125,22 @@ pub(super) fn parse<'a>(
         if order.insert(element.clone(), rank).is_some() {
             return Err(b"duplicate LC_COLLATE element");
         }
-        let mut weights = Vec::new();
-        if !tail.is_empty() {
+        let weights = if uncomment(tail, comment).is_empty() {
+            Vec::new()
+        } else {
             if matches!(element, Element::Symbol(_)) {
                 return Err(b"collating symbols cannot specify weights");
             }
-            for field in tail.split(|&byte| byte == b';') {
-                weights.push(match field.trim_ascii() {
-                    b"" => Weight::Own,
-                    b"IGNORE" => Weight::Ignore,
-                    b"..." if element == Element::Undefined => Weight::Unique,
-                    field => Weight::Reference(identify(field, &names, symbols, escape, decoder)?),
-                });
-            }
-        }
+            parse_weights(tail, comment, escape, &element, |token| identify(token, &names, symbols, escape, decoder))?
+        };
         if weights.len() > definition.flags.len() { return Err(b"too many weights for LC_COLLATE element"); }
         rows.push((element, weights));
     }
 
     definition.undefined.fill((rows.len() + 1) as u16);
+    let mut sequences = BTreeMap::new();
+    let reference = |element: &Element| order.get(element).copied()
+        .ok_or(b"weight missing from collation order".as_slice());
     for (element, weights) in rows {
         let own = order[&element];
         let mut resolved = [own; MAX_LEVELS];
@@ -151,7 +149,25 @@ pub(super) fn parse<'a>(
                 Weight::Own => own,
                 Weight::Ignore => 0,
                 Weight::Unique => own | UNIQUE,
-                Weight::Reference(element) => *order.get(&element).ok_or(b"weight missing from collation order".as_slice())?,
+                Weight::Reference(element) => reference(&element)?,
+                Weight::Expansion(elements) => {
+                    let ranks = elements.iter().map(&reference).collect::<Result<Vec<_>, _>>()?;
+                    if let [rank] = ranks.as_slice() {
+                        *rank
+                    } else if let Some(&offset) = sequences.get(&ranks) {
+                        offset
+                    } else {
+                        let offset = definition.expansions.len();
+                        if offset + ranks.len() + 1 > RECORD_MAX / 2 {
+                            return Err(b"LC_COLLATE expansions exceed the record size");
+                        }
+                        definition.expansions.push(ranks.len() as u16);
+                        definition.expansions.extend_from_slice(&ranks);
+                        let offset = offset as u16 | EXPANSION;
+                        sequences.insert(ranks, offset);
+                        offset
+                    }
+                }
             };
         }
         match element {
@@ -162,6 +178,60 @@ pub(super) fn parse<'a>(
         }
     }
     Ok(definition)
+}
+
+fn parse_weights(
+    mut tail: &[u8], comment: u8, escape: u8, element: &Element,
+    identify: impl Fn(&[u8]) -> Result<Element, Error>,
+) -> Result<Vec<Weight>, Error> {
+    let mut weights = Vec::new();
+    loop {
+        tail = tail.trim_ascii_start();
+        let value = if let Some(quoted) = tail.strip_prefix(b"\"") {
+            let (expansion, rest) = parse_expansion(quoted, escape, &identify)?;
+            tail = rest.trim_ascii_start();
+            Weight::Expansion(expansion)
+        } else {
+            let end = tail.iter().position(|&byte| byte == b';' || byte == comment).unwrap_or(tail.len());
+            let (token, rest) = tail.split_at(end);
+            tail = rest;
+            match token.trim_ascii() {
+                b"" => Weight::Own,
+                b"IGNORE" => Weight::Ignore,
+                b"..." if *element == Element::Undefined => Weight::Unique,
+                token => Weight::Reference(identify(token)?),
+            }
+        };
+        weights.push(value);
+        if tail.is_empty() || tail[0] == comment { return Ok(weights); }
+        tail = tail.strip_prefix(b";").ok_or(b"expected a collation weight separator".as_slice())?;
+    }
+}
+
+fn parse_expansion<'a>(
+    tail: &'a [u8], escape: u8, identify: &impl Fn(&[u8]) -> Result<Element, Error>,
+) -> Result<(Vec<Element>, &'a [u8]), Error> {
+    let mut tail = core::str::from_utf8(tail).map_err(|_| b"invalid UTF-8 in collation weights".as_slice())?;
+    let escape = char::from(escape);
+    let mut elements = Vec::new();
+    while let Some(first) = tail.chars().next() {
+        let rest = &tail[first.len_utf8()..];
+        if first == '"' {
+            if elements.is_empty() { return Err(b"empty collation weight sequence"); }
+            return Ok((elements, rest.as_bytes()));
+        }
+        if first == '<' && first != escape {
+            let end = rest.find('>').ok_or(b"unfinished collating name inside a weight".as_slice())? + 2;
+            elements.push(identify(&tail.as_bytes()[..end])?);
+            tail = &tail[end..];
+        } else {
+            if first == escape { tail = rest; }
+            let scalar = tail.chars().next().ok_or(b"unfinished escape inside a collation weight".as_slice())?;
+            elements.push(Element::Character(scalar));
+            tail = &tail[scalar.len_utf8()..];
+        }
+    }
+    Err(b"unterminated collation weight sequence")
 }
 
 fn symbol_name(name: &[u8]) -> bool {
