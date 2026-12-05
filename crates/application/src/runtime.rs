@@ -21,17 +21,7 @@ impl<B: Bus> Machine<B> {
 
     /// Counts retired instructions and processed exceptions. An idle probe costs no steps.
     pub fn run(&mut self, budget: u64) -> (u64, u64) {
-        let mut steps = 0;
-        let mut retired = 0;
-        while steps < budget {
-            match self.step() {
-                Step::Idle => break,
-                Step::Retired => retired += 1,
-                Step::Exception => {}
-            }
-            steps += 1;
-        }
-        (steps, retired)
+        self.cpu.run(&mut self.bus, budget)
     }
 
     /// Decimal conformance trace, emitted only if an architectural step occurred.

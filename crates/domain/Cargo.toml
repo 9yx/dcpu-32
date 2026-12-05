@@ -5,3 +5,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "DCPU-32 instruction set, processor and physical bus port"
+
+[features]
+block-cache = []

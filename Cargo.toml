@@ -28,7 +28,7 @@ description = "DCPU-32 emulator, assembler and virtual platform"
 dcpu32-vt510 = { path = "crates/vt510" }
 dcpu32-vt510-tty = { path = "crates/vt510-tty" }
 dcpu32-vt510-window = { path = "crates/vt510-window", optional = true }
-dcpu32-domain.workspace = true
+dcpu32-domain = { workspace = true, features = ["block-cache"] }
 dcpu32-application.workspace = true
 dcpu32-adapters.workspace = true
 sdl3 = { version = "0.22.1", optional = true }

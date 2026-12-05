@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "dcpu32 asm SOURCE IMAGE
 dcpu32 asm-elf SOURCE APPLICATION
-dcpu32 run IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--virtio-gpu] [--virtio-input] [--virtio-snd] [--virtio-9p DIRECTORY] [--virtio-blk] [--virtio-net] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
+dcpu32 run IMAGE [STEPS] [--no-cache | --block-cache] [--ram-mib N] [--events FILE] [--console | --vt510 | --sdl3] [--hgc [--hgc-printer NEW_FILE]] [--virtio-gpu] [--virtio-input] [--virtio-snd] [--virtio-9p DIRECTORY] [--virtio-blk] [--virtio-net] [--disk FILE | --disk-ro FILE] [--ethernet LOCAL_ADDR PEER_ADDR]
 dcpu32 trace IMAGE [STEPS] [--no-cache] [--ram-mib N] [--events FILE] [--disk FILE | --disk-ro FILE]
 Use --rtc-us UNIX_MICROSECONDS to fix the initial calendar clock for run or trace.
 Both run and trace accept --user APPLICATION [--arg VALUE] [--env NAME=VALUE]. In this mode IMAGE is the trap handler.
@@ -38,6 +38,7 @@ struct Options {
     image: PathBuf,
     limit: u64,
     cached: bool,
+    block_cache: bool,
     ram: usize,
     console: bool,
     display: Option<vt510::Display>,
@@ -64,6 +65,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
         image: image.into(),
         limit: 10_000_000,
         cached: true,
+        block_cache: false,
         ram: 64 << 20,
         console: false,
         display: None,
@@ -94,6 +96,7 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             "--arg" => result.args.push(i.next().ok_or(HELP)?.clone()),
             "--env" => result.env.push(i.next().ok_or(HELP)?.clone()),
             "--no-cache" => result.cached = false,
+            "--block-cache" if !trace => result.block_cache = true,
             "--console" if !trace && result.display.is_none() => result.console = true,
             "--vt510" | "--sdl3" if !trace && !result.console && result.display.is_none() => {
                 result.display = Some(if flag == "--vt510" {
@@ -138,6 +141,9 @@ fn options(args: &[String], trace: bool) -> Result<Options, String> {
             }
             _ => return Err(format!("invalid option: {flag}\n{HELP}")),
         }
+    }
+    if result.block_cache && !result.cached {
+        return Err("--block-cache and --no-cache are mutually exclusive".into());
     }
     if (result.console || result.display.is_some()) && result.events.is_some() {
         return Err("choose a replay file or the live console".into());
@@ -264,6 +270,7 @@ fn execute(opts: Options, trace: bool) -> Result<(), String> {
     } else {
         Machine::new(Board::new(opts.ram, &kernel)?, opts.cached)
     };
+    m.cpu.set_block_cache(opts.block_cache);
     let epoch = match opts.rtc_us {
         Some(epoch) => epoch,
         None if live => SystemTime::UNIX_EPOCH.elapsed()

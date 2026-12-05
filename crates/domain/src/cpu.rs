@@ -1,4 +1,9 @@
 //! Single-core, precise-exception DCPU-32 CPU. Physical devices live behind Bus.
+#[cfg(feature = "block-cache")]
+mod blocks;
+#[cfg(feature = "block-cache")]
+pub use blocks::ends_block;
+
 use crate::isa::{decode, sign_extend, Instruction, Op};
 use crate::ports::{Bus, Mode, Width};
 
@@ -136,6 +141,10 @@ impl Access {
 pub struct Cpu {
     pub state: State,
     cached: bool,
+    #[cfg(feature = "block-cache")]
+    blocks: Option<blocks::BlockCache>,
+    #[cfg(feature = "block-cache")]
+    code_dirty: bool,
     tlb: [Option<Translation>; CACHE_SIZE],
     decoded: [Option<Decoded>; CACHE_SIZE],
 }
@@ -151,6 +160,10 @@ impl Cpu {
         Self {
             state: State::default(),
             cached,
+            #[cfg(feature = "block-cache")]
+            blocks: None,
+            #[cfg(feature = "block-cache")]
+            code_dirty: false,
             tlb: [None; CACHE_SIZE],
             decoded: [None; CACHE_SIZE],
         }
@@ -225,24 +238,47 @@ impl Cpu {
         Ok(pa)
     }
 
-    pub fn step(&mut self, bus: &mut impl Bus) -> Step {
-        let s = &mut self.state;
-        if matches!(s.run, RunState::Halted | RunState::Fatal) {
-            return Step::Idle;
+    /// Run until the budget (retired instructions plus exceptions) or an idle CPU.
+    pub fn run(&mut self, bus: &mut impl Bus, budget: u64) -> (u64, u64) {
+        #[cfg(feature = "block-cache")]
+        if let Some(mut cache) = self.blocks.take() {
+            let result = self.run_blocks(bus, budget, &mut cache);
+            self.blocks = Some(cache);
+            return result;
         }
-        if s.run == RunState::Waiting {
-            if bus.pending() == 0 {
-                return Step::Idle;
+        let mut steps = 0;
+        let mut retired = 0;
+        while steps < budget {
+            match self.step(bus) {
+                Step::Idle => break,
+                Step::Retired => retired += 1,
+                Step::Exception => {}
             }
-            s.run = RunState::Running;
+            steps += 1;
         }
-        if s.ie && bus.pending() != 0 {
-            s.enter(Fault::new(IRQ, 0), s.pc);
-            return Step::Exception;
+        (steps, retired)
+    }
+
+    pub fn step(&mut self, bus: &mut impl Bus) -> Step {
+        self.step_observed(bus, |_, _, _, _| {})
+    }
+
+    /// Observe the original mode, PC, fetched word and opcode of each retired instruction.
+    pub fn step_observed(
+        &mut self,
+        bus: &mut impl Bus,
+        retired: impl FnOnce(Mode, u32, u32, Op),
+    ) -> Step {
+        if let Some(step) = self.boundary(bus) {
+            return step;
         }
-        let pc = s.pc;
+        let pc = self.state.pc;
+        let mode = self.state.mode;
         match self.instruction(bus) {
-            Ok(()) => Step::Retired,
+            Ok((word, op)) => {
+                retired(mode, pc, word, op);
+                Step::Retired
+            }
             Err(fault) => {
                 self.state.enter(fault, pc);
                 Step::Exception
@@ -250,7 +286,26 @@ impl Cpu {
         }
     }
 
-    fn instruction(&mut self, bus: &mut impl Bus) -> Result<(), Fault> {
+    #[inline]
+    fn boundary(&mut self, bus: &impl Bus) -> Option<Step> {
+        let s = &mut self.state;
+        if matches!(s.run, RunState::Halted | RunState::Fatal) {
+            return Some(Step::Idle);
+        }
+        if s.run == RunState::Waiting {
+            if bus.pending() == 0 {
+                return Some(Step::Idle);
+            }
+            s.run = RunState::Running;
+        }
+        if s.ie && bus.pending() != 0 {
+            s.enter(Fault::new(IRQ, 0), s.pc);
+            return Some(Step::Exception);
+        }
+        None
+    }
+
+    fn instruction(&mut self, bus: &mut impl Bus) -> Result<(u32, Op), Fault> {
         let pc = self.state.pc;
         let pa = self.translate(bus, pc, Width::Word, Access::Fetch)?;
         let word = bus.ram_word(pa).ok_or(Fault::new(10, pc))?;
@@ -269,6 +324,18 @@ impl Cpu {
             }
             instruction
         };
+        self.execute(bus, pc, word, ins)?;
+        Ok((word, ins.op))
+    }
+
+    #[inline]
+    fn execute(
+        &mut self,
+        bus: &mut impl Bus,
+        pc: u32,
+        word: u32,
+        ins: Instruction,
+    ) -> Result<(), Fault> {
         let x = self.state.reg(ins.a);
         let y = self.state.reg(ins.b);
         let v = self.state.reg(ins.d);
@@ -282,7 +349,13 @@ impl Cpu {
             let ea = x.wrapping_add(signed18);
             match ins.op {
                 Nop | Fence => {}
-                Fencei => self.decoded.fill(None),
+                Fencei => {
+                    self.decoded.fill(None);
+                    #[cfg(feature = "block-cache")]
+                    {
+                        self.code_dirty = true;
+                    }
+                }
                 Ldbu | Ldbs | Ldhu | Ldhs | Ldw => {
                     let width = match ins.op {
                         Ldbu | Ldbs => Width::Byte,
