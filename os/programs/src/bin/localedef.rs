@@ -14,7 +14,10 @@ use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
     encoding::conversion::Converter,
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX, Messages, Monetary, Numeric, valid_name},
+    locale_data::{
+        DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
+        TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
+    },
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
 };
@@ -130,6 +133,34 @@ fn compile(
             }
             let record = Monetary::from_fields(fields, settings).write_record(output).ok_or(invalid)?;
             Ok((MONETARY_CATEGORY, record))
+        }
+        source::Definition::Time(mut values) => {
+            let invalid = b"invalid, recursive or unrepresentable calendar definition".as_slice();
+            let mut buffer = [MaybeUninit::uninit(); RECORD_MAX];
+            for value in values.iter_mut().flatten().flatten() {
+                let encoded = encoded_string(value, converter, &mut buffer).ok_or(invalid)?;
+                if encoded.to_bytes() != value.as_slice() {
+                    return Err(b"LC_TIME calendar text must be UTF-8");
+                }
+                value.push(0);
+            }
+            let mut fields = posix_time_fields();
+            let mut offset = 0;
+            for (list, (_, length)) in values.iter().zip(TIME_KEYWORDS) {
+                if let Some(list) = list {
+                    for (field, value) in fields[offset..offset + length].iter_mut().zip(list) {
+                        *field = CStr::from_bytes_with_nul(value).map_err(|_| invalid)?;
+                    }
+                }
+                offset += length;
+            }
+            if values[9].is_none() {
+                fields.copy_within(20..32, 44);
+            }
+            if values[10].is_none() {
+                fields.copy_within(32..44, 56);
+            }
+            Ok((TIME_CATEGORY, write_time_record(&fields, output).ok_or(invalid)?))
         }
     }
 }

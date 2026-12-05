@@ -3,8 +3,12 @@
 use core::{ffi::{c_char, CStr}, mem::size_of, ptr, slice};
 
 use crate::{
+    calendar::TimeLocale,
     format::NumericLocale,
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING, Messages, Monetary, Numeric},
+    locale_data::{
+        DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
+        TIME_CATEGORY, Messages, Monetary, Numeric, read_time_record,
+    },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
     EFBIG, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
@@ -17,6 +21,7 @@ struct Record {
     length: usize,
     numeric: *const NumericLocale,
     monetary: *const MonetaryProfile,
+    time: *const TimeLocale,
 }
 
 pub(super) struct MonetaryProfile {
@@ -102,6 +107,23 @@ pub(super) fn monetary(name: &[u8]) -> Result<&'static MonetaryProfile, u32> {
                 (*record).monetary = node;
             }
             Ok(&*(*record).monetary)
+        }
+    })?.ok_or(ENOENT)
+}
+
+pub(super) fn time(name: &[u8]) -> Result<&'static TimeLocale, u32> {
+    lookup(name, TIME_CATEGORY, |bytes| read_time_record(bytes).is_some(), |record| {
+        unsafe {
+            if (*record).time.is_null() {
+                let fields = read_time_record(payload(record)).ok_or(EINVAL)?;
+                let node = super::super::malloc(size_of::<TimeLocale>()).cast::<TimeLocale>();
+                if node.is_null() {
+                    return Err(ENOMEM);
+                }
+                node.write(TimeLocale::from_fields(fields));
+                (*record).time = node;
+            }
+            Ok(&*(*record).time)
         }
     })?.ok_or(ENOENT)
 }
@@ -195,7 +217,9 @@ unsafe fn intern(bytes: &[u8]) -> Result<*mut Record, u32> {
         if node.is_null() {
             return Err(ENOMEM);
         }
-        node.write(Record { next: RECORDS, length: bytes.len(), numeric: ptr::null(), monetary: ptr::null() });
+        node.write(Record {
+            next: RECORDS, length: bytes.len(), numeric: ptr::null(), monetary: ptr::null(), time: ptr::null(),
+        });
         let payload = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());
         RECORDS = node;

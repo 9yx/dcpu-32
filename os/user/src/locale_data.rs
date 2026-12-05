@@ -6,12 +6,106 @@ pub const DIRECTORY: &[u8] = b"/usr/lib/locale";
 pub const MESSAGE_CATEGORY: &[u8] = b"LC_MESSAGES";
 pub const NUMERIC_CATEGORY: &[u8] = b"LC_NUMERIC";
 pub const MONETARY_CATEGORY: &[u8] = b"LC_MONETARY";
+pub const TIME_CATEGORY: &[u8] = b"LC_TIME";
 pub const NAME_CAPACITY: usize = 64;
 pub const RECORD_MAX: usize = 4096;
 pub const STOP_GROUPING: u8 = 0xff;
 const MESSAGE_MAGIC: &[u8] = b"DCPU32-LOCALE\x01M";
 const NUMERIC_MAGIC: &[u8] = b"DCPU32-LOCALE\x01N";
 const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
+const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
+
+pub const TIME_KEYWORDS: [(&[u8], usize); 11] = [
+    (b"d_t_fmt", 1), (b"d_fmt", 1), (b"t_fmt", 1), (b"t_fmt_ampm", 1), (b"am_pm", 2),
+    (b"day", 7), (b"abday", 7), (b"mon", 12), (b"abmon", 12), (b"alt_mon", 12), (b"ab_alt_mon", 12),
+];
+pub const TIME_FIELDS: usize = 68;
+pub type TimeFields<'a> = [&'a CStr; TIME_FIELDS];
+
+pub fn posix_time_fields() -> TimeFields<'static> {
+    let locale = &crate::calendar::locale::POSIX_TIME;
+    let mut fields = [c""; TIME_FIELDS];
+    fields[..6].copy_from_slice(&[locale.date_time, locale.date, locale.time, locale.time_ampm, locale.am, locale.pm]);
+    fields[6..13].copy_from_slice(&locale.weekdays);
+    fields[13..20].copy_from_slice(&locale.short_weekdays);
+    fields[20..32].copy_from_slice(&locale.months);
+    fields[32..44].copy_from_slice(&locale.short_months);
+    fields[44..56].copy_from_slice(&locale.standalone_months);
+    fields[56..].copy_from_slice(&locale.short_standalone_months);
+    fields
+}
+
+pub fn read_time_record(record: &[u8]) -> Option<TimeFields<'_>> {
+    if record.len() > RECORD_MAX {
+        return None;
+    }
+    let mut tail = record.strip_prefix(TIME_MAGIC)?;
+    let mut fields = [c""; TIME_FIELDS];
+    for field in &mut fields {
+        *field = CStr::from_bytes_until_nul(tail).ok()?;
+        tail = &tail[field.to_bytes_with_nul().len()..];
+    }
+    (tail.is_empty() && valid_time(&fields)).then_some(fields)
+}
+
+pub fn write_time_record<'a>(fields: &TimeFields<'_>, output: &'a mut [u8]) -> Option<&'a [u8]> {
+    if !valid_time(fields) {
+        return None;
+    }
+    let mut parts = [TIME_MAGIC; TIME_FIELDS + 1];
+    for (part, field) in parts[1..].iter_mut().zip(fields) {
+        *part = field.to_bytes_with_nul();
+    }
+    write_parts(output, &parts)
+}
+
+fn valid_time(fields: &TimeFields<'_>) -> bool {
+    if fields.iter().any(|field| field.to_str().is_err()) || fields[6..].iter().any(|field| field.is_empty()) {
+        return false;
+    }
+    // Both formatter and parser expand these four directives using locale templates.
+    let mut dependencies = [[0usize; 4]; 4];
+    for (field, edges) in fields[..4].iter().zip(&mut dependencies) {
+        let mut bytes = field.to_bytes().iter().copied();
+        while let Some(byte) = bytes.next() {
+            if byte != b'%' { continue; }
+            let Some(mut item) = bytes.next() else { return false };
+            if matches!(item, b'+' | b'0') {
+                let Some(next) = bytes.next() else { return false };
+                item = next;
+            }
+            while item.is_ascii_digit() {
+                let Some(next) = bytes.next() else { return false };
+                item = next;
+            }
+            if matches!(item, b'E' | b'O') {
+                let Some(modified) = bytes.next() else { return false };
+                item = modified;
+            }
+            if let Some(index) = b"cxXr".iter().position(|&directive| directive == item) {
+                edges[index] += 1;
+            }
+        }
+    }
+    let lengths = core::array::from_fn(|index| fields[index].to_bytes().len());
+    (0..4).all(|index| template_cost(index, 0, &lengths, &dependencies).is_some())
+}
+
+fn template_cost(index: usize, active: u8, lengths: &[usize; 4], dependencies: &[[usize; 4]; 4]) -> Option<usize> {
+    let bit = 1 << index;
+    if active & bit != 0 {
+        return None;
+    }
+    let mut cost = lengths[index];
+    for (nested, &calls) in dependencies[index].iter().enumerate().filter(|(_, calls)| **calls != 0) {
+        let nested = template_cost(nested, active | bit, lengths, dependencies)?;
+        cost += calls * nested;
+        if cost > RECORD_MAX {
+            return None;
+        }
+    }
+    Some(cost)
+}
 
 pub const MONETARY_STRINGS: [&[u8]; 7] = [
     b"int_curr_symbol", b"currency_symbol", b"mon_decimal_point", b"mon_thousands_sep",
@@ -187,6 +281,23 @@ fn write_parts<'a>(output: &'a mut [u8], parts: &[&[u8]]) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_records_keep_utf8_and_reject_recursive_expansions() {
+        let mut fields = posix_time_fields();
+        let mut output = [0; 1024];
+        fields[0] = c"Már %x %%c";
+        fields[1] = c"%Y-%m-%d";
+        let record = write_time_record(&fields, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap(), fields);
+        assert!(read_time_record(&record[..record.len() - 1]).is_none());
+        fields[1] = c"%1c";
+        assert!(write_time_record(&fields, &mut output).is_none());
+        fields[1] = c"%Er";
+        fields[3] = c"%EX";
+        fields[2] = c"%c";
+        assert!(write_time_record(&fields, &mut output).is_none());
+    }
 
     #[test]
     fn message_record_has_one_version_and_two_complete_strings() {

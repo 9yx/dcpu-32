@@ -35,6 +35,7 @@ pub struct Locale {
     message_patterns: Messages<'static>,
     numeric: Option<(MessageName, &'static NumericLocale)>,
     monetary: Option<(MessageName, &'static installed::MonetaryProfile)>,
+    time: Option<(MessageName, &'static TimeLocale)>,
     conventions: Lconv,
     composite: [u8; COMPOSITE_CAPACITY],
 }
@@ -210,7 +211,7 @@ fn category_mask(category: c_int) -> Option<c_int> {
 }
 
 const MESSAGE_LIMIT: usize = locale_data::NAME_CAPACITY;
-const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + 3 * MESSAGE_LIMIT;
+const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + 4 * MESSAGE_LIMIT;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -247,7 +248,7 @@ impl MessageName {
 static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
 static GLOBAL_CHARMAP: AtomicU8 = AtomicU8::new(Charmap::Latin1 as u8);
-static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
+static GLOBAL_TIME: AtomicPtr<TimeLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_TIME).cast_mut());
 static GLOBAL_NUMERIC: AtomicPtr<NumericLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_NUMERIC).cast_mut());
 static GLOBAL_MONETARY: AtomicPtr<MonetaryLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_MONETARY).cast_mut());
 static GLOBAL_RUSSIAN_COLLATION: AtomicBool = AtomicBool::new(false);
@@ -259,6 +260,7 @@ impl Locale {
         message_patterns: Messages::POSIX,
         numeric: None,
         monetary: None,
+        time: None,
         conventions: POSIX_CONVENTIONS,
         composite: [0; COMPOSITE_CAPACITY],
     };
@@ -283,6 +285,10 @@ impl Locale {
                     CStr::from_bytes_until_nul(&name.bytes).unwrap()
                 }),
             category if category == LC_MONETARY as usize => self.monetary.as_ref()
+                .map_or_else(|| self.categories[category].name(), |(name, _)| {
+                    CStr::from_bytes_until_nul(&name.bytes).unwrap()
+                }),
+            category if category == LC_TIME as usize => self.time.as_ref()
                 .map_or_else(|| self.categories[category].name(), |(name, _)| {
                     CStr::from_bytes_until_nul(&name.bytes).unwrap()
                 }),
@@ -313,6 +319,14 @@ impl Locale {
                 let name = MessageName::new(name).ok_or(ENOENT)?;
                 self.monetary = Some((name, installed::monetary(name.bytes())?));
             }
+        } else if index == LC_TIME as usize {
+            if let Some(builtin) = Builtin::named(name) {
+                self.categories[index] = builtin;
+                self.time = None;
+            } else {
+                let name = MessageName::new(name).ok_or(ENOENT)?;
+                self.time = Some((name, installed::time(name.bytes())?));
+            }
         } else {
             self.categories[index] = Builtin::named(name).ok_or(ENOENT)?;
         }
@@ -336,6 +350,16 @@ impl Locale {
             &RUSSIAN_MONETARY
         } else {
             &POSIX_MONETARY
+        }
+    }
+
+    fn time(&self) -> &'static TimeLocale {
+        if let Some((_, profile)) = self.time {
+            profile
+        } else if matches!(self.categories[LC_TIME as usize], Builtin::Russian) {
+            &RUSSIAN_TIME
+        } else {
+            &POSIX_TIME
         }
     }
 
@@ -435,12 +459,11 @@ pub(super) unsafe fn locale_charmap(locale: *mut Locale) -> Charmap {
 }
 
 pub(super) unsafe fn time_locale_for(locale: *mut Locale) -> &'static TimeLocale {
-    let russian = if locale.is_null() || locale == LC_GLOBAL_LOCALE {
-        GLOBAL_RUSSIAN_TIME.load(Ordering::Acquire)
+    if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        unsafe { &*GLOBAL_TIME.load(Ordering::Acquire) }
     } else {
-        matches!(unsafe { (*locale).categories[LC_TIME as usize] }, Builtin::Russian)
-    };
-    if russian { &RUSSIAN_TIME } else { &POSIX_TIME }
+        unsafe { (&*locale).time() }
+    }
 }
 
 pub fn time_locale() -> &'static TimeLocale {
@@ -525,7 +548,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             GLOBAL_MONETARY.store(ptr::from_ref(locale.monetary()).cast_mut(), Ordering::Release);
             GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_NUMERIC.store(ptr::from_ref(locale.numeric()).cast_mut(), Ordering::Release);
-            GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
+            GLOBAL_TIME.store(ptr::from_ref(locale.time()).cast_mut(), Ordering::Release);
             GLOBAL_CHARMAP.store(locale.categories[LC_CTYPE as usize].charmap() as u8, Ordering::Release);
         }
         Ok(unsafe { (&*ptr::addr_of!(GLOBAL)).name(category as usize).as_ptr().cast_mut() })

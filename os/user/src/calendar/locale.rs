@@ -37,6 +37,21 @@ pub struct TimeLocale {
     pub short_standalone_months: [&'static CStr; 12],
 }
 
+impl TimeLocale {
+    pub(crate) fn from_fields(fields: crate::locale_data::TimeFields<'static>) -> Self {
+        Self {
+            date_time: fields[0], date: fields[1], time: fields[2], time_ampm: fields[3],
+            am: fields[4], pm: fields[5],
+            weekdays: fields[6..13].try_into().unwrap(),
+            short_weekdays: fields[13..20].try_into().unwrap(),
+            months: fields[20..32].try_into().unwrap(),
+            short_months: fields[32..44].try_into().unwrap(),
+            standalone_months: fields[44..56].try_into().unwrap(),
+            short_standalone_months: fields[56..].try_into().unwrap(),
+        }
+    }
+}
+
 pub static POSIX_TIME: TimeLocale = TimeLocale {
     date_time: DATE_TIME, date: DATE, time: TIME, time_ampm: TIME_AMPM, am: AM, pm: PM,
     weekdays: WEEKDAYS, short_weekdays: SHORT_WEEKDAYS,

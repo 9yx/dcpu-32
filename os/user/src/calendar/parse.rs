@@ -181,7 +181,8 @@ impl ParseState {
             b'R' => self.directives(input, b"%H:%M", zones, locale)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
             b'S' => self.time.second = Some(self.ranged(input, 0, 60)?),
-            b'T' | b'X' => self.directives(input, locale.time.to_bytes(), zones, locale)?,
+            b'T' => self.directives(input, b"%H:%M:%S", zones, locale)?,
+            b'X' => self.directives(input, locale.time.to_bytes(), zones, locale)?,
             b'u' => self.time.weekday = Some(self.ranged(input, 1, 7)? % 7),
             b'U' | b'W' => { self.ranged(input, 0, 53)?; }
             b'V' => { self.ranged(input, 1, 53)?; }

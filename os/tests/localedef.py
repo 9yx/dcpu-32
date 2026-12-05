@@ -20,6 +20,11 @@ localedef -i /money /tmp/custom
 LOCPATH=/tmp LC_MONETARY=custom LC_NUMERIC=custom locale -k currency_symbol mon_decimal_point mon_grouping n_sign_posn int_frac_digits decimal_point
 if localedef -i /money-invalid /tmp/custom; then exit 92; fi
 LOCPATH=/tmp LC_MONETARY=custom locale -k currency_symbol
+localedef -i /calendar /tmp/custom
+LOCPATH=/tmp LC_TIME=custom locale -k abday d_fmt t_fmt
+LOCPATH=/tmp LC_TIME=custom date -u '+%c'
+if localedef -i /calendar-cycle /tmp/custom; then exit 93; fi
+LOCPATH=/tmp LC_TIME=custom locale -k d_fmt
 if localedef -i /invalid /tmp/custom; then exit 90; fi
 LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
 localedef /tmp/custom </replacement
@@ -51,6 +56,12 @@ int_frac_digits=3
 n_sign_posn=4
 localedef: /money-invalid: invalid monetary setting
 currency_symbol="T$"
+abday="Sun;Mon;M\xc3\xa1r;Wed;Thu;Fri;Sat"
+d_fmt="%d %B %Y"
+t_fmt="%Hh%M"
+Calendrier M\xc3\xa1r 02 January 2024 03h04
+localedef: /calendar-cycle: invalid, recursive or unrepresentable calendar definition
+d_fmt="%d %B %Y"
 localedef: /invalid: invalid or unrepresentable response expression
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -85,7 +96,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo"):
+        for binary in ("sh", "localedef", "locale", "echo", "date"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
@@ -97,6 +108,10 @@ with TemporaryDirectory() as temporary:
                      b'mon_decimal_point ":"\nmon_thousands_sep "."\nmon_grouping 3;-1\n'
                      b'negative_sign "~"\nfrac_digits 2\nint_frac_digits 3\nn_sign_posn 4\nEND LC_MONETARY\n')
         add("money-invalid", b'LC_MONETARY\nn_sign_posn 5\nEND LC_MONETARY\n')
+        add("calendar", b'escape_char /\nLC_TIME\nabday "Sun";"Mon";"M<U00E1>r";/\n'
+                        b'  "Wed";"Thu";"Fri";"Sat"\nd_t_fmt "Calendrier %a %x %X"\n'
+                        b'd_fmt "%d %B %Y"\nt_fmt "%Hh%M"\nEND LC_TIME\n')
+        add("calendar-cycle", b'LC_TIME\nd_t_fmt "%x"\nd_fmt "%1c"\nEND LC_TIME\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
@@ -105,9 +120,9 @@ with TemporaryDirectory() as temporary:
     for image in (direct, ninep):
         result = subprocess.run(
             [emulator, "run", image, "280000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("localedef installed and reloaded LC_MESSAGES, LC_NUMERIC and LC_MONETARY in both boot profiles")
+print("localedef installed and reloaded LC_MESSAGES, LC_NUMERIC, LC_MONETARY and LC_TIME in both boot profiles")
