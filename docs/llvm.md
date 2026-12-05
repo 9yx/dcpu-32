@@ -1,10 +1,16 @@
-# Нативный backend DCPU-32 для LLVM 23.1.6
+English · [Русский](llvm.ru.md)
 
-Модуль `libDCPU32.so` регистрирует в LLVM цель `dcpu32`. `llc` принимает LLVM IR или bitcode, распределяет значения по регистрам DCPU-32 и генерирует ассемблер либо ELF32 с машинным кодом DCPU-32. Вызовы между объектами используют процессорный ABI. [Спецификация ABI](abi.md)
+<a id="нативный-backend-dcpu-32-для-llvm-2316"></a>
 
-## Сборка и запуск приложения на Rust
+# Native DCPU-32 backend for LLVM 23.1.6
 
-Сборка Rust-приложений использует встроенную цель `dcpu32-unknown-none-elf` проектного rustc 1.100.0 и нативный модуль LLVM **23.1.6**. Сначала соберите компилятор по инструкции и экспортируйте `RUSTC`. [Сборка sysroot](../tools/rustc-dcpu32/README.md)
+The `libDCPU32.so` module registers the `dcpu32` target in LLVM. `llc` accepts LLVM IR or bitcode, allocates values to DCPU-32 registers, and generates assembly or ELF32 with DCPU-32 machine code. Calls between objects use the processor ABI. [ABI specification](abi.md)
+
+<a id="сборка-и-запуск-приложения-на-rust"></a>
+
+## Building and running a Rust application
+
+Building Rust applications uses the built-in `dcpu32-unknown-none-elf` target of the project rustc 1.100.0 and the native LLVM module **23.1.6**. First build the compiler according to the instructions and export `RUSTC`. [Building the sysroot](../tools/rustc-dcpu32/README.md)
 
 ```sh
 tools/rustc-dcpu32/guest-build.py build --release --manifest-path guest/hello/Cargo.toml --bin hello \
@@ -14,9 +20,11 @@ target/release/dcpu32 run /tmp/handler.bin 100000 \
     --user target/guest/dcpu32-unknown-none-elf/release/hello --arg --upper --arg rust
 ```
 
-Гость печатает `hello: RUST`. Драйвер `dcpu32-rust build` использует тот же Cargo и позволяет выбрать имя выходного файла. Для исходника без манифеста доступна обёртка `tools/llvm-dcpu32/build-rust.sh INPUT.rs OUTPUT.elf`. [Сборка приложений](rust-apps.md)
+The guest prints `hello: RUST`. The `dcpu32-rust build` driver uses the same Cargo and lets you choose the output file name. For a source file without a manifest, the `tools/llvm-dcpu32/build-rust.sh INPUT.rs OUTPUT.elf` wrapper is available. [Building applications](rust-apps.md)
 
-## Интерфейс LLVM
+<a id="интерфейс-llvm"></a>
+
+## LLVM interface
 
 ```sh
 bin=$("$LLVM_CONFIG" --bindir)
@@ -28,50 +36,56 @@ LD_PRELOAD="$plugin" "$bin/llvm-mc" -arch=dcpu32 -triple=dcpu32-unknown-none-elf
 target/release/dcpu32-rust link app.elf input.o support.o
 ```
 
-В одном из объектов нужен глобальный символ `_start`. Чтобы получить листинг, укажите `-filetype=asm` и `-o input.s`. Архитектура задаётся явно через `-march` у `llc` или `-arch` у `llvm-mc`. Для `llvm-mc` 23.1.6 на Linux модуль загружается через `LD_PRELOAD`. Стандартные директивы LLVM MC позволяют описывать секции, глобальные символы и типы. LLVM MC принимает все 51 аппаратную инструкцию DCPU-32, формы памяти `[SP+16]` и псевдокоманды `LI`, `LA`, `SET`, `JSR`, `RET`.
+One of the objects needs a global symbol `_start`. To get a listing, specify `-filetype=asm` and `-o input.s`. The architecture is set explicitly via `-march` on `llc` or `-arch` on `llvm-mc`. For `llvm-mc` 23.1.6 on Linux, the module is loaded via `LD_PRELOAD`. Standard LLVM MC directives allow describing sections, global symbols, and types. LLVM MC accepts every 51 hardware DCPU-32 instruction, the `[SP+16]` memory forms, and the pseudo-instructions `LI`, `LA`, `SET`, `JSR`, `RET`.
 
-Цель использует little-endian data layout `e-m:e-p:32:32-i64:64-n32-S128`, 32-битные указатели, выравнивание стека 16 байт, статическую адресацию и малую модель кода. SelectionDAG выбирает нативные целочисленные операции, знаковые и беззнаковые загрузки, переходы и вызовы. Код вызова поддерживает сохранение регистров, стековые аргументы, чётные слоты для 64-битных значений, переменное число аргументов, `sret` и `byval`. Для атомарных обновлений выровненной RAM используются `CAS` и `FENCE`, включая обновление части слова с сохранением соседних байтов. Нативный атомарный профиль охватывает 8, 16 и 32 бита. Операции над `float`/`double` и некоторые операции с `i64` требуют функций compiler-rt, собранных для DCPU-32. В состав runtime входят `memcmp`, `bcmp`, `memcpy`, `memmove`, `memset`, `strlen` и шлюз `SYS`.
+The target uses the little-endian data layout `e-m:e-p:32:32-i64:64-n32-S128`, 32-bit pointers, stack alignment of 16 bytes, static addressing, and the small code model. SelectionDAG selects native integer operations, signed and unsigned loads, branches, and calls. The call code supports register saving, stack arguments, even slots for 64-bit values, a variable number of arguments, `sret`, and `byval`. For atomic updates of aligned RAM, `CAS` and `FENCE` are used, including updating part of a word while preserving neighboring bytes. The native atomic profile covers 8, 16, and 32 bits. Operations on `float`/`double` and some operations with `i64` require compiler-rt functions built for DCPU-32. The runtime includes `memcmp`, `bcmp`, `memcpy`, `memmove`, `memset`, `strlen`, and the `SYS` gateway.
 
-Ассемблерный `memcpy` переносит блоки по четыре 32-битных слова, когда оба указателя выровнены или могут выровняться после одного и того же префикса. При разном выравнивании он копирует по четыре байта за итерацию. `memmove` использует этот путь для копирования вперёд. Для этих двух функций линкер выбирает реализации из приложения и `compiler_builtins` раньше запасных реализаций из runtime. [Код runtime](../tools/llvm-dcpu32/runtime.s)
+The assembly `memcpy` moves blocks of four 32-bit words when both pointers are aligned or can become aligned after the same prefix. When the alignments differ, it copies four bytes per iteration. `memmove` uses this path for forward copying. For these two functions, the linker selects implementations from the application and `compiler_builtins` before the fallback implementations from the runtime. [Runtime code](../tools/llvm-dcpu32/runtime.s)
 
-Для больших буферов `memset` доходит байтовыми записями до выровненного адреса, затем заполняет память блоками по 32 байта и записывает остаток. Короткие буферы заполняются байтами. При нулевой длине функция сразу возвращает исходный указатель. Когда установленный runtime содержит секцию `.text.memset`, штатный линкер Rust предпочитает эту реализацию слабому `memset` из `compiler_builtins`. Сильный символ из объекта приложения сохраняет приоритет.
+For large buffers, `memset` advances with byte writes up to the aligned address, then fills memory in blocks of 32 bytes and writes the remainder. Short buffers are filled byte by byte. With a zero length, the function immediately returns the original pointer. When the installed runtime contains the `.text.memset` section, the standard Rust linker prefers this implementation over the weak `memset` from `compiler_builtins`. A strong symbol from the application object retains priority.
 
-В машинном тесте заполнение 64 КиБ потребовало **22 592** завершённые гостевые инструкции вместе с запуском и проверкой результата. Слабый `memset` из того же sysroot потребовал **49 249** инструкций. Снижение составило **54,1%**. [Машинный тест](../tools/llvm-dcpu32/tests/memset.s) · [Команда проверки](../tools/llvm-dcpu32/tests/check.sh) · [Контракт LLVM](https://llvm.org/docs/LangRef.html#llvm-memset-intrinsics)
+In the machine test, filling 64 KiB required **22 592** completed guest instructions, including startup and result verification. The weak `memset` from the same sysroot required **49 249** instructions. The reduction was **54,1%**. [Machine test](../tools/llvm-dcpu32/tests/memset.s) · [Verification command](../tools/llvm-dcpu32/tests/check.sh) · [LLVM contract](https://llvm.org/docs/LangRef.html#llvm-memset-intrinsics)
 
-`memcmp` и `bcmp` сравнивают по четыре 32-битных слова за итерацию, когда буферы можно выровнять одним байтовым префиксом. При первом несовпадении внутри слова `memcmp` определяет порядок по младшему различающемуся байту. Для коротких буферов, разных смещений относительно границы слова и оставшихся байтов используется побайтовое сравнение. С установленной секцией `.text.memcmp` штатный линкер Rust предпочитает эти функции слабым версиям из `compiler_builtins`. Сильные символы объектов приложения сохраняют приоритет.
+`memcmp` and `bcmp` compare four 32-bit words per iteration when the buffers can be aligned with a single byte prefix. At the first mismatch within a word, `memcmp` determines the order by the lowest differing byte. For short buffers, different offsets relative to the word boundary, and remaining bytes, byte-by-byte comparison is used. With the `.text.memcmp` section installed, the standard Rust linker prefers these functions over the weak versions from `compiler_builtins`. Strong symbols from application objects retain priority.
 
-В машинном тесте сравнение равных буферов по 64 КиБ потребовало **65 585** завершённых гостевых инструкций вместо **458 790** с прежним runtime или слабым `memcmp` из sysroot. Снижение составило **85,7%**. `bcmp` проходит тот же тест с тем же числом инструкций. [Машинный тест](../tools/llvm-dcpu32/tests/memcmp.s) · [Контракт C](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf#page=383)
+In the machine test, comparing equal buffers of 64 KiB required **65 585** completed guest instructions instead of **458 790** with the previous runtime or the weak `memcmp` from the sysroot. The reduction was **85,7%**. `bcmp` passes the same test with the same number of instructions. [Machine test](../tools/llvm-dcpu32/tests/memcmp.s) · [C contract](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf#page=383)
 
-`llvm.frameaddress(0)` возвращает указатель кадра `R10`, который остаётся стабильным при динамическом изменении `SP`. `llvm.returnaddress(0)` возвращает входное значение `L` даже после вложенного вызова. Для глубины выше нуля оба интринсика возвращают нулевой указатель. ABI не задаёт цепочку кадров. [Контракт LLVM](https://llvm.org/docs/LangRef.html#llvm-frameaddress-intrinsic) · [Машинный тест](../tools/llvm-dcpu32/tests/machine/frame.ll)
+`llvm.frameaddress(0)` returns the frame pointer `R10`, which remains stable when `SP` changes dynamically. `llvm.returnaddress(0)` returns the input value `L` even after a nested call. For a depth above zero, both intrinsics return a null pointer. The ABI does not define a frame chain. [LLVM contract](https://llvm.org/docs/LangRef.html#llvm-frameaddress-intrinsic) · [Machine test](../tools/llvm-dcpu32/tests/machine/frame.ll)
 
-Для плотных `switch` LLVM может заменить дерево сравнений таблицей переходов. Штатный порог составляет 32 ветки, после чего LLVM учитывает плотность диапазона. Если `default` достижим, LLVM проверяет индекс перед чтением. Пропуски в диапазоне ведут в `default`. Таблица содержит 32-битные адреса блоков в секции только для чтения. Загрузка `LDW` и переход `JALR ZERO` сохраняют адрес возврата в `L`. Атрибут функции `"no-jump-tables"="true"` отключает таблицы. [Проверка диапазона в LLVM](https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp) · [Машинный тест](../tools/llvm-dcpu32/tests/machine/check.py)
+For a CPU profile tied to the source, build the required Rust objects with `-C debuginfo=2` and pass the linker `dcpu32-ld` the parameter `--profile-symbols`. These parameters work for executables and shared libraries. The linker computes the final addresses of the DWARF records and stores the source lines and inlined calls in the `.dcpu.source` section. In `.dcpu.unwind` it writes the rules for computing the frame address and restoring the L and R10 registers from the DWARF CFI. Both sections remain in the ELF file outside the loadable segments. `--strip-debug` preserves function names, `--strip-all` strips the profiling tables. [Building tables](../tools/dcpu32-rust/src/native_link/profile_debug.rs) · [Example with a guest library](../os/tests/bpfprof-symbols.py)
 
-В машинном тесте при `-O2` диапазон из 64 позиций с пропусками, отрицательными значениями и выходом за границы потребовал 441 377 завершённых гостевых инструкций вместо 486 433 при отключённых таблицах. Снижение составило 9,26% за весь запуск теста. Проверка также исполняет 64-битный `switch` с недопустимыми ключами, младшее слово которых совпадает с младшим словом допустимого ключа.
+For dense `switch` LLVM can replace the comparison tree with a jump table. The standard threshold is 32 branches, after which LLVM takes the range density into account. If `default` is reachable, LLVM checks the index before reading. Gaps in the range lead to `default`. The table contains 32-bit block addresses in a read-only section. The load `LDW` and the jump `JALR ZERO` preserve the return address in `L`. The function attribute `"no-jump-tables"="true"` disables the tables. [Range check in LLVM](https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp) · [Machine test](../tools/llvm-dcpu32/tests/machine/check.py)
 
-В Lean доказаны проверка диапазона, сохранение принятого индекса при усечении, границы 32-битного чтения и переход без записи адреса возврата. [Доказательства и сверка трасс](../verification/README.md#проверенные-свойства)
+In the machine test at `-O2`, a range of 64 positions with gaps, negative values and out-of-bounds access required 441 377 completed guest instructions instead of 486 433 with the tables disabled. The reduction was 9,26% over the whole test run. The check also executes a 64-bit `switch` with invalid keys whose low word matches the low word of a valid key.
 
-Гостевой sysroot Rust предоставляет преобразования между `i128`, `u128` и `f32`, `f64`, а также остаток `%` для обоих форматов. Модуль LLVM выбирает функции `compiler_builtins`. При отдельной линковке LLVM IR передайте архив `libcompiler_builtins-*.rlib` из каталога, который возвращает `rustc --target dcpu32-unknown-none-elf --print target-libdir`, и объект из `runtime.s`. Штатная сборка через Cargo подключает их автоматически. Преобразования через Rust `as` проверяются на округление к ближайшему чётному и насыщение на границах целого диапазона. Проверка остатка включает субнормальные значения и знак нуля. [Тест Rust](../tools/llvm-dcpu32/tests/soft_float.rs) · [Связка LLVM IR](../tools/llvm-dcpu32/tests/check.sh) · [Правила Rust as](https://doc.rust-lang.org/reference/expressions/operator-expr.html#numeric-cast)
+In Lean, the range check, the preservation of the accepted index under truncation, the bounds of the 32-bit read and the jump without writing the return address are proven. [Proofs and trace comparison](../verification/README.md#проверенные-свойства)
 
-## Перемещаемые объекты
+The guest Rust sysroot provides conversions between `i128`, `u128` and `f32`, `f64`, as well as the remainder `%` for both formats. The LLVM module selects the functions `compiler_builtins`. For separate linking of LLVM IR, pass the archive `libcompiler_builtins-*.rlib` from the directory returned by `rustc --target dcpu32-unknown-none-elf --print target-libdir`, and the object from `runtime.s`. The standard build via Cargo links them automatically. The conversions via Rust `as` are checked for round-to-nearest-even and saturation at the bounds of the integer range. The remainder check includes subnormal values and the sign of zero. [Rust test](../tools/llvm-dcpu32/tests/soft_float.rs) · [LLVM IR linking](../tools/llvm-dcpu32/tests/check.sh) · [Rust as rules](https://doc.rust-lang.org/reference/expressions/operator-expr.html#numeric-cast)
 
-Формат входа статического линкера — ELFCLASS32, little-endian, System V, `ET_REL = 1`, `EM_NONE = 0`, `e_flags = 0x44430101`. Для адресов используются записи `SHT_RELA` с явным знаковым слагаемым. Пусть S — адрес символа, A — слагаемое, P — адрес исправляемого слова.
+<a id="перемещаемые-объекты"></a>
 
-| Тип | № | Значение поля |
+## Relocatable objects
+
+The input format of the static linker is ELFCLASS32, little-endian, System V, `ET_REL = 1`, `EM_NONE = 0`, `e_flags = 0x44430101`. For addresses, `SHT_RELA` records with an explicit signed addend are used. Let S be the symbol address, A the addend, P the address of the word being fixed up.
+
+| Type | No. | Field value |
 |---|---:|---|
-| ABS32 | 1 | Полное 32-битное S + A |
-| PC26 | 2 | Знаковое (S + A − P − 4) / 4 в младших 26 битах |
-| PC18 | 3 | То же в младших 18 битах |
-| HI22 | 4 | Старшие 22 бита S + A для LUI |
-| LO10 | 5 | Младшие 10 бит S + A для ORI |
+| ABS32 | 1 | Full 32-bit S + A |
+| PC26 | 2 | Signed (S + A − P − 4) / 4 in the low 26 bits |
+| PC18 | 3 | The same in the low 18 bits |
+| HI22 | 4 | High 22 bits of S + A for LUI |
+| LO10 | 5 | Low 10 bits of S + A for ORI |
 
-Для PC18 и PC26 ассемблер LLVM и линкер вычисляют разность байтовых адресов по модулю 2³² и интерпретируют её как знаковое 32-битное число. Затем проверяют кратность четырём и диапазон смещения в словах. При переполнении сборка возвращает ошибку. Старшие биты кодировки инструкции сохраняются. Секции объединяются в странично выровненные сегменты RX, R и RW. Линкер соблюдает выравнивание каждой входной секции по её виртуальному адресу, включая выравнивание больше страницы для статических объектов Rust с `#[repr(align(...))]`. Хвост BSS занимает память процесса и описывается через `p_memsz`. Локальные символы принадлежат своему объекту, глобальное сильное определение замещает слабое, неопределённая слабая ссылка получает ноль. Результат проходит штатную валидацию загрузчика DCPU32-ELF1. [Статический линкер](../tools/dcpu32-rust/src/native_link.rs)
+For PC18 and PC26, the LLVM assembler and the linker compute the difference of byte addresses modulo 2³² and interpret it as a signed 32-bit number. They then check divisibility by four and the range of the offset in words. On overflow, the build returns an error. The high bits of the instruction encoding are preserved. Sections are merged into page-aligned RX, R and RW segments. The linker respects the alignment of each input section at its virtual address, including alignment greater than a page for static Rust objects with `#[repr(align(...))]`. The BSS tail occupies process memory and is described via `p_memsz`. Local symbols belong to their own object, a global strong definition overrides a weak one, an undefined weak reference gets zero. The result passes the standard validation of the DCPU32-ELF1 loader. [Static linker](../tools/dcpu32-rust/src/native_link.rs)
 
-Линкер извлекает требуемые объекты из архивов `.a` и Rust-библиотек `.rlib`, выбирает одну копию группы COMDAT и при `--gc-sections` удаляет недостижимые секции. Профиль рассчитан на статические ELF. PIC, динамическая линковка, TLS-релокации, раскрутка исключений и автоматические дальние переходы выходят за него.
+The linker extracts the required objects from the `.a` archives and the Rust libraries `.rlib`, selects one copy of a COMDAT group and, at `--gc-sections`, removes unreachable sections. The profile is designed for static ELF. PIC, dynamic linking, TLS relocations, exception unwinding and automatic far jumps are outside it.
 
-## Проверка
+<a id="проверка"></a>
+
+## Verification
 
 ```sh
 make -C tools/llvm-dcpu32 check
 ```
 
-Проверка собирает инструменты Rust, сравнивает машинные слова двух ассемблеров, исполняет связку LLVM-кода и ручного ассемблера при `-O0` и `-O2`, проверяет атомики, обычные и динамические кадры стека, затем запускает Rust-приложение. Модуль Lean содержит доказательства формул HI22/LO10 и PC18/PC26 и сохранения битов вне изменяемого поля. Их можно проверить командой `(cd verification && lake build Dcpu)` на Lean 4.35.0. Исполняемые тесты проверяют реализацию на C++ и Rust. [Тесты backend](../tools/llvm-dcpu32/tests) · [Проверка Lean](../verification/README.md)
+The verification builds the Rust tools, compares the machine words of the two assemblers, executes the combination of LLVM code and hand-written assembler at `-O0` and `-O2`, checks atomics, normal and dynamic stack frames, then runs the Rust application. The Lean module contains proofs of the HI22/LO10 and PC18/PC26 formulas and of the preservation of bits outside the modified field. They can be checked with the command `(cd verification && lake build Dcpu)` on Lean 4.35.0. The executable tests check the C++ and Rust implementations. [Backend tests](../tools/llvm-dcpu32/tests) · [Lean verification](../verification/README.md)

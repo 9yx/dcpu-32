@@ -1,34 +1,46 @@
-# Sysmem и разделяемые буферы
+English · [Русский](sysmem.ru.md)
 
-Приложение создаёт коллекцию через `/dev/sysmem`, получает параметры размещения и отображает файл `/dev/sysmem-buffers/ID` с `mmap(MAP_SHARED)`. Для цветного экрана 2560×1440 служит `/dev/sysmem-gpu` с XRGB8888. [Вывод через VirtIO-GPU](../docs/virtio-gpu.md). Для вывода на Hercules используется `/dev/sysmem-hgc`. Этот управляющий файл доступен владельцу графического устройства.
+<a id="sysmem-и-разделяемые-буферы"></a>
 
-В Fuchsia Sysmem согласует параметры участников и выделяет память, которую могут использовать драйверы и клиенты. DCPU-32 использует тот же принцип, а контракт привязан к своей пользовательской службе 9P и POSIX-дескрипторам. [Модель Fuchsia Sysmem](https://fuchsia.dev/fuchsia-src/development/graphics/sysmem/concepts/sysmem)
+# Sysmem and shared buffers
 
-## Обмен между процессами
+The application creates a collection via `/dev/sysmem`, obtains placement parameters and maps the file `/dev/sysmem-buffers/ID` with `mmap(MAP_SHARED)`. For a color screen 2560×1440, `/dev/sysmem-gpu` with XRGB8888 is used. [Output via VirtIO-GPU](../docs/virtio-gpu.md). For output to Hercules, `/dev/sysmem-hgc` is used. This control file is available to the owner of the graphics device.
 
-Команда `make -C os sysmem-shared-check` загружает микроядро, службу POSIX и архивный сервер 9P без видеоустройств. В [гостевом примере](user/src/bin/sysmem-shared-probe.rs) два процесса согласуют байтовые буферы через `/dev/sysmem`. Создатель приглашает второй процесс по PID и задаёт ему права. Каждый участник подаёт свои ограничения. Память выделяется один раз, когда найдено общее размещение. В текстовом профиле управляющие запросы обслуживает экспорт 9P в процессе POSIX, в графическом — экспорт графической службы.
+In Fuchsia, Sysmem negotiates the parameters of the participants and allocates memory that drivers and clients can use. DCPU-32 uses the same principle, and the contract is tied to its own user-level 9P service and POSIX descriptors. [Fuchsia Sysmem model](https://fuchsia.dev/fuchsia-src/development/graphics/sysmem/concepts/sysmem)
 
-Байтовая коллекция задаёт диапазоны размеров блока и числа блоков. Между началами соседних блоков всегда целое число страниц. Участники отображают одни и те же страницы через POSIX `mmap(MAP_SHARED)`. Ограничение на запись действует при открытии и отображении файла. Клиенты сами синхронизируют обращения к данным. Выход создателя сохраняет действующие отображения остальных процессов.
+<a id="обмен-между-процессами"></a>
 
-В Rust создатель вызывает `PendingCollection::begin`, передаёт участникам ID коллекции и приглашает их через `invite(pid, access)`. Каждый приглашённый процесс вызывает `PendingCollection::join` с собственным диапазоном размеров и числом буферов. Создатель вызывает `allocate`, после чего каждому доступен `map`. До присоединения всех приглашённых `allocate` возвращает `EAGAIN`. Если совместного размещения нет, участники получают `EINVAL`. Для передачи ID и уведомления о готовности пример использует POSIX-каналы.
+## Interprocess exchange
 
-## Как проходит кадр
+The command `make -C os sysmem-shared-check` loads the microkernel, the POSIX service and the 9P archive server without video devices. In the [guest example](user/src/bin/sysmem-shared-probe.rs), two processes negotiate byte buffers via `/dev/sysmem`. The creator invites the second process by PID and sets its permissions. Each participant submits its own constraints. Memory is allocated once when a common placement is found. In the text profile, control requests are served by the 9P export in the POSIX process; in the graphics profile, by the export of the graphics service.
 
-1. [Клиент Sysmem](user/src/sysmem.rs) передаёт форматы, диапазоны ширины, высоты и числа буферов, а также выравнивание строки.
-2. Пользовательская графическая служба пересекает запрос с ограничениями потребителя. Для HGC это 720×348. Коллекции поддерживают линейные MONO1, XRGB8888 и NV12. Служба проверяет доступ к буферу и выдаёт ссылку на его страницы через локальное расширение 9P `Tgetpages`. Микроядро выделяет и обнуляет страницы, а также обеспечивает изоляцию отображений.
-3. Приложение записывает кадр в разделяемые страницы. Команда `present` выбирает номер буфера. Драйвер читает эти страницы и переносит строки в аппаратный формат Hercules, используя яркость для XRGB8888 и плоскость Y для NV12. Затем он переключает видимую страницу. Потребитель использует существующую композицию окон.
-4. Владение устанавливается по удостоверенному PID при открытии управляющего файла. Каждый участник открывает файл буфера по своему ID с выданными правами. Закрытие его управляющего файла прекращает новые открытия по этому ID. Существующие файловые дескрипторы и отображения удерживают память до освобождения своих ссылок.
+A byte collection specifies ranges of block sizes and block counts. The distance between the starts of adjacent blocks is always an integer number of pages. Participants map the same pages via POSIX `mmap(MAP_SHARED)`. The write restriction applies when opening and mapping the file. Clients synchronize accesses to the data themselves. The creator's exit preserves the other processes' active mappings.
 
-## Локальный файловый контракт
+`bpfprof` uses a single byte collection as a ring for batches of samples. The POSIX service writes data through the open collection file, while the client reads a read-only mapping. [Geometry of the fixed-record ring](abi/src/shared_ring.rs) computes the size and offsets for other protocols on shared pages. [Profiling path](../docs/linux.md#выборка-cpu-и-задержки)
 
-Управляющий файл открывается на чтение и запись. Для немедленного выделения частной коллекции запрос начинается с байта 1, за которым следуют девять слов little-endian. Это назначение коллекции, нижняя и верхняя границы ширины, нижняя и верхняя границы высоты, нижняя и верхняя границы числа буферов, битовая маска форматов и выравнивание строки. Ответ содержит ID, формат, ширину, высоту, число буферов, шаг строки, длину кадра, шаг между буферами и длину всего отображения. Для показа кадра отправляется байт 2 и 32-битный индекс буфера.
+In Rust, the creator calls `PendingCollection::begin`, passes the collection ID to the participants and invites them via `invite(pid, access)`. Each invited process calls `PendingCollection::join` with its own range of sizes and number of buffers. The creator calls `allocate`, after which `map` becomes available to each. Until all invitees have joined, `allocate` returns `EAGAIN`. If there is no common placement, the participants receive `EINVAL`. To pass the ID and notify readiness, the example uses POSIX channels.
 
-Для группы код 5 начинает согласование и возвращает ID коллекции. Код 6 приглашает участника по PID и задаёт доступ (1 — чтение, 3 — чтение и запись). Код 7 присоединяет участника к коллекции с его ограничениями. Команды 5 и 7 передают те же восемь полей ограничений, что и при немедленном выделении. Код 8 выделяет память, код 9 запрашивает размещение и ID файла буфера для данного участника. Для формата BYTES (маска 8) ширина задаётся в байтах, высота равна единице.
+<a id="как-проходит-кадр"></a>
 
-MONO1 хранит восемь пикселей на байт, первый в старшем бите. XRGB8888 хранит байты B, G, R и неиспользуемый байт X. В NV12 плоскость с чередующимися U и V начинается со смещения `stride * height`.
+## How a frame proceeds
 
-Для обычных коллекций и HGC служба ограничивает размер коллекции 8 МиБ, а совокупный размер коллекций 16 МиБ. Одна служба поддерживает восемь одновременно открытых дескрипторов участников, включая создателей. Каждый присоединившийся процесс занимает одно место. Шаг между буферами кратен странице. Пока синхронный `present` не вернулся, приложение сохраняет содержимое представляемого блока. Цветная коллекция размещается отдельно в DMA-памяти.
+1. The [Sysmem client](user/src/sysmem.rs) passes formats, ranges of width, height and number of buffers, as well as row alignment.
+2. The user-level graphics service intersects the request with the consumer's constraints. For HGC this is 720×348. Collections support linear MONO1, XRGB8888 and NV12. The service checks access to the buffer and issues a reference to its pages via the local 9P extension `Tgetpages`. The microkernel allocates and zeroes the pages, and also ensures isolation of mappings.
+3. The application writes the frame into the shared pages. The command `present` selects the buffer number. The driver reads these pages and converts the rows into the Hercules hardware format, using brightness for XRGB8888 and the Y plane for NV12. Then it switches the visible page. The consumer uses the existing window composition.
+4. Ownership is established by the certified PID when the control file is opened. Each participant opens the buffer file by its own ID with the granted permissions. Closing its control file stops new opens by that ID. Existing file descriptors and mappings hold the memory until their references are released.
 
-Запуск проверки — `make -C os sysmem-check`. Цель собирает гостевой образ с текущим микроядром, которое разрешает POSIX-службе брать страницы из графического процесса. Программа [sysmem-probe](user/src/bin/sysmem-probe.rs) отображает два монохромных буфера, представляет второй, затем представляет кадры NV12 и XRGB8888. [Тест платы](image/tests/sysmem.rs) проверяет пиксели каждого кадра. [Графический адаптер 9P](user/src/ninep/sysmem.rs)
+<a id="локальный-файловый-контракт"></a>
 
-GDI, GPI и USER публикуют базовые кадры через исключительную коллекцию `/dev/sysmem-hgc`. Дочерние окна USER используют общую коллекцию MONO1 с одним буфером для пикселей и вторым для маски, если она нужна. Команда 3 отправляет 20 байт метаданных или 24 байта, если добавлено поле маски со значением 1. Поля little-endian содержат ID окна и четыре экранные координаты. Четыре нулевые координаты снимают слой. Служба проверяет принадлежность окна процессу, а команда показа читает пиксели и маску из общих страниц.
+## Local file contract
+
+The control file is opened for reading and writing. For immediate allocation of a private collection, the request begins with byte 1, followed by nine little-endian words. These are the collection purpose, the lower and upper width bounds, the lower and upper height bounds, the lower and upper buffer-count bounds, the format bitmask, and the row alignment. The response contains the ID, format, width, height, buffer count, row stride, frame length, buffer stride, and total mapping length. To show a frame, byte 2 and a 32-bit buffer index are sent.
+
+For a group, code 5 starts negotiation and returns the collection ID. Code 6 invites a participant by PID and sets access (1 — read, 3 — read and write). Code 7 joins a participant to the collection with its constraints. Commands 5 and 7 pass the same eight constraint fields as for immediate allocation. Code 8 allocates memory, code 9 requests the placement and buffer file ID for the given participant. For the BYTES format (mask 8), the width is given in bytes and the height is one.
+
+MONO1 stores eight pixels per byte, the first in the most significant bit. XRGB8888 stores the B, G, R bytes and an unused X byte. In NV12, the plane with interleaved U and V starts at offset `stride * height`.
+
+For ordinary collections and HGC, the service limits the collection size to 8 MiB, and the total size of collections to 16 MiB. One service supports eight simultaneously open participant descriptors, including creators. Each joined process occupies one slot. The buffer stride is a multiple of the page size. Until the synchronous `present` returns, the application preserves the contents of the presented block. A color collection is placed separately in DMA memory.
+
+To start the check — `make -C os sysmem-check`. The target builds a guest image with the current microkernel, which allows the POSIX service to take pages from the graphics process. The [sysmem-probe](user/src/bin/sysmem-probe.rs) program maps two monochrome buffers, presents the second, then presents NV12 and XRGB8888 frames. The [board test](image/tests/sysmem.rs) checks the pixels of each frame. [9P graphics adapter](user/src/ninep/sysmem.rs)
+
+GDI, GPI, and USER publish base frames through the exclusive collection `/dev/sysmem-hgc`. USER child windows use a shared MONO1 collection with one buffer for pixels and a second for the mask, if needed. Command 3 sends 20 bytes of metadata or 24 bytes if a mask field with value 1 is added. The little-endian fields contain the window ID and four screen coordinates. Four zero coordinates remove the layer. The service verifies that the window belongs to the process, and the show command reads the pixels and mask from the shared pages.

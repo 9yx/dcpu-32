@@ -1,8 +1,12 @@
+English · [Русский](hgc.ru.md)
+
 # Hercules Graphics Card GB101
 
-## Запуск
+<a id="запуск"></a>
 
-Установите библиотеку разработки SDL3 для хоста, затем соберите и запустите пример.
+## Running
+
+Install the SDL3 development library for the host, then build and run the example.
 
 ```sh
 cargo build --locked --features sdl3
@@ -10,41 +14,47 @@ target/debug/dcpu32 asm examples/hgc.s /tmp/hgc.dcpu
 target/debug/dcpu32 run /tmp/hgc.dcpu --hgc
 ```
 
-[Пример](../examples/hgc.s) программирует 6845 и рисует рамку и диагональ через четыре банка VRAM. Окно масштабируется с пропорциями 4:3, чёрным полем по краям и растровой отрисовкой без сглаживания. Янтарная палитра отображает три уровня сигнала. После HALT кадр остаётся виден. Enter, Esc или закрытие окна завершают сеанс. Ввод гостю можно подать через UART, запустив с `--console`. Для повторяемых временных последовательностей используйте `--events FILE` с `--hgc`.
+The [example](../examples/hgc.s) programs 6845 and draws a border and a diagonal through four VRAM banks. The window is scaled with the proportions 4:3, a black border at the edges, and raster rendering without smoothing. The amber palette displays three signal levels. After HALT, the frame remains visible. Enter, Esc, or closing the window ends the session. Input to the guest can be supplied via the UART by launching with `--console`. For repeatable time sequences, use `--events FILE` with `--hgc`.
 
-В библиотечном сценарии `Board::attach_hgc()` устанавливает карту. `Board::hgc()` даёт доступ к её растру без окна и SDL3. Последовательность выполнения проходит через [точку сборки CLI](../src/main.rs), [MMIO платы](../crates/adapters/src/board.rs), [регистры карты](../crates/hgc/src/lib.rs) и [построение растра](../crates/hgc/src/raster.rs).
+In the library scenario, `Board::attach_hgc()` installs the card. `Board::hgc()` provides access to its raster without a window and SDL3. The execution sequence passes through the [CLI assembly point](../src/main.rs), [board MMIO](../crates/adapters/src/board.rs), [card registers](../crates/hgc/src/lib.rs), and [raster construction](../crates/hgc/src/raster.rs).
 
-## Адреса и регистры
+<a id="адреса-и-регистры"></a>
 
-Историческому порту `p` соответствует слово `0xffff4000 + 4 × (p − 0x3b0)`. Значение порта находится в младшем байте. Старшие биты записи должны быть нулями. Видеопамять начинается с `0xfffe0000` и поддерживает выровненные чтения и записи 8, 16 и 32 бит в little-endian. Для гостевого драйвера в U ядро отображает нужные страницы с правами R/W и без X.
+## Addresses and registers
 
-Ввод окна обслуживает плата DCPU-32. Чтение слова по `0xffff4100` извлекает старейшую запись. У клавиатурной записи байты от младшего к старшему содержат виртуальную клавишу, скан-код PC с битом отпускания, флаги Shift и Ctrl, затем ноль. У мыши бит 31 равен единице. Биты 0–9 содержат X, 10–18 содержат Y, 19–21 кодируют движение (0), нажатие и отпускание левой (1–2), правой (3–4) или средней (5–6) кнопки. В битах 22–24 находятся состояния этих кнопок. Пустая очередь возвращает ноль. Плата хранит до 30 записей и объединяет последовательные движения. При переполнении плата хранит последнее движение отдельно и ставит его в хвост после чтения записи. Новые переходы клавиш и кнопок при переполнении отклоняются. Бит 4 запроса прерывания остаётся выставлен до опустошения очереди. Страница регистра доступна гостевой графической службе. [Реализация платы](../crates/adapters/src/board.rs) · [Маршрутизация USER](../os/win-user.md)
+The historical port `p` corresponds to the word `0xffff4000 + 4 × (p − 0x3b0)`. The port value is in the low byte. The upper bits of a write must be zero. Video memory starts at `0xfffe0000` and supports aligned reads and writes of 8, 16, and 32 bits in little-endian. For the guest driver in U, the kernel maps the required pages with R/W permissions and without X.
 
-Чтение слова по `0xffff4104` возвращает 1 при установленной карте Hercules с виртуальным указателем и 0 без неё. Оно доступно до первого события мыши. Запись слова по `0xffff4104` запрашивает перемещение курсора в окне SDL3. В младших 16 битах передаётся X (0–719), в старших — Y (0–347). Плата сохраняет последний запрос до чтения монитором. Запись сама по себе не создаёт входного события и не поднимает IRQ. Монитор переводит координаты в текущую видимую область и применяет запрос при фокусе мыши. Перемещение курсора хоста зависит от возможностей оконной системы. [Ограничения Wayland](https://wiki.libsdl.org/SDL3/README-wayland)
+Window input is serviced by the DCPU-32 board. Reading a word at `0xffff4100` extracts the oldest record. In a keyboard record, the bytes from low to high contain the virtual key, the PC scan code with the release bit, the Shift and Ctrl flags, then zero. For the mouse, bit 31 equals one. Bits 0–9 contain X, 10–18 contain Y, 19–21 encode movement (0), press and release of the left (1–2), right (3–4), or middle (5–6) button. Bits 22–24 contain the states of these buttons. An empty queue returns zero. The board stores up to 30 records and merges consecutive movements. On overflow, the board stores the last movement separately and places it at the tail after a record is read. New key and button transitions are rejected on overflow. The interrupt request bit 4 remains set until the queue is emptied. The register page is available to the guest graphics service. [Board implementation](../crates/adapters/src/board.rs) · [USER routing](../os/win-user.md)
 
-| Порт | Смещение | Доступ | Назначение |
+Reading a word at `0xffff4104` returns 1 when a Hercules card with a virtual pointer is installed and 0 without it. It is available before the first mouse event. Writing a word at `0xffff4104` requests cursor movement in the SDL3 window. The low 16 bits carry X (0–719), the high bits carry Y (0–347). The board stores the last request until the monitor reads it. The write itself does not create an input event and does not raise an IRQ. The monitor translates the coordinates into the current visible area and applies the request when the mouse has focus. Host cursor movement depends on the capabilities of the window system. [Wayland limitations](https://wiki.libsdl.org/SDL3/README-wayland)
+
+| Port | Offset | Access | Purpose |
 | --- | --- | --- | --- |
-| `3B0/2/4/6` | `0x00/08/10/18` | RW | Индекс регистра 6845, младшие 5 бит |
-| `3B1/3/5/7` | `0x04/0c/14/1c` | RW | Данные выбранного регистра 6845. R14–15 читаются и пишутся, R16–17 содержат адрес светового пера и доступны только для чтения. R0–13 программируются записью, при чтении возвращают 0 |
-| `3B8` | `0x20` | W | Бит 1 выбирает графику, 3 включает видео, 5 разрешает мигание текста, 7 выбирает страницу 1 |
-| `3B9` | `0x24` | W | Устанавливает флаг светового пера и фиксирует адрес луча при переходе флага в 1 |
-| `3BA` | `0x28` | R | Бит 0 HSYNC, 1 флаг светового пера, 3 сигнал текущей точки, 7 инверсный VSYNC |
-| `3BB` | `0x2c` | W | Сбрасывает флаг светового пера |
-| `3BC` | `0x30` | RW | Защёлка данных принтера |
-| `3BD` | `0x34` | R | Состояние принтера |
-| `3BE` | `0x38` | RW | Управление принтером, бит 4 разрешает IRQ |
-| `3BF` | `0x3c` | W | Бит 0 разрешает установку графического режима, бит 1 открывает страницу 1 для CPU и разрешает её выбор в `3B8` |
+| `3B0/2/4/6` | `0x00/08/10/18` | RW | Index of register 6845, low 5 bits |
+| `3B1/3/5/7` | `0x04/0c/14/1c` | RW | Data of the selected register 6845. R14–15 are read and written, R16–17 contain the light pen address and are read-only. R0–13 are programmed by writing, and on read return 0 |
+| `3B8` | `0x20` | W | Bit 1 selects graphics, 3 enables video, 5 enables text blinking, 7 selects page 1 |
+| `3B9` | `0x24` | W | Sets the light pen flag and latches the beam address when the flag transitions to 1 |
+| `3BA` | `0x28` | R | Bit 0 HSYNC, 1 light pen flag, 3 current dot signal, 7 inverted VSYNC |
+| `3BB` | `0x2c` | W | Resets the light pen flag |
+| `3BC` | `0x30` | RW | Printer data latch |
+| `3BD` | `0x34` | R | Printer status |
+| `3BE` | `0x38` | RW | Printer control, bit 4 enables IRQ |
+| `3BF` | `0x3c` | W | Bit 0 enables setting the graphics mode, bit 1 opens page 1 to the CPU and enables its selection in `3B8` |
 
-При холодном старте устанавливаются нулевые CRTC, режим, конфигурация и VRAM. Гостевой драйвер загружает таблицу развёртки и включает видео. Бит 0 конфигурации переключает размер адресуемого банка с зеркала 4 КиБ на полное окно карты. Бит 1 конфигурации управляет декодированием второй половины окна. Снятие разрешения запрещает будущую установку бита в `3B8`; текущее состояние защёлки сохраняется до явной очистки. Выбор страницы определяет вывод, CPU адресует обе доступные половины напрямую.
+On cold start, zero CRTC, mode, configuration, and VRAM are set. The guest driver loads the scan table and enables video. Configuration bit 0 switches the size of the addressable bank from a 4 KiB mirror to the full card window. Configuration bit 1 controls decoding of the second half of the window. Clearing the enable forbids future setting of the bit in `3B8`; the current latch state is preserved until an explicit clear. Page selection determines the output; the CPU addresses both available halves directly.
 
-## Режимы и время
+<a id="режимы-и-время"></a>
 
-- В тексте один символ состоит из байта CP437 и байта атрибута. Таблица GB101 даёт 80×25 знакомест 9×14. Девятый столбец повторяет крайний бит для кодов `C0..DF`. Атрибуты управляют яркостью, подчёркиванием, инверсией, пробелом и миганием. CRTC задаёт форму и адрес курсора и начальный адрес прокрутки.
-- В графике таблица GB101 даёт 720×348 точек. Каждая из двух страниц содержит 32 КиБ. Внутри страницы смещение точки `(x, y)` равно `0x2000 × (y % 4) + 90 × (y / 4) + x / 8`, бит равен `7 − x % 8`. Деление целочисленное. Страница 1 начинается с `0xfffe8000`.
-- Время меняется на `TICK`. Один такт знакоместа занимает 9/16 мкс в тексте и 1 мкс в графике. HSYNC следует регистрам 6845, VSYNC длится 16 строк. Кадр строится по текущим VRAM, регистрам и фазе мигания. SDL3 обновляет изображение независимо от опроса статуса гостем.
+## Modes and timing
 
-## Параллельный порт
+- In text mode, one character consists of a CP437 byte and an attribute byte. The GB101 table gives 80×25 character cells 9×14. The ninth column repeats the most significant bit for codes `C0..DF`. Attributes control brightness, underline, inverse, blank and blink. The CRTC sets the cursor shape and address and the start scroll address.
+- In graphics mode, the GB101 table gives 720×348 dots. Each of the two pages contains 32 KiB. Within a page, the dot offset `(x, y)` is `0x2000 × (y % 4) + 90 × (y / 4) + x / 8`, the bit is `7 − x % 8`. The division is integer. Page 1 starts at `0xfffe8000`.
+- Time changes at `TICK`. One character clock takes 9/16 µs in text mode and 1 µs in graphics mode. HSYNC follows registers 6845, VSYNC lasts 16 lines. A frame is built from the current VRAM, registers and blink phase. SDL3 updates the image independently of the guest polling the status.
 
-Виртуальный принтер принимает текущий байт `3BC` при переходе бита 0 порта `3BE` из 0 в 1, если принтер выбран, отпущен INIT и предыдущая передача завершена. В первые 5 мкс `3BD` показывает BUSY, следующие 5 мкс удерживает ACK в нуле. По отпусканию ACK при разрешении в `3BE` плата фиксирует IRQ в бите 3. Запись бита 3 в IRQ_ACK подтверждает запрос. `--hgc-printer NEW_FILE` записывает принятые байты в новый файл.
+<a id="параллельный-порт"></a>
 
-Модель рассчитана на гостевые программы DCPU-32 и наблюдаемое поведение оригинальной Hercules GB101. Монитор показывает цифровой растр на одном кадре, а задержки виртуального принтера фиксированы. [Руководство GB101](https://www.dosdays.co.uk/media/hercules/hgc/GB101_Owners-Manual_text.pdf) · [MC6845](https://bitsavers.trailing-edge.com/components/motorola/_dataSheets/6845.pdf) · [Данные шрифта](../crates/hgc/assets/FONT.md)
+## Parallel port
+
+The virtual printer accepts the current byte `3BC` when bit 0 of port `3BE` transitions from 0 to 1, if the printer is selected, INIT is released and the previous transfer has completed. During the first 5 µs, `3BD` shows BUSY, for the next 5 µs it holds ACK at zero. When ACK is released, if enabled in `3BE`, the board latches an IRQ in bit 3. Writing bit 3 to IRQ_ACK acknowledges the request. `--hgc-printer NEW_FILE` writes the received bytes to a new file.
+
+The model targets DCPU-32 guest programs and the observable behavior of the original Hercules GB101. The monitor shows a digital raster in a single frame, and the virtual printer delays are fixed. [GB101 manual](https://www.dosdays.co.uk/media/hercules/hgc/GB101_Owners-Manual_text.pdf) · [MC6845](https://bitsavers.trailing-edge.com/components/motorola/_dataSheets/6845.pdf) · [Font data](../crates/hgc/assets/FONT.md)

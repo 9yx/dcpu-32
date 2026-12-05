@@ -1,10 +1,16 @@
-# Rust-приложения для DCPU-32
+English · [Русский](guest-sdk.ru.md)
 
-[Гостевой SDK](../guest/sdk/src/lib.rs) предоставляет вход в пользовательскую программу, чтение аргументов командной строки и вызов сервиса микроядра. [Приложение hello](../guest/hello/src/main.rs) использует эти интерфейсы для вывода через UART. Гостевые пакеты имеют отдельный [Cargo workspace](../guest/Cargo.toml) и собираются без сторонних crates.
+<a id="rust-приложения-для-dcpu-32"></a>
 
-## Собрать и запустить
+# Rust applications for DCPU-32
 
-Соберите проектный rustc со встроенной целью `dcpu32-unknown-none-elf` и её библиотекой `core`. Переменная `RUSTC` выбирает этот компилятор для Cargo. [Сборка toolchain](../tools/rustc-dcpu32/README.md)
+The [guest SDK](../guest/sdk/src/lib.rs) provides an entry point into the user program, reading of command-line arguments, and invocation of a microkernel service. The [hello application](../guest/hello/src/main.rs) uses these interfaces to output via the UART. Guest packages have a separate [Cargo workspace](../guest/Cargo.toml) and are built without third-party crates.
+
+<a id="собрать-и-запустить"></a>
+
+## Build and run
+
+Build the project rustc with the built-in target `dcpu32-unknown-none-elf` and its library `core`. The variable `RUSTC` selects this compiler for Cargo. [Toolchain build](../tools/rustc-dcpu32/README.md)
 
 ```sh
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
@@ -17,11 +23,13 @@ target/release/dcpu32 run target/hello-handler.bin 3000000 \
     --user target/hello.elf --arg --upper --arg alpha --arg beta
 ```
 
-В UART поступают байты `hello: ALPHA BETA\n`. Без `--arg --upper` ответ равен `hello: alpha beta\n`. Без дополнительных аргументов программа печатает `hello:\n`. Путь к ELF передаётся в `argv[0]`. В `--manifest-path` указывается манифест **пакета с бинарником**, здесь `guest/hello/Cargo.toml`. Cargo передаёт rustc цель `dcpu32-unknown-none-elf`. Нативный backend и линкер `dcpu32-ld` формируют исполняемый DCPU32-ELF1.
+The bytes `hello: ALPHA BETA\n` arrive at the UART. Without `--arg --upper`, the response equals `hello: alpha beta\n`. Without additional arguments, the program prints `hello:\n`. The path to the ELF is passed in `argv[0]`. In `--manifest-path`, the manifest of the **package with the binary** is specified, here `guest/hello/Cargo.toml`. Cargo passes the target `dcpu32-unknown-none-elf` to rustc. The native backend and the linker `dcpu32-ld` produce the executable DCPU32-ELF1.
 
-## Своё приложение
+<a id="своё-приложение"></a>
 
-Зависимость `dcpu32-guest` задаётся путём к `guest/sdk`. У бинарника есть `#![no_std]`, `#![no_main]` и вызов `entry!`. При самостоятельном размещении Cargo-пакета задайте `panic = "abort"` в профиле release корневого манифеста. Пример:
+## Your own application
+
+The dependency `dcpu32-guest` is specified by the path to `guest/sdk`. The binary has `#![no_std]`, `#![no_main]`, and the call `entry!`. When placing the Cargo package independently, set `panic = "abort"` in the release profile of the root manifest. Example:
 
 ```rust
 #![no_std]
@@ -39,15 +47,17 @@ fn app(args: &Args<'_>) {
 }
 ```
 
-Макрос определяет `_start` и обработчик паники. Он получает адрес стартового блока, проверяет версию и передаёт функции безопасный объект `Args`. Метод `get` проверяет индекс, `iter` перечисляет все аргументы. Оба предоставляют байты без завершающего NUL; пустая строка и произвольные байты сохраняются. Пользовательский код может разбирать UTF-8 по собственным правилам. Указатели и время жизни исходных строк обеспечивает загрузчик по [ABI процесса](abi.md). Пример подходит для редакций Rust 2021 и 2024.
+The macro defines `_start` and the panic handler. It receives the address of the start block, checks the version, and passes a safe object `Args` to the function. The method `get` checks the index, `iter` enumerates all arguments. Both provide bytes without a trailing NUL; the empty string and arbitrary bytes are preserved. User code can parse UTF-8 according to its own rules. Pointers and lifetimes of the source strings are provided by the loader according to the [process ABI](abi.md). The example is suitable for Rust editions 2021 and 2024.
 
-Возврат из функции вызывает `dev::halt()`. Обработчик паники пишет `guest panic\n` и останавливает запуск. `dev::write` и `dev::halt` используют именно интерфейс [демонстрационного ядра](../examples/handler.s): сервис 1 выводит младший байт B, сервис 0 завершает исполнение. Вызов `dev::read_byte()` (сервис 2) ждёт байт UART и возвращает его из B; ожидание выполняется инструкцией WFI. [Интерактивная программа VT510](../guest/hello/src/bin/vt510.rs). Профиль `DCPU32-ELF1` допускает другие микроядра с собственными номерами сервисов.
+Returning from the function invokes `dev::halt()`. The panic handler writes `guest panic\n` and stops execution. `dev::write` and `dev::halt` use specifically the interface of the [demo kernel](../examples/handler.s): service 1 outputs the low byte of B, service 0 terminates execution. The call `dev::read_byte()` (service 2) waits for a UART byte and returns it from B; the wait is performed by the WFI instruction. [Interactive VT510 program](../guest/hello/src/bin/vt510.rs). Profile `DCPU32-ELF1` permits other microkernels with their own service numbers.
 
-## Обёртка SYS
+<a id="обёртка-sys"></a>
 
-`unsafe fn syscall(service, endpoint, words: [u32; 4]) -> Reply` принимает номер в EX, endpoint в A и сообщение в B, C, X, Y. Поля результата — знаковый `status` из EX, `endpoint` из A и четыре слова ответа. Гостевой код обязан выполнять требования конкретного сервиса к памяти, если передаёт адреса. SDK передаёт указатель на шесть слов нативной процедуре `__dcpu32_syscall`. Она загружает регистры, выполняет `SYS` и записывает ответ в тот же буфер. Остальные регистры сохраняет ядро.
+## SYS wrapper
 
-В приложении `hello` выбор `--upper` определяет адрес функции преобразования байта. Косвенный вызов работает через таблицу указателей в константных данных. Функция обрабатывает аргументы кусками через локальный буфер на стеке. Разделитель хранится в инициализированных записываемых данных. Счётчик напечатанных аргументов в BSS должен начинаться с нуля — от него зависит положение двоеточия. Модульный тест SDK проверяет чтение обычного, пустого и не-UTF-8 аргументов, границу индекса и версию блока:
+`unsafe fn syscall(service, endpoint, words: [u32; 4]) -> Reply` takes the number in EX, the endpoint in A, and the message in B, C, X, Y. The result fields are the signed `status` from EX, `endpoint` from A, and four response words. Guest code must satisfy the specific service's memory requirements if it passes addresses. The SDK passes a pointer to six words to the native procedure `__dcpu32_syscall`. It loads the registers, executes `SYS`, and writes the response to the same buffer. The remaining registers are preserved by the kernel.
+
+In the application `hello`, the choice of `--upper` determines the address of the byte conversion function. The indirect call works through a table of pointers in constant data. The function processes arguments in chunks via a local buffer on the stack. The separator is stored in initialized writable data. The counter of printed arguments in BSS must start at zero — the position of the colon depends on it. The SDK unit test checks reading of a normal, empty, and non-UTF-8 argument, the index boundary, and the block version:
 
 ```sh
 cargo test --manifest-path guest/Cargo.toml -p dcpu32-guest

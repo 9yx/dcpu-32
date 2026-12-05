@@ -1,33 +1,51 @@
-# Цветной экран VirtIO-GPU
+English · [Русский](virtio-gpu.ru.md)
 
-Видеокарта предоставляет один экран 2560×1440 и стандартные команды VirtIO-GPU 2D. Окно SDL3 запрашивает высокую плотность пикселей и сохраняет пропорции при изменении размера. Гостевой формат XRGB8888 кодирует 16 777 216 цветов. Каждый пиксель занимает четыре байта B, G, R, X.
+<a id="цветной-экран-virtio-gpu"></a>
 
-## Запуск
+# VirtIO-GPU color screen
 
-Подготовьте [гостевой Rust-компилятор](../os/README.md#первый-запуск) и SDL3. Из корня репозитория выполните:
+The video card provides one 2560×1440 screen and the standard VirtIO-GPU 2D commands. The SDL3 window requests high pixel density and preserves aspect ratio on resize. The guest XRGB8888 format encodes 16 777 216 colors. Each pixel occupies four bytes B, G, R, X.
+
+<a id="запуск"></a>
+
+## Running
+
+Prepare the [guest Rust compiler](../os/README.md#первый-запуск) and SDL3. From the repository root, run:
 
 ```sh
 make -C os virtio-gpu
 ```
 
-[Приложение на Rust](../os/user/src/bin/virtio-gpu-demo.rs) выводит восемь полос и голубой прямоугольник. Для проверки всех пикселей через загрузочный образ выполните `make -C os virtio-gpu-check`. Для совместного запуска с Hercules добавьте `--hgc` к команде эмулятора:
+The [Rust application](../os/user/src/bin/virtio-gpu-demo.rs) draws eight stripes and a cyan rectangle, then shows, moves and removes a red plane. To verify all pixels via the boot image, run `make -C os virtio-gpu-check`. To run together with Hercules, add `--hgc` to the emulator command:
 
 ```sh
 target/sdl3/release/dcpu32 run target/os/virtio-gpu.bin 18446744073709551615 \
   --ram-mib 64 --virtio-gpu --hgc --disk-ro target/os/virtio-gpu.ustar
 ```
 
-## Гостевой путь
+<a id="гостевой-путь"></a>
 
-1. Приложение вызывает `sysmem::Collection::create(Constraints::exact(XRGB8888, 2560, 1440, 1), GPU_SCANOUT)`. Клиент открывает `/dev/sysmem-gpu` через POSIX, читает параметры созданной коллекции и отображает её файл из `/dev/sysmem-buffers` через `mmap(MAP_SHARED)`.
-2. [Графическая служба 9P](../os/user/src/ninep/graphics.rs) выдаёт исключительную аренду и проверяет владельца буфера. Микроядро выделяет обнулённые DMA-страницы. Память кадра доступна приложению и устройству одновременно. Очереди дескрипторов доступны графическому драйверу.
-3. `write_range` обновляет отображённые пиксели. `present(0)` публикует кадр целиком, а `present_rect(0, x, y, width, height)` публикует прямоугольник в физических пикселях. Для прямоугольника протокол управляющего файла использует команду 4 и пять 32-битных слов little-endian в том же порядке.
-4. [Драйвер в графической службе](../os/user/src/bin/platform/virtio_gpu.rs) согласует VERSION_1, настраивает две разделённые очереди и привязывает страницы к ресурсу. При показе он отправляет TRANSFER_TO_HOST_2D и RESOURCE_FLUSH. [Модель](../crates/virtio-gpu/src/lib.rs) передаёт изменённую область [адаптеру SDL3](../src/virtio_monitor.rs). Расход на полное обновление — 14,06 МиБ данных на одну передачу, на полосу высотой 16 строк — 160 КиБ.
+## Guest path
 
-## Контракт платы
+1. The application calls `sysmem::Collection::create(Constraints::exact(XRGB8888, 2560, 1440, 1), GPU_SCANOUT)`. The client opens `/dev/sysmem-gpu` via POSIX, reads the parameters of the created collection and maps its file from `/dev/sysmem-buffers` via `mmap(MAP_SHARED)`.
+2. The [9P graphics service](../os/user/src/ninep/graphics.rs) grants an exclusive lease and verifies the buffer owner. The microkernel allocates zeroed DMA pages. The frame memory is accessible to the application and the device simultaneously. The descriptor queues are accessible to the graphics driver.
+3. `write_range` updates the mapped pixels. `present(0)` publishes the entire frame, and `present_rect(0, x, y, width, height)` publishes a rectangle in physical pixels. For the rectangle, the control file protocol uses the 4 command and five 32-bit words in little-endian in the same order.
+4. The [driver in the graphics service](../os/user/src/bin/platform/virtio_gpu.rs) negotiates VERSION_1, configures two split queues and binds the pages to the resource. When displaying, it sends TRANSFER_TO_HOST_2D and RESOURCE_FLUSH. The [model](../crates/virtio-gpu/src/lib.rs) passes the changed region to the [SDL3 adapter](../src/virtio_monitor.rs). The cost of a full update is 14,06 MiB of data per transfer; for a stripe 16 rows high, it is 160 KiB.
 
-MMIO v2 расположен по адресу `0xffff8000`, DeviceID равен 16. Очередь 0 принимает команды управления, очередь 1 обслуживает курсор. Базовый профиль реализует 2D, один выход, аппаратный курсор и обновление областей. Глубина каналов — 8 бит, поддержка VirGL/3D и EDID не объявляется. Прерывание завершения использует бит 6 контроллера и подтверждается через InterruptACK устройства. Драйвер этой платы ожидает синхронное завершение QueueNotify и подавляет уведомления о завершении.
+<a id="плоскости-наложения"></a>
 
-Для пользовательского драйвера плата проверяет каждое обращение DMA по физическому окну 48–64 МиБ. Микроядро резервирует окно из общего пула, отображает первую страницу только драйверу и разрешает предоставление страниц кадра через sysmem. Гостевой пример рассчитан на 64 МиБ RAM, загрузочный образ должен заканчиваться до начала окна. При работе в режиме супервизора отдельный драйвер может использовать физическую RAM платы.
+## Overlay planes
 
-[Спецификация OASIS VirtIO-GPU](https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/gpu/description.tex) · [HiDPI в SDL3](https://wiki.libsdl.org/SDL3/README-highdpi)
+The owner of the primary frame calls `frame.present_overlay(plane, &source, index, src, dst, size, opacity)`. `source` is its regular Sysmem XRGB8888 collection. `src` sets the crop rectangle up to 512×512, `dst` is the signed on-screen coordinates, `size` is the output size, and `opacity` is the opacity from 0 to 255. Calling `frame.hide_overlay(plane)` removes the plane. The graphics service copies only the crop into the shared DMA upload area, and the video card model scales it with nearest-neighbor and clips it to the screen. The four planes go in order of numbers 0–3, the cursor remains on top.
+
+Capability bit 23 and control command `0x5000` form the DCPU-32 extension. After the 24-byte header come 11 little-endian words. First the plane number and resource ID, then the source region and output region in the `x, y, width, height` format, and finally the opacity. A zero ID removes the plane. The device takes a snapshot of the resource region at the moment of the command, so the driver can free the resource immediately after the response. A repeated command updates one plane at a time. The original screen is restored from the last published primary frame. [Plane implementation](../crates/virtio-gpu/src/overlay.rs)
+
+<a id="контракт-платы"></a>
+
+## Board contract
+
+MMIO v2 is located at address `0xffff8000`, DeviceID is 16. Queue 0 accepts control commands, queue 1 services the cursor. The base profile implements 2D, one output, a hardware cursor and region updates. The channel depth is 8 bits; VirGL/3D support and EDID are not advertised. The completion interrupt uses controller bit 6 and is acknowledged via the device's InterruptACK. The driver of this board expects synchronous completion of QueueNotify and suppresses completion notifications.
+
+For a user driver, the board validates every DMA access against the physical window 48–64 MiB. The microkernel reserves the window from the shared pool, maps the first page only to the driver and allows frame pages to be provided via sysmem. The guest example is designed for 64 MiB of RAM; the boot image must end before the start of the window. When running in supervisor mode, a separate driver can use the board's physical RAM.
+
+[OASIS VirtIO-GPU specification](https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/gpu/description.tex) · [HiDPI in SDL3](https://wiki.libsdl.org/SDL3/README-highdpi)

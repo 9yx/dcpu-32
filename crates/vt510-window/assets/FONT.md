@@ -1,3 +1,5 @@
+English · [Русский](FONT.ru.md)
+
 # Misc Fixed 8×13
 
 The SDL terminal embeds the public-domain ISO 10646 bitmap font **Misc Fixed Medium 8×13**. The archive credits Markus Kuhn and the X11 font contributors. The BDF declares `Public domain font.  Share and enjoy.` [Unicode fonts and tools for X11](https://www.cl.cam.ac.uk/~mgk25/ucs-fonts.html) · [Original archive](https://www.cl.cam.ac.uk/~mgk25/download/ucs-fonts.tar.gz)

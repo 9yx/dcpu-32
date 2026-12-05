@@ -1,196 +1,222 @@
-# DCPU-32 • Спецификация платформы v1
+English · [Русский](platform.ru.md)
 
-Эта версия описывает однопроцессорную машину с побайтовой физической адресацией. Числа с префиксом `0x` шестнадцатеричные. Границы диапазонов включены. Правила исполнения инструкций, трансляции адресов, исключений и возврата в пользовательский режим задаёт ISA. Здесь определены наблюдаемые операции платы, с которыми может работать ядро ОС или драйвер.
+<a id="dcpu-32--спецификация-платформы-v1"></a>
 
-## Память и загрузка
+# DCPU-32 • Platform Specification v1
 
-| Физические адреса | Назначение |
+This version describes a single-processor machine with byte-addressable physical memory. Numbers prefixed with `0x` are hexadecimal. Range boundaries are inclusive. The ISA defines the rules for instruction execution, address translation, exceptions and return to user mode. This document defines the observable board operations that an OS kernel or driver can work with.
+
+<a id="память-и-загрузка"></a>
+
+## Memory and boot
+
+| Physical addresses | Purpose |
 | --- | --- |
-| `0x00000000 … RAM_BYTES−1` | Непрерывная RAM с чтением, записью и выборкой инструкций |
-| `RAM_BYTES … 0xfffdffff` | Необслуживаемый диапазон |
-| `0xfffe0000 … 0xfffeffff` | Видеопамять Hercules, если карта установлена |
-| `0xffff0000 … 0xffff0fff` | Информация о плате и контроллер прерываний, только K |
-| `0xffff1000 … 0xffff1fff` | Монотонный таймер, только K |
-| `0xffff2000 … 0xffff2fff` | Консоль UART |
-| `0xffff3000 … 0xffff3fff` | Блочное устройство PIO |
-| `0xffff4000 … 0xffff4fff` | Регистры Hercules, если карта установлена |
-| `0xffff5000 … 0xffff5fff` | Системный динамик |
-| `0xffff6000 … 0xffff6fff` | Источник энтропии хоста |
-| `0xffff7000 … 0xffff7fff` | Ethernet PIO, если устройство подключено |
-| `0xffff8000 … 0xffff8fff` | [VirtIO-GPU MMIO v2](virtio-gpu.md), чтение сигнатуры возвращает 0 при отсутствии карты |
-| `0xffff9000 … 0xffffffff` | Зарезервировано, обращения завершаются ошибкой шины |
+| `0x00000000 … RAM_BYTES−1` | Contiguous RAM with read, write and instruction fetch |
+| `RAM_BYTES … 0xfffdffff` | Unserviced range |
+| `0xfffe0000 … 0xfffeffff` | Hercules video memory, if the card is installed |
+| `0xffff0000 … 0xffff0fff` | Board information and interrupt controller, K only |
+| `0xffff1000 … 0xffff1fff` | Monotonic timer, K only |
+| `0xffff2000 … 0xffff2fff` | UART console |
+| `0xffff3000 … 0xffff3fff` | PIO block device |
+| `0xffff4000 … 0xffff4fff` | Hercules registers, if the card is installed |
+| `0xffff5000 … 0xffff5fff` | System speaker |
+| `0xffff6000 … 0xffff6fff` | Host entropy source |
+| `0xffff7000 … 0xffff7fff` | Ethernet PIO, if the device is connected |
+| `0xffff8000 … 0xffff8fff` | [VirtIO-GPU MMIO v2](virtio-gpu.md), reading the signature returns 0 when no card is present |
+| `0xffff9000 … 0xffffffff` | Reserved, accesses cause a bus error |
 
-`RAM_BYTES` кратно 4096, минимум 16 МиБ, максимум 1 ГиБ, по умолчанию 64 МиБ. Размер и наличие носителя фиксируются при включении. В RAM младший байт многобайтового значения лежит по наименьшему адресу. Пустая RAM и сброс устройств обеспечивают воспроизводимый старт.
+`RAM_BYTES` is a multiple of 4096, minimum 16 MiB, maximum 1 GiB, default 64 MiB. The size and presence of the medium are fixed at power-on. In RAM, the least significant byte of a multi-byte value is at the lowest address. Empty RAM and device reset provide a reproducible start.
 
-Загрузчик принимает плоский образ ядра как последовательность байтов. При холодном старте он проверяет, что образ помещается в RAM, обнуляет всю RAM, копирует байты образа с физического адреса 0 без перестановки и передаёт управление CPU. Слишком большой образ отвергается до запуска. Заголовок, таблица разделов, сигнатура и начальная запись на стеке не требуются. Загрузчик не читает диск. Ядро предоставляет начальную инструкцию по адресу 0 и при необходимости самостоятельно загружает файлы или другой образ с диска.
+The loader accepts a flat kernel image as a sequence of bytes. On cold start it checks that the image fits in RAM, zeroes all RAM, copies the image bytes from physical address 0 without reordering and transfers control to the CPU. An oversized image is rejected before launch. No header, partition table, signature or initial stack record is required. The loader does not read the disk. The kernel provides the initial instruction at address 0 and, if necessary, loads files or another image from the disk itself.
 
-CPU стартует в K, `PC=0`, внешние прерывания выключены (`STATUS.IE=0`), регистры общего назначения, указатель стека и изменяемые поля CSR обнулены. Плата сообщает свою версию через BOARD_VERSION. K использует прямые физические адреса. До использования стека ядро устанавливает собственный SP в RAM. Перед входом в U оно настраивает обработчик ловушек и таблицы страниц по ISA. Размер страницы 4096 байт. Пространство U всегда транслируется.
+The CPU starts in K, `PC=0`, external interrupts disabled (`STATUS.IE=0`), general-purpose registers, stack pointer and mutable CSR fields zeroed. The board reports its version via BOARD_VERSION. K uses direct physical addresses. Before using the stack, the kernel sets its own SP in RAM. Before entering U, it configures the trap handler and page tables per the ISA. The page size is 4096 bytes. The U space is always translated.
 
-### Контракт шины
+<a id="контракт-шины"></a>
 
-* Операция с RAM должна целиком помещаться в RAM. Ограничения выравнивания CPU определяет ISA. Обращения по несуществующим физическим адресам дают ошибку физического доступа.
-* На страницах устройств доступны только описанные регистры. Смещения отсчитываются в байтах от начала страницы. Одна транзакция с регистром читает или записывает целое выровненное 32-битное слово little-endian. Видеопамять Hercules принимает выровненные обращения на 8, 16 и 32 бита. Неверный размер, выравнивание, направление, смещение или уровень привилегий дают ошибку доступа. Ошибочная транзакция не меняет состояние устройства.
-* Выборка инструкций и физические обращения аппаратного обходчика таблиц разрешены только к RAM. Шина отклоняет запрос к MMIO до обращения к устройству. При недоступной странице самой таблицы CPU сообщает PageFetch, PageRead или PageWrite согласно исходной операции. При успешной трансляции на физическую страницу MMIO выборка даёт AccessFetch, если запись содержала X, иначе PageFetch. Выборка из K по физическому адресу MMIO даёт AccessFetch. Драйвер в U получает доступ к UART или диску только через явно выданную ядром непривилегированную **неисполняемую** страницу с нужным правом чтения или записи. Отображение исполняемой страницы на MMIO не даёт доступа к устройству из U. Страницы платы и таймера дополнительно проверяют режим K при каждом доступе.
-* Неиспользуемые биты регистров читаются нулями. При записи управляющего слова все неописанные биты должны быть нулевыми, иначе возникает ошибка доступа без частичного эффекта. Для регистров с битовой маской подтверждения запись нуля ничего не делает. Команды устройств синхронны. К моменту завершения инструкции гостю доступны и результат операции, и обусловленные ею уровни прерываний. Буферизации и переупорядочения MMIO нет.
+### Bus contract
 
-## Источник энтропии
+* A RAM operation must fit entirely within RAM. The CPU alignment constraints are defined by the ISA. Accesses to nonexistent physical addresses cause a physical access fault.
+* On device pages, only the described registers are available. Offsets are counted in bytes from the start of the page. A single transaction with a register reads or writes a whole aligned 32-bit little-endian word. Hercules video memory accepts aligned accesses of 8, 16 and 32 bits. An incorrect size, alignment, direction, offset or privilege level causes an access fault. A faulty transaction does not change device state.
+* Instruction fetch and physical accesses by the hardware page-table walker are permitted only to RAM. The bus rejects a request to MMIO before accessing the device. If the page of the table itself is unavailable, the CPU reports PageFetch, PageRead or PageWrite according to the original operation. If translation to an MMIO physical page succeeds, a fetch causes AccessFetch if the write contained X, otherwise PageFetch. A fetch from K by an MMIO physical address causes AccessFetch. A driver in U gains access to the UART or disk only through an explicitly granted unprivileged **non-executable** page with the required read or write permission. Mapping an executable page to MMIO does not give U access to the device. Board and timer pages additionally check K mode on every access.
+* Unused register bits read as zeros. When writing a control word, all undescribed bits must be zero, otherwise an access fault occurs with no partial effect. For registers with an acknowledge bitmask, writing zero does nothing. Device commands are synchronous. By the time the instruction completes, both the operation result and the interrupt levels it causes are available to the guest. There is no MMIO buffering or reordering.
 
-Выровненное 32-битное чтение с адреса `0xffff6000` возвращает три новых байта от криптографического генератора ОС хоста. Бит 31 равен единице при успехе, биты 23–0 содержат байты от младшего к старшему, биты 30–24 равны нулю. Нулевое слово обозначает отказ источника. Каждое чтение самостоятельно и расходует данные ровно один раз. Запись, обращение к иным смещениям и доступ меньшей ширины дают ошибку шины. Прерывания не используются.
+<a id="источник-энтропии"></a>
 
-Загрузчик отображает страницу только для чтения и без права исполнения в адресные пространства POSIX-службы и, при наличии, службы Hercules. Обычные приложения и служба архива не получают это отображение.
+## Entropy source
 
-## Внешние события и время
+An aligned 32-bit read from address `0xffff6000` returns three new bytes from the host OS cryptographic generator. Bit 31 is one on success, bits 23–0 contain the bytes from least to most significant, bits 30–24 are zero. A zero word indicates source failure. Each read is independent and consumes data exactly once. A write, access to other offsets and access of a smaller width cause a bus error. No interrupts are used.
 
-Внешняя среда передаёт плате упорядоченный поток событий `TICK(Δ)` и `RX(byte)`. Дельта времени — беззнаковое 64-битное число микросекунд. Событие применяется целиком на границе инструкций. Несколько событий обрабатываются в порядке предъявления до следующего опроса прерываний CPU. События не могут вклиниться между проверкой команды устройства и её побочными эффектами. Один шаг CPU сам по себе время не меняет.
+The loader maps the page read-only and non-executable into the address spaces of the POSIX service and, if present, the Hercules service. Ordinary applications and the archive service do not receive this mapping.
 
-Плата принимает события и когда CPU ожидает в `WFI`. После изменения внешнего уровня CPU повторно проверяет условие пробуждения по ISA. Адаптер реальных часов переводит время хоста в последовательность `TICK`, а ввод терминала — в `RX`. Для воспроизведения нужно сохранить значения, порядок событий и границы инструкций, на которых их предъявили. Так модель времени остаётся единой для тестов, интерактивного запуска и остановленного CPU.
+<a id="внешние-события-и-время"></a>
 
-## Плата и прерывания
+## External events and time
 
-База `0xffff0000`. В таблицах R означает чтение, W — запись.
+The external environment delivers to the board an ordered stream of events `TICK(Δ)` and `RX(byte)`. The time delta is an unsigned 64-bit number of microseconds. An event is applied in its entirety at an instruction boundary. Multiple events are processed in presentation order before the next CPU interrupt poll. Events cannot interleave between a device command check and its side effects. A single CPU step by itself does not change time.
 
-| Смещение | Регистр | Доступ | Значение |
+The board accepts events also when the CPU is waiting in `WFI`. After an external level change, the CPU re-checks the wake condition per the ISA. The real-time clock adapter converts host time into a sequence of `TICK`, and terminal input into `RX`. For reproduction, the values, the order of events, and the instruction boundaries at which they were presented must be saved. Thus the time model remains uniform for tests, interactive runs, and a halted CPU.
+
+<a id="плата-и-прерывания"></a>
+
+## Board and interrupts
+
+Base `0xffff0000`. In the tables, R means read, W means write.
+
+| Offset | Register | Access | Value |
 | --- | --- | --- | --- |
 | `0x00` | BOARD_VERSION | R | `1` |
-| `0x04` | RAM_BYTES | R | Размер физической RAM в байтах |
-| `0x08` | IRQ_RAW | R | Текущие уровни источников |
-| `0x0c` | IRQ_MASK | R/W | Бит `1` разрешает доставку соответствующего источника, сброс `0` |
-| `0x10` | IRQ_PENDING | R | `IRQ_RAW & IRQ_MASK`; значение совпадает с CSR `IP` |
-| `0x14` | IRQ_ACK | W | Единицы подтверждают выбранные источники |
+| `0x04` | RAM_BYTES | R | Size of physical RAM in bytes |
+| `0x08` | IRQ_RAW | R | Current source levels |
+| `0x0c` | IRQ_MASK | R/W | Bit `1` enables delivery of the corresponding source, reset `0` |
+| `0x10` | IRQ_PENDING | R | `IRQ_RAW & IRQ_MASK`; the value matches CSR `IP` |
+| `0x14` | IRQ_ACK | W | Ones acknowledge the selected sources |
 
-| Бит | Источник | Условие уровня | Эффект подтверждения IRQ_ACK |
+| Bit | Source | Level condition | Effect of IRQ_ACK acknowledgement |
 | --- | --- | --- | --- |
-| 0 | Таймер | TIMER_PENDING | Сбрасывает TIMER_PENDING |
-| 1 | UART | UART_IE и (RX_READY, OVERRUN, FRAME_ERROR или PARITY_ERROR) | Сбрасывает OVERRUN; байты остаются в очереди |
-| 2 | Диск | DISK_IE и DONE | Сбрасывает DONE; RESULT остаётся доступен |
-| 3 | Принтер Hercules | Карта установлена, после ACK принтера зафиксирован запрос при разрешённом IRQ | Снимает запрос принтера |
-| 5 | Ethernet | Установлены биты, общие для `IRQ_ENABLE` и `IRQ_STATUS` Ethernet | Сбрасывает `TX_DONE`; принятый кадр остаётся в буфере |
-| 6 | VirtIO-GPU | Неподтверждённое завершение в очереди при разрешённых уведомлениях | Уровень снимает запись InterruptACK в устройство |
+| 0 | Timer | TIMER_PENDING | Clears TIMER_PENDING |
+| 1 | UART | UART_IE and (RX_READY, OVERRUN, FRAME_ERROR or PARITY_ERROR) | Clears OVERRUN; bytes remain in the queue |
+| 2 | Disk | DISK_IE and DONE | Clears DONE; RESULT remains available |
+| 3 | Hercules printer | Card installed, after the printer ACK a request is latched with IRQ enabled | Clears the printer request |
+| 5 | Ethernet | Bits common to `IRQ_ENABLE` and `IRQ_STATUS` Ethernet are set | Clears `TX_DONE`; the received frame remains in the buffer |
+| 6 | VirtIO-GPU | Unacknowledged completion in the queue with notifications enabled | The level clears the InterruptACK record in the device |
 
-В IRQ_MASK и IRQ_ACK всегда допустимы биты `0x7`. Установленная Hercules добавляет бит `0x8`, подключённый Ethernet — `0x20`, VirtIO-GPU — `0x40`. Для источников 0–5 подтверждение действует на источник даже при нулевом бите IRQ_MASK и совпадает с локальным подтверждением устройства. Чтение регистров контроллера побочных эффектов не имеет. При нулевом IE процессора регистр IP по-прежнему показывает разрешённые платой запросы. При ненулевом IP контроллер выставляет общую линию внешнего прерывания, которую CPU принимает по правилам ISA. Вход в обработчик не подтверждает источник. Одновременные запросы видны в одной маске, порядок обслуживания выбирает ОС. Для передачи события пользовательскому драйверу ядро может временно замаскировать его источник до опустошения очереди или чтения результата.
+In IRQ_MASK and IRQ_ACK, bits `0x7` are always allowed. An installed Hercules adds bit `0x8`, a connected Ethernet adds `0x20`, VirtIO-GPU adds `0x40`. For sources 0–5, acknowledgement acts on the source even when the IRQ_MASK bit is zero and matches the device's local acknowledgement. Reading the controller registers has no side effects. When the processor IE is zero, the IP register still shows the requests enabled by the board. When IP is nonzero, the controller asserts the common external interrupt line, which the CPU accepts per the ISA rules. Entering the handler does not acknowledge the source. Simultaneous requests are visible in a single mask; the OS chooses the service order. To deliver an event to a user driver, the kernel may temporarily mask its source until the queue is drained or the result is read.
 
 ## Ethernet PIO
 
-База `0xffff7000`. Устройство принимает и передаёт Ethernet-кадры от 14 до 1514 байт, включая заголовок и без FCS. На каждое направление выделен один буфер. Регистры и буферы используют выровненные 32-битные операции little-endian. Первый байт кадра лежит в младших битах первого слова.
+Base `0xffff7000`. The device receives and transmits Ethernet frames from 14 to 1514 bytes, including the header and without FCS. One buffer is allocated per direction. Registers and buffers use aligned 32-bit little-endian operations. The first byte of the frame lies in the low bits of the first word.
 
-| Смещение | Регистр | Доступ | Значение |
+| Offset | Register | Access | Value |
 | --- | --- | --- | --- |
 | `0x000` | VERSION | R | `1` |
-| `0x004` | RX_LENGTH | R | Размер кадра или `0`, когда буфер свободен |
-| `0x008` | RX_RELEASE | W | `1` освобождает буфер |
-| `0x00c` | TX_LENGTH | R | Размер кадра в передаче или `0`, когда буфер свободен |
-| `0x010` | TX_SUBMIT | W | Передаёт кадр указанного размера из свободного буфера и сбрасывает предыдущий `TX_DONE` |
-| `0x014` | IRQ_ENABLE | R/W | Бит 0 разрешает IRQ от `RX_PENDING`, бит 1 — от `TX_DONE` |
-| `0x018` | IRQ_STATUS | R/W | Бит 0 показывает наличие кадра, бит 1 — завершение передачи. Запись `2` сбрасывает завершение |
-| `0x100 … 0x6fc` | RX_DATA | R | Слова кадра вплоть до его последнего байта. Хвост последнего слова заполнен нулями |
-| `0x800 … 0xdfc` | TX_DATA | W | Запись разрешена, пока `TX_LENGTH` равен нулю |
+| `0x004` | RX_LENGTH | R | Frame size, or `0` when the buffer is free |
+| `0x008` | RX_RELEASE | W | `1` frees the buffer |
+| `0x00c` | TX_LENGTH | R | Size of the frame being transmitted, or `0` when the buffer is free |
+| `0x010` | TX_SUBMIT | W | Transmits a frame of the specified size from the free buffer and clears the previous `TX_DONE` |
+| `0x014` | IRQ_ENABLE | R/W | Bit 0 enables the IRQ from `RX_PENDING`, bit 1 — from `TX_DONE` |
+| `0x018` | IRQ_STATUS | R/W | Bit 0 shows the presence of a frame, bit 1 — transmission completion. Writing `2` clears completion |
+| `0x100 … 0x6fc` | RX_DATA | R | Frame words up to its last byte. The tail of the last word is zero-filled |
+| `0x800 … 0xdfc` | TX_DATA | W | Writing is allowed while `TX_LENGTH` is zero |
 
-После `TX_SUBMIT` буфер закрыт для записи, пока хостовый транспорт не заберёт кадр. В этот момент `TX_LENGTH` становится нулём и устанавливается `TX_DONE`. Этот бит означает, что буфер снова свободен. Хост передаёт входные кадры на границах инструкций. Пока RX занят, кадр остаётся в очереди транспорта. Переполнение очереди транспорта может привести к потере кадров.
+After `TX_SUBMIT`, the buffer is closed for writing until the host transport takes the frame. At that moment `TX_LENGTH` becomes zero and `TX_DONE` is set. This bit means the buffer is free again. The host delivers incoming frames at instruction boundaries. While RX is busy, the frame remains in the transport queue. Overflow of the transport queue may cause frame loss.
 
-`dcpu32 run IMAGE --ethernet LOCAL_ADDR PEER_ADDR` устанавливает порт и подключает UDP по числовым адресам `IP:PORT` или `[IPv6]:PORT`. Одна дейтаграмма содержит один Ethernet-кадр. Размер проверяется до публикации кадра в MMIO. При запуске двух экземпляров поменяйте их локальный адрес и адрес узла местами. Живой порт использует часы хоста и доступен в режиме `run` без `--events`.
+`dcpu32 run IMAGE --ethernet LOCAL_ADDR PEER_ADDR` sets the port and connects UDP by numeric addresses `IP:PORT` or `[IPv6]:PORT`. One datagram contains one Ethernet frame. The size is checked before the frame is published to MMIO. When running two instances, swap their local address and peer address. A live port uses the host clock and is available in `run` mode without `--events`.
 
-Для гостевой ОС следующий слой — пользовательская сетевая служба с доступом к странице Ethernet и событию IRQ. Она ведёт IP-состояние и экспортирует сетевые сеансы через 9P. POSIX-служба обращается к этому экспорту при обслуживании сокетов. [Распределение ответственности в ОС](../os/9p.md#диалект-и-границы)
+For the guest OS, the next layer is a user-space network service with access to the Ethernet page and the IRQ event. It maintains IP state and exports network sessions via 9P. The POSIX service accesses this export when servicing sockets. [Distribution of responsibilities in the OS](../os/9p.md#диалект-и-границы)
 
-## Таймер
+<a id="таймер"></a>
 
-База `0xffff1000`. Внутренний счётчик NOW имеет 64 бита, единица — микросекунда, начальное значение 0. Для каждого `TICK(Δ)` выполняется `NOW := (NOW + Δ) mod 2^64`. Таймер одноразовый. Пока он взведён, хранится оставшееся время до истечения.
+## Timer
 
-| Смещение | Регистр | Доступ | Семантика |
+Base `0xffff1000`. The internal counter NOW has 64 bits, the unit is a microsecond, the initial value is 0. For each `TICK(Δ)`, `NOW := (NOW + Δ) mod 2^64` is performed. The timer is one-shot. While it is armed, the remaining time until expiration is stored.
+
+| Offset | Register | Access | Semantics |
 | --- | --- | --- | --- |
-| `0x00` | NOW_LO | R | Сохраняет старшие 32 бита текущего NOW во внутреннем снимке и возвращает младшие |
-| `0x04` | NOW_HI | R | Возвращает старшие биты последнего снимка, до первого чтения NOW_LO равно 0 |
-| `0x08` | DELAY_LO | R/W | Младшие 32 бита программируемой задержки |
-| `0x0c` | DELAY_HI | R/W | Старшие 32 бита программируемой задержки |
-| `0x10` | TIMER_CMD | W | `1` — взвести, `2` — отменить, `3` — подтвердить; остальные значения дают ошибку доступа |
-| `0x14` | TIMER_STATUS | R | Бит 0 ARMED, бит 1 TIMER_PENDING |
-| `0x18` | EPOCH_LO | R | Младшие 32 бита начального времени Unix в микросекундах |
-| `0x1c` | EPOCH_HI | R | Старшие 32 бита того же значения |
+| `0x00` | NOW_LO | R | Saves the high 32 bits of the current NOW into an internal snapshot and returns the low bits |
+| `0x04` | NOW_HI | R | Returns the high bits of the last snapshot; before the first read of NOW_LO it equals 0 |
+| `0x08` | DELAY_LO | R/W | Low 32 bits of the programmable delay |
+| `0x0c` | DELAY_HI | R/W | High 32 bits of the programmable delay |
+| `0x10` | TIMER_CMD | W | `1` — arm, `2` — cancel, `3` — acknowledge; other values give an access error |
+| `0x14` | TIMER_STATUS | R | Bit 0 ARMED, bit 1 TIMER_PENDING |
+| `0x18` | EPOCH_LO | R | Low 32 bits of the initial Unix time in microseconds |
+| `0x1c` | EPOCH_HI | R | High 32 bits of the same value |
 
-Адаптер запуска задаёт EPOCH один раз перед первой инструкцией. Оба слова постоянны на протяжении запуска. Они читаются независимо, без защёлки. По умолчанию EPOCH равен нулю, а `--rtc-us` задаёт точное значение для запуска и трассировки. В режимах с тиками от часов хоста без явной отметки адаптер берёт начальное время из системных часов хоста. Для воспроизведения такого запуска сохраните начальное значение EPOCH вместе с событиями. События `TICK` по-прежнему меняют счётчик NOW и таймер прерываний.
+The launch adapter sets EPOCH once before the first instruction. Both words are constant throughout the run. They are read independently, without latching. By default EPOCH is zero, and `--rtc-us` sets the exact value for the run and trace. In modes with host-clock ticks without an explicit mark, the adapter takes the initial time from the host system clock. To reproduce such a run, save the initial EPOCH value together with the events. Events `TICK` still change the NOW counter and the interrupt timer.
 
-После сброса поля таймера прерываний нулевые. Сначала программируются обе половины DELAY, затем запись команды 1 атомарно сбрасывает прежний TIMER_PENDING и заменяет оставшееся время значением DELAY. При нулевой задержке флаг TIMER_PENDING устанавливается сразу, ARMED равен 0. Ненулевая задержка взводит таймер. Последующие записи в DELAY меняют только значение для следующего взведения.
+After reset, the interrupt timer fields are zero. First both halves of DELAY are programmed, then a write of command 1 atomically clears the previous TIMER_PENDING and replaces the remaining time with the DELAY value. With a zero delay, the TIMER_PENDING flag is set immediately, ARMED equals 0. A nonzero delay arms the timer. Subsequent writes to DELAY change only the value for the next arming.
 
-Если `Δ < остаток`, то `TICK` уменьшает остаток на Δ. При `Δ ≥ остаток` таймер снимается со взвода и выставляет TIMER_PENDING. Правило сравнивает длительности и действует также при переходе NOW через ноль. Команда отмены снимает ARMED и сбрасывает TIMER_PENDING; подтверждение снимает только TIMER_PENDING. Последующие тики не повторяют истёкший однократный запрос.
+If `Δ < остаток`, then `TICK` decreases the remainder by Δ. When `Δ ≥ остаток`, the timer is disarmed and TIMER_PENDING is set. The rule compares durations and also applies when NOW crosses zero. The cancel command clears ARMED and resets TIMER_PENDING; acknowledgement clears only TIMER_PENDING. Subsequent ticks do not repeat an expired one-shot request.
 
-## Системный динамик
+<a id="системный-динамик"></a>
 
-База `0xffff5000`. Устройство принимает последовательности из одного или двух прямоугольных тонов. Для каждого тона биты 0–15 хранят ненулевой делитель частоты 1 193 182 Гц, биты 16–23 хранят ненулевую длительность в миллисекундах, остальные биты равны нулю.
+## System speaker
 
-| Смещение | Доступ | Семантика |
+Base `0xffff5000`. The device accepts sequences of one or two square-wave tones. For each tone, bits 0–15 hold a nonzero frequency divisor 1 193 182 Hz, bits 16–23 hold a nonzero duration in milliseconds, the remaining bits are zero.
+
+| Offset | Access | Semantics |
 | --- | --- | --- |
-| `0x00` | R/W | Чтение возвращает 1 при наличии места в очереди и 0 при заполнении. Запись задаёт первый тон |
-| `0x04` | W | Ставит первый и второй тоны в очередь одной последовательностью. Ноль обозначает последовательность из одного тона |
+| `0x00` | R/W | A read returns 1 when there is room in the queue and 0 when full. A write sets the first tone |
+| `0x04` | W | Enqueues the first and second tones as one sequence. Zero denotes a single-tone sequence |
 
-Очередь вмещает 16 последовательностей. Запись второго слова без первого, неверные поля и запись команды в полную очередь дают ошибку шины без добавления последовательности. Устройство доступно драйверу через выделенную страницу MMIO и не генерирует прерывания. Адаптер хоста забирает последовательности в порядке записи. Монитор `--hgc` воспроизводит их через SDL3. [Модель динамика](../crates/adapters/src/speaker.rs)
+The queue holds 16 sequences. Writing the second word without the first, invalid fields, and writing a command to a full queue give a bus error without adding the sequence. The device is available to the driver via a dedicated MMIO page and does not generate interrupts. The host adapter takes sequences in write order. The monitor `--hgc` plays them via SDL3. [Speaker model](../crates/adapters/src/speaker.rs)
 
-## Консоль UART
+<a id="консоль-uart"></a>
 
-К UART можно подключить [терминал DEC VT510](vt510.md). Выбор интерфейса хоста сохраняет регистры платы и формат обмена гостя.
+## UART console
 
-База `0xffff2000`. Консоль передаёт октеты без перекодирования, эха или обработки конца строки. При сбросе выбран формат 8N1 и делитель 12. При изменении разрядности UART сохраняет только выбранные младшие биты данных. Сброс создаёт пустую FIFO ввода ёмкостью 256 байт, UART_IE и OVERRUN равны 0.
+A [DEC VT510 terminal](vt510.md) can be connected to the UART. The choice of host interface preserves the board registers and the guest's exchange format.
 
-| Смещение | Регистр | Доступ | Семантика |
+Base `0xffff2000`. The console transmits octets without recoding, echo, or end-of-line processing. On reset, the 8N1 format and divisor 12 are selected. When the UART word width changes, only the selected low data bits are preserved. Reset creates an empty input FIFO with a capacity of 256 bytes; UART_IE and OVERRUN are 0.
+
+| Offset | Register | Access | Semantics |
 | --- | --- | --- | --- |
-| `0x00` | RX_DATA | R | Извлекает старейший байт в младших 8 битах. На пустой очереди возвращает `0xffffffff` |
-| `0x04` | TX_DATA | W | Передаёт один байт со значением `0..255` выходному адаптеру, более высокие биты должны быть нулевыми |
-| `0x08` | UART_STATUS | R | Бит 0 RX_READY, бит 1 TX_READY (всегда 1), бит 2 OVERRUN, бит 3 FRAME_ERROR, бит 4 PARITY_ERROR |
-| `0x0c` | UART_IE | R/W | Бит 0 разрешает сигнал IRQ от UART |
-| `0x10` | UART_ACK | W | Запись бита 0 сбрасывает OVERRUN, бита 1 сбрасывает FRAME_ERROR, бита 2 сбрасывает PARITY_ERROR |
-| `0x14` | UART_BREAK | R/W | Бит 0 задаёт состояние BREAK на выходе. После сброса равен 0 |
-| `0x18` | UART_MODEM_OUTPUT | R/W | Бит 0 задаёт DTR, бит 1 задаёт RTS. После сброса оба равны 0 |
-| `0x1c` | UART_MODEM_STATUS | R | Биты 4–7 показывают CTS, DSR, RI и DCD. Биты 0–3 фиксируют переходы соответствующих линий. Для RI фиксируется спадающий фронт. Бит 8 фиксирует входящий BREAK. Чтение сбрасывает признаки переходов и входящего BREAK, сохраняя уровни линий |
-| `0x20` | UART_RX_COUNT | R | 32-битный циклический счётчик байтов, принятых в FIFO с момента сброса |
-| `0x24` | UART_MODEM_INPUT | R | Уровни CTS, DSR, RI и DCD в битах 4–7. Чтение сохраняет накопленные переходы |
-| `0x28` | UART_CONFIG | R/W | Биты 0–5 содержат формат кадра 8250, биты 8–23 содержат ненулевой делитель 115200 Гц. Разрядность применяется к байтам RX/TX |
+| `0x00` | RX_DATA | R | Extracts the oldest byte in the low 8 bits. On an empty queue returns `0xffffffff` |
+| `0x04` | TX_DATA | W | Transmits one byte with the value `0..255` to the output adapter; higher bits must be zero |
+| `0x08` | UART_STATUS | R | Bit 0 RX_READY, bit 1 TX_READY (always 1), bit 2 OVERRUN, bit 3 FRAME_ERROR, bit 4 PARITY_ERROR |
+| `0x0c` | UART_IE | R/W | Bit 0 enables the IRQ signal from the UART |
+| `0x10` | UART_ACK | W | Writing bit 0 clears OVERRUN, bit 1 clears FRAME_ERROR, bit 2 clears PARITY_ERROR |
+| `0x14` | UART_BREAK | R/W | Bit 0 sets the BREAK state on the output. After reset it equals 0 |
+| `0x18` | UART_MODEM_OUTPUT | R/W | Bit 0 sets DTR, bit 1 sets RTS. After reset both equal 0 |
+| `0x1c` | UART_MODEM_STATUS | R | Bits 4–7 show CTS, DSR, RI and DCD. Bits 0–3 latch transitions of the corresponding lines. For RI, a falling edge is latched. Bit 8 latches an incoming BREAK. A read clears the transition and incoming BREAK flags while preserving the line levels |
+| `0x20` | UART_RX_COUNT | R | 32-bit cyclic counter of bytes received into the FIFO since reset |
+| `0x24` | UART_MODEM_INPUT | R | Levels of CTS, DSR, RI and DCD in bits 4–7. A read preserves the accumulated transitions |
+| `0x28` | UART_CONFIG | R/W | Bits 0–5 contain the frame format 8250, bits 8–23 contain a nonzero divisor 115200 Hz. The word width applies to RX/TX bytes |
 
-Каждое событие RX добавляет байт в хвост очереди. При полном буфере **новый** байт теряется, OVERRUN устанавливается и сохраняется до подтверждения. RX_READY означает непустую очередь. Чтение последнего байта снимает RX_READY. Пока входные данные остаются в очереди, подтверждение не снимает RX_READY и линия остаётся активной при включённом UART_IE. Каждая успешная запись TX немедленно порождает одно упорядоченное событие вывода. Полученное значение `0xff` отличается от признака пустой очереди. Адаптер может передать плате уже снятые отсчёты кадра через `receive_uart_frame`. Плата проверяет бит чётности и первый стоп-бит по UART_CONFIG. Отсчёты полностью низкого кадра дают событие BREAK. При передаче `take_uart_output` возвращает кадры с битами, делителем и длительностью в половинах битового интервала, а также переходы BREAK. Обычная консоль извлекает из той же очереди байты через `take_output`.
+Each RX event appends a byte to the tail of the queue. When the buffer is full, the **new** byte is lost, OVERRUN is set and remains until acknowledged. RX_READY means the queue is non-empty. Reading the last byte clears RX_READY. While input data remains in the queue, acknowledgement does not clear RX_READY and the line remains active when UART_IE is enabled. Each successful TX write immediately produces one ordered output event. The received value `0xff` is distinct from the empty-queue indicator. The adapter may deliver already-sampled frame samples to the board via `receive_uart_frame`. The board checks the parity bit and the first stop bit according to UART_CONFIG. Samples of a fully low frame produce a BREAK event. On transmission, `take_uart_output` returns frames with the bits, divisor and duration in half-bit-interval units, as well as BREAK transitions. The ordinary console extracts bytes from the same queue via `take_output`.
 
-## Блочный диск PIO
+<a id="блочный-диск-pio"></a>
 
-База `0xffff3000`. Плата имеет один слот для носителя. Носитель представляет собой последовательность секторов по 512 байт с 64-битной адресацией. Образ с неполным последним сектором и пустой образ отвергаются при подключении. Отсутствующий носитель имеет ёмкость 0. Конфигурация допускает носитель только для чтения. Горячая замена в v1 не определена.
+## PIO block disk
 
-| Смещение | Регистр | Доступ | Семантика |
+Base `0xffff3000`. The board has one media slot. The media is a sequence of sectors of 512 bytes with 64-bit addressing. An image with an incomplete last sector and an empty image are rejected on attach. Absent media has a capacity of 0. The configuration allows read-only media. Hot swap is not defined in v1.
+
+| Offset | Register | Access | Semantics |
 | --- | --- | --- | --- |
-| `0x00` | CAPACITY_LO | R | Младшие 32 бита числа доступных секторов |
-| `0x04` | LBA_LO | R/W | Младшие 32 бита номера сектора для следующей команды |
-| `0x08` | DISK_CMD | W | `1` READ, `2` WRITE, `3` FLUSH. Прочие значения дают ошибку доступа |
-| `0x0c` | DISK_STATUS | R | Бит 0 PRESENT, бит 1 READ_ONLY, бит 2 DONE |
-| `0x10` | RESULT | R | Результат последней принятой команды |
-| `0x14` | DISK_IE | R/W | Бит 0 разрешает сигнал IRQ от диска |
-| `0x18` | DISK_ACK | W | Запись бита 0 снимает DONE |
-| `0x1c` | CAPACITY_HI | R | Старшие 32 бита числа доступных секторов |
-| `0x20` | LBA_HI | R/W | Старшие 32 бита номера сектора для следующей команды |
-| `0x200 … 0x3fc` | DATA[0..127] | R/W | Буфер сектора, каждое выровненное слово содержит четыре байта в little-endian |
+| `0x00` | CAPACITY_LO | R | Low 32 bits of the number of available sectors |
+| `0x04` | LBA_LO | R/W | Low 32 bits of the sector number for the next command |
+| `0x08` | DISK_CMD | W | `1` READ, `2` WRITE, `3` FLUSH. Other values give an access error |
+| `0x0c` | DISK_STATUS | R | Bit 0 PRESENT, bit 1 READ_ONLY, bit 2 DONE |
+| `0x10` | RESULT | R | Result of the last accepted command |
+| `0x14` | DISK_IE | R/W | Bit 0 enables the IRQ signal from the disk |
+| `0x18` | DISK_ACK | W | Writing bit 0 clears DONE |
+| `0x1c` | CAPACITY_HI | R | High 32 bits of the number of available sectors |
+| `0x20` | LBA_HI | R/W | High 32 bits of the sector number for the next command |
+| `0x200 … 0x3fc` | DATA[0..127] | R/W | Sector buffer, each aligned word contains four bytes in little-endian |
 
-При сбросе LBA, DONE, DISK_IE, RESULT и все 128 слов буфера равны 0. PRESENT и READ_ONLY описывают подключённый носитель; у пустого слота оба равны 0. Чтение и запись окна DATA не перемещают внутреннего курсора. Буфер доступен независимо от DONE. Устройство не обращается к RAM гостя.
+On reset, LBA, DONE, DISK_IE, RESULT and all 128 buffer words are 0. PRESENT and READ_ONLY describe the attached medium; for an empty slot both are 0. Reading and writing the DATA window does not move the internal cursor. The buffer is accessible regardless of DONE. The device does not access guest RAM.
 
-Допустимую команду можно подать после сброса или после подтверждения предыдущей. Если DONE ещё установлен, запись DISK_CMD даёт ошибку доступа без каких-либо изменений. При приёме команды диск фиксирует LBA и выполняет одну операцию целиком. Результат вычисляется в следующем порядке.
+A valid command can be issued after reset or after acknowledging the previous one. If DONE is still set, writing DISK_CMD yields an access error with no changes. On accepting a command, the disk latches the LBA and performs one operation in full. The result is computed in the following order.
 
-1. При пустом слоте RESULT = 1 (нет носителя).
-2. Для READ и WRITE при `LBA ≥ CAPACITY` RESULT = 2 (сектор вне диапазона).
-3. Для WRITE в носитель только для чтения RESULT = 3 (защита записи).
-4. При синхронном отказе адаптера носителя RESULT = 4 (ошибка ввода-вывода).
-5. При успехе READ заменяет все 512 байт окна содержимым сектора, WRITE заменяет все 512 байт сектора содержимым окна, FLUSH завершает сохранение предыдущих записей на носитель. RESULT = 0.
+1. For an empty slot, RESULT = 1 (no medium).
+2. For READ and WRITE with `LBA ≥ CAPACITY`, RESULT = 2 (sector out of range).
+3. For WRITE to a read-only medium, RESULT = 3 (write protection).
+4. On a synchronous failure of the medium adapter, RESULT = 4 (I/O error).
+5. On success, READ replaces all 512 bytes of the window with the sector contents, WRITE replaces all 512 bytes of the sector with the window contents, FLUSH completes persisting previous writes to the medium. RESULT = 0.
 
-По окончании любой принятой команды DONE устанавливается вместе с RESULT, вне зависимости от DISK_IE. При ошибке буфер и видимое гостю содержимое носителя сохраняются. Адаптер обеспечивает атомарность сектора на уровне запущенной машины. На файловом носителе FLUSH записывает накопленные секторы и вызывает `sync_data`. Долговечность при аварии зависит от хоста и его носителя. Подтверждение не стирает результат, окно или LBA. Установка DISK_IE при уже установленном DONE немедленно поднимает линию источника.
+At the end of any accepted command, DONE is set together with RESULT, regardless of DISK_IE. On error, the buffer and the medium contents visible to the guest are preserved. The adapter ensures sector atomicity at the level of the running machine. On a file-backed medium, FLUSH writes the accumulated sectors and calls `sync_data`. Crash durability depends on the host and its medium. Acknowledgment does not clear the result, the window or the LBA. Setting DISK_IE while DONE is already set immediately raises the source line.
 
-## Видеокарта Hercules
+<a id="видеокарта-hercules"></a>
 
-Карта устанавливается при включении. Регистры, окно VRAM, управление развёрткой и параллельный порт описаны в [контракте Hercules GB101](hgc.md). Прерывание платы использует бит 3. Развёртка и подтверждение принтера зависят от событий `TICK`.
+## Hercules video card
 
-## Контрольные последовательности
+The card is installed at power-on. The registers, VRAM window, scanout control and parallel port are described in the [Hercules GB101 contract](hgc.md). The board interrupt uses bit 3. Scanout and printer acknowledgment depend on `TICK` events.
 
-Начальное состояние — холодный старт, кроме явно указанного продолжения предыдущей последовательности. Все транзакции ниже выполняются в K выровненными словами, если режим или размер не указан явно.
+<a id="контрольные-последовательности"></a>
 
-| Ввод и действия | Ожидаемый результат |
+## Test sequences
+
+The initial state is a cold start, except where continuation of the previous sequence is explicitly stated. All transactions below are performed in K aligned words unless the mode or size is explicitly stated.
+
+| Input and actions | Expected result |
 | --- | --- |
-| RAM по умолчанию; образ начинается байтами `12 34 56 78`, остаток RAM пуст | До первого шага PC=0, слово RAM[0]=`0x78563412`, RAM_BYTES=`0x04000000`, IRQ_PENDING=0 |
-| Записать IRQ_MASK=1, DELAY_LO=2 и TIMER_CMD=1; подать TICK(1), затем TICK(1) | После первого тика STATUS таймера равен 1, IP=0. После второго STATUS=2, IP=1 даже при STATUS.IE процессора, равном 0. Запись IRQ_ACK=1 даёт STATUS=0, IP=0 |
-| Подать TICK(`0xffffffff`), прочесть NOW_LO, подать TICK(1), прочесть NOW_HI, затем снова NOW_LO и NOW_HI | Чтения возвращают `0xffffffff, 0, 0, 1`. Младшая и старшая части каждой пары относятся к одному снимку |
-| IRQ_MASK=2, UART_IE=1, подать RX(0), RX(255); записать IRQ_ACK=2, затем трижды прочесть RX_DATA | IP остаётся 2 после подтверждения и первого чтения; значения чтений `0, 255, 0xffffffff`. После второго чтения IP=0. Запись TX_DATA=65 порождает один байт `0x41` |
-| Подать 256 раз RX(7), затем RX(8); прочитать UART_STATUS, подтвердить UART_ACK=1, прочитать UART_STATUS | Значения 7 и 3. В очереди сохранены все 256 байтов `7` |
-| Носитель RW из одного нулевого сектора. IRQ_MASK=4, DISK_IE=1, DATA[0]=`0x44332211`, DISK_CMD=2 | RESULT=0, DISK_STATUS=5, IP=4. Повторная команда до подтверждения даёт ошибку доступа. После DISK_ACK=1 изменить DATA[0]=0 и дать READ с LBA=0; DATA[0]=`0x44332211`, IP=4 |
-| После предыдущей READ подтвердить запрос, задать LBA=1 и дать READ | RESULT=2, DONE=1, DATA[0] всё ещё `0x44332211` |
-| Без носителя дать READ | CAPACITY=0, RESULT=1, DISK_STATUS=4 |
-| Отобразить в U страницу UART как RW без X; подать RX(42); выполнить байтовое чтение RX_DATA, затем выровненное 32-битное чтение | Первое обращение даёт ошибку без извлечения; второе возвращает 42. Попытка выборки инструкции с физической страницы UART всегда даёт ошибку |
-| В U попытаться записать IRQ_MASK=7 через пользовательское RW-отображение контроллера | Ошибка доступа, IRQ_MASK остаётся 0 |
+| Default RAM; the image begins with the bytes `12 34 56 78`, the rest of RAM is empty | Before the first step, PC=0, RAM word[0]=`0x78563412`, RAM_BYTES=`0x04000000`, IRQ_PENDING=0 |
+| Write IRQ_MASK=1, DELAY_LO=2 and TIMER_CMD=1; deliver TICK(1), then TICK(1) | After the first tick, the timer STATUS is 1, IP=0. After the second, STATUS=2, IP=1 even with the processor STATUS.IE equal to 0. Writing IRQ_ACK=1 gives STATUS=0, IP=0 |
+| Deliver TICK(`0xffffffff`), read NOW_LO, deliver TICK(1), read NOW_HI, then NOW_LO and NOW_HI again | The reads return `0xffffffff, 0, 0, 1`. The low and high parts of each pair belong to the same snapshot |
+| IRQ_MASK=2, UART_IE=1, deliver RX(0), RX(255); write IRQ_ACK=2, then read RX_DATA three times | IP remains 2 after the acknowledgment and the first read; the read values are `0, 255, 0xffffffff`. After the second read, IP=0. Writing TX_DATA=65 produces one byte `0x41` |
+| Deliver 256 times RX(7), then RX(8); read UART_STATUS, acknowledge UART_ACK=1, read UART_STATUS | The values are 7 and 3. All 256 bytes `7` are retained in the queue |
+| RW medium of one zero sector. IRQ_MASK=4, DISK_IE=1, DATA[0]=`0x44332211`, DISK_CMD=2 | RESULT=0, DISK_STATUS=5, IP=4. A repeated command before acknowledgment yields an access error. After DISK_ACK=1, change DATA[0]=0 and issue READ with LBA=0; DATA[0]=`0x44332211`, IP=4 |
+| After the previous READ, acknowledge the request, set LBA=1 and issue READ | RESULT=2, DONE=1, DATA[0] is still `0x44332211` |
+| With no medium, issue READ | CAPACITY=0, RESULT=1, DISK_STATUS=4 |
+| Map the UART page in U as RW without X; deliver RX(42); perform a byte read of RX_DATA, then an aligned 32-bit read | The first access yields an error without extracting; the second returns 42. An attempt to fetch an instruction from the UART physical page always yields an error |
+| In U, attempt to write IRQ_MASK=7 through a user RW mapping of the controller | Access error, IRQ_MASK remains 0 |

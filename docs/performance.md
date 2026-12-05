@@ -1,38 +1,50 @@
-# Измерения эмулятора DCPU-32
+English · [Русский](performance.ru.md)
 
-Один запуск каждого сценария исполняет гостевой машинный код в U с трансляцией страниц и обращается к физической плате через порт шины. Для завершения теста программа выполняет SYS, а его обработчик в K — HALT. Оба действия входят в число команд. Один экземпляр машины обслуживает весь измеряемый прогон. Исходные тексты гостевых программ, обработчиков и начальные регистры находятся в [стенде](../benches/performance.rs).
+<a id="измерения-эмулятора-dcpu-32"></a>
 
-## Воспроизведение
+# DCPU-32 emulator measurements
 
-Требуются Cargo и rustc. Для воспроизведения привязки к CPU 0 на Linux можно использовать следующие команды.
+A single run of each scenario executes guest machine code in U with page translation and accesses the physical board through the bus port. To finish the test, the program executes SYS, and its handler in K — HALT. Both actions are among the commands. One machine instance serves the entire measured run. The source texts of the guest programs, the handlers and the initial registers are in the [bench](../benches/performance.rs).
+
+<a id="воспроизведение"></a>
+
+## Reproduction
+
+Cargo and rustc are required. To reproduce the binding to CPU 0 on Linux, the following commands can be used.
 
 ```sh
 taskset -c 0 cargo bench --bench performance > cached.log
 DCPU_BENCH_CACHE=off taskset -c 0 cargo bench --bench performance > uncached.log
 ```
 
-Значение `DCPU_BENCH_SAMPLES` задаёт положительное число измеренных серий, по умолчанию 15. Для каждого сценария им предшествуют три прогона на прогрев хоста. Каждый прогон получает новую гостевую машину с 16 МиБ RAM и пустыми кешами. Таймер `Instant` охватывает только вызов `Machine::run`. Подготовка образов, установка отображений, заполнение исходных данных и проверка результатов выполняются вне этого интервала. Измерения включают декодирование и выборку, доступ к данным, ветвления гостевого цикла и обработчики исключений. Стенд проверяет отсутствие неожиданных исключений, терминальное состояние и значения, характерные для каждой нагрузки. Неверный результат завершает команду с ошибкой.
+The value `DCPU_BENCH_SAMPLES` sets the positive number of measured series, by default 15. For each scenario, they are preceded by three warm-up runs of the host. Each run gets a new guest machine with 16 MiB of RAM and empty caches. The timer `Instant` covers only the call `Machine::run`. Preparing the images, setting up the mappings, filling the initial data and checking the results are performed outside this interval. The measurements include decoding and fetching, data access, guest loop branches and exception handlers. The bench checks for the absence of unexpected exceptions, the terminal state and the values characteristic of each workload. An incorrect result terminates the command with an error.
 
-## Измеренный хост и входы
+<a id="измеренный-хост-и-входы"></a>
 
-Измерение выполнено 28 ноября 2026 года на Intel Core Ultra 9 185H, x86-64, ALT Workstation K 11.5, Linux 6.12.96-6.12-alt1. Использован один логический CPU 0, SMT-сосед 5. Драйвер intel_pstate с governor powersave и EPP balance_power допускал частоты от 400 до 4800 МГц. Сборка Cargo bench с оптимизацией и thin LTO, rustc 1.97.0 (2d8144b78), LLVM 22.1.1. SHA-256 измеренного исполняемого файла — `33db45ddad76f773d227bdb66ab560e496e8c3cd1c9acb8e0dc13ab52683fb00`.
+## Measured host and inputs
 
-В обеих сериях использовался один исполняемый файл. Сначала выполнена вся серия с включёнными кешами декодирования и TLB, затем с выключенными. Хост одновременно выполнял другую работу, частота менялась, последовательности замеров двух настроек не чередовались. Результаты дают исходные наблюдения для этого хоста. Оценка причинной стоимости переключения PTBR/ASID и решение о регрессии потребуют парных запусков и двух контрольных сравнений базы с самой собой по [протоколу ABI](abi.md).
+The measurement was performed on 28 November 2026 on an Intel Core Ultra 9 185H, x86-64, ALT Workstation K 11.5, Linux 6.12.96-6.12-alt1. One logical CPU 0 was used, SMT sibling 5. The intel_pstate driver with the powersave governor and EPP balance_power allowed frequencies from 400 to 4800 MHz. Cargo bench build with optimization and thin LTO, rustc 1.97.0 (2d8144b78), LLVM 22.1.1. The SHA-256 of the measured executable is `33db45ddad76f773d227bdb66ab560e496e8c3cd1c9acb8e0dc13ab52683fb00`.
 
-## Нагрузки
+The same executable was used in both series. First the entire series was run with the decoding caches and TLB enabled, then with them disabled. The host was simultaneously doing other work, the frequency varied, and the measurement sequences of the two settings were not interleaved. The results provide initial observations for this host. Estimating the causal cost of switching PTBR/ASID and deciding on a regression will require paired runs and two control comparisons of the baseline with itself according to the [ABI protocol](abi.md).
 
-- **alu** выполняет миллион итераций генератора из спецификации, после каждой ветвится по старшему биту и увеличивает счётчик единиц. Проверяются `0x15d54c41` и 500492.
-- **copy** копирует 16 раз по 1 МиБ словами из U через LDW/STW. После последнего прохода проверяются все 262144 слова назначения. В пропускной способности учитывается число скопированных байтов один раз.
-- **sys** делает 100000 вызовов из U, один обработчик увеличивает B, выставляет нулевой статус и возвращается через ERET. Проверяется конечное B и сохранение банковых стеков.
-- **ipc_split** и **ipc_shared** передают сообщения между двумя готовыми потоками через гостевой обработчик одного endpoint. Клиент нумерует 100000 запросов, сервер прибавляет 7 к каждому из четырёх слов и возвращает ответ. Клиент записывает ответы в свой журнал в U, после измерения хост сверяет все 400000 слов и оба счётчика. Затраты на эти записи входят в общее время. Обработчик сохраняет и восстанавливает восемь регистров, пользовательский SP и EPC. Для раздельных пространств обе программы начинаются с одного виртуального адреса, у каждой своя физическая страница кода, PTBR и ASID. Для общего пространства два потока используют две страницы кода и два стека одного PTBR/ASID. Короткий путь фиксирует единственный endpoint и пару готовых потоков. Планировщик общей ОС и произвольные очереди ожидания в этом эксперименте отсутствуют.
-- **cas_hit** и **cas_miss** выполняют по 100000 попыток CAS в U по одному выровненному слову. Гость на каждой итерации проверяет возвращённое старое значение, хост сверяет конечное слово (100000 и 0 соответственно) и число итераций.
-- **call** миллион раз выполняет CALL на отдельную функцию из двух инструкций (ADDI и RET). Проверяется итоговое A = 1000000.
+<a id="нагрузки"></a>
 
-## Результаты
+## Workloads
 
-Время на операцию — медиана 15 полных прогонов, делённая на число операций. Производительность эмуляции дана в миллионах завершённых гостевых инструкций в секунду. Для copy одна операция таблицы — копирование одного байта.
+- **alu** executes a million iterations of the generator from the specification, after each one branches on the high bit and increments a count of ones. `0x15d54c41` and 500492 are checked.
+- **copy** copies 16 times 1 MiB in words from U via LDW/STW. After the last pass, all 262144 destination words are checked. The throughput counts the number of copied bytes once.
+- **sys** makes 100000 calls from U, one handler increments B, sets a zero status and returns via ERET. The final B and the preservation of the banked stacks are checked.
+- **ipc_split** and **ipc_shared** pass messages between two ready threads through the guest handler of a single endpoint. The client numbers 100000 requests, the server adds 7 to each of the four words and returns a reply. The client writes the replies to its log in U, and after the measurement the host verifies all 400000 words and both counters. The cost of these writes is included in the total time. The handler saves and restores eight registers, the user SP and the EPC. For separate spaces, both programs start at the same virtual address, each has its own physical code page, PTBR and ASID. For a shared space, the two threads use two code pages and two stacks of one PTBR/ASID. The short path fixes a single endpoint and a pair of ready threads. The shared-OS scheduler and arbitrary wait queues are absent in this experiment.
+- **cas_hit** and **cas_miss** each perform 100000 CAS attempts in U on a single aligned word. The guest checks the returned old value on each iteration, and the host verifies the final word (100000 and 0 respectively) and the iteration count.
+- **call** executes CALL a million times to a separate two-instruction function (ADDI and RET). The final A = 1000000 is checked.
 
-| Сценарий | Инструкций | Кеш вкл., нс/оп | Кеш выкл., нс/оп | Кеш вкл., млн инстр./с | Кеш выкл., млн инстр./с |
+<a id="результаты"></a>
+
+## Results
+
+Time per operation is the median of 15 full runs divided by the number of operations. Emulation performance is given in millions of completed guest instructions per second. For copy, one table operation is the copying of one byte.
+
+| Scenario | Instructions | Cache on, ns/op | Cache off, ns/op | Cache on, M instr./s | Cache off, M instr./s |
 |---|---:|---:|---:|---:|---:|
 | alu | 5500494 | 65.47 | 75.76 | 84.01 | 72.60 |
 | copy | 20971586 | 17.14 | 22.21 | 72.95 | 56.28 |
@@ -43,19 +55,19 @@ DCPU_BENCH_CACHE=off taskset -c 0 cargo bench --bench performance > uncached.log
 | cas_miss | 500002 | 56.31 | 65.26 | 88.79 | 76.61 |
 | call | 5000002 | 53.18 | 61.29 | 94.03 | 81.58 |
 
-Пропускная способность copy составила 55.65 МиБ/с с кешами и 42.94 МиБ/с при их отключении.
+The copy throughput was 55.65 MiB/s with the caches and 42.94 MiB/s with them disabled.
 
-**Задержка отдельного обмена.** Дополнительный инструментированный прогон берёт метку перед клиентским SYS и сразу после возврата в U на следующую команду клиента. Поиск обеих границ добавляет проверку режима и PC на каждом шаге. В этом интервале сервер успевает принять сообщение, обработать его и вернуть ответ через свой SYS. По 100000 наблюдениям взяты порядковые статистики nearest rank.
+**Latency of a single exchange.** An additional instrumented run takes a timestamp before the client SYS and immediately after the return to U at the client's next command. Finding both boundaries adds a mode and PC check at each step. In this interval the server manages to receive the message, process it and return a reply through its SYS. From 100000 observations, nearest-rank order statistics are taken.
 
-| Конфигурация | Кеш вкл., p50 / p99, нс | Кеш выкл., p50 / p99, нс |
+| Configuration | Cache on, p50 / p99, ns | Cache off, p50 / p99, ns |
 |---|---:|---:|
 | ipc_split | 1474 / 2694 | 1396 / 2212 |
 | ipc_shared | 1148 / 2243 | 1232 / 1776 |
 
-Прикладной тест `wc -l` из ABI использует гостевую библиотеку, файловую службу и блочный путь. [Измерения чтения файла](#чтение-файла-через-posix-сервер)
+Application test `wc -l` from the ABI uses the guest library, the file service and the block path. [File read measurements](#чтение-файла-через-posix-сервер)
 
 <details>
-<summary>Исходные длительности полных прогонов, нс</summary>
+<summary>Raw durations of full runs, ns</summary>
 
 ```text
 alu,on,64197116,64676113,66418574,64426869,67104213,89008050,83657256,65473671,69291542,68266786,68038991,64669177,63852269,62755460,61137103
@@ -79,7 +91,7 @@ call,off,61320044,61286080,61205457,60849425,61083783,60364955,60856939,60666437
 </details>
 
 <details>
-<summary>SHA-256 машинных образов U и K</summary>
+<summary>SHA-256 of the U and K machine images</summary>
 
 ```text
 ARITH        5032b36517dda152479f94e590ccd83b226009a7c747372ec26ebb4cdb82e0b4
@@ -99,7 +111,7 @@ HALT         19a6dab4637990ad90b767fd5b3ef63bbe8fc54d393976ce45362b2ce3a0e4b6
 </details>
 
 <details>
-<summary>SHA-256 исходников измеренной сборки</summary>
+<summary>SHA-256 of the sources of the measured build</summary>
 
 ```text
 Cargo.toml             8e441a9b8e41075c18b5d7eb499173822a8ec7f5ec34f99ce229877e520ff63a
@@ -114,59 +126,65 @@ src/runtime.rs         fcd25aed7e106c864269cde888830d6f0fc37dd5a6e49aeaa5aa798d7
 
 </details>
 
-## Чтение файла через POSIX-сервер
+<a id="чтение-файла-через-posix-сервер"></a>
 
-`make -C os bench-wc` загружает гостевую ОС и запускает статический `wc -l /data` через оболочку. Команда последовательно проверяет прямое чтение архива POSIX-службой и чтение через отдельный сервер 9P2000.L. Оба прогона используют один том `ustar` и один ELF `wc`, а вывод содержит отдельные хеши загрузочных образов, число инструкций и время каждого прогона. Файл содержит 8 388 608 байт, по восемь байт на строку `abcdefg\n`. Буфер `wc` вмещает 4096 байт, сектор диска — 512 байт. [Критерий ABI](abi.md#8-измерение-производительности-будущей-реализации) · [Сценарий запуска](../os/tests/programs.py)
+## Reading a file through the POSIX server
 
-Локальные адаптеры POSIX и архивной службы размещают начало буфера так, чтобы полезная нагрузка ответа `Rread` после 11-байтового заголовка начиналась на границе 32-битного слова. Смещение существует только в памяти адаптеров. В парном прогоне с одним ядром, эмулятором, ELF `wc` и томом `ustar` число гостевых инструкций профиля 9P снизилось с 199 843 344 до 178 079 312 (10,9%). В обоих прогонах `wc` насчитал 1 048 576 строк и вернул статус 0. Прямой профиль выполнил 120 203 387 инструкций. [Буфер `Rread`](../os/user/src/ninep.rs) · [Формат ответа](https://9fans.github.io/plan9port/man/man9/read.html)
+`make -C os bench-wc` loads the guest OS and launches a static `wc -l /data` through the shell. The command sequentially checks direct reading of the archive by the POSIX service and reading through a separate 9P2000.L server. Both runs use the same volume `ustar` and the same ELF `wc`, and the output contains separate hashes of the boot images, the instruction count and the time of each run. The file contains 8 388 608 bytes, eight bytes per line `abcdefg\n`. The buffer `wc` holds 4096 bytes, the disk sector — 512 bytes. [ABI criterion](abi.md#8-измерение-производительности-будущей-реализации) · [Launch scenario](../os/tests/programs.py)
 
-При чтении несколькими запросами клиент округляет промежуточный размер вниз до целого слова, если лимит позволяет передать хотя бы слово. Например, при `msize = 4096` промежуточный запрос читает 4084 байта, а последний может использовать весь лимит в 4085 байт. Это сохраняет выравнивание смещений и буфера при чтении ELF. Гостевая проверка `stty`, которая многократно запускает утилиту с архивного тома, выполнила 69 844 282 инструкции вместо 72 696 799 (на 3,9% меньше). В паре менялась только POSIX-служба 9P. Образы использовали один эмулятор, микроядро, архивную службу, оболочку, `stty` и побайтно одинаковый том. [Разбиение чтения](../os/user/src/ninep/mount.rs) · [Сценарий `stty`](../os/tests/programs.py)
+The local POSIX and archive service adapters place the start of the buffer so that the payload of the reply `Rread` after the 11-byte header begins on a 32-bit word boundary. The offset exists only in the adapters' memory. In a paired run with one core, emulator, ELF `wc` and volume `ustar`, the number of guest instructions of the 9P profile dropped from 199 843 344 to 178 079 312 (10,9%). In both runs `wc` counted 1 048 576 lines and returned status 0. The direct profile executed 120 203 387 instructions. [Buffer `Rread`](../os/user/src/ninep.rs) · [Reply format](https://9fans.github.io/plan9port/man/man9/read.html)
 
-В исходном измерении ниже проверялось прямое чтение. Сборка `wc` и `dcpu32-user` 0.1.0 использовала rustc 1.100.0-dev (`0ef1bc386`) и LLVM 23.1.6 без C libc. Один прогон release-эмулятора с включённым кешем и 16 МиБ гостевой RAM на Intel Core Ultra 9 185H, Linux 6.12.96, был закреплён за логическим CPU 0.
+When reading with multiple requests, the client rounds the intermediate size down to a whole word if the limit allows at least a word to be transferred. For example, at `msize = 4096` the intermediate request reads 4084 bytes, and the last one can use the full limit of 4085 bytes. This preserves the alignment of the offsets and the buffer when reading the ELF. The guest check `stty`, which repeatedly runs the utility from the archive volume, executed 69 844 282 instructions instead of 72 696 799 (3,9% fewer). In the pair, only the POSIX 9P service changed. The images used one emulator, microkernel, archive service, shell, `stty` and a byte-for-byte identical volume. [Read splitting](../os/user/src/ninep/mount.rs) · [Scenario `stty`](../os/tests/programs.py)
 
-| Итог | Значение |
+The original measurement below checked direct reading. The build `wc` and `dcpu32-user` 0.1.0 used rustc 1.100.0-dev (`0ef1bc386`) and LLVM 23.1.6 without C libc. One run of the release emulator with the cache enabled and 16 MiB of guest RAM on an Intel Core Ultra 9 185H, Linux 6.12.96, was pinned to logical CPU 0.
+
+| Result | Value |
 |---|---:|
-| Строки, напечатанные `wc` | 1 048 576 |
-| Статус завершения | 0 |
-| Шаги эмулятора | 2 772 375 604 |
-| Время всего запуска | 40,471 с |
-| Скорость по объёму файла | 0,198 МиБ/с |
+| Lines printed by `wc` | 1 048 576 |
+| Exit status | 0 |
+| Emulator steps | 2 772 375 604 |
+| Total run time | 40,471 s |
+| Speed by file size | 0,198 MiB/s |
 
-В исходной сборке `0f3f472` сервер возвращал по восемь байт за сообщение. Для этого входа протокол даёт расчётные 1 048 576 обменов с данными и один запрос на EOF. Время включает загрузку, чтение и завершение системы. Для полного протокола измерений остаются отдельный интервал процесса и повторные серии с прогретым файловым кешем.
+In the original build `0f3f472`, the server returned eight bytes per message. For this input, the protocol gives an estimated 1 048 576 data exchanges and one EOF request. The time includes boot, reading and system shutdown. For a full measurement protocol, a separate process interval and repeated series with a warm file cache remain.
 
-| Артефакт | SHA-256 |
+| Artifact | SHA-256 |
 |---|---|
-| Том `ustar` | `66649e8e50d8c5c1543cde610e65bc3288a9117b91ec1459e3786da452419880` |
+| Volume `ustar` | `66649e8e50d8c5c1543cde610e65bc3288a9117b91ec1459e3786da452419880` |
 | ELF `wc` | `0db456a291afa9d9d92994b1cf37d777f0a3528ce2cc4feeced79b7c726367fc` |
-| Загрузочный образ RAM | `75dbae35c891136a699a6e23865209f8fd4d39b0c1ad938ed33ac2716cbfc882` |
+| RAM boot image | `75dbae35c891136a699a6e23865209f8fd4d39b0c1ad938ed33ac2716cbfc882` |
 
-### Чтение через проверенный буфер
+<a id="чтение-через-проверенный-буфер"></a>
 
-При буфере 4096 байт библиотека отправляет один запрос на блок, а ядро копирует ответ в явно указанный диапазон памяти клиента. Для файла 8 МиБ это расчётные 2048 запросов с данными и один запрос на EOF. На каждый ответ с данными приходится один дополнительный вход в ядро для копирования. [Клиентский путь чтения](../os/user/src/client.rs) · [Проверка страниц буфера](../os/kernel/src/memory.rs)
+### Reading through a verified buffer
 
-Повторный прогон с теми же параметрами на том же хосте вернул 1 048 576 переводов строки и статус 0. Весь запуск занял 1,507 с (5,309 МиБ/с), в 26,9 раза быстрее базового прогона. Эмулятор выполнил 126 700 563 шага. Оба времени получены в одиночных прогонах.
+With a buffer of 4096 bytes, the library sends one request per block, and the kernel copies the reply into an explicitly specified range of client memory. For a file of 8 MiB, this is an estimated 2048 data requests and one EOF request. Each data reply incurs one additional kernel entry for the copy. [Client read path](../os/user/src/client.rs) · [Buffer page verification](../os/kernel/src/memory.rs)
 
-| Артефакт | SHA-256 |
+A repeated run with the same parameters on the same host returned 1 048 576 line feeds and status 0. The whole run took 1,507 s (5,309 MiB/s), 26,9 times faster than the baseline run. The emulator executed 126 700 563 steps. Both times were obtained in single runs.
+
+| Artifact | SHA-256 |
 |---|---|
-| Том `ustar` | `6df770c8a3d5708e1ef20146d2b2c0e4176f7ac40eaa85e0751e30245e76baf1` |
+| Volume `ustar` | `6df770c8a3d5708e1ef20146d2b2c0e4176f7ac40eaa85e0751e30245e76baf1` |
 | ELF `wc` | `10c1c29b9de5051e1bc8228108dac31c90e49d7b099771fff622d73d551dbbd7` |
-| Загрузочный образ RAM | `fcbe138c633e5c14cb403f391397d71f479a1deefafc82128b1bfad320be7d70` |
+| RAM boot image | `fcbe138c633e5c14cb403f391397d71f479a1deefafc82128b1bfad320be7d70` |
 
-### Подсчёт LF машинными словами
+<a id="подсчёт-lf-машинными-словами"></a>
 
-Счётчик обрабатывает выровненную часть буфера словами по четыре байта. Маска определяет совпадение с LF в каждом байте, а счётчики внутри слова складываются после группы из максимум 63 слов. Невыровненные края обрабатываются побайтно. [Реализация и тест](../os/programs/src/count.rs)
+### Counting LF with machine words
 
-Для сравнения собраны два ELF `wc` с rustc 1.100.0-dev (`0ef1bc386`) и LLVM 23.1.6. База — коммит `2448ee5` с побайтовым подсчётом. Загрузчик `os-image` запускал `wc` первым клиентом с параметрами `--arg -l --arg /data`. Варианты использовали одинаковые эмулятор, ядро, файловые службы и том `ustar` с одним файлом из 1 048 576 строк `abcdefg\n`. Во всех прогонах получено 1 048 576 LF и HALT.
+The counter processes the aligned part of the buffer in four-byte words. A mask determines the match with LF in each byte, and the counters within a word are summed after a group of at most 63 words. The unaligned edges are processed byte by byte. [Implementation and test](../os/programs/src/count.rs)
 
-Для каждого профиля выполнены три пары прогрева и 15 измеренных пар с чередованием порядка вариантов. Хост — Intel Core Ultra 9 185H, Linux `6.12.96-6.12-alt1`. Процессы закреплены за логическим CPU 0. Кеш эмулятора включён, гостевой RAM выделено 16 МиБ. Каждое измерение охватывает весь запуск нового процесса эмулятора. Отдельные времена на этом стенде колебались от 1,3 до 17,7 с. Число инструкций совпало во всех повторах каждого варианта.
+For comparison, two ELF `wc` were built with rustc 1.100.0-dev (`0ef1bc386`) and LLVM 23.1.6. The baseline is commit `2448ee5` with byte-by-byte counting. The loader `os-image` ran `wc` as the first client with parameters `--arg -l --arg /data`. The variants used the same emulator, kernel, file services and volume `ustar` with a single file of 1 048 576 lines `abcdefg\n`. All runs produced 1 048 576 LF and HALT.
 
-| Профиль | Инструкции до | Инструкции после | Снижение | Медиана времени до / после | Медиана парных отношений после / до |
+For each profile, three warm-up pairs and 15 measured pairs were performed with alternating variant order. The host is an Intel Core Ultra 9 185H, Linux `6.12.96-6.12-alt1`. Processes are pinned to logical CPU 0. The emulator cache is enabled, and 16 MiB of guest RAM is allocated. Each measurement covers the entire launch of a new emulator process. Individual times on this bench ranged from 1,3 to 17,7 s. The instruction count was identical in all repetitions of each variant.
+
+| Profile | Instructions before | Instructions after | Reduction | Median time before / after | Median paired ratio after / before |
 |---|---:|---:|---:|---:|---:|
-| Прямое чтение | 142 167 995 | 113 573 819 | 20,11% | 1,843 / 1,547 с | 0,828 |
+| Direct read | 142 167 995 | 113 573 819 | 20,11% | 1,843 / 1,547 s | 0,828 |
 | 9P2000.L | 177 236 757 | 148 642 581 | 16,13% | 3,022 / 2,456 с | 0,849 |
 
 <details>
-<summary>Времена по парам и контрольные суммы артефактов</summary>
+<summary>Per-pair times and artifact checksums</summary>
 
 ```text
 direct,baseline,1831631774,1940048748,1816235499,1880559221,1850687750,1644917359,1639152333,1644255242,1651670777,1765956662,1878974839,1890377503,1843129269,1904159173,1979993135
@@ -175,65 +193,71 @@ direct,words,1418366364,1549647263,1489889714,1576848302,12572489360,3755458013,
 9p,words,2456374937,2439541323,2600289556,2398602452,2274395078,3004097048,2971877235,4764207476,17730745463,2293337507,3478166877,2473813561,2115116373,2163738103,1999042086
 ```
 
-Времена указаны в наносекундах. Соседние строки одного профиля используют одинаковый порядок пар.
+Times are given in nanoseconds. Adjacent rows of the same profile use the same pair order.
 
-| Артефакт | SHA-256 |
+| Artifact | SHA-256 |
 |---|---|
-| Том `ustar` | `3b751f8ca222a23431bd2bb4091bb33c5af14fc31d7629add9e8071a340b82b0` |
-| Эмулятор | `f4180e6099ff25959cb87f4240a39337621279cc19bedc9d22577c2de1ad2a15` |
-| Микроядро | `b7f7ae4bc1d7b1baf46fb15686a334d6ca6a93930f26512de4a821b7d19c9303` |
-| ELF `wc` до | `e69f55f4f2aed24b4caf8bc5e4f2e73319180eb8e55059b9182e466fd5859ee6` |
-| ELF `wc` после | `1911c185e65c1de5ef4c1337dd98b6e4a39a6b9ef75055a6795a84b63ea87f23` |
-| Прямой образ до | `6634df18c25916ab8c8e8b82ec23cf652e547b576ffa2a004433f40f4c73f14c` |
-| Прямой образ после | `172e4e2aeeeb1f46089da7cb42d3574c774d5125b1ded004cbc5bbbe38a7b5e0` |
-| Образ 9P до | `3ec13c51bed95d528002432a29c2343adbcf5e75ad7579fa24daa334a8b51d40` |
-| Образ 9P после | `d8485888d7eb0e40967dd9fee372c6d65ab41b8d2201af17cec47926c7b4550c` |
+| Volume `ustar` | `3b751f8ca222a23431bd2bb4091bb33c5af14fc31d7629add9e8071a340b82b0` |
+| Emulator | `f4180e6099ff25959cb87f4240a39337621279cc19bedc9d22577c2de1ad2a15` |
+| Microkernel | `b7f7ae4bc1d7b1baf46fb15686a334d6ca6a93930f26512de4a821b7d19c9303` |
+| ELF `wc` before | `e69f55f4f2aed24b4caf8bc5e4f2e73319180eb8e55059b9182e466fd5859ee6` |
+| ELF `wc` after | `1911c185e65c1de5ef4c1337dd98b6e4a39a6b9ef75055a6795a84b63ea87f23` |
+| Direct image before | `6634df18c25916ab8c8e8b82ec23cf652e547b576ffa2a004433f40f4c73f14c` |
+| Direct image after | `172e4e2aeeeb1f46089da7cb42d3574c774d5125b1ded004cbc5bbbe38a7b5e0` |
+| 9P image before | `3ec13c51bed95d528002432a29c2343adbcf5e75ad7579fa24daa334a8b51d40` |
+| 9P image after | `d8485888d7eb0e40967dd9fee372c6d65ab41b8d2201af17cec47926c7b4550c` |
 
 </details>
 
-### Полная страница в одном ответе 9P
+<a id="полная-страница-в-одном-ответе-9p"></a>
 
-Локальный файловый транспорт допускает `msize=4120`. Этого хватает на 4096 байт данных и заголовок `Rread` или `Twrite`. Выравнивание статических буферов позволяет проверить обе страницы до копирования. Если старое ядро или файловый сервер отклоняет большую ёмкость, клиент повторяет `Tversion` с 4096 байтами. Нативный тест проверяет содержимое 4096 байт в одном ответе. [Сквозной тест](../os/tests/archive-ipc.py) · [Согласование размера](https://9fans.github.io/plan9port/man/man9/version.html) · [Заголовки чтения и записи](https://9fans.github.io/plan9port/man/man9/read.html)
+### Full page in a single 9P response
 
-В паре прогонов база собрана из коммита `83767f8`. Использовались тот же `wc -l /data`, том 8 МиБ и эмулятор из предыдущей серии. Ядро и файловые службы обеих сборок собраны с LLVM 23.1.6. Оба прогона вернули 1 048 576 LF и достигли HALT. Проверены также три смешанные конфигурации, по одной со старым ядром, POSIX-службой или архивной службой.
+The local file transport allows `msize=4120`. This is enough for 4096 bytes of data and a `Rread` or `Twrite` header. Alignment of static buffers allows both pages to be checked before copying. If an old kernel or file server rejects the larger capacity, the client retries `Tversion` with 4096 bytes. A native test checks the contents of 4096 bytes in a single response. [End-to-end test](../os/tests/archive-ipc.py) · [Size negotiation](https://9fans.github.io/plan9port/man/man9/version.html) · [Read and write headers](https://9fans.github.io/plan9port/man/man9/read.html)
 
-| Профиль 9P | Гостевые инструкции | SHA-256 RAM-образа |
+In a pair of runs, the baseline was built from commit `83767f8`. The same `wc -l /data`, a volume of 8 MiB and the emulator from the previous series were used. The kernel and file services of both builds were compiled with LLVM 23.1.6. Both runs returned 1 048 576 LF and reached HALT. Three mixed configurations were also checked, one each with the old kernel, the POSIX service or the archive service.
+
+| 9P profile | Guest instructions | SHA-256 of RAM image |
 |---|---:|---|
-| База | 148 643 827 | `92de5f27dfccd35aec5e503562ede3934b3a5cfc7f763546307f750effd6c612` |
-| Предел 4120 байт | 130 444 984 | `e2c62c500f26ad8f07176a21c7e99ba50b45643753d39e64338cf1a3c41ec5d1` |
+| Baseline | 148 643 827 | `92de5f27dfccd35aec5e503562ede3934b3a5cfc7f763546307f750effd6c612` |
+| Limit 4120 bytes | 130 444 984 | `e2c62c500f26ad8f07176a21c7e99ba50b45643753d39e64338cf1a3c41ec5d1` |
 
-Количество инструкций уменьшилось на 18 198 843 (12,24%). Этот замер включает весь запуск гостя и фиксирует число завершённых инструкций.
+The instruction count decreased by 18 198 843 (12,24%). This measurement covers the entire guest launch and records the number of completed instructions.
 
-### Чтение целых секторов в выходной буфер
+<a id="чтение-целых-секторов-в-выходной-буфер"></a>
 
-При последовательном чтении архив может передавать выровненные целые секторы сразу в выходной буфер. Адаптер PIO записывает данные после успешного завершения дисковой команды. Последний сектор остаётся в кеше для следующего чтения. Частичные и невыровненные чтения, попадания в кеш и чтения с устройств без гарантии сохранности буфера при ошибке используют кеш. При сбое после успешных секторов архив возвращает длину прочитанного префикса и сохраняет остальную часть выходного буфера. [Чтение архива](../os/user/src/archive.rs) · [Порт блочного устройства](../os/user/src/block.rs)
+### Reading whole sectors into the output buffer
 
-Сравнение с коммитом `aaa3b36` использует тот же `wc -l /data`, том 8 МиБ, эмулятор, микроядро и POSIX-службу. Оба варианта архивной службы собраны с LLVM 23.1.6. Каждый вариант дважды вернул 1 048 576 LF и достиг HALT.
+During sequential reads, the archive can transfer aligned whole sectors directly into the output buffer. The PIO adapter writes the data after the disk command completes successfully. The last sector remains in the cache for the next read. Partial and unaligned reads, cache hits, and reads from devices without a guarantee that the buffer is preserved on error use the cache. On failure after successful sectors, the archive returns the length of the read prefix and preserves the rest of the output buffer. [Archive read](../os/user/src/archive.rs) · [Block device port](../os/user/src/block.rs)
 
-| Чтение архива | Гостевые инструкции | SHA-256 RAM-образа |
+The comparison with commit `aaa3b36` uses the same `wc -l /data`, a volume of 8 MiB, the emulator, the microkernel and the POSIX service. Both variants of the archive service were compiled with LLVM 23.1.6. Each variant twice returned 1 048 576 LF and reached HALT.
+
+| Archive read | Guest instructions | SHA-256 of RAM image |
 |---|---:|---|
-| Через кеш | 130 444 984 | `e2c62c500f26ad8f07176a21c7e99ba50b45643753d39e64338cf1a3c41ec5d1` |
-| Прямое чтение целых секторов | 120 147 619 | `10581337ce7bf2fbdd7d60e6eaedf683db4339284ef443bed68992fb2d45e7f5` |
+| Via cache | 130 444 984 | `e2c62c500f26ad8f07176a21c7e99ba50b45643753d39e64338cf1a3c41ec5d1` |
+| Direct read of whole sectors | 120 147 619 | `10581337ce7bf2fbdd7d60e6eaedf683db4339284ef443bed68992fb2d45e7f5` |
 
-За весь запуск гостя выполнено на 10 297 365 инструкций меньше (7,89%).
+Over the entire guest launch, 10 297 365 fewer instructions were executed (7,89%).
 
-## Перенос профиля горячих блоков между запусками
+<a id="перенос-профиля-горячих-блоков-между-запусками"></a>
 
-Профиль обучен на холодной загрузке 9P до приглашения оболочки и команде `wc -l /data` с последующим `exit`. Том содержит 8 МиБ строк `abcdefg\n`. Блоки ранжируются по числу завершённых гостевых инструкций во всех их исполнениях. Один и тот же список проверяется на независимой загрузке с повтором команды и на `cksum /data`. В рабочий интервал входят разбор команды оболочкой, исполнение, файловый ввод и завершение ОС.
+## Transferring the hot-block profile between runs
 
-| Интервал | Завершено инструкций | Первые 16 блоков | Первые 64 | Первые 256 |
+The profile was trained on a cold 9P boot up to the shell prompt and the command `wc -l /data` followed by `exit`. The volume contains 8 MiB of lines `abcdefg\n`. Blocks are ranked by the number of completed guest instructions across all their executions. The same list is checked on an independent boot with the command repeated and on `cksum /data`. The working interval includes shell parsing of the command, execution, file input and OS termination.
+
+| Interval | Completed instructions | First 16 blocks | First 64 | First 256 |
 |---|---:|---:|---:|---:|
-| Загрузка до приглашения | 1 333 169 | 75,73% | 82,35% | 86,78% |
-| Повторный wc | 131 592 860 | 71,77% | 80,91% | 91,61% |
-| Контрольный cksum | 227 306 591 | 24,83% | 29,98% | 36,10% |
+| Boot up to prompt | 1 333 169 | 75,73% | 82,35% | 86,78% |
+| Repeated wc | 131 592 860 | 71,77% | 80,91% | 91,61% |
+| Control cksum | 227 306 591 | 24,83% | 29,98% | 36,10% |
 
-Покрытие означает долю завершённых инструкций, попавших в выбранные блоки. Из 36,10% покрытия на `cksum` микроядро даёт 22,22 процентного пункта, архивная служба 6,96 и POSIX-служба 6,92. Для оценки концентрации нагрузки можно ранжировать блоки по уже завершённому `cksum`: его собственные 256 самых горячих блоков покрывают 95,23% рабочего интервала. Это ретроспективная оценка. Выигрыш во времени, стоимость компиляции и момент достижения порога JIT требуют отдельного замера.
+Coverage is the share of retired instructions that fell within the selected blocks. Of the 36,10% coverage in `cksum`, the microkernel contributed 22,22 percentage points, the archive service 6,96, and the POSIX service 6,92. One way to estimate workload concentration is to rank the blocks after `cksum` has finished: its own 256 hottest blocks cover 95,23% of the workload interval. This is a retrospective estimate. The speedup, compilation cost, and time to reach the JIT threshold require a separate measurement.
 
-Профилировщик получает слово инструкции после её успешного завершения. Блок заканчивается на команде управления потоком, записи CSR, TLBI, FENCEI, WFI, HALT, границе страницы, исключении или смене фазы. Его идентификатор включает SHA-256 исходного ELF, файловое смещение и длину. Для привязки используются режим CPU, виртуальный адрес и точные байты исполненной последовательности в исполняемом сегменте. Ноль или несколько совпадений оставляют инструкции в знаменателе покрытия. В каждом прогоне одна инструкция при загрузке осталась без привязки.
+The profiler receives the instruction word after it completes successfully. A block ends at a control-flow instruction, CSR write, TLBI, FENCEI, WFI, HALT, page boundary, exception or phase change. Its identifier includes the SHA-256 of the source ELF, the file offset and the length. The CPU mode, virtual address and exact bytes of the executed sequence in the executable segment are used for binding. Zero or several matches leave the instructions in the coverage denominator. In each run, one instruction during boot remained unbound.
 
-Драйвер сверяет вывод UART, состояние остановки, шаги и завершённые инструкции со штатным эмулятором при той же последовательности событий. В измеренном образе `wc` вывел `1048576 /data`, а `cksum` — `95167439 8388608 /data`. SHA-256 RAM-образа — `752cdd895bea593911e03fac055a8757014b1671a2384e08e0846f2c8a41044d`, тома — `5649ddd753b7f501698299a610584474ce117470631cd542c1d98f2daba22a93`.
+The driver compares the UART output, halt state, steps and completed instructions with the reference emulator under the same event sequence. In the measured image, `wc` output `1048576 /data`, and `cksum` output `95167439 8388608 /data`. The SHA-256 of the RAM image is `752cdd895bea593911e03fac055a8757014b1671a2384e08e0846f2c8a41044d`, and of the volume `5649ddd753b7f501698299a610584474ce117470631cd542c1d98f2daba22a93`.
 
-Для воспроизведения нужны гостевой компилятор проекта, Python 3 и утилита `cksum`. Последний аргумент драйвера задаёт новый каталог. Там сохраняются копии ELF, образ и диск, хеши, сырые профили, зафиксированный список блоков и результаты по фазам.
+Reproduction requires the project's guest compiler, Python 3 and the `cksum` utility. The last driver argument specifies a new directory. Copies of the ELF, image and disk, hashes, raw profiles, the recorded block list and per-phase results are saved there.
 
 ```sh
 make -C os boot-9p-binaries shell-programs image-tool
@@ -241,13 +265,15 @@ cargo build --locked --release --bin dcpu32 --example block-profile
 python3 scripts/profile-transfer.py target/profile-transfer-run
 ```
 
-[Профилировщик](../examples/block-profile.rs) · [Сценарии и проверки](../scripts/profile-transfer.py) · [Сопоставление блоков и расчёт покрытия](../scripts/profile_blocks.py)
+[Profiler](../examples/block-profile.rs) · [Scenarios and checks](../scripts/profile-transfer.py) · [Block matching and coverage calculation](../scripts/profile_blocks.py)
 
-## Сравнение блочного и пошагового исполнителей
+<a id="сравнение-блочного-и-пошагового-исполнителей"></a>
 
-Один release-бинарник исполняет одну команду в двух режимах. База использует обычный интерпретатор с включёнными TLB и кешем отдельных инструкций. Кандидат добавляет `--block-cache`. В каждом процессе кеши изначально пусты. Интервал охватывает запуск эмулятора, загрузку ОС, обработку команды и HALT. Драйвер проверяет полный вывод UART и строку состояния CPU, а счётчики шагов и завершённых инструкций сверяет с манифестом стенда. Для каждой нагрузки выполняются 3 пары прогрева и 15 измеренных пар с чередованием порядка. Две контрольные серии исполняют базу в обеих половинах пары.
+## Comparison of block and step executors
 
-Для повторения нужен каталог с результатом `scripts/profile-transfer.py`. Выберите доступное логическое ядро хоста через `--cpu`. Последний позиционный аргумент указывает новый файл для сырых длительностей, хешей и медиан парных отношений.
+A single release binary executes one command in two modes. The baseline uses the regular interpreter with TLB and per-instruction cache enabled. The candidate adds `--block-cache`. In each process the caches are initially empty. The interval covers emulator launch, OS boot, command processing and HALT. The driver checks the full UART output and the CPU status line, and compares the step and completed-instruction counters with the bench manifest. For each workload, 3 warm-up pairs and 15 measured pairs are performed with alternating order. Two control series execute the baseline in both halves of the pair.
+
+Reproduction requires the directory with the result of `scripts/profile-transfer.py`. Select an available host logical core via `--cpu`. The last positional argument specifies a new file for raw durations, hashes and median paired ratios.
 
 ```sh
 cargo build --locked --release --bin dcpu32
@@ -255,11 +281,11 @@ python3 scripts/bench-block-cache.py target/profile-transfer-9p target/release/d
 python3 scripts/bench-block-cache.py target/profile-transfer-9p target/release/dcpu32 cksum target/cksum-blocks.jsonl --cpu 0
 ```
 
-Замер на Intel Core Ultra 9 185H, Linux 6.12.96, governor powersave. Процессы `wc` закреплены за логическим CPU 20, `cksum` — за CPU 21. SHA-256 исполняемого файла — `dc5890c88bb736cbe022676e90ad463c784c6346b76defc1924fd1bc58f1fe06`. Для обоих режимов использованы образы RAM и диска из эксперимента переноса профиля выше. Выбор блоков происходит во время исполнения. Каждая серия стартует без обучающего профиля.
+Measured on an Intel Core Ultra 9 185H, Linux 6.12.96, powersave governor. Processes `wc` are pinned to logical CPU 20, `cksum` to CPU 21. The SHA-256 of the executable is `dc5890c88bb736cbe022676e90ad463c784c6346b76defc1924fd1bc58f1fe06`. For both modes, the RAM and disk images from the profile transfer experiment above were used. Block selection occurs during execution. Each series starts without a training profile.
 
-| Команда | Гостевые шаги (все завершены) | Медиана базы, с | Медиана блоков, с | Медиана парных отношений времени | Медиана парных отношений CPU-времени |
+| Command | Guest steps (all completed) | Baseline median, s | Blocks median, s | Median paired time ratio | Median paired CPU-time ratio |
 |---|---:|---:|---:|---:|---:|
 | wc -l /data | 132 926 029 | 5,444 | 3,764 | 0,703 | 0,703 |
 | cksum /data | 228 639 760 | 9,400 | 6,392 | 0,698 | 0,698 |
 
-У `wc` контрольные отношения времени базы к самой себе составили 1,017 и 1,010. На этом хосте полный запуск с блочным кешем занял на 29,7% меньше времени по медиане пар. У `cksum` контрольные отношения составили 1,089 и 0,984. Первый контроль вышел за установленный допуск ±3%, поэтому величина выигрыша на этой нагрузке остаётся неопределённой. Во всех 216 запусках стенд получил ожидаемый вывод, HALT и согласованные счётчики.
+For `wc`, the control ratios of time to itself were 1,017 and 1,010. On this host, the full run with the block cache took 29,7% less time by the median of pairs. For `cksum`, the control ratios were 1,089 and 0,984. The first control exceeded the established tolerance of ±3%, so the magnitude of the gain on this workload remains uncertain. In all 216 runs, the bench obtained the expected output, HALT and consistent counters.

@@ -22,7 +22,7 @@ default-run = "dcpu32"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "DCPU-32 emulator, assembler and virtual platform"
+description = "DCPU-32 emulator, assembler and virtual platform / Эмулятор, ассемблер и виртуальная платформа DCPU-32"
 
 [dependencies]
 dcpu32-vt510 = { path = "crates/vt510" }

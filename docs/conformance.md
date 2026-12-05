@@ -1,12 +1,20 @@
-# DCPU-32 v1 • Контрольные примеры и план верификации
+English · [Русский](conformance.ru.md)
 
-Приведённые входы и ожидаемые результаты входят в контракт проекта 1.0-draft. Они применимы к эмулятору, модели Lean и другим реализациям. Полное определение инструкций и исключений дано в [ISA](isa.md), устройств — в [спецификации платы](platform.md), соглашений вызова — в [ABI](abi.md).
+<a id="dcpu-32-v1--контрольные-примеры-и-план-верификации"></a>
 
-## 1. Машинные образы
+# DCPU-32 v1 • Test vectors and verification plan
 
-Слева указан байтовый PC в hex, в центре — числовое значение 32-битного слова в hex. В образ слово записывается четырьмя байтами, младшим вперёд. Например, первое слово программы 1 в файле имеет вид `ff ff 33 48`. Каждая программа начинает с холодного сброса K, все изменяемые регистры и остальная RAM обнулены.
+The given inputs and expected results are part of the 1.0-draft project contract. They apply to the emulator, the Lean model and other implementations. The full definition of instructions and exceptions is given in the [ISA](isa.md), of devices — in the [board specification](platform.md), of calling conventions — in the [ABI](abi.md).
 
-### 1.1. Перенос как явный результат
+<a id="1-машинные-образы"></a>
+
+## 1. Machine images
+
+On the left is the byte PC in hex, in the center is the numeric value of a 32-bit word in hex. In the image, a word is written as four bytes, least significant first. For example, the first word of the program 1 in the file has the form `ff ff 33 48`. Each program starts from a cold reset of K; all mutable registers and the rest of RAM are zeroed.
+
+<a id="11-перенос-как-явный-результат"></a>
+
+### 1.1. Carry as an explicit result
 
 ```text
 00  4833ffff  ADDI A,ZERO,-1
@@ -16,9 +24,11 @@
 10  c8000000  HALT
 ```
 
-После пяти шагов PC=0x14, A=0xffffffff, B=1, C=0, X=1 и CPU в Halted. Пятый шаг завершает HALT. В K следующего перехода на обработчик по IRQ из этого состояния не происходит.
+After five steps, PC=0x14, A=0xffffffff, B=1, C=0, X=1 and the CPU is in Halted. The fifth step completes HALT. In K of the next transition, no jump to the IRQ handler occurs from this state.
 
-### 1.2. Байтовый указатель и ветвление
+<a id="12-байтовый-указатель-и-ветвление"></a>
+
+### 1.2. Byte pointer and branching
 
 ```text
 00  49300200  ADDI Y,ZERO,0x200
@@ -31,9 +41,11 @@
 1c  c8000000  HALT
 ```
 
-Завершены семь команд. Последовательность PC после каждой — 4, 8, 12, 16, 20, 28, 32 в десятичной системе. Изменён ровно один байт RAM[0x201]=0xff. Слово RAM[0x200]=0x0000ff00. C=0xffffffff, X=255, B=0. Смещение ветви измеряется от следующего PC в инструкциях, смещение STB — от регистра базы в байтах.
+Seven instructions have completed. The PC sequence after each is 4, 8, 12, 16, 20, 28, 32 in decimal. Exactly one byte of RAM[0x201]=0xff was changed. The word RAM[0x200]=0x0000ff00. C=0xffffffff, X=255, B=0. The branch offset is measured from the next PC in instructions; the STB offset is measured from the base register in bytes.
 
-### 1.3. Вызов и возврат
+<a id="13-вызов-и-возврат"></a>
+
+### 1.3. Call and return
 
 ```text
 00  9c000001  CALL +1
@@ -42,39 +54,43 @@
 0c  a3380000  JALR ZERO,L,0
 ```
 
-Последовательность PC после шагов — 8, 12, 4, 8. На последнем шаге CPU в Halted, L=4, B=17, SP=0. Вызов листовой функции обходится без чтения и записи стека. Дополнительная проверка перекрытия: при PC=0x40 и L=0x100 команда `JALR L,L,0` передаёт управление на 0x100 и записывает в L значение 0x44.
+The PC sequence after the steps is 8, 12, 4, 8. At the last step the CPU is in Halted, L=4, B=17, SP=0. Calling a leaf function proceeds without reading or writing the stack. Additional overlap check: with PC=0x40 and L=0x100, the instruction `JALR L,L,0` transfers control to 0x100 and writes the value 0x44 to L.
 
-## 2. Вход в ядро, права и атомарность
+<a id="2-вход-в-ядро-права-и-атомарность"></a>
 
-Здесь задаётся исходное архитектурное состояние каждого опыта. Запись начального состояния возможна через тестовый стенд или загрузочный код в K. Каждый опыт независим. Если не указано иное, проверяются все неизменяемые данным переходом регистры и отсутствие посторонних записей.
+## 2. Kernel entry, permissions and atomicity
 
-**Общая конфигурация.** 64 МиБ RAM, TVEC=0x100, KSP=0x9000, USP=0xfffffff1, ASID=7, PTBR=0x1000. Слова таблиц ниже записаны в физическую память в little-endian. Остальные записи равны нулю. Код обработчика лежит в физической RAM. Перед запуском отредактированного пространства CPU выполняет TLBI и FENCEI в K. Процесс стартует с VA=0x00400000 в U, IE=1, запросы платы отсутствуют.
+Here the initial architectural state of each experiment is set. The initial state can be recorded via the test bench or boot code in K. Each experiment is independent. Unless otherwise specified, all registers not modified by this transition are checked, as well as the absence of extraneous writes.
 
-| PA записи | Значение | Назначение |
+**General configuration.** 64 MiB RAM, TVEC=0x100, KSP=0x9000, USP=0xfffffff1, ASID=7, PTBR=0x1000. The table words below are written to physical memory in little-endian. All other entries are zero. The handler code resides in physical RAM. Before starting the edited space, the CPU executes TLBI and FENCEI in K. The process starts with VA=0x00400000 in U, IE=1, and no board requests.
+
+| PA of entry | Value | Purpose |
 |---|---|---|
-| 0x1004 | 0x00002001 | Индекс каталога 1 указывает на таблицу по 0x2000 |
-| 0x2000 | 0x0000301b | VA 0x00400000 → PA 0x3000, RX и U |
-| 0x2004 | 0x00004013 | VA 0x00401000 → PA 0x4000, R и U |
+| 0x1004 | 0x00002001 | Directory index 1 points to the table at 0x2000 |
+| 0x2000 | 0x0000301b | VA 0x00400000 → PA 0x3000, RX and U |
+| 0x2004 | 0x00004013 | VA 0x00401000 → PA 0x4000, R and U |
 
-1. **Системный вызов с непригодным стеком.** По PA=0x3000 лежит `b0000000` (SYS), по PA=0x100 — `bc000000` (ERET). После SYS режим K, PC=0x100, активный SP=0x9000, USP=0xfffffff1, EPC=0x00400004, ESTATUS=1, CAUSE=1, IE=0. Обращений к памяти стека нет. После ERET режим U, PC=0x00400004, SP=0xfffffff1, IE=1. Таблицы и данные сохраняются.
-2. **Fault с повтором.** По PA=0x3000 лежит `7c040000` (STW A,[B+0]), A=0xfeedface, B=0x00401000. Первая попытка входит в K с CAUSE=9, BADADDR=0x00401000, EPC=0x00400000. Начальное слово по PA=0x4000 остаётся нулём. Ядро копирует исходную страницу в кадр 0x5000, записывает PTE=0x5017 по PA=0x2004, выполняет TLBI и ERET. Повторный STW записывает 0xfeedface по PA=0x5000, не изменяет 0x4000, продолжает с PC=0x00400004.
-3. **Изоляция и повторное использование ASID.** В первом пространстве чтение VA=0x00401000 возвращает слово 0x11111111 из кадра 0x4000. При другом корне и ASID=8 этот же адрес отображён читаемым в кадр 0x6000 со словом 0x22222222. После переключения второе чтение обязано вернуть 0x22222222. Теперь ядро переиспользует ASID=7, устанавливает для него корень второго пространства и выполняет TLBI. Ещё одно чтение возвращает 0x22222222 даже при включённых кешах. После снятия V и TLBI то же чтение даёт PageRead.
-4. **CAS до проверки совпадения.** По PA=0x3000 лежит `a4048000` (CAS A,B,C), B=0x00401000, A=1, C=2, целевое слово равно 0. При исходном R-отображении результат — PageWrite, A=1, память цела. На RW-отображении (PTE=0x4017, затем TLBI) повтор даёт A=0, память равна 0. Следующий CAS с A=0 и теми же B,C оставляет A=0, записывает 2. Оба успешных исхода завершают по одной инструкции.
-5. **Граница полномочий.** В U корректно закодированный CSRR A,IP (`b4000009`) даёт Privileged с BADADDR=0xb4000009, EPC=0x00400000. Слово `b0000001` (ненулевой резерв SYS) даёт Illegal до входа по SYS. При отображении VA=0x00401000 на контроллер IRQ с PTE=0xffff0017 обычное чтение LDW даёт AccessRead, BADADDR содержит VA. При таком же отображении на UART (PTE=0xffff2017) допустимое LDW RX_DATA извлекает один байт, а LDBU того же порта даёт AccessRead и сохраняет FIFO.
-6. **Порядок исключений.** В U команда `a3800000` (JALR L,A,0) при A=3 даёт AlignFetch, BADADDR=3, EPC указывает на JALR, L сохраняется. При A=0x80000000 и отсутствующей целевой странице JALR завершает запись L=0x00400004. Отдельным следующим шагом происходит PageFetch с EPC=BADADDR=0x80000000. При STW на отсутствующую страницу по нечётному адресу возникает AlignWrite до обхода таблиц.
-7. **Аппаратное вытеснение.** Включён таймерный бит IRQ_MASK. До пользовательской инструкции подать TICK, исчерпывающий взведённую задержку. Шаг входит в K с CAUSE=0x80000000, EPC=0x00400000 и IP=1. После подтверждения таймера IP=0. ERET возобновляет ту же пользовательскую инструкцию. В том же опыте с IE=0 в K ненулевой IP пробуждает WFI и позволяет ядру опросить плату без входа по IRQ.
-8. **Первый сбой в обработчике.** Установить TVEC на выровненный физический адрес в дыре памяти. SYS успешно переключает режим. Следующая выборка из K даёт Fatal с AccessFetch, EPC=BADADDR=TVEC. Повторного входа по TVEC и записи на пользовательский стек нет.
+1. **System call with an unusable stack.** At PA=0x3000 lies `b0000000` (SYS), at PA=0x100 — `bc000000` (ERET). After SYS, mode K, PC=0x100, active SP=0x9000, USP=0xfffffff1, EPC=0x00400004, ESTATUS=1, CAUSE=1, IE=0. There are no accesses to stack memory. After ERET, mode U, PC=0x00400004, SP=0xfffffff1, IE=1. Tables and data are preserved.
+2. **Fault with retry.** At PA=0x3000 lies `7c040000` (STW A,[B+0]), A=0xfeedface, B=0x00401000. The first attempt enters K with CAUSE=9, BADADDR=0x00401000, EPC=0x00400000. The initial word at PA=0x4000 remains zero. The kernel copies the original page into frame 0x5000, writes PTE=0x5017 at PA=0x2004, performs TLBI and ERET. The repeated STW writes 0xfeedface at PA=0x5000, does not modify 0x4000, and continues from PC=0x00400004.
+3. **Isolation and ASID reuse.** In the first space, reading VA=0x00401000 returns the word 0x11111111 from frame 0x4000. With a different root and ASID=8, the same address is mapped readable to frame 0x6000 with the word 0x22222222. After switching, the second read must return 0x22222222. Now the kernel reuses ASID=7, sets the root of the second space for it, and performs TLBI. Another read returns 0x22222222 even with caches enabled. After clearing V and TLBI, the same read yields PageRead.
+4. **CAS before the match check.** At PA=0x3000 lies `a4048000` (CAS A,B,C), B=0x00401000, A=1, C=2, the target word equals 0. With the original R mapping, the result is PageWrite, A=1, memory intact. On the RW mapping (PTE=0x4017, then TLBI), the retry gives A=0, memory equals 0. The next CAS with A=0 and the same B,C leaves A=0, writes 2. Both successful outcomes complete in one instruction each.
+5. **Privilege boundary.** In U, a correctly encoded CSRR A,IP (`b4000009`) yields Privileged with BADADDR=0xb4000009, EPC=0x00400000. The word `b0000001` (nonzero SYS reserved field) yields Illegal before entering via SYS. When VA=0x00401000 is mapped to the IRQ controller with PTE=0xffff0017, a normal LDW read yields AccessRead, BADADDR contains the VA. With the same mapping to the UART (PTE=0xffff2017), a valid LDW of RX_DATA extracts one byte, while an LDBU of the same port yields AccessRead and preserves the FIFO.
+6. **Exception ordering.** In U, the instruction `a3800000` (JALR L,A,0) with A=3 yields AlignFetch, BADADDR=3, EPC points to the JALR, L is preserved. With A=0x80000000 and a missing target page, JALR completes the write L=0x00400004. As a separate next step, PageFetch occurs with EPC=BADADDR=0x80000000. For an STW to a missing page at an odd address, AlignWrite occurs before the table walk.
+7. **Hardware preemption.** The timer bit IRQ_MASK is enabled. Before the user instruction, supply a TICK that exhausts the armed delay. The step enters K with CAUSE=0x80000000, EPC=0x00400000 and IP=1. After acknowledging the timer, IP=0. ERET resumes the same user instruction. In the same experiment with IE=0 in K, a nonzero IP wakes WFI and allows the kernel to poll the board without entering via IRQ.
+8. **First fault in the handler.** Set TVEC to an aligned physical address in a memory hole. SYS successfully switches the mode. The next fetch from K yields Fatal with AccessFetch, EPC=BADADDR=TVEC. There is no re-entry via TVEC and no write to the user stack.
 
-## 3. Контракты для реализации и Lean
+<a id="3-контракты-для-реализации-и-lean"></a>
 
-Гексагональная реализация Rust должна позволять подавать шаг CPU, сброс и внешнее событие через входные порты. Для тестового стенда доступны архитектурное состояние и журнал завершённых MMIO-транзакций. CPU определяет порядок проверок и фиксацию шага. RAM и плата обслуживают физические запросы через выходной порт, загрузчики образов, дисковое хранилище, терминал и часы образуют адаптеры. В горячем цикле допустимы статическая диспетчеризация порта, прямой доступ к странице RAM после проверки и кеширование декодирования. Профиль не требует выделения памяти, системного вызова хоста или виртуального вызова для каждой инструкции.
+## 3. Contracts for the implementation and Lean
 
-При разработке формальной модели переход описывается как функция состояния и входных событий. Для несинхронизированной модификации кода или трансляций ISA допускает несколько исходов. Сравнение детерминированных трасс проводится для программ, выполнивших предписанные FENCEI и TLBI. План проверок разделяет три результата:
+The hexagonal Rust implementation must allow a CPU step, reset, and an external event to be supplied through input ports. For the test bench, the architectural state and a log of completed MMIO transactions are available. The CPU determines the order of checks and the commit of the step. RAM and the board service physical requests through the output port; image loaders, disk storage, the terminal, and the clock form adapters. In the hot loop, static dispatch of the port, direct access to the RAM page after checking, and caching of decoding are permissible. The profile does not require memory allocation, a host system call, or a virtual call for each instruction.
 
-| Уровень | Что должно быть установлено |
+During the development of the formal model, a transition is described as a function of the state and input events. For unsynchronized modification of code or translations, the ISA permits several outcomes. Comparison of deterministic traces is performed for programs that have executed the prescribed FENCEI and TLBI. The verification plan separates three results:
+
+| Level | What must be established |
 |---|---|
-| Теоремы Lean | Обратимость encode/decode для допустимых полей. Неизменность ZERO. Успешный U-доступ имеет разрешённое преобразование и физическую операцию. Синхронный U-fault сохраняет пользовательские данные, GPR, обе ячейки SP и состояние устройств. SYS/ERET при сохранённом контексте возобновляет исполнение с PC+4 |
-| Свойства с предпосылками | Изоляция для непересекающихся выданных кадров при защищённых таблицах и выполненной TLBI. Допущения о корректности ядра, карте устройств, последовательности событий и общей памяти должны присутствовать в формулировках |
-| Соответствие Rust | На одних машинных образах и одном потоке событий сравнить каждый архитектурный шаг, причину остановки, записи в память, регистры ловушек и операции устройств. Повторить с включёнными кешами. Совпадение трасс — экспериментальное свидетельство. Универсальная теорема о Rust потребует формальной связи исполняемого Rust с моделью |
+| Lean theorems | Reversibility of encode/decode for admissible fields. Immutability of ZERO. A successful U access has an allowed translation and a physical operation. A synchronous U fault preserves user data, GPRs, both SP cells, and device state. SYS/ERET with a preserved context resumes execution from PC+4 |
+| Properties with preconditions | Isolation for non-overlapping issued frames with protected tables and a completed TLBI. Assumptions about kernel correctness, the device map, the event sequence, and shared memory must be present in the formulations |
+| Correspondence with Rust | On the same machine images and a single event stream, compare each architectural step, the stop reason, memory writes, trap registers, and device operations. Repeat with caches enabled. Trace agreement is experimental evidence. A universal theorem about Rust will require a formal connection between the executed Rust and the model |
 
-Реализованные теоремы и условия их применимости описаны в [руководстве Lean](../verification/README.md), методика и результаты измерений — в [отчёте стенда](performance.md).
+The implemented theorems and their applicability conditions are described in the [Lean guide](../verification/README.md); the methodology and measurement results are in the [bench report](performance.md).

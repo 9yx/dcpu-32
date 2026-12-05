@@ -1,171 +1,187 @@
+English · [Русский](isa.ru.md)
+
 # DCPU-32 ISA 1.0-draft
 
-## 1. Машина и состояние сброса
+<a id="1-машина-и-состояние-сброса"></a>
 
-Профиль v1 задаёт одно ядро, два режима (U — приложение, K — ядро), 32-битные виртуальные и физические **байтовые** адреса и порядок байтов little-endian. Байту соответствует 8 бит. Общий объём виртуального адресного пространства одного процесса равен 4 ГиБ. Каждая инструкция занимает четыре байта и начинается по адресу, кратному четырём. Данные и исполняемый код могут находиться в одной физической RAM.
+## 1. Machine and reset state
 
-| Код регистра | Имя | Семантика |
+Profile v1 specifies one core, two modes (U — application, K — kernel), 32-bit virtual and physical **byte** addresses and little-endian byte order. A byte corresponds to 8 bits. The total size of the virtual address space of one process is 4 GiB. Each instruction occupies four bytes and starts at an address that is a multiple of four. Data and executable code may reside in the same physical RAM.
+
+| Register code | Name | Semantics |
 |---|---|---|
-| 0…7 | A, B, C, X, Y, Z, I, J | Полные 32-битные регистры |
-| 8…11 | R8, R9, R10, EX | Полные 32-битные регистры. EX может хранить старшую часть результата по явному назначению |
-| 12 | ZERO | Чтение даёт 0, запись отбрасывает результат. Доступ к памяти, ошибки и остальные эффекты инструкции сохраняются |
-| 13 | TP | Указатель локальных данных потока по ABI |
-| 14 | L | Адрес возврата по ABI |
-| 15 | SP | В U обозначает USP, в K обозначает KSP. Обе ячейки независимы |
+| 0…7 | A, B, C, X, Y, Z, I, J | Full 32-bit registers |
+| 8…11 | R8, R9, R10, EX | Full 32-bit registers. EX can hold the high part of a result by explicit assignment |
+| 12 | ZERO | Reads yield 0, writes discard the result. Memory accesses, faults and the remaining effects of the instruction are preserved |
+| 13 | TP | Thread-local data pointer per the ABI |
+| 14 | L | Return address per the ABI |
+| 15 | SP | In U denotes USP, in K denotes KSP. The two cells are independent |
 
-PC содержит адрес текущей инструкции. У каждой инструкции исходные регистры читаются до любой записи результата. Обозначения r0…r15 и имена из таблицы кодируют одни и те же регистры. Общего регистра флагов арифметики нет. Сравнения и перенос выражаются явными результатами. Код, использующий EX как временный регистр, сохраняет его согласно ABI.
+PC contains the address of the current instruction. For each instruction, the source registers are read before any write to the result. The designations r0…r15 and the names from the table encode the same registers. There is no shared arithmetic flags register. Comparisons and carry are expressed as explicit results. Code that uses EX as a temporary register preserves it according to the ABI.
 
-После аппаратного сброса PC=0, режим K, разрешение IRQ сброшено, состояние Running, все изменяемые регистры, включая оба SP, равны нулю. Начальное содержимое RAM и устройств задаёт [плата](platform.md). Арифметика регистров и адресов выполняется по модулю M=2³², если отдельно не указано вычисление широкого промежуточного результата. Знаковое значение использует дополнительный код.
+After a hardware reset, PC=0, mode K, IRQ enable is cleared, state Running, all mutable registers, including both SPs, are zero. The initial contents of RAM and devices are set by the [board](platform.md). Arithmetic on registers and addresses is performed modulo M=2³², unless the computation of a wide intermediate result is specified separately. Signed values use two's complement.
 
-## 2. Машинный код
+<a id="2-машинный-код"></a>
 
-Бит 0 — младший. Следующая таблица делит *числовое значение* слова на поля. В файле младший байт этого слова расположен первым. Все числа кодов операций ниже шестнадцатеричные.
+## 2. Machine code
 
-| Формат | 31…26 | 25…22 | 21…18 | 17…14 | Остаток |
+Bit 0 is the least significant. The following table divides the *numeric value* of the word into fields. In the file, the least significant byte of this word is located first. All opcode numbers below are hexadecimal.
+
+| Format | 31…26 | 25…22 | 21…18 | 17…14 | Remainder |
 |---|---|---|---|---|---|
 | R | op | d | a | b | 13…0 = 0 |
-| I | op | d | a | часть imm18 | 17…0 = imm18 целиком |
-| U | op | d | часть imm22 | часть imm22 | 21…0 = imm22 целиком |
-| J | op | часть imm26 | часть imm26 | часть imm26 | 25…0 = imm26 целиком |
+| I | op | d | a | part of imm18 | 17…0 = imm18 in full |
+| U | op | d | part of imm22 | part of imm22 | 21…0 = imm22 in full |
+| J | op | part of imm26 | part of imm26 | part of imm26 | 25…0 = imm26 in full |
 | Z | op | 0 | 0 | 0 | 13…0 = 0 |
 
-В формате I запись операнда назначения или первого источника определяется конкретной командой. Для контроля декодера: `wordR=(op<<26)|(d<<22)|(a<<18)|(b<<14)`, `wordI=(op<<26)|(d<<22)|(a<<18)|(imm & 0x3ffff)`. Ненулевое зарезервированное поле и любой нераспределённый op вызывают Illegal. Расширение набора команд требует нового профиля. У инструкций нет дополнительных слов, теневого слота перехода или обязательной пары.
+In format I, the write of the destination operand or of the first source is determined by the specific instruction. For decoder checking: `wordR=(op<<26)|(d<<22)|(a<<18)|(b<<14)`, `wordI=(op<<26)|(d<<22)|(a<<18)|(imm & 0x3ffff)`. A nonzero reserved field and any unallocated op cause Illegal. Extending the instruction set requires a new profile. Instructions have no additional words, no branch shadow slot and no mandatory pair.
 
-## 3. Непривилегированные команды
+<a id="3-непривилегированные-команды"></a>
 
-В таблицах `x=R[a]`, `y=R[b]`, `v=R[d]`, `n=PC+4`. Обозначение `s(x)` даёт знаковое значение, `sx(i)` расширяет знак поля до 32 бит, `lo` берёт остаток по модулю M, `hi(t)=lo(floor(t/M))`. Бинарный результат записывается в d. Обычный следующий PC равен n. В R-формах каждый регистр источника может совпадать с назначением.
+## 3. Unprivileged instructions
 
-| op | Форма и мнемоника | Результат |
+In the tables `x=R[a]`, `y=R[b]`, `v=R[d]`, `n=PC+4`. The notation `s(x)` gives the signed value, `sx(i)` sign-extends the field to 32 bits, `lo` takes the remainder modulo M, `hi(t)=lo(floor(t/M))`. The binary result is written to d. The normal next PC is n. In R-forms, each source register may coincide with the destination.
+
+| op | Form and mnemonic | Result |
 |---|---|---|
-| 00 | Z NOP | Завершить шаг |
+| 00 | Z NOP | Complete the step |
 | 01 | R ADD d,a,b | lo(x+y) |
 | 02 | R SUB d,a,b | lo(x−y) |
 | 03 | R MUL d,a,b | lo(x·y) |
 | 04 | R MULHU d,a,b | hi(x·y) |
 | 05 | R MULHS d,a,b | hi(s(x)·s(y)) |
-| 06 | R DIVU d,a,b | Целая часть x/y |
-| 07 | R DIVS d,a,b | lo(s(x)/s(y)) с усечением к нулю |
-| 08 | R REMU d,a,b | Остаток от беззнакового деления |
-| 09 | R REMS d,a,b | lo(s(x)−q·s(y)), где q — математическое знаковое частное с усечением к нулю |
-| 0A | R AND d,a,b | Побитовое И |
-| 0B | R BOR d,a,b | Побитовое ИЛИ |
-| 0C | R XOR d,a,b | Побитовое исключающее ИЛИ |
+| 06 | R DIVU d,a,b | Integer part of x/y |
+| 07 | R DIVS d,a,b | lo(s(x)/s(y)) with truncation toward zero |
+| 08 | R REMU d,a,b | Remainder of unsigned division |
+| 09 | R REMS d,a,b | lo(s(x)−q·s(y)), where q is the mathematical signed quotient with truncation toward zero |
+| 0A | R AND d,a,b | Bitwise AND |
+| 0B | R BOR d,a,b | Bitwise OR |
+| 0C | R XOR d,a,b | Bitwise exclusive OR |
 | 0D | R SHL d,a,b | lo(x·2ᵏ) |
 | 0E | R SHR d,a,b | floor(x/2ᵏ) |
 | 0F | R ASR d,a,b | lo(floor(s(x)/2ᵏ)) |
-| 10 | R SLTU d,a,b | 1 при x<y, иначе 0 |
-| 11 | R SLTS d,a,b | 1 при s(x)<s(y), иначе 0 |
+| 10 | R SLTU d,a,b | 1 if x<y, otherwise 0 |
+| 11 | R SLTS d,a,b | 1 if s(x)<s(y), otherwise 0 |
 | 12 | I ADDI d,a,i | lo(x+sx(i)) |
-| 13 | I ANDI d,a,i | x AND i, i расширено нулями |
-| 14 | I ORI d,a,i | x OR i, i расширено нулями |
-| 15 | I XORI d,a,i | x XOR i, i расширено нулями |
+| 13 | I ANDI d,a,i | x AND i, i zero-extended |
+| 14 | I ORI d,a,i | x OR i, i zero-extended |
+| 15 | I XORI d,a,i | x XOR i, i zero-extended |
 | 16 | U LUI d,i | lo(i·1024) |
-| 17 | U AUIPC d,i | lo(PC+i·1024), база — адрес самой команды |
+| 17 | U AUIPC d,i | lo(PC+i·1024), base is the address of the instruction itself |
 
-Для сдвигов k=y AND 31. При нулевом делителе DIVU и DIVS дают 0xffffffff, REMU и REMS возвращают x. При делении −2³¹ на −1 результат DIVS равен 0x80000000, REMS равен нулю. Команды деления не вызывают арифметического исключения. Для сложения многословных чисел перенос можно получить командой SLTU по сумме и одному из слагаемых.
+For shifts, k=y AND 31. With a zero divisor, DIVU and DIVS yield 0xffffffff, REMU and REMS return x. When dividing −2³¹ by −1, the DIVS result is 0x80000000, REMS is zero. Division instructions do not raise an arithmetic exception. For multiword addition, the carry can be obtained with the SLTU instruction on the sum and one of the addends.
 
-| op | Формат I, синтаксис | Действие по EA=lo(x+sx(i)) |
+| op | Format I, syntax | Action by EA=lo(x+sx(i)) |
 |---|---|---|
-| 18 | LDBU d,[a+i] | Байт с расширением нулями |
-| 19 | LDBS d,[a+i] | Байт с расширением знака |
-| 1A | LDHU d,[a+i] | 16 бит с расширением нулями |
-| 1B | LDHS d,[a+i] | 16 бит с расширением знака |
-| 1C | LDW d,[a+i] | 32 бита |
-| 1D | STB d,[a+i] | Записать младшие 8 бит v |
-| 1E | STH d,[a+i] | Записать младшие 16 бит v |
-| 1F | STW d,[a+i] | Записать v |
+| 18 | LDBU d,[a+i] | Byte with zero extension |
+| 19 | LDBS d,[a+i] | Byte with sign extension |
+| 1A | LDHU d,[a+i] | 16 bits with zero extension |
+| 1B | LDHS d,[a+i] | 16 bits with sign extension |
+| 1C | LDW d,[a+i] | 32 bits |
+| 1D | STB d,[a+i] | Write the low 8 bits of v |
+| 1E | STH d,[a+i] | Write the low 16 bits of v |
+| 1F | STW d,[a+i] | Write v |
 
-Адрес должен быть кратен ширине операции в байтах. При нарушении возникает Align до обращения к MMU или устройству. Естественно выровненная операция не пересекает границу страницы. Память одного ядра последовательно согласована. Доступ к MMIO может иметь побочный эффект и всегда выполняется ровно один раз при успешном завершении инструкции.
+The address must be a multiple of the operation width in bytes. On violation, Align occurs before accessing the MMU or a device. A naturally aligned operation does not cross a page boundary. The memory of one core is sequentially consistent. An MMIO access may have a side effect and is always performed exactly once upon successful completion of the instruction.
 
-| op | Команда | Семантика |
+| op | Instruction | Semantics |
 |---|---|---|
-| 20 | I BEQ d,a,k | Переход при v=x |
-| 21 | I BNE d,a,k | Переход при v≠x |
-| 22 | I BLTU d,a,k | Переход при v<x |
-| 23 | I BGEU d,a,k | Переход при v≥x |
-| 24 | I BLTS d,a,k | Переход при s(v)<s(x) |
-| 25 | I BGES d,a,k | Переход при s(v)≥s(x) |
-| 26 | J JMP k | Безусловный прямой переход |
-| 27 | J CALL k | L=n, прямой переход |
-| 28 | I JALR d,a,i | Цель lo(x+sx(i)) в байтах. Проверить кратность 4, затем R[d]=n и PC=цель |
-| 29 | R CAS d,a,b | Единый атомарный доступ к слову RAM по адресу x. Прочитать old. При old=v записать y, затем всегда R[d]=old |
-| 2A | Z FENCE | Все предшествующие операции данных и MMIO завершены до последующих |
-| 2B | Z FENCEI | Последующие выборки видят предшествующие записи в код, в том числе через другой виртуальный адрес |
-| 2C | Z SYS | В U синхронный вход в K с сохранённым PC=n. В K вызывает Illegal |
+| 20 | I BEQ d,a,k | Branch if v=x |
+| 21 | I BNE d,a,k | Branch if v≠x |
+| 22 | I BLTU d,a,k | Branch if v<x |
+| 23 | I BGEU d,a,k | Branch if v≥x |
+| 24 | I BLTS d,a,k | Branch if s(v)<s(x) |
+| 25 | I BGES d,a,k | Branch if s(v)≥s(x) |
+| 26 | J JMP k | Unconditional direct branch |
+| 27 | J CALL k | L=n, direct branch |
+| 28 | I JALR d,a,i | Target lo(x+sx(i)) in bytes. Check the multiple of 4, then R[d]=n and PC=target |
+| 29 | R CAS d,a,b | A single atomic access to a RAM word at address x. Read old. If old=v, write y, then always R[d]=old |
+| 2A | Z FENCE | All preceding data and MMIO operations are complete before subsequent ones |
+| 2B | Z FENCEI | Subsequent fetches see preceding writes to code, including through another virtual address |
+| 2C | Z SYS | In U, synchronous entry into K with PC=n saved. In K causes Illegal |
 
-Цель относительного перехода равна lo(n+4·sx(k)) при ширине k соответствующего формата. У невзятого перехода PC=n. При JALR ошибка выравнивания сохраняет прежний регистр связи. Доступность целевой страницы проверяется при **следующей выборке**. Успешно выполненный CALL или JALR к отсутствующей странице уже записал адрес возврата. CAS требует прав чтения и записи даже при несовпадении сравниваемых слов. Для MMIO CAS вызывает Access до чтения устройства. Все операции памяти, включая CAS, атомарны относительно доставки IRQ на одном ядре.
+The target of a relative branch is lo(n+4·sx(k)) with the width k of the corresponding format. For a not-taken branch, PC=n. For JALR, an alignment fault preserves the previous link register. The availability of the target page is checked at the **next fetch**. A successfully executed CALL or JALR to a missing page has already written the return address. CAS requires read and write permissions even when the compared words do not match. For MMIO, CAS causes Access before reading the device. All memory operations, including CAS, are atomic with respect to IRQ delivery on one core.
 
-Псевдокоманды занимают ровно одну инструкцию: `SET d,a` = `BOR d,a,ZERO`, `RET` = `JALR ZERO,L,0`, `JSR label` = `CALL label`. Полная константа c загружается с помощью `LUI d,c>>10` и `ORI d,d,c&1023`. Производительность ассемблерных псевдокоманд оценивается по реально сгенерированным инструкциям.
+Pseudo-instructions occupy exactly one instruction: `SET d,a` = `BOR d,a,ZERO`, `RET` = `JALR ZERO,L,0`, `JSR label` = `CALL label`. The full constant c is loaded using `LUI d,c>>10` and `ORI d,d,c&1023`. The performance of assembler pseudo-instructions is evaluated by the instructions actually generated.
 
-## 4. Системные команды и регистры
+<a id="4-системные-команды-и-регистры"></a>
 
-Инструкции ниже выполняются только в K. При попытке из U возникает Privileged, до чтения CSR или изменения состояния. Режим U всегда допускает вытеснение аппаратным IRQ.
+## 4. System instructions and registers
 
-| op | Команда | Семантика |
+The instructions below execute only in K. An attempt from U causes Privileged, before reading a CSR or changing state. Mode U always allows preemption by a hardware IRQ.
+
+| op | Instruction | Semantics |
 |---|---|---|
-| 2D | I CSRR d,csr | a=0. R[d] получает значение системного регистра по беззнаковому imm18 |
-| 2E | I CSRW csr,d | a=0. Записать v в CSR по беззнаковому imm18 |
-| 2F | Z ERET | Возобновить исполнение с EPC в режиме из ESTATUS, выбрать соответствующий SP и восстановить IE. Для U установить IE=1 |
-| 30 | Z TLBI | Синхронно удалить кешированные результаты обхода всех уровней, разрешения и отрицательные ответы текущего ASID для выборки и данных |
-| 31 | Z WFI | Завершить инструкцию с PC=n. Ожидать ненулевого IP, пробуждение возможно при IE=0 |
-| 32 | Z HALT | Завершить инструкцию с PC=n, перейти в Halted до сброса |
+| 2D | I CSRR d,csr | a=0. R[d] receives the value of the system register at the unsigned imm18 |
+| 2E | I CSRW csr,d | a=0. Write v to the CSR at the unsigned imm18 |
+| 2F | Z ERET | Resume execution from EPC in the mode from ESTATUS, select the corresponding SP and restore IE. For U set IE=1 |
+| 30 | Z TLBI | Synchronously invalidate cached walk results of all levels, permissions and negative responses of the current ASID for fetch and data |
+| 31 | Z WFI | Complete the instruction with PC=n. Wait for a nonzero IP, wakeup is possible with IE=0 |
+| 32 | Z HALT | Complete the instruction with PC=n, transition to Halted until reset |
 
-При ERET проверяется кратность EPC четырём до изменения режима. Это разрешённый способ первого входа в U при загрузке приложения. WFI при уже ненулевом IP оставляет ядро Running. Для спящего ядра входной сигнал с IP≠0 переводит его в Running. На следующей границе действуют обычные правила входа по IRQ. Halted и Fatal сохраняют состояние CPU до сброса.
+On ERET, the multiple-of-four alignment of EPC is checked before changing mode. This is the permitted way to first enter U when loading an application. WFI with an already nonzero IP leaves the core Running. For a sleeping core, an input signal with IP≠0 transitions it to Running. At the next boundary, the normal IRQ entry rules apply. Halted and Fatal preserve the CPU state until reset.
 
-| Номер | CSR | Чтение и запись |
+| Number | CSR | Read and write |
 |---|---|---|
-| 00 | STATUS | Бит 0 = IE. Бит 1 при чтении равен 1 в K. При записи допускаются только биты 0 и 1, бит 1 игнорируется |
-| 01 | TVEC | Физический байтовый адрес единой точки входа, кратный 4 |
-| 02 | EPC | Полное 32-битное значение адреса возврата |
-| 03 | ESTATUS | Биты 0 и 1 хранят прежние IE и режим (K=1). Ядро может задать состояние для ERET |
-| 04 | CAUSE | Только чтение, код последнего входа или фатальной ошибки |
-| 05 | BADADDR | Только чтение, уточнение причины по таблице ниже |
-| 06 | PTBR | Физический адрес корневой таблицы текущего пользователя, кратный 4096 |
-| 07 | ASID | Биты 15…0 задают идентификатор адресного пространства |
-| 08 | USP | Пользовательский SP целиком, доступен в K даже при недоступном пользовательском стеке |
-| 09 | IP | Только чтение, активные аппаратные запросы после маски платы |
-| 0A | KSP | Текущий банковый SP ядра. Запись видна через r15 в K |
+| 00 | STATUS | Bit 0 = IE. Bit 1 when read equals 1 in K. On write only bits 0 and 1 are allowed, bit 1 is ignored |
+| 01 | TVEC | Physical byte address of the single entry point, a multiple of 4 |
+| 02 | EPC | Full 32-bit return address value |
+| 03 | ESTATUS | Bits 0 and 1 hold the previous IE and mode (K=1). The core can set the state for ERET |
+| 04 | CAUSE | Read-only, code of the last entry or fatal error |
+| 05 | BADADDR | Read-only, clarification of the cause per the table below |
+| 06 | PTBR | Physical address of the root table of the current user, a multiple of 4096 |
+| 07 | ASID | Bits 15…0 set the address space identifier |
+| 08 | USP | The user SP in full, accessible in K even when the user stack is inaccessible |
+| 09 | IP | Read-only, active hardware requests after the board mask |
+| 0A | KSP | The current banked kernel SP. A write is visible through r15 in K |
 
-Нераспределённый CSR, запись в регистр только для чтения, неверное выравнивание TVEC/PTBR и единицы в неописанных битах записываемых CSR вызывают Illegal. Запись в PTBR проверяет выравнивание. Проверка доступности корневой страницы выполняется при трансляции. CAUSE и BADADDR сбрасываются в 0. Сохранение полного потока в памяти (GPR, USP, EPC, ESTATUS и контекст адресного пространства) выполняет микроядро. Аппаратный вход не делает обращений к пользовательской памяти.
+An unallocated CSR, a write to a read-only register, misalignment of TVEC/PTBR and ones in undescribed bits of writable CSRs cause Illegal. A write to PTBR checks alignment. The availability check of the root page is performed during translation. CAUSE and BADADDR are reset to 0. Saving the full thread in memory (GPR, USP, EPC, ESTATUS and the address space context) is performed by the microkernel. Hardware entry does not access user memory.
 
-## 5. Изоляция и перевод адресов
+<a id="5-изоляция-и-перевод-адресов"></a>
 
-K использует физические адреса для кода и данных. В U каждый доступ, включая выборку инструкции, проходит трансляцию. Размер страницы — 4096 байт. Биты VA делятся на индекс каталога [31:22], индекс таблицы [21:12] и смещение [11:0]. Таблицы целиком располагаются на выровненных страницах физической RAM. Обход состоит только из чтений 32-битных little-endian слов. Устройство никогда не получает запрос от механизма обхода.
+## 5. Isolation and address translation
 
-1. Прочитать PDE по `PTBR + 4*directoryIndex`. Бит 0 обязан равняться 1, биты 11…1 — нулю. Старшие 20 бит задают адрес второй таблицы в единицах страниц.
-2. Прочитать PTE по `(PDE & 0xfffff000) + 4*tableIndex`. Биты 31…12 задают номер физической страницы. Биты 0…4 соответственно V (присутствует), R, W, X и U. Биты 11…5 зарезервированы под нули.
-3. Для U требуются V=U=1 и разрешение операции. Выборка требует X, загрузка — R, запись — W, CAS — одновременно R и W. W требует R. Контроль записи не зависит от фактического изменения битов данных. Совмещение W и X в одном PTE недопустимо. X без R разрешает страницу только для исполнения.
-4. Получить PA конкатенацией номера физической страницы и смещения VA. Применить физические правила платы. На MMIO требовать X=0 даже для доступа к данным и явного разрешения платы для режима U. Для выборки требовать RAM. Разрешение PTE само по себе не открывает регистры управления платой.
+K uses physical addresses for code and data. In U, every access, including instruction fetch, undergoes translation. The page size is 4096 bytes. The VA bits are divided into the directory index [31:22], the table index [21:12] and the offset [11:0]. The tables are located entirely on aligned pages of physical RAM. The walk consists only of reads of 32-bit little-endian words. The device never receives a request from the walk mechanism.
 
-Недоступная страница таблицы, отсутствующая запись, зарезервированный бит, неверное сочетание атрибутов или нехватка права дают PageFetch, PageRead или PageWrite. Для CAS используется PageWrite. Попадание допустимой трансляции в физическую дыру, MMIO с X=1, запрещённый порт или неподдерживаемую ширину даёт соответствующий Access. Аппаратных записей accessed/dirty в PTE нет. ОС может отследить первую запись защитой страницы. Сбой до фиксации гарантирует возможность copy-on-write для обычного пользовательского STW и CAS.
+1. Read the PDE at `PTBR + 4*directoryIndex`. Bit 0 must equal 1, bits 11…1 must be zero. The high 20 bits set the address of the second table in units of pages.
+2. Read the PTE at `(PDE & 0xfffff000) + 4*tableIndex`. Bits 31…12 set the physical page number. Bits 0…4 respectively V (present), R, W, X and U. Bits 11…5 are reserved for zeros.
+3. U requires V=U=1 and permission for the operation. Fetch requires X, load requires R, store requires W, CAS requires both R and W. W requires R. Write checking does not depend on the actual change of data bits. Combining W and X in one PTE is not allowed. X without R allows the page for execution only.
+4. Obtain the PA by concatenating the physical page number and the VA offset. Apply the board's physical rules. For MMIO, require X=0 even for data access and explicit board permission for U mode. For fetch, require RAM. PTE permission by itself does not open the board's control registers.
 
-ASID предназначен для сохранения трансляций при переключении процессов. При возврате к неизменённой паре (ASID, PTBR) очистка не нужна. До следующего входа в U ядро **обязано выполнить TLBI** для каждого затронутого ASID после изменения его таблиц, снятия прав, повторного назначения ASID или замены его корня. Для общей таблицы очистка нужна для всех использовавших её ASID; отложенная очистка допустима до очередного запуска каждого из них. Для нового, ещё не использованного после reset ASID кеш пуст. Запись ASID или PTBR сама по себе не считается инвалидацией. До обязательной TLBI реализация вправе пользоваться предыдущей трансляцией данного ASID. После TLBI все последующие обращения используют новый результат обхода. Это относится и к кешу декодированного пользовательского кода.
+An inaccessible page table page, a missing entry, a reserved bit, an invalid combination of attributes, or insufficient permission yield PageFetch, PageRead, or PageWrite. For CAS, PageWrite is used. A valid translation hitting a physical hole, MMIO with X=1, a forbidden port, or an unsupported width yields the corresponding Access. There are no hardware accessed/dirty writes in the PTE. The OS can track the first write by protecting the page. A fault before commit guarantees the possibility of copy-on-write for ordinary user STW and CAS.
 
-Ядро держит страницы самих таблиц и памяти ядра вне доступных на запись отображений непривилегированных процессов. Выдача одного физического кадра двум процессам разрешает им обмениваться данными в пределах выданных прав. Различные ASID с одним VA ничего не разделяют автоматически. Распределение кадров, копирование COW и выдача дескрипторов процессов остаются политикой микроядра.
+ASID is intended to preserve translations when switching processes. When returning to an unchanged pair (ASID, PTBR), no flush is needed. Before the next entry into U, the kernel **must perform a TLBI** for each affected ASID after modifying its tables, revoking permissions, reassigning the ASID, or replacing its root. For a shared table, the flush is needed for all ASIDs that used it; a deferred flush is permissible until each of them is next run. For a new ASID not yet used since reset, the cache is empty. Writing the ASID or PTBR is not itself considered an invalidation. Until the mandatory TLBI, the implementation may use the previous translation of that ASID. After the TLBI, all subsequent accesses use the new walk result. This also applies to the cache of decoded user code.
 
-После загрузки или изменения машинного кода в RAM ПО выполняет FENCEI перед передачей управления изменённому участку. До этой границы выборка изменённого выровненного слова может видеть прежнее или новое полное слово. После границы все предыдущие записи в RAM данного ядра видны для выборки по любому псевдониму. FENCEI и TLBI решают разные задачи. При замене отображения с одновременной записью нового кода нужны обе операции. Холодная загрузка образа предшествует первой выборке и устанавливает согласованное начальное состояние.
+The kernel keeps the pages of the tables themselves and kernel memory outside mappings writable by unprivileged processes. Giving one physical frame to two processes allows them to exchange data within the granted permissions. Different ASIDs with the same VA share nothing automatically. Frame allocation, COW copying, and issuing process descriptors remain microkernel policy.
 
-## 6. Точный шаг и вход в ядро
+After loading or modifying machine code in RAM, the software performs FENCEI before transferring control to the modified region. Before this boundary, a fetch of the modified aligned word may see the old or the new full word. After the boundary, all previous writes to RAM by this core are visible to fetches through any alias. FENCEI and TLBI solve different problems. When replacing a mapping while simultaneously writing new code, both operations are needed. A cold load of the image precedes the first fetch and establishes a consistent initial state.
 
-Внешние события платы применяются между шагами в порядке, в котором их подала платформа. На границе Running при IE=1 и IP≠0 **вместо выполнения очередной инструкции** совершается один вход по IRQ. Иначе CPU проверяет выравнивание PC, трансляцию и доступность выборки, декодирует слово, проверяет допустимость формы, привилегию, выравнивание данных, права страницы и физический доступ — именно в таком порядке, пропуская неприменимые проверки. Чтение CSR с неверным номером в K — ошибка исполнения Illegal. Проверки завершены до записи регистра связи, назначения, RAM или эффекта устройства. После успешной команды фиксируются все её эффекты, включая новый PC. У прерывания нет точки доставки внутри CAS или посередине операции MMIO.
+<a id="6-точный-шаг-и-вход-в-ядро"></a>
 
-| CAUSE | Событие | EPC и BADADDR |
+## 6. Exact step and entry into the kernel
+
+External board events are applied between steps in the order in which the platform delivered them. At the Running boundary with IE=1 and IP≠0, **instead of executing the next instruction**, one entry via IRQ is performed. Otherwise the CPU checks PC alignment, translation, and fetch accessibility, decodes the word, checks the validity of the form, privilege, data alignment, page permissions, and physical access — in exactly that order, skipping inapplicable checks. Reading a CSR with an invalid number in K is an Illegal execution error. The checks are completed before writing the link register, destination, RAM, or device effect. After a successful instruction, all its effects are committed, including the new PC. An interrupt has no delivery point inside CAS or in the middle of an MMIO operation.
+
+| CAUSE | Event | EPC and BADADDR |
 |---|---|---|
-| 01 | SYS из U | EPC=n, BADADDR=0 |
-| 02 | Illegal, включая неверную форму | EPC=PC инструкции, BADADDR=полное слово |
-| 03 | Privileged | EPC=PC инструкции, BADADDR=полное слово |
-| 04 | AlignFetch, включая неверную цель JALR/ERET | EPC=текущий PC, BADADDR=невыравненный адрес выборки или цель |
-| 05, 06 | AlignRead, AlignWrite | EPC=PC инструкции, BADADDR=эффективный адрес, для CAS код 06 |
-| 07, 08, 09 | PageFetch, PageRead, PageWrite | EPC=текущий PC, BADADDR=VA доступа |
-| 0A, 0B, 0C | AccessFetch, AccessRead, AccessWrite | EPC=текущий PC, BADADDR=адрес доступа до трансляции, для CAS код 0C |
-| 80000000 | IRQ платы, источники перечисляет IP | EPC=текущий PC перед выборкой, BADADDR=0 |
+| 01 | SYS from U | EPC=n, BADADDR=0 |
+| 02 | Illegal, including invalid form | EPC=PC of the instruction, BADADDR=full word |
+| 03 | Privileged | EPC=PC of the instruction, BADADDR=full word |
+| 04 | AlignFetch, including an invalid JALR/ERET target | EPC=current PC, BADADDR=unaligned fetch address or target |
+| 05, 06 | AlignRead, AlignWrite | EPC=PC of the instruction, BADADDR=effective address, for CAS code 06 |
+| 07, 08, 09 | PageFetch, PageRead, PageWrite | EPC=current PC, BADADDR=access VA |
+| 0A, 0B, 0C | AccessFetch, AccessRead, AccessWrite | EPC=current PC, BADADDR=access address before translation, for CAS code 0C |
+| 80000000 | Board IRQ, sources listed by IP | EPC=current PC before fetch, BADADDR=0 |
 
-Значения CAUSE указаны в hex. Вход из U или по разрешённому IRQ из K атомарно записывает EPC, ESTATUS, CAUSE, BADADDR, устанавливает K и IE=0 и присваивает PC=TVEC. TVEC физический. GPR, USP, KSP, PTBR и ASID сохраняются, память CPU при входе не пишет. В частности, значение R15 на входе в обработчик уже читается из KSP. Успешный SYS считается выполненным. Прерывание и синхронная ошибка команду не завершают. При PageFault обработчик может исправить отображение, выполнить TLBI и ERET с исходным EPC. Для SYS EPC уже указывает на продолжение.
+CAUSE values are given in hex. Entry from U or via an allowed IRQ from K atomically writes EPC, ESTATUS, CAUSE, BADADDR, sets K and IE=0, and assigns PC=TVEC. TVEC is physical. GPR, USP, KSP, PTBR, and ASID are preserved; the CPU does not write memory on entry. In particular, the value of R15 on entry to the handler is already read from KSP. A successful SYS is considered completed. An interrupt and a synchronous error do not complete the instruction. On PageFault, the handler can fix the mapping, perform a TLBI, and ERET with the original EPC. For SYS, EPC already points to the continuation.
 
-Синхронная ошибка при исполнении **в K**, в том числе при выборке первой инструкции обработчика из недоступной RAM, переводит ядро в Fatal. Она записывает CAUSE, BADADDR, EPC, ESTATUS по правилам таблицы, сбрасывает IE, оставляет PC на ошибочной инструкции и прекращает выборку. Рекурсивного обращения к тому же TVEC нет. Обработчик, намеренный разрешить вложенные IRQ, сначала сохраняет EPC и ESTATUS во фрейме ядра, при необходимости также CAUSE и BADADDR. Повторный IRQ перезапишет аппаратный контекст. Ядро подтверждает источник на плате до включения IE, иначе запрос может повториться. Плохой указатель пользователя ядро проверяет и переводит программно до физического доступа от своего имени.
+A synchronous error during execution **in K**, including when fetching the handler's first instruction from inaccessible RAM, puts the kernel into Fatal. It writes CAUSE, BADADDR, EPC, ESTATUS according to the table's rules, clears IE, leaves PC at the faulting instruction, and stops fetching. There is no recursive entry to the same TVEC. A handler intending to allow nested IRQs first saves EPC and ESTATUS in a kernel frame, and if necessary also CAUSE and BADADDR. A repeated IRQ will overwrite the hardware context. The kernel acknowledges the source on the board before enabling IE, otherwise the request may repeat. The kernel checks a bad user pointer and translates it in software before physical access on its own behalf.
 
-## 7. Граница версии
+<a id="7-граница-версии"></a>
 
-V1 рассчитана на однопроцессорную систему с MMU, таймером, консолью и блочным устройством. Потоки одного ядра могут использовать CAS для синхронизации. Плавающая точка реализуется программно согласно ABI. Профили SMP, DMA и когерентность нескольких ядер потребуют отдельной спецификации. Ядро ОС выбирает политику планирования и IPC, а службы процессов, файлов и имён могут жить в U. Обязательный результат CPU для программы определяется приведёнными правилами и упорядоченным потоком внешних событий.
+## 7. Version boundary
 
-Исторический ориентир для имён регистров — [DCPU-16 v1.7](https://gist.github.com/metaphox/3888117). Механизм адресных пространств учитывает опыт явной синхронизации MMU при повторном использовании ASID, описанный в [RISC-V Privileged Architecture](https://docs.riscv.org/reference/isa/priv/supervisor.html). Форматы команд, номера CSR и правила входа выше принадлежат DCPU-32.
+V1 is designed for a uniprocessor system with an MMU, timer, console, and block device. Threads of one kernel can use CAS for synchronization. Floating point is implemented in software according to the ABI. SMP, DMA, and multi-core coherence profiles will require a separate specification. The OS kernel chooses the scheduling and IPC policy, while process, file, and name services can live in U. The mandatory CPU result for a program is determined by the given rules and the ordered stream of external events.
+
+A historical reference for register names is [DCPU-16 v1.7](https://gist.github.com/metaphox/3888117). The address space mechanism takes into account the experience of explicit MMU synchronization when reusing ASIDs, described in [RISC-V Privileged Architecture](https://docs.riscv.org/reference/isa/priv/supervisor.html). The instruction formats, CSR numbers, and entry rules above belong to DCPU-32.

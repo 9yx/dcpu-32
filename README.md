@@ -1,59 +1,67 @@
+English · [Русский](README.ru.md)
+
 # DCPU-32
 
-DCPU-32 — однопроцессорная 32-битная виртуальная машина для прикладных программ и Unix-подобного микроядра. Репозиторий содержит эмулятор, ассемблер, SDK для приложений на Rust, спецификацию процессора и виртуальной платы, статический ELF32-загрузчик и независимую исполняемую модель на Lean 4. Слова инструкций имеют длину 4 байта, указатели адресуют байты. Сохранены характерные для DCPU имена регистров и псевдокоманд. Программам требуется машинный код DCPU-32.
+DCPU-32 is a single-processor 32-bit virtual machine for application programs and a Unix-like microkernel. The repository contains an emulator, an assembler, an SDK for Rust applications, a processor and virtual board specification, a static ELF32 loader, and an independent executable model in Lean 4. Instruction words are 4 bytes long, and pointers address bytes. Register and pseudo-instruction names characteristic of DCPU are preserved. Programs require DCPU-32 machine code.
 
-Для нативной компиляции Rust и LLVM IR доступен backend DCPU-32 для LLVM 23.1.6. [Сборка и запуск приложения](docs/llvm.md)
+For native Rust and LLVM IR compilation, a DCPU-32 backend for LLVM 23.1.6 is available. [Building and running an application](docs/llvm.md)
 
-## Где что находится
+<a id="где-что-находится"></a>
 
-| Если вы хотите… | Начните здесь |
+## What is where
+
+| If you want to… | Start here |
 |---|---|
-| Запустить программу или посмотреть команды эмулятора | [Первый запуск](#первый-запуск) и [CLI](src/main.rs) |
-| Понять инструкции, MMU и устройства | [Спецификация ISA](docs/isa.md), [виртуальная плата](docs/platform.md) и [границы пакетов эмулятора](docs/architecture.md) |
-| Написать приложение на Rust | [Гостевой SDK и пример](docs/guest-sdk.md), [сборка компилятора](tools/rustc-dcpu32/README.md) |
-| Запустить микроядро или проследить системный вызов | [Гостевая ОС](os/README.md) |
-| Проверить IPv4/TCP в госте | [Гостевой TCP](os/README.md#гостевой-tcp) |
-| Заблокировать диапазон файла из гостевой программы | [Блокировки диапазонов](os/user/README.md#блокировки-диапазонов) |
-| Прочитать или записать список буферов из гостевой программы | [Векторный ввод и вывод](os/user/README.md#векторный-ввод-и-вывод) |
-| Прочитать или записать файл в фоне из гостевой программы на Rust | [Файловый ввод-вывод и очереди](os/README.md#ввод-вывод-и-очереди) |
-| Измерить время или приостановить процесс | [Часы POSIX](os/user/README.md#часы-posix-и-ожидание) |
-| Обновить время доступа или изменения файла | [Временные метки файлов](os/user/README.md#временные-метки-файлов) |
-| Прочитать каталог из гостевой программы на C | [Потоки каталогов](os/user/README.md#потоки-каталогов-в-c) |
-| Получить абсолютный путь с раскрытием ссылок | [Канонический путь](os/user/README.md#канонический-путь) |
-| Изменить окружение гостевой программы на C | [Окружение процесса](os/user/README.md#окружение-процесса-в-c) |
-| Узнать ограничения гостевой ОС из программы | [Пределы системы](os/user/README.md#пределы-системы) |
-| Измерить время гостевой программы | [Команда time](os/programs/README.md#измерение-времени-команды) · [Интерфейсы C и Rust](os/user/README.md#процессорное-время) |
-| Дождаться результата дочернего процесса | [Создание процесса и ожидание](os/user/README.md#создание-процесса-и-ожидание) |
-| Прочитать состояние процесса через файловую систему | [Каталог процессов /proc](os/README.md#каталог-процессов-proc) |
-| Разделить память между независимыми процессами | [Именованная общая память POSIX](os/user/README.md#именованная-общая-память-posix) |
-| Дождаться события от другого процесса | [Безымянные семафоры](os/user/README.md#безымянные-семафоры-posix) · [Именованные семафоры](os/user/README.md#именованные-семафоры-posix) |
-| Обработать байтовые строки и буферы в C | [Строковые функции C](os/user/README.md#строки-и-буферы-c) |
-| Упорядочить русский текст в гостевой ОС | [LC_COLLATE](os/user/README.md#сортировка-текста) · [Модуль сравнения](os/collation/src/lib.rs) |
-| Установить правила ответов для гостевой локали | [Пример localedef](os/user/README.md#локали-и-кодировки) · [Компилятор](os/programs/src/bin/localedef.rs) |
-| Обработать сигнал и узнать его источник | [Сигналы внутри процесса](os/user/README.md#сигналы-внутри-процесса) |
-| Подключить файловый сервер или понять пространство имён ОС | [Архитектура ОС на 9P](os/9p.md) |
-| Разделить буферы между процессами или вывести кадр на экран | [Sysmem, POSIX и 9P](os/sysmem.md) |
-| Открыть OpenType-шрифт и нарисовать текст в GDI | [Fontations](os/gdi.md#fontations-и-opentype) |
-| Вывести векторную сцену на Hercules | [Vello CPU](os/gdi.md#векторная-графика-с-vello-cpu) |
-| Загрузить разделяемую библиотеку в гостевом Rust | [Динамическая загрузка](os/user/README.md#динамическая-загрузка) |
-| Проследить создание пары псевдотерминалов и обмен байтами | [Экспорт псевдотерминалов](os/9p.md#экспорт-псевдотерминалов) |
-| Загрузить гостевую ОС с томом exFAT | [Сервер exFAT и гостевая проверка](os/9p.md#корень-exfat) |
-| Открыть сетевое дерево `/net` в отдельном пространстве и менять маршруты через AF_NETLINK | [Гостевой пример](os/net/examples/network-route-probe.rs) · [Обработка запросов сетевым сервером 9P](os/net/src/ninep/route.rs) · запуск `make -C os linux-netlink-check` |
-| Передать данные между процессами через локальный сокет | [Потоковые сокеты](os/user/README.md#локальные-потоковые-сокеты) · [Датаграммы](os/user/README.md#локальные-датаграммы) · [Соединения с границами сообщений](os/user/README.md#соединения-с-границами-сообщений) |
-| Проследить выбор сообщения в очереди System V | [Домен очередей и проверка](os/user/README.md#очереди-сообщений-system-v) |
-| Проследить выбор сообщения по приоритету | [Именованные очереди POSIX](os/user/README.md#именованные-очереди-posix) |
-| Проследить блокировку массива операций System V | [Домен наборов семафоров](os/user/README.md#наборы-семафоров-system-v) |
-| Проследить удаление подключённого сегмента System V | [Домен общей памяти](os/user/README.md#общая-память-system-v) |
-| Запустить shell или написать гостевую утилиту | [Пользовательские программы](os/programs/README.md) |
-| Очистить или инициализировать гостевой терминал | [Утилита tput](os/programs/README.md#управление-терминалом) |
-| Просмотреть каталог гостя | [Утилита ls](os/programs/README.md#просмотр-каталогов) |
-| Найти процессы, использующие файл | [Утилита fuser](os/programs/README.md#поиск-процессов-по-файлу) |
-| Вычислить выражение с высокой точностью | [Утилита bc](os/programs/README.md#десятичные-вычисления) |
-| Посмотреть, какие свойства машины доказаны | [Модель и доказательства Lean](verification/README.md) |
+| Run a program or view emulator commands | [First run](#первый-запуск) and [CLI](src/main.rs) |
+| Understand instructions, the MMU, and devices | [ISA specification](docs/isa.md), [virtual board](docs/platform.md), and [emulator package boundaries](docs/architecture.md) |
+| Write an application in Rust | [Guest SDK and example](docs/guest-sdk.md), [building the compiler](tools/rustc-dcpu32/README.md) |
+| Run the microkernel or trace a system call | [Guest OS](os/README.md) |
+| Find hot functions and stacks of an application or count its calls to the guest POSIX service | [bpfprof](os/programs/src/bin/bpfprof.rs) · [Running and interpretation](docs/linux.md#профилирование-приложений) |
+| Load an eBPF filter from a guest process | [Guest example](os/user/src/bin/linux-bpf-probe.rs) · [Implementation and running](docs/linux.md#ebpf) |
+| Test IPv4/TCP in the guest | [Guest TCP](os/README.md#гостевой-tcp) |
+| Lock a range of a file from a guest program | [Range locks](os/user/README.md#блокировки-диапазонов) |
+| Read or write a list of buffers from a guest program | [Vectored input and output](os/user/README.md#векторный-ввод-и-вывод) |
+| Read or write a file in the background from a guest program in Rust | [File I/O and queues](os/README.md#ввод-вывод-и-очереди) |
+| Measure time or suspend a process | [POSIX clocks](os/user/README.md#часы-posix-и-ожидание) |
+| Update a file's access or modification time | [File timestamps](os/user/README.md#временные-метки-файлов) |
+| Read a directory from a guest program in C | [Directory streams](os/user/README.md#потоки-каталогов-в-c) |
+| Get an absolute path with symlink resolution | [Canonical path](os/user/README.md#канонический-путь) |
+| Change the environment of a guest program in C | [Process environment](os/user/README.md#окружение-процесса-в-c) |
+| Learn the guest OS limits from a program | [System limits](os/user/README.md#пределы-системы) |
+| Measure the time of a guest program | [time command](os/programs/README.md#измерение-времени-команды) · [C and Rust interfaces](os/user/README.md#процессорное-время) |
+| Wait for the result of a child process | [Process creation and waiting](os/user/README.md#создание-процесса-и-ожидание) |
+| Read process state through the file system | [/proc process directory](os/README.md#каталог-процессов-proc) |
+| Share memory between independent processes | [POSIX named shared memory](os/user/README.md#именованная-общая-память-posix) |
+| Wait for an event from another process | [Unnamed semaphores](os/user/README.md#безымянные-семафоры-posix) · [Named semaphores](os/user/README.md#именованные-семафоры-posix) |
+| Handle byte strings and buffers in C | [C string functions](os/user/README.md#строки-и-буферы-c) |
+| Order Russian text in the guest OS | [LC_COLLATE](os/user/README.md#сортировка-текста) · [Comparison module](os/collation/src/lib.rs) |
+| Set response rules for the guest locale | [localedef example](os/user/README.md#локали-и-кодировки) · [Compiler](os/programs/src/bin/localedef.rs) |
+| Handle a signal and learn its source | [Signals within a process](os/user/README.md#сигналы-внутри-процесса) |
+| Connect a file server or understand the OS namespace | [9P-based OS architecture](os/9p.md) |
+| Share buffers between processes or display a frame on screen | [Sysmem, POSIX, and 9P](os/sysmem.md) |
+| Open an OpenType font and draw text in GDI | [Fontations](os/gdi.md#fontations-и-opentype) |
+| Render a vector scene on Hercules | [Vello CPU](os/gdi.md#векторная-графика-с-vello-cpu) |
+| Load a shared library in guest Rust | [Dynamic loading](os/user/README.md#динамическая-загрузка) |
+| Trace the creation of a pseudoterminal pair and byte exchange | [Pseudoterminal export](os/9p.md#экспорт-псевдотерминалов) |
+| Boot the guest OS with an exFAT volume | [exFAT server and guest verification](os/9p.md#корень-exfat) |
+| Open the network tree `/net` in a separate space and change routes via AF_NETLINK | [Guest example](os/net/examples/network-route-probe.rs) · [Request handling by the 9P network server](os/net/src/ninep/route.rs) · running `make -C os linux-netlink-check` |
+| Transfer data between processes via a local socket | [Stream sockets](os/user/README.md#локальные-потоковые-сокеты) · [Datagrams](os/user/README.md#локальные-датаграммы) · [Message-boundary connections](os/user/README.md#соединения-с-границами-сообщений) |
+| Trace message selection in a System V queue | [Queue domain and verification](os/user/README.md#очереди-сообщений-system-v) |
+| Trace message selection by priority | [POSIX named queues](os/user/README.md#именованные-очереди-posix) |
+| Trace blocking of a System V operation array | [Semaphore set domain](os/user/README.md#наборы-семафоров-system-v) |
+| Trace removal of an attached System V segment | [Shared memory domain](os/user/README.md#общая-память-system-v) |
+| Run a shell or write a guest utility | [User programs](os/programs/README.md) |
+| Clear or initialize the guest terminal | [tput utility](os/programs/README.md#управление-терминалом) |
+| List a guest directory | [ls utility](os/programs/README.md#просмотр-каталогов) |
+| Find processes using a file | [fuser utility](os/programs/README.md#поиск-процессов-по-файлу) |
+| Evaluate an expression with high precision | [bc utility](os/programs/README.md#десятичные-вычисления) |
+| See which machine properties are proven | [Lean model and proofs](verification/README.md) |
 
-## Первый запуск
+<a id="первый-запуск"></a>
 
-Для сборки по умолчанию нужны Cargo и Rust ≥ 1.89. Интерактивный терминал работает без SDL. Выполните из корня проекта
+## First launch
+
+The default build requires Cargo and Rust ≥ 1.89. The interactive terminal works without SDL. Run from the project root
 
 ```sh
 cargo build --release
@@ -61,9 +69,11 @@ target/release/dcpu32 asm examples/hello.s /tmp/hello.dcpu
 target/release/dcpu32 run /tmp/hello.dcpu
 ```
 
-В интерактивном терминале на янтарном экране VT510 появится `Hi`. После HALT нажмите Enter для выхода. При перенаправлении stdout программа выдаёт байты `Hi\n`. Сведения о HALT, PC и числе завершённых инструкций выводятся в stderr. По умолчанию плата получает 64 МиБ RAM, исполняет плоский образ с физического адреса 0 и запускается в K.
+In the interactive terminal, `Hi` will appear on the amber VT510 screen. After HALT, press Enter to exit. When stdout is redirected, the program outputs the bytes `Hi\n`. Information about HALT, PC, and the number of completed instructions is printed to stderr. By default, the board gets 64 MiB of RAM, executes a flat image from physical address 0, and starts in K.
 
-### Пользовательская программа
+<a id="пользовательская-программа"></a>
+
+### User program
 
 ```sh
 target/release/dcpu32 asm examples/handler.s /tmp/handler.dcpu
@@ -72,13 +82,15 @@ target/release/dcpu32 elf-info /tmp/argv.elf
 target/release/dcpu32 run /tmp/handler.dcpu 100 --user /tmp/argv.elf --arg Q
 ```
 
-Гость выводит символ `Q`. Программа читает `argv[1]` через пользовательскую MMU. Инструкция SYS передаёт управление машинному коду из `handler.s`, который пишет байт в UART, возвращается через ERET и завершает машину по второму SYS. Номера этих двух сервисов принадлежат примеру. Ядро для собственной ОС можно загружать с обычной точки сброса командой `run`.
+The guest outputs the character `Q`. The program reads `argv[1]` through the user MMU. The SYS instruction transfers control to machine code from `handler.s`, which writes a byte to the UART, returns via ERET, and halts the machine on the second SYS. The numbers of these two services belong to the example. A kernel for your own OS can be loaded from the normal reset point with the command `run`.
 
-Параметр `--user` включает загрузочный стенд. Он проверяет статический ELF согласно ABI, загружает сегменты со страницами требуемых прав и нулевым BSS, выделяет пользовательский стек, заполняет стартовый блок и передаёт управление в U с разрешёнными IRQ. Имя файла образует `argv[0]`, повторяемые `--arg` и `--env` добавляют аргументы и окружение. TVEC указывает на начало переданного обработчика в физической RAM, отдельная страница служит стеком K. Эти физические кадры принадлежат ядру. Команда `asm-elf` строит статический образ с одним сегментом RX по VA 0x00400000. Загрузчик принимает также многосегментные образы профиля.
+The `--user` parameter enables the boot harness. It validates a static ELF according to the ABI, loads segments with pages of the required permissions and zero BSS, allocates a user stack, fills the startup block, and transfers control to U with IRQs enabled. The file name forms `argv[0]`, repeated `--arg` and `--env` add arguments and environment. TVEC points to the start of the passed handler in physical RAM, and a separate page serves as the K stack. These physical frames belong to the kernel. The command `asm-elf` builds a static image with a single RX segment at VA 0x00400000. The loader also accepts multi-segment profile images.
 
-### Приложение на Rust
+<a id="приложение-на-rust"></a>
 
-Гостевые приложения собирает rustc со встроенной целью `dcpu32-unknown-none-elf`. Сначала соберите [компилятор и гостевую библиотеку core](tools/rustc-dcpu32/README.md).
+### Rust application
+
+Guest applications are built by rustc with the built-in target `dcpu32-unknown-none-elf`. First build the [compiler and guest core library](tools/rustc-dcpu32/README.md).
 
 ```sh
 export RUSTC="$PWD/target/rustc-dcpu32/x86_64-unknown-linux-gnu/stage1/bin/rustc"
@@ -89,76 +101,90 @@ target/release/dcpu32 asm examples/handler.s /tmp/handler.dcpu
 target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg --upper --arg rust
 ```
 
-Гость выводит `hello: RUST` и перевод строки. Начать собственный пакет можно с [исходника hello](guest/hello/src/main.rs). [Сборка и границы двоичной совместимости](docs/rust-apps.md) · [API гостевой библиотеки](docs/guest-sdk.md)
+The guest outputs `hello: RUST` and a newline. You can start your own package from the [hello source](guest/hello/src/main.rs). [Building and binary compatibility boundaries](docs/rust-apps.md) · [Guest library API](docs/guest-sdk.md)
 
-### Терминал DEC VT510
+<a id="терминал-dec-vt510"></a>
 
-Команда `run` выбирает VT510, когда stdin и stdout подключены к интерактивному терминалу. Работает и по SSH с выделенным TTY. Для отдельного янтарного окна установите библиотеку разработки SDL3 и соберите с `--features sdl3`. Оба варианта используют одну модель экрана, клавиатуры и ответов DEC. Пример гостевого приложения читает ответ о положении курсора и затем принимает ввод через UART. [Запуск, управление и совместимость VT510](docs/vt510.md)
+### DEC VT510 terminal
 
-### Цветной дисплей VirtIO-GPU
+The `run` command selects VT510 when stdin and stdout are connected to an interactive terminal. It also works over SSH with an allocated TTY. For a separate amber window, install the SDL3 development library and build with `--features sdl3`. Both variants use the same model of the screen, keyboard, and DEC responses. The example guest application reads the cursor position response and then accepts input via the UART. [Running, controls, and VT510 compatibility](docs/vt510.md)
 
-`make -C os virtio-gpu` загружает микроядро и открывает цветной монитор SDL3. Гостевой пример рисует в коллекцию sysmem через POSIX и 9P. Режим экрана — 2560×1440, 8 бит на канал RGB. [Запуск, устройство и гостевой драйвер](docs/virtio-gpu.md)
+<a id="цветной-дисплей-virtio-gpu"></a>
 
-Плата также поддерживает VirtIO для диска, клавиатуры и мыши, звука, каталога хоста и Ethernet. [Флаги запуска, интерфейсы POSIX и гостевые проверки](docs/virtio-devices.md)
+### VirtIO-GPU color display
 
-### Видеокарта Hercules
+`make -C os virtio-gpu` loads the microkernel and opens an SDL3 color monitor. The guest example draws the primary frame in Sysmem and shows a separate plane via POSIX and 9P. The screen mode is 2560×1440, 8 bits per RGB channel. [Running, planes, and the guest driver](docs/virtio-gpu.md)
 
-`--hgc` устанавливает карту Hercules GB101 и открывает монохромный янтарный монитор SDL3. Гостевая программа управляет 6845 и заполняет видеопамять через MMIO. Карта показывает текст 80×25 или графику 720×348. [Запуск примера и регистры HGC](docs/hgc.md)
+The board also supports VirtIO for disk, keyboard and mouse, sound, a host directory, and Ethernet. [Launch flags, POSIX interfaces, and guest checks](docs/virtio-devices.md)
 
-Гостевой `MessageBeep` передаёт сигнал через `/dev/speaker`. Он звучит при запуске демо USER с `--hgc` и доступным устройством аудиовывода. [Запуск демо USER](os/win-user.md) · [Аудиоадаптер SDL3](src/speaker_audio.rs)
+<a id="видеокарта-hercules"></a>
 
-## Запуск и устройства
+### Hercules video card
 
-`dcpu32 --help` перечисляет параметры. Необязательное число сразу после имени образа в командах `run` и `trace` задаёт предел шагов (по умолчанию 10 миллионов). Завершённая инструкция и вход по исключению считаются отдельными шагами. В режиме `run` исчерпанный предел, непробуждённое ожидание и Fatal возвращают ошибку, с состоянием CPU в stderr. В режиме `trace` последние состояния, включая Fatal, остаются данными трассы.
+`--hgc` installs the Hercules GB101 card and opens a monochrome amber SDL3 monitor. The guest program controls 6845 and fills video memory via MMIO. The card displays text 80×25 or graphics 720×348. [Running the example and HGC registers](docs/hgc.md)
 
-- `--ram-mib 16` выбирает размер RAM в МиБ. Физическая плата принимает от 16 до 1024 МиБ. Через Rust API допустим любой размер из этого диапазона, кратный странице.
-- `--vt510` явно выбирает VT510 в TTY. `--sdl3` открывает окно при сборке с одноимённой фичей. В терминале `Ctrl+]` закрывает сеанс.
-- `--hgc` выбирает монитор Hercules при сборке с фичей `sdl3`. `--hgc-printer NEW_FILE` сохраняет байты параллельного порта в новый файл.
-- `--console` включает реальное время и ввод с stdin. Часы хоста порождают TICK в микросекундах, байты поступают в FIFO UART. Это позволяет обработать таймер и ввод также во время WFI. Настройки эха и построчного ввода определяет терминал хоста.
-- `--events FILE` задаёт детерминированный поток внешних событий. Каждая строка содержит порядковую границу, вид и десятичное значение, например `0 rx 65` или `12 tick 1000`. Граница 0 предшествует первой инструкции. Строки упорядочены по номеру шага, несколько событий на одной границе применяются в порядке файла. Для пробуждения после WFI событие нужно предъявить на достигнутой границе. Время в режиме воспроизведения продвигает только TICK.
-- `--disk FILE` и `--disk-ro FILE` подключают файл из целых секторов по 512 байт. Файловый адаптер читает секторы по запросу и хранит изменённые секторы в памяти до завершения сеанса. CLI сбрасывает изменения в файл и проверяет результат синхронизации даже при остановке по лимиту. Параллельные сеансы чтения разрешены, пишущий сеанс использует исключительную блокировку. Для библиотечного сеанса вызовите `Board::flush_disk()`. При ошибке сброса объект сохраняет изменения для повтора. Аварийное завершение хоста может прервать сохранение диска.
-- `--ethernet 127.0.0.1:12000 127.0.0.1:12001` подключает виртуальный Ethernet PIO к узлу на втором UDP-адресе. Проверка `cargo test --test ethernet` запускает гостевой образ и обменивается кадрами с локальным узлом. [Регистры Ethernet](docs/platform.md#ethernet-pio)
-- `run --block-cache` включает кеш декодированных блоков. Например, `dcpu32 run image.bin 10000000 --block-cache`. Сравнение режимов на гостевой ОС описано в [измерениях эмулятора](docs/performance.md).
-- `--no-cache` отключает TLB и кеш декодирования. Команда `trace IMAGE STEPS` пишет по строке на архитектурный шаг. Порядок 34 полей согласован с [моделью Lean](verification/README.md). Для машинного сравнения UART не примешивается к stdout трассы.
+The guest `MessageBeep` sends a signal via `/dev/speaker`. It sounds when the USER demo is launched with `--hgc` and an available audio output device. [Running the USER demo](os/win-user.md) · [SDL3 audio adapter](src/speaker_audio.rs)
 
-## Структура
+<a id="запуск-и-устройства"></a>
 
-| Каталог | Ответственность |
+## Running and devices
+
+`dcpu32 --help` lists the parameters. An optional number immediately after the image name in the `run` and `trace` commands sets the step limit (default 10 million). A completed instruction and an exception entry count as separate steps. In `run` mode, an exhausted limit, an unawakened wait, and Fatal return an error, with the CPU state on stderr. In `trace` mode, the last states, including Fatal, remain as trace data.
+
+- `--ram-mib 16` selects the RAM size in MiB. The physical board accepts from 16 to 1024 MiB. Through the Rust API, any size in this range that is a multiple of a page is allowed.
+- `--vt510` explicitly selects VT510 in a TTY. `--sdl3` opens a window when built with the feature of the same name. In the terminal, `Ctrl+]` closes the session.
+- `--hgc` selects the Hercules monitor when built with the `sdl3` feature. `--hgc-printer NEW_FILE` saves the parallel port bytes to a new file.
+- `--console` enables real time and input from stdin. The host clock generates TICK in microseconds, and bytes arrive in the UART FIFO. This allows the timer and input to be handled also during WFI. Echo and line-input settings are determined by the host terminal.
+- `--events FILE` sets a deterministic stream of external events. Each line contains an ordinal boundary, a kind, and a decimal value, for example `0 rx 65` or `12 tick 1000`. Boundary 0 precedes the first instruction. Lines are ordered by step number; multiple events at the same boundary are applied in file order. To wake after WFI, the event must be presented at the reached boundary. In replay mode, time advances only by TICK.
+- `--disk FILE` and `--disk-ro FILE` attach a file of whole sectors of 512 bytes. The file adapter reads sectors on demand and keeps modified sectors in memory until the session ends. The CLI flushes changes to the file and verifies the synchronization result even when stopped by the limit. Concurrent read sessions are allowed; a writing session uses an exclusive lock. For a library session, call `Board::flush_disk()`. On a flush error, the object retains the changes for retry. An abnormal host termination may interrupt disk saving.
+- `--ethernet 127.0.0.1:12000 127.0.0.1:12001` connects the virtual Ethernet PIO to a node at the second UDP address. The `cargo test --test ethernet` check starts the guest image and exchanges frames with the local node. [Ethernet registers](docs/platform.md#ethernet-pio)
+- `run --block-cache` enables the decoded block cache. For example, `dcpu32 run image.bin 10000000 --block-cache`. A comparison of modes on the guest OS is described in [emulator measurements](docs/performance.md).
+- `--no-cache` disables the TLB and the decode cache. The `trace IMAGE STEPS` command writes one line per architectural step. The order of the 34 fields is consistent with the [Lean model](verification/README.md). For machine comparison, UART is not mixed into the trace stdout.
+
+<a id="структура"></a>
+
+## Structure
+
+| Directory | Responsibility |
 |---|---|
-| [crates/domain](crates/domain/src) | ISA, CPU, MMU и контракт шины `Bus` |
-| [crates/application](crates/application/src) | Выполнение машины и загрузка процесса через порт `BootMemory` |
-| [crates/adapters](crates/adapters/src) | Плата и устройства, файловый диск и ассемблер |
-| [crates/elf](crates/elf/src/lib.rs) | Общий формат ELF32 для линкера и загрузчика |
-| [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Буферы Ethernet PIO и внешний UDP-транспорт |
-| [os/net/](os/net/src/bin/network-server.rs) | Гостевая служба TCP через 9P. Запуск и проверка описаны в [руководстве ОС](os/README.md#гостевой-tcp). |
-| [crates/virtio-gpu](crates/virtio-gpu/src) / [транспорт MMIO](crates/adapters/src/virtio_gpu.rs) / [окно SDL3](src/virtio_monitor.rs) | Ресурсы VirtIO-GPU 2D, очередь команд и цветной экран |
-| [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Модель Hercules GB101 и янтарный монитор SDL3 |
-| [crates/adapters/src/speaker.rs](crates/adapters/src/speaker.rs) / [src/speaker_audio.rs](src/speaker_audio.rs) | Системный динамик платы и вывод звука через SDL3 |
-| [crates/vt510](crates/vt510/src) | Потоковый протокол DEC, страничная память и кодирование клавиш |
-| [crates/vt510-tty](crates/vt510-tty/src) / [crates/vt510-window](crates/vt510-window/src) | Представления терминала в TTY и окне SDL3 |
-| [Гостевая Curses](os/user/src/curses) | Текстовые окна через POSIX TTY и VT510 · [C API и запуск](os/README.md#curses) |
-| [src](src) | Сборка CLI из конкретных адаптеров и публичный фасад библиотеки |
-| [tools/dcpu32-rust](tools/dcpu32-rust) | Сборка Cargo-проекта и генерация машинного кода DCPU-32 |
-| [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |
-| [os/pmgre](os/pmgre/src/lib.rs) | Растровые операции PMGRE над цветом и палитрой устройства |
-| [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [пример, путь кадра через POSIX и 9P и запуск](os/gpi.md) |
-| [Печать GPI на LPT1](os/programs/src/gpi_printer.rs) | Прямой и буферизованный вывод IBM 4201 через POSIX и 9P · [открытие HDC и проверка](os/gpi.md#текущее-покрытие) |
-| [Очередь печати GPI](os/programs/src/bin/gpi-spooler.rs) | Пользовательская служба для готовых заданий IBM_Q_STD · [запуск и гостевая проверка](os/gpi.md#служба-очереди-печати) |
-| [PMWIN.DLL](os/pmwin.md) | Нативная очередь сообщений Presentation Manager · загрузка DLL через POSIX и 9P · `make -C os pmwin-check` |
-| [Сегменты PMGRE](os/user/src/ninep/gre_segments.rs) | Общая память графической службы и выдача по PID · [гостевой сценарий выдачи](os/programs/src/bin/gpi-demo.rs), запуск `make -C os gpi-check` |
-| [os/gdi](os/gdi/src) | 32-битные контексты, графические объекты и растеризация GDI в гостевых приложениях |
-| [os/win-user](os/win-user/src) | 32-битные окна и перерисовка через GDI · [запуск USER, межпроцессные сообщения и буфер обмена через 9P](os/win-user.md) |
-| [os/ne-resources](os/ne-resources/src/lib.rs) | Общая таблица ресурсов NE для строк USER и шрифтов GDI |
-| [Каталог шрифтов GDI](os/user/src/ninep/font_session.rs) | Общие регистрации NE-шрифтов через `/dev/gdifontctl` и `/dev/gdifonts` · [гостевой запуск и сценарий](os/gdi.md) |
-| [os](os/README.md) | Микроядро, POSIX-служба, серверы 9P и [запуск гостевой программы](os/README.md#как-запускается-новая-программа) |
-| [io_uring](os/user/src/io_uring) / [очереди POSIX-службы](os/user/src/server/io_uring.rs) | Асинхронный ввод-вывод через sysmem, общий для потоков и процессов. [Гостевая проверка](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
-| [Контроллеры cgroups v2](os/kernel/src/scheduler/cgroup.rs) / [служба 9P](os/user/src/ninep/boot/cgroup.rs) | Ограничить CPU и память группы процессов через `/sys/fs/cgroup`. [Гостевой пример](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
-| [os/rootfs](os/rootfs/etc) | Файлы `/etc` штатного диска гостевой оболочки · [первый запуск](os/README.md#первый-запуск) |
-| [verification](verification/README.md) | Исполняемая модель Lean и доказанные свойства |
+| [crates/domain](crates/domain/src) | ISA, CPU, MMU and the `Bus` bus contract |
+| [crates/application](crates/application/src) | Machine execution and process loading through the `BootMemory` port |
+| [crates/adapters](crates/adapters/src) | Board and devices, file disk and assembler |
+| [crates/elf](crates/elf/src/lib.rs) | Shared ELF32 format for the linker and loader |
+| [crates/adapters/src/ethernet.rs](crates/adapters/src/ethernet.rs) / [src/ethernet.rs](src/ethernet.rs) | Ethernet PIO buffers and external UDP transport |
+| [os/net/](os/net/src/bin/network-server.rs) | Guest TCP service over 9P. Startup and verification are described in the [OS guide](os/README.md#гостевой-tcp). |
+| [crates/virtio-gpu](crates/virtio-gpu/src) / [MMIO transport](crates/adapters/src/virtio_gpu.rs) / [SDL3 window](src/virtio_monitor.rs) | VirtIO-GPU 2D resources, command queue and color screen |
+| [crates/hgc](crates/hgc/src) / [src/hgc_monitor.rs](src/hgc_monitor.rs) | Hercules GB101 model and amber SDL3 monitor |
+| [crates/adapters/src/speaker.rs](crates/adapters/src/speaker.rs) / [src/speaker_audio.rs](src/speaker_audio.rs) | Board system speaker and audio output via SDL3 |
+| [crates/vt510](crates/vt510/src) | DEC streaming protocol, page memory and key encoding |
+| [crates/vt510-tty](crates/vt510-tty/src) / [crates/vt510-window](crates/vt510-window/src) | Terminal views in TTY and SDL3 window |
+| [Guest Curses](os/user/src/curses) | Text windows via POSIX TTY and VT510 · [C API and startup](os/README.md#curses) |
+| [src](src) | CLI assembly from concrete adapters and the public library facade |
+| [tools/dcpu32-rust](tools/dcpu32-rust) | Cargo project build and DCPU-32 machine code generation |
+| [guest](guest) | Separate Cargo workspace with the SDK and the `hello` application |
+| [os/pmgre](os/pmgre/src/lib.rs) | PMGRE raster operations over device color and palette |
+| [os/gpi](os/gpi/src/lib.rs) | Presentation space OS/2 1.1 · [example, frame path through POSIX and 9P, and startup](os/gpi.md) |
+| [GPI printing on LPT1](os/programs/src/gpi_printer.rs) | Direct and buffered IBM 4201 output via POSIX and 9P · [HDC opening and verification](os/gpi.md#текущее-покрытие) |
+| [GPI print queue](os/programs/src/bin/gpi-spooler.rs) | User service for ready IBM_Q_STD jobs · [startup and guest verification](os/gpi.md#служба-очереди-печати) |
+| [PMWIN.DLL](os/pmwin.md) | Native Presentation Manager message queue · DLL loading via POSIX and 9P · `make -C os pmwin-check` |
+| [PMGRE segments](os/user/src/ninep/gre_segments.rs) | Graphics service shared memory and allocation by PID · [guest allocation scenario](os/programs/src/bin/gpi-demo.rs), startup `make -C os gpi-check` |
+| [os/gdi](os/gdi/src) | 32-bit contexts, graphics objects and GDI rasterization in guest applications |
+| [os/win-user](os/win-user/src) | 32-bit windows and repainting via GDI · [USER startup, interprocess messages and clipboard via 9P](os/win-user.md) |
+| [os/ne-resources](os/ne-resources/src/lib.rs) | Shared NE resource table for USER strings and GDI fonts |
+| [GDI font directory](os/user/src/ninep/font_session.rs) | Shared NE font registrations via `/dev/gdifontctl` and `/dev/gdifonts` · [guest startup and scenario](os/gdi.md) |
+| [os](os/README.md) | Microkernel, POSIX service, 9P servers and [guest program startup](os/README.md#как-запускается-новая-программа) |
+| [Descriptors and exe in procfs](os/user/src/filesystem/proc_links.rs) | Reopening a held file via `/proc/self/fd`. [Guest verification](os/user/src/bin/linux-proc-probe.rs) — `make -C os linux-proc-check`. |
+| [cgroups v2 via 9P](os/user/src/ninep/boot/cgroup.rs) / [scheduler](os/kernel/src/scheduler/cgroup.rs) / [page accounting](os/kernel/src/memory/frames.rs) | CPU and RAM controllers in `/sys/fs/cgroup`. [Two-process verification](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
+| [io_uring](os/user/src/io_uring) / [POSIX service queues](os/user/src/server/io_uring.rs) | Asynchronous I/O via sysmem, shared by threads and processes. [Guest verification](os/user/src/bin/linux-uring-probe.rs) — `make -C os linux-uring-check`. |
+| [cgroups v2 controllers](os/kernel/src/scheduler/cgroup.rs) / [9P service](os/user/src/ninep/boot/cgroup.rs) | Limit CPU and memory of a process group via `/sys/fs/cgroup`. [Guest example](os/user/src/bin/linux-cgroup-probe.rs) — `make -C os linux-cgroup-check`. |
+| [os/rootfs](os/rootfs/etc) | Files of the `/etc` guest shell's standard disk · [first startup](os/README.md#первый-запуск) |
+| [verification](verification/README.md) | Executable Lean model and proven properties |
 
-Направление зависимостей проверяет Cargo. Контракты портов и порядок загрузки описаны в [архитектуре эмулятора](docs/architecture.md).
+The dependency direction is checked by Cargo. Port contracts and load order are described in the [emulator architecture](docs/architecture.md).
 
-## Проверка
+<a id="проверка"></a>
+
+## Verification
 
 ```sh
 cargo test --workspace --locked
@@ -169,21 +195,25 @@ make -C tools/llvm-dcpu32 check
 cargo bench --bench performance
 ```
 
-Для проверки модели нужен Lean 4.35.0 с Lake в PATH, для сравнения трасс — Python 3.10 или новее. Rust-тесты и запуск эмулятора автономны. Стенд сравнивает Lean с Rust при включённых и выключенных кешах, в том числе на переключении ASID, повторе записи после COW и обработке событий устройств. Сравнение трасс устанавливает соответствие на данном корпусе. Объекты универсальных доказательств перечислены в руководстве Lean.
+To check the model, Lean 4.35.0 with Lake in PATH is required; to compare traces, Python 3.10 or newer. Rust tests and emulator startup are self-contained. The harness compares Lean with Rust with caches enabled and disabled, including on ASID switching, write replay after COW, and device event handling. Trace comparison establishes correspondence on this corpus. The objects of the universal proofs are listed in the Lean guide.
 
-## Документация
+<a id="документация"></a>
 
-| Документ | Содержание |
+## Documentation
+
+| Document | Content |
 |---|---|
-| [ISA 1.0-draft](docs/isa.md) | Кодирование, MMU, CSR, U/K, точные исключения |
-| [Плата](docs/platform.md) | Холодная загрузка, RAM, часы, UART, секторный ввод-вывод |
-| [ABI](docs/abi.md) | ILP32, регистры IPC, стек, аргументы, формат программы |
-| [Ассемблер](docs/assembler.md) | Синтаксис, метки, директивы и загрузочный адрес |
-| [Контрольные примеры](docs/conformance.md) | Ожидаемые состояния и границы формальной проверки |
-| [Измерения](docs/performance.md) | Методика, хост, проверяемые результаты и исходные длительности гостевых нагрузок |
+| [ISA 1.0-draft](docs/isa.md) | Encoding, MMU, CSR, U/K, precise exceptions |
+| [Board](docs/platform.md) | Cold boot, RAM, clock, UART, sector I/O |
+| [ABI](docs/abi.md) | ILP32, IPC registers, stack, arguments, program format |
+| [Assembler](docs/assembler.md) | Syntax, labels, directives and load address |
+| [Test cases](docs/conformance.md) | Expected states and boundaries of formal verification |
+| [Measurements](docs/performance.md) | Methodology, host, verified results and raw durations of guest workloads |
 
-Гостевая ОС загружает статические ELF и поддерживает процессы, консоль и анонимные каналы. Команда `make -C os shell` запускает оболочку с архивным корнем и изменяемым `/tmp`, экспортируемыми отдельной службой 9P2000.L. Профиль `make -C os exfat-image` подключает изменяемый том exFAT через 9P. Интерфейсы описаны в [руководстве по ОС](os/README.md).
+The guest OS loads static ELFs and supports processes, console and anonymous pipes. The `make -C os shell` command starts the shell with an archive root and a mutable `/tmp`, exported by a separate 9P2000.L service. The `make -C os exfat-image` profile mounts a mutable exFAT volume via 9P. The interfaces are described in the [OS guide](os/README.md).
 
-## Лицензия
+<a id="лицензия"></a>
 
-Проект распространяется по [лицензии MIT](LICENSE).
+## License
+
+The project is distributed under the [MIT license](LICENSE).

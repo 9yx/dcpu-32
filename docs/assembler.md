@@ -1,10 +1,16 @@
-# Ассемблер DCPU-32
+English · [Русский](assembler.ru.md)
 
-Ассемблер принимает UTF-8 и возвращает плоский образ с базовым байтовым адресом 0. В Rust точка входа — `dcpu32::assembler::assemble(&str) -> Result<Vec<u8>, String>`. При ошибке возвращается сообщение с номером строки. Для сегмента приложения `assemble_at(source, base)` присваивает первому байту заданный виртуальный адрес. Метки и `.org` используют абсолютные адреса, размер результата включает только байты начиная с base. Например, `.word here` на метке `here` в начале сегмента с базой `0x00400000` записывает `00 00 40 00`. Образ может закончиться сразу за байтом `0xffffffff`; следующая метка или байт вышли бы за адресное пространство. Машинные слова записываются в little-endian. Кодировка, роли полей и порядок операндов каждой машинной команды приведены в [спецификации ISA](isa.md).
+<a id="ассемблер-dcpu-32"></a>
 
-## Запись программы
+# DCPU-32 assembler
 
-На строке разрешены метки вида `name:`, затем одна команда или директива. Метка обозначает байтовый адрес следующего элемента. Первый символ имени — латинская буква или подчёркивание, остальные также могут быть цифрами. Метки различают регистр букв и допускают ссылки вперёд. Имена команд, регистров, CSR и директив регистр букв игнорируют. Комментарий начинается с `;` или `#` и продолжается до конца строки. Операнды разделяются запятыми.
+The assembler accepts UTF-8 and returns a flat image with a base byte address of 0. In Rust, the entry point is `dcpu32::assembler::assemble(&str) -> Result<Vec<u8>, String>`. On error, a message with the line number is returned. For the application segment, `assemble_at(source, base)` assigns the given virtual address to the first byte. Labels and `.org` use absolute addresses; the result size includes only bytes starting from base. For example, `.word here` at label `here` at the start of a segment with base `0x00400000` writes `00 00 40 00`. The image may end immediately after byte `0xffffffff`; the next label or byte would go beyond the address space. Machine words are written in little-endian. The encoding, field roles and operand order of each machine instruction are given in the [ISA specification](isa.md).
+
+<a id="запись-программы"></a>
+
+## Writing a program
+
+A line allows labels of the form `name:`, followed by one instruction or directive. A label denotes the byte address of the next element. The first character of a name is a Latin letter or underscore; the remaining characters may also be digits. Labels are case-sensitive and allow forward references. Instruction, register, CSR and directive names are case-insensitive. A comment starts with `;` or `#` and continues to the end of the line. Operands are separated by commas.
 
 ```asm
         LA   I, message
@@ -17,27 +23,29 @@ twice:  ADD  A, A, A
 message: .byte 21
 ```
 
-Имена `A, B, C, X, Y, Z, I, J, R8, R9, R10, EX, ZERO, TP, L, SP` совпадают по порядку с `r0…r15`. CSR принимают имена из ISA или числовой 18-битный беззнаковый индекс. Например, `CSRW TVEC,A` и `CSRR B,0x01`. Нераспределённые числовые индексы кодируются для программ, проверяющих исключение Illegal.
+The names of `A, B, C, X, Y, Z, I, J, R8, R9, R10, EX, ZERO, TP, L, SP` match `r0…r15` in order. CSRs accept names from the ISA or a numeric 18-bit unsigned index. For example, `CSRW TVEC,A` and `CSRR B,0x01`. Unallocated numeric indices are encoded for programs that check the Illegal exception.
 
-Десятичные целые записываются как `17`, шестнадцатеричные как `0xff`, двоичные как `0b101`. Допустим ведущий знак. Для загрузок и сохранений адрес пишется `[SP]`, `[SP + 8]` или `[SP - 4]`. Смещение измеряется в байтах и занимает знаковые 18 бит. В условных переходах, JMP и CALL **метка обозначает цель**, а **число обозначает знаковое смещение в командах от следующего PC**. Например, `JMP -1` зацикливает текущую команду. JALR использует байтовое смещение от регистра базы.
+Decimal integers are written as `17`, hexadecimal as `0xff`, binary as `0b101`. A leading sign is allowed. For loads and stores, the address is written as `[SP]`, `[SP + 8]` or `[SP - 4]`. The offset is measured in bytes and occupies signed 18 bits. In conditional branches, JMP and CALL, **a label denotes the target**, and **a number denotes a signed offset in instructions from the next PC**. For example, `JMP -1` loops the current instruction. JALR uses a byte offset from the base register.
 
-Непосредственные поля проверяются по правилам ISA. ADDI и JALR принимают −131072…131071, ANDI/ORI/XORI принимают 0…262143, LUI и AUIPC — 0…4194303. Для построения абсолютной константы или загрузки адреса метки целиком подходят `LI` и `LA`. В операндах `LI`, `LA`, относительных переходов, `.word` и `.byte` допустимы адреса вида `метка + число` и `метка - число`. Число задаёт смещение в байтах от 0 до 0xffffffff, адрес вычисляется по модулю 2³². Например, `LA B,table+4` загружает адрес второго 32-битного элемента, а `JMP loop+4` переходит к инструкции после метки `loop`. Для `.byte` итоговый адрес должен помещаться в байт.
+Immediate fields are checked according to the ISA rules. ADDI and JALR accept −131072…131071, ANDI/ORI/XORI accept 0…262143, LUI and AUIPC — 0…4194303. To construct an absolute constant or load a label address, `LI` and `LA` are fully suitable. In the operands of `LI`, `LA`, relative branches, `.word` and `.byte`, addresses of the form `метка + число` and `метка - число` are allowed. The number specifies a byte offset from 0 to 0xffffffff; the address is computed modulo 2³². For example, `LA B,table+4` loads the address of the second 32-bit element, and `JMP loop+4` jumps to the instruction after label `loop`. For `.byte`, the resulting address must fit in a byte.
 
-| Псевдокоманда | Развёртка |
+| Pseudo-instruction | Expansion |
 |---|---|
 | `SET d,a` | `BOR d,a,ZERO` |
 | `RET` | `JALR ZERO,L,0` |
 | `JSR target` | `CALL target` |
-| `LI d,c` или `LA d,c` | `LUI d,c>>10`, затем `ORI d,d,c&1023`. Занимает 8 байтов для любого значения c |
+| `LI d,c` or `LA d,c` | `LUI d,c>>10`, then `ORI d,d,c&1023`. Occupies 8 bytes for any value of c |
 
-## Данные и размещение
+<a id="данные-и-размещение"></a>
 
-| Директива | Действие |
+## Data and placement
+
+| Directive | Action |
 |---|---|
-| `.byte v, …` | Записать по байту на значение в диапазоне −128…255 |
-| `.word v, …` | Записать по четыре байта little-endian на значение в диапазоне −2³¹…2³²−1 |
-| `.space n` | Добавить n нулевых байтов |
-| `.align n` | Дополнить нулями до адреса, кратного n байтам. n — положительная степень двух |
-| `.org n` | Дополнить нулями до абсолютного байтового адреса n; движение назад является ошибкой |
+| `.byte v, …` | Write one byte per value in the range −128…255 |
+| `.word v, …` | Write four little-endian bytes per value in the range −2³¹…2³²−1 |
+| `.space n` | Add n zero bytes |
+| `.align n` | Pad with zeros to an address that is a multiple of n bytes. n is a positive power of two |
+| `.org n` | Pad with zeros to the absolute byte address n; moving backwards is an error |
 
-В данных вместо числа можно записать адрес метки, помещающийся в соответствующее поле. Параметры размещения — числовые константы. Слова данных допускают плотную упаковку, но чтение LDW и адрес каждой инструкции требуют выравнивания на 4. Перед кодом после байтовых данных можно поставить `.align 4`. Размер образа ограничен максимальной физической RAM платы (1 ГиБ). Загрузчик проверяет вместимость выбранной конфигурации.
+In data, instead of a number, you can write a label address that fits in the corresponding field. Placement parameters are numeric constants. Data words allow dense packing, but LDW reads and the address of each instruction require alignment to 4. Before code, after byte data, you can place `.align 4`. The image size is limited by the board's maximum physical RAM (1 GiB). The loader checks the capacity of the selected configuration.
