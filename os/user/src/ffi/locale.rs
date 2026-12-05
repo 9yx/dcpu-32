@@ -2,10 +2,10 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::encoding::Charmap;
-use crate::locale_data::{self, Messages};
+use crate::locale_data::{self, Messages, WidthRecord};
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -31,6 +31,7 @@ pub const LC_ALL_MASK: c_int = (1 << LC_ALL) - 1;
 #[derive(Clone, Copy)]
 pub struct Locale {
     categories: [Builtin; LC_MESSAGES as usize],
+    ctype: Option<(MessageName, &'static CtypeProfile)>,
     messages: MessageName,
     message_patterns: Messages<'static>,
     numeric: Option<(MessageName, &'static NumericLocale)>,
@@ -41,6 +42,21 @@ pub struct Locale {
 }
 
 pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX);
+
+struct CtypeProfile {
+    charmap: Charmap,
+    widths: Option<WidthRecord<'static>>,
+}
+
+static BUILTIN_CTYPE: [CtypeProfile; Charmap::ALL.len()] = {
+    let mut profiles = [const { CtypeProfile { charmap: Charmap::Latin1, widths: None } }; Charmap::ALL.len()];
+    let mut index = 0;
+    while index < profiles.len() {
+        profiles[index].charmap = Charmap::ALL[index];
+        index += 1;
+    }
+    profiles
+};
 
 #[derive(Clone, Copy)]
 enum Builtin {
@@ -211,7 +227,7 @@ fn category_mask(category: c_int) -> Option<c_int> {
 }
 
 const MESSAGE_LIMIT: usize = locale_data::NAME_CAPACITY;
-const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + 4 * MESSAGE_LIMIT;
+const COMPOSITE_CAPACITY: usize = LOCALE_ENV.len() * (12 + MESSAGE_LIMIT + 2);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -247,7 +263,7 @@ impl MessageName {
 
 static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
-static GLOBAL_CHARMAP: AtomicU8 = AtomicU8::new(Charmap::Latin1 as u8);
+static GLOBAL_CTYPE: AtomicPtr<CtypeProfile> = AtomicPtr::new(ptr::addr_of!(BUILTIN_CTYPE[0]).cast_mut());
 static GLOBAL_TIME: AtomicPtr<TimeLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_TIME).cast_mut());
 static GLOBAL_NUMERIC: AtomicPtr<NumericLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_NUMERIC).cast_mut());
 static GLOBAL_MONETARY: AtomicPtr<MonetaryLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_MONETARY).cast_mut());
@@ -256,6 +272,7 @@ static GLOBAL_RUSSIAN_COLLATION: AtomicBool = AtomicBool::new(false);
 impl Locale {
     const POSIX: Self = Self {
         categories: [Builtin::Posix; LC_MESSAGES as usize],
+        ctype: None,
         messages: MessageName::C,
         message_patterns: Messages::POSIX,
         numeric: None,
@@ -268,7 +285,7 @@ impl Locale {
     fn name(&self, category: usize) -> &CStr {
         match category {
             category if category == LC_ALL as usize => {
-                let first = self.categories[0].name();
+                let first = self.name(LC_CTYPE as usize);
                 if (0..self.categories.len()).all(|index| self.name(index) == first)
                     && self.messages.bytes() == first.to_bytes()
                 {
@@ -280,6 +297,10 @@ impl Locale {
             category if category == LC_MESSAGES as usize => {
                 CStr::from_bytes_until_nul(&self.messages.bytes).unwrap()
             }
+            category if category == LC_CTYPE as usize => self.ctype.as_ref()
+                .map_or_else(|| self.categories[category].name(), |(name, _)| {
+                    CStr::from_bytes_until_nul(&name.bytes).unwrap()
+                }),
             category if category == LC_NUMERIC as usize => self.numeric.as_ref()
                 .map_or_else(|| self.categories[category].name(), |(name, _)| {
                     CStr::from_bytes_until_nul(&name.bytes).unwrap()
@@ -302,7 +323,13 @@ impl Locale {
             self.message_patterns = installed::messages(name.bytes())?;
             self.messages = name;
         } else if index == LC_CTYPE as usize {
-            self.categories[index] = Builtin::named_ctype(name).ok_or(ENOENT)?;
+            if let Some(builtin) = Builtin::named_ctype(name) {
+                self.categories[index] = builtin;
+                self.ctype = None;
+            } else {
+                let name = MessageName::new(name).ok_or(ENOENT)?;
+                self.ctype = Some((name, installed::ctype(name.bytes())?));
+            }
         } else if index == LC_NUMERIC as usize {
             if let Some(builtin) = Builtin::named(name) {
                 self.categories[index] = builtin;
@@ -331,6 +358,10 @@ impl Locale {
             self.categories[index] = Builtin::named(name).ok_or(ENOENT)?;
         }
         Ok(())
+    }
+
+    fn ctype(&self) -> &'static CtypeProfile {
+        self.ctype.map_or_else(|| &BUILTIN_CTYPE[self.categories[LC_CTYPE as usize].charmap() as usize], |(_, profile)| profile)
     }
 
     fn numeric(&self) -> &'static NumericLocale {
@@ -451,10 +482,22 @@ pub(super) unsafe fn message_patterns(locale: *mut Locale) -> Messages<'static> 
 }
 
 pub(super) unsafe fn locale_charmap(locale: *mut Locale) -> Charmap {
+    unsafe { ctype_for(locale) }.charmap
+}
+
+unsafe fn ctype_for(locale: *mut Locale) -> &'static CtypeProfile {
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
-        Charmap::ALL[usize::from(GLOBAL_CHARMAP.load(Ordering::Acquire))]
+        unsafe { &*GLOBAL_CTYPE.load(Ordering::Acquire) }
     } else {
-        unsafe { (*locale).categories[LC_CTYPE as usize] }.charmap()
+        unsafe { (&*locale).ctype() }
+    }
+}
+
+pub(super) fn columns() -> impl Fn(u32) -> c_int {
+    let profile = unsafe { ctype_for(uselocale(ptr::null_mut())) };
+    move |wc| {
+        let width = super::wctype::width(wc, profile.charmap.unicode(wc));
+        if width < 0 || wc == 0 { width } else { profile.widths.map_or(width, |table| table.columns(wc)) }
     }
 }
 
@@ -549,7 +592,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_NUMERIC.store(ptr::from_ref(locale.numeric()).cast_mut(), Ordering::Release);
             GLOBAL_TIME.store(ptr::from_ref(locale.time()).cast_mut(), Ordering::Release);
-            GLOBAL_CHARMAP.store(locale.categories[LC_CTYPE as usize].charmap() as u8, Ordering::Release);
+            GLOBAL_CTYPE.store(ptr::from_ref(locale.ctype()).cast_mut(), Ordering::Release);
         }
         Ok(unsafe { (&*ptr::addr_of!(GLOBAL)).name(category as usize).as_ptr().cast_mut() })
     })();

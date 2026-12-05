@@ -3,6 +3,9 @@
 use core::ffi::CStr;
 use crate::encoding::conversion::LocaleCodeset;
 
+mod width;
+pub use width::{CTYPE_CATEGORY, WidthRecord, read_width_record, write_width_record};
+
 pub const DIRECTORY: &[u8] = b"/usr/lib/locale";
 pub const MESSAGE_CATEGORY: &[u8] = b"LC_MESSAGES";
 pub const NUMERIC_CATEGORY: &[u8] = b"LC_NUMERIC";

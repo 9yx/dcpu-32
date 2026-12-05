@@ -13,6 +13,12 @@ const SYMBOL_BYTES_MAX: usize = 256 * 1024;
 pub(super) struct Charmap {
     pub codeset: LocaleCodeset,
     pub symbols: Symbols,
+    pub widths: Option<Widths>,
+}
+
+pub(super) struct Widths {
+    pub default: i32,
+    pub entries: BTreeMap<char, i32>,
 }
 
 pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
@@ -60,19 +66,16 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
     let mut symbols = BTreeMap::new();
     let mut remaining = SYMBOL_BYTES_MAX;
     let mut ended = false;
-    for line in lines {
+    for line in lines.by_ref() {
         if line.is_empty() || line[0] == comment {
             continue;
         }
         let mut words = words(line);
         let key = words.next().unwrap();
         let value = words.next().ok_or(b"missing charmap mapping".as_slice())?;
-        if ended {
-            return Err(b"unsupported section after END CHARMAP");
-        }
         if key == b"END" && value == b"CHARMAP" && words.next().is_none_or(|word| word[0] == comment) {
             ended = true;
-            continue;
+            break;
         }
         let mut storage = [0; 4];
         let length = encoded_bytes(value, escape, &mut storage)?.len();
@@ -97,7 +100,89 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
     if !ended || symbols.is_empty() {
         return Err(b"incomplete CHARMAP section");
     }
-    Ok(Charmap { codeset, symbols })
+    let widths = widths(lines, &symbols, codeset, comment)?;
+    Ok(Charmap { codeset, symbols, widths })
+}
+
+fn widths<'a>(
+    lines: impl Iterator<Item = &'a [u8]>, symbols: &Symbols, codeset: LocaleCodeset, comment: u8,
+) -> Result<Option<Widths>, Error> {
+    let mut default = None;
+    let mut entries = BTreeMap::new();
+    let mut by_encoding = None;
+    let mut started = false;
+    let mut ended = false;
+    for line in lines.filter(|line| !line.is_empty() && line[0] != comment) {
+        let invalid = b"invalid charmap width definition".as_slice();
+        let mut words = words(line).take_while(|word| word[0] != comment);
+        let key = words.next().ok_or(invalid)?;
+        let value = words.next();
+        if words.next().is_some() {
+            return Err(invalid);
+        }
+        match (key, value) {
+            (b"WIDTH_DEFAULT", Some(value)) if default.is_none() && (!started || ended) => {
+                default = Some(column_count(value)?);
+            }
+            (b"WIDTH", None) if !started => started = true,
+            (b"END", Some(b"WIDTH")) if started && !ended => ended = true,
+            (key, Some(value)) if started && !ended => {
+                let columns = column_count(value)?;
+                let end = key.iter().position(|&byte| byte == b'>').ok_or(invalid)? + 1;
+                let resolve = |word| symbols.get(symbolic_name(word)?).copied()
+                    .ok_or(b"undefined charmap width symbol".as_slice());
+                let first = resolve(&key[..end])?;
+                if end == key.len() {
+                    insert_width(&mut entries, first, columns)?;
+                    continue;
+                }
+                let suffix = &key[end..];
+                let last = resolve(suffix.strip_prefix(b"...").or_else(|| suffix.strip_prefix(b"..")).ok_or(invalid)?)?;
+                let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
+                let encoded = |ch: char| {
+                    let mut utf8 = [0; 4];
+                    let mut output = [MaybeUninit::uninit(); 4];
+                    let progress = encoder.convert(ch.encode_utf8(&mut utf8).as_bytes(), &mut output);
+                    progress.output.iter().fold(0u32, |value, &byte| (value << 8) | u32::from(byte))
+                };
+                let range = encoded(first)..=encoded(last);
+                if range.is_empty() {
+                    return Err(invalid);
+                }
+                let names = by_encoding.get_or_insert_with(|| symbols.values().copied()
+                    .map(|ch| (encoded(ch), ch)).collect::<BTreeMap<_, _>>());
+                for (_, &ch) in names.range(range) {
+                    insert_width(&mut entries, ch, columns)?;
+                }
+            }
+            _ => return Err(invalid),
+        }
+    }
+    if started && !ended {
+        return Err(b"missing END WIDTH");
+    }
+    Ok((started || default.is_some()).then_some(Widths { default: default.unwrap_or(1), entries }))
+}
+
+fn insert_width(entries: &mut BTreeMap<char, i32>, ch: char, columns: i32) -> Result<(), Error> {
+    if ch == '\0' {
+        return Err(b"invalid width for null character");
+    }
+    if entries.insert(ch, columns).is_some() {
+        return Err(b"duplicate charmap character width");
+    }
+    if entries.len() > dcpu32_user::locale_data::RECORD_MAX / 8 {
+        return Err(b"charmap width table exceeds record size");
+    }
+    Ok(())
+}
+
+fn column_count(value: &[u8]) -> Result<i32, Error> {
+    let invalid = b"invalid charmap column count".as_slice();
+    if !value.iter().all(u8::is_ascii_digit) {
+        return Err(invalid);
+    }
+    str::from_utf8(value).map_err(|_| invalid)?.parse().map_err(|_| invalid)
 }
 
 fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {

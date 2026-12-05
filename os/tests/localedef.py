@@ -58,6 +58,10 @@ LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
+localedef -f /charmap-width -i /number /tmp/width
+if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
+localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
+LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -126,6 +130,8 @@ yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
+localedef: /charmap-width-duplicate: duplicate charmap character width
+locale widths ok
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -153,7 +159,7 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo", "date"):
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
@@ -200,8 +206,16 @@ with TemporaryDirectory() as temporary:
         add("charmap-utf8", charmap_utf8)
         add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
         add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
+        charmap_width = (b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n'
+                         b'<A> /x41\n<B> /x42\n<C> /x43\nEND CHARMAP\nWIDTH_DEFAULT 2\nWIDTH\n<A>...<C> 3\nEND WIDTH\n')
+        add("charmap-width", charmap_width)
+        add("charmap-width-duplicate", charmap_width.replace(b"END WIDTH", b"<C> 4\nEND WIDTH"))
+        add("charmap-width-cp1251",
+            b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
+            b'<U0451> /xb8\n<U2116> /xb9\n<U0410> /xc0\nEND CHARMAP\nWIDTH\n<U0451>...<U0410> 4\nEND WIDTH\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
+        add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
 
     for image in (direct, ninep):
         result = subprocess.run(

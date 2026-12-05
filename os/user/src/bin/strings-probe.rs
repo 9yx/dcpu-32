@@ -1,13 +1,25 @@
 #![no_std]
 #![no_main]
 
-use core::{ffi::{c_char, CStr}, ptr};
+use core::{ffi::{c_char, CStr}, panic::PanicInfo, ptr};
+use dcpu32_guest::StartBlock;
 use dcpu32_user::{
     ffi::*, signal::SIGPIPE, vm::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE,
         PROT_NONE, PROT_READ, PROT_WRITE}, EACCES, EINVAL, ENOENT, ERANGE,
 };
 
-dcpu32_user::entry!(run);
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
+    if let Some(block) = unsafe { block.as_ref() } {
+        unsafe { environ = block.envp.cast_mut().cast() };
+    }
+    dcpu32_user::exit(run())
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    dcpu32_user::exit(127)
+}
 
 fn copies_and_searches() {
     let mut buffer = [b'?'; 12];
@@ -815,7 +827,50 @@ fn iconv_conversions() {
     }
 }
 
+fn installed_widths() {
+    let columns = [i32::from(b'A'), i32::from(b'B'), 0x0414, 0];
+    unsafe {
+        assert_eq!(wcwidth(columns[0]), 1);
+        assert!(!setlocale(LC_CTYPE, c"width".as_ptr()).is_null());
+        assert_eq!(CStr::from_ptr(setlocale(LC_CTYPE, ptr::null())), c"width");
+        assert_eq!(CStr::from_ptr(nl_langinfo(CODESET)), c"UTF-8");
+        assert_eq!(wcwidth(columns[0]), 3);
+        assert_eq!(wcwidth(columns[1]), 3);
+        assert_eq!(wcwidth(columns[2]), 2);
+        assert_eq!(wcwidth(0), 0);
+        assert_eq!(wcwidth(7), -1);
+        assert_eq!(wcswidth(columns.as_ptr(), columns.len()), 8);
+        assert!(setlocale(LC_CTYPE, c"corrupt".as_ptr()).is_null());
+        assert_eq!(wcwidth(columns[0]), 3);
+        let builtin = newlocale(LC_CTYPE_MASK, c"C".as_ptr(), ptr::null_mut());
+        assert!(!builtin.is_null());
+        assert_eq!(uselocale(builtin), LC_GLOBAL_LOCALE);
+        assert_eq!(wcwidth(columns[0]), 1);
+        assert_eq!(wcswidth(columns.as_ptr(), columns.len()), -1);
+        assert_eq!(uselocale(LC_GLOBAL_LOCALE), builtin);
+        freelocale(builtin);
+        assert_eq!(wcwidth(columns[0]), 3);
+        let installed = newlocale(LC_CTYPE_MASK, c"width".as_ptr(), ptr::null_mut());
+        assert!(!installed.is_null());
+        assert!(!setlocale(LC_CTYPE, c"C".as_ptr()).is_null());
+        assert_eq!(uselocale(installed), LC_GLOBAL_LOCALE);
+        assert_eq!(wcwidth(columns[2]), 2);
+        assert_eq!(uselocale(LC_GLOBAL_LOCALE), installed);
+        freelocale(installed);
+        assert_eq!(wcwidth(columns[2]), -1);
+        assert!(!setlocale(LC_CTYPE, c"width-cp1251".as_ptr()).is_null());
+        assert_eq!(CStr::from_ptr(nl_langinfo(CODESET)), c"WINDOWS-1251");
+        assert_eq!(wcwidth(0x2116), 4);
+        assert_eq!(wcwidth(columns[2]), 1);
+    }
+}
+
 fn run() -> i32 {
+    if !unsafe { getenv(c"CHECK_LOCALE_WIDTH".as_ptr()) }.is_null() {
+        installed_widths();
+        dcpu32_user::write(1, b"locale widths ok\n").unwrap();
+        return 0;
+    }
     pathname_components();
     max_integer_operations();
     radix64_conversions();

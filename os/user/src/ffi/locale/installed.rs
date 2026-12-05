@@ -7,8 +7,8 @@ use crate::{
     encoding::conversion::Converter,
     format::NumericLocale,
     locale_data::{
-        DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
-        TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record,
+        CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
+        TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record,
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -23,6 +23,7 @@ struct Record {
     numeric: *const NumericLocale,
     monetary: *const MonetaryProfile,
     time: *const TimeLocale,
+    ctype: *const super::CtypeProfile,
 }
 
 pub(super) struct MonetaryProfile {
@@ -53,6 +54,23 @@ static mut RECORDS: *mut Record = ptr::null_mut();
 
 pub(super) fn reset_lock_in_child() {
     LOCK.reset_in_child();
+}
+
+pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
+    lookup(name, CTYPE_CATEGORY, |bytes| read_width_record(bytes).is_some(), |record| {
+        unsafe {
+            if (*record).ctype.is_null() {
+                let widths = read_width_record(payload(record)).ok_or(EINVAL)?;
+                let profile = super::super::malloc(size_of::<super::CtypeProfile>()).cast::<super::CtypeProfile>();
+                if profile.is_null() {
+                    return Err(ENOMEM);
+                }
+                profile.write(super::CtypeProfile { charmap: widths.codeset.charmap(), widths: Some(widths) });
+                (*record).ctype = profile;
+            }
+            Ok(&*(*record).ctype)
+        }
+    })?.ok_or(ENOENT)
 }
 
 pub(super) fn messages(name: &[u8]) -> Result<Messages<'static>, u32> {
@@ -264,6 +282,7 @@ unsafe fn intern(bytes: &[u8]) -> Result<*mut Record, u32> {
         }
         node.write(Record {
             next: RECORDS, length: bytes.len(), numeric: ptr::null(), monetary: ptr::null(), time: ptr::null(),
+            ctype: ptr::null(),
         });
         let payload = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());

@@ -6,7 +6,7 @@ use super::{
     locale::Locale,
     malloc,
     multibyte::Wchar,
-    wctype::{lower_in, width},
+    wctype::lower_in,
 };
 use crate::ENOMEM;
 
@@ -312,19 +312,19 @@ pub unsafe extern "C" fn wcstok(
 
 #[no_mangle]
 pub extern "C" fn wcwidth(wc: Wchar) -> c_int {
-    width(wc as u32, super::locale::charmap().unicode(wc as u32))
+    super::locale::columns()(wc as u32)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wcswidth(string: *const Wchar, limit: usize) -> c_int {
-    let charmap = super::locale::charmap();
+    let width = super::locale::columns();
     let mut columns: c_int = 0;
     for index in 0..limit {
         let wc = unsafe { string.add(index).read() };
         if wc == 0 {
             break;
         }
-        let count = width(wc as u32, charmap.unicode(wc as u32));
+        let count = width(wc as u32);
         if count < 0 {
             return -1;
         }

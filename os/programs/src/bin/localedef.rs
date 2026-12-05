@@ -17,8 +17,9 @@ use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
     encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{
-        DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
+        CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
+        write_width_record,
     },
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
@@ -61,8 +62,8 @@ fn run(start: &Startup<'_>) -> i32 {
 
     let charmap = charmap.unwrap_or(b"UTF-8");
     let charmap_file;
-    let (codeset, symbols) = if let Some(codeset) = LocaleCodeset::named(charmap) {
-        (codeset, None)
+    let (codeset, symbols, widths) = if let Some(codeset) = LocaleCodeset::named(charmap) {
+        (codeset, None, None)
     } else {
         let charmap_data = match input(charmap, read_source) {
             Ok(data) => data,
@@ -78,7 +79,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 return 2;
             }
         };
-        (charmap_file.codeset, Some(&charmap_file.symbols))
+        (charmap_file.codeset, Some(&charmap_file.symbols), charmap_file.widths.as_ref())
     };
     let input_path = input_path.unwrap_or(b"-");
     let Ok(data) = input(input_path, read_source) else {
@@ -87,10 +88,18 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let records = match source::parse(&data, symbols).and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
-        definitions.into_iter().map(|definition| {
+        let mut records = Vec::new();
+        for definition in definitions {
             let (category, bytes) = compile(definition, codeset, &mut buffer)?;
-            Ok((category, bytes.to_vec()))
-        }).collect::<Result<Vec<_>, _>>()
+            records.push((category, bytes.to_vec()));
+        }
+        if let Some(widths) = widths {
+            let entries = widths.entries.iter().map(|(&ch, &width)| (ch, width));
+            let record = write_width_record(codeset, widths.default, entries, &mut buffer)
+                .ok_or(b"invalid or oversized character widths".as_slice())?;
+            records.push((CTYPE_CATEGORY, record.to_vec()));
+        }
+        Ok(records)
     }) {
         Ok(records) => records,
         Err(message) => {
