@@ -220,6 +220,8 @@ LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:RangeTest:]]' /class-range-cp1251
 unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-copy /tmp/classes-copy
 if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
+if localedef -i /xdigit-invalid /tmp/classes; then exit 185; else case $? in 4) ;; *) exit 186;; esac; fi
+if localedef -c -i /blank-invalid /tmp/classes; then exit 187; else case $? in 4) ;; *) exit 188;; esac; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
 if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 109; fi
 if localedef -i /class-name-duplicate /tmp/classes; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
@@ -530,6 +532,8 @@ LC_CTYPE
 \x99
 LC_CTYPE
 localedef: /classes-invalid: incompatible character classes
+localedef: /xdigit-invalid: incompatible character classes
+localedef: /blank-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 localedef: /class-name-invalid: invalid LC_CTYPE class name
 localedef: /class-name-duplicate: duplicate LC_CTYPE class name
@@ -903,6 +907,8 @@ echo ifs-characters-ok
         add("class-range-cp1251-lines", b"\x96\n\x97\n\x99\n\x9a\n")
         add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
+        add("xdigit-invalid", b'LC_CTYPE\nxdigit G\nEND LC_CTYPE\n')
+        add("blank-invalid", b'LC_CTYPE\nblank <newline>\nEND LC_CTYPE\n')
         add("classes-warning", b'LC_CTYPE\ncharclass "CyrTest"\nCyrTest <missing>;A\nEND LC_CTYPE\n')
         add("case-invalid", b'LC_CTYPE\nupper <U0410>;<U0412>\ntolower (<U0410>,<U0412>)\nEND LC_CTYPE\n')
         add("class-name-invalid", b'LC_CTYPE\ncharclass alpha\nEND LC_CTYPE\n')

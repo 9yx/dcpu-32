@@ -102,6 +102,14 @@ pub(super) fn parse<'a>(
         if defined & class.bit() != 0 { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
         defined |= class.bit();
         parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
+            let invalid = match class {
+                Class::Xdigit => !ch.is_ascii_hexdigit(),
+                Class::Blank => matches!(ch, '\n'..='\r'),
+                _ => false,
+            };
+            if invalid {
+                return Err(Failure::Invalid(b"incompatible character classes"));
+            }
             *entries.entry(ch).or_default() |= class.bit();
             if entries.len() > MAX_CLASS_ENTRIES { return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size")); }
             Ok(())
