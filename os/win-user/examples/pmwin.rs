@@ -81,6 +81,12 @@ pub extern "C" fn WINISWINDOWVISIBLE(thread: &Thread<'_>, hwnd: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.is_window_visible)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.19"]
+#[no_mangle]
+pub extern "C" fn WINWINDOWFROMID(thread: &Thread<'_>, parent: u32, id: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.window_from_id)(thread, parent, id) }
+}
+
 #[link_section = ".text.os2.21"]
 #[no_mangle]
 pub extern "C" fn WINISWINDOW(thread: &Thread<'_>, anchor: u32, hwnd: u32) -> u32 {
@@ -103,6 +109,24 @@ pub extern "C" fn WINQUERYWINDOW(thread: &Thread<'_>, hwnd: u32, relation: u16, 
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.32"]
+#[no_mangle]
+pub extern "C" fn WINBEGINENUMWINDOWS(thread: &Thread<'_>, parent: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.begin_enum_windows)(thread, parent) }
+}
+
+#[link_section = ".text.os2.33"]
+#[no_mangle]
+pub extern "C" fn WINGETNEXTWINDOW(thread: &Thread<'_>, enumeration: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_next_window)(thread, enumeration) }
+}
+
+#[link_section = ".text.os2.34"]
+#[no_mangle]
+pub extern "C" fn WINENDENUMWINDOWS(thread: &Thread<'_>, enumeration: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.end_enum_windows)(thread, enumeration) }
 }
 
 #[link_section = ".text.os2.35"]

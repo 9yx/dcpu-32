@@ -410,16 +410,16 @@ fn check_window_state(
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
 
-    let new_window = |thread: &mut Thread<'_>, parent, style| unsafe {
+    let new_window = |thread: &mut Thread<'_>, parent, id: u32| unsafe {
         (api.create_window)(thread, &CreateWindow {
-            presentation: core::ptr::null(), control: 31_usize as *const _, id: 31, behind: HWND_TOP,
-            owner: 0, height: 20, width: 30, y: 8, x: -5, style,
+            presentation: core::ptr::null(), control: id as usize as *const _, id, behind: HWND_TOP,
+            owner: 0, height: 20, width: 30, y: 8, x: -5, style: 0,
             text: c"Position test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent,
         })
     };
     // The test window procedure checks a zero style during WM_CREATE.
-    let root = new_window(thread, HWND_DESKTOP, 0);
-    let child = new_window(thread, root, 0);
+    let root = new_window(thread, HWND_DESKTOP, 31);
+    let child = new_window(thread, root, 31);
     if root == 0 || child == 0 || show(thread, child, 1) != 1
         || visible(thread, HWND_DESKTOP) != 1 || visible(thread, root) != 0 || visible(thread, child) != 0
     {
@@ -457,7 +457,7 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, root, b"native PMWIN surface visible\n")?;
-    let grandchild = new_window(thread, child, 0);
+    let grandchild = new_window(thread, child, 32);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
             flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, window, x, y, width, height, ..WindowPos::default()
@@ -467,10 +467,11 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
-    let sister = new_window(thread, root, 0);
+    let sister = new_window(thread, root, 31);
     if sister == 0 { return Err(line!()); }
-    check_window_relations(&entry, thread, root, child, sister, set_pos)?;
-    if destroy(thread, sister) != 1 { return Err(line!()); }
+    check_window_relations(
+        &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33),
+    )?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -582,9 +583,16 @@ type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
 fn check_window_relations(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     parent: u32, child: u32, sister: u32, set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32,
+    destroy: DestroyWindow, add_window: impl FnOnce(&mut Thread<'_>) -> u32,
 ) -> Result<(), u32> {
+    type EnumerationCall = extern "C" fn(&Thread<'_>, u32) -> u32;
     let query: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
         unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let from_id: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let begin: EnumerationCall = unsafe { core::mem::transmute(entry(32, b"WINBEGINENUMWINDOWS")?) };
+    let next: EnumerationCall = unsafe { core::mem::transmute(entry(33, b"WINGETNEXTWINDOW")?) };
+    let end: EnumerationCall = unsafe { core::mem::transmute(entry(34, b"WINENDENUMWINDOWS")?) };
     let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
     let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
     let mut buffer = [];
@@ -595,6 +603,17 @@ fn check_window_relations(
         || query(thread, child, QW_PREV, 0) != sister || query(thread, child, QW_NEXT, 0) != 0
         || query(thread, sister, QW_OWNER, 0) != 0 || query(thread, 0, QW_PARENT, 1) != 0
         || lock(thread, sister, 0) != sister
+        || from_id(&unbound, parent, 31) != sister || from_id(thread, parent, 32) != 0
+    {
+        return Err(line!());
+    }
+    let snapshot = begin(&unbound, parent);
+    let skipping = begin(thread, parent);
+    let desktop = begin(thread, 0);
+    let desktop_top = query(thread, HWND_DESKTOP, QW_TOP, 0);
+    if snapshot == 0 || skipping == 0 || skipping == snapshot
+        || desktop == 0 || desktop_top == 0 || next(thread, desktop) != desktop_top
+        || lock(thread, desktop_top, 0) != desktop_top || end(thread, desktop) != 1
     {
         return Err(line!());
     }
@@ -603,7 +622,20 @@ fn check_window_relations(
     };
     if set_pos(thread, &reorder) != 1 || query(thread, parent, QW_TOP, 0) != child
         || query(&unbound, child, QW_NEXT, 0) != sister || query(thread, child, QW_PREV, 0) != 0
-        || query(thread, sister, QW_PARENT, 0) != parent
+        || query(thread, sister, QW_PARENT, 0) != parent || from_id(thread, parent, 31) != child
+    {
+        return Err(line!());
+    }
+    let extra = add_window(thread);
+    if extra == 0 || next(thread, snapshot) != sister || count(thread, sister) != 1
+        || lock(thread, sister, 0) != sister
+        || next(&unbound, snapshot) != child || lock(thread, child, 0) != child
+        || next(thread, snapshot) != 0 || next(thread, snapshot) != sister
+        || end(thread, snapshot) != 1 || count(thread, sister) != 1 || end(thread, snapshot) != 0
+        || lock(thread, sister, 0) != sister
+        || destroy(thread, sister) != 1
+        || next(thread, skipping) != child || lock(thread, child, 0) != child || next(thread, skipping) != 0
+        || end(&unbound, skipping) != 1 || destroy(thread, extra) != 1
     {
         return Err(line!());
     }

@@ -230,4 +230,8 @@ pub struct QueueApi {
     pub lock_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_window_lock_count: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub query_window: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32,
+    pub window_from_id: extern "C" fn(&Thread<'_>, u32, u16) -> u32,
+    pub begin_enum_windows: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub get_next_window: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub end_enum_windows: extern "C" fn(&Thread<'_>, u32) -> u32,
 }

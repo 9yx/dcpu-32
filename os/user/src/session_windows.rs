@@ -17,6 +17,7 @@ pub const USER_CLASS_SNAPSHOT_LIMIT: usize = 16;
 pub const USER_PROPERTY_ATOM_UPDATE: u8 = 0;
 pub const USER_PROPERTY_ATOM_PROCESS_LIMIT: usize = 32;
 const PROPERTY_ATOM_SLOTS: usize = 256;
+const PM_ENUMERATIONS: usize = 16;
 
 struct PropertyAtom {
     process: u32,
@@ -66,9 +67,17 @@ struct Window {
 struct PmWindow {
     queue: u32,
     parent: u32,
+    child_id: u16,
     bounds: [i32; 4],
     visible: bool,
     damage: Option<[i32; 4]>,
+}
+
+struct PmEnumeration {
+    handle: u32,
+    process: u32,
+    windows: [u32; MAX_WINDOWS],
+    next: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +189,8 @@ pub(crate) struct TopLevelOrder {
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
+    pm_enumerations: [Option<PmEnumeration>; PM_ENUMERATIONS],
+    next_pm_enumeration: u32,
     stack: [Option<usize>; MAX_WINDOWS],
     next: u32,
     next_sibling_order: u32,
@@ -194,7 +205,11 @@ pub(crate) struct SessionWindows {
 
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
-        Self { windows: [None; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS], stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None, capture: None, caret: None, caret_position: [0; 2], property_atoms: [const { None }; PROPERTY_ATOM_SLOTS], classes: [None; MAX_WINDOWS * 2] }
+        Self { windows: [None; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS],
+            pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
+            stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
+            capture: None, caret: None, caret_position: [0; 2],
+            property_atoms: [const { None }; PROPERTY_ATOM_SLOTS], classes: [None; MAX_WINDOWS * 2] }
     }
 
     pub(crate) fn reserve(&mut self, process: u32) -> Result<u32, u32> {
@@ -208,7 +223,7 @@ impl SessionWindows {
         Ok(id)
     }
 
-    pub(crate) fn reserve_pm(&mut self, process: u32, queue: u32, parent: u32) -> Result<u32, u32> {
+    pub(crate) fn reserve_pm(&mut self, process: u32, queue: u32, parent: u32, child_id: u16) -> Result<u32, u32> {
         if !matches!(parent, 1 | 2) && self.pm_queue(parent) != Some(queue) {
             return Err(EPERM);
         }
@@ -217,7 +232,7 @@ impl SessionWindows {
         }
         let id = self.reserve(process)?;
         let window = self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap();
-        window.pm = Some(PmWindow { queue, parent, bounds: [0; 4], visible: false, damage: None });
+        window.pm = Some(PmWindow { queue, parent, child_id, bounds: [0; 4], visible: false, damage: None });
         Ok(PM_HWND | id)
     }
 
@@ -242,6 +257,71 @@ impl SessionWindows {
         matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
     }
 
+    fn pm_children(&self, parent: u32) -> impl Iterator<Item = (&Window, PmWindow)> {
+        self.windows.iter().flatten().filter_map(move |window| {
+            let pm = window.pm.filter(|pm| pm.parent == parent)?;
+            Some((window, pm))
+        })
+    }
+
+    pub(crate) fn pm_window_from_id(&self, parent: u32, id: u16) -> Option<u32> {
+        self.pm_children(parent).filter(|(_, pm)| pm.child_id == id)
+            .min_by_key(|(window, _)| window.pm_z_order())
+            .map(|(window, _)| window.id | PM_HWND)
+    }
+
+    pub(crate) fn begin_pm_enumeration(&mut self, process: u32, parent: u32) -> Result<u32, u32> {
+        if !self.pm_exists(parent) { return Err(ENOENT); }
+        let slot = self.pm_enumerations.iter().position(Option::is_none).ok_or(ENOSPC)?;
+        let handle = self.next_pm_enumeration;
+        let mut order = [(0, core::cmp::Reverse(0)); MAX_WINDOWS];
+        let mut len = 0;
+        for (window, _) in self.pm_children(parent) {
+            order[len] = window.pm_z_order();
+            len += 1;
+        }
+        order[..len].sort_unstable();
+        let mut windows = [0; MAX_WINDOWS];
+        for (hwnd, (_, id)) in windows.iter_mut().zip(&order[..len]) {
+            *hwnd = id.0 | PM_HWND;
+        }
+        self.next_pm_enumeration = handle.checked_add(1).ok_or(EOVERFLOW)?;
+        self.pm_enumerations[slot] = Some(PmEnumeration { handle, process, windows, next: 0 });
+        Ok(handle)
+    }
+
+    fn pm_enumeration(&self, process: u32, handle: u32) -> Option<usize> {
+        self.pm_enumerations.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| entry.process == process && entry.handle == handle)
+        })
+    }
+
+    pub(crate) fn next_pm_enumeration_window(
+        &mut self, process: u32, handle: u32, destroying: impl Fn(&Self, u32) -> bool,
+    ) -> Result<Option<u32>, u32> {
+        let Some(slot) = self.pm_enumeration(process, handle) else { return Ok(None); };
+        let mut next = self.pm_enumerations[slot].as_ref().unwrap().next;
+        loop {
+            let entry = self.pm_enumerations[slot].as_ref().unwrap();
+            let Some(hwnd) = entry.windows.get(next).copied().filter(|hwnd| *hwnd != 0) else {
+                self.pm_enumerations[slot].as_mut().unwrap().next = 0;
+                return Ok(None);
+            };
+            next += 1;
+            if self.pm_exists(hwnd) && !destroying(self, hwnd) {
+                self.lock_pm_window(process, hwnd, true)?;
+                self.pm_enumerations[slot].as_mut().unwrap().next = next;
+                return Ok(Some(hwnd));
+            }
+        }
+    }
+
+    pub(crate) fn end_pm_enumeration(&mut self, process: u32, handle: u32) -> bool {
+        let Some(slot) = self.pm_enumeration(process, handle) else { return false; };
+        self.pm_enumerations[slot] = None;
+        true
+    }
+
     pub(crate) fn query_pm_window(&self, hwnd: u32, relation: u16) -> Option<u32> {
         let (parent, reference, highest_key) = match relation {
             0 | 1 => {
@@ -252,8 +332,7 @@ impl SessionWindows {
             5 => return Some(self.pm_window(hwnd)?.parent),
             _ => return None,
         };
-        let candidates = self.windows.iter().flatten()
-            .filter(|window| window.pm.is_some_and(|pm| pm.parent == parent));
+        let candidates = self.pm_children(parent).map(|(window, _)| window);
         let window = if highest_key {
             candidates.filter(|window| reference.is_none_or(|key| window.pm_z_order() < key))
                 .max_by_key(|window| window.pm_z_order())
@@ -1573,6 +1652,11 @@ impl SessionWindows {
     }
 
     pub(crate) fn reset_process(&mut self, process: u32) {
+        for entry in &mut self.pm_enumerations {
+            if entry.as_ref().is_some_and(|enumeration| enumeration.process == process) {
+                *entry = None;
+            }
+        }
         for entry in &mut self.classes {
             if entry.is_some_and(|(owner, _)| owner == process) {
                 *entry = None;
@@ -1637,10 +1721,10 @@ mod tests {
     #[test]
     fn pm_relationships_follow_z_order_even_when_siblings_are_hidden() {
         let mut windows = SessionWindows::new();
-        let parent = windows.reserve_pm(10, 20, 1).unwrap();
-        let first = windows.reserve_pm(10, 20, parent).unwrap();
-        let second = windows.reserve_pm(10, 20, parent).unwrap();
-        let grandchild = windows.reserve_pm(10, 20, first).unwrap();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let first = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let second = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let grandchild = windows.reserve_pm(10, 20, first, 14).unwrap();
         for hwnd in [parent, first, second, grandchild] {
             windows.position_pm(hwnd, [0; 4], false, false, 3).unwrap();
         }
@@ -1656,6 +1740,49 @@ mod tests {
         assert_eq!(windows.query_pm_window(first, 0), Some(second));
         windows.release_pm(second);
         assert_eq!(windows.query_pm_window(first, 0), None);
+    }
+
+    #[test]
+    fn pm_child_snapshot_survives_reordering_and_skips_destroyed_handles() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let sister = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let grandchild = windows.reserve_pm(10, 20, child, 14).unwrap();
+        for hwnd in [parent, child, sister, grandchild] {
+            windows.position_pm(hwnd, [0; 4], false, false, 3).unwrap();
+        }
+        assert_eq!(windows.pm_window_from_id(parent, 12), Some(sister));
+        assert_eq!(windows.pm_window_from_id(parent, 14), None);
+        assert_eq!(windows.begin_pm_enumeration(15, 0), Err(ENOENT));
+        let snapshot = windows.begin_pm_enumeration(15, parent).unwrap();
+
+        let not_destroying = |_: &SessionWindows, _| false;
+        assert_eq!(windows.next_pm_enumeration_window(10, snapshot, not_destroying), Ok(None));
+        assert!(!windows.end_pm_enumeration(10, snapshot));
+        windows.position_pm(child, [0; 4], false, false, 3).unwrap();
+        assert_eq!(windows.pm_window_from_id(parent, 12), Some(child));
+        let added = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        windows.position_pm(added, [0; 4], false, false, 3).unwrap();
+        assert_eq!(windows.next_pm_enumeration_window(15, snapshot, not_destroying), Ok(Some(sister)));
+        assert_eq!(windows.pm_lock_count(sister), 1);
+        assert_eq!(windows.lock_pm_window(15, sister, false), Ok(()));
+        windows.release_pm(grandchild);
+        windows.release_pm(child);
+        assert_eq!(windows.next_pm_enumeration_window(15, snapshot, not_destroying), Ok(None));
+        assert_eq!(windows.next_pm_enumeration_window(15, snapshot, not_destroying), Ok(Some(sister)));
+        assert!(windows.end_pm_enumeration(15, snapshot));
+        assert_eq!(windows.pm_lock_count(sister), 1);
+        assert!(!windows.end_pm_enumeration(15, snapshot));
+
+        let fresh = windows.begin_pm_enumeration(15, parent).unwrap();
+        assert_ne!(fresh, snapshot);
+        assert_eq!(windows.next_pm_enumeration_window(15, fresh, not_destroying), Ok(Some(added)));
+        windows.reset_process(15);
+        assert_eq!(windows.next_pm_enumeration_window(15, fresh, not_destroying), Ok(None));
+        assert_eq!(windows.pm_lock_count(sister), 0);
+        assert_eq!(windows.pm_lock_count(added), 0);
+        assert_eq!(windows.pm_window_from_id(parent, 12), Some(added));
     }
 
     #[test]

@@ -162,6 +162,29 @@ pub(super) extern "C" fn query_window(thread: &Thread<'_>, hwnd: u32, relation: 
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
 }
 
+pub(super) extern "C" fn window_from_id(thread: &Thread<'_>, parent: u32, id: u16) -> u32 {
+    let request = wire::window_request(id, 0, wire::WINDOW_FROM_ID, session_window(parent));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+fn enum_request(thread: &Thread<'_>, operation: u32, handle: u32) -> u32 {
+    let request = wire::window_request(0, 0, operation, handle);
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn begin_enum_windows(thread: &Thread<'_>, parent: u32) -> u32 {
+    let parent = if parent == 0 { HWND_DESKTOP } else { session_window(parent) };
+    enum_request(thread, wire::BEGIN_WINDOW_ENUM, parent)
+}
+
+pub(super) extern "C" fn get_next_window(thread: &Thread<'_>, enumeration: u32) -> u32 {
+    enum_request(thread, wire::NEXT_WINDOW_ENUM, enumeration)
+}
+
+pub(super) extern "C" fn end_enum_windows(thread: &Thread<'_>, enumeration: u32) -> u32 {
+    enum_request(thread, wire::END_WINDOW_ENUM, enumeration)
+}
+
 /// # Safety
 /// For nonzero count, points must refer to that many writable POINTL values.
 pub(super) unsafe extern "C" fn map_window_points(
@@ -277,7 +300,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         value => value,
     };
     let mut reply = [0; 4];
-    if write_record(queue, &wire::window_request(0, 0, wire::CREATE_WINDOW, parent)).is_err() {
+    if write_record(queue, &wire::window_request(create.id as u16, 0, wire::CREATE_WINDOW, parent)).is_err() {
         return 0;
     }
     loop {

@@ -38,6 +38,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     lock_window: window::lock_window,
     query_window_lock_count: window::query_window_lock_count,
     query_window: window::query_window,
+    window_from_id: window::window_from_id,
+    begin_enum_windows: window::begin_enum_windows,
+    get_next_window: window::get_next_window,
+    end_enum_windows: window::end_enum_windows,
 };
 
 fn owner() -> Option<(u32, u32)> {

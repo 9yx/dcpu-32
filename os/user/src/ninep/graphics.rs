@@ -1034,10 +1034,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn lock_pm_window(&mut self, process: u32, hwnd: u32, acquire: bool) -> Result<(), u32> {
-        if acquire && self.pm_queues.pending_destroys().any(|root| self.windows.pm_in_subtree(root, hwnd)) {
+        if acquire && Self::pm_destruction_pending(&self.pm_queues, &self.windows, hwnd) {
             return Err(EBUSY);
         }
         self.windows.lock_pm_window(process, hwnd, acquire)
+    }
+
+    fn pm_destruction_pending(queues: &pm_queue::Queues, windows: &SessionWindows, hwnd: u32) -> bool {
+        queues.pending_destroys().any(|root| windows.pm_in_subtree(root, hwnd))
     }
 
     fn destroy_pm_window(&mut self, window: u32) -> Result<(), u32> {
@@ -1155,6 +1159,27 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     }
                     return Ok(record.len());
                 }
+                if matches!(operation, pm_queue::WINDOW_FROM_ID | pm_queue::BEGIN_WINDOW_ENUM
+                    | pm_queue::NEXT_WINDOW_ENUM | pm_queue::END_WINDOW_ENUM)
+                {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let argument = u32::from_le_bytes(range);
+                    let reply = match operation {
+                        pm_queue::WINDOW_FROM_ID if argument <= u32::from(u16::MAX) =>
+                            self.windows.pm_window_from_id(window, argument as u16).unwrap_or_default(),
+                        pm_queue::BEGIN_WINDOW_ENUM if argument == 0 =>
+                            self.windows.begin_pm_enumeration(process, window)?,
+                        pm_queue::NEXT_WINDOW_ENUM if argument == 0 => self.windows
+                            .next_pm_enumeration_window(process, window, |windows, hwnd| {
+                                Self::pm_destruction_pending(&self.pm_queues, windows, hwnd)
+                            })?.unwrap_or_default(),
+                        pm_queue::END_WINDOW_ENUM if argument == 0 =>
+                            u32::from(self.windows.end_pm_enumeration(process, window)),
+                        _ => return Err(EINVAL),
+                    };
+                    self.pm_queues.set_reply(queue, reply);
+                    return Ok(record.len());
+                }
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
                     pm_queue::QUERY_VISIBLE if range == [0; 4] => {
@@ -1198,8 +1223,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.calls.reply_pm(queue, u32::from_le_bytes(range), window as i32)?;
                         return Ok(record.len());
                     }
-                    pm_queue::CREATE_WINDOW if range == [0; 4] => {
-                        let hwnd = self.windows.reserve_pm(process, queue, window)?;
+                    pm_queue::CREATE_WINDOW if range[2..] == [0; 2] => {
+                        let child_id = u16::from_le_bytes([range[0], range[1]]);
+                        let hwnd = self.windows.reserve_pm(process, queue, window, child_id)?;
                         self.pm_queues.set_reply(queue, hwnd);
                         return Ok(record.len());
                     }
