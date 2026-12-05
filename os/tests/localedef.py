@@ -24,6 +24,9 @@ localedef -i /calendar /tmp/custom
 LOCPATH=/tmp LC_TIME=custom locale -k abday d_fmt t_fmt alt_digits
 LOCPATH=/tmp LC_TIME=custom date -u '+%c'
 LOCPATH=/tmp LC_TIME=custom date -u '+%Od/%Om %OH:%OM|%Oe|%Oy'
+LOCPATH=/tmp LC_TIME=custom locale -k era era_d_fmt
+LOCPATH=/tmp LC_TIME=custom date -u '+%Ec|%EC|%Ey|%EY'
+if localedef -i /era-cycle /tmp/custom; then exit 94; fi
 if localedef -i /calendar-cycle /tmp/custom; then exit 93; fi
 LOCPATH=/tmp LC_TIME=custom locale -k d_fmt
 if localedef -i /invalid /tmp/custom; then exit 90; fi
@@ -63,6 +66,10 @@ t_fmt="%Hh%M"
 alt_digits="\xe9\x9b\xb6;\xe4\xb8\x80;\xe4\xba\x8c;\xe4\xb8\x89;\xe5\x9b\x9b;\xe4\xba\x94;\xe4\xba\x8c\xe4\xba\x8c"
 Calendrier M\xc3\xa1r 02 January 2024 03h04
 \xe9\x9b\xb6\xe4\xba\x8c/\xe4\xb8\x80 \xe4\xb8\x89:\xe5\x9b\x9b| \xe4\xba\x8c|24
+era="+:1:2020/07/01:+*:Nova:%EC %Ey;+:1:2010/01/01:2020/06/30:Prior:%EC %Ey"
+era_d_fmt="%EY %m/%d"
+Nova 5 01/02 03.04|Nova|5|Nova 5
+localedef: /era-cycle: invalid, recursive or unrepresentable calendar definition
 localedef: /calendar-cycle: invalid, recursive or unrepresentable calendar definition
 d_fmt="%d %B %Y"
 localedef: /invalid: invalid or unrepresentable response expression
@@ -114,8 +121,11 @@ with TemporaryDirectory() as temporary:
         add("calendar", b'escape_char /\nLC_TIME\nabday "Sun";"Mon";"M<U00E1>r";/\n'
                         b'  "Wed";"Thu";"Fri";"Sat"\nd_t_fmt "Calendrier %a %x %X"\n'
                         b'd_fmt "%d %B %Y"\nt_fmt "%Hh%M"\n'
-                        b'alt_digits "<U96F6>";"<U4E00>";"<U4E8C>";"<U4E09>";"<U56DB>";"<U4E94>";"<U4E8C><U4E8C>"\nEND LC_TIME\n')
+                        b'alt_digits "<U96F6>";"<U4E00>";"<U4E8C>";"<U4E09>";"<U56DB>";"<U4E94>";"<U4E8C><U4E8C>"\n'
+                        b'era "+:1:2020//07//01:+*:Nova:%EC %Ey";"+:1:2010//01//01:2020//06//30:Prior:%EC %Ey"\n'
+                        b'era_d_fmt "%EY %m//%d"\nera_t_fmt "%H.%M"\nera_d_t_fmt "%Ex %EX"\nEND LC_TIME\n')
         add("calendar-cycle", b'LC_TIME\nd_t_fmt "%x"\nd_fmt "%1c"\nEND LC_TIME\n')
+        add("era-cycle", b'LC_TIME\nera "+:1:2020/07/01:+*:Nova:%EY"\nEND LC_TIME\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")

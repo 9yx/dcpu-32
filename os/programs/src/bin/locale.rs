@@ -227,7 +227,6 @@ fn write_keyword(
                 }
             }
         }
-        Kind::Empty => {}
     }
     if show_name && !numeric { output.append(b"\"")?; }
     output.append(b"\n")

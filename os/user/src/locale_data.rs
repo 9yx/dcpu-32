@@ -14,15 +14,18 @@ const MESSAGE_MAGIC: &[u8] = b"DCPU32-LOCALE\x01M";
 const NUMERIC_MAGIC: &[u8] = b"DCPU32-LOCALE\x01N";
 const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
 const GREGORIAN_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
-const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x02T";
+const ALT_DIGITS_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x02T";
+const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x03T";
 pub const ALT_DIGITS_MAX: usize = 100;
+pub const ERA_KEYWORDS: [&[u8]; 4] = [b"era", b"era_d_t_fmt", b"era_d_fmt", b"era_t_fmt"];
 
 pub const TIME_KEYWORDS: [(&[u8], usize); 11] = [
     (b"d_t_fmt", 1), (b"d_fmt", 1), (b"t_fmt", 1), (b"t_fmt_ampm", 1), (b"am_pm", 2),
     (b"day", 7), (b"abday", 7), (b"mon", 12), (b"abmon", 12), (b"alt_mon", 12), (b"ab_alt_mon", 12),
 ];
 const GREGORIAN_TIME_FIELDS: usize = 68;
-pub const TIME_FIELDS: usize = GREGORIAN_TIME_FIELDS + 1;
+const ALT_DIGITS_TIME_FIELDS: usize = GREGORIAN_TIME_FIELDS + 1;
+pub const TIME_FIELDS: usize = ALT_DIGITS_TIME_FIELDS + ERA_KEYWORDS.len();
 pub type TimeFields<'a> = [&'a CStr; TIME_FIELDS];
 
 pub fn posix_time_fields() -> TimeFields<'static> {
@@ -36,6 +39,7 @@ pub fn posix_time_fields() -> TimeFields<'static> {
     fields[44..56].copy_from_slice(&locale.standalone_months);
     fields[56..68].copy_from_slice(&locale.short_standalone_months);
     fields[68] = locale.alternate_digits;
+    fields[69..].copy_from_slice(&[locale.eras, locale.era_date_time, locale.era_date, locale.era_time]);
     fields
 }
 
@@ -45,6 +49,8 @@ pub fn read_time_record(record: &[u8]) -> Option<TimeFields<'_>> {
     }
     let (mut tail, count) = if let Some(tail) = record.strip_prefix(GREGORIAN_TIME_MAGIC) {
         (tail, GREGORIAN_TIME_FIELDS)
+    } else if let Some(tail) = record.strip_prefix(ALT_DIGITS_TIME_MAGIC) {
+        (tail, ALT_DIGITS_TIME_FIELDS)
     } else {
         (record.strip_prefix(TIME_MAGIC)?, TIME_FIELDS)
     };
@@ -74,35 +80,53 @@ fn valid_time(fields: &TimeFields<'_>) -> bool {
     {
         return false;
     }
-    // Both formatter and parser expand these four directives using locale templates.
-    let mut dependencies = [[0usize; 4]; 4];
-    for (field, edges) in fields[..4].iter().zip(&mut dependencies) {
-        let mut bytes = field.to_bytes().iter().copied();
-        while let Some(byte) = bytes.next() {
-            if byte != b'%' { continue; }
-            let Some(mut item) = bytes.next() else { return false };
-            if matches!(item, b'+' | b'0') {
-                let Some(next) = bytes.next() else { return false };
-                item = next;
-            }
-            while item.is_ascii_digit() {
-                let Some(next) = bytes.next() else { return false };
-                item = next;
-            }
-            if matches!(item, b'E' | b'O') {
-                let Some(modified) = bytes.next() else { return false };
-                item = modified;
-            }
-            if let Some(index) = b"cxXr".iter().position(|&directive| directive == item) {
-                edges[index] += 1;
-            }
-        }
+    // Four ordinary templates, three era-specific templates, and the set of %EY patterns.
+    let templates = [&fields[0], &fields[1], &fields[2], &fields[3], &fields[70], &fields[71], &fields[72]];
+    let mut dependencies = [[0usize; 8]; 8];
+    let mut lengths = [0; 8];
+    for (index, template) in templates.iter().enumerate() {
+        let pattern = template.to_bytes();
+        lengths[index] = pattern.len();
+        if !template_edges(pattern, fields, &mut dependencies[index]) { return false; }
     }
-    let lengths = core::array::from_fn(|index| fields[index].to_bytes().len());
-    (0..4).all(|index| template_cost(index, 0, &lengths, &dependencies).is_some())
+    let eras = fields[69].to_str().unwrap();
+    for entry in eras.split(';').filter(|_| !eras.is_empty()) {
+        let Some(era) = crate::calendar::era::Era::parse(entry) else { return false };
+        lengths[7] += era.pattern.len();
+        if !template_edges(era.pattern, fields, &mut dependencies[7]) { return false; }
+    }
+    (0..8).all(|index| template_cost(index, 0, &lengths, &dependencies).is_some())
 }
 
-fn template_cost(index: usize, active: u8, lengths: &[usize; 4], dependencies: &[[usize; 4]; 4]) -> Option<usize> {
+fn template_edges(pattern: &[u8], fields: &TimeFields<'_>, edges: &mut [usize; 8]) -> bool {
+    let mut bytes = pattern.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' { continue; }
+        let Some(mut item) = bytes.next() else { return false };
+        if matches!(item, b'+' | b'0') {
+            let Some(next) = bytes.next() else { return false };
+            item = next;
+        }
+        while item.is_ascii_digit() {
+            let Some(next) = bytes.next() else { return false };
+            item = next;
+        }
+        let era = item == b'E';
+        if matches!(item, b'E' | b'O') {
+            let Some(modified) = bytes.next() else { return false };
+            item = modified;
+        }
+        if let Some(index) = b"cxXr".iter().position(|&directive| directive == item) {
+            let index = if era && index < 3 && !fields[70 + index].is_empty() { index + 4 } else { index };
+            edges[index] += 1;
+        } else if era && item == b'Y' && !fields[69].is_empty() {
+            edges[7] += 1;
+        }
+    }
+    true
+}
+
+fn template_cost(index: usize, active: u8, lengths: &[usize; 8], dependencies: &[[usize; 8]; 8]) -> Option<usize> {
     let bit = 1 << index;
     if active & bit != 0 {
         return None;
@@ -319,9 +343,26 @@ mod tests {
         assert_eq!(read_time_record(record).unwrap(), fields);
 
         fields[GREGORIAN_TIME_FIELDS] = c"";
-        let previous_len = write_time_record(&fields, &mut output).unwrap().len() - 1;
+        let current_len = write_time_record(&fields, &mut output).unwrap().len();
+        let previous_len = current_len - (TIME_FIELDS - GREGORIAN_TIME_FIELDS);
         output[..GREGORIAN_TIME_MAGIC.len()].copy_from_slice(GREGORIAN_TIME_MAGIC);
         assert_eq!(read_time_record(&output[..previous_len]).unwrap(), fields);
+    }
+
+    #[test]
+    fn era_templates_share_calendar_cycle_validation() {
+        let mut fields = posix_time_fields();
+        let mut output = [0; 1024];
+        fields[69] = c"+:1:2020/07/01:+*:Nova:%EC %Ey";
+        fields[70] = c"%Ex %EX";
+        fields[71] = c"%EY %m/%d";
+        fields[72] = c"%H:%M";
+        let record = write_time_record(&fields, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap(), fields);
+        fields[69] = c"+:1:2020/07/01:+*:Nova:%Ec";
+        assert!(write_time_record(&fields, &mut output).is_none());
+        fields[69] = c"+:1:2020/13/01:+*:Nova:%Ey";
+        assert!(write_time_record(&fields, &mut output).is_none());
     }
 
     #[test]

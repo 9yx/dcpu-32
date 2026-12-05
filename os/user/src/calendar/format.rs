@@ -3,6 +3,7 @@
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
 use super::{civil_from_days, days_from_civil};
+use super::era::Date;
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
 #[derive(Clone, Copy)]
@@ -101,6 +102,7 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
         let mut width = None;
         let mut expanded = false;
         let mut standalone = false;
+        let mut era = false;
         if matches!(conversion, b'+' | b'0') {
             expanded = conversion == b'+';
             let digits = tail.iter().take_while(|&&value| syntax(value).is_ascii_digit()).count();
@@ -118,12 +120,33 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
             }
         } else if matches!(conversion, b'E' | b'O') {
             standalone = conversion == b'O';
+            era = conversion == b'E';
             let (&specifier, rest) = tail.split_first().ok_or(EINVAL)?;
             conversion = syntax(specifier);
             tail = rest;
         }
 
         let get = |field| time.get(field);
+        if era {
+            if let Some(template) = locale.era_template(conversion) {
+                format_localized(out, template, time, locale)?;
+                pattern = tail;
+                continue;
+            }
+            if matches!(conversion, b'C' | b'y' | b'Y') && !locale.eras.is_empty() {
+                let date = Date(get(Year), get(Month), get(Day));
+                if let Some(era) = locale.eras().find(|era| era.contains(date)) {
+                    match conversion {
+                        b'C' => out.bytes(era.name)?,
+                        b'y' => number(out, era.year_number(date.0).ok_or(ERANGE)?, 0)?,
+                        b'Y' => format_localized(out, era.pattern, time, locale)?,
+                        _ => unreachable!(),
+                    }
+                    pattern = tail;
+                    continue;
+                }
+            }
+        }
         let alternate = |value| {
             if !standalone || !uses_alternate_number(conversion) || locale.alternate_digits.is_empty() {
                 return None;

@@ -2,7 +2,7 @@
 use core::ffi::{CStr, c_char, c_int};
 use dcpu32_user::ffi::{
     ABALTMON_1, ALTMON_1, ABDAY_1, ABMON_1, ALT_DIGITS, AM_STR, CODESET, DAY_1, D_FMT, D_T_FMT, LC_COLLATE, LC_CTYPE, LC_MESSAGES,
-    LC_MONETARY, LC_NUMERIC, LC_TIME, Lconv, MON_1, NOEXPR, T_FMT, T_FMT_AMPM, YESEXPR, nl_langinfo,
+    ERA, ERA_D_FMT, ERA_D_T_FMT, ERA_T_FMT, LC_MONETARY, LC_NUMERIC, LC_TIME, Lconv, MON_1, NOEXPR, T_FMT, T_FMT_AMPM, YESEXPR, nl_langinfo,
 };
 
 pub(super) struct Category {
@@ -23,7 +23,6 @@ pub(super) enum Kind {
     Convention(fn(&Lconv) -> *const c_char),
     Grouping(fn(&Lconv) -> *const c_char),
     Number(fn(&Lconv) -> c_char),
-    Empty,
 }
 
 macro_rules! keyword {
@@ -51,10 +50,10 @@ pub(super) const CATEGORIES: &[Category] = &[
             keyword!(b"d_fmt", Text, D_FMT),
             keyword!(b"t_fmt", Text, T_FMT),
             keyword!(b"t_fmt_ampm", Text, T_FMT_AMPM),
-            keyword!(b"era", Empty),
-            keyword!(b"era_d_fmt", Empty),
-            keyword!(b"era_t_fmt", Empty),
-            keyword!(b"era_d_t_fmt", Empty),
+            keyword!(b"era", DelimitedText, ERA),
+            keyword!(b"era_d_fmt", Text, ERA_D_FMT),
+            keyword!(b"era_t_fmt", Text, ERA_T_FMT),
+            keyword!(b"era_d_t_fmt", Text, ERA_D_T_FMT),
             keyword!(b"alt_digits", DelimitedText, ALT_DIGITS),
             Keyword { name: b"ab_alt_mon", kind: Kind::TextList(ABALTMON_1, 12) },
             Keyword { name: b"alt_mon", kind: Kind::TextList(ALTMON_1, 12) },

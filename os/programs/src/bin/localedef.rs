@@ -134,10 +134,10 @@ fn compile(
             let record = Monetary::from_fields(fields, settings).write_record(output).ok_or(invalid)?;
             Ok((MONETARY_CATEGORY, record))
         }
-        source::Definition::Time(mut values, mut alternate_digits) => {
+        source::Definition::Time { fields: mut values, mut alternate_digits, mut era } => {
             let invalid = b"invalid, recursive or unrepresentable calendar definition".as_slice();
             let mut buffer = [MaybeUninit::uninit(); RECORD_MAX];
-            for value in values.iter_mut().flatten().flatten().chain(&mut alternate_digits) {
+            for value in values.iter_mut().flatten().flatten().chain(&mut alternate_digits).chain(era.iter_mut().flatten()) {
                 let encoded = encoded_string(value, converter, &mut buffer).ok_or(invalid)?;
                 if encoded.to_bytes() != value.as_slice() {
                     return Err(b"LC_TIME calendar text must be UTF-8");
@@ -162,6 +162,11 @@ fn compile(
             }
             if let Some(digits) = &alternate_digits {
                 fields[68] = CStr::from_bytes_with_nul(digits).map_err(|_| invalid)?;
+            }
+            for (field, value) in fields[69..].iter_mut().zip(&era) {
+                if let Some(value) = value {
+                    *field = CStr::from_bytes_with_nul(value).map_err(|_| invalid)?;
+                }
             }
             Ok((TIME_CATEGORY, write_time_record(&fields, output).ok_or(invalid)?))
         }

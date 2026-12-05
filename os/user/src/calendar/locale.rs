@@ -1,6 +1,7 @@
 //! Static LC_TIME data shared by the POSIX calendar APIs.
 
 use core::ffi::CStr;
+use super::era::Era;
 
 pub const DATE_TIME: &CStr = c"%a %b %e %T %Y";
 pub const DATE: &CStr = c"%m/%d/%y";
@@ -36,6 +37,10 @@ pub struct TimeLocale {
     pub standalone_months: [&'static CStr; 12],
     pub short_standalone_months: [&'static CStr; 12],
     pub alternate_digits: &'static CStr,
+    pub eras: &'static CStr,
+    pub era_date_time: &'static CStr,
+    pub era_date: &'static CStr,
+    pub era_time: &'static CStr,
 }
 
 impl TimeLocale {
@@ -50,7 +55,25 @@ impl TimeLocale {
             standalone_months: fields[44..56].try_into().unwrap(),
             short_standalone_months: fields[56..68].try_into().unwrap(),
             alternate_digits: fields[68],
+            eras: fields[69],
+            era_date_time: fields[70],
+            era_date: fields[71],
+            era_time: fields[72],
         }
+    }
+
+    pub(super) fn eras(&self) -> impl Iterator<Item = Era<'static>> {
+        self.eras.to_str().unwrap_or("").split(';').filter_map(Era::parse)
+    }
+
+    pub(super) fn era_template(&self, conversion: u8) -> Option<&'static [u8]> {
+        let value = match conversion {
+            b'c' => self.era_date_time,
+            b'x' => self.era_date,
+            b'X' => self.era_time,
+            _ => return None,
+        };
+        (!value.is_empty()).then_some(value.to_bytes())
     }
 }
 
@@ -64,6 +87,7 @@ pub static POSIX_TIME: TimeLocale = TimeLocale {
     months: MONTHS, short_months: SHORT_MONTHS,
     standalone_months: MONTHS, short_standalone_months: SHORT_MONTHS,
     alternate_digits: c"",
+    eras: c"", era_date_time: c"", era_date: c"", era_time: c"",
 };
 
 // Gregorian names and short date order from Unicode CLDR 48 ru.xml.
@@ -90,4 +114,5 @@ pub static RUSSIAN_TIME: TimeLocale = TimeLocale {
         c"июль", c"авг.", c"сент.", c"окт.", c"нояб.", c"дек.",
     ],
     alternate_digits: c"",
+    eras: c"", era_date_time: c"", era_date: c"", era_time: c"",
 };

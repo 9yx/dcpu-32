@@ -1,6 +1,7 @@
 //! Proleptic Gregorian calendar arithmetic shared by libc and guest utilities.
 
 pub mod format;
+pub(crate) mod era;
 pub(crate) mod locale;
 pub mod parse;
 pub mod template;

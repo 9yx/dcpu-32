@@ -4,7 +4,7 @@ use core::ffi::CStr;
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ParsedTime {
     pub year: Option<i32>,
     pub month: Option<i32>,
@@ -25,12 +25,15 @@ pub enum ParsedZone {
     Daylight,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct ParseState {
     time: ParsedTime,
     full_year: Option<i64>,
     century: Option<(i64, bool)>,
     short_year: Option<i64>,
+    era_name: Option<&'static [u8]>,
+    era_pattern: Option<&'static [u8]>,
+    era_year: Option<i64>,
     hour12: Option<i32>,
     pm: bool,
     template: bool,
@@ -52,7 +55,7 @@ pub fn parse_localized<'a>(
 ) -> Option<(ParsedTime, &'a [u8])> {
     let mut state = ParseState::default();
     state.directives(&mut input, pattern, zones, locale)?;
-    Some((state.finish()?, input))
+    Some((state.finish(locale)?, input))
 }
 
 pub enum TemplateMatch {
@@ -80,7 +83,7 @@ pub fn parse_template_localized(
     if state.invalid {
         return TemplateMatch::Invalid;
     }
-    match state.finish() {
+    match state.finish(locale) {
         Some(time) => TemplateMatch::Date(time),
         None => TemplateMatch::Invalid,
     }
@@ -116,6 +119,7 @@ impl ParseState {
                     format = rest;
                 }
                 let alternate = format.first() == Some(&b'O');
+                let era = format.first() == Some(&b'E');
                 if format.first().is_some_and(|b| matches!(b, b'E' | b'O')) {
                     format = &format[1..];
                 }
@@ -123,12 +127,69 @@ impl ParseState {
                 format = rest;
                 let original = *input;
                 let mut field = &original[..width.unwrap_or(original.len()).min(original.len())];
-                self.conversion(&mut field, specifier, width, zones, locale, alternate)?;
+                if !era || !self.era_conversion(&mut field, specifier, zones, locale)? {
+                    self.conversion(&mut field, specifier, width, zones, locale, alternate)?;
+                }
                 let consumed = width.unwrap_or(original.len()).min(original.len()) - field.len();
                 *input = &original[consumed..];
             }
         }
         Some(())
+    }
+
+    fn era_conversion(
+        &mut self, input: &mut &[u8], specifier: u8, zones: [&[u8]; 2], locale: &TimeLocale,
+    ) -> Option<bool> {
+        if let Some(template) = locale.era_template(specifier) {
+            self.directives(input, template, zones, locale)?;
+            return Some(true);
+        }
+        if locale.eras.is_empty() {
+            return Some(false);
+        }
+        match specifier {
+            b'C' => {
+                let name = locale.eras().map(|era| era.name)
+                    .filter(|&name| self.era_name.is_none_or(|selected| selected == name) && name_prefix(input, name))
+                    .max_by_key(|name| name.len());
+                if let Some(name) = name {
+                    *input = &input[name.len()..];
+                    self.era_name = Some(name);
+                } else if self.era_name.is_some() {
+                    return None;
+                } else {
+                    return Some(false);
+                }
+            }
+            b'y' if self.era_name.is_some() || self.century.is_none() => {
+                self.era_year = Some(number(input, input.len(), true)?);
+            }
+            b'Y' => {
+                let mut best = None;
+                let mut consumed = 0;
+                for era in locale.eras().filter(|era| self.era_name.is_none_or(|name| era.name == name)) {
+                    let mut trial = *self;
+                    trial.era_name = Some(era.name);
+                    trial.era_pattern = Some(era.pattern);
+                    let mut remaining = *input;
+                    if trial.directives(&mut remaining, era.pattern, zones, locale).is_some() {
+                        let length = input.len() - remaining.len();
+                        if length > consumed {
+                            best = Some(trial);
+                            consumed = length;
+                        }
+                    }
+                }
+                if let Some(trial) = best {
+                    *input = &input[consumed..];
+                    *self = trial;
+                } else {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+        Some(true)
     }
 
     fn conversion(
@@ -280,11 +341,25 @@ impl ParseState {
         Some(())
     }
 
-    fn finish(mut self) -> Option<ParsedTime> {
+    fn finish(mut self, locale: &TimeLocale) -> Option<ParsedTime> {
         if let Some(hour) = self.hour12 {
             self.time.hour = Some(hour % 12 + if self.pm { 12 } else { 0 });
         }
-        let year = if let Some(year) = self.full_year {
+        if self.era_name.is_none() && self.century.is_some() {
+            if let Some(number) = self.era_year.take() {
+                self.short_year = Some(i64::try_from(number.unsigned_abs()).ok()?);
+            }
+        }
+        let year = if self.era_name.is_some() || self.era_year.is_some() {
+            locale.eras().filter(|era| {
+                self.era_name.is_none_or(|name| name == era.name)
+                    && self.era_pattern.is_none_or(|pattern| pattern == era.pattern)
+            }).find_map(|era| {
+                let number = self.era_year.or_else(|| self.full_year.and_then(|year| era.year_number(year)));
+                let year = era.resolve_year(number, self.time.month, self.time.day, self.time.year_day)?;
+                self.full_year.is_none_or(|full| year == full).then_some(year)
+            })?
+        } else if let Some(year) = self.full_year {
             year
         } else if let Some((century, negative)) = self.century {
             let digits = self.short_year.unwrap_or(0);
@@ -411,13 +486,8 @@ fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]]) -> Option<usize> {
     let mut length = 0;
     for names in forms {
         for (index, name) in names.iter().enumerate() {
-            let name = name.to_str().ok()?;
-            if name.len() <= length { continue; }
-            let Some(prefix) = input.get(..name.len()).and_then(|prefix| core::str::from_utf8(prefix).ok())
-                else { continue; };
-            if prefix.eq_ignore_ascii_case(name)
-                || prefix.chars().flat_map(char::to_lowercase).eq(name.chars().flat_map(char::to_lowercase))
-            {
+            let name = name.to_bytes();
+            if name.len() > length && name_prefix(input, name) {
                 best = Some(index);
                 length = name.len();
             }
@@ -425,4 +495,14 @@ fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]]) -> Option<usize> {
     }
     *input = &input[length..];
     best
+}
+
+fn name_prefix(input: &[u8], name: &[u8]) -> bool {
+    let Some(prefix) = input.get(..name.len()) else { return false };
+    if prefix.eq_ignore_ascii_case(name) {
+        return true;
+    }
+    let Ok(prefix) = core::str::from_utf8(prefix) else { return false };
+    let Ok(name) = core::str::from_utf8(name) else { return false };
+    prefix.chars().flat_map(char::to_lowercase).eq(name.chars().flat_map(char::to_lowercase))
 }

@@ -25,6 +25,10 @@ pub const ABMON_1: c_int = 46;
 pub const ABMON_12: c_int = 57;
 pub const ABALTMON_1: c_int = 58;
 pub const ABALTMON_12: c_int = 69;
+pub const ERA: c_int = 70;
+pub const ERA_D_FMT: c_int = 71;
+pub const ERA_D_T_FMT: c_int = 72;
+pub const ERA_T_FMT: c_int = 73;
 pub const ALT_DIGITS: c_int = 74;
 pub const RADIXCHAR: c_int = 75;
 pub const THOUSEP: c_int = 76;
@@ -48,6 +52,10 @@ fn value(item: c_int, charmap: Charmap, time: &TimeLocale, numeric: &NumericLoca
         ALTMON_1..=ALTMON_12 => time.standalone_months[(item - ALTMON_1) as usize],
         ABALTMON_1..=ABALTMON_12 => time.short_standalone_months[(item - ABALTMON_1) as usize],
         ALT_DIGITS => time.alternate_digits,
+        ERA => time.eras,
+        ERA_D_FMT => time.era_date,
+        ERA_D_T_FMT => time.era_date_time,
+        ERA_T_FMT => time.era_time,
         RADIXCHAR => numeric.radix,
         THOUSEP => numeric.thousands,
         // The POSIX locale has no alternative months, digits, era,
