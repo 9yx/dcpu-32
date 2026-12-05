@@ -23,6 +23,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
             let frame = hgc.frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;
             assert_ne!(frame.pixels[offset], frame.pixels[offset + 1]);
+            assert_eq!(frame.pixels[offset], frame.pixels[offset + 3]);
+            assert_eq!(frame.pixels[offset + 1], frame.pixels[offset + 4]);
             painted = true;
         }
         let success = b"native PMWIN queue passed\n";

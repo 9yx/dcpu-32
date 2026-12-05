@@ -38,15 +38,57 @@ pub fn publish_gpi_frame(ps: &dcpu32_gpi::Gpi<'_>, frame: &mut [u8; HGC_FRAME_BY
     if (ps.width(),ps.height()) != (HGC_WIDTH as i32,HGC_HEIGHT as i32) {
         return Err(dcpu32_user::EINVAL);
     }
-    let mut lit=[false;256];
-    for (out,rgb) in lit.iter_mut().zip(ps.device_palette()) {
-        *out=pixel_is_lit(dcpu32_gdi::ColorRef::rgb(rgb.red,rgb.green,rgb.blue).raw());
-    }
+    let lit = monochrome_palette(ps.device_palette());
     for (out,group) in frame.iter_mut().zip(ps.pixels().chunks_exact(8)) {
         *out=group.iter().fold(0,|bits,&index|(bits<<1) | u8::from(lit[index as usize]));
     }
     control(HgcControl::Graphics)?;
     present_frame(&mut scanout()?, frame)
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn monochrome_palette(colors: &[dcpu32_gpi::Rgb]) -> [bool; 256] {
+    let mut lit = [false; 256];
+    for (out, rgb) in lit.iter_mut().zip(colors) {
+        *out = pixel_is_lit(dcpu32_gdi::ColorRef::rgb(rgb.red, rgb.green, rgb.blue).raw());
+    }
+    lit
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn publish_pm_paint(
+    hwnd: u32, damage: dcpu32_win_user::pmwin::RectL, ps: &dcpu32_gpi::Gpi<'_>,
+) -> Result<(), u32> {
+    use dcpu32_user::{allocator::Buffer, ninep::HGC_STRIDE, EBADF, EINVAL};
+
+    let (width, height) = (ps.width(), ps.height());
+    if damage.left < 0 || damage.bottom < 0 || damage.right > width || damage.top > height
+        || damage.is_empty()
+    {
+        return Err(EINVAL);
+    }
+    let bounds = dcpu32_gdi::Rect::new(damage.left, height - damage.top, damage.right, height - damage.bottom);
+    let stride = ((bounds.right - bounds.left) as usize).div_ceil(8);
+    let lit = monochrome_palette(ps.device_palette());
+    let mut pixels = Buffer::new();
+    for y in bounds.top..bounds.bottom {
+        let mut row = [0u8; HGC_STRIDE];
+        let start = (y * width) as usize;
+        for (x, &pel) in ps.pixels()[start + bounds.left as usize..start + bounds.right as usize].iter().enumerate() {
+            if lit[pel as usize] {
+                row[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        pixels.extend(&row[..stride])?;
+    }
+    let window = dcpu32_win_user::SessionWindow { process: dcpu32_user::getpid()?, id: hwnd };
+    match publish_child_layer(window, bounds, &pixels) {
+        Err(EBADF) => {
+            control(HgcControl::Graphics)?;
+            publish_child_layer(window, bounds, &pixels)
+        }
+        result => result,
+    }
 }
 
 #[cfg(target_arch = "dcpu32")]

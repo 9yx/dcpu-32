@@ -1,4 +1,4 @@
-use dcpu32_win_user::{pmwin::{Message, PostStamp, RectL, Thread, PM_REMOVE}, Point};
+use dcpu32_win_user::{pmwin::{Message, Paint, PostStamp, RectL, Thread, PM_REMOVE}, Point};
 
 #[test]
 fn rects_use_signed_word_geometry_and_preserve_pm_empty_cases() {
@@ -64,6 +64,33 @@ fn queue_filter_preserves_order_and_handles_expire() {
     let next = thread.initialize(0);
     assert_eq!(next, anchor);
     assert_ne!(thread.create_queue(next, 1), queue);
+}
+
+#[test]
+fn paint_preserves_the_presentation_state_on_failure() {
+    use dcpu32_gpi::{Gpi, Rect, Rgb};
+
+    let mut pels = [0; 16];
+    let mut ps = Gpi::new(&mut pels, 4, 4, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    let clip = Rect::new(1, 0, 4, 4);
+    ps.set_clip(clip).unwrap();
+    let foreground = ps.foreground();
+    let mut paint = Paint::new(&mut ps);
+
+    assert_eq!(paint.begin(1, 7, || None), None);
+    assert_eq!(paint.presentation_space().save_depth(), 0);
+    let damage = RectL::new(0, 1, 3, 4);
+    assert_eq!(paint.begin(1, 7, || Some(damage)), Some(damage));
+    assert_eq!(paint.presentation_space().clip(), Rect::new(1, 1, 3, 4));
+    assert!(!paint.end(2, |_, _, _| panic!("another queue cannot finish the paint")));
+    paint.presentation_space().set_foreground(-2).unwrap();
+    assert!(!paint.end(1, |hwnd, bounds, _| {
+        assert_eq!((hwnd, bounds), (7, damage));
+        false
+    }));
+    assert_eq!(paint.presentation_space().clip(), clip);
+    assert_eq!(paint.presentation_space().foreground(), foreground);
+    assert_eq!(paint.presentation_space().save_depth(), 0);
 }
 
 #[test]

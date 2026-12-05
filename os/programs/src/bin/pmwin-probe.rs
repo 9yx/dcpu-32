@@ -1,16 +1,22 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
+    ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
     HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
     WM_DESTROY, WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
 dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 type DestroyWindow = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize;
@@ -444,7 +450,7 @@ fn check_window_state(
     {
         return Err(line!());
     }
-    check_window_surface(root)?;
+    check_window_surface(&entry, api, thread, hab, root)?;
     if invalidate(thread, root, Some(&RectL::new(-3, 5, 10, 70)), 0) != 1
         || invalidate(thread, root, Some(&RectL::new(8, 2, 20, 8)), 0) != 1
         || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 2, 20, 60)
@@ -458,20 +464,91 @@ fn check_window_state(
     Ok(())
 }
 
-fn check_window_surface(hwnd: u32) -> Result<(), u32> {
-    use dcpu32_user::{ninep::HgcControl, time::Timespec};
-    use dcpu32_win_user::SessionWindow;
+#[inline(never)]
+fn paint_storage<'a>() -> Box<Option<dcpu32_gpi::Gpi<'a>>> {
+    Box::write(Box::new_uninit(), None)
+}
 
-    let control = dcpu32_user::open(b"/dev/hgcctl", dcpu32_user::O_WRONLY).map_err(|_| line!())?;
-    let mode = write_all(control, &[HgcControl::Graphics as u8]);
-    dcpu32_user::close(control).map_err(|_| line!())?;
-    mode.map_err(|_| line!())?;
-    let process = dcpu32_user::getpid().map_err(|_| line!())?;
-    let mut pixels = [0; 7 * 60];
-    pixels[0] = 0x80;
-    dcpu32_programs::hgc::publish_child_layer(
-        SessionWindow { process, id: hwnd }, dcpu32_gdi::Rect::new(0, 0, 50, 60), &pixels,
-    ).map_err(|_| line!())?;
+#[inline(never)]
+fn check_window_surface(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        DeviceContext, Point, Rect, Rgb,
+    };
+    use dcpu32_user::time::Timespec;
+
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+
+    let full = RectL::new(0, 0, 50, 60);
+    let patch = RectL::new(3, 59, 5, 60);
+    let mut pels = [0; 50 * 60];
+    let mut bitmap_bytes = [0; 8 * 60];
+    let mut bitmap_colors = [Rgb::BLACK, Rgb::WHITE];
+    let mut storage = paint_storage();
+    let dc = NativeDc::default();
+    let context = DeviceContext::memory(&mut pels, 50, 60, &[Rgb::BLACK, Rgb::WHITE]).map_err(|_| line!())?;
+    let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
+    let ps = device.create(Point::new(50, 60), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+    let format = BitmapInfo { width: 50, height: 60, bits: 1 };
+    let mut bitmap = Some(ps.create_bitmap(format, None, &mut bitmap_bytes, &mut bitmap_colors).map_err(|_| line!())?);
+    ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+    let mut paint = Paint::new(ps);
+    let mut bounds = RectL::EMPTY;
+    if invalidate(thread, hwnd, None, 0) != 1 { return Err(line!()); }
+    if begin(thread, hwnd, &mut paint, Some(&mut bounds)) != 1 { return Err(line!()); }
+    if bounds != full { return Err(line!()); }
+    if query(thread, hwnd, Some(&mut bounds)) != 0 { return Err(line!()); }
+    if bounds != RectL::EMPTY { return Err(line!()); }
+    if invalidate(thread, hwnd, Some(&patch), 0) != 1 { return Err(line!()); }
+    if begin(thread, hwnd, &mut paint, None) != 0 { return Err(line!()); }
+    let ps = paint.presentation_space();
+    ps.set_foreground(-2).map_err(|_| line!())?;
+    ps.set_pel_at(Point::new(0, 59)).map_err(|_| line!())?;
+    if end(thread, &mut paint) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != patch
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    let wm_paint = WM_PAINT as u16;
+    if (api.peek)(thread, hab, Some(&mut message), hwnd, wm_paint, wm_paint, PM_REMOVE) != 1
+        || message.window != hwnd
+    {
+        return Err(line!());
+    }
+
+    // Clear the local copy. The compositor must retain the first pel outside the patch.
+    let ps = paint.presentation_space();
+    ps.set_foreground(-1).map_err(|_| line!())?;
+    ps.set_pel_at(Point::new(0, 59)).map_err(|_| line!())?;
+    if ps.pel_at(Point::new(0, 59)) != Ok(Rgb::BLACK) {
+        return Err(line!());
+    }
+    if begin(thread, hwnd, &mut paint, Some(&mut bounds)) != 1 || bounds != patch
+        || paint.presentation_space().clip() != Rect::new(3, 59, 5, 60)
+    {
+        return Err(line!());
+    }
+    let ps = paint.presentation_space();
+    ps.set_foreground(-2).map_err(|_| line!())?;
+    ps.set_pel_at(Point::new(3, 59)).map_err(|_| line!())?;
+    ps.set_pel_at(Point::new(1, 59)).map_err(|_| line!())?;
+    if end(thread, &mut paint) != 1 || paint.presentation_space().clip() != Rect::new(0, 0, 50, 60)
+        || query(thread, hwnd, Some(&mut bounds)) != 0 || bounds != RectL::EMPTY
+        || end(thread, &mut paint) != 0
+    {
+        return Err(line!());
+    }
     write_all(1, b"native PMWIN surface visible\n").map_err(|_| line!())?;
     // Let the image test sample the framebuffer before the window is destroyed.
     dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)

@@ -1091,10 +1091,17 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.windows.validate_pm(window)?;
                         return Ok(record.len());
                     }
-                    pm_queue::QUERY_DAMAGE if range == [0; 4] => {
+                    pm_queue::QUERY_DAMAGE | pm_queue::TAKE_DAMAGE if range == [0; 4] => {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
-                        let bounds = self.windows.pm_damage(window)?.unwrap_or_default();
-                        self.pm_queues.set_rect_reply(queue, bounds);
+                        let bounds = if operation == pm_queue::TAKE_DAMAGE {
+                            if self.windows.pm_desktop_surface(process, window).is_none() {
+                                return Err(EINVAL);
+                            }
+                            self.windows.take_pm_damage(window)?
+                        } else {
+                            self.windows.pm_damage(window)?
+                        };
+                        self.pm_queues.set_rect_reply(queue, bounds.unwrap_or_default());
                         return Ok(record.len());
                     }
                     pm_queue::STOP_TIMER => {

@@ -1,7 +1,7 @@
 use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
 use dcpu32_user::{getpid, process::sched_yield, EINTR};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
+    ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
     WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
@@ -347,18 +347,59 @@ pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: O
 
 pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
-    if write_record(fd, &wire::window_request(0, 0, wire::QUERY_DAMAGE, hwnd)).is_err() { return 0; }
+    let Some(bounds) = damage_rect(fd, hwnd, wire::QUERY_DAMAGE) else { return 0; };
+    *output = bounds;
+    u32::from(bounds.left < bounds.right && bounds.bottom < bounds.top)
+}
+
+fn damage_rect(fd: i32, hwnd: u32, operation: u32) -> Option<RectL> {
+    write_record(fd, &wire::window_request(0, 0, operation, hwnd)).ok()?;
     let mut reply = [0; 16];
     loop {
         match read(fd, &mut reply) {
             Ok(length) if length == reply.len() => break,
             Err(EINTR) => continue,
-            _ => return 0,
+            _ => return None,
         }
     }
     let [left, bottom, right, top] = core::array::from_fn(|i| i32::from_le_bytes(reply.as_chunks::<4>().0[i]));
-    *output = RectL::new(left, bottom, right, top);
-    u32::from(left < right && bottom < top)
+    Some(RectL::new(left, bottom, right, top))
+}
+
+fn paint_surface_matches(thread: &Thread<'_>, hwnd: u32, ps: &dcpu32_gpi::Gpi<'_>) -> bool {
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+
+    let (width, height) = (ps.width(), ps.height());
+    (1..=HGC_WIDTH as i32).contains(&width) && (1..=HGC_HEIGHT as i32).contains(&height)
+        && ps.pixels().len() == width as usize * height as usize
+        && thread.window_position(hwnd).is_some_and(|position| (position.width, position.height) == (width, height))
+}
+
+pub(super) extern "C" fn begin_paint(
+    thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, output: Option<&mut RectL>,
+) -> u32 {
+    let Some((queue, fd)) = queue_descriptor(thread) else { return 0; };
+    if !paint_surface_matches(thread, hwnd, paint.presentation_space()) {
+        return 0;
+    }
+    let Some(bounds) = paint.begin(queue, hwnd, || damage_rect(fd, hwnd, wire::TAKE_DAMAGE)) else {
+        return 0;
+    };
+    if let Some(output) = output { *output = bounds; }
+    1
+}
+
+pub(super) extern "C" fn end_paint(thread: &Thread<'_>, paint: &mut Paint<'_, '_>) -> u32 {
+    let Some((queue, fd)) = queue_descriptor(thread) else { return 0; };
+    u32::from(paint.end(queue, |hwnd, bounds, ps| {
+        if bounds.is_empty() { return true; }
+        if paint_surface_matches(thread, hwnd, ps) && crate::hgc::publish_pm_paint(hwnd, bounds, ps).is_ok() {
+            return true;
+        }
+        let rect = [bounds.left, bounds.bottom, bounds.right, bounds.top];
+        let _ = write_record(fd, &wire::invalidate(hwnd, Some(rect)));
+        false
+    }))
 }
 pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     u32::from(release_window(thread, hwnd, true))

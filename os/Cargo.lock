@@ -199,6 +199,7 @@ name = "dcpu32-win-user"
 version = "0.1.0"
 dependencies = [
  "dcpu32-gdi",
+ "dcpu32-gpi",
  "dcpu32-ne-resources",
 ]
 

@@ -293,6 +293,10 @@ impl SessionWindows {
         Ok(self.pm_window(hwnd).ok_or(ENOENT)?.damage)
     }
 
+    pub(crate) fn take_pm_damage(&mut self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
+        Ok(self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage.take())
+    }
+
     pub(crate) fn pm_paint(&self, queue: u32, ancestor: u32) -> Option<u32> {
         self.windows.iter().flatten().filter_map(|window| {
             let hwnd = window.id | PM_HWND;

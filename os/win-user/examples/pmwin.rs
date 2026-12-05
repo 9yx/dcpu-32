@@ -1,7 +1,7 @@
 //! Native DCPU-32 PMWIN entry points using the OS/2 4.99 export ordinals.
 #![no_std]
 
-use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
+use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_win_user::Point;
 
 #[path = "pmwin/rects.rs"]
@@ -85,6 +85,18 @@ pub extern "C" fn WINISWINDOWVISIBLE(thread: &Thread<'_>, hwnd: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.45"]
+#[no_mangle]
+pub extern "C" fn WINBEGINPAINT(thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, rect: Option<&mut RectL>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.begin_paint)(thread, hwnd, paint, rect) }
+}
+
+#[link_section = ".text.os2.46"]
+#[no_mangle]
+pub extern "C" fn WINENDPAINT(thread: &Thread<'_>, paint: &mut Paint<'_, '_>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.end_paint)(thread, paint) }
 }
 
 #[link_section = ".text.os2.47"]

@@ -201,7 +201,7 @@ impl ChildLayers {
             return Ok((window, None));
         }
         if intersect(bounds, SCREEN) != bounds || empty(bounds)
-            || pm_bounds.is_some_and(|[_, _, width, height]| masked || bounds != [0, 0, width, height])
+            || pm_bounds.is_some_and(|[_, _, width, height]| masked || bounds[2] > width || bounds[3] > height)
         {
             return Err(EINVAL);
         }
@@ -225,13 +225,37 @@ impl ChildLayers {
         }
         let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
             .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        if surface.pm {
+            let [_, _, width, height] = windows.pm_desktop_surface(owner, window).ok_or(EPERM)?;
+            let bounds = [0, 0, width, height];
+            if intersect(SCREEN, bounds) != bounds {
+                return Err(EINVAL);
+            }
+            let canvas = Surface { bounds, ..surface };
+            if self.surfaces[slot].is_none_or(|old| old.bounds != bounds) {
+                self.pixels[slot][..canvas.len()].fill(0);
+            }
+            let [left, top, right, bottom] = surface.bounds;
+            let mut row = [0; HGC_STRIDE];
+            for y in top..bottom {
+                let offset = (y - top) as usize * surface.stride();
+                ram.read(offset, &mut row[..surface.stride()]);
+                let start = y as usize * canvas.stride();
+                let target = &mut self.pixels[slot][start..start + canvas.stride()];
+                for x in left..right {
+                    write_bit(target, x as usize, bit_is_set(&row, (x - left) as usize));
+                }
+            }
+            self.surfaces[slot] = Some(canvas);
+            self.pm_output = true;
+            return Ok(true);
+        }
         let len = surface.len();
         ram.read(0, &mut self.pixels[slot][..len]);
         if surface.masked {
             ram.read(layout.buffer_pitch as usize, &mut self.pixels[slot][len..2 * len]);
         }
         self.surfaces[slot] = Some(surface);
-        self.pm_output |= surface.pm;
         Ok(true)
     }
 

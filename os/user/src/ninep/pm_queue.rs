@@ -18,6 +18,7 @@ pub const QUERY_VISIBLE: u32 = 12;
 pub const INVALIDATE_WINDOW: u32 = 13;
 pub const VALIDATE_WINDOW: u32 = 14;
 pub const QUERY_DAMAGE: u32 = 15;
+pub const TAKE_DAMAGE: u32 = 16;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
