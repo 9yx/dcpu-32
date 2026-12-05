@@ -1,6 +1,7 @@
 //! Portable records shared by localedef and the guest locale loader.
 
 use core::ffi::CStr;
+use crate::encoding::conversion::LocaleCodeset;
 
 pub const DIRECTORY: &[u8] = b"/usr/lib/locale";
 pub const MESSAGE_CATEGORY: &[u8] = b"LC_MESSAGES";
@@ -16,6 +17,7 @@ const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
 const GREGORIAN_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
 const ALT_DIGITS_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x02T";
 const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x03T";
+const ENCODED_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x04T";
 pub const ALT_DIGITS_MAX: usize = 100;
 pub const ERA_KEYWORDS: [&[u8]; 4] = [b"era", b"era_d_t_fmt", b"era_d_fmt", b"era_t_fmt"];
 
@@ -27,6 +29,11 @@ const GREGORIAN_TIME_FIELDS: usize = 68;
 const ALT_DIGITS_TIME_FIELDS: usize = GREGORIAN_TIME_FIELDS + 1;
 pub const TIME_FIELDS: usize = ALT_DIGITS_TIME_FIELDS + ERA_KEYWORDS.len();
 pub type TimeFields<'a> = [&'a CStr; TIME_FIELDS];
+
+pub struct TimeRecord<'a> {
+    pub fields: TimeFields<'a>,
+    pub codeset: LocaleCodeset,
+}
 
 pub fn posix_time_fields() -> TimeFields<'static> {
     let locale = &crate::calendar::locale::POSIX_TIME;
@@ -43,38 +50,50 @@ pub fn posix_time_fields() -> TimeFields<'static> {
     fields
 }
 
-pub fn read_time_record(record: &[u8]) -> Option<TimeFields<'_>> {
+pub fn read_time_record(record: &[u8]) -> Option<TimeRecord<'_>> {
     if record.len() > RECORD_MAX {
         return None;
     }
-    let (mut tail, count) = if let Some(tail) = record.strip_prefix(GREGORIAN_TIME_MAGIC) {
-        (tail, GREGORIAN_TIME_FIELDS)
+    let (mut tail, count, codeset) = if let Some(tail) = record.strip_prefix(GREGORIAN_TIME_MAGIC) {
+        (tail, GREGORIAN_TIME_FIELDS, LocaleCodeset::UTF8)
     } else if let Some(tail) = record.strip_prefix(ALT_DIGITS_TIME_MAGIC) {
-        (tail, ALT_DIGITS_TIME_FIELDS)
+        (tail, ALT_DIGITS_TIME_FIELDS, LocaleCodeset::UTF8)
+    } else if let Some(tail) = record.strip_prefix(TIME_MAGIC) {
+        (tail, TIME_FIELDS, LocaleCodeset::UTF8)
     } else {
-        (record.strip_prefix(TIME_MAGIC)?, TIME_FIELDS)
+        let tail = record.strip_prefix(ENCODED_TIME_MAGIC)?;
+        let name = CStr::from_bytes_until_nul(tail).ok()?;
+        let codeset = LocaleCodeset::named(name.to_bytes())?;
+        (&tail[name.to_bytes_with_nul().len()..], TIME_FIELDS, codeset)
     };
     let mut fields = [c""; TIME_FIELDS];
     for field in &mut fields[..count] {
         *field = CStr::from_bytes_until_nul(tail).ok()?;
         tail = &tail[field.to_bytes_with_nul().len()..];
     }
-    (tail.is_empty() && valid_time(&fields)).then_some(fields)
+    (tail.is_empty() && valid_time(&fields, codeset)).then_some(TimeRecord { fields, codeset })
 }
 
-pub fn write_time_record<'a>(fields: &TimeFields<'_>, output: &'a mut [u8]) -> Option<&'a [u8]> {
-    if !valid_time(fields) {
+pub fn write_time_record<'a>(
+    fields: &TimeFields<'_>, codeset: LocaleCodeset, output: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if !valid_time(fields, codeset) {
         return None;
     }
-    let mut parts = [TIME_MAGIC; TIME_FIELDS + 1];
-    for (part, field) in parts[1..].iter_mut().zip(fields) {
+    let mut parts = [TIME_MAGIC; TIME_FIELDS + 3];
+    for (part, field) in parts[3..].iter_mut().zip(fields) {
         *part = field.to_bytes_with_nul();
     }
-    write_parts(output, &parts)
+    if codeset.name() == b"UTF-8" {
+        write_parts(output, &parts[2..])
+    } else {
+        parts[..3].copy_from_slice(&[ENCODED_TIME_MAGIC, codeset.name(), b"\0"]);
+        write_parts(output, &parts)
+    }
 }
 
-fn valid_time(fields: &TimeFields<'_>) -> bool {
-    if fields.iter().any(|field| field.to_str().is_err())
+fn valid_time(fields: &TimeFields<'_>, codeset: LocaleCodeset) -> bool {
+    if fields.iter().any(|field| !field.to_str().is_ok_and(|text| codeset.represents(text)))
         || fields[6..GREGORIAN_TIME_FIELDS].iter().any(|field| field.is_empty())
         || fields[GREGORIAN_TIME_FIELDS].to_bytes().split(|&byte| byte == b';').count() > ALT_DIGITS_MAX
     {
@@ -89,8 +108,8 @@ fn valid_time(fields: &TimeFields<'_>) -> bool {
         lengths[index] = pattern.len();
         if !template_edges(pattern, fields, &mut dependencies[index]) { return false; }
     }
-    let eras = fields[69].to_str().unwrap();
-    for entry in eras.split(';').filter(|_| !eras.is_empty()) {
+    let eras = fields[69].to_bytes();
+    for entry in eras.split(|&byte| byte == b';').filter(|_| !eras.is_empty()) {
         let Some(era) = crate::calendar::era::Era::parse(entry) else { return false };
         lengths[7] += era.pattern.len();
         if !template_edges(era.pattern, fields, &mut dependencies[7]) { return false; }
@@ -323,15 +342,15 @@ mod tests {
         let mut output = [0; 1024];
         fields[0] = c"Már %x %%c";
         fields[1] = c"%Y-%m-%d";
-        let record = write_time_record(&fields, &mut output).unwrap();
-        assert_eq!(read_time_record(record).unwrap(), fields);
+        let record = write_time_record(&fields, LocaleCodeset::UTF8, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap().fields, fields);
         assert!(read_time_record(&record[..record.len() - 1]).is_none());
         fields[1] = c"%1c";
-        assert!(write_time_record(&fields, &mut output).is_none());
+        assert!(write_time_record(&fields, LocaleCodeset::UTF8, &mut output).is_none());
         fields[1] = c"%Er";
         fields[3] = c"%EX";
         fields[2] = c"%c";
-        assert!(write_time_record(&fields, &mut output).is_none());
+        assert!(write_time_record(&fields, LocaleCodeset::UTF8, &mut output).is_none());
     }
 
     #[test]
@@ -339,14 +358,14 @@ mod tests {
         let mut fields = posix_time_fields();
         let mut output = [0; 1024];
         fields[GREGORIAN_TIME_FIELDS] = c"零;一;二";
-        let record = write_time_record(&fields, &mut output).unwrap();
-        assert_eq!(read_time_record(record).unwrap(), fields);
+        let record = write_time_record(&fields, LocaleCodeset::UTF8, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap().fields, fields);
 
         fields[GREGORIAN_TIME_FIELDS] = c"";
-        let current_len = write_time_record(&fields, &mut output).unwrap().len();
+        let current_len = write_time_record(&fields, LocaleCodeset::UTF8, &mut output).unwrap().len();
         let previous_len = current_len - (TIME_FIELDS - GREGORIAN_TIME_FIELDS);
         output[..GREGORIAN_TIME_MAGIC.len()].copy_from_slice(GREGORIAN_TIME_MAGIC);
-        assert_eq!(read_time_record(&output[..previous_len]).unwrap(), fields);
+        assert_eq!(read_time_record(&output[..previous_len]).unwrap().fields, fields);
     }
 
     #[test]
@@ -357,12 +376,27 @@ mod tests {
         fields[70] = c"%Ex %EX";
         fields[71] = c"%EY %m/%d";
         fields[72] = c"%H:%M";
-        let record = write_time_record(&fields, &mut output).unwrap();
-        assert_eq!(read_time_record(record).unwrap(), fields);
+        let record = write_time_record(&fields, LocaleCodeset::UTF8, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap().fields, fields);
         fields[69] = c"+:1:2020/07/01:+*:Nova:%Ec";
-        assert!(write_time_record(&fields, &mut output).is_none());
+        assert!(write_time_record(&fields, LocaleCodeset::UTF8, &mut output).is_none());
         fields[69] = c"+:1:2020/13/01:+*:Nova:%Ey";
-        assert!(write_time_record(&fields, &mut output).is_none());
+        assert!(write_time_record(&fields, LocaleCodeset::UTF8, &mut output).is_none());
+    }
+
+    #[test]
+    fn calendar_records_keep_the_codeset_and_reject_unrepresentable_text() {
+        let mut fields = posix_time_fields();
+        let mut output = [0; 1024];
+        let cyrillic = LocaleCodeset::named(b"CP1251").unwrap();
+        fields[15] = c"Вт";
+        let record = write_time_record(&fields, cyrillic, &mut output).unwrap();
+        let decoded = read_time_record(record).unwrap();
+        assert_eq!(decoded.codeset.name(), b"WINDOWS-1251");
+        assert_eq!(decoded.fields, fields);
+        fields[15] = c"火";
+        assert!(write_time_record(&fields, cyrillic, &mut output).is_none());
+        assert!(LocaleCodeset::named(b"UTF-16LE").is_none());
     }
 
     #[test]

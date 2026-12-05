@@ -1,6 +1,7 @@
 //! Locale-aware byte-oriented calendar parsing.
 
 use core::ffi::CStr;
+use crate::encoding::Charmap;
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
 use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
@@ -150,7 +151,7 @@ impl ParseState {
         match specifier {
             b'C' => {
                 let name = locale.eras().map(|era| era.name)
-                    .filter(|&name| self.era_name.is_none_or(|selected| selected == name) && name_prefix(input, name))
+                    .filter(|&name| self.era_name.is_none_or(|selected| selected == name) && name_prefix(input, name, locale.charmap))
                     .max_by_key(|name| name.len());
                 if let Some(name) = name {
                     *input = &input[name.len()..];
@@ -208,10 +209,10 @@ impl ParseState {
         };
         match specifier {
             b'a' | b'A' => self.time.weekday =
-                Some(match_locale_name(input, &[&locale.weekdays, &locale.short_weekdays])? as i32),
+                Some(match_locale_name(input, &[&locale.weekdays, &locale.short_weekdays], locale.charmap)? as i32),
             b'b' | b'B' | b'h' => self.time.month = Some(match_locale_name(input, &[
                 &locale.months, &locale.short_months, &locale.standalone_months, &locale.short_standalone_months,
-            ])? as i32),
+            ], locale.charmap)? as i32),
             b'c' => self.directives(input, locale.date_time.to_bytes(), zones, locale)?,
             b'C' => {
                 let negative = input.first() == Some(&b'-');
@@ -245,7 +246,7 @@ impl ParseState {
             b'm' => self.time.month = Some(self.ranged(input, 1, 12, alternate)? - 1),
             b'M' => self.time.minute = Some(self.ranged(input, 0, 59, alternate)?),
             b'n' | b't' => skip_space(input),
-            b'p' => self.pm = match_locale_name(input, &[&[locale.am, locale.pm]])? == 1,
+            b'p' => self.pm = match_locale_name(input, &[&[locale.am, locale.pm]], locale.charmap)? == 1,
             b'r' => self.directives(input, locale.time_ampm.to_bytes(), zones, locale)?,
             b'R' => self.directives(input, b"%H:%M", zones, locale)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
@@ -481,13 +482,13 @@ fn match_name(input: &mut &[u8], names: &[&[u8]]) -> Option<usize> {
     Some(index)
 }
 
-fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]]) -> Option<usize> {
+fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]], charmap: Charmap) -> Option<usize> {
     let mut best = None;
     let mut length = 0;
     for names in forms {
         for (index, name) in names.iter().enumerate() {
             let name = name.to_bytes();
-            if name.len() > length && name_prefix(input, name) {
+            if name.len() > length && name_prefix(input, name, charmap) {
                 best = Some(index);
                 length = name.len();
             }
@@ -497,10 +498,18 @@ fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]]) -> Option<usize> {
     best
 }
 
-fn name_prefix(input: &[u8], name: &[u8]) -> bool {
+fn name_prefix(input: &[u8], name: &[u8], charmap: Charmap) -> bool {
     let Some(prefix) = input.get(..name.len()) else { return false };
     if prefix.eq_ignore_ascii_case(name) {
         return true;
+    }
+    if charmap != Charmap::Utf8 {
+        return prefix.iter().zip(name).all(|(&left, &right)| {
+            match (charmap.decode_byte(left), charmap.decode_byte(right)) {
+                (Some(left), Some(right)) => left.to_lowercase().eq(right.to_lowercase()),
+                _ => false,
+            }
+        });
     }
     let Ok(prefix) = core::str::from_utf8(prefix) else { return false };
     let Ok(name) = core::str::from_utf8(name) else { return false };

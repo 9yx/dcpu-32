@@ -32,22 +32,22 @@ pub(crate) struct Era<'a> {
 }
 
 impl<'a> Era<'a> {
-    pub(crate) fn parse(text: &'a str) -> Option<Self> {
-        let mut fields = text.splitn(6, ':');
+    pub(crate) fn parse(text: &'a [u8]) -> Option<Self> {
+        let mut fields = text.splitn(6, |&byte| byte == b':');
         let direction = match fields.next()? {
-            "+" => 1,
-            "-" => -1,
+            b"+" => 1,
+            b"-" => -1,
             _ => return None,
         };
-        let offset = i64::from(fields.next()?.parse::<u32>().ok()?);
-        let start = Date::parse(fields.next()?)?;
+        let offset = i64::from(core::str::from_utf8(fields.next()?).ok()?.parse::<u32>().ok()?);
+        let start = Date::parse(core::str::from_utf8(fields.next()?).ok()?)?;
         let end = match fields.next()? {
-            "-*" => Date(i64::MIN, 1, 1),
-            "+*" => Date(i64::MAX, 12, 31),
-            date => Date::parse(date)?,
+            b"-*" => Date(i64::MIN, 1, 1),
+            b"+*" => Date(i64::MAX, 12, 31),
+            date => Date::parse(core::str::from_utf8(date).ok()?)?,
         };
-        let name = fields.next()?.as_bytes();
-        let pattern = fields.next()?.as_bytes();
+        let name = fields.next()?;
+        let pattern = fields.next()?;
         if name.is_empty() || pattern.is_empty() {
             return None;
         }
@@ -98,17 +98,17 @@ mod tests {
 
     #[test]
     fn era_years_follow_direction_and_check_full_date_boundaries() {
-        let current = Era::parse("+:1:2020/07/01:+*:Current:%EC %Ey").unwrap();
+        let current = Era::parse(b"+:1:2020/07/01:+*:Current:%EC %Ey").unwrap();
         assert_eq!(current.year_number(2020), Some(1));
         assert_eq!(current.resolve_year(Some(1), Some(5), Some(30), None), None);
         assert_eq!(current.resolve_year(Some(1), Some(6), Some(1), None), Some(2020));
-        let countdown = Era::parse("-:10:1900/01/01:1909/12/31:Down:%EC %Ey").unwrap();
+        let countdown = Era::parse(b"-:10:1900/01/01:1909/12/31:Down:%EC %Ey").unwrap();
         assert_eq!(countdown.year_number(1903), Some(7));
         assert_eq!(countdown.resolve_year(Some(7), None, None, None), Some(1903));
-        let before = Era::parse("+:1:-1/12/31:-*:Before:%EC %Ey").unwrap();
+        let before = Era::parse(b"+:1:-1/12/31:-*:Before:%EC %Ey").unwrap();
         assert!(before.contains(Date(0, 12, 31)));
         assert!(!before.contains(Date(1, 1, 1)));
         assert_eq!(before.resolve_year(Some(2), Some(11), Some(31), None), Some(-1));
-        assert!(Era::parse("+:1:1900/02/29:+*:Bad:%Ey").is_none());
+        assert!(Era::parse(b"+:1:1900/02/29:+*:Bad:%Ey").is_none());
     }
 }

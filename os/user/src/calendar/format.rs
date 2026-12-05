@@ -1,6 +1,6 @@
 //! Locale-aware calendar formatting.
 
-use crate::format::{Field, Output};
+use crate::{encoding::Charmap, format::{Field, Output}};
 use crate::{EINVAL, ERANGE};
 use super::{civil_from_days, days_from_civil};
 use super::era::Date;
@@ -79,6 +79,7 @@ pub fn format_wide_localized(
     time: &impl CalendarFields,
     locale: &TimeLocale,
 ) -> Result<(), u32> {
+    let locale = locale.unicode_view();
     render(&mut WideOutput(out, !core::ptr::eq(locale, &POSIX_TIME)), pattern, time, locale,
         |out, literal| (out.0)(literal))
 }
@@ -180,7 +181,12 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
             b'd' | b'e' => {
                 let day = get(Day);
                 if let Some(symbol) = alternate(day) {
-                    if core::str::from_utf8(symbol).map_err(|_| crate::EILSEQ)?.chars().nth(1).is_none() {
+                    let single = if locale.charmap == Charmap::Utf8 {
+                        core::str::from_utf8(symbol).map_err(|_| crate::EILSEQ)?.chars().nth(1).is_none()
+                    } else {
+                        symbol.len() == 1
+                    };
+                    if single {
                         let fill = if conversion == b'd' { alternate(0).unwrap_or(b" ") } else { b" " };
                         out.bytes(fill)?;
                     }

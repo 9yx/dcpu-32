@@ -1,13 +1,14 @@
 //! File adapter for compiled locale categories.
 
-use core::{ffi::{c_char, CStr}, mem::size_of, ptr, slice};
+use core::{ffi::{c_char, CStr}, mem::{size_of, MaybeUninit}, ptr, slice};
 
 use crate::{
     calendar::TimeLocale,
+    encoding::conversion::Converter,
     format::NumericLocale,
     locale_data::{
         DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
-        TIME_CATEGORY, Messages, Monetary, Numeric, read_time_record,
+        TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record,
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -115,17 +116,61 @@ pub(super) fn time(name: &[u8]) -> Result<&'static TimeLocale, u32> {
     lookup(name, TIME_CATEGORY, |bytes| read_time_record(bytes).is_some(), |record| {
         unsafe {
             if (*record).time.is_null() {
-                let fields = read_time_record(payload(record)).ok_or(EINVAL)?;
-                let node = super::super::malloc(size_of::<TimeLocale>()).cast::<TimeLocale>();
-                if node.is_null() {
-                    return Err(ENOMEM);
-                }
-                node.write(TimeLocale::from_fields(fields));
-                (*record).time = node;
+                let time = read_time_record(payload(record)).ok_or(EINVAL)?;
+                (*record).time = allocate_time(time)?;
             }
             Ok(&*(*record).time)
         }
     })?.ok_or(ENOENT)
+}
+
+fn allocate_time(record: TimeRecord<'static>) -> Result<&'static TimeLocale, u32> {
+    let codeset = record.codeset.name();
+    if codeset == b"UTF-8" {
+        let node = super::super::malloc(size_of::<TimeLocale>()).cast::<TimeLocale>();
+        if node.is_null() {
+            return Err(ENOMEM);
+        }
+        unsafe {
+            node.write(TimeLocale::from_fields(record.fields));
+            return Ok(&*node);
+        }
+    }
+
+    let converter = Converter::new(codeset, b"UTF-8").ok_or(EINVAL)?;
+    // Single-byte output never exceeds the UTF-8 input, including NULs.
+    let capacity = record.fields.iter().map(|field| field.to_bytes_with_nul().len()).sum();
+    let nodes = super::super::malloc(size_of::<[TimeLocale; 2]>() + capacity).cast::<TimeLocale>();
+    if nodes.is_null() {
+        return Err(ENOMEM);
+    }
+    unsafe {
+        let bytes = slice::from_raw_parts_mut(nodes.add(2).cast(), capacity);
+        let Some(fields) = encode_time(record.fields, converter, bytes) else {
+            super::super::free(nodes.cast());
+            return Err(EINVAL);
+        };
+        nodes.write(TimeLocale::from_fields(record.fields));
+        nodes.add(1).write(TimeLocale::from_encoded_fields(fields, record.codeset, &*nodes));
+        Ok(&*nodes.add(1))
+    }
+}
+
+fn encode_time<'a>(
+    mut fields: TimeFields<'a>, converter: Converter, mut output: &'a mut [MaybeUninit<u8>],
+) -> Option<TimeFields<'a>> {
+    for field in &mut fields {
+        let progress = converter.convert(field.to_bytes_with_nul(), output);
+        if progress.error.is_some() || progress.nonidentical != 0 {
+            return None;
+        }
+        let length = progress.output.len();
+        let (bytes, tail) = output.split_at_mut(length);
+        // The converter initialized these bytes.
+        *field = CStr::from_bytes_with_nul(unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) }).ok()?;
+        output = tail;
+    }
+    Some(fields)
 }
 
 fn lookup<T>(

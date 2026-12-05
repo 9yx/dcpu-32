@@ -13,7 +13,7 @@ use core::{ffi::CStr, mem::MaybeUninit};
 use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
-    encoding::conversion::Converter,
+    encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{
         DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
@@ -58,9 +58,7 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let charmap = charmap.unwrap_or(b"UTF-8");
-    let Some(converter) = Converter::new(charmap, b"UTF-8").filter(|converter| {
-        !charmap.contains(&b'/') && converter.convert(b"A", &mut [MaybeUninit::uninit(); 4]).output == b"A"
-    }) else {
+    let Some(codeset) = LocaleCodeset::named(charmap) else {
         diagnostic(NAME, charmap, b"unsupported charmap");
         return 2;
     };
@@ -70,7 +68,7 @@ fn run(start: &Startup<'_>) -> i32 {
         return 2;
     };
     let mut buffer = [0; RECORD_MAX];
-    let (category, record) = match source::parse(&data).and_then(|definition| compile(definition, converter, &mut buffer)) {
+    let (category, record) = match source::parse(&data).and_then(|definition| compile(definition, codeset, &mut buffer)) {
         Ok(record) => record,
         Err(message) => {
             diagnostic(NAME, input_path, message);
@@ -85,8 +83,9 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn compile(
-    definition: source::Definition, converter: Converter, output: &mut [u8],
+    definition: source::Definition, codeset: LocaleCodeset, output: &mut [u8],
 ) -> Result<(&'static [u8], &[u8]), &'static [u8]> {
+    let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
         source::Definition::Messages(yes, no) => {
             let mut yes_bytes = [MaybeUninit::uninit(); RECORD_MAX];
@@ -136,12 +135,7 @@ fn compile(
         }
         source::Definition::Time { fields: mut values, mut alternate_digits, mut era } => {
             let invalid = b"invalid, recursive or unrepresentable calendar definition".as_slice();
-            let mut buffer = [MaybeUninit::uninit(); RECORD_MAX];
             for value in values.iter_mut().flatten().flatten().chain(&mut alternate_digits).chain(era.iter_mut().flatten()) {
-                let encoded = encoded_string(value, converter, &mut buffer).ok_or(invalid)?;
-                if encoded.to_bytes() != value.as_slice() {
-                    return Err(b"LC_TIME calendar text must be UTF-8");
-                }
                 value.push(0);
             }
             let mut fields = posix_time_fields();
@@ -168,7 +162,7 @@ fn compile(
                     *field = CStr::from_bytes_with_nul(value).map_err(|_| invalid)?;
                 }
             }
-            Ok((TIME_CATEGORY, write_time_record(&fields, output).ok_or(invalid)?))
+            Ok((TIME_CATEGORY, write_time_record(&fields, codeset, output).ok_or(invalid)?))
         }
     }
 }

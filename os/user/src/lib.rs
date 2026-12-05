@@ -32,7 +32,6 @@ pub mod dirent;
 pub mod curses;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod dynamic;
-#[cfg(any(target_arch = "dcpu32", test))]
 pub mod encoding;
 mod exec;
 #[cfg(feature = "exfat")]

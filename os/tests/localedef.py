@@ -35,6 +35,12 @@ localedef /tmp/custom </replacement
 LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
 localedef -f CP1251 -i /cyrillic /tmp/legacy
 LOCPATH=/tmp LC_MESSAGES=legacy LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
+localedef -f CP1251 -i /calendar-legacy /tmp/legacy
+if localedef -f CP1251 -i /calendar-unrepresentable /tmp/legacy; then exit 95; fi
+LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 locale -k abday d_fmt
+LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 date -u '+\xcf\xf0\xe8\xe2\xe5\xf2 %a %x'
+localedef -f KOI8-R -i /calendar-legacy /tmp/koi-calendar
+LOCPATH=/tmp LC_TIME=koi-calendar LC_CTYPE=ru_RU.KOI8-R date -u '+%a %x'
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -79,6 +85,11 @@ yesexpr="^[yY]"
 noexpr="^[nN]"
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+localedef: /calendar-unrepresentable: invalid, recursive or unrepresentable calendar definition
+abday="Sun;Mon;\xc2\xf2;Wed;Thu;Fri;Sat"
+d_fmt="%d \xff\xed\xe2 %Y"
+\xcf\xf0\xe8\xe2\xe5\xf2 \xc2\xf2 02 \xff\xed\xe2 2024
+\xf7\xd4 02 \xd1\xce\xd7 2024
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -128,6 +139,9 @@ with TemporaryDirectory() as temporary:
         add("era-cycle", b'LC_TIME\nera "+:1:2020/07/01:+*:Nova:%EY"\nEND LC_TIME\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
+        add("calendar-legacy", 'LC_TIME\nabday "Sun";"Mon";"Вт";"Wed";"Thu";"Fri";"Sat"\n'
+                               'd_fmt "%d янв %Y"\nEND LC_TIME\n'.encode())
+        add("calendar-unrepresentable", 'LC_TIME\nd_fmt "火"\nEND LC_TIME\n'.encode())
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
 

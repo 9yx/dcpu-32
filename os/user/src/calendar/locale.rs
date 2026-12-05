@@ -1,6 +1,7 @@
 //! Static LC_TIME data shared by the POSIX calendar APIs.
 
 use core::ffi::CStr;
+use crate::encoding::{conversion::LocaleCodeset, Charmap};
 use super::era::Era;
 
 pub const DATE_TIME: &CStr = c"%a %b %e %T %Y";
@@ -22,8 +23,10 @@ pub const SHORT_MONTHS: [&CStr; 12] = [
     c"Jan", c"Feb", c"Mar", c"Apr", c"May", c"Jun", c"Jul", c"Aug", c"Sep", c"Oct", c"Nov", c"Dec",
 ];
 
-/// Locale data for the Gregorian calendar. Text fields are stored as UTF-8.
+/// Calendar strings in the locale's byte encoding, with a Unicode view for wide output.
 pub struct TimeLocale {
+    pub(super) charmap: Charmap,
+    unicode: Option<&'static Self>,
     pub date_time: &'static CStr,
     pub date: &'static CStr,
     pub time: &'static CStr,
@@ -46,6 +49,7 @@ pub struct TimeLocale {
 impl TimeLocale {
     pub(crate) fn from_fields(fields: crate::locale_data::TimeFields<'static>) -> Self {
         Self {
+            charmap: Charmap::Utf8, unicode: None,
             date_time: fields[0], date: fields[1], time: fields[2], time_ampm: fields[3],
             am: fields[4], pm: fields[5],
             weekdays: fields[6..13].try_into().unwrap(),
@@ -62,8 +66,18 @@ impl TimeLocale {
         }
     }
 
+    pub(crate) fn from_encoded_fields(
+        fields: crate::locale_data::TimeFields<'static>, codeset: LocaleCodeset, unicode: &'static Self,
+    ) -> Self {
+        Self { charmap: codeset.charmap(), unicode: Some(unicode), ..Self::from_fields(fields) }
+    }
+
+    pub(super) fn unicode_view(&self) -> &Self {
+        self.unicode.unwrap_or(self)
+    }
+
     pub(super) fn eras(&self) -> impl Iterator<Item = Era<'static>> {
-        self.eras.to_str().unwrap_or("").split(';').filter_map(Era::parse)
+        self.eras.to_bytes().split(|&byte| byte == b';').filter_map(Era::parse)
     }
 
     pub(super) fn era_template(&self, conversion: u8) -> Option<&'static [u8]> {
@@ -82,6 +96,7 @@ pub(super) fn uses_alternate_number(conversion: u8) -> bool {
 }
 
 pub static POSIX_TIME: TimeLocale = TimeLocale {
+    charmap: Charmap::Utf8, unicode: None,
     date_time: DATE_TIME, date: DATE, time: TIME, time_ampm: TIME_AMPM, am: AM, pm: PM,
     weekdays: WEEKDAYS, short_weekdays: SHORT_WEEKDAYS,
     months: MONTHS, short_months: SHORT_MONTHS,
@@ -93,6 +108,7 @@ pub static POSIX_TIME: TimeLocale = TimeLocale {
 // Gregorian names and short date order from Unicode CLDR 48 ru.xml.
 // Unicode data terms are in ../ffi/wctype/UNICODE-LICENSE.txt.
 pub static RUSSIAN_TIME: TimeLocale = TimeLocale {
+    charmap: Charmap::Utf8, unicode: None,
     date_time: c"%d.%m.%Y, %T", date: c"%d.%m.%Y", time: TIME, time_ampm: c"",
     am: c"", pm: c"",
     weekdays: [c"воскресенье", c"понедельник", c"вторник", c"среда", c"четверг", c"пятница", c"суббота"],

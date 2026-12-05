@@ -1,6 +1,6 @@
 //! Calendar formatting for guest utilities.
 use core::fmt::{self, Write};
-use dcpu32_user::{calendar::{format::{self as calendar, CalendarField, CalendarFields}, TimeLocale}, EIO};
+use dcpu32_user::{calendar::format::{self as calendar, CalendarField, CalendarFields}, EIO};
 
 use crate::calendar::LocalTime;
 
@@ -9,15 +9,6 @@ pub fn format(out: &mut impl Write, pattern: &str, time: &LocalTime<'_>) -> fmt:
         let text = core::str::from_utf8(bytes).map_err(|_| EIO)?;
         out.write_str(text).map_err(|_| EIO)
     }, pattern.as_bytes(), time).map_err(|_| fmt::Error)
-}
-
-pub fn format_localized(
-    out: &mut impl Write, pattern: &str, time: &LocalTime<'_>, locale: &TimeLocale,
-) -> fmt::Result {
-    calendar::format_localized(&mut |bytes: &[u8]| {
-        let text = core::str::from_utf8(bytes).map_err(|_| EIO)?;
-        out.write_str(text).map_err(|_| EIO)
-    }, pattern.as_bytes(), time, locale).map_err(|_| fmt::Error)
 }
 
 pub fn long_listing_date(out: &mut impl Write, seconds: i64, now: i64, timezone: &[u8]) -> fmt::Result {

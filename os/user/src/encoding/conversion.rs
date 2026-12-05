@@ -71,6 +71,42 @@ pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
     CODESETS.iter().flat_map(|(names, _)| names.iter().copied())
 }
 
+/// An encoding suitable for NUL-terminated locale text and ASCII directives.
+#[derive(Clone, Copy)]
+pub struct LocaleCodeset(Encoding);
+
+impl LocaleCodeset {
+    pub const UTF8: Self = Self(Encoding::Utf8);
+
+    pub fn named(name: &[u8]) -> Option<Self> {
+        let encoding = Encoding::named(name)?;
+        (!matches!(encoding, Encoding::Utf16(_))).then_some(Self(encoding))
+    }
+
+    pub fn name(self) -> &'static [u8] {
+        match self.0 {
+            Encoding::Utf8 => b"UTF-8",
+            Encoding::Latin1 => b"ISO-8859-1",
+            Encoding::Ascii => b"ASCII",
+            Encoding::SingleByte(charmap) => charmap.name().to_bytes(),
+            Encoding::Utf16(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn charmap(self) -> Charmap {
+        match self.0 {
+            Encoding::Utf8 => Charmap::Utf8,
+            Encoding::SingleByte(charmap) => charmap,
+            Encoding::Latin1 | Encoding::Ascii => Charmap::Latin1,
+            Encoding::Utf16(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn represents(self, text: &str) -> bool {
+        matches!(self.0, Encoding::Utf8) || text.chars().all(|ch| self.0.encode(ch, &mut [0; 4]).is_some())
+    }
+}
+
 pub(crate) enum DecodeError {
     Illegal(usize),
     Incomplete,
