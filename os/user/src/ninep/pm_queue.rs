@@ -79,6 +79,7 @@ pub const READ_WINDOW_TEXT_CHUNK: u32 = 71;
 pub const QUERY_WINDOW_TEXT: u32 = 72;
 pub const WRITE_WINDOW_TEXT_CHUNK: u32 = 73;
 pub const TAKE_WINDOW_TEXT_CHUNK: u32 = 74;
+pub const ENUM_DIALOG_ITEM: u32 = 75;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;

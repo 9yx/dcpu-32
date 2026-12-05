@@ -570,6 +570,51 @@ impl SessionWindows {
         order.into_iter().take(len).map(|((_, id), child_id)| (id.0 | PM_HWND, child_id))
     }
 
+    pub(crate) fn enum_pm_dialog_item(&self, dialog: u32, mut child: u32, code: u16) -> Option<u32> {
+        const GROUP: u32 = 0x0001_0000;
+        const TAB_STOP: u32 = 0x0002_0000;
+
+        if code > 7 || !self.pm_exists(dialog) { return None; }
+        if code >= 2 {
+            loop {
+                let parent = self.pm_window(child)?.parent;
+                if parent == dialog { break; }
+                child = parent;
+            }
+        }
+        let mut order = [0; MAX_WINDOWS];
+        let mut count = 0;
+        for (hwnd, _) in self.pm_ordered_children(dialog) {
+            order[count] = hwnd;
+            count += 1;
+        }
+        let all = &order[..count];
+        let index = if code >= 2 { all.iter().position(|&hwnd| hwnd == child)? } else { 0 };
+        let (items, current) = if code >= 4 {
+            let starts_group = |&hwnd| self.pm_window(hwnd).is_some_and(|pm| pm.style & GROUP != 0);
+            let first = all[..=index].iter().rposition(starts_group).unwrap_or(0);
+            let last = all[index + 1..].iter().position(starts_group)
+                .map_or(count, |next| index + 1 + next);
+            (&all[first..last], index - first)
+        } else {
+            (all, index)
+        };
+        let selectable = |&&hwnd: &&u32| self.pm_window(hwnd).is_some_and(|pm| {
+            pm.visible && pm.style & PM_DISABLED == 0 && (code >= 4 || pm.style & TAB_STOP != 0)
+        });
+        match code {
+            0 => items.iter().find(selectable),
+            1 => items.iter().rev().find(selectable),
+            2 | 6 => items.iter().cycle().skip(current + 1).take(items.len())
+                .find(selectable).or_else(|| items.get(current)),
+            3 | 7 => items.iter().rev().cycle().skip(items.len() - current).take(items.len())
+                .find(selectable).or_else(|| items.get(current)),
+            4 => items.first(),
+            5 => items.last(),
+            _ => None,
+        }.copied()
+    }
+
     pub(crate) fn pm_window_snapshot(&self, parent: u32, descendants: bool) -> Result<[u32; MAX_WINDOWS], u32> {
         if !self.pm_exists(parent) { return Err(ENOENT); }
         let mut pending = [0; MAX_WINDOWS];

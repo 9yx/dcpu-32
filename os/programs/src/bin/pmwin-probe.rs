@@ -1139,6 +1139,7 @@ fn check_window_state(
     check_window_relations(
         &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33, 0),
     )?;
+    check_dialog_item_enum(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, u32::from(id), 0))?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -1479,6 +1480,50 @@ fn check_window_data(
         || set_bits(thread, hwnd, -2, 0, 0x8000_0000) != 1 || visible(thread, hwnd) != 0
         || show(thread, hwnd, 1) != 1 || get_long(thread, hwnd, -2) != (initial_style | 0x8000_0000)
         || show(thread, hwnd, 0) != 1 || get_long(thread, hwnd, -2) != initial_style
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_dialog_item_enum(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    destroy: DestroyWindow, create: impl Fn(&mut Thread<'_>, u32, u16) -> u32,
+) -> Result<(), u32> {
+    let enumerate: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(133, b"WINENUMDLGITEM")?) };
+    let set_style: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(30, b"WINSETWINDOWULONG")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let dialog = create(thread, HWND_OBJECT, 31);
+    if dialog == 0 { return Err(line!()); }
+    let mut items = [0; 5];
+    for (index, (item, style)) in items.iter_mut().zip([
+        0x8003_0000, 0x8000_0000, 0x8003_0000, 0xc002_0000, 0x0002_0000,
+    ]).enumerate() {
+        *item = create(thread, dialog, 34 + index as u16);
+        if *item == 0 || set_style(thread, *item, -2, style) != 1 { return Err(line!()); }
+    }
+    let [a, b, c, d, e] = items;
+    let nested = create(thread, a, 39);
+    if nested == 0 { return Err(line!()); }
+    let mut unused = [];
+    let unbound = Thread::new(&mut unused);
+    for (child, code, expected) in [(0, 0, c), (0, 1, a), (a, 2, c), (a, 3, c), (b, 4, c),
+        (b, 5, b), (b, 6, c), (a, 7, a), (c, 5, b), (nested, 2, c), (d, 2, c),
+        (0, 2, 0), (a, 8, 0), (HWND_OBJECT, 2, 0),
+    ] {
+        if enumerate(&unbound, dialog, child, code, 0) != expected { return Err(line!()); }
+    }
+    if enumerate(thread, dialog, a, 2, 1) != c || count(thread, c) != 1 || lock(thread, c, 0) != c
+        || count(thread, c) != 0 || set_style(thread, e, -2, 0x0001_0000) != 1
+        || set_style(thread, c, -2, 0x4000_0000) != 1 || set_style(thread, d, -2, 0x8000_0000) != 1
+        || enumerate(thread, dialog, d, 4, 0) != e || enumerate(thread, dialog, d, 6, 0) != b
+        || set_style(thread, a, -2, 0x4003_0000) != 1 || set_style(thread, b, -2, 0x4000_0000) != 1
+        || set_style(thread, d, -2, 0xc000_0000) != 1
+        || enumerate(thread, dialog, d, 6, 0) != d || enumerate(thread, dialog, a, 2, 0) != a
+        || destroy(thread, dialog) != 1
     {
         return Err(line!());
     }

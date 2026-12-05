@@ -337,6 +337,13 @@ pub(super) extern "C" fn set_owner(thread: &Thread<'_>, hwnd: u32, owner: u32) -
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn enum_dialog_item(thread: &Thread<'_>, dialog: u32, child: u32, code: u16, lock: u32) -> u32 {
+    let request = wire::window_request_with_value(
+        code, u16::from(lock != 0), wire::ENUM_DIALOG_ITEM, session_window(dialog), session_window(child),
+    );
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
 pub(super) extern "C" fn window_from_id(thread: &Thread<'_>, parent: u32, id: u16) -> u32 {
     let request = wire::window_request(id, 0, wire::WINDOW_FROM_ID, session_window(parent));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

@@ -1435,6 +1435,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 return Ok(record.len());
             }
+            if operation == pm_queue::ENUM_DIALOG_ITEM {
+                let process = self.pm_queues.query_process(queue)?;
+                let [code, lock] = id.as_chunks::<2>().0 else { unreachable!() };
+                let (code, lock) = (u16::from_le_bytes(*code), u16::from_le_bytes(*lock));
+                if lock > 1 { return Err(EINVAL); }
+                let item = self.windows.enum_pm_dialog_item(window, u32::from_le_bytes(interval), code);
+                if let Some(hwnd) = item.filter(|_| lock != 0) {
+                    self.lock_pm_window(process, hwnd, true)?;
+                }
+                self.pm_queues.set_reply(queue, item.unwrap_or_default());
+                return Ok(record.len());
+            }
             if operation != pm_queue::START_TIMER { return Err(EINVAL); }
             self.pm_queues.owner_for_window_request(queue)?;
             if window != 0 && self.windows.pm_queue(window) != Some(queue) {

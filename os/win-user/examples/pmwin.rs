@@ -289,6 +289,12 @@ pub extern "C" fn WINSENDDLGITEMMSG(
     WINSENDMSG(thread, child, message, first, second)
 }
 
+#[link_section = ".text.os2.133"]
+#[no_mangle]
+pub extern "C" fn WINENUMDLGITEM(thread: &Thread<'_>, dialog: u32, child: u32, code: u16, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.enum_dialog_item)(thread, dialog, child, code, lock) }
+}
+
 /// # Safety
 /// A non-null text pointer must refer to a readable, NUL-terminated string.
 #[link_section = ".text.os2.134"]

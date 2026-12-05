@@ -384,5 +384,6 @@ pub struct QueueApi {
     pub query_clipboard_data: unsafe extern "C" fn(&mut Thread<'_>, u32, u16, ClipboardOutput<'_, '_>) -> u32,
     pub empty_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub set_clipboard_viewer: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub enum_dialog_item: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32,
     pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
 }
