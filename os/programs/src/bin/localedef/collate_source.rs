@@ -151,8 +151,10 @@ pub(super) fn parse<'a>(
         rows.push((element, weights));
     }
 
-    let undefined_default = if declared_levels == 1 { UNIQUE } else { 0 };
-    definition.undefined.fill((rows.len() + 1) as u16 | undefined_default);
+    // At multiple levels the remaining characters share a primary weight.
+    let undefined_unique_level = usize::from(declared_levels > 1);
+    definition.undefined.fill((rows.len() + 1) as u16);
+    definition.undefined[undefined_unique_level] |= UNIQUE;
     let mut intervals = BTreeMap::new();
     let mut bounds_by_rank = BTreeMap::new();
     for (index, (element, _)) in rows.iter().enumerate() {
@@ -221,15 +223,15 @@ pub(super) fn parse<'a>(
     for (element, weights) in rows {
         if element == Element::Missing { continue; }
         let own = order[&element];
-        let default = own | match element {
-            Element::Ellipsis(_) => UNIQUE,
-            Element::Undefined => undefined_default,
-            _ => 0,
-        };
-        let mut resolved = [default; MAX_LEVELS];
+        let mut resolved = [own; MAX_LEVELS];
+        match element {
+            Element::Ellipsis(_) => resolved.fill(own | UNIQUE),
+            Element::Undefined => resolved[undefined_unique_level] |= UNIQUE,
+            _ => (),
+        }
         for (slot, weight) in resolved.iter_mut().zip(weights) {
             *slot = match weight {
-                Weight::Own => default,
+                Weight::Own => *slot,
                 Weight::Ignore => 0,
                 Weight::Unique => own | UNIQUE,
                 Weight::Reference(element) => {

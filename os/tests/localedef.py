@@ -115,6 +115,7 @@ localedef -i /collation-undefined-single /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
 localedef -i /collation-undefined-multi /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
+LOCPATH=/tmp LC_COLLATE=custom sort -u /undefined-pair
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
@@ -252,6 +253,7 @@ if localedef -cf /charmap-classes -i /classes-warning /tmp/classes; then exit 15
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
 if localedef -ci/collation-warning /tmp/custom 2>/dev/null; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
+LOCPATH=/tmp LC_COLLATE=custom sort -u /undefined-pair
 unlink /tmp/width/LC_CTYPE
 unlink /tmp/width-cp1251/LC_CTYPE
 localedef -f /charmap-order -i /collation-complete /tmp/custom
@@ -316,6 +318,7 @@ LC_NUMERIC
 localedef: /tmp/custom: cannot install locale category
 decimal_point=","
 localedef: /collation-warning: too many LC_COLLATE sort levels
+localedef: /collation-warning: LC_COLLATE omits characters without UNDEFINED
 localedef: /collation-invalid: weight missing from collation order
 -a
 \xc3\xa4
@@ -401,6 +404,8 @@ D
 LC_COLLATE
 D
 C
+C
+D
 LC_COLLATE
 A
 a
@@ -590,6 +595,8 @@ A
 LC_COLLATE
 b
 a
+C
+D
 LC_COLLATE
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
@@ -658,7 +665,7 @@ with TemporaryDirectory() as temporary:
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
-            + b"\nb " + b";".join([b"b"] * 9) + b"\na\nUNDEFINED\norder_end\nEND LC_COLLATE\n")
+            + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
         collate_missing = (b'LC_COLLATE\ncollating-element <abs\\>;name> from "<b><lost>"\norder_start forward\n'
                            b'<b>\n...\n<gap>\n<d> <lost>\n<abs\\>;name>\n<a> "\\x62<abs\\>;name><c>"\n<c> "<abs\\>;name>"\n'

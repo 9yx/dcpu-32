@@ -833,7 +833,7 @@ The `collating-element <ch> from "<c><h>"` declaration defines a composite eleme
 
 A weight can be written as a quoted sequence. The `<U00DF> "<s><s>"` rule maps the character ß to two weights `s`. The reverse level preserves the order of weights within an element. With `position`, the sequence is compared as a group, so one composite weight and two separate weights can produce different keys.
 
-If `LC_COLLATE` omits characters from the selected charmap and has no `UNDEFINED` rule, `localedef` warns. Pass `-c` to install the result with those characters at the end of the collation order.
+If `LC_COLLATE` omits characters from the selected charmap and has no `UNDEFINED` rule, `localedef` warns. Pass `-c` to install the result with those characters at the end of the collation order. By default, `UNDEFINED` assigns distinct weights in encoding order at the first level for a single-level table. For a table with multiple levels, those characters share a primary weight and receive distinct secondary weights.
 
 The `...` string inserts characters between adjacent boundaries in their encoding order. At the start and end of the table, the boundaries are NUL and the maximum encoded value. The default weights distinguish each character in the range. At any level, you can specify a common weight, `IGNORE` or `...` for an individual order. Weights can reference characters defined by a range. The range is stored as an interval, so even a wide UTF-8 range occupies a single record.
 
