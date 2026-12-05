@@ -58,12 +58,12 @@ static void check_terminfo(void) {
     check(tigetnum("cols") == 93 && tigetnum("colors") == -1);
     check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
     const char *clear = tigetstr("clear");
-    check(clear != NULL && clear != (char *)-1 && strcmp(clear, "fixture clear") == 0);
+    check(clear != NULL && clear != (char *)-1 && strcmp(clear, "\033[H\033[02J") == 0);
     check(tigetstr("sgr") == NULL && tigetstr("cols") == (char *)-1);
     check_capability_output();
 
     check(setupterm("v-invalid", 1, &status) == ERR && status == 0);
-    check(cur_term == file && strcmp(tigetstr("clear"), "fixture clear") == 0);
+    check(cur_term == file && strcmp(tigetstr("clear"), "\033[H\033[02J") == 0);
     check(setupterm("../vt510-test", 1, &status) == ERR && status == 0);
     check(setupterm("term-wide", 1, &status) == OK && status == 1);
     TERMINAL *wide = cur_term;
@@ -81,8 +81,17 @@ void _start(void) {
     check_terminfo();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
+    check(setenv("TERM", "v-invalid", 1) == 0);
+    check(initscr() == NULL);
+    check(setenv("TERM", "term-wide", 1) == 0);
+    check(initscr() == NULL);
+    check(tcgetattr(0, &during) == 0 && during.c_lflag == before.c_lflag);
+    check(setenv("TERM", "vt510-test", 1) == 0);
     WINDOW *main_window = initscr();
-    check(main_window != NULL && main_window == stdscr && LINES >= 5 && COLS >= 24);
+    check(main_window != NULL && main_window == stdscr && LINES == 24 && COLS == 80);
+    int status;
+    check(setupterm("vt510", 1, &status) == OK && status == 1);
+    check(del_curterm(cur_term) == OK);
     check(cbreak() == OK && noecho() == OK);
     check(tcgetattr(0, &during) == 0 && !(during.c_lflag & (ICANON | ECHO)));
     check(move(-1, 0) == ERR);

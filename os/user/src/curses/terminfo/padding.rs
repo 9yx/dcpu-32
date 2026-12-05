@@ -2,19 +2,32 @@
 
 const MAX_DELAY_US: u32 = 30_000_000;
 
-pub fn emit<E>(
-    mut bytes: &[u8], lines: u32, mut output: impl FnMut(u8), mut delay: impl FnMut(u32, bool) -> Result<(), E>,
-) -> Result<(), E> {
-    while let Some((&byte, rest)) = bytes.split_first() {
-        if let Some((consumed, micros, mandatory)) = marker(bytes, lines) {
-            delay(micros, mandatory)?;
-            bytes = &bytes[consumed..];
-        } else {
-            output(byte);
-            bytes = rest;
+pub enum Part<'a> {
+    Bytes(&'a [u8]),
+    Delay { micros: u32, mandatory: bool },
+}
+
+pub fn parts(mut bytes: &[u8], lines: u32) -> impl Iterator<Item = Part<'_>> {
+    core::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
         }
-    }
-    Ok(())
+        let next = bytes.iter().enumerate().find_map(|(offset, &byte)| {
+            if byte == b'$' {
+                marker(&bytes[offset..], lines).map(|value| (offset, value))
+            } else {
+                None
+            }
+        });
+        if let Some((0, (length, micros, mandatory))) = next {
+            bytes = &bytes[length..];
+            return Some(Part::Delay { micros, mandatory });
+        }
+        let end = next.map_or(bytes.len(), |(offset, _)| offset);
+        let (text, rest) = bytes.split_at(end);
+        bytes = rest;
+        Some(Part::Bytes(text))
+    })
 }
 
 fn marker(bytes: &[u8], lines: u32) -> Option<(usize, u32, bool)> {
@@ -61,10 +74,12 @@ mod tests {
     fn splits_padding_and_preserves_malformed_markers() {
         let mut bytes = std::vec::Vec::new();
         let mut delays = std::vec::Vec::new();
-        emit(b"a$<1.234*/>b$<.2>c$<x>d$<4**>e", 3, |byte| bytes.push(byte), |us, required| {
-            delays.push((us, required));
-            Ok::<_, ()>(())
-        }).unwrap();
+        for part in parts(b"a$<1.234*/>b$<.2>c$<x>d$<4**>e", 3) {
+            match part {
+                Part::Bytes(text) => bytes.extend_from_slice(text),
+                Part::Delay { micros, mandatory } => delays.push((micros, mandatory)),
+            }
+        }
         assert_eq!(bytes, b"abc$<x>d$<4**>e");
         assert_eq!(delays, [(3702, true), (200, false)]);
         assert_eq!(marker(b"$<999999999999*>", u32::MAX).unwrap().1, MAX_DELAY_US);

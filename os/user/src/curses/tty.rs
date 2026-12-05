@@ -1,5 +1,5 @@
 //! C ABI and POSIX terminal adapter for the byte-cell model.
-use core::{ffi::{c_char, c_int}, fmt::{self, Write}, mem::size_of, ptr, slice};
+use core::{ffi::{c_char, c_int}, fmt, mem::size_of, ptr, slice};
 
 use crate::{
     ffi::{free, malloc},
@@ -8,7 +8,11 @@ use crate::{
     tcgetattr, tcgetwinsize, tcsetattr,
 };
 
-use super::{input::Input, screen::{Grid, BLANK}};
+use super::{
+    input::Input,
+    screen::{Grid, BLANK},
+    terminfo::{padding::{parts, Part}, Delay, Terminal},
+};
 
 const ERR: c_int = -1;
 const OK: c_int = 0;
@@ -86,6 +90,7 @@ unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
 }
 
 struct Screen {
+    terminal: Terminal,
     grid: Grid,
     pending: *mut u32,
     visible: *mut u32,
@@ -146,6 +151,14 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let Some(grid) = Grid::new(usize::from(size.ws_row), usize::from(size.ws_col)) else {
         return ptr::null_mut();
     };
+    let Ok(terminal) = (unsafe { Terminal::load(None, 1) }) else {
+        return ptr::null_mut();
+    };
+    if terminal.capability(b"clear").is_none_or(<[u8]>::is_empty)
+        || !terminal.validates_cursor(&mut [0; 256])
+    {
+        return ptr::null_mut();
+    }
     let mut program = shell;
     program.c_lflag &= !(ECHO | ECHONL);
     let window = Window::allocate(grid, (0, 0));
@@ -155,7 +168,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let pending = allocate_cells(grid);
     let visible = allocate_cells(grid);
     let mut screen = Screen {
-        grid, pending, visible, cursor: (0, 0), shell, program,
+        terminal, grid, pending, visible, cursor: (0, 0), shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
@@ -187,8 +200,15 @@ impl Screen {
 
     fn set_application_keys(&mut self, enabled: bool) -> fmt::Result {
         if self.application_keys != Some(enabled) {
+            if self.terminal.capability(b"smkx").is_none_or(<[u8]>::is_empty)
+                || self.terminal.capability(b"rmkx").is_none_or(<[u8]>::is_empty)
+            {
+                return Ok(());
+            }
             self.application_keys = None;
-            write_all(if enabled { b"\x1b[?1h\x1b=" } else { b"\x1b[?1l\x1b>" })?;
+            let mut output = Output::new(&self.terminal);
+            output.optional(&self.terminal, if enabled { b"smkx" } else { b"rmkx" }, 1)?;
+            output.flush()?;
             self.application_keys = Some(enabled);
         }
         Ok(())
@@ -198,12 +218,16 @@ impl Screen {
         self.resume().map_err(|_| fmt::Error)?;
         let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
         let visible = unsafe { cells_mut(self.visible, self.grid) };
-        let mut output = Output::new();
+        let mut output = Output::new(&self.terminal);
+        let mut sequence = [0; 256];
         if self.clear {
-            output.write_str("\x1b[0m\x1b[2J")?;
+            output.optional(&self.terminal, b"sgr0", 1)?;
+            let clear = self.terminal.capability(b"clear").ok_or(fmt::Error)?;
+            output.capability(clear, self.grid.rows as u32)?;
             visible.fill(BLANK);
         }
         let mut attributes = None;
+        let supports_attributes = self.terminal.capability(b"sgr0").is_some_and(|bytes| !bytes.is_empty());
         for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
             .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
         {
@@ -213,18 +237,17 @@ impl Screen {
                     end += 1;
                     continue;
                 }
-                write!(output, "\x1b[{};{}H", row + 1, end + 1)?;
+                output.cursor(&mut self.terminal, (row, end), &mut sequence)?;
                 while end < wanted.len() && wanted[end] != shown[end] {
                     let cell = wanted[end];
                     let style = cell & ATTRIBUTES;
-                    if attributes != Some(style) {
-                        output.write_str("\x1b[0")?;
-                        for (flag, code) in [(A_BOLD, ";1"), (A_UNDERLINE, ";4"), (A_REVERSE, ";7")] {
+                    if supports_attributes && attributes != Some(style) {
+                        output.optional(&self.terminal, b"sgr0", 1)?;
+                        for (flag, code) in [(A_BOLD, b"bold".as_slice()), (A_UNDERLINE, b"smul"), (A_REVERSE, b"rev")] {
                             if style & flag != 0 {
-                                output.write_str(code)?;
+                                output.optional(&self.terminal, code, 1)?;
                             }
                         }
-                        output.write_str("m")?;
                         attributes = Some(style);
                     }
                     output.write_byte(cell as u8)?;
@@ -234,9 +257,9 @@ impl Screen {
             }
         }
         if attributes.is_some() {
-            output.write_str("\x1b[0m")?;
+            output.optional(&self.terminal, b"sgr0", 1)?;
         }
-        write!(output, "\x1b[{};{}H", self.cursor.0 + 1, self.cursor.1 + 1)?;
+        output.cursor(&mut self.terminal, self.cursor, &mut sequence)?;
         output.flush()?;
         self.clear = false;
         Ok(())
@@ -246,11 +269,12 @@ impl Screen {
 struct Output {
     bytes: [u8; 256],
     length: usize,
+    delay: Delay,
 }
 
 impl Output {
-    fn new() -> Self {
-        Self { bytes: [0; 256], length: 0 }
+    fn new(terminal: &Terminal) -> Self {
+        Self { bytes: [0; 256], length: 0, delay: Delay::new(Some(terminal)) }
     }
 
     fn flush(&mut self) -> fmt::Result {
@@ -267,14 +291,35 @@ impl Output {
         self.length += 1;
         Ok(())
     }
-}
-
-impl Write for Output {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            self.write_byte(byte)?;
+    fn capability(&mut self, sequence: &[u8], lines: u32) -> fmt::Result {
+        for part in parts(sequence, lines) {
+            match part {
+                Part::Bytes(bytes) => {
+                    for &byte in bytes {
+                        self.write_byte(byte)?;
+                    }
+                }
+                Part::Delay { micros, mandatory } => {
+                    if self.delay.required(micros, mandatory) {
+                        self.flush()?;
+                        Delay::sleep(micros).map_err(|_| fmt::Error)?;
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn optional(&mut self, terminal: &Terminal, code: &[u8], lines: u32) -> fmt::Result {
+        if let Some(sequence) = terminal.capability(code) {
+            self.capability(sequence, lines)?;
+        }
+        Ok(())
+    }
+
+    fn cursor(&mut self, terminal: &mut Terminal, (row, col): (usize, usize), buffer: &mut [u8]) -> fmt::Result {
+        let length = terminal.cursor(row as i32, col as i32, buffer).filter(|&length| length != 0).ok_or(fmt::Error)?;
+        self.capability(&buffer[..length], 1)
     }
 }
 
@@ -288,9 +333,15 @@ pub unsafe extern "C" fn endwin() -> c_int {
     }
     screen.active = false;
     let rows = screen.grid.rows;
-    let mut output = Output::new();
     let keys = screen.set_application_keys(false);
-    let cursor = write!(output, "\x1b[0m\x1b[{rows};1H\r\n").and_then(|()| output.flush());
+    let mut output = Output::new(&screen.terminal);
+    let cursor = (|| {
+        output.optional(&screen.terminal, b"sgr0", 1)?;
+        output.cursor(&mut screen.terminal, (rows - 1, 0), &mut [0; 256])?;
+        output.write_byte(b'\r')?;
+        output.write_byte(b'\n')?;
+        output.flush()
+    })();
     status(keys.and(cursor).is_ok())
 }
 

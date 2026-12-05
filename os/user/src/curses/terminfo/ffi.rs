@@ -53,7 +53,11 @@ impl Terminal {
     }
 
     fn string(&self, code: &[u8], index: usize) -> Option<&[u8]> {
-        match &self.file {
+        Self::string_in(self.file.as_ref(), code, index)
+    }
+
+    fn string_in<'a>(file: Option<&'a FileEntry>, code: &[u8], index: usize) -> Option<&'a [u8]> {
+        match file {
             Some(file) => file.layout.string(file.bytes(), index),
             None => Some(match code {
                 b"clear" => b"\x1b[H\x1b[2J\0",
@@ -81,6 +85,32 @@ impl Terminal {
             }),
         }
     }
+    pub(crate) unsafe fn load(term: Option<&CStr>, output_fd: c_int) -> Result<Self, c_int> {
+        let term = term.map(CStr::to_bytes)
+            .or_else(|| unsafe { environment(c"TERM") })
+            .unwrap_or(b"vt510");
+        if !terminal_name(term) {
+            return Err(0);
+        }
+        unsafe { find(term, output_fd) }
+    }
+
+    pub(crate) fn capability(&self, code: &[u8]) -> Option<&[u8]> {
+        let index = names::STRINGS.iter().position(|&name| name == code)?;
+        self.string(code, index)?.strip_suffix(&[0])
+    }
+
+    pub(crate) fn validates_cursor(&self, output: &mut [u8]) -> bool {
+        self.capability(b"cup").is_some_and(|cup| {
+            parameter::expand(cup, [0; 9], &mut [0; 26], output).is_some_and(|length| length != 0)
+        })
+    }
+
+    pub(crate) fn cursor(&mut self, row: i32, col: i32, output: &mut [u8]) -> Option<usize> {
+        let cup = Self::string_in(self.file.as_ref(), b"cup", 10)?.strip_suffix(&[0])?;
+        parameter::expand(cup, [row, col, 0, 0, 0, 0, 0, 0, 0], &mut self.parameters, output)
+    }
+
 }
 
 // As with the Curses screen, callers serialize changes to the current terminal.
@@ -199,12 +229,8 @@ unsafe fn find(name: &[u8], output_fd: c_int) -> Result<Terminal, c_int> {
 
 #[no_mangle]
 pub unsafe extern "C" fn setupterm(term: *const c_char, filedes: c_int, errret: *mut c_int) -> c_int {
-    let term = if term.is_null() {
-        unsafe { environment(c"TERM") }.unwrap_or(b"vt510")
-    } else {
-        unsafe { CStr::from_ptr(term) }.to_bytes()
-    };
-    let result = if terminal_name(term) { unsafe { find(term, filedes) } } else { Err(0) };
+    let term = (!term.is_null()).then(|| unsafe { CStr::from_ptr(term) });
+    let result = unsafe { Terminal::load(term, filedes) };
     let result = result.and_then(|terminal| {
         let address = malloc(size_of::<Terminal>()).cast::<Terminal>();
         if address.is_null() {
@@ -333,30 +359,34 @@ unsafe fn expand_parameters(input: &[u8], params: [i32; 9]) -> *mut c_char {
     output.cast()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tputs(
-    string: *const c_char, lines: c_int, output: Option<unsafe extern "C" fn(c_int) -> c_int>,
-) -> c_int {
-    let (Some(bytes), Some(output)) = (unsafe { capability_string(string) }, output) else {
-        return -1;
-    };
-    let terminal = unsafe { cur_term.as_ref() };
-    let xon = terminal.is_some_and(|term| term.flag(b"xon", 20));
-    let padding_baud = terminal.and_then(|term| term.number(b"pb", 5))
-        .and_then(|baud| u32::try_from(baud).ok());
-    let fd = terminal.map_or(1, |term| term.output_fd);
-    let mut baud = None;
-    let result = padding::emit(bytes, lines.max(0) as u32, |byte| {
-        unsafe { output(c_int::from(byte)) };
-    }, |micros, mandatory| {
-        if micros == 0 || (!mandatory && (xon || padding_baud.is_some_and(|minimum| {
-            let speed = baud.get_or_insert_with(|| crate::tcgetattr(fd).ok()
+pub(crate) struct Delay {
+    output_fd: c_int,
+    flow_control: bool,
+    padding_baud: Option<u32>,
+    baud: Option<u32>,
+}
+
+impl Delay {
+    pub(crate) fn new(terminal: Option<&Terminal>) -> Self {
+        Self {
+            output_fd: terminal.map_or(1, |term| term.output_fd),
+            flow_control: terminal.is_some_and(|term| term.flag(b"xon", 20)),
+            padding_baud: terminal.and_then(|term| term.number(b"pb", 5))
+                .and_then(|baud| u32::try_from(baud).ok()),
+            baud: None,
+        }
+    }
+
+    pub(crate) fn required(&mut self, micros: u32, mandatory: bool) -> bool {
+        micros != 0 && (mandatory || (!self.flow_control && self.padding_baud.is_none_or(|minimum| {
+            let speed = self.baud.get_or_insert_with(|| crate::tcgetattr(self.output_fd).ok()
                 .and_then(|attrs| crate::termios::baud_rate(crate::termios::cfgetospeed(&attrs)))
                 .unwrap_or(0));
-            *speed < minimum
-        }))) {
-            return Ok(());
-        }
+            *speed >= minimum
+        })))
+    }
+
+    pub(crate) fn sleep(micros: u32) -> Result<(), u32> {
         let mut request = crate::stat::Timespec::new(i64::from(micros / 1_000_000), ((micros % 1_000_000) * 1000) as i32);
         loop {
             let mut remaining = crate::stat::Timespec::default();
@@ -365,8 +395,32 @@ pub unsafe extern "C" fn tputs(
                 result => return result,
             }
         }
-    });
-    if result.is_ok() { 0 } else { -1 }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tputs(
+    string: *const c_char, lines: c_int, output: Option<unsafe extern "C" fn(c_int) -> c_int>,
+) -> c_int {
+    let (Some(bytes), Some(output)) = (unsafe { capability_string(string) }, output) else {
+        return -1;
+    };
+    let mut delay = Delay::new(unsafe { cur_term.as_ref() });
+    for part in padding::parts(bytes, lines.max(0) as u32) {
+        match part {
+            padding::Part::Bytes(bytes) => {
+                for &byte in bytes {
+                    unsafe { output(c_int::from(byte)) };
+                }
+            }
+            padding::Part::Delay { micros, mandatory } => {
+                if delay.required(micros, mandatory) && Delay::sleep(micros).is_err() {
+                    return -1;
+                }
+            }
+        }
+    }
+    0
 }
 
 #[no_mangle]

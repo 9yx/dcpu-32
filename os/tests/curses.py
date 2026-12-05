@@ -22,16 +22,28 @@ def wait_for(process, output, marker):
 def create_archive(path):
     directory = "usr/share/terminfo"
     names = b"vt510-test|Curses test entry\0"
-    clear = b"fixture clear\0"
-    strings = clear + b"\x1b[%i%p1%02d;%p2%dH$<1/>\0"
-    header = struct.pack("<6h", 0o432, len(names), 2, 1, 11, len(strings))
+    # Use valid VT510 commands with distinguishable encodings.
+    capabilities = {
+        5: b"\x1b[H\x1b[02J",                 # clear
+        10: b"\x1b[%i%p1%02d;%p2%dH$<1/>",     # cup
+        27: b"\x1b[01m",                     # bold
+        34: b"\x1b[07m",                     # rev
+        36: b"\x1b[04m",                     # smul
+        39: b"\x1b[00m",                     # sgr0
+        88: b"\x1b[?01l\x1b>",              # rmkx
+        89: b"\x1b[?01h\x1b=",              # smkx
+    }
+    offsets = [-1] * (max(capabilities) + 1)
+    strings = bytearray()
+    for index, value in capabilities.items():
+        offsets[index] = len(strings)
+        strings.extend(value + b"\0")
+    header = struct.pack("<6h", 0o432, len(names), 2, 1, len(offsets), len(strings))
     prefix = header + names + b"\0\x01"
     prefix += bytes(len(prefix) % 2)
-    offsets = [-1] * 11
-    offsets[5], offsets[10] = 0, len(clear)
-    legacy = prefix + struct.pack("<12h", 93, *offsets) + strings
+    legacy = prefix + struct.pack(f"<{1 + len(offsets)}h", 93, *offsets) + strings
     offsets[5] = len(strings)
-    invalid = prefix + struct.pack("<12h", 93, *offsets) + strings
+    invalid = prefix + struct.pack(f"<{1 + len(offsets)}h", 93, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
     wide = struct.pack("<6h", 0o1036, len(names), 0, 14, 0, 0) + names
     wide += bytes(len(wide) % 2)
@@ -66,11 +78,11 @@ for image in images:
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
             assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
-            assert output.count(b"\x1b[2J") == 1 and output.count(b"DCPU-32") == 1, output
-            assert b"\x1b[3;4H\x1b[0;7mPress r" in output, output
-            assert b"\x1b[3;10H\x1b[0;7mq\x1b[0m" in output, output
-            assert output.count(b"\x1b[3;4H") == 1, output
-            assert b"\x1b[?1h\x1b=" in output and b"\x1b[?1l\x1b>" in output, output
+            assert output.count(b"\x1b[02J") == 1 and output.count(b"DCPU-32") == 1, output
+            assert b"\x1b[03;4H\x1b[00m\x1b[07mPress r" in output, output
+            assert b"\x1b[03;10H\x1b[00m\x1b[07mq\x1b[00m" in output, output
+            assert output.count(b"\x1b[03;4H") == 1, output
+            assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:
             if process.poll() is None:
