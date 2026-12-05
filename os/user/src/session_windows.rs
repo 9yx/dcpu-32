@@ -1,4 +1,11 @@
 use core::{cmp::Ordering, num::NonZeroU32};
+use dcpu32_gdi::{CombineMode, Rect as RasterRect, Region};
+#[cfg(target_arch = "dcpu32")]
+use crate::allocator::Buffer as DamageBuffer;
+#[cfg(not(target_arch = "dcpu32"))]
+extern crate alloc;
+#[cfg(not(target_arch = "dcpu32"))]
+use alloc::vec::Vec as DamageBuffer;
 
 pub(crate) mod atoms;
 pub(crate) mod settings {
@@ -225,9 +232,93 @@ struct PmWindow {
     style: u32,
     bounds: [i32; 4],
     visible: bool,
-    damage: Option<[i32; 4]>,
     paint_generation: u64,
     destroy_registrations: u16,
+}
+
+// PM rectangles are stored in client coordinates, with the smaller y first.
+enum PmDamage {
+    Empty,
+    Rectangle([i32; 4]),
+    Region(DamageBuffer<[i32; 4]>),
+}
+
+impl PmDamage {
+    fn rectangles(&self) -> &[[i32; 4]] {
+        match self {
+            Self::Empty => &[],
+            Self::Rectangle(rect) => core::slice::from_ref(rect),
+            Self::Region(rects) => rects,
+        }
+    }
+
+    fn bounds(&self) -> Option<[i32; 4]> {
+        self.rectangles().iter().copied().reduce(pm_union)
+    }
+
+    fn add(&mut self, rect: [i32; 4]) -> Result<(), u32> {
+        if matches!(self, Self::Empty) {
+            *self = Self::Rectangle(rect);
+            return Ok(());
+        }
+        if self.rectangles().iter().any(|&old| pm_clip(rect, old) == Some(rect)) { return Ok(()); }
+        self.combine(rect, CombineMode::Or)
+    }
+
+    fn subtract(&mut self, rect: [i32; 4]) -> Result<(), u32> {
+        if !self.rectangles().iter().any(|&old| pm_clip(rect, old).is_some()) { return Ok(()); }
+        self.combine(rect, CombineMode::Diff)
+    }
+
+    #[inline(never)]
+    fn combine(&mut self, [l, b, r, t]: [i32; 4], mode: CombineMode) -> Result<(), u32> {
+        let current = Region::from_disjoint_rects(self.rectangles().iter()
+            .map(|&[l, b, r, t]| RasterRect::new(l, b, r, t))).map_err(|_| EINVAL)?;
+        let next = current.combine(&Region::rectangle(RasterRect::new(l, b, r, t)), mode)
+            .map_err(|_| ENOSPC)?;
+        *self = match next.rectangles() {
+            [] => Self::Empty,
+            [rect] => Self::Rectangle([rect.left, rect.top, rect.right, rect.bottom]),
+            rects => {
+                let mut storage = DamageBuffer::new();
+                #[cfg(not(target_arch = "dcpu32"))]
+                storage.try_reserve_exact(rects.len()).map_err(|_| crate::ENOMEM)?;
+                for rect in rects {
+                    let value = [rect.left, rect.top, rect.right, rect.bottom];
+                    #[cfg(target_arch = "dcpu32")]
+                    storage.extend(&[value])?;
+                    #[cfg(not(target_arch = "dcpu32"))]
+                    storage.push(value);
+                }
+                Self::Region(storage)
+            }
+        };
+        Ok(())
+    }
+
+    fn clip(&mut self, bounds: [i32; 4]) {
+        match self {
+            Self::Empty => {}
+            Self::Rectangle(rect) => {
+                *self = pm_clip(*rect, bounds).map_or(Self::Empty, Self::Rectangle);
+            }
+            Self::Region(rects) => {
+                let mut len = 0;
+                for index in 0..rects.len() {
+                    if let Some(rect) = pm_clip(rects[index], bounds) {
+                        rects[len] = rect;
+                        len += 1;
+                    }
+                }
+                rects.truncate(len);
+                match &**rects {
+                    [] => *self = Self::Empty,
+                    [rect] => *self = Self::Rectangle(*rect),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -403,6 +494,7 @@ impl Capture {
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
+    pm_damage: [PmDamage; MAX_WINDOWS],
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
     pm_root_enabled: [bool; 2],
     pm_root_visible: [bool; 2],
@@ -427,6 +519,7 @@ pub(crate) struct SessionWindows {
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
+            pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
             pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
             pm_locks: [None; MAX_WINDOWS],
@@ -468,7 +561,7 @@ impl SessionWindows {
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
             Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false,
-                damage: None, paint_generation: 0, destroy_registrations: 0 });
+                paint_generation: 0, destroy_registrations: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
         self.pm_classes[slot][..class.len()].copy_from_slice(class);
@@ -1044,7 +1137,8 @@ impl SessionWindows {
         let resized = (old.bounds[2], old.bounds[3]) != (width, height);
         let moved_root_window = matches!(old.parent, 1 | 2) && old.bounds != bounds;
         let client = [0, 0, width, height];
-        window.damage = window.damage.and_then(|damage| pm_clip(damage, client));
+        let slot = self.pm_slot(hwnd).unwrap();
+        self.pm_damage[slot].clip(client);
         if visible && redraw && (resized || moved_root_window || !old.visible || behind != 0) {
             if let Some(bounds) = pm_clip(client, client) {
                 self.invalidate_pm_window(hwnd, bounds)?;
@@ -1058,12 +1152,12 @@ impl SessionWindows {
 
     fn invalidate_pm_window(&mut self, hwnd: u32, rect: [i32; 4]) -> Result<(), u32> {
         let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
-        let window = self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap();
-        if window.damage.is_none() {
+        let was_clean = self.pm_damage[slot].rectangles().is_empty();
+        self.pm_damage[slot].add(rect)?;
+        if was_clean {
             self.pm_paint_generation = self.pm_paint_generation.saturating_add(1);
-            window.paint_generation = self.pm_paint_generation;
+            self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap().paint_generation = self.pm_paint_generation;
         }
-        window.damage = Some(window.damage.map_or(rect, |old| pm_union(old, rect)));
         Ok(())
     }
 
@@ -1105,13 +1199,34 @@ impl SessionWindows {
     }
 
     pub(crate) fn validate_pm(&mut self, hwnd: u32, children: bool) -> Result<(), u32> {
-        self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage = None;
+        self.validate_pm_rect(hwnd, None, children)
+    }
+
+    pub(crate) fn validate_pm_rect(&mut self, hwnd: u32, bounds: Option<[i32; 4]>, children: bool) -> Result<(), u32> {
+        if hwnd != 1 {
+            let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
+            if let Some(rect) = bounds {
+                self.pm_damage[slot].subtract(rect)?;
+            } else {
+                self.pm_damage[slot] = PmDamage::Empty;
+            }
+        }
         if children {
+            let [from_x, from_y] = self.pm_origin(hwnd).ok_or(ENOENT)?;
             for slot in 0..self.windows.len() {
                 let Some(window) = self.windows[slot].as_ref() else { continue; };
                 let target = window.id | PM_HWND;
                 if target != hwnd && self.pm_in_subtree(hwnd, target) {
-                    self.pm_window_mut(target).unwrap().damage = None;
+                    if let Some(rect) = bounds {
+                        let [to_x, to_y] = self.pm_origin(target).ok_or(ENOENT)?;
+                        let offsets = [from_x - to_x, from_y - to_y];
+                        let translated = core::array::from_fn(|i| {
+                            (i64::from(rect[i]) + offsets[i % 2]).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                        });
+                        self.pm_damage[slot].subtract(translated)?;
+                    } else {
+                        self.pm_damage[slot] = PmDamage::Empty;
+                    }
                 }
             }
         }
@@ -1119,39 +1234,45 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_damage(&self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
-        Ok(self.pm_window(hwnd).ok_or(ENOENT)?.damage)
+        Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].bounds())
+    }
+
+    pub(crate) fn pm_damage_rectangles(&self, hwnd: u32) -> Result<&[[i32; 4]], u32> {
+        Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].rectangles())
     }
 
     pub(crate) fn pm_ready_for_update(&self, hwnd: u32, [width, height]: [i32; 2]) -> bool {
         let Some(window) = self.pm_window(hwnd) else { return false; };
-        let Some([l, b, r, t]) = window.damage.map(|rect| rect.map(i64::from)) else { return false; };
+        let rects = self.pm_damage[self.pm_slot(hwnd).unwrap()].rectangles();
+        if rects.is_empty() { return false; }
         let Some(placement) = self.pm_surface_placement(hwnd) else { return false; };
         let [x, top] = placement.top_left;
         let y = top - i64::from(window.bounds[3]);
         let [left, bottom, right, top] = placement.clip;
-        if (l + x).max(left).max(0) >= (r + x).min(right).min(i64::from(width))
-            || (b + y).max(bottom).max(0) >= (t + y).min(top).min(i64::from(height))
-        {
+        if !rects.iter().any(|rect| {
+            let [l, b, r, t] = rect.map(i64::from);
+            (l + x).max(left).max(0) < (r + x).min(right).min(i64::from(width))
+                && (b + y).max(bottom).max(0) < (t + y).min(top).min(i64::from(height))
+        }) {
             return false;
         }
         let mut ancestor = window.parent;
         // A dirty ancestor without WS_CLIPCHILDREN paints first.
         while let Some(parent) = self.pm_window(ancestor) {
-            if parent.damage.is_some() && parent.style & PM_CLIP_CHILDREN == 0 { return false; }
+            if parent.style & PM_CLIP_CHILDREN == 0 && self.pm_damage(ancestor).ok().flatten().is_some() {
+                return false;
+            }
             ancestor = parent.parent;
         }
         true
     }
 
-    pub(crate) fn take_pm_damage(&mut self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
-        Ok(self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage.take())
-    }
-
     fn pm_damaged_windows(&self, queue: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
-        self.windows.iter().flatten().filter_map(move |window| {
+        self.windows.iter().zip(&self.pm_damage).filter_map(move |(window, damage)| {
+            let window = window.as_ref()?;
             let hwnd = window.id | PM_HWND;
             let pm = window.pm?;
-            (pm.queue == queue && pm.damage.is_some() && self.pm_in_subtree(1, hwnd) && self.pm_visible(hwnd))
+            (pm.queue == queue && !damage.rectangles().is_empty() && self.pm_in_subtree(1, hwnd) && self.pm_visible(hwnd))
                 .then_some((hwnd, pm.paint_generation))
         })
     }
@@ -1218,6 +1339,7 @@ impl SessionWindows {
         if let Some(slot) = self.pm_slot(hwnd) {
             self.windows[slot] = None;
             self.pm_data[slot] = None;
+            self.pm_damage[slot] = PmDamage::Empty;
             if self.pm_focus == hwnd { self.pm_focus = 0; }
             if self.pm_capture().is_some_and(|(_, window)| window == hwnd) {
                 self.capture = None;
@@ -2360,6 +2482,7 @@ impl SessionWindows {
             if slot.is_some_and(|window| window.process == process) {
                 *slot = None;
                 self.pm_data[index] = None;
+                self.pm_damage[index] = PmDamage::Empty;
             }
         }
         if self.pm_focus_change.is_some_and(|change| change.process == process) { self.pm_focus_change = None; }
@@ -2431,6 +2554,31 @@ mod tests {
         assert_eq!(windows.pending_pm_paint(20), 0);
         windows.invalidate_pm(first, None, false).unwrap();
         assert!(windows.pending_pm_paint(20) > next);
+    }
+
+    #[test]
+    fn pm_validate_rectangle_preserves_disjoint_damage_and_translates_to_children() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        windows.position_pm(parent, [5, 6, 100, 40], true, false, 0).unwrap();
+        windows.position_pm(child, [20, 10, 40, 20], true, false, 0).unwrap();
+        windows.invalidate_pm(parent, None, true).unwrap();
+        let first = windows.pending_pm_paint(20);
+
+        assert_eq!(windows.validate_pm_rect(parent, Some([30, 0, 50, 40]), true), Ok(()));
+        let parent_slot = windows.pm_slot(parent).unwrap();
+        let child_slot = windows.pm_slot(child).unwrap();
+        assert_eq!(windows.pm_damage[parent_slot].rectangles(), &[[0, 0, 30, 40], [50, 0, 100, 40]]);
+        assert_eq!(windows.pm_damage[child_slot].rectangles(), &[[0, 0, 10, 20], [30, 0, 40, 20]]);
+        assert_eq!(windows.pm_damage(parent), Ok(Some([0, 0, 100, 40])));
+        assert_eq!(windows.pending_pm_paint(20), first);
+
+        windows.invalidate_pm(parent, Some([40, 0, 45, 40]), false).unwrap();
+        windows.position_pm(parent, [5, 6, 45, 40], true, false, 0).unwrap();
+        assert_eq!(windows.pm_damage[parent_slot].rectangles(), &[[0, 0, 30, 40], [40, 0, 45, 40]]);
+        windows.validate_pm(parent, true).unwrap();
+        assert_eq!(windows.pending_pm_paint(20), 0);
     }
 
     #[test]

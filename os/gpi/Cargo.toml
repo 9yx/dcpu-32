@@ -8,6 +8,9 @@ description = "OS/2 1.1 GPI presentation-space drawing core"
 [lib]
 path = "src/lib.rs"
 
+[features]
+pm-paint = []
+
 [dependencies]
 dcpu32-pmgre = { path = "../pmgre" }
 dcpu32-gdi = { path = "../gdi" }

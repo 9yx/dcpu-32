@@ -4,7 +4,7 @@
 //! changes through GPI calls: the logical colour table, the foreground and
 //! background colours, the mix mode, the current position, line attributes and a bounded save/restore stack. Drawing
 //! primitives rasterise into a borrowed, packed 8-bit-per-pel surface that
-//! the caller owns, so the core stays allocator-free and device-neutral.
+//! the caller owns. The core is device-neutral and the default build is allocator-free.
 //!
 //! With the identity transform world coordinates coincide with device coordinates with the origin at the bottom-left
 //! corner, `x` growing right and `y` growing up. Every entry point
@@ -261,6 +261,11 @@ pub mod segment_memory;
 pub mod segments;
 pub mod transform;
 use region::{ClipRegion, Region};
+
+#[cfg(feature = "pm-paint")]
+extern crate alloc;
+#[cfg(feature = "pm-paint")]
+use alloc::boxed::Box;
 use transform::{MatrixLf, MatrixMode};
 
 /// Caller-owned stop condition for a presentation space controlled by another thread.
@@ -328,6 +333,8 @@ pub struct Gpi<'a> {
     pick_count: usize,
     segment_picks: Option<aperture::SegmentPicks>,
     region_device: Option<core::num::NonZeroU32>,
+    #[cfg(feature = "pm-paint")]
+    paint_damage_clip: Option<Box<Region>>,
     initial_code_page: u16,
     local_stop: StopDraw,
     shared_stop: Option<&'a StopDraw>,
@@ -772,6 +779,8 @@ impl<'a> Gpi<'a> {
             pick_count: 0,
             segment_picks: None,
             region_device: None,
+            #[cfg(feature = "pm-paint")]
+            paint_damage_clip: None,
             initial_code_page: page,
             local_stop: StopDraw::new(),
             shared_stop: None,
@@ -1215,10 +1224,24 @@ impl<'a> Gpi<'a> {
         }
     }
 
+    /// Constrain a window paint throughout the call, including after a saved state is restored.
+    #[cfg(feature = "pm-paint")]
+    pub fn set_paint_damage_clip(&mut self, region: Option<Box<Region>>) {
+        self.paint_damage_clip = region;
+    }
+
+    pub fn paint_damage_clip(&self) -> Option<&Region> {
+        #[cfg(feature = "pm-paint")]
+        return self.paint_damage_clip.as_deref();
+        #[cfg(not(feature = "pm-paint"))]
+        None
+    }
+
     fn device_visible(&self, point: Point) -> bool {
         Rect::new(0, 0, self.width(), self.height()).contains(point)
             && self.state.device_field.contains(point)
             && self.state.clip.contains(point)
+            && self.paint_damage_clip().is_none_or(|region| region.contains(point))
             && ClipRegion::with_region(self.state.region, |region| region.is_none_or(|r| r.contains(point)))
             && self.inside_clip_shapes(point)
     }
@@ -1449,11 +1472,24 @@ impl<'a> Gpi<'a> {
                 }
             }
         };
+        let mut fill_in_update_region = |rect: Rect| {
+            #[cfg(feature = "pm-paint")]
+            let damage = self.paint_damage_clip.as_deref();
+            #[cfg(not(feature = "pm-paint"))]
+            let damage: Option<&Region> = None;
+            if let Some(region) = damage {
+                for part in region.rectangles() {
+                    if let Some(overlap) = rect.intersection(part) { fill(overlap); }
+                }
+            } else {
+                fill(rect);
+            }
+        };
         ClipRegion::with_region(self.state.region, |region| {
             if let Some(region) = region {
-                region.rectangles().for_each(fill);
+                region.rectangles().for_each(fill_in_update_region);
             } else {
-                fill(bounds);
+                fill_in_update_region(bounds);
             }
         });
     }

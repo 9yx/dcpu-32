@@ -62,6 +62,19 @@ pub struct RegionRectControl {
 }
 
 impl Region {
+    pub const RECTANGLE_LIMIT: usize = raster::Region::RECTANGLE_LIMIT;
+    pub const EMPTY: Self = Self(raster::Region::EMPTY);
+
+    /// Replace this region directly, keeping the valid prefix on error.
+    pub fn load_disjoint_rects(&mut self, rects: impl Iterator<Item = Rect>) -> Result<(), raster::Error> {
+        self.0.load_disjoint_rects(rects.map(Into::into))
+    }
+
+
+    pub fn from_disjoint_rects(rects: impl Iterator<Item = Rect>) -> Result<Self, raster::Error> {
+        raster::Region::from_disjoint_rects(rects.map(Into::into)).map(Self)
+    }
+
     pub fn from_rects(rects: &[Rect]) -> Result<Self, raster::Error> {
         match rects {
             [] => Ok(Self::default()),
@@ -232,7 +245,7 @@ fn region_error(error: raster::Error) -> GpiError {
 
 impl Default for Region {
     fn default() -> Self {
-        Self(raster::Region::EMPTY)
+        Self::EMPTY
     }
 }
 
@@ -425,6 +438,22 @@ impl<'a> Gpi<'a> {
     }
 
     fn visible_spans(
+        &self,
+        rect: Rect,
+        span: &mut impl FnMut(Rect) -> GpiResult<()>,
+    ) -> GpiResult<()> {
+        if let Some(update_region) = self.paint_damage_clip() {
+            for part in update_region.rectangles() {
+                if let Some(overlap) = rect.intersection(part) {
+                    self.visible_clip_spans(overlap, span)?;
+                }
+            }
+            return Ok(());
+        }
+        self.visible_clip_spans(rect, span)
+    }
+
+    fn visible_clip_spans(
         &self,
         rect: Rect,
         span: &mut impl FnMut(Rect) -> GpiResult<()>,

@@ -1217,7 +1217,7 @@ fn check_window_state(
     {
         return Err(line!());
     }
-    check_window_surface(&entry, api, thread, hab, root, b"native PMWIN surface visible\n")?;
+    check_window_surface(&entry, api, thread, hab, root, (20, 30), b"native PMWIN surface visible\n")?;
     let grandchild = new_window(thread, child, 32, 0);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
@@ -1262,7 +1262,7 @@ fn check_window_state(
     {
         return Err(line!());
     }
-    check_window_surface(&entry, api, thread, hab, child, b"native PMWIN child surface visible\n")?;
+    check_window_surface(&entry, api, thread, hab, child, (19, 30), b"native PMWIN child surface visible\n")?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
     });
@@ -2088,7 +2088,7 @@ fn paint_storage<'a>() -> Box<Option<dcpu32_gpi::Gpi<'a>>> {
 #[inline(never)]
 fn check_window_surface(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
-    hab: u32, hwnd: u32, marker: &[u8],
+    hab: u32, hwnd: u32, (screen_x, screen_y): (i32, i32), marker: &[u8],
 ) -> Result<(), u32> {
     use dcpu32_gpi::{
         bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
@@ -2102,6 +2102,8 @@ fn check_window_surface(
         unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
     let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
 
@@ -2180,6 +2182,38 @@ fn check_window_surface(
     if end(thread, &mut paint) != 1 || paint.presentation_space().clip() != Rect::new(0, 0, 50, 60)
         || query(thread, hwnd, Some(&mut bounds)) != 0 || bounds != RectL::EMPTY
         || end(thread, &mut paint) != 0
+    {
+        return Err(line!());
+    }
+    let wide_patch = RectL::new(0, 59, 4, 60);
+    let validated = RectL::new(1, 59, 3, 60);
+    let ps = paint.presentation_space();
+    ps.set_foreground(-2).map_err(|_| line!())?;
+    ps.set_pel_at(Point::new(1, 59)).map_err(|_| line!())?;
+    if invalidate(thread, hwnd, Some(&wide_patch), 0) != 1
+        || validate(thread, hwnd, Some(&validated), 0) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != wide_patch
+        || begin(thread, hwnd, &mut paint, Some(&mut bounds)) != 1 || bounds != wide_patch
+    {
+        return Err(line!());
+    }
+    let ps = paint.presentation_space();
+    if fill(Some(ps), Some(&wide_patch), -2) != 1
+        || ps.pel_at(Point::new(0, 59)) != Ok(Rgb::WHITE)
+        || ps.pel_at(Point::new(2, 59)).is_ok()
+        || ps.pel_at(Point::new(3, 59)) != Ok(Rgb::WHITE)
+        || end(thread, &mut paint) != 1
+        || paint.presentation_space().pel_at(Point::new(2, 59)) != Ok(Rgb::BLACK)
+        || query(thread, hwnd, Some(&mut bounds)) != 0
+    {
+        return Err(line!());
+    }
+    let screen_patch = RectL::new(screen_x, screen_y + 59, screen_x + 4, screen_y + 60);
+    if invalidate(thread, hwnd, Some(&wide_patch), 0) != 1
+        || validate(thread, HWND_DESKTOP, Some(&screen_patch), 0) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 1
+        || validate(thread, HWND_DESKTOP, Some(&screen_patch), 1) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 0
     {
         return Err(line!());
     }

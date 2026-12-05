@@ -94,6 +94,27 @@ fn paint_preserves_the_presentation_state_on_failure() {
 }
 
 #[test]
+fn paint_preserves_the_hole_between_update_rectangles() {
+    use dcpu32_gpi::{region::Region, Gpi, Point, Rect, Rgb};
+
+    let mut pels = [0; 4];
+    let mut ps = Gpi::new(&mut pels, 4, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    let mut paint = Paint::new(&mut ps);
+    let clip = Box::new(Region::from_disjoint_rects(
+        [Rect::new(0, 0, 1, 1), Rect::new(3, 0, 4, 1)].into_iter(),
+    ).unwrap());
+    assert_eq!(paint.begin_region(1, 7, || Some(clip)), Some(RectL::new(0, 0, 4, 1)));
+    let ps = paint.presentation_space();
+    ps.fill_device_rectangle(Rect::new(0, 0, 4, 1), -2).unwrap();
+    assert_eq!(ps.pel_at(Point::new(0, 0)), Ok(Rgb::WHITE));
+    assert!(ps.pel_at(Point::new(1, 0)).is_err());
+    assert_eq!(ps.pel_at(Point::new(3, 0)), Ok(Rgb::WHITE));
+    assert!(paint.end(1, |_, _, ps| ps.paint_damage_clip().unwrap().rectangles().count() == 2));
+    assert_eq!(paint.presentation_space().pel_at(Point::new(1, 0)), Ok(Rgb::BLACK));
+    assert!(paint.presentation_space().paint_damage_clip().is_none());
+}
+
+#[test]
 #[ignore = "requires PMWIN_499_DLL with original OS/2 1.10 (4.99) PMWIN.DLL"]
 fn archive_export_names_match() {
     let bytes = std::fs::read(std::env::var_os("PMWIN_499_DLL").unwrap()).unwrap();

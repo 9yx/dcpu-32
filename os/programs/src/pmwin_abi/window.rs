@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
 use dcpu32_user::{
     close, getpid, open, poll::{poll, PollFd, POLLIN}, process::sched_yield,
@@ -1234,16 +1236,22 @@ pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds:
 
 pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
-    if bounds.is_some() { return 0; }
+    let hwnd = session_window(hwnd);
+    if let Some(rect) = bounds {
+        let request = wire::validate_rectangle(hwnd, [rect.left, rect.bottom, rect.right, rect.top], children != 0);
+        return u32::from(write_record(fd, &request).is_ok());
+    }
     let flags = u16::from(children != 0);
     u32::from(write_record(fd, &wire::window_request(flags, 0, wire::VALIDATE_WINDOW, hwnd)).is_ok())
 }
 
 pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
-    let Some(bounds) = damage_rect(fd, hwnd, wire::QUERY_DAMAGE) else { return 0; };
-    *output = bounds;
-    u32::from(bounds.left < bounds.right && bounds.bottom < bounds.top)
+    let request = wire::window_request(0, 0, wire::QUERY_DAMAGE, hwnd);
+    let Some(reply) = queue_record::<16>(fd, &request) else { return 0; };
+    let [left, bottom, right, top] = core::array::from_fn(|i| i32::from_le_bytes(reply.as_chunks::<4>().0[i]));
+    *output = RectL::new(left, bottom, right, top);
+    u32::from(!output.is_empty())
 }
 
 pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
@@ -1266,18 +1274,46 @@ pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u3
     u32::from(painted)
 }
 
-fn damage_rect(fd: i32, hwnd: u32, operation: u32) -> Option<RectL> {
-    write_record(fd, &wire::window_request(0, 0, operation, hwnd)).ok()?;
-    let mut reply = [0; 16];
-    loop {
+fn take_damage_region(fd: i32, hwnd: u32) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
+    use alloc::{alloc::{alloc, Layout}, boxed::Box};
+    use core::ptr::NonNull;
+    use dcpu32_gpi::region::Region;
+
+    static EMPTY: Region = Region::EMPTY;
+
+    // Reserve storage before asking the service to take the window's damage.
+    let region = NonNull::new(unsafe { alloc(Layout::new::<Region>()) }.cast::<Region>())?;
+    // Initialize directly from the static value so no full Region is staged on the stack.
+    let mut region = unsafe {
+        core::ptr::copy_nonoverlapping(&EMPTY, region.as_ptr(), 1);
+        Box::from_raw(region.as_ptr())
+    };
+    read_paint_region(fd, hwnd, &mut region)?;
+    Some(region)
+}
+
+fn read_paint_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region) -> Option<()> {
+    use dcpu32_gpi::Rect;
+
+    write_record(fd, &wire::window_request(0, 0, wire::TAKE_DAMAGE, hwnd)).ok()?;
+    let mut reply = [0; wire::PAINT_DAMAGE_BYTES];
+    let length = loop {
         match read(fd, &mut reply) {
-            Ok(length) if length == reply.len() => break,
+            Ok(length) => break length,
             Err(EINTR) => continue,
             _ => return None,
         }
+    };
+    let (header, bytes) = reply.get(..length)?.split_first_chunk::<4>()?;
+    let (records, tail) = bytes.as_chunks::<{wire::PAINT_RECTANGLE_BYTES}>();
+    if !tail.is_empty() || u32::from_le_bytes(*header) as usize != records.len() {
+        return None;
     }
-    let [left, bottom, right, top] = core::array::from_fn(|i| i32::from_le_bytes(reply.as_chunks::<4>().0[i]));
-    Some(RectL::new(left, bottom, right, top))
+    region.load_disjoint_rects(records.iter().map(|record| {
+        let fields = record.as_chunks::<2>().0;
+        let [left, bottom, right, top] = core::array::from_fn(|i| i32::from(u16::from_le_bytes(fields[i])));
+        Rect::new(left, bottom, right, top)
+    })).ok()
 }
 
 fn paint_surface_matches(thread: &Thread<'_>, hwnd: u32, ps: &dcpu32_gpi::Gpi<'_>) -> bool {
@@ -1297,7 +1333,7 @@ pub(super) extern "C" fn begin_paint(
         return 0;
     }
     let Some(colors) = system_colors() else { return 0; };
-    let Some(bounds) = paint.begin(queue, hwnd, || damage_rect(fd, hwnd, wire::TAKE_DAMAGE)) else {
+    let Some(bounds) = paint.begin_region(queue, hwnd, || take_damage_region(fd, hwnd)) else {
         return 0;
     };
     paint.presentation_space().set_system_colors(colors);
@@ -1307,14 +1343,19 @@ pub(super) extern "C" fn begin_paint(
 
 pub(super) extern "C" fn end_paint(thread: &Thread<'_>, paint: &mut Paint<'_, '_>) -> u32 {
     let Some((queue, fd)) = queue_descriptor(thread) else { return 0; };
-    u32::from(paint.end(queue, |hwnd, bounds, ps| {
-        if bounds.is_empty() { return true; }
-        if paint_surface_matches(thread, hwnd, ps) && crate::hgc::publish_pm_paint(hwnd, bounds, ps).is_ok() {
-            return true;
+    u32::from(paint.end(queue, |hwnd, _, ps| {
+        let Some(region) = ps.paint_damage_clip() else { return false; };
+        let published = paint_surface_matches(thread, hwnd, ps) && region.rectangles().all(|rect| {
+            let bounds = RectL::new(rect.left, rect.bottom, rect.right, rect.top);
+            crate::hgc::publish_pm_paint(hwnd, bounds, ps).is_ok()
+        });
+        if !published {
+            for rect in region.rectangles() {
+                let bounds = [rect.left, rect.bottom, rect.right, rect.top];
+                let _ = write_record(fd, &wire::invalidate(hwnd, Some(bounds), false));
+            }
         }
-        let rect = [bounds.left, bounds.bottom, bounds.right, bounds.top];
-        let _ = write_record(fd, &wire::invalidate(hwnd, Some(rect), false));
-        false
+        published
     }))
 }
 pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {

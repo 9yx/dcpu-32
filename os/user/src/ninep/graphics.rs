@@ -1475,11 +1475,20 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             let [mode, op, hwnd, left, bottom, right, top] = *record.as_chunks::<4>().0 else { unreachable!() };
             let hwnd = u32::from_le_bytes(hwnd);
             let mode = u32::from_le_bytes(mode);
-            if u32::from_le_bytes(op) != pm_queue::INVALIDATE_WINDOW || mode > 3 { return Err(EINVAL); }
+            let operation = u32::from_le_bytes(op);
+            if !matches!(operation, pm_queue::INVALIDATE_WINDOW | pm_queue::VALIDATE_WINDOW) || mode > 3 {
+                return Err(EINVAL);
+            }
             self.pm_queues.owner_for_window_request(queue)?;
-            if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
+            if self.windows.pm_queue(hwnd) != Some(queue) && !(operation == pm_queue::VALIDATE_WINDOW && hwnd == 1) {
+                return Err(EPERM);
+            }
             let bounds = (mode & 1 != 0).then(|| [left, bottom, right, top].map(i32::from_le_bytes));
-            self.windows.invalidate_pm(hwnd, bounds, mode & 2 != 0)?;
+            match operation {
+                pm_queue::INVALIDATE_WINDOW => self.windows.invalidate_pm(hwnd, bounds, mode & 2 != 0)?,
+                pm_queue::VALIDATE_WINDOW if bounds.is_some() => self.windows.validate_pm_rect(hwnd, bounds, mode & 2 != 0)?,
+                _ => return Err(EINVAL),
+            }
             return Ok(record.len());
         }
         if let Ok(record) = <&[u8; 16]>::try_from(bytes) {
@@ -1814,7 +1823,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::VALIDATE_WINDOW if u32::from_le_bytes(range) <= 1 => {
-                        if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         self.windows.validate_pm(window, range[0] != 0)?;
                         return Ok(record.len());
                     }
@@ -1833,15 +1842,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     }
                     pm_queue::QUERY_DAMAGE | pm_queue::TAKE_DAMAGE if range == [0; 4] => {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
-                        let bounds = if operation == pm_queue::TAKE_DAMAGE {
-                            if self.windows.pm_desktop_surface(process, window).is_none() {
+                        if operation == pm_queue::TAKE_DAMAGE {
+                            let [_, _, width, height] = self.windows.pm_desktop_surface(process, window).ok_or(EINVAL)?;
+                            if !(1..=HGC_WIDTH as i32).contains(&width) || !(1..=HGC_HEIGHT as i32).contains(&height) {
                                 return Err(EINVAL);
                             }
-                            self.windows.take_pm_damage(window)?
+                            self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::PaintDamage(window));
                         } else {
-                            self.windows.pm_damage(window)?
-                        };
-                        self.pm_queues.set_rect_reply(queue, bounds.unwrap_or_default());
+                            let bounds = self.windows.pm_damage(window)?.unwrap_or_default();
+                            self.pm_queues.set_rect_reply(queue, bounds);
+                        }
                         return Ok(record.len());
                     }
                     pm_queue::STOP_TIMER => {
@@ -3252,6 +3262,19 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(request) = self.pm_queues.take_window_reply(handle, output.len())? {
                     return match request {
+                        pm_queue::WindowReply::PaintDamage(window) => {
+                            let rectangles = self.windows.pm_damage_rectangles(window)?;
+                            let size = 4 + rectangles.len() * pm_queue::PAINT_RECTANGLE_BYTES;
+                            let bytes = output.get_mut(..size).ok_or(EINVAL)?;
+                            bytes[..4].copy_from_slice(&(rectangles.len() as u32).to_le_bytes());
+                            for (record, rect) in bytes[4..].chunks_exact_mut(pm_queue::PAINT_RECTANGLE_BYTES).zip(rectangles) {
+                                for (field, &coord) in record.as_chunks_mut::<2>().0.iter_mut().zip(rect) {
+                                    *field = u16::try_from(coord).map_err(|_| EINVAL)?.to_le_bytes();
+                                }
+                            }
+                            self.windows.validate_pm(window, false)?;
+                            Ok(size)
+                        }
                         pm_queue::WindowReply::DestroyScope(root) | pm_queue::WindowReply::UpdateScope(root) => {
                             let windows = if matches!(request, pm_queue::WindowReply::DestroyScope(pm_queue::WHOLE_QUEUE_SCOPE)) {
                                 self.windows.pm_queue_scope(handle)
@@ -7594,6 +7617,36 @@ mod tests {
         assert_eq!(ready(&mut export, child), 0);
         export.windows.reparent_pm_window(child, 1, false).unwrap();
         assert_eq!(ready(&mut export, child), 0);
+    }
+
+    #[test]
+    fn pmqueue_takes_exact_damage_only_after_a_complete_read() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let fd = export.open_io(node, O_RDWR, 10).unwrap();
+        export.write(fd, 0, &pm_queue::bind(5, 2)).unwrap();
+        let mut word = [0; 4];
+        export.read(fd, 0, &mut word).unwrap();
+        let window = export.windows.reserve_pm(10, u32::from_le_bytes(word), 1, 0).unwrap();
+        export.windows.position_pm(window, [0, 0, 20, 20], true, true, 0).unwrap();
+        let cut = pm_queue::validate_rectangle(window, [5, 0, 15, 20], false);
+        assert_eq!(export.write(fd, 0, &cut), Ok(cut.len()));
+
+        let take = pm_queue::window_request(0, 0, pm_queue::TAKE_DAMAGE, window);
+        export.write(fd, 0, &take).unwrap();
+        assert_eq!(export.read(fd, 0, &mut [0; 12]), Err(EINVAL));
+        assert_eq!(export.windows.pm_damage(window), Ok(Some([0, 0, 20, 20])));
+        export.write(fd, 0, &take).unwrap();
+        let mut bytes = [0; pm_queue::PAINT_DAMAGE_BYTES];
+        assert_eq!(export.read(fd, 0, &mut bytes), Ok(20));
+        assert_eq!(&bytes[..4], &2u32.to_le_bytes());
+        let rects = bytes[4..20].as_chunks::<2>().0;
+        assert_eq!(core::array::from_fn::<_, 8, _>(|i| u16::from_le_bytes(rects[i])), [0, 0, 5, 20, 15, 0, 20, 20]);
+        assert_eq!(export.windows.pm_damage(window), Ok(None));
     }
 
     #[test]

@@ -97,6 +97,9 @@ pub const WINDOW_UPDATE_SCOPE: u32 = 85;
 pub const WINDOW_UPDATE_TARGET: u32 = 86;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
 pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
+pub const PAINT_RECTANGLE_BYTES: usize = 8;
+pub const PAINT_DAMAGE_BYTES: usize = 4 + PAINT_RECTANGLE_BYTES * dcpu32_gdi::Region::RECTANGLE_LIMIT;
+const _: () = assert!(PAINT_DAMAGE_BYTES <= dcpu32_os_abi::IO_BUFFER_MAX - 24);
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
@@ -260,9 +263,17 @@ pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: boo
 }
 
 pub fn invalidate(window: u32, bounds: Option<[i32; 4]>, children: bool) -> [u8; 28] {
+    damage_rectangle(INVALIDATE_WINDOW, window, bounds, children)
+}
+
+pub fn validate_rectangle(window: u32, bounds: [i32; 4], children: bool) -> [u8; 28] {
+    damage_rectangle(VALIDATE_WINDOW, window, Some(bounds), children)
+}
+
+fn damage_rectangle(operation: u32, window: u32, bounds: Option<[i32; 4]>, children: bool) -> [u8; 28] {
     let mut out = [0; 28];
     let flags = u16::from(bounds.is_some()) | (u16::from(children) << 1);
-    out[..12].copy_from_slice(&window_request(flags, 0, INVALIDATE_WINDOW, window));
+    out[..12].copy_from_slice(&window_request(flags, 0, operation, window));
     for (field, value) in out[12..].as_chunks_mut::<4>().0.iter_mut().zip(bounds.unwrap_or_default()) {
         *field = value.to_le_bytes();
     }
@@ -367,6 +378,7 @@ pub(super) enum WindowReply {
     ClassName(u32),
     DestroyScope(u32),
     UpdateScope(u32),
+    PaintDamage(u32),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
 
@@ -380,6 +392,7 @@ impl Reply {
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
             Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_)) => WINDOW_SCOPE_BYTES,
+            Self::Window(WindowReply::PaintDamage(_)) => 4,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
             Self::KeyStateTable => KEY_STATE_BYTES,

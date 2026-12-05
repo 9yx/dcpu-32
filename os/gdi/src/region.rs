@@ -60,6 +60,8 @@ pub struct Region {
 }
 
 impl Region {
+    pub const RECTANGLE_LIMIT: usize = MAX_RECTS;
+
     pub const EMPTY: Self = Self {
         rects: [Rect::new(0, 0, 0, 0); MAX_RECTS],
         len: 0,
@@ -180,7 +182,9 @@ impl Region {
         Ok(region)
     }
 
-    pub(crate) fn load_disjoint_rects(
+    /// Replace the geometry from nonempty, nonoverlapping rectangles.
+    /// On invalid input the region retains the valid prefix.
+    pub fn load_disjoint_rects(
         &mut self,
         rects: impl Iterator<Item = Rect>,
     ) -> Result<(), Error> {

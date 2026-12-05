@@ -24,6 +24,8 @@ WinLockWindow 为 HWND 维护每进程的锁计数。WinQueryWindowLockCount 返
 
 WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一队列的属主。WinSetOwner 更改或清除此关联。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。用于 ALT+ESC 的主窗口遍历仍未确定。
 
+WinSetParent 将窗口移到新父窗口的子窗口 Z 序顶部，并保留其局部坐标和属主。将父窗口设为当前父窗口时，Z 序保持不变。图形服务维护跨队列的窗口层级。应用程序销毁子树时，服务会将 WM_DESTROY 发送给各后代窗口的窗口过程。
+
 WinQueryClassName 将类名复制到缓冲区并附加终止 NUL。对于零长度，调用者提供足以容纳完整名称的空间。WinQueryWindowProcess 从窗口的队列获取创建者的 PID 和 TID。对于桌面和对象窗口，返回图形服务的 PID 及其主线程的 TID。
 
 WinIsWindowEnabled 读取窗口自身的 WS_DISABLED 位。WinEnableWindow 更改此位，并同步向被更改的应用程序窗口发送 WM_ENABLE，包括同一会话中的另一个进程。桌面和对象窗口也允许更改状态。图形服务为进程中的子窗口保留其自身的位。使用相同值重复调用不会改变状态和消息队列。
@@ -43,6 +45,10 @@ WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹�
 WinFillRect 用逻辑表中的颜色填充半开矩形。WinInvertRect 反转像素位。两个函数都在设备坐标中工作，遵守 HPS 裁剪并保留其属性。
 
 WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 GPI 呈现空间大小与桌面窗口或其子窗口的客户区一致。对于内存上下文，应用程序首先选择位图，如[客户机示例](programs/src/bin/pmwin-probe.rs)中所示。通过 `/dev/pmqueue`，WinBeginPaint 获取更新区域并将绘制限制在该区域。WinEndPaint 恢复 GPI 状态，并通过 9P 和 Sysmem 以 MONO1 格式传输更改的区域。调用之间的新无效化会保留到下一次 WM_PAINT。如果传输失败，DLL 会再次使该区域无效。
+
+WinValidateRect 从待处理的更新区域中减去指定矩形。传入空指针时，整个区域都标记为有效。启用子窗口验证后，图形服务会将矩形转换为每个后代窗口的客户区坐标，起始窗口为桌面时也适用。WinQueryUpdateRect 和 WinBeginPaint 返回外接矩形。呈现空间将绘制限制在各个需要重绘的矩形内，WinEndPaint 将这些矩形提交给合成器。
+
+WinUpdateWindow 为调用方队列中的窗口同步调用 WM_PAINT，前提是更新区域与屏幕以及祖先窗口的客户区相交。它先处理父窗口，再按 Z 序处理后代，并在每次调用前检查当前更新区域。父窗口没有 WS_CLIPCHILDREN 样式且仍需重绘时，后代窗口会等待。窗口过程通过常规绘制 API 将更新区域标记为有效。
 
 图形服务检查 HWND 属主的 PID 和区域边界，在表面大小不变时保留相邻像素，并在 Hercules 上输出窗口。子窗口的表面遵循其祖先的几何形状和可见性，被裁剪到它们的客户区，并按其分支的顺序输出。关闭窗口或队列会删除表面。缓冲区使用四个共享合成器槽，每个槽最多 720 × 348 像素。自动创建 GPI 呈现空间仍未确定。
 

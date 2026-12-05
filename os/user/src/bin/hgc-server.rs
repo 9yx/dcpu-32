@@ -10,6 +10,9 @@ use dcpu32_user::{
     EAGAIN, EIO, EPERM, GRAPHICS_PROCESS_RESET,
 };
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 dcpu32_user::entry!(run);
 
 #[path = "platform/virtio_media.rs"]
