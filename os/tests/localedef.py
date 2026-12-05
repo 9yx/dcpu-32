@@ -41,6 +41,13 @@ unlink /tmp/builtin/LC_NUMERIC
 unlink /tmp/builtin/LC_MONETARY
 unlink /tmp/builtin/LC_MESSAGES
 rmdir /tmp/builtin
+localedef -i /copy-builtin-ctype /tmp/builtin-ctype
+LOCPATH=/tmp localedef -f CP1251 -i /copy-builtin-ctype-installed /tmp/builtin-cp1251
+LOCPATH=/tmp CHECK_BUILTIN_CTYPE=1 strings-probe
+unlink /tmp/builtin-ctype/LC_CTYPE
+unlink /tmp/builtin-cp1251/LC_CTYPE
+rmdir /tmp/builtin-ctype
+rmdir /tmp/builtin-cp1251
 localedef -i /collation /tmp/custom
 if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
 if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
@@ -179,7 +186,7 @@ LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
-localedef -f /charmap-width -i /number /tmp/width
+localedef -f /charmap-width -i /width-builtin /tmp/width
 if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
 localedef -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
@@ -245,6 +252,9 @@ localedef: /copy-builtin-time: copied calendar is not representable in the selec
 \xd1\x8f\xd0\xbd\xd0\xb2\xd0\xb0\xd1\x80\xd1\x8f
 LC_TIME
 \xff\xed\xe2\xe0\xf0\xff
+LC_CTYPE
+LC_CTYPE
+built-in character types ok
 LC_COLLATE
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
@@ -753,7 +763,9 @@ echo ifs-characters-ok
             + b'LC_NUMERIC\ncopy "ru_RU.utf8"\nEND LC_NUMERIC\n'
             + b'LC_MONETARY\ncopy "ru_RU.UTF-8"\nEND LC_MONETARY\n'
             + b'LC_MESSAGES\ncopy "ru_RU.UTF-8"\nEND LC_MESSAGES\n')
-        add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
+        number = b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n'
+        add("number", number)
+        add("width-builtin", number + b'LC_CTYPE\ncopy "C.UTF-8"\nEND LC_CTYPE\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
         add("money", b'comment_char $\nescape_char /\nLC_MONETARY\n'
                      b'$ comment ending in /\nint_curr_symbol "USD/\n "\n'
@@ -836,6 +848,8 @@ echo ifs-characters-ok
                        b'blank \\xa0\npunct !\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
                        b'charclass CyrTest;"Empty"\n"CyrTest" <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
+        add("copy-builtin-ctype", b'LC_CTYPE\ncopy "ru_RU.UTF-8"\nEND LC_CTYPE\n')
+        add("copy-builtin-ctype-installed", b'LC_CTYPE\ncopy "builtin-ctype"\nEND LC_CTYPE\n')
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'
@@ -886,8 +900,8 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "2100000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
+            [emulator, "run", image, "2400000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=90,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

@@ -977,7 +977,34 @@ fn installed_widths() {
     }
 }
 
+fn copied_builtin_ctype() {
+    unsafe {
+        let utf8 = newlocale(LC_CTYPE_MASK, c"builtin-ctype".as_ptr(), ptr::null_mut());
+        assert!(!utf8.is_null());
+        assert_eq!(CStr::from_ptr(nl_langinfo_l(CODESET, utf8)), c"UTF-8");
+        assert_eq!(iswalpha_l(0x0416, utf8), 1);
+        assert_eq!(towlower_l(0x0416, utf8), 0x0436);
+        let previous = uselocale(utf8);
+        assert_eq!(wcwidth(0x0301), 0);
+        assert_eq!(wcwidth(0x4e00), 2);
+        assert_eq!(uselocale(previous), utf8);
+        freelocale(utf8);
+
+        let cp1251 = newlocale(LC_CTYPE_MASK, c"builtin-cp1251".as_ptr(), ptr::null_mut());
+        assert!(!cp1251.is_null());
+        assert_eq!(CStr::from_ptr(nl_langinfo_l(CODESET, cp1251)), c"WINDOWS-1251");
+        assert_eq!(islower_l(0xe0, cp1251), 1);
+        assert_eq!(toupper_l(0xe0, cp1251), 0xc0);
+        freelocale(cp1251);
+    }
+}
+
 fn run() -> i32 {
+    if !unsafe { getenv(c"CHECK_BUILTIN_CTYPE".as_ptr()) }.is_null() {
+        copied_builtin_ctype();
+        dcpu32_user::write(1, b"built-in character types ok\n").unwrap();
+        return 0;
+    }
     if !unsafe { getenv(c"CHECK_LOCALE_WIDTH".as_ptr()) }.is_null() {
         installed_widths();
         dcpu32_user::write(1, b"locale widths ok\n").unwrap();

@@ -131,13 +131,20 @@ pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
     [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
 }
 
-/// Serialize a built-in formatting category as a UTF-8 locale record.
-pub fn write_builtin_locale_text<'a>(
+/// Serialize a built-in category and report the codeset used in the record.
+pub fn write_builtin_locale_category<'a>(
     name: &[u8], category: &[u8], output: &'a mut [u8],
-) -> Result<Option<&'a [u8]>, u32> {
+) -> Result<Option<(&'a [u8], crate::encoding::conversion::LocaleCodeset)>, u32> {
+    use crate::encoding::conversion::LocaleCodeset;
+    if category == locale_data::CTYPE_CATEGORY {
+        let Some(builtin) = Builtin::named_ctype(name) else { return Ok(None) };
+        let codeset = LocaleCodeset::for_charmap(builtin.charmap());
+        return locale_data::classes::write_builtin_ctype_record(codeset, output)
+            .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
+    }
     let Some(builtin) = Builtin::named(name) else { return Ok(None) };
     let locale = Locale { categories: [builtin; LC_MESSAGES as usize], ..Locale::POSIX };
-    let utf8 = crate::encoding::conversion::LocaleCodeset::UTF8;
+    let utf8 = LocaleCodeset::UTF8;
     let record = match category {
         locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
         locale_data::NUMERIC_CATEGORY => {
@@ -148,7 +155,7 @@ pub fn write_builtin_locale_text<'a>(
         locale_data::TIME_CATEGORY => locale_data::write_time_record(&locale_data::time_fields(locale.time()), utf8, output),
         _ => return Ok(None),
     };
-    record.map(Some).ok_or(crate::E2BIG)
+    record.map(|record| Some((record, utf8))).ok_or(crate::E2BIG)
 }
 
 /// Charmaps available in the built-in LC_CTYPE profiles.

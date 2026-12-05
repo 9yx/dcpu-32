@@ -224,13 +224,29 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
     Some(profile)
 }
 
+const BUILTIN_MAGIC: &[u8] = b"DCPU32-LOCALE\x01B";
+
+/// Read a codeset with the built-in classifications, case mappings and widths.
+pub(crate) fn read_builtin_ctype_record(record: &[u8]) -> Option<LocaleCodeset> {
+    let name = CStr::from_bytes_with_nul(record.strip_prefix(BUILTIN_MAGIC)?).ok()?;
+    LocaleCodeset::named(name.to_bytes())
+}
+
+pub(crate) fn write_builtin_ctype_record(codeset: LocaleCodeset, output: &mut [u8]) -> Option<&[u8]> {
+    write_parts(output, &[BUILTIN_MAGIC, codeset.name(), b"\0"])
+}
+
 /// Retag Unicode tables for another codeset, rejecting unrepresentable entries.
 pub fn reencode_ctype_record<'a>(
     record: &[u8], codeset: LocaleCodeset, replacement_widths: &[u8], output: &'a mut [u8],
 ) -> Option<&'a [u8]> {
-    if let Some(widths) = read_width_record(record) {
+    let widths = read_width_record(record);
+    if widths.is_some() || read_builtin_ctype_record(record).is_some() {
         if replacement_widths.is_empty() {
-            return widths.reencode(codeset, output);
+            return match widths {
+                Some(widths) => widths.reencode(codeset, output),
+                None => write_builtin_ctype_record(codeset, output),
+            };
         }
         let record = write_parts(output, &[replacement_widths])?;
         read_width_record(record).filter(|widths| widths.codeset.name() == codeset.name())?;

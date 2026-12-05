@@ -4,7 +4,7 @@ use alloc::{collections::BTreeSet, vec::Vec};
 use dcpu32_programs::io::input;
 use dcpu32_user::{
     ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset,
-    ffi::{installed_locale_record, write_builtin_locale_text}, locale_data::RECORD_MAX,
+    ffi::{installed_locale_record, write_builtin_locale_category}, locale_data::RECORD_MAX,
 };
 
 use super::{charmap_file::Symbols, failure::Failure, read_source, source::{self, Definition}};
@@ -23,10 +23,10 @@ pub(super) fn resolve(
                 Ok(Some(record)) => Ok(Definition::Compiled { bytes: record.bytes.into(), codeset: record.codeset }),
                 Ok(None) => {
                     let mut builtin = [0; RECORD_MAX];
-                    let record = write_builtin_locale_text(&name, category, &mut builtin)
+                    let (record, codeset) = write_builtin_locale_category(&name, category, &mut builtin)
                         .map_err(|error| Failure::from_io(error, b"cannot encode built-in locale category"))?
                         .ok_or(b"copied locale source or category not found".as_slice())?;
-                    Ok(Definition::Compiled { bytes: record.to_vec().into(), codeset: Some(LocaleCodeset::UTF8) })
+                    Ok(Definition::Compiled { bytes: record.to_vec().into(), codeset: Some(codeset) })
                 }
                 Err(ENOENT | ENOTDIR) => Err(Failure::Invalid(b"copied locale category lacks encoding information")),
                 Err(error) => Err(Failure::from_io(error, b"invalid or incompatible copied locale record")),

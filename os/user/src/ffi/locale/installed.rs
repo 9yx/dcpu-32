@@ -11,7 +11,7 @@ use crate::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
-        classes::read_class_record, collation::{COLLATE_CATEGORY, read_record as read_collation},
+        classes::{read_builtin_ctype_record, read_class_record}, collation::{COLLATE_CATEGORY, read_record as read_collation},
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -61,7 +61,9 @@ pub(super) fn reset_lock_in_child() {
 }
 
 fn parse_ctype(bytes: &'static [u8]) -> Option<super::CtypeProfile> {
-    if let Some(classes) = read_class_record(bytes) {
+    if let Some(codeset) = read_builtin_ctype_record(bytes) {
+        Some(super::CtypeProfile { charmap: codeset.charmap(), widths: None, classes: None })
+    } else if let Some(classes) = read_class_record(bytes) {
         Some(super::CtypeProfile { charmap: classes.codeset.charmap(), widths: classes.widths, classes: Some(classes) })
     } else {
         let widths = read_width_record(bytes)?;
@@ -74,7 +76,7 @@ pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
 }
 
 pub(super) fn ctype_at(name: &[u8], search: Option<&[u8]>) -> Result<&'static super::CtypeProfile, u32> {
-    lookup_at(name, CTYPE_CATEGORY, search, |bytes| read_class_record(bytes).is_some() || read_width_record(bytes).is_some(), |record| {
+    lookup_at(name, CTYPE_CATEGORY, search, |bytes| ctype_codeset(bytes).is_some(), |record| {
         unsafe {
             if (*record).ctype.is_null() {
                 let data = parse_ctype(payload(record)).ok_or(EINVAL)?;
@@ -234,7 +236,7 @@ fn encode_time<'a>(
 const CATEGORIES: &[&[u8]] = &[CTYPE_CATEGORY, COLLATE_CATEGORY, TIME_CATEGORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, MONETARY_CATEGORY];
 
 fn ctype_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
-    read_class_record(bytes).map(|classes| classes.codeset)
+    read_builtin_ctype_record(bytes).or_else(|| read_class_record(bytes).map(|classes| classes.codeset))
         .or_else(|| read_width_record(bytes).map(|widths| widths.codeset))
 }
 
