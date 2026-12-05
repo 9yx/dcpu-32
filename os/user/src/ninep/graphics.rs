@@ -36,7 +36,7 @@ use crate::{
     session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
-    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
+    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::SystemValues, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
     EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -407,6 +407,7 @@ pub struct GraphicsExport<'a, D> {
     session_ended: bool,
     double_click_time: u32,
     mouse_button_swap: i32,
+    pm_system_values: SystemValues,
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
     removed_system_items: [bool; SYSTEM_MENU_FLAG_COUNT],
@@ -648,6 +649,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             session_ended: false,
             double_click_time: DEFAULT_DOUBLE_CLICK_TIME,
             mouse_button_swap: 0,
+            pm_system_values: SystemValues::new(),
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
             removed_system_items: [false; SYSTEM_MENU_FLAG_COUNT],
@@ -1646,6 +1648,40 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.timers.remove_process(process);
         }
         Ok(self.clipboard.as_mut().is_some_and(|clipboard| clipboard.window_destroyed(window)))
+    }
+
+    fn set_caret_blink_time(&mut self, millis: u32) -> Result<(), u32> {
+        self.caret_blink_changed_at = ((self.message_clock)()? / 1_000) as u32;
+        self.caret_blink_time = millis;
+        self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
+        Ok(())
+    }
+
+    fn pm_sys_value(&self, index: i16) -> i32 {
+        match index {
+            0 => self.mouse_button_swap,
+            1 => self.double_click_time as i32,
+            9 => self.caret_blink_time as i32,
+            20 | 36 => HGC_WIDTH as i32,
+            21 => HGC_HEIGHT as i32,
+            37 => HGC_HEIGHT as i32 - self.pm_system_values.query(30),
+            43 => if self.pointer_output.is_some() { 3 } else { 0 },
+            44 => i32::from(self.pointer_output.is_none()),
+            47 => pm_queue::TIMERS as i32,
+            48 => i32::from(self.pointer_output.is_some()),
+            _ => self.pm_system_values.query(index),
+        }
+    }
+
+    fn pm_set_sys_value(&mut self, index: i16, value: i32) -> Result<bool, u32> {
+        if self.session_ended { return Err(EBADF); }
+        match index {
+            0 => self.mouse_button_swap = value,
+            1 => self.double_click_time = value as u32,
+            9 => self.set_caret_blink_time(value as u32)?,
+            _ => return Ok(self.pm_system_values.set(index, value)),
+        }
+        Ok(true)
     }
 
     fn render_clipboard(
@@ -2963,6 +2999,19 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
+                if let Ok(request) = <&[u8; 16]>::try_from(bytes) {
+                    let [index, verb, desktop, value] = request.as_chunks::<4>().0 else { unreachable!() };
+                    if offset != 0 || u32::from_le_bytes(*verb) != pm_queue::SET_SYS_VALUE
+                        || u32::from_le_bytes(*desktop) != 1
+                    {
+                        return Err(EINVAL);
+                    }
+                    let index = i16::try_from(i32::from_le_bytes(*index)).map_err(|_| EINVAL)?;
+                    self.calls.notify(slot, None, 0)?;
+                    let changed = self.pm_set_sys_value(index, i32::from_le_bytes(*value))?;
+                    self.calls.replace_local_result(slot, i32::from(changed))?;
+                    return Ok(request.len());
+                }
                 if let Ok(request) = <&[u8; CLIPBOARD_RENDER_BYTES]>::try_from(bytes) {
                     if offset != 0 || request[8] != CLIPBOARD_RENDER_REQUEST { return Err(EINVAL); }
                     let (process, _) = self.calls.sender(slot)?;
@@ -2986,7 +3035,24 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 }
                 if let Ok(request) = <&[u8; 12]>::try_from(bytes) {
                     let [source, verb, window] = request.as_chunks::<4>().0 else { unreachable!() };
-                    if offset != 0 || u32::from_le_bytes(*verb) != pm_queue::SET_CLIPBOARD_VIEWER { return Err(EINVAL); }
+                    if offset != 0 { return Err(EINVAL); }
+                    match u32::from_le_bytes(*verb) {
+                        pm_queue::QUERY_SYS_VALUE if u32::from_le_bytes(*window) == 1 => {
+                            let index = i16::try_from(i32::from_le_bytes(*source)).map_err(|_| EINVAL)?;
+                            self.calls.notify(slot, None, self.pm_sys_value(index))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::DESKTOP_ALARM if u32::from_le_bytes(*window) == 1 => {
+                            let style = u16::try_from(u32::from_le_bytes(*source)).map_err(|_| EINVAL)?;
+                            self.calls.notify(slot, None, 0)?;
+                            let played = self.pm_system_values.alarm(style).zip(self.speaker)
+                                .is_some_and(|(tone, play)| play(tone, 0).is_ok());
+                            self.calls.replace_local_result(slot, i32::from(played))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::SET_CLIPBOARD_VIEWER => (),
+                        _ => return Err(EINVAL),
+                    }
                     self.clipboard.as_ref().ok_or(ENOENT)?;
                     let (process, _) = self.calls.sender(slot)?;
                     let source = u32::from_le_bytes(*source);
@@ -3249,9 +3315,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             if offset != 0 || millis > i32::MAX as u32 {
                 return Err(EINVAL);
             }
-            self.caret_blink_changed_at = ((self.message_clock)()? / 1_000) as u32;
-            self.caret_blink_time = millis;
-            self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
+            self.set_caret_blink_time(millis)?;
             return Ok(4);
         }
         if node == GraphicsNode::MouseSwap {
@@ -3902,6 +3966,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     self.session_timer_origin = None;
                     self.double_click_time = DEFAULT_DOUBLE_CLICK_TIME;
                     self.mouse_button_swap = 0;
+                    self.pm_system_values = SystemValues::new();
                     self.system_menu_flags.fill(0);
                     self.system_menu_labels.fill(None);
                     self.removed_system_items.fill(false);
@@ -4615,6 +4680,61 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_desktop_values_share_settings_and_drive_the_speaker() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(9000)).with_pointer_output(|_, _| {}).with_speaker(|first, second| {
+            assert_eq!(first, (73 << 16) | (1_193_182 / 900));
+            assert_eq!(second, 0);
+            Ok(())
+        });
+        let mut call = |process, verb, desktop, index: i32, set: Option<i32>| -> Result<i32, u32> {
+            let opened = export.open_io(GraphicsNode::PmSend, O_RDWR, process)?;
+            let mut request = [0; 16];
+            request[..12].copy_from_slice(&pm_queue::window_relation(verb, desktop, index as u32));
+            let size = if let Some(value) = set {
+                request[12..].copy_from_slice(&value.to_le_bytes());
+                16
+            } else {
+                12
+            };
+            let result = export.write(opened, 0, &request[..size]).and_then(|_| {
+                let mut reply = [0; pm_queue::SEND_RESULT_BYTES];
+                assert_eq!(export.read(opened, 0, &mut reply), Ok(reply.len()));
+                assert_eq!(reply[..4], [0; 4]);
+                Ok(i32::from_le_bytes(reply[4..].try_into().unwrap()))
+            });
+            export.close(opened);
+            result
+        };
+        use pm_queue::{DESKTOP_ALARM, QUERY_SYS_VALUE, SET_SYS_VALUE};
+        assert_eq!(call(10, QUERY_SYS_VALUE, 1, 20, None), Ok(HGC_WIDTH as i32));
+        assert_eq!(call(10, QUERY_SYS_VALUE, 1, 43, None), Ok(3));
+        assert_eq!(call(10, QUERY_SYS_VALUE, 1, 44, None), Ok(0));
+        assert_eq!(call(10, QUERY_SYS_VALUE, 1, 48, None), Ok(1));
+        assert_eq!(call(10, QUERY_SYS_VALUE, 2, 1, None), Err(EINVAL));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 1, Some(379)), Ok(1));
+        assert_eq!(call(11, QUERY_SYS_VALUE, 1, 1, None), Ok(379));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 9, Some(-1)), Ok(1));
+        assert_eq!(call(11, QUERY_SYS_VALUE, 1, 9, None), Ok(-1));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 20, Some(32)), Ok(0));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 13, Some(900)), Ok(1));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 16, Some(73)), Ok(1));
+        assert_eq!(call(11, DESKTOP_ALARM, 1, 0, None), Ok(1));
+        assert_eq!(call(10, SET_SYS_VALUE, 1, 6, Some(0)), Ok(1));
+        assert_eq!(call(11, DESKTOP_ALARM, 1, 0, None), Ok(0));
+        assert_eq!(call(11, DESKTOP_ALARM, 1, 3, None), Ok(0));
+        assert_eq!(export.double_click_time, 379);
+        assert_eq!(export.caret_blink_time, u32::MAX);
+        assert_eq!(export.caret_blink_changed_at, 9);
     }
 
     #[test]

@@ -169,6 +169,31 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
 
 type QueryClipboardOwner = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 
+fn check_desktop_settings(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>,
+) -> Result<(), u32> {
+    let alarm: extern "C" fn(u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(138, b"WINALARM")?) };
+    let query: extern "C" fn(u32, i16) -> i32 =
+        unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
+    let set: extern "C" fn(u32, i16, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(150, b"WINSETSYSVALUE")?) };
+    let desktop = HWND_DESKTOP;
+    let delay = query(desktop, 1);
+    let sound = query(desktop, 6);
+    if delay != 500 || query(DESKTOP_WINDOW, 20) != 720 || query(desktop, 21) != 348
+        || query(0, 1) != 0 || query(HWND_OBJECT, 1) != 0
+        || set(desktop, 20, 32) != 0 || query(desktop, 20) != 720
+        || set(DESKTOP_WINDOW, 1, 373) != 1 || query(desktop, 1) != 373
+        || set(desktop, 1, delay) != 1
+        || set(desktop, 6, 0) != 1 || alarm(desktop, 0) != 0
+        || set(desktop, 6, sound) != 1 || alarm(desktop, 3) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
 fn check_clipboard_data(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, anchor: u32, hwnd: u32,
 ) -> Result<(), u32> {
@@ -452,6 +477,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         (dll.entry(name) == Some(address)).then_some(address).ok_or(u32::from(ordinal))
     };
     check_atoms(&entry)?;
+    check_desktop_settings(&entry)?;
     check_clipboard(&entry)?;
     let query_version: extern "C" fn(u32) -> u32 =
         unsafe { core::mem::transmute(entry(250, b"WINQUERYVERSION")?) };

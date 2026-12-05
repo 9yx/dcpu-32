@@ -565,3 +565,21 @@ pub extern "C" fn WINSETCLIPBRDVIEWER(thread: &mut Thread<'_>, anchor: u32, hwnd
 pub extern "C" fn WINQUERYCLIPBRDVIEWER(thread: &Thread<'_>, anchor: u32, lock: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_viewer)(thread, anchor, lock) }
 }
+
+#[link_section = ".text.os2.138"]
+#[no_mangle]
+pub extern "C" fn WINALARM(desktop: u32, style: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.alarm)(desktop, style) }
+}
+
+#[link_section = ".text.os2.149"]
+#[no_mangle]
+pub extern "C" fn WINQUERYSYSVALUE(desktop: u32, index: i16) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_sys_value)(desktop, index) }
+}
+
+#[link_section = ".text.os2.150"]
+#[no_mangle]
+pub extern "C" fn WINSETSYSVALUE(desktop: u32, index: i16, value: i32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_sys_value)(desktop, index, value) }
+}

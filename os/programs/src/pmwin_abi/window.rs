@@ -121,6 +121,31 @@ pub(super) fn session_window(hwnd: u32) -> u32 {
     }
 }
 
+fn desktop_result(request: &[u8]) -> Option<u32> {
+    let descriptor = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let result = queue_record::<{wire::SEND_RESULT_BYTES}>(descriptor, request);
+    let _ = close(descriptor);
+    let [error, value] = *result?.as_chunks::<4>().0 else { unreachable!() };
+    (error == [0; 4]).then(|| u32::from_le_bytes(value))
+}
+
+pub(super) extern "C" fn query_sys_value(desktop: u32, index: i16) -> i32 {
+    let request = wire::window_relation(wire::QUERY_SYS_VALUE, session_window(desktop), i32::from(index) as u32);
+    desktop_result(&request).unwrap_or_default() as i32
+}
+
+pub(super) extern "C" fn set_sys_value(desktop: u32, index: i16, value: i32) -> u32 {
+    let mut request = [0; 16];
+    request[..12].copy_from_slice(&wire::window_relation(wire::SET_SYS_VALUE, session_window(desktop), i32::from(index) as u32));
+    request[12..].copy_from_slice(&value.to_le_bytes());
+    desktop_result(&request).unwrap_or_default()
+}
+
+pub(super) extern "C" fn alarm(desktop: u32, style: u16) -> u32 {
+    let request = wire::window_relation(wire::DESKTOP_ALARM, session_window(desktop), u32::from(style));
+    desktop_result(&request).unwrap_or_default()
+}
+
 fn public_window(hwnd: u32) -> u32 {
     match hwnd {
         HWND_DESKTOP => DESKTOP_WINDOW,

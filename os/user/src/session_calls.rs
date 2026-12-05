@@ -285,6 +285,13 @@ impl<'a> SessionCalls<'a> {
         self.begin(slot, message.into(), state)
     }
 
+    pub(crate) fn replace_local_result(&mut self, slot: u8, value: i32) -> Result<(), u32> {
+        let call = self.senders[usize::from(slot)].as_mut().and_then(|sender| sender.invocation.as_mut()).ok_or(EBADF)?;
+        let State::Answered(0, result) = &mut call.state else { return Err(EINVAL); };
+        *result = value;
+        Ok(())
+    }
+
     pub(crate) fn answer_words(
         &mut self, slot: u8, message: SessionMessage, words: [u32; 2],
     ) -> Result<(), u32> {

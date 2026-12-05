@@ -15,6 +15,9 @@ mod window;
 pub(super) static QUEUE_API: QueueApi = QueueApi {
     initialize, terminate, create, destroy, post, peek, query_pos, query_time, get, wait, post_window,
     query_desktop_window: window::query_desktop_window,
+    query_sys_value: window::query_sys_value,
+    set_sys_value: window::set_sys_value,
+    alarm: window::alarm,
     query_object_window: window::query_object_window,
     register_class: window::register_class,
     create_window: window::create_window,

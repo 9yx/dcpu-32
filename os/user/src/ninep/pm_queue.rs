@@ -55,6 +55,9 @@ pub const QUERY_CLIPBOARD_OWNER: u32 = 48;
 pub const SET_CLIPBOARD_OWNER: u32 = 49;
 pub const QUERY_CLIPBOARD_VIEWER: u32 = 50;
 pub const SET_CLIPBOARD_VIEWER: u32 = 51;
+pub const QUERY_SYS_VALUE: u32 = 52;
+pub const SET_SYS_VALUE: u32 = 53;
+pub const DESKTOP_ALARM: u32 = 54;
 pub const CLIPBOARD_CLOSE_ARM: u8 = 3;
 pub const WM_DRAWCLIPBOARD: u16 = 0x0067;
 pub const WM_RENDERFMT: u16 = 0x0060;
@@ -210,7 +213,7 @@ use crate::{EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC};
 
 const QUEUES: usize = 24;
 const MESSAGES: usize = 256;
-const TIMERS: usize = 64;
+pub(crate) const TIMERS: usize = 64;
 const FIRST_THREAD_TIMER: u16 = 320;
 const MIN_TIMER_US: u64 = 55_000;
 

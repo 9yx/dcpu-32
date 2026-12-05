@@ -1,6 +1,60 @@
 use core::{cmp::Ordering, num::NonZeroU32};
 
 pub(crate) mod atoms;
+pub(crate) mod settings {
+    const SPEAKER_PIT_HZ: u32 = 1_193_182;
+
+    pub(crate) struct SystemValues([i32; 14]);
+
+    impl SystemValues {
+        pub(crate) const fn new() -> Self {
+            Self([8, 4, 4, 4, 1, 200, 50, 0, 880, 1760, 440, 50, 100, 100])
+        }
+
+        fn slot(index: i16) -> Option<usize> {
+            match index {
+                2..=6 => Some(index as usize - 2),
+                10..=18 => Some(index as usize - 5),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn set(&mut self, index: i16, value: i32) -> bool {
+            let Some(slot) = Self::slot(index) else { return false; };
+            self.0[slot] = value;
+            true
+        }
+
+        pub(crate) fn query(&self, index: i16) -> i32 {
+            if let Some(slot) = Self::slot(index) { return self.0[slot]; }
+            match index {
+                22 => 17,
+                23 => 15,
+                24 => 16,
+                25 => 20,
+                26 | 27 | 50 => 1,
+                28 | 29 => 5,
+                30 | 34 => 15,
+                31 => 18,
+                32 => 20,
+                33 => 50,
+                35 => 14,
+                38..=41 => 32,
+                49 => 8,
+                _ => 0,
+            }
+        }
+
+        pub(crate) fn alarm(&self, style: u16) -> Option<u32> {
+            if style > 2 || self.query(6) == 0 { return None; }
+            let frequency = self.query(13 + style as i16);
+            let duration = self.query(16 + style as i16);
+            if !(37..=0x7fff).contains(&frequency) || !(1..=0xffff).contains(&duration) { return None; }
+            Some((duration as u32) << 16 | SPEAKER_PIT_HZ / frequency as u32)
+        }
+    }
+}
+
 
 use crate::message_atoms::same_name;
 use crate::session_messages::SessionMessage;
