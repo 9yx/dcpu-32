@@ -79,7 +79,7 @@ extern "C" fn default_object_proc(_: &mut Thread<'_>, _: u32, _: u32, _: usize, 
     0
 }
 
-fn queue_descriptor(thread: &Thread<'_>) -> Option<(u32, i32)> {
+pub(super) fn queue_descriptor(thread: &Thread<'_>) -> Option<(u32, i32)> {
     let owner = owner()?;
     let handle = thread.current_queue(owner)?;
     Some((handle, thread.descriptor_by_queue(handle, owner)?))

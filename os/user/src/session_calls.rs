@@ -181,9 +181,16 @@ struct Invocation {
     token: u32,
     message: CallMessage,
     state: State,
+    pm: Option<PmRoute>,
     payload_length: usize,
     paint_capacity: usize,
     paint: Option<PaintUpload>,
+}
+
+#[derive(Clone, Copy)]
+struct PmRoute {
+    source: u32,
+    target: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -339,8 +346,50 @@ impl<'a> SessionCalls<'a> {
         }
         let token = self.next;
         self.next = token.checked_add(1).ok_or(EOVERFLOW)?;
-        sender.invocation = Some(Invocation { token, message, state, payload_length: 0, paint_capacity: 0, paint: None });
+        sender.invocation = Some(Invocation { token, message, state, pm: None, payload_length: 0, paint_capacity: 0, paint: None });
         Ok(())
+    }
+
+    pub(crate) fn initiate_pm(&mut self, slot: u8, source: u32, target: u32, message: SessionMessage) -> Result<(), u32> {
+        self.initiate(slot, message)?;
+        self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap().pm =
+            Some(PmRoute { source, target });
+        Ok(())
+    }
+
+    fn pending_pm(&self, queue: u32) -> impl Iterator<Item = (usize, Invocation)> + '_ {
+        self.senders.iter().enumerate().filter_map(move |(index, sender)| {
+            let call = sender.as_ref()?.invocation?;
+            (call.pm?.target == queue && matches!(call.state, State::Pending)).then_some((index, call))
+        })
+    }
+
+    pub(crate) fn pm_call_pending(&self, queue: u32) -> bool {
+        self.pending_pm(queue).next().is_some()
+    }
+
+    pub(crate) fn receive_pm(&mut self, queue: u32) -> Result<(u32, SessionMessage), u32> {
+        let (index, call) = self.pending_pm(queue).min_by_key(|(_, call)| call.token).ok_or(EAGAIN)?;
+        self.senders[index].as_mut().unwrap().invocation.as_mut().unwrap().state = State::Delivered;
+        Ok((call.token, call.message.header))
+    }
+
+    pub(crate) fn reply_pm(&mut self, queue: u32, token: u32, result: i32) -> Result<(), u32> {
+        let call = self.senders.iter_mut().flatten().filter_map(|sender| sender.invocation.as_mut())
+            .find(|call| call.token == token && call.pm.is_some()).ok_or(ENOENT)?;
+        if call.pm.is_none_or(|route| route.target != queue) { return Err(EPERM); }
+        if !matches!(call.state, State::Delivered) { return Err(ENOENT); }
+        call.state = State::Answered(0, result);
+        Ok(())
+    }
+
+    pub(crate) fn close_pm_queue(&mut self, queue: u32) {
+        for call in self.senders.iter_mut().flatten().filter_map(|sender| sender.invocation.as_mut()) {
+            let Some(route) = call.pm else { continue; };
+            if route.source == queue || route.target == queue && matches!(call.state, State::Pending | State::Delivered) {
+                call.state = State::Answered(ENOENT, 0);
+            }
+        }
     }
 
     pub(crate) fn clipboard_closed(&mut self, lease: u32, message: Option<SessionMessage>) -> bool {
@@ -362,7 +411,8 @@ impl<'a> SessionCalls<'a> {
     fn pending(&self, process: u32) -> impl Iterator<Item = (usize, Invocation)> + '_ {
         self.senders.iter().enumerate().filter_map(move |(index, sender)| {
             let call = sender.as_ref()?.invocation?;
-            (call.message.header.process == process && matches!(call.state, State::Pending)).then_some((index, call))
+            (call.pm.is_none() && call.message.header.process == process && matches!(call.state, State::Pending))
+                .then_some((index, call))
         })
     }
 
@@ -422,7 +472,7 @@ impl<'a> SessionCalls<'a> {
     fn receiving_slot(&self, process: u32, token: u32) -> Result<usize, u32> {
         let (index, call) = self.senders.iter().enumerate().find_map(|(index, sender)| {
             let call = sender.as_ref()?.invocation.as_ref()?;
-            (call.token == token).then_some((index, call))
+            (call.pm.is_none() && call.token == token).then_some((index, call))
         }).ok_or(ENOENT)?;
         if call.message.header.process != process {
             return Err(EPERM);
@@ -489,7 +539,7 @@ impl<'a> SessionCalls<'a> {
 
     pub(crate) fn clipboard_paint_result(&self, slot: u8) -> Option<&[u8]> {
         let call = self.senders[usize::from(slot)]?.invocation?;
-        if call.message.header.id != WM_PAINTCLIPBOARD || !matches!(call.state, State::Answered(0, _)) {
+        if call.pm.is_some() || call.message.header.id != WM_PAINTCLIPBOARD || !matches!(call.state, State::Answered(0, _)) {
             return None;
         }
         match call.paint {

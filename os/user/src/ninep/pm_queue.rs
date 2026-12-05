@@ -1,13 +1,18 @@
 //! Presentation Manager queue records carried by the graphics 9P export.
 
 pub const PATH: &[u8] = b"/dev/pmqueue";
+pub const SEND_PATH: &[u8] = b"/dev/pmsend";
 pub const PEEK: u32 = 0;
 pub const GET: u32 = 1;
 pub const WAIT: u32 = 2;
 pub const DESTROY: u32 = 3;
 pub const CREATE_WINDOW: u32 = 4;
 pub const DESTROY_WINDOW: u32 = 5;
+pub const SENT_ONLY: u32 = 6;
+pub const REPLY_SENT: u32 = 7;
 pub const MESSAGE_BYTES: usize = 28;
+pub const SEND_BYTES: usize = 20;
+pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
@@ -39,6 +44,18 @@ pub fn post_window(window: u32, id: u16, first: u32, second: u32) -> [u8; 20] {
     let mut out = [0; 20];
     out[..16].copy_from_slice(&post(0, id, first, second));
     out[16..].copy_from_slice(&window.to_le_bytes());
+    out
+}
+
+pub fn send_message(queue: u32, window: u32, id: u16, first: u32, second: u32) -> [u8; SEND_BYTES] {
+    let mut out = post_window(window, id, first, second);
+    out[..4].copy_from_slice(&queue.to_le_bytes());
+    out
+}
+
+pub fn sent_reply(token: u32, result: u32) -> [u8; 12] {
+    let mut out = window_request(0, 0, REPLY_SENT, result);
+    out[..4].copy_from_slice(&token.to_le_bytes());
     out
 }
 
@@ -179,6 +196,12 @@ impl Queues {
         Ok(queue.process)
     }
 
+    pub fn bound_process(&self, handle: u32) -> Result<u32, u32> {
+        let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
+        if queue.thread == 0 || queue.handle_pending { return Err(ENOENT); }
+        Ok(queue.process)
+    }
+
     pub fn set_window_reply(&mut self, handle: u32, window: u32) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().window_reply = Some(window);
@@ -209,7 +232,7 @@ impl Queues {
                 self.close(handle);
                 return Ok(bytes.len());
             }
-            if !matches!(second, PEEK | GET | WAIT) {
+            if !matches!(second, PEEK | GET | WAIT | SENT_ONLY) {
                 return Err(EINVAL);
             }
             queue.selection = Some(Selection { first: first as u16, last: (first >> 16) as u16, op: second, window });
@@ -239,11 +262,18 @@ impl Queues {
     }
 
     fn matching(&self, queue: Queue, selection: Selection, in_window: impl Fn(u32, u32) -> bool) -> Option<usize> {
+        if selection.op == SENT_ONLY { return None; }
         self.messages[..self.len].iter().position(|record| record.is_some_and(|record| {
             record.handle == queue.handle && selection.matches(record.message.id as u16)
                 && (selection.window == 0 || in_window(selection.window, record.message.window))
                 && (selection.op != WAIT || record.sequence > queue.observed)
         }))
+    }
+
+    pub fn dispatches_sent(&self, handle: u32) -> bool {
+        self.index(handle).ok().and_then(|slot| self.queues[slot]).is_some_and(|queue| {
+            queue.selection.is_some() && queue.window_reply.is_none()
+        })
     }
 
     pub fn ready_bytes(&self, handle: u32, in_window: impl Fn(u32, u32) -> bool) -> Result<i64, u32> {
@@ -264,6 +294,7 @@ impl Queues {
             return Ok(4);
         }
         let selection = queue.selection.ok_or(EINVAL)?;
+        if selection.op == SENT_ONLY { return Err(EAGAIN); }
         let out: &mut [u8; MESSAGE_BYTES] = out.get_mut(..MESSAGE_BYTES).ok_or(EINVAL)?
             .try_into().map_err(|_| EINVAL)?;
         let matched = self.matching(queue, selection, in_window);
@@ -332,5 +363,16 @@ mod tests {
         queues.reset_process(1);
         assert_eq!(queues.ready_bytes(other, |_, _| false), Err(EBADF));
         assert_eq!(queues.post(&post(unrelated, 20, 0, 0), None, 0, 0, 0), Ok(16));
+    }
+
+    #[test]
+    fn polling_only_for_sent_calls_does_not_observe_posted_messages() {
+        let mut queues = Queues::new();
+        let queue = bound(&mut queues, 1, 1, 2);
+        assert_eq!(queues.post(&post(queue, 20, 1, 2), None, 3, 4, 5), Ok(16));
+        queues.request(queue, &select(0, 0, SENT_ONLY), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut [0; MESSAGE_BYTES], |_, _| false), Err(EAGAIN));
+        queues.request(queue, &select(0, 0, WAIT), 0).unwrap();
+        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(MESSAGE_BYTES as i64));
     }
 }

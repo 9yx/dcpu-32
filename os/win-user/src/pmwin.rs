@@ -207,4 +207,5 @@ pub struct QueueApi {
     pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
     pub query_class_info: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32,
+    pub send_window: extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize,
 }

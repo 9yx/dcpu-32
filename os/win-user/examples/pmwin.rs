@@ -69,6 +69,12 @@ pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: 
     unsafe { (DCPU32_PMWIN_QUEUE.dispatch_message)(thread, anchor, message) }
 }
 
+#[link_section = ".text.os2.61"]
+#[no_mangle]
+pub extern "C" fn WINSENDMSG(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.send_window)(thread, hwnd, id, first, second) }
+}
+
 #[link_section = ".text.os2.246"]
 #[no_mangle]
 pub extern "C" fn WININITIALIZE(thread: &mut Thread<'_>, options: u32) -> u32 {

@@ -2,7 +2,7 @@
 
 use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
-    pthread::thread_self, read, write, EAGAIN, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
+    pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::Point;
@@ -19,6 +19,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     dispatch_message: window::dispatch_message,
     query_window_pos: window::query_window_pos,
     query_class_info: window::query_class_info,
+    send_window,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -27,7 +28,14 @@ fn owner() -> Option<(u32, u32)> {
 }
 
 fn write_record(fd: i32, record: &[u8]) -> Result<(), u32> {
-    (write(fd, record)? == record.len()).then_some(()).ok_or(EIO)
+    loop {
+        match write(fd, record) {
+            Ok(length) if length == record.len() => return Ok(()),
+            Err(EINTR) => continue,
+            Err(error) => return Err(error),
+            Ok(_) => return Err(EIO),
+        }
+    }
 }
 
 extern "C" fn initialize(thread: &mut Thread<'_>, options: u32) -> u32 {
@@ -81,15 +89,77 @@ fn send(record: &[u8]) -> u32 {
     u32::from(result.is_ok())
 }
 
+extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: usize, second: usize) -> usize {
+    let Some(queue) = window::queue_descriptor(thread) else { return 0; };
+    if let Some(proc) = thread.window_proc(hwnd) {
+        return proc(thread, hwnd, u32::from(id), first, second);
+    }
+    let (Ok(first), Ok(second)) = (u32::try_from(first), u32::try_from(second)) else { return 0; };
+    let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(call, &wire::send_message(queue.0, hwnd, id, first, second))
+        .and_then(|()| await_send(thread, queue, call));
+    let _ = close(call);
+    result.unwrap_or_default() as usize
+}
+
+fn await_send(thread: &mut Thread<'_>, queue: (u32, i32), call: i32) -> Result<u32, u32> {
+    loop {
+        if window::queue_descriptor(thread) != Some(queue) { return Err(EIO); }
+        write_record(queue.1, &wire::select(0, 0, wire::SENT_ONLY))?;
+        let mut fds = [
+            PollFd { fd: call, events: POLLIN, revents: 0 },
+            PollFd { fd: queue.1, events: POLLIN, revents: 0 },
+        ];
+        match poll(&mut fds, -1) {
+            Err(EINTR) => continue,
+            other => { other?; }
+        }
+        if fds[0].revents & POLLIN != 0 {
+            let mut answer = [0; wire::SEND_RESULT_BYTES];
+            match read(call, &mut answer) {
+                Err(EINTR | EAGAIN) => continue,
+                Ok(count) if count == answer.len() => {
+                    let errno = u32::from_le_bytes(answer[..4].try_into().unwrap());
+                    let value = u32::from_le_bytes(answer[4..].try_into().unwrap());
+                    return if errno == 0 { Ok(value) } else { Err(errno) };
+                }
+                Err(error) => return Err(error),
+                _ => return Err(EIO),
+            }
+        }
+        if fds[1].revents & POLLIN == 0 { return Err(EIO); }
+        let mut bytes = [0; wire::SEND_BYTES];
+        match read(queue.1, &mut bytes) {
+            Ok(count) if count == bytes.len() => dispatch_sent(thread, queue, &bytes),
+            Err(EINTR | EAGAIN) => (),
+            Err(error) => return Err(error),
+            _ => return Err(EIO),
+        }
+    }
+}
+
+fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
+    let [token, hwnd, id, first, second] = bytes.as_chunks::<4>().0 else { unreachable!() };
+    let hwnd = u32::from_le_bytes(*hwnd);
+    let result = thread.window_proc(hwnd).map_or(0, |proc| {
+        proc(thread, hwnd, u32::from_le_bytes(*id), u32::from_le_bytes(*first) as usize, u32::from_le_bytes(*second) as usize)
+    });
+    if window::queue_descriptor(thread) == Some(queue) {
+        let _ = write_record(queue.1, &wire::sent_reply(u32::from_le_bytes(*token), result as u32));
+    }
+}
+
 fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: u16, op: u32, block: bool) -> Option<Message> {
     let fd = thread.descriptor(anchor, owner()?)?;
-    if window == 0 {
-        write_record(fd, &wire::select(first, last, op)).ok()?;
-    } else {
-        write_record(fd, &wire::window_request(first, last, op, window)).ok()?;
-    }
+    let queue = window::queue_descriptor(thread)?;
     let mut bytes = [0; wire::MESSAGE_BYTES];
     loop {
+        if window::queue_descriptor(thread) != Some(queue) { return None; }
+        if window == 0 {
+            write_record(fd, &wire::select(first, last, op)).ok()?;
+        } else {
+            write_record(fd, &wire::window_request(first, last, op, window)).ok()?;
+        }
         if block {
             let mut fds = [PollFd { fd, events: POLLIN, revents: 0 }];
             if poll(&mut fds, -1).ok()? != 1 || fds[0].revents & POLLIN == 0 {
@@ -98,6 +168,7 @@ fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: 
         }
         match read(fd, &mut bytes) {
             Ok(count) if count == bytes.len() => break,
+            Ok(wire::SEND_BYTES) => dispatch_sent(thread, queue, &bytes[..wire::SEND_BYTES]),
             Err(EAGAIN) if block => continue,
             _ => return None,
         }

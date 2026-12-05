@@ -12,10 +12,16 @@ use dcpu32_win_user::Point;
 dcpu32_programs::entry!(run);
 
 type DestroyWindow = extern "C" fn(&mut Thread<'_>, u32) -> u32;
+type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize;
+type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
 static REJECTED_WINDOW: AtomicU32 = AtomicU32::new(0);
 static PARENT_WINDOW: AtomicU32 = AtomicU32::new(0);
 static DESTROY_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
+static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
@@ -55,6 +61,22 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
         0x481 => {
             record(3);
             first + second
+        }
+        0x482 => {
+            SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 2, Relaxed);
+            let send: SendWindow = unsafe { core::mem::transmute(SEND_ENTRY.load(Relaxed)) };
+            let nested = send(thread, first as u32, 0x483, 18, 24);
+            SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 4, Relaxed);
+            nested + 1
+        }
+        0x483 => {
+            SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 3, Relaxed);
+            first + second
+        }
+        0x484 => {
+            let destroy: DestroyQueue = unsafe { core::mem::transmute(DESTROY_QUEUE_ENTRY.load(Relaxed)) };
+            SEND_CANCELED.store(destroy(thread, first as u32), Relaxed);
+            77
         }
         _ => 0,
     }
@@ -241,6 +263,108 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(dcpu32_user::waitpid(child, 0) == Ok((child, 0)));
     expect!(terminate(&mut thread, anchor) == 1);
     check_rects(entry, anchor)?;
+    check_send(entry)?;
+    Ok(())
+}
+
+type Initialize = extern "C" fn(&mut Thread<'_>, u32) -> u32;
+type CreateQueue = extern "C" fn(&mut Thread<'_>, u32, i32) -> u32;
+type CreateHwnd = unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32;
+type PostWindow = extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32;
+type GetMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32;
+type PeekMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16, u32) -> u32;
+
+#[derive(Clone, Copy)]
+struct SendTest {
+    initialize: Initialize,
+    create_queue: CreateQueue,
+    create_window: CreateHwnd,
+    post: PostWindow,
+    get: GetMsg,
+    peek: PeekMsg,
+    report: i32,
+}
+
+impl SendTest {
+    fn create_object(self, thread: &mut Thread<'_>) -> (u32, u32, u32) {
+        let hab = (self.initialize)(thread, 0);
+        let hmq = (self.create_queue)(thread, hab, 2);
+        let hwnd = unsafe { (self.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: 21_usize as *const _, id: 21, behind: HWND_TOP,
+            owner: 0, height: 20, width: 30, y: 8, x: -5, style: 0,
+            text: c"Send test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent: HWND_OBJECT,
+        }) };
+        (hab, hmq, hwnd)
+    }
+}
+
+unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let test = unsafe { *arg.cast::<SendTest>() };
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let (hab, hmq, hwnd) = test.create_object(&mut thread);
+    let mut handles = [0; 8];
+    handles[..4].copy_from_slice(&hwnd.to_le_bytes());
+    handles[4..].copy_from_slice(&hmq.to_le_bytes());
+    let queued = hwnd != 0 && (test.post)(&mut thread, hwnd, 0x401, 7, 8) == 1;
+    let written = dcpu32_user::write(test.report, &handles) == Ok(handles.len());
+    let mut message = Message::default();
+    let passed = queued && written
+        && (test.get)(&mut thread, hab, Some(&mut message), hwnd, 0x500, 0x500) == 1
+        && message.id == 0x500
+        && (test.peek)(&mut thread, hab, Some(&mut message), hwnd, 0x401, 0x401, PM_REMOVE) == 1
+        && (message.param1, message.param2) == (7, 8)
+        && dcpu32_user::write(test.report, &[1]) == Ok(1)
+        && (test.get)(&mut thread, hab, Some(&mut message), hwnd, 0x501, 0x501) == 0;
+    usize::from(!passed) as *mut core::ffi::c_void
+}
+
+fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    let (input, report) = dcpu32_user::pipe().map_err(|_| line!())?;
+    let mut test = SendTest {
+        initialize: unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) },
+        create_queue: unsafe { core::mem::transmute(entry(58, b"WINCREATEMSGQUEUE")?) },
+        create_window: unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) },
+        post: unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) },
+        get: unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) },
+        peek: unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) },
+        report,
+    };
+    let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    SEND_ENTRY.store(send as usize, Relaxed);
+    DESTROY_QUEUE_ENTRY.store(destroy as usize, Relaxed);
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let (_, hmq, local) = test.create_object(&mut thread);
+    if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
+
+    let mut receiver = 0;
+    let arg = (&mut test as *mut SendTest).cast();
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut receiver, core::ptr::null(), send_receiver, arg) } != 0 {
+        return Err(line!());
+    }
+    let mut handles = [0; 8];
+    if dcpu32_user::read(input, &mut handles) != Ok(handles.len()) { return Err(line!()); }
+    let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
+    let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
+    SEND_TRACE.store(1, Relaxed);
+    if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
+        || SEND_TRACE.load(Relaxed) != 0x1234
+    {
+        return Err(line!());
+    }
+    if (test.post)(&mut thread, remote, 0x500, 0, 0) != 1
+        || dcpu32_user::read(input, &mut [0]) != Ok(1)
+        || send(&mut thread, remote, 0x484, remote_queue as usize, 0) != 0
+        || SEND_CANCELED.load(Relaxed) != 1
+        || dcpu32_user::pthread::thread_join(receiver) != Ok(0)
+    {
+        return Err(line!());
+    }
+    if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
     Ok(())
 }
 
