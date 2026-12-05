@@ -1,0 +1,80 @@
+//! A process has one PID in each namespace from the root to its own.
+//! Namespace identities are generation-tagged IPC endpoints of their init processes.
+use super::{task_slot, Kernel, EAGAIN, MAX_TASKS};
+
+#[derive(Clone, Copy)]
+struct Entry {
+    init: u32,
+    pid: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PidPath {
+    private: [Entry; MAX_TASKS],
+    depth: usize,
+}
+
+impl PidPath {
+    pub(super) const ROOT: Self = Self {
+        private: [Entry { init: 0, pid: 0 }; MAX_TASKS],
+        depth: 0,
+    };
+
+    fn entries(&self) -> &[Entry] {
+        &self.private[..self.depth]
+    }
+}
+
+impl Kernel {
+    pub(super) fn visible_process_id(&self, viewer: usize, target: u32) -> u32 {
+        let path = &self.tasks[self.tasks[viewer].leader_slot()].pid_path;
+        let Some(namespace) = path.entries().last() else { return target };
+        let Some(slot) = task_slot(target) else { return 0 };
+        let task = &self.tasks[slot];
+        if task.pid != target || task.process_id != target {
+            return 0;
+        }
+        task.pid_path.entries().get(path.depth - 1)
+            .filter(|entry| entry.init == namespace.init)
+            .map_or(0, |entry| entry.pid)
+    }
+
+    pub(super) fn resolve_process_id(&self, viewer: usize, pid: u32) -> Option<u32> {
+        if self.tasks[self.tasks[viewer].leader_slot()].pid_path.depth == 0 {
+            return Some(pid);
+        }
+        self.tasks[..self.slot_end].iter()
+            .find(|task| super::process::listed(task) && self.visible_process_id(viewer, task.pid) == pid)
+            .map(|task| task.pid)
+    }
+
+    pub(super) fn child_pid_path(&self, parent: usize, endpoint: u32, new_namespace: bool)
+        -> Result<PidPath, u32>
+    {
+        let mut path = self.tasks[parent].pid_path;
+        for entry in &mut path.private[..path.depth] {
+            let init = &self.tasks[task_slot(entry.init).unwrap()];
+            if init.pid != entry.init || !init.alive() {
+                return Err(12); // ENOMEM when the namespace init has exited.
+            }
+            if init.next_namespace_pid > i32::MAX as u32 {
+                return Err(EAGAIN);
+            }
+            entry.pid = init.next_namespace_pid;
+        }
+        if new_namespace {
+            let entry = path.private.get_mut(path.depth).ok_or(28u32)?; // ENOSPC
+            *entry = Entry { init: endpoint, pid: 1 };
+            path.depth += 1;
+        }
+        Ok(path)
+    }
+
+    // Only advance the counters after the address space was copied successfully.
+    pub(super) fn consume_namespace_pids(&mut self, parent: usize) {
+        for index in 0..self.tasks[parent].pid_path.depth {
+            let init = self.tasks[parent].pid_path.private[index].init;
+            self.tasks[task_slot(init).unwrap()].next_namespace_pid += 1;
+        }
+    }
+}

@@ -27,6 +27,7 @@ mod seccomp;
 mod seccomp_filter;
 mod clock;
 mod process;
+mod pid_namespace;
 mod priority_ceiling;
 mod realtime;
 use realtime::{RealtimeQueue, Scheduling};
@@ -175,6 +176,8 @@ struct Task {
     frame: Context,
     state: State,
     cancellation: cancellation::Cancellation,
+    pid_path: pid_namespace::PidPath,
+    next_namespace_pid: u32,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
     process_id: u32,
     parent: u32,
@@ -210,6 +213,8 @@ impl Task {
         frame: Context::EMPTY,
         state: State::Dead,
         cancellation: cancellation::Cancellation::DEFAULT,
+        pid_path: pid_namespace::PidPath::ROOT,
+        next_namespace_pid: 2,
         pid: 0,
         process_id: 0,
         parent: 0,
@@ -923,6 +928,18 @@ impl Kernel {
         let Some((slot, pid)) = self.free_task() else {
             return self.tasks[SERVER].error(EAGAIN);
         };
+        let flags = self.tasks[SERVER].frame.payload()[0];
+        if flags & !process_abi::FORK_NEW_PID_NAMESPACE != 0 {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        if flags != 0 && !self.tasks[parent].capable(dcpu32_os_abi::capability::SYS_ADMIN) {
+            return self.tasks[SERVER].error(EPERM);
+        }
+        let leader = self.tasks[parent].leader_slot();
+        let path = match self.child_pid_path(leader, pid, flags != 0) {
+            Ok(path) => path,
+            Err(errno) => return self.tasks[SERVER].error(errno),
+        };
         let mut frame = self.tasks[parent].frame;
         frame.root = match copy(frame.root, slot) {
             Ok(root) => root,
@@ -931,8 +948,11 @@ impl Kernel {
                 return;
             }
         };
+        self.consume_namespace_pids(leader);
         frame.complete(0, SERVER_PID, [0; 4]);
         self.tasks[slot] = Task {
+            pid_path: path,
+            next_namespace_pid: 2,
             pid,
             process_id: pid,
             cgroup:self.cgroup_slot(parent),
@@ -1162,6 +1182,7 @@ impl Kernel {
             }
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
+                    words[1] = self.visible_process_id(slot, self.tasks[child].pid);
                     self.tasks[child].state = State::Ready;
                     self.track_inherited_scheduling(child);
                 } else {
@@ -1866,8 +1887,8 @@ impl Kernel {
                 task.frame.complete(0, 0, [task.pid, 0, 0, 0]);
             }
             (process_abi::CURRENT_PROCESS_ID, caller) => {
-                let task = &mut self.tasks[caller];
-                task.frame.complete(0, 0, [task.process_id, 0, 0, 0]);
+                let id = self.visible_process_id(caller, self.tasks[caller].process_id);
+                self.tasks[caller].frame.complete(0, 0, [id, 0, 0, 0]);
             }
             (dcpu32_os_abi::sync::WAIT_WORD_RELEASE, caller) if !self.is_service(caller) => {
                 self.wait_word_releasing(caller, frame.regs[A], frame.regs[B], &mut transfer);
@@ -3771,6 +3792,36 @@ mod tests {
         run(kernel, SERVER, 3, pid, [0, child, 0, 0]);
         assert_eq!(kernel.tasks[slot].state, State::Ready);
         (slot, child)
+    }
+
+    #[test]
+    fn nested_pid_namespaces_translate_fork_getpid_getppid_and_wait() {
+        fn create(k: &mut Kernel, parent: usize, flags: u32) -> (usize, u32) {
+            let owner = k.tasks[parent].pid;
+            run(k, parent, 1, SERVER_PID, [77; 4]);
+            run(k, SERVER, 2, 0, [0; 4]);
+            run(k, SERVER, FORK_CALLER, owner, [flags, 0, 0, 0]);
+            let endpoint = k.tasks[SERVER].frame.regs[B];
+            run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
+            (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
+        }
+        let mut k = boot();
+        let (outer, external) = create(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        assert_eq!(external, k.tasks[outer].pid);
+        let (inner, pid) = create(&mut k, outer, process_abi::FORK_NEW_PID_NAMESPACE);
+        assert_eq!(pid, 2);
+        let (child, pid) = create(&mut k, inner, 0);
+        assert_eq!(pid, 2);
+        assert_eq!(k.visible_process_id(outer, k.tasks[child].pid), 3);
+        for (slot, pid, ppid) in [(outer, 1, 0), (inner, 1, 0), (child, 2, 1)] {
+            run(&mut k, slot, process_abi::CURRENT_PROCESS_ID, 0, [0; 4]);
+            assert_eq!(k.tasks[slot].frame.payload()[0], pid);
+            run(&mut k, slot, GETPPID, 0, [0; 4]);
+            assert_eq!(k.tasks[slot].frame.payload()[0], ppid);
+        }
+        run(&mut k, inner, WAITPID, pid, [0; 4]);
+        run(&mut k, child, 0, 42, [0; 4]);
+        assert_eq!(k.tasks[inner].frame.payload(), [2, 42 << 8, 0, 0]);
     }
 
     #[test]

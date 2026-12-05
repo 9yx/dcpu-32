@@ -56,6 +56,9 @@ pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
 /// X=entry argument, Y=detach flag and optional stack mapping page count. Success completes the client reply with its new TID in C.
 pub const START_CALLER_THREAD: u32 = 97;
+/// Private FORK_CALLER request bit for a new child PID namespace.
+pub const FORK_NEW_PID_NAMESPACE: u32 = 0x2000_0000;
+
 /// Start with no joinable result. The scheduler releases the task slot at exit.
 pub const START_DETACHED: u32 = 1;
 /// Bits 1..7 encode inherited scheduling (zero), explicit OTHER (one),

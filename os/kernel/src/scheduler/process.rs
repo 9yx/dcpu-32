@@ -583,7 +583,7 @@ impl Kernel {
 
     pub(super) fn process_call(&mut self, op: u32, pid: u32, group: u32) {
         let result = match op {
-            GETPPID => Ok(self.tasks[self.current].parent),
+            GETPPID => Ok(self.visible_process_id(self.current, self.tasks[self.current].parent)),
             GETPGID => self.process_id_slot(pid).map(|slot| self.tasks[slot].membership.group),
             GETSID => self.process_id_slot(pid).map(|slot| self.tasks[slot].membership.session),
             SETPGID => self.set_group(pid, group),
@@ -935,7 +935,8 @@ impl Kernel {
     fn notify_child_waiters(&mut self, parent: usize, child: usize, status: ChildStatus) {
         let pid = self.tasks[parent].process_id;
         let recipient = self.live_recipient(parent);
-        let origin = status.origin(&self.tasks[child]);
+        let mut origin = status.origin(&self.tasks[child]);
+        origin.pid = self.visible_process_id(parent, self.tasks[child].pid);
         let job_change = !matches!(self.tasks[child].state, State::Zombie(_));
         self.tasks[recipient].signals.child_notification(job_change, origin);
         // Observers using WNOWAIT can all inspect an event before one waiter consumes it.
@@ -968,7 +969,7 @@ impl Kernel {
     }
 
     fn report_wait(&mut self, parent: usize, child: usize, status: ChildStatus, options: u32) {
-        let pid = self.tasks[child].pid;
+        let pid = self.visible_process_id(parent, self.tasks[child].pid);
         let payload = if options & WAIT_INFO == 0 {
             [pid, status.encoded(), 0, 0]
         } else {
@@ -1015,6 +1016,12 @@ impl Kernel {
         if self.take_cancellation(parent) {
             return self.tasks[parent].error(dcpu32_os_abi::process::CANCEL_PENDING);
         }
+        let want = if let WaitTarget::Process(id) = want {
+            match self.resolve_process_id(parent, id) {
+                Some(endpoint) => WaitTarget::Process(endpoint),
+                None => return self.tasks[parent].error(ECHILD),
+            }
+        } else { want };
         let task = &self.tasks[parent];
         let mut children = false;
         for (slot, child) in self.tasks.iter().enumerate() {
