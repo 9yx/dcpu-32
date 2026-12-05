@@ -1462,6 +1462,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_QUEUE_INFO && range == [0; 4] {
+                    self.pm_queues.query_info(queue, window)?;
+                    return Ok(record.len());
+                }
                 if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
                     self.pm_queues.query_process(queue)?;
                     if window != 1 { return Err(EINVAL); }

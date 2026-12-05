@@ -188,6 +188,32 @@ pub extern "C" fn WINQUERYWINDOWULONG(thread: &Thread<'_>, hwnd: u32, index: i16
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_ulong)(thread, hwnd, index) }
 }
 
+#[link_section = ".text.os2.269"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWPTR(thread: &Thread<'_>, hwnd: u32, index: i16) -> *mut core::ffi::c_void {
+    if index == dcpu32_win_user::pmwin::QWP_PFNWP {
+        return unsafe { (DCPU32_PMWIN_QUEUE.query_window_proc)(hwnd) }
+            .map_or(core::ptr::null_mut(), |proc| proc as *mut core::ffi::c_void);
+    }
+    WINQUERYWINDOWULONG(thread, hwnd, index) as usize as *mut core::ffi::c_void
+}
+
+/// # Safety
+/// For QWP_PFNWP, a non-null value must be callable as a WindowProc.
+#[link_section = ".text.os2.270"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETWINDOWPTR(
+    thread: &Thread<'_>, hwnd: u32, index: i16, value: *const core::ffi::c_void,
+) -> u32 {
+    if index == dcpu32_win_user::pmwin::QWP_PFNWP {
+        if value.is_null() { return 0; }
+        let proc = unsafe { core::mem::transmute::<*const core::ffi::c_void, WindowProc>(value) };
+        return u32::from(WINSUBCLASSWINDOW(hwnd, Some(proc)).is_some());
+    }
+    let Ok(value) = u32::try_from(value as usize) else { return 0; };
+    WINSETWINDOWULONG(thread, hwnd, index, value)
+}
+
 #[link_section = ".text.os2.278"]
 #[no_mangle]
 pub extern "C" fn WINSETWINDOWBITS(thread: &Thread<'_>, hwnd: u32, index: i16, value: u32, mask: u32) -> u32 {
@@ -274,6 +300,16 @@ pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: 
     unsafe { (DCPU32_PMWIN_QUEUE.dispatch_message)(thread, anchor, message) }
 }
 
+/// # Safety
+/// Output must hold at least the number of bytes copied, up to the size of QueueInfo.
+#[link_section = ".text.os2.287"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYQUEUEINFO(
+    thread: &Thread<'_>, queue: u32, output: *mut dcpu32_win_user::pmwin::QueueInfo, bytes: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_queue_info)(thread, queue, output, bytes) }
+}
+
 #[link_section = ".text.os2.61"]
 #[no_mangle]
 pub extern "C" fn WINSENDMSG(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: usize, second: usize) -> usize {
@@ -287,6 +323,34 @@ pub extern "C" fn WINSENDDLGITEMMSG(
 ) -> usize {
     let child = WINWINDOWFROMID(thread, dialog, item);
     WINSENDMSG(thread, child, message, first, second)
+}
+
+/// # Safety
+/// For a nonzero count, points must refer to that many writable POINTL values.
+#[link_section = ".text.os2.130"]
+#[no_mangle]
+pub unsafe extern "C" fn WINMAPDLGPOINTS(
+    thread: &Thread<'_>, dialog: u32, points: *mut Point, count: u16, to_pixels: u32,
+) -> u32 {
+    if (count != 0 && points.is_null()) || WINISWINDOW(thread, 0, dialog) == 0 { return 0; }
+    if count == 0 { return 1; }
+
+    // The PM display's system font has an eight-pixel character cell.
+    let map = |point: &Point| {
+        let scale = |value: i32, numerator: i32, denominator: i32| {
+            (i32::from(value as i16) * numerator + denominator / 2) / denominator
+        };
+        let (x_num, x_den) = if to_pixels != 0 { (8, 4) } else { (4, 8) };
+        Point::new(scale(point.x, x_num, x_den), scale(point.y, 8, 8))
+    };
+    let points = unsafe { core::slice::from_raw_parts_mut(points, usize::from(count)) };
+    if points.iter().map(map).any(|point| i16::try_from(point.x).is_err() || i16::try_from(point.y).is_err()) {
+        return 0;
+    }
+    for point in points {
+        *point = map(point);
+    }
+    1
 }
 
 #[link_section = ".text.os2.133"]
