@@ -41,6 +41,13 @@ for opt in 0 2; do
     done
 done
 printf M > "$tmp/expected-memory"
+# Resolve memcpy before the probe pulls in the runtime for its exit syscall.
+DCPU32_RUNTIME="$tmp/runtime.o" "$rustc" --target dcpu32-unknown-none-elf --edition 2021 \
+    -C opt-level=2 -C panic=abort -C linker="$tools/dcpu32-ld" -C link-arg=-u -C link-arg=memcpy \
+    "$here/memcpy.rs" -o "$tmp/memcpy.elf"
+"$tools/dcpu32" run "$tmp/handler.bin" 60000 --user "$tmp/memcpy.elf" >"$tmp/stdout" 2>"$tmp/status"
+cmp "$tmp/expected-memory" "$tmp/stdout"
+grep -Eq 'Halted .*cause=0x1 ' "$tmp/status"
 for runtime in explicit selected; do
     set --
     if [ "$runtime" = explicit ]; then set -- -C link-arg="$tmp/runtime.o"; fi

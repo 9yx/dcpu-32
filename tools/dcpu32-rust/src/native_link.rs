@@ -121,7 +121,8 @@ pub fn link_files(inputs: &[Input], options: &LinkOptions, output: &Path) -> Res
                 let index = object.section_map.get(sym.shndx as usize).copied().flatten()?;
                 matches!(
                     (sym.name.as_str(), object.sections[index].name.as_str()),
-                    ("memset", ".text.memset") | ("memcmp" | "bcmp", ".text.memcmp")
+                    ("memcpy", ".text.memcpy") | ("memset", ".text.memset")
+                        | ("memcmp" | "bcmp", ".text.memcmp")
                 )
                 .then_some(sym.name.as_str())
             })

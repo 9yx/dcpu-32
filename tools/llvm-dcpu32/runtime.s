@@ -106,7 +106,7 @@ bcmp:
 .size memcmp, .-memcmp
 .size bcmp, .-bcmp
 
-.text
+.section .text.memcpy,"ax",@progbits
 .globl memmove
 .globl memcpy
 .type memmove,@function
@@ -198,6 +198,8 @@ memcpy:
     BNE C, ZERO, .Lcopy
 .Lcopy_done:
     RET
+.size memcpy, .-memcpy
+.size memmove, .-memmove
 
 .section .text.memset,"ax",@progbits
 .globl memset
