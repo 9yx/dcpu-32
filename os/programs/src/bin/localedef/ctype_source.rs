@@ -102,6 +102,7 @@ pub(super) fn parse<'a>(
         if defined & class.bit() != 0 { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
         defined |= class.bit();
         let mut previous_digit = None;
+        let mut hex_orders = [b"0123456789ABCDEFabcdef".iter(), b"0123456789abcdefABCDEF".iter()];
         parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
             let invalid = match class {
                 Class::Digit => {
@@ -111,7 +112,18 @@ pub(super) fn parse<'a>(
                     previous_digit = Some(u32::from(ch));
                     false
                 }
-                Class::Xdigit => !ch.is_ascii_hexdigit(),
+                Class::Xdigit if ch.is_ascii_hexdigit() => {
+                    // Either case group can come first. Always advance both candidates.
+                    let mut matches = false;
+                    for order in &mut hex_orders {
+                        matches |= order.any(|&byte| char::from(byte) == ch);
+                    }
+                    if !matches {
+                        return Err(Failure::Invalid(b"invalid LC_CTYPE xdigit sequence"));
+                    }
+                    false
+                }
+                Class::Xdigit => true,
                 Class::Blank => matches!(ch, '\n'..='\r'),
                 _ => false,
             };
