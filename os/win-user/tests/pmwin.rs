@@ -1,4 +1,30 @@
-use dcpu32_win_user::pmwin::{Message, PostStamp, Thread, PM_REMOVE};
+use dcpu32_win_user::{pmwin::{Message, PostStamp, RectL, Thread, PM_REMOVE}, Point};
+
+#[test]
+fn rects_use_signed_word_geometry_and_preserve_pm_empty_cases() {
+    let rect = RectL::new(10, 20, 30, 40);
+    let wide = RectL::new(65546, 65556, 65566, 65576);
+    let flat = RectL::new(5, 6, 5, 10);
+    let inverted = RectL::new(90, 100, 80, 40);
+    let partial = RectL::new(20, 30, 40, 50);
+    assert!(flat.equal(inverted));
+    assert!(rect.equal(wide));
+    assert!(wide.contains(Point::new(10, 20)));
+    assert!(!rect.contains(Point::new(30, 25)));
+    assert!(!rect.contains(Point::new(15, 40)));
+    assert_eq!(rect.offset(3, -4), RectL::new(13, 16, 33, 36));
+    assert_eq!(RectL::new(32767, 80000, 65537, -80000).offset(1, 0),
+        RectL::new(-32768, 14464, 2, -14464));
+    assert_eq!(rect.inflate(2, -3), RectL::new(8, 23, 32, 37));
+    assert_eq!(rect.intersection(RectL::new(30, 20, 35, 40)), RectL::EMPTY);
+    assert_eq!(wide.intersection(partial), RectL::new(20, 30, 30, 40));
+    assert_eq!(flat.union(inverted), inverted);
+    assert_eq!(wide.union(partial), RectL::new(10, 20, 40, 50));
+    assert_eq!(rect.subtract(wide), RectL::EMPTY);
+    assert_eq!(wide.subtract(RectL::new(5, 20, 20, 40)), RectL::new(20, 20, 30, 40));
+    assert_eq!(wide.subtract(partial), rect);
+    assert_eq!(flat.subtract(rect), flat);
+}
 
 #[test]
 fn queue_filter_preserves_order_and_handles_expire() {

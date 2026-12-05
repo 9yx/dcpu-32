@@ -4,6 +4,9 @@
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, Thread};
 use dcpu32_win_user::Point;
 
+#[path = "pmwin/rects.rs"]
+mod rects;
+
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;
 }

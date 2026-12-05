@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
-use dcpu32_win_user::pmwin::{Message, PostStamp, Thread, PM_REMOVE};
+use dcpu32_win_user::pmwin::{Message, PostStamp, RectL, Thread, PM_REMOVE};
 use dcpu32_win_user::Point;
 
 dcpu32_programs::entry!(run);
@@ -65,6 +65,84 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(destroy(&mut thread, queue) == 1);
     expect!(post(&mut thread, queue, 0x401, 0, 0, &stamp) == 0);
     expect!(terminate(&mut thread, anchor) == 1);
+    check_rects(entry, anchor)?;
+    Ok(())
+}
+
+fn check_rects(
+    entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>, anchor: u32,
+) -> Result<(), u32> {
+    type Combine = unsafe extern "C" fn(u32, *mut RectL, *const RectL, *const RectL) -> u32;
+    type Adjust = extern "C" fn(u32, &mut RectL, i32, i32) -> u32;
+    let clear: extern "C" fn(u32, &mut RectL) -> u32 =
+        unsafe { core::mem::transmute(entry(159, b"WINSETRECTEMPTY")?) };
+    let set: extern "C" fn(u32, &mut RectL, i32, i32, i32, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(160, b"WINSETRECT")?) };
+    let copy: unsafe extern "C" fn(u32, *mut RectL, *const RectL) -> u32 =
+        unsafe { core::mem::transmute(entry(161, b"WINCOPYRECT")?) };
+    let empty: extern "C" fn(u32, &RectL) -> u32 =
+        unsafe { core::mem::transmute(entry(162, b"WINISRECTEMPTY")?) };
+    let equal: extern "C" fn(u32, &RectL, &RectL) -> u32 =
+        unsafe { core::mem::transmute(entry(163, b"WINEQUALRECT")?) };
+    let contains: extern "C" fn(u32, &RectL, &Point) -> u32 =
+        unsafe { core::mem::transmute(entry(164, b"WINPTINRECT")?) };
+    let offset: Adjust = unsafe { core::mem::transmute(entry(165, b"WINOFFSETRECT")?) };
+    let inflate: Adjust = unsafe { core::mem::transmute(entry(166, b"WININFLATERECT")?) };
+    let intersect: Combine = unsafe { core::mem::transmute(entry(167, b"WININTERSECTRECT")?) };
+    let union: Combine = unsafe { core::mem::transmute(entry(168, b"WINUNIONRECT")?) };
+    let subtract: Combine = unsafe { core::mem::transmute(entry(169, b"WINSUBTRACTRECT")?) };
+    let make_rect: extern "C" fn(u32, &mut RectL) -> u32 =
+        unsafe { core::mem::transmute(entry(170, b"WINMAKERECT")?) };
+    let make_points: unsafe extern "C" fn(u32, *mut Point, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(171, b"WINMAKEPOINTS")?) };
+
+    let mut rect = RectL::EMPTY;
+    if set(anchor, &mut rect, -3, 4, 50, 21) != 1
+        || rect != RectL::new(-3, 4, 50, 21)
+        || contains(anchor, &rect, &Point::new(-3, 4)) != 1
+        || contains(anchor, &rect, &Point::new(50, 4)) != 0
+        || empty(anchor, &rect) != 0
+    {
+        return Err(160);
+    }
+    let initial = RectL::new(10, 20, 30, 40);
+    if unsafe { copy(anchor, &mut rect, &initial) } != 1
+        || offset(anchor, &mut rect, 3, -4) != 1
+        || rect != RectL::new(13, 16, 33, 36)
+        || inflate(anchor, &mut rect, 2, -3) != 1
+        || rect != RectL::new(11, 19, 35, 33)
+    {
+        return Err(165);
+    }
+    let partial = RectL::new(20, 30, 40, 50);
+    let flat = RectL::new(5, 6, 5, 10);
+    if unsafe { intersect(anchor, &mut rect, &initial, &partial) } != 1
+        || rect != RectL::new(20, 30, 30, 40)
+        || unsafe { intersect(anchor, &mut rect, &initial, &flat) } != 0
+        || rect != RectL::EMPTY
+        || equal(anchor, &rect, &flat) != 1
+        || unsafe { union(anchor, &mut rect, &initial, core::ptr::null()) } != 1
+        || rect != initial
+    {
+        return Err(167);
+    }
+    let alias = core::ptr::addr_of_mut!(rect);
+    if unsafe { subtract(anchor, alias, alias, &RectL::new(5, 20, 20, 40)) } != 1
+        || rect != RectL::new(20, 20, 30, 40)
+        || clear(anchor, &mut rect) != 1
+        || rect != RectL::EMPTY
+    {
+        return Err(169);
+    }
+    rect = RectL::new(65546, 65556, 65566, 65576);
+    let mut points = [Point::new(65546, -65556), Point::new(65566, 65576), Point::new(88, 99)];
+    if make_rect(anchor, &mut rect) != 1
+        || rect != initial
+        || unsafe { make_points(anchor, points.as_mut_ptr(), 2) } != 1
+        || points != [Point::new(10, -20), Point::new(30, 40), Point::new(88, 99)]
+    {
+        return Err(170);
+    }
     Ok(())
 }
 
