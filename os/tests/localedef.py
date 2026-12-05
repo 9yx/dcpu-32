@@ -12,6 +12,8 @@ bins = Path(binaries)
 
 script = b"""set -e
 localedef -i /collation /tmp/custom
+if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
+if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
 localedef -i /number /tmp/custom
 mkdir /tmp/custom/LC_MESSAGES
 if localedef -i /combined /tmp/custom; then exit 164; else case $? in 4) ;; *) exit 165;; esac; fi
@@ -135,7 +137,7 @@ if localedef -f /charmap -i /undefined-symbol /tmp/symbolic; then exit 102; fi
 if localedef -f /charmap-duplicate -i /symbolic /tmp/symbolic; then exit 104; fi
 if localedef -f /charmap-overflow -i /symbolic /tmp/symbolic; then exit 105; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
-localedef -u UTF-8 -f /charmap-unicode-utf8 /tmp/symbolic </numeric-long
+localedef -u UTF-8 -f /charmap-unicode-utf8 -- /tmp/symbolic </numeric-long
 if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-incomplete /tmp/symbolic; then exit 171; else case $? in 4) ;; *) exit 172;; esac; fi
 if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-absent /tmp/symbolic; then exit 173; else case $? in 4) ;; *) exit 174;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
@@ -173,9 +175,9 @@ LC_ALL=C sh /named-shell
 unlink /tmp/classes-copy/LC_CTYPE
 if localedef -f /charmap-classes -i /classes-warning /tmp/classes; then exit 152; else case $? in 4) ;; *) exit 153;; esac; fi
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
-if localedef -c -f /charmap-classes -i /classes-warning /tmp/classes; then exit 154; else case $? in 1) ;; *) exit 155;; esac; fi
+if localedef -cf /charmap-classes -i /classes-warning /tmp/classes; then exit 154; else case $? in 1) ;; *) exit 155;; esac; fi
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
-if localedef -c -i /collation-warning /tmp/custom 2>/dev/null; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
+if localedef -ci/collation-warning /tmp/custom 2>/dev/null; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 unlink /tmp/width/LC_CTYPE
 unlink /tmp/width-cp1251/LC_CTYPE
@@ -192,6 +194,8 @@ echo localedef-ok
 """
 expected = b"""$ sh /checks
 LC_COLLATE
+localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
+localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 LC_NUMERIC
 localedef: /tmp/custom: cannot install locale category
 decimal_point=","

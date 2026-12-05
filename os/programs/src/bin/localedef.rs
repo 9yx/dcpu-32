@@ -34,6 +34,7 @@ use dcpu32_user::{
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, write_time_record,
         write_width_record, classes::write_class_record, collation::{COLLATE_CATEGORY, write_record as write_collation},
     },
+    options::{self, Cursor, Outcome},
     read,
     regex::{Regex, Syntax},
 };
@@ -46,37 +47,29 @@ static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Al
 const NAME: &[u8] = b"localedef";
 
 fn run(start: &Startup<'_>) -> i32 {
-    let mut args = start.operands().peekable();
+    let args: Vec<_> = start.operands().collect();
+    let argument = |index: usize| args.get(index - 1).copied();
+    let mut index = 1;
+    let mut cursor = Cursor::Next;
     let mut input_path = None;
     let mut charmap = None;
     let mut target_codeset = None;
     let mut allow_warnings = false;
-    while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && *argument != b"-") {
-        if option == b"--" {
-            break;
-        }
-        if option == b"-c" {
-            allow_warnings = true;
-            continue;
-        }
-        let (&kind, attached) = match option[1..].split_first() {
-            Some(parts) => parts,
-            None => return usage(),
-        };
-        let value = if attached.is_empty() { args.next() } else { Some(attached) };
-        let slot = match kind {
-            b'i' => &mut input_path,
-            b'f' => &mut charmap,
-            b'u' => &mut target_codeset,
+    loop {
+        let step = options::scan(b"ci:f:u:", index, cursor, argument);
+        index = step.index;
+        cursor = step.cursor;
+        match step.outcome {
+            Outcome::Found(b'c', None) => allow_warnings = true,
+            Outcome::Found(b'i', value @ Some(_)) if input_path.is_none() => input_path = value,
+            Outcome::Found(b'f', value @ Some(_)) if charmap.is_none() => charmap = value,
+            Outcome::Found(b'u', value @ Some(_)) if target_codeset.is_none() => target_codeset = value,
+            Outcome::End => break,
             _ => return usage(),
-        };
-        if value.is_none() || slot.is_some() {
-            return usage();
         }
-        *slot = value;
     }
-    let Some(destination) = args.next() else { return usage() };
-    if args.next().is_some() || destination.is_empty() {
+    let Some(destination) = argument(index) else { return usage() };
+    if argument(index + 1).is_some() || destination.is_empty() {
         return usage();
     }
 
