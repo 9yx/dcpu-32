@@ -2,7 +2,7 @@
 #![no_main]
 
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
-use dcpu32_win_user::pmwin::{Message, PostStamp, RectL, Thread, PM_REMOVE};
+use dcpu32_win_user::pmwin::{Message, PostStamp, RectL, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::Point;
 
 dcpu32_programs::entry!(run);
@@ -28,6 +28,10 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         unsafe { core::mem::transmute(entry(71, b"WINQUERYMSGPOS")?) };
     let query_time: extern "C" fn(&Thread<'_>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(72, b"WINQUERYMSGTIME")?) };
+    let get: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
+    let wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(67, b"WINWAITMSG")?) };
 
     let mut storage = [Message::default(); 2];
     let mut thread = Thread::new(&mut storage);
@@ -54,16 +58,47 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(terminate(&mut thread, anchor) == 1);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x402, 0x401, PM_REMOVE) == 0);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x402, 0x402, 0) == 1);
-    expect!(query_time(&thread, anchor) == 42);
+    expect!(query_time(&thread, anchor) == message.time);
     expect!(query_pos(&thread, anchor, Some(&mut point)) == 1);
-    expect!(point == Point::new(-3, 7));
+    expect!(point == Point::new(message.x, message.y));
+    expect!(message.window == 0 && message.id == 0x402 && message.param1 == 3 && message.param2 == 4);
+    let peeked = message;
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x402, 0x402, PM_REMOVE) == 1);
-    expect!(message == (Message { window: 0, id: 0x402, param1: 3, param2: 4, time: 42, x: -3, y: 7 }));
+    expect!(message == peeked);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 1);
     expect!(message.id == 0x401);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);
+
+    expect!(post(&mut thread, queue, 0x480, 1, 0, &stamp) == 1);
+    expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x480, 0x480, 0) == 1);
+    let old_time = message.time;
+    expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x500, 0x500, 0) == 0);
+    let (release_read, release_write) = dcpu32_user::pipe().map_err(|_| line!())?;
+    let child = dcpu32_user::fork().map_err(|_| line!())?;
+    if child == 0 {
+        let mut unused = [];
+        let mut sender = Thread::new(&mut unused);
+        let delay = dcpu32_user::time::Timespec::new(0, 10_000_000);
+        let sent = dcpu32_user::close(release_write).is_ok()
+            && dcpu32_user::time::nanosleep(delay, None).is_ok()
+            && post(&mut sender, queue, 0x480, 2, 0, &stamp) == 1;
+        let passed = sent && dcpu32_user::read(release_read, &mut [0]) == Ok(1)
+            && post(&mut sender, queue, 0x480, 3, 0, &stamp) == 0;
+        dcpu32_user::exit(i32::from(!passed));
+    }
+    expect!(dcpu32_user::close(release_read).is_ok());
+    expect!(wait(&mut thread, anchor, 0x480, 0x480) == 1);
+    expect!(query_time(&thread, anchor).wrapping_sub(old_time) >= 1);
+    expect!(get(&mut thread, anchor, Some(&mut message), 0, 0, 0) == 1 && message.param1 == 1);
+    expect!(get(&mut thread, anchor, Some(&mut message), 0, 0, 0) == 1 && message.param1 == 2);
+    expect!(post(&mut thread, queue, WM_QUIT as u16, 9, 0, &stamp) == 1);
+    expect!(get(&mut thread, anchor, Some(&mut message), 0, 0, 0) == 0);
+    expect!(message.window == 0 && message.id == WM_QUIT && message.param1 == 9);
     expect!(destroy(&mut thread, queue) == 1);
     expect!(post(&mut thread, queue, 0x401, 0, 0, &stamp) == 0);
+    expect!(dcpu32_user::write(release_write, &[1]) == Ok(1));
+    expect!(dcpu32_user::close(release_write).is_ok());
+    expect!(dcpu32_user::waitpid(child, 0) == Ok((child, 0)));
     expect!(terminate(&mut thread, anchor) == 1);
     check_rects(entry, anchor)?;
     Ok(())

@@ -63,3 +63,18 @@ pub extern "C" fn WINQUERYMSGPOS(thread: &Thread<'_>, anchor: u32, output: Optio
 pub extern "C" fn WINQUERYMSGTIME(thread: &Thread<'_>, anchor: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_time)(thread, anchor) }
 }
+
+#[link_section = ".text.os2.65"]
+#[no_mangle]
+pub extern "C" fn WINGETMSG(
+    thread: &mut Thread<'_>, anchor: u32, output: Option<&mut Message>,
+    window: u32, first: u16, last: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get)(thread, anchor, output, window, first, last) }
+}
+
+#[link_section = ".text.os2.67"]
+#[no_mangle]
+pub extern "C" fn WINWAITMSG(thread: &mut Thread<'_>, anchor: u32, first: u16, last: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.wait)(thread, anchor, first, last) }
+}

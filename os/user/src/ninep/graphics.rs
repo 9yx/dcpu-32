@@ -11,7 +11,7 @@ use super::{
     devices::{decimal_id, DeviceNode}, font_session::FontSession, gre_segments::GreSegments, message_control::MessageControl,
     viewer_control::{chain_change, ViewerControl},
     window_find::WindowFind,
-    DirectoryEntry, Qid, StandardDevices, Tree, USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV,
+    pm_queue, DirectoryEntry, Qid, StandardDevices, Tree, PM_QUEUE_RDEV, USER_CAPTURE_RDEV, USER_CARET_BLINK_RDEV,
     USER_EVENT_RDEV, USER_KEYBOARD_RDEV, USER_SEND_RDEV,
 };
 use crate::{
@@ -434,6 +434,7 @@ pub struct GraphicsExport<'a, D> {
     windows: SessionWindows,
     window_find: WindowFind,
     events: SessionMessages,
+    pm_queues: pm_queue::Queues,
     input: SessionDeviceInput,
     physical_keyboard: PhysicalKeyboard,
     modifier_scans: [u8; 2],
@@ -657,6 +658,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             windows: SessionWindows::new(),
             window_find: WindowFind::new(),
             events: SessionMessages::new(),
+            pm_queues: pm_queue::Queues::new(),
             input: SessionDeviceInput::new(),
             pointer: [0; 2],
             routed_pointer: [0; 2],
@@ -895,6 +897,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.writer_process = None;
         }
         self.events.reset_process(process);
+        self.pm_queues.reset_process(process);
         self.input.retain(|input, offered| input.process() != process
             && (offered || restored_modal.is_none_or(|(owner, _)| owner == input.process())));
         self.calls.reset_process(process);
@@ -1291,6 +1294,9 @@ pub enum GraphicsNode {
     UserEvent,
     EventRead { process: u32, lease: u32 },
     EventPost { process: u32, registration: Option<u32> },
+    PmQueue,
+    PmQueueOwner(u32),
+    PmQueuePost,
     UserKeyboard,
     UserKeyboardState,
     UserInput,
@@ -1382,6 +1388,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"usercapture" => Ok(GraphicsNode::WindowCapture),
             b"userfind" => Ok(GraphicsNode::FindWindow),
             b"userevent" => Ok(GraphicsNode::UserEvent),
+            b"pmqueue" => Ok(GraphicsNode::PmQueue),
             b"userkbd" => Ok(GraphicsNode::UserKeyboard),
             b"userkbdstate" => Ok(GraphicsNode::UserKeyboardState),
             b"userinput" => Ok(GraphicsNode::UserInput),
@@ -1421,6 +1428,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Speaker => 17,
             GraphicsNode::VirtioInput => 50,
             GraphicsNode::Audio => 51,
+            GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => 52,
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
             GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
             GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
@@ -1492,6 +1500,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::UserTimer => S_IFCHR | 0o444,
             GraphicsNode::TimerControl | GraphicsNode::TimerUpdate { .. } => S_IFCHR | 0o666,
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => S_IFCHR | 0o666,
+            GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => S_IFCHR | 0o666,
             GraphicsNode::UserKeyboard | GraphicsNode::InputRead { keys_only: true, .. } | GraphicsNode::KeyWrite(_) => S_IFCHR | 0o666,
             GraphicsNode::UserInput | GraphicsNode::UserKeyboardState | GraphicsNode::InputRead { keys_only: false, .. } => S_IFCHR | 0o444,
             GraphicsNode::UserPointer | GraphicsNode::PointerWrite { .. } => S_IFCHR | 0o666,
@@ -1506,6 +1515,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         stat.st_rdev = match node {
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => USER_EVENT_RDEV,
+            GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => PM_QUEUE_RDEV,
             GraphicsNode::UserKeyboard | GraphicsNode::UserInput | GraphicsNode::InputRead { .. } | GraphicsNode::KeyWrite(_) => USER_KEYBOARD_RDEV,
             GraphicsNode::UserSend | GraphicsNode::SentRead { .. } | GraphicsNode::SentReply { .. } | GraphicsNode::SentCall(_) => USER_SEND_RDEV,
             GraphicsNode::CaretBlinkTime | GraphicsNode::CaretBlinkWatch(..) => USER_CARET_BLINK_RDEV,
@@ -1533,6 +1543,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         let mut stat = self.stat(node);
         stat.st_size = match io_node {
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle)?,
             GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
             GraphicsNode::CaretBlinkWatch(revision, owner) => {
                 i64::from(revision != self.caret_blink_revision || owner != self.windows.caret())
@@ -1638,6 +1649,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             | GraphicsNode::WindowFocus | GraphicsNode::WindowCapture | GraphicsNode::CaptureWatch(_) | GraphicsNode::InputOwnerExchange { .. } | GraphicsNode::UpdateInputOwner { .. } => Err(EACCES),
             GraphicsNode::FindWindow | GraphicsNode::FindWindowOpen(_) | GraphicsNode::FindWindowClasses(_) => Err(EACCES),
             GraphicsNode::UserEvent | GraphicsNode::EventRead { .. } | GraphicsNode::EventPost { .. } => Err(EACCES),
+            GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => Err(EACCES),
             GraphicsNode::UserKeyboardState if flags == O_RDONLY => Ok(()),
             GraphicsNode::UserKeyboard | GraphicsNode::UserKeyboardState | GraphicsNode::UserInput | GraphicsNode::InputRead { .. } | GraphicsNode::KeyWrite(_) => Err(EACCES),
             GraphicsNode::UserPointer if flags == O_RDONLY => Ok(()),
@@ -1659,6 +1671,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
         match node {
+            GraphicsNode::PmQueue => {
+                if process == 0 { return Err(EPERM); }
+                return match flags {
+                    O_RDWR => self.pm_queues.open(process).map(GraphicsNode::PmQueueOwner),
+                    O_WRONLY => Ok(GraphicsNode::PmQueuePost),
+                    _ => Err(EACCES),
+                };
+            }
             GraphicsNode::SysmemControl(usage) if flags == O_RDWR => {
                 let scanout = usage == crate::sysmem::HGC_SCANOUT;
                 if usage == crate::sysmem::GPU_SCANOUT && self.color_lease.is_some() { return Err(EBUSY); }
@@ -1898,6 +1918,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.read(handle, output),
             GraphicsNode::VirtioInput => self.input_events.ok_or(ENOENT)?(output),
             GraphicsNode::SysmemLease { id, .. } => self.standard.sysmem()?.info(id, offset, output),
             GraphicsNode::GreSegmentAllocation(id) => self.gre_segment_storage()?.read_control(id, offset, output),
@@ -2238,6 +2259,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     }
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
+        match node {
+            GraphicsNode::PmQueueOwner(handle) => return self.pm_queues.request(handle, bytes),
+            GraphicsNode::PmQueuePost => {
+                let stamp = self.message_stamp()?;
+                let y = self.pointer_clip.bottom - 1 - stamp.position[1];
+                return self.pm_queues.post(bytes, (stamp.time_us / 1000) as u32, stamp.position[0], y);
+            }
+            _ => (),
+        }
         if node == GraphicsNode::Audio { return self.audio_output.ok_or(ENOENT)?(bytes); }
         if let GraphicsNode::Standard(DeviceNode::SysmemLease(id)) = node {
             use crate::sysmem;
@@ -3214,6 +3244,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn close(&mut self, node: Self::Node) {
         match node {
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.close(handle),
             GraphicsNode::SysmemLease { id, .. } => {
                 if self.color_lease == Some(id) {
                     self.color.as_mut().unwrap().release();
@@ -3392,6 +3423,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::WindowCapture, b"usercapture")),
             Some((GraphicsNode::FindWindow, b"userfind")),
             Some((GraphicsNode::UserEvent, b"userevent")),
+            Some((GraphicsNode::PmQueue, b"pmqueue")),
             Some((GraphicsNode::UserKeyboard, b"userkbd")),
             Some((GraphicsNode::UserKeyboardState, b"userkbdstate")),
             Some((GraphicsNode::UserInput, b"userinput")),
@@ -5011,6 +5043,43 @@ mod tests {
         let mut result = [0; USER_RESULT_BYTES];
         assert_eq!(export.read(send, USER_MESSAGE_BYTES as u64, &mut result), Ok(result.len()));
         assert_eq!(&result, &response[4..]);
+    }
+
+    #[test]
+    fn pmqueue_posts_cross_processes_and_report_selected_readiness() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        assert_eq!(export.stat(node).st_rdev, PM_QUEUE_RDEV);
+        assert_eq!(export.open_io(node, O_RDWR, 0).err(), Some(EPERM));
+        let receiver = export.open_io(node, O_RDWR, 10).unwrap();
+        let sender = export.open_io(node, O_WRONLY, 20).unwrap();
+        assert_eq!(export.write(receiver, 0, &pm_queue::bind(5, 1)), Ok(8));
+        let mut handle = [0; 4];
+        assert_eq!(export.read(receiver, 0, &mut handle), Ok(4));
+        let handle = u32::from_le_bytes(handle);
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, 0);
+        export.enqueue_hardware_pointer(14, 22, 0, 0).unwrap();
+        let payload = pm_queue::post(handle, 0x401, 2, 3);
+        assert_eq!(export.write(sender, 0, &payload), Ok(payload.len()));
+        assert_eq!(export.write(receiver, 0, &pm_queue::select(0x402, 0x402, pm_queue::GET)), Ok(8));
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, 0);
+        assert_eq!(export.write(receiver, 0, &pm_queue::select(0x401, 0x401, pm_queue::GET)), Ok(8));
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, pm_queue::MESSAGE_BYTES as i64);
+        let mut bytes = [0; pm_queue::MESSAGE_BYTES];
+        assert_eq!(export.read(receiver, 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(pm_queue::Message::from_bytes(bytes), pm_queue::Message {
+            window: 0, id: 0x401, first: 2, second: 3, time: 42, x: 14, y: HGC_HEIGHT as i32 - 23,
+        });
+        assert_eq!(export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::DESTROY)), Ok(8));
+        assert_eq!(export.stat_open(node, receiver).err(), Some(EBADF));
+        assert_eq!(export.write(sender, 0, &payload), Err(ENOENT));
     }
 
     #[test]

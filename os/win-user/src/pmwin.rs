@@ -6,6 +6,7 @@ mod rect;
 pub use rect::RectL;
 
 pub const PM_REMOVE: u32 = 1;
+pub const WM_QUIT: u32 = 0x002a;
 const DEFAULT_QUEUE_SIZE: usize = 10;
 
 #[repr(C)]
@@ -28,6 +29,20 @@ pub struct PostStamp {
     pub y: i32,
 }
 
+/// Open description that owns a session queue. The close port releases it on drop.
+pub struct QueueLease {
+    pub handle: u32,
+    pub descriptor: i32,
+    pub owner: (u32, u32),
+    pub close: fn(i32) -> Result<(), u32>,
+}
+
+impl Drop for QueueLease {
+    fn drop(&mut self) {
+        let _ = (self.close)(self.descriptor);
+    }
+}
+
 /// A presentation thread supplies its message storage. Handles belong to this context.
 pub struct Thread<'a> {
     messages: &'a mut [Message],
@@ -37,13 +52,14 @@ pub struct Thread<'a> {
     capacity: usize,
     len: usize,
     last_message: PostStamp,
+    lease: Option<QueueLease>,
 }
 
 impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
             messages, last_handle: 0, anchor: 0, queue: 0,
-            capacity: 0, len: 0, last_message: PostStamp::default(),
+            capacity: 0, len: 0, last_message: PostStamp::default(), lease: None,
         }
     }
 
@@ -68,7 +84,7 @@ impl<'a> Thread<'a> {
     }
 
     pub fn create_queue(&mut self, anchor: u32, count: i32) -> u32 {
-        if anchor == 0 || anchor != self.anchor || self.queue != 0 || !(0..=i32::from(i16::MAX)).contains(&count) {
+        if !self.can_create_queue(anchor, count) {
             return 0;
         }
         let capacity = if count == 0 { DEFAULT_QUEUE_SIZE } else { count as usize };
@@ -82,12 +98,37 @@ impl<'a> Thread<'a> {
         queue
     }
 
+    pub fn can_create_queue(&self, anchor: u32, count: i32) -> bool {
+        anchor != 0 && anchor == self.anchor && self.queue == 0 && (0..=i32::from(i16::MAX)).contains(&count)
+    }
+
+    pub fn bind_queue(&mut self, lease: QueueLease) -> u32 {
+        if self.anchor == 0 || self.queue != 0 || lease.handle == 0 {
+            return 0;
+        }
+        self.queue = lease.handle;
+        self.lease = Some(lease);
+        self.last_message = PostStamp::default();
+        self.queue
+    }
+
+    pub fn descriptor(&self, anchor: u32, owner: (u32, u32)) -> Option<i32> {
+        self.lease.as_ref().filter(|lease| anchor == self.anchor && owner == lease.owner)
+            .map(|lease| lease.descriptor)
+    }
+
+    pub fn descriptor_by_queue(&self, queue: u32, owner: (u32, u32)) -> Option<i32> {
+        self.lease.as_ref().filter(|lease| queue == self.queue && owner == lease.owner)
+            .map(|lease| lease.descriptor)
+    }
+
     pub fn destroy_queue(&mut self, queue: u32) -> bool {
         if queue == 0 || queue != self.queue {
             return false;
         }
         self.queue = 0;
         self.len = 0;
+        self.lease = None;
         true
     }
 
@@ -115,7 +156,7 @@ impl<'a> Thread<'a> {
             }
         })?;
         let message = self.messages[index];
-        self.last_message = PostStamp { time: message.time, x: message.x, y: message.y };
+        self.record_message(message);
         if flags & PM_REMOVE != 0 {
             self.messages.copy_within(index + 1..self.len, index);
             self.len -= 1;
@@ -125,6 +166,10 @@ impl<'a> Thread<'a> {
 
     pub fn last_message(&self, anchor: u32) -> Option<PostStamp> {
         (self.queue != 0 && anchor == self.anchor).then_some(self.last_message)
+    }
+
+    pub fn record_message(&mut self, message: Message) {
+        self.last_message = PostStamp { time: message.time, x: message.x, y: message.y };
     }
 }
 
@@ -139,4 +184,6 @@ pub struct QueueApi {
     pub peek: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16, u32) -> u32,
     pub query_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32,
     pub query_time: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub get: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32,
+    pub wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32,
 }
