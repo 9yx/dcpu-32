@@ -1,13 +1,42 @@
-//! Monetary formatting for the guest C/POSIX locale.
+//! Locale-aware monetary formatting.
+use core::ffi::CStr;
 use crate::{
-    format::{Field, Output},
+    format::{group_count, write_digit_groups, Field, NumericLocale, Output, POSIX_NUMERIC, RUSSIAN_NUMERIC},
     printf::with_fixed_decimal,
     E2BIG, EINVAL,
+};
+
+pub(crate) struct MonetaryLocale {
+    pub numeric: &'static NumericLocale,
+    pub currency: &'static CStr,
+    pub international: &'static CStr,
+    pub negative_sign: &'static CStr,
+    pub fraction: u8,
+}
+
+pub(crate) static POSIX_MONETARY: MonetaryLocale = MonetaryLocale {
+    numeric: &POSIX_NUMERIC,
+    currency: c"",
+    international: c"",
+    negative_sign: c"",
+    fraction: 2,
+};
+
+// Currency and decimal data from CLDR 48. Currency follows the amount.
+pub(crate) static RUSSIAN_MONETARY: MonetaryLocale = MonetaryLocale {
+    numeric: &RUSSIAN_NUMERIC,
+    currency: c"₽",
+    international: c"RUB ",
+    negative_sign: c"-",
+    fraction: 2,
 };
 
 struct Spec {
     fill: u8,
     parentheses: bool,
+    grouped: bool,
+    currency: bool,
+    international: bool,
     left: bool,
     width: usize,
     integer: Option<usize>,
@@ -33,9 +62,12 @@ fn number(input: &mut &[u8]) -> Result<Option<usize>, u32> {
 }
 
 impl Spec {
-    fn parse(input: &mut &[u8]) -> Result<Self, u32> {
+    fn parse(input: &mut &[u8], locale: &MonetaryLocale) -> Result<Self, u32> {
         let mut fill = b' ';
         let mut parentheses = false;
+        let mut plus = false;
+        let mut grouped = true;
+        let mut currency = true;
         let mut left = false;
         while let Some((&byte, rest)) = input.split_first() {
             match byte {
@@ -45,10 +77,12 @@ impl Spec {
                     *input = rest;
                     continue;
                 }
-                b'+' => return Err(EINVAL), // C locale has two empty sign strings.
-                b'(' => parentheses = true,
+                b'+' if !parentheses && !locale.currency.is_empty() => plus = true,
+                b'(' if !plus => parentheses = true,
+                b'+' | b'(' => return Err(EINVAL),
                 b'-' => left = true,
-                b'^' | b'!' => (), // No grouping or currency symbol in this locale.
+                b'^' => grouped = false,
+                b'!' => currency = false,
                 _ => break,
             }
             *input = rest;
@@ -64,7 +98,7 @@ impl Spec {
             *input = rest;
             number(input)?.ok_or(EINVAL)?
         } else {
-            2
+            usize::from(locale.fraction)
         };
         let (&kind, rest) = input.split_first().ok_or(EINVAL)?;
         if !matches!(kind, b'n' | b'i') {
@@ -74,6 +108,9 @@ impl Spec {
         Ok(Self {
             fill,
             parentheses,
+            grouped,
+            currency,
+            international: kind == b'i',
             left,
             width,
             integer,
@@ -81,35 +118,63 @@ impl Spec {
         })
     }
 
-    fn amount(self, value: f64, output: &mut impl Output<Error = u32>) -> Result<(), u32> {
+    fn amount(self, value: f64, locale: &MonetaryLocale, output: &mut impl Output<Error = u32>) -> Result<(), u32> {
+        let negative_sign = if locale.negative_sign.is_empty() { b"-" } else { locale.negative_sign.to_bytes() };
         let (prefix, suffix): (&[u8], &[u8]) = match (value.is_sign_negative(), self.parentheses) {
             (true, true) => (b"(", b")"),
-            (true, false) => (b"-", b""),
+            (true, false) => (negative_sign, b""),
             (false, true) if self.integer.is_some() => (b" ", b" "),
             (false, false) if self.integer.is_some() => (b" ", b""),
             _ => (b"", b""),
         };
-        let field = Field {
-            width: self.width,
-            left: self.left,
-            ..Field::default()
+        let (currency, separator) = if !self.currency {
+            (b"".as_slice(), b"".as_slice())
+        } else if self.international {
+            match locale.international.to_bytes().split_last() {
+                Some((fourth, code)) => (code, core::slice::from_ref(fourth)),
+                None => (b"".as_slice(), b"".as_slice()),
+            }
+        } else {
+            let symbol = locale.currency.to_bytes();
+            (symbol, if symbol.is_empty() { b"".as_slice() } else { b" ".as_slice() })
         };
+        let field = Field { width: self.width, left: self.left, ..Field::default() };
+        let interval = locale.numeric.grouping.to_bytes().first().copied()
+            .filter(|_| self.grouped && value.is_finite()).map(usize::from);
+        let thousands = locale.numeric.thousands.to_bytes();
+        let radix = locale.numeric.radix.to_bytes();
         let mut render = |digits: &[u8], zeros: usize| {
-            let places = digits
-                .iter()
-                .position(|&byte| byte == b'.')
-                .unwrap_or(digits.len());
-            let fill = self.integer.unwrap_or(0).saturating_sub(places);
-            let length = digits
-                .len()
-                .checked_add(zeros)
-                .and_then(|n| n.checked_add(fill))
-                .and_then(|n| n.checked_add(suffix.len()))
-                .ok_or(E2BIG)?;
+            let point = digits.iter().position(|&byte| byte == b'.');
+            let places = point.unwrap_or(digits.len());
+            let precision = self.integer.unwrap_or(0);
+            let separators = interval.map_or(0, |every| group_count(places, every));
+            let missing_separators = interval.map_or(0, |every| group_count(precision, every))
+                .saturating_sub(separators);
+            let fill = precision.saturating_sub(places).checked_add(missing_separators).ok_or(E2BIG)?;
+            let length = [
+                places, separators.checked_mul(thousands.len()).ok_or(E2BIG)?, fill,
+                point.map_or(0, |point| radix.len() + digits.len() - point - 1),
+                zeros, separator.len(), currency.len(), suffix.len(),
+            ].into_iter().try_fold(0usize, |total, length| total.checked_add(length).ok_or(E2BIG))?;
             field.render(prefix, length, false, output, |output| {
                 output.repeat(self.fill, fill)?;
-                output.bytes(digits)?;
+                let integer = &digits[..places];
+                if let Some(every) = interval {
+                    write_digit_groups::<u32>(integer, every, |group, more| {
+                        output.bytes(group)?;
+                        if more { output.bytes(thousands)?; }
+                        Ok(())
+                    })?;
+                } else {
+                    output.bytes(integer)?;
+                }
+                if let Some(point) = point {
+                    output.bytes(radix)?;
+                    output.bytes(&digits[point + 1..])?;
+                }
                 output.repeat(b'0', zeros)?;
+                output.bytes(separator)?;
+                output.bytes(currency)?;
                 output.bytes(suffix)
             })
         };
@@ -125,6 +190,7 @@ impl Spec {
 
 pub(crate) fn format(
     mut format: &[u8],
+    locale: &MonetaryLocale,
     mut argument: impl FnMut() -> f64,
     output: &mut impl Output<Error = u32>,
 ) -> Result<(), u32> {
@@ -141,7 +207,7 @@ pub(crate) fn format(
                 format = rest;
             } else {
                 format = rest;
-                Spec::parse(&mut format)?.amount(argument(), output)?;
+                Spec::parse(&mut format, locale)?.amount(argument(), locale, output)?;
             }
         }
     }
@@ -160,6 +226,7 @@ mod tests {
         let mut written = 0;
         format(
             b"%=x#3.0n%%%(#3.0i",
+            &POSIX_MONETARY,
             || next.next().unwrap(),
             &mut |part: &[u8]| {
                 let end = written + part.len();

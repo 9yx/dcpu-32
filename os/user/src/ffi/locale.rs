@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
+use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
+
 pub const LC_CTYPE: c_int = 0;
 pub const LC_NUMERIC: c_int = 1;
 pub const LC_TIME: c_int = 2;
@@ -128,13 +130,43 @@ const POSIX_CONVENTIONS: Lconv = Lconv {
     int_n_sign_posn: c_char::MAX,
 };
 
-static mut CONVENTIONS: Lconv = POSIX_CONVENTIONS;
-static mut RUSSIAN_CONVENTIONS: Lconv = Lconv {
-    decimal_point: RUSSIAN_NUMERIC.radix.as_ptr().cast_mut(),
-    thousands_sep: RUSSIAN_NUMERIC.thousands.as_ptr().cast_mut(),
-    grouping: RUSSIAN_NUMERIC.grouping.as_ptr().cast_mut(),
+const fn russian_numeric(conventions: Lconv) -> Lconv {
+    Lconv {
+        decimal_point: RUSSIAN_NUMERIC.radix.as_ptr().cast_mut(),
+        thousands_sep: RUSSIAN_NUMERIC.thousands.as_ptr().cast_mut(),
+        grouping: RUSSIAN_NUMERIC.grouping.as_ptr().cast_mut(),
+        ..conventions
+    }
+}
+
+const RUSSIAN_MONEY_CONVENTIONS: Lconv = Lconv {
+    int_curr_symbol: RUSSIAN_MONETARY.international.as_ptr().cast_mut(),
+    currency_symbol: RUSSIAN_MONETARY.currency.as_ptr().cast_mut(),
+    mon_decimal_point: RUSSIAN_MONETARY.numeric.radix.as_ptr().cast_mut(),
+    mon_thousands_sep: RUSSIAN_MONETARY.numeric.thousands.as_ptr().cast_mut(),
+    mon_grouping: RUSSIAN_MONETARY.numeric.grouping.as_ptr().cast_mut(),
+    negative_sign: RUSSIAN_MONETARY.negative_sign.as_ptr().cast_mut(),
+    int_frac_digits: RUSSIAN_MONETARY.fraction as c_char,
+    frac_digits: RUSSIAN_MONETARY.fraction as c_char,
+    p_cs_precedes: 0,
+    p_sep_by_space: 1,
+    n_cs_precedes: 0,
+    n_sep_by_space: 1,
+    p_sign_posn: 1,
+    n_sign_posn: 1,
+    int_p_cs_precedes: 0,
+    int_p_sep_by_space: 1,
+    int_n_cs_precedes: 0,
+    int_n_sep_by_space: 1,
+    int_p_sign_posn: 1,
+    int_n_sign_posn: 1,
     ..POSIX_CONVENTIONS
 };
+
+static mut CONVENTIONS: Lconv = POSIX_CONVENTIONS;
+static mut RUSSIAN_NUMERIC_CONVENTIONS: Lconv = russian_numeric(POSIX_CONVENTIONS);
+static mut RUSSIAN_MONETARY_CONVENTIONS: Lconv = RUSSIAN_MONEY_CONVENTIONS;
+static mut RUSSIAN_NUMERIC_AND_MONETARY_CONVENTIONS: Lconv = russian_numeric(RUSSIAN_MONEY_CONVENTIONS);
 
 fn category_mask(category: c_int) -> Option<c_int> {
     match category {
@@ -186,6 +218,7 @@ static mut GLOBAL: Locale = Locale::POSIX;
 static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_NUMERIC: AtomicBool = AtomicBool::new(false);
+static GLOBAL_RUSSIAN_MONETARY: AtomicBool = AtomicBool::new(false);
 
 impl Locale {
     const POSIX: Self = Self {
@@ -334,6 +367,19 @@ pub(super) fn numeric_locale() -> &'static NumericLocale {
     unsafe { numeric_locale_for(uselocale(ptr::null_mut())) }
 }
 
+pub(super) unsafe fn monetary_locale_for(locale: *mut Locale) -> &'static MonetaryLocale {
+    let russian = if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        GLOBAL_RUSSIAN_MONETARY.load(Ordering::Acquire)
+    } else {
+        matches!(unsafe { (*locale).categories[LC_MONETARY as usize] }, Builtin::Russian)
+    };
+    if russian { &RUSSIAN_MONETARY } else { &POSIX_MONETARY }
+}
+
+pub(super) fn monetary_locale() -> &'static MonetaryLocale {
+    unsafe { monetary_locale_for(uselocale(ptr::null_mut())) }
+}
+
 pub(super) fn uses_utf8() -> bool {
     unsafe { locale_uses_utf8(uselocale(ptr::null_mut())) }
 }
@@ -355,6 +401,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
         if !name.is_null() {
             let locale = unsafe { selected(mask, CStr::from_ptr(name), GLOBAL) }?;
             unsafe { GLOBAL = locale };
+            GLOBAL_RUSSIAN_MONETARY.store(matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_NUMERIC.store(matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_UTF8.store(!matches!(locale.categories[LC_CTYPE as usize], Builtin::Posix), Ordering::Release);
@@ -367,10 +414,18 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
 
 #[no_mangle]
 pub extern "C" fn localeconv() -> *mut Lconv {
-    if core::ptr::eq(numeric_locale(), &RUSSIAN_NUMERIC) {
-        ptr::addr_of_mut!(RUSSIAN_CONVENTIONS)
-    } else {
-        ptr::addr_of_mut!(CONVENTIONS)
+    let active = unsafe { uselocale(ptr::null_mut()) };
+    let Some(locale) = (unsafe { snapshot(active) }) else {
+        return ptr::addr_of_mut!(CONVENTIONS);
+    };
+    match (
+        matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian),
+        matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian),
+    ) {
+        (false, false) => ptr::addr_of_mut!(CONVENTIONS),
+        (true, false) => ptr::addr_of_mut!(RUSSIAN_NUMERIC_CONVENTIONS),
+        (false, true) => ptr::addr_of_mut!(RUSSIAN_MONETARY_CONVENTIONS),
+        (true, true) => ptr::addr_of_mut!(RUSSIAN_NUMERIC_AND_MONETARY_CONVENTIONS),
     }
 }
 

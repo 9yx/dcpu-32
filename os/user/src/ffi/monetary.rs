@@ -1,6 +1,7 @@
 use core::ffi::{c_char, CStr, VaList};
 
-use crate::{format::Output, E2BIG, EINVAL};
+use crate::{format::Output, monetary::MonetaryLocale, E2BIG, EINVAL};
+use super::locale::{monetary_locale, monetary_locale_for};
 
 struct Buffer {
     output: *mut u8,
@@ -40,6 +41,7 @@ unsafe fn render(
     size: usize,
     format: *const c_char,
     args: &mut VaList<'_>,
+    locale: &MonetaryLocale,
 ) -> isize {
     if size == 0 || size > isize::MAX as usize {
         return super::failure(E2BIG as i32);
@@ -55,6 +57,7 @@ unsafe fn render(
     let specification = unsafe { CStr::from_ptr(format) }.to_bytes();
     if let Err(error) = crate::monetary::format(
         specification,
+        locale,
         || unsafe { args.next_arg::<f64>() },
         &mut buffer,
     ) {
@@ -73,7 +76,7 @@ pub unsafe extern "C" fn strfmon(
     format: *const c_char,
     mut args: ...
 ) -> isize {
-    unsafe { render(output, size, format, &mut args) }
+    unsafe { render(output, size, format, &mut args, monetary_locale()) }
 }
 
 /// # Safety
@@ -90,5 +93,5 @@ pub unsafe extern "C" fn strfmon_l(
     if locale.is_null() || locale == super::LC_GLOBAL_LOCALE {
         return super::failure(EINVAL as i32);
     }
-    unsafe { render(output, size, format, &mut args) }
+    unsafe { render(output, size, format, &mut args, monetary_locale_for(locale)) }
 }

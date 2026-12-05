@@ -24,6 +24,7 @@ LANG=C LC_CTYPE=C.utf8 LC_ALL= locale charmap
 locale charmap
 LC_TIME=ru_RU.UTF-8 locale -k d_fmt
 LC_NUMERIC=ru_RU.UTF-8 locale -k LC_NUMERIC
+LC_MONETARY=ru_RU.UTF-8 locale -k decimal_point currency_symbol int_curr_symbol mon_decimal_point mon_thousands_sep mon_grouping frac_digits p_sep_by_space
 LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 locale -k decimal_point
 LC_TIME=ru_RU.UTF-8 date -u '+%A %B %OB %x'
 locale -ck LC_NUMERIC charmap
@@ -77,6 +78,14 @@ d_fmt="%d.%m.%Y"
 decimal_point=","
 thousands_sep=" "
 grouping=3;0
+decimal_point="."
+int_curr_symbol="RUB "
+currency_symbol="₽"
+mon_decimal_point=","
+mon_thousands_sep=" "
+mon_grouping=3;0
+frac_digits=2
+p_sep_by_space=1
 decimal_point="."
 вторник января январь 02.01.2024
 LC_CTYPE

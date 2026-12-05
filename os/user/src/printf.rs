@@ -1,7 +1,7 @@
 //! POSIX format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
-use crate::{encoding::multibyte::{decode, encode}, format::{Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::multibyte::{decode, encode}, format::{group_count, write_digit_groups, Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
 pub(crate) use float::with_fixed_decimal;
@@ -320,22 +320,21 @@ impl Grouping {
 
     fn extra<O: PrintOutput>(self, length: usize) -> usize {
         let units = if O::WIDE { 1 } else { self.separator.len() };
-        (length.saturating_sub(1) / self.every) * units
+        group_count(length, self.every) * units
     }
 
-    fn write<O: PrintOutput>(self, out: &mut Counted<'_, O>, mut digits: &[u8]) -> Result<(), u32> {
-        let mut length = (digits.len().saturating_sub(1) % self.every) + 1;
-        while digits.len() > length {
-            out.bytes(&digits[..length])?;
-            if O::WIDE {
-                out.wide(&[self.wide])?;
-            } else {
-                out.bytes(self.separator)?;
+    fn write<O: PrintOutput>(self, out: &mut Counted<'_, O>, digits: &[u8]) -> Result<(), u32> {
+        write_digit_groups(digits, self.every, |group, more| {
+            out.bytes(group)?;
+            if more {
+                if O::WIDE {
+                    out.wide(&[self.wide])?;
+                } else {
+                    out.bytes(self.separator)?;
+                }
             }
-            digits = &digits[length..];
-            length = self.every;
-        }
-        out.bytes(digits)
+            Ok(())
+        })
     }
 }
 
