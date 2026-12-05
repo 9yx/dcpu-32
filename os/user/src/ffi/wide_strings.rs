@@ -173,8 +173,8 @@ pub unsafe extern "C" fn wcscmp(left: *const Wchar, right: *const Wchar) -> c_in
 
 #[no_mangle]
 pub unsafe extern "C" fn wcsncasecmp(left: *const Wchar, right: *const Wchar, limit: usize) -> c_int {
-    let utf8 = super::locale::uses_utf8();
-    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, utf8) as Wchar) }
+    let charmap = super::locale::charmap();
+    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, charmap) as Wchar) }
 }
 
 #[no_mangle]
@@ -191,8 +191,8 @@ pub unsafe extern "C" fn wcscasecmp_l(left: *const Wchar, right: *const Wchar, l
 pub unsafe extern "C" fn wcsncasecmp_l(
     left: *const Wchar, right: *const Wchar, limit: usize, locale: *mut Locale,
 ) -> c_int {
-    let utf8 = unsafe { super::locale::locale_uses_utf8(locale) };
-    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, utf8) as Wchar) }
+    let charmap = unsafe { super::locale::locale_charmap(locale) };
+    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, charmap) as Wchar) }
 }
 
 #[no_mangle]
@@ -312,19 +312,19 @@ pub unsafe extern "C" fn wcstok(
 
 #[no_mangle]
 pub extern "C" fn wcwidth(wc: Wchar) -> c_int {
-    width(wc as u32, wc as u32 >= 128 && super::locale::uses_utf8())
+    width(wc as u32, super::locale::charmap().unicode(wc as u32))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wcswidth(string: *const Wchar, limit: usize) -> c_int {
-    let utf8 = super::locale::uses_utf8();
+    let charmap = super::locale::charmap();
     let mut columns: c_int = 0;
     for index in 0..limit {
         let wc = unsafe { string.add(index).read() };
         if wc == 0 {
             break;
         }
-        let count = width(wc as u32, utf8);
+        let count = width(wc as u32, charmap.unicode(wc as u32));
         if count < 0 {
             return -1;
         }

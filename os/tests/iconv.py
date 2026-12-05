@@ -27,6 +27,8 @@ checks = (
     (b"cat /latin1 | iconv -t UTF-8 >/tmp/out && cmp -s /tmp/out /utf8 && echo pipe", b"pipe\n"),
     (b"LANG=C.UTF-8 LC_CTYPE= LC_ALL= iconv -t ISO-8859-1 /utf8 >/tmp/out && "
      b"cmp -s /tmp/out /latin1 && echo default-source", b"default-source\n"),
+    (b"LC_CTYPE=ru_RU.CP1251 iconv -t UTF-8 /cp1251 >/tmp/out && "
+     b"cmp -s /tmp/out /cp1251-utf8 && echo cp1251-locale", b"cp1251-locale\n"),
     (b"LANG=C.UTF-8 LC_CTYPE=C LC_ALL=C.UTF-8 iconv -f ISO-8859-1 /latin1 >/tmp/out && "
      b"cmp -s /tmp/out /utf8 && echo default-target", b"default-target\n"),
     (b"LANG=C.UTF-8 LC_CTYPE=C LC_ALL= iconv -t UTF-8 /latin1 >/tmp/out && "

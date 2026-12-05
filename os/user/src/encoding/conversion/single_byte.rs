@@ -3,7 +3,7 @@
 
 const UNDEFINED: u16 = 0xffff;
 
-pub(super) struct SingleByte {
+pub(in crate::encoding) struct SingleByte {
     upper: [u16; 128],
     sorted: [u8; 128],
 }
@@ -25,7 +25,7 @@ impl SingleByte {
         Self { upper, sorted }
     }
 
-    pub(super) fn decode(&self, byte: u8) -> Option<char> {
+    pub(in crate::encoding) fn decode(&self, byte: u8) -> Option<char> {
         if byte.is_ascii() {
             return Some(char::from(byte));
         }
@@ -36,7 +36,7 @@ impl SingleByte {
         char::from_u32(u32::from(scalar))
     }
 
-    pub(super) fn encode(&self, ch: char) -> Option<u8> {
+    pub(in crate::encoding) fn encode(&self, ch: char) -> Option<u8> {
         if ch.is_ascii() {
             return Some(ch as u8);
         }
@@ -50,7 +50,7 @@ impl SingleByte {
 }
 
 // https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1251.TXT
-pub(super) static WINDOWS_1251: SingleByte = SingleByte::new([
+pub(in crate::encoding) static WINDOWS_1251: SingleByte = SingleByte::new([
     0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021,
     0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
     0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
@@ -70,7 +70,7 @@ pub(super) static WINDOWS_1251: SingleByte = SingleByte::new([
 ]);
 
 // https://www.unicode.org/Public/MAPPINGS/VENDORS/MISC/KOI8-R.TXT
-pub(super) static KOI8_R: SingleByte = SingleByte::new([
+pub(in crate::encoding) static KOI8_R: SingleByte = SingleByte::new([
     0x2500, 0x2502, 0x250c, 0x2510, 0x2514, 0x2518, 0x251c, 0x2524,
     0x252c, 0x2534, 0x253c, 0x2580, 0x2584, 0x2588, 0x258c, 0x2590,
     0x2591, 0x2592, 0x2593, 0x2320, 0x25a0, 0x2219, 0x221a, 0x2248,
@@ -90,7 +90,7 @@ pub(super) static KOI8_R: SingleByte = SingleByte::new([
 ]);
 
 // https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP866.TXT
-pub(super) static CP866: SingleByte = SingleByte::new([
+pub(in crate::encoding) static CP866: SingleByte = SingleByte::new([
     0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417,
     0x0418, 0x0419, 0x041a, 0x041b, 0x041c, 0x041d, 0x041e, 0x041f,
     0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427,
@@ -110,7 +110,7 @@ pub(super) static CP866: SingleByte = SingleByte::new([
 ]);
 
 // https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-5.TXT
-pub(super) static ISO_8859_5: SingleByte = SingleByte::new([
+pub(in crate::encoding) static ISO_8859_5: SingleByte = SingleByte::new([
     0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087,
     0x0088, 0x0089, 0x008a, 0x008b, 0x008c, 0x008d, 0x008e, 0x008f,
     0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,

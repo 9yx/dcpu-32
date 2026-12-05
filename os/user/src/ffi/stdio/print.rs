@@ -10,7 +10,7 @@ use crate::{
 use super::{c_string, report, with_oriented_file, write_bytes, Buffering, File, Orientation, EOF, WRITE};
 use crate::ffi::{allocation::grow_buffer, multibyte::Wchar, wide_strings::wcslen};
 use super::wide::write_wide;
-use super::super::locale::{numeric_locale, uses_utf8};
+use super::super::locale::{numeric_locale, charmap};
 
 unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
     use Argument::{Address, Integer};
@@ -35,14 +35,14 @@ unsafe fn render(
     format: *const c_char, args: &mut VaList<'_>, out: &mut impl Output<Error = u32>,
 ) -> Result<c_int, u32> {
     let format = unsafe { c_string(format) }?;
-    unsafe { printf::format(format, uses_utf8(), numeric_locale(), |kind| argument(args, kind), out) }
+    unsafe { printf::format(format, charmap(), numeric_locale(), |kind| argument(args, kind), out) }
 }
 
 pub(in crate::ffi) unsafe fn render_syslog(
     format: *const c_char, args: &mut VaList<'_>, error: &[u8], out: &mut impl Output<Error = u32>,
 ) -> Result<(), u32> {
     let format = unsafe { c_string(format) }?;
-    unsafe { printf::format_syslog(format, uses_utf8(), numeric_locale(), |kind| argument(args, kind), error, out) }.map(|_| ())
+    unsafe { printf::format_syslog(format, charmap(), numeric_locale(), |kind| argument(args, kind), error, out) }.map(|_| ())
 }
 
 unsafe fn to_file(
@@ -253,7 +253,7 @@ unsafe fn render_wide(
         return Err(EINVAL);
     }
     let format = unsafe { slice::from_raw_parts(format, wcslen(format)) };
-    unsafe { printf::format_wide(format, uses_utf8(), numeric_locale(), |kind| argument(args, kind), out) }
+    unsafe { printf::format_wide(format, charmap(), numeric_locale(), |kind| argument(args, kind), out) }
 }
 
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {

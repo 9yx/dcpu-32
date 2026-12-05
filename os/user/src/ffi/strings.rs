@@ -5,7 +5,7 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
 
-use super::locale::Locale;
+use super::{ctype::lower_byte, locale::{charmap, locale_charmap, Locale}};
 
 mod errors;
 pub use errors::{perror, psiginfo, psignal, strerror, strerror_l, strerror_r, strsignal};
@@ -53,30 +53,32 @@ pub unsafe extern "C" fn strncmp(left: *const c_char, right: *const c_char, limi
 
 #[no_mangle]
 pub unsafe extern "C" fn strcasecmp(left: *const c_char, right: *const c_char) -> c_int {
-    unsafe { compare(left, right, usize::MAX, |byte| byte.to_ascii_lowercase()) }
+    unsafe { strncasecmp(left, right, usize::MAX) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn strncasecmp(left: *const c_char, right: *const c_char, limit: usize) -> c_int {
-    unsafe { compare(left, right, limit, |byte| byte.to_ascii_lowercase()) }
+    let map = charmap();
+    unsafe { compare(left, right, limit, |byte| lower_byte(byte, map)) }
 }
 
 /// # Safety
 /// Both strings must be readable through their terminating NUL.
 #[no_mangle]
 pub unsafe extern "C" fn strcasecmp_l(
-    left: *const c_char, right: *const c_char, _locale: *mut Locale,
+    left: *const c_char, right: *const c_char, locale: *mut Locale,
 ) -> c_int {
-    unsafe { strcasecmp(left, right) }
+    unsafe { strncasecmp_l(left, right, usize::MAX, locale) }
 }
 
 /// # Safety
 /// Both strings must be readable through the lesser of the limit and NUL.
 #[no_mangle]
 pub unsafe extern "C" fn strncasecmp_l(
-    left: *const c_char, right: *const c_char, limit: usize, _locale: *mut Locale,
+    left: *const c_char, right: *const c_char, limit: usize, locale: *mut Locale,
 ) -> c_int {
-    unsafe { strncasecmp(left, right, limit) }
+    let map = unsafe { locale_charmap(locale) };
+    unsafe { compare(left, right, limit, |byte| lower_byte(byte, map)) }
 }
 
 #[no_mangle]

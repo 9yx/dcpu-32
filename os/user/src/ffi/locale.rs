@@ -2,8 +2,9 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use crate::encoding::Charmap;
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -38,6 +39,7 @@ enum Builtin {
     Posix,
     Utf8,
     Russian,
+    Cyrillic(Charmap),
 }
 
 impl Builtin {
@@ -57,7 +59,28 @@ impl Builtin {
             Self::Posix => c"C",
             Self::Utf8 => c"C.UTF-8",
             Self::Russian => c"ru_RU.UTF-8",
+            Self::Cyrillic(Charmap::Windows1251) => c"ru_RU.CP1251",
+            Self::Cyrillic(Charmap::Koi8R) => c"ru_RU.KOI8-R",
+            Self::Cyrillic(Charmap::Cp866) => c"ru_RU.CP866",
+            Self::Cyrillic(Charmap::Iso8859_5) => c"ru_RU.ISO-8859-5",
+            Self::Cyrillic(Charmap::Latin1 | Charmap::Utf8) => unreachable!(),
         }
+    }
+
+    fn charmap(self) -> Charmap {
+        match self {
+            Self::Posix => Charmap::Latin1,
+            Self::Utf8 | Self::Russian => Charmap::Utf8,
+            Self::Cyrillic(charmap) => charmap,
+        }
+    }
+
+    fn named_ctype(name: &[u8]) -> Option<Self> {
+        Self::named(name).or_else(|| {
+            [Charmap::Windows1251, Charmap::Koi8R, Charmap::Cp866, Charmap::Iso8859_5]
+                .into_iter().map(Self::Cyrillic)
+                .find(|locale| locale.name().to_bytes().eq_ignore_ascii_case(name))
+        })
     }
 }
 
@@ -68,7 +91,7 @@ pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
 
 /// Charmaps available in the built-in LC_CTYPE profiles.
 pub fn builtin_charmap_names() -> impl Iterator<Item = &'static CStr> {
-    [false, true].into_iter().map(super::langinfo::codeset)
+    Charmap::ALL.into_iter().map(Charmap::name)
 }
 
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
@@ -177,7 +200,7 @@ fn category_mask(category: c_int) -> Option<c_int> {
 }
 
 const MESSAGE_LIMIT: usize = 64;
-const COMPOSITE_CAPACITY: usize = 6 * (12 + 11 + 2) + MESSAGE_LIMIT;
+const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + MESSAGE_LIMIT;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -215,7 +238,7 @@ impl MessageName {
 
 static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
-static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
+static GLOBAL_CHARMAP: AtomicU8 = AtomicU8::new(Charmap::Latin1 as u8);
 static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_NUMERIC: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_MONETARY: AtomicBool = AtomicBool::new(false);
@@ -250,6 +273,8 @@ impl Locale {
     fn select(&mut self, index: usize, name: &[u8]) -> Option<()> {
         if index == LC_MESSAGES as usize {
             self.messages = MessageName::new(name)?;
+        } else if index == LC_CTYPE as usize {
+            self.categories[index] = Builtin::named_ctype(name)?;
         } else {
             self.categories[index] = Builtin::named(name)?;
         }
@@ -334,11 +359,11 @@ pub(super) unsafe fn message_locale(locale: *mut Locale) -> Option<MessageName> 
     unsafe { snapshot(locale) }.map(|locale| locale.messages)
 }
 
-pub(super) unsafe fn locale_uses_utf8(locale: *mut Locale) -> bool {
+pub(super) unsafe fn locale_charmap(locale: *mut Locale) -> Charmap {
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
-        GLOBAL_UTF8.load(Ordering::Acquire)
+        Charmap::ALL[usize::from(GLOBAL_CHARMAP.load(Ordering::Acquire))]
     } else {
-        !matches!(unsafe { (*locale).categories[LC_CTYPE as usize] }, Builtin::Posix)
+        unsafe { (*locale).categories[LC_CTYPE as usize] }.charmap()
     }
 }
 
@@ -400,13 +425,13 @@ pub fn russian_collation_name(name: &CStr) -> bool {
     matches!(Builtin::named(name.to_bytes()), Some(Builtin::Russian))
 }
 
-pub(super) fn uses_utf8() -> bool {
-    unsafe { locale_uses_utf8(uselocale(ptr::null_mut())) }
+pub(super) fn charmap() -> Charmap {
+    unsafe { locale_charmap(uselocale(ptr::null_mut())) }
 }
 
 #[no_mangle]
 pub extern "C" fn __dcpu_mb_cur_max() -> usize {
-    if uses_utf8() { 4 } else { 1 }
+    if charmap() == Charmap::Utf8 { 4 } else { 1 }
 }
 
 /// # Safety
@@ -425,7 +450,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_NUMERIC.store(matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
-            GLOBAL_UTF8.store(!matches!(locale.categories[LC_CTYPE as usize], Builtin::Posix), Ordering::Release);
+            GLOBAL_CHARMAP.store(locale.categories[LC_CTYPE as usize].charmap() as u8, Ordering::Release);
         }
         Some(unsafe { (&*ptr::addr_of!(GLOBAL)).name(category as usize).as_ptr().cast_mut() })
     })();

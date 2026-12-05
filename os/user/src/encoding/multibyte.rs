@@ -1,14 +1,14 @@
 //! Restartable conversion for the character encodings used by guest locales.
 
-use super::{conversion::{decode_utf8, DecodeError}, encode_wide};
+use super::{conversion::{decode_utf8, DecodeError}, Charmap};
 use crate::EILSEQ;
 
 pub(crate) fn decode(
-    utf8: bool, state: &mut u32, mut byte: impl FnMut() -> Result<Option<u8>, u32>,
+    charmap: Charmap, state: &mut u32, mut byte: impl FnMut() -> Result<Option<u8>, u32>,
 ) -> Result<Option<char>, u32> {
-    if !utf8 {
+    if charmap != Charmap::Utf8 {
         *state = 0;
-        return Ok(byte()?.map(char::from));
+        return byte()?.map(|byte| charmap.decode_byte(byte).ok_or(EILSEQ)).transpose();
     }
 
     // At most three bytes can remain between calls. The high byte holds
@@ -41,11 +41,12 @@ pub(crate) fn decode(
     }
 }
 
-pub(crate) fn encode(utf8: bool, wide: i32, buffer: &mut [u8; 4]) -> Option<&[u8]> {
-    if utf8 {
-        Some(char::from_u32(wide as u32)?.encode_utf8(buffer).as_bytes())
+pub(crate) fn encode(charmap: Charmap, wide: i32, buffer: &mut [u8; 4]) -> Option<&[u8]> {
+    let character = char::from_u32(wide as u32)?;
+    if charmap == Charmap::Utf8 {
+        Some(character.encode_utf8(buffer).as_bytes())
     } else {
-        buffer[0] = encode_wide(wide)?;
+        buffer[0] = charmap.encode_byte(character)?;
         Some(&buffer[..1])
     }
 }

@@ -1,6 +1,7 @@
 #include <uchar.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <langinfo.h>
@@ -8,8 +9,56 @@
 #include <locale.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
+
+static void check_legacy_ctype(void) {
+    static const struct {
+        const char *locale, *codeset;
+        unsigned char upper, lower;
+    } cases[] = {
+        {"ru_RU.CP1251", "WINDOWS-1251", 0xa8, 0xb8},
+        {"ru_RU.KOI8-R", "KOI8-R", 0xb3, 0xa3},
+        {"ru_RU.CP866", "CP866", 0xf0, 0xf1},
+        {"ru_RU.ISO-8859-5", "ISO-8859-5", 0xa1, 0xf1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        locale_t locale = newlocale(LC_CTYPE_MASK, cases[i].locale, NULL);
+        const char input[] = {(char)cases[i].upper, 0};
+        const char lower[] = {(char)cases[i].lower, 0};
+        wchar_t wc = 0;
+        char output[8] = {0};
+        if (locale == NULL || strcmp(nl_langinfo_l(CODESET, locale), cases[i].codeset) != 0 ||
+            strcasecmp_l(input, lower, locale) != 0 || !isalpha_l(cases[i].upper, locale) ||
+            towlower_l(0x401, locale) != 0x451 || tolower_l(cases[i].upper, locale) != cases[i].lower ||
+            uselocale(locale) != LC_GLOBAL_LOCALE || MB_CUR_MAX != 1) _Exit(158);
+        if (btowc(cases[i].upper) != 0x401 || wctob(0x451) != cases[i].lower ||
+            mbrtowc(&wc, input, 1, &(mbstate_t){0}) != 1 || wc != 0x401 ||
+            wcrtomb(output, wc, &(mbstate_t){0}) != 1 || (unsigned char)output[0] != cases[i].upper ||
+            !iswalpha(wc) || !isupper(cases[i].upper) || strcasecmp(input, lower) != 0)
+            _Exit(159);
+        wchar_t wide[4] = {0};
+        if (snprintf(output, sizeof output, "%lc", wc) != 1 || strcmp(output, input) != 0 ||
+            swprintf(wide, 4, L"%s", input) != 1 || wide[0] != wc ||
+            sscanf(input, "%lc", wide) != 1 || wide[0] != wc ||
+            swscanf(wide, L"%c", output) != 1 || output[0] != input[0]) _Exit(160);
+        FILE *stream = fmemopen(output, sizeof output, "w+");
+        if (stream == NULL || fwide(stream, 1) <= 0 ||
+            uselocale(LC_GLOBAL_LOCALE) != locale || fputwc(wc, stream) != (wint_t)wc ||
+            fflush(stream) != 0 || output[0] != input[0] ||
+            fseek(stream, 0, SEEK_SET) != 0 || fgetwc(stream) != (wint_t)wc ||
+            fclose(stream) != 0) _Exit(161);
+        freelocale(locale);
+    }
+
+    if (setlocale(LC_CTYPE, "ru_RU.CP1251") == NULL ||
+        strcmp(nl_langinfo(CODESET), "WINDOWS-1251") != 0 ||
+        btowc(0x98) != WEOF) _Exit(162);
+    errno = 0;
+    if (mbrtowc(NULL, "\x98", 1, &(mbstate_t){0}) != (size_t)-1 || errno != EILSEQ ||
+        setlocale(LC_CTYPE, "C") == NULL) _Exit(163);
+}
 
 static void check_utf8(void) {
     const char euro[] = "\xe2\x82\xac";
@@ -416,6 +465,7 @@ void _start(void) {
     check_utf8_scanf();
     check_russian_time();
     check_russian_numeric();
+    check_legacy_ctype();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }

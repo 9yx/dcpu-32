@@ -1,6 +1,6 @@
 //! POSIX formatted input rules, independent of the source and C varargs ABI.
 
-use crate::{encoding::multibyte::{decode, encode}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::{multibyte::{decode, encode}, Charmap}, EILSEQ, EINVAL, EOVERFLOW};
 use crate::float_parse::{self, Format};
 mod number;
 
@@ -294,7 +294,7 @@ impl From<u32> for Stop {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Locale {
-    pub utf8: bool,
+    pub charmap: Charmap,
     pub wide_input: bool,
     pub radix: u8,
     pub whitespace: fn(i32) -> bool,
@@ -302,7 +302,7 @@ pub(crate) struct Locale {
 
 impl Locale {
     fn decodes(self, target: Target) -> bool {
-        self.utf8 && !self.wide_input && matches!(target, Target::Wide | Target::AllocWide)
+        self.charmap != Charmap::Latin1 && !self.wide_input && matches!(target, Target::Wide | Target::AllocWide)
     }
 
     fn text_length<T: Copy + Into<i32>>(self, target: Target, data: &[T]) -> Result<usize, u32> {
@@ -311,7 +311,7 @@ impl Locale {
         }
         let mut scalar = [0; 4];
         data.iter().try_fold(0usize, |length, &value| {
-            let bytes = encode(self.utf8, value.into(), &mut scalar).ok_or(EILSEQ)?;
+            let bytes = encode(self.charmap, value.into(), &mut scalar).ok_or(EILSEQ)?;
             length.checked_add(bytes.len()).ok_or(EOVERFLOW)
         })
     }
@@ -320,14 +320,14 @@ impl Locale {
 /// Read at most one character while applying the byte conversion's scanset
 /// and whitespace rules. A failed source read leaves the prefix unread.
 fn multibyte_field<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>>(
-    input: &mut Input<T, F>, scratch: &mut impl Scratch<T>, spec: &Spec<'_, T>,
+    input: &mut Input<T, F>, scratch: &mut impl Scratch<T>, spec: &Spec<'_, T>, charmap: Charmap,
 ) -> Result<usize, u32> {
     let mut matched = 0;
     while matched < spec.width {
         let mut state = 0;
         let mut length = 0;
         let mut pull_error = false;
-        let character = decode(true, &mut state, || {
+        let character = decode(charmap, &mut state, || {
             let next = input.peek_at(length).inspect_err(|_| pull_error = true)?;
             let Some(value) = next.filter(|&value| spec.accepts(value, byte_whitespace)) else {
                 return Ok(None);
@@ -402,7 +402,7 @@ pub(crate) fn scan<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>
             let value = match spec.kind {
                 b'c' | b's' | b'[' => {
                     let (matched, length) = if locale.decodes(spec.target) {
-                        let matched = multibyte_field(field.input, field.scratch, &spec)?;
+                        let matched = multibyte_field(field.input, field.scratch, &spec, locale.charmap)?;
                         (matched, matched)
                     } else {
                         field.take_while(|value| spec.accepts(value, locale.whitespace))?;
@@ -482,7 +482,7 @@ mod tests {
         Input::new(move || Ok(bytes.next()))
     }
 
-    const BYTE: Locale = Locale { utf8: false, wide_input: false, radix: b'.', whitespace: byte_whitespace };
+    const BYTE: Locale = Locale { charmap: Charmap::Latin1, wide_input: false, radix: b'.', whitespace: byte_whitespace };
     const WIDE: Locale = Locale { wide_input: true, ..BYTE };
 
     #[test]

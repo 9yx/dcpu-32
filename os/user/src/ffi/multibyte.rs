@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{encoding::multibyte::{decode, encode}, EILSEQ};
 
-use super::{locale::uses_utf8, wctype::{Wint, WEOF}};
+use super::{locale::charmap, wctype::{Wint, WEOF}};
 
 pub type Wchar = c_int;
 
@@ -29,14 +29,13 @@ fn invalid_sequence() -> usize {
 #[no_mangle]
 pub extern "C" fn btowc(byte: c_int) -> Wint {
     u8::try_from(byte).ok()
-        .filter(|byte| byte.is_ascii() || !uses_utf8())
+        .and_then(|byte| charmap().decode_byte(byte))
         .map_or(WEOF, Wint::from)
 }
 
 #[no_mangle]
 pub extern "C" fn wctob(wc: Wint) -> c_int {
-    u8::try_from(wc).ok()
-        .filter(|byte| byte.is_ascii() || !uses_utf8())
+    char::from_u32(wc).and_then(|ch| charmap().encode_byte(ch))
         .map_or(-1, c_int::from)
 }
 
@@ -76,7 +75,7 @@ unsafe fn decode_character<T>(
         (output, input, count)
     };
     let mut consumed = 0;
-    match decode(uses_utf8(), state, || {
+    match decode(charmap(), state, || {
         if consumed == count {
             return Ok(None);
         }
@@ -120,7 +119,7 @@ pub unsafe extern "C" fn mbrtowc(
 
 unsafe fn encode_character(output: *mut c_char, wc: Wchar) -> usize {
     let mut buffer = [0; 4];
-    let Some(bytes) = encode(uses_utf8(), wc, &mut buffer) else { return invalid_sequence() };
+    let Some(bytes) = encode(charmap(), wc, &mut buffer) else { return invalid_sequence() };
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), bytes.len()) };
     bytes.len()
 }
@@ -218,12 +217,12 @@ unsafe fn bytes_to_wide(
         return 0;
     }
     let store = !output.is_null();
-    let utf8 = uses_utf8();
+    let encoding = charmap();
     let mut consumed = 0;
     let mut written = 0;
     while consumed < input_limit && (!store || written < capacity) {
         let start = consumed;
-        let result = decode(utf8, state, || {
+        let result = decode(encoding, state, || {
             if consumed == input_limit {
                 return Ok(None);
             }
@@ -270,13 +269,13 @@ unsafe fn wide_to_bytes(
         return 0;
     }
     let store = !output.is_null();
-    let utf8 = uses_utf8();
+    let encoding = charmap();
     let mut written = 0;
     let mut consumed = 0;
     let mut buffer = [0; 4];
     while consumed < input_limit && (!store || written < capacity) {
         let character = unsafe { input.add(consumed).read() };
-        let Some(bytes) = encode(utf8, character, &mut buffer) else {
+        let Some(bytes) = encode(encoding, character, &mut buffer) else {
             if store {
                 unsafe { source.write(input.add(consumed)) };
             }

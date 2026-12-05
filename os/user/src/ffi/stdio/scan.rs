@@ -12,7 +12,7 @@ use crate::{
 
 use super::{c_string, get_byte, report, stdin, wide::{get_character, push_character},
     with_oriented_file, File, Orientation, EOF};
-use super::super::{locale::{numeric_locale, uses_utf8}, wctype::utf8_whitespace};
+use super::super::{locale::{charmap, numeric_locale}, wctype::utf8_whitespace};
 
 struct TokenBuffer<T> {
     local: [T; 128],
@@ -155,11 +155,11 @@ unsafe fn write_text<T: Copy + Into<i32>>(
     unsafe {
         if wide {
             let address = storage.cast::<Wchar>();
-            if locale.utf8 && !locale.wide_input {
+            if !locale.wide_input {
                 let mut input = data.iter().map(|&value| value.into() as u8);
                 let mut state = 0;
                 for index in 0..length {
-                    let character = decode(true, &mut state, || Ok(input.next()))?.ok_or(EILSEQ)?;
+                    let character = decode(locale.charmap, &mut state, || Ok(input.next()))?.ok_or(EILSEQ)?;
                     address.add(index).write(character as Wchar);
                 }
             } else {
@@ -172,11 +172,11 @@ unsafe fn write_text<T: Copy + Into<i32>>(
             }
         } else {
             let address = storage.cast::<u8>();
-            if locale.wide_input && locale.utf8 {
+            if locale.wide_input {
                 let mut offset = 0;
                 let mut scalar = [0; 4];
                 for &value in data {
-                    let bytes = encode(true, value.into(), &mut scalar).ok_or(EILSEQ)?;
+                    let bytes = encode(locale.charmap, value.into(), &mut scalar).ok_or(EILSEQ)?;
                     ptr::copy_nonoverlapping(bytes.as_ptr(), address.add(offset), bytes.len());
                     offset += bytes.len();
                 }
@@ -194,12 +194,12 @@ unsafe fn write_text<T: Copy + Into<i32>>(
 }
 
 fn scan_locale(wide_input: bool) -> Locale {
-    let utf8 = uses_utf8();
+    let charmap = charmap();
     Locale {
-        utf8,
+        charmap,
         wide_input,
         radix: numeric_locale().radix_byte(),
-        whitespace: if wide_input && utf8 { utf8_whitespace } else { scanf::byte_whitespace },
+        whitespace: if wide_input && charmap != crate::encoding::Charmap::Latin1 { utf8_whitespace } else { scanf::byte_whitespace },
     }
 }
 

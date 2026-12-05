@@ -21,6 +21,10 @@ LC_ALL=C.UTF-8 locale -m
 LANG=C.UTF-8 locale charmap
 LANG=C.UTF-8 LC_CTYPE= LC_ALL=C locale charmap
 LANG=C LC_CTYPE=C.utf8 LC_ALL= locale charmap
+LC_CTYPE=ru_RU.CP1251 locale charmap
+LC_CTYPE=ru_RU.KOI8-R locale charmap
+LC_CTYPE=ru_RU.CP866 locale charmap
+LC_CTYPE=ru_RU.ISO-8859-5 locale charmap
 locale charmap
 LC_TIME=ru_RU.UTF-8 locale -k d_fmt
 LC_NUMERIC=ru_RU.UTF-8 locale -k LC_NUMERIC
@@ -70,9 +74,17 @@ POSIX
 ru_RU.UTF-8
 ISO-8859-1
 UTF-8
+WINDOWS-1251
+KOI8-R
+CP866
+ISO-8859-5
 UTF-8
 ISO-8859-1
 UTF-8
+WINDOWS-1251
+KOI8-R
+CP866
+ISO-8859-5
 ISO-8859-1
 d_fmt="%d.%m.%Y"
 decimal_point=","

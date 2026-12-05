@@ -2,7 +2,8 @@
 
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
-use super::{ctype, locale::{Locale, locale_uses_utf8, uses_utf8}};
+use crate::encoding::Charmap;
+use super::{ctype, locale::{charmap, locale_charmap, Locale}};
 
 mod unicode17;
 
@@ -28,11 +29,11 @@ pub const WEOF: Wint = Wint::MAX;
 type Class = fn(Wint, bool) -> c_int;
 
 macro_rules! classes {
-    ($($property:ident => $wide:ident, $wide_l:ident, $byte:ident, $mask:ident => $matches:expr);+ $(;)?) => {
-        const CLASSES: &[(&str, Class)] = &[$((stringify!($property), $byte)),+];
+    ($($property:ident => $wide:ident, $wide_l:ident, $byte:ident, $class:ident, $mask:ident => $matches:expr);+ $(;)?) => {
+        const CLASSES: &[(&str, Class)] = &[$((stringify!($property), $class)),+];
 
         $(
-            fn $byte(wc: Wint, utf8: bool) -> c_int {
+            pub(super) fn $class(wc: Wint, utf8: bool) -> c_int {
                 if wc < 128 {
                     return ctype::$byte(wc as c_int);
                 }
@@ -45,36 +46,36 @@ macro_rules! classes {
 
             #[no_mangle]
             pub extern "C" fn $wide(wc: Wint) -> c_int {
-                $byte(wc, wc >= 128 && uses_utf8())
+                $class(wc, wc >= 128 && charmap().unicode(wc))
             }
 
             /// # Safety
             /// The locale must identify a live locale object.
             #[no_mangle]
             pub unsafe extern "C" fn $wide_l(wc: Wint, locale: *mut Locale) -> c_int {
-                $byte(wc, wc >= 128 && unsafe { locale_uses_utf8(locale) })
+                $class(wc, wc >= 128 && unsafe { locale_charmap(locale) }.unicode(wc))
             }
         )+
     };
 }
 
 classes! {
-    alnum => iswalnum, iswalnum_l, isalnum, mask => mask & ALPHA != 0;
-    alpha => iswalpha, iswalpha_l, isalpha, mask => mask & ALPHA != 0;
-    blank => iswblank, iswblank_l, isblank, mask => mask & BLANK != 0;
-    cntrl => iswcntrl, iswcntrl_l, iscntrl, mask => mask & CONTROL != 0;
-    digit => iswdigit, iswdigit_l, isdigit, _mask => false;
-    graph => iswgraph, iswgraph_l, isgraph, mask => mask & (PRINT | SPACE) == PRINT;
-    lower => iswlower, iswlower_l, islower, mask => mask & LOWERCASE != 0;
-    print => iswprint, iswprint_l, isprint, mask => mask & PRINT != 0;
-    punct => iswpunct, iswpunct_l, ispunct, mask => mask & (PRINT | SPACE | ALPHA) == PRINT;
-    space => iswspace, iswspace_l, isspace, mask => mask & SPACE != 0;
-    upper => iswupper, iswupper_l, isupper, mask => mask & UPPERCASE != 0;
-    xdigit => iswxdigit, iswxdigit_l, isxdigit, _mask => false;
+    alnum => iswalnum, iswalnum_l, isalnum, class_alnum, mask => mask & ALPHA != 0;
+    alpha => iswalpha, iswalpha_l, isalpha, class_alpha, mask => mask & ALPHA != 0;
+    blank => iswblank, iswblank_l, isblank, class_blank, mask => mask & BLANK != 0;
+    cntrl => iswcntrl, iswcntrl_l, iscntrl, class_cntrl, mask => mask & CONTROL != 0;
+    digit => iswdigit, iswdigit_l, isdigit, class_digit, _mask => false;
+    graph => iswgraph, iswgraph_l, isgraph, class_graph, mask => mask & (PRINT | SPACE) == PRINT;
+    lower => iswlower, iswlower_l, islower, class_lower, mask => mask & LOWERCASE != 0;
+    print => iswprint, iswprint_l, isprint, class_print, mask => mask & PRINT != 0;
+    punct => iswpunct, iswpunct_l, ispunct, class_punct, mask => mask & (PRINT | SPACE | ALPHA) == PRINT;
+    space => iswspace, iswspace_l, isspace, class_space, mask => mask & SPACE != 0;
+    upper => iswupper, iswupper_l, isupper, class_upper, mask => mask & UPPERCASE != 0;
+    xdigit => iswxdigit, iswxdigit_l, isxdigit, class_xdigit, _mask => false;
 }
 
 pub(super) fn utf8_whitespace(wc: i32) -> bool {
-    isspace(wc as Wint, true) != 0
+    class_space(wc as Wint, true) != 0
 }
 
 /// # Safety
@@ -102,58 +103,62 @@ fn classify(wc: Wint, desc: Wctype, utf8: bool) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn iswctype(wc: Wint, desc: Wctype) -> c_int {
-    classify(wc, desc, wc >= 128 && uses_utf8())
+    classify(wc, desc, wc >= 128 && charmap().unicode(wc))
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn iswctype_l(wc: Wint, desc: Wctype, locale: *mut Locale) -> c_int {
-    classify(wc, desc, wc >= 128 && unsafe { locale_uses_utf8(locale) })
+    classify(wc, desc, wc >= 128 && unsafe { locale_charmap(locale) }.unicode(wc))
 }
 
-pub(super) fn lower_in(wc: Wint, utf8: bool) -> Wint {
+pub(super) fn lower_in(wc: Wint, charmap: Charmap) -> Wint {
     if wc < 128 {
         ctype::tolower(wc as c_int) as Wint
-    } else if utf8 {
-        wc.wrapping_add_signed(lookup(unicode17::LOWER, wc))
     } else {
-        wc
+        map_case(wc, charmap, unicode17::LOWER)
     }
 }
 
-fn upper_in(wc: Wint, utf8: bool) -> Wint {
+pub(super) fn upper_in(wc: Wint, charmap: Charmap) -> Wint {
     if wc < 128 {
         ctype::toupper(wc as c_int) as Wint
-    } else if utf8 {
-        wc.wrapping_add_signed(lookup(unicode17::UPPER, wc))
     } else {
-        wc
+        map_case(wc, charmap, unicode17::UPPER)
     }
+}
+
+fn map_case(wc: Wint, charmap: Charmap, mapping: &[(u32, u32, i32)]) -> Wint {
+    if !charmap.unicode(wc) {
+        return wc;
+    }
+    let mapped = wc.wrapping_add_signed(lookup(mapping, wc));
+    if mapped < 128 || charmap.unicode(mapped) { mapped } else { wc }
 }
 
 #[no_mangle]
 pub extern "C" fn towlower(wc: Wint) -> Wint {
-    lower_in(wc, wc >= 128 && uses_utf8())
+    lower_in(wc, charmap())
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towlower_l(wc: Wint, locale: *mut Locale) -> Wint {
-    lower_in(wc, wc >= 128 && unsafe { locale_uses_utf8(locale) })
+    lower_in(wc, unsafe { locale_charmap(locale) })
 }
 
 #[no_mangle]
 pub extern "C" fn towupper(wc: Wint) -> Wint {
-    upper_in(wc, wc >= 128 && uses_utf8())
+    upper_in(wc, charmap())
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towupper_l(wc: Wint, locale: *mut Locale) -> Wint {
-    upper_in(wc, wc >= 128 && unsafe { locale_uses_utf8(locale) })
+    upper_in(wc, unsafe { locale_charmap(locale) })
 }
 
 const LOWER: Wctrans = 1;
@@ -180,10 +185,10 @@ pub unsafe extern "C" fn wctrans_l(property: *const c_char, _locale: *mut Locale
     unsafe { wctrans(property) }
 }
 
-fn transform(wc: Wint, desc: Wctrans, utf8: bool) -> Wint {
+fn transform(wc: Wint, desc: Wctrans, charmap: Charmap) -> Wint {
     match desc {
-        LOWER => lower_in(wc, utf8),
-        UPPER => upper_in(wc, utf8),
+        LOWER => lower_in(wc, charmap),
+        UPPER => upper_in(wc, charmap),
         0 => wc,
         _ => {
             super::failure(crate::EINVAL as c_int);
@@ -194,14 +199,14 @@ fn transform(wc: Wint, desc: Wctrans, utf8: bool) -> Wint {
 
 #[no_mangle]
 pub extern "C" fn towctrans(wc: Wint, desc: Wctrans) -> Wint {
-    transform(wc, desc, wc >= 128 && uses_utf8())
+    transform(wc, desc, charmap())
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn towctrans_l(wc: Wint, desc: Wctrans, locale: *mut Locale) -> Wint {
-    transform(wc, desc, wc >= 128 && unsafe { locale_uses_utf8(locale) })
+    transform(wc, desc, unsafe { locale_charmap(locale) })
 }
 
 pub(super) fn width(wc: Wint, utf8: bool) -> c_int {

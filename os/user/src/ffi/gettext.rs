@@ -298,7 +298,7 @@ unsafe fn lookup(
                 unsafe { CStr::from_ptr((*binding).directory) }.to_bytes()
             };
             let target = if binding.is_null() || unsafe { (*binding).codeset.is_null() } {
-                super::langinfo::codeset(unsafe { super::locale::locale_uses_utf8(object) }).to_bytes()
+                unsafe { super::locale::locale_charmap(object) }.name().to_bytes()
             } else {
                 unsafe { CStr::from_ptr((*binding).codeset) }.to_bytes()
             };

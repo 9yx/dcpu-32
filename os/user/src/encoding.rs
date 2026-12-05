@@ -1,8 +1,73 @@
 //! Character encodings for the built-in POSIX locale and applications.
 
+use core::ffi::CStr;
+use conversion::single_byte::{SingleByte, CP866, ISO_8859_5, KOI8_R, WINDOWS_1251};
+
 pub mod conversion;
 pub(crate) mod multibyte;
 
 pub(crate) fn encode_wide(value: i32) -> Option<u8> {
     u8::try_from(value).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Charmap {
+    Latin1,
+    Utf8,
+    Windows1251,
+    Koi8R,
+    Cp866,
+    Iso8859_5,
+}
+
+impl Charmap {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Latin1, Self::Utf8, Self::Windows1251, Self::Koi8R, Self::Cp866, Self::Iso8859_5,
+    ];
+
+    pub(crate) fn name(self) -> &'static CStr {
+        match self {
+            Self::Latin1 => c"ISO-8859-1",
+            Self::Utf8 => c"UTF-8",
+            Self::Windows1251 => c"WINDOWS-1251",
+            Self::Koi8R => c"KOI8-R",
+            Self::Cp866 => c"CP866",
+            Self::Iso8859_5 => c"ISO-8859-5",
+        }
+    }
+
+    fn table(self) -> Option<&'static SingleByte> {
+        match self {
+            Self::Windows1251 => Some(&WINDOWS_1251),
+            Self::Koi8R => Some(&KOI8_R),
+            Self::Cp866 => Some(&CP866),
+            Self::Iso8859_5 => Some(&ISO_8859_5),
+            Self::Latin1 | Self::Utf8 => None,
+        }
+    }
+
+    pub(crate) fn decode_byte(self, value: u8) -> Option<char> {
+        if value.is_ascii() || self == Self::Latin1 {
+            Some(char::from(value))
+        } else {
+            self.table()?.decode(value)
+        }
+    }
+
+    pub(crate) fn encode_byte(self, value: char) -> Option<u8> {
+        if value.is_ascii() || self == Self::Latin1 {
+            encode_wide(value as i32)
+        } else {
+            self.table()?.encode(value)
+        }
+    }
+
+    /// The C locale keeps its existing ASCII character classes.
+    pub(crate) fn unicode(self, value: u32) -> bool {
+        if self == Self::Utf8 {
+            return char::from_u32(value).is_some();
+        }
+        self.table().is_some_and(|table| char::from_u32(value).is_some_and(|ch| table.encode(ch).is_some()))
+    }
 }

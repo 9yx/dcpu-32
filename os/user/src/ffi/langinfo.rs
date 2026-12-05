@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, CStr};
 
-use crate::{calendar::TimeLocale, format::NumericLocale};
+use crate::{calendar::TimeLocale, encoding::Charmap, format::NumericLocale};
 
 use super::locale::{self, Locale, LC_GLOBAL_LOCALE};
 
@@ -30,13 +30,9 @@ pub const THOUSEP: c_int = 76;
 pub const YESEXPR: c_int = 77;
 pub const NOEXPR: c_int = 78;
 
-pub(super) fn codeset(utf8: bool) -> &'static CStr {
-    if utf8 { c"UTF-8" } else { c"ISO-8859-1" }
-}
-
-fn value(item: c_int, utf8: bool, time: &TimeLocale, numeric: &NumericLocale) -> &'static CStr {
+fn value(item: c_int, charmap: Charmap, time: &TimeLocale, numeric: &NumericLocale) -> &'static CStr {
     match item {
-        CODESET => codeset(utf8),
+        CODESET => charmap.name(),
         D_T_FMT => time.date_time,
         D_FMT => time.date,
         T_FMT => time.time,
@@ -61,7 +57,7 @@ fn value(item: c_int, utf8: bool, time: &TimeLocale, numeric: &NumericLocale) ->
 
 #[no_mangle]
 pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
-    value(item, item == CODESET && locale::uses_utf8(), locale::time_locale(), locale::numeric_locale()).as_ptr().cast_mut()
+    value(item, if item == CODESET { locale::charmap() } else { Charmap::Latin1 }, locale::time_locale(), locale::numeric_locale()).as_ptr().cast_mut()
 }
 
 /// # Safety
@@ -71,5 +67,5 @@ pub unsafe extern "C" fn nl_langinfo_l(item: c_int, locale: *mut Locale) -> *mut
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
         return c"".as_ptr().cast_mut();
     }
-    value(item, item == CODESET && unsafe { locale::locale_uses_utf8(locale) }, unsafe { locale::time_locale_for(locale) }, unsafe { locale::numeric_locale_for(locale) }).as_ptr().cast_mut()
+    value(item, if item == CODESET { unsafe { locale::locale_charmap(locale) } } else { Charmap::Latin1 }, unsafe { locale::time_locale_for(locale) }, unsafe { locale::numeric_locale_for(locale) }).as_ptr().cast_mut()
 }

@@ -1,7 +1,7 @@
 //! POSIX format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
-use crate::{encoding::multibyte::{decode, encode}, format::{group_count, write_digit_groups, Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::{multibyte::{decode, encode}, Charmap}, format::{group_count, write_digit_groups, Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
 pub(crate) use float::with_fixed_decimal;
@@ -211,7 +211,7 @@ trait PrintOutput: Output<Error = u32> {
     fn wide(&mut self, data: &[i32]) -> Result<(), u32>;
 }
 
-struct ByteOutput<'a, O>(&'a mut O, bool);
+struct ByteOutput<'a, O>(&'a mut O, Charmap);
 
 impl<O: Output<Error = u32>> Output for ByteOutput<'_, O> {
     type Error = u32;
@@ -426,28 +426,28 @@ fn kinds<T: Copy + Into<i32>>(format: &[T]) -> Result<[Option<Kind>; INDEX_LIMIT
 /// Render byte formats. Pointers supplied by the argument port must be valid
 /// for the corresponding C conversion and its precision.
 pub(crate) unsafe fn format(
-    format: &[u8], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
+    format: &[u8], charmap: Charmap, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, numeric, None, |out, data| out.bytes(data)) }
+    unsafe { format_with(format, next, &mut ByteOutput(out, charmap), charmap, numeric, None, |out, data| out.bytes(data)) }
 }
 
 /// Render the POSIX syslog extension using the caller's saved error text.
 pub(crate) unsafe fn format_syslog(
-    format: &[u8], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, error: &[u8],
+    format: &[u8], charmap: Charmap, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, error: &[u8],
     out: &mut impl Output<Error = u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, numeric, Some(error), |out, data| out.bytes(data)) }
+    unsafe { format_with(format, next, &mut ByteOutput(out, charmap), charmap, numeric, Some(error), |out, data| out.bytes(data)) }
 }
 
 /// Render wide formats. Argument pointers must satisfy the C conversion contract.
 pub(crate) unsafe fn format_wide(
-    format: &[i32], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
+    format: &[i32], charmap: Charmap, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut WideOutput(out), utf8, numeric, None, |out, data| out.wide(data)) }
+    unsafe { format_with(format, next, &mut WideOutput(out), charmap, numeric, None, |out, data| out.wide(data)) }
 }
 
 unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
-    format: &[T], mut next: impl FnMut(Kind) -> Argument, out: &mut O, utf8: bool,
+    format: &[T], mut next: impl FnMut(Kind) -> Argument, out: &mut O, charmap: Charmap,
     numeric: &NumericLocale, error: Option<&[u8]>,
     literal: impl Fn(&mut Counted<'_, O>, &[T]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
@@ -481,14 +481,14 @@ unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
                 None => None,
             };
             let value = arg(spec.index, kind);
-            unsafe { render(spec, value, kind, &mut out, utf8, numeric) }
+            unsafe { render(spec, value, kind, &mut out, charmap, numeric) }
         }
     })?;
     Ok(out.count as i32)
 }
 
 unsafe fn render<O: PrintOutput>(
-    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, O>, utf8: bool, numeric: &NumericLocale,
+    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, O>, charmap: Charmap, numeric: &NumericLocale,
 ) -> Result<(), u32> {
     let field = spec.field;
     let grouping = spec.grouped.then(|| Grouping::new(numeric)).flatten();
@@ -522,19 +522,19 @@ unsafe fn render<O: PrintOutput>(
             let value = value.integer() as i32;
             let wide = matches!(spec.length, Length::Long);
             if O::WIDE {
-                if !wide && (u8::try_from(value).is_err() || utf8 && value >= 128) {
-                    return Err(EILSEQ);
-                }
+                let value = if wide { value } else {
+                    u8::try_from(value).ok().and_then(|byte| charmap.decode_byte(byte)).ok_or(EILSEQ)? as i32
+                };
                 field.render(b"", 1, false, out, |out| out.wide(&[value]))
             } else if wide {
-                field.text(encode(utf8, value, &mut [0; 4]).ok_or(EILSEQ)?, out)
+                field.text(encode(charmap, value, &mut [0; 4]).ok_or(EILSEQ)?, out)
             } else {
                 field.text(&[value as u8], out)
             }
         }
-        b's' if kind == Kind::WideString => unsafe { wide_text(field, value.address().cast(), out, utf8) },
-        b's' if O::WIDE && utf8 && !value.address().is_null() => unsafe {
-            multibyte_text(field, value.address().cast(), out)
+        b's' if kind == Kind::WideString => unsafe { wide_text(field, value.address().cast(), out, charmap) },
+        b's' if O::WIDE && charmap != Charmap::Latin1 && !value.address().is_null() => unsafe {
+            multibyte_text(field, value.address().cast(), out, charmap)
         },
         b's' => field.text(unsafe { string(value.address().cast(), field.precision) }, out),
         b'n' => unsafe { store_count(value.address(), kind, out.count) },
@@ -559,7 +559,7 @@ unsafe fn string<'a>(pointer: *const u8, precision: Option<usize>) -> &'a [u8] {
 }
 
 unsafe fn wide_text<O: PrintOutput>(
-    field: Field, pointer: *const i32, out: &mut Counted<'_, O>, utf8: bool,
+    field: Field, pointer: *const i32, out: &mut Counted<'_, O>, charmap: Charmap,
 ) -> Result<(), u32> {
     if pointer.is_null() {
         return field.text(unsafe { string(core::ptr::null(), field.precision) }, out);
@@ -572,7 +572,7 @@ unsafe fn wide_text<O: PrintOutput>(
         if value == 0 {
             break;
         }
-        let size = if O::WIDE { 1 } else { encode(utf8, value, &mut [0; 4]).ok_or(EILSEQ)?.len() };
+        let size = if O::WIDE { 1 } else { encode(charmap, value, &mut [0; 4]).ok_or(EILSEQ)?.len() };
         if size > limit - length {
             break;
         }
@@ -587,14 +587,14 @@ unsafe fn wide_text<O: PrintOutput>(
 }
 
 unsafe fn multibyte_text<O: PrintOutput>(
-    field: Field, pointer: *const u8, out: &mut Counted<'_, O>,
+    field: Field, pointer: *const u8, out: &mut Counted<'_, O>, charmap: Charmap,
 ) -> Result<(), u32> {
     let mut length = 0;
     let mut bytes = 0;
     let limit = field.precision.unwrap_or(usize::MAX);
     while length < limit {
         let mut state = 0;
-        let next = decode(true, &mut state, || {
+        let next = decode(charmap, &mut state, || {
             let byte = unsafe { pointer.add(bytes).read() };
             if byte == 0 {
                 return Ok(None);
@@ -611,13 +611,14 @@ unsafe fn multibyte_text<O: PrintOutput>(
         length += 1;
     }
     let data = unsafe { slice::from_raw_parts(pointer, bytes) };
-    let text = core::str::from_utf8(data).map_err(|_| EILSEQ)?;
     field.render(b"", length, false, out, |out| {
         let mut block = [0; 32];
-        let mut chars = text.chars();
+        let mut input = data.iter().copied();
         loop {
             let mut used = 0;
-            for (slot, character) in block.iter_mut().zip(chars.by_ref()) {
+            for slot in &mut block {
+                let mut state = 0;
+                let Some(character) = decode(charmap, &mut state, || Ok(input.next()))? else { break };
                 *slot = character as i32;
                 used += 1;
             }
@@ -651,7 +652,7 @@ mod tests {
     fn expect(format_string: &[u8], arguments: &[Argument], expected: &[u8]) {
         let mut arguments = arguments.iter().copied();
         let mut count = 0;
-        let result = unsafe { format(format_string, false, &crate::format::POSIX_NUMERIC, |_| arguments.next().unwrap(), &mut |bytes: &[u8]| {
+        let result = unsafe { format(format_string, Charmap::Latin1, &crate::format::POSIX_NUMERIC, |_| arguments.next().unwrap(), &mut |bytes: &[u8]| {
             assert_eq!(bytes, &expected[count..count + bytes.len()]);
             count += bytes.len();
             Ok(())
@@ -670,7 +671,7 @@ mod tests {
             b"  002a|wo|0x2a",
         );
         for invalid in [b"%2$d".as_slice(), b"%1$d%d", b"%1$d%1$llx", b"%1$*d"] {
-            let result = unsafe { format(invalid, false, &crate::format::POSIX_NUMERIC, |_| panic!("unvalidated argument"), &mut |_: &[u8]| Ok(())) };
+            let result = unsafe { format(invalid, Charmap::Latin1, &crate::format::POSIX_NUMERIC, |_| panic!("unvalidated argument"), &mut |_: &[u8]| Ok(())) };
             assert_eq!(result, Err(EINVAL));
         }
     }
@@ -688,7 +689,7 @@ mod tests {
         ].into_iter();
         let mut output = [0; 10];
         let mut used = 0;
-        let result = unsafe { format_wide(&pattern, false, &crate::format::POSIX_NUMERIC, |kind| {
+        let result = unsafe { format_wide(&pattern, Charmap::Latin1, &crate::format::POSIX_NUMERIC, |kind| {
             assert!(matches!(kind, Kind::WideString | Kind::Int | Kind::Count32));
             args.next().unwrap()
         }, |data| {

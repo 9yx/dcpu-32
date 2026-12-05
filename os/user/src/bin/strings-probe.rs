@@ -306,7 +306,7 @@ fn errors() {
 
 fn character_types_and_locale() {
     type Class = extern "C" fn(i32) -> i32;
-    type LocalClass = extern "C" fn(i32, *mut Locale) -> i32;
+    type LocalClass = unsafe extern "C" fn(i32, *mut Locale) -> i32;
 
     let classes: [(Class, LocalClass); 12] = [
         (isalnum, isalnum_l), (isalpha, isalpha_l), (isblank, isblank_l),
@@ -329,12 +329,12 @@ fn character_types_and_locale() {
         ];
         for ((class, explicit), expected) in classes.into_iter().zip(expected) {
             assert_eq!(class(byte) != 0, expected);
-            assert_eq!(explicit(byte, locale) != 0, expected);
+            assert_eq!(unsafe { explicit(byte, locale) } != 0, expected);
         }
         let low = if upper { byte + 32 } else { byte };
         let high = if lower { byte - 32 } else { byte };
-        assert_eq!((tolower(byte), tolower_l(byte, locale)), (low, low));
-        assert_eq!((toupper(byte), toupper_l(byte, locale)), (high, high));
+        assert_eq!((tolower(byte), unsafe { tolower_l(byte, locale) }), (low, low));
+        assert_eq!((toupper(byte), unsafe { toupper_l(byte, locale) }), (high, high));
     }
     unsafe {
         let errno = __dcpu_errno_location();

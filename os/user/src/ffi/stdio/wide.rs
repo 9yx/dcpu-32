@@ -20,14 +20,14 @@ pub unsafe extern "C" fn fwide(stream: *mut File, mode: c_int) -> c_int {
 }
 
 pub(super) fn get_character(file: &mut File, index: usize) -> Result<Option<Wchar>, u32> {
-    if !file.wide_utf8 {
+    if file.wide_charmap == crate::encoding::Charmap::Latin1 {
         return get_byte(file, index).map(|byte| byte.map(Wchar::from));
     }
     let mut state = 0;
     let mut prefix = [0; 4];
     let mut length = 0;
     let mut read_error = false;
-    let result = decode(true, &mut state, || {
+    let result = decode(file.wide_charmap, &mut state, || {
         let next = get_byte(file, index).inspect_err(|_| read_error = true)?;
         if let Some(byte) = next {
             prefix[length] = byte;
@@ -110,7 +110,7 @@ pub(super) fn write_wide(file: &mut File, index: usize, data: &[Wchar]) -> Resul
     let mut length = 0;
     let mut scalar = [0; 4];
     for &character in data {
-        let encoded = encode(file.wide_utf8, character, &mut scalar).ok_or_else(|| {
+        let encoded = encode(file.wide_charmap, character, &mut scalar).ok_or_else(|| {
             file.state.error = true;
             EILSEQ
         })?;
@@ -158,7 +158,7 @@ pub(super) fn push_character(file: &mut File, character: Wchar) -> Result<bool, 
         return Err(EBADF);
     }
     let mut bytes = [0; 4];
-    let encoded = encode(file.wide_utf8, character, &mut bytes).ok_or(EILSEQ)?;
+    let encoded = encode(file.wide_charmap, character, &mut bytes).ok_or(EILSEQ)?;
     file.used = true;
     Ok(file.state.push_back_bytes(encoded))
 }
