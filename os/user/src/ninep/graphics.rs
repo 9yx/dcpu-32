@@ -1066,6 +1066,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         }
         let previous_modal = self.windows.system_modal();
         let had_layers = self.child_layers.as_ref().is_some_and(|layers| layers.has_layers());
+        for queue in self.pm_queues.process_queues(process).into_iter().take_while(|&queue| queue != 0) {
+            self.discard_pm_queue_windows(queue);
+        }
         self.windows.reset_process(process);
         self.atoms.reset_process(process);
         if let Some(layers) = self.child_layers.as_mut() {
@@ -1221,20 +1224,54 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn lock_pm_window(&mut self, process: u32, hwnd: u32, acquire: bool) -> Result<(), u32> {
-        if acquire && Self::pm_destruction_pending(&self.pm_queues, &self.windows, hwnd) {
+        // A prepared scope freezes the hierarchy while WM_DESTROY runs.
+        // Refuse further locks once destruction starts waiting for existing locks.
+        if acquire && self.pm_queues.pending_destroys().any(|(queue, scope)| {
+            self.pm_queues.pending_destroy(queue).is_some() && self.windows.pm_in_subtree(scope, hwnd)
+        }) {
             return Err(EBUSY);
         }
         self.windows.lock_pm_window(process, hwnd, acquire)
     }
 
+    fn pm_scope_contains(windows: &SessionWindows, queue: u32, scope: u32, hwnd: u32) -> bool {
+        if scope == pm_queue::WHOLE_QUEUE_SCOPE {
+            windows.pm_in_queue_scope(queue, hwnd)
+        } else {
+            windows.pm_in_subtree(scope, hwnd)
+        }
+    }
+
     fn pm_destruction_pending(queues: &pm_queue::Queues, windows: &SessionWindows, hwnd: u32) -> bool {
-        queues.pending_destroys().any(|root| windows.pm_in_subtree(root, hwnd))
+        queues.pending_destroys().any(|(queue, scope)| Self::pm_scope_contains(windows, queue, scope, hwnd))
+    }
+
+    fn pm_destruction_overlaps(&self, hwnd: u32, skip: Option<u32>) -> bool {
+        self.pm_queues.pending_destroys().any(|(queue, scope)| {
+            if Some(queue) == skip { return false; }
+            if Self::pm_scope_contains(&self.windows, queue, scope, hwnd) { return true; }
+            if scope == pm_queue::WHOLE_QUEUE_SCOPE {
+                self.windows.pm_queue_scope(queue).into_iter().take_while(|&entry| entry != 0)
+                    .any(|entry| self.windows.pm_in_subtree(hwnd, entry))
+            } else {
+                self.windows.pm_in_subtree(hwnd, scope)
+            }
+        })
+    }
+
+    fn discard_pm_queue_windows(&mut self, queue: u32) {
+        for hwnd in self.windows.reset_pm_queue(queue).into_iter().take_while(|&hwnd| hwnd != 0) {
+            self.pm_queues.discard_window(hwnd);
+            self.calls.remove_window(hwnd);
+        }
+        self.reap_pm_window_resources();
     }
 
     fn destroy_pm_window(&mut self, window: u32) -> Result<(), u32> {
         if self.windows.pm_subtree_locked(window) { return Err(EBUSY); }
         self.windows.expose_pm_parent(window)?;
-        while let Some(hwnd) = self.windows.pm_subtree_leaf(window) {
+        let children = self.windows.pm_window_snapshot(window, true)?;
+        for hwnd in children.into_iter().rev().filter(|&hwnd| hwnd != 0).chain(core::iter::once(window)) {
             self.pm_queues.discard_window(hwnd);
             self.calls.remove_window(hwnd);
             self.windows.release_pm(hwnd);
@@ -1245,6 +1282,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn pm_create_window(&mut self, queue: u32, data_bytes: u16, mut spec: PmWindowSpec<'_>) -> Result<(), u32> {
         let process = self.pm_queues.owner_for_window_request(queue)?;
+        if Self::pm_destruction_pending(&self.pm_queues, &self.windows, spec.parent) { return Err(EBUSY); }
         if data_bytes != 0 {
             let allocate = self.pm_data_allocate.ok_or(ENOSPC)?;
             let data = allocate(usize::from(data_bytes))?;
@@ -1464,6 +1502,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 return Ok(record.len());
             }
+            if operation == pm_queue::SET_WINDOW_PARENT {
+                self.pm_queues.query_process(queue)?;
+                let redraw = u32::from_le_bytes(id);
+                let parent = u32::from_le_bytes(interval);
+                if redraw > 1 { return Err(EINVAL); }
+                if self.pm_destruction_overlaps(window, None)
+                    || Self::pm_destruction_pending(&self.pm_queues, &self.windows, parent)
+                {
+                    return Err(EBUSY);
+                }
+                self.windows.reparent_pm_window(window, parent, redraw != 0)?;
+                self.redraw_child_layers(false);
+                self.pm_queues.set_reply(queue, 1);
+                return Ok(record.len());
+            }
             if operation == pm_queue::ENUM_DIALOG_ITEM {
                 let process = self.pm_queues.query_process(queue)?;
                 let [code, lock] = id.as_chunks::<2>().0 else { unreachable!() };
@@ -1666,7 +1719,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     return Ok(record.len());
                 }
                 if operation == pm_queue::CANCEL_DESTROY_WINDOW && range == [0; 4] {
-                    if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                    if self.windows.pm_queue(window) != Some(queue)
+                        && !(window == pm_queue::WHOLE_QUEUE_SCOPE && self.pm_queues.destroy_scope(queue) == Some(window))
+                    {
+                        return Err(EPERM);
+                    }
                     self.pm_queues.clear_destroy(queue, window)?;
                     return Ok(record.len());
                 }
@@ -1807,7 +1864,22 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.calls.reply_pm(queue, token, window as i32)?;
                         return Ok(record.len());
                     }
+                    pm_queue::PREPARE_QUEUE_DESTROY if range == [0; 4] && window == 0 => {
+                        let scope = self.windows.pm_queue_scope(queue);
+                        if scope.into_iter().take_while(|&hwnd| hwnd != 0).any(|hwnd| self.pm_destruction_overlaps(hwnd, None)) {
+                            return Err(EBUSY);
+                        }
+                        self.pm_queues.prepare_destroy(queue, pm_queue::WHOLE_QUEUE_SCOPE)?;
+                        return Ok(record.len());
+                    }
+                    pm_queue::PREPARE_WINDOW_DESTROY if range == [0; 4] => {
+                        if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        if self.pm_destruction_overlaps(window, None) { return Err(EBUSY); }
+                        self.pm_queues.prepare_destroy(queue, window)?;
+                        return Ok(record.len());
+                    }
                     pm_queue::CREATE_WINDOW if range[2..] == [0; 2] => {
+                        if Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) { return Err(EBUSY); }
                         let child_id = u16::from_le_bytes([range[0], range[1]]);
                         let hwnd = self.windows.reserve_pm(process, queue, window, child_id)?;
                         self.pm_queues.set_reply(queue, hwnd);
@@ -1817,9 +1889,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         if self.windows.pm_queue(window) != Some(queue) {
                             return Err(EPERM);
                         }
-                        if self.pm_queues.pending_destroys().any(|root| {
-                            self.windows.pm_in_subtree(root, window) || self.windows.pm_in_subtree(window, root)
-                        }) {
+                        let prepared = self.pm_queues.destroy_scope(queue);
+                        if prepared.is_some_and(|root| root != window) || self.pm_destruction_overlaps(window, prepared.map(|_| queue)) {
                             return Err(EBUSY);
                         }
                         if range[0] == 0 {
@@ -1843,7 +1914,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let request = if bytes.len() == 12 { &bytes[..8] } else { bytes };
         let size = self.pm_queues.request(queue, request, window)?;
         if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) {
-            self.windows.reset_pm_queue(queue);
+            self.discard_pm_queue_windows(queue);
             self.calls.close_pm_queue(queue);
             self.reap_pm_window_resources();
         }
@@ -2153,6 +2224,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let (process, _) = self.calls.sender(slot)?;
         if self.pm_queues.owner_for_window_request(source)? != process
             || self.windows.pm_queue(destroyed) != Some(source)
+                && self.pm_queues.destroy_scope(source).is_none_or(|root| !Self::pm_scope_contains(&self.windows, source, root, destroyed))
         {
             return Err(EPERM);
         }
@@ -3167,6 +3239,25 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(request) = self.pm_queues.take_window_reply(handle, output.len())? {
                     return match request {
+                        pm_queue::WindowReply::DestroyScope(root) => {
+                            let windows = if root == pm_queue::WHOLE_QUEUE_SCOPE {
+                                self.windows.pm_queue_scope(handle)
+                            } else {
+                                let mut children = self.windows.pm_window_snapshot(root, true)?;
+                                children.rotate_right(1);
+                                children[0] = root;
+                                children
+                            };
+                            // The scope may shrink if another queue drops during destruction.
+                            let count = windows.iter().take_while(|&&hwnd| hwnd != 0).count();
+                            let reply = &mut output[..pm_queue::DESTROY_SCOPE_BYTES];
+                            reply.fill(0);
+                            reply[..4].copy_from_slice(&(count as u32).to_le_bytes());
+                            for (field, hwnd) in reply[4..].as_chunks_mut::<4>().0.iter_mut().zip(windows) {
+                                *field = hwnd.to_le_bytes();
+                            }
+                            Ok(reply.len())
+                        }
                         pm_queue::WindowReply::WindowTextChunk { token, offset, length } => {
                             self.read_pm_window_text(handle, token, offset, length, output)
                         }
@@ -3669,6 +3760,22 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             let played = self.pm_system_values.alarm(style).zip(self.speaker)
                                 .is_some_and(|(tone, play)| play(tone, 0).is_ok());
                             self.calls.replace_local_result(slot, i32::from(played))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::NOTIFY_WINDOW_DESTROY => {
+                            let (process, _) = self.calls.sender(slot)?;
+                            let source = u32::from_le_bytes(*source);
+                            let hwnd = u32::from_le_bytes(*window);
+                            if self.pm_queues.owner_for_window_request(source)? != process
+                                || self.pm_queues.destroy_scope(source).is_none_or(|root| !Self::pm_scope_contains(&self.windows, source, root, hwnd))
+                            {
+                                return Err(EPERM);
+                            }
+                            let target = self.windows.pm_queue(hwnd).ok_or(ENOENT)?;
+                            let process = self.pm_queues.bound_process(target)?;
+                            self.calls.initiate_pm(slot, source, target, SessionMessage {
+                                process, window: hwnd, id: pm_queue::PM_NOTIFY_WINDOW_DESTROY, wparam: 0, lparam: 0,
+                            })?;
                             return Ok(request.len());
                         }
                         pm_queue::SEND_WINDOW_DESTROYING => {
@@ -4712,7 +4819,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     fn close(&mut self, node: Self::Node) {
         match node {
             GraphicsNode::PmQueueOwner(handle) => {
-                self.windows.reset_pm_queue(handle);
+                self.discard_pm_queue_windows(handle);
                 self.pm_queues.close(handle);
                 self.calls.close_pm_queue(handle);
                 self.reap_pm_window_resources();
@@ -7445,12 +7552,20 @@ mod tests {
         export.write(locker, 0, &lock).unwrap();
         export.read(locker, 0, &mut reply).unwrap();
         assert_eq!(u32::from_le_bytes(reply), child);
+        let prepare = pm_queue::window_request(0, 0, pm_queue::PREPARE_WINDOW_DESTROY, parent);
+        export.write(owner, 0, &prepare).unwrap();
+        let mut scope = [0; pm_queue::DESTROY_SCOPE_BYTES];
+        assert_eq!(export.read(owner, 0, &mut scope), Ok(scope.len()));
+        assert_eq!(export.write(other, 0, &lock), Ok(lock.len()));
+        assert_eq!(export.read(other, 0, &mut reply), Ok(4));
+        let unlock = pm_queue::window_request(0, 0, pm_queue::LOCK_WINDOW, child);
+        assert_eq!(export.write(other, 0, &unlock), Ok(unlock.len()));
+        assert_eq!(export.read(other, 0, &mut reply), Ok(4));
         let destroy = pm_queue::window_request(1, 0, pm_queue::DESTROY_WINDOW, parent);
         export.write(owner, 0, &destroy).unwrap();
         assert_eq!(export.stat_open(node, owner).unwrap().st_size, 0);
         assert_eq!(export.read(owner, 0, &mut reply), Err(EAGAIN));
         assert_eq!(export.write(other, 0, &lock), Err(EBUSY));
-        let unlock = pm_queue::window_request(0, 0, pm_queue::LOCK_WINDOW, child);
         assert_eq!(export.write(other, 0, &unlock), Err(EPERM));
         let cancel = pm_queue::window_request(0, 0, pm_queue::CANCEL_DESTROY_WINDOW, parent);
         export.write(owner, 0, &cancel).unwrap();

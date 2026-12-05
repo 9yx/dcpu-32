@@ -148,6 +148,12 @@ pub extern "C" fn WINISCHILD(thread: &Thread<'_>, hwnd: u32, parent: u32) -> u32
     unsafe { (DCPU32_PMWIN_QUEUE.is_child)(thread, hwnd, parent) }
 }
 
+#[link_section = ".text.os2.23"]
+#[no_mangle]
+pub extern "C" fn WINSETPARENT(thread: &Thread<'_>, hwnd: u32, parent: u32, redraw: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_parent)(thread, hwnd, parent, redraw) }
+}
+
 #[link_section = ".text.os2.24"]
 #[no_mangle]
 pub extern "C" fn WINSETOWNER(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {

@@ -106,6 +106,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_window_proc: window::query_window_proc,
     query_queue_info: window::query_queue_info,
     set_mult_window_pos: window::set_mult_window_pos,
+    set_parent: window::set_parent,
     query_clipboard_viewer: window::query_clipboard_viewer,
 };
 
@@ -174,6 +175,8 @@ extern "C" fn destroy(thread: &mut Thread<'_>, queue: u32) -> u32 {
     let Some(fd) = owner().and_then(|owner| thread.descriptor_by_queue(queue, owner)) else {
         return 0;
     };
+    window::notify_queue_destroy(thread, (queue, fd));
+    if window::queue_descriptor(thread) != Some((queue, fd)) { return 1; }
     if write_record(fd, &wire::select(0, 0, wire::DESTROY)).is_err() { return 0; }
     u32::from(thread.destroy_queue(queue))
 }
@@ -275,6 +278,7 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
         wire::PM_QUERY_TEXT_LENGTH => u32::from(window::query_text_length(thread, hwnd, true)),
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
         wire::PM_QUERY_WINDOW_TEXT => window::receive_query_text(thread, hwnd, queue.1, token, first),
+        wire::PM_NOTIFY_WINDOW_DESTROY => window::receive_window_destroy(thread, hwnd),
         _ => thread.dispatch_sent(hwnd, id, first as usize, u32::from_le_bytes(*second) as usize) as u32,
     };
     if window::queue_descriptor(thread) == Some(queue) {
@@ -288,6 +292,10 @@ fn queue_reply(fd: i32, request: &[u8]) -> Option<u32> {
 
 fn queue_record<const N: usize>(fd: i32, request: &[u8]) -> Option<[u8; N]> {
     write_record(fd, request).ok()?;
+    read_record(fd)
+}
+
+fn read_record<const N: usize>(fd: i32) -> Option<[u8; N]> {
     let mut reply = [0; N];
     loop {
         match read(fd, &mut reply) {

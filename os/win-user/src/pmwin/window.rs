@@ -196,6 +196,20 @@ impl Thread<'_> {
         true
     }
 
+    pub fn mark_window_destruction(&mut self, root: u32, scope: &[u32]) -> bool {
+        if self.windows.find(root).is_none() {
+            return false;
+        }
+        let selected = |handle| scope.contains(&handle);
+        if self.windows.0.iter().flatten().any(|window| selected(window.handle) && window.destroying != 0) {
+            return false;
+        }
+        for window in self.windows.0.iter_mut().flatten().filter(|window| selected(window.handle)) {
+            window.destroying = root;
+        }
+        true
+    }
+
     pub fn next_destroying_window(&self, root: u32, after: u32) -> Option<(u32, WindowProc)> {
         self.windows.0.iter().flatten()
             .filter(|window| window.destroying == root && window.handle > after)

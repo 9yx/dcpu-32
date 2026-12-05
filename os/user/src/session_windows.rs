@@ -1152,11 +1152,29 @@ impl SessionWindows {
         self.pm_exists(ancestor)
     }
 
-    pub(crate) fn pm_subtree_leaf(&self, ancestor: u32) -> Option<u32> {
-        // Parents always precede their children in the ID sequence.
-        self.windows.iter().flatten().filter(|window| window.pm.is_some())
-            .map(|window| PM_HWND | window.id)
-            .filter(|&hwnd| self.pm_in_subtree(ancestor, hwnd)).max()
+    pub(crate) fn reparent_pm_window(&mut self, hwnd: u32, parent: u32, redraw: bool) -> Result<(), u32> {
+        let old = self.pm_window(hwnd).ok_or(ENOENT)?;
+        if !self.pm_exists(parent) || self.pm_in_subtree(hwnd, parent) { return Err(EINVAL); }
+        if old.parent == parent { return Ok(()); }
+
+        let old_coverage = if redraw { self.pm_parent_coverage(old) } else { None };
+        self.pm_window_mut(hwnd).unwrap().parent = parent;
+        self.position_pm(hwnd, old.bounds, old.visible, false, 3)?;
+
+        if let Some(coverage) = old_coverage {
+            self.invalidate_pm_window(old.parent, coverage)?;
+        }
+        if redraw && self.pm_visible(hwnd) {
+            let new = self.pm_window(hwnd).unwrap();
+            let [x, y, width, height] = new.bounds;
+            if let Some([l, b, r, t]) = self.pm_parent_coverage(new) {
+                self.invalidate_pm_window(parent, [l, b, r, t])?;
+                self.invalidate_pm_window(hwnd, [l - x, b - y, r - x, t - y])?;
+            } else if parent == 1 && width > 0 && height > 0 {
+                self.invalidate_pm_window(hwnd, [0, 0, width, height])?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn register_pm_destroy(&mut self, hwnd: u32, register: bool) -> Result<(), u32> {
@@ -1194,20 +1212,38 @@ impl SessionWindows {
         Ok(())
     }
 
-    pub(crate) fn reset_pm_queue(&mut self, queue: u32) {
+    pub(crate) fn pm_in_queue_scope(&self, queue: u32, mut hwnd: u32) -> bool {
+        while let Some(window) = self.pm_window(hwnd) {
+            if window.queue == queue { return true; }
+            hwnd = window.parent;
+        }
+        false
+    }
+
+    pub(crate) fn pm_queue_scope(&self, queue: u32) -> [u32; MAX_WINDOWS] {
+        let mut scope = [0; MAX_WINDOWS];
+        for (slot, window) in scope.iter_mut().zip(self.windows.iter().flatten().filter_map(|window| {
+            let hwnd = window.id | PM_HWND;
+            (window.pm.is_some() && self.pm_in_queue_scope(queue, hwnd)).then_some(hwnd)
+        })) {
+            *slot = window;
+        }
+        scope
+    }
+
+    pub(crate) fn reset_pm_queue(&mut self, queue: u32) -> [u32; MAX_WINDOWS] {
+        let scope = self.pm_queue_scope(queue);
         if self.pm_capture().is_some_and(|(owner, _)| owner == queue) {
             self.capture = None;
         }
-        for (index, slot) in self.windows.iter_mut().enumerate() {
-            if slot.and_then(|window| window.pm).is_some_and(|window| window.queue == queue) {
-                *slot = None;
-                self.pm_data[index] = None;
-            }
+        for hwnd in scope.into_iter().take_while(|&hwnd| hwnd != 0) {
+            self.release_pm(hwnd);
         }
         if self.pm_focus_change.is_some_and(|change| change.queue == queue) { self.pm_focus_change = None; }
         if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
         self.replace_lost_pm_modal();
         self.reap_pm_locks(None);
+        scope
     }
 
     pub(crate) fn publish(&mut self, id: u32) -> Result<(), u32> {

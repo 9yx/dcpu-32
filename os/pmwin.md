@@ -22,6 +22,8 @@ WinLockWindow maintains a per-process lock count for an HWND. WinQueryWindowLock
 
 WinQueryWindow finds the parent, the top and bottom immediate child, and neighbors in the current Z-order. The graphics service can lock the found HWND in the same request. WinCreateWindow accepts an owner from the same queue. WinSetOwner changes or clears this association. QW_OWNER returns the stored HWND, including the case where the owner has already been destroyed. QW_FRAMEOWNER searches among the owner's live ancestors for a window with the same parent. Traversal of main windows for ALT+ESC is still open.
 
+WinSetParent moves a window to the top of its new parent's children and preserves its local coordinates and owner. Setting the current parent preserves Z-order. The graphics service keeps the hierarchy across queues and routes WM_DESTROY for each descendant to its own window procedure when an application destroys the subtree.
+
 WinQueryClassName copies the class name into the buffer with a terminating NUL. For zero length, the caller provides space for the full name. WinQueryWindowProcess obtains the PID and TID of the creator from the window's queue. For the desktop and the object window, the PID of the graphics service and the TID of its main thread are returned.
 
 WinIsWindowEnabled reads the window's own WS_DISABLED bit. WinEnableWindow changes this bit and synchronously sends WM_ENABLE to the changed application window, including in another process of the same session. The desktop and the object window also allow the state to be changed. The graphics service preserves its own bits for child windows in the process. A repeated call with the same value leaves the state and message queue unchanged.

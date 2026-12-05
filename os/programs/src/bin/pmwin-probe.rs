@@ -42,6 +42,8 @@ static BATCH_NOTICE_WINDOW: AtomicU32 = AtomicU32::new(0);
 static BATCH_OTHER_WINDOW: AtomicU32 = AtomicU32::new(0);
 static BATCH_QUERY_POSITION: AtomicUsize = AtomicUsize::new(0);
 static BATCH_OTHER_X: AtomicU32 = AtomicU32::new(0);
+static REPARENT_DESTROY_TARGET: AtomicU32 = AtomicU32::new(0);
+static REPARENT_DESTROY_THREAD: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_TRACE: AtomicU32 = AtomicU32::new(0);
@@ -197,6 +199,9 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             0
         }
         WM_DESTROY => {
+            if REPARENT_DESTROY_TARGET.load(Relaxed) == hwnd {
+                REPARENT_DESTROY_THREAD.store(dcpu32_user::pthread::thread_self(), Release);
+            }
             if hwnd == LOCK_TEST_WINDOW.load(Relaxed) {
                 let focus_lost = FOCUS_TRACE.load(Acquire) == 0x1212;
                 LOCK_DESTROY_NOTIFIED.store(if focus_lost { 1 } else { 2 }, Release);
@@ -821,6 +826,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(query_ptr(&thread, hwnd, dcpu32_win_user::pmwin::QWP_PFNWP) as usize == window_proc as WindowProc as usize);
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let reparent: extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
     let sender = dcpu32_user::fork().map_err(|_| line!())?;
     if sender == 0 {
         let mut unused = [];
@@ -838,13 +845,15 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
             && unchanged == [b'!'; 4];
         let hab = initialize(&mut sender, 0);
         let hmq = create(&mut sender, hab, 1);
+        let reparented = reparent(&sender, hwnd, HWND_OBJECT, 0) == 1
+            && reparent(&sender, hwnd, parent, 0) == 1;
         let isolated = hmq != 0 && create_hwnd(&mut sender, HWND_OBJECT, 13) == 0
             && destroy_window(&mut sender, hwnd) == 0 && subclass(hwnd, Some(replacement_proc)).is_none()
             && query_ptr(&sender, hwnd, dcpu32_win_user::pmwin::QWP_PFNWP).is_null();
         let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
             && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
         let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
-        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && read_text && read_unhandled && isolated && toggled && posted)));
+        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && read_text && read_unhandled && reparented && isolated && toggled && posted)));
     }
     expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
     expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);
@@ -925,12 +934,16 @@ impl SendTest {
     fn create_object(self, thread: &mut Thread<'_>) -> (u32, u32, u32) {
         let hab = (self.initialize)(thread, 0);
         let hmq = (self.create_queue)(thread, hab, 2);
-        let hwnd = unsafe { (self.create_window)(thread, &CreateWindow {
+        let hwnd = self.new_object(thread);
+        (hab, hmq, hwnd)
+    }
+
+    fn new_object(self, thread: &mut Thread<'_>) -> u32 {
+        unsafe { (self.create_window)(thread, &CreateWindow {
             presentation: core::ptr::null(), control: 21_usize as *const _, id: 21, behind: HWND_TOP,
             owner: 0, height: 20, width: 30, y: 8, x: -5, style: 0,
             text: c"Send test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent: HWND_OBJECT,
-        }) };
-        (hab, hmq, hwnd)
+        }) }
     }
 }
 
@@ -939,10 +952,12 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
     let mut buffer = [];
     let mut thread = Thread::new(&mut buffer);
     let (hab, hmq, hwnd) = test.create_object(&mut thread);
-    let mut handles = [0; 8];
+    let extra = test.new_object(&mut thread);
+    let mut handles = [0; 12];
     handles[..4].copy_from_slice(&hwnd.to_le_bytes());
-    handles[4..].copy_from_slice(&hmq.to_le_bytes());
-    let queued = hwnd != 0 && (test.post)(&mut thread, hwnd, 0x401, 7, 8) == 1;
+    handles[4..8].copy_from_slice(&hmq.to_le_bytes());
+    handles[8..].copy_from_slice(&extra.to_le_bytes());
+    let queued = hwnd != 0 && extra != 0 && (test.post)(&mut thread, hwnd, 0x401, 7, 8) == 1;
     let written = dcpu32_user::write(test.report, &handles) == Ok(handles.len());
     let mut message = Message::default();
     let passed = queued && written
@@ -982,10 +997,11 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     if unsafe { dcpu32_user::ffi::pthread_create(&mut receiver, core::ptr::null(), send_receiver, arg) } != 0 {
         return Err(line!());
     }
-    let mut handles = [0; 8];
+    let mut handles = [0; 12];
     if dcpu32_user::read(input, &mut handles) != Ok(handles.len()) { return Err(line!()); }
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
-    let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
+    let remote_queue = u32::from_le_bytes(handles[4..8].try_into().unwrap());
+    let remote_child = u32::from_le_bytes(handles[8..].try_into().unwrap());
     check_queue_info(&entry, &thread, remote_queue, receiver)?;
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
@@ -1001,6 +1017,25 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
+    let set_parent: extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
+    let destroy_window: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let is_window: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let temporary = test.new_object(&mut thread);
+    if temporary == 0 || remote_child == 0
+        || set_parent(&thread, remote_child, temporary, 0) != 1
+        || set_parent(&thread, temporary, remote_child, 0) != 0
+    {
+        return Err(line!());
+    }
+    REPARENT_DESTROY_TARGET.store(remote_child, Relaxed);
+    REPARENT_DESTROY_THREAD.store(0, Relaxed);
+    if destroy_window(&mut thread, temporary) != 1
+        || REPARENT_DESTROY_THREAD.load(Acquire) != receiver
+        || is_window(&thread, 0, remote_child) != 0
+    {
+        return Err(line!());
+    }
     check_window_enabled(&entry, &mut thread, remote, None)?;
     SEND_TRACE.store(1, Relaxed);
     if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
@@ -1008,6 +1043,12 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
+    let attached = test.new_object(&mut thread);
+    if attached == 0 || set_parent(&thread, attached, remote, 1) != 1 {
+        return Err(line!());
+    }
+    REPARENT_DESTROY_TARGET.store(attached, Relaxed);
+    REPARENT_DESTROY_THREAD.store(0, Relaxed);
     if (test.post)(&mut thread, remote, 0x500, 0, 0) != 1
         || dcpu32_user::read(input, &mut [0]) != Ok(1)
         || send(&mut thread, remote, 0x484, remote_queue as usize, 0) != 0
@@ -1016,7 +1057,12 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
-    if subclass(remote, Some(replacement_proc)).is_some() { return Err(line!()); }
+    if REPARENT_DESTROY_THREAD.load(Acquire) != dcpu32_user::pthread::thread_self()
+        || is_window(&thread, 0, attached) != 0 || subclass(remote, Some(replacement_proc)).is_some()
+    {
+        return Err(line!());
+    }
+    REPARENT_DESTROY_TARGET.store(0, Relaxed);
     check_timers(&entry, test, &mut thread, hab, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
@@ -1195,6 +1241,7 @@ fn check_window_state(
     )?;
     check_dialog_item_enum(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, u32::from(id), 0))?;
     check_mult_window_pos(&entry, thread, hab, destroy, |thread, parent, id| new_window(thread, parent, id, 0))?;
+    check_window_reparent(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, id, 0))?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -1586,6 +1633,41 @@ fn check_window_data(
     Ok(())
 }
 
+fn check_window_reparent(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    destroy: DestroyWindow, create: impl Fn(&mut Thread<'_>, u32, u32) -> u32,
+) -> Result<(), u32> {
+    let set_parent: extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let is_window: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let first = create(thread, HWND_OBJECT, 31);
+    let child = create(thread, first, 32);
+    let second = create(thread, HWND_OBJECT, 33);
+    let sibling = create(thread, second, 34);
+    if [first, child, second, sibling].contains(&0) { return Err(line!()); }
+    let mut old = WindowPos::default();
+    let mut current = WindowPos::default();
+    if position(thread, child, Some(&mut old)) != 1
+        || set_parent(thread, child, second, 0) != 1 || query(thread, second, QW_TOP, 0) != child
+        || query(thread, first, QW_TOP, 0) != 0 || set_parent(thread, sibling, second, 0) != 1
+        || query(thread, second, QW_TOP, 0) != child
+        || set_parent(thread, second, child, 0) != 0 || set_parent(thread, child, 0, 0) != 0
+        || set_parent(thread, child, HWND_DESKTOP, 1) != 1 || query(thread, child, QW_PARENT, 0) != DESKTOP_WINDOW
+        || set_parent(thread, child, second, 0) != 1 || query(thread, child, QW_PARENT, 0) != second
+        || position(thread, child, Some(&mut current)) != 1
+        || (current.x, current.y, current.width, current.height) != (old.x, old.y, old.width, old.height)
+        || destroy(thread, second) != 1 || is_window(thread, 0, child) != 0 || is_window(thread, 0, sibling) != 0
+        || destroy(thread, first) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
 fn check_mult_window_pos(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     anchor: u32, destroy: DestroyWindow, create: impl Fn(&mut Thread<'_>, u32, u32) -> u32,
@@ -1903,11 +1985,10 @@ fn check_window_lock(
     let destroyed = destroy(thread, hwnd);
     let joined = dcpu32_user::pthread::thread_join(receiver);
     LOCK_TEST_WINDOW.store(0, Relaxed);
-    if destroyed != 1 || joined != Ok(0) || is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0
-        || REGISTERED_DESTROY_TRACE.load(Relaxed) != 1
-    {
-        return Err(line!());
-    }
+    if destroyed != 1 { return Err(line!()); }
+    if joined != Ok(0) { return Err(line!()); }
+    if is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0 { return Err(line!()); }
+    if REGISTERED_DESTROY_TRACE.load(Relaxed) != 1 { return Err(line!()); }
     let query_focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
     if query_focus(thread, HWND_DESKTOP, 0) != 0 || FOCUS_TRACE.load(Acquire) != 0x1212 {
         return Err(line!());

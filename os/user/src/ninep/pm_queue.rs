@@ -89,6 +89,13 @@ pub const POSITION_BATCH_CHUNK: [u8; 8] = select(0, 0, 79);
 pub const CANCEL_POSITION_BATCH: [u8; 8] = select(0, 0, 80);
 pub const POSITION_FIELDS_BYTES: usize = 28;
 pub const POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, POSITION_WINDOW_BATCH);
+pub const SET_WINDOW_PARENT: u32 = 81;
+pub const PREPARE_WINDOW_DESTROY: u32 = 82;
+pub const NOTIFY_WINDOW_DESTROY: u32 = 83;
+pub const PREPARE_QUEUE_DESTROY: u32 = 84;
+pub const WHOLE_QUEUE_SCOPE: u32 = 1;
+pub const DESTROY_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
+pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
@@ -337,6 +344,7 @@ struct Queue {
     handle_pending: bool,
     reply: Option<Reply>,
     selection: Option<Selection>,
+    destroy_scope: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -355,6 +363,7 @@ enum Reply {
 pub(super) enum WindowReply {
     ChildIds { parent: u32, first: u16, last: u16 },
     ClassName(u32),
+    DestroyScope(u32),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
 
@@ -367,6 +376,7 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
+            Self::Window(WindowReply::DestroyScope(_)) => DESTROY_SCOPE_BYTES,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
             Self::KeyStateTable => KEY_STATE_BYTES,
@@ -500,7 +510,7 @@ impl Queues {
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
             observed_time: None, status_seen: QueueStatusSeen::default(),
-            handle_pending: false, reply: None, selection: None });
+            handle_pending: false, reply: None, selection: None, destroy_scope: 0 });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -573,11 +583,17 @@ impl Queues {
         Ok(())
     }
 
+    pub fn process_queues(&self, process: u32) -> [u32; QUEUES] {
+        let mut handles = [0; QUEUES];
+        for (handle, queue) in handles.iter_mut().zip(self.queues.iter().flatten().filter(|queue| queue.process == process)) {
+            *handle = queue.handle;
+        }
+        handles
+    }
+
     pub fn reset_process(&mut self, process: u32) {
-        for index in 0..self.queues.len() {
-            if let Some(queue) = self.queues[index].filter(|queue| queue.process == process) {
-                self.close(queue.handle);
-            }
+        for handle in self.process_queues(process).into_iter().take_while(|&handle| handle != 0) {
+            self.close(handle);
         }
     }
 
@@ -685,17 +701,41 @@ impl Queues {
         }
     }
 
-    pub fn pending_destroys(&self) -> impl Iterator<Item = u32> + '_ {
-        self.queues.iter().flatten().filter_map(|queue| match queue.reply {
-            Some(Reply::Destroy(hwnd)) => Some(hwnd),
-            _ => None,
+    pub fn prepare_destroy(&mut self, handle: u32, hwnd: u32) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        let slot = self.index(handle)?;
+        let queue = self.queues[slot].as_mut().unwrap();
+        if queue.destroy_scope != 0 { return Err(EBUSY); }
+        queue.destroy_scope = hwnd;
+        queue.reply = Some(Reply::Window(WindowReply::DestroyScope(hwnd)));
+        Ok(())
+    }
+
+    pub fn destroy_scope(&self, handle: u32) -> Option<u32> {
+        let hwnd = self.queues[self.index(handle).ok()?]?.destroy_scope;
+        (hwnd != 0).then_some(hwnd)
+    }
+
+    pub fn pending_destroys(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.queues.iter().flatten().filter_map(|queue| {
+            let root = if queue.destroy_scope != 0 { queue.destroy_scope } else {
+                match queue.reply {
+                    Some(Reply::Destroy(hwnd)) => hwnd,
+                    _ => return None,
+                }
+            };
+            Some((queue.handle, root))
         })
     }
 
     pub fn clear_destroy(&mut self, handle: u32, hwnd: u32) -> Result<(), u32> {
-        if self.pending_destroy(handle) != Some(hwnd) { return Err(ENOENT); }
+        if self.pending_destroy(handle) != Some(hwnd) && self.destroy_scope(handle) != Some(hwnd) {
+            return Err(ENOENT);
+        }
         let slot = self.index(handle)?;
-        self.queues[slot].as_mut().unwrap().reply = None;
+        let queue = self.queues[slot].as_mut().unwrap();
+        queue.destroy_scope = 0;
+        queue.reply = None;
         Ok(())
     }
 

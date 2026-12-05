@@ -336,6 +336,13 @@ pub(super) extern "C" fn query_window_process(
     1
 }
 
+pub(super) extern "C" fn set_parent(thread: &Thread<'_>, hwnd: u32, parent: u32, redraw: u32) -> u32 {
+    let request = wire::window_request_with_value(
+        u16::from(redraw != 0), 0, wire::SET_WINDOW_PARENT, session_window(hwnd), session_window(parent),
+    );
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
 pub(super) extern "C" fn set_owner(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {
     let request = wire::window_relation(wire::SET_WINDOW_OWNER, session_window(hwnd), session_window(owner));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
@@ -700,9 +707,53 @@ fn send_registered_destroy(thread: &mut Thread<'_>, queue: (u32, i32), hwnd: u32
     let _ = close(fd);
 }
 
+fn read_destroy_scope(fd: i32) -> Option<([u32; dcpu32_win_user::pmwin::WINDOW_CAPACITY], usize)> {
+    let scope = super::read_record::<{wire::DESTROY_SCOPE_BYTES}>(fd)?;
+    let (header, handles) = scope.split_first_chunk::<4>()?;
+    let len = u32::from_le_bytes(*header) as usize;
+    let mut windows = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
+    for (hwnd, value) in windows.get_mut(..len)?.iter_mut().zip(handles.as_chunks::<4>().0) {
+        *hwnd = u32::from_le_bytes(*value);
+    }
+    Some((windows, len))
+}
+
+fn notify_remote_destroy(thread: &mut Thread<'_>, queue: (u32, i32), window: u32) {
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return; };
+    let request = wire::window_relation(wire::NOTIFY_WINDOW_DESTROY, window, queue.0);
+    if write_record(fd, &request).is_ok() { let _ = super::await_send(thread, Some(queue), fd); }
+    let _ = close(fd);
+}
+
+pub(super) fn notify_queue_destroy(thread: &mut Thread<'_>, queue: (u32, i32)) {
+    let request = wire::window_request(0, 0, wire::PREPARE_QUEUE_DESTROY, 0);
+    if write_record(queue.1, &request).is_err() { return; }
+    let Some((windows, count)) = read_destroy_scope(queue.1) else {
+        let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, wire::WHOLE_QUEUE_SCOPE));
+        return;
+    };
+    for &hwnd in &windows[..count] {
+        if queue_descriptor(thread) != Some(queue) { break; }
+        if thread.window_proc(hwnd).is_none() {
+            notify_remote_destroy(thread, queue, hwnd);
+        }
+    }
+}
+
 fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     let Some(queue) = queue_descriptor(thread) else { return false; };
-    if !thread.begin_window_destruction(hwnd) { return false; }
+    let prepare = wire::window_request(0, 0, wire::PREPARE_WINDOW_DESTROY, hwnd);
+    if write_record(queue.1, &prepare).is_err() { return false; }
+    let cancel = || { let _ = write_record(queue.1, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, hwnd)); };
+    let Some((windows, count)) = read_destroy_scope(queue.1) else {
+        cancel();
+        return false;
+    };
+    let windows = &windows[..count];
+    if windows.first().copied() != Some(hwnd) || !thread.mark_window_destruction(hwnd, windows) {
+        cancel();
+        return false;
+    }
     if notify {
         let focused = query_focus(thread, HWND_DESKTOP, 0);
         if focused != 0 && is_child(thread, focused, hwnd) != 0 {
@@ -712,27 +763,38 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
         if clipboard_owner != 0 && is_child(thread, clipboard_owner, hwnd) != 0 {
             super::send_window(thread, clipboard_owner, wire::WM_RENDERALLFMTS, 0, 0);
         }
-        let mut previous = 0;
-        while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
+        for &window in windows.iter() {
             if queue_descriptor(thread) != Some(queue) { break; }
             send_registered_destroy(thread, queue, window);
             if let Some(proc) = thread.window_proc(window) {
                 proc(thread, window, WM_DESTROY, 0, 0);
+            } else {
+                notify_remote_destroy(thread, queue, window);
             }
-            previous = window;
         }
     }
-    // The callback can destroy the queue. That operation releases each server HWND.
-    let removed = queue_descriptor(thread) != Some(queue) || wait_for_destroy(queue.1, hwnd);
+    // The callback can destroy the queue and release its server HWNDs.
+    let still_owned = queue_descriptor(thread) == Some(queue);
+    let removed = !still_owned || wait_for_destroy(queue.1, hwnd);
     if removed {
         let mut previous = 0;
         while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
             forget_window_proc(window);
             previous = window;
         }
+    } else {
+        cancel();
     }
     thread.end_window_destruction(hwnd, removed);
     removed
+}
+
+pub(super) fn receive_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
+    if !thread.mark_window_destruction(hwnd, &[hwnd]) { return 0; }
+    call_local_window(thread, hwnd, WM_DESTROY, 0, 0);
+    forget_window_proc(hwnd);
+    thread.end_window_destruction(hwnd, true);
+    1
 }
 
 fn wait_for_destroy(fd: i32, hwnd: u32) -> bool {
