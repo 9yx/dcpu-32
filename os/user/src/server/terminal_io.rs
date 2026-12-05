@@ -78,6 +78,16 @@ impl TerminalDrain {
     }
 }
 
+pub(super) fn check_pty_change(
+    control: fn(u32, Message) -> Result<Message, u32>, caller: u32, node: Node, deferred: bool,
+) -> Result<(), u32> {
+    use dcpu32_os_abi::terminal::{ACCESS, CHANGE};
+    if let Some(slave) = node.pty_slave() {
+        control(caller, [ACCESS, slave.number(), CHANGE, u32::from(deferred)])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,7 +677,9 @@ impl<D: BlockDevice> Server<'_, D> {
                 TerminalDrain::Console(Some(change)) => change.apply(&mut self.terminal, get),
                 TerminalDrain::Console(None) => Ok(()),
                 TerminalDrain::Pty { index, change } => {
-                    let result = TerminalDrain::complete_pty(&mut self.fs, self.files.file_ref(index).node, change);
+                    let node = self.files.file_ref(index).node;
+                    let result = check_pty_change(self.terminal_control, caller, node, true)
+                        .and_then(|()| TerminalDrain::complete_pty(&mut self.fs, node, change));
                     if result == Err(EAGAIN) {
                         continue;
                     }

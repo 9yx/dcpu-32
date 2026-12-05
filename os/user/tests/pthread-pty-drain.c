@@ -1,9 +1,12 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -82,6 +85,71 @@ static void check_drain(const pthread_attr_t *priority, const char *path, int ma
     check(close(ends[0]) == 0 && close(ends[1]) == 0);
 }
 
+static void check_background_drain(int master, int slave, int change) {
+    struct termios before, after, seen;
+    check(tcgetattr(slave, &before) == 0);
+    before.c_lflag = ICANON | ECHO;
+    check(tcsetattr(slave, TCSANOW, &before) == 0);
+    after = before;
+    after.c_lflag &= ~ECHO;
+    check(tcflow(slave, TCOOFF) == 0 && write(master, "q\n", 2) == 2);
+
+    int start[2], ready[2];
+    check(pipe(start) == 0 && pipe(ready) == 0);
+    pid_t job = fork();
+    check(job >= 0);
+    if (job == 0) {
+        struct sched_param priority = { .sched_priority = 2 };
+        check(sched_setscheduler(0, SCHED_FIFO, &priority) >= 0);
+        check(signal(SIGTTOU, SIG_DFL) != SIG_ERR);
+        check(close(start[1]) == 0 && close(ready[0]) == 0);
+        char byte;
+        check(read(start[0], &byte, 1) == 1 && write(ready[1], "r", 1) == 1);
+        check(change ? tcsetattr(slave, TCSAFLUSH, &after) == 0 : tcdrain(slave) == 0);
+        _Exit(0);
+    }
+
+    check(close(start[0]) == 0 && close(ready[1]) == 0);
+    check(setpgid(job, job) == 0 && tcsetpgrp(slave, job) == 0);
+    check(write(start[1], "g", 1) == 1 && close(start[1]) == 0);
+    char bytes[8];
+    check(read(ready[0], bytes, 1) == 1 && close(ready[0]) == 0);
+    int status;
+    check(waitpid(job, &status, WNOHANG | WUNTRACED) == 0);
+    check(tcsetpgrp(slave, getpgrp()) == 0 && tcflow(slave, TCOON) == 0);
+    check(waitpid(job, &status, WUNTRACED) == job && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU);
+    check(tcgetattr(slave, &seen) == 0 && (seen.c_lflag & ECHO));
+    struct pollfd input = { .fd = slave, .events = POLLIN };
+    check(poll(&input, 1, 0) == 1 && (input.revents & POLLIN));
+
+    check(tcsetpgrp(slave, job) == 0 && kill(job, SIGCONT) == 0);
+    check(waitpid(job, &status, 0) == job && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    check(tcsetpgrp(slave, getpgrp()) == 0);
+    check(read(master, bytes, sizeof(bytes)) == 2 && bytes[0] == 'q' && bytes[1] == '\n');
+    if (change) {
+        check(tcgetattr(slave, &seen) == 0 && !(seen.c_lflag & ECHO));
+        check(read(slave, bytes, sizeof(bytes)) == -1 && errno == EAGAIN);
+    } else {
+        check(read(slave, bytes, sizeof(bytes)) == 2 && bytes[0] == 'q' && bytes[1] == '\n');
+    }
+}
+
+static void check_job_control(int master, const char *path) {
+    pid_t session = fork();
+    check(session >= 0);
+    if (session == 0) {
+        check(setsid() == getpid());
+        int slave = open(path, O_RDWR | O_NONBLOCK);
+        check(slave >= 0 && tcgetsid(slave) == getsid(0));
+        check(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
+        check_background_drain(master, slave, 0);
+        check_background_drain(master, slave, 1);
+        _Exit(0);
+    }
+    int status;
+    check(waitpid(session, &status, 0) == session && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 void _start(void) {
     struct sched_param priority = { .sched_priority = 1 };
     check(sched_setscheduler(0, SCHED_FIFO, &priority) == SCHED_OTHER);
@@ -101,7 +169,9 @@ void _start(void) {
     check(slave >= 0);
     check_drain(&attrs, path, master, slave, TCSADRAIN);
     check_drain(&attrs, path, master, slave, TCSAFLUSH);
-    check(close(slave) == 0 && close(master) == 0);
+    check(close(slave) == 0);
+    check_job_control(master, path);
+    check(close(master) == 0);
     check(pthread_attr_destroy(&attrs) == 0);
 
     static const char ok[] = "pty-drain ok\n";

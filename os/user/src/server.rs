@@ -62,7 +62,7 @@ mod poll;
 mod terminal_io;
 use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
-use terminal_io::{discard_terminal_input, OutputWait, TerminalAttrs, TerminalDrain, TerminalRead, TerminalWrite};
+use terminal_io::{check_pty_change, discard_terminal_input, OutputWait, TerminalAttrs, TerminalDrain, TerminalRead, TerminalWrite};
 
 
 /// Whether a reply should deliver SIGPIPE to its caller.
@@ -3911,7 +3911,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn set_window_size(&mut self, caller: u32, fd: u32, size: WinSize) -> Result<(), u32> {
         if let Some(node) = self.pty_description(fd)? {
-            self.check_pty_change(caller, node)?;
+            check_pty_change(self.terminal_control, caller, node, false)?;
             return self.fs.pty_control(node, PtyControl::SetWindowSize(size)).map(|_| ());
         }
         self.check_terminal(fd)?;
@@ -3975,14 +3975,6 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         Ok(self.terminal.attrs)
     }
 
-    fn check_pty_change(&self, caller: u32, node: Node) -> Result<(), u32> {
-        use dcpu32_os_abi::terminal::{ACCESS, CHANGE};
-        if let Some(slave) = node.pty_slave() {
-            (self.terminal_control)(caller, [ACCESS, slave.number(), CHANGE, 0])?;
-        }
-        Ok(())
-    }
-
     fn set_attrs(
         &mut self,
         caller: u32,
@@ -3999,7 +3991,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         if let Some(node) = pty {
-            self.check_pty_change(caller, node)?;
+            check_pty_change(self.terminal_control, caller, node, false)?;
             let previous = self.fs.pty_attrs(node, None)?;
             let change = (action, attrs(previous)?);
             if action == TCSANOW {
@@ -4024,7 +4016,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn drain_terminal(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
-            self.check_pty_change(caller, node)?;
+            check_pty_change(self.terminal_control, caller, node, false)?;
             return self.pty_drain(fd, node, None);
         }
         self.check_terminal(fd)?;
@@ -4051,7 +4043,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn send_terminal_break(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
-            self.check_pty_change(caller, node)?;
+            check_pty_change(self.terminal_control, caller, node, false)?;
             return self.fs.pty_control(node, PtyControl::SendBreak);
         }
         self.check_terminal(fd)?;
@@ -4068,7 +4060,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         mut get: impl FnMut(bool) -> Result<Option<u8>, u32>,
     ) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
-            self.check_pty_change(caller, node)?;
+            check_pty_change(self.terminal_control, caller, node, false)?;
             return self.fs.pty_control(node, PtyControl::Flush { queue });
         }
         self.check_terminal(fd)?;
