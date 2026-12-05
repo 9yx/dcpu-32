@@ -683,6 +683,16 @@ pub(super) extern "C" fn query_focus(thread: &Thread<'_>, desktop: u32, lock: u3
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn set_capture(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
+    let request = wire::window_relation(wire::SET_CAPTURE, session_window(desktop), session_window(target));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn query_capture(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    let request = wire::window_relation(wire::QUERY_CAPTURE, session_window(desktop), u32::from(lock != 0));
+    window_query(thread, &request).map(u32::from_le_bytes).map(public_window).unwrap_or_default()
+}
+
 pub(super) extern "C" fn set_sys_modal(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
     let request = wire::window_relation(wire::SET_SYS_MODAL, session_window(desktop), session_window(target));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

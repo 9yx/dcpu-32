@@ -19,6 +19,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_sys_value: window::set_sys_value,
     query_sys_color: window::query_sys_color,
     set_sys_colors: window::set_sys_colors,
+    set_capture: window::set_capture,
+    query_capture: window::query_capture,
     set_sys_modal: window::set_sys_modal,
     query_sys_modal: window::query_sys_modal,
     alarm: window::alarm,

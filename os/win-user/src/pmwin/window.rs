@@ -5,6 +5,7 @@ pub const HWND_DESKTOP: u32 = 1;
 pub const HWND_OBJECT: u32 = 2;
 pub const HWND_TOP: u32 = 3;
 pub const HWND_BOTTOM: u32 = 4;
+pub const HWND_THREADCAPTURE: u32 = 5;
 pub const DESKTOP_WINDOW: u32 = 0x7fff_fffe;
 pub const OBJECT_WINDOW: u32 = 0x7fff_fffd;
 pub const QW_NEXT: u16 = 0;

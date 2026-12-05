@@ -36,7 +36,7 @@ use crate::{
     session_input::{pm_key_params, PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
-    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::{SystemColors, SystemValues}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
+    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::{SystemColors, SystemValues}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, HWND_THREADCAPTURE, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
     EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -575,26 +575,24 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn route_pointer(&mut self, action: u8, time_us: u64, physical: bool) -> Result<(), u32> {
         let [x, y] = self.pointer;
-        if let Some(modal) = self.windows.pm_system_modal() {
-            if physical {
-                let height = HGC_HEIGHT as i32;
-                let screen = [x, height - 1 - y];
-                let window = self.windows.pm_window_from_point(1, screen, true, [HGC_WIDTH as i32, height])
-                    .filter(|&hit| self.windows.pm_in_subtree(modal, hit) && self.windows.pm_enabled(hit))
-                    .unwrap_or(modal);
-                if let Some([dx, dy]) = self.windows.pm_map_offset(1, window) {
-                    let first = u32::from((screen[0] + dx) as u16) | (u32::from((screen[1] + dy) as u16) << 16);
-                    let ids = if self.mouse_button_swap != 0 {
-                        [0x70, 0x74, 0x75, 0x71, 0x72, 0x77, 0x78]
-                    } else {
-                        [0x70, 0x71, 0x72, 0x74, 0x75, 0x77, 0x78]
-                    };
-                    let second = u32::from(self.pm_input_modifiers()) << 16;
-                    self.post_pm_input(window, ids[usize::from(action)], first, second, time_us)?;
-                }
+        let capture = self.windows.pm_capture();
+        let modal = self.windows.pm_system_modal();
+        if physical || capture.is_some() || modal.is_some() {
+            if let Some((queue, window)) = self.pm_pointer_receiver(x, y, capture, modal) {
+                let screen_y = HGC_HEIGHT as i32 - 1 - y;
+                let [dx, dy] = self.windows.pm_map_offset(1, window).unwrap_or_default();
+                let first = u32::from((x + dx) as u16) | (u32::from((screen_y + dy) as u16) << 16);
+                let ids = if self.mouse_button_swap != 0 {
+                    [0x70, 0x74, 0x75, 0x71, 0x72, 0x77, 0x78]
+                } else {
+                    [0x70, 0x71, 0x72, 0x74, 0x75, 0x77, 0x78]
+                };
+                let second = u32::from(self.pm_input_modifiers()) << 16;
+                self.post_pm_input_to(queue, window, ids[usize::from(action)], first, second, time_us)?;
+                return Ok(());
             }
-            return Ok(());
         }
+        if capture.is_some() || modal.is_some() { return Ok(()); }
         if let Some((process, target, target_subtree)) = self.pointer_receiver(x, y, NO_POINTER_ATTEMPTS) {
             self.push_device_input(SessionInput::Pointer(SessionPointer {
                 process, capture: 0, target, target_subtree, x: x as u16, y: y as u16,
@@ -605,6 +603,38 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn pm_pointer_receiver(
+        &self, x: i32, y: i32, capture: Option<(u32, u32)>, modal: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        if let Some((queue, window)) = capture.filter(|&(queue, window)| {
+            modal.is_none_or(|root| {
+                if window == HWND_THREADCAPTURE {
+                    self.windows.pm_queue(root) == Some(queue)
+                } else {
+                    self.windows.pm_in_subtree(root, window)
+                }
+            })
+        }) {
+            return match window {
+                HWND_THREADCAPTURE => Some((queue, 0)),
+                pm_queue::HWND_OBJECT => None,
+                _ => Some((queue, window)),
+            };
+        }
+
+        let height = HGC_HEIGHT as i32;
+        if modal.is_none() && (self.windows.capture().is_some() || self.windows.system_modal().is_some()) {
+            return None;
+        }
+        let root = modal.unwrap_or(1);
+        let [dx, dy] = self.windows.pm_map_offset(1, root)?;
+        let point = [x + dx, height - 1 - y + dy];
+        let target = self.windows.pm_window_from_point(root, point, true, [HGC_WIDTH as i32, height])
+            .filter(|&window| self.windows.pm_enabled(window))
+            .or(modal)?;
+        Some((self.windows.pm_queue(target)?, target))
+    }
+
     fn pm_input_modifiers(&self) -> u16 {
         let bios = self.physical_keyboard.bios_flags();
         (u16::from(bios & 3 != 0) << 3) | (u16::from(bios & 0x0c) << 2)
@@ -612,6 +642,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn post_pm_input(&mut self, window: u32, id: u16, first: u32, second: u32, time_us: u64) -> Result<(), u32> {
         let Some(queue) = self.windows.pm_queue(window) else { return Ok(()); };
+        self.post_pm_input_to(queue, window, id, first, second, time_us)
+    }
+
+    fn post_pm_input_to(&mut self, queue: u32, window: u32, id: u16, first: u32, second: u32, time_us: u64) -> Result<(), u32> {
         let [x, y] = self.pointer;
         let message = pm_queue::Message {
             window, id: u32::from(id), first, second, time: (time_us / 1_000) as u32,
@@ -643,6 +677,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pointer_receiver(&self, x: i32, y: i32, attempts: PointerAttempts) -> Option<(u32, u32, bool)> {
+        if self.windows.pm_capture().is_some() { return None; }
         let attempted = |process, id| self.windows.pointer_slot(process, id)
             .is_some_and(|slot| attempts[slot / 32] & (1 << (slot % 32)) != 0);
         self.windows.capture()
@@ -1378,6 +1413,32 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.query_process(queue)?;
                     let owner = self.pm_clipboard_window(window)?;
                     self.clipboard.as_mut().ok_or(ENOENT)?.set_pm_owner(owner)?;
+                    self.pm_queues.set_reply(queue, 1);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_CAPTURE && window == 1 && u32::from_le_bytes(range) <= 1 {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let capture = self.windows.pm_capture().map_or(0, |(_, hwnd)| hwnd);
+                    let hwnd = if capture == HWND_THREADCAPTURE { 0 } else { capture };
+                    if hwnd != 0 && range[0] != 0 { self.lock_pm_window(process, hwnd, true)?; }
+                    self.pm_queues.set_reply(queue, hwnd);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::SET_CAPTURE && window == 1 {
+                    let process = self.pm_queues.owner_for_window_request(queue)?;
+                    let target = u32::from_le_bytes(range);
+                    if Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) { return Err(EBUSY); }
+                    let motion_time = if target == 0 && self.windows.pm_capture().is_some() && self.display.graphics_mode() {
+                        Some((self.message_clock)()?)
+                    } else { None };
+                    let released = self.windows.set_pm_capture(process, queue, target)?;
+                    if target != 0 {
+                        self.input.retain(|input, offered| offered || !matches!(input, SessionInput::Pointer(_)));
+                    }
+                    if let Some(time) = motion_time.filter(|_| released) {
+                        // A full input queue cannot undo a successful capture release.
+                        let _ = self.route_pointer(0, time, true);
+                    }
                     self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
@@ -4852,6 +4913,61 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_capture_routes_pointer_outside_the_window_and_posts_motion_on_release() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, 30).unwrap();
+        export.write(fd, 0, &pm_queue::bind(2, 8)).unwrap();
+        let mut reply = [0; 4];
+        export.read(fd, 0, &mut reply).unwrap();
+        let mut create = |x| {
+            export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1)).unwrap();
+            export.read(fd, 0, &mut reply).unwrap();
+            let window = u32::from_le_bytes(reply);
+            let mut position = [0; 32];
+            crate::sysmem::encode(&mut position, &[1, pm_queue::POSITION_WINDOW, window, x, 0, 8, 8, 3]);
+            export.write(fd, 0, &position).unwrap();
+            export.windows.validate_pm(window, true).unwrap();
+            window
+        };
+        let captured = create(4);
+        let hit = create(20);
+        let set = |window| pm_queue::window_relation(pm_queue::SET_CAPTURE, 1, window);
+        let query = |lock| pm_queue::window_relation(pm_queue::QUERY_CAPTURE, 1, lock);
+        let request = |export: &mut GraphicsExport<'_, Probe<'_>>, record: &[u8]| {
+            export.write(fd, 0, record)?;
+            let mut reply = [0; 4];
+            export.read(fd, 0, &mut reply)?;
+            Ok(u32::from_le_bytes(reply))
+        };
+        assert_eq!(request(&mut export, &set(captured)), Ok(1));
+        assert_eq!(request(&mut export, &set(hit)), Err(EBUSY));
+        assert_eq!(request(&mut export, &query(1)), Ok(captured));
+        export.lock_pm_window(30, captured, false).unwrap();
+        export.enqueue_hardware_pointer(21, HGC_HEIGHT as u16 - 2, 1, 1).unwrap();
+        assert_eq!(request(&mut export, &set(0)), Ok(1));
+        assert_eq!(request(&mut export, &query(0)), Ok(0));
+        assert_eq!(request(&mut export, &set(HWND_THREADCAPTURE)), Ok(1));
+        assert_eq!(request(&mut export, &query(1)), Ok(0));
+        export.enqueue_hardware_pointer(25, HGC_HEIGHT as u16 - 3, 2, 0).unwrap();
+        let mut pointer = || {
+            export.write(fd, 0, &pm_queue::select(0x70, 0x79, pm_queue::GET)).unwrap();
+            let mut bytes = [0; pm_queue::MESSAGE_BYTES];
+            export.read(fd, 0, &mut bytes).unwrap();
+            let message = pm_queue::Message::from_bytes(bytes);
+            (message.window, message.id, message.first)
+        };
+        assert_eq!(pointer(), (captured, 0x71, 0x0001_0011));
+        assert_eq!(pointer(), (hit, 0x70, 0x0001_0001));
+        assert_eq!(pointer(), (0, 0x72, 0x0002_0019));
+        export.close(fd);
+        assert!(export.windows.pm_capture().is_none());
     }
 
     #[test]

@@ -152,6 +152,7 @@ use crate::{EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, EPERM, SharedRam};
 
 pub const USER_SESSION_WINDOW_LIMIT: usize = 128;
 pub(crate) const PM_CLASS_BYTES: usize = 256;
+pub(crate) const HWND_THREADCAPTURE: u32 = 5;
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
 pub const USER_WINDOW_CLASS_BYTES: usize = 32;
 pub const USER_CLASS_RECORD_BYTES: usize = USER_WINDOW_CLASS_BYTES + 1;
@@ -374,6 +375,20 @@ impl SystemModal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Win32(u32, u32),
+    Pm { process: u32, queue: u32, window: u32 },
+}
+
+impl Capture {
+    fn process(self) -> u32 {
+        match self {
+            Self::Win32(process, _) | Self::Pm { process, .. } => process,
+        }
+    }
+}
+
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
@@ -391,7 +406,7 @@ pub(crate) struct SessionWindows {
     next_sibling_order: u32,
     focus: Option<(u32, u32)>,
     system_modal: Option<SystemModal>,
-    capture: Option<(u32, u32)>,
+    capture: Option<Capture>,
     caret: Option<(u32, u32)>,
     caret_position: [i32; 2],
     property_atoms: [Option<PropertyAtom>; PROPERTY_ATOM_SLOTS],
@@ -1045,6 +1060,9 @@ impl SessionWindows {
             self.windows[slot] = None;
             self.pm_data[slot] = None;
             if self.pm_focus == hwnd { self.pm_focus = 0; }
+            if self.pm_capture().is_some_and(|(_, window)| window == hwnd) {
+                self.capture = None;
+            }
             self.replace_lost_pm_modal();
         }
     }
@@ -1058,6 +1076,9 @@ impl SessionWindows {
     }
 
     pub(crate) fn reset_pm_queue(&mut self, queue: u32) {
+        if self.pm_capture().is_some_and(|(owner, _)| owner == queue) {
+            self.capture = None;
+        }
         for (index, slot) in self.windows.iter_mut().enumerate() {
             if slot.and_then(|window| window.pm).is_some_and(|window| window.queue == queue) {
                 *slot = None;
@@ -1622,19 +1643,54 @@ impl SessionWindows {
     }
 
     pub(crate) fn capture(&self) -> Option<(u32, u32)> {
-        self.capture
+        match self.capture {
+            Some(Capture::Win32(process, id)) => Some((process, id)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pm_capture(&self) -> Option<(u32, u32)> {
+        match self.capture {
+            Some(Capture::Pm { queue, window, .. }) => Some((queue, window)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_pm_capture(&mut self, process: u32, queue: u32, window: u32) -> Result<bool, u32> {
+        if window == 0 {
+            return match self.capture {
+                None => Ok(false),
+                Some(Capture::Pm { queue: owner, .. }) if owner == queue => {
+                    self.capture = None;
+                    Ok(true)
+                }
+                _ => Err(EBUSY),
+            };
+        }
+
+        // Thread capture produces queue messages with a NULL HWND. The object
+        // window belongs to the system and has no application queue.
+        if window != 2 && window != HWND_THREADCAPTURE && self.pm_queue(window) != Some(queue) {
+            return Err(ENOENT);
+        }
+        let target = Capture::Pm { process, queue, window };
+        if self.capture.is_some_and(|capture| capture != target) {
+            return Err(EBUSY);
+        }
+        self.capture = Some(target);
+        Ok(false)
     }
 
     pub(crate) fn update_capture(&mut self, process: u32, id: u32, captured: bool) -> Result<(), u32> {
         if captured {
-            if !self.accepts_hardware_input(process) {
+            if self.pm_capture().is_some() || !self.accepts_hardware_input(process) {
                 return Err(EBUSY);
             }
             if !self.owns(process, id) {
                 return Err(EPERM);
             }
-            self.capture = Some((process, id));
-        } else if self.capture == Some((process, id)) {
+            self.capture = Some(Capture::Win32(process, id));
+        } else if self.capture == Some(Capture::Win32(process, id)) {
             self.capture = None;
         }
         Ok(())
@@ -1985,7 +2041,7 @@ impl SessionWindows {
         if self.focus == Some((process, id)) {
             self.focus = None;
         }
-        if self.capture == Some((process, id)) {
+        if self.capture == Some(Capture::Win32(process, id)) {
             self.capture = None;
         }
         if self.caret == Some((process, id)) {
@@ -2096,7 +2152,7 @@ impl SessionWindows {
         if self.focus.is_some_and(|(owner, _)| owner == process) {
             self.focus = None;
         }
-        if self.capture.is_some_and(|(owner, _)| owner == process) {
+        if self.capture.is_some_and(|capture| capture.process() == process) {
             self.capture = None;
         }
         if self.caret.is_some_and(|(owner, _)| owner == process) {

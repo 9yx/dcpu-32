@@ -290,6 +290,8 @@ pub struct QueueApi {
     pub post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32,
     pub query_sys_value: extern "C" fn(u32, i16) -> i32,
     pub set_sys_value: extern "C" fn(u32, i16, i32) -> u32,
+    pub set_capture: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_capture: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub set_sys_modal: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_sys_modal: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_sys_color: extern "C" fn(u32, i32, i32) -> i32,

@@ -600,6 +600,18 @@ pub extern "C" fn WINQUERYSYSCOLOR(desktop: u32, index: i32, reserved: i32) -> i
     unsafe { (DCPU32_PMWIN_QUEUE.query_sys_color)(desktop, index, reserved) }
 }
 
+#[link_section = ".text.os2.75"]
+#[no_mangle]
+pub extern "C" fn WINSETCAPTURE(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_capture)(thread, desktop, target) }
+}
+
+#[link_section = ".text.os2.76"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCAPTURE(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_capture)(thread, desktop, lock) }
+}
+
 #[link_section = ".text.os2.81"]
 #[no_mangle]
 pub extern "C" fn WINSETSYSMODALWINDOW(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
