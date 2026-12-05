@@ -15,7 +15,8 @@ with tempfile.TemporaryDirectory() as tmp:
         archive.addfile(entry, io.BytesIO(b"AB"))
 
     # The complete lifecycle and IPC probe uses about 40 million guest steps.
-    common = [image, "50000000", "--ram-mib", "16", "--disk-ro", str(volume)]
+    # Keep enough RAM for 24 live children so fork reaches the per-UID quota.
+    common = [image, "50000000", "--ram-mib", "32", "--disk-ro", str(volume)]
     # Before input the child sleeps on the terminal and the parent sleeps in
     # waitpid. Capture the exact WFI boundary without making time assumptions.
     with subprocess.Popen([emulator, "trace", *common], stdout=subprocess.PIPE) as machine:
