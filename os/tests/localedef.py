@@ -53,6 +53,12 @@ if LOCPATH=/fixtures localedef -i /copy-compiled-corrupt /tmp/custom; then exit 
 if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-ctype /tmp/classes-copy; then exit 141; fi
 if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-untagged /tmp/custom; then exit 142; fi
 LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
+localedef -f CP1251 -i /tagged-values /tmp/custom
+LOCPATH=/tmp localedef -f CP1251 -i /copy-tagged /tmp/legacy
+if LOCPATH=/tmp localedef -i /copy-tagged /tmp/legacy; then exit 143; fi
+LOCPATH=/tmp LC_CTYPE=ru_RU.CP1251 LC_NUMERIC=legacy LC_MONETARY=legacy LC_MESSAGES=legacy locale -k thousands_sep currency_symbol yesexpr
+unlink /tmp/legacy/LC_NUMERIC
+unlink /tmp/legacy/LC_MONETARY
 localedef -i /responses /tmp/custom
 LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
 localedef -i /number /tmp/custom
@@ -204,6 +210,10 @@ localedef: /copy-compiled-ctype: invalid or incompatible copied locale record
 localedef: /copy-compiled-untagged: copied locale category lacks encoding information
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+localedef: /copy-tagged: invalid or incompatible copied locale record
+thousands_sep="\xa0"
+currency_symbol="\xf0\xf3\xe1"
+yesexpr="^[\xc4\xe4]"
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -565,6 +575,12 @@ echo ifs-characters-ok
             b"LOCPATH=/tmp\ncase \xc1 in [[:CyrTest:]]) echo shell-class-ok;; *) exit 110;; esac\n"
             b"for name in /named/[[:CyrTest:]]; do case $name in /named/Q) echo shell-glob-ok;; *) exit 111;; esac; done\n"
             b"value=Qsuffix\ncase ${value#[[:CyrTest:]]} in suffix) echo shell-parameter-ok;; *) exit 112;; esac\n")
+        add("tagged-values", ('LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U00A0>"\ngrouping 3\nEND LC_NUMERIC\n'
+                              'LC_MONETARY\nint_curr_symbol "RUB "\ncurrency_symbol "руб"\nEND LC_MONETARY\n'
+                              'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n').encode())
+        add("copy-tagged", b'LC_NUMERIC\ncopy "custom"\nEND LC_NUMERIC\n'
+                           b'LC_MONETARY\ncopy "custom"\nEND LC_MONETARY\n'
+                           b'LC_MESSAGES\ncopy "custom"\nEND LC_MESSAGES\n')
         add("copy-compiled", b'LC_MESSAGES\ncopy "readonly"\nEND LC_MESSAGES\n')
         add("copy-compiled-cp1251", b'LC_MESSAGES\ncopy "compiled-cp1251"\nEND LC_MESSAGES\n')
         add("copy-compiled-corrupt", b'LC_MESSAGES\ncopy "corrupt"\nEND LC_MESSAGES\n')
@@ -585,7 +601,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "1320000000", "--ram-mib", "16",
+            [emulator, "run", image, "1450000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

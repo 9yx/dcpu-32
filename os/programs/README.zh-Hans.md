@@ -119,7 +119,7 @@ exit
 
 `localedef -i locale.src -f UTF-8 /tmp/example` 在单个源中接受 `LC_CTYPE`、`LC_MESSAGES`、`LC_NUMERIC`、`LC_MONETARY`、`LC_TIME` 和 `LC_COLLATE` 节，顺序任意。每个类别可以出现一次。任何节中出现解析或编译错误时，安装不会开始。每个完成的条目被原子地替换，因此安装期间的文件系统错误可能会留下一些新条目。没有 `-i` 时，从 stdin 读取源。支持带引号的字符串、Unicode 名称 `<Uxxxx>` 和 `copy "C"`。`-f` 接受内置编码的名称，默认是 UTF-8。[入口点](src/bin/localedef.rs) · [区域设置加载](../user/README.zh-Hans.md#локали-и-кодировки)
 
-`copy "名称"` 从指定的区域设置源文件读取当前类别，并使用选定的 charmap 编译。对 `I18NPATH` 中的每个非空目录，先搜索其 `locales/` 子目录，再搜索该目录本身，最后搜索 `/usr/share/i18n/locales`。引用的源文件也可以使用 `copy`。libc 通过 `LOCPATH` 加载编译后的数据。 找不到源文件时，`copy` 也通过 `LOCPATH` 查找已安装的数据。记录的编码须与所选 charmap 兼容。包含非 ASCII 文本但没有内置编码信息的旧记录使用同一区域设置目录中的 `LC_CTYPE`。
+`copy "名称"` 从指定的区域设置源文件读取当前类别，并使用选定的 charmap 编译。对 `I18NPATH` 中的每个非空目录，先搜索其 `locales/` 子目录，再搜索该目录本身，最后搜索 `/usr/share/i18n/locales`。引用的源文件也可以使用 `copy`。libc 通过 `LOCPATH` 加载编译后的数据。 找不到源文件时，`copy` 也通过 `LOCPATH` 查找已安装的数据。记录的编码须与所选 charmap 兼容。包含非 ASCII 文本但没有内置编码信息的旧记录使用同一区域设置目录中的 `LC_CTYPE`。 `localedef` 会在新的 `LC_MESSAGES`、`LC_NUMERIC` 和 `LC_MONETARY` 记录中保存所选编码，因而可以单独复制已安装的类别。旧记录仍可读取。
 
 `localedef -f ./charmap -i locale.src /tmp/example` 从文件读取符号名称表。在头部，`<code_set_name>` 指定内置编码，在 `CHARMAP` 内部，形式为 `<cyrillic-de> /xe4` 的条目将名称与单个字符关联。对于此条目，设置 `<escape_char> /` 和 CP1251 编码，然后在源字符串中使用 `<cyrillic-de>`。字节可以用十六进制、十进制或八进制形式指定。范围 `<upper009>...<upper011>` 保留十进制后缀的宽度。也支持带十六进制后缀的两点形式，例如 `<U202E>..<U202F>`。初始编码值对每个后续名称递增一。如果存在 `WIDTH` 或 `WIDTH_DEFAULT`，编译器还保存带宽度的 `LC_CTYPE`。`WIDTH` 接受表中的名称或指定表中编码值范围的一对名称。默认宽度为一列。如果存在 `LC_CTYPE` 节，宽度表连同其类别一起保存。没有这样的节时，使用所选编码的内置类别。[charmap 格式](https://man7.org/linux/man-pages/man5/charmap.5.html)
 

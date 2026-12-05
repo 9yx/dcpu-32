@@ -8,7 +8,7 @@ use crate::{
     format::NumericLocale,
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
-        TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record,
+        TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
         classes::read_class_record, collation::{COLLATE_CATEGORY, read_record as read_collation},
     },
     pthread::Mutex,
@@ -248,6 +248,9 @@ pub(super) fn copy_record(
     })? else {
         return Ok(None);
     };
+    if let Some(source) = recorded_text_codeset(category, bytes) {
+        return (source.name() == codeset.name()).then_some(Some(bytes)).ok_or(EINVAL);
+    }
     let ascii = |text: &CStr| text.to_bytes().is_ascii();
     let (encoding, portable) = match category {
         CTYPE_CATEGORY => (ctype_codeset(bytes), false),

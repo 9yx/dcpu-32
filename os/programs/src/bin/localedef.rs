@@ -162,7 +162,7 @@ fn compile<'a>(
             let invalid = b"invalid or unrepresentable response expression".as_slice();
             let yes = pattern(&yes, converter, &mut yes_bytes).ok_or(invalid)?;
             let no = pattern(&no, converter, &mut no_bytes).ok_or(invalid)?;
-            let record = (Messages { yes, no }).write_record(output)
+            let record = (Messages { yes, no }).write_encoded_record(codeset, output)
                 .ok_or(b"message category exceeds the record size".as_slice())?;
             Ok((MESSAGE_CATEGORY, record))
         }
@@ -178,7 +178,7 @@ fn compile<'a>(
             let radix = encoded_string(&radix, converter, &mut radix_bytes).ok_or(invalid)?;
             let thousands = encoded_string(&thousands, converter, &mut thousands_bytes).ok_or(invalid)?;
             let grouping = CStr::from_bytes_with_nul(&grouping).map_err(|_| invalid)?;
-            let record = (Numeric { radix, thousands, grouping, separator }).write_record(output).ok_or(invalid)?;
+            let record = (Numeric { radix, thousands, grouping, separator }).write_encoded_record(codeset, output).ok_or(invalid)?;
             Ok((NUMERIC_CATEGORY, record))
         }
         source::Definition::Monetary(strings, settings) => {
@@ -199,7 +199,7 @@ fn compile<'a>(
                     CStr::from_bytes_with_nul(bytes).map_err(|_| invalid)?
                 };
             }
-            let record = Monetary::from_fields(fields, settings).write_record(output).ok_or(invalid)?;
+            let record = Monetary::from_fields(fields, settings).write_encoded_record(codeset, output).ok_or(invalid)?;
             Ok((MONETARY_CATEGORY, record))
         }
         source::Definition::Time { fields: mut values, mut alternate_digits, mut era } => {

@@ -16,9 +16,9 @@ pub const TIME_CATEGORY: &[u8] = b"LC_TIME";
 pub const NAME_CAPACITY: usize = 64;
 pub const RECORD_MAX: usize = 4096;
 pub const STOP_GROUPING: u8 = 0xff;
-const MESSAGE_MAGIC: &[u8] = b"DCPU32-LOCALE\x01M";
-const NUMERIC_MAGIC: &[u8] = b"DCPU32-LOCALE\x01N";
-const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
+const MESSAGE_RECORD: TextRecord = TextRecord { legacy: b"DCPU32-LOCALE\x01M", encoded: b"DCPU32-LOCALE\x02M" };
+const NUMERIC_RECORD: TextRecord = TextRecord { legacy: b"DCPU32-LOCALE\x01N", encoded: b"DCPU32-LOCALE\x02N" };
+const MONETARY_RECORD: TextRecord = TextRecord { legacy: b"DCPU32-LOCALE\x01$", encoded: b"DCPU32-LOCALE\x02$" };
 const GREGORIAN_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
 const ALT_DIGITS_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x02T";
 const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x03T";
@@ -178,6 +178,56 @@ pub const MONETARY_SETTINGS: [(&[u8], u8); 14] = [
     (b"int_n_cs_precedes", 1), (b"int_n_sep_by_space", 2), (b"int_n_sign_posn", 4),
 ];
 
+struct TextRecord {
+    legacy: &'static [u8],
+    encoded: &'static [u8],
+}
+
+impl TextRecord {
+    fn read<'a>(&self, record: &'a [u8]) -> Option<(Option<LocaleCodeset>, &'a [u8])> {
+        if record.len() > RECORD_MAX {
+            return None;
+        }
+        if let Some(fields) = record.strip_prefix(self.legacy) {
+            return Some((None, fields));
+        }
+        let payload = record.strip_prefix(self.encoded)?;
+        let name = CStr::from_bytes_until_nul(payload).ok()?;
+        let codeset = LocaleCodeset::named(name.to_bytes())?;
+        Some((Some(codeset), &payload[name.to_bytes_with_nul().len()..]))
+    }
+
+    fn write<'a>(
+        &self, output: &'a mut [u8], codeset: Option<LocaleCodeset>, fields: &[&[u8]],
+    ) -> Option<&'a [u8]> {
+        match codeset {
+            Some(codeset) => write_parts_with_header(output, &[self.encoded, codeset.name(), b"\0"], fields),
+            None => write_parts_with_header(output, &[self.legacy], fields),
+        }
+    }
+}
+
+pub(crate) fn recorded_text_codeset(category: &[u8], bytes: &[u8]) -> Option<LocaleCodeset> {
+    let record = match category {
+        MESSAGE_CATEGORY => MESSAGE_RECORD,
+        NUMERIC_CATEGORY => NUMERIC_RECORD,
+        MONETARY_CATEGORY => MONETARY_RECORD,
+        _ => return None,
+    };
+    record.read(bytes)?.0
+}
+
+fn valid_text(codeset: LocaleCodeset, text: &CStr) -> bool {
+    let mut remaining = text.to_bytes();
+    while !remaining.is_empty() {
+        let Some((_, width)) = codeset.decode_first(remaining) else {
+            return false;
+        };
+        remaining = &remaining[width..];
+    }
+    true
+}
+
 #[derive(Clone, Copy)]
 pub struct Monetary<'a> {
     pub international: &'a CStr,
@@ -192,10 +242,7 @@ pub struct Monetary<'a> {
 
 impl<'a> Monetary<'a> {
     pub fn from_record(record: &'a [u8]) -> Option<Self> {
-        if record.len() > RECORD_MAX {
-            return None;
-        }
-        let payload = record.strip_prefix(MONETARY_MAGIC)?;
+        let (codeset, payload) = MONETARY_RECORD.read(record)?;
         let (settings, mut tail) = payload.split_first_chunk()?;
         let mut strings = [c""; MONETARY_STRINGS.len()];
         for field in &mut strings {
@@ -203,7 +250,7 @@ impl<'a> Monetary<'a> {
             tail = &tail[field.to_bytes_with_nul().len()..];
         }
         let money = Self::from_fields(strings, *settings);
-        (tail.is_empty() && money.valid()).then_some(money)
+        (tail.is_empty() && money.valid() && codeset.is_none_or(|codeset| money.valid_text(codeset))).then_some(money)
     }
 
     pub fn from_fields(
@@ -222,12 +269,25 @@ impl<'a> Monetary<'a> {
             && self.settings.iter().zip(MONETARY_SETTINGS).all(|(&value, (_, max))| value <= max || value == u8::MAX)
     }
 
+    fn valid_text(self, codeset: LocaleCodeset) -> bool {
+        [self.international, self.currency, self.radix, self.thousands, self.positive, self.negative]
+            .into_iter().all(|text| valid_text(codeset, text))
+    }
+
     pub fn write_record<'out>(self, output: &'out mut [u8]) -> Option<&'out [u8]> {
-        if !self.valid() {
+        self.write_variant(None, output)
+    }
+
+    pub fn write_encoded_record<'out>(self, codeset: LocaleCodeset, output: &'out mut [u8]) -> Option<&'out [u8]> {
+        self.write_variant(Some(codeset), output)
+    }
+
+    fn write_variant<'out>(self, codeset: Option<LocaleCodeset>, output: &'out mut [u8]) -> Option<&'out [u8]> {
+        if !self.valid() || !codeset.is_none_or(|codeset| self.valid_text(codeset)) {
             return None;
         }
-        write_parts(output, &[
-            MONETARY_MAGIC, &self.settings, self.international.to_bytes_with_nul(), self.currency.to_bytes_with_nul(),
+        MONETARY_RECORD.write(output, codeset, &[
+            &self.settings, self.international.to_bytes_with_nul(), self.currency.to_bytes_with_nul(),
             self.radix.to_bytes_with_nul(), self.thousands.to_bytes_with_nul(), self.grouping.to_bytes_with_nul(),
             self.positive.to_bytes_with_nul(), self.negative.to_bytes_with_nul(),
         ])
@@ -249,23 +309,31 @@ impl Messages<'_> {
     pub const POSIX: Messages<'static> = Messages { yes: c"^[yY]", no: c"^[nN]" };
 
     pub fn from_record(record: &[u8]) -> Option<Messages<'_>> {
-        if record.len() > RECORD_MAX {
-            return None;
-        }
-        let payload = record.strip_prefix(MESSAGE_MAGIC)?;
+        let (codeset, payload) = MESSAGE_RECORD.read(record)?;
         let yes = CStr::from_bytes_until_nul(payload).ok()?;
         let no = CStr::from_bytes_with_nul(&payload[yes.to_bytes_with_nul().len()..]).ok()?;
-        if yes.is_empty() || no.is_empty() {
-            return None;
-        }
-        Some(Messages { yes, no })
+        let messages = Messages { yes, no };
+        messages.valid(codeset).then_some(messages)
     }
 
     pub fn write_record<'a>(self, output: &'a mut [u8]) -> Option<&'a [u8]> {
-        if self.yes.is_empty() || self.no.is_empty() {
+        self.write_variant(None, output)
+    }
+
+    pub fn write_encoded_record<'a>(self, codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
+        self.write_variant(Some(codeset), output)
+    }
+
+    fn valid(self, codeset: Option<LocaleCodeset>) -> bool {
+        !self.yes.is_empty() && !self.no.is_empty()
+            && codeset.is_none_or(|codeset| valid_text(codeset, self.yes) && valid_text(codeset, self.no))
+    }
+
+    fn write_variant<'a>(self, codeset: Option<LocaleCodeset>, output: &'a mut [u8]) -> Option<&'a [u8]> {
+        if !self.valid(codeset) {
             return None;
         }
-        write_parts(output, &[MESSAGE_MAGIC, self.yes.to_bytes_with_nul(), self.no.to_bytes_with_nul()])
+        MESSAGE_RECORD.write(output, codeset, &[self.yes.to_bytes_with_nul(), self.no.to_bytes_with_nul()])
     }
 }
 
@@ -279,10 +347,7 @@ pub struct Numeric<'a> {
 
 impl Numeric<'_> {
     pub fn from_record(record: &[u8]) -> Option<Numeric<'_>> {
-        if record.len() > RECORD_MAX {
-            return None;
-        }
-        let payload = record.strip_prefix(NUMERIC_MAGIC)?;
+        let (codeset, payload) = NUMERIC_RECORD.read(record)?;
         let (scalar, strings) = payload.split_first_chunk::<4>()?;
         let separator = match u32::from_le_bytes(*scalar) {
             0 => None,
@@ -293,26 +358,37 @@ impl Numeric<'_> {
         let thousands = CStr::from_bytes_until_nul(strings).ok()?;
         let grouping = CStr::from_bytes_with_nul(&strings[thousands.to_bytes_with_nul().len()..]).ok()?;
         let number = Numeric { radix, thousands, grouping, separator };
-        number.valid().then_some(number)
+        number.valid(codeset).then_some(number)
     }
 
-    fn valid(self) -> bool {
+    fn valid(self, codeset: Option<LocaleCodeset>) -> bool {
+        let thousands = self.thousands.to_bytes();
         matches!(self.radix.to_bytes(), [byte] if byte.is_ascii())
-            && self.thousands.to_bytes().len() <= 4
-            && self.thousands.is_empty() == self.separator.is_none()
+            && thousands.len() <= 4
+            && thousands.is_empty() == self.separator.is_none()
             && self.separator != Some('\0')
             && self.radix != self.thousands
             && valid_grouping(self.grouping)
+            && codeset.zip(self.separator).is_none_or(|(codeset, scalar)| {
+                codeset.decode_first(thousands) == Some((scalar, thousands.len()))
+            })
     }
 
     pub fn write_record<'a>(self, output: &'a mut [u8]) -> Option<&'a [u8]> {
-        if !self.valid() {
+        self.write_variant(None, output)
+    }
+
+    pub fn write_encoded_record<'a>(self, codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
+        self.write_variant(Some(codeset), output)
+    }
+
+    fn write_variant<'a>(self, codeset: Option<LocaleCodeset>, output: &'a mut [u8]) -> Option<&'a [u8]> {
+        if !self.valid(codeset) {
             return None;
         }
         let scalar = self.separator.map_or(0, u32::from).to_le_bytes();
-        write_parts(output, &[
-            NUMERIC_MAGIC, &scalar, self.radix.to_bytes_with_nul(),
-            self.thousands.to_bytes_with_nul(), self.grouping.to_bytes_with_nul(),
+        NUMERIC_RECORD.write(output, codeset, &[
+            &scalar, self.radix.to_bytes_with_nul(), self.thousands.to_bytes_with_nul(), self.grouping.to_bytes_with_nul(),
         ])
     }
 }
@@ -323,7 +399,12 @@ fn valid_grouping(grouping: &CStr) -> bool {
 }
 
 fn write_parts<'a>(output: &'a mut [u8], parts: &[&[u8]]) -> Option<&'a [u8]> {
-    let length = parts.iter().try_fold(0usize, |total, part| total.checked_add(part.len()))?;
+    write_parts_with_header(output, &[], parts)
+}
+
+fn write_parts_with_header<'a>(output: &'a mut [u8], header: &[&[u8]], fields: &[&[u8]]) -> Option<&'a [u8]> {
+    let parts = header.iter().chain(fields);
+    let length = parts.clone().try_fold(0usize, |total, part| total.checked_add(part.len()))?;
     if length > RECORD_MAX {
         return None;
     }
@@ -402,6 +483,34 @@ mod tests {
         fields[15] = c"火";
         assert!(write_time_record(&fields, cyrillic, &mut output).is_none());
         assert!(LocaleCodeset::named(b"UTF-16LE").is_none());
+    }
+
+    #[test]
+    fn text_records_keep_the_codeset_and_validate_the_payload() {
+        let cp1251 = LocaleCodeset::named(b"CP1251").unwrap();
+        let mut bytes = [0; RECORD_MAX];
+        let messages = Messages { yes: c"^[\xc4\xe4]", no: c"^[\xcd\xed]" };
+        let record = messages.write_encoded_record(cp1251, &mut bytes).unwrap();
+        assert_eq!(Messages::from_record(record).unwrap().yes, messages.yes);
+        assert_eq!(recorded_text_codeset(MESSAGE_CATEGORY, record).unwrap().name(), cp1251.name());
+        assert!(messages.write_encoded_record(LocaleCodeset::UTF8, &mut bytes).is_none());
+        assert!(Messages::from_record(b"DCPU32-LOCALE\x02MUNKNOWN\0y\0n\0").is_none());
+        assert!(Messages::from_record(b"DCPU32-LOCALE\x02MWINDOWS-1251\0\x98\0n\0").is_none());
+
+        let number = Numeric { radix: c",", thousands: c"\xa0", grouping: c"\x03\xff", separator: Some('\u{a0}') };
+        let record = number.write_encoded_record(cp1251, &mut bytes).unwrap();
+        assert_eq!(Numeric::from_record(record).unwrap().separator, number.separator);
+        assert_eq!(recorded_text_codeset(NUMERIC_CATEGORY, record).unwrap().name(), cp1251.name());
+        let mismatched = Numeric { separator: Some(' '), ..number };
+        assert!(mismatched.write_encoded_record(cp1251, &mut bytes).is_none());
+
+        let money = Monetary::from_fields([c"RUB ", c"\xf0", c",", c".", c"\x03", c"", c"-"], [u8::MAX; MONETARY_SETTINGS.len()]);
+        let record = money.write_encoded_record(cp1251, &mut bytes).unwrap();
+        assert_eq!(Monetary::from_record(record).unwrap().currency, money.currency);
+        assert_eq!(recorded_text_codeset(MONETARY_CATEGORY, record).unwrap().name(), cp1251.name());
+        let record = money.write_record(&mut bytes).unwrap();
+        assert_eq!(Monetary::from_record(record).unwrap().currency, money.currency);
+        assert!(recorded_text_codeset(MONETARY_CATEGORY, record).is_none());
     }
 
     #[test]
