@@ -73,7 +73,12 @@ impl Lexer<'_, '_, '_> {
                 self.at += 1;
                 let pattern = pattern::shell_pattern(&data[..self.used], &pattern_bits).slice(start, self.used);
                 let value = self.expansion.required_scalar(key, &mut value_buffer)?.unwrap_or_default();
-                let value = pattern::remove(pattern, value, operator == b'#', longest);
+                let collation = if pattern.might_expand() {
+                    self.expansion.collation()
+                } else {
+                    None
+                };
+                let value = pattern::remove(pattern, value, operator == b'#', longest, collation)?;
                 self.used = start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)

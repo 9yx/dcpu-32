@@ -558,7 +558,7 @@ cat /tools/*.txt
 for file in /tools/*/report?.txt; do cat "$file"; done
 §§§
 
-After substitutions and word splitting, §sh§ expands §*§, §?§ and bracket patterns in command arguments and §for§ lists. Matches are sorted in byte order of the C locale. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
+After substitutions and word splitting, §sh§ expands §*§, §?§ and bracket patterns in command arguments and §for§ lists. Matches use the selected installed `LC_COLLATE` order, with byte order in the C locale. A leading dot in a name requires an explicit dot in the pattern. If there are no matches, the shell preserves the argument. Quotes and escaping preserve literal characters.
 
 The shell and `glob()` use a shared traversal via the POSIX file client. It keeps one directory open at a time, so multi-level substitution works with a single free descriptor. [Path traversal](../user/src/glob.rs)
 
@@ -663,7 +663,7 @@ esac
 
 `case` selects the first branch with a matching pattern. A single block can contain several patterns separated by `|`. The operator `;;` ends the selection, while `;&` executes the next branch without checking its patterns. With no matches, the command returns 0. After `esac` one can specify redirections for the entire block.
 
-Matching uses the byte rules of the C locale. `*`, `?`, ranges, negation `[!...]` and classes such as `[[:digit:]]` are supported. Quotes and backslash make special characters literal. In collating elements and equivalence classes, the single-character form is supported, for example `[[.a.]]` and `[[=a=]]`. [case syntax](src/shell/syntax/case.rs) · [Matching](src/shell/syntax/pattern.rs)
+`case`, pathname expansion, and prefix and suffix removal use the shell’s installed `LC_COLLATE` for collating symbols such as `[[.ch.]]` and primary equivalence classes such as `[[=a=]]`. Set `LOCPATH` and `LC_COLLATE` in the shell after compiling the locale with `localedef`. Quotes and backslash keep special characters literal. [case syntax](src/shell/syntax/case.rs) · [Matching](src/shell/syntax/pattern.rs)
 
 <a id="перенаправления"></a>
 

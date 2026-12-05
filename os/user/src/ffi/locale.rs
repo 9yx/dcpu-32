@@ -637,11 +637,20 @@ fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
 }
 
 pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {
-    if let Some(builtin) = Builtin::named(name.to_bytes()) {
+    collation_named(name.to_bytes(), None)
+}
+
+/// Resolve a category using a caller-supplied LOCPATH.
+pub fn named_collation_at(name: &[u8], locale_path: &[u8]) -> Result<&'static CollationProfile, u32> {
+    collation_named(name, Some(locale_path))
+}
+
+fn collation_named(name: &[u8], locale_path: Option<&[u8]>) -> Result<&'static CollationProfile, u32> {
+    if let Some(builtin) = Builtin::named(name) {
         Ok(builtin_collation(builtin))
     } else {
-        let name = MessageName::new(name.to_bytes()).ok_or(ENOENT)?;
-        installed::collation(name.bytes())
+        let name = MessageName::new(name).ok_or(ENOENT)?;
+        installed::collation_at(name.bytes(), locale_path)
     }
 }
 

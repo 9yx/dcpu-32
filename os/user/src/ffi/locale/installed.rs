@@ -85,7 +85,13 @@ pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
 }
 
 pub(super) fn collation(name: &[u8]) -> Result<&'static super::CollationProfile, u32> {
-    lookup(name, COLLATE_CATEGORY, |bytes| read_collation(bytes).is_some(), |record| {
+    collation_at(name, None)
+}
+
+pub(super) fn collation_at(
+    name: &[u8], search: Option<&[u8]>,
+) -> Result<&'static super::CollationProfile, u32> {
+    lookup_at(name, COLLATE_CATEGORY, search, |bytes| read_collation(bytes).is_some(), |record| {
         unsafe {
             if (*record).collation.is_null() {
                 let data = read_collation(payload(record)).ok_or(EINVAL)?;
@@ -223,12 +229,18 @@ fn lookup<T>(
     name: &[u8], category: &[u8], valid: impl Fn(&[u8]) -> bool,
     access: impl Fn(*mut Record) -> Result<T, u32>,
 ) -> Result<Option<T>, u32> {
-    let variable = unsafe { super::super::getenv(c"LOCPATH".as_ptr()) };
-    let search = if !variable.is_null() && crate::client::startup_ids_match() == Ok(true) {
-        unsafe { CStr::from_ptr(variable) }.to_bytes()
-    } else {
-        b""
-    };
+    lookup_at(name, category, None, valid, access)
+}
+
+fn lookup_at<T>(
+    name: &[u8], category: &[u8], search: Option<&[u8]>, valid: impl Fn(&[u8]) -> bool,
+    access: impl Fn(*mut Record) -> Result<T, u32>,
+) -> Result<Option<T>, u32> {
+    let search = search.unwrap_or_else(|| {
+        let variable = unsafe { super::super::getenv(c"LOCPATH".as_ptr()) };
+        if variable.is_null() { b"" } else { unsafe { CStr::from_ptr(variable) }.to_bytes() }
+    });
+    let search = if !search.is_empty() && crate::client::startup_ids_match() != Ok(true) { b"" } else { search };
     for root in search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
         .chain(core::iter::once(DIRECTORY))
     {

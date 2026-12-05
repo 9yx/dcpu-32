@@ -126,7 +126,7 @@ impl ForItems {
             }
             if let Some(lookup) = lookup {
                 if path_arguments::has_patterns(&self.text, &quoted, &self.fields[..self.len]) {
-                    self.expand_paths(&quoted, lookup)?;
+                    self.expand_paths(&quoted, lookup, expansion.collation())?;
                 }
             }
         } else {
@@ -146,11 +146,13 @@ impl ForItems {
     }
 
     #[inline(never)]
-    fn expand_paths(&mut self, quotes: &[u8], lookup: PathLookup) -> Result<(), Error> {
+    fn expand_paths(
+        &mut self, quotes: &[u8], lookup: PathLookup, collation: Option<super::pattern::CollationRecord<'static>>,
+    ) -> Result<(), Error> {
         let mut text = [0; ITEM_BYTES];
         let mut fields = [Word::EMPTY; ITEM_COUNT];
         let mut output = path_arguments::Output::new(&mut text, &mut fields);
-        output.extend(&self.text, quotes, &self.fields[..self.len], lookup)?;
+        output.extend(&self.text, quotes, &self.fields[..self.len], lookup, collation)?;
         self.len = output.len();
         self.text = text;
         self.fields = fields;

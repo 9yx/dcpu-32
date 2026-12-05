@@ -15,6 +15,7 @@ localedef -i /collation /tmp/custom
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
+sh /collating-shell
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[.ch.]]' /collation-words
 LOCPATH=/tmp LC_COLLATE=custom grep -Ex '(b|[[=a=]])' /collation-words
 LC_ALL=C.UTF-8 grep -Ex '.{2}' /utf8-regex
@@ -123,6 +124,11 @@ ch
 c
 x
 y
+case-collate-ok
+remove:tail:head
+glob:/locale-path/ch
+order:/locale-path/b /locale-path/ch /locale-path/c /locale-path/y
+byte:/locale-path/b /locale-path/c /locale-path/ch /locale-path/y
 ch
 b
 \xc3\xa4
@@ -258,7 +264,7 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named"):
+        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -272,6 +278,26 @@ with TemporaryDirectory() as temporary:
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
+        add("collating-shell", b"""set -e
+LOCPATH=/tmp
+LC_COLLATE=custom
+case ch in [[.ch.]]) echo case-collate-ok;; *) exit 121;; esac
+case ch in '[[.ch.]]') exit 122;; esac
+prefix=chtail
+suffix=headch
+echo "remove:${prefix#[[.ch.]]}:${suffix%[[.ch.]]}"
+for file in /locale-path/[[.ch.]]; do echo "glob:$file"; done
+show_order() {
+    set -- /locale-path/*
+    echo "order:$*"
+}
+echo "$(show_order)"
+LC_ALL=C
+set -- /locale-path/*
+echo "byte:$*"
+""")
+        for name in ("b", "c", "ch", "y"):
+            add(f"locale-path/{name}", b"")
         add("utf8-regex", b"\xc3\xa4\n\xc3\xa4\xc3\xa4\n\xc3\xa4\xf0\x9f\x99\x82\n")
         add("case-regex", b"K\xe2\x84\xaa\nxx\n")
         add("case-1251", b"\xe0\xc0\n")
@@ -374,7 +400,7 @@ with TemporaryDirectory() as temporary:
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "720000000", "--ram-mib", "16",
+            [emulator, "run", image, "820000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

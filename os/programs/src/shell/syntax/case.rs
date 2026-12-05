@@ -95,7 +95,13 @@ impl<'a> CaseArms<'a> {
             while at < arm.patterns.len() {
                 quoted.fill(0);
                 let (end, used) = decode(arm.patterns, at, expansion, &mut bytes, Some(&mut quoted))?;
-                if pattern::shell_pattern(&bytes[..used], &quoted).matches(subject) {
+                let pattern = pattern::shell_pattern(&bytes[..used], &quoted);
+                let collation = if pattern.might_expand() {
+                    expansion.collation()
+                } else {
+                    None
+                };
+                if pattern::matches(pattern, subject, collation)? {
                     return Ok(Some(arm));
                 }
                 let separator = skip_layout(arm.patterns, end, false);

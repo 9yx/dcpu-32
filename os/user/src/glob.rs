@@ -44,19 +44,21 @@ pub(crate) fn expand(
 ) -> Result<(), Error> {
     let match_flags = if flags & GLOB_NOESCAPE != 0 { FNM_NOESCAPE } else { 0 };
     let pattern = Pattern::posix(pattern, match_flags).with_classes(crate::ffi::locale_byte_class);
-    search::<true, _, _>(pattern, flags, false, collation, on_error, on_match)
+    search(pattern, flags, false, collation, on_error, on_match)
 }
 
 /// Visit paths that match a shell field with quote metadata. The caller
 /// handles sorting and unmatched fields. Returns false if traversal ran
 /// out of memory or the visitor asked to stop by returning false.
-pub fn expand_shell(pattern: Pattern<'_>, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
-    search::<false, _, _>(pattern, 0, true, None, |_, _| false, |path, _| {
+pub fn expand_shell(
+    pattern: Pattern<'_>, collation: Option<CollationRecord<'static>>, mut visit: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    search(pattern, 0, true, collation, |_, _| false, |path, _| {
         if visit(path) { Ok(()) } else { Err(Error::NoSpace) }
     }).is_ok()
 }
 
-fn search<const LOCALIZED: bool, E, M>(
+fn search<E, M>(
     pattern: Pattern<'_>, flags: i32, shell: bool, collation: Option<CollationRecord<'static>>,
     on_error: E, on_match: M,
 ) -> Result<(), Error>
@@ -68,7 +70,7 @@ where
     if bytes.is_empty() || bytes.contains(&0) {
         return Ok(());
     }
-    let mut search = Search::<LOCALIZED, _, _> {
+    let mut search = Search {
         pattern: pattern.filename(), flags, shell, collation, on_error, on_match, path: [0; PATH_MAX],
         pending: Buffer::new(), branches: Buffer::new(),
     };
@@ -84,7 +86,7 @@ where
     Ok(())
 }
 
-struct Search<'a, const LOCALIZED: bool, E, M> {
+struct Search<'a, E, M> {
     pattern: Pattern<'a>,
     flags: i32,
     shell: bool,
@@ -96,7 +98,7 @@ struct Search<'a, const LOCALIZED: bool, E, M> {
     branches: Buffer<Branch>,
 }
 
-impl<const LOCALIZED: bool, E, M> Search<'_, LOCALIZED, E, M>
+impl<E, M> Search<'_, E, M>
 where
     E: FnMut(&CStr, u32) -> bool,
     M: FnMut(&[u8], bool) -> Result<(), Error>,
@@ -119,7 +121,7 @@ where
             let end = bytes[at..].iter().position(|&byte| byte == b'/')
                 .map_or(bytes.len(), |offset| at + offset);
             let component = self.pattern.slice(at, end);
-            if let (true, Some(record)) = (LOCALIZED, self.collation) {
+            if let Some(record) = self.collation {
                 if component.has_collating_wildcard(record).map_err(|_| Error::NoSpace)? {
                     return self.scan(len, end, component);
                 }
@@ -176,7 +178,7 @@ where
                 {
                     continue;
                 }
-                let matched = if let (true, Some(record)) = (LOCALIZED, self.collation) {
+                let matched = if let Some(record) = self.collation {
                     matcher.matches_with_collation(name, record).map_err(|_| Error::NoSpace)?
                 } else {
                     matcher.matches(name)

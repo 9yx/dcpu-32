@@ -1,6 +1,6 @@
 //! Adapter for the expansion-only invocation used by libc.
 
-use super::{pathname, Edits, Error, Expansion, Variables, STORAGE};
+use super::{lookup_collation, pathname, Edits, Error, Expansion, Variables, JOBS, STORAGE};
 use crate::{io::write_all, shell::parameters::WordExpansion};
 use dcpu32_user::wordexp as protocol;
 
@@ -29,9 +29,10 @@ pub(super) fn run<'a>(
         if let Some(ifs) = environment.iter().find_map(|entry| entry.strip_prefix(b"IFS=")) {
             variables.assign(b"IFS", ifs, false)?;
         }
-        let mut jobs = STORAGE.jobs.borrow_mut();
+        let mut jobs = JOBS.borrow_mut();
         let mut expansion = Expansion {
             variables: variables.writable(None),
+            collation_lookup: Some(lookup_collation),
             wordexp: mode,
             pid: dcpu32_user::getpid().unwrap_or(0),
             user_home: Some(|login, path| crate::accounts::home(login, path).map_err(|_| Error::Limit)),

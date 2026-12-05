@@ -1,5 +1,6 @@
 //! Selection of a prefix or suffix for shell parameter expansion.
-pub(in crate::shell) use dcpu32_user::pattern::Pattern;
+pub(in crate::shell) use dcpu32_user::{locale_data::collation::CollationRecord, pattern::Pattern};
+use super::Error;
 
 pub(super) fn shell_pattern<'a>(text: &'a [u8], quoted: &'a [u8]) -> Pattern<'a> {
     let pattern = Pattern::new(text, quoted);
@@ -8,10 +9,23 @@ pub(super) fn shell_pattern<'a>(text: &'a [u8], quoted: &'a [u8]) -> Pattern<'a>
     pattern
 }
 
-pub(super) fn remove<'b>(pattern: Pattern<'_>, value: &'b [u8], prefix: bool, longest: bool) -> &'b [u8] {
-    if !pattern.has_wildcard() {
-        return if prefix { value.strip_prefix(pattern.bytes()) } else { value.strip_suffix(pattern.bytes()) }
-            .unwrap_or(value);
+pub(super) fn matches(
+    pattern: Pattern<'_>, value: &[u8], collation: Option<CollationRecord<'_>>,
+) -> Result<bool, Error> {
+    if let Some(record) = collation {
+        pattern.matches_with_collation(value, record).map_err(|_| Error::Limit)
+    } else {
+        Ok(pattern.matches(value))
+    }
+}
+
+pub(super) fn remove<'b>(
+    pattern: Pattern<'_>, value: &'b [u8], prefix: bool, longest: bool,
+    collation: Option<CollationRecord<'_>>,
+) -> Result<&'b [u8], Error> {
+    if !pattern.has_wildcard() && !(collation.is_some() && pattern.might_expand()) {
+        return Ok(if prefix { value.strip_prefix(pattern.bytes()) } else { value.strip_suffix(pattern.bytes()) }
+            .unwrap_or(value));
     }
     for index in 0..=value.len() {
         let len = if longest { value.len() - index } else { index };
@@ -21,11 +35,11 @@ pub(super) fn remove<'b>(pattern: Pattern<'_>, value: &'b [u8], prefix: bool, lo
             let (rest, matched) = value.split_at(value.len() - len);
             (matched, rest)
         };
-        if pattern.matches(matched) {
-            return rest;
+        if matches(pattern, matched, collation)? {
+            return Ok(rest);
         }
     }
-    value
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -59,5 +73,34 @@ mod tests {
         }
         text[159] = b'b';
         assert!(!Pattern::new(&text, &[0; 20]).matches(&[b'a'; 300]));
+    }
+}
+
+
+#[cfg(test)]
+mod collation_tests {
+    use super::*;
+    use dcpu32_user::{
+        encoding::conversion::LocaleCodeset,
+        locale_data::{RECORD_MAX, collation::{MAX_LEVELS, read_record, write_record}},
+    };
+
+    #[test]
+    fn localized_removal_keeps_quoted_symbols_and_chooses_requested_length() {
+        let mut bytes = [0; RECORD_MAX];
+        let mut weight = [0; MAX_LEVELS];
+        weight[0] = 1;
+        let record = write_record(
+            LocaleCodeset::UTF8, &[0], &[2], core::iter::once(('c', weight)),
+            core::iter::once(("ch", weight)), &[], &[], &mut bytes,
+        ).and_then(read_record);
+        assert!(record.is_some());
+        let pattern = Pattern::new(b"[[=c=]]", &[]);
+        assert_eq!(remove(pattern, b"chtail", true, false, record).unwrap(), b"htail");
+        assert_eq!(remove(pattern, b"chtail", true, true, record).unwrap(), b"tail");
+        assert_eq!(remove(pattern, b"headch", false, false, record).unwrap(), b"head");
+        let quoted = Pattern::new(b"[[.ch.]]", &[0xff]);
+        assert!(!matches(quoted, b"ch", record).unwrap());
+        assert!(matches(quoted, b"[[.ch.]]", record).unwrap());
     }
 }

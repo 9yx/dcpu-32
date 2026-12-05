@@ -33,7 +33,6 @@ const MAX_NESTED_EXECUTION_DEPTH: u8 = MAX_COMPOUND_DEPTH + 1;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct ShellStorage {
-    jobs: RefCell<Jobs>,
     command_hash: RefCell<hash::CommandHash>,
     functions: RefCell<functions::Functions>,
     function_frames: [RefCell<functions::FunctionFrame>; functions::MAX_FUNCTION_DEPTH],
@@ -43,15 +42,25 @@ struct ShellStorage {
 // A shell has one execution thread and its signal handlers do not use this
 // storage. After fork the child has a private copy, including the borrow
 // state of lists and the job table used by inherited execution frames.
-unsafe impl Sync for ShellStorage {}
+struct ShellLocal<T>(T);
+unsafe impl<T> Sync for ShellLocal<T> {}
 
-static STORAGE: ShellStorage = ShellStorage {
-    jobs: RefCell::new(Jobs::new()),
+impl<T> core::ops::Deref for ShellLocal<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+// Keep the zero-filled shell buffers in BSS independently of Jobs' sentinels.
+static JOBS: ShellLocal<RefCell<Jobs>> = ShellLocal(RefCell::new(Jobs::new()));
+static STORAGE: ShellLocal<ShellStorage> = ShellLocal(ShellStorage {
     command_hash: RefCell::new(hash::CommandHash::new()),
     functions: RefCell::new(functions::Functions::new()),
     function_frames: [const { RefCell::new(functions::FunctionFrame::new()) }; functions::MAX_FUNCTION_DEPTH],
     for_items: [const { RefCell::new(ForItems::new()) }; MAX_COMPOUND_DEPTH as usize],
-};
+});
 type Pipe = (i32, i32);
 
 enum Work<'a> {
@@ -305,7 +314,7 @@ pub fn run(start: &Startup<'_>, environment: &[&[u8]]) -> i32 {
     if pid == 1 {
         let _ = dcpu32_user::login::record_boot_console();
     }
-    let mut jobs = STORAGE.jobs.borrow_mut();
+    let mut jobs = JOBS.borrow_mut();
     let prompt = matches!(invocation, Invocation::Stdin(true));
     let interactive = force_interactive || prompt;
     let mut shell = Shell {
@@ -405,6 +414,18 @@ struct Shell<'a> {
     running_trap: bool,
 }
 
+fn lookup_collation(
+    variables: super::variables::View<'_>,
+) -> Option<dcpu32_user::locale_data::collation::CollationRecord<'static>> {
+    let name = [b"LC_ALL".as_slice(), b"LC_COLLATE", b"LANG"].into_iter()
+        .find_map(|name| variables.value(name).filter(|value| !value.is_empty()))?;
+    let path = variables.value(b"LOCPATH").unwrap_or_default();
+    match dcpu32_user::ffi::named_collation_at(name, path).ok()? {
+        dcpu32_user::ffi::CollationProfile::Installed(record) => Some(*record),
+        _ => None,
+    }
+}
+
 impl Shell<'_> {
     fn expansion<'s>(&'s mut self, evaluate: bool, edits: Option<&'s mut Edits>, here: Option<Here<'s>>) -> Expansion<'s> {
         let allexport = self.variables.allexport;
@@ -419,7 +440,7 @@ impl Shell<'_> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
-            variables,
+            variables, collation_lookup: Some(lookup_collation),
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
                 |login, path| crate::accounts::home(login, path).map_err(|_| Error::Limit)
@@ -649,7 +670,7 @@ impl Shell<'_> {
                     return Ok(Some(Flow::Empty));
                 }
                 if !self.noglob {
-                    pipeline.expand_paths(pathname::lookup)?;
+                    pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation)?;
                 }
                 Ok(Some(self.execute_pipeline(&pipeline, &line[..boundary.end], boundary.link == Link::Background,
                     interactive, None, false)))
@@ -866,7 +887,7 @@ impl Shell<'_> {
             Err(error) => return Err(error),
         };
         if !unexpanded && !self.noglob {
-            pipeline.expand_paths(pathname::lookup)?;
+            pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation)?;
         }
         let flow = self.execute_pipeline(&pipeline, command, background, interactive, here, unexpanded);
         if flow != Flow::Exit {
@@ -1567,7 +1588,7 @@ impl Shell<'_> {
     fn expand_child_stage(&mut self, source: &[u8], here: Option<Here<'_>>) -> ! {
         let mut pipeline = Pipeline::empty();
         let result = pipeline.load_single(source, &mut self.expansion(true, None, here)).and_then(|()| {
-            if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup) }
+            if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation) }
         });
         if let Err(error) = result {
             self.parse_error(error, false);
