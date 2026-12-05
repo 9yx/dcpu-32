@@ -188,8 +188,8 @@ mod tests {
         let mut files = OpenFiles::new();
         let mut descriptors = Descriptors::new();
         descriptors.bind_console(0);
-        let fd = descriptors.open(O_RDWR | O_CLOEXEC, &mut files, |_| {
-            Ok(OpenTarget::File(Node::Tmp(TmpNode(0))))
+        let fd = descriptors.open(O_RDWR | O_CLOEXEC, &mut files, |_, _| {
+            Ok(OpenTarget::File(Node::temporary(TmpNode(0))))
         }).unwrap().fd;
         let alias = descriptors.dup(fd, &mut files).unwrap();
         let OpenFile::Filesystem(index) = descriptors.get(fd).unwrap() else { panic!("expected file") };

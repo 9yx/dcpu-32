@@ -18,7 +18,7 @@ impl Target {
         if let Some(h) = node.remote_handle() {
             return Self::Remote(h);
         }
-        if let Node::Tmp(t) = node {
+        if let Node::Tmp(t, _) = node {
             return Self::Tmp(t);
         }
         Self::Missing
@@ -134,7 +134,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     }
     pub(crate) fn proc_node(&mut self, target: Target) -> Result<Node, u32> {
         match target {
-            Target::Tmp(t) => Ok(Node::Tmp(t)),
+            Target::Tmp(t) => Ok(Node::temporary(t)),
             Target::Remote(h) => self
                 .mount_at(h.mount())?
                 .stat_open(h)?

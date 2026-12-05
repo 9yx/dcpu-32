@@ -36,17 +36,18 @@ struct Opened {
     link: Option<Link>,
     unlinked: bool,
     deleted: bool,
-    opens: u16,
 }
 pub(super) struct Locations {
     root: Option<Id>,
-    files: [Option<Opened>; super::REMOTE_MOUNTS * 32 + crate::tmpfs::NODES + 4],
+    end: usize,
+    files: [Option<Opened>; super::REMOTE_MOUNTS * 32 + crate::descriptors::FILE_DESCRIPTIONS],
 }
 impl Locations {
     pub(super) const fn new() -> Self {
         Self {
             root: None,
-            files: [None; super::REMOTE_MOUNTS * 32 + crate::tmpfs::NODES + 4],
+            end: 0,
+            files: [None; super::REMOTE_MOUNTS * 32 + crate::descriptors::FILE_DESCRIPTIONS],
         }
     }
 }
@@ -60,7 +61,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     }
     fn object_id(&mut self, node: Node) -> Option<Id> {
         match node {
-            Node::Tmp(t) | Node::TmpDevice(t, _) => {
+            Node::Tmp(t, _) | Node::TmpDevice(t, _) => {
                 self.temp().identity(t).ok().map(|(dev, ino)| Id(dev, ino))
             }
             Node::Archive(f) if f.is_root() && self.remote.is_some() => {
@@ -80,7 +81,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         Link::new(self.object_id(parent)?, name)
     }
     fn notice_target(&mut self, e: &ResolvedEntry<'_>) -> Option<(Id, bool, u32)> {
-        if !self.notices.active() && self.locations.files.iter().all(Option::is_none) && !self.proc_links.has_names() {
+        if !self.notices.active() && self.locations.end == 0 && !self.proc_links.has_names() {
             return None;
         }
         let node = e.existing().ok()?;
@@ -95,8 +96,8 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     fn location_index(node: Node) -> Option<usize> {
         if let Some(h) = node.remote_handle() {
             Some(h.mount() * 32 + h.index())
-        } else if let Node::Tmp(t) = node {
-            Some(super::REMOTE_MOUNTS * 32 + t.0)
+        } else if let Node::Tmp(_, Some(slot)) = node {
+            Some(super::REMOTE_MOUNTS * 32 + usize::from(slot))
         } else {
             None
         }
@@ -109,21 +110,16 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         let link = self.name_at(entry);
         let dir = node.is_directory();
         let mode = if dir { IN_ISDIR } else { 0 };
-        let mut o = Opened {
+        let o = Opened {
             id,
             dir,
             writable: matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
             link,
             unlinked: false,
             deleted: false,
-            opens: 1,
         };
         if let Some(i) = Self::location_index(node) {
-            if i >= 64 {
-                if let Some(old) = self.locations.files[i].filter(|old| old.id == id) {
-                    o.opens = old.opens.saturating_add(1);
-                }
-            }
+            self.locations.end = self.locations.end.max(i + 1);
             self.locations.files[i] = Some(o);
         }
         if !self.notices.active() {
@@ -163,13 +159,13 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     fn removed(&mut self, old: Option<(Id, bool, u32)>, e: &ResolvedEntry<'_>) {
         let Some((id, dir, links)) = old else { return };
         if let Some(name) = self.name_at(e) {
-            for loc in self.locations.files.iter_mut().flatten() {
+            for loc in self.locations.files[..self.locations.end].iter_mut().flatten() {
                 if loc.id == id && loc.link.is_some_and(|l| l.same(&name)) {
                     loc.unlinked = true;
                 }
             }
         }
-        let open = self.locations.files.iter().flatten().any(|o| o.id == id);
+        let open = self.locations.files[..self.locations.end].iter().flatten().any(|o| o.id == id);
         self.notices.send(
             id,
             IN_ATTRIB | if dir { IN_ISDIR } else { 0 },
@@ -188,9 +184,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         }
         if links <= 1 {
             for o in self
-                .locations
-                .files
-                .iter_mut()
+                .locations.files[..self.locations.end].iter_mut()
                 .flatten()
                 .filter(|o| o.id == id)
             {
@@ -201,19 +195,17 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     fn moved(&mut self, old: &ResolvedEntry<'_>, new: &ResolvedEntry<'_>) {
         let Some(old) = self.name_at(old) else { return };
         let new = self.name_at(new);
-        for o in self.locations.files.iter_mut().flatten() {
+        for o in self.locations.files[..self.locations.end].iter_mut().flatten() {
             if !o.unlinked && o.link.is_some_and(|l| l.same(&old)) {
                 o.link = new;
             }
         }
     }
-    fn close_index(&mut self, i: usize, writable: Option<bool>) {
-        if let Some(mut o) = self.locations.files[i].take() {
-            if o.opens > 1 {
-                o.opens -= 1;
-                self.locations.files[i] = Some(o);
+    fn close_index(&mut self, i: usize) {
+        if let Some(o) = self.locations.files[i].take() {
+            while self.locations.end > 0 && self.locations.files[self.locations.end - 1].is_none() {
+                self.locations.end -= 1;
             }
-            o.writable = writable.unwrap_or(o.writable);
             if self.notices.active() {
                 self.open_event(
                     o,
@@ -225,9 +217,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
                 );
                 if o.deleted
                     && !self
-                        .locations
-                        .files
-                        .iter()
+                        .locations.files[..self.locations.end].iter()
                         .flatten()
                         .any(|item| item.id == o.id)
                 {
@@ -236,20 +226,21 @@ impl<D: BlockDevice> FileSystem<'_, D> {
             }
         }
     }
-    pub(crate) fn close_tmp_notice(&mut self, i: usize, write: bool) {
-        self.close_index(super::REMOTE_MOUNTS * 32 + i, Some(write));
+    pub(crate) fn close_tmp_notice(&mut self, i: usize) {
+        self.close_index(super::REMOTE_MOUNTS * 32 + i);
     }
     pub(super) fn close_notices(&mut self, closed: [u32; super::REMOTE_MOUNTS]) {
         for (mount, mut bits) in closed.into_iter().enumerate() {
             while bits != 0 {
                 let index = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                self.close_index(mount * 32 + index, None);
+                self.close_index(mount * 32 + index);
             }
         }
     }
     pub(crate) fn open(
         &mut self,
+        description: Option<u16>,
         found: ResolvedEntry<'_>,
         credentials: &Credentials,
         flags: u32,
@@ -257,10 +248,14 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         live: impl Fn() -> u32,
         open_terminal: impl FnOnce() -> Result<Option<crate::pty::PtyId>, u32>,
     ) -> Result<OpenTarget, u32> {
-        let result = self.open_inner(&found, credentials, flags, mode, live, open_terminal)?;
-        let node = match result {
+        let mut result = self.open_inner(&found, credentials, flags, mode, live, open_terminal)?;
+        let node = match &mut result {
             OpenTarget::File(n) | OpenTarget::Fifo(n, ..) | OpenTarget::Pipe(n,..) => n,
         };
+        if let Node::Tmp(_, slot) = node {
+            *slot = description;
+        }
+        let node = *node;
         self.proc_opened(&found,node);
         self.open_notice(&found, node, flags);
         Ok(result)
@@ -340,8 +335,8 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         let result = self.link_inner(&source, &target, credentials)?;
         if self.notices.active() {
             self.entry_event(&target, IN_CREATE, 0);
-            if let Ok(node) = source.existing() {
-                self.node_event(node, IN_ATTRIB);
+            if let Some(id) = source.existing().ok().and_then(|node| self.object_id(node)) {
+                self.notices.send(id, IN_ATTRIB, 0, &[], false);
             }
         }
         Ok(result)

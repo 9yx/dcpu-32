@@ -27,7 +27,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             };
         let fd = self
             .descriptors
-            .open(open_flags, self.files, |files| {
+            .open(open_flags, self.files, |files, _| {
                 self.fs.open_memfd(self.credentials, flags, &|| {
                     files.tmp_pins() | self.process_pins
                 })

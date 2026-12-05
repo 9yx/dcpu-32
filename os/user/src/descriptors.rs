@@ -23,6 +23,7 @@ pub(crate) use rights::RightSet;
 use crate::record_locks::{LockFile, Owner, RecordLocks};
 
 pub(crate) const OPEN_MAX: usize = 32;
+pub(crate) const FILE_DESCRIPTIONS: usize = OPEN_MAX * MAX_TASKS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenFile {
@@ -185,10 +186,10 @@ impl FileDescription {
 pub(crate) struct OpenFiles {
     pub(crate) release_epoch: u32,
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
-    file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
+    file: [Option<FileDescription>; FILE_DESCRIPTIONS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
     released_remote: [u32; crate::filesystem::REMOTE_MOUNTS],
-    closed_tmp: [[u16;crate::tmpfs::NODES+4];2],
+    closed_tmp: [u32; FILE_DESCRIPTIONS.div_ceil(32)],
     pending_tmp_close:bool,
     released_network: u32,
     released_pty_masters: u32,
@@ -222,7 +223,7 @@ impl OpenFiles {
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
             released_remote: [0; crate::filesystem::REMOTE_MOUNTS],
-            closed_tmp:[[0;crate::tmpfs::NODES+4];2],pending_tmp_close:false,
+            closed_tmp: [0; FILE_DESCRIPTIONS.div_ceil(32)],pending_tmp_close:false,
             released_network: 0,
             released_pty_masters: 0,
             console: [[false; 2]; MAX_TASKS],
@@ -240,7 +241,7 @@ impl OpenFiles {
 
     pub(crate) fn name_memfd(&mut self, index: usize, name: &[u8]) {
         let desc = self.file(index);
-        let Node::Tmp(node) = desc.node else { unreachable!() };
+        let Node::Tmp(node, _) = desc.node else { unreachable!() };
         desc.memfd = true;
         self.memfd_names[node.0][..name.len()].copy_from_slice(name);
         self.memfd_names[node.0][name.len()] = 0;
@@ -249,7 +250,7 @@ impl OpenFiles {
     pub(crate) fn memfd_name(&self, index: usize) -> Option<&[u8]> {
         let desc = self.file_ref(index);
         if !desc.memfd { return None; }
-        let Node::Tmp(node) = desc.node else { return None; };
+        let Node::Tmp(node, _) = desc.node else { return None; };
         let name = &self.memfd_names[node.0];
         Some(&name[..name.iter().position(|&b| b == 0)?])
     }
@@ -387,12 +388,25 @@ impl OpenFiles {
         core::mem::take(&mut self.released_network)
     }
 
-    pub(crate) fn drain_closed_tmp(&mut self,mut close:impl FnMut(usize,bool)){
-        if !core::mem::take(&mut self.pending_tmp_close){return;}
-        for (access,counts) in self.closed_tmp.iter_mut().enumerate(){for (i,count) in counts.iter_mut().enumerate(){
-            for _ in 0..core::mem::take(count){close(i,access!=0);}
-        }}
+    fn release_tmp_notice(&mut self, node: Node) {
+        if let Node::Tmp(_, Some(slot)) = node {
+            let slot = usize::from(slot);
+            self.closed_tmp[slot / 32] |= 1 << (slot % 32);
+            self.pending_tmp_close = true;
+        }
     }
+
+    pub(crate) fn drain_closed_tmp(&mut self, mut close: impl FnMut(usize)) {
+        if !core::mem::take(&mut self.pending_tmp_close) { return; }
+        for (word, bits) in self.closed_tmp.iter_mut().enumerate() {
+            let mut closed = core::mem::take(bits);
+            while closed != 0 {
+                close(word * 32 + closed.trailing_zeros() as usize);
+                closed &= closed - 1;
+            }
+        }
+    }
+
     pub(crate) fn take_closed_remote(&mut self) -> [u32; crate::filesystem::REMOTE_MOUNTS] {
         core::mem::take(&mut self.released_remote)
     }
@@ -523,10 +537,7 @@ impl OpenFiles {
                     }
                 }
                 if description.refs == 0 {
-                    if let Node::Tmp(t)=description.node{
-                        let count=&mut self.closed_tmp[usize::from(description.can_write())][t.0];
-                        *count+=1;self.pending_tmp_close=true;
-                    }
+                    self.release_tmp_notice(description.node);
                     self.file[index] = None;
                     if self.terminal_handshake_owner == Some(file) {
                         self.terminal_handshake_owner = None;
@@ -843,7 +854,7 @@ impl Descriptors {
         &mut self,
         flags: u32,
         files: &mut OpenFiles,
-        open: impl FnOnce(&OpenFiles) -> Result<OpenTarget, u32>,
+        open: impl FnOnce(&OpenFiles, u16) -> Result<OpenTarget, u32>,
     ) -> Result<Opened, u32> {
         let fd = self.free_slot_from(0)?;
         let index = files
@@ -854,14 +865,16 @@ impl Descriptors {
         let nonblocking = flags & O_NONBLOCK != 0;
         let file = OpenFile::Filesystem(index);
         let descriptor_flags = fd_flags(flags);
-        let (node, fifo, waiting) = match open(files)? {
+        let (node, fifo, waiting) = match open(files, index as u16)? {
             OpenTarget::File(node) => (node, None, None),
             OpenTarget::Pipe(node,queue,end)=>{
-                let (fifo,wait)=files.pipes.reopen(queue,end,nonblocking)?;
+                let (fifo,wait)=files.pipes.reopen(queue,end,nonblocking)
+                    .inspect_err(|_| files.release_tmp_notice(node))?;
                 (node,Some(fifo),wait.map(|before|FifoOpenWait{file,fifo,before,flags:descriptor_flags}))
             }
             OpenTarget::Fifo(node, id, end) => {
                 let (fifo, wait) = files.pipes.open_fifo(id, end, nonblocking).inspect_err(|_| {
+                    files.release_tmp_notice(node);
                     files.release_remote_node(node);
                 })?;
                 let waiting = wait.map(|before| FifoOpenWait { file, fifo, before, flags: descriptor_flags });
@@ -1095,8 +1108,8 @@ mod tests {
     fn pinned_descriptions_have_separate_capacity_and_end_on_exec() {
         let mut files = OpenFiles::new();
         let mut parent = Descriptors::new();
-        let fd = parent.open(O_RDONLY, &mut files, |_| {
-            Ok(OpenTarget::File(Node::Tmp(crate::tmpfs::TmpNode(0))))
+        let fd = parent.open(O_RDONLY, &mut files, |_, _| {
+            Ok(OpenTarget::File(Node::temporary(crate::tmpfs::TmpNode(0))))
         }).unwrap().fd;
         let file = parent.get(fd).unwrap();
         let OpenFile::Filesystem(index) = file else { unreachable!() };

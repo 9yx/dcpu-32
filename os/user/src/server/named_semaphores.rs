@@ -54,8 +54,8 @@ impl<D: BlockDevice> Server<'_, D> {
         }
 
         let open_flags = (flags & O_CREAT) | O_RDWR | O_CLOEXEC;
-        let fd = self.processes[slot].descriptors.open(open_flags, &mut self.files, |files| {
-            self.fs.open(found, &credentials, open_flags, mode & 0o777,
+        let fd = self.processes[slot].descriptors.open(open_flags, &mut self.files, |files, description| {
+            self.fs.open(Some(description), found, &credentials, open_flags, mode & 0o777,
                          || files.tmp_pins() | process_pins, || Err(EINVAL))
         })?.fd;
         let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(fd)? else {
@@ -79,7 +79,7 @@ impl<D: BlockDevice> Server<'_, D> {
         })();
         self.processes[slot].descriptors.close(fd, &mut self.files).expect("temporary semaphore descriptor");
         if result.is_err() && created {
-            let entry = ResolvedEntry::Child { parent: Node::Tmp(TmpNode::SEM_ROOT), name, node: Some(node) };
+            let entry = ResolvedEntry::Child { parent: Node::temporary(TmpNode::SEM_ROOT), name, node: Some(node) };
             self.fs.remove(entry, &credentials, false)?;
         }
         result

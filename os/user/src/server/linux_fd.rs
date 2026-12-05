@@ -166,7 +166,7 @@ impl<D: BlockDevice> Server<'_, D> {
             O_RDWR
         };
         let fd = desc
-            .open(flags | mode, &mut self.files, |_| {
+            .open(flags | mode, &mut self.files, |_, _| {
                 Ok(crate::filesystem::OpenTarget::File(Node::Remote(
                     stat, None,
                 )))

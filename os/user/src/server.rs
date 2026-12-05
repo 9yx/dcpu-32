@@ -638,7 +638,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.fs.close_pty_masters(self.files.take_closed_pty_masters(), |id| {
             let _ = control(0, [dcpu32_os_abi::terminal::HANGUP, id, 0, 0]);
         });
-        self.files.drain_closed_tmp(|i,w|self.fs.close_tmp_notice(i,w));
+        self.files.drain_closed_tmp(|i| self.fs.close_tmp_notice(i));
         self.fs.close_released(self.files.take_closed_remote());
         let mut closed = self.files.take_closed_network();
         if let Some(network) = &mut self.network {
@@ -2575,10 +2575,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             let mode = self.pathname.mode;
             let base = self.cwd.relative();
             let mut mount = base.directory.mount;
-            let opened = self.descriptors.open(flags, self.files, |files| {
+            let opened = self.descriptors.open(flags, self.files, |files, description| {
                 self.pathname.take_open(&base, self.fs, self.credentials, flags, |fs, found| {
                     mount = found.mount(&base);
-                    fs.open(found, self.credentials, flags, mode, || files.tmp_pins() | self.process_pins,
+                    fs.open(Some(description), found, self.credentials, flags, mode, || files.tmp_pins() | self.process_pins,
                             || open_terminal(self.terminal_control, self.terminal_session, caller))
                 })
             })?;
@@ -2822,10 +2822,10 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             OPENAT => {
                 pathname::validate_open_flags(first)?;
                 let mut mount = base.directory.mount;
-                let opened = self.descriptors.open(first, self.files, |files| {
+                let opened = self.descriptors.open(first, self.files, |files, description| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
                         mount = found.mount(&base);
-                        fs.open(found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
+                        fs.open(Some(description), found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
                                 || open_terminal(self.terminal_control, self.terminal_session, caller))
                     })
                 })?;
@@ -2903,7 +2903,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     }
 
     fn open_temporary_file(&mut self) -> Result<u32, u32> {
-        self.descriptors.open(O_RDWR, self.files, |files| {
+        self.descriptors.open(O_RDWR, self.files, |files, _| {
             self.fs.open_unnamed(self.credentials, &|| files.tmp_pins() | self.process_pins)
         }).map(|opened| opened.fd)
     }
@@ -2916,9 +2916,9 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let flags = flags | O_CLOEXEC;
-        self.descriptors.open(flags, self.files, |files| {
+        self.descriptors.open(flags, self.files, |files, description| {
             let found = self.fs.named_object_entry(crate::tmpfs::TmpNode::SHM_ROOT, name)?;
-            self.fs.open(found, self.credentials, flags, mode & 0o777,
+            self.fs.open(Some(description), found, self.credentials, flags, mode & 0o777,
                          || files.tmp_pins() | self.process_pins, || Err(EINVAL))
         }).map(|opened| opened.fd)
     }
@@ -3155,7 +3155,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         }
         let directory = match file {
             Node::TmpDevice(..) | Node::RemoteDevice(..) => return Err(ENOTDIR),
-            Node::Tmp(node) => WorkingDirectory::held(Node::Tmp(node)),
+            Node::Tmp(node, _) => WorkingDirectory::held(Node::temporary(node)),
             Node::Remote(..) if fs.live_directory(file) => WorkingDirectory::held(file),
             Node::Archive(_) | Node::Remote(..) => {
                 let mut member = [0; ABSOLUTE_MEMBER_MAX];

@@ -35,7 +35,7 @@ impl WorkingDirectory {
         let backing = match node {
             Node::Archive(_) => DirectoryBase::Archive(node, path),
             Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => DirectoryBase::Archive(Node::Remote(stat, None), path),
-            Node::Tmp(node) | Node::TmpDevice(node, _) => DirectoryBase::Temporary(node),
+            Node::Tmp(node, _) | Node::TmpDevice(node, _) => DirectoryBase::Temporary(node),
         };
         Self { mount: 0, backing }
     }
@@ -47,7 +47,7 @@ impl WorkingDirectory {
 
     pub(crate) fn held(node: Node) -> Self {
         let backing = match node {
-            Node::Tmp(n) => DirectoryBase::Temporary(n),
+            Node::Tmp(n, _) => DirectoryBase::Temporary(n),
             _ => DirectoryBase::Remote(node),
         };
         Self { mount: 0, backing }
@@ -57,7 +57,7 @@ impl WorkingDirectory {
         match self.backing {
             DirectoryBase::Archive(node, _) => node,
             DirectoryBase::Remote(node) => node,
-            DirectoryBase::Temporary(node) => Node::Tmp(node),
+            DirectoryBase::Temporary(node) => Node::temporary(node),
         }
     }
 
@@ -503,8 +503,8 @@ fn lookup_entry<'a, D: BlockDevice>(
                 Err(ENOENT) => None,
                 Err(error) => return Err(error),
             };
-            if !matches!(final_link, FinalLink::Follow) || !node.is_some_and(|node| fs.is_symlink(Node::Tmp(node))) {
-                return Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name: path, node: node.map(Node::Tmp) });
+            if !matches!(final_link, FinalLink::Follow) || !node.is_some_and(|node| fs.is_symlink(Node::temporary(node))) {
+                return Ok(ResolvedEntry::Child { parent: Node::temporary(parent), name: path, node: node.map(Node::temporary) });
             }
         }
     }

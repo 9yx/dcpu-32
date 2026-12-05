@@ -207,7 +207,7 @@ impl NamedQueueService {
         let name = named_object_name(&input[MQ_OPEN_HEADER..])?;
         let found = fs.named_object_entry(TmpNode::MQUEUE_ROOT, name)?;
         let description = if found.parts().0.is_some() {
-            let node = fs.open(found, credentials, flags, 0, || live, || Err(EINVAL))?;
+            let node = fs.open(None, found, credentials, flags, 0, || live, || Err(EINVAL))?;
             self.queues.open(self.queue_id(node)?, access, nonblocking)?
         } else {
             if flags & O_CREAT == 0 {
@@ -216,8 +216,8 @@ impl NamedQueueService {
             let limits = Limits { messages: word(input, 4) as usize, message_bytes: word(input, 8) as usize };
             let names = &mut self.names;
             self.queues.create(limits, access, nonblocking, |id| {
-                let node = fs.open(found, credentials, flags | O_EXCL, word(input, 0), || live, || Err(EINVAL))?;
-                let OpenTarget::File(Node::Tmp(node)) = node else { unreachable!("mqueue file") };
+                let node = fs.open(None, found, credentials, flags | O_EXCL, word(input, 0), || live, || Err(EINVAL))?;
+                let OpenTarget::File(Node::Tmp(node, _)) = node else { unreachable!("mqueue file") };
                 names[node.0] = Some(id);
                 Ok(())
             })?
@@ -227,7 +227,7 @@ impl NamedQueueService {
     }
 
     fn queue_id(&self, node: OpenTarget) -> Result<QueueId, u32> {
-        let OpenTarget::File(Node::Tmp(node)) = node else { return Err(EIO) };
+        let OpenTarget::File(Node::Tmp(node, _)) = node else { return Err(EIO) };
         self.names.get(node.0).copied().flatten().ok_or(EIO)
     }
 
@@ -236,8 +236,8 @@ impl NamedQueueService {
     ) -> Result<(), u32> {
         let name = named_object_name(input)?;
         let found = fs.named_object_entry(TmpNode::MQUEUE_ROOT, name)?;
-        let Node::Tmp(node) = found.existing()? else { return Err(EIO) };
-        let id = self.queue_id(OpenTarget::File(Node::Tmp(node)))?;
+        let Node::Tmp(node, _) = found.existing()? else { return Err(EIO) };
+        let id = self.queue_id(OpenTarget::File(Node::temporary(node)))?;
         fs.remove(found, credentials, false)?;
         self.names[node.0] = None;
         self.queues.unlink(id)

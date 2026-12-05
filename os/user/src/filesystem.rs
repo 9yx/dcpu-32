@@ -21,7 +21,8 @@ use crate::{
 pub(crate) enum Node {
     Archive(File),
     Remote(Stat, Option<RemoteHandle>),
-    Tmp(TmpNode),
+    /// An opened temporary inode carries its POSIX file-description slot for directory events.
+    Tmp(TmpNode, Option<u16>),
     TmpDevice(TmpNode, DeviceConnection),
     /// The first handle pins the filesystem inode.
     RemoteDevice(Stat, RemoteHandle, DeviceConnection),
@@ -124,7 +125,7 @@ pub(crate) enum LookupNode {
 impl LookupNode {
     pub(crate) fn node(&self) -> Node {
         match *self {
-            Self::Temporary(node) => Node::Tmp(node),
+            Self::Temporary(node) => Node::temporary(node),
             Self::Remote(_, stat, _) => Node::Remote(stat, None),
             Self::Root => Node::Archive(File::ROOT),
         }
@@ -553,18 +554,19 @@ impl TemporaryPort for TmpFs<'_> {
 }
 
 impl Node {
+    pub(crate) fn temporary(inode: TmpNode) -> Self { Self::Tmp(inode, None) }
     pub(crate) fn is_directory(self) -> bool {
         match self {
             Self::Archive(file) => file.is_directory(),
             Self::Remote(stat, _) => stat.st_mode & S_IFMT == S_IFDIR,
-            Self::Tmp(node) => node.is_directory(),
+            Self::Tmp(node, _) => node.is_directory(),
             Self::TmpDevice(..) | Self::RemoteDevice(..) => false,
         }
     }
 
     pub(crate) fn tmp_pin(self) -> u32 {
         match self {
-            Self::Tmp(node) | Self::TmpDevice(node, _) => node.pin(),
+            Self::Tmp(node, _) | Self::TmpDevice(node, _) => node.pin(),
             _ => 0,
         }
     }
@@ -575,7 +577,7 @@ impl Node {
             Self::Archive(file) if file.access.mode & S_IFMT == S_IFREG => {
                 Some(LockFile { namespace: 0, inode: file.inode() })
             }
-            Self::Tmp(node) if !node.is_directory() => {
+            Self::Tmp(node, _) if !node.is_directory() => {
                 Some(LockFile { namespace: 1, inode: node.0 as u64 })
             }
             Self::Remote(stat, _) if stat.st_mode & S_IFMT == S_IFREG => {
@@ -685,7 +687,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, limit: VolumeLimit,
     ) -> Result<u32, u32> {
         let value = match node {
-            Node::Tmp(node) | Node::TmpDevice(node, _) => node.path_limit(limit),
+            Node::Tmp(node, _) | Node::TmpDevice(node, _) => node.path_limit(limit),
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
                 crate::archive::path_limit(limit, self.archive.statvfs().f_blocks)
             }
@@ -702,7 +704,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn statvfs(
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, live: u32,
     ) -> Result<crate::statvfs::StatVfs, u32> {
-        if let Node::Tmp(node) | Node::TmpDevice(node, _) = node {
+        if let Node::Tmp(node, _) | Node::TmpDevice(node, _) = node {
             return self.temp().statvfs(node, live);
         }
         if matches!(node, Node::Archive(file) if !file.is_root() || self.remote.is_none()) {
@@ -785,7 +787,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn shared_tmp_extent(&mut self, node: Node) -> Result<Option<(u32, SharedExtent)>, u32> {
-        let Node::Tmp(node) = node else { return Ok(None); };
+        let Node::Tmp(node, _) = node else { return Ok(None); };
         if let Some(remote) = self.remote.as_deref_mut().and_then(ArchivePort::temporary) {
             return Ok(Some((dcpu32_os_abi::ARCHIVE_PID, remote.shared_extent(node)?)));
         }
@@ -939,14 +941,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(ENOTDIR);
         }
         if self.live_directory(node) || matches!(found.remote_object(), Some(RemoteObject::Lookup(_))) {
-            let OpenTarget::File(directory) = self.open(found, credentials, O_SEARCH, 0, || 0, || Err(ENXIO))? else {
+            let OpenTarget::File(directory) = self.open(None, found, credentials, O_SEARCH, 0, || 0, || Err(ENXIO))? else {
                 return Err(ENOTDIR);
             };
             return Ok(WorkingDirectory::held(directory).in_mount(mount));
         }
         self.require_access(credentials.effective(), node, EXECUTE)?;
         match (node, found) {
-            (Node::Tmp(node), _) => Ok(WorkingDirectory::held(Node::Tmp(node)).in_mount(mount)),
+            (Node::Tmp(node, _), _) => Ok(WorkingDirectory::held(Node::temporary(node)).in_mount(mount)),
             (_, ResolvedEntry::Path(found)) => Ok(WorkingDirectory::at(node, found.path).in_mount(mount)),
             _ => Err(EBADF),
         }
@@ -973,11 +975,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if path.is_empty() {
             Ok(Node::Archive(File::ROOT))
         } else if path == TMP_MOUNT {
-            Ok(Node::Tmp(TmpNode::ROOT))
+            Ok(Node::temporary(TmpNode::ROOT))
         } else if let Some(name) = path.strip_prefix(TMP_PREFIX) {
             // A partial 9P walk cannot report the failing component's errno.
             TmpFs::check_name(name.rsplit(|&byte| byte == b'/').next().unwrap())?;
-            self.temp().find(name).map(Node::Tmp)
+            self.temp().find(name).map(Node::temporary)
         } else if let Some(port) = self.networks[self.network_group].as_deref_mut()
             .filter(|_| path == b"net" || path.starts_with(b"net/")) {
             port.lookup_stat(path, metadata).map(|stat| Node::Remote(stat, None))
@@ -994,19 +996,19 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn named_object_entry<'b>(&mut self, parent: TmpNode, name: &'b [u8]) -> Result<ResolvedEntry<'b>, u32> {
         let node = match self.temp().walk_child(parent, name) {
-            Ok(node) => Some(Node::Tmp(node)),
+            Ok(node) => Some(Node::temporary(node)),
             Err(ENOENT) => None,
             Err(error) => return Err(error),
         };
-        Ok(ResolvedEntry::Child { parent: Node::Tmp(parent), name, node })
+        Ok(ResolvedEntry::Child { parent: Node::temporary(parent), name, node })
     }
 
     pub(crate) fn is_memfd(&self,node:Node,ino:u64)->bool{
-        matches!(node,Node::Tmp(t) if ino!=0 && self.sealable_inodes.get(t.0)==Some(&ino))
+        matches!(node,Node::Tmp(t, _) if ino!=0 && self.sealable_inodes.get(t.0)==Some(&ino))
     }
 
     pub(crate) fn file_seals(&mut self, node: Node, op: u32, arg: u32) -> Result<u32, u32> {
-        let Node::Tmp(node) = node else { return Err(EINVAL); };
+        let Node::Tmp(node, _) = node else { return Err(EINVAL); };
         self.temp().file_seals(node, op, arg)
     }
 
@@ -1015,18 +1017,18 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let node = self.temp().create_unnamed(access, live)?;
         self.temp().file_seals(node, crate::memfd::INIT, flags)?;
         self.sealable_inodes[node.0]=self.temp().identity(node)?.1;
-        Ok(OpenTarget::File(Node::Tmp(node)))
+        Ok(OpenTarget::File(Node::temporary(node)))
     }
 
     pub(crate) fn open_unnamed(&mut self, credentials: &Credentials, live: &dyn Fn() -> u32) -> Result<OpenTarget, u32> {
-        let root = Node::Tmp(TmpNode::ROOT);
+        let root = Node::temporary(TmpNode::ROOT);
         self.change_entry(credentials, root, None)?;
         let access = credentials.creation_access(0o600, false, self.access(root)?);
-        self.temp().create_unnamed(access, live).map(|node| OpenTarget::File(Node::Tmp(node)))
+        self.temp().create_unnamed(access, live).map(|node| OpenTarget::File(Node::temporary(node)))
     }
 
     pub(crate) fn initialize_semaphore(&mut self, node: Node, value: u32) -> Result<(), u32> {
-        let Node::Tmp(node) = node else { return Err(EINVAL); };
+        let Node::Tmp(node, _) = node else { return Err(EINVAL); };
         match self.temp().write(node, 0, &value.to_le_bytes(), false)? {
             (4, 4) => Ok(()),
             _ => Err(crate::EIO),
@@ -1061,9 +1063,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             None if create && !directory => {
                 self.change_entry(credentials, parent, None)?;
                 let access = credentials.creation_access(mode, false, self.access(parent)?);
-                if let Node::Tmp(directory) = parent {
+                if let Node::Tmp(directory, _) = parent {
                     return self.temp().create_at(directory, name.basename()?, access, false, &live)
-                        .map(|node| OpenTarget::File(Node::Tmp(node)));
+                        .map(|node| OpenTarget::File(Node::temporary(node)));
                 }
                 if parent.is_device_mount() {
                     return Err(EROFS);
@@ -1111,7 +1113,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 };
                 let stat = self.stat(node)?;
                 let node = match node {
-                    Node::Tmp(_) => node,
+                    Node::Tmp(..) => node,
                     Node::Remote(_, _) if !node.is_device_mount() => {
                         Node::Remote(stat, Some(self.open_remote_handle(stat, parent, name, O_RDONLY)?))
                     }
@@ -1153,7 +1155,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let handle = self.open_remote_handle(stat, parent, name, flags)?;
                 return Ok(OpenTarget::File(Node::Remote(stat, Some(handle))));
             }
-            Node::Tmp(node) if truncate => self.temp().truncate_on_open(node)?,
+            Node::Tmp(node, _) if truncate => self.temp().truncate_on_open(node)?,
             _ => (),
         }
         Ok(OpenTarget::File(node))
@@ -1167,7 +1169,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(EACCES);
         }
         let node = match node {
-            Node::Tmp(inode) => {
+            Node::Tmp(inode, _) => {
                 let stat = self.temp().stat(inode)?;
                 Node::TmpDevice(inode, self.open_device_driver(stat.st_rdev, access, open_terminal)?)
             }
@@ -1272,7 +1274,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     fn create_socket(
         &mut self, parent: Node, name: EntryName<'_>, access: FileAccess, live: &dyn Fn() -> u32,
     ) -> Result<(u32, u64), u32> {
-        if let Node::Tmp(directory) = parent {
+        if let Node::Tmp(directory, _) = parent {
             let device = self.temp().stat(directory)?.st_dev;
             let inode = self.temp().create_socket_at(directory, name.basename()?, access, live)?;
             Ok((device, inode))
@@ -1292,7 +1294,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(mode, true, self.access(parent)?);
-        if let Node::Tmp(directory) = parent {
+        if let Node::Tmp(directory, _) = parent {
             self.temp().create_at(directory, name.basename()?, access, true, &live).map(|_| ())
         } else if parent.is_device_mount() {
             Err(EROFS)
@@ -1317,7 +1319,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if matches!(kind, SpecialFile::Socket) {
             return self.create_socket(parent, name, access, &live).map(|_| ());
         }
-        if let Node::Tmp(directory) = parent {
+        if let Node::Tmp(directory, _) = parent {
             self.temp().create_fifo_at(directory, name.basename()?, access, &live)
         } else if parent.is_device_mount() {
             Err(EROFS)
@@ -1347,7 +1349,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.change_entry(credentials, parent, None)?;
         let mut access = credentials.creation_access(mode, false, self.access(parent)?);
         access.mode |= kind;
-        if let Node::Tmp(directory) = parent {
+        if let Node::Tmp(directory, _) = parent {
             self.temp().create_device_at(directory, name.basename()?, access, device, &live)
         } else if parent.is_device_mount() {
             Err(EROFS)
@@ -1368,7 +1370,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         self.change_entry(credentials, parent, None)?;
         let access = credentials.creation_access(0o777, false, self.access(parent)?);
-        if let Node::Tmp(parent) = parent {
+        if let Node::Tmp(parent, _) = parent {
             self.temp().symlink_at(parent, name.basename()?, target, access, &live)
         } else if parent.is_device_mount() {
             Err(EROFS)
@@ -1381,7 +1383,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match node {
             Node::Archive(file) => file.is_symlink(),
             Node::Remote(stat, _) => stat.st_mode & S_IFMT == S_IFLNK,
-            Node::Tmp(node) => self.temp().is_symlink(node),
+            Node::Tmp(node, _) => self.temp().is_symlink(node),
             Node::TmpDevice(..) | Node::RemoteDevice(..) => false,
         }
     }
@@ -1390,7 +1392,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match node {
             Node::Archive(file) => self.archive.read_link(file, output),
             Node::Remote(..) => self.mount_at(node.backing_mount())?.read_link(path, output),
-            Node::Tmp(node) => self.temp().read_link(node, output),
+            Node::Tmp(node, _) => self.temp().read_link(node, output),
             Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
         }
     }
@@ -1400,7 +1402,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if let Some(target)=self.proc_target(node)?{return self.proc_readlink(target,output)}
         let (_, _, _, name) = found.parts();
         match (node, name) {
-            (Node::Tmp(node), _) => self.temp().read_link(node, output),
+            (Node::Tmp(node, _), _) => self.temp().read_link(node, output),
             (Node::Remote(..), EntryName::AnchoredChild { node: Some(link), .. }) => {
                 self.mount_at(link.1)?.read_lookup_link(link, output)
             }
@@ -1418,13 +1420,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(ENOTDIR);
         }
         match node {
-            Node::Tmp(TmpNode::ROOT) => Err(EBUSY),
+            Node::Tmp(TmpNode::ROOT, _) => Err(EBUSY),
             Node::Remote(..) if node.backing_mount() != 0 && node.is_directory() => Err(EBUSY),
             Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
             _ if !directory && node.is_directory() => Err(EPERM),
-            Node::Tmp(_) | Node::TmpDevice(..) => {
+            Node::Tmp(..) | Node::TmpDevice(..) => {
                 self.change_entry(credentials, parent, Some(node))?;
-                let Node::Tmp(parent) = parent else { return Err(ENOENT) };
+                let Node::Tmp(parent, _) = parent else { return Err(ENOENT) };
                 self.temp().unlink_at(parent, name.basename()?, directory)
             }
             Node::Remote(..) if !node.is_device_mount() => {
@@ -1455,11 +1457,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(EPERM);
         }
         match (source_node, parent) {
-            (Node::Tmp(node), Node::Tmp(directory)) => {
+            (Node::Tmp(node, _), Node::Tmp(directory, _)) => {
                 self.change_entry(credentials, parent, None)?;
                 self.temp().link_at(node, directory, name.basename()?)
             }
-            (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
+            (Node::Tmp(..), _) | (_, Node::Tmp(..)) => Err(EXDEV),
             (Node::Remote(..), _) if source_node.backing_mount() != parent.backing_mount() => Err(EXDEV),
             (Node::Remote(..), _) if !source_node.is_device_mount()
                 && self.remote.as_ref().is_some_and(|port| port.writable()) => {
@@ -1490,20 +1492,20 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 _ => (),
             }
         }
-        let mount_root = |node: Node| matches!(node, Node::Tmp(TmpNode::ROOT))
+        let mount_root = |node: Node| matches!(node, Node::Tmp(TmpNode::ROOT, _))
             || matches!(node, Node::Archive(file) if file.is_root())
             || (node.backing_mount() != 0 && node.is_directory());
         if mount_root(src) || target_node.is_some_and(mount_root) {
             return Err(EBUSY);
         }
         match (src, target_parent) {
-            (Node::Tmp(_), Node::Tmp(to)) => {
+            (Node::Tmp(..), Node::Tmp(to, _)) => {
                 self.change_entry(credentials, source_parent, Some(src))?;
                 self.change_entry(credentials, target_parent, target_node)?;
-                let Node::Tmp(from) = source_parent else { return Err(ENOENT) };
+                let Node::Tmp(from, _) = source_parent else { return Err(ENOENT) };
                 self.temp().rename_at((from, old_name.basename()?), (to, new_name.basename()?))
             }
-            (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
+            (Node::Tmp(..), _) | (_, Node::Tmp(..)) => Err(EXDEV),
             _ if matches!((&old_name, &new_name), (EntryName::Member(old), EntryName::Member(new)) if old == new) => Ok(()),
             (Node::Remote(..), _) if src.backing_mount() != target_parent.backing_mount() => Err(EXDEV),
             (Node::Remote(..), _) if !src.is_device_mount() => {
@@ -1526,7 +1528,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let stat = self.stat(node)?;
                 FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }
             }
-            Node::Tmp(node) | Node::TmpDevice(node, _) => {
+            Node::Tmp(node, _) | Node::TmpDevice(node, _) => {
                 let stat = self.temp().stat(node)?;
                 FileAccess { mode: stat.st_mode, uid: stat.st_uid, gid: stat.st_gid }
             }
@@ -1577,7 +1579,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, mode: u32,
     ) -> Result<(), u32> {
         match node {
-            Node::Tmp(tmp) | Node::TmpDevice(tmp, _) => {
+            Node::Tmp(tmp, _) | Node::TmpDevice(tmp, _) => {
                 let mode = credentials.change_mode(self.access(node)?, mode)?;
                 self.temp().chmod(tmp, mode)
             }
@@ -1608,7 +1610,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>, credentials: &Credentials, uid: u32, gid: u32,
     ) -> Result<(), u32> {
         match node {
-            Node::Tmp(tmp) | Node::TmpDevice(tmp, _) => {
+            Node::Tmp(tmp, _) | Node::TmpDevice(tmp, _) => {
                 let (uid, gid) = credentials.ownership(self.access(node)?, uid, gid)?;
                 self.temp().chown(tmp, uid, gid)
             }
@@ -1627,7 +1629,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if times == [TimeUpdate::Omit; 2] {
             return Ok(());
         }
-        let remote = if matches!(node, Node::Tmp(_) | Node::TmpDevice(..)) {
+        let remote = if matches!(node, Node::Tmp(..) | Node::TmpDevice(..)) {
             None
         } else {
             Some(self.metadata_object(node, resolved)?)
@@ -1636,7 +1638,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if !subject.privileged() {
             subject.change_times(self.access(node)?, times)?;
         }
-        if let Node::Tmp(tmp) | Node::TmpDevice(tmp, _) = node {
+        if let Node::Tmp(tmp, _) | Node::TmpDevice(tmp, _) = node {
             return self.temp().set_times(tmp, times);
         }
         let change = MetadataChange { times, ..MetadataChange::default() };
@@ -1647,8 +1649,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let times = [TimeUpdate::Omit, TimeUpdate::Now];
         // The data transfer has already committed, even if the timestamp update fails.
         let _ = match (node, end) {
-            (Node::Tmp(node), End::Read) => self.temp().mark_accessed(node),
-            (Node::Tmp(node), End::Write) => self.temp().set_times(node, times),
+            (Node::Tmp(node, _), End::Read) => self.temp().mark_accessed(node),
+            (Node::Tmp(node, _), End::Write) => self.temp().set_times(node, times),
             (Node::Remote(_, Some(handle)), End::Read) => self.mount(false)
                 .and_then(|mount| mount.mark_accessed(handle)),
             (Node::Remote(_, Some(handle)), End::Write) => self.mount(false).and_then(|mount| {
@@ -1671,7 +1673,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn resize_inner(&mut self, node: Node, length: u64, limit: &mut FileSizeLimit) -> Result<(), u32> {
         match node {
-            Node::Tmp(node) if !node.is_directory() => {
+            Node::Tmp(node, _) if !node.is_directory() => {
                 limit.check_length(length)?;
                 self.temp().resize(node, length)
             }
@@ -1682,7 +1684,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.mount(false)?.resize(handle, length)
             }
             Node::Archive(_) | Node::Remote(..) => Err(EROFS),
-            Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
+            Node::Tmp(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
         }
     }
 
@@ -1690,7 +1692,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, resolved: Option<RemoteObject<'_>>,
     ) -> Result<bool, u32> {
         match node {
-            Node::Tmp(node) => {
+            Node::Tmp(node, _) => {
                 let tmp = self.temp();
                 if tmp.stat(node)?.st_mode & S_IFMT == S_IFREG {
                     tmp.supports_allocation(node)
@@ -1715,7 +1717,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         limit.check_length(range.end)?;
         match node {
-            Node::Tmp(node) => self.temp().allocate(node, range),
+            Node::Tmp(node, _) => self.temp().allocate(node, range),
             Node::Remote(_, Some(handle)) if node.backing_mount() == 0 => {
                 self.mount(false)?.allocate(handle, range)
             }
@@ -1756,14 +1758,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             Node::Remote(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
             Node::Archive(_) => Ok(()),
-            Node::Tmp(node) => self.temp().sync(node, data_only),
+            Node::Tmp(node, _) => self.temp().sync(node, data_only),
         }
     }
 
     /// Return whether the operation already synchronized the backing file.
     pub(crate) fn finish_mapped_write(&mut self, node: Node, range: Option<core::ops::Range<u32>>) -> Result<bool, u32> {
         match node {
-            Node::Tmp(node) => {
+            Node::Tmp(node, _) => {
                 // The write permission was checked when the alias was created.
                 self.temp().set_times(node, [TimeUpdate::Omit, TimeUpdate::Now])?;
                 Ok(false)
@@ -1836,7 +1838,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 Ok(stat)
             }
             Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => Ok(stat),
-            Node::Tmp(node) | Node::TmpDevice(node, _) => self.temp().stat(node),
+            Node::Tmp(node, _) | Node::TmpDevice(node, _) => self.temp().stat(node),
         }
     }
 
@@ -1872,7 +1874,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn stat_child(&mut self, parent: Node, name: &[u8]) -> Result<Option<Stat>, u32> {
         self.proc_child(parent,name)?;
         match parent {
-            Node::Tmp(directory) => {
+            Node::Tmp(directory, _) => {
                 TmpFs::check_name(name)?;
                 self.temp().stat_child(directory, name).map(Some)
             }
@@ -1890,7 +1892,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn start_lookup(&mut self, node: Node, metadata: LookupMetadata) -> Result<Option<LookupNode>, u32> {
         match node {
-            Node::Tmp(node) => Ok(Some(LookupNode::Temporary(node))),
+            Node::Tmp(node, _) => Ok(Some(LookupNode::Temporary(node))),
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
                 let id = handle.mount();
                 self.mount_at(id)?.start_lookup(handle, metadata)
@@ -2016,8 +2018,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 result
             }
             Node::Remote(_, None) => Err(EBADF),
-            Node::Tmp(node) if node.is_directory() => Err(EISDIR),
-            Node::Tmp(node) => self.temp().read(node, offset, output),
+            Node::Tmp(node, _) if node.is_directory() => Err(EISDIR),
+            Node::Tmp(node, _) => self.temp().read(node, offset, output),
         }
     }
 
@@ -2074,7 +2076,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             let count = port.write(handle, start, input)?;
             return Ok((count, start + count as u64));
         }
-        let Node::Tmp(node) = node else {
+        let Node::Tmp(node, _) = node else {
             return Err(EROFS);
         };
         if node.is_directory() {
@@ -2098,8 +2100,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             ),
             Node::Remote(_, Some(handle)) => self.mount_at(node.backing_mount())?.directory(handle, output),
             Node::Remote(_, None) => Err(EBADF),
-            Node::Tmp(node) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),
-            Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(ENOTDIR),
+            Node::Tmp(node, _) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),
+            Node::Tmp(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(ENOTDIR),
         }
     }
 
@@ -2114,7 +2116,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         let root = match node {
             Node::Archive(file) => file.is_root(),
             Node::Remote(stat, _) => !node.is_device_mount() && stat.st_ino == File::ROOT.inode(),
-            Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => false,
+            Node::Tmp(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => false,
         };
         if root && cursor == ROOT_END {
             return Ok((0, ROOT_END));
@@ -2139,10 +2141,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Remote(_, Some(handle)) => self.mount_at(node.backing_mount())?
                 .read_dir(handle, cursor, output, hide)?,
             Node::Remote(_, None) => return Err(EBADF),
-            Node::Tmp(node) if node.is_directory() => {
+            Node::Tmp(node, _) if node.is_directory() => {
                 return self.temp().read_dir(node, cursor, output, File::ROOT.inode());
             }
-            Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => return Err(ENOTDIR),
+            Node::Tmp(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => return Err(ENOTDIR),
         };
         if root && at_end && output.len() - count >= DIRENT_BYTES {
             let inode = self.temp().stat(TmpNode::ROOT)?.st_ino;

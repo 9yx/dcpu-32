@@ -142,7 +142,7 @@ impl DirectoryId {
         match node {
             Node::Archive(file) if file.is_root() => BOOT_ROOT,
             Node::Archive(file) => Self(u32::MAX - 1, file.inode()),
-            Node::Tmp(node) | Node::TmpDevice(node, _) => Self(u32::MAX, node.0 as u64 + 1),
+            Node::Tmp(node, _) | Node::TmpDevice(node, _) => Self(u32::MAX, node.0 as u64 + 1),
             Node::Remote(stat, _) | Node::RemoteDevice(stat, ..) => Self(stat.st_dev, stat.st_ino),
         }
     }

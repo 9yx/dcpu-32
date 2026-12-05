@@ -260,7 +260,7 @@ impl<D: BlockDevice> Server<'_, D> {
         {
             return Err(EINVAL);
         }
-        let temporary = matches!(node, Node::Tmp(_));
+        let temporary = matches!(node, Node::Tmp(..));
         let (lease, fresh) = self.files.retain_shared_mapping(index)?;
         let result = (|| {
             let borrowed = if temporary {
@@ -527,7 +527,7 @@ mod tests {
         let stat = Stat::device(3, 42, S_IFREG | 0o600);
         let descriptors = &mut server.processes[0].descriptors;
         let open = |descriptors: &mut crate::descriptors::Descriptors, files: &mut crate::descriptors::OpenFiles, handle| {
-            descriptors.open(O_RDONLY, files, |_| {
+            descriptors.open(O_RDONLY, files, |_, _| {
                 Ok(OpenTarget::File(Node::Remote(stat, Some(RemoteHandle::new(handle)))))
             }).unwrap().fd
         };
