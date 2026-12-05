@@ -19,7 +19,7 @@ pub(super) enum Definition {
     },
 }
 
-pub(super) fn parse(text: &[u8], symbols: Option<&Symbols<'_>>) -> Result<Vec<Definition>, &'static [u8]> {
+pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>) -> Result<Vec<Definition>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut definitions = Vec::new();
@@ -64,7 +64,7 @@ fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
 
 fn section<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, active: &[u8], escape: u8, comment: u8,
-    symbols: Option<&Symbols<'_>>,
+    symbols: Option<&Symbols>,
 ) -> Result<Definition, &'static [u8]> {
     let mut values = [None, None, None];
     let mut money_strings: [Option<Vec<u8>>; MONETARY_STRINGS.len()] = Default::default();
@@ -263,7 +263,7 @@ pub(super) fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
     Ok(value)
 }
 
-fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols<'_>>) -> Result<Vec<u8>, &'static [u8]> {
+fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols>) -> Result<Vec<u8>, &'static [u8]> {
     let (value, rest) = quoted_prefix(tail, escape, symbols)?;
     if !terminator(rest, comment) {
         return Err(b"unexpected text after quoted string");
@@ -273,7 +273,7 @@ fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols<'_>>) -
 
 fn quoted_list(
     mut tail: &[u8], escape: u8, comment: u8, count: RangeInclusive<usize>,
-    symbols: Option<&Symbols<'_>>,
+    symbols: Option<&Symbols>,
 ) -> Result<Vec<Vec<u8>>, &'static [u8]> {
     let mut values = Vec::new();
     loop {
@@ -291,7 +291,7 @@ fn quoted_list(
 }
 
 fn compound(
-    tail: &[u8], escape: u8, comment: u8, limit: usize, symbols: Option<&Symbols<'_>>,
+    tail: &[u8], escape: u8, comment: u8, limit: usize, symbols: Option<&Symbols>,
 ) -> Result<Vec<u8>, &'static [u8]> {
     let values = quoted_list(tail, escape, comment, 1..=limit, symbols)?;
     if values.iter().any(|value| value.contains(&b';')) {
@@ -309,7 +309,7 @@ pub(super) fn unicode_name(symbol: &[u8]) -> Option<char> {
 }
 
 fn quoted_prefix<'a>(
-    mut tail: &'a [u8], escape: u8, symbols: Option<&Symbols<'_>>,
+    mut tail: &'a [u8], escape: u8, symbols: Option<&Symbols>,
 ) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
     tail = tail.strip_prefix(b"\"").ok_or(b"expected quoted string".as_slice())?;
     let mut result = Vec::new();

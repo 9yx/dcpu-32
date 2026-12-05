@@ -52,6 +52,8 @@ LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k decimal_point yesexp
 localedef -f /charmap -i /symbolic /tmp/symbolic
 if localedef -f /charmap-conflict -i /symbolic /tmp/symbolic; then exit 101; fi
 if localedef -f /charmap -i /undefined-symbol /tmp/symbolic; then exit 102; fi
+if localedef -f /charmap-duplicate -i /symbolic /tmp/symbolic; then exit 104; fi
+if localedef -f /charmap-overflow -i /symbolic /tmp/symbolic; then exit 105; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
@@ -118,6 +120,8 @@ decimal_point=":"
 yesexpr="^[jJ]"
 localedef: /charmap-conflict: charmap mapping conflicts with its Unicode name
 localedef: /undefined-symbol: undefined charmap symbolic name
+localedef: /charmap-duplicate: duplicate charmap symbolic name
+localedef: /charmap-overflow: charmap range exceeds encoded byte width
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
 localedef: /charmap-incomplete: invalid charmap byte sequence
@@ -183,17 +187,19 @@ with TemporaryDirectory() as temporary:
         add("duplicate", number_copy * 2)
         add("mismatched", number_copy + b'LC_MESSAGES\ncopy "C"\nEND LC_TIME\n')
         charmap = (b'<code_set_name> "CP1251"\n<comment_char> %\n<escape_char> /\n<mb_cur_max> 1\n'
-                   b'CHARMAP\n<Da> /xc4 CYRILLIC CAPITAL LETTER DE\n<da> /d228\n'
+                   b'CHARMAP\n<upper009>...<upper011> /xc3\n<da> /d228\n'
                    b'<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
         add("charmap", charmap)
         add("charmap-conflict", charmap.replace(b"/315", b"/316"))
-        symbolic = b'LC_MESSAGES\nyesexpr "^[<Da><da>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
+        add("charmap-duplicate", charmap.replace(b"END CHARMAP", b"<upper010> /xc4\nEND CHARMAP"))
+        add("charmap-overflow", charmap.replace(b"END CHARMAP", b"<last0>...<last1> /xff\nEND CHARMAP"))
+        symbolic = b'LC_MESSAGES\nyesexpr "^[<upper010><da>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
         add("symbolic", symbolic)
-        add("undefined-symbol", symbolic.replace(b"<Da>", b"<missing>"))
-        charmap_utf8 = b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<narrow-space> /xe2/x80/xaf\nEND CHARMAP\n'
+        add("undefined-symbol", symbolic.replace(b"<upper010>", b"<upper012>"))
+        charmap_utf8 = b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
         add("charmap-utf8", charmap_utf8)
-        add("charmap-incomplete", charmap_utf8.replace(b"/x80/xaf", b"/x80"))
-        add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<narrow-space>"\ngrouping 3\nEND LC_NUMERIC\n')
+        add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
+        add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
 

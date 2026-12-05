@@ -1,20 +1,21 @@
 //! Resolve symbolic names from a charmap for a supported locale encoding.
 
-use alloc::collections::BTreeMap;
-use core::mem::MaybeUninit;
+use alloc::{boxed::Box, collections::BTreeMap, format};
+use core::{mem::MaybeUninit, str};
 use dcpu32_user::encoding::conversion::{Converter, LocaleCodeset};
 
 use super::source::{directive, unicode_name};
 
 type Error = &'static [u8];
-pub(super) type Symbols<'a> = BTreeMap<&'a [u8], char>;
+pub(super) type Symbols = BTreeMap<Box<[u8]>, char>;
+const SYMBOL_BYTES_MAX: usize = 256 * 1024;
 
-pub(super) struct Charmap<'a> {
+pub(super) struct Charmap {
     pub codeset: LocaleCodeset,
-    pub symbols: Symbols<'a>,
+    pub symbols: Symbols,
 }
 
-pub(super) fn parse(text: &[u8]) -> Result<Charmap<'_>, Error> {
+pub(super) fn parse(text: &[u8]) -> Result<Charmap, Error> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut codeset = None;
@@ -57,6 +58,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap<'_>, Error> {
 
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let mut symbols = BTreeMap::new();
+    let mut remaining = SYMBOL_BYTES_MAX;
     let mut ended = false;
     for line in lines {
         if line.is_empty() || line[0] == comment {
@@ -72,31 +74,99 @@ pub(super) fn parse(text: &[u8]) -> Result<Charmap<'_>, Error> {
             ended = true;
             continue;
         }
-        let symbol = key.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">"))
-            .filter(|name| !name.is_empty() && name.iter().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>')))
-            .ok_or(b"expected a single charmap symbolic name".as_slice())?;
         let mut storage = [0; 4];
-        let encoded = encoded_bytes(value, escape, &mut storage)?;
+        let length = encoded_bytes(value, escape, &mut storage)?.len();
+        let encoded = &mut storage[..length];
         if !(minimum..=maximum).contains(&encoded.len()) {
             return Err(b"charmap byte sequence outside declared limits");
         }
-        let mut output = [MaybeUninit::uninit(); 4];
-        let decoded = decoder.convert(encoded, &mut output);
-        let mut chars = core::str::from_utf8(decoded.output).unwrap_or_default().chars();
-        let scalar = chars.next().filter(|_| chars.next().is_none() && decoded.error.is_none()
-            && decoded.nonidentical == 0 && decoded.consumed == encoded.len())
-            .ok_or(b"invalid charmap byte sequence".as_slice())?;
-        if unicode_name(symbol).is_some_and(|character| character != scalar) {
-            return Err(b"charmap mapping conflicts with its Unicode name");
-        }
-        if symbols.insert(symbol, scalar).is_some() {
-            return Err(b"duplicate charmap symbolic name");
+        let mut insert = |symbol: &[u8], bytes: &[u8]| {
+            let size = symbol.len() + core::mem::size_of::<(Box<[u8]>, char)>();
+            remaining = remaining.checked_sub(size).ok_or(b"charmap expands beyond symbol limit".as_slice())?;
+            insert_symbol(&mut symbols, symbol, bytes, decoder)
+        };
+        let first = key.iter().position(|&byte| byte == b'>').ok_or(b"expected charmap symbolic name".as_slice())?;
+        let symbol = symbolic_name(&key[..=first])?;
+        let suffix = &key[first + 1..];
+        if suffix.is_empty() {
+            insert(symbol, encoded)?;
+        } else {
+            expand_range(symbol, suffix, encoded, insert)?;
         }
     }
     if !ended || symbols.is_empty() {
         return Err(b"incomplete CHARMAP section");
     }
     Ok(Charmap { codeset, symbols })
+}
+
+fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {
+    word.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">"))
+        .filter(|name| !name.is_empty() && name.iter().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>')))
+        .ok_or(b"expected charmap symbolic name".as_slice())
+}
+
+fn expand_range(
+    first: &[u8], suffix: &[u8], encoded: &mut [u8], mut insert: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let invalid = b"invalid charmap symbolic range".as_slice();
+    let (radix, last) = if let Some(last) = suffix.strip_prefix(b"...") {
+        (10, last)
+    } else {
+        (16, suffix.strip_prefix(b"..").ok_or(invalid)?)
+    };
+    let last = symbolic_name(last)?;
+    let is_digit = |byte: u8| byte.is_ascii_digit() || (radix == 16 && matches!(byte, b'A'..=b'F'));
+    let prefix_len = first.iter().rposition(|&byte| !is_digit(byte)).map_or(0, |index| index + 1);
+    let (prefix, digits) = first.split_at(prefix_len);
+    let last = last.strip_prefix(prefix).filter(|last| last.len() == digits.len()).ok_or(invalid)?;
+    if digits.is_empty() || !last.iter().copied().all(is_digit)
+        || (radix == 10 && prefix.iter().any(u8::is_ascii_digit))
+    {
+        return Err(invalid);
+    }
+    let read = |digits| u32::from_str_radix(str::from_utf8(digits).map_err(|_| invalid)?, radix).map_err(|_| invalid);
+    let start = read(digits)?;
+    let end = read(last)?;
+    if start > end {
+        return Err(invalid);
+    }
+    let width = digits.len();
+    let prefix = str::from_utf8(prefix).map_err(|_| invalid)?;
+    for value in start..=end {
+        let name = if radix == 10 { format!("{prefix}{value:0width$}") } else { format!("{prefix}{value:0width$X}") };
+        insert(name.as_bytes(), encoded)?;
+        if value < end {
+            increment(encoded)?;
+        }
+    }
+    Ok(())
+}
+
+fn increment(encoded: &mut [u8]) -> Result<(), Error> {
+    for byte in encoded.iter_mut().rev() {
+        *byte = byte.wrapping_add(1);
+        if *byte != 0 {
+            return Ok(());
+        }
+    }
+    Err(b"charmap range exceeds encoded byte width")
+}
+
+fn insert_symbol(symbols: &mut Symbols, symbol: &[u8], encoded: &[u8], decoder: Converter) -> Result<(), Error> {
+    let mut output = [MaybeUninit::uninit(); 4];
+    let decoded = decoder.convert(encoded, &mut output);
+    let mut chars = str::from_utf8(decoded.output).unwrap_or_default().chars();
+    let scalar = chars.next().filter(|_| chars.next().is_none() && decoded.error.is_none()
+        && decoded.nonidentical == 0 && decoded.consumed == encoded.len())
+        .ok_or(b"invalid charmap byte sequence".as_slice())?;
+    if unicode_name(symbol).is_some_and(|character| character != scalar) {
+        return Err(b"charmap mapping conflicts with its Unicode name");
+    }
+    if symbols.insert(symbol.into(), scalar).is_some() {
+        return Err(b"duplicate charmap symbolic name");
+    }
+    Ok(())
 }
 
 fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {

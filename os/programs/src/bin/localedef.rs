@@ -60,12 +60,11 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let charmap = charmap.unwrap_or(b"UTF-8");
-    let charmap_data;
     let charmap_file;
     let (codeset, symbols) = if let Some(codeset) = LocaleCodeset::named(charmap) {
         (codeset, None)
     } else {
-        charmap_data = match input(charmap, read_source) {
+        let charmap_data = match input(charmap, read_source) {
             Ok(data) => data,
             Err(_) => {
                 diagnostic(NAME, charmap, b"cannot read charmap");
