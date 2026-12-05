@@ -1,7 +1,7 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod arithmetic;
 mod case;
-use super::{parameters::{CollationLookup, Expansion}, variables::{name_byte, valid_name, WriteError}};
+use super::{parameters::{LocaleLookup, Expansion}, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
 mod dollar_quote;
@@ -20,6 +20,7 @@ mod tilde;
 mod path_arguments;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub(super) use path_arguments::PathLookup;
+pub(super) use pattern::PatternLocale;
 #[cfg(target_arch = "dcpu32")]
 pub(super) use pattern::Pattern;
 #[cfg(target_arch = "dcpu32")]
@@ -509,19 +510,19 @@ impl Pipeline {
 
     #[cfg(any(target_arch = "dcpu32", test))]
     pub(super) fn expand_paths(
-        &mut self, lookup: PathLookup, variables: super::variables::View<'_>, collation: CollationLookup,
+        &mut self, lookup: PathLookup, variables: super::variables::View<'_>, locale: LocaleLookup,
     ) -> Result<(), Error> {
         let end = self.stages[..self.len].last().map_or(0, |stage| stage.end);
         if !path_arguments::has_patterns(&self.text, &self.quoted, &self.words[..end]) {
             return Ok(());
         }
-        self.repack_paths(lookup, collation(variables))
+        self.repack_paths(lookup, locale(variables))
     }
 
     #[cfg(any(target_arch = "dcpu32", test))]
     #[inline(never)]
     fn repack_paths(
-        &mut self, lookup: PathLookup, collation: Option<pattern::CollationRecord<'static>>,
+        &mut self, lookup: PathLookup, locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
         let mut text = [0; MAX_LINE];
         let mut words = [Word::EMPTY; MAX_ARGS];
@@ -529,7 +530,7 @@ impl Pipeline {
         for stage in &mut self.stages[..self.len] {
             let previous = stage.first..stage.end;
             stage.first = output.len();
-            output.extend(&self.text, &self.quoted, &self.words[previous], lookup, collation)?;
+            output.extend(&self.text, &self.quoted, &self.words[previous], lookup, locale)?;
             stage.end = output.len();
             for redirect in &mut self.redirects[stage.first_redirect..stage.end_redirect] {
                 redirect.operand = output.store(redirect.operand.get(&self.text))?;

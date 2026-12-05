@@ -71,14 +71,14 @@ impl Lexer<'_, '_, '_> {
                     return Err(Error::Incomplete);
                 }
                 self.at += 1;
-                let pattern = pattern::shell_pattern(&data[..self.used], &pattern_bits).slice(start, self.used);
+                let pattern = pattern::Pattern::new(&data[..self.used], &pattern_bits).slice(start, self.used);
                 let value = self.expansion.required_scalar(key, &mut value_buffer)?.unwrap_or_default();
-                let collation = if pattern.might_expand() {
-                    self.expansion.collation()
+                let locale = if pattern.might_expand() {
+                    self.expansion.pattern_locale()
                 } else {
-                    None
+                    pattern::PatternLocale::PORTABLE
                 };
-                let value = pattern::remove(pattern, value, operator == b'#', longest, collation)?;
+                let value = pattern::remove(pattern, value, operator == b'#', longest, locale)?;
                 self.used = start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)

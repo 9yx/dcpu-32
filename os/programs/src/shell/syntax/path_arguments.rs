@@ -1,8 +1,8 @@
 //! Replace expanded fields with sorted paths. The caller supplies the lookup.
-use super::{pattern::{CollationRecord, Pattern}, Error, Word};
+use super::{pattern::{Pattern, PatternLocale}, Error, Word};
 
 pub(in crate::shell) type PathLookup =
-    fn(Pattern<'_>, Option<CollationRecord<'static>>, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error>;
+    fn(Pattern<'_>, PatternLocale<'static>, &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error>;
 
 fn pattern<'a>(text: &'a [u8], quotes: &'a [u8], word: Word) -> Pattern<'a> {
     Pattern::new(text, quotes).slice(usize::from(word.start), usize::from(word.end))
@@ -45,13 +45,13 @@ impl<'a> Output<'a> {
 
     pub(super) fn extend(
         &mut self, text: &[u8], quotes: &[u8], words: &[Word], lookup: PathLookup,
-        collation: Option<CollationRecord<'static>>,
+        locale: PatternLocale<'static>,
     ) -> Result<(), Error> {
         for &word in words {
             let start = self.len;
             let pattern = pattern(text, quotes, word);
             if pattern.might_expand() {
-                lookup(pattern, collation, &mut |path| self.push(path))?;
+                lookup(pattern, locale, &mut |path| self.push(path))?;
             }
             if self.len == start {
                 self.push(pattern.bytes())?;
@@ -63,7 +63,7 @@ impl<'a> Output<'a> {
                     while slot > start {
                         let left = self.words[slot - 1].get(self.text);
                         let right = word.get(self.text);
-                        let order = collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right));
+                        let order = locale.collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right));
                         if !order.is_gt() { break; }
                         self.words[slot] = self.words[slot - 1];
                         slot -= 1;

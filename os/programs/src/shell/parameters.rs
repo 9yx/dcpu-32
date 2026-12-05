@@ -97,8 +97,7 @@ pub(super) struct WordExpansion {
     pub require_defined: bool,
 }
 
-pub(super) type CollationLookup =
-    fn(View<'_>) -> Option<dcpu32_user::locale_data::collation::CollationRecord<'static>>;
+pub(super) type LocaleLookup = fn(View<'_>) -> super::syntax::PatternLocale<'static>;
 
 pub(super) struct Expansion<'a> {
     pub status: u8,
@@ -120,7 +119,7 @@ pub(super) struct Expansion<'a> {
     pub wordexp: Option<WordExpansion>,
     pub parameter_error: Option<fn(&[u8], &[u8])>,
     pub variables: Bindings<'a>,
-    pub collation_lookup: Option<CollationLookup>,
+    pub locale_lookup: Option<LocaleLookup>,
     pub user_home: Option<HomeLookup>,
     pub capture: Option<&'a mut dyn CommandCapture>,
     pub capture_status: Option<u8>,
@@ -139,7 +138,7 @@ impl<'a> Expansion<'a> {
             values: Values::Initial(&[]), interactive: false, noclobber: false, noglob: false, pipefail: false, errexit: false,
             nounset: false, testing_status: false, allexport: false, verbose: false, xtrace: false,
             checking: false,
-            variables: Bindings::Read(View::EMPTY), collation_lookup: None, wordexp: None, parameter_error: None, user_home: None,
+            variables: Bindings::Read(View::EMPTY), locale_lookup: None, wordexp: None, parameter_error: None, user_home: None,
             capture: None, capture_status: None, command_depth: 0, source_depth: 0,
             function_depth: 0, evaluating: false, execution_depth: 0, here: None,
         }
@@ -180,8 +179,8 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    pub(super) fn collation(&self) -> Option<dcpu32_user::locale_data::collation::CollationRecord<'static>> {
-        (self.collation_lookup?)(self.variables.view())
+    pub(super) fn pattern_locale(&self) -> super::syntax::PatternLocale<'static> {
+        self.locale_lookup.map_or(super::syntax::PatternLocale::PORTABLE, |lookup| lookup(self.variables.view()))
     }
 
     pub(super) fn ifs(&self, split: bool) -> &[u8] {

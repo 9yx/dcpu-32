@@ -254,7 +254,7 @@ impl Pattern<'_> {
             }
             let name = &self.text[start..end];
             let term = if kind == b':' {
-                Term::Class((self.classes)(name).ok_or(BracketError::Class)?)
+                Term::Class(self.class(name).ok_or(BracketError::Class)?)
             } else {
                 let mut decoded = [0; RECORD_MAX];
                 let key = if self.flags & FNM_NOESCAPE == 0 && name.contains(&b'\\') {

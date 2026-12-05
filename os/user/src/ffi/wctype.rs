@@ -3,8 +3,8 @@
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
 use crate::locale_data::classes::{Case, Class};
-use crate::pattern::{self, ByteClass};
-use super::locale::{ctype_for, ctype_profile, CtypeProfile, Locale};
+use crate::pattern::{self, ByteClass, PatternCtype};
+use super::locale::{ctype_for, ctype_profile, named_ctype_at, CtypeProfile, Locale};
 
 use crate::encoding::case::{CaseMapping, properties};
 
@@ -117,15 +117,19 @@ pub fn locale_byte_class(name: &[u8]) -> Option<ByteClass> {
 
 /// Resolve a character class for patterns that consume whole characters.
 pub fn locale_pattern_class(name: &[u8]) -> Option<ByteClass> {
-    let profile = ctype_profile();
-    if let Some(record) = profile.classes {
-        ByteClass::installed(name, profile.charmap, record)
-    } else if profile.charmap == crate::encoding::Charmap::Utf8 {
+    pattern_ctype(ctype_profile()).class(name)
+}
+
+/// Resolve a shell's locale selection without changing the POSIX locale object.
+pub fn named_pattern_ctype_at(name: &[u8], path: &[u8]) -> Result<PatternCtype, u32> {
+    named_ctype_at(name, path).map(pattern_ctype)
+}
+
+fn pattern_ctype(profile: &'static CtypeProfile) -> PatternCtype {
+    PatternCtype::new(profile.charmap, profile.classes.as_ref(), |name| {
         let index = Class::NAMES.iter().position(|&property| property == name)?;
-        Some(ByteClass::utf8(CLASSES[index].1))
-    } else {
-        pattern::portable_class(name)
-    }
+        Some(CLASSES[index].1)
+    })
 }
 
 pub use locale_pattern_class as locale_regex_class;

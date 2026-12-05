@@ -107,7 +107,7 @@ LOCPATH=/tmp LC_CTYPE=classes tr -d '[:CyrTest:]' </named-bytes
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
 LOCPATH=/tmp LC_CTYPE=classes grep -ix '\xe0' /named-lines
 LOCPATH=/tmp LC_CTYPE=classes grep -Fix '\xe0' /named-lines
-LOCPATH=/tmp LC_CTYPE=classes sh /named-shell
+LC_ALL=C sh /named-shell
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -136,6 +136,7 @@ utf8-remove:\xf0\x9f\x99\x82\xce\xb2:\xc3\xa4\xf0\x9f\x99\x82
 utf8-glob:/utf8-path/\xce\xb2 /utf8-path/\xf0\x9f\x99\x82
 utf8-range:/utf8-path/\xce\xb2
 utf8-job-ok
+ctype-live-ok
 ch
 b
 \xc3\xa4
@@ -317,6 +318,26 @@ echo "utf8-range:$*"
 : &
 wait "$!"
 echo utf8-job-ok
+unset LC_ALL
+LC_CTYPE=C
+case \xce\xb2 in ?) exit 126;; esac
+case \xce\xb2 in [[:alpha:]]) exit 127;; esac
+LC_CTYPE=C.UTF-8
+case \xce\xb2 in [[:alpha:]]) :;; *) exit 128;; esac
+case ${value#?} in \xf0\x9f\x99\x82\xce\xb2) :;; *) exit 129;; esac
+set -- /utf8-path/?
+[ "$#" -eq 2 ]
+LC_ALL=C
+case \xce\xb2 in ?) exit 130;; esac
+set -- /utf8-path/?
+[ "$1" = '/utf8-path/?' ]
+LC_ALL=
+LC_CTYPE=
+LANG=C.UTF-8
+case \xce\xb2 in ?) :;; *) exit 131;; esac
+LC_CTYPE=ru_RU.CP1251
+case \xc1 in [[:upper:]]) :;; *) exit 132;; esac
+echo ctype-live-ok
 """)
         for name in ("β", "🙂", "aa", ".ä"):
             add(f"utf8-path/{name}", b"")
@@ -409,7 +430,9 @@ echo utf8-job-ok
         add("named-lines", b"A\n\xc1\n")
         add("named/Q", b"")
         add("named/R", b"")
-        add("named-shell", b"case \xc1 in [[:CyrTest:]]) echo shell-class-ok;; *) exit 110;; esac\n"
+        add("named-shell", b"set -e\nunset LC_ALL\nLC_CTYPE=classes\nLOCPATH=/missing\n"
+            b"case \xc1 in [[:CyrTest:]]) exit 109;; esac\n"
+            b"LOCPATH=/tmp\ncase \xc1 in [[:CyrTest:]]) echo shell-class-ok;; *) exit 110;; esac\n"
             b"for name in /named/[[:CyrTest:]]; do case $name in /named/Q) echo shell-glob-ok;; *) exit 111;; esac; done\n"
             b"value=Qsuffix\ncase ${value#[[:CyrTest:]]} in suffix) echo shell-parameter-ok;; *) exit 112;; esac\n")
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")

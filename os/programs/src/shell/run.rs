@@ -414,22 +414,21 @@ struct Shell<'a> {
     running_trap: bool,
 }
 
-fn lookup_collation(
-    variables: super::variables::View<'_>,
-) -> Option<dcpu32_user::locale_data::collation::CollationRecord<'static>> {
-    let installed = [b"LC_ALL".as_slice(), b"LC_COLLATE", b"LANG"].into_iter()
-        .find_map(|name| variables.value(name).filter(|value| !value.is_empty()))
-        .and_then(|name| {
-            let path = variables.value(b"LOCPATH").unwrap_or_default();
-            match dcpu32_user::ffi::named_collation_at(name, path).ok()? {
-                dcpu32_user::ffi::CollationProfile::Installed(record) => Some(*record),
-                _ => None,
-            }
-        });
-    installed.or_else(|| {
-        use dcpu32_user::locale_data::collation::CollationRecord;
-        (dcpu32_user::ffi::__dcpu_mb_cur_max() > 1).then_some(CollationRecord::UTF8_IDENTITY)
-    })
+fn lookup_pattern_locale(variables: super::variables::View<'_>) -> super::syntax::PatternLocale<'static> {
+    use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile}, pattern::PatternCtype};
+
+    let name = |category| {
+        [b"LC_ALL".as_slice(), category, b"LANG"].into_iter()
+            .find_map(|variable| variables.value(variable).filter(|value| !value.is_empty()))
+            .unwrap_or(b"C")
+    };
+    let path = variables.value(b"LOCPATH").unwrap_or_default();
+    let ctype = named_pattern_ctype_at(name(b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
+    let collation = match named_collation_at(name(b"LC_COLLATE"), path) {
+        Ok(CollationProfile::Installed(record)) => Some(*record),
+        _ => None,
+    };
+    super::syntax::PatternLocale { ctype, collation }
 }
 
 impl Shell<'_> {
@@ -446,7 +445,7 @@ impl Shell<'_> {
             interactive: self.interactive, noclobber: self.noclobber, noglob: self.noglob,
             pipefail: self.pipefail, errexit: self.errexit, nounset: self.nounset, testing_status: self.testing_status,
             allexport, verbose: self.verbose, xtrace: self.xtrace, checking: false, wordexp: None,
-            variables, collation_lookup: Some(lookup_collation),
+            variables, locale_lookup: Some(lookup_pattern_locale),
             parameter_error: if evaluate { Some(|name, message| diagnostic(NAME, name, message)) } else { None },
             user_home: Some(if evaluate {
                 |login, path| crate::accounts::home(login, path).map_err(|_| Error::Limit)
@@ -676,7 +675,7 @@ impl Shell<'_> {
                     return Ok(Some(Flow::Empty));
                 }
                 if !self.noglob {
-                    pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation)?;
+                    pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_pattern_locale)?;
                 }
                 Ok(Some(self.execute_pipeline(&pipeline, &line[..boundary.end], boundary.link == Link::Background,
                     interactive, None, false)))
@@ -893,7 +892,7 @@ impl Shell<'_> {
             Err(error) => return Err(error),
         };
         if !unexpanded && !self.noglob {
-            pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation)?;
+            pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_pattern_locale)?;
         }
         let flow = self.execute_pipeline(&pipeline, command, background, interactive, here, unexpanded);
         if flow != Flow::Exit {
@@ -1594,7 +1593,7 @@ impl Shell<'_> {
     fn expand_child_stage(&mut self, source: &[u8], here: Option<Here<'_>>) -> ! {
         let mut pipeline = Pipeline::empty();
         let result = pipeline.load_single(source, &mut self.expansion(true, None, here)).and_then(|()| {
-            if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_collation) }
+            if self.noglob { Ok(()) } else { pipeline.expand_paths(pathname::lookup, self.variables.view(), lookup_pattern_locale) }
         });
         if let Err(error) = result {
             self.parse_error(error, false);

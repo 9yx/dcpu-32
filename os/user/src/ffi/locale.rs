@@ -113,6 +113,14 @@ impl Builtin {
     }
 }
 
+pub(super) fn named_ctype_at(name: &[u8], path: &[u8]) -> Result<&'static CtypeProfile, u32> {
+    if let Some(builtin) = Builtin::named_ctype(name) {
+        return Ok(&BUILTIN_CTYPE[builtin.charmap() as usize]);
+    }
+    let name = MessageName::new(name).ok_or(ENOENT)?;
+    installed::ctype_at(name.bytes(), Some(path))
+}
+
 /// Locale names available for all standard categories, including the POSIX alias.
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
     [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()

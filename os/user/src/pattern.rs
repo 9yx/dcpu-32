@@ -28,21 +28,32 @@ pub struct Pattern<'a> {
     quoted: &'a [u8],
     offset: usize,
     flags: u32,
-    classes: ClassLookup,
+    classes: PatternClasses,
 }
 
 impl<'a> Pattern<'a> {
     pub(crate) fn posix(text: &'a [u8], flags: u32) -> Self {
-        Self { text, quoted: &[], offset: 0, flags, classes: portable_class }
+        Self { text, quoted: &[], offset: 0, flags, classes: PatternClasses::Lookup(portable_class) }
     }
 
     #[inline]
     pub fn new(text: &'a [u8], quoted: &'a [u8]) -> Self {
-        Self { text, quoted, offset: 0, flags: FNM_NOESCAPE, classes: portable_class }
+        Self { text, quoted, offset: 0, flags: FNM_NOESCAPE, classes: PatternClasses::Lookup(portable_class) }
     }
 
     pub fn with_classes(self, classes: ClassLookup) -> Self {
-        Self { classes, ..self }
+        Self { classes: PatternClasses::Lookup(classes), ..self }
+    }
+
+    pub fn with_ctype(self, ctype: PatternCtype) -> Self {
+        Self { classes: PatternClasses::Locale(ctype), ..self }
+    }
+
+    fn class(&self, name: &[u8]) -> Option<ByteClass> {
+        match self.classes {
+            PatternClasses::Lookup(lookup) => lookup(name),
+            PatternClasses::Locale(ctype) => ctype.class(name),
+        }
     }
 
     #[inline]
@@ -225,7 +236,7 @@ impl<'a> Pattern<'a> {
             end = self.literal(end)?.1;
         }
         if kind == b':' {
-            let class = (self.classes)(&self.text[start..end])?;
+            let class = self.class(&self.text[start..end])?;
             return Some((None, self.any_case(value, |byte| class.contains(byte)), end + 2));
         }
         let (symbol, after) = self.literal(start)?;
@@ -245,13 +256,68 @@ pub(crate) enum Component<'a> {
 pub type ClassLookup = fn(&[u8]) -> Option<ByteClass>;
 
 #[derive(Clone, Copy)]
+enum PatternClasses {
+    Lookup(ClassLookup),
+    Locale(PatternCtype),
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) type WideClass = fn(u32, bool) -> i32;
+
+/// Character classes and encoding selected for an individual expansion.
+#[derive(Clone, Copy)]
+pub struct PatternCtype(CtypeKind);
+
+#[derive(Clone, Copy)]
+enum CtypeKind {
+    Portable,
+    #[cfg(target_arch = "dcpu32")]
+    Builtin(Charmap, fn(&[u8]) -> Option<WideClass>),
+    #[cfg(target_arch = "dcpu32")]
+    Installed(Charmap, &'static ClassRecord<'static>),
+}
+
+impl PatternCtype {
+    pub const PORTABLE: Self = Self(CtypeKind::Portable);
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn new(
+        map: Charmap, record: Option<&'static ClassRecord<'static>>, builtin: fn(&[u8]) -> Option<WideClass>,
+    ) -> Self {
+        match record {
+            Some(record) => Self(CtypeKind::Installed(map, record)),
+            None if matches!(map, Charmap::Latin1 | Charmap::Ascii) => Self::PORTABLE,
+            None => Self(CtypeKind::Builtin(map, builtin)),
+        }
+    }
+
+    pub fn is_multibyte(self) -> bool {
+        match self.0 {
+            CtypeKind::Portable => false,
+            #[cfg(target_arch = "dcpu32")]
+            CtypeKind::Builtin(map, _) | CtypeKind::Installed(map, _) => map == Charmap::Utf8,
+        }
+    }
+
+    pub(crate) fn class(self, name: &[u8]) -> Option<ByteClass> {
+        match self.0 {
+            CtypeKind::Portable => portable_class(name),
+            #[cfg(target_arch = "dcpu32")]
+            CtypeKind::Builtin(map, lookup) => Some(ByteClass(ByteClassKind::Wide(map, lookup(name)?))),
+            #[cfg(target_arch = "dcpu32")]
+            CtypeKind::Installed(map, record) => ByteClass::installed(name, map, *record),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct ByteClass(ByteClassKind);
 
 #[derive(Clone, Copy)]
 enum ByteClassKind {
     Portable(fn(u8) -> bool),
     #[cfg(target_arch = "dcpu32")]
-    Utf8(fn(u32, bool) -> i32),
+    Wide(Charmap, WideClass),
     #[cfg(target_arch = "dcpu32")]
     Installed(Charmap, ClassRecord<'static>, Class),
     #[cfg(target_arch = "dcpu32")]
@@ -263,7 +329,7 @@ impl ByteClass {
         match self.0 {
             ByteClassKind::Portable(class) => class(byte),
             #[cfg(target_arch = "dcpu32")]
-            ByteClassKind::Utf8(class) => byte.is_ascii() && class(u32::from(byte), false) != 0,
+            ByteClassKind::Wide(map, class) => map.decode_byte(byte).is_some_and(|ch| wide_contains(map, class, ch)),
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Installed(map, record, class) =>
                 map.decode_byte(byte).is_some_and(|ch| record.contains(ch as u32, class)),
@@ -277,17 +343,12 @@ impl ByteClass {
         match self.0 {
             ByteClassKind::Portable(class) => u8::try_from(character as u32).is_ok_and(class),
             #[cfg(target_arch = "dcpu32")]
-            ByteClassKind::Utf8(class) => class(character as u32, !character.is_ascii()) != 0,
+            ByteClassKind::Wide(map, class) => wide_contains(map, class, character),
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Installed(_, record, class) => record.contains(character as u32, class),
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Named(_, class) => class.contains(character as u32),
         }
-    }
-
-    #[cfg(target_arch = "dcpu32")]
-    pub(crate) fn utf8(class: fn(u32, bool) -> i32) -> Self {
-        Self(ByteClassKind::Utf8(class))
     }
 
     #[cfg(target_arch = "dcpu32")]
@@ -299,6 +360,12 @@ impl ByteClass {
                 .map(|class| Self(ByteClassKind::Named(map, class)))
         }
     }
+}
+
+#[cfg(target_arch = "dcpu32")]
+fn wide_contains(map: Charmap, class: WideClass, character: char) -> bool {
+    let code = character as u32;
+    class(code, !character.is_ascii() && map.unicode(code)) != 0
 }
 
 pub fn portable_class(name: &[u8]) -> Option<ByteClass> {

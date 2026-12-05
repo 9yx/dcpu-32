@@ -725,7 +725,7 @@ esac
 
 `case` 选择第一个模式匹配的分支。单个块可以包含多个由 `|` 分隔的模式。操作符 `;;` 结束选择，而 `;&` 在不检查其模式的情况下执行下一个分支。没有匹配时，命令返回 0。在 `esac` 之后可以为整个块指定重定向。
 
-`case`、路径名展开以及前缀和后缀移除使用 shell 中已安装的 `LC_COLLATE` 规则来处理诸如 `[[.ch.]]` 的排序符号和诸如 `[[=a=]]` 的主要等价类。用 `localedef` 编译 locale 后，在 shell 中设置 `LOCPATH` 和 `LC_COLLATE`。引号和反斜杠会保留特殊字符的字面含义。[case 语法](src/shell/syntax/case.rs) · [匹配](src/shell/syntax/pattern.rs)
+`case`、路径名展开以及前缀和后缀移除使用 shell 中已安装的 `LC_COLLATE` 规则来处理诸如 `[[.ch.]]` 的排序符号和诸如 `[[=a=]]` 的主要等价类。用 `localedef` 编译 locale 后，在 shell 中设置 `LOCPATH` 和 `LC_COLLATE`。引号和反斜杠会保留特殊字符的字面含义。每次展开模式时，shell 按 `LC_ALL`、`LC_CTYPE`、`LANG` 的顺序采用第一个非空值。更改这些变量或 `LOCPATH` 会在当前 shell 中生效。在 UTF-8 中，`?` 匹配一个字符。 [case 语法](src/shell/syntax/case.rs) · [匹配](src/shell/syntax/pattern.rs)
 
 <a id="перенаправления"></a>
 

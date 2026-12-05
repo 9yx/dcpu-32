@@ -68,7 +68,11 @@ fn parse_ctype(bytes: &'static [u8]) -> Option<super::CtypeProfile> {
 }
 
 pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
-    lookup(name, CTYPE_CATEGORY, |bytes| read_class_record(bytes).is_some() || read_width_record(bytes).is_some(), |record| {
+    ctype_at(name, None)
+}
+
+pub(super) fn ctype_at(name: &[u8], search: Option<&[u8]>) -> Result<&'static super::CtypeProfile, u32> {
+    lookup_at(name, CTYPE_CATEGORY, search, |bytes| read_class_record(bytes).is_some() || read_width_record(bytes).is_some(), |record| {
         unsafe {
             if (*record).ctype.is_null() {
                 let data = parse_ctype(payload(record)).ok_or(EINVAL)?;
