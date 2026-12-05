@@ -1,7 +1,9 @@
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -17,6 +19,55 @@
 #if _POSIX_ADVISORY_INFO != 202405L
 #error Missing Advisory Information option in unistd.h
 #endif
+#if _POSIX_THREAD_PROCESS_SHARED != 202405L
+#error Missing Thread Process-Shared Synchronization option in unistd.h
+#endif
+
+static void check_process_shared(void) {
+    const char *name = "/feature-process-shared";
+    const size_t page = sysconf(_SC_PAGESIZE);
+    struct shared { pthread_mutex_t lock; pthread_cond_t ready; int value; };
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || ftruncate(fd, page)) _Exit(101);
+    struct shared *s = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (s == MAP_FAILED || close(fd)) _Exit(102);
+
+    pthread_mutexattr_t mutex_attr;
+    pthread_condattr_t cond_attr;
+    if (pthread_mutexattr_init(&mutex_attr) ||
+        pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED) ||
+        pthread_mutex_init(&s->lock, &mutex_attr) || pthread_mutexattr_destroy(&mutex_attr) ||
+        pthread_condattr_init(&cond_attr) ||
+        pthread_condattr_setpshared(&cond_attr, PTHREAD_PROCESS_SHARED) ||
+        pthread_cond_init(&s->ready, &cond_attr) || pthread_condattr_destroy(&cond_attr) ||
+        pthread_mutex_lock(&s->lock)) _Exit(103);
+
+    pid_t pid = fork();
+    if (pid < 0) _Exit(104);
+    if (pid == 0) {
+        int child_fd = shm_open(name, O_RDWR, 0);
+        if (child_fd < 0) _Exit(105);
+        struct shared *alias = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, child_fd, 0);
+        if (alias == MAP_FAILED || alias == s || close(child_fd) || munmap(s, page)) _Exit(106);
+        if (pthread_mutex_lock(&alias->lock)) _Exit(107);
+        alias->value = 42;
+        if (pthread_cond_signal(&alias->ready) || pthread_mutex_unlock(&alias->lock) ||
+            munmap(alias, page)) _Exit(108);
+        _Exit(0);
+    }
+
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline)) _Exit(109);
+    deadline.tv_sec += 1;
+    while (s->value == 0) {
+        if (pthread_cond_clockwait(&s->ready, &s->lock, CLOCK_MONOTONIC, &deadline)) _Exit(110);
+    }
+    int status;
+    if (s->value != 42 || pthread_mutex_unlock(&s->lock) ||
+        waitpid(pid, &status, 0) != pid || status != 0) _Exit(111);
+    if (pthread_cond_destroy(&s->ready) || pthread_mutex_destroy(&s->lock) ||
+        munmap(s, page) || shm_unlink(name)) _Exit(112);
+}
 
 static void check_advisory_info(void) {
     const char *path = "/tmp/feature-advisory";
@@ -50,6 +101,7 @@ void _start(void) {
         sysconf(_SC_PRIORITY_SCHEDULING) != _POSIX_PRIORITY_SCHEDULING ||
         sysconf(_SC_THREAD_PRIORITY_SCHEDULING) != _POSIX_THREAD_PRIORITY_SCHEDULING ||
         sysconf(_SC_THREAD_CPUTIME) != _POSIX_THREAD_CPUTIME ||
+        sysconf(_SC_THREAD_PROCESS_SHARED) != _POSIX_THREAD_PROCESS_SHARED ||
         sysconf(_SC_JOB_CONTROL) != _POSIX_JOB_CONTROL ||
         sysconf(_SC_SAVED_IDS) != _POSIX_SAVED_IDS) _Exit(91);
 
@@ -65,6 +117,7 @@ void _start(void) {
     if (s != 0 || seteuid(1000) || geteuid() != 1000 || seteuid(s) || geteuid() != s)
         _Exit(95);
     check_advisory_info();
+    check_process_shared();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }
