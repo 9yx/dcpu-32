@@ -308,7 +308,8 @@ fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn byte_limit(word: &[u8]) -> Result<usize, Error> {
-    match word {
+    let first = word.iter().position(|&byte| byte != b'0').unwrap_or(word.len());
+    match &word[first..] {
         [digit @ b'1'..=b'4'] => Ok(usize::from(digit - b'0')),
         _ => Err(b"invalid charmap byte limit"),
     }

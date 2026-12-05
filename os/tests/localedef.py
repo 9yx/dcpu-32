@@ -198,6 +198,8 @@ if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-incomplete /tmp/symbo
 if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-absent /tmp/symbolic; then exit 173; else case $? in 4) ;; *) exit 174;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
+if localedef -f /charmap-zero-limit -i /symbolic-number /tmp/symbolic; then exit 201; else case $? in 4) ;; *) exit 202;; esac; fi
+if localedef -f /charmap-excessive-limit -i /symbolic-number /tmp/symbolic; then exit 203; else case $? in 4) ;; *) exit 204;; esac; fi
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-width -i /width-builtin /tmp/width
@@ -514,6 +516,8 @@ localedef: /numeric-incomplete: invalid encoded locale character
 localedef: /numeric-absent: encoded locale character is absent from charmap
 thousands_sep="\xe2\x80\xaf"
 LC_NUMERIC
+localedef: /charmap-zero-limit: invalid charmap byte limit
+localedef: /charmap-excessive-limit: invalid charmap byte limit
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
 LC_NUMERIC
@@ -882,8 +886,10 @@ echo ifs-characters-ok
         symbolic = b'LC_MESSAGES\nyesexpr "^[<upper010><d\\>;a>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
         add("symbolic", symbolic)
         add("undefined-symbol", symbolic.replace(b"<upper010>", b"<upper012>"))
-        charmap_utf8 = b'<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
+        charmap_utf8 = b'<mb_cur_min> 01\n<mb_cur_max> 004\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
         add("charmap-utf8", charmap_utf8)
+        add("charmap-zero-limit", charmap_utf8.replace(b" 004", b" 000"))
+        add("charmap-excessive-limit", charmap_utf8.replace(b" 004", b" 014"))
         add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
         add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
         numeric_number = b'escape_char /\nLC_NUMERIC\ndecimal_point "."\nthousands_sep "/xe2/200/d175"\ngrouping 3\nEND LC_NUMERIC\n'
