@@ -199,6 +199,7 @@ pub const fn service<'a, D: BlockDevice>(
         .with_exec_privilege_check(|tid| dcpu32_user::process::control(
             dcpu32_os_abi::process_control::CALLER_NO_NEW_PRIVS, [tid, 0, 0, 0],
         ) != Ok(0))
+        .with_local_ids(dcpu32_user::process::caller_local_ids)
         .with_capability_check(|tid, bit, _| dcpu32_user::capability::capable(tid, bit).unwrap_or(false))
 }
 

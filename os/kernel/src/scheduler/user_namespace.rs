@@ -81,6 +81,12 @@ impl UserNamespace {
 }
 
 impl Kernel {
+    pub(super) fn local_ids(&self, owner: usize, groups: u32, ids: [u32; 3]) -> Result<[u32; 3], u32> {
+        if groups > 7 { return Err(EINVAL); }
+        let maps = &self.user_namespaces[self.tasks[owner].user_namespace as usize].maps;
+        Ok(core::array::from_fn(|i| maps[((groups >> i) & 1) as usize].local(ids[i]).unwrap_or(65534)))
+    }
+
     pub(super) fn free_user_namespace(&self, caller: usize) -> Result<u8, u32> {
         let task = &self.tasks[caller];
         let maps = &self.user_namespaces[task.user_namespace as usize].maps;

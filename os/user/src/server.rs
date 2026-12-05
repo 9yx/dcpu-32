@@ -275,6 +275,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     poll_waiters: u32,
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
+    local_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
 }
@@ -351,6 +352,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             poll_waiters: 0,
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
+            local_ids: |_, _, ids| Ok(ids),
             capability_check: |_, _, euid| euid == 0,
             no_new_privs: |_| false,
         }
@@ -491,6 +493,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_exec_privilege_check(mut self, check: fn(u32) -> bool) -> Self {
         self.no_new_privs = check;
+        self
+    }
+
+    pub const fn with_local_ids(mut self, translate: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>) -> Self {
+        self.local_ids = translate;
         self
     }
 
@@ -1257,6 +1264,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         let transfer = &mut self.transfers[endpoint_slot];
         let mut request_context = Request {
             image:&mut process.image,
+            local_ids: self.local_ids,
             capability_check: self.capability_check,
             no_new_privs: self.no_new_privs,
             uts: &self.uts,
@@ -2020,6 +2028,7 @@ fn io_description(file: OpenFile) -> u32 {
 /// A request can modify only its caller's file table and shared devices.
 struct Request<'a, 'ram, D: BlockDevice> {
     image:&'a mut Option<Node>,
+    local_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
     uts: &'a uts::UtsNamespaces,
@@ -2095,14 +2104,19 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 }
             }),
             FILE_TRANSFER if header == FILE_TRANSFER && hi == 32 => return self.file_transfer(caller),
-            GETUID => Ok(self.credentials.user.real),
-            GETEUID => Ok(self.credentials.user.effective),
-            GETGID => Ok(self.credentials.group.real),
-            GETEGID => Ok(self.credentials.group.effective),
+            op @ (GETUID | GETEUID | GETGID | GETEGID) => {
+                let group = matches!(op, GETGID | GETEGID);
+                let ids = if group { self.credentials.group } else { self.credentials.user };
+                let effective = matches!(op, GETEUID | GETEGID);
+                (self.local_ids)(caller, if group { 7 } else { 0 }, ids.values())
+                    .map(|values| values[effective as usize])
+            }
             op @ (GETRESUID | GETRESGID) if [header, fd, lo, hi] == [op, 0, 0, 0] => {
                 let identity = if op == GETRESUID { self.credentials.user } else { self.credentials.group };
-                let [real, effective, saved] = identity.values();
-                return [0, real, effective, saved];
+                return match (self.local_ids)(caller, if op == GETRESGID { 7 } else { 0 }, identity.values()) {
+                    Ok([real, effective, saved]) => [0, real, effective, saved],
+                    Err(error) => [error, 0, 0, 0],
+                };
             }
             SETRESUID if header == SETRESUID => self.credentials.set_user_ids([fd, lo, hi]).map(|()| 0),
             SETRESGID if header == SETRESGID => self.credentials.set_group_ids([fd, lo, hi]).map(|()| 0),
@@ -2252,7 +2266,12 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     FSTATAT_FETCH => self.stat_at(fd as i32, count as u32),
                     _ => Err(EINVAL),
                 };
-                metadata.and_then(|value| (self.copy_caller)(caller, value.bytes())).map(|()| 0)
+                metadata.and_then(|mut value| {
+                    let [uid, gid, _] = (self.local_ids)(caller, 2, [value.st_uid, value.st_gid, 0])?;
+                    value.st_uid = uid;
+                    value.st_gid = gid;
+                    (self.copy_caller)(caller, value.bytes())
+                }).map(|()| 0)
             }
             STAT_FETCH | FSTAT | FSTATAT_FETCH => Err(EINVAL),
             op @ (STATVFS_FETCH | FSTATVFS) if header == op && hi as usize == crate::statvfs::BYTES => {
@@ -3159,8 +3178,13 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             }
             if !groups.is_empty() {
                 let mut bytes = [0; NGROUPS_MAX * 4];
-                for (word, id) in bytes.chunks_exact_mut(4).zip(groups) {
-                    word.copy_from_slice(&id.to_le_bytes());
+                for (chunk, out) in groups.chunks(3).zip(bytes.chunks_mut(12)) {
+                    let mut canonical = [0; 3];
+                    canonical[..chunk.len()].copy_from_slice(chunk);
+                    let local = (self.local_ids)(caller, 7, canonical)?;
+                    for (word, id) in out.chunks_exact_mut(4).zip(local) {
+                        word.copy_from_slice(&id.to_le_bytes());
+                    }
                 }
                 (self.copy_caller)(caller, &bytes[..groups.len() * 4])?;
             }
@@ -4236,6 +4260,20 @@ mod tests {
         assert_eq!(call(3, 1, [GETGROUPS, 0, 0, 0]), [0, 1, 0, 0]);
         assert_eq!(call(3, 1, [GETGROUPS, 0, 0, 4]), [0, 1, 0, 0]);
         assert_eq!(call(3, 1, [STARTUP_IDS_MATCH, 0, 0, 0]), [0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn worker_reads_uid_and_gid_in_its_own_namespace() {
+        let mut server = Server::new().with_local_ids(|tid, groups, ids| {
+            assert_eq!(tid, 3);
+            Ok(ids.map(|value| value + if groups == 7 { 100 } else { 200 }))
+        });
+        let mut call = |op| server.request_for_process(3, 1, [op, 0, 0, 0],
+            |_| unreachable!(), |_| unreachable!()).unwrap();
+        assert_eq!(call(GETUID), [0, 200, 0, 0]);
+        assert_eq!(call(GETEGID), [0, 100, 0, 0]);
+        assert_eq!(call(GETRESUID), [0, 200, 200, 200]);
+        assert_eq!(call(GETRESGID), [0, 100, 100, 100]);
     }
 
     #[test]

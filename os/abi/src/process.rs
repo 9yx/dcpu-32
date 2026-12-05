@@ -19,6 +19,9 @@ pub const PROC_VIEWER: u32 = 242;
 pub const PROC_ID_MAP: u32 = 255;
 /// Private archive port for an open uid_map, gid_map, or setgroups fid.
 pub const PROC_MAP_FILE: u32 = 256;
+/// POSIX service: A identifies its blocked caller. B marks GID lanes by bit,
+/// C/D/X carry three canonical IDs. The reply returns three namespace IDs.
+pub const CALLER_LOCAL_IDS: u32 = 257;
 pub mod id_map {
     pub const OPEN: u32 = 0;
     pub const READ: u32 = 1;

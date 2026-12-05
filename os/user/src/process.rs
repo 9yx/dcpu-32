@@ -19,6 +19,13 @@ pub fn cgroup_control(op:u32,group:u32,a:u32,b:u32)->Result<[u32;4],u32>{
     if r.status==0 {Ok(r.words)}else{Err(r.words[0])}
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub fn caller_local_ids(tid: u32, groups: u32, [a, b, c]: [u32; 3]) -> Result<[u32; 3], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::CALLER_LOCAL_IDS, tid, [groups, a, b, c]);
+    let [a, b, c, _] = reply.words;
+    if reply.status == 0 { Ok([a, b, c]) } else { Err(a) }
+}
+
 pub enum IdMapOp<'a> {
     Open(u32),
     Read(u32),

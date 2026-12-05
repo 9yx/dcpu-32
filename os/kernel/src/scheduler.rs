@@ -1507,6 +1507,15 @@ impl Kernel {
                 let [address, capacity, offset, _] = frame.payload();
                 self.proc_cmdline(caller, frame.regs[A], address, capacity, offset, &mut transfer);
             }
+            (process_abi::CALLER_LOCAL_IDS, SERVER) => {
+                let [groups, a, b, c] = frame.payload();
+                let result = self.credential_reply_owner(frame.regs[A]).ok_or(ESRCH)
+                    .and_then(|owner| self.local_ids(owner, groups, [a, b, c]));
+                match result {
+                    Ok([a, b, c]) => self.tasks[SERVER].frame.complete(0, 0, [a, b, c, 0]),
+                    Err(errno) => self.tasks[SERVER].error(errno),
+                }
+            }
             (process_abi::PROC_MAP_FILE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 self.proc_map_file(caller, frame.regs[A], frame.payload(), &mut transfer);
             }
@@ -3940,6 +3949,13 @@ mod tests {
         for kind in [process_abi::id_map::UID, process_abi::id_map::GID] {
             assert_eq!(kernel.map_row(CLIENT, child, kind, 0), Ok([0; 4]));
         }
+        let endpoint = kernel.tasks[child].pid;
+        run(&mut kernel, child, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, process_abi::CALLER_LOCAL_IDS, endpoint, [2, 10, 20, 30]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [65534, 65534, 65534, 0]);
+        run(&mut kernel, SERVER, process_abi::CALLER_LOCAL_IDS, endpoint + 1, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], ESRCH);
         assert_eq!(kernel.free_user_namespace(child), Err(EPERM));
     }
 
