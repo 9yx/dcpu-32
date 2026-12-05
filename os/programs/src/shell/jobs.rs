@@ -171,33 +171,67 @@ pub(super) enum WaitStatus {
     Unknown,
 }
 
+// A zero discriminant lets the empty static table stay in BSS.
+#[repr(u8)]
+enum JobSlot {
+    Empty,
+    Active(Job),
+}
+
+impl JobSlot {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn as_ref(&self) -> Option<&Job> {
+        match self {
+            Self::Active(job) => Some(job),
+            Self::Empty => None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Job> {
+        match self {
+            Self::Active(job) => Some(job),
+            Self::Empty => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<Job> {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Active(job) => Some(job),
+            Self::Empty => None,
+        }
+    }
+}
+
 pub(super) struct Jobs {
-    slots: [Option<Job>; MAX_JOBS],
+    slots: [JobSlot; MAX_JOBS],
     saved: [Option<Completion>; SAVED_STATUSES],
     order: u64,
 }
 
 impl Jobs {
     pub(super) const fn new() -> Self {
-        Self { slots: [const { None }; MAX_JOBS], saved: [None; SAVED_STATUSES], order: 0 }
+        Self { slots: [const { JobSlot::Empty }; MAX_JOBS], saved: [None; SAVED_STATUSES], order: 0 }
     }
 
     pub(super) fn clear(&mut self) {
-        self.slots.fill_with(|| None);
+        self.slots.fill_with(|| JobSlot::Empty);
         self.saved.fill(None);
         self.order = 0;
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = &Job> {
-        self.slots.iter().flatten().filter(|job| job.listed())
+        self.slots.iter().filter_map(JobSlot::as_ref).filter(|job| job.listed())
     }
 
     pub(super) fn has_tracked_children(&self) -> bool {
-        self.slots.iter().flatten().any(|job| job.status().is_none())
+        self.slots.iter().filter_map(JobSlot::as_ref).any(|job| job.status().is_none())
     }
 
     pub(super) fn has_unfinished_known_jobs(&self) -> bool {
-        self.slots.iter().flatten().any(|job| job.known && job.status().is_none())
+        self.slots.iter().filter_map(JobSlot::as_ref).any(|job| job.known && job.status().is_none())
     }
 
     pub(super) fn take(&mut self, id: usize) -> Option<Job> {
@@ -208,7 +242,7 @@ impl Jobs {
         if job.id == 0 {
             // The kernel has eight task slots including the shell and service.
             // A finished job can still occupy a slot if a notice failed.
-            job.id = 1 + self.slots.iter().position(Option::is_none)
+            job.id = 1 + self.slots.iter().position(JobSlot::is_empty)
                 .or_else(|| self.slots.iter().position(|slot| {
                     slot.as_ref().is_some_and(|job| job.status().is_some())
                 })).unwrap();
@@ -217,7 +251,7 @@ impl Jobs {
         job.order = self.order;
         job.known_since = self.order;
         let id = job.id;
-        if self.slots[id - 1].is_some() {
+        if !self.slots[id - 1].is_empty() {
             self.reported(id);
         }
         self.restore(job);
@@ -226,12 +260,12 @@ impl Jobs {
 
     pub(super) fn restore(&mut self, job: Job) {
         let id = job.id;
-        self.slots[id - 1] = Some(job);
+        self.slots[id - 1] = JobSlot::Active(job);
     }
 
     pub(super) fn record(&mut self, pid: i32, status: i32) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            let Some(job) = slot else { continue; };
+            let Some(job) = slot.as_mut() else { continue; };
             let was_running = job.running();
             if !job.record(pid, status) {
                 continue;
@@ -252,12 +286,12 @@ impl Jobs {
 
     pub(super) fn reported(&mut self, id: usize) {
         let slot = &mut self.slots[id - 1];
-        if let Some(job) = slot {
+        if let Some(job) = slot.as_mut() {
             if let Some(code) = job.status() {
                 let completion = job.known.then(|| Completion {
                     pid: job.last_pid(), code, order: job.known_since,
                 });
-                *slot = None;
+                *slot = JobSlot::Empty;
                 if let Some(completion) = completion {
                     self.save(completion);
                 }
@@ -297,7 +331,7 @@ impl Jobs {
         };
         let Some(code) = code else { return WaitStatus::Pending(pid); };
         if job.status().is_some() {
-            *slot = None;
+            *slot = JobSlot::Empty;
         } else {
             // The associated PID was consumed. Keep reaping the remaining
             // stages without exposing their old job number to the shell.
@@ -310,7 +344,7 @@ impl Jobs {
         self.saved.fill(None);
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|job| job.status().is_some()) {
-                *slot = None;
+                *slot = JobSlot::Empty;
             }
         }
     }

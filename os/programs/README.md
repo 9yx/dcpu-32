@@ -663,7 +663,7 @@ esac
 
 `case` selects the first branch with a matching pattern. A single block can contain several patterns separated by `|`. The operator `;;` ends the selection, while `;&` executes the next branch without checking its patterns. With no matches, the command returns 0. After `esac` one can specify redirections for the entire block.
 
-`case`, pathname expansion, and prefix and suffix removal use the shell’s installed `LC_COLLATE` for collating symbols such as `[[.ch.]]` and primary equivalence classes such as `[[=a=]]`. Set `LOCPATH` and `LC_COLLATE` in the shell after compiling the locale with `localedef`. Quotes and backslash keep special characters literal. [case syntax](src/shell/syntax/case.rs) · [Matching](src/shell/syntax/pattern.rs)
+`case`, pathname expansion, and prefix and suffix removal use the shell’s installed `LC_COLLATE` for collating symbols such as `[[.ch.]]` and primary equivalence classes such as `[[=a=]]`. Set `LOCPATH` and `LC_COLLATE` in the shell after compiling the locale with `localedef`. Quotes and backslash keep special characters literal. In a shell started in a UTF-8 locale, `?` consumes one character, bracket expressions recognize multibyte characters and character classes, and parameter trimming keeps byte boundaries between characters. [case syntax](src/shell/syntax/case.rs) · [Matching](src/shell/syntax/pattern.rs)
 
 <a id="перенаправления"></a>
 

@@ -81,8 +81,48 @@ impl CaseMapping {
     }
 }
 
+const PROPERTY_BITS: u32 = 9;
+const PROPERTY_MASK: u32 = (1 << PROPERTY_BITS) - 1;
+
+const fn property_transition_count(ranges: &[(u32, u32, u16)]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < ranges.len() {
+        count += 1;
+        if index + 1 == ranges.len() || ranges[index].1 + 1 < ranges[index + 1].0 {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+// A transition holds a Unicode position and the property bits from there.
+// Explicit zero transitions represent gaps in the generated ranges.
+const fn property_transitions<const N: usize>(ranges: &[(u32, u32, u16)]) -> [u32; N] {
+    let mut packed = [0; N];
+    let mut index = 0;
+    let mut next = 0;
+    while index < ranges.len() {
+        let (start, end, properties) = ranges[index];
+        assert!((properties as u32) <= PROPERTY_MASK && end <= 0x10_ffff);
+        packed[next] = (start << PROPERTY_BITS) | properties as u32;
+        next += 1;
+        if index + 1 == ranges.len() || end + 1 < ranges[index + 1].0 {
+            packed[next] = (end + 1) << PROPERTY_BITS;
+            next += 1;
+        }
+        index += 1;
+    }
+    packed
+}
+
+const PROPERTY_TRANSITIONS: [u32; property_transition_count(unicode17::PROPERTIES)] =
+    property_transitions(unicode17::PROPERTIES);
+
 pub(crate) fn properties(value: u32) -> u16 {
-    lookup(unicode17::PROPERTIES, value)
+    let index = PROPERTY_TRANSITIONS.partition_point(|entry| entry >> PROPERTY_BITS <= value);
+    index.checked_sub(1).map_or(0, |previous| (PROPERTY_TRANSITIONS[previous] & PROPERTY_MASK) as u16)
 }
 
 pub(crate) fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], value: u32) -> T {
@@ -94,6 +134,16 @@ pub(crate) fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], value: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_properties_match_generated_ranges_and_gaps() {
+        for &(start, end, _) in unicode17::PROPERTIES {
+            for value in [start - 1, start, end, end + 1] {
+                assert_eq!(properties(value), lookup(unicode17::PROPERTIES, value), "{value:#x}");
+            }
+        }
+        assert_eq!(properties(u32::MAX), 0);
+    }
 
     #[test]
     fn built_in_fold_keys_agree_for_every_encoded_case_pair() {

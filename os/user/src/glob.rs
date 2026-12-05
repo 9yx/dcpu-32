@@ -43,7 +43,7 @@ pub(crate) fn expand(
     on_match: impl FnMut(&[u8], bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let match_flags = if flags & GLOB_NOESCAPE != 0 { FNM_NOESCAPE } else { 0 };
-    let pattern = Pattern::posix(pattern, match_flags).with_classes(crate::ffi::locale_byte_class);
+    let pattern = Pattern::posix(pattern, match_flags).with_classes(crate::ffi::locale_pattern_class);
     search(pattern, flags, false, collation, on_error, on_match)
 }
 

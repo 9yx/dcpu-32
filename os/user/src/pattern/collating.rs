@@ -44,11 +44,11 @@ fn push<T: Copy>(storage: &mut Scratch<T>, value: T) -> Result<(), u32> {
     }
 }
 
-fn frontier(length: usize) -> Result<Scratch<u8>, u32> {
+fn frontier(length: usize) -> Result<Scratch<usize>, u32> {
     let mut storage = Scratch::new();
     #[cfg(target_arch = "dcpu32")]
     {
-        const ZEROS: [u8; 256] = [0; 256];
+        const ZEROS: [usize; 64] = [0; 64];
         while storage.len() < length {
             storage.extend(&ZEROS[..(length - storage.len()).min(ZEROS.len())])?;
         }
@@ -59,6 +59,16 @@ fn frontier(length: usize) -> Result<Scratch<u8>, u32> {
         storage.resize(length, 0);
     }
     Ok(storage)
+}
+
+#[derive(Clone, Copy)]
+enum Starts {
+    Anchored,
+    Suffix { longest: bool },
+}
+
+fn character_width(record: CollationRecord<'_>, input: &[u8]) -> usize {
+    record.character(input).map_or(1, |(_, width)| width)
 }
 
 impl Pattern<'_> {
@@ -78,7 +88,7 @@ impl Pattern<'_> {
 
     #[cfg(any(test, target_arch = "dcpu32"))]
     pub(crate) fn has_collating_wildcard(&self, collation: CollationRecord<'_>) -> Result<bool, u32> {
-        if self.has_collating_syntax() {
+        if collation.scalar_width() > 1 || self.has_collating_syntax() {
             let mut at = 0;
             while let Some((_, next)) = self.literal(at) {
                 if self.special(at, b'[') && self.locale_bracket(at + 1, collation)?.is_some() {
@@ -90,26 +100,66 @@ impl Pattern<'_> {
         Ok(false)
     }
 
-    /// Match using the installed locale for explicit collating symbols and
-    /// primary equivalence classes. Keep every possible consumption width.
+    /// Match using the locale's characters, collating elements and classes.
     pub fn matches_with_collation(&self, input: &[u8], collation: CollationRecord<'_>) -> Result<bool, u32> {
-        if !self.has_collating_syntax() {
+        if !self.has_collating_syntax() && (collation.scalar_width() == 1
+            || self.text.is_ascii() && input.is_ascii())
+        {
             return Ok(self.matches(input));
         }
+        Ok(self.match_frontier(input, collation, Starts::Anchored)?[input.len()] != 0)
+    }
+
+    /// Return the byte boundary of a matching prefix or suffix. If several
+    /// boundaries match, select the shortest or longest requested span.
+    pub fn collating_edge(
+        &self, input: &[u8], collation: CollationRecord<'_>, prefix: bool, longest: bool,
+    ) -> Result<Option<usize>, u32> {
+        if prefix {
+            let matches = self.match_frontier(input, collation, Starts::Anchored)?;
+            Ok(if longest {
+                matches.iter().rposition(|&score| score != 0)
+            } else {
+                matches.iter().position(|&score| score != 0)
+            })
+        } else {
+            let matches = self.match_frontier(input, collation, Starts::Suffix { longest })?;
+            let score = matches[input.len()];
+            Ok((score != 0).then(|| if longest { matches.len() - score } else { score - 1 }))
+        }
+    }
+
+    fn match_frontier(
+        &self, input: &[u8], collation: CollationRecord<'_>, starts: Starts,
+    ) -> Result<Scratch<usize>, u32> {
         let length = input.len().checked_add(1).ok_or(ENOMEM)?;
         let mut current = frontier(length)?;
         let mut next = frontier(length)?;
-        current[0] = 1;
+        match starts {
+            Starts::Anchored => current[0] = 1,
+            Starts::Suffix { longest } => {
+                let mut offset = 0;
+                loop {
+                    // A larger score represents the preferred starting
+                    // offset. At an identical state it dominates other paths.
+                    current[offset] = if longest { length - offset } else { offset + 1 };
+                    if offset == input.len() { break; }
+                    offset += character_width(collation, &input[offset..]);
+                }
+            }
+        }
+
         let mut at = 0;
         while let Some((literal, end)) = self.literal(at) {
             if self.special(at, b'*') {
                 for position in 0..length {
-                    if current[position] == 0 { continue; }
+                    let score = current[position];
+                    if score == 0 { continue; }
                     if self.leading_period(input, position) {
                         current[position] = 0;
                     } else if self.wildcard(input, position) {
-                        let width = collation.character(&input[position..]).map_or(1, |(_, width)| width);
-                        current[position + width] = 1;
+                        let after = position + character_width(collation, &input[position..]);
+                        current[after] = current[after].max(score);
                     }
                 }
                 at = end;
@@ -119,29 +169,33 @@ impl Pattern<'_> {
             next.fill(0);
             let bracket = if self.special(at, b'[') { self.locale_bracket(at + 1, collation)? } else { None };
             if let Some(bracket) = bracket {
-                for (offset, &reached) in current[..input.len()].iter().enumerate() {
-                    if reached == 0 || !self.wildcard(input, offset) { continue; }
-                    bracket.advance(self, collation, &input[offset..], &mut next[offset..]);
+                for (offset, &score) in current[..input.len()].iter().enumerate() {
+                    if score == 0 || !self.wildcard(input, offset) { continue; }
+                    bracket.advance(self, collation, &input[offset..], |width| {
+                        next[offset + width] = next[offset + width].max(score);
+                    });
                 }
                 at = bracket.end;
             } else {
-                for (offset, (&value, &reached)) in input.iter().zip(current.iter()).enumerate() {
-                    if reached == 0 { continue; }
-                    if self.special(at, b'?') {
-                        if self.wildcard(input, offset) {
-                            let width = collation.character(&input[offset..]).map_or(1, |(_, width)| width);
-                            next[offset + width] = 1;
-                        }
-                    } else if self.any_case(value, |byte| byte == literal) {
-                        next[offset + 1] = 1;
-                    }
+                for (offset, (&value, &score)) in input.iter().zip(current.iter()).enumerate() {
+                    if score == 0 { continue; }
+                    let width = if self.special(at, b'?') {
+                        if !self.wildcard(input, offset) { continue; }
+                        character_width(collation, &input[offset..])
+                    } else {
+                        if !self.any_case(value, |byte| byte == literal) { continue; }
+                        1
+                    };
+                    let after = offset + width;
+                    next[after] = next[after].max(score);
                 }
                 at = end;
             }
-            if !next.contains(&1) { return Ok(false); }
             core::mem::swap(&mut current, &mut next);
+            if current.iter().all(|&score| score == 0) { break; }
         }
-        Ok(at == self.text.len() && current[input.len()] != 0)
+        if at != self.text.len() { current.fill(0); }
+        Ok(current)
     }
 
     fn locale_bracket<'a>(
@@ -304,21 +358,23 @@ impl Term<'_> {
 }
 
 impl Bracket<'_> {
-    fn advance(&self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8], next: &mut [u8]) {
+    fn advance(
+        &self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8], mut reach: impl FnMut(usize),
+    ) {
         let Some((scalar, width)) = collation.character(input) else { return };
         collation.primary_prefixes(input, |len, primary| {
             if self.negated && len != width { return; }
             if pattern.flags & FNM_PATHNAME != 0 && input[..len].contains(&b'/') { return; }
             let single = (len == width).then_some(scalar);
             let matched = self.terms.iter().any(|term| term.matches(pattern, collation, &input[..len], single, Some(primary)));
-            if matched != self.negated { next[len] = 1; }
+            if matched != self.negated { reach(len); }
         });
         if !self.negated && pattern.flags & FNM_CASEFOLD != 0 {
             for term in self.terms.iter() {
                 if let Term::Symbol { start, end } = *term {
                     if let Some(len) = pattern.symbol_prefix(start, end, input) {
                         if pattern.flags & FNM_PATHNAME == 0 || !input[..len].contains(&b'/') {
-                            next[len] = 1;
+                            reach(len);
                         }
                     }
                 }
@@ -337,6 +393,33 @@ mod tests {
         let mut weights = [0; MAX_LEVELS];
         weights[0] = rank;
         weights
+    }
+
+    #[test]
+    fn utf8_wildcards_and_edge_matches_keep_character_boundaries() {
+        let locale = CollationRecord::UTF8_IDENTITY;
+        for (pat, input, expected) in [
+            ("?", "🙂", true),
+            ("??", "🙂", false),
+            ("?β", "äβ", true),
+            ("[α-ω]", "β", true),
+            ("[!ä]", "🙂", true),
+            ("[!ä]", "ä", false),
+            ("*?β", "🙂äβ", true),
+        ] {
+            assert_eq!(Pattern::posix(pat.as_bytes(), 0).matches_with_collation(input.as_bytes(), locale).unwrap(),
+                       expected, "{pat:?} on {input:?}");
+        }
+        let input = "ä🙂β".as_bytes();
+        let prefix = Pattern::posix(b"*?", 0);
+        let suffix = Pattern::posix(b"?*", 0);
+        assert_eq!(prefix.collating_edge(input, locale, true, false).unwrap(), Some(2));
+        assert_eq!(prefix.collating_edge(input, locale, true, true).unwrap(), Some(8));
+        assert_eq!(suffix.collating_edge(input, locale, false, false).unwrap(), Some(6));
+        assert_eq!(suffix.collating_edge(input, locale, false, true).unwrap(), Some(0));
+        assert!(Pattern::posix(b"?", 0).matches_with_collation(b"\xff", locale).unwrap());
+        assert!(!Pattern::posix(b"*", FNM_PERIOD).matches_with_collation(".ä".as_bytes(), locale).unwrap());
+        assert!(!Pattern::posix(b"*", FNM_PATHNAME).matches_with_collation("ä/β".as_bytes(), locale).unwrap());
     }
 
     #[test]

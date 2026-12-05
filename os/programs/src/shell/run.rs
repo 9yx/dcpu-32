@@ -417,13 +417,19 @@ struct Shell<'a> {
 fn lookup_collation(
     variables: super::variables::View<'_>,
 ) -> Option<dcpu32_user::locale_data::collation::CollationRecord<'static>> {
-    let name = [b"LC_ALL".as_slice(), b"LC_COLLATE", b"LANG"].into_iter()
-        .find_map(|name| variables.value(name).filter(|value| !value.is_empty()))?;
-    let path = variables.value(b"LOCPATH").unwrap_or_default();
-    match dcpu32_user::ffi::named_collation_at(name, path).ok()? {
-        dcpu32_user::ffi::CollationProfile::Installed(record) => Some(*record),
-        _ => None,
-    }
+    let installed = [b"LC_ALL".as_slice(), b"LC_COLLATE", b"LANG"].into_iter()
+        .find_map(|name| variables.value(name).filter(|value| !value.is_empty()))
+        .and_then(|name| {
+            let path = variables.value(b"LOCPATH").unwrap_or_default();
+            match dcpu32_user::ffi::named_collation_at(name, path).ok()? {
+                dcpu32_user::ffi::CollationProfile::Installed(record) => Some(*record),
+                _ => None,
+            }
+        });
+    installed.or_else(|| {
+        use dcpu32_user::locale_data::collation::CollationRecord;
+        (dcpu32_user::ffi::__dcpu_mb_cur_max() > 1).then_some(CollationRecord::UTF8_IDENTITY)
+    })
 }
 
 impl Shell<'_> {

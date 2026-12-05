@@ -296,6 +296,9 @@ impl Iterator for Weights<'_> {
 }
 
 impl<'a> CollationRecord<'a> {
+    /// Scalar matching in UTF-8 with the default byte sort order.
+    pub const UTF8_IDENTITY: Self = Self::identity(LocaleCodeset::UTF8);
+
     pub(crate) const fn identity(codeset: LocaleCodeset) -> Self {
         Self {
             codeset, flags: &[], undefined: &[], entries: &[], ranges: &[],

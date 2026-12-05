@@ -5,7 +5,7 @@ use super::Error;
 pub(super) fn shell_pattern<'a>(text: &'a [u8], quoted: &'a [u8]) -> Pattern<'a> {
     let pattern = Pattern::new(text, quoted);
     #[cfg(target_arch = "dcpu32")]
-    let pattern = pattern.with_classes(dcpu32_user::ffi::locale_byte_class);
+    let pattern = pattern.with_classes(dcpu32_user::ffi::locale_pattern_class);
     pattern
 }
 
@@ -26,6 +26,14 @@ pub(super) fn remove<'b>(
     if !pattern.has_wildcard() && !(collation.is_some() && pattern.might_expand()) {
         return Ok(if prefix { value.strip_prefix(pattern.bytes()) } else { value.strip_suffix(pattern.bytes()) }
             .unwrap_or(value));
+    }
+    if let Some(record) = collation {
+        let offset = pattern.collating_edge(value, record, prefix, longest).map_err(|_| Error::Limit)?;
+        return Ok(match offset {
+            Some(offset) if prefix => &value[offset..],
+            Some(offset) => &value[..offset],
+            None => value,
+        });
     }
     for index in 0..=value.len() {
         let len = if longest { value.len() - index } else { index };

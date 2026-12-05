@@ -126,7 +126,7 @@ pub unsafe extern "C" fn glob(
         (result.gl_offs + previous + 1) * size_of::<*mut c_char>()
     };
     let mut paths = Paths { result, capacity };
-    let collation = super::pattern::installed_collation();
+    let collation = super::pattern::pattern_collation();
     let status = expansion::expand(
         pattern,
         flags,
