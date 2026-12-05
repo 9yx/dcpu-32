@@ -1692,6 +1692,8 @@ fn check_update_window(
     invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
 ) -> Result<(), u32> {
+    let invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(48, b"WININVALIDATEREGION")?) };
     let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
@@ -1744,6 +1746,28 @@ fn check_update_window(
         || UPDATE_PAINT_TRACE.load(Relaxed) != (order & 0xffff)
         || query_update(thread, root, Some(&mut bounds)) != 1
         || validate(thread, root, None, 1) != 1
+    {
+        return Err(line!());
+    }
+    const WS_SYNCPAINT: u32 = 0x0200_0000;
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    if set_bits(thread, child, -2, WS_SYNCPAINT, WS_SYNCPAINT) != 1
+        || invalidate_region(thread, root, None, 1) != 1
+        || UPDATE_PAINT_TRACE.load(Relaxed) != (child & 0x7f)
+        || query_update(thread, child, Some(&mut bounds)) != 0
+        || query_update(thread, root, Some(&mut bounds)) != 1
+        || validate(thread, root, None, 1) != 1
+        || set_bits(thread, root, -2, 0, WS_CLIPCHILDREN) != 1
+    {
+        return Err(line!());
+    }
+    UPDATE_PAINT_TRACE.store(0, Relaxed);
+    if invalidate_region(thread, root, None, 1) != 1
+        || UPDATE_PAINT_TRACE.load(Relaxed) != 0
+        || query_update(thread, child, Some(&mut bounds)) != 1
+        || validate(thread, root, None, 1) != 1
+        || set_bits(thread, root, -2, WS_CLIPCHILDREN, WS_CLIPCHILDREN) != 1
+        || set_bits(thread, child, -2, 0, WS_SYNCPAINT) != 1
     {
         return Err(line!());
     }
@@ -2199,7 +2223,7 @@ fn query_test_region(ps: &mut dcpu32_gpi::Gpi<'_>) -> Result<Box<dcpu32_gpi::reg
 
 #[inline(never)]
 fn check_window_update_region(
-    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
     hwnd: u32, (screen_x, screen_y): (i32, i32), paint: &mut Paint<'_, '_>,
 ) -> Result<(), u32> {
     use dcpu32_gpi::{Gpi, Point, Rect, Rgb};
@@ -2214,6 +2238,8 @@ fn check_window_update_region(
         unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
         unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(48, b"WININVALIDATEREGION")?) };
     let validate_region: extern "C" fn(&Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(50, b"WINVALIDATEREGION")?) };
     let query_region: extern "C" fn(u32, Option<&dcpu32_gpi::region::RegionHandle>) -> i16 =
@@ -2240,6 +2266,9 @@ fn check_window_update_region(
     }
     let expected_region = [Rect::new(0, 59, 1, 60), Rect::new(3, 59, 4, 60)];
     if !ps.resolve_region(&region).map_err(|_| line!())?.rectangles().eq(expected_region)
+        || validate_region(thread, hwnd, None, 0) != 1
+        || invalidate_region(thread, hwnd, Some(&region), 0) != 1
+        || query_region(hwnd, Some(&region)) != 3
         || query_region(HWND_DESKTOP, Some(&region)) != 1
         || query_region(HWND_OBJECT, Some(&region)) != 1
         || begin(thread, hwnd, paint, Some(&mut bounds)) != 1 || bounds != wide_patch

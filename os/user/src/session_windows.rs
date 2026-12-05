@@ -302,6 +302,17 @@ impl PmDamage {
             .map(Some)
     }
 
+    #[inline(never)]
+    fn after_invalidation(&self, added: &Region, current: &mut Region) -> Result<Self, u32> {
+        if self.rectangles().is_empty() {
+            return Self::from_rectangles(added.rectangles().iter().map(|rect| [rect.left, rect.top, rect.right, rect.bottom]));
+        }
+        current.load_disjoint_rects(self.rectangles().iter().map(|&[l, b, r, t]| RasterRect::new(l, b, r, t)))
+            .map_err(|_| EINVAL)?;
+        let next = current.combine(added, CombineMode::Or).map_err(|_| ENOSPC)?;
+        Self::from_rectangles(next.rectangles().iter().map(|rect| [rect.left, rect.top, rect.right, rect.bottom]))
+    }
+
     fn from_rectangles(mut rects: impl ExactSizeIterator<Item = [i32; 4]>) -> Result<Self, u32> {
         let count = rects.len();
         Ok(match count {
@@ -397,6 +408,7 @@ pub(crate) const PM_HWND: u32 = 1 << 31;
 const PM_VISIBLE: u32 = 1 << 31;
 const PM_DISABLED: u32 = 1 << 30;
 const PM_CLIP_CHILDREN: u32 = 1 << 29;
+const PM_SYNC_PAINT: u32 = 1 << 25;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
     let bounds = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
@@ -1213,6 +1225,97 @@ impl SessionWindows {
         Ok(())
     }
 
+    pub(crate) fn invalidate_pm_region(
+        &mut self, hwnd: u32, region: Option<&Region>, children: bool, desktop: [i32; 2],
+    ) -> Result<[u32; MAX_WINDOWS], u32> {
+        let [width, height] = if hwnd == 1 {
+            desktop
+        } else {
+            let [_, _, width, height] = self.pm_window(hwnd).ok_or(ENOENT)?.bounds;
+            [width, height]
+        };
+        let client = [0, 0, i64::from(width), i64::from(height)];
+        let descendants = children && self.pm_visible(hwnd);
+        // Keep both raster work regions off the graphics server's stack.
+        const EMPTY: [Region; 2] = [Region::EMPTY; 2];
+        let mut storage = DamageBuffer::new();
+        #[cfg(not(target_arch = "dcpu32"))]
+        {
+            storage.try_reserve_exact(EMPTY.len()).map_err(|_| crate::ENOMEM)?;
+            storage.extend_from_slice(&EMPTY);
+        }
+        #[cfg(target_arch = "dcpu32")]
+        storage.extend(&EMPTY)?;
+        let [added, current] = storage.as_chunks_mut::<2>().0.first_mut().ok_or(EINVAL)?;
+        let mut updates = [const { None }; MAX_WINDOWS];
+        let mut synchronous = [0; MAX_WINDOWS];
+        for (slot, (update, sync)) in updates.iter_mut().zip(&mut synchronous).enumerate() {
+            let Some(window) = self.windows[slot].as_ref() else { continue; };
+            let Some(pm) = window.pm else { continue; };
+            let target = window.id | PM_HWND;
+            let (clip, origin) = if target == hwnd {
+                (client, [0; 2])
+            } else if descendants {
+                let Some(placement) = self.pm_geometry(target, hwnd) else { continue; };
+                let [left, bottom, right, top] = placement.clip;
+                let [x, y] = placement.top_left;
+                ([left.max(0), bottom.max(0), right.min(client[2]), top.min(client[3])],
+                 [x, y - i64::from(pm.bounds[3])])
+            } else {
+                continue;
+            };
+            let clip_children = children && pm.style & PM_CLIP_CHILDREN != 0;
+            *update = self.invalidation_for_window(slot, target, region, clip, origin, clip_children, added, current)?;
+            if update.is_some() && pm.style & PM_SYNC_PAINT != 0 && self.pm_visible(target) {
+                *sync = target;
+            }
+        }
+        // Every affected window is prepared before any damage or generation is changed.
+        for (slot, update) in updates.into_iter().enumerate() {
+            let Some(update) = update else { continue; };
+            let was_clean = self.pm_damage[slot].rectangles().is_empty();
+            self.pm_damage[slot] = update;
+            if was_clean {
+                self.pm_paint_generation = self.pm_paint_generation.saturating_add(1);
+                self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap().paint_generation = self.pm_paint_generation;
+            }
+        }
+        Ok(synchronous)
+    }
+
+    #[inline(never)]
+    fn invalidation_for_window(
+        &self, slot: usize, target: u32, source: Option<&Region>, clip: [i64; 4], origin: [i64; 2],
+        clip_children: bool, added: &mut Region, current: &mut Region,
+    ) -> Result<Option<PmDamage>, u32> {
+        let to_local = |part: [i64; 4]| {
+            let left = part[0].max(clip[0]) - origin[0];
+            let bottom = part[1].max(clip[1]) - origin[1];
+            let right = part[2].min(clip[2]) - origin[0];
+            let top = part[3].min(clip[3]) - origin[1];
+            (left < right && bottom < top).then(|| RasterRect::new(left as i32, bottom as i32, right as i32, top as i32))
+        };
+        if let Some(source) = source {
+            added.load_disjoint_rects(source.rectangles().iter().filter_map(|rect| {
+                to_local([rect.left, rect.top, rect.right, rect.bottom].map(i64::from))
+            })).map_err(|_| EINVAL)?;
+        } else {
+            added.set_rectangle(to_local(clip).unwrap_or_default());
+        }
+        if clip_children {
+            for (window, _) in self.pm_children(target) {
+                if let Some(placement) = self.pm_geometry(window.id | PM_HWND, target) {
+                    let [l, b, r, t] = placement.clip.map(|point| {
+                        point.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                    });
+                    added.exclude_rect(RasterRect::new(l, b, r, t)).map_err(|_| ENOSPC)?;
+                }
+            }
+        }
+        if added.rectangles().is_empty() { return Ok(None); }
+        self.pm_damage[slot].after_invalidation(added, current).map(Some)
+    }
+
     pub(crate) fn invalidate_pm_desktop(&mut self) {
         for slot in 0..self.windows.len() {
             let Some(window) = self.windows[slot].as_ref() else { continue; };
@@ -1318,6 +1421,11 @@ impl SessionWindows {
             ancestor = parent.parent;
         }
         true
+    }
+
+    pub(crate) fn pm_sync_paint_ready(&self, hwnd: u32, desktop: [i32; 2]) -> bool {
+        self.pm_window(hwnd).is_some_and(|window| window.style & PM_SYNC_PAINT != 0)
+            && self.pm_ready_for_update(hwnd, desktop)
     }
 
     fn pm_damaged_windows(&self, queue: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
@@ -2632,6 +2740,43 @@ mod tests {
         assert_eq!(windows.pm_damage[parent_slot].rectangles(), &[[0, 0, 30, 40], [40, 0, 45, 40]]);
         windows.validate_pm(parent, true).unwrap();
         assert_eq!(windows.pending_pm_paint(20), 0);
+    }
+
+    #[test]
+    fn pm_invalidate_region_targets_only_intersecting_children_and_keeps_old_parent_damage() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let sibling = windows.reserve_pm(10, 20, parent, 13).unwrap();
+        for (hwnd, bounds) in [(parent, [20, 30, 100, 100]), (child, [5, 6, 15, 15]), (sibling, [30, 30, 20, 20])] {
+            windows.position_pm(hwnd, bounds, true, false, 0).unwrap();
+        }
+        windows.pm_window_mut(parent).unwrap().style |= PM_CLIP_CHILDREN;
+        windows.pm_window_mut(child).unwrap().style |= PM_SYNC_PAINT;
+        let local = Region::from_disjoint_rects([
+            RasterRect::new(5, 6, 20, 21), RasterRect::new(75, 75, 90, 90),
+        ].into_iter()).unwrap();
+        let desktop = [720, 350];
+        let no_children = windows.invalidate_pm_region(parent, Some(&local), false, desktop).unwrap();
+        assert!(no_children.into_iter().all(|hwnd| hwnd == 0));
+        assert_eq!(windows.pm_damage(child), Ok(None));
+        let original_parent = windows.pm_damage_rectangles(parent).unwrap().to_vec();
+        assert_eq!(original_parent, [[5, 6, 20, 21], [75, 75, 90, 90]]);
+        let targets = windows.invalidate_pm_region(parent, Some(&local), true, desktop).unwrap();
+        assert!(targets.into_iter().filter(|&hwnd| hwnd != 0).eq([child]));
+        assert_eq!(windows.pm_damage_rectangles(parent).unwrap(), original_parent);
+        assert_eq!(windows.pm_damage(child), Ok(Some([0, 0, 15, 15])));
+        assert_eq!(windows.pm_damage(sibling), Ok(None));
+
+        windows.validate_pm(parent, true).unwrap();
+        let targets = windows.invalidate_pm_region(parent, Some(&local), true, desktop).unwrap();
+        assert!(targets.into_iter().filter(|&hwnd| hwnd != 0).eq([child]));
+        assert_eq!(windows.pm_damage_rectangles(parent).unwrap(), [[75, 75, 90, 90]]);
+        let screen = Region::rectangle(RasterRect::new(25, 36, 40, 51));
+        windows.validate_pm(parent, true).unwrap();
+        assert!(windows.invalidate_pm_region(1, Some(&screen), false, desktop).unwrap().into_iter().all(|hwnd| hwnd == 0));
+        assert_eq!(windows.pm_damage(child), Ok(None));
+        assert!(windows.invalidate_pm_region(1, Some(&screen), true, desktop).unwrap().into_iter().filter(|&hwnd| hwnd != 0).eq([child]));
     }
 
     #[test]

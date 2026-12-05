@@ -1357,6 +1357,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         })
     }
 
+    fn invalidate_pm_region(
+        &mut self, queue: u32, window: u32, region: Option<&dcpu32_gdi::Region>, children: bool,
+    ) -> Result<(), u32> {
+        let descendants = self.windows.pm_window_snapshot(window, children)?;
+        let scope = pm_queue::Queues::allocate_paint_scope(self.pm_data_allocate)?;
+        let targets = self.windows.invalidate_pm_region(window, region, children, [HGC_WIDTH as i32, HGC_HEIGHT as i32])?;
+        let ordered = core::iter::once(window).chain(descendants).filter(|target| {
+            *target != 0 && targets.contains(target) && self.windows.pm_queue(*target) == Some(queue)
+        });
+        self.pm_queues.set_paint_scope(queue, Some(scope), ordered);
+        Ok(())
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
         if let Some((header, payload)) = bytes.split_first_chunk::<{pm_queue::TEXT_REQUEST_BYTES}>() {
             let [token, operation, offset, length] = header.as_chunks::<4>().0 else { unreachable!() };
@@ -1444,9 +1457,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.redraw_child_layers(false);
             return Ok(bytes.len());
         }
-        if let Some(fields) = bytes.strip_prefix(&pm_queue::VALIDATE_REGION_CHUNK) {
-            if let Some(upload) = self.pm_queues.append_validation(queue, fields)? {
-                if upload.window != 1 && self.windows.pm_queue(upload.window) != Some(queue) {
+        if let Some(fields) = bytes.strip_prefix(&pm_queue::REGION_CHUNK) {
+            if let Some(upload) = self.pm_queues.append_region(queue, fields)? {
+                if !upload.invalidate && upload.window != 1 && self.windows.pm_queue(upload.window) != Some(queue) {
                     return Err(EPERM);
                 }
                 let region = dcpu32_gdi::Region::from_disjoint_rects(upload.rectangles.records().map(|record| {
@@ -1455,7 +1468,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     });
                     dcpu32_gdi::Rect::new(left, bottom, right, top)
                 })).map_err(|_| EINVAL)?;
-                self.windows.validate_pm_region(upload.window, &region, upload.children)?;
+                if upload.invalidate {
+                    self.invalidate_pm_region(queue, upload.window, Some(&region), upload.children)?;
+                } else {
+                    self.windows.validate_pm_region(upload.window, &region, upload.children)?;
+                }
             }
             return Ok(bytes.len());
         }
@@ -1573,18 +1590,35 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.begin_damage_region(queue, self.windows.snapshot_pm_damage(window)?)?;
                     return Ok(record.len());
                 }
-                if operation == pm_queue::BEGIN_VALIDATE_REGION {
+                if operation == pm_queue::SYNC_PAINT_READY && range == [0; 4] {
                     self.pm_queues.owner_for_window_request(queue)?;
-                    if window != 1 && self.windows.pm_queue(window) != Some(queue) {
+                    let ready = self.windows.pm_queue(window) == Some(queue)
+                        && self.windows.pm_sync_paint_ready(window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+                    self.pm_queues.set_reply(queue, u32::from(ready));
+                    return Ok(record.len());
+                }
+                if matches!(operation, pm_queue::BEGIN_VALIDATE_REGION | pm_queue::BEGIN_INVALIDATE_REGION) {
+                    self.pm_queues.owner_for_window_request(queue)?;
+                    let invalidate = operation == pm_queue::BEGIN_INVALIDATE_REGION;
+                    if invalidate {
+                        if window != 1 && self.windows.pm_queue(window).is_none() { return Err(ENOENT); }
+                    } else if window != 1 && self.windows.pm_queue(window) != Some(queue) {
                         return Err(EPERM);
                     }
                     let fields = range.as_chunks::<2>().0;
                     let children = u16::from_le_bytes(fields[0]);
-                    let count = usize::from(u16::from_le_bytes(fields[1]));
-                    if children > 1 || count > dcpu32_gdi::Region::RECTANGLE_LIMIT {
+                    let count = u16::from_le_bytes(fields[1]);
+                    let whole = invalidate && count == pm_queue::WHOLE_UPDATE_REGION;
+                    if children > 1 || (!whole && usize::from(count) > dcpu32_gdi::Region::RECTANGLE_LIMIT) {
                         return Err(EINVAL);
                     }
-                    self.pm_queues.begin_region_validation(queue, window, children != 0, count, self.pm_data_allocate)?;
+                    let entries = if whole { 0 } else { usize::from(count) };
+                    self.pm_queues.begin_region_upload(queue, window, children != 0, invalidate, entries, self.pm_data_allocate)?;
+                    if whole {
+                        self.invalidate_pm_region(queue, window, None, children != 0)?;
+                    } else if invalidate && count == 0 {
+                        self.pm_queues.set_paint_scope(queue, None, core::iter::empty());
+                    }
                     return Ok(record.len());
                 }
                 if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
@@ -3296,6 +3330,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(request) = self.pm_queues.take_window_reply(handle, output.len())? {
                     return match request {
+                        pm_queue::WindowReply::SyncPaintScope =>
+                            self.pm_queues.read_paint_scope(handle, output),
                         pm_queue::WindowReply::DamageRegionPage(first) =>
                             self.pm_queues.read_damage_region(handle, first, output),
                         pm_queue::WindowReply::PaintDamage(window) => {
@@ -7686,6 +7722,89 @@ mod tests {
     }
 
     #[test]
+    fn pm_invalidation_upload_returns_sync_scope_after_the_complete_region() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(owner, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(owner, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let target = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        export.windows.position_pm(target, [0, 0, 520, 20], true, false, 0).unwrap();
+        export.windows.set_pm_data(40, target, -2, 4, 0x8200_0000).unwrap();
+        export.windows.validate_pm(target, false).unwrap();
+        let start = pm_queue::window_request(0, 260, pm_queue::BEGIN_INVALIDATE_REGION, target);
+        let pack = |range: core::ops::Range<i32>| {
+            let mut chunk = pm_queue::REGION_CHUNK.to_vec();
+            for index in range {
+                for coordinate in [index * 2, 0, index * 2 + 1, 20] {
+                    chunk.extend_from_slice(&coordinate.to_le_bytes());
+                }
+            }
+            chunk
+        };
+        let first = pack(0..250);
+        let overlap = pack(249..259);
+        let last = pack(250..260);
+        export.write(owner, 0, &start).unwrap();
+        assert_eq!(export.write(owner, 12, &first), Ok(first.len()));
+        assert_eq!(export.write(owner, 12 + first.len() as u64, &overlap), Err(EINVAL));
+        assert_eq!(export.windows.pm_damage(target), Ok(None));
+        export.write(owner, 0, &start).unwrap();
+        assert_eq!(export.write(owner, 12, &first), Ok(first.len()));
+        assert_eq!(export.windows.pm_damage(target), Ok(None));
+        assert_eq!(export.write(owner, 12 + first.len() as u64, &last), Ok(last.len()));
+        assert_eq!(export.windows.pm_damage_rectangles(target).unwrap().len(), 260);
+        let mut scope = [0; pm_queue::WINDOW_SCOPE_BYTES];
+        assert_eq!(export.read(owner, 0, &mut scope[..4]), Err(EINVAL));
+        assert_eq!(export.read(owner, 0, &mut scope), Ok(scope.len()));
+        let records = scope.as_chunks::<4>().0;
+        assert_eq!(u32::from_le_bytes(records[0]), 1);
+        assert_eq!(u32::from_le_bytes(records[1]), target);
+        let ready = pm_queue::window_request(0, 0, pm_queue::SYNC_PAINT_READY, target);
+        export.write(owner, 0, &ready).unwrap();
+        export.read(owner, 0, &mut field).unwrap();
+        assert_eq!(u32::from_le_bytes(field), 1);
+        export.windows.validate_pm(target, false).unwrap();
+        export.write(owner, 0, &ready).unwrap();
+        export.read(owner, 0, &mut field).unwrap();
+        assert_eq!(u32::from_le_bytes(field), 0);
+    }
+
+    #[test]
+    fn pm_invalidation_marks_foreign_sync_windows_without_dispatching_them() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let caller = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        let receiver = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        let mut field = [0; 4];
+        for (fd, thread) in [(caller, 8), (receiver, 9)] {
+            export.write(fd, 0, &pm_queue::bind(thread, 3)).unwrap();
+            export.read(fd, 0, &mut field).unwrap();
+        }
+        let receiver_queue = u32::from_le_bytes(field);
+        let target = export.windows.reserve_pm(40, receiver_queue, 1, 0).unwrap();
+        export.windows.position_pm(target, [200, 30, 50, 20], true, false, 0).unwrap();
+        export.windows.set_pm_data(40, target, -2, 4, 0x8200_0000).unwrap();
+        for (hwnd, children) in [(target, 0), (1, 1)] {
+            export.windows.validate_pm(target, false).unwrap();
+            let start = pm_queue::window_request(children, pm_queue::WHOLE_UPDATE_REGION, pm_queue::BEGIN_INVALIDATE_REGION, hwnd);
+            export.write(caller, 0, &start).unwrap();
+            let mut scope = [0; pm_queue::WINDOW_SCOPE_BYTES];
+            assert_eq!(export.read(caller, 0, &mut scope), Ok(scope.len()));
+            assert_eq!(scope, [0; pm_queue::WINDOW_SCOPE_BYTES]);
+            assert_eq!(export.windows.pm_damage(target), Ok(Some([0, 0, 50, 20])));
+        }
+    }
+
+    #[test]
     fn pm_validation_upload_changes_damage_only_after_the_complete_valid_region() {
         let visible = Cell::new((0, 0));
         let enabled = Cell::new(false);
@@ -7702,7 +7821,7 @@ mod tests {
         export.windows.invalidate_pm(target, None, false).unwrap();
         let start = pm_queue::window_request(0, 260, pm_queue::BEGIN_VALIDATE_REGION, target);
         let pack = |range: core::ops::Range<i32>| {
-            let mut chunk = pm_queue::VALIDATE_REGION_CHUNK.to_vec();
+            let mut chunk = pm_queue::REGION_CHUNK.to_vec();
             for index in range {
                 for coordinate in [index * 2, 0, index * 2 + 1, 20] {
                     chunk.extend_from_slice(&coordinate.to_le_bytes());

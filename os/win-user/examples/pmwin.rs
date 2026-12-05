@@ -298,6 +298,14 @@ pub extern "C" fn WININVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option
     unsafe { (DCPU32_PMWIN_QUEUE.invalidate_rect)(thread, hwnd, rect, children) }
 }
 
+#[link_section = ".text.os2.48"]
+#[no_mangle]
+pub extern "C" fn WININVALIDATEREGION(
+    thread: &mut Thread<'_>, hwnd: u32, region: Option<&dcpu32_gpi::region::RegionHandle>, children: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.invalidate_region)(thread, hwnd, region, children) }
+}
+
 #[link_section = ".text.os2.49"]
 #[no_mangle]
 pub extern "C" fn WINVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option<&RectL>, children: u32) -> u32 {

@@ -97,7 +97,10 @@ pub const WINDOW_UPDATE_SCOPE: u32 = 85;
 pub const WINDOW_UPDATE_TARGET: u32 = 86;
 pub const QUERY_UPDATE_REGION: u32 = 87;
 pub const BEGIN_VALIDATE_REGION: u32 = 88;
-pub const VALIDATE_REGION_CHUNK: [u8; 8] = select(0, 0, 89);
+pub const REGION_CHUNK: [u8; 8] = select(0, 0, 89);
+pub const BEGIN_INVALIDATE_REGION: u32 = 90;
+pub const SYNC_PAINT_READY: u32 = 91;
+pub const WHOLE_UPDATE_REGION: u16 = u16::MAX;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
 pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const PAINT_RECTANGLE_BYTES: usize = 8;
@@ -384,6 +387,7 @@ pub(super) enum WindowReply {
     ClassName(u32),
     DestroyScope(u32),
     UpdateScope(u32),
+    SyncPaintScope,
     PaintDamage(u32),
     DamageRegionPage(usize),
     WindowTextChunk { token: u32, offset: usize, length: usize },
@@ -398,7 +402,7 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
-            Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_)) => WINDOW_SCOPE_BYTES,
+            Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_) | WindowReply::SyncPaintScope) => WINDOW_SCOPE_BYTES,
             Self::Window(WindowReply::PaintDamage(_)) => 4,
             Self::Window(WindowReply::DamageRegionPage(_)) => UPDATE_REGION_HEADER,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
@@ -520,16 +524,18 @@ impl<const BYTES: usize> Drop for RecordUpload<BYTES> {
     }
 }
 
-pub(super) struct ValidationUpload {
+pub(super) struct RegionUpload {
     pub window: u32,
     pub children: bool,
+    pub invalidate: bool,
     pub rectangles: RecordUpload<UPDATE_REGION_RECTANGLE>,
 }
 
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
     position_uploads: [Option<RecordUpload<POSITION_FIELDS_BYTES>>; QUEUES],
-    validation_uploads: [Option<ValidationUpload>; QUEUES],
+    region_uploads: [Option<RegionUpload>; QUEUES],
+    paint_scopes: [Option<RecordUpload<4>>; QUEUES],
     damage_regions: [Option<crate::session_windows::PmDamage>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
@@ -544,7 +550,8 @@ impl Queues {
     pub const fn new() -> Self {
         Self { queues: [None; QUEUES], position_uploads: [const { None }; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
             damage_regions: [const { None }; QUEUES],
-            validation_uploads: [const { None }; QUEUES],
+            region_uploads: [const { None }; QUEUES],
+            paint_scopes: [const { None }; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: HMQ_CURRENT, last_sequence: 0 }
@@ -569,7 +576,8 @@ impl Queues {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
             self.position_uploads[index] = None;
-            self.validation_uploads[index] = None;
+            self.region_uploads[index] = None;
+            self.paint_scopes[index] = None;
             self.damage_regions[index] = None;
             self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
@@ -684,25 +692,25 @@ impl Queues {
         }
     }
 
-    pub fn begin_region_validation(
-        &mut self, handle: u32, window: u32, children: bool, count: usize,
+    pub fn begin_region_upload(
+        &mut self, handle: u32, window: u32, children: bool, invalidate: bool, count: usize,
         allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
     ) -> Result<(), u32> {
         self.owner_for_window_request(handle)?;
         let index = self.index(handle)?;
-        self.validation_uploads[index] = None;
+        self.region_uploads[index] = None;
         if count == 0 { return Ok(()); }
         let storage = allocate.ok_or(crate::ENOSPC)?(count * UPDATE_REGION_RECTANGLE)?;
-        self.validation_uploads[index] = Some(ValidationUpload {
-            window, children, rectangles: RecordUpload { storage, received: 0 },
+        self.region_uploads[index] = Some(RegionUpload {
+            window, children, invalidate, rectangles: RecordUpload { storage, received: 0 },
         });
         Ok(())
     }
 
-    pub fn append_validation(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<ValidationUpload>, u32> {
+    pub fn append_region(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<RegionUpload>, u32> {
         self.owner_for_window_request(handle)?;
         let index = self.index(handle)?;
-        let slot = &mut self.validation_uploads[index];
+        let slot = &mut self.region_uploads[index];
         match slot.as_mut().ok_or(ENOENT)?.rectangles.append(bytes) {
             Ok(true) => Ok(slot.take()),
             Ok(false) => Ok(None),
@@ -842,6 +850,41 @@ impl Queues {
         if capacity < reply.size() { return Err(EINVAL); }
         queue.reply = None;
         Ok(Some(request))
+    }
+
+    pub fn allocate_paint_scope(
+        allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
+    ) -> Result<RecordUpload<4>, u32> {
+        let storage = allocate.ok_or(crate::ENOSPC)?(WINDOW_SCOPE_BYTES)?;
+        Ok(RecordUpload { storage, received: 0 })
+    }
+
+    pub fn set_paint_scope(
+        &mut self, handle: u32, scope: Option<RecordUpload<4>>, targets: impl Iterator<Item = u32>,
+    ) {
+        let slot = self.index(handle).unwrap();
+        self.paint_scopes[slot] = scope.map(|scope| {
+            let mut count = 0usize;
+            for window in targets.take(crate::session_windows::USER_SESSION_WINDOW_LIMIT) {
+                scope.storage.write(4 + count * 4, &window.to_le_bytes());
+                count += 1;
+            }
+            scope.storage.write(0, &(count as u32).to_le_bytes());
+            scope.storage.zero(4 + count * 4, WINDOW_SCOPE_BYTES);
+            scope
+        });
+        self.set_window_reply(handle, WindowReply::SyncPaintScope);
+    }
+
+    pub fn read_paint_scope(&mut self, handle: u32, output: &mut [u8]) -> Result<usize, u32> {
+        let index = self.index(handle)?;
+        let output = output.get_mut(..WINDOW_SCOPE_BYTES).ok_or(EINVAL)?;
+        if let Some(scope) = self.paint_scopes[index].take() {
+            scope.storage.read(0, output);
+        } else {
+            output.fill(0);
+        }
+        Ok(output.len())
     }
 
     pub fn begin_damage_region(&mut self, handle: u32, damage: crate::session_windows::PmDamage) -> Result<(), u32> {

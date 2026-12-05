@@ -1234,6 +1234,32 @@ pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds:
     u32::from(write_record(fd, &wire::invalidate(hwnd, rect, children != 0)).is_ok())
 }
 
+pub(super) extern "C" fn invalidate_region(
+    thread: &mut Thread<'_>, hwnd: u32, source: Option<&dcpu32_gpi::region::RegionHandle>, children: u32,
+) -> u32 {
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let region = match source.map(|source| source.window_region()).transpose() {
+        Ok(region) => region,
+        Err(_) => return 0,
+    };
+    let count = region.as_ref().map_or(wire::WHOLE_UPDATE_REGION, |region| region.rectangles().count() as u16);
+    let request = wire::window_request(u16::from(children != 0), count, wire::BEGIN_INVALIDATE_REGION, session_window(hwnd));
+    if write_record(queue.1, &request).is_err()
+        || region.as_ref().is_some_and(|region| write_region(queue.1, region).is_err())
+    {
+        return 0;
+    }
+    let Some((windows, count)) = read_window_scope(queue.1) else { return 0; };
+    for &window in &windows[..count] {
+        if queue_descriptor(thread) != Some(queue) { break; }
+        let request = wire::window_request(0, 0, wire::SYNC_PAINT_READY, window);
+        if queue_reply(queue.1, &request) == Some(1) {
+            super::send_window(thread, window, wire::WM_PAINT, 0, 0);
+        }
+    }
+    1
+}
+
 pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
     let hwnd = session_window(hwnd);
@@ -1255,13 +1281,13 @@ pub(super) extern "C" fn validate_region(
         wire::BEGIN_VALIDATE_REGION, session_window(hwnd),
     );
     if write_record(fd, &request).is_err() { return 0; }
-    u32::from(write_validation_region(fd, &region).is_ok())
+    u32::from(write_region(fd, &region).is_ok())
 }
 
-fn write_validation_region(fd: i32, region: &dcpu32_gpi::region::Region) -> Result<(), u32> {
-    const HEADER: usize = wire::VALIDATE_REGION_CHUNK.len();
+fn write_region(fd: i32, region: &dcpu32_gpi::region::Region) -> Result<(), u32> {
+    const HEADER: usize = wire::REGION_CHUNK.len();
     let mut buffer = [0; wire::UPDATE_REGION_PAGE];
-    buffer[..HEADER].copy_from_slice(&wire::VALIDATE_REGION_CHUNK);
+    buffer[..HEADER].copy_from_slice(&wire::REGION_CHUNK);
     let mut used = HEADER;
     for rect in region.rectangles() {
         if used + wire::UPDATE_REGION_RECTANGLE > buffer.len() {
