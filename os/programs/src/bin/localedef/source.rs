@@ -13,6 +13,7 @@ const CATEGORIES: &[&[u8]] = &[COLLATE_CATEGORY, CTYPE_CATEGORY, MESSAGE_CATEGOR
 
 pub(super) enum Definition {
     Copy(Vec<u8>),
+    Compiled(&'static [u8]),
     Ctype(ctype_source::Definition),
     Collate(collate_source::Definition),
     Messages(Vec<u8>, Vec<u8>),

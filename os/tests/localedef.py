@@ -45,6 +45,14 @@ LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xc0=]]' /collation-cp1251-words
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
+LOCPATH=/fixtures localedef -i /copy-compiled /tmp/custom
+LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
+LOCPATH=/shadow:/fixtures localedef -f CP1251 -i /copy-compiled-cp1251 /tmp/custom
+LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
+if LOCPATH=/fixtures localedef -i /copy-compiled-corrupt /tmp/custom; then exit 140; fi
+if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-ctype /tmp/classes-copy; then exit 141; fi
+if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-untagged /tmp/custom; then exit 142; fi
+LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -i /responses /tmp/custom
 LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
 localedef -i /number /tmp/custom
@@ -187,6 +195,15 @@ S
 \xc0
 A
 a
+yesexpr="^[oO]"
+noexpr="^[nN]"
+yesexpr="^[\xc4\xe4]"
+noexpr="^[\xcd\xed]"
+localedef: /copy-compiled-corrupt: invalid or incompatible copied locale record
+localedef: /copy-compiled-ctype: invalid or incompatible copied locale record
+localedef: /copy-compiled-untagged: copied locale category lacks encoding information
+yesexpr="^[\xc4\xe4]"
+noexpr="^[\xcd\xed]"
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -233,7 +250,7 @@ d_fmt="%d \xff\xed\xe2 %Y"
 decimal_point=":"
 yesexpr="^[\xc4\xe4]"
 localedef: /copy-cycle: cycle in copied locale sources
-localedef: /copy-missing: copied locale source not found
+localedef: /copy-missing: copied locale source or category not found
 localedef: /copy-incomplete: copied locale lacks the requested category
 localedef: /copy-mixed: copy must be the only locale category keyword
 decimal_point=":"
@@ -290,7 +307,8 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "i18n", "i18n/locales", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
+        for folder in ("bin", "i18n", "i18n/locales", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
+                       "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -547,6 +565,16 @@ echo ifs-characters-ok
             b"LOCPATH=/tmp\ncase \xc1 in [[:CyrTest:]]) echo shell-class-ok;; *) exit 110;; esac\n"
             b"for name in /named/[[:CyrTest:]]; do case $name in /named/Q) echo shell-glob-ok;; *) exit 111;; esac; done\n"
             b"value=Qsuffix\ncase ${value#[[:CyrTest:]]} in suffix) echo shell-parameter-ok;; *) exit 112;; esac\n")
+        add("copy-compiled", b'LC_MESSAGES\ncopy "readonly"\nEND LC_MESSAGES\n')
+        add("copy-compiled-cp1251", b'LC_MESSAGES\ncopy "compiled-cp1251"\nEND LC_MESSAGES\n')
+        add("copy-compiled-corrupt", b'LC_MESSAGES\ncopy "corrupt"\nEND LC_MESSAGES\n')
+        add("copy-compiled-ctype", b'LC_CTYPE\ncopy "readonly"\nEND LC_CTYPE\n')
+        add("copy-compiled-untagged", b'LC_MESSAGES\ncopy "compiled-untagged"\nEND LC_MESSAGES\n')
+        cp1251_messages = b"DCPU32-LOCALE\x01M^[\xc4\xe4]\0^[\xcd\xed]\0"
+        add("fixtures/compiled-cp1251/LC_MESSAGES", cp1251_messages)
+        add("fixtures/compiled-untagged/LC_MESSAGES", cp1251_messages)
+        add("fixtures/compiled-cp1251/LC_CTYPE", b"DCPU32-LOCALE\x01WWINDOWS-1251\0" + pack("<i", 1))
+        add("shadow/compiled-cp1251/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0" + pack("<i", 1))
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
         add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
@@ -557,7 +585,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "1150000000", "--ram-mib", "16",
+            [emulator, "run", image, "1320000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

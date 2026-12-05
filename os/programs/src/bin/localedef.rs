@@ -103,9 +103,17 @@ fn run(start: &Startup<'_>) -> i32 {
             &[]
         };
         let mut records = Vec::new();
-        let search = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
+        let source_path = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
+        let installed_path = start.environment_value(c"LOCPATH").map(CStr::to_bytes).unwrap_or_default();
         for (category, definition) in definitions {
-            let definition = copy_source::resolve(category, definition, symbols, codeset, search)?;
+            let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path)?;
+            if let source::Definition::Compiled(bytes) = definition {
+                if category == CTYPE_CATEGORY && !widths.is_empty() {
+                    return Err(b"copy a locale source to apply new character widths".as_slice());
+                }
+                records.push((category, bytes.to_vec()));
+                continue;
+            }
             let (category, bytes) = compile(definition, codeset, widths, &mut buffer)?;
             records.push((category, bytes.to_vec()));
         }
@@ -134,7 +142,7 @@ fn compile<'a>(
 ) -> Result<(&'static [u8], &'a [u8]), &'static [u8]> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
-        source::Definition::Copy(_) => unreachable!("copy resolved before compilation"),
+        source::Definition::Copy(_) | source::Definition::Compiled(_) => unreachable!("copy resolved before compilation"),
         source::Definition::Ctype(data) => {
             let named = data.named.iter().map(|(name, members)| (name.as_slice(), members.iter().copied()));
             let record = write_class_record(codeset, widths, data.entries.into_iter(),

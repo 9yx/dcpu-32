@@ -644,6 +644,21 @@ fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
     if matches!(builtin, Builtin::Russian) { &RUSSIAN_COLLATION } else { &BYTE_COLLATION }
 }
 
+/// Read a compiled category whose byte representation matches the selected charmap.
+pub fn copy_installed_locale_record(
+    name: &[u8], category: &[u8], search: &[u8], codeset: crate::encoding::conversion::LocaleCodeset,
+) -> Result<Option<&'static [u8]>, u32> {
+    if !locale_data::valid_name(name) {
+        return Err(EINVAL);
+    }
+    let category = match category {
+        locale_data::CTYPE_CATEGORY | locale_data::collation::COLLATE_CATEGORY | locale_data::TIME_CATEGORY
+        | locale_data::MESSAGE_CATEGORY | locale_data::NUMERIC_CATEGORY | locale_data::MONETARY_CATEGORY => category,
+        _ => return Err(EINVAL),
+    };
+    installed::copy_record(name, category, search, codeset)
+}
+
 pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {
     collation_named(name.to_bytes(), None)
 }

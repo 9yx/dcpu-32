@@ -2,20 +2,27 @@
 
 use alloc::{collections::BTreeSet, vec::Vec};
 use dcpu32_programs::io::input;
-use dcpu32_user::{ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset};
+use dcpu32_user::{ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset, ffi::copy_installed_locale_record};
 
 use super::{charmap_file::Symbols, read_source, source::{self, Definition}};
 
 pub(super) fn resolve(
     category: &[u8], mut definition: Definition, symbols: Option<&Symbols>, codeset: LocaleCodeset,
-    search: &[u8],
+    source_path: &[u8], installed_path: &[u8],
 ) -> Result<Definition, &'static [u8]> {
     let mut visited = BTreeSet::new();
     while let Definition::Copy(name) = definition {
         if visited.contains(&name) {
             return Err(b"cycle in copied locale sources");
         }
-        let text = load(&name, search)?;
+        let Some(text) = load(&name, source_path)? else {
+            return match copy_installed_locale_record(&name, category, installed_path, codeset) {
+                Ok(Some(bytes)) => Ok(Definition::Compiled(bytes)),
+                Ok(None) => Err(b"copied locale source or category not found"),
+                Err(ENOENT | ENOTDIR) => Err(b"copied locale category lacks encoding information"),
+                Err(_) => Err(b"invalid or incompatible copied locale record"),
+            };
+        };
         visited.insert(name);
         let mut definitions = source::parse(&text, symbols, codeset, Some(category))?;
         definition = definitions.pop().ok_or(b"copied locale lacks the requested category".as_slice())?.1;
@@ -23,7 +30,7 @@ pub(super) fn resolve(
     Ok(definition)
 }
 
-fn load(name: &[u8], search: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+fn load(name: &[u8], search: &[u8]) -> Result<Option<Vec<u8>>, &'static [u8]> {
     let directories = search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
         .flat_map(|root| [(root, b"/locales/".as_slice()), (root, b"/".as_slice())])
         .chain(core::iter::once((b"/usr/share/i18n/locales".as_slice(), b"/".as_slice())));
@@ -37,10 +44,10 @@ fn load(name: &[u8], search: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
         path.extend_from_slice(separator);
         path.extend_from_slice(name);
         match input(&path, read_source) {
-            Ok(data) => return Ok(data),
+            Ok(data) => return Ok(Some(data)),
             Err(ENOENT | ENOTDIR) => continue,
             Err(_) => return Err(b"cannot read copied locale source"),
         }
     }
-    Err(b"copied locale source not found")
+    Ok(None)
 }

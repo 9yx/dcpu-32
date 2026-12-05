@@ -229,6 +229,57 @@ fn encode_time<'a>(
     Some(fields)
 }
 
+pub(super) fn copy_record(
+    name: &[u8], category: &[u8], search: &[u8], codeset: crate::encoding::conversion::LocaleCodeset,
+) -> Result<Option<&'static [u8]>, u32> {
+    let ctype_codeset = |bytes: &[u8]| read_class_record(bytes).map(|classes| classes.codeset)
+        .or_else(|| read_width_record(bytes).map(|widths| widths.codeset));
+    let valid = |bytes: &[u8]| match category {
+        CTYPE_CATEGORY => ctype_codeset(bytes).is_some(),
+        COLLATE_CATEGORY => read_collation(bytes).is_some(),
+        TIME_CATEGORY => read_time_record(bytes).is_some(),
+        MESSAGE_CATEGORY => Messages::from_record(bytes).is_some(),
+        NUMERIC_CATEGORY => Numeric::from_record(bytes).is_some(),
+        MONETARY_CATEGORY => Monetary::from_record(bytes).is_some(),
+        _ => false,
+    };
+    let Some((bytes, root)) = find(name, category, Some(search), valid, |record| {
+        Ok(unsafe { payload(record) })
+    })? else {
+        return Ok(None);
+    };
+    let ascii = |text: &CStr| text.to_bytes().is_ascii();
+    let (encoding, portable) = match category {
+        CTYPE_CATEGORY => (ctype_codeset(bytes), false),
+        COLLATE_CATEGORY => (read_collation(bytes).map(|record| record.codeset()), false),
+        TIME_CATEGORY => (read_time_record(bytes).map(|record| record.codeset), false),
+        MESSAGE_CATEGORY => (None, Messages::from_record(bytes).is_some_and(|messages| {
+            ascii(messages.yes) && ascii(messages.no)
+        })),
+        NUMERIC_CATEGORY => (None, Numeric::from_record(bytes).is_some_and(|numeric| {
+            ascii(numeric.radix) && ascii(numeric.thousands)
+                && numeric.separator.is_none_or(|scalar| scalar.is_ascii())
+        })),
+        MONETARY_CATEGORY => (None, Monetary::from_record(bytes).is_some_and(|money| {
+            [money.international, money.currency, money.radix, money.thousands, money.positive, money.negative]
+                .into_iter().all(ascii)
+        })),
+        _ => return Err(EINVAL),
+    };
+    if portable {
+        return Ok(Some(bytes));
+    }
+    let source_codeset = match encoding {
+        Some(encoding) => encoding,
+        None => load(root, name, CTYPE_CATEGORY, &|bytes| ctype_codeset(bytes).is_some(),
+            &|record| ctype_codeset(unsafe { payload(record) }).ok_or(EINVAL))?,
+    };
+    if source_codeset.name() != codeset.name() {
+        return Err(EINVAL);
+    }
+    Ok(Some(bytes))
+}
+
 fn lookup<T>(
     name: &[u8], category: &[u8], valid: impl Fn(&[u8]) -> bool,
     access: impl Fn(*mut Record) -> Result<T, u32>,
@@ -240,6 +291,13 @@ fn lookup_at<T>(
     name: &[u8], category: &[u8], search: Option<&[u8]>, valid: impl Fn(&[u8]) -> bool,
     access: impl Fn(*mut Record) -> Result<T, u32>,
 ) -> Result<Option<T>, u32> {
+    find(name, category, search, valid, access).map(|found| found.map(|(data, _)| data))
+}
+
+fn find<'a, T>(
+    name: &[u8], category: &[u8], search: Option<&'a [u8]>, valid: impl Fn(&[u8]) -> bool,
+    access: impl Fn(*mut Record) -> Result<T, u32>,
+) -> Result<Option<(T, &'a [u8])>, u32> {
     let search = search.unwrap_or_else(|| {
         let variable = unsafe { super::super::getenv(c"LOCPATH".as_ptr()) };
         if variable.is_null() { b"" } else { unsafe { CStr::from_ptr(variable) }.to_bytes() }
@@ -249,7 +307,7 @@ fn lookup_at<T>(
         .chain(core::iter::once(DIRECTORY))
     {
         match load(root, name, category, &valid, &access) {
-            Ok(data) => return Ok(Some(data)),
+            Ok(data) => return Ok(Some((data, root))),
             Err(ENOENT | ENOTDIR) => (),
             Err(error) => return Err(error),
         }

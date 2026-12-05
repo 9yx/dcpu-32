@@ -481,6 +481,10 @@ impl<'a> CollationRecord<'a> {
         Ordering::Equal
     }
 
+    pub fn codeset(self) -> LocaleCodeset {
+        self.codeset
+    }
+
     pub fn compare_bytes(self, left: &[u8], right: &[u8]) -> Ordering {
         if self.flags.is_empty() { return left.cmp(right); }
         self.compare(Bytes { codeset: self.codeset, input: left }, Bytes { codeset: self.codeset, input: right })
