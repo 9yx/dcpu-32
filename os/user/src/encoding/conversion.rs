@@ -4,12 +4,16 @@ use core::{mem::MaybeUninit, slice};
 
 use crate::{encoding::encode_wide, E2BIG, EILSEQ, EINVAL};
 
+mod single_byte;
+use single_byte::{SingleByte, CP866, ISO_8859_5, KOI8_R, WINDOWS_1251};
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Utf8,
     Utf16(ByteOrder),
     Latin1,
     Ascii,
+    SingleByte(&'static SingleByte),
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +61,10 @@ const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"ASCII", b"US-ASCII"], Encoding::Ascii),
     (&[b"UTF-16LE", b"UTF16LE"], Encoding::Utf16(ByteOrder::Little)),
     (&[b"UTF-16BE", b"UTF16BE"], Encoding::Utf16(ByteOrder::Big)),
+    (&[b"WINDOWS-1251", b"CP1251"], Encoding::SingleByte(&WINDOWS_1251)),
+    (&[b"KOI8-R", b"KOI8R", b"CSKOI8R"], Encoding::SingleByte(&KOI8_R)),
+    (&[b"CP866", b"IBM866", b"866", b"CSIBM866"], Encoding::SingleByte(&CP866)),
+    (&[b"ISO-8859-5", b"ISO8859-5", b"CYRILLIC", b"ISO-IR-144", b"CSISOLATINCYRILLIC"], Encoding::SingleByte(&ISO_8859_5)),
 ];
 
 pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
@@ -100,6 +108,7 @@ impl Encoding {
             Self::Utf16(order) => order.decode(input),
             Self::Ascii if !first.is_ascii() => Err(DecodeError::Illegal(1)),
             Self::Latin1 | Self::Ascii => Ok((char::from(first), 1)),
+            Self::SingleByte(table) => table.decode(first).map(|ch| (ch, 1)).ok_or(DecodeError::Illegal(1)),
             Self::Utf8 => decode_utf8(input),
         }
     }
@@ -116,6 +125,7 @@ impl Encoding {
                 return Some(&buffer[..units.len() * 2]);
             }
             Self::Latin1 => buffer[0] = encode_wide(ch as i32)?,
+            Self::SingleByte(table) => buffer[0] = table.encode(ch)?,
             Self::Ascii if ch.is_ascii() => buffer[0] = ch as u8,
             Self::Ascii => return None,
         }

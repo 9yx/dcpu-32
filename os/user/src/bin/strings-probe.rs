@@ -765,6 +765,21 @@ fn iconv_conversions() {
         assert_eq!(errno.read(), EBADF as i32);
         assert_eq!(iconv_close(to_latin1), 0);
 
+        let windows = iconv_open(c"UTF-8".as_ptr(), c"windows-1251".as_ptr());
+        assert_ne!(windows as usize, usize::MAX);
+        assert_eq!(convert(windows, b"A\xa8\x98B", &mut output[..2]), (usize::MAX, 1, 1));
+        assert_eq!(errno.read(), E2BIG as i32);
+        assert_eq!(convert(windows, b"\xa8\x98B", &mut output), (usize::MAX, 1, 2));
+        assert_eq!(errno.read(), EILSEQ as i32);
+        assert_eq!(&output[..2], "Ё".as_bytes());
+        assert_eq!(iconv_close(windows), 0);
+
+        let dos = iconv_open(c"IBM866".as_ptr(), c"UTF-8".as_ptr());
+        assert_ne!(dos as usize, usize::MAX);
+        assert_eq!(convert(dos, "Ё😀".as_bytes(), &mut output), (1, 6, 2));
+        assert_eq!(&output[..2], b"\xf0?");
+        assert_eq!(iconv_close(dos), 0);
+
         let discard = iconv_open(c"ASCII//NON_IDENTICAL_DISCARD".as_ptr(), c"UTF-8".as_ptr());
         assert_eq!(convert(discard, "é€".as_bytes(), &mut []), (2, 5, 0));
         assert_eq!(convert(discard, b"\xffx", &mut output), (usize::MAX, 0, 0));
