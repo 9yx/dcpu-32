@@ -54,6 +54,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_update_rect: window::query_update_rect,
     query_update_region: window::query_update_region,
     exclude_update_region: window::exclude_update_region,
+    lock_window_update: window::lock_window_update,
     update_window: window::update_window,
     begin_paint: window::begin_paint,
     end_paint: window::end_paint,

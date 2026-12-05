@@ -1401,10 +1401,20 @@ pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u3
     u32::from(painted)
 }
 
-fn take_damage_region(fd: i32, hwnd: u32) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
+pub(super) extern "C" fn lock_window_update(thread: &mut Thread<'_>, desktop: u32, hwnd: u32) -> u32 {
+    if session_window(desktop) != HWND_DESKTOP { return 0; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let record = wire::window_relation(wire::LOCK_WINDOW_UPDATE, session_window(hwnd), queue.0);
+    let result = write_record(call, &record).and_then(|()| super::await_send(thread, Some(queue), call));
+    let _ = close(call);
+    result.unwrap_or_default()
+}
+
+fn take_damage_region(fd: i32, hwnd: u32, empty_bounds: &mut Option<RectL>) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
     // Reserve storage before asking the service to take the window's damage.
     let mut region = empty_region_storage()?;
-    read_paint_region(fd, hwnd, &mut region)?;
+    read_paint_region(fd, hwnd, &mut region, empty_bounds)?;
     Some(region)
 }
 
@@ -1423,7 +1433,9 @@ fn empty_region_storage() -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region
     }
 }
 
-fn read_paint_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region) -> Option<()> {
+fn read_paint_region(
+    fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region, empty_bounds: &mut Option<RectL>,
+) -> Option<()> {
     use dcpu32_gpi::Rect;
 
     write_record(fd, &wire::window_request(0, 0, wire::TAKE_DAMAGE, hwnd)).ok()?;
@@ -1436,6 +1448,14 @@ fn read_paint_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region
         }
     };
     let (header, bytes) = reply.get(..length)?.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*header) == wire::PAINT_LOCKED {
+        let (coordinates, tail) = bytes.as_chunks::<4>();
+        let [x, y] = coordinates else { return None; };
+        if !tail.is_empty() { return None; }
+        let (x, y) = (i32::from_le_bytes(*x), i32::from_le_bytes(*y));
+        *empty_bounds = Some(RectL::new(x, y, x, y));
+        return Some(());
+    }
     let (records, tail) = bytes.as_chunks::<{wire::PAINT_RECTANGLE_BYTES}>();
     if !tail.is_empty() || u32::from_le_bytes(*header) as usize != records.len() {
         return None;
@@ -1464,11 +1484,12 @@ pub(super) extern "C" fn begin_paint(
         return 0;
     }
     let Some(colors) = system_colors() else { return 0; };
-    let Some(bounds) = paint.begin_region(queue, hwnd, || take_damage_region(fd, hwnd)) else {
+    let mut empty_bounds = None;
+    let Some(bounds) = paint.begin_region(queue, hwnd, || take_damage_region(fd, hwnd, &mut empty_bounds)) else {
         return 0;
     };
     paint.presentation_space().set_system_colors(colors);
-    if let Some(output) = output { *output = bounds; }
+    if let Some(output) = output { *output = empty_bounds.unwrap_or(bounds); }
     1
 }
 

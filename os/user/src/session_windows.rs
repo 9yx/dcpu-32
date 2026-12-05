@@ -392,6 +392,14 @@ struct PmFocusChange {
 }
 
 #[derive(Clone, Copy)]
+struct PmUpdateLock {
+    process: u32,
+    queue: u32,
+    window: u32,
+    screen: [i32; 2],
+}
+
+#[derive(Clone, Copy)]
 struct PmWindowLock {
     hwnd: u32,
     process: u32,
@@ -536,6 +544,7 @@ pub(crate) struct SessionWindows {
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
     pm_root_enabled: [bool; 2],
     pm_root_visible: [bool; 2],
+    pm_update_lock: Option<PmUpdateLock>,
     pm_focus: u32,
     pm_paint_generation: u64,
     pm_focus_change: Option<PmFocusChange>,
@@ -559,6 +568,7 @@ impl SessionWindows {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
             pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
+            pm_update_lock: None,
             pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
             pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
@@ -1019,6 +1029,45 @@ impl SessionWindows {
         }
     }
 
+    pub(crate) fn pm_update_lock_available(&self, queue: u32) -> bool {
+        self.pm_update_lock.is_none_or(|lock| lock.queue == queue)
+    }
+
+    pub(crate) fn pm_output_locked(&self, window: u32) -> bool {
+        self.pm_update_lock.is_some_and(|lock| self.pm_in_subtree(lock.window, window))
+    }
+
+    pub(crate) fn pm_locked_paint_origin(&self, window: u32) -> Option<[i32; 2]> {
+        self.pm_output_locked(window).then(|| {
+            self.pm_origin(window).unwrap().map(|coord| {
+                (-coord).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            })
+        })
+    }
+
+    pub(crate) fn lock_pm_update(
+        &mut self, process: u32, queue: u32, window: u32, screen: [i32; 2],
+    ) -> Result<(), u32> {
+        if window != 0 && !self.pm_in_subtree(1, window) {
+            return Err(ENOENT);
+        }
+        if !self.pm_update_lock_available(queue) {
+            return Err(crate::EAGAIN);
+        }
+        if window == 0 {
+            self.release_pm_update_lock();
+        } else if self.pm_update_lock.is_none() {
+            self.pm_update_lock = Some(PmUpdateLock { process, queue, window, screen });
+        }
+        Ok(())
+    }
+
+    fn release_pm_update_lock(&mut self) {
+        if let Some(lock) = self.pm_update_lock.take() {
+            self.invalidate_pm_desktop(Some(lock.screen));
+        }
+    }
+
     pub(crate) fn enable_pm_update(&mut self, hwnd: u32, enabled: bool) -> Result<bool, u32> {
         if matches!(hwnd, 1 | 2) {
             let old = core::mem::replace(&mut self.pm_root_visible[hwnd as usize - 1], enabled);
@@ -1316,13 +1365,21 @@ impl SessionWindows {
         self.pm_damage[slot].after_invalidation(added, current).map(Some)
     }
 
-    pub(crate) fn invalidate_pm_desktop(&mut self) {
+    pub(crate) fn invalidate_pm_desktop(&mut self, visible_on: Option<[i32; 2]>) {
         for slot in 0..self.windows.len() {
             let Some(window) = self.windows[slot].as_ref() else { continue; };
             let Some(pm) = window.pm else { continue; };
             let [_, _, width, height] = pm.bounds;
-            if width > 0 && height > 0 {
-                let _ = self.invalidate_pm_window(window.id | PM_HWND, [0, 0, width, height]);
+            let hwnd = window.id | PM_HWND;
+            let visible = visible_on.is_none_or(|[screen_width, screen_height]| {
+                self.pm_surface_placement(hwnd).is_some_and(|placement| {
+                    let [left, bottom, right, top] = placement.clip;
+                    left.max(0) < right.min(i64::from(screen_width))
+                        && bottom.max(0) < top.min(i64::from(screen_height))
+                })
+            });
+            if width > 0 && height > 0 && visible {
+                let _ = self.invalidate_pm_window(hwnd, [0, 0, width, height]);
             }
         }
     }
@@ -1517,6 +1574,9 @@ impl SessionWindows {
                 self.capture = None;
             }
             self.replace_lost_pm_modal();
+            if self.pm_update_lock.is_some_and(|lock| lock.window == hwnd) {
+                self.release_pm_update_lock();
+            }
         }
     }
 
@@ -1549,6 +1609,9 @@ impl SessionWindows {
 
     pub(crate) fn reset_pm_queue(&mut self, queue: u32) -> [u32; MAX_WINDOWS] {
         let scope = self.pm_queue_scope(queue);
+        if self.pm_update_lock.is_some_and(|lock| lock.queue == queue) {
+            self.release_pm_update_lock();
+        }
         if self.pm_capture().is_some_and(|(owner, _)| owner == queue) {
             self.capture = None;
         }
@@ -2661,6 +2724,9 @@ impl SessionWindows {
         if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
         self.replace_lost_pm_modal();
         self.reap_pm_locks(Some(process));
+        if self.pm_update_lock.is_some_and(|lock| lock.process == process || !self.pm_exists(lock.window)) {
+            self.release_pm_update_lock();
+        }
         for state in self.windows.iter_mut().flatten().filter_map(|window| window.dialog_recovery.as_mut()) {
             if state.caller == Some(process) {
                 state.caller = None;
@@ -2816,6 +2882,44 @@ mod tests {
         assert_eq!(windows.pm_damage(child), Ok(Some([0, 0, 15, 15])));
         windows.validate_pm_region(1, &desk, true).unwrap();
         assert_eq!(windows.pm_damage(child), Ok(None));
+    }
+
+    #[test]
+    fn pm_output_lock_preserves_window_visibility_and_repaints_on_release() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let outsider = windows.reserve_pm(11, 21, 1, 0).unwrap();
+        let hidden = windows.reserve_pm(11, 21, 1, 0).unwrap();
+        let offscreen = windows.reserve_pm(11, 21, 1, 0).unwrap();
+        let screen = [720, 348];
+        for (hwnd, x, visible) in [
+            (parent, 0, true), (child, 0, true), (outsider, -4, true),
+            (hidden, 0, false), (offscreen, screen[0], true),
+        ] {
+            windows.position_pm(hwnd, [x, 0, 40, 30], visible, false, 0).unwrap();
+        }
+        assert_eq!(windows.lock_pm_update(10, 20, parent, screen), Ok(()));
+        assert!(windows.pm_visible(child));
+        assert!(windows.pm_output_locked(parent));
+        assert!(windows.pm_output_locked(child));
+        assert!(!windows.pm_output_locked(outsider));
+        assert_eq!(windows.lock_pm_update(10, 20, outsider, screen), Ok(()));
+        assert!(!windows.pm_output_locked(outsider));
+        assert_eq!(windows.lock_pm_update(11, 21, outsider, screen), Err(crate::EAGAIN));
+        windows.invalidate_pm(child, None, false).unwrap();
+        assert_eq!(windows.pm_paint(20, child), Some(child));
+        windows.validate_pm(child, false).unwrap();
+        assert_eq!(windows.lock_pm_update(10, 20, 0, screen), Ok(()));
+        assert!(!windows.pm_output_locked(child));
+        assert_eq!(windows.pm_damage(child), Ok(Some([0, 0, 40, 30])));
+        assert_eq!(windows.pm_damage(outsider), Ok(Some([0, 0, 40, 30])));
+        assert_eq!(windows.pm_damage(hidden), Ok(None));
+        assert_eq!(windows.pm_damage(offscreen), Ok(None));
+        assert_eq!(windows.lock_pm_update(11, 21, parent, screen), Ok(()));
+        windows.reset_pm_queue(21);
+        assert!(windows.pm_update_lock_available(20));
+        assert!(!windows.pm_output_locked(parent));
     }
 
     #[test]

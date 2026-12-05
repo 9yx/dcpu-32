@@ -54,6 +54,8 @@ WinQueryUpdateRegion copies a snapshot of the pending update region into the cal
 
 WinExcludeUpdateRegion subtracts pending damage from the presentation space's clip without consuming the update region. A clean window leaves the clip as it is. A completely damaged window produces an empty clip. As with the native GPI clip-edit functions, the caller supplies a GPI region to hold the new clip.
 
+WinLockWindowUpdate suppresses drawing for the target window and its descendants while preserving their visibility. WinBeginPaint consumes pending damage with an empty clip while the lock is held. A competing message queue waits over `/dev/pmsend` and can still dispatch synchronous messages. Passing a null target releases the lock and invalidates shown windows that intersect the screen. The native call returns 1 on success.
+
 WinUpdateWindow calls WM_PAINT synchronously for windows in the caller's queue when their update region intersects the screen and their ancestors' client areas. It visits the parent first, then descendants in Z-order, and checks current damage before each call. If a parent without WS_CLIPCHILDREN still needs repainting, its descendants wait. Window procedures validate their update regions through the usual paint API.
 
 The graphics service checks the PID of the HWND owner and the bounds of the area, preserves neighboring pixels when the surface size is unchanged, and outputs the window on Hercules. A child window's surface follows the geometry and visibility of its ancestors, is clipped to their client areas, and is output in the order of its branch. Closing the window or queue deletes the surface. Buffers use four shared compositor slots, each up to 720 × 348 pixels. Automatic creation of a GPI presentation space is still open.

@@ -126,6 +126,7 @@ fn fixed_reply_len(message: SessionMessage) -> Option<usize> {
 #[derive(Clone, Copy)]
 enum State {
     ArmedClipboard(u32),
+    PmUpdateLock,
     Pending,
     Delivered,
     Answered(u32, i32),
@@ -389,6 +390,29 @@ impl<'a> SessionCalls<'a> {
         })
     }
 
+    pub(crate) fn begin_pm_update_lock(&mut self, slot: u8, source: u32, window: u32) -> Result<(), u32> {
+        let message = SessionMessage { window, ..SessionMessage::EMPTY };
+        self.begin(slot, message.into(), State::PmUpdateLock)?;
+        self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap().pm =
+            Some(PmRoute { source, target: 0 });
+        Ok(())
+    }
+
+    pub(crate) fn pending_pm_update_lock(&self, slot: u8) -> Option<(u32, u32, u32)> {
+        let sender = self.senders[usize::from(slot)]?;
+        let call = sender.invocation?;
+        matches!(call.state, State::PmUpdateLock)
+            .then_some((sender.process, call.pm?.source, call.message.header.window))
+    }
+
+    pub(crate) fn finish_pm_update_lock(&mut self, slot: u8, result: Result<(), u32>) {
+        let call = self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap();
+        call.state = match result {
+            Ok(()) => State::Answered(0, 1),
+            Err(error) => State::Answered(error, 0),
+        };
+    }
+
     pub(crate) fn pm_call_pending(&self, queue: u32) -> bool {
         self.pending_pm(queue).next().is_some()
     }
@@ -532,7 +556,7 @@ impl<'a> SessionCalls<'a> {
             return Err(EPERM);
         }
         match call.state {
-            State::Pending | State::ArmedClipboard(_) => Err(EPERM),
+            State::Pending | State::ArmedClipboard(_) | State::PmUpdateLock => Err(EPERM),
             State::Answered(..) | State::DispatchLocal => Err(EBUSY),
             State::Canceled => Err(ENOENT),
             State::Delivered => Ok(index),

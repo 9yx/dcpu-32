@@ -223,6 +223,9 @@ impl ChildLayers {
         {
             return Err(EINVAL);
         }
+        if surface.pm && windows.pm_output_locked(window) {
+            return Ok(false);
+        }
         let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
             .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
         if surface.pm {

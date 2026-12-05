@@ -2236,10 +2236,60 @@ fn check_window_surface(
         return Err(line!());
     }
     ps.select_clip_region(None).map_err(|_| line!())?;
+    check_locked_window_paint(entry, thread, hwnd, (screen_x, screen_y), &mut paint)?;
+    if validate(thread, HWND_DESKTOP, None, 1) != 1 { return Err(line!()); }
     write_all(1, marker).map_err(|_| line!())?;
     // Let the image test sample the framebuffer before the window is destroyed.
     dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
         .map_err(|_| line!())
+}
+
+#[inline(never)]
+fn check_locked_window_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hwnd: u32, (screen_x, screen_y): (i32, i32), paint: &mut Paint<'_, '_>,
+) -> Result<(), u32> {
+    let lock: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(55, b"WINLOCKWINDOWUPDATE")?) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+
+    let mut bounds = RectL::EMPTY;
+    let full = RectL::new(0, 0, 50, 60);
+    if lock(thread, 0, hwnd) != 0
+        || invalidate(thread, hwnd, None, 0) != 1
+        || begin(thread, hwnd, paint, Some(&mut bounds)) != 1 || bounds != full
+        || lock(thread, HWND_DESKTOP, hwnd) != 1 || visible(thread, hwnd) != 1
+    {
+        return Err(line!());
+    }
+    // This application obtained its clip before the lock. The 9P compositor
+    // must keep its old pixels even if that client now submits a full surface.
+    paint.presentation_space().set_foreground(-1).map_err(|_| line!())?;
+    paint.presentation_space().set_pel_at(dcpu32_gpi::Point::new(3, 59)).map_err(|_| line!())?;
+    if end(thread, paint) != 1
+        || invalidate(thread, hwnd, None, 0) != 1
+        || lock(thread, DESKTOP_WINDOW, HWND_DESKTOP) != 1
+        || begin(thread, hwnd, paint, Some(&mut bounds)) != 1
+        || bounds != RectL::new(-screen_x, -screen_y, -screen_x, -screen_y)
+        || !paint.presentation_space().clip().is_empty()
+        || end(thread, paint) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 0
+        || lock(thread, HWND_DESKTOP, 0) != 1
+        || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != full
+        || lock(thread, HWND_DESKTOP, u32::MAX) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]
