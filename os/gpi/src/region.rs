@@ -392,6 +392,36 @@ impl<'a> Gpi<'a> {
         Ok(kind)
     }
 
+    /// Exclude a window's update region from the presentation space's clip.
+    /// The destination is application-owned, as for the native clip-edit exports.
+    pub fn exclude_window_update_region(
+        &mut self, damage: &Region, whole_window: bool, destination: Option<&'a RegionHandle>, work: &mut Region,
+    ) -> GpiResult<RegionKind> {
+        if !whole_window && damage.kind() == RegionKind::Empty {
+            return self.query_clip_box().map(|(kind, _)| kind);
+        }
+        let destination = destination.ok_or(GpiError::INVALID_HANDLE)?;
+        self.validate_unselected_region(destination)?;
+        if whole_window {
+            work.0.set_rectangle(raster::Rect::default());
+        } else {
+            ClipRegion::with_region(self.state.region, |selected| {
+                if let Some(selected) = selected {
+                    work.0.load_disjoint_rects(selected.0.rectangles().iter().copied())
+                } else {
+                    work.0.set_rectangle(Rect::new(0, 0, self.width(), self.height()).into());
+                    Ok(())
+                }
+            }).map_err(region_error)?;
+            for &rect in damage.0.rectangles() {
+                work.0.exclude_rect(rect).map_err(region_error)?;
+            }
+        }
+        let kind = destination.replace_window_region(work)?;
+        self.state.region = Some(ClipRegion::Handle(destination));
+        Ok(kind)
+    }
+
     fn selected_region(&self) -> raster::Region {
         ClipRegion::with_region(self.state.region, |region| {
             region.map(|r| r.0).unwrap_or_else(|| {
@@ -585,5 +615,35 @@ impl<'a> Gpi<'a> {
             _ => RegionKind::Complex,
         };
         Ok((kind, world.unwrap_or_default()))
+    }
+}
+
+
+#[cfg(test)]
+mod update_exclusion_tests {
+    use super::{Region, RegionKind};
+    use crate::{Gpi, Point, Rect, Rgb};
+
+    #[test]
+    fn window_update_exclusion_replaces_the_clip_and_preserves_the_previous_handle() {
+        let mut pixels = [0; 24];
+        let mut ps = Gpi::new(&mut pixels, 6, 4, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+        let initial = ps.create_region(&[Rect::new(1, 0, 6, 4)]).unwrap();
+        let changed = ps.create_region(&[]).unwrap();
+        let empty = ps.create_region(&[]).unwrap();
+        let mut work = Region::EMPTY;
+        let update = Region::from_disjoint_rects([Rect::new(2, 0, 4, 4)].into_iter()).unwrap();
+
+        assert_eq!(ps.exclude_window_update_region(&Region::EMPTY, false, None, &mut work), Ok(RegionKind::Simple));
+        assert!(ps.clip_region_handle().is_none());
+        ps.select_clip_region(Some(&initial)).unwrap();
+        assert_eq!(ps.exclude_window_update_region(&update, false, Some(&changed), &mut work), Ok(RegionKind::Complex));
+        assert!(core::ptr::eq(ps.clip_region_handle().unwrap(), &changed));
+        assert_eq!(ps.resolve_region(&initial).unwrap().bounds(), Rect::new(1, 0, 6, 4));
+        assert_eq!(ps.pel_at(Point::new(1, 1)), Ok(Rgb::BLACK));
+        assert!(ps.pel_at(Point::new(3, 1)).is_err());
+        assert_eq!(ps.pel_at(Point::new(5, 1)), Ok(Rgb::BLACK));
+        assert_eq!(ps.exclude_window_update_region(&update, true, Some(&empty), &mut work), Ok(RegionKind::Empty));
+        assert!(ps.pel_at(Point::new(5, 1)).is_err());
     }
 }

@@ -1392,6 +1392,17 @@ impl SessionWindows {
         Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].rectangles())
     }
 
+    pub(crate) fn pm_damage_covers_client(&self, hwnd: u32) -> bool {
+        let Some(window) = self.pm_window(hwnd) else { return false; };
+        let [_, _, width, height] = window.bounds;
+        let area = i64::from(width) * i64::from(height);
+        area > 0 && self.pm_damage_rectangles(hwnd).is_ok_and(|rects| {
+            rects.iter().map(|&[l, b, r, t]| {
+                (i64::from(r) - i64::from(l)) * (i64::from(t) - i64::from(b))
+            }).sum::<i64>() == area
+        })
+    }
+
     pub(crate) fn snapshot_pm_damage(&self, hwnd: u32) -> Result<PmDamage, u32> {
         if matches!(hwnd, 1 | 2) { return Ok(PmDamage::Empty); }
         PmDamage::from_rectangles(self.pm_damage_rectangles(hwnd)?.iter().copied())

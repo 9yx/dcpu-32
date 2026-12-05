@@ -1585,9 +1585,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
-                if operation == pm_queue::QUERY_UPDATE_REGION && range == [0; 4] {
+                if matches!(operation, pm_queue::QUERY_UPDATE_REGION | pm_queue::QUERY_EXCLUDED_DAMAGE) && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
-                    self.pm_queues.begin_damage_region(queue, self.windows.snapshot_pm_damage(window)?)?;
+                    let whole = operation == pm_queue::QUERY_EXCLUDED_DAMAGE && self.windows.pm_damage_covers_client(window);
+                    let damage = if whole {
+                        crate::session_windows::PmDamage::Empty
+                    } else {
+                        self.windows.snapshot_pm_damage(window)?
+                    };
+                    self.pm_queues.begin_damage_region(queue, damage, whole)?;
                     return Ok(record.len());
                 }
                 if operation == pm_queue::SYNC_PAINT_READY && range == [0; 4] {
@@ -7845,6 +7851,30 @@ mod tests {
             let x = index as i32 * 2 + 1;
             *rect == [x, 0, x + 1, 20]
         }));
+    }
+
+    #[test]
+    fn pm_exclusion_snapshot_distinguishes_whole_damage_without_consuming_it() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let receiver = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        let target = export.windows.reserve_pm(40, 4, 1, 0).unwrap();
+        export.windows.position_pm(target, [200, 30, 50, 20], true, false, 0).unwrap();
+        let request = pm_queue::window_request(0, 0, pm_queue::QUERY_EXCLUDED_DAMAGE, target);
+        let mut reply = [0; pm_queue::UPDATE_REGION_HEADER + pm_queue::UPDATE_REGION_RECTANGLE];
+        for (bounds, size, total) in [
+            (Some([1, 2, 3, 4]), reply.len(), 1),
+            (None, pm_queue::UPDATE_REGION_HEADER, pm_queue::ENTIRE_WINDOW_DAMAGE),
+        ] {
+            export.windows.invalidate_pm(target, bounds, false).unwrap();
+            export.write(receiver, 0, &request).unwrap();
+            assert_eq!(export.read(receiver, 0, &mut reply), Ok(size));
+            assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), total);
+            assert_eq!(export.windows.pm_damage(target), Ok(Some(bounds.unwrap_or([0, 0, 50, 20]))));
+        }
     }
 
     #[test]

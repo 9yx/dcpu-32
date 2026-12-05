@@ -338,6 +338,14 @@ pub extern "C" fn WINUPDATEWINDOW(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.update_window)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.54"]
+#[no_mangle]
+pub extern "C" fn WINEXCLUDEUPDATEREGION<'a>(
+    ps: Option<&mut Gpi<'a>>, hwnd: u32, destination: Option<&'a dcpu32_gpi::region::RegionHandle>,
+) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.exclude_update_region)(ps, hwnd, destination) }
+}
+
 #[link_section = ".text.os2.68"]
 #[no_mangle]
 pub extern "C" fn WINDISPATCHMSG(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

@@ -100,6 +100,8 @@ pub const BEGIN_VALIDATE_REGION: u32 = 88;
 pub const REGION_CHUNK: [u8; 8] = select(0, 0, 89);
 pub const BEGIN_INVALIDATE_REGION: u32 = 90;
 pub const SYNC_PAINT_READY: u32 = 91;
+pub const QUERY_EXCLUDED_DAMAGE: u32 = 92;
+pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;
 pub const WHOLE_UPDATE_REGION: u16 = u16::MAX;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
 pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
@@ -536,7 +538,7 @@ pub(super) struct Queues {
     position_uploads: [Option<RecordUpload<POSITION_FIELDS_BYTES>>; QUEUES],
     region_uploads: [Option<RegionUpload>; QUEUES],
     paint_scopes: [Option<RecordUpload<4>>; QUEUES],
-    damage_regions: [Option<crate::session_windows::PmDamage>; QUEUES],
+    damage_regions: [Option<(crate::session_windows::PmDamage, bool)>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
     messages: [Option<Queued>; MESSAGES],
@@ -887,17 +889,19 @@ impl Queues {
         Ok(output.len())
     }
 
-    pub fn begin_damage_region(&mut self, handle: u32, damage: crate::session_windows::PmDamage) -> Result<(), u32> {
+    pub fn begin_damage_region(
+        &mut self, handle: u32, damage: crate::session_windows::PmDamage, whole_window: bool,
+    ) -> Result<(), u32> {
         self.query_process(handle)?;
         let index = self.index(handle)?;
-        self.damage_regions[index] = Some(damage);
+        self.damage_regions[index] = Some((damage, whole_window));
         self.queues[index].as_mut().unwrap().reply = Some(Reply::Window(WindowReply::DamageRegionPage(0)));
         Ok(())
     }
 
     pub fn read_damage_region(&mut self, handle: u32, first: usize, output: &mut [u8]) -> Result<usize, u32> {
         let index = self.index(handle)?;
-        let damage = self.damage_regions[index].as_ref().ok_or(ENOENT)?;
+        let (damage, whole_window) = self.damage_regions[index].as_ref().ok_or(ENOENT)?;
         let rects = damage.rectangles();
         let capacity = output.len().min(UPDATE_REGION_PAGE);
         let count = (rects.len() - first).min((capacity - UPDATE_REGION_HEADER) / UPDATE_REGION_RECTANGLE);
@@ -906,7 +910,8 @@ impl Queues {
             return Err(EINVAL);
         }
         let end = first + count;
-        output[..4].copy_from_slice(&(rects.len() as u32).to_le_bytes());
+        let total = rects.len() as u32 | if *whole_window { ENTIRE_WINDOW_DAMAGE } else { 0 };
+        output[..4].copy_from_slice(&total.to_le_bytes());
         output[4..8].copy_from_slice(&(first as u32).to_le_bytes());
         let size = UPDATE_REGION_HEADER + count * UPDATE_REGION_RECTANGLE;
         for (record, rect) in output[UPDATE_REGION_HEADER..size].as_chunks_mut::<UPDATE_REGION_RECTANGLE>().0

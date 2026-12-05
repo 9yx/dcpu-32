@@ -2137,6 +2137,7 @@ fn check_window_surface(
         unsafe { core::mem::transmute(entry(172, b"WININVERTRECT")?) };
     let full = RectL::new(0, 0, 50, 60);
     let patch = RectL::new(3, 59, 5, 60);
+    let clip_destination;
     let mut pels = [0; 50 * 60];
     let mut bitmap_bytes = [0; 8 * 60];
     let mut bitmap_colors = [Rgb::BLACK, Rgb::WHITE];
@@ -2145,6 +2146,7 @@ fn check_window_surface(
     let context = DeviceContext::memory(&mut pels, 50, 60, &[Rgb::BLACK, Rgb::WHITE]).map_err(|_| line!())?;
     let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
     let ps = device.create(Point::new(50, 60), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+    clip_destination = query_test_region(ps)?;
     let format = BitmapInfo { width: 50, height: 60, bits: 1 };
     let mut bitmap = Some(ps.create_bitmap(format, None, &mut bitmap_bytes, &mut bitmap_colors).map_err(|_| line!())?);
     ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
@@ -2210,6 +2212,30 @@ fn check_window_surface(
         return Err(line!());
     }
     check_window_update_region(entry, thread, hwnd, (screen_x, screen_y), &mut paint)?;
+    let exclude_region: for<'a> extern "C" fn(Option<&mut Gpi<'a>>, u32, Option<&'a dcpu32_gpi::region::RegionHandle>) -> i16 =
+        unsafe { core::mem::transmute(entry(54, b"WINEXCLUDEUPDATEREGION")?) };
+    let ps = paint.presentation_space();
+    let hole = RectL::new(1, 1, 3, 3);
+    if exclude_region(Some(ps), hwnd, None) != 2
+        || invalidate(thread, hwnd, Some(&hole), 0) != 1
+        || exclude_region(Some(ps), hwnd, Some(&clip_destination)) != 3
+        || ps.pel_at(Point::new(0, 0)).is_err()
+        || ps.pel_at(Point::new(2, 2)).is_ok()
+        || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != hole
+        || exclude_region(Some(ps), 0, None) != 0
+        || ps.pel_at(Point::new(2, 2)).is_ok()
+    {
+        return Err(line!());
+    }
+    ps.select_clip_region(None).map_err(|_| line!())?;
+    if invalidate(thread, hwnd, None, 0) != 1
+        || exclude_region(Some(ps), hwnd, Some(&clip_destination)) != 1
+        || ps.pel_at(Point::new(0, 0)).is_ok()
+        || validate(thread, hwnd, None, 0) != 1
+    {
+        return Err(line!());
+    }
+    ps.select_clip_region(None).map_err(|_| line!())?;
     write_all(1, marker).map_err(|_| line!())?;
     // Let the image test sample the framebuffer before the window is destroyed.
     dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)

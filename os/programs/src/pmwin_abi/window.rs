@@ -1315,17 +1315,37 @@ pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, outpu
 pub(super) extern "C" fn query_update_region(hwnd: u32, output: Option<&dcpu32_gpi::region::RegionHandle>) -> i16 {
     let Some(output) = output else { return 0; };
     let Some(mut region) = empty_region_storage() else { return 0; };
-    let Ok(fd) = open(wire::PATH, O_RDWR | O_CLOEXEC) else { return 0; };
-    let result = read_update_region(fd, session_window(hwnd), &mut region);
-    let _ = close(fd);
-    result.and_then(|()| output.replace_window_region(&mut region).ok()).map_or(0, |kind| kind as i16)
+    if read_update_region(hwnd, wire::QUERY_UPDATE_REGION, &mut region).is_none() {
+        return 0;
+    }
+    output.replace_window_region(&mut region).map_or(0, |kind| kind as i16)
 }
 
-fn read_update_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region) -> Option<()> {
+pub(super) extern "C" fn exclude_update_region<'a>(
+    ps: Option<&mut dcpu32_gpi::Gpi<'a>>, hwnd: u32,
+    destination: Option<&'a dcpu32_gpi::region::RegionHandle>,
+) -> i16 {
+    let (Some(ps), Some(mut damage)) = (ps, empty_region_storage()) else { return 0; };
+    let Some(whole) = read_update_region(hwnd, wire::QUERY_EXCLUDED_DAMAGE, &mut damage) else { return 0; };
+    if !whole && damage.kind() == dcpu32_gpi::region::RegionKind::Empty {
+        return ps.query_clip_box().map_or(0, |(kind, _)| kind as i16);
+    }
+    let Some(mut work) = empty_region_storage() else { return 0; };
+    ps.exclude_window_update_region(&damage, whole, destination, &mut work).map_or(0, |kind| kind as i16)
+}
+
+fn read_update_region(hwnd: u32, operation: u32, region: &mut dcpu32_gpi::region::Region) -> Option<bool> {
+    let fd = open(wire::PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let result = read_update_region_pages(fd, session_window(hwnd), operation, region);
+    let _ = close(fd);
+    result
+}
+
+fn read_update_region_pages(fd: i32, hwnd: u32, operation: u32, region: &mut dcpu32_gpi::region::Region) -> Option<bool> {
     use dcpu32_gpi::{region::Region, Rect};
     use dcpu32_user::allocator::Buffer;
 
-    write_record(fd, &wire::window_request(0, 0, wire::QUERY_UPDATE_REGION, hwnd)).ok()?;
+    write_record(fd, &wire::window_request(0, 0, operation, hwnd)).ok()?;
     let mut buffer = [0; wire::UPDATE_REGION_PAGE];
     let mut rects = Buffer::new();
     let mut expected = None;
@@ -1337,7 +1357,11 @@ fn read_update_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Regio
         };
         let (header, bytes) = buffer.get(..length)?.split_first_chunk::<{wire::UPDATE_REGION_HEADER}>()?;
         let fields = header.as_chunks::<4>().0;
-        let [total, first] = core::array::from_fn(|i| u32::from_le_bytes(fields[i]) as usize);
+        let [encoded_total, first] = core::array::from_fn(|i| u32::from_le_bytes(fields[i]));
+        let total = (encoded_total & !wire::ENTIRE_WINDOW_DAMAGE) as usize;
+        let first = first as usize;
+        let whole = encoded_total & wire::ENTIRE_WINDOW_DAMAGE != 0;
+        if whole && (total != 0 || operation != wire::QUERY_EXCLUDED_DAMAGE) { return None; }
         let (records, tail) = bytes.as_chunks::<{wire::UPDATE_REGION_RECTANGLE}>();
         if total > Region::RECTANGLE_LIMIT || first != rects.len() || first + records.len() > total
             || *expected.get_or_insert(total) != total || !tail.is_empty()
@@ -1351,7 +1375,8 @@ fn read_update_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Regio
             rects.extend(&[Rect::new(l, b, r, t)]).ok()?;
         }
         if rects.len() == total {
-            return region.load_disjoint_rects(rects.iter().copied()).ok();
+            region.load_disjoint_rects(rects.iter().copied()).ok()?;
+            return Some(whole);
         }
     }
 }
