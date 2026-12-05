@@ -219,6 +219,8 @@ if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; f
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
 localedef -u ASCII -f /charmap-width-ascii -i /classes-ascii /tmp/width-ascii
 localedef -f /charmap-classes -i /classes /tmp/classes
+LOCPATH=/tmp LC_CTYPE=width-ascii locale charmap
+LOCPATH=/tmp LC_CTYPE=classes locale -k charmap
 LOCPATH=/tmp localedef -i /copy-classes-source /tmp/classes-copy
 if LOCPATH=/tmp localedef -f ASCII -i /copy-classes-source /tmp/classes-copy; then exit 144; fi
 LOCPATH=/tmp LC_CTYPE=classes-copy locale charmap
@@ -560,6 +562,8 @@ LC_NUMERIC
 LC_CTYPE
 LC_CTYPE
 LC_CTYPE
+/charmap-width-ascii
+charmap="/charmap-classes"
 LC_CTYPE
 localedef: /copy-classes-source: invalid or incompatible copied locale record
 UTF-8

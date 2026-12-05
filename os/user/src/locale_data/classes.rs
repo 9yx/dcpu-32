@@ -225,6 +225,22 @@ pub fn read_class_record(record: &[u8]) -> Option<ClassRecord<'_>> {
 }
 
 const BUILTIN_MAGIC: &[u8] = b"DCPU32-LOCALE\x01B";
+const CHARMAP_MAGIC: &[u8] = b"DCPU32-LOCALE\x01A";
+
+/// Read the optional source charmap name and the original LC_CTYPE payload.
+pub fn ctype_payload(record: &[u8]) -> Option<(&[u8], Option<&CStr>)> {
+    let Some(tail) = record.strip_prefix(CHARMAP_MAGIC) else { return Some((record, None)) };
+    if record.len() > RECORD_MAX { return None; }
+    let name = CStr::from_bytes_until_nul(tail).ok()?;
+    let payload = &tail[name.to_bytes_with_nul().len()..];
+    (!name.is_empty() && !payload.is_empty()).then_some((payload, Some(name)))
+}
+
+pub fn write_ctype_charmap<'a>(record: &[u8], name: &[u8], output: &'a mut [u8]) -> Option<&'a [u8]> {
+    if name.is_empty() || name.contains(&0) { return None; }
+    let (payload, _) = ctype_payload(record)?;
+    write_parts(output, &[CHARMAP_MAGIC, name, b"\0", payload])
+}
 
 /// Read a codeset with the built-in classifications, case mappings and widths.
 pub(crate) fn read_builtin_ctype_record(record: &[u8]) -> Option<LocaleCodeset> {

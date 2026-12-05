@@ -46,12 +46,13 @@ pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX
 
 pub(super) struct CtypeProfile {
     pub charmap: Charmap,
+    pub charmap_source: Option<&'static CStr>,
     pub widths: Option<WidthRecord<'static>>,
     pub classes: Option<ClassRecord<'static>>,
 }
 
 static BUILTIN_CTYPE: [CtypeProfile; Charmap::ALL.len()] = {
-    let mut profiles = [const { CtypeProfile { charmap: Charmap::Latin1, widths: None, classes: None } }; Charmap::ALL.len()];
+    let mut profiles = [const { CtypeProfile { charmap: Charmap::Latin1, charmap_source: None, widths: None, classes: None } }; Charmap::ALL.len()];
     let mut index = 0;
     while index < profiles.len() {
         profiles[index].charmap = Charmap::ALL[index];
@@ -591,6 +592,12 @@ pub(super) unsafe fn ctype_for(locale: *mut Locale) -> &'static CtypeProfile {
 
 pub(super) fn ctype_profile() -> &'static CtypeProfile {
     unsafe { ctype_for(uselocale(ptr::null_mut())) }
+}
+
+/// The LC_CTYPE source charmap name, or the codeset when no name was recorded.
+pub fn active_charmap_name() -> &'static CStr {
+    let profile = ctype_profile();
+    profile.charmap_source.unwrap_or_else(|| profile.charmap.name())
 }
 
 pub(super) fn columns() -> impl Fn(u32) -> c_int {

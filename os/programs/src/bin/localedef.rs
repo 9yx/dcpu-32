@@ -36,7 +36,7 @@ use dcpu32_user::{
     locale_data::{
         CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, write_time_record,
-        write_width_record, classes::write_class_record, collation::{COLLATE_CATEGORY, write_record as write_collation},
+        write_width_record, classes::{write_class_record, write_ctype_charmap}, collation::{COLLATE_CATEGORY, write_record as write_collation},
     },
     options::{self, Cursor, Outcome},
     read,
@@ -157,6 +157,12 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         if !widths.is_empty() && !records.iter().any(|(category, _)| *category == CTYPE_CATEGORY) {
             records.push((CTYPE_CATEGORY, widths.to_vec()));
+        }
+        if let Some(name) = charmap {
+            if let Some((_, record)) = records.iter_mut().find(|(category, _)| *category == CTYPE_CATEGORY) {
+                *record = write_ctype_charmap(record, name, &mut buffer)
+                    .ok_or(Failure::Limit(b"character map name exceeds the LC_CTYPE record size"))?.to_vec();
+            }
         }
         Ok(records)
     }) {

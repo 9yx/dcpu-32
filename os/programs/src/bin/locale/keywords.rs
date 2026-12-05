@@ -1,7 +1,7 @@
 //! Map POSIX locale keywords to values exported by the guest libc.
 use core::ffi::{CStr, c_char, c_int};
 use dcpu32_user::ffi::{
-    ABALTMON_1, ALTMON_1, ABDAY_1, ABMON_1, ALT_DIGITS, AM_STR, CODESET, DAY_1, D_FMT, D_T_FMT, LC_COLLATE, LC_CTYPE, LC_MESSAGES,
+    ABALTMON_1, ALTMON_1, ABDAY_1, ABMON_1, ALT_DIGITS, AM_STR, DAY_1, D_FMT, D_T_FMT, LC_COLLATE, LC_CTYPE, LC_MESSAGES,
     ERA, ERA_D_FMT, ERA_D_T_FMT, ERA_T_FMT, LC_MONETARY, LC_NUMERIC, LC_TIME, Lconv, MON_1, NOEXPR, T_FMT, T_FMT_AMPM, YESEXPR, nl_langinfo,
 };
 
@@ -17,6 +17,7 @@ pub(super) struct Keyword {
 }
 
 pub(super) enum Kind {
+    Charmap,
     Text(c_int),
     TextList(c_int, c_int),
     DelimitedText(c_int),
@@ -35,7 +36,7 @@ macro_rules! keyword {
 }
 
 pub(super) const CATEGORIES: &[Category] = &[
-    Category { name: b"LC_CTYPE", id: LC_CTYPE, keywords: &[keyword!(b"charmap", Text, CODESET)] },
+    Category { name: b"LC_CTYPE", id: LC_CTYPE, keywords: &[keyword!(b"charmap", Charmap)] },
     Category { name: b"LC_COLLATE", id: LC_COLLATE, keywords: &[] },
     Category {
         name: b"LC_TIME",

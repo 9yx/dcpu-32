@@ -6,7 +6,7 @@ use dcpu32_user::{
     E2BIG,
     encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY,
-        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::reencode_ctype_record, collation::{COLLATE_CATEGORY, reencode_record}, read_time_record, write_time_record},
+        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::{ctype_payload, reencode_ctype_record}, collation::{COLLATE_CATEGORY, reencode_record}, read_time_record, write_time_record},
 };
 
 use super::{compile, failure::Failure, source::Definition};
@@ -18,8 +18,13 @@ pub(super) fn copy<'a>(
     widths: &[u8], output: &'a mut [u8],
 ) -> Result<&'a [u8], Failure> {
     let source_codeset = source_codeset.filter(|source| source.name() != codeset.name());
-    if category == CTYPE_CATEGORY && (source_codeset.is_some() || !widths.is_empty()) {
-        return reencode_ctype_record(bytes, codeset, widths, output).ok_or(Failure::Invalid(INVALID));
+    if category == CTYPE_CATEGORY {
+        let (payload, _) = ctype_payload(bytes).ok_or(INVALID)?;
+        return if source_codeset.is_some() || !widths.is_empty() {
+            reencode_ctype_record(payload, codeset, widths, output).ok_or(Failure::Invalid(INVALID))
+        } else {
+            Ok(payload)
+        };
     }
     let Some(source_codeset) = source_codeset else {
         return Ok(bytes);

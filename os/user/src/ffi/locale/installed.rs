@@ -11,7 +11,7 @@ use crate::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
-        classes::{read_builtin_ctype_record, read_class_record},
+        classes::{ctype_payload, read_builtin_ctype_record, read_class_record},
         collation::{BuiltinOrder, COLLATE_CATEGORY, read_builtin_record as read_builtin_collation, read_record as read_collation},
     },
     pthread::Mutex,
@@ -62,13 +62,14 @@ pub(super) fn reset_lock_in_child() {
 }
 
 fn parse_ctype(bytes: &'static [u8]) -> Option<super::CtypeProfile> {
+    let (bytes, charmap_source) = ctype_payload(bytes)?;
     if let Some(codeset) = read_builtin_ctype_record(bytes) {
-        Some(super::CtypeProfile { charmap: codeset.charmap(), widths: None, classes: None })
+        Some(super::CtypeProfile { charmap: codeset.charmap(), charmap_source, widths: None, classes: None })
     } else if let Some(classes) = read_class_record(bytes) {
-        Some(super::CtypeProfile { charmap: classes.codeset.charmap(), widths: classes.widths, classes: Some(classes) })
+        Some(super::CtypeProfile { charmap: classes.codeset.charmap(), charmap_source, widths: classes.widths, classes: Some(classes) })
     } else {
         let widths = read_width_record(bytes)?;
-        Some(super::CtypeProfile { charmap: widths.codeset.charmap(), widths: Some(widths), classes: None })
+        Some(super::CtypeProfile { charmap: widths.codeset.charmap(), charmap_source, widths: Some(widths), classes: None })
     }
 }
 
@@ -249,6 +250,7 @@ fn encode_time<'a>(
 const CATEGORIES: &[&[u8]] = &[CTYPE_CATEGORY, COLLATE_CATEGORY, TIME_CATEGORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, MONETARY_CATEGORY];
 
 fn ctype_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
+    let (bytes, _) = ctype_payload(bytes)?;
     read_builtin_ctype_record(bytes).or_else(|| read_class_record(bytes).map(|classes| classes.codeset))
         .or_else(|| read_width_record(bytes).map(|widths| widths.codeset))
 }

@@ -15,7 +15,7 @@ use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::{
     EINTR, ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, close, fstatat, open, read_dir,
     dirent::{DT_LNK, DT_REG, DT_UNKNOWN, DirEntry},
-    ffi::{builtin_charmap_names, builtin_locale_names, locale_name_from_environment,
+    ffi::{active_charmap_name, builtin_charmap_names, builtin_locale_names, locale_name_from_environment,
         visit_installed_locale_names, localeconv, setlocale, Lconv},
     locale_data::valid_name,
     stat::{S_IFMT, S_IFREG},
@@ -274,6 +274,7 @@ fn write_keyword(
         output.append(if numeric { b"=" } else { b"=\"" })?;
     }
     match keyword.kind {
+        Kind::Charmap => text(output, active_charmap_name().to_bytes())?,
         Kind::Text(item) => text(output, langinfo(item))?,
         Kind::TextList(first, count) => text_list(output, (first..first + count).map(langinfo))?,
         Kind::DelimitedText(item) => text_list(output, langinfo(item).split(|&byte| byte == b';'))?,
