@@ -1,7 +1,7 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::{borrow::Cow, vec::Vec};
-use super::{charmap_file::{Symbols, numeric_escape}, collate_source, ctype_source, failure::Failure};
+use super::{charmap_file::{Symbols, numeric_escape, symbolic_prefix}, collate_source, ctype_source, failure::Failure};
 use dcpu32_user::{EINVAL, encoding::conversion::{Converter, LocaleCodeset}, ffi::InstalledLocaleRecord};
 use core::{mem::MaybeUninit, ops::RangeInclusive};
 use dcpu32_user::locale_data::{
@@ -281,6 +281,21 @@ pub(super) fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
     tail.split(|&byte| byte == comment).next().unwrap_or_default().trim_ascii()
 }
 
+pub(super) fn symbolic_separator(text: &[u8], escape: u8, separator: impl Fn(u8) -> bool) -> usize {
+    let mut index = 0;
+    while let Some(&byte) = text.get(index) {
+        if byte == b'<' {
+            if let Ok((_, rest)) = symbolic_prefix(&text[index..], escape) {
+                index = text.len() - rest.len();
+                continue;
+            }
+        }
+        if separator(byte) { break; }
+        index += 1;
+    }
+    index
+}
+
 pub(super) fn logical_line<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8, missing: &'static [u8],
 ) -> Result<Cow<'a, [u8]>, Failure> {
@@ -490,13 +505,12 @@ pub(super) fn quoted_symbols<'a>(
                 result.push(literal);
             }
         } else if byte == b'<' && recognizes_symbol(tail) {
-            let end = tail.iter().position(|&value| value == b'>').ok_or(b"unfinished symbolic name".as_slice())?;
-            let name = &tail[..end];
-            if let Some(scalar) = resolve(name)? {
+            let (name, rest) = symbolic_prefix(input, escape)?;
+            if let Some(scalar) = resolve(&name)? {
                 let mut utf8 = [0; 4];
                 result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
             }
-            tail = &tail[end + 1..];
+            tail = rest;
         } else {
             result.push(byte);
         }

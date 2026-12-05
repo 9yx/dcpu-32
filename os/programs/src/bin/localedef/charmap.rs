@@ -1,6 +1,6 @@
 //! Resolve symbolic names from a charmap for a supported locale encoding.
 
-use alloc::{boxed::Box, collections::BTreeMap, format};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format};
 use core::{mem::MaybeUninit, str};
 use dcpu32_user::encoding::conversion::{Converter, LocaleCodeset};
 
@@ -83,7 +83,7 @@ pub(super) fn parse(text: &[u8], requested: Option<LocaleCodeset>) -> Result<Cha
         }
         let mut storage = [0; 4];
         let unicode = if requested.is_some() && value.starts_with(b"<U") {
-            Some(unicode_name(symbolic_name(value)?).ok_or(b"invalid Unicode charmap value".as_slice())?)
+            Some(unicode_name(&symbolic_name(value, escape)?).ok_or(b"invalid Unicode charmap value".as_slice())?)
         } else {
             None
         };
@@ -118,24 +118,22 @@ pub(super) fn parse(text: &[u8], requested: Option<LocaleCodeset>) -> Result<Cha
             }
             insert_symbol(&mut symbols, symbol, bytes, decoder).map_err(Failure::from)
         };
-        let first = key.iter().position(|&byte| byte == b'>').ok_or(b"expected charmap symbolic name".as_slice())?;
-        let symbol = symbolic_name(&key[..=first])?;
-        let suffix = &key[first + 1..];
+        let (symbol, suffix) = symbolic_prefix(key, escape)?;
         if suffix.is_empty() {
-            insert(symbol, 0)?;
+            insert(&symbol, 0)?;
         } else {
-            expand_range(symbol, suffix, insert)?;
+            expand_range(&symbol, suffix, escape, insert)?;
         }
     }
     if !ended || symbols.is_empty() {
         return Err(Failure::Invalid(b"incomplete CHARMAP section"));
     }
-    let widths = widths(lines, &symbols, codeset, comment)?;
+    let widths = widths(lines, &symbols, codeset, escape, comment)?;
     Ok(Charmap { codeset, symbols, widths })
 }
 
 fn widths<'a>(
-    lines: impl Iterator<Item = &'a [u8]>, symbols: &Symbols, codeset: LocaleCodeset, comment: u8,
+    lines: impl Iterator<Item = &'a [u8]>, symbols: &Symbols, codeset: LocaleCodeset, escape: u8, comment: u8,
 ) -> Result<Option<Widths>, Failure> {
     let mut default = None;
     let mut entries = BTreeMap::new();
@@ -158,16 +156,16 @@ fn widths<'a>(
             (b"END", Some(b"WIDTH")) if started && !ended => ended = true,
             (key, Some(value)) if started && !ended => {
                 let columns = column_count(value)?;
-                let end = key.iter().position(|&byte| byte == b'>').ok_or(invalid)? + 1;
-                let resolve = |word| symbols.get(symbolic_name(word)?).copied()
+                let (first, suffix) = symbolic_prefix(key, escape)?;
+                let resolve = |name: &[u8]| symbols.get(name).copied()
                     .ok_or(b"undefined charmap width symbol".as_slice());
-                let first = resolve(&key[..end])?;
-                if end == key.len() {
+                let first = resolve(&first)?;
+                if suffix.is_empty() {
                     insert_width(&mut entries, first, columns)?;
                     continue;
                 }
-                let suffix = &key[end..];
-                let last = resolve(suffix.strip_prefix(b"...").or_else(|| suffix.strip_prefix(b"..")).ok_or(invalid)?)?;
+                let last = suffix.strip_prefix(b"...").or_else(|| suffix.strip_prefix(b"..")).ok_or(invalid)?;
+                let last = resolve(&symbolic_name(last, escape)?)?;
                 let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
                 let encoded = |ch: char| {
                     let mut utf8 = [0; 4];
@@ -215,18 +213,38 @@ fn column_count(value: &[u8]) -> Result<i32, Error> {
     str::from_utf8(value).map_err(|_| invalid)?.parse().map_err(|_| invalid)
 }
 
-pub(super) fn symbolic_name(word: &[u8]) -> Result<&[u8], Error> {
-    word.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">"))
-        .filter(|name| valid_symbol(name))
-        .ok_or(b"expected charmap symbolic name".as_slice())
+pub(super) fn symbolic_name(word: &[u8], escape: u8) -> Result<Cow<'_, [u8]>, Error> {
+    let (name, rest) = symbolic_prefix(word, escape)?;
+    if rest.is_empty() { Ok(name) } else { Err(b"unexpected text after symbolic name") }
 }
 
-pub(super) fn valid_symbol(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>'))
+pub(super) fn symbolic_prefix(word: &[u8], escape: u8) -> Result<(Cow<'_, [u8]>, &[u8]), Error> {
+    let invalid = b"expected charmap symbolic name".as_slice();
+    let body = word.strip_prefix(b"<").ok_or(invalid)?;
+    let mut name = None::<alloc::vec::Vec<u8>>;
+    let mut index = 0;
+    while let Some(&byte) = body.get(index) {
+        if byte == b'>' && (escape != b'>' || body.get(index + 1) != Some(&escape)) {
+            if index == 0 { return Err(invalid); }
+            return Ok((name.map_or(Cow::Borrowed(&body[..index]), Cow::Owned), &body[index + 1..]));
+        }
+        if byte == escape {
+            let literal = *body.get(index + 1).filter(|byte| byte.is_ascii_graphic()).ok_or(invalid)?;
+            name.get_or_insert_with(|| body[..index].to_vec()).push(literal);
+            index += 2;
+        } else {
+            if !byte.is_ascii_graphic() || byte == b'<' { return Err(invalid); }
+            if let Some(name) = &mut name {
+                name.push(byte);
+            }
+            index += 1;
+        }
+    }
+    Err(b"unfinished symbolic name")
 }
 
 fn expand_range(
-    first: &[u8], suffix: &[u8], mut insert: impl FnMut(&[u8], u32) -> Result<(), Failure>,
+    first: &[u8], suffix: &[u8], escape: u8, mut insert: impl FnMut(&[u8], u32) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let invalid = b"invalid charmap symbolic range".as_slice();
     let (radix, last) = if let Some(last) = suffix.strip_prefix(b"...") {
@@ -234,7 +252,7 @@ fn expand_range(
     } else {
         (16, suffix.strip_prefix(b"..").ok_or(invalid)?)
     };
-    let last = symbolic_name(last)?;
+    let last = symbolic_name(last, escape)?;
     let is_digit = |byte: u8| byte.is_ascii_digit() || (radix == 16 && matches!(byte, b'A'..=b'F'));
     let prefix_len = first.iter().rposition(|&byte| !is_digit(byte)).map_or(0, |index| index + 1);
     let (prefix, digits) = first.split_at(prefix_len);

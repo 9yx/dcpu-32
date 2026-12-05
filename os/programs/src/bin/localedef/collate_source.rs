@@ -6,10 +6,10 @@ use dcpu32_user::{
     locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, RANK_SHIFT, RangeWeights, UNIQUE, encoded_ordinal, max_encoded_ordinal}},
 };
 use super::{
-    charmap_file::{Symbols, symbolic_name, valid_symbol},
+    charmap_file::{Symbols, symbolic_name, symbolic_prefix},
     ctype_source::character,
     failure::Failure,
-    source::{SourceCharacters, keyword, logical_line, named_character, quoted, quoted_symbols, uncomment},
+    source::{SourceCharacters, keyword, logical_line, named_character, quoted, quoted_symbols, symbolic_separator, uncomment},
 };
 
 type Error = &'static [u8];
@@ -62,7 +62,7 @@ pub(super) fn parse<'a>(
     loop {
         let logical = logical_line(lines, escape, comment, b"incomplete LC_COLLATE category")?;
         let line = logical.trim_ascii();
-        let (key, tail) = keyword(line, comment);
+        let (key, tail) = symbolic_keyword(line, escape, comment);
         if key.is_empty() { continue; }
         if key == b"END" && uncomment(tail, comment) == COLLATE_CATEGORY && finished {
             break;
@@ -78,8 +78,9 @@ pub(super) fn parse<'a>(
                     finished = true;
                 }
                 b"collating-symbol" | b"collating-element" => {
-                    let (name, rest) = keyword(tail, comment);
-                    if symbolic_name(name).is_err() || character(name, symbols, escape, decoder).is_ok() || names.contains_key(name) {
+                    let (name, rest) = symbolic_keyword(tail, escape, comment);
+                    let name = symbolic_name(name, escape).map_err(|_| b"invalid or duplicate collating name".as_slice())?;
+                    if named_character(&name, symbols).is_some() || names.contains_key(name.as_ref()) {
                         return Err(Failure::Invalid(b"invalid or duplicate collating name"));
                     }
                     let element = if key == b"collating-element" {
@@ -87,7 +88,6 @@ pub(super) fn parse<'a>(
                         if from != b"from" { return Err(Failure::Invalid(b"expected from after collating-element name")); }
                         let mut missing = 0;
                         let (bytes, remainder) = quoted_symbols(text, escape, characters, |_| true, |name| {
-                            if !valid_symbol(name) { return Err(b"invalid collating-element character name"); }
                             let scalar = named_character(name, symbols);
                             if scalar.is_none() {
                                 warn(MISSING_SYMBOL);
@@ -107,7 +107,7 @@ pub(super) fn parse<'a>(
                         if !uncomment(rest, comment).is_empty() { return Err(Failure::Invalid(b"unexpected collating-symbol operand")); }
                         Element::Symbol(name.to_vec())
                     };
-                    names.insert(name.to_vec(), element);
+                    names.insert(name.into_owned(), element);
                 }
                 b"order_start" => {
                     definition.flags = levels(uncomment(tail, comment))?;
@@ -263,7 +263,7 @@ fn parse_weights(
             tail = rest.trim_ascii_start();
             if expansion.is_empty() { Weight::Own } else { Weight::Expansion(expansion) }
         } else {
-            let end = tail.iter().position(|&byte| byte == b';' || byte == comment).unwrap_or(tail.len());
+            let end = symbolic_separator(tail, escape, |byte| byte == b';' || byte == comment);
             let (token, rest) = tail.split_at(end);
             tail = rest;
             match token.trim_ascii() {
@@ -300,7 +300,8 @@ fn parse_expansion<'a>(
             elements.push(Element::Character(scalar));
             tail = core::str::from_utf8(next).map_err(|_| b"invalid UTF-8 in collation weights".as_slice())?;
         } else if first == '<' && first != escape_char {
-            let end = rest.find('>').ok_or(b"unfinished collating name inside a weight".as_slice())? + 2;
+            let (_, next) = symbolic_prefix(tail.as_bytes(), escape)?;
+            let end = tail.len() - next.len();
             elements.push(identify(&tail.as_bytes()[..end])?);
             tail = &tail[end..];
         } else {
@@ -319,10 +320,11 @@ fn identify(
 ) -> Result<Element, Error> {
     if name == b"UNDEFINED" {
         Ok(Element::Undefined)
-    } else if let Some(element) = names.get(name) {
-        Ok(element.clone())
-    } else if let Ok(name) = symbolic_name(name) {
-        Ok(named_character(name, symbols).map(Element::Character).unwrap_or_else(|| {
+    } else if let Ok(name) = symbolic_name(name, escape) {
+        if let Some(element) = names.get(name.as_ref()) {
+            return Ok(element.clone());
+        }
+        Ok(named_character(&name, symbols).map(Element::Character).unwrap_or_else(|| {
             warn(MISSING_SYMBOL);
             Element::Missing
         }))
@@ -330,6 +332,15 @@ fn identify(
         character(name, symbols, escape, decoder).map(Element::Character)
             .map_err(|_| b"invalid or unsupported LC_COLLATE element".as_slice())
     }
+}
+
+fn symbolic_keyword(line: &[u8], escape: u8, comment: u8) -> (&[u8], &[u8]) {
+    if let Ok((_, rest)) = symbolic_prefix(line, escape) {
+        if rest.first().is_none_or(|&byte| byte.is_ascii_whitespace() || byte == comment) {
+            return (&line[..line.len() - rest.len()], rest.trim_ascii_start());
+        }
+    }
+    keyword(line, comment)
 }
 
 fn levels(source: &[u8]) -> Result<Vec<u8>, Error> {

@@ -13,7 +13,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::{Symbols, encoded_bytes, symbolic_name},
     failure::Failure,
-    source::{SourceCharacters, keyword, logical_line, named_character, quoted, uncomment},
+    source::{SourceCharacters, keyword, logical_line, named_character, quoted, symbolic_separator, uncomment},
 };
 
 type Error = &'static [u8];
@@ -63,8 +63,9 @@ pub(super) fn parse<'a>(
             copied = true;
             continue;
         }
+        let operands = || tail[..symbolic_separator(tail, escape, |byte| byte == comment)].trim_ascii();
         if key == b"charclass" {
-            for value in operand_list(uncomment(tail, comment), b';') {
+            for value in operand_list(operands(), escape, b';') {
                 let name = quoted(value, escape, comment, characters)?;
                 if !valid_class_name(&name) { return Err(Failure::Invalid(b"invalid LC_CTYPE class name")); }
                 if named.insert(name, None).is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE class name")); }
@@ -75,7 +76,7 @@ pub(super) fn parse<'a>(
         if let Some(slot) = named.get_mut(key) {
             if slot.is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
             let mut members = BTreeSet::new();
-            parse_members(uncomment(tail, comment), &mut resolve, (codeset, decoder), |ch| {
+            parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
                 named_members += usize::from(members.insert(ch));
                 if named_members > MAX_CLASS_ENTRIES {
                     return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size"));
@@ -93,13 +94,13 @@ pub(super) fn parse<'a>(
         if let Some(case) = case {
             let slot = &mut mappings[case as usize];
             if slot.is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE case keyword")); }
-            *slot = Some(parse_mapping(uncomment(tail, comment), &mut resolve)?);
+            *slot = Some(parse_mapping(operands(), escape, &mut resolve)?);
             continue;
         }
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
         if defined & class.bit() != 0 { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
         defined |= class.bit();
-        parse_members(uncomment(tail, comment), &mut resolve, (codeset, decoder), |ch| {
+        parse_members(operands(), escape, &mut resolve, (codeset, decoder), |ch| {
             *entries.entry(ch).or_default() |= class.bit();
             if entries.len() > MAX_CLASS_ENTRIES { return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size")); }
             Ok(())
@@ -130,10 +131,11 @@ pub(super) fn parse<'a>(
 }
 
 fn parse_members(
-    text: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>, (codeset, decoder): (LocaleCodeset, Converter),
+    text: &[u8], escape: u8, mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>,
+    (codeset, decoder): (LocaleCodeset, Converter),
     mut insert: impl FnMut(char) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let mut names = text.split(|&byte| byte == b';').map(<[u8]>::trim_ascii);
+    let mut names = operand_list(text, escape, b';');
     let mut previous = resolve(names.next().unwrap_or_default())?;
     if let Some(ch) = previous {
         insert(ch)?;
@@ -157,21 +159,22 @@ fn parse_members(
     Ok(())
 }
 
-fn operand_list(text: &[u8], separator: u8) -> impl Iterator<Item = &[u8]> {
-    let mut symbolic = false;
-    text.split(move |&byte| match byte {
-        b'<' => { symbolic = true; false }
-        b'>' => { symbolic = false; false }
-        _ => byte == separator && !symbolic,
-    }).map(<[u8]>::trim_ascii)
+fn operand_list(text: &[u8], escape: u8, separator: u8) -> impl Iterator<Item = &[u8]> {
+    let mut remaining = Some(text);
+    core::iter::from_fn(move || {
+        let text = remaining.take()?;
+        let end = symbolic_separator(text, escape, |byte| byte == separator);
+        remaining = text.get(end + 1..);
+        Some(text[..end].trim_ascii())
+    })
 }
 
-fn parse_mapping(input: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>) -> Result<Mappings, Failure> {
+fn parse_mapping(input: &[u8], escape: u8, mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>) -> Result<Mappings, Failure> {
     let invalid = b"invalid LC_CTYPE case pair".as_slice();
     let mut mappings = BTreeMap::new();
-    for item in operand_list(input, b';') {
+    for item in operand_list(input, escape, b';') {
         let inside = item.strip_prefix(b"(").and_then(|item| item.strip_suffix(b")")).ok_or(invalid)?;
-        let mut pair = operand_list(inside, b',');
+        let mut pair = operand_list(inside, escape, b',');
         let from = resolve(pair.next().ok_or(invalid)?)?;
         let to = resolve(pair.next().ok_or(invalid)?)?;
         if pair.next().is_some() { return Err(Failure::Invalid(invalid)); }
@@ -184,8 +187,8 @@ fn parse_mapping(input: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<c
 
 pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
     if name.starts_with(b"<") && name.ends_with(b">") {
-        let name = symbolic_name(name)?;
-        return named_character(name, symbols).ok_or(UNDEFINED_SYMBOL);
+        let name = symbolic_name(name, escape)?;
+        return named_character(&name, symbols).ok_or(UNDEFINED_SYMBOL);
     }
     if name.first() == Some(&escape) {
         let mut bytes = [0; 4];

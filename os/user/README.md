@@ -745,6 +745,8 @@ Quoted locale fields, collating elements and quoted weight sequences accept nume
 
 An `LC_CTYPE` class range such as `<U017E>;...;<U0181>` includes every valid character between its endpoints in encoded order. Both endpoints must have the same encoded width. UTF-8 ranges follow Unicode scalar order, and single-byte ranges skip unmapped byte values.
 
+Symbolic names can contain escaped punctuation. For example, a charmap with `<escape_char> /` can declare `<end/>name>`, and a locale source using the default backslash can refer to it as `<end\>name>`. Both spellings refer to the name `end>name`.
+
 For `LC_NUMERIC`, the source specifies `decimal_point`, `thousands_sep`, and `grouping`. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.
 
 `LC_MONETARY` sets the currency symbol and code, separate monetary separators, grouping, precision, signs, and their placement. Install the section with the command `localedef -i money /tmp/example`, then select it via `LOCPATH=/tmp LC_MONETARY=example`. `locale -k LC_MONETARY`, `localeconv`, `strfmon`, and `strfmon_l` use this record. Different rules can be set for the national and international formats. `LC_NUMERIC` independently controls the formatting of ordinary numbers.

@@ -504,11 +504,11 @@ with TemporaryDirectory() as temporary:
         add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
             + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
-        collate_missing = (b'LC_COLLATE\ncollating-element <abs> from "<b><lost>"\norder_start forward\n'
-                           b'<b>\n...\n<gap>\n<d> <lost>\n<abs>\n<a> "\\x62<abs><c>"\n<c> "<abs>"\n'
+        collate_missing = (b'LC_COLLATE\ncollating-element <abs\\>;name> from "<b><lost>"\norder_start forward\n'
+                           b'<b>\n...\n<gap>\n<d> <lost>\n<abs\\>;name>\n<a> "\\x62<abs\\>;name><c>"\n<c> "<abs\\>;name>"\n'
                            b'order_end\nEND LC_COLLATE\n')
         add("collation-missing", collate_missing)
-        add("collation-missing-invalid", collate_missing.replace(b'<c> "<abs>"', b'<c> "<abs>'))
+        add("collation-missing-invalid", collate_missing.replace(b'<c> "<abs\\>;name>"', b'<c> "<abs\\>;name>'))
         add("charmap-order", b'<code_set_name> UTF-8\nCHARMAP\n<a> \\x61\n<b> \\x62\n<c> \\x63\n<d> \\x64\nEND CHARMAP\n')
         add("missing-order", b"d\nc\na\nb\n")
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
@@ -706,7 +706,7 @@ echo ifs-characters-ok
         add("copy-mixed", b'LC_MESSAGES\ncopy "message-source"\nyesexpr "^y"\nEND LC_MESSAGES\n')
         add("i18n/numeric-source", b'LC_NUMERIC\ndecimal_point ":"\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n')
         add("i18n/locales/message-alias", b'LC_MESSAGES\ncopy "message-source"\nEND LC_MESSAGES\n')
-        add("i18n/locales/message-source", b'comment_char %\nLC_MESSAGES\nyesexpr "^[<upper010><da>]"\n'
+        add("i18n/locales/message-source", b'comment_char %\nLC_MESSAGES\nyesexpr "^[<upper010><d\\>;a>]"\n'
                                          b'noexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
                                          b'LC_TIME\nd_fmt "<unused-symbol>"\nEND LC_TIME\n')
         add("i18n/locales/cycle-a", b'LC_MESSAGES\ncopy "cycle-b"\nEND LC_MESSAGES\n')
@@ -715,17 +715,17 @@ echo ifs-characters-ok
         add("duplicate", number_copy * 2)
         add("mismatched", number_copy + b'LC_MESSAGES\ncopy "C"\nEND LC_TIME\n')
         charmap = (b'<code_set_name> "CP1251"\n<comment_char> %\n<escape_char> /\n<mb_cur_max> 1\n'
-                   b'CHARMAP\n<upper009>...<upper011> /xc3\n<da> /d228\n'
+                   b'CHARMAP\n<upper009>...<upper011> /xc3\n<d/>;a> /d228\n'
                    b'<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
         add("charmap", charmap)
         add("charmap-unicode", b'<escape_char> /\nCHARMAP\n<upper009>...<upper011> <U040F>\n'
-                              b'<da> <U0434>\n<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
+                              b'<d/>;a> <U0434>\n<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
         add("charmap-unicode-utf8", b'CHARMAP\n<U202F> <U202F>\n<face> <U0001F600>\nEND CHARMAP\n')
         add("unicode-source", b'escape_char /\nLC_MESSAGES\nyesexpr "^[/xc4<U0434>]"\nnoexpr "n"\nEND LC_MESSAGES\n')
         add("charmap-conflict", charmap.replace(b"/315", b"/316"))
-        add("charmap-duplicate", charmap.replace(b"END CHARMAP", b"<upper010> /xc4\nEND CHARMAP"))
+        add("charmap-duplicate", charmap.replace(b"END CHARMAP", b"<d/>/;a> /d228\nEND CHARMAP"))
         add("charmap-overflow", charmap.replace(b"END CHARMAP", b"<last0>...<last1> /xff\nEND CHARMAP"))
-        symbolic = b'LC_MESSAGES\nyesexpr "^[<upper010><da>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
+        symbolic = b'LC_MESSAGES\nyesexpr "^[<upper010><d\\>;a>]"\nnoexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
         add("symbolic", symbolic)
         add("undefined-symbol", symbolic.replace(b"<upper010>", b"<upper012>"))
         charmap_utf8 = b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n<U202E>..<U202F> /xe2/x80/xae\nEND CHARMAP\n'
@@ -738,7 +738,7 @@ echo ifs-characters-ok
         add("numeric-incomplete", numeric_number.replace(b"/d175", b""))
         add("numeric-absent", numeric_number.replace(b"/xe2/200/d175", b"/x41"))
         charmap_width = (b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n'
-                         b'<A> /x41\n<B> /x42\n<C> /x43\nEND CHARMAP\nWIDTH_DEFAULT 2\nWIDTH\n<A>...<C> 3\nEND WIDTH\n')
+                         b'<A/>a> /x41\n<B> /x42\n<C> /x43\nEND CHARMAP\nWIDTH_DEFAULT 2\nWIDTH\n<A/>a>...<C> 3\nEND WIDTH\n')
         add("charmap-width", charmap_width)
         add("charmap-width-duplicate", charmap_width.replace(b"END WIDTH", b"<C> 4\nEND WIDTH"))
         add("charmap-width-cp1251",
@@ -747,10 +747,10 @@ echo ifs-characters-ok
         add("charmap-width-ascii", b'<code_set_name> US-ASCII\n<escape_char> /\nCHARMAP\n'
             b'<A> /x41\nEND CHARMAP\nWIDTH\n<A> 5\nEND WIDTH\n')
         add("charmap-classes", b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
-            b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\nEND CHARMAP\n'
+            b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\n<lo/>,a> /xe0\n<up/>;b> /xc1\nEND CHARMAP\n'
             b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
-                       b'blank \\xa0\npunct !\ntoupper (<U0430>, <U0411>)\n'
+                       b'blank \\xa0\npunct !\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
                        b'charclass "CyrTest";"Empty"\nCyrTest <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
         add("named-lines-utf8", "A\nБ\n".encode())
@@ -802,7 +802,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "1700000000", "--ram-mib", "16",
+            [emulator, "run", image, "1800000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
