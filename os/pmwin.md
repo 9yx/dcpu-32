@@ -70,7 +70,7 @@ WinQueryWindowText вызывает WM_QUERYWINDOWPARAMS с флагами WPM_T
 
 WinSubclassWindow заменяет оконную процедуру для одного HWND и возвращает предыдущую. Замена действует и при доставке в очередь другого потока того же процесса. Регистрация класса сохраняет исходную процедуру для новых окон.
 
-WinSendDlgItemMsg находит дочернее окно по ID через WinWindowFromID и синхронно вызывает его оконную процедуру через WinSendMsg. WinSetDlgItemText использует тот же поиск окна и передаёт строку через WinSetWindowText. WinQueryDlgItemText вызывает WinQueryWindowText для найденного окна.
+WinSendDlgItemMsg находит дочернее окно по ID через WinWindowFromID и синхронно вызывает его оконную процедуру через WinSendMsg. WinSetDlgItemText использует тот же поиск окна и передаёт строку через WinSetWindowText. WinQueryDlgItemText вызывает WinQueryWindowText для найденного окна. WinQueryDlgItemShort преобразует десятичный текст в 16-битное значение и сохраняет числовой префикс при недопустимом суффиксе. WinSetDlgItemShort преобразует знаковое или беззнаковое 16-битное значение в десятичную ASCII-строку.
 
 WinOpenClipbrd захватывает общий буфер обмена графического сеанса от имени потока. Ожидание занятого буфера идёт через POSIX poll и допускает входящие синхронные сообщения PM. WinCloseClipbrd освобождает захват, а WinEnumClipbrdFmts перебирает форматы из общего хранилища независимо от захвата буфера.
 

@@ -25,6 +25,12 @@ type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usiz
 type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
 static REJECTED_WINDOW: AtomicU32 = AtomicU32::new(0);
+static DIALOG_NUMBER_OUTPUT: AtomicU32 = AtomicU32::new(0);
+const DIALOG_NUMBER_OUTPUTS: &[&[u8]] = &[b"", b"-32768", b"65535", b"0", b"-1"];
+static DIALOG_NUMBER_INPUT: AtomicU32 = AtomicU32::new(0);
+const DIALOG_NUMBER_INPUTS: &[&[u8]] = &[b"", b"65535\0", b"65536\0", b"-32767\0",
+    b"-32768\0", b"-1\0", b" 1\0", b"+1\0", b"-1x\0", b"1 \0", b"\0", b"\t1\0"];
+
 static PARENT_WINDOW: AtomicU32 = AtomicU32::new(0);
 static DESTROY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
@@ -115,12 +121,24 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             }
             if params.text.is_null() { return 1; }
             let value = unsafe { core::ffi::CStr::from_ptr(params.text.cast()) }.to_bytes();
+            let numeric = DIALOG_NUMBER_OUTPUT.load(Relaxed) as usize;
+            if numeric != 0 {
+                return usize::from(value == DIALOG_NUMBER_OUTPUTS[numeric]);
+            }
             usize::from(value == b"native caption" || value.len() == 4101 && value.iter().all(|&byte| byte == b'Z'))
         }
         dcpu32_win_user::pmwin::WM_QUERYWINDOWPARAMS if first != 0 && second == 0 => {
             use dcpu32_win_user::pmwin::{WindowParams, WPM_CCHTEXT, WPM_TEXT};
             let params = unsafe { &mut *(first as *mut WindowParams) };
             if params.status == WPM_CCHTEXT | WPM_TEXT {
+                let numeric = DIALOG_NUMBER_INPUT.load(Relaxed) as usize;
+                if numeric != 0 && params.text_length == 32 && !params.text.is_null() {
+                    let text = DIALOG_NUMBER_INPUTS[numeric];
+                    let destination = unsafe { core::slice::from_raw_parts_mut(params.text, text.len()) };
+                    destination.copy_from_slice(text);
+                    params.text_length = text.len() as u16 - 1;
+                    return 1;
+                }
                 if hwnd != PARENT_WINDOW.load(Relaxed) && params.text_length != 0 && !params.text.is_null() {
                     let output = unsafe { core::slice::from_raw_parts_mut(params.text, usize::from(params.text_length)) };
                     let end = (output.len() - 1).min(4101);
@@ -1532,6 +1550,35 @@ fn check_window_relations(
     {
         return Err(line!());
     }
+    let query_short: extern "C" fn(&mut Thread<'_>, u32, u16, Option<&mut u16>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(129, b"WINQUERYDLGITEMSHORT")?) };
+    let mut result = 0x5a5a;
+    if query_short(thread, parent, 32, Some(&mut result), 0) != 0 || result != 0 {
+        return Err(line!());
+    }
+    for (index, (signed, expected, value)) in [
+        (0, 1, 0xffff), (0, 0, 0), (1, 1, 0x8001), (1, 0, 0), (0, 0, 0),
+        (1, 1, 1), (1, 0, 0), (1, 0, 0xffff), (1, 0, 1), (1, 0, 0), (1, 0, 0),
+    ].into_iter().enumerate() {
+        DIALOG_NUMBER_INPUT.store(index as u32 + 1, Relaxed);
+        result = 0x5a5a;
+        if query_short(thread, parent, 31, Some(&mut result), signed) != expected || result != value {
+            return Err(line!());
+        }
+    }
+    DIALOG_NUMBER_INPUT.store(0, Relaxed);
+    let set_short: extern "C" fn(&mut Thread<'_>, u32, u16, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(128, b"WINSETDLGITEMSHORT")?) };
+    if set_short(thread, parent, 32, 1, 0) != 0 {
+        return Err(line!());
+    }
+    for (index, (value, signed)) in [(0x8000, 1), (0xffff, 0), (0, 1), (0xffff, 1)].into_iter().enumerate() {
+        DIALOG_NUMBER_OUTPUT.store(index as u32 + 1, Relaxed);
+        if set_short(thread, parent, 31, value, signed) != 1 {
+            return Err(line!());
+        }
+    }
+    DIALOG_NUMBER_OUTPUT.store(0, Relaxed);
     let snapshot = begin(&unbound, parent);
     let skipping = begin(thread, parent);
     let desktop = begin(thread, 0);

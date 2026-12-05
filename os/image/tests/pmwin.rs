@@ -16,8 +16,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut child_painted = false;
     let mut pressed = false;
     let mut released = false;
-    // Includes the cross-process system atom test before the window and paint checks.
-    for _ in 0..50_000 {
+    // Bound the full PM probe, including cross-process calls and pixel checks.
+    for _ in 0..75_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let press = b"native PMWIN press key\n";

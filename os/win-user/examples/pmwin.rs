@@ -311,6 +311,57 @@ pub unsafe extern "C" fn WINQUERYDLGITEMTEXT(
     unsafe { WINQUERYWINDOWTEXT(thread, child, capacity, text) as u16 }
 }
 
+#[link_section = ".text.os2.128"]
+#[no_mangle]
+pub extern "C" fn WINSETDLGITEMSHORT(
+    thread: &mut Thread<'_>, dialog: u32, item: u16, value: u16, signed: u32,
+) -> u32 {
+    let negative = signed != 0 && (value as i16).is_negative();
+    let mut magnitude = if negative { value.wrapping_neg() } else { value };
+    let mut text = [0; 7];
+    let mut start = text.len() - 1;
+    loop {
+        start -= 1;
+        text[start] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 { break; }
+    }
+    if negative {
+        start -= 1;
+        text[start] = b'-';
+    }
+    unsafe { WINSETDLGITEMTEXT(thread, dialog, item, text[start..].as_ptr()) }
+}
+
+#[link_section = ".text.os2.129"]
+#[no_mangle]
+pub extern "C" fn WINQUERYDLGITEMSHORT(
+    thread: &mut Thread<'_>, dialog: u32, item: u16, output: Option<&mut u16>, signed: u32,
+) -> u32 {
+    let Some(output) = output else { return 0; };
+    *output = 0;
+    let mut buffer = [0; 32];
+    unsafe { WINQUERYDLGITEMTEXT(thread, dialog, item, buffer.len() as i16, buffer.as_mut_ptr()); }
+    let mut text = buffer.as_slice();
+    while let Some(rest) = text.strip_prefix(b" ") {
+        text = rest;
+    }
+    let negative = signed != 0 && text.starts_with(b"-");
+    if negative { text = &text[1..]; }
+    let limit = if signed != 0 { i16::MAX as u16 } else { u16::MAX };
+    let mut value = 0u16;
+    let mut digits = 0;
+    for &byte in text.iter().take_while(|&&byte| byte != 0) {
+        if !byte.is_ascii_digit() { break; }
+        let Some(next) = value.checked_mul(10).and_then(|value| value.checked_add(u16::from(byte - b'0')))
+            .filter(|&value| value <= limit) else { return 0; };
+        value = next;
+        digits += 1;
+    }
+    *output = if negative { value.wrapping_neg() } else { value };
+    u32::from(digits != 0 && text.get(digits) == Some(&0))
+}
+
 #[link_section = ".text.os2.84"]
 #[no_mangle]
 pub extern "C" fn WINSTARTTIMER(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16, milliseconds: u32) -> u32 {
