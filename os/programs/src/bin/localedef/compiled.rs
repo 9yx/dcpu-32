@@ -7,7 +7,7 @@ use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
     ffi::InstalledLocaleRecord,
     locale_data::{CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY,
-        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::reencode_ctype_record, read_time_record, write_time_record},
+        Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::reencode_ctype_record, collation::{COLLATE_CATEGORY, reencode_record}, read_time_record, write_time_record},
 };
 
 use super::{compile, source::Definition};
@@ -25,6 +25,9 @@ pub(super) fn copy<'a>(
     let Some(source_codeset) = source_codeset else {
         return Ok(record.bytes);
     };
+    if category == COLLATE_CATEGORY {
+        return reencode_record(record.bytes, codeset, output).ok_or(INVALID);
+    }
     let decoder = Converter::new(b"UTF-8", source_codeset.name()).ok_or(INVALID)?;
     let definition = match category {
         MESSAGE_CATEGORY => {

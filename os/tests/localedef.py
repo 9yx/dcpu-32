@@ -42,6 +42,10 @@ LOCPATH=/tmp LC_COLLATE=custom sort /range-words
 localedef -f CP1251 -i /collation-cp1251 /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xc0=]]' /collation-cp1251-words
+LOCPATH=/tmp localedef -i /copy-collate-installed /tmp/custom
+if LOCPATH=/tmp localedef -f ASCII -i /copy-collate-installed /tmp/custom; then exit 145; fi
+LOCPATH=/tmp LC_COLLATE=custom sort /collation-import-utf8-words
+LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xd0\x90=]]' /collation-import-utf8-words
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
@@ -209,6 +213,13 @@ S
 \xba
 \xc0
 \xc0
+localedef: /copy-collate-installed: invalid or incompatible copied locale record
+\xd1\x8f
+\xd1\x91
+\xe2\x84\x96
+\xd1\x94
+\xd0\x90
+\xd0\x90
 A
 a
 yesexpr="^[oO]"
@@ -504,6 +515,8 @@ echo ifs-characters-ok
         add("range-words", b"\xf4\x8f\xbf\xbe\nF\nA\nD\nC\nB\nS\n")
         add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0451>\n...\n<U0410>\norder_end\nEND LC_COLLATE\n")
         add("collation-cp1251-words", b"\xc0\n\xba\n\xb9\n\xff\n\xb8\n")
+        add("copy-collate-installed", b'LC_COLLATE\ncopy "custom"\nEND LC_COLLATE\n')
+        add("collation-import-utf8-words", "А\nє\n№\nя\nё\n".encode())
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
         add("collation-copy-words", b"a\nA\n")
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'

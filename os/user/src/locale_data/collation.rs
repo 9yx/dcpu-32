@@ -19,12 +19,14 @@ const MAGIC: &[u8] = b"DCPU32-LOCALE\x01L";
 const WITH_CONTRACTIONS: &[u8] = b"DCPU32-LOCALE\x02L";
 const WITH_EXPANSIONS: &[u8] = b"DCPU32-LOCALE\x03L";
 const WITH_RANGES: &[u8] = b"DCPU32-LOCALE\x04L";
+const WITH_INPUT_CODESET: &[u8] = b"DCPU32-LOCALE\x05L";
 const INVALID: u32 = 0x11_0000;
 const KEY_BASE: u32 = 254;
 
 #[derive(Clone, Copy)]
 pub struct CollationRecord<'a> {
     codeset: LocaleCodeset,
+    weight_codeset: LocaleCodeset,
     flags: &'a [u8],
     undefined: &'a [u8],
     entries: &'a [u8],
@@ -34,8 +36,51 @@ pub struct CollationRecord<'a> {
     expansions: &'a [u8],
 }
 
+fn split_input_codeset(record: &[u8]) -> Option<(Option<LocaleCodeset>, &[u8])> {
+    if record.len() > RECORD_MAX {
+        return None;
+    }
+    let Some(tail) = record.strip_prefix(WITH_INPUT_CODESET) else {
+        return Some((None, record));
+    };
+    let name = CStr::from_bytes_until_nul(tail).ok()?;
+    let input = LocaleCodeset::named(name.to_bytes())?;
+    Some((Some(input), &tail[name.to_bytes_with_nul().len()..]))
+}
+
 pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
-    if record.len() > RECORD_MAX { return None; }
+    let (input, payload) = split_input_codeset(record)?;
+    let mut profile = read_weight_record(payload)?;
+    if let Some(input) = input {
+        if profile.flags.is_empty() || !profile.representable_in(input) {
+            return None;
+        }
+        profile.codeset = input;
+    }
+    Some(profile)
+}
+
+/// Copy the ordering rules while changing how byte strings are decoded.
+pub fn reencode_record<'a>(record: &[u8], codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
+    let (_, payload) = split_input_codeset(record)?;
+    let profile = read_record(record)?;
+    if profile.codeset.name() == codeset.name() {
+        return write_parts(output, &[record]);
+    }
+    if profile.weight_codeset.name() == codeset.name() {
+        return write_parts(output, &[payload]);
+    }
+    if profile.flags.is_empty() {
+        // A byte-order locale compares the bytes of its selected codeset.
+        return write_parts(output, &[MAGIC, codeset.name(), b"\0\0"]);
+    }
+    if !profile.representable_in(codeset) {
+        return None;
+    }
+    write_parts(output, &[WITH_INPUT_CODESET, codeset.name(), b"\0", payload])
+}
+
+fn read_weight_record(record: &[u8]) -> Option<CollationRecord<'_>> {
     let has_ranges = record.starts_with(WITH_RANGES);
     let version = if has_ranges {
         WITH_RANGES
@@ -161,7 +206,7 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
         end += 2 + text.len() + weights.len();
     }
     if end != contractions.len() { return None; }
-    Some(CollationRecord { codeset, flags, undefined, entries, ranges, contraction_offsets, contractions, expansions })
+    Some(CollationRecord { codeset, weight_codeset: codeset, flags, undefined, entries, ranges, contraction_offsets, contractions, expansions })
 }
 
 pub fn write_record<'a, 'text>(
@@ -301,9 +346,21 @@ impl<'a> CollationRecord<'a> {
 
     pub(crate) const fn identity(codeset: LocaleCodeset) -> Self {
         Self {
-            codeset, flags: &[], undefined: &[], entries: &[], ranges: &[],
+            codeset, weight_codeset: codeset, flags: &[], undefined: &[], entries: &[], ranges: &[],
             contraction_offsets: &[], contractions: &[], expansions: &[],
         }
+    }
+
+    fn representable_in(self, codeset: LocaleCodeset) -> bool {
+        if codeset.name() == b"UTF-8" || codeset.name() == self.weight_codeset.name() {
+            return true;
+        }
+        let stride = 4 + self.flags.len() * 2;
+        self.entries.chunks_exact(stride).all(|row| {
+            char::from_u32(scalar(row)).is_some_and(|ch| codeset.represents(ch.encode_utf8(&mut [0; 4])))
+        }) && (0..self.contraction_offsets.len() / 2)
+            .all(|index| codeset.represents(self.contraction_at(index).0))
+            && ranges::representable(self.ranges, self.flags.len(), self.weight_codeset, codeset)
     }
 
     pub(crate) fn encoded_character(self, ch: char, output: &mut [u8; 4]) -> Option<&[u8]> {
@@ -443,13 +500,13 @@ impl<'a> CollationRecord<'a> {
         if self.ranges.is_empty() && fallback & UNIQUE == 0 {
             return self.weights(fallback);
         }
-        let ordinal = char::from_u32(character).and_then(|ch| encoded_ordinal(self.codeset, ch));
+        let ordinal = char::from_u32(character).and_then(|ch| encoded_ordinal(self.weight_codeset, ch));
         if let Some(ordinal) = ordinal {
             if let Some(row) = ranges::find(self.ranges, self.flags.len(), ordinal) {
                 return self.dynamic_weights(weight(&row[level * 2..]), ordinal);
             }
         }
-        let invalid = if self.codeset.name() == b"UTF-8" { character } else { character + 256 };
+        let invalid = if self.weight_codeset.name() == b"UTF-8" { character } else { character + 256 };
         self.dynamic_weights(fallback, ordinal.unwrap_or(invalid))
     }
 
@@ -794,6 +851,54 @@ mod tests {
             codeset, &[0], &[0], [('№', weights(1))].into_iter(),
             core::iter::empty(), &[], &ranges, &mut bytes,
         ).is_none());
+    }
+
+    #[test]
+    fn reencoding_collation_preserves_ranges_expansions_and_undefined_order() {
+        let cp1251 = LocaleCodeset::named(b"CP1251").unwrap();
+        let ascii = LocaleCodeset::named(b"ASCII").unwrap();
+        let weights = |rank| [rank, 0, 0, 0, 0, 0, 0, 0];
+        let ranges = [RangeWeights { start: 0xb9, end: 0xc0, weights: weights(2 | UNIQUE) }];
+        let mut original = [0; RECORD_MAX];
+        let original = write_record(
+            cp1251, &[0], &[3 | UNIQUE], [('q', weights(EXPANSION))].into_iter(),
+            [("ЖЖ", weights(1))].into_iter(), &[1, (2 << RANK_SHIFT) | 0xb9], &ranges, &mut original,
+        ).unwrap();
+        let native = read_record(original).unwrap();
+        let mut buffer = [0; RECORD_MAX];
+        let converted = reencode_record(original, LocaleCodeset::UTF8, &mut buffer).unwrap();
+        let profile = read_record(converted).unwrap();
+        assert_eq!(profile.codeset().name(), b"UTF-8");
+        assert_eq!(profile.compare_bytes("№".as_bytes(), "є".as_bytes()), Ordering::Less);
+        assert_eq!(profile.compare_bytes(b"q", "№".as_bytes()), Ordering::Equal);
+        assert_eq!(profile.compare_bytes("Ј".as_bytes(), "©".as_bytes()), Ordering::Less);
+        for (old, new) in [
+            (b"\xb9".as_slice(), "№"), (b"\xba", "є"), (b"q", "q"), (b"\xc6\xc6", "ЖЖ"), (b"\xa3", "Ј"),
+        ] {
+            let key = |record: CollationRecord<'_>, input: &[u8]| {
+                let mut output = [MaybeUninit::uninit(); 16];
+                let length = record.byte_key(input, &mut output);
+                output[..length].iter().map(|byte| unsafe { byte.assume_init() }).collect::<std::vec::Vec<_>>()
+            };
+            assert_eq!(key(native, old), key(profile, new.as_bytes()));
+        }
+        let mut another = [0; RECORD_MAX];
+        assert_eq!(reencode_record(converted, cp1251, &mut another), Some(original));
+        assert!(reencode_record(converted, ascii, &mut another).is_none());
+    }
+
+    #[test]
+    fn reencoding_rejects_lost_interval_members_even_with_no_explicit_rows() {
+        let ascii = LocaleCodeset::named(b"ASCII").unwrap();
+        let range = RangeWeights { start: 0x7f, end: 0x81, weights: [1 | UNIQUE, 0, 0, 0, 0, 0, 0, 0] };
+        let mut original = [0; RECORD_MAX];
+        let original = write_record(
+            LocaleCodeset::UTF8, &[0], &[0], core::iter::empty(), core::iter::empty(), &[], &[range], &mut original,
+        ).unwrap();
+        let mut output = [0; RECORD_MAX];
+        assert!(reencode_record(original, ascii, &mut output).is_none());
+        let invalid = write_parts(&mut output, &[WITH_INPUT_CODESET, b"ASCII\0", original]).unwrap();
+        assert!(read_record(invalid).is_none());
     }
 
     #[test]

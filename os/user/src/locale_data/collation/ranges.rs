@@ -28,6 +28,22 @@ pub fn max_encoded_ordinal(codeset: LocaleCodeset) -> u32 {
     }
 }
 
+/// Check interval members in the original encoded order, ignoring unmapped ordinals.
+pub(super) fn representable(rows: &[u8], levels: usize, source: LocaleCodeset, target: LocaleCodeset) -> bool {
+    let stride = 8 + levels * 2;
+    rows.chunks_exact(stride).all(|row| {
+        let start = scalar(row);
+        let end = scalar(&row[4..]);
+        (start..end).filter_map(|ordinal| {
+            if source.name() == b"UTF-8" {
+                char::from_u32(ordinal)
+            } else {
+                source.charmap().decode_byte(ordinal as u8)
+            }
+        }).all(|character| target.represents(character.encode_utf8(&mut [0; 4])))
+    })
+}
+
 pub(super) fn find(rows: &[u8], levels: usize, ordinal: u32) -> Option<&[u8]> {
     let stride = 8 + levels * 2;
     let (mut low, mut high) = (0, rows.len() / stride);
