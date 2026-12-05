@@ -444,6 +444,7 @@ fn check_window_state(
     {
         return Err(line!());
     }
+    check_window_surface(root)?;
     if invalidate(thread, root, Some(&RectL::new(-3, 5, 10, 70)), 0) != 1
         || invalidate(thread, root, Some(&RectL::new(8, 2, 20, 8)), 0) != 1
         || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 2, 20, 60)
@@ -455,6 +456,26 @@ fn check_window_state(
         return Err(line!());
     }
     Ok(())
+}
+
+fn check_window_surface(hwnd: u32) -> Result<(), u32> {
+    use dcpu32_user::{ninep::HgcControl, time::Timespec};
+    use dcpu32_win_user::SessionWindow;
+
+    let control = dcpu32_user::open(b"/dev/hgcctl", dcpu32_user::O_WRONLY).map_err(|_| line!())?;
+    let mode = write_all(control, &[HgcControl::Graphics as u8]);
+    dcpu32_user::close(control).map_err(|_| line!())?;
+    mode.map_err(|_| line!())?;
+    let process = dcpu32_user::getpid().map_err(|_| line!())?;
+    let mut pixels = [0; 7 * 60];
+    pixels[0] = 0x80;
+    dcpu32_programs::hgc::publish_child_layer(
+        SessionWindow { process, id: hwnd }, dcpu32_gdi::Rect::new(0, 0, 50, 60), &pixels,
+    ).map_err(|_| line!())?;
+    write_all(1, b"native PMWIN surface visible\n").map_err(|_| line!())?;
+    // Let the image test sample the framebuffer before the window is destroyed.
+    dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
+        .map_err(|_| line!())
 }
 
 fn check_timers(

@@ -799,6 +799,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.scanout = None;
         self.writer_process = None;
         self.input.retain(|input, _| matches!(input, SessionInput::Key(_)));
+        self.redraw_child_layers(false);
     }
 
     fn present_color(&mut self, id: u32, index: u32, rect: [u32;4]) -> Result<(), u32> {
@@ -1046,6 +1047,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pm_queues.owner_for_window_request(queue)?;
             if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
             self.windows.position_pm(hwnd, bounds, flags & 1 != 0, flags & 2 != 0, u32::from_le_bytes(behind))?;
+            self.redraw_child_layers(false);
             return Ok(record.len());
         }
         if let Ok(record) = <&[u8; 28]>::try_from(bytes) {
@@ -1128,6 +1130,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                             self.calls.remove_window(hwnd);
                             self.windows.release_pm(hwnd);
                         }
+                        self.remove_closed_pm_surfaces();
                         return Ok(record.len());
                     }
                     pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT => {
@@ -1146,12 +1149,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) {
             self.windows.reset_pm_queue(queue);
             self.calls.close_pm_queue(queue);
+            self.remove_closed_pm_surfaces();
         }
         Ok(size + (bytes.len() - request.len()))
     }
 
     fn pm_paint(&self, queue: u32) -> Option<u32> {
         self.windows.pm_paint(queue, self.pm_queues.paint_filter(queue)?)
+    }
+
+    fn remove_closed_pm_surfaces(&mut self) {
+        if self.child_layers.as_mut().is_some_and(|layers| layers.remove_closed_pm_windows(&self.windows)) {
+            self.redraw_child_layers(true);
+        }
     }
 
     fn reserve_window(&mut self, process: u32) -> Result<u32, u32> {
@@ -2480,7 +2490,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             }
             if let Some((&sysmem::PRESENT_LAYER, header)) = bytes.split_first() {
                 if offset < (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64 { return Err(EINVAL); }
-                if self.scanout.is_none() || !self.display.graphics_mode() { return Err(EBADF); }
+                if !self.display.graphics_mode() { return Err(EBADF); }
+                if self.scanout.is_none() {
+                    let [window, ..] = header.as_chunks::<4>().0 else { return Err(EBADF) };
+                    if self.windows.pm_queue(u32::from_le_bytes(*window)).is_none() {
+                        return Err(EBADF);
+                    }
+                }
                 let (owner, ram, layout) = self.standard.video_buffers.as_ref().ok_or(ENOENT)?.layer(id)?;
                 let changed = self.child_layers.as_mut().ok_or(ENOENT)?
                     .submit(owner, header, ram, layout, &self.windows)?;
@@ -3381,6 +3397,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                         self.pointer_buttons = 0;
                     } else {
                         self.session_ended = false;
+                        self.redraw_child_layers(false);
                     }
                 }
                 _ => return Err(EINVAL),
@@ -3450,6 +3467,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 self.windows.reset_pm_queue(handle);
                 self.pm_queues.close(handle);
                 self.calls.close_pm_queue(handle);
+                self.remove_closed_pm_surfaces();
             }
             GraphicsNode::PmCall(slot) => self.calls.close(slot),
             GraphicsNode::SysmemLease { id, .. } => {
@@ -3767,6 +3785,71 @@ mod tests {
         assert_eq!(visible.get(), (128, 1));
         export.close(buffer);
         export.close(control);
+    }
+
+    #[test]
+    fn pm_desktop_layers_follow_window_geometry_and_queue_lifetime() {
+        use crate::sysmem;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut layers = std::boxed::Box::new(ChildLayers::new());
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_sysmem(crate::SharedRam::allocate).with_child_layers(&mut layers);
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let queue = export.open_io(node, O_RDWR, 10).unwrap();
+        export.write(queue, 0, &pm_queue::bind(5, 2)).unwrap();
+        export.read(queue, 0, &mut [0; 4]).unwrap();
+        let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1);
+        let mut windows = [0; 2];
+        for hwnd in &mut windows {
+            export.write(queue, 0, &create).unwrap();
+            let mut reply = [0; 4];
+            export.read(queue, 0, &mut reply).unwrap();
+            *hwnd = u32::from_le_bytes(reply);
+        }
+        let [back, front] = windows;
+        let position = |hwnd, x: i32, flags, behind| {
+            let mut request = [0; 32];
+            sysmem::encode(&mut request, &[flags, pm_queue::POSITION_WINDOW, hwnd, x as u32,
+                HGC_HEIGHT as u32 - 1, 8, 1, behind]);
+            request
+        };
+        export.write(queue, 0, &position(back, 0, 1, 3)).unwrap();
+        export.write(queue, 0, &position(front, 0, 1, 3)).unwrap();
+
+        for (hwnd, owner, pixels, result) in [(back, 11, 0x80, Err(EPERM)),
+            (back, 10, 0x80, Ok(21)), (front, 10, 0x40, Ok(21))]
+        {
+            let control = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemControl), O_RDWR, owner).unwrap();
+            let mut request = [0; sysmem::CREATE_BYTES];
+            request[0] = sysmem::CREATE;
+            sysmem::encode(&mut request[1..], &[0, 8, 8, 1, 1, 1, 1, sysmem::MONO1, 1]);
+            export.write(control, 0, &request).unwrap();
+            let mut info = [0; sysmem::INFO_BYTES];
+            export.read(control, sysmem::CREATE_BYTES as u64, &mut info).unwrap();
+            let [id, ..] = sysmem::words::<9>(&info).unwrap();
+            let buffer = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemBuffer(id)), O_RDWR, owner).unwrap();
+            export.write(buffer, 0, &[pixels]).unwrap();
+            let mut present = [0; 21];
+            present[0] = sysmem::PRESENT_LAYER;
+            sysmem::encode(&mut present[1..], &[hwnd, 0, 0, 8, 1]);
+            let offset = (sysmem::CREATE_BYTES + sysmem::INFO_BYTES) as u64;
+            assert_eq!(export.write(control, offset, &present), result);
+            export.close(buffer);
+            export.close(control);
+        }
+        assert_eq!(visible.get().0, 0x40);
+        export.write(queue, 0, &position(front, 0, 1, 4)).unwrap();
+        assert_eq!(visible.get().0, 0x80);
+        export.write(queue, 0, &position(front, -1, 1, 3)).unwrap();
+        assert_eq!(visible.get().0, 0x80);
+        export.write(queue, 0, &position(front, 1, 1, 0)).unwrap();
+        assert_eq!(visible.get().0, 0xa0);
+        export.write(queue, 0, &position(front, 1, 0, 0)).unwrap();
+        assert_eq!(visible.get().0, 0x80);
+        export.close(queue);
+        assert_eq!(visible.get().0, 0);
     }
 
     #[test]

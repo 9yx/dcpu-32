@@ -12,17 +12,33 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut machine = Machine::new(board, true);
     let mut output = Vec::new();
     let mut idle = 0;
+    let mut painted = false;
     for _ in 0..30_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
+        let surface = b"native PMWIN surface visible\n";
+        if !painted && output.windows(surface.len()).any(|line| line == surface) {
+            let hgc = machine.bus.hgc().unwrap();
+            assert!(hgc.video_enabled());
+            let frame = hgc.frame();
+            let offset = (frame.height - 30 - 60) * frame.width + 20;
+            assert_ne!(frame.pixels[offset], frame.pixels[offset + 1]);
+            painted = true;
+        }
         let success = b"native PMWIN queue passed\n";
         if output.windows(success.len()).any(|line| line == success) {
+            assert!(painted);
+            let frame = machine.bus.hgc().unwrap().frame();
+            let offset = (frame.height - 30 - 60) * frame.width + 20;
+            assert_eq!(frame.pixels[offset], frame.pixels[offset + 1]);
             return;
         }
         if steps == 0 {
             idle += 1;
             if idle == 30 { break; }
             machine.bus.tick(10_000);
+        } else {
+            idle = 0;
         }
     }
     panic!("guest output: {}", String::from_utf8_lossy(&output));

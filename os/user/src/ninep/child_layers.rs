@@ -18,6 +18,7 @@ struct Surface {
     window: u32,
     bounds: [i32; 4],
     masked: bool,
+    pm: bool,
 }
 
 impl Surface {
@@ -82,6 +83,7 @@ pub struct ChildLayers {
     base_coverage: [[BaseCover; USER_BASE_COVERAGE_LIMIT]; 2],
     base_coverage_count: [usize; 2],
     visible_base: Option<usize>,
+    pm_output: bool,
     #[cfg(test)]
     upload: Option<Upload>,
     #[cfg(test)]
@@ -99,6 +101,7 @@ impl ChildLayers {
             base_coverage: [[BaseCover::EMPTY; USER_BASE_COVERAGE_LIMIT]; 2],
             base_coverage_count: [0; 2],
             visible_base: None,
+            pm_output: false,
             #[cfg(test)]
             upload: None,
             #[cfg(test)]
@@ -189,17 +192,20 @@ impl ChildLayers {
             _ => return Err(EINVAL),
         };
         let window = u32::from_le_bytes(*id);
-        if !windows.owns_foreign_child(owner, window) {
+        let pm_bounds = windows.pm_desktop_surface(owner, window);
+        if pm_bounds.is_none() && !windows.owns_foreign_child(owner, window) {
             return Err(EPERM);
         }
         let bounds = bounds.map(|word| i32::from_le_bytes(*word));
         if bounds == [0; 4] && !masked {
             return Ok((window, None));
         }
-        if intersect(bounds, SCREEN) != bounds || empty(bounds) {
+        if intersect(bounds, SCREEN) != bounds || empty(bounds)
+            || pm_bounds.is_some_and(|[_, _, width, height]| masked || bounds != [0, 0, width, height])
+        {
             return Err(EINVAL);
         }
-        Ok((window, Some(Surface { owner, window, bounds, masked })))
+        Ok((window, Some(Surface { owner, window, bounds, masked, pm: pm_bounds.is_some() })))
     }
 
     pub(super) fn submit(
@@ -225,6 +231,7 @@ impl ChildLayers {
             ram.read(layout.buffer_pitch as usize, &mut self.pixels[slot][len..2 * len]);
         }
         self.surfaces[slot] = Some(surface);
+        self.pm_output |= surface.pm;
         Ok(true)
     }
 
@@ -258,6 +265,17 @@ impl ChildLayers {
         true
     }
 
+    pub(super) fn remove_closed_pm_windows(&mut self, windows: &SessionWindows) -> bool {
+        let mut removed = false;
+        for entry in &mut self.surfaces {
+            if entry.is_some_and(|surface| surface.pm && windows.pm_queue(surface.window).is_none()) {
+                *entry = None;
+                removed = true;
+            }
+        }
+        removed
+    }
+
     pub(super) fn reset_process(&mut self, owner: u32) {
         #[cfg(test)]
         if self.upload.as_ref().is_some_and(|upload| upload.owner == owner) {
@@ -273,7 +291,11 @@ impl ChildLayers {
     pub(super) fn reset_display(&mut self) {
         self.visible_base = None;
         self.base_coverage_count = [0; 2];
-        self.surfaces.fill(None);
+        for entry in &mut self.surfaces {
+            if entry.is_some_and(|surface| !surface.pm) {
+                *entry = None;
+            }
+        }
         #[cfg(test)]
         { self.upload = None; }
     }
@@ -340,12 +362,31 @@ impl ChildLayers {
     }
 
     pub(super) fn present(&self, windows: &SessionWindows, display: &mut impl FrameSink) {
-        let Some(index) = self.visible_base else { return };
-        let base = &self.base[index];
+        let base = self.visible_base.map(|index| &self.base[index]);
+        if base.is_none() && !self.pm_output { return }
         let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); LAYER_LIMIT];
         let mut count = 0;
+        let mut pm_order = [(core::cmp::Reverse(0), 0, 0, [0; 2], [0; 4]); LAYER_LIMIT];
+        let mut pm_count = 0;
         for (slot, &surface) in self.surfaces.iter().enumerate() {
             let Some(surface) = surface else { continue };
+            if surface.pm {
+                let Some((rank, [left, bottom, width, height])) = windows.pm_surface_placement(surface.window) else {
+                    continue;
+                };
+                let top = (HGC_HEIGHT as i32).saturating_sub(bottom.saturating_add(height));
+                let bounds = intersect(SCREEN, [
+                    left, top,
+                    left.saturating_add(width.min(surface.bounds[2])),
+                    top.saturating_add(height.min(surface.bounds[3])),
+                ]);
+                if !empty(bounds) {
+                    pm_order[pm_count] = (core::cmp::Reverse(rank), surface.window, slot, [left, top], bounds);
+                    pm_count += 1;
+                }
+                continue;
+            }
+            if base.is_none() { continue; }
             let mut ancestor_masks = 0u8;
             let Some((root, depth, bounds)) = windows.foreign_layer_clip(
                 surface.owner, surface.window, surface.bounds, |identity| {
@@ -359,11 +400,14 @@ impl ChildLayers {
                 count += 1;
             }
         }
-        if count == 0 {
-            display.stage(0, base);
-            display.present();
-            return;
+        if count == 0 && pm_count == 0 {
+            if let Some(base) = base {
+                display.stage(0, base);
+                display.present();
+                return;
+            }
         }
+        pm_order[..pm_count].sort_unstable();
         order[..count].sort_unstable_by(|&(a_depth, a_id, a_slot, a_root, ..), &(b_depth, b_id, b_slot, b_root, ..)| {
             a_root.cmp(&b_root).then_with(|| windows.compare_branches(
                 (a_depth, a_id, self.surfaces[a_slot].unwrap().owner),
@@ -387,8 +431,9 @@ impl ChildLayers {
             }
         }
         let mut row = [0; HGC_STRIDE];
-        for (y, line) in base.chunks_exact(HGC_STRIDE).enumerate() {
-            row.copy_from_slice(line);
+        for y in 0..HGC_HEIGHT {
+            let start = y * HGC_STRIDE;
+            row.copy_from_slice(base.map_or(&[0; HGC_STRIDE][..], |frame| &frame[start..start + HGC_STRIDE]));
             for &(_, _, slot, root, [left, top, right, bottom], ancestor_masks) in &order[..count] {
                 let y = y as i32;
                 if !(top..bottom).contains(&y) {
@@ -416,16 +461,29 @@ impl ChildLayers {
                         continue;
                     }
                     let light = bit_is_set(source, source_x);
-                    let screen_x = x as usize;
-                    let mask = 0x80 >> (screen_x % 8);
-                    let pixel = &mut row[screen_x / 8];
-                    *pixel = (*pixel & !mask) | if light { mask } else { 0 };
+                    write_bit(&mut row, x as usize, light);
                 }
             }
-            display.stage(y * HGC_STRIDE, &row);
+            for &(_, _, slot, [source_left, source_top], [left, top, right, bottom]) in &pm_order[..pm_count] {
+                let y = y as i32;
+                if !(top..bottom).contains(&y) { continue; }
+                let surface = self.surfaces[slot].unwrap();
+                let start = (y - source_top) as usize * surface.stride();
+                let source = &self.pixels[slot][start..start + surface.stride()];
+                for x in left..right {
+                    write_bit(&mut row, x as usize, bit_is_set(source, (x - source_left) as usize));
+                }
+            }
+            display.stage(start, &row);
         }
         display.present();
     }
+}
+
+fn write_bit(row: &mut [u8], column: usize, light: bool) {
+    let mask = 0x80 >> (column % 8);
+    let pixel = &mut row[column / 8];
+    *pixel = (*pixel & !mask) | if light { mask } else { 0 };
 }
 
 fn base_covers(coverage: &[BaseCover], mut blockers: u64, x: i32, y: i32) -> bool {

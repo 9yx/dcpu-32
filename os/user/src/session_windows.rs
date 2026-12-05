@@ -201,6 +201,21 @@ impl SessionWindows {
         Some(self.pm_window(hwnd)?.queue)
     }
 
+    pub(crate) fn pm_desktop_surface(&self, process: u32, hwnd: u32) -> Option<[i32; 4]> {
+        let pm = self.pm_window(hwnd)?;
+        (pm.parent == 1 && self.windows.iter().flatten().any(|window|
+            window.id == (hwnd & !PM_HWND) && window.process == process)).then_some(pm.bounds)
+    }
+
+    pub(crate) fn pm_surface_placement(&self, hwnd: u32) -> Option<(u32, [i32; 4])> {
+        let pm = self.pm_window(hwnd)?;
+        if pm.parent != 1 || !pm.visible {
+            return None;
+        }
+        let window = self.windows.iter().flatten().find(|window| window.id == (hwnd & !PM_HWND))?;
+        Some((window.sibling_order, pm.bounds))
+    }
+
     fn pm_window_mut(&mut self, hwnd: u32) -> Option<&mut PmWindow> {
         if hwnd & PM_HWND == 0 { return None; }
         let id = hwnd & !PM_HWND;
