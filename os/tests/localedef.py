@@ -17,7 +17,7 @@ if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
 localedef -i /number-minimal /tmp/custom
 if localedef -i /number-missing-radix /tmp/custom; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point thousands_sep grouping
-localedef -i /number /tmp/custom
+localedef -f /usr/share/i18n/charmaps/US-ASCII -i /number-ascii /tmp/custom
 mkdir /tmp/custom/LC_MESSAGES
 if localedef -i /combined /tmp/custom; then exit 164; else case $? in 4) ;; *) exit 165;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
@@ -504,7 +504,8 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "i18n", "i18n/locales", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
+        for folder in ("bin", "i18n", "i18n/locales", "usr", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
+                       "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
                        "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
@@ -514,6 +515,8 @@ with TemporaryDirectory() as temporary:
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
+        charmap_path = "usr/share/i18n/charmaps/US-ASCII"
+        add(charmap_path, (Path(__file__).resolve().parents[1] / "rootfs" / charmap_path).read_bytes())
         add("overlong-class", b"LC_CTYPE\nalpha <U0800>;...;<U0FFF>\nEND LC_CTYPE\n")
         collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"\\143\\d104\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
@@ -692,6 +695,7 @@ echo ifs-characters-ok
                          b'yesexpr "<circumflex><left-square-bracket><s><U0053><right-square-bracket>"\n'
                          b'noexpr "<circumflex-accent><left-square-bracket><n><N><right-square-bracket>"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("number-ascii", b'LC_NUMERIC\ndecimal_point "<comma>"\nthousands_sep "<U002E>"\ngrouping 3;2\nEND LC_NUMERIC\n')
         add("number-minimal", b'LC_NUMERIC\ndecimal_point "<co\\lon>"\nEND LC_NUMERIC\n')
         add("number-missing-radix", b'LC_NUMERIC\nthousands_sep "."\nEND LC_NUMERIC\n')
         add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
@@ -827,7 +831,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "1800000000", "--ram-mib", "16",
+            [emulator, "run", image, "2100000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

@@ -11,6 +11,7 @@ emulator, volume, direct, ninep = sys.argv[1:]
 with tarfile.open(volume) as archive:
     for path, mode in (
         ("etc/passwd", 0o644), ("etc/group", 0o644), ("root", 0o700),
+        ("usr/share/i18n/charmaps/US-ASCII", 0o644),
         ("bin/uname", 0o755), ("bin/head", 0o755), ("bin/sync", 0o755), ("bin/true", 0o755), ("bin/false", 0o755),
         ("bin/pwd", 0o755), ("bin/echo", 0o755), ("bin/basename", 0o755), ("bin/dirname", 0o755),
         ("bin/iconv", 0o755), ("bin/logname", 0o755), ("etc/console-login", 0o644), ("bin/grep", 0o755),

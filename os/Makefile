@@ -14,8 +14,9 @@ GRAPHICS_CLIENTS := -p dcpu32-user -p dcpu32-programs --features dcpu32-programs
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
 MAN_CATALOG := usr/share/man/commands.tsv
+ASCII_CHARMAP := usr/share/i18n/charmaps/US-ASCII
 SHELL_ETC := passwd group hosts networks protocols services console-login
-SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG)
+SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP)
 TEXT_EXTRAS := bc compress uncompress zcat
 SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
 	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
@@ -71,11 +72,13 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES)
 	install -m 755 $(foreach exe,$(SHELL_EXES),"$(exe)") "$(SHELL_ROOT)/bin"; \
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
+	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
 	install -m 644 $(addprefix rootfs/etc/,$(SHELL_ETC)) "$(SHELL_ROOT)/etc"; \
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
-	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)"; \
+	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
+	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)"; \
 	mv "$$temp" "$@"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar emulator
