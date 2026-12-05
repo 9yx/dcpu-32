@@ -1,6 +1,6 @@
 //! Compile LC_COLLATE source references to relative weights.
 
-use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
     locale_data::collation::{BACKWARD, COLLATE_CATEGORY, MAX_LEVELS, MAX_RANK, POSITION, UNIQUE},
@@ -8,7 +8,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::Symbols,
     ctype_source::character,
-    source::{continues, keyword, quoted, uncomment},
+    source::{continues, keyword, quoted, quoted_symbols, uncomment, unicode_name},
 };
 
 type Error = &'static [u8];
@@ -17,6 +17,7 @@ type Weights = [u16; MAX_LEVELS];
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum Element {
     Character(char),
+    Contraction(String),
     Symbol(Vec<u8>),
     Undefined,
 }
@@ -33,6 +34,7 @@ pub(super) struct Definition {
     pub flags: Vec<u8>,
     pub undefined: Weights,
     pub rows: BTreeMap<char, Weights>,
+    pub contractions: BTreeMap<String, Weights>,
 }
 
 pub(super) fn parse<'a>(
@@ -41,7 +43,7 @@ pub(super) fn parse<'a>(
 ) -> Result<Definition, Error> {
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let mut definition = Definition::default();
-    let mut anchors = BTreeSet::new();
+    let mut names = BTreeMap::new();
     let mut order = BTreeMap::new();
     let mut rows = Vec::new();
     let mut finished = false;
@@ -66,22 +68,45 @@ pub(super) fn parse<'a>(
 
         if definition.flags.is_empty() {
             match key {
-                b"copy" if anchors.is_empty() => {
+                b"copy" if names.is_empty() => {
                     if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
                         return Err(b"unsupported locale in copy");
                     }
                     finished = true;
                 }
-                b"collating-symbol" => {
-                    let name = uncomment(tail, comment);
-                    if !symbol_name(name) || character(name, symbols, escape, decoder).is_ok()
-                        || !anchors.insert(name.to_vec())
-                    {
-                        return Err(b"invalid or duplicate collating symbol");
+                b"collating-symbol" | b"collating-element" => {
+                    let (name, rest) = keyword(tail, comment);
+                    if !symbol_name(name) || character(name, symbols, escape, decoder).is_ok() || names.contains_key(name) {
+                        return Err(b"invalid or duplicate collating name");
                     }
+                    let element = if key == b"collating-element" {
+                        let (from, text) = keyword(rest, comment);
+                        if from != b"from" { return Err(b"expected from after collating-element name"); }
+                        let (bytes, remainder) = quoted_symbols(text, escape, |_| true, |name| {
+                            let scalar = match symbols {
+                                Some(symbols) => symbols.get(name).copied(),
+                                None => unicode_name(name).or_else(|| {
+                                    let [byte] = name else { return None };
+                                    byte.is_ascii_alphanumeric().then_some(char::from(*byte))
+                                }),
+                            };
+                            scalar.ok_or(b"undefined collating-element character".as_slice())
+                        })?;
+                        let text = String::from_utf8(bytes).map_err(|_| b"invalid collating-element text".as_slice())?;
+                        if !uncomment(remainder, comment).is_empty() || text.chars().count() < 2
+                            || text.contains('\0') || names.values().any(|entry| matches!(entry, Element::Contraction(value) if value == &text))
+                        {
+                            return Err(b"invalid or duplicate collating-element text");
+                        }
+                        Element::Contraction(text)
+                    } else {
+                        if !uncomment(rest, comment).is_empty() { return Err(b"unexpected collating-symbol operand"); }
+                        Element::Symbol(name.to_vec())
+                    };
+                    names.insert(name.to_vec(), element);
                 }
                 b"order_start" => definition.flags = levels(uncomment(tail, comment))?,
-                _ => return Err(b"expected collating-symbol or order_start in LC_COLLATE"),
+                _ => return Err(b"expected collating declaration or order_start in LC_COLLATE"),
             }
             continue;
         }
@@ -91,7 +116,7 @@ pub(super) fn parse<'a>(
             finished = true;
             continue;
         }
-        let element = identify(key, &anchors, symbols, escape, decoder)?;
+        let element = identify(key, &names, symbols, escape, decoder)?;
         if rows.len() + 1 >= usize::from(MAX_RANK) {
             return Err(b"too many LC_COLLATE weights");
         }
@@ -109,7 +134,7 @@ pub(super) fn parse<'a>(
                     b"" => Weight::Own,
                     b"IGNORE" => Weight::Ignore,
                     b"..." if element == Element::Undefined => Weight::Unique,
-                    field => Weight::Reference(identify(field, &anchors, symbols, escape, decoder)?),
+                    field => Weight::Reference(identify(field, &names, symbols, escape, decoder)?),
                 });
             }
         }
@@ -132,6 +157,7 @@ pub(super) fn parse<'a>(
         match element {
             Element::Undefined => definition.undefined = resolved,
             Element::Character(character) => { definition.rows.insert(character, resolved); }
+            Element::Contraction(text) => { definition.contractions.insert(text, resolved); }
             Element::Symbol(_) => (),
         }
     }
@@ -145,12 +171,12 @@ fn symbol_name(name: &[u8]) -> bool {
 }
 
 fn identify(
-    name: &[u8], anchors: &BTreeSet<Vec<u8>>, symbols: Option<&Symbols>, escape: u8, decoder: Converter,
+    name: &[u8], names: &BTreeMap<Vec<u8>, Element>, symbols: Option<&Symbols>, escape: u8, decoder: Converter,
 ) -> Result<Element, Error> {
     if name == b"UNDEFINED" {
         Ok(Element::Undefined)
-    } else if anchors.contains(name) {
-        Ok(Element::Symbol(name.to_vec()))
+    } else if let Some(element) = names.get(name) {
+        Ok(element.clone())
     } else {
         character(name, symbols, escape, decoder).map(Element::Character)
             .map_err(|_| b"invalid or unsupported LC_COLLATE element".as_slice())

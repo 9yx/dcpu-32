@@ -319,7 +319,19 @@ pub(super) fn unicode_name(symbol: &[u8]) -> Option<char> {
 }
 
 fn quoted_prefix<'a>(
-    mut tail: &'a [u8], escape: u8, symbols: Option<&Symbols>,
+    tail: &'a [u8], escape: u8, symbols: Option<&Symbols>,
+) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
+    quoted_symbols(tail, escape, |tail| symbols.is_some() || tail.first() == Some(&b'U'), |name| {
+        match symbols {
+            Some(symbols) => symbols.get(name).copied().ok_or(b"undefined charmap symbolic name".as_slice()),
+            None => unicode_name(name).ok_or(b"invalid Unicode name".as_slice()),
+        }
+    })
+}
+
+pub(super) fn quoted_symbols<'a>(
+    mut tail: &'a [u8], escape: u8, recognizes_symbol: impl Fn(&[u8]) -> bool,
+    resolve: impl Fn(&[u8]) -> Result<char, &'static [u8]>,
 ) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
     tail = tail.strip_prefix(b"\"").ok_or(b"expected quoted string".as_slice())?;
     let mut result = Vec::new();
@@ -333,13 +345,10 @@ fn quoted_prefix<'a>(
             let (&literal, rest) = tail.split_first().ok_or(b"unfinished escape".as_slice())?;
             tail = rest;
             result.push(literal);
-        } else if byte == b'<' && (symbols.is_some() || tail.first() == Some(&b'U')) {
+        } else if byte == b'<' && recognizes_symbol(tail) {
             let end = tail.iter().position(|&value| value == b'>').ok_or(b"unfinished symbolic name".as_slice())?;
             let name = &tail[..end];
-            let scalar = match symbols {
-                Some(symbols) => symbols.get(name).copied().ok_or(b"undefined charmap symbolic name".as_slice())?,
-                None => unicode_name(name).ok_or(b"invalid Unicode name".as_slice())?,
-            };
+            let scalar = resolve(name)?;
             let mut utf8 = [0; 4];
             result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
             tail = &tail[end + 1..];

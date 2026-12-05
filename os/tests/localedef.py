@@ -94,6 +94,8 @@ a-
 \xc3\xa4a
 a\xc3\xa4
 b
+ch
+c
 x
 y
 \xff
@@ -202,12 +204,12 @@ with TemporaryDirectory() as temporary:
         for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "unlink"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
-        collation = (b"LC_COLLATE\ncollating-symbol <base>\norder_start forward;backward,position\n"
+        collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"<c><h>\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
-                     b"<b>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
+                     b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
-        add("collation-words", b"y\na\xc3\xa4\na-\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
+        add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
         add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0410>\norder_end\nEND LC_COLLATE\n")
         add("collation-cp1251-words", b"\xc0\n\xff\n")
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
