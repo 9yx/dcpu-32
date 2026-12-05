@@ -306,6 +306,7 @@ pub struct QueueApi {
     pub register_class: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32,
     pub create_window: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32,
     pub destroy_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
+    pub register_window_destroy: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
     pub query_class_info: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32,

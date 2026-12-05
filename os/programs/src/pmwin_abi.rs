@@ -31,6 +31,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     register_class: window::register_class,
     create_window: window::create_window,
     destroy_window: window::destroy_window,
+    register_window_destroy: window::register_window_destroy,
     dispatch_message: window::dispatch_message,
     query_window_pos: window::query_window_pos,
     query_class_info: window::query_class_info,

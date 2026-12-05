@@ -434,6 +434,20 @@ pub(super) unsafe extern "C" fn query_class_info(
     1
 }
 
+pub(super) extern "C" fn register_window_destroy(thread: &Thread<'_>, hwnd: u32, register: u32) -> u32 {
+    let request = wire::window_relation(wire::REGISTER_WINDOW_DESTROY, session_window(hwnd), u32::from(register != 0));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+fn send_registered_destroy(thread: &mut Thread<'_>, queue: (u32, i32), hwnd: u32) {
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return; };
+    let request = wire::window_relation(wire::SEND_WINDOW_DESTROYING, hwnd, queue.0);
+    if write_record(fd, &request).is_ok() {
+        let _ = super::await_send(thread, Some(queue), fd);
+    }
+    let _ = close(fd);
+}
+
 fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     let Some(queue) = queue_descriptor(thread) else { return false; };
     if !thread.begin_window_destruction(hwnd) { return false; }
@@ -447,8 +461,12 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
             super::send_window(thread, clipboard_owner, wire::WM_RENDERALLFMTS, 0, 0);
         }
         let mut previous = 0;
-        while let Some((window, proc)) = thread.next_destroying_window(hwnd, previous) {
-            proc(thread, window, WM_DESTROY, 0, 0);
+        while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
+            if queue_descriptor(thread) != Some(queue) { break; }
+            send_registered_destroy(thread, queue, window);
+            if let Some(proc) = thread.window_proc(window) {
+                proc(thread, window, WM_DESTROY, 0, 0);
+            }
             previous = window;
         }
     }

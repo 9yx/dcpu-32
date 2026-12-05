@@ -218,6 +218,7 @@ struct PmWindow {
     visible: bool,
     damage: Option<[i32; 4]>,
     paint_generation: u64,
+    destroy_registrations: u16,
 }
 
 #[derive(Default)]
@@ -457,7 +458,7 @@ impl SessionWindows {
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
             Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false,
-                damage: None, paint_generation: 0 });
+                damage: None, paint_generation: 0, destroy_registrations: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
         self.pm_classes[slot][..class.len()].copy_from_slice(class);
@@ -1053,6 +1054,21 @@ impl SessionWindows {
         self.windows.iter().flatten().filter(|window| window.pm.is_some())
             .map(|window| PM_HWND | window.id)
             .filter(|&hwnd| self.pm_in_subtree(ancestor, hwnd)).max()
+    }
+
+    pub(crate) fn register_pm_destroy(&mut self, hwnd: u32, register: bool) -> Result<(), u32> {
+        if matches!(hwnd, 1 | 2) { return Ok(()); }
+        let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        if register {
+            window.destroy_registrations = window.destroy_registrations.checked_add(1).ok_or(EOVERFLOW)?;
+        } else {
+            window.destroy_registrations = window.destroy_registrations.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pm_destroy_registered(&self, hwnd: u32) -> bool {
+        self.pm_window(hwnd).is_some_and(|window| window.destroy_registrations != 0)
     }
 
     pub(crate) fn release_pm(&mut self, hwnd: u32) {

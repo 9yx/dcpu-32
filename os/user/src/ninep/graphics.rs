@@ -409,7 +409,7 @@ pub struct GraphicsExport<'a, D> {
     mouse_button_swap: i32,
     pm_system_values: SystemValues,
     pm_system_colors: SystemColors,
-    pm_color_notifications: [Option<ColorNotification>; CALL_SLOTS],
+    pm_desktop_notifications: [Option<DesktopNotification>; CALL_SLOTS],
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
     removed_system_items: [bool; SYSTEM_MENU_FLAG_COUNT],
@@ -458,11 +458,26 @@ pub struct GraphicsExport<'a, D> {
 }
 
 #[derive(Clone, Copy)]
-struct ColorNotification {
+struct DesktopNotification {
     process: u32,
     enumeration: u32,
     source: u32,
-    changed: bool,
+    kind: DesktopNotificationKind,
+}
+
+#[derive(Clone, Copy)]
+enum DesktopNotificationKind {
+    SystemColors { changed: bool },
+    WindowDestroying { destroyed: u32 },
+}
+
+impl DesktopNotificationKind {
+    fn message(self) -> (u16, u32) {
+        match self {
+            Self::SystemColors { .. } => (pm_queue::WM_SYSCOLORCHANGE, 0),
+            Self::WindowDestroying { destroyed } => (pm_queue::WM_OTHERWINDOWDESTROYED, destroyed),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -770,7 +785,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             mouse_button_swap: 0,
             pm_system_values: SystemValues::new(),
             pm_system_colors: SystemColors::new(),
-            pm_color_notifications: [None; CALL_SLOTS],
+            pm_desktop_notifications: [None; CALL_SLOTS],
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
             removed_system_items: [false; SYSTEM_MENU_FLAG_COUNT],
@@ -1458,6 +1473,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
+                if operation == pm_queue::REGISTER_WINDOW_DESTROY && u32::from_le_bytes(range) <= 1 {
+                    self.pm_queues.query_process(queue)?;
+                    if Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) { return Err(EBUSY); }
+                    self.windows.register_pm_destroy(window, range[0] != 0)?;
+                    self.pm_queues.set_reply(queue, 1);
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::QUERY_SYS_MODAL && window == 1 && u32::from_le_bytes(range) <= 1 {
                     let process = self.pm_queues.query_process(queue)?;
                     let modal = self.windows.pm_system_modal().unwrap_or_default();
@@ -1841,13 +1863,31 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.calls.notify(slot, None, 0)?;
         let enumeration = self.windows.begin_pm_enumeration(process, 1)?;
         let changed = self.pm_system_colors.update(data);
-        self.pm_color_notifications[usize::from(slot)] = Some(ColorNotification { process, enumeration, source, changed });
-        self.next_pm_color_notification(slot)
+        self.pm_desktop_notifications[usize::from(slot)] = Some(DesktopNotification {
+            process, enumeration, source, kind: DesktopNotificationKind::SystemColors { changed },
+        });
+        self.next_pm_desktop_notification(slot)
     }
 
-    fn next_pm_color_notification(&mut self, slot: u8) -> Result<(), u32> {
+    fn notify_pm_window_destroying(&mut self, slot: u8, source: u32, destroyed: u32) -> Result<(), u32> {
+        let (process, _) = self.calls.sender(slot)?;
+        if self.pm_queues.owner_for_window_request(source)? != process
+            || self.windows.pm_queue(destroyed) != Some(source)
+        {
+            return Err(EPERM);
+        }
+        self.calls.notify(slot, None, 0)?;
+        if !self.windows.pm_destroy_registered(destroyed) { return Ok(()); }
+        let enumeration = self.windows.begin_pm_enumeration(process, 1)?;
+        self.pm_desktop_notifications[usize::from(slot)] = Some(DesktopNotification {
+            process, enumeration, source, kind: DesktopNotificationKind::WindowDestroying { destroyed },
+        });
+        self.next_pm_desktop_notification(slot)
+    }
+
+    fn next_pm_desktop_notification(&mut self, slot: u8) -> Result<(), u32> {
         self.calls.consume_immediate_result(slot)?;
-        let batch = self.pm_color_notifications[usize::from(slot)].ok_or(EBADF)?;
+        let batch = self.pm_desktop_notifications[usize::from(slot)].ok_or(EBADF)?;
         while let Some(window) = self.windows.next_pm_snapshot_window(
             batch.process, batch.enumeration, false, |windows, hwnd| {
                 Self::pm_destruction_pending(&self.pm_queues, windows, hwnd)
@@ -1855,19 +1895,25 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         )? {
             let Some(queue) = self.windows.pm_queue(window) else { continue; };
             let Ok(process) = self.pm_queues.bound_process(queue) else { continue; };
+            let (id, wparam) = batch.kind.message();
             return self.calls.initiate_pm(slot, batch.source, queue, SessionMessage {
-                process, window, id: u32::from(pm_queue::WM_SYSCOLORCHANGE), wparam: 0, lparam: 0,
+                process, window, id: u32::from(id), wparam, lparam: 0,
             });
         }
-        let changed = self.finish_pm_color_notification(slot);
+        let changed = self.finish_pm_desktop_notification(slot);
         self.calls.notify(slot, None, i32::from(changed))
     }
 
-    fn finish_pm_color_notification(&mut self, slot: u8) -> bool {
-        let Some(batch) = self.pm_color_notifications[usize::from(slot)].take() else { return false; };
+    fn finish_pm_desktop_notification(&mut self, slot: u8) -> bool {
+        let Some(batch) = self.pm_desktop_notifications[usize::from(slot)].take() else { return false; };
         self.windows.end_pm_enumeration(batch.process, batch.enumeration);
-        self.windows.invalidate_pm_desktop();
-        batch.changed
+        match batch.kind {
+            DesktopNotificationKind::SystemColors { changed } => {
+                self.windows.invalidate_pm_desktop();
+                changed
+            }
+            DesktopNotificationKind::WindowDestroying { .. } => true,
+        }
     }
 
     fn set_caret_blink_time(&mut self, millis: u32) -> Result<(), u32> {
@@ -2819,8 +2865,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmCall(slot) => {
-                if self.pm_color_notifications[usize::from(slot)].is_some() && self.calls.result_size(slot) != 0 {
-                    self.next_pm_color_notification(slot)?;
+                if self.pm_desktop_notifications[usize::from(slot)].is_some() && self.calls.result_size(slot) != 0 {
+                    self.next_pm_desktop_notification(slot)?;
                 }
                 let CallResult::Returned(errno, result) = self.calls.result(slot)? else { return Err(EINVAL); };
                 let payload = self.calls.reply_payload(slot);
@@ -3300,6 +3346,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             let played = self.pm_system_values.alarm(style).zip(self.speaker)
                                 .is_some_and(|(tone, play)| play(tone, 0).is_ok());
                             self.calls.replace_local_result(slot, i32::from(played))?;
+                            return Ok(request.len());
+                        }
+                        pm_queue::SEND_WINDOW_DESTROYING => {
+                            self.notify_pm_window_destroying(slot, u32::from_le_bytes(*source), u32::from_le_bytes(*window))?;
                             return Ok(request.len());
                         }
                         pm_queue::SET_CLIPBOARD_VIEWER => (),
@@ -4336,7 +4386,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 self.reap_pm_window_resources();
             }
             GraphicsNode::PmCall(slot) => {
-                self.finish_pm_color_notification(slot);
+                self.finish_pm_desktop_notification(slot);
                 if let Some(clipboard) = self.clipboard.as_mut() { clipboard.cancel_call(slot); }
                 self.calls.close(slot);
             }
@@ -5111,6 +5161,84 @@ mod tests {
         assert_eq!(export.windows.pm_system_modal(), Some(other));
         export.close(other_fd);
         assert_eq!(export.windows.pm_system_modal(), None);
+    }
+
+    #[test]
+    fn pm_registered_destroy_reaches_desktop_windows_before_release() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut bind = |process, thread| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(thread, 8)).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            (fd, u32::from_le_bytes(field))
+        };
+        let (source, queue) = bind(30, 2);
+        let (other, other_queue) = bind(40, 3);
+        let mut create = |fd, parent| {
+            let request = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent);
+            export.write(fd, 0, &request).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            u32::from_le_bytes(field)
+        };
+        let root = create(source, 1);
+        let child = create(source, root);
+        let other_root = create(other, 1);
+        let mut word = [0; 4];
+        for value in [0, 1, 0] {
+            let request = pm_queue::window_relation(pm_queue::REGISTER_WINDOW_DESTROY, child, value);
+            export.write(source, 0, &request).unwrap();
+            export.read(source, 0, &mut word).unwrap();
+            assert_eq!(u32::from_le_bytes(word), 1);
+        }
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        let request = pm_queue::window_relation(pm_queue::SEND_WINDOW_DESTROYING, child, queue);
+        export.write(call, 0, &request).unwrap();
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES];
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(result, [0; pm_queue::SEND_RESULT_BYTES]);
+        export.close(call);
+
+        for value in [1, 1, 0] {
+            let request = pm_queue::window_relation(pm_queue::REGISTER_WINDOW_DESTROY, child, value);
+            export.write(source, 0, &request).unwrap();
+            export.read(source, 0, &mut word).unwrap();
+        }
+        let unauthenticated = export.open_io(GraphicsNode::PmSend, O_RDWR, 40).unwrap();
+        assert_eq!(export.write(unauthenticated, 0, &request), Err(EPERM));
+        export.close(unauthenticated);
+        let call = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        export.write(call, 0, &request).unwrap();
+        for fd in [source, other] {
+            export.write(fd, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        }
+        for remaining in [1, 0] {
+            let (fd, target) = if export.calls.pm_call_pending(other_queue) {
+                (other, other_root)
+            } else {
+                (source, root)
+            };
+            let mut bytes = [0; pm_queue::SEND_BYTES];
+            assert_eq!(export.read(fd, 0, &mut bytes), Ok(bytes.len()));
+            let message = SessionMessage::from_bytes(bytes);
+            assert_eq!((message.window, message.id, message.wparam, message.lparam),
+                (target, u32::from(pm_queue::WM_OTHERWINDOWDESTROYED), child, 0));
+            assert!(export.windows.pm_exists(child));
+            let reply = pm_queue::sent_reply(message.process, 0);
+            export.write(fd, 0, &reply).unwrap();
+            assert_eq!(export.read(call, 0, &mut result), if remaining == 1 { Err(EAGAIN) } else { Ok(result.len()) });
+        }
+        assert_eq!(result[4..], 1u32.to_le_bytes());
+        export.close(call);
+        export.destroy_pm_window(child).unwrap();
+        assert!(!export.windows.pm_exists(child));
+        assert!(export.windows.pm_exists(root));
+        assert!(export.windows.pm_exists(other_root));
     }
 
     #[test]

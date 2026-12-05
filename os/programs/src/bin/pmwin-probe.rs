@@ -48,6 +48,7 @@ static COLOR_NOTIFICATION: AtomicU32 = AtomicU32::new(0);
 static VIEWER_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
+static REGISTERED_DESTROY_TRACE: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
@@ -99,6 +100,10 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             FOCUS_PEER.store(first as u32, Relaxed);
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
+        0x0003 if first as u32 == LOCK_TEST_WINDOW.load(Relaxed) && second == 0 => {
+            REGISTERED_DESTROY_TRACE.fetch_add(1, Relaxed);
             0
         }
         0x002b if first == 0 && second == 0 => {
@@ -1476,6 +1481,15 @@ fn check_window_lock(
     {
         return Err(line!());
     }
+    let register: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(40, b"WINREGISTERWINDOWDESTROY")?) };
+    if register(thread, 0, 1) != 0 || register(thread, hwnd, 0) != 1
+        || register(thread, hwnd, 1) != 1 || register(thread, hwnd, 1) != 1
+        || register(thread, hwnd, 0) != 1
+    {
+        return Err(line!());
+    }
+    REGISTERED_DESTROY_TRACE.store(0, Relaxed);
     LOCK_DESTROY_NOTIFIED.store(0, Relaxed);
     LOCK_TEST_WINDOW.store(hwnd, Relaxed);
     let mut args = CheckedWindowLock { hwnd, lock, count, is_window };
@@ -1488,7 +1502,9 @@ fn check_window_lock(
     let destroyed = destroy(thread, hwnd);
     let joined = dcpu32_user::pthread::thread_join(receiver);
     LOCK_TEST_WINDOW.store(0, Relaxed);
-    if destroyed != 1 || joined != Ok(0) || is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0 {
+    if destroyed != 1 || joined != Ok(0) || is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0
+        || REGISTERED_DESTROY_TRACE.load(Relaxed) != 1
+    {
         return Err(line!());
     }
     let query_focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };

@@ -643,3 +643,9 @@ pub extern "C" fn WINSETKEYBOARDSTATETABLE(
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.set_keyboard_state_table)(thread, desktop, table, set) }
 }
+
+#[link_section = ".text.os2.40"]
+#[no_mangle]
+pub extern "C" fn WINREGISTERWINDOWDESTROY(thread: &Thread<'_>, hwnd: u32, register: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.register_window_destroy)(thread, hwnd, register) }
+}
