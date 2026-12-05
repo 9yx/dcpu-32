@@ -223,6 +223,11 @@ pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, deco
         return named_character(&name, symbols).ok_or(UNDEFINED_SYMBOL);
     }
     if name.first() == Some(&escape) {
+        if let [_, literal] = name {
+            if matches!(literal, b',' | b';' | b'<' | b'>') || *literal == escape {
+                return Ok(char::from(*literal));
+            }
+        }
         let mut bytes = [0; 4];
         return decode(encoded_bytes(name, escape, &mut bytes)?, decoder);
     }

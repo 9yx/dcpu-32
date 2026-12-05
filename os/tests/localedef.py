@@ -531,6 +531,11 @@ LC_CTYPE
 \xc5\xbf
 \xc6\x80
 \xee\x80\x80
+;
+,
+<
+>
+\x5c
 localedef: /classes-empty-member: expected LC_CTYPE character
 localedef: /classes-range-width: invalid LC_CTYPE character range
 LC_CTYPE
@@ -910,9 +915,9 @@ echo ifs-characters-ok
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'
-        add("classes-range-utf8", range_class % b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>;")
+        add("classes-range-utf8", range_class % (b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>;" + br"\;;\,;\<;\>;\\;"))
         add("classes-empty-member", range_class % b"A;;Q")
-        add("class-range-utf8-lines", "\u017d\n\u017f\n\u0180\n\u0182\n\ue000\n\ue002\n".encode())
+        add("class-range-utf8-lines", "\u017d\n\u017f\n\u0180\n\u0182\n\ue000\n\ue002\n;\n,\n<\n>\n\\\n".encode())
         add("classes-range-width", range_class % b"<U007F>;...;<U0080>")
         add("classes-range-cp1251", range_class % b"<U2014>;...;<U2122>")
         add("class-range-cp1251-lines", b"\x96\n\x97\n\x99\n\x9a\n")

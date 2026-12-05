@@ -293,6 +293,10 @@ pub(super) fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
 pub(super) fn symbolic_separator(text: &[u8], escape: u8, separator: impl Fn(u8) -> bool) -> usize {
     let mut index = 0;
     while let Some(&byte) = text.get(index) {
+        if byte == escape && index + 1 < text.len() {
+            index += 2;
+            continue;
+        }
         if byte == b'<' {
             if let Ok((_, rest)) = symbolic_prefix(&text[index..], escape) {
                 index = text.len() - rest.len();
