@@ -859,6 +859,8 @@ END LC_COLLATE
 
 From Rust, use `dcpu32_collation::Russian`. The module uses the application allocator and includes the shared ICU4X tables and tables for the Russian language. The guest C archive links this module into the ABI adapter, and `sort` obtains the locale from the process environment. [Comparison module](../collation/src/lib.rs) · [libc adapter](examples/libc/collation.rs) · [Guest check](tests/collation.c) · [Unicode data license](../collation/UNICODE-LICENSE.txt)
 
+The host command `cargo run --manifest-path os/Cargo.toml --locked --release -p dcpu32-collation --example primary-equivalences > primary-equivalences.bin` derives an equivalence table for non-NUL Unicode scalars from the pinned ICU4X data. It compares all classes of the base and Russian profiles before writing the shared file. The file begins with `DCPU32-EQUIV\x01` and contains sorted six-byte rows. Each row has a scalar followed by the smallest non-NUL scalar with the same primary weight, both unsigned 24-bit little-endian values. A scalar omitted from the table is its own representative. This tooling prepares the data for guest pattern matching, which still reads equivalence classes from compiled `localedef` records. [Host generator](../collation/examples/primary-equivalences.rs)
+
 <a id="форматирование-календарного-времени"></a>
 
 ## Calendar time formatting

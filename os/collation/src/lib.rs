@@ -5,8 +5,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::{cmp::Ordering, convert::Infallible, mem::MaybeUninit};
-use icu_collator::{options::CollatorOptions, provider::*, CollationKeySink, Collator};
-use icu_locale_core::locale;
+use icu_collator::{options::{CollatorOptions, Strength}, provider::*, CollationKeySink, Collator};
+use icu_locale_core::{locale, Locale};
 use icu_normalizer::provider::{NormalizerNfdDataV1, NormalizerNfdTablesV1};
 use icu_provider::prelude::*;
 
@@ -19,17 +19,35 @@ pub type Russian = UnicodeCollator;
 
 impl UnicodeCollator {
     pub fn new() -> Self {
-        Self(Collator::try_new_unstable(&GuestData, locale!("ru").into(), CollatorOptions::default())
-            .expect("Russian collation data is compiled in"))
+        Self::with_strength(locale!("ru"), None)
     }
 
     pub fn root() -> Self {
-        Self(Collator::try_new_unstable(&GuestData, locale!("und").into(), CollatorOptions::default())
-            .expect("root collation data is compiled in"))
+        Self::with_strength(locale!("und"), None)
+    }
+
+    pub fn root_primary() -> Self {
+        Self::with_strength(locale!("und"), Some(Strength::Primary))
+    }
+
+    pub fn russian_primary() -> Self {
+        Self::with_strength(locale!("ru"), Some(Strength::Primary))
+    }
+
+    fn with_strength(locale: Locale, strength: Option<Strength>) -> Self {
+        let mut options = CollatorOptions::default();
+        options.strength = strength;
+        Self(Collator::try_new_unstable(&GuestData, locale.into(), options)
+            .expect("root and Russian collation data are compiled in"))
     }
 
     pub fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         self.0.as_borrowed().compare_utf8(left, right)
+    }
+
+    /// Append the sort key without a NUL terminator.
+    pub fn append_key(&self, input: &str, output: &mut Vec<u8>) {
+        let Ok(()) = self.0.as_borrowed().write_sort_key_to(input, output);
     }
 
     pub fn compare_wide(&self, left: &[i32], right: &[i32]) -> Ordering {
@@ -96,5 +114,8 @@ mod tests {
     fn root_and_russian_order_follow_their_profile() {
         assert_eq!(UnicodeCollator::root().compare("ä".as_bytes(), b"z"), Ordering::Less);
         assert_eq!(Russian::new().compare("ёж".as_bytes(), "ж".as_bytes()), Ordering::Less);
+        assert_eq!(UnicodeCollator::root_primary().compare("ä".as_bytes(), b"A"), Ordering::Equal);
+        assert_eq!(UnicodeCollator::root_primary().compare("ё".as_bytes(), "е".as_bytes()), Ordering::Equal);
+        assert_eq!(UnicodeCollator::russian_primary().compare("ё".as_bytes(), "Ё".as_bytes()), Ordering::Equal);
     }
 }
