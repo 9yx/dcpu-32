@@ -5,7 +5,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::encoding::{conversion::LocaleCodeset, Charmap};
-use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::{BuiltinOrder, CollationRecord}};
+use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::{BuiltinOrder, CollationRecord, UnicodeOrder}};
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -65,13 +65,14 @@ static BUILTIN_CTYPE: [CtypeProfile; Charmap::ALL.len()] = {
 enum Builtin {
     Posix,
     Utf8,
+    Unicode,
     Ascii,
     Russian,
     Cyrillic(Charmap),
 }
 
 impl Builtin {
-    const ALL: [Self; 4] = [Self::Posix, Self::Utf8, Self::Ascii, Self::Russian];
+    const ALL: [Self; 5] = [Self::Posix, Self::Utf8, Self::Unicode, Self::Ascii, Self::Russian];
 
     fn named(name: &[u8]) -> Option<Self> {
         match name {
@@ -86,6 +87,7 @@ impl Builtin {
         match self {
             Self::Posix => c"C",
             Self::Utf8 => c"C.UTF-8",
+            Self::Unicode => c"C.UTF-8@unicode",
             Self::Ascii => c"C.ASCII",
             Self::Russian => c"ru_RU.UTF-8",
             Self::Cyrillic(Charmap::Windows1251) => c"ru_RU.CP1251",
@@ -100,7 +102,7 @@ impl Builtin {
         match self {
             Self::Posix => Charmap::Latin1,
             Self::Ascii => Charmap::Ascii,
-            Self::Utf8 | Self::Russian => Charmap::Utf8,
+            Self::Utf8 | Self::Unicode | Self::Russian => Charmap::Utf8,
             Self::Cyrillic(charmap) => charmap,
         }
     }
@@ -129,7 +131,7 @@ pub fn visit_installed_locale_names(search: &[u8], visit: impl FnMut(&[u8])) -> 
 }
 
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
-    [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
+    [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), Builtin::Unicode.name(), c"POSIX", Builtin::Russian.name()].into_iter()
 }
 
 /// Serialize a built-in category and report the codeset used in the record.
@@ -317,12 +319,13 @@ static GLOBAL_NUMERIC: AtomicPtr<NumericLocale> = AtomicPtr::new(ptr::addr_of!(P
 static GLOBAL_MONETARY: AtomicPtr<MonetaryLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_MONETARY).cast_mut());
 pub enum CollationProfile {
     Byte,
-    Russian(LocaleCodeset),
+    Unicode(UnicodeOrder, LocaleCodeset),
     Installed(CollationRecord<'static>),
 }
 
 static BYTE_COLLATION: CollationProfile = CollationProfile::Byte;
-static RUSSIAN_COLLATION: CollationProfile = CollationProfile::Russian(LocaleCodeset::UTF8);
+static RUSSIAN_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::UTF8);
+static ROOT_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Root, LocaleCodeset::UTF8);
 static GLOBAL_COLLATION: AtomicPtr<CollationProfile> = AtomicPtr::new(ptr::addr_of!(BYTE_COLLATION).cast_mut());
 
 impl Locale {
@@ -678,15 +681,23 @@ pub unsafe fn collation_profile(locale: *mut Locale) -> &'static CollationProfil
 /// # Safety
 /// An explicit handle must be a live locale. A null handle selects the current thread locale.
 pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
-    matches!(unsafe { collation_profile(locale) }, CollationProfile::Russian(_))
+    matches!(unsafe { collation_profile(locale) }, CollationProfile::Unicode(UnicodeOrder::Russian, _))
 }
 
 fn builtin_order(builtin: Builtin) -> BuiltinOrder {
-    if matches!(builtin, Builtin::Russian) { BuiltinOrder::Russian(LocaleCodeset::UTF8) } else { BuiltinOrder::Byte }
+    match builtin {
+        Builtin::Russian => BuiltinOrder::Unicode(UnicodeOrder::Russian, LocaleCodeset::UTF8),
+        Builtin::Unicode => BuiltinOrder::Unicode(UnicodeOrder::Root, LocaleCodeset::UTF8),
+        _ => BuiltinOrder::Byte,
+    }
 }
 
 fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
-    if matches!(builtin_order(builtin), BuiltinOrder::Russian(_)) { &RUSSIAN_COLLATION } else { &BYTE_COLLATION }
+    match builtin {
+        Builtin::Russian => &RUSSIAN_COLLATION,
+        Builtin::Unicode => &ROOT_COLLATION,
+        _ => &BYTE_COLLATION,
+    }
 }
 
 /// A checked installed category, with its codeset if the bytes depend on one.

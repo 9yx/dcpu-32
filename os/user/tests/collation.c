@@ -47,6 +47,14 @@ void _start(void) {
     CHECK(strcoll("ёж", "ж") < 0);
     CHECK(setlocale(LC_COLLATE, "POSIX") != NULL);
     CHECK(strcoll("ёж", "ж") > 0);
+    locale_t unicode = newlocale(LC_COLLATE_MASK, "C.UTF-8@unicode", NULL);
+    CHECK(unicode != NULL);
+    CHECK(strcoll_l("ä", "z", unicode) < 0);
+    CHECK(strxfrm_l(a, "ä", sizeof a, unicode) < sizeof a);
+    CHECK(strxfrm_l(b, "z", sizeof b, unicode) < sizeof b && strcmp(a, b) < 0);
+    const wchar_t umlaut[] = {0xe4, 0}, z[] = {'z', 0};
+    CHECK(wcscoll_l(umlaut, z, unicode) < 0);
+    freelocale(unicode);
     CHECK(write(1, "collation ok\n", 13) == 13);
     _Exit(0);
 }

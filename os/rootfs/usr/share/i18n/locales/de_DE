@@ -1,10 +1,10 @@
-# German for Germany. Use C.UTF-8 character classes and byte collation.
+# German for Germany. Use C.UTF-8 character classes and Unicode root collation.
 LC_CTYPE
 copy "C.UTF-8"
 END LC_CTYPE
 
 LC_COLLATE
-copy "C.UTF-8"
+copy "C.UTF-8@unicode"
 END LC_COLLATE
 
 LC_NUMERIC

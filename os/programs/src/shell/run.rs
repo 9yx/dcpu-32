@@ -417,7 +417,8 @@ struct Shell<'a> {
 fn lookup_pattern_locale(
     variables: super::variables::View<'_>, purpose: super::parameters::LocaleUse,
 ) -> super::syntax::PatternLocale<'static> {
-    use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile}, pattern::PatternCtype};
+    use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile},
+        locale_data::collation::UnicodeOrder, pattern::PatternCtype};
 
     let name = |category| {
         [b"LC_ALL".as_slice(), category, b"LANG"].into_iter()
@@ -430,7 +431,12 @@ fn lookup_pattern_locale(
     if matches!(purpose, super::parameters::LocaleUse::Pattern) {
         match named_collation_at(name(b"LC_COLLATE"), path) {
             Ok(CollationProfile::Installed(record)) => locale.collation = Some(*record),
-            Ok(CollationProfile::Russian(codeset)) => locale.path_sort = Some((pathname::sort_russian, *codeset)),
+            Ok(CollationProfile::Unicode(order, codeset)) => {
+                locale.path_sort = Some((match order {
+                    UnicodeOrder::Russian => pathname::sort_russian,
+                    UnicodeOrder::Root => pathname::sort_root,
+                }, *codeset));
+            }
             _ => (),
         }
     }

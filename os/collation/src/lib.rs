@@ -10,15 +10,22 @@ use icu_locale_core::locale;
 use icu_normalizer::provider::{NormalizerNfdDataV1, NormalizerNfdTablesV1};
 use icu_provider::prelude::*;
 
-struct RussianData;
-include!(concat!(env!("OUT_DIR"), "/russian.rs"));
+struct GuestData;
+include!(concat!(env!("OUT_DIR"), "/collation_data.rs"));
 
-pub struct Russian(Collator);
+pub struct UnicodeCollator(Collator);
 
-impl Russian {
+pub type Russian = UnicodeCollator;
+
+impl UnicodeCollator {
     pub fn new() -> Self {
-        Self(Collator::try_new_unstable(&RussianData, locale!("ru").into(), CollatorOptions::default())
+        Self(Collator::try_new_unstable(&GuestData, locale!("ru").into(), CollatorOptions::default())
             .expect("Russian collation data is compiled in"))
+    }
+
+    pub fn root() -> Self {
+        Self(Collator::try_new_unstable(&GuestData, locale!("und").into(), CollatorOptions::default())
+            .expect("root collation data is compiled in"))
     }
 
     pub fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
@@ -66,7 +73,7 @@ impl<T: From<u8>> CollationKeySink for Key<'_, T> {
     }
 }
 
-impl Default for Russian {
+impl Default for UnicodeCollator {
     fn default() -> Self {
         Self::new()
     }
@@ -79,4 +86,15 @@ fn utf16(input: &[i32]) -> Vec<u16> {
         result.extend_from_slice(character.encode_utf16(&mut [0; 2]));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_russian_order_follow_their_profile() {
+        assert_eq!(UnicodeCollator::root().compare("ä".as_bytes(), b"z"), Ordering::Less);
+        assert_eq!(Russian::new().compare("ёж".as_bytes(), "ж".as_bytes()), Ordering::Less);
+    }
 }

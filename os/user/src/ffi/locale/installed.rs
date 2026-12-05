@@ -12,7 +12,7 @@ use crate::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
         classes::{ctype_payload, read_builtin_ctype_record, read_class_record},
-        collation::{BuiltinOrder, COLLATE_CATEGORY, read_builtin_record as read_builtin_collation, read_record as read_collation},
+        collation::{BuiltinOrder, COLLATE_CATEGORY, UnicodeOrder, read_builtin_record as read_builtin_collation, read_record as read_collation},
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -107,14 +107,17 @@ pub(super) fn collation_at(
             let builtin = read_builtin_collation(bytes);
             match builtin {
                 Some(BuiltinOrder::Byte) => return Ok(&super::BYTE_COLLATION),
-                Some(BuiltinOrder::Russian(codeset)) if codeset.name() == b"UTF-8" => {
-                    return Ok(&super::RUSSIAN_COLLATION);
+                Some(BuiltinOrder::Unicode(order, codeset)) if codeset.name() == b"UTF-8" => {
+                    return Ok(match order {
+                        UnicodeOrder::Russian => &super::RUSSIAN_COLLATION,
+                        UnicodeOrder::Root => &super::ROOT_COLLATION,
+                    });
                 }
                 _ => {}
             }
             if (*record).collation.is_null() {
                 let data = match builtin {
-                    Some(BuiltinOrder::Russian(codeset)) => super::CollationProfile::Russian(codeset),
+                    Some(BuiltinOrder::Unicode(order, codeset)) => super::CollationProfile::Unicode(order, codeset),
                     _ => super::CollationProfile::Installed(read_collation(bytes).ok_or(EINVAL)?),
                 };
                 let profile = super::super::malloc(size_of::<super::CollationProfile>()).cast::<super::CollationProfile>();

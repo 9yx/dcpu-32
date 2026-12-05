@@ -7,8 +7,16 @@ use core::{
     mem::MaybeUninit,
     ptr, slice,
 };
-use dcpu32_collation::Russian;
+use dcpu32_collation::UnicodeCollator;
 use dcpu32_user::ffi::{collation_profile, strcmp, wcscmp, wcslen, CollationProfile, Locale, Wchar};
+use dcpu32_user::locale_data::collation::UnicodeOrder;
+
+fn unicode_collator(order: UnicodeOrder) -> UnicodeCollator {
+    match order {
+        UnicodeOrder::Root => UnicodeCollator::root(),
+        UnicodeOrder::Russian => UnicodeCollator::new(),
+    }
+}
 
 #[no_mangle]
 unsafe extern "C" fn strcoll(left: *const c_char, right: *const c_char) -> c_int {
@@ -27,8 +35,8 @@ unsafe extern "C" fn strcoll_l(
     let right = unsafe { CStr::from_ptr(right) }.to_bytes();
     (match profile {
         CollationProfile::Installed(record) => record.compare_bytes(left, right),
-        CollationProfile::Russian(codeset) => {
-            Russian::new().compare(codeset.collation_utf8(left, &mut String::new()),
+        CollationProfile::Unicode(order, codeset) => {
+            unicode_collator(*order).compare(codeset.collation_utf8(left, &mut String::new()),
                                    codeset.collation_utf8(right, &mut String::new()))
         }
         CollationProfile::Byte => unreachable!(),
@@ -49,8 +57,8 @@ unsafe extern "C" fn strxfrm_l(
         CollationProfile::Installed(record) => {
             record.byte_key(src.to_bytes(), unsafe { destination(dst.cast::<u8>(), capacity) })
         }
-        CollationProfile::Russian(codeset) => {
-            Russian::new().key(codeset.collation_utf8(src.to_bytes(), &mut String::new()),
+        CollationProfile::Unicode(order, codeset) => {
+            unicode_collator(*order).key(codeset.collation_utf8(src.to_bytes(), &mut String::new()),
                                unsafe { destination(dst.cast::<u8>(), capacity) })
         }
         CollationProfile::Byte => {
@@ -80,7 +88,8 @@ unsafe extern "C" fn wcscoll_l(
     let right = unsafe { slice::from_raw_parts(right, wcslen(right)) };
     (match profile {
         CollationProfile::Installed(record) => record.compare_wide(left, right),
-        _ => Russian::new().compare_wide(left, right),
+        CollationProfile::Unicode(order, _) => unicode_collator(*order).compare_wide(left, right),
+        CollationProfile::Byte => unreachable!(),
     }) as c_int
 }
 
@@ -98,7 +107,7 @@ unsafe extern "C" fn wcsxfrm_l(
         CollationProfile::Installed(record) => record.wide_key(
             unsafe { slice::from_raw_parts(src, len) }, unsafe { destination(dst, count) },
         ),
-        CollationProfile::Russian(_) => Russian::new().wide_key(
+        CollationProfile::Unicode(order, _) => unicode_collator(*order).wide_key(
             unsafe { slice::from_raw_parts(src, len) }, unsafe { destination(dst, count) },
         ),
         CollationProfile::Byte => {

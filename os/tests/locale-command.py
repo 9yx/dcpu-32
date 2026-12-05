@@ -61,6 +61,8 @@ for profile in en_US de_DE; do
     localedef -f UTF-8 -i "$profile" "/tmp/$profile.UTF-8"
     LOCPATH=/tmp LC_ALL="$profile.UTF-8" locale -k charmap d_fmt decimal_point currency_symbol yesexpr
     LOCPATH=/tmp LC_ALL="$profile.UTF-8" date -u '+%A %B %x %X'
+    LOCPATH=/tmp LC_ALL="$profile.UTF-8" sort /regional-order
+    LOCPATH=/tmp LC_ALL="$profile.UTF-8" sh /regional-glob
 done
 printf 'locale passed\n'
 """
@@ -93,12 +95,14 @@ LC_ALL=POSIX
 C
 C.ASCII
 C.UTF-8
+C.UTF-8@unicode
 POSIX
 ru_RU.UTF-8
 system-test
 C
 C.ASCII
 C.UTF-8
+C.UTF-8@unicode
 POSIX
 catalog-test
 duplicate
@@ -109,6 +113,7 @@ LC_NUMERIC
 C
 C.ASCII
 C.UTF-8
+C.UTF-8@unicode
 POSIX
 catalog-test
 duplicate
@@ -194,6 +199,10 @@ decimal_point="."
 currency_symbol="$"
 yesexpr="^[yY]"
 Tuesday January 01/02/2024 03:04:05 AM
+ä
+z
+/regional/ä
+/regional/z
 LC_CTYPE
 LC_COLLATE
 LC_NUMERIC
@@ -206,6 +215,10 @@ decimal_point=","
 currency_symbol="€"
 yesexpr="^[jJ]"
 Dienstag Januar 02.01.2024 03:04:05
+ä
+z
+/regional/ä
+/regional/z
 locale passed
 $ exit
 console: stopped
@@ -229,19 +242,23 @@ with TemporaryDirectory() as directory:
         for directory in (
             "bin", "usr", "usr/lib", "usr/lib/locale", "usr/lib/locale/system-test",
             "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps", "usr/share/i18n/charmaps/directory", "usr/share/i18n/locales",
-            "locale-catalog", "locale-fallback", "locale-catalog/catalog-test",
+            "locale-catalog", "locale-fallback", "locale-catalog/catalog-test", "regional",
             "locale-catalog/duplicate", "locale-fallback/duplicate", "locale-catalog/invalid!",
             "locale-catalog/empty", "locale-catalog/corrupt", "locale-catalog/shadowed",
             "locale-fallback/shadowed", "locale-catalog/mixed", "locale-fallback/mixed",
         ):
             add(archive, directory)
-        for name in ("sh", "locale", "printf", "date", "localedef"):
+        for name in ("sh", "locale", "printf", "date", "localedef", "sort"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         charmap = "usr/share/i18n/charmaps/US-ASCII"
         add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
         for profile in ("en_US", "de_DE"):
             source = f"usr/share/i18n/locales/{profile}"
             add(archive, source, (Path(__file__).resolve().parents[1] / "rootfs" / source).read_bytes())
+        add(archive, "regional-order", "z\nä\n".encode())
+        add(archive, "regional/ä", b"")
+        add(archive, "regional/z", b"")
+        add(archive, "regional-glob", b"set -- /regional/*\nprintf '%s\\n' \"$@\"\n")
         messages = b"DCPU32-LOCALE\x01M^[sS]\0^[nN]\0"
         for directory in ("usr/lib/locale/system-test", "locale-catalog/catalog-test",
                           "locale-catalog/duplicate", "locale-fallback/duplicate",

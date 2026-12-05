@@ -25,16 +25,19 @@ const INVALID: u32 = 0x11_0000;
 const KEY_BASE: u32 = 254;
 
 #[derive(Clone, Copy)]
+pub enum UnicodeOrder { Root, Russian }
+
+#[derive(Clone, Copy)]
 pub(crate) enum BuiltinOrder {
     Byte,
-    Russian(LocaleCodeset),
+    Unicode(UnicodeOrder, LocaleCodeset),
 }
 
 impl BuiltinOrder {
     pub(crate) fn codeset(self) -> LocaleCodeset {
         match self {
             Self::Byte => LocaleCodeset::UTF8,
-            Self::Russian(codeset) => codeset,
+            Self::Unicode(_, codeset) => codeset,
         }
     }
 }
@@ -42,10 +45,11 @@ impl BuiltinOrder {
 pub(crate) fn read_builtin_record(record: &[u8]) -> Option<BuiltinOrder> {
     match record.strip_prefix(BUILTIN_MAGIC)? {
         b"B" => Some(BuiltinOrder::Byte),
-        b"R" => Some(BuiltinOrder::Russian(LocaleCodeset::UTF8)),
-        [b'R', name @ ..] => {
-            let name = CStr::from_bytes_with_nul(name).ok()?;
-            LocaleCodeset::named(name.to_bytes()).map(BuiltinOrder::Russian)
+        [kind @ (b'R' | b'U'), name @ ..] => {
+            let order = if *kind == b'R' { UnicodeOrder::Russian } else { UnicodeOrder::Root };
+            let codeset = if name.is_empty() { LocaleCodeset::UTF8 }
+                else { LocaleCodeset::named(CStr::from_bytes_with_nul(name).ok()?.to_bytes())? };
+            Some(BuiltinOrder::Unicode(order, codeset))
         }
         _ => None,
     }
@@ -54,10 +58,14 @@ pub(crate) fn read_builtin_record(record: &[u8]) -> Option<BuiltinOrder> {
 pub(crate) fn write_builtin_record(order: BuiltinOrder, output: &mut [u8]) -> Option<&[u8]> {
     match order {
         BuiltinOrder::Byte => write_parts(output, &[BUILTIN_MAGIC, b"B"]),
-        BuiltinOrder::Russian(codeset) if codeset.name() == b"UTF-8" => {
-            write_parts(output, &[BUILTIN_MAGIC, b"R"])
+        BuiltinOrder::Unicode(order, codeset) => {
+            let kind = match order { UnicodeOrder::Russian => b"R", UnicodeOrder::Root => b"U" };
+            if codeset.name() == b"UTF-8" {
+                write_parts(output, &[BUILTIN_MAGIC, kind])
+            } else {
+                write_parts(output, &[BUILTIN_MAGIC, kind, codeset.name(), b"\0"])
+            }
         }
-        BuiltinOrder::Russian(codeset) => write_parts(output, &[BUILTIN_MAGIC, b"R", codeset.name(), b"\0"]),
     }
 }
 
@@ -102,7 +110,7 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
 pub fn reencode_record<'a>(record: &[u8], codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
     if let Some(builtin) = read_builtin_record(record) {
         return match builtin {
-            BuiltinOrder::Russian(_) => write_builtin_record(BuiltinOrder::Russian(codeset), output),
+            BuiltinOrder::Unicode(order, _) => write_builtin_record(BuiltinOrder::Unicode(order, codeset), output),
             BuiltinOrder::Byte => write_parts(output, &[record]),
         };
     }

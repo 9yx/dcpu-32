@@ -8,7 +8,7 @@ mod lines;
 
 use alloc::{collections::BinaryHeap, string::String, vec::Vec};
 use core::{cmp::Ordering, ops::Range};
-use dcpu32_collation::Russian;
+use dcpu32_collation::UnicodeCollator;
 use dcpu32_programs::{
     io::{diagnostic, input, number, write_all},
     sort::{Key, Modifiers, Order, PATHNAME_ORDER_OPTION},
@@ -18,6 +18,7 @@ use dcpu32_user::{
     close, fstat, ftruncate, open, open_mode, ENOMEM, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     encoding::conversion::LocaleCodeset,
     ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
+    locale_data::collation::UnicodeOrder,
     stat::{S_IFMT, S_IFREG},
 };
 use lines::{for_each_line, BufferedOutput, LineReader};
@@ -93,7 +94,14 @@ impl<'a> Options<'a> {
     }
 }
 
-fn pathname_order<'a>(paths: impl Iterator<Item = &'a [u8]>, codeset: LocaleCodeset) -> i32 {
+fn unicode_collator(order: UnicodeOrder) -> UnicodeCollator {
+    match order {
+        UnicodeOrder::Root => UnicodeCollator::root(),
+        UnicodeOrder::Russian => UnicodeCollator::new(),
+    }
+}
+
+fn pathname_order<'a>(paths: impl Iterator<Item = &'a [u8]>, codeset: LocaleCodeset, order: UnicodeOrder) -> i32 {
     use dcpu32_user::wordexp::MAX_WORDS;
 
     let mut names = [&[][..]; MAX_WORDS];
@@ -105,9 +113,9 @@ fn pathname_order<'a>(paths: impl Iterator<Item = &'a [u8]>, codeset: LocaleCode
         indices[count] = count as u8;
         count += 1;
     }
-    let russian = Russian::new();
+    let collator = unicode_collator(order);
     indices[..count].sort_unstable_by(|&left, &right| {
-        russian.compare(codeset.collation_utf8(names[usize::from(left)], &mut String::new()),
+        collator.compare(codeset.collation_utf8(names[usize::from(left)], &mut String::new()),
                         codeset.collation_utf8(names[usize::from(right)], &mut String::new())).then(left.cmp(&right))
     });
     if write_all(1, &indices[..count]).is_ok() { 0 } else { 2 }
@@ -118,18 +126,26 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.next_if_eq(&PATHNAME_ORDER_OPTION).is_some() {
         let codeset = start.environment_value(c"DCPU32_PATHNAME_CODESET")
             .and_then(|name| LocaleCodeset::named(name.to_bytes())).unwrap_or(LocaleCodeset::UTF8);
-        return pathname_order(args, codeset);
+        let order = if start.environment_value(c"DCPU32_PATHNAME_ROOT").is_some() {
+            UnicodeOrder::Root
+        } else {
+            UnicodeOrder::Russian
+        };
+        return pathname_order(args, codeset, order);
     }
     let Some(options) = Options::parse(&mut args) else { return usage() };
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));
     let profile = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
         .and_then(|name| named_collation(name).ok()).unwrap_or(&CollationProfile::Byte);
-    let russian = matches!(profile, CollationProfile::Russian(_)).then(Russian::new);
+    let unicode = match profile {
+        CollationProfile::Unicode(order, _) => Some(unicode_collator(*order)),
+        _ => None,
+    };
     let collate = |left: &[u8], right: &[u8]| match profile {
         CollationProfile::Byte => left.cmp(right),
-        CollationProfile::Russian(codeset) => {
-            russian.as_ref().unwrap().compare(codeset.collation_utf8(left, &mut String::new()),
+        CollationProfile::Unicode(_, codeset) => {
+            unicode.as_ref().unwrap().compare(codeset.collation_utf8(left, &mut String::new()),
                                               codeset.collation_utf8(right, &mut String::new()))
         }
         CollationProfile::Installed(record) => record.compare_bytes(left, right),
