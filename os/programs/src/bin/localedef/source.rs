@@ -2,7 +2,7 @@
 
 use alloc::{borrow::Cow, vec::Vec};
 use super::{c_escape, charmap_file::{Symbols, numeric_escape, symbolic_prefix}, collate_source, ctype_source, failure::Failure};
-use dcpu32_user::{EINVAL, encoding::conversion::{Converter, LocaleCodeset}, ffi::InstalledLocaleRecord};
+use dcpu32_user::{EINVAL, encoding::conversion::{Converter, LocaleCodeset}};
 use core::{mem::MaybeUninit, ops::RangeInclusive};
 use dcpu32_user::locale_data::{
     ALT_DIGITS_MAX, CTYPE_CATEGORY, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
@@ -13,7 +13,7 @@ const CATEGORIES: &[&[u8]] = &[COLLATE_CATEGORY, CTYPE_CATEGORY, MESSAGE_CATEGOR
 
 pub(super) enum Definition {
     Copy(Vec<u8>),
-    Compiled(InstalledLocaleRecord),
+    Compiled { bytes: Cow<'static, [u8]>, codeset: Option<LocaleCodeset> },
     Ctype(ctype_source::Definition),
     Collate(collate_source::Definition),
     Messages(Vec<u8>, Vec<u8>),

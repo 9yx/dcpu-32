@@ -30,6 +30,17 @@ unlink /tmp/privatetest/LC_NUMERIC
 rmdir /tmp/public/publictest
 rmdir /tmp/public
 rmdir /tmp/privatetest
+localedef -i /copy-builtin /tmp/builtin
+LOCPATH=/tmp LC_TIME=builtin LC_NUMERIC=builtin LC_MONETARY=builtin LC_MESSAGES=builtin locale -k d_fmt decimal_point currency_symbol yesexpr
+if localedef -f ASCII -i /copy-builtin-time /tmp/builtin; then exit 183; else case $? in 4) ;; *) exit 184;; esac; fi
+LOCPATH=/tmp LC_TIME=builtin date -u '+%B'
+localedef -f CP1251 -i /copy-builtin-time /tmp/builtin
+LOCPATH=/tmp LC_TIME=builtin date -u '+%B'
+unlink /tmp/builtin/LC_TIME
+unlink /tmp/builtin/LC_NUMERIC
+unlink /tmp/builtin/LC_MONETARY
+unlink /tmp/builtin/LC_MESSAGES
+rmdir /tmp/builtin
 localedef -i /collation /tmp/custom
 if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
 if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
@@ -222,6 +233,18 @@ LC_NUMERIC
 LC_MESSAGES
 decimal_point=":"
 LC_NUMERIC
+LC_TIME
+LC_NUMERIC
+LC_MONETARY
+LC_MESSAGES
+d_fmt="%d.%m.%Y"
+decimal_point=","
+currency_symbol="\xe2\x82\xbd"
+yesexpr="^[yY]"
+localedef: /copy-builtin-time: copied calendar is not representable in the selected charmap
+\xd1\x8f\xd0\xbd\xd0\xb2\xd0\xb0\xd1\x80\xd1\x8f
+LC_TIME
+\xff\xed\xe2\xe0\xf0\xff
 LC_COLLATE
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
@@ -724,6 +747,12 @@ echo ifs-characters-ok
         add("number-ascii", b'LC_NUMERIC\ndecimal_point "<comma>"\nthousands_sep "<U002E>"\ngrouping 3;2\nEND LC_NUMERIC\n')
         add("number-minimal", b'LC_NUMERIC\ndecimal_point "<co\\lon>"\nEND LC_NUMERIC\n')
         add("number-missing-radix", b'LC_NUMERIC\nthousands_sep "."\nEND LC_NUMERIC\n')
+        copy_builtin_time = b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n'
+        add("copy-builtin-time", copy_builtin_time)
+        add("copy-builtin", copy_builtin_time
+            + b'LC_NUMERIC\ncopy "ru_RU.utf8"\nEND LC_NUMERIC\n'
+            + b'LC_MONETARY\ncopy "ru_RU.UTF-8"\nEND LC_MONETARY\n'
+            + b'LC_MESSAGES\ncopy "ru_RU.UTF-8"\nEND LC_MESSAGES\n')
         add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
         add("money", b'comment_char $\nescape_char /\nLC_MONETARY\n'

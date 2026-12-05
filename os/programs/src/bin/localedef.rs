@@ -141,10 +141,12 @@ fn run(start: &Startup<'_>) -> i32 {
         for (category, definition) in definitions {
             let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path, &mut warn)?;
             let bytes = match definition {
-                source::Definition::Compiled(record) => compiled::copy(category, record, codeset, widths, &mut buffer)?,
-                definition => compile(definition, codeset, widths, &mut buffer)?.1,
+                source::Definition::Compiled { bytes, codeset: source_codeset } => {
+                    compiled::copy(category, &bytes, source_codeset, codeset, widths, &mut buffer)?.to_vec()
+                }
+                definition => compile(definition, codeset, widths, &mut buffer)?.1.to_vec(),
             };
-            records.push((category, bytes.to_vec()));
+            records.push((category, bytes));
         }
         if !widths.is_empty() && !records.iter().any(|(category, _)| *category == CTYPE_CATEGORY) {
             records.push((CTYPE_CATEGORY, widths.to_vec()));
@@ -184,7 +186,9 @@ fn compile<'a>(
 ) -> Result<(&'static [u8], &'a [u8]), Failure> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
-        source::Definition::Copy(_) | source::Definition::Compiled(_) => unreachable!("copy resolved before compilation"),
+        source::Definition::Copy(_) | source::Definition::Compiled { .. } => {
+            unreachable!("copy resolved before compilation")
+        }
         source::Definition::Ctype(data) => {
             let named = data.named.iter().map(|(name, members)| (name.as_slice(), members.iter().copied()));
             let record = write_class_record(codeset, widths, data.entries.into_iter(),

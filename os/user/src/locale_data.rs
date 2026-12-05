@@ -41,7 +41,10 @@ pub struct TimeRecord<'a> {
 }
 
 pub fn posix_time_fields() -> TimeFields<'static> {
-    let locale = &crate::calendar::locale::POSIX_TIME;
+    time_fields(&crate::calendar::locale::POSIX_TIME)
+}
+
+pub(crate) fn time_fields(locale: &crate::calendar::locale::TimeLocale) -> TimeFields<'static> {
     let mut fields = [c""; TIME_FIELDS];
     fields[..6].copy_from_slice(&[locale.date_time, locale.date, locale.time, locale.time_ampm, locale.am, locale.pm]);
     fields[6..13].copy_from_slice(&locale.weekdays);
