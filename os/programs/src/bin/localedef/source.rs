@@ -1,8 +1,9 @@
 //! Read a supported category section from a POSIX locale source.
 
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
-    MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY,
+    ALT_DIGITS_MAX, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY,
     STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages,
 };
 
@@ -10,7 +11,7 @@ pub(super) enum Definition {
     Messages(Vec<u8>, Vec<u8>),
     Numeric(Vec<u8>, Vec<u8>, Vec<u8>),
     Monetary([Vec<u8>; MONETARY_STRINGS.len()], [u8; MONETARY_SETTINGS.len()]),
-    Time([Option<Vec<Vec<u8>>>; TIME_KEYWORDS.len()]),
+    Time([Option<Vec<Vec<u8>>>; TIME_KEYWORDS.len()], Option<Vec<u8>>),
 }
 
 pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
@@ -22,6 +23,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
     let mut money_strings: [Option<Vec<u8>>; MONETARY_STRINGS.len()] = Default::default();
     let mut money_settings: [Option<u8>; MONETARY_SETTINGS.len()] = Default::default();
     let mut time_fields: [Option<Vec<Vec<u8>>>; TIME_KEYWORDS.len()] = Default::default();
+    let mut alternate_digits = None;
     let mut copied = false;
 
     let mut lines = text.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii);
@@ -67,7 +69,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
         }
         if key == b"copy" && values.iter().all(Option::is_none)
             && money_strings.iter().all(Option::is_none) && money_settings.iter().all(Option::is_none)
-            && time_fields.iter().all(Option::is_none)
+            && time_fields.iter().all(Option::is_none) && alternate_digits.is_none()
         {
             if !matches!(quoted(tail, escape, comment)?.as_slice(), b"C" | b"POSIX") {
                 return Err(b"unsupported locale in copy");
@@ -87,12 +89,24 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
             continue;
         }
         if active == TIME_CATEGORY {
+            if key == b"alt_digits" {
+                if alternate_digits.is_some() {
+                    return Err(b"duplicate locale category keyword");
+                }
+                let symbols = quoted_list(tail, escape, comment, 1..=ALT_DIGITS_MAX)?;
+                if symbols.iter().any(|symbol| symbol.contains(&b';')) {
+                    return Err(b"an alternative number cannot contain the list separator");
+                }
+                alternate_digits = Some(symbols.join(&b';'));
+                continue;
+            }
             let index = TIME_KEYWORDS.iter().position(|&(field, _)| field == key)
                 .ok_or(b"unsupported LC_TIME keyword".as_slice())?;
             if time_fields[index].is_some() {
                 return Err(b"duplicate locale category keyword");
             }
-            time_fields[index] = Some(quoted_list(tail, escape, comment, TIME_KEYWORDS[index].1)?);
+            let count = TIME_KEYWORDS[index].1;
+            time_fields[index] = Some(quoted_list(tail, escape, comment, count..=count)?);
             continue;
         }
         if active == MONETARY_CATEGORY {
@@ -154,7 +168,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
                 money_settings.map(|value| value.unwrap_or(u8::MAX)),
             ))
         }
-        (true, Some(TIME_CATEGORY), _) => Ok(Definition::Time(time_fields)),
+        (true, Some(TIME_CATEGORY), _) => Ok(Definition::Time(time_fields, alternate_digits)),
         _ => Err(b"incomplete locale category"),
     }
 }
@@ -220,21 +234,21 @@ fn quoted(tail: &[u8], escape: u8, comment: u8) -> Result<Vec<u8>, &'static [u8]
 }
 
 fn quoted_list(
-    mut tail: &[u8], escape: u8, comment: u8, count: usize,
+    mut tail: &[u8], escape: u8, comment: u8, count: RangeInclusive<usize>,
 ) -> Result<Vec<Vec<u8>>, &'static [u8]> {
-    let mut values = Vec::with_capacity(count);
-    for index in 0..count {
+    let mut values = Vec::new();
+    loop {
         let (value, next) = quoted_prefix(tail, escape)?;
         values.push(value);
         tail = next.trim_ascii_start();
-        if index + 1 < count {
-            tail = tail.strip_prefix(b";").ok_or(b"missing locale list separator".as_slice())?.trim_ascii_start();
+        if terminator(tail, comment) && count.contains(&values.len()) {
+            return Ok(values);
         }
+        if values.len() == *count.end() {
+            return Err(b"unexpected text after locale list");
+        }
+        tail = tail.strip_prefix(b";").ok_or(b"missing locale list separator".as_slice())?.trim_ascii_start();
     }
-    if !terminator(tail, comment) {
-        return Err(b"unexpected text after locale list");
-    }
-    Ok(values)
 }
 
 fn quoted_prefix(mut tail: &[u8], escape: u8) -> Result<(Vec<u8>, &[u8]), &'static [u8]> {

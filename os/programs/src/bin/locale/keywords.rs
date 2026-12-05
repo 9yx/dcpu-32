@@ -1,7 +1,7 @@
 //! Map POSIX locale keywords to values exported by the guest libc.
 use core::ffi::{CStr, c_char, c_int};
 use dcpu32_user::ffi::{
-    ABALTMON_1, ALTMON_1, ABDAY_1, ABMON_1, AM_STR, CODESET, DAY_1, D_FMT, D_T_FMT, LC_COLLATE, LC_CTYPE, LC_MESSAGES,
+    ABALTMON_1, ALTMON_1, ABDAY_1, ABMON_1, ALT_DIGITS, AM_STR, CODESET, DAY_1, D_FMT, D_T_FMT, LC_COLLATE, LC_CTYPE, LC_MESSAGES,
     LC_MONETARY, LC_NUMERIC, LC_TIME, Lconv, MON_1, NOEXPR, T_FMT, T_FMT_AMPM, YESEXPR, nl_langinfo,
 };
 
@@ -19,6 +19,7 @@ pub(super) struct Keyword {
 pub(super) enum Kind {
     Text(c_int),
     TextList(c_int, c_int),
+    DelimitedText(c_int),
     Convention(fn(&Lconv) -> *const c_char),
     Grouping(fn(&Lconv) -> *const c_char),
     Number(fn(&Lconv) -> c_char),
@@ -54,7 +55,7 @@ pub(super) const CATEGORIES: &[Category] = &[
             keyword!(b"era_d_fmt", Empty),
             keyword!(b"era_t_fmt", Empty),
             keyword!(b"era_d_t_fmt", Empty),
-            keyword!(b"alt_digits", Empty),
+            keyword!(b"alt_digits", DelimitedText, ALT_DIGITS),
             Keyword { name: b"ab_alt_mon", kind: Kind::TextList(ABALTMON_1, 12) },
             Keyword { name: b"alt_mon", kind: Kind::TextList(ALTMON_1, 12) },
         ],

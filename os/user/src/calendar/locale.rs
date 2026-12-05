@@ -35,6 +35,7 @@ pub struct TimeLocale {
     pub short_months: [&'static CStr; 12],
     pub standalone_months: [&'static CStr; 12],
     pub short_standalone_months: [&'static CStr; 12],
+    pub alternate_digits: &'static CStr,
 }
 
 impl TimeLocale {
@@ -47,9 +48,14 @@ impl TimeLocale {
             months: fields[20..32].try_into().unwrap(),
             short_months: fields[32..44].try_into().unwrap(),
             standalone_months: fields[44..56].try_into().unwrap(),
-            short_standalone_months: fields[56..].try_into().unwrap(),
+            short_standalone_months: fields[56..68].try_into().unwrap(),
+            alternate_digits: fields[68],
         }
     }
+}
+
+pub(super) fn uses_alternate_number(conversion: u8) -> bool {
+    matches!(conversion, b'd' | b'e' | b'H' | b'I' | b'm' | b'M' | b'S' | b'u' | b'U' | b'V' | b'w' | b'W' | b'y')
 }
 
 pub static POSIX_TIME: TimeLocale = TimeLocale {
@@ -57,6 +63,7 @@ pub static POSIX_TIME: TimeLocale = TimeLocale {
     weekdays: WEEKDAYS, short_weekdays: SHORT_WEEKDAYS,
     months: MONTHS, short_months: SHORT_MONTHS,
     standalone_months: MONTHS, short_standalone_months: SHORT_MONTHS,
+    alternate_digits: c"",
 };
 
 // Gregorian names and short date order from Unicode CLDR 48 ru.xml.
@@ -82,4 +89,5 @@ pub static RUSSIAN_TIME: TimeLocale = TimeLocale {
         c"янв.", c"февр.", c"март", c"апр.", c"май", c"июнь",
         c"июль", c"авг.", c"сент.", c"окт.", c"нояб.", c"дек.",
     ],
+    alternate_digits: c"",
 };

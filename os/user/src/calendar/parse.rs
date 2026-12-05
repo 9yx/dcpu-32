@@ -2,7 +2,7 @@
 
 use core::ffi::CStr;
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
-use super::locale::{POSIX_TIME, TimeLocale};
+use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
 #[derive(Default)]
 pub struct ParsedTime {
@@ -115,6 +115,7 @@ impl ParseState {
                     width = Some(current.saturating_mul(10).saturating_add(usize::from(digit - b'0')));
                     format = rest;
                 }
+                let alternate = format.first() == Some(&b'O');
                 if format.first().is_some_and(|b| matches!(b, b'E' | b'O')) {
                     format = &format[1..];
                 }
@@ -122,7 +123,7 @@ impl ParseState {
                 format = rest;
                 let original = *input;
                 let mut field = &original[..width.unwrap_or(original.len()).min(original.len())];
-                self.conversion(&mut field, specifier, width, zones, locale)?;
+                self.conversion(&mut field, specifier, width, zones, locale, alternate)?;
                 let consumed = width.unwrap_or(original.len()).min(original.len()) - field.len();
                 *input = &original[consumed..];
             }
@@ -137,7 +138,13 @@ impl ParseState {
         width: Option<usize>,
         zones: [&[u8]; 2],
         locale: &TimeLocale,
+        alternate: bool,
     ) -> Option<()> {
+        let alternate = if alternate && uses_alternate_number(specifier) {
+            locale.alternate_digits.to_bytes()
+        } else {
+            b""
+        };
         match specifier {
             b'a' | b'A' => self.time.weekday =
                 Some(match_locale_name(input, &[&locale.weekdays, &locale.short_weekdays])? as i32),
@@ -152,10 +159,11 @@ impl ParseState {
                 self.full_year = None;
             }
             b'd' | b'e' => {
-                if specifier == b'e' {
+                if specifier == b'e' || !alternate.is_empty() {
                     skip_space(input);
                 }
-                self.time.day = Some(self.ranged(input, 1, 31)?);
+                let value = number_with_alternate(input, 2, false, alternate, specifier == b'd')? as i32;
+                self.time.day = Some(self.validate_range(value, 1, 31)?);
             }
             b'D' => self.directives(input, b"%m/%d/%y", zones, locale)?,
             b'x' => self.directives(input, locale.date.to_bytes(), zones, locale)?,
@@ -168,27 +176,27 @@ impl ParseState {
                 number(input, width.unwrap_or(limit), true)?;
             }
             b'H' => {
-                self.time.hour = Some(self.ranged(input, 0, 23)?);
+                self.time.hour = Some(self.ranged(input, 0, 23, alternate)?);
                 self.hour12 = None;
             }
-            b'I' => self.hour12 = Some(self.ranged(input, 1, 12)?),
-            b'j' => self.time.year_day = Some(self.ranged(input, 1, 366)? - 1),
-            b'm' => self.time.month = Some(self.ranged(input, 1, 12)? - 1),
-            b'M' => self.time.minute = Some(self.ranged(input, 0, 59)?),
+            b'I' => self.hour12 = Some(self.ranged(input, 1, 12, alternate)?),
+            b'j' => self.time.year_day = Some(self.ranged(input, 1, 366, alternate)? - 1),
+            b'm' => self.time.month = Some(self.ranged(input, 1, 12, alternate)? - 1),
+            b'M' => self.time.minute = Some(self.ranged(input, 0, 59, alternate)?),
             b'n' | b't' => skip_space(input),
             b'p' => self.pm = match_locale_name(input, &[&[locale.am, locale.pm]])? == 1,
             b'r' => self.directives(input, locale.time_ampm.to_bytes(), zones, locale)?,
             b'R' => self.directives(input, b"%H:%M", zones, locale)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
-            b'S' => self.time.second = Some(self.ranged(input, 0, 60)?),
+            b'S' => self.time.second = Some(self.ranged(input, 0, 60, alternate)?),
             b'T' => self.directives(input, b"%H:%M:%S", zones, locale)?,
             b'X' => self.directives(input, locale.time.to_bytes(), zones, locale)?,
-            b'u' => self.time.weekday = Some(self.ranged(input, 1, 7)? % 7),
-            b'U' | b'W' => { self.ranged(input, 0, 53)?; }
-            b'V' => { self.ranged(input, 1, 53)?; }
-            b'w' => self.time.weekday = Some(self.ranged(input, 0, 6)?),
+            b'u' => self.time.weekday = Some(self.ranged(input, 1, 7, alternate)? % 7),
+            b'U' | b'W' => { self.ranged(input, 0, 53, alternate)?; }
+            b'V' => { self.ranged(input, 1, 53, alternate)?; }
+            b'w' => self.time.weekday = Some(self.ranged(input, 0, 6, alternate)?),
             b'y' => {
-                self.short_year = Some(number(input, 2, true)?.unsigned_abs() as i64);
+                self.short_year = Some(number_with_alternate(input, 2, true, alternate, false)?.unsigned_abs() as i64);
                 self.full_year = None;
             }
             b'Y' => self.set_year(number(input, width.unwrap_or(4), true)?),
@@ -229,9 +237,13 @@ impl ParseState {
         Some(())
     }
 
-    fn ranged(&mut self, input: &mut &[u8], min: i32, max: i32) -> Option<i32> {
+    fn ranged(&mut self, input: &mut &[u8], min: i32, max: i32, alternate: &[u8]) -> Option<i32> {
         let digits = max.ilog10() as usize + 1;
-        let value = number(input, digits, false)? as i32;
+        let value = number_with_alternate(input, digits, false, alternate, false)? as i32;
+        self.validate_range(value, min, max)
+    }
+
+    fn validate_range(&mut self, value: i32, min: i32, max: i32) -> Option<i32> {
         if (min..=max).contains(&value) {
             Some(value)
         } else if self.template {
@@ -346,6 +358,43 @@ fn number(input: &mut &[u8], width: usize, signed: bool) -> Option<i64> {
     }
     *input = &input[sign_bytes + count..];
     Some(value)
+}
+
+fn number_with_alternate(
+    input: &mut &[u8], width: usize, signed: bool, symbols: &[u8], zero_padding: bool,
+) -> Option<i64> {
+    if symbols.is_empty() {
+        return number(input, width, signed);
+    }
+    let mut plain = *input;
+    let fallback = number(&mut plain, width, signed);
+    let fallback_len = input.len() - plain.len();
+    let mut matched = match_alternate_number(input, symbols);
+    if zero_padding {
+        let zero = symbols.split(|&byte| byte == b';').next().filter(|zero| !zero.is_empty());
+        let padded = zero.and_then(|zero| {
+            let tail = input.strip_prefix(zero)?;
+            let (value, length) = match_alternate_number(tail, symbols)?;
+            Some((value, zero.len() + length))
+        });
+        if let Some(padded) = padded.filter(|&(_, length)| matched.is_none_or(|(_, previous)| length > previous)) {
+            matched = Some(padded);
+        }
+    }
+    if let Some((value, length)) = matched.filter(|&(_, length)| length >= fallback_len) {
+        *input = &input[length..];
+        Some(value as i64)
+    } else {
+        *input = plain;
+        fallback
+    }
+}
+
+fn match_alternate_number(input: &[u8], symbols: &[u8]) -> Option<(usize, usize)> {
+    symbols.split(|&byte| byte == b';').enumerate()
+        .filter(|&(_, symbol)| !symbol.is_empty() && input.starts_with(symbol))
+        .map(|(value, symbol)| (value, symbol.len()))
+        .max_by_key(|&(value, length)| (length, core::cmp::Reverse(value)))
 }
 
 fn match_name(input: &mut &[u8], names: &[&[u8]]) -> Option<usize> {

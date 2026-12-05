@@ -3,7 +3,7 @@
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
 use super::{civil_from_days, days_from_civil};
-use super::locale::{POSIX_TIME, TimeLocale};
+use super::locale::{POSIX_TIME, TimeLocale, uses_alternate_number};
 
 #[derive(Clone, Copy)]
 pub enum CalendarField { Year, Month, Day, Hour, Minute, Second, Weekday, YearDay }
@@ -124,6 +124,17 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
         }
 
         let get = |field| time.get(field);
+        let alternate = |value| {
+            if !standalone || !uses_alternate_number(conversion) || locale.alternate_digits.is_empty() {
+                return None;
+            }
+            locale.alternate_digits.to_bytes().split(|&byte| byte == b';')
+                .nth(usize::try_from(value).ok()?).filter(|symbol| !symbol.is_empty())
+        };
+        let number = |out: &mut O, value, width| match alternate(value) {
+            Some(symbol) => out.bytes(symbol),
+            None => number(out, value, width),
+        };
         match conversion {
             b'a' | b'A' => {
                 let names = if conversion == b'a' { &locale.short_weekdays } else { &locale.weekdays };
@@ -143,12 +154,22 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
             }
             b'c' => format_localized(out, locale.date_time.to_bytes(), time, locale)?,
             b'C' => year(out, get(Year) / 100, 2, width, expanded)?,
-            b'd' => number(out, get(Day), 2)?,
+            b'd' | b'e' => {
+                let day = get(Day);
+                if let Some(symbol) = alternate(day) {
+                    if core::str::from_utf8(symbol).map_err(|_| crate::EILSEQ)?.chars().nth(1).is_none() {
+                        let fill = if conversion == b'd' { alternate(0).unwrap_or(b" ") } else { b" " };
+                        out.bytes(fill)?;
+                    }
+                    out.bytes(symbol)?;
+                } else if conversion == b'd' {
+                    number(out, day, 2)?;
+                } else {
+                    Field { width: 2, ..Field::default() }.integer(b'd', day.unsigned_abs(), day < 0, out)?;
+                }
+            }
             b'D' => format(out, b"%m/%d/%y", time)?,
             b'x' => format_localized(out, locale.date.to_bytes(), time, locale)?,
-            b'e' => Field { width: 2, ..Field::default() }.integer(
-                b'd', get(Day).unsigned_abs(), get(Day) < 0, out,
-            )?,
             b'F' => {
                 year(out, get(Year), 4, width.map(|n| n.saturating_sub(6)), expanded)?;
                 format(out, b"-%m-%d", time)?;

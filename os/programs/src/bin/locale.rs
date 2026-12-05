@@ -209,12 +209,8 @@ fn write_keyword(
     }
     match keyword.kind {
         Kind::Text(item) => text(output, langinfo(item))?,
-        Kind::TextList(first, count) => {
-            for index in 0..count {
-                if index != 0 { output.append(b";")?; }
-                text(output, langinfo(first + index))?;
-            }
-        }
+        Kind::TextList(first, count) => text_list(output, (first..first + count).map(langinfo))?,
+        Kind::DelimitedText(item) => text_list(output, langinfo(item).split(|&byte| byte == b';'))?,
         Kind::Convention(field) => text(output, convention_text(conventions, field))?,
         Kind::Number(field) => convention_number(output, field(conventions))?,
         Kind::Grouping(field) => {
@@ -257,6 +253,14 @@ fn text(output: &mut BufferedOutput, value: &[u8]) -> Result<(), u32> {
             0..=31 | 127 => output.append(&[b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)])?,
             _ => output.append(&[byte])?,
         }
+    }
+    Ok(())
+}
+
+fn text_list<'a>(output: &mut BufferedOutput, values: impl Iterator<Item = &'a [u8]>) -> Result<(), u32> {
+    for (index, value) in values.enumerate() {
+        if index != 0 { output.append(b";")?; }
+        text(output, value)?;
     }
     Ok(())
 }

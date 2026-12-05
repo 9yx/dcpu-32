@@ -21,8 +21,9 @@ LOCPATH=/tmp LC_MONETARY=custom LC_NUMERIC=custom locale -k currency_symbol mon_
 if localedef -i /money-invalid /tmp/custom; then exit 92; fi
 LOCPATH=/tmp LC_MONETARY=custom locale -k currency_symbol
 localedef -i /calendar /tmp/custom
-LOCPATH=/tmp LC_TIME=custom locale -k abday d_fmt t_fmt
+LOCPATH=/tmp LC_TIME=custom locale -k abday d_fmt t_fmt alt_digits
 LOCPATH=/tmp LC_TIME=custom date -u '+%c'
+LOCPATH=/tmp LC_TIME=custom date -u '+%Od/%Om %OH:%OM|%Oe|%Oy'
 if localedef -i /calendar-cycle /tmp/custom; then exit 93; fi
 LOCPATH=/tmp LC_TIME=custom locale -k d_fmt
 if localedef -i /invalid /tmp/custom; then exit 90; fi
@@ -59,7 +60,9 @@ currency_symbol="T$"
 abday="Sun;Mon;M\xc3\xa1r;Wed;Thu;Fri;Sat"
 d_fmt="%d %B %Y"
 t_fmt="%Hh%M"
+alt_digits="\xe9\x9b\xb6;\xe4\xb8\x80;\xe4\xba\x8c;\xe4\xb8\x89;\xe5\x9b\x9b;\xe4\xba\x94;\xe4\xba\x8c\xe4\xba\x8c"
 Calendrier M\xc3\xa1r 02 January 2024 03h04
+\xe9\x9b\xb6\xe4\xba\x8c/\xe4\xb8\x80 \xe4\xb8\x89:\xe5\x9b\x9b| \xe4\xba\x8c|24
 localedef: /calendar-cycle: invalid, recursive or unrepresentable calendar definition
 d_fmt="%d %B %Y"
 localedef: /invalid: invalid or unrepresentable response expression
@@ -110,7 +113,8 @@ with TemporaryDirectory() as temporary:
         add("money-invalid", b'LC_MONETARY\nn_sign_posn 5\nEND LC_MONETARY\n')
         add("calendar", b'escape_char /\nLC_TIME\nabday "Sun";"Mon";"M<U00E1>r";/\n'
                         b'  "Wed";"Thu";"Fri";"Sat"\nd_t_fmt "Calendrier %a %x %X"\n'
-                        b'd_fmt "%d %B %Y"\nt_fmt "%Hh%M"\nEND LC_TIME\n')
+                        b'd_fmt "%d %B %Y"\nt_fmt "%Hh%M"\n'
+                        b'alt_digits "<U96F6>";"<U4E00>";"<U4E8C>";"<U4E09>";"<U56DB>";"<U4E94>";"<U4E8C><U4E8C>"\nEND LC_TIME\n')
         add("calendar-cycle", b'LC_TIME\nd_t_fmt "%x"\nd_fmt "%1c"\nEND LC_TIME\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())

@@ -13,13 +13,16 @@ pub const STOP_GROUPING: u8 = 0xff;
 const MESSAGE_MAGIC: &[u8] = b"DCPU32-LOCALE\x01M";
 const NUMERIC_MAGIC: &[u8] = b"DCPU32-LOCALE\x01N";
 const MONETARY_MAGIC: &[u8] = b"DCPU32-LOCALE\x01$";
-const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
+const GREGORIAN_TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x01T";
+const TIME_MAGIC: &[u8] = b"DCPU32-LOCALE\x02T";
+pub const ALT_DIGITS_MAX: usize = 100;
 
 pub const TIME_KEYWORDS: [(&[u8], usize); 11] = [
     (b"d_t_fmt", 1), (b"d_fmt", 1), (b"t_fmt", 1), (b"t_fmt_ampm", 1), (b"am_pm", 2),
     (b"day", 7), (b"abday", 7), (b"mon", 12), (b"abmon", 12), (b"alt_mon", 12), (b"ab_alt_mon", 12),
 ];
-pub const TIME_FIELDS: usize = 68;
+const GREGORIAN_TIME_FIELDS: usize = 68;
+pub const TIME_FIELDS: usize = GREGORIAN_TIME_FIELDS + 1;
 pub type TimeFields<'a> = [&'a CStr; TIME_FIELDS];
 
 pub fn posix_time_fields() -> TimeFields<'static> {
@@ -31,7 +34,8 @@ pub fn posix_time_fields() -> TimeFields<'static> {
     fields[20..32].copy_from_slice(&locale.months);
     fields[32..44].copy_from_slice(&locale.short_months);
     fields[44..56].copy_from_slice(&locale.standalone_months);
-    fields[56..].copy_from_slice(&locale.short_standalone_months);
+    fields[56..68].copy_from_slice(&locale.short_standalone_months);
+    fields[68] = locale.alternate_digits;
     fields
 }
 
@@ -39,9 +43,13 @@ pub fn read_time_record(record: &[u8]) -> Option<TimeFields<'_>> {
     if record.len() > RECORD_MAX {
         return None;
     }
-    let mut tail = record.strip_prefix(TIME_MAGIC)?;
+    let (mut tail, count) = if let Some(tail) = record.strip_prefix(GREGORIAN_TIME_MAGIC) {
+        (tail, GREGORIAN_TIME_FIELDS)
+    } else {
+        (record.strip_prefix(TIME_MAGIC)?, TIME_FIELDS)
+    };
     let mut fields = [c""; TIME_FIELDS];
-    for field in &mut fields {
+    for field in &mut fields[..count] {
         *field = CStr::from_bytes_until_nul(tail).ok()?;
         tail = &tail[field.to_bytes_with_nul().len()..];
     }
@@ -60,7 +68,10 @@ pub fn write_time_record<'a>(fields: &TimeFields<'_>, output: &'a mut [u8]) -> O
 }
 
 fn valid_time(fields: &TimeFields<'_>) -> bool {
-    if fields.iter().any(|field| field.to_str().is_err()) || fields[6..].iter().any(|field| field.is_empty()) {
+    if fields.iter().any(|field| field.to_str().is_err())
+        || fields[6..GREGORIAN_TIME_FIELDS].iter().any(|field| field.is_empty())
+        || fields[GREGORIAN_TIME_FIELDS].to_bytes().split(|&byte| byte == b';').count() > ALT_DIGITS_MAX
+    {
         return false;
     }
     // Both formatter and parser expand these four directives using locale templates.
@@ -297,6 +308,20 @@ mod tests {
         fields[3] = c"%EX";
         fields[2] = c"%c";
         assert!(write_time_record(&fields, &mut output).is_none());
+    }
+
+    #[test]
+    fn calendar_records_keep_alternate_digits_and_load_the_previous_version() {
+        let mut fields = posix_time_fields();
+        let mut output = [0; 1024];
+        fields[GREGORIAN_TIME_FIELDS] = c"零;一;二";
+        let record = write_time_record(&fields, &mut output).unwrap();
+        assert_eq!(read_time_record(record).unwrap(), fields);
+
+        fields[GREGORIAN_TIME_FIELDS] = c"";
+        let previous_len = write_time_record(&fields, &mut output).unwrap().len() - 1;
+        output[..GREGORIAN_TIME_MAGIC.len()].copy_from_slice(GREGORIAN_TIME_MAGIC);
+        assert_eq!(read_time_record(&output[..previous_len]).unwrap(), fields);
     }
 
     #[test]
