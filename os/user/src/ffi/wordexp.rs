@@ -1,6 +1,8 @@
 //! C wordexp ownership and the child process used to expand a list of words.
 
-use core::{ffi::{CStr, c_char, c_int}, mem::size_of, ptr, slice};
+use core::{ffi::{CStr, c_char, c_int, c_void}, mem::{size_of, MaybeUninit}, ptr, slice};
+
+use super::{command, pthread_cleanup};
 
 use crate::{
     allocator::Buffer,
@@ -36,6 +38,20 @@ struct Capture {
     truncated: bool,
 }
 
+struct Expansion {
+    reader: Option<Descriptor>,
+    capture: Capture,
+    child: i32,
+}
+
+unsafe extern "C" fn cancel_expansion(argument: *mut c_void) {
+    // Cancellation exits the thread without unwinding this Rust stack.
+    let Expansion { reader, capture, child } = unsafe { argument.cast::<Expansion>().read() };
+    drop(reader);
+    drop(capture);
+    command::terminate_owned_shell(child);
+}
+
 unsafe fn expand(
     words: *const c_char, flags: c_int, environment: Option<&[&[u8]]>,
 ) -> Result<Capture, c_int> {
@@ -66,12 +82,18 @@ unsafe fn expand(
     }).map_err(|_| NOSPACE)?;
     drop(writer);
 
-    let mut capture = Capture { bytes: Buffer::new(), truncated: false };
+    let fd = reader.0;
+    let mut expansion = Expansion {
+        reader: Some(reader), capture: Capture { bytes: Buffer::new(), truncated: false }, child,
+    };
+    let mut cleanup = MaybeUninit::uninit();
+    unsafe { pthread_cleanup::__dcpu_cleanup_push(cleanup.as_mut_ptr(), cancel_expansion, ptr::addr_of_mut!(expansion).cast()) };
     let mut block = [0; 512];
     let read_ok = loop {
-        match crate::client::read_uncancellable(reader.0, &mut block) {
+        match crate::read(fd, &mut block) {
             Ok(0) => break true,
             Ok(count) => {
+                let capture = &mut expansion.capture;
                 if !capture.truncated {
                     capture.truncated = count > protocol::MAX_PAYLOAD - capture.bytes.len()
                         || capture.bytes.extend(&block[..count]).is_err();
@@ -81,8 +103,10 @@ unsafe fn expand(
             Err(_) => break false,
         }
     };
-    drop(reader);
-    let status = super::command::wait(child).map_err(|_| SYNTAX)?;
+    drop(expansion.reader.take());
+    let status = command::wait(child);
+    unsafe { pthread_cleanup::__dcpu_cleanup_pop(0) };
+    let status = status.map_err(|_| SYNTAX)?;
     if !read_ok {
         return Err(NOSPACE);
     }
@@ -90,7 +114,7 @@ unsafe fn expand(
         return Err(SYNTAX);
     }
     match (status >> 8) & 0xff {
-        0 => Ok(capture),
+        0 => Ok(expansion.capture),
         code @ (protocol::BADCHAR | BADVAL | protocol::CMDSUB | NOSPACE) => Err(code),
         _ => Err(SYNTAX),
     }

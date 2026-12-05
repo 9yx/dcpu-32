@@ -79,15 +79,20 @@ pub(super) fn wait(pid: c_int) -> Result<c_int, u32> {
 /// On cancellation, finish managing the child and leave thread exit to the caller.
 pub(super) fn wait_for_owned_shell(pid: c_int) -> Result<c_int, u32> {
     let result = wait_for_shell(pid);
+    if result == Err(CANCEL_PENDING) {
+        terminate_owned_shell(pid);
+    }
+    result
+}
+
+pub(super) fn terminate_owned_shell(pid: c_int) {
     // The kernel has disabled cancellation for cleanup. Only signal a child
     // that still belongs to this process and needs reaping.
-    if result == Err(CANCEL_PENDING)
-        && matches!(waitpid_result(pid, WNOHANG), Ok((0, _)))
+    if matches!(waitpid_result(pid, WNOHANG), Ok((0, _)))
         && matches!(kill(pid, SIGKILL), Ok(()) | Err(ESRCH))
     {
         let _ = wait_for_shell(pid);
     }
-    result
 }
 
 fn wait_for_shell(pid: c_int) -> Result<c_int, u32> {

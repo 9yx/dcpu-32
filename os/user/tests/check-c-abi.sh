@@ -1052,7 +1052,7 @@ tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/hostid.us
 chmod 0666 "$tmp/hostid-root/etc/hostid"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/hostid-root" -cf "$tmp/untrusted-hostid.ustar" etc
 mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
-install -m 755 "$bins/sh" "$tmp/wordexp-root/bin/sh"
+install -m 755 "$bins/sh" "$bins/echo" "$tmp/wordexp-root/bin/"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
 for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
@@ -1095,7 +1095,7 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$
             steps=500000000
         fi
         case "$name" in
-            pthread-cancel-system|pthread-cancel-pclose) set -- --disk-ro "$tmp/wordexp.ustar" ;;
+            pthread-cancel-system|pthread-cancel-pclose|pthread-cancel-wordexp) set -- --disk-ro "$tmp/wordexp.ustar" ;;
         esac
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
