@@ -576,6 +576,20 @@ pub(super) extern "C" fn is_window_enabled(thread: &Thread<'_>, hwnd: u32) -> u3
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn set_pointer_pos(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {
+    let request = wire::window_request(x as u16, y as u16, wire::SET_POINTER_POS, session_window(desktop));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn query_pointer_pos(thread: &Thread<'_>, desktop: u32, output: Option<&mut Point>) -> u32 {
+    let Some(output) = output else { return 0; };
+    let request = wire::window_request(0, 0, wire::QUERY_POINTER_POS, session_window(desktop));
+    let Some(reply) = window_query::<8>(thread, &request) else { return 0; };
+    let [x, y] = reply.as_chunks::<4>().0 else { unreachable!() };
+    *output = Point::new(i32::from_le_bytes(*x), i32::from_le_bytes(*y));
+    1
+}
+
 pub(super) extern "C" fn query_focus(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
     let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_FOCUS, session_window(desktop));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

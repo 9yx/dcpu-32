@@ -56,6 +56,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     enable_window_update: window::enable_window_update,
     query_focus: window::query_focus,
     set_focus: window::set_focus,
+    set_pointer_pos: window::set_pointer_pos,
+    query_pointer_pos: window::query_pointer_pos,
+    get_current_time,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -278,6 +281,10 @@ extern "C" fn query_pos(thread: &Thread<'_>, anchor: u32, output: Option<&mut Po
     };
     *output = Point::new(stamp.x, stamp.y);
     1
+}
+
+extern "C" fn get_current_time(_anchor: u32) -> u32 {
+    dcpu32_user::time::monotonic_micros().map_or(0, |time| (time / 1_000) as u32)
 }
 
 extern "C" fn query_time(thread: &Thread<'_>, anchor: u32) -> u32 {

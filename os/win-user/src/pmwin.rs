@@ -248,4 +248,7 @@ pub struct QueueApi {
     pub enable_window_update: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_focus: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub set_pointer_pos: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32,
+    pub query_pointer_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32,
+    pub get_current_time: extern "C" fn(u32) -> u32,
 }

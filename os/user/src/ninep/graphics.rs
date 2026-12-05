@@ -614,6 +614,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn move_pointer(&mut self, x: i32, y: i32, route: bool) -> Result<(), u32> {
+        if route && self.display.graphics_mode() {
+            self.enqueue_hardware_pointer(x as u16, y as u16, 0, self.pointer_buttons)?;
+            if let Some(move_pointer) = self.pointer_output {
+                move_pointer(self.pointer[0] as u16, self.pointer[1] as u16);
+            }
+        } else {
+            self.pointer = self.clip_pointer([x, y]);
+            self.routed_pointer = self.pointer;
+        }
+        Ok(())
+    }
+
     fn clip_pointer(&self, [x, y]: [i32; 2]) -> [i32; 2] {
         [
             x.clamp(self.pointer_clip.left, self.pointer_clip.right - 1),
@@ -1178,6 +1191,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
+                    self.pm_queues.query_process(queue)?;
+                    if window != 1 { return Err(EINVAL); }
+                    let height = HGC_HEIGHT as i32;
+                    if operation == pm_queue::SET_POINTER_POS {
+                        let [x, y] = range.as_chunks::<2>().0 else { unreachable!() };
+                        let x = i32::from(i16::from_le_bytes(*x)).clamp(0, HGC_WIDTH as i32 - 1);
+                        let y = i32::from(i16::from_le_bytes(*y)).clamp(0, height - 1);
+                        self.move_pointer(x, height - 1 - y, true)?;
+                        self.pm_queues.set_reply(queue, 1);
+                    } else {
+                        if range != [0; 4] { return Err(EINVAL); }
+                        let [x, y] = self.pointer;
+                        self.pm_queues.set_pair_reply(queue, [x as u32, (height - 1 - y) as u32]);
+                    }
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::QUERY_FOCUS && window == 1 && u32::from_le_bytes(range) <= 1 {
                     let process = self.pm_queues.query_process(queue)?;
                     let focused = self.windows.pm_focus();
@@ -2972,16 +3002,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 return Err(EINVAL);
             }
             match operation {
-                [USER_POINTER_MOVE] if self.display.graphics_mode() => {
-                    self.enqueue_hardware_pointer(x as u16, y as u16, 0, self.pointer_buttons)?;
-                    if let Some(move_pointer) = self.pointer_output {
-                        move_pointer(self.pointer[0] as u16, self.pointer[1] as u16);
-                    }
-                }
-                [] | [USER_POINTER_MOVE] => {
-                    self.pointer = self.clip_pointer([x, y]);
-                    self.routed_pointer = self.pointer;
-                }
+                [USER_POINTER_MOVE] => self.move_pointer(x, y, true)?,
+                [] => self.move_pointer(x, y, false)?,
                 _ => return Err(EINVAL),
             }
             return Ok(bytes.len());
@@ -4073,6 +4095,34 @@ mod tests {
         assert_eq!(visible.get(), (128, 1));
         export.close(buffer);
         export.close(control);
+    }
+
+    #[test]
+    fn pm_pointer_position_uses_the_desktop_and_shared_screen_coordinates() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let fd = export.open_io(node, O_RDWR, 10).unwrap();
+        let mut reply = [0; 8];
+        for (x, y, expected) in [(11_i16, 17_i16, [11, 17]), (i16::MIN, i16::MIN, [0, 0]),
+            (i16::MAX, i16::MAX, [HGC_WIDTH as u32 - 1, HGC_HEIGHT as u32 - 1])]
+        {
+            let set = pm_queue::window_request(x as u16, y as u16, pm_queue::SET_POINTER_POS, 1);
+            assert_eq!(export.write(fd, 0, &set), Ok(set.len()));
+            assert_eq!(export.read(fd, 0, &mut reply[..4]), Ok(4));
+            assert_eq!(&reply[..4], &1u32.to_le_bytes());
+            let get = pm_queue::window_request(0, 0, pm_queue::QUERY_POINTER_POS, 1);
+            assert_eq!(export.write(fd, 0, &get), Ok(get.len()));
+            assert_eq!(export.read(fd, 0, &mut reply), Ok(8));
+            let [x, y] = reply.as_chunks::<4>().0 else { unreachable!() };
+            assert_eq!([u32::from_le_bytes(*x), u32::from_le_bytes(*y)], expected);
+            assert_eq!(export.pointer, [expected[0] as i32, HGC_HEIGHT as i32 - 1 - expected[1] as i32]);
+        }
+        assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::QUERY_POINTER_POS, 0)), Err(EINVAL));
+        assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::SET_POINTER_POS, pm_queue::HWND_OBJECT)), Err(EINVAL));
     }
 
     #[test]

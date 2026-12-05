@@ -378,3 +378,21 @@ pub extern "C" fn WINSETFOCUS(thread: &mut Thread<'_>, desktop: u32, target: u32
 pub extern "C" fn WINQUERYFOCUS(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_focus)(thread, desktop, lock) }
 }
+
+#[link_section = ".text.os2.95"]
+#[no_mangle]
+pub extern "C" fn WINSETPOINTERPOS(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_pointer_pos)(thread, desktop, x, y) }
+}
+
+#[link_section = ".text.os2.96"]
+#[no_mangle]
+pub extern "C" fn WINQUERYPOINTERPOS(thread: &Thread<'_>, desktop: u32, output: Option<&mut Point>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_pointer_pos)(thread, desktop, output) }
+}
+
+#[link_section = ".text.os2.86"]
+#[no_mangle]
+pub extern "C" fn WINGETCURRENTTIME(anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_current_time)(anchor) }
+}

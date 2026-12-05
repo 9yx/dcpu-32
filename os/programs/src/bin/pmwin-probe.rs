@@ -161,6 +161,15 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
 
+    let get_current_time: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(86, b"WINGETCURRENTTIME")?) };
+    let millis = || dcpu32_user::time::monotonic_micros().map(|time| (time / 1_000) as u32).map_err(|_| line!());
+    let before = millis()?;
+    let sampled = get_current_time(0);
+    if sampled.wrapping_sub(before) > millis()?.wrapping_sub(before) {
+        return Err(line!());
+    }
+
     let mut storage = [Message::default(); 2];
     let mut thread = Thread::new(&mut storage);
     let anchor = initialize(&mut thread, 0);
@@ -177,6 +186,9 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     }
 
     expect!(anchor != 0 && queue != 0);
+    let before = millis()?;
+    let sampled = get_current_time(anchor);
+    expect!(sampled.wrapping_sub(before) <= millis()?.wrapping_sub(before));
     expect!(query_time(&thread, anchor) == 0);
     expect!(query_pos(&thread, anchor, Some(&mut point)) == 1);
     expect!(point == Point::new(0, 0));
@@ -550,6 +562,7 @@ fn check_window_state(
     check_window_enabled(&entry, thread, root, Some(child))?;
     check_window_update(&entry, thread, root, child, visible)?;
     check_window_focus(&entry, thread, child, grandchild)?;
+    check_pointer_position(&entry, thread)?;
     let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
     check_window_data(&entry, thread, sister, query_pos, show, visible)?;
@@ -686,6 +699,32 @@ fn check_window_focus(
         || query(&unbound, HWND_DESKTOP, 1) != first || count(thread, first) != 1 || lock(thread, first, 0) != first
         || set_focus(thread, HWND_DESKTOP, second) != 1 || query(thread, HWND_DESKTOP, 0) != second
         || FOCUS_TRACE.load(Acquire) != 0x121 || FOCUS_PEER.load(Relaxed) != first
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_pointer_position(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    let set: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(95, b"WINSETPOINTERPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let mut buffer = [];
+    let unbound = Thread::new(&mut buffer);
+    let mut initial = Point::new(0, 0);
+    let mut point = Point::new(-1, -1);
+    if query(thread, HWND_DESKTOP, Some(&mut initial)) != 1
+        || query(thread, HWND_DESKTOP, None) != 0
+        || query(thread, 0, Some(&mut point)) != 0 || point != Point::new(-1, -1)
+        || set(thread, HWND_OBJECT, 1, 2) != 0
+        || set(thread, DESKTOP_WINDOW, 11, 17) != 1
+        || query(&unbound, HWND_DESKTOP, Some(&mut point)) != 1 || point != Point::new(11, 17)
+        || set(thread, HWND_DESKTOP, -1, -9) != 1
+        || query(thread, DESKTOP_WINDOW, Some(&mut point)) != 1 || point != Point::new(0, 0)
+        || set(thread, HWND_DESKTOP, initial.x as i16, initial.y as i16) != 1
     {
         return Err(line!());
     }
