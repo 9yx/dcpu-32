@@ -1,4 +1,6 @@
 //! Open /dev/pmwindowdc/<HWND> with O_RDWR to hold one window device context.
+//! /dev/pmwindowps/<HWND> uses the same stream protocol for independent cache
+//! leases. A cached DC can coexist with the window DC and has no HWND lookup.
 //!
 //! Read the stream to get the current client size, client
 //! origin, rectangle count and opaque native HDC as six little-endian words. Rectangles
@@ -11,6 +13,7 @@
 //! as zero and ignore writes.
 
 pub const PATH: &[u8] = b"/dev/pmwindowdc/";
+pub const CACHE_PATH: &[u8] = b"/dev/pmwindowps/";
 pub const GEOMETRY_HEADER_BYTES: usize = 24;
 
 // Ordinary native DC storage is at least four-byte aligned.

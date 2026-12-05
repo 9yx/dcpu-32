@@ -412,7 +412,7 @@ pub struct GraphicsExport<'a, D> {
     pm_system_values: SystemValues,
     pm_system_colors: SystemColors,
     pm_desktop_notifications: [Option<DesktopNotification>; CALL_SLOTS],
-    pm_window_dc_reads: [Option<PmWindowDcRead>; crate::session_windows::MAX_WINDOWS + 2],
+    pm_window_dc_reads: [Option<PmWindowDcRead>; crate::session_windows::PM_WINDOW_DC_SLOTS],
     pm_text_transfers: [Option<PmTextTransfer>; CALL_SLOTS],
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
@@ -815,7 +815,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pm_system_values: SystemValues::new(),
             pm_system_colors: SystemColors::new(),
             pm_desktop_notifications: [None; CALL_SLOTS],
-            pm_window_dc_reads: [None; crate::session_windows::MAX_WINDOWS + 2],
+            pm_window_dc_reads: [None; crate::session_windows::PM_WINDOW_DC_SLOTS],
             pm_text_transfers: [const { None }; CALL_SLOTS],
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
@@ -1303,7 +1303,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     // Keep the region scratch off the stack of unrelated 9P requests.
     #[inline(never)]
-    fn read_pm_window_dc(&mut self, window: u32, lease: NonZeroU32, output: &mut [u8]) -> Result<usize, u32> {
+    fn read_pm_window_dc(&mut self, window: u32, cached: bool, lease: NonZeroU32, output: &mut [u8]) -> Result<usize, u32> {
         use super::pm_window_dc::{CLIP_RECTANGLE_BYTES, GEOMETRY_HEADER_BYTES};
 
         let (slot, _) = self.windows.pm_window_dc_access(window, lease)?;
@@ -1311,13 +1311,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if let Some(read) = self.pm_window_dc_reads[slot].filter(|read| read.lease == lease) {
             let output = output.get_mut(..read.length).ok_or(EINVAL)?;
             self.pm_window_dc_reads[slot] = None;
-            let geometry = self.pm_window_dc_span(window, read.position, read.length, &mut clip)?;
+            let geometry = self.pm_window_dc_span(window, cached, read.position, read.length, &mut clip)?;
             let layers = self.child_layers.as_ref().ok_or(ENOENT)?;
             layers.read_pm_span(&self.display, geometry, read.position, &clip, output);
             return Ok(output.len());
         }
         let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
-        let geometry = self.windows.pm_window_dc_geometry(window, screen, &mut clip)?;
+        let geometry = self.windows.pm_window_dc_geometry(window, cached, screen, &mut clip)?;
         let clip = clip.rectangles();
         let length = GEOMETRY_HEADER_BYTES + clip.len() * CLIP_RECTANGLE_BYTES;
         let reply = output.get_mut(..length).ok_or(EINVAL)?;
@@ -1339,7 +1339,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     #[inline(never)]
-    fn write_pm_window_dc(&mut self, window: u32, lease: NonZeroU32, bytes: &[u8]) -> Result<usize, u32> {
+    fn write_pm_window_dc(&mut self, window: u32, cached: bool, lease: NonZeroU32, bytes: &[u8]) -> Result<usize, u32> {
         use super::pm_window_dc::{MAX_SPAN, READ_SPAN, SPAN_HEADER_BYTES, WRITE_SPAN};
 
         let (slot, process) = self.windows.pm_window_dc_access(window, lease)?;
@@ -1356,7 +1356,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             WRITE_SPAN if input.len() == length && input.iter().all(|&pel| pel <= 1) => {
                 if !self.display.graphics_mode() { return Err(EBADF); }
                 let mut clip = dcpu32_gdi::Region::EMPTY;
-                let geometry = self.pm_window_dc_span(window, position, length, &mut clip)?;
+                let geometry = self.pm_window_dc_span(window, cached, position, length, &mut clip)?;
                 let layers = self.child_layers.as_mut().ok_or(ENOENT)?;
                 layers.write_pm_span(
                     &self.windows, &mut self.display, process, window, geometry, position, &clip, input,
@@ -1368,14 +1368,22 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_window_dc_span(
-        &self, window: u32, [x, y]: [i32; 2], length: usize, clip: &mut dcpu32_gdi::Region,
+        &self, window: u32, cached: bool, [x, y]: [i32; 2], length: usize, clip: &mut dcpu32_gdi::Region,
     ) -> Result<crate::session_windows::PmWindowDcGeometry, u32> {
         let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
-        let geometry = self.windows.pm_window_dc_geometry(window, screen, clip)?;
+        let geometry = self.windows.pm_window_dc_geometry(window, cached, screen, clip)?;
         let [width, height] = geometry.size;
-        if x < 0 || y < 0 || y >= height || x >= width || length > (width - x) as usize {
-            return Err(EINVAL);
-        }
+        let valid = if geometry.parent_clip {
+            let [ox, oy] = geometry.origin.map(i64::from);
+            let screen_x = i64::from(x) + ox;
+            let screen_y = i64::from(y) + oy;
+            x.checked_add(length as i32).is_some()
+                && screen_x >= 0 && screen_x + length as i64 <= i64::from(screen[0])
+                && (0..i64::from(screen[1])).contains(&screen_y)
+        } else {
+            x >= 0 && y >= 0 && y < height && x < width && length <= (width - x) as usize
+        };
+        if !valid { return Err(EINVAL); }
         Ok(geometry)
     }
 
@@ -2781,9 +2789,9 @@ pub enum GraphicsNode {
     PmQueueOwner(u32),
     PmQueuePost,
     PmSend,
-    PmWindowDcs,
-    PmWindowDc(u32),
-    PmWindowDcOpen { window: u32, lease: NonZeroU32 },
+    PmWindowDcs { cached: bool },
+    PmWindowDc { window: u32, cached: bool },
+    PmWindowDcOpen { window: u32, cached: bool, lease: NonZeroU32 },
     PmCall(u8),
     UserKeyboard,
     UserKeyboardState,
@@ -2819,10 +2827,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             let id = decimal_id(name).ok_or(ENOENT)?;
             return self.system_menu_order.payload(id).map(|_| GraphicsNode::SystemMenuTree(id)).ok_or(ENOENT);
         }
-        if parent == GraphicsNode::PmWindowDcs {
+        if let GraphicsNode::PmWindowDcs { cached } = parent {
             if name == b".." { return Ok(GraphicsNode::Standard(DeviceNode::Root)); }
             let window = decimal_id(name).ok_or(ENOENT)?;
-            return self.windows.pm_exists(window).then_some(GraphicsNode::PmWindowDc(window)).ok_or(ENOENT);
+            return self.windows.pm_exists(window).then_some(GraphicsNode::PmWindowDc { window, cached }).ok_or(ENOENT);
         }
         if parent == GraphicsNode::GreSegments {
             let id = decimal_id(name).ok_or(ENOENT)?;
@@ -2884,7 +2892,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             b"userevent" => Ok(GraphicsNode::UserEvent),
             b"pmqueue" => Ok(GraphicsNode::PmQueue),
             b"pmsend" => Ok(GraphicsNode::PmSend),
-            b"pmwindowdc" => Ok(GraphicsNode::PmWindowDcs),
+            b"pmwindowdc" => Ok(GraphicsNode::PmWindowDcs { cached: false }),
+            b"pmwindowps" => Ok(GraphicsNode::PmWindowDcs { cached: true }),
             b"userkbd" => Ok(GraphicsNode::UserKeyboard),
             b"userkbdstate" => Ok(GraphicsNode::UserKeyboardState),
             b"userinput" => Ok(GraphicsNode::UserInput),
@@ -2927,9 +2936,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueue | GraphicsNode::PmQueueOwner(_) | GraphicsNode::PmQueuePost => 52,
             GraphicsNode::PmSend | GraphicsNode::PmCall(_) => 53,
             GraphicsNode::PmClipboard | GraphicsNode::PmClipboardStream(_) => 54,
-            GraphicsNode::PmWindowDcs => 55,
-            GraphicsNode::PmWindowDc(window) | GraphicsNode::PmWindowDcOpen { window, .. } =>
-                (4u64 << 32) | u64::from(window),
+            GraphicsNode::PmWindowDcs { cached } => 55 + u64::from(cached),
+            GraphicsNode::PmWindowDc { window, cached } | GraphicsNode::PmWindowDcOpen { window, cached, .. } =>
+                ((4 + u64::from(cached)) << 32) | u64::from(window),
             GraphicsNode::MessageControl | GraphicsNode::MessageOpen(_) => 7,
             GraphicsNode::Clipboard(false) | GraphicsNode::ClipboardStream { native: false, .. } => 8,
             GraphicsNode::Clipboard(true) | GraphicsNode::ClipboardStream { native: true, .. } => 14,
@@ -2958,7 +2967,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         };
         Qid {
             kind: if matches!(node, GraphicsNode::FontReferences | GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees
-                | GraphicsNode::PmWindowDcs) { 0x80 } else { 0 },
+                | GraphicsNode::PmWindowDcs { .. }) { 0x80 } else { 0 },
             version: 0,
             path,
         }
@@ -2974,8 +2983,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume => S_IFCHR | 0o600,
             GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. } => S_IFCHR | 0o444,
             GraphicsNode::FontReferences | GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees
-            | GraphicsNode::PmWindowDcs => crate::stat::S_IFDIR | 0o555,
-            GraphicsNode::PmWindowDc(_) | GraphicsNode::PmWindowDcOpen { .. } => crate::stat::S_IFREG | 0o666,
+            | GraphicsNode::PmWindowDcs { .. } => crate::stat::S_IFDIR | 0o555,
+            GraphicsNode::PmWindowDc { .. } | GraphicsNode::PmWindowDcOpen { .. } => crate::stat::S_IFREG | 0o666,
             GraphicsNode::GreSegmentControl | GraphicsNode::GreSegmentAllocation(_) => S_IFCHR | 0o666,
             GraphicsNode::SystemMenuTree(_) => crate::stat::S_IFREG | 0o444,
             GraphicsNode::GreSegment(_) => crate::stat::S_IFREG | 0o666,
@@ -3051,7 +3060,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         let mut stat = self.stat(node);
         stat.st_size = match io_node {
-            GraphicsNode::PmWindowDcOpen { window, lease } => {
+            GraphicsNode::PmWindowDcOpen { window, lease, .. } => {
                 let (slot, _) = self.windows.pm_window_dc_access(window, lease)?;
                 self.pm_window_dc_reads[slot].filter(|read| read.lease == lease)
                     .map_or(super::pm_window_dc::GEOMETRY_BYTES, |read| read.length) as i64
@@ -3122,10 +3131,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::Control | GraphicsNode::ControlWriter(_) | GraphicsNode::ControlResume | GraphicsNode::Speaker => Err(EACCES),
             GraphicsNode::GreSession | GraphicsNode::GreRegistration { .. }
             | GraphicsNode::GreSegmentControl | GraphicsNode::GreSegmentAllocation(_) | GraphicsNode::GreSegment(_) => Err(EACCES),
-            GraphicsNode::SystemMenuTrees | GraphicsNode::GreSegments | GraphicsNode::PmWindowDcs
+            GraphicsNode::SystemMenuTrees | GraphicsNode::GreSegments | GraphicsNode::PmWindowDcs { .. }
                 if matches!(flags, O_RDONLY | crate::O_DIRECTORY) => Ok(()),
-            GraphicsNode::PmWindowDcs => Err(crate::EISDIR),
-            GraphicsNode::PmWindowDc(_) | GraphicsNode::PmWindowDcOpen { .. } => Err(EACCES),
+            GraphicsNode::PmWindowDcs { .. } => Err(crate::EISDIR),
+            GraphicsNode::PmWindowDc { .. } | GraphicsNode::PmWindowDcOpen { .. } => Err(EACCES),
             GraphicsNode::SystemMenuTrees => Err(crate::EISDIR),
             GraphicsNode::SysmemControl(_) | GraphicsNode::SysmemLease { .. } => Err(EACCES),
             GraphicsNode::SystemMenuTree(id) if flags == O_RDONLY => {
@@ -3210,9 +3219,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn open_io(&mut self, node: Self::Node, flags: u32, process: u32) -> Result<Self::Node, u32> {
         match node {
-            GraphicsNode::PmWindowDc(window) if flags == O_RDWR => {
-                let lease = self.windows.open_pm_window_dc(process, window)?;
-                return Ok(GraphicsNode::PmWindowDcOpen { window, lease });
+            GraphicsNode::PmWindowDc { window, cached } if flags == O_RDWR => {
+                let lease = self.windows.open_pm_window_dc(process, window, cached)?;
+                return Ok(GraphicsNode::PmWindowDcOpen { window, cached, lease });
             }
             GraphicsNode::PmSend => {
                 if process == 0 { return Err(EPERM); }
@@ -3470,7 +3479,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::PmWindowDcOpen { window, lease } => self.read_pm_window_dc(window, lease, output),
+            GraphicsNode::PmWindowDcOpen { window, cached, lease } => self.read_pm_window_dc(window, cached, lease, output),
             GraphicsNode::PmQueueOwner(handle)
                 if self.pm_queues.dispatches_sent(handle) && self.calls.pm_call_pending(handle) => {
                 let record = output.get_mut(..pm_queue::SEND_BYTES).ok_or(EINVAL)?;
@@ -3953,7 +3962,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::PmWindowDcOpen { window, lease } => return self.write_pm_window_dc(window, lease, bytes),
+            GraphicsNode::PmWindowDcOpen { window, cached, lease } => return self.write_pm_window_dc(window, cached, lease, bytes),
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
                 if self.pm_text_transfers[usize::from(slot)].as_ref().is_some_and(|transfer| !transfer.query && transfer.received < transfer.length) {
@@ -5137,7 +5146,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn close(&mut self, node: Self::Node) {
         match node {
-            GraphicsNode::PmWindowDcOpen { window, lease } => self.windows.close_pm_window_dc(window, lease),
+            GraphicsNode::PmWindowDcOpen { window, lease, .. } => self.windows.close_pm_window_dc(window, lease),
             GraphicsNode::PmQueueOwner(handle) => {
                 self.discard_pm_queue_windows(handle);
                 self.pm_queues.close(handle);
@@ -5228,7 +5237,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         offset: u64,
         mut visit: impl FnMut(DirectoryEntry<'_>) -> bool,
     ) -> Result<(), u32> {
-        if matches!(node, GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees | GraphicsNode::PmWindowDcs) {
+        if matches!(node, GraphicsNode::GreSegments | GraphicsNode::SystemMenuTrees | GraphicsNode::PmWindowDcs { .. }) {
             return Ok(());
         }
         if node == GraphicsNode::FontReferences {
@@ -5320,7 +5329,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             Some((GraphicsNode::UserEvent, b"userevent")),
             Some((GraphicsNode::PmQueue, b"pmqueue")),
             Some((GraphicsNode::PmSend, b"pmsend")),
-            Some((GraphicsNode::PmWindowDcs, b"pmwindowdc")),
+            Some((GraphicsNode::PmWindowDcs { cached: false }, b"pmwindowdc")),
+            Some((GraphicsNode::PmWindowDcs { cached: true }, b"pmwindowps")),
             Some((GraphicsNode::UserKeyboard, b"userkbd")),
             Some((GraphicsNode::UserKeyboardState, b"userkbdstate")),
             Some((GraphicsNode::UserInput, b"userinput")),
@@ -8299,6 +8309,155 @@ mod tests {
         export.redraw_child_layers(false);
         assert_eq!(read(&mut export, parent_dc, 4, 5), 0);
         assert_eq!(read(&mut export, parent_dc, 3, 5), 1);
+    }
+
+    #[test]
+    fn cached_parent_clip_exposes_signed_coordinates_without_overwriting_parent_backing() {
+        use super::super::pm_window_dc::{span_header, GEOMETRY_HEADER_BYTES, READ_SPAN, WRITE_SPAN};
+
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = ChildLayers::new();
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_child_layers(&mut layers);
+        let parent = export.windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let spec = PmWindowSpec { parent, style: 0x0800_0000, ..PmWindowSpec::default() };
+        let child = export.windows.reserve_pm_configured(10, 20, spec).unwrap();
+        export.windows.position_pm(parent, [5, 6, 15, 15], true, false, 0).unwrap();
+        export.windows.position_pm(child, [3, 4, 6, 7], true, false, 0).unwrap();
+        let open = |export: &mut GraphicsExport<'_, Probe<'_>>, directory, window| {
+            let path = std::format!("{window}");
+            let directory = export.walk(GraphicsNode::Standard(DeviceNode::Root), directory).unwrap();
+            let node = export.walk(directory, path.as_bytes()).unwrap();
+            export.open_io(node, O_RDWR, 10).unwrap()
+        };
+        let parent_dc = open(&mut export, b"pmwindowdc", parent);
+        let regular = open(&mut export, b"pmwindowdc", child);
+        let cached = open(&mut export, b"pmwindowps", child);
+        let draw = |export: &mut GraphicsExport<'_, Probe<'_>>, dc, x, y, pel| {
+            let header = span_header(WRITE_SPAN, x, y, 1);
+            let request = [&header[..], &[pel]].concat();
+            export.write(dc, 0, &request)
+        };
+        let read = |export: &mut GraphicsExport<'_, Probe<'_>>, dc, x, y| {
+            let header = span_header(READ_SPAN, x, y, 1);
+            assert_eq!(export.write(dc, 0, &header), Ok(header.len()));
+            let mut pel = [0xff];
+            assert_eq!(export.read(dc, 0, &mut pel), Ok(1));
+            pel[0]
+        };
+        let mut record = [0; GEOMETRY_HEADER_BYTES + 8];
+        assert_eq!(export.read(cached, 0, &mut record), Ok(record.len()));
+        let head = record[..GEOMETRY_HEADER_BYTES].as_chunks::<4>().0;
+        assert_eq!(core::array::from_fn::<_, 5, _>(|i| i32::from_le_bytes(head[i])), [6, 7, 8, 10, 1]);
+        let edges = record[GEOMETRY_HEADER_BYTES..].as_chunks::<2>().0;
+        assert_eq!(core::array::from_fn::<_, 4, _>(|i| u16::from_le_bytes(edges[i])), [5, 6, 20, 21]);
+
+        assert!(draw(&mut export, parent_dc, 1, 1, 0).is_ok());
+        assert_eq!(draw(&mut export, regular, -2, -3, 1), Err(EINVAL));
+        assert!(draw(&mut export, cached, -2, -3, 1).is_ok());
+        assert_eq!(read(&mut export, parent_dc, 1, 1), 1);
+        assert!(draw(&mut export, cached, -4, -3, 1).is_ok());
+        assert_eq!(read(&mut export, cached, -4, -3), 0);
+        export.redraw_child_layers(false);
+        assert_eq!(read(&mut export, parent_dc, 1, 1), 0);
+    }
+
+    #[test]
+    fn cached_pm_dc_fids_share_output_but_hold_independent_leases() {
+        use super::super::pm_window_dc::{span_header, GEOMETRY_HEADER_BYTES, READ_SPAN, WRITE_SPAN};
+
+        const MSIZE: usize = 512;
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut layers = ChildLayers::new();
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0)).with_child_layers(&mut layers);
+        let window = export.windows.reserve_pm(10, 20, 1, 0).unwrap();
+        export.windows.position_pm(window, [2, 3, 10, 10], true, false, 0).unwrap();
+        let name = std::format!("{window}");
+        let mut server = Session::new(export, MSIZE as u32);
+        let destroy = Cell::new(false);
+        let process = Cell::new(10);
+        let mut frame = [0; MSIZE];
+        let mut client = Client::new(&mut frame, |output: &mut [u8], length| {
+            if destroy.replace(false) {
+                server.tree_mut().destroy_pm_window(window).unwrap();
+            }
+            let mut input = [0; MSIZE];
+            input[..length].copy_from_slice(&output[..length]);
+            server.handle_for_process(&input[..length], output, process.get()).map_err(|_| EINVAL)
+        });
+        client.negotiate().unwrap();
+        let (root, _) = client.attach(0, b"root", b"").unwrap();
+        let walk = |client: &mut Client<'_, _>, dir: &[u8]| {
+            let Walk::Complete { fid, .. } = client.walk(root, &[dir, name.as_bytes()]).unwrap() else {
+                panic!("missing window raster");
+            };
+            fid
+        };
+        let open = |client: &mut Client<'_, _>, dir: &[u8]| {
+            let node = walk(client, dir);
+            client.open(node, O_RDWR).unwrap()
+        };
+        let first = open(&mut client, b"pmwindowps");
+        let second = open(&mut client, b"pmwindowps");
+        let persistent = open(&mut client, b"pmwindowdc");
+        let geometry_handle = |client: &mut Client<'_, _>, fid| {
+            let mut response = [0; GEOMETRY_HEADER_BYTES + 8];
+            assert_eq!(client.read(fid, 0, &mut response), Ok(response.len()));
+            u32::from_le_bytes(response[20..24].try_into().unwrap())
+        };
+        let saved = geometry_handle(&mut client, persistent);
+        let hdc = geometry_handle(&mut client, first);
+        assert_ne!(saved, hdc);
+        assert_ne!(geometry_handle(&mut client, second), hdc);
+
+        let node = walk(&mut client, b"pmwindowps");
+        process.set(11);
+        assert_eq!(client.open(node, O_RDWR), Err(EPERM));
+        process.set(10);
+        client.clunk(node).unwrap();
+
+        let header = span_header(WRITE_SPAN, 1, 1, 2);
+        let write = [&header[..], &[1, 0]].concat();
+        assert_eq!(client.write(persistent, 0, &write), Ok(write.len()));
+        let read_first = span_header(READ_SPAN, 1, 1, 1);
+        let read_second = span_header(READ_SPAN, 1, 1, 2);
+        assert_eq!(client.write(first, 0, &read_first), Ok(read_first.len()));
+        assert_eq!(client.write(second, 0, &read_second), Ok(read_second.len()));
+        let mut pel = [0];
+        assert_eq!(client.read(first, 0, &mut pel), Ok(1));
+        assert_eq!(pel, [1]);
+        client.clunk(first.fid).unwrap();
+
+        let mut pels = [0xff; 2];
+        assert_eq!(client.read(second, 0, &mut pels), Ok(2));
+        assert_eq!(pels, [1, 0]);
+        let reopened = open(&mut client, b"pmwindowps");
+        assert_ne!(geometry_handle(&mut client, reopened), hdc);
+        assert_eq!(geometry_handle(&mut client, persistent), saved);
+
+        let Walk::Complete { fid, .. } = client.walk(root, &[b"pmqueue"]).unwrap() else {
+            panic!("missing PM queue");
+        };
+        let queue = client.open(fid, O_RDWR).unwrap();
+        let mut reply = [0; 4];
+        let query = pm_queue::window_request(0, 0, pm_queue::QUERY_WINDOW_DC, window);
+        assert_eq!(client.write(queue, 0, &query), Ok(query.len()));
+        assert_eq!(client.read(queue, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), saved);
+        let inverse = pm_queue::window_request(0, 0, pm_queue::WINDOW_FROM_DC, geometry_handle(&mut client, reopened));
+        assert_eq!(client.write(queue, 0, &inverse), Ok(inverse.len()));
+        assert_eq!(client.read(queue, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 0);
+
+        destroy.set(true);
+        assert_eq!(client.read(second, 0, &mut pels), Err(EBADF));
+        assert_eq!(client.read(reopened, 0, &mut pels), Err(EBADF));
+        assert_eq!(client.read(persistent, 0, &mut pels), Err(EBADF));
     }
 
     #[test]

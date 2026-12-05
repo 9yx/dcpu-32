@@ -170,6 +170,8 @@ pub(crate) struct PmPlacement {
 }
 
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
+const PERSISTENT_WINDOW_DCS: usize = MAX_WINDOWS + 2;
+pub(crate) const PM_WINDOW_DC_SLOTS: usize = PERSISTENT_WINDOW_DCS + MAX_WINDOWS;
 pub const USER_WINDOW_CLASS_BYTES: usize = 32;
 pub const USER_CLASS_RECORD_BYTES: usize = USER_WINDOW_CLASS_BYTES + 1;
 pub const USER_CLASS_SNAPSHOT_CLEAR: u8 = 0;
@@ -396,12 +398,14 @@ struct PmFocusChange {
 struct PmWindowDcLease {
     id: NonZeroU32,
     process: u32,
+    window: u32,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PmWindowDcGeometry {
     pub size: [i32; 2],
     pub origin: [i32; 2],
+    pub parent_clip: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +434,7 @@ const PM_VISIBLE: u32 = 1 << 31;
 const PM_DISABLED: u32 = 1 << 30;
 const PM_CLIP_CHILDREN: u32 = 1 << 29;
 const PM_CLIP_SIBLINGS: u32 = 1 << 28;
+const PM_PARENT_CLIP: u32 = 1 << 27;
 const PM_SYNC_PAINT: u32 = 1 << 25;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
@@ -554,7 +559,7 @@ impl Capture {
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
-    pm_window_dcs: [Option<PmWindowDcLease>; MAX_WINDOWS + 2],
+    pm_window_dcs: [Option<PmWindowDcLease>; PM_WINDOW_DC_SLOTS],
     next_pm_window_dc: NonZeroU32,
     pm_damage: [PmDamage; MAX_WINDOWS],
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
@@ -583,7 +588,7 @@ pub(crate) struct SessionWindows {
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
-            pm_window_dcs: [None; MAX_WINDOWS + 2], next_pm_window_dc: crate::ninep::pm_window_dc::FIRST_HANDLE,
+            pm_window_dcs: [None; PM_WINDOW_DC_SLOTS], next_pm_window_dc: crate::ninep::pm_window_dc::FIRST_HANDLE,
             pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
             pm_update_lock: None, pm_visibility_lock: None,
@@ -989,22 +994,34 @@ impl SessionWindows {
         }
     }
 
-    pub(crate) fn open_pm_window_dc(&mut self, process: u32, hwnd: u32) -> Result<NonZeroU32, u32> {
+    pub(crate) fn open_pm_window_dc(
+        &mut self, process: u32, hwnd: u32, cached: bool,
+    ) -> Result<NonZeroU32, u32> {
         let slot = self.pm_window_dc_slot(hwnd).ok_or(ENOENT)?;
         if process == 0 || slot < MAX_WINDOWS && self.windows[slot].unwrap().process != process {
             return Err(EPERM);
         }
-        if self.pm_window_dcs[slot].is_some() { return Err(EBUSY); }
+        let slot = if cached {
+            self.pm_window_dcs[PERSISTENT_WINDOW_DCS..].iter().position(Option::is_none)
+                .map(|index| PERSISTENT_WINDOW_DCS + index).ok_or(ENOSPC)?
+        } else {
+            if self.pm_window_dcs[slot].is_some() { return Err(EBUSY); }
+            slot
+        };
         let id = self.next_pm_window_dc;
         self.next_pm_window_dc = id.checked_add(crate::ninep::pm_window_dc::HANDLE_STEP).ok_or(EOVERFLOW)?;
-        self.pm_window_dcs[slot] = Some(PmWindowDcLease { id, process });
+        self.pm_window_dcs[slot] = Some(PmWindowDcLease { id, process, window: hwnd });
         Ok(id)
     }
 
     pub(crate) fn pm_window_dc_access(&self, hwnd: u32, id: NonZeroU32) -> Result<(usize, u32), u32> {
         let slot = self.pm_window_dc_slot(hwnd).ok_or(crate::EBADF)?;
-        self.pm_window_dcs[slot].filter(|lease| lease.id == id)
-            .map(|lease| (slot, lease.process)).ok_or(crate::EBADF)
+        if let Some(lease) = self.pm_window_dcs[slot].filter(|lease| lease.id == id) {
+            return Ok((slot, lease.process));
+        }
+        self.pm_window_dcs.iter().enumerate().skip(PERSISTENT_WINDOW_DCS).find_map(|(slot, entry)| {
+            entry.filter(|lease| lease.id == id && lease.window == hwnd).map(|lease| (slot, lease.process))
+        }).ok_or(crate::EBADF)
     }
 
     pub(crate) fn query_pm_window_dc(&self, process: u32, hwnd: u32) -> Option<NonZeroU32> {
@@ -1013,25 +1030,18 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_window_from_dc(&self, process: u32, handle: u32) -> Option<u32> {
-        let slot = self.pm_window_dcs.iter().position(|entry| {
-            entry.is_some_and(|lease| lease.id.get() == handle && lease.process == process)
-        })?;
-        if slot >= MAX_WINDOWS {
-            return Some((slot - MAX_WINDOWS + 1) as u32);
-        }
-        self.windows[slot].filter(|window| window.pm.is_some()).map(|window| window.id | PM_HWND)
+        self.pm_window_dcs[..PERSISTENT_WINDOW_DCS].iter().flatten()
+            .find(|lease| lease.id.get() == handle && lease.process == process).map(|lease| lease.window)
     }
 
     pub(crate) fn close_pm_window_dc(&mut self, hwnd: u32, id: NonZeroU32) {
-        if let Some(slot) = self.pm_window_dc_slot(hwnd) {
-            if self.pm_window_dcs[slot].is_some_and(|lease| lease.id == id) {
-                self.pm_window_dcs[slot] = None;
-            }
+        if let Ok((slot, _)) = self.pm_window_dc_access(hwnd, id) {
+            self.pm_window_dcs[slot] = None;
         }
     }
 
     pub(crate) fn pm_window_dc_geometry(
-        &self, hwnd: u32, screen: [i32; 2], visible: &mut Region,
+        &self, hwnd: u32, cached: bool, screen: [i32; 2], visible: &mut Region,
     ) -> Result<PmWindowDcGeometry, u32> {
         *visible = Region::EMPTY;
         let size = match hwnd {
@@ -1042,8 +1052,15 @@ impl SessionWindows {
                 [width, height]
             }
         };
-        let empty = PmWindowDcGeometry { size, origin: [0; 2] };
-        if hwnd == 2 || !self.pm_root_visible[0] || self.pm_output_locked(hwnd) {
+        let mut clip_window = hwnd;
+        if cached {
+            while let Some(window) = self.pm_window(clip_window).filter(|window| window.style & PM_PARENT_CLIP != 0) {
+                clip_window = window.parent;
+            }
+        }
+        let parent_clip = clip_window != hwnd;
+        let empty = PmWindowDcGeometry { size, origin: [0; 2], parent_clip };
+        if clip_window == 2 || !self.pm_root_visible[0] || !self.pm_visible(hwnd) || self.pm_output_locked(hwnd) {
             return Ok(empty);
         }
         let screen_clip = [0, 0, i64::from(screen[0]), i64::from(screen[1])];
@@ -1054,14 +1071,15 @@ impl SessionWindows {
             let [left, bottom, right, top] = clip.map(|point| point as i32);
             Some(RasterRect::new(left, bottom, right, top))
         };
-        let (origin, clip) = if hwnd == 1 {
-            ([0, 0], screen_clip)
+        let clip = if clip_window == 1 {
+            screen_clip
         } else {
-            let Some(placement) = self.pm_surface_placement(hwnd) else { return Ok(empty); };
-            let [x, top] = placement.top_left;
-            ([x, top - i64::from(size[1])], placement.clip)
+            let Some(placement) = self.pm_surface_placement(clip_window) else { return Ok(empty); };
+            placement.clip
         };
         let Some(clip) = to_screen(clip) else { return Ok(empty); };
+        let [x, y] = self.pm_origin(hwnd).ok_or(ENOENT)?;
+        let origin = [i32::try_from(x).map_err(|_| EOVERFLOW)?, i32::try_from(y).map_err(|_| EOVERFLOW)?];
         *visible = Region::rectangle(clip);
         let mut exclude = |hwnd| {
             if let Some(clip) = self.pm_surface_placement(hwnd).and_then(|item| to_screen(item.clip)) {
@@ -1069,12 +1087,12 @@ impl SessionWindows {
             }
             Ok::<(), u32>(())
         };
-        if hwnd == 1 || self.pm_window(hwnd).is_some_and(|window| window.style & PM_CLIP_CHILDREN != 0) {
-            for (child, _) in self.pm_children(hwnd) {
+        if clip_window == 1 || self.pm_window(clip_window).is_some_and(|window| window.style & PM_CLIP_CHILDREN != 0) {
+            for (child, _) in self.pm_children(clip_window) {
                 exclude(child.id | PM_HWND)?;
             }
         }
-        let mut node = hwnd;
+        let mut node = clip_window;
         while let Some((window, pm)) = self.pm_entry(node) {
             if pm.style & PM_CLIP_SIBLINGS != 0 {
                 for (sibling, _) in self.pm_children(pm.parent) {
@@ -1085,8 +1103,7 @@ impl SessionWindows {
             }
             node = pm.parent;
         }
-        // A nonempty clip requires the client rectangle to intersect the screen.
-        Ok(PmWindowDcGeometry { size, origin: origin.map(|point| point as i32) })
+        Ok(PmWindowDcGeometry { size, origin, parent_clip })
     }
 
     /// Window origin and visible ancestor bounds in desktop PM coordinates (y up).
@@ -1722,6 +1739,9 @@ impl SessionWindows {
             self.windows[slot] = None;
             self.pm_data[slot] = None;
             self.pm_window_dcs[slot] = None;
+            for entry in &mut self.pm_window_dcs[PERSISTENT_WINDOW_DCS..] {
+                if entry.is_some_and(|lease| lease.window == hwnd) { *entry = None; }
+            }
             self.pm_damage[slot] = PmDamage::Empty;
             if self.pm_focus == hwnd { self.pm_focus = 0; }
             if self.pm_capture().is_some_and(|(_, window)| window == hwnd) {

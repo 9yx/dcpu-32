@@ -307,15 +307,15 @@ impl ChildLayers {
             return Ok(());
         }
 
-        let depth = if window == 1 { 0 } else {
-            windows.pm_surface_placement(window).ok_or(EINVAL)?.depth
+        let depth = if window == 1 { Some(0) } else {
+            windows.pm_surface_placement(window).map(|placement| placement.depth)
         };
         let row_number = HGC_HEIGHT - 1 - screen_y as usize;
         let mut covered = [0; HGC_STRIDE];
         for surface in self.surfaces.iter().flatten().filter_map(|&surface| Self::place_pm_surface(surface, windows)) {
             let [left, top, right, bottom] = surface.bounds;
             if (top..bottom).contains(&(row_number as i32))
-                && windows.compare_pm_surfaces((surface.window, surface.depth), (window, depth)).is_gt()
+                && depth.is_some_and(|depth| windows.compare_pm_surfaces((surface.window, surface.depth), (window, depth)).is_gt())
             {
                 for column in left.max(span_left)..right.min(span_right) {
                     write_bit(&mut covered, column as usize, true);
@@ -325,8 +325,10 @@ impl ChildLayers {
         let visible = |column: i32| {
             clip.contains(dcpu32_gdi::Point::new(column.saturating_add(ox), screen_y))
         };
+        let [width, height] = geometry.size;
         let backed = |column: i32| {
-            visible(column) && !bit_is_set(&covered, column.saturating_add(ox) as usize)
+            depth.is_some() && (0..width).contains(&column) && (0..height).contains(&y)
+                && visible(column) && !bit_is_set(&covered, column.saturating_add(ox) as usize)
         };
         if (x..x + input.len() as i32).any(backed) {
             let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
@@ -359,8 +361,9 @@ impl ChildLayers {
         let bounds = if width <= HGC_WIDTH as i32 && height <= HGC_HEIGHT as i32 {
             [0, 0, width, height]
         } else {
-            [clip_bounds.left - ox, height - (clip_bounds.bottom - oy),
-                clip_bounds.right - ox, height - (clip_bounds.top - oy)]
+            let x = |edge: i32| edge.saturating_sub(ox).clamp(0, width);
+            let row = |edge: i32| height - edge.saturating_sub(oy).clamp(0, height);
+            [x(clip_bounds.left), row(clip_bounds.bottom), x(clip_bounds.right), row(clip_bounds.top)]
         };
         let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
             .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
