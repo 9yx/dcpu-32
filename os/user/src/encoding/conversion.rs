@@ -76,6 +76,10 @@ pub struct LocaleCodeset(Encoding);
 impl LocaleCodeset {
     pub const UTF8: Self = Self(Encoding::Utf8);
 
+    pub(crate) fn for_charmap(charmap: Charmap) -> Self {
+        if charmap == Charmap::Utf8 { Self::UTF8 } else { Self(Encoding::SingleByte(charmap)) }
+    }
+
     pub fn named(name: &[u8]) -> Option<Self> {
         let encoding = Encoding::named(name)?;
         (!matches!(encoding, Encoding::Utf16(_))).then_some(Self(encoding))

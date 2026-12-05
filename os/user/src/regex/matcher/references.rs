@@ -40,17 +40,31 @@ impl State {
         hash ^ (hash >> 16)
     }
 
-    fn reference(&mut self, index: usize, input: &[u8], ignore_case: bool) -> bool {
+    fn reference(&mut self, index: usize, input: &[u8], regex: &Regex, ignore_case: bool) -> bool {
         let capture = self.captures[index];
         let Some(matched) = input.get(capture.start..capture.end) else { return false; };
-        let next = self.position + matched.len();
-        let Some(candidate) = input.get(self.position..next) else { return false; };
+        let candidate = &input[self.position..];
+        if ignore_case && regex.case.has_local_case() {
+            let mut used = 0;
+            let mut matched = matched;
+            while !matched.is_empty() {
+                let Some((expected, width)) = regex.case.decode(matched) else { return false; };
+                let Some((actual, length)) = regex.case.decode(&candidate[used..]) else { return false; };
+                if !regex.case.equivalent(expected, actual) { return false; }
+                matched = &matched[width..];
+                used += length;
+            }
+            self.position += used;
+            return true;
+        }
+        let Some(candidate) = candidate.get(..matched.len()) else { return false; };
         let equal = if ignore_case { matched.eq_ignore_ascii_case(candidate) } else { matched == candidate };
         if equal {
-            self.position = next;
+            self.position += matched.len();
         }
         equal
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -210,7 +224,7 @@ impl Workspace {
                     }
                 }
                 Instruction::Reference(index) => {
-                    if !state.reference(usize::from(index), input, options.ignore_case) {
+                    if !state.reference(usize::from(index), input, regex, options.ignore_case) {
                         return Ok(None);
                     }
                 }

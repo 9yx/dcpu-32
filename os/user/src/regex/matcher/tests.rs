@@ -299,7 +299,7 @@ fn localized_brackets_preserve_alternative_widths_and_capture_offsets() {
     let record = write_record(
         LocaleCodeset::UTF8, &[0], &[8],
         [('a', rank(1)), ('c', rank(2)), ('h', rank(3)), ('ä', rank(1))].into_iter(),
-        [("ch", rank(2)), ("hchch", rank(3))].into_iter(),
+        [("ch", rank(2)), ("hchch", rank(3)), ("kh", rank(4))].into_iter(),
         &[], &[], bytes,
     ).and_then(read_record);
     let collation = Some(record.unwrap());
@@ -323,6 +323,8 @@ fn localized_brackets_preserve_alternative_widths_and_capture_offsets() {
     let symbol = Regex::compile_with_locale(b"^[[.ch.]]$", ERE, portable_class, collation, true).unwrap();
     let ignore_case = MatchOptions { ignore_case: true, ..options };
     assert!(symbol.matcher().unwrap().is_match(b"CH", ignore_case).unwrap());
+    let symbol = Regex::compile_with_locale(b"^[[.kh.]]$", ERE, portable_class, collation, true).unwrap();
+    assert!(symbol.matcher().unwrap().is_match("KH".as_bytes(), ignore_case).unwrap());
     assert!(!symbol.matcher().unwrap().is_match(b"c\0", options).unwrap());
 
     let capture = CaptureRegex::compile_with_locale(b"([c[.ch.]])(h?)", ERE, portable_class, collation, true).unwrap();
@@ -378,4 +380,40 @@ fn utf8_atoms_consume_characters_and_preserve_byte_offsets() {
     let mut captures = [None, None];
     assert!(compiled.matcher().unwrap().find_captures("🙂🙂".as_bytes(), options, &mut captures).unwrap());
     assert_eq!(captures, [Some(0..8), Some(0..4)]);
+}
+
+
+#[test]
+fn insensitive_regexes_preserve_actual_widths_and_compare_captures() {
+    use crate::{encoding::{Charmap, case::CaseMapping}, pattern::portable_class};
+    let flags = MatchOptions { ignore_case: true, ..MatchOptions::default() };
+    for (pattern, input, start, end) in [
+        ("k{2}", "aKk", 1, 5),
+        ("K{2}", "aKK", 1, 5),
+        ("[k]", "ΣK", 2, 5),
+        ("[[=K=]]", "K", 0, 1),
+        ("Σ+", "aσς", 1, 5),
+        ("[Ä]", "ä", 0, 2),
+    ] {
+        let regex = Regex::compile_with_locale(pattern.as_bytes(), ERE, portable_class, None, true).unwrap();
+        assert_eq!(regex.matcher().unwrap().find_longest(input.as_bytes(), flags).unwrap(), Some(start..end));
+    }
+
+    let regex = CaptureRegex::compile_with_locale(br"^\(k\)\1$", Syntax::Basic, portable_class, None, true).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    let mut captures = [None, None];
+    assert!(matcher.find_captures("KK".as_bytes(), flags, &mut captures).unwrap());
+    assert_eq!(captures, [Some(0..4), Some(0..1)]);
+    assert!(matcher.find_captures("KK".as_bytes(), flags, &mut captures).unwrap());
+    assert_eq!(captures, [Some(0..4), Some(0..3)]);
+
+    let exact = Regex::compile_with_ctype("ä{2}".as_bytes(), ERE, portable_class, None, CaseMapping::UTF8, false).unwrap();
+    assert!(exact.matcher().unwrap().is_match("ää".as_bytes(), MatchOptions::default()).unwrap());
+    assert!(!exact.code.iter().any(|op| matches!(op, super::Instruction::Scalar { .. })));
+
+    let cp1251 = CaseMapping::new(Charmap::Windows1251, None);
+    let regex = Regex::compile_with_ctype(b"^[\xc0]+$", ERE, portable_class, None, cp1251, true).unwrap();
+    let mut matcher = regex.matcher().unwrap();
+    assert!(matcher.is_match(b"\xe0\xc0", flags).unwrap());
+    assert!(!matcher.is_match(b"\xe0\xc0", MatchOptions::default()).unwrap());
 }

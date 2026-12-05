@@ -1,0 +1,76 @@
+//! Case mappings shared by wide characters and locale-aware matching.
+
+use super::{conversion::decode_utf8, Charmap};
+use crate::locale_data::classes::{Case, ClassRecord};
+
+mod unicode17;
+
+#[derive(Clone, Copy)]
+pub struct CaseMapping {
+    pub(crate) charmap: Charmap,
+    classes: Option<ClassRecord<'static>>,
+}
+
+impl CaseMapping {
+    pub const PORTABLE: Self = Self::new(Charmap::Latin1, None);
+    pub const UTF8: Self = Self::new(Charmap::Utf8, None);
+
+    pub(crate) const fn new(charmap: Charmap, classes: Option<ClassRecord<'static>>) -> Self {
+        Self { charmap, classes }
+    }
+
+    pub(crate) fn is_utf8(self) -> bool {
+        self.charmap == Charmap::Utf8
+    }
+
+    pub(crate) fn has_local_case(self) -> bool {
+        self.classes.is_some() || !matches!(self.charmap, Charmap::Latin1 | Charmap::Ascii)
+    }
+
+    pub(crate) fn decode(self, bytes: &[u8]) -> Option<(char, usize)> {
+        if self.is_utf8() {
+            decode_utf8(bytes).ok()
+        } else {
+            self.charmap.decode_byte(*bytes.first()?).map(|ch| (ch, 1))
+        }
+    }
+
+    pub(crate) fn map(self, value: u32, case: Case) -> u32 {
+        if let Some(mapped) = self.classes.and_then(|table| table.map_case(value, case)) {
+            return mapped;
+        }
+        if value < 128 {
+            let byte = value as u8;
+            return u32::from(match case { Case::Lower => byte.to_ascii_lowercase(), Case::Upper => byte.to_ascii_uppercase() });
+        }
+        if !self.charmap.unicode(value) {
+            return value;
+        }
+        let table = match case { Case::Lower => unicode17::LOWER, Case::Upper => unicode17::UPPER };
+        let mapped = value.wrapping_add_signed(lookup(table, value));
+        if mapped < 128 || self.charmap.unicode(mapped) { mapped } else { value }
+    }
+
+    pub(crate) fn variants(self, value: char) -> impl Iterator<Item = char> {
+        [value as u32, self.map(value as u32, Case::Lower), self.map(value as u32, Case::Upper)]
+            .into_iter().filter_map(char::from_u32)
+    }
+
+    pub(crate) fn equivalent(self, left: char, right: char) -> bool {
+        if left == right { return true; }
+        if self.classes.is_none() && left.is_ascii() && right.is_ascii() {
+            return left.eq_ignore_ascii_case(&right);
+        }
+        let right = [right as u32, self.map(right as u32, Case::Lower), self.map(right as u32, Case::Upper)];
+        self.variants(left).any(|ch| right.contains(&(ch as u32)))
+    }
+}
+
+pub(crate) fn properties(value: u32) -> u16 {
+    lookup(unicode17::PROPERTIES, value)
+}
+
+pub(crate) fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], value: u32) -> T {
+    let index = table.partition_point(|&(_, end, _)| end < value);
+    table.get(index).filter(|&&(start, _, _)| start <= value).map_or_else(T::default, |&(_, _, item)| item)
+}

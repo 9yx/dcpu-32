@@ -296,10 +296,16 @@ impl Iterator for Weights<'_> {
 }
 
 impl<'a> CollationRecord<'a> {
-    pub(crate) const UTF8_IDENTITY: Self = Self {
-        codeset: LocaleCodeset::UTF8, flags: &[], undefined: &[], entries: &[],
-        ranges: &[], contraction_offsets: &[], contractions: &[], expansions: &[],
-    };
+    pub(crate) const fn identity(codeset: LocaleCodeset) -> Self {
+        Self {
+            codeset, flags: &[], undefined: &[], entries: &[], ranges: &[],
+            contraction_offsets: &[], contractions: &[], expansions: &[],
+        }
+    }
+
+    pub(crate) fn encoded_character(self, ch: char, output: &mut [u8; 4]) -> Option<&[u8]> {
+        crate::encoding::multibyte::encode(self.codeset.charmap(), ch as i32, output)
+    }
 
     fn weights(self, raw: u16) -> Weights<'a> {
         if raw & EXPANSION == 0 {

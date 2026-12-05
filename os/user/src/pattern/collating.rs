@@ -14,7 +14,7 @@ use crate::{ENOMEM, locale_data::{RECORD_MAX, collation::{CollationRecord, Weigh
 pub(crate) enum Term<'a> {
     Character(char),
     Symbol { start: usize, end: usize },
-    Equivalent(Weights<'a>),
+    Equivalent { weights: Weights<'a>, start: usize, end: usize },
     Class(ByteClass),
     Range(char, char),
 }
@@ -218,7 +218,7 @@ impl Pattern<'_> {
                 };
                 let weights = collation.primary_element(key).ok_or(BracketError::Element)?;
                 if kind == b'=' {
-                    Term::Equivalent(weights)
+                    Term::Equivalent { weights, start, end }
                 } else if let Some((character, _)) = collation.character(key).filter(|(_, width)| *width == key.len()) {
                     Term::Character(character)
                 } else {
@@ -262,12 +262,45 @@ impl Term<'_> {
             Self::Range(start, end) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| (start..=end).contains(&ch))),
             Self::Class(class) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| class.contains_scalar(ch))),
             Self::Symbol { start, end } => pattern.symbol_prefix(start, end, input) == Some(input.len()),
-            Self::Equivalent(weights) => primary.is_some_and(|primary| primary.eq(weights)) || single.is_some_and(|ch| {
+            Self::Equivalent { weights, .. } => primary.is_some_and(|primary| primary.eq(weights)) || single.is_some_and(|ch| {
                 pattern.flags & FNM_CASEFOLD != 0 && ch.is_ascii_alphabetic()
                     && collation.primary_element(&[ch as u8 ^ 0x20]).is_some_and(|other| other.eq(weights))
             }),
         }
     }
+
+    #[cfg(any(target_arch = "dcpu32", test))]
+    pub(crate) fn matches_with_case(
+        self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8],
+        single: Option<char>, primary: Option<Weights<'_>>, case: crate::encoding::case::CaseMapping,
+    ) -> bool {
+        let equal_symbol = |start, end| {
+            let mut symbol = &pattern.text[start..end];
+            let mut candidate = input;
+            while !symbol.is_empty() {
+                let Some((expected, a)) = collation.character(symbol) else { return false; };
+                let Some((actual, b)) = collation.character(candidate) else { return false; };
+                if !case.equivalent(expected, actual) { return false; }
+                symbol = &symbol[a..];
+                candidate = &candidate[b..];
+            }
+            candidate.is_empty()
+        };
+        match self {
+            Self::Character(character) => single.is_some_and(|ch| case.equivalent(ch, character)),
+            Self::Range(start, end) => single.is_some_and(|ch| case.variants(ch).any(|ch| (start..=end).contains(&ch))),
+            Self::Class(class) => single.is_some_and(|ch| case.variants(ch).any(|ch| class.contains_scalar(ch))),
+            Self::Symbol { start, end } => equal_symbol(start, end),
+            Self::Equivalent { weights, start, end } => primary.is_some_and(|primary| primary.eq(weights))
+                || equal_symbol(start, end)
+                || single.is_some_and(|ch| case.variants(ch).any(|ch| {
+                    let mut encoded = [0; 4];
+                    collation.encoded_character(ch, &mut encoded).and_then(|bytes| collation.primary_element(bytes))
+                        .is_some_and(|other| other.eq(weights))
+                })),
+        }
+    }
+
 }
 
 impl Bracket<'_> {

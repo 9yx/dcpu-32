@@ -80,11 +80,11 @@ pub unsafe extern "C" fn regcomp(result: *mut RegexResult, pattern: *const c_cha
         else { Syntax::Extended { minimal: flags & REG_MINIMAL != 0 } };
     let source = unsafe { CStr::from_ptr(pattern) }.to_bytes();
     let collation = super::pattern::installed_collation();
-    let utf8 = super::locale::charmap() == crate::encoding::Charmap::Utf8;
+    let case = super::locale_regex_case();
     let pattern = if flags & REG_NOSUB != 0 {
-        Regex::compile_with_locale(source, syntax, super::locale_regex_class, collation, utf8).map(Pattern::Test)
+        Regex::compile_with_ctype(source, syntax, super::locale_regex_class, collation, case, flags & REG_ICASE != 0).map(Pattern::Test)
     } else {
-        CaptureRegex::compile_with_locale(source, syntax, super::locale_regex_class, collation, utf8).map(Pattern::Capture)
+        CaptureRegex::compile_with_ctype(source, syntax, super::locale_regex_class, collation, case, flags & REG_ICASE != 0).map(Pattern::Capture)
     };
     let pattern = match pattern {
         Ok(pattern) => pattern,

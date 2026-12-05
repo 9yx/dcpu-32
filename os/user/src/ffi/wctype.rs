@@ -2,11 +2,11 @@
 
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
-use crate::{encoding::Charmap, locale_data::classes::{Case, Class}};
+use crate::locale_data::classes::{Case, Class};
 use crate::pattern::{self, ByteClass};
 use super::locale::{ctype_for, ctype_profile, CtypeProfile, Locale};
 
-mod unicode17;
+use crate::encoding::case::{CaseMapping, properties};
 
 const ALPHA: u16 = 1 << 0;
 const LOWERCASE: u16 = 1 << 1;
@@ -15,11 +15,6 @@ const BLANK: u16 = 1 << 3;
 const CONTROL: u16 = 1 << 4;
 const SPACE: u16 = 1 << 5;
 const PRINT: u16 = 1 << 6;
-
-fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], wc: Wint) -> T {
-    let index = table.partition_point(|&(_, end, _)| end < wc);
-    table.get(index).filter(|&&(start, _, _)| start <= wc).map_or_else(T::default, |&(_, _, value)| value)
-}
 
 pub type Wint = c_uint;
 pub type Wctype = c_uint;
@@ -41,7 +36,7 @@ macro_rules! classes {
                 if !utf8 {
                     return 0;
                 }
-                let $mask = lookup(unicode17::PROPERTIES, wc);
+                let $mask = properties(wc);
                 c_int::from($matches)
             }
 
@@ -154,24 +149,13 @@ pub unsafe extern "C" fn iswctype_l(wc: Wint, desc: Wctype, locale: *mut Locale)
     classify(wc, desc, unsafe { ctype_for(locale) })
 }
 
-pub(super) fn case_in(wc: Wint, profile: &CtypeProfile, case: Case) -> Wint {
-    if let Some(mapped) = profile.classes.and_then(|table| table.map_case(wc, case)) {
-        return mapped;
-    }
-    if wc < 128 {
-        let byte = wc as u8;
-        return u32::from(match case { Case::Lower => byte.to_ascii_lowercase(), Case::Upper => byte.to_ascii_uppercase() });
-    }
-    let mapping = match case { Case::Lower => unicode17::LOWER, Case::Upper => unicode17::UPPER };
-    map_case(wc, profile.charmap, mapping)
+pub fn locale_regex_case() -> CaseMapping {
+    let profile = ctype_profile();
+    CaseMapping::new(profile.charmap, profile.classes)
 }
 
-fn map_case(wc: Wint, charmap: Charmap, mapping: &[(u32, u32, i32)]) -> Wint {
-    if !charmap.unicode(wc) {
-        return wc;
-    }
-    let mapped = wc.wrapping_add_signed(lookup(mapping, wc));
-    if mapped < 128 || charmap.unicode(mapped) { mapped } else { wc }
+pub(super) fn case_in(wc: Wint, profile: &CtypeProfile, case: Case) -> Wint {
+    CaseMapping::new(profile.charmap, profile.classes).map(wc, case)
 }
 
 #[no_mangle]
@@ -256,7 +240,7 @@ pub(super) fn width(wc: Wint, utf8: bool) -> c_int {
     if !utf8 {
         return -1;
     }
-    let properties = lookup(unicode17::PROPERTIES, wc);
+    let properties = properties(wc);
     if properties & PRINT == 0 {
         return -1;
     }

@@ -20,6 +20,9 @@ LOCPATH=/tmp LC_COLLATE=custom grep -Ex '(b|[[=a=]])' /collation-words
 LC_ALL=C.UTF-8 grep -Ex '.{2}' /utf8-regex
 LC_ALL=C.UTF-8 grep -Ex '\xc3\xa4{2}' /utf8-regex
 LC_ALL=C.UTF-8 grep -Ex '[[:alpha:]]' /utf8-regex
+LC_ALL=C.UTF-8 grep -Eix 'k{2}' /case-regex
+LC_ALL=C.UTF-8 grep -ix '\\(k\\)\\1' /case-regex
+LC_ALL=ru_RU.CP1251 grep -Eix '[\xc0]+' /case-1251
 localedef -i /collation-expansion /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
@@ -95,6 +98,7 @@ if localedef -f /charmap-classes -i /class-name-invalid /tmp/classes; then exit 
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/tmp LC_CTYPE=classes tr -d '[:CyrTest:]' </named-bytes
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
+LOCPATH=/tmp LC_CTYPE=classes grep -ix '\xe0' /named-lines
 LOCPATH=/tmp LC_CTYPE=classes sh /named-shell
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
@@ -120,6 +124,9 @@ b
 \xc3\xa4\xf0\x9f\x99\x82
 \xc3\xa4\xc3\xa4
 \xc3\xa4
+K\xe2\x84\xaa
+K\xe2\x84\xaa
+\xe0\xc0
 a
 ba
 x
@@ -212,6 +219,7 @@ localedef: /class-name-invalid: invalid LC_CTYPE class name
 locale widths ok
 9
 \xc1
+\xc1
 shell-class-ok
 shell-glob-ok
 shell-parameter-ok
@@ -252,6 +260,8 @@ with TemporaryDirectory() as temporary:
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
         add("utf8-regex", b"\xc3\xa4\n\xc3\xa4\xc3\xa4\n\xc3\xa4\xf0\x9f\x99\x82\n")
+        add("case-regex", b"K\xe2\x84\xaa\nxx\n")
+        add("case-1251", b"\xe0\xc0\n")
         expansion = (b'LC_COLLATE\norder_start backward\n<a>\n<b>\n<U003B>\n<U0023>\n'
                      b'<x> "<a><b>"\n<y> ";#" # literal weights\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
         add("collation-expansion", expansion)

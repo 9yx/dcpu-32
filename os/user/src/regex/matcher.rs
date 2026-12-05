@@ -15,8 +15,9 @@ use crate::allocator::Buffer;
 use super::{Bracket, Syntax, SyntaxError};
 use core::{mem, ops::Range};
 use crate::{
+    encoding::case::CaseMapping,
     locale_data::collation::CollationRecord,
-    pattern::{collating::Term, FNM_CASEFOLD, FNM_NOESCAPE, Pattern},
+    pattern::{collating::Term, FNM_NOESCAPE, Pattern},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +39,7 @@ enum Instruction {
     Literal(u8),
     Any,
     Utf8Any(usize),
+    Scalar { character: char, width: usize },
     Bracket(usize),
     Byte,
     Collating { index: usize, width: usize },
@@ -68,6 +70,7 @@ pub struct Regex {
     terms: Buffer<Term<'static>>,
     pattern: Buffer<u8>,
     collation: Option<CollationRecord<'static>>,
+    case: CaseMapping,
     references: bool,
     groups: usize,
     shortest_limit: usize,
@@ -116,6 +119,13 @@ impl Regex {
                     .is_ok_and(|(ch, length)| length == width && ch != '\0'
                         && (!options.newline_sensitive || ch != '\n'))
             }
+            Instruction::Scalar { character, width } => {
+                let end = offset + 1;
+                self.case.decode(&input[end - width..end]).is_some_and(|(candidate, length)| {
+                    length == width && (candidate == character
+                        || options.ignore_case && self.case.equivalent(candidate, character))
+                })
+            }
             Instruction::Collating { index, width } => {
                 let end = offset + 1;
                 self.matches_collating(index, &input[end - width..end], options)
@@ -133,15 +143,21 @@ impl Regex {
             return false;
         }
         if input.last() == Some(&0) { return false; }
-        let flags = FNM_NOESCAPE | if options.ignore_case { FNM_CASEFOLD } else { 0 };
-        let pattern = Pattern::posix(&self.pattern[bracket.offset..], flags);
+        let pattern = Pattern::posix(&self.pattern[bracket.offset..], FNM_NOESCAPE);
         let terms = &self.terms[bracket.start..bracket.end];
-        let primary = if terms.iter().any(|term| matches!(term, Term::Equivalent(_))) {
+        let primary = if terms.iter().any(|term| matches!(term, Term::Equivalent { .. })) {
             record.primary_element(input)
         } else {
             None
         };
-        terms.iter().any(|term| term.matches(&pattern, record, input, single, primary)) != bracket.negated
+        let found = terms.iter().any(|term| {
+            if options.ignore_case {
+                term.matches_with_case(&pattern, record, input, single, primary, self.case)
+            } else {
+                term.matches(&pattern, record, input, single, primary)
+            }
+        });
+        found != bracket.negated
     }
 
     fn advance(

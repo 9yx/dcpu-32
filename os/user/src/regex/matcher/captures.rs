@@ -1,5 +1,6 @@
 use super::{compiler, CompileError, MatchOptions, Matcher, Regex, Syntax};
 use core::ops::Range;
+use crate::encoding::case::CaseMapping;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureError {
@@ -26,7 +27,16 @@ impl CaptureRegex {
         collation: Option<crate::locale_data::collation::CollationRecord<'static>>,
         utf8: bool,
     ) -> Result<Self, CompileError> {
-        compiler::compile_with_locale(pattern, syntax, true, classes, collation, utf8).map(Self)
+        Self::compile_with_ctype(pattern, syntax, classes, collation,
+            if utf8 { CaseMapping::UTF8 } else { CaseMapping::PORTABLE }, utf8)
+    }
+
+    /// Compile for the locale and case mode used to execute this pattern.
+    pub fn compile_with_ctype(
+        pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup,
+        collation: Option<crate::locale_data::collation::CollationRecord<'static>>, case: CaseMapping, ignore_case: bool,
+    ) -> Result<Self, CompileError> {
+        compiler::compile_with_locale(pattern, syntax, true, classes, collation, case, ignore_case).map(Self)
     }
 
     pub fn capture_count(&self) -> usize {

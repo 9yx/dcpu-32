@@ -1,5 +1,5 @@
 //! ASCII-compatible encodings from the Unicode mapping tables.
-//! See `src/ffi/wctype/UNICODE-LICENSE.txt` for the Unicode data notice.
+//! See `src/encoding/case/UNICODE-LICENSE.txt` for the Unicode data notice.
 
 const UNDEFINED: u16 = 0xffff;
 

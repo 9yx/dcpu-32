@@ -50,7 +50,7 @@ impl Pattern {
             Syntax::Extended => regex::Syntax::Extended { minimal: false },
             Syntax::Fixed => return Fixed::new(line, ignore_case, whole).map(Self::Fixed),
         };
-        Regex::compile_with_locale(line, syntax, dcpu32_user::ffi::locale_regex_class, collation, dcpu32_user::ffi::__dcpu_mb_cur_max() > 1).map(Self::Regex).map_err(|error| match error {
+        Regex::compile_with_ctype(line, syntax, dcpu32_user::ffi::locale_regex_class, collation, dcpu32_user::ffi::locale_regex_case(), ignore_case).map(Self::Regex).map_err(|error| match error {
             CompileError::Syntax(_) => Error::Syntax,
             CompileError::Space => Error::Space,
         })

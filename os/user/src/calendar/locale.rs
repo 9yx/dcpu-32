@@ -106,7 +106,7 @@ pub static POSIX_TIME: TimeLocale = TimeLocale {
 };
 
 // Gregorian names and short date order from Unicode CLDR 48 ru.xml.
-// Unicode data terms are in ../ffi/wctype/UNICODE-LICENSE.txt.
+// Unicode data terms are in ../encoding/case/UNICODE-LICENSE.txt.
 pub static RUSSIAN_TIME: TimeLocale = TimeLocale {
     charmap: Charmap::Utf8, unicode: None,
     date_time: c"%d.%m.%Y, %T", date: c"%d.%m.%Y", time: TIME, time_ampm: c"",

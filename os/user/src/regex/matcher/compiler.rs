@@ -1,5 +1,6 @@
 use super::{references::CAPTURES, Buffer, CompileError, Instruction, LocalizedBracket, Regex, Syntax};
 use crate::{
+    encoding::{case::CaseMapping, conversion::LocaleCodeset},
     locale_data::collation::CollationRecord,
     pattern::{collating::{BracketError, Term}, ClassLookup, FNM_NOESCAPE, Pattern},
     regex::{bracket, parse_with_brackets, Error, ErrorKind, SyntaxError, Token},
@@ -23,11 +24,12 @@ struct Compiler {
     groups: Buffer<Group>,
     capture_limit: usize,
     rank: bool,
+    fold_literals: bool,
     last_group: usize,
 }
 
 pub(super) fn compile(pattern: &[u8], syntax: Syntax, capture_all: bool) -> Result<Regex, CompileError> {
-    compile_with_locale(pattern, syntax, capture_all, crate::pattern::portable_class, None, false)
+    compile_with_locale(pattern, syntax, capture_all, crate::pattern::portable_class, None, CaseMapping::PORTABLE, false)
 }
 
 impl Regex {
@@ -38,15 +40,26 @@ impl Regex {
     pub fn compile_with_locale(
         pattern: &[u8], syntax: Syntax, classes: ClassLookup, collation: Option<CollationRecord<'static>>, utf8: bool,
     ) -> Result<Self, CompileError> {
-        compile_with_locale(pattern, syntax, false, classes, collation, utf8)
+        Self::compile_with_ctype(pattern, syntax, classes, collation,
+            if utf8 { CaseMapping::UTF8 } else { CaseMapping::PORTABLE }, utf8)
+    }
+
+    /// Compile for the locale and case mode used to execute this pattern.
+    pub fn compile_with_ctype(
+        pattern: &[u8], syntax: Syntax, classes: ClassLookup, collation: Option<CollationRecord<'static>>,
+        case: CaseMapping, ignore_case: bool,
+    ) -> Result<Self, CompileError> {
+        compile_with_locale(pattern, syntax, false, classes, collation, case, ignore_case)
     }
 }
 
 pub(super) fn compile_with_locale(
     pattern: &[u8], syntax: Syntax, capture_all: bool, classes: ClassLookup,
-    collation: Option<CollationRecord<'static>>, utf8: bool,
+    collation: Option<CollationRecord<'static>>, case: CaseMapping, ignore_case: bool,
 ) -> Result<Regex, CompileError> {
-    let collation = collation.or(utf8.then_some(CollationRecord::UTF8_IDENTITY));
+    let utf8 = case.is_utf8();
+    let collation = collation.or_else(|| case.has_local_case()
+        .then(|| CollationRecord::identity(LocaleCodeset::for_charmap(case.charmap))));
     let has_reference_syntax = syntax == Syntax::Basic
         && pattern.windows(2).any(|pair| matches!(pair, [b'\\', b'1'..=b'9']));
     let capture_limit = if capture_all { u16::MAX as usize }
@@ -55,11 +68,12 @@ pub(super) fn compile_with_locale(
     let mut compiler = Compiler {
         regex: Regex {
             code: Buffer::new(), brackets: Buffer::new(), references: false, groups: 0, shortest_limit: 0,
-            collation, localized: Buffer::new(), terms: Buffer::new(), pattern: Buffer::new(),
+            collation, case, localized: Buffer::new(), terms: Buffer::new(), pattern: Buffer::new(),
         },
         groups: Buffer::new(),
         capture_limit,
         rank: capture_all,
+        fold_literals: ignore_case && case.has_local_case(),
         last_group: 0,
     };
     compiler.open_group(None)?;
@@ -189,9 +203,19 @@ impl Compiler {
             }
             Token::Start => return self.emit(Instruction::Start),
             Token::End => return self.emit(Instruction::End),
-            Token::Literal(byte) => Instruction::Literal(byte),
+            Token::Literal(byte) => {
+                if self.fold_literals {
+                    if let Some((character, _)) = self.regex.case.decode(&[byte]) {
+                        return self.emit_scalar(character);
+                    }
+                }
+                Instruction::Literal(byte)
+            }
             Token::Any => Instruction::Any,
             Token::Scalar(character) => {
+                if self.fold_literals {
+                    return self.emit_scalar(character);
+                }
                 self.atom()?;
                 for &byte in character.encode_utf8(&mut [0; 4]).as_bytes() {
                     self.emit(Instruction::Literal(byte))?;
@@ -206,6 +230,11 @@ impl Compiler {
         };
         self.atom()?;
         self.emit(instruction)
+    }
+
+    fn emit_scalar(&mut self, character: char) -> Result<(), CompileError> {
+        let max_width = if self.regex.case.is_utf8() { 4 } else { 1 };
+        self.emit_widths(max_width, |width| Instruction::Scalar { character, width })
     }
 
     fn localized_bracket(
@@ -225,12 +254,21 @@ impl Compiler {
                 Error::Syntax(SyntaxError { offset, kind })
             })?;
         let terms = start..self.regex.terms.len();
+        let symbol_width = |start, end| {
+            if self.fold_literals && record.scalar_width() > 1 {
+                let text = core::str::from_utf8(&text[start..end]).unwrap();
+                text.chars().count() * record.scalar_width()
+            } else {
+                end - start
+            }
+        };
         let width = if negated {
             record.scalar_width()
         } else {
             self.regex.terms[terms.clone()].iter().map(|term| match *term {
-                Term::Symbol { start, end } => end - start,
-                Term::Equivalent(weights) => record.equivalent_width(weights),
+                Term::Symbol { start, end } => symbol_width(start, end),
+                Term::Equivalent { weights, start, end } =>
+                    record.equivalent_width(weights).max(symbol_width(start, end)),
                 _ => record.scalar_width(),
             }).max().unwrap()
         };

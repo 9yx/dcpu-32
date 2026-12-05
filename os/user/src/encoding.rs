@@ -4,6 +4,7 @@ use core::ffi::CStr;
 use conversion::single_byte::{SingleByte, CP866, ISO_8859_5, KOI8_R, WINDOWS_1251};
 
 pub mod conversion;
+pub mod case;
 pub(crate) mod multibyte;
 
 pub(crate) fn encode_wide(value: i32) -> Option<u8> {
