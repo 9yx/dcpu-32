@@ -7,7 +7,7 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
-    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -560,6 +560,26 @@ pub(super) extern "C" fn is_window_visible(thread: &Thread<'_>, hwnd: u32) -> u3
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
     let hwnd = if hwnd == DESKTOP_WINDOW { HWND_DESKTOP } else { hwnd };
     queue_reply(fd, &wire::window_request(0, 0, wire::QUERY_VISIBLE, hwnd)).unwrap_or(0)
+}
+
+pub(super) extern "C" fn is_window_enabled(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    let request = wire::window_request(0, 0, wire::QUERY_ENABLED, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn enable_window(thread: &mut Thread<'_>, hwnd: u32, enable: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let enabled = enable != 0;
+    let request = wire::window_request(u16::from(enabled), 0, wire::ENABLE_WINDOW, session_window(hwnd));
+    match queue_reply(fd, &request) {
+        Some(1) => 1,
+        Some(2) => {
+            // Build 4.99 delivers the enable flag in bit 6 of MPARAM1.
+            super::send_window(thread, hwnd, WM_ENABLE as u16, usize::from(enabled) << 6, 0);
+            1
+        }
+        _ => 0,
+    }
 }
 
 pub(super) extern "C" fn query_window_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {

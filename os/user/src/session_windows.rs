@@ -116,6 +116,7 @@ pub(crate) struct PmSurfacePlacement {
 
 const PM_HWND: u32 = 1 << 31;
 const PM_VISIBLE: u32 = 1 << 31;
+const PM_DISABLED: u32 = 1 << 30;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
     let bounds = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
@@ -212,6 +213,7 @@ pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
+    pm_root_enabled: [bool; 2],
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
     pm_enumerations: [Option<PmEnumeration>; PM_ENUMERATIONS],
     next_pm_enumeration: u32,
@@ -230,7 +232,8 @@ pub(crate) struct SessionWindows {
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
-            pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS],
+            pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2],
+            pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
             stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
             capture: None, caret: None, caret_position: [0; 2],
@@ -607,6 +610,26 @@ impl SessionWindows {
             hwnd = window.parent;
         }
         hwnd == 1
+    }
+
+    pub(crate) fn pm_enabled(&self, hwnd: u32) -> bool {
+        match hwnd {
+            1 | 2 => self.pm_root_enabled[hwnd as usize - 1],
+            _ => self.pm_window(hwnd).is_some_and(|pm| pm.style & PM_DISABLED == 0),
+        }
+    }
+
+    // The returned flag requests WM_ENABLE for a changed application window.
+    pub(crate) fn set_pm_enabled(&mut self, hwnd: u32, enabled: bool) -> Result<bool, u32> {
+        if matches!(hwnd, 1 | 2) {
+            self.pm_root_enabled[hwnd as usize - 1] = enabled;
+            return Ok(false);
+        }
+        let pm = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        let style = if enabled { pm.style & !PM_DISABLED } else { pm.style | PM_DISABLED };
+        let changed = style != pm.style;
+        pm.style = style;
+        Ok(changed)
     }
 
     fn pm_parent_coverage(&self, child: PmWindow) -> Option<[i32; 4]> {
@@ -1832,6 +1855,29 @@ impl SessionWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm_enabled_reports_own_style_without_mutating_descendants() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        assert_eq!(windows.set_pm_enabled(0, false), Err(ENOENT));
+        assert_eq!(windows.set_pm_enabled(parent, false), Ok(true));
+        assert_eq!(windows.set_pm_enabled(parent, false), Ok(false));
+        assert!(!windows.pm_enabled(parent));
+        assert!(windows.pm_enabled(child));
+        assert_eq!(windows.query_pm_data(parent, -2, 4), Ok(PM_DISABLED));
+        assert_eq!(windows.set_pm_enabled(child, false), Ok(true));
+        assert_eq!(windows.set_pm_enabled(parent, true), Ok(true));
+        assert!(windows.pm_enabled(parent));
+        assert!(!windows.pm_enabled(child));
+        assert_eq!(windows.set_pm_data(10, child, -2, 4, 0), Ok(()));
+        assert!(windows.pm_enabled(child));
+        assert_eq!(windows.set_pm_enabled(1, false), Ok(false));
+        assert!(!windows.pm_enabled(1));
+        assert!(windows.pm_enabled(2));
+        assert!(windows.pm_enabled(child));
+    }
 
     #[test]
     fn pm_window_classes_and_owner_relationships_are_bound_to_live_handles() {

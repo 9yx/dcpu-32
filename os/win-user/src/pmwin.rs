@@ -243,4 +243,6 @@ pub struct QueueApi {
     pub query_class_name: unsafe extern "C" fn(&Thread<'_>, u32, i16, *mut u8) -> u32,
     pub query_window_process: extern "C" fn(&Thread<'_>, u32, Option<&mut u32>, Option<&mut u32>) -> u32,
     pub set_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub is_window_enabled: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub enable_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
 }

@@ -1178,6 +1178,17 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_ENABLED && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    self.pm_queues.set_reply(queue, u32::from(self.windows.pm_enabled(window)));
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::ENABLE_WINDOW && u32::from_le_bytes(range) <= 1 {
+                    self.pm_queues.query_process(queue)?;
+                    let changed = self.windows.set_pm_enabled(window, range[0] != 0)?;
+                    self.pm_queues.set_reply(queue, 1 + u32::from(changed));
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::QUERY_CLASS_NAME && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
                     self.windows.pm_class_name(window).ok_or(ENOENT)?;

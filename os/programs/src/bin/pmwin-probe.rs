@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Re
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_FRAMEOWNER, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
-    SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY,
+    SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_ENABLE,
     WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
@@ -31,6 +31,8 @@ static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
 static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
+static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
+static ENABLE_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 
@@ -59,6 +61,19 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             record(2);
             position.x += 3;
             1
+        }
+        WM_ENABLE => {
+            let address = ENABLE_QUERY.load(Acquire);
+            if address == 0 { return 0; }
+            let query: IsWindowEnabled = unsafe { core::mem::transmute(address) };
+            let enabled = query(thread, hwnd);
+            let marker = match (first, second, enabled) {
+                (0, 0, 0) => 1,
+                (0x40, 0, 1) => 2,
+                _ => 0xf,
+            };
+            ENABLE_TRACE.store((ENABLE_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
         }
         WM_DESTROY => {
             if hwnd == LOCK_TEST_WINDOW.load(Relaxed) {
@@ -219,21 +234,27 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(rejected != 0 && post_window(&mut thread, rejected, 0x481, 8, 9) == 0);
     expect!(TRACE.load(Relaxed) == 0x12121);
 
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let enabled: IsWindowEnabled = unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
+    ENABLE_QUERY.store(enabled as usize, Release);
+    ENABLE_TRACE.store(0, Relaxed);
     let sender = dcpu32_user::fork().map_err(|_| line!())?;
     if sender == 0 {
         let mut unused = [];
         let mut sender = Thread::new(&mut unused);
-        let result = post_window(&mut sender, 0, 0x481, 8, 9) == 0
-            && post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
+        let unbound = post_window(&mut sender, 0, 0x481, 8, 9) == 0;
         let hab = initialize(&mut sender, 0);
         let hmq = create(&mut sender, hab, 1);
         let isolated = hmq != 0 && create_hwnd(&mut sender, HWND_OBJECT, 13) == 0
             && destroy_window(&mut sender, hwnd) == 0;
-        dcpu32_user::exit(i32::from(!(result && isolated)));
+        let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
+            && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
+        let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
+        dcpu32_user::exit(i32::from(!(unbound && isolated && toggled && posted)));
     }
-    expect!(dcpu32_user::waitpid(sender, 0) == Ok((sender, 0)));
     expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
     expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);
+    expect!(dcpu32_user::waitpid(sender, 0) == Ok((sender, 0)) && ENABLE_TRACE.load(Acquire) == 0x12);
     expect!((message.window, message.param1, message.param2) == (hwnd, 8, 9));
     expect!(dispatch(&mut thread, anchor, Some(&message)) == 17);
     expect!(TRACE.load(Relaxed) == 0x121213);
@@ -368,6 +389,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
+    check_window_enabled(&entry, &mut thread, remote, None)?;
     SEND_TRACE.store(1, Relaxed);
     if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
         || SEND_TRACE.load(Relaxed) != 0x1234
@@ -508,6 +530,7 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
+    check_window_enabled(&entry, thread, root, Some(child))?;
     let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
     check_window_data(&entry, thread, sister, query_pos, show, visible)?;
@@ -621,6 +644,45 @@ fn check_window_queries(
 
 type LockWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
+type IsWindowEnabled = extern "C" fn(&Thread<'_>, u32) -> u32;
+type EnableWindow = extern "C" fn(&mut Thread<'_>, u32, u32) -> u32;
+
+fn check_window_enabled(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hwnd: u32, child: Option<u32>,
+) -> Result<(), u32> {
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let enabled: IsWindowEnabled = unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
+    let style: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    ENABLE_QUERY.store(enabled as usize, Release);
+    ENABLE_TRACE.store(0, Relaxed);
+    let mut buffer = [];
+    let unbound = Thread::new(&mut buffer);
+    let original = style(&unbound, hwnd, -2);
+    if enabled(&unbound, hwnd) != 1 || enabled(&unbound, 0) != 0
+        || enabled(&unbound, HWND_OBJECT) != 1 || enable(thread, 0, 1) != 0
+        || enable(thread, hwnd, 0) != 1 || enabled(&unbound, hwnd) != 0
+        || style(thread, hwnd, -2) != (original | 0x4000_0000)
+        || enable(thread, hwnd, 0) != 1 || ENABLE_TRACE.load(Acquire) != 1
+        || child.is_some_and(|child| enabled(thread, child) != 1)
+        || enable(thread, hwnd, 1) != 1 || enabled(thread, hwnd) != 1
+        || style(thread, hwnd, -2) != original || ENABLE_TRACE.load(Acquire) != 0x12
+    {
+        return Err(line!());
+    }
+    if child.is_some() {
+        for root in [HWND_DESKTOP, HWND_OBJECT] {
+            if enable(thread, root, 0) != 1 || enabled(thread, root) != 0
+                || enable(thread, root, 1) != 1 || enabled(thread, root) != 1
+                || ENABLE_TRACE.load(Acquire) != 0x12
+            {
+                return Err(line!());
+            }
+        }
+    }
+    Ok(())
+}
 
 fn check_window_data(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hwnd: u32,

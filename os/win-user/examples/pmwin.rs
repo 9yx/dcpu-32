@@ -79,6 +79,18 @@ pub extern "C" fn WINSETWINDOWPOS(thread: &mut Thread<'_>, position: &WindowPos)
     unsafe { (DCPU32_PMWIN_QUEUE.set_window_pos)(thread, position) }
 }
 
+#[link_section = ".text.os2.11"]
+#[no_mangle]
+pub extern "C" fn WINENABLEWINDOW(thread: &mut Thread<'_>, hwnd: u32, enable: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.enable_window)(thread, hwnd, enable) }
+}
+
+#[link_section = ".text.os2.12"]
+#[no_mangle]
+pub extern "C" fn WINISWINDOWENABLED(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_window_enabled)(thread, hwnd) }
+}
+
 #[link_section = ".text.os2.13"]
 #[no_mangle]
 pub extern "C" fn WINSHOWWINDOW(thread: &mut Thread<'_>, hwnd: u32, show: u32) -> u32 {

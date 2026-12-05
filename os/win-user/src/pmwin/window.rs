@@ -16,6 +16,7 @@ pub const QW_PARENT: u16 = 5;
 pub const QW_FRAMEOWNER: u16 = 8;
 pub const WM_CREATE: u32 = 1;
 pub const WM_DESTROY: u32 = 2;
+pub const WM_ENABLE: u32 = 4;
 pub const WM_SHOW: u32 = 5;
 pub const WM_MOVE: u32 = 6;
 pub const WM_SIZE: u32 = 7;
