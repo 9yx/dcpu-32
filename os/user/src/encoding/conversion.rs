@@ -63,9 +63,27 @@ pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
     CODESETS.iter().flat_map(|(names, _)| names.iter().copied())
 }
 
-enum DecodeError {
+pub(crate) enum DecodeError {
     Illegal(usize),
     Incomplete,
+}
+
+pub(crate) fn decode_utf8(input: &[u8]) -> Result<(char, usize), DecodeError> {
+    let first = *input.first().ok_or(DecodeError::Incomplete)?;
+    let width = match first {
+        0..=0x7f => return Ok((char::from(first), 1)),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Err(DecodeError::Illegal(1)),
+    };
+    match str::from_utf8(&input[..width.min(input.len())]) {
+        Ok(text) => Ok((text.chars().next().unwrap(), width)),
+        Err(error) => Err(match error.error_len() {
+            Some(bytes) => DecodeError::Illegal(bytes),
+            None => DecodeError::Incomplete,
+        }),
+    }
 }
 
 impl Encoding {
@@ -82,22 +100,7 @@ impl Encoding {
             Self::Utf16(order) => order.decode(input),
             Self::Ascii if !first.is_ascii() => Err(DecodeError::Illegal(1)),
             Self::Latin1 | Self::Ascii => Ok((char::from(first), 1)),
-            Self::Utf8 => {
-                let width = match first {
-                    0..=0x7f => return Ok((char::from(first), 1)),
-                    0xc2..=0xdf => 2,
-                    0xe0..=0xef => 3,
-                    0xf0..=0xf4 => 4,
-                    _ => return Err(DecodeError::Illegal(1)),
-                };
-                match str::from_utf8(&input[..width.min(input.len())]) {
-                    Ok(text) => Ok((text.chars().next().unwrap(), width)),
-                    Err(error) => Err(match error.error_len() {
-                        Some(bytes) => DecodeError::Illegal(bytes),
-                        None => DecodeError::Incomplete,
-                    }),
-                }
-            }
+            Self::Utf8 => decode_utf8(input),
         }
     }
 

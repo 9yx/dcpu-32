@@ -18,7 +18,6 @@ use super::locale::{self, Locale, MessageName, LC_MESSAGES};
 
 const DEFAULT_DOMAIN: &CStr = c"messages";
 const DEFAULT_DIRECTORY: &CStr = c"/usr/share/locale";
-const C_CODESET: &[u8] = b"ISO-8859-1";
 const CATEGORIES: [&[u8]; 6] = [
     b"LC_CTYPE", b"LC_NUMERIC", b"LC_TIME", b"LC_COLLATE", b"LC_MONETARY", b"LC_MESSAGES",
 ];
@@ -283,7 +282,7 @@ unsafe fn lookup(
             return None;
         }
         let locale = unsafe { locale::message_locale(object) }?;
-        if locale.bytes() == b"C" {
+        if matches!(locale.bytes(), b"C" | b"C.UTF-8") {
             return None;
         }
         with_state(|state| {
@@ -299,7 +298,7 @@ unsafe fn lookup(
                 unsafe { CStr::from_ptr((*binding).directory) }.to_bytes()
             };
             let target = if binding.is_null() || unsafe { (*binding).codeset.is_null() } {
-                C_CODESET
+                super::langinfo::codeset(unsafe { super::locale::locale_uses_utf8(object) }).to_bytes()
             } else {
                 unsafe { CStr::from_ptr((*binding).codeset) }.to_bytes()
             };

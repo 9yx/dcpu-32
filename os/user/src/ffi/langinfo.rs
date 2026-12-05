@@ -6,7 +6,7 @@ use crate::calendar::locale::{
     AM, DATE, DATE_TIME, MONTHS, PM, SHORT_MONTHS, SHORT_WEEKDAYS, TIME, TIME_AMPM, WEEKDAYS,
 };
 
-use super::locale::{Locale, LC_GLOBAL_LOCALE, NUMERIC_RADIX};
+use super::locale::{self, Locale, LC_GLOBAL_LOCALE, NUMERIC_RADIX};
 
 pub const CODESET: c_int = 1;
 pub const D_T_FMT: c_int = 2;
@@ -27,9 +27,13 @@ pub const RADIXCHAR: c_int = 75;
 pub const YESEXPR: c_int = 77;
 pub const NOEXPR: c_int = 78;
 
-fn value(item: c_int) -> &'static CStr {
+pub(super) fn codeset(utf8: bool) -> &'static CStr {
+    if utf8 { c"UTF-8" } else { c"ISO-8859-1" }
+}
+
+fn value(item: c_int, utf8: bool) -> &'static CStr {
     match item {
-        CODESET => c"ISO-8859-1",
+        CODESET => codeset(utf8),
         D_T_FMT => DATE_TIME,
         D_FMT => DATE,
         T_FMT => TIME,
@@ -51,7 +55,7 @@ fn value(item: c_int) -> &'static CStr {
 
 #[no_mangle]
 pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
-    value(item).as_ptr().cast_mut()
+    value(item, item == CODESET && locale::uses_utf8()).as_ptr().cast_mut()
 }
 
 /// # Safety
@@ -61,5 +65,5 @@ pub unsafe extern "C" fn nl_langinfo_l(item: c_int, locale: *mut Locale) -> *mut
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
         return c"".as_ptr().cast_mut();
     }
-    nl_langinfo(item)
+    value(item, item == CODESET && unsafe { locale::locale_uses_utf8(locale) }).as_ptr().cast_mut()
 }

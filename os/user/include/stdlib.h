@@ -5,7 +5,7 @@
 #include <sys/wait.h>
 #include <wchar.h>
 
-#define MB_CUR_MAX ((size_t)1)
+#define MB_CUR_MAX (__dcpu_mb_cur_max())
 
 #define RAND_MAX 2147483647
 
@@ -15,6 +15,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+size_t __dcpu_mb_cur_max(void);
 void setkey(const char *key);
 int rand(void);
 void srand(unsigned seed);

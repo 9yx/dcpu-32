@@ -353,7 +353,8 @@ _Static_assert(_Generic(&fwide, int (*)(FILE *, int): 1, default: 0) &&
                _Generic(&fputws, int (*)(const wchar_t *, FILE *): 1, default: 0) &&
                _Generic(&ungetwc, wint_t (*)(wint_t, FILE *): 1, default: 0),
                "wide stream ABI");
-_Static_assert(sizeof(wchar_t) == 4 && sizeof(mbstate_t) == 4 && MB_CUR_MAX == 1, "wide conversion types");
+_Static_assert(sizeof(wchar_t) == 4 && sizeof(mbstate_t) == 4 && MB_LEN_MAX >= 4 &&
+               _Generic((MB_CUR_MAX), size_t: 1, default: 0), "wide conversion types");
 _Static_assert(_Generic(&btowc, wint_t (*)(int): 1, default: 0) &&
                _Generic(&wctob, int (*)(wint_t): 1, default: 0) &&
                _Generic(&mbsinit, int (*)(const mbstate_t *): 1, default: 0) &&
