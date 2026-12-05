@@ -4,7 +4,10 @@ use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 use core::{mem::MaybeUninit, str};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
-    locale_data::{CTYPE_CATEGORY, classes::{Case, Class, MAX_CLASS_ENTRIES, complete_mask, valid_class_name}},
+    locale_data::{
+        CTYPE_CATEGORY, classes::{Case, Class, MAX_CLASS_ENTRIES, complete_mask, valid_class_name},
+        collation::encoded_ordinal,
+    },
 };
 
 use super::{
@@ -35,7 +38,6 @@ pub(super) fn parse<'a>(
     let mut mappings = [None, None];
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
-    let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
     let characters = SourceCharacters::new(symbols, codeset);
     let mut resolve = |name: &[u8]| match character(name, symbols, escape, decoder) {
         Err(message) if message == UNDEFINED_SYMBOL => {
@@ -73,7 +75,7 @@ pub(super) fn parse<'a>(
         if let Some(slot) = named.get_mut(key) {
             if slot.is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
             let mut members = BTreeSet::new();
-            parse_members(uncomment(tail, comment), &mut resolve, (encoder, decoder), |ch| {
+            parse_members(uncomment(tail, comment), &mut resolve, (codeset, decoder), |ch| {
                 named_members += usize::from(members.insert(ch));
                 if named_members > MAX_CLASS_ENTRIES {
                     return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size"));
@@ -97,7 +99,7 @@ pub(super) fn parse<'a>(
         let class = Class::named(key).ok_or(b"unsupported LC_CTYPE keyword".as_slice())?;
         if defined & class.bit() != 0 { return Err(Failure::Invalid(b"duplicate LC_CTYPE keyword")); }
         defined |= class.bit();
-        parse_members(uncomment(tail, comment), &mut resolve, (encoder, decoder), |ch| {
+        parse_members(uncomment(tail, comment), &mut resolve, (codeset, decoder), |ch| {
             *entries.entry(ch).or_default() |= class.bit();
             if entries.len() > MAX_CLASS_ENTRIES { return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size")); }
             Ok(())
@@ -128,7 +130,7 @@ pub(super) fn parse<'a>(
 }
 
 fn parse_members(
-    text: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>, (encoder, decoder): (Converter, Converter),
+    text: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, Error>, (codeset, decoder): (LocaleCodeset, Converter),
     mut insert: impl FnMut(char) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let mut names = text.split(|&byte| byte == b';').map(<[u8]>::trim_ascii);
@@ -140,7 +142,7 @@ fn parse_members(
         if name == b"..." {
             let end = resolve(names.next().unwrap_or_default())?;
             if let (Some(first), Some(last)) = (previous, end) {
-                range(first, last, encoder, decoder, &mut insert)?;
+                range(first, last, codeset, decoder, &mut insert)?;
             } else if let Some(last) = end {
                 insert(last)?;
             }
@@ -205,26 +207,27 @@ fn decode(bytes: &[u8], decoder: Converter) -> Result<char, Error> {
 }
 
 fn range(
-    first: char, last: char, encoder: Converter, decoder: Converter, insert: &mut impl FnMut(char) -> Result<(), Failure>,
+    first: char, last: char, codeset: LocaleCodeset, decoder: Converter, insert: &mut impl FnMut(char) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let encode = |ch: char| {
-        let mut utf8 = [0; 4];
-        let mut output = [MaybeUninit::uninit(); 4];
-        let progress = encoder.convert(ch.encode_utf8(&mut utf8).as_bytes(), &mut output);
-        let value = progress.output.iter().fold(0u32, |value, &byte| (value << 8) | u32::from(byte));
-        (progress.error.is_none() && progress.nonidentical == 0).then_some((value, progress.output.len()))
-    };
     let invalid = b"invalid LC_CTYPE character range".as_slice();
-    let (begin, width) = encode(first).ok_or(invalid)?;
-    let (end, end_width) = encode(last).ok_or(invalid)?;
-    if width == 0 || width != end_width || begin > end {
+    let utf8 = codeset.name() == b"UTF-8";
+    let begin = encoded_ordinal(codeset, first).ok_or(invalid)?;
+    let end = encoded_ordinal(codeset, last).ok_or(invalid)?;
+    if begin > end || (utf8 && first.len_utf8() != last.len_utf8()) {
         return Err(Failure::Invalid(invalid));
     }
-    if end - begin >= MAX_CLASS_ENTRIES as u32 {
-        return Err(Failure::Limit(b"LC_CTYPE character range exceeds the record size"));
-    }
-    for value in (begin..end).map(|value| value + 1) {
-        insert(decode(&value.to_be_bytes()[4 - width..], decoder)?)?;
+    let characters = (begin + 1..=end).filter_map(|ordinal| {
+        if utf8 {
+            char::from_u32(ordinal)
+        } else {
+            decode(&[ordinal as u8], decoder).ok()
+        }
+    });
+    for (index, character) in characters.enumerate() {
+        if index + 1 >= MAX_CLASS_ENTRIES {
+            return Err(Failure::Limit(b"LC_CTYPE character range exceeds the record size"));
+        }
+        insert(character)?;
     }
     Ok(())
 }

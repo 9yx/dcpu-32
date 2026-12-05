@@ -743,6 +743,8 @@ A new locale directory becomes visible after all its files have been written. Wh
 
 Quoted locale fields, collating elements and quoted weight sequences accept numeric byte escapes in the selected codeset. With the default escape character, write a byte as `\143`, `\x63` or `\d99`. Write a multibyte character as consecutive escapes, such as `\xe2\x80\xaf` for U+202F in UTF-8. When a charmap file is supplied, these escapes must decode to characters listed there.
 
+An `LC_CTYPE` class range such as `<U017E>;...;<U0181>` includes every valid character between its endpoints in encoded order. Both endpoints must have the same encoded width. UTF-8 ranges follow Unicode scalar order, and single-byte ranges skip unmapped byte values.
+
 For `LC_NUMERIC`, the source specifies `decimal_point`, `thousands_sep`, and `grouping`. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.
 
 `LC_MONETARY` sets the currency symbol and code, separate monetary separators, grouping, precision, signs, and their placement. Install the section with the command `localedef -i money /tmp/example`, then select it via `LOCPATH=/tmp LC_MONETARY=example`. `locale -k LC_MONETARY`, `localeconv`, `strfmon`, and `strfmon_l` use this record. Different rules can be set for the national and international formats. `LC_NUMERIC` independently controls the formatting of ordinary numbers.

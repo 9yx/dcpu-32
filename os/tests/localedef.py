@@ -153,6 +153,13 @@ LOCPATH=/tmp LC_CTYPE=classes-copy locale charmap
 LOCPATH=/tmp LC_CTYPE=classes-copy grep -ix '\xd0\xb0' /named-lines-utf8
 LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:CyrTest:]]' /named-lines-utf8
 unlink /tmp/classes-copy/LC_CTYPE
+localedef -i /classes-range-utf8 /tmp/classes-copy
+LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:RangeTest:]]' /class-range-utf8-lines
+if localedef -i /classes-range-width /tmp/classes-copy; then exit 175; else case $? in 4) ;; *) exit 176;; esac; fi
+unlink /tmp/classes-copy/LC_CTYPE
+localedef -f CP1251 -i /classes-range-cp1251 /tmp/classes-copy
+LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:RangeTest:]]' /class-range-cp1251-lines
+unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-copy /tmp/classes-copy
 if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -f /charmap-classes -i /case-invalid /tmp/classes; then exit 108; fi
@@ -377,7 +384,7 @@ LC_MESSAGES
 localedef: /charmap-unicode: Unicode charmap value cannot be encoded in target codeset
 localedef: /charmap: charmap codeset conflicts with -u
 localedef: unknown: unsupported target codeset
-localedef: /overlong-class: LC_CTYPE character range exceeds the record size
+localedef: /overlong-class: LC_CTYPE classes exceed the record size
 localedef: /missing-source-file: cannot read locale source
 yesexpr="^[\xc0\xe4]"
 noexpr="^[\xcd\xed]"
@@ -407,6 +414,14 @@ localedef: /copy-classes-source: invalid or incompatible copied locale record
 UTF-8
 \xd0\x91
 \xd0\x91
+LC_CTYPE
+\xc5\xbf
+\xc6\x80
+\xee\x80\x80
+localedef: /classes-range-width: invalid LC_CTYPE character range
+LC_CTYPE
+\x97
+\x99
 LC_CTYPE
 localedef: /classes-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
@@ -740,6 +755,12 @@ echo ifs-characters-ok
         add("copy-classes-source", b'LC_CTYPE\ncopy "classes"\nEND LC_CTYPE\n')
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
+        range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'
+        add("classes-range-utf8", range_class % b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>")
+        add("class-range-utf8-lines", "\u017d\n\u017f\n\u0180\n\u0182\n\ue000\n\ue002\n".encode())
+        add("classes-range-width", range_class % b"<U007F>;...;<U0080>")
+        add("classes-range-cp1251", range_class % b"<U2014>;...;<U2122>")
+        add("class-range-cp1251-lines", b"\x96\n\x97\n\x99\n\x9a\n")
         add("classes-ascii", b'LC_CTYPE\ntolower (A,b)\nEND LC_CTYPE\n')
         add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("classes-warning", b'LC_CTYPE\ncharclass "CyrTest"\nCyrTest <missing>;A\nEND LC_CTYPE\n')
