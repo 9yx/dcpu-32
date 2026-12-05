@@ -9,7 +9,7 @@ use super::{
     charmap_file::{Symbols, symbolic_name, valid_symbol},
     ctype_source::character,
     failure::Failure,
-    source::{keyword, logical_line, named_character, quoted, quoted_symbols, uncomment},
+    source::{SourceCharacters, keyword, logical_line, named_character, quoted, quoted_symbols, uncomment},
 };
 
 type Error = &'static [u8];
@@ -51,6 +51,7 @@ pub(super) fn parse<'a>(
     warn: &mut dyn FnMut(Error),
 ) -> Result<Definition, Failure> {
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
+    let characters = SourceCharacters::new(symbols, codeset);
     let mut definition = Definition::default();
     let mut names = BTreeMap::new();
     let mut order = BTreeMap::new();
@@ -71,7 +72,7 @@ pub(super) fn parse<'a>(
         if definition.flags.is_empty() {
             match key {
                 b"copy" if names.is_empty() => {
-                    if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
+                    if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
                         return Err(Failure::Invalid(b"unsupported locale in copy"));
                     }
                     finished = true;
@@ -85,7 +86,7 @@ pub(super) fn parse<'a>(
                         let (from, text) = keyword(rest, comment);
                         if from != b"from" { return Err(Failure::Invalid(b"expected from after collating-element name")); }
                         let mut missing = 0;
-                        let (bytes, remainder) = quoted_symbols(text, escape, |_| true, |name| {
+                        let (bytes, remainder) = quoted_symbols(text, escape, characters, |_| true, |name| {
                             if !valid_symbol(name) { return Err(b"invalid collating-element character name"); }
                             let scalar = named_character(name, symbols);
                             if scalar.is_none() {
@@ -144,7 +145,7 @@ pub(super) fn parse<'a>(
             if matches!(element, Element::Symbol(_)) {
                 return Err(Failure::Invalid(b"collating symbols cannot specify weights"));
             }
-            parse_weights(tail, comment, escape, &element, resolve)?
+            parse_weights(tail, comment, escape, characters, &element, resolve)?
         };
         if weights.len() > declared_levels { return Err(Failure::Invalid(b"too many weights for LC_COLLATE element")); }
         weights.truncate(MAX_LEVELS);
@@ -251,14 +252,14 @@ fn encode_weights(
 }
 
 fn parse_weights(
-    mut tail: &[u8], comment: u8, escape: u8, element: &Element,
+    mut tail: &[u8], comment: u8, escape: u8, characters: SourceCharacters<'_>, element: &Element,
     mut identify: impl FnMut(&[u8]) -> Result<Element, Error>,
 ) -> Result<Vec<Weight>, Error> {
     let mut weights = Vec::new();
     loop {
         tail = tail.trim_ascii_start();
         let value = if let Some(quoted) = tail.strip_prefix(b"\"") {
-            let (expansion, rest) = parse_expansion(quoted, escape, &mut identify)?;
+            let (expansion, rest) = parse_expansion(quoted, escape, characters, &mut identify)?;
             tail = rest.trim_ascii_start();
             if expansion.is_empty() { Weight::Own } else { Weight::Expansion(expansion) }
         } else {
@@ -282,10 +283,11 @@ fn parse_weights(
 }
 
 fn parse_expansion<'a>(
-    tail: &'a [u8], escape: u8, identify: &mut impl FnMut(&[u8]) -> Result<Element, Error>,
+    tail: &'a [u8], escape: u8, characters: SourceCharacters<'_>,
+    identify: &mut impl FnMut(&[u8]) -> Result<Element, Error>,
 ) -> Result<(Vec<Element>, &'a [u8]), Error> {
     let mut tail = core::str::from_utf8(tail).map_err(|_| b"invalid UTF-8 in collation weights".as_slice())?;
-    let escape = char::from(escape);
+    let escape_char = char::from(escape);
     let mut elements = Vec::new();
     while let Some(first) = tail.chars().next() {
         let rest = &tail[first.len_utf8()..];
@@ -294,12 +296,15 @@ fn parse_expansion<'a>(
             elements.retain(|element| *element != Element::Missing);
             return Ok((elements, rest.as_bytes()));
         }
-        if first == '<' && first != escape {
+        if let Some((scalar, next)) = characters.numeric(tail.as_bytes(), escape)? {
+            elements.push(Element::Character(scalar));
+            tail = core::str::from_utf8(next).map_err(|_| b"invalid UTF-8 in collation weights".as_slice())?;
+        } else if first == '<' && first != escape_char {
             let end = rest.find('>').ok_or(b"unfinished collating name inside a weight".as_slice())? + 2;
             elements.push(identify(&tail.as_bytes()[..end])?);
             tail = &tail[end..];
         } else {
-            if first == escape { tail = rest; }
+            if first == escape_char { tail = rest; }
             let scalar = tail.chars().next().ok_or(b"unfinished escape inside a collation weight".as_slice())?;
             elements.push(Element::Character(scalar));
             tail = &tail[scalar.len_utf8()..];

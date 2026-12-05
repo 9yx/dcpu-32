@@ -10,7 +10,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::{Symbols, encoded_bytes, symbolic_name},
     failure::Failure,
-    source::{keyword, logical_line, named_character, quoted, uncomment},
+    source::{SourceCharacters, keyword, logical_line, named_character, quoted, uncomment},
 };
 
 type Error = &'static [u8];
@@ -36,6 +36,7 @@ pub(super) fn parse<'a>(
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let encoder = Converter::new(codeset.name(), b"UTF-8").unwrap();
+    let characters = SourceCharacters::new(symbols, codeset);
     let mut resolve = |name: &[u8]| match character(name, symbols, escape, decoder) {
         Err(message) if message == UNDEFINED_SYMBOL => {
             warn(message);
@@ -54,7 +55,7 @@ pub(super) fn parse<'a>(
         }
         if copied { return Err(Failure::Invalid(b"copy must be the only locale category keyword")); }
         if key == b"copy" && defined == 0 && named.is_empty() && mappings.iter().all(Option::is_none) {
-            if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
+            if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
                 return Err(Failure::Invalid(b"unsupported locale in copy"));
             }
             copied = true;
@@ -62,7 +63,7 @@ pub(super) fn parse<'a>(
         }
         if key == b"charclass" {
             for value in operand_list(uncomment(tail, comment), b';') {
-                let name = quoted(value, escape, comment, symbols)?;
+                let name = quoted(value, escape, comment, characters)?;
                 if !valid_class_name(&name) { return Err(Failure::Invalid(b"invalid LC_CTYPE class name")); }
                 if named.insert(name, None).is_some() { return Err(Failure::Invalid(b"duplicate LC_CTYPE class name")); }
                 if named.len() > MAX_CLASS_ENTRIES { return Err(Failure::Limit(b"LC_CTYPE classes exceed the record size")); }

@@ -135,7 +135,9 @@ if localedef -f /charmap -i /undefined-symbol /tmp/symbolic; then exit 102; fi
 if localedef -f /charmap-duplicate -i /symbolic /tmp/symbolic; then exit 104; fi
 if localedef -f /charmap-overflow -i /symbolic /tmp/symbolic; then exit 105; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
-localedef -u UTF-8 -f /charmap-unicode-utf8 -i /symbolic-number /tmp/symbolic
+localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-number /tmp/symbolic
+if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-incomplete /tmp/symbolic; then exit 171; else case $? in 4) ;; *) exit 172;; esac; fi
+if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-absent /tmp/symbolic; then exit 173; else case $? in 4) ;; *) exit 174;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-utf8 -i /symbolic-number /tmp/symbolic
 if localedef -f /charmap-incomplete -i /symbolic-number /tmp/symbolic; then exit 103; fi
@@ -387,6 +389,8 @@ localedef: /charmap-overflow: charmap range exceeds encoded byte width
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
 LC_NUMERIC
+localedef: /numeric-incomplete: invalid encoded locale character
+localedef: /numeric-absent: encoded locale character is absent from charmap
 thousands_sep="\xe2\x80\xaf"
 LC_NUMERIC
 localedef: /charmap-incomplete: invalid charmap byte sequence
@@ -477,7 +481,7 @@ with TemporaryDirectory() as temporary:
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("too-large", b"# comment\n" * 3277)
-        collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"<c><h>\"\norder_start forward;backward,position\n"
+        collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"\\143\\d104\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
                      b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
         add("collation", collation)
@@ -486,7 +490,7 @@ with TemporaryDirectory() as temporary:
             + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
         collate_missing = (b'LC_COLLATE\ncollating-element <abs> from "<b><lost>"\norder_start forward\n'
-                           b'<b>\n...\n<gap>\n<d> <lost>\n<abs>\n<a> "<b><abs><c>"\n<c> "<abs>"\n'
+                           b'<b>\n...\n<gap>\n<d> <lost>\n<abs>\n<a> "\\x62<abs><c>"\n<c> "<abs>"\n'
                            b'order_end\nEND LC_COLLATE\n')
         add("collation-missing", collate_missing)
         add("collation-missing-invalid", collate_missing.replace(b'<c> "<abs>"', b'<c> "<abs>'))
@@ -702,7 +706,7 @@ echo ifs-characters-ok
         add("charmap-unicode", b'<escape_char> /\nCHARMAP\n<upper009>...<upper011> <U040F>\n'
                               b'<da> <U0434>\n<U041D> /315\n<nyet> /xed\nEND CHARMAP\n')
         add("charmap-unicode-utf8", b'CHARMAP\n<U202F> <U202F>\n<face> <U0001F600>\nEND CHARMAP\n')
-        add("unicode-source", b'LC_MESSAGES\nyesexpr "^[<U0414><U0434>]"\nnoexpr "n"\nEND LC_MESSAGES\n')
+        add("unicode-source", b'escape_char /\nLC_MESSAGES\nyesexpr "^[/xc4<U0434>]"\nnoexpr "n"\nEND LC_MESSAGES\n')
         add("charmap-conflict", charmap.replace(b"/315", b"/316"))
         add("charmap-duplicate", charmap.replace(b"END CHARMAP", b"<upper010> /xc4\nEND CHARMAP"))
         add("charmap-overflow", charmap.replace(b"END CHARMAP", b"<last0>...<last1> /xff\nEND CHARMAP"))
@@ -713,6 +717,10 @@ echo ifs-characters-ok
         add("charmap-utf8", charmap_utf8)
         add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
         add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
+        numeric_number = b'escape_char /\nLC_NUMERIC\ndecimal_point "."\nthousands_sep "/xe2/200/d175"\ngrouping 3\nEND LC_NUMERIC\n'
+        add("numeric-number", numeric_number)
+        add("numeric-incomplete", numeric_number.replace(b"/d175", b""))
+        add("numeric-absent", numeric_number.replace(b"/xe2/200/d175", b"/x41"))
         charmap_width = (b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n'
                          b'<A> /x41\n<B> /x42\n<C> /x43\nEND CHARMAP\nWIDTH_DEFAULT 2\nWIDTH\n<A>...<C> 3\nEND WIDTH\n')
         add("charmap-width", charmap_width)

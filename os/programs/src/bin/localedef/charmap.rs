@@ -300,24 +300,32 @@ pub(super) fn encoded_bytes<'a>(mut text: &[u8], escape: u8, buffer: &'a mut [u8
     let mut length = 0;
     while !text.is_empty() {
         let invalid = b"invalid charmap byte escape".as_slice();
-        text = text.strip_prefix(&[escape]).ok_or(invalid)?;
-        let (radix, digits) = match text {
-            [b'x', rest @ ..] => (16, rest),
-            [b'd', rest @ ..] => (10, rest),
-            _ => (8, text),
-        };
-        let end = digits.iter().position(|&byte| byte == escape).unwrap_or(digits.len());
-        let count = if radix == 16 { 2..=2 } else { 2..=3 };
-        if !count.contains(&end) {
-            return Err(invalid);
-        }
-        let digits_text = core::str::from_utf8(&digits[..end]).map_err(|_| invalid)?;
-        if !digits_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(invalid);
-        }
-        *buffer.get_mut(length).ok_or(invalid)? = u8::from_str_radix(digits_text, radix).map_err(|_| invalid)?;
+        let Some((byte, rest)) = numeric_escape(text, escape)? else { return Err(invalid) };
+        *buffer.get_mut(length).ok_or(invalid)? = byte;
         length += 1;
-        text = &digits[end..];
+        text = rest;
     }
     Ok(&buffer[..length])
+}
+
+/// Read one numeric byte escape, leaving any subsequent text untouched.
+pub(super) fn numeric_escape(text: &[u8], escape: u8) -> Result<Option<(u8, &[u8])>, Error> {
+    let Some(text) = text.strip_prefix(&[escape]) else { return Ok(None) };
+    let (radix, digits, maximum) = match text {
+        [b'x', rest @ ..] => (16, rest, 2),
+        [b'd', rest @ ..] => (10, rest, 3),
+        _ => (8, text, 3),
+    };
+    let count = digits.iter().take(maximum)
+        .take_while(|&&byte| char::from(byte).is_digit(radix)).count();
+    if count == 0 || (radix == 8 && count == 1) {
+        return Ok(None);
+    }
+    let invalid = b"invalid charmap byte escape".as_slice();
+    if count < 2 {
+        return Err(invalid);
+    }
+    let value = str::from_utf8(&digits[..count]).map_err(|_| invalid)?;
+    let byte = u8::from_str_radix(value, radix).map_err(|_| invalid)?;
+    Ok(Some((byte, &digits[count..])))
 }
