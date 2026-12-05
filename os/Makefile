@@ -449,6 +449,19 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check
 c-runtime:
 	$(GUEST) build $(FLAGS) -p dcpu32-user --example dcpu32crt --example dcpu32c
 
+.PHONY: curses-check
+curses-check: c-runtime boot-9p-binaries image-tool emulator
+	@set -e; \
+	    llvm_bin=$$("$(LLVM_CONFIG)" --bindir); \
+	    plugin=$$($(GUEST) --backend); \
+	    linker=$$("$(GUEST_RUSTC)" --print sysroot)/lib/rustlib/$$("$(GUEST_RUSTC)" -vV | sed -n 's/^host: //p')/bin/dcpu32-ld; \
+	    "$$llvm_bin/clang" -target armv7-unknown-none-eabi -ffreestanding -fno-builtin -nostdinc -Iuser/include -std=c17 -Wall -Werror -O1 -S -emit-llvm user/tests/curses.c -o "$(OUT)/curses-frontend.ll"; \
+	    sed -E 's/^target datalayout = .*/target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"/; s/ "target-(cpu|features)"="[^"]*"//g' "$(OUT)/curses-frontend.ll" > "$(OUT)/curses.ll"; \
+	    LD_PRELOAD="$$plugin" "$$llvm_bin/llc" -march=dcpu32 -mtriple=$(TARGET) -filetype=obj "$(OUT)/curses.ll" -o "$(OUT)/curses.o"; \
+	    "$$linker" --gc-sections -o "$(OUT)/curses-probe" "$(OUT)/curses.o" "$(BINS)/examples/libdcpu32c.a"
+	"$(OUT)/release/os-image" "$(BINS)/microkernel" "$(OUT)/curses-probe" "$(BINS)/posix-server-9p" "$(OUT)/curses.bin" --archive "$(BINS)/archive-server"
+	python3 tests/curses.py "$(EMU)" "$(OUT)/curses.bin"
+
 .PHONY: virtio-media-image virtio-media-check virtio-media-sdl-check
 virtio-media-image: boot-9p-binaries image-tool
 	$(GUEST) build $(FLAGS) -p dcpu32-user --features graphics --bin hgc-server --bin virtio-media-probe

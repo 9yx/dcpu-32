@@ -134,6 +134,7 @@ target/release/dcpu32 run /tmp/handler.dcpu 100000 --user /tmp/hello.elf --arg -
 | [crates/adapters/src/speaker.rs](crates/adapters/src/speaker.rs) / [src/speaker_audio.rs](src/speaker_audio.rs) | Системный динамик платы и вывод звука через SDL3 |
 | [crates/vt510](crates/vt510/src) | Потоковый протокол DEC, страничная память и кодирование клавиш |
 | [crates/vt510-tty](crates/vt510-tty/src) / [crates/vt510-window](crates/vt510-window/src) | Представления терминала в TTY и окне SDL3 |
+| [Гостевая Curses](os/user/src/curses) | Текстовые окна через POSIX TTY и VT510 · [C API и запуск](os/README.md#curses) |
 | [src](src) | Сборка CLI из конкретных адаптеров и публичный фасад библиотеки |
 | [tools/dcpu32-rust](tools/dcpu32-rust) | Сборка Cargo-проекта и генерация машинного кода DCPU-32 |
 | [guest](guest) | Отдельный Cargo workspace с SDK и приложением `hello` |

@@ -1,0 +1,495 @@
+//! C ABI and POSIX terminal adapter for the byte-cell model.
+use core::{ffi::{c_char, c_int}, fmt::{self, Write}, mem::size_of, ptr, slice};
+
+use crate::{
+    ffi::{free, malloc},
+    poll::{poll, PollFd, POLLIN},
+    termios::{Termios, ECHO, ECHONL, ICANON, TCSANOW, VMIN, VTIME},
+    tcgetattr, tcgetwinsize, tcsetattr,
+};
+
+use super::screen::{Grid, BLANK};
+
+const ERR: c_int = -1;
+const OK: c_int = 0;
+const A_BOLD: u32 = 1 << 8;
+const A_REVERSE: u32 = 1 << 9;
+const A_UNDERLINE: u32 = 1 << 10;
+const ATTRIBUTES: u32 = A_BOLD | A_REVERSE | A_UNDERLINE;
+
+pub struct Window {
+    grid: Grid,
+    origin: (usize, usize),
+    cells: *mut u32,
+    attributes: u32,
+    timeout: c_int,
+    dirty: core::ops::Range<usize>,
+}
+
+impl Window {
+    fn allocate(grid: Grid, origin: (usize, usize)) -> *mut Self {
+        let window = malloc(size_of::<Self>()).cast::<Self>();
+        if window.is_null() {
+            return window;
+        }
+        let cells = allocate_cells(grid);
+        if cells.is_null() {
+            unsafe { free(window.cast()) };
+            return ptr::null_mut();
+        }
+        unsafe {
+            window.write(Self {
+                grid, origin, cells, attributes: 0, timeout: -1, dirty: 0..grid.rows,
+            });
+        }
+        window
+    }
+
+    unsafe fn release(window: *mut Self) {
+        unsafe {
+            free((*window).cells.cast());
+            free(window.cast());
+        }
+    }
+
+    fn put(&mut self, cell: u32) -> c_int {
+        let cells = unsafe { cells_mut(self.cells, self.grid) };
+        let row = self.grid.row;
+        let result = self.grid.put(cells, (cell & (ATTRIBUTES | 0xff)) | self.attributes);
+        if self.dirty.is_empty() {
+            self.dirty = row..self.grid.row + 1;
+        } else {
+            self.dirty.start = self.dirty.start.min(row);
+            self.dirty.end = self.dirty.end.max(self.grid.row + 1);
+        }
+        status(result)
+    }
+}
+
+fn allocate_cells(grid: Grid) -> *mut u32 {
+    let count = grid.rows * grid.cols;
+    let Some(bytes) = count.checked_mul(size_of::<u32>()) else {
+        return ptr::null_mut();
+    };
+    let cells = malloc(bytes).cast::<u32>();
+    if !cells.is_null() {
+        unsafe { cells_mut(cells, grid).fill(BLANK) };
+    }
+    cells
+}
+
+unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
+    unsafe { slice::from_raw_parts_mut(cells, grid.rows * grid.cols) }
+}
+
+struct Screen {
+    grid: Grid,
+    pending: *mut u32,
+    visible: *mut u32,
+    cursor: (usize, usize),
+    shell: Termios,
+    program: Termios,
+    active: bool,
+    echo: bool,
+    clear: bool,
+}
+
+// Curses has one process screen. Calls on that screen require external
+// serialization, including access to the exported C globals.
+static mut SCREEN: Option<Screen> = None;
+
+#[no_mangle]
+pub static mut stdscr: *mut Window = ptr::null_mut();
+#[no_mangle]
+pub static mut LINES: c_int = 0;
+#[no_mangle]
+pub static mut COLS: c_int = 0;
+
+unsafe fn screen() -> Option<&'static mut Screen> {
+    unsafe { (*ptr::addr_of_mut!(SCREEN)).as_mut() }
+}
+
+fn status(ok: bool) -> c_int {
+    if ok { OK } else { ERR }
+}
+
+fn write_all(mut bytes: &[u8]) -> fmt::Result {
+    while !bytes.is_empty() {
+        let written = crate::write(1, bytes).map_err(|_| fmt::Error)?;
+        if written == 0 {
+            return Err(fmt::Error);
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn initscr() -> *mut Window {
+    let current = unsafe { stdscr };
+    if !current.is_null() {
+        return if unsafe { screen() }.is_some_and(|screen| screen.resume().is_ok()) {
+            current
+        } else {
+            ptr::null_mut()
+        };
+    }
+
+    let (Ok(shell), Ok(size), Ok(true)) = (tcgetattr(0), tcgetwinsize(1), crate::isatty(1)) else {
+        return ptr::null_mut();
+    };
+    let Some(grid) = Grid::new(usize::from(size.ws_row), usize::from(size.ws_col)) else {
+        return ptr::null_mut();
+    };
+    let mut program = shell;
+    program.c_lflag &= !(ECHO | ECHONL);
+    let window = Window::allocate(grid, (0, 0));
+    if window.is_null() {
+        return ptr::null_mut();
+    }
+    let pending = allocate_cells(grid);
+    let visible = allocate_cells(grid);
+    let mut screen = Screen {
+        grid, pending, visible, cursor: (0, 0), shell, program,
+        active: false, echo: true, clear: true,
+    };
+    if pending.is_null() || visible.is_null() || screen.resume().is_err() {
+        unsafe {
+            free(visible.cast());
+            free(pending.cast());
+            Window::release(window);
+        }
+        return ptr::null_mut();
+    }
+    unsafe {
+        SCREEN = Some(screen);
+        stdscr = window;
+        LINES = c_int::from(size.ws_row);
+        COLS = c_int::from(size.ws_col);
+    }
+    window
+}
+
+impl Screen {
+    fn resume(&mut self) -> Result<(), u32> {
+        if !self.active {
+            tcsetattr(0, TCSANOW, &self.program)?;
+            self.clear = true;
+            self.active = true;
+        }
+        Ok(())
+    }
+
+    fn paint(&mut self) -> fmt::Result {
+        self.resume().map_err(|_| fmt::Error)?;
+        let pending = unsafe { slice::from_raw_parts(self.pending, self.grid.rows * self.grid.cols) };
+        let visible = unsafe { cells_mut(self.visible, self.grid) };
+        let mut output = Output::new();
+        if self.clear {
+            output.write_str("\x1b[0m\x1b[2J")?;
+            visible.fill(BLANK);
+        }
+        let mut attributes = None;
+        for (row, (wanted, shown)) in pending.chunks_exact(self.grid.cols)
+            .zip(visible.chunks_exact_mut(self.grid.cols)).enumerate()
+        {
+            let mut end = 0;
+            while end < wanted.len() {
+                if wanted[end] == shown[end] {
+                    end += 1;
+                    continue;
+                }
+                write!(output, "\x1b[{};{}H", row + 1, end + 1)?;
+                while end < wanted.len() && wanted[end] != shown[end] {
+                    let cell = wanted[end];
+                    let style = cell & ATTRIBUTES;
+                    if attributes != Some(style) {
+                        output.write_str("\x1b[0")?;
+                        for (flag, code) in [(A_BOLD, ";1"), (A_UNDERLINE, ";4"), (A_REVERSE, ";7")] {
+                            if style & flag != 0 {
+                                output.write_str(code)?;
+                            }
+                        }
+                        output.write_str("m")?;
+                        attributes = Some(style);
+                    }
+                    output.write_byte(cell as u8)?;
+                    shown[end] = cell;
+                    end += 1;
+                }
+            }
+        }
+        if attributes.is_some() {
+            output.write_str("\x1b[0m")?;
+        }
+        write!(output, "\x1b[{};{}H", self.cursor.0 + 1, self.cursor.1 + 1)?;
+        output.flush()?;
+        self.clear = false;
+        Ok(())
+    }
+}
+
+struct Output {
+    bytes: [u8; 256],
+    length: usize,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self { bytes: [0; 256], length: 0 }
+    }
+
+    fn flush(&mut self) -> fmt::Result {
+        write_all(&self.bytes[..self.length])?;
+        self.length = 0;
+        Ok(())
+    }
+
+    fn write_byte(&mut self, byte: u8) -> fmt::Result {
+        if self.length == self.bytes.len() {
+            self.flush()?;
+        }
+        self.bytes[self.length] = byte;
+        self.length += 1;
+        Ok(())
+    }
+}
+
+impl Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            self.write_byte(byte)?;
+        }
+        Ok(())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn endwin() -> c_int {
+    let Some(screen) = (unsafe { screen() }).filter(|screen| screen.active) else {
+        return ERR;
+    };
+    if tcsetattr(0, TCSANOW, &screen.shell).is_err() {
+        return ERR;
+    }
+    screen.active = false;
+    let rows = screen.grid.rows;
+    let mut output = Output::new();
+    status(write!(output, "\x1b[0m\x1b[{rows};1H\r\n").and_then(|()| output.flush()).is_ok())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn isendwin() -> bool {
+    unsafe { screen() }.is_some_and(|screen| !screen.active)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn newwin(rows: c_int, cols: c_int, row: c_int, col: c_int) -> *mut Window {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ptr::null_mut();
+    };
+    if rows < 0 || cols < 0 || row < 0 || col < 0
+        || row as usize >= screen.grid.rows || col as usize >= screen.grid.cols
+    {
+        return ptr::null_mut();
+    }
+    let (row, col) = (row as usize, col as usize);
+    let (available_rows, available_cols) = (screen.grid.rows - row, screen.grid.cols - col);
+    let rows = if rows == 0 { available_rows } else { rows as usize };
+    let cols = if cols == 0 { available_cols } else { cols as usize };
+    if rows > available_rows || cols > available_cols {
+        return ptr::null_mut();
+    }
+    Window::allocate(Grid::new(rows, cols).unwrap(), (row, col))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delwin(window: *mut Window) -> c_int {
+    if window.is_null() || window == unsafe { stdscr } {
+        return ERR;
+    }
+    unsafe { Window::release(window) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wmove(window: *mut Window, row: c_int, col: c_int) -> c_int {
+    status(unsafe { window.as_mut() }.is_some_and(|window| window.grid.move_to(row as usize, col as usize)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn waddch(window: *mut Window, cell: u32) -> c_int {
+    unsafe { window.as_mut() }.map_or(ERR, |window| window.put(cell))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn waddnstr(window: *mut Window, text: *const c_char, count: c_int) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    if text.is_null() {
+        return ERR;
+    }
+    let mut length = 0;
+    while count < 0 || length < count as usize {
+        let byte = unsafe { text.add(length).read() } as u8;
+        if byte == 0 {
+            break;
+        }
+        if window.put(u32::from(byte)) == ERR {
+            return ERR;
+        }
+        length += 1;
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wattrset(window: *mut Window, attributes: c_int) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.attributes = attributes as u32 & ATTRIBUTES;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn werase(window: *mut Window) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    unsafe { cells_mut(window.cells, window.grid).fill(BLANK) };
+    window.grid.move_to(0, 0);
+    window.dirty = 0..window.grid.rows;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wnoutrefresh(window: *mut Window) -> c_int {
+    let (Some(window), Some(screen)) = (unsafe { window.as_mut() }, unsafe { screen() }) else {
+        return ERR;
+    };
+    let pending = unsafe { cells_mut(screen.pending, screen.grid) };
+    let cells = unsafe { slice::from_raw_parts(window.cells, window.grid.rows * window.grid.cols) };
+    let (row, col) = window.origin;
+    for offset in core::mem::take(&mut window.dirty) {
+        let local = offset * window.grid.cols;
+        let line = &cells[local..local + window.grid.cols];
+        let start = (row + offset) * screen.grid.cols + col;
+        pending[start..start + line.len()].copy_from_slice(line);
+    }
+    screen.cursor = (row + window.grid.row, col + window.grid.col);
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn doupdate() -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    if screen.paint().is_err() {
+        screen.clear = true;
+        return ERR;
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wrefresh(window: *mut Window) -> c_int {
+    if unsafe { wnoutrefresh(window) } == ERR {
+        return ERR;
+    }
+    unsafe { doupdate() }
+}
+
+unsafe fn set_cbreak(enabled: bool) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    let mut attrs = screen.program;
+    if enabled {
+        attrs.c_lflag &= !ICANON;
+        attrs.c_cc[VMIN] = 1;
+        attrs.c_cc[VTIME] = 0;
+    } else {
+        attrs.c_lflag |= ICANON;
+        attrs.c_cc[VMIN] = screen.shell.c_cc[VMIN];
+        attrs.c_cc[VTIME] = screen.shell.c_cc[VTIME];
+    }
+    if screen.active && tcsetattr(0, TCSANOW, &attrs).is_err() {
+        return ERR;
+    }
+    screen.program = attrs;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cbreak() -> c_int {
+    unsafe { set_cbreak(true) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nocbreak() -> c_int {
+    unsafe { set_cbreak(false) }
+}
+
+unsafe fn set_echo(enabled: bool) -> c_int {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    screen.echo = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn echo() -> c_int {
+    unsafe { set_echo(true) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn noecho() -> c_int {
+    unsafe { set_echo(false) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wtimeout(window: *mut Window, timeout: c_int) {
+    if let Some(window) = unsafe { window.as_mut() } {
+        window.timeout = timeout;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nodelay(window: *mut Window, enabled: bool) -> c_int {
+    if window.is_null() {
+        return ERR;
+    }
+    unsafe { wtimeout(window, if enabled { 0 } else { -1 }) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
+    let Some(timeout) = (unsafe { window.as_ref() }).map(|window| window.timeout) else {
+        return ERR;
+    };
+    if unsafe { wrefresh(window) } == ERR {
+        return ERR;
+    }
+    let mut byte = [0];
+    if timeout >= 0 {
+        let mut ready = [PollFd::new(0, POLLIN)];
+        if !matches!(poll(&mut ready, timeout), Ok(1)) || ready[0].revents & POLLIN == 0 {
+            return ERR;
+        }
+    }
+    if crate::read(0, &mut byte) != Ok(1) {
+        return ERR;
+    }
+    if unsafe { screen() }.is_some_and(|screen| screen.echo) {
+        unsafe {
+            waddch(window, u32::from(byte[0]));
+            wrefresh(window);
+        }
+    }
+    c_int::from(byte[0])
+}

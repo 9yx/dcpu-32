@@ -27,6 +27,8 @@ pub mod config;
 mod credentials;
 mod descriptors;
 pub mod dirent;
+#[cfg(any(test, target_arch = "dcpu32"))]
+pub mod curses;
 #[cfg(any(target_arch = "dcpu32", test))]
 pub mod dynamic;
 #[cfg(any(target_arch = "dcpu32", test))]
