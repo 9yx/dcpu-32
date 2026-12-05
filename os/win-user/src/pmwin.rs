@@ -245,4 +245,7 @@ pub struct QueueApi {
     pub set_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub is_window_enabled: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub enable_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub enable_window_update: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_focus: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
 }

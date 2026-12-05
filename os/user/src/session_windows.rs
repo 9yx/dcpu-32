@@ -102,6 +102,14 @@ struct PmEnumeration {
 }
 
 #[derive(Clone, Copy)]
+struct PmFocusChange {
+    process: u32,
+    queue: u32,
+    target: u32,
+    committed: bool,
+}
+
+#[derive(Clone, Copy)]
 struct PmWindowLock {
     hwnd: u32,
     process: u32,
@@ -214,6 +222,9 @@ pub(crate) struct SessionWindows {
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
     pm_root_enabled: [bool; 2],
+    pm_root_visible: [bool; 2],
+    pm_focus: u32,
+    pm_focus_change: Option<PmFocusChange>,
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
     pm_enumerations: [Option<PmEnumeration>; PM_ENUMERATIONS],
     next_pm_enumeration: u32,
@@ -232,7 +243,8 @@ pub(crate) struct SessionWindows {
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
-            pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2],
+            pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
+            pm_focus: 0, pm_focus_change: None,
             pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
             stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
@@ -519,6 +531,7 @@ impl SessionWindows {
         }
 
         let [x, y] = point.map(i64::from);
+        if !self.pm_visible(hwnd) { return None; }
         let screen = [0, 0, i64::from(desktop[0]), i64::from(desktop[1])];
         let absolute = if hwnd == 1 {
             [x, y]
@@ -553,6 +566,7 @@ impl SessionWindows {
 
     /// Window origin and visible ancestor bounds in desktop PM coordinates (y up).
     pub(crate) fn pm_surface_placement(&self, hwnd: u32) -> Option<PmSurfacePlacement> {
+        if !self.pm_root_visible[0] { return None; }
         self.pm_geometry(hwnd, 1)
     }
 
@@ -609,7 +623,21 @@ impl SessionWindows {
             if !window.visible { return false; }
             hwnd = window.parent;
         }
-        hwnd == 1
+        match hwnd {
+            1 | 2 => self.pm_root_visible[hwnd as usize - 1],
+            _ => false,
+        }
+    }
+
+    pub(crate) fn enable_pm_update(&mut self, hwnd: u32, enabled: bool) -> Result<bool, u32> {
+        if matches!(hwnd, 1 | 2) {
+            let old = core::mem::replace(&mut self.pm_root_visible[hwnd as usize - 1], enabled);
+            return Ok(old != enabled);
+        }
+        let pm = self.pm_window(hwnd).ok_or(ENOENT)?;
+        if pm.visible == enabled { return Ok(false); }
+        self.position_pm(hwnd, pm.bounds, enabled, true, 0)?;
+        Ok(true)
     }
 
     pub(crate) fn pm_enabled(&self, hwnd: u32) -> bool {
@@ -617,6 +645,35 @@ impl SessionWindows {
             1 | 2 => self.pm_root_enabled[hwnd as usize - 1],
             _ => self.pm_window(hwnd).is_some_and(|pm| pm.style & PM_DISABLED == 0),
         }
+    }
+
+    pub(crate) fn pm_focus(&self) -> u32 {
+        self.pm_focus
+    }
+
+    pub(crate) fn begin_pm_focus(&mut self, process: u32, queue: u32, target: u32) -> Result<u32, u32> {
+        if self.pm_focus_change.is_some() { return Err(EBUSY); }
+        if target != 0 && !self.pm_in_subtree(1, target) { return Err(ENOENT); }
+        if target != self.pm_focus {
+            self.pm_focus_change = Some(PmFocusChange { process, queue, target, committed: false });
+        }
+        Ok(self.pm_focus)
+    }
+
+    pub(crate) fn commit_pm_focus(&mut self, queue: u32, target: u32) -> Result<(), u32> {
+        if target != 0 && !self.pm_in_subtree(1, target) { return Err(ENOENT); }
+        let change = self.pm_focus_change.as_mut().filter(|change| {
+            change.queue == queue && change.target == target && !change.committed
+        }).ok_or(EPERM)?;
+        change.committed = true;
+        self.pm_focus = target;
+        Ok(())
+    }
+
+    pub(crate) fn end_pm_focus(&mut self, queue: u32) -> Result<(), u32> {
+        if !self.pm_focus_change.is_some_and(|change| change.queue == queue) { return Err(EPERM); }
+        self.pm_focus_change = None;
+        Ok(())
     }
 
     // The returned flag requests WM_ENABLE for a changed application window.
@@ -771,7 +828,7 @@ impl SessionWindows {
         self.windows.iter().flatten().filter_map(|window| {
             let hwnd = window.id | PM_HWND;
             let pm = window.pm?;
-            (pm.queue == queue && pm.damage.is_some()
+            (pm.queue == queue && pm.damage.is_some() && self.pm_in_subtree(1, hwnd)
                 && (ancestor == 0 || self.pm_in_subtree(ancestor, hwnd)) && self.pm_visible(hwnd))
                 .then_some(hwnd)
         }).next()
@@ -796,6 +853,7 @@ impl SessionWindows {
         if let Some(slot) = self.pm_slot(hwnd) {
             self.windows[slot] = None;
             self.pm_data[slot] = None;
+            if self.pm_focus == hwnd { self.pm_focus = 0; }
         }
     }
 
@@ -814,6 +872,8 @@ impl SessionWindows {
                 self.pm_data[index] = None;
             }
         }
+        if self.pm_focus_change.is_some_and(|change| change.queue == queue) { self.pm_focus_change = None; }
+        if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
         self.reap_pm_locks(None);
     }
 
@@ -1838,6 +1898,8 @@ impl SessionWindows {
                 self.pm_data[index] = None;
             }
         }
+        if self.pm_focus_change.is_some_and(|change| change.process == process) { self.pm_focus_change = None; }
+        if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
         self.reap_pm_locks(Some(process));
         for state in self.windows.iter_mut().flatten().filter_map(|window| window.dialog_recovery.as_mut()) {
             if state.caller == Some(process) {
@@ -1855,6 +1917,64 @@ impl SessionWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm_focus_is_published_between_notifications_and_cleared_on_teardown() {
+        let mut windows = SessionWindows::new();
+        let first = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let second = windows.reserve_pm(11, 21, 1, 0).unwrap();
+        let object = windows.reserve_pm(10, 20, 2, 0).unwrap();
+        assert_eq!(windows.begin_pm_focus(10, 20, object), Err(ENOENT));
+        assert_eq!(windows.begin_pm_focus(10, 20, first), Ok(0));
+        assert_eq!(windows.pm_focus(), 0);
+        assert_eq!(windows.commit_pm_focus(21, first), Err(EPERM));
+        assert_eq!(windows.commit_pm_focus(20, first), Ok(()));
+        assert_eq!(windows.pm_focus(), first);
+        assert_eq!(windows.begin_pm_focus(11, 21, second), Err(EBUSY));
+        assert_eq!(windows.end_pm_focus(20), Ok(()));
+        assert_eq!(windows.begin_pm_focus(11, 21, second), Ok(first));
+        assert_eq!(windows.pm_focus(), first);
+        windows.reset_pm_queue(21);
+        assert_eq!(windows.pm_focus(), first);
+        assert_eq!(windows.begin_pm_focus(10, 20, 0), Ok(first));
+        assert_eq!(windows.commit_pm_focus(20, 0), Ok(()));
+        assert_eq!(windows.end_pm_focus(20), Ok(()));
+        assert_eq!(windows.begin_pm_focus(10, 20, first), Ok(0));
+        assert_eq!(windows.commit_pm_focus(20, first), Ok(()));
+        windows.release_pm(first);
+        assert_eq!(windows.pm_focus(), 0);
+        windows.reset_process(10);
+        assert_eq!(windows.begin_pm_focus(11, 22, 0), Ok(0));
+    }
+
+    #[test]
+    fn pm_update_toggle_changes_effective_visibility_and_repaints_restored_windows() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let child = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        for hwnd in [parent, child] { windows.position_pm(hwnd, [0, 0, 40, 30], true, true, 3).unwrap(); }
+        assert_eq!(windows.enable_pm_update(parent, false), Ok(true));
+        assert!(!windows.pm_visible(child));
+        assert!(windows.pm_enabled(parent));
+        assert_eq!(windows.pm_paint(20, parent), None);
+        assert_eq!(windows.enable_pm_update(parent, true), Ok(true));
+        assert!(windows.pm_visible(child));
+        assert_eq!(windows.pm_damage(parent), Ok(Some([0, 0, 40, 30])));
+        windows.validate_pm(parent, false).unwrap();
+        assert_eq!(windows.enable_pm_update(parent, true), Ok(false));
+        assert_eq!(windows.pm_damage(parent), Ok(None));
+        assert_eq!(windows.enable_pm_update(1, false), Ok(true));
+        assert!(!windows.pm_visible(parent));
+        assert!(windows.pm_surface_placement(parent).is_none());
+        assert_eq!(windows.enable_pm_update(1, true), Ok(true));
+        assert!(windows.pm_visible(parent));
+        assert!(!windows.pm_visible(2));
+        assert_eq!(windows.enable_pm_update(2, true), Ok(true));
+        let object = windows.reserve_pm(10, 21, 2, 0).unwrap();
+        windows.position_pm(object, [0, 0, 40, 30], true, true, 3).unwrap();
+        assert!(windows.pm_visible(object));
+        assert_eq!(windows.pm_paint(21, object), None);
+    }
 
     #[test]
     fn pm_enabled_reports_own_style_without_mutating_descendants() {

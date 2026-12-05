@@ -7,7 +7,7 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
-    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_MOVE, WM_SETFOCUS, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -348,6 +348,10 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     let Some(queue) = queue_descriptor(thread) else { return false; };
     if !thread.begin_window_destruction(hwnd) { return false; }
     if notify {
+        let focused = query_focus(thread, HWND_DESKTOP, 0);
+        if focused != 0 && is_child(thread, focused, hwnd) != 0 {
+            set_focus(thread, HWND_DESKTOP, 0);
+        }
         let mut previous = 0;
         while let Some((window, proc)) = thread.next_destroying_window(hwnd, previous) {
             proc(thread, window, WM_DESTROY, 0, 0);
@@ -562,9 +566,40 @@ pub(super) extern "C" fn is_window_visible(thread: &Thread<'_>, hwnd: u32) -> u3
     queue_reply(fd, &wire::window_request(0, 0, wire::QUERY_VISIBLE, hwnd)).unwrap_or(0)
 }
 
+pub(super) extern "C" fn enable_window_update(thread: &Thread<'_>, hwnd: u32, enable: u32) -> u32 {
+    let request = wire::window_request(u16::from(enable != 0), 0, wire::ENABLE_WINDOW_UPDATE, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
 pub(super) extern "C" fn is_window_enabled(thread: &Thread<'_>, hwnd: u32) -> u32 {
     let request = wire::window_request(0, 0, wire::QUERY_ENABLED, session_window(hwnd));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn query_focus(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_FOCUS, session_window(desktop));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn set_focus(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
+    if session_window(desktop) != HWND_DESKTOP { return 0; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let target = match session_window(target) {
+        HWND_DESKTOP => 0,
+        target => target,
+    };
+    let begin = wire::window_request(0, 0, wire::BEGIN_FOCUS, target);
+    let Some(previous) = queue_reply(queue.1, &begin) else { return 0; };
+    if previous == target { return 1; }
+    if previous != 0 { super::send_window(thread, previous, WM_SETFOCUS as u16, target as usize, 0); }
+    if queue_descriptor(thread) != Some(queue) { return 0; }
+    let commit = wire::window_request(0, 0, wire::COMMIT_FOCUS, target);
+    let committed = queue_reply(queue.1, &commit) == Some(1);
+    if committed && target != 0 { super::send_window(thread, target, WM_SETFOCUS as u16, previous as usize, 1); }
+    if queue_descriptor(thread) == Some(queue) {
+        let _ = write_record(queue.1, &wire::window_request(0, 0, wire::END_FOCUS, 0));
+    }
+    u32::from(committed)
 }
 
 pub(super) extern "C" fn enable_window(thread: &mut Thread<'_>, hwnd: u32, enable: u32) -> u32 {

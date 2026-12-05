@@ -1178,6 +1178,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_FOCUS && window == 1 && u32::from_le_bytes(range) <= 1 {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let focused = self.windows.pm_focus();
+                    if focused != 0 && range[0] != 0 { self.lock_pm_window(process, focused, true)?; }
+                    self.pm_queues.set_reply(queue, focused);
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::QUERY_ENABLED && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
                     self.pm_queues.set_reply(queue, u32::from(self.windows.pm_enabled(window)));
@@ -1187,6 +1194,12 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.query_process(queue)?;
                     let changed = self.windows.set_pm_enabled(window, range[0] != 0)?;
                     self.pm_queues.set_reply(queue, 1 + u32::from(changed));
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::ENABLE_WINDOW_UPDATE && u32::from_le_bytes(range) <= 1 {
+                    self.pm_queues.query_process(queue)?;
+                    if self.windows.enable_pm_update(window, range[0] != 0)? { self.redraw_child_layers(false); }
+                    self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::QUERY_CLASS_NAME && range == [0; 4] {
@@ -1290,6 +1303,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
+                    pm_queue::BEGIN_FOCUS | pm_queue::COMMIT_FOCUS if range == [0; 4] => {
+                        if window != 0 && Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) {
+                            return Err(EBUSY);
+                        }
+                        let reply = if operation == pm_queue::BEGIN_FOCUS {
+                            self.windows.begin_pm_focus(process, queue, window)?
+                        } else {
+                            self.windows.commit_pm_focus(queue, window)?;
+                            1
+                        };
+                        self.pm_queues.set_reply(queue, reply);
+                        return Ok(record.len());
+                    }
+                    pm_queue::END_FOCUS if range == [0; 4] && window == 0 => {
+                        self.windows.end_pm_focus(queue)?;
+                        return Ok(record.len());
+                    }
                     pm_queue::QUERY_VISIBLE if range == [0; 4] => {
                         self.pm_queues.set_reply(queue, u32::from(self.windows.pm_visible(window)));
                         return Ok(record.len());

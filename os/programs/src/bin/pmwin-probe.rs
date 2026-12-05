@@ -10,7 +10,7 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_FRAMEOWNER, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
     SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_ENABLE,
-    WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -33,6 +33,9 @@ static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_TRACE: AtomicU32 = AtomicU32::new(0);
+static FOCUS_QUERY: AtomicUsize = AtomicUsize::new(0);
+static FOCUS_TRACE: AtomicU32 = AtomicU32::new(0);
+static FOCUS_PEER: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 
@@ -75,9 +78,23 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             ENABLE_TRACE.store((ENABLE_TRACE.load(Relaxed) << 4) | marker, Release);
             0
         }
+        WM_SETFOCUS => {
+            let address = FOCUS_QUERY.load(Acquire);
+            if address == 0 { return 0; }
+            let query: QueryFocus = unsafe { core::mem::transmute(address) };
+            let marker = match (query(thread, HWND_DESKTOP, 0) == hwnd, second) {
+                (true, 1) => 1,
+                (true, 0) => 2,
+                _ => 0xf,
+            };
+            FOCUS_PEER.store(first as u32, Relaxed);
+            FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
         WM_DESTROY => {
             if hwnd == LOCK_TEST_WINDOW.load(Relaxed) {
-                LOCK_DESTROY_NOTIFIED.store(1, Release);
+                let focus_lost = FOCUS_TRACE.load(Acquire) == 0x1212;
+                LOCK_DESTROY_NOTIFIED.store(if focus_lost { 1 } else { 2 }, Release);
             }
             let destroy: DestroyWindow = unsafe { core::mem::transmute(DESTROY_ENTRY.load(Relaxed)) };
             if destroy(thread, hwnd) != 0 {
@@ -531,6 +548,8 @@ fn check_window_state(
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
     check_window_enabled(&entry, thread, root, Some(child))?;
+    check_window_update(&entry, thread, root, child, visible)?;
+    check_window_focus(&entry, thread, child, grandchild)?;
     let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
     check_window_data(&entry, thread, sister, query_pos, show, visible)?;
@@ -646,6 +665,56 @@ type LockWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
 type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
 type IsWindowEnabled = extern "C" fn(&Thread<'_>, u32) -> u32;
 type EnableWindow = extern "C" fn(&mut Thread<'_>, u32, u32) -> u32;
+type QueryFocus = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+
+fn check_window_focus(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    first: u32, second: u32,
+) -> Result<(), u32> {
+    let set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let query: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    FOCUS_QUERY.store(query as usize, Release);
+    FOCUS_TRACE.store(0, Relaxed);
+    let mut buffer = [];
+    let unbound = Thread::new(&mut buffer);
+    if query(&unbound, HWND_DESKTOP, 0) != 0 || set_focus(thread, HWND_OBJECT, first) != 0
+        || set_focus(thread, DESKTOP_WINDOW, first) != 1 || set_focus(thread, HWND_DESKTOP, first) != 1
+        || FOCUS_TRACE.load(Acquire) != 1 || FOCUS_PEER.load(Relaxed) != 0
+        || query(&unbound, HWND_DESKTOP, 1) != first || count(thread, first) != 1 || lock(thread, first, 0) != first
+        || set_focus(thread, HWND_DESKTOP, second) != 1 || query(thread, HWND_DESKTOP, 0) != second
+        || FOCUS_TRACE.load(Acquire) != 0x121 || FOCUS_PEER.load(Relaxed) != first
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_window_update(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    root: u32, child: u32, visible: extern "C" fn(&Thread<'_>, u32) -> u32,
+) -> Result<(), u32> {
+    let toggle: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(14, b"WINENABLEWINDOWUPDATE")?) };
+    let enabled: IsWindowEnabled = unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
+    let update: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let events = POSITION_TRACE.load(Relaxed);
+    let mut rect = RectL::EMPTY;
+    if toggle(thread, 0, 1) != 0 || toggle(thread, root, 0) != 1
+        || visible(thread, root) != 0 || visible(thread, child) != 0 || enabled(thread, root) != 1
+        || toggle(thread, root, 1) != 1 || visible(thread, root) != 1 || visible(thread, child) != 1
+        || update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 0, 50, 60)
+        || toggle(thread, HWND_DESKTOP, 0) != 1 || visible(thread, root) != 0
+        || toggle(thread, HWND_DESKTOP, 1) != 1 || visible(thread, root) != 1
+        || POSITION_TRACE.load(Relaxed) != events
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
 
 fn check_window_enabled(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
@@ -865,6 +934,10 @@ fn check_window_lock(
     let joined = dcpu32_user::pthread::thread_join(receiver);
     LOCK_TEST_WINDOW.store(0, Relaxed);
     if destroyed != 1 || joined != Ok(0) || is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0 {
+        return Err(line!());
+    }
+    let query_focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    if query_focus(thread, HWND_DESKTOP, 0) != 0 || FOCUS_TRACE.load(Acquire) != 0x1212 {
         return Err(line!());
     }
     Ok(())

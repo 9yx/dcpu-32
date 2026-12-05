@@ -97,6 +97,12 @@ pub extern "C" fn WINSHOWWINDOW(thread: &mut Thread<'_>, hwnd: u32, show: u32) -
     unsafe { (DCPU32_PMWIN_QUEUE.show_window)(thread, hwnd, show) }
 }
 
+#[link_section = ".text.os2.14"]
+#[no_mangle]
+pub extern "C" fn WINENABLEWINDOWUPDATE(thread: &Thread<'_>, hwnd: u32, enable: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.enable_window_update)(thread, hwnd, enable) }
+}
+
 #[link_section = ".text.os2.15"]
 #[no_mangle]
 pub extern "C" fn WINISWINDOWVISIBLE(thread: &Thread<'_>, hwnd: u32) -> u32 {
@@ -359,4 +365,16 @@ pub extern "C" fn WINGETMSG(
 #[no_mangle]
 pub extern "C" fn WINWAITMSG(thread: &mut Thread<'_>, anchor: u32, first: u16, last: u16) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.wait)(thread, anchor, first, last) }
+}
+
+#[link_section = ".text.os2.77"]
+#[no_mangle]
+pub extern "C" fn WINSETFOCUS(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_focus)(thread, desktop, target) }
+}
+
+#[link_section = ".text.os2.78"]
+#[no_mangle]
+pub extern "C" fn WINQUERYFOCUS(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_focus)(thread, desktop, lock) }
 }
