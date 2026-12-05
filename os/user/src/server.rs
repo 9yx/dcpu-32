@@ -453,6 +453,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self.named_queues.as_mut().map_or(Ok(()), |queues| queues.deliver_notifications())
     }
 
+    pub fn next_queue_notification_reply(&mut self) -> Option<(u32, Message)> {
+        self.named_queues.as_mut()?.next_thread_notification()
+    }
+
     /// Publish lifecycle changes after the kernel accepts the prepared reply.
     pub fn complete_shared_memory_reply(&mut self, caller: u32, request: Message, reply: Message) -> Result<(), u32> {
         let exec = self.shared_exec_prepared.take() == Some(caller);
@@ -815,7 +819,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 &mut self.fs, slot, process_id, caller, &process.credentials, request,
                 self.files.tmp_pins() | process_pins, self.copy_input, self.copy_caller,
             );
-            if response.is_none() {
+            if response.is_none() && queues.has_wait(endpoint_slot) {
                 self.pending_io |= 1 << endpoint_slot;
             }
             return response;
@@ -1412,6 +1416,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             THREAD_EXIT if header != THREAD_EXIT || second != 0 || third != 0 => Some(Err(EINVAL)),
             THREAD_EXIT => Some(exit(caller, first).map(|()| {
                 self.cancel_linux(caller);
+                if let Some(queues) = &mut self.named_queues {
+                    queues.thread_exited(caller);
+                }
                 self.exit_fd_member(caller, process);
                 self.exit_fs_member(caller,process);
                 if caller!=process {self.uts.exit(caller); self.fs.mounts.exit(caller);}

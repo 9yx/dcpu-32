@@ -1,9 +1,9 @@
 //! POSIX queue names use the temporary filesystem port.
 use crate::{
     archive::BlockDevice, credentials::Credentials, filesystem::{FileSystem, Node, OpenTarget},
-    named_message_queue::{Access, Attributes, DescriptionId, Event, Limits, NamedMessageQueues, Notification, QueueId, Sender, Transfer},
+    named_message_queue::{Access, Attributes, DescriptionId, Event, Limits, NamedMessageQueues, Notification, QueueId, Registration, Sender, Transfer},
     pathname::named_object_name, protocol::*, tmpfs::{TmpNode, FILES, NAME_BYTES},
-    EAGAIN, EBADF, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ESRCH, ETIMEDOUT,
+    EAGAIN, EBADF, EBUSY, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ESRCH, ETIMEDOUT,
     O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
 };
 use dcpu32_os_abi::{task_slot, IO_BUFFER_MAX, MAX_TASKS};
@@ -40,11 +40,20 @@ impl Wait {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ThreadNotification {
+    pid: u32,
+    endpoint: u32,
+    waiting: bool,
+    outcome: Option<bool>,
+}
+
 pub struct NamedQueueService {
     queues: NamedMessageQueues,
     names: [Option<QueueId>; FILES],
     descriptors: [[Option<DescriptionId>; DESCRIPTORS]; MAX_TASKS],
     pending: [Option<Wait>; MAX_TASKS],
+    thread_notifications: [Option<ThreadNotification>; MAX_TASKS],
     arrived: [u64; MAX_TASKS],
     sequence: u64,
     priority: fn(u32) -> u32,
@@ -58,6 +67,7 @@ impl NamedQueueService {
         Self {
             queues: NamedMessageQueues::new(), names: [None; FILES],
             descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
+            thread_notifications: [None; MAX_TASKS],
             arrived: [0; MAX_TASKS], sequence: 0, priority: |mask| mask,
             bytes: [[0; IO_BUFFER_MAX]; MAX_TASKS],
             realtime, signal: |_, _| Err(crate::ENOSYS),
@@ -87,11 +97,15 @@ impl NamedQueueService {
     }
 
     pub(super) fn cancel(&mut self, caller: u32) -> bool {
-        let Some(slot) = task_slot(caller).filter(|&slot| {
-            self.pending[slot].is_some_and(|wait| wait.caller == caller)
-        }) else { return false };
-        self.clear_wait(slot);
-        true
+        let Some(slot) = task_slot(caller) else { return false; };
+        if self.pending[slot].is_some_and(|wait| wait.caller == caller) {
+            self.clear_wait(slot);
+            return true;
+        }
+        let Some(notification) = self.thread_notifications[slot].as_mut()
+            .filter(|notification| notification.endpoint == caller)
+        else { return false; };
+        core::mem::take(&mut notification.waiting)
     }
 
     pub(super) fn cancel_process(&mut self, pid: u32) -> u32 {
@@ -101,8 +115,20 @@ impl NamedQueueService {
                 self.clear_wait(slot);
                 removed |= 1 << slot;
             }
+            if self.thread_notifications[slot].is_some_and(|notification| notification.pid == pid) {
+                self.thread_notifications[slot] = None;
+            }
         }
         removed
+    }
+
+    pub(super) fn thread_exited(&mut self, caller: u32) {
+        if let Some(slot) = task_slot(caller).filter(|&slot| {
+            self.thread_notifications[slot].is_some_and(|notification| notification.endpoint == caller)
+        }) {
+            self.thread_notifications[slot] = None;
+            self.queues.remove_thread_notification(caller);
+        }
     }
 
     fn clear_wait(&mut self, slot: usize) {
@@ -112,9 +138,10 @@ impl NamedQueueService {
     }
 
     pub(super) fn close_all(&mut self, slot: usize, pid: u32) {
-        for id in self.descriptors[slot].iter_mut().filter_map(Option::take) {
-            let registration = self.queues.close_registration(id, pid).expect("live queue description");
-            Self::release_signal(self.signal, registration).expect("reserved queue signal");
+        for fd in 0..DESCRIPTORS {
+            if self.descriptors[slot][fd].is_some() {
+                self.close(slot, pid, fd as u32).expect("live queue description");
+            }
         }
     }
 
@@ -139,6 +166,9 @@ impl NamedQueueService {
                 Err(error) => Some(reply(Err(error))),
             };
         }
+        if header == MQ_NOTIFY && argument == 0 && value == MQ_NOTIFY_WAIT && capacity == 0 {
+            return self.wait_notification(pid, caller);
+        }
         let result = match header {
             MQ_OPEN | MQ_UNLINK if value == 0 => {
                 let mut bytes = [0; MQ_OPEN_HEADER + NAME_BYTES + 1];
@@ -154,7 +184,7 @@ impl NamedQueueService {
                 })
             }
             MQ_CLOSE if value == 0 && capacity == 0 => self.close(slot, pid, argument).map(|()| 0),
-            MQ_NOTIFY => self.notify(slot, pid, argument, value, capacity).map(|()| 0),
+            MQ_NOTIFY => self.notify(slot, pid, caller, argument, value, capacity).map(|()| 0),
             MQ_GETATTR | MQ_SETATTR if value == 0 => self.attributes(slot, caller, header, argument, capacity, read, write),
             _ => Err(EINVAL),
         };
@@ -221,34 +251,83 @@ impl NamedQueueService {
         let id = self.descriptor(slot, fd)?;
         let registration = self.queues.close_registration(id, pid)?;
         self.descriptors[slot][fd as usize] = None;
-        Self::release_signal(self.signal, registration)
+        self.release_registration(registration)
     }
 
-    fn notify(&mut self, slot: usize, pid: u32, fd: u32, number: u32, value: u32) -> Result<(), u32> {
+    fn notify(&mut self, slot: usize, pid: u32, caller: u32, fd: u32, number: u32, value: u32) -> Result<(), u32> {
         let id = self.descriptor(slot, fd)?;
         let event = match number {
             MQ_NOTIFY_REMOVE if value == 0 => None,
+            MQ_NOTIFY_THREAD if value == 0 => {
+                let endpoint_slot = task_slot(caller).ok_or(EINVAL)?;
+                if self.thread_notifications[endpoint_slot].is_some() {
+                    return Err(EBUSY);
+                }
+                self.queues.register(id, pid, Some(Event::None), Some(caller), || Ok(()))?;
+                self.thread_notifications[endpoint_slot] = Some(ThreadNotification {
+                    pid, endpoint: caller, waiting: false, outcome: None,
+                });
+                return Ok(());
+            }
             0 if value == 0 => Some(Event::None),
             number if dcpu32_os_abi::signal::signal_bit(number as i32).is_some() =>
                 Some(Event::Signal { number: number as i32, value }),
             _ => return Err(EINVAL),
         };
         let signal = self.signal;
-        let registration = self.queues.register(id, pid, event, || signal(pid, QueueSignal::Reserve))?;
-        Self::release_signal(signal, registration)
+        let registration = self.queues.register(id, pid, event, None, || signal(pid, QueueSignal::Reserve))?;
+        self.release_registration(registration)
     }
 
-    fn release_signal(signal: fn(u32, QueueSignal) -> Result<(), u32>, registration: Option<Notification>) -> Result<(), u32> {
-        if let Some(Notification { pid, event: Event::Signal { .. } }) = registration {
-            signal(pid, QueueSignal::Release).or_else(ignore_exited)?;
+    fn release_registration(&mut self, registration: Option<Registration>) -> Result<(), u32> {
+        if let Some(Registration { notification: Notification { pid, event }, thread, .. }) = registration {
+            if let Some(endpoint) = thread {
+                self.finish_thread_notification(pid, endpoint, false);
+            } else if matches!(event, Event::Signal { .. }) {
+                (self.signal)(pid, QueueSignal::Release).or_else(ignore_exited)?;
+            }
         }
         Ok(())
     }
 
+    fn finish_thread_notification(&mut self, pid: u32, endpoint: u32, delivered: bool) {
+        if let Some(notification) = task_slot(endpoint).and_then(|slot| self.thread_notifications[slot].as_mut())
+            .filter(|notification| notification.pid == pid && notification.endpoint == endpoint)
+        {
+            notification.outcome = Some(delivered);
+        }
+    }
+
+    fn wait_notification(&mut self, pid: u32, endpoint: u32) -> Option<Message> {
+        let Some(slot) = task_slot(endpoint) else { return Some(reply(Err(EINVAL))); };
+        let state = &mut self.thread_notifications[slot];
+        let Some(notification) = state.as_mut().filter(|notification| {
+            notification.pid == pid && notification.endpoint == endpoint
+        }) else { return Some(reply(Err(EINVAL))); };
+        if let Some(delivered) = notification.outcome {
+            *state = None;
+            return Some(reply(Ok(u32::from(delivered))));
+        }
+        notification.waiting = true;
+        None
+    }
+
+    pub(super) fn next_thread_notification(&mut self) -> Option<(u32, Message)> {
+        self.thread_notifications.iter_mut().find_map(|state| {
+            let notification = (*state).filter(|notification| notification.waiting)?;
+            let delivered = notification.outcome?;
+            *state = None;
+            Some((notification.endpoint, reply(Ok(u32::from(delivered)))))
+        })
+    }
+
     pub(super) fn deliver_notifications(&mut self) -> Result<(), u32> {
-        while let Some((notification, sender)) = self.queues.next_notification() {
-            if let Event::Signal { number, value } = notification.event {
-                (self.signal)(notification.pid, QueueSignal::Deliver {
+        while let Some((registration, sender)) = self.queues.next_notification() {
+            let Notification { pid, event } = registration.notification;
+            if let Some(endpoint) = registration.thread {
+                self.finish_thread_notification(pid, endpoint, true);
+            } else if let Event::Signal { number, value } = event {
+                (self.signal)(pid, QueueSignal::Deliver {
                     number, value, sender: sender.pid, uid: sender.uid,
                 }).or_else(ignore_exited)?;
             }
@@ -425,6 +504,33 @@ fn reply(result: Result<u32, u32>) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_notification_latches_delivery_and_authenticates_the_waiter() {
+        let mut service = NamedQueueService::new(|| Ok(0));
+        let id = service.queues.create(Limits::DEFAULT, Access::ReadWrite, false, |_| Ok(())).unwrap();
+        service.descriptors[0][0] = Some(id);
+        service.notify(0, 1, 3, 0, MQ_NOTIFY_THREAD, 0).unwrap();
+        service.queues.send_from(id, b"ready", 0, Sender { pid: 2, uid: 0 }, || Ok(())).unwrap();
+        service.deliver_notifications().unwrap();
+        assert_eq!(service.next_thread_notification(), None);
+        assert_eq!(service.wait_notification(2, 3), Some([EINVAL, 0, 0, 0]));
+        assert_eq!(service.wait_notification(1, 3 + MAX_TASKS as u32), Some([EINVAL, 0, 0, 0]));
+        assert_eq!(service.wait_notification(1, 3), Some([0, 1, 0, 0]));
+
+        service.notify(0, 1, 3, 0, MQ_NOTIFY_THREAD, 0).unwrap();
+        assert_eq!(service.wait_notification(1, 3), None);
+        assert!(service.cancel(3)); // Interrupt the wait, keeping its registration.
+        service.notify(0, 1, 1, 0, MQ_NOTIFY_REMOVE, 0).unwrap();
+        assert_eq!(service.next_thread_notification(), None);
+        assert_eq!(service.wait_notification(1, 3), Some([0, 0, 0, 0]));
+
+        service.notify(0, 1, 3, 0, MQ_NOTIFY_THREAD, 0).unwrap();
+        assert_eq!(service.wait_notification(1, 3), None);
+        service.close(0, 1, 0).unwrap();
+        assert_eq!(service.next_thread_notification(), Some((3, [0, 0, 0, 0])));
+        assert_eq!(service.next_thread_notification(), None);
+    }
 
     #[test]
     fn ready_waiters_use_current_priority_then_arrival_order() {

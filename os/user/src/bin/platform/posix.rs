@@ -375,6 +375,11 @@ pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool)
         if server.deliver_queue_notifications().is_err() {
             return 1;
         }
+        while let Some((caller, words)) = server.next_queue_notification_reply() {
+            if !reply_to_client(caller, words) {
+                return 1;
+            }
+        }
         while let Some((caller, words)) = server.next_poll_reply(put) {
             if !reply_to_client(caller, words) {
                 return 1;

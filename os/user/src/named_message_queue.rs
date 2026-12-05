@@ -85,10 +85,11 @@ struct Description {
     nonblocking: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Registration {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Registration {
     description: DescriptionId,
-    notification: Notification,
+    pub(crate) notification: Notification,
+    pub(crate) thread: Option<u32>,
 }
 
 struct Queue {
@@ -182,7 +183,7 @@ impl NamedMessageQueues {
         self.close_registration(id, pid).map(|_| ())
     }
 
-    pub(crate) fn close_registration(&mut self, id: DescriptionId, pid: u32) -> Result<Option<Notification>, u32> {
+    pub(crate) fn close_registration(&mut self, id: DescriptionId, pid: u32) -> Result<Option<Registration>, u32> {
         let index = self.description_index(id)?;
         let description = self.descriptions[index].as_mut().unwrap();
         let queue_index = description.queue;
@@ -191,7 +192,7 @@ impl NamedMessageQueues {
             registration.description == id && registration.notification.pid == pid)
         {
             queue.arrival = None;
-            queue.notification.take().map(|registration| registration.notification)
+            queue.notification.take()
         } else {
             None
         };
@@ -230,13 +231,13 @@ impl NamedMessageQueues {
     }
 
     pub fn notify(&mut self, id: DescriptionId, pid: u32, event: Option<Event>) -> Result<(), u32> {
-        self.register(id, pid, event, || Ok(())).map(|_| ())
+        self.register(id, pid, event, None, || Ok(())).map(|_| ())
     }
 
     pub(crate) fn register(
         &mut self, id: DescriptionId, pid: u32, event: Option<Event>,
-        reserve: impl FnOnce() -> Result<(), u32>,
-    ) -> Result<Option<Notification>, u32> {
+        thread: Option<u32>, reserve: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<Option<Registration>, u32> {
         let description = self.description(id)?;
         let queue = self.queues[description.queue].as_mut().unwrap();
         if let Some(event) = event {
@@ -246,10 +247,10 @@ impl NamedMessageQueues {
             if matches!(event, Event::Signal { .. }) {
                 reserve()?;
             }
-            queue.notification = Some(Registration { description: id, notification: Notification { pid, event } });
+            queue.notification = Some(Registration { description: id, notification: Notification { pid, event }, thread });
         } else if queue.notification.is_some_and(|registration| registration.notification.pid == pid) {
             queue.arrival = None;
-            return Ok(queue.notification.take().map(|registration| registration.notification));
+            return Ok(queue.notification.take());
         }
         Ok(None)
     }
@@ -357,12 +358,21 @@ impl NamedMessageQueues {
     }
 
     /// Resolve arrivals after all deferred readers have had a chance to take the message.
-    pub(crate) fn next_notification(&mut self) -> Option<(Notification, Sender)> {
+    pub(crate) fn next_notification(&mut self) -> Option<(Registration, Sender)> {
         self.queues.iter_mut().flatten().find_map(|queue| {
             let sender = queue.arrival.take()?;
             let registration = queue.notification.take().expect("registered queue arrival");
-            Some((registration.notification, sender))
+            Some((registration, sender))
         })
+    }
+
+    pub(crate) fn remove_thread_notification(&mut self, caller: u32) {
+        for queue in self.queues.iter_mut().flatten() {
+            if queue.notification.is_some_and(|registration| registration.thread == Some(caller)) {
+                queue.notification = None;
+                queue.arrival = None;
+            }
+        }
     }
 
     fn reserve_description(
@@ -503,7 +513,7 @@ mod tests {
         let (id, open) = create(&mut queues, Limits { messages: 1, message_bytes: 4 });
         let reader = queues.open(id, Access::Read, true).unwrap();
         let writer = queues.open(id, Access::Write, true).unwrap();
-        queues.register(reader, 5, Some(Event::None), || Ok(())).unwrap();
+        queues.register(reader, 5, Some(Event::None), None, || Ok(())).unwrap();
         assert_eq!(queues.send_from(reader, b"", 0, SENDER, || panic!()), Err(EBADF));
         assert_eq!(queues.receive_with_wait(writer, 4, false, |_, _| panic!()), Err(EBADF));
         assert_eq!(queues.send_from(open, b"large", 0, SENDER, || panic!()), Err(EMSGSIZE));
@@ -514,7 +524,7 @@ mod tests {
         assert_eq!(queues.send_from(writer, b"", 0, SENDER, || panic!()), Err(EAGAIN));
         assert_eq!(queues.receive_with_wait(reader, 2, false, |_, _| panic!()), Err(EMSGSIZE));
         assert_eq!(queues.receive_with_wait(reader, 4, true, |_, _| Err(EIO)), Err(EIO));
-        assert_eq!(queues.next_notification(), Some((Notification { pid: 5, event: Event::None }, SENDER)));
+        assert_eq!(queues.next_notification().map(|(registration, sender)| (registration.notification, sender)), Some((Notification { pid: 5, event: Event::None }, SENDER)));
         assert_eq!(queues.attributes(open).unwrap().queued, 1);
         assert_eq!(queues.receive_with_wait(reader, 4, false, |priority, bytes| {
             assert_eq!((priority, bytes), (1, &b"ok"[..]));
@@ -528,23 +538,23 @@ mod tests {
         let (id, open) = create(&mut queues, Limits { messages: 2, message_bytes: 8 });
         let reader = queues.open(id, Access::Read, false).unwrap();
         let event = Event::Signal { number: 10, value: 42 };
-        queues.register(reader, 5, Some(event), || Ok(())).unwrap();
-        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
+        queues.register(reader, 5, Some(event), None, || Ok(())).unwrap();
+        assert_eq!(queues.register(open, 6, Some(Event::None), None, || Ok(())), Err(EBUSY));
         assert_eq!(queues.receive_with_wait(reader, 8, false, |_, _| panic!()), Ok(Transfer::Blocked));
         assert_eq!(queues.send_from(open, b"a", 1, SENDER, || Ok(())), Ok(Transfer::Complete(())));
         assert_eq!(queues.receive_with_wait(reader, 8, true, |_, _| Ok(())), Ok(Transfer::Complete(1)));
         assert_eq!(queues.next_notification(), None);
         send(&mut queues, open, b"b", 1);
-        assert_eq!(queues.next_notification(), Some((Notification { pid: 5, event }, SENDER)));
-        queues.register(reader, 5, Some(event), || Ok(())).unwrap();
+        assert_eq!(queues.next_notification().map(|(registration, sender)| (registration.notification, sender)), Some((Notification { pid: 5, event }, SENDER)));
+        queues.register(reader, 5, Some(event), None, || Ok(())).unwrap();
         // Registering while nonempty does not send an immediate notification.
         send(&mut queues, open, b"c", 1);
-        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
+        assert_eq!(queues.register(open, 6, Some(Event::None), None, || Ok(())), Err(EBUSY));
         queues.inherit(reader).unwrap();
         queues.close(reader, 6).unwrap(); // Closing the inherited descriptor is not the owner's close.
-        assert_eq!(queues.register(open, 6, Some(Event::None), || Ok(())), Err(EBUSY));
+        assert_eq!(queues.register(open, 6, Some(Event::None), None, || Ok(())), Err(EBUSY));
         queues.close(reader, 5).unwrap();
-        queues.register(open, 6, Some(Event::None), || Ok(())).unwrap();
+        queues.register(open, 6, Some(Event::None), None, || Ok(())).unwrap();
     }
 
     #[test]

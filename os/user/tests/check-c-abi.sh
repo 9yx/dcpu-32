@@ -1061,7 +1061,7 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
     frontend=armv7-unknown-none-eabi
     # wasm32 emits byval arguments for datum and sigval, matching the DCPU-32 C ABI.
-    if [ "$name" = ndbm ] || [ "$name" = aio ]; then frontend=wasm32-unknown-unknown; fi
+    case "$name" in ndbm|aio|pthread-mq-notify) frontend=wasm32-unknown-unknown ;; esac
     # i386 Clang emits constrained operations for FENV_ACCESS. Code generation remains DCPU-32.
     if [ "$name" = fenv ]; then frontend=i386-unknown-none; fi
     "${CLANG:-$bindir/clang}" -target "$frontend" -ffreestanding -fno-builtin \

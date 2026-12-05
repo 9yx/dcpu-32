@@ -1,12 +1,14 @@
 //! Rust access to POSIX named message queues.
 pub use crate::named_message_queue::{Event as NotifyEvent, Limits, MESSAGE_BYTES_MAX, PRIORITY_MAX};
+use core::{ffi::c_void, ptr, sync::atomic::{compiler_fence, AtomicU32, Ordering}};
 use crate::{
-    client::restart_deferred, protocol::*,
+    client::restart_deferred, ffi::PthreadAttr, protocol::*,
+    signal::{sigprocmask, SigSet, SigValue, SIG_SETMASK},
     time::{to_micros, Timespec},
-    transport::{call, call_buffer, call_exchange_buffer, call_read_buffer},
-    EBADF, EINVAL, EIO, EMSGSIZE, ENAMETOOLONG,
+    transport::{call, call_buffer, call_exchange_buffer, call_read_buffer, invoke, word_call},
+    EAGAIN, EBADF, EINTR, EINVAL, EIO, EMSGSIZE, ENAMETOOLONG,
 };
-use dcpu32_os_abi::IO_BUFFER_MAX;
+use dcpu32_os_abi::{sync::{RELEASE_WORD, WAIT_WORD}, IO_BUFFER_MAX};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -52,6 +54,65 @@ pub fn mq_notify(fd: i32, event: Option<NotifyEvent>) -> Result<(), u32> {
         }
     };
     call([MQ_NOTIFY, fd as u32, number, value]).map(|_| ())
+}
+
+struct ThreadStart {
+    fd: i32,
+    function: extern "C" fn(SigValue),
+    value: SigValue,
+    mask: SigSet,
+    pending: AtomicU32,
+    error: AtomicU32,
+}
+
+/// Deliver one queue notification on a new detached thread.
+///
+/// # Safety
+/// The callback, data it references, and any caller-provided stack have to
+/// remain valid until delivery or until the notification thread has exited.
+pub unsafe fn mq_notify_thread(
+    fd: i32, function: extern "C" fn(SigValue), value: SigValue, attr: PthreadAttr,
+) -> Result<(), u32> {
+    let attributes = attr.for_notification()?;
+    // Keep signal handlers out of both threads until the worker has copied
+    // the request and acknowledged its registration.
+    let mask = sigprocmask(SIG_SETMASK, Some(u32::MAX))?;
+    let request = ThreadStart {
+        fd, function, value, mask, pending: AtomicU32::new(1), error: AtomicU32::new(0),
+    };
+    let result = unsafe { attributes.spawn(notify_thread, ptr::from_ref(&request).cast_mut().cast()) }
+        .and_then(|_| {
+            while request.pending.load(Ordering::Acquire) != 0 {
+                match word_call(&request.pending, WAIT_WORD, [1, 0, 0, 0]) {
+                    Ok(()) | Err(EAGAIN | EINTR) => (),
+                    Err(error) => panic!("wait for queue registration: {error}"),
+                }
+            }
+            match request.error.load(Ordering::Relaxed) {
+                0 => Ok(()),
+                error => Err(error),
+            }
+        });
+    sigprocmask(SIG_SETMASK, Some(mask))?;
+    result
+}
+
+unsafe extern "C" fn notify_thread(argument: *mut c_void) -> *mut c_void {
+    let request = unsafe { &*argument.cast::<ThreadStart>() };
+    let (fd, function, value, mask) = (request.fd, request.function, request.value, request.mask);
+    let status = call([MQ_NOTIFY, fd as u32, MQ_NOTIFY_THREAD, 0]);
+    request.error.store(status.as_ref().err().copied().unwrap_or(0), Ordering::Relaxed);
+    compiler_fence(Ordering::Release);
+    // The registering thread can release its stack after this trap.
+    let pending = request.pending.as_ptr() as u32;
+    assert_eq!(invoke(RELEASE_WORD, pending, [1, 0, 0, 0]).status, 0);
+    if status.is_ok() {
+        let delivered = restart_deferred(|| call([MQ_NOTIFY, 0, MQ_NOTIFY_WAIT, 0]));
+        if delivered == Ok(1) && sigprocmask(SIG_SETMASK, Some(mask)).is_ok() {
+            function(value);
+        }
+    }
+    ptr::null_mut()
 }
 
 pub fn mq_getattr(fd: i32) -> Result<MqAttr, u32> {

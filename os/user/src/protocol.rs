@@ -324,6 +324,8 @@ pub(crate) const PTY_GRANT: u32 = 1;
 pub(crate) const PTY_UNLOCK: u32 = 2;
 pub(crate) const LOG_RECORD_MAX: usize = 1024;
 pub(crate) const MQ_NOTIFY_REMOVE: u32 = u32::MAX;
+pub(crate) const MQ_NOTIFY_THREAD: u32 = u32::MAX - 1;
+pub(crate) const MQ_NOTIFY_WAIT: u32 = u32::MAX - 2;
 // Timed transfers pack the fd and value into one word, then carry
 // the absolute deadline in microseconds. The all-ones deadline means EINVAL
 // if the transfer would block.

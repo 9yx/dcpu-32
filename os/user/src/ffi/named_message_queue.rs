@@ -1,8 +1,8 @@
 use core::{ffi::{c_char, c_int, CStr}, ptr};
-use super::{failure, status_result, EFAULT};
+use super::{failure, status_result, PthreadAttr, EFAULT};
 use crate::{
     mqueue::{self as mq, Limits, MqAttr, NotifyEvent, MESSAGE_BYTES_MAX},
-    time::{SignalEvent, Timespec}, EINVAL, EMSGSIZE, EOPNOTSUPP, O_CREAT,
+    time::{SignalEvent, Timespec}, EINVAL, EMSGSIZE, O_CREAT,
 };
 use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD};
 
@@ -49,7 +49,14 @@ pub unsafe extern "C" fn mq_notify(fd: c_int, event: *const SignalEvent) -> c_in
                 number: unsafe { ptr::addr_of!((*event).sigev_signo).read_unaligned() },
                 value: unsafe { ptr::addr_of!((*event).sigev_value.sival_int).read_unaligned() } as u32,
             }),
-            SIGEV_THREAD => return failure(EOPNOTSUPP as c_int) as c_int,
+            SIGEV_THREAD => return status_result(unsafe {
+                let function = ptr::addr_of!((*event).sigev_notify_function).read_unaligned();
+                let Some(function) = function else { return failure(EINVAL as c_int) as c_int; };
+                let value = ptr::addr_of!((*event).sigev_value).read_unaligned();
+                let attr = ptr::addr_of!((*event).sigev_notify_attributes).read_unaligned().cast::<PthreadAttr>();
+                let attr = if attr.is_null() { PthreadAttr::default() } else { attr.read_unaligned() };
+                mq::mq_notify_thread(fd, function, value, attr)
+            }),
             _ => return failure(EINVAL as c_int) as c_int,
         }
     };
