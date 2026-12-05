@@ -317,23 +317,65 @@ fn localized_brackets_preserve_alternative_widths_and_capture_offsets() {
         ("^[[:alpha:][.ch.]]$", "ch", Some(0..2)),
         ("^[.]", "", None),
     ] {
-        let regex = Regex::compile_with_locale(pattern.as_bytes(), ERE, portable_class, collation).unwrap();
+        let regex = Regex::compile_with_locale(pattern.as_bytes(), ERE, portable_class, collation, true).unwrap();
         assert_eq!(regex.matcher().unwrap().find_longest(input.as_bytes(), options).unwrap(), expected, "{pattern:?} on {input:?}");
     }
-    let symbol = Regex::compile_with_locale(b"^[[.ch.]]$", ERE, portable_class, collation).unwrap();
+    let symbol = Regex::compile_with_locale(b"^[[.ch.]]$", ERE, portable_class, collation, true).unwrap();
     let ignore_case = MatchOptions { ignore_case: true, ..options };
     assert!(symbol.matcher().unwrap().is_match(b"CH", ignore_case).unwrap());
     assert!(!symbol.matcher().unwrap().is_match(b"c\0", options).unwrap());
 
-    let capture = CaptureRegex::compile_with_locale(b"([c[.ch.]])(h?)", ERE, portable_class, collation).unwrap();
+    let capture = CaptureRegex::compile_with_locale(b"([c[.ch.]])(h?)", ERE, portable_class, collation, true).unwrap();
     let mut output = [None, None, None];
     assert!(capture.matcher().unwrap().find_captures(b"ch", options, &mut output).unwrap());
     assert_eq!(output, [Some(0..2), Some(0..2), Some(2..2)]);
 
-    let backref = CaptureRegex::compile_with_locale(br"^\([[=c=]]\)\1$", Syntax::Basic, portable_class, collation).unwrap();
+    let backref = CaptureRegex::compile_with_locale(br"^\([[=c=]]\)\1$", Syntax::Basic, portable_class, collation, true).unwrap();
     assert!(backref.matcher().unwrap().find_captures(b"chch", options, &mut output).unwrap());
     assert_eq!(output, [Some(0..4), Some(0..2), None]);
 
-    assert!(matches!(Regex::compile_with_locale(b"[[.unknown.]]", ERE, portable_class, collation),
+    assert!(matches!(Regex::compile_with_locale(b"[[.unknown.]]", ERE, portable_class, collation, true),
         Err(CompileError::Syntax(error)) if error.kind == crate::regex::ErrorKind::CollatingElement));
+}
+
+#[test]
+fn utf8_atoms_consume_characters_and_preserve_byte_offsets() {
+    let utf8 = |pattern: &str, syntax| {
+        Regex::compile_with_locale(pattern.as_bytes(), syntax, crate::pattern::portable_class, None, true).unwrap()
+    };
+    let options = MatchOptions::default();
+    for (pattern, syntax, input, expected) in [
+        ("^.$", ERE, "🙂", true),
+        ("^..$", ERE, "🙂", false),
+        ("^.{2}$", ERE, "ä🙂", true),
+        ("^ä{2}$", ERE, "ää", true),
+        ("^ä{2}$", ERE, "ä", false),
+        (r"^ä\{2\}$", Syntax::Basic, "ää", true),
+        ("^猫+$", ERE, "猫猫", true),
+        ("^[猫ä]+$", ERE, "猫ä", true),
+        ("^[[.ä.]]$", ERE, "ä", true),
+        ("^[[=ä=]]$", ERE, "ä", true),
+        ("^[[=ä=]]$", ERE, "a", false),
+        ("^[^ä]$", ERE, "猫", true),
+        ("^[^ä]$", ERE, "ä", false),
+    ] {
+        let regex = utf8(pattern, syntax);
+        assert_eq!(regex.matcher().unwrap().is_match(input.as_bytes(), options).unwrap(), expected,
+                   "{pattern:?} on {input:?}");
+    }
+    let dot = utf8(".", ERE);
+    let mut matcher = dot.matcher().unwrap();
+    assert_eq!(matcher.find_longest(b"\x80\xc3\xa4", options).unwrap(), Some(1..3));
+    assert!(!matcher.is_match(b"\xf0\x9f", options).unwrap());
+    assert!(!matcher.is_match(b"\n", MatchOptions { newline_sensitive: true, ..options }).unwrap());
+    assert!(matches!(Regex::compile_with_locale(b"x\xc3", ERE, crate::pattern::portable_class, None, true),
+        Err(CompileError::Syntax(error)) if error.offset == 1 && error.kind == crate::regex::ErrorKind::Encoding));
+
+    let pattern = r"^\(.\)\1$";
+    let compiled = CaptureRegex::compile_with_locale(
+        pattern.as_bytes(), Syntax::Basic, crate::pattern::portable_class, None, true,
+    ).unwrap();
+    let mut captures = [None, None];
+    assert!(compiled.matcher().unwrap().find_captures("🙂🙂".as_bytes(), options, &mut captures).unwrap());
+    assert_eq!(captures, [Some(0..8), Some(0..4)]);
 }

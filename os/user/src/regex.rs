@@ -20,6 +20,7 @@ pub enum Syntax {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Token {
     Literal(u8),
+    Scalar(char),
     Any,
     Bracket(Bracket),
     Start,
@@ -34,6 +35,7 @@ pub enum Token {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
     Nul,
+    Encoding,
     Escape,
     Parenthesis,
     BackReference,
@@ -76,7 +78,7 @@ enum Tail {
 pub fn parse<E>(
     pattern: &[u8], syntax: Syntax, mut emit: impl FnMut(Token) -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
-    parse_with_brackets(pattern, syntax, &mut emit, |emit, token| emit(token), |emit, text, offset| {
+    parse_with_brackets(pattern, syntax, false, &mut emit, |emit, token| emit(token), |emit, text, offset| {
         let (bracket, length) = bracket::parse(text, crate::pattern::portable_class)
             .map_err(|kind| Error::Syntax(SyntaxError { offset, kind }))?;
         emit(Token::Bracket(bracket)).map_err(Error::Output)?;
@@ -85,7 +87,7 @@ pub fn parse<E>(
 }
 
 fn parse_with_brackets<E, S>(
-    pattern: &[u8], syntax: Syntax, state: &mut S,
+    pattern: &[u8], syntax: Syntax, utf8: bool, state: &mut S,
     mut emit: impl FnMut(&mut S, Token) -> Result<(), E>,
     mut bracket: impl FnMut(&mut S, &[u8], usize) -> Result<usize, Error<E>>,
 ) -> Result<usize, Error<E>> {
@@ -168,6 +170,13 @@ fn parse_with_brackets<E, S>(
                 let interval = interval(pattern, &mut at, quoted).map_err(|kind| invalid(offset, kind))?;
                 repetition(pattern, &mut at, syntax, tail, interval)
                     .map_err(|kind| invalid(offset, kind))?
+            }
+            _ if utf8 && !symbol.is_ascii() => {
+                let start = at - 1;
+                let (character, width) = crate::encoding::conversion::decode_utf8(&pattern[start..])
+                    .map_err(|_| invalid(start, ErrorKind::Encoding))?;
+                at = start + width;
+                Token::Scalar(character)
             }
             _ => Token::Literal(symbol),
         };

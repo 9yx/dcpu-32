@@ -120,6 +120,19 @@ pub fn locale_byte_class(name: &[u8]) -> Option<ByteClass> {
     }
 }
 
+/// Resolve a character class for regex atoms, which consume whole UTF-8 characters.
+pub fn locale_regex_class(name: &[u8]) -> Option<ByteClass> {
+    let profile = ctype_profile();
+    if let Some(record) = profile.classes {
+        ByteClass::installed(name, profile.charmap, record)
+    } else if profile.charmap == crate::encoding::Charmap::Utf8 {
+        let index = Class::NAMES.iter().position(|&property| property == name)?;
+        Some(ByteClass::utf8(CLASSES[index].1))
+    } else {
+        pattern::portable_class(name)
+    }
+}
+
 fn classify(wc: Wint, desc: Wctype, profile: &CtypeProfile) -> c_int {
     let Some(index) = desc.checked_sub(1).map(|index| index as usize) else { return 0; };
     if let Some(&(class, builtin)) = CLASSES.get(index) {

@@ -296,6 +296,11 @@ impl Iterator for Weights<'_> {
 }
 
 impl<'a> CollationRecord<'a> {
+    pub(crate) const UTF8_IDENTITY: Self = Self {
+        codeset: LocaleCodeset::UTF8, flags: &[], undefined: &[], entries: &[],
+        ranges: &[], contraction_offsets: &[], contractions: &[], expansions: &[],
+    };
+
     fn weights(self, raw: u16) -> Weights<'a> {
         if raw & EXPANSION == 0 {
             return Weights::One(u32::from(raw) << RANK_SHIFT);

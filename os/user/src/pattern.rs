@@ -251,6 +251,8 @@ pub struct ByteClass(ByteClassKind);
 enum ByteClassKind {
     Portable(fn(u8) -> bool),
     #[cfg(target_arch = "dcpu32")]
+    Utf8(fn(u32, bool) -> i32),
+    #[cfg(target_arch = "dcpu32")]
     Installed(Charmap, ClassRecord<'static>, Class),
     #[cfg(target_arch = "dcpu32")]
     Named(Charmap, NamedClass<'static>),
@@ -260,6 +262,8 @@ impl ByteClass {
     pub fn contains(self, byte: u8) -> bool {
         match self.0 {
             ByteClassKind::Portable(class) => class(byte),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Utf8(class) => byte.is_ascii() && class(u32::from(byte), false) != 0,
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Installed(map, record, class) =>
                 map.decode_byte(byte).is_some_and(|ch| record.contains(ch as u32, class)),
@@ -273,10 +277,17 @@ impl ByteClass {
         match self.0 {
             ByteClassKind::Portable(class) => u8::try_from(character as u32).is_ok_and(class),
             #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Utf8(class) => class(character as u32, !character.is_ascii()) != 0,
+            #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Installed(_, record, class) => record.contains(character as u32, class),
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Named(_, class) => class.contains(character as u32),
         }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn utf8(class: fn(u32, bool) -> i32) -> Self {
+        Self(ByteClassKind::Utf8(class))
     }
 
     #[cfg(target_arch = "dcpu32")]

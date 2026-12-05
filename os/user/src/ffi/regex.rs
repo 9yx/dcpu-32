@@ -55,7 +55,7 @@ pub struct RegexMatch {
 fn compile_code(error: CompileError) -> c_int {
     let CompileError::Syntax(error) = error else { return REG_ESPACE; };
     match error.kind {
-        ErrorKind::Nul | ErrorKind::Alternative => REG_BADPAT,
+        ErrorKind::Nul | ErrorKind::Encoding | ErrorKind::Alternative => REG_BADPAT,
         ErrorKind::Escape => REG_EESCAPE,
         ErrorKind::Parenthesis => REG_EPAREN,
         ErrorKind::BackReference => REG_ESUBREG,
@@ -80,10 +80,11 @@ pub unsafe extern "C" fn regcomp(result: *mut RegexResult, pattern: *const c_cha
         else { Syntax::Extended { minimal: flags & REG_MINIMAL != 0 } };
     let source = unsafe { CStr::from_ptr(pattern) }.to_bytes();
     let collation = super::pattern::installed_collation();
+    let utf8 = super::locale::charmap() == crate::encoding::Charmap::Utf8;
     let pattern = if flags & REG_NOSUB != 0 {
-        Regex::compile_with_locale(source, syntax, super::locale_byte_class, collation).map(Pattern::Test)
+        Regex::compile_with_locale(source, syntax, super::locale_regex_class, collation, utf8).map(Pattern::Test)
     } else {
-        CaptureRegex::compile_with_locale(source, syntax, super::locale_byte_class, collation).map(Pattern::Capture)
+        CaptureRegex::compile_with_locale(source, syntax, super::locale_regex_class, collation, utf8).map(Pattern::Capture)
     };
     let pattern = match pattern {
         Ok(pattern) => pattern,

@@ -17,6 +17,9 @@ LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[.ch.]]' /collation-words
 LOCPATH=/tmp LC_COLLATE=custom grep -Ex '(b|[[=a=]])' /collation-words
+LC_ALL=C.UTF-8 grep -Ex '.{2}' /utf8-regex
+LC_ALL=C.UTF-8 grep -Ex '\xc3\xa4{2}' /utf8-regex
+LC_ALL=C.UTF-8 grep -Ex '[[:alpha:]]' /utf8-regex
 localedef -i /collation-expansion /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
@@ -112,6 +115,10 @@ x
 y
 ch
 b
+\xc3\xa4
+\xc3\xa4\xc3\xa4
+\xc3\xa4\xf0\x9f\x99\x82
+\xc3\xa4\xc3\xa4
 \xc3\xa4
 a
 ba
@@ -244,6 +251,7 @@ with TemporaryDirectory() as temporary:
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
+        add("utf8-regex", b"\xc3\xa4\n\xc3\xa4\xc3\xa4\n\xc3\xa4\xf0\x9f\x99\x82\n")
         expansion = (b'LC_COLLATE\norder_start backward\n<a>\n<b>\n<U003B>\n<U0023>\n'
                      b'<x> "<a><b>"\n<y> ";#" # literal weights\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
         add("collation-expansion", expansion)

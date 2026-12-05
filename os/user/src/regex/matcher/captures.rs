@@ -18,14 +18,15 @@ impl CaptureRegex {
     pub fn compile_with_classes(
         pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup,
     ) -> Result<Self, CompileError> {
-        Self::compile_with_locale(pattern, syntax, classes, None)
+        Self::compile_with_locale(pattern, syntax, classes, None, false)
     }
 
     pub fn compile_with_locale(
         pattern: &[u8], syntax: Syntax, classes: crate::pattern::ClassLookup,
         collation: Option<crate::locale_data::collation::CollationRecord<'static>>,
+        utf8: bool,
     ) -> Result<Self, CompileError> {
-        compiler::compile_with_locale(pattern, syntax, true, classes, collation).map(Self)
+        compiler::compile_with_locale(pattern, syntax, true, classes, collation, utf8).map(Self)
     }
 
     pub fn capture_count(&self) -> usize {

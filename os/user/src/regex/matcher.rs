@@ -37,6 +37,7 @@ pub struct MatchOptions {
 enum Instruction {
     Literal(u8),
     Any,
+    Utf8Any(usize),
     Bracket(usize),
     Byte,
     Collating { index: usize, width: usize },
@@ -109,6 +110,12 @@ impl Regex {
                 self.brackets[index].matches(byte, options.ignore_case, options.newline_sensitive)
             }
             Instruction::Byte => byte != 0,
+            Instruction::Utf8Any(width) => {
+                let end = offset + 1;
+                crate::encoding::conversion::decode_utf8(&input[end - width..end])
+                    .is_ok_and(|(ch, length)| length == width && ch != '\0'
+                        && (!options.newline_sensitive || ch != '\n'))
+            }
             Instruction::Collating { index, width } => {
                 let end = offset + 1;
                 self.matches_collating(index, &input[end - width..end], options)
