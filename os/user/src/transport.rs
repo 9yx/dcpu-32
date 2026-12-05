@@ -418,7 +418,7 @@ pub fn reply_with_uids(caller: u32, [real, effective, saved]: [u32; 3]) -> bool 
 /// Publish the caller's complete process identity and finish its POSIX call.
 pub fn reply_with_credentials(caller: u32, ids: dcpu32_os_abi::process::CredentialIds) -> bool {
     let bytes = ids.encode();
-    invoke(dcpu32_os_abi::process::REPLY_CREDENTIALS, caller, [bytes.as_ptr() as u32, 0, 0, 0]).status == 0
+    invoke(dcpu32_os_abi::process::REPLY_CREDENTIALS, caller, [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0]).status == 0
 }
 
 pub fn exit(status: i32) -> ! {

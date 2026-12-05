@@ -23,6 +23,15 @@ pub const PROC_MAP_FILE: u32 = 256;
 pub const UNSHARE_CALLER_PID: u32 = 258;
 /// POSIX service: choose the active PID namespace of generation-tagged process B for caller A's future children. C is the target's saved GID from POSIX.
 pub const SETNS_CALLER_PID: u32 = 259;
+/// Procfs leases a PID namespace across the lifetime of an open 9P fid.
+pub const PROC_PID_NAMESPACE: u32 = 260;
+pub const SETNS_CALLER_PID_FILE: u32 = 261;
+pub mod pid_namespace_file {
+    pub const LOOKUP: u32 = 0;
+    pub const OPEN: u32 = 1;
+    pub const CLOSE: u32 = 2;
+}
+
 /// POSIX service: A identifies its blocked caller. B marks GID lanes by bit,
 /// C/D/X carry three IDs. By default the reply contains namespace IDs.
 pub const CALLER_TRANSLATE_IDS: u32 = 257;
@@ -209,11 +218,11 @@ pub fn command_name(bytes: &[u8]) -> CommandName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CredentialIds {
     pub user: [u32; 3],
-    pub group: [u32; 2],
+    pub group: [u32; 3],
 }
 
 impl CredentialIds {
-    pub const BYTES: usize = 20;
+    pub const BYTES: usize = 24;
 
     pub fn encode(self) -> [u8; Self::BYTES] {
         let mut bytes = [0; Self::BYTES];
@@ -225,7 +234,7 @@ impl CredentialIds {
 
     pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
         let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        Self { user: [word(0), word(4), word(8)], group: [word(12), word(16)] }
+        Self { user: [word(0), word(4), word(8)], group: [word(12), word(16), word(20)] }
     }
 }
 

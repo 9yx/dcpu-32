@@ -115,7 +115,8 @@ impl Kernel {
         let tasks = self.tasks[..self.slot_end].iter().filter(|task| task.state != State::Dead)
             .map(|task| task.user_namespace);
         let files = self.map_files.iter().filter(|file| file.open).flat_map(|file| [file.target, file.opener.namespace]);
-        for mut slot in tasks.chain(files) {
+        let pid_owners = self.pid_namespace_files.iter().filter(|file| file.pinned()).map(|file| file.owner);
+        for mut slot in tasks.chain(files).chain(pid_owners) {
             while used & (1 << slot) == 0 {
                 used |= 1 << slot;
                 slot = self.user_namespaces[slot as usize].parent;
@@ -184,17 +185,22 @@ impl Kernel {
         Authority::from_task(&self.tasks[caller]).capable(&self.user_namespaces, namespace, bit)
     }
 
-    pub(super) fn may_read_pidfd_namespaces(&self, caller: usize, target: usize, saved_gid: u32) -> bool {
+    pub(super) fn may_read_namespace(&self, caller: usize, target: usize, saved_gid: u32, filesystem: bool) -> bool {
         let reader = &self.tasks[caller];
         let task = &self.tasks[target];
         if reader.process_id == task.process_id || self.capable_in(caller, task.user_namespace, cap::SYS_PTRACE) {
             return true;
         }
         let ids = task.user_ids;
+        let (uid, gid, caps) = if filesystem {
+            (reader.user_ids.effective, reader.group_ids[1], reader.sets().effective)
+        } else {
+            (reader.user_ids.real, reader.group_ids[0], reader.sets().permitted)
+        };
         reader.user_namespace == task.user_namespace
-            && [ids.real, ids.effective, ids.saved] == [reader.user_ids.real; 3]
-            && task.group_ids == [reader.group_ids[0]; 2] && saved_gid == reader.group_ids[0]
-            && task.sets().permitted & !reader.sets().permitted == 0
+            && [ids.real, ids.effective, ids.saved] == [uid; 3]
+            && [task.group_ids[0], task.group_ids[1], saved_gid] == [gid; 3]
+            && task.sets().permitted & !caps == 0
     }
 
     fn open_map_file(&mut self, viewer: usize, endpoint: u32, kind: u32) -> Result<u32, u32> {

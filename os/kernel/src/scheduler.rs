@@ -197,7 +197,7 @@ struct Task {
     filter: Option<u8>,
     no_new_privs: bool,
     capabilities: Option<capability::Sets>,
-    group_ids: [u32; 2],
+    group_ids: [u32; 3],
     cpu_times: CpuTimes,
     thread_cpu_us: u64,
     address_limit: [u32; 2],
@@ -237,7 +237,7 @@ impl Task {
         filter: None,
         no_new_privs: false,
         capabilities: None,
-        group_ids: [0; 2],
+        group_ids: [0; 3],
         cpu_times: CpuTimes::ZERO,
         thread_cpu_us: 0,
         address_limit: [dcpu32_os_abi::RLIM_INFINITY; 2],
@@ -352,6 +352,7 @@ pub struct Kernel {
     tasks: [Task; MAX_TASKS],
     user_namespaces: [user_namespace::UserNamespace; MAX_TASKS],
     map_files: [user_namespace::MapFile; MAX_TASKS],
+    pid_namespace_files: [pid_namespace::NamespaceFile; MAX_TASKS],
     retired_jobs: [(u32, pid_namespace::PidPath); 2 * MAX_TASKS],
     arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
@@ -402,6 +403,7 @@ impl Kernel {
             tasks: [Task::EMPTY; MAX_TASKS],
             user_namespaces: [user_namespace::UserNamespace::ROOT; MAX_TASKS],
             map_files: [user_namespace::MapFile::EMPTY; MAX_TASKS],
+            pid_namespace_files: [pid_namespace::NamespaceFile::EMPTY; MAX_TASKS],
             retired_jobs: [(0, pid_namespace::PidPath::ROOT); 2 * MAX_TASKS],
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
@@ -629,6 +631,7 @@ impl Kernel {
     fn terminate_process(&mut self, dead: usize, status: ChildStatus) {
         if dead == ARCHIVE_SLOT && self.is_service(dead) {
             self.map_files.fill(user_namespace::MapFile::EMPTY);
+            self.pid_namespace_files.fill(pid_namespace::NamespaceFile::EMPTY);
         }
         let process = self.tasks[dead].process_id;
         let linked_jobs = self.linked_stopped_groups();
@@ -1339,7 +1342,7 @@ impl Kernel {
         })
     }
 
-    fn publish_credentials(&mut self, slot: usize, user: UserIds, group: [u32; 2]) {
+    fn publish_credentials(&mut self, slot: usize, user: UserIds, group: [u32; 3]) {
         let process = self.tasks[slot].process_id;
         for task in &mut self.tasks[..self.slot_end] {
             if task.process_id == process && task.alive() {
@@ -1361,16 +1364,23 @@ impl Kernel {
     }
 
     fn reply_with_credentials(
-        &mut self, pid: u32, address: u32,
+        &mut self, pid: u32, address: u32, size: u32,
         transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
     ) {
         let Some(slot) = self.credential_reply_owner(pid) else {
             self.tasks[SERVER].error(EINVAL);
             return;
         };
-        let mut bytes = [0; process_abi::CredentialIds::BYTES];
+        // Older POSIX services send five IDs and zero in C. An unknown saved GID
+        // cannot authorize procfs access through a credential match.
+        let mut bytes = [0xff; process_abi::CredentialIds::BYTES];
+        let size = match size as usize {
+            0 => 20,
+            process_abi::CredentialIds::BYTES => bytes.len(),
+            _ => return self.tasks[SERVER].error(EINVAL),
+        };
         if let Err(errno) = transfer(BufferOperation::ReadUser {
-            root: self.tasks[SERVER].frame.root, address, output: &mut bytes,
+            root: self.tasks[SERVER].frame.root, address, output: &mut bytes[..size],
         }) {
             return self.tasks[SERVER].error(errno);
         }
@@ -1891,7 +1901,7 @@ impl Kernel {
             }
             (REPLY_UIDS, SERVER) => self.reply_with_uids(frame.regs[A], frame.payload()),
             (process_abi::REPLY_CREDENTIALS, SERVER) => {
-                self.reply_with_credentials(frame.regs[A], frame.regs[B], &mut transfer)
+                self.reply_with_credentials(frame.regs[A], frame.regs[B], frame.regs[C], &mut transfer)
             }
             (TTY_FOREGROUND, SERVER) => self.terminal_foreground(frame.regs[B]),
             (dcpu32_os_abi::terminal::CONTROL, SERVER) => self.terminal_control(frame.payload()),
@@ -1911,6 +1921,9 @@ impl Kernel {
                 self.cancellation_call(caller, frame.regs[B], frame.regs[A]);
             }
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
+            (process_abi::PROC_PID_NAMESPACE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 =>
+                self.proc_pid_namespace(caller, frame.regs[A], frame.regs[B]),
+            (process_abi::SETNS_CALLER_PID_FILE, SERVER) => self.setns_caller_pid_file(frame.regs[B]),
             (process_abi::SETNS_CALLER_PID, SERVER) => self.setns_caller_pid_namespace(frame.regs[B], frame.regs[C]),
             (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_pid_namespace(),
             (FORK_CALLER, SERVER) => self.fork_caller(copy, &mut transfer),
@@ -2413,7 +2426,7 @@ mod tests {
         kernel.tasks[CLIENT].user_ids = uid;
         kernel.tasks[ARCHIVE_SLOT].user_ids = uid;
         kernel.tasks[3].user_ids = uid;
-        kernel.tasks[3].group_ids = [7, 8];
+        kernel.tasks[3].group_ids = [7, 8, 8];
         kernel.tasks[3].nice = 9;
         kernel.tasks[3].started_us = 1_000;
         kernel.clock_elapsed = 2_000;
@@ -3990,6 +4003,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_credential_reply_reads_five_ids_and_marks_the_saved_gid_unknown() {
+        let mut kernel = boot();
+        let owner = kernel.tasks[CLIENT].pid;
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        kernel.current = SERVER;
+        let mut frame = kernel.tasks[SERVER].frame;
+        frame.complete(process_abi::REPLY_CREDENTIALS, owner, [0x6000, 0, 0, 0]);
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::ReadUser { output, .. } = op else { unreachable!() };
+            assert_eq!(output.len(), 20);
+            for (dst, id) in output.chunks_exact_mut(4).zip([11u32, 12, 13, 14, 15]) {
+                dst.copy_from_slice(&id.to_le_bytes());
+            }
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].group_ids, [14, 15, u32::MAX]);
+    }
+
+    #[test]
+    fn proc_pid_namespace_pins_last_until_the_last_fid_is_closed() {
+        use process_abi::pid_namespace_file::{OPEN, CLOSE};
+        let mut kernel = boot_four_with_archive(true);
+        let (init, endpoint) = fork_with_pid_flags(&mut kernel, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let viewer = kernel.tasks[CLIENT].pid;
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [17, 0, 0x60000, 128]);
+        run(&mut kernel, ARCHIVE_SLOT, 2, 0, [0; 4]);
+        for _ in 0..2 {
+            run(&mut kernel, ARCHIVE_SLOT, process_abi::PROC_PID_NAMESPACE, OPEN, [endpoint, 0, 0, 0]);
+            assert_eq!(kernel.tasks[ARCHIVE_SLOT].frame.regs[B], endpoint);
+        }
+        run(&mut kernel, ARCHIVE_SLOT, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
+        run(&mut kernel, init, 0, 0, [0; 4]);
+        run(&mut kernel, ARCHIVE_SLOT, process_abi::PROC_PID_NAMESPACE, CLOSE, [endpoint, 0, 0, 0]);
+        run(&mut kernel, SERVER, process_abi::SETNS_CALLER_PID_FILE, viewer, [endpoint, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        assert!(kernel.tasks[CLIENT].children_pid_namespace == pid_namespace::Children::WithInit(endpoint));
+        run(&mut kernel, ARCHIVE_SLOT, process_abi::PROC_PID_NAMESPACE, CLOSE, [endpoint, 0, 0, 0]);
+        run(&mut kernel, SERVER, process_abi::SETNS_CALLER_PID_FILE, viewer, [endpoint, 0, 0, 0]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+    }
+
+    #[test]
     fn pidfd_setns_checks_namespace_owner_and_retains_the_selection_on_error() {
         let mut kernel = boot();
         let both = process_abi::FORK_NEW_PID_NAMESPACE | process_abi::FORK_NEW_USER_NAMESPACE;
@@ -4287,16 +4345,16 @@ mod tests {
         run(&mut k, SERVER, RECEIVE_EVENT, 0, [0; 4]);
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
-        frame.complete(process_abi::REPLY_CREDENTIALS, endpoint, [0x6000, 0, 0, 0]);
+        frame.complete(process_abi::REPLY_CREDENTIALS, endpoint, [0x6000, process_abi::CredentialIds::BYTES as u32, 0, 0]);
         k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
             let BufferOperation::ReadUser { output, .. } = op else { unreachable!() };
             output.copy_from_slice(&process_abi::CredentialIds {
-                user: [1000; 3], group: [41, 42],
+                user: [1000; 3], group: [41, 42, 43],
             }.encode());
             Ok(())
         });
         for slot in [CLIENT, sibling] {
-            assert_eq!(k.tasks[slot].group_ids, [41, 42]);
+            assert_eq!(k.tasks[slot].group_ids, [41, 42, 43]);
             run(&mut k, slot, KILL, target, [0; 4]);
             assert_eq!(k.tasks[slot].frame.payload()[0], EPERM);
         }
@@ -4306,11 +4364,11 @@ mod tests {
         for slot in [CLIENT, sibling] {
             let ids = k.tasks[slot].user_ids;
             assert_eq!([ids.real, ids.effective, ids.saved], [2000, 2001, 2002]);
-            assert_eq!(k.tasks[slot].group_ids, [41, 42]);
+            assert_eq!(k.tasks[slot].group_ids, [41, 42, 43]);
         }
         let ids = k.tasks[3].user_ids;
         assert_eq!([ids.real, ids.effective, ids.saved], [0; 3]);
-        assert_eq!(k.tasks[3].group_ids, [0; 2]);
+        assert_eq!(k.tasks[3].group_ids, [0; 3]);
     }
 
     #[test]
@@ -5114,18 +5172,18 @@ mod tests {
         assert_eq!(k.tasks[SERVER].frame.regs[B], EINVAL);
         k.current = SERVER;
         let mut frame = k.tasks[SERVER].frame;
-        frame.complete(process_abi::REPLY_CREDENTIALS, pid, [0x6000, 0, 0, 0]);
+        frame.complete(process_abi::REPLY_CREDENTIALS, pid, [0x6000, process_abi::CredentialIds::BYTES as u32, 0, 0]);
         k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| Err(EFAULT));
         assert_eq!(k.tasks[SERVER].frame.regs[B], EFAULT);
         assert_eq!(k.tasks[child].state, State::AwaitingReply);
-        assert_eq!((k.tasks[child].user_ids.effective, k.tasks[child].group_ids), (0, [0, 0]));
+        assert_eq!((k.tasks[child].user_ids.effective, k.tasks[child].group_ids), (0, [0; 3]));
         assert_eq!(k.tasks[child].command, [b'o'; NAME_BYTES]);
         k.current = SERVER;
         k.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |operation| {
             let BufferOperation::ReadUser { root, address, output } = operation else { unreachable!() };
             assert_eq!((root, address), (0x3000, 0x6000));
             output.copy_from_slice(&process_abi::CredentialIds {
-                user: [0, 2001, 2001], group: [42, 2002],
+                user: [0, 2001, 2001], group: [42, 2002, 2002],
             }.encode());
             Ok(())
         });
@@ -5139,8 +5197,8 @@ mod tests {
         );
         assert_eq!(k.tasks[grandchild].parent, pid);
         assert_eq!(process.command, NEW_IMAGE.command);
-        assert_eq!((process.user_ids.effective, process.group_ids), (2001, [42, 2002]));
-        assert_eq!(k.tasks[grandchild].group_ids, [0, 0]);
+        assert_eq!((process.user_ids.effective, process.group_ids), (2001, [42, 2002, 2002]));
+        assert_eq!(k.tasks[grandchild].group_ids, [0; 3]);
         assert_eq!(k.tasks[grandchild].command, [b'o'; NAME_BYTES]);
         assert_eq!(
             (process.frame.pc, process.frame.root),

@@ -246,7 +246,7 @@ impl<D: BlockDevice> Server<'_, D> {
             let net = if arg & CLONE_NEWNET != 0 { Some(self.free_network_group()?) } else { None };
             let mount_group = if arg & CLONE_NEWNS != 0 { Some(self.fs.mounts.copy_group(tid, &self.files)?) } else { None };
             if arg & CLONE_NEWPID != 0 {
-                (self.select_pid_namespace)(tid, None)?;
+                (self.select_pid_namespace)(tid, PidNamespaceSelection::New)?;
             }
             if let Some(mount_group) = mount_group {
                 self.fs.mounts.assign(tid, pid, mount_group);
@@ -262,6 +262,16 @@ impl<D: BlockDevice> Server<'_, D> {
                 self.unshare_fds(tid, pid);
             }
             return Ok(0);
+        }
+        if op == UTS_SETNS && matches!(request[2], 0 | CLONE_NEWPID) {
+            if let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(arg)? {
+                if let Node::Remote(stat, Some(_)) = self.files.file_ref(index).node {
+                    if let Some(namespace) = crate::ninep::proc_pid_namespace(stat) {
+                        (self.select_pid_namespace)(tid, PidNamespaceSelection::File(namespace))?;
+                        return Ok(0);
+                    }
+                }
+            }
         }
         if !(op == UTS_SETNS && request[2] == CLONE_NEWPID) && !self.may_administer_uts(tid, slot) {
             return Err(EPERM);
@@ -314,7 +324,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     self.require_private_fs(tid, pid)?;
                 }
                 if flags & CLONE_NEWPID != 0 {
-                    (self.select_pid_namespace)(tid, Some((target, owner.credentials.group.values()[2])))?;
+                    (self.select_pid_namespace)(tid, PidNamespaceSelection::Process { endpoint: target, saved_gid: owner.credentials.group.values()[2] })?;
                 }
                 if flags & CLONE_NEWNS != 0 {
                     self.fs.mounts.assign(tid, pid, self.fs.mounts.group(target));

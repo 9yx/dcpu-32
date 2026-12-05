@@ -218,6 +218,12 @@ impl TaskTransfer {
     }
 }
 
+pub enum PidNamespaceSelection {
+    New,
+    Process { endpoint: u32, saved_gid: u32 },
+    File(u32),
+}
+
 /// Descriptors and working directories belong to the process.
 /// Multipart transfers belong to the authenticated task.
 pub struct Server<'a, D: BlockDevice = NoDisk> {
@@ -278,7 +284,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     file_caps: Option<crate::credentials::FileCaps>,
     identity_check: fn(u32, u32, bool, u32) -> bool,
-    select_pid_namespace: fn(u32, Option<(u32, u32)>) -> Result<(), u32>,
+    select_pid_namespace: fn(u32, PidNamespaceSelection) -> Result<(), u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     may_exec_setid: fn(u32, u32, u32) -> bool,
 }
@@ -517,7 +523,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub const fn with_pid_namespace(mut self, select: fn(u32, Option<(u32, u32)>) -> Result<(), u32>) -> Self {
+    pub const fn with_pid_namespace(mut self, select: fn(u32, PidNamespaceSelection) -> Result<(), u32>) -> Self {
         self.select_pid_namespace = select;
         self
     }

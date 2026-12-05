@@ -51,6 +51,11 @@ pub(crate) fn proc_net_owner(stat: crate::stat::Stat, link: bool) -> Option<u32>
     proc_namespace_owner(stat, tag, mode)
 }
 
+pub(crate) fn proc_pid_namespace(stat: crate::stat::Stat) -> Option<u32> {
+    (stat.st_dev == boot::PROC_DEVICE && stat.st_mode & crate::stat::S_IFMT == crate::stat::S_IFREG
+        && stat.st_ino & !u64::from(u32::MAX) == boot::PID_NAMESPACE_INODE).then_some(stat.st_ino as u32)
+}
+
 pub(crate) fn proc_uts_owner(stat: crate::stat::Stat, link:bool) -> Option<u32> {
     let (tag, mode) = if link {(1<<39,crate::stat::S_IFLNK)} else {(1<<40,crate::stat::S_IFREG)};
     proc_namespace_owner(stat, tag, mode)

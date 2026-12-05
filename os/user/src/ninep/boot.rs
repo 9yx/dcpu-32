@@ -19,7 +19,7 @@ pub(super) fn proc_map_inode(path: u64) -> bool { path >> 48 == (PROC_QID | (1 <
 pub(super) const fn cgroup_inode(path:u64)->bool{path>>40==cgroup::CGROUP_QID>>40}
 mod proc;
 pub use proc::ProcMapFile;
-pub(super) use proc::{PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
+pub(super) use proc::{PID_NAMESPACE_INODE, PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
 use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
 
 const SYS_COOKIE:u64=(1<<62)+1;
@@ -112,9 +112,9 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
         map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
         id_map: fn(u32, crate::process::IdMapOp<'_>) -> Result<[u32; 3], u32>,
-        viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
+        pid_namespace: fn(u32, u32) -> Result<u32, u32>, viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
-        self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, id_map, viewer, memory }));
+        self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, id_map, pid_namespace, viewer, memory }));
         self.case_insensitive = case_insensitive;
         self
     }

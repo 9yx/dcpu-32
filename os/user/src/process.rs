@@ -26,6 +26,12 @@ pub fn caller_translate_ids(tid: u32, groups: u32, [a, b, c]: [u32; 3]) -> Resul
     if reply.status == 0 { Ok([a, b, c]) } else { Err(a) }
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub fn proc_pid_namespace(op: u32, id: u32) -> Result<u32, u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_PID_NAMESPACE, op, [id, 0, 0, 0]);
+    if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
 pub enum IdMapOp<'a> {
     Open(u32),
     Read(u32),

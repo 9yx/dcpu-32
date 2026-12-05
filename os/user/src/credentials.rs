@@ -100,7 +100,7 @@ impl Credentials {
     pub(crate) fn ids(&self) -> dcpu32_os_abi::process::CredentialIds {
         dcpu32_os_abi::process::CredentialIds {
             user: self.user.values(),
-            group: [self.group.real, self.group.effective],
+            group: self.group.values(),
         }
     }
 

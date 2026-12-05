@@ -154,6 +154,12 @@ fn future_pid_namespace() {
     write(1, b"Linux unshare PID ok\n").unwrap();
 }
 
+fn pid_namespace_path(pid: i32, buffer: &mut [u8; 40]) -> &[u8] {
+    let len = unsafe { dcpu32_user::ffi::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"/proc/%d/ns/pid".as_ptr(), pid) };
+    assert!(len > 0 && (len as usize) < buffer.len());
+    &buffer[..len as usize]
+}
+
 fn pidfd_namespace_for_children() {
     use dcpu32_user::{exit, fork, getpid, getppid, pipe, read, EINVAL, ESRCH};
     use dcpu32_user::linux_process::CLONE_NEWPID;
@@ -187,6 +193,8 @@ fn pidfd_namespace_for_children() {
             caps[0].effective &= !(1 << SYS_PTRACE);
             assert_eq!(capset(&mut header, caps.as_ptr()), 0);
             assert_eq!(setns(target, CLONE_NEWPID), Err(dcpu32_user::EPERM));
+            let mut path = [0; 40];
+            assert_eq!(dcpu32_user::open(pid_namespace_path(init, &mut path), dcpu32_user::O_RDONLY), Err(dcpu32_user::EPERM));
             assert_eq!(capset(&mut header, saved.as_ptr()), 0);
             setns(target, CLONE_NEWPID).unwrap();
             let joined = fork().unwrap();
@@ -207,6 +215,50 @@ fn pidfd_namespace_for_children() {
     assert_eq!(waitpid(creator, 0), Ok((creator, 0)));
     for fd in [original, receive, release] { close(fd).unwrap(); }
     write(1, b"Linux pidfd setns PID ok\n").unwrap();
+}
+
+fn pid_namespace_file() {
+    use dcpu32_user::{exit, fork, getpid, open, pipe, read, readlink, EINVAL, ENOMEM, O_RDONLY};
+    use dcpu32_user::linux_process::CLONE_NEWPID;
+    let controller = fork().unwrap();
+    if controller == 0 {
+        let own = open(b"/proc/self/ns/pid", O_RDONLY).unwrap();
+        let (receive, release) = pipe().unwrap();
+        unshare(CLONE_NEWPID).unwrap();
+        let init = fork().unwrap();
+        if init == 0 {
+            assert_eq!(getpid(), Ok(1));
+            assert_eq!(setns(own, 0), Err(EINVAL));
+            assert_eq!(read(receive, &mut [0]), Ok(1));
+            exit(0);
+        }
+        let mut buffer = [0; 40];
+        let path = pid_namespace_path(init, &mut buffer);
+        let mut link = [0; 32];
+        let n = readlink(path, &mut link).unwrap();
+        let fd = open(path, O_RDONLY).unwrap();
+        let inode = dcpu32_user::fstat(fd).unwrap().st_ino;
+        assert!(link[..n].starts_with(b"pid:["));
+        assert_eq!(core::str::from_utf8(&link[5..n-1]).unwrap().parse::<u64>(), Ok(inode));
+        assert_ne!(inode, dcpu32_user::fstat(own).unwrap().st_ino);
+        setns(own, 0).unwrap();
+        setns(fd, CLONE_NEWPID).unwrap();
+        let second = fork().unwrap();
+        if second == 0 { assert_eq!(getpid(), Ok(2)); exit(0); }
+        assert_eq!(waitpid(second, 0), Ok((second, 0)));
+        let duplicate = dup(fd).unwrap();
+        close(fd).unwrap();
+        write(release, b"x").unwrap();
+        assert_eq!(waitpid(init, 0), Ok((init, 0)));
+        setns(own, 0).unwrap();
+        assert_eq!(dcpu32_user::fstat(duplicate).unwrap().st_ino, inode);
+        setns(duplicate, 0).unwrap();
+        close(duplicate).unwrap();
+        assert_eq!(fork(), Err(ENOMEM));
+        exit(0);
+    }
+    assert_eq!(waitpid(controller, 0), Ok((controller, 0)));
+    write(1, b"Linux proc PID namespace file ok\n").unwrap();
 }
 
 fn private_user_namespace() {
@@ -407,6 +459,7 @@ fn pivot_mount_tree() {
 }
 
 fn run() -> i32 {
+    pid_namespace_file();
     pidfd_namespace_for_children();
     private_user_namespace();
     pivot_mount_tree();

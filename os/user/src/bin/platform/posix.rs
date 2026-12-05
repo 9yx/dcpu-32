@@ -200,10 +200,12 @@ pub const fn service<'a, D: BlockDevice>(
             dcpu32_os_abi::process_control::CALLER_MAY_EXEC_SETID, [tid, uid, gid, 0],
         ) == Ok(1))
         .with_pid_namespace(|tid, target| {
-            use dcpu32_os_abi::process::{SETNS_CALLER_PID, UNSHARE_CALLER_PID};
+            use dcpu32_os_abi::process::{SETNS_CALLER_PID, SETNS_CALLER_PID_FILE, UNSHARE_CALLER_PID};
+            use dcpu32_user::server::PidNamespaceSelection::*;
             let (op, words) = match target {
-                Some((endpoint, saved_gid)) => (SETNS_CALLER_PID, [endpoint, saved_gid, 0, 0]),
-                None => (UNSHARE_CALLER_PID, [0; 4]),
+                Process { endpoint, saved_gid } => (SETNS_CALLER_PID, [endpoint, saved_gid, 0, 0]),
+                New => (UNSHARE_CALLER_PID, [0; 4]),
+                File(namespace) => (SETNS_CALLER_PID_FILE, [namespace, 0, 0, 0]),
             };
             let reply = unsafe { dcpu32_guest::syscall(op, tid, words) };
             if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
