@@ -1,5 +1,7 @@
 #include <curses.h>
 #include <stdlib.h>
+#include <string.h>
+#include <term.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -10,7 +12,36 @@ static void check(int condition) {
     }
 }
 
+static void check_terminfo(void) {
+    int status;
+    check(setenv("TERM", "vt510-test", 1) == 0);
+    check(setenv("TERMINFO", "/usr/share/terminfo", 1) == 0);
+    check(setupterm(NULL, 1, &status) == OK && status == 1);
+    TERMINAL *file = cur_term;
+    check(file != NULL && tigetflag("am") == 1 && tigetflag("bw") == 0);
+    check(tigetnum("cols") == 93 && tigetnum("colors") == -1);
+    check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
+    const char *clear = tigetstr("clear");
+    check(clear != NULL && clear != (char *)-1 && strcmp(clear, "fixture clear") == 0);
+    check(tigetstr("cup") == NULL && tigetstr("cols") == (char *)-1);
+
+    check(setupterm("v-invalid", 1, &status) == ERR && status == 0);
+    check(cur_term == file && strcmp(tigetstr("clear"), "fixture clear") == 0);
+    check(setupterm("../vt510-test", 1, &status) == ERR && status == 0);
+    check(setupterm("term-wide", 1, &status) == OK && status == 1);
+    TERMINAL *wide = cur_term;
+    check(wide != file && tigetnum("colors") == 65536);
+    check(set_curterm(file) == wide);
+    check(del_curterm(wide) == OK && cur_term == file);
+    check(del_curterm(file) == OK && cur_term == NULL);
+
+    check(setupterm("vt510", 1, &status) == OK && status == 1);
+    check(tigetnum("cols") == 80 && strcmp(tigetstr("smkx"), "\033[?1h\033=") == 0);
+    check(del_curterm(cur_term) == OK);
+}
+
 void _start(void) {
+    check_terminfo();
     struct termios before, during, after;
     check(tcgetattr(0, &before) == 0);
     WINDOW *main_window = initscr();

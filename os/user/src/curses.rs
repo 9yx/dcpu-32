@@ -5,6 +5,7 @@
 mod tty;
 mod screen;
 mod input;
+pub mod terminfo;
 
 #[cfg(target_arch = "dcpu32")]
 pub use tty::*;

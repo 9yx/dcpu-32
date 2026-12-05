@@ -1,0 +1,279 @@
+use core::{ffi::{c_char, c_int, CStr}, mem::size_of, ptr, slice};
+
+use crate::{
+    client::read_uncancellable,
+    ffi::{calloc, free, malloc, secure_getenv},
+    stat::{S_IFMT, S_IFREG},
+    EINTR, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY, PATH_MAX,
+};
+
+use super::{entry::{Layout, MAX_ENTRY}, names};
+
+const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
+
+struct FileEntry {
+    bytes: *mut u8,
+    size: usize,
+    layout: Layout,
+}
+
+impl FileEntry {
+    fn bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.bytes, self.size) }
+    }
+}
+
+impl Drop for FileEntry {
+    fn drop(&mut self) {
+        unsafe { free(self.bytes.cast()) };
+    }
+}
+
+pub struct Terminal {
+    file: Option<FileEntry>,
+}
+
+impl Terminal {
+    fn flag(&self, code: &[u8], index: usize) -> bool {
+        self.file.as_ref().map_or(code == b"am", |file| file.layout.flag(file.bytes(), index))
+    }
+
+    fn number(&self, code: &[u8], index: usize) -> Option<i32> {
+        match &self.file {
+            Some(file) => file.layout.number(file.bytes(), index),
+            None => match code {
+                b"cols" => Some(80),
+                b"lines" => Some(24),
+                b"it" => Some(8),
+                _ => None,
+            },
+        }
+    }
+
+    fn string(&self, code: &[u8], index: usize) -> Option<&[u8]> {
+        match &self.file {
+            Some(file) => file.layout.string(file.bytes(), index),
+            None => Some(match code {
+                b"clear" => b"\x1b[H\x1b[2J\0",
+                b"cup" => b"\x1b[%i%p1%d;%p2%dH\0",
+                b"el" => b"\x1b[K\0",
+                b"home" => b"\x1b[H\0",
+                b"smkx" => b"\x1b[?1h\x1b=\0",
+                b"rmkx" => b"\x1b[?1l\x1b>\0",
+                b"sgr0" => b"\x1b[0m\0",
+                b"bold" => b"\x1b[1m\0",
+                b"rev" => b"\x1b[7m\0",
+                b"smul" => b"\x1b[4m\0",
+                b"rmul" => b"\x1b[24m\0",
+                b"kcuu1" => b"\x1bOA\0",
+                b"kcud1" => b"\x1bOB\0",
+                b"kcuf1" => b"\x1bOC\0",
+                b"kcub1" => b"\x1bOD\0",
+                b"khome" => b"\x1b[1~\0",
+                b"kich1" => b"\x1b[2~\0",
+                b"kdch1" => b"\x1b[3~\0",
+                b"kend" => b"\x1b[4~\0",
+                b"kpp" => b"\x1b[5~\0",
+                b"knp" => b"\x1b[6~\0",
+                _ => return None,
+            }),
+        }
+    }
+}
+
+// As with the Curses screen, callers serialize changes to the current terminal.
+#[no_mangle]
+pub static mut cur_term: *mut Terminal = ptr::null_mut();
+
+unsafe fn environment(name: &CStr) -> Option<&'static [u8]> {
+    let value = unsafe { secure_getenv(name.as_ptr()) };
+    (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_bytes())
+}
+
+fn terminal_name(name: &[u8]) -> bool {
+    name.first().is_some_and(u8::is_ascii_alphanumeric) && name.len() < 128
+        && name.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'_' | b'.'))
+}
+
+fn load_file(path: &[u8]) -> Option<FileEntry> {
+    let fd = crate::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY).ok()?;
+    let result = read_entry(fd);
+    let _ = crate::close(fd);
+    result
+}
+
+fn read_entry(fd: c_int) -> Option<FileEntry> {
+    let stat = crate::fstat(fd).ok()?;
+    let size = usize::try_from(stat.st_size).ok()?;
+    if stat.st_mode & S_IFMT != S_IFREG || !(12..=MAX_ENTRY).contains(&size) {
+        return None;
+    }
+    let bytes = calloc(size, 1).cast::<u8>();
+    if bytes.is_null() {
+        return None;
+    }
+    let buffer = unsafe { slice::from_raw_parts_mut(bytes, size) };
+    if let Some(layout) = fill(fd, buffer).and_then(|()| Layout::parse(buffer)) {
+        return Some(FileEntry { bytes, size, layout });
+    }
+    unsafe { free(bytes.cast()) };
+    None
+}
+
+fn fill(fd: c_int, mut bytes: &mut [u8]) -> Option<()> {
+    while !bytes.is_empty() {
+        match read_uncancellable(fd, bytes) {
+            Ok(0) => return None,
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(EINTR) => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+fn in_directory(directory: &[u8], name: &[u8]) -> Option<FileEntry> {
+    if directory.is_empty() {
+        return None;
+    }
+    let mut path = [0; PATH_MAX - 1];
+    let begin = directory.len();
+    let hex = b"0123456789abcdef";
+    let first = name[0];
+    let encoded = [hex[usize::from(first >> 4)], hex[usize::from(first & 15)]];
+    for component in [&name[..1], &encoded[..]] {
+        let start = begin.checked_add(component.len() + 2)?;
+        let end = start.checked_add(name.len())?;
+        let path = path.get_mut(..end)?;
+        path[..begin].copy_from_slice(directory);
+        path[begin] = b'/';
+        path[begin + 1..start - 1].copy_from_slice(component);
+        path[start - 1] = b'/';
+        path[start..].copy_from_slice(name);
+        if let Some(entry) = load_file(path) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+unsafe fn find(name: &[u8]) -> Result<Terminal, c_int> {
+    let override_dir = unsafe { environment(c"TERMINFO") }.filter(|dir| !dir.is_empty());
+    let home = unsafe { environment(c"HOME") };
+    let mut local = [0; PATH_MAX - 1];
+    let home_dir = home.and_then(|home| {
+        let suffix = b"/.terminfo";
+        let local = local.get_mut(..home.len().checked_add(suffix.len())?)?;
+        local[..home.len()].copy_from_slice(home);
+        local[home.len()..].copy_from_slice(suffix);
+        Some(&*local)
+    });
+    let overrides = unsafe { environment(c"TERMINFO_DIRS") }.unwrap_or(b"");
+    let directories = override_dir.into_iter()
+        .chain(home_dir)
+        .chain(overrides.split(|&byte| byte == b':').map(|dir| if dir.is_empty() { SYSTEM_DIRECTORY } else { dir }))
+        .chain([SYSTEM_DIRECTORY, b"/lib/terminfo".as_slice()]);
+    let mut database_exists = false;
+    for directory in directories {
+        if let Some(file) = in_directory(directory, name) {
+            let terminal = Terminal { file: Some(file) };
+            if terminal.flag(b"hc", 7) {
+                return Err(1);
+            }
+            if terminal.flag(b"gn", 6) {
+                return Err(0);
+            }
+            return Ok(terminal);
+        }
+        database_exists |= crate::stat(directory).is_ok_and(|stat| {
+            stat.st_mode & S_IFMT == crate::stat::S_IFDIR
+        });
+    }
+    if name == b"vt510" {
+        return Ok(Terminal { file: None });
+    }
+    Err(if database_exists { 0 } else { -1 })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setupterm(term: *const c_char, _filedes: c_int, errret: *mut c_int) -> c_int {
+    let term = if term.is_null() {
+        unsafe { environment(c"TERM") }.unwrap_or(b"vt510")
+    } else {
+        unsafe { CStr::from_ptr(term) }.to_bytes()
+    };
+    let result = if terminal_name(term) { unsafe { find(term) } } else { Err(0) };
+    let result = result.and_then(|terminal| {
+        let address = malloc(size_of::<Terminal>()).cast::<Terminal>();
+        if address.is_null() {
+            return Err(-1);
+        }
+        unsafe {
+            address.write(terminal);
+            cur_term = address;
+        }
+        Ok(())
+    });
+    if let Some(errret) = unsafe { errret.as_mut() } {
+        *errret = result.err().unwrap_or(1);
+    } else if result.is_err() {
+        let _ = crate::write(2, b"setupterm: terminal description unavailable\n");
+        crate::exit(1);
+    }
+    if result.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn set_curterm(terminal: *mut Terminal) -> *mut Terminal {
+    unsafe { ptr::replace(ptr::addr_of_mut!(cur_term), terminal) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn del_curterm(terminal: *mut Terminal) -> c_int {
+    if terminal.is_null() {
+        return -1;
+    }
+    unsafe {
+        if terminal == cur_term {
+            cur_term = ptr::null_mut();
+        }
+        ptr::drop_in_place(terminal);
+        free(terminal.cast());
+    }
+    0
+}
+
+unsafe fn lookup(code: *const c_char, names: &[&[u8]]) -> Option<(&'static [u8], usize)> {
+    if code.is_null() {
+        return None;
+    }
+    let code = unsafe { CStr::from_ptr(code) }.to_bytes();
+    Some((code, names.iter().position(|&name| name == code)?))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tigetflag(code: *const c_char) -> c_int {
+    let Some((code, index)) = (unsafe { lookup(code, names::FLAGS) }) else {
+        return -1;
+    };
+    unsafe { cur_term.as_ref() }.map_or(-1, |term| c_int::from(term.flag(code, index)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tigetnum(code: *const c_char) -> c_int {
+    let Some((code, index)) = (unsafe { lookup(code, names::NUMBERS) }) else {
+        return -2;
+    };
+    unsafe { cur_term.as_ref() }.map_or(-2, |term| term.number(code, index).unwrap_or(-1))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tigetstr(code: *const c_char) -> *mut c_char {
+    let Some((code, index)) = (unsafe { lookup(code, names::STRINGS) }) else {
+        return usize::MAX as *mut c_char;
+    };
+    let Some(term) = (unsafe { cur_term.as_ref() }) else {
+        return usize::MAX as *mut c_char;
+    };
+    term.string(code, index).map_or(ptr::null_mut(), |bytes| bytes.as_ptr().cast_mut().cast())
+}

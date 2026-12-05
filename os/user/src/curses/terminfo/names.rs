@@ -1,0 +1,62 @@
+// Capability identifiers in the compiled terminfo ABI order (ncurses term(5)).
+// https://invisible-island.net/ncurses/man/term.5.html
+
+pub const FLAGS: &[&[u8]] = &[
+    b"bw", b"am", b"xsb", b"xhp", b"xenl", b"eo", b"gn", b"hc", b"km", b"hs", b"in", b"da",
+    b"db", b"mir", b"msgr", b"os", b"eslok", b"xt", b"hz", b"ul", b"xon", b"nxon", b"mc5i",
+    b"chts", b"nrrmc", b"npc", b"ndscr", b"ccc", b"bce", b"hls", b"xhpa", b"crxm", b"daisy",
+    b"xvpa", b"sam", b"cpix", b"lpix", b"OTbs", b"OTns", b"OTnc", b"OTMT", b"OTNL", b"OTpt",
+    b"OTxr",
+];
+
+pub const NUMBERS: &[&[u8]] = &[
+    b"cols", b"it", b"lines", b"lm", b"xmc", b"pb", b"vt", b"wsl", b"nlab", b"lh", b"lw",
+    b"ma", b"wnum", b"colors", b"pairs", b"ncv", b"bufsz", b"spinv", b"spinh", b"maddr",
+    b"mjump", b"mcs", b"mls", b"npins", b"orc", b"orl", b"orhi", b"orvi", b"cps", b"widcs",
+    b"btns", b"bitwin", b"bitype", b"OTug", b"OTdC", b"OTdN", b"OTdB", b"OTdT", b"OTkn",
+];
+
+pub const STRINGS: &[&[u8]] = &[
+    b"cbt", b"bel", b"cr", b"csr", b"tbc", b"clear", b"el", b"ed", b"hpa", b"cmdch", b"cup",
+    b"cud1", b"home", b"civis", b"cub1", b"mrcup", b"cnorm", b"cuf1", b"ll", b"cuu1", b"cvvis",
+    b"dch1", b"dl1", b"dsl", b"hd", b"smacs", b"blink", b"bold", b"smcup", b"smdc", b"dim",
+    b"smir", b"invis", b"prot", b"rev", b"smso", b"smul", b"ech", b"rmacs", b"sgr0", b"rmcup",
+    b"rmdc", b"rmir", b"rmso", b"rmul", b"flash", b"ff", b"fsl", b"is1", b"is2", b"is3", b"if",
+    b"ich1", b"il1", b"ip", b"kbs", b"ktbc", b"kclr", b"kctab", b"kdch1", b"kdl1", b"kcud1",
+    b"krmir", b"kel", b"ked", b"kf0", b"kf1", b"kf10", b"kf2", b"kf3", b"kf4", b"kf5", b"kf6",
+    b"kf7", b"kf8", b"kf9", b"khome", b"kich1", b"kil1", b"kcub1", b"kll", b"knp", b"kpp",
+    b"kcuf1", b"kind", b"kri", b"khts", b"kcuu1", b"rmkx", b"smkx", b"lf0", b"lf1", b"lf10",
+    b"lf2", b"lf3", b"lf4", b"lf5", b"lf6", b"lf7", b"lf8", b"lf9", b"rmm", b"smm", b"nel",
+    b"pad", b"dch", b"dl", b"cud", b"ich", b"indn", b"il", b"cub", b"cuf", b"rin", b"cuu",
+    b"pfkey", b"pfloc", b"pfx", b"mc0", b"mc4", b"mc5", b"rep", b"rs1", b"rs2", b"rs3", b"rf",
+    b"rc", b"vpa", b"sc", b"ind", b"ri", b"sgr", b"hts", b"wind", b"ht", b"tsl", b"uc", b"hu",
+    b"iprog", b"ka1", b"ka3", b"kb2", b"kc1", b"kc3", b"mc5p", b"rmp", b"acsc", b"pln",
+    b"kcbt", b"smxon", b"rmxon", b"smam", b"rmam", b"xonc", b"xoffc", b"enacs", b"smln",
+    b"rmln", b"kbeg", b"kcan", b"kclo", b"kcmd", b"kcpy", b"kcrt", b"kend", b"kent", b"kext",
+    b"kfnd", b"khlp", b"kmrk", b"kmsg", b"kmov", b"knxt", b"kopn", b"kopt", b"kprv", b"kprt",
+    b"krdo", b"kref", b"krfr", b"krpl", b"krst", b"kres", b"ksav", b"kspd", b"kund", b"kBEG",
+    b"kCAN", b"kCMD", b"kCPY", b"kCRT", b"kDC", b"kDL", b"kslt", b"kEND", b"kEOL", b"kEXT",
+    b"kFND", b"kHLP", b"kHOM", b"kIC", b"kLFT", b"kMSG", b"kMOV", b"kNXT", b"kOPT", b"kPRV",
+    b"kPRT", b"kRDO", b"kRPL", b"kRIT", b"kRES", b"kSAV", b"kSPD", b"kUND", b"rfi", b"kf11",
+    b"kf12", b"kf13", b"kf14", b"kf15", b"kf16", b"kf17", b"kf18", b"kf19", b"kf20", b"kf21",
+    b"kf22", b"kf23", b"kf24", b"kf25", b"kf26", b"kf27", b"kf28", b"kf29", b"kf30", b"kf31",
+    b"kf32", b"kf33", b"kf34", b"kf35", b"kf36", b"kf37", b"kf38", b"kf39", b"kf40", b"kf41",
+    b"kf42", b"kf43", b"kf44", b"kf45", b"kf46", b"kf47", b"kf48", b"kf49", b"kf50", b"kf51",
+    b"kf52", b"kf53", b"kf54", b"kf55", b"kf56", b"kf57", b"kf58", b"kf59", b"kf60", b"kf61",
+    b"kf62", b"kf63", b"el1", b"mgc", b"smgl", b"smgr", b"fln", b"sclk", b"dclk", b"rmclk",
+    b"cwin", b"wingo", b"hup", b"dial", b"qdial", b"tone", b"pulse", b"hook", b"pause",
+    b"wait", b"u0", b"u1", b"u2", b"u3", b"u4", b"u5", b"u6", b"u7", b"u8", b"u9", b"op",
+    b"oc", b"initc", b"initp", b"scp", b"setf", b"setb", b"cpi", b"lpi", b"chr", b"cvr",
+    b"defc", b"swidm", b"sdrfq", b"sitm", b"slm", b"smicm", b"snlq", b"snrmq", b"sshm",
+    b"ssubm", b"ssupm", b"sum", b"rwidm", b"ritm", b"rlm", b"rmicm", b"rshm", b"rsubm",
+    b"rsupm", b"rum", b"mhpa", b"mcud1", b"mcub1", b"mcuf1", b"mvpa", b"mcuu1", b"porder",
+    b"mcud", b"mcub", b"mcuf", b"mcuu", b"scs", b"smgb", b"smgbp", b"smglp", b"smgrp", b"smgt",
+    b"smgtp", b"sbim", b"scsd", b"rbim", b"rcsd", b"subcs", b"supcs", b"docr", b"zerom",
+    b"csnm", b"kmous", b"minfo", b"reqmp", b"getm", b"setaf", b"setab", b"pfxl", b"devt",
+    b"csin", b"s0ds", b"s1ds", b"s2ds", b"s3ds", b"smglr", b"smgtb", b"birep", b"binel",
+    b"bicr", b"colornm", b"defbi", b"endbi", b"setcolor", b"slines", b"dispc", b"smpch",
+    b"rmpch", b"smsc", b"rmsc", b"pctrm", b"scesc", b"scesa", b"ehhlm", b"elhlm", b"elohlm",
+    b"erhlm", b"ethlm", b"evhlm", b"sgr1", b"slength", b"OTi2", b"OTrs", b"OTnl", b"OTbc",
+    b"OTko", b"OTma", b"OTG2", b"OTG3", b"OTG1", b"OTG4", b"OTGR", b"OTGL", b"OTGU", b"OTGD",
+    b"OTGH", b"OTGV", b"OTGC", b"meml", b"memu", b"box1",
+];

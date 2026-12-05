@@ -1,7 +1,11 @@
 """Exercise the Curses C ABI through the guest POSIX console."""
+from io import BytesIO
+from pathlib import Path
 import select
+import struct
 import subprocess
 import sys
+import tarfile
 import time
 
 
@@ -15,10 +19,36 @@ def wait_for(process, output, marker):
         output.extend(data)
 
 
+def create_archive(path):
+    directory = "usr/share/terminfo"
+    names = b"vt510-test|Curses test entry\0"
+    strings = b"fixture clear\0"
+    header = struct.pack("<6h", 0o432, len(names), 2, 1, 6, len(strings))
+    prefix = header + names + b"\0\x01"
+    prefix += bytes(len(prefix) % 2)
+    legacy = prefix + struct.pack("<7h", 93, -1, -1, -1, -1, -1, 0) + strings
+    invalid = prefix + struct.pack("<7h", 93, -1, -1, -1, -1, -1, len(strings)) + strings
+    names = b"term-wide|Wide number entry\0"
+    wide = struct.pack("<6h", 0o1036, len(names), 0, 14, 0, 0) + names
+    wide += bytes(len(wide) % 2)
+    wide += struct.pack("<14i", *([-1] * 13), 65536)
+    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for folder in ("usr", "usr/share", directory, f"{directory}/v", f"{directory}/74"):
+            entry = tarfile.TarInfo(folder)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        for file, data in [("v/vt510-test", legacy), ("v/v-invalid", invalid), ("74/term-wide", wide)]:
+            entry = tarfile.TarInfo(f"{directory}/{file}")
+            entry.size, entry.mode = len(data), 0o644
+            archive.addfile(entry, BytesIO(data))
+
+
 emulator, *images = sys.argv[1:]
 for image in images:
+    archive = Path(image).with_suffix(".ustar")
+    create_archive(archive)
     with subprocess.Popen(
-        [emulator, "run", image, "35000000", "--ram-mib", "16", "--console"],
+        [emulator, "run", image, "35000000", "--ram-mib", "16", "--console", "--disk-ro", archive],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
@@ -41,4 +71,4 @@ for image in images:
             if process.poll() is None:
                 process.kill()
                 process.wait()
-print("Guest Curses handled windows, VT510 keypad, Escape and termios")
+print("Guest Curses loaded terminfo over 9P and handled windows, VT510 keypad, Escape and termios")
