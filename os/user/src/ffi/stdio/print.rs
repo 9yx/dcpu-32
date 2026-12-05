@@ -4,12 +4,13 @@ use core::{ffi::{c_char, c_int, c_void, VaList}, ptr, slice};
 use crate::{
     format::Output,
     printf::{self, Argument, Kind},
-    EBADF, EINVAL, F_GETFL, O_ACCMODE, O_RDWR, O_WRONLY,
+    EBADF, EILSEQ, EINVAL, F_GETFL, O_ACCMODE, O_RDWR, O_WRONLY,
 };
 
 use super::{c_string, report, with_oriented_file, write_bytes, Buffering, File, Orientation, EOF, WRITE};
 use crate::ffi::{allocation::grow_buffer, multibyte::Wchar, wide_strings::wcslen};
 use super::wide::write_wide;
+use super::super::locale::uses_utf8;
 
 unsafe fn argument(args: &mut VaList<'_>, kind: Kind) -> Argument {
     use Argument::{Address, Integer};
@@ -34,14 +35,14 @@ unsafe fn render(
     format: *const c_char, args: &mut VaList<'_>, out: &mut impl Output<Error = u32>,
 ) -> Result<c_int, u32> {
     let format = unsafe { c_string(format) }?;
-    unsafe { printf::format(format, |kind| argument(args, kind), out) }
+    unsafe { printf::format(format, uses_utf8(), |kind| argument(args, kind), out) }
 }
 
 pub(in crate::ffi) unsafe fn render_syslog(
     format: *const c_char, args: &mut VaList<'_>, error: &[u8], out: &mut impl Output<Error = u32>,
 ) -> Result<(), u32> {
     let format = unsafe { c_string(format) }?;
-    unsafe { printf::format_syslog(format, |kind| argument(args, kind), error, out) }.map(|_| ())
+    unsafe { printf::format_syslog(format, uses_utf8(), |kind| argument(args, kind), error, out) }.map(|_| ())
 }
 
 unsafe fn to_file(
@@ -52,7 +53,11 @@ unsafe fn to_file(
         return Err(EBADF);
     }
     let mut out = |bytes: &[u8]| write_bytes(file, index, bytes).map(|_| ()).map_err(|(_, error)| error);
-    unsafe { render(format, args, &mut out) }
+    unsafe { render(format, args, &mut out) }.inspect_err(|&error| {
+        if error == EILSEQ {
+            file.state.error = true;
+        }
+    })
 }
 
 unsafe fn stream(
@@ -248,7 +253,7 @@ unsafe fn render_wide(
         return Err(EINVAL);
     }
     let format = unsafe { slice::from_raw_parts(format, wcslen(format)) };
-    unsafe { printf::format_wide(format, |kind| argument(args, kind), out) }
+    unsafe { printf::format_wide(format, uses_utf8(), |kind| argument(args, kind), out) }
 }
 
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {

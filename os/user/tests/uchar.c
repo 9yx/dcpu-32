@@ -156,6 +156,65 @@ static void check_utf8_classes(void) {
     freelocale(utf8);
 }
 
+static void check_utf8_printf(void) {
+    char bytes[32];
+    wchar_t wide[16];
+    const wchar_t two[] = L"\x20ac\x1f980";
+    const char euro[] = "\xe2\x82\xac";
+    const char both[] = "\xe2\x82\xac\xf0\x9f\xa6\x80";
+    int count = -1;
+    if (setlocale(LC_CTYPE, "C.UTF-8") == NULL ||
+        snprintf(bytes, sizeof(bytes), "%5lc|%8.6ls%n", (wint_t)0x20ac, two, &count) != 14 ||
+        count != 14 || strcmp(bytes, "  \xe2\x82\xac|     \xe2\x82\xac") != 0 ||
+        snprintf(NULL, 0, "%ls", two) != 7 ||
+        snprintf(bytes, sizeof(bytes), "%.2ls|%.3ls|%.7ls", two, two, two) != 12 ||
+        strcmp(bytes, "|\xe2\x82\xac|\xe2\x82\xac\xf0\x9f\xa6\x80") != 0)
+        _Exit(119);
+
+    const char unterminated[] = { '\xe2', '\x82', '\xac' };
+    if (swprintf(wide, 16, L"%4.1s|%s%n", unterminated, both, &count) != 7 ||
+        count != 7 || wcscmp(wide, L"   \x20ac|\x20ac\x1f980") != 0 ||
+        swprintf(wide, 16, L"%lc/%c", (wint_t)0x1f980, 'x') != 3 ||
+        wcscmp(wide, L"\x1f980/x") != 0) _Exit(120);
+
+    errno = 0;
+    if (snprintf(bytes, sizeof(bytes), "%lc", (wint_t)0xd800) >= 0 || errno != EILSEQ)
+        _Exit(121);
+    errno = 0;
+    if (swprintf(wide, 16, L"%s", "\xe2\x82") >= 0 || errno != EILSEQ)
+        _Exit(122);
+    errno = 0;
+    if (swprintf(wide, 16, L"%c", 0xe2) >= 0 || errno != EILSEQ)
+        _Exit(123);
+
+    wchar_t many[34];
+    char encoded[133];
+    for (size_t i = 0; i < 33; ++i) many[i] = 0x1f980;
+    many[33] = 0;
+    if (snprintf(encoded, sizeof(encoded), "%ls", many) != 132 ||
+        swprintf(many, 34, L"%s", encoded) != 33 || many[32] != 0x1f980 ||
+        many[33] != 0 || snprintf(bytes, sizeof(bytes), "%.0ls", L"\xd800") != 0 ||
+        swprintf(wide, 16, L"%.0s", "\xff") != 0) _Exit(128);
+
+    FILE *stream = tmpfile();
+    if (stream == NULL || fprintf(stream, "%4.3ls", two) != 4 ||
+        fflush(stream) != 0 || ftell(stream) != 4) _Exit(124);
+    errno = 0;
+    if (fprintf(stream, "%lc", (wint_t)0xd800) >= 0 || errno != EILSEQ ||
+        !ferror(stream) || fclose(stream) != 0) _Exit(129);
+
+    if (setlocale(LC_CTYPE, "C") == NULL) _Exit(125);
+    stream = fmemopen(bytes, sizeof(bytes), "w");
+    if (stream == NULL || fwide(stream, 1) <= 0 ||
+        setlocale(LC_CTYPE, "C.UTF-8") == NULL ||
+        fwprintf(stream, L"%s", "\xc3\xa9") != 1 || fclose(stream) != 0 ||
+        (unsigned char)bytes[0] != 0xe9) _Exit(126);
+    if (setlocale(LC_CTYPE, "C") == NULL ||
+        snprintf(bytes, sizeof(bytes), "%lc", (wint_t)0xe9) != 1 ||
+        (unsigned char)bytes[0] != 0xe9 || swprintf(wide, 16, L"%.1s", euro) != 1 ||
+        wide[0] != 0xe2 || wide[1] != 0) _Exit(127);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -197,6 +256,7 @@ void _start(void) {
     check_utf8();
     check_utf8_streams();
     check_utf8_classes();
+    check_utf8_printf();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }
