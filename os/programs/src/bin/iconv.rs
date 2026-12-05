@@ -7,7 +7,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    encoding::conversion::{supported_names, Converter},
+    encoding::conversion::{supported_names, Converter, REPLACEMENT_MAX},
     ffi::{locale_name_from_environment, nl_langinfo, setlocale, CODESET, LC_CTYPE},
     read, E2BIG, EINTR, EINVAL, PIPE_BUF,
 };
@@ -129,7 +129,7 @@ fn convert_stream(
         };
         if count == 0 {
             if pending != 0 {
-                let mut replacement = [0; 6];
+                let mut replacement = [0; REPLACEMENT_MAX];
                 emit(converter.incomplete_replacement(&mut replacement))?;
             }
             return Ok(altered || pending != 0);

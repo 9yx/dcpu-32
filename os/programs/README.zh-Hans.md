@@ -115,7 +115,7 @@ exit
 
 `cat [-u] [file ...]` 将文件复制到 stdout。没有文件或使用操作数 `-` 时，读取 stdin。`wc [-c|-m] [-lw] [file ...]` 统计字节、单字节区域设置的字符、换行和单词。没有参数时，它打印换行、单词和字节的数量。没有 LF 的未完成行不会增加行数。
 
-`iconv -f WINDOWS-1251 -t UTF-8 /data > /tmp/utf8` 转换文件并将结果写入 stdout。操作数 `-` 或没有文件时选择 stdin。`iconv -l` 列出可用的名称和别名 UTF-8、UTF-16LE、UTF-16BE、ISO-8859-1、ASCII、Windows-1251、KOI8-R、CP866 和 ISO-8859-5。如果只指定一种编码，另一种则取自区域设置。
+`iconv -f WINDOWS-1251 -t UTF-8 /data > /tmp/utf8` 转换文件并将结果写入 stdout。操作数 `-` 或没有文件时选择 stdin。`iconv -l` 列出可用的名称和别名 UTF-8、UTF-16LE、UTF-16BE、UTF-32LE、UTF-32BE、ISO-8859-1、ASCII、Windows-1251、KOI8-R、CP866 和 ISO-8859-5。如果只指定一种编码，另一种则取自区域设置。
 
 `localedef -i locale.src -f UTF-8 /tmp/example` 在单个源中接受 `LC_CTYPE`、`LC_MESSAGES`、`LC_NUMERIC`、`LC_MONETARY`、`LC_TIME` 和 `LC_COLLATE` 节，顺序任意。每个类别可以出现一次。任何节中出现解析或编译错误时，安装不会开始。每个完成的条目被原子地替换，因此安装期间的文件系统错误可能会留下一些新条目。没有 `-i` 时，从 stdin 读取源。支持带引号的字符串、Unicode 名称 `<Uxxxx>` 和 `copy "C"`。`-f` 接受内置编码的名称，默认是 UTF-8。[入口点](src/bin/localedef.rs) · [区域设置加载](../user/README.zh-Hans.md#локали-и-кодировки)
 

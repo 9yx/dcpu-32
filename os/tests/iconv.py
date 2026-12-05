@@ -18,7 +18,7 @@ legacy_encodings = (
 
 checks = (
     (b"iconv -l", b"UTF-8\nUTF8\nISO-8859-1\nISO8859-1\nLATIN1\nASCII\nUS-ASCII\n"
-     b"UTF-16LE\nUTF16LE\nUTF-16BE\nUTF16BE\n"
+     b"UTF-16LE\nUTF16LE\nUTF-16BE\nUTF16BE\nUTF-32LE\nUTF32LE\nUTF-32BE\nUTF32BE\n"
      b"WINDOWS-1251\nCP1251\nKOI8-R\nKOI8R\nCSKOI8R\n"
      b"CP866\nIBM866\n866\nCSIBM866\nISO-8859-5\nISO8859-5\n"
      b"CYRILLIC\nISO-IR-144\nCSISOLATINCYRILLIC\n"),
@@ -45,6 +45,16 @@ checks = (
      b"endian\n"),
     (b"iconv -f UTF-16BE -t UTF-8 /utf16be >/tmp/out && cmp -s /tmp/out /utf16-text && echo surrogate",
      b"surrogate\n"),
+    (b"iconv -f utf32le -t UTF-32BE /utf32le >/tmp/out && cmp -s /tmp/out /utf32be && echo utf32-endian",
+     b"utf32-endian\n"),
+    (b"iconv -f UTF-32BE -t UTF-8 /utf32be >/tmp/out && cmp -s /tmp/out /utf32-text && echo utf32-decoded",
+     b"utf32-decoded\n"),
+    (b"iconv -f UTF-8 -t UTF-32LE /utf32-text >/tmp/out && cmp -s /tmp/out /utf32le && echo utf32-encoded",
+     b"utf32-encoded\n"),
+    (b"iconv -s -f UTF-32LE -t UTF-8 /utf32-invalid; echo status=$?", b"A?B??status=1\n"),
+    (b"iconv -cs -f UTF-32LE -t UTF-8 /utf32-invalid; echo status=$?", b"ABstatus=1\n"),
+    (b"iconv -s -f UTF-8 -t UTF-32BE /truncated >/tmp/out; echo status=$?; "
+     b"cmp -s /tmp/out /utf32-replacement && echo utf32-replacement", b"status=1\nutf32-replacement\n"),
     (b"iconv -s -f CP1251 -t UTF-8 /undefined; echo status=$?", b"A?Bstatus=1\n"),
     (b"iconv -s -f UTF-8 -t UTF-16BE /truncated >/tmp/out; echo status=$?; "
      b"cmp -s /tmp/out /utf16-replacement && echo replacement", b"status=1\nreplacement\n"),
@@ -92,6 +102,11 @@ with tempfile.TemporaryDirectory() as work:
             "utf16be": ("x" * 255 + "🦀А\0").encode("utf-16-be"),
             "utf16-text": ("x" * 255 + "🦀А\0").encode(),
             "utf16-replacement": "x?".encode("utf-16-be"),
+            "utf32le": ("\ufeff" + "x" * 126 + "🦀А\0").encode("utf-32-le"),
+            "utf32be": ("\ufeff" + "x" * 126 + "🦀А\0").encode("utf-32-be"),
+            "utf32-text": ("\ufeff" + "x" * 126 + "🦀А\0").encode(),
+            "utf32-invalid": b"A\0\0\0\0\xd8\0\0B\0\0\0\0\0\x11\0C\0\0",
+            "utf32-replacement": "x?".encode("utf-32-be"),
             "undefined": b"A\x98B",
         }.items():
             add(name, data, 0o644)
@@ -107,7 +122,7 @@ with tempfile.TemporaryDirectory() as work:
     feed.write_text("".join(f"0 rx {byte}\n" for byte in commands))
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "280000000", "--ram-mib", "16",
+            [emulator, "run", image, "400000000", "--ram-mib", "16",
              "--events", str(feed), "--disk-ro", str(volume)],
             timeout=30, capture_output=True,
         )

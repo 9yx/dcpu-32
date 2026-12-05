@@ -814,6 +814,16 @@ fn iconv_conversions() {
         assert_eq!(&output[..4], b"eEUR");
         assert_eq!(iconv_close(translit), 0);
 
+        let utf32 = iconv_open(c"UTF-8".as_ptr(), c"UTF-32BE".as_ptr());
+        let input = b"\0\0\0A\0\x01\xf9\x80";
+        assert_eq!(convert(utf32, input, &mut output[..4]), (usize::MAX, 4, 1));
+        assert_eq!(errno.read(), E2BIG as i32);
+        assert_eq!(convert(utf32, &input[4..7], &mut output[1..]), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), EINVAL as i32);
+        assert_eq!(convert(utf32, &input[4..], &mut output[1..]), (0, 4, 4));
+        assert_eq!(&output[..5], "A🦀".as_bytes());
+        assert_eq!(iconv_close(utf32), 0);
+
         let utf8 = iconv_open(c"UTF-8".as_ptr(), c"UTF-8".as_ptr());
         let source = "😀".as_bytes();
         let mut uninitialized = [MaybeUninit::<u8>::uninit(); 4];

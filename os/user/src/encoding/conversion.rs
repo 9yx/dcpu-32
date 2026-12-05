@@ -11,6 +11,7 @@ use super::Charmap;
 enum Encoding {
     Utf8,
     Utf16(ByteOrder),
+    Utf32(ByteOrder),
     SingleByte(Charmap),
 }
 
@@ -30,6 +31,21 @@ impl ByteOrder {
     }
 
     fn bytes(self, unit: u16) -> [u8; 2] {
+        match self {
+            Self::Little => unit.to_le_bytes(),
+            Self::Big => unit.to_be_bytes(),
+        }
+    }
+
+    fn read_u32(self, input: &[u8]) -> Result<u32, DecodeError> {
+        let bytes = input.first_chunk().copied().ok_or(DecodeError::Incomplete)?;
+        Ok(match self {
+            Self::Little => u32::from_le_bytes(bytes),
+            Self::Big => u32::from_be_bytes(bytes),
+        })
+    }
+
+    fn u32_bytes(self, unit: u32) -> [u8; 4] {
         match self {
             Self::Little => unit.to_le_bytes(),
             Self::Big => unit.to_be_bytes(),
@@ -59,6 +75,8 @@ const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"ASCII", b"US-ASCII"], Encoding::SingleByte(Charmap::Ascii)),
     (&[b"UTF-16LE", b"UTF16LE"], Encoding::Utf16(ByteOrder::Little)),
     (&[b"UTF-16BE", b"UTF16BE"], Encoding::Utf16(ByteOrder::Big)),
+    (&[b"UTF-32LE", b"UTF32LE"], Encoding::Utf32(ByteOrder::Little)),
+    (&[b"UTF-32BE", b"UTF32BE"], Encoding::Utf32(ByteOrder::Big)),
     (&[b"WINDOWS-1251", b"CP1251"], Encoding::SingleByte(Charmap::Windows1251)),
     (&[b"KOI8-R", b"KOI8R", b"CSKOI8R"], Encoding::SingleByte(Charmap::Koi8R)),
     (&[b"CP866", b"IBM866", b"866", b"CSIBM866"], Encoding::SingleByte(Charmap::Cp866)),
@@ -82,7 +100,7 @@ impl LocaleCodeset {
 
     pub fn named(name: &[u8]) -> Option<Self> {
         let encoding = Encoding::named(name)?;
-        (!matches!(encoding, Encoding::Utf16(_))).then_some(Self(encoding))
+        (matches!(encoding, Encoding::Utf8 | Encoding::SingleByte(_))).then_some(Self(encoding))
     }
 
     pub fn name(self) -> &'static [u8] {
@@ -93,7 +111,7 @@ impl LocaleCodeset {
         match self.0 {
             Encoding::Utf8 => Charmap::Utf8,
             Encoding::SingleByte(charmap) => charmap,
-            Encoding::Utf16(_) => unreachable!(),
+            Encoding::Utf16(_) | Encoding::Utf32(_) => unreachable!(),
         }
     }
 
@@ -161,6 +179,10 @@ impl Encoding {
         let first = input[0];
         match self {
             Self::Utf16(order) => order.decode(input),
+            Self::Utf32(order) => {
+                let scalar = order.read_u32(input)?;
+                char::from_u32(scalar).map(|ch| (ch, 4)).ok_or(DecodeError::Illegal(4))
+            }
             Self::SingleByte(charmap) => charmap.decode_byte(first).map(|ch| (ch, 1)).ok_or(DecodeError::Illegal(1)),
             Self::Utf8 => decode_utf8(input),
         }
@@ -177,19 +199,37 @@ impl Encoding {
                 }
                 return Some(&buffer[..units.len() * 2]);
             }
+            Self::Utf32(order) => {
+                *buffer = order.u32_bytes(u32::from(ch));
+                return Some(buffer);
+            }
             Self::SingleByte(charmap) => buffer[0] = charmap.encode_byte(ch)?,
         }
         Some(&buffer[..1])
     }
 
-    fn encode_ascii<'a>(self, ascii: &'static [u8], buffer: &'a mut [u8; 6]) -> &'a [u8] {
-        let Self::Utf16(order) = self else { return ascii };
-        for (&byte, output) in ascii.iter().zip(buffer.chunks_exact_mut(2)) {
-            output.copy_from_slice(&order.bytes(u16::from(byte)));
-        }
-        &buffer[..ascii.len() * 2]
+    fn encode_ascii<'a>(self, ascii: &'static [u8], buffer: &'a mut [u8; REPLACEMENT_MAX]) -> &'a [u8] {
+        let width = match self {
+            Self::Utf16(order) => {
+                for (&byte, output) in ascii.iter().zip(buffer.chunks_exact_mut(2)) {
+                    output.copy_from_slice(&order.bytes(u16::from(byte)));
+                }
+                2
+            }
+            Self::Utf32(order) => {
+                for (&byte, output) in ascii.iter().zip(buffer.chunks_exact_mut(4)) {
+                    output.copy_from_slice(&order.u32_bytes(u32::from(byte)));
+                }
+                4
+            }
+            _ => return ascii,
+        };
+        &buffer[..ascii.len() * width]
     }
 }
+
+/// The longest transliteration is three characters, each at most four bytes.
+pub const REPLACEMENT_MAX: usize = 3 * 4;
 
 #[derive(Clone, Copy)]
 enum Nonidentical {
@@ -243,11 +283,11 @@ impl Converter {
     }
 
     /// Output for an incomplete character at the end of a recovered input stream.
-    pub fn incomplete_replacement(self, buffer: &mut [u8; 6]) -> &[u8] {
+    pub fn incomplete_replacement(self, buffer: &mut [u8; REPLACEMENT_MAX]) -> &[u8] {
         self.replacement(None, buffer)
     }
 
-    fn replacement(self, character: Option<char>, buffer: &mut [u8; 6]) -> &[u8] {
+    fn replacement(self, character: Option<char>, buffer: &mut [u8; REPLACEMENT_MAX]) -> &[u8] {
         let ascii: &[u8] = match self.nonidentical {
             Nonidentical::Discard | Nonidentical::Ignore => b"",
             Nonidentical::Replace => b"?",
@@ -285,7 +325,7 @@ impl Converter {
                 Some(ch) => self.target.encode(ch, &mut buffer),
                 None => None,
             };
-            let mut fallback = [0; 6];
+            let mut fallback = [0; REPLACEMENT_MAX];
             let bytes = encoded.unwrap_or_else(|| self.replacement(ch, &mut fallback));
             let available = &mut output[written..];
             if bytes.len() > available.len() {
@@ -390,9 +430,29 @@ mod tests {
         let encode = Converter::new(b"UTF-16BE", b"UTF-8").unwrap();
         let result = encode.convert("A🦀".as_bytes(), &mut output[..5]);
         assert_eq!((result.consumed, result.output, result.error), (1, b"\0A".as_slice(), Some(E2BIG)));
-        let mut replacement = [0; 6];
+        let mut replacement = [0; REPLACEMENT_MAX];
         assert_eq!(encode.recover_invalid(false).incomplete_replacement(&mut replacement), b"\0?");
         let result = encode.recover_invalid(false).convert(b"\xff", &mut output);
         assert_eq!((result.output, result.nonidentical, result.error), (b"\0?".as_slice(), 1, None));
+    }
+
+    #[test]
+    fn utf32_reports_errors_without_consuming_the_failed_scalar() {
+        let decode = Converter::new(b"UTF-8", b"UTF-32BE").unwrap();
+        let mut output = [MaybeUninit::uninit(); 12];
+        for (input, error) in [
+            (b"\0\0\0A\0\0\xd8\0".as_slice(), EILSEQ),
+            (b"\0\0\0A\0\x11\0\0".as_slice(), EILSEQ),
+            (b"\0\0\0A\0\x01\xf9".as_slice(), EINVAL),
+        ] {
+            let result = decode.convert(input, &mut output);
+            assert_eq!((result.consumed, result.output, result.error), (4, b"A".as_slice(), Some(error)));
+        }
+        let encode = Converter::new(b"UTF-32LE", b"UTF-8").unwrap();
+        let result = encode.convert("A🦀".as_bytes(), &mut output[..7]);
+        assert_eq!((result.consumed, result.output, result.error), (1, b"A\0\0\0".as_slice(), Some(E2BIG)));
+        let result = encode.convert("🦀".as_bytes(), &mut output);
+        assert_eq!((result.consumed, result.output, result.error), (4, b"\x80\xf9\x01\0".as_slice(), None));
+        assert!(LocaleCodeset::named(b"UTF-32LE").is_none());
     }
 }
