@@ -829,6 +829,8 @@ pub(super) fn query_pel(ps: &Gpi<'_>, point: Point) -> GpiResult<i32> {
 pub struct DeviceContext<'a> {
     pub(super) hercules_display: bool,
     pub(super) memory_extent: Option<Point>,
+    #[cfg(feature = "pm-paint")]
+    pub(super) window: Option<alloc::rc::Rc<crate::window_raster::WindowTarget>>,
     pub(super) selected_bitmap: Option<crate::bitmap::Bitmap<'a>>,
     pub(super) metafile_device: bool,
     pub(super) queued_metafile: bool,
@@ -861,7 +863,34 @@ impl<'a> Gpi<'a> {
 
 impl DeviceContext<'_> {
     pub(super) fn device_extent(&self) -> Point {
-        self.memory_extent.unwrap_or(Point::new(self.width, self.height))
+        self.memory_extent.unwrap_or_else(|| self.raster_extent())
+    }
+
+    pub(super) fn raster_extent(&self) -> Point {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window { return window.size(); }
+        Point::new(self.width, self.height)
+    }
+
+    pub(super) fn default_clip(&self) -> crate::Rect {
+        #[cfg(feature = "pm-paint")]
+        if self.window.is_some() {
+            return crate::Rect::new(0, 0, i32::MAX, i32::MAX);
+        }
+        let extent = self.device_extent();
+        crate::Rect::new(0, 0, extent.x, extent.y)
+    }
+
+    pub(super) fn refresh_window(&self) -> GpiResult<()> {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window { return window.refresh(); }
+        Ok(())
+    }
+
+    pub(super) fn window_contains(&self, _point: Point) -> bool {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window { return window.contains(_point); }
+        true
     }
 
     pub(super) fn palette(&self) -> &[Rgb] {
@@ -872,13 +901,18 @@ impl DeviceContext<'_> {
         let Some(index) = self.index(point) else {
             return;
         };
-        let destination = self.color_at(index);
+        let destination = if mix == MixMode::Overwrite { color } else { self.color_at(index) };
         let mixed = mix.apply(color, destination);
         let pel = self.pel_for(mixed);
         self.store_pel(index, pel);
     }
 
     pub(super) fn store_pel(&mut self, index: usize, pel: u8) {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window {
+            window.write(self.raster_point(index), pel);
+            return;
+        }
         if let Some((_, pixels)) = self.printer {
             pixels[index].set(pel);
             return;
@@ -908,10 +942,30 @@ impl DeviceContext<'_> {
     }
 
     pub(super) fn index(&self, point: Point) -> Option<usize> {
-        if point.x < 0 || point.y < 0 || point.x >= self.width || point.y >= self.height {
+        let Point { x: width, y: height } = self.raster_extent();
+        if point.x < 0 || point.y < 0 || point.x >= width || point.y >= height {
             return None;
         }
-        Some((self.height - 1 - point.y) as usize * self.width as usize + point.x as usize)
+        ((height - 1 - point.y) as usize).checked_mul(width as usize)?.checked_add(point.x as usize)
+    }
+
+    #[cfg(feature = "pm-paint")]
+    fn raster_point(&self, index: usize) -> Point {
+        let Point { x: width, y: height } = self.raster_extent();
+        Point::new((index % width as usize) as i32, height - 1 - (index / width as usize) as i32)
+    }
+
+    pub(super) fn read_pel(&self, index: usize) -> GpiResult<u8> {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window {
+            return window.read(self.raster_point(index));
+        }
+        Ok(self.pel_at(index))
+    }
+
+    pub(super) fn read_color(&self, index: usize) -> GpiResult<Rgb> {
+        let pel = self.read_pel(index)?;
+        Ok(self.palette().get(pel as usize).copied().unwrap_or(self.palette()[0]))
     }
 
     pub(super) fn color_at(&self, index: usize) -> Rgb {
@@ -920,6 +974,13 @@ impl DeviceContext<'_> {
     }
 
     pub(super) fn pel_at(&self, index: usize) -> u8 {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window {
+            return window.read(self.raster_point(index)).unwrap_or_else(|error| {
+                window.record_error(error);
+                0
+            });
+        }
         match self.printer {
             Some((_, pixels)) => pixels[index].get(),
             None => self.pixels[index],

@@ -122,6 +122,8 @@ pub struct NativeDc<'a> {
     standard_spool: Option<StandardSpool<'a>>,
     driver_info: Cell<u32>,
     standard_close: Cell<bool>,
+    #[cfg(feature = "pm-paint")]
+    window: RefCell<Option<(u32, alloc::rc::Rc<crate::window_raster::WindowTarget>)>>,
 }
 
 impl<'a> Default for NativeDc<'a> {
@@ -135,6 +137,8 @@ impl<'a> Default for NativeDc<'a> {
             standard_spool: None,
             driver_info: Cell::new(0),
             standard_close: Cell::new(false),
+            #[cfg(feature = "pm-paint")]
+            window: RefCell::new(None),
         }
     }
 }
@@ -183,12 +187,42 @@ impl<'a> NativeDc<'a> {
         self.direct_printer.is_some()
     }
 
+    /// Open a window-owned DC. Only the window endpoint can revoke its lease.
+    #[cfg(feature = "pm-paint")]
+    pub fn open_window(
+        &self, window: u32, raster: alloc::rc::Rc<dyn crate::window_raster::WindowRaster>,
+    ) -> GpiResult<()> {
+        use alloc::rc::Rc;
+
+        if window == 0 || self.standard_spool.is_some() { return Err(GpiError::INVALID_HANDLE); }
+        let mut state = self.state.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
+        if !matches!(*state, DcState::Closed) { return Err(GpiError::INVALID_HANDLE); }
+        let target = Rc::new(crate::window_raster::WindowTarget::new(raster)?);
+        let mut context = DeviceContext::from_valid_surface(
+            &mut [], target.size(), HERCULES_COLORS, SurfaceKind::Hercules,
+        );
+        context.window = Some(target.clone());
+        self.window.replace(Some((window, target)));
+        *state = DcState::Available(context);
+        Ok(())
+    }
+
+    #[cfg(feature = "pm-paint")]
+    pub fn window_handle(&self) -> Option<u32> {
+        let context = self.window.try_borrow().ok()?;
+        let (window, target) = context.as_ref()?;
+        target.refresh().ok()?;
+        Some(*window)
+    }
+
     pub fn handle(&self) -> *const () {
         core::ptr::from_ref(self).cast()
     }
 
     #[inline]
     pub fn is_open(&self) -> bool {
+        #[cfg(feature = "pm-paint")]
+        if self.window.borrow().is_some() { return self.window_handle().is_some(); }
         self.state.try_borrow().is_ok_and(|state| {
             matches!(*state, DcState::Available(_) | DcState::Associated(_) | DcState::Printer { .. })
         })
@@ -209,12 +243,19 @@ impl<'a> NativeDc<'a> {
     }
 
     pub fn capabilities(&self) -> Option<DeviceCaps> {
-        match &*self.state.try_borrow().ok()? {
+        let caps = match &*self.state.try_borrow().ok()? {
             DcState::Closed | DcState::ClosedMetafile(_) => None,
             DcState::Printer { family, .. } => Some(DeviceCaps::printer(*family)),
             DcState::Available(context) => Some(context.hdc_capabilities()),
             DcState::Associated(caps) => Some(*caps),
+        }?;
+        #[cfg(feature = "pm-paint")]
+        if let Some((_, target)) = self.window.try_borrow().ok()?.as_ref() {
+            target.refresh().ok()?;
+            let Point { x: width, y: height } = target.size();
+            return Some(DeviceCaps { width, height, ..caps });
         }
+        Some(caps)
     }
 
     /// Read or replace a driver's private word, returning the previous value.
@@ -258,6 +299,7 @@ impl<'a> NativeDc<'a> {
             return Ok((surface, size, viewport));
         }
         let DcState::Available(context) = &mut *state else { return Err(GpiError::INVALID_HANDLE) };
+        context.refresh_window()?;
         let (size, viewport) = context.page_geometry(units, size)?;
         if let Some(recorder) = &mut context.recorder {
             recorder.describe_picture(units, size, MatrixLf::IDENTITY)?;
@@ -488,6 +530,8 @@ impl<'a, 'slot> NativeDevice<'a, 'slot> {
     }
 
     pub fn close(&mut self) -> GpiResult<()> {
+        #[cfg(feature = "pm-paint")]
+        if self.device.window.borrow().is_some() { return Err(GpiError::INVALID_HANDLE); }
         let mut state = self.device.state.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
         if let DcState::Printer { family, document, associated: false } = &*state {
             let discarded = *family != OD_QUEUED
@@ -758,8 +802,7 @@ impl<'a> Gpi<'a> {
     }
 
     fn reset_association(&mut self, segments: &mut crate::segments::SegmentStore<'_>, viewport: Rect) {
-        let extent = self.surface.device_extent();
-        let bounds = Rect::new(0, 0, extent.x, extent.y);
+        let bounds = self.surface.default_clip();
         self.state = crate::SavedState::initial(
             self.initial_code_page, self.surface.default_logical_palette(), bounds,
             self.surface.default_marker_box(),
@@ -790,8 +833,7 @@ impl<'a> Gpi<'a> {
         }
         let clear_segments = option & (GRES_SEGMENTS | GRES_ALL) != 0;
         let clear_resources = option & GRES_ALL != 0;
-        let extent = self.surface.device_extent();
-        let bounds = crate::Rect::new(0, 0, extent.x, extent.y);
+        let bounds = self.surface.default_clip();
         let palette = if clear_resources {
             self.surface.default_logical_palette()
         } else {
@@ -803,6 +845,8 @@ impl<'a> Gpi<'a> {
         defaults.field = crate::Rect::new(0, 0, self.page_size.x, self.page_size.y);
         defaults.viewport = self.default_viewport;
         defaults.device_field = defaults.viewport;
+        #[cfg(feature = "pm-paint")]
+        if self.surface.window.is_some() { defaults.device_field = bounds; }
         if !clear_resources {
             defaults.color_format = self.state.color_format;
             defaults.realizable = self.state.realizable;
@@ -877,6 +921,8 @@ impl<'a> Gpi<'a> {
         self.state.viewport = viewport;
         self.state.field = Rect::new(0, 0, size.x, size.y);
         self.state.device_field = viewport;
+        #[cfg(feature = "pm-paint")]
+        if self.surface.window.is_some() { self.state.device_field = self.surface.default_clip(); }
     }
 
     /// The default graphics character box is an inclusive pel rectangle.
@@ -1024,8 +1070,8 @@ impl DeviceContext<'_> {
             return DeviceCaps::printer(family);
         }
         DeviceCaps {
-            width: self.width,
-            height: self.height,
+            width: self.raster_extent().x,
+            height: self.raster_extent().y,
             driver: self.driver_kind(),
             programmable: self.programmable.is_some(),
             colors: self.colors.len() as i32,

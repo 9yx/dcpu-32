@@ -130,7 +130,7 @@ impl Gpi<'_> {
     pub fn marker(&mut self, point: Point) -> GpiResult<()> {
         let symbol = self.query_marker();
         let builtin = self.marker_set() == 0;
-        if self.state.clip.is_empty()
+        if self.clip().is_empty()
             || (builtin && symbol == 64 && self.back_mix() == crate::MixMode::Leave)
         {
             return self.set_position(point);
@@ -165,7 +165,7 @@ impl Gpi<'_> {
         let (bx, by) = self.marker_axis(0, i128::from(h))?;
         let det = ax * by - ay * bx;
         if det != 0 && cols != 0 && rows != 0 {
-            let clip = self.state.clip;
+            let clip = self.clip();
             let bounds = |c: i32, a: i128, b: i128, lo: i32, hi: i32| {
                 let radius = ((a.abs() + b.abs() + 131071) >> 17) as i64;
                 (i64::from(c) - radius).max(i64::from(lo))
@@ -207,7 +207,7 @@ impl Gpi<'_> {
         let size = i64::from(EGA_MARKER_SIZE);
         let left = i64::from(center.x) - size / 2;
         let bottom = i64::from(center.y) - size / 2;
-        let clip = self.state.clip;
+        let clip = self.clip();
         let xs = left.max(i64::from(clip.left))..(left + size).min(i64::from(clip.right));
         let ys = bottom.max(i64::from(clip.bottom))..(bottom + size).min(i64::from(clip.top));
         let (ink, background) = self.paint_colors()?;

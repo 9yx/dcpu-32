@@ -9409,3 +9409,89 @@ fn pm_rectangle_raster_preserves_attributes_and_complements_device_indices() {
     assert_eq!(rows, [13, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!((ps.foreground(), ps.mix(), ps.position(), ps.save_depth()), (3, MixMode::Leave, position, 0));
 }
+
+#[cfg(feature = "pm-paint")]
+#[test]
+fn window_dc_associates_a_live_raster_and_batches_contiguous_writes() {
+    use dcpu32_gpi::device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS};
+    use dcpu32_gpi::region::{Region, RegionKind};
+    use dcpu32_gpi::window_raster::WindowRaster;
+    use dcpu32_gpi::GpiResult;
+    use std::{cell::Cell, rc::Rc};
+
+    struct Raster {
+        size: Cell<Point>,
+        clipped: Cell<bool>,
+        removed: Cell<bool>,
+        writes: Cell<usize>,
+        pels: Cell<[u8; 100]>,
+    }
+
+    impl WindowRaster for Raster {
+        fn geometry(&self, clip: &mut Region) -> GpiResult<Point> {
+            if self.removed.get() { return Err(GpiError::INVALID_HANDLE); }
+            let size = self.size.get();
+            let rect = Rect::new(i32::from(self.clipped.get()) * 2, 0, size.x, size.y);
+            clip.load_disjoint_rects(core::iter::once(rect)).map_err(|_| GpiError::INVALID_SURFACE)?;
+            Ok(size)
+        }
+
+        fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()> {
+            let at = (start.y * 10 + start.x) as usize;
+            pels.copy_from_slice(&self.pels.get()[at..at + pels.len()]);
+            Ok(())
+        }
+
+        fn write_span(&self, start: Point, pels: &[u8]) -> GpiResult<()> {
+            if self.removed.get() { return Err(GpiError::INVALID_HANDLE); }
+            let at = (start.y * 10 + start.x) as usize;
+            let mut plane = self.pels.get();
+            plane[at..at + pels.len()].copy_from_slice(pels);
+            self.pels.set(plane);
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+
+    let raster = Rc::new(Raster {
+        size: Cell::new(Point::new(4, 3)),
+        clipped: Cell::new(false),
+        removed: Cell::new(false),
+        writes: Cell::new(0),
+        pels: Cell::new([0; 100]),
+    });
+    let dc = NativeDc::default();
+    assert_eq!(dc.open_window(23, raster.clone()), Ok(()));
+    assert_eq!(dc.window_handle(), Some(23));
+    assert_eq!(dc.open_window(24, raster.clone()), Err(GpiError::INVALID_HANDLE));
+    let mut slot = None;
+    let mut device = NativeDevice::unopened(&dc, &mut slot).unwrap();
+    assert_eq!(device.close(), Err(GpiError::INVALID_HANDLE));
+    let ps = device.create(Point::new(2, 2), PU_PELS | GPIF_LONG | GPIA_ASSOC).unwrap();
+    assert_eq!(ps.native_device_handle(), dc.handle());
+    assert_eq!(ps.query_clip_box(), Ok((RegionKind::Simple, Rect::new(0, 0, 4, 3))));
+    ps.fill_device_rectangle(Rect::new(1, 0, 4, 2), -2).unwrap();
+    assert_eq!(raster.writes.get(), 2);
+    assert_eq!(ps.pel_at(Point::new(3, 1)), Ok(Rgb::WHITE));
+
+    raster.size.set(Point::new(6, 5));
+    raster.clipped.set(true);
+    assert_eq!(ps.query_clip_box(), Ok((RegionKind::Simple, Rect::new(2, 0, 6, 5))));
+    assert_eq!(ps.point_visible(Point::new(1, 1)), Ok(false));
+    assert_eq!(ps.point_visible(Point::new(5, 4)), Ok(true));
+    ps.set_foreground(-2).unwrap();
+    ps.set_pel_at(Point::new(5, 4)).unwrap();
+    assert_eq!(ps.pel_at(Point::new(5, 4)), Ok(Rgb::WHITE));
+    assert_eq!(ps.set_pel_at(Point::new(0, 4)), Ok(()));
+    assert_eq!(raster.pels.get()[40], 0);
+    assert_eq!(raster.writes.get(), 3);
+
+    raster.removed.set(true);
+    assert_eq!(dc.window_handle(), None);
+    assert!(!dc.is_open());
+    assert_eq!(ps.query_clip_box(), Err(GpiError::INVALID_HANDLE));
+    assert_eq!(ps.set_pel_at(Point::new(5, 4)), Err(GpiError::INVALID_HANDLE));
+    assert_eq!(device.destroy(None), Ok(()));
+    assert!(matches!(device.create(Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC),
+        Err(GpiError::INVALID_HANDLE)));
+}

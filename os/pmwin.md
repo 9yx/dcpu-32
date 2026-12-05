@@ -60,6 +60,8 @@ WinLockVisRegions holds a recursive desktop lock for the calling message queue. 
 
 The graphics service exposes window device contexts at `/dev/pmwindowdc/<HWND>`. An open file holds one context for its window. Reading the stream returns the current client size and visible region. Stream commands read and write monochrome spans on the shared compositor surface. Destroying the HWND revokes its context.
 
+The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
+
 WinUpdateWindow calls WM_PAINT synchronously for windows in the caller's queue when their update region intersects the screen and their ancestors' client areas. It visits the parent first, then descendants in Z-order, and checks current damage before each call. If a parent without WS_CLIPCHILDREN still needs repainting, its descendants wait. Window procedures validate their update regions through the usual paint API.
 
 The graphics service checks the PID of the HWND owner and the bounds of the area, preserves neighboring pixels when the surface size is unchanged, and outputs the window on Hercules. A child window's surface follows the geometry and visibility of its ancestors, is clipped to their client areas, and is output in the order of its branch. Closing the window or queue deletes the surface. Buffers use four shared compositor slots, each up to 720 × 348 pixels. Automatic creation of a GPI presentation space is still open.

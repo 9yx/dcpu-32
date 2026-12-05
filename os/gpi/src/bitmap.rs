@@ -10,9 +10,13 @@ pub enum Compression {
     Ignore,
 }
 
+enum ImagePels<'a> {
+    Surface(&'a DeviceContext<'a>),
+    Copy(&'a [u8]),
+}
+
 struct Image<'a> {
-    pixels: &'a [u8],
-    printer_pels: Option<&'a [core::cell::Cell<u8>]>,
+    pels: ImagePels<'a>,
     width: i32,
     height: i32,
     palette: &'a [Rgb],
@@ -20,11 +24,12 @@ struct Image<'a> {
 }
 
 impl Image<'_> {
-    fn sample(&self, x: i32, y: i32, target_mono: bool, ink: Rgb, paper: Rgb) -> u32 {
-        let index = (self.height - 1 - y) as usize * self.width as usize + x as usize;
-        let pel = usize::from(match self.printer_pels {
-            Some(pixels) => pixels[index].get(),
-            None => self.pixels[index],
+    fn sample(&self, x: i32, y: i32, target_mono: bool, ink: Rgb, paper: Rgb) -> GpiResult<u32> {
+        let index = ((self.height - 1 - y) as usize).checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x as usize)).ok_or(GpiError::INVALID_PARAMETER)?;
+        let pel = usize::from(match self.pels {
+            ImagePels::Surface(surface) => surface.read_pel(index)?,
+            ImagePels::Copy(pixels) => pixels[index],
         });
         let color = self.palette.get(pel).copied().unwrap_or(self.palette[0]);
         let color = match (self.palette.len() <= 2, target_mono) {
@@ -44,7 +49,7 @@ impl Image<'_> {
             }
             _ => color,
         };
-        color.to_u32()
+        Ok(color.to_u32())
     }
 }
 
@@ -61,7 +66,7 @@ impl Source<'_> {
         }
     }
 
-    fn sample(&self, x: i32, y: i32, mono: bool, ink: Rgb, paper: Rgb) -> u32 {
+    fn sample(&self, x: i32, y: i32, mono: bool, ink: Rgb, paper: Rgb) -> GpiResult<u32> {
         match self {
             Self::Surface(image) => image.sample(x, y, mono, ink, paper),
             Self::Bitmap(bitmap) => {
@@ -76,7 +81,7 @@ impl Source<'_> {
                 } else {
                     bitmap.info.rgb(row, x, bitmap.palette)
                 };
-                rgb.to_u32()
+                Ok(rgb.to_u32())
             }
         }
     }
@@ -89,13 +94,18 @@ impl Gpi<'_> {
             return Ok(());
         }
         let pel = self.surface.pel_for(self.resolve(color)?);
-        self.draw_device_rectangle(rect, |surface, index| surface.store_pel(index, pel));
-        Ok(())
+        self.draw_window(|ps| {
+            ps.draw_device_rectangle(rect, |surface, index| surface.store_pel(index, pel));
+            Ok(())
+        })
     }
 
     /// Complement the stored device pels inside a half-open device rectangle.
     pub fn invert_device_rectangle(&mut self, rect: Rect) {
-        self.draw_device_rectangle(rect, |surface, index| surface.invert_pel(index));
+        let _ = self.draw_window(|ps| {
+            ps.draw_device_rectangle(rect, |surface, index| surface.invert_pel(index));
+            Ok(())
+        });
     }
 
     fn draw_device_rectangle(
@@ -111,8 +121,9 @@ impl Gpi<'_> {
                 } else {
                     self.note_pick(point);
                     if self.display_enabled {
-                        let index = self.surface.index(point).unwrap();
-                        draw(&mut self.surface, index);
+                        if let Some(index) = self.surface.index(point) {
+                            draw(&mut self.surface, index);
+                        }
                     }
                 }
             }
@@ -128,9 +139,9 @@ impl Gpi<'_> {
         compression: Compression,
     ) -> GpiResult<()> {
         let image = source.map(|ps| -> GpiResult<_> {
+            ps.surface.refresh_window()?;
             Ok(Image {
-                pixels: ps.pixels(),
-                printer_pels: ps.surface.printer.map(|(_, pels)| pels),
+                pels: ImagePels::Surface(&ps.surface),
                 width: ps.width(),
                 height: ps.height(),
                 palette: ps.device_palette(),
@@ -204,23 +215,24 @@ impl Gpi<'_> {
         if !rop.uses_source() {
             return self.blit(None, points, rop, compression, None);
         }
-        let copy = scratch
-            .get_mut(..self.width() as usize * self.height() as usize)
+        self.surface.refresh_window()?;
+        let count = (self.width() as usize).checked_mul(self.height() as usize)
             .ok_or(GpiError::INVALID_PARAMETER)?;
-        if self.surface.printer.is_some() {
-            for (index, pel) in copy.iter_mut().enumerate() {
-                *pel = self.surface.pel_at(index);
-            }
+        let copy = scratch.get_mut(..count).ok_or(GpiError::INVALID_PARAMETER)?;
+        let local = self.pixels();
+        if local.len() == count {
+            copy.copy_from_slice(local);
         } else {
-            copy.copy_from_slice(self.pixels());
+            for (index, pel) in copy.iter_mut().enumerate() {
+                *pel = self.surface.read_pel(index)?;
+            }
         }
         // Self-blitting borrows the destination mutably; snapshot the source palette too.
         let mut palette = [Rgb::BLACK; 256];
         let palette = &mut palette[..self.device_palette().len()];
         palette.copy_from_slice(self.device_palette());
         let image = Image {
-            pixels: copy,
-            printer_pels: None,
+            pels: ImagePels::Copy(copy),
             width: self.width(),
             height: self.height(),
             palette,
@@ -269,6 +281,17 @@ impl Gpi<'_> {
         mode: Compression,
         model_target: Option<Rect>,
     ) -> GpiResult<()> {
+        self.draw_window(|ps| ps.blit_inner(image, points, rop, mode, model_target))
+    }
+
+    fn blit_inner(
+        &mut self,
+        image: Option<Source<'_>>,
+        points: &[Point],
+        rop: Rop3,
+        mode: Compression,
+        model_target: Option<Rect>,
+    ) -> GpiResult<()> {
         if !(2..=4).contains(&points.len()) {
             return Err(GpiError::INVALID_PARAMETER);
         }
@@ -305,7 +328,7 @@ impl Gpi<'_> {
         } else {
             None
         };
-        let Some(bounds) = self.state.clip.intersection(dest) else {
+        let Some(bounds) = self.drawable_bounds().intersection(dest) else {
             return self.include_blt_bounds(dest, model_target, rop);
         };
         let pattern = if rop.uses_pattern() {
@@ -362,7 +385,7 @@ impl Gpi<'_> {
                     }
                     for row in rows {
                         for col in cols.clone() {
-                            let rgb = image.sample(col, row, target_mono, foreground, background);
+                            let rgb = image.sample(col, row, target_mono, foreground, background)?;
                             if mode == Compression::And {
                                 sample &= rgb;
                             } else {
@@ -371,7 +394,7 @@ impl Gpi<'_> {
                         }
                     }
                 }
-                let index = self.surface.index(p).unwrap();
+                let index = self.surface.index(p).ok_or(GpiError::INVALID_SURFACE)?;
                 // Dynamic replay XORs a mask independent of the current raster,
                 // so that removing the segment applies the same mask again.
                 let dst = if self.dynamic_mix {
@@ -741,7 +764,7 @@ impl Gpi<'_> {
         }
         let left = i64::from(origin.x);
         let top = i64::from(origin.y);
-        let clip = self.state.clip;
+        let clip = self.clip();
         let xs =
             left.max(i64::from(clip.left))..(left + i64::from(width)).min(i64::from(clip.right));
         let first = (top + 1 - i64::from(clip.top)).clamp(0, i64::from(height)) as usize;

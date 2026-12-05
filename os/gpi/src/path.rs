@@ -974,7 +974,7 @@ impl Gpi<'_> {
         let pattern = self.fill_pattern()?;
         let (ink, background) = self.paint_colors()?;
         for r in rects {
-            if let Some(bounds) = self.state.clip.intersection(r) {
+            if let Some(bounds) = self.clip().intersection(r) {
                 for y in bounds.bottom..bounds.top {
                     for x in bounds.left..bounds.right {
                         let p = Point::new(x, y);

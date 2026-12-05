@@ -489,6 +489,16 @@ impl<'a> Gpi<'a> {
         rect: Rect,
         span: &mut impl FnMut(Rect) -> GpiResult<()>,
     ) -> GpiResult<()> {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.surface.window {
+            return window.for_visible_parts(rect, |part| self.visible_damage_spans(part, span));
+        }
+        self.visible_damage_spans(rect, span)
+    }
+
+    fn visible_damage_spans(
+        &self, rect: Rect, span: &mut impl FnMut(Rect) -> GpiResult<()>,
+    ) -> GpiResult<()> {
         if let Some(update_region) = self.paint_damage_clip() {
             for part in update_region.rectangles() {
                 if let Some(overlap) = rect.intersection(part) {
@@ -536,6 +546,7 @@ impl<'a> Gpi<'a> {
     }
 
     pub fn rect_visible(&self, rect: Rect) -> GpiResult<Coverage> {
+        self.surface.refresh_window()?;
         if rect.is_empty() {
             return Ok(Coverage::Outside);
         }
@@ -582,6 +593,7 @@ impl<'a> Gpi<'a> {
     /// Enclose the visible device pels in world coordinates. Convert every
     /// contributing span, so a shear of a disconnected region stays tight.
     pub fn query_clip_box(&self) -> GpiResult<(RegionKind, Rect)> {
+        self.surface.refresh_window()?;
         let mut world = None::<Rect>;
         let mut device = None::<Rect>;
         let mut count = 0u64;

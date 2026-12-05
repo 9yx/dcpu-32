@@ -225,6 +225,8 @@ pub mod bitmap;
 mod codepage;
 pub mod color;
 pub mod device;
+#[cfg(feature = "pm-paint")]
+pub mod window_raster;
 pub mod pmgre;
 mod printer;
 pub use dcpu32_ne_resources::os2::Exports;
@@ -619,7 +621,24 @@ impl<'a> Gpi<'a> {
         self.draw_status_with_picks(true, draw)
     }
 
+    pub(crate) fn draw_window<T>(&mut self, draw: impl FnOnce(&mut Self) -> GpiResult<T>) -> GpiResult<T> {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = self.surface.window.clone() {
+            window.begin()?;
+            let result = draw(self);
+            let finished = window.end();
+            return result.and_then(|value| finished.map(|()| value));
+        }
+        draw(self)
+    }
+
     fn draw_status_with_picks(
+        &mut self, collect_tags: bool, draw: impl FnOnce(&mut Self) -> GpiResult<()>,
+    ) -> GpiResult<i32> {
+        self.draw_window(|ps| ps.draw_status_inner(collect_tags, draw))
+    }
+
+    fn draw_status_inner(
         &mut self, collect_tags: bool, draw: impl FnOnce(&mut Self) -> GpiResult<()>,
     ) -> GpiResult<i32> {
         if !self.correlate_enabled || self.picking.is_some() || self.direct_pick.is_some() {
@@ -758,7 +777,7 @@ impl<'a> Gpi<'a> {
     fn from_surface(surface: DeviceContext<'a>, page: u16) -> Self {
         let extent = surface.device_extent();
         let palette = surface.default_logical_palette();
-        let clip = Rect::new(0, 0, extent.x, extent.y);
+        let clip = surface.default_clip();
         let marker_box = surface.default_marker_box();
         Self {
             system_colors: color::SYSTEM_COLORS,
@@ -809,11 +828,11 @@ impl<'a> Gpi<'a> {
     }
 
     pub fn width(&self) -> i32 {
-        self.surface.width
+        self.surface.raster_extent().x
     }
 
     pub fn height(&self) -> i32 {
-        self.surface.height
+        self.surface.raster_extent().y
     }
 
     /// Borrowed surface pel values in row-major order. Shared printer pages
@@ -1047,6 +1066,7 @@ impl<'a> Gpi<'a> {
     }
 
     pub fn pel_at(&self, point: Point) -> GpiResult<Rgb> {
+        self.surface.refresh_window()?;
         let point = self.to_device(point)?;
         if !self.device_visible(point) {
             return Err(GpiError::INVALID_PARAMETER);
@@ -1055,7 +1075,7 @@ impl<'a> Gpi<'a> {
             .surface
             .index(point)
             .ok_or(GpiError::INVALID_PARAMETER)?;
-        Ok(self.surface.color_at(index))
+        self.surface.read_color(index)
     }
 
     /// GpiSetPel uses the current line colour and mix.
@@ -1148,12 +1168,17 @@ impl<'a> Gpi<'a> {
     }
 
     pub fn clip(&self) -> Rect {
+        #[cfg(feature = "pm-paint")]
+        if self.surface.window.is_some() {
+            return self.state.clip.intersection(Rect::new(0, 0, self.width(), self.height())).unwrap_or_default();
+        }
         self.state.clip
     }
 
     /// Restrict drawing to `rect`, intersected with the current clip and the
     /// surface. An empty result disables drawing until a wider clip is set.
     pub fn set_clip(&mut self, rect: Rect) -> GpiResult<()> {
+        self.surface.refresh_window()?;
         let extent = self.surface.device_extent();
         let surface = Rect::new(0, 0, extent.x, extent.y);
         let bounded = rect
@@ -1166,6 +1191,7 @@ impl<'a> Gpi<'a> {
 
     /// Replace the clip with a rectangle bounded by the surface.
     pub fn reset_clip(&mut self, rect: Rect) -> GpiResult<()> {
+        self.surface.refresh_window()?;
         let extent = self.surface.device_extent();
         let surface = Rect::new(0, 0, extent.x, extent.y);
         self.state.clip = rect.intersection(surface).unwrap_or(Rect::default());
@@ -1239,6 +1265,7 @@ impl<'a> Gpi<'a> {
 
     fn device_visible(&self, point: Point) -> bool {
         Rect::new(0, 0, self.width(), self.height()).contains(point)
+            && self.surface.window_contains(point)
             && self.state.device_field.contains(point)
             && self.state.clip.contains(point)
             && self.paint_damage_clip().is_none_or(|region| region.contains(point))
@@ -1445,10 +1472,25 @@ impl<'a> Gpi<'a> {
     }
 
     pub fn point_visible(&self, point: Point) -> GpiResult<bool> {
+        self.surface.refresh_window()?;
         Ok(self.device_visible(self.to_device(point)?))
     }
 
     pub fn erase(&mut self) {
+        #[cfg(feature = "pm-paint")]
+        if self.surface.window.is_some() {
+            let _ = self.draw_window(|ps| {
+                ps.erase_generation = ps.erase_generation.wrapping_add(1);
+                let background = if ps.state.color_format == color::ColorFormat::Rgb {
+                    Rgb::BLACK
+                } else {
+                    ps.state.palette[0].nearest
+                };
+                ps.clear_device_rect(ps.drawable_bounds(), ps.surface.pel_for(background));
+                Ok(())
+            });
+            return;
+        }
         // Even a clipped erase invalidates the remembered XOR image.
         self.erase_generation = self.erase_generation.wrapping_add(1);
         let bounds = self.drawable_bounds();
@@ -1505,7 +1547,9 @@ impl<'a> Gpi<'a> {
             for x in bounds.left..bounds.right {
                 let p = Point::new(x, y);
                 if self.device_visible(p) {
-                    self.surface.store_pel(self.surface.index(p).unwrap(), background);
+                    if let Some(index) = self.surface.index(p) {
+                        self.surface.store_pel(index, background);
+                    }
                 }
             }
         }
@@ -1516,7 +1560,7 @@ impl<'a> Gpi<'a> {
     /// Draw from the current position. Clip on the major axis before walking
     /// the line, retaining both the Bresenham phase and the dash phase.
     pub fn line(&mut self, end: Point) -> GpiResult<()> {
-        self.trace_line(end, true, true)
+        self.draw_window(|ps| ps.trace_line(end, true, true))
     }
 
     fn line_with_endpoint(&mut self, end: Point, include_end: bool) -> GpiResult<()> {
@@ -1564,9 +1608,9 @@ impl<'a> Gpi<'a> {
         let dy = i64::from(end.y) - i64::from(start.y);
         let horizontal = dx.abs() >= dy.abs();
         let (origin, major, minor, low, high) = if horizontal {
-            (start.x, dx, dy, self.state.clip.left, self.state.clip.right)
+            (start.x, dx, dy, self.clip().left, self.clip().right)
         } else {
-            (start.y, dy, dx, self.state.clip.bottom, self.state.clip.top)
+            (start.y, dy, dx, self.clip().bottom, self.clip().top)
         };
         let major_len = major.unsigned_abs();
         let (first, past) = if major >= 0 {
@@ -1757,6 +1801,10 @@ impl<'a> Gpi<'a> {
     }
 
     fn draw_box_outline<const N: usize>(&mut self, world: [Point; N], style: BoxStyle) -> GpiResult<()> {
+        self.draw_window(|ps| ps.draw_box_outline_inner(world, style))
+    }
+
+    fn draw_box_outline_inner<const N: usize>(&mut self, world: [Point; N], style: BoxStyle) -> GpiResult<()> {
         let mut corners = world;
         for p in &mut corners {
             *p = self.to_device(*p)?;
@@ -1876,6 +1924,8 @@ impl<'a> DeviceContext<'a> {
         Self {
             memory_extent,
             selected_bitmap: None,
+            #[cfg(feature = "pm-paint")]
+            window: None,
             metafile_device: matches!(kind, SurfaceKind::Metafile | SurfaceKind::QueuedMetafile),
             queued_metafile: matches!(kind, SurfaceKind::QueuedMetafile),
             recorder: None,

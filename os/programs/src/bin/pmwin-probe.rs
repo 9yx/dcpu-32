@@ -1286,6 +1286,7 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, root, (20, 30), b"native PMWIN surface visible\n")?;
+    check_window_dc_gpi(root)?;
     let grandchild = new_window(thread, child, 32, 0);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
@@ -1331,6 +1332,7 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, child, (19, 30), b"native PMWIN child surface visible\n")?;
+    check_window_dc_gpi(child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
     });
@@ -2356,6 +2358,29 @@ fn check_window_dc_transport(hwnd: u32, (screen_x, screen_y): (i32, i32)) -> Res
     })();
     let closed = close(fd).map_err(|_| line!());
     result.and(closed)
+}
+
+#[inline(never)]
+fn check_window_dc_gpi(hwnd: u32) -> Result<(), u32> {
+    use dcpu32_gpi::{device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS}, Point, Rgb};
+
+    let dc = NativeDc::default();
+    dcpu32_programs::gpi_window_dc::open_window_device(hwnd, &dc).map_err(|_| line!())?;
+    if dc.window_handle() != Some(hwnd) { return Err(line!()); }
+    let mut storage = paint_storage();
+    let mut device = NativeDevice::unopened(&dc, &mut storage).map_err(|_| line!())?;
+    let ps = device.create(Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+    let sample = Point::new(3, 59);
+    if ps.point_visible(sample) != Ok(true) || ps.pel_at(sample) != Ok(Rgb::WHITE) {
+        return Err(line!());
+    }
+    ps.set_foreground(-1).map_err(|_| line!())?;
+    ps.set_pel_at(sample).map_err(|_| line!())?;
+    if ps.pel_at(sample) != Ok(Rgb::BLACK) { return Err(line!()); }
+    ps.set_foreground(-2).map_err(|_| line!())?;
+    ps.set_pel_at(sample).map_err(|_| line!())?;
+    if ps.pel_at(sample) != Ok(Rgb::WHITE) { return Err(line!()); }
+    device.destroy(None).map_err(|_| line!())
 }
 
 #[inline(never)]
