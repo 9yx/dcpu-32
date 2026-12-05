@@ -113,6 +113,18 @@ pub unsafe extern "C" fn WINMAPWINDOWPOINTS(thread: &Thread<'_>, from: u32, to: 
     unsafe { (DCPU32_PMWIN_QUEUE.map_window_points)(thread, from, to, points, count) }
 }
 
+#[link_section = ".text.os2.38"]
+#[no_mangle]
+pub extern "C" fn WINLOCKWINDOW(thread: &Thread<'_>, hwnd: u32, acquire: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.lock_window)(thread, hwnd, acquire) }
+}
+
+#[link_section = ".text.os2.39"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWLOCKCOUNT(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_lock_count)(thread, hwnd) }
+}
+
 #[link_section = ".text.os2.45"]
 #[no_mangle]
 pub extern "C" fn WINBEGINPAINT(thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, rect: Option<&mut RectL>) -> u32 {

@@ -71,6 +71,13 @@ struct PmWindow {
     damage: Option<[i32; 4]>,
 }
 
+#[derive(Clone, Copy)]
+struct PmWindowLock {
+    hwnd: u32,
+    process: u32,
+    count: u16,
+}
+
 pub(crate) struct PmSurfacePlacement {
     pub depth: usize,
     pub top_left: [i64; 2],
@@ -168,6 +175,7 @@ pub(crate) struct TopLevelOrder {
 
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
+    pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
     stack: [Option<usize>; MAX_WINDOWS],
     next: u32,
     next_sibling_order: u32,
@@ -182,7 +190,7 @@ pub(crate) struct SessionWindows {
 
 impl SessionWindows {
     pub(crate) const fn new() -> Self {
-        Self { windows: [None; MAX_WINDOWS], stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None, capture: None, caret: None, caret_position: [0; 2], property_atoms: [const { None }; PROPERTY_ATOM_SLOTS], classes: [None; MAX_WINDOWS * 2] }
+        Self { windows: [None; MAX_WINDOWS], pm_locks: [None; MAX_WINDOWS], stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None, capture: None, caret: None, caret_position: [0; 2], property_atoms: [const { None }; PROPERTY_ATOM_SLOTS], classes: [None; MAX_WINDOWS * 2] }
     }
 
     pub(crate) fn reserve(&mut self, process: u32) -> Result<u32, u32> {
@@ -228,6 +236,41 @@ impl SessionWindows {
 
     pub(crate) fn pm_exists(&self, hwnd: u32) -> bool {
         matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
+    }
+
+    pub(crate) fn pm_lock_count(&self, hwnd: u32) -> u32 {
+        self.pm_locks.iter().flatten().filter(|lock| lock.hwnd == hwnd)
+            .map(|lock| u32::from(lock.count)).sum()
+    }
+
+    pub(crate) fn lock_pm_window(&mut self, process: u32, hwnd: u32, acquire: bool) -> Result<(), u32> {
+        if !self.pm_exists(hwnd) { return Err(ENOENT); }
+        let owned = self.pm_locks.iter().position(|lock|
+            lock.is_some_and(|lock| lock.process == process && lock.hwnd == hwnd));
+        if acquire {
+            if self.pm_lock_count(hwnd) >= i16::MAX as u32 { return Err(EOVERFLOW); }
+            let slot = owned.or_else(|| self.pm_locks.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+            let count = self.pm_locks[slot].map_or(1, |lock| lock.count + 1);
+            self.pm_locks[slot] = Some(PmWindowLock { hwnd, process, count });
+        } else {
+            let slot = owned.ok_or(EPERM)?;
+            let lock = self.pm_locks[slot].as_mut().unwrap();
+            lock.count -= 1;
+            if lock.count == 0 { self.pm_locks[slot] = None; }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pm_subtree_locked(&self, hwnd: u32) -> bool {
+        self.pm_locks.iter().flatten().any(|lock| self.pm_in_subtree(hwnd, lock.hwnd))
+    }
+
+    fn reap_pm_locks(&mut self, exited_process: Option<u32>) {
+        for index in 0..self.pm_locks.len() {
+            if self.pm_locks[index].is_some_and(|lock| Some(lock.process) == exited_process || !self.pm_exists(lock.hwnd)) {
+                self.pm_locks[index] = None;
+            }
+        }
     }
 
     fn pm_origin(&self, mut hwnd: u32) -> Option<[i64; 2]> {
@@ -529,6 +572,7 @@ impl SessionWindows {
                 *slot = None;
             }
         }
+        self.reap_pm_locks(None);
     }
 
     pub(crate) fn publish(&mut self, id: u32) -> Result<(), u32> {
@@ -1546,6 +1590,7 @@ impl SessionWindows {
                 *slot = None;
             }
         }
+        self.reap_pm_locks(Some(process));
         for state in self.windows.iter_mut().flatten().filter_map(|window| window.dialog_recovery.as_mut()) {
             if state.caller == Some(process) {
                 state.caller = None;

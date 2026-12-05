@@ -23,6 +23,9 @@ pub const IS_WINDOW: u32 = 17;
 pub const IS_CHILD: u32 = 18;
 pub const MAP_OFFSET: u32 = 19;
 pub const WINDOW_FROM_POINT: u32 = 20;
+pub const LOCK_WINDOW: u32 = 21;
+pub const QUERY_LOCK_COUNT: u32 = 22;
+pub const CANCEL_DESTROY_WINDOW: u32 = 23;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
@@ -51,9 +54,10 @@ pub fn window_relation(operation: u32, window: u32, related: u32) -> [u8; 12] {
     window_request(related as u16, (related >> 16) as u16, operation, window)
 }
 
-pub fn window_from_point(window: u32, point: [i32; 2], descendants: bool) -> [u8; 20] {
+pub fn window_from_point(window: u32, point: [i32; 2], descendants: bool, lock: bool) -> [u8; 20] {
     let mut out = [0; 20];
-    out[..12].copy_from_slice(&window_request(u16::from(descendants), 0, WINDOW_FROM_POINT, window));
+    let flags = u16::from(descendants) | (u16::from(lock) << 1);
+    out[..12].copy_from_slice(&window_request(flags, 0, WINDOW_FROM_POINT, window));
     for (field, value) in out[12..].as_chunks_mut::<4>().0.iter_mut().zip(point) {
         *field = value.to_le_bytes();
     }
@@ -187,11 +191,12 @@ enum Reply {
     Word(u32),
     Point([i32; 2]),
     Rect([i32; 4]),
+    Destroy(u32),
 }
 
 impl Reply {
     fn size(self) -> usize {
-        match self { Self::Word(_) => 4, Self::Point(_) => 8, Self::Rect(_) => 16 }
+        match self { Self::Word(_) | Self::Destroy(_) => 4, Self::Point(_) => 8, Self::Rect(_) => 16 }
     }
 
     fn write(self, output: &mut [u8]) -> Result<usize, u32> {
@@ -203,6 +208,7 @@ impl Reply {
             }
             Self::Point(point) => &point[..],
             Self::Rect(rect) => &rect[..],
+            Self::Destroy(_) => return Err(EAGAIN),
         };
         for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *field = value.to_le_bytes();
@@ -342,9 +348,35 @@ impl Queues {
         Ok(queue.process)
     }
 
-    pub fn query_available(&self, handle: u32) -> Result<(), u32> {
+    pub fn query_process(&self, handle: u32) -> Result<u32, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
+        Ok(queue.process)
+    }
+
+    pub fn begin_destroy(&mut self, handle: u32, hwnd: u32) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Destroy(hwnd));
+    }
+
+    pub fn pending_destroy(&self, handle: u32) -> Option<u32> {
+        match self.queues[self.index(handle).ok()?]?.reply? {
+            Reply::Destroy(hwnd) => Some(hwnd),
+            _ => None,
+        }
+    }
+
+    pub fn pending_destroys(&self) -> impl Iterator<Item = u32> + '_ {
+        self.queues.iter().flatten().filter_map(|queue| match queue.reply {
+            Some(Reply::Destroy(hwnd)) => Some(hwnd),
+            _ => None,
+        })
+    }
+
+    pub fn clear_destroy(&mut self, handle: u32, hwnd: u32) -> Result<(), u32> {
+        if self.pending_destroy(handle) != Some(hwnd) { return Err(ENOENT); }
+        let slot = self.index(handle)?;
+        self.queues[slot].as_mut().unwrap().reply = None;
         Ok(())
     }
 

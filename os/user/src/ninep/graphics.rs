@@ -1033,17 +1033,39 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if self.pm_queues.has_timers(queue) { (self.message_clock)() } else { Ok(0) }
     }
 
+    fn lock_pm_window(&mut self, process: u32, hwnd: u32, acquire: bool) -> Result<(), u32> {
+        if acquire && self.pm_queues.pending_destroys().any(|root| self.windows.pm_in_subtree(root, hwnd)) {
+            return Err(EBUSY);
+        }
+        self.windows.lock_pm_window(process, hwnd, acquire)
+    }
+
+    fn destroy_pm_window(&mut self, window: u32) -> Result<(), u32> {
+        if self.windows.pm_subtree_locked(window) { return Err(EBUSY); }
+        self.windows.expose_pm_parent(window)?;
+        while let Some(hwnd) = self.windows.pm_subtree_leaf(window) {
+            self.pm_queues.discard_window(hwnd);
+            self.calls.remove_window(hwnd);
+            self.windows.release_pm(hwnd);
+        }
+        self.remove_closed_pm_surfaces();
+        Ok(())
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
         if let Ok(record) = <&[u8; 20]>::try_from(bytes) {
             let [flags, op, hwnd, x, y] = record.as_chunks::<4>().0 else { unreachable!() };
             let flags = u32::from_le_bytes(*flags);
-            if u32::from_le_bytes(*op) != pm_queue::WINDOW_FROM_POINT || flags > 1 {
+            if u32::from_le_bytes(*op) != pm_queue::WINDOW_FROM_POINT || flags > 3 {
                 return Err(EINVAL);
             }
-            self.pm_queues.query_available(queue)?;
+            let process = self.pm_queues.query_process(queue)?;
             let hwnd = u32::from_le_bytes(*hwnd);
             let point = [*x, *y].map(|coord| i32::from(i32::from_le_bytes(coord) as i16));
-            let hit = self.windows.pm_window_from_point(hwnd, point, flags != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+            let hit = self.windows.pm_window_from_point(hwnd, point, flags & 1 != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+            if let Some(window) = hit.filter(|_| flags & 2 != 0) {
+                self.lock_pm_window(process, window, true)?;
+            }
             self.pm_queues.set_reply(queue, hit.unwrap_or_default());
             return Ok(record.len());
         }
@@ -1094,8 +1116,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
-                if matches!(operation, pm_queue::IS_WINDOW | pm_queue::IS_CHILD | pm_queue::MAP_OFFSET) {
-                    self.pm_queues.query_available(queue)?;
+                if operation == pm_queue::CANCEL_DESTROY_WINDOW && range == [0; 4] {
+                    if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                    self.pm_queues.clear_destroy(queue, window)?;
+                    return Ok(record.len());
+                }
+                if matches!(operation, pm_queue::IS_WINDOW | pm_queue::IS_CHILD | pm_queue::MAP_OFFSET
+                    | pm_queue::LOCK_WINDOW | pm_queue::QUERY_LOCK_COUNT)
+                {
+                    let process = self.pm_queues.query_process(queue)?;
                     let related = u32::from_le_bytes(range);
                     match operation {
                         pm_queue::IS_WINDOW if related == 0 => {
@@ -1107,6 +1136,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         pm_queue::MAP_OFFSET => {
                             let point = self.windows.pm_map_offset(window, related).ok_or(ENOENT)?;
                             self.pm_queues.set_point_reply(queue, point);
+                        }
+                        pm_queue::LOCK_WINDOW if related <= 1 => {
+                            self.lock_pm_window(process, window, related != 0)?;
+                            self.pm_queues.set_reply(queue, window);
+                        }
+                        pm_queue::QUERY_LOCK_COUNT if related == 0 => {
+                            self.pm_queues.set_reply(queue, self.windows.pm_lock_count(window));
                         }
                         _ => return Err(EINVAL),
                     }
@@ -1160,17 +1196,20 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.pm_queues.set_reply(queue, hwnd);
                         return Ok(record.len());
                     }
-                    pm_queue::DESTROY_WINDOW if range == [0; 4] => {
+                    pm_queue::DESTROY_WINDOW if u32::from_le_bytes(range) <= 1 => {
                         if self.windows.pm_queue(window) != Some(queue) {
                             return Err(EPERM);
                         }
-                        self.windows.expose_pm_parent(window)?;
-                        while let Some(hwnd) = self.windows.pm_subtree_leaf(window) {
-                            self.pm_queues.discard_window(hwnd);
-                            self.calls.remove_window(hwnd);
-                            self.windows.release_pm(hwnd);
+                        if self.pm_queues.pending_destroys().any(|root| {
+                            self.windows.pm_in_subtree(root, window) || self.windows.pm_in_subtree(window, root)
+                        }) {
+                            return Err(EBUSY);
                         }
-                        self.remove_closed_pm_surfaces();
+                        if range[0] == 0 {
+                            self.destroy_pm_window(window)?;
+                        } else {
+                            self.pm_queues.begin_destroy(queue, window);
+                        }
                         return Ok(record.len());
                     }
                     pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT => {
@@ -1729,10 +1768,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 if self.pm_queues.dispatches_sent(handle) && self.calls.pm_call_pending(handle)
                 => pm_queue::SEND_BYTES as i64,
             GraphicsNode::PmQueueOwner(handle) => {
-                let ready = self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
-                    self.windows.pm_in_subtree(parent, hwnd)
-                })?;
-                if ready == 0 && self.pm_paint(handle).is_some() { pm_queue::MESSAGE_BYTES as i64 } else { ready }
+                if let Some(window) = self.pm_queues.pending_destroy(handle) {
+                    if self.windows.pm_subtree_locked(window) { 0 } else { 4 }
+                } else {
+                    let ready = self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
+                        self.windows.pm_in_subtree(parent, hwnd)
+                    })?;
+                    if ready == 0 && self.pm_paint(handle).is_some() { pm_queue::MESSAGE_BYTES as i64 } else { ready }
+                }
             }
             GraphicsNode::PmCall(slot) => self.calls.result_size(slot) as i64,
             GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
@@ -2131,6 +2174,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmQueueOwner(handle) => {
+                if let Some(window) = self.pm_queues.pending_destroy(handle) {
+                    let reply = output.get_mut(..4).ok_or(EINVAL)?;
+                    if self.windows.pm_subtree_locked(window) { return Err(EAGAIN); }
+                    self.destroy_pm_window(window)?;
+                    self.pm_queues.clear_destroy(handle, window)?;
+                    reply.copy_from_slice(&window.to_le_bytes());
+                    return Ok(reply.len());
+                }
                 let now = self.pm_queue_time(handle)?;
                 let [x, y] = self.routed_pointer;
                 let point = [x, self.pointer_clip.bottom - 1 - y];
@@ -3863,7 +3914,7 @@ mod tests {
         export.write(queue, 0, &position(child, -2, 1, 3)).unwrap();
         export.write(queue, 0, &position(grandchild, 2, 1, 3)).unwrap();
         let hit = |export: &mut GraphicsExport<'_, _>, window, point, descendants| {
-            let request = pm_queue::window_from_point(window, point, descendants);
+            let request = pm_queue::window_from_point(window, point, descendants, false);
             assert_eq!(export.write(queue, 0, &request), Ok(20));
             let mut reply = [0; 4];
             assert_eq!(export.read(queue, 0, &mut reply), Ok(4));
@@ -5550,6 +5601,52 @@ mod tests {
         assert_eq!(export.stat_open(node, receiver).unwrap().st_size, 0);
         export.close(receiver);
         assert_eq!(export.write(sender, 0, &pm_queue::post_window(sibling, 0x401, 0, 0)), Err(ENOENT));
+    }
+
+    #[test]
+    fn pmqueue_waits_for_locked_descendants_and_reaps_process_locks() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let owner = export.open_io(node, O_RDWR, 10).unwrap();
+        let locker = export.open_io(node, O_RDWR, 20).unwrap();
+        let other = export.open_io(node, O_RDWR, 30).unwrap();
+        export.write(owner, 0, &pm_queue::bind(5, 2)).unwrap();
+        let mut reply = [0; 4];
+        export.read(owner, 0, &mut reply).unwrap();
+        let mut create = |parent| {
+            export.write(owner, 0, &pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent)).unwrap();
+            export.read(owner, 0, &mut reply).unwrap();
+            u32::from_le_bytes(reply)
+        };
+        let parent = create(pm_queue::HWND_OBJECT);
+        let child = create(parent);
+        let lock = pm_queue::window_request(1, 0, pm_queue::LOCK_WINDOW, child);
+        export.write(locker, 0, &lock).unwrap();
+        export.read(locker, 0, &mut reply).unwrap();
+        assert_eq!(u32::from_le_bytes(reply), child);
+        let destroy = pm_queue::window_request(1, 0, pm_queue::DESTROY_WINDOW, parent);
+        export.write(owner, 0, &destroy).unwrap();
+        assert_eq!(export.stat_open(node, owner).unwrap().st_size, 0);
+        assert_eq!(export.read(owner, 0, &mut reply), Err(EAGAIN));
+        assert_eq!(export.write(other, 0, &lock), Err(EBUSY));
+        let unlock = pm_queue::window_request(0, 0, pm_queue::LOCK_WINDOW, child);
+        assert_eq!(export.write(other, 0, &unlock), Err(EPERM));
+        let cancel = pm_queue::window_request(0, 0, pm_queue::CANCEL_DESTROY_WINDOW, parent);
+        export.write(owner, 0, &cancel).unwrap();
+        export.write(owner, 0, &destroy).unwrap();
+        export.close(locker);
+        assert_eq!(export.stat_open(node, owner).unwrap().st_size, 0);
+        export.reset_process(20);
+        assert_eq!(export.stat_open(node, owner).unwrap().st_size, 4);
+        assert_eq!(export.read(owner, 0, &mut [0; 3]), Err(EINVAL));
+        assert!(export.windows.pm_exists(child));
+        assert_eq!(export.read(owner, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), parent);
+        assert!(!export.windows.pm_exists(parent) && !export.windows.pm_exists(child));
     }
 
     #[test]

@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
     HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
@@ -30,6 +30,8 @@ static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
 static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
+static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
+static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
@@ -58,6 +60,9 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             1
         }
         WM_DESTROY => {
+            if hwnd == LOCK_TEST_WINDOW.load(Relaxed) {
+                LOCK_DESTROY_NOTIFIED.store(1, Release);
+            }
             let destroy: DestroyWindow = unsafe { core::mem::transmute(DESTROY_ENTRY.load(Relaxed)) };
             if destroy(thread, hwnd) != 0 {
                 record(0xf);
@@ -461,7 +466,8 @@ fn check_window_state(
         }
     }
     check_window_queries(&entry, thread, root, child, grandchild)?;
-    if destroy(thread, grandchild) != 1 || validate(thread, root, None, 1) != 1 {
+    check_window_lock(&entry, thread, root, grandchild, destroy)?;
+    if validate(thread, root, None, 1) != 1 {
         return Err(line!());
     }
     let child_pos = WindowPos {
@@ -560,6 +566,75 @@ fn check_window_queries(
         || unsafe { map(thread, 0, grandchild, points.as_mut_ptr(), 1) } != 1
         || points[0] != Point::new(1, 2) || show(thread, root, 1) != 1
     {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+type LockWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+type QueryLockCount = extern "C" fn(&Thread<'_>, u32) -> u32;
+type IsWindow = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+
+#[derive(Clone, Copy)]
+struct CheckedWindowLock {
+    hwnd: u32,
+    lock: LockWindow,
+    count: QueryLockCount,
+    is_window: IsWindow,
+}
+
+unsafe extern "C" fn release_test_lock(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let test = unsafe { *arg.cast::<CheckedWindowLock>() };
+    let mut buffer = [];
+    let thread = Thread::new(&mut buffer);
+    let mut waiting = false;
+    for _ in 0..50 {
+        if (test.lock)(&thread, test.hwnd, 1) == 0 {
+            waiting = LOCK_DESTROY_NOTIFIED.load(Acquire) == 1
+                && (test.count)(&thread, test.hwnd) == 1
+                && (test.is_window)(&thread, 0, test.hwnd) == 1;
+            break;
+        }
+        if (test.lock)(&thread, test.hwnd, 0) != test.hwnd { break; }
+        let delay = dcpu32_user::time::Timespec::new(0, 10_000_000);
+        if dcpu32_user::time::nanosleep(delay, None).is_err() { break; }
+    }
+    let released = (test.lock)(&thread, test.hwnd, 0) == test.hwnd;
+    usize::from(!(waiting && released)) as *mut core::ffi::c_void
+}
+
+fn check_window_lock(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    parent: u32, hwnd: u32, destroy: DestroyWindow,
+) -> Result<(), u32> {
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let is_window: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let hit: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(35, b"WINWINDOWFROMPOINT")?) };
+    let mut buffer = [];
+    let unbound = Thread::new(&mut buffer);
+    if count(thread, hwnd) != 0 || lock(&unbound, hwnd, 0) != 0
+        || hit(&unbound, parent, Some(&Point::new(7, 7)), 1, 1) != hwnd
+        || count(thread, hwnd) != 1 || lock(thread, hwnd, 1) != hwnd
+        || count(&unbound, hwnd) != 2 || lock(&unbound, hwnd, 0) != hwnd
+        || count(thread, hwnd) != 1
+    {
+        return Err(line!());
+    }
+    LOCK_DESTROY_NOTIFIED.store(0, Relaxed);
+    LOCK_TEST_WINDOW.store(hwnd, Relaxed);
+    let mut args = CheckedWindowLock { hwnd, lock, count, is_window };
+    let mut receiver = 0;
+    let argument = (&mut args as *mut CheckedWindowLock).cast();
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut receiver, core::ptr::null(), release_test_lock, argument) } != 0 {
+        let _ = lock(thread, hwnd, 0);
+        return Err(line!());
+    }
+    let destroyed = destroy(thread, hwnd);
+    let joined = dcpu32_user::pthread::thread_join(receiver);
+    LOCK_TEST_WINDOW.store(0, Relaxed);
+    if destroyed != 1 || joined != Ok(0) || is_window(thread, 0, hwnd) != 0 || count(thread, hwnd) != 0 {
         return Err(line!());
     }
     Ok(())

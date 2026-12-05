@@ -35,6 +35,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     is_child: window::is_child,
     window_from_point: window::window_from_point,
     map_window_points: window::map_window_points,
+    lock_window: window::lock_window,
+    query_window_lock_count: window::query_window_lock_count,
 };
 
 fn owner() -> Option<(u32, u32)> {

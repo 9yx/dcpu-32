@@ -1,5 +1,8 @@
 use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
-use dcpu32_user::{close, getpid, open, process::sched_yield, EINTR, O_CLOEXEC, O_RDWR};
+use dcpu32_user::{
+    close, getpid, open, poll::{poll, PollFd, POLLIN}, process::sched_yield,
+    EAGAIN, EINTR, O_CLOEXEC, O_RDWR,
+};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
@@ -118,6 +121,14 @@ fn session_window(hwnd: u32) -> u32 {
     }
 }
 
+fn public_window(hwnd: u32) -> u32 {
+    match hwnd {
+        HWND_DESKTOP => DESKTOP_WINDOW,
+        HWND_OBJECT => OBJECT_WINDOW,
+        _ => hwnd,
+    }
+}
+
 pub(super) extern "C" fn is_window(thread: &Thread<'_>, _anchor: u32, hwnd: u32) -> u32 {
     let request = wire::window_request(0, 0, wire::IS_WINDOW, session_window(hwnd));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
@@ -132,12 +143,18 @@ pub(super) extern "C" fn window_from_point(
     thread: &Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32,
 ) -> u32 {
     let Some(point) = point else { return 0; };
-    if lock != 0 { return 0; }
-    let request = wire::window_from_point(session_window(hwnd), [point.x, point.y], descendants != 0);
-    match window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default() {
-        HWND_DESKTOP => DESKTOP_WINDOW,
-        hwnd => hwnd,
-    }
+    let request = wire::window_from_point(session_window(hwnd), [point.x, point.y], descendants != 0, lock != 0);
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
+pub(super) extern "C" fn lock_window(thread: &Thread<'_>, hwnd: u32, acquire: u32) -> u32 {
+    let request = wire::window_request(u16::from(acquire != 0), 0, wire::LOCK_WINDOW, session_window(hwnd));
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
+pub(super) extern "C" fn query_window_lock_count(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    let request = wire::window_request(0, 0, wire::QUERY_LOCK_COUNT, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
 /// # Safety
@@ -210,10 +227,31 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
         }
     }
     // The callback can destroy the queue. That operation releases each server HWND.
-    let removed = queue_descriptor(thread) != Some(queue)
-        || write_record(queue.1, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd)).is_ok();
+    let removed = queue_descriptor(thread) != Some(queue) || wait_for_destroy(queue.1, hwnd);
     thread.end_window_destruction(hwnd, removed);
     removed
+}
+
+fn wait_for_destroy(fd: i32, hwnd: u32) -> bool {
+    if write_record(fd, &wire::window_request(1, 0, wire::DESTROY_WINDOW, hwnd)).is_err() {
+        return false;
+    }
+    let mut fds = [PollFd { fd, events: POLLIN, revents: 0 }];
+    let mut reply = [0; 4];
+    loop {
+        match poll(&mut fds, -1) {
+            Err(EINTR) => continue,
+            Ok(_) if fds[0].revents & POLLIN != 0 => (),
+            _ => break,
+        }
+        match read(fd, &mut reply) {
+            Ok(4) if u32::from_le_bytes(reply) == hwnd => return true,
+            Err(EINTR | EAGAIN) => continue,
+            _ => break,
+        }
+    }
+    let _ = write_record(fd, &wire::window_request(0, 0, wire::CANCEL_DESTROY_WINDOW, hwnd));
+    false
 }
 
 pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
