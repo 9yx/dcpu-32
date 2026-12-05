@@ -714,10 +714,10 @@ impl Kernel {
     }
 
     fn terminal_io_access(&mut self, terminal: u32, kind: u32, deferred: u32) {
-        use dcpu32_os_abi::terminal::{CHANGE, READ, WRITE};
+        use dcpu32_os_abi::terminal::{CHANGE, CONSOLE, READ, WRITE};
         use super::EAGAIN;
 
-        if terminal == 0 || !matches!(kind, READ | WRITE | CHANGE) || deferred > 1 {
+        if !matches!(kind, READ | WRITE | CHANGE) || deferred > 1 {
             return self.tasks[SERVER].error(EINVAL);
         }
         let caller = if deferred == 0 {
@@ -735,9 +735,13 @@ impl Kernel {
             slot
         };
         let member = self.tasks[caller].membership;
-        let background = task_slot(member.session).and_then(|slot| self.terminal_sessions[slot])
-            .is_some_and(|entry| entry.session == member.session && entry.terminal == terminal
-                && entry.foreground != member.group);
+        let background = if terminal == CONSOLE {
+            self.in_console_background(member)
+        } else {
+            task_slot(member.session).and_then(|slot| self.terminal_sessions[slot])
+                .is_some_and(|entry| entry.session == member.session && entry.terminal == terminal
+                    && entry.foreground != member.group)
+        };
         let result = if !background {
             Ok(0)
         } else if kind == WRITE {

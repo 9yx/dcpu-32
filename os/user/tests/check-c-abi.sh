@@ -1055,7 +1055,7 @@ mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
 install -m 755 "$bins/sh" "$tmp/wordexp-root/bin/sh"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
-for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
+for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
@@ -1097,14 +1097,14 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
             aio|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
-            pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs)
+            pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs|console-job)
                 # Inject input at the point where the guest has blocked in read.
                 "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 --rtc-us 0 \
                     < /dev/null > "$tmp/out" 2> "$tmp/status" || true
                 waiting=$(sed -n 's/^Waiting steps=\([0-9]*\) .*/\1/p' "$tmp/status")
                 test -n "$waiting"
                 printf '%s rx 65\n%s rx 10\n' "$waiting" "$waiting" > "$tmp/terminal.events"
-                if [ "$name" = pthread-terminal-attrs ]; then
+                if [ "$name" = pthread-terminal-attrs ] || [ "$name" = console-job ]; then
                     printf '%s rx 66\n%s rx 10\n' "$waiting" "$waiting" >> "$tmp/terminal.events"
                 fi
                 set -- --rtc-us 0 --events "$tmp/terminal.events"
@@ -1118,6 +1118,8 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/aio.c" "$root/os/
             printf '%s\n' '<155> UTC probe[1]: 19 details Permission denied %m' '<140> UTC probe[1]: worker\x0aesc\x1b' '<11> UTC guest: default tag' 'syslog ok' 'console: stopped' | cmp - "$tmp/log"
         elif [ "$name" = pthread-cancel-terminal ] || [ "$name" = pthread-cancel-console-read ]; then
             printf 'A\n%s ok\nconsole: stopped\n' "${name#pthread-}" | cmp - "$tmp/out"
+        elif [ "$name" = console-job ]; then
+            printf 'A\nB\njob wrote\njob wrote\nconsole-job ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = pthread-terminal-attrs ]; then
             printf 'A\nterminal-attrs ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = pthread-cancel-console-write ]; then

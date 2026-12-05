@@ -5,7 +5,7 @@ use crate::{
     filesystem::{FileSystem, Node, RemoteHandle},
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
     terminal::{ReadTimer, Terminal},
-    termios::{Termios, ICANON},
+    termios::{Termios, ICANON, TOSTOP},
     EAGAIN, EINVAL, EIO,
 };
 use dcpu32_os_abi::{signal::RESTART_DEFERRED, IO_BUFFER_MAX};
@@ -363,13 +363,19 @@ mod tests {
         assert_eq!(server.dispatch(1, [TERMINAL_PRIORITY_BYTE, 0, 0, 0], |_| panic!(), |_| Ok(None))[0], crate::EBADF);
     }
 
+    fn allow_deferred_console_change(_: u32, request: Message) -> Result<Message, u32> {
+        use dcpu32_os_abi::terminal::{ACCESS, CHANGE, CONSOLE};
+        assert_eq!(request, [ACCESS, CONSOLE, CHANGE, 1]);
+        Ok([0; 4])
+    }
+
     #[test]
     fn console_attributes_are_copied_at_submission_and_applied_after_drain() {
         use crate::protocol::TCFLOW;
         use crate::termios::{TCOFLUSH, TCOOFF, TCOON, TCSADRAIN};
 
         static COPIES: AtomicU64 = AtomicU64::new(0);
-        let mut server = Server::new().with_input_copy(|caller, dst| {
+        let mut server = Server::new().with_terminal_control(allow_deferred_console_change).with_input_copy(|caller, dst| {
             assert_eq!(caller, 1);
             COPIES.fetch_add(1, Ordering::Relaxed);
             let mut attrs = Termios::INITIAL;
@@ -406,7 +412,7 @@ mod tests {
         use crate::protocol::TCFLOW;
         use crate::termios::{TCOOFF, TCOON};
 
-        let mut server = Server::new();
+        let mut server = Server::new().with_terminal_control(allow_deferred_console_change);
         let stopped = |_| panic!("output must remain stopped");
         assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOOFF, 0], stopped, |_| Ok(None)), [0; 4]);
         let mut input = b"a\n".iter().copied();
@@ -649,7 +655,10 @@ impl<D: BlockDevice> Server<'_, D> {
     pub fn next_terminal_output_reply(
         &mut self, mut put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<(u32, Message)> {
+        use dcpu32_os_abi::terminal::{ACCESS, CHANGE, CONSOLE, WRITE};
         self.terminal.service_output(&mut put);
+        let control = self.terminal_control;
+        let access = |caller, kind| control(caller, [ACCESS, CONSOLE, kind, 1]).map(|_| ());
         let mut ready = self.terminal_drainers;
         if !self.terminal.output_stopped() {
             ready |= self.terminal_writers;
@@ -660,13 +669,19 @@ impl<D: BlockDevice> Server<'_, D> {
             ready &= !bit;
             let transfer = &mut self.transfers[slot];
             let caller = transfer.endpoint;
-            if let Some(write) = transfer.terminal_write.take() {
+            if let Some(write) = transfer.terminal_write {
+                let kind = if self.terminal.attrs.c_lflag & TOSTOP != 0 { CHANGE } else { WRITE };
+                let allowed = access(caller, kind);
+                if allowed == Err(EAGAIN) {
+                    continue;
+                }
+                transfer.terminal_write = None;
                 self.terminal_writers &= !bit;
                 let handle = self.files.terminal_handle(write.file);
                 let input = &transfer.pipe.internet_buffer()[..write.count];
-                let reply = super::Request::<D>::send_terminal(
+                let reply = allowed.and_then(|()| super::Request::<D>::send_terminal(
                     &mut self.fs, &mut self.terminal, handle, input, &mut put,
-                ).map_or_else(|errno| [errno, 0, 0, 0], |count| [0, count, 0, 0]);
+                )).map_or_else(|errno| [errno, 0, 0, 0], |count| [0, count, 0, 0]);
                 transfer.pipe.release_hold(&mut self.files);
                 self.finish_file_releases();
                 return Some((caller, reply));
@@ -674,8 +689,13 @@ impl<D: BlockDevice> Server<'_, D> {
             let wait = transfer.terminal_drain.expect("pending terminal drain");
             let result = match wait {
                 TerminalDrain::Console(_) if self.terminal.output_pending() => continue,
-                TerminalDrain::Console(Some(change)) => change.apply(&mut self.terminal, get),
-                TerminalDrain::Console(None) => Ok(()),
+                TerminalDrain::Console(change) => match access(caller, CHANGE) {
+                    Err(EAGAIN) => continue,
+                    result => result.and_then(|()| match change {
+                        Some(change) => change.apply(&mut self.terminal, get),
+                        None => Ok(()),
+                    }),
+                },
                 TerminalDrain::Pty { index, change } => {
                     let node = self.files.file_ref(index).node;
                     let result = check_pty_change(self.terminal_control, caller, node, true)

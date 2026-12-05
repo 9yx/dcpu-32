@@ -16,6 +16,8 @@ pub const DELIVER_EVENTS: u32 = 4;
 /// A identifies the live caller. A WRITE check returns 1 for a caller whose
 /// terminal attributes must be checked for TOSTOP, or 0 for immediate access.
 pub const ACCESS: u32 = 5;
+/// The system console is addressed as zero for ACCESS checks.
+pub const CONSOLE: u32 = 0;
 pub const READ: u32 = 0;
 pub const WRITE: u32 = 1;
 pub const CHANGE: u32 = 2;
