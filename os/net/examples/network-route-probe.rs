@@ -8,9 +8,24 @@ fn main() {}
 #[cfg(target_arch = "dcpu32")]
 mod guest {
     use dcpu32_user::{close, netlink::*, setuid, socket::socket, write, EPERM};
-    dcpu32_user::entry!(run);
+    #[unsafe(no_mangle)]
+    pub extern "C" fn _start() -> ! { dcpu32_user::exit(run()) }
+
+    #[panic_handler]
+    fn report_failure(info: &core::panic::PanicInfo<'_>) -> ! {
+        use core::fmt::{self, Write};
+        struct Console;
+        impl Write for Console {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                dcpu32_user::write(2, text.as_bytes()).map(|_| ()).map_err(|_| fmt::Error)
+            }
+        }
+        let _ = writeln!(Console, "{info}");
+        dcpu32_user::exit(127)
+    }
 
     unsafe extern "C" {
+        fn __dcpu_errno_location() -> *const i32;
         fn bind(fd: i32, a: *const u8, n: u32) -> i32;
         fn getsockname(fd: i32, a: *mut u8, n: *mut u32) -> i32;
         fn sendto(fd: i32, b: *const u8, n: usize, flags: i32, a: *const u8, alen: u32) -> isize;
@@ -18,6 +33,7 @@ mod guest {
             -> isize;
     }
 
+    #[track_caller]
     fn exchange(
         fd: i32,
         port: u32,
@@ -36,7 +52,7 @@ mod guest {
         let kernel = Address::KERNEL.bytes();
         assert_eq!(
             unsafe { sendto(fd, req.as_ptr(), n, 0, kernel.as_ptr(), 12) },
-            n as isize
+            n as isize, "netlink fd={fd} kind={kind} errno={}", unsafe { *__dcpu_errno_location() }
         );
         let mut from = [0xff; 12];
         let mut len = 12;
@@ -57,6 +73,74 @@ mod guest {
         assert_eq!(&output[12..16], &port.to_le_bytes());
         got as usize
     }
+    fn namespaces(original: i32, port: u32, out: &mut [u8]) {
+        use dcpu32_user::{linux_process::{setns, unshare, CLONE_NEWNET}, open, O_RDONLY};
+        use dcpu32_user::socket::{bind_ipv4, recvfrom_ipv4, sendto_ipv4, AF_INET, SOCK_DGRAM};
+        use core::net::{Ipv4Addr, SocketAddrV4};
+
+        let root = open(b"/proc/self/ns/net", O_RDONLY).unwrap();
+        let name = [1u8, 0, 0, b'n', 0, b's'];
+        let original_unix = socket(dcpu32_user::socket::AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(unsafe { bind(original_unix, name.as_ptr(), name.len() as u32) }, 0);
+        unshare(CLONE_NEWNET).unwrap();
+        let private_unix = socket(dcpu32_user::socket::AF_UNIX, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(unsafe { bind(private_unix, name.as_ptr(), name.len() as u32) }, 0);
+        for (fd, byte) in [(original_unix, 41u8), (private_unix, 42)] {
+            assert_eq!(unsafe { sendto(fd, &byte, 1, 0, name.as_ptr(), name.len() as u32) }, 1);
+        }
+        let mut byte = [0];
+        for (fd, expected) in [(private_unix, 42), (original_unix, 41)] {
+            assert_eq!(dcpu32_user::socket::recv(fd, &mut byte, 0), Ok(1));
+            assert_eq!(byte[0], expected);
+            close(fd).unwrap();
+        }
+        let private = open(b"/proc/self/ns/net", O_RDONLY).unwrap();
+        let route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+        let local = Address { port, groups: 0 }.bytes();
+        assert_eq!(unsafe { bind(route, local.as_ptr(), 12) }, 0);
+        exchange(original, port, RTM_GETLINK, NLM_F_DUMP, &[0], out);
+        assert_eq!(&out[18..20], &1u16.to_le_bytes());
+        exchange(route, port, RTM_GETLINK, NLM_F_DUMP, &[0], out);
+        assert_eq!(&out[18..20], &772u16.to_le_bytes());
+        assert_eq!(out[24] & 1, 0);
+        let mut link = [0; 16];
+        link[4] = 1;
+        link[8] = 1;
+        link[12] = 1;
+        exchange(route, port, RTM_NEWLINK, NLM_F_ACK, &link, out);
+        assert_eq!(&out[16..20], &[0; 4]);
+        let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12345);
+        let rx = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        let tx = socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        bind_ipv4(rx, endpoint).unwrap();
+        setns(root, CLONE_NEWNET).unwrap();
+        assert_eq!(sendto_ipv4(tx, b"private", 0, endpoint), Ok(7));
+        let mut packet = [0; 7];
+        assert_eq!(recvfrom_ipv4(rx, &mut packet, 0).unwrap().0, packet.len());
+        assert_eq!(&packet, b"private");
+        setns(private, 0).unwrap();
+        exchange(route, port, RTM_GETLINK, NLM_F_DUMP, &[0], out);
+        assert_eq!(out[24] & 1, 1);
+        setns(root, 0).unwrap();
+        // Keep the first stack alive solely through sockets while the two
+        // remaining slots are pinned by namespace descriptors.
+        close(private).unwrap();
+        let mut pins = [0; 2];
+        for pin in &mut pins {
+            unshare(CLONE_NEWNET).unwrap();
+            *pin = open(b"/proc/self/ns/net", O_RDONLY).unwrap();
+        }
+        assert_eq!(unshare(CLONE_NEWNET), Err(dcpu32_user::ENOSPC));
+        for fd in [rx, tx, route] { close(fd).unwrap(); }
+        unshare(CLONE_NEWNET).unwrap();
+        let recycled = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+        assert_eq!(unsafe { bind(recycled, local.as_ptr(), 12) }, 0);
+        exchange(recycled, port, RTM_GETLINK, NLM_F_DUMP, &[0], out);
+        assert_eq!(out[24] & 1, 0);
+        setns(root, 0).unwrap();
+        for fd in [recycled, pins[0], pins[1], root] { close(fd).unwrap(); }
+    }
+
     fn run() -> i32 {
         let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
         assert_eq!(unsafe { bind(fd, Address::KERNEL.bytes().as_ptr(), 12) }, 0);
@@ -106,6 +190,7 @@ mod guest {
                 kind == RTM_NEWADDR
             );
         }
+        namespaces(fd, port, &mut out);
         setuid(1000).unwrap();
         exchange(fd, port, RTM_NEWROUTE, 0x600 | NLM_F_ACK, &route, &mut out);
         assert_eq!(&out[16..20], &(-(EPERM as i32)).to_le_bytes());

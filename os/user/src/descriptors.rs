@@ -42,6 +42,7 @@ pub(crate) struct LocalSocket {
     pub(crate) binding: Option<((u32, u64), UnixAddress)>,
     pub(crate) peer: UnixAddress,
     pub(crate) internet: Option<u8>,
+    pub(crate) network_group: usize,
     pub(crate) netlink: Option<(u32,i32)>,
     connect_error: Option<(u32, bool)>,
     nonblocking: bool,
@@ -57,7 +58,7 @@ impl LocalSocket {
     fn new(nonblocking: bool, queues: Option<(usize, usize)>) -> Self {
         Self {
             kind: SocketKind::Stream, queues, packet: None, binding: None, peer: UnixAddress::UNNAMED,
-            connect_error: None, nonblocking, accepted: false, internet: None, netlink: None,
+            connect_error: None, nonblocking, accepted: false, internet: None, network_group: 0, netlink: None,
             timeout: [0; 2], refs: 1,
             backlog: 0, pending: [0; SOMAXCONN], count: 0,
         }
@@ -198,6 +199,7 @@ pub(crate) struct OpenFiles {
     boot_console: Option<[RemoteHandle; 2]>,
     pub(crate) terminal_handshake_owner: Option<OpenFile>,
     sockets: [Option<LocalSocket>; SOCKETS],
+    next_abstract_inode: u64,
     packets: packet::PacketSockets,
     rights: rights::Queues,
     connects: ConnectQueue,
@@ -227,6 +229,7 @@ impl OpenFiles {
             boot_console: None,
             terminal_handshake_owner: None,
             sockets: [None; SOCKETS],
+            next_abstract_inode: 1,
             packets: packet::PacketSockets::new(),
             rights: rights::Queues::new(),
             connects: ConnectQueue::new(),
@@ -251,10 +254,31 @@ impl OpenFiles {
         Some(&name[..name.iter().position(|&b| b == 0)?])
     }
 
+    pub(crate) fn abstract_socket(&self, source: usize, name: &[u8]) -> Option<(u32, u64)> {
+        let source = self.sockets[source].as_ref()?;
+        self.sockets.iter().flatten().filter(|s| !s.accepted && s.kind == source.kind
+            && s.network_group == source.network_group).find_map(|s| {
+                let (inode, address) = s.binding?;
+                (address.abstract_name() == Some(name)).then_some(inode)
+            })
+    }
+
+    pub(crate) fn bind_abstract(&mut self, socket: usize, name: &[u8]) -> Result<(u32, u64), u32> {
+        if self.abstract_socket(socket, name).is_some() { return Err(crate::EADDRINUSE); }
+        let inode = self.next_abstract_inode;
+        self.next_abstract_inode = inode.checked_add(1).ok_or(crate::EOVERFLOW)?;
+        Ok((u32::MAX - 4, inode))
+    }
+
+    pub(crate) fn pins_network(&self, group: usize) -> bool {
+        self.sockets.iter().flatten().any(|socket| socket.network_group == group)
+    }
+
     pub(crate) fn netlink_bind(&mut self, socket: usize, requested: u32, pid: u32) -> Result<u32,u32> {
         let state = self.socket(socket).netlink.ok_or(EINVAL)?;
         if state.0 != 0 {return Err(EINVAL)}
-        let used = |p| self.sockets.iter().flatten().any(|s| s.netlink.is_some_and(|(port,_)|port==p));
+        let group = self.socket(socket).network_group;
+        let used = |p| self.sockets.iter().flatten().any(|s| s.network_group == group && s.netlink.is_some_and(|(port,_)|port==p));
         let mut port=if requested==0 {pid} else {requested};
         if used(port) {
             if requested!=0 {return Err(crate::EADDRINUSE)}
@@ -1046,6 +1070,26 @@ fn fd_flags(open_flags: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abstract_socket_names_keep_embedded_nuls_and_are_scoped_by_namespace_and_type() {
+        let mut files = OpenFiles::new();
+        let mut descriptors = Descriptors::new();
+        let address = UnixAddress::decode(&[1, 0, 0, b'q', 0]).unwrap();
+        let name = address.abstract_name().unwrap();
+        assert_eq!(name, b"q\0");
+        assert!(address.path().is_none());
+        for (group, kind) in [(0, SocketKind::Datagram), (1, SocketKind::Datagram), (0, SocketKind::Stream)] {
+            let fd = descriptors.socket(kind, 0, &mut files).unwrap();
+            let slot = descriptors.socket_index(fd).unwrap();
+            files.socket(slot).network_group = group;
+            let inode = files.bind_abstract(slot, name).unwrap();
+            files.socket(slot).binding = Some((inode, address));
+            assert_eq!(files.abstract_socket(slot, name), Some(inode));
+            assert_eq!(files.abstract_socket(slot, b"q"), None);
+            assert_eq!(files.bind_abstract(slot, name), Err(crate::EADDRINUSE));
+        }
+    }
 
     #[test]
     fn pinned_descriptions_have_separate_capacity_and_end_on_exec() {

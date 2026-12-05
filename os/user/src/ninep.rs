@@ -46,6 +46,11 @@ pub(crate) fn proc_mount_owner(stat: crate::stat::Stat, link: bool) -> Option<u3
     proc_namespace_owner(stat, tag, mode)
 }
 
+pub(crate) fn proc_net_owner(stat: crate::stat::Stat, link: bool) -> Option<u32> {
+    let (tag, mode) = if link {(1<<46,crate::stat::S_IFLNK)} else {(1<<47,crate::stat::S_IFREG)};
+    proc_namespace_owner(stat, tag, mode)
+}
+
 pub(crate) fn proc_uts_owner(stat: crate::stat::Stat, link:bool) -> Option<u32> {
     let (tag, mode) = if link {(1<<39,crate::stat::S_IFLNK)} else {(1<<40,crate::stat::S_IFREG)};
     proc_namespace_owner(stat, tag, mode)
@@ -170,7 +175,7 @@ pub use message_control::{clipboard_name_request, MESSAGE_CONTROL_PATH, PROPERTY
 #[cfg(feature = "graphics")]
 pub use crate::message_atoms::{FIRST_CLIPBOARD_NAME, MESSAGE_NAME_MAX};
 pub use mount::ArchiveMount;
-pub use network_mount::NetworkMount;
+pub use network_mount::{NetworkMount, NetworkNamespaces};
 pub use crate::pty::PtyId;
 pub use placed::PlacedTree;
 pub use pty::{PtyExport, PtyNode};

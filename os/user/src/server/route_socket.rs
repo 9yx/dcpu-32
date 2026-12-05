@@ -16,6 +16,7 @@ impl<D: BlockDevice> Server<'_, D> {
     ) -> Result<u32, u32> {
         let [header, _, lo, hi] = request;
         let op = header & 0xffff;
+        let group = self.files.socket(index).network_group;
         let (bound, _) = self.files.socket(index).netlink.ok_or(EINVAL)?;
         match op {
             SOCKET_NAME | SOCKET_PEER => {
@@ -113,7 +114,7 @@ impl<D: BlockDevice> Server<'_, D> {
             .network
             .as_mut()
             .ok_or(crate::ENODEV)?
-            .route(&frame[..8 + count], reply)?;
+            .route_in_namespace(group, &frame[..8 + count], reply)?;
         if n != 0 {
             self.files
                 .send_packet(

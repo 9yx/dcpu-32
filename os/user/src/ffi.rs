@@ -865,6 +865,9 @@ unsafe fn unix_address(
     if family != AF_UNIX as u16 {
         return Err(crate::EAFNOSUPPORT);
     }
+    if length > 2 && unsafe { address.add(2).read() } == 0 {
+        return UnixAddress::decode(unsafe { core::slice::from_raw_parts(address, length as usize) });
+    }
     let mut path = [0; UNIX_PATH_MAX];
     for (index, byte) in path[..length as usize - 2].iter_mut().enumerate() {
         *byte = unsafe { address.add(index + 2).read() };

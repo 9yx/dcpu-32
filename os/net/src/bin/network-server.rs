@@ -31,6 +31,36 @@ mod guest {
 
     static mut UDP: UdpBuffers = UdpBuffers::new();
 
+    const PRIVATE: usize = dcpu32_os_abi::NETWORK_NAMESPACES - 1;
+    struct PrivateStorage {
+        rx: [[u8; BUFFER_BYTES]; SESSIONS],
+        tx: [[u8; BUFFER_BYTES]; SESSIONS],
+        udp: UdpBuffers,
+        sockets: [SocketStorage<'static>; SESSIONS + UDP_SESSIONS],
+    }
+
+    impl PrivateStorage {
+        const NEW: Self = Self {
+            rx: [[0; BUFFER_BYTES]; SESSIONS], tx: [[0; BUFFER_BYTES]; SESSIONS],
+            udp: UdpBuffers::new(), sockets: [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS],
+        };
+    }
+
+    type PrivateSession = Session<TcpExport<'static, dcpu32_net::loopback::Loopback>>;
+    static mut PRIVATE_STORAGE: [PrivateStorage; PRIVATE] = [const { PrivateStorage::NEW }; PRIVATE];
+    static mut PRIVATE_SESSIONS: [Option<(u32, PrivateSession)>; PRIVATE] = [const { None }; PRIVATE];
+
+    fn new_namespace(storage: &'static mut PrivateStorage, now: u64) -> Result<PrivateSession, u32> {
+        let mut link = dcpu32_net::loopback::Loopback::new();
+        let mut config = Config::new(smoltcp::wire::HardwareAddress::Ip);
+        config.random_seed = seed().ok_or(EAGAIN)?;
+        storage.sockets.fill_with(|| SocketStorage::EMPTY);
+        let iface = Interface::new(config, &mut link, instant(now));
+        let export = TcpExport::new(iface, link, &mut storage.sockets, &mut storage.rx, &mut storage.tx, port_entropy)
+            .with_udp(&mut storage.udp).with_loopback();
+        Ok(Session::new(export, FRAME_BYTES as u32))
+    }
+
     fn entropy_word() -> Option<u32> {
         // os-image --network-service grants a read-only mapping of the entropy page.
         let word = unsafe { ENTROPY_DATA.read_volatile() };
@@ -90,11 +120,15 @@ mod guest {
             .with_udp(udp)
             .with_identity(identity);
         let mut session = Session::new(export, FRAME_BYTES as u32);
+        // The network service is single-threaded. A slot drops its previous
+        // session before lending the corresponding socket storage again.
+        let private = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_SESSIONS) };
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];
         loop {
             let Ok(now) = monotonic_micros() else { return 1; };
             session.tree_mut().poll(instant(now));
+            for (_, ns) in private.iter_mut().flatten() { ns.tree_mut().poll(instant(now)); }
             let (caller, request, process, capacity) = match receive_event_until(
                 false, Some(now.saturating_add(POLL_INTERVAL_US)),
             ) {
@@ -109,7 +143,15 @@ mod guest {
                 .ok_or(EINVAL)
                 .and_then(|frame| {
                     copy_from_caller(caller, frame)?;
-                    let length = session.handle_for_process(frame, &mut output, process).map_err(|_| EIO)?;
+                    let length = if let Some(group) = dcpu32_os_abi::network_namespace_group(process) {
+                        let slot = &mut private[group - 1];
+                        if !slot.as_ref().is_some_and(|(origin, _)| *origin == process) {
+                            *slot = None;
+                            let storage = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_STORAGE[group - 1]) };
+                            *slot = Some((process, new_namespace(storage, now)?));
+                        }
+                        slot.as_mut().unwrap().1.handle_for_process(frame, &mut output, dcpu32_os_abi::SERVER_PID)
+                    } else { session.handle_for_process(frame, &mut output, process) }.map_err(|_| EIO)?;
                     let response = output.get(..length).filter(|_| length <= capacity).ok_or(EIO)?;
                     copy_to_caller(caller, response)?;
                     Ok(length as u32)

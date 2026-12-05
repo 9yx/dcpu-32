@@ -45,6 +45,17 @@ pub const BOOT_NETWORK: u32 = 4;
 pub const NETWORK_ENDPOINT: u32 = 0x8000_0000;
 /// Ask the network endpoint to act under the POSIX broker's own authority.
 pub const NETWORK_BROKER: u32 = u32::MAX;
+/// The POSIX broker labels each private 9P connection with its slot and
+/// generation. A slot may be recycled only after its final socket and handle close.
+pub const NETWORK_NAMESPACES: usize = 4;
+pub fn network_namespace_origin(group: usize, generation: u32) -> u32 {
+    0x8000_0000 | ((generation & 0x0fff_ffff) << 2) | group as u32
+}
+pub fn network_namespace_group(origin: u32) -> Option<usize> {
+    let group = (origin & 3) as usize;
+    (origin >> 30 == 2 && group != 0).then_some(group)
+}
+
 
 pub const fn network_slot(services: u32) -> Option<usize> {
     if services & BOOT_NETWORK == 0 {

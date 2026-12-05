@@ -25,6 +25,8 @@ pub enum ProcNode {
     Descriptor(u32,u8),
     Executable(u32),
     Namespaces(u32),
+    NetLink(u32),
+    NetHandle(u32),
     MountLink(u32),
     MountHandle(u32),
     UtsLink(u32),
@@ -126,7 +128,7 @@ impl ProcExport<'_> {
                 self.status(pid)?;
                 if self.descriptor_view(pid)?.1 {Ok(())} else {Err(ENOENT)}
             }
-            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
+            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::NetLink(pid) | ProcNode::NetHandle(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
         }
     }
 }
@@ -172,7 +174,7 @@ impl Tree for ProcExport<'_> {
             }
             ProcNode::Namespaces(pid) => {
                 self.status(pid)?;
-                match name { b".." => Ok(ProcNode::Process(pid)), b"mnt" => Ok(ProcNode::MountLink(pid)), b".mnt-handle" => Ok(ProcNode::MountHandle(pid)), b"uts" => Ok(ProcNode::UtsLink(pid)), b".uts-handle" => Ok(ProcNode::UtsHandle(pid)), _ => Err(ENOENT) }
+                match name { b".." => Ok(ProcNode::Process(pid)), b"net" => Ok(ProcNode::NetLink(pid)), b".net-handle" => Ok(ProcNode::NetHandle(pid)), b"mnt" => Ok(ProcNode::MountLink(pid)), b".mnt-handle" => Ok(ProcNode::MountHandle(pid)), b"uts" => Ok(ProcNode::UtsLink(pid)), b".uts-handle" => Ok(ProcNode::UtsHandle(pid)), _ => Err(ENOENT) }
             }
             other => { self.check(other)?; Err(ENOTDIR) }
         }
@@ -185,6 +187,8 @@ impl Tree for ProcExport<'_> {
             ProcNode::Descriptor(pid,fd) => (DT_LNK, (1<<42) | u64::from(fd)<<32 | u64::from(pid)),
             ProcNode::Executable(pid) => (DT_LNK, (1<<43) | u64::from(pid)),
             ProcNode::Namespaces(pid) => (DT_DIR, (1 << 38) | u64::from(pid)),
+            ProcNode::NetLink(pid) => (DT_LNK, (1 << 46) | u64::from(pid)),
+            ProcNode::NetHandle(pid) => (DT_REG, (1 << 47) | u64::from(pid)),
             ProcNode::MountLink(pid) => (DT_LNK, (1 << 44) | u64::from(pid)),
             ProcNode::MountHandle(pid) => (DT_REG, (1 << 45) | u64::from(pid)),
             ProcNode::UtsLink(pid) => (DT_LNK, (1 << 39) | u64::from(pid)),
@@ -203,7 +207,7 @@ impl Tree for ProcExport<'_> {
 
     fn stat(&self, node: ProcNode) -> Stat {
         let mode = match node {
-            ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::MountLink(_) => S_IFLNK | 0o777,
+            ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) => S_IFLNK | 0o777,
             ProcNode::Root | ProcNode::Process(_) | ProcNode::FileDescriptors(_) | ProcNode::Namespaces(_) => S_IFDIR | 0o555,
             _ => S_IFREG | 0o444,
         };
@@ -232,8 +236,8 @@ impl Tree for ProcExport<'_> {
 
     fn read_link(&mut self, node: ProcNode, output: &mut [u8]) -> Result<usize, u32> {
         self.check(node)?;
-        if matches!(node, ProcNode::UtsLink(_) | ProcNode::MountLink(_)) {
-            let target = if matches!(node, ProcNode::MountLink(_)) { b".mnt-handle" } else { b".uts-handle" };
+        if matches!(node, ProcNode::UtsLink(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_)) {
+            let target = if matches!(node, ProcNode::NetLink(_)) { b".net-handle" } else if matches!(node, ProcNode::MountLink(_)) { b".mnt-handle" } else { b".uts-handle" };
             let n=output.len().min(target.len()); output[..n].copy_from_slice(&target[..n]); return Ok(n);
         }
         if !matches!(node, ProcNode::SelfLink) { return Err(EINVAL); }
@@ -330,7 +334,7 @@ impl Tree for ProcExport<'_> {
                     write!(writer, "MemTotal: {total:8} kB\nMemFree:  {free:8} kB\n",
                            total = total * kib, free = free * kib)
                 }
-                ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::UtsHandle(_) | ProcNode::MountLink(_) | ProcNode::MountHandle(_) => return Err(EINVAL),
+                ProcNode::SelfLink | ProcNode::UtsLink(_) | ProcNode::UtsHandle(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) | ProcNode::NetHandle(_) | ProcNode::MountHandle(_) => return Err(EINVAL),
                 dir => { self.check(dir)?; return Err(EISDIR); }
             }.map_err(|_| EIO)?;
             capacity - writer.0.len()
@@ -387,7 +391,8 @@ impl Tree for ProcExport<'_> {
             ProcNode::Namespaces(pid) => {
                 self.status(pid)?;
                 if offset == 0 && !emit(DirectoryEntry{qid:self.qid(ProcNode::UtsLink(pid)), next:1,kind:DT_LNK,name:b"uts"}) { return Ok(()); }
-                if offset < 2 { emit(DirectoryEntry{qid:self.qid(ProcNode::MountLink(pid)), next:2,kind:DT_LNK,name:b"mnt"}); }
+                if offset < 2 && !emit(DirectoryEntry{qid:self.qid(ProcNode::MountLink(pid)), next:2,kind:DT_LNK,name:b"mnt"}) { return Ok(()); }
+                if offset < 3 { emit(DirectoryEntry{qid:self.qid(ProcNode::NetLink(pid)), next:3,kind:DT_LNK,name:b"net"}); }
             }
             other => { self.check(other)?; return Err(ENOTDIR); }
         }

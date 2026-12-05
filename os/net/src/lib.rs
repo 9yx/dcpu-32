@@ -5,6 +5,7 @@
 #[cfg(target_arch = "dcpu32")]
 pub mod ethernet;
 pub mod ninep;
+pub mod loopback;
 mod ephemeral;
 mod tcp;
 mod udp;

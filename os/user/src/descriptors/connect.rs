@@ -151,6 +151,7 @@ impl OpenFiles {
             return Err(EAGAIN);
         }
         let address = acceptor.address();
+        let group = acceptor.network_group;
         let accepted = self.sockets.iter().position(Option::is_none).ok_or(ENFILE)?;
         let mut server = if kind == SocketKind::SeqPacket {
             self.connect_packet(index, accepted)?
@@ -165,6 +166,7 @@ impl OpenFiles {
         };
         let client = self.socket(index);
         client.peer = address;
+        server.network_group = group;
         server.binding = Some((inode, address));
         server.peer = client.address();
         server.accepted = true;

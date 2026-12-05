@@ -13,6 +13,8 @@ const IPV4_HEADER: usize = 6;
 const IPV6_HEADER: usize = 18;
 const UDP_RECORD_BYTES: usize = IPV6_HEADER + IPV4_UDP_PAYLOAD_MAX;
 
+const CONNECTIONS: usize = 4;
+
 type Exchange = fn(&mut [u8], usize) -> Result<usize, u32>;
 
 #[derive(Clone, Copy)]
@@ -63,14 +65,14 @@ pub struct NetworkMount<'a> {
     client: Client<'a, Exchange>,
     root: Option<Fid>,
     identity: Option<InterfaceInfo>,
-    connections: [Option<Connection>; 4],
-    pending: [Option<(Connection, SocketAddr)>; 4],
-    received: [[u8; UDP_RECORD_BYTES]; 4],
+    connections: [Option<Connection>; CONNECTIONS],
+    pending: [Option<(Connection, SocketAddr)>; CONNECTIONS],
+    received: [[u8; UDP_RECORD_BYTES]; CONNECTIONS],
 }
 
 impl<'a> NetworkMount<'a> {
     pub const fn new(frame: &'a mut [u8], exchange: Exchange) -> Self {
-        Self { client: Client::new(frame, exchange), root: None, identity: None, connections: [None; 4], pending: [None; 4], received: [[0; UDP_RECORD_BYTES]; 4] }
+        Self { client: Client::new(frame, exchange), root: None, identity: None, connections: [None; CONNECTIONS], pending: [None; CONNECTIONS], received: [[0; UDP_RECORD_BYTES]; CONNECTIONS] }
     }
 
     fn scoped_address(&self, handle: u8, address: SocketAddr) -> Result<SocketAddr, u32> {
@@ -531,3 +533,6 @@ impl Write for Command {
         Ok(())
     }
 }
+
+mod namespaces;
+pub use namespaces::NetworkNamespaces;

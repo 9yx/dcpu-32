@@ -6,10 +6,12 @@ struct Member {
     tid: u32,
     process: u32,
     group: usize,
+    network: usize,
 }
 
 // All possible live memberships plus one namespace pin per open description.
 const NAMESPACES: usize = 2 + MAX_TASKS * (1 + crate::descriptors::OPEN_MAX);
+const NET_DEVICE: u32 = u32::MAX - 3;
 const NS_DEVICE: u32 = u32::MAX - 1;
 
 pub(super) struct UtsNamespaces {
@@ -34,6 +36,7 @@ impl UtsNamespaces {
                 tid: 0,
                 process: 0,
                 group: 0,
+                network: 0,
             }; MAX_TASKS],
             names,
         }
@@ -46,7 +49,17 @@ impl UtsNamespaces {
             0
         }
     }
+    pub(super) fn network(&self, tid: u32) -> usize {
+        task_slot(tid).and_then(|i| self.members.get(i)).filter(|m| m.tid == tid).map_or(0, |m| m.network)
+    }
+    fn assign_network(&mut self, tid: u32, pid: u32, group: usize) {
+        self.assign(tid, pid, self.group(tid));
+        self.members[task_slot(tid).unwrap()].network = group;
+    }
     pub(super) fn stat(&self, stat: Stat, mounts: &crate::pathname::mounts::MountNamespaces) -> Stat {
+        if let Some(pid) = crate::ninep::proc_net_owner(stat, false) {
+            return Stat::device(NET_DEVICE, self.network(pid) as u64, crate::stat::S_IFREG | 0o444);
+        }
         if let Some(pid) = crate::ninep::proc_mount_owner(stat, false) {
             return Stat::device(crate::pathname::mounts::MOUNT_DEVICE, mounts.group(pid) as u64, crate::stat::S_IFREG | 0o444);
         }
@@ -59,7 +72,9 @@ impl UtsNamespaces {
         })
     }
     pub(super) fn readlink(&self, stat: Stat, mounts: &crate::pathname::mounts::MountNamespaces, out: &mut [u8]) -> Option<usize> {
-        let (prefix, mut n) = if let Some(owner) = crate::ninep::proc_mount_owner(stat, true) {
+        let (prefix, mut n) = if let Some(owner) = crate::ninep::proc_net_owner(stat, true) {
+            (b"net:[", self.network(owner))
+        } else if let Some(owner) = crate::ninep::proc_mount_owner(stat, true) {
             (b"mnt:[", mounts.group(owner))
         } else {
             (b"uts:[", self.group(crate::ninep::proc_uts_owner(stat, true)?))
@@ -86,10 +101,12 @@ impl UtsNamespaces {
             tid,
             process,
             group,
+            network: self.network(tid),
         };
     }
     pub(super) fn inherit(&mut self, parent: u32, child: u32, process: u32) {
         self.assign(child, process, self.group(parent));
+        self.assign_network(child, process, self.network(parent));
     }
     pub(super) fn reset(&mut self, process: u32, keep_leader: bool) {
         for m in &mut self.members {
@@ -125,6 +142,18 @@ impl UtsNamespaces {
 }
 
 impl<D: BlockDevice> Server<'_, D> {
+    pub(super) fn free_network_group(&self) -> Result<usize, u32> {
+        let mut pinned = [false; dcpu32_os_abi::NETWORK_NAMESPACES];
+        self.files.mark_inode_slots(NET_DEVICE, &mut pinned);
+        (1..pinned.len()).find(|&n| !pinned[n] && !self.files.pins_network(n)
+            && !self.uts.members.iter().any(|m| m.tid != 0 && m.network == n)
+            && !self.network.as_ref().is_some_and(|network| network.namespace_in_use(n)))
+            .ok_or(crate::ENOSPC)
+    }
+    pub(super) fn start_network_group(&mut self, tid: u32, pid: u32, group: usize) {
+        if let Some(network) = &mut self.network { network.reset_namespace(group); }
+        self.uts.assign_network(tid, pid, group);
+    }
     pub(super) fn prepare_sysname(
         &mut self,
         tid: u32,
@@ -189,7 +218,7 @@ impl<D: BlockDevice> Server<'_, D> {
         slot: usize,
         request: Message,
     ) -> Result<u32, u32> {
-        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS};
+        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS};
         let [op, arg, _, len] = request;
         let group = self.uts.group(tid);
         if op == UTS_UNAME {
@@ -206,16 +235,18 @@ impl<D: BlockDevice> Server<'_, D> {
             return Ok(len);
         }
         if op == UTS_UNSHARE {
-            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWNS | CLONE_NEWUTS) != 0 {
+            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 {
                 return Err(EINVAL);
             }
-            if arg & (CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(tid, slot) {
+            if arg & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(tid, slot) {
                 return Err(EPERM);
             }
+            let net = if arg & CLONE_NEWNET != 0 { Some(self.free_network_group()?) } else { None };
             if arg & CLONE_NEWNS != 0 {
                 let mount_group = self.fs.mounts.copy_group(tid, &self.files)?;
                 self.fs.mounts.assign(tid, pid, mount_group);
             }
+            if let Some(group) = net { self.start_network_group(tid, pid, group); }
             if arg & CLONE_NEWUTS != 0 {
                 self.uts.unshare(tid, pid, &self.files);
             }
@@ -251,6 +282,11 @@ impl<D: BlockDevice> Server<'_, D> {
                             self.fs.mounts.assign(tid, pid, stat.st_ino as usize);
                             return Ok(0);
                         }
+                        if stat.st_dev == NET_DEVICE {
+                            if !matches!(request[2], 0 | CLONE_NEWNET) { return Err(EINVAL); }
+                            self.uts.assign_network(tid, pid, stat.st_ino as usize);
+                            return Ok(0);
+                        }
                         if stat.st_dev == NS_DEVICE {
                             if !matches!(request[2], 0 | CLONE_NEWUTS) {
                                 return Err(EINVAL);
@@ -261,7 +297,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     }
                 }
                 let flags = request[2];
-                if flags == 0 || flags & !(CLONE_NEWUTS | CLONE_NEWNS) != 0 {
+                if flags == 0 || flags & !(CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWNS) != 0 {
                     return Err(EINVAL);
                 }
                 let target = self.process_handle_pid(handle).ok_or(EINVAL)?;
@@ -273,6 +309,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     self.require_private_fs(tid, pid)?;
                     self.fs.mounts.assign(tid, pid, self.fs.mounts.group(target));
                 }
+                if flags & CLONE_NEWNET != 0 { self.uts.assign_network(tid, pid, self.uts.network(target)); }
                 if flags & CLONE_NEWUTS != 0 {
                     self.uts.assign(tid, pid, self.uts.group(target));
                 }
@@ -293,7 +330,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return;
         };
         let replacement = self.uts.stat(stat, &self.fs.mounts);
-        if replacement.st_dev != NS_DEVICE && replacement.st_dev != crate::pathname::mounts::MOUNT_DEVICE {
+        if replacement.st_dev != NET_DEVICE && replacement.st_dev != NS_DEVICE && replacement.st_dev != crate::pathname::mounts::MOUNT_DEVICE {
             return;
         }
         description.node = Node::Remote(replacement, None);

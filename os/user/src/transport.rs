@@ -104,6 +104,11 @@ pub fn exchange_network(buffer: &mut [u8], request: usize) -> Result<usize, u32>
 }
 
 /// Use POSIX-owned network fids across requests, process exits, and inherited descriptors.
+pub fn exchange_network_namespace(buffer: &mut [u8], request: usize, group: usize, generation: u32) -> Result<usize, u32> {
+    if !(1..dcpu32_os_abi::NETWORK_NAMESPACES).contains(&group) { return Err(EINVAL); }
+    exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::network_namespace_origin(group, generation), IO_BUFFER_MAX)
+}
+
 pub fn exchange_network_broker(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::NETWORK_BROKER, IO_BUFFER_MAX)
 }

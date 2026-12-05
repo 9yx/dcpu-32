@@ -11,8 +11,8 @@ use dcpu32_user::{
     deferred_priority_mask, deliver_queue_signal,
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_io_defer, defer_io_reply,
     defer_reply, exec_caller, fork_caller,
-    exchange_graphics_for_process, exchange_network_broker,
-    ninep::{ArchiveMount, NetworkMount, Session, StandardDevices, TerminalConnection},
+    exchange_graphics_for_process, exchange_network_broker, exchange_network_namespace,
+    ninep::{ArchiveMount, NetworkMount, NetworkNamespaces, Session, StandardDevices, TerminalConnection},
     notify_graphics_keyboard, notify_graphics_reset,
     receive_process_event_until, reply, reply_with_credentials, reply_with_signal, server::{signal_for_reply, Server},
     time::{clock_gettime, monotonic_micros, realtime_micros, CLOCK_REALTIME},
@@ -23,9 +23,27 @@ use dcpu32_user::{
 #[path = "entropy.rs"]
 mod entropy;
 
-static mut NETWORK_FRAME: [u8; 1536] = [0; 1536];
-static mut NETWORK: NetworkMount<'static> =
-    NetworkMount::new(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAME) }, exchange_network_broker);
+const NETWORK_GROUPS: usize = dcpu32_os_abi::NETWORK_NAMESPACES;
+static NETWORK_GENERATIONS: [AtomicU32; NETWORK_GROUPS] = [const { AtomicU32::new(0) }; NETWORK_GROUPS];
+static mut NETWORK_FRAMES: [[u8; 1536]; NETWORK_GROUPS] = [[0; 1536]; NETWORK_GROUPS];
+
+fn private_exchange<const GROUP: usize>(frame: &mut [u8], request: usize) -> Result<usize, u32> {
+    exchange_network_namespace(frame, request, GROUP, NETWORK_GENERATIONS[GROUP].load(Relaxed))
+}
+
+fn renew_network(group: usize) {
+    NETWORK_GENERATIONS[group].fetch_add(1, Relaxed);
+}
+
+static mut NETWORK: NetworkNamespaces<'static> = {
+    let [root, first, second, third] = unsafe { &mut *core::ptr::addr_of_mut!(NETWORK_FRAMES) };
+    NetworkNamespaces::new([
+        NetworkMount::new(root, exchange_network_broker),
+        NetworkMount::new(first, private_exchange::<1>),
+        NetworkMount::new(second, private_exchange::<2>),
+        NetworkMount::new(third, private_exchange::<3>),
+    ], renew_network)
+};
 
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()

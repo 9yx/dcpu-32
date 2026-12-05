@@ -223,7 +223,7 @@ pub(crate) fn timeout_deadline(timeout: u64, clock: fn() -> Result<u64, u32>) ->
     if timeout == 0 { Ok(None) } else { Ok(Some(clock()?.saturating_add(timeout).min(MAX_SOCKET_TIMEOUT))) }
 }
 
-/// A Unix pathname address, or the family alone for an unnamed socket.
+/// A pathname, a length-delimited abstract name, or an unnamed Unix socket.
 #[derive(Clone, Copy)]
 pub struct UnixAddress {
     bytes: [u8; ADDRESS_BYTES],
@@ -252,7 +252,11 @@ impl UnixAddress {
 
     pub fn path(&self) -> Option<&[u8]> {
         let len = usize::from(self.len);
-        (len > 2).then(|| &self.bytes[2..len - 1])
+        (len > 2 && self.bytes[2] != 0).then(|| &self.bytes[2..len - 1])
+    }
+
+    pub fn abstract_name(&self) -> Option<&[u8]> {
+        (self.len > 2 && self.bytes[2] == 0).then(|| &self.bytes[3..usize::from(self.len)])
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -268,6 +272,12 @@ impl UnixAddress {
         }
         if bytes.len() == 2 {
             return Ok(Self::UNNAMED);
+        }
+        if bytes[2] == 0 {
+            let mut address = Self::UNNAMED;
+            address.bytes[..bytes.len()].copy_from_slice(bytes);
+            address.len = bytes.len() as u8;
+            return Ok(address);
         }
         let end = bytes[2..].iter().position(|&byte| byte == 0).ok_or(EINVAL)?;
         Self::new(&bytes[2..2 + end])

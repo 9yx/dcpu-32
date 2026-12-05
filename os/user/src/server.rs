@@ -542,6 +542,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Option<Message> {
         self.shared_exec_prepared = None;
         self.fs.begin_request();
+        if let Some(network) = &mut self.network { network.select_namespace(self.uts.network(caller)); }
         self.terminal.service_output(&mut put);
         if matches!(request[0] & 0xffff, LINUX_EPOLL_FETCH | POLL) && self.linux.epolls_active() {
             self.refresh_linux(&mut put);
@@ -845,15 +846,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS};
+            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS};
             let flags = request[1];
-            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNS | CLONE_NEWUTS) != 0
+            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0
                 || flags & (CLONE_FS | CLONE_NEWNS) == (CLONE_FS | CLONE_NEWNS) {
                 return Some([EINVAL, 0, 0, 0]);
             }
-            if flags & (CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
+            if flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
                 return Some([EPERM, 0, 0, 0]);
             }
+            let net = if flags & CLONE_NEWNET != 0 {
+                match self.free_network_group() { Ok(group) => Some(group), Err(e) => return Some([e, 0, 0, 0]) }
+            } else { None };
             let mut mount_group = None;
             if flags & CLONE_NEWNS != 0 {
                 match self.fs.mounts.copy_group(caller, &self.files) {
@@ -863,6 +867,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             return Some(match self.fork(slot, caller, flags) {
                 Ok(child) => {
+                    if let Some(group) = net { self.start_network_group(child, child, group); }
                     if let Some(group) = mount_group { self.fs.mounts.assign(child, child, group); }
                     if flags & CLONE_NEWUTS != 0 { self.uts.unshare(child, child, &self.files); }
                     [0, child, 0, 0]
@@ -1151,7 +1156,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         return Err(crate::EOPNOTSUPP);
                     }
                     let address = UnixAddress::decode(prefix[1..DATAGRAM_PREFIX].get(..prefix[0] as usize).ok_or(EINVAL)?)?;
-                    let inode = socket_inode(&mut self.fs, &process.cwd, &process.credentials, &address)?;
+                    let inode = socket_inode(&self.files, index, &mut self.fs, &process.cwd, &process.credentials, &address)?;
                     self.files.datagram_target(inode)?
                 };
                 let rights = if offered == 0 { None } else {
@@ -1211,6 +1216,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 return reply;
             }
             PipeRequest::Reply(reply) => {
+                if operation == SOCKETPAIR && reply[0] == 0 {
+                    for fd in [reply[1], reply[2]] {
+                        let socket = process.descriptors.socket_index(fd).expect("new socket descriptor");
+                        self.files.socket(socket).network_group = self.uts.network(caller);
+                    }
+                }
                 if operation==PIPE && reply[0]==0 {
                     if let Ok(OpenFile::Pipe(queue,_))=process.descriptors.get(reply[1]){
                         self.fs.proc_links.pipe_owner[queue]=(process.credentials.user.effective,process.credentials.group.effective);
@@ -1242,6 +1253,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             capability_check: self.capability_check,
             no_new_privs: self.no_new_privs,
             uts: &self.uts,
+            network_group: self.uts.network(caller),
             files: &mut self.files,
             descriptors: &mut process.descriptors,
             file_size: &mut process.file_size,
@@ -1366,9 +1378,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         match header & 0xffff {
             CLONE_THREAD_START => {
                 let options=header>>16;
-                if options & !15 != 0 || options & 8 != 0 && options & 4 == 0 { return Some(Err(EINVAL)); }
+                if options & !31 != 0 || options & 8 != 0 && options & 4 == 0 { return Some(Err(EINVAL)); }
                 let slot=task_slot(process)?;
-                if options & 10 !=0 && !self.may_administer_uts(caller,slot) {return Some(Err(EPERM));}
+                if options & 26 !=0 && !self.may_administer_uts(caller,slot) {return Some(Err(EPERM));}
+                let net = if options & 16 != 0 {
+                    match self.free_network_group() { Ok(group) => Some(group), Err(e) => return Some(Err(e)) }
+                } else { None };
                 let mount_group = if options & 8 != 0 {
                     match self.fs.mounts.copy_group(caller, &self.files) {
                         Ok(group) => Some(group),
@@ -1381,6 +1396,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     if options&4!=0 {self.unshare_fs(child,process);self.restore_fs();}
                     if options&1!=0 {self.unshare_fds(child,process); self.restore_fds();}
                     self.uts.inherit(caller,child,process); self.fs.mounts.inherit(caller, child, process);
+                    if let Some(group) = net { self.start_network_group(child, process, group); }
                     if let Some(group) = mount_group { self.fs.mounts.assign(child, process, group); }
                     if options&2!=0 {self.uts.unshare(child,process,&self.files);}
                 }))
@@ -1997,6 +2013,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     capability_check: fn(u32, u32, u32) -> bool,
     no_new_privs: fn(u32) -> bool,
     uts: &'a uts::UtsNamespaces,
+    network_group: usize,
     files: &'a mut OpenFiles,
     descriptors: &'a mut Descriptors,
     file_size: &'a mut Rlimit,
@@ -3266,12 +3283,16 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             if !matches!(base, crate::netlink::SOCK_RAW | crate::socket::SOCK_DGRAM) { return Err(crate::EPROTONOSUPPORT); }
             let fd = self.descriptors.socket(SocketKind::Datagram, flags, self.files)?;
             let index = self.descriptors.socket_index(fd)?;
+            self.files.socket(index).network_group = self.network_group;
             self.files.socket(index).netlink = Some((0,base));
             return Ok(fd);
         }
         if !matches!(domain, AF_INET | AF_INET6) {
             let (kind, flags) = socket_type(domain, kind, protocol)?;
-            return self.descriptors.socket(kind, flags, self.files);
+            let fd = self.descriptors.socket(kind, flags, self.files)?;
+            let index = self.descriptors.socket_index(fd)?;
+            self.files.socket(index).network_group = self.network_group;
+            return Ok(fd);
         }
         let (kind, flags) = crate::socket::socket_kind(kind)?;
         let transport = match (domain, kind, protocol) {
@@ -3313,11 +3334,15 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             return Err(EINVAL);
         }
         let address = self.socket_address(caller, size)?;
-        let path = address.path().ok_or(EINVAL)?;
-        let inode = pathname::with_entry(
+        let inode = if let Some(name) = address.abstract_name() {
+            self.files.bind_abstract(index, name)?
+        } else {
+            let path = address.path().ok_or(EINVAL)?;
+            pathname::with_entry(
             self.fs, &self.cwd.relative(), self.credentials.effective(), path, FinalLink::Entry,
             |fs, found| fs.bind_socket(found, self.credentials, || self.files.tmp_pins() | self.process_pins),
-        )?;
+            )?
+        };
         self.files.socket(index).binding = Some((inode, address));
         Ok(())
     }
@@ -3338,7 +3363,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             self.files.check_connect(index)?;
         }
         let address = self.socket_address(caller, size)?;
-        let inode = socket_inode(self.fs, self.cwd, self.credentials, &address)?;
+        let inode = socket_inode(self.files, index, self.fs, self.cwd, self.credentials, &address)?;
         if datagram {
             let peer = self.files.datagram_target(inode)?;
             self.files.connect_datagram(index, Some(peer))?;
@@ -4078,8 +4103,11 @@ fn open_terminal(
 }
 
 fn socket_inode<D: BlockDevice>(
-    fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, credentials: &Credentials, address: &UnixAddress,
+    files: &OpenFiles, socket: usize, fs: &mut FileSystem<'_, D>, cwd: &WorkingDirectory, credentials: &Credentials, address: &UnixAddress,
 ) -> Result<(u32, u64), u32> {
+    if let Some(name) = address.abstract_name() {
+        return files.abstract_socket(socket, name).ok_or(crate::ECONNREFUSED);
+    }
     pathname::with_entry(
         fs, &cwd.relative(), credentials.effective(), address.path().ok_or(EINVAL)?, FinalLink::Follow,
         |fs, found| fs.connect_socket(found, credentials),

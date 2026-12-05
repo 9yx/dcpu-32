@@ -73,7 +73,7 @@ pub unsafe extern "C" fn clone(
     {
         return pid_result(Err(EINVAL));
     }
-    let namespaces = flags & (linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
+    let namespaces = flags & (linux_process::CLONE_NEWNET | linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
     if namespaces & linux_process::CLONE_NEWNS != 0 && flags & FS != 0 {
         return pid_result(Err(EINVAL));
     }
@@ -95,7 +95,8 @@ pub unsafe extern "C" fn clone(
         let options = u32::from(flags & FILES == 0)
             | (u32::from(namespaces & linux_process::CLONE_NEWUTS != 0) << 1)
             | (u32::from(flags & FS == 0) << 2)
-            | (u32::from(namespaces & linux_process::CLONE_NEWNS != 0) << 3);
+            | (u32::from(namespaces & linux_process::CLONE_NEWNS != 0) << 3)
+            | (u32::from(namespaces & linux_process::CLONE_NEWNET != 0) << 4);
         let header = crate::protocol::CLONE_THREAD_START | (options << 16);
         pid_result(
             crate::transport::call_words([

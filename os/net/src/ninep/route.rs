@@ -159,6 +159,7 @@ pub(super) fn exchange(
     sessions: &mut Sessions,
     identity: InterfaceInfo,
     mtu: usize,
+    loopback: &mut Option<bool>,
     request: &[u8],
     reply: &mut [u8],
 ) -> Result<usize, u32> {
@@ -198,17 +199,51 @@ pub(super) fn exchange(
                     return Err(ENODEV);
                 }
                 let mut info = [0; 16];
-                info[2..4].copy_from_slice(&1u16.to_le_bytes());
+                let (kind, flags): (u16, u32) = match *loopback {
+                    Some(true) => (772, 0x10049), Some(false) => (772, 8), None => (1, 0x1043),
+                };
+                info[2..4].copy_from_slice(&kind.to_le_bytes());
                 info[4..8].copy_from_slice(&index.to_le_bytes());
-                info[8..12].copy_from_slice(&0x1043u32.to_le_bytes());
+                info[8..12].copy_from_slice(&flags.to_le_bytes());
                 let mut name = [0; 16];
                 name[..identity.name().len()].copy_from_slice(identity.name());
                 r.msg(RTM_NEWLINK, multi, &info, |r| {
                     r.attr(3, &name[..identity.name().len() + 1])?;
                     r.attr(4, &(mtu as u32).to_le_bytes())?;
-                    r.attr(1, iface.hardware_addr().as_bytes())?;
-                    r.attr(16, &[6])
+                    if loopback.is_some() { r.attr(1, &[0; 6])?; } else { r.attr(1, iface.hardware_addr().as_bytes())?; }
+                    r.attr(16, &[if *loopback == Some(false) { 2 } else { 6 }])
                 })?;
+            }
+            RTM_NEWLINK if loopback.is_some() => {
+                if !admin { return Err(EPERM); }
+                if body.len() < 16 { return Err(EINVAL); }
+                if u32_at(body, 4) != index { return Err(ENODEV); }
+                supported_attrs(&body[16..], &[])?;
+                let change = u32_at(body, 12);
+                if change & !1 != 0 { return Err(EOPNOTSUPP); }
+                if change & 1 != 0 {
+                    let up = u32_at(body, 8) & 1 != 0;
+                    if up && *loopback == Some(false) {
+                        let defaults = [
+                            IpCidr::new(Ipv4Addr::LOCALHOST.into(), 8),
+                            IpCidr::new(Ipv6Addr::LOCALHOST.into(), 128),
+                        ];
+                        let mut result = Ok(());
+                        iface.update_ip_addrs(|addresses| {
+                            let missing = defaults.iter().filter(|cidr| !addresses.contains(cidr)).count();
+                            if missing > addresses.capacity() - addresses.len() {
+                                result = Err(dcpu32_user::ENOSPC);
+                                return;
+                            }
+                            for cidr in defaults {
+                                if !addresses.contains(&cidr) { addresses.push(cidr).unwrap(); }
+                            }
+                        });
+                        result?;
+                        sessions.set_listen_addresses(iface.ip_addrs());
+                    }
+                    *loopback = Some(up);
+                }
             }
             RTM_GETADDR if dump => {
                 for cidr in iface.ip_addrs() {

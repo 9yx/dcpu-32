@@ -1678,6 +1678,8 @@ impl Kernel {
                         self.tasks[caller].frame.regs[A] = self.tasks[backend].pid;
                         let process = if frame.regs[C] == dcpu32_os_abi::NETWORK_BROKER {
                             SERVER_PID
+                        } else if dcpu32_os_abi::network_namespace_group(frame.regs[C]).is_some() {
+                            frame.regs[C]
                         } else {
                             self.reply_owner[SERVER].map_or(0, |owner| self.tasks[owner].process_id)
                         };
@@ -2629,13 +2631,16 @@ mod tests {
         assert_eq!(kernel.tasks[backend].frame.payload(), [7, 0, 0, 128]);
         run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
         run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
-        let request = [7, dcpu32_os_abi::NETWORK_BROKER, 0x60000, 128];
-        run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
-        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
-        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
-        assert_eq!(kernel.tasks[backend].frame.payload(), [7, SERVER_PID, 0, 128]);
-        run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
-        run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        let private = dcpu32_os_abi::network_namespace_origin(2, 79);
+        for (origin, expected) in [(dcpu32_os_abi::NETWORK_BROKER, SERVER_PID), (private, private)] {
+            let request = [7, origin, 0x60000, 128];
+            run(&mut kernel, CLIENT, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+            assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], EPERM);
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, request);
+            assert_eq!(kernel.tasks[backend].frame.payload(), [7, expected, 0, 128]);
+            run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
+            run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        }
         run(&mut kernel, SERVER, 0, 0, [0; 4]);
         assert_eq!(kernel.tasks[backend].frame.regs[EX], u32::MAX);
         assert!(kernel.tasks[backend].runnable());

@@ -100,6 +100,7 @@ pub struct TcpExport<'a, D> {
     device: D,
     now: Instant,
     egress_first: bool,
+    loopback_up: Option<bool>,
 }
 
 impl<'a, D: Device> TcpExport<'a, D> {
@@ -114,8 +115,18 @@ impl<'a, D: Device> TcpExport<'a, D> {
         let listen_ipv6 = interface.ipv6_addr().unwrap_or(Ipv6Addr::UNSPECIFIED);
         Self {
             sessions: Sessions::new(storage, receive, transmit, listen_ipv4, listen_ipv6, port_entropy),
-            udp: None, interface, identity: None, route_reply: [0; dcpu32_user::netlink::ROUTE_BYTES], route_length: 0, device, now: Instant::from_micros(0), egress_first: false,
+            udp: None, interface, identity: None, route_reply: [0; dcpu32_user::netlink::ROUTE_BYTES], route_length: 0, device, now: Instant::from_micros(0), egress_first: false, loopback_up: None,
         }
+    }
+
+    pub fn with_loopback(mut self) -> Self {
+        self.identity = InterfaceInfo::new(1, b"lo");
+        self.loopback_up = Some(false);
+        self
+    }
+
+    fn has_ipv6(&self) -> bool {
+        self.loopback_up.is_some() || self.interface.ipv6_addr().is_some()
     }
 
     pub fn with_identity(mut self, identity: InterfaceInfo) -> Self {
@@ -143,6 +154,7 @@ impl<'a, D: Device> TcpExport<'a, D> {
     }
 
     pub fn poll(&mut self, now: Instant) {
+        if self.loopback_up == Some(false) { self.now = now; return; }
         self.interface.poll_maintenance(now);
         // Ingress can use the only transmit slot to send an immediate response.
         // Alternate first use of that slot between ingress and queued output.
@@ -305,9 +317,9 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             (Node::Root, b"route") if self.identity.is_some() => Ok(Node::Route),
             (Node::Root, b"interfaces") if self.identity.is_some() => Ok(Node::Interfaces),
             (Node::Root, b"tcp") => Ok(Node::Tcp(IpVersion::Ipv4)),
-            (Node::Root, b"tcp6") if self.interface.ipv6_addr().is_some() => Ok(Node::Tcp(IpVersion::Ipv6)),
+            (Node::Root, b"tcp6") if self.has_ipv6() => Ok(Node::Tcp(IpVersion::Ipv6)),
             (Node::Root, b"udp") if self.udp.is_some() => Ok(Node::Udp(UdpNode::Directory(IpVersion::Ipv4))),
-            (Node::Root, b"udp6") if self.udp.is_some() && self.interface.ipv6_addr().is_some() =>
+            (Node::Root, b"udp6") if self.udp.is_some() && self.has_ipv6() =>
                 Ok(Node::Udp(UdpNode::Directory(IpVersion::Ipv6))),
             (Node::Udp(UdpNode::Directory(_)), b"..") => Ok(Node::Root),
             (Node::Udp(node), name) => node.walk(self.udp.as_ref().ok_or(ENOENT)?, name).map(Node::Udp),
@@ -575,7 +587,7 @@ impl<D: Device> Tree for TcpExport<'_, D> {
         match node {
             Node::Route if offset == 0 => {
                 self.route_length = route::exchange(&mut self.interface, &mut self.sessions, self.identity.ok_or(ENOENT)?,
-                    self.device.capabilities().ip_mtu(), input, &mut self.route_reply)?;
+                    self.device.capabilities().ip_mtu(), &mut self.loopback_up, input, &mut self.route_reply)?;
                 Ok(input.len())
             }
             Node::Udp(UdpNode::Control(id)) if offset == 0 => self.udp_control(id, input).map(|()| input.len()),
@@ -631,10 +643,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
                 if offset < 2 && self.udp.is_some() {
                     if !entry(Node::Udp(UdpNode::Directory(IpVersion::Ipv4)), 2, b"udp") { return Ok(()); }
                 }
-                if offset < 3 && self.udp.is_some() && self.interface.ipv6_addr().is_some() {
+                if offset < 3 && self.udp.is_some() && self.has_ipv6() {
                     if !entry(Node::Udp(UdpNode::Directory(IpVersion::Ipv6)), 3, b"udp6") { return Ok(()); }
                 }
-                if offset < 4 && self.interface.ipv6_addr().is_some() {
+                if offset < 4 && self.has_ipv6() {
                     if !entry(Node::Tcp(IpVersion::Ipv6), 4, b"tcp6") { return Ok(()); }
                 }
                 if offset < 5 && self.identity.is_some() {
