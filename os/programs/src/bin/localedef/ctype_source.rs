@@ -240,7 +240,7 @@ fn single(text: &[u8]) -> Option<char> {
     chars.next().filter(|_| chars.next().is_none())
 }
 
-fn decode(bytes: &[u8], decoder: Converter) -> Result<char, Error> {
+pub(super) fn decode(bytes: &[u8], decoder: Converter) -> Result<char, Error> {
     let mut output = [MaybeUninit::uninit(); 4];
     let progress = decoder.convert(bytes, &mut output);
     single(progress.output).filter(|_| progress.error.is_none() && progress.nonidentical == 0

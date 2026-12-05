@@ -833,6 +833,8 @@ The `collating-element <ch> from "<c><h>"` declaration defines a composite eleme
 
 A weight can be written as a quoted sequence. The `<U00DF> "<s><s>"` rule maps the character ß to two weights `s`. The reverse level preserves the order of weights within an element. With `position`, the sequence is compared as a group, so one composite weight and two separate weights can produce different keys.
 
+If `LC_COLLATE` omits characters from the selected charmap and has no `UNDEFINED` rule, `localedef` warns. Pass `-c` to install the result with those characters at the end of the collation order.
+
 The `...` string inserts characters between adjacent boundaries in their encoding order. At the start and end of the table, the boundaries are NUL and the maximum encoded value. The default weights distinguish each character in the range. At any level, you can specify a common weight, `IGNORE` or `...` for an individual order. Weights can reference characters defined by a range. The range is stored as an interval, so even a wide UTF-8 range occupies a single record.
 
 In the C API, `fnmatch` and `glob` use the established `LC_COLLATE` for the bracket expressions `[[.ch.]]` and `[[=a=]]`. The first matches a declared composite element, the second includes elements with the same primary weight. For example, if `a` and `ä` share a primary weight, `[[=a=]]` accepts both. `glob` sorts the found paths by the selected locale. [Record format](src/locale_data/collation.rs) · [Pattern matching and checks](src/pattern/collating.rs)

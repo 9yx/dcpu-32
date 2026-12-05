@@ -2,12 +2,12 @@
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use dcpu32_user::{
-    encoding::conversion::LocaleCodeset,
+    encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, RANK_SHIFT, RangeWeights, UNIQUE, encoded_ordinal, max_encoded_ordinal}},
 };
 use super::{
     charmap_file::{Symbols, symbolic_name, symbolic_prefix},
-    ctype_source::character,
+    ctype_source::{character, decode},
     failure::Failure,
     source::{SourceCharacters, keyword, logical_line, name_operand, named_character, quoted_symbols, symbolic_separator, uncomment},
 };
@@ -186,6 +186,27 @@ pub(super) fn parse<'a>(
     };
     if order.keys().any(|entry| matches!(entry, Element::Character(ch) if implicit_rank(*ch).is_some())) {
         return Err(Failure::Invalid(b"character is both explicit and inside an LC_COLLATE range"));
+    }
+    if declared_levels != 0 && !order.contains_key(&Element::Undefined) {
+        let omitted = |ch| !order.contains_key(&Element::Character(ch)) && implicit_rank(ch).is_none();
+        let has_omissions = match symbols {
+            Some(symbols) => symbols.values().copied().any(omitted),
+            None if codeset.name() == b"UTF-8" => {
+                let explicit = order.keys().filter(|entry| matches!(entry, Element::Character(_))).count() as u32;
+                let ranges: u32 = intervals.iter().map(|(&start, &(end, _))| {
+                    let surrogates = end.min(0xe000).saturating_sub(start.max(0xd800));
+                    end - start - surrogates
+                }).sum();
+                explicit + ranges < char::MAX as u32 + 1 - 0x800
+            }
+            None => {
+                let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
+                (0..=u8::MAX).filter_map(|byte| decode(&[byte], decoder).ok()).any(omitted)
+            }
+        };
+        if has_omissions {
+            warn(b"LC_COLLATE omits characters without UNDEFINED");
+        }
     }
 
     let mut sequences = BTreeMap::new();

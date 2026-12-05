@@ -98,11 +98,12 @@ LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
 localedef -i /collation-expansion-position /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /expansion-words
-localedef -i /collation-range /tmp/custom
+if localedef -c -i /collation-range /tmp/custom; then exit 205; else case $? in 1) ;; *) exit 206;; esac; fi
 if localedef -i /collation-range-invalid /tmp/custom; then exit 115; fi
 LOCPATH=/tmp LC_COLLATE=custom sort -C /range-equivalence
 LOCPATH=/tmp LC_COLLATE=custom sort /range-words
-localedef -f CP1251 -i /collation-cp1251 /tmp/custom
+if localedef -f CP1251 -i /collation-cp1251 /tmp/custom; then exit 207; else case $? in 4) ;; *) exit 208;; esac; fi
+if localedef -c -f CP1251 -i /collation-cp1251 /tmp/custom; then exit 209; else case $? in 1) ;; *) exit 210;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=\xc0=]]' /collation-cp1251-words
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
@@ -253,6 +254,7 @@ if localedef -ci/collation-warning /tmp/custom 2>/dev/null; then exit 156; else 
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 unlink /tmp/width/LC_CTYPE
 unlink /tmp/width-cp1251/LC_CTYPE
+localedef -f /charmap-order -i /collation-complete /tmp/custom
 if localedef -i /collation-missing -f /charmap-order /tmp/custom; then exit 158; else case $? in 4) ;; *) exit 159;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 if localedef -c -i /collation-missing -f /charmap-order /tmp/custom; then exit 160; else case $? in 1) ;; *) exit 161;; esac; fi
@@ -366,6 +368,7 @@ b
 ab
 #;
 y
+localedef: /collation-range: LC_COLLATE omits characters without UNDEFINED
 LC_COLLATE
 localedef: /collation-range-invalid: LC_COLLATE range endpoints are out of encoded order
 A
@@ -375,6 +378,8 @@ D
 F
 S
 \xf4\x8f\xbf\xbe
+localedef: /collation-cp1251: LC_COLLATE omits characters without UNDEFINED
+localedef: /collation-cp1251: LC_COLLATE omits characters without UNDEFINED
 LC_COLLATE
 \xff
 \xb8
@@ -585,11 +590,12 @@ A
 LC_COLLATE
 b
 a
+LC_COLLATE
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
-b
 a
+b
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
@@ -652,7 +658,7 @@ with TemporaryDirectory() as temporary:
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
         add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
-            + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
+            + b"\nb " + b";".join([b"b"] * 9) + b"\na\nUNDEFINED\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
         collate_missing = (b'LC_COLLATE\ncollating-element <abs\\>;name> from "<b><lost>"\norder_start forward\n'
                            b'<b>\n...\n<gap>\n<d> <lost>\n<abs\\>;name>\n<a> "\\x62<abs\\>;name><c>"\n<c> "<abs\\>;name>"\n'
@@ -660,6 +666,7 @@ with TemporaryDirectory() as temporary:
         add("collation-missing", collate_missing)
         add("collation-missing-invalid", collate_missing.replace(b'<c> "<abs\\>;name>"', b'<c> "<abs\\>;name>'))
         add("charmap-order", b'<code_set_name> UTF-8\nCHARMAP\n<a> \\x61\n<b> \\x62\n<c> \\x63\n<d> \\x64\nEND CHARMAP\n')
+        add("collation-complete", b"LC_COLLATE\norder_start\n<a>\n...\n<d>\norder_end\nEND LC_COLLATE\n")
         add("missing-order", b"d\nc\na\nb\n")
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
         add("collating-shell", b"""set -e
@@ -995,8 +1002,8 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "2600000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=100,
+            [emulator, "run", image, "2800000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=115,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
