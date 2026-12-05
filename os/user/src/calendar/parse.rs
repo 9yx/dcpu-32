@@ -1,8 +1,8 @@
-//! Byte-oriented calendar parsing for the POSIX locale.
+//! Locale-aware byte-oriented calendar parsing.
 
 use core::ffi::CStr;
 use super::{civil_from_days, days_from_civil, leap, month_length, CivilTime};
-use super::locale::{AM, DATE, DATE_TIME, MONTHS, PM, TIME, TIME_AMPM, WEEKDAYS};
+use super::locale::{POSIX_TIME, TimeLocale};
 
 #[derive(Default)]
 pub struct ParsedTime {
@@ -40,12 +40,18 @@ struct ParseState {
 /// Parse a prefix and return the remaining input. Fields use POSIX tm indices.
 /// Zone names, in standard and daylight order, match the process TZ names.
 pub fn parse<'a>(
-    mut input: &'a [u8],
+    input: &'a [u8],
     pattern: &[u8],
     zones: [&[u8]; 2],
 ) -> Option<(ParsedTime, &'a [u8])> {
+    parse_localized(input, pattern, zones, &POSIX_TIME)
+}
+
+pub fn parse_localized<'a>(
+    mut input: &'a [u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+) -> Option<(ParsedTime, &'a [u8])> {
     let mut state = ParseState::default();
-    state.directives(&mut input, pattern, zones)?;
+    state.directives(&mut input, pattern, zones, locale)?;
     Some((state.finish()?, input))
 }
 
@@ -56,9 +62,15 @@ pub enum TemplateMatch {
 }
 
 /// Match an entire DATEMSK template, ignoring case and extra whitespace.
-pub fn parse_template(mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> TemplateMatch {
+pub fn parse_template(input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> TemplateMatch {
+    parse_template_localized(input, pattern, zones, &POSIX_TIME)
+}
+
+pub fn parse_template_localized(
+    mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2], locale: &TimeLocale,
+) -> TemplateMatch {
     let mut state = ParseState { template: true, ..ParseState::default() };
-    if state.directives(&mut input, pattern, zones).is_none() {
+    if state.directives(&mut input, pattern, zones, locale).is_none() {
         return TemplateMatch::NoMatch;
     }
     skip_space(&mut input);
@@ -75,7 +87,7 @@ pub fn parse_template(mut input: &[u8], pattern: &[u8], zones: [&[u8]; 2]) -> Te
 }
 
 impl ParseState {
-    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], zones: [&[u8]; 2]) -> Option<()> {
+    fn directives(&mut self, input: &mut &[u8], mut format: &[u8], zones: [&[u8]; 2], locale: &TimeLocale) -> Option<()> {
         while let Some((&directive, tail)) = format.split_first() {
             format = tail;
             if self.template {
@@ -110,7 +122,7 @@ impl ParseState {
                 format = rest;
                 let original = *input;
                 let mut field = &original[..width.unwrap_or(original.len()).min(original.len())];
-                self.conversion(&mut field, specifier, width, zones)?;
+                self.conversion(&mut field, specifier, width, zones, locale)?;
                 let consumed = width.unwrap_or(original.len()).min(original.len()) - field.len();
                 *input = &original[consumed..];
             }
@@ -124,11 +136,15 @@ impl ParseState {
         specifier: u8,
         width: Option<usize>,
         zones: [&[u8]; 2],
+        locale: &TimeLocale,
     ) -> Option<()> {
         match specifier {
-            b'a' | b'A' => self.time.weekday = Some(match_name(input, &WEEKDAYS.map(CStr::to_bytes), true)? as i32),
-            b'b' | b'B' | b'h' => self.time.month = Some(match_name(input, &MONTHS.map(CStr::to_bytes), true)? as i32),
-            b'c' => self.directives(input, DATE_TIME.to_bytes(), zones)?,
+            b'a' | b'A' => self.time.weekday =
+                Some(match_locale_name(input, &[&locale.weekdays, &locale.short_weekdays])? as i32),
+            b'b' | b'B' | b'h' => self.time.month = Some(match_locale_name(input, &[
+                &locale.months, &locale.short_months, &locale.standalone_months, &locale.short_standalone_months,
+            ])? as i32),
+            b'c' => self.directives(input, locale.date_time.to_bytes(), zones, locale)?,
             b'C' => {
                 let negative = input.first() == Some(&b'-');
                 let century = number(input, width.unwrap_or(2), true)?;
@@ -141,10 +157,11 @@ impl ParseState {
                 }
                 self.time.day = Some(self.ranged(input, 1, 31)?);
             }
-            b'D' | b'x' => self.directives(input, DATE.to_bytes(), zones)?,
+            b'D' => self.directives(input, b"%m/%d/%y", zones, locale)?,
+            b'x' => self.directives(input, locale.date.to_bytes(), zones, locale)?,
             b'F' => {
                 self.set_year(number(input, input.len(), true)?);
-                self.directives(input, b"-%m-%d", zones)?;
+                self.directives(input, b"-%m-%d", zones, locale)?;
             }
             b'g' | b'G' => {
                 let limit = if specifier == b'g' { 2 } else { input.len() };
@@ -159,12 +176,12 @@ impl ParseState {
             b'm' => self.time.month = Some(self.ranged(input, 1, 12)? - 1),
             b'M' => self.time.minute = Some(self.ranged(input, 0, 59)?),
             b'n' | b't' => skip_space(input),
-            b'p' => self.pm = match_name(input, &[AM.to_bytes(), PM.to_bytes()], false)? == 1,
-            b'r' => self.directives(input, TIME_AMPM.to_bytes(), zones)?,
-            b'R' => self.directives(input, b"%H:%M", zones)?,
+            b'p' => self.pm = match_locale_name(input, &[&[locale.am, locale.pm]])? == 1,
+            b'r' => self.directives(input, locale.time_ampm.to_bytes(), zones, locale)?,
+            b'R' => self.directives(input, b"%H:%M", zones, locale)?,
             b's' => self.set_epoch(number(input, input.len(), true)?)?,
             b'S' => self.time.second = Some(self.ranged(input, 0, 60)?),
-            b'T' | b'X' => self.directives(input, TIME.to_bytes(), zones)?,
+            b'T' | b'X' => self.directives(input, locale.time.to_bytes(), zones, locale)?,
             b'u' => self.time.weekday = Some(self.ranged(input, 1, 7)? % 7),
             b'U' | b'W' => { self.ranged(input, 0, 53)?; }
             b'V' => { self.ranged(input, 1, 53)?; }
@@ -189,7 +206,7 @@ impl ParseState {
                 self.time.offset = Some(sign * (hour * 3600 + minute * 60));
             }
             b'Z' => {
-                match match_name(input, &zones, false) {
+                match match_name(input, &zones) {
                     Some(0) => self.time.zone = Some(ParsedZone::Standard),
                     Some(_) => self.time.zone = Some(ParsedZone::Daylight),
                     None if self.template => {
@@ -330,20 +347,32 @@ fn number(input: &mut &[u8], width: usize, signed: bool) -> Option<i64> {
     Some(value)
 }
 
-fn match_name(input: &mut &[u8], names: &[&[u8]], abbreviated: bool) -> Option<usize> {
-    let mut best = (0, 0);
-    for (index, &name) in names.iter().enumerate() {
-        let variants = [name, if abbreviated { &name[..3] } else { b"" }];
-        for variant in variants {
-            if variant.len() > best.1 && input.get(..variant.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(variant)) {
-                best = (index, variant.len());
+fn match_name(input: &mut &[u8], names: &[&[u8]]) -> Option<usize> {
+    let (index, name) = names.iter().enumerate()
+        .filter(|&(_, name)| !name.is_empty() && input.get(..name.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name)))
+        .max_by_key(|&(index, name)| (name.len(), core::cmp::Reverse(index)))?;
+    *input = &input[name.len()..];
+    Some(index)
+}
+
+fn match_locale_name(input: &mut &[u8], forms: &[&[&CStr]]) -> Option<usize> {
+    let mut best = None;
+    let mut length = 0;
+    for names in forms {
+        for (index, name) in names.iter().enumerate() {
+            let name = name.to_str().ok()?;
+            if name.len() <= length { continue; }
+            let Some(prefix) = input.get(..name.len()).and_then(|prefix| core::str::from_utf8(prefix).ok())
+                else { continue; };
+            if prefix.eq_ignore_ascii_case(name)
+                || prefix.chars().flat_map(char::to_lowercase).eq(name.chars().flat_map(char::to_lowercase))
+            {
+                best = Some(index);
+                length = name.len();
             }
         }
     }
-    if best.1 == 0 {
-        return None;
-    }
-    *input = &input[best.1..];
-    Some(best.0)
+    *input = &input[length..];
+    best
 }

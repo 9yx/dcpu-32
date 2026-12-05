@@ -8,6 +8,7 @@
 #include <locale.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void check_utf8(void) {
@@ -279,6 +280,44 @@ static void check_utf8_scanf(void) {
         _Exit(143);
 }
 
+static void check_russian_time(void) {
+    struct tm time = {.tm_year = 124, .tm_mon = 0, .tm_mday = 2,
+                      .tm_hour = 3, .tm_min = 4, .tm_sec = 5, .tm_wday = 2};
+    locale_t russian = newlocale(LC_TIME_MASK, "ru_RU.UTF-8", NULL);
+    char text[96];
+    if (russian == NULL || strcmp(nl_langinfo_l(MON_1, russian), "января") != 0 ||
+        strcmp(nl_langinfo_l(ALTMON_1, russian), "январь") != 0 ||
+        strcmp(nl_langinfo_l(CODESET, russian), "ISO-8859-1") != 0 ||
+        strcmp(nl_langinfo(MON_1), "January") != 0 ||
+        strftime_l(text, sizeof(text), "%A %B %OB %x", &time, russian) == 0 ||
+        strcmp(text, "вторник января январь 02.01.2024") != 0) _Exit(144);
+
+    wchar_t wide[32];
+    if (uselocale(russian) != LC_GLOBAL_LOCALE || wcsftime(wide, 32, L"%B %OB", &time) != 13 ||
+        wcscmp(wide, L"января январь") != 0 ||
+        strftime(text, sizeof(text), "%c / %D", &time) == 0 ||
+        strcmp(text, "02.01.2024, 03:04:05 / 01/02/24") != 0) _Exit(145);
+
+    struct tm parsed = {0};
+    char *tail = strptime("02 ЯНВАРЯ 2024!", "%d %B %Y", &parsed);
+    if (tail == NULL || *tail != '!' || parsed.tm_mday != 2 || parsed.tm_mon != 0 ||
+        parsed.tm_year != 124) _Exit(146);
+
+    const char *path = "/tmp/russian-time-mask";
+    FILE *mask = fopen(path, "w");
+    if (mask == NULL || fputs("%d %B %Y\n", mask) < 0 || fclose(mask) != 0 ||
+        setenv("TZ", "UTC0", 1) != 0 || setenv("DATEMSK", path, 1) != 0) _Exit(147);
+    const struct tm *date = getdate("2 ЯНВАРЬ 2024");
+    if (date == NULL || date->tm_year != 124 || date->tm_mon != 0 || date->tm_mday != 2 ||
+        unlink(path) != 0 || unsetenv("DATEMSK") != 0 || unsetenv("TZ") != 0) _Exit(148);
+
+    if (uselocale(LC_GLOBAL_LOCALE) != russian || setlocale(LC_ALL, "ru_RU.UTF-8") == NULL ||
+        MB_CUR_MAX != 4 || strcmp(nl_langinfo(MON_1), "января") != 0 ||
+        strcmp(setlocale(LC_ALL, NULL), "ru_RU.UTF-8") != 0 ||
+        setlocale(LC_ALL, "C") == NULL) _Exit(149);
+    freelocale(russian);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -322,6 +361,7 @@ void _start(void) {
     check_utf8_classes();
     check_utf8_printf();
     check_utf8_scanf();
+    check_russian_time();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }

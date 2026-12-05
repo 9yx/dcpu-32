@@ -208,6 +208,13 @@ pub unsafe extern "C" fn strftime(
     pattern: *const c_char,
     time: *const Tm,
 ) -> usize {
+    unsafe { strftime_with(output, capacity, pattern, time, super::locale::time_locale()) }
+}
+
+unsafe fn strftime_with(
+    output: *mut c_char, capacity: usize, pattern: *const c_char, time: *const Tm,
+    locale: &crate::calendar::TimeLocale,
+) -> usize {
     if pattern.is_null() || time.is_null() || (capacity != 0 && output.is_null()) {
         super::failure(super::EFAULT);
         return 0;
@@ -229,7 +236,7 @@ pub unsafe extern "C" fn strftime(
         used += bytes.len();
         Ok(())
     };
-    match format::format(&mut write, pattern, &CalendarInput { tm: time, zone: &zone }) {
+    match format::format_localized(&mut write, pattern, &CalendarInput { tm: time, zone: &zone }, locale) {
         Ok(()) => {
             unsafe { output.add(used).write(0) };
             used
@@ -273,7 +280,7 @@ pub unsafe extern "C" fn wcsftime(
         used += characters.len();
         Ok(())
     };
-    match format::format_wide(write, pattern, &CalendarInput { tm: time, zone: &zone }) {
+    match format::format_wide_localized(write, pattern, &CalendarInput { tm: time, zone: &zone }, super::locale::time_locale()) {
         Ok(()) => {
             unsafe { output.add(used).write(0) };
             used
@@ -300,7 +307,7 @@ pub unsafe extern "C" fn strftime_l(
         super::failure(crate::EINVAL as c_int);
         return 0;
     }
-    unsafe { strftime(output, capacity, pattern, time) }
+    unsafe { strftime_with(output, capacity, pattern, time, super::locale::time_locale_for(locale)) }
 }
 
 /// # Safety
@@ -321,7 +328,7 @@ pub unsafe extern "C" fn strptime(
     let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
     let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
     let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
-    let Some((parsed, remaining)) = parse::parse(bytes, pattern, zones) else {
+    let Some((parsed, remaining)) = parse::parse_localized(bytes, pattern, zones, super::locale::time_locale()) else {
         return ptr::null_mut();
     };
     let consumed = bytes.len() - remaining.len();

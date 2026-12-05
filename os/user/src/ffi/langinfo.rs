@@ -2,9 +2,7 @@
 
 use core::ffi::{c_char, c_int, CStr};
 
-use crate::calendar::locale::{
-    AM, DATE, DATE_TIME, MONTHS, PM, SHORT_MONTHS, SHORT_WEEKDAYS, TIME, TIME_AMPM, WEEKDAYS,
-};
+use crate::calendar::TimeLocale;
 
 use super::locale::{self, Locale, LC_GLOBAL_LOCALE, NUMERIC_RADIX};
 
@@ -21,8 +19,12 @@ pub const ABDAY_1: c_int = 15;
 pub const ABDAY_7: c_int = 21;
 pub const MON_1: c_int = 22;
 pub const MON_12: c_int = 33;
+pub const ALTMON_1: c_int = 34;
+pub const ALTMON_12: c_int = 45;
 pub const ABMON_1: c_int = 46;
 pub const ABMON_12: c_int = 57;
+pub const ABALTMON_1: c_int = 58;
+pub const ABALTMON_12: c_int = 69;
 pub const RADIXCHAR: c_int = 75;
 pub const YESEXPR: c_int = 77;
 pub const NOEXPR: c_int = 78;
@@ -31,19 +33,21 @@ pub(super) fn codeset(utf8: bool) -> &'static CStr {
     if utf8 { c"UTF-8" } else { c"ISO-8859-1" }
 }
 
-fn value(item: c_int, utf8: bool) -> &'static CStr {
+fn value(item: c_int, utf8: bool, time: &TimeLocale) -> &'static CStr {
     match item {
         CODESET => codeset(utf8),
-        D_T_FMT => DATE_TIME,
-        D_FMT => DATE,
-        T_FMT => TIME,
-        T_FMT_AMPM => TIME_AMPM,
-        AM_STR => AM,
-        PM_STR => PM,
-        DAY_1..=DAY_7 => WEEKDAYS[(item - DAY_1) as usize],
-        ABDAY_1..=ABDAY_7 => SHORT_WEEKDAYS[(item - ABDAY_1) as usize],
-        MON_1..=MON_12 => MONTHS[(item - MON_1) as usize],
-        ABMON_1..=ABMON_12 => SHORT_MONTHS[(item - ABMON_1) as usize],
+        D_T_FMT => time.date_time,
+        D_FMT => time.date,
+        T_FMT => time.time,
+        T_FMT_AMPM => time.time_ampm,
+        AM_STR => time.am,
+        PM_STR => time.pm,
+        DAY_1..=DAY_7 => time.weekdays[(item - DAY_1) as usize],
+        ABDAY_1..=ABDAY_7 => time.short_weekdays[(item - ABDAY_1) as usize],
+        MON_1..=MON_12 => time.months[(item - MON_1) as usize],
+        ABMON_1..=ABMON_12 => time.short_months[(item - ABMON_1) as usize],
+        ALTMON_1..=ALTMON_12 => time.standalone_months[(item - ALTMON_1) as usize],
+        ABALTMON_1..=ABALTMON_12 => time.short_standalone_months[(item - ABALTMON_1) as usize],
         RADIXCHAR => NUMERIC_RADIX,
         YESEXPR => c"^[yY]",
         NOEXPR => c"^[nN]",
@@ -55,7 +59,7 @@ fn value(item: c_int, utf8: bool) -> &'static CStr {
 
 #[no_mangle]
 pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
-    value(item, item == CODESET && locale::uses_utf8()).as_ptr().cast_mut()
+    value(item, item == CODESET && locale::uses_utf8(), locale::time_locale()).as_ptr().cast_mut()
 }
 
 /// # Safety
@@ -65,5 +69,5 @@ pub unsafe extern "C" fn nl_langinfo_l(item: c_int, locale: *mut Locale) -> *mut
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
         return c"".as_ptr().cast_mut();
     }
-    value(item, item == CODESET && unsafe { locale::locale_uses_utf8(locale) }).as_ptr().cast_mut()
+    value(item, item == CODESET && unsafe { locale::locale_uses_utf8(locale) }, unsafe { locale::time_locale_for(locale) }).as_ptr().cast_mut()
 }

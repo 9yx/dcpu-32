@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{pthread::Mutex, EINVAL, ENOENT};
+use crate::{calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 pub const LC_CTYPE: c_int = 0;
 pub const LC_NUMERIC: c_int = 1;
@@ -35,15 +35,17 @@ pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX
 enum Builtin {
     Posix,
     Utf8,
+    Russian,
 }
 
 impl Builtin {
-    const ALL: [Self; 2] = [Self::Posix, Self::Utf8];
+    const ALL: [Self; 3] = [Self::Posix, Self::Utf8, Self::Russian];
 
     fn named(name: &[u8]) -> Option<Self> {
         match name {
             b"POSIX" => Some(Self::Posix),
             b"C.utf8" => Some(Self::Utf8),
+            b"ru_RU.utf8" => Some(Self::Russian),
             _ => Self::ALL.into_iter().find(|locale| locale.name().to_bytes() == name),
         }
     }
@@ -52,18 +54,19 @@ impl Builtin {
         match self {
             Self::Posix => c"C",
             Self::Utf8 => c"C.UTF-8",
+            Self::Russian => c"ru_RU.UTF-8",
         }
     }
 }
 
 /// Locale names available for all standard categories, including the POSIX alias.
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
-    Builtin::ALL.into_iter().map(Builtin::name).chain(core::iter::once(c"POSIX"))
+    [Builtin::Posix.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
 }
 
 /// Charmaps available in the built-in LC_CTYPE profiles.
 pub fn builtin_charmap_names() -> impl Iterator<Item = &'static CStr> {
-    Builtin::ALL.into_iter().map(|locale| super::langinfo::codeset(matches!(locale, Builtin::Utf8)))
+    [false, true].into_iter().map(super::langinfo::codeset)
 }
 
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
@@ -135,7 +138,7 @@ fn category_mask(category: c_int) -> Option<c_int> {
 }
 
 const MESSAGE_LIMIT: usize = 64;
-const COMPOSITE_CAPACITY: usize = 6 * (12 + 7 + 1) + MESSAGE_LIMIT;
+const COMPOSITE_CAPACITY: usize = 6 * (12 + 11 + 2) + MESSAGE_LIMIT;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -174,6 +177,7 @@ impl MessageName {
 static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
 static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
+static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
 
 impl Locale {
     const POSIX: Self = Self {
@@ -292,8 +296,21 @@ pub(super) unsafe fn locale_uses_utf8(locale: *mut Locale) -> bool {
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
         GLOBAL_UTF8.load(Ordering::Acquire)
     } else {
-        matches!(unsafe { (*locale).categories[LC_CTYPE as usize] }, Builtin::Utf8)
+        !matches!(unsafe { (*locale).categories[LC_CTYPE as usize] }, Builtin::Posix)
     }
+}
+
+pub(super) unsafe fn time_locale_for(locale: *mut Locale) -> &'static TimeLocale {
+    let russian = if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        GLOBAL_RUSSIAN_TIME.load(Ordering::Acquire)
+    } else {
+        matches!(unsafe { (*locale).categories[LC_TIME as usize] }, Builtin::Russian)
+    };
+    if russian { &RUSSIAN_TIME } else { &POSIX_TIME }
+}
+
+pub fn time_locale() -> &'static TimeLocale {
+    unsafe { time_locale_for(uselocale(ptr::null_mut())) }
 }
 
 pub(super) fn uses_utf8() -> bool {
@@ -317,7 +334,8 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
         if !name.is_null() {
             let locale = unsafe { selected(mask, CStr::from_ptr(name), GLOBAL) }?;
             unsafe { GLOBAL = locale };
-            GLOBAL_UTF8.store(matches!(locale.categories[LC_CTYPE as usize], Builtin::Utf8), Ordering::Release);
+            GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
+            GLOBAL_UTF8.store(!matches!(locale.categories[LC_CTYPE as usize], Builtin::Posix), Ordering::Release);
         }
         Some(unsafe { (&*ptr::addr_of!(GLOBAL)).name(category as usize).as_ptr().cast_mut() })
     })();

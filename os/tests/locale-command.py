@@ -22,6 +22,8 @@ LANG=C.UTF-8 locale charmap
 LANG=C.UTF-8 LC_CTYPE= LC_ALL=C locale charmap
 LANG=C LC_CTYPE=C.utf8 LC_ALL= locale charmap
 locale charmap
+LC_TIME=ru_RU.UTF-8 locale -k d_fmt
+LC_TIME=ru_RU.UTF-8 date -u '+%A %B %OB %x'
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
 locale -k currency_symbol mon_grouping frac_digits int_n_sign_posn
@@ -33,7 +35,7 @@ if locale missing-keyword; then exit 91; fi
 if locale -am; then exit 92; fi
 printf 'locale passed\n'
 """
-expected = b"""$ sh /checks
+expected = """$ sh /checks
 LANG=
 LC_CTYPE="C"
 LC_COLLATE="C"
@@ -62,12 +64,15 @@ LC_ALL=POSIX
 C
 C.UTF-8
 POSIX
+ru_RU.UTF-8
 ISO-8859-1
 UTF-8
 UTF-8
 ISO-8859-1
 UTF-8
 ISO-8859-1
+d_fmt="%d.%m.%Y"
+вторник января январь 02.01.2024
 LC_CTYPE
 charmap="ISO-8859-1"
 LC_NUMERIC
@@ -98,7 +103,7 @@ locale: usage: locale [-a|-m] | locale [-ck] name ...
 locale passed
 $ exit
 console: stopped
-"""
+""".encode()
 
 
 def add(archive, name, data, mode=0o644):
@@ -114,14 +119,14 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "locale", "printf"):
+        for name in ("sh", "locale", "printf", "date"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
             [emulator, "run", image, "350000000", "--ram-mib", "16",
-             "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
+             "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         assert result.stdout == expected, (image, result.stdout, expected)

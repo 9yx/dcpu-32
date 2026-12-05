@@ -5,7 +5,7 @@ pub(crate) mod locale;
 pub mod parse;
 pub mod template;
 mod zone;
-pub use locale::MONTHS;
+pub use locale::{MONTHS, TimeLocale};
 pub use zone::TimeZone;
 
 /// Maximum length of a TZ abbreviation, excluding its terminating NUL.

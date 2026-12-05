@@ -3,7 +3,7 @@
 
 use core::fmt::{self, Write};
 use dcpu32_programs::{calendar::{parse_clock_setting, LocalTime}, calendar_format, io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::{time::{clock_gettime, clock_settime, CLOCK_REALTIME}, EPERM};
+use dcpu32_user::{ffi::{locale_name_from_environment, setlocale, time_locale, LC_TIME}, time::{clock_gettime, clock_settime, CLOCK_REALTIME}, EPERM};
 
 dcpu32_programs::entry!(run);
 
@@ -53,8 +53,12 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some(time) = LocalTime::new(current.tv_sec, timezone) else {
         return error(b"invalid date or timezone");
     };
+    if let Some(locale) = locale_name_from_environment(LC_TIME, |name| start.environment_value(name)) {
+        // With an unsupported locale name, keep the initial C locale.
+        unsafe { setlocale(LC_TIME, locale.as_ptr()) };
+    }
     let mut out = Output { bytes: [0; 256], used: 0 };
-    if calendar_format::format(&mut out, pattern, &time)
+    if calendar_format::format_localized(&mut out, pattern, &time, time_locale())
         .and_then(|()| out.write_char('\n'))
         .and_then(|()| out.flush()).is_err()
     {

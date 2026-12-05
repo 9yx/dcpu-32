@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int, CStr};
 use core::{mem::MaybeUninit, ptr, slice};
 
-use crate::calendar::parse::{parse_template, ParsedTime, TemplateMatch};
+use crate::calendar::parse::{parse_template_localized, ParsedTime, TemplateMatch};
 use crate::{O_CLOEXEC, O_NONBLOCK, O_RDONLY};
 use crate::stat::{S_IFMT, S_IFREG};
 
@@ -82,6 +82,7 @@ unsafe fn read_date(input: *const c_char) -> Result<*mut Tm, c_int> {
 unsafe fn find_template(
     stream: *mut File, input: &[u8], zones: [&[u8]; 2],
 ) -> Result<ParsedTime, c_int> {
+    let locale = super::super::locale::time_locale();
     let mut line = ptr::null_mut();
     let mut capacity = 0;
     let result = loop {
@@ -96,7 +97,7 @@ unsafe fn find_template(
             });
         }
         let bytes = unsafe { slice::from_raw_parts(line.cast::<u8>(), length as usize) };
-        match parse_template(input, bytes, zones) {
+        match parse_template_localized(input, bytes, zones, locale) {
             TemplateMatch::Date(date) => break Ok(date),
             TemplateMatch::Invalid => break Err(INVALID),
             TemplateMatch::NoMatch => {}

@@ -20,3 +20,51 @@ pub const MONTHS: [&CStr; 12] = [
 pub const SHORT_MONTHS: [&CStr; 12] = [
     c"Jan", c"Feb", c"Mar", c"Apr", c"May", c"Jun", c"Jul", c"Aug", c"Sep", c"Oct", c"Nov", c"Dec",
 ];
+
+/// Locale data for the Gregorian calendar. Text fields are stored as UTF-8.
+pub struct TimeLocale {
+    pub date_time: &'static CStr,
+    pub date: &'static CStr,
+    pub time: &'static CStr,
+    pub time_ampm: &'static CStr,
+    pub am: &'static CStr,
+    pub pm: &'static CStr,
+    pub weekdays: [&'static CStr; 7],
+    pub short_weekdays: [&'static CStr; 7],
+    pub months: [&'static CStr; 12],
+    pub short_months: [&'static CStr; 12],
+    pub standalone_months: [&'static CStr; 12],
+    pub short_standalone_months: [&'static CStr; 12],
+}
+
+pub static POSIX_TIME: TimeLocale = TimeLocale {
+    date_time: DATE_TIME, date: DATE, time: TIME, time_ampm: TIME_AMPM, am: AM, pm: PM,
+    weekdays: WEEKDAYS, short_weekdays: SHORT_WEEKDAYS,
+    months: MONTHS, short_months: SHORT_MONTHS,
+    standalone_months: MONTHS, short_standalone_months: SHORT_MONTHS,
+};
+
+// Gregorian names and short date order from Unicode CLDR 48 ru.xml.
+// Unicode data terms are in ../ffi/wctype/UNICODE-LICENSE.txt.
+pub static RUSSIAN_TIME: TimeLocale = TimeLocale {
+    date_time: c"%d.%m.%Y, %T", date: c"%d.%m.%Y", time: TIME, time_ampm: c"",
+    am: c"", pm: c"",
+    weekdays: [c"воскресенье", c"понедельник", c"вторник", c"среда", c"четверг", c"пятница", c"суббота"],
+    short_weekdays: [c"вс", c"пн", c"вт", c"ср", c"чт", c"пт", c"сб"],
+    months: [
+        c"января", c"февраля", c"марта", c"апреля", c"мая", c"июня",
+        c"июля", c"августа", c"сентября", c"октября", c"ноября", c"декабря",
+    ],
+    short_months: [
+        c"янв.", c"февр.", c"мар.", c"апр.", c"мая", c"июн.",
+        c"июл.", c"авг.", c"сент.", c"окт.", c"нояб.", c"дек.",
+    ],
+    standalone_months: [
+        c"январь", c"февраль", c"март", c"апрель", c"май", c"июнь",
+        c"июль", c"август", c"сентябрь", c"октябрь", c"ноябрь", c"декабрь",
+    ],
+    short_standalone_months: [
+        c"янв.", c"февр.", c"март", c"апр.", c"май", c"июнь",
+        c"июль", c"авг.", c"сент.", c"окт.", c"нояб.", c"дек.",
+    ],
+};

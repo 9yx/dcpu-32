@@ -1,11 +1,9 @@
-//! Calendar formatting for the POSIX locale.
+//! Locale-aware calendar formatting.
 
 use crate::format::{Field, Output};
 use crate::{EINVAL, ERANGE};
 use super::{civil_from_days, days_from_civil};
-use super::locale::{
-    AM, DATE, DATE_TIME, MONTHS, PM, SHORT_MONTHS, SHORT_WEEKDAYS, TIME, TIME_AMPM, WEEKDAYS,
-};
+use super::locale::{POSIX_TIME, TimeLocale};
 
 #[derive(Clone, Copy)]
 pub enum CalendarField { Year, Month, Day, Hour, Minute, Second, Weekday, YearDay }
@@ -24,16 +22,38 @@ pub fn format(
     pattern: &[u8],
     time: &impl CalendarFields,
 ) -> Result<(), u32> {
-    render(out, pattern, time, Output::bytes)
+    format_localized(out, pattern, time, &POSIX_TIME)
 }
 
-struct WideOutput<F>(F);
+pub fn format_localized(
+    out: &mut impl Output<Error = u32>,
+    pattern: &[u8],
+    time: &impl CalendarFields,
+    locale: &TimeLocale,
+) -> Result<(), u32> {
+    render(out, pattern, time, locale, Output::bytes)
+}
+
+struct WideOutput<F>(F, bool);
 
 impl<F: FnMut(&[i32]) -> Result<(), u32>> Output for WideOutput<F> {
     type Error = u32;
 
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
         let mut wide = [0; 32];
+        if self.1 {
+            let text = core::str::from_utf8(bytes).map_err(|_| crate::EILSEQ)?;
+            let mut chars = text.chars();
+            loop {
+                let mut count = 0;
+                for (slot, character) in wide.iter_mut().zip(chars.by_ref()) {
+                    *slot = character as i32;
+                    count += 1;
+                }
+                if count == 0 { return Ok(()); }
+                (self.0)(&wide[..count])?;
+            }
+        }
         for chunk in bytes.chunks(wide.len()) {
             for (dst, &src) in wide.iter_mut().zip(chunk) {
                 *dst = i32::from(src);
@@ -49,7 +69,17 @@ pub fn format_wide(
     pattern: &[i32],
     time: &impl CalendarFields,
 ) -> Result<(), u32> {
-    render(&mut WideOutput(out), pattern, time, |out, literal| (out.0)(literal))
+    format_wide_localized(out, pattern, time, &POSIX_TIME)
+}
+
+pub fn format_wide_localized(
+    out: impl FnMut(&[i32]) -> Result<(), u32>,
+    pattern: &[i32],
+    time: &impl CalendarFields,
+    locale: &TimeLocale,
+) -> Result<(), u32> {
+    render(&mut WideOutput(out, !core::ptr::eq(locale, &POSIX_TIME)), pattern, time, locale,
+        |out, literal| (out.0)(literal))
 }
 
 fn syntax(value: impl Into<i32>) -> u8 {
@@ -60,6 +90,7 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
     out: &mut O,
     mut pattern: &[T],
     time: &impl CalendarFields,
+    locale: &TimeLocale,
     literal: impl Fn(&mut O, &[T]) -> Result<(), u32>,
 ) -> Result<(), u32> {
     use CalendarField::*;
@@ -69,6 +100,7 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
         let mut conversion = syntax(first);
         let mut width = None;
         let mut expanded = false;
+        let mut standalone = false;
         if matches!(conversion, b'+' | b'0') {
             expanded = conversion == b'+';
             let digits = tail.iter().take_while(|&&value| syntax(value).is_ascii_digit()).count();
@@ -85,7 +117,7 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
                 return Err(EINVAL);
             }
         } else if matches!(conversion, b'E' | b'O') {
-            // The POSIX locale uses the unmodified representations.
+            standalone = conversion == b'O';
             let (&specifier, rest) = tail.split_first().ok_or(EINVAL)?;
             conversion = syntax(specifier);
             tail = rest;
@@ -94,20 +126,26 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
         let get = |field| time.get(field);
         match conversion {
             b'a' | b'A' => {
-                let names = if conversion == b'a' { &SHORT_WEEKDAYS } else { &WEEKDAYS };
+                let names = if conversion == b'a' { &locale.short_weekdays } else { &locale.weekdays };
                 let name = names.get(get(Weekday) as usize).ok_or(EINVAL)?;
                 out.bytes(name.to_bytes())?;
             }
             b'b' | b'B' | b'h' => {
                 let month = get(Month).checked_sub(1).ok_or(EINVAL)?;
-                let names = if conversion == b'B' { &MONTHS } else { &SHORT_MONTHS };
+                let names = match (standalone, conversion) {
+                    (true, b'B') => &locale.standalone_months,
+                    (true, _) => &locale.short_standalone_months,
+                    (false, b'B') => &locale.months,
+                    (false, _) => &locale.short_months,
+                };
                 let name = names.get(month as usize).ok_or(EINVAL)?;
                 out.bytes(name.to_bytes())?;
             }
-            b'c' => format(out, DATE_TIME.to_bytes(), time)?,
+            b'c' => format_localized(out, locale.date_time.to_bytes(), time, locale)?,
             b'C' => year(out, get(Year) / 100, 2, width, expanded)?,
             b'd' => number(out, get(Day), 2)?,
-            b'D' | b'x' => format(out, DATE.to_bytes(), time)?,
+            b'D' => format(out, b"%m/%d/%y", time)?,
+            b'x' => format_localized(out, locale.date.to_bytes(), time, locale)?,
             b'e' => Field { width: 2, ..Field::default() }.integer(
                 b'd', get(Day).unsigned_abs(), get(Day) < 0, out,
             )?,
@@ -123,13 +161,13 @@ fn render<T: Copy + Into<i32>, O: Output<Error = u32>>(
             b'm' => number(out, get(Month), 2)?,
             b'M' => number(out, get(Minute), 2)?,
             b'n' => out.bytes(b"\n")?,
-            b'p' => out.bytes(if get(Hour) < 12 { AM.to_bytes() } else { PM.to_bytes() })?,
-            b'r' => format(out, TIME_AMPM.to_bytes(), time)?,
+            b'p' => out.bytes(if get(Hour) < 12 { locale.am.to_bytes() } else { locale.pm.to_bytes() })?,
+            b'r' => format_localized(out, locale.time_ampm.to_bytes(), time, locale)?,
             b'R' => format(out, b"%H:%M", time)?,
             b's' => number(out, time.epoch()?, 0)?,
             b'S' => number(out, get(Second), 2)?,
             b't' => out.bytes(b"\t")?,
-            b'T' | b'X' => format(out, TIME.to_bytes(), time)?,
+            b'T' | b'X' => format_localized(out, locale.time.to_bytes(), time, locale)?,
             b'u' => number(out, iso_weekday(get(Weekday)), 0)?,
             b'U' => number(out, week_offset(get(YearDay), get(Weekday), 7)?, 2)?,
             b'V' => number(out, iso_week(time)?.1, 2)?,
