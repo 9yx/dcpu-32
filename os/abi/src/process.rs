@@ -3,6 +3,9 @@ use crate::{BOOT_SERVICES, IO_BUFFER_MAX, MAX_TASKS};
 
 /// Query a generation-sensitive process ID. B=0 while running, 1 when zombie.
 pub const PIDFD_STATE: u32 = 120;
+/// POSIX service PIDFD_STATE mode. A authenticates the blocked caller, C is
+/// its local PID. The reply includes the stable endpoint in C.
+pub const PIDFD_RESOLVE_CALLER: u32 = 1;
 /// A=stable target PID, B=signo, C=optional siginfo_t in the caller's address space.
 pub const PIDFD_SIGNAL: u32 = 121;
 

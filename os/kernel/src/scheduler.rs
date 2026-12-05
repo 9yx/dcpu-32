@@ -1880,9 +1880,20 @@ impl Kernel {
                 }
             }
             (process_abi::PIDFD_STATE, caller) => {
-                if let Some(target) = self.process_slot(frame.regs[A]) {
+                let resolving = frame.regs[B] == process_abi::PIDFD_RESOLVE_CALLER;
+                let target = if resolving {
+                    if caller != SERVER { return self.tasks[caller].error(EPERM); }
+                    let Some(viewer) = self.transaction_owner() else { return };
+                    self.visible_process_slot(viewer, frame.regs[C])
+                } else if caller == SERVER {
+                    self.process_slot(frame.regs[A])
+                } else {
+                    self.visible_process_slot(caller, frame.regs[A])
+                };
+                if let Some(target) = target {
                     let exited = matches!(self.tasks[target].state, State::Zombie(_));
-                    self.tasks[caller].frame.complete(0, 0, [u32::from(exited), 0, 0, 0]);
+                    let endpoint = if resolving { self.tasks[target].pid } else { 0 };
+                    self.tasks[caller].frame.complete(0, 0, [u32::from(exited), endpoint, 0, 0]);
                 } else {
                     self.tasks[caller].error(ESRCH);
                 }
@@ -3963,6 +3974,25 @@ mod tests {
         run(&mut k, ARCHIVE_SLOT, cgroup::CALL, cgroup::MEMBER, [0, child as u32, 0, 0]);
         assert_ne!(endpoint, 2);
         assert_eq!(k.tasks[ARCHIVE_SLOT].frame.payload(), [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn opening_pidfd_resolves_the_blocked_callers_local_pid() {
+        use process_abi::{FORK_NEW_PID_NAMESPACE, PIDFD_RESOLVE_CALLER, PIDFD_STATE};
+        let mut k = boot();
+        let (parent, caller) = fork_with_pid_flags(&mut k, CLIENT, FORK_NEW_PID_NAMESPACE);
+        let (_, endpoint) = fork(&mut k, parent);
+        let query = [PIDFD_RESOLVE_CALLER, 2, 0, 0];
+        run(&mut k, parent, PIDFD_STATE, caller, query);
+        assert_eq!(k.tasks[parent].frame.payload()[0], EPERM);
+        run(&mut k, parent, 1, SERVER_PID, [77; 4]);
+        run(&mut k, SERVER, 2, 0, [0; 4]);
+        run(&mut k, SERVER, PIDFD_STATE, caller, query);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0, endpoint, 0, 0]);
+        run(&mut k, SERVER, PIDFD_STATE, caller, [PIDFD_RESOLVE_CALLER, endpoint, 0, 0]);
+        assert_eq!(k.tasks[SERVER].frame.payload()[0], ESRCH);
+        run(&mut k, SERVER, PIDFD_STATE, endpoint, [0; 4]);
+        assert_eq!(k.tasks[SERVER].frame.payload(), [0; 4]);
     }
 
     #[test]

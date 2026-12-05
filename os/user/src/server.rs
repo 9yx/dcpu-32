@@ -698,10 +698,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 let [_, pid, flags, _] = request;
                 if pid == 0 || pid > i32::MAX as u32 || flags & !crate::O_NONBLOCK != 0 {
                     Err(EINVAL)
-                } else if !crate::linux_process::pidfd_exists(pid) {
-                    Err(crate::ESRCH)
                 } else {
-                    self.new_pidfd(slot, pid, flags)
+                    crate::linux_process::resolve_pidfd(caller, pid)
+                        .and_then(|endpoint| self.new_pidfd(slot, endpoint, flags))
                 }
             } else {
                 self.pidfd_target(slot, request[1])

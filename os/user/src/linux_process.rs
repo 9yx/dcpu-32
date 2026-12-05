@@ -13,8 +13,10 @@ fn state(pid: u32) -> Option<u32> {
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub(crate) fn pidfd_exists(pid: u32) -> bool {
-    state(pid).is_some()
+pub(crate) fn resolve_pidfd(caller: u32, pid: u32) -> Result<u32, u32> {
+    use dcpu32_os_abi::process::{PIDFD_RESOLVE_CALLER, PIDFD_STATE};
+    let reply = invoke(PIDFD_STATE, caller, [PIDFD_RESOLVE_CALLER, pid, 0, 0]);
+    if reply.status == 0 { Ok(reply.words[1]) } else { Err(reply.words[0]) }
 }
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn pidfd_events(pid: u32) -> i16 {
@@ -26,8 +28,8 @@ pub(crate) fn pidfd_events(pid: u32) -> i16 {
 }
 
 #[cfg(not(target_arch = "dcpu32"))]
-pub(crate) fn pidfd_exists(_: u32) -> bool {
-    false
+pub(crate) fn resolve_pidfd(_: u32, _: u32) -> Result<u32, u32> {
+    Err(crate::ESRCH)
 }
 #[cfg(not(target_arch = "dcpu32"))]
 pub(crate) fn pidfd_events(_: u32) -> i16 {
