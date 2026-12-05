@@ -67,17 +67,24 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let mut buffer = [0; RECORD_MAX];
-    let (category, record) = match source::parse(&data).and_then(|definition| compile(definition, codeset, &mut buffer)) {
-        Ok(record) => record,
+    let records = match source::parse(&data).and_then(|definitions| {
+        let mut buffer = [0; RECORD_MAX];
+        definitions.into_iter().map(|definition| {
+            let (category, bytes) = compile(definition, codeset, &mut buffer)?;
+            Ok((category, bytes.to_vec()))
+        }).collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(records) => records,
         Err(message) => {
             diagnostic(NAME, input_path, message);
             return 2;
         }
     };
-    if install(destination, category, record).is_err() {
-        diagnostic(NAME, destination, b"cannot install locale category");
-        return 2;
+    for (category, record) in records {
+        if install(destination, category, &record).is_err() {
+            diagnostic(NAME, destination, b"cannot install locale category");
+            return 2;
+        }
     }
     0
 }

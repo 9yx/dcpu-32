@@ -41,6 +41,14 @@ LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 locale -k abday d_fmt
 LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 date -u '+\xcf\xf0\xe8\xe2\xe5\xf2 %a %x'
 localedef -f KOI8-R -i /calendar-legacy /tmp/koi-calendar
 LOCPATH=/tmp LC_TIME=koi-calendar LC_CTYPE=ru_RU.KOI8-R date -u '+%a %x'
+localedef -i /combined /tmp/custom
+LOCPATH=/tmp LC_TIME=custom LC_NUMERIC=custom LC_MONETARY=custom LC_MESSAGES=custom locale -k d_fmt decimal_point currency_symbol yesexpr
+if localedef -i /combined-invalid /tmp/custom; then exit 96; fi
+if localedef -i /combined-invalid /tmp/fresh; then exit 97; fi
+if LOCPATH=/tmp LC_NUMERIC=fresh locale -k decimal_point; then exit 98; fi
+if localedef -i /duplicate /tmp/custom; then exit 99; fi
+if localedef -i /mismatched /tmp/custom; then exit 100; fi
+LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k decimal_point yesexpr
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -90,6 +98,17 @@ abday="Sun;Mon;\xc2\xf2;Wed;Thu;Fri;Sat"
 d_fmt="%d \xff\xed\xe2 %Y"
 \xcf\xf0\xe8\xe2\xe5\xf2 \xc2\xf2 02 \xff\xed\xe2 2024
 \xf7\xd4 02 \xd1\xce\xd7 2024
+d_fmt="%d %B %Y"
+decimal_point=":"
+currency_symbol="T$"
+yesexpr="^[jJ]"
+localedef: /combined-invalid: invalid or unrepresentable response expression
+localedef: /combined-invalid: invalid or unrepresentable response expression
+locale: LC_NUMERIC: unsupported locale
+localedef: /duplicate: duplicate locale category
+localedef: /mismatched: mismatched END locale category
+decimal_point=":"
+yesexpr="^[jJ]"
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -142,6 +161,14 @@ with TemporaryDirectory() as temporary:
         add("calendar-legacy", 'LC_TIME\nabday "Sun";"Mon";"Вт";"Wed";"Thu";"Fri";"Sat"\n'
                                'd_fmt "%d янв %Y"\nEND LC_TIME\n'.encode())
         add("calendar-unrepresentable", 'LC_TIME\nd_fmt "火"\nEND LC_TIME\n'.encode())
+        add("combined", b'comment_char %\nescape_char /\nLC_NUMERIC % numbers\n'
+                        b'decimal_point ":"\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n'
+                        b'% Responses\nLC_MESSAGES % responses\n'
+                        b'yesexpr "^[j<U004A>]"\nnoexpr "^[nN]"\nEND LC_MESSAGES % end\n')
+        number_copy = b'LC_NUMERIC\ncopy "C"\nEND LC_NUMERIC\n'
+        add("combined-invalid", number_copy + b'LC_MESSAGES\nyesexpr "["\nnoexpr "n"\nEND LC_MESSAGES\n')
+        add("duplicate", number_copy * 2)
+        add("mismatched", number_copy + b'LC_MESSAGES\ncopy "C"\nEND LC_TIME\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
 
@@ -153,4 +180,4 @@ with TemporaryDirectory() as temporary:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("localedef installed and reloaded LC_MESSAGES, LC_NUMERIC, LC_MONETARY and LC_TIME in both boot profiles")
+print("localedef installed single and combined sources and rejected invalid updates in both boot profiles")

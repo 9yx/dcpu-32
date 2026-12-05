@@ -1,4 +1,4 @@
-//! Read a supported category section from a POSIX locale source.
+//! Read supported category sections from a POSIX locale source.
 
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -18,11 +18,52 @@ pub(super) enum Definition {
     },
 }
 
-pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
+pub(super) fn parse(text: &[u8]) -> Result<Vec<Definition>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
-    let mut category = None;
-    let mut ended = false;
+    let mut definitions = Vec::new();
+    let mut categories = Vec::new();
+    let mut lines = text.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii);
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line[0] == comment {
+            continue;
+        }
+        let (key, tail) = keyword(line, comment);
+        let category = match key {
+            b"comment_char" if categories.is_empty() => {
+                comment = directive(tail, comment)?;
+                continue;
+            }
+            b"escape_char" if categories.is_empty() => {
+                escape = directive(tail, comment)?;
+                continue;
+            }
+            MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
+                if terminator(tail, comment) => key,
+            _ => return Err(b"expected LC_MESSAGES, LC_NUMERIC, LC_MONETARY or LC_TIME"),
+        };
+        if categories.contains(&category) {
+            return Err(b"duplicate locale category");
+        }
+        definitions.push(section(&mut lines, category, escape, comment)?);
+        categories.push(category);
+    }
+    if definitions.is_empty() {
+        return Err(b"incomplete locale category");
+    }
+    Ok(definitions)
+}
+
+fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
+    let split = line.iter().position(|byte| byte.is_ascii_whitespace() || *byte == comment)
+        .unwrap_or(line.len());
+    let (key, tail) = line.split_at(split);
+    (key, tail.trim_ascii_start())
+}
+
+fn section<'a>(
+    lines: &mut impl Iterator<Item = &'a [u8]>, active: &[u8], escape: u8, comment: u8,
+) -> Result<Definition, &'static [u8]> {
     let mut values = [None, None, None];
     let mut money_strings: [Option<Vec<u8>>; MONETARY_STRINGS.len()] = Default::default();
     let mut money_settings: [Option<u8>; MONETARY_SETTINGS.len()] = Default::default();
@@ -31,10 +72,10 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
     let mut era: [Option<Vec<u8>>; ERA_KEYWORDS.len()] = Default::default();
     let mut copied = false;
 
-    let mut lines = text.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii);
-    while let Some(mut line) = lines.next() {
+    loop {
+        let mut line = lines.next().ok_or(b"incomplete locale category".as_slice())?;
         let mut continued = Vec::new();
-        while category == Some(TIME_CATEGORY) && continues(line, escape, comment) {
+        while active == TIME_CATEGORY && continues(line, escape, comment) {
             continued.extend_from_slice(&line[..line.len() - 1]);
             line = lines.next().ok_or(b"unfinished line continuation".as_slice())?;
         }
@@ -45,29 +86,12 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
         if line.is_empty() || line[0] == comment {
             continue;
         }
-        let split = line.iter().position(|byte| byte.is_ascii_whitespace() || *byte == comment)
-            .unwrap_or(line.len());
-        let (key, tail) = line.split_at(split);
-        let tail = tail.trim_ascii_start();
-        if ended {
-            return Err(b"unexpected content after locale category");
-        }
-        let Some(active) = category else {
-            match key {
-                b"comment_char" => comment = directive(tail, comment)?,
-                b"escape_char" => escape = directive(tail, comment)?,
-                MESSAGE_CATEGORY if terminator(tail, comment) => category = Some(MESSAGE_CATEGORY),
-                NUMERIC_CATEGORY if terminator(tail, comment) => category = Some(NUMERIC_CATEGORY),
-                MONETARY_CATEGORY if terminator(tail, comment) => category = Some(MONETARY_CATEGORY),
-                TIME_CATEGORY if terminator(tail, comment) => category = Some(TIME_CATEGORY),
-                _ => return Err(b"expected LC_MESSAGES, LC_NUMERIC, LC_MONETARY or LC_TIME"),
+        let (key, tail) = keyword(line, comment);
+        if key == b"END" {
+            if uncomment(tail, comment) != active {
+                return Err(b"mismatched END locale category");
             }
-            continue;
-        };
-
-        if key == b"END" && uncomment(tail, comment) == active {
-            ended = true;
-            continue;
+            break;
         }
         if copied {
             return Err(b"copy must be the only locale category keyword");
@@ -166,12 +190,12 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
         });
     }
 
-    match (ended, category, values) {
-        (true, Some(MESSAGE_CATEGORY), [Some(yes), Some(no), None]) => Ok(Definition::Messages(yes, no)),
-        (true, Some(NUMERIC_CATEGORY), [Some(radix), Some(separator), Some(groups)]) => {
+    match (active, values) {
+        (MESSAGE_CATEGORY, [Some(yes), Some(no), None]) => Ok(Definition::Messages(yes, no)),
+        (NUMERIC_CATEGORY, [Some(radix), Some(separator), Some(groups)]) => {
             Ok(Definition::Numeric(radix, separator, groups))
         }
-        (true, Some(MONETARY_CATEGORY), _) => {
+        (MONETARY_CATEGORY, _) => {
             if money_strings[4].is_none() {
                 money_strings[4] = Some(alloc::vec![0]);
             }
@@ -180,7 +204,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
                 money_settings.map(|value| value.unwrap_or(u8::MAX)),
             ))
         }
-        (true, Some(TIME_CATEGORY), _) => Ok(Definition::Time { fields: time_fields, alternate_digits, era }),
+        (TIME_CATEGORY, _) => Ok(Definition::Time { fields: time_fields, alternate_digits, era }),
         _ => Err(b"incomplete locale category"),
     }
 }
