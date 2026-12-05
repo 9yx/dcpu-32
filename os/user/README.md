@@ -755,7 +755,7 @@ The guest shell image includes the US-ASCII charmap at `/usr/share/i18n/charmaps
 
 `locale -m` lists built-in codeset names and paths to character maps installed under `/usr/share/i18n/charmaps`. Both forms can be passed to `localedef -f`.
 
-When `localedef -f` installs an `LC_CTYPE` record, it saves the charmap operand for `locale charmap` and `locale -k charmap`. Older records and records without a saved operand report the codeset. `nl_langinfo(CODESET)` always reports the codeset used to decode text.
+When `localedef -f` installs an `LC_CTYPE` record, it saves the charmap operand for `locale charmap` and `locale -k charmap`. A new locale compiled with `-f` also gets an `LC_CTYPE` record with built-in character rules if the source only specifies other categories. Updates that supply neither `LC_CTYPE` nor a width table preserve the installed character rules. Older records and records without a saved operand report the codeset. `nl_langinfo(CODESET)` always reports the codeset used to decode text.
 
 A charmap without `<code_set_name>` uses the target encoding selected by `localedef -u`, or UTF-8 by default. To declare multibyte values in a UTF-8 charmap without `-u`, set `<mb_cur_max>` to the required byte width.
 

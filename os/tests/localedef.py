@@ -140,6 +140,7 @@ if LOCPATH=/tmp localedef -f ASCII -i /copy-tagged /tmp/legacy; then exit 143; f
 LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_NUMERIC=legacy LC_MONETARY=legacy LC_MESSAGES=legacy locale -k thousands_sep currency_symbol yesexpr
 unlink /tmp/legacy/LC_NUMERIC
 unlink /tmp/legacy/LC_MONETARY
+unlink /tmp/legacy/LC_CTYPE
 localedef -i /responses /tmp/custom
 LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
 localedef -i /number /tmp/custom
@@ -440,6 +441,7 @@ LC_MESSAGES
 LC_NUMERIC
 LC_MONETARY
 LC_MESSAGES
+LC_CTYPE
 thousands_sep="\xa0"
 currency_symbol="\xf0\xf3\xe1"
 yesexpr="^[\xc4\xe4]"

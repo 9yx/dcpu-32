@@ -5,7 +5,7 @@ use dcpu32_programs::{file_copy::split_name, io::write_all};
 use dcpu32_user::{
     EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, O_CREAT, O_EXCL, O_WRONLY, PATH_MAX,
     chmod, close, current_umask, fchmod, fsync, lstat, open_mode,
-    locale_data::{DIRECTORY, valid_name},
+    locale_data::{CTYPE_CATEGORY, DIRECTORY, valid_name},
     rename, rmdir, stat, stat::{S_IFDIR, S_IFMT}, temporary::mkdtemp, unlink,
 };
 
@@ -13,7 +13,9 @@ use super::atomic_file;
 
 const TEMPORARY: &[u8] = b".localedef.XXXXXX";
 
-pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installed: &mut usize) -> Result<(), u32> {
+pub(super) fn install(
+    destination: &[u8], records: &mut Vec<(&[u8], Vec<u8>)>, initial_ctype: Option<Vec<u8>>, installed: &mut usize,
+) -> Result<(), u32> {
     let public = !destination.contains(&b'/');
     let path = if !public {
         let end = destination.iter().rposition(|&byte| byte != b'/').map_or(1, |index| index + 1);
@@ -30,8 +32,13 @@ pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installe
         Err(ENOENT) => false,
         Err(error) => return Err(error),
     };
+    if !existing {
+        if let Some(record) = initial_ctype {
+            records.push((CTYPE_CATEGORY, record));
+        }
+    }
     let mut targets = Vec::with_capacity(records.len());
-    for (category, _) in records {
+    for (category, _) in records.iter() {
         let target = child(&path, category)?;
         let mode = if existing {
             match lstat(&target) {
@@ -62,7 +69,7 @@ pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installe
     }
     let result = (|| {
         chmod(&staging, 0o700)?;
-        for ((file, (_, mode)), (_, record)) in staged.iter().zip(&targets).zip(records) {
+        for ((file, (_, mode)), (_, record)) in staged.iter().zip(&targets).zip(records.iter()) {
             let fd = open_mode(file, O_WRONLY | O_CREAT | O_EXCL, 0o666)?;
             let result = write_all(fd, record).and_then(|()| mode.map_or(Ok(()), |mode| fchmod(fd, mode)))
                 .and_then(|()| fsync(fd));

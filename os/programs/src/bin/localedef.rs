@@ -36,7 +36,8 @@ use dcpu32_user::{
     locale_data::{
         CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, write_time_record,
-        write_width_record, classes::{write_class_record, write_ctype_charmap}, collation::{COLLATE_CATEGORY, write_record as write_collation},
+        write_width_record, classes::{write_builtin_ctype_record, write_class_record, write_ctype_charmap},
+        collation::{COLLATE_CATEGORY, write_record as write_collation},
     },
     options::{self, Cursor, Outcome},
     read,
@@ -133,7 +134,7 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let definitions = source::parse(&data, symbols, codeset, None, &mut warn);
     drop(data);
-    let records = match definitions.and_then(|definitions| {
+    let (mut records, initial_ctype) = match definitions.and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
         let mut width_buffer = [0; RECORD_MAX];
         let widths = if let Some(widths) = widths {
@@ -158,13 +159,18 @@ fn run(start: &Startup<'_>) -> i32 {
         if !widths.is_empty() && !records.iter().any(|(category, _)| *category == CTYPE_CATEGORY) {
             records.push((CTYPE_CATEGORY, widths.to_vec()));
         }
+        let mut initial_ctype = None;
         if let Some(name) = charmap {
+            let invalid = Failure::Limit(b"character map name exceeds the LC_CTYPE record size");
             if let Some((_, record)) = records.iter_mut().find(|(category, _)| *category == CTYPE_CATEGORY) {
-                *record = write_ctype_charmap(record, name, &mut buffer)
-                    .ok_or(Failure::Limit(b"character map name exceeds the LC_CTYPE record size"))?.to_vec();
+                *record = write_ctype_charmap(record, name, &mut buffer).ok_or(invalid)?.to_vec();
+            } else {
+                let mut builtin = [0; 64];
+                let record = write_builtin_ctype_record(codeset, &mut builtin).ok_or(b"cannot encode built-in LC_CTYPE".as_slice())?;
+                initial_ctype = Some(write_ctype_charmap(record, name, &mut buffer).ok_or(invalid)?.to_vec());
             }
         }
-        Ok(records)
+        Ok((records, initial_ctype))
     }) {
         Ok(records) => records,
         Err(failure) => {
@@ -176,7 +182,7 @@ fn run(start: &Startup<'_>) -> i32 {
         return 4;
     }
     let mut installed = 0;
-    let installation = installation::install(destination, &records, &mut installed);
+    let installation = installation::install(destination, &mut records, initial_ctype, &mut installed);
     let mut report = Vec::new();
     for (category, _) in &records[..installed] {
         report.extend_from_slice(category);

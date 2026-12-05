@@ -248,7 +248,8 @@ pub(crate) fn read_builtin_ctype_record(record: &[u8]) -> Option<LocaleCodeset> 
     LocaleCodeset::named(name.to_bytes())
 }
 
-pub(crate) fn write_builtin_ctype_record(codeset: LocaleCodeset, output: &mut [u8]) -> Option<&[u8]> {
+/// Encode a locale category that uses the codeset's built-in character rules.
+pub fn write_builtin_ctype_record(codeset: LocaleCodeset, output: &mut [u8]) -> Option<&[u8]> {
     write_parts(output, &[BUILTIN_MAGIC, codeset.name(), b"\0"])
 }
 

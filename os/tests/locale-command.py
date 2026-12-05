@@ -28,6 +28,9 @@ for map in $(locale -m); do
         */US-ASCII)
             localedef -f "$map" -i /user-locale-source /tmp/map-test
             LOCPATH=/tmp LC_NUMERIC=map-test locale -k decimal_point
+            LOCPATH=/tmp LC_CTYPE=map-test locale charmap
+            localedef -f UTF-8 -i /user-locale-source /tmp/map-test
+            LOCPATH=/tmp LC_CTYPE=map-test locale -k charmap
             ;;
     esac
 done
@@ -119,7 +122,11 @@ ISO-8859-5
 ASCII
 /usr/share/i18n/charmaps/US-ASCII
 LC_NUMERIC
+LC_CTYPE
 decimal_point=","
+/usr/share/i18n/charmaps/US-ASCII
+LC_NUMERIC
+charmap="/usr/share/i18n/charmaps/US-ASCII"
 UTF-8
 ASCII
 ISO-8859-1
