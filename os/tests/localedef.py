@@ -138,6 +138,7 @@ utf8-range:/utf8-path/\xce\xb2
 utf8-job-ok
 ctype-live-ok
 character-length-ok
+ifs-characters-ok
 ch
 b
 \xc3\xa4
@@ -354,6 +355,50 @@ LC_CTYPE=readonly
 LOCPATH=/fixtures
 [ "${#value}" = 3 ]
 echo character-length-ok
+LC_ALL=C.UTF-8
+IFS=\xc3\xa9
+split_value=x\xc3\xa9y\xc3\xa1
+set -- $split_value
+[ "$#:$1:$2" = '2:x:y\xc3\xa1' ]
+[ "$*" = 'x\xc3\xa9y\xc3\xa1' ]
+set -- ${missing:-x\xc3\xa9y\xc3\xa1}
+[ "$#:$1:$2" = '2:x:y\xc3\xa1' ]
+set -- ${missing:-x\\\xc3\xa9y\xc3\xa1}
+[ "$#:$1" = '1:x\xc3\xa9y\xc3\xa1' ]
+set -- $(echo "$split_value")
+[ "$#:$1:$2" = '2:x:y\xc3\xa1' ]
+IFS=\xc3\xa9 read first second <<'EOF'
+x\xc3\xa9y\xc3\xa1
+EOF
+[ "$first:$second" = 'x:y\xc3\xa1' ]
+IFS=\xc3\xa9 read first second <<'EOF'
+x\xc3\xa9y\xc3\xa9
+EOF
+[ "$first:$second" = 'x:y' ]
+IFS=\xc3\xa9 read first second <<'EOF'
+x\xc3\xa9y\xc3\xa9\xc3\xa9
+EOF
+[ "$first:$second" = 'x:y\xc3\xa9\xc3\xa9' ]
+IFS=' \xc3\xa9' read first second <<'EOF'
+  x\\\xc3\xa9y \xc3\xa9 z\xc3\xa9t
+EOF
+[ "$first:$second" = 'x\xc3\xa9y:z\xc3\xa9t' ]
+IFS=\xc3\xa9 read -r first second <<'EOF'
+x\\\xc3\xa9y
+EOF
+[ "$first:$second" = 'x\\:y' ]
+IFS=\xc3
+set -- $split_value
+[ "$#:$1" = '1:x\xc3\xa9y\xc3\xa1' ]
+IFS=\xc3\xa9
+LC_ALL=C
+set -- x y
+[ "$*" = 'x\xc3y' ]
+unset IFS
+[ "$*" = 'x y' ]
+IFS=
+[ "$*" = xy ]
+echo ifs-characters-ok
 """)
         for name in ("β", "🙂", "aa", ".ä"):
             add(f"utf8-path/{name}", b"")

@@ -108,11 +108,16 @@ impl LocaleCodeset {
         }
         let mut count = 0;
         while !bytes.is_empty() {
-            let width = self.decode_first(bytes).map_or(1, |(_, width)| width);
+            let width = self.first_character_width(bytes);
             bytes = &bytes[width..];
             count += 1;
         }
         count
+    }
+
+    /// Return zero for empty input and one for an undecodable leading byte.
+    pub fn first_character_width(self, bytes: &[u8]) -> usize {
+        self.decode_first(bytes).map_or_else(|| usize::from(!bytes.is_empty()), |(_, width)| width)
     }
 
     pub(crate) fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {

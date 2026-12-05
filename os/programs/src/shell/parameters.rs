@@ -205,8 +205,9 @@ impl<'a> Expansion<'a> {
         })
     }
 
-    pub(super) fn ifs(&self, split: bool) -> &[u8] {
-        if split { self.variables.view().ifs() } else { &[] }
+    pub(super) fn ifs(&self, split: bool) -> super::ifs::Ifs<'_> {
+        let separators = if split { self.variables.view().ifs() } else { &[] };
+        super::ifs::Ifs::new(separators, || self.locale(LocaleUse::Characters).ctype.is_multibyte())
     }
 
     pub(super) fn required_scalar<'b>(

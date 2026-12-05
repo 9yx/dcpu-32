@@ -1,7 +1,9 @@
 //! Guest stdin and shell variable adapter for the read builtin.
 
-use super::Shell;
+use super::{lookup_pattern_locale, Shell};
 use super::super::{
+    ifs::Ifs,
+    parameters::LocaleUse,
     read_fields,
     syntax::MAX_ARGS,
     variables::{valid_name, Edits},
@@ -147,10 +149,12 @@ pub(super) fn run<'a>(
     let bytes = &bytes[..len];
     let mut fields = [(0, 0); MAX_ARGS];
     let view = shell.variables.view();
-    let ifs = temporary.map_or(view, |edits| view.with(edits)).ifs();
-    if ifs.is_empty() {
+    let view = temporary.map_or(view, |edits| view.with(edits));
+    let separators = view.ifs();
+    if separators.is_empty() {
         fields[0] = (0, len);
     } else {
+        let ifs = Ifs::new(separators, || lookup_pattern_locale(view, LocaleUse::Characters).ctype.is_multibyte());
         read_fields::split(bytes, &escaped, ifs, &mut fields[..count]);
     }
     for (&name, &(start, end)) in names[..count].iter().zip(&fields) {

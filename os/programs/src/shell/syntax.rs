@@ -1,7 +1,7 @@
 //! The shell parser is independent of process and file descriptor operations.
 mod arithmetic;
 mod case;
-use super::{parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
+use super::{ifs::{self, Ifs}, parameters::{Expansion, LocaleLookup, LocaleUse}, variables::{name_byte, valid_name, WriteError}};
 mod conditional;
 mod defaults;
 mod dollar_quote;
@@ -954,8 +954,11 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                     } else if !quoted || matches!(escaped, b'"' | b'\\' | b'$' | b'`')
                         || (mode.replacement && escaped == b'}')
                     {
-                        self.at += 1;
-                        Self::push(data, &mut self.used, escaped)?;
+                        let unit = self.expansion.ifs(split).unit(&self.line[self.at..]);
+                        self.at += unit.len();
+                        let end = self.used + unit.len();
+                        data.get_mut(self.used..end).ok_or(Error::Limit)?.copy_from_slice(unit);
+                        self.used = end;
                     } else {
                         Self::push(data, &mut self.used, byte)?;
                     }
@@ -982,8 +985,12 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                     quote_content |= quote != 0;
                     inherited_content = true;
                 }
-                _ if split => Self::value(data, &mut self.used, fields,
-                    core::slice::from_ref(&byte), self.expansion.ifs(true))?,
+                _ if split => {
+                    let ifs = self.expansion.ifs(true);
+                    let unit = ifs.unit(&self.line[self.at - 1..]);
+                    self.at += unit.len() - 1;
+                    Self::value(data, &mut self.used, fields, unit, ifs)?;
+                }
                 _ => Self::push(data, &mut self.used, byte)?,
             }
             if self.used != first_output {
@@ -1077,12 +1084,13 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                 if separate && expansion.values.len() == 0 {
                     return Ok(true);
                 }
+                let separator = if separate || expansion.values.len() < 2 { &[] } else { expansion.ifs(true).first() };
                 for index in 0..expansion.values.len() {
                     if index != 0 {
                         if separate {
                             fields.flush(self.used)?;
-                        } else if let Some(separator) = expansion.ifs(true).first() {
-                            Self::value(data, &mut self.used, fields, core::slice::from_ref(separator), ifs)?;
+                        } else if !separator.is_empty() {
+                            Self::value(data, &mut self.used, fields, separator, ifs)?;
                         }
                     }
                     let word = expansion.values.get(index).unwrap();
@@ -1103,11 +1111,21 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
     }
 
     fn value(
-        data: &mut [u8], used: &mut usize, fields: &mut Fields<'_>, value: &[u8], ifs: &[u8],
+        data: &mut [u8], used: &mut usize, fields: &mut Fields<'_>, mut value: &[u8], ifs: Ifs<'_>,
     ) -> Result<(), Error> {
-        for &byte in value {
-            if ifs.contains(&byte) {
-                if matches!(byte, b' ' | b'\t' | b'\n') {
+        if ifs.is_empty() {
+            if !value.is_empty() && fields.whitespace {
+                fields.flush(*used)?;
+            }
+            let end = *used + value.len();
+            data.get_mut(*used..end).ok_or(Error::Limit)?.copy_from_slice(value);
+            *used = end;
+            return Ok(());
+        }
+        while !value.is_empty() {
+            let unit = ifs.unit(value);
+            if ifs.contains(unit) {
+                if ifs::whitespace(unit) {
                     fields.whitespace = true;
                 } else {
                     fields.keep_empty = true;
@@ -1117,8 +1135,11 @@ impl<'line, 'borrow, 'env> Lexer<'line, 'borrow, 'env> {
                 if fields.whitespace {
                     fields.flush(*used)?;
                 }
-                Self::push(data, used, byte)?;
+                let end = *used + unit.len();
+                data.get_mut(*used..end).ok_or(Error::Limit)?.copy_from_slice(unit);
+                *used = end;
             }
+            value = &value[unit.len()..];
         }
         Ok(())
     }

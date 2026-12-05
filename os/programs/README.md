@@ -458,7 +458,7 @@ After parsing, `OPTIND` points to the first operand. An explicit `OPTIND=1` rest
 sh -c 'test "$#" -eq 2 && cat "$@"' example /sample /other
 ```
 
-`$0` contains the script path or the name passed after the `sh -c` line. The remaining arguments are available as `$1` and so on. For two or more digits, braces are needed, for example `${10}`. `$#` contains the number of parameters. `"$@"` preserves each argument, including an empty one, while `"$*"` joins the values with a space. Unquoted substitutions in command arguments are split on space, tab and newline.
+`$0` contains the script path or the name passed after the `sh -c` line. The remaining arguments are available as `$1` and so on. For two or more digits, braces are needed, for example `${10}`. `$#` contains the number of parameters. `"$@"` preserves each argument, including an empty one, while `"$*"` joins the values with the first character of `IFS`. If `IFS` is unset, it joins with a space. If `IFS` is empty, the values are concatenated.
 
 The `set` command without arguments outputs the defined shell variables in name order for the C locale. Values are quoted for re-reading by the shell. The output includes local and exported variables, including variables with an empty value.
 
@@ -489,7 +489,7 @@ cat "$SOURCE"
 HOME=/tools cd
 ```
 
-`NAME=value` changes the value in the current shell. Before an ordinary command, an assignment affects that command's environment. Before a special built-in command, it is preserved in the shell. `$NAME` and `${NAME}` substitute the value, and `IFS` sets the delimiters for unquoted substitutions. For `IFS`, the bytes of the C locale are used. Assignments are expanded without field splitting.
+`NAME=value` changes the value in the current shell. Before an ordinary command, an assignment affects that command's environment. Before a special built-in command, it is preserved in the shell. `$NAME` and `${NAME}` substitute the value, and `IFS` sets the delimiters for unquoted substitutions. The current `LC_CTYPE` determines character boundaries in `IFS` and in expanded text. When `IFS` is unset, space, tab and newline are the delimiters. Assignments are expanded without field splitting.
 
 `export NAME` marks a variable for passing to child processes; `export NAME=value` also sets the value. `export -p` prints commands that can restore the exported variables. `unset [-v] NAME` removes the value and the export flag. `PATH` participates in program search; `HOME`, `CDPATH`, `PWD` and `OLDPWD` participate in the operation of `cd`. The change storage is limited to 48 entries and 4096 bytes. [Variable storage](src/shell/variables.rs) · [Command execution](src/shell/run.rs)
 
@@ -578,7 +578,7 @@ When continuing a line from the terminal, `read` expands the parameters `PS2` ta
 
 The built-in command `read [-r] [-d delim] var...` processes one logical line from stdin. `-r` preserves backslashes. `-d` sets a single byte delimiter. An empty argument `-d ''` sets NUL. In an interactive shell, continuing an escaped line from the terminal is accompanied by the prompt `PS2`.
 
-`IFS` splits the line into fields according to the rules of the C locale. The last variable receives the remainder of the line with whitespace delimiters trimmed at the edges. With an empty `IFS`, the entire line goes into the first variable. `read` returns 0 if it encountered a delimiter, and 1 at EOF, assigning among other things the remainder without a delimiter. The line after backslash processing is limited to 2048 bytes. The next command can continue reading from the same descriptor. [stdio adapter](src/shell/run/read.rs) · [Field parsing](src/shell/read_fields.rs) · [POSIX.1‑2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html)
+`IFS` splits the line at whole characters in the current `LC_CTYPE`. A backslash protects the following delimiter character unless `read -r` is used. The last variable receives the remainder of the line with whitespace delimiters trimmed at the edges. With an empty `IFS`, the entire line goes into the first variable. `read` returns 0 if it encountered a delimiter, and 1 at EOF, assigning among other things the remainder without a delimiter. The line after backslash processing is limited to 2048 bytes. The next command can continue reading from the same descriptor. [stdio adapter](src/shell/run/read.rs) · [Field parsing](src/shell/read_fields.rs) · [POSIX.1‑2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/read.html)
 
 <a id="проверка-условий"></a>
 

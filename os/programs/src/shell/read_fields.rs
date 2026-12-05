@@ -1,46 +1,60 @@
 //! Field boundaries for the logical line consumed by the read builtin.
 
+use super::ifs::{self, Ifs};
+
 pub(super) fn split(
     bytes: &[u8],
     escaped: &[u8],
-    ifs: &[u8],
+    ifs: Ifs<'_>,
     fields: &mut [(usize, usize)],
 ) {
-    let separator = |index: usize| {
-        escaped[index / 8] & (1 << (index % 8)) == 0 && ifs.contains(&bytes[index])
+    let separator = |start: usize, unit: &[u8]| {
+        ifs.contains(unit) && (start..start + unit.len()).all(|index| escaped[index / 8] & (1 << (index % 8)) == 0)
     };
     let whitespace = |index: usize| {
-        matches!(bytes[index], b' ' | b'\t' | b'\n') && separator(index)
+        let byte = &bytes[index..index + 1];
+        ifs::whitespace(byte) && separator(index, byte)
     };
     let mut cursor = 0;
     let (last, first) = fields.split_last_mut().expect("read requires variable operands");
-    for field in first {
+    let mut next = || {
         while cursor < bytes.len() && whitespace(cursor) {
             cursor += 1;
         }
         let start = cursor;
-        while cursor < bytes.len() && !separator(cursor) {
-            cursor += 1;
+        while cursor < bytes.len() {
+            let unit = ifs.unit(&bytes[cursor..]);
+            if separator(cursor, unit) {
+                break;
+            }
+            cursor += unit.len();
         }
-        *field = (start, cursor);
+        let end = cursor;
 
-        // IFS white space immediately before a non-white IFS delimiter is
-        // part of that delimiter. A non-white delimiter can end an empty field.
+        // IFS white space immediately before a non-white IFS delimiter
+        // belongs to that delimiter.
         while cursor < bytes.len() && whitespace(cursor) {
             cursor += 1;
         }
-        if cursor < bytes.len() && separator(cursor) {
-            cursor += 1;
+        if cursor < bytes.len() {
+            let unit = ifs.unit(&bytes[cursor..]);
+            if separator(cursor, unit) {
+                cursor += unit.len();
+            }
         }
+        (start, end)
+    };
+    for field in first {
+        *field = next();
     }
+    *last = next();
 
-    // The last variable gets the unsplit remainder with edge IFS white space removed.
-    while cursor < bytes.len() && whitespace(cursor) {
-        cursor += 1;
-    }
+    // Include intervening delimiters only if another field remains.
     let mut end = bytes.len();
     while end > cursor && whitespace(end - 1) {
         end -= 1;
     }
-    *last = (cursor, end);
+    if cursor < end {
+        last.1 = end;
+    }
 }
