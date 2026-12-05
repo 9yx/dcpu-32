@@ -44,8 +44,26 @@ static void check_capability_output(void) {
     check(last != NULL && strcmp(last, "29") == 0);
     last = tiparm("%p9%d", 0, 0, 0, 0, 0, 0, 0, 0, 31);
     check(last != NULL && strcmp(last, "31") == 0);
-    check(tiparm("%p1%s") == NULL);
+    check(tiparm("%s") == NULL);
     check(tparm("%d", 0, 0, 0, 0, 0, 0, 0, 0, 0) == NULL);
+}
+
+static void check_string_parameters(void) {
+    const char *format = tigetstr("pfx");
+    check(format != NULL && format != (char *)-1);
+    const char *text = tparm(format, 7L, (long)(uintptr_t)"abcdef", 0, 0, 0, 0, 0, 0, 0);
+    check(text != NULL && strcmp(text, "[7:6:abc  ]") == 0);
+    text = tiparm(format, 2, "abc");
+    check(text != NULL && strcmp(text, "[2:3:abc  ]") == 0);
+    text = tiparm(tigetstr("pfxl"), 3, "left", "right");
+    check(text != NULL && strcmp(text, "left:right") == 0);
+    text = tiparm("%p1%l%d:%p1%5.2s", "abcd");
+    check(text != NULL && strcmp(text, "4:   ab") == 0);
+    text = tiparm("%p1%l%d", (const char *)NULL);
+    check(text != NULL && strcmp(text, "0") == 0);
+    check(tiparm(tigetstr("vpa"), 1) == NULL);
+    check(tiparm(tigetstr("hpa"), 1) == NULL);
+    check(tiparm(tigetstr("pfkey"), 1, "key") == NULL);
 }
 
 static void check_terminfo(void) {
@@ -61,13 +79,19 @@ static void check_terminfo(void) {
     check(clear != NULL && clear != (char *)-1 && strcmp(clear, "\033[H\033[02J") == 0);
     check(tigetstr("sgr") == NULL && tigetstr("cols") == (char *)-1);
     check_capability_output();
+    check_string_parameters();
 
     check(setupterm("v-invalid", 1, &status) == ERR && status == 0);
     check(cur_term == file && strcmp(tigetstr("clear"), "\033[H\033[02J") == 0);
     check(setupterm("../vt510-test", 1, &status) == ERR && status == 0);
+    const char *old_pfx = tigetstr("pfx");
+    const char *old_vpa = tigetstr("vpa");
     check(setupterm("term-wide", 1, &status) == OK && status == 1);
     TERMINAL *wide = cur_term;
     check(wide != file && tigetnum("colors") == 65536);
+    const char *text = tiparm(old_pfx, 5, "old");
+    check(text != NULL && strcmp(text, "[5:3:old  ]") == 0);
+    check(tiparm(old_vpa, 1) == NULL);
     check(set_curterm(file) == wide);
     check(del_curterm(wide) == OK && cur_term == file);
     check(del_curterm(file) == OK && cur_term == NULL);

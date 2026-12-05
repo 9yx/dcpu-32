@@ -34,14 +34,19 @@ def create_archive(path):
         87: b"\x1bOZ",                       # kcuu1
         88: b"\x1b[?01l\x1b>",              # rmkx
         89: b"\x1b[?01h\x1b=",              # smkx
+        115: b"%p2%s",                      # pfkey, shared with numeric hpa below
+        117: b"[%p1%d:%p2%l%d:%p2%:-5.3s]", # pfx
+        127: b"%p1%s",                      # malformed numeric vpa
         225: b"\x1b[34~",                    # kf20
         268: b"\x1b[85~",                    # kf63
+        361: b"%p2%Pa%p3%Pb%ga%s:%gb%s",    # pfxl with indirect string arguments
     }
     offsets = [-1] * (max(capabilities) + 1)
     strings = bytearray()
     for index, value in capabilities.items():
         offsets[index] = len(strings)
         strings.extend(value + b"\0")
+    offsets[8] = offsets[115]               # hpa points to the same entry as pfkey
     header = struct.pack("<6h", 0o432, len(names), 2, 1, len(offsets), len(strings))
     prefix = header + names + b"\0\x01"
     prefix += bytes(len(prefix) % 2)

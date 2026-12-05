@@ -1,4 +1,4 @@
-//! Numeric stack expressions in compiled terminfo capabilities.
+//! Stack expressions in compiled terminfo capabilities.
 
 use crate::format::Field;
 
@@ -9,6 +9,7 @@ enum Token {
     Push(i32),
     Variable(usize, bool),
     Increment,
+    Length,
     Unary(u8),
     Binary(u8),
     Print(u8, Field),
@@ -45,7 +46,7 @@ fn field(mut kind: u8, input: &mut &[u8]) -> Option<Token> {
         kind = take(input)?;
         field.precision = Some(decimal(&mut kind, input)?);
     }
-    matches!(kind, b'd' | b'o' | b'x' | b'X' | b'c').then_some(Token::Print(kind, field))
+    matches!(kind, b'd' | b'o' | b'x' | b'X' | b'c' | b's').then_some(Token::Print(kind, field))
 }
 
 fn decimal(kind: &mut u8, input: &mut &[u8]) -> Option<usize> {
@@ -94,6 +95,7 @@ fn token(input: &mut &[u8]) -> Option<Token> {
             Token::Push(value)
         }
         b'i' => Token::Increment,
+        b'l' => Token::Length,
         b'!' | b'~' => Token::Unary(byte),
         b'+' | b'-' | b'*' | b'/' | b'm' | b'&' | b'|' | b'^'
         | b'=' | b'>' | b'<' | b'A' | b'O' => Token::Binary(byte),
@@ -101,7 +103,7 @@ fn token(input: &mut &[u8]) -> Option<Token> {
         b't' => Token::Then,
         b'e' => Token::Else,
         b';' => Token::End,
-        b':' | b'0'..=b'9' | b'.' | b'#' | b' ' | b'd' | b'o' | b'x' | b'X' | b'c' => {
+        b':' | b'0'..=b'9' | b'.' | b'#' | b' ' | b'd' | b'o' | b'x' | b'X' | b'c' | b's' => {
             return field(byte, input);
         }
         _ => return None,
@@ -122,19 +124,34 @@ struct Branch {
     phase: Phase,
 }
 
-struct Stack {
-    slots: [i32; 32],
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Number(i32),
+    Text(&'a [u8]),
+}
+
+impl Value<'_> {
+    fn number(self) -> Option<i32> {
+        match self {
+            Self::Number(value) => Some(value),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+struct Stack<'a> {
+    slots: [Value<'a>; 32],
     count: usize,
 }
 
-impl Stack {
-    fn push(&mut self, value: i32) -> Option<()> {
+impl<'a> Stack<'a> {
+    fn push(&mut self, value: Value<'a>) -> Option<()> {
         *self.slots.get_mut(self.count)? = value;
         self.count += 1;
         Some(())
     }
 
-    fn pop(&mut self) -> Option<i32> {
+    fn pop(&mut self) -> Option<Value<'a>> {
         self.count = self.count.checked_sub(1)?;
         Some(self.slots[self.count])
     }
@@ -159,24 +176,43 @@ fn binary(op: u8, lhs: i32, rhs: i32) -> i32 {
     }
 }
 
-/// Number of integer variadic arguments required by a numeric capability.
-#[cfg(target_arch = "dcpu32")]
-pub fn arguments(mut input: &[u8]) -> Option<usize> {
+/// Number of arguments and the mask of directly referenced string arguments.
+#[cfg(any(test, target_arch = "dcpu32"))]
+pub fn arguments(mut input: &[u8]) -> Option<(usize, u16)> {
     let mut count = 0;
+    let mut strings = 0;
+    let mut previous_parameter = None;
     while !input.is_empty() {
-        if let Token::Parameter(index) = token(&mut input)? {
-            count = count.max(index + 1);
+        match token(&mut input)? {
+            Token::Parameter(index) => {
+                count = count.max(index + 1);
+                previous_parameter = Some(index);
+                continue;
+            }
+            Token::Length | Token::Print(b's', _) => {
+                if let Some(index) = previous_parameter {
+                    strings |= 1 << index;
+                }
+            }
+            _ => {}
         }
+        previous_parameter = None;
     }
-    Some(count)
+    Some((count, strings))
 }
 
 pub fn expand(
-    mut input: &[u8], mut parameters: [i32; 9], persistent: &mut [i32; 26], output: &mut [u8],
+    input: &[u8], parameters: [i32; 9], persistent: &mut [i32; 26], output: &mut [u8],
 ) -> Option<usize> {
-    let mut stack = Stack { slots: [0; 32], count: 0 };
-    let mut variables = [0; 52];
-    variables[26..].copy_from_slice(persistent);
+    expand_values(input, parameters.map(Value::Number), persistent, output)
+}
+
+pub fn expand_values(
+    mut input: &[u8], mut parameters: [Value<'_>; 9], persistent: &mut [i32; 26], output: &mut [u8],
+) -> Option<usize> {
+    let mut stack = Stack { slots: [Value::Number(0); 32], count: 0 };
+    let mut variables = [Value::Number(0); 26];
+    let mut static_variables = *persistent;
     let mut branches = [Branch { outer: false, taken: false, phase: Phase::Condition }; 32];
     let mut depth = 0usize;
     let mut active = true;
@@ -200,7 +236,7 @@ pub fn expand(
                 if matches!(branch.phase, Phase::Then) {
                     return None;
                 }
-                active = active && stack.pop()? != 0;
+                active = active && stack.pop()?.number()? != 0;
                 branch.taken |= active;
                 branch.phase = Phase::Then;
             }
@@ -223,24 +259,38 @@ pub fn expand(
             _ if !active => {}
             Token::Text(byte) => write(&[byte]).ok()?,
             Token::Parameter(index) => stack.push(parameters[index])?,
-            Token::Push(value) => stack.push(value)?,
-            Token::Variable(index, true) => variables[index] = stack.pop()?,
-            Token::Variable(index, false) => stack.push(variables[index])?,
+            Token::Push(value) => stack.push(Value::Number(value))?,
+            Token::Variable(index, true) if index < 26 => variables[index] = stack.pop()?,
+            Token::Variable(index, true) => static_variables[index - 26] = stack.pop()?.number()?,
+            Token::Variable(index, false) if index < 26 => stack.push(variables[index])?,
+            Token::Variable(index, false) => stack.push(Value::Number(static_variables[index - 26]))?,
             Token::Increment => {
-                parameters[0] = parameters[0].wrapping_add(1);
-                parameters[1] = parameters[1].wrapping_add(1);
+                for value in &mut parameters[..2] {
+                    if let Value::Number(number) = value {
+                        *number = number.wrapping_add(1);
+                    }
+                }
+            }
+            Token::Length => {
+                let Value::Text(bytes) = stack.pop()? else { return None };
+                stack.push(Value::Number(i32::try_from(bytes.len()).ok()?))?;
             }
             Token::Unary(op) => {
-                let value = stack.pop()?;
-                stack.push(if op == b'!' { i32::from(value == 0) } else { !value })?;
+                let value = stack.pop()?.number()?;
+                stack.push(Value::Number(if op == b'!' { i32::from(value == 0) } else { !value }))?;
             }
             Token::Binary(op) => {
-                let rhs = stack.pop()?;
-                let lhs = stack.pop()?;
-                stack.push(binary(op, lhs, rhs))?;
+                let rhs = stack.pop()?.number()?;
+                let lhs = stack.pop()?.number()?;
+                stack.push(Value::Number(binary(op, lhs, rhs)))?;
+            }
+            Token::Print(b's', field) => {
+                let Value::Text(bytes) = stack.pop()? else { return None };
+                let length = field.precision.unwrap_or(bytes.len()).min(bytes.len());
+                field.text(&bytes[..length], &mut write).ok()?;
             }
             Token::Print(kind, field) => {
-                let value = stack.pop()?;
+                let value = stack.pop()?.number()?;
                 if kind == b'c' {
                     let byte = value as u8;
                     field.text(&[if byte == 0 { 0x80 } else { byte }], &mut write).ok()?;
@@ -255,7 +305,7 @@ pub fn expand(
     if depth != 0 {
         return None;
     }
-    persistent.copy_from_slice(&variables[26..]);
+    *persistent = static_variables;
     Some(length)
 }
 
@@ -292,5 +342,20 @@ mod tests {
         assert!(expand(b"%?%{1}%tmissing", [0; 9], &mut vars, &mut output).is_none());
         assert!(expand(b"%d", [0; 9], &mut vars, &mut output).is_none());
         assert!(expand(b"%p1%4096d", [0; 9], &mut vars, &mut output).is_none());
+    }
+
+    #[test]
+    fn string_fields_and_length_preserve_bytes_and_check_types() {
+        let mut output = [0; 64];
+        let mut vars = [0; 26];
+        let mut args = [Value::Number(0); 9];
+        args[1] = Value::Text(b"abc\xff");
+        let format = b"%p2%l%d %p2%:-5.2s %p2%Pa%ga%s";
+        assert_eq!(arguments(format), Some((2, 0b10)));
+        let length = expand_values(format, args, &mut vars, &mut output).unwrap();
+        assert_eq!(&output[..length], b"4 ab    abc\xff");
+        assert!(expand_values(b"%p2%d", args, &mut vars, &mut output).is_none());
+        assert!(expand_values(b"%p2%PA", args, &mut vars, &mut output).is_none());
+        assert!(expand_values(b"%p1%l", args, &mut vars, &mut output).is_none());
     }
 }

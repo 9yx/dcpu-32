@@ -7,7 +7,7 @@ use crate::{
     EINTR, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
-use super::{entry::{Layout, MAX_ENTRY}, names, padding, parameter};
+use super::{entry::{Layout, MAX_ENTRY}, names, padding, parameter::{self, Value}};
 use super::super::input::KeyMap;
 
 const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
@@ -40,6 +40,7 @@ pub struct Terminal {
     description: Description,
     parameters: [i32; 26],
     output_fd: c_int,
+    next_loaded: *mut Terminal,
 }
 
 impl Terminal {
@@ -170,6 +171,7 @@ impl Terminal {
 // As with the Curses screen, callers serialize changes to the current terminal.
 #[no_mangle]
 pub static mut cur_term: *mut Terminal = ptr::null_mut();
+static mut LOADED_TERMINALS: *mut Terminal = ptr::null_mut();
 
 unsafe fn environment(name: &CStr) -> Option<&'static [u8]> {
     let value = unsafe { secure_getenv(name.as_ptr()) };
@@ -266,7 +268,10 @@ fn find<'a>(name: &[u8], output_fd: c_int, mut environment: impl FnMut(&CStr) ->
     let mut database_exists = false;
     for directory in directories {
         if let Some(file) = in_directory(directory, name) {
-            return Ok(Terminal { description: Description::File(file), parameters: [0; 26], output_fd });
+            return Ok(Terminal {
+                description: Description::File(file), parameters: [0; 26], output_fd,
+                next_loaded: ptr::null_mut(),
+            });
         }
         database_exists |= crate::stat(directory).is_ok_and(|stat| {
             stat.st_mode & S_IFMT == crate::stat::S_IFDIR
@@ -277,20 +282,22 @@ fn find<'a>(name: &[u8], output_fd: c_int, mut environment: impl FnMut(&CStr) ->
         b"dumb" => Description::Dumb,
         _ => return Err(if database_exists { 0 } else { -1 }),
     };
-    Ok(Terminal { description, parameters: [0; 26], output_fd })
+    Ok(Terminal { description, parameters: [0; 26], output_fd, next_loaded: ptr::null_mut() })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn setupterm(term: *const c_char, filedes: c_int, errret: *mut c_int) -> c_int {
     let term = (!term.is_null()).then(|| unsafe { CStr::from_ptr(term) });
     let result = unsafe { Terminal::load(term, filedes) };
-    let result = result.and_then(|terminal| {
+    let result = result.and_then(|mut terminal| {
         let address = malloc(size_of::<Terminal>()).cast::<Terminal>();
         if address.is_null() {
             return Err(-1);
         }
         unsafe {
+            terminal.next_loaded = LOADED_TERMINALS;
             address.write(terminal);
+            LOADED_TERMINALS = address;
             cur_term = address;
         }
         Ok(())
@@ -315,6 +322,14 @@ pub unsafe extern "C" fn del_curterm(terminal: *mut Terminal) -> c_int {
         return -1;
     }
     unsafe {
+        let mut link = ptr::addr_of_mut!(LOADED_TERMINALS);
+        while !(*link).is_null() && *link != terminal {
+            link = ptr::addr_of_mut!((**link).next_loaded);
+        }
+        if (*link).is_null() {
+            return -1;
+        }
+        *link = (*terminal).next_loaded;
         if terminal == cur_term {
             cur_term = ptr::null_mut();
         }
@@ -370,6 +385,67 @@ unsafe fn capability_string<'a>(address: *const c_char) -> Option<&'a [u8]> {
     Some(unsafe { CStr::from_ptr(address) }.to_bytes())
 }
 
+// The caller must serialize access to descriptors installed through setupterm.
+unsafe fn description_containing(format: &[u8]) -> Option<&FileEntry> {
+    let mut address = unsafe { LOADED_TERMINALS };
+    while let Some(terminal) = unsafe { address.as_ref() } {
+        if let Description::File(file) = &terminal.description {
+            if file.bytes().as_ptr_range().contains(&format.as_ptr()) {
+                return Some(file);
+            }
+        }
+        address = terminal.next_loaded;
+    }
+    None
+}
+
+unsafe fn parameter_types(input: &[u8]) -> Option<(usize, u16)> {
+    let (count, inferred) = parameter::arguments(input)?;
+    let Some(file) = (unsafe { description_containing(input) }) else {
+        return Some((count, inferred));
+    };
+
+    // A terminal database can supply format bytes but cannot declare pointers
+    // for a capability whose callers pass integers.
+    const STRING_CAPABILITIES: [(usize, usize, u16); 5] = [
+        (115, 2, 0b010), // pfkey
+        (116, 2, 0b010), // pfloc
+        (117, 2, 0b010), // pfx
+        (147, 2, 0b010), // pln
+        (361, 3, 0b110), // pfxl
+    ];
+    let matches_format = |index| file.layout.string(file.bytes(), index)
+        .is_some_and(|format| format.as_ptr() == input.as_ptr());
+    let Some((_, maximum, mask)) = STRING_CAPABILITIES.into_iter()
+        .find(|&(index, _, _)| matches_format(index))
+    else {
+        return (inferred == 0).then_some((count, 0));
+    };
+    let used = (1 << count) - 1;
+    let strings = mask & used;
+    if count > maximum || inferred & !strings != 0 {
+        return None;
+    }
+
+    // Compiled databases may share an offset between capabilities. Validate
+    // their types before reading any C pointer arguments.
+    if strings != 0 && (0..names::STRINGS.len()).any(|index| {
+        matches_format(index) && !STRING_CAPABILITIES.iter().any(|&(candidate, maximum, mask)| {
+            index == candidate && count <= maximum && mask & used == strings
+        })
+    }) {
+        return None;
+    }
+    Some((count, strings))
+}
+
+unsafe fn text_parameter<'a>(address: *const c_char) -> Option<Value<'a>> {
+    if address.is_null() {
+        return Some(Value::Text(b""));
+    }
+    unsafe { capability_string(address) }.map(Value::Text)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tparm(
     format: *const c_char, p1: c_long, p2: c_long, p3: c_long, p4: c_long,
@@ -378,8 +454,21 @@ pub unsafe extern "C" fn tparm(
     let Some(input) = (unsafe { capability_string(format) }) else {
         return ptr::null_mut();
     };
-    let params = [p1, p2, p3, p4, p5, p6, p7, p8, p9].map(|value| value as i32);
-    unsafe { expand_parameters(input, params) }
+    let Some((count, strings)) = (unsafe { parameter_types(input) }) else {
+        return ptr::null_mut();
+    };
+    let mut parameters = [Value::Number(0); 9];
+    for (index, value) in [p1, p2, p3, p4, p5, p6, p7, p8, p9].into_iter().take(count).enumerate() {
+        parameters[index] = if strings & (1 << index) != 0 {
+            let Some(text) = (unsafe { text_parameter(ptr::with_exposed_provenance(value as usize)) }) else {
+                return ptr::null_mut();
+            };
+            text
+        } else {
+            Value::Number(value as i32)
+        };
+    }
+    unsafe { expand_parameters(input, parameters) }
 }
 
 #[no_mangle]
@@ -387,24 +476,31 @@ pub unsafe extern "C" fn tiparm(format: *const c_char, mut args: ...) -> *mut c_
     let Some(input) = (unsafe { capability_string(format) }) else {
         return ptr::null_mut();
     };
-    let Some(count) = parameter::arguments(input) else {
+    let Some((count, strings)) = (unsafe { parameter_types(input) }) else {
         return ptr::null_mut();
     };
-    let mut parameters = [0; 9];
-    for value in &mut parameters[..count] {
-        *value = unsafe { args.next_arg::<c_int>() };
+    let mut parameters = [Value::Number(0); 9];
+    for (index, value) in parameters[..count].iter_mut().enumerate() {
+        *value = if strings & (1 << index) != 0 {
+            let Some(text) = (unsafe { text_parameter(args.next_arg::<*const c_char>()) }) else {
+                return ptr::null_mut();
+            };
+            text
+        } else {
+            Value::Number(unsafe { args.next_arg::<c_int>() })
+        };
     }
     unsafe { expand_parameters(input, parameters) }
 }
 
-unsafe fn expand_parameters(input: &[u8], params: [i32; 9]) -> *mut c_char {
+unsafe fn expand_parameters(input: &[u8], params: [Value<'_>; 9]) -> *mut c_char {
     let variables = unsafe { cur_term.as_mut() }.map_or_else(
         || unsafe { &mut *ptr::addr_of_mut!(PARAMETER_VARIABLES) },
         |term| &mut term.parameters,
     );
     // The input may be the output of the previous call.
     let mut buffer = [0; PARAMETER_OUTPUT_SIZE];
-    let Some(length) = parameter::expand(input, params, variables, &mut buffer[..PARAMETER_OUTPUT_SIZE - 1]) else {
+    let Some(length) = parameter::expand_values(input, params, variables, &mut buffer[..PARAMETER_OUTPUT_SIZE - 1]) else {
         return ptr::null_mut();
     };
     let output = ptr::addr_of_mut!(PARAMETER_OUTPUT).cast::<u8>();
