@@ -225,6 +225,10 @@ impl<'a> Clipboard<'a> {
         self.owner
     }
 
+    pub(crate) fn set_owner(&mut self, owner: Option<ClipboardOwner>) {
+        self.owner = owner;
+    }
+
     pub(crate) fn owner_display(&self) -> Option<ClipboardOwner> {
         self.owner.filter(|_| self.index(CF_OWNERDISPLAY).is_some())
     }

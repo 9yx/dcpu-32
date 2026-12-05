@@ -505,3 +505,21 @@ pub extern "C" fn WINCLOSECLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
 pub extern "C" fn WINENUMCLIPBRDFMTS(thread: &Thread<'_>, anchor: u32, last: u16) -> u16 {
     unsafe { (DCPU32_PMWIN_QUEUE.enum_clipboard_formats)(thread, anchor, last) }
 }
+
+#[link_section = ".text.os2.113"]
+#[no_mangle]
+pub extern "C" fn WINEMPTYCLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.empty_clipboard)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.114"]
+#[no_mangle]
+pub extern "C" fn WINSETCLIPBRDOWNER(thread: &Thread<'_>, anchor: u32, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_clipboard_owner)(thread, anchor, hwnd) }
+}
+
+#[link_section = ".text.os2.115"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCLIPBRDOWNER(thread: &Thread<'_>, anchor: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_owner)(thread, anchor, lock) }
+}

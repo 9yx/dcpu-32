@@ -125,7 +125,7 @@ pub(crate) struct PmSurfacePlacement {
     pub clip: [i64; 4],
 }
 
-const PM_HWND: u32 = 1 << 31;
+pub(crate) const PM_HWND: u32 = 1 << 31;
 const PM_VISIBLE: u32 = 1 << 31;
 const PM_DISABLED: u32 = 1 << 30;
 

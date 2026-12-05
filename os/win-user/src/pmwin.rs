@@ -127,8 +127,12 @@ impl<'a> Thread<'a> {
         self.queue
     }
 
+    pub fn clipboard_lease(&self, owner: (u32, u32)) -> Option<&QueueLease> {
+        self.clipboard.as_ref().filter(|lease| lease.owner == owner)
+    }
+
     pub fn clipboard_descriptor(&self, owner: (u32, u32)) -> Option<i32> {
-        self.clipboard.as_ref().filter(|lease| lease.owner == owner).map(|lease| lease.descriptor)
+        self.clipboard_lease(owner).map(|lease| lease.descriptor)
     }
 
     pub fn bind_clipboard(&mut self, lease: QueueLease) {
@@ -296,4 +300,7 @@ pub struct QueueApi {
     pub open_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub close_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub enum_clipboard_formats: extern "C" fn(&Thread<'_>, u32, u16) -> u16,
+    pub set_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub empty_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
 }

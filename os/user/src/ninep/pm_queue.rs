@@ -51,6 +51,10 @@ pub const SET_POINTER_POS: u32 = 44;
 pub const QUERY_POINTER_POS: u32 = 45;
 pub const QUERY_QUEUE_STATUS: u32 = 46;
 pub const ATOM_REQUEST: u32 = 47;
+pub const QUERY_CLIPBOARD_OWNER: u32 = 48;
+pub const SET_CLIPBOARD_OWNER: u32 = 49;
+pub const WM_RENDERALLFMTS: u16 = 0x0061;
+pub const WM_DESTROYCLIPBOARD: u16 = 0x0062;
 pub const ATOM_CREATE_TABLE: u16 = 0;
 pub const ATOM_DESTROY_TABLE: u16 = 1;
 pub const ATOM_SYSTEM_TABLE: u16 = 2;
@@ -437,6 +441,12 @@ impl Queues {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
         Ok(queue.process)
+    }
+
+    pub fn bound_handle(&self, process: u32, thread: u32) -> Option<u32> {
+        self.queues.iter().flatten().find(|queue| {
+            queue.process == process && queue.thread == thread && !queue.handle_pending
+        }).map(|queue| queue.handle)
     }
 
     pub fn window_creator(&self, handle: u32) -> Result<[u32; 2], u32> {

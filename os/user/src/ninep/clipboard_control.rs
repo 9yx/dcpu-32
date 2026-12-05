@@ -194,6 +194,24 @@ impl<'a> ClipboardControl<'a> {
         self.opened.as_ref().map(|state| state.lease)
     }
 
+    pub(super) fn pm_thread(&self, process: u32, lease: u32) -> Result<u32, u32> {
+        self.check_lease(process, lease)?;
+        self.opened.as_ref().and_then(|state| state.pm_thread).ok_or(EPERM)
+    }
+
+    pub(super) fn owner(&self) -> Option<ClipboardOwner> {
+        self.clipboard.owner()
+    }
+
+    pub(super) fn set_pm_owner(&mut self, owner: Option<ClipboardOwner>) -> Result<(), u32> {
+        let busy = self.opened.as_ref().is_some_and(|state| {
+            state.empty_call.is_some() || state.render.is_some() || state.upload_stream.is_some()
+        });
+        if busy { return Err(EBUSY); }
+        self.clipboard.set_owner(owner);
+        Ok(())
+    }
+
     pub(super) fn owner_window(&self) -> u32 {
         self.clipboard.owner().map_or(0, |owner| owner.window)
     }

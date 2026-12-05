@@ -77,6 +77,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     open_clipboard: clipboard::open_clipboard,
     close_clipboard: clipboard::close_clipboard,
     enum_clipboard_formats: clipboard::enum_formats,
+    set_clipboard_owner: window::set_clipboard_owner,
+    query_clipboard_owner: window::query_clipboard_owner,
+    empty_clipboard: clipboard::empty_clipboard,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -170,18 +173,20 @@ extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: us
     let (Ok(first), Ok(second)) = (u32::try_from(first), u32::try_from(second)) else { return 0; };
     let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
     let result = write_record(call, &wire::send_message(queue.0, hwnd, id, first, second))
-        .and_then(|()| await_send(thread, queue, call));
+        .and_then(|()| await_send(thread, Some(queue), call));
     let _ = close(call);
     result.unwrap_or_default() as usize
 }
 
-fn await_send(thread: &mut Thread<'_>, queue: (u32, i32), call: i32) -> Result<u32, u32> {
+fn await_send(thread: &mut Thread<'_>, queue: Option<(u32, i32)>, call: i32) -> Result<u32, u32> {
     loop {
-        if window::queue_descriptor(thread) != Some(queue) { return Err(EIO); }
-        write_record(queue.1, &wire::select(0, 0, wire::SENT_ONLY))?;
+        if let Some((_, fd)) = queue {
+            if window::queue_descriptor(thread) != queue { return Err(EIO); }
+            write_record(fd, &wire::select(0, 0, wire::SENT_ONLY))?;
+        }
         let mut fds = [
             PollFd { fd: call, events: POLLIN, revents: 0 },
-            PollFd { fd: queue.1, events: POLLIN, revents: 0 },
+            PollFd { fd: queue.map_or(-1, |(_, fd)| fd), events: POLLIN, revents: 0 },
         ];
         match poll(&mut fds, -1) {
             Err(EINTR) => continue,
@@ -200,7 +205,7 @@ fn await_send(thread: &mut Thread<'_>, queue: (u32, i32), call: i32) -> Result<u
                 _ => return Err(EIO),
             }
         }
-        if fds[1].revents & POLLIN == 0 { return Err(EIO); }
+        let Some(queue) = queue.filter(|_| fds[1].revents & POLLIN != 0) else { return Err(EIO); };
         let mut bytes = [0; wire::SEND_BYTES];
         match read(queue.1, &mut bytes) {
             Ok(count) if count == bytes.len() => dispatch_sent(thread, queue, &bytes),

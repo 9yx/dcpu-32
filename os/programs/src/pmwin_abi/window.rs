@@ -352,6 +352,10 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
         if focused != 0 && is_child(thread, focused, hwnd) != 0 {
             set_focus(thread, HWND_DESKTOP, 0);
         }
+        let clipboard_owner = query_clipboard_owner(thread, 0, 0);
+        if clipboard_owner != 0 && is_child(thread, clipboard_owner, hwnd) != 0 {
+            super::send_window(thread, clipboard_owner, wire::WM_RENDERALLFMTS, 0, 0);
+        }
         let mut previous = 0;
         while let Some((window, proc)) = thread.next_destroying_window(hwnd, previous) {
             proc(thread, window, WM_DESTROY, 0, 0);
@@ -574,6 +578,16 @@ pub(super) extern "C" fn enable_window_update(thread: &Thread<'_>, hwnd: u32, en
 pub(super) extern "C" fn is_window_enabled(thread: &Thread<'_>, hwnd: u32) -> u32 {
     let request = wire::window_request(0, 0, wire::QUERY_ENABLED, session_window(hwnd));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn set_clipboard_owner(thread: &Thread<'_>, _anchor: u32, hwnd: u32) -> u32 {
+    let request = wire::window_request(0, 0, wire::SET_CLIPBOARD_OWNER, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn query_clipboard_owner(thread: &Thread<'_>, _anchor: u32, lock: u32) -> u32 {
+    let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_CLIPBOARD_OWNER, 0);
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
 }
 
 pub(super) extern "C" fn query_queue_status(thread: &Thread<'_>, desktop: u32) -> u32 {

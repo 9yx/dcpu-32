@@ -36,7 +36,7 @@ use crate::{
     session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
-    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
+    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
     EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -1071,7 +1071,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.calls.remove_window(hwnd);
             self.windows.release_pm(hwnd);
         }
-        self.remove_closed_pm_surfaces();
+        self.reap_pm_window_resources();
         Ok(())
     }
 
@@ -1254,6 +1254,33 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         let [x, y] = self.pointer;
                         self.pm_queues.set_pair_reply(queue, [x as u32, (height - 1 - y) as u32]);
                     }
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_CLIPBOARD_OWNER && window == 0 && u32::from_le_bytes(range) <= 1 {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let owner = self.clipboard.as_ref().ok_or(ENOENT)?.owner()
+                        .filter(|owner| owner.process == 0 || self.windows.pm_queue(owner.window).is_some());
+                    let hwnd = owner.map_or(0, |owner| owner.window);
+                    if hwnd != 0 && range[0] != 0 { self.lock_pm_window(process, hwnd, true)?; }
+                    self.pm_queues.set_reply(queue, hwnd);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::SET_CLIPBOARD_OWNER && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    let owner = match window {
+                        0 => None,
+                        1 | pm_queue::HWND_OBJECT => Some(ClipboardOwner { process: 0, window }),
+                        _ => {
+                            if Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) {
+                                return Err(EBUSY);
+                            }
+                            let target = self.windows.pm_queue(window).ok_or(ENOENT)?;
+                            let process = self.pm_queues.bound_process(target)?;
+                            Some(ClipboardOwner { process, window })
+                        }
+                    };
+                    self.clipboard.as_mut().ok_or(ENOENT)?.set_pm_owner(owner)?;
+                    self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::QUERY_FOCUS && window == 1 && u32::from_le_bytes(range) <= 1 {
@@ -1485,7 +1512,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) {
             self.windows.reset_pm_queue(queue);
             self.calls.close_pm_queue(queue);
-            self.remove_closed_pm_surfaces();
+            self.reap_pm_window_resources();
         }
         Ok(size + (bytes.len() - request.len()))
     }
@@ -1494,7 +1521,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.windows.pm_paint(queue, self.pm_queues.paint_filter(queue)?)
     }
 
-    fn remove_closed_pm_surfaces(&mut self) {
+    fn reap_pm_window_resources(&mut self) {
+        let removed_owner = self.clipboard.as_ref().and_then(ClipboardControl::owner).filter(|owner| {
+            owner.window & PM_HWND != 0 && !self.windows.pm_exists(owner.window)
+        });
+        if let Some(owner) = removed_owner {
+            if self.clipboard.as_mut().unwrap().window_destroyed(owner.window) {
+                self.enqueue_clipboard_draw(0);
+            }
+        }
         if self.child_layers.as_mut().is_some_and(|layers| layers.remove_closed_pm_windows(&self.windows)) {
             self.redraw_child_layers(true);
         }
@@ -1571,6 +1606,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn empty_clipboard(
         &mut self, slot: u8, process: u32, offset: u64, request: [u8; CLIPBOARD_EMPTY_BYTES],
+        pm_source: Option<u32>,
     ) -> Result<usize, u32> {
         let [a, b, c, d, operation] = request;
         let lease = u32::from_le_bytes([a, b, c, d]);
@@ -1578,10 +1614,20 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         match operation {
             CLIPBOARD_EMPTY_START if offset == 0 => {
                 clipboard.begin_empty(process, lease, slot, |owner| {
-                    let message = owner.map(|owner| SessionMessage {
+                    let Some(owner) = owner.filter(|owner| owner.process != 0) else {
+                        return self.calls.notify(slot, None, 0);
+                    };
+                    let mut message = SessionMessage {
                         process: owner.process, window: owner.window, id: WM_DESTROYCLIPBOARD, wparam: 0, lparam: 0,
-                    });
-                    self.calls.notify(slot, message, 0)
+                    };
+                    if let Some(queue) = self.windows.pm_queue(owner.window) {
+                        message.id = u32::from(pm_queue::WM_DESTROYCLIPBOARD);
+                        self.calls.initiate_pm(slot, pm_source.unwrap_or(0), queue, message)
+                    } else if pm_source.is_some() {
+                        self.calls.initiate(slot, message)
+                    } else {
+                        self.calls.notify(slot, Some(message), 0)
+                    }
                 })?;
             }
             CLIPBOARD_EMPTY_FINISH => {
@@ -2851,6 +2897,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
+                if let Ok(request) = <[u8; CLIPBOARD_EMPTY_BYTES]>::try_from(bytes) {
+                    let (process, _) = self.calls.sender(slot)?;
+                    let lease = u32::from_le_bytes(request[..4].try_into().unwrap());
+                    let thread = self.clipboard.as_ref().ok_or(ENOENT)?.pm_thread(process, lease)?;
+                    let source = self.pm_queues.bound_handle(process, thread).unwrap_or_default();
+                    return self.empty_clipboard(slot, process, offset, request, Some(source));
+                }
                 let [source, id, first, second, window] = bytes.as_chunks::<4>().0 else { return Err(EINVAL); };
                 if bytes.len() != pm_queue::SEND_BYTES { return Err(EINVAL); }
                 let source = u32::from_le_bytes(*source);
@@ -3534,7 +3587,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             let (process, registration) = self.calls.sender(slot)?;
             self.check_registration(process, registration)?;
             if let Ok(request) = <[u8; CLIPBOARD_EMPTY_BYTES]>::try_from(bytes) {
-                return self.empty_clipboard(slot, process, offset, request);
+                return self.empty_clipboard(slot, process, offset, request, None);
             }
             if offset != 0 {
                 return Err(EINVAL);
@@ -3870,9 +3923,12 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 self.windows.reset_pm_queue(handle);
                 self.pm_queues.close(handle);
                 self.calls.close_pm_queue(handle);
-                self.remove_closed_pm_surfaces();
+                self.reap_pm_window_resources();
             }
-            GraphicsNode::PmCall(slot) => self.calls.close(slot),
+            GraphicsNode::PmCall(slot) => {
+                if let Some(clipboard) = self.clipboard.as_mut() { clipboard.cancel_call(slot); }
+                self.calls.close(slot);
+            }
             GraphicsNode::SysmemLease { id, .. } => {
                 if self.color_lease == Some(id) {
                     self.color.as_mut().unwrap().release();

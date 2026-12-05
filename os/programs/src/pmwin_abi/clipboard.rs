@@ -1,10 +1,10 @@
 use dcpu32_user::{
-    close, ninep::ClipboardCommand, open, poll::{poll, PollFd, POLLIN}, read,
+    close, ninep::{ClipboardCommand, CLIPBOARD_EMPTY_START, CLIPBOARD_EMPTY_FINISH}, open, poll::{poll, PollFd, POLLIN}, read,
     EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR,
 };
 use dcpu32_win_user::pmwin::{QueueLease, Thread};
 
-use super::{dispatch_sent, owner, queue_reply, window::queue_descriptor, wire, write_record};
+use super::{await_send, dispatch_sent, owner, queue_reply, window::queue_descriptor, wire, write_record};
 
 fn request(command: ClipboardCommand, value: u32) -> [u8; 5] {
     let [a, b, c, d] = value.to_le_bytes();
@@ -74,4 +74,28 @@ pub(super) extern "C" fn enum_formats(thread: &Thread<'_>, _anchor: u32, last: u
     let Some(descriptor) = owner().and_then(|owner| thread.clipboard_descriptor(owner)) else { return 0; };
     queue_reply(descriptor, &request(ClipboardCommand::Next, u32::from(last)))
         .and_then(|format| u16::try_from(format).ok()).unwrap_or_default()
+}
+
+fn empty_with_lease(thread: &mut Thread<'_>, lease: u32) -> Result<(), u32> {
+    let call = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC)?;
+    let [a, b, c, d] = lease.to_le_bytes();
+    let queue = queue_descriptor(thread);
+    let result = write_record(call, &[a, b, c, d, CLIPBOARD_EMPTY_START])
+        .and_then(|()| match await_send(thread, queue, call) {
+            // The owner window can disappear while the notification is in flight.
+            Ok(_) | Err(dcpu32_user::ENOENT) => write_record(call, &[a, b, c, d, CLIPBOARD_EMPTY_FINISH]),
+            Err(error) => Err(error),
+        });
+    let _ = close(call);
+    result
+}
+
+pub(super) extern "C" fn empty_clipboard(thread: &mut Thread<'_>, anchor: u32) -> u32 {
+    let Some(owner) = owner() else { return 0; };
+    let temporary = thread.clipboard_lease(owner).is_none();
+    if temporary && open_clipboard(thread, anchor) == 0 { return 0; }
+    let Some(handle) = thread.clipboard_lease(owner).map(|lease| lease.handle) else { return 0; };
+    let emptied = empty_with_lease(thread, handle).is_ok();
+    let closed = !temporary || close_clipboard(thread, anchor) != 0;
+    u32::from(emptied && closed)
 }
