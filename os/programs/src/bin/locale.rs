@@ -9,10 +9,11 @@ mod keywords;
 #[allow(dead_code)]
 mod lines;
 
-use alloc::ffi::CString;
 use core::ffi::{CStr, c_char};
 use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
-use dcpu32_user::ffi::{CODESET, Lconv, localeconv, setlocale};
+use dcpu32_user::ffi::{
+    builtin_charmap_names, builtin_locale_names, locale_name_from_environment, localeconv, setlocale, Lconv,
+};
 use keywords::{CATEGORIES, Category, Keyword, Kind, langinfo};
 use lines::BufferedOutput;
 
@@ -49,16 +50,20 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let mut output = BufferedOutput::new(1);
-    let environment = Environment { start, all: environment(start, b"LC_ALL"), lang: environment(start, b"LANG") };
+    let environment = Environment {
+        start,
+        all: start.environment_value(c"LC_ALL").map(CStr::to_bytes),
+        lang: start.environment_value(c"LANG").map(CStr::to_bytes),
+    };
     let mut status = 0;
     let result = if list_locales || list_charmaps {
         if list_locales && list_charmaps || show_categories || show_keywords || args.next().is_some() {
             return usage();
         }
         if list_locales {
-            output.append(b"C\nPOSIX\n")
+            write_names(builtin_locale_names(), &mut output)
         } else {
-            output.append(langinfo(CODESET)).and_then(|()| output.append(b"\n"))
+            write_names(builtin_charmap_names(), &mut output)
         }
     } else if args.peek().is_none() {
         if show_categories || show_keywords { return usage(); }
@@ -80,8 +85,12 @@ fn usage() -> i32 {
     2
 }
 
-fn environment<'a>(start: &Startup<'a>, name: &[u8]) -> Option<&'a [u8]> {
-    start.environment().find_map(|value| value.strip_prefix(name)?.strip_prefix(b"="))
+fn write_names(names: impl Iterator<Item = &'static CStr>, output: &mut BufferedOutput) -> Result<(), u32> {
+    for name in names {
+        output.append(name.to_bytes())?;
+        output.append(b"\n")?;
+    }
+    Ok(())
 }
 
 struct Environment<'a, 'b> {
@@ -91,21 +100,23 @@ struct Environment<'a, 'b> {
 }
 
 impl<'a> Environment<'a, '_> {
-    fn effective(&self, explicit: Option<&'a [u8]>) -> &'a [u8] {
-        [self.all, explicit, self.lang].into_iter().flatten()
-            .find(|value| !value.is_empty()).unwrap_or(b"C")
+    fn effective(&self, category: &Category) -> &'a CStr {
+        locale_name_from_environment(category.id, |name| self.start.environment_value(name))
+            .expect("locale utility category is supported")
     }
 
     fn write(&self, output: &mut BufferedOutput) -> Result<(), u32> {
         assignment(output, b"LANG", self.lang.unwrap_or_default(), false)?;
         let overridden = self.all.is_some_and(|value| !value.is_empty());
         for category in CATEGORIES {
-            let explicit = environment(self.start, category.name);
+            let explicit = self.start.environment().find_map(|entry| {
+                entry.strip_prefix(category.name)?.strip_prefix(b"=")
+            });
             if let Some(value) = explicit.filter(|_| !overridden) {
                 assignment(output, category.name, value, false)?;
             } else {
-                let name = self.effective(explicit);
-                let name = if activate(category, name) { name } else { b"C" };
+                let name = self.effective(category);
+                let name = if activate(category, name) { name.to_bytes() } else { b"C" };
                 assignment(output, category.name, name, true)?;
             }
         }
@@ -113,10 +124,7 @@ impl<'a> Environment<'a, '_> {
     }
 }
 
-fn activate(category: &Category, name: &[u8]) -> bool {
-    let Ok(name) = CString::new(name) else { return false; };
-    // The Rust guest entry point passes its initial environment separately
-    // from the C runtime. Resolve precedence above and pass the name directly.
+fn activate(category: &Category, name: &CStr) -> bool {
     !unsafe { setlocale(category.id, name.as_ptr()) }.is_null()
 }
 
@@ -170,7 +178,7 @@ fn query(
 ) -> Result<(), u32> {
     for (category, selection) in CATEGORIES.iter().zip(selections) {
         if !selection.category { continue; }
-        let name = environment.effective(self::environment(environment.start, category.name));
+        let name = environment.effective(category);
         if !activate(category, name) {
             diagnostic(NAME, category.name, b"unsupported locale");
             *status = 1;

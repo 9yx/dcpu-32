@@ -38,11 +38,13 @@ enum Builtin {
 }
 
 impl Builtin {
+    const ALL: [Self; 2] = [Self::Posix, Self::Utf8];
+
     fn named(name: &[u8]) -> Option<Self> {
         match name {
-            b"C" | b"POSIX" => Some(Self::Posix),
-            b"C.UTF-8" | b"C.utf8" => Some(Self::Utf8),
-            _ => None,
+            b"POSIX" => Some(Self::Posix),
+            b"C.utf8" => Some(Self::Utf8),
+            _ => Self::ALL.into_iter().find(|locale| locale.name().to_bytes() == name),
         }
     }
 
@@ -53,6 +55,17 @@ impl Builtin {
         }
     }
 }
+
+/// Locale names available for all standard categories, including the POSIX alias.
+pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
+    Builtin::ALL.into_iter().map(Builtin::name).chain(core::iter::once(c"POSIX"))
+}
+
+/// Charmaps available in the built-in LC_CTYPE profiles.
+pub fn builtin_charmap_names() -> impl Iterator<Item = &'static CStr> {
+    Builtin::ALL.into_iter().map(|locale| super::langinfo::codeset(matches!(locale, Builtin::Utf8)))
+}
+
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
 pub(super) const NUMERIC_RADIX: &CStr = c".";
 const LOCALE_ENV: [&CStr; LC_ALL as usize] = [c"LC_CTYPE", c"LC_NUMERIC", c"LC_TIME",
@@ -215,12 +228,22 @@ pub(crate) fn reset_lock_in_child() {
     LOCALE_LOCK.reset_in_child();
 }
 
-unsafe fn environment_value<'a>(name: &CStr) -> Option<&'a [u8]> {
+unsafe fn environment_value<'a>(name: &CStr) -> Option<&'a CStr> {
     let value = unsafe { super::getenv(name.as_ptr()) };
-    if value.is_null() || unsafe { *value } == 0 {
+    if value.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(value) }.to_bytes())
+    Some(unsafe { CStr::from_ptr(value) })
+}
+
+/// Resolve a category using the caller's environment source, ignoring empty values.
+pub fn locale_name_from_environment<'a>(
+    category: c_int, mut lookup: impl FnMut(&CStr) -> Option<&'a CStr>,
+) -> Option<&'a CStr> {
+    let category = *LOCALE_ENV.get(usize::try_from(category).ok()?)?;
+    Some([c"LC_ALL", category, c"LANG"].into_iter()
+        .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
+        .unwrap_or(c"C"))
 }
 
 unsafe fn selected(mask: c_int, name: &CStr, mut locale: Locale) -> Option<Locale> {
@@ -235,20 +258,15 @@ unsafe fn selected(mask: c_int, name: &CStr, mut locale: Locale) -> Option<Local
         locale.summarize();
         return Some(locale);
     }
-    let all = name.is_empty().then(|| unsafe { environment_value(c"LC_ALL") }).flatten();
-    let lang = if name.is_empty() {
-        unsafe { environment_value(c"LANG") }.unwrap_or(b"C")
-    } else {
-        name
-    };
-    for (index, variable) in LOCALE_ENV.iter().enumerate() {
+    for index in 0..LOCALE_ENV.len() {
         if mask & (1 << index) == 0 {
             continue;
         }
         let value = if name.is_empty() {
-            all.or_else(|| unsafe { environment_value(variable) }).unwrap_or(lang)
+            locale_name_from_environment(index as c_int, |variable| unsafe { environment_value(variable) })?
+                .to_bytes()
         } else {
-            lang
+            name
         };
         locale.select(index, value)?;
     }

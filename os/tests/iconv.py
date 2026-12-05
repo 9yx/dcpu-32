@@ -16,6 +16,15 @@ checks = (
     (b"iconv -tUTF-8 /latin1 >/tmp/out && cmp -s /tmp/out /utf8 && echo expanded", b"expanded\n"),
     (b"iconv -futf8 /boundary >/tmp/out && cmp -s /tmp/out /decoded && echo boundary", b"boundary\n"),
     (b"cat /latin1 | iconv -t UTF-8 >/tmp/out && cmp -s /tmp/out /utf8 && echo pipe", b"pipe\n"),
+    (b"LANG=C.UTF-8 LC_CTYPE= LC_ALL= iconv -t ISO-8859-1 /utf8 >/tmp/out && "
+     b"cmp -s /tmp/out /latin1 && echo default-source", b"default-source\n"),
+    (b"LANG=C.UTF-8 LC_CTYPE=C LC_ALL=C.UTF-8 iconv -f ISO-8859-1 /latin1 >/tmp/out && "
+     b"cmp -s /tmp/out /utf8 && echo default-target", b"default-target\n"),
+    (b"LANG=C.UTF-8 LC_CTYPE=C LC_ALL= iconv -t UTF-8 /latin1 >/tmp/out && "
+     b"cmp -s /tmp/out /utf8 && echo category-override", b"category-override\n"),
+    (b"LC_CTYPE=unsupported iconv -t UTF-8 /latin1; echo status=$?",
+     b"iconv: unsupported: unsupported locale\nstatus=1\n"),
+    (b"LC_CTYPE=unsupported iconv -f ASCII -t UTF-8 /first", b"first\n"),
     (b"iconv -f ASCII -t UTF-8 /first - /last </middle", b"first\nmiddle\nlast\n"),
     (b"iconv -f UTF-8 -t ASCII /malformed; echo status=$?",
      b"A?B?C?iconv: /malformed: invalid or unrepresentable characters\nstatus=1\n"),

@@ -8,7 +8,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     encoding::conversion::{supported_names, Converter},
-    ffi::{nl_langinfo, CODESET},
+    ffi::{locale_name_from_environment, nl_langinfo, setlocale, CODESET, LC_CTYPE},
     read, E2BIG, EINTR, EINVAL, PIPE_BUF,
 };
 
@@ -61,9 +61,19 @@ fn run(start: &Startup<'_>) -> i32 {
         return usage();
     }
 
-    // CODESET returns a static string for the built-in POSIX locale.
-    let locale = unsafe { CStr::from_ptr(nl_langinfo(CODESET)) }.to_bytes();
-    let (from, to) = (from.unwrap_or(locale), to.unwrap_or(locale));
+    let (from, to) = match (from, to) {
+        (Some(from), Some(to)) => (from, to),
+        (from, to) => {
+            let name = locale_name_from_environment(LC_CTYPE, |name| start.environment_value(name))
+                .expect("LC_CTYPE is a locale category");
+            if unsafe { setlocale(LC_CTYPE, name.as_ptr()) }.is_null() {
+                diagnostic(NAME, name.to_bytes(), b"unsupported locale");
+                return 1;
+            }
+            let codeset = unsafe { CStr::from_ptr(nl_langinfo(CODESET)) }.to_bytes();
+            (from.unwrap_or(codeset), to.unwrap_or(codeset))
+        }
+    };
     if from.contains(&b'/') || to.contains(&b'/') {
         diagnostic(NAME, b"", b"charmap files are not supported");
         return 1;

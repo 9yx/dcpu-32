@@ -36,6 +36,16 @@ impl<'a> Startup<'a> {
         self.args.iter().flat_map(Args::iter).skip(1)
     }
 
+    /// Return the value as a C string borrowed from the loader's environment.
+    pub fn environment_value(&self, name: &CStr) -> Option<&'a CStr> {
+        let name = name.to_bytes();
+        self.env.iter().find_map(|&ptr| {
+            let entry = unsafe { CStr::from_ptr(ptr) };
+            entry.to_bytes().strip_prefix(name)?.strip_prefix(b"=")?;
+            CStr::from_bytes_with_nul(&entry.to_bytes_with_nul()[name.len() + 1..]).ok()
+        })
+    }
+
     pub fn environment(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + '_ {
         self.env.iter().map(|&ptr| unsafe { CStr::from_ptr(ptr) }.to_bytes())
     }

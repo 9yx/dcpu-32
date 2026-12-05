@@ -17,7 +17,10 @@ LANG="one'two \$three" LC_MESSAGES=C locale >/tmp/locale-env
 printf '<%s> <%s> <%s>\n' "$LANG" "$LC_MESSAGES" "$LC_NUMERIC"
 unset LANG LC_ALL LC_CTYPE LC_COLLATE LC_TIME LC_NUMERIC LC_MONETARY LC_MESSAGES
 locale -a
-locale -m
+LC_ALL=C.UTF-8 locale -m
+LANG=C.UTF-8 locale charmap
+LANG=C.UTF-8 LC_CTYPE= LC_ALL=C locale charmap
+LANG=C LC_CTYPE=C.utf8 LC_ALL= locale charmap
 locale charmap
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
@@ -57,8 +60,13 @@ LC_MESSAGES="POSIX"
 LC_ALL=POSIX
 <one'two $three> <C> <C>
 C
+C.UTF-8
 POSIX
 ISO-8859-1
+UTF-8
+UTF-8
+ISO-8859-1
+UTF-8
 ISO-8859-1
 LC_CTYPE
 charmap="ISO-8859-1"
