@@ -11,7 +11,8 @@ emulator, bins, *images = sys.argv[1:]
 bins = Path(bins)
 
 checks = (
-    (b"iconv -l", b"UTF-8\nUTF8\nISO-8859-1\nISO8859-1\nLATIN1\nASCII\nUS-ASCII\n"),
+    (b"iconv -l", b"UTF-8\nUTF8\nISO-8859-1\nISO8859-1\nLATIN1\nASCII\nUS-ASCII\n"
+     b"UTF-16LE\nUTF16LE\nUTF-16BE\nUTF16BE\n"),
     (b"iconv -tUTF-8 /latin1 >/tmp/out && cmp -s /tmp/out /utf8 && echo expanded", b"expanded\n"),
     (b"iconv -futf8 /boundary >/tmp/out && cmp -s /tmp/out /decoded && echo boundary", b"boundary\n"),
     (b"cat /latin1 | iconv -t UTF-8 >/tmp/out && cmp -s /tmp/out /utf8 && echo pipe", b"pipe\n"),
@@ -20,6 +21,12 @@ checks = (
      b"A?B?C?iconv: /malformed: invalid or unrepresentable characters\nstatus=1\n"),
     (b"iconv -cs -f UTF-8 -t ASCII /malformed; echo status=$?", b"ABCstatus=1\n"),
     (b"iconv -s -f UTF-8 -t UTF-8 /truncated /continuation; echo status=$?", b"x??ystatus=1\n"),
+    (b"iconv -f UTF-16LE -t UTF-16BE /utf16le >/tmp/out && cmp -s /tmp/out /utf16be && echo endian",
+     b"endian\n"),
+    (b"iconv -f UTF-16BE -t UTF-8 /utf16be >/tmp/out && cmp -s /tmp/out /utf16-text && echo surrogate",
+     b"surrogate\n"),
+    (b"iconv -s -f UTF-8 -t UTF-16BE /truncated >/tmp/out; echo status=$?; "
+     b"cmp -s /tmp/out /utf16-replacement && echo replacement", b"status=1\nreplacement\n"),
     (b"iconv -cs -f UTF-8 -t ASCII /missing; echo status=$?",
      b"iconv: /missing: cannot read input\nstatus=1\n"),
 )
@@ -52,6 +59,10 @@ with tempfile.TemporaryDirectory() as work:
             "malformed": b"A\xffB\xc3\xa9C\xe2\x82",
             "truncated": b"x\xc3",
             "continuation": b"\xa9y",
+            "utf16le": ("x" * 255 + "🦀А\0").encode("utf-16-le"),
+            "utf16be": ("x" * 255 + "🦀А\0").encode("utf-16-be"),
+            "utf16-text": ("x" * 255 + "🦀А\0").encode(),
+            "utf16-replacement": "x?".encode("utf-16-be"),
         }.items():
             add(name, data, 0o644)
 

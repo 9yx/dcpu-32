@@ -79,7 +79,7 @@ fn run(start: &Startup<'_>) -> i32 {
     for file in core::iter::once(first).chain(args) {
         let mut failed_output = false;
         let result = input(file, |fd| {
-            convert_stream(fd, converter, omit, |bytes| {
+            convert_stream(fd, converter, |bytes| {
                 write_all(1, bytes).inspect_err(|_| failed_output = true)
             })
         });
@@ -106,7 +106,6 @@ fn run(start: &Startup<'_>) -> i32 {
 fn convert_stream(
     fd: i32,
     converter: Converter,
-    omit: bool,
     mut emit: impl FnMut(&[u8]) -> Result<(), u32>,
 ) -> Result<bool, u32> {
     let mut input = [0; PIPE_BUF];
@@ -119,8 +118,9 @@ fn convert_stream(
             result => result?,
         };
         if count == 0 {
-            if pending != 0 && !omit {
-                emit(b"?")?;
+            if pending != 0 {
+                let mut replacement = [0; 6];
+                emit(converter.incomplete_replacement(&mut replacement))?;
             }
             return Ok(altered || pending != 0);
         }

@@ -7,14 +7,56 @@ use crate::{encoding::encode_wide, E2BIG, EILSEQ, EINVAL};
 #[derive(Clone, Copy)]
 enum Encoding {
     Utf8,
+    Utf16(ByteOrder),
     Latin1,
     Ascii,
+}
+
+#[derive(Clone, Copy)]
+enum ByteOrder {
+    Little,
+    Big,
+}
+
+impl ByteOrder {
+    fn read(self, input: &[u8]) -> Result<u16, DecodeError> {
+        let bytes = input.first_chunk().copied().ok_or(DecodeError::Incomplete)?;
+        Ok(match self {
+            Self::Little => u16::from_le_bytes(bytes),
+            Self::Big => u16::from_be_bytes(bytes),
+        })
+    }
+
+    fn bytes(self, unit: u16) -> [u8; 2] {
+        match self {
+            Self::Little => unit.to_le_bytes(),
+            Self::Big => unit.to_be_bytes(),
+        }
+    }
+
+    fn decode(self, input: &[u8]) -> Result<(char, usize), DecodeError> {
+        let first = self.read(input)?;
+        let (scalar, width) = match first {
+            0xd800..=0xdbff => {
+                let second = self.read(&input[2..])?;
+                if !(0xdc00..=0xdfff).contains(&second) {
+                    return Err(DecodeError::Illegal(2));
+                }
+                (0x1_0000 + (u32::from(first - 0xd800) << 10) + u32::from(second - 0xdc00), 4)
+            }
+            0xdc00..=0xdfff => return Err(DecodeError::Illegal(2)),
+            _ => (u32::from(first), 2),
+        };
+        Ok((char::from_u32(scalar).ok_or(DecodeError::Illegal(width))?, width))
+    }
 }
 
 const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"UTF-8", b"UTF8"], Encoding::Utf8),
     (&[b"ISO-8859-1", b"ISO8859-1", b"LATIN1"], Encoding::Latin1),
     (&[b"ASCII", b"US-ASCII"], Encoding::Ascii),
+    (&[b"UTF-16LE", b"UTF16LE"], Encoding::Utf16(ByteOrder::Little)),
+    (&[b"UTF-16BE", b"UTF16BE"], Encoding::Utf16(ByteOrder::Big)),
 ];
 
 pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
@@ -37,6 +79,7 @@ impl Encoding {
     fn decode(self, input: &[u8]) -> Result<(char, usize), DecodeError> {
         let first = input[0];
         match self {
+            Self::Utf16(order) => order.decode(input),
             Self::Ascii if !first.is_ascii() => Err(DecodeError::Illegal(1)),
             Self::Latin1 | Self::Ascii => Ok((char::from(first), 1)),
             Self::Utf8 => {
@@ -61,11 +104,27 @@ impl Encoding {
     fn encode(self, ch: char, buffer: &mut [u8; 4]) -> Option<&[u8]> {
         match self {
             Self::Utf8 => return Some(ch.encode_utf8(buffer).as_bytes()),
+            Self::Utf16(order) => {
+                let mut units = [0; 2];
+                let units = ch.encode_utf16(&mut units);
+                for (unit, bytes) in units.iter().zip(buffer.chunks_exact_mut(2)) {
+                    bytes.copy_from_slice(&order.bytes(*unit));
+                }
+                return Some(&buffer[..units.len() * 2]);
+            }
             Self::Latin1 => buffer[0] = encode_wide(ch as i32)?,
             Self::Ascii if ch.is_ascii() => buffer[0] = ch as u8,
             Self::Ascii => return None,
         }
         Some(&buffer[..1])
+    }
+
+    fn encode_ascii<'a>(self, ascii: &'static [u8], buffer: &'a mut [u8; 6]) -> &'a [u8] {
+        let Self::Utf16(order) = self else { return ascii };
+        for (&byte, output) in ascii.iter().zip(buffer.chunks_exact_mut(2)) {
+            output.copy_from_slice(&order.bytes(u16::from(byte)));
+        }
+        &buffer[..ascii.len() * 2]
     }
 }
 
@@ -120,6 +179,20 @@ impl Converter {
         self
     }
 
+    /// Output for an incomplete character at the end of a recovered input stream.
+    pub fn incomplete_replacement(self, buffer: &mut [u8; 6]) -> &[u8] {
+        self.replacement(None, buffer)
+    }
+
+    fn replacement(self, character: Option<char>, buffer: &mut [u8; 6]) -> &[u8] {
+        let ascii: &[u8] = match self.nonidentical {
+            Nonidentical::Discard | Nonidentical::Ignore => b"",
+            Nonidentical::Replace => b"?",
+            Nonidentical::Transliterate => transliterate(character.unwrap_or('?')),
+        };
+        self.target.encode_ascii(ascii, buffer)
+    }
+
     pub fn convert<'a>(self, input: &[u8], output: &'a mut [MaybeUninit<u8>]) -> Progress<'a> {
         let mut consumed = 0;
         let mut written = 0;
@@ -149,11 +222,8 @@ impl Converter {
                 Some(ch) => self.target.encode(ch, &mut buffer),
                 None => None,
             };
-            let bytes = encoded.unwrap_or_else(|| match self.nonidentical {
-                Nonidentical::Discard | Nonidentical::Ignore => b"",
-                Nonidentical::Replace => b"?",
-                Nonidentical::Transliterate => transliterate(ch.unwrap_or('?')),
-            });
+            let mut fallback = [0; 6];
+            let bytes = encoded.unwrap_or_else(|| self.replacement(ch, &mut fallback));
             let available = &mut output[written..];
             if bytes.len() > available.len() {
                 break Some(E2BIG);
@@ -215,5 +285,51 @@ fn transliterate(ch: char) -> &'static [u8] {
         '…' => b"...",
         '€' => b"EUR",
         _ => b"?",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_preserves_scalars_and_explicit_byte_order() {
+        let text = "А\0\u{feff}🦀";
+        let mut output = [MaybeUninit::uninit(); 16];
+        for (name, bytes) in [
+            (b"UTF-16LE", &[0x10, 4, 0, 0, 0xff, 0xfe, 0x3e, 0xd8, 0x80, 0xdd]),
+            (b"UTF-16BE", &[4, 0x10, 0, 0, 0xfe, 0xff, 0xd8, 0x3e, 0xdd, 0x80]),
+        ] {
+            let encode = Converter::new(name, b"UTF-8").unwrap();
+            let decode = Converter::new(b"UTF-8", name).unwrap();
+            let result = encode.convert(text.as_bytes(), &mut output);
+            assert_eq!(result.error, None);
+            assert_eq!(result.output, bytes);
+            let result = decode.convert(bytes, &mut output);
+            assert_eq!(result.error, None);
+            assert_eq!(result.output, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn utf16_stops_at_the_first_unconverted_character() {
+        let decode = Converter::new(b"UTF-8", b"UTF-16LE").unwrap();
+        let mut output = [MaybeUninit::uninit(); 8];
+        for (input, error) in [
+            (b"A\0\x00\xd8".as_slice(), EINVAL),
+            (b"A\0\x00\xd8B\0".as_slice(), EILSEQ),
+            (b"A\0\x00\xdc".as_slice(), EILSEQ),
+            (b"A\0B".as_slice(), EINVAL),
+        ] {
+            let result = decode.convert(input, &mut output);
+            assert_eq!((result.consumed, result.output, result.error), (2, b"A".as_slice(), Some(error)));
+        }
+        let encode = Converter::new(b"UTF-16BE", b"UTF-8").unwrap();
+        let result = encode.convert("A🦀".as_bytes(), &mut output[..5]);
+        assert_eq!((result.consumed, result.output, result.error), (1, b"\0A".as_slice(), Some(E2BIG)));
+        let mut replacement = [0; 6];
+        assert_eq!(encode.recover_invalid(false).incomplete_replacement(&mut replacement), b"\0?");
+        let result = encode.recover_invalid(false).convert(b"\xff", &mut output);
+        assert_eq!((result.output, result.nonidentical, result.error), (b"\0?".as_slice(), 1, None));
     }
 }
