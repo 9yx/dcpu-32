@@ -31,6 +31,8 @@ pub(crate) struct WindowTarget {
     raster: Rc<dyn WindowRaster>,
     geometry: RefCell<Box<Region>>,
     size: Cell<Point>,
+    bounds: Cell<Rect>,
+    cache_display: Option<Point>,
     handle: Option<NonZeroU32>,
     depth: Cell<usize>,
     error: Cell<Option<GpiError>>,
@@ -38,13 +40,15 @@ pub(crate) struct WindowTarget {
 }
 
 impl WindowTarget {
-    pub(crate) fn new(raster: Rc<dyn WindowRaster>) -> GpiResult<Self> {
+    pub(crate) fn new(raster: Rc<dyn WindowRaster>, cache_display: Option<Point>) -> GpiResult<Self> {
         let mut clip = Box::new(Region::EMPTY);
-        let WindowGeometry { size, handle } = Self::snapshot(&*raster, &mut clip)?;
+        let (WindowGeometry { size, handle }, bounds) = Self::snapshot(&*raster, &mut clip, cache_display)?;
         Ok(Self {
             raster,
             geometry: RefCell::new(clip),
             size: Cell::new(size),
+            bounds: Cell::new(bounds),
+            cache_display,
             handle,
             depth: Cell::new(0),
             error: Cell::new(None),
@@ -52,28 +56,52 @@ impl WindowTarget {
         })
     }
 
-    fn snapshot(raster: &dyn WindowRaster, clip: &mut Region) -> GpiResult<WindowGeometry> {
+    fn snapshot(
+        raster: &dyn WindowRaster, clip: &mut Region, cache_display: Option<Point>,
+    ) -> GpiResult<(WindowGeometry, Rect)> {
         let geometry = raster.geometry(clip)?;
         let size = geometry.size;
-        let bounds = Rect::new(0, 0, size.x, size.y);
-        if size.x < 0 || size.y < 0 || clip.rectangles().any(|r| r.intersection(bounds) != Some(r)) {
-            return Err(GpiError::INVALID_SURFACE);
-        }
-        Ok(geometry)
+        if size.x < 0 || size.y < 0 { return Err(GpiError::INVALID_SURFACE); }
+        let bounds = if let Some(display) = cache_display {
+            let bounds = clip.bounds();
+            let width = i64::from(bounds.right) - i64::from(bounds.left);
+            let height = i64::from(bounds.top) - i64::from(bounds.bottom);
+            if width > i64::from(display.x) || height > i64::from(display.y) {
+                return Err(GpiError::INVALID_SURFACE);
+            }
+            bounds
+        } else {
+            let bounds = Rect::new(0, 0, size.x, size.y);
+            if clip.rectangles().any(|r| r.intersection(bounds) != Some(r)) {
+                return Err(GpiError::INVALID_SURFACE);
+            }
+            bounds
+        };
+        Ok((geometry, bounds))
     }
 
     pub(crate) fn refresh(&self) -> GpiResult<()> {
         if self.depth.get() != 0 { return Ok(()); }
         let mut clip = self.geometry.borrow_mut();
         clip.load_disjoint_rects(core::iter::empty()).map_err(|_| GpiError::INVALID_SURFACE)?;
-        let WindowGeometry { size, handle } = Self::snapshot(&*self.raster, &mut clip)?;
+        let (WindowGeometry { size, handle }, bounds) =
+            Self::snapshot(&*self.raster, &mut clip, self.cache_display)?;
         if self.handle != handle { return Err(GpiError::INVALID_HANDLE); }
         self.size.set(size);
+        self.bounds.set(bounds);
         Ok(())
     }
 
     pub(crate) fn size(&self) -> Point {
         self.size.get()
+    }
+
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds.get()
+    }
+
+    pub(crate) fn is_cached(&self) -> bool {
+        self.cache_display.is_some()
     }
 
     pub(crate) fn handle(&self) -> Option<NonZeroU32> {

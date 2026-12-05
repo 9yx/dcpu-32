@@ -118,6 +118,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     open_window_dc: window::open_window_dc,
     query_window_dc: window::query_window_dc,
     window_from_dc: window::window_from_dc,
+    get_ps: window::get_ps,
+    release_ps: window::release_ps,
 };
 
 fn device_rect(rect: RectL) -> Rect {

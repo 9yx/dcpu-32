@@ -1374,7 +1374,10 @@ fn check_window_state(
         return Err(line!());
     }
     let dc_window = new_window(thread, HWND_DESKTOP, 31, 0);
-    check_window_dc_handles(dc_api, thread, dc_window, destroy)
+    check_window_dc_handles(dc_api, thread, dc_window, destroy)?;
+    let parent = new_window(thread, HWND_DESKTOP, 31, 0);
+    let child = new_window(thread, parent, 32, 0);
+    check_cached_window_ps(&entry, dc_api, thread, parent, child)
 }
 
 fn check_pointer_capture(
@@ -2440,6 +2443,85 @@ fn check_window_dc_handles(
     let object = (api.open)(HWND_OBJECT, Some(&object_dc));
     if object.is_null() || object == desktop || (api.query)(thread, OBJECT_WINDOW) != object
         || (api.window)(thread, object) != OBJECT_WINDOW
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cached_ps_storage<'a>() -> Box<dcpu32_gpi::device::CachedWindowPs<'a>> {
+    Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default())
+}
+
+#[inline(never)]
+fn check_cached_window_ps(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, dc_api: WindowDcApi,
+    thread: &mut Thread<'_>, parent: u32, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::{CachedWindowPs, NativeDc, PU_PELS}, region::RegionKind, GpiError, Point, Rect, Rgb};
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+    use dcpu32_win_user::pmwin::SWP_SHOW;
+
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(43, b"WINGETPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let set_bits: extern "C" fn(&Thread<'_>, u32, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(278, b"WINSETWINDOWBITS")?) };
+    let set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    const WS_PARENTCLIP: u32 = 0x0800_0000;
+    if child == 0 || set_bits(thread, child, -2, WS_PARENTCLIP, WS_PARENTCLIP) != 1 {
+        return Err(line!());
+    }
+    for (window, x, y, width, height) in [(parent, 20, 30, 20, 20), (child, 5, 6, 7, 8)] {
+        let pos = WindowPos {
+            flags: SWP_MOVE | SWP_SIZE | SWP_SHOW | SWP_NOADJUST, window, x, y, width, height,
+            ..WindowPos::default()
+        };
+        if set_pos(thread, &pos) != 1 { return Err(line!()); }
+    }
+    let dc = NativeDc::default();
+    let persistent = (dc_api.open)(child, Some(&dc));
+    let mut first = cached_ps_storage();
+    let mut second = cached_ps_storage();
+    let one = get(child, Some(&mut first));
+    let two = get(child, Some(&mut second));
+    if persistent.is_null() || one.is_null() || two.is_null() || one == two
+        || !get(child, Some(&mut first)).is_null() || (dc_api.query)(thread, child) != persistent
+    {
+        return Err(line!());
+    }
+
+    let sample = Point::new(-4, -5);
+    let ps = first.presentation().ok_or(line!())?;
+    let mut page = Point::default();
+    let temporary = ps.native_device_handle();
+    // ProbeWindow's class includes WS_CLIPCHILDREN, so the inherited region has a hole.
+    if temporary.is_null() || temporary == persistent || (dc_api.window)(thread, temporary) != 0
+        || !ps.is_micro() || ps.query_ps(&mut page) != Ok(PU_PELS)
+        || page != Point::new(HGC_WIDTH as i32, HGC_HEIGHT as i32)
+        || ps.query_clip_box() != Ok((RegionKind::Complex, Rect::new(-5, -6, 15, 14)))
+        || ps.point_visible(Point::default()) != Ok(false)
+    {
+        return Err(line!());
+    }
+    ps.fill_device_rectangle(Rect::new(sample.x, sample.y, sample.x + 1, sample.y + 1), -2)
+        .map_err(|_| line!())?;
+    if release(two, Some(&mut first)) != 0 || release(one, Some(&mut first)) != 1
+        || release(one, Some(&mut first)) != 0
+    {
+        return Err(line!());
+    }
+    let ps = second.presentation().ok_or(line!())?;
+    if ps.pel_at(sample) != Ok(Rgb::WHITE) { return Err(line!()); }
+    ps.fill_device_rectangle(Rect::new(sample.x, sample.y, sample.x + 1, sample.y + 1), -1)
+        .map_err(|_| line!())?;
+    if ps.pel_at(sample) != Ok(Rgb::BLACK) || destroy(thread, parent) != 1
+        || ps.pel_at(sample) != Err(GpiError::INVALID_HANDLE)
+        || release(two, Some(&mut second)) != 1 || !(dc_api.query)(thread, child).is_null()
     {
         return Err(line!());
     }

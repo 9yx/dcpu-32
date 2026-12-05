@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, num::NonZeroU32};
 
-use dcpu32_gpi::{device::NativeDc, region::Region, window_raster::{WindowGeometry, WindowRaster}, GpiError, GpiResult, Point, Rect};
+use dcpu32_gpi::{device::{CachedWindowPs, NativeDc}, region::Region, window_raster::{WindowGeometry, WindowRaster}, GpiError, GpiResult, Point, Rect};
 use dcpu32_user::{
     close, ninep::pm_window_dc as wire, open, read, write, EBADF, EINTR, O_CLOEXEC, O_RDWR,
 };
@@ -97,17 +97,29 @@ impl WindowRaster for WindowDcFile {
 
 /// Give a caller-owned native HDC a lease on the window raster.
 pub fn open_window_device(hwnd: u32, dc: &NativeDc<'_>) -> GpiResult<()> {
+    dc.open_window(hwnd, open_window_raster(wire::PATH, hwnd)?)
+}
+
+pub(crate) fn open_cached_ps<'slot, 'storage>(
+    hwnd: u32, slot: &'slot mut CachedWindowPs<'storage>,
+) -> GpiResult<&'slot mut dcpu32_gpi::Gpi<'storage>> {
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+
+    let raster = open_window_raster(wire::CACHE_PATH, hwnd)?;
+    slot.open(Point::new(HGC_WIDTH as i32, HGC_HEIGHT as i32), raster)
+}
+
+fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<dyn WindowRaster>> {
     let mut digits = [0; 20];
     let id = crate::io::number(u64::from(hwnd), &mut digits);
-    let mut path = [0; wire::PATH.len() + 10];
-    let length = wire::PATH.len() + id.len();
-    path[..wire::PATH.len()].copy_from_slice(wire::PATH);
-    path[wire::PATH.len()..length].copy_from_slice(id);
+    let mut path = [0; wire::PATH.len() + wire::CACHE_PATH.len() + 10];
+    let length = prefix.len() + id.len();
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..length].copy_from_slice(id);
     let packet_size = wire::GEOMETRY_BYTES.max(wire::SPAN_HEADER_BYTES + wire::MAX_SPAN);
     let mut packet = Vec::new();
     packet.try_reserve_exact(packet_size).map_err(|_| GpiError::CAPACITY)?;
     packet.resize(packet_size, 0);
     let fd = open(&path[..length], O_RDWR | O_CLOEXEC).map_err(|_| GpiError::INVALID_HANDLE)?;
-    let file = Rc::new(WindowDcFile { fd, packet: RefCell::new(packet) });
-    dc.open_window(hwnd, file)
+    Ok(Rc::new(WindowDcFile { fd, packet: RefCell::new(packet) }))
 }

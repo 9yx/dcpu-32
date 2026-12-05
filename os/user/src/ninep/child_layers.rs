@@ -330,11 +330,16 @@ impl ChildLayers {
             depth.is_some() && (0..width).contains(&column) && (0..height).contains(&y)
                 && visible(column) && !bit_is_set(&covered, column.saturating_add(ox) as usize)
         };
-        if (x..x + input.len() as i32).any(backed) {
+        let fresh = !self.pm_output && self.visible_base.is_none();
+        let recompose = if (x..x + input.len() as i32).any(backed) {
             let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
-            if self.update_pm_canvas(process, window, geometry, [x, y], clip, input, backed)? {
-                self.present(windows, display);
-            }
+            self.update_pm_canvas(process, window, geometry, [x, y], clip, input, backed)?
+        } else {
+            false
+        };
+        self.pm_output = true;
+        if fresh || recompose {
+            self.present(windows, display);
         }
 
         // Every allowed pel reaches the current screen, including transient
@@ -396,7 +401,6 @@ impl ChildLayers {
             }
         }
         self.surfaces[slot] = Some(canvas);
-        self.pm_output = true;
         Ok(recompose)
     }
 

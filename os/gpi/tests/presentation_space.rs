@@ -9498,3 +9498,67 @@ fn window_dc_associates_a_live_raster_and_batches_contiguous_writes() {
     assert!(matches!(device.create(Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC),
         Err(GpiError::INVALID_HANDLE)));
 }
+
+#[cfg(feature = "pm-paint")]
+#[test]
+fn cached_window_ps_draws_and_blits_signed_device_pels() {
+    use dcpu32_gpi::{
+        bitmap::Compression, device::{CachedWindowPs, PU_PELS}, region::{Region, RegionKind},
+        window_raster::{WindowGeometry, WindowRaster}, GpiResult,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Raster(RefCell<[[u8; 8]; 8]>);
+
+    impl WindowRaster for Raster {
+        fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry> {
+            clip.load_disjoint_rects(core::iter::once(Rect::new(-2, -3, 6, 5)))
+                .map_err(|_| GpiError::INVALID_SURFACE)?;
+            Ok(WindowGeometry { size: Point::new(4, 4), handle: core::num::NonZeroU32::new(33) })
+        }
+
+        fn read_span(&self, start: Point, pels: &mut [u8]) -> GpiResult<()> {
+            let x = (start.x + 2) as usize;
+            let row = &self.0.borrow()[(start.y + 3) as usize];
+            pels.copy_from_slice(&row[x..x + pels.len()]);
+            Ok(())
+        }
+
+        fn write_span(&self, start: Point, pels: &[u8]) -> GpiResult<()> {
+            let x = (start.x + 2) as usize;
+            let row = &mut self.0.borrow_mut()[(start.y + 3) as usize];
+            row[x..x + pels.len()].copy_from_slice(pels);
+            Ok(())
+        }
+    }
+
+    let raster = Rc::new(Raster(RefCell::new([[0; 8]; 8])));
+    let display = Point::new(720, 348);
+    let mut slot = CachedWindowPs::default();
+    let cache = slot.open(display, raster).unwrap();
+    let handle = core::ptr::from_mut(&mut *cache).cast();
+    let mut size = Point::default();
+    assert_eq!(cache.query_ps(&mut size), Ok(PU_PELS));
+    assert_eq!(size, display);
+    assert!(cache.is_micro());
+    assert_eq!(cache.native_device_handle().addr(), 33);
+    assert_eq!(cache.query_clip_box(), Ok((RegionKind::Simple, Rect::new(-2, -3, 6, 5))));
+
+    let sample = Point::new(-2, -3);
+    cache.fill_device_rectangle(Rect::new(-2, -3, -1, -2), -2).unwrap();
+    assert_eq!(cache.pel_at(sample), Ok(Rgb::WHITE));
+    assert_eq!(cache.point_visible(Point::new(-3, -3)), Ok(false));
+    let points = [Point::new(-1, -2), Point::new(0, -1), sample];
+    cache.bit_blt_within(&points, 0xcc, Compression::Ignore, &mut [0; 64]).unwrap();
+    assert_eq!(cache.pel_at(points[0]), Ok(Rgb::WHITE));
+
+    let mut pixels = [0; 4];
+    let mut other = Gpi::new(&mut pixels, 2, 2, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+    other.set_foreground(-2).unwrap();
+    other.set_background(-1).unwrap();
+    other.bit_blt(Some(cache), &[Point::default(), Point::new(1, 1), sample], 0xcc, Compression::Ignore).unwrap();
+    assert_eq!(other.pel_at(Point::default()), Ok(Rgb::WHITE));
+    assert!(!slot.release(core::ptr::null()));
+    assert!(slot.release(handle));
+    assert!(!slot.release(handle));
+}

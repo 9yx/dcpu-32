@@ -10,6 +10,14 @@ pub enum Compression {
     Ignore,
 }
 
+pub(super) fn pel_index(bounds: Rect, point: Point) -> Option<usize> {
+    if !bounds.contains(point) { return None; }
+    let width = usize::try_from(i64::from(bounds.right) - i64::from(bounds.left)).ok()?;
+    let row = usize::try_from(i64::from(bounds.top) - 1 - i64::from(point.y)).ok()?;
+    let column = usize::try_from(i64::from(point.x) - i64::from(bounds.left)).ok()?;
+    row.checked_mul(width)?.checked_add(column)
+}
+
 enum ImagePels<'a> {
     Surface(&'a DeviceContext<'a>),
     Copy(&'a [u8]),
@@ -17,16 +25,14 @@ enum ImagePels<'a> {
 
 struct Image<'a> {
     pels: ImagePels<'a>,
-    width: i32,
-    height: i32,
+    bounds: Rect,
     palette: &'a [Rgb],
     background: Rgb,
 }
 
 impl Image<'_> {
     fn sample(&self, x: i32, y: i32, target_mono: bool, ink: Rgb, paper: Rgb) -> GpiResult<u32> {
-        let index = ((self.height - 1 - y) as usize).checked_mul(self.width as usize)
-            .and_then(|row| row.checked_add(x as usize)).ok_or(GpiError::INVALID_PARAMETER)?;
+        let index = pel_index(self.bounds, Point::new(x, y)).ok_or(GpiError::INVALID_PARAMETER)?;
         let pel = usize::from(match self.pels {
             ImagePels::Surface(surface) => surface.read_pel(index)?,
             ImagePels::Copy(pixels) => pixels[index],
@@ -59,10 +65,10 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn size(&self) -> (i32, i32) {
+    fn bounds(&self) -> Rect {
         match self {
-            Self::Surface(image) => (image.width, image.height),
-            Self::Bitmap(bitmap) => (i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
+            Self::Surface(image) => image.bounds,
+            Self::Bitmap(bitmap) => Rect::new(0, 0, i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
         }
     }
 
@@ -142,8 +148,7 @@ impl Gpi<'_> {
             ps.surface.refresh_window()?;
             Ok(Image {
                 pels: ImagePels::Surface(&ps.surface),
-                width: ps.width(),
-                height: ps.height(),
+                bounds: ps.surface.raster_bounds(),
                 palette: ps.device_palette(),
                 background: ps.resolve_background(ps.background())?,
             })
@@ -216,7 +221,8 @@ impl Gpi<'_> {
             return self.blit(None, points, rop, compression, None);
         }
         self.surface.refresh_window()?;
-        let count = (self.width() as usize).checked_mul(self.height() as usize)
+        let bounds = self.surface.raster_bounds();
+        let count = ((bounds.right - bounds.left) as usize).checked_mul((bounds.top - bounds.bottom) as usize)
             .ok_or(GpiError::INVALID_PARAMETER)?;
         let copy = scratch.get_mut(..count).ok_or(GpiError::INVALID_PARAMETER)?;
         let local = self.pixels();
@@ -233,8 +239,7 @@ impl Gpi<'_> {
         palette.copy_from_slice(self.device_palette());
         let image = Image {
             pels: ImagePels::Copy(copy),
-            width: self.width(),
-            height: self.height(),
+            bounds,
             palette,
             background: self.resolve_background(self.background())?,
         };
@@ -362,7 +367,7 @@ impl Gpi<'_> {
                 }
                 let mut sample = 0;
                 if let Some((image, start, sw, sh)) = &source {
-                    let span = |index: i32, origin: i32, src: i64, dst: i32, limit: i32| {
+                    let span = |index: i32, origin: i32, src: i64, dst: i32, lo: i32, hi: i32| {
                         let map = |i: i32| i64::from(origin) + i64::from(i) * src / i64::from(dst);
                         let first = map(index);
                         let last = if mode == Compression::Ignore {
@@ -370,14 +375,15 @@ impl Gpi<'_> {
                         } else {
                             map(index + 1).max(first + 1)
                         };
-                        let limit = i64::from(limit);
-                        let clipped = first.clamp(0, limit) as i32..last.clamp(0, limit) as i32;
-                        (clipped, first >= 0 && last <= limit)
+                        let (lo, hi) = (i64::from(lo), i64::from(hi));
+                        let clipped = first.clamp(lo, hi) as i32..last.clamp(lo, hi) as i32;
+                        (clipped, first >= lo && last <= hi)
                     };
-                    let (source_width, source_height) = image.size();
+                    let source = image.bounds();
                     let (rows, whole_y) =
-                        span(y - dest.bottom, start.y, *sh, height, source_height);
-                    let (cols, whole_x) = span(x - dest.left, start.x, *sw, width, source_width);
+                        span(y - dest.bottom, start.y, *sh, height, source.bottom, source.top);
+                    let (cols, whole_x) =
+                        span(x - dest.left, start.x, *sw, width, source.left, source.right);
                     // The specification leaves samples outside the source undefined.
                     // This device supplies zero, including in AND/OR compression.
                     if mode == Compression::And && whole_x && whole_y {

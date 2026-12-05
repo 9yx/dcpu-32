@@ -368,6 +368,24 @@ pub(super) extern "C" fn window_from_dc(thread: &Thread<'_>, dc: *const ()) -> u
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
 }
 
+pub(super) extern "C" fn get_ps(
+    hwnd: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> *mut () {
+    let Some(slot) = slot else { return core::ptr::null_mut(); };
+    let Some(colors) = system_colors() else { return core::ptr::null_mut(); };
+    let Ok(ps) = crate::gpi_window_dc::open_cached_ps(session_window(hwnd), slot) else {
+        return core::ptr::null_mut();
+    };
+    ps.set_system_colors(colors);
+    core::ptr::from_mut(ps).cast()
+}
+
+pub(super) extern "C" fn release_ps(
+    hps: *const (), slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> u32 {
+    u32::from(slot.is_some_and(|slot| slot.release(hps)))
+}
+
 pub(super) extern "C" fn query_window_lock_count(thread: &Thread<'_>, hwnd: u32) -> u32 {
     let request = wire::window_request(0, 0, wire::QUERY_LOCK_COUNT, session_window(hwnd));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

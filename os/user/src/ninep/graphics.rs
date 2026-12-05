@@ -8354,6 +8354,13 @@ mod tests {
         let edges = record[GEOMETRY_HEADER_BYTES..].as_chunks::<2>().0;
         assert_eq!(core::array::from_fn::<_, 4, _>(|i| u16::from_le_bytes(edges[i])), [5, 6, 20, 21]);
 
+        // A temporary PS may be the first drawing on the display, entirely
+        // outside its own canvas.
+        assert!(draw(&mut export, cached, -2, -3, 1).is_ok());
+        assert_eq!(read(&mut export, cached, -2, -3), 1);
+        export.redraw_child_layers(true);
+        assert_eq!(read(&mut export, cached, -2, -3), 0);
+
         assert!(draw(&mut export, parent_dc, 1, 1, 0).is_ok());
         assert_eq!(draw(&mut export, regular, -2, -3, 1), Err(EINVAL));
         assert!(draw(&mut export, cached, -2, -3, 1).is_ok());

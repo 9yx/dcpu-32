@@ -412,4 +412,6 @@ pub struct QueueApi {
     pub open_window_dc: extern "C" fn(u32, Option<&dcpu32_gpi::device::NativeDc<'_>>) -> *const (),
     pub query_window_dc: extern "C" fn(&Thread<'_>, u32) -> *const (),
     pub window_from_dc: extern "C" fn(&Thread<'_>, *const ()) -> u32,
+    pub get_ps: extern "C" fn(u32, Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut (),
+    pub release_ps: extern "C" fn(*const (), Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> u32,
 }

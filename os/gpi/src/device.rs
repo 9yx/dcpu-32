@@ -199,11 +199,8 @@ impl<'a> NativeDc<'a> {
         if window == 0 || self.standard_spool.is_some() { return Err(GpiError::INVALID_HANDLE); }
         let mut state = self.state.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
         if !matches!(*state, DcState::Closed) { return Err(GpiError::INVALID_HANDLE); }
-        let target = Rc::new(crate::window_raster::WindowTarget::new(raster)?);
-        let mut context = DeviceContext::from_valid_surface(
-            &mut [], target.size(), HERCULES_COLORS, SurfaceKind::Hercules,
-        );
-        context.window = Some(target.clone());
+        let target = Rc::new(crate::window_raster::WindowTarget::new(raster, None)?);
+        let context = DeviceContext::window_raster(target.clone());
         self.window.replace(Some((window, target)));
         *state = DcState::Available(context);
         Ok(())
@@ -318,6 +315,47 @@ impl<'a> NativeDc<'a> {
             unreachable!();
         };
         Ok((context, size, viewport))
+    }
+}
+
+/// Caller-owned storage for a temporary PM presentation space.
+#[cfg(feature = "pm-paint")]
+#[derive(Default)]
+pub struct CachedWindowPs<'a> {
+    ps: Option<Gpi<'a>>,
+}
+
+#[cfg(feature = "pm-paint")]
+impl<'a> CachedWindowPs<'a> {
+    pub fn presentation(&mut self) -> Option<&mut Gpi<'a>> {
+        self.ps.as_mut()
+    }
+
+    pub fn open(
+        &mut self, display: Point, raster: alloc::rc::Rc<dyn crate::window_raster::WindowRaster>,
+    ) -> GpiResult<&mut Gpi<'a>> {
+        use alloc::rc::Rc;
+        use crate::window_raster::WindowTarget;
+
+        if self.ps.is_some() { return Err(GpiError::INVALID_HANDLE); }
+        if display.x <= 0 || display.y <= 0 { return Err(GpiError::INVALID_PARAMETER); }
+        let target = Rc::new(WindowTarget::new(raster, Some(display))?);
+        let handle = target.handle().ok_or(GpiError::INVALID_HANDLE)?;
+        let surface = DeviceContext::window_raster(target);
+        let ps = self.ps.insert(Gpi::from_surface(surface, 850));
+        ps.apply_page_geometry(PU_PELS, display, Rect::new(0, 0, display.x, display.y));
+        ps.micro = true;
+        ps.coordinate_format = CoordinateFormat::PcLong;
+        ps.native_hdc = handle.get() as usize;
+        Ok(ps)
+    }
+
+    pub fn release(&mut self, hps: *const ()) -> bool {
+        if self.ps.as_ref().is_some_and(|ps| core::ptr::from_ref(ps).cast() == hps) {
+            self.ps = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -981,6 +1019,13 @@ impl<'a> Gpi<'a> {
 impl<'a> DeviceContext<'a> {
     pub fn memory(pixels: &'a mut [u8], width: u32, height: u32, colors: &'a [Rgb]) -> GpiResult<Self> {
         Self::new_surface(pixels, width, height, colors, SurfaceKind::Memory)
+    }
+
+    #[cfg(feature = "pm-paint")]
+    fn window_raster(target: alloc::rc::Rc<crate::window_raster::WindowTarget>) -> Self {
+        let mut surface = Self::from_valid_surface(&mut [], target.size(), HERCULES_COLORS, SurfaceKind::Hercules);
+        surface.window = Some(target);
+        surface
     }
 
     pub fn hercules(pixels: &'a mut [u8]) -> GpiResult<Self> {

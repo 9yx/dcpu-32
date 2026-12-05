@@ -64,6 +64,8 @@ WinOpenWindowDC binds a caller-provided `NativeDc` to a window and returns an op
 
 The graphics service reserves independent temporary raster leases at `/dev/pmwindowps/<HWND>` for cached presentation spaces. They use the window DC stream format and coexist with an explicit window DC. Closing a temporary fid releases its lease. Destroying the window revokes all of its leases. For a cached window with WS_PARENTCLIP, the stream uses its parent’s visible region in child-local coordinates. Pels outside the child can appear on the screen without changing the parent’s stored pixels.
 
+WinGetPS uses a temporary lease to open a micro presentation space in caller-provided `CachedWindowPs` storage at a stable address. Its page size is the display size. The window’s visible region still clips drawing in client coordinates. Two spaces for the same window can be active together. WinReleasePS returns the space’s lease and clears its storage.
+
 The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
 
 Window DC reads sample the displayed pixels inside the client clip. When the clip allows a window to draw over a child or sibling, the drawing appears immediately on the screen. A subsequent composition restores the covered window’s stored pixels.

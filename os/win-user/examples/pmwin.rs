@@ -300,6 +300,18 @@ pub extern "C" fn WINQUERYWINDOWDC(thread: &Thread<'_>, hwnd: u32) -> *const () 
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_dc)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.43"]
+#[no_mangle]
+pub extern "C" fn WINGETPS(hwnd: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut () {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_ps)(hwnd, slot) }
+}
+
+#[link_section = ".text.os2.44"]
+#[no_mangle]
+pub extern "C" fn WINRELEASEPS(hps: *const (), slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.release_ps)(hps, slot) }
+}
+
 #[link_section = ".text.os2.45"]
 #[no_mangle]
 pub extern "C" fn WINBEGINPAINT(thread: &Thread<'_>, hwnd: u32, paint: &mut Paint<'_, '_>, rect: Option<&mut RectL>) -> u32 {

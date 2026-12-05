@@ -409,7 +409,7 @@ impl<'a> Gpi<'a> {
                 if let Some(selected) = selected {
                     work.0.load_disjoint_rects(selected.0.rectangles().iter().copied())
                 } else {
-                    work.0.set_rectangle(Rect::new(0, 0, self.width(), self.height()).into());
+                    work.0.set_rectangle(self.surface.raster_bounds().into());
                     Ok(())
                 }
             }).map_err(region_error)?;
@@ -425,7 +425,7 @@ impl<'a> Gpi<'a> {
     fn selected_region(&self) -> raster::Region {
         ClipRegion::with_region(self.state.region, |region| {
             region.map(|r| r.0).unwrap_or_else(|| {
-                raster::Region::rectangle(Rect::new(0, 0, self.width(), self.height()).into())
+                raster::Region::rectangle(self.surface.raster_bounds().into())
             })
         })
     }

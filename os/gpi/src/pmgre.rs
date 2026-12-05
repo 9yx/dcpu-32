@@ -704,7 +704,9 @@ pub fn gre_entry4_query_ps(
         return Err(GpiError::INVALID_PARAMETER);
     }
     *page_size = ps.page_size;
-    let profile = if ps.micro {
+    let profile = if ps.surface.is_cached_window() {
+        0
+    } else if ps.micro {
         crate::device::GPIT_MICRO
     } else if ps.coordinate_format() == crate::metafile::CoordinateFormat::PcLong {
         crate::device::GPIF_LONG
@@ -872,13 +874,32 @@ impl DeviceContext<'_> {
         Point::new(self.width, self.height)
     }
 
-    pub(super) fn default_clip(&self) -> crate::Rect {
+    pub(super) fn raster_bounds(&self) -> crate::Rect {
         #[cfg(feature = "pm-paint")]
-        if self.window.is_some() {
-            return crate::Rect::new(0, 0, i32::MAX, i32::MAX);
-        }
+        if let Some(window) = &self.window { return window.bounds(); }
+        crate::Rect::new(0, 0, self.width, self.height)
+    }
+
+    pub(super) fn is_cached_window(&self) -> bool {
+        #[cfg(feature = "pm-paint")]
+        return self.window.as_ref().is_some_and(|window| window.is_cached());
+        #[cfg(not(feature = "pm-paint"))]
+        false
+    }
+
+    pub(super) fn attribute_clip_extent(&self) -> crate::Rect {
+        if self.is_cached_window() { return self.raster_bounds(); }
         let extent = self.device_extent();
         crate::Rect::new(0, 0, extent.x, extent.y)
+    }
+
+    pub(super) fn default_clip(&self) -> crate::Rect {
+        #[cfg(feature = "pm-paint")]
+        if let Some(window) = &self.window {
+            let min = if window.is_cached() { i32::MIN } else { 0 };
+            return crate::Rect::new(min, min, i32::MAX, i32::MAX);
+        }
+        self.attribute_clip_extent()
     }
 
     pub(super) fn refresh_window(&self) -> GpiResult<()> {
@@ -942,17 +963,14 @@ impl DeviceContext<'_> {
     }
 
     pub(super) fn index(&self, point: Point) -> Option<usize> {
-        let Point { x: width, y: height } = self.raster_extent();
-        if point.x < 0 || point.y < 0 || point.x >= width || point.y >= height {
-            return None;
-        }
-        ((height - 1 - point.y) as usize).checked_mul(width as usize)?.checked_add(point.x as usize)
+        crate::bitmap::pel_index(self.raster_bounds(), point)
     }
 
     #[cfg(feature = "pm-paint")]
     fn raster_point(&self, index: usize) -> Point {
-        let Point { x: width, y: height } = self.raster_extent();
-        Point::new((index % width as usize) as i32, height - 1 - (index / width as usize) as i32)
+        let bounds = self.raster_bounds();
+        let width = (bounds.right - bounds.left) as usize;
+        Point::new(bounds.left + (index % width) as i32, bounds.top - 1 - (index / width) as i32)
     }
 
     pub(super) fn read_pel(&self, index: usize) -> GpiResult<u8> {

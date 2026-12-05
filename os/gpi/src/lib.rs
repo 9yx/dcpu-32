@@ -1163,14 +1163,14 @@ impl<'a> Gpi<'a> {
         self.state
             .clip
             .intersection(self.state.device_field)
-            .and_then(|r| r.intersection(Rect::new(0, 0, self.width(), self.height())))
+            .and_then(|r| r.intersection(self.surface.raster_bounds()))
             .unwrap_or_default()
     }
 
     pub fn clip(&self) -> Rect {
         #[cfg(feature = "pm-paint")]
         if self.surface.window.is_some() {
-            return self.state.clip.intersection(Rect::new(0, 0, self.width(), self.height())).unwrap_or_default();
+            return self.state.clip.intersection(self.surface.raster_bounds()).unwrap_or_default();
         }
         self.state.clip
     }
@@ -1179,8 +1179,7 @@ impl<'a> Gpi<'a> {
     /// surface. An empty result disables drawing until a wider clip is set.
     pub fn set_clip(&mut self, rect: Rect) -> GpiResult<()> {
         self.surface.refresh_window()?;
-        let extent = self.surface.device_extent();
-        let surface = Rect::new(0, 0, extent.x, extent.y);
+        let surface = self.surface.attribute_clip_extent();
         let bounded = rect
             .intersection(surface)
             .and_then(|rect| rect.intersection(self.state.clip))
@@ -1192,8 +1191,7 @@ impl<'a> Gpi<'a> {
     /// Replace the clip with a rectangle bounded by the surface.
     pub fn reset_clip(&mut self, rect: Rect) -> GpiResult<()> {
         self.surface.refresh_window()?;
-        let extent = self.surface.device_extent();
-        let surface = Rect::new(0, 0, extent.x, extent.y);
+        let surface = self.surface.attribute_clip_extent();
         self.state.clip = rect.intersection(surface).unwrap_or(Rect::default());
         Ok(())
     }
@@ -1264,7 +1262,7 @@ impl<'a> Gpi<'a> {
     }
 
     fn device_visible(&self, point: Point) -> bool {
-        Rect::new(0, 0, self.width(), self.height()).contains(point)
+        self.surface.raster_bounds().contains(point)
             && self.surface.window_contains(point)
             && self.state.device_field.contains(point)
             && self.state.clip.contains(point)
