@@ -202,7 +202,7 @@ struct Window {
     names: Option<WindowNames>,
     pointer_bounds: Option<[i32; 4]>,
     child_pointer_bounds: Option<[i32; 4]>,
-    modal_predecessor: Option<(u32, u32)>,
+    modal_predecessor: Option<SystemModal>,
     dialog_recovery: Option<DialogRecovery>,
 }
 
@@ -360,6 +360,20 @@ pub(crate) struct TopLevelOrder {
     pub(crate) rank: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemModal {
+    Win32(u32, u32),
+    Pm(u32, u32),
+}
+
+impl SystemModal {
+    fn identity(self) -> (u32, u32) {
+        match self {
+            Self::Win32(process, window) | Self::Pm(process, window) => (process, window),
+        }
+    }
+}
+
 pub(crate) struct SessionWindows {
     windows: [Option<Window>; MAX_WINDOWS],
     pm_data: [Option<PmWindowData>; MAX_WINDOWS],
@@ -376,7 +390,7 @@ pub(crate) struct SessionWindows {
     next: u32,
     next_sibling_order: u32,
     focus: Option<(u32, u32)>,
-    system_modal: Option<(u32, u32)>,
+    system_modal: Option<SystemModal>,
     capture: Option<(u32, u32)>,
     caret: Option<(u32, u32)>,
     caret_position: [i32; 2],
@@ -1031,6 +1045,7 @@ impl SessionWindows {
             self.windows[slot] = None;
             self.pm_data[slot] = None;
             if self.pm_focus == hwnd { self.pm_focus = 0; }
+            self.replace_lost_pm_modal();
         }
     }
 
@@ -1051,6 +1066,7 @@ impl SessionWindows {
         }
         if self.pm_focus_change.is_some_and(|change| change.queue == queue) { self.pm_focus_change = None; }
         if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
+        self.replace_lost_pm_modal();
         self.reap_pm_locks(None);
     }
 
@@ -1453,7 +1469,38 @@ impl SessionWindows {
     }
 
     pub(crate) fn system_modal(&self) -> Option<(u32, u32)> {
-        self.system_modal
+        self.system_modal.map(SystemModal::identity)
+    }
+
+    pub(crate) fn pm_system_modal(&self) -> Option<u32> {
+        match self.system_modal {
+            Some(SystemModal::Pm(_, window)) => Some(window),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_pm_system_modal(&mut self, hwnd: u32) -> Result<(), u32> {
+        self.system_modal = match hwnd {
+            0 => None,
+            1 | 2 => Some(SystemModal::Pm(dcpu32_os_abi::GRAPHICS_PID, hwnd)),
+            _ => Some(SystemModal::Pm(self.pm_entry(hwnd).ok_or(ENOENT)?.0.process, hwnd)),
+        };
+        Ok(())
+    }
+
+    fn keep_system_modal(&self, modal: SystemModal) -> bool {
+        match modal {
+            SystemModal::Win32(process, window) => self.owns(process, window),
+            SystemModal::Pm(_, window) => self.pm_exists(window),
+        }
+    }
+
+    fn replace_lost_pm_modal(&mut self) {
+        if self.pm_system_modal().is_some_and(|hwnd| !self.pm_exists(hwnd)) {
+            let next = self.pm_ordered_children(1).map(|(hwnd, _)| hwnd)
+                .find(|&hwnd| self.pm_visible(hwnd) && self.pm_enabled(hwnd)).unwrap_or_default();
+            let _ = self.set_pm_system_modal(next);
+        }
     }
 
     pub(crate) fn exchange_system_modal(
@@ -1466,17 +1513,18 @@ impl SessionWindows {
             return Err(EPERM);
         }
         let previous = self.system_modal;
+        let target = SystemModal::Win32(process, id);
         if active {
-            if previous.is_some_and(|(owner, _)| owner != process) {
+            if previous.is_some_and(|entry| entry.identity().0 != process) {
                 return Err(EBUSY);
             }
-            self.system_modal = Some((process, id));
-        } else if previous == Some((process, id)) {
+            self.system_modal = Some(target);
+        } else if previous == Some(target) {
             self.system_modal = None;
         } else {
             return Ok(None);
         }
-        Ok(previous)
+        Ok(previous.map(SystemModal::identity))
     }
 
     pub(crate) fn replace_system_modal(
@@ -1486,7 +1534,8 @@ impl SessionWindows {
         if target.is_some_and(|(process, id)| !self.owns(process, id)) {
             return Err(ENOENT);
         }
-        Ok(core::mem::replace(&mut self.system_modal, target))
+        let target = target.map(|(process, window)| SystemModal::Win32(process, window));
+        Ok(core::mem::replace(&mut self.system_modal, target).map(SystemModal::identity))
     }
 
     pub(crate) fn activate_system_modal(&mut self, process: u32, id: u32) -> Result<Option<(u32, u32)>, u32> {
@@ -1494,8 +1543,8 @@ impl SessionWindows {
             return Err(EPERM);
         }
         let previous = self.system_modal;
-        self.system_modal = previous.map(|_| (process, id));
-        Ok(previous)
+        self.system_modal = previous.map(|_| SystemModal::Win32(process, id));
+        Ok(previous.map(SystemModal::identity))
     }
 
     pub(crate) fn enter_dialog_system_modal(
@@ -1505,30 +1554,31 @@ impl SessionWindows {
             .find(|window| window.is_published() && window.process == process && window.id == id)
             .ok_or(EPERM)?;
         let previous = self.system_modal;
-        if let Some(previous) = previous.filter(|&window| window != (process, id)) {
+        let target = SystemModal::Win32(process, id);
+        if let Some(previous) = previous.filter(|&window| window != target) {
             window.modal_predecessor = Some(previous);
-            self.system_modal = Some((process, id));
+            self.system_modal = Some(target);
         }
-        Ok(previous)
+        Ok(previous.map(SystemModal::identity))
     }
 
     pub(crate) fn leave_dialog_system_modal(&mut self, process: u32, id: u32) -> Result<Option<(u32, u32)>, u32> {
         let window = self.windows.iter_mut().flatten()
             .find(|window| window.is_published() && window.process == process && window.id == id)
             .ok_or(EPERM)?;
-        let previous = window.modal_predecessor.take()
-            .filter(|&identity| identity != (process, id));
-        if self.system_modal == Some((process, id)) {
-            self.system_modal = previous.filter(|&(owner, window)| self.owns(owner, window));
+        let target = SystemModal::Win32(process, id);
+        let previous = window.modal_predecessor.take().filter(|&identity| identity != target);
+        if self.system_modal == Some(target) {
+            self.system_modal = previous.filter(|&modal| self.keep_system_modal(modal));
         }
-        self.splice_modal_predecessor((process, id), previous);
-        Ok(self.system_modal)
+        self.splice_modal_predecessor(target, previous);
+        Ok(self.system_modal())
     }
 
-    fn splice_modal_predecessor(&mut self, removed: (u32, u32), previous: Option<(u32, u32)>) {
+    fn splice_modal_predecessor(&mut self, removed: SystemModal, previous: Option<SystemModal>) {
         for window in self.windows.iter_mut().flatten() {
             if window.modal_predecessor == Some(removed) {
-                window.modal_predecessor = previous.filter(|&identity| identity != (window.process, window.id));
+                window.modal_predecessor = previous.filter(|&identity| identity != SystemModal::Win32(window.process, window.id));
             }
         }
     }
@@ -1541,7 +1591,7 @@ impl SessionWindows {
         if !self.owns(source.0, source.1) {
             return Err(EPERM);
         }
-        if self.system_modal != Some(source) {
+        if self.system_modal != Some(SystemModal::Win32(source.0, source.1)) {
             return Err(EAGAIN);
         }
         self.replace_system_modal(target)?;
@@ -1549,7 +1599,7 @@ impl SessionWindows {
     }
 
     pub(crate) fn accepts_hardware_input(&self, process: u32) -> bool {
-        self.system_modal.is_none_or(|(owner, _)| owner == process)
+        self.system_modal.is_none_or(|modal| matches!(modal, SystemModal::Win32(owner, _) if owner == process))
     }
 
     pub(crate) fn focus(&self) -> Option<(u32, u32)> {
@@ -1924,11 +1974,13 @@ impl SessionWindows {
                 child.popup_owner_visibility = None;
             }
         }
-        let previous = removed.modal_predecessor.filter(|&(owner, window)| self.owns(owner, window));
-        self.splice_modal_predecessor((process, id), previous);
-        if self.system_modal == Some((process, id)) {
+        let previous = removed.modal_predecessor.filter(|&modal| self.keep_system_modal(modal));
+        let target = SystemModal::Win32(process, id);
+        self.splice_modal_predecessor(target, previous);
+        if self.system_modal == Some(target) {
             self.system_modal = previous.or_else(|| modal_predecessor
-                .filter(|&(owner, window)| self.owns(owner, window)));
+                .filter(|&(owner, window)| self.owns(owner, window))
+                .map(|(owner, window)| SystemModal::Win32(owner, window)));
         }
         if self.focus == Some((process, id)) {
             self.focus = None;
@@ -2011,15 +2063,17 @@ impl SessionWindows {
     }
 
     fn modal_after_process_reset(
-        &self, mut current: Option<(u32, u32)>, process: u32,
-    ) -> Option<(u32, u32)> {
+        &self, mut current: Option<SystemModal>, process: u32,
+    ) -> Option<SystemModal> {
         for _ in 0..MAX_WINDOWS {
-            let (owner, id) = current?;
+            let modal = current?;
+            let (owner, id) = modal.identity();
+            if owner != process {
+                return current.filter(|&modal| self.keep_system_modal(modal));
+            }
+            if matches!(modal, SystemModal::Pm(..)) { return None; }
             let window = self.windows.iter().flatten()
                 .find(|window| window.is_published() && window.process == owner && window.id == id)?;
-            if owner != process {
-                return current;
-            }
             current = window.modal_predecessor;
         }
         None
@@ -2036,7 +2090,7 @@ impl SessionWindows {
                 *entry = None;
             }
         }
-        if self.system_modal.is_some_and(|(owner, _)| owner == process) {
+        if self.system_modal.is_some_and(|modal| matches!(modal, SystemModal::Win32(owner, _) if owner == process)) {
             self.system_modal = self.modal_after_process_reset(self.system_modal, process);
         }
         if self.focus.is_some_and(|(owner, _)| owner == process) {
@@ -2058,10 +2112,10 @@ impl SessionWindows {
                 child.parent_client_changed = false;
                 child.popup_owner_visibility = None;
             }
-            if window.process != process && window.modal_predecessor.is_some_and(|(owner, _)| owner == process) {
+            if window.process != process && window.modal_predecessor.is_some_and(|modal| modal.identity().0 == process) {
                 let previous = self.modal_after_process_reset(window.modal_predecessor, process);
                 self.windows[index].as_mut().unwrap().modal_predecessor =
-                    previous.filter(|&identity| identity != (window.process, window.id));
+                    previous.filter(|&identity| identity != SystemModal::Win32(window.process, window.id));
             }
         }
         for atom in &mut self.property_atoms {
@@ -2077,6 +2131,7 @@ impl SessionWindows {
         }
         if self.pm_focus_change.is_some_and(|change| change.process == process) { self.pm_focus_change = None; }
         if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
+        self.replace_lost_pm_modal();
         self.reap_pm_locks(Some(process));
         for state in self.windows.iter_mut().flatten().filter_map(|window| window.dialog_recovery.as_mut()) {
             if state.caller == Some(process) {

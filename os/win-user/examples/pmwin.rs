@@ -599,3 +599,15 @@ pub unsafe extern "C" fn WINSETSYSCOLORS(
 pub extern "C" fn WINQUERYSYSCOLOR(desktop: u32, index: i32, reserved: i32) -> i32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_sys_color)(desktop, index, reserved) }
 }
+
+#[link_section = ".text.os2.81"]
+#[no_mangle]
+pub extern "C" fn WINSETSYSMODALWINDOW(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_sys_modal)(thread, desktop, target) }
+}
+
+#[link_section = ".text.os2.82"]
+#[no_mangle]
+pub extern "C" fn WINQUERYSYSMODALWINDOW(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_sys_modal)(thread, desktop, lock) }
+}

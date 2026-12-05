@@ -961,6 +961,7 @@ fn check_window_state(
     check_window_enabled(&entry, thread, root, Some(child))?;
     check_window_update(&entry, thread, root, child, visible)?;
     check_window_focus(&entry, thread, child, grandchild)?;
+    check_system_modal(&entry, thread, root, child)?;
     check_pointer_position(&entry, thread)?;
     let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
@@ -1021,6 +1022,31 @@ fn check_window_state(
         || (api.peek)(thread, hab, Some(&mut message), root, paint, paint, PM_REMOVE) != 0
         || destroy(thread, root) != 1
         || show(thread, child, 1) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_system_modal(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, root: u32, child: u32,
+) -> Result<(), u32> {
+    let set: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(81, b"WINSETSYSMODALWINDOW")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(82, b"WINQUERYSYSMODALWINDOW")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    if query(thread, HWND_DESKTOP, 0) != 0
+        || set(thread, HWND_OBJECT, root) != 0
+        || set(thread, HWND_DESKTOP, child) != 1
+        || query(thread, DESKTOP_WINDOW, 1) != child
+        || count(thread, child) != 1 || lock(thread, child, 0) != child
+        || set(thread, DESKTOP_WINDOW, root) != 1
+        || set(thread, HWND_DESKTOP, u32::MAX) != 0
+        || query(thread, HWND_DESKTOP, 0) != root
+        || set(thread, HWND_DESKTOP, 0) != 1
+        || query(thread, DESKTOP_WINDOW, 0) != 0
     {
         return Err(line!());
     }

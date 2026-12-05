@@ -61,7 +61,14 @@ pub const DESKTOP_ALARM: u32 = 54;
 pub const QUERY_SYS_COLOR: u32 = 55;
 pub const SET_SYS_COLORS: u32 = 56;
 pub const SYS_COLORS_SNAPSHOT: u32 = 57;
+pub const QUERY_SYS_MODAL: u32 = 58;
+pub const SET_SYS_MODAL: u32 = 59;
 pub const WM_SYSCOLORCHANGE: u16 = 0x002b;
+pub const WM_MOUSEMOVE: u16 = 0x0070;
+pub const WM_CHAR: u16 = 0x007a;
+pub const QS_KEY: u32 = 1;
+pub const QS_MOUSEBUTTON: u32 = 2;
+pub const QS_MOUSEMOVE: u32 = 4;
 pub use crate::session_windows::settings::{SystemColorChange, SYSTEM_COLOR_BYTES, SYSTEM_COLOR_COUNT};
 pub const SET_SYS_COLORS_BYTES: usize = 16 + SYSTEM_COLOR_BYTES;
 pub const CLIPBOARD_CLOSE_ARM: u8 = 3;
@@ -244,6 +251,9 @@ impl Selection {
 #[derive(Clone, Copy, Default)]
 struct QueueStatusSeen {
     post: u64,
+    key: u64,
+    button: u64,
+    motion: u64,
     paint: u64,
     send: u32,
     time: Option<u64>,
@@ -320,6 +330,7 @@ impl Reply {
 #[derive(Clone, Copy)]
 struct Queued {
     handle: u32,
+    source: u32,
     sequence: u64,
     message: Message,
 }
@@ -575,18 +586,36 @@ impl Queues {
         let (handle, window) = target.unwrap_or((u32::from_le_bytes(*handle), 0));
         let id = u32::from_le_bytes(*id);
         if id > u16::MAX as u32 { return Err(EINVAL); }
+        self.append_message(handle, QS_POSTMSG, Message {
+            window, id, first: u32::from_le_bytes(*first), second: u32::from_le_bytes(*second), time, x, y,
+        })?;
+        Ok(bytes.len())
+    }
+
+    pub(crate) fn post_input(&mut self, handle: u32, message: Message) -> Result<(), u32> {
+        let source = match message.id {
+            id if id == u32::from(WM_CHAR) => QS_KEY,
+            id if id == u32::from(WM_MOUSEMOVE) => QS_MOUSEMOVE,
+            _ => QS_MOUSEBUTTON,
+        };
+        self.append_message(handle, source, message)
+    }
+
+    pub(crate) fn retain_input(&mut self, keep: impl Fn(u32) -> bool) {
+        self.retain_messages(|record| record.source == QS_POSTMSG || keep(record.message.window));
+    }
+
+    fn append_message(&mut self, handle: u32, source: u32, message: Message) -> Result<(), u32> {
         let queue = self.queues[self.index(handle).map_err(|_| ENOENT)?].ok_or(ENOENT)?;
         if queue.thread == 0 || queue.handle_pending { return Err(ENOENT); }
         if self.messages[..self.len].iter().flatten().filter(|record| record.handle == handle).count() == queue.capacity {
             return Err(EAGAIN);
         }
         let sequence = self.last_sequence.checked_add(1).ok_or(ENOSPC)?;
-        self.messages[self.len] = Some(Queued { handle, sequence, message: Message {
-            window, id, first: u32::from_le_bytes(*first), second: u32::from_le_bytes(*second), time, x, y,
-        } });
+        self.messages[self.len] = Some(Queued { handle, source, sequence, message });
         self.len += 1;
         self.last_sequence = sequence;
-        Ok(bytes.len())
+        Ok(())
     }
 
     fn matching(&self, queue: Queue, selection: Selection, in_window: impl Fn(u32, u32) -> bool) -> Option<usize> {
@@ -612,15 +641,19 @@ impl Queues {
     pub fn queue_status(&mut self, handle: u32, now: u64, paint: u64, send: u32) -> Result<u32, u32> {
         self.owner_for_window_request(handle)?;
         let slot = self.index(handle)?;
-        let post = self.messages[..self.len].iter().flatten()
-            .filter(|message| message.handle == handle).map(|message| message.sequence).max().unwrap_or_default();
+        let newest = |source| self.messages[..self.len].iter().flatten()
+            .filter(|message| message.handle == handle && message.source == source)
+            .map(|message| message.sequence).max().unwrap_or_default();
+        let [post, key, button, motion] = [QS_POSTMSG, QS_KEY, QS_MOUSEBUTTON, QS_MOUSEMOVE].map(newest);
         let timer = self.timers.iter().flatten().filter(|timer| timer.queue == handle && timer.due <= now)
             .map(|timer| timer.due).max();
         let seen = &mut self.queues[slot].as_mut().unwrap().status_seen;
         let mut current = 0;
         let mut added = 0;
         for (flag, newest, previous) in [
-            (QS_POSTMSG, post, seen.post), (QS_PAINT, paint, seen.paint), (QS_SENDMSG, u64::from(send), u64::from(seen.send)),
+            (QS_POSTMSG, post, seen.post), (QS_KEY, key, seen.key), (QS_MOUSEBUTTON, button, seen.button),
+            (QS_MOUSEMOVE, motion, seen.motion), (QS_PAINT, paint, seen.paint),
+            (QS_SENDMSG, u64::from(send), u64::from(seen.send)),
         ] {
             if newest != 0 { current |= flag; }
             if newest > previous { added |= flag; }
@@ -630,6 +663,9 @@ impl Queues {
             if seen.time.is_none_or(|time| due > time) { added |= QS_TIMER; }
         }
         seen.post = seen.post.max(post);
+        seen.key = seen.key.max(key);
+        seen.button = seen.button.max(button);
+        seen.motion = seen.motion.max(motion);
         seen.paint = seen.paint.max(paint);
         seen.send = seen.send.max(send);
         seen.time = Some(now);

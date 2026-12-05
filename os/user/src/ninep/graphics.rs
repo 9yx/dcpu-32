@@ -33,7 +33,7 @@ use crate::{
         USER_VIEWER_SEND_BYTES, USER_WINDOW_RELEASE,
         USER_WINDOW_RELEASE_BYTES, USER_MODAL_WINDOW_RELEASE_BYTES, USER_WINDOW_TEXT_BYTES,
     },
-    session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
+    session_input::{pm_key_params, PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
     session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, settings::{SystemColors, SystemValues}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, PM_HWND, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
@@ -513,6 +513,36 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     _ => {}
                 }
             }
+            let modal = self.windows.pm_system_modal();
+            if let Some(was_down) = previous_key_down {
+                let focus = self.windows.pm_focus();
+                let target = modal.map(|root| {
+                    if self.windows.pm_in_subtree(root, focus)
+                        && self.windows.pm_visible(focus) && self.windows.pm_enabled(focus)
+                    {
+                        focus
+                    } else {
+                        root
+                    }
+                }).or_else(|| {
+                    (self.windows.system_modal().is_none() && self.windows.focus().is_none()
+                        && self.windows.pm_visible(focus) && self.windows.pm_enabled(focus)).then_some(focus)
+                });
+                if let Some(window) = target {
+                    if self.windows.pm_queue(window).is_some() {
+                        let time_us = (self.message_clock)()?;
+                        let bios = self.physical_keyboard.bios_flags();
+                        let mods = self.pm_input_modifiers()
+                            | (modifiers as u16 & 1) << 3 | (modifiers as u16 & 2) << 3;
+                        let (first, second) = pm_key_params(virtual_key, scan, mods, bios & 0x40 != 0, was_down);
+                        self.post_pm_input(window, pm_queue::WM_CHAR, first, second, time_us)?;
+                    }
+                    return Ok(());
+                }
+            }
+            if modal.is_some() {
+                return Ok(());
+            }
             if let Some((process, window)) = self.windows.focus()
                 .filter(|&(process, _)| self.windows.accepts_hardware_input(process))
                 .or_else(|| self.windows.system_modal())
@@ -545,6 +575,26 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn route_pointer(&mut self, action: u8, time_us: u64, physical: bool) -> Result<(), u32> {
         let [x, y] = self.pointer;
+        if let Some(modal) = self.windows.pm_system_modal() {
+            if physical {
+                let height = HGC_HEIGHT as i32;
+                let screen = [x, height - 1 - y];
+                let window = self.windows.pm_window_from_point(1, screen, true, [HGC_WIDTH as i32, height])
+                    .filter(|&hit| self.windows.pm_in_subtree(modal, hit) && self.windows.pm_enabled(hit))
+                    .unwrap_or(modal);
+                if let Some([dx, dy]) = self.windows.pm_map_offset(1, window) {
+                    let first = u32::from((screen[0] + dx) as u16) | (u32::from((screen[1] + dy) as u16) << 16);
+                    let ids = if self.mouse_button_swap != 0 {
+                        [0x70, 0x74, 0x75, 0x71, 0x72, 0x77, 0x78]
+                    } else {
+                        [0x70, 0x71, 0x72, 0x74, 0x75, 0x77, 0x78]
+                    };
+                    let second = u32::from(self.pm_input_modifiers()) << 16;
+                    self.post_pm_input(window, ids[usize::from(action)], first, second, time_us)?;
+                }
+            }
+            return Ok(());
+        }
         if let Some((process, target, target_subtree)) = self.pointer_receiver(x, y, NO_POINTER_ATTEMPTS) {
             self.push_device_input(SessionInput::Pointer(SessionPointer {
                 process, capture: 0, target, target_subtree, x: x as u16, y: y as u16,
@@ -553,6 +603,30 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             }), physical)?;
         }
         Ok(())
+    }
+
+    fn pm_input_modifiers(&self) -> u16 {
+        let bios = self.physical_keyboard.bios_flags();
+        (u16::from(bios & 3 != 0) << 3) | (u16::from(bios & 0x0c) << 2)
+    }
+
+    fn post_pm_input(&mut self, window: u32, id: u16, first: u32, second: u32, time_us: u64) -> Result<(), u32> {
+        let Some(queue) = self.windows.pm_queue(window) else { return Ok(()); };
+        let [x, y] = self.pointer;
+        let message = pm_queue::Message {
+            window, id: u32::from(id), first, second, time: (time_us / 1_000) as u32,
+            x, y: HGC_HEIGHT as i32 - 1 - y,
+        };
+        match self.pm_queues.post_input(queue, message) {
+            Err(EAGAIN) => {
+                if let Some(speaker) = self.speaker {
+                    let [first, second] = OEM_MESSAGE_BEEP;
+                    let _ = speaker(first, second);
+                }
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn push_device_input(&mut self, input: SessionInput, physical: bool) -> Result<(), u32> {
@@ -1304,6 +1378,25 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.query_process(queue)?;
                     let owner = self.pm_clipboard_window(window)?;
                     self.clipboard.as_mut().ok_or(ENOENT)?.set_pm_owner(owner)?;
+                    self.pm_queues.set_reply(queue, 1);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_SYS_MODAL && window == 1 && u32::from_le_bytes(range) <= 1 {
+                    let process = self.pm_queues.query_process(queue)?;
+                    let modal = self.windows.pm_system_modal().unwrap_or_default();
+                    if modal != 0 && range[0] != 0 { self.lock_pm_window(process, modal, true)?; }
+                    self.pm_queues.set_reply(queue, modal);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::SET_SYS_MODAL && window == 1 {
+                    self.pm_queues.query_process(queue)?;
+                    let target = u32::from_le_bytes(range);
+                    if Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) { return Err(EBUSY); }
+                    self.windows.set_pm_system_modal(target)?;
+                    if target != 0 {
+                        self.input.retain(|_, offered| offered);
+                        self.pm_queues.retain_input(|window| self.windows.pm_in_subtree(target, window));
+                    }
                     self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
@@ -3587,6 +3680,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             };
             if let Some(owner) = next_owner {
                 self.input.retain(|input, offered| offered || input.process() == owner);
+                self.pm_queues.retain_input(|window| self.windows.pm_system_modal()
+                    .is_some_and(|modal| self.windows.pm_in_subtree(modal, window)));
             }
             *reply = ExchangeReply::Ready { values: previous.unwrap_or_default(), request_bytes: bytes.len() as u32 };
             return Ok(bytes.len());
@@ -4757,6 +4852,92 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_system_modal_routes_device_input_to_its_subtree() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut open_queue = |process, thread| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(thread, 8)).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            (fd, u32::from_le_bytes(field))
+        };
+        let (modal_fd, modal_queue) = open_queue(30, 2);
+        let (other_fd, other_queue) = open_queue(40, 3);
+        let mut create = |fd, parent, x| {
+            export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent)).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            let hwnd = u32::from_le_bytes(field);
+            let mut position = [0; 32];
+            crate::sysmem::encode(&mut position, &[1, pm_queue::POSITION_WINDOW, hwnd, x, 0, 8, 8, 3]);
+            export.write(fd, 0, &position).unwrap();
+            export.windows.validate_pm(hwnd, true).unwrap();
+            hwnd
+        };
+        let modal = create(modal_fd, 1, 0);
+        let child = create(modal_fd, modal, 2);
+        let other = create(other_fd, 1, 20);
+
+        export.windows.begin_pm_focus(40, other_queue, other).unwrap();
+        export.windows.commit_pm_focus(other_queue, other).unwrap();
+        export.windows.end_pm_focus(other_queue).unwrap();
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        let other_post = pm_queue::post_window(other, 0x1000, 11, 12);
+        let post = export.open_io(GraphicsNode::PmQueue, O_WRONLY, 40).unwrap();
+        export.write(post, 0, &other_post).unwrap();
+        export.close(post);
+        let set = pm_queue::window_relation(pm_queue::SET_SYS_MODAL, 1, modal);
+        assert_eq!(export.write(modal_fd, 0, &set), Ok(set.len()));
+        let mut field = [0; 4];
+        assert_eq!(export.read(modal_fd, 0, &mut field), Ok(4));
+        assert_eq!(u32::from_le_bytes(field), 1);
+        let query = pm_queue::window_relation(pm_queue::QUERY_SYS_MODAL, 1, 1);
+        export.write(other_fd, 0, &query).unwrap();
+        export.read(other_fd, 0, &mut field).unwrap();
+        assert_eq!(u32::from_le_bytes(field), modal);
+        export.lock_pm_window(40, modal, false).unwrap();
+        assert!(export.windows.pm_enabled(other));
+
+        export.enqueue_hardware_key(u32::from(b'B'), 0x30, 0).unwrap();
+        export.windows.begin_pm_focus(30, modal_queue, child).unwrap();
+        export.windows.commit_pm_focus(modal_queue, child).unwrap();
+        export.windows.end_pm_focus(modal_queue).unwrap();
+        export.enqueue_hardware_key(u32::from(b'C'), 0x2e, 1).unwrap();
+        export.enqueue_hardware_pointer(3, HGC_HEIGHT as u16 - 2, 1, 1).unwrap();
+        export.enqueue_hardware_pointer(21, HGC_HEIGHT as u16 - 2, 2, 0).unwrap();
+        let mask = pm_queue::QS_KEY | pm_queue::QS_MOUSEBUTTON;
+        assert_eq!(export.pm_queues.queue_status(modal_queue, 42_000, 0, 0), Ok((mask << 16) | mask));
+        let status = 0x0020;
+        assert_eq!(export.pm_queues.queue_status(other_queue, 42_000, 0, 0), Ok((status << 16) | status));
+
+        let mut read = |fd, first, last| {
+            let select = pm_queue::select(first, last, pm_queue::GET);
+            export.write(fd, 0, &select).unwrap();
+            let mut record = [0; pm_queue::MESSAGE_BYTES];
+            export.read(fd, 0, &mut record).map(|_| pm_queue::Message::from_bytes(record))
+        };
+        let key = read(modal_fd, 0x7a, 0x7a).unwrap();
+        assert_eq!((key.window, key.first, key.second, key.time), (modal, 0x3001_0005, u32::from(b'b'), 42));
+        let key = read(modal_fd, 0x7a, 0x7a).unwrap();
+        assert_eq!((key.window, key.first, key.second), (child, 0x2e01_000d, u32::from(b'C')));
+        let pointer = read(modal_fd, 0x70, 0x79).unwrap();
+        assert_eq!((pointer.window, pointer.id, pointer.first, pointer.x, pointer.y), (child, 0x71, 0x0001_0001, 3, 1));
+        let pointer = read(modal_fd, 0x70, 0x79).unwrap();
+        assert_eq!((pointer.window, pointer.id, pointer.first), (modal, 0x72, 0x0001_0015));
+        assert_eq!(read(other_fd, 0x70, 0x7a), Err(EAGAIN));
+        assert_eq!(read(other_fd, 0x1000, 0x1000).unwrap().first, 11);
+
+        export.close(modal_fd);
+        assert_eq!(export.windows.pm_system_modal(), Some(other));
+        export.close(other_fd);
+        assert_eq!(export.windows.pm_system_modal(), None);
     }
 
     #[test]

@@ -133,6 +133,56 @@ impl SessionKey {
     }
 }
 
+pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was_down: bool) -> (u32, u32) {
+    const KC_CHAR: u16 = 1;
+    const KC_VIRTUALKEY: u16 = 2;
+    const KC_SCANCODE: u16 = 4;
+    const KC_SHIFT: u16 = 8;
+    const KC_CTRL: u16 = 16;
+    const KC_ALT: u16 = 32;
+    const KC_KEYUP: u16 = 64;
+    const KC_PREVDOWN: u16 = 128;
+
+    let shift = modifiers & KC_SHIFT != 0;
+    let virtual_key = match key {
+        0x08 => 0x05,
+        0x09 if shift => 0x07,
+        0x09 => 0x06,
+        0x0d => 0x08,
+        0x10..=0x12 => key - 7,
+        0x13 => 0x0d,
+        0x14 => 0x0e,
+        0x1b => 0x0f,
+        0x20..=0x28 => key - 0x10,
+        0x2d..=0x2e => key - 0x13,
+        0x70..=0x87 => key - 0x50,
+        0x90 => 0x1d,
+        0x91 => 0x1c,
+        _ => 0,
+    };
+    let character = if modifiers & (KC_CTRL | KC_ALT) != 0 {
+        0
+    } else {
+        match key {
+            0x41..=0x5a if shift ^ caps => key as u8,
+            0x41..=0x5a => key as u8 + 32,
+            0x30..=0x39 if shift => b")!@#$%^&*("[(key - 0x30) as usize],
+            0x30..=0x39 | 0x08 | 0x09 | 0x0d | 0x1b | 0x20 => key as u8,
+            0xba..=0xc0 if shift => b":+<_>?~"[(key - 0xba) as usize],
+            0xba..=0xc0 => b";=,-./`"[(key - 0xba) as usize],
+            0xdb..=0xde if shift => [b'{', b'|', b'}', b'"'][(key - 0xdb) as usize],
+            0xdb..=0xde => [b'[', b'\\', b']', 39][(key - 0xdb) as usize],
+            _ => 0,
+        }
+    };
+    let flags = modifiers | KC_SCANCODE
+        | u16::from(character != 0) * KC_CHAR
+        | u16::from(virtual_key != 0) * KC_VIRTUALKEY
+        | u16::from(scan & 0x80 != 0) * KC_KEYUP
+        | u16::from(was_down) * KC_PREVDOWN;
+    ((scan & 0x7f) << 24 | 1 << 16 | u32::from(flags), virtual_key << 16 | u32::from(character))
+}
+
 pub const USER_INPUT_PATH: &[u8] = b"/dev/userinput";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
