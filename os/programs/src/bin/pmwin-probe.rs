@@ -103,6 +103,25 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
             0
         }
+        dcpu32_win_user::pmwin::WM_SETWINDOWPARAMS if first != 0 && second == 0 => {
+            use dcpu32_win_user::pmwin::{WindowParams, WPM_TEXT};
+            let params = unsafe { &*(first as *const WindowParams) };
+            if params.status != WPM_TEXT || params.text_length != 0 || hwnd == PARENT_WINDOW.load(Relaxed) {
+                return 0;
+            }
+            if params.text.is_null() { return 1; }
+            let value = unsafe { core::ffi::CStr::from_ptr(params.text.cast()) }.to_bytes();
+            usize::from(value == b"native caption" || value.len() == 4101 && value.iter().all(|&byte| byte == b'Z'))
+        }
+        dcpu32_win_user::pmwin::WM_QUERYWINDOWPARAMS if first != 0 && second == 0 => {
+            use dcpu32_win_user::pmwin::{WindowParams, WPM_CCHTEXT};
+            let params = unsafe { &mut *(first as *mut WindowParams) };
+            if params.status != WPM_CCHTEXT || !params.text.is_null() || params.text_length != 0 {
+                return 0;
+            }
+            params.text_length = 42;
+            usize::from(hwnd != PARENT_WINDOW.load(Relaxed))
+        }
         0x0409 if first == 19 && second == 31 => {
             BROADCAST_COUNT.fetch_add(1, Relaxed);
             0
@@ -725,6 +744,16 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let rejected = REJECTED_WINDOW.load(Relaxed);
     expect!(rejected != 0 && post_window(&mut thread, rejected, 0x481, 8, 9) == 0);
     expect!(TRACE.load(Relaxed) == 0x12121);
+    let text_length: extern "C" fn(&mut Thread<'_>, u32) -> i16 =
+        unsafe { core::mem::transmute(entry(18, b"WINQUERYWINDOWTEXTLENGTH")?) };
+    expect!(text_length(&mut thread, hwnd) == 42);
+    expect!(text_length(&mut thread, parent) == 0);
+    expect!(text_length(&mut thread, 0) == 0);
+    let set_text: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    expect!(unsafe { set_text(&mut thread, hwnd, c"native caption".as_ptr().cast()) } == 1);
+    expect!(unsafe { set_text(&mut thread, parent, c"native caption".as_ptr().cast()) } == 0);
+    expect!(unsafe { set_text(&mut thread, hwnd, core::ptr::null()) } == 1);
 
     check_clipboard_data(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_viewer = check_clipboard_viewer(&entry, &mut thread, anchor, hwnd)?;
@@ -739,6 +768,10 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let mut unused = [];
         let mut sender = Thread::new(&mut unused);
         let unbound = post_window(&mut sender, 0, 0x481, 8, 9) == 0;
+        let queried = text_length(&mut sender, hwnd) == 42 && text_length(&mut sender, parent) == 0;
+        let mut caption = [b'Z'; 4102];
+        caption[4101] = 0;
+        let set_text = unsafe { set_text(&mut sender, hwnd, caption.as_ptr()) } == 1;
         let hab = initialize(&mut sender, 0);
         let hmq = create(&mut sender, hab, 1);
         let isolated = hmq != 0 && create_hwnd(&mut sender, HWND_OBJECT, 13) == 0
@@ -746,7 +779,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
             && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
         let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
-        dcpu32_user::exit(i32::from(!(unbound && isolated && toggled && posted)));
+        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && isolated && toggled && posted)));
     }
     expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
     expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);

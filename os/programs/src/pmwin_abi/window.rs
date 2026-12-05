@@ -434,6 +434,119 @@ pub(super) unsafe extern "C" fn query_class_info(
     1
 }
 
+/// The non-null text pointer must address a readable NUL-terminated string.
+pub(super) unsafe extern "C" fn set_window_text(thread: &mut Thread<'_>, hwnd: u32, text: *const u8) -> u32 {
+    let hwnd = session_window(hwnd);
+    let bytes = if text.is_null() {
+        &[][..]
+    } else {
+        unsafe { core::ffi::CStr::from_ptr(text.cast()) }.to_bytes()
+    };
+    let Ok(length) = u16::try_from(bytes.len()) else { return 0; };
+    if thread.window_proc(hwnd).is_some() {
+        return set_text_params(thread, hwnd, text.cast_mut(), false);
+    }
+    let queue = queue_descriptor(thread);
+    let length = if text.is_null() { wire::NULL_WINDOW_TEXT } else { u32::from(length) };
+    let request = wire::window_text_request(wire::SET_WINDOW_TEXT, hwnd, queue.map_or(0, |(id, _)| id), length);
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(fd, &request)
+        .and_then(|()| write_text_bytes(fd, bytes))
+        .and_then(|()| super::await_send(thread, queue, fd));
+    let _ = close(fd);
+    result.unwrap_or_default()
+}
+
+fn write_text_bytes(fd: i32, bytes: &[u8]) -> Result<(), u32> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let end = (written + wire::TEXT_CHUNK_BYTES).min(bytes.len());
+        match dcpu32_user::write(fd, &bytes[written..end]) {
+            Ok(count) if (1..=end - written).contains(&count) => written += count,
+            Ok(_) => return Err(dcpu32_user::EIO),
+            Err(EINTR) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn receive_set_text(thread: &mut Thread<'_>, hwnd: u32, fd: i32, token: u32, length: u32) -> u32 {
+    if length == wire::NULL_WINDOW_TEXT {
+        return set_text_params(thread, hwnd, core::ptr::null_mut(), true);
+    }
+    let Ok(length) = u16::try_from(length) else { return 0; };
+    let Ok(mut buffer) = text_buffer(usize::from(length) + 1) else { return 0; };
+    if read_text_bytes(fd, token, &mut buffer[..usize::from(length)]).is_err() { return 0; }
+    set_text_params(thread, hwnd, buffer.as_mut_ptr(), true)
+}
+
+fn text_buffer(mut length: usize) -> Result<dcpu32_user::allocator::Buffer<u8>, u32> {
+    let mut buffer = dcpu32_user::allocator::Buffer::new();
+    let zeros = [0; 128];
+    while length != 0 {
+        let count = length.min(zeros.len());
+        buffer.extend(&zeros[..count])?;
+        length -= count;
+    }
+    Ok(buffer)
+}
+
+fn read_text_bytes(fd: i32, token: u32, bytes: &mut [u8]) -> Result<(), u32> {
+    for (index, chunk) in bytes.chunks_mut(wire::TEXT_CHUNK_BYTES).enumerate() {
+        let offset = (index * wire::TEXT_CHUNK_BYTES) as u32;
+        let request = wire::window_text_request(wire::READ_WINDOW_TEXT_CHUNK, offset, token, chunk.len() as u32);
+        write_record(fd, &request)?;
+        loop {
+            match read(fd, chunk) {
+                Ok(count) if count == chunk.len() => break,
+                Err(EINTR) => (),
+                Err(error) => return Err(error),
+                _ => return Err(dcpu32_user::EIO),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_text_params(thread: &mut Thread<'_>, hwnd: u32, text: *mut u8, sent: bool) -> u32 {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_SETWINDOWPARAMS, WPM_TEXT};
+    let mut params = WindowParams { status: WPM_TEXT, text, ..WindowParams::default() };
+    let parameter = &mut params as *mut WindowParams as usize;
+    let result = if sent {
+        thread.dispatch_sent(hwnd, WM_SETWINDOWPARAMS, parameter, 0)
+    } else {
+        thread.window_proc(hwnd).map_or(0, |proc| proc(thread, hwnd, WM_SETWINDOWPARAMS, parameter, 0))
+    };
+    u32::from(result != 0)
+}
+
+pub(super) extern "C" fn query_window_text_length(thread: &mut Thread<'_>, hwnd: u32) -> i16 {
+    let hwnd = session_window(hwnd);
+    if thread.window_proc(hwnd).is_some() {
+        return query_text_length(thread, hwnd, false) as i16;
+    }
+    let queue = queue_descriptor(thread);
+    let request = wire::window_relation(wire::QUERY_WINDOW_TEXT_LENGTH, hwnd, queue.map_or(0, |(id, _)| id));
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(fd, &request).and_then(|()| super::await_send(thread, queue, fd));
+    let _ = close(fd);
+    result.unwrap_or_default() as i16
+}
+
+pub(super) fn query_text_length(thread: &mut Thread<'_>, hwnd: u32, sent: bool) -> u16 {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_QUERYWINDOWPARAMS, WPM_CCHTEXT};
+
+    let mut params = WindowParams { status: WPM_CCHTEXT, ..WindowParams::default() };
+    let parameter = &mut params as *mut WindowParams as usize;
+    let result = if sent {
+        thread.dispatch_sent(hwnd, WM_QUERYWINDOWPARAMS, parameter, 0)
+    } else {
+        thread.window_proc(hwnd).map_or(0, |proc| proc(thread, hwnd, WM_QUERYWINDOWPARAMS, parameter, 0))
+    };
+    if result != 0 { params.text_length } else { 0 }
+}
+
 pub(super) extern "C" fn register_window_destroy(thread: &Thread<'_>, hwnd: u32, register: u32) -> u32 {
     let request = wire::window_relation(wire::REGISTER_WINDOW_DESTROY, session_window(hwnd), u32::from(register != 0));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

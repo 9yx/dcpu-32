@@ -72,6 +72,15 @@ pub const SET_KEY_STATE_TABLE: u32 = 65;
 pub const REGISTER_WINDOW_DESTROY: u32 = 66;
 pub const SEND_WINDOW_DESTROYING: u32 = 67;
 pub const BROADCAST: u32 = 68;
+pub const QUERY_WINDOW_TEXT_LENGTH: u32 = 69;
+pub const SET_WINDOW_TEXT: u32 = 70;
+pub const TEXT_REQUEST_BYTES: usize = 16;
+pub const READ_WINDOW_TEXT_CHUNK: u32 = 71;
+pub const TEXT_CHUNK_BYTES: usize = 2048;
+pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
+// Only the graphics service can send an internal notification with this identifier.
+pub const PM_QUERY_TEXT_LENGTH: u32 = 0x0001_0001;
+pub const PM_SET_WINDOW_TEXT: u32 = 0x0001_0002;
 pub const BMSG_SEND: u32 = 1;
 pub const BMSG_POSTQUEUE: u32 = 2;
 pub const BMSG_DESCENDANTS: u32 = 4;
@@ -139,6 +148,13 @@ pub fn window_request_with_value(first: u16, last: u16, operation: u32, window: 
     out[..12].copy_from_slice(&window_request(first, last, operation, window));
     out[12..].copy_from_slice(&value.to_le_bytes());
     out
+}
+
+pub fn window_text_request(operation: u32, window: u32, source: u32, length: u32) -> [u8; TEXT_REQUEST_BYTES] {
+    let mut request = [0; TEXT_REQUEST_BYTES];
+    request[..12].copy_from_slice(&window_relation(operation, window, source));
+    request[12..].copy_from_slice(&length.to_le_bytes());
+    request
 }
 
 pub fn window_relation(operation: u32, window: u32, related: u32) -> [u8; 12] {
@@ -313,6 +329,7 @@ enum Reply {
 pub(super) enum WindowReply {
     ChildIds { parent: u32, first: u16, last: u16 },
     ClassName(u32),
+    WindowTextChunk { token: u32, offset: usize, length: usize },
 }
 
 impl Reply {
@@ -323,6 +340,7 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
+            Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
             Self::KeyStateTable => KEY_STATE_BYTES,
         }

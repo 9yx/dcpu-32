@@ -657,3 +657,17 @@ pub extern "C" fn WINBROADCASTMSG(
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.broadcast_message)(thread, parent, id, first, second, flags) }
 }
+
+#[link_section = ".text.os2.18"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWTEXTLENGTH(thread: &mut Thread<'_>, hwnd: u32) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_text_length)(thread, hwnd) }
+}
+
+/// # Safety
+/// A non-null text pointer must address a readable NUL-terminated string.
+#[link_section = ".text.os2.16"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETWINDOWTEXT(thread: &mut Thread<'_>, hwnd: u32, text: *const u8) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_window_text)(thread, hwnd, text) }
+}

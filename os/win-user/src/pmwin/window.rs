@@ -36,6 +36,25 @@ pub const SWP_RESTORE: u32 = 0x1000;
 
 pub type WindowProc = extern "C" fn(&mut Thread<'_>, u32, u32, usize, usize) -> usize;
 
+pub const WM_SETWINDOWPARAMS: u32 = 0x000a;
+pub const WM_QUERYWINDOWPARAMS: u32 = 0x000b;
+pub const WPM_TEXT: u16 = 0x0001;
+pub const WPM_CCHTEXT: u16 = 0x0008;
+
+/// Native WNDPARAMS for setting or querying parameters in a window procedure.
+#[repr(C)]
+#[derive(Default)]
+pub struct WindowParams {
+    pub status: u16,
+    pub text_length: u16,
+    pub text: *mut u8,
+    pub presentation_bytes: u16,
+    pub presentation: *mut c_void,
+    pub control_bytes: u16,
+    pub control: *mut c_void,
+}
+
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ClassInfo {

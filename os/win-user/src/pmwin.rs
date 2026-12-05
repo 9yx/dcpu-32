@@ -312,6 +312,8 @@ pub struct QueueApi {
     pub create_window: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32,
     pub destroy_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub register_window_destroy: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_window_text_length: extern "C" fn(&mut Thread<'_>, u32) -> i16,
+    pub set_window_text: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32,
     pub broadcast_message: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, u16) -> u32,
     pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,

@@ -32,6 +32,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     create_window: window::create_window,
     destroy_window: window::destroy_window,
     register_window_destroy: window::register_window_destroy,
+    query_window_text_length: window::query_window_text_length,
+    set_window_text: window::set_window_text,
     broadcast_message,
     dispatch_message: window::dispatch_message,
     query_window_pos: window::query_window_pos,
@@ -258,10 +260,16 @@ extern "C" fn in_send_message(thread: &Thread<'_>, _anchor: u32) -> u32 {
 fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
     let [token, hwnd, id, first, second] = bytes.as_chunks::<4>().0 else { unreachable!() };
     let hwnd = u32::from_le_bytes(*hwnd);
-    let result = thread.dispatch_sent(hwnd, u32::from_le_bytes(*id), u32::from_le_bytes(*first) as usize,
-        u32::from_le_bytes(*second) as usize);
+    let token = u32::from_le_bytes(*token);
+    let id = u32::from_le_bytes(*id);
+    let first = u32::from_le_bytes(*first);
+    let result = match id {
+        wire::PM_QUERY_TEXT_LENGTH => u32::from(window::query_text_length(thread, hwnd, true)),
+        wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
+        _ => thread.dispatch_sent(hwnd, id, first as usize, u32::from_le_bytes(*second) as usize) as u32,
+    };
     if window::queue_descriptor(thread) == Some(queue) {
-        let _ = write_record(queue.1, &wire::sent_reply(u32::from_le_bytes(*token), result as u32));
+        let _ = write_record(queue.1, &wire::sent_reply(token, result));
     }
 }
 

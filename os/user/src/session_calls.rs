@@ -403,6 +403,17 @@ impl<'a> SessionCalls<'a> {
         Ok((call.token, call.message.header))
     }
 
+    pub(crate) fn pm_delivered_slot(&self, queue: u32, token: u32, message: u32) -> Result<usize, u32> {
+        let (index, call) = self.senders.iter().enumerate().find_map(|(index, sender)| {
+            let call = sender.as_ref()?.invocation?;
+            (call.token == token && call.message.header.id == message).then_some((index, call))
+        }).ok_or(ENOENT)?;
+        if call.pm.is_none_or(|route| route.target != queue) || !matches!(call.state, State::Delivered) {
+            return Err(EPERM);
+        }
+        Ok(index)
+    }
+
     pub(crate) fn reply_pm(&mut self, queue: u32, token: u32, result: i32) -> Result<(), u32> {
         let call = self.senders.iter_mut().flatten().filter_map(|sender| sender.invocation.as_mut())
             .find(|call| call.token == token && call.pm.is_some()).ok_or(ENOENT)?;
