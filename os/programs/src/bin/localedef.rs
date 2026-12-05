@@ -7,6 +7,8 @@ extern crate alloc;
 mod atomic_file;
 #[path = "localedef/charmap.rs"]
 mod charmap_file;
+#[path = "localedef/ctype_source.rs"]
+mod ctype_source;
 #[path = "localedef/source.rs"]
 mod source;
 
@@ -19,7 +21,7 @@ use dcpu32_user::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
         TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
-        write_width_record,
+        write_width_record, classes::write_class_record,
     },
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
@@ -86,18 +88,23 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let records = match source::parse(&data, symbols).and_then(|definitions| {
+    let records = match source::parse(&data, symbols, codeset).and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
+        let mut width_buffer = [0; RECORD_MAX];
+        let widths = if let Some(widths) = widths {
+            let entries = widths.entries.iter().map(|(&ch, &width)| (ch, width));
+            write_width_record(codeset, widths.default, entries, &mut width_buffer)
+                .ok_or(b"invalid or oversized character widths".as_slice())?
+        } else {
+            &[]
+        };
         let mut records = Vec::new();
         for definition in definitions {
-            let (category, bytes) = compile(definition, codeset, &mut buffer)?;
+            let (category, bytes) = compile(definition, codeset, widths, &mut buffer)?;
             records.push((category, bytes.to_vec()));
         }
-        if let Some(widths) = widths {
-            let entries = widths.entries.iter().map(|(&ch, &width)| (ch, width));
-            let record = write_width_record(codeset, widths.default, entries, &mut buffer)
-                .ok_or(b"invalid or oversized character widths".as_slice())?;
-            records.push((CTYPE_CATEGORY, record.to_vec()));
+        if !widths.is_empty() && !records.iter().any(|(category, _)| *category == CTYPE_CATEGORY) {
+            records.push((CTYPE_CATEGORY, widths.to_vec()));
         }
         Ok(records)
     }) {
@@ -116,11 +123,16 @@ fn run(start: &Startup<'_>) -> i32 {
     0
 }
 
-fn compile(
-    definition: source::Definition, codeset: LocaleCodeset, output: &mut [u8],
-) -> Result<(&'static [u8], &[u8]), &'static [u8]> {
+fn compile<'a>(
+    definition: source::Definition, codeset: LocaleCodeset, widths: &[u8], output: &'a mut [u8],
+) -> Result<(&'static [u8], &'a [u8]), &'static [u8]> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
+        source::Definition::Ctype(classes) => {
+            let record = write_class_record(codeset, widths, classes.into_iter(), output)
+                .ok_or(b"invalid or oversized character classifications".as_slice())?;
+            Ok((CTYPE_CATEGORY, record))
+        }
         source::Definition::Messages(yes, no) => {
             let mut yes_bytes = [MaybeUninit::uninit(); RECORD_MAX];
             let mut no_bytes = [MaybeUninit::uninit(); RECORD_MAX];

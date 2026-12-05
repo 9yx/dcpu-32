@@ -5,7 +5,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::encoding::Charmap;
-use crate::locale_data::{self, Messages, WidthRecord};
+use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}};
 use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
@@ -43,13 +43,14 @@ pub struct Locale {
 
 pub const LC_GLOBAL_LOCALE: *mut Locale = ptr::without_provenance_mut(usize::MAX);
 
-struct CtypeProfile {
-    charmap: Charmap,
-    widths: Option<WidthRecord<'static>>,
+pub(super) struct CtypeProfile {
+    pub charmap: Charmap,
+    pub widths: Option<WidthRecord<'static>>,
+    pub classes: Option<ClassRecord<'static>>,
 }
 
 static BUILTIN_CTYPE: [CtypeProfile; Charmap::ALL.len()] = {
-    let mut profiles = [const { CtypeProfile { charmap: Charmap::Latin1, widths: None } }; Charmap::ALL.len()];
+    let mut profiles = [const { CtypeProfile { charmap: Charmap::Latin1, widths: None, classes: None } }; Charmap::ALL.len()];
     let mut index = 0;
     while index < profiles.len() {
         profiles[index].charmap = Charmap::ALL[index];
@@ -488,7 +489,7 @@ pub(super) unsafe fn locale_charmap(locale: *mut Locale) -> Charmap {
     unsafe { ctype_for(locale) }.charmap
 }
 
-unsafe fn ctype_for(locale: *mut Locale) -> &'static CtypeProfile {
+pub(super) unsafe fn ctype_for(locale: *mut Locale) -> &'static CtypeProfile {
     if locale.is_null() || locale == LC_GLOBAL_LOCALE {
         unsafe { &*GLOBAL_CTYPE.load(Ordering::Acquire) }
     } else {
@@ -496,9 +497,18 @@ unsafe fn ctype_for(locale: *mut Locale) -> &'static CtypeProfile {
     }
 }
 
+pub(super) fn ctype_profile() -> &'static CtypeProfile {
+    unsafe { ctype_for(uselocale(ptr::null_mut())) }
+}
+
 pub(super) fn columns() -> impl Fn(u32) -> c_int {
-    let profile = unsafe { ctype_for(uselocale(ptr::null_mut())) };
+    let profile = ctype_profile();
     move |wc| {
+        if let Some(classes) = profile.classes {
+            if wc == 0 { return 0; }
+            if !classes.contains(wc, Class::Print) { return -1; }
+            return profile.widths.map_or(1, |table| table.columns(wc));
+        }
         let width = super::wctype::width(wc, profile.charmap.unicode(wc));
         if width < 0 || wc == 0 { width } else { profile.widths.map_or(width, |table| table.columns(wc)) }
     }

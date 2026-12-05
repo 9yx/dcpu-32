@@ -2,51 +2,51 @@
 
 use core::ffi::c_int;
 
-use crate::encoding::Charmap;
-use super::{locale::{charmap, locale_charmap, Locale}, wctype};
+use crate::{encoding::Charmap, locale_data::classes::Class};
+use super::{locale::{charmap, ctype_for, ctype_profile, locale_charmap, CtypeProfile, Locale}, wctype};
 
 macro_rules! class {
-    ($name:ident, $localized:ident, $class:ident, $contains:expr) => {
+    ($name:ident, $localized:ident, $builtin:ident, $class:ident) => {
         #[no_mangle]
         pub extern "C" fn $name(c: c_int) -> c_int {
-            match u8::try_from(c) {
-                Ok(byte) if byte.is_ascii() => c_int::from(($contains)(byte)),
-                Ok(byte) => classify(byte, charmap(), wctype::$class),
-                Err(_) => 0,
-            }
+            classify(c, ctype_profile(), Class::$class, wctype::$builtin)
         }
 
         /// # Safety
         /// The locale must identify a live locale object.
         #[no_mangle]
         pub unsafe extern "C" fn $localized(c: c_int, locale: *mut Locale) -> c_int {
-            match u8::try_from(c) {
-                Ok(byte) if byte.is_ascii() => c_int::from(($contains)(byte)),
-                Ok(byte) => classify(byte, unsafe { locale_charmap(locale) }, wctype::$class),
-                Err(_) => 0,
-            }
+            classify(c, unsafe { ctype_for(locale) }, Class::$class, wctype::$builtin)
         }
     };
 }
 
-class!(isalnum, isalnum_l, class_alnum, |byte: u8| byte.is_ascii_alphanumeric());
-class!(isalpha, isalpha_l, class_alpha, |byte: u8| byte.is_ascii_alphabetic());
-class!(isblank, isblank_l, class_blank, |byte: u8| matches!(byte, b' ' | b'\t'));
-class!(iscntrl, iscntrl_l, class_cntrl, |byte: u8| byte.is_ascii_control());
-class!(isdigit, isdigit_l, class_digit, |byte: u8| byte.is_ascii_digit());
-class!(isgraph, isgraph_l, class_graph, |byte: u8| byte.is_ascii_graphic());
-class!(islower, islower_l, class_lower, |byte: u8| byte.is_ascii_lowercase());
-class!(isprint, isprint_l, class_print, |byte: u8| matches!(byte, b' '..=b'~'));
-class!(ispunct, ispunct_l, class_punct, |byte: u8| byte.is_ascii_punctuation());
-class!(isspace, isspace_l, class_space, |byte: u8| matches!(byte, b' ' | 9..=13));
-class!(isupper, isupper_l, class_upper, |byte: u8| byte.is_ascii_uppercase());
-class!(isxdigit, isxdigit_l, class_xdigit, |byte: u8| byte.is_ascii_hexdigit());
+class!(isalnum, isalnum_l, class_alnum, Alnum);
+class!(isalpha, isalpha_l, class_alpha, Alpha);
+class!(isblank, isblank_l, class_blank, Blank);
+class!(iscntrl, iscntrl_l, class_cntrl, Cntrl);
+class!(isdigit, isdigit_l, class_digit, Digit);
+class!(isgraph, isgraph_l, class_graph, Graph);
+class!(islower, islower_l, class_lower, Lower);
+class!(isprint, isprint_l, class_print, Print);
+class!(ispunct, ispunct_l, class_punct, Punct);
+class!(isspace, isspace_l, class_space, Space);
+class!(isupper, isupper_l, class_upper, Upper);
+class!(isxdigit, isxdigit_l, class_xdigit, Xdigit);
 
-fn classify(byte: u8, map: Charmap, class: fn(u32, bool) -> c_int) -> c_int {
-    if matches!(map, Charmap::Latin1 | Charmap::Utf8) {
+fn classify(c: c_int, profile: &CtypeProfile, class: Class, builtin: fn(u32, bool) -> c_int) -> c_int {
+    let Ok(byte) = u8::try_from(c) else { return 0 };
+    if let Some(classes) = profile.classes {
+        return c_int::from(profile.charmap.decode_byte(byte)
+            .is_some_and(|character| classes.contains(character as u32, class)));
+    }
+    if byte.is_ascii() {
+        return c_int::from(class.portable(byte));
+    }
+    if matches!(profile.charmap, Charmap::Latin1 | Charmap::Utf8) {
         return 0;
     }
-    map.decode_byte(byte).map_or(0, |character| class(character as u32, true))
+    profile.charmap.decode_byte(byte).map_or(0, |character| builtin(character as u32, true))
 }
 
 pub(super) fn lower_byte(byte: u8, map: Charmap) -> u8 {

@@ -61,7 +61,10 @@ LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-width -i /number /tmp/width
 if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
-localedef -f /charmap-width-ascii -i /number /tmp/width-ascii
+localedef -f /charmap-width-ascii -i /classes-copy /tmp/width-ascii
+localedef -f /charmap-classes -i /classes /tmp/classes
+localedef -i /classes-copy /tmp/classes-copy
+if localedef -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
@@ -132,6 +135,7 @@ noexpr="^[\xcd\xed]"
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
 localedef: /charmap-width-duplicate: duplicate charmap character width
+localedef: /classes-invalid: incompatible character classes
 locale widths ok
 yesexpr="^[oO]"
 noexpr="^[nN]"
@@ -216,13 +220,20 @@ with TemporaryDirectory() as temporary:
             b'<U0451> /xb8\n<U2116> /xb9\n<U0410> /xc0\nEND CHARMAP\nWIDTH\n<U0451>...<U0410> 4\nEND WIDTH\n')
         add("charmap-width-ascii", b'<code_set_name> US-ASCII\n<escape_char> /\nCHARMAP\n'
             b'<A> /x41\nEND CHARMAP\nWIDTH\n<A> 5\nEND WIDTH\n')
+        add("charmap-classes", b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
+            b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\nEND CHARMAP\n'
+            b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
+        add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
+                       b'blank \\xa0\npunct !\nEND LC_CTYPE\n')
+        add("classes-copy", b'LC_CTYPE\ncopy "C"\nEND LC_CTYPE\n')
+        add("classes-invalid", b'LC_CTYPE\nalpha !\npunct !\nEND LC_CTYPE\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
         add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "420000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

@@ -885,6 +885,30 @@ fn installed_widths() {
         assert_eq!(btowc(0x80), WEOF);
         assert!(!setlocale(LC_ALL, c"C".as_ptr()).is_null());
         assert_eq!(btowc(0x80), 0x80);
+        let compiled = newlocale(LC_CTYPE_MASK, c"classes".as_ptr(), ptr::null_mut());
+        assert!(!compiled.is_null());
+        assert_eq!(isalpha_l(0xc1, compiled), 1);
+        assert_eq!(isupper_l(0xc1, compiled), 1);
+        assert_eq!(isalpha_l(0xa8, compiled), 0);
+        assert_eq!(isblank_l(0xa0, compiled), 1);
+        assert_eq!(isspace_l(0xa0, compiled), 1);
+        assert_eq!(iswalpha_l(0x0411, compiled), 1);
+        assert_eq!(iswctype_l(0x0412, wctype_l(c"graph".as_ptr(), compiled), compiled), 1);
+        assert_eq!(iswctype_l(0x0401, wctype_l(c"alpha".as_ptr(), compiled), compiled), 0);
+        assert_eq!(uselocale(compiled), LC_GLOBAL_LOCALE);
+        assert_eq!(isalpha(0xc1), 1);
+        assert_eq!(iswalpha(0x0411), 1);
+        assert_eq!(isalnum(0xc1), 1);
+        assert_eq!(ispunct(i32::from(b'?')), 0);
+        assert_eq!(iswpunct(u32::from(b'?')), 0);
+        assert_eq!(wcwidth(0x0412), 4);
+        assert_eq!(wcwidth(0x0411), 2);
+        assert_eq!(wcwidth(0x0401), -1);
+        assert_eq!(uselocale(LC_GLOBAL_LOCALE), compiled);
+        freelocale(compiled);
+        assert!(!setlocale(LC_CTYPE, c"classes-copy".as_ptr()).is_null());
+        assert_eq!(isalpha(i32::from(b'A')), 1);
+        assert_eq!(iswalpha(0x0411), 0);
     }
 }
 

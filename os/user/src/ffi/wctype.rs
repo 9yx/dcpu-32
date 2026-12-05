@@ -2,8 +2,8 @@
 
 use core::ffi::{c_char, c_int, c_uint, CStr};
 
-use crate::encoding::Charmap;
-use super::{ctype, locale::{charmap, locale_charmap, Locale}};
+use crate::{encoding::Charmap, locale_data::classes::Class};
+use super::{ctype, locale::{charmap, ctype_for, ctype_profile, locale_charmap, CtypeProfile, Locale}};
 
 mod unicode17;
 
@@ -26,16 +26,16 @@ pub type Wctrans = c_uint;
 
 pub const WEOF: Wint = Wint::MAX;
 
-type Class = fn(Wint, bool) -> c_int;
+type BuiltinClass = fn(Wint, bool) -> c_int;
 
 macro_rules! classes {
-    ($($property:ident => $wide:ident, $wide_l:ident, $byte:ident, $class:ident, $mask:ident => $matches:expr);+ $(;)?) => {
-        const CLASSES: &[(&str, Class)] = &[$((stringify!($property), $class)),+];
+    ($($property:ident => $wide:ident, $wide_l:ident, $kind:ident, $class:ident, $mask:ident => $matches:expr);+ $(;)?) => {
+        const CLASSES: &[(Class, BuiltinClass)] = &[$((Class::$kind, $class)),+];
 
         $(
             pub(super) fn $class(wc: Wint, utf8: bool) -> c_int {
                 if wc < 128 {
-                    return ctype::$byte(wc as c_int);
+                    return c_int::from(Class::$kind.portable(wc as u8));
                 }
                 if !utf8 {
                     return 0;
@@ -46,32 +46,32 @@ macro_rules! classes {
 
             #[no_mangle]
             pub extern "C" fn $wide(wc: Wint) -> c_int {
-                $class(wc, wc >= 128 && charmap().unicode(wc))
+                in_profile(wc, Class::$kind, $class, ctype_profile())
             }
 
             /// # Safety
             /// The locale must identify a live locale object.
             #[no_mangle]
             pub unsafe extern "C" fn $wide_l(wc: Wint, locale: *mut Locale) -> c_int {
-                $class(wc, wc >= 128 && unsafe { locale_charmap(locale) }.unicode(wc))
+                in_profile(wc, Class::$kind, $class, unsafe { ctype_for(locale) })
             }
         )+
     };
 }
 
 classes! {
-    alnum => iswalnum, iswalnum_l, isalnum, class_alnum, mask => mask & ALPHA != 0;
-    alpha => iswalpha, iswalpha_l, isalpha, class_alpha, mask => mask & ALPHA != 0;
-    blank => iswblank, iswblank_l, isblank, class_blank, mask => mask & BLANK != 0;
-    cntrl => iswcntrl, iswcntrl_l, iscntrl, class_cntrl, mask => mask & CONTROL != 0;
-    digit => iswdigit, iswdigit_l, isdigit, class_digit, _mask => false;
-    graph => iswgraph, iswgraph_l, isgraph, class_graph, mask => mask & (PRINT | SPACE) == PRINT;
-    lower => iswlower, iswlower_l, islower, class_lower, mask => mask & LOWERCASE != 0;
-    print => iswprint, iswprint_l, isprint, class_print, mask => mask & PRINT != 0;
-    punct => iswpunct, iswpunct_l, ispunct, class_punct, mask => mask & (PRINT | SPACE | ALPHA) == PRINT;
-    space => iswspace, iswspace_l, isspace, class_space, mask => mask & SPACE != 0;
-    upper => iswupper, iswupper_l, isupper, class_upper, mask => mask & UPPERCASE != 0;
-    xdigit => iswxdigit, iswxdigit_l, isxdigit, class_xdigit, _mask => false;
+    alnum => iswalnum, iswalnum_l, Alnum, class_alnum, mask => mask & ALPHA != 0;
+    alpha => iswalpha, iswalpha_l, Alpha, class_alpha, mask => mask & ALPHA != 0;
+    blank => iswblank, iswblank_l, Blank, class_blank, mask => mask & BLANK != 0;
+    cntrl => iswcntrl, iswcntrl_l, Cntrl, class_cntrl, mask => mask & CONTROL != 0;
+    digit => iswdigit, iswdigit_l, Digit, class_digit, _mask => false;
+    graph => iswgraph, iswgraph_l, Graph, class_graph, mask => mask & (PRINT | SPACE) == PRINT;
+    lower => iswlower, iswlower_l, Lower, class_lower, mask => mask & LOWERCASE != 0;
+    print => iswprint, iswprint_l, Print, class_print, mask => mask & PRINT != 0;
+    punct => iswpunct, iswpunct_l, Punct, class_punct, mask => mask & (PRINT | SPACE | ALPHA) == PRINT;
+    space => iswspace, iswspace_l, Space, class_space, mask => mask & SPACE != 0;
+    upper => iswupper, iswupper_l, Upper, class_upper, mask => mask & UPPERCASE != 0;
+    xdigit => iswxdigit, iswxdigit_l, Xdigit, class_xdigit, _mask => false;
 }
 
 pub(super) fn utf8_whitespace(wc: i32) -> bool {
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn wctype(property: *const c_char) -> Wctype {
         return 0;
     }
     let name = unsafe { CStr::from_ptr(property) }.to_bytes();
-    CLASSES.iter().position(|(property, _)| property.as_bytes() == name)
+    Class::NAMES.iter().position(|&property| property == name)
         .map_or(0, |index| index as Wctype + 1)
 }
 
@@ -97,20 +97,25 @@ pub unsafe extern "C" fn wctype_l(property: *const c_char, _locale: *mut Locale)
     unsafe { wctype(property) }
 }
 
-fn classify(wc: Wint, desc: Wctype, utf8: bool) -> c_int {
-    CLASSES.get(desc.wrapping_sub(1) as usize).map_or(0, |(_, class)| class(wc, utf8))
+fn in_profile(wc: Wint, class: Class, builtin: BuiltinClass, profile: &CtypeProfile) -> c_int {
+    profile.classes.map_or_else(|| builtin(wc, wc >= 128 && profile.charmap.unicode(wc)),
+        |classes| c_int::from(classes.contains(wc, class)))
+}
+
+fn classify(wc: Wint, desc: Wctype, profile: &CtypeProfile) -> c_int {
+    CLASSES.get(desc.wrapping_sub(1) as usize).map_or(0, |&(class, builtin)| in_profile(wc, class, builtin, profile))
 }
 
 #[no_mangle]
 pub extern "C" fn iswctype(wc: Wint, desc: Wctype) -> c_int {
-    classify(wc, desc, wc >= 128 && charmap().unicode(wc))
+    classify(wc, desc, ctype_profile())
 }
 
 /// # Safety
 /// The locale must identify a live locale object.
 #[no_mangle]
 pub unsafe extern "C" fn iswctype_l(wc: Wint, desc: Wctype, locale: *mut Locale) -> c_int {
-    classify(wc, desc, wc >= 128 && unsafe { locale_charmap(locale) }.unicode(wc))
+    classify(wc, desc, unsafe { ctype_for(locale) })
 }
 
 pub(super) fn lower_in(wc: Wint, charmap: Charmap) -> Wint {
@@ -214,7 +219,7 @@ pub(super) fn width(wc: Wint, utf8: bool) -> c_int {
         return 0;
     }
     if wc < 128 {
-        return if ctype::isprint(wc as c_int) != 0 { 1 } else { -1 };
+        return if Class::Print.portable(wc as u8) { 1 } else { -1 };
     }
     if !utf8 {
         return -1;

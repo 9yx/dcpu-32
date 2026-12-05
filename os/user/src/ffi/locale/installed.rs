@@ -9,6 +9,7 @@ use crate::{
     locale_data::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record,
+        classes::read_class_record,
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -56,16 +57,25 @@ pub(super) fn reset_lock_in_child() {
     LOCK.reset_in_child();
 }
 
+fn parse_ctype(bytes: &'static [u8]) -> Option<super::CtypeProfile> {
+    if let Some(classes) = read_class_record(bytes) {
+        Some(super::CtypeProfile { charmap: classes.codeset.charmap(), widths: classes.widths, classes: Some(classes) })
+    } else {
+        let widths = read_width_record(bytes)?;
+        Some(super::CtypeProfile { charmap: widths.codeset.charmap(), widths: Some(widths), classes: None })
+    }
+}
+
 pub(super) fn ctype(name: &[u8]) -> Result<&'static super::CtypeProfile, u32> {
-    lookup(name, CTYPE_CATEGORY, |bytes| read_width_record(bytes).is_some(), |record| {
+    lookup(name, CTYPE_CATEGORY, |bytes| read_class_record(bytes).is_some() || read_width_record(bytes).is_some(), |record| {
         unsafe {
             if (*record).ctype.is_null() {
-                let widths = read_width_record(payload(record)).ok_or(EINVAL)?;
+                let data = parse_ctype(payload(record)).ok_or(EINVAL)?;
                 let profile = super::super::malloc(size_of::<super::CtypeProfile>()).cast::<super::CtypeProfile>();
                 if profile.is_null() {
                     return Err(ENOMEM);
                 }
-                profile.write(super::CtypeProfile { charmap: widths.codeset.charmap(), widths: Some(widths) });
+                profile.write(data);
                 (*record).ctype = profile;
             }
             Ok(&*(*record).ctype)

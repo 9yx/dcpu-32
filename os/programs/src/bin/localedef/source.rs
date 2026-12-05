@@ -1,14 +1,16 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::vec::Vec;
-use super::charmap_file::Symbols;
+use super::{charmap_file::Symbols, ctype_source};
+use dcpu32_user::encoding::conversion::LocaleCodeset;
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
-    ALT_DIGITS_MAX, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
+    ALT_DIGITS_MAX, CTYPE_CATEGORY, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
     STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages,
 };
 
 pub(super) enum Definition {
+    Ctype(ctype_source::Classes),
     Messages(Vec<u8>, Vec<u8>),
     Numeric(Vec<u8>, Vec<u8>, Vec<u8>),
     Monetary([Vec<u8>; MONETARY_STRINGS.len()], [u8; MONETARY_SETTINGS.len()]),
@@ -19,7 +21,7 @@ pub(super) enum Definition {
     },
 }
 
-pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>) -> Result<Vec<Definition>, &'static [u8]> {
+pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodeset) -> Result<Vec<Definition>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut definitions = Vec::new();
@@ -39,14 +41,19 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>) -> Result<Vec<Defini
                 escape = directive(tail, comment)?;
                 continue;
             }
-            MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
+            CTYPE_CATEGORY | MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
                 if terminator(tail, comment) => key,
-            _ => return Err(b"expected LC_MESSAGES, LC_NUMERIC, LC_MONETARY or LC_TIME"),
+            _ => return Err(b"expected a supported locale category"),
         };
         if categories.contains(&category) {
             return Err(b"duplicate locale category");
         }
-        definitions.push(section(&mut lines, category, escape, comment, symbols)?);
+        let definition = if category == CTYPE_CATEGORY {
+            Definition::Ctype(ctype_source::parse(&mut lines, escape, comment, symbols, codeset)?)
+        } else {
+            section(&mut lines, category, escape, comment, symbols)?
+        };
+        definitions.push(definition);
         categories.push(category);
     }
     if definitions.is_empty() {
@@ -55,7 +62,7 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>) -> Result<Vec<Defini
     Ok(definitions)
 }
 
-fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
+pub(super) fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
     let split = line.iter().position(|byte| byte.is_ascii_whitespace() || *byte == comment)
         .unwrap_or(line.len());
     let (key, tail) = line.split_at(split);
@@ -211,11 +218,11 @@ fn section<'a>(
     }
 }
 
-fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
+pub(super) fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
     tail.split(|&byte| byte == comment).next().unwrap_or_default().trim_ascii()
 }
 
-fn continues(line: &[u8], escape: u8, comment: u8) -> bool {
+pub(super) fn continues(line: &[u8], escape: u8, comment: u8) -> bool {
     let mut quoted = false;
     let mut bytes = line.iter().copied();
     while let Some(byte) = bytes.next() {
@@ -263,7 +270,7 @@ pub(super) fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
     Ok(value)
 }
 
-fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols>) -> Result<Vec<u8>, &'static [u8]> {
+pub(super) fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols>) -> Result<Vec<u8>, &'static [u8]> {
     let (value, rest) = quoted_prefix(tail, escape, symbols)?;
     if !terminator(rest, comment) {
         return Err(b"unexpected text after quoted string");

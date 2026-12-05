@@ -265,7 +265,7 @@ fn byte_limit(word: &[u8]) -> Result<usize, Error> {
     }
 }
 
-fn encoded_bytes<'a>(mut text: &[u8], escape: u8, buffer: &'a mut [u8; 4]) -> Result<&'a [u8], Error> {
+pub(super) fn encoded_bytes<'a>(mut text: &[u8], escape: u8, buffer: &'a mut [u8; 4]) -> Result<&'a [u8], Error> {
     let mut length = 0;
     while !text.is_empty() {
         let invalid = b"invalid charmap byte escape".as_slice();
