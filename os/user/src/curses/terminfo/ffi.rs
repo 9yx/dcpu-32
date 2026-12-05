@@ -30,38 +30,52 @@ impl Drop for FileEntry {
     }
 }
 
+enum Description {
+    File(FileEntry),
+    Vt510,
+    Dumb,
+}
+
 pub struct Terminal {
-    file: Option<FileEntry>,
+    description: Description,
     parameters: [i32; 26],
     output_fd: c_int,
 }
 
 impl Terminal {
     fn flag(&self, code: &[u8], index: usize) -> bool {
-        self.file.as_ref().map_or(code == b"am", |file| file.layout.flag(file.bytes(), index))
+        match &self.description {
+            Description::File(file) => file.layout.flag(file.bytes(), index),
+            Description::Vt510 => code == b"am",
+            Description::Dumb => false,
+        }
     }
 
     fn number(&self, code: &[u8], index: usize) -> Option<i32> {
-        match &self.file {
-            Some(file) => file.layout.number(file.bytes(), index),
-            None => match code {
+        match &self.description {
+            Description::File(file) => file.layout.number(file.bytes(), index),
+            Description::Vt510 => match code {
                 b"cols" => Some(80),
                 b"lines" => Some(24),
                 b"it" => Some(8),
                 _ => None,
             },
+            Description::Dumb => None,
         }
     }
 
     fn string(&self, code: &[u8], index: usize) -> Option<&[u8]> {
-        Self::string_in(self.file.as_ref(), code, index)
+        Self::string_in(&self.description, code, index)
     }
 
-    fn string_in<'a>(file: Option<&'a FileEntry>, code: &[u8], index: usize) -> Option<&'a [u8]> {
-        match file {
-            Some(file) => file.layout.string(file.bytes(), index),
-            None => Some(match code {
+    fn string_in<'a>(description: &'a Description, code: &[u8], index: usize) -> Option<&'a [u8]> {
+        match description {
+            Description::File(file) => file.layout.string(file.bytes(), index),
+            Description::Dumb => None,
+            Description::Vt510 => Some(match code {
                 b"clear" => b"\x1b[H\x1b[2J\0",
+                b"is2" => b"\x1b[!p\x1b[?7h\0",
+                b"rs2" => b"\x1b[!p\x1b[?7h\x1b[H\x1b[2J\0",
                 b"cup" => b"\x1b[%i%p1%d;%p2%dH\0",
                 b"el" => b"\x1b[K\0",
                 b"home" => b"\x1b[H\0",
@@ -86,23 +100,36 @@ impl Terminal {
             }),
         }
     }
+
+    /// Open a terminal description for a Rust guest program using its startup environment.
+    pub fn open<'a>(
+        name: &[u8], output_fd: c_int, mut startup_env: impl FnMut(&CStr) -> Option<&'a [u8]>,
+    ) -> Result<Self, c_int> {
+        let trusted = crate::client::startup_ids_match() == Ok(true);
+        find(name, output_fd, |key| if trusted { startup_env(key) } else { None })
+    }
+
     pub(crate) unsafe fn load(term: Option<&CStr>, output_fd: c_int) -> Result<Self, c_int> {
         let term = term.map(CStr::to_bytes)
             .or_else(|| unsafe { environment(c"TERM") })
             .unwrap_or(b"vt510");
-        if !terminal_name(term) {
+        let terminal = find(term, output_fd, |key| unsafe { environment(key) })?;
+        if terminal.flag(b"hc", 7) {
+            return Err(1);
+        }
+        if terminal.flag(b"gn", 6) {
             return Err(0);
         }
-        unsafe { find(term, output_fd) }
+        Ok(terminal)
     }
 
-    pub(crate) fn capability(&self, code: &[u8]) -> Option<&[u8]> {
+    pub fn capability(&self, code: &[u8]) -> Option<&[u8]> {
         let index = names::STRINGS.iter().position(|&name| name == code)?;
         self.string(code, index)?.strip_suffix(&[0])
     }
 
     pub(crate) fn key_map(&self) -> Option<KeyMap> {
-        let file = self.file.as_ref()?;
+        let Description::File(file) = &self.description else { return None };
         Some(KeyMap::from_capabilities(names::STRINGS, |index| {
             file.layout.string(file.bytes(), index)?.strip_suffix(&[0])
         }))
@@ -115,8 +142,27 @@ impl Terminal {
     }
 
     pub(crate) fn cursor(&mut self, row: i32, col: i32, output: &mut [u8]) -> Option<usize> {
-        let cup = Self::string_in(self.file.as_ref(), b"cup", 10)?.strip_suffix(&[0])?;
+        let cup = Self::string_in(&self.description, b"cup", 10)?.strip_suffix(&[0])?;
         parameter::expand(cup, [row, col, 0, 0, 0, 0, 0, 0, 0], &mut self.parameters, output)
+    }
+
+    /// Send a string capability through the caller's output port, honoring padding.
+    pub fn emit(&self, code: &[u8], affected_lines: u32, mut write: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
+        let Some(sequence) = self.capability(code) else {
+            return Ok(());
+        };
+        let mut delay = Delay::new(Some(self));
+        for part in padding::parts(sequence, affected_lines) {
+            match part {
+                padding::Part::Bytes(bytes) => write(bytes)?,
+                padding::Part::Delay { micros, mandatory } => {
+                    if delay.required(micros, mandatory) {
+                        Delay::sleep(micros)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
 }
@@ -197,9 +243,12 @@ fn in_directory(directory: &[u8], name: &[u8]) -> Option<FileEntry> {
     None
 }
 
-unsafe fn find(name: &[u8], output_fd: c_int) -> Result<Terminal, c_int> {
-    let override_dir = unsafe { environment(c"TERMINFO") }.filter(|dir| !dir.is_empty());
-    let home = unsafe { environment(c"HOME") };
+fn find<'a>(name: &[u8], output_fd: c_int, mut environment: impl FnMut(&CStr) -> Option<&'a [u8]>) -> Result<Terminal, c_int> {
+    if !terminal_name(name) {
+        return Err(0);
+    }
+    let override_dir = environment(c"TERMINFO").filter(|dir| !dir.is_empty());
+    let home = environment(c"HOME").filter(|home| !home.is_empty());
     let mut local = [0; PATH_MAX - 1];
     let home_dir = home.and_then(|home| {
         let suffix = b"/.terminfo";
@@ -208,31 +257,27 @@ unsafe fn find(name: &[u8], output_fd: c_int) -> Result<Terminal, c_int> {
         local[home.len()..].copy_from_slice(suffix);
         Some(&*local)
     });
-    let overrides = unsafe { environment(c"TERMINFO_DIRS") }.unwrap_or(b"");
+    let overrides = environment(c"TERMINFO_DIRS");
     let directories = override_dir.into_iter()
         .chain(home_dir)
-        .chain(overrides.split(|&byte| byte == b':').map(|dir| if dir.is_empty() { SYSTEM_DIRECTORY } else { dir }))
+        .chain(overrides.into_iter().flat_map(|dirs| dirs.split(|&byte| byte == b':'))
+            .map(|dir| if dir.is_empty() { SYSTEM_DIRECTORY } else { dir }))
         .chain([SYSTEM_DIRECTORY, b"/lib/terminfo".as_slice()]);
     let mut database_exists = false;
     for directory in directories {
         if let Some(file) = in_directory(directory, name) {
-            let terminal = Terminal { file: Some(file), parameters: [0; 26], output_fd };
-            if terminal.flag(b"hc", 7) {
-                return Err(1);
-            }
-            if terminal.flag(b"gn", 6) {
-                return Err(0);
-            }
-            return Ok(terminal);
+            return Ok(Terminal { description: Description::File(file), parameters: [0; 26], output_fd });
         }
         database_exists |= crate::stat(directory).is_ok_and(|stat| {
             stat.st_mode & S_IFMT == crate::stat::S_IFDIR
         });
     }
-    if name == b"vt510" {
-        return Ok(Terminal { file: None, parameters: [0; 26], output_fd });
-    }
-    Err(if database_exists { 0 } else { -1 })
+    let description = match name {
+        b"vt510" | b"xterm" | b"xterm-256color" => Description::Vt510,
+        b"dumb" => Description::Dumb,
+        _ => return Err(if database_exists { 0 } else { -1 }),
+    };
+    Ok(Terminal { description, parameters: [0; 26], output_fd })
 }
 
 #[no_mangle]
