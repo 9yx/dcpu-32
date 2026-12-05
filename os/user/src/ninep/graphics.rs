@@ -36,7 +36,7 @@ use crate::{
     session_input::{PhysicalKeyboard, PointerAttempts, SessionDeviceInput, SessionInput, SessionKey, SessionPointer, NO_POINTER_ATTEMPTS, SESSION_KEY_BYTES},
     session_messages::{SessionControlSource, SessionMessage, SessionMessageStamp, SessionMessages, USER_POST_CONTROL_SOURCE_BYTES, USER_POST_QUEUE_BYTES, USER_POST_QUEUE_RESERVE, USER_MESSAGE_BYTES},
     session_timers::{SessionTimers, TimerOwner, USER_TIMER_SLOTS},
-    session_windows::{PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
+    session_windows::{atoms::{SessionAtoms, SYSTEM_TABLE}, PmWindowSpec, SessionWindows, TopLevelUpdate, WindowLabels, MAX_WINDOWS, USER_CLASS_SNAPSHOT_CLEAR, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES},
     stat::{Stat, S_IFCHR},
     EACCES, EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, ENOTDIR, EPERM, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -432,6 +432,7 @@ pub struct GraphicsExport<'a, D> {
     clipboard: Option<ClipboardControl<'a>>,
     viewers: ViewerControl,
     windows: SessionWindows,
+    atoms: SessionAtoms,
     pm_data_allocate: Option<fn(usize) -> Result<crate::SharedRam, u32>>,
     window_find: WindowFind,
     events: SessionMessages,
@@ -670,6 +671,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             clipboard: None,
             viewers: ViewerControl::new(),
             windows: SessionWindows::new(),
+            atoms: SessionAtoms::new(),
             window_find: WindowFind::new(),
             events: SessionMessages::new(),
             pm_queues: pm_queue::Queues::new(),
@@ -902,6 +904,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let previous_modal = self.windows.system_modal();
         let had_layers = self.child_layers.as_ref().is_some_and(|layers| layers.has_layers());
         self.windows.reset_process(process);
+        self.atoms.reset_process(process);
         if let Some(layers) = self.child_layers.as_mut() {
             layers.reset_process(process);
         }
@@ -1085,7 +1088,52 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn pm_atom_request(&mut self, queue: u32, header: &[u8; 12], name: &[u8]) -> Result<usize, u32> {
+        use pm_queue::*;
+
+        let process = self.pm_queues.query_process(queue)?;
+        let [arg, _, table] = header.as_chunks::<4>().0 else { unreachable!() };
+        let [operation, atom] = arg.as_chunks::<2>().0 else { unreachable!() };
+        let operation = u16::from_le_bytes(*operation);
+        let atom = u16::from_le_bytes(*atom);
+        let table = u32::from_le_bytes(*table);
+        if !matches!(operation, ATOM_ADD_NAME | ATOM_FIND_NAME) && !name.is_empty() {
+            return Err(EINVAL);
+        }
+        let reply = match operation {
+            ATOM_CREATE_TABLE if table == 0 && atom == 0 => self.atoms.create(process)?,
+            ATOM_SYSTEM_TABLE if table == 0 && atom == 0 => SYSTEM_TABLE,
+            ATOM_DESTROY_TABLE if atom == 0 => {
+                self.atoms.destroy(process, table)?;
+                0
+            }
+            ATOM_ADD_NAME | ATOM_FIND_NAME if atom == 0 =>
+                u32::from(self.atoms.resolve_name(process, table, name, operation == ATOM_ADD_NAME)?),
+            ATOM_ADD_ID | ATOM_FIND_ID =>
+                u32::from(self.atoms.resolve_id(process, table, atom, operation == ATOM_ADD_ID)?),
+            ATOM_DELETE => {
+                self.atoms.delete(process, table, atom)?;
+                0
+            }
+            ATOM_USAGE => u32::from(self.atoms.usage(process, table, atom)?),
+            ATOM_LENGTH => u32::from(self.atoms.length(process, table, atom)?),
+            ATOM_NAME => {
+                let name = self.atoms.name(process, table, atom)?;
+                self.pm_queues.set_atom_name_reply(queue, name);
+                return Ok(header.len());
+            }
+            _ => return Err(EINVAL),
+        };
+        self.pm_queues.set_reply(queue, reply);
+        Ok(header.len() + name.len())
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Some((header, name)) = bytes.split_first_chunk::<12>() {
+            if header[4..8] == pm_queue::ATOM_REQUEST.to_le_bytes() {
+                return self.pm_atom_request(queue, header, name);
+            }
+        }
         if let Some((header, class)) = bytes.split_first_chunk::<20>() {
             let [id, operation, parent, style, owner] = *header.as_chunks::<4>().0 else { unreachable!() };
             if u32::from_le_bytes(operation) == pm_queue::CREATE_NAMED_WINDOW {

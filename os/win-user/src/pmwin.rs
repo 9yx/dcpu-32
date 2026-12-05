@@ -269,4 +269,13 @@ pub struct QueueApi {
     pub query_queue_status: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub fill_rect: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>, i32) -> u32,
     pub invert_rect: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>) -> u32,
+    pub create_atom_table: extern "C" fn(u16, u16) -> u32,
+    pub destroy_atom_table: extern "C" fn(u32) -> u32,
+    pub add_atom: unsafe extern "C" fn(u32, *const u8) -> u16,
+    pub find_atom: unsafe extern "C" fn(u32, *const u8) -> u16,
+    pub delete_atom: extern "C" fn(u32, u16) -> u16,
+    pub query_atom_usage: extern "C" fn(u32, u16) -> u16,
+    pub query_atom_length: extern "C" fn(u32, u16) -> u16,
+    pub query_atom_name: unsafe extern "C" fn(u32, u16, *mut u8, u16) -> u16,
+    pub query_system_atom_table: extern "C" fn() -> u32,
 }

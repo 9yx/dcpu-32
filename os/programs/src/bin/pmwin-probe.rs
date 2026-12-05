@@ -140,11 +140,71 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
     }
 }
 
+fn check_atoms(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    let create: extern "C" fn(u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(233, b"WINCREATEATOMTABLE")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(234, b"WINDESTROYATOMTABLE")?) };
+    let add: unsafe extern "C" fn(u32, *const u8) -> u16 =
+        unsafe { core::mem::transmute(entry(235, b"WINADDATOM")?) };
+    let find: unsafe extern "C" fn(u32, *const u8) -> u16 =
+        unsafe { core::mem::transmute(entry(236, b"WINFINDATOM")?) };
+    let delete: extern "C" fn(u32, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(237, b"WINDELETEATOM")?) };
+    let usage: extern "C" fn(u32, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(238, b"WINQUERYATOMUSAGE")?) };
+    let length: extern "C" fn(u32, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(239, b"WINQUERYATOMLENGTH")?) };
+    let name: unsafe extern "C" fn(u32, u16, *mut u8, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(240, b"WINQUERYATOMNAME")?) };
+    let system: extern "C" fn() -> u32 =
+        unsafe { core::mem::transmute(entry(241, b"WINQUERYSYSTEMATOMTABLE")?) };
+
+    let table = create(256, 37);
+    let global = system();
+    if table == 0 || global == 0 || table == global { return Err(line!()); }
+    let text = c"Sample".as_ptr().cast();
+    let lower = c"sample".as_ptr().cast();
+    let id = unsafe { add(table, text) };
+    let upper_again = unsafe { add(table, (0xffff_0000usize | usize::from(id)) as *const u8) };
+    let lower_id = unsafe { add(table, lower) };
+    let integer = unsafe { add(table, c"#00009".as_ptr().cast()) };
+    let global_id = unsafe { add(global, text) };
+    let mut buffer = [0x55; 8];
+    if id < 0xc000 || upper_again != id || lower_id == 0 || lower_id == id || global_id == 0
+        || unsafe { find(table, text) } != id || unsafe { find(table, lower) } != lower_id
+        || usage(table, id) != 2 || length(table, id) != 6
+        || unsafe { name(table, id, buffer.as_mut_ptr(), 3) } != 2 || &buffer[..4] != b"Sa\0U"
+        || integer != 9 || usage(table, integer) != u16::MAX || length(table, integer) != 6
+        || unsafe { name(table, integer, buffer.as_mut_ptr(), 8) } != 2 || &buffer[..3] != b"#9\0"
+        || unsafe { add(table, c"#9x".as_ptr().cast()) } != 0
+        || delete(table, id) != 0 || usage(table, id) != 1
+    {
+        return Err(line!());
+    }
+
+    let child = dcpu32_user::fork().map_err(|_| line!())?;
+    if child == 0 {
+        let added = unsafe { add(system(), text) } == global_id;
+        let isolated = unsafe { find(table, text) } == 0;
+        dcpu32_user::exit(i32::from(!(added && isolated)));
+    }
+    if dcpu32_user::waitpid(child, 0) != Ok((child, 0)) || usage(global, global_id) != 2
+        || delete(global, global_id) != 0 || delete(global, global_id) != 0
+        || usage(global, global_id) != 0 || destroy(table) != 0
+        || unsafe { find(table, text) } != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
 fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let entry = |ordinal, name: &[u8]| {
         let address = dll.entry_by_ordinal(ordinal).ok_or(u32::from(ordinal))?;
         (dll.entry(name) == Some(address)).then_some(address).ok_or(u32::from(ordinal))
     };
+    check_atoms(&entry)?;
     let query_version: extern "C" fn(u32) -> u32 =
         unsafe { core::mem::transmute(entry(250, b"WINQUERYVERSION")?) };
     if query_version(0) != 0x0000_0a0a || query_version(u32::MAX) != 0x0000_0a0a {

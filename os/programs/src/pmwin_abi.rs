@@ -8,6 +8,7 @@ use dcpu32_gpi::{Gpi, Rect};
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::Point;
 
+mod atoms;
 mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
@@ -63,6 +64,15 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     in_send_message,
     query_queue_status: window::query_queue_status,
     fill_rect, invert_rect,
+    create_atom_table: atoms::create,
+    destroy_atom_table: atoms::destroy,
+    add_atom: atoms::add,
+    find_atom: atoms::find,
+    delete_atom: atoms::delete,
+    query_atom_usage: atoms::usage,
+    query_atom_length: atoms::length,
+    query_atom_name: atoms::name,
+    query_system_atom_table: atoms::system,
 };
 
 fn device_rect(rect: RectL) -> Rect {

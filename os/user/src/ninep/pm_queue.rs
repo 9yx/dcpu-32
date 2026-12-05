@@ -49,6 +49,19 @@ pub const END_FOCUS: u32 = 43;
 pub const SET_POINTER_POS: u32 = 44;
 pub const QUERY_POINTER_POS: u32 = 45;
 pub const QUERY_QUEUE_STATUS: u32 = 46;
+pub const ATOM_REQUEST: u32 = 47;
+pub const ATOM_CREATE_TABLE: u16 = 0;
+pub const ATOM_DESTROY_TABLE: u16 = 1;
+pub const ATOM_SYSTEM_TABLE: u16 = 2;
+pub const ATOM_ADD_NAME: u16 = 3;
+pub const ATOM_FIND_NAME: u16 = 4;
+pub const ATOM_ADD_ID: u16 = 5;
+pub const ATOM_FIND_ID: u16 = 6;
+pub const ATOM_DELETE: u16 = 7;
+pub const ATOM_USAGE: u16 = 8;
+pub const ATOM_LENGTH: u16 = 9;
+pub const ATOM_NAME: u16 = 10;
+pub const ATOM_NAME_BYTES: usize = crate::session_windows::atoms::NAME_BYTES + 1;
 pub const CLASS_NAME_BYTES: usize = crate::session_windows::PM_CLASS_BYTES;
 pub const CHILD_IDS_BYTES: usize = 4 + 8 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const MESSAGE_BYTES: usize = 28;
@@ -238,6 +251,7 @@ enum Reply {
     Rect([i32; 4]),
     Destroy(u32),
     Window(WindowReply),
+    AtomName([u8; ATOM_NAME_BYTES]),
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +268,7 @@ impl Reply {
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
+            Self::AtomName(_) => ATOM_NAME_BYTES,
         }
     }
 
@@ -267,6 +282,10 @@ impl Reply {
             Self::Pair([first, second]) => {
                 output[..4].copy_from_slice(&first.to_le_bytes());
                 output[4..].copy_from_slice(&second.to_le_bytes());
+                return Ok(output.len());
+            }
+            Self::AtomName(name) => {
+                output.copy_from_slice(name);
                 return Ok(output.len());
             }
             Self::Rect(rect) => &rect[..],
@@ -458,6 +477,11 @@ impl Queues {
     pub fn set_reply(&mut self, handle: u32, value: u32) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Word(value));
+    }
+
+    pub fn set_atom_name_reply(&mut self, handle: u32, name: [u8; ATOM_NAME_BYTES]) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::AtomName(name));
     }
 
     pub fn set_window_reply(&mut self, handle: u32, request: WindowReply) {

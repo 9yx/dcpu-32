@@ -427,3 +427,63 @@ pub extern "C" fn WININVERTRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>) 
 pub extern "C" fn WINFILLRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, color: i32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.fill_rect)(ps, rect, color) }
 }
+
+#[link_section = ".text.os2.233"]
+#[no_mangle]
+pub extern "C" fn WINCREATEATOMTABLE(initial_bytes: u16, buckets: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_atom_table)(initial_bytes, buckets) }
+}
+
+#[link_section = ".text.os2.234"]
+#[no_mangle]
+pub extern "C" fn WINDESTROYATOMTABLE(table: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.destroy_atom_table)(table) }
+}
+
+/// # Safety
+/// Name must be a NUL-terminated string, a !-prefixed two-byte atom, or an encoded atom.
+#[link_section = ".text.os2.235"]
+#[no_mangle]
+pub unsafe extern "C" fn WINADDATOM(table: u32, name: *const u8) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.add_atom)(table, name) }
+}
+
+/// # Safety
+/// Name must be a NUL-terminated string, a !-prefixed two-byte atom, or an encoded atom.
+#[link_section = ".text.os2.236"]
+#[no_mangle]
+pub unsafe extern "C" fn WINFINDATOM(table: u32, name: *const u8) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.find_atom)(table, name) }
+}
+
+#[link_section = ".text.os2.237"]
+#[no_mangle]
+pub extern "C" fn WINDELETEATOM(table: u32, atom: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.delete_atom)(table, atom) }
+}
+
+#[link_section = ".text.os2.238"]
+#[no_mangle]
+pub extern "C" fn WINQUERYATOMUSAGE(table: u32, atom: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_atom_usage)(table, atom) }
+}
+
+#[link_section = ".text.os2.239"]
+#[no_mangle]
+pub extern "C" fn WINQUERYATOMLENGTH(table: u32, atom: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_atom_length)(table, atom) }
+}
+
+/// # Safety
+/// Output must be writable for capacity bytes.
+#[link_section = ".text.os2.240"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYATOMNAME(table: u32, atom: u16, output: *mut u8, capacity: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_atom_name)(table, atom, output, capacity) }
+}
+
+#[link_section = ".text.os2.241"]
+#[no_mangle]
+pub extern "C" fn WINQUERYSYSTEMATOMTABLE() -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_system_atom_table)() }
+}

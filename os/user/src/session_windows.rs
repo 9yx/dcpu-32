@@ -1,5 +1,7 @@
 use core::{cmp::Ordering, num::NonZeroU32};
 
+pub(crate) mod atoms;
+
 use crate::message_atoms::same_name;
 use crate::session_messages::SessionMessage;
 use crate::session_calls::{
