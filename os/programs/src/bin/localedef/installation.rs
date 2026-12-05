@@ -14,7 +14,8 @@ use super::atomic_file;
 const TEMPORARY: &[u8] = b".localedef.XXXXXX";
 
 pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installed: &mut usize) -> Result<(), u32> {
-    let path = if destination.contains(&b'/') {
+    let public = !destination.contains(&b'/');
+    let path = if !public {
         let end = destination.iter().rposition(|&byte| byte != b'/').map_or(1, |index| index + 1);
         destination[..end].to_vec()
     } else {
@@ -42,7 +43,7 @@ pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installe
         } else {
             None
         };
-        targets.push((target, mode));
+        targets.push((target, mode.or(public.then_some(0o644))));
     }
     if let (true, [(target, mode)]) = (existing, targets.as_slice()) {
         atomic_file::publish(target, *mode, &records[0].1, TEMPORARY)?;
@@ -74,7 +75,8 @@ pub(super) fn install(destination: &[u8], records: &[(&[u8], Vec<u8>)], installe
                 *installed += 1;
             }
         } else {
-            chmod(&staging, 0o777 & !current_umask()?)?;
+            let mode = if public { 0o755 } else { 0o777 & !current_umask()? };
+            chmod(&staging, mode)?;
             rename(&staging, &path)?;
             *installed = records.len();
         }

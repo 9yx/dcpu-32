@@ -739,6 +739,8 @@ In `LC_COLLATE`, a missing charmap symbol also produces a warning. The compiler 
 
 A new locale directory becomes visible after all its files have been written. When updating an existing directory, `localedef` checks the destinations and stages every replacement before publishing the first one. Each category is replaced by a separate rename, so readers can observe categories from different versions while a multi-category update is being published.
 
+Installation by name requires a writable `/usr/lib/locale`. `localedef` creates public locale directories with mode `0755` and new category files with mode `0644`. Installations using an explicit path honor the process umask. Updates preserve the modes of existing files and directories.
+
 `localedef` can read continued source lines longer than 32 KiB from files or standard input. Input buffering is limited by the guest process's available memory. Status 2 indicates an unsupported codeset or a detected implementation limit, such as a character class that exceeds the compiled record size. Invalid source, invalid invocation and ordinary I/O errors return status 4.
 
 Quoted locale fields, collating elements and quoted weight sequences accept numeric byte escapes in the selected codeset. With the default escape character, write a byte as `\143`, `\x63` or `\d99`. Write a multibyte character as consecutive escapes, such as `\xe2\x80\xaf` for U+202F in UTF-8. When a charmap file is supplied, these escapes must decode to characters listed there.

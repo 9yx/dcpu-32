@@ -11,6 +11,25 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
 
 script = b"""set -e
+mkdir /tmp/public
+(
+    umask 077
+    localedef -i /number-minimal publictest
+    localedef -i /responses publictest
+    LC_NUMERIC=publictest locale -k decimal_point
+    ls -ld /tmp/public/publictest | grep '^drwxr-xr-x ' >/dev/null
+    ls -ld /tmp/public/publictest/LC_NUMERIC | grep '^-rw-r--r-- ' >/dev/null
+    ls -ld /tmp/public/publictest/LC_MESSAGES | grep '^-rw-r--r-- ' >/dev/null
+    localedef -i /number-minimal /tmp/privatetest
+    ls -ld /tmp/privatetest | grep '^drwx------ ' >/dev/null
+    ls -ld /tmp/privatetest/LC_NUMERIC | grep '^-rw------- ' >/dev/null
+)
+unlink /tmp/public/publictest/LC_NUMERIC
+unlink /tmp/public/publictest/LC_MESSAGES
+unlink /tmp/privatetest/LC_NUMERIC
+rmdir /tmp/public/publictest
+rmdir /tmp/public
+rmdir /tmp/privatetest
 localedef -i /collation /tmp/custom
 if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
 if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
@@ -199,6 +218,10 @@ LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
 echo localedef-ok
 """
 expected = b"""$ sh /checks
+LC_NUMERIC
+LC_MESSAGES
+decimal_point=":"
+LC_NUMERIC
 LC_COLLATE
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
@@ -504,14 +527,17 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "i18n", "i18n/locales", "usr", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
+        for folder in ("bin", "i18n", "i18n/locales", "usr", "usr/lib", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
                        "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
                        "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "unlink",
+        public = tarfile.TarInfo("usr/lib/locale")
+        public.type, public.mode, public.linkname = tarfile.SYMTYPE, 0o777, "/tmp/public"
+        tar.addfile(public)
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "ls", "unlink",
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
