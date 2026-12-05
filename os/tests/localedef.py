@@ -160,6 +160,14 @@ if localedef -c -f /charmap-classes -i /classes-warning /tmp/classes; then exit 
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
 if localedef -c -i /collation-warning /tmp/custom; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
+unlink /tmp/width/LC_CTYPE
+unlink /tmp/width-cp1251/LC_CTYPE
+if localedef -i /collation-missing -f /charmap-order /tmp/custom; then exit 158; else case $? in 4) ;; *) exit 159;; esac; fi
+LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
+if localedef -c -i /collation-missing -f /charmap-order /tmp/custom; then exit 160; else case $? in 1) ;; *) exit 161;; esac; fi
+LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
+if localedef -c -i /collation-missing-invalid -f /charmap-order /tmp/custom; then exit 162; else case $? in 2) ;; *) exit 163;; esac; fi
+LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
@@ -357,6 +365,26 @@ A
 localedef: /collation-warning: too many LC_COLLATE sort levels
 b
 a
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+b
+a
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+localedef: /collation-missing: undefined LC_COLLATE symbolic name
+b
+a
+d
+c
+localedef: /collation-missing-invalid: undefined LC_COLLATE symbolic name
+localedef: /collation-missing-invalid: undefined LC_COLLATE symbolic name
+localedef: /collation-missing-invalid: undefined LC_COLLATE symbolic name
+localedef: /collation-missing-invalid: unterminated collation weight sequence
+b
+a
+d
+c
 yesexpr="^[oO]"
 noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
@@ -396,6 +424,13 @@ with TemporaryDirectory() as temporary:
         add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
             + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
+        collate_missing = (b'LC_COLLATE\ncollating-element <abs> from "<b><lost>"\norder_start forward\n'
+                           b'<b>\n...\n<gap>\n<d> <lost>\n<abs>\n<a> "<b><abs><c>"\n<c> "<abs>"\n'
+                           b'order_end\nEND LC_COLLATE\n')
+        add("collation-missing", collate_missing)
+        add("collation-missing-invalid", collate_missing.replace(b'<c> "<abs>"', b'<c> "<abs>'))
+        add("charmap-order", b'<code_set_name> UTF-8\nCHARMAP\n<a> \\x61\n<b> \\x62\n<c> \\x63\n<d> \\x64\nEND CHARMAP\n')
+        add("missing-order", b"d\nc\na\nb\n")
         add("collation-words", b"y\nc\na\xc3\xa4\na-\nch\nb\n\xc3\xa4\n-a\nx\n\xc3\xa4a\n")
         add("collating-shell", b"""set -e
 LOCPATH=/tmp

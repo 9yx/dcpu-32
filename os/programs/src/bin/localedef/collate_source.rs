@@ -6,9 +6,9 @@ use dcpu32_user::{
     locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, RANK_SHIFT, RangeWeights, UNIQUE, encoded_ordinal, max_encoded_ordinal}},
 };
 use super::{
-    charmap_file::Symbols,
+    charmap_file::{Symbols, symbolic_name, valid_symbol},
     ctype_source::character,
-    source::{keyword, logical_line, quoted, quoted_symbols, uncomment, unicode_name},
+    source::{keyword, logical_line, named_character, quoted, quoted_symbols, uncomment},
 };
 
 type Error = &'static [u8];
@@ -21,7 +21,10 @@ enum Element {
     Symbol(Vec<u8>),
     Undefined,
     Ellipsis(u16),
+    Missing,
 }
+
+const MISSING_SYMBOL: Error = b"undefined LC_COLLATE symbolic name";
 
 enum Weight {
     Own,
@@ -74,29 +77,30 @@ pub(super) fn parse<'a>(
                 }
                 b"collating-symbol" | b"collating-element" => {
                     let (name, rest) = keyword(tail, comment);
-                    if !symbol_name(name) || character(name, symbols, escape, decoder).is_ok() || names.contains_key(name) {
+                    if symbolic_name(name).is_err() || character(name, symbols, escape, decoder).is_ok() || names.contains_key(name) {
                         return Err(b"invalid or duplicate collating name");
                     }
                     let element = if key == b"collating-element" {
                         let (from, text) = keyword(rest, comment);
                         if from != b"from" { return Err(b"expected from after collating-element name"); }
+                        let mut missing = 0;
                         let (bytes, remainder) = quoted_symbols(text, escape, |_| true, |name| {
-                            let scalar = match symbols {
-                                Some(symbols) => symbols.get(name).copied(),
-                                None => unicode_name(name).or_else(|| {
-                                    let [byte] = name else { return None };
-                                    byte.is_ascii_alphanumeric().then_some(char::from(*byte))
-                                }),
-                            };
-                            scalar.ok_or(b"undefined collating-element character".as_slice())
+                            if !valid_symbol(name) { return Err(b"invalid collating-element character name"); }
+                            let scalar = named_character(name, symbols);
+                            if scalar.is_none() {
+                                warn(MISSING_SYMBOL);
+                                missing += 1;
+                            }
+                            Ok(scalar)
                         })?;
                         let text = String::from_utf8(bytes).map_err(|_| b"invalid collating-element text".as_slice())?;
-                        if !uncomment(remainder, comment).is_empty() || text.chars().count() < 2
-                            || text.contains('\0') || names.values().any(|entry| matches!(entry, Element::Contraction(value) if value == &text))
+                        if !uncomment(remainder, comment).is_empty() || text.chars().count() + missing < 2
+                            || text.contains('\0') || (missing == 0
+                                && names.values().any(|entry| matches!(entry, Element::Contraction(value) if value == &text)))
                         {
                             return Err(b"invalid or duplicate collating-element text");
                         }
-                        Element::Contraction(text)
+                        if missing == 0 { Element::Contraction(text) } else { Element::Missing }
                     } else {
                         if !uncomment(rest, comment).is_empty() { return Err(b"unexpected collating-symbol operand"); }
                         Element::Symbol(name.to_vec())
@@ -124,12 +128,13 @@ pub(super) fn parse<'a>(
             return Err(b"too many LC_COLLATE weights");
         }
         let rank = (rows.len() + 1) as u16;
+        let mut resolve = |token: &[u8]| identify(token, &names, symbols, escape, decoder, warn);
         let element = if key == b"..." {
             Element::Ellipsis(rank)
         } else {
-            identify(key, &names, symbols, escape, decoder)?
+            resolve(key)?
         };
-        if order.insert(element.clone(), rank).is_some() {
+        if element != Element::Missing && order.insert(element.clone(), rank).is_some() {
             return Err(b"duplicate LC_COLLATE element");
         }
         let mut weights = if uncomment(tail, comment).is_empty() {
@@ -138,7 +143,7 @@ pub(super) fn parse<'a>(
             if matches!(element, Element::Symbol(_)) {
                 return Err(b"collating symbols cannot specify weights");
             }
-            parse_weights(tail, comment, escape, &element, |token| identify(token, &names, symbols, escape, decoder))?
+            parse_weights(tail, comment, escape, &element, resolve)?
         };
         if weights.len() > declared_levels { return Err(b"too many weights for LC_COLLATE element"); }
         weights.truncate(MAX_LEVELS);
@@ -151,12 +156,14 @@ pub(super) fn parse<'a>(
     for (index, (element, _)) in rows.iter().enumerate() {
         let Element::Ellipsis(rank) = *element else { continue };
         let bound = |row: &(Element, Vec<Weight>)| match row.0 {
-            Element::Character(character) => encoded_ordinal(codeset, character)
+            Element::Character(character) => encoded_ordinal(codeset, character).map(Some)
                 .ok_or(b"unrepresentable character at LC_COLLATE range endpoint".as_slice()),
+            Element::Missing => Ok(None),
             _ => Err(b"LC_COLLATE range endpoints must be characters".as_slice()),
         };
-        let before = index.checked_sub(1).map(|previous| bound(&rows[previous])).transpose()?.unwrap_or(0);
-        let end = rows.get(index + 1).map(bound).transpose()?.unwrap_or(max_encoded_ordinal(codeset));
+        let before = index.checked_sub(1).map_or(Ok(Some(0)), |previous| bound(&rows[previous]))?;
+        let end = rows.get(index + 1).map_or_else(|| Ok(Some(max_encoded_ordinal(codeset))), bound)?;
+        let (Some(before), Some(end)) = (before, end) else { continue };
         if before >= end { return Err(b"LC_COLLATE range endpoints are out of encoded order"); }
         let start = before + 1;
         if start == end { continue; }
@@ -189,6 +196,7 @@ pub(super) fn parse<'a>(
             .ok_or(b"weight missing from collation order".as_slice())
     };
     for (element, weights) in rows {
+        if element == Element::Missing { continue; }
         let own = order[&element];
         let default = if matches!(element, Element::Ellipsis(_)) { own | UNIQUE } else { own };
         let mut resolved = [default; MAX_LEVELS];
@@ -216,7 +224,7 @@ pub(super) fn parse<'a>(
                     definition.ranges.push(RangeWeights { start, end, weights: resolved });
                 }
             }
-            Element::Symbol(_) => (),
+            Element::Symbol(_) | Element::Missing => (),
         }
     }
     definition.ranges.sort_unstable_by_key(|range| range.start);
@@ -243,15 +251,15 @@ fn encode_weights(
 
 fn parse_weights(
     mut tail: &[u8], comment: u8, escape: u8, element: &Element,
-    identify: impl Fn(&[u8]) -> Result<Element, Error>,
+    mut identify: impl FnMut(&[u8]) -> Result<Element, Error>,
 ) -> Result<Vec<Weight>, Error> {
     let mut weights = Vec::new();
     loop {
         tail = tail.trim_ascii_start();
         let value = if let Some(quoted) = tail.strip_prefix(b"\"") {
-            let (expansion, rest) = parse_expansion(quoted, escape, &identify)?;
+            let (expansion, rest) = parse_expansion(quoted, escape, &mut identify)?;
             tail = rest.trim_ascii_start();
-            Weight::Expansion(expansion)
+            if expansion.is_empty() { Weight::Own } else { Weight::Expansion(expansion) }
         } else {
             let end = tail.iter().position(|&byte| byte == b';' || byte == comment).unwrap_or(tail.len());
             let (token, rest) = tail.split_at(end);
@@ -260,7 +268,10 @@ fn parse_weights(
                 b"" => Weight::Own,
                 b"IGNORE" => Weight::Ignore,
                 b"..." if matches!(element, Element::Undefined | Element::Ellipsis(_)) => Weight::Unique,
-                token => Weight::Reference(identify(token)?),
+                token => match identify(token)? {
+                    Element::Missing => Weight::Own,
+                    element => Weight::Reference(element),
+                },
             }
         };
         weights.push(value);
@@ -270,7 +281,7 @@ fn parse_weights(
 }
 
 fn parse_expansion<'a>(
-    tail: &'a [u8], escape: u8, identify: &impl Fn(&[u8]) -> Result<Element, Error>,
+    tail: &'a [u8], escape: u8, identify: &mut impl FnMut(&[u8]) -> Result<Element, Error>,
 ) -> Result<(Vec<Element>, &'a [u8]), Error> {
     let mut tail = core::str::from_utf8(tail).map_err(|_| b"invalid UTF-8 in collation weights".as_slice())?;
     let escape = char::from(escape);
@@ -279,6 +290,7 @@ fn parse_expansion<'a>(
         let rest = &tail[first.len_utf8()..];
         if first == '"' {
             if elements.is_empty() { return Err(b"empty collation weight sequence"); }
+            elements.retain(|element| *element != Element::Missing);
             return Ok((elements, rest.as_bytes()));
         }
         if first == '<' && first != escape {
@@ -295,19 +307,19 @@ fn parse_expansion<'a>(
     Err(b"unterminated collation weight sequence")
 }
 
-fn symbol_name(name: &[u8]) -> bool {
-    name.strip_prefix(b"<").and_then(|name| name.strip_suffix(b">")).is_some_and(|name| {
-        !name.is_empty() && !name.iter().any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'<' | b'>'))
-    })
-}
-
 fn identify(
     name: &[u8], names: &BTreeMap<Vec<u8>, Element>, symbols: Option<&Symbols>, escape: u8, decoder: Converter,
+    warn: &mut dyn FnMut(Error),
 ) -> Result<Element, Error> {
     if name == b"UNDEFINED" {
         Ok(Element::Undefined)
     } else if let Some(element) = names.get(name) {
         Ok(element.clone())
+    } else if let Ok(name) = symbolic_name(name) {
+        Ok(named_character(name, symbols).map(Element::Character).unwrap_or_else(|| {
+            warn(MISSING_SYMBOL);
+            Element::Missing
+        }))
     } else {
         character(name, symbols, escape, decoder).map(Element::Character)
             .map_err(|_| b"invalid or unsupported LC_COLLATE element".as_slice())

@@ -401,20 +401,30 @@ pub(super) fn unicode_name(symbol: &[u8]) -> Option<char> {
     char::from_u32(u32::from_str_radix(core::str::from_utf8(digits).ok()?, 16).ok()?)
 }
 
+pub(super) fn named_character(name: &[u8], symbols: Option<&Symbols>) -> Option<char> {
+    match symbols {
+        Some(symbols) => symbols.get(name).copied(),
+        None => unicode_name(name).or_else(|| {
+            let [byte] = name else { return None };
+            byte.is_ascii_alphanumeric().then_some(char::from(*byte))
+        }),
+    }
+}
+
 fn quoted_prefix<'a>(
     tail: &'a [u8], escape: u8, symbols: Option<&Symbols>,
 ) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
     quoted_symbols(tail, escape, |tail| symbols.is_some() || tail.first() == Some(&b'U'), |name| {
         match symbols {
-            Some(symbols) => symbols.get(name).copied().ok_or(b"undefined charmap symbolic name".as_slice()),
-            None => unicode_name(name).ok_or(b"invalid Unicode name".as_slice()),
+            Some(symbols) => symbols.get(name).copied().map(Some).ok_or(b"undefined charmap symbolic name".as_slice()),
+            None => unicode_name(name).map(Some).ok_or(b"invalid Unicode name".as_slice()),
         }
     })
 }
 
 pub(super) fn quoted_symbols<'a>(
     mut tail: &'a [u8], escape: u8, recognizes_symbol: impl Fn(&[u8]) -> bool,
-    resolve: impl Fn(&[u8]) -> Result<char, &'static [u8]>,
+    mut resolve: impl FnMut(&[u8]) -> Result<Option<char>, &'static [u8]>,
 ) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
     tail = tail.strip_prefix(b"\"").ok_or(b"expected quoted string".as_slice())?;
     let mut result = Vec::new();
@@ -431,9 +441,10 @@ pub(super) fn quoted_symbols<'a>(
         } else if byte == b'<' && recognizes_symbol(tail) {
             let end = tail.iter().position(|&value| value == b'>').ok_or(b"unfinished symbolic name".as_slice())?;
             let name = &tail[..end];
-            let scalar = resolve(name)?;
-            let mut utf8 = [0; 4];
-            result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
+            if let Some(scalar) = resolve(name)? {
+                let mut utf8 = [0; 4];
+                result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
+            }
             tail = &tail[end + 1..];
         } else {
             result.push(byte);

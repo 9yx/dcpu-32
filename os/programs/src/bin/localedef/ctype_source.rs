@@ -9,7 +9,7 @@ use dcpu32_user::{
 
 use super::{
     charmap_file::{Symbols, encoded_bytes, symbolic_name},
-    source::{keyword, logical_line, quoted, uncomment, unicode_name},
+    source::{keyword, logical_line, named_character, quoted, uncomment},
 };
 
 type Error = &'static [u8];
@@ -181,13 +181,7 @@ fn parse_mapping(input: &[u8], mut resolve: impl FnMut(&[u8]) -> Result<Option<c
 pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
     if name.starts_with(b"<") && name.ends_with(b">") {
         let name = symbolic_name(name)?;
-        return match symbols {
-            Some(symbols) => symbols.get(name).copied(),
-            None => unicode_name(name).or_else(|| {
-                let [byte] = name else { return None };
-                byte.is_ascii_alphanumeric().then_some(char::from(*byte))
-            }),
-        }.ok_or(UNDEFINED_SYMBOL);
+        return named_character(name, symbols).ok_or(UNDEFINED_SYMBOL);
     }
     if name.first() == Some(&escape) {
         let mut bytes = [0; 4];
