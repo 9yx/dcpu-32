@@ -213,6 +213,7 @@ LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:CyrTest:]]' /named-lines-utf8
 unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-range-utf8 /tmp/classes-copy
 LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:RangeTest:]]' /class-range-utf8-lines
+if localedef -i /classes-empty-member /tmp/classes-copy; then exit 197; else case $? in 4) ;; *) exit 198;; esac; fi
 if localedef -i /classes-range-width /tmp/classes-copy; then exit 175; else case $? in 4) ;; *) exit 176;; esac; fi
 unlink /tmp/classes-copy/LC_CTYPE
 localedef -f CP1251 -i /classes-range-cp1251 /tmp/classes-copy
@@ -530,6 +531,7 @@ LC_CTYPE
 \xc5\xbf
 \xc6\x80
 \xee\x80\x80
+localedef: /classes-empty-member: expected LC_CTYPE character
 localedef: /classes-range-width: invalid LC_CTYPE character range
 LC_CTYPE
 \x97
@@ -908,7 +910,8 @@ echo ifs-characters-ok
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'
-        add("classes-range-utf8", range_class % b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>")
+        add("classes-range-utf8", range_class % b"<U017E>;...;<U0181>;<UD7FF>;...;<UE001>;")
+        add("classes-empty-member", range_class % b"A;;Q")
         add("class-range-utf8-lines", "\u017d\n\u017f\n\u0180\n\u0182\n\ue000\n\ue002\n".encode())
         add("classes-range-width", range_class % b"<U007F>;...;<U0080>")
         add("classes-range-cp1251", range_class % b"<U2014>;...;<U2122>")

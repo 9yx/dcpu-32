@@ -164,12 +164,15 @@ fn parse_members(
     (codeset, decoder): (LocaleCodeset, Converter),
     mut insert: impl FnMut(char) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let mut names = operand_list(text, escape, b';');
+    let mut names = operand_list(text, escape, b';').peekable();
     let mut previous = resolve(names.next().unwrap_or_default())?;
     if let Some(ch) = previous {
         insert(ch)?;
     }
     while let Some(name) = names.next() {
+        if name.is_empty() && names.peek().is_none() {
+            break;
+        }
         if name == b"..." {
             let end = resolve(names.next().unwrap_or_default())?;
             if let (Some(first), Some(last)) = (previous, end) {
