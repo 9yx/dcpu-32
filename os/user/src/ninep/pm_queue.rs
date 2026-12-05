@@ -65,6 +65,11 @@ pub const QUERY_SYS_MODAL: u32 = 58;
 pub const SET_SYS_MODAL: u32 = 59;
 pub const SET_CAPTURE: u32 = 60;
 pub const QUERY_CAPTURE: u32 = 61;
+pub const GET_PHYS_KEY_STATE: u32 = 62;
+pub const GET_KEY_STATE: u32 = 63;
+pub const QUERY_KEY_STATE_TABLE: u32 = 64;
+pub const SET_KEY_STATE_TABLE: u32 = 65;
+pub const KEY_STATE_BYTES: usize = 256;
 pub const WM_SYSCOLORCHANGE: u16 = 0x002b;
 pub const WM_MOUSEMOVE: u16 = 0x0070;
 pub const WM_CHAR: u16 = 0x007a;
@@ -283,6 +288,7 @@ enum Reply {
     Destroy(u32),
     Window(WindowReply),
     AtomName,
+    KeyStateTable,
 }
 
 #[derive(Clone, Copy)]
@@ -300,10 +306,11 @@ impl Reply {
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
             Self::AtomName => ATOM_NAME_BYTES,
+            Self::KeyStateTable => KEY_STATE_BYTES,
         }
     }
 
-    fn write(self, output: &mut [u8], atom_name: &[u8; ATOM_NAME_BYTES]) -> Result<usize, u32> {
+    fn write(self, output: &mut [u8], atom_name: &[u8; ATOM_NAME_BYTES], key_states: &[u8; KEY_STATE_BYTES]) -> Result<usize, u32> {
         let output = output.get_mut(..self.size()).ok_or(EINVAL)?;
         let words = match &self {
             Self::Word(word) => {
@@ -317,6 +324,10 @@ impl Reply {
             }
             Self::AtomName => {
                 output.copy_from_slice(atom_name);
+                return Ok(output.len());
+            }
+            Self::KeyStateTable => {
+                output.copy_from_slice(key_states);
                 return Ok(output.len());
             }
             Self::Rect(rect) => &rect[..],
@@ -336,6 +347,25 @@ struct Queued {
     sequence: u64,
     message: Message,
 }
+
+impl Queued {
+    fn update_logical_key(self, states: &mut [u8; KEY_STATE_BYTES]) {
+        let (key, down, repeated) = match self.source {
+            QS_KEY if self.message.first & 2 != 0 => (
+                (self.message.second >> 16) as u8, self.message.first & 0x40 == 0, self.message.first & 0x80 != 0,
+            ),
+            QS_MOUSEBUTTON if (0x71..=0x79).contains(&self.message.id) => {
+                let button = self.message.id - 0x71;
+                ((button / 3 + 1) as u8, button % 3 != 1, false)
+            }
+            _ => return,
+        };
+        let state = &mut states[usize::from(key)];
+        if down && !repeated && *state & 0x80 == 0 { *state ^= 1; }
+        *state = (*state & 0x7f) | u8::from(down) << 7;
+    }
+}
+
 
 #[derive(Clone, Copy)]
 struct Timer {
@@ -358,6 +388,7 @@ impl Timer {
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
+    key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
     messages: [Option<Queued>; MESSAGES],
     timers: [Option<Timer>; TIMERS],
     len: usize,
@@ -368,6 +399,7 @@ pub(super) struct Queues {
 impl Queues {
     pub const fn new() -> Self {
         Self { queues: [None; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
+            key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: 0, last_sequence: 0 }
     }
@@ -390,6 +422,7 @@ impl Queues {
     pub fn close(&mut self, handle: u32) {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
+            self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
             self.remove_timers(|timer| timer.queue == handle);
         }
@@ -474,6 +507,26 @@ impl Queues {
         self.queues.iter().flatten().find(|queue| {
             queue.process == process && queue.thread == thread && !queue.handle_pending
         }).map(|queue| queue.handle)
+    }
+
+    pub(crate) fn logical_key_state(&self, handle: u32, key: u8) -> Result<u16, u32> {
+        self.owner_for_window_request(handle)?;
+        let value = self.key_states[self.index(handle)?][usize::from(key)];
+        Ok(u16::from(value & 0x80) << 8 | u16::from(value & 0x7f))
+    }
+
+    pub(crate) fn query_key_state_table(&mut self, handle: u32) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        self.queues[self.index(handle)?].as_mut().unwrap().reply = Some(Reply::KeyStateTable);
+        Ok(())
+    }
+
+    pub(crate) fn set_key_state_table(&mut self, handle: u32, states: [u8; KEY_STATE_BYTES]) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        let index = self.index(handle)?;
+        self.key_states[index] = states;
+        self.queues[index].as_mut().unwrap().reply = Some(Reply::Word(1));
+        Ok(())
     }
 
     pub fn window_creator(&self, handle: u32) -> Result<[u32; 2], u32> {
@@ -711,7 +764,7 @@ impl Queues {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
         if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(Reply::Word(handle))) {
-            let size = reply.write(out, &self.atom_names[slot])?;
+            let size = reply.write(out, &self.atom_names[slot], &self.key_states[slot])?;
             queue.handle_pending = false;
             queue.reply = None;
             self.queues[slot] = Some(queue);
@@ -741,8 +794,10 @@ impl Queues {
             return Ok(MESSAGE_BYTES);
         }
         let index = matched.ok_or(EAGAIN)?;
-        self.messages[index].ok_or(EBADF)?.message.write(out);
+        let record = self.messages[index].ok_or(EBADF)?;
+        record.message.write(out);
         if selection.op == GET {
+            record.update_logical_key(&mut self.key_states[slot]);
             self.messages.copy_within(index + 1..self.len, index);
             self.len -= 1;
             self.messages[self.len] = None;
@@ -763,6 +818,47 @@ mod tests {
         assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Ok(4));
         assert_eq!(u32::from_le_bytes(reply), queue);
         queue
+    }
+
+    #[test]
+    fn logical_key_table_tracks_removed_hardware_messages_and_is_queue_local() {
+        let mut queues = Queues::new();
+        let queue = bound(&mut queues, 1, 1, 8);
+        let other = bound(&mut queues, 1, 2, 8);
+        let mut table = [0; KEY_STATE_BYTES];
+        table[32] = 0x18;
+        table[255] = 0x81;
+        assert_eq!(queues.set_key_state_table(queue, table), Ok(()));
+        let mut word = [0; 4];
+        assert_eq!(queues.read(queue, &mut word, 0, [0; 2], |_, _| true), Ok(4));
+        assert_eq!(u32::from_le_bytes(word), 1);
+        assert_eq!(queues.logical_key_state(queue, 255), Ok(0x8001));
+        assert_eq!(queues.logical_key_state(other, 255), Ok(0));
+        assert_eq!(queues.query_key_state_table(queue), Ok(()));
+        let mut output = [0; KEY_STATE_BYTES];
+        assert_eq!(queues.read(queue, &mut output, 0, [0; 2], |_, _| true), Ok(KEY_STATE_BYTES));
+        assert_eq!(table, output);
+
+        for flags in [2, 0x82, 0xc2] {
+            queues.post_input(queue, Message { id: u32::from(WM_CHAR), first: flags, second: 32 << 16,
+                ..Message::default() }).unwrap();
+        }
+        queues.post(&post(queue, WM_CHAR, 2, 32 << 16), None, 0, 0, 0).unwrap();
+        queues.post_input(queue, Message { id: 0x71, ..Message::default() }).unwrap();
+        let mut message = [0; MESSAGE_BYTES];
+        queues.request(queue, &select(0, 0, PEEK), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.logical_key_state(queue, 32), Ok(0x18));
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
+        for expected in [0x8019, 0x8019, 0x19, 0x19] {
+            assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+            assert_eq!(queues.logical_key_state(queue, 32), Ok(expected));
+        }
+        assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.logical_key_state(queue, 1), Ok(0x8001));
+        queues.close(queue);
+        let next = bound(&mut queues, 1, 3, 8);
+        assert_eq!(queues.logical_key_state(next, 255), Ok(0));
     }
 
     #[test]

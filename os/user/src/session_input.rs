@@ -13,11 +13,12 @@ pub(crate) struct PhysicalKeyboard {
     held: u8,
     locks: u8,
     scans_down: [u32; 4],
+    new_presses: [u32; 4],
 }
 
 impl PhysicalKeyboard {
     pub(crate) const fn new() -> Self {
-        Self { held: 0, locks: 0, scans_down: [0; 4] }
+        Self { held: 0, locks: 0, scans_down: [0; 4], new_presses: [0; 4] }
     }
 
     pub(crate) fn update(&mut self, virtual_key: u32, scan: u32) -> bool {
@@ -30,6 +31,7 @@ impl PhysicalKeyboard {
             *word &= !mask;
         } else {
             *word |= mask;
+            if !was_down { self.new_presses[code / 32] |= mask; }
         }
         let bit = match virtual_key {
             0x10 if scan & 0x7f == 0x36 => 1,
@@ -48,6 +50,15 @@ impl PhysicalKeyboard {
             self.held |= bit;
         }
         was_down
+    }
+
+    pub(crate) fn take_scan_state(&mut self, scan: usize) -> u16 {
+        let Some(down) = self.scans_down.get(scan / 32) else { return 0; };
+        let mask = 1 << (scan % 32);
+        let presses = &mut self.new_presses[scan / 32];
+        let pressed = *presses & mask != 0;
+        *presses &= !mask;
+        u16::from(*down & mask != 0) << 15 | u16::from(pressed)
     }
 
     pub(crate) fn bios_flags(&self) -> u8 {

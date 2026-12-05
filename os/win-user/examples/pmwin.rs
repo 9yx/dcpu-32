@@ -623,3 +623,23 @@ pub extern "C" fn WINSETSYSMODALWINDOW(thread: &Thread<'_>, desktop: u32, target
 pub extern "C" fn WINQUERYSYSMODALWINDOW(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_sys_modal)(thread, desktop, lock) }
 }
+
+#[link_section = ".text.os2.212"]
+#[no_mangle]
+pub extern "C" fn WINGETPHYSKEYSTATE(desktop: u32, scan: i16) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_phys_key_state)(desktop, scan) }
+}
+
+#[link_section = ".text.os2.211"]
+#[no_mangle]
+pub extern "C" fn WINGETKEYSTATE(thread: &Thread<'_>, desktop: u32, key: i16) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_key_state)(thread, desktop, key) }
+}
+
+#[link_section = ".text.os2.213"]
+#[no_mangle]
+pub extern "C" fn WINSETKEYBOARDSTATETABLE(
+    thread: &Thread<'_>, desktop: u32, table: Option<&mut [u8; dcpu32_win_user::pmwin::KEY_STATE_BYTES]>, set: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_keyboard_state_table)(thread, desktop, table, set) }
+}

@@ -13,6 +13,7 @@ pub const PM_REMOVE: u32 = 1;
 pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
+pub const KEY_STATE_BYTES: usize = 256;
 const DEFAULT_QUEUE_SIZE: usize = 10;
 
 #[repr(C)]
@@ -297,6 +298,9 @@ pub struct QueueApi {
     pub query_sys_color: extern "C" fn(u32, i32, i32) -> i32,
     pub set_sys_colors: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, u32, i32, usize, *const i32) -> u32,
     pub alarm: extern "C" fn(u32, u16) -> u32,
+    pub get_phys_key_state: extern "C" fn(u32, i16) -> i16,
+    pub get_key_state: extern "C" fn(&Thread<'_>, u32, i16) -> i16,
+    pub set_keyboard_state_table: extern "C" fn(&Thread<'_>, u32, Option<&mut [u8; KEY_STATE_BYTES]>, u32) -> u32,
     pub query_desktop_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_object_window: extern "C" fn(u32) -> u32,
     pub register_class: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32,

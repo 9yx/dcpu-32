@@ -146,6 +146,33 @@ pub(super) extern "C" fn alarm(desktop: u32, style: u16) -> u32 {
     desktop_result(&request).unwrap_or_default()
 }
 
+pub(super) extern "C" fn get_key_state(thread: &Thread<'_>, desktop: u32, key: i16) -> i16 {
+    let request = wire::window_relation(wire::GET_KEY_STATE, session_window(desktop), u32::from(key as u8));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default() as i16
+}
+
+pub(super) extern "C" fn set_keyboard_state_table(
+    thread: &Thread<'_>, desktop: u32, table: Option<&mut [u8; wire::KEY_STATE_BYTES]>, set: u32,
+) -> u32 {
+    let (Some((_, fd)), Some(table)) = (queue_descriptor(thread), table) else { return 0; };
+    let desktop = session_window(desktop);
+    if set == 0 {
+        let request = wire::window_relation(wire::QUERY_KEY_STATE_TABLE, desktop, 0);
+        let Some(states) = queue_record(fd, &request) else { return 0; };
+        *table = states;
+        return 1;
+    }
+    let mut request = [0; 12 + wire::KEY_STATE_BYTES];
+    request[..12].copy_from_slice(&wire::window_relation(wire::SET_KEY_STATE_TABLE, desktop, 0));
+    request[12..].copy_from_slice(table);
+    queue_reply(fd, &request).unwrap_or_default()
+}
+
+pub(super) extern "C" fn get_phys_key_state(desktop: u32, scan: i16) -> i16 {
+    let request = wire::window_relation(wire::GET_PHYS_KEY_STATE, session_window(desktop), i32::from(scan) as u32);
+    desktop_result(&request).unwrap_or_default() as i16
+}
+
 pub(super) extern "C" fn query_sys_color(desktop: u32, index: i32, _reserved: i32) -> i32 {
     let request = wire::window_relation(wire::QUERY_SYS_COLOR, session_window(desktop), index as u32);
     desktop_result(&request).unwrap_or(u32::MAX) as i32

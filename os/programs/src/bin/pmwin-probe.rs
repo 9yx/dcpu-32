@@ -205,6 +205,67 @@ fn check_desktop_colors(
     Ok(())
 }
 
+fn check_logical_key_table(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::KEY_STATE_BYTES;
+    let get: extern "C" fn(&Thread<'_>, u32, i16) -> i16 =
+        unsafe { core::mem::transmute(entry(211, b"WINGETKEYSTATE")?) };
+    let copy: extern "C" fn(&Thread<'_>, u32, Option<&mut [u8; KEY_STATE_BYTES]>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(213, b"WINSETKEYBOARDSTATETABLE")?) };
+    let mut previous = [0; KEY_STATE_BYTES];
+    let mut table = [0; KEY_STATE_BYTES];
+    table[32] = 0x81;
+    table[33] = 0x80;
+    table[34] = 0x19;
+    table[255] = 0x81;
+    let mut result = [0x55; KEY_STATE_BYTES];
+    if copy(thread, HWND_DESKTOP, Some(&mut previous), 0) != 1
+        || copy(thread, HWND_OBJECT, Some(&mut result), 0) != 0 || result != [0x55; KEY_STATE_BYTES]
+        || copy(thread, HWND_DESKTOP, Some(&mut table), 1) != 1
+        || get(thread, DESKTOP_WINDOW, 32) as u16 != 0x8001
+        || get(thread, HWND_DESKTOP, 33) as u16 != 0x8000
+        || get(thread, HWND_DESKTOP, 34) != 0x19
+        || get(thread, HWND_DESKTOP, 255) as u16 != 0x8001
+        || copy(thread, DESKTOP_WINDOW, Some(&mut result), 0) != 1 || table != result
+        || copy(thread, HWND_DESKTOP, Some(&mut previous), 1) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_physical_key_state(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>,
+) -> Result<(), u32> {
+    let get: extern "C" fn(u32, i16) -> i16 =
+        unsafe { core::mem::transmute(entry(212, b"WINGETPHYSKEYSTATE")?) };
+    let scan = 0x1e;
+    if get(HWND_DESKTOP, scan) != 0 || get(HWND_OBJECT, scan) != 0 || get(HWND_DESKTOP, -1) != 0 {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN press key\n").map_err(|_| line!())?;
+    for _ in 0..128 {
+        match get(HWND_DESKTOP, scan) as u16 {
+            0 => continue,
+            0x8001 => {
+                if get(DESKTOP_WINDOW, scan) as u16 != 0x8000 { return Err(line!()); }
+                write_all(1, b"native PMWIN release key\n").map_err(|_| line!())?;
+                for _ in 0..128 {
+                    match get(HWND_DESKTOP, scan) as u16 {
+                        0 => return Ok(()),
+                        0x8000 => continue,
+                        _ => return Err(line!()),
+                    }
+                }
+                return Err(line!());
+            }
+            _ => return Err(line!()),
+        }
+    }
+    Err(line!())
+}
+
 fn check_desktop_settings(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>,
 ) -> Result<(), u32> {
@@ -514,6 +575,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     };
     check_atoms(&entry)?;
     check_desktop_settings(&entry)?;
+    check_physical_key_state(&entry)?;
     check_clipboard(&entry)?;
     let query_version: extern "C" fn(u32) -> u32 =
         unsafe { core::mem::transmute(entry(250, b"WINQUERYVERSION")?) };
@@ -570,6 +632,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     }
 
     expect!(anchor != 0 && queue != 0);
+    check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
     let before = millis()?;
     let sampled = get_current_time(anchor);

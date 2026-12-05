@@ -14,10 +14,23 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut idle = 0;
     let mut painted = false;
     let mut child_painted = false;
+    let mut pressed = false;
+    let mut released = false;
     // Includes the cross-process system atom test before the window and paint checks.
     for _ in 0..50_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
+        let press = b"native PMWIN press key\n";
+        if !pressed && output.windows(press.len()).any(|line| line == press) {
+            assert!(machine.bus.receive_key(b'A', 0x1e, 0));
+            pressed = true;
+        }
+        let release = b"native PMWIN release key\n";
+        if !released && output.windows(release.len()).any(|line| line == release) {
+            assert!(pressed);
+            assert!(machine.bus.receive_key(b'A', 0x9e, 0));
+            released = true;
+        }
         let surface = b"native PMWIN surface visible\n";
         if !painted && output.windows(surface.len()).any(|line| line == surface) {
             let hgc = machine.bus.hgc().unwrap();
@@ -41,7 +54,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
         }
         let success = b"native PMWIN queue passed\n";
         if output.windows(success.len()).any(|line| line == success) {
-            assert!(child_painted);
+            assert!(released && child_painted);
             let frame = machine.bus.hgc().unwrap().frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;
             assert_eq!(frame.pixels[offset], frame.pixels[offset + 1]);

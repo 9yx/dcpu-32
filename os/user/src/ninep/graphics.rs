@@ -1265,6 +1265,13 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Some((header, states)) = bytes.split_first_chunk::<12>() {
+            if header == &pm_queue::window_relation(pm_queue::SET_KEY_STATE_TABLE, 1, 0) {
+                let states = states.try_into().map_err(|_| EINVAL)?;
+                self.pm_queues.set_key_state_table(queue, states)?;
+                return Ok(bytes.len());
+            }
+        }
         if let Some((header, name)) = bytes.split_first_chunk::<12>() {
             if header[4..8] == pm_queue::ATOM_REQUEST.to_le_bytes() {
                 return self.pm_atom_request(queue, header, name);
@@ -1414,6 +1421,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     let owner = self.pm_clipboard_window(window)?;
                     self.clipboard.as_mut().ok_or(ENOENT)?.set_pm_owner(owner)?;
                     self.pm_queues.set_reply(queue, 1);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::GET_KEY_STATE && window == 1 && u32::from_le_bytes(range) <= 255 {
+                    let state = self.pm_queues.logical_key_state(queue, range[0])?;
+                    self.pm_queues.set_reply(queue, u32::from(state));
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_KEY_STATE_TABLE && window == 1 && range == [0; 4] {
+                    self.pm_queues.query_key_state_table(queue)?;
                     return Ok(record.len());
                 }
                 if operation == pm_queue::QUERY_CAPTURE && window == 1 && u32::from_le_bytes(range) <= 1 {
@@ -3257,6 +3273,13 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let [source, verb, window] = request.as_chunks::<4>().0 else { unreachable!() };
                     if offset != 0 { return Err(EINVAL); }
                     match u32::from_le_bytes(*verb) {
+                        pm_queue::GET_PHYS_KEY_STATE if u32::from_le_bytes(*window) == 1 => {
+                            let scan = u32::from_le_bytes(*source) as usize;
+                            self.calls.notify(slot, None, 0)?;
+                            let state = self.physical_keyboard.take_scan_state(scan);
+                            self.calls.replace_local_result(slot, i32::from(state))?;
+                            return Ok(request.len());
+                        }
                         pm_queue::QUERY_SYS_COLOR if u32::from_le_bytes(*window) == 1 => {
                             let index = i32::from_le_bytes(*source);
                             self.calls.notify(slot, None, self.pm_system_colors.query(index))?;
@@ -4913,6 +4936,40 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_physical_key_state_reports_down_and_unread_presses_independently() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: false, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let query = |export: &mut GraphicsExport<'_, Probe<'_>>, scan| {
+            let fd = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+            let request = pm_queue::window_relation(pm_queue::GET_PHYS_KEY_STATE, 1, scan);
+            assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+            let mut reply = [0; pm_queue::SEND_RESULT_BYTES];
+            assert_eq!(export.read(fd, 0, &mut reply), Ok(reply.len()));
+            export.close(fd);
+            assert_eq!(reply[..4], [0; 4]);
+            u32::from_le_bytes(reply[4..].try_into().unwrap())
+        };
+        assert_eq!(query(&mut export, 0x1e), 0);
+        export.enqueue_key(u32::from(b'A'), 0x1e, 0, false).unwrap();
+        assert_eq!(query(&mut export, 0x1e), 0);
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        assert_eq!(query(&mut export, 0x30), 0);
+        assert_eq!(query(&mut export, 0x1e), 0x8001);
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        assert_eq!(query(&mut export, 0x1e), 0x8000);
+        export.enqueue_hardware_key(u32::from(b'A'), 0x9e, 0).unwrap();
+        assert_eq!(query(&mut export, 0x1e), 0);
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        export.enqueue_hardware_key(u32::from(b'A'), 0x9e, 0).unwrap();
+        assert_eq!(query(&mut export, 0x1e), 1);
+        assert_eq!(query(&mut export, 0x1e), 0);
+        assert_eq!(query(&mut export, u32::MAX), 0);
     }
 
     #[test]
