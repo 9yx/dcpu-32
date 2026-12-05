@@ -1,4 +1,4 @@
-English · [Русский](assembler.ru.md)
+English · [Русский](assembler.ru.md) · [简体中文](assembler.zh-Hans.md) · [日本語](assembler.ja.md)
 
 <a id="ассемблер-dcpu-32"></a>
 

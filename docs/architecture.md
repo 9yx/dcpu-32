@@ -1,4 +1,4 @@
-English · [Русский](architecture.ru.md)
+English · [Русский](architecture.ru.md) · [简体中文](architecture.zh-Hans.md) · [日本語](architecture.ja.md)
 
 <a id="архитектура-эмулятора"></a>
 

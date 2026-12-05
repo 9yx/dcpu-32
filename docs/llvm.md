@@ -1,4 +1,4 @@
-English · [Русский](llvm.ru.md)
+English · [Русский](llvm.ru.md) · [简体中文](llvm.zh-Hans.md) · [日本語](llvm.ja.md)
 
 <a id="нативный-backend-dcpu-32-для-llvm-2316"></a>
 

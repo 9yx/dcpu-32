@@ -1,4 +1,4 @@
-[English](virtio-gpu.md) · Русский
+[English](virtio-gpu.md) · Русский · [简体中文](virtio-gpu.zh-Hans.md) · [日本語](virtio-gpu.ja.md)
 
 # Цветной экран VirtIO-GPU
 

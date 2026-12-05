@@ -1,4 +1,4 @@
-English · [Русский](hgc.ru.md)
+English · [Русский](hgc.ru.md) · [简体中文](hgc.zh-Hans.md) · [日本語](hgc.ja.md)
 
 # Hercules Graphics Card GB101
 

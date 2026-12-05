@@ -1,4 +1,4 @@
-English · [Русский](conformance.ru.md)
+English · [Русский](conformance.ru.md) · [简体中文](conformance.zh-Hans.md) · [日本語](conformance.ja.md)
 
 <a id="dcpu-32-v1--контрольные-примеры-и-план-верификации"></a>
 

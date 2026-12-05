@@ -1,4 +1,4 @@
-[English](FONT.md) · Русский
+[English](FONT.md) · Русский · [简体中文](FONT.zh-Hans.md) · [日本語](FONT.ja.md)
 
 # IBM MDA 9×14 bitmap
 

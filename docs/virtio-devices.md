@@ -1,4 +1,4 @@
-English · [Русский](virtio-devices.ru.md)
+English · [Русский](virtio-devices.ru.md) · [简体中文](virtio-devices.zh-Hans.md) · [日本語](virtio-devices.ja.md)
 
 <a id="устройства-virtio-в-dcpu-32"></a>
 

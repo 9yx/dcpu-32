@@ -1,4 +1,4 @@
-[English](gpi.md) · Русский
+[English](gpi.md) · Русский · [简体中文](gpi.zh-Hans.md) · [日本語](gpi.ja.md)
 
 # GPI OS/2 1.1 в DCPU-32
 

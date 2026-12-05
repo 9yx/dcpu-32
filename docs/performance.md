@@ -1,4 +1,4 @@
-English · [Русский](performance.ru.md)
+English · [Русский](performance.ru.md) · [简体中文](performance.zh-Hans.md) · [日本語](performance.ja.md)
 
 <a id="измерения-эмулятора-dcpu-32"></a>
 

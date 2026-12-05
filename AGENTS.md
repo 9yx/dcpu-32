@@ -1,4 +1,4 @@
-English · [Русский](AGENTS.ru.md)
+English · [Русский](AGENTS.ru.md) · [简体中文](AGENTS.zh-Hans.md) · [日本語](AGENTS.ja.md)
 
 <a id="правила-проекта-dcpu-32"></a>
 

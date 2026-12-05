@@ -1,0 +1,111 @@
+[English](pmwin.md) · [Русский](pmwin.ru.md) · 简体中文 · [日本語](pmwin.ja.md)
+
+<a id="presentation-manager-в-dcpu-32"></a>
+
+<a id="presentation-manager-in-dcpu-32"></a>
+
+# DCPU-32 中的 Presentation Manager
+
+本机 Rust 模块 PMWIN 使用 OS/2 1.10（4.99）的名称和序数。来自 `Disk04.img` 的原始 PMWIN.DLL 具有 SHA-256 `26bd7c68fe20bf6036473215fbb80ec4615b934be784be7848667f1612edc977`。[列表](pmwin-exports.tsv) 枚举了常驻表和非常驻表中的 321 个命名导出。`native_entry` 中的破折号表示尚未实现的入口点。函数契约在 [Microsoft OS/2 Programmer’s Reference, Volume 2](../docs/os_2/Microsoft_-_OS2_Programmers_Reference_Volume_2_Version_1.1_1989.pdf) 中描述。
+
+[本机 DLL](win-user/examples/pmwin.rs) 管理 HAB 和 HMQ，发送和过滤消息，并返回时间和指针位置。应用程序传递线程上下文和 QMSG 缓冲区。图形服务器通过 `/dev/pmqueue` 发出 HMQ。队列绑定到线程和打开的文件描述符，发送方通过 HMQ 寻址。服务器在发送时记录时间和指针位置。大小为零时选择十个条目。使用 PM_REMOVE 读取会移除所选条目，同时保留其余条目的顺序。WinGetMsg 等待合适的消息，并在收到 WM_QUIT 后返回 FALSE。WinWaitMsg 等待自上次队列扫描以来的合适新消息，保留消息以供读取。根据构建 4.99 的行为，WinTerminate 返回成功，并保持队列可访问，直到 WinDestroyMsgQueue。
+
+图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
+
+WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。
+
+WinSetWindowPos 和 WinShowWindow 将几何形状、顺序和可见性存储在图形服务注册表中。WinIsWindowVisible 考虑祖先可见性。具有无效区域的可见窗口在已发布消息和定时器之后接收 WM_PAINT。WinInvalidateRect 将区域裁剪到窗口边界，WinQueryUpdateRect 返回其边界矩形。使用子窗口标志时，WinInvalidateRect 将区域转换为每个可见后代的坐标。WinValidateRect 支持验证整个窗口区域，并在使用相同标志时验证整个子树。
+
+WinSetMultWindowPos 在图形服务的一次操作中更新具有相同父窗口的多个窗口。较大的数组通过 9P 分块传输。窗口过程可以在服务应用这批更新前调整位置，并在整批更新可见后收到通知。
+
+WinIsWindow 检查 HWND 的有效性，WinIsChild 检查子树成员资格，包括窗口本身。WinMapWindowPoints 从服务器树获取偏移量，并根据 OS/2 4.99 的有符号低字规则转换坐标。WinWindowFromPoint 考虑可见性和窗口顺序，在直接子窗口或所有后代中搜索，并可锁定找到的 HWND。这些查询在创建 HMQ 之前即可工作。对 CS_HITTEST 的特殊处理仍有待完成。
+
+WinLockWindow 为 HWND 维护每进程的锁计数。WinQueryWindowLockCount 返回总计数。同一进程的另一个线程可以释放锁，进程终止会释放其锁。WinDestroyWindow 发送 WM_DESTROY，然后通过 POSIX poll 等待，直到图形服务能够删除该子树。在等待期间，对该子树的新锁会被拒绝。
+
+WinQueryWindow 查找父窗口、最上和最下的直接子窗口，以及当前 Z 序中的相邻窗口。图形服务可以在同一请求中锁定找到的 HWND。WinCreateWindow 接受来自同一队列的属主。WinSetOwner 更改或清除此关联。QW_OWNER 返回存储的 HWND，包括属主已被销毁的情况。QW_FRAMEOWNER 在属主的存活祖先中搜索具有相同父窗口的窗口。用于 ALT+ESC 的主窗口遍历仍未确定。
+
+WinQueryClassName 将类名复制到缓冲区并附加终止 NUL。对于零长度，调用者提供足以容纳完整名称的空间。WinQueryWindowProcess 从窗口的队列获取创建者的 PID 和 TID。对于桌面和对象窗口，返回图形服务的 PID 及其主线程的 TID。
+
+WinIsWindowEnabled 读取窗口自身的 WS_DISABLED 位。WinEnableWindow 更改此位，并同步向被更改的应用程序窗口发送 WM_ENABLE，包括同一会话中的另一个进程。桌面和对象窗口也允许更改状态。图形服务为进程中的子窗口保留其自身的位。使用相同值重复调用不会改变状态和消息队列。
+
+WinEnableWindowUpdate 更改窗口及其子树的可见性，而不发送 WM_SHOW。恢复应用程序窗口的可见性时，图形服务使其整个客户区无效。桌面隐藏时，其表面不参与输出。
+
+WinSetFocus 更改桌面内的焦点，并同步发送 WM_SETFOCUS。在焦点丢失通知时，WinQueryFocus 仍返回先前的 HWND，而在焦点获得通知时，它已返回新的 HWND。销毁窗口会在 WM_DESTROY 之前移除焦点。根据请求，WinQueryFocus 锁定返回的 HWND。窗口激活和通过焦点传递硬件输入仍未确定。
+
+WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。
+
+WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
+
+WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读。通过 QWL_HMQ 重新分配队列仍未确定。
+
+移动、缩小、隐藏或销毁子窗口会使父窗口的暴露部分无效。在不调整大小的情况下移动时，子窗口先前被裁剪的部分如果落在可见区域内，也会变为无效。SWP_NOREDRAW 抑制由位置和可见性变化引起的无效化。
+
+WinFillRect 用逻辑表中的颜色填充半开矩形。WinInvertRect 反转像素位。两个函数都在设备坐标中工作，遵守 HPS 裁剪并保留其属性。
+
+WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 GPI 呈现空间大小与桌面窗口或其子窗口的客户区一致。对于内存上下文，应用程序首先选择位图，如[客户机示例](programs/src/bin/pmwin-probe.rs)中所示。通过 `/dev/pmqueue`，WinBeginPaint 获取更新区域并将绘制限制在该区域。WinEndPaint 恢复 GPI 状态，并通过 9P 和 Sysmem 以 MONO1 格式传输更改的区域。调用之间的新无效化会保留到下一次 WM_PAINT。如果传输失败，DLL 会再次使该区域无效。
+
+图形服务检查 HWND 属主的 PID 和区域边界，在表面大小不变时保留相邻像素，并在 Hercules 上输出窗口。子窗口的表面遵循其祖先的几何形状和可见性，被裁剪到它们的客户区，并按其分支的顺序输出。关闭窗口或队列会删除表面。缓冲区使用四个共享合成器槽，每个槽最多 720 × 348 像素。自动创建 GPI 呈现空间仍未确定。
+
+WinSendMsg 对同一线程中的窗口直接调用窗口过程。对于远程 HWND，同步调用通过 `/dev/pmsend` 进行，并返回窗口过程的结果。发送方等待时，通过其 HMQ 处理传入的同步调用。此类调用绕过已投递消息过滤器，并在队列中保留已投递消息。在地址空间之间，协议将两个 32 位 MPARAM 作为值传输。
+
+WinQueryQueueStatus 返回当前队列的新消息和待处理已投递消息、同步调用、定时器和重绘的掩码。该查询不移除消息，也不更改 WinWaitMsg 状态。硬件输入指示器将在其被投递到 PM 队列后出现。
+
+WinInSendMsg 确定窗口过程是否正在执行来自另一线程的同步投递。该标志在嵌套调用中保留，并在窗口过程返回后恢复。HAB 值不影响结果。
+
+WinQueryVersion 返回在 PMWIN OS/2 4.99 中观察到的值 0x00000A0A。该调用不需要初始化 PM 或创建队列。
+
+WinQuerySysValue 通过图形服务读取桌面系统参数。大小取自设备，而双击时间、按钮交换和光标闪烁速率与 Win32 会话设置匹配。WinSetSysValue 仅更改可写参数。WinAlarm 使用这些设置中所选信号的持续时间和频率，并通过现有扬声器端口发送信号。
+
+WinQuerySysColor 读取系统 RGB 颜色。WinSetSysColors 接受顺序 RGB 表或索引与 RGB 对。图形服务将表作为整体应用，向桌面的子窗口投递 WM_SYSCOLORCHANGE，并在投递后安排重绘。WinBeginPaint 为 GPI 获取当前调色板，WinFillRect 将其用于系统索引。与已验证的 OS/2 4.99 构建中一样，使用 LCOL_RESET 和空表调用会保留当前颜色。
+
+WinSetSysModalWindow 在共享图形会话中设置系统模态窗口。模态期间的物理按键和鼠标按钮会进入模态窗口或其子窗口的 PM 队列。其他窗口的队列继续接收应用程序消息。WinQuerySysModalWindow 返回当前窗口，并根据请求保持它直到调用 WinLockWindow。
+
+WinSetCapture 将指针固定到 PM 窗口或线程队列。WinQueryCapture 返回捕获窗口，并根据请求保持它直到调用 WinLockWindow。释放捕获时，图形服务根据当前指针位置重新确定 WM_MOUSEMOVE 的接收者。
+
+WinGetPhysKeyState 通过图形服务按扫描码读取硬件状态。高位指示按键是否被按住，低位报告新的按下并在读取时清除。
+
+WinGetKeyState 从队列表读取虚拟键。WinSetKeyboardStateTable 在应用程序和服务之间复制整个 256 字节表。接收硬件消息会更新逻辑键和按钮。硬件状态可通过 WinGetPhysKeyState 独立获取。
+
+WinRegisterWindowDestroy 更改窗口的注册计数器。当计数器为正时，WinDestroyWindow 在 WM_DESTROY 之前同步向桌面窗口投递 WM_OTHERWINDOWDESTROYED。该消息携带正在销毁的窗口的 HWND。
+
+WinBroadcastMsg 向选定窗口发送同步或延迟消息。图形服务在投递前固定接收者列表，BMSG_POSTQUEUE 模式向每个活动队列投递一条 HWND 为空的消息。
+
+WinQueryWindowTextLength 通过带 WPM_CCHTEXT 标志的 WM_QUERYWINDOWPARAMS 向窗口过程请求长度。从另一线程或进程调用时，接收者在其自己的内存中创建 WNDPARAMS。仅数值结果通过 9P 返回。
+
+WinSetWindowText 使用 WPM_TEXT 标志调用 WM_SETWINDOWPARAMS。跨进程调用通过 POSIX 和 9P 分块投递字符串。服务仅在完整传输后调用接收者，并且只有接收者的队列可以通过调用标识符读取缓冲区。
+
+WinQueryWindowText 使用 WPM_TEXT 和 WPM_CCHTEXT 标志调用 WM_QUERYWINDOWPARAMS。在远程调用中，服务在请求的容量内收集文本，并在窗口过程响应后将其返回给调用者。
+
+WinSubclassWindow 为单个 HWND 替换窗口过程并返回先前的窗口过程。当投递到同一进程的另一线程队列时，替换也适用。注册类会为新窗口保留原始过程。
+
+WinSendDlgItemMsg 通过 WinWindowFromID 按 ID 查找子窗口，并通过 WinSendMsg 同步调用其窗口过程。WinSetDlgItemText 使用相同的窗口查找，并通过 WinSetWindowText 传递字符串。WinQueryDlgItemText 为找到的窗口调用 WinQueryWindowText。WinQueryDlgItemShort 将十进制文本转换为 16 位值，并在后缀无效时保留数字前缀。WinSetDlgItemShort 将有符号或无符号 16 位值转换为十进制 ASCII 字符串。
+
+WinQueryWindowPtr 和 WinSetWindowPtr 在窗口的保留内存中读取和写入指针值。对于索引 QWP_PFNWP，窗口过程的地址存储在进程自己的注册表中。
+
+WinMapDlgPoints 将对话框坐标转换为像素并转换回来。对于使用系统字体 8×8 的 PM 模式，水平单位等于字符单元宽度的四分之一，垂直单位等于其高度的八分之一。
+
+WinEnumDlgItem 按 Z 序枚举对话框的直接子窗口。起始 HWND 可以属于嵌套窗口。图形服务在查找操作期间根据需要锁定选定的 HWND。
+
+WinQueryQueueInfo 返回 PID、TID 和队列容量。HMQ_CURRENT 表示调用线程的队列。不完整的请求仅复制结构中请求的整数字。
+
+WinOpenClipbrd 代表线程获取图形会话的共享剪贴板。等待繁忙的剪贴板通过 POSIX poll 进行，并允许传入的同步 PM 消息。WinCloseClipbrd 释放获取，WinEnumClipbrdFmts 独立于剪贴板获取从共享存储枚举格式。
+
+WinQueryClipbrdFmtInfo 通过 Win32 应用程序使用的同一缓冲区报告格式属性。无需获取缓冲区即可进行查询。如果格式不存在，则保留输出值。PM 报告其对应的格式编号以及平坦地址空间中文本的 CFI_POINTER。
+
+WinSetClipbrdData 从内存范围存储文本和任意数据，并接受位图和图元文件作为 GPI 对象。对象成功传输后，除非应用程序指定了 CFI_OWNERFREE，否则释放原始句柄。位图传输调色板、物理尺寸和图像行。WinQueryClipbrdData 将对象恢复到接收者的内存中或返回所需大小。标准 PM 图形格式使用它们自己的表示。文本和用户数据与 Win32 一起存储在共享缓冲区中。
+
+9P 服务在完全接收写入后同时发布数据和标志。延迟格式会在属主处触发 WM_RENDERFMT。PMWIN 在通过 POSIX poll 等待时处理队列消息。
+
+WinSetClipbrdOwner 独立于剪贴板获取分配属主。WinQueryClipbrdOwner 可以锁定返回的 HWND。WinEmptyClipbrd 向属主投递 WM_DESTROYCLIPBOARD 并清除数据。当属主窗口被销毁时，PMWIN 向其发送 WM_RENDERALLFMTS 并释放所有权。
+
+WinSetClipbrdViewer 分配单个 PM 查看器并立即向其投递 WM_DRAWCLIPBOARD。WinQueryClipbrdViewer 可以锁定 HWND。WinCloseClipbrd 在缓冲区更改后投递通知。当窗口被销毁时，注册被移除。Win32 应用程序为共享缓冲区保留自己的查看器链。
+
+WinCreateAtomTable 和 WinQuerySystemAtomTable 通过 POSIX 和 9P 向应用程序开放私有和共享原子表。名称区分大小写，数字原子不占用条目。WinAddAtom 和 WinDeleteAtom 更改引用计数。私有表在进程终止时释放。会话保留 32 个表（包括系统表）以及 256 个长度最多为 255 字节的名称。大小和桶计数参数保留在签名中。
+
+WinGetCurrentTime 通过 POSIX 单调时钟返回自系统启动以来的毫秒数。与 OS/2 4.99 中一样，该调用不依赖于传入的 HAB，也不依赖于队列是否存在。
+
+WinStartTimer 创建或更新窗口定时器。当 HWND 为空时，图形服务分配一个线程定时器 ID。WM_TIMER 通过队列过滤器传递，错过的间隔被合并为单个待处理消息。WinWaitMsg 在新的 WM_TIMER 上唤醒。在未移除的情况下窥视后，该实例不再唤醒 WinWaitMsg。WinStopTimer 删除定时器以及待处理通知。对于阻塞读取，DLL 通过 9P 获取最近合适的截止时间，并将剩余时间传递给 POSIX poll。
+
+运行 `make -C os pmwin-check` 构建 DLL 和客户机镜像。[客户机程序](programs/src/bin/pmwin-probe.rs) 通过 POSIX 和 9P 从归档中加载 `/native/PMWIN.DLL`，按名称和序号匹配地址，并验证从另一个进程发送。 [图形服务器](user/src/ninep/pm_queue.rs) 按过滤器执行选择，并通过 POSIX poll 报告其就绪状态。单个会话最多持有 24 个队列，并保留最多 256 个条目。微内核提供隔离和 IPC。
+
+[RECTL 操作](win-user/src/pmwin/rect.rs) 包括构造、复制、比较、偏移、膨胀、交集、并集和减法。该结构存储四个 LONG。与原始 4.99 中一样，WinCopyRect 复制所有位，几何操作使用低有符号字。左边缘和下边缘包含在矩形中。上边缘和右边缘被排除。WinMakeRect 和 WinMakePoints 就地将会坐标转换为有符号字。

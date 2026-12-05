@@ -1,4 +1,4 @@
-[English](gdi.md) · Русский
+[English](gdi.md) · Русский · [简体中文](gdi.zh-Hans.md) · [日本語](gdi.ja.md)
 
 # GDI в гостевой ОС DCPU-32
 

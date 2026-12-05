@@ -1,4 +1,4 @@
-[English](README.md) · Русский
+[English](README.md) · Русский · [简体中文](README.zh-Hans.md) · [日本語](README.ja.md)
 
 # Гостевая ОС DCPU-32
 

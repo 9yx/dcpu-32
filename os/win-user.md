@@ -1,4 +1,4 @@
-English · [Русский](win-user.ru.md)
+English · [Русский](win-user.ru.md) · [简体中文](win-user.zh-Hans.md) · [日本語](win-user.ja.md)
 
 <a id="user-в-гостевой-ос-dcpu-32"></a>
 

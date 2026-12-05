@@ -1,4 +1,4 @@
-English · [Русский](sysmem.ru.md)
+English · [Русский](sysmem.ru.md) · [简体中文](sysmem.zh-Hans.md) · [日本語](sysmem.ja.md)
 
 <a id="sysmem-и-разделяемые-буферы"></a>
 

@@ -1,4 +1,4 @@
-English · [Русский](abi.ru.md)
+English · [Русский](abi.ru.md) · [简体中文](abi.zh-Hans.md) · [日本語](abi.ja.md)
 
 <a id="dcpu-32-v1-программный-двоичный-интерфейс"></a>
 

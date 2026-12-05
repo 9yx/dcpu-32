@@ -1,4 +1,4 @@
-[English](platform.md) · Русский
+[English](platform.md) · Русский · [简体中文](platform.zh-Hans.md) · [日本語](platform.ja.md)
 
 # DCPU-32 • Спецификация платформы v1
 

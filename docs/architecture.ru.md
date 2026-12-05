@@ -1,4 +1,4 @@
-[English](architecture.md) · Русский
+[English](architecture.md) · Русский · [简体中文](architecture.zh-Hans.md) · [日本語](architecture.ja.md)
 
 # Архитектура эмулятора
 

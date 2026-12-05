@@ -1,4 +1,4 @@
-[English](rust-apps.md) · Русский
+[English](rust-apps.md) · Русский · [简体中文](rust-apps.zh-Hans.md) · [日本語](rust-apps.ja.md)
 
 # Компиляция Rust для DCPU-32
 

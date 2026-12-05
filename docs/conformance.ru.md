@@ -1,4 +1,4 @@
-[English](conformance.md) · Русский
+[English](conformance.md) · Русский · [简体中文](conformance.zh-Hans.md) · [日本語](conformance.ja.md)
 
 # DCPU-32 v1 • Контрольные примеры и план верификации
 

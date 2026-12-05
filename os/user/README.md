@@ -1,4 +1,4 @@
-English · [Русский](README.ru.md)
+English · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [日本語](README.ja.md)
 
 <a id="интерфейс-гостевого-процесса"></a>
 
@@ -577,6 +577,8 @@ For regular files, `F_GETLK`, `F_SETLK`, `F_SETLKW`, and the commands `F_OFD_*` 
 A process lock is released when any of its descriptors for the same file is closed and after the process exits. After `fork`, the child receives a reference to the open description if the descriptor is inherited. Description locks remain in effect as long as at least one descriptor refers to it. Closing `FD_CLOEXEC` follows the same rules.
 
 A non-blocking request reports a conflict via `EAGAIN`. A blocking request remembers the absolute range before waiting. An intercepted signal terminates it with `EINTR` without acquisition. A detected wait cycle between process owners yields `EDEADLK`. The service limit is 64 held ranges. [C ABI](include/fcntl.h) · [Guest example](src/bin/lock-probe.rs) · [POSIX fcntl](https://pubs.opengroup.org/onlinepubs/9799919799/functions/fcntl.html)
+
+<a id="синхронная-запись"></a>
 
 <a id="синхронное-чтение-и-запись"></a>
 
