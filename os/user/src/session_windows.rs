@@ -226,6 +226,57 @@ impl SessionWindows {
         Some(self.pm_window(hwnd)?.queue)
     }
 
+    pub(crate) fn pm_exists(&self, hwnd: u32) -> bool {
+        matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
+    }
+
+    fn pm_origin(&self, mut hwnd: u32) -> Option<[i64; 2]> {
+        let mut origin = [0; 2];
+        while !matches!(hwnd, 1 | 2) {
+            let window = self.pm_window(hwnd)?;
+            origin[0] += i64::from(window.bounds[0]);
+            origin[1] += i64::from(window.bounds[1]);
+            hwnd = window.parent;
+        }
+        Some(origin)
+    }
+
+    pub(crate) fn pm_map_offset(&self, from: u32, to: u32) -> Option<[i32; 2]> {
+        let [fx, fy] = self.pm_origin(from)?;
+        let [tx, ty] = self.pm_origin(to)?;
+        Some([i32::from((fx - tx) as i16), i32::from((fy - ty) as i16)])
+    }
+
+    pub(crate) fn pm_window_from_point(
+        &self, hwnd: u32, point: [i32; 2], descendants: bool, desktop: [i32; 2],
+    ) -> Option<u32> {
+        fn contains([left, bottom, right, top]: [i64; 4], [x, y]: [i64; 2]) -> bool {
+            (left..right).contains(&x) && (bottom..top).contains(&y)
+        }
+
+        let [x, y] = point.map(i64::from);
+        let screen = [0, 0, i64::from(desktop[0]), i64::from(desktop[1])];
+        let absolute = if hwnd == 1 {
+            [x, y]
+        } else {
+            let placement = self.pm_surface_placement(hwnd)?;
+            let [left, top] = placement.top_left;
+            let absolute = [x + left, y + top - i64::from(self.pm_window(hwnd)?.bounds[3])];
+            if !contains(placement.clip, absolute) { return None; }
+            absolute
+        };
+        if !contains(screen, absolute) { return None; }
+
+        self.windows.iter().flatten().filter_map(|window| {
+            let candidate = window.id | PM_HWND;
+            if candidate == hwnd || window.pm.is_none() { return None; }
+            let placement = self.pm_geometry(candidate, hwnd)?;
+            (contains(placement.clip, [x, y]) && (descendants || placement.depth == 1))
+                .then_some((candidate, placement.depth))
+        }).max_by(|&a, &b| self.compare_pm_surfaces(a, b))
+            .map(|(target, _)| target).or(Some(hwnd))
+    }
+
     pub(crate) fn pm_desktop_surface(&self, process: u32, hwnd: u32) -> Option<[i32; 4]> {
         let (window, pm) = self.pm_entry(hwnd)?;
         if window.process != process { return None; }
@@ -442,13 +493,11 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_in_subtree(&self, ancestor: u32, mut hwnd: u32) -> bool {
-        while let Some(window) = self.pm_window(hwnd) {
-            if hwnd == ancestor {
-                return true;
-            }
+        while hwnd != ancestor {
+            let Some(window) = self.pm_window(hwnd) else { return false; };
             hwnd = window.parent;
         }
-        false
+        self.pm_exists(ancestor)
     }
 
     pub(crate) fn pm_subtree_leaf(&self, ancestor: u32) -> Option<u32> {

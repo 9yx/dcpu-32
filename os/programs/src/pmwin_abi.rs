@@ -31,6 +31,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_update_rect: window::query_update_rect,
     begin_paint: window::begin_paint,
     end_paint: window::end_paint,
+    is_window: window::is_window,
+    is_child: window::is_child,
+    window_from_point: window::window_from_point,
+    map_window_points: window::map_window_points,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -161,11 +165,15 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
 }
 
 fn queue_reply(fd: i32, request: &[u8]) -> Option<u32> {
+    queue_record(fd, request).map(u32::from_le_bytes)
+}
+
+fn queue_record<const N: usize>(fd: i32, request: &[u8]) -> Option<[u8; N]> {
     write_record(fd, request).ok()?;
-    let mut reply = [0; 4];
+    let mut reply = [0; N];
     loop {
         match read(fd, &mut reply) {
-            Ok(length) if length == reply.len() => return Some(u32::from_le_bytes(reply)),
+            Ok(length) if length == reply.len() => return Some(reply),
             Err(EINTR) => continue,
             _ => return None,
         }

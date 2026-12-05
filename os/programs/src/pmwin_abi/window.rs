@@ -1,13 +1,14 @@
 use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
-use dcpu32_user::{getpid, process::sched_yield, EINTR};
+use dcpu32_user::{close, getpid, open, process::sched_yield, EINTR, O_CLOEXEC, O_RDWR};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
-    HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
+    HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
     WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
+use dcpu32_win_user::Point;
 
-use super::{owner, queue_reply, read, wire, write_record};
+use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 const CLASS_NAME_LIMIT: usize = 255;
 const CLASS_LIMIT: usize = 32;
@@ -97,6 +98,69 @@ pub(super) extern "C" fn query_desktop_window(thread: &Thread<'_>, anchor: u32, 
 
 pub(super) extern "C" fn query_object_window(desktop: u32) -> u32 {
     if matches!(desktop, HWND_DESKTOP | DESKTOP_WINDOW) { OBJECT_WINDOW } else { 0 }
+}
+
+fn window_query<const N: usize>(thread: &Thread<'_>, request: &[u8]) -> Option<[u8; N]> {
+    if let Some((_, fd)) = queue_descriptor(thread) {
+        return queue_record(fd, request);
+    }
+    let fd = open(wire::PATH, O_RDWR | O_CLOEXEC).ok()?;
+    let result = queue_record(fd, request);
+    let _ = close(fd);
+    result
+}
+
+fn session_window(hwnd: u32) -> u32 {
+    match hwnd {
+        DESKTOP_WINDOW => HWND_DESKTOP,
+        OBJECT_WINDOW => HWND_OBJECT,
+        _ => hwnd,
+    }
+}
+
+pub(super) extern "C" fn is_window(thread: &Thread<'_>, _anchor: u32, hwnd: u32) -> u32 {
+    let request = wire::window_request(0, 0, wire::IS_WINDOW, session_window(hwnd));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn is_child(thread: &Thread<'_>, hwnd: u32, parent: u32) -> u32 {
+    let request = wire::window_relation(wire::IS_CHILD, session_window(hwnd), session_window(parent));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn window_from_point(
+    thread: &Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32,
+) -> u32 {
+    let Some(point) = point else { return 0; };
+    if lock != 0 { return 0; }
+    let request = wire::window_from_point(session_window(hwnd), [point.x, point.y], descendants != 0);
+    match window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default() {
+        HWND_DESKTOP => DESKTOP_WINDOW,
+        hwnd => hwnd,
+    }
+}
+
+/// # Safety
+/// For nonzero count, points must refer to that many writable POINTL values.
+pub(super) unsafe extern "C" fn map_window_points(
+    thread: &Thread<'_>, from: u32, to: u32, points: *mut Point, count: i32,
+) -> u32 {
+    if !(0..=i32::from(i16::MAX)).contains(&count) || (count != 0 && points.is_null()) {
+        return 0;
+    }
+    let screen = |hwnd| if hwnd == 0 { HWND_DESKTOP } else { session_window(hwnd) };
+    let request = wire::window_relation(wire::MAP_OFFSET, screen(from), screen(to));
+    let Some(reply) = window_query::<8>(thread, &request) else { return 0; };
+    let [x, y] = reply.as_chunks::<4>().0 else { unreachable!() };
+    let dx = i32::from_le_bytes(*x) as i16;
+    let dy = i32::from_le_bytes(*y) as i16;
+    if count != 0 {
+        for point in unsafe { core::slice::from_raw_parts_mut(points, count as usize) } {
+            point.x = i32::from((point.x as i16).wrapping_add(dx));
+            point.y = i32::from((point.y as i16).wrapping_add(dy));
+        }
+    }
+    1
 }
 
 pub(super) unsafe extern "C" fn register_class(

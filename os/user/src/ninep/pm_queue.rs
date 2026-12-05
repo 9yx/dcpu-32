@@ -19,6 +19,10 @@ pub const INVALIDATE_WINDOW: u32 = 13;
 pub const VALIDATE_WINDOW: u32 = 14;
 pub const QUERY_DAMAGE: u32 = 15;
 pub const TAKE_DAMAGE: u32 = 16;
+pub const IS_WINDOW: u32 = 17;
+pub const IS_CHILD: u32 = 18;
+pub const MAP_OFFSET: u32 = 19;
+pub const WINDOW_FROM_POINT: u32 = 20;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
@@ -40,6 +44,19 @@ pub fn window_request(first: u16, last: u16, operation: u32, window: u32) -> [u8
     let mut out = [0; 12];
     out[..8].copy_from_slice(&select(first, last, operation));
     out[8..].copy_from_slice(&window.to_le_bytes());
+    out
+}
+
+pub fn window_relation(operation: u32, window: u32, related: u32) -> [u8; 12] {
+    window_request(related as u16, (related >> 16) as u16, operation, window)
+}
+
+pub fn window_from_point(window: u32, point: [i32; 2], descendants: bool) -> [u8; 20] {
+    let mut out = [0; 20];
+    out[..12].copy_from_slice(&window_request(u16::from(descendants), 0, WINDOW_FROM_POINT, window));
+    for (field, value) in out[12..].as_chunks_mut::<4>().0.iter_mut().zip(point) {
+        *field = value.to_le_bytes();
+    }
     out
 }
 
@@ -168,23 +185,27 @@ struct Queue {
 #[derive(Clone, Copy)]
 enum Reply {
     Word(u32),
+    Point([i32; 2]),
     Rect([i32; 4]),
 }
 
 impl Reply {
     fn size(self) -> usize {
-        match self { Self::Word(_) => 4, Self::Rect(_) => 16 }
+        match self { Self::Word(_) => 4, Self::Point(_) => 8, Self::Rect(_) => 16 }
     }
 
     fn write(self, output: &mut [u8]) -> Result<usize, u32> {
         let output = output.get_mut(..self.size()).ok_or(EINVAL)?;
-        match self {
-            Self::Word(word) => output.copy_from_slice(&word.to_le_bytes()),
-            Self::Rect(rect) => {
-                for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(rect) {
-                    *field = value.to_le_bytes();
-                }
+        let words = match &self {
+            Self::Word(word) => {
+                output.copy_from_slice(&word.to_le_bytes());
+                return Ok(output.len());
             }
+            Self::Point(point) => &point[..],
+            Self::Rect(rect) => &rect[..],
+        };
+        for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *field = value.to_le_bytes();
         }
         Ok(output.len())
     }
@@ -321,6 +342,12 @@ impl Queues {
         Ok(queue.process)
     }
 
+    pub fn query_available(&self, handle: u32) -> Result<(), u32> {
+        let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
+        if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
+        Ok(())
+    }
+
     pub fn bound_process(&self, handle: u32) -> Result<u32, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.thread == 0 || queue.handle_pending { return Err(ENOENT); }
@@ -330,6 +357,11 @@ impl Queues {
     pub fn set_reply(&mut self, handle: u32, value: u32) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Word(value));
+    }
+
+    pub fn set_point_reply(&mut self, handle: u32, point: [i32; 2]) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Point(point));
     }
 
     pub fn set_rect_reply(&mut self, handle: u32, rect: [i32; 4]) {

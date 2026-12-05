@@ -223,4 +223,8 @@ pub struct QueueApi {
     pub query_update_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
     pub begin_paint: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32,
     pub end_paint: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32,
+    pub is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub is_child: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub window_from_point: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32,
+    pub map_window_points: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32,
 }

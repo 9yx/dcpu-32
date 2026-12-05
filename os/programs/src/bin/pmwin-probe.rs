@@ -451,6 +451,19 @@ fn check_window_state(
         return Err(line!());
     }
     check_window_surface(&entry, api, thread, hab, root, b"native PMWIN surface visible\n")?;
+    let grandchild = new_window(thread, child, 0);
+    for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
+        let pos = WindowPos {
+            flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, window, x, y, width, height, ..WindowPos::default()
+        };
+        if window == 0 || set_pos(thread, &pos) != 1 || show(thread, window, 1) != 1 {
+            return Err(line!());
+        }
+    }
+    check_window_queries(&entry, thread, root, child, grandchild)?;
+    if destroy(thread, grandchild) != 1 || validate(thread, root, None, 1) != 1 {
+        return Err(line!());
+    }
     let child_pos = WindowPos {
         flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, width: 50, height: 60, x: -1, y: 0, window: child,
         ..WindowPos::default()
@@ -500,6 +513,52 @@ fn check_window_state(
         || (api.peek)(thread, hab, Some(&mut message), root, paint, paint, PM_REMOVE) != 0
         || destroy(thread, root) != 1
         || show(thread, child, 1) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_window_queries(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    root: u32, child: u32, grandchild: u32,
+) -> Result<(), u32> {
+    let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let is_child: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(22, b"WINISCHILD")?) };
+    let hit: extern "C" fn(&Thread<'_>, u32, Option<&Point>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(35, b"WINWINDOWFROMPOINT")?) };
+    let map: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(36, b"WINMAPWINDOWPOINTS")?) };
+    let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
+    let mut messages = [];
+    let unbound = Thread::new(&mut messages);
+
+    if is_window(&unbound, 0, root) != 1 || is_window(thread, 0, 0) != 0
+        || is_child(thread, child, child) != 1 || is_child(&unbound, grandchild, root) != 1
+        || is_child(thread, root, child) != 0 || is_child(thread, child, HWND_DESKTOP) != 1
+    {
+        return Err(line!());
+    }
+    let mut points = [Point::new(1, 2), Point::new(65_537, 32_767)];
+    if unsafe { map(&unbound, grandchild, root, points.as_mut_ptr(), 2) } != 1
+        || points != [Point::new(7, 8), Point::new(7, -32_763)]
+        || unsafe { map(thread, root, 0, points.as_mut_ptr(), 1) } != 1
+        || points[0] != Point::new(27, 38)
+    {
+        return Err(line!());
+    }
+    if hit(thread, root, Some(&Point::new(7, 7)), 0, 0) != child
+        || hit(&unbound, root, Some(&Point::new(7, 7)), 1, 0) != grandchild
+        || hit(thread, root, Some(&Point::new(38, 55)), 1, 0) != root
+        || hit(thread, root, Some(&Point::new(60, 55)), 1, 0) != 0
+        || hit(thread, root, Some(&Point::new(16, 7)), 1, 0) != root
+        || show(thread, root, 0) != 1
+        || hit(thread, root, Some(&Point::new(7, 7)), 1, 0) != 0
+        || unsafe { map(thread, 0, grandchild, points.as_mut_ptr(), 1) } != 1
+        || points[0] != Point::new(1, 2) || show(thread, root, 1) != 1
     {
         return Err(line!());
     }

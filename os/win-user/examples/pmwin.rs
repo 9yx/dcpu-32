@@ -81,10 +81,36 @@ pub extern "C" fn WINISWINDOWVISIBLE(thread: &Thread<'_>, hwnd: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.is_window_visible)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.21"]
+#[no_mangle]
+pub extern "C" fn WINISWINDOW(thread: &Thread<'_>, anchor: u32, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_window)(thread, anchor, hwnd) }
+}
+
+#[link_section = ".text.os2.22"]
+#[no_mangle]
+pub extern "C" fn WINISCHILD(thread: &Thread<'_>, hwnd: u32, parent: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_child)(thread, hwnd, parent) }
+}
+
 #[link_section = ".text.os2.26"]
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.35"]
+#[no_mangle]
+pub extern "C" fn WINWINDOWFROMPOINT(thread: &Thread<'_>, hwnd: u32, point: Option<&Point>, descendants: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.window_from_point)(thread, hwnd, point, descendants, lock) }
+}
+
+/// # Safety
+/// For nonzero count, points must refer to that many writable POINTL values.
+#[link_section = ".text.os2.36"]
+#[no_mangle]
+pub unsafe extern "C" fn WINMAPWINDOWPOINTS(thread: &Thread<'_>, from: u32, to: u32, points: *mut Point, count: i32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.map_window_points)(thread, from, to, points, count) }
 }
 
 #[link_section = ".text.os2.45"]

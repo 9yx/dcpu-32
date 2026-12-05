@@ -1034,6 +1034,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; 20]>::try_from(bytes) {
+            let [flags, op, hwnd, x, y] = record.as_chunks::<4>().0 else { unreachable!() };
+            let flags = u32::from_le_bytes(*flags);
+            if u32::from_le_bytes(*op) != pm_queue::WINDOW_FROM_POINT || flags > 1 {
+                return Err(EINVAL);
+            }
+            self.pm_queues.query_available(queue)?;
+            let hwnd = u32::from_le_bytes(*hwnd);
+            let point = [*x, *y].map(|coord| i32::from(i32::from_le_bytes(coord) as i16));
+            let hit = self.windows.pm_window_from_point(hwnd, point, flags != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
+            self.pm_queues.set_reply(queue, hit.unwrap_or_default());
+            return Ok(record.len());
+        }
         if let Ok(record) = <&[u8; 32]>::try_from(bytes) {
             let [flags, op, hwnd, x, y, width, height, behind] = *record.as_chunks::<4>().0 else { unreachable!() };
             let hwnd = u32::from_le_bytes(hwnd);
@@ -1081,6 +1094,24 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if matches!(operation, pm_queue::IS_WINDOW | pm_queue::IS_CHILD | pm_queue::MAP_OFFSET) {
+                    self.pm_queues.query_available(queue)?;
+                    let related = u32::from_le_bytes(range);
+                    match operation {
+                        pm_queue::IS_WINDOW if related == 0 => {
+                            self.pm_queues.set_reply(queue, u32::from(self.windows.pm_exists(window)));
+                        }
+                        pm_queue::IS_CHILD => {
+                            self.pm_queues.set_reply(queue, u32::from(self.windows.pm_in_subtree(related, window)));
+                        }
+                        pm_queue::MAP_OFFSET => {
+                            let point = self.windows.pm_map_offset(window, related).ok_or(ENOENT)?;
+                            self.pm_queues.set_point_reply(queue, point);
+                        }
+                        _ => return Err(EINVAL),
+                    }
+                    return Ok(record.len());
+                }
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
                     pm_queue::QUERY_VISIBLE if range == [0; 4] => {
@@ -3831,6 +3862,22 @@ mod tests {
         export.write(queue, 0, &position(front, 0, 1, 3)).unwrap();
         export.write(queue, 0, &position(child, -2, 1, 3)).unwrap();
         export.write(queue, 0, &position(grandchild, 2, 1, 3)).unwrap();
+        let hit = |export: &mut GraphicsExport<'_, _>, window, point, descendants| {
+            let request = pm_queue::window_from_point(window, point, descendants);
+            assert_eq!(export.write(queue, 0, &request), Ok(20));
+            let mut reply = [0; 4];
+            assert_eq!(export.read(queue, 0, &mut reply), Ok(4));
+            u32::from_le_bytes(reply)
+        };
+        assert_eq!(hit(&mut export, front, [0, 0], false), child);
+        assert_eq!(hit(&mut export, front, [0, 0], true), grandchild);
+        assert_eq!(hit(&mut export, 1, [0, HGC_HEIGHT as i32 - 1], true), grandchild);
+        let offset = pm_queue::window_relation(pm_queue::MAP_OFFSET, grandchild, 1);
+        assert_eq!(export.write(queue, 0, &offset), Ok(12));
+        assert_eq!(export.stat_open(node, queue).unwrap().st_size, 8);
+        let mut reply = [0; 8];
+        assert_eq!(export.read(queue, 0, &mut reply), Ok(8));
+        assert_eq!(sysmem::words::<2>(&reply).unwrap(), [0, HGC_HEIGHT as u32 - 1]);
         let damage = pm_queue::invalidate(front, Some([1, 0, 3, 1]), true);
         export.write(queue, 0, &damage).unwrap();
         let query_damage = |export: &mut GraphicsExport<'_, _>, window| {
@@ -3889,8 +3936,10 @@ mod tests {
         assert_eq!(visible.get().0, 0x90);
         export.write(queue, 0, &position(front, 3, 1, 4)).unwrap();
         assert_eq!(visible.get().0, 0x80);
+        assert_eq!(hit(&mut export, 1, [3, HGC_HEIGHT as i32 - 1], true), back);
         export.write(queue, 0, &position(front, 3, 1, 3)).unwrap();
         assert_eq!(visible.get().0, 0x90);
+        assert_eq!(hit(&mut export, 1, [3, HGC_HEIGHT as i32 - 1], true), grandchild);
         export.write(queue, 0, &position(front, 1, 0, 0)).unwrap();
         assert_eq!(visible.get().0, 0x80);
         export.write(queue, 0, &position(front, 1, 1, 0)).unwrap();
@@ -5451,6 +5500,7 @@ mod tests {
             assert_eq!(export.write(owner, 0, &pm_queue::bind(5, 2)), Ok(8));
             assert_eq!(export.read(owner, 0, &mut [0; 4]), Ok(4));
         }
+        let query = export.open_io(node, O_RDWR, 30).unwrap();
 
         let mut create = |parent| {
             let request = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent);
@@ -5462,6 +5512,16 @@ mod tests {
         let parent = create(pm_queue::HWND_OBJECT);
         let child = create(parent);
         let sibling = create(pm_queue::HWND_OBJECT);
+        let exists = pm_queue::window_relation(pm_queue::IS_WINDOW, child, 0);
+        assert_eq!(export.write(query, 0, &exists), Ok(12));
+        assert_eq!(export.stat_open(node, query).unwrap().st_size, 4);
+        let mut reply = [0; 4];
+        assert_eq!(export.read(query, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 1);
+        let relation = pm_queue::window_relation(pm_queue::IS_CHILD, child, parent);
+        assert_eq!(export.write(query, 0, &relation), Ok(12));
+        assert_eq!(export.read(query, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 1);
         let get_parent = pm_queue::window_request(0x401, 0x401, pm_queue::GET, parent);
         assert_eq!(export.write(receiver, 0, &get_parent), Ok(12));
         assert_eq!(export.write(other_queue, 0, &get_parent), Err(ENOENT));
@@ -5477,6 +5537,12 @@ mod tests {
         let destroy = pm_queue::window_request(0, 0, pm_queue::DESTROY_WINDOW, parent);
         assert_eq!(export.write(other_queue, 0, &destroy), Err(EPERM));
         assert_eq!(export.write(receiver, 0, &destroy), Ok(12));
+        assert_eq!(export.write(query, 0, &exists), Ok(12));
+        assert_eq!(export.read(query, 0, &mut reply), Ok(4));
+        assert_eq!(u32::from_le_bytes(reply), 0);
+        let map = pm_queue::window_relation(pm_queue::MAP_OFFSET, child, parent);
+        assert_eq!(export.write(query, 0, &map), Err(ENOENT));
+        export.close(query);
         assert_eq!(export.write(sender, 0, &payload), Err(ENOENT));
         assert_eq!(export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::GET)), Ok(8));
         assert_eq!(export.read(receiver, 0, &mut bytes), Ok(bytes.len()));
