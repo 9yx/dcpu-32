@@ -120,6 +120,7 @@ fn convert_stream(
 ) -> Result<bool, u32> {
     let mut input = [0; PIPE_BUF];
     let mut output = [MaybeUninit::<u8>::uninit(); PIPE_BUF];
+    let mut stream = converter.stream();
     let mut pending = 0;
     let mut altered = false;
     loop {
@@ -130,7 +131,7 @@ fn convert_stream(
         if count == 0 {
             if pending != 0 {
                 let mut replacement = [0; REPLACEMENT_MAX];
-                emit(converter.incomplete_replacement(&mut replacement))?;
+                emit(stream.incomplete_replacement(&mut replacement))?;
             }
             return Ok(altered || pending != 0);
         }
@@ -138,7 +139,7 @@ fn convert_stream(
         let end = pending + count;
         let mut start = 0;
         loop {
-            let progress = converter.convert(&input[start..end], &mut output);
+            let progress = stream.convert(&input[start..end], &mut output);
             emit(progress.output)?;
             altered |= progress.nonidentical != 0;
             start += progress.consumed;

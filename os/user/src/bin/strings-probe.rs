@@ -744,7 +744,7 @@ fn iconv_conversions() {
 
     let errno = __dcpu_errno_location();
     unsafe {
-        assert_eq!(iconv_open(c"UTF-32".as_ptr(), c"UTF-8".as_ptr()) as usize, usize::MAX);
+        assert_eq!(iconv_open(c"UTF-7".as_ptr(), c"UTF-8".as_ptr()) as usize, usize::MAX);
         assert_eq!(errno.read(), EINVAL as i32);
         assert_eq!(iconv_open(c"ASCII//UNKNOWN".as_ptr(), c"UTF-8".as_ptr()) as usize, usize::MAX);
         assert_eq!(errno.read(), EINVAL as i32);
@@ -823,6 +823,22 @@ fn iconv_conversions() {
         assert_eq!(convert(utf32, &input[4..], &mut output[1..]), (0, 4, 4));
         assert_eq!(&output[..5], "A🦀".as_bytes());
         assert_eq!(iconv_close(utf32), 0);
+
+        let stream = iconv_open(c"UTF-16".as_ptr(), c"UTF-32".as_ptr());
+        let mark = b"\xff\xfe\0\0";
+        assert_eq!(convert(stream, &mark[..3], &mut output), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), EINVAL as i32);
+        assert_eq!(convert(stream, mark, &mut output), (0, 4, 0));
+        assert_eq!(convert(stream, b"A\0\0\0", &mut output[..3]), (usize::MAX, 0, 0));
+        assert_eq!(errno.read(), E2BIG as i32);
+        assert_eq!(convert(stream, b"A\0\0\0", &mut output), (0, 4, 4));
+        assert_eq!(&output[..4], b"\xfe\xff\0A");
+        assert_eq!(convert(stream, b"\xff\xfe\0\0", &mut output), (0, 4, 2));
+        assert_eq!(&output[..2], b"\xfe\xff");
+        assert_eq!(iconv(stream, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), 0);
+        assert_eq!(convert(stream, b"\0\0\0B", &mut output), (0, 4, 4));
+        assert_eq!(&output[..4], b"\xfe\xff\0B");
+        assert_eq!(iconv_close(stream), 0);
 
         let utf8 = iconv_open(c"UTF-8".as_ptr(), c"UTF-8".as_ptr());
         let source = "😀".as_bytes();

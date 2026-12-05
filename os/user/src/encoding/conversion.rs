@@ -1,4 +1,4 @@
-//! Stateless conversion shared by libc and guest programs.
+//! Character conversion shared by libc and guest programs.
 
 use core::{mem::MaybeUninit, slice};
 
@@ -83,8 +83,48 @@ const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"ISO-8859-5", b"ISO8859-5", b"CYRILLIC", b"ISO-IR-144", b"CSISOLATINCYRILLIC"], Encoding::SingleByte(Charmap::Iso8859_5)),
 ];
 
+#[derive(Clone, Copy)]
+enum UnicodeUnit {
+    Utf16,
+    Utf32,
+}
+
+impl UnicodeUnit {
+    fn encoding(self, order: ByteOrder) -> Encoding {
+        match self {
+            Self::Utf16 => Encoding::Utf16(order),
+            Self::Utf32 => Encoding::Utf32(order),
+        }
+    }
+
+    fn bom(self, order: ByteOrder) -> &'static [u8] {
+        match (self, order) {
+            (Self::Utf16, ByteOrder::Big) => b"\xfe\xff",
+            (Self::Utf16, ByteOrder::Little) => b"\xff\xfe",
+            (Self::Utf32, ByteOrder::Big) => b"\0\0\xfe\xff",
+            (Self::Utf32, ByteOrder::Little) => b"\xff\xfe\0\0",
+        }
+    }
+}
+
+const MARKED_CODESETS: &[(&[&[u8]], UnicodeUnit)] = &[
+    (&[b"UTF-16", b"UTF16"], UnicodeUnit::Utf16),
+    (&[b"UTF-32", b"UTF32"], UnicodeUnit::Utf32),
+];
+
 pub fn supported_names() -> impl Iterator<Item = &'static [u8]> {
-    CODESETS.iter().flat_map(|(names, _)| names.iter().copied())
+    CODESETS.iter().map(|(names, _)| *names)
+        .chain(MARKED_CODESETS.iter().map(|(names, _)| *names))
+        .flatten().copied()
+}
+
+fn stream_encoding(name: &[u8]) -> Option<(Encoding, Option<UnicodeUnit>)> {
+    if let Some(&(_, unit)) = MARKED_CODESETS.iter()
+        .find(|(names, _)| names.iter().any(|alias| name.eq_ignore_ascii_case(alias)))
+    {
+        return Some((unit.encoding(ByteOrder::Big), Some(unit)));
+    }
+    Encoding::named(name).map(|encoding| (encoding, None))
 }
 
 /// An encoding suitable for NUL-terminated locale text and ASCII directives.
@@ -243,8 +283,18 @@ enum Nonidentical {
 pub struct Converter {
     source: Encoding,
     target: Encoding,
+    source_mark: Option<UnicodeUnit>,
+    target_mark: &'static [u8],
     nonidentical: Nonidentical,
     recover_invalid: bool,
+}
+
+/// Conversion state owned by one descriptor or input stream.
+pub struct Stream {
+    converter: Converter,
+    source: Encoding,
+    source_mark: Option<UnicodeUnit>,
+    target_mark: &'static [u8],
 }
 
 pub struct Progress<'a> {
@@ -266,9 +316,13 @@ impl Converter {
         } else {
             (target, Nonidentical::Replace)
         };
+        let (source, source_mark) = stream_encoding(source)?;
+        let (target, target_mark) = stream_encoding(target)?;
         Some(Self {
-            source: Encoding::named(source)?,
-            target: Encoding::named(target)?,
+            source,
+            target,
+            source_mark,
+            target_mark: target_mark.map_or(b"".as_slice(), |unit| unit.bom(ByteOrder::Big)),
             nonidentical,
             recover_invalid: false,
         })
@@ -282,11 +336,6 @@ impl Converter {
         self
     }
 
-    /// Output for an incomplete character at the end of a recovered input stream.
-    pub fn incomplete_replacement(self, buffer: &mut [u8; REPLACEMENT_MAX]) -> &[u8] {
-        self.replacement(None, buffer)
-    }
-
     fn replacement(self, character: Option<char>, buffer: &mut [u8; REPLACEMENT_MAX]) -> &[u8] {
         let ascii: &[u8] = match self.nonidentical {
             Nonidentical::Discard | Nonidentical::Ignore => b"",
@@ -296,8 +345,63 @@ impl Converter {
         self.target.encode_ascii(ascii, buffer)
     }
 
+    pub fn stream(self) -> Stream {
+        Stream {
+            converter: self,
+            source: self.source,
+            source_mark: self.source_mark,
+            target_mark: self.target_mark,
+        }
+    }
+
+    /// Convert a complete value. Use a stream when input or output is split.
     pub fn convert<'a>(self, input: &[u8], output: &'a mut [MaybeUninit<u8>]) -> Progress<'a> {
+        self.stream().convert(input, output)
+    }
+
+    /// Output when the entire input value consists of an incomplete character.
+    pub fn incomplete_replacement(self, buffer: &mut [u8; REPLACEMENT_MAX]) -> &[u8] {
+        self.stream().incomplete_replacement(buffer)
+    }
+}
+
+impl Stream {
+    pub fn reset(&mut self) {
+        *self = self.converter.stream();
+    }
+
+    /// Output for an incomplete character at the end of a recovered stream.
+    pub fn incomplete_replacement<'a>(&self, buffer: &'a mut [u8; REPLACEMENT_MAX]) -> &'a [u8] {
+        // Recovery at EOF can emit only "?" or nothing, so even with a
+        // pending UTF-32 mark the result occupies at most eight bytes.
+        let mut scratch = [0; REPLACEMENT_MAX];
+        let bytes = self.converter.replacement(None, &mut scratch);
+        if bytes.is_empty() {
+            return &[];
+        }
+        let prefix = self.target_mark;
+        let length = prefix.len() + bytes.len();
+        buffer[..prefix.len()].copy_from_slice(prefix);
+        buffer[prefix.len()..length].copy_from_slice(bytes);
+        &buffer[..length]
+    }
+
+    pub fn convert<'a>(&mut self, input: &[u8], output: &'a mut [MaybeUninit<u8>]) -> Progress<'a> {
         let mut consumed = 0;
+        if let Some(unit) = self.source_mark.filter(|_| !input.is_empty()) {
+            let big = unit.bom(ByteOrder::Big);
+            let little = unit.bom(ByteOrder::Little);
+            let Some(first) = input.get(..big.len()) else {
+                return Progress { consumed: 0, output: &[], nonidentical: 0, error: Some(EINVAL) };
+            };
+            if first == big || first == little {
+                consumed = first.len();
+                if first == little {
+                    self.source = unit.encoding(ByteOrder::Little);
+                }
+                self.source_mark = None;
+            }
+        }
         let mut written = 0;
         let mut nonidentical = 0;
         let error = loop {
@@ -308,34 +412,41 @@ impl Converter {
             let (ch, length) = match self.source.decode(remaining) {
                 Ok((character, length)) => (Some(character), length),
                 Err(DecodeError::Incomplete) => break Some(EINVAL),
-                Err(DecodeError::Illegal(length)) if self.recover_invalid => (None, length),
+                Err(DecodeError::Illegal(length)) if self.converter.recover_invalid => (None, length),
                 Err(DecodeError::Illegal(length)) => {
-                    if !matches!(self.nonidentical, Nonidentical::Ignore) {
+                    if !matches!(self.converter.nonidentical, Nonidentical::Ignore) {
                         break Some(EILSEQ);
                     }
                     let Some(skipped) = self.next_valid(remaining, length) else {
                         break Some(EILSEQ);
                     };
                     consumed += skipped;
+                    self.source_mark = None;
                     continue;
                 }
             };
             let mut buffer = [0; 4];
             let encoded = match ch {
-                Some(ch) => self.target.encode(ch, &mut buffer),
+                Some(ch) => self.converter.target.encode(ch, &mut buffer),
                 None => None,
             };
             let mut fallback = [0; REPLACEMENT_MAX];
-            let bytes = encoded.unwrap_or_else(|| self.replacement(ch, &mut fallback));
+            let bytes = encoded.unwrap_or_else(|| self.converter.replacement(ch, &mut fallback));
+            let prefix = if bytes.is_empty() { &[] } else { self.target_mark };
+            let length_out = prefix.len() + bytes.len();
             let available = &mut output[written..];
-            if bytes.len() > available.len() {
+            if length_out > available.len() {
                 break Some(E2BIG);
             }
-            for (slot, &byte) in available.iter_mut().zip(bytes) {
+            for (slot, &byte) in available.iter_mut().zip(prefix.iter().chain(bytes)) {
                 slot.write(byte);
             }
+            if !bytes.is_empty() {
+                self.target_mark = &[];
+            }
             consumed += length;
-            written += bytes.len();
+            self.source_mark = None;
+            written += length_out;
             nonidentical += usize::from(encoded.is_none());
         };
         Progress {
@@ -347,7 +458,7 @@ impl Converter {
         }
     }
 
-    fn next_valid(self, input: &[u8], mut offset: usize) -> Option<usize> {
+    fn next_valid(&self, input: &[u8], mut offset: usize) -> Option<usize> {
         while offset < input.len() {
             match self.source.decode(&input[offset..]) {
                 Ok(_) => return Some(offset),

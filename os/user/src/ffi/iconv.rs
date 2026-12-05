@@ -6,12 +6,12 @@ use core::{
     ptr, slice,
 };
 
-use crate::{encoding::conversion::Converter, E2BIG, EBADF, EINVAL};
+use crate::{encoding::conversion::{Converter, Stream}, E2BIG, EBADF, EINVAL};
 
 use super::{failure, free, malloc};
 
 struct Descriptor {
-    converter: Converter,
+    stream: Stream,
     next: *mut Descriptor,
 }
 
@@ -35,7 +35,7 @@ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_ch
     }
     unsafe {
         storage.write(Descriptor {
-            converter,
+            stream: converter.stream(),
             next: OPEN,
         });
         OPEN = storage;
@@ -86,12 +86,10 @@ pub unsafe extern "C" fn iconv(
     if descriptor.is_null() {
         return failure(EBADF as c_int) as usize;
     }
-    if inbuf.is_null() {
-        return 0;
-    }
-    let input = unsafe { inbuf.read() };
+    let input = if inbuf.is_null() { ptr::null_mut() } else { unsafe { inbuf.read() } };
+    let stream = unsafe { &mut (*descriptor).stream };
     if input.is_null() {
-        // All supported codesets are stateless and emit no reset bytes.
+        stream.reset();
         return 0;
     }
     let input_len = unsafe { inbytesleft.read() };
@@ -112,7 +110,7 @@ pub unsafe extern "C" fn iconv(
         unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), output_len) }
     };
     let source = unsafe { slice::from_raw_parts(input.cast(), input_len) };
-    let progress = unsafe { (*descriptor).converter }.convert(source, destination);
+    let progress = stream.convert(source, destination);
     let written = progress.output.len();
     unsafe {
         inbuf.write(input.add(progress.consumed));
