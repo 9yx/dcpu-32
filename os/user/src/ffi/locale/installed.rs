@@ -305,9 +305,9 @@ fn collect_names(fd: i32, visit: &mut impl FnMut(&[u8]) -> Result<(), u32>) -> R
     }
 }
 
-pub(super) fn copy_record(
-    name: &[u8], category: &[u8], search: &[u8], codeset: LocaleCodeset,
-) -> Result<Option<&'static [u8]>, u32> {
+pub(super) fn record_for_copy(
+    name: &[u8], category: &[u8], search: &[u8],
+) -> Result<Option<super::InstalledLocaleRecord>, u32> {
     let valid = |bytes: &[u8]| valid_record(category, bytes);
     let Some((bytes, root)) = find(name, category, Some(search), valid, |record| {
         Ok(unsafe { payload(record) })
@@ -315,7 +315,7 @@ pub(super) fn copy_record(
         return Ok(None);
     };
     if let Some(source) = recorded_text_codeset(category, bytes) {
-        return (source.name() == codeset.name()).then_some(Some(bytes)).ok_or(EINVAL);
+        return Ok(Some(super::InstalledLocaleRecord { bytes, codeset: Some(source) }));
     }
     let ascii = |text: &CStr| text.to_bytes().is_ascii();
     let (encoding, portable) = match category {
@@ -336,17 +336,14 @@ pub(super) fn copy_record(
         _ => return Err(EINVAL),
     };
     if portable {
-        return Ok(Some(bytes));
+        return Ok(Some(super::InstalledLocaleRecord { bytes, codeset: None }));
     }
     let source_codeset = match encoding {
         Some(encoding) => encoding,
         None => load(root, name, CTYPE_CATEGORY, &|bytes| ctype_codeset(bytes).is_some(),
             &|record| ctype_codeset(unsafe { payload(record) }).ok_or(EINVAL))?,
     };
-    if source_codeset.name() != codeset.name() {
-        return Err(EINVAL);
-    }
-    Ok(Some(bytes))
+    Ok(Some(super::InstalledLocaleRecord { bytes, codeset: Some(source_codeset) }))
 }
 
 fn lookup<T>(

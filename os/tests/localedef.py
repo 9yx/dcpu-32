@@ -55,8 +55,10 @@ if LOCPATH=/fixtures localedef -f CP1251 -i /copy-compiled-untagged /tmp/custom;
 LOCPATH=/tmp LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f CP1251 -i /tagged-values /tmp/custom
 LOCPATH=/tmp localedef -f CP1251 -i /copy-tagged /tmp/legacy
-if LOCPATH=/tmp localedef -i /copy-tagged /tmp/legacy; then exit 143; fi
 LOCPATH=/tmp LC_CTYPE=ru_RU.CP1251 LC_NUMERIC=legacy LC_MONETARY=legacy LC_MESSAGES=legacy locale -k thousands_sep currency_symbol yesexpr
+LOCPATH=/tmp localedef -i /copy-tagged /tmp/legacy
+if LOCPATH=/tmp localedef -f ASCII -i /copy-tagged /tmp/legacy; then exit 143; fi
+LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_NUMERIC=legacy LC_MONETARY=legacy LC_MESSAGES=legacy locale -k thousands_sep currency_symbol yesexpr
 unlink /tmp/legacy/LC_NUMERIC
 unlink /tmp/legacy/LC_MONETARY
 localedef -i /responses /tmp/custom
@@ -88,6 +90,8 @@ localedef -f CP1251 -i /calendar-legacy /tmp/legacy
 if localedef -f CP1251 -i /calendar-unrepresentable /tmp/legacy; then exit 95; fi
 LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 locale -k abday d_fmt
 LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 date -u '+\xcf\xf0\xe8\xe2\xe5\xf2 %a %x'
+LOCPATH=/tmp localedef -i /copy-compiled-time /tmp/koi-calendar
+LOCPATH=/tmp LC_TIME=koi-calendar LC_CTYPE=C.UTF-8 locale -k abday d_fmt
 localedef -f KOI8-R -i /calendar-legacy /tmp/koi-calendar
 LOCPATH=/tmp LC_TIME=koi-calendar LC_CTYPE=ru_RU.KOI8-R date -u '+%a %x'
 I18NPATH=/missing:/i18n localedef -f /charmap -i /copy-named /tmp/custom
@@ -210,10 +214,13 @@ localedef: /copy-compiled-ctype: invalid or incompatible copied locale record
 localedef: /copy-compiled-untagged: copied locale category lacks encoding information
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
-localedef: /copy-tagged: invalid or incompatible copied locale record
 thousands_sep="\xa0"
 currency_symbol="\xf0\xf3\xe1"
 yesexpr="^[\xc4\xe4]"
+localedef: /copy-tagged: invalid or unrepresentable numeric conventions
+thousands_sep="\xc2\xa0"
+currency_symbol="\xd1\x80\xd1\x83\xd0\xb1"
+yesexpr="^[\xd0\x94\xd0\xb4]"
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -256,6 +263,8 @@ localedef: /calendar-unrepresentable: invalid, recursive or unrepresentable cale
 abday="Sun;Mon;\xc2\xf2;Wed;Thu;Fri;Sat"
 d_fmt="%d \xff\xed\xe2 %Y"
 \xcf\xf0\xe8\xe2\xe5\xf2 \xc2\xf2 02 \xff\xed\xe2 2024
+abday="Sun;Mon;\xd0\x92\xd1\x82;Wed;Thu;Fri;Sat"
+d_fmt="%d \xd1\x8f\xd0\xbd\xd0\xb2 %Y"
 \xf7\xd4 02 \xd1\xce\xd7 2024
 decimal_point=":"
 yesexpr="^[\xc4\xe4]"
@@ -581,6 +590,7 @@ echo ifs-characters-ok
         add("copy-tagged", b'LC_NUMERIC\ncopy "custom"\nEND LC_NUMERIC\n'
                            b'LC_MONETARY\ncopy "custom"\nEND LC_MONETARY\n'
                            b'LC_MESSAGES\ncopy "custom"\nEND LC_MESSAGES\n')
+        add("copy-compiled-time", b'LC_TIME\ncopy "legacy"\nEND LC_TIME\n')
         add("copy-compiled", b'LC_MESSAGES\ncopy "readonly"\nEND LC_MESSAGES\n')
         add("copy-compiled-cp1251", b'LC_MESSAGES\ncopy "compiled-cp1251"\nEND LC_MESSAGES\n')
         add("copy-compiled-corrupt", b'LC_MESSAGES\ncopy "corrupt"\nEND LC_MESSAGES\n')
@@ -601,7 +611,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "1450000000", "--ram-mib", "16",
+            [emulator, "run", image, "1700000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

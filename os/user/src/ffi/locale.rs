@@ -649,10 +649,16 @@ fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
     if matches!(builtin, Builtin::Russian) { &RUSSIAN_COLLATION } else { &BYTE_COLLATION }
 }
 
-/// Read a compiled category whose byte representation matches the selected charmap.
-pub fn copy_installed_locale_record(
-    name: &[u8], category: &[u8], search: &[u8], codeset: crate::encoding::conversion::LocaleCodeset,
-) -> Result<Option<&'static [u8]>, u32> {
+/// A checked installed category, with its codeset if the bytes depend on one.
+pub struct InstalledLocaleRecord {
+    pub bytes: &'static [u8],
+    pub codeset: Option<crate::encoding::conversion::LocaleCodeset>,
+}
+
+/// Read a compiled category and resolve its codeset through the locale search path.
+pub fn installed_locale_record(
+    name: &[u8], category: &[u8], search: &[u8],
+) -> Result<Option<InstalledLocaleRecord>, u32> {
     if !locale_data::valid_name(name) {
         return Err(EINVAL);
     }
@@ -661,7 +667,20 @@ pub fn copy_installed_locale_record(
         | locale_data::MESSAGE_CATEGORY | locale_data::NUMERIC_CATEGORY | locale_data::MONETARY_CATEGORY => category,
         _ => return Err(EINVAL),
     };
-    installed::copy_record(name, category, search, codeset)
+    installed::record_for_copy(name, category, search)
+}
+
+/// Read a compiled category whose byte representation matches the selected charmap.
+pub fn copy_installed_locale_record(
+    name: &[u8], category: &[u8], search: &[u8], codeset: crate::encoding::conversion::LocaleCodeset,
+) -> Result<Option<&'static [u8]>, u32> {
+    let Some(record) = installed_locale_record(name, category, search)? else {
+        return Ok(None);
+    };
+    if record.codeset.is_some_and(|source| source.name() != codeset.name()) {
+        return Err(EINVAL);
+    }
+    Ok(Some(record.bytes))
 }
 
 pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {

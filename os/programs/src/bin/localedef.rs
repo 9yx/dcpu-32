@@ -9,6 +9,8 @@ mod atomic_file;
 mod charmap_file;
 #[path = "localedef/collate_source.rs"]
 mod collate_source;
+#[path = "localedef/compiled.rs"]
+mod compiled;
 #[path = "localedef/copy_source.rs"]
 mod copy_source;
 #[path = "localedef/ctype_source.rs"]
@@ -107,14 +109,10 @@ fn run(start: &Startup<'_>) -> i32 {
         let installed_path = start.environment_value(c"LOCPATH").map(CStr::to_bytes).unwrap_or_default();
         for (category, definition) in definitions {
             let definition = copy_source::resolve(category, definition, symbols, codeset, source_path, installed_path)?;
-            if let source::Definition::Compiled(bytes) = definition {
-                if category == CTYPE_CATEGORY && !widths.is_empty() {
-                    return Err(b"copy a locale source to apply new character widths".as_slice());
-                }
-                records.push((category, bytes.to_vec()));
-                continue;
-            }
-            let (category, bytes) = compile(definition, codeset, widths, &mut buffer)?;
+            let bytes = match definition {
+                source::Definition::Compiled(record) => compiled::copy(category, record, codeset, widths, &mut buffer)?,
+                definition => compile(definition, codeset, widths, &mut buffer)?.1,
+            };
             records.push((category, bytes.to_vec()));
         }
         if !widths.is_empty() && !records.iter().any(|(category, _)| *category == CTYPE_CATEGORY) {

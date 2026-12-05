@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeSet, vec::Vec};
 use dcpu32_programs::io::input;
-use dcpu32_user::{ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset, ffi::copy_installed_locale_record};
+use dcpu32_user::{ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset, ffi::installed_locale_record};
 
 use super::{charmap_file::Symbols, read_source, source::{self, Definition}};
 
@@ -16,8 +16,8 @@ pub(super) fn resolve(
             return Err(b"cycle in copied locale sources");
         }
         let Some(text) = load(&name, source_path)? else {
-            return match copy_installed_locale_record(&name, category, installed_path, codeset) {
-                Ok(Some(bytes)) => Ok(Definition::Compiled(bytes)),
+            return match installed_locale_record(&name, category, installed_path) {
+                Ok(Some(record)) => Ok(Definition::Compiled(record)),
                 Ok(None) => Err(b"copied locale source or category not found"),
                 Err(ENOENT | ENOTDIR) => Err(b"copied locale category lacks encoding information"),
                 Err(_) => Err(b"invalid or incompatible copied locale record"),

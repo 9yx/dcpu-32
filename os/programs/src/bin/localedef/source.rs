@@ -2,7 +2,7 @@
 
 use alloc::{borrow::Cow, vec::Vec};
 use super::{charmap_file::Symbols, collate_source, ctype_source};
-use dcpu32_user::encoding::conversion::LocaleCodeset;
+use dcpu32_user::{encoding::conversion::LocaleCodeset, ffi::InstalledLocaleRecord};
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
     ALT_DIGITS_MAX, CTYPE_CATEGORY, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
@@ -13,7 +13,7 @@ const CATEGORIES: &[&[u8]] = &[COLLATE_CATEGORY, CTYPE_CATEGORY, MESSAGE_CATEGOR
 
 pub(super) enum Definition {
     Copy(Vec<u8>),
-    Compiled(&'static [u8]),
+    Compiled(InstalledLocaleRecord),
     Ctype(ctype_source::Definition),
     Collate(collate_source::Definition),
     Messages(Vec<u8>, Vec<u8>),
