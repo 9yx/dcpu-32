@@ -591,9 +591,34 @@ impl Kernel {
         let process = self.tasks[self.current].process_id;
         let dead = task_slot(process).expect("live task has a process slot");
         debug_assert_eq!(self.tasks[dead].pid, process);
+        if self.tasks[dead].pid_path.is_private_init(process) {
+            // Retire each inner namespace before its reaper. Its last zombies
+            // are then reaped through the same exit path as ordinary children.
+            loop {
+                let member = (0..self.slot_end).filter(|&slot| {
+                    let task = &self.tasks[slot];
+                    slot != dead && task.pid == task.process_id && task.alive()
+                        && self.visible_process_id(dead, task.pid) != 0
+                }).max_by_key(|&slot| {
+                    let task = &self.tasks[slot];
+                    (task.pid_path.depth(), !task.pid_path.is_private_init(task.pid))
+                });
+                let Some(slot) = member else { break };
+                self.terminate_process(slot, ChildStatus::Killed(dcpu32_os_abi::signal::SIGKILL));
+            }
+        }
+        self.terminate_process(dead, status);
+    }
+
+    fn terminate_process(&mut self, dead: usize, status: ChildStatus) {
+        let process = self.tasks[dead].process_id;
         let linked_jobs = self.linked_stopped_groups();
         self.retire_sibling_tasks(dead);
-        let adopter = if dead != 0 && self.tasks[0].alive() {
+        let init = self.tasks[dead].pid_path.init();
+        let adopter = if let Some(init) = init.filter(|&pid| pid != process
+            && self.process_slot(pid).is_some_and(|slot| self.tasks[slot].alive())) {
+            init
+        } else if dead != 0 && self.tasks[0].alive() {
             1
         } else {
             0
@@ -1843,10 +1868,15 @@ impl Kernel {
                 let target = frame.regs[A];
                 if task_slot(target).is_none() {
                     self.tasks[caller].error(EINVAL);
-                } else if info == 0 {
-                    self.kill(target as i32, number as i32, false);
                 } else {
-                    self.pidfd_signal_info(caller, target, number, info, &mut transfer);
+                    let pid = self.visible_process_id(caller, target);
+                    if pid == 0 {
+                        self.tasks[caller].error(ESRCH);
+                    } else if info == 0 {
+                        self.kill(pid as i32, number as i32, false);
+                    } else {
+                        self.pidfd_signal_info(caller, pid, number, info, &mut transfer);
+                    }
                 }
             }
             (process_abi::PIDFD_STATE, caller) => {
@@ -3794,23 +3824,24 @@ mod tests {
         (slot, child)
     }
 
+    fn fork_with_pid_flags(k: &mut Kernel, parent: usize, flags: u32) -> (usize, u32) {
+        let owner = k.tasks[parent].pid;
+        run(k, parent, 1, SERVER_PID, [77; 4]);
+        run(k, SERVER, 2, 0, [0; 4]);
+        run(k, SERVER, FORK_CALLER, owner, [flags, 0, 0, 0]);
+        let endpoint = k.tasks[SERVER].frame.regs[B];
+        run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
+        (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
+    }
+
     #[test]
     fn nested_pid_namespaces_translate_fork_getpid_getppid_and_wait() {
-        fn create(k: &mut Kernel, parent: usize, flags: u32) -> (usize, u32) {
-            let owner = k.tasks[parent].pid;
-            run(k, parent, 1, SERVER_PID, [77; 4]);
-            run(k, SERVER, 2, 0, [0; 4]);
-            run(k, SERVER, FORK_CALLER, owner, [flags, 0, 0, 0]);
-            let endpoint = k.tasks[SERVER].frame.regs[B];
-            run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
-            (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
-        }
         let mut k = boot();
-        let (outer, external) = create(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (outer, external) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
         assert_eq!(external, k.tasks[outer].pid);
-        let (inner, pid) = create(&mut k, outer, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (inner, pid) = fork_with_pid_flags(&mut k, outer, process_abi::FORK_NEW_PID_NAMESPACE);
         assert_eq!(pid, 2);
-        let (child, pid) = create(&mut k, inner, 0);
+        let (child, pid) = fork_with_pid_flags(&mut k, inner, 0);
         assert_eq!(pid, 2);
         assert_eq!(k.visible_process_id(outer, k.tasks[child].pid), 3);
         for (slot, pid, ppid) in [(outer, 1, 0), (inner, 1, 0), (child, 2, 1)] {
@@ -3822,6 +3853,53 @@ mod tests {
         run(&mut k, inner, WAITPID, pid, [0; 4]);
         run(&mut k, child, 0, 42, [0; 4]);
         assert_eq!(k.tasks[inner].frame.payload(), [2, 42 << 8, 0, 0]);
+    }
+
+    #[test]
+    fn signal_targets_and_sender_ids_follow_the_receiving_pid_namespace() {
+        use dcpu32_os_abi::signal::{signal_bit, SIGRTMIN, SIG_BLOCK, SI_QUEUE, SI_USER};
+        let mut k = boot();
+        let (left, _) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (right, _) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (a, _) = fork_with_pid_flags(&mut k, left, 0);
+        let (b, _) = fork_with_pid_flags(&mut k, right, 0);
+        let signal = SIGRTMIN as u32;
+        let mask = signal_bit(SIGRTMIN).unwrap();
+        for child in [a, b] {
+            run(&mut k, child, SIGMASK, SIG_BLOCK, [mask, 1, 0, 0]);
+        }
+        run(&mut k, left, SIGQUEUE, 2, [signal, 71, 0, 0]);
+        run(&mut k, right, KILL, 2, [signal, 0, 0, 0]);
+        run(&mut k, a, SIGWAIT_INFO, mask, [0; 4]);
+        assert_eq!(k.tasks[a].frame.payload(), [signal, SI_QUEUE as u32, 1, 0]);
+        assert_eq!(k.tasks[a].frame.regs[A], 71);
+        run(&mut k, b, SIGWAIT_INFO, mask, [0; 4]);
+        assert_eq!(k.tasks[b].frame.payload(), [signal, SI_USER as u32, 1, 0]);
+        let endpoint = k.tasks[b].pid;
+        run(&mut k, left, process_abi::PIDFD_SIGNAL, endpoint, [0; 4]);
+        assert_eq!(k.tasks[left].frame.regs[B], ESRCH);
+        run(&mut k, CLIENT, KILL, endpoint, [signal, 0, 0, 0]);
+        run(&mut k, b, SIGWAIT_INFO, mask, [0; 4]);
+        assert_eq!(k.tasks[b].frame.payload(), [signal, SI_USER as u32, 0, 0]);
+    }
+
+    #[test]
+    fn namespace_init_adopts_orphans_and_its_exit_retires_nested_members() {
+        let mut k = boot();
+        let (outer, endpoint) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (parent, _) = fork_with_pid_flags(&mut k, outer, 0);
+        let (orphan, _) = fork_with_pid_flags(&mut k, parent, 0);
+        run(&mut k, parent, 0, 0, [0; 4]);
+        run(&mut k, orphan, GETPPID, 0, [0; 4]);
+        assert_eq!(k.tasks[orphan].frame.payload()[0], 1);
+        let (inner, _) = fork_with_pid_flags(&mut k, orphan, process_abi::FORK_NEW_PID_NAMESPACE);
+        let (leaf, _) = fork_with_pid_flags(&mut k, inner, 0);
+        run(&mut k, CLIENT, WAITPID, endpoint, [0; 4]);
+        run(&mut k, outer, 0, 23, [0; 4]);
+        assert_eq!(k.tasks[CLIENT].frame.payload(), [endpoint, 23 << 8, 0, 0]);
+        for slot in [outer, parent, orphan, inner, leaf] {
+            assert_eq!(k.tasks[slot].state, State::Dead);
+        }
     }
 
     #[test]

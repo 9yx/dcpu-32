@@ -20,6 +20,18 @@ impl PidPath {
         depth: 0,
     };
 
+    pub(super) fn init(&self) -> Option<u32> {
+        self.entries().last().map(|entry| entry.init)
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(super) fn is_private_init(&self, process: u32) -> bool {
+        self.init() == Some(process)
+    }
+
     fn entries(&self) -> &[Entry] {
         &self.private[..self.depth]
     }
@@ -40,6 +52,7 @@ impl Kernel {
     }
 
     pub(super) fn resolve_process_id(&self, viewer: usize, pid: u32) -> Option<u32> {
+        if pid == 0 { return None; }
         if self.tasks[self.tasks[viewer].leader_slot()].pid_path.depth == 0 {
             return Some(pid);
         }

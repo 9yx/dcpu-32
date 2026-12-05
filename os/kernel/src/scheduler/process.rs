@@ -36,7 +36,7 @@ pub(super) struct TerminalSession {
 
 #[derive(Clone, Copy)]
 pub(super) struct Membership {
-    group: u32,
+    pub(super) group: u32,
     session: u32,
 }
 

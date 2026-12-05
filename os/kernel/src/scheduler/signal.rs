@@ -89,6 +89,7 @@ impl SignalOrigin {
 
 #[derive(Clone, Copy)]
 struct QueuedSignal {
+    sender_endpoint: u32,
     bit: u32,
     origin: SignalOrigin,
 }
@@ -104,15 +105,15 @@ struct SignalQueue {
 
 impl SignalQueue {
     const EMPTY: Self = Self {
-        entries: [QueuedSignal { bit: 0, origin: SignalOrigin::KERNEL }; SIGQUEUE_MAX + TIMER_MAX],
+        entries: [QueuedSignal { sender_endpoint: 0, bit: 0, origin: SignalOrigin::KERNEL }; SIGQUEUE_MAX + TIMER_MAX],
         len: 0,
         mask: 0,
         reserved: 0,
         aio_reserved: 0,
     };
 
-    fn push(&mut self, bit: u32, origin: SignalOrigin) {
-        self.entries[self.len] = QueuedSignal { bit, origin };
+    fn push(&mut self, bit: u32, origin: SignalOrigin, sender_endpoint: u32) {
+        self.entries[self.len] = QueuedSignal { bit, origin, sender_endpoint };
         self.len += 1;
         self.mask |= bit;
     }
@@ -153,7 +154,7 @@ impl SignalQueue {
 
     fn from_sender(&self, pid: u32) -> usize {
         self.entries[..self.len].iter()
-            .filter(|event| event.origin.code == SI_QUEUE && event.origin.pid == pid).count()
+            .filter(|event| event.origin.code == SI_QUEUE && event.sender_endpoint == pid).count()
     }
 
     fn userspace_slots(&self) -> usize {
@@ -778,7 +779,17 @@ impl Kernel {
                 continue;
             }
             let task = &self.tasks[slot];
-            if !listed(task) || !target.matches(task) || (exclude_caller && task.process_id == process) {
+            if !listed(task) || (exclude_caller && task.process_id == process) {
+                continue;
+            }
+            let visible = self.visible_process_id(caller, task.pid);
+            let matches = match target {
+                WaitTarget::All => true,
+                WaitTarget::Process(id) => visible == id,
+                WaitTarget::Group(group) if pid == 0 => task.membership.group == group,
+                WaitTarget::Group(group) => self.visible_process_id(caller, task.membership.group) == group,
+            };
+            if visible == 0 || !matches {
                 continue;
             }
             if !self.tasks[caller].can_signal(task, number) {
@@ -826,7 +837,7 @@ impl Kernel {
         queue.len = 0;
         queue.mask = 0;
         for event in &entries[..len] {
-            self.tasks[to].signals.queued.push(event.bit, event.origin);
+            self.tasks[to].signals.queued.push(event.bit, event.origin, event.sender_endpoint);
         }
         self.interrupt_for_signal(to);
     }
@@ -856,15 +867,17 @@ impl Kernel {
         if word(0) != number { return self.tasks[caller].error(EINVAL); }
         let code = word(4) as i32;
         let source = &self.tasks[caller];
-        if code >= 0 && target != source.process_id { return self.tasks[caller].error(EPERM); }
+        let sender = self.visible_process_id(caller, source.process_id);
+        if code >= 0 && target != sender { return self.tasks[caller].error(EPERM); }
         if !matches!(code, SI_QUEUE | SI_USER) || word(8) != 0 { return self.tasks[caller].error(95); }
-        if word(12) != source.process_id || word(16) != source.user_ids.real { return self.tasks[caller].error(EPERM); }
+        if word(12) != sender || word(16) != source.user_ids.real { return self.tasks[caller].error(EPERM); }
         if code == SI_USER { self.kill(target as i32, number as i32, false); }
         else { self.signal_call(SIGQUEUE, target, [number, word(28), 0, 0]); }
     }
 
     fn send_queued_signal(&mut self, pid: u32, number: i32, value: u32) -> Result<(), u32> {
         let bit = if number == 0 { 0 } else { signal_bit(number).ok_or(EINVAL)? };
+        let pid = self.resolve_process_id(self.current, pid).ok_or(ESRCH)?;
         let slot = self.process_slot(pid).ok_or(ESRCH)?;
         let source = &self.tasks[self.current];
         let target = &self.tasks[slot];
@@ -951,9 +964,21 @@ impl Kernel {
         }
     }
 
-    pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, origin: SignalOrigin) -> Result<(), u32> {
+    pub(super) fn queue_signal_from(&mut self, slot: usize, number: i32, mut origin: SignalOrigin) -> Result<(), u32> {
         let slot = self.live_recipient(slot);
+        let sender_endpoint = origin.pid;
+        // Timer notifications carry the timer identifier in this field.
+        if matches!(origin.code, SI_USER | SI_QUEUE | SI_MESGQ | SI_ASYNCIO) {
+            origin.pid = self.visible_process_id(slot, sender_endpoint);
+        }
         let bit = signal_bit(number).ok_or(EINVAL)?;
+        if matches!(origin.code, SI_USER | SI_QUEUE)
+            && self.tasks[self.tasks[slot].leader_slot()].pid_path.is_private_init(self.tasks[slot].process_id)
+            && self.tasks[slot].signals.actions[number as usize - 1].handler <= SIG_IGN
+            && !(origin.pid == 0 && matches!(number, SIGKILL | SIGSTOP))
+        {
+            return Ok(());
+        }
         if matches!(number, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU | SIGCONT) {
             let discard = if number == SIGCONT { JOB_STOP_BITS } else { CONT_BIT };
             let process = self.tasks[slot].process_id;
@@ -976,7 +1001,7 @@ impl Kernel {
         let signals = &mut self.tasks[slot].signals;
         if matches!(origin.code, SI_QUEUE | SI_TIMER | SI_MESGQ | SI_ASYNCIO) {
             if signals.accepts(number, bit) {
-                signals.queued.push(bit, origin);
+                signals.queued.push(bit, origin, sender_endpoint);
             }
         } else {
             signals.raise(number, origin)?;
