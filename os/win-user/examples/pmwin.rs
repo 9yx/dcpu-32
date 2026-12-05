@@ -75,6 +75,18 @@ pub extern "C" fn WINSENDMSG(thread: &mut Thread<'_>, hwnd: u32, id: u16, first:
     unsafe { (DCPU32_PMWIN_QUEUE.send_window)(thread, hwnd, id, first, second) }
 }
 
+#[link_section = ".text.os2.84"]
+#[no_mangle]
+pub extern "C" fn WINSTARTTIMER(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16, milliseconds: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.start_timer)(thread, anchor, hwnd, id, milliseconds) }
+}
+
+#[link_section = ".text.os2.85"]
+#[no_mangle]
+pub extern "C" fn WINSTOPTIMER(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.stop_timer)(thread, anchor, hwnd, id) }
+}
+
 #[link_section = ".text.os2.246"]
 #[no_mangle]
 pub extern "C" fn WININITIALIZE(thread: &mut Thread<'_>, options: u32) -> u32 {

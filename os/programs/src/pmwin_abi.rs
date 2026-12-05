@@ -20,6 +20,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_window_pos: window::query_window_pos,
     query_class_info: window::query_class_info,
     send_window,
+    start_timer,
+    stop_timer,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -149,6 +151,29 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
     }
 }
 
+fn queue_reply(fd: i32, request: &[u8]) -> Option<u32> {
+    write_record(fd, request).ok()?;
+    let mut reply = [0; 4];
+    loop {
+        match read(fd, &mut reply) {
+            Ok(length) if length == reply.len() => return Some(u32::from_le_bytes(reply)),
+            Err(EINTR) => continue,
+            _ => return None,
+        }
+    }
+}
+
+extern "C" fn start_timer(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16, milliseconds: u32) -> u32 {
+    owner().and_then(|owner| thread.descriptor(anchor, owner))
+        .and_then(|fd| queue_reply(fd, &wire::start_timer(hwnd, id, milliseconds))).unwrap_or(0)
+}
+
+extern "C" fn stop_timer(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16) -> u32 {
+    u32::from(owner().and_then(|owner| thread.descriptor(anchor, owner)).is_some_and(|fd| {
+        write_record(fd, &wire::window_request(id, 0, wire::STOP_TIMER, hwnd)).is_ok()
+    }))
+}
+
 fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: u16, op: u32, block: bool) -> Option<Message> {
     let fd = thread.descriptor(anchor, owner()?)?;
     let queue = window::queue_descriptor(thread)?;
@@ -161,8 +186,12 @@ fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: 
             write_record(fd, &wire::window_request(first, last, op, window)).ok()?;
         }
         if block {
+            let timeout = queue_reply(fd, &wire::window_request(0, 0, wire::TIMER_WAIT, 0))? as i32;
             let mut fds = [PollFd { fd, events: POLLIN, revents: 0 }];
-            if poll(&mut fds, -1).ok()? != 1 || fds[0].revents & POLLIN == 0 {
+            if poll(&mut fds, timeout).ok()? == 0 {
+                continue;
+            }
+            if fds[0].revents & POLLIN == 0 {
                 return None;
             }
         }

@@ -1028,7 +1028,26 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(SessionMessageStamp { time_us: (self.message_clock)()?, position: self.routed_pointer })
     }
 
+    fn pm_queue_time(&self, queue: u32) -> Result<u64, u32> {
+        if self.pm_queues.has_timers(queue) { (self.message_clock)() } else { Ok(0) }
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; 16]>::try_from(bytes) {
+            let [id, operation, window, interval] = *record.as_chunks::<4>().0 else { unreachable!() };
+            if u32::from_le_bytes(operation) != pm_queue::START_TIMER {
+                return Err(EINVAL);
+            }
+            self.pm_queues.owner_for_window_request(queue)?;
+            let window = u32::from_le_bytes(window);
+            if window != 0 && self.windows.pm_queue(window) != Some(queue) {
+                return Err(EPERM);
+            }
+            let id = u16::try_from(u32::from_le_bytes(id)).map_err(|_| EINVAL)?;
+            let id = self.pm_queues.start_timer(queue, window, id, u32::from_le_bytes(interval), (self.message_clock)()?)?;
+            self.pm_queues.set_reply(queue, u32::from(id));
+            return Ok(record.len());
+        }
         let window = match <&[u8; 12]>::try_from(bytes) {
             Ok(record) => {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
@@ -1036,13 +1055,28 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let window = u32::from_le_bytes(window);
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
+                    pm_queue::STOP_TIMER => {
+                        if window != 0 && self.windows.pm_queue(window) != Some(queue) {
+                            return Err(EPERM);
+                        }
+                        let id = u16::try_from(u32::from_le_bytes(range)).map_err(|_| EINVAL)?;
+                        self.pm_queues.stop_timer(queue, window, id)?;
+                        return Ok(record.len());
+                    }
+                    pm_queue::TIMER_WAIT if range == [0; 4] && window == 0 => {
+                        let delay = self.pm_queues.timer_wait(queue, self.pm_queue_time(queue)?, |parent, hwnd| {
+                            self.windows.pm_in_subtree(parent, hwnd)
+                        })?;
+                        self.pm_queues.set_reply(queue, delay);
+                        return Ok(record.len());
+                    }
                     pm_queue::REPLY_SENT => {
                         self.calls.reply_pm(queue, u32::from_le_bytes(range), window as i32)?;
                         return Ok(record.len());
                     }
                     pm_queue::CREATE_WINDOW if range == [0; 4] => {
                         let hwnd = self.windows.reserve_pm(process, queue, window)?;
-                        self.pm_queues.set_window_reply(queue, hwnd);
+                        self.pm_queues.set_reply(queue, hwnd);
                         return Ok(record.len());
                     }
                     pm_queue::DESTROY_WINDOW if range == [0; 4] => {
@@ -1600,7 +1634,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle)
                 if self.pm_queues.dispatches_sent(handle) && self.calls.pm_call_pending(handle)
                 => pm_queue::SEND_BYTES as i64,
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle, |parent, hwnd| {
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
                 self.windows.pm_in_subtree(parent, hwnd)
             })?,
             GraphicsNode::PmCall(slot) => self.calls.result_size(slot) as i64,
@@ -1999,9 +2033,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 record[4..].copy_from_slice(&result.to_le_bytes());
                 Ok(record.len())
             }
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.read(handle, output, |parent, hwnd| {
-                self.windows.pm_in_subtree(parent, hwnd)
-            }),
+            GraphicsNode::PmQueueOwner(handle) => {
+                let now = self.pm_queue_time(handle)?;
+                let [x, y] = self.routed_pointer;
+                let point = [x, self.pointer_clip.bottom - 1 - y];
+                self.pm_queues.read(handle, output, now, point, |parent, hwnd| {
+                    self.windows.pm_in_subtree(parent, hwnd)
+                })
+            }
             GraphicsNode::VirtioInput => self.input_events.ok_or(ENOENT)?(output),
             GraphicsNode::SysmemLease { id, .. } => self.standard.sysmem()?.info(id, offset, output),
             GraphicsNode::GreSegmentAllocation(id) => self.gre_segment_storage()?.read_control(id, offset, output),

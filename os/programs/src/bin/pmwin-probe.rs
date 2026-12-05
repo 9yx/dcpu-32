@@ -5,7 +5,7 @@ use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup:
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
-    HWND_TOP, PM_REMOVE, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_QUIT,
+    HWND_TOP, PM_REMOVE, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_QUIT, WM_TIMER,
 };
 use dcpu32_win_user::Point;
 
@@ -336,7 +336,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     DESTROY_QUEUE_ENTRY.store(destroy as usize, Relaxed);
     let mut buffer = [];
     let mut thread = Thread::new(&mut buffer);
-    let (_, hmq, local) = test.create_object(&mut thread);
+    let (hab, hmq, local) = test.create_object(&mut thread);
     if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
 
     let mut receiver = 0;
@@ -362,7 +362,72 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
+    check_timers(entry, test, &mut thread, hab, local)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_timers(
+    entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest,
+    thread: &mut Thread<'_>, hab: u32, hwnd: u32,
+) -> Result<(), u32> {
+    let start: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(84, b"WINSTARTTIMER")?) };
+    let stop: extern "C" fn(&Thread<'_>, u32, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(85, b"WINSTOPTIMER")?) };
+    let wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(67, b"WINWAITMSG")?) };
+    let timer = WM_TIMER as u16;
+    let mut message = Message::default();
+    let before = dcpu32_user::time::monotonic_micros().map_err(|_| line!())? / 1_000;
+    if start(thread, 0, hwnd, 49, 1) != 0 || start(thread, hab, hwnd, 49, 1) != 49 {
+        return Err(line!());
+    }
+    let thread_id = start(thread, hab, 0, 49, 1);
+    if thread_id < 320 || thread_id > u16::MAX as u32 {
+        return Err(line!());
+    }
+    if (api.get)(thread, hab, Some(&mut message), hwnd, timer, timer) != 1
+        || (message.window, message.id, message.param1, message.param2) != (hwnd, WM_TIMER, 49, 0)
+        || message.time.wrapping_sub(before as u32) < 50
+        || stop(thread, hab, hwnd, 49) != 1
+        || stop(thread, hab, hwnd, 49) != 0
+    {
+        return Err(line!());
+    }
+    if (api.get)(thread, hab, Some(&mut message), 0, timer, timer) != 1
+        || (message.window, message.id, message.param1, message.param2) != (0, WM_TIMER, thread_id, 0)
+        || stop(thread, hab, 0, thread_id as u16) != 1
+    {
+        return Err(line!());
+    }
+    if start(thread, hab, hwnd, 57, 55) != 57
+        || wait(thread, hab, timer, timer) != 1
+        || (api.peek)(thread, hab, Some(&mut message), hwnd, timer, timer, 0) != 1
+        || message.param1 != 57
+    {
+        return Err(line!());
+    }
+    let child = dcpu32_user::fork().map_err(|_| line!())?;
+    if child == 0 {
+        let mut unused = [];
+        let mut sender = Thread::new(&mut unused);
+        let delay = dcpu32_user::time::Timespec::new(0, 140_000_000);
+        let sent = dcpu32_user::time::nanosleep(delay, None).is_ok()
+            && (api.post)(&mut sender, hwnd, timer, 85, 0) == 1;
+        dcpu32_user::exit(i32::from(!sent));
+    }
+    if wait(thread, hab, timer, timer) != 1
+        || (api.peek)(thread, hab, Some(&mut message), hwnd, timer, timer, PM_REMOVE) != 1
+        || message.param1 != 85
+        || (api.peek)(thread, hab, Some(&mut message), hwnd, timer, timer, PM_REMOVE) != 1
+        || message.param1 != 57
+        || stop(thread, hab, hwnd, 57) != 1
+        || (api.peek)(thread, hab, Some(&mut message), 0, timer, timer, PM_REMOVE) != 0
+        || dcpu32_user::waitpid(child, 0) != Ok((child, 0))
+    {
         return Err(line!());
     }
     Ok(())

@@ -10,10 +10,14 @@ pub const CREATE_WINDOW: u32 = 4;
 pub const DESTROY_WINDOW: u32 = 5;
 pub const SENT_ONLY: u32 = 6;
 pub const REPLY_SENT: u32 = 7;
+pub const START_TIMER: u32 = 8;
+pub const STOP_TIMER: u32 = 9;
+pub const TIMER_WAIT: u32 = 10;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
+pub const WM_TIMER: u16 = 0x0024;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
     let a = thread.to_le_bytes();
@@ -59,6 +63,13 @@ pub fn sent_reply(token: u32, result: u32) -> [u8; 12] {
     out
 }
 
+pub fn start_timer(window: u32, id: u16, milliseconds: u32) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..12].copy_from_slice(&window_request(id, 0, START_TIMER, window));
+    out[12..].copy_from_slice(&milliseconds.to_le_bytes());
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Message {
     pub window: u32,
@@ -91,6 +102,9 @@ use crate::{EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC};
 
 const QUEUES: usize = 24;
 const MESSAGES: usize = 256;
+const TIMERS: usize = 64;
+const FIRST_THREAD_TIMER: u16 = 320;
+const MIN_TIMER_US: u64 = 55_000;
 
 #[derive(Clone, Copy)]
 struct Selection {
@@ -117,8 +131,9 @@ struct Queue {
     thread: u32,
     capacity: usize,
     observed: u64,
+    observed_time: Option<u64>,
     handle_pending: bool,
-    window_reply: Option<u32>,
+    reply: Option<u32>,
     selection: Option<Selection>,
 }
 
@@ -129,9 +144,28 @@ struct Queued {
     message: Message,
 }
 
+#[derive(Clone, Copy)]
+struct Timer {
+    queue: u32,
+    window: u32,
+    id: u16,
+    period: u64,
+    due: u64,
+}
+
+impl Timer {
+    fn next_after(self, time: u64) -> u64 {
+        if time < self.due {
+            return self.due;
+        }
+        time.saturating_add(self.period - (time - self.due) % self.period)
+    }
+}
+
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
     messages: [Option<Queued>; MESSAGES],
+    timers: [Option<Timer>; TIMERS],
     len: usize,
     last_handle: u32,
     last_sequence: u64,
@@ -139,7 +173,7 @@ pub(super) struct Queues {
 
 impl Queues {
     pub const fn new() -> Self {
-        Self { queues: [None; QUEUES], messages: [None; MESSAGES], len: 0,
+        Self { queues: [None; QUEUES], messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: 0, last_sequence: 0 }
     }
 
@@ -147,7 +181,7 @@ impl Queues {
         let slot = self.queues.iter_mut().find(|queue| queue.is_none()).ok_or(ENOSPC)?;
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
-            handle_pending: false, window_reply: None, selection: None });
+            observed_time: None, handle_pending: false, reply: None, selection: None });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -161,6 +195,7 @@ impl Queues {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
             self.retain_messages(|record| record.handle != handle);
+            self.remove_timers(|timer| timer.queue == handle);
         }
     }
 
@@ -178,6 +213,43 @@ impl Queues {
 
     pub fn discard_window(&mut self, window: u32) {
         self.retain_messages(|record| record.message.window != window);
+        self.remove_timers(|timer| timer.window == window);
+    }
+
+    fn remove_timers(&mut self, remove: impl Fn(Timer) -> bool) {
+        for timer in &mut self.timers {
+            if timer.is_some_and(&remove) { *timer = None; }
+        }
+    }
+
+    pub fn has_timers(&self, handle: u32) -> bool {
+        self.timers.iter().flatten().any(|timer| timer.queue == handle)
+    }
+
+    pub fn start_timer(&mut self, queue: u32, window: u32, id: u16, milliseconds: u32, now: u64) -> Result<u16, u32> {
+        let period = (u64::from(milliseconds) * 1_000).max(MIN_TIMER_US);
+        let due = now.checked_add(period).ok_or(EINVAL)?;
+        let id = if window == 0 {
+            (FIRST_THREAD_TIMER..FIRST_THREAD_TIMER + TIMERS as u16)
+                .find(|&id| !self.timers.iter().flatten().any(|entry| entry.window == 0 && entry.id == id))
+                .ok_or(ENOSPC)?
+        } else {
+            if id == 0 { return Err(EINVAL); }
+            id
+        };
+        let slot = self.timers.iter().position(|timer| {
+            timer.is_some_and(|timer| (timer.queue, timer.window, timer.id) == (queue, window, id))
+        }).or_else(|| self.timers.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        self.timers[slot] = Some(Timer { queue, window, id, period, due });
+        Ok(id)
+    }
+
+    pub fn stop_timer(&mut self, queue: u32, window: u32, id: u16) -> Result<(), u32> {
+        let slot = self.timers.iter_mut().find(|timer| {
+            timer.is_some_and(|timer| (timer.queue, timer.window, timer.id) == (queue, window, id))
+        }).ok_or(ENOENT)?;
+        *slot = None;
+        Ok(())
     }
 
     pub fn reset_process(&mut self, process: u32) {
@@ -190,7 +262,7 @@ impl Queues {
 
     pub fn owner_for_window_request(&self, handle: u32) -> Result<u32, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
-        if queue.thread == 0 || queue.handle_pending || queue.window_reply.is_some() {
+        if queue.thread == 0 || queue.handle_pending || queue.reply.is_some() {
             return Err(EINVAL);
         }
         Ok(queue.process)
@@ -202,9 +274,9 @@ impl Queues {
         Ok(queue.process)
     }
 
-    pub fn set_window_reply(&mut self, handle: u32, window: u32) {
+    pub fn set_reply(&mut self, handle: u32, value: u32) {
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().window_reply = Some(window);
+        self.queues[slot].as_mut().unwrap().reply = Some(value);
     }
 
     pub fn request(&mut self, handle: u32, bytes: &[u8], window: u32) -> Result<usize, u32> {
@@ -227,7 +299,7 @@ impl Queues {
             queue.capacity = capacity;
             queue.handle_pending = true;
         } else {
-            if queue.handle_pending || queue.window_reply.is_some() { return Err(EINVAL); }
+            if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
             if second == DESTROY && first == 0 && window == 0 {
                 self.close(handle);
                 return Ok(bytes.len());
@@ -270,26 +342,48 @@ impl Queues {
         }))
     }
 
+    fn next_timer(&self, queue: Queue, selection: Selection, in_window: impl Fn(u32, u32) -> bool) -> Option<(usize, u64)> {
+        if selection.op == SENT_ONLY || !selection.matches(WM_TIMER) { return None; }
+        let observed = if selection.op == WAIT { queue.observed_time } else { None };
+        self.timers.iter().enumerate().filter_map(|(slot, timer)| {
+            let timer = (*timer)?;
+            (timer.queue == queue.handle && observed.is_none_or(|time| timer.due > time)
+                && (selection.window == 0 || in_window(selection.window, timer.window)))
+                .then_some((slot, timer.due))
+        }).min_by_key(|&(_, deadline)| deadline)
+    }
+
+    pub fn timer_wait(&self, handle: u32, now: u64, in_window: impl Fn(u32, u32) -> bool) -> Result<u32, u32> {
+        let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
+        let deadline = queue.selection.and_then(|selection| self.next_timer(queue, selection, in_window));
+        Ok(deadline.map_or(u32::MAX, |(_, due)| {
+            due.saturating_sub(now).div_ceil(1_000).min(i32::MAX as u64) as u32
+        }))
+    }
+
     pub fn dispatches_sent(&self, handle: u32) -> bool {
         self.index(handle).ok().and_then(|slot| self.queues[slot]).is_some_and(|queue| {
-            queue.selection.is_some() && queue.window_reply.is_none()
+            queue.selection.is_some() && queue.reply.is_none()
         })
     }
 
-    pub fn ready_bytes(&self, handle: u32, in_window: impl Fn(u32, u32) -> bool) -> Result<i64, u32> {
+    pub fn ready_bytes(&self, handle: u32, now: u64, in_window: impl Fn(u32, u32) -> bool) -> Result<i64, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
-        if queue.handle_pending || queue.window_reply.is_some() { return Ok(4); }
-        Ok(queue.selection.and_then(|selection| self.matching(queue, selection, in_window))
-            .map_or(0, |_| MESSAGE_BYTES as i64))
+        if queue.handle_pending || queue.reply.is_some() { return Ok(4); }
+        let ready = queue.selection.is_some_and(|selection| {
+            self.matching(queue, selection, &in_window).is_some()
+                || self.next_timer(queue, selection, in_window).is_some_and(|(_, due)| due <= now)
+        });
+        Ok(if ready { MESSAGE_BYTES as i64 } else { 0 })
     }
 
-    pub fn read(&mut self, handle: u32, out: &mut [u8], in_window: impl Fn(u32, u32) -> bool) -> Result<usize, u32> {
+    pub fn read(&mut self, handle: u32, out: &mut [u8], now: u64, pointer: [i32; 2], in_window: impl Fn(u32, u32) -> bool) -> Result<usize, u32> {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
-        if let Some(reply) = queue.window_reply.or(queue.handle_pending.then_some(handle)) {
+        if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(handle)) {
             out.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&reply.to_le_bytes());
             queue.handle_pending = false;
-            queue.window_reply = None;
+            queue.reply = None;
             self.queues[slot] = Some(queue);
             return Ok(4);
         }
@@ -297,10 +391,24 @@ impl Queues {
         if selection.op == SENT_ONLY { return Err(EAGAIN); }
         let out: &mut [u8; MESSAGE_BYTES] = out.get_mut(..MESSAGE_BYTES).ok_or(EINVAL)?
             .try_into().map_err(|_| EINVAL)?;
-        let matched = self.matching(queue, selection, in_window);
-        if matched.is_some() || selection.op != WAIT {
+        let matched = self.matching(queue, selection, &in_window);
+        let timer = matched.is_none().then(|| self.next_timer(queue, selection, in_window))
+            .flatten().filter(|&(_, deadline)| deadline <= now);
+        if matched.is_some() || timer.is_some() || selection.op != WAIT {
             queue.observed = self.last_sequence;
+            queue.observed_time = Some(now);
             self.queues[slot] = Some(queue);
+        }
+        if let Some((index, _)) = timer {
+            let timer = self.timers[index].as_mut().ok_or(EBADF)?;
+            Message {
+                window: timer.window, id: u32::from(WM_TIMER), first: u32::from(timer.id), second: 0,
+                time: (now / 1_000) as u32, x: pointer[0], y: pointer[1],
+            }.write(out);
+            if selection.op == GET {
+                timer.due = timer.next_after(now);
+            }
+            return Ok(MESSAGE_BYTES);
         }
         let index = matched.ok_or(EAGAIN)?;
         self.messages[index].ok_or(EBADF)?.message.write(out);
@@ -320,9 +428,9 @@ mod tests {
     fn bound(queues: &mut Queues, pid: u32, thread: u32, capacity: u32) -> u32 {
         let queue = queues.open(pid).unwrap();
         assert_eq!(queues.request(queue, &bind(thread, capacity), 0), Ok(8));
-        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(4));
+        assert_eq!(queues.ready_bytes(queue, 0, |_, _| false), Ok(4));
         let mut reply = [0; 4];
-        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(4));
+        assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Ok(4));
         assert_eq!(u32::from_le_bytes(reply), queue);
         queue
     }
@@ -338,18 +446,18 @@ mod tests {
         assert_eq!(queues.post(&post(queue, 20, 1, 2), None, 3, 4, 5), Ok(16));
         assert_eq!(queues.post(&post(other, 20, 8, 9), None, 10, 11, 12), Ok(16));
         queues.request(queue, &select(40, 40, PEEK), 0).unwrap();
-        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Err(EAGAIN));
+        assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Err(EAGAIN));
         queues.request(queue, &select(20, 20, WAIT), 0).unwrap();
-        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(0));
+        assert_eq!(queues.ready_bytes(queue, 0, |_, _| false), Ok(0));
         assert_eq!(queues.post(&post(queue, 20, 6, 7), None, 8, 9, 10), Ok(16));
         assert_eq!(queues.post(&post(queue, 21, 0, 0), None, 0, 0, 0), Err(EAGAIN));
-        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(MESSAGE_BYTES as i64));
-        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.ready_bytes(queue, 0, |_, _| false), Ok(MESSAGE_BYTES as i64));
+        assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Ok(MESSAGE_BYTES));
         assert_eq!(Message::from_bytes(reply).first, 6);
-        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(0));
+        assert_eq!(queues.ready_bytes(queue, 0, |_, _| false), Ok(0));
         queues.request(queue, &select(0, 0, GET), 0).unwrap();
         for expected in [1, 6] {
-            assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
+            assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Ok(MESSAGE_BYTES));
             assert_eq!(Message::from_bytes(reply).first, expected);
         }
         assert_eq!(queues.request(queue, &select(0, 0, DESTROY), 0), Ok(8));
@@ -357,11 +465,11 @@ mod tests {
         assert_eq!(queues.post(&post(queue, 20, 0, 0), None, 0, 0, 0), Err(ENOENT));
         assert_eq!(queues.open(1).map(|id| id > queue), Ok(true));
         queues.request(other, &select(0, 0, GET), 0).unwrap();
-        assert_eq!(queues.read(other, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.read(other, &mut reply, 0, [0; 2], |_, _| false), Ok(MESSAGE_BYTES));
         assert_eq!(Message::from_bytes(reply).first, 8);
         let unrelated = bound(&mut queues, 2, 1, 1);
         queues.reset_process(1);
-        assert_eq!(queues.ready_bytes(other, |_, _| false), Err(EBADF));
+        assert_eq!(queues.ready_bytes(other, 0, |_, _| false), Err(EBADF));
         assert_eq!(queues.post(&post(unrelated, 20, 0, 0), None, 0, 0, 0), Ok(16));
     }
 
@@ -371,8 +479,70 @@ mod tests {
         let queue = bound(&mut queues, 1, 1, 2);
         assert_eq!(queues.post(&post(queue, 20, 1, 2), None, 3, 4, 5), Ok(16));
         queues.request(queue, &select(0, 0, SENT_ONLY), 0).unwrap();
-        assert_eq!(queues.read(queue, &mut [0; MESSAGE_BYTES], |_, _| false), Err(EAGAIN));
+        assert_eq!(queues.read(queue, &mut [0; MESSAGE_BYTES], 0, [0; 2], |_, _| false), Err(EAGAIN));
         queues.request(queue, &select(0, 0, WAIT), 0).unwrap();
-        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(MESSAGE_BYTES as i64));
+        assert_eq!(queues.ready_bytes(queue, 0, |_, _| false), Ok(MESSAGE_BYTES as i64));
+    }
+
+    #[test]
+    fn expired_timers_coalesce_and_poll_respects_the_message_filter() {
+        let mut queues = Queues::new();
+        let queue = bound(&mut queues, 1, 1, 1);
+        let other = bound(&mut queues, 1, 2, 1);
+        let hwnd = 3;
+        let in_window = |parent, window| parent == window;
+        let mut record = [0; MESSAGE_BYTES];
+        assert_eq!(queues.start_timer(queue, hwnd, 49, 1, 0), Ok(49));
+        assert_eq!(queues.start_timer(queue, 0, 49, 60, 0), Ok(FIRST_THREAD_TIMER));
+        assert_eq!(queues.start_timer(other, 0, 49, 60, 0), Ok(FIRST_THREAD_TIMER + 1));
+        queues.request(queue, &select(1, 1, GET), 0).unwrap();
+        assert_eq!(queues.timer_wait(queue, 0, in_window), Ok(u32::MAX));
+        queues.request(queue, &select(WM_TIMER, WM_TIMER, GET), hwnd).unwrap();
+        assert_eq!(queues.timer_wait(queue, 1, in_window), Ok(55));
+        assert_eq!(queues.ready_bytes(queue, 54_999, in_window), Ok(0));
+        assert_eq!(queues.ready_bytes(queue, 55_000, in_window), Ok(MESSAGE_BYTES as i64));
+        assert_eq!(queues.read(queue, &mut record, 200_000, [12, 14], in_window), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(record), Message {
+            window: hwnd, id: u32::from(WM_TIMER), first: 49, second: 0, time: 200, x: 12, y: 14,
+        });
+        assert_eq!(queues.read(queue, &mut record, 200_000, [0; 2], in_window), Err(EAGAIN));
+        assert_eq!(queues.timer_wait(queue, 200_000, in_window), Ok(20));
+        assert_eq!(queues.start_timer(queue, hwnd, 49, 100, 200_000), Ok(49));
+        assert_eq!(queues.timer_wait(queue, 200_000, in_window), Ok(100));
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
+        assert_eq!(queues.stop_timer(other, 0, FIRST_THREAD_TIMER), Err(ENOENT));
+        assert_eq!(queues.stop_timer(queue, 0, FIRST_THREAD_TIMER), Ok(()));
+        assert_eq!(queues.read(queue, &mut record, 200_000, [0; 2], in_window), Err(EAGAIN));
+        queues.discard_window(hwnd);
+        assert_eq!(queues.timer_wait(queue, 200_000, in_window), Ok(u32::MAX));
+        queues.close(other);
+        assert_eq!(queues.start_timer(queue, 0, 0, 0, 200_000), Ok(FIRST_THREAD_TIMER));
+    }
+
+    #[test]
+    fn posted_messages_precede_timers_and_wait_preserves_a_pending_timer() {
+        let mut queues = Queues::new();
+        let queue = bound(&mut queues, 1, 1, 1);
+        let in_window = |parent, window| parent == window;
+        let mut record = [0; MESSAGE_BYTES];
+        queues.start_timer(queue, 3, 5, 0, 0).unwrap();
+        queues.post(&post(queue, 100, 0, 0), None, 0, 0, 0).unwrap();
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
+        queues.read(queue, &mut record, 60_000, [0; 2], in_window).unwrap();
+        assert_eq!(Message::from_bytes(record).id, 100);
+        queues.request(queue, &select(0, 0, WAIT), 0).unwrap();
+        assert_eq!(queues.timer_wait(queue, 60_000, in_window), Ok(u32::MAX));
+        queues.start_timer(queue, 3, 6, 55, 60_000).unwrap();
+        assert_eq!(queues.timer_wait(queue, 60_000, in_window), Ok(55));
+        queues.read(queue, &mut record, 115_000, [0; 2], in_window).unwrap();
+        assert_eq!(Message::from_bytes(record).id, u32::from(WM_TIMER));
+        assert_eq!(Message::from_bytes(record).first, 6);
+        assert_eq!(queues.ready_bytes(queue, 115_000, in_window), Ok(0));
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
+        queues.read(queue, &mut record, 115_000, [0; 2], in_window).unwrap();
+        assert_eq!(Message::from_bytes(record).first, 5);
+        queues.read(queue, &mut record, 115_000, [0; 2], in_window).unwrap();
+        assert_eq!(Message::from_bytes(record).first, 6);
+        assert_eq!(queues.ready_bytes(queue, 115_000, in_window), Ok(0));
     }
 }

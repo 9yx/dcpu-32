@@ -9,6 +9,7 @@ pub use window::*;
 
 pub const PM_REMOVE: u32 = 1;
 pub const WM_QUIT: u32 = 0x002a;
+pub const WM_TIMER: u32 = 0x0024;
 const DEFAULT_QUEUE_SIZE: usize = 10;
 
 #[repr(C)]
@@ -208,4 +209,6 @@ pub struct QueueApi {
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
     pub query_class_info: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32,
     pub send_window: extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize,
+    pub start_timer: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32,
+    pub stop_timer: extern "C" fn(&Thread<'_>, u32, u32, u16) -> u32,
 }
