@@ -15,6 +15,7 @@ pub const QW_BOTTOM: u16 = 3;
 pub const QW_OWNER: u16 = 4;
 pub const QW_PARENT: u16 = 5;
 pub const QW_FRAMEOWNER: u16 = 8;
+pub const QWP_PFNWP: i16 = -3;
 pub const WM_CREATE: u32 = 1;
 pub const WM_DESTROY: u32 = 2;
 pub const WM_ENABLE: u32 = 4;

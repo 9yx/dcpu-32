@@ -85,6 +85,18 @@ pub const CFI_HANDLE: u16 = 0x0200;
 pub const CFI_POINTER: u16 = 0x0400;
 pub const WM_RENDERFMT: u16 = 0x0060;
 
+pub const HMQ_CURRENT: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueInfo {
+    pub size: u32,
+    pub process: u32,
+    pub thread: u32,
+    pub capacity: u32,
+    pub reserved: u32,
+}
+
 /// Open description that owns a session queue. The close port releases it on drop.
 pub struct QueueLease {
     pub handle: u32,
@@ -384,5 +396,8 @@ pub struct QueueApi {
     pub query_clipboard_data: unsafe extern "C" fn(&mut Thread<'_>, u32, u16, ClipboardOutput<'_, '_>) -> u32,
     pub empty_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub set_clipboard_viewer: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub enum_dialog_item: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32,
+    pub query_window_proc: extern "C" fn(u32) -> Option<WindowProc>,
+    pub query_queue_info: unsafe extern "C" fn(&Thread<'_>, u32, *mut QueueInfo, u16) -> u32,
     pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
 }

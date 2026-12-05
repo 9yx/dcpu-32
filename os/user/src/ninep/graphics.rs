@@ -1435,6 +1435,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 return Ok(record.len());
             }
+            if operation == pm_queue::ENUM_DIALOG_ITEM {
+                let process = self.pm_queues.query_process(queue)?;
+                let [code, lock] = id.as_chunks::<2>().0 else { unreachable!() };
+                let (code, lock) = (u16::from_le_bytes(*code), u16::from_le_bytes(*lock));
+                if lock > 1 { return Err(EINVAL); }
+                let item = self.windows.enum_pm_dialog_item(window, u32::from_le_bytes(interval), code);
+                if let Some(hwnd) = item.filter(|_| lock != 0) {
+                    self.lock_pm_window(process, hwnd, true)?;
+                }
+                self.pm_queues.set_reply(queue, item.unwrap_or_default());
+                return Ok(record.len());
+            }
             if operation != pm_queue::START_TIMER { return Err(EINVAL); }
             self.pm_queues.owner_for_window_request(queue)?;
             if window != 0 && self.windows.pm_queue(window) != Some(queue) {
@@ -1450,6 +1462,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_QUEUE_INFO && range == [0; 4] {
+                    self.pm_queues.query_info(queue, window)?;
+                    return Ok(record.len());
+                }
                 if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
                     self.pm_queues.query_process(queue)?;
                     if window != 1 { return Err(EINVAL); }

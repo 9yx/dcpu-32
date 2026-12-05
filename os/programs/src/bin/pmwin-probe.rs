@@ -694,6 +694,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     }
 
     expect!(anchor != 0 && queue != 0);
+    check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
     let before = millis()?;
@@ -803,6 +804,9 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let enabled: IsWindowEnabled = unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
     ENABLE_QUERY.store(enabled as usize, Release);
     ENABLE_TRACE.store(0, Relaxed);
+    let query_ptr: extern "C" fn(&Thread<'_>, u32, i16) -> *mut core::ffi::c_void =
+        unsafe { core::mem::transmute(entry(269, b"WINQUERYWINDOWPTR")?) };
+    expect!(query_ptr(&thread, hwnd, dcpu32_win_user::pmwin::QWP_PFNWP) as usize == window_proc as WindowProc as usize);
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let sender = dcpu32_user::fork().map_err(|_| line!())?;
@@ -823,7 +827,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let hab = initialize(&mut sender, 0);
         let hmq = create(&mut sender, hab, 1);
         let isolated = hmq != 0 && create_hwnd(&mut sender, HWND_OBJECT, 13) == 0
-            && destroy_window(&mut sender, hwnd) == 0 && subclass(hwnd, Some(replacement_proc)).is_none();
+            && destroy_window(&mut sender, hwnd) == 0 && subclass(hwnd, Some(replacement_proc)).is_none()
+            && query_ptr(&sender, hwnd, dcpu32_win_user::pmwin::QWP_PFNWP).is_null();
         let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
             && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
         let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
@@ -969,6 +974,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     if dcpu32_user::read(input, &mut handles) != Ok(handles.len()) { return Err(line!()); }
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
+    check_queue_info(&entry, &thread, remote_queue, receiver)?;
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
@@ -1002,6 +1008,42 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_timers(&entry, test, &mut thread, hab, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_queue_info(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, queue: u32, owner: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{HMQ_CURRENT, QueueInfo};
+
+    let query: unsafe extern "C" fn(&Thread<'_>, u32, *mut QueueInfo, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(287, b"WINQUERYQUEUEINFO")?) };
+    let pid = dcpu32_user::getpid().map_err(|_| line!())?;
+    let size = core::mem::size_of::<QueueInfo>();
+    let expected = QueueInfo { size: size as u32, process: pid, thread: owner, capacity: 2, reserved: 0 };
+    let mut info = QueueInfo::default();
+    if queue == HMQ_CURRENT
+        || unsafe { query(thread, queue, &mut info, u16::MAX) } != 1 || info != expected
+        || unsafe { query(thread, queue, core::ptr::null_mut(), 0) } != 1
+        || unsafe { query(thread, 0, &mut info, size as u16) } != 0 || info != expected
+    {
+        return Err(line!());
+    }
+    let mut bytes = [0x55; 4];
+    if unsafe { query(thread, queue, bytes.as_mut_ptr().cast(), 3) } != 1
+        || bytes != [size as u8, 0, 0x55, 0x55]
+    {
+        return Err(line!());
+    }
+    let mut unused = [];
+    let unbound = Thread::new(&mut unused);
+    if unsafe { query(&unbound, HMQ_CURRENT, &mut info, size as u16) } != 0 || info != expected
+        || unsafe { query(&unbound, queue, &mut info, size as u16) } != 1 || info != expected
+        || unsafe { query(thread, HMQ_CURRENT, &mut info, size as u16) } != 1
+        || info.thread != dcpu32_user::pthread::thread_self()
+    {
         return Err(line!());
     }
     Ok(())
@@ -1139,6 +1181,7 @@ fn check_window_state(
     check_window_relations(
         &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33, 0),
     )?;
+    check_dialog_item_enum(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, u32::from(id), 0))?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -1472,6 +1515,51 @@ fn check_window_data(
     {
         return Err(line!());
     }
+    use dcpu32_win_user::pmwin::QWP_PFNWP;
+    let query_ptr: extern "C" fn(&Thread<'_>, u32, i16) -> *mut core::ffi::c_void =
+        unsafe { core::mem::transmute(entry(269, b"WINQUERYWINDOWPTR")?) };
+    let set_ptr: unsafe extern "C" fn(&Thread<'_>, u32, i16, *const core::ffi::c_void) -> u32 =
+        unsafe { core::mem::transmute(entry(270, b"WINSETWINDOWPTR")?) };
+    let send: extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize =
+        unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let original = query_ptr(thread, hwnd, QWP_PFNWP);
+    let replacement = replacement_proc as *const core::ffi::c_void;
+    let data = 0x1234_5678usize as *const core::ffi::c_void;
+    if original as usize != window_proc as WindowProc as usize
+        || unsafe { set_ptr(thread, hwnd, 1, data) } != 1
+        || query_ptr(thread, hwnd, 1) != data.cast_mut() || get_long(thread, hwnd, 1) != 0x1234_5678
+        || unsafe { set_ptr(thread, hwnd, 5, data) } != 0 || !query_ptr(thread, hwnd, 5).is_null()
+        || unsafe { set_ptr(thread, hwnd, QWP_PFNWP, replacement) } != 1
+        || query_ptr(thread, hwnd, QWP_PFNWP) != replacement.cast_mut()
+        || send(thread, hwnd, 0x0490, 0, 0) != 42
+        || unsafe { set_ptr(thread, hwnd, QWP_PFNWP, original) } != 1
+        || query_ptr(thread, hwnd, QWP_PFNWP) != original
+        || send(thread, hwnd, 0x0490, 0, 0) != 0
+    {
+        return Err(line!());
+    }
+    let map_dialog: unsafe extern "C" fn(&Thread<'_>, u32, *mut Point, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(130, b"WINMAPDLGPOINTS")?) };
+    let input = [Point::new(1, 1), Point::new(3, 5), Point::new(-1, -1), Point::new(-3, -3)];
+    let mut points = input;
+    if unsafe { map_dialog(thread, 0, points.as_mut_ptr(), 4, 1) } != 0 || points != input
+        || unsafe { map_dialog(thread, hwnd, points.as_mut_ptr(), 4, 1) } != 1
+        || points != [Point::new(2, 1), Point::new(6, 5), Point::new(-1, 0), Point::new(-5, -2)]
+    {
+        return Err(line!());
+    }
+    points = input;
+    if unsafe { map_dialog(thread, HWND_DESKTOP, points.as_mut_ptr(), 4, 0) } != 1
+        || points != [Point::new(1, 1), Point::new(2, 5), Point::new(0, 0), Point::new(-1, -2)]
+        || unsafe { map_dialog(thread, hwnd, core::ptr::null_mut(), 0, 1) } != 1
+    {
+        return Err(line!());
+    }
+    let mut overflow = [Point::new(3, 5), Point::new(i16::MAX as i32, 0)];
+    let saved = overflow;
+    if unsafe { map_dialog(thread, hwnd, overflow.as_mut_ptr(), 2, 1) } != 0 || overflow != saved {
+        return Err(line!());
+    }
     let mut position = WindowPos::default();
     let initial_style = get_long(thread, hwnd, -2);
     if set_long(thread, hwnd, -2, initial_style | 0x8000_0000) != 1 || visible(thread, hwnd) != 1
@@ -1479,6 +1567,50 @@ fn check_window_data(
         || set_bits(thread, hwnd, -2, 0, 0x8000_0000) != 1 || visible(thread, hwnd) != 0
         || show(thread, hwnd, 1) != 1 || get_long(thread, hwnd, -2) != (initial_style | 0x8000_0000)
         || show(thread, hwnd, 0) != 1 || get_long(thread, hwnd, -2) != initial_style
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_dialog_item_enum(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    destroy: DestroyWindow, create: impl Fn(&mut Thread<'_>, u32, u16) -> u32,
+) -> Result<(), u32> {
+    let enumerate: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(133, b"WINENUMDLGITEM")?) };
+    let set_style: extern "C" fn(&Thread<'_>, u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(30, b"WINSETWINDOWULONG")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let dialog = create(thread, HWND_OBJECT, 31);
+    if dialog == 0 { return Err(line!()); }
+    let mut items = [0; 5];
+    for (index, (item, style)) in items.iter_mut().zip([
+        0x8003_0000, 0x8000_0000, 0x8003_0000, 0xc002_0000, 0x0002_0000,
+    ]).enumerate() {
+        *item = create(thread, dialog, 34 + index as u16);
+        if *item == 0 || set_style(thread, *item, -2, style) != 1 { return Err(line!()); }
+    }
+    let [a, b, c, d, e] = items;
+    let nested = create(thread, a, 39);
+    if nested == 0 { return Err(line!()); }
+    let mut unused = [];
+    let unbound = Thread::new(&mut unused);
+    for (child, code, expected) in [(0, 0, c), (0, 1, a), (a, 2, c), (a, 3, c), (b, 4, c),
+        (b, 5, b), (b, 6, c), (a, 7, a), (c, 5, b), (nested, 2, c), (d, 2, c),
+        (0, 2, 0), (a, 8, 0), (HWND_OBJECT, 2, 0),
+    ] {
+        if enumerate(&unbound, dialog, child, code, 0) != expected { return Err(line!()); }
+    }
+    if enumerate(thread, dialog, a, 2, 1) != c || count(thread, c) != 1 || lock(thread, c, 0) != c
+        || count(thread, c) != 0 || set_style(thread, e, -2, 0x0001_0000) != 1
+        || set_style(thread, c, -2, 0x4000_0000) != 1 || set_style(thread, d, -2, 0x8000_0000) != 1
+        || enumerate(thread, dialog, d, 4, 0) != e || enumerate(thread, dialog, d, 6, 0) != b
+        || set_style(thread, a, -2, 0x4003_0000) != 1 || set_style(thread, b, -2, 0x4000_0000) != 1
+        || set_style(thread, d, -2, 0xc000_0000) != 1
+        || enumerate(thread, dialog, d, 6, 0) != d || enumerate(thread, dialog, a, 2, 0) != a
+        || destroy(thread, dialog) != 1
     {
         return Err(line!());
     }

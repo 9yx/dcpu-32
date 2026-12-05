@@ -102,6 +102,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_clipboard_data: clipboard::query_data,
     empty_clipboard: clipboard::empty_clipboard,
     set_clipboard_viewer: clipboard::set_viewer,
+    enum_dialog_item: window::enum_dialog_item,
+    query_window_proc: window::query_window_proc,
+    query_queue_info: window::query_queue_info,
     query_clipboard_viewer: window::query_clipboard_viewer,
 };
 

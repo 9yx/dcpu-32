@@ -104,6 +104,10 @@ pub(super) fn registered_window_proc(hwnd: u32) -> Option<WindowProc> {
     }).flatten()
 }
 
+pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
+    registered_window_proc(hwnd)
+}
+
 fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
@@ -334,6 +338,13 @@ pub(super) extern "C" fn query_window_process(
 
 pub(super) extern "C" fn set_owner(thread: &Thread<'_>, hwnd: u32, owner: u32) -> u32 {
     let request = wire::window_relation(wire::SET_WINDOW_OWNER, session_window(hwnd), session_window(owner));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn enum_dialog_item(thread: &Thread<'_>, dialog: u32, child: u32, code: u16, lock: u32) -> u32 {
+    let request = wire::window_request_with_value(
+        code, u16::from(lock != 0), wire::ENUM_DIALOG_ITEM, session_window(dialog), session_window(child),
+    );
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
@@ -951,6 +962,22 @@ pub(super) extern "C" fn query_clipboard_owner(thread: &Thread<'_>, _anchor: u32
 pub(super) extern "C" fn query_clipboard_viewer(thread: &Thread<'_>, _anchor: u32, lock: u32) -> u32 {
     let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_CLIPBOARD_VIEWER, 0);
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
+/// # Safety
+/// Output must hold at least the number of bytes copied, up to the size of QueueInfo.
+pub(super) unsafe extern "C" fn query_queue_info(
+    thread: &Thread<'_>, hmq: u32, output: *mut dcpu32_win_user::pmwin::QueueInfo, bytes: u16,
+) -> u32 {
+    const _: () = assert!(core::mem::size_of::<dcpu32_win_user::pmwin::QueueInfo>() == wire::QUEUE_INFO_BYTES);
+    let count = usize::from(bytes & !1).min(wire::QUEUE_INFO_BYTES);
+    if count != 0 && output.is_null() { return 0; }
+    let request = wire::window_request(0, 0, wire::QUERY_QUEUE_INFO, hmq);
+    let Some(info) = window_query::<{wire::QUEUE_INFO_BYTES}>(thread, &request) else { return 0; };
+    if count != 0 {
+        unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), output.cast::<u8>(), count); }
+    }
+    1
 }
 
 pub(super) extern "C" fn query_queue_status(thread: &Thread<'_>, desktop: u32) -> u32 {

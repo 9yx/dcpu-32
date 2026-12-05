@@ -79,6 +79,10 @@ pub const READ_WINDOW_TEXT_CHUNK: u32 = 71;
 pub const QUERY_WINDOW_TEXT: u32 = 72;
 pub const WRITE_WINDOW_TEXT_CHUNK: u32 = 73;
 pub const TAKE_WINDOW_TEXT_CHUNK: u32 = 74;
+pub const ENUM_DIALOG_ITEM: u32 = 75;
+pub const QUERY_QUEUE_INFO: u32 = 76;
+pub const HMQ_CURRENT: u32 = 1;
+pub const QUEUE_INFO_BYTES: usize = 20;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
@@ -324,6 +328,7 @@ enum Reply {
     Word(u32),
     Pair([u32; 2]),
     Rect([i32; 4]),
+    QueueInfo([u32; 5]),
     Destroy(u32),
     Window(WindowReply),
     AtomName,
@@ -342,6 +347,7 @@ impl Reply {
         match self {
             Self::Word(_) | Self::Destroy(_) => 4,
             Self::Pair(_) => 8,
+            Self::QueueInfo(_) => QUEUE_INFO_BYTES,
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
@@ -369,6 +375,12 @@ impl Reply {
             }
             Self::KeyStateTable => {
                 output.copy_from_slice(key_states);
+                return Ok(output.len());
+            }
+            Self::QueueInfo(info) => {
+                for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(info) {
+                    *field = value.to_le_bytes();
+                }
                 return Ok(output.len());
             }
             Self::Rect(rect) => &rect[..],
@@ -442,7 +454,7 @@ impl Queues {
         Self { queues: [None; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
-            last_handle: 0, last_sequence: 0 }
+            last_handle: HMQ_CURRENT, last_sequence: 0 }
     }
 
     pub fn open(&mut self, process: u32) -> Result<u32, u32> {
@@ -542,6 +554,17 @@ impl Queues {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
         Ok(queue.process)
+    }
+
+    pub fn query_info(&mut self, receiver: u32, target: u32) -> Result<(), u32> {
+        self.query_process(receiver)?;
+        let target = if target == HMQ_CURRENT { receiver } else { target };
+        let queue = self.queues[self.index(target)?].filter(|queue| queue.thread != 0 && !queue.handle_pending)
+            .ok_or(EBADF)?;
+        let info = [QUEUE_INFO_BYTES as u32, queue.process, queue.thread, queue.capacity as u32, 0];
+        let index = self.index(receiver)?;
+        self.queues[index].as_mut().unwrap().reply = Some(Reply::QueueInfo(info));
+        Ok(())
     }
 
     pub fn bound_handle(&self, process: u32, thread: u32) -> Option<u32> {
