@@ -323,6 +323,17 @@ pub enum CollationProfile {
     Installed(CollationRecord<'static>),
 }
 
+impl CollationProfile {
+    /// Resolve the weights used in POSIX bracket expressions.
+    pub fn pattern_record(&self) -> Option<CollationRecord<'static>> {
+        match self {
+            Self::Byte => None,
+            Self::Unicode(_, codeset) => installed::primary_equivalences(*codeset),
+            Self::Installed(record) => Some(*record),
+        }
+    }
+}
+
 static BYTE_COLLATION: CollationProfile = CollationProfile::Byte;
 static RUSSIAN_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::UTF8);
 static ROOT_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Root, LocaleCodeset::UTF8);

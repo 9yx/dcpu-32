@@ -1,7 +1,9 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <glob.h>
 #include <locale.h>
+#include <regex.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +39,10 @@ static void check_glob(locale_t unicode) {
     CHECK(glob(pattern, GLOB_NOSORT, NULL, &unsorted) == 0 && unsorted.gl_pathc == 2);
     CHECK(strcmp(unsorted.gl_pathv[0], original.gl_pathv[0]) == 0);
     CHECK(strcmp(unsorted.gl_pathv[1], original.gl_pathv[1]) == 0);
+    glob_t equivalent;
+    CHECK(glob("/tmp/collation-[[=a=]]", 0, NULL, &equivalent) == 0);
+    CHECK(equivalent.gl_pathc == 1 && strcmp(equivalent.gl_pathv[0], umlaut) == 0);
+    globfree(&equivalent);
     CHECK(uselocale(LC_GLOBAL_LOCALE) == unicode);
     globfree(&sorted);
     globfree(&original);
@@ -84,7 +90,7 @@ void _start(void) {
     CHECK(strcoll("ёж", "ж") < 0);
     CHECK(setlocale(LC_COLLATE, "POSIX") != NULL);
     CHECK(strcoll("ёж", "ж") > 0);
-    locale_t unicode = newlocale(LC_COLLATE_MASK, "C.UTF-8@unicode", NULL);
+    locale_t unicode = newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, "C.UTF-8@unicode", NULL);
     CHECK(unicode != NULL);
     CHECK(strcoll_l("ä", "z", unicode) < 0);
     CHECK(strxfrm_l(a, "ä", sizeof a, unicode) < sizeof a);
@@ -92,6 +98,17 @@ void _start(void) {
     const wchar_t umlaut[] = {0xe4, 0}, z[] = {'z', 0};
     CHECK(wcscoll_l(umlaut, z, unicode) < 0);
     check_glob(unicode);
+    CHECK(fnmatch("[[=a=]]", "ä", 0) == FNM_NOMATCH);
+    CHECK(uselocale(unicode) == LC_GLOBAL_LOCALE);
+    CHECK(fnmatch("[[=a=]]", "ä", 0) == 0);
+    CHECK(fnmatch("[a]", "ä", 0) == FNM_NOMATCH);
+    regex_t pattern;
+    regmatch_t match;
+    CHECK(regcomp(&pattern, "^[[=a=]]$", REG_EXTENDED) == 0);
+    CHECK(regexec(&pattern, "ä", 1, &match, 0) == 0 && match.rm_so == 0 && match.rm_eo == 2);
+    CHECK(regexec(&pattern, "z", 1, &match, 0) == REG_NOMATCH);
+    regfree(&pattern);
+    CHECK(uselocale(LC_GLOBAL_LOCALE) == unicode);
     freelocale(unicode);
     CHECK(write(1, "collation ok\n", 13) == 13);
     _Exit(0);

@@ -5,6 +5,8 @@ use super::{LocaleCodeset, RECORD_MAX, write_parts};
 
 mod ranges;
 mod reverse;
+#[cfg(any(test, target_arch = "dcpu32"))]
+mod equivalents;
 pub use ranges::{RangeWeights, encoded_ordinal, max_encoded_ordinal};
 
 pub const COLLATE_CATEGORY: &[u8] = b"LC_COLLATE";
@@ -403,6 +405,22 @@ impl<'a> CollationRecord<'a> {
         }
     }
 
+    #[cfg(any(test, target_arch = "dcpu32"))]
+    pub(crate) fn with_equivalents(codeset: LocaleCodeset, table: &'a [u8]) -> Option<Self> {
+        Some(Self { entries: equivalents::rows(table)?, ..Self::identity(codeset) })
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn for_pattern_codeset(self, codeset: LocaleCodeset) -> Self {
+        Self { codeset, ..self }
+    }
+
+    fn identity_primary(self, scalar: u32) -> u32 {
+        #[cfg(any(test, target_arch = "dcpu32"))]
+        let scalar = equivalents::representative(self.entries, scalar);
+        scalar + 1
+    }
+
     fn representable_in(self, codeset: LocaleCodeset) -> bool {
         if codeset.name() == b"UTF-8" || codeset.name() == self.weight_codeset.name() {
             return true;
@@ -496,7 +514,7 @@ impl<'a> CollationRecord<'a> {
     ) {
         let Some((first, length)) = self.character(input) else { return };
         let single = if self.flags.is_empty() {
-            Weights::One(first as u32 + 1)
+            Weights::One(self.identity_primary(first as u32))
         } else {
             self.rank(first as u32, 0)
         };

@@ -1,27 +1,29 @@
 //! Selection of a prefix or suffix for shell parameter expansion.
 pub(in crate::shell) use dcpu32_user::{locale_data::collation::CollationRecord, pattern::Pattern};
-use dcpu32_user::{encoding::conversion::LocaleCodeset, pattern::PatternCtype};
+use dcpu32_user::{encoding::conversion::LocaleCodeset, locale_data::collation::UnicodeOrder, pattern::PatternCtype};
 use super::{Error, Word};
 
-pub(in crate::shell) type PathSort = fn(&[u8], &mut [Word], LocaleCodeset) -> Result<(), Error>;
+pub(in crate::shell) type PathSort = fn(&[u8], &mut [Word], LocaleCodeset, UnicodeOrder) -> Result<(), Error>;
 
 #[derive(Clone, Copy)]
 pub(in crate::shell) struct PatternLocale<'a> {
     pub collation: Option<CollationRecord<'a>>,
     pub ctype: PatternCtype,
-    pub path_sort: Option<(PathSort, LocaleCodeset)>,
+    pub path_sort: Option<(PathSort, LocaleCodeset, UnicodeOrder)>,
 }
 
 impl<'a> PatternLocale<'a> {
     pub const PORTABLE: Self = Self { collation: None, ctype: PatternCtype::PORTABLE, path_sort: None };
 
-    pub fn matching_record(self) -> Option<CollationRecord<'a>> {
+    #[inline(never)]
+    pub fn matching_record(&self) -> Option<CollationRecord<'a>> {
         self.collation.or_else(|| self.ctype.is_multibyte().then_some(CollationRecord::UTF8_IDENTITY))
     }
 }
 
+#[inline(never)]
 pub(super) fn matches(
-    pattern: Pattern<'_>, value: &[u8], locale: PatternLocale<'_>,
+    pattern: Pattern<'_>, value: &[u8], locale: &PatternLocale<'_>,
 ) -> Result<bool, Error> {
     let pattern = pattern.with_ctype(locale.ctype);
     if let Some(record) = locale.matching_record() {
@@ -33,7 +35,7 @@ pub(super) fn matches(
 
 pub(super) fn remove<'b>(
     pattern: Pattern<'_>, value: &'b [u8], prefix: bool, longest: bool,
-    locale: PatternLocale<'_>,
+    locale: &PatternLocale<'_>,
 ) -> Result<&'b [u8], Error> {
     let pattern = pattern.with_ctype(locale.ctype);
     let collation = locale.matching_record();
@@ -119,11 +121,11 @@ mod collation_tests {
         assert!(record.is_some());
         let locale = PatternLocale { collation: record, ..PatternLocale::PORTABLE };
         let pattern = Pattern::new(b"[[=c=]]", &[]);
-        assert_eq!(remove(pattern, b"chtail", true, false, locale).unwrap(), b"htail");
-        assert_eq!(remove(pattern, b"chtail", true, true, locale).unwrap(), b"tail");
-        assert_eq!(remove(pattern, b"headch", false, false, locale).unwrap(), b"head");
+        assert_eq!(remove(pattern, b"chtail", true, false, &locale).unwrap(), b"htail");
+        assert_eq!(remove(pattern, b"chtail", true, true, &locale).unwrap(), b"tail");
+        assert_eq!(remove(pattern, b"headch", false, false, &locale).unwrap(), b"head");
         let quoted = Pattern::new(b"[[.ch.]]", &[0xff]);
-        assert!(!matches(quoted, b"ch", locale).unwrap());
-        assert!(matches(quoted, b"[[.ch.]]", locale).unwrap());
+        assert!(!matches(quoted, b"ch", &locale).unwrap());
+        assert!(matches(quoted, b"[[.ch.]]", &locale).unwrap());
     }
 }

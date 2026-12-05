@@ -1056,6 +1056,10 @@ mkdir -p "$tmp/wordexp-root/bin" "$tmp/wordexp-root/wordexp"
 install -m 755 "$bins/sh" "$bins/echo" "$tmp/wordexp-root/bin/"
 touch "$tmp/wordexp-root/wordexp/a.dat" "$tmp/wordexp-root/wordexp/b.dat"
 tar --format=ustar --owner=0 --group=0 -C "$tmp/wordexp-root" -cf "$tmp/wordexp.ustar" bin wordexp
+mkdir -p "$tmp/collation-root/usr/share/i18n"
+cargo run --manifest-path "$root/os/Cargo.toml" --locked --target-dir "$out" --release \
+    -p dcpu32-collation --example primary-equivalences > "$tmp/collation-root/usr/share/i18n/primary-equivalences.bin"
+tar --format=ustar --owner=0 --group=0 -C "$tmp/collation-root" -cf "$tmp/collation.ustar" usr
 for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$root/os/user/tests/aio.c" "$root/os/user/tests/fmtmsg.c" "$root/os/user/tests/monetary.c" "$root/os/user/tests/ndbm.c" "$root/os/user/tests/utmpx.c" "$root/os/user/tests/wordexp.c" "$root/os/user/tests/memory-lock.c" "$root/os/user/tests/host-identity.c" "$root/os/user/tests/catgets.c" "$root/os/user/tests/syslog.c" "$root/os/user/tests/getentropy.c" "$root/os/user/tests/devctl.c" "$root/os/user/tests/sysconf-options.c" "$root/os/user/tests/protocol-db.c" "$root/os/user/tests/nameinfo.c" "$root/os/user/tests/addrinfo.c" "$root/os/user/tests/uchar.c" "$root/os/user/tests/math-round.c" "$root/os/user/tests/fenv.c" "$root/os/user/tests/math-bessel.c" "$root/os/user/tests/math-complex.c" "$root/os/user/tests/math-tgmath.c" "$root/os/user/tests/random.c" "$root/os/user/tests/legacy-crypt.c" "$root/os/user/tests/float-limits.c" "$root/os/user/tests/atomic.c" "$root"/os/user/tests/pthread-*.c "$root/os/user/tests/network-order.c" "$root/os/user/tests/socket-rights.c"; do
     name=${source##*/}
     name=${name%.c}
@@ -1090,6 +1094,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
         fi
         set --
         if [ "$name" = host-identity ]; then set -- --disk-ro "$tmp/hostid.ustar"; fi
+        if [ "$name" = collation ]; then set -- --disk-ro "$tmp/collation.ustar"; fi
         steps=50000000
         if [ "$name" = wordexp ]; then
             set -- --disk-ro "$tmp/wordexp.ustar"

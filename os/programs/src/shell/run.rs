@@ -417,25 +417,24 @@ struct Shell<'a> {
 fn lookup_pattern_locale(
     variables: super::variables::View<'_>, purpose: super::parameters::LocaleUse,
 ) -> super::syntax::PatternLocale<'static> {
-    use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile},
-        locale_data::collation::UnicodeOrder, pattern::PatternCtype};
+    use dcpu32_user::{ffi::{named_collation_at, named_pattern_ctype_at, CollationProfile}, pattern::PatternCtype};
 
-    let name = |category| {
+    #[inline(never)]
+    fn name<'a>(variables: super::variables::View<'a>, category: &[u8]) -> &'a [u8] {
         [b"LC_ALL".as_slice(), category, b"LANG"].into_iter()
             .find_map(|variable| variables.value(variable).filter(|value| !value.is_empty()))
             .unwrap_or(b"C")
-    };
+    }
     let path = variables.value(b"LOCPATH").unwrap_or_default();
-    let ctype = named_pattern_ctype_at(name(b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
+    let ctype = named_pattern_ctype_at(name(variables, b"LC_CTYPE"), path).unwrap_or(PatternCtype::PORTABLE);
     let mut locale = super::syntax::PatternLocale { ctype, ..super::syntax::PatternLocale::PORTABLE };
     if matches!(purpose, super::parameters::LocaleUse::Pattern) {
-        match named_collation_at(name(b"LC_COLLATE"), path) {
-            Ok(CollationProfile::Installed(record)) => locale.collation = Some(*record),
-            Ok(CollationProfile::Unicode(order, codeset)) => {
-                locale.path_sort = Some((match order {
-                    UnicodeOrder::Russian => pathname::sort_russian,
-                    UnicodeOrder::Root => pathname::sort_root,
-                }, *codeset));
+        match named_collation_at(name(variables, b"LC_COLLATE"), path) {
+            Ok(profile) => {
+                locale.collation = profile.pattern_record();
+                if let CollationProfile::Unicode(order, codeset) = profile {
+                    locale.path_sort = Some((pathname::sort_unicode, *codeset, *order));
+                }
             }
             _ => (),
         }

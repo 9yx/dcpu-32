@@ -78,7 +78,7 @@ impl Lexer<'_, '_, '_> {
                 } else {
                     pattern::PatternLocale::PORTABLE
                 };
-                let value = pattern::remove(pattern, value, operator == b'#', longest, locale)?;
+                let value = pattern::remove(pattern, value, operator == b'#', longest, &locale)?;
                 self.used = start;
                 Self::value(data, &mut self.used, fields, value, self.expansion.ifs(split))?;
                 Ok(false)

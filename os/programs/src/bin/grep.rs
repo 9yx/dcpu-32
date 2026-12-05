@@ -13,7 +13,7 @@ mod patterns;
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number}, startup::Startup};
 use dcpu32_user::{
-    ffi::{locale_name_from_environment, named_collation, CollationProfile, LC_COLLATE},
+    ffi::{locale_name_from_environment, named_collation, LC_COLLATE},
     ENOMEM, EOVERFLOW,
 };
 use fixed::Fold;
@@ -99,12 +99,9 @@ fn run(start: &Startup<'_>) -> i32 {
     let collation = if syntax == Syntax::Fixed {
         None
     } else {
-        match locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
             .and_then(|name| named_collation(name).ok())
-        {
-            Some(CollationProfile::Installed(record)) => Some(*record),
-            _ => None,
-        }
+            .and_then(|profile| profile.pattern_record())
     };
     let fold = if syntax == Syntax::Fixed && ignore_case {
         let Ok(fold) = Fold::new(dcpu32_user::ffi::locale_regex_case()) else { return exhausted(); };

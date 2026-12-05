@@ -56,9 +56,45 @@ fn profile_storage<T>(grouping: &'static CStr, extra: usize) -> Result<(*mut T, 
 
 static LOCK: Mutex = Mutex::new();
 static mut RECORDS: *mut Record = ptr::null_mut();
+static mut PRIMARY_EQUIVALENCES: Option<crate::locale_data::collation::CollationRecord<'static>> = None;
 
 pub(super) fn reset_lock_in_child() {
     LOCK.reset_in_child();
+}
+
+pub(super) fn primary_equivalences(codeset: LocaleCodeset) -> Option<crate::locale_data::collation::CollationRecord<'static>> {
+    LOCK.lock().ok()?;
+    // The locale cache owns the read-only snapshot for the life of the process.
+    let record = unsafe {
+        let cached = PRIMARY_EQUIVALENCES.or_else(load_primary_equivalences);
+        PRIMARY_EQUIVALENCES = cached;
+        cached
+    };
+    LOCK.unlock().ok()?;
+    record.map(|record| record.for_pattern_codeset(codeset))
+}
+
+fn load_primary_equivalences() -> Option<crate::locale_data::collation::CollationRecord<'static>> {
+    use crate::{allocator::{allocate, release, ALIGN}, locale_data::collation::CollationRecord};
+
+    const CAPACITY: usize = 65537;
+    let fd = open(b"/usr/share/i18n/primary-equivalences.bin", O_RDONLY | O_NONBLOCK | O_CLOEXEC).ok()?;
+    let buffer = allocate(CAPACITY, ALIGN);
+    if buffer.is_null() {
+        let _ = close(fd);
+        return None;
+    }
+    let buffer_bytes = unsafe {
+        buffer.write_bytes(0, CAPACITY);
+        slice::from_raw_parts_mut(buffer, CAPACITY)
+    };
+    let bytes = read_record(fd, buffer_bytes);
+    let _ = close(fd);
+    let record = bytes.ok().and_then(|length| CollationRecord::with_equivalents(LocaleCodeset::UTF8, &buffer_bytes[..length]));
+    if record.is_none() {
+        unsafe { release(buffer) };
+    }
+    record
 }
 
 fn parse_ctype(bytes: &'static [u8]) -> Option<super::CtypeProfile> {

@@ -101,7 +101,7 @@ impl<'a> CaseArms<'a> {
                 } else {
                     pattern::PatternLocale::PORTABLE
                 };
-                if pattern::matches(pattern, subject, locale)? {
+                if pattern::matches(pattern, subject, &locale)? {
                     return Ok(Some(arm));
                 }
                 let separator = skip_layout(arm.patterns, end, false);

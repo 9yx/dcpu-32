@@ -2,10 +2,7 @@ use core::ffi::{c_char, c_int, CStr};
 use crate::{locale_data::collation::CollationRecord, pattern};
 
 pub(super) fn installed_collation() -> Option<CollationRecord<'static>> {
-    match unsafe { super::collation_profile(core::ptr::null_mut()) } {
-        super::CollationProfile::Installed(record) => Some(*record),
-        _ => None,
-    }
+    unsafe { super::collation_profile(core::ptr::null_mut()) }.pattern_record()
 }
 
 pub(super) fn pattern_collation() -> Option<CollationRecord<'static>> {

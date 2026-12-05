@@ -15,6 +15,7 @@ INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
 MAN_CATALOG := usr/share/man/commands.tsv
 ASCII_CHARMAP := usr/share/i18n/charmaps/US-ASCII
+PRIMARY_EQUIVALENCES := usr/share/i18n/primary-equivalences.bin
 LOCALE_SOURCES := $(addprefix usr/share/i18n/locales/,de_DE en_US)
 SHELL_ETC := passwd group hosts networks protocols services console-login
 SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
@@ -61,10 +62,18 @@ $(OUT)/shell-9p.bin: boot-9p-binaries shell-programs image-tool
 
 shell-image: $(OUT)/shell-9p.bin $(OUT)/shell.bin $(OUT)/shell.ustar
 
-$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES)
+$(OUT)/primary-equivalences.bin: Makefile Cargo.toml Cargo.lock collation/Cargo.toml collation/build.rs collation/src/lib.rs collation/examples/primary-equivalences.rs
+	@set -e; \
+	mkdir -p "$(OUT)"; \
+	temp="$@.$$$$.tmp"; \
+	trap 'rm -f -- "$$temp"' EXIT; \
+	cargo run --locked --target-dir "$(OUT)" --release -p dcpu32-collation --example primary-equivalences > "$$temp"; \
+	mv "$$temp" "$@"
+
+$(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin
 	@set -e; \
 	if test -f "$@"; then \
-	    stale=$$(find Makefile $(SHELL_FILES) $(foreach exe,$(SHELL_EXES),"$(exe)") \
+	    stale=$$(find Makefile $(SHELL_FILES) "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
 	        \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
 	    if test -z "$$stale"; then exit 0; fi; \
 	fi; \
@@ -74,13 +83,14 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES)
 	install -m 755 "$(BINS)/test" "$(SHELL_ROOT)/bin/["; \
 	install -D -m 644 "rootfs/$(MAN_CATALOG)" "$(SHELL_ROOT)/$(MAN_CATALOG)"; \
 	install -D -m 644 "rootfs/$(ASCII_CHARMAP)" "$(SHELL_ROOT)/$(ASCII_CHARMAP)"; \
+	install -D -m 644 "$(OUT)/primary-equivalences.bin" "$(SHELL_ROOT)/$(PRIMARY_EQUIVALENCES)"; \
 	install -D -m 644 $(addprefix rootfs/,$(LOCALE_SOURCES)) -t "$(SHELL_ROOT)/usr/share/i18n/locales"; \
 	install -m 644 $(addprefix rootfs/etc/,$(SHELL_ETC)) "$(SHELL_ROOT)/etc"; \
 	temp="$@.$$$$.tmp"; \
 	trap 'rm -f -- "$$temp"' EXIT; \
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
-	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" usr/share/i18n/locales $(LOCALE_SOURCES); \
+	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES); \
 	mv "$$temp" "$@"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar emulator
@@ -279,7 +289,7 @@ shell-check: shell-image emulator test-binaries
 	python3 tests/more.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/man.py "$(EMU)" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/ctags.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
-	python3 tests/locale-command.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
+	python3 tests/locale-command.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)" "$(OUT)/primary-equivalences.bin"
 	python3 tests/localedef.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/libintl.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/errexit.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"

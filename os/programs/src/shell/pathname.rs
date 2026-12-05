@@ -1,6 +1,6 @@
 //! Adapt shell quote metadata to the shared guest pathname expansion.
 use super::syntax::{Error, Pattern, PatternLocale, Word};
-use dcpu32_user::{glob::expand_shell, PATH_MAX};
+use dcpu32_user::{encoding::conversion::LocaleCodeset, glob::expand_shell, locale_data::collation::UnicodeOrder, PATH_MAX};
 
 type Emit<'a> = dyn FnMut(&[u8]) -> Result<(), Error> + 'a;
 
@@ -39,20 +39,8 @@ pub(super) fn lookup(
 }
 
 /// Order one list without encoding pathnames as lines or shell source.
-pub(super) fn sort_russian(
-    text: &[u8], paths: &mut [Word], codeset: dcpu32_user::encoding::conversion::LocaleCodeset,
-) -> Result<(), Error> {
-    sort_unicode(text, paths, codeset, false)
-}
-
-pub(super) fn sort_root(
-    text: &[u8], paths: &mut [Word], codeset: dcpu32_user::encoding::conversion::LocaleCodeset,
-) -> Result<(), Error> {
-    sort_unicode(text, paths, codeset, true)
-}
-
-fn sort_unicode(
-    text: &[u8], paths: &mut [Word], codeset: dcpu32_user::encoding::conversion::LocaleCodeset, root: bool,
+pub(super) fn sort_unicode(
+    text: &[u8], paths: &mut [Word], codeset: LocaleCodeset, order: UnicodeOrder,
 ) -> Result<(), Error> {
     use dcpu32_user::{close, dup2, execve, exit, fork, pipe, waitpid, wordexp::MAX_WORDS, EINTR};
 
@@ -81,7 +69,8 @@ fn sort_unicode(
                 let _ = close(writer);
             }
             let environment: [&[u8]; 2] = [&variable[..len], b"DCPU32_PATHNAME_ROOT=1"];
-            let _ = execve(b"/bin/sort", &argv[..argc], &environment[..1 + usize::from(root)]);
+            let count = 1 + usize::from(matches!(order, UnicodeOrder::Root));
+            let _ = execve(b"/bin/sort", &argv[..argc], &environment[..count]);
             exit(1);
         }
         Ok(child) => child,

@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, binaries = sys.argv[1:]
+emulator, direct, ninep, binaries, equivalents = sys.argv[1:]
 script = br"""set -e
 unset LANG LC_ALL LC_CTYPE LC_COLLATE LC_TIME LC_NUMERIC LC_MONETARY LC_MESSAGES
 locale
@@ -63,6 +63,7 @@ for profile in en_US de_DE; do
     LOCPATH=/tmp LC_ALL="$profile.UTF-8" date -u '+%A %B %x %X'
     LOCPATH=/tmp LC_ALL="$profile.UTF-8" sort /regional-order
     LOCPATH=/tmp LC_ALL="$profile.UTF-8" sh /regional-glob
+    LOCPATH=/tmp LC_ALL="$profile.UTF-8" grep -x '[[=a=]]' /regional-order
 done
 printf 'locale passed\n'
 """
@@ -203,6 +204,8 @@ Tuesday January 01/02/2024 03:04:05 AM
 z
 /regional/ä
 /regional/z
+/regional/ä
+ä
 LC_CTYPE
 LC_COLLATE
 LC_NUMERIC
@@ -219,6 +222,8 @@ Dienstag Januar 02.01.2024 03:04:05
 z
 /regional/ä
 /regional/z
+/regional/ä
+ä
 locale passed
 $ exit
 console: stopped
@@ -248,17 +253,21 @@ with TemporaryDirectory() as directory:
             "locale-fallback/shadowed", "locale-catalog/mixed", "locale-fallback/mixed",
         ):
             add(archive, directory)
-        for name in ("sh", "locale", "printf", "date", "localedef", "sort"):
+        for name in ("sh", "locale", "printf", "date", "localedef", "sort", "grep"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         charmap = "usr/share/i18n/charmaps/US-ASCII"
         add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
+        add(archive, "usr/share/i18n/primary-equivalences.bin", Path(equivalents).read_bytes())
         for profile in ("en_US", "de_DE"):
             source = f"usr/share/i18n/locales/{profile}"
             add(archive, source, (Path(__file__).resolve().parents[1] / "rootfs" / source).read_bytes())
         add(archive, "regional-order", "z\nä\n".encode())
         add(archive, "regional/ä", b"")
         add(archive, "regional/z", b"")
-        add(archive, "regional-glob", b"set -- /regional/*\nprintf '%s\\n' \"$@\"\n")
+        add(archive, "regional-glob",
+            b"set -- /regional/*\nprintf '%s\\n' \"$@\"\n"
+            b"set -- /regional/[[=a=]]\nprintf '%s\\n' \"$@\"\n"
+            b"value=\xc3\xa4Z\ncase \"${value#[[=a=]]}\" in Z) :;; *) exit 93;; esac\n")
         messages = b"DCPU32-LOCALE\x01M^[sS]\0^[nN]\0"
         for directory in ("usr/lib/locale/system-test", "locale-catalog/catalog-test",
                           "locale-catalog/duplicate", "locale-fallback/duplicate",
