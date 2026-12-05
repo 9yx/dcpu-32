@@ -15,6 +15,8 @@ mod compiled;
 mod copy_source;
 #[path = "localedef/ctype_source.rs"]
 mod ctype_source;
+#[path = "localedef/failure.rs"]
+mod failure;
 #[path = "localedef/installation.rs"]
 mod installation;
 #[path = "localedef/source.rs"]
@@ -23,6 +25,7 @@ mod source;
 use alloc::vec::Vec;
 use core::{ffi::CStr, mem::MaybeUninit};
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use failure::Failure;
 use dcpu32_user::{
     EINTR, ENOMEM,
     encoding::conversion::{Converter, LocaleCodeset},
@@ -92,30 +95,33 @@ fn run(start: &Startup<'_>) -> i32 {
     let (codeset, symbols, widths) = if let Some(codeset) = LocaleCodeset::named(charmap) {
         if requested.is_some_and(|target| target.name() != codeset.name()) {
             diagnostic(NAME, charmap, b"charmap codeset conflicts with -u");
-            return 2;
+            return 4;
         }
         (codeset, None, None)
     } else {
         let charmap_data = match input(charmap, read_source) {
             Ok(data) => data,
-            Err(_) => {
+            Err(error) => {
                 diagnostic(NAME, charmap, b"cannot read charmap");
-                return 2;
+                return Failure::from_io(error, b"cannot read charmap").status();
             }
         };
         charmap_file = match charmap_file::parse(&charmap_data, requested) {
             Ok(file) => file,
-            Err(message) => {
-                diagnostic(NAME, charmap, message);
-                return 2;
+            Err(failure) => {
+                diagnostic(NAME, charmap, failure.message());
+                return failure.status();
             }
         };
         (charmap_file.codeset, Some(&charmap_file.symbols), charmap_file.widths.as_ref())
     };
     let input_path = input_path.unwrap_or(b"-");
-    let Ok(data) = input(input_path, read_source) else {
-        diagnostic(NAME, input_path, b"cannot read locale source");
-        return 2;
+    let data = match input(input_path, read_source) {
+        Ok(data) => data,
+        Err(error) => {
+            diagnostic(NAME, input_path, b"cannot read locale source");
+            return Failure::from_io(error, b"cannot read locale source").status();
+        }
     };
     let mut warned = false;
     let mut warn = |message| {
@@ -128,7 +134,7 @@ fn run(start: &Startup<'_>) -> i32 {
         let widths = if let Some(widths) = widths {
             let entries = widths.entries.iter().map(|(&ch, &width)| (ch, width));
             write_width_record(codeset, widths.default, entries, &mut width_buffer)
-                .ok_or(b"invalid or oversized character widths".as_slice())?
+                .ok_or(Failure::Limit(b"invalid or oversized character widths"))?
         } else {
             &[]
         };
@@ -149,9 +155,9 @@ fn run(start: &Startup<'_>) -> i32 {
         Ok(records)
     }) {
         Ok(records) => records,
-        Err(message) => {
-            diagnostic(NAME, input_path, message);
-            return 2;
+        Err(failure) => {
+            diagnostic(NAME, input_path, failure.message());
+            return failure.status();
         }
     };
     if warned && !allow_warnings {
@@ -165,9 +171,9 @@ fn run(start: &Startup<'_>) -> i32 {
         report.push(b'\n');
     }
     let printed = write_all(1, &report);
-    if installation.is_err() {
+    if let Err(error) = installation {
         diagnostic(NAME, destination, b"cannot install locale category");
-        return 2;
+        return Failure::from_io(error, b"cannot install locale category").status();
     }
     if printed.is_err() {
         diagnostic(NAME, b"", b"cannot write locale category report");
@@ -178,7 +184,7 @@ fn run(start: &Startup<'_>) -> i32 {
 
 fn compile<'a>(
     definition: source::Definition, codeset: LocaleCodeset, widths: &[u8], output: &'a mut [u8],
-) -> Result<(&'static [u8], &'a [u8]), &'static [u8]> {
+) -> Result<(&'static [u8], &'a [u8]), Failure> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
         source::Definition::Copy(_) | source::Definition::Compiled(_) => unreachable!("copy resolved before compilation"),
@@ -199,10 +205,10 @@ fn compile<'a>(
             let mut yes_bytes = [MaybeUninit::uninit(); RECORD_MAX];
             let mut no_bytes = [MaybeUninit::uninit(); RECORD_MAX];
             let invalid = b"invalid or unrepresentable response expression".as_slice();
-            let yes = pattern(&yes, converter, &mut yes_bytes).ok_or(invalid)?;
-            let no = pattern(&no, converter, &mut no_bytes).ok_or(invalid)?;
+            let yes = pattern(&yes, converter, &mut yes_bytes, invalid)?;
+            let no = pattern(&no, converter, &mut no_bytes, invalid)?;
             let record = (Messages { yes, no }).write_encoded_record(codeset, output)
-                .ok_or(b"message category exceeds the record size".as_slice())?;
+                .ok_or(Failure::Limit(b"message category exceeds the record size"))?;
             Ok((MESSAGE_CATEGORY, record))
         }
         source::Definition::Numeric(radix, thousands, grouping) => {
@@ -210,12 +216,12 @@ fn compile<'a>(
             let mut scalars = core::str::from_utf8(&thousands).map_err(|_| invalid)?.chars();
             let separator = scalars.next();
             if scalars.next().is_some() {
-                return Err(invalid);
+                return Err(invalid.into());
             }
             let mut radix_bytes = [MaybeUninit::uninit(); 5];
             let mut thousands_bytes = [MaybeUninit::uninit(); 5];
-            let radix = encoded_string(&radix, converter, &mut radix_bytes).ok_or(invalid)?;
-            let thousands = encoded_string(&thousands, converter, &mut thousands_bytes).ok_or(invalid)?;
+            let radix = encoded_string(&radix, converter, &mut radix_bytes, invalid)?;
+            let thousands = encoded_string(&thousands, converter, &mut thousands_bytes, invalid)?;
             let grouping = CStr::from_bytes_with_nul(&grouping).map_err(|_| invalid)?;
             let record = (Numeric { radix, thousands, grouping, separator }).write_encoded_record(codeset, output).ok_or(invalid)?;
             Ok((NUMERIC_CATEGORY, record))
@@ -223,7 +229,7 @@ fn compile<'a>(
         source::Definition::Monetary(strings, settings) => {
             let invalid = b"invalid or unrepresentable monetary conventions".as_slice();
             if !strings[0].is_empty() && core::str::from_utf8(&strings[0]).map_err(|_| invalid)?.chars().count() != 4 {
-                return Err(invalid);
+                return Err(invalid.into());
             }
             let mut fields = [c""; MONETARY_STRINGS.len()];
             let mut storage: [Vec<u8>; MONETARY_STRINGS.len()] = Default::default();
@@ -232,8 +238,8 @@ fn compile<'a>(
                 *field = if MONETARY_STRINGS[index] == b"mon_grouping" {
                     CStr::from_bytes_with_nul(source).map_err(|_| invalid)?
                 } else {
-                    let encoded = encoded_string(source, converter, &mut buffer).ok_or(invalid)?.to_bytes_with_nul();
-                    bytes.try_reserve_exact(encoded.len()).map_err(|_| invalid)?;
+                    let encoded = encoded_string(source, converter, &mut buffer, invalid)?.to_bytes_with_nul();
+                    bytes.try_reserve_exact(encoded.len()).map_err(|_| Failure::Limit(invalid))?;
                     bytes.extend_from_slice(encoded);
                     CStr::from_bytes_with_nul(bytes).map_err(|_| invalid)?
                 };
@@ -277,7 +283,7 @@ fn compile<'a>(
 
 fn usage() -> i32 {
     diagnostic(NAME, b"", b"usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name");
-    2
+    4
 }
 
 fn read_source(fd: i32) -> Result<Vec<u8>, u32> {
@@ -299,22 +305,33 @@ fn read_source(fd: i32) -> Result<Vec<u8>, u32> {
     }
 }
 
-fn pattern<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>]) -> Option<&'a CStr> {
-    Regex::compile(utf8, Syntax::Extended { minimal: false }).ok()?;
-    encoded_string(utf8, converter, output)
+fn pattern<'a>(
+    utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>], invalid: &'static [u8],
+) -> Result<&'a CStr, Failure> {
+    Regex::compile(utf8, Syntax::Extended { minimal: false }).map_err(|_| Failure::Invalid(invalid))?;
+    let pattern = encoded_string(utf8, converter, output, invalid)?;
+    if pattern.is_empty() {
+        return Err(Failure::Invalid(invalid));
+    }
+    Ok(pattern)
 }
 
-fn encoded_string<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>]) -> Option<&'a CStr> {
+fn encoded_string<'a>(
+    utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>], invalid: &'static [u8],
+) -> Result<&'a CStr, Failure> {
     let used = {
-        let limit = output.len().checked_sub(1)?;
+        let limit = output.len().checked_sub(1).ok_or(Failure::Limit(invalid))?;
         let result = converter.convert(utf8, &mut output[..limit]);
+        if result.error == Some(dcpu32_user::E2BIG) {
+            return Err(Failure::Limit(invalid));
+        }
         if result.error.is_some() || result.nonidentical != 0 {
-            return None;
+            return Err(Failure::Invalid(invalid));
         }
         result.output.len()
     };
     output[used].write(0);
     // The converter initialized the prefix and we added the terminator.
     let bytes = unsafe { core::slice::from_raw_parts(output.as_ptr().cast(), used + 1) };
-    CStr::from_bytes_with_nul(bytes).ok()
+    CStr::from_bytes_with_nul(bytes).map_err(|_| Failure::Invalid(invalid))
 }

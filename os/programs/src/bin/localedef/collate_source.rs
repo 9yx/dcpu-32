@@ -8,6 +8,7 @@ use dcpu32_user::{
 use super::{
     charmap_file::{Symbols, symbolic_name, valid_symbol},
     ctype_source::character,
+    failure::Failure,
     source::{keyword, logical_line, named_character, quoted, quoted_symbols, uncomment},
 };
 
@@ -48,7 +49,7 @@ pub(super) fn parse<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
     symbols: Option<&Symbols>, codeset: LocaleCodeset,
     warn: &mut dyn FnMut(Error),
-) -> Result<Definition, Error> {
+) -> Result<Definition, Failure> {
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let mut definition = Definition::default();
     let mut names = BTreeMap::new();
@@ -65,24 +66,24 @@ pub(super) fn parse<'a>(
         if key == b"END" && uncomment(tail, comment) == COLLATE_CATEGORY && finished {
             break;
         }
-        if finished { return Err(b"expected END LC_COLLATE"); }
+        if finished { return Err(Failure::Invalid(b"expected END LC_COLLATE")); }
 
         if definition.flags.is_empty() {
             match key {
                 b"copy" if names.is_empty() => {
                     if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
-                        return Err(b"unsupported locale in copy");
+                        return Err(Failure::Invalid(b"unsupported locale in copy"));
                     }
                     finished = true;
                 }
                 b"collating-symbol" | b"collating-element" => {
                     let (name, rest) = keyword(tail, comment);
                     if symbolic_name(name).is_err() || character(name, symbols, escape, decoder).is_ok() || names.contains_key(name) {
-                        return Err(b"invalid or duplicate collating name");
+                        return Err(Failure::Invalid(b"invalid or duplicate collating name"));
                     }
                     let element = if key == b"collating-element" {
                         let (from, text) = keyword(rest, comment);
-                        if from != b"from" { return Err(b"expected from after collating-element name"); }
+                        if from != b"from" { return Err(Failure::Invalid(b"expected from after collating-element name")); }
                         let mut missing = 0;
                         let (bytes, remainder) = quoted_symbols(text, escape, |_| true, |name| {
                             if !valid_symbol(name) { return Err(b"invalid collating-element character name"); }
@@ -98,11 +99,11 @@ pub(super) fn parse<'a>(
                             || text.contains('\0') || (missing == 0
                                 && names.values().any(|entry| matches!(entry, Element::Contraction(value) if value == &text)))
                         {
-                            return Err(b"invalid or duplicate collating-element text");
+                            return Err(Failure::Invalid(b"invalid or duplicate collating-element text"));
                         }
                         if missing == 0 { Element::Contraction(text) } else { Element::Missing }
                     } else {
-                        if !uncomment(rest, comment).is_empty() { return Err(b"unexpected collating-symbol operand"); }
+                        if !uncomment(rest, comment).is_empty() { return Err(Failure::Invalid(b"unexpected collating-symbol operand")); }
                         Element::Symbol(name.to_vec())
                     };
                     names.insert(name.to_vec(), element);
@@ -115,7 +116,7 @@ pub(super) fn parse<'a>(
                         definition.flags.truncate(MAX_LEVELS);
                     }
                 }
-                _ => return Err(b"expected collating declaration or order_start in LC_COLLATE"),
+                _ => return Err(Failure::Invalid(b"expected collating declaration or order_start in LC_COLLATE")),
             }
             continue;
         }
@@ -125,7 +126,7 @@ pub(super) fn parse<'a>(
             continue;
         }
         if rows.len() + 1 >= usize::from(MAX_RANK) {
-            return Err(b"too many LC_COLLATE weights");
+            return Err(Failure::Limit(b"too many LC_COLLATE weights"));
         }
         let rank = (rows.len() + 1) as u16;
         let mut resolve = |token: &[u8]| identify(token, &names, symbols, escape, decoder, warn);
@@ -135,17 +136,17 @@ pub(super) fn parse<'a>(
             resolve(key)?
         };
         if element != Element::Missing && order.insert(element.clone(), rank).is_some() {
-            return Err(b"duplicate LC_COLLATE element");
+            return Err(Failure::Invalid(b"duplicate LC_COLLATE element"));
         }
         let mut weights = if uncomment(tail, comment).is_empty() {
             Vec::new()
         } else {
             if matches!(element, Element::Symbol(_)) {
-                return Err(b"collating symbols cannot specify weights");
+                return Err(Failure::Invalid(b"collating symbols cannot specify weights"));
             }
             parse_weights(tail, comment, escape, &element, resolve)?
         };
-        if weights.len() > declared_levels { return Err(b"too many weights for LC_COLLATE element"); }
+        if weights.len() > declared_levels { return Err(Failure::Invalid(b"too many weights for LC_COLLATE element")); }
         weights.truncate(MAX_LEVELS);
         rows.push((element, weights));
     }
@@ -164,17 +165,17 @@ pub(super) fn parse<'a>(
         let before = index.checked_sub(1).map_or(Ok(Some(0)), |previous| bound(&rows[previous]))?;
         let end = rows.get(index + 1).map_or_else(|| Ok(Some(max_encoded_ordinal(codeset))), bound)?;
         let (Some(before), Some(end)) = (before, end) else { continue };
-        if before >= end { return Err(b"LC_COLLATE range endpoints are out of encoded order"); }
+        if before >= end { return Err(Failure::Invalid(b"LC_COLLATE range endpoints are out of encoded order")); }
         let start = before + 1;
         if start == end { continue; }
         if intervals.insert(start, (end, rank)).is_some() {
-            return Err(b"overlapping LC_COLLATE ranges");
+            return Err(Failure::Invalid(b"overlapping LC_COLLATE ranges"));
         }
         bounds_by_rank.insert(rank, (start, end));
     }
     let mut previous_end = 0;
     for (&start, &(end, _)) in &intervals {
-        if start < previous_end { return Err(b"overlapping LC_COLLATE ranges"); }
+        if start < previous_end { return Err(Failure::Invalid(b"overlapping LC_COLLATE ranges")); }
         previous_end = end;
     }
     let implicit_rank = |character| {
@@ -183,7 +184,7 @@ pub(super) fn parse<'a>(
         (ordinal < end).then_some((u32::from(rank) << RANK_SHIFT) | ordinal)
     };
     if order.keys().any(|entry| matches!(entry, Element::Character(ch) if implicit_rank(*ch).is_some())) {
-        return Err(b"character is both explicit and inside an LC_COLLATE range");
+        return Err(Failure::Invalid(b"character is both explicit and inside an LC_COLLATE range"));
     }
 
     let mut sequences = BTreeMap::new();
@@ -233,14 +234,14 @@ pub(super) fn parse<'a>(
 
 fn encode_weights(
     ranks: &[u32], sequences: &mut BTreeMap<Vec<u32>, u16>, table: &mut Vec<u32>,
-) -> Result<u16, Error> {
+) -> Result<u16, Failure> {
     if let [rank] = ranks {
         if rank & ((1 << RANK_SHIFT) - 1) == 0 { return Ok((rank >> RANK_SHIFT) as u16); }
     }
     if let Some(&offset) = sequences.get(ranks) { return Ok(offset); }
     let offset = table.len();
     if offset + ranks.len() + 1 > RECORD_MAX / 2 {
-        return Err(b"LC_COLLATE expansions exceed the record size");
+        return Err(Failure::Limit(b"LC_COLLATE expansions exceed the record size"));
     }
     table.push(ranks.len() as u32);
     table.extend_from_slice(ranks);

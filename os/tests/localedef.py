@@ -14,7 +14,7 @@ script = b"""set -e
 localedef -i /collation /tmp/custom
 localedef -i /number /tmp/custom
 mkdir /tmp/custom/LC_MESSAGES
-if localedef -i /combined /tmp/custom; then exit 164; fi
+if localedef -i /combined /tmp/custom; then exit 164; else case $? in 4) ;; *) exit 165;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
 rmdir /tmp/custom/LC_MESSAGES
 unlink /tmp/custom/LC_NUMERIC
@@ -125,7 +125,9 @@ LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr
 localedef -uCP1251 -f /charmap-unicode -i /symbolic /tmp/symbolic
 if localedef -u ASCII -f /charmap-unicode -i /symbolic /tmp/symbolic; then exit 111; fi
 if localedef -u UTF-8 -f /charmap -i /symbolic /tmp/symbolic; then exit 112; fi
-if localedef -u unknown -i /symbolic /tmp/symbolic; then exit 113; fi
+if localedef -u unknown -i /symbolic /tmp/symbolic; then exit 113; else case $? in 2) ;; *) exit 166;; esac; fi
+if localedef -i /too-large /tmp/symbolic; then exit 167; else case $? in 2) ;; *) exit 168;; esac; fi
+if localedef -i /missing-source-file /tmp/symbolic; then exit 169; else case $? in 4) ;; *) exit 170;; esac; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f /charmap -i /symbolic /tmp/symbolic
 if localedef -f /charmap-conflict -i /symbolic /tmp/symbolic; then exit 101; fi
@@ -172,7 +174,7 @@ if localedef -i /collation-missing -f /charmap-order /tmp/custom; then exit 158;
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 if localedef -c -i /collation-missing -f /charmap-order /tmp/custom; then exit 160; else case $? in 1) ;; *) exit 161;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
-if localedef -c -i /collation-missing-invalid -f /charmap-order /tmp/custom; then exit 162; else case $? in 2) ;; *) exit 163;; esac; fi
+if localedef -c -i /collation-missing-invalid -f /charmap-order /tmp/custom; then exit 162; else case $? in 4) ;; *) exit 163;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
@@ -373,6 +375,8 @@ LC_MESSAGES
 localedef: /charmap-unicode: Unicode charmap value cannot be encoded in target codeset
 localedef: /charmap: charmap codeset conflicts with -u
 localedef: unknown: unsupported target codeset
+localedef: /too-large: cannot read locale source
+localedef: /missing-source-file: cannot read locale source
 yesexpr="^[\xc0\xe4]"
 noexpr="^[\xcd\xed]"
 LC_MESSAGES
@@ -472,6 +476,7 @@ with TemporaryDirectory() as temporary:
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
+        add("too-large", b"# comment\n" * 3277)
         collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"<c><h>\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
                      b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")

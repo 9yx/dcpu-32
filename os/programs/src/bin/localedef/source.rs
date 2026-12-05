@@ -1,7 +1,7 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::{borrow::Cow, vec::Vec};
-use super::{charmap_file::Symbols, collate_source, ctype_source};
+use super::{charmap_file::Symbols, collate_source, ctype_source, failure::Failure};
 use dcpu32_user::{encoding::conversion::LocaleCodeset, ffi::InstalledLocaleRecord};
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
@@ -29,7 +29,7 @@ pub(super) enum Definition {
 pub(super) fn parse(
     text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodeset, only: Option<&[u8]>,
     warn: &mut dyn FnMut(&'static [u8]),
-) -> Result<Vec<(&'static [u8], Definition)>, &'static [u8]> {
+) -> Result<Vec<(&'static [u8], Definition)>, Failure> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut definitions = Vec::new();
@@ -52,10 +52,10 @@ pub(super) fn parse(
             }
             _ if terminator(tail, comment) => CATEGORIES.iter().copied().find(|&category| category == key)
                 .ok_or(b"expected a supported locale category".as_slice())?,
-            _ => return Err(b"expected a supported locale category"),
+            _ => return Err(Failure::Invalid(b"expected a supported locale category")),
         };
         if categories.contains(&category) {
-            return Err(b"duplicate locale category");
+            return Err(Failure::Invalid(b"duplicate locale category"));
         }
         categories.push(category);
         if only.is_some_and(|wanted| wanted != category) {
@@ -83,8 +83,8 @@ pub(super) fn parse(
         definitions.push((category, definition));
     }
     if definitions.is_empty() {
-        return Err(if only.is_some() { b"copied locale lacks the requested category".as_slice() }
-            else { b"incomplete locale category" });
+        return Err(Failure::Invalid(if only.is_some() { b"copied locale lacks the requested category" }
+            else { b"incomplete locale category" }));
     }
     Ok(definitions)
 }

@@ -10,23 +10,23 @@ use dcpu32_user::{
         Messages, Monetary, NUMERIC_CATEGORY, Numeric, TIME_CATEGORY, classes::reencode_ctype_record, collation::{COLLATE_CATEGORY, reencode_record}, read_time_record, write_time_record},
 };
 
-use super::{compile, source::Definition};
+use super::{compile, failure::Failure, source::Definition};
 
 const INVALID: &[u8] = b"invalid or incompatible copied locale record";
 
 pub(super) fn copy<'a>(
     category: &[u8], record: InstalledLocaleRecord, codeset: LocaleCodeset,
     widths: &[u8], output: &'a mut [u8],
-) -> Result<&'a [u8], &'static [u8]> {
+) -> Result<&'a [u8], Failure> {
     let source_codeset = record.codeset.filter(|source| source.name() != codeset.name());
     if category == CTYPE_CATEGORY && (source_codeset.is_some() || !widths.is_empty()) {
-        return reencode_ctype_record(record.bytes, codeset, widths, output).ok_or(INVALID);
+        return reencode_ctype_record(record.bytes, codeset, widths, output).ok_or(Failure::Invalid(INVALID));
     }
     let Some(source_codeset) = source_codeset else {
         return Ok(record.bytes);
     };
     if category == COLLATE_CATEGORY {
-        return reencode_record(record.bytes, codeset, output).ok_or(INVALID);
+        return reencode_record(record.bytes, codeset, output).ok_or(Failure::Invalid(INVALID));
     }
     let decoder = Converter::new(b"UTF-8", source_codeset.name()).ok_or(INVALID)?;
     let definition = match category {
@@ -38,7 +38,7 @@ pub(super) fn copy<'a>(
             let numeric = Numeric::from_record(record.bytes).ok_or(INVALID)?;
             let thousands = decode(decoder, numeric.thousands)?;
             if core::str::from_utf8(&thousands).map_err(|_| INVALID)?.chars().next() != numeric.separator {
-                return Err(INVALID);
+                return Err(Failure::Invalid(INVALID));
             }
             Definition::Numeric(decode(decoder, numeric.radix)?, thousands, numeric.grouping.to_bytes_with_nul().to_vec())
         }
@@ -58,9 +58,9 @@ pub(super) fn copy<'a>(
             // Calendar record fields are stored in UTF-8 regardless of their output codeset.
             let calendar = read_time_record(record.bytes).ok_or(INVALID)?;
             return write_time_record(&calendar.fields, codeset, output)
-                .ok_or(b"copied calendar is not representable in the selected charmap".as_slice());
+                .ok_or(Failure::Invalid(b"copied calendar is not representable in the selected charmap"));
         }
-        _ => return Err(INVALID),
+        _ => return Err(Failure::Invalid(INVALID)),
     };
     compile(definition, codeset, widths, output).map(|(_, record)| record)
 }
