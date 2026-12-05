@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use dcpu32_user::{
-    encoding::conversion::{Converter, LocaleCodeset},
+    encoding::conversion::LocaleCodeset,
     locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, RANK_SHIFT, RangeWeights, UNIQUE, encoded_ordinal, max_encoded_ordinal}},
 };
 use super::{
@@ -50,7 +50,6 @@ pub(super) fn parse<'a>(
     symbols: Option<&Symbols>, codeset: LocaleCodeset,
     warn: &mut dyn FnMut(Error),
 ) -> Result<Definition, Failure> {
-    let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let characters = SourceCharacters::new(symbols, codeset);
     let mut definition = Definition::default();
     let mut names = BTreeMap::new();
@@ -130,7 +129,7 @@ pub(super) fn parse<'a>(
             return Err(Failure::Limit(b"too many LC_COLLATE weights"));
         }
         let rank = (rows.len() + 1) as u16;
-        let mut resolve = |token: &[u8]| identify(token, &names, symbols, escape, decoder, warn);
+        let mut resolve = |token: &[u8]| identify(token, &names, symbols, escape, characters, warn);
         let element = if key == b"..." {
             Element::Ellipsis(rank)
         } else {
@@ -315,7 +314,7 @@ fn parse_expansion<'a>(
 }
 
 fn identify(
-    name: &[u8], names: &BTreeMap<Vec<u8>, Element>, symbols: Option<&Symbols>, escape: u8, decoder: Converter,
+    name: &[u8], names: &BTreeMap<Vec<u8>, Element>, symbols: Option<&Symbols>, escape: u8, characters: SourceCharacters<'_>,
     warn: &mut dyn FnMut(Error),
 ) -> Result<Element, Error> {
     if name == b"UNDEFINED" {
@@ -329,7 +328,7 @@ fn identify(
             Element::Missing
         }))
     } else {
-        character(name, symbols, escape, decoder).map(Element::Character)
+        character(name, symbols, escape, characters).map(Element::Character)
             .map_err(|_| b"invalid or unsupported LC_COLLATE element".as_slice())
     }
 }

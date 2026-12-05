@@ -220,6 +220,7 @@ localedef -f CP1251 -i /classes-range-cp1251 /tmp/classes-copy
 LOCPATH=/tmp LC_CTYPE=classes-copy grep -x '[[:RangeTest:]]' /class-range-cp1251-lines
 unlink /tmp/classes-copy/LC_CTYPE
 localedef -i /classes-copy /tmp/classes-copy
+if localedef -c -f /charmap-no-nbsp -i /classes /tmp/classes; then exit 199; else case $? in 4) ;; *) exit 200;; esac; fi
 if localedef -c -f /charmap-classes -i /classes-invalid /tmp/classes; then exit 107; fi
 if localedef -i /xdigit-invalid /tmp/classes; then exit 185; else case $? in 4) ;; *) exit 186;; esac; fi
 if localedef -c -i /blank-invalid /tmp/classes; then exit 187; else case $? in 4) ;; *) exit 188;; esac; fi
@@ -542,6 +543,7 @@ LC_CTYPE
 \x97
 \x99
 LC_CTYPE
+localedef: /classes: encoded locale character is absent from charmap
 localedef: /classes-invalid: incompatible character classes
 localedef: /xdigit-invalid: incompatible character classes
 localedef: /blank-invalid: incompatible character classes
@@ -897,9 +899,11 @@ echo ifs-characters-ok
             b'<U0451> /xb8\n<U2116> /xb9\n<U0410> /xc0\nEND CHARMAP\nWIDTH\n<U0451>...<U0410> 4\nEND WIDTH\n')
         add("charmap-width-ascii", b'<code_set_name> US-ASCII\n<escape_char> /\nCHARMAP\n'
             b'<A> /x41\nEND CHARMAP\nWIDTH\n<A> 5\nEND WIDTH\n')
-        add("charmap-classes", b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
+        charmap_classes = (b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
             b'<U0410> /xc0\n<U0411> /xc1\n<U0412> /xc2\n<U0430> /xe0\n<lo/>,a> /xe0\n<up/>;b> /xc1\nEND CHARMAP\n'
             b'WIDTH_DEFAULT 2\nWIDTH\n<U0412> 4\nEND WIDTH\n')
+        add("charmap-no-nbsp", charmap_classes)
+        add("charmap-classes", charmap_classes.replace(b"END CHARMAP", b"<nbspace> /xa0\nEND CHARMAP"))
         add("classes", b'LC_CTYPE\nupper <U0410>;...;\\\n<U0412>\nlower <U0430>\n'
                        b'blank \\xa0\npunct !\nxdigit A;F;a;f\ntoupper (<lo\\>,a>, <up\\>;b>)\n'
                        b'charclass CyrTest;"Empty"\n"CyrTest" <U0410>;...;<U0412>;Q\nEND LC_CTYPE\n')

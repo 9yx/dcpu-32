@@ -11,7 +11,7 @@ use dcpu32_user::{
 };
 
 use super::{
-    charmap_file::{Symbols, encoded_bytes, symbolic_name},
+    charmap_file::{Symbols, symbolic_name},
     failure::Failure,
     source::{SourceCharacters, keyword, logical_line, name_operand, named_character, symbolic_separator, uncomment},
 };
@@ -39,7 +39,7 @@ pub(super) fn parse<'a>(
     let mut copied = false;
     let decoder = Converter::new(b"UTF-8", codeset.name()).unwrap();
     let characters = SourceCharacters::new(symbols, codeset);
-    let mut resolve = |name: &[u8]| match character(name, symbols, escape, decoder) {
+    let mut resolve = |name: &[u8]| match character(name, symbols, escape, characters) {
         Err(message) if message == UNDEFINED_SYMBOL => {
             warn(message);
             Ok(None)
@@ -217,7 +217,7 @@ fn parse_mapping(input: &[u8], escape: u8, mut resolve: impl FnMut(&[u8]) -> Res
     Ok(mappings)
 }
 
-pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, decoder: Converter) -> Result<char, Error> {
+pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, characters: SourceCharacters<'_>) -> Result<char, Error> {
     if name.starts_with(b"<") && name.ends_with(b">") {
         let name = symbolic_name(name, escape)?;
         return named_character(&name, symbols).ok_or(UNDEFINED_SYMBOL);
@@ -228,8 +228,9 @@ pub(super) fn character(name: &[u8], symbols: Option<&Symbols>, escape: u8, deco
                 return Ok(char::from(*literal));
             }
         }
-        let mut bytes = [0; 4];
-        return decode(encoded_bytes(name, escape, &mut bytes)?, decoder);
+        return characters.numeric(name, escape)?
+            .filter(|(_, rest)| rest.is_empty()).map(|(ch, _)| ch)
+            .ok_or(b"expected LC_CTYPE character");
     }
     single(name).ok_or(b"expected LC_CTYPE character".as_slice())
 }
