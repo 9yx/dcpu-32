@@ -229,7 +229,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     fs_groups: fd_groups::FdGroups,
     transfers: [TaskTransfer; MAX_TASKS],
     files: OpenFiles,
-    fork_caller: fn(u32) -> Result<u32, u32>,
+    fork_caller: fn(u32, u32) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
@@ -281,18 +281,18 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
 
 impl Server<'static, NoDisk> {
     pub const fn new() -> Self {
-        Self::with_disk(NoDisk, |_| Err(ENOSYS))
+        Self::with_disk(NoDisk, |_, _| Err(ENOSYS))
     }
 }
 
 impl<'a, D: BlockDevice> Server<'a, D> {
-    pub const fn with_disk(disk: D, fork_caller: fn(u32) -> Result<u32, u32>) -> Self {
+    pub const fn with_disk(disk: D, fork_caller: fn(u32, u32) -> Result<u32, u32>) -> Self {
         Self::with_process_ops(disk, fork_caller, |_, _, _| Err(ENOSYS), &mut [])
     }
 
     pub const fn with_process_ops(
         disk: D,
-        fork_caller: fn(u32) -> Result<u32, u32>,
+        fork_caller: fn(u32, u32) -> Result<u32, u32>,
         exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
         scratch: &'a mut [u8],
     ) -> Self {
@@ -853,13 +853,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return reply;
         }
         if request[0] == FORK {
-            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS};
+            use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUTS};
             let flags = request[1];
-            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0
+            if flags & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0
                 || flags & (CLONE_FS | CLONE_NEWNS) == (CLONE_FS | CLONE_NEWNS) {
                 return Some([EINVAL, 0, 0, 0]);
             }
-            if flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
+            if flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
                 return Some([EPERM, 0, 0, 0]);
             }
             let net = if flags & CLONE_NEWNET != 0 {
@@ -1397,7 +1397,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         Err(errno) => return Some(Err(errno)),
                     }
                 } else { None };
-                Some(start(caller,[first,second,third,dcpu32_os_abi::process::START_DETACHED]).map(|child| {
+                Some(start(caller,[first,second,third,dcpu32_os_abi::process::START_DETACHED | dcpu32_os_abi::process::START_LOCAL_TID]).map(|child| {
                     self.start_fd_member(caller,child,process);
                     self.start_fs_member(caller,child,process);
                     if options&4!=0 {self.unshare_fs(child,process);self.restore_fs();}
@@ -1949,7 +1949,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn fork(&mut self, parent: usize, caller: u32, sharing:u32) -> Result<u32, u32> {
-        let child = (self.fork_caller)(caller)?;
+        let child = (self.fork_caller)(caller, sharing & crate::linux_process::CLONE_NEWPID)?;
         let slot = task_slot(child).ok_or(EINVAL)?;
         if slot == SERVER_SLOT || slot == parent || child <= self.processes[slot].pid {
             return Err(EINVAL);
@@ -4146,7 +4146,7 @@ mod tests {
     #[test]
     fn bind_aliases_and_old_root_resolve_in_the_selected_namespace() {
         let mut ram = [0; 64 * 1024];
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut []).with_tmpfs(&mut ram);
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut []).with_tmpfs(&mut ram);
         let fs = &mut server.fs;
         let credentials = Credentials::BOOT;
         let root = WorkingDirectory::ROOT.relative();
@@ -4185,7 +4185,7 @@ mod tests {
         const SIZE: usize = dcpu32_os_abi::IO_BUFFER_MAX;
         let mut ram = [0; 64 * 1024];
         let mut scratch = [0; SIZE];
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_tmpfs(&mut ram)
             .with_input_copy(|_, input| {
                 assert_eq!(input.len(), SIZE);
@@ -4280,7 +4280,7 @@ mod tests {
         use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
         static NOW: AtomicU32 = AtomicU32::new(100);
         let mut scratch = [0; 32];
-        let mut server = Server::with_process_ops(NoDisk, |_| Ok(3), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| Ok(3), |_, _, _| unreachable!(), &mut scratch)
             .with_poll_clock(|| Ok(u64::from(NOW.load(Relaxed))))
             .with_buffer_copy(|_, _| Err(EAGAIN));
         let request = |server: &mut Server<'_, NoDisk>, pid, words| {
@@ -4406,7 +4406,7 @@ mod tests {
 
     #[test]
     fn pipe_reads_and_writes_defer_until_progress_or_last_endpoint_close() {
-        let mut server = Server::with_disk(NoDisk, |_| Ok(3));
+        let mut server = Server::with_disk(NoDisk, |_, _| Ok(3));
         let request = |server: &mut Server<'_, NoDisk>, pid, words| {
             server.request(pid, words, |_| panic!(), |_| panic!())
         };
@@ -4494,7 +4494,7 @@ mod tests {
         use crate::ENOSPC;
         let mut ram = [0; 64 * 1024];
         let mut scratch = [0; 16];
-        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |caller, elf, args| {
+        let mut server = Server::with_process_ops(NoDisk, |_, _| panic!(), |caller, elf, args| {
             assert_eq!(caller, 3);
             assert_eq!(elf, b"old");
             assert_eq!(args, &[0; 4]);
@@ -4580,7 +4580,7 @@ mod tests {
         let opened = Cell::new(None);
         let mut archive = Archive { entry: &entry, opened: &opened };
         let mut scratch = [0; 16];
-        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |_, elf, _| {
+        let mut server = Server::with_process_ops(NoDisk, |_, _| panic!(), |_, elf, _| {
             assert_eq!(elf, b"old");
             Ok(())
         }, &mut scratch).with_archive(&mut archive);
@@ -4664,7 +4664,7 @@ mod tests {
     fn sibling_path_transfers_are_independent_and_share_the_working_directory() {
         let mut ram = [0; 64 * 1024];
         let mut scratch = [];
-        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |_, _, _| panic!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| panic!(), |_, _, _| panic!(), &mut scratch)
             .with_tmpfs(&mut ram).with_buffer_copy(|endpoint, bytes| {
                 let mode_offset = core::mem::offset_of!(Stat, st_mode);
                 let mode = u32::from_ne_bytes(bytes[mode_offset..mode_offset + 4].try_into().unwrap());
@@ -4702,7 +4702,7 @@ mod tests {
     fn sibling_fifo_open_publishes_only_on_completion_and_cancels_by_endpoint() {
         let mut ram = [0; 64 * 1024];
         let mut scratch = [];
-        let mut server = Server::with_process_ops(NoDisk, |_| panic!(), |_, _, _| panic!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| panic!(), |_, _, _| panic!(), &mut scratch)
             .with_tmpfs(&mut ram).with_input_copy(|endpoint, message| {
                 let argument: u32 = match endpoint {
                     4 => 0o600,

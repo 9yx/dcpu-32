@@ -818,7 +818,7 @@ mod tests {
     fn fork_shares_open_descriptions_but_not_descriptors_or_pathnames() {
         use crate::{protocol::*, server::Server, EBADF, EINVAL, SEEK_CUR};
 
-        let mut server = Server::with_disk(image(), |pid| match pid {
+        let mut server = Server::with_disk(image(), |pid, _| match pid {
             1 => Ok(3),
             3 => Ok(4),
             // Model a kernel reusing slot 3 after the old child has left.
@@ -866,7 +866,7 @@ mod tests {
             b"program", b"", 3, TYPE_REGULAR, b"0000100\0",
         ));
         let mut buffer = [0; 3];
-        let mut server = Server::with_process_ops(disk, |_| Ok(3), |caller, image, args| {
+        let mut server = Server::with_process_ops(disk, |_, _| Ok(3), |caller, image, args| {
             assert_eq!(caller, 1);
             assert_eq!(image, b"abc");
             if args == b"\x01\0\0\0x\0" { Ok(()) } else { Err(ENOEXEC) }

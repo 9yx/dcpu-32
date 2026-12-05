@@ -259,7 +259,7 @@ mod tests {
     fn sleeping_splice_keeps_both_descriptions_after_sibling_reuses_numbers() {
         let mut scratch = [0; 64];
         let mut server =
-            Server::with_process_ops(NoDisk, |_| panic!(), |_, _, _| panic!(), &mut scratch)
+            Server::with_process_ops(NoDisk, |_, _| panic!(), |_, _, _| panic!(), &mut scratch)
                 .with_input_copy(|_, bytes| {
                     for (field, value) in bytes.chunks_exact_mut(4).zip([3u32, 6, 1, 0, 0, 0, 0, 0])
                     {

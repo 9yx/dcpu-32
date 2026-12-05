@@ -45,6 +45,8 @@ impl Membership {
         Self { group: leader, session: leader }
     }
 
+    pub(super) fn contains(self, id: u32) -> bool { self.group == id || self.session == id }
+
     pub(super) fn same_session(self, other: Self) -> bool {
         self.session == other.session
     }
@@ -229,9 +231,9 @@ impl Kernel {
             let session = task.membership.session;
             let (terminal, foreground) = if let Some(tty) = self.terminal_sessions.iter()
                 .flatten().find(|tty| tty.session == session) {
-                (tty.terminal, self.visible_process_id(viewer, tty.foreground) as i32)
+                (tty.terminal, self.visible_job_id(viewer, tty.foreground) as i32)
             } else if session == CONSOLE_SESSION && self.tasks[0].alive() {
-                (2, self.visible_process_id(viewer, self.foreground_group) as i32)
+                (2, self.visible_job_id(viewer, self.foreground_group) as i32)
             } else { (0, -1) };
             let argv = if reader == 0 || self.tasks[viewer].process_id == pid || argument_owner(task) == Some(reader) {
                 self.arguments[slot].launch.range
@@ -389,8 +391,8 @@ impl Kernel {
             };
             let record = ProcessStatus {
                 endpoint: task.pid, pid, parent: self.visible_process_id(viewer, task.parent),
-                pgid: self.visible_process_id(viewer, task.membership.group),
-                sid: self.visible_process_id(viewer, task.membership.session), uid: ids.real, euid: ids.effective,
+                pgid: self.visible_job_id(viewer, task.membership.group),
+                sid: self.visible_job_id(viewer, task.membership.session), uid: ids.real, euid: ids.effective,
                 gid: task.group_ids[0], egid: task.group_ids[1],
                 nice: i32::from(task.nice), state,
                 console: self.tasks[0].alive() && task.membership.session == CONSOLE_SESSION,
@@ -441,7 +443,12 @@ impl Kernel {
             PRIO_USER if id != u32::MAX => (caller.effective, |task| task.user_ids.effective),
             _ => return Err(EINVAL),
         };
-        let id = if !relative && id == 0 { target } else { id };
+        let id = match which {
+            _ if !relative && id == 0 => target,
+            PRIO_PROCESS => self.tasks[self.resolve_tid(self.current, id).ok_or(ESRCH)?].pid,
+            PRIO_PGRP => self.resolve_group(self.current, id).ok_or(ESRCH)?,
+            _ => id,
+        };
         let caller_owner = if relative { caller.saved } else { caller.effective };
         let requested = |nice| {
             let value = if relative { i32::from(nice).saturating_add(value) } else { value };
@@ -450,7 +457,7 @@ impl Kernel {
         let mut matches = 0u32;
         let mut lowest = NZERO as i8;
         for (slot, task) in self.tasks[..self.slot_end].iter().enumerate() {
-            if self.is_service(slot) || !task.alive() || key(task) != id {
+            if self.is_service(slot) || !task.alive() || key(task) != id || self.visible_tid(self.current, slot) == 0 {
                 continue;
             }
             if op != PRIO_GET && !current.capable(dcpu32_os_abi::capability::SYS_NICE) {
@@ -537,9 +544,9 @@ impl Kernel {
 
     fn process_id_slot(&self, pid: u32) -> Result<usize, u32> {
         if pid == 0 {
-            Ok(self.current)
+            Ok(self.tasks[self.current].leader_slot())
         } else {
-            self.process_slot(pid).ok_or(ESRCH)
+            self.visible_process_slot(self.current, pid).ok_or(ESRCH)
         }
     }
 
@@ -550,8 +557,8 @@ impl Kernel {
         let slot = self.process_id_slot(pid)?;
         let caller = &self.tasks[self.current];
         let target = &self.tasks[slot];
-        if slot != self.current {
-            if target.parent != caller.pid {
+        if target.process_id != caller.process_id {
+            if target.parent != caller.process_id {
                 return Err(ESRCH);
             }
             if target.executed {
@@ -561,7 +568,9 @@ impl Kernel {
         if target.membership.session == target.pid || target.membership.session != caller.membership.session {
             return Err(EPERM);
         }
-        let group = if group == 0 { target.pid } else { group };
+        let group = if group == 0 || group == self.visible_process_id(self.current, target.pid) {
+            target.pid
+        } else { self.resolve_group(self.current, group).ok_or(EPERM)? };
         if group != target.pid
             && !self.group_members(group).any(|task| task.membership.session == caller.membership.session)
         {
@@ -569,7 +578,10 @@ impl Kernel {
         }
         let parent = target.parent;
         if self.tasks[slot].membership.group != group {
-            self.tasks[slot].membership.group = group;
+            let process = target.process_id;
+            for member in &mut self.tasks[..self.slot_end] {
+                if member.process_id == process { member.membership.group = group; }
+            }
             self.check_waiting_parent(parent);
             if matches!(self.tasks[slot].state, State::DeferredReply { .. }) {
                 self.recheck_terminal();
@@ -579,12 +591,14 @@ impl Kernel {
     }
 
     fn create_session(&mut self) -> Result<u32, u32> {
-        let pid = self.tasks[self.current].pid;
+        let pid = self.tasks[self.current].process_id;
         let parent = self.tasks[self.current].parent;
         if self.group_members(pid).next().is_some() {
             return Err(EPERM);
         }
-        self.tasks[self.current].membership = Membership::new(pid);
+        for member in &mut self.tasks[..self.slot_end] {
+            if member.process_id == pid { member.membership = Membership::new(pid); }
+        }
         self.check_waiting_parent(parent);
         Ok(pid)
     }
@@ -592,10 +606,10 @@ impl Kernel {
     pub(super) fn process_call(&mut self, op: u32, pid: u32, group: u32) {
         let result = match op {
             GETPPID => Ok(self.visible_process_id(self.current, self.tasks[self.current].parent)),
-            GETPGID => self.process_id_slot(pid).map(|slot| self.tasks[slot].membership.group),
-            GETSID => self.process_id_slot(pid).map(|slot| self.tasks[slot].membership.session),
+            GETPGID => self.process_id_slot(pid).map(|slot| self.visible_job_id(self.current, self.tasks[slot].membership.group)),
+            GETSID => self.process_id_slot(pid).map(|slot| self.visible_job_id(self.current, self.tasks[slot].membership.session)),
             SETPGID => self.set_group(pid, group),
-            SETSID => self.create_session(),
+            SETSID => self.create_session().map(|id| self.visible_job_id(self.current, id)),
             _ => unreachable!(),
         };
         match result {
@@ -607,10 +621,14 @@ impl Kernel {
     pub(super) fn terminal_foreground(&mut self, group: u32) {
         let Some(slot) = self.transaction_owner() else { return; };
         let session = self.tasks[slot].membership.session;
+        let group = if group == 0 || group > i32::MAX as u32 { group } else {
+            let Some(endpoint) = self.resolve_group(slot, group) else { return self.tasks[SERVER].error(EPERM) };
+            endpoint
+        };
         let result = if session != CONSOLE_SESSION || !self.tasks[0].alive() {
             Err(ENOTTY)
         } else if group == 0 {
-            Ok(self.foreground_group)
+            Ok(self.visible_job_id(slot, self.foreground_group))
         } else if group > i32::MAX as u32 {
             Err(EINVAL)
         } else if !self.group_members(group).any(|task| task.membership.session == session) {
@@ -623,7 +641,7 @@ impl Kernel {
         };
         match result {
             Ok(value) => {
-                let session = if group == 0 { session } else { 0 };
+                let session = if group == 0 { self.visible_job_id(slot, session) } else { 0 };
                 self.tasks[self.current].frame.complete(0, 0, [value, session, 0, 0]);
             }
             Err(errno) => self.tasks[self.current].error(errno),
@@ -676,11 +694,12 @@ impl Kernel {
                     .filter(|entry| entry.terminal == terminal || (terminal == 0 && operation == GET))
                     .ok_or(ENOTTY)?;
                 if operation == GET {
-                    return Ok([attached.terminal, attached.session, attached.foreground, 0]);
+                    return Ok([attached.terminal, self.visible_job_id(caller, attached.session), self.visible_job_id(caller, attached.foreground), 0]);
                 }
                 if group == 0 || group > i32::MAX as u32 {
                     return Err(EINVAL);
                 }
+                let group = self.resolve_group(caller, group).ok_or(EPERM)?;
                 if !self.group_members(group).any(|task| {
                     task.alive() && task.membership.session == attached.session
                 }) {
@@ -1002,7 +1021,11 @@ impl Kernel {
             self.tasks[parent].error(EINVAL);
             return;
         }
-        self.wait_for(WaitTarget::new(pid, &self.tasks[parent]), options | WEXITED);
+        let target = if pid < -1 {
+            let Some(group) = self.resolve_group(parent, pid.unsigned_abs()) else { return self.tasks[parent].error(ECHILD) };
+            WaitTarget::Group(group)
+        } else { WaitTarget::new(pid, &self.tasks[parent]) };
+        self.wait_for(target, options | WEXITED);
     }
 
     pub(super) fn waitid(&mut self, kind: u32, id: u32, options: u32) {
@@ -1013,7 +1036,10 @@ impl Kernel {
         let want = match kind {
             P_ALL => WaitTarget::All,
             P_PID if id != 0 && id <= i32::MAX as u32 => WaitTarget::Process(id),
-            P_PGID if id != 0 && id <= i32::MAX as u32 => WaitTarget::Group(id),
+            P_PGID if id != 0 && id <= i32::MAX as u32 => match self.resolve_group(self.current, id) {
+                Some(group) => WaitTarget::Group(group),
+                None => return self.tasks[self.current].error(ECHILD),
+            },
             _ => return self.tasks[self.current].error(EINVAL),
         };
         self.wait_for(want, options | WAIT_INFO);

@@ -632,7 +632,7 @@ mod tests {
         let mut scratch = [];
         let mut server = Server::with_process_ops(
             NoDisk,
-            |_| unreachable!(),
+            |_, _| unreachable!(),
             |_, _, _| unreachable!(),
             &mut scratch,
         )

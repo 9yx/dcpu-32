@@ -846,7 +846,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut scratch = [0; IO_BUFFER_MAX];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut mount)
             .with_input_copy(|_, bytes| {
                 bytes.fill(b'x');
@@ -902,7 +902,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut scratch = [0; 16];
         let mut mount = ArchiveMount::new(&mut frame, exchange);
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut mount)
             .with_active_write_times(|_| Ok(0));
         let mut call = || server.dispatch(1, [SYNC, 0, 0, 0], |_| unreachable!(), |_| unreachable!());
@@ -928,7 +928,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut scratch = [0; IO_BUFFER_MAX];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut mount);
         let mut call = |request| server.dispatch(1, request, |_| unreachable!(), |_| unreachable!());
         let mut open_file = |name: u8, flags: u32| {
@@ -980,7 +980,7 @@ mod tests {
         let mut frame = [0; 512];
         let mut scratch = [0; 32];
         let mut mount = ArchiveMount::new(&mut frame, exchange).with_tmpfs();
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut mount)
             .with_input_copy(|_, bytes| {
                 let (address, flags) = if INVALID_FIXED_MAPPING.get() {

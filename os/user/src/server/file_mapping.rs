@@ -505,7 +505,7 @@ mod tests {
         let fail = Cell::new(true);
         let mut backing = Backing(&fail);
         let mut scratch = [0; 16];
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_archive(&mut backing)
             .with_poll_clock(|| Ok(NOW.get()))
             .with_shared_leases(|_, _, _, _| Ok((1, DIRTY.get())))

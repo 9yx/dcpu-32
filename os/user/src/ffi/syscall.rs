@@ -38,6 +38,7 @@ pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
             }
             161 => linux_process::sethostname(arg!(), arg!()),
             172 => super::getpid(),
+            178 => linux_process::gettid(),
             268 => linux_process::setns(arg!(), arg!()),
             277 => super::seccomp(arg!(), arg!(), arg!()),
             278 => super::entropy::getrandom(arg!(), arg!(), arg!()) as c_long,

@@ -448,8 +448,8 @@ fn thread_trap(op: u32, caller: u32, words: Message) -> Result<(), u32> {
 }
 
 /// Private server operation. The kernel authenticates the current IPC caller.
-pub fn fork_caller(caller: u32) -> Result<u32, u32> {
-    let reply = invoke(FORK_CALLER, caller, [0; 4]);
+pub fn fork_caller(caller: u32, flags: u32) -> Result<u32, u32> {
+    let reply = invoke(FORK_CALLER, caller, [flags, 0, 0, 0]);
     if reply.status == 0 {
         Ok(reply.words[0])
     } else {

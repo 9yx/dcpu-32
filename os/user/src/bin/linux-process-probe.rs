@@ -20,6 +20,7 @@ use dcpu32_user::{
 };
 
 extern "C" {
+    fn gettid() -> i32;
     fn clone(
         entry: extern "C" fn(*mut c_void) -> i32,
         stack: *mut u8,
@@ -56,6 +57,50 @@ extern "C" fn fs_child(fd: *mut c_void)->i32 {
     dcpu32_user::umask(0o077).unwrap();
     close(fd as i32).unwrap();
     23
+}
+
+extern "C" fn pid_namespace_worker(_: *mut c_void) -> i32 {
+    assert_eq!(dcpu32_user::getpid(), Ok(1));
+    STATE.store(unsafe { gettid() } as u32, Ordering::Release);
+    0
+}
+
+extern "C" fn pid_namespace_child(outer_pidfd: *mut c_void) -> i32 {
+    use dcpu32_user::{fork, getpid, getppid, readlink};
+    assert_eq!(getpid(), Ok(1));
+    assert_eq!(getppid(), Ok(0));
+    assert_eq!(pidfd_send_signal(outer_pidfd as i32, 0, None, 0), Err(ESRCH));
+    assert!(matches!(dcpu32_user::stat(b"/proc/2"), Err(dcpu32_user::ENOENT)));
+    assert_eq!(unsafe { gettid() }, 1);
+    assert_eq!(dcpu32_user::setsid(), Ok(1));
+    let mut name = [0; 16];
+    assert_eq!(readlink(b"/proc/self", &mut name), Ok(1));
+    assert_eq!(name[0], b'1');
+    assert_eq!(dcpu32_user::stat(b"/proc/self").unwrap().st_ino,
+               dcpu32_user::stat(b"/proc/1").unwrap().st_ino);
+    let local = fork().unwrap();
+    if local == 0 {
+        assert_eq!(getpid(), Ok(2));
+        assert_eq!(getppid(), Ok(1));
+        assert_eq!(dcpu32_user::getsid(0), Ok(1));
+        dcpu32_user::setpgid(0, 0).unwrap();
+        assert_eq!(dcpu32_user::getpgrp(), Ok(2));
+        assert_eq!(readlink(b"/proc/self", &mut name), Ok(1));
+        assert_eq!(name[0], b'2');
+        dcpu32_user::exit(19);
+    }
+    assert_eq!(local, 2);
+    let fd = pidfd_open(local, 0).unwrap();
+    assert_eq!(waitpid(local, 0), Ok((2, 19 << 8)));
+    assert_eq!(pidfd_send_signal(fd, 0, None, 0), Err(ESRCH));
+    close(fd).unwrap();
+    STATE.store(0, Ordering::Relaxed);
+    let top = unsafe { ptr::addr_of_mut!(PRIVATE.0).cast::<u8>().add(16384) };
+    let tid = unsafe { clone(pid_namespace_worker, top, 0x10f00, ptr::null_mut()) };
+    assert_eq!(tid, 3);
+    while STATE.load(Ordering::Acquire) == 0 { sched_yield().unwrap(); }
+    assert_eq!(STATE.load(Ordering::Acquire), tid as u32);
+    37
 }
 
 extern "C" fn child(parent: *mut c_void) -> i32 {
@@ -297,6 +342,9 @@ fn run() -> i32 {
     assert_eq!(signal::sigwait(mask), Ok(SIGUSR1));
     close(procfd).unwrap();
     let top = unsafe { ptr::addr_of_mut!(CHILD.0).cast::<u8>().add(16384) };
+    let pid = unsafe { clone(pid_namespace_child, top, SIGCHLD | dcpu32_user::linux_process::CLONE_NEWPID as i32, self_fd as *mut c_void) };
+    assert!(pid > 1);
+    assert_eq!(waitpid(pid, 0), Ok((pid, 37 << 8)));
     let pid = unsafe {
         clone(
             child,

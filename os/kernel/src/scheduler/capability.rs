@@ -1,5 +1,5 @@
 //! Per-thread privilege sets and checked access to the guest C representation.
-use super::{task_slot, BufferOperation, Kernel, Task, UserIds};
+use super::{ BufferOperation, Kernel, Task, UserIds};
 use dcpu32_os_abi::capability as abi;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -145,14 +145,13 @@ impl Kernel {
             if tid < 0 {
                 return Err(22);
             }
-            if op == abi::SET && tid != 0 && tid as u32 != self.tasks[caller].pid {
+            if op == abi::SET && tid != 0 && tid as u32 != self.visible_tid(caller, caller) {
                 return Err(1);
             }
             let target = if tid == 0 {
                 caller
             } else {
-                task_slot(tid as u32)
-                    .filter(|&s| self.tasks[s].pid == tid as u32 && self.tasks[s].alive())
+                self.resolve_tid(caller, tid as u32)
                     .ok_or(3u32)?
             };
             if data == 0 && op == abi::GET {

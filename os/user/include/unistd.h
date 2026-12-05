@@ -240,6 +240,9 @@ long gethostid(void);
 char *getlogin(void);
 int getlogin_r(char *name, size_t namesize);
 pid_t getpid(void);
+#ifdef _GNU_SOURCE
+pid_t gettid(void);
+#endif
 pid_t getppid(void);
 int nice(int increment);
 int pause(void);

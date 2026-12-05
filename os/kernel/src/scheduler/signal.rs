@@ -787,7 +787,7 @@ impl Kernel {
                 WaitTarget::All => true,
                 WaitTarget::Process(id) => visible == id,
                 WaitTarget::Group(group) if pid == 0 => task.membership.group == group,
-                WaitTarget::Group(group) => self.visible_process_id(caller, task.membership.group) == group,
+                WaitTarget::Group(group) => self.visible_job_id(caller, task.membership.group) == group,
             };
             if visible == 0 || !matches {
                 continue;

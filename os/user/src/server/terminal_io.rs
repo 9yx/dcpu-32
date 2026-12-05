@@ -439,7 +439,7 @@ mod tests {
     fn failed_bulk_copy_leaves_raw_bytes_for_the_next_read() {
         const EFAULT: u32 = 14;
         let mut scratch = [0; 32];
-        let mut server = Server::with_process_ops(NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
             .with_buffer_copy(|_, _| Err(EFAULT));
         server.terminal.attrs.c_lflag = 0;
         let mut input = b"ab".iter().copied();
@@ -480,7 +480,7 @@ mod tests {
         let mut terminal = TerminalConnection::new();
         let mut mount = ArchiveMount::devices(&mut frame, exchange).with_terminal(&mut terminal);
         let mut server = Server::with_process_ops(
-            NoDisk, |_| unreachable!(), |_, _, _| unreachable!(), &mut scratch,
+            NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch,
         )
             .with_terminal_session(|_| Ok(1))
             .with_input_copy(|_, buffer| {

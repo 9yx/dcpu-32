@@ -32,6 +32,12 @@ impl PidPath {
         self.init() == Some(process)
     }
 
+    fn number_in(&self, viewer: &Self, endpoint: u32) -> u32 {
+        let Some(namespace) = viewer.entries().last() else { return endpoint };
+        self.entries().get(viewer.depth - 1).filter(|entry| entry.init == namespace.init)
+            .map_or(0, |entry| entry.pid)
+    }
+
     fn entries(&self) -> &[Entry] {
         &self.private[..self.depth]
     }
@@ -40,15 +46,56 @@ impl PidPath {
 impl Kernel {
     pub(super) fn visible_process_id(&self, viewer: usize, target: u32) -> u32 {
         let path = &self.tasks[self.tasks[viewer].leader_slot()].pid_path;
-        let Some(namespace) = path.entries().last() else { return target };
+        if path.depth == 0 { return target; }
         let Some(slot) = task_slot(target) else { return 0 };
         let task = &self.tasks[slot];
         if task.pid != target || task.process_id != target {
             return 0;
         }
-        task.pid_path.entries().get(path.depth - 1)
-            .filter(|entry| entry.init == namespace.init)
-            .map_or(0, |entry| entry.pid)
+        task.pid_path.number_in(path, target)
+    }
+
+    pub(super) fn visible_tid(&self, viewer: usize, slot: usize) -> u32 {
+        self.tasks[slot].pid_path.number_in(&self.tasks[self.tasks[viewer].leader_slot()].pid_path, self.tasks[slot].pid)
+    }
+
+    pub(super) fn resolve_tid(&self, viewer: usize, tid: u32) -> Option<usize> {
+        if tid == 0 { return None; }
+        if self.tasks[self.tasks[viewer].leader_slot()].pid_path.depth == 0 {
+            return task_slot(tid).filter(|&slot| self.tasks[slot].pid == tid && self.tasks[slot].alive());
+        }
+        (0..self.slot_end).find(|&slot| self.tasks[slot].alive() && self.visible_tid(viewer, slot) == tid)
+    }
+
+    // A group or session can outlive its leader and its original task slot.
+    pub(super) fn visible_job_id(&self, viewer: usize, endpoint: u32) -> u32 {
+        let visible = self.visible_process_id(viewer, endpoint);
+        if visible != 0 || endpoint == 0 { return visible; }
+        let path = &self.tasks[self.tasks[viewer].leader_slot()].pid_path;
+        self.retired_jobs.iter().find(|(id, _)| *id == endpoint)
+            .map_or(0, |(_, job)| job.number_in(path, endpoint))
+    }
+
+    pub(super) fn resolve_group(&self, viewer: usize, local: u32) -> Option<u32> {
+        if local == 0 { return None; }
+        if self.tasks[self.tasks[viewer].leader_slot()].pid_path.depth == 0 { return Some(local); }
+        self.tasks[..self.slot_end].iter().filter(|task| super::process::listed(task))
+            .map(|task| task.membership.group)
+            .find(|&group| self.visible_job_id(viewer, group) == local)
+    }
+
+    pub(super) fn retain_job_id(&mut self, slot: usize) {
+        let leader = &self.tasks[slot];
+        let endpoint = leader.pid;
+        if leader.pid_path.depth == 0 { return; }
+        let tasks = &self.tasks[..self.slot_end];
+        let referenced = |id| tasks.iter().any(|task|
+            task.pid != endpoint && task.state != super::State::Dead && task.membership.contains(id));
+        if !referenced(endpoint) { return; }
+        // Each surviving task references at most two job IDs.
+        let record = self.retired_jobs.iter_mut().find(|(id, _)| *id == 0 || !referenced(*id))
+            .expect("bounded by surviving group and session memberships");
+        *record = (endpoint, leader.pid_path);
     }
 
     pub(super) fn resolve_process_id(&self, viewer: usize, pid: u32) -> Option<u32> {

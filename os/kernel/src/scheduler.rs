@@ -341,6 +341,7 @@ pub struct Kernel {
     groups: cgroup::Groups,
     filters: seccomp::Programs,
     tasks: [Task; MAX_TASKS],
+    retired_jobs: [(u32, pid_namespace::PidPath); 2 * MAX_TASKS],
     arguments: [ProcessArguments; MAX_TASKS],
     slot_end: usize,
     current: usize,
@@ -388,6 +389,7 @@ impl Kernel {
             groups:cgroup::Groups::new(),
             filters: seccomp::Programs::EMPTY,
             tasks: [Task::EMPTY; MAX_TASKS],
+            retired_jobs: [(0, pid_namespace::PidPath::ROOT); 2 * MAX_TASKS],
             arguments: [ProcessArguments::EMPTY; MAX_TASKS],
             slot_end: 0,
             current: 0,
@@ -634,6 +636,7 @@ impl Kernel {
             }
         }
         self.drop_task_execution(dead);
+        self.retain_job_id(dead);
         self.record_child_exit(dead, status);
         self.end_terminal_session(dead, false);
 
@@ -884,7 +887,7 @@ impl Kernel {
         let Some(caller) = self.transaction_owner() else { return; };
         let [entry, top, argument, flags] = self.tasks[SERVER].frame.payload();
         const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
-        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_SCHEDULING_MASK | process_abi::START_STACK_PAGES_MASK) != 0 {
+        if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_LOCAL_TID | process_abi::START_SCHEDULING_MASK | process_abi::START_STACK_PAGES_MASK) != 0 {
             return self.tasks[SERVER].error(EINVAL);
         }
         let code = (flags & process_abi::START_SCHEDULING_MASK) >> process_abi::START_SCHEDULING_SHIFT;
@@ -898,7 +901,7 @@ impl Kernel {
         if code != 0 && scheduling.priority != 0 && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_NICE) {
             return self.tasks[SERVER].error(EPERM);
         }
-        let length = (flags >> process_abi::START_STACK_PAGES_SHIFT) * vm::PAGE_SIZE;
+        let length = ((flags & process_abi::START_STACK_PAGES_MASK) >> process_abi::START_STACK_PAGES_SHIFT) * vm::PAGE_SIZE;
         let stack_mapping = if length == 0 { None } else {
             let Some(end) = top.checked_next_multiple_of(vm::PAGE_SIZE).filter(|&end| end <= vm::END)
                 else { return self.tasks[SERVER].error(EINVAL); };
@@ -907,15 +910,22 @@ impl Kernel {
             Some((base, length))
         };
         let Some((slot, pid)) = self.free_task() else { return self.tasks[SERVER].error(EAGAIN); };
-        let source = &self.tasks[caller];
-        let frame = Context::launch(source.frame.root, entry, top, argument);
+        let leader = self.tasks[caller].leader_slot();
+        let path = match self.child_pid_path(leader, pid, false) {
+            Ok(path) => path,
+            Err(error) => return self.tasks[SERVER].error(error),
+        };
+        let frame = Context::launch(self.tasks[caller].frame.root, entry, top, argument);
         if let Err(errno) = transfer(BufferOperation::WriteUser {
             root: frame.root, address: frame.regs[SP], bytes: &[0; START_BYTES as usize],
         }) {
             return self.tasks[SERVER].error(errno);
         }
+        self.consume_namespace_pids(leader);
+        let source = &self.tasks[caller];
         let owner = source.pid;
         self.tasks[slot] = Task {
+            pid_path: path,
             frame, pid, process_id: source.process_id, parent: source.parent, state: State::Ready,
             stack_mapping,
             join: if flags & process_abi::START_DETACHED != 0 { JoinStatus::Detached } else { JoinStatus::Joinable },
@@ -932,7 +942,8 @@ impl Kernel {
         self.track_inherited_scheduling(slot);
         self.arguments[slot] = self.arguments[caller];
         self.slot_end = self.slot_end.max(slot + 1);
-        self.reply(owner, [0, pid, 0, 0], None);
+        let client_id = if flags & process_abi::START_LOCAL_TID != 0 { self.visible_tid(caller, slot) } else { pid };
+        self.reply(owner, [0, client_id, 0, 0], None);
         // The POSIX service maps this endpoint to its parent's descriptor table.
         self.tasks[SERVER].frame.complete(0, 0, [pid, 0, 0, 0]);
     }
@@ -1926,6 +1937,10 @@ impl Kernel {
             (dcpu32_os_abi::sync::CURRENT_TASK_ID, caller) if !self.is_service(caller) => {
                 let task = &mut self.tasks[caller];
                 task.frame.complete(0, 0, [task.pid, 0, 0, 0]);
+            }
+            (process_abi::CURRENT_LOCAL_TID, caller) if !self.is_service(caller) => {
+                let tid = self.visible_tid(caller, caller);
+                self.tasks[caller].frame.complete(0, 0, [tid, 0, 0, 0]);
             }
             (process_abi::CURRENT_PROCESS_ID, caller) => {
                 let id = self.visible_process_id(caller, self.tasks[caller].process_id);
@@ -3993,6 +4008,28 @@ mod tests {
         assert_eq!(k.tasks[SERVER].frame.payload()[0], ESRCH);
         run(&mut k, SERVER, PIDFD_STATE, endpoint, [0; 4]);
         assert_eq!(k.tasks[SERVER].frame.payload(), [0; 4]);
+    }
+
+    #[test]
+    fn private_process_group_survives_leader_reaping_and_slot_reuse() {
+        let mut k = boot();
+        let (outer, _) = fork_with_pid_flags(&mut k, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        run(&mut k, outer, SETSID, 0, [0; 4]);
+        assert_eq!(k.tasks[outer].frame.payload()[0], 1);
+        let (leader, _) = fork(&mut k, outer);
+        run(&mut k, leader, SETPGID, 0, [0; 4]);
+        let (member, _) = fork(&mut k, leader);
+        run(&mut k, leader, 0, 0, [0; 4]);
+        run(&mut k, outer, WAITPID, 2, [0; 4]);
+        let (reused, _) = fork(&mut k, outer);
+        assert_eq!(reused, leader);
+        run(&mut k, member, GETPGID, 0, [0; 4]);
+        assert_eq!(k.tasks[member].frame.payload()[0], 2);
+        run(&mut k, outer, KILL, (-2i32) as u32, [0; 4]);
+        assert_eq!(k.tasks[outer].frame.regs[EX], 0);
+        run(&mut k, member, 0, 27, [0; 4]);
+        run(&mut k, outer, WAITPID, (-2i32) as u32, [0; 4]);
+        assert_eq!(k.tasks[outer].frame.payload(), [3, 27 << 8, 0, 0]);
     }
 
     #[test]

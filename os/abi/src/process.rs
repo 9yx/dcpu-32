@@ -54,6 +54,8 @@ pub const REPLY_CREDENTIALS: u32 = 69;
 pub const READ_ARGUMENTS: u32 = 70;
 /// Return the current task's process ID in B.
 pub const CURRENT_PROCESS_ID: u32 = 94;
+/// Calling thread ID in its active PID namespace.
+pub const CURRENT_LOCAL_TID: u32 = 254;
 /// Like RECEIVE_EVENT, with the authenticated sender's process ID in EX on calls.
 pub const RECEIVE_PROCESS_EVENT: u32 = 95;
 /// POSIX service: A=calling task, B=user entry, C=aligned exclusive stack top,
@@ -64,6 +66,8 @@ pub const FORK_NEW_PID_NAMESPACE: u32 = 0x2000_0000;
 
 /// Start with no joinable result. The scheduler releases the task slot at exit.
 pub const START_DETACHED: u32 = 1;
+/// Return a Linux TID to the client of clone. The service still gets the endpoint.
+pub const START_LOCAL_TID: u32 = 1 << 16;
 /// Bits 1..7 encode inherited scheduling (zero), explicit OTHER (one),
 /// FIFO 1..32 (2..33), or RR 1..32 (34..65).
 pub const START_SCHEDULING_SHIFT: u32 = 1;

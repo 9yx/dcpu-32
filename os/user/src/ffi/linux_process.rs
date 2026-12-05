@@ -3,6 +3,12 @@ use crate::{linux_process, stat::Timespec, EINVAL, EOPNOTSUPP};
 use core::ffi::{c_int, c_void};
 
 #[no_mangle]
+pub extern "C" fn gettid() -> i32 {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::CURRENT_LOCAL_TID, 0, [0; 4]);
+    pid_result(if reply.status == 0 { Ok(reply.words[0] as i32) } else { Err(reply.words[0]) })
+}
+
+#[no_mangle]
 pub extern "C" fn futex(
     word: *const u32,
     op: u32,
@@ -73,7 +79,10 @@ pub unsafe extern "C" fn clone(
     {
         return pid_result(Err(EINVAL));
     }
-    let namespaces = flags & (linux_process::CLONE_NEWNET | linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
+    if flags & linux_process::CLONE_NEWPID != 0 && flags & THREAD != 0 {
+        return pid_result(Err(EINVAL));
+    }
+    let namespaces = flags & (linux_process::CLONE_NEWPID | linux_process::CLONE_NEWNET | linux_process::CLONE_NEWUTS | linux_process::CLONE_NEWNS);
     if namespaces & linux_process::CLONE_NEWNS != 0 && flags & FS != 0 {
         return pid_result(Err(EINVAL));
     }

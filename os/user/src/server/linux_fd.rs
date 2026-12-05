@@ -732,7 +732,7 @@ mod tests {
         let mut ram = [0; 0x10000];
         let mut scratch = [0; 16];
         let mut s =
-            Server::with_process_ops(NoDisk, |_| panic!(), |_, _, _| panic!(), &mut scratch)
+            Server::with_process_ops(NoDisk, |_, _| panic!(), |_, _, _| panic!(), &mut scratch)
                 .with_tmpfs(&mut ram)
                 .with_input_copy(|_, packet| {
                     packet[..4].copy_from_slice(&IN_CLOSE_WRITE.to_le_bytes());

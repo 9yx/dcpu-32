@@ -17,6 +17,7 @@
 #define SYS_futex_time64 422
 #define SYS_sethostname 161
 #define SYS_getpid 172
+#define SYS_gettid 178
 #define SYS_setns 268
 #define SYS_seccomp 277
 #define SYS_getrandom 278
