@@ -51,9 +51,14 @@ pub(crate) fn proc_net_owner(stat: crate::stat::Stat, link: bool) -> Option<u32>
     proc_namespace_owner(stat, tag, mode)
 }
 
-pub(crate) fn proc_pid_namespace(stat: crate::stat::Stat) -> Option<u32> {
-    (stat.st_dev == boot::PROC_DEVICE && stat.st_mode & crate::stat::S_IFMT == crate::stat::S_IFREG
-        && stat.st_ino & !u64::from(u32::MAX) == boot::PID_NAMESPACE_INODE).then_some(stat.st_ino as u32)
+pub(crate) fn proc_kernel_namespace(stat: crate::stat::Stat) -> Option<(u32, u32)> {
+    if stat.st_dev != boot::PROC_DEVICE || stat.st_mode & crate::stat::S_IFMT != crate::stat::S_IFREG { return None; }
+    let kind = match stat.st_ino & !u64::from(u32::MAX) {
+        boot::PID_NAMESPACE_INODE => crate::linux_process::CLONE_NEWPID,
+        boot::USER_NAMESPACE_INODE => crate::linux_process::CLONE_NEWUSER,
+        _ => return None,
+    };
+    Some((kind, stat.st_ino as u32))
 }
 
 pub(crate) fn proc_uts_owner(stat: crate::stat::Stat, link:bool) -> Option<u32> {

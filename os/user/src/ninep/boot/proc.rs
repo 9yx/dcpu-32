@@ -14,11 +14,28 @@ use crate::{
 
 pub(in super::super) const PROC_QID: u64 = 1 << 59;
 pub(in super::super) const PID_NAMESPACE_INODE: u64 = PROC_QID | (1 << 50);
+pub(in super::super) const USER_NAMESPACE_INODE: u64 = PROC_QID | (1 << 52);
 pub(in super::super) const PROC_DEVICE: u32 = 6;
 pub(in super::super) const PROC_SUPER_MAGIC: u32 = 0x9fa0;
 
 pub(super) type Snapshot = fn(&mut [ProcessStatus], bool) -> Result<usize, u32>;
 pub(super) type SnapshotRows = [ProcessStatus; MAX_TASKS];
+
+#[derive(Clone, Copy)]
+pub enum NamespaceKind { Pid, User }
+
+impl NamespaceKind {
+    fn name(self) -> &'static str {
+        match self { Self::Pid => "pid", Self::User => "user" }
+    }
+    fn inode(self, namespace: u32) -> u64 {
+        let tag = match self { Self::Pid => PID_NAMESPACE_INODE, Self::User => USER_NAMESPACE_INODE };
+        tag | u64::from(namespace)
+    }
+    fn op(self, op: u32) -> u32 {
+        match self { Self::Pid => op, Self::User => op | pidns::USER }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum ProcNode {
@@ -32,8 +49,8 @@ pub enum ProcNode {
     NetHandle(u32),
     MountLink(u32),
     MountHandle(u32),
-    PidLink(u32),
-    PidHandle { process: u32, namespace: u32 },
+    NamespaceLink(u32, NamespaceKind),
+    NamespaceHandle { process: u32, namespace: u32, kind: NamespaceKind },
     UtsLink(u32),
     UtsHandle(u32),
     Status(u32),
@@ -132,8 +149,8 @@ impl ProcExport<'_> {
     fn check(&self, node: ProcNode) -> Result<(), u32> {
         match node {
             ProcNode::Root | ProcNode::SelfLink | ProcNode::CpuInfo | ProcNode::MemInfo => Ok(()),
-            ProcNode::PidHandle { .. } => Ok(()),
-            ProcNode::PidLink(pid) => self.status(pid).map(|_| ()),
+            ProcNode::NamespaceHandle { .. } => Ok(()),
+            ProcNode::NamespaceLink(pid, _) => self.status(pid).map(|_| ()),
             ProcNode::Descriptor(pid,fd) => {
                 self.status(pid)?;
                 if self.descriptor_view(pid)?.0 & (1u32<<fd)!=0 {Ok(())} else {Err(ENOENT)}
@@ -192,13 +209,15 @@ impl Tree for ProcExport<'_> {
             }
             ProcNode::Namespaces(pid) => {
                 self.status(pid)?;
-                if name == b"pid" { return Ok(ProcNode::PidLink(pid)); }
-                if let Some(number) = name.strip_prefix(b"pid:[").and_then(|s| s.strip_suffix(b"]")) {
-                    let ns = self.pid_namespace(pidns::LOOKUP, pid)?;
-                    let inode = PID_NAMESPACE_INODE | u64::from(ns);
-                    let parsed = core::str::from_utf8(number).ok().and_then(|text| text.parse::<u64>().ok());
-                    if number.first().is_none_or(|b| !matches!(b, b'1'..=b'9')) || parsed != Some(inode) { return Err(ENOENT); }
-                    return Ok(ProcNode::PidHandle { process: pid, namespace: ns });
+                for kind in [NamespaceKind::Pid, NamespaceKind::User] {
+                    let prefix = kind.name().as_bytes();
+                    if name == prefix { return Ok(ProcNode::NamespaceLink(pid, kind)); }
+                    if let Some(number) = name.strip_prefix(prefix).and_then(|s| s.strip_prefix(b":[")).and_then(|s| s.strip_suffix(b"]")) {
+                        let ns = self.pid_namespace(kind.op(pidns::LOOKUP), pid)?;
+                        let parsed = core::str::from_utf8(number).ok().and_then(|text| text.parse::<u64>().ok());
+                        if number.first().is_none_or(|b| !matches!(b, b'1'..=b'9')) || parsed != Some(kind.inode(ns)) { return Err(ENOENT); }
+                        return Ok(ProcNode::NamespaceHandle { process: pid, namespace: ns, kind });
+                    }
                 }
                 match name { b".." => Ok(ProcNode::Process(pid)), b"net" => Ok(ProcNode::NetLink(pid)), b".net-handle" => Ok(ProcNode::NetHandle(pid)), b"mnt" => Ok(ProcNode::MountLink(pid)), b".mnt-handle" => Ok(ProcNode::MountHandle(pid)), b"uts" => Ok(ProcNode::UtsLink(pid)), b".uts-handle" => Ok(ProcNode::UtsHandle(pid)), _ => Err(ENOENT) }
             }
@@ -217,8 +236,11 @@ impl Tree for ProcExport<'_> {
             ProcNode::NetHandle(pid) => (DT_REG, (1 << 47) | u64::from(pid)),
             ProcNode::MountLink(pid) => (DT_LNK, (1 << 44) | u64::from(pid)),
             ProcNode::MountHandle(pid) => (DT_REG, (1 << 45) | u64::from(pid)),
-            ProcNode::PidLink(pid) => (DT_LNK, (1 << 49) | u64::from(pid)),
-            ProcNode::PidHandle { namespace, .. } => (DT_REG, PID_NAMESPACE_INODE | u64::from(namespace)),
+            ProcNode::NamespaceLink(pid, kind) => {
+                let tag = match kind { NamespaceKind::Pid => 1 << 49, NamespaceKind::User => 1 << 51 };
+                (DT_LNK, tag | u64::from(pid))
+            }
+            ProcNode::NamespaceHandle { namespace, kind, .. } => (DT_REG, kind.inode(namespace)),
             ProcNode::UtsLink(pid) => (DT_LNK, (1 << 39) | u64::from(pid)),
             ProcNode::UtsHandle(pid) => (DT_REG, (1 << 40) | u64::from(pid)),
             ProcNode::IdMap(pid, kind, _) => (DT_REG, (1 << 48) | (u64::from(kind) << 32) | u64::from(pid)),
@@ -236,7 +258,7 @@ impl Tree for ProcExport<'_> {
 
     fn stat(&self, node: ProcNode) -> Stat {
         let mode = match node {
-            ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::PidLink(_) | ProcNode::UtsLink(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) => S_IFLNK | 0o777,
+            ProcNode::Descriptor(..) | ProcNode::Executable(_) | ProcNode::SelfLink | ProcNode::NamespaceLink(..) | ProcNode::UtsLink(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) => S_IFLNK | 0o777,
             ProcNode::Root | ProcNode::Process(_) | ProcNode::FileDescriptors(_) | ProcNode::Namespaces(_) => S_IFDIR | 0o555,
             ProcNode::IdMap(..) => S_IFREG | 0o644,
             _ => S_IFREG | 0o444,
@@ -273,11 +295,11 @@ impl Tree for ProcExport<'_> {
 
     fn read_link(&mut self, node: ProcNode, output: &mut [u8]) -> Result<usize, u32> {
         self.check(node)?;
-        if let ProcNode::PidLink(pid) = node {
-            let inode = PID_NAMESPACE_INODE | u64::from(self.pid_namespace(pidns::LOOKUP, pid)?);
+        if let ProcNode::NamespaceLink(pid, kind) = node {
+            let inode = kind.inode(self.pid_namespace(kind.op(pidns::LOOKUP), pid)?);
             let mut buffer = [0; 32];
             let mut writer = Bytes(&mut buffer);
-            write!(writer, "pid:[{inode}]").map_err(|_| EIO)?;
+            write!(writer, "{}:[{inode}]", kind.name()).map_err(|_| EIO)?;
             let n = output.len().min(32 - writer.0.len());
             output[..n].copy_from_slice(&buffer[..n]);
             return Ok(n);
@@ -311,10 +333,10 @@ impl Tree for ProcExport<'_> {
 
     fn open_io(&mut self, node: ProcNode, flags: u32, _process: u32) -> Result<ProcNode, u32> {
         self.open(node, flags)?;
-        if let ProcNode::PidHandle { process, namespace } = node {
-            let opened = self.pid_namespace(pidns::OPEN, process)?;
+        if let ProcNode::NamespaceHandle { process, namespace, kind } = node {
+            let opened = self.pid_namespace(kind.op(pidns::OPEN), process)?;
             if opened != namespace {
-                self.pid_namespace(pidns::CLOSE, opened)?;
+                self.pid_namespace(kind.op(pidns::CLOSE), opened)?;
                 return Err(ENOENT);
             }
         }
@@ -326,8 +348,8 @@ impl Tree for ProcExport<'_> {
     }
 
     fn close(&mut self, node: ProcNode) {
-        if let ProcNode::PidHandle { namespace, .. } = node {
-            let _ = self.pid_namespace(pidns::CLOSE, namespace);
+        if let ProcNode::NamespaceHandle { namespace, kind, .. } = node {
+            let _ = self.pid_namespace(kind.op(pidns::CLOSE), namespace);
         }
         if let (ProcNode::IdMap(_, _, handle), Some(source)) = (node, self.0.as_ref()) {
             let _ = (source.id_map)(handle, IdMapOp::Close);
@@ -464,7 +486,7 @@ impl Tree for ProcExport<'_> {
                     write!(writer, "MemTotal: {total:8} kB\nMemFree:  {free:8} kB\n",
                            total = total * kib, free = free * kib)
                 }
-                ProcNode::SelfLink | ProcNode::PidLink(_) | ProcNode::PidHandle { .. } | ProcNode::UtsLink(_) | ProcNode::UtsHandle(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) | ProcNode::NetHandle(_) | ProcNode::MountHandle(_) => return Err(EINVAL),
+                ProcNode::SelfLink | ProcNode::NamespaceLink(..) | ProcNode::NamespaceHandle { .. } | ProcNode::UtsLink(_) | ProcNode::UtsHandle(_) | ProcNode::NetLink(_) | ProcNode::MountLink(_) | ProcNode::NetHandle(_) | ProcNode::MountHandle(_) => return Err(EINVAL),
                 dir => { self.check(dir)?; return Err(EISDIR); }
             }.map_err(|_| EIO)?;
             capacity - writer.0.len()
@@ -524,7 +546,10 @@ impl Tree for ProcExport<'_> {
                 if offset == 0 && !emit(DirectoryEntry{qid:self.qid(ProcNode::UtsLink(pid)), next:1,kind:DT_LNK,name:b"uts"}) { return Ok(()); }
                 if offset < 2 && !emit(DirectoryEntry{qid:self.qid(ProcNode::MountLink(pid)), next:2,kind:DT_LNK,name:b"mnt"}) { return Ok(()); }
                 if offset < 3 && !emit(DirectoryEntry{qid:self.qid(ProcNode::NetLink(pid)), next:3,kind:DT_LNK,name:b"net"}) { return Ok(()); }
-                if offset < 4 { emit(DirectoryEntry{qid:self.qid(ProcNode::PidLink(pid)), next:4,kind:DT_LNK,name:b"pid"}); }
+                for (next, kind) in [(4, NamespaceKind::Pid), (5, NamespaceKind::User)] {
+                    if offset < next && !emit(DirectoryEntry { qid: self.qid(ProcNode::NamespaceLink(pid, kind)),
+                        next, kind: DT_LNK, name: kind.name().as_bytes() }) { break; }
+                }
             }
             other => { self.check(other)?; return Err(ENOTDIR); }
         }

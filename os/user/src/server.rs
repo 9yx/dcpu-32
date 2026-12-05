@@ -218,6 +218,11 @@ impl TaskTransfer {
     }
 }
 
+pub enum UserNamespaceTarget {
+    File(u32),
+    Process { endpoint: u32, saved_gid: u32, include_pid: bool },
+}
+
 pub enum PidNamespaceSelection {
     New,
     Process { endpoint: u32, saved_gid: u32 },
@@ -285,6 +290,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     file_caps: Option<crate::credentials::FileCaps>,
     identity_check: fn(u32, u32, bool, u32) -> bool,
     unshare_user_namespace: fn(u32, bool) -> Result<(), u32>,
+    join_user_namespace: fn(u32, UserNamespaceTarget) -> Result<(), u32>,
     select_pid_namespace: fn(u32, PidNamespaceSelection) -> Result<(), u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     may_exec_setid: fn(u32, u32, u32) -> bool,
@@ -366,6 +372,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             file_caps: None,
             identity_check: |_, _, _, euid| euid == 0,
             unshare_user_namespace: |_, _| Err(ENOSYS),
+            join_user_namespace: |_, _| Err(ENOSYS),
             select_pid_namespace: |_, _| Err(ENOSYS),
             capability_check: |_, _, euid| euid == 0,
             may_exec_setid: |_, _, _| true,
@@ -527,6 +534,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_user_namespace_unshare(mut self, unshare: fn(u32, bool) -> Result<(), u32>) -> Self {
         self.unshare_user_namespace = unshare;
+        self
+    }
+
+    pub const fn with_user_namespace_join(mut self, join: fn(u32, UserNamespaceTarget) -> Result<(), u32>) -> Self {
+        self.join_user_namespace = join;
         self
     }
 

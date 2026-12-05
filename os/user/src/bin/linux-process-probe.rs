@@ -287,6 +287,76 @@ extern "C" fn unshare_user_namespace(_: *mut c_void) -> i32 {
     42
 }
 
+fn join_user_namespace() {
+    use dcpu32_user::{exit, fork, fstat, getpid, getuid, open, pipe, read, readlink, EINVAL, EPERM, O_RDONLY};
+    use dcpu32_user::linux_process::{CLONE_NEWPID, CLONE_NEWUSER};
+    let controller = fork().unwrap();
+    if controller == 0 {
+        dcpu32_user::setgid(1000).unwrap();
+        dcpu32_user::setuid(1000).unwrap();
+        let outside = open(b"/proc/self/ns/user", O_RDONLY).unwrap();
+        let (ready, announce) = pipe().unwrap();
+        let (wait, release) = pipe().unwrap();
+        let target = fork().unwrap();
+        if target == 0 {
+            unshare(CLONE_NEWUSER | CLONE_NEWPID).unwrap();
+            write_user_map(b"/proc/self/uid_map", b"42 1000 1\n").unwrap();
+            let init = fork().unwrap();
+            if init == 0 {
+                assert_eq!(getpid(), Ok(1));
+                assert_eq!(read(wait, &mut [0]), Ok(1));
+                exit(0);
+            }
+            write(announce, &init.to_le_bytes()).unwrap();
+            assert_eq!(waitpid(init, 0), Ok((init, 0)));
+            exit(0);
+        }
+        let mut bytes = [0; 4];
+        assert_eq!(read(ready, &mut bytes), Ok(4));
+        let init = u32::from_le_bytes(bytes);
+        let target_fd = pidfd_open(target as i32, 0).unwrap();
+        let init_fd = pidfd_open(init as i32, 0).unwrap();
+        let mut path = [0; 48];
+        let n = unsafe { dcpu32_user::ffi::snprintf(path.as_mut_ptr().cast(), path.len(), c"/proc/%u/ns/user".as_ptr(), target) };
+        let path = &path[..n as usize];
+        let file = open(path, O_RDONLY).unwrap();
+        let mut tag = [0; 32];
+        let n = readlink(path, &mut tag).unwrap();
+        let text = core::str::from_utf8(&tag[..n]).unwrap();
+        let inode = text.strip_prefix("user:[").unwrap().strip_suffix(']').unwrap().parse::<u64>().unwrap();
+        assert_eq!(fstat(file).unwrap().st_ino, inode);
+        let duplicate = dup(file).unwrap();
+        close(file).unwrap();
+        assert_eq!(setns(target_fd, CLONE_NEWUSER | CLONE_NEWPID), Err(EPERM));
+        assert_eq!(getuid(), Ok(1000));
+        let joiner = fork().unwrap();
+        if joiner == 0 {
+            setns(init_fd, CLONE_NEWUSER | CLONE_NEWPID).unwrap();
+            assert_eq!(getuid(), Ok(42));
+            assert_eq!(setns(duplicate, 0), Err(EINVAL));
+            assert_eq!(setns(outside, CLONE_NEWUSER), Err(EPERM));
+            let child = fork().unwrap();
+            if child == 0 {
+                assert_eq!(getpid(), Ok(2));
+                exit(0);
+            }
+            assert_eq!(waitpid(child, 0), Ok((child, 0)));
+            exit(0);
+        }
+        assert_eq!(waitpid(joiner, 0), Ok((joiner, 0)));
+        write(release, b"x").unwrap();
+        assert_eq!(waitpid(target, 0), Ok((target, 0)));
+        assert_eq!(setns(target_fd, CLONE_NEWUSER), Err(ESRCH));
+        assert_eq!(setns(duplicate, CLONE_NEWPID), Err(EINVAL));
+        setns(duplicate, 0).unwrap();
+        close(duplicate).unwrap();
+        assert_eq!(getuid(), Ok(42));
+        exit(0);
+    }
+    assert_eq!(waitpid(controller, 0), Ok((controller, 0)));
+    write(1, b"Linux setns user ok\n").unwrap();
+}
+
 fn private_user_namespace() {
     use dcpu32_user::{fchown, open_mode, O_CREAT, O_RDWR};
     for (name, id) in [(b"/tmp/userns-owned".as_slice(), 1000), (b"/tmp/userns-foreign", 0)] {
@@ -495,6 +565,7 @@ fn run() -> i32 {
     pid_namespace_file();
     pidfd_namespace_for_children();
     private_user_namespace();
+    join_user_namespace();
     pivot_mount_tree();
     write(1, b"Linux mount pivot ok\n").unwrap();
     mount_namespace_handles();

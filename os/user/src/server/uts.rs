@@ -267,17 +267,25 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             return Ok(0);
         }
-        if op == UTS_SETNS && matches!(request[2], 0 | CLONE_NEWPID) {
+        if op == UTS_SETNS {
             if let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(arg)? {
                 if let Node::Remote(stat, Some(_)) = self.files.file_ref(index).node {
-                    if let Some(namespace) = crate::ninep::proc_pid_namespace(stat) {
-                        (self.select_pid_namespace)(tid, PidNamespaceSelection::File(namespace))?;
+                    if let Some((kind, namespace)) = crate::ninep::proc_kernel_namespace(stat) {
+                        if request[2] != 0 && request[2] != kind { return Err(EINVAL); }
+                        if kind == CLONE_NEWUSER {
+                            self.require_private_fs(tid, pid)?;
+                            (self.join_user_namespace)(tid, UserNamespaceTarget::File(namespace))?;
+                            self.processes[slot].credentials.private_user_namespace = true;
+                        } else {
+                            (self.select_pid_namespace)(tid, PidNamespaceSelection::File(namespace))?;
+                        }
                         return Ok(0);
                     }
                 }
             }
         }
-        if !(op == UTS_SETNS && request[2] == CLONE_NEWPID) && !self.may_administer_uts(tid, slot) {
+        let kernel_authorizes = op == UTS_SETNS && request[2] != 0 && request[2] & !(CLONE_NEWPID | CLONE_NEWUSER) == 0;
+        if !kernel_authorizes && !self.may_administer_uts(tid, slot) {
             return Err(EPERM);
         }
         match op {
@@ -316,7 +324,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     }
                 }
                 let flags = request[2];
-                if flags == 0 || flags & !(CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWNS) != 0 {
+                if flags == 0 || flags & !(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWNS) != 0 {
                     return Err(EINVAL);
                 }
                 let target = self.process_handle_pid(handle).ok_or(EINVAL)?;
@@ -324,10 +332,16 @@ impl<D: BlockDevice> Server<'_, D> {
                 if owner.pid != target || !owner.alive || crate::linux_process::pidfd_events(target)!=0 {
                     return Err(crate::ESRCH);
                 }
-                if flags & CLONE_NEWNS != 0 {
+                if flags & (CLONE_NEWUSER | CLONE_NEWNS) != 0 {
                     self.require_private_fs(tid, pid)?;
                 }
-                if flags & CLONE_NEWPID != 0 {
+                if flags & CLONE_NEWUSER != 0 {
+                    (self.join_user_namespace)(tid, UserNamespaceTarget::Process {
+                        endpoint: target, saved_gid: owner.credentials.group.values()[2],
+                        include_pid: flags & CLONE_NEWPID != 0,
+                    })?;
+                    self.processes[slot].credentials.private_user_namespace = true;
+                } else if flags & CLONE_NEWPID != 0 {
                     (self.select_pid_namespace)(tid, PidNamespaceSelection::Process { endpoint: target, saved_gid: owner.credentials.group.values()[2] })?;
                 }
                 if flags & CLONE_NEWNS != 0 {

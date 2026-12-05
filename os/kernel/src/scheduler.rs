@@ -630,6 +630,7 @@ impl Kernel {
 
     fn terminate_process(&mut self, dead: usize, status: ChildStatus) {
         if dead == ARCHIVE_SLOT && self.is_service(dead) {
+            for ns in &mut self.user_namespaces { ns.open_files = 0; }
             self.map_files.fill(user_namespace::MapFile::EMPTY);
             self.pid_namespace_files.fill(pid_namespace::NamespaceFile::EMPTY);
         }
@@ -1922,8 +1923,11 @@ impl Kernel {
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
             (process_abi::PROC_PID_NAMESPACE, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 =>
                 self.proc_pid_namespace(caller, frame.regs[A], frame.regs[B]),
+            (process_abi::SETNS_CALLER_USER_FILE, SERVER) => self.setns_user_file(frame.regs[B]),
             (process_abi::SETNS_CALLER_PID_FILE, SERVER) => self.setns_caller_pid_file(frame.regs[B]),
-            (process_abi::SETNS_CALLER_PID, SERVER) => self.setns_caller_pid_namespace(frame.regs[B], frame.regs[C]),
+            (process_abi::SETNS_CALLER_PID, SERVER) => self.setns_process_namespaces(frame.regs[B], frame.regs[C], false, true),
+            (process_abi::SETNS_CALLER_USER, SERVER) if frame.payload()[2] <= 1 =>
+                self.setns_process_namespaces(frame.regs[B], frame.regs[C], true, frame.payload()[2] != 0),
             (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_namespaces(false, true),
             (process_abi::UNSHARE_CALLER_USER, SERVER) if frame.regs[B] <= 1 =>
                 self.unshare_caller_namespaces(true, frame.regs[B] != 0),

@@ -29,7 +29,12 @@ pub const SETNS_CALLER_PID_FILE: u32 = 261;
 /// POSIX service: move authenticated caller A into a new user namespace.
 /// B=1 also selects a new PID namespace for future children in the same transaction.
 pub const UNSHARE_CALLER_USER: u32 = 262;
+/// POSIX service: join process B's user namespace. C is its saved GID. X=1 also selects its PID namespace.
+pub const SETNS_CALLER_USER: u32 = 263;
+pub const SETNS_CALLER_USER_FILE: u32 = 264;
 pub mod pid_namespace_file {
+    /// Select a user namespace for this procfs lookup or fid operation.
+    pub const USER: u32 = 4;
     pub const LOOKUP: u32 = 0;
     pub const OPEN: u32 = 1;
     pub const CLOSE: u32 = 2;

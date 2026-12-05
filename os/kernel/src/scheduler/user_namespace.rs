@@ -66,6 +66,8 @@ impl IdMap {
 
 #[derive(Clone, Copy)]
 pub(super) struct UserNamespace {
+    identity: u32,
+    pub open_files: u32,
     pub parent: u8,
     pub owner: u32,
     pub allow_setgroups: bool,
@@ -74,7 +76,7 @@ pub(super) struct UserNamespace {
 }
 
 impl UserNamespace {
-    pub(super) const ROOT: Self = Self { parent: 0, owner: 0, allow_setgroups: true, creator_setfcap: true, maps: [IdMap::ROOT; 2] };
+    pub(super) const ROOT: Self = Self { identity: 0, open_files: 0, parent: 0, owner: 0, allow_setgroups: true, creator_setfcap: true, maps: [IdMap::ROOT; 2] };
     pub(super) fn root_uid(&self) -> Option<u32> {
         self.maps[abi::UID as usize].translate(0, 1, true)
     }
@@ -84,7 +86,7 @@ impl UserNamespace {
     }
 
     pub(super) const fn child(parent: u8, owner: u32, allow_setgroups: bool, creator_setfcap: bool) -> Self {
-        Self { parent, owner, allow_setgroups, creator_setfcap, maps: [IdMap::EMPTY; 2] }
+        Self { identity: 0, open_files: 0, parent, owner, allow_setgroups, creator_setfcap, maps: [IdMap::EMPTY; 2] }
     }
 }
 
@@ -108,10 +110,13 @@ impl Kernel {
     pub(super) fn create_user_namespace(&mut self, caller: usize, target: u8) {
         let task = &self.tasks[caller];
         let parent = task.user_namespace;
+        let identity = (self.user_namespaces[target as usize].identity / MAX_TASKS as u32 + 1)
+            * MAX_TASKS as u32 + u32::from(target);
         self.user_namespaces[target as usize] = UserNamespace::child(
             parent, task.user_ids.effective, self.user_namespaces[parent as usize].allow_setgroups,
             task.sets().effective & (1 << cap::SETFCAP) != 0,
         );
+        self.user_namespaces[target as usize].identity = identity;
     }
 
     pub(super) fn free_user_namespace(&self, caller: usize) -> Result<u8, u32> {
@@ -125,14 +130,17 @@ impl Kernel {
             .map(|task| task.user_namespace);
         let files = self.map_files.iter().filter(|file| file.open).flat_map(|file| [file.target, file.opener.namespace]);
         let pid_owners = self.pid_namespace_files.iter().filter(|file| file.pinned()).map(|file| file.owner);
-        for mut slot in tasks.chain(files).chain(pid_owners) {
+        let open = self.user_namespaces.iter().enumerate()
+            .filter(|(_, ns)| ns.open_files != 0).map(|(slot, _)| slot as u8);
+        for mut slot in tasks.chain(files).chain(pid_owners).chain(open) {
             while used & (1 << slot) == 0 {
                 used |= 1 << slot;
                 slot = self.user_namespaces[slot as usize].parent;
             }
         }
-        let index = used.trailing_ones() as usize;
-        if index < MAX_TASKS { Ok(index as u8) } else { Err(28) }
+        (1..MAX_TASKS).find(|&slot| used & (1 << slot) == 0
+            && self.user_namespaces[slot].identity < u32::MAX - MAX_TASKS as u32)
+            .map(|slot| slot as u8).ok_or(28)
     }
 
     pub(super) fn map_row(&self, viewer: usize, target: usize, kind: u32, index: u32) -> Result<[u32; 4], u32> {
@@ -190,6 +198,53 @@ impl MapFile {
 }
 
 impl Kernel {
+    pub(super) fn user_namespace_file(&mut self, op: u32, id: u32, target: Option<usize>) -> Result<u32, u32> {
+        use dcpu32_os_abi::process::pid_namespace_file::{LOOKUP, OPEN, CLOSE};
+        if op == CLOSE {
+            let slot = self.pinned_user_namespace(id)?;
+            self.user_namespaces[slot as usize].open_files -= 1;
+            return Ok(0);
+        }
+        let ns = &mut self.user_namespaces[self.tasks[target.ok_or(EINVAL)?].user_namespace as usize];
+        if op == OPEN {
+            ns.open_files = ns.open_files.checked_add(1).ok_or(23u32)?;
+        } else if op != LOOKUP {
+            return Err(EINVAL);
+        }
+        Ok(ns.identity)
+    }
+
+    fn pinned_user_namespace(&self, id: u32) -> Result<u8, u32> {
+        let slot = id as usize % MAX_TASKS;
+        let ns = &self.user_namespaces[slot];
+        if ns.identity == id && ns.open_files > 0 { Ok(slot as u8) } else { Err(EINVAL) }
+    }
+
+    pub(super) fn setns_user_file(&mut self, id: u32) {
+        use super::{capability::Sets, SERVER};
+        let Some(caller) = self.transaction_owner() else { return };
+        let namespace = match self.pinned_user_namespace(id) {
+            Ok(ns) => ns,
+            Err(errno) => return self.tasks[SERVER].error(errno),
+        };
+        if let Err(errno) = self.may_join_user_namespace(caller, namespace) {
+            return self.tasks[SERVER].error(errno);
+        }
+        self.tasks[caller].user_namespace = namespace;
+        self.tasks[caller].capabilities = Some(Sets::NEW_NAMESPACE);
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+    }
+
+    pub(super) fn may_join_user_namespace(&self, caller: usize, target: u8) -> Result<(), u32> {
+        let task = &self.tasks[caller];
+        if task.user_namespace == target || self.tasks[..self.slot_end].iter().enumerate()
+            .any(|(i, other)| i != caller && other.process_id == task.process_id && other.alive()) {
+            return Err(EINVAL);
+        }
+        if !self.capable_in(caller, target, cap::SYS_ADMIN) { return Err(EPERM); }
+        Ok(())
+    }
+
     pub(super) fn capable_in(&self, caller: usize, namespace: u8, bit: u32) -> bool {
         Authority::from_task(&self.tasks[caller]).capable(&self.user_namespaces, namespace, bit)
     }
@@ -354,6 +409,26 @@ mod tests {
         assert_eq!(task.sets().effective, 0);
         task.exec_capabilities(None);
         assert_eq!(task.sets().effective, 0);
+    }
+
+    #[test]
+    fn closing_last_user_namespace_file_allows_reuse_with_a_new_identity() {
+        use dcpu32_os_abi::process::pid_namespace_file::{OPEN, CLOSE};
+        let mut kernel = Kernel::new();
+        let slot = kernel.free_user_namespace(0).unwrap();
+        kernel.create_user_namespace(0, slot);
+        kernel.tasks[0].user_namespace = slot;
+        let old = kernel.user_namespace_file(OPEN, 0, Some(0)).unwrap();
+        kernel.tasks[0].user_namespace = 0;
+        assert_ne!(kernel.free_user_namespace(0).unwrap(), slot);
+        kernel.user_namespace_file(CLOSE, old, None).unwrap();
+        assert_eq!(kernel.free_user_namespace(0), Ok(slot));
+        kernel.create_user_namespace(0, slot);
+        kernel.tasks[0].user_namespace = slot;
+        let new = kernel.user_namespace_file(OPEN, 0, Some(0)).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(kernel.user_namespace_file(CLOSE, old, None), Err(EINVAL));
+        assert_eq!(kernel.pinned_user_namespace(new), Ok(slot));
     }
 
     #[test]

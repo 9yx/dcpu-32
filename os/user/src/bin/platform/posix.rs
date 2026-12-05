@@ -204,6 +204,16 @@ pub const fn service<'a, D: BlockDevice>(
             let reply = unsafe { dcpu32_guest::syscall(op, tid, [u32::from(new_pid), 0, 0, 0]) };
             if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
         })
+        .with_user_namespace_join(|tid, target| {
+            use dcpu32_os_abi::process::{SETNS_CALLER_USER, SETNS_CALLER_USER_FILE};
+            use dcpu32_user::server::UserNamespaceTarget::*;
+            let (op, words) = match target {
+                Process { endpoint, saved_gid, include_pid } => (SETNS_CALLER_USER, [endpoint, saved_gid, u32::from(include_pid), 0]),
+                File(id) => (SETNS_CALLER_USER_FILE, [id, 0, 0, 0]),
+            };
+            let reply = unsafe { dcpu32_guest::syscall(op, tid, words) };
+            if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
+        })
         .with_pid_namespace(|tid, target| {
             use dcpu32_os_abi::process::{SETNS_CALLER_PID, SETNS_CALLER_PID_FILE, UNSHARE_CALLER_PID};
             use dcpu32_user::server::PidNamespaceSelection::*;

@@ -169,7 +169,7 @@ impl Kernel {
         self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
-    pub(super) fn setns_caller_pid_namespace(&mut self, endpoint: u32, saved_gid: u32) {
+    pub(super) fn setns_process_namespaces(&mut self, endpoint: u32, saved_gid: u32, user: bool, pid: bool) {
         use super::{SERVER, EPERM, ESRCH};
         let Some(caller) = self.transaction_owner() else { return };
         let Some(target) = self.process_slot(endpoint).filter(|&slot| self.tasks[slot].alive()) else {
@@ -178,8 +178,24 @@ impl Kernel {
         if !self.may_read_namespace(caller, target, saved_gid, false) {
             return self.tasks[SERVER].error(EPERM);
         }
-        let (path, owner) = self.pid_namespace_of(target);
-        self.install_pid_namespace(caller, path, owner);
+        let user_ns = if user { self.tasks[target].user_namespace } else { self.tasks[caller].user_namespace };
+        if user {
+            if let Err(errno) = self.may_join_user_namespace(caller, user_ns) {
+                return self.tasks[SERVER].error(errno);
+            }
+        }
+        if pid {
+            let (path, owner) = self.pid_namespace_of(target);
+            match self.pid_namespace_selection(caller, path, owner, user_ns) {
+                Ok(children) => self.tasks[caller].children_pid_namespace = children,
+                Err(errno) => return self.tasks[SERVER].error(errno),
+            }
+        }
+        if user {
+            self.tasks[caller].user_namespace = user_ns;
+            self.tasks[caller].capabilities = Some(super::capability::Sets::NEW_NAMESPACE);
+        }
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
     fn pid_namespace_of(&self, target: usize) -> (PidPath, u8) {
@@ -188,23 +204,22 @@ impl Kernel {
         (path, owner)
     }
 
-    fn install_pid_namespace(&mut self, caller: usize, path: PidPath, owner: u8) {
-        use super::{SERVER, EINVAL, EPERM};
+    fn pid_namespace_selection(&self, caller: usize, path: PidPath, owner: u8, user_ns: u8) -> Result<Children, u32> {
+        use super::{EINVAL, EPERM};
         let task = &self.tasks[caller];
-        if !task.may_create_pid_namespace() || !self.capable_in(caller, owner, dcpu32_os_abi::capability::SYS_ADMIN) {
-            return self.tasks[SERVER].error(EPERM);
+        if !self.capable_in(caller, user_ns, dcpu32_os_abi::capability::SYS_ADMIN) || !self.capable_in(caller, owner, dcpu32_os_abi::capability::SYS_ADMIN) {
+            return Err(EPERM);
         }
         // Root sees every namespace. Other callers must occur in the target's ancestry.
         if let Some(active) = task.pid_path.init() {
             if path.entries().get(task.pid_path.depth() - 1).is_none_or(|entry| entry.init != active) {
-                return self.tasks[SERVER].error(EINVAL);
+                return Err(EINVAL);
             }
         }
-        self.tasks[caller].children_pid_namespace = match path.init() {
+        Ok(match path.init() {
             Some(init) if Some(init) != task.pid_path.init() => Children::WithInit(init),
             _ => Children::Current,
-        };
-        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+        })
     }
 
     pub(super) fn setns_caller_pid_file(&mut self, id: u32) {
@@ -213,13 +228,22 @@ impl Kernel {
         let Some(file) = self.pid_namespace_files.iter().find(|f| f.pinned() && f.id() == id) else {
             return self.tasks[SERVER].error(EINVAL);
         };
-        self.install_pid_namespace(caller, file.path, file.owner);
+        match self.pid_namespace_selection(caller, file.path, file.owner, self.tasks[caller].user_namespace) {
+            Ok(children) => {
+                self.tasks[caller].children_pid_namespace = children;
+                self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            }
+            Err(errno) => self.tasks[SERVER].error(errno),
+        }
     }
 
     pub(super) fn proc_pid_namespace(&mut self, archive: usize, op: u32, id: u32) {
-        use dcpu32_os_abi::process::pid_namespace_file::{LOOKUP, OPEN, CLOSE};
+        use dcpu32_os_abi::process::pid_namespace_file::{LOOKUP, OPEN, CLOSE, USER};
+        let user = op & USER != 0;
+        let op = op & !USER;
         let result = (|| {
             if op == CLOSE {
+                if user { return self.user_namespace_file(op, id, None); }
                 let file = self.pid_namespace_files.iter_mut().find(|f| f.pinned() && f.id() == id).ok_or(super::EINVAL)?;
                 file.references -= 1;
                 return Ok(0);
@@ -229,6 +253,7 @@ impl Kernel {
             let target = self.proc_target(viewer, id)?;
             if !self.tasks[target].alive() { return Err(super::ESRCH); }
             if !self.may_read_namespace(viewer, target, self.tasks[target].group_ids[2], true) { return Err(super::EPERM); }
+            if user { return self.user_namespace_file(op, id, Some(target)); }
             let (path, owner) = self.pid_namespace_of(target);
             let ns = path.init().unwrap_or(0);
             if op == OPEN {

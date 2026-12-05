@@ -19,7 +19,7 @@ pub(super) fn proc_map_inode(path: u64) -> bool { path >> 48 == (PROC_QID | (1 <
 pub(super) const fn cgroup_inode(path:u64)->bool{path>>40==cgroup::CGROUP_QID>>40}
 mod proc;
 pub use proc::ProcMapFile;
-pub(super) use proc::{PID_NAMESPACE_INODE, PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
+pub(super) use proc::{PID_NAMESPACE_INODE, USER_NAMESPACE_INODE, PROC_DEVICE, PROC_QID, PROC_SUPER_MAGIC};
 use proc::{ProcExport, ProcNode, Snapshot, SnapshotRows};
 
 const SYS_COOKIE:u64=(1<<62)+1;
