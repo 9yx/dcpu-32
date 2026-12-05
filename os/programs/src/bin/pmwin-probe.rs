@@ -1488,18 +1488,16 @@ fn check_window_queries(
     {
         return Err(line!());
     }
-    if hit(thread, root, Some(&Point::new(7, 7)), 0, 0) != child
-        || hit(&unbound, root, Some(&Point::new(7, 7)), 1, 0) != grandchild
-        || hit(thread, root, Some(&Point::new(38, 55)), 1, 0) != root
-        || hit(thread, root, Some(&Point::new(60, 55)), 1, 0) != 0
-        || hit(thread, root, Some(&Point::new(16, 7)), 1, 0) != root
-        || show(thread, root, 0) != 1
-        || hit(thread, root, Some(&Point::new(7, 7)), 1, 0) != 0
-        || unsafe { map(thread, 0, grandchild, points.as_mut_ptr(), 1) } != 1
-        || points[0] != Point::new(1, 2) || show(thread, root, 1) != 1
-    {
-        return Err(line!());
-    }
+    if hit(thread, root, Some(&Point::new(7, 7)), 0, 0) != child { return Err(line!()); }
+    if hit(&unbound, root, Some(&Point::new(7, 7)), 1, 0) != grandchild { return Err(line!()); }
+    if hit(thread, root, Some(&Point::new(38, 55)), 1, 0) != root { return Err(line!()); }
+    if hit(thread, root, Some(&Point::new(60, 55)), 1, 0) != 0 { return Err(line!()); }
+    if hit(thread, root, Some(&Point::new(16, 7)), 1, 0) != root { return Err(line!()); }
+    if show(thread, root, 0) != 1 { return Err(line!()); }
+    if hit(thread, root, Some(&Point::new(7, 7)), 1, 0) != 0 { return Err(line!()); }
+    if unsafe { map(thread, 0, grandchild, points.as_mut_ptr(), 1) } != 1 { return Err(line!()); }
+    if points[0] != Point::new(1, 2) { return Err(line!()); }
+    if show(thread, root, 1) != 1 { return Err(line!()); }
     Ok(())
 }
 
@@ -2306,10 +2304,58 @@ fn check_window_surface(
     ps.select_clip_region(None).map_err(|_| line!())?;
     check_locked_window_paint(entry, thread, hwnd, (screen_x, screen_y), &mut paint)?;
     if validate(thread, HWND_DESKTOP, None, 1) != 1 { return Err(line!()); }
+    check_window_dc_transport(hwnd, (screen_x, screen_y))?;
     write_all(1, marker).map_err(|_| line!())?;
     // Let the image test sample the framebuffer before the window is destroyed.
     dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
         .map_err(|_| line!())
+}
+
+#[inline(never)]
+fn check_window_dc_transport(hwnd: u32, (screen_x, screen_y): (i32, i32)) -> Result<(), u32> {
+    use dcpu32_user::{close, ninep::pm_window_dc, open, read, write, EBUSY, O_CLOEXEC, O_RDWR};
+    use pm_window_dc::{span_header, READ_SPAN, SPAN_HEADER_BYTES, WRITE_SPAN};
+
+    let mut digits = [0; 20];
+    let id = number(u64::from(hwnd), &mut digits);
+    let mut path = [0; pm_window_dc::PATH.len() + 10];
+    path[..pm_window_dc::PATH.len()].copy_from_slice(pm_window_dc::PATH);
+    let length = pm_window_dc::PATH.len() + id.len();
+    path[pm_window_dc::PATH.len()..length].copy_from_slice(id);
+    let path = &path[..length];
+    let fd = open(path, O_RDWR | O_CLOEXEC).map_err(|_| line!())?;
+    let result = (|| {
+        if open(path, O_RDWR | O_CLOEXEC) != Err(EBUSY) { return Err(line!()); }
+        let mut reply = [0; 128];
+        if read(fd, &mut reply).map_err(|_| line!())? < pm_window_dc::GEOMETRY_HEADER_BYTES {
+            return Err(line!());
+        }
+        let fields = reply[..pm_window_dc::GEOMETRY_HEADER_BYTES].as_chunks::<4>().0;
+        let [width, height, x, y, count] = core::array::from_fn(|i| i32::from_le_bytes(fields[i]));
+        if [width, height, x, y] != [50, 60, screen_x, screen_y] || count == 0 {
+            return Err(line!());
+        }
+        let sample = || {
+            let header = span_header(READ_SPAN, 3, 59, 1);
+            let mut pel = [0; 1];
+            if write(fd, &header) != Ok(SPAN_HEADER_BYTES) || read(fd, &mut pel) != Ok(1) {
+                return Err(line!());
+            }
+            Ok(pel[0])
+        };
+        let draw = |pel| {
+            let mut request = [0; SPAN_HEADER_BYTES + 1];
+            request[..SPAN_HEADER_BYTES].copy_from_slice(&span_header(WRITE_SPAN, 3, 59, 1));
+            request[SPAN_HEADER_BYTES] = pel;
+            write(fd, &request) == Ok(request.len())
+        };
+        if sample()? != 1 || !draw(0) || sample()? != 0 || !draw(1) {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd).map_err(|_| line!());
+    result.and(closed)
 }
 
 #[inline(never)]

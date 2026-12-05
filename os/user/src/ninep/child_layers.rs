@@ -1,5 +1,5 @@
 use super::graphics::{FrameSink, HGC_FRAME_BYTES, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH};
-use crate::session_windows::SessionWindows;
+use crate::session_windows::{PmSurfacePlacement, PmWindowDcGeometry, SessionWindows, PM_HWND};
 use crate::session_calls::{USER_BASE_COVERAGE_LIMIT, USER_CLIENT_BOUNDS_RECORD_BYTES};
 use crate::{EINVAL, ENOSPC, EPERM};
 #[cfg(test)]
@@ -10,6 +10,8 @@ pub const USER_CHILD_LAYER_HEADER_BYTES: usize = 20;
 pub const USER_CHILD_LAYER_MASKED_HEADER_BYTES: usize = 24;
 pub const USER_CHILD_LAYER_MASKED: u32 = 1;
 const LAYER_LIMIT: usize = 4;
+// Allocated PM handles start above PM_HWND. The desktop has no Window slot.
+const PM_DESKTOP_SURFACE: u32 = PM_HWND;
 const SCREEN: [i32; 4] = [0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32];
 
 #[derive(Clone, Copy)]
@@ -262,6 +264,89 @@ impl ChildLayers {
         Ok(true)
     }
 
+    pub(super) fn read_pm_span(
+        &self, window: u32, geometry: PmWindowDcGeometry, [x, y]: [i32; 2],
+        clip: &dcpu32_gdi::Region, output: &mut [u8],
+    ) {
+        output.fill(0);
+        let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
+        let Some((slot, surface)) = self.surfaces.iter().enumerate().find_map(|(slot, entry)| {
+            entry.filter(|surface| surface.pm && surface.window == window).map(|surface| (slot, surface))
+        }) else { return; };
+        let row = geometry.size[1] - 1 - y;
+        let [left, top, right, bottom] = surface.bounds;
+        if !(top..bottom).contains(&row) { return; }
+        let start = (row - top) as usize * surface.stride();
+        let pixels = &self.pixels[slot][start..start + surface.stride()];
+        let [ox, oy] = geometry.origin;
+        for (index, pel) in output.iter_mut().enumerate() {
+            let column = x + index as i32;
+            if (left..right).contains(&column) && clip.contains(dcpu32_gdi::Point::new(
+                column.saturating_add(ox), y.saturating_add(oy),
+            )) {
+                *pel = u8::from(bit_is_set(pixels, (column - left) as usize));
+            }
+        }
+    }
+
+    pub(super) fn write_pm_span(
+        &mut self, process: u32, window: u32, geometry: PmWindowDcGeometry, [x, y]: [i32; 2],
+        clip: &dcpu32_gdi::Region, input: &[u8],
+    ) -> Result<bool, u32> {
+        if input.is_empty() { return Ok(false); }
+        let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
+        let [ox, oy] = geometry.origin;
+        let screen_y = y.saturating_add(oy);
+        let span_left = x.saturating_add(ox);
+        let span_right = span_left.saturating_add(input.len() as i32);
+        if !clip.rectangles().iter().any(|rect| {
+            (rect.top..rect.bottom).contains(&screen_y) && span_left < rect.right && span_right > rect.left
+        }) {
+            return Ok(false);
+        }
+
+        let [width, height] = geometry.size;
+        let clip_bounds = clip.bounds();
+        let bounds = if width <= HGC_WIDTH as i32 && height <= HGC_HEIGHT as i32 {
+            [0, 0, width, height]
+        } else {
+            [clip_bounds.left - ox, height - (clip_bounds.bottom - oy),
+                clip_bounds.right - ox, height - (clip_bounds.top - oy)]
+        };
+        let slot = self.surfaces.iter().position(|entry| entry.is_some_and(|entry| entry.window == window))
+            .or_else(|| self.surfaces.iter().position(Option::is_none)).ok_or(ENOSPC)?;
+        let canvas = Surface { owner: process, window, bounds, masked: false, pm: true };
+        let old = self.surfaces[slot];
+        if old.is_none_or(|old| old.bounds != bounds) {
+            let (current, scratch) = self.pixels[slot].split_at_mut(HGC_FRAME_BYTES);
+            let fresh = &mut scratch[..canvas.len()];
+            fresh.fill(0);
+            if let Some(old) = old {
+                let [left, top, right, bottom] = intersect(old.bounds, bounds);
+                for y in top..bottom {
+                    let source = (y - old.bounds[1]) as usize * old.stride();
+                    let target = (y - bounds[1]) as usize * canvas.stride();
+                    for x in left..right {
+                        let pel = bit_is_set(&current[source..], (x - old.bounds[0]) as usize);
+                        write_bit(&mut fresh[target..], (x - bounds[0]) as usize, pel);
+                    }
+                }
+            }
+            current[..canvas.len()].copy_from_slice(fresh);
+        }
+        let start = (height - 1 - y - bounds[1]) as usize * canvas.stride();
+        let row = &mut self.pixels[slot][start..start + canvas.stride()];
+        for (index, &pel) in input.iter().enumerate() {
+            let column = x + index as i32;
+            if clip.contains(dcpu32_gdi::Point::new(column.saturating_add(ox), screen_y)) {
+                write_bit(row, (column - bounds[0]) as usize, pel != 0);
+            }
+        }
+        self.surfaces[slot] = Some(canvas);
+        self.pm_output = true;
+        Ok(true)
+    }
+
     pub(super) fn has_layers(&self) -> bool {
         self.surfaces.iter().any(Option::is_some)
     }
@@ -295,7 +380,8 @@ impl ChildLayers {
     pub(super) fn remove_closed_pm_windows(&mut self, windows: &SessionWindows) -> bool {
         let mut removed = false;
         for entry in &mut self.surfaces {
-            if entry.is_some_and(|surface| surface.pm && windows.pm_queue(surface.window).is_none()) {
+            if entry.is_some_and(|surface| surface.pm && surface.window != PM_DESKTOP_SURFACE
+                && windows.pm_queue(surface.window).is_none()) {
                 *entry = None;
                 removed = true;
             }
@@ -398,20 +484,28 @@ impl ChildLayers {
         for (slot, &surface) in self.surfaces.iter().enumerate() {
             let Some(surface) = surface else { continue };
             if surface.pm {
-                let Some(placement) = windows.pm_surface_placement(surface.window) else {
-                    continue;
+                let desktop = surface.window == PM_DESKTOP_SURFACE;
+                let placement = if desktop && windows.pm_visible(1) {
+                    PmSurfacePlacement { depth: 0, top_left: [0, HGC_HEIGHT as i64],
+                        clip: SCREEN.map(i64::from) }
+                } else {
+                    let Some(placement) = windows.pm_surface_placement(surface.window) else { continue; };
+                    placement
                 };
                 let [left, y] = placement.top_left;
                 let height = HGC_HEIGHT as i64;
                 let top = height - y;
                 let [clip_left, clip_bottom, clip_right, clip_top] = placement.clip;
                 let bounds = [
-                    left.max(clip_left).max(0), top.max(height - clip_top).max(0),
+                    (left + i64::from(surface.bounds[0])).max(clip_left).max(0),
+                    (top + i64::from(surface.bounds[1])).max(height - clip_top).max(0),
                     (left + i64::from(surface.bounds[2])).min(clip_right).min(HGC_WIDTH as i64),
                     (top + i64::from(surface.bounds[3])).min(height - clip_bottom).min(height),
                 ];
                 if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
-                    pm_order[pm_count] = (surface.window, placement.depth, slot, [left, top], bounds.map(|edge| edge as i32));
+                    let source = [left + i64::from(surface.bounds[0]), top + i64::from(surface.bounds[1])];
+                    let hwnd = if desktop { 1 } else { surface.window };
+                    pm_order[pm_count] = (hwnd, placement.depth, slot, source, bounds.map(|edge| edge as i32));
                     pm_count += 1;
                 }
                 continue;

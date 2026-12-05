@@ -151,6 +151,8 @@ pub(crate) const PM_QUEUE_RDEV: u32 = 8;
 #[cfg(feature = "graphics")]
 pub mod pm_queue;
 #[cfg(feature = "graphics")]
+pub mod pm_window_dc;
+#[cfg(feature = "graphics")]
 pub use crate::session_timers::{USER_APPLICATION_TIMER_SLOTS, USER_TIMER_SLOTS};
 #[cfg(feature = "graphics")]
 pub use crate::session_windows::{USER_CLASS_RECORD_BYTES, USER_CLASS_SNAPSHOT_CLEAR, USER_CLASS_SNAPSHOT_LIMIT, USER_WINDOW_CAPTION_BYTES, USER_WINDOW_CLASS_BYTES};
