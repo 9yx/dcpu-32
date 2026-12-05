@@ -396,3 +396,15 @@ pub extern "C" fn WINQUERYPOINTERPOS(thread: &Thread<'_>, desktop: u32, output: 
 pub extern "C" fn WINGETCURRENTTIME(anchor: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.get_current_time)(anchor) }
 }
+
+#[link_section = ".text.os2.64"]
+#[no_mangle]
+pub extern "C" fn WININSENDMSG(thread: &Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.in_send_message)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.60"]
+#[no_mangle]
+pub extern "C" fn WINQUERYQUEUESTATUS(thread: &Thread<'_>, desktop: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_queue_status)(thread, desktop) }
+}

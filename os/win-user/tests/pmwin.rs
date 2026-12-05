@@ -108,3 +108,25 @@ fn archive_export_names_match() {
         assert_eq!(exports.named_entry(symbol.as_bytes()).unwrap().unwrap().ordinal, ordinal);
     }
 }
+
+#[test]
+fn nested_remote_send_restores_the_receiving_context() {
+    use dcpu32_win_user::pmwin::{WindowPos, HWND_OBJECT};
+
+    extern "C" fn receiver(thread: &mut Thread<'_>, hwnd: u32, id: u32, _: usize, _: usize) -> usize {
+        assert!(thread.in_send_message());
+        if id == 1 {
+            assert_eq!(thread.dispatch_sent(hwnd, 2, 0, 0), 2);
+            assert!(thread.in_send_message());
+        }
+        id as usize
+    }
+
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let hwnd = 3;
+    assert!(thread.remember_window(hwnd, HWND_OBJECT, receiver, WindowPos::default(), 0));
+    assert!(!thread.in_send_message());
+    assert_eq!(thread.dispatch_sent(hwnd, 1, 0, 0), 1);
+    assert!(!thread.in_send_message());
+}

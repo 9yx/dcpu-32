@@ -1333,6 +1333,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
+                    pm_queue::QUERY_QUEUE_STATUS if window == 1 && range == [0; 4] => {
+                        let now = self.pm_queue_time(queue)?;
+                        let paint = self.windows.pending_pm_paint(queue);
+                        let send = self.calls.newest_pending_pm(queue);
+                        let status = self.pm_queues.queue_status(queue, now, paint, send)?;
+                        self.pm_queues.set_reply(queue, status);
+                        return Ok(record.len());
+                    }
                     pm_queue::BEGIN_FOCUS | pm_queue::COMMIT_FOCUS if range == [0; 4] => {
                         if window != 0 && Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) {
                             return Err(EBUSY);

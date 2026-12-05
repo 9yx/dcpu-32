@@ -20,6 +20,7 @@ dcpu32_programs::entry!(run);
 static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 type DestroyWindow = extern "C" fn(&mut Thread<'_>, u32) -> u32;
+type InSend = extern "C" fn(&Thread<'_>, u32) -> u32;
 type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize;
 type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
@@ -29,6 +30,7 @@ static DESTROY_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
+static IN_SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
@@ -109,13 +111,18 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             first + second
         }
         0x482 => {
+            let in_send: InSend = unsafe { core::mem::transmute(IN_SEND_ENTRY.load(Relaxed)) };
+            if in_send(thread, 0) != 1 { return 0; }
             SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 2, Relaxed);
             let send: SendWindow = unsafe { core::mem::transmute(SEND_ENTRY.load(Relaxed)) };
             let nested = send(thread, first as u32, 0x483, 18, 24);
+            if in_send(thread, u32::MAX) != 1 { return 0; }
             SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 4, Relaxed);
             nested + 1
         }
         0x483 => {
+            let in_send: InSend = unsafe { core::mem::transmute(IN_SEND_ENTRY.load(Relaxed)) };
+            if in_send(thread, 0) != u32::from(first == 18) { return 0; }
             SEND_TRACE.store((SEND_TRACE.load(Relaxed) << 4) | 3, Relaxed);
             first + second
         }
@@ -161,6 +168,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
 
+    let queue_status: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(60, b"WINQUERYQUEUESTATUS")?) };
     let get_current_time: extern "C" fn(u32) -> u32 =
         unsafe { core::mem::transmute(entry(86, b"WINGETCURRENTTIME")?) };
     let millis = || dcpu32_user::time::monotonic_micros().map(|time| (time / 1_000) as u32).map_err(|_| line!());
@@ -189,12 +198,16 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let before = millis()?;
     let sampled = get_current_time(anchor);
     expect!(sampled.wrapping_sub(before) <= millis()?.wrapping_sub(before));
+    expect!(queue_status(&thread, HWND_DESKTOP) == 0);
     expect!(query_time(&thread, anchor) == 0);
     expect!(query_pos(&thread, anchor, Some(&mut point)) == 1);
     expect!(point == Point::new(0, 0));
     expect!(post(&mut thread, queue, 0x401, 1, 2, &stamp) == 1);
     expect!(post(&mut thread, queue, 0x402, 3, 4, &stamp) == 1);
     expect!(post(&mut thread, queue, 0x403, 5, 6, &stamp) == 0);
+    expect!(queue_status(&thread, HWND_OBJECT) == 0);
+    expect!(queue_status(&thread, DESKTOP_WINDOW) == 0x0020_0020);
+    expect!(queue_status(&thread, HWND_DESKTOP) == 0x0020_0000);
     expect!(terminate(&mut thread, anchor) == 1);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x402, 0x401, PM_REMOVE) == 0);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x402, 0x402, 0) == 1);
@@ -207,6 +220,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(message == peeked);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 1);
     expect!(message.id == 0x401);
+    expect!(queue_status(&thread, HWND_DESKTOP) == 0);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);
 
     let desktop_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
@@ -401,6 +415,8 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     };
     let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let in_send: InSend = unsafe { core::mem::transmute(entry(64, b"WININSENDMSG")?) };
+    IN_SEND_ENTRY.store(in_send as usize, Relaxed);
     SEND_ENTRY.store(send as usize, Relaxed);
     DESTROY_QUEUE_ENTRY.store(destroy as usize, Relaxed);
     let mut buffer = [];
@@ -421,7 +437,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_window_enabled(&entry, &mut thread, remote, None)?;
     SEND_TRACE.store(1, Relaxed);
     if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
-        || SEND_TRACE.load(Relaxed) != 0x1234
+        || SEND_TRACE.load(Relaxed) != 0x1234 || in_send(&thread, hab) != 0
     {
         return Err(line!());
     }

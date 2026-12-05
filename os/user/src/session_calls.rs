@@ -368,6 +368,10 @@ impl<'a> SessionCalls<'a> {
         self.pending_pm(queue).next().is_some()
     }
 
+    pub(crate) fn newest_pending_pm(&self, queue: u32) -> u32 {
+        self.pending_pm(queue).map(|(_, call)| call.token).max().unwrap_or_default()
+    }
+
     pub(crate) fn receive_pm(&mut self, queue: u32) -> Result<(u32, SessionMessage), u32> {
         let (index, call) = self.pending_pm(queue).min_by_key(|(_, call)| call.token).ok_or(EAGAIN)?;
         self.senders[index].as_mut().unwrap().invocation.as_mut().unwrap().state = State::Delivered;

@@ -576,6 +576,12 @@ pub(super) extern "C" fn is_window_enabled(thread: &Thread<'_>, hwnd: u32) -> u3
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn query_queue_status(thread: &Thread<'_>, desktop: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let request = wire::window_request(0, 0, wire::QUERY_QUEUE_STATUS, session_window(desktop));
+    queue_reply(fd, &request).unwrap_or_default()
+}
+
 pub(super) extern "C" fn set_pointer_pos(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {
     let request = wire::window_request(x as u16, y as u16, wire::SET_POINTER_POS, session_window(desktop));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

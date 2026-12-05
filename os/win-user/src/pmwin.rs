@@ -58,6 +58,7 @@ pub struct Thread<'a> {
     capacity: usize,
     len: usize,
     last_message: PostStamp,
+    in_send_message: bool,
     lease: Option<QueueLease>,
     windows: window::Windows,
 }
@@ -66,7 +67,8 @@ impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
             messages, last_handle: 0, anchor: 0, queue: 0,
-            capacity: 0, len: 0, last_message: PostStamp::default(), lease: None, windows: window::Windows::new(),
+            capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
+            windows: window::Windows::new(),
         }
     }
 
@@ -184,6 +186,18 @@ impl<'a> Thread<'a> {
         (self.queue != 0 && anchor == self.anchor).then_some(self.last_message)
     }
 
+    pub fn in_send_message(&self) -> bool {
+        self.in_send_message
+    }
+
+    pub fn dispatch_sent(&mut self, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
+        let Some(proc) = self.window_proc(hwnd) else { return 0; };
+        let previous = core::mem::replace(&mut self.in_send_message, true);
+        let result = proc(self, hwnd, id, first, second);
+        self.in_send_message = previous;
+        result
+    }
+
     pub fn record_message(&mut self, message: Message) {
         self.last_message = PostStamp { time: message.time, x: message.x, y: message.y };
     }
@@ -251,4 +265,6 @@ pub struct QueueApi {
     pub set_pointer_pos: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32,
     pub query_pointer_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32,
     pub get_current_time: extern "C" fn(u32) -> u32,
+    pub in_send_message: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub query_queue_status: extern "C" fn(&Thread<'_>, u32) -> u32,
 }

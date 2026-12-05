@@ -48,6 +48,7 @@ pub const COMMIT_FOCUS: u32 = 42;
 pub const END_FOCUS: u32 = 43;
 pub const SET_POINTER_POS: u32 = 44;
 pub const QUERY_POINTER_POS: u32 = 45;
+pub const QUERY_QUEUE_STATUS: u32 = 46;
 pub const CLASS_NAME_BYTES: usize = crate::session_windows::PM_CLASS_BYTES;
 pub const CHILD_IDS_BYTES: usize = 4 + 8 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const MESSAGE_BYTES: usize = 28;
@@ -56,6 +57,10 @@ pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
 pub const WM_TIMER: u16 = 0x0024;
 pub const WM_PAINT: u16 = 0x0023;
+const QS_TIMER: u32 = 0x0008;
+const QS_PAINT: u32 = 0x0010;
+const QS_POSTMSG: u32 = 0x0020;
+const QS_SENDMSG: u32 = 0x0400;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
     let a = thread.to_le_bytes();
@@ -204,6 +209,14 @@ impl Selection {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct QueueStatusSeen {
+    post: u64,
+    paint: u64,
+    send: u32,
+    time: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct Queue {
     handle: u32,
@@ -212,6 +225,7 @@ struct Queue {
     capacity: usize,
     observed: u64,
     observed_time: Option<u64>,
+    status_seen: QueueStatusSeen,
     handle_pending: bool,
     reply: Option<Reply>,
     selection: Option<Selection>,
@@ -309,7 +323,8 @@ impl Queues {
         let slot = self.queues.iter_mut().find(|queue| queue.is_none()).ok_or(ENOSPC)?;
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
-            observed_time: None, handle_pending: false, reply: None, selection: None });
+            observed_time: None, status_seen: QueueStatusSeen::default(),
+            handle_pending: false, reply: None, selection: None });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -542,6 +557,33 @@ impl Queues {
         }).min_by_key(|&(_, deadline)| deadline)
     }
 
+    pub fn queue_status(&mut self, handle: u32, now: u64, paint: u64, send: u32) -> Result<u32, u32> {
+        self.owner_for_window_request(handle)?;
+        let slot = self.index(handle)?;
+        let post = self.messages[..self.len].iter().flatten()
+            .filter(|message| message.handle == handle).map(|message| message.sequence).max().unwrap_or_default();
+        let timer = self.timers.iter().flatten().filter(|timer| timer.queue == handle && timer.due <= now)
+            .map(|timer| timer.due).max();
+        let seen = &mut self.queues[slot].as_mut().unwrap().status_seen;
+        let mut current = 0;
+        let mut added = 0;
+        for (flag, newest, previous) in [
+            (QS_POSTMSG, post, seen.post), (QS_PAINT, paint, seen.paint), (QS_SENDMSG, u64::from(send), u64::from(seen.send)),
+        ] {
+            if newest != 0 { current |= flag; }
+            if newest > previous { added |= flag; }
+        }
+        if let Some(due) = timer {
+            current |= QS_TIMER;
+            if seen.time.is_none_or(|time| due > time) { added |= QS_TIMER; }
+        }
+        seen.post = seen.post.max(post);
+        seen.paint = seen.paint.max(paint);
+        seen.send = seen.send.max(send);
+        seen.time = Some(now);
+        Ok((current << 16) | added)
+    }
+
     pub fn timer_wait(&self, handle: u32, now: u64, in_window: impl Fn(u32, u32) -> bool) -> Result<u32, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         let deadline = queue.selection.and_then(|selection| self.next_timer(queue, selection, in_window));
@@ -631,6 +673,35 @@ mod tests {
         assert_eq!(queues.read(queue, &mut reply, 0, [0; 2], |_, _| false), Ok(4));
         assert_eq!(u32::from_le_bytes(reply), queue);
         queue
+    }
+
+    #[test]
+    fn queue_status_observes_each_source_without_consuming_messages() {
+        let mut queues = Queues::new();
+        let queue = bound(&mut queues, 1, 1, 2);
+        let other = bound(&mut queues, 1, 2, 1);
+        let belongs = |_, _| true;
+        let mut bytes = [0; MESSAGE_BYTES];
+        queues.start_timer(queue, 0, 10, 55, 0).unwrap();
+        queues.post(&post(queue, WM_PAINT, 0, 0), None, 0, 0, 0).unwrap();
+        queues.post(&post(other, WM_TIMER, 0, 0), None, 0, 0, 0).unwrap();
+
+        let flags = QS_POSTMSG | QS_PAINT | QS_SENDMSG | QS_TIMER;
+        assert_eq!(queues.queue_status(queue, 55_000, 2, 3), Ok((flags << 16) | flags));
+        assert_eq!(queues.queue_status(queue, 110_000, 2, 3), Ok(flags << 16));
+
+        queues.request(queue, &select(0, 0, WAIT), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut bytes, 110_000, [0; 2], belongs), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(bytes).id, u32::from(WM_PAINT));
+
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut bytes, 110_000, [0; 2], belongs), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.read(queue, &mut bytes, 110_000, [0; 2], belongs), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(bytes).id, u32::from(WM_TIMER));
+
+        assert_eq!(queues.queue_status(queue, 165_000, 1, 2), Ok(((flags ^ QS_POSTMSG) << 16) | QS_TIMER));
+        assert_eq!(queues.queue_status(other, 165_000, 0, 0), Ok((QS_POSTMSG << 16) | QS_POSTMSG));
+        assert_eq!(queues.queue_status(queue, 165_000, 0, 0), Ok(QS_TIMER << 16));
     }
 
     #[test]

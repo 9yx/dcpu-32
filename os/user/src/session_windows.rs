@@ -74,6 +74,7 @@ struct PmWindow {
     bounds: [i32; 4],
     visible: bool,
     damage: Option<[i32; 4]>,
+    paint_generation: u64,
 }
 
 #[derive(Default)]
@@ -224,6 +225,7 @@ pub(crate) struct SessionWindows {
     pm_root_enabled: [bool; 2],
     pm_root_visible: [bool; 2],
     pm_focus: u32,
+    pm_paint_generation: u64,
     pm_focus_change: Option<PmFocusChange>,
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
     pm_enumerations: [Option<PmEnumeration>; PM_ENUMERATIONS],
@@ -244,7 +246,7 @@ impl SessionWindows {
     pub(crate) const fn new() -> Self {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
-            pm_focus: 0, pm_focus_change: None,
+            pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
             pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
             stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
@@ -283,7 +285,8 @@ impl SessionWindows {
         let id = self.reserve(process)?;
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
-            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, damage: None });
+            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false,
+                damage: None, paint_generation: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
         self.pm_classes[slot][..class.len()].copy_from_slice(class);
@@ -761,17 +764,23 @@ impl SessionWindows {
         let client = [0, 0, width, height];
         window.damage = window.damage.and_then(|damage| pm_clip(damage, client));
         if visible && redraw && (resized || moved_root_window || !old.visible || behind != 0) {
-            window.damage = pm_clip(client, client);
+            if let Some(bounds) = pm_clip(client, client) {
+                self.invalidate_pm_window(hwnd, bounds)?;
+            }
         }
         if redraw {
-            let new = *window;
-            self.pm_invalidate_exposure(hwnd, old, new)?;
+            self.pm_invalidate_exposure(hwnd, old, self.pm_window(hwnd).unwrap())?;
         }
         Ok(())
     }
 
     fn invalidate_pm_window(&mut self, hwnd: u32, rect: [i32; 4]) -> Result<(), u32> {
-        let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
+        let window = self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap();
+        if window.damage.is_none() {
+            self.pm_paint_generation = self.pm_paint_generation.saturating_add(1);
+            window.paint_generation = self.pm_paint_generation;
+        }
         window.damage = Some(window.damage.map_or(rect, |old| pm_union(old, rect)));
         Ok(())
     }
@@ -824,14 +833,23 @@ impl SessionWindows {
         Ok(self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage.take())
     }
 
-    pub(crate) fn pm_paint(&self, queue: u32, ancestor: u32) -> Option<u32> {
-        self.windows.iter().flatten().filter_map(|window| {
+    fn pm_damaged_windows(&self, queue: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.windows.iter().flatten().filter_map(move |window| {
             let hwnd = window.id | PM_HWND;
             let pm = window.pm?;
-            (pm.queue == queue && pm.damage.is_some() && self.pm_in_subtree(1, hwnd)
-                && (ancestor == 0 || self.pm_in_subtree(ancestor, hwnd)) && self.pm_visible(hwnd))
-                .then_some(hwnd)
-        }).next()
+            (pm.queue == queue && pm.damage.is_some() && self.pm_in_subtree(1, hwnd) && self.pm_visible(hwnd))
+                .then_some((hwnd, pm.paint_generation))
+        })
+    }
+
+    pub(crate) fn pm_paint(&self, queue: u32, ancestor: u32) -> Option<u32> {
+        self.pm_damaged_windows(queue).find_map(|(hwnd, _)| {
+            (ancestor == 0 || self.pm_in_subtree(ancestor, hwnd)).then_some(hwnd)
+        })
+    }
+
+    pub(crate) fn pending_pm_paint(&self, queue: u32) -> u64 {
+        self.pm_damaged_windows(queue).map(|(_, generation)| generation).max().unwrap_or_default()
     }
 
     pub(crate) fn pm_in_subtree(&self, ancestor: u32, mut hwnd: u32) -> bool {
@@ -1945,6 +1963,27 @@ mod tests {
         assert_eq!(windows.pm_focus(), 0);
         windows.reset_process(10);
         assert_eq!(windows.begin_pm_focus(11, 22, 0), Ok(0));
+    }
+
+    #[test]
+    fn pending_pm_paint_changes_generation_when_a_window_becomes_dirty_again() {
+        let mut windows = SessionWindows::new();
+        let first = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let second = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        windows.position_pm(first, [0, 0, 20, 20], true, true, 0).unwrap();
+        let initial = windows.pending_pm_paint(20);
+        assert!(initial > 0);
+        windows.invalidate_pm(first, None, false).unwrap();
+        assert_eq!(windows.pending_pm_paint(20), initial);
+        windows.position_pm(second, [20, 0, 20, 20], true, true, 0).unwrap();
+        let next = windows.pending_pm_paint(20);
+        assert!(next > initial);
+        windows.validate_pm(second, false).unwrap();
+        assert_eq!(windows.pending_pm_paint(20), initial);
+        windows.validate_pm(first, false).unwrap();
+        assert_eq!(windows.pending_pm_paint(20), 0);
+        windows.invalidate_pm(first, None, false).unwrap();
+        assert!(windows.pending_pm_paint(20) > next);
     }
 
     #[test]

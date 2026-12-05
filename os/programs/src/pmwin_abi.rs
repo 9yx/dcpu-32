@@ -59,6 +59,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_pointer_pos: window::set_pointer_pos,
     query_pointer_pos: window::query_pointer_pos,
     get_current_time,
+    in_send_message,
+    query_queue_status: window::query_queue_status,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -177,12 +179,15 @@ fn await_send(thread: &mut Thread<'_>, queue: (u32, i32), call: i32) -> Result<u
     }
 }
 
+extern "C" fn in_send_message(thread: &Thread<'_>, _anchor: u32) -> u32 {
+    u32::from(thread.in_send_message())
+}
+
 fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
     let [token, hwnd, id, first, second] = bytes.as_chunks::<4>().0 else { unreachable!() };
     let hwnd = u32::from_le_bytes(*hwnd);
-    let result = thread.window_proc(hwnd).map_or(0, |proc| {
-        proc(thread, hwnd, u32::from_le_bytes(*id), u32::from_le_bytes(*first) as usize, u32::from_le_bytes(*second) as usize)
-    });
+    let result = thread.dispatch_sent(hwnd, u32::from_le_bytes(*id), u32::from_le_bytes(*first) as usize,
+        u32::from_le_bytes(*second) as usize);
     if window::queue_descriptor(thread) == Some(queue) {
         let _ = write_record(queue.1, &wire::sent_reply(u32::from_le_bytes(*token), result as u32));
     }
