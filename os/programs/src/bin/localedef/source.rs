@@ -1,7 +1,7 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::{borrow::Cow, vec::Vec};
-use super::{charmap_file::{Symbols, numeric_escape, symbolic_prefix}, collate_source, ctype_source, failure::Failure};
+use super::{c_escape, charmap_file::{Symbols, numeric_escape, symbolic_prefix}, collate_source, ctype_source, failure::Failure};
 use dcpu32_user::{EINVAL, encoding::conversion::{Converter, LocaleCodeset}, ffi::InstalledLocaleRecord};
 use core::{mem::MaybeUninit, ops::RangeInclusive};
 use dcpu32_user::locale_data::{
@@ -210,6 +210,11 @@ fn section<'a>(
                 return Err(Failure::Invalid(b"duplicate locale category keyword"));
             }
             let count = TIME_KEYWORDS[index].1;
+            let characters = if matches!(key, b"d_t_fmt" | b"d_fmt" | b"t_fmt") {
+                SourceCharacters { control_escapes: true, ..characters }
+            } else {
+                characters
+            };
             time_fields[index] = Some(quoted_list(tail, escape, comment, count..=count, characters)?);
             continue;
         }
@@ -442,11 +447,12 @@ pub(super) fn named_character(name: &[u8], symbols: Option<&Symbols>) -> Option<
 pub(super) struct SourceCharacters<'a> {
     symbols: Option<&'a Symbols>,
     decoder: Converter,
+    control_escapes: bool,
 }
 
 impl<'a> SourceCharacters<'a> {
     pub(super) fn new(symbols: Option<&'a Symbols>, codeset: LocaleCodeset) -> Self {
-        Self { symbols, decoder: Converter::new(b"UTF-8", codeset.name()).unwrap() }
+        Self { symbols, decoder: Converter::new(b"UTF-8", codeset.name()).unwrap(), control_escapes: false }
     }
 
     pub(super) fn numeric<'text>(
@@ -508,6 +514,8 @@ pub(super) fn quoted_symbols<'a>(
                 let mut utf8 = [0; 4];
                 result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
                 tail = rest;
+            } else if characters.control_escapes && matches!(tail.first(), Some(b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v')) {
+                result.push(c_escape::byte(&mut tail)?);
             } else {
                 let (&literal, rest) = tail.split_first().ok_or(b"unfinished escape".as_slice())?;
                 tail = rest;

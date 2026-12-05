@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
+#[path = "common/c_escape.rs"]
+mod c_escape;
 #[path = "localedef/charmap.rs"]
 mod charmap_file;
 #[path = "localedef/collate_source.rs"]

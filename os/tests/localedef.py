@@ -84,6 +84,8 @@ localedef -i /money /tmp/custom
 LOCPATH=/tmp LC_MONETARY=custom LC_NUMERIC=custom locale -k currency_symbol mon_decimal_point mon_grouping n_sign_posn int_frac_digits decimal_point
 if localedef -i /money-invalid /tmp/custom; then exit 92; fi
 LOCPATH=/tmp LC_MONETARY=custom locale -k currency_symbol
+localedef -i /calendar-escapes /tmp/custom
+LOCPATH=/tmp LC_TIME=custom date -u '+%c'
 localedef -i /calendar /tmp/custom
 LOCPATH=/tmp LC_TIME=custom locale -k abday d_fmt t_fmt alt_digits
 LOCPATH=/tmp LC_TIME=custom date -u '+%c'
@@ -330,6 +332,9 @@ int_frac_digits=3
 n_sign_posn=4
 localedef: /money-invalid: invalid monetary setting
 currency_symbol="T$"
+LC_TIME
+date=2024/01/02
+time=03\t04
 LC_TIME
 abday="Sun;Mon;M\xc3\xa1r;Wed;Thu;Fri;Sat"
 d_fmt="%d %B %Y"
@@ -686,6 +691,8 @@ echo ifs-characters-ok
                      b'mon_decimal_point ":"\nmon_thousands_sep "."\nmon_grouping 3;-1\n'
                      b'negative_sign "~"\nfrac_digits 2\nint_frac_digits 3\nn_sign_posn 4\nEND LC_MONETARY\n')
         add("money-invalid", b'LC_MONETARY\nn_sign_posn 5\nEND LC_MONETARY\n')
+        add("calendar-escapes", b'escape_char /\nLC_TIME\nd_t_fmt "date=%x/ntime=%X"\n'
+                                b'd_fmt "%Y//%m//%d"\nt_fmt "%H/t%M"\nEND LC_TIME\n')
         add("calendar", b'escape_char /\nLC_TIME\nabday "Sun";"Mon";"M<U00E1>r";/\n'
                         b'  "Wed";"Thu";"Fri";"Sat"\nd_t_fmt "Calendrier %a %x %X"\n'
                         b'd_fmt "%d %B %Y"\nt_fmt "%Hh%M"\n'
