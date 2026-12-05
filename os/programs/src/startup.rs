@@ -76,6 +76,10 @@ macro_rules! entry {
             let Some(startup) = (unsafe { $crate::startup::Startup::new(block) }) else {
                 dcpu32_user::exit(126);
             };
+            if let Some(block) = unsafe { block.as_ref() } {
+                // Rust entry points share libc's process environment with C callers.
+                unsafe { dcpu32_user::ffi::environ = block.envp.cast_mut().cast() };
+            }
             dcpu32_user::exit($run(&startup))
         }
 

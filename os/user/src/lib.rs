@@ -23,6 +23,7 @@ mod atfork;
 pub mod block;
 pub mod calendar;
 pub mod message_catalog;
+pub mod locale_data;
 pub mod config;
 mod credentials;
 mod descriptors;

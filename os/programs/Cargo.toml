@@ -235,6 +235,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "localedef"
+test = false
+bench = false
+
+[[bin]]
 name = "sync"
 test = false
 bench = false

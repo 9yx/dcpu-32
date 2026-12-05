@@ -1,0 +1,83 @@
+"""Compile, replace, and load guest LC_MESSAGES records through POSIX files."""
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, direct, ninep, binaries = sys.argv[1:]
+bins = Path(binaries)
+
+script = b"""set -e
+localedef -i /responses /tmp/custom
+LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
+if localedef -i /invalid /tmp/custom; then exit 90; fi
+LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
+localedef /tmp/custom </replacement
+LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
+localedef -f CP1251 -i /cyrillic /tmp/legacy
+LOCPATH=/tmp LC_MESSAGES=legacy LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
+LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
+if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
+LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
+echo localedef-ok
+"""
+expected = b"""$ sh /checks
+decimal_point="."
+yesexpr="^[sS]"
+noexpr="^[nN]"
+localedef: /invalid: invalid or unrepresentable response expression
+yesexpr="^[sS]"
+noexpr="^[nN]"
+yesexpr="^[yY]"
+noexpr="^[nN]"
+yesexpr="^[\xc4\xe4]"
+noexpr="^[\xcd\xed]"
+yesexpr="^[oO]"
+noexpr="^[nN]"
+locale: LC_MESSAGES: unsupported locale
+yesexpr="^[yY]"
+noexpr="^[nN]"
+localedef-ok
+$ exit 0
+console: stopped
+"""
+
+with TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    volume = directory / "locale.ustar"
+    events = directory / "uart.events"
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit 0\n"))
+    with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as tar:
+        def add(name, data, mode=0o644):
+            entry = tarfile.TarInfo(name)
+            entry.mode = mode
+            entry.size = len(data)
+            tar.addfile(entry, BytesIO(data))
+
+        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt"):
+            entry = tarfile.TarInfo(folder)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            tar.addfile(entry)
+        for binary in ("sh", "localedef", "locale", "echo"):
+            add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
+        add("checks", script)
+        add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
+                         b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
+        add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
+        add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
+        add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
+
+    for image in (direct, ninep):
+        result = subprocess.run(
+            [emulator, "run", image, "280000000", "--ram-mib", "16",
+             "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
+        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+print("localedef installed and reloaded LC_MESSAGES in both boot profiles")
