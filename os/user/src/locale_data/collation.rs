@@ -3,18 +3,22 @@
 use core::{cmp::Ordering, ffi::CStr, mem::MaybeUninit};
 use super::{LocaleCodeset, RECORD_MAX, write_parts};
 
+mod ranges;
 mod reverse;
+pub use ranges::{RangeWeights, encoded_ordinal, max_encoded_ordinal};
 
 pub const COLLATE_CATEGORY: &[u8] = b"LC_COLLATE";
 pub const MAX_LEVELS: usize = 8;
 pub const BACKWARD: u8 = 1;
 pub const POSITION: u8 = 2;
 pub const MAX_RANK: u16 = (RECORD_MAX / 4) as u16;
+pub const RANK_SHIFT: u32 = 21;
 pub const EXPANSION: u16 = 1 << 14;
 pub const UNIQUE: u16 = 1 << 15;
 const MAGIC: &[u8] = b"DCPU32-LOCALE\x01L";
 const WITH_CONTRACTIONS: &[u8] = b"DCPU32-LOCALE\x02L";
 const WITH_EXPANSIONS: &[u8] = b"DCPU32-LOCALE\x03L";
+const WITH_RANGES: &[u8] = b"DCPU32-LOCALE\x04L";
 const INVALID: u32 = 0x11_0000;
 const KEY_BASE: u32 = 254;
 
@@ -24,6 +28,7 @@ pub struct CollationRecord<'a> {
     flags: &'a [u8],
     undefined: &'a [u8],
     entries: &'a [u8],
+    ranges: &'a [u8],
     contraction_offsets: &'a [u8],
     contractions: &'a [u8],
     expansions: &'a [u8],
@@ -31,8 +36,10 @@ pub struct CollationRecord<'a> {
 
 pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
     if record.len() > RECORD_MAX { return None; }
-    let has_expansions = record.starts_with(WITH_EXPANSIONS);
-    let version = if has_expansions {
+    let has_ranges = record.starts_with(WITH_RANGES);
+    let version = if has_ranges {
+        WITH_RANGES
+    } else if record.starts_with(WITH_EXPANSIONS) {
         WITH_EXPANSIONS
     } else if record.starts_with(WITH_CONTRACTIONS) {
         WITH_CONTRACTIONS
@@ -47,23 +54,42 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
     if count > MAX_LEVELS { return None; }
     let (flags, tail) = tail.split_at_checked(count)?;
     let (undefined, tail) = tail.split_at_checked(count * 2)?;
-    let (expansions, tail) = if has_expansions {
+    let (ranges, tail) = if has_ranges {
         let (size, tail) = tail.split_at_checked(2)?;
         let size = usize::from(weight(size));
         if size == 0 { return None; }
-        tail.split_at_checked(size * 2)?
+        tail.split_at_checked(size * (8 + count * 2))?
+    } else {
+        (&[][..], tail)
+    };
+    let word_size = if has_ranges { 4 } else { 2 };
+    let (expansions, tail) = if has_ranges || version == WITH_EXPANSIONS {
+        let (size, tail) = tail.split_at_checked(2)?;
+        let size = usize::from(weight(size));
+        if !has_ranges && size == 0 { return None; }
+        tail.split_at_checked(size * word_size)?
     } else {
         (&[][..], tail)
     };
     // Mark valid offsets so directory entries cannot refer inside a sequence.
     let mut starts = [0u32; RECORD_MAX / 64];
     let mut index = 0;
-    while index < expansions.len() / 2 {
-        let (size, data) = expansions[index * 2..].split_at_checked(2)?;
-        let size = usize::from(weight(size));
-        if size < 2 || data.get(..size * 2)?.chunks_exact(2)
-            .any(|bytes| !(1..=MAX_RANK).contains(&weight(bytes)))
-        {
+    while index < expansions.len() / word_size {
+        let (size, data) = expansions[index * word_size..].split_at_checked(word_size)?;
+        let size = if has_ranges { scalar(size) } else { u32::from(weight(size)) };
+        // A wide sequence can also carry a single reference to a range member.
+        let size = usize::try_from(size).ok()?;
+        if size < if has_ranges { 1 } else { 2 } { return None; }
+        let length = size.checked_mul(word_size)?;
+        if data.get(..length)?.chunks_exact(word_size).any(|bytes| {
+            if has_ranges {
+                let value = scalar(bytes);
+                !(1..=u32::from(MAX_RANK)).contains(&(value >> RANK_SHIFT))
+                    || (value & ((1 << RANK_SHIFT) - 1)) > max_encoded_ordinal(codeset)
+            } else {
+                !(1..=MAX_RANK).contains(&weight(bytes))
+            }
+        }) {
             return None;
         }
         starts[index / 32] |= 1 << (index % 32);
@@ -79,29 +105,41 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
         let (counts, tail) = tail.split_at_checked(4)?;
         let (entries, tail) = tail.split_at_checked(usize::from(weight(counts)) * stride)?;
         let (offsets, contractions) = tail.split_at_checked(usize::from(weight(&counts[2..])) * 2)?;
-        if !has_expansions && offsets.is_empty() { return None; }
+        if version == WITH_CONTRACTIONS && offsets.is_empty() { return None; }
         (entries, offsets, contractions)
     } else {
         (tail, &[][..], &[][..])
     };
+    let valid_dynamic_weight = |value: u16| {
+        if value & UNIQUE != 0 {
+            (1..=MAX_RANK).contains(&(value & !UNIQUE))
+        } else {
+            valid_weight(value)
+        }
+    };
     if flags.iter().any(|flag| flag & !(BACKWARD | POSITION) != 0)
-        || entries.len() % stride != 0 || count == 0 && (!entries.is_empty() || has_expansions || version != MAGIC)
-        || undefined.chunks_exact(2).any(|bytes| {
-            let value = weight(bytes);
-            if value & UNIQUE != 0 {
-                !(1..=MAX_RANK).contains(&(value & !UNIQUE))
-            } else {
-                !valid_weight(value)
-            }
-        })
+        || entries.len() % stride != 0 || count == 0 && (!entries.is_empty() || version != MAGIC)
+        || undefined.chunks_exact(2).any(|bytes| !valid_dynamic_weight(weight(bytes)))
     {
         return None;
+    }
+    let mut previous_end = 0;
+    for row in ranges.chunks_exact(8 + count * 2) {
+        let start = scalar(row);
+        let end = scalar(&row[4..]);
+        if start < previous_end || start >= end || end > max_encoded_ordinal(codeset)
+            || row[8..].chunks_exact(2).any(|bytes| !valid_dynamic_weight(weight(bytes)))
+        {
+            return None;
+        }
+        previous_end = end;
     }
     let mut previous = None;
     for row in entries.chunks_exact(stride) {
         let scalar = scalar(row);
         let ch = char::from_u32(scalar)?;
         if previous.is_some_and(|last| last >= scalar) || !codeset.represents(ch.encode_utf8(&mut [0; 4]))
+            || (!ranges.is_empty() && ranges::find(ranges, count, encoded_ordinal(codeset, ch)?).is_some())
             || row[4..].chunks_exact(2).any(|bytes| !valid_weight(weight(bytes)))
         {
             return None;
@@ -123,17 +161,19 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
         end += 2 + text.len() + weights.len();
     }
     if end != contractions.len() { return None; }
-    Some(CollationRecord { codeset, flags, undefined, entries, contraction_offsets, contractions, expansions })
+    Some(CollationRecord { codeset, flags, undefined, entries, ranges, contraction_offsets, contractions, expansions })
 }
 
 pub fn write_record<'a, 'text>(
     codeset: LocaleCodeset, flags: &[u8], undefined: &[u16],
     rows: impl ExactSizeIterator<Item = (char, [u16; MAX_LEVELS])>,
     contractions: impl ExactSizeIterator<Item = (&'text str, [u16; MAX_LEVELS])>,
-    expansions: &[u16], output: &'a mut [u8],
+    expansions: &[u32], ranges: &[RangeWeights], output: &'a mut [u8],
 ) -> Option<&'a [u8]> {
     if flags.len() > MAX_LEVELS || flags.len() != undefined.len() { return None; }
-    let magic = if !expansions.is_empty() {
+    let magic = if !ranges.is_empty() {
+        WITH_RANGES
+    } else if !expansions.is_empty() {
         WITH_EXPANSIONS
     } else if contractions.len() != 0 {
         WITH_CONTRACTIONS
@@ -145,12 +185,38 @@ pub fn write_record<'a, 'text>(
         output.get_mut(length..length + 2)?.copy_from_slice(&value.to_le_bytes());
         length += 2;
     }
-    if !expansions.is_empty() {
+    if !ranges.is_empty() {
+        let count = u16::try_from(ranges.len()).ok()?.to_le_bytes();
+        length += write_parts(output.get_mut(length..)?, &[&count])?.len();
+        for range in ranges {
+            let start = range.start.to_le_bytes();
+            let end = range.end.to_le_bytes();
+            length += write_parts(output.get_mut(length..)?, &[&start, &end])?.len();
+            for rank in &range.weights[..flags.len()] {
+                length += write_parts(output.get_mut(length..)?, &[&rank.to_le_bytes()])?.len();
+            }
+        }
+    }
+    if !ranges.is_empty() || !expansions.is_empty() {
         let count = u16::try_from(expansions.len()).ok()?.to_le_bytes();
         length += write_parts(output.get_mut(length..)?, &[&count])?.len();
-        for value in expansions {
-            output.get_mut(length..length + 2)?.copy_from_slice(&value.to_le_bytes());
-            length += 2;
+        if ranges.is_empty() {
+            let mut sequences = expansions;
+            while let Some((&count, tail)) = sequences.split_first() {
+                let size = u16::try_from(count).ok()?.to_le_bytes();
+                length += write_parts(output.get_mut(length..)?, &[&size])?.len();
+                let (ranks, rest) = tail.split_at_checked(usize::try_from(count).ok()?)?;
+                for &rank in ranks {
+                    if rank & ((1 << RANK_SHIFT) - 1) != 0 { return None; }
+                    let word = (rank >> RANK_SHIFT) as u16;
+                    length += write_parts(output.get_mut(length..)?, &[&word.to_le_bytes()])?.len();
+                }
+                sequences = rest;
+            }
+        } else {
+            for rank in expansions {
+                length += write_parts(output.get_mut(length..)?, &[&rank.to_le_bytes()])?.len();
+            }
         }
     }
     if magic != MAGIC {
@@ -203,6 +269,7 @@ fn contraction(bytes: &[u8], levels: usize) -> Option<(&str, &[u8])> {
 enum Weights<'a> {
     One(u32),
     Many(&'a [u8]),
+    Wide(&'a [u8]),
 }
 
 impl Iterator for Weights<'_> {
@@ -217,7 +284,12 @@ impl Iterator for Weights<'_> {
             Self::Many(bytes) => {
                 let (rank, tail) = bytes.split_at_checked(2)?;
                 *bytes = tail;
-                Some(u32::from(weight(rank)) << 21)
+                Some(u32::from(weight(rank)) << RANK_SHIFT)
+            }
+            Self::Wide(bytes) => {
+                let (rank, tail) = bytes.split_at_checked(4)?;
+                *bytes = tail;
+                Some(scalar(rank))
             }
         }
     }
@@ -226,12 +298,28 @@ impl Iterator for Weights<'_> {
 impl<'a> CollationRecord<'a> {
     fn weights(self, raw: u16) -> Weights<'a> {
         if raw & EXPANSION == 0 {
-            return Weights::One(u32::from(raw) << 21);
+            return Weights::One(u32::from(raw) << RANK_SHIFT);
         }
-        let index = usize::from(raw & !EXPANSION) * 2;
-        let size = usize::from(weight(&self.expansions[index..])) * 2;
-        Weights::Many(&self.expansions[index + 2..][..size])
+        let index = usize::from(raw & !EXPANSION);
+        if self.ranges.is_empty() {
+            let bytes = &self.expansions[index * 2..];
+            let size = usize::from(weight(bytes)) * 2;
+            Weights::Many(&bytes[2..][..size])
+        } else {
+            let bytes = &self.expansions[index * 4..];
+            let size = scalar(bytes) as usize * 4;
+            Weights::Wide(&bytes[4..][..size])
+        }
     }
+
+    fn dynamic_weights(self, raw: u16, ordinal: u32) -> Weights<'a> {
+        if raw & UNIQUE == 0 {
+            self.weights(raw)
+        } else {
+            Weights::One((u32::from(raw & !UNIQUE) << RANK_SHIFT) | ordinal)
+        }
+    }
+
 
     fn contraction_at(self, index: usize) -> (&'a str, &'a [u8]) {
         let offset = usize::from(weight(&self.contraction_offsets[index * 2..]));
@@ -288,16 +376,18 @@ impl<'a> CollationRecord<'a> {
                 Ordering::Equal => return self.weights(weight(&row[4 + level * 2..])),
             }
         }
-        let raw = weight(&self.undefined[level * 2..]);
-        if raw & UNIQUE == 0 { return self.weights(raw); }
-        let rank = u32::from(raw & !UNIQUE) << 21;
-        let ordinal = if self.codeset.name() == b"UTF-8" {
-            character
-        } else {
-            char::from_u32(character).and_then(|ch| self.codeset.charmap().encode_byte(ch))
-                .map_or(character + 256, u32::from)
-        };
-        Weights::One(rank | ordinal)
+        let fallback = weight(&self.undefined[level * 2..]);
+        if self.ranges.is_empty() && fallback & UNIQUE == 0 {
+            return self.weights(fallback);
+        }
+        let ordinal = char::from_u32(character).and_then(|ch| encoded_ordinal(self.codeset, ch));
+        if let Some(ordinal) = ordinal {
+            if let Some(row) = ranges::find(self.ranges, self.flags.len(), ordinal) {
+                return self.dynamic_weights(weight(&row[level * 2..]), ordinal);
+            }
+        }
+        let invalid = if self.codeset.name() == b"UTF-8" { character } else { character + 256 };
+        self.dynamic_weights(fallback, ordinal.unwrap_or(invalid))
     }
 
     fn ranks<I: DoubleEndedIterator<Item = u32> + Clone>(
@@ -463,7 +553,7 @@ mod tests {
         let record = write_record(
             LocaleCodeset::named(b"UTF-8").unwrap(), &[0, BACKWARD | POSITION], &[5, 5 | UNIQUE],
             [('-', weights(0, 0)), ('a', weights(1, 2)), ('b', weights(2, 4)), ('ä', weights(1, 3))].into_iter(),
-            core::iter::empty(), &[], &mut bytes,
+            core::iter::empty(), &[], &[], &mut bytes,
         ).and_then(read_record).unwrap();
 
         let key = |input: &[u8]| {
@@ -505,7 +595,7 @@ mod tests {
         let record = write_record(
             LocaleCodeset::named(b"UTF-8").unwrap(), &[BACKWARD], &[6],
             [('a', weights(1)), ('ç', weights(5))].into_iter(),
-            [("aa", weights(4)), ("aaa", weights(3)), ("ça", weights(2))].into_iter(), &[], &mut bytes,
+            [("aa", weights(4)), ("aaa", weights(3)), ("ça", weights(2))].into_iter(), &[], &[], &mut bytes,
         ).and_then(read_record).unwrap();
 
         // "aaaa" is segmented as "aaa", "a" before the backward level starts.
@@ -530,7 +620,7 @@ mod tests {
         for text in [["ab", "aa"], ["ab", "ab"], ["ab", "z"]] {
             assert!(write_record(
                 codeset, &[0], &[1], core::iter::empty(),
-                text.into_iter().map(|sequence| (sequence, [1; MAX_LEVELS])), &[], &mut bytes,
+                text.into_iter().map(|sequence| (sequence, [1; MAX_LEVELS])), &[], &[], &mut bytes,
             ).is_none());
         }
     }
@@ -546,7 +636,7 @@ mod tests {
             let record = write_record(
                 codeset, &[flags], &[0],
                 [('a', weights(1)), ('b', weights(2)), ('x', weights(EXPANSION))].into_iter(),
-                [("cx", weights(EXPANSION))].into_iter(), &[2, 1, 2], &mut bytes,
+                [("cx", weights(EXPANSION))].into_iter(), &[2, 1 << RANK_SHIFT, 2 << RANK_SHIFT], &[], &mut bytes,
             ).and_then(read_record).unwrap();
 
             assert_eq!(record.compare_bytes(b"x", equal.as_bytes()), expected);
@@ -578,18 +668,72 @@ mod tests {
     fn expansion_offsets_must_point_to_complete_sequences() {
         let codeset = LocaleCodeset::named(b"UTF-8").unwrap();
         let mut bytes = [0; RECORD_MAX];
-        for (offset, ranks) in [(EXPANSION | 1, [2, 1, 2]), (EXPANSION, [2, 0, 2]), (EXPANSION, [3, 1, 2])] {
+        for (offset, ranks) in [(EXPANSION | 1, [2, 1 << RANK_SHIFT, 2 << RANK_SHIFT]),
+                                (EXPANSION, [2, 0, 2 << RANK_SHIFT]),
+                                (EXPANSION, [3, 1 << RANK_SHIFT, 2 << RANK_SHIFT])] {
             assert!(write_record(
-                codeset, &[0], &[offset], core::iter::empty(), core::iter::empty(), &ranks, &mut bytes,
+                codeset, &[0], &[offset], core::iter::empty(), core::iter::empty(), &ranks, &[], &mut bytes,
             ).is_none());
         }
+    }
+
+    #[test]
+    fn large_unicode_ranges_and_references_share_the_same_weights() {
+        let codeset = LocaleCodeset::UTF8;
+        let mut bytes = [0; RECORD_MAX];
+        let weights = |rank| [rank, 0, 0, 0, 0, 0, 0, 0];
+        let implicit = (2 << RANK_SHIFT) | 0x2000;
+        let ranges = [RangeWeights { start: 0x81, end: 0x10ffff, weights: weights(2 | UNIQUE) }];
+        let record_bytes = write_record(
+            codeset, &[0], &[5],
+            [('x', weights(EXPANSION)), ('y', weights(EXPANSION | 2)),
+             ('\u{80}', weights(1)), ('\u{10ffff}', weights(4))].into_iter(),
+            core::iter::empty(), &[1, implicit, 2, implicit, 4 << RANK_SHIFT], &ranges, &mut bytes,
+        ).unwrap();
+        assert!(record_bytes.len() < 128);
+        let record = read_record(record_bytes).unwrap();
+        for (left, right, order) in [
+            ("\u{80}", "\u{81}", Ordering::Less),
+            ("\u{81}", "\u{10fffe}", Ordering::Less),
+            ("\u{10fffe}", "\u{10ffff}", Ordering::Less),
+            ("x", "\u{2000}", Ordering::Equal),
+            ("y", "\u{2000}\u{10ffff}", Ordering::Equal),
+        ] {
+            let wide = |text: &str| text.chars().map(|ch| ch as i32).collect::<std::vec::Vec<_>>();
+            let key = |input: &str| {
+                let mut out = [MaybeUninit::uninit(); 32];
+                let length = record.byte_key(input.as_bytes(), &mut out);
+                out[..length].iter().map(|byte| unsafe { byte.assume_init() }).collect::<std::vec::Vec<_>>()
+            };
+            assert_eq!(record.compare_bytes(left.as_bytes(), right.as_bytes()), order);
+            assert_eq!(record.compare_wide(&wide(left), &wide(right)), order);
+            assert_eq!(key(left).cmp(&key(right)), order);
+        }
+    }
+
+    #[test]
+    fn legacy_ranges_follow_encoded_order_and_reject_duplicate_members() {
+        let codeset = LocaleCodeset::named(b"CP1251").unwrap();
+        let weights = |rank| [rank, 0, 0, 0, 0, 0, 0, 0];
+        let ranges = [RangeWeights { start: 0xb9, end: 0xc0, weights: weights(2 | UNIQUE) }];
+        let mut bytes = [0; RECORD_MAX];
+        let record = write_record(
+            codeset, &[0], &[0], [('А', weights(3)), ('ё', weights(1))].into_iter(),
+            core::iter::empty(), &[], &ranges, &mut bytes,
+        ).and_then(read_record).unwrap();
+        assert_eq!(record.compare_bytes(b"\xb9", b"\xba"), Ordering::Less);
+        assert_eq!(record.compare_wide(&['№' as i32], &['є' as i32]), Ordering::Less);
+        assert!(write_record(
+            codeset, &[0], &[0], [('№', weights(1))].into_iter(),
+            core::iter::empty(), &[], &ranges, &mut bytes,
+        ).is_none());
     }
 
     #[test]
     fn invalid_weight_cannot_wrap_into_another_rank() {
         let mut bytes = [0; RECORD_MAX];
         assert!(write_record(
-            LocaleCodeset::named(b"UTF-8").unwrap(), &[0], &[MAX_RANK + 1], core::iter::empty(), core::iter::empty(), &[], &mut bytes,
+            LocaleCodeset::named(b"UTF-8").unwrap(), &[0], &[MAX_RANK + 1], core::iter::empty(), core::iter::empty(), &[], &[], &mut bytes,
         ).is_none());
     }
 }

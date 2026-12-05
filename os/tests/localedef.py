@@ -20,6 +20,10 @@ LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
 localedef -i /collation-expansion-position /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /expansion-words
+localedef -i /collation-range /tmp/custom
+if localedef -i /collation-range-invalid /tmp/custom; then exit 115; fi
+LOCPATH=/tmp LC_COLLATE=custom sort -C /range-equivalence
+LOCPATH=/tmp LC_COLLATE=custom sort /range-words
 localedef -f CP1251 -i /collation-cp1251 /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-cp1251-words
 localedef -i /collation-copy /tmp/custom
@@ -110,7 +114,18 @@ b
 ab
 #;
 y
+localedef: /collation-range-invalid: LC_COLLATE range endpoints are out of encoded order
+A
+B
+C
+D
+F
+S
+\xf4\x8f\xbf\xbe
 \xff
+\xb8
+\xb9
+\xba
 \xc0
 A
 a
@@ -229,8 +244,13 @@ with TemporaryDirectory() as temporary:
         add("expansion-equivalence-a", b"ba\nx\n")
         add("expansion-equivalence-b", b"x\nba\n")
         add("expansion-words", b"y\nab\nx\nba\na\n#;\nb\n")
-        add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0410>\norder_end\nEND LC_COLLATE\n")
-        add("collation-cp1251-words", b"\xc0\n\xff\n")
+        add("collation-range", b'LC_COLLATE\norder_start\n...\n<C>\n... ...\n<F>\n'
+            b'<Q> <D>\n<R> "<D><E>"\n...\norder_end\nEND LC_COLLATE\n')
+        add("collation-range-invalid", b"LC_COLLATE\norder_start\n<D>\n...\n<C>\norder_end\nEND LC_COLLATE\n")
+        add("range-equivalence", b"D\nQ\nD\nDE\nR\nDE\n")
+        add("range-words", b"\xf4\x8f\xbf\xbe\nF\nA\nD\nC\nB\nS\n")
+        add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0451>\n...\n<U0410>\norder_end\nEND LC_COLLATE\n")
+        add("collation-cp1251-words", b"\xc0\n\xba\n\xb9\n\xff\n\xb8\n")
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
         add("collation-copy-words", b"a\nA\n")
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
@@ -314,7 +334,7 @@ with TemporaryDirectory() as temporary:
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "560000000", "--ram-mib", "16",
+            [emulator, "run", image, "640000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)

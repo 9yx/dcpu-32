@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use dcpu32_user::{
     encoding::conversion::{Converter, LocaleCodeset},
-    locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, UNIQUE}},
+    locale_data::{RECORD_MAX, collation::{BACKWARD, COLLATE_CATEGORY, EXPANSION, MAX_LEVELS, MAX_RANK, POSITION, RANK_SHIFT, RangeWeights, UNIQUE, encoded_ordinal, max_encoded_ordinal}},
 };
 use super::{
     charmap_file::Symbols,
@@ -20,6 +20,7 @@ enum Element {
     Contraction(String),
     Symbol(Vec<u8>),
     Undefined,
+    Ellipsis(u16),
 }
 
 enum Weight {
@@ -36,7 +37,8 @@ pub(super) struct Definition {
     pub undefined: Weights,
     pub rows: BTreeMap<char, Weights>,
     pub contractions: BTreeMap<String, Weights>,
-    pub expansions: Vec<u16>,
+    pub expansions: Vec<u32>,
+    pub ranges: Vec<RangeWeights>,
 }
 
 pub(super) fn parse<'a>(
@@ -117,11 +119,15 @@ pub(super) fn parse<'a>(
             finished = true;
             continue;
         }
-        let element = identify(key, &names, symbols, escape, decoder)?;
         if rows.len() + 1 >= usize::from(MAX_RANK) {
             return Err(b"too many LC_COLLATE weights");
         }
         let rank = (rows.len() + 1) as u16;
+        let element = if key == b"..." {
+            Element::Ellipsis(rank)
+        } else {
+            identify(key, &names, symbols, escape, decoder)?
+        };
         if order.insert(element.clone(), rank).is_some() {
             return Err(b"duplicate LC_COLLATE element");
         }
@@ -138,35 +144,64 @@ pub(super) fn parse<'a>(
     }
 
     definition.undefined.fill((rows.len() + 1) as u16);
+    let mut intervals = BTreeMap::new();
+    let mut bounds_by_rank = BTreeMap::new();
+    for (index, (element, _)) in rows.iter().enumerate() {
+        let Element::Ellipsis(rank) = *element else { continue };
+        let bound = |row: &(Element, Vec<Weight>)| match row.0 {
+            Element::Character(character) => encoded_ordinal(codeset, character)
+                .ok_or(b"unrepresentable character at LC_COLLATE range endpoint".as_slice()),
+            _ => Err(b"LC_COLLATE range endpoints must be characters".as_slice()),
+        };
+        let before = index.checked_sub(1).map(|previous| bound(&rows[previous])).transpose()?.unwrap_or(0);
+        let end = rows.get(index + 1).map(bound).transpose()?.unwrap_or(max_encoded_ordinal(codeset));
+        if before >= end { return Err(b"LC_COLLATE range endpoints are out of encoded order"); }
+        let start = before + 1;
+        if start == end { continue; }
+        if intervals.insert(start, (end, rank)).is_some() {
+            return Err(b"overlapping LC_COLLATE ranges");
+        }
+        bounds_by_rank.insert(rank, (start, end));
+    }
+    let mut previous_end = 0;
+    for (&start, &(end, _)) in &intervals {
+        if start < previous_end { return Err(b"overlapping LC_COLLATE ranges"); }
+        previous_end = end;
+    }
+    let implicit_rank = |character| {
+        let ordinal = encoded_ordinal(codeset, character)?;
+        let (_, &(end, rank)) = intervals.range(..=ordinal).next_back()?;
+        (ordinal < end).then_some((u32::from(rank) << RANK_SHIFT) | ordinal)
+    };
+    if order.keys().any(|entry| matches!(entry, Element::Character(ch) if implicit_rank(*ch).is_some())) {
+        return Err(b"character is both explicit and inside an LC_COLLATE range");
+    }
+
     let mut sequences = BTreeMap::new();
-    let reference = |element: &Element| order.get(element).copied()
-        .ok_or(b"weight missing from collation order".as_slice());
+    let reference = |element: &Element| {
+        order.get(element).map(|&rank| u32::from(rank) << RANK_SHIFT)
+            .or_else(|| match *element {
+                Element::Character(ch) => implicit_rank(ch),
+                _ => None,
+            })
+            .ok_or(b"weight missing from collation order".as_slice())
+    };
     for (element, weights) in rows {
         let own = order[&element];
-        let mut resolved = [own; MAX_LEVELS];
+        let default = if matches!(element, Element::Ellipsis(_)) { own | UNIQUE } else { own };
+        let mut resolved = [default; MAX_LEVELS];
         for (slot, weight) in resolved.iter_mut().zip(weights) {
             *slot = match weight {
-                Weight::Own => own,
+                Weight::Own => default,
                 Weight::Ignore => 0,
                 Weight::Unique => own | UNIQUE,
-                Weight::Reference(element) => reference(&element)?,
+                Weight::Reference(element) => {
+                    let rank = reference(&element)?;
+                    encode_weights(&[rank], &mut sequences, &mut definition.expansions)?
+                }
                 Weight::Expansion(elements) => {
                     let ranks = elements.iter().map(&reference).collect::<Result<Vec<_>, _>>()?;
-                    if let [rank] = ranks.as_slice() {
-                        *rank
-                    } else if let Some(&offset) = sequences.get(&ranks) {
-                        offset
-                    } else {
-                        let offset = definition.expansions.len();
-                        if offset + ranks.len() + 1 > RECORD_MAX / 2 {
-                            return Err(b"LC_COLLATE expansions exceed the record size");
-                        }
-                        definition.expansions.push(ranks.len() as u16);
-                        definition.expansions.extend_from_slice(&ranks);
-                        let offset = offset as u16 | EXPANSION;
-                        sequences.insert(ranks, offset);
-                        offset
-                    }
+                    encode_weights(&ranks, &mut sequences, &mut definition.expansions)?
                 }
             };
         }
@@ -174,10 +209,34 @@ pub(super) fn parse<'a>(
             Element::Undefined => definition.undefined = resolved,
             Element::Character(character) => { definition.rows.insert(character, resolved); }
             Element::Contraction(text) => { definition.contractions.insert(text, resolved); }
+            Element::Ellipsis(rank) => {
+                if let Some(&(start, end)) = bounds_by_rank.get(&rank) {
+                    definition.ranges.push(RangeWeights { start, end, weights: resolved });
+                }
+            }
             Element::Symbol(_) => (),
         }
     }
+    definition.ranges.sort_unstable_by_key(|range| range.start);
     Ok(definition)
+}
+
+fn encode_weights(
+    ranks: &[u32], sequences: &mut BTreeMap<Vec<u32>, u16>, table: &mut Vec<u32>,
+) -> Result<u16, Error> {
+    if let [rank] = ranks {
+        if rank & ((1 << RANK_SHIFT) - 1) == 0 { return Ok((rank >> RANK_SHIFT) as u16); }
+    }
+    if let Some(&offset) = sequences.get(ranks) { return Ok(offset); }
+    let offset = table.len();
+    if offset + ranks.len() + 1 > RECORD_MAX / 2 {
+        return Err(b"LC_COLLATE expansions exceed the record size");
+    }
+    table.push(ranks.len() as u32);
+    table.extend_from_slice(ranks);
+    let offset = offset as u16 | EXPANSION;
+    sequences.insert(ranks.to_vec(), offset);
+    Ok(offset)
 }
 
 fn parse_weights(
@@ -198,7 +257,7 @@ fn parse_weights(
             match token.trim_ascii() {
                 b"" => Weight::Own,
                 b"IGNORE" => Weight::Ignore,
-                b"..." if *element == Element::Undefined => Weight::Unique,
+                b"..." if matches!(element, Element::Undefined | Element::Ellipsis(_)) => Weight::Unique,
                 token => Weight::Reference(identify(token)?),
             }
         };

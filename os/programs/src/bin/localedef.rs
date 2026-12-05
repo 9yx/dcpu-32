@@ -140,7 +140,7 @@ fn compile<'a>(
         source::Definition::Collate(data) => {
             let record = write_collation(codeset, &data.flags, &data.undefined[..data.flags.len()],
                 data.rows.into_iter(), data.contractions.iter().map(|(text, &weights)| (text.as_str(), weights)),
-                &data.expansions, output).ok_or(b"invalid or oversized collation rules".as_slice())?;
+                &data.expansions, &data.ranges, output).ok_or(b"invalid or oversized collation rules".as_slice())?;
             Ok((COLLATE_CATEGORY, record))
         }
         source::Definition::Messages(yes, no) => {
