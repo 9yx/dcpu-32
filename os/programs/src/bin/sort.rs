@@ -8,6 +8,7 @@ mod lines;
 
 use alloc::{collections::BinaryHeap, vec::Vec};
 use core::{cmp::Ordering, ops::Range};
+use dcpu32_collation::Russian;
 use dcpu32_programs::{
     io::{diagnostic, input, number, write_all},
     sort::{Key, Modifiers, Order},
@@ -15,6 +16,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{
     close, fstat, ftruncate, open, open_mode, ENOMEM, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    ffi::{locale_name_from_environment, russian_collation_name, LC_COLLATE},
     stat::{S_IFMT, S_IFREG},
 };
 use lines::{for_each_line, BufferedOutput, LineReader};
@@ -95,11 +97,19 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some(options) = Options::parse(&mut args) else { return usage() };
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));
+    let russian = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        .is_some_and(russian_collation_name)
+        .then(Russian::new);
+    let collate = |left: &[u8], right: &[u8]| match &russian {
+        Some(russian) => russian.compare(left, right),
+        None => left.cmp(right),
+    };
     let order = Order {
         modifiers: options.modifiers,
         separator: options.separator,
         keys: &options.keys,
         unique: options.unique,
+        collate: &collate,
     };
 
     let result = match options.mode {

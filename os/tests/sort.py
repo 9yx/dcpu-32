@@ -23,6 +23,9 @@ cases = [
     (b"sort -b /blanks", b"a\n b\n", 0),
     (b"sort -df /dictionary", b"A.a\n-b\nz\n", 0),
     (b"sort -i /nonprintable", b"a\n\tb\nc\n", 0),
+    (b"LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nёж\nжук\n".encode(), 0),
+    (b"LC_ALL=C LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nжук\nёж\n".encode(), 0),
+    (b"LANG=ru_RU.UTF-8 sort -u /equivalent | wc -l", b"1\n", 0),
     (b"sort -c /left", b"", 0),
     (b"sort -c /first", b"sort: /first: disorder or duplicate key at line 2\n", 1),
     (b"sort -C /first", b"", 1),
@@ -55,6 +58,8 @@ files = {
     "blanks": b" b\na\n",
     "dictionary": b"z\n-b\nA.a\n",
     "nonprintable": b"\tb\nc\na\n",
+    "russian": "жук\nёж\nеж\n".encode(),
+    "equivalent": "ёж\nе\u0308ж\n".encode(),
     "duplicates": b"alpha\nalpha\n",
     "long": b"x" * 10001 + b"\nyy",
     "empty": b"",
@@ -90,9 +95,9 @@ with TemporaryDirectory() as temporary:
 
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "180000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "420000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("sort, merge, C-locale keys and aliased output passed in both boot profiles")
+print("sort, merge, C and Russian collation and aliased output passed in both boot profiles")

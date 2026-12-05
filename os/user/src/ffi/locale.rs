@@ -219,6 +219,7 @@ static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_NUMERIC: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_MONETARY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_RUSSIAN_COLLATION: AtomicBool = AtomicBool::new(false);
 
 impl Locale {
     const POSIX: Self = Self {
@@ -380,6 +381,25 @@ pub(super) fn monetary_locale() -> &'static MonetaryLocale {
     unsafe { monetary_locale_for(uselocale(ptr::null_mut())) }
 }
 
+/// # Safety
+/// An explicit handle must be a live locale. A null handle selects the current thread locale.
+pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
+    let locale = if locale.is_null() {
+        unsafe { uselocale(ptr::null_mut()) }
+    } else {
+        locale
+    };
+    if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        GLOBAL_RUSSIAN_COLLATION.load(Ordering::Acquire)
+    } else {
+        matches!(unsafe { (*locale).categories[LC_COLLATE as usize] }, Builtin::Russian)
+    }
+}
+
+pub fn russian_collation_name(name: &CStr) -> bool {
+    matches!(Builtin::named(name.to_bytes()), Some(Builtin::Russian))
+}
+
 pub(super) fn uses_utf8() -> bool {
     unsafe { locale_uses_utf8(uselocale(ptr::null_mut())) }
 }
@@ -402,6 +422,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             let locale = unsafe { selected(mask, CStr::from_ptr(name), GLOBAL) }?;
             unsafe { GLOBAL = locale };
             GLOBAL_RUSSIAN_MONETARY.store(matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian), Ordering::Release);
+            GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_NUMERIC.store(matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_UTF8.store(!matches!(locale.categories[LC_CTYPE as usize], Builtin::Posix), Ordering::Release);

@@ -11,6 +11,7 @@ fontations = ["graphics", "dep:skrifa", "dep:zeno"]
 vello-cpu = ["graphics", "dep:vello_cpu"]
 
 [dependencies]
+dcpu32-collation = { path = "../collation" }
 dcpu32-guest = { path = "../../guest/sdk" }
 dcpu32-user = { path = "../user" }
 miniz_oxide = { version = "0.8.9", optional = true }

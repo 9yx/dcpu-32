@@ -114,39 +114,6 @@ pub unsafe extern "C" fn swab(src: *const c_void, dst: *mut c_void, count: isize
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn strcoll(left: *const c_char, right: *const c_char) -> c_int {
-    unsafe { strcmp(left, right) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strxfrm(dst: *mut c_char, src: *const c_char, capacity: usize) -> usize {
-    let len = unsafe { strlen(src) };
-    if len < capacity {
-        unsafe { ptr::copy_nonoverlapping(src, dst, len + 1) };
-    }
-    len
-}
-
-/// # Safety
-/// Both strings must be readable through their terminating NUL.
-#[no_mangle]
-pub unsafe extern "C" fn strcoll_l(
-    left: *const c_char, right: *const c_char, _locale: *mut Locale,
-) -> c_int {
-    unsafe { strcoll(left, right) }
-}
-
-/// # Safety
-/// Source must be readable through NUL. For nonzero capacity, destination
-/// must be writable for that size and separate from the source.
-#[no_mangle]
-pub unsafe extern "C" fn strxfrm_l(
-    dst: *mut c_char, src: *const c_char, capacity: usize, _locale: *mut Locale,
-) -> usize {
-    unsafe { strxfrm(dst, src, capacity) }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn stpcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
     unsafe { copy_string(dst, src) }
 }

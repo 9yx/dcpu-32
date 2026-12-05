@@ -196,32 +196,6 @@ pub unsafe extern "C" fn wcsncasecmp_l(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wcscoll(left: *const Wchar, right: *const Wchar) -> c_int {
-    unsafe { wcscmp(left, right) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcscoll_l(left: *const Wchar, right: *const Wchar, _locale: *mut Locale) -> c_int {
-    unsafe { wcscoll(left, right) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcsxfrm(dst: *mut Wchar, src: *const Wchar, count: usize) -> usize {
-    let len = unsafe { wcslen(src) };
-    if len < count {
-        unsafe { wmemcpy(dst, src, len + 1) };
-    }
-    len
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wcsxfrm_l(
-    dst: *mut Wchar, src: *const Wchar, count: usize, _locale: *mut Locale,
-) -> usize {
-    unsafe { wcsxfrm(dst, src, count) }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn wmemchr(data: *const Wchar, value: Wchar, count: usize) -> *mut Wchar {
     for index in 0..count {
         let address = unsafe { data.add(index) };

@@ -1,4 +1,4 @@
-//! POSIX sort keys and comparison in the C locale.
+//! POSIX sort keys and comparison.
 use core::{cmp::Ordering, ops::Range};
 
 const BLANKS: u8 = 1 << 0;
@@ -33,13 +33,13 @@ impl Modifiers {
         if self.has(REVERSE) { order.reverse() } else { order }
     }
 
-    fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
+    fn compare(self, left: &[u8], right: &[u8], collate: &Collate<'_>) -> Ordering {
         let order = if self.has(NUMERIC) {
             Decimal::parse(left).cmp(Decimal::parse(right))
         } else if self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0 {
             self.characters(left).cmp(self.characters(right))
         } else {
-            left.cmp(right)
+            collate(left, right)
         };
         self.direction(order)
     }
@@ -181,27 +181,30 @@ fn field_range(line: &[u8], separator: Option<u8>, field: usize) -> Range<usize>
 }
 
 /// Centralize the final tie-break and key equality so check, sort and merge agree.
+pub type Collate<'a> = dyn Fn(&[u8], &[u8]) -> Ordering + 'a;
+
 pub struct Order<'a> {
     pub modifiers: Modifiers,
     pub separator: Option<u8>,
     pub keys: &'a [Key],
     pub unique: bool,
+    pub collate: &'a Collate<'a>,
 }
 
 impl Order<'_> {
     pub fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         let order = if self.keys.is_empty() {
             let key = |line| if self.modifiers.has(BLANKS) { strip_blanks(line) } else { line };
-            self.modifiers.compare(key(left), key(right))
+            self.modifiers.compare(key(left), key(right), self.collate)
         } else {
             self.keys.iter().map(|key| {
                 let modifiers = if key.local.0 == 0 { self.modifiers } else { key.local };
                 let extract = |line| key.extract(line, self.separator, self.modifiers);
-                modifiers.compare(extract(left), extract(right))
+                modifiers.compare(extract(left), extract(right), self.collate)
             }).find(|&order| order != Ordering::Equal).unwrap_or(Ordering::Equal)
         };
         if order == Ordering::Equal && !self.unique {
-            self.modifiers.direction(left.cmp(right))
+            self.modifiers.direction((self.collate)(left, right))
         } else {
             order
         }
@@ -264,13 +267,13 @@ mod tests {
     #[test]
     fn field_blanks_and_local_overrides_are_independent() {
         let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true };
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp };
         assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
         assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
         assert_eq!(field_range(b"word \t", None, 2), 4..6);
         assert_eq!(field_range(b"word \t", None, 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b':'), unique: true };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b':'), unique: true, collate: &<[u8]>::cmp };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }

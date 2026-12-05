@@ -32,9 +32,6 @@ fn copies_and_searches() {
         assert_eq!(strncmp(c"az".as_ptr(), c"ax".as_ptr(), 1), 0);
         assert_eq!(strcasecmp(c"Ab".as_ptr(), c"aB".as_ptr()), 0);
         assert_eq!(strncasecmp(c"Abz".as_ptr(), c"aBx".as_ptr(), 2), 0);
-        assert!(strcoll(high.as_ptr(), c"z".as_ptr()) > 0);
-        assert_eq!(strxfrm(ptr::null_mut(), text.as_ptr(), 0), 5);
-        assert_eq!(strxfrm(dst, c"z".as_ptr(), buffer.len()), 1);
         assert_eq!(stpcpy(dst, c"x".as_ptr()), dst.add(1));
         assert_eq!(strcat(dst, c"ab".as_ptr()), dst);
         assert_eq!(strncat(dst, c"cdE".as_ptr(), 2), dst);
@@ -342,13 +339,8 @@ fn character_types_and_locale() {
     unsafe {
         let errno = __dcpu_errno_location();
         errno.write(ERANGE as i32);
-        assert!(strcoll_l(c"\xff".as_ptr(), c"z".as_ptr(), locale) > 0);
         assert_eq!(strcasecmp_l(c"Ab".as_ptr(), c"aB".as_ptr(), locale), 0);
         assert_eq!(strncasecmp_l(c"AbX".as_ptr(), c"abY".as_ptr(), 2, locale), 0);
-        assert_eq!(strxfrm_l(ptr::null_mut(), c"aB".as_ptr(), 0, locale), 2);
-        let mut key = [b'?'; 4];
-        assert_eq!(strxfrm_l(key.as_mut_ptr().cast(), c"aB".as_ptr(), 3, locale), 2);
-        assert_eq!(&key, b"aB\0?");
         assert_eq!(CStr::from_ptr(strerror_l(ENOENT as i32, locale)), c"No such file or directory");
         assert_eq!(errno.read(), ERANGE as i32);
         assert_eq!(CStr::from_ptr(strerror_l(i32::MAX, locale)), c"Unknown error");
@@ -510,11 +502,6 @@ fn wide_string_operations() {
         assert_eq!(wcsstr(dst, needle.as_ptr()), dst.add(1));
         assert!(wcsstr(dst, [65, 65, 0].as_ptr()).is_null());
         assert_eq!(wcscasecmp(dst, [97, 0x1042, 97, 0].as_ptr()), 0);
-        assert!(wcscoll(dst, needle.as_ptr()) < 0);
-        assert_eq!(wcsxfrm(ptr::null_mut(), dst, 0), 3);
-        let mut key = [-1; 4];
-        assert_eq!(wcsxfrm(key.as_mut_ptr(), dst, key.len()), 3);
-        assert_eq!(key, source);
 
         let copy = wcsdup(dst);
         assert!(!copy.is_null() && copy != dst);

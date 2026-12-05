@@ -17,6 +17,9 @@ dcpu32-gpi = { path = "../gpi", optional = true }
 [target.'cfg(target_arch = "dcpu32")'.dependencies]
 libm = { version = "0.2.16", default-features = false }
 
+[dev-dependencies]
+dcpu32-collation = { path = "../collation" }
+
 [[bin]]
 name = "init"
 path = "src/bin/init.rs"

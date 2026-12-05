@@ -1,0 +1,20 @@
+[package]
+name = "dcpu32-collation"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+icu_collator = { version = "=2.4.1", default-features = false, features = ["unstable"] }
+icu_collections = "=2.4.0"
+icu_locale_core = "=2.4.0"
+icu_normalizer = { version = "=2.4.0", default-features = false }
+icu_provider = "=2.4.0"
+zerovec = "0.11"
+
+[build-dependencies]
+databake = "0.2"
+icu_collator = { version = "=2.4.1", features = ["datagen", "unstable"] }
+icu_locale_core = "=2.4.0"
+icu_normalizer = { version = "=2.4.0", features = ["datagen"] }
+icu_provider = "=2.4.0"

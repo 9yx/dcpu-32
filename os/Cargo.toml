@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "image", "abi", "programs", "gpi", "pmgre", "gdi", "win-user", "ne-resources", "net"]
+members = ["kernel", "user", "image", "abi", "programs", "collation", "gpi", "pmgre", "gdi", "win-user", "ne-resources", "net"]
 resolver = "2"
 
 [profile.dev]
@@ -10,4 +10,14 @@ panic = "abort"
 
 # Keep the native shell within the exec image size limit.
 [profile.release.package.dcpu32-programs]
+opt-level = "s"
+
+# Collation is also linked into C executables subject to the guest exec limit.
+[profile.release.package.dcpu32-collation]
+opt-level = "s"
+
+[profile.release.package.icu_collator]
+opt-level = "s"
+
+[profile.release.package.icu_normalizer]
 opt-level = "s"
