@@ -1375,6 +1375,21 @@ fn check_window_state(
     }
     let dc_window = new_window(thread, HWND_DESKTOP, 31, 0);
     check_window_dc_handles(dc_api, thread, dc_window, destroy)?;
+    let hidden = unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: 33usize as *const _, id: 33, behind: HWND_TOP,
+            owner: 0, height: 0, width: 0, y: 0, x: 0, style: 0,
+            text: c"Unpositioned".as_ptr().cast(), class: c"probewindow".as_ptr().cast(), parent: HWND_DESKTOP,
+        })
+    };
+    let mut hidden_pos = WindowPos::default();
+    if query_pos(thread, hidden, Some(&mut hidden_pos)) != 1
+        || [hidden_pos.x, hidden_pos.y, hidden_pos.width, hidden_pos.height] != [0; 4]
+    {
+        return Err(line!());
+    }
+    check_root_and_hidden_paint(&entry, thread, hidden)?;
+    if destroy(thread, hidden) != 1 { return Err(line!()); }
     let parent = new_window(thread, HWND_DESKTOP, 31, 0);
     let child = new_window(thread, parent, 32, 0);
     check_cached_window_ps(&entry, dc_api, thread, parent, child)
@@ -2746,6 +2761,69 @@ fn check_raster_paint(
     resize.width = 20;
     resize.height = 20;
     if set_pos(thread, &resize) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_root_and_hidden_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hidden: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{region::RegionHandle, Point, Rect};
+
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&RegionHandle>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(48, b"WININVALIDATEREGION")?) };
+    let validate_region: extern "C" fn(&Thread<'_>, u32, Option<&RegionHandle>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(50, b"WINVALIDATEREGION")?) };
+    let query_region: extern "C" fn(u32, Option<&RegionHandle>) -> i16 =
+        unsafe { core::mem::transmute(entry(52, b"WINQUERYUPDATEREGION")?) };
+
+    let damage = RectL::new(2, 3, 7, 9);
+    let mut bounds = RectL::EMPTY;
+    let mut slot = cached_ps_storage();
+    let mut paint = Paint::cached(&mut slot);
+    if hidden == 0 || validate(thread, HWND_DESKTOP, None, 0) != 1
+        || invalidate(thread, DESKTOP_WINDOW, Some(&damage), 0) != 1
+        || query(thread, HWND_DESKTOP, Some(&mut bounds)) != 1 || bounds != damage
+        || begin(thread, DESKTOP_WINDOW, &mut paint, Some(&mut bounds)) != 1 || bounds != damage
+        || paint.presentation_space().point_visible(Point::new(3, 4)) != Ok(true)
+        || paint.presentation_space().point_visible(Point::new(8, 8)) != Ok(false)
+        || query(thread, DESKTOP_WINDOW, Some(&mut bounds)) != 0
+    {
+        return Err(line!());
+    }
+    let ps = paint.presentation_space();
+    let next = RectL::new(8, 2, 12, 4);
+    let region = query_test_region(ps)?;
+    if invalidate(thread, HWND_DESKTOP, Some(&next), 0) != 1
+        || query_region(DESKTOP_WINDOW, Some(&region)) != 2
+        || !ps.resolve_region(&region).map_err(|_| line!())?.rectangles().eq([Rect::new(8, 2, 12, 4)])
+        || validate_region(thread, HWND_DESKTOP, Some(&region), 0) != 1
+        || query(thread, DESKTOP_WINDOW, Some(&mut bounds)) != 0
+        || invalidate_region(thread, DESKTOP_WINDOW, Some(&region), 0) != 1
+        || end(thread, &mut paint) != 1
+        || begin(thread, HWND_DESKTOP, &mut paint, Some(&mut bounds)) != 1 || bounds != next
+        || end(thread, &mut paint) != 1
+    {
+        return Err(line!());
+    }
+    if invalidate(thread, HWND_OBJECT, Some(&damage), 0) != 1 { return Err(line!()); }
+    for window in [HWND_DESKTOP, HWND_OBJECT, hidden] {
+        if begin(thread, window, &mut paint, Some(&mut bounds)) != 1 { return Err(line!()); }
+        if bounds != RectL::EMPTY || paint.presentation_space().point_visible(Point::default()) != Ok(false) {
+            return Err(line!());
+        }
+        if end(thread, &mut paint) != 1 { return Err(line!()); }
+    }
     Ok(())
 }
 

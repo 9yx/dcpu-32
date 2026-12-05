@@ -1341,7 +1341,7 @@ pub(super) extern "C" fn query_window_rect(thread: &Thread<'_>, hwnd: u32, outpu
 pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
     let rect = bounds.map(|rect| [rect.left, rect.bottom, rect.right, rect.top]);
-    u32::from(write_record(fd, &wire::invalidate(hwnd, rect, children != 0)).is_ok())
+    u32::from(write_record(fd, &wire::invalidate(session_window(hwnd), rect, children != 0)).is_ok())
 }
 
 pub(super) extern "C" fn invalidate_region(
@@ -1415,7 +1415,7 @@ fn write_region(fd: i32, region: &dcpu32_gpi::region::Region) -> Result<(), u32>
 
 pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
     let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
-    let request = wire::window_request(0, 0, wire::QUERY_DAMAGE, hwnd);
+    let request = wire::window_request(0, 0, wire::QUERY_DAMAGE, session_window(hwnd));
     let Some(reply) = queue_record::<16>(fd, &request) else { return 0; };
     let [left, bottom, right, top] = core::array::from_fn(|i| i32::from_le_bytes(reply.as_chunks::<4>().0[i]));
     *output = RectL::new(left, bottom, right, top);

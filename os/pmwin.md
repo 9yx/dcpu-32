@@ -46,6 +46,8 @@ WinBeginPaint accepts a [Paint](win-user/src/pmwin/paint.rs) with a borrowed GPI
 
 For a raster HPS, wrap an existing GPI presentation space with `Paint::new`, or pass an empty `CachedWindowPs` to `Paint::cached` to let WinBeginPaint open a temporary window HPS. For an HPS from another window, WinBeginPaint translates damage to that HPS and intersects it with the current clip. Drawing goes through the window raster stream. WinEndPaint restores a supplied HPS and releases a temporary one.
 
+The desktop has its own update region. Rectangle and region invalidation add to it, and WinBeginPaint consumes it when opening a desktop HPS. An object window or an unpositioned hidden window can obtain a temporary HPS with an empty clip.
+
 WinInvalidateRegion adds a GPI region to pending window damage. A null region covers the entire client area. With child invalidation enabled, the graphics service clips and translates the region for each affected descendant. It applies the complete 9P upload together. Ready windows in the calling thread with WS_SYNCPAINT receive WM_PAINT before the call returns.
 
 WinValidateRect subtracts a rectangle from the pending update region. A null rectangle validates the whole region. With child validation enabled, the graphics service translates the rectangle into each descendant's client coordinates, including when the starting window is the desktop. WinQueryUpdateRect and WinBeginPaint return the enclosing rectangle. The presentation space clips drawing to the individual damaged rectangles, and WinEndPaint publishes those rectangles to the compositor.

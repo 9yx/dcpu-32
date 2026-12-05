@@ -563,6 +563,7 @@ pub(crate) struct SessionWindows {
     pm_window_dcs: [Option<PmWindowDcLease>; PM_WINDOW_DC_SLOTS],
     next_pm_window_dc: NonZeroU32,
     pm_damage: [PmDamage; MAX_WINDOWS],
+    pm_desktop_damage: PmDamage,
     pm_classes: [[u8; PM_CLASS_BYTES]; MAX_WINDOWS],
     pm_root_enabled: [bool; 2],
     pm_root_visible: [bool; 2],
@@ -591,6 +592,7 @@ impl SessionWindows {
         Self { windows: [None; MAX_WINDOWS], pm_data: [const { None }; MAX_WINDOWS],
             pm_window_dcs: [None; PM_WINDOW_DC_SLOTS], next_pm_window_dc: crate::ninep::pm_window_dc::FIRST_HANDLE,
             pm_damage: [const { PmDamage::Empty }; MAX_WINDOWS],
+            pm_desktop_damage: PmDamage::Empty,
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
             pm_update_lock: None, pm_visibility_lock: None,
             pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
@@ -719,6 +721,17 @@ impl SessionWindows {
 
     pub(crate) fn pm_exists(&self, hwnd: u32) -> bool {
         matches!(hwnd, 1 | 2) || self.pm_window(hwnd).is_some()
+    }
+
+    pub(crate) fn pm_client_size(&self, hwnd: u32, desktop: [i32; 2]) -> Option<[i32; 2]> {
+        match hwnd {
+            1 => Some(desktop),
+            2 => Some([0; 2]),
+            _ => self.pm_window(hwnd).map(|window| {
+                let [_, _, width, height] = window.bounds;
+                [width, height]
+            }),
+        }
     }
 
     fn pm_children(&self, parent: u32) -> impl Iterator<Item = (&Window, PmWindow)> {
@@ -1063,14 +1076,7 @@ impl SessionWindows {
         };
 
         *visible = Region::EMPTY;
-        let size = match hwnd {
-            1 => screen,
-            2 => [0, 0],
-            _ => {
-                let [_, _, width, height] = self.pm_window(hwnd).ok_or(ENOENT)?.bounds;
-                [width, height]
-            }
-        };
+        let size = self.pm_client_size(hwnd, screen).ok_or(ENOENT)?;
         let options = flags.unwrap_or_default();
         let children = options & PSF_CLIPCHILDREN != 0;
         let siblings = options & PSF_CLIPSIBLINGS != 0;
@@ -1461,10 +1467,24 @@ impl SessionWindows {
     }
 
     pub(crate) fn invalidate_pm(&mut self, hwnd: u32, bounds: Option<[i32; 4]>, children: bool) -> Result<(), u32> {
+        if hwnd == 2 { return Ok(()); }
         let [_, _, width, height] = self.pm_window(hwnd).ok_or(ENOENT)?.bounds;
+        self.invalidate_pm_client(hwnd, bounds, children, [width, height])
+    }
+
+    pub(crate) fn invalidate_pm_desktop_rect(
+        &mut self, bounds: Option<[i32; 4]>, children: bool, desktop: [i32; 2],
+    ) -> Result<(), u32> {
+        self.invalidate_pm_client(1, bounds, children, desktop)
+    }
+
+    fn invalidate_pm_client(
+        &mut self, hwnd: u32, bounds: Option<[i32; 4]>, children: bool, [width, height]: [i32; 2],
+    ) -> Result<(), u32> {
         let client = [0, 0, width, height];
         let Some(rect) = pm_clip(bounds.unwrap_or(client), client) else { return Ok(()); };
-        self.invalidate_pm_window(hwnd, rect)?;
+        if hwnd == 1 { self.pm_desktop_damage.add(rect)?; }
+        else { self.invalidate_pm_window(hwnd, rect)?; }
         if children && self.pm_visible(hwnd) {
             let [left, bottom, right, top] = rect.map(i64::from);
             for slot in 0..self.windows.len() {
@@ -1489,12 +1509,8 @@ impl SessionWindows {
     pub(crate) fn invalidate_pm_region(
         &mut self, hwnd: u32, region: Option<&Region>, children: bool, desktop: [i32; 2],
     ) -> Result<[u32; MAX_WINDOWS], u32> {
-        let [width, height] = if hwnd == 1 {
-            desktop
-        } else {
-            let [_, _, width, height] = self.pm_window(hwnd).ok_or(ENOENT)?.bounds;
-            [width, height]
-        };
+        if hwnd == 2 { return Ok([0; MAX_WINDOWS]); }
+        let [width, height] = self.pm_client_size(hwnd, desktop).ok_or(ENOENT)?;
         let client = [0, 0, i64::from(width), i64::from(height)];
         let descendants = children && self.pm_visible(hwnd);
         // Keep both raster work regions off the graphics server's stack.
@@ -1508,6 +1524,9 @@ impl SessionWindows {
         #[cfg(target_arch = "dcpu32")]
         storage.extend(&EMPTY)?;
         let [added, current] = storage.as_chunks_mut::<2>().0.first_mut().ok_or(EINVAL)?;
+        let desktop_update = if hwnd == 1 {
+            self.invalidation_for_window(&self.pm_desktop_damage, hwnd, region, client, [0; 2], false, added, current)?
+        } else { None };
         let mut updates = [const { None }; MAX_WINDOWS];
         let mut synchronous = [0; MAX_WINDOWS];
         for (slot, (update, sync)) in updates.iter_mut().zip(&mut synchronous).enumerate() {
@@ -1526,12 +1545,13 @@ impl SessionWindows {
                 continue;
             };
             let clip_children = children && pm.style & PM_CLIP_CHILDREN != 0;
-            *update = self.invalidation_for_window(slot, target, region, clip, origin, clip_children, added, current)?;
+            *update = self.invalidation_for_window(&self.pm_damage[slot], target, region, clip, origin, clip_children, added, current)?;
             if update.is_some() && pm.style & PM_SYNC_PAINT != 0 && self.pm_visible(target) {
                 *sync = target;
             }
         }
         // Every affected window is prepared before any damage or generation is changed.
+        if let Some(update) = desktop_update { self.pm_desktop_damage = update; }
         for (slot, update) in updates.into_iter().enumerate() {
             let Some(update) = update else { continue; };
             let was_clean = self.pm_damage[slot].rectangles().is_empty();
@@ -1546,7 +1566,7 @@ impl SessionWindows {
 
     #[inline(never)]
     fn invalidation_for_window(
-        &self, slot: usize, target: u32, source: Option<&Region>, clip: [i64; 4], origin: [i64; 2],
+        &self, damage: &PmDamage, target: u32, source: Option<&Region>, clip: [i64; 4], origin: [i64; 2],
         clip_children: bool, added: &mut Region, current: &mut Region,
     ) -> Result<Option<PmDamage>, u32> {
         let to_local = |part: [i64; 4]| {
@@ -1574,7 +1594,7 @@ impl SessionWindows {
             }
         }
         if added.rectangles().is_empty() { return Ok(None); }
-        self.pm_damage[slot].after_invalidation(added, current).map(Some)
+        damage.after_invalidation(added, current).map(Some)
     }
 
     pub(crate) fn invalidate_pm_desktop(&mut self, visible_on: Option<[i32; 2]>) {
@@ -1601,12 +1621,13 @@ impl SessionWindows {
     }
 
     pub(crate) fn validate_pm_rect(&mut self, hwnd: u32, bounds: Option<[i32; 4]>, children: bool) -> Result<(), u32> {
-        if hwnd != 1 {
-            let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
+        if hwnd != 2 {
+            let damage = if hwnd == 1 { &mut self.pm_desktop_damage }
+                else { &mut self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?] };
             if let Some(rect) = bounds {
-                self.pm_damage[slot].subtract(rect)?;
+                damage.subtract(rect)?;
             } else {
-                self.pm_damage[slot] = PmDamage::Empty;
+                *damage = PmDamage::Empty;
             }
         }
         if children {
@@ -1632,10 +1653,11 @@ impl SessionWindows {
     }
 
     pub(crate) fn validate_pm_region(&mut self, hwnd: u32, region: &Region, children: bool) -> Result<(), u32> {
-        if hwnd != 1 && self.pm_slot(hwnd).is_none() {
-            return Err(ENOENT);
-        }
         let [from_x, from_y] = self.pm_origin(hwnd).ok_or(ENOENT)?;
+        let desktop_update = if hwnd == 1 && !self.pm_desktop_damage.rectangles().is_empty() {
+            self.pm_desktop_damage.after_validation(region, [0; 2])?
+        }
+            else { None };
         let mut updates = [const { None }; MAX_WINDOWS];
         for (slot, update) in updates.iter_mut().enumerate() {
             let Some(window) = self.windows[slot].as_ref() else { continue; };
@@ -1650,20 +1672,28 @@ impl SessionWindows {
         for (damage, update) in self.pm_damage.iter_mut().zip(updates) {
             if let Some(update) = update { *damage = update; }
         }
+        if let Some(update) = desktop_update { self.pm_desktop_damage = update; }
         Ok(())
     }
 
     pub(crate) fn pm_damage(&self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
-        Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].bounds())
+        Ok(self.pm_damage_for(hwnd)?.bounds())
+    }
+
+    fn pm_damage_for(&self, hwnd: u32) -> Result<&PmDamage, u32> {
+        match hwnd {
+            1 => Ok(&self.pm_desktop_damage),
+            2 => Ok(&PmDamage::Empty),
+            _ => self.pm_slot(hwnd).map(|slot| &self.pm_damage[slot]).ok_or(ENOENT),
+        }
     }
 
     pub(crate) fn pm_damage_rectangles(&self, hwnd: u32) -> Result<&[[i32; 4]], u32> {
-        Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].rectangles())
+        Ok(self.pm_damage_for(hwnd)?.rectangles())
     }
 
-    pub(crate) fn pm_damage_covers_client(&self, hwnd: u32) -> bool {
-        let Some(window) = self.pm_window(hwnd) else { return false; };
-        let [_, _, width, height] = window.bounds;
+    pub(crate) fn pm_damage_covers_client(&self, hwnd: u32, desktop: [i32; 2]) -> bool {
+        let Some([width, height]) = self.pm_client_size(hwnd, desktop) else { return false; };
         let area = i64::from(width) * i64::from(height);
         area > 0 && self.pm_damage_rectangles(hwnd).is_ok_and(|rects| {
             rects.iter().map(|&[l, b, r, t]| {
@@ -1673,7 +1703,6 @@ impl SessionWindows {
     }
 
     pub(crate) fn snapshot_pm_damage(&self, hwnd: u32) -> Result<PmDamage, u32> {
-        if matches!(hwnd, 1 | 2) { return Ok(PmDamage::Empty); }
         PmDamage::from_rectangles(self.pm_damage_rectangles(hwnd)?.iter().copied())
     }
 

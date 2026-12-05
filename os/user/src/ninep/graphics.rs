@@ -1632,11 +1632,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 return Err(EINVAL);
             }
             self.pm_queues.owner_for_window_request(queue)?;
-            if self.windows.pm_queue(hwnd) != Some(queue) && !(operation == pm_queue::VALIDATE_WINDOW && hwnd == 1) {
+            if !matches!(hwnd, 1 | 2) && self.windows.pm_queue(hwnd) != Some(queue) {
                 return Err(EPERM);
             }
             let bounds = (mode & 1 != 0).then(|| [left, bottom, right, top].map(i32::from_le_bytes));
             match operation {
+                pm_queue::INVALIDATE_WINDOW if hwnd == 1 => {
+                    self.windows.invalidate_pm_desktop_rect(bounds, mode & 2 != 0, [HGC_WIDTH as i32, HGC_HEIGHT as i32])?;
+                }
                 pm_queue::INVALIDATE_WINDOW => self.windows.invalidate_pm(hwnd, bounds, mode & 2 != 0)?,
                 pm_queue::VALIDATE_WINDOW if bounds.is_some() => self.windows.validate_pm_rect(hwnd, bounds, mode & 2 != 0)?,
                 _ => return Err(EINVAL),
@@ -1713,7 +1716,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let window = u32::from_le_bytes(window);
                 if matches!(operation, pm_queue::QUERY_UPDATE_REGION | pm_queue::QUERY_EXCLUDED_DAMAGE) && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
-                    let whole = operation == pm_queue::QUERY_EXCLUDED_DAMAGE && self.windows.pm_damage_covers_client(window);
+                    let whole = operation == pm_queue::QUERY_EXCLUDED_DAMAGE
+                        && self.windows.pm_damage_covers_client(window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]);
                     let damage = if whole {
                         crate::session_windows::PmDamage::Empty
                     } else {
@@ -1733,8 +1737,8 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.owner_for_window_request(queue)?;
                     let invalidate = operation == pm_queue::BEGIN_INVALIDATE_REGION;
                     if invalidate {
-                        if window != 1 && self.windows.pm_queue(window).is_none() { return Err(ENOENT); }
-                    } else if window != 1 && self.windows.pm_queue(window) != Some(queue) {
+                        if !self.windows.pm_exists(window) { return Err(ENOENT); }
+                    } else if !matches!(window, 1 | 2) && self.windows.pm_queue(window) != Some(queue) {
                         return Err(EPERM);
                     }
                     let fields = range.as_chunks::<2>().0;
@@ -2035,7 +2039,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::VALIDATE_WINDOW if u32::from_le_bytes(range) <= 1 => {
-                        if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        if !matches!(window, 1 | 2) && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         self.windows.validate_pm(window, range[0] != 0)?;
                         return Ok(record.len());
                     }
@@ -2053,10 +2057,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::QUERY_DAMAGE | pm_queue::TAKE_DAMAGE if range == [0; 4] => {
-                        if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        if !matches!(window, 1 | 2) && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         if operation == pm_queue::TAKE_DAMAGE {
-                            let [_, _, width, height] = self.windows.pm_desktop_surface(process, window).ok_or(EINVAL)?;
-                            let coordinates = 1..=i32::from(u16::MAX);
+                            let [width, height] = self.windows.pm_client_size(window, [HGC_WIDTH as i32, HGC_HEIGHT as i32]).ok_or(EINVAL)?;
+                            let coordinates = 0..=i32::from(u16::MAX);
                             if !coordinates.contains(&width) || !coordinates.contains(&height) {
                                 return Err(EINVAL);
                             }
@@ -7967,6 +7971,27 @@ mod tests {
         let rect = bytes[4..12].as_chunks::<2>().0;
         assert_eq!(core::array::from_fn::<_, 4, _>(|i| u16::from_le_bytes(rect[i])), [0, 0, width as u16, height as u16]);
         assert_eq!(export.windows.pm_damage(window), Ok(None));
+
+        let desktop_patch = pm_queue::invalidate(1, Some([-1, 3, 7, 9]), false);
+        assert_eq!(export.write(fd, 0, &desktop_patch), Ok(desktop_patch.len()));
+        assert_eq!(export.windows.pm_damage_rectangles(1), Ok(&[[0, 3, 7, 9]][..]));
+        let cut = pm_queue::validate_rectangle(1, [2, 0, 4, 20], false);
+        assert_eq!(export.write(fd, 0, &cut), Ok(cut.len()));
+        let take_desktop = pm_queue::window_request(0, 0, pm_queue::TAKE_DAMAGE, 1);
+        export.write(fd, 0, &take_desktop).unwrap();
+        assert_eq!(export.read(fd, 0, &mut [0; 12]), Err(EINVAL));
+        assert_eq!(export.windows.pm_damage_rectangles(1), Ok(&[[0, 3, 2, 9], [4, 3, 7, 9]][..]));
+        export.write(fd, 0, &take_desktop).unwrap();
+        assert_eq!(export.read(fd, 0, &mut bytes), Ok(20));
+        assert_eq!(export.windows.pm_damage(1), Ok(None));
+
+        let hidden = export.windows.reserve_pm(10, u32::from_le_bytes(word), 1, 0).unwrap();
+        for target in [2, hidden] {
+            let take = pm_queue::window_request(0, 0, pm_queue::TAKE_DAMAGE, target);
+            export.write(fd, 0, &take).unwrap();
+            assert_eq!(export.read(fd, 0, &mut bytes), Ok(4));
+            assert_eq!(&bytes[..4], &[0; 4]);
+        }
     }
 
     #[test]

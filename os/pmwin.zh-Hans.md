@@ -48,6 +48,8 @@ WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 G
 
 对于栅格 HPS，可以使用 `Paint::new` 包装已有的 GPI 表示空间，也可以通过 `Paint::cached` 传入空的 `CachedWindowPs`，由 WinBeginPaint 打开临时窗口 HPS。如果 HPS 属于另一个窗口，WinBeginPaint 会将更新区域转换到该 HPS 的坐标系，并与当前裁剪区域求交。绘制通过窗口栅格流完成。WinEndPaint 恢复传入的 HPS，并释放临时 HPS。
 
+桌面有独立的更新区域。矩形或区域失效会将其加入桌面更新区域，WinBeginPaint 在打开桌面 HPS 时取走该区域。对象窗口和未定位的隐藏窗口可以取得裁剪区域为空的临时 HPS。
+
 WinInvalidateRegion 将 GPI 区域添加到窗口的待处理更新区域。空 HRGN 表示整个客户区。启用子窗口无效化时，图形服务为每个受影响的后代窗口裁剪并转换区域。服务收到完整的 9P 请求后一次性应用。调用线程中已就绪的 WS_SYNCPAINT 窗口在调用返回前收到 WM_PAINT。
 
 WinValidateRect 从待处理的更新区域中减去指定矩形。传入空指针时，整个区域都标记为有效。启用子窗口验证后，图形服务会将矩形转换为每个后代窗口的客户区坐标，起始窗口为桌面时也适用。WinQueryUpdateRect 和 WinBeginPaint 返回外接矩形。呈现空间将绘制限制在各个需要重绘的矩形内，WinEndPaint 将这些矩形提交给合成器。
