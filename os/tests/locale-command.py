@@ -23,6 +23,8 @@ LANG=C.UTF-8 LC_CTYPE= LC_ALL=C locale charmap
 LANG=C LC_CTYPE=C.utf8 LC_ALL= locale charmap
 locale charmap
 LC_TIME=ru_RU.UTF-8 locale -k d_fmt
+LC_NUMERIC=ru_RU.UTF-8 locale -k LC_NUMERIC
+LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 locale -k decimal_point
 LC_TIME=ru_RU.UTF-8 date -u '+%A %B %OB %x'
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
@@ -72,6 +74,10 @@ ISO-8859-1
 UTF-8
 ISO-8859-1
 d_fmt="%d.%m.%Y"
+decimal_point=","
+thousands_sep=" "
+grouping=3;0
+decimal_point="."
 вторник января январь 02.01.2024
 LC_CTYPE
 charmap="ISO-8859-1"

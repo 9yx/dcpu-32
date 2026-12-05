@@ -1,7 +1,7 @@
 //! POSIX format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
-use crate::{encoding::multibyte::{decode, encode}, format::{Field, Output}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::multibyte::{decode, encode}, format::{Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
 pub(crate) use float::with_fixed_decimal;
@@ -78,6 +78,7 @@ struct Spec {
     precision: Option<Size>,
     field: Field,
     conversion: u8,
+    grouped: bool,
     length: Length,
 }
 
@@ -85,6 +86,7 @@ impl Spec {
     fn parse<T: Copy + Into<i32>>(input: &mut &[T]) -> Result<Self, u32> {
         let index = position(input)?;
         let mut field = Field::default();
+        let mut grouped = false;
         while let [flag, rest @ ..] = *input {
             match ascii(*flag) {
                 b'-' => field.left = true,
@@ -92,7 +94,7 @@ impl Spec {
                 b' ' => field.space = true,
                 b'#' => field.alternate = true,
                 b'0' => field.zero = true,
-                b'\'' => (), // The C locale has no grouping.
+                b'\'' => grouped = true,
                 _ => break,
             }
             *input = rest;
@@ -131,7 +133,7 @@ impl Spec {
             (conversion, length) => (conversion, length),
         };
         *input = rest;
-        Ok(Self { index, width, precision, field, conversion, length })
+        Ok(Self { index, width, precision, field, conversion, grouped, length })
     }
 
     fn kind(&self) -> Result<Kind, u32> {
@@ -301,6 +303,64 @@ impl<O: PrintOutput> Counted<'_, O> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Grouping {
+    separator: &'static [u8],
+    wide: i32,
+    every: usize,
+}
+
+impl Grouping {
+    fn new(locale: &NumericLocale) -> Option<Self> {
+        let separator = locale.thousands.to_bytes();
+        let wide = locale.thousands.to_str().ok()?.chars().next()? as i32;
+        let every = usize::from(*locale.grouping.to_bytes().first()?);
+        Some(Self { separator, wide, every })
+    }
+
+    fn extra<O: PrintOutput>(self, length: usize) -> usize {
+        let units = if O::WIDE { 1 } else { self.separator.len() };
+        (length.saturating_sub(1) / self.every) * units
+    }
+
+    fn write<O: PrintOutput>(self, out: &mut Counted<'_, O>, mut digits: &[u8]) -> Result<(), u32> {
+        let mut length = (digits.len().saturating_sub(1) % self.every) + 1;
+        while digits.len() > length {
+            out.bytes(&digits[..length])?;
+            if O::WIDE {
+                out.wide(&[self.wide])?;
+            } else {
+                out.bytes(self.separator)?;
+            }
+            digits = &digits[length..];
+            length = self.every;
+        }
+        out.bytes(digits)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NumericStyle {
+    radix: u8,
+    grouping: Option<Grouping>,
+}
+
+fn decimal_integer<O: PrintOutput>(
+    field: Field, kind: u8, value: u64, negative: bool, out: &mut Counted<'_, O>,
+    grouping: Option<Grouping>,
+) -> Result<(), u32> {
+    let Some(grouping) = grouping else {
+        return field.integer(kind, value, negative, out);
+    };
+    field.integer_with(kind, value, negative, out, |field, prefix, digits, zeros, out| {
+        let length = digits.len() + zeros + grouping.extra::<O>(digits.len());
+        field.render(prefix, length, field.zero && field.precision.is_none(), out, |out| {
+            out.repeat(b'0', zeros)?;
+            grouping.write(out, digits)
+        })
+    })
+}
+
 fn each_spec<T: Copy + Into<i32>>(
     mut format: &[T], mut item: impl FnMut(Item<'_, T>) -> Result<(), u32>,
 ) -> Result<(), u32> {
@@ -367,29 +427,29 @@ fn kinds<T: Copy + Into<i32>>(format: &[T]) -> Result<[Option<Kind>; INDEX_LIMIT
 /// Render byte formats. Pointers supplied by the argument port must be valid
 /// for the corresponding C conversion and its precision.
 pub(crate) unsafe fn format(
-    format: &[u8], utf8: bool, next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
+    format: &[u8], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: &mut impl Output<Error = u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, None, |out, data| out.bytes(data)) }
+    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, numeric, None, |out, data| out.bytes(data)) }
 }
 
 /// Render the POSIX syslog extension using the caller's saved error text.
 pub(crate) unsafe fn format_syslog(
-    format: &[u8], utf8: bool, next: impl FnMut(Kind) -> Argument, error: &[u8],
+    format: &[u8], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, error: &[u8],
     out: &mut impl Output<Error = u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, Some(error), |out, data| out.bytes(data)) }
+    unsafe { format_with(format, next, &mut ByteOutput(out, utf8), utf8, numeric, Some(error), |out, data| out.bytes(data)) }
 }
 
 /// Render wide formats. Argument pointers must satisfy the C conversion contract.
 pub(crate) unsafe fn format_wide(
-    format: &[i32], utf8: bool, next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
+    format: &[i32], utf8: bool, numeric: &NumericLocale, next: impl FnMut(Kind) -> Argument, out: impl FnMut(&[i32]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
-    unsafe { format_with(format, next, &mut WideOutput(out), utf8, None, |out, data| out.wide(data)) }
+    unsafe { format_with(format, next, &mut WideOutput(out), utf8, numeric, None, |out, data| out.wide(data)) }
 }
 
 unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
     format: &[T], mut next: impl FnMut(Kind) -> Argument, out: &mut O, utf8: bool,
-    error: Option<&[u8]>,
+    numeric: &NumericLocale, error: Option<&[u8]>,
     literal: impl Fn(&mut Counted<'_, O>, &[T]) -> Result<(), u32>,
 ) -> Result<i32, u32> {
     let mut positional = [Argument::Integer(0); INDEX_LIMIT];
@@ -422,16 +482,17 @@ unsafe fn format_with<T: Copy + Into<i32>, O: PrintOutput>(
                 None => None,
             };
             let value = arg(spec.index, kind);
-            unsafe { render(spec, value, kind, &mut out, utf8) }
+            unsafe { render(spec, value, kind, &mut out, utf8, numeric) }
         }
     })?;
     Ok(out.count as i32)
 }
 
 unsafe fn render<O: PrintOutput>(
-    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, O>, utf8: bool,
+    spec: Spec, value: Argument, kind: Kind, out: &mut Counted<'_, O>, utf8: bool, numeric: &NumericLocale,
 ) -> Result<(), u32> {
     let field = spec.field;
+    let grouping = spec.grouped.then(|| Grouping::new(numeric)).flatten();
     match spec.conversion {
         b'd' | b'i' => {
             let value = value.integer();
@@ -441,7 +502,7 @@ unsafe fn render<O: PrintOutput>(
                 length if length.wide() => value as i64,
                 _ => i64::from(value as i32),
             };
-            field.integer(spec.conversion, signed.unsigned_abs(), signed < 0, out)
+            decimal_integer(field, spec.conversion, signed.unsigned_abs(), signed < 0, out, grouping)
         }
         b'o' | b'u' | b'x' | b'X' => {
             let value = value.integer();
@@ -451,7 +512,11 @@ unsafe fn render<O: PrintOutput>(
                 length if length.wide() => value,
                 _ => u64::from(value as u32),
             };
-            field.integer(spec.conversion, number, false, out)
+            if spec.conversion == b'u' {
+                decimal_integer(field, b'u', number, false, out, grouping)
+            } else {
+                field.integer(spec.conversion, number, false, out)
+            }
         }
         b'p' => field.integer(b'p', value.address() as usize as u64, false, out),
         b'c' => {
@@ -474,7 +539,7 @@ unsafe fn render<O: PrintOutput>(
         },
         b's' => field.text(unsafe { string(value.address().cast(), field.precision) }, out),
         b'n' => unsafe { store_count(value.address(), kind, out.count) },
-        _ => float::write_float(field, spec.conversion, value.integer(), out),
+        _ => float::write_float(field, spec.conversion, value.integer(), NumericStyle { radix: numeric.radix_byte(), grouping }, out),
     }
 }
 
@@ -587,7 +652,7 @@ mod tests {
     fn expect(format_string: &[u8], arguments: &[Argument], expected: &[u8]) {
         let mut arguments = arguments.iter().copied();
         let mut count = 0;
-        let result = unsafe { format(format_string, false, |_| arguments.next().unwrap(), &mut |bytes: &[u8]| {
+        let result = unsafe { format(format_string, false, &crate::format::POSIX_NUMERIC, |_| arguments.next().unwrap(), &mut |bytes: &[u8]| {
             assert_eq!(bytes, &expected[count..count + bytes.len()]);
             count += bytes.len();
             Ok(())
@@ -606,7 +671,7 @@ mod tests {
             b"  002a|wo|0x2a",
         );
         for invalid in [b"%2$d".as_slice(), b"%1$d%d", b"%1$d%1$llx", b"%1$*d"] {
-            let result = unsafe { format(invalid, false, |_| panic!("unvalidated argument"), &mut |_: &[u8]| Ok(())) };
+            let result = unsafe { format(invalid, false, &crate::format::POSIX_NUMERIC, |_| panic!("unvalidated argument"), &mut |_: &[u8]| Ok(())) };
             assert_eq!(result, Err(EINVAL));
         }
     }
@@ -624,7 +689,7 @@ mod tests {
         ].into_iter();
         let mut output = [0; 10];
         let mut used = 0;
-        let result = unsafe { format_wide(&pattern, false, |kind| {
+        let result = unsafe { format_wide(&pattern, false, &crate::format::POSIX_NUMERIC, |kind| {
             assert!(matches!(kind, Kind::WideString | Kind::Int | Kind::Count32));
             args.next().unwrap()
         }, |data| {

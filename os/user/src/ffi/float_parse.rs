@@ -7,7 +7,7 @@ use crate::{
     ENOMEM, ERANGE,
 };
 
-use super::{failure, free, malloc, multibyte::Wchar, wide_strings::wcslen};
+use super::{failure, free, malloc, multibyte::Wchar, wide_strings::wcslen, locale::numeric_locale};
 
 /// # Safety
 /// Input must point to a readable NUL-terminated string.
@@ -21,14 +21,21 @@ unsafe fn convert<T: Copy + Into<i32>>(
     end: *mut *mut T,
     text: &[T],
     format: Format,
-    decimal: impl FnOnce(Format, &[T]) -> Option<u64>,
+    decimal: impl FnOnce(Format, &[T], u8) -> Result<Option<u64>, u32>,
 ) -> u64 {
     let mut consumed = 0;
     let mut bits = 0;
-    if let Some(token) = float_parse::subject(text) {
+    let radix = numeric_locale().radix_byte();
+    if let Some(token) = float_parse::subject(text, radix) {
         let span = token.start..token.end;
         let end = token.end;
-        if let Some((value, range)) = format.bits(token, || decimal(format, &text[span])) {
+        if let Some((value, range)) = format.bits(token, || match decimal(format, &text[span], radix) {
+            Ok(value) => value,
+            Err(error) => {
+                failure(error as i32);
+                None
+            }
+        }) {
             bits = value;
             consumed = end;
             if range {
@@ -47,15 +54,27 @@ unsafe fn narrow(input: *const c_char, end: *mut *mut c_char, format: Format) ->
         failure(super::EFAULT);
         return 0;
     };
-    unsafe { convert(input.cast::<u8>(), end.cast(), input_c.to_bytes(), format, Format::decimal) }
+    unsafe { convert(input.cast::<u8>(), end.cast(), input_c.to_bytes(), format, byte_decimal) }
 }
 
-pub(super) fn wide_decimal(format: Format, text: &[Wchar]) -> Result<Option<u64>, u32> {
-    // The subject scanner has already limited decimal tokens to ASCII.
+pub(super) fn byte_decimal(format: Format, text: &[u8], radix: u8) -> Result<Option<u64>, u32> {
+    if radix == b'.' || !text.contains(&radix) {
+        return Ok(format.decimal(text));
+    }
+    normalized_decimal(format, text, radix)
+}
+
+pub(super) fn normalized_decimal<T: Copy + Into<i32>>(
+    format: Format, text: &[T], radix: u8,
+) -> Result<Option<u64>, u32> {
+    let normalize = |value: T| {
+        let byte = value.into() as u8;
+        if byte == radix { b'.' } else { byte }
+    };
     let mut stack = [0; 128];
     if text.len() <= stack.len() {
         for (dst, &src) in stack.iter_mut().zip(text) {
-            *dst = src as u8;
+            *dst = normalize(src);
         }
         return Ok(format.decimal(&stack[..text.len()]));
     }
@@ -64,7 +83,7 @@ pub(super) fn wide_decimal(format: Format, text: &[Wchar]) -> Result<Option<u64>
         return Err(ENOMEM);
     }
     for (index, &src) in text.iter().enumerate() {
-        unsafe { buffer.add(index).write(src as u8) };
+        unsafe { buffer.add(index).write(normalize(src)) };
     }
     let result = format.decimal(unsafe { slice::from_raw_parts(buffer, text.len()) });
     unsafe { free(buffer.cast()) };
@@ -77,13 +96,7 @@ unsafe fn wide(input: *const Wchar, end: *mut *mut Wchar, format: Format) -> u64
         return 0;
     }
     let text = unsafe { slice::from_raw_parts(input, wcslen(input)) };
-    unsafe { convert(input, end, text, format, |format, text| match wide_decimal(format, text) {
-        Ok(value) => value,
-        Err(error) => {
-            failure(error as i32);
-            None
-        }
-    }) }
+    unsafe { convert(input, end, text, format, normalized_decimal) }
 }
 
 macro_rules! float_entry {

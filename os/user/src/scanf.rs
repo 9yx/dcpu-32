@@ -296,6 +296,7 @@ impl From<u32> for Stop {
 pub(crate) struct Locale {
     pub utf8: bool,
     pub wide_input: bool,
+    pub radix: u8,
     pub whitespace: fn(i32) -> bool,
 }
 
@@ -358,7 +359,7 @@ pub(crate) fn scan<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>
     mut format: &[T],
     locale: Locale,
     scratch: &mut impl Scratch<T>,
-    mut decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
+    mut decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
     mut assign: impl FnMut(Option<usize>, Target, Value<'_, T>) -> Result<(), u32>,
 ) -> ResultCount {
     let mut result = ResultCount { assigned: 0, completed: false, failure: None };
@@ -414,13 +415,13 @@ pub(crate) fn scan<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>
                     Value::Text(field.scratch.data(), spec.kind != b'c', length)
                 }
                 b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
-                    field.floating()?;
+                    field.floating(locale.radix)?;
                     let bytes = field.scratch.data();
-                    let subject = float_parse::subject(bytes).filter(|token| token.end == bytes.len())
+                    let subject = float_parse::subject(bytes, locale.radix).filter(|token| token.end == bytes.len())
                         .ok_or(Stop::Match)?;
                     let format = if spec.target == Target::Float { Format::Single } else { Format::Double };
                     let start = subject.start;
-                    let parsed = if subject.is_decimal() { decimal(format, &bytes[start..])? } else { None };
+                    let parsed = if subject.is_decimal() { decimal(format, &bytes[start..], locale.radix)? } else { None };
                     let (bits, _) = format.bits(subject, || parsed).ok_or(Stop::Match)?;
                     Value::Bits(bits)
                 }
@@ -481,7 +482,7 @@ mod tests {
         Input::new(move || Ok(bytes.next()))
     }
 
-    const BYTE: Locale = Locale { utf8: false, wide_input: false, whitespace: byte_whitespace };
+    const BYTE: Locale = Locale { utf8: false, wide_input: false, radix: b'.', whitespace: byte_whitespace };
     const WIDE: Locale = Locale { wide_input: true, ..BYTE };
 
     #[test]
@@ -495,7 +496,7 @@ mod tests {
             (b"ab", b"%3c", 2, None),
         ] {
             let mut input = input(text);
-            let result = scan(&mut input, format, BYTE, &mut Vec::new(), |fmt, data| Ok(fmt.decimal(data)), |_, _, _| panic!("no assignment"));
+            let result = scan(&mut input, format, BYTE, &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |_, _, _| panic!("no assignment"));
             assert_eq!(result.assigned, 0, "{text:?}");
             assert_eq!(result.failure, None);
             assert_eq!(input.consumed, count);
@@ -507,7 +508,7 @@ mod tests {
     fn whitespace_width_and_text_count_track_consumed_input() {
         let mut input = input(b"  9:abc!");
         let mut values = 0;
-        let result = scan(&mut input, b"%*d:%3[a-c]%n", BYTE, &mut Vec::new(), |fmt, data| Ok(fmt.decimal(data)), |pos, target, value| {
+        let result = scan(&mut input, b"%*d:%3[a-c]%n", BYTE, &mut Vec::new(), |fmt, data, _| Ok(fmt.decimal(data)), |pos, target, value| {
             assert_eq!(pos, None);
             match (target, value) {
                 (Target::Bytes, Value::Text(b"abc", true, 3)) |
@@ -532,7 +533,7 @@ mod tests {
         format[5] = 0x401;
         format[7] = 0x402;
         let mut assignments = 0;
-        let result = scan(&mut input, &format, WIDE, &mut Vec::new(), |_, _| unreachable!(), |_, target, value| {
+        let result = scan(&mut input, &format, WIDE, &mut Vec::new(), |_, _, _| unreachable!(), |_, target, value| {
             match (target, value) {
                 (Target::Wide, Value::Text([0x401, 0x402], true, 2)) |
                 (Target::Signed32, Value::Bits(3)) => assignments += 1,

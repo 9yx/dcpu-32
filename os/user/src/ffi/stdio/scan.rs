@@ -4,7 +4,7 @@ use core::{ffi::{c_char, c_int, c_void, VaList}, mem::size_of, ptr, slice};
 
 use crate::{
     encoding::multibyte::{decode, encode},
-    ffi::{allocation::grow_buffer, float_parse::wide_decimal, free, malloc, multibyte::Wchar, wide_strings::wcslen},
+    ffi::{allocation::grow_buffer, float_parse::{byte_decimal, normalized_decimal}, free, malloc, multibyte::Wchar, wide_strings::wcslen},
     float_parse::Format,
     scanf::{self, Input, Locale, Scratch, Target, Value},
     EILSEQ, EINVAL, ENOMEM, EOVERFLOW,
@@ -12,7 +12,7 @@ use crate::{
 
 use super::{c_string, get_byte, report, stdin, wide::{get_character, push_character},
     with_oriented_file, File, Orientation, EOF};
-use super::super::{locale::uses_utf8, wctype::utf8_whitespace};
+use super::super::{locale::{numeric_locale, uses_utf8}, wctype::utf8_whitespace};
 
 struct TokenBuffer<T> {
     local: [T; 128],
@@ -198,6 +198,7 @@ fn scan_locale(wide_input: bool) -> Locale {
     Locale {
         utf8,
         wide_input,
+        radix: numeric_locale().radix_byte(),
         whitespace: if wide_input && utf8 { utf8_whitespace } else { scanf::byte_whitespace },
     }
 }
@@ -207,7 +208,7 @@ unsafe fn scan<T: Copy + Default + Into<i32>>(
     format: &[T],
     args: &mut VaList<'_>,
     locale: Locale,
-    decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
+    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
 ) -> Result<scanf::ResultCount, u32> {
     let positions = scanf::positions(format)?;
     let mut pointers = positions.map(|_| ptr::null_mut());
@@ -229,13 +230,9 @@ unsafe fn scan<T: Copy + Default + Into<i32>>(
     }))
 }
 
-fn byte_decimal(format: Format, text: &[u8]) -> Result<Option<u64>, u32> {
-    Ok(format.decimal(text))
-}
-
 unsafe fn string_units<T: Copy + Default + Into<i32>>(
     data: &[T], format: &[T], args: &mut VaList<'_>, wide: bool,
-    decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
+    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
     let mut data = data.iter().copied();
     let mut input = Input::new(|| Ok(data.next()));
@@ -258,7 +255,7 @@ unsafe fn stream_units<T: Copy + Default + Into<i32>>(
     stream: *mut File, format: &[T], args: &mut VaList<'_>, orientation: Orientation,
     read: fn(&mut File, usize) -> Result<Option<T>, u32>,
     push_back: fn(&mut File, &[T]) -> Result<bool, u32>,
-    decimal: impl FnMut(Format, &[T]) -> Result<Option<u64>, u32>,
+    decimal: impl FnMut(Format, &[T], u8) -> Result<Option<u64>, u32>,
 ) -> Result<c_int, u32> {
     with_oriented_file(stream, orientation, |file, index| {
         let (result, pending) = {
@@ -303,14 +300,14 @@ unsafe fn wide_string(input: *const Wchar, format: *const Wchar, args: &mut VaLi
     report((|| {
         let data = unsafe { wide_c_string(input) }?;
         let format = unsafe { wide_c_string(format) }?;
-        unsafe { string_units(data, format, args, true, wide_decimal) }
+        unsafe { string_units(data, format, args, true, normalized_decimal) }
     })(), EOF)
 }
 
 unsafe fn wide_stream(file: *mut File, format: *const Wchar, args: &mut VaList<'_>) -> c_int {
     report((|| {
         let format = unsafe { wide_c_string(format) }?;
-        unsafe { stream_units(file, format, args, Orientation::Wide, get_character, |file, pending| push_character(file, pending[0]), wide_decimal) }
+        unsafe { stream_units(file, format, args, Orientation::Wide, get_character, |file, pending| push_character(file, pending[0]), normalized_decimal) }
     })(), EOF)
 }
 

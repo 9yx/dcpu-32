@@ -318,6 +318,59 @@ static void check_russian_time(void) {
     freelocale(russian);
 }
 
+static void check_russian_numeric(void) {
+    locale_t russian = newlocale(LC_NUMERIC_MASK, "ru_RU.UTF-8", NULL);
+    if (russian == NULL || strcmp(nl_langinfo_l(RADIXCHAR, russian), ",") != 0 ||
+        strcmp(nl_langinfo_l(THOUSEP, russian), "\xc2\xa0") != 0 ||
+        strcmp(nl_langinfo_l(CODESET, russian), "ISO-8859-1") != 0 ||
+        strcmp(localeconv()->decimal_point, ".") != 0 ||
+        uselocale(russian) != LC_GLOBAL_LOCALE ||
+        strcmp(localeconv()->decimal_point, ",") != 0 ||
+        strcmp(localeconv()->thousands_sep, "\xc2\xa0") != 0 ||
+        (unsigned char)localeconv()->grouping[0] != 3 || localeconv()->grouping[1] != 0)
+        _Exit(150);
+
+    const char *decimal = "-12,5e1!";
+    const char *hexadecimal = "0x1,8p+2!";
+    char *end;
+    wchar_t *wide_end;
+    if (strtod(decimal, &end) != -125.0 || *end != '!' ||
+        strtod(hexadecimal, &end) != 6.0 || *end != '!' ||
+        strtod("1.5", &end) != 1.0 || *end != '.' ||
+        strtod("1\xc2\xa0" "234,5", &end) != 1.0 || (unsigned char)*end != 0xc2 ||
+        wcstod(L"0x1,8p+2!", &wide_end) != 6.0 || *wide_end != L'!') _Exit(151);
+
+    double value = 0;
+    int count = 0;
+    if (sscanf(decimal, "%lf%n", &value, &count) != 1 || value != -125.0 || count != 7 ||
+        swscanf(L"0x1,8p+2!", L"%la%n", &value, &count) != 1 ||
+        value != 6.0 || count != 8) _Exit(152);
+
+    char output[96];
+    if (snprintf(output, sizeof(output), "%'.2f|%'+9d|%#.0f|%.1a%n",
+                 12345.5, 1234, 1.0, 1.5, &count) <= 0 ||
+        strcmp(output, "12\xc2\xa0" "345,50|  +1\xc2\xa0" "234|1,|0x1,8p+0") != 0 ||
+        (size_t)count != strlen(output)) _Exit(153);
+
+    wchar_t wide[48];
+    if (swprintf(wide, 48, L"%'10.1f|%'.0f%n", 1234.5, 1234.0, &count) != 16 ||
+        count != 16 || wcscmp(wide, L"   1\xa0" L"234,5|1\xa0" L"234") != 0)
+        _Exit(154);
+
+    FILE *stream = tmpfile();
+    if (stream == NULL || fputs("3,25!", stream) < 0 || fflush(stream) != 0) _Exit(155);
+    rewind(stream);
+    if (fscanf(stream, "%lf%n", &value, &count) != 1 || value != 3.25 ||
+        count != 4 || ftell(stream) != 4 || fgetc(stream) != '!' || fclose(stream) != 0)
+        _Exit(156);
+
+    if (uselocale(LC_GLOBAL_LOCALE) != russian ||
+        strcmp(localeconv()->decimal_point, ".") != 0 ||
+        snprintf(output, sizeof(output), "%'.1f", 1234.5) != 6 ||
+        strcmp(output, "1234.5") != 0) _Exit(157);
+    freelocale(russian);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -362,6 +415,7 @@ void _start(void) {
     check_utf8_printf();
     check_utf8_scanf();
     check_russian_time();
+    check_russian_numeric();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }

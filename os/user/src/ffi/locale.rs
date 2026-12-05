@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
+use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
 
 pub const LC_CTYPE: c_int = 0;
 pub const LC_NUMERIC: c_int = 1;
@@ -70,7 +70,6 @@ pub fn builtin_charmap_names() -> impl Iterator<Item = &'static CStr> {
 }
 
 const EMPTY: *mut c_char = c"".as_ptr().cast_mut();
-pub(super) const NUMERIC_RADIX: &CStr = c".";
 const LOCALE_ENV: [&CStr; LC_ALL as usize] = [c"LC_CTYPE", c"LC_NUMERIC", c"LC_TIME",
     c"LC_COLLATE", c"LC_MONETARY", c"LC_MESSAGES"];
 
@@ -102,8 +101,8 @@ pub struct Lconv {
     pub int_n_sign_posn: c_char,
 }
 
-static mut CONVENTIONS: Lconv = Lconv {
-    decimal_point: NUMERIC_RADIX.as_ptr().cast_mut(),
+const POSIX_CONVENTIONS: Lconv = Lconv {
+    decimal_point: POSIX_NUMERIC.radix.as_ptr().cast_mut(),
     thousands_sep: EMPTY,
     grouping: EMPTY,
     int_curr_symbol: EMPTY,
@@ -127,6 +126,14 @@ static mut CONVENTIONS: Lconv = Lconv {
     int_n_sep_by_space: c_char::MAX,
     int_p_sign_posn: c_char::MAX,
     int_n_sign_posn: c_char::MAX,
+};
+
+static mut CONVENTIONS: Lconv = POSIX_CONVENTIONS;
+static mut RUSSIAN_CONVENTIONS: Lconv = Lconv {
+    decimal_point: RUSSIAN_NUMERIC.radix.as_ptr().cast_mut(),
+    thousands_sep: RUSSIAN_NUMERIC.thousands.as_ptr().cast_mut(),
+    grouping: RUSSIAN_NUMERIC.grouping.as_ptr().cast_mut(),
+    ..POSIX_CONVENTIONS
 };
 
 fn category_mask(category: c_int) -> Option<c_int> {
@@ -178,6 +185,7 @@ static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
 static GLOBAL_UTF8: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
+static GLOBAL_RUSSIAN_NUMERIC: AtomicBool = AtomicBool::new(false);
 
 impl Locale {
     const POSIX: Self = Self {
@@ -313,6 +321,19 @@ pub fn time_locale() -> &'static TimeLocale {
     unsafe { time_locale_for(uselocale(ptr::null_mut())) }
 }
 
+pub(super) unsafe fn numeric_locale_for(locale: *mut Locale) -> &'static NumericLocale {
+    let russian = if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        GLOBAL_RUSSIAN_NUMERIC.load(Ordering::Acquire)
+    } else {
+        matches!(unsafe { (*locale).categories[LC_NUMERIC as usize] }, Builtin::Russian)
+    };
+    if russian { &RUSSIAN_NUMERIC } else { &POSIX_NUMERIC }
+}
+
+pub(super) fn numeric_locale() -> &'static NumericLocale {
+    unsafe { numeric_locale_for(uselocale(ptr::null_mut())) }
+}
+
 pub(super) fn uses_utf8() -> bool {
     unsafe { locale_uses_utf8(uselocale(ptr::null_mut())) }
 }
@@ -334,6 +355,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
         if !name.is_null() {
             let locale = unsafe { selected(mask, CStr::from_ptr(name), GLOBAL) }?;
             unsafe { GLOBAL = locale };
+            GLOBAL_RUSSIAN_NUMERIC.store(matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_UTF8.store(!matches!(locale.categories[LC_CTYPE as usize], Builtin::Posix), Ordering::Release);
         }
@@ -345,7 +367,11 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
 
 #[no_mangle]
 pub extern "C" fn localeconv() -> *mut Lconv {
-    ptr::addr_of_mut!(CONVENTIONS)
+    if core::ptr::eq(numeric_locale(), &RUSSIAN_NUMERIC) {
+        ptr::addr_of_mut!(RUSSIAN_CONVENTIONS)
+    } else {
+        ptr::addr_of_mut!(CONVENTIONS)
+    }
 }
 
 fn allocate_locale(value: Locale) -> *mut Locale {

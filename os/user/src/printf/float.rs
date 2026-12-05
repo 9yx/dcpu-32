@@ -1,7 +1,8 @@
-//! Binary64 conversions for the C locale.
+//! Locale-aware binary64 conversions.
 use core::fmt::{self, Write};
 
 use crate::{format::{unsigned, Field, Output}, EOVERFLOW};
+use super::{Counted, NumericStyle, PrintOutput};
 
 const LOWER: &[u8; 16] = b"0123456789abcdef";
 const UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -33,8 +34,8 @@ impl Write for Digits {
     }
 }
 
-pub(super) fn write_float(
-    field: Field, kind: u8, bits: u64, out: &mut impl Output<Error = u32>,
+pub(super) fn write_float<O: PrintOutput>(
+    field: Field, kind: u8, bits: u64, mut number_style: NumericStyle, out: &mut Counted<'_, O>,
 ) -> Result<(), u32> {
     let upper = kind.is_ascii_uppercase();
     let kind = kind.to_ascii_lowercase();
@@ -51,7 +52,8 @@ pub(super) fn write_float(
         return field.render(sign, word.len(), false, out, |out| out.bytes(word));
     }
     if kind == b'a' {
-        return hexadecimal(field, magnitude, sign, upper, out);
+        number_style.grouping = None;
+        return hexadecimal(field, magnitude, sign, upper, number_style, out);
     }
 
     let mut digits = Digits::new();
@@ -99,7 +101,7 @@ pub(super) fn write_float(
     let suffix = exponent.map_or(&[][..], |exp| {
         exponent_bytes(&mut suffix, exp, if upper { b'E' } else { b'e' }, 2)
     });
-    numeric(field, sign, body, point, zeros, suffix, out)
+    numeric(field, sign, body, point != 0, zeros, suffix, number_style, out)
 }
 
 fn fixed(digits: &mut Digits, value: f64, precision: usize) -> Result<(), u32> {
@@ -141,8 +143,8 @@ fn exponent_bytes(buffer: &mut [u8; 8], exponent: i32, letter: u8, minimum: usiz
     &buffer[..2 + count]
 }
 
-fn hexadecimal(
-    field: Field, bits: u64, sign: &[u8], upper: bool, out: &mut impl Output<Error = u32>,
+fn hexadecimal<O: PrintOutput>(
+    field: Field, bits: u64, sign: &[u8], upper: bool, style: NumericStyle, out: &mut Counted<'_, O>,
 ) -> Result<(), u32> {
     let bias = (bits >> 52) as i32;
     let exponent = if bits == 0 { 0 } else { bias.max(1) - 1023 };
@@ -176,18 +178,29 @@ fn hexadecimal(
     let mut prefix = [0; 3];
     prefix[..sign.len()].copy_from_slice(sign);
     prefix[sign.len()..sign.len() + 2].copy_from_slice(if upper { b"0X" } else { b"0x" });
-    numeric(field, &prefix[..sign.len() + 2], &body[..start + places], 0, precision - places, suffix, out)
+    numeric(field, &prefix[..sign.len() + 2], &body[..start + places], false, precision - places, suffix, style, out)
 }
 
-fn numeric(
-    field: Field, prefix: &[u8], body: &[u8], point: usize, zeros: usize, suffix: &[u8],
-    out: &mut impl Output<Error = u32>,
+fn numeric<O: PrintOutput>(
+    field: Field, prefix: &[u8], body: &[u8], force_point: bool, zeros: usize, suffix: &[u8],
+    style: NumericStyle, out: &mut Counted<'_, O>,
 ) -> Result<(), u32> {
-    let length = body.len() + point + zeros + suffix.len();
+    let decimal = body.iter().position(|&byte| byte == b'.');
+    let integer_end = decimal.unwrap_or(body.len());
+    let separator_count = style.grouping.map_or(0, |grouping| grouping.extra::<O>(integer_end));
+    let length = body.len() + usize::from(force_point) + zeros + suffix.len() + separator_count;
     field.render(prefix, length, field.zero, out, |out| {
-        out.bytes(body)?;
-        if point != 0 {
-            out.bytes(b".")?;
+        let integer = &body[..integer_end];
+        if let Some(grouping) = style.grouping {
+            grouping.write(out, integer)?;
+        } else {
+            out.bytes(integer)?;
+        }
+        if decimal.is_some() || force_point {
+            out.bytes(&[style.radix])?;
+        }
+        if let Some(point) = decimal {
+            out.bytes(&body[point + 1..])?;
         }
         out.repeat(b'0', zeros)?;
         out.bytes(suffix)

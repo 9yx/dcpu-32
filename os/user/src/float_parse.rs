@@ -134,7 +134,7 @@ fn exponent<T: Copy + Into<i32>>(input: &[T], index: &mut usize, marker: u8) -> 
     if negative { -value } else { value }
 }
 
-fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize) -> Option<(Hex, usize)> {
+fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize, radix: u8) -> Option<(Hex, usize)> {
     let mut end = start;
     let mut significand = 0u64;
     let mut sticky = false;
@@ -143,7 +143,7 @@ fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize) -> Option<(Hex, usize)
     let mut digits = 0;
     let mut point = false;
     while let Some(byte) = input.get(end).copied().map(ascii) {
-        if byte == b'.' && !point {
+        if byte == radix && !point {
             point = true;
         } else {
             let Some(digit) = (byte as char).to_digit(16) else { break };
@@ -172,7 +172,7 @@ fn hex_at<T: Copy + Into<i32>>(input: &[T], start: usize) -> Option<(Hex, usize)
     Some((Hex { significand, sticky, scale }, end))
 }
 
-pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T]) -> Option<Subject> {
+pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T], radix: u8) -> Option<Subject> {
     let start = input.iter().take_while(|&&value| matches!(ascii(value), b' ' | b'\t'..=b'\r')).count();
     let negative = starts_at(input, start, b"-");
     let digits = start + usize::from(negative || starts_at(input, start, b"+"));
@@ -196,7 +196,7 @@ pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T]) -> Option<Subject> {
         return make(end, Kind::Nan);
     }
     if starts_at(input, digits, b"0x") {
-        if let Some((hex, end)) = hex_at(input, digits + 2) {
+        if let Some((hex, end)) = hex_at(input, digits + 2, radix) {
             return make(end, Kind::Hex(hex));
         }
     }
@@ -206,7 +206,7 @@ pub(crate) fn subject<T: Copy + Into<i32>>(input: &[T]) -> Option<Subject> {
     let mut seen = false;
     let mut nonzero = false;
     while let Some(byte) = input.get(end).copied().map(ascii) {
-        if byte == b'.' && !point {
+        if byte == radix && !point {
             point = true;
         } else if byte.is_ascii_digit() {
             seen = true;
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     fn parse(input: &[u8], format: Format) -> Option<(u64, bool, usize)> {
-        let token = subject(input)?;
+        let token = subject(input, b'.')?;
         let (start, end) = (token.start, token.end);
         let (bits, range) = format.bits(token, || format.decimal(&input[start..end]))?;
         Some((bits, range, end))

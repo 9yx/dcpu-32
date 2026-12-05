@@ -1,5 +1,28 @@
 //! Field rendering shared by the C library and the guest printf utility.
 
+use core::ffi::CStr;
+
+pub(crate) struct NumericLocale {
+    pub radix: &'static CStr,
+    pub thousands: &'static CStr,
+    pub grouping: &'static CStr,
+}
+
+impl NumericLocale {
+    pub fn radix_byte(&self) -> u8 {
+        self.radix.to_bytes()[0]
+    }
+}
+
+pub(crate) static POSIX_NUMERIC: NumericLocale = NumericLocale {
+    radix: c".", thousands: c"", grouping: c"",
+};
+
+// Russian number symbols and the inherited decimal pattern from Unicode CLDR 48.
+pub(crate) static RUSSIAN_NUMERIC: NumericLocale = NumericLocale {
+    radix: c",", thousands: c" ", grouping: c"\x03",
+};
+
 pub trait Output {
     type Error;
 
@@ -72,6 +95,18 @@ impl Field {
     pub fn integer<O: Output + ?Sized>(
         self, kind: u8, value: u64, negative: bool, output: &mut O,
     ) -> Result<(), O::Error> {
+        self.integer_with(kind, value, negative, output, |field, prefix, digits, zeros, out| {
+            field.render(prefix, zeros + digits.len(), field.zero && field.precision.is_none(), out, |out| {
+                out.repeat(b'0', zeros)?;
+                out.bytes(digits)
+            })
+        })
+    }
+
+    pub(crate) fn integer_with<O: Output + ?Sized>(
+        self, kind: u8, value: u64, negative: bool, out: &mut O,
+        render: impl FnOnce(Self, &[u8], &[u8], usize, &mut O) -> Result<(), O::Error>,
+    ) -> Result<(), O::Error> {
         let radix = match kind { b'o' => 8, b'p' | b'x' | b'X' => 16, _ => 10 };
         let letters = if kind == b'X' { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
         let mut buffer = [0; 22];
@@ -91,10 +126,7 @@ impl Field {
         if self.alternate && kind == b'o' && digits.first() != Some(&b'0') {
             zeros = zeros.max(1);
         }
-        self.render(prefix, zeros + digits.len(), self.zero && self.precision.is_none(), output, |out| {
-            out.repeat(b'0', zeros)?;
-            out.bytes(digits)
-        })
+        render(self, prefix, digits, zeros, out)
     }
 }
 
