@@ -136,7 +136,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         match target {
             Target::Tmp(t) => Ok(Node::Tmp(t)),
             Target::Remote(h) => self
-                .mount(h.mount() != 0)?
+                .mount_at(h.mount())?
                 .stat_open(h)?
                 .map(|s| Node::Remote(s, Some(h)))
                 .ok_or(ENOENT),
@@ -208,7 +208,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
     }
 }
 
-const NAMES: usize = 64 + crate::tmpfs::NODES + 4;
+const NAMES: usize = super::REMOTE_MOUNTS * 32 + crate::tmpfs::NODES + 4;
 #[derive(Clone, Copy)]
 struct Name {
     text: crate::pathname::AbsolutePath,
@@ -217,7 +217,7 @@ struct Name {
 impl Target {
     fn slot(self) -> Option<usize> {
         match self {
-            Self::Tmp(t) => Some(64 + t.0),
+            Self::Tmp(t) => Some(super::REMOTE_MOUNTS * 32 + t.0),
             Self::Remote(h) => Some(h.mount() * 32 + h.index()),
             _ => None,
         }

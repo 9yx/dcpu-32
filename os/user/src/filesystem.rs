@@ -84,6 +84,8 @@ impl RemoteHandle {
         self.0 as usize % u32::BITS as usize
     }
 
+    fn in_mount(self, mount: usize) -> Self { Self((mount * 32 + self.index()) as u8) }
+
     fn devices(self) -> Self {
         Self(self.0 | u32::BITS as u8)
     }
@@ -111,7 +113,7 @@ pub enum LinkSource<'a> {
 
 /// An unopened object held by a filesystem adapter during pathname lookup.
 #[derive(Clone, Copy)]
-pub struct LookupHandle(pub(crate) u32);
+pub struct LookupHandle(pub(crate) u32, pub(crate) usize);
 
 pub(crate) enum LookupNode {
     Temporary(TmpNode),
@@ -133,7 +135,7 @@ impl LookupNode {
     }
 
     pub(crate) fn is_root(&self) -> bool {
-        matches!(self, Self::Root | Self::Remote(_, _, true))
+        matches!(self, Self::Root | Self::Remote(LookupHandle(_, 0), _, true))
     }
 }
 
@@ -160,6 +162,9 @@ pub struct MapFileIdentity {
 
 /// Operations the POSIX service requires from a 9P mount.
 pub trait ArchivePort {
+    fn has_open_files(&self) -> bool { false }
+    fn reset_connection(&mut self) {}
+
     fn reopen(&mut self,_handle:RemoteHandle,_stat:Stat,_flags:u32)->Result<RemoteHandle,u32>{Err(crate::EOPNOTSUPP)}
     fn proc_mapping(&mut self, _lease: u32, _file: crate::filesystem::MapFileIdentity, _name: &[u8]) -> Result<(), u32> { Err(crate::EOPNOTSUPP) }
     fn proc_fds(&mut self, _pid:u32, _mask:u32, _exe:bool)->Result<(),u32>{Ok(())}
@@ -606,6 +611,13 @@ impl Node {
         }
     }
 
+    fn backing_mount(self) -> usize {
+        match self {
+            Self::Remote(s, _) => network_mount(s.st_dev).unwrap_or(usize::from(s.st_dev == DEV_MOUNT_ID)),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn is_device_mount(self) -> bool {
         matches!(self, Self::Remote(stat, _) if stat.st_dev == DEV_MOUNT_ID)
     }
@@ -640,10 +652,20 @@ pub(crate) struct FileSystem<'a, D: BlockDevice> {
     archive: Archive<D>,
     remote: Option<&'a mut dyn ArchivePort>,
     devices: Option<&'a mut dyn ArchivePort>,
+    pub(crate) networks: [Option<&'a mut dyn ArchivePort>; dcpu32_os_abi::NETWORK_NAMESPACES],
+    pub(crate) network_group: usize,
     device_page_owner: u32,
     pty_events: Option<fn(u32, u32)>,
     pub(crate) console_atime: crate::stat::Timespec,
     tmp: TmpFs<'a>,
+}
+
+pub(crate) const REMOTE_MOUNTS: usize = 2 + dcpu32_os_abi::NETWORK_NAMESPACES;
+pub(crate) const NETWORK_DEVICE: u32 = 0x4e45_5400;
+
+pub(crate) fn network_mount(device: u32) -> Option<usize> {
+    let group = device.checked_sub(NETWORK_DEVICE)? as usize;
+    (group < dcpu32_os_abi::NETWORK_NAMESPACES).then_some(2 + group)
 }
 
 const TMP_MOUNT: &[u8] = b"tmp";
@@ -656,6 +678,7 @@ pub(crate) const SYSNAME_RDEV:u32=0x0001_0002;
 pub(crate) const ENTROPY_RDEV: u32 = 0x0001_0001;
 const ROOT_END: u64 = 1 << 33;
 const ROOT_AFTER_TMP: u64 = ROOT_END + 1;
+const ROOT_AFTER_DEV: u64 = ROOT_END + 2;
 
 impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn path_limit(
@@ -666,7 +689,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) if !file.is_root() || self.remote.is_none() => {
                 crate::archive::path_limit(limit, self.archive.statvfs().f_blocks)
             }
-            _ => self.remote.as_deref_mut().ok_or(EINVAL)?
+            _ => self.mount_at(node.backing_mount())?
                 .path_limit(Self::remote_stat_object(node, resolved)?, limit)?,
         };
         match (limit, value) {
@@ -689,7 +712,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return self.device_statvfs();
         }
         let object = Self::remote_stat_object(node, resolved)?;
-        self.remote.as_deref_mut().ok_or(crate::ENOTSUP)?.statvfs(object)
+        self.mount_at(node.backing_mount())?.statvfs(object)
     }
 
     pub(crate) fn device_statvfs(&mut self) -> Result<crate::statvfs::StatVfs, u32> {
@@ -703,6 +726,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         output[..names.len()].copy_from_slice(names);
         let mut end = names.len();
+        if self.networks[self.network_group].is_some() {
+            output[end..end + 5].copy_from_slice(b"/net\0");
+            end += 5;
+        }
         if let Some(port) = self.remote.as_deref_mut() {
             let (len, proc) = match port.boot_mount(&mut output[end..end + dcpu32_os_abi::BOOT_MOUNT_PATH_BYTES]) {
                 Err(crate::ESRCH) => return Ok(end),
@@ -741,7 +768,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) const fn new(device: D) -> Self {
-        Self { mounts: crate::pathname::mounts::MountNamespaces::new(), sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
+        Self { mounts: crate::pathname::mounts::MountNamespaces::new(), sealable_inodes:[0;crate::tmpfs::NODES],proc_links:proc_links::ProcLinks::new(), notices:crate::linux_inotify::Hub::new(), locations: notifications::Locations::new(), archive: Archive::new(device), remote: None, devices: None, networks: [const { None }; dcpu32_os_abi::NETWORK_NAMESPACES], network_group: 0, device_page_owner: dcpu32_os_abi::SERVER_PID, pty_events: None,
             console_atime: crate::stat::Timespec::new(0, 0), tmp: TmpFs::new(&mut []) }
     }
 
@@ -769,6 +796,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, node: Node, writer: Option<RemoteHandle>,
     ) -> Result<Option<(u32, SharedExtent)>, u32> {
         let Node::Remote(_, Some(handle)) = node else { return Ok(None); };
+        if handle.mount() >= 2 { return Ok(None); }
         let devices = node.is_device_mount();
         let owner = if devices { self.device_page_owner } else { dcpu32_os_abi::ARCHIVE_PID };
         Ok(self.mount(devices)?.shared_extent(handle, writer)?.map(|extent| (owner, extent)))
@@ -776,7 +804,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn release_remote_extent(&mut self, node: Node) -> Result<(), u32> {
         match node {
-            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.release_extent(handle),
+            Node::Remote(_, Some(handle)) => self.mount_at(node.backing_mount())?.release_extent(handle),
             _ => Ok(()),
         }
     }
@@ -848,7 +876,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn mount(&mut self, devices: bool) -> Result<&mut (dyn ArchivePort + 'a), u32> {
-        let mount = if devices { &mut self.devices } else { &mut self.remote };
+        self.mount_at(usize::from(devices))
+    }
+
+    fn mount_at(&mut self, index: usize) -> Result<&mut (dyn ArchivePort + 'a), u32> {
+        let mount = match index {
+            0 => &mut self.remote,
+            1 => &mut self.devices,
+            n => self.networks.get_mut(n - 2).ok_or(EBADF)?,
+        };
         mount.as_deref_mut().ok_or(EBADF)
     }
 
@@ -856,10 +892,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.devices.as_deref_mut().ok_or(crate::ENOSYS)?.read_entropy(output)
     }
 
-    pub(crate) fn close_released(&mut self, released: [u32; 2]) {
+    pub(crate) fn close_released(&mut self, released: [u32; REMOTE_MOUNTS]) {
         self.close_notices(released);
         for (mount, mut closed) in released.into_iter().enumerate() {
-            let Ok(port) = self.mount(mount != 0) else { continue; };
+            let Ok(port) = self.mount_at(mount) else { continue; };
             while closed != 0 {
                 let index = closed.trailing_zeros();
                 closed &= !(1 << index);
@@ -883,6 +919,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn live_directory(&self, node: Node) -> bool {
+        if node.backing_mount() >= 2 { return node.is_directory(); }
         matches!(node, Node::Remote(..)) && !node.is_device_mount()
             && self.remote.as_ref().is_some_and(|port| {
                 port.writable() || node.remote_handle().is_some_and(|handle| port.has_directory_anchor(handle))
@@ -916,13 +953,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     pub(crate) fn retain_cwd(&mut self, handle: RemoteHandle) {
-        if let Some(port) = self.remote.as_deref_mut() {
+        if let Ok(port) = self.mount_at(handle.mount()) {
             port.retain(handle);
         }
     }
 
     pub(crate) fn release_remote(&mut self, handle: RemoteHandle) {
-        if let Ok(port) = self.mount(handle.mount() != 0) {
+        if let Ok(port) = self.mount_at(handle.mount()) {
             port.close(handle);
         }
     }
@@ -941,6 +978,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             // A partial 9P walk cannot report the failing component's errno.
             TmpFs::check_name(name.rsplit(|&byte| byte == b'/').next().unwrap())?;
             self.temp().find(name).map(Node::Tmp)
+        } else if let Some(port) = self.networks[self.network_group].as_deref_mut()
+            .filter(|_| path == b"net" || path.starts_with(b"net/")) {
+            port.lookup_stat(path, metadata).map(|stat| Node::Remote(stat, None))
         } else if let Some(port) = self.devices.as_deref_mut()
             .filter(|_| path == DEV_MOUNT || path.starts_with(DEV_PREFIX))
         {
@@ -1059,7 +1099,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match metadata.mode & S_IFMT {
             S_IFSOCK => return Err(ENXIO),
-            S_IFCHR if !node.is_device_mount() => {
+            S_IFCHR if node.backing_mount() == 0 => {
                 return self.open_character_device(node, parent, name, access, open_terminal);
             }
             S_IFBLK if !node.is_device_mount() => return Err(ENXIO),
@@ -1084,7 +1124,8 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match node {
             Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
-                let handle=self.mount(false)?.reopen(handle,stat,flags&(O_WRONLY|O_RDWR|O_TRUNC|O_DIRECTORY))?;
+                let mount = handle.mount();
+                let handle=self.mount_at(mount)?.reopen(handle,stat,flags&(O_WRONLY|O_RDWR|O_TRUNC|O_DIRECTORY))?.in_mount(mount);
                 return Ok(OpenTarget::File(Node::Remote(stat,Some(handle))));
             }
             Node::Remote(stat, _) if node.is_device_mount() => {
@@ -1182,14 +1223,15 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     fn open_remote_handle(
         &mut self, stat: Stat, parent: Node, name: EntryName<'_>, flags: u32,
     ) -> Result<RemoteHandle, u32> {
-        let mount = self.mount(false)?;
+        let id = network_mount(stat.st_dev).unwrap_or(0);
+        let mount = self.mount_at(id)?;
         let handle = match name {
             EntryName::Member(path) => mount.open_flags(path, stat, flags)?,
             EntryName::Child(name) => mount.open_child(parent.remote_handle().ok_or(EBADF)?, name, stat, flags)?,
             EntryName::Walked(handle) => mount.open_lookup(handle.ok_or(EBADF)?, stat, flags)?,
             EntryName::AnchoredChild { node, .. } => mount.open_lookup(node.ok_or(EBADF)?, stat, flags)?,
         };
-        Ok(handle)
+        Ok(handle.in_mount(id))
     }
 
     fn open_archive(&mut self, node: Node, path: &[u8]) -> Result<Node, u32> {
@@ -1347,7 +1389,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read_link(&mut self, node: Node, path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
         match node {
             Node::Archive(file) => self.archive.read_link(file, output),
-            Node::Remote(..) => self.mount(node.is_device_mount())?.read_link(path, output),
+            Node::Remote(..) => self.mount_at(node.backing_mount())?.read_link(path, output),
             Node::Tmp(node) => self.temp().read_link(node, output),
             Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
         }
@@ -1360,7 +1402,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match (node, name) {
             (Node::Tmp(node), _) => self.temp().read_link(node, output),
             (Node::Remote(..), EntryName::AnchoredChild { node: Some(link), .. }) => {
-                self.mount(false)?.read_lookup_link(link, output)
+                self.mount_at(link.1)?.read_lookup_link(link, output)
             }
             (_, EntryName::Member(path)) => self.read_link(node, path, output),
             _ => Err(EINVAL),
@@ -1377,7 +1419,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         match node {
             Node::Tmp(TmpNode::ROOT) => Err(EBUSY),
-            Node::Remote(..) if node.is_device_mount() && node.is_directory() => Err(EBUSY),
+            Node::Remote(..) if node.backing_mount() != 0 && node.is_directory() => Err(EBUSY),
             Node::Archive(file) if directory && file.is_root() => Err(EBUSY),
             _ if !directory && node.is_directory() => Err(EPERM),
             Node::Tmp(_) | Node::TmpDevice(..) => {
@@ -1418,7 +1460,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 self.temp().link_at(node, directory, name.basename()?)
             }
             (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
-            (Node::Remote(..), _) if source_node.is_device_mount() != parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), _) if source_node.backing_mount() != parent.backing_mount() => Err(EXDEV),
             (Node::Remote(..), _) if !source_node.is_device_mount()
                 && self.remote.as_ref().is_some_and(|port| port.writable()) => {
                 self.change_entry(credentials, parent, None)?;
@@ -1450,7 +1492,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         }
         let mount_root = |node: Node| matches!(node, Node::Tmp(TmpNode::ROOT))
             || matches!(node, Node::Archive(file) if file.is_root())
-            || (node.is_device_mount() && node.is_directory());
+            || (node.backing_mount() != 0 && node.is_directory());
         if mount_root(src) || target_node.is_some_and(mount_root) {
             return Err(EBUSY);
         }
@@ -1463,7 +1505,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             (Node::Tmp(_), _) | (_, Node::Tmp(_)) => Err(EXDEV),
             _ if matches!((&old_name, &new_name), (EntryName::Member(old), EntryName::Member(new)) if old == new) => Ok(()),
-            (Node::Remote(..), _) if src.is_device_mount() != target_parent.is_device_mount() => Err(EXDEV),
+            (Node::Remote(..), _) if src.backing_mount() != target_parent.backing_mount() => Err(EXDEV),
             (Node::Remote(..), _) if !src.is_device_mount() => {
                 self.change_entry(credentials, source_parent, Some(src))?;
                 self.change_entry(credentials, target_parent, target_node)?;
@@ -1508,7 +1550,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let stat = port.stat(b"")?;
                 return self.require_access(subject, Node::Remote(stat, None), rights);
             }
-            if matches!(node, Node::Archive(_)) || (matches!(node, Node::Remote(..)) && !node.is_device_mount()
+            if matches!(node, Node::Archive(_)) || (matches!(node, Node::Remote(..)) && node.backing_mount() == 0
                 && !self.mount(false)?.writable_at(found.remote_object().ok_or(EBADF)?)?)
             {
                 return Err(EROFS);
@@ -1518,6 +1560,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn change_entry(&mut self, credentials: &Credentials, parent: Node, entry: Option<Node>) -> Result<(), u32> {
+        if parent.backing_mount() >= 2 { return Err(EROFS); }
         if credentials.privileged() {
             return Ok(());
         }
@@ -1556,7 +1599,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 };
                 let mode = credentials.change_mode(self.access(node)?, mode)?;
                 let change = MetadataChange { mode: Some(mode), ..MetadataChange::default() };
-                self.mount(node.is_device_mount())?.set_metadata(object, change)
+                self.mount_at(node.backing_mount())?.set_metadata(object, change)
             }
         }
     }
@@ -1616,7 +1659,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn metadata_object<'b>(&self, node: Node, resolved: Option<RemoteObject<'b>>) -> Result<RemoteObject<'b>, u32> {
-        if self.remote.is_none() || node.is_device_mount() {
+        if self.remote.is_none() || node.backing_mount() != 0 {
             return Err(EROFS);
         }
         match node {
@@ -1632,7 +1675,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 limit.check_length(length)?;
                 self.temp().resize(node, length)
             }
-            Node::Remote(stat, Some(handle)) if !node.is_device_mount() => {
+            Node::Remote(stat, Some(handle)) if node.backing_mount() == 0 => {
                 if stat.st_mode & S_IFMT == S_IFREG {
                     limit.check_length(length)?;
                 }
@@ -1655,7 +1698,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                     Ok(false)
                 }
             }
-            Node::Remote(..) if !node.is_device_mount() => {
+            Node::Remote(..) if node.backing_mount() == 0 => {
                 self.mount(false)?.supports_allocation(Self::remote_stat_object(node, resolved)?)
             }
             _ => Ok(false),
@@ -1673,7 +1716,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         limit.check_length(range.end)?;
         match node {
             Node::Tmp(node) => self.temp().allocate(node, range),
-            Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
+            Node::Remote(_, Some(handle)) if node.backing_mount() == 0 => {
                 self.mount(false)?.allocate(handle, range)
             }
             _ => Err(crate::EOPNOTSUPP),
@@ -1687,7 +1730,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if node.is_directory() {
             return Err(EISDIR);
         }
-        if node.is_device_mount() || self.access(node)?.mode & S_IFMT != S_IFREG {
+        if node.backing_mount() != 0 || self.access(node)?.mode & S_IFMT != S_IFREG {
             return Err(EINVAL);
         }
         let OpenTarget::File(opened) = self.open_inner(&found, credentials, O_WRONLY, 0, || 0, || Err(ENXIO))? else {
@@ -1695,7 +1738,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         };
         let result = self.resize(opened, length, limit);
         if let Some(handle) = opened.remote_handle() {
-            self.close_released([1 << handle.index(), 0]);
+            let mut closed = [0; REMOTE_MOUNTS];
+            closed[handle.mount()] = 1 << handle.index();
+            self.close_released(closed);
         }
         result
     }
@@ -1707,7 +1752,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn sync(&mut self, node: Node, data_only: bool) -> Result<(), u32> {
         match node {
             Node::Remote(stat, Some(handle)) if !node.is_device_mount() || stat.st_mode & S_IFMT == S_IFREG => {
-                self.mount(node.is_device_mount())?.sync(handle, data_only)
+                self.mount_at(node.backing_mount())?.sync(handle, data_only)
             }
             Node::Remote(..) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(EINVAL),
             Node::Archive(_) => Ok(()),
@@ -1724,7 +1769,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 Ok(false)
             }
             Node::Remote(_, Some(handle)) => {
-                self.mount(node.is_device_mount())?.write_extent(handle, range.ok_or(crate::EIO)?)?;
+                self.mount_at(node.backing_mount())?.write_extent(handle, range.ok_or(crate::EIO)?)?;
                 Ok(true)
             }
             _ => Err(EINVAL),
@@ -1741,7 +1786,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn pin_executable(&mut self, node: Node, object: Option<RemoteObject<'_>>) -> Result<Node, u32> {
         let Node::Remote(stat, held) = node else { return Ok(node) };
         if let Some(h)=held { self.retain_cwd(h); return Ok(node); }
-        if node.is_device_mount() {
+        if node.backing_mount() != 0 {
             return Err(EACCES);
         }
         let mount = self.mount(false)?;
@@ -1757,7 +1802,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn exec_mode(&mut self, node: Node, mode: u32) -> Result<u32, u32> {
         if mode & crate::stat::SET_ID != 0 && matches!(node, Node::Remote(..)) {
             let object = RemoteObject::Open(node.remote_handle().ok_or(EBADF)?);
-            if self.mount(node.is_device_mount())?.nosuid(object)? {
+            if self.mount_at(node.backing_mount())?.nosuid(object)? {
                 return Ok(mode & !crate::stat::SET_ID);
             }
         }
@@ -1775,7 +1820,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 Ok(stat)
             }
             Node::Remote(stat, Some(handle)) | Node::RemoteDevice(stat, handle, _) if !node.is_device_mount() => {
-                Ok(self.mount(false)?.stat_open(handle)?.unwrap_or(stat))
+                Ok(self.mount_at(handle.mount())?.stat_open(handle)?.unwrap_or(stat))
             }
             Node::Remote(stat, Some(handle)) if node.pty_slave().is_some() => {
                 Ok(self.mount(true)?.stat_open(handle)?.unwrap_or(stat))
@@ -1807,7 +1852,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     pub(crate) fn seek_region(&mut self, node: Node, offset: u64, whence: u32) -> Result<u64, u32> {
         if let Node::Remote(_, Some(handle)) = node {
-            if let Some(position) = self.mount(false)?.seek_region(handle, offset, whence)? {
+            if let Some(position) = self.mount_at(handle.mount())?.seek_region(handle, offset, whence)? {
                 return Ok(position);
             }
         }
@@ -1833,7 +1878,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             }
             // The global root supplies namespace overlays such as /dev and /tmp.
             Node::Remote(stat, Some(handle)) if !parent.is_device_mount()
-                && stat.st_ino != File::ROOT.inode() => self.mount(false)?.stat_child(handle, name),
+                && stat.st_ino != File::ROOT.inode() => self.mount_at(handle.mount())?.stat_child(handle, name),
             _ => Ok(None),
         }
     }
@@ -1847,8 +1892,9 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         match node {
             Node::Tmp(node) => Ok(Some(LookupNode::Temporary(node))),
             Node::Remote(_, Some(handle)) if !node.is_device_mount() => {
-                self.mount(false)?.start_lookup(handle, metadata)
-                    .map(|found| found.map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)))
+                let id = handle.mount();
+                self.mount_at(id)?.start_lookup(handle, metadata)
+                    .map(|found| found.map(|(h, stat, root)| LookupNode::Remote(LookupHandle(h.0, id), stat, root)))
             }
             _ => Ok(None),
         }
@@ -1857,10 +1903,11 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn walk_lookup(&mut self, parent: &LookupNode, name: &[u8], metadata: LookupMetadata) -> Result<LookupNode, u32> {
         self.proc_child(parent.node(),name)?;
         match *parent {
+            LookupNode::Remote(h, _, true) if h.1 >= 2 && name == b".." => Ok(LookupNode::Root),
             LookupNode::Temporary(TmpNode::ROOT) if name == b".." => Ok(LookupNode::Root),
             LookupNode::Temporary(node) => self.tmp_child(node, name).map(LookupNode::Temporary),
-            LookupNode::Remote(handle, ..) => self.mount(false)?.walk_lookup(handle, name, metadata)
-                .map(|(handle, stat, root)| LookupNode::Remote(handle, stat, root)),
+            LookupNode::Remote(handle, ..) => self.mount_at(handle.1)?.walk_lookup(handle, name, metadata)
+                .map(|(h, stat, root)| LookupNode::Remote(LookupHandle(h.0, handle.1), stat, root)),
             LookupNode::Root => Err(EINVAL),
         }
     }
@@ -1868,14 +1915,14 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     pub(crate) fn read_lookup_link(&mut self, link: &LookupNode, output: &mut [u8]) -> Result<usize, u32> {
         match *link {
             LookupNode::Temporary(node) => self.temp().read_link(node, output),
-            LookupNode::Remote(handle, ..) => self.mount(false)?.read_lookup_link(handle, output),
+            LookupNode::Remote(handle, ..) => self.mount_at(handle.1)?.read_lookup_link(handle, output),
             LookupNode::Root => Err(EINVAL),
         }
     }
 
     pub(crate) fn close_lookup(&mut self, node: LookupNode) {
         if let LookupNode::Remote(handle, ..) = node {
-            if let Ok(mount) = self.mount(false) {
+            if let Ok(mount) = self.mount_at(handle.1) {
                 mount.close_lookup(handle);
             }
         }
@@ -1962,7 +2009,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => self.archive.read(file, offset, output),
             Node::Remote(_, Some(_)) | Node::TmpDevice(..) | Node::RemoteDevice(..) => {
                 let handle = node.remote_handle().ok_or(EBADF)?;
-                let result = self.mount(handle.mount() != 0)?.read(handle, offset, output);
+                let result = self.mount_at(handle.mount())?.read(handle, offset, output);
                 if node.is_pty() && result.is_ok() {
                     self.take_pty_events(handle);
                 }
@@ -1978,13 +2025,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         &mut self, handle: RemoteHandle, count: usize, ready: &[u8],
         deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32> {
-        self.mount(handle.mount() != 0)?.read_terminal(handle, count, ready, deliver)
+        self.mount_at(handle.mount())?.read_terminal(handle, count, ready, deliver)
     }
 
     pub(crate) fn write_terminal(
         &mut self, handle: RemoteHandle, input: &[u8], emit: &mut dyn FnMut(&[u8]),
     ) -> Result<usize, u32> {
-        self.mount(handle.mount() != 0)?.write_terminal(handle, input, emit)
+        self.mount_at(handle.mount())?.write_terminal(handle, input, emit)
     }
 
     pub(crate) fn read_image(&mut self, node: Node, output: &mut [u8]) -> Result<(), u32> {
@@ -2010,7 +2057,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 return Ok((0, offset));
             }
             let devices = handle.mount() != 0;
-            let port = self.mount(devices)?;
+            let port = self.mount_at(handle.mount())?;
             // Only the POSIX service can mutate the root. Its requests run
             // serially, and F_SETFL changes append per open description.
             let start = if !devices && flags & O_APPEND != 0 {
@@ -2049,7 +2096,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             Node::Archive(file) => self.archive.directory_path(
                 file, output.first_chunk_mut::<MEMBER_PATH_MAX>().unwrap(),
             ),
-            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?.directory(handle, output),
+            Node::Remote(_, Some(handle)) => self.mount_at(node.backing_mount())?.directory(handle, output),
             Node::Remote(_, None) => Err(EBADF),
             Node::Tmp(node) if node.is_directory() => self.temp().directory_path(node, TMP_MOUNT, output),
             Node::Tmp(_) | Node::TmpDevice(..) | Node::RemoteDevice(..) => Err(ENOTDIR),
@@ -2072,13 +2119,16 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if root && cursor == ROOT_END {
             return Ok((0, ROOT_END));
         }
+        if root && cursor == ROOT_AFTER_DEV { return self.list_net(output); }
         if root && cursor == ROOT_AFTER_TMP {
             return self.list_dev(output);
         }
         let have_devices = self.devices.is_some();
-        let hide: &[&[u8]] = match (root, have_devices) {
-            (true, true) => &[TMP_MOUNT, DEV_MOUNT],
-            (true, false) => &[TMP_MOUNT],
+        let hide: &[&[u8]] = match (root, have_devices, self.networks[self.network_group].is_some()) {
+            (true, true, true) => &[TMP_MOUNT, DEV_MOUNT, b"net"],
+            (true, false, true) => &[TMP_MOUNT, b"net"],
+            (true, true, false) => &[TMP_MOUNT, DEV_MOUNT],
+            (true, false, false) => &[TMP_MOUNT],
             _ => &[],
         };
         let (count, next, at_end) = match node {
@@ -2086,7 +2136,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
                 let (count, next) = self.archive.read_dir(file, cursor, output, |name| !hide.contains(&name))?;
                 (count, next, next == self.archive.directory_end())
             }
-            Node::Remote(_, Some(handle)) => self.mount(node.is_device_mount())?
+            Node::Remote(_, Some(handle)) => self.mount_at(node.backing_mount())?
                 .read_dir(handle, cursor, output, hide)?,
             Node::Remote(_, None) => return Err(EBADF),
             Node::Tmp(node) if node.is_directory() => {
@@ -2098,9 +2148,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             let inode = self.temp().stat(TmpNode::ROOT)?.st_ino;
             DirEntry::encode(&mut output[count..count + DIRENT_BYTES], inode, DT_DIR, TMP_MOUNT);
             let used = count + DIRENT_BYTES;
-            if !have_devices {
-                return Ok((used, ROOT_END));
-            }
+
             // If the mount is unavailable recover on the next getdents.
             let (more, next) = self.list_dev(&mut output[used..]).unwrap_or((0, ROOT_AFTER_TMP));
             Ok((used + more, next))
@@ -2110,11 +2158,21 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     }
 
     fn list_dev(&mut self, output: &mut [u8]) -> Result<(usize, u64), u32> {
+        if self.devices.is_none() { return self.list_net(output); }
         if output.len() < DIRENT_BYTES {
             return Ok((0, ROOT_AFTER_TMP));
         }
         let stat = self.mount(true)?.stat(DEV_MOUNT)?;
         DirEntry::encode(output, stat.st_ino, DT_DIR, DEV_MOUNT);
+        let (more, next) = self.list_net(&mut output[DIRENT_BYTES..]).unwrap_or((0, ROOT_AFTER_DEV));
+        Ok((DIRENT_BYTES + more, next))
+    }
+
+    fn list_net(&mut self, output: &mut [u8]) -> Result<(usize, u64), u32> {
+        let Some(port) = self.networks[self.network_group].as_deref_mut() else { return Ok((0, ROOT_END)); };
+        if output.len() < DIRENT_BYTES { return Ok((0, ROOT_AFTER_DEV)); }
+        let stat = port.stat(b"net")?;
+        DirEntry::encode(output, stat.st_ino, DT_DIR, b"net");
         Ok((DIRENT_BYTES, ROOT_END))
     }
 }

@@ -78,11 +78,58 @@ mod guest {
         use dcpu32_user::socket::{bind_ipv4, recvfrom_ipv4, sendto_ipv4, AF_INET, SOCK_DGRAM};
         use core::net::{Ipv4Addr, SocketAddrV4};
 
+        fn interface(fd: i32, expected: &[u8]) {
+            let mut wire = [0; dcpu32_user::socket::INTERFACE_BYTES];
+            assert_eq!(dcpu32_user::read(fd, &mut wire), Ok(wire.len()));
+            assert_eq!(&wire[4..4 + expected.len()], expected);
+            assert_eq!(wire[4 + expected.len()], 0);
+            close(fd).unwrap();
+        }
         let root = open(b"/proc/self/ns/net", O_RDONLY).unwrap();
+        fn listed(directory: i32, name: &[u8]) -> bool {
+            let mut item = [dcpu32_user::dirent::DirEntry::EMPTY];
+            while dcpu32_user::read_dir(directory, &mut item, 0).unwrap() != 0 {
+                if item[0].name() == name { return true; }
+            }
+            false
+        }
+        let top = open(b"/", O_RDONLY | dcpu32_user::O_DIRECTORY).unwrap();
+        assert!(listed(top, b"net"));
+        close(top).unwrap();
+        let physical = open(b"/net/interfaces", O_RDONLY).unwrap();
+        let physical_directory = open(b"/net", O_RDONLY | dcpu32_user::O_DIRECTORY).unwrap();
+        assert!(listed(physical_directory, b"udp"));
+        assert_eq!(dcpu32_user::fstatvfs(physical_directory).unwrap().f_namemax, 255);
+        assert_eq!(open(b"/net/route", dcpu32_user::O_RDWR), Err(EPERM));
         let name = [1u8, 0, 0, b'n', 0, b's'];
         let original_unix = socket(dcpu32_user::socket::AF_UNIX, SOCK_DGRAM, 0).unwrap();
         assert_eq!(unsafe { bind(original_unix, name.as_ptr(), name.len() as u32) }, 0);
         unshare(CLONE_NEWNET).unwrap();
+        dcpu32_user::dup2(physical, 20).unwrap();
+        interface(open(b"/proc/self/fd/20", O_RDONLY).unwrap(), b"eth0");
+        close(20).unwrap();
+        interface(physical, b"eth0");
+        interface(dcpu32_user::openat(physical_directory, b"interfaces", O_RDONLY, 0).unwrap(), b"eth0");
+        close(physical_directory).unwrap();
+        interface(open(b"/net/interfaces", O_RDONLY).unwrap(), b"lo");
+        assert_eq!(open(b"/net/route", dcpu32_user::O_RDWR), Err(EPERM));
+        let raw = open(b"/net/udp/clone", dcpu32_user::O_RDWR).unwrap();
+        let mut id = [0; 11];
+        let count = dcpu32_user::read(raw, &mut id).unwrap();
+        assert!(count >= 2 && id[count-1] == b'\n');
+        let mut path = *b"/net/udp/0000000000/ctl";
+        let end = 9 + count - 1;
+        path[9..end].copy_from_slice(&id[..count-1]);
+        path[end..end + 4].copy_from_slice(b"/ctl");
+        let control = &path[..end + 4];
+        close(open(control, dcpu32_user::O_RDWR).unwrap()).unwrap();
+        let child = dcpu32_user::fork().unwrap();
+        if child == 0 {
+            assert_eq!(open(control, dcpu32_user::O_RDWR), Err(EPERM));
+            dcpu32_user::exit(0);
+        }
+        assert_eq!(dcpu32_user::waitpid(child, 0), Ok((child, 0)));
+        close(raw).unwrap();
         let private_unix = socket(dcpu32_user::socket::AF_UNIX, SOCK_DGRAM, 0).unwrap();
         assert_eq!(unsafe { bind(private_unix, name.as_ptr(), name.len() as u32) }, 0);
         for (fd, byte) in [(original_unix, 41u8), (private_unix, 42)] {
@@ -192,6 +239,8 @@ mod guest {
         }
         namespaces(fd, port, &mut out);
         setuid(1000).unwrap();
+        let unprivileged = dcpu32_user::open(b"/net/udp/clone", dcpu32_user::O_RDWR).unwrap();
+        close(unprivileged).unwrap();
         exchange(fd, port, RTM_NEWROUTE, 0x600 | NLM_F_ACK, &route, &mut out);
         assert_eq!(&out[16..20], &(-(EPERM as i32)).to_le_bytes());
         close(fd).unwrap();

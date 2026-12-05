@@ -740,7 +740,7 @@ mod tests {
         let (fid, _) = mount.walk_from(root, b"link").unwrap();
         let mut output = [0xff; 4];
         assert_eq!(mount.client.read_link(fid, &mut output), Err(crate::ERANGE));
-        assert_eq!(mount.read_lookup_link(LookupHandle(fid.0), &mut output[..3]), Ok(3));
+        assert_eq!(mount.read_lookup_link(LookupHandle(fid.0, 0), &mut output[..3]), Ok(3));
         assert_eq!(&output, b"tar\xff");
     }
 

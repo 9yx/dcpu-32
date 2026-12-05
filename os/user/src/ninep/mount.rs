@@ -85,6 +85,12 @@ impl<'a> ArchiveMount<'a> {
         }
     }
 
+    pub const fn network(frame: &'a mut [u8], exchange: Exchange, group: usize) -> Self {
+        let mut mount = Self::new(frame, exchange);
+        mount.device = crate::filesystem::NETWORK_DEVICE + group as u32;
+        mount
+    }
+
     pub const fn devices(frame: &'a mut [u8], exchange: Exchange) -> Self {
         let mut mount = Self::new(frame, exchange);
         mount.device = DEV_MOUNT_ID;
@@ -112,7 +118,7 @@ impl<'a> ArchiveMount<'a> {
         self.client.negotiate_with_fallback(dcpu32_os_abi::IO_BUFFER_MAX)?;
         // The kernel authorizes the POSIX service to speak for its callers.
         let (root, qid) = self.client.attach(0, b"root", b"")?;
-        if self.device != DEV_MOUNT_ID {
+        if self.device == 1 {
             self.mutable_root = self.client.getattr_access(root)
                 .is_ok_and(|(_, access)| access.mode & 0o222 != 0);
             if !self.mutable_root {
@@ -125,7 +131,9 @@ impl<'a> ArchiveMount<'a> {
     }
 
     fn walk(&mut self, path: &[u8]) -> Result<Fid, u32> {
-        let path = if self.device == DEV_MOUNT_ID {
+        let path = if crate::filesystem::network_mount(self.device).is_some() {
+            if path == b"net" { b"".as_slice() } else { path.strip_prefix(b"net/").ok_or(ENOENT)? }
+        } else if self.device == DEV_MOUNT_ID {
             if path == DEV_MOUNT {
                 b"".as_slice()
             } else {
@@ -209,7 +217,7 @@ impl<'a> ArchiveMount<'a> {
 
     fn check_open_flags(&self, flags: u32, stat:Stat) -> Result<(), u32> {
         let write = flags & (O_WRONLY | crate::O_RDWR | crate::O_TRUNC) != 0;
-        if write && stat.st_dev!=super::boot::CGROUP_DEVICE && self.device != DEV_MOUNT_ID && !self.mutable_root { Err(EROFS) } else { Ok(()) }
+        if write && stat.st_dev!=super::boot::CGROUP_DEVICE && self.device == 1 && !self.mutable_root { Err(EROFS) } else { Ok(()) }
     }
 
     fn open_file(
@@ -222,7 +230,7 @@ impl<'a> ArchiveMount<'a> {
             return Ok(RemoteHandle::new(slot));
         }
         let walked = self.walk(path)?;
-        let live = self.mutable_root || self.root_is_exfat
+        let live = crate::filesystem::network_mount(self.device).is_some() || self.mutable_root || self.root_is_exfat
             || matches!(stat.st_dev, super::placed::DISK_DEVICE | super::boot::PROC_DEVICE | super::boot::CGROUP_DEVICE);
         let directory = directory.then(|| if live {
             Directory::Anchor(walked)
@@ -507,6 +515,14 @@ impl ArchivePort for ArchiveMount<'_> {
         stats.posix(flags)
     }
 
+    fn has_open_files(&self) -> bool { self.files.iter().any(Option::is_some) }
+
+    fn reset_connection(&mut self) {
+        debug_assert!(!self.has_open_files());
+        self.root = None;
+        self.root_qid = None;
+    }
+
     fn stat(&mut self, path: &[u8]) -> Result<Stat, u32> {
         self.lookup_stat(path, LookupMetadata::Full)
     }
@@ -575,13 +591,13 @@ impl ArchivePort for ArchiveMount<'_> {
 
     fn start_lookup(&mut self, directory: RemoteHandle, metadata: LookupMetadata) -> Result<Option<(LookupHandle, Stat, bool)>, u32> {
         let Some(Directory::Anchor(anchor)) = self.file(directory)?.directory else { return Ok(None) };
-        self.walk_lookup(LookupHandle(anchor.0), b"", metadata).map(Some)
+        self.walk_lookup(LookupHandle(anchor.0, 0), b"", metadata).map(Some)
     }
 
     fn walk_lookup(&mut self, parent: LookupHandle, name: &[u8], metadata: LookupMetadata) -> Result<(LookupHandle, Stat, bool), u32> {
         let (walked, _) = self.walk_from(Fid(parent.0), name)?;
         match lookup_attributes(&mut self.client, walked, self.device, metadata) {
-            Ok((qid, stat)) => Ok((LookupHandle(walked.0), super::placed::mounted_stat(qid, stat),
+            Ok((qid, stat)) => Ok((LookupHandle(walked.0, 0), super::placed::mounted_stat(qid, stat),
                                    self.root_qid.is_some_and(|root| root.path == qid.path))),
             Err(error) => {
                 let _ = self.client.clunk(walked);
@@ -674,7 +690,7 @@ impl ArchivePort for ArchiveMount<'_> {
     fn unlink(&mut self, path: &[u8], directory: bool) -> Result<(), u32> {
         let name = path.rsplit(|&byte| byte == b'/').next().ok_or(ENOENT)?;
         let parent = self.parent(path)?;
-        let result = self.unlink_lookup(LookupHandle(parent.0), name, directory);
+        let result = self.unlink_lookup(LookupHandle(parent.0, 0), name, directory);
         let close = self.client.clunk(parent);
         result.and(close)
     }
@@ -927,7 +943,21 @@ impl ArchivePort for ArchiveMount<'_> {
     ) -> Result<&'b [u8], u32> {
         let opened = self.file(handle)?;
         match opened.directory.ok_or(crate::ENOTDIR)? {
-            Directory::Anchor(anchor) => self.live_directory(anchor, opened.file.qid, output),
+            Directory::Anchor(anchor) => {
+                let qid = opened.file.qid;
+                if crate::filesystem::network_mount(self.device).is_none() {
+                    return self.live_directory(anchor, qid, output);
+                }
+                let path = self.live_directory(anchor, qid, output)?;
+                let start = path.as_ptr() as usize;
+                let len = path.len();
+                let start = start - output.as_ptr() as usize;
+                let end = if len == 0 { 3 } else { 4 + len };
+                if end > output.len() { return Err(ENAMETOOLONG); }
+                if len != 0 { output.copy_within(start..start + len, 4); output[3] = b'/'; }
+                output[..3].copy_from_slice(b"net");
+                Ok(&output[..end])
+            }
             Directory::Path(path) => {
                 let bytes = path.member();
                 output[..bytes.len()].copy_from_slice(bytes);

@@ -184,11 +184,18 @@ impl FileIo<'_> {
 /// between calls, so flush acknowledges an already completed or absent tag.
 pub struct Session<T: Tree> {
     tree: T,
+    connection: Connection<T::Node>,
+}
+
+/// Per-attachment transport state. Distinct connections can serve the same
+/// tree while negotiating their own message sizes and owning their own fids.
+pub struct Connection<N: Copy> {
     transport_limit: u32,
     msize: Option<usize>,
-    fids: [Option<Fid<T::Node>>; MAX_FIDS],
+    fids: [Option<Fid<N>>; MAX_FIDS],
     capacity: usize,
     local_page_grants: bool,
+    hold_open_fids: bool,
 }
 
 impl<T: Tree> Session<T> {
@@ -201,20 +208,12 @@ impl<T: Tree> Session<T> {
     }
 
     pub const fn with_capacity(tree: T, transport_limit: u32, capacity: usize) -> Self {
-        assert!(capacity != 0 && capacity <= MAX_FIDS);
-        Self {
-            tree,
-            transport_limit,
-            msize: None,
-            fids: [None; MAX_FIDS],
-            capacity,
-            local_page_grants: false,
-        }
+        Self { tree, connection: Connection::new(transport_limit, capacity) }
     }
 
     /// Enable only on the kernel-authenticated boot filesystem endpoint.
     pub const fn with_local_page_grants(mut self) -> Self {
-        self.local_page_grants = true;
+        self.connection.local_page_grants = true;
         self
     }
 
@@ -236,6 +235,37 @@ impl<T: Tree> Session<T> {
         &mut self, input: &[u8], output: &mut [u8], process: u32,
         io: impl FnMut(&mut T, T::Node, FileIo<'_>) -> Result<usize, u32>,
     ) -> Result<usize, HandleError> {
+        self.connection.handle_with_io(&mut self.tree, input, output, process, io)
+    }
+}
+
+impl<N: Copy> Connection<N> {
+    pub const fn new(transport_limit: u32, capacity: usize) -> Self {
+        assert!(capacity != 0 && capacity <= MAX_FIDS);
+        Self {
+            transport_limit,
+            msize: None,
+            fids: [None; MAX_FIDS],
+            capacity,
+            local_page_grants: false,
+            hold_open_fids: false,
+        }
+    }
+
+    /// Allow the local POSIX server to reopen a descriptor through procfs.
+    pub const fn with_held_fids(mut self) -> Self {
+        self.hold_open_fids = true;
+        self
+    }
+
+    pub fn handle<T: Tree<Node = N>>(&mut self, tree: &mut T, input: &[u8], output: &mut [u8], process: u32) -> Result<usize, HandleError> {
+        self.handle_with_io(tree, input, output, process, |tree, node, io| io.perform(tree, node))
+    }
+
+    fn handle_with_io<T: Tree<Node = N>>(
+        &mut self, tree: &mut T, input: &[u8], output: &mut [u8], process: u32,
+        io: impl FnMut(&mut T, N, FileIo<'_>) -> Result<usize, u32>,
+    ) -> Result<usize, HandleError> {
         let frame = Frame::decode(input).ok_or(HandleError::InvalidFrame)?;
         let transport_limit = self.transport_limit as usize;
         let limit = if frame.kind == wire::TVERSION {
@@ -254,7 +284,7 @@ impl<T: Tree> Session<T> {
             .filter(|out| out.len() >= MIN_MSIZE)
             .ok_or(HandleError::ReplyBufferTooSmall)?;
         let tag = frame.tag;
-        Ok(match self.dispatch(frame, output, process, io) {
+        Ok(match self.dispatch(tree, frame, output, process, io) {
             Ok(len) => len,
             Err(errno) => {
                 output[HEADER..HEADER + 4].copy_from_slice(&errno.to_le_bytes());
@@ -263,8 +293,8 @@ impl<T: Tree> Session<T> {
         })
     }
 
-    fn dispatch(
-        &mut self, frame: Frame<'_>, out: &mut [u8], process: u32,
+    fn dispatch<T: Tree<Node = N>>(
+        &mut self, tree: &mut T, frame: Frame<'_>, out: &mut [u8], process: u32,
         mut io: impl FnMut(&mut T, T::Node, FileIo<'_>) -> Result<usize, u32>,
     ) -> Result<usize, u32> {
         let Frame {
@@ -280,7 +310,7 @@ impl<T: Tree> Session<T> {
             }
             let msize = proposed.min(out.len() as u32);
             for slot in 0..self.capacity {
-                self.unbind(slot);
+                self.unbind(tree, slot);
             }
             self.msize = (version == VERSION).then_some(msize as usize);
             let version = if self.msize.is_some() {
@@ -304,14 +334,14 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let node = self.entry(fid)?.node;
-                self.tree.stat_fs(node)?.encode(&mut Writer::new(payload)).ok_or(EOVERFLOW)?
+                tree.stat_fs(node)?.encode(&mut Writer::new(payload)).ok_or(EOVERFLOW)?
             }
             wire::TBOOTMOUNT => {
                 let fid = body.u32().ok_or(EINVAL)?;
                 if !body.done() {
                     return Err(EINVAL);
                 }
-                let (member, proc) = self.tree.boot_mount(self.entry(fid)?.node)?;
+                let (member, proc) = tree.boot_mount(self.entry(fid)?.node)?;
                 let mut writer = Writer::new(payload);
                 writer.bytes(&[u8::from(proc)]).ok_or(EOVERFLOW)?;
                 writer.string(member).ok_or(EOVERFLOW)?;
@@ -327,9 +357,9 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let slot = self.free_fid(fid)?;
-                let node = self.tree.attach(user, uid, export)?;
-                self.tree.qid(node).encode(payload);
-                self.bind(slot, Fid { number: fid, node, opened: None, extent: None });
+                let node = tree.attach(user, uid, export)?;
+                tree.qid(node).encode(payload);
+                self.bind(tree, slot, Fid { number: fid, node, opened: None, extent: None });
                 Qid::SIZE
             }
             wire::TWALK => {
@@ -347,7 +377,7 @@ impl<T: Tree> Session<T> {
                 if !body.done() {
                     return Err(EINVAL);
                 }
-                self.walk(src, dst, &names[..count], payload)?
+                self.walk(tree, src, dst, &names[..count], payload)?
             }
             wire::TLOPEN => {
                 let fid = body.u32().ok_or(EINVAL)?;
@@ -359,13 +389,13 @@ impl<T: Tree> Session<T> {
                 }
                 if flags & wire::OPEN_SYNC_FLAGS != 0
                     && flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY
-                    && self.tree.stat(entry.node).st_mode & S_IFMT == S_IFCHR
+                    && tree.stat(entry.node).st_mode & S_IFMT == S_IFCHR
                 {
                     return Err(crate::EOPNOTSUPP);
                 }
-                let io_node = self.tree.open_io(entry.node, flags & !wire::OPEN_SYNC_FLAGS, process)?;
+                let io_node = tree.open_io(entry.node, flags & !wire::OPEN_SYNC_FLAGS, process)?;
                 entry.opened = Some((flags, io_node));
-                self.tree.qid(entry.node).encode(payload);
+                tree.qid(entry.node).encode(payload);
                 payload[Qid::SIZE..Qid::SIZE + 4].fill(0);
                 Qid::SIZE + 4
             }
@@ -392,10 +422,10 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let open_flags = flags.map(|flags| flags & !wire::OPEN_SYNC_FLAGS);
-                let node = self.tree.create(directory.node, Create { name, mode, gid, flags: open_flags })?;
-                self.tree.qid(node).encode(payload);
+                let node = tree.create(directory.node, Create { name, mode, gid, flags: open_flags })?;
+                tree.qid(node).encode(payload);
                 if flags.is_some() {
-                    self.bind(slot, Fid {
+                    self.bind(tree, slot, Fid {
                         number: fid, node, opened: flags.map(|flags| (flags, node)), extent: None,
                     });
                     payload[Qid::SIZE..Qid::SIZE + 4].fill(0);
@@ -404,13 +434,13 @@ impl<T: Tree> Session<T> {
                     Qid::SIZE
                 }
             }
-            wire::THOLDFID if self.local_page_grants => {
+            wire::THOLDFID if self.hold_open_fids || self.local_page_grants => {
                 let from=body.u32().ok_or(EINVAL)?;
                 let dest=body.u32().ok_or(EINVAL)?;
                 if !body.done(){return Err(EINVAL)}
                 let node=self.entry(from)?.node;
                 let slot=self.free_fid(dest)?;
-                self.bind(slot,Fid{number:dest,node,opened:None,extent:None});
+                self.bind(tree, slot,Fid{number:dest,node,opened:None,extent:None});
                 0
             }
             wire::TPROCMAP if self.local_page_grants => {
@@ -421,7 +451,7 @@ impl<T: Tree> Session<T> {
                 };
                 let name = body.string().ok_or(EINVAL)?;
                 if !body.done() { return Err(EINVAL); }
-                self.tree.proc_mapping(lease, file, name)?;
+                tree.proc_mapping(lease, file, name)?;
                 0
             }
             wire::TPROCFDS if self.local_page_grants => {
@@ -429,7 +459,7 @@ impl<T: Tree> Session<T> {
                 let fds=body.u32().ok_or(EINVAL)?;
                 let exe=body.u32().ok_or(EINVAL)?;
                 if exe>1 || !body.done(){return Err(EINVAL);}
-                self.tree.proc_fds(pid,fds,exe==1)?;
+                tree.proc_fds(pid,fds,exe==1)?;
                 0
             }
             wire::TFILESEALS if self.local_page_grants => {
@@ -437,7 +467,7 @@ impl<T: Tree> Session<T> {
                 let op = body.u32().ok_or(EINVAL)?;
                 let arg = body.u32().ok_or(EINVAL)?;
                 if !body.done() { return Err(EINVAL); }
-                let bits = self.tree.file_seals(self.entry(fid)?.node, op, arg)?;
+                let bits = tree.file_seals(self.entry(fid)?.node, op, arg)?;
                 payload[..4].copy_from_slice(&bits.to_le_bytes());
                 4
             }
@@ -454,9 +484,9 @@ impl<T: Tree> Session<T> {
                 if directory.opened.is_some() {
                     return Err(EINVAL);
                 }
-                let node = self.tree.create_unnamed(directory.node, mode, uid, gid)?;
-                self.tree.qid(node).encode(payload);
-                self.bind(slot, Fid { number: fid, node, opened: None, extent: None });
+                let node = tree.create_unnamed(directory.node, mode, uid, gid)?;
+                tree.qid(node).encode(payload);
+                self.bind(tree, slot, Fid { number: fid, node, opened: None, extent: None });
                 Qid::SIZE
             }
             wire::TUNLINKAT => {
@@ -467,7 +497,7 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let node = self.entry(fid)?.node;
-                self.tree.unlink(node, name, flags == AT_REMOVEDIR)?;
+                tree.unlink(node, name, flags == AT_REMOVEDIR)?;
                 0
             }
             wire::TMKNOD => {
@@ -483,12 +513,12 @@ impl<T: Tree> Session<T> {
                 let node = self.entry(directory)?.node;
                 let device = major << 16 | minor;
                 let special = match mode & !0o777 {
-                    S_IFSOCK if device == 0 => self.tree.mknod_socket(node, name, mode & 0o777, gid)?,
-                    S_IFIFO if device == 0 => self.tree.mknod_fifo(node, name, mode & 0o777, gid)?,
-                    S_IFCHR | S_IFBLK => self.tree.mknod_device(node, name, mode, gid, device)?,
+                    S_IFSOCK if device == 0 => tree.mknod_socket(node, name, mode & 0o777, gid)?,
+                    S_IFIFO if device == 0 => tree.mknod_fifo(node, name, mode & 0o777, gid)?,
+                    S_IFCHR | S_IFBLK => tree.mknod_device(node, name, mode, gid, device)?,
                     _ => return Err(EINVAL),
                 };
-                self.tree.qid(special).encode(payload);
+                tree.qid(special).encode(payload);
                 Qid::SIZE
             }
             wire::TSYMLINK => {
@@ -500,8 +530,8 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let node = self.entry(directory)?.node;
-                let link = self.tree.symlink(node, name, target, gid)?;
-                self.tree.qid(link).encode(payload);
+                let link = tree.symlink(node, name, target, gid)?;
+                tree.qid(link).encode(payload);
                 Qid::SIZE
             }
             wire::TLINK => {
@@ -513,7 +543,7 @@ impl<T: Tree> Session<T> {
                 }
                 let directory = self.entry(directory)?.node;
                 let target = self.entry(target)?.node;
-                self.tree.link(directory, target, name)?;
+                tree.link(directory, target, name)?;
                 0
             }
             wire::TRENAMEAT => {
@@ -526,7 +556,7 @@ impl<T: Tree> Session<T> {
                 }
                 let old_dir = self.entry(old_dir)?.node;
                 let new_dir = self.entry(new_dir)?.node;
-                self.tree.rename((old_dir, old_name), (new_dir, new_name))?;
+                tree.rename((old_dir, old_name), (new_dir, new_name))?;
                 0
             }
             wire::TSETATTR => {
@@ -534,7 +564,7 @@ impl<T: Tree> Session<T> {
                 let request = SetAttributes::decode(body)?;
                 let entry = self.entry(fid)?;
                 let writable = entry.opened.map(|(flags, _)| flags & wire::ACCESS_MODE != wire::OPEN_READ_ONLY);
-                self.tree.setattr(entry.node, request, writable)?;
+                tree.setattr(entry.node, request, writable)?;
                 0
             }
             wire::TPTYREADSTATE => {
@@ -547,7 +577,7 @@ impl<T: Tree> Session<T> {
                     return Err(EBADF);
                 }
                 let mut out = Writer::new(payload);
-                if let Some(state) = self.tree.pty_read_state(node)? {
+                if let Some(state) = tree.pty_read_state(node)? {
                     out.u16(state.controls).ok_or(EOVERFLOW)?;
                     out.u32(state.available as u32).ok_or(EOVERFLOW)?;
                     out.u32(state.received).ok_or(EOVERFLOW)?;
@@ -568,7 +598,7 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
-                let attrs = self.tree.pty_attrs(node, change)?;
+                let attrs = tree.pty_attrs(node, change)?;
                 payload[..Termios::WIRE_LEN].copy_from_slice(&attrs.to_wire());
                 Termios::WIRE_LEN
             }
@@ -598,7 +628,7 @@ impl<T: Tree> Session<T> {
                 if matches!(control, PtyControl::Consume { .. }) && flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
                     return Err(EBADF);
                 }
-                payload[..4].copy_from_slice(&self.tree.pty_control(node, control)?.to_le_bytes());
+                payload[..4].copy_from_slice(&tree.pty_control(node, control)?.to_le_bytes());
                 4
             }
             wire::TGETATTR => {
@@ -609,15 +639,15 @@ impl<T: Tree> Session<T> {
                 }
                 let entry = self.entry(fid)?;
                 let mut stat = match entry.opened {
-                    Some((_, io_node)) => self.tree.stat_open(entry.node, io_node)?,
-                    None => self.tree.getattr(entry.node)?,
+                    Some((_, io_node)) => tree.stat_open(entry.node, io_node)?,
+                    None => tree.getattr(entry.node)?,
                 };
                 if mask & attributes::NLINK != 0 {
-                    if let Some(links) = self.tree.link_count(entry.node)? {
+                    if let Some(links) = tree.link_count(entry.node)? {
                         stat.st_nlink = links;
                     }
                 }
-                attributes::encode(payload, mask, self.tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
+                attributes::encode(payload, mask, tree.qid(entry.node), stat).ok_or(EOVERFLOW)?
             }
             wire::TGETPAGES if self.local_page_grants => {
                 let fid = body.u32().ok_or(EINVAL)?;
@@ -635,13 +665,13 @@ impl<T: Tree> Session<T> {
                     let writer = self.entry(writer)?;
                     let (flags, _) = writer.opened.ok_or(EBADF)?;
                     if flags & wire::ACCESS_MODE != wire::OPEN_READ_WRITE
-                        || self.tree.qid(writer.node).path != self.tree.qid(entry.node).path
+                        || tree.qid(writer.node).path != tree.qid(entry.node).path
                     {
                         return Err(crate::EACCES);
                     }
                 }
                 let writable = writer.is_some() || entry.extent == Some(true);
-                let extent = self.tree.shared_extent(entry.node, entry.extent.is_none(), writable)?;
+                let extent = tree.shared_extent(entry.node, entry.extent.is_none(), writable)?;
                 self.fids[slot].as_mut().unwrap().extent = Some(writable);
                 let mut out = Writer::new(payload);
                 out.u32(extent.address).and_then(|_| out.u32(extent.bytes)).ok_or(EOVERFLOW)?;
@@ -658,7 +688,7 @@ impl<T: Tree> Session<T> {
                     return Err(EBADF);
                 }
                 if entry.extent.is_some() {
-                    self.tree.release_extent(entry.node)?;
+                    tree.release_extent(entry.node)?;
                     entry.extent = None;
                 }
                 0
@@ -680,7 +710,7 @@ impl<T: Tree> Session<T> {
                 if entry.extent != Some(true) {
                     return Err(crate::EACCES);
                 }
-                self.tree.write_extent(entry.node, range)?;
+                tree.write_extent(entry.node, range)?;
                 0
             }
             wire::TREADLINK => {
@@ -690,7 +720,7 @@ impl<T: Tree> Session<T> {
                 }
                 let node = self.entry(fid)?.node;
                 let limit = (payload.len() - 2).min(u16::MAX as usize);
-                let size = self.tree.read_link(node, &mut payload[2..2 + limit])?;
+                let size = tree.read_link(node, &mut payload[2..2 + limit])?;
                 if size > limit {
                     return Err(EIO);
                 }
@@ -714,7 +744,7 @@ impl<T: Tree> Session<T> {
                 let read = if kind == wire::TREADDIR {
                     let mut writer = Writer::new(data);
                     let mut full = false;
-                    self.tree.visit_directory(entry.node, offset, |item| {
+                    tree.visit_directory(entry.node, offset, |item| {
                         full = item.write(&mut writer).is_none();
                         !full
                     })?;
@@ -726,9 +756,9 @@ impl<T: Tree> Session<T> {
                     if offset != 0 {
                         return Err(EINVAL);
                     }
-                    self.tree.pty_peek(io_node, data)?
+                    tree.pty_peek(io_node, data)?
                 } else {
-                    io(&mut self.tree, io_node, FileIo::Read(offset, data))?
+                    io(tree, io_node, FileIo::Read(offset, data))?
                 };
                 if read > count {
                     return Err(EIO);
@@ -753,25 +783,25 @@ impl<T: Tree> Session<T> {
                     if offset != 0 || payload.len() < 12 {
                         return Err(EINVAL);
                     }
-                    self.tree.pty_read_state(io_node)?;
-                    let (error, written) = match self.tree.write(io_node, 0, data) {
+                    tree.pty_read_state(io_node)?;
+                    let (error, written) = match tree.write(io_node, 0, data) {
                         Ok(written) if written <= count => (0, written as u32),
                         Ok(_) => return Err(EIO),
                         Err(error) => (error, 0),
                     };
-                    let events = self.tree.pty_control(io_node, crate::pty::PtyControl::TakeEvents)?;
+                    let events = tree.pty_control(io_node, crate::pty::PtyControl::TakeEvents)?;
                     payload[..4].copy_from_slice(&error.to_le_bytes());
                     payload[4..8].copy_from_slice(&written.to_le_bytes());
                     payload[8..12].copy_from_slice(&events.to_le_bytes());
                     return Ok(wire::header(out, kind + 1, tag, 12));
                 }
                 let offset = (flags & O_APPEND == 0).then_some(offset);
-                let written = io(&mut self.tree, io_node, FileIo::Write(offset, data))?;
+                let written = io(tree, io_node, FileIo::Write(offset, data))?;
                 if written > count {
                     return Err(EIO);
                 }
                 if written != 0 && flags & wire::OPEN_SYNC_FLAGS != 0 {
-                    self.tree.sync(io_node, flags & wire::OPEN_SYNC == 0)?;
+                    tree.sync(io_node, flags & wire::OPEN_SYNC == 0)?;
                 }
                 payload[..4].copy_from_slice(&(written as u32).to_le_bytes());
                 4
@@ -784,7 +814,7 @@ impl<T: Tree> Session<T> {
                 }
                 let entry = self.entry(fid)?;
                 let (_, io_node) = entry.opened.ok_or(EBADF)?;
-                self.tree.sync(io_node, data_only != 0)?;
+                tree.sync(io_node, data_only != 0)?;
                 0
             }
             wire::TSEEK => {
@@ -795,7 +825,7 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let (_, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
-                let position = self.tree.seek_region(node, offset, whence)?;
+                let position = tree.seek_region(node, offset, whence)?;
                 payload[..8].copy_from_slice(&position.to_le_bytes());
                 8
             }
@@ -810,12 +840,12 @@ impl<T: Tree> Session<T> {
                 if flags & wire::ACCESS_MODE == wire::OPEN_READ_ONLY {
                     return Err(EBADF);
                 }
-                match self.tree.stat(node).st_mode & S_IFMT {
+                match tree.stat(node).st_mode & S_IFMT {
                     crate::stat::S_IFREG => (),
                     S_IFIFO => return Err(crate::ESPIPE),
                     _ => return Err(crate::ENODEV),
                 }
-                self.tree.allocate(node, crate::resource::allocation_range(offset, length)?)?;
+                tree.allocate(node, crate::resource::allocation_range(offset, length)?)?;
                 0
             }
             wire::TALLOCSUPPORT => {
@@ -824,8 +854,8 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let node = self.entry(fid)?.node;
-                let regular = self.tree.stat(node).st_mode & S_IFMT == crate::stat::S_IFREG;
-                payload[0] = u8::from(regular && self.tree.supports_allocation(node));
+                let regular = tree.stat(node).st_mode & S_IFMT == crate::stat::S_IFREG;
+                payload[0] = u8::from(regular && tree.supports_allocation(node));
                 1
             }
             wire::TCLUNK => {
@@ -834,7 +864,7 @@ impl<T: Tree> Session<T> {
                     return Err(EINVAL);
                 }
                 let slot = self.find_fid(fid).ok_or(EBADF)?;
-                self.unbind(slot);
+                self.unbind(tree, slot);
                 0
             }
             wire::TFLUSH => {
@@ -849,8 +879,8 @@ impl<T: Tree> Session<T> {
         Ok(wire::header(out, kind + 1, tag, len))
     }
 
-    fn walk(
-        &mut self,
+    fn walk<T: Tree<Node = N>>(
+        &mut self, tree: &mut T,
         src: u32,
         dst: u32,
         names: &[&[u8]],
@@ -869,38 +899,38 @@ impl<T: Tree> Session<T> {
         let mut node = entry.node;
         let mut count = 0;
         for &name in names {
-            node = match self.tree.walk(node, name) {
+            node = match tree.walk(node, name) {
                 Ok(found) => found,
                 Err(errno) if count == 0 => return Err(errno),
                 Err(_) => break,
             };
-            self.tree
+            tree
                 .qid(node)
                 .encode(&mut payload[2 + count * Qid::SIZE..]);
             count += 1;
         }
         if count == names.len() {
-            self.bind(new, Fid { number: dst, node, opened: None, extent: None });
+            self.bind(tree, new, Fid { number: dst, node, opened: None, extent: None });
         }
         payload[..2].copy_from_slice(&(count as u16).to_le_bytes());
         Ok(2 + count * Qid::SIZE)
     }
 
-    fn bind(&mut self, slot: usize, fid: Fid<T::Node>) {
-        self.tree.retain(fid.node);
-        self.unbind(slot);
+    fn bind<T: Tree<Node = N>>(&mut self, tree: &mut T, slot: usize, fid: Fid<N>) {
+        tree.retain(fid.node);
+        self.unbind(tree, slot);
         self.fids[slot] = Some(fid);
     }
 
-    fn unbind(&mut self, slot: usize) {
+    fn unbind<T: Tree<Node = N>>(&mut self, tree: &mut T, slot: usize) {
         if let Some(entry) = self.fids[slot].take() {
             if entry.extent.is_some() {
-                let _ = self.tree.release_extent(entry.node);
+                let _ = tree.release_extent(entry.node);
             }
             if let Some((_, io_node)) = entry.opened {
-                self.tree.close(io_node);
+                tree.close(io_node);
             }
-            self.tree.release(entry.node);
+            tree.release(entry.node);
         }
     }
 
@@ -917,7 +947,7 @@ impl<T: Tree> Session<T> {
         self.fids[..self.capacity].iter().position(Option::is_none).ok_or(EMFILE)
     }
 
-    fn entry(&self, number: u32) -> Result<Fid<T::Node>, u32> {
+    fn entry(&self, number: u32) -> Result<Fid<N>, u32> {
         self.find_fid(number)
             .and_then(|slot| self.fids[slot])
             .ok_or(EBADF)

@@ -505,6 +505,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
+    pub fn install_network_files(&mut self, mounts: [&'a mut dyn crate::filesystem::ArchivePort; dcpu32_os_abi::NETWORK_NAMESPACES]) {
+        self.fs.networks = mounts.map(Some);
+    }
     pub fn install_network(&mut self, network: &'a mut dyn NetworkPort) {
         self.network = Some(network);
     }
@@ -542,7 +545,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Option<Message> {
         self.shared_exec_prepared = None;
         self.fs.begin_request();
-        if let Some(network) = &mut self.network { network.select_namespace(self.uts.network(caller)); }
+        self.fs.network_group = self.uts.network(caller);
+        if let Some(network) = &mut self.network { network.select_namespace(self.fs.network_group); }
         self.terminal.service_output(&mut put);
         if matches!(request[0] & 0xffff, LINUX_EPOLL_FETCH | POLL) && self.linux.epolls_active() {
             self.refresh_linux(&mut put);

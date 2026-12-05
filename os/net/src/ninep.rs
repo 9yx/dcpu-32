@@ -379,8 +379,10 @@ impl<D: Device> Tree for TcpExport<'_, D> {
     fn stat(&self, node: Node) -> Stat {
         let mode = match node.kind() {
             DT_DIR => S_IFDIR | 0o755,
-            DT_CHR => S_IFCHR | 0o600,
-            _ => S_IFREG | if node.read_only() { 0o400 } else { 0o600 },
+            DT_CHR => S_IFCHR | 0o666,
+            _ if node == Node::Route => S_IFREG | 0o600,
+            // open_io checks the authenticated owner for every connection file.
+            _ => S_IFREG | if node.read_only() { 0o444 } else { 0o666 },
         };
         let mut stat = Stat::device(DEVICE, self.qid(node).path, mode);
         stat.st_size = match node {
@@ -396,6 +398,14 @@ impl<D: Device> Tree for TcpExport<'_, D> {
             _ => stat.st_size,
         };
         stat
+    }
+
+    fn stat_fs(&mut self, node: Node) -> Result<dcpu32_user::ninep::StatFs, u32> {
+        self.getattr(node)?;
+        Ok(dcpu32_user::ninep::StatFs {
+            kind: DEVICE, block_size: 1, blocks: 0, blocks_free: 0, blocks_available: 0,
+            files: 0, files_free: 0, id: u64::from(DEVICE), name_max: 255,
+        })
     }
 
     fn getattr(&self, node: Node) -> Result<Stat, u32> {

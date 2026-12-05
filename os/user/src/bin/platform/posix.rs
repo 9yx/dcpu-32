@@ -45,6 +45,20 @@ static mut NETWORK: NetworkNamespaces<'static> = {
     ], renew_network)
 };
 
+static mut NET_FILE_FRAMES: [[u8; 1536]; NETWORK_GROUPS] = [[0; 1536]; NETWORK_GROUPS];
+fn exchange_files<const GROUP: usize>(frame: &mut [u8], request: usize) -> Result<usize, u32> {
+    dcpu32_user::exchange_network_files(frame, request, GROUP, NETWORK_GENERATIONS[GROUP].load(Relaxed))
+}
+static mut NET_FILES: [ArchiveMount<'static>; NETWORK_GROUPS] = {
+    let [a, b, c, d] = unsafe { &mut *core::ptr::addr_of_mut!(NET_FILE_FRAMES) };
+    [
+        ArchiveMount::network(a, exchange_files::<0>, 0),
+        ArchiveMount::network(b, exchange_files::<1>, 1),
+        ArchiveMount::network(c, exchange_files::<2>, 2),
+        ArchiveMount::network(d, exchange_files::<3>, 3),
+    ]
+};
+
 static mut DEVICE_FRAME: [u8; IO_BUFFER_MAX] = [0; IO_BUFFER_MAX];
 static mut PTY_EXPORT: dcpu32_user::ninep::PtyExport = dcpu32_user::ninep::PtyExport::new()
     .with_clock(|| dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME));
@@ -197,6 +211,10 @@ fn reply_to_client(caller: u32, words: Message) -> bool {
 }
 
 pub fn run<D: BlockDevice>(server: &mut Server<'static, D>, graphics_boot: bool) -> i32 {
+    let files = unsafe { &mut *core::ptr::addr_of_mut!(NET_FILES) };
+    if files[0].connect().is_ok() {
+        server.install_network_files(files.each_mut().map(|mount| mount as &mut dyn dcpu32_user::server::ArchivePort));
+    }
     server.install_network(unsafe { &mut *core::ptr::addr_of_mut!(NETWORK) });
     server.install_message_queues(unsafe { &mut *core::ptr::addr_of_mut!(MESSAGE_QUEUES) });
     server.install_semaphore_sets(unsafe { &mut *core::ptr::addr_of_mut!(SEMAPHORE_SETS) });

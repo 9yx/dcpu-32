@@ -179,7 +179,7 @@ pub use network_mount::{NetworkMount, NetworkNamespaces};
 pub use crate::pty::PtyId;
 pub use placed::PlacedTree;
 pub use pty::{PtyExport, PtyNode};
-pub use server::{Create, HandleError, Session, Tree};
+pub use server::{Connection, Create, HandleError, Session, Tree};
 pub use terminal::TerminalConnection;
 pub use tmpfs::TmpExport;
 pub use wire::{DirectoryEntry, Qid, StatFs, MIN_MSIZE};

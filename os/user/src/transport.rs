@@ -109,6 +109,11 @@ pub fn exchange_network_namespace(buffer: &mut [u8], request: usize, group: usiz
     exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::network_namespace_origin(group, generation), IO_BUFFER_MAX)
 }
 
+pub fn exchange_network_files(buffer: &mut [u8], request: usize, group: usize, generation: u32) -> Result<usize, u32> {
+    if group >= dcpu32_os_abi::NETWORK_NAMESPACES { return Err(EINVAL); }
+    exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::network_file_origin(group, generation), IO_BUFFER_MAX)
+}
+
 pub fn exchange_network_broker(buffer: &mut [u8], request: usize) -> Result<usize, u32> {
     exchange(NETWORK_ENDPOINT, buffer, request, dcpu32_os_abi::NETWORK_BROKER, IO_BUFFER_MAX)
 }

@@ -40,13 +40,13 @@ struct Opened {
 }
 pub(super) struct Locations {
     root: Option<Id>,
-    files: [Option<Opened>; 64 + crate::tmpfs::NODES + 4],
+    files: [Option<Opened>; super::REMOTE_MOUNTS * 32 + crate::tmpfs::NODES + 4],
 }
 impl Locations {
     pub(super) const fn new() -> Self {
         Self {
             root: None,
-            files: [None; 64 + crate::tmpfs::NODES + 4],
+            files: [None; super::REMOTE_MOUNTS * 32 + crate::tmpfs::NODES + 4],
         }
     }
 }
@@ -96,7 +96,7 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         if let Some(h) = node.remote_handle() {
             Some(h.mount() * 32 + h.index())
         } else if let Node::Tmp(t) = node {
-            Some(64 + t.0)
+            Some(super::REMOTE_MOUNTS * 32 + t.0)
         } else {
             None
         }
@@ -237,9 +237,9 @@ impl<D: BlockDevice> FileSystem<'_, D> {
         }
     }
     pub(crate) fn close_tmp_notice(&mut self, i: usize, write: bool) {
-        self.close_index(64 + i, Some(write));
+        self.close_index(super::REMOTE_MOUNTS * 32 + i, Some(write));
     }
-    pub(super) fn close_notices(&mut self, closed: [u32; 2]) {
+    pub(super) fn close_notices(&mut self, closed: [u32; super::REMOTE_MOUNTS]) {
         for (mount, mut bits) in closed.into_iter().enumerate() {
             while bits != 0 {
                 let index = bits.trailing_zeros() as usize;

@@ -187,7 +187,7 @@ pub(crate) struct OpenFiles {
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
     file: [Option<FileDescription>; OPEN_MAX * MAX_TASKS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
-    released_remote: [u32; 2],
+    released_remote: [u32; crate::filesystem::REMOTE_MOUNTS],
     closed_tmp: [[u16;crate::tmpfs::NODES+4];2],
     pending_tmp_close:bool,
     released_network: u32,
@@ -221,7 +221,7 @@ impl OpenFiles {
             memfd_names: [[0; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
-            released_remote: [0; 2],
+            released_remote: [0; crate::filesystem::REMOTE_MOUNTS],
             closed_tmp:[[0;crate::tmpfs::NODES+4];2],pending_tmp_close:false,
             released_network: 0,
             released_pty_masters: 0,
@@ -393,7 +393,7 @@ impl OpenFiles {
             for _ in 0..core::mem::take(count){close(i,access!=0);}
         }}
     }
-    pub(crate) fn take_closed_remote(&mut self) -> [u32; 2] {
+    pub(crate) fn take_closed_remote(&mut self) -> [u32; crate::filesystem::REMOTE_MOUNTS] {
         core::mem::take(&mut self.released_remote)
     }
 

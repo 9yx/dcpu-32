@@ -49,8 +49,17 @@ pub const NETWORK_BROKER: u32 = u32::MAX;
 /// generation. A slot may be recycled only after its final socket and handle close.
 pub const NETWORK_NAMESPACES: usize = 4;
 pub fn network_namespace_origin(group: usize, generation: u32) -> u32 {
-    0x8000_0000 | ((generation & 0x0fff_ffff) << 2) | group as u32
+    0x8000_0000 | ((generation & 0x07ff_ffff) << 2) | group as u32
 }
+/// A distinct 9P connection exposes files under the requesting process identity.
+pub fn network_file_origin(group: usize, generation: u32) -> u32 {
+    network_namespace_origin(group, generation) | 0x4000_0000
+}
+
+pub fn is_network_file_origin(origin: u32) -> bool {
+    origin >> 29 == 6
+}
+
 pub fn network_namespace_group(origin: u32) -> Option<usize> {
     let group = (origin & 3) as usize;
     (origin >> 30 == 2 && group != 0).then_some(group)

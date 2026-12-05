@@ -147,11 +147,13 @@ impl<D: BlockDevice> Server<'_, D> {
         self.files.mark_inode_slots(NET_DEVICE, &mut pinned);
         (1..pinned.len()).find(|&n| !pinned[n] && !self.files.pins_network(n)
             && !self.uts.members.iter().any(|m| m.tid != 0 && m.network == n)
+            && !self.fs.networks[n].as_ref().is_some_and(|port| port.has_open_files())
             && !self.network.as_ref().is_some_and(|network| network.namespace_in_use(n)))
             .ok_or(crate::ENOSPC)
     }
     pub(super) fn start_network_group(&mut self, tid: u32, pid: u32, group: usize) {
         if let Some(network) = &mut self.network { network.reset_namespace(group); }
+        if let Some(port) = &mut self.fs.networks[group] { port.reset_connection(); }
         self.uts.assign_network(tid, pid, group);
     }
     pub(super) fn prepare_sysname(

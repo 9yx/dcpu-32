@@ -9,7 +9,7 @@ mod guest {
     use dcpu32_net::{ethernet::{virtio::VirtioEthernet, PioEthernet}, ninep::{TcpExport, UdpBuffers, BUFFER_BYTES, SESSIONS, UDP_SESSIONS}};
     use dcpu32_user::{
         copy_from_caller, copy_to_caller,
-        ninep::{Session, MIN_MSIZE}, receive_event_until, reply,
+        ninep::{Connection, Session, MIN_MSIZE}, receive_event_until, reply,
         socket::InterfaceInfo,
         time::monotonic_micros, ServerEvent, EAGAIN, EINVAL, EIO,
     };
@@ -45,6 +45,11 @@ mod guest {
             udp: UdpBuffers::new(), sockets: [SocketStorage::EMPTY; SESSIONS + UDP_SESSIONS],
         };
     }
+
+    type FileConnection = Connection<dcpu32_net::ninep::Node>;
+    const fn file_connection() -> FileConnection { FileConnection::new(FRAME_BYTES as u32, 96).with_held_fids() }
+    static mut FILE_CONNECTIONS: [FileConnection; dcpu32_os_abi::NETWORK_NAMESPACES] =
+        [const { file_connection() }; dcpu32_os_abi::NETWORK_NAMESPACES];
 
     type PrivateSession = Session<TcpExport<'static, dcpu32_net::loopback::Loopback>>;
     static mut PRIVATE_STORAGE: [PrivateStorage; PRIVATE] = [const { PrivateStorage::NEW }; PRIVATE];
@@ -123,17 +128,18 @@ mod guest {
         // The network service is single-threaded. A slot drops its previous
         // session before lending the corresponding socket storage again.
         let private = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_SESSIONS) };
+        let files = unsafe { &mut *core::ptr::addr_of_mut!(FILE_CONNECTIONS) };
         let mut input = [0; FRAME_BYTES];
         let mut output = [0; FRAME_BYTES];
         loop {
             let Ok(now) = monotonic_micros() else { return 1; };
             session.tree_mut().poll(instant(now));
             for (_, ns) in private.iter_mut().flatten() { ns.tree_mut().poll(instant(now)); }
-            let (caller, request, process, capacity) = match receive_event_until(
+            let (caller, request, origin, process, capacity) = match receive_event_until(
                 false, Some(now.saturating_add(POLL_INTERVAL_US)),
             ) {
-                Some(ServerEvent::Call(caller, [request, process, _, capacity])) =>
-                    (caller, request as usize, process, capacity as usize),
+                Some(ServerEvent::Call(caller, [request, origin, process, capacity])) =>
+                    (caller, request as usize, origin, process, capacity as usize),
                 Some(ServerEvent::Deadline) => continue,
                 Some(_) => return 1,
                 None => return 0,
@@ -143,15 +149,22 @@ mod guest {
                 .ok_or(EINVAL)
                 .and_then(|frame| {
                     copy_from_caller(caller, frame)?;
-                    let length = if let Some(group) = dcpu32_os_abi::network_namespace_group(process) {
+                    let file = dcpu32_os_abi::is_network_file_origin(origin);
+                    let stack = if file { origin & !0x4000_0000 } else { origin };
+                    let length = if let Some(group) = dcpu32_os_abi::network_namespace_group(stack) {
                         let slot = &mut private[group - 1];
-                        if !slot.as_ref().is_some_and(|(origin, _)| *origin == process) {
+                        if !slot.as_ref().is_some_and(|(origin, _)| *origin == stack) {
                             *slot = None;
                             let storage = unsafe { &mut *core::ptr::addr_of_mut!(PRIVATE_STORAGE[group - 1]) };
-                            *slot = Some((process, new_namespace(storage, now)?));
+                            *slot = Some((stack, new_namespace(storage, now)?));
+                            files[group] = file_connection();
                         }
-                        slot.as_mut().unwrap().1.handle_for_process(frame, &mut output, dcpu32_os_abi::SERVER_PID)
-                    } else { session.handle_for_process(frame, &mut output, process) }.map_err(|_| EIO)?;
+                        let session = &mut slot.as_mut().unwrap().1;
+                        if file { files[group].handle(session.tree_mut(), frame, &mut output, process) }
+                        else { session.handle_for_process(frame, &mut output, dcpu32_os_abi::SERVER_PID) }
+                    } else if file {
+                        files[0].handle(session.tree_mut(), frame, &mut output, process)
+                    } else { session.handle_for_process(frame, &mut output, origin) }.map_err(|_| EIO)?;
                     let response = output.get(..length).filter(|_| length <= capacity).ok_or(EIO)?;
                     copy_to_caller(caller, response)?;
                     Ok(length as u32)

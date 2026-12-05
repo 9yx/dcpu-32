@@ -976,7 +976,10 @@ impl Kernel {
         let mut words = frame.payload();
         if matches!(frame.regs[EX], CALL_WRITE_BUFFER | CALL_READ_BUFFER | CALL_EXCHANGE_BUFFER) {
             // Retain the address exclusively in the blocked client's frame.
-            words[2] = 0;
+            words[2] = if caller == SERVER && Some(server) == network_slot(self.services)
+                && dcpu32_os_abi::is_network_file_origin(words[1]) {
+                self.reply_owner[SERVER].map_or(0, |owner| self.tasks[owner].process_id)
+            } else { 0 };
         } else if matches!(frame.regs[EX], CALL_READ_VECTOR | CALL_WRITE_VECTOR) {
             // Expose only the aggregate length and preserve the trap arguments
             // in case the client retries an untouched call.
@@ -1678,7 +1681,8 @@ impl Kernel {
                         self.tasks[caller].frame.regs[A] = self.tasks[backend].pid;
                         let process = if frame.regs[C] == dcpu32_os_abi::NETWORK_BROKER {
                             SERVER_PID
-                        } else if dcpu32_os_abi::network_namespace_group(frame.regs[C]).is_some() {
+                        } else if dcpu32_os_abi::network_namespace_group(frame.regs[C]).is_some()
+                            || dcpu32_os_abi::is_network_file_origin(frame.regs[C]) {
                             frame.regs[C]
                         } else {
                             self.reply_owner[SERVER].map_or(0, |owner| self.tasks[owner].process_id)
@@ -2606,6 +2610,13 @@ mod tests {
             assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
             run(&mut kernel, backend, 3, SERVER_PID, [EINVAL, 0, 0, 0]);
             assert_eq!(kernel.tasks[SERVER].frame.payload()[0], EINVAL);
+            // The namespace chooses a 9P connection. The third word exposes
+            // only the authenticated application PID to the file export.
+            let origin = dcpu32_os_abi::network_file_origin(1, 37);
+            run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, NETWORK_ENDPOINT, [24, origin, 0x60000, 128]);
+            run(&mut kernel, backend, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 0, 0, 0]);
+            assert_eq!(kernel.tasks[backend].frame.payload(), [24, origin, kernel.tasks[CLIENT].process_id, 128]);
+            run(&mut kernel, backend, 3, SERVER_PID, [0; 4]);
             assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
         }
     }

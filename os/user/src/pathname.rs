@@ -96,6 +96,10 @@ pub(crate) struct SearchBase {
 }
 
 impl SearchBase {
+    fn network_relative(&self, path: &[u8]) -> bool {
+        !path.starts_with(b"/") && self.directory.remote().is_some_and(|handle| handle.mount() >= 2)
+    }
+
     fn require_search<D: BlockDevice>(
         &self, fs: &mut FileSystem<'_, D>, subject: AccessSubject<'_>,
     ) -> Result<(), u32> {
@@ -273,6 +277,11 @@ impl Pathname {
                     return Ok(stat);
                 }
             }
+        }
+        if base.network_relative(path) {
+            return anchored::resolve(fs, base, subject, path, final_link, metadata, |fs, entry| {
+                fs.resolved_metadata(entry.existing()?, metadata)
+            });
         }
         match lookup_with_limit(fs, base, subject, path, final_link, SYMLOOP_MAX, metadata) {
             Err(ENAMETOOLONG) if !path.starts_with(b"/") => {
@@ -524,6 +533,9 @@ pub(crate) fn with_open<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8], flags: u32,
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {
+    if base.network_relative(path) {
+        return anchored::resolve(fs, base, subject, path, FinalLink::for_open(flags), LookupMetadata::Full, use_entry);
+    }
     let result = lookup_open(fs, base, subject, path, flags);
     with_relative_fallback(fs, base, subject, path, FinalLink::for_open(flags), result, use_entry)
 }
@@ -532,6 +544,9 @@ pub(crate) fn with_entry<D: BlockDevice, T>(
     fs: &mut FileSystem<'_, D>, base: &SearchBase, subject: AccessSubject<'_>, path: &[u8], final_link: FinalLink,
     use_entry: impl FnOnce(&mut FileSystem<'_, D>, ResolvedEntry<'_>) -> Result<T, u32>,
 ) -> Result<T, u32> {
+    if base.network_relative(path) {
+        return anchored::resolve(fs, base, subject, path, final_link, LookupMetadata::Full, use_entry);
+    }
     let result = lookup_entry(fs, base, subject, path, final_link);
     with_relative_fallback(fs, base, subject, path, final_link, result, use_entry)
 }
