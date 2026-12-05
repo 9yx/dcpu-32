@@ -1,7 +1,7 @@
 //! Native DCPU-32 PMWIN entry points using the OS/2 4.99 export ordinals.
 #![no_std]
 
-use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
+use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
 use dcpu32_win_user::Point;
 
@@ -498,6 +498,30 @@ pub extern "C" fn WINOPENCLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn WINCLOSECLIPBRD(thread: &mut Thread<'_>, anchor: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.close_clipboard)(thread, anchor) }
+}
+
+/// Publish caller data, transfer a native GPI object or declare a delayed format.
+///
+/// # Safety
+/// Caller-supplied spans must remain valid and disjoint from the context throughout the call.
+#[link_section = ".text.os2.116"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETCLIPBRDDATA(
+    thread: &mut Thread<'_>, anchor: u32, input: &mut ClipboardInput<'_, '_>, format: u16, flags: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_clipboard_data)(thread, anchor, input, format, flags) }
+}
+
+/// Copy data or restore a GPI object in storage owned by the recipient.
+///
+/// # Safety
+/// Caller-supplied spans must remain valid and disjoint from the context and output handle.
+#[link_section = ".text.os2.117"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYCLIPBRDDATA(
+    thread: &mut Thread<'_>, anchor: u32, format: u16, output: ClipboardOutput<'_, '_>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_data)(thread, anchor, format, output) }
 }
 
 #[link_section = ".text.os2.118"]

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     clipboard::{
-        ClipboardOwner, WM_ASKCBFORMATNAME, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD,
+        pm_format, pm_only, pm_storage_format, ClipboardOwner, WM_ASKCBFORMATNAME, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD,
         WM_HSCROLLCLIPBOARD, WM_PAINTCLIPBOARD, WM_RENDERFORMAT, WM_SIZECLIPBOARD, WM_VSCROLLCLIPBOARD,
     },
     dirent::DT_CHR,
@@ -1648,6 +1648,28 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(self.clipboard.as_mut().is_some_and(|clipboard| clipboard.window_destroyed(window)))
     }
 
+    fn render_clipboard(
+        &mut self, slot: u8, process: u32, lease: u32, format: u32, pm_source: Option<u32>,
+    ) -> Result<(), u32> {
+        if pm_source.is_none() && pm_only(format) { return Err(ENOENT); }
+        let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
+        clipboard.begin_render(process, lease, slot, format, |owner| {
+            let Some(owner) = owner else { return self.calls.notify(slot, None, 0); };
+            let mut message = SessionMessage {
+                process: owner.process, window: owner.window, id: WM_RENDERFORMAT, wparam: format, lparam: 0,
+            };
+            if let Some(target) = self.windows.pm_queue(owner.window) {
+                message.id = u32::from(pm_queue::WM_RENDERFMT);
+                message.wparam = u32::from(pm_format(format).ok_or(EINVAL)?);
+                self.calls.initiate_pm(slot, pm_source.unwrap_or_default(), target, message)
+            } else if pm_source.is_some() {
+                self.calls.initiate(slot, message)
+            } else {
+                self.calls.notify(slot, Some(message), 0)
+            }
+        })
+    }
+
     fn empty_clipboard(
         &mut self, slot: u8, process: u32, offset: u64, request: [u8; CLIPBOARD_EMPTY_BYTES],
         pm_source: Option<u32>,
@@ -2941,6 +2963,16 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
+                if let Ok(request) = <&[u8; CLIPBOARD_RENDER_BYTES]>::try_from(bytes) {
+                    if offset != 0 || request[8] != CLIPBOARD_RENDER_REQUEST { return Err(EINVAL); }
+                    let (process, _) = self.calls.sender(slot)?;
+                    let lease = u32::from_le_bytes(request[..4].try_into().unwrap());
+                    let format = u16::try_from(u32::from_le_bytes(request[4..8].try_into().unwrap())).map_err(|_| EINVAL)?;
+                    let thread = self.clipboard.as_ref().ok_or(ENOENT)?.pm_thread(process, lease)?;
+                    let source = self.pm_queues.bound_handle(process, thread).unwrap_or_default();
+                    self.render_clipboard(slot, process, lease, pm_storage_format(format), Some(source))?;
+                    return Ok(request.len());
+                }
                 if let Ok(request) = <[u8; CLIPBOARD_EMPTY_BYTES]>::try_from(bytes) {
                     let (process, _) = self.calls.sender(slot)?;
                     let lease = u32::from_le_bytes(request[..4].try_into().unwrap());
@@ -3727,13 +3759,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             } else if bytes.len() == CLIPBOARD_RENDER_BYTES && bytes[8] == CLIPBOARD_RENDER_REQUEST {
                 let lease = u32::from_le_bytes(bytes[..4].try_into().unwrap());
                 let format = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                let clipboard = self.clipboard.as_mut().ok_or(ENOENT)?;
-                clipboard.begin_render(process, lease, slot, format, |owner| {
-                    let message = owner.map(|owner| SessionMessage {
-                        process: owner.process, window: owner.window, id: WM_RENDERFORMAT, wparam: format, lparam: 0,
-                    });
-                    self.calls.notify(slot, message, 0)
-                })?;
+                self.render_clipboard(slot, process, lease, format, None)?;
             } else if let Ok(lease) = <[u8; 4]>::try_from(bytes) {
                 let lease = u32::from_le_bytes(lease);
                 self.clipboard.as_ref().ok_or(ENOENT)?.check_lease(process, lease)?;

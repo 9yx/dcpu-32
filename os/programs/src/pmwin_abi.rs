@@ -80,6 +80,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     query_clipboard_format_info: clipboard::query_format_info,
     set_clipboard_owner: window::set_clipboard_owner,
     query_clipboard_owner: window::query_clipboard_owner,
+    set_clipboard_data: clipboard::set_data,
+    query_clipboard_data: clipboard::query_data,
     empty_clipboard: clipboard::empty_clipboard,
     set_clipboard_viewer: clipboard::set_viewer,
     query_clipboard_viewer: window::query_clipboard_viewer,

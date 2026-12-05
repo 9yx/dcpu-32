@@ -35,6 +35,50 @@ pub struct PostStamp {
     pub y: i32,
 }
 
+use dcpu32_gpi::{bitmap::Bitmap, metafile::Metafile, Rgb};
+
+/// Caller-owned storage for a clipboard transfer.
+#[repr(C)]
+pub struct ClipboardBuffer<'a> {
+    pub bytes: *mut u8,
+    pub length: usize,
+    lifetime: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> ClipboardBuffer<'a> {
+    pub fn new(bytes: &'a mut [u8]) -> Self {
+        Self { bytes: bytes.as_mut_ptr(), length: bytes.len(), lifetime: core::marker::PhantomData }
+    }
+}
+
+/// Source for the native WinSetClipbrdData entry point.
+#[repr(C)]
+pub enum ClipboardInput<'call, 'object> {
+    Bytes { bytes: *const u8, length: usize },
+    Bitmap { handle: &'call mut Option<Bitmap<'object>>, buffer: ClipboardBuffer<'call> },
+    Metafile(&'call mut Option<Metafile<'object>>),
+    Deferred,
+}
+
+/// Destination for the native WinQueryClipbrdData entry point.
+#[repr(C)]
+pub enum ClipboardOutput<'call, 'storage> {
+    Size,
+    Bytes(ClipboardBuffer<'call>),
+    Bitmap {
+        handle: &'call mut Option<Bitmap<'storage>>,
+        buffer: ClipboardBuffer<'storage>,
+        colors: &'storage mut [Rgb; 256],
+    },
+    Metafile { handle: &'call mut Option<Metafile<'storage>>, buffer: ClipboardBuffer<'storage> },
+}
+
+pub const CFI_OWNERFREE: u16 = 0x0001;
+pub const CFI_OWNERDISPLAY: u16 = 0x0002;
+pub const CFI_HANDLE: u16 = 0x0200;
+pub const CFI_POINTER: u16 = 0x0400;
+pub const WM_RENDERFMT: u16 = 0x0060;
+
 /// Open description that owns a session queue. The close port releases it on drop.
 pub struct QueueLease {
     pub handle: u32,
@@ -61,6 +105,7 @@ pub struct Thread<'a> {
     in_send_message: bool,
     lease: Option<QueueLease>,
     clipboard: Option<QueueLease>,
+    clipboard_render: Option<(u32, u16)>,
     windows: window::Windows,
 }
 
@@ -69,7 +114,7 @@ impl<'a> Thread<'a> {
         Self {
             messages, last_handle: 0, anchor: 0, queue: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
-            clipboard: None,
+            clipboard: None, clipboard_render: None,
             windows: window::Windows::new(),
         }
     }
@@ -133,6 +178,10 @@ impl<'a> Thread<'a> {
 
     pub fn clipboard_descriptor(&self, owner: (u32, u32)) -> Option<i32> {
         self.clipboard_lease(owner).map(|lease| lease.descriptor)
+    }
+
+    pub fn clipboard_render_window(&self, format: u16) -> Option<u32> {
+        self.clipboard_render.filter(|&(_, requested)| requested == format).map(|(window, _)| window)
     }
 
     pub fn bind_clipboard(&mut self, lease: QueueLease) {
@@ -212,7 +261,10 @@ impl<'a> Thread<'a> {
     pub fn dispatch_sent(&mut self, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
         let Some(proc) = self.window_proc(hwnd) else { return 0; };
         let previous = core::mem::replace(&mut self.in_send_message, true);
+        let render = if id == u32::from(WM_RENDERFMT) { Some((hwnd, first as u16)) } else { None };
+        let previous_render = core::mem::replace(&mut self.clipboard_render, render);
         let result = proc(self, hwnd, id, first, second);
+        self.clipboard_render = previous_render;
         self.in_send_message = previous;
         result
     }
@@ -303,6 +355,8 @@ pub struct QueueApi {
     pub query_clipboard_format_info: extern "C" fn(&Thread<'_>, u32, u16, Option<&mut u16>) -> u32,
     pub set_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub set_clipboard_data: unsafe extern "C" fn(&mut Thread<'_>, u32, &mut ClipboardInput<'_, '_>, u16, u16) -> u32,
+    pub query_clipboard_data: unsafe extern "C" fn(&mut Thread<'_>, u32, u16, ClipboardOutput<'_, '_>) -> u32,
     pub empty_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub set_clipboard_viewer: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,

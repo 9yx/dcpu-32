@@ -1,6 +1,6 @@
 use crate::{clipboard::Clipboard, EAGAIN, EBADF, EBUSY, EINVAL, EMFILE, ENOENT, EOVERFLOW, EPERM};
 
-use crate::clipboard::{ClipboardOwner, CF_OWNERDISPLAY};
+use crate::clipboard::{pm_only, pm_storage_format, ClipboardOwner, CF_OWNERDISPLAY};
 
 pub const CLIPBOARD_PATH: &[u8] = b"/dev/userclipboard";
 pub const CLIPBOARD_NATIVE_PATH: &[u8] = b"/dev/userclipopen";
@@ -25,6 +25,11 @@ pub enum ClipboardCommand {
     OpenPm = 9,
     ClosePm = 10,
     PmFormatInfo = 11,
+    SetPm = 12,
+    UploadPm = 13,
+    CancelPm = 14,
+    GetPm = 15,
+    RenderPm = 16,
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +178,55 @@ impl<'a> ClipboardControl<'a> {
             stream.reply = Reply::PmQuery(value);
             return Ok(input.len());
         }
-        if verb != ClipboardCommand::OpenPm as u8 || body.len() != 4
+        if verb == ClipboardCommand::RenderPm as u8 && body.len() == 12 {
+            let process = stream.process.ok_or(EBADF)?;
+            if stream.lease.is_some() || stream.rendering || stream.waiting_pm.is_some() {
+                return Err(EINVAL);
+            }
+            let window = word(&body[..4]);
+            let format = u16::from_le_bytes(body[4..6].try_into().unwrap());
+            let flags = u16::from_le_bytes(body[6..8].try_into().unwrap());
+            let len = word(&body[8..]) as usize;
+            let end = offset.checked_add(input.len() as u64).ok_or(EOVERFLOW)?;
+            let state = Self::check_render_upload(
+                self.opened.as_mut(), &self.clipboard, ClipboardOwner { process, window }, pm_storage_format(format),
+            )?;
+            self.clipboard.begin_pm(format, flags, Some(len))?;
+            Self::track_upload(&self.clipboard, state, slot);
+            stream.rendering = true;
+            stream.offset = end;
+            stream.reply_start = end;
+            stream.reply = Reply::None;
+            return Ok(input.len());
+        }
+        if verb != ClipboardCommand::OpenPm as u8 {
+            let process = stream.process.ok_or(EBADF)?;
+            let state = self.opened.as_mut().filter(|state| {
+                if stream.rendering {
+                    state.upload_stream == Some(slot)
+                        && state.render.is_some_and(|render| render.owner.process == process)
+                } else {
+                    stream.lease == Some(state.lease) && state.process == Some(process) && state.pm_thread.is_some()
+                }
+            }).ok_or(EBADF)?;
+            let end = offset.checked_add(input.len() as u64).ok_or(EOVERFLOW)?;
+            let reply = if !stream.rendering && verb == ClipboardCommand::GetPm as u8 && body.len() == 2 {
+                let format = u16::from_le_bytes(body.try_into().unwrap());
+                Reply::Data(self.clipboard.pm_data_format(format)?)
+            } else if stream.rendering {
+                if verb != ClipboardCommand::UploadPm as u8 { return Err(EINVAL); }
+                Self::upload(&mut self.clipboard, state, body)?;
+                Reply::None
+            } else {
+                Self::write_pm_data(&mut self.clipboard, state, slot, verb, body)?;
+                Reply::None
+            };
+            stream.offset = end;
+            stream.reply_start = end;
+            stream.reply = reply;
+            return Ok(input.len());
+        }
+        if body.len() != 4
             || stream.lease.is_some() || stream.waiting_pm.is_some() || stream.process.is_none()
         {
             return Err(EINVAL);
@@ -184,6 +237,32 @@ impl<'a> ClipboardControl<'a> {
         stream.reply_start = stream.offset;
         stream.waiting_pm = Some(thread);
         Ok(input.len())
+    }
+
+    fn write_pm_data(
+        clipboard: &mut Clipboard<'_>, state: &mut OpenClipboard, slot: u8, verb: u8, body: &[u8],
+    ) -> Result<(), u32> {
+        if state.empty_call.is_some() || state.render.is_some() {
+            return Err(EBUSY);
+        }
+        match verb {
+            verb if verb == ClipboardCommand::SetPm as u8 && body.len() == 8 => {
+                if state.upload_stream.is_some() { return Err(EBUSY); }
+                let format = u16::from_le_bytes(body[..2].try_into().unwrap());
+                let flags = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                let size = word(&body[4..]);
+                clipboard.begin_pm(format, flags, (size != u32::MAX).then_some(size as usize))?;
+                Self::track_upload(clipboard, state, slot);
+            }
+            verb if verb == ClipboardCommand::UploadPm as u8 && state.upload_stream == Some(slot) =>
+                Self::upload(clipboard, state, body)?,
+            verb if verb == ClipboardCommand::CancelPm as u8 && body.is_empty() && state.upload_stream == Some(slot) => {
+                clipboard.cancel_upload();
+                state.upload_stream = None;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(())
     }
 
     pub(super) fn pm_ready(&self, slot: u8) -> Result<i64, u32> {
@@ -404,21 +483,32 @@ impl<'a> ClipboardControl<'a> {
         }
         let owner = ClipboardOwner { process, window: word(&payload[..4]) };
         let format = word(&payload[4..8]);
-        let state = self.opened.as_mut().ok_or(EPERM)?;
+        let state = Self::check_render_upload(self.opened.as_mut(), &self.clipboard, owner, format)?;
+        self.clipboard.begin(format, word(&payload[8..]) as usize)?;
+        Self::track_upload(&self.clipboard, state, slot);
+        Ok(())
+    }
+
+    fn check_render_upload<'state>(
+        state: Option<&'state mut OpenClipboard>, clipboard: &Clipboard<'_>, owner: ClipboardOwner, format: u32,
+    ) -> Result<&'state mut OpenClipboard, u32> {
+        let state = state.ok_or(EPERM)?;
         if !state.render.is_some_and(|render| render.owner == owner && render.format == format) {
             return Err(EPERM);
         }
-        let owner_display = format == CF_OWNERDISPLAY && self.clipboard.owner_display() == Some(owner);
-        if (!owner_display && self.clipboard.data(format) != Err(EAGAIN)) || state.upload_stream.is_some() {
+        let owner_display = format == CF_OWNERDISPLAY && clipboard.owner_display() == Some(owner);
+        if (!owner_display && clipboard.data(format) != Err(EAGAIN)) || state.upload_stream.is_some() {
             return Err(EBUSY);
         }
-        self.clipboard.begin(format, word(&payload[8..]) as usize)?;
-        if self.clipboard.uploading() {
+        Ok(state)
+    }
+
+    fn track_upload(clipboard: &Clipboard<'_>, state: &mut OpenClipboard, slot: u8) {
+        if clipboard.uploading() {
             state.upload_stream = Some(slot);
         } else {
             state.dirty = true;
         }
-        Ok(())
     }
 
     fn upload(clipboard: &mut Clipboard<'_>, state: &mut OpenClipboard, input: &[u8]) -> Result<(), u32> {
@@ -488,6 +578,7 @@ impl<'a> ClipboardControl<'a> {
             }
             (verb, 4) if verb == ClipboardCommand::Get as u8 => {
                 let format = word(payload);
+                if pm_only(format) { return Err(ENOENT); }
                 clipboard.data(format)?;
                 return Ok(Reply::Data(format));
             }
@@ -707,6 +798,72 @@ mod tests {
 #[cfg(test)]
 mod pm_tests {
     use super::*;
+
+    #[test]
+    fn pm_upload_requires_a_lease_and_commits_payload_bytes_after_the_last_chunk() {
+        let mut contents = [0; 32];
+        let mut staging = [0; 32];
+        let mut control = ClipboardControl::new(&mut contents, &mut staging);
+        let writer = control.open(10, true).unwrap();
+        let observer = control.open(11, true).unwrap();
+        let header = [ClipboardCommand::SetPm as u8, 3, 0, 1, 4, 3, 0, 0, 0];
+        let upload = ClipboardCommand::UploadPm as u8;
+        let cancel = ClipboardCommand::CancelPm as u8;
+        assert_eq!(control.write_pm(writer, 0, &header), Err(EBADF));
+        assert_eq!(control.write_pm(writer, 0, &[ClipboardCommand::OpenPm as u8, 4, 0, 0, 0]), Ok(5));
+        assert_eq!(control.read(writer, 5, &mut [0; 4]), Ok(4));
+        assert_eq!(control.write_pm(writer, 9, &header), Ok(9));
+        assert_eq!(control.write_pm(observer, 0, &[upload, b'x']), Err(EBADF));
+        assert_eq!(control.write_pm(writer, 18, &[upload, b'x', b'y']), Ok(3));
+        assert_eq!(control.clipboard.data(0x81), Err(ENOENT));
+        assert_eq!(control.write_pm(writer, 21, &[cancel]), Ok(1));
+        assert_eq!(control.write_pm(writer, 22, &header), Ok(9));
+        assert_eq!(control.write_pm(writer, 31, &[upload, b'x', b'y']), Ok(3));
+        assert_eq!(control.write_pm(writer, 34, &[upload, ClipboardCommand::ClosePm as u8]), Ok(2));
+        assert_eq!(control.clipboard.data(0x81), Ok(&b"xy\n"[..]));
+        assert_eq!(control.clipboard.pm_format_info(3), Some(0x0401));
+        let get = [ClipboardCommand::GetPm as u8, 3, 0];
+        let mut result = [0; 7];
+        assert_eq!(control.write_pm(observer, 0, &get), Err(EBADF));
+        assert_eq!(control.write_pm(writer, 36, &get), Ok(3));
+        assert_eq!(control.read(writer, 39, &mut result), Ok(7));
+        assert_eq!(&result, b"\x03\0\0\0xy\n");
+        assert!(control.close_pm(writer, 46).unwrap().unwrap().1);
+    }
+
+    #[test]
+    fn only_the_requested_pm_owner_can_supply_deferred_data() {
+        let mut contents = [0; 32];
+        let mut staging = [0; 32];
+        let mut control = ClipboardControl::new(&mut contents, &mut staging);
+        let owner = ClipboardOwner { process: 10, window: 4 };
+        control.clipboard.set_owner(Some(owner));
+        control.clipboard.begin_pm(3, 0x0400, None).unwrap();
+        let opener = control.open(11, true).unwrap();
+        let render = control.open(10, true).unwrap();
+        let wrong = control.open(12, true).unwrap();
+        assert_eq!(control.write_pm(opener, 0, &[ClipboardCommand::OpenPm as u8, 7, 0, 0, 0]), Ok(5));
+        let mut lease = [0; 4];
+        assert_eq!(control.read(opener, 5, &mut lease), Ok(4));
+        let lease = u32::from_le_bytes(lease);
+        let get = [ClipboardCommand::GetPm as u8, 3, 0];
+        let produce = [ClipboardCommand::RenderPm as u8, 4, 0, 0, 0, 3, 0, 0, 4, 3, 0, 0, 0];
+        assert_eq!(control.write_pm(opener, 9, &get), Err(EAGAIN));
+        assert_eq!(control.write_pm(render, 0, &produce), Err(EPERM));
+        control.begin_render(11, lease, 7, 0x81, |target| {
+            assert_eq!(target, Some(owner));
+            Ok(())
+        }).unwrap();
+        assert_eq!(control.write_pm(wrong, 0, &produce), Err(EPERM));
+        assert_eq!(control.write_pm(render, 0, &produce), Ok(13));
+        assert_eq!(control.write_pm(render, 13, &[ClipboardCommand::UploadPm as u8, b'o', b'k', 0]), Ok(4));
+        assert_eq!(control.close(render), None);
+        control.cancel_call(7);
+        assert_eq!(control.write_pm(opener, 9, &get), Ok(3));
+        let mut result = [0; 7];
+        assert_eq!(control.read(opener, 12, &mut result), Ok(7));
+        assert_eq!(&result, b"\x03\0\0\0ok\0");
+    }
 
     #[test]
     fn pm_clipboard_waits_for_exclusive_access_and_enumerates_shared_formats() {

@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup::Startup};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
+    ClipboardBuffer, ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_FRAMEOWNER, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
     SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_ENABLE,
     WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
@@ -39,6 +39,10 @@ static FOCUS_QUERY: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_TRACE: AtomicU32 = AtomicU32::new(0);
 static FOCUS_PEER: AtomicU32 = AtomicU32::new(0);
 static CLIPBOARD_TRACE: AtomicU32 = AtomicU32::new(0);
+type SetClipboardData = unsafe extern "C" fn(&mut Thread<'_>, u32, &mut ClipboardInput<'_, '_>, u16, u16) -> u32;
+type QueryClipboardData = unsafe extern "C" fn(&mut Thread<'_>, u32, u16, ClipboardOutput<'_, '_>) -> u32;
+static SET_CLIPBOARD_DATA: AtomicUsize = AtomicUsize::new(0);
+static RENDERED: AtomicU32 = AtomicU32::new(0);
 static VIEWER_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
@@ -93,6 +97,17 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             FOCUS_PEER.store(first as u32, Relaxed);
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
+        0x0060 if first == 1 && second == 0 => {
+            let address = SET_CLIPBOARD_DATA.load(Acquire);
+            if address != 0 {
+                let set: SetClipboardData = unsafe { core::mem::transmute(address) };
+                let bytes = b"rendered\0";
+                let mut input = ClipboardInput::Bytes { bytes: bytes.as_ptr(), length: bytes.len() };
+                let written = unsafe { set(thread, 0, &mut input, 1, 0x0400) };
+                RENDERED.store(written, Release);
+            }
             0
         }
         0x0067 => {
@@ -153,6 +168,105 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
 }
 
 type QueryClipboardOwner = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+
+fn check_clipboard_data(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, anchor: u32, hwnd: u32,
+) -> Result<(), u32> {
+    let open: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(111, b"WINOPENCLIPBRD")?) };
+    let close: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(112, b"WINCLOSECLIPBRD")?) };
+    let empty: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(113, b"WINEMPTYCLIPBRD")?) };
+    let owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(114, b"WINSETCLIPBRDOWNER")?) };
+    let set: SetClipboardData = unsafe { core::mem::transmute(entry(116, b"WINSETCLIPBRDDATA")?) };
+    let query: QueryClipboardData = unsafe { core::mem::transmute(entry(117, b"WINQUERYCLIPBRDDATA")?) };
+    let info: extern "C" fn(&Thread<'_>, u32, u16, Option<&mut u16>) -> u32 =
+        unsafe { core::mem::transmute(entry(119, b"WINQUERYCLIPBRDFMTINFO")?) };
+    let bytes = b"native\0";
+    let mut buffer = [0; 9];
+    let mut flags = 0;
+    let mut input = ClipboardInput::Bytes { bytes: bytes.as_ptr(), length: bytes.len() };
+    SET_CLIPBOARD_DATA.store(set as usize, Release);
+    if unsafe { set(thread, anchor, &mut input, 1, 0x0400) } != 0
+        || open(thread, anchor) != 1
+        || unsafe { set(thread, anchor, &mut input, 1, 0x0401) } != 1
+        || info(thread, anchor, 1, Some(&mut flags)) != 1 || flags != 0x0401
+        || unsafe { query(thread, anchor, 1, ClipboardOutput::Bytes(ClipboardBuffer::new(&mut buffer[..2]))) } != 7
+        || buffer != [0; 9]
+        || unsafe { query(thread, anchor, 1, ClipboardOutput::Bytes(ClipboardBuffer::new(&mut buffer))) } != 7
+        || &buffer[..7] != bytes
+        || owner(thread, anchor, hwnd) != 1
+        || unsafe { set(thread, anchor, &mut ClipboardInput::Deferred, 1, 0x0400) } != 1
+        || unsafe { query(thread, anchor, 1, ClipboardOutput::Bytes(ClipboardBuffer::new(&mut buffer))) } != 9
+        || RENDERED.load(Acquire) != 1 || &buffer != b"rendered\0"
+    {
+        return Err(line!());
+    }
+    check_clipboard_objects(set, query, thread, anchor)?;
+    if empty(thread, anchor) != 1 || close(thread, anchor) != 1
+        || unsafe { query(thread, anchor, 1, ClipboardOutput::Size) } != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_clipboard_objects(
+    set: SetClipboardData, query: QueryClipboardData, thread: &mut Thread<'_>, anchor: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, metafile::Metafile, Rgb};
+    use dcpu32_win_user::pmwin::{CFI_HANDLE, CFI_OWNERFREE};
+
+    let colors = [Rgb::BLACK, Rgb::new(0, 100, 200)];
+    let pixels = [0x80, 0, 0, 0];
+    let dimensions = BitmapInfo { width: 2, height: 1, bits: 1 };
+    let bitmap = Bitmap::new(dimensions, &colors, &pixels).map_err(|_| line!())?;
+    bitmap.set_dimension(25, 30);
+    let mut source = Some(bitmap);
+    let mut encoded = [0; 30];
+    let packet = |handle: &mut Option<Bitmap<'_>>, buffer: &mut [u8], thread: &mut Thread<'_>, flags| {
+        let mut input = ClipboardInput::Bitmap { handle, buffer: ClipboardBuffer::new(buffer) };
+        unsafe { set(thread, anchor, &mut input, 2, flags) }
+    };
+    if packet(&mut source, &mut encoded[..29], thread, CFI_HANDLE) != 0 || source.is_none()
+        || packet(&mut source, &mut encoded, thread, CFI_HANDLE | CFI_OWNERFREE) != 1 || source.is_none()
+        || packet(&mut source, &mut encoded, thread, CFI_HANDLE) != 1 || source.is_some()
+    {
+        return Err(line!());
+    }
+    let mut decoded = [0; 30];
+    let mut palette = [Rgb::BLACK; 256];
+    let mut bitmap = None;
+    let result = ClipboardOutput::Bitmap {
+        handle: &mut bitmap, buffer: ClipboardBuffer::new(&mut decoded), colors: &mut palette,
+    };
+    if unsafe { query(thread, anchor, 2, result) } != 30 { return Err(line!()); }
+    let bitmap = bitmap.ok_or(line!())?;
+    let mut rebuilt = [0; 30];
+    if bitmap.parameters() != dimensions || bitmap.dimension() != (25, 30)
+        || bitmap.write_clipboard_bitmap(&mut rebuilt).map_err(|_| line!())? != encoded
+    {
+        return Err(line!());
+    }
+
+    let document = [0, 8, 0xd3, 0xa8, 0xa8, 0, 0, 0, 0, 8, 0xd3, 0xa9, 0xa8, 0, 0, 0];
+    let mut source_bytes = document;
+    let mut metafile = Some(Metafile::load(&mut source_bytes).map_err(|_| line!())?);
+    if unsafe { set(thread, anchor, &mut ClipboardInput::Metafile(&mut metafile), 5, CFI_HANDLE) } != 1
+        || metafile.is_some()
+    {
+        return Err(line!());
+    }
+    let mut restored = [0; 16];
+    let mut metafile = None;
+    let output = ClipboardOutput::Metafile { handle: &mut metafile, buffer: ClipboardBuffer::new(&mut restored) };
+    if unsafe { query(thread, anchor, 5, output) } != 16 || metafile.ok_or(line!())?.bytes() != document {
+        return Err(line!());
+    }
+    Ok(())
+}
 
 fn check_clipboard_viewer(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
@@ -477,6 +591,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(rejected != 0 && post_window(&mut thread, rejected, 0x481, 8, 9) == 0);
     expect!(TRACE.load(Relaxed) == 0x12121);
 
+    check_clipboard_data(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_viewer = check_clipboard_viewer(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_owner = check_clipboard_owner(&entry, &mut thread, anchor, hwnd)?;
 

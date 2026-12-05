@@ -57,6 +57,7 @@ pub const QUERY_CLIPBOARD_VIEWER: u32 = 50;
 pub const SET_CLIPBOARD_VIEWER: u32 = 51;
 pub const CLIPBOARD_CLOSE_ARM: u8 = 3;
 pub const WM_DRAWCLIPBOARD: u16 = 0x0067;
+pub const WM_RENDERFMT: u16 = 0x0060;
 pub const WM_RENDERALLFMTS: u16 = 0x0061;
 pub const WM_DESTROYCLIPBOARD: u16 = 0x0062;
 pub const ATOM_CREATE_TABLE: u16 = 0;

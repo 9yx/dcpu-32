@@ -3,15 +3,33 @@ use crate::{session_windows::MAX_WINDOWS, EAGAIN, EINVAL, ENOENT, ENOSPC};
 const FORMATS: usize = 32;
 pub const CF_OWNERDISPLAY: u32 = 0x80;
 
-const SHARED_PM_FORMATS: [u32; 6] = [1, 2, 0x81, 0x82, 3, 0x83];
 const CFI_HANDLE: u16 = 0x0200;
 const CFI_POINTER: u16 = 0x0400;
+const CFI_OWNERFREE: u16 = 0x0001;
+const CFI_OWNERDISPLAY: u16 = 0x0002;
+const PM_FORMAT_BIT: u32 = 0x10000;
 
-fn pm_format(format: u32) -> Option<u16> {
-    if let Some(index) = SHARED_PM_FORMATS.iter().position(|&shared| shared == format) {
-        return Some((index + 1) as u16);
+pub(crate) fn pm_storage_format(format: u16) -> u32 {
+    match format {
+        3 => 0x81,
+        2 | 4 | 5 | 6 | 0x80 | 0x81..=0x83 => PM_FORMAT_BIT | u32::from(format),
+        id => u32::from(id),
     }
-    u16::try_from(format).ok().filter(|&id| id > 6 && id != CF_OWNERDISPLAY as u16)
+}
+
+pub(crate) fn pm_format(format: u32) -> Option<u16> {
+    match format {
+        1 => Some(1),
+        0x81 => Some(3),
+        2..=6 | 0x80 | 0x82 | 0x83 => None,
+        id if pm_only(id) => Some(id as u16),
+        id => u16::try_from(id).ok(),
+    }
+}
+
+pub(crate) fn pm_only(format: u32) -> bool {
+    format == (PM_FORMAT_BIT | u32::from(format as u16))
+        && matches!(format as u16, 2 | 4 | 5 | 6 | 0x80..=0x83)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,6 +228,7 @@ struct Entry {
     start: usize,
     len: usize,
     deferred: bool,
+    pm_flags: Option<u16>,
 }
 
 struct Upload {
@@ -217,6 +236,8 @@ struct Upload {
     format: u32,
     len: usize,
     received: usize,
+    deferred: bool,
+    pm_flags: Option<u16>,
 }
 
 pub(crate) struct Clipboard<'a> {
@@ -232,7 +253,7 @@ pub(crate) struct Clipboard<'a> {
 impl<'a> Clipboard<'a> {
     pub(crate) const fn new(committed: &'a mut [u8], staging: &'a mut [u8]) -> Self {
         Self {
-            entries: [Entry { format: 0, start: 0, len: 0, deferred: false }; FORMATS],
+            entries: [Entry { format: 0, start: 0, len: 0, deferred: false, pm_flags: None }; FORMATS],
             count: 0,
             committed,
             staging,
@@ -255,7 +276,7 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn count(&self) -> u32 {
-        self.count as u32
+        self.entries[..self.count].iter().filter(|entry| !pm_only(entry.format)).count() as u32
     }
 
     pub(crate) fn empty(&mut self, owner: Option<ClipboardOwner>) {
@@ -278,7 +299,9 @@ impl<'a> Clipboard<'a> {
         let mut count = 0;
         for index in 0..self.count {
             let entry = self.entries[index];
-            if !entry.deferred && entry.format != CF_OWNERDISPLAY {
+            if !entry.deferred && entry.format != CF_OWNERDISPLAY
+                && !entry.pm_flags.is_some_and(|flags| flags & CFI_OWNERDISPLAY != 0)
+            {
                 self.entries[count] = entry;
                 count += 1;
             }
@@ -293,13 +316,12 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn next_format(&self, previous: u32) -> u32 {
-        let entries = &self.entries[..self.count];
-        let next = if previous == 0 {
-            entries.first()
+        let mut entries = self.entries[..self.count].iter().filter(|entry| !pm_only(entry.format));
+        if previous == 0 {
+            entries.next()
         } else {
-            self.index(previous).and_then(|index| entries.get(index + 1))
-        };
-        next.map_or(0, |entry| entry.format)
+            entries.skip_while(|entry| entry.format != previous).nth(1)
+        }.map_or(0, |entry| entry.format)
     }
 
     pub(crate) fn next_pm_format(&self, previous: u16) -> u16 {
@@ -312,8 +334,14 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn pm_format_info(&self, format: u16) -> Option<u16> {
-        self.entries[..self.count].iter().any(|entry| pm_format(entry.format) == Some(format))
-            .then_some(if matches!(format, 2 | 4 | 5 | 6) { CFI_HANDLE } else { CFI_POINTER })
+        let entry = self.entries[..self.count].iter().find(|entry| pm_format(entry.format) == Some(format))?;
+        Some(entry.pm_flags.unwrap_or(if matches!(format, 2 | 4 | 5 | 6) { CFI_HANDLE } else { CFI_POINTER }))
+    }
+
+    pub(crate) fn pm_data_format(&self, format: u16) -> Result<u32, u32> {
+        let format = pm_storage_format(format);
+        self.data(format)?;
+        Ok(format)
     }
 
     pub(crate) fn data(&self, format: u32) -> Result<&[u8], u32> {
@@ -325,16 +353,39 @@ impl<'a> Clipboard<'a> {
     }
 
     pub(crate) fn defer(&mut self, format: u32) -> Result<(), u32> {
-        if format == CF_OWNERDISPLAY {
+        if format == CF_OWNERDISPLAY || pm_only(format) {
             return Err(EINVAL);
         }
-        self.begin(format, 0)?;
-        let index = self.index(format).unwrap();
-        self.entries[index].deferred = true;
-        Ok(())
+        self.start(format, 0, true, None)
     }
 
     pub(crate) fn begin(&mut self, format: u32, len: usize) -> Result<(), u32> {
+        if pm_only(format) { return Err(EINVAL); }
+        self.start(format, len, false, None)
+    }
+
+    pub(crate) fn begin_pm(&mut self, format: u16, flags: u16, len: Option<usize>) -> Result<(), u32> {
+        let model = flags & (CFI_HANDLE | CFI_POINTER);
+        let owner_display = flags & CFI_OWNERDISPLAY != 0;
+        if flags & !(CFI_HANDLE | CFI_POINTER | CFI_OWNERFREE | CFI_OWNERDISPLAY) != 0
+            || model == CFI_HANDLE | CFI_POINTER
+            || owner_display && len.is_some()
+            || len.is_none() && self.owner.is_none()
+        {
+            return Err(EINVAL);
+        }
+        let required = match format {
+            1 | 3 => CFI_POINTER,
+            2 | 4 | 5 | 6 => CFI_HANDLE,
+            _ => model,
+        };
+        if len.is_some() && (model != required || model == 0) {
+            return Err(EINVAL);
+        }
+        self.start(pm_storage_format(format), len.unwrap_or_default(), len.is_none() && !owner_display, Some(flags))
+    }
+
+    fn start(&mut self, format: u32, len: usize, deferred: bool, pm_flags: Option<u16>) -> Result<(), u32> {
         if format == 0 || self.upload.is_some()
             || format == CF_OWNERDISPLAY && (len != 0 || self.owner.is_none())
         {
@@ -345,7 +396,7 @@ impl<'a> Clipboard<'a> {
         if index == FORMATS || len > self.staging.len() || len > self.committed.len() - (self.used - replaced) {
             return Err(ENOSPC);
         }
-        let upload = Upload { index, format, len, received: 0 };
+        let upload = Upload { index, format, len, received: 0, deferred, pm_flags };
         if len == 0 {
             self.publish(upload);
         } else {
@@ -398,7 +449,9 @@ impl<'a> Clipboard<'a> {
         let start = self.used;
         self.used += upload.len;
         self.committed[start..self.used].copy_from_slice(&self.staging[..upload.len]);
-        self.entries[upload.index] = Entry { format: upload.format, start, len: upload.len, deferred: false };
+        self.entries[upload.index] = Entry {
+            format: upload.format, start, len: upload.len, deferred: upload.deferred, pm_flags: upload.pm_flags,
+        };
     }
 }
 
@@ -416,16 +469,53 @@ mod clipboard_tests {
             clipboard.upload(&[1]).unwrap();
         }
         assert_eq!(clipboard.next_pm_format(0), 1);
-        assert_eq!(clipboard.next_pm_format(1), 5);
-        assert_eq!(clipboard.next_pm_format(5), 13);
+        assert_eq!(clipboard.next_pm_format(1), 13);
         assert_eq!(clipboard.next_pm_format(13), 3);
         assert_eq!(clipboard.next_pm_format(3), 0xc123);
         assert_eq!(clipboard.next_pm_format(0xc123), 0);
         assert_eq!(clipboard.pm_format_info(1), Some(CFI_POINTER));
-        assert_eq!(clipboard.pm_format_info(5), Some(CFI_HANDLE));
+        assert_eq!(clipboard.pm_format_info(5), None);
         assert_eq!(clipboard.pm_format_info(3), Some(CFI_POINTER));
         assert_eq!(clipboard.pm_format_info(13), Some(CFI_POINTER));
         assert_eq!(clipboard.pm_format_info(0xc123), Some(CFI_POINTER));
+        clipboard.begin_pm(5, CFI_HANDLE, Some(1)).unwrap();
+        clipboard.upload(b"m").unwrap();
+        assert_eq!(clipboard.next_pm_format(0xc123), 5);
+        assert_eq!(clipboard.pm_format_info(5), Some(CFI_HANDLE));
+        assert_eq!(clipboard.data(3), Ok(&[1][..]));
+        assert_eq!(clipboard.data(pm_storage_format(5)), Ok(&b"m"[..]));
+        assert_eq!(clipboard.next_format(0xc123), 0);
+        assert_eq!(clipboard.count(), 5);
+    }
+
+    #[test]
+    fn pm_flags_follow_the_committed_data_through_interrupted_uploads() {
+        let mut committed = [0; 8];
+        let mut staging = [0; 8];
+        let mut clipboard = Clipboard::new(&mut committed, &mut staging);
+        clipboard.begin(1, 3).unwrap();
+        clipboard.upload(b"old").unwrap();
+        clipboard.begin_pm(1, CFI_POINTER | CFI_OWNERFREE, Some(3)).unwrap();
+        clipboard.upload(b"n").unwrap();
+        assert_eq!(clipboard.pm_format_info(1), Some(CFI_POINTER));
+        assert_eq!(clipboard.data(1), Ok(&b"old"[..]));
+        clipboard.cancel_upload();
+        assert_eq!(clipboard.pm_format_info(1), Some(CFI_POINTER));
+        clipboard.begin_pm(1, CFI_POINTER | CFI_OWNERFREE, Some(3)).unwrap();
+        clipboard.upload(b"new").unwrap();
+        assert_eq!(clipboard.pm_format_info(1), Some(CFI_POINTER | CFI_OWNERFREE));
+        assert_eq!(clipboard.data(1), Ok(&b"new"[..]));
+        assert_eq!(clipboard.begin_pm(1, CFI_HANDLE, Some(3)), Err(EINVAL));
+        assert_eq!(clipboard.begin_pm(9, CFI_POINTER, None), Err(EINVAL));
+        clipboard.set_owner(Some(ClipboardOwner { process: 10, window: 2 }));
+        clipboard.begin_pm(9, CFI_POINTER, None).unwrap();
+        assert_eq!(clipboard.data(9), Err(EAGAIN));
+        clipboard.begin_pm(10, CFI_OWNERDISPLAY, None).unwrap();
+        assert_eq!(clipboard.pm_format_info(10), Some(CFI_OWNERDISPLAY));
+        clipboard.reset_process(10);
+        assert_eq!(clipboard.pm_format_info(9), None);
+        assert_eq!(clipboard.pm_format_info(10), None);
+        assert_eq!(clipboard.data(1), Ok(&b"new"[..]));
     }
 
     #[test]

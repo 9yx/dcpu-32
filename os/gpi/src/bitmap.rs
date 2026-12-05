@@ -604,6 +604,51 @@ impl<'a> Bitmap<'a> {
         self.info
     }
 
+    /// Store the bitmap header, physical dimensions, BGR palette and packed scan lines.
+    pub fn write_clipboard_bitmap<'output>(&self, output: &'output mut [u8]) -> GpiResult<&'output [u8]> {
+        const HEADER: usize = 20;
+        let (pixels, palette) = self.raster();
+        let palette_bytes = self.info.colors() * 3;
+        let length = (HEADER + palette_bytes).checked_add(pixels.len()).ok_or(GpiError::CAPACITY)?;
+        let output = output.get_mut(..length).ok_or(GpiError::CAPACITY)?;
+        let (header, body) = output.split_at_mut(HEADER);
+        header[..4].copy_from_slice(&12u32.to_le_bytes());
+        for (field, value) in header[4..12].chunks_exact_mut(2)
+            .zip([self.info.width, self.info.height, 1, self.info.bits])
+        {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        let (width, height) = self.dimension();
+        header[12..16].copy_from_slice(&width.to_le_bytes());
+        header[16..20].copy_from_slice(&height.to_le_bytes());
+        let (colors, bitmap) = body.split_at_mut(palette_bytes);
+        for (index, color) in colors.chunks_exact_mut(3).enumerate() {
+            let color_value = palette.get(index).copied().unwrap_or([Rgb::BLACK, Rgb::WHITE][index.min(1)]);
+            color.copy_from_slice(&[color_value.blue, color_value.green, color_value.red]);
+        }
+        bitmap.copy_from_slice(pixels);
+        Ok(output)
+    }
+
+    /// Restore the bitmap using storage and palette owned by the receiving application.
+    pub fn from_clipboard_bitmap(packet: &'a mut [u8], palette: &'a mut [Rgb]) -> GpiResult<Self> {
+        let info = BitmapInfo::parse(packet)?;
+        let pixel_bytes = info.byte_len()?;
+        let (header, data) = packet.split_at_mut_checked(20).ok_or(GpiError::INVALID_PARAMETER)?;
+        let (colors, pixels) = data.split_at_mut_checked(info.colors() * 3).ok_or(GpiError::INVALID_PARAMETER)?;
+        if pixels.len() != pixel_bytes { return Err(GpiError::INVALID_PARAMETER); }
+        let palette = palette.get_mut(..info.colors()).ok_or(GpiError::CAPACITY)?;
+        for (rgb, [blue, green, red]) in palette.iter_mut().zip(colors.as_chunks::<3>().0) {
+            *rgb = Rgb::new(*red, *green, *blue);
+        }
+        let bitmap = Self::from_initialized(info, palette, pixels, DriverKind::Raster)?;
+        bitmap.set_dimension(
+            i32::from_le_bytes(header[12..16].try_into().unwrap()),
+            i32::from_le_bytes(header[16..20].try_into().unwrap()),
+        );
+        Ok(bitmap)
+    }
+
     pub(crate) fn raster(&self) -> (&[u8], &[Rgb]) {
         (&self.bytes, self.palette)
     }
@@ -916,5 +961,29 @@ impl crate::DeviceContext<'_> {
             3..=16 => [4, 8, 1, 24],
             _ => [8, 4, 1, 24],
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_clipboard_transfer_preserves_palette_dimensions_and_pels() {
+        let info = BitmapInfo { width: 3, height: 2, bits: 4 };
+        let mut palette = [Rgb::BLACK; 16];
+        palette[1] = Rgb::new(220, 30, 70);
+        palette[7] = Rgb::new(20, 200, 190);
+        let pixels = [0x71, 0x70, 0, 0, 0x17, 0x10, 0, 0];
+        let source = Bitmap::new(info, &palette, &pixels).unwrap();
+        source.set_dimension(330, 210);
+        let mut record = [0; 80];
+        assert_eq!(source.write_clipboard_bitmap(&mut record).unwrap().len(), 76);
+        let mut receiver_colors = [Rgb::BLACK; 16];
+        assert!(Bitmap::from_clipboard_bitmap(&mut record[..75], &mut receiver_colors).is_err());
+        let decoded = Bitmap::from_clipboard_bitmap(&mut record[..76], &mut receiver_colors).unwrap();
+        assert_eq!(decoded.parameters(), info);
+        assert_eq!(decoded.dimension(), (330, 210));
+        assert_eq!(decoded.raster(), (&pixels[..], &palette[..]));
     }
 }
