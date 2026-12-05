@@ -391,7 +391,7 @@ mod tests {
         let mut saw_echo = false;
         let mut put = |byte| saw_echo |= byte == b'a';
         assert_eq!(server.dispatch(1, [TCFLOW, 1, TCOON, 0], &mut put, |_| Ok(None)), [0; 4]);
-        assert_eq!(server.next_terminal_output_reply(put, || panic!()), Some((4, [RESTART_DEFERRED, 0, 0, 0])));
+        assert_eq!(server.next_terminal_output_reply(put, || panic!()), Some((4, [0; 4])));
         assert_eq!(server.next_terminal_output_reply(|_| panic!("echo delivered twice"), || panic!()), None);
         assert!(saw_echo);
     }
@@ -646,7 +646,7 @@ impl<D: BlockDevice> Server<'_, D> {
             let reply = match transfer.terminal_attrs.take() {
                 Some(change) => change.apply(&mut self.terminal, get)
                     .map_or_else(|errno| [errno, 0, 0, 0], |()| [0; 4]),
-                None => [RESTART_DEFERRED, 0, 0, 0],
+                None => [0; 4],
             };
             Some((caller, reply))
         }

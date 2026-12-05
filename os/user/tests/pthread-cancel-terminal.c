@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -17,6 +18,7 @@
 } while (0)
 
 struct attempt {
+    int fd;
     atomic_int started;
     atomic_int done;
     int cleaned;
@@ -32,7 +34,7 @@ static void *drain(void *arg) {
     int status;
     pthread_cleanup_push(cleanup, attempt);
     atomic_store(&attempt->started, 1);
-    status = tcdrain(1);
+    status = tcdrain(attempt->fd);
     atomic_store(&attempt->done, 1);
     pthread_cleanup_pop(0);
     return status == 0 ? arg : NULL;
@@ -58,7 +60,9 @@ void _start(void) {
     char input[2];
     check(read(0, input, sizeof input) == 2 && input[0] == 'A' && input[1] == '\n');
 
-    struct attempt first = {0}, second = {0};
+    int tty = open("/dev/tty", O_RDONLY | O_NOCTTY);
+    check(tty >= 0);
+    struct attempt first = { .fd = STDOUT_FILENO }, second = { .fd = tty };
     pthread_t canceled, survivor;
     check(pthread_create(&canceled, &attr, drain, &first) == 0);
     check(atomic_load(&first.started) && !atomic_load(&first.done));
@@ -69,10 +73,13 @@ void _start(void) {
     check(pthread_join(canceled, &result) == 0 && result == PTHREAD_CANCELED);
     check(first.cleaned == 1 && !atomic_load(&first.done) && !atomic_load(&second.done));
 
+    int ends[2];
+    check(close(tty) == 0 && pipe(ends) == 0 && ends[0] == tty);
     check(tcflow(1, TCOON) == 0);
     check(pthread_join(survivor, &result) == 0 && result == &second);
     check(second.cleaned == 0 && atomic_load(&second.done));
-    struct attempt pending = {0};
+    check(close(ends[0]) == 0 && close(ends[1]) == 0);
+    struct attempt pending = { .fd = STDOUT_FILENO };
     check(pthread_create(&canceled, &attr, drain_with_pending_cancel, &pending) == 0);
     check(pthread_join(canceled, &result) == 0 && result == PTHREAD_CANCELED);
     check(pending.cleaned == 1 && !atomic_load(&pending.done));
