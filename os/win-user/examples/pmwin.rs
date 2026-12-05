@@ -671,3 +671,17 @@ pub extern "C" fn WINQUERYWINDOWTEXTLENGTH(thread: &mut Thread<'_>, hwnd: u32) -
 pub unsafe extern "C" fn WINSETWINDOWTEXT(thread: &mut Thread<'_>, hwnd: u32, text: *const u8) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.set_window_text)(thread, hwnd, text) }
 }
+
+/// # Safety
+/// A positive capacity requires that text point to that many writable bytes.
+#[link_section = ".text.os2.17"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYWINDOWTEXT(thread: &mut Thread<'_>, hwnd: u32, capacity: i16, text: *mut u8) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_text)(thread, hwnd, capacity, text) }
+}
+
+#[link_section = ".text.os2.37"]
+#[no_mangle]
+pub extern "C" fn WINSUBCLASSWINDOW(hwnd: u32, proc: Option<WindowProc>) -> Option<WindowProc> {
+    unsafe { (DCPU32_PMWIN_QUEUE.subclass_window)(hwnd, proc) }
+}

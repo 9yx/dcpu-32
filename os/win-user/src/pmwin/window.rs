@@ -105,13 +105,13 @@ struct Window {
 }
 
 // Matches the shared session registry's limit per graphical session.
-const CAPACITY: usize = 128;
+pub const WINDOW_CAPACITY: usize = 128;
 
-pub(super) struct Windows([Option<Window>; CAPACITY]);
+pub(super) struct Windows([Option<Window>; WINDOW_CAPACITY]);
 
 impl Windows {
     pub const fn new() -> Self {
-        Self([None; CAPACITY])
+        Self([None; WINDOW_CAPACITY])
     }
 
     fn find(&self, handle: u32) -> Option<&Window> {
@@ -148,8 +148,16 @@ impl Thread<'_> {
         true
     }
 
+    pub fn resolve_window_procedures(&mut self, resolve: fn(u32) -> Option<WindowProc>) {
+        self.resolve_window_proc = Some(resolve);
+    }
+
     pub fn window_proc(&self, hwnd: u32) -> Option<WindowProc> {
-        Some(self.windows.find(hwnd)?.proc)
+        let window = self.windows.find(hwnd)?;
+        match self.resolve_window_proc {
+            Some(resolve) => resolve(hwnd),
+            None => Some(window.proc),
+        }
     }
 
     pub fn window_position(&self, hwnd: u32) -> Option<WindowPos> {
@@ -170,7 +178,7 @@ impl Thread<'_> {
         if self.windows.find(root).is_none() {
             return false;
         }
-        let mut subtree = [false; CAPACITY];
+        let mut subtree = [false; WINDOW_CAPACITY];
         for (index, window) in self.windows.0.iter().enumerate() {
             if let Some(window) = window.filter(|window| self.windows.contains(root, window.handle)) {
                 if window.destroying != 0 {
@@ -191,7 +199,7 @@ impl Thread<'_> {
         self.windows.0.iter().flatten()
             .filter(|window| window.destroying == root && window.handle > after)
             .min_by_key(|window| window.handle)
-            .map(|window| (window.handle, window.proc))
+            .and_then(|window| Some((window.handle, self.window_proc(window.handle)?)))
     }
 
     pub fn end_window_destruction(&mut self, root: u32, removed: bool) {

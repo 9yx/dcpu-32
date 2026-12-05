@@ -51,6 +51,10 @@ static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 static REGISTERED_DESTROY_TRACE: AtomicU32 = AtomicU32::new(0);
 static BROADCAST_COUNT: AtomicU32 = AtomicU32::new(0);
 
+extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    if message == 0x0490 { 42 } else { window_proc(thread, hwnd, message, first, second) }
+}
+
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
@@ -114,8 +118,18 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             usize::from(value == b"native caption" || value.len() == 4101 && value.iter().all(|&byte| byte == b'Z'))
         }
         dcpu32_win_user::pmwin::WM_QUERYWINDOWPARAMS if first != 0 && second == 0 => {
-            use dcpu32_win_user::pmwin::{WindowParams, WPM_CCHTEXT};
+            use dcpu32_win_user::pmwin::{WindowParams, WPM_CCHTEXT, WPM_TEXT};
             let params = unsafe { &mut *(first as *mut WindowParams) };
+            if params.status == WPM_CCHTEXT | WPM_TEXT {
+                if hwnd != PARENT_WINDOW.load(Relaxed) && params.text_length != 0 && !params.text.is_null() {
+                    let output = unsafe { core::slice::from_raw_parts_mut(params.text, usize::from(params.text_length)) };
+                    let end = (output.len() - 1).min(4101);
+                    output[..end].fill(b'Q');
+                    output[end] = 0;
+                    params.text_length = end as u16;
+                }
+                return 0;
+            }
             if params.status != WPM_CCHTEXT || !params.text.is_null() || params.text_length != 0 {
                 return 0;
             }
@@ -754,6 +768,13 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(unsafe { set_text(&mut thread, hwnd, c"native caption".as_ptr().cast()) } == 1);
     expect!(unsafe { set_text(&mut thread, parent, c"native caption".as_ptr().cast()) } == 0);
     expect!(unsafe { set_text(&mut thread, hwnd, core::ptr::null()) } == 1);
+    let query_text: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16 =
+        unsafe { core::mem::transmute(entry(17, b"WINQUERYWINDOWTEXT")?) };
+    let mut label = [b'!'; 9];
+    expect!(unsafe { query_text(&mut thread, hwnd, 8, label.as_mut_ptr()) } == 7);
+    expect!(&label == b"QQQQQQQ\0!");
+    expect!(unsafe { query_text(&mut thread, 0, 8, label.as_mut_ptr()) } == 8);
+    expect!(&label == b"QQQQQQQ\0!");
 
     check_clipboard_data(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_viewer = check_clipboard_viewer(&entry, &mut thread, anchor, hwnd)?;
@@ -763,6 +784,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let enabled: IsWindowEnabled = unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
     ENABLE_QUERY.store(enabled as usize, Release);
     ENABLE_TRACE.store(0, Relaxed);
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let sender = dcpu32_user::fork().map_err(|_| line!())?;
     if sender == 0 {
         let mut unused = [];
@@ -772,14 +795,20 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let mut caption = [b'Z'; 4102];
         caption[4101] = 0;
         let set_text = unsafe { set_text(&mut sender, hwnd, caption.as_ptr()) } == 1;
+        caption.fill(b'!');
+        let read_text = unsafe { query_text(&mut sender, hwnd, 4102, caption.as_mut_ptr()) } == 4101
+            && caption[4101] == 0 && caption[..4101].iter().all(|&byte| byte == b'Q');
+        let mut unchanged = [b'!'; 4];
+        let read_unhandled = unsafe { query_text(&mut sender, parent, 4, unchanged.as_mut_ptr()) } == 4
+            && unchanged == [b'!'; 4];
         let hab = initialize(&mut sender, 0);
         let hmq = create(&mut sender, hab, 1);
         let isolated = hmq != 0 && create_hwnd(&mut sender, HWND_OBJECT, 13) == 0
-            && destroy_window(&mut sender, hwnd) == 0;
+            && destroy_window(&mut sender, hwnd) == 0 && subclass(hwnd, Some(replacement_proc)).is_none();
         let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
             && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
         let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
-        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && isolated && toggled && posted)));
+        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && read_text && read_unhandled && isolated && toggled && posted)));
     }
     expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
     expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);
@@ -922,6 +951,19 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..].try_into().unwrap());
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let original = subclass(remote, Some(replacement_proc));
+    if original.map(|proc| proc as usize) != Some(window_proc as WindowProc as usize)
+        || subclass(0, Some(replacement_proc)).is_some()
+        || subclass(remote, None).is_some()
+        || send(&mut thread, remote, 0x0490, 0, 0) != 42
+        || send(&mut thread, local, 0x0490, 0, 0) != 0
+        || subclass(remote, original).map(|proc| proc as usize) != Some(replacement_proc as WindowProc as usize)
+        || send(&mut thread, remote, 0x0490, 0, 0) != 0
+    {
+        return Err(line!());
+    }
     check_window_enabled(&entry, &mut thread, remote, None)?;
     SEND_TRACE.store(1, Relaxed);
     if remote == 0 || send(&mut thread, remote, 0x482, local as usize, 0) != 43
@@ -937,6 +979,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
+    if subclass(remote, Some(replacement_proc)).is_some() { return Err(line!()); }
     check_timers(&entry, test, &mut thread, hab, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {

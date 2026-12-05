@@ -29,26 +29,38 @@ struct Class {
     info: ClassInfo,
 }
 
-struct ClassTable {
-    process: u32,
-    classes: [Option<Class>; CLASS_LIMIT],
+#[derive(Clone, Copy)]
+struct WindowProcedure {
+    hwnd: u32,
+    queue_fd: i32,
+    proc: WindowProc,
 }
 
-struct ClassRegistry {
+struct ProcessWindows {
+    process: u32,
+    classes: [Option<Class>; CLASS_LIMIT],
+    procedures: [Option<WindowProcedure>; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
+}
+
+struct WindowRegistry {
     locking_process: AtomicU32,
-    table: UnsafeCell<ClassTable>,
+    table: UnsafeCell<ProcessWindows>,
 }
 
 // Each address space owns its table. All access within it holds the PID-tagged lock.
-unsafe impl Sync for ClassRegistry {}
+unsafe impl Sync for WindowRegistry {}
 
-static CLASSES: ClassRegistry = ClassRegistry {
+static WINDOWS: WindowRegistry = WindowRegistry {
     locking_process: AtomicU32::new(0),
-    table: UnsafeCell::new(ClassTable { process: 0, classes: [const { None }; CLASS_LIMIT] }),
+    table: UnsafeCell::new(ProcessWindows {
+        process: 0,
+        classes: [const { None }; CLASS_LIMIT],
+        procedures: [None; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
+    }),
 };
 
-impl ClassRegistry {
-    fn with_classes<T>(&self, action: impl FnOnce(&mut [Option<Class>; CLASS_LIMIT]) -> T) -> Option<T> {
+impl WindowRegistry {
+    fn with_table<T>(&self, action: impl FnOnce(&mut ProcessWindows) -> T) -> Option<T> {
         let process = getpid().ok()?;
         if process == 0 { return None; }
         loop {
@@ -65,9 +77,10 @@ impl ClassRegistry {
         let table = unsafe { &mut *self.table.get() };
         if table.process != process {
             table.classes = [const { None }; CLASS_LIMIT];
+            table.procedures.fill(None);
             table.process = process;
         }
-        let result = action(&mut table.classes);
+        let result = action(table);
         self.locking_process.store(0, Ordering::Release);
         Some(result)
     }
@@ -83,6 +96,45 @@ unsafe fn class_name<'a>(name: *const u8) -> Option<&'a [u8]> {
         }
     }
     None
+}
+
+pub(super) fn registered_window_proc(hwnd: u32) -> Option<WindowProc> {
+    WINDOWS.with_table(|table| {
+        table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd).map(|entry| entry.proc)
+    }).flatten()
+}
+
+fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
+    WINDOWS.with_table(|table| {
+        let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
+        *slot = Some(WindowProcedure { hwnd, queue_fd, proc });
+        true
+    }).unwrap_or(false)
+}
+
+fn forget_window_proc(hwnd: u32) {
+    WINDOWS.with_table(|table| {
+        if let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_some_and(|entry| entry.hwnd == hwnd)) {
+            *slot = None;
+        }
+    });
+}
+
+pub(super) fn close_queue(fd: i32) -> Result<(), u32> {
+    WINDOWS.with_table(|table| {
+        for slot in &mut table.procedures {
+            if slot.is_some_and(|entry| entry.queue_fd == fd) { *slot = None; }
+        }
+    });
+    close(fd)
+}
+
+pub(super) extern "C" fn subclass_window(hwnd: u32, proc: Option<WindowProc>) -> Option<WindowProc> {
+    let proc = proc?;
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
+        Some(core::mem::replace(&mut entry.proc, proc))
+    }).flatten()
 }
 
 extern "C" fn default_object_proc(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize {
@@ -405,7 +457,8 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    u32::from(CLASSES.with_classes(|classes| {
+    u32::from(WINDOWS.with_table(|table| {
+        let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
             return false;
         }
@@ -419,7 +472,8 @@ pub(super) unsafe extern "C" fn register_class(
 }
 
 fn private_class(name: &[u8]) -> Option<ClassInfo> {
-    CLASSES.with_classes(|classes| {
+    WINDOWS.with_table(|table| {
+        let classes = &mut table.classes;
         classes.iter().flatten().find(|class| &class.name[..class.len] == name).map(|class| class.info)
     }).flatten()
 }
@@ -496,29 +550,93 @@ fn read_text_bytes(fd: i32, token: u32, bytes: &mut [u8]) -> Result<(), u32> {
     for (index, chunk) in bytes.chunks_mut(wire::TEXT_CHUNK_BYTES).enumerate() {
         let offset = (index * wire::TEXT_CHUNK_BYTES) as u32;
         let request = wire::window_text_request(wire::READ_WINDOW_TEXT_CHUNK, offset, token, chunk.len() as u32);
-        write_record(fd, &request)?;
-        loop {
-            match read(fd, chunk) {
-                Ok(count) if count == chunk.len() => break,
-                Err(EINTR) => (),
-                Err(error) => return Err(error),
-                _ => return Err(dcpu32_user::EIO),
-            }
-        }
+        read_text_chunk(fd, &request, chunk)?;
     }
     Ok(())
+}
+
+fn read_text_chunk(fd: i32, request: &[u8], chunk: &mut [u8]) -> Result<(), u32> {
+    write_record(fd, request)?;
+    loop {
+        match read(fd, chunk) {
+            Ok(count) if count == chunk.len() => return Ok(()),
+            Err(EINTR) => (),
+            Err(error) => return Err(error),
+            _ => return Err(dcpu32_user::EIO),
+        }
+    }
 }
 
 fn set_text_params(thread: &mut Thread<'_>, hwnd: u32, text: *mut u8, sent: bool) -> u32 {
     use dcpu32_win_user::pmwin::{WindowParams, WM_SETWINDOWPARAMS, WPM_TEXT};
     let mut params = WindowParams { status: WPM_TEXT, text, ..WindowParams::default() };
-    let parameter = &mut params as *mut WindowParams as usize;
-    let result = if sent {
-        thread.dispatch_sent(hwnd, WM_SETWINDOWPARAMS, parameter, 0)
-    } else {
-        thread.window_proc(hwnd).map_or(0, |proc| proc(thread, hwnd, WM_SETWINDOWPARAMS, parameter, 0))
+    u32::from(run_window_params(thread, hwnd, WM_SETWINDOWPARAMS, &mut params, sent) != 0)
+}
+
+/// A positive capacity requires that text point to that many writable bytes.
+pub(super) unsafe extern "C" fn query_window_text(
+    thread: &mut Thread<'_>, hwnd: u32, capacity: i16, text: *mut u8,
+) -> i16 {
+    let Ok(capacity) = u16::try_from(capacity) else { return 0; };
+    if capacity != 0 && text.is_null() { return capacity as i16; }
+    let hwnd = session_window(hwnd);
+    if thread.window_proc(hwnd).is_some() {
+        return query_text_params(thread, hwnd, capacity, text, false) as i16;
+    }
+    let queue = queue_descriptor(thread);
+    let request = wire::window_text_request(
+        wire::QUERY_WINDOW_TEXT, hwnd, queue.map_or(0, |(id, _)| id), u32::from(capacity),
+    );
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return capacity as i16; };
+    let result = write_record(fd, &request).and_then(|()| super::await_send(thread, queue, fd)).and_then(|result| {
+        let copied = (result >> 16) as usize;
+        if copied > usize::from(capacity) { return Err(dcpu32_user::EIO); }
+        let mut buffer = text_buffer(copied)?;
+        for (index, chunk) in buffer.chunks_mut(wire::TEXT_CHUNK_BYTES).enumerate() {
+            let offset = (index * wire::TEXT_CHUNK_BYTES) as u32;
+            let request = wire::window_text_request(wire::TAKE_WINDOW_TEXT_CHUNK, offset, 0, chunk.len() as u32);
+            read_text_chunk(fd, &request, chunk)?;
+        }
+        if copied != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), text, copied); }
+        }
+        Ok(result as i16)
+    });
+    let _ = close(fd);
+    result.unwrap_or(capacity as i16)
+}
+
+pub(super) fn receive_query_text(thread: &mut Thread<'_>, hwnd: u32, fd: i32, token: u32, capacity: u32) -> u32 {
+    let Ok(capacity) = u16::try_from(capacity) else { return 0; };
+    let limit = usize::from(capacity);
+    let Ok(mut buffer) = text_buffer(limit.max(1)) else { return u32::from(capacity); };
+    let text = if capacity == 0 { core::ptr::null_mut() } else { buffer.as_mut_ptr() };
+    let count = query_text_params(thread, hwnd, capacity, text, true);
+    if limit == 0 || count == capacity && buffer.iter().all(|&byte| byte == 0) {
+        return u32::from(count);
+    }
+    buffer[limit - 1] = 0;
+    let copied = buffer.iter().position(|&byte| byte == 0).unwrap() + 1;
+    let mut request = [0; wire::TEXT_REQUEST_BYTES + wire::TEXT_CHUNK_BYTES];
+    for (index, chunk) in buffer[..copied].chunks(wire::TEXT_CHUNK_BYTES).enumerate() {
+        let offset = (index * wire::TEXT_CHUNK_BYTES) as u32;
+        request[..wire::TEXT_REQUEST_BYTES].copy_from_slice(&wire::window_text_request(
+            wire::WRITE_WINDOW_TEXT_CHUNK, offset, token, chunk.len() as u32,
+        ));
+        let length = wire::TEXT_REQUEST_BYTES + chunk.len();
+        request[wire::TEXT_REQUEST_BYTES..length].copy_from_slice(chunk);
+        if write_record(fd, &request[..length]).is_err() { return wire::WINDOW_TEXT_TRANSFER_FAILED; }
+    }
+    (copied as u32) << 16 | u32::from(count)
+}
+
+fn query_text_params(thread: &mut Thread<'_>, hwnd: u32, capacity: u16, text: *mut u8, sent: bool) -> u16 {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_QUERYWINDOWPARAMS, WPM_CCHTEXT, WPM_TEXT};
+    let mut params = WindowParams {
+        status: WPM_CCHTEXT | WPM_TEXT, text_length: capacity, text, ..WindowParams::default()
     };
-    u32::from(result != 0)
+    run_window_params(thread, hwnd, WM_QUERYWINDOWPARAMS, &mut params, sent);
+    params.text_length
 }
 
 pub(super) extern "C" fn query_window_text_length(thread: &mut Thread<'_>, hwnd: u32) -> i16 {
@@ -538,13 +656,23 @@ pub(super) fn query_text_length(thread: &mut Thread<'_>, hwnd: u32, sent: bool) 
     use dcpu32_win_user::pmwin::{WindowParams, WM_QUERYWINDOWPARAMS, WPM_CCHTEXT};
 
     let mut params = WindowParams { status: WPM_CCHTEXT, ..WindowParams::default() };
-    let parameter = &mut params as *mut WindowParams as usize;
-    let result = if sent {
-        thread.dispatch_sent(hwnd, WM_QUERYWINDOWPARAMS, parameter, 0)
-    } else {
-        thread.window_proc(hwnd).map_or(0, |proc| proc(thread, hwnd, WM_QUERYWINDOWPARAMS, parameter, 0))
-    };
+    let result = run_window_params(thread, hwnd, WM_QUERYWINDOWPARAMS, &mut params, sent);
     if result != 0 { params.text_length } else { 0 }
+}
+
+fn run_window_params(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, params: &mut dcpu32_win_user::pmwin::WindowParams, sent: bool,
+) -> usize {
+    let parameter = params as *mut _ as usize;
+    if sent {
+        thread.dispatch_sent(hwnd, message, parameter, 0)
+    } else {
+        call_local_window(thread, hwnd, message, parameter, 0)
+    }
+}
+
+fn call_local_window(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    thread.window_proc(hwnd).map_or(0, |proc| proc(thread, hwnd, message, first, second))
 }
 
 pub(super) extern "C" fn register_window_destroy(thread: &Thread<'_>, hwnd: u32, register: u32) -> u32 {
@@ -585,6 +713,13 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     }
     // The callback can destroy the queue. That operation releases each server HWND.
     let removed = queue_descriptor(thread) != Some(queue) || wait_for_destroy(queue.1, hwnd);
+    if removed {
+        let mut previous = 0;
+        while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
+            forget_window_proc(window);
+            previous = window;
+        }
+    }
     thread.end_window_destruction(hwnd, removed);
     removed
 }
@@ -651,7 +786,10 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         flags: PLACEMENT_FLAGS | SWP_HIDE | SWP_RESTORE, height: create.height, width: create.width,
         y: create.y, x: create.x, behind: create.behind, window: hwnd, reserved: [0; 2],
     };
-    if !thread.remember_window(hwnd, parent, proc, position, class.style) {
+    if !remember_window_proc(hwnd, queue, proc)
+        || !thread.remember_window(hwnd, parent, proc, position, class.style)
+    {
+        forget_window_proc(hwnd);
         let _ = write_record(queue, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd));
         return 0;
     }
@@ -667,9 +805,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         release_window(thread, hwnd, false);
         return 0;
     }
-    if thread.window_proc(hwnd).is_none() {
-        return 0;
-    }
+    let Some(proc) = thread.window_proc(hwnd) else { return 0; };
     let mut adjusted = position;
     adjusted.flags = PLACEMENT_FLAGS | SWP_NOADJUST;
     if proc(thread, hwnd, WM_ADJUSTWINDOWPOS, &mut adjusted as *mut WindowPos as usize, 0) != 0 {
@@ -691,7 +827,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
     }
     if position.flags & SWP_SHOW != 0 {
         let previous = WindowPos { flags: SWP_HIDE, ..position };
-        notify_position(thread, proc, position, previous, SWP_SHOW, class.style);
+        notify_position(thread, position, previous, SWP_SHOW, class.style);
     }
     if thread.window_proc(hwnd).is_some() { hwnd } else { 0 }
 }
@@ -704,21 +840,21 @@ fn commit_position(thread: &mut Thread<'_>, position: WindowPos, redraw: bool, b
     write_record(fd, &request).is_ok() && thread.set_window_position(position.window, position)
 }
 
-fn notify_position(thread: &mut Thread<'_>, proc: WindowProc, position: WindowPos, previous: WindowPos, changes: u32, style: u32) {
+fn notify_position(thread: &mut Thread<'_>, position: WindowPos, previous: WindowPos, changes: u32, style: u32) {
     fn pair(low: i32, high: i32) -> usize {
         (u32::from(low as u16) | (u32::from(high as u16) << 16)) as usize
     }
     let hwnd = position.window;
     let mut positions = [WindowPos { flags: changes, ..position }, previous];
-    proc(thread, hwnd, WM_WINDOWPOSCHANGED, positions.as_mut_ptr() as usize, 0);
-    if changes & SWP_MOVE != 0 && style & CS_MOVENOTIFY != 0 && thread.window_proc(hwnd).is_some() {
-        proc(thread, hwnd, WM_MOVE, pair(previous.x, previous.y), pair(position.x, position.y));
+    call_local_window(thread, hwnd, WM_WINDOWPOSCHANGED, positions.as_mut_ptr() as usize, 0);
+    if changes & SWP_MOVE != 0 && style & CS_MOVENOTIFY != 0 {
+        call_local_window(thread, hwnd, WM_MOVE, pair(previous.x, previous.y), pair(position.x, position.y));
     }
-    if changes & SWP_SIZE != 0 && thread.window_proc(hwnd).is_some() {
-        proc(thread, hwnd, WM_SIZE, pair(previous.width, previous.height), pair(position.width, position.height));
+    if changes & SWP_SIZE != 0 {
+        call_local_window(thread, hwnd, WM_SIZE, pair(previous.width, previous.height), pair(position.width, position.height));
     }
-    if changes & (SWP_SHOW | SWP_HIDE) != 0 && thread.window_proc(hwnd).is_some() {
-        proc(thread, hwnd, WM_SHOW, usize::from(changes & SWP_SHOW != 0), 0);
+    if changes & (SWP_SHOW | SWP_HIDE) != 0 {
+        call_local_window(thread, hwnd, WM_SHOW, usize::from(changes & SWP_SHOW != 0), 0);
     }
 }
 
@@ -768,7 +904,8 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
             pos.x.saturating_add(pos.width), pos.y.saturating_add(pos.height));
         let mut old = rect(previous);
         let mut new = rect(position);
-        proc(thread, hwnd, WM_CALCVALIDRECTS, &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
+        call_local_window(thread, hwnd, WM_CALCVALIDRECTS,
+            &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
     }
     let behind = if changed & SWP_ZORDER != 0 { position.behind } else { 0 };
     if current_window_position(thread, hwnd) != Some(previous)
@@ -776,7 +913,7 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
     {
         return 0;
     }
-    notify_position(thread, proc, position, previous, changed, style);
+    notify_position(thread, position, previous, changed, style);
     1
 }
 

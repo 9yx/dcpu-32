@@ -130,3 +130,29 @@ fn nested_remote_send_restores_the_receiving_context() {
     assert_eq!(thread.dispatch_sent(hwnd, 1, 0, 0), 1);
     assert!(!thread.in_send_message());
 }
+
+
+#[test]
+fn native_window_dispatch_resolves_each_invocation_in_the_owning_thread() {
+    use dcpu32_win_user::pmwin::{Thread, WindowPos, WindowProc, HWND_OBJECT};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REPLACED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn original(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize { 1 }
+    extern "C" fn replacement(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize { 2 }
+    fn resolve(_: u32) -> Option<WindowProc> {
+        Some(if REPLACED.load(Ordering::Relaxed) { replacement } else { original })
+    }
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    thread.resolve_window_procedures(resolve);
+    assert!(thread.remember_window(100, HWND_OBJECT, original, WindowPos::default(), 0));
+    assert_eq!(thread.dispatch_sent(100, 1, 0, 0), 1);
+    REPLACED.store(true, Ordering::Relaxed);
+    assert_eq!(thread.dispatch_sent(100, 1, 0, 0), 2);
+    assert_eq!(thread.dispatch_sent(101, 1, 0, 0), 0);
+    assert!(thread.begin_window_destruction(100));
+    assert_eq!(thread.next_destroying_window(100, 0).unwrap().1 as usize, replacement as WindowProc as usize);
+    thread.end_window_destruction(100, true);
+    assert_eq!(thread.dispatch_sent(100, 1, 0, 0), 0);
+}

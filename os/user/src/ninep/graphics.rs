@@ -463,6 +463,8 @@ struct PmTextTransfer {
     window: u32,
     length: usize,
     received: usize,
+    query: bool,
+    chunk_reply: Option<(usize, usize)>,
     ram: crate::SharedRam,
 }
 
@@ -1308,6 +1310,15 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Some((header, payload)) = bytes.split_first_chunk::<{pm_queue::TEXT_REQUEST_BYTES}>() {
+            let [token, operation, offset, length] = header.as_chunks::<4>().0 else { unreachable!() };
+            if operation == &pm_queue::WRITE_WINDOW_TEXT_CHUNK.to_le_bytes() {
+                if u32::from_le_bytes(*length) as usize != payload.len() { return Err(EINVAL); }
+                self.pm_queues.owner_for_window_request(queue)?;
+                self.upload_pm_queried_text(queue, u32::from_le_bytes(*token), u32::from_le_bytes(*offset) as usize, payload)?;
+                return Ok(bytes.len());
+            }
+        }
         if let Ok(request) = <&[u8; pm_queue::TEXT_REQUEST_BYTES]>::try_from(bytes) {
             let [token, operation, offset, length] = request.as_chunks::<4>().0 else { unreachable!() };
             if operation == &pm_queue::READ_WINDOW_TEXT_CHUNK.to_le_bytes() {
@@ -1729,7 +1740,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         return Ok(record.len());
                     }
                     pm_queue::REPLY_SENT => {
-                        self.calls.reply_pm(queue, u32::from_le_bytes(range), window as i32)?;
+                        let token = u32::from_le_bytes(range);
+                        if let Ok(slot) = self.calls.pm_delivered_slot(queue, token, pm_queue::PM_QUERY_WINDOW_TEXT) {
+                            let transfer = self.pm_text_transfers[slot].as_mut().ok_or(ENOENT)?;
+                            if window == pm_queue::WINDOW_TEXT_TRANSFER_FAILED {
+                                transfer.received = 0;
+                            } else {
+                                if (window >> 16) as usize != transfer.received { return Err(EINVAL); }
+                                if let Some(last) = transfer.received.checked_sub(1) {
+                                    let mut terminator = [0];
+                                    transfer.ram.read(last, &mut terminator);
+                                    if terminator != [0] { return Err(EINVAL); }
+                                }
+                            }
+                        }
+                        self.calls.reply_pm(queue, token, window as i32)?;
                         return Ok(record.len());
                     }
                     pm_queue::CREATE_WINDOW if range[2..] == [0; 2] => {
@@ -1993,7 +2018,52 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let length = usize::from(u16::try_from(length).map_err(|_| EINVAL)?);
         let allocate = self.pm_data_allocate.ok_or(ENOSPC)?;
         let ram = allocate(length)?;
-        self.pm_text_transfers[usize::from(slot)] = Some(PmTextTransfer { source, window, length, received: 0, ram });
+        self.pm_text_transfers[usize::from(slot)] = Some(PmTextTransfer {
+            source, window, length, received: 0, query: false, chunk_reply: None, ram,
+        });
+        Ok(())
+    }
+
+    fn query_pm_window_text(&mut self, slot: u8, source: u32, window: u32, capacity: u32) -> Result<(), u32> {
+        let (process, target) = self.resolve_pm_text_target(slot, source, window)?;
+        let length = usize::from(u16::try_from(capacity).map_err(|_| EINVAL)?);
+        if length > i16::MAX as usize { return Err(EINVAL); }
+        if self.pm_text_transfers[usize::from(slot)].is_some() { return Err(EBUSY); }
+        let allocate = self.pm_data_allocate.ok_or(ENOSPC)?;
+        let ram = allocate(length.max(1))?;
+        let transfer = PmTextTransfer {
+            source, window, length, received: 0, query: true, chunk_reply: None, ram,
+        };
+        self.calls.initiate_pm(slot, source, target, SessionMessage {
+            process, window, id: pm_queue::PM_QUERY_WINDOW_TEXT, wparam: capacity, lparam: 0,
+        })?;
+        self.pm_text_transfers[usize::from(slot)] = Some(transfer);
+        Ok(())
+    }
+
+    fn upload_pm_queried_text(&mut self, queue: u32, token: u32, offset: usize, bytes: &[u8]) -> Result<(), u32> {
+        let slot = self.calls.pm_delivered_slot(queue, token, pm_queue::PM_QUERY_WINDOW_TEXT)?;
+        let transfer = self.pm_text_transfers[slot].as_mut().ok_or(ENOENT)?;
+        if offset != transfer.received || bytes.is_empty() || bytes.len() > pm_queue::TEXT_CHUNK_BYTES
+            || bytes.len() > transfer.length - transfer.received
+        {
+            return Err(EINVAL);
+        }
+        transfer.ram.write(offset, bytes);
+        transfer.received += bytes.len();
+        Ok(())
+    }
+
+    fn prepare_pm_queried_text_chunk(&mut self, slot: u8, offset: usize, expected: usize) -> Result<(), u32> {
+        let CallResult::Returned(0, result) = self.calls.result(slot)? else { return Err(EINVAL); };
+        let transfer = self.pm_text_transfers[usize::from(slot)].as_mut().filter(|transfer| transfer.query).ok_or(ENOENT)?;
+        let copied = (result as u32 >> 16) as usize;
+        if transfer.chunk_reply.is_some() || copied != transfer.received || offset > copied || expected > copied - offset
+            || !(1..=pm_queue::TEXT_CHUNK_BYTES).contains(&expected)
+        {
+            return Err(EINVAL);
+        }
+        transfer.chunk_reply = Some((offset, expected));
         Ok(())
     }
 
@@ -3025,6 +3095,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 Ok(record.len())
             }
             GraphicsNode::PmCall(slot) => {
+                if let Some(transfer) = self.pm_text_transfers[usize::from(slot)].as_mut() {
+                    if let Some((offset, length)) = transfer.chunk_reply {
+                        let output = output.get_mut(..length).ok_or(EINVAL)?;
+                        transfer.ram.read(offset, output);
+                        transfer.chunk_reply = None;
+                        return Ok(length);
+                    }
+                }
                 if self.pm_desktop_notifications[usize::from(slot)].is_some() && self.calls.result_size(slot) != 0 {
                     self.next_pm_desktop_notification(slot)?;
                 }
@@ -3433,16 +3511,29 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmCall(slot) => {
-                if self.pm_text_transfers[usize::from(slot)].as_ref().is_some_and(|transfer| transfer.received < transfer.length) {
+                if self.pm_text_transfers[usize::from(slot)].as_ref().is_some_and(|transfer| !transfer.query && transfer.received < transfer.length) {
                     return self.upload_pm_window_text(slot, bytes);
                 }
                 if let Ok(request) = <&[u8; pm_queue::TEXT_REQUEST_BYTES]>::try_from(bytes) {
                     let [source, operation, window, length] = request.as_chunks::<4>().0 else { unreachable!() };
-                    if operation == &pm_queue::SET_WINDOW_TEXT.to_le_bytes() {
-                        if offset != 0 { return Err(EINVAL); }
-                        self.set_pm_window_text(slot, u32::from_le_bytes(*source), u32::from_le_bytes(*window),
-                            u32::from_le_bytes(*length))?;
-                        return Ok(request.len());
+                    match u32::from_le_bytes(*operation) {
+                        pm_queue::SET_WINDOW_TEXT | pm_queue::QUERY_WINDOW_TEXT if offset == 0 => {
+                            let (source, window, length) = (u32::from_le_bytes(*source), u32::from_le_bytes(*window),
+                                u32::from_le_bytes(*length));
+                            if operation == &pm_queue::SET_WINDOW_TEXT.to_le_bytes() {
+                                self.set_pm_window_text(slot, source, window, length)?;
+                            } else {
+                                self.query_pm_window_text(slot, source, window, length)?;
+                            }
+                            return Ok(request.len());
+                        }
+                        pm_queue::TAKE_WINDOW_TEXT_CHUNK if *source == [0; 4] => {
+                            // POSIX advances the descriptor after reading the result and each chunk.
+                            self.prepare_pm_queried_text_chunk(slot, u32::from_le_bytes(*window) as usize,
+                                u32::from_le_bytes(*length) as usize)?;
+                            return Ok(request.len());
+                        }
+                        _ => (),
                     }
                 }
                 if let Ok(request) = <&[u8; pm_queue::BROADCAST_BYTES]>::try_from(bytes) {
@@ -5353,6 +5444,62 @@ mod tests {
         assert_eq!(export.windows.pm_system_modal(), Some(other));
         export.close(other_fd);
         assert_eq!(export.windows.pm_system_modal(), None);
+    }
+
+    #[test]
+    fn pm_queried_window_text_is_published_after_the_receiver_replies() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let receiver = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(receiver, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(receiver, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let target = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        let caller = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        let mut bytes = [b'Q'; pm_queue::TEXT_CHUNK_BYTES * 2 + 5];
+        let length = bytes.len() as u32;
+        bytes[length as usize - 1] = 0;
+        let request = pm_queue::window_text_request(pm_queue::QUERY_WINDOW_TEXT, target, 0, length);
+        export.write(caller, 0, &request).unwrap();
+        export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        let mut sent = [0; pm_queue::SEND_BYTES];
+        export.read(receiver, 0, &mut sent).unwrap();
+        let message = SessionMessage::from_bytes(sent);
+        assert_eq!((message.window, message.id, message.wparam), (target, pm_queue::PM_QUERY_WINDOW_TEXT, length));
+        let mut chunk_record = [0; pm_queue::TEXT_REQUEST_BYTES + pm_queue::TEXT_CHUNK_BYTES];
+        let take = |index, size| pm_queue::window_text_request(pm_queue::TAKE_WINDOW_TEXT_CHUNK, index, 0, size);
+        for (index, chunk) in bytes.chunks(pm_queue::TEXT_CHUNK_BYTES).enumerate() {
+            let header = pm_queue::window_text_request(pm_queue::WRITE_WINDOW_TEXT_CHUNK,
+                (index * pm_queue::TEXT_CHUNK_BYTES) as u32, message.process, chunk.len() as u32);
+            chunk_record[..header.len()].copy_from_slice(&header);
+            chunk_record[header.len()..header.len() + chunk.len()].copy_from_slice(chunk);
+            let request = &chunk_record[..header.len() + chunk.len()];
+            assert_eq!(export.write(receiver, 0, request), Ok(request.len()));
+        }
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES];
+        assert_eq!(export.read(caller, 0, &mut result), Err(EAGAIN));
+        assert_eq!(export.write(caller, 0, &take(0, 1)), Err(EAGAIN));
+        assert_eq!(export.write(receiver, 0, &pm_queue::sent_reply(message.process, 1)), Err(EINVAL));
+        let packed = (length << 16) | (length - 1);
+        export.write(receiver, 0, &pm_queue::sent_reply(message.process, packed)).unwrap();
+        export.read(caller, 0, &mut result).unwrap();
+        assert_eq!(result[4..], packed.to_le_bytes());
+        let mut out = [0; pm_queue::TEXT_CHUNK_BYTES * 2 + 5];
+        let mut position = (pm_queue::TEXT_REQUEST_BYTES + result.len()) as u64;
+        for (index, chunk) in out.chunks_mut(pm_queue::TEXT_CHUNK_BYTES).enumerate() {
+            let request = take((index * pm_queue::TEXT_CHUNK_BYTES) as u32, chunk.len() as u32);
+            assert_eq!(export.write(caller, position, &request), Ok(request.len()));
+            position += request.len() as u64;
+            assert_eq!(export.read(caller, position, chunk), Ok(chunk.len()));
+            position += chunk.len() as u64;
+        }
+        assert_eq!(out, bytes);
+        export.close(caller);
+        export.close(receiver);
     }
 
     #[test]

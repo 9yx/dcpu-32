@@ -33,7 +33,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     destroy_window: window::destroy_window,
     register_window_destroy: window::register_window_destroy,
     query_window_text_length: window::query_window_text_length,
+    subclass_window: window::subclass_window,
     set_window_text: window::set_window_text,
+    query_window_text: window::query_window_text,
     broadcast_message,
     dispatch_message: window::dispatch_message,
     query_window_pos: window::query_window_pos,
@@ -151,7 +153,7 @@ extern "C" fn create(thread: &mut Thread<'_>, anchor: u32, count: i32) -> u32 {
     if !thread.can_create_queue(anchor, count) { return 0; }
     let Some(owner) = owner() else { return 0; };
     let Ok(descriptor) = open(wire::PATH, O_RDWR | O_CLOEXEC) else { return 0; };
-    let mut lease = QueueLease { handle: 0, descriptor, owner, close };
+    let mut lease = QueueLease { handle: 0, descriptor, owner, close: window::close_queue };
     let mut handle = [0; 4];
     if write_record(descriptor, &wire::bind(owner.1, count as u32)).is_err()
         || read(descriptor, &mut handle) != Ok(handle.len())
@@ -159,7 +161,9 @@ extern "C" fn create(thread: &mut Thread<'_>, anchor: u32, count: i32) -> u32 {
         return 0;
     }
     lease.handle = u32::from_le_bytes(handle);
-    thread.bind_queue(lease)
+    let queue = thread.bind_queue(lease);
+    if queue != 0 { thread.resolve_window_procedures(window::registered_window_proc); }
+    queue
 }
 
 extern "C" fn destroy(thread: &mut Thread<'_>, queue: u32) -> u32 {
@@ -266,6 +270,7 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
     let result = match id {
         wire::PM_QUERY_TEXT_LENGTH => u32::from(window::query_text_length(thread, hwnd, true)),
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
+        wire::PM_QUERY_WINDOW_TEXT => window::receive_query_text(thread, hwnd, queue.1, token, first),
         _ => thread.dispatch_sent(hwnd, id, first as usize, u32::from_le_bytes(*second) as usize) as u32,
     };
     if window::queue_descriptor(thread) == Some(queue) {

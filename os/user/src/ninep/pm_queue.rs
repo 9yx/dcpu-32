@@ -76,11 +76,16 @@ pub const QUERY_WINDOW_TEXT_LENGTH: u32 = 69;
 pub const SET_WINDOW_TEXT: u32 = 70;
 pub const TEXT_REQUEST_BYTES: usize = 16;
 pub const READ_WINDOW_TEXT_CHUNK: u32 = 71;
+pub const QUERY_WINDOW_TEXT: u32 = 72;
+pub const WRITE_WINDOW_TEXT_CHUNK: u32 = 73;
+pub const TAKE_WINDOW_TEXT_CHUNK: u32 = 74;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
+pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
 // Only the graphics service can send an internal notification with this identifier.
 pub const PM_QUERY_TEXT_LENGTH: u32 = 0x0001_0001;
 pub const PM_SET_WINDOW_TEXT: u32 = 0x0001_0002;
+pub const PM_QUERY_WINDOW_TEXT: u32 = 0x0001_0003;
 pub const BMSG_SEND: u32 = 1;
 pub const BMSG_POSTQUEUE: u32 = 2;
 pub const BMSG_DESCENDANTS: u32 = 4;

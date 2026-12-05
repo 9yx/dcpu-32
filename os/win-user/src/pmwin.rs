@@ -113,6 +113,7 @@ pub struct Thread<'a> {
     clipboard: Option<QueueLease>,
     clipboard_render: Option<(u32, u16)>,
     windows: window::Windows,
+    resolve_window_proc: Option<fn(u32) -> Option<WindowProc>>,
 }
 
 impl<'a> Thread<'a> {
@@ -121,7 +122,7 @@ impl<'a> Thread<'a> {
             messages, last_handle: 0, anchor: 0, queue: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
-            windows: window::Windows::new(),
+            windows: window::Windows::new(), resolve_window_proc: None,
         }
     }
 
@@ -313,7 +314,9 @@ pub struct QueueApi {
     pub destroy_window: extern "C" fn(&mut Thread<'_>, u32) -> u32,
     pub register_window_destroy: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_window_text_length: extern "C" fn(&mut Thread<'_>, u32) -> i16,
+    pub subclass_window: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc>,
     pub set_window_text: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32,
+    pub query_window_text: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16,
     pub broadcast_message: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, u16) -> u32,
     pub dispatch_message: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize,
     pub query_window_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
