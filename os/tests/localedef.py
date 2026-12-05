@@ -14,6 +14,9 @@ script = b"""set -e
 localedef -i /collation /tmp/custom
 if localedef -cz /tmp/custom; then exit 177; else case $? in 4) ;; *) exit 178;; esac; fi
 if localedef -ci; then exit 179; else case $? in 4) ;; *) exit 180;; esac; fi
+localedef -i /number-minimal /tmp/custom
+if localedef -i /number-missing-radix /tmp/custom; then exit 181; else case $? in 4) ;; *) exit 182;; esac; fi
+LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point thousands_sep grouping
 localedef -i /number /tmp/custom
 mkdir /tmp/custom/LC_MESSAGES
 if localedef -i /combined /tmp/custom; then exit 164; else case $? in 4) ;; *) exit 165;; esac; fi
@@ -199,6 +202,11 @@ expected = b"""$ sh /checks
 LC_COLLATE
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
 localedef: usage: localedef [-c] [-f charmap] [-i source] [-u codeset] name
+LC_NUMERIC
+localedef: /number-missing-radix: incomplete locale category
+decimal_point=":"
+thousands_sep=""
+grouping=-1
 LC_NUMERIC
 localedef: /tmp/custom: cannot install locale category
 decimal_point=","
@@ -683,6 +691,8 @@ echo ifs-characters-ok
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
                          b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("number-minimal", b'LC_NUMERIC\ndecimal_point ":"\nEND LC_NUMERIC\n')
+        add("number-missing-radix", b'LC_NUMERIC\nthousands_sep "."\nEND LC_NUMERIC\n')
         add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;\\\n  2\nEND LC_NUMERIC\n')
         add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
         add("money", b'comment_char $\nescape_char /\nLC_MONETARY\n'

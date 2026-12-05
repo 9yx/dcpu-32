@@ -265,8 +265,12 @@ fn section<'a>(
 
     match (active, values) {
         (MESSAGE_CATEGORY, [Some(yes), Some(no), None]) => Ok(Definition::Messages(yes, no)),
-        (NUMERIC_CATEGORY, [Some(radix), Some(separator), Some(groups)]) => {
-            Ok(Definition::Numeric(radix, separator, groups))
+        (NUMERIC_CATEGORY, [Some(radix), separator, grouping]) => {
+            Ok(Definition::Numeric(
+                radix,
+                separator.unwrap_or_default(),
+                grouping.unwrap_or_else(|| alloc::vec![0]),
+            ))
         }
         (MONETARY_CATEGORY, _) => {
             if money_strings[4].is_none() {
