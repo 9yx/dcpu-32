@@ -15,17 +15,94 @@ const KEY_ENTER: i32 = 0x157;
 const KEY_BTAB: i32 = 0x161;
 const KEY_END: i32 = 0x168;
 
-// The longest VT510 sequence decoded here is ESC [ D D ~.
-const MAX_SEQUENCE: usize = 5;
+// Keep enough lookahead to replay an entire rejected sequence.
+const MAX_SEQUENCE: usize = 32;
+const MAX_BINDINGS: usize = 64 + 13; // KEY_F(0..=63) and named keys.
+
+#[derive(Clone, Copy)]
+struct Binding {
+    key: i32,
+    bytes: [u8; MAX_SEQUENCE],
+    length: usize,
+}
+
+pub struct KeyMap {
+    bindings: [Binding; MAX_BINDINGS],
+    length: usize,
+}
+
+impl KeyMap {
+    pub fn from_capabilities<'a>(
+        names: &[&[u8]], mut capability: impl FnMut(usize) -> Option<&'a [u8]>,
+    ) -> Self {
+        let empty = Binding { key: 0, bytes: [0; MAX_SEQUENCE], length: 0 };
+        let mut map = Self { bindings: [empty; MAX_BINDINGS], length: 0 };
+        for (index, name) in names.iter().enumerate() {
+            let Some(key) = code(name) else { continue };
+            let Some(bytes) = capability(index).filter(|bytes| (1..=MAX_SEQUENCE).contains(&bytes.len())) else {
+                continue;
+            };
+            let Some(binding) = map.bindings.get_mut(map.length) else { break };
+            binding.key = key;
+            binding.length = bytes.len();
+            binding.bytes[..bytes.len()].copy_from_slice(bytes);
+            map.length += 1;
+        }
+        map
+    }
+
+    fn classify(&self, bytes: &[u8]) -> (Option<i32>, bool) {
+        let mut exact = None;
+        let mut longer = false;
+        for binding in &self.bindings[..self.length] {
+            if binding.length == bytes.len() && binding.bytes[..binding.length] == *bytes {
+                exact = Some(binding.key);
+            } else if binding.length > bytes.len() && binding.bytes[..binding.length].starts_with(bytes) {
+                longer = true;
+            }
+        }
+        (exact, longer)
+    }
+}
+
+fn code(name: &[u8]) -> Option<i32> {
+    Some(match name {
+        b"kcud1" => KEY_DOWN,
+        b"kcuu1" => KEY_UP,
+        b"kcub1" => KEY_LEFT,
+        b"kcuf1" => KEY_RIGHT,
+        b"khome" => KEY_HOME,
+        b"kbs" => KEY_BACKSPACE,
+        b"kdch1" => KEY_DC,
+        b"kich1" => KEY_IC,
+        b"knp" => KEY_NPAGE,
+        b"kpp" => KEY_PPAGE,
+        b"kent" => KEY_ENTER,
+        b"kcbt" => KEY_BTAB,
+        b"kend" => KEY_END,
+        [b'k', b'f', a @ b'0'..=b'9'] => KEY_F0 + i32::from(a - b'0'),
+        [b'k', b'f', a @ b'1'..=b'6', b @ b'0'..=b'9'] => {
+            let number = (a - b'0') * 10 + b - b'0';
+            if number > 63 { return None; }
+            KEY_F0 + i32::from(number)
+        }
+        _ => return None,
+    })
+}
 
 pub struct Input {
-    pending: [i32; 32],
+    pending: [i32; MAX_SEQUENCE],
     count: usize,
+    lookahead: [u8; MAX_SEQUENCE],
+    lookahead_count: usize,
 }
 
 impl Input {
     pub const fn new() -> Self {
-        Self { pending: [0; 32], count: 0 }
+        Self {
+            pending: [0; MAX_SEQUENCE], count: 0,
+            lookahead: [0; MAX_SEQUENCE], lookahead_count: 0,
+        }
     }
 
     pub fn push(&mut self, value: i32) -> bool {
@@ -37,9 +114,18 @@ impl Input {
         true
     }
 
+    fn next_byte(&mut self, timeout: i32, read: &mut impl FnMut(i32) -> Option<u8>) -> Option<u8> {
+        if self.lookahead_count != 0 {
+            self.lookahead_count -= 1;
+            return Some(self.lookahead[self.lookahead_count]);
+        }
+        read(timeout)
+    }
+
     pub fn read(
         &mut self,
         keypad: bool,
+        key_map: Option<&KeyMap>,
         timeout: i32,
         escape_timeout: i32,
         mut read: impl FnMut(i32) -> Option<u8>,
@@ -48,32 +134,48 @@ impl Input {
             self.count -= 1;
             return Some(self.pending[self.count]);
         }
-        let first = read(timeout)?;
+        let first = self.next_byte(timeout, &mut read)?;
         if !keypad {
             return Some(i32::from(first));
-        }
-        if matches!(first, 8 | 127) {
-            return Some(KEY_BACKSPACE);
         }
 
         let mut bytes = [first; MAX_SEQUENCE];
         let mut length = 1;
+        let mut matched = None;
         loop {
-            match classify(&bytes[..length]) {
-                Sequence::Key(key) => return Some(key),
-                Sequence::Invalid => break,
-                Sequence::Prefix => {
-                    let Some(slot) = bytes.get_mut(length) else { break };
-                    let Some(next) = read(escape_timeout) else { break };
-                    *slot = next;
-                    length += 1;
-                }
+            let prefix = &bytes[..length];
+            let (exact, longer) = match key_map {
+                Some(map) => map.classify(prefix),
+                None => match classify_vt510(prefix) {
+                    Sequence::Key(key) => (Some(key), false),
+                    Sequence::Prefix => (None, true),
+                    Sequence::Invalid => (None, false),
+                },
+            };
+            if let Some(key) = exact {
+                matched = Some((key, length));
             }
+            if !longer || length == bytes.len() {
+                break;
+            }
+            let Some(next) = self.next_byte(escape_timeout, &mut read) else { break };
+            bytes[length] = next;
+            length += 1;
         }
-        for &byte in bytes[1..length].iter().rev() {
-            self.push(i32::from(byte));
+        if let Some((key, matched_length)) = matched {
+            for &byte in bytes[matched_length..length].iter().rev() {
+                // Lookahead is consumed before reading the TTY. Replaying a
+                // suffix cannot exceed the queue's original capacity.
+                self.lookahead[self.lookahead_count] = byte;
+                self.lookahead_count += 1;
+            }
+            Some(key)
+        } else {
+            for &byte in bytes[1..length].iter().rev() {
+                self.push(i32::from(byte));
+            }
+            Some(i32::from(first))
         }
-        Some(i32::from(first))
     }
 }
 
@@ -83,9 +185,10 @@ enum Sequence {
     Invalid,
 }
 
-fn classify(bytes: &[u8]) -> Sequence {
+fn classify_vt510(bytes: &[u8]) -> Sequence {
     use Sequence::{Invalid, Key, Prefix};
     let (ss3, suffix) = match bytes {
+        [8 | 127] => return Key(KEY_BACKSPACE),
         [27] => return Prefix,
         [27, b'[', tail @ ..] | [0x9b, tail @ ..] => (false, tail),
         [27, b'O', tail @ ..] | [0x8f, tail @ ..] => (true, tail),
@@ -132,7 +235,7 @@ mod tests {
     fn recognized_vt_keys_and_unrecognized_input_keep_their_order() {
         let mut input = Input::new();
         let mut bytes = b"\x1b[A\x8fS\x9b34~\x1b[99~x\x1b".iter().copied();
-        let events = core::iter::from_fn(|| input.read(true, -1, 100, |_| bytes.next()));
+        let events = core::iter::from_fn(|| input.read(true, None, -1, 100, |_| bytes.next()));
         let mut events = events.zip([KEY_UP, KEY_F0 + 4, KEY_F0 + 20, 27, 91, 57, 57, 126, 120, 27]);
         for (actual, expected) in &mut events {
             assert_eq!(actual, expected);
@@ -145,14 +248,42 @@ mod tests {
     fn first_and_escape_timeouts_are_distinct_and_pushback_is_literal() {
         let mut input = Input::new();
         let mut timeouts = [5, 100].into_iter();
-        assert_eq!(input.read(true, 5, 100, |timeout| {
+        assert_eq!(input.read(true, None, 5, 100, |timeout| {
             assert_eq!(Some(timeout), timeouts.next());
             (timeout == 5).then_some(27)
         }), Some(27));
         assert!(timeouts.next().is_none());
         assert!(input.push(KEY_UP));
         assert!(input.push(27));
-        assert_eq!(input.read(true, 0, -1, |_| panic!()), Some(27));
-        assert_eq!(input.read(false, 0, 100, |_| panic!()), Some(KEY_UP));
+        assert_eq!(input.read(true, None, 0, -1, |_| panic!()), Some(27));
+        assert_eq!(input.read(false, None, 0, 100, |_| panic!()), Some(KEY_UP));
     }
+
+    #[test]
+    fn loaded_keys_take_the_longest_match_and_replay_lookahead_as_input() {
+        let map = KeyMap::from_capabilities(&[b"kcuu1", b"kcud1", b"kf63"], |index| {
+            Some([b"\x1bOZ".as_slice(), b"\x1bOZ!", b"\x1b[85~"][index])
+        });
+        let mut bytes = b"\x1bOZ!\x1bOZ\x1b[85~\x1b[A".iter().copied();
+        let mut input = Input::new();
+        let mut read = || input.read(true, Some(&map), -1, 100, |_| bytes.next());
+        for expected in [KEY_DOWN, KEY_UP, KEY_F0 + 63, 27, 91, 65] {
+            assert_eq!(read(), Some(expected));
+        }
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn rejects_overlong_bindings_and_retains_literal_input_when_keypad_is_off() {
+        let map = KeyMap::from_capabilities(&[b"kf1", b"kf2", b"kf3"], |index| {
+            Some([b"ab".as_slice(), &[b'c'; MAX_SEQUENCE + 1], b""][index])
+        });
+        let mut bytes = b"abcab".iter().copied();
+        let mut input = Input::new();
+        assert_eq!(input.read(false, Some(&map), 0, 100, |_| bytes.next()), Some(97));
+        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(98));
+        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(99));
+        assert_eq!(input.read(true, Some(&map), 0, 100, |_| bytes.next()), Some(KEY_F0 + 1));
+    }
+
 }

@@ -8,6 +8,7 @@ use crate::{
 };
 
 use super::{entry::{Layout, MAX_ENTRY}, names, padding, parameter};
+use super::super::input::KeyMap;
 
 const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
 
@@ -98,6 +99,13 @@ impl Terminal {
     pub(crate) fn capability(&self, code: &[u8]) -> Option<&[u8]> {
         let index = names::STRINGS.iter().position(|&name| name == code)?;
         self.string(code, index)?.strip_suffix(&[0])
+    }
+
+    pub(crate) fn key_map(&self) -> Option<KeyMap> {
+        let file = self.file.as_ref()?;
+        Some(KeyMap::from_capabilities(names::STRINGS, |index| {
+            file.layout.string(file.bytes(), index)?.strip_suffix(&[0])
+        }))
     }
 
     pub(crate) fn validates_cursor(&self, output: &mut [u8]) -> bool {

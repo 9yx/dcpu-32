@@ -120,7 +120,9 @@ void _start(void) {
     if (input != 'q') {
         check(input == KEY_UP);
         check(getch() == KEY_F(20));
-        const unsigned char literal[] = "\033[99~";
+        check(getch() == KEY_DOWN);
+        check(getch() == KEY_F(63));
+        const unsigned char literal[] = "\033[A\033[99~";
         for (unsigned int i = 0; i + 1 < sizeof(literal); i++) check(getch() == literal[i]);
         check(getch() == 27);
         check(move(5, 0) == OK && addstr("ESCAPE OK") == OK && refresh() == OK);

@@ -9,7 +9,7 @@ use crate::{
 };
 
 use super::{
-    input::Input,
+    input::{Input, KeyMap},
     screen::{Grid, BLANK},
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
@@ -91,6 +91,7 @@ unsafe fn cells_mut<'a>(cells: *mut u32, grid: Grid) -> &'a mut [u32] {
 
 struct Screen {
     terminal: Terminal,
+    key_map: Option<KeyMap>,
     grid: Grid,
     pending: *mut u32,
     visible: *mut u32,
@@ -168,7 +169,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let pending = allocate_cells(grid);
     let visible = allocate_cells(grid);
     let mut screen = Screen {
-        terminal, grid, pending, visible, cursor: (0, 0), shell, program,
+        key_map: terminal.key_map(), terminal, grid, pending, visible, cursor: (0, 0), shell, program,
         active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
@@ -585,7 +586,7 @@ pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
         return ERR;
     }
     let escape_timeout = if no_escape_timeout { -1 } else { 100 };
-    let Some(key) = screen.input.read(keypad, timeout, escape_timeout, read_byte) else {
+    let Some(key) = screen.input.read(keypad, screen.key_map.as_ref(), timeout, escape_timeout, read_byte) else {
         return ERR;
     };
     if screen.echo && (0..=255).contains(&key) {

@@ -30,8 +30,12 @@ def create_archive(path):
         34: b"\x1b[07m",                     # rev
         36: b"\x1b[04m",                     # smul
         39: b"\x1b[00m",                     # sgr0
+        61: b"\x1bOZ!",                      # kcud1
+        87: b"\x1bOZ",                       # kcuu1
         88: b"\x1b[?01l\x1b>",              # rmkx
         89: b"\x1b[?01h\x1b=",              # smkx
+        225: b"\x1b[34~",                    # kf20
+        268: b"\x1b[85~",                    # kf63
     }
     offsets = [-1] * (max(capabilities) + 1)
     strings = bytearray()
@@ -72,7 +76,7 @@ for image in images:
             wait_for(process, output, b"READY")
             process.stdin.write(b"\x1b")
             time.sleep(0.2)  # notimeout() keeps the first key pending across this gap.
-            process.stdin.write(b"OA\x1b[34~\x1b[99~\x1b")
+            process.stdin.write(b"OZ\x1b[34~\x1bOZ!\x1b[85~\x1b[A\x1b[99~\x1b")
             wait_for(process, output, b"OK")
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
