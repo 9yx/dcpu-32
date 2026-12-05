@@ -12,6 +12,12 @@ bins = Path(binaries)
 
 script = b"""set -e
 localedef -i /collation /tmp/custom
+localedef -i /number /tmp/custom
+mkdir /tmp/custom/LC_MESSAGES
+if localedef -i /combined /tmp/custom; then exit 164; fi
+LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
+rmdir /tmp/custom/LC_MESSAGES
+unlink /tmp/custom/LC_NUMERIC
 if localedef -i /collation-warning /tmp/custom; then exit 150; else case $? in 4) ;; *) exit 151;; esac; fi
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
@@ -175,6 +181,9 @@ echo localedef-ok
 """
 expected = b"""$ sh /checks
 LC_COLLATE
+LC_NUMERIC
+localedef: /tmp/custom: cannot install locale category
+decimal_point=","
 localedef: /collation-warning: too many LC_COLLATE sort levels
 localedef: /collation-invalid: weight missing from collation order
 -a
@@ -459,7 +468,8 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "unlink"):
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "unlink",
+                       "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"<c><h>\"\norder_start forward;backward,position\n"

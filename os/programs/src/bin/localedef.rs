@@ -15,6 +15,8 @@ mod compiled;
 mod copy_source;
 #[path = "localedef/ctype_source.rs"]
 mod ctype_source;
+#[path = "localedef/installation.rs"]
+mod installation;
 #[path = "localedef/source.rs"]
 mod source;
 
@@ -22,14 +24,14 @@ use alloc::vec::Vec;
 use core::{ffi::CStr, mem::MaybeUninit};
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 use dcpu32_user::{
-    EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
+    EINTR, ENOMEM,
     encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{
-        CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
-        TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, valid_name, write_time_record,
+        CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
+        TIME_CATEGORY, TIME_KEYWORDS, Messages, Monetary, Numeric, posix_time_fields, write_time_record,
         write_width_record, classes::write_class_record, collation::{COLLATE_CATEGORY, write_record as write_collation},
     },
-    mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
+    read,
     regex::{Regex, Syntax},
 };
 
@@ -155,13 +157,13 @@ fn run(start: &Startup<'_>) -> i32 {
     if warned && !allow_warnings {
         return 4;
     }
+    let mut installed = 0;
+    let installation = installation::install(destination, &records, &mut installed);
     let mut report = Vec::new();
-    let installation = records.into_iter().try_for_each(|(category, record)| {
-        install(destination, category, &record)?;
+    for (category, _) in &records[..installed] {
         report.extend_from_slice(category);
         report.push(b'\n');
-        Ok::<(), u32>(())
-    });
+    }
     let printed = write_all(1, &report);
     if installation.is_err() {
         diagnostic(NAME, destination, b"cannot install locale category");
@@ -315,31 +317,4 @@ fn encoded_string<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeU
     // The converter initialized the prefix and we added the terminator.
     let bytes = unsafe { core::slice::from_raw_parts(output.as_ptr().cast(), used + 1) };
     CStr::from_bytes_with_nul(bytes).ok()
-}
-
-fn install(destination: &[u8], category: &[u8], record: &[u8]) -> Result<(), u32> {
-    let mut path = Vec::new();
-    if !destination.contains(&b'/') {
-        if !valid_name(destination) || matches!(destination, b"C" | b"POSIX") {
-            return Err(dcpu32_user::EINVAL);
-        }
-        path.extend_from_slice(DIRECTORY);
-        path.push(b'/');
-    }
-    if path.len() + destination.len() + category.len() + 1 >= PATH_MAX {
-        return Err(dcpu32_user::ENAMETOOLONG);
-    }
-    path.extend_from_slice(destination);
-    match mkdir(&path, 0o777) {
-        Ok(()) => (),
-        Err(EEXIST) if stat(&path)?.st_mode & S_IFMT == S_IFDIR => (),
-        Err(EEXIST) => return Err(ENOTDIR),
-        Err(error) => return Err(error),
-    }
-    if !path.ends_with(b"/") {
-        path.push(b'/');
-    }
-    path.extend_from_slice(category);
-    let mode = stat(&path).ok().map(|file| file.st_mode & 0o777);
-    atomic_file::publish(&path, mode, record, b".localedef.XXXXXX")
 }
