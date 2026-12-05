@@ -95,11 +95,15 @@ pub const NOTIFY_WINDOW_DESTROY: u32 = 83;
 pub const PREPARE_QUEUE_DESTROY: u32 = 84;
 pub const WINDOW_UPDATE_SCOPE: u32 = 85;
 pub const WINDOW_UPDATE_TARGET: u32 = 86;
+pub const QUERY_UPDATE_REGION: u32 = 87;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
 pub const WINDOW_SCOPE_BYTES: usize = 4 + 4 * crate::session_windows::USER_SESSION_WINDOW_LIMIT;
 pub const PAINT_RECTANGLE_BYTES: usize = 8;
 pub const PAINT_DAMAGE_BYTES: usize = 4 + PAINT_RECTANGLE_BYTES * dcpu32_gdi::Region::RECTANGLE_LIMIT;
 const _: () = assert!(PAINT_DAMAGE_BYTES <= dcpu32_os_abi::IO_BUFFER_MAX - 24);
+pub const UPDATE_REGION_HEADER: usize = 8;
+pub const UPDATE_REGION_RECTANGLE: usize = 16;
+pub const UPDATE_REGION_PAGE: usize = dcpu32_os_abi::IO_BUFFER_MAX - 24;
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
@@ -379,6 +383,7 @@ pub(super) enum WindowReply {
     DestroyScope(u32),
     UpdateScope(u32),
     PaintDamage(u32),
+    DamageRegionPage(usize),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
 
@@ -393,6 +398,7 @@ impl Reply {
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
             Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_)) => WINDOW_SCOPE_BYTES,
             Self::Window(WindowReply::PaintDamage(_)) => 4,
+            Self::Window(WindowReply::DamageRegionPage(_)) => UPDATE_REGION_HEADER,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
             Self::KeyStateTable => KEY_STATE_BYTES,
@@ -504,6 +510,7 @@ impl Drop for PositionUpload {
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
     position_uploads: [Option<PositionUpload>; QUEUES],
+    damage_regions: [Option<crate::session_windows::PmDamage>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
     messages: [Option<Queued>; MESSAGES],
@@ -516,6 +523,7 @@ pub(super) struct Queues {
 impl Queues {
     pub const fn new() -> Self {
         Self { queues: [None; QUEUES], position_uploads: [const { None }; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
+            damage_regions: [const { None }; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: HMQ_CURRENT, last_sequence: 0 }
@@ -540,6 +548,7 @@ impl Queues {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
             self.position_uploads[index] = None;
+            self.damage_regions[index] = None;
             self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
             self.remove_timers(|timer| timer.queue == handle);
@@ -785,6 +794,44 @@ impl Queues {
         queue.reply = None;
         Ok(Some(request))
     }
+
+    pub fn begin_damage_region(&mut self, handle: u32, damage: crate::session_windows::PmDamage) -> Result<(), u32> {
+        self.query_process(handle)?;
+        let index = self.index(handle)?;
+        self.damage_regions[index] = Some(damage);
+        self.queues[index].as_mut().unwrap().reply = Some(Reply::Window(WindowReply::DamageRegionPage(0)));
+        Ok(())
+    }
+
+    pub fn read_damage_region(&mut self, handle: u32, first: usize, output: &mut [u8]) -> Result<usize, u32> {
+        let index = self.index(handle)?;
+        let damage = self.damage_regions[index].as_ref().ok_or(ENOENT)?;
+        let rects = damage.rectangles();
+        let capacity = output.len().min(UPDATE_REGION_PAGE);
+        let count = (rects.len() - first).min((capacity - UPDATE_REGION_HEADER) / UPDATE_REGION_RECTANGLE);
+        if count == 0 && first != rects.len() {
+            self.queues[index].as_mut().unwrap().reply = Some(Reply::Window(WindowReply::DamageRegionPage(first)));
+            return Err(EINVAL);
+        }
+        let end = first + count;
+        output[..4].copy_from_slice(&(rects.len() as u32).to_le_bytes());
+        output[4..8].copy_from_slice(&(first as u32).to_le_bytes());
+        let size = UPDATE_REGION_HEADER + count * UPDATE_REGION_RECTANGLE;
+        for (record, rect) in output[UPDATE_REGION_HEADER..size].as_chunks_mut::<UPDATE_REGION_RECTANGLE>().0
+            .iter_mut().zip(&rects[first..end])
+        {
+            for (field, coord) in record.as_chunks_mut::<4>().0.iter_mut().zip(*rect) {
+                *field = coord.to_le_bytes();
+            }
+        }
+        if end == rects.len() {
+            self.damage_regions[index] = None;
+        } else {
+            self.queues[index].as_mut().unwrap().reply = Some(Reply::Window(WindowReply::DamageRegionPage(end)));
+        }
+        Ok(size)
+    }
+
     pub fn set_pair_reply(&mut self, handle: u32, pair: [u32; 2]) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Pair(pair));

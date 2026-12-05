@@ -195,6 +195,16 @@ pub struct RegionHandle {
 }
 
 impl RegionHandle {
+    /// Replace the geometry of a live HRGN through a window-system call with no HPS argument.
+    pub fn replace_window_region(&self, replacement: &mut Region) -> GpiResult<RegionKind> {
+        if self.device.get().is_none() {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+        let mut destination = self.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
+        core::mem::swap(&mut *destination, replacement);
+        Ok(destination.kind())
+    }
+
     fn replace(&self, rects: &[Rect]) -> GpiResult<()> {
         let mut region = self.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
         match rects {

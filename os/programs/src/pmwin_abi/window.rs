@@ -1254,6 +1254,50 @@ pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, outpu
     u32::from(!output.is_empty())
 }
 
+pub(super) extern "C" fn query_update_region(hwnd: u32, output: Option<&dcpu32_gpi::region::RegionHandle>) -> i16 {
+    let Some(output) = output else { return 0; };
+    let Some(mut region) = empty_region_storage() else { return 0; };
+    let Ok(fd) = open(wire::PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = read_update_region(fd, session_window(hwnd), &mut region);
+    let _ = close(fd);
+    result.and_then(|()| output.replace_window_region(&mut region).ok()).map_or(0, |kind| kind as i16)
+}
+
+fn read_update_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region) -> Option<()> {
+    use dcpu32_gpi::{region::Region, Rect};
+    use dcpu32_user::allocator::Buffer;
+
+    write_record(fd, &wire::window_request(0, 0, wire::QUERY_UPDATE_REGION, hwnd)).ok()?;
+    let mut buffer = [0; wire::UPDATE_REGION_PAGE];
+    let mut rects = Buffer::new();
+    let mut expected = None;
+    loop {
+        let length = match read(fd, &mut buffer) {
+            Ok(length) => length,
+            Err(EINTR) => continue,
+            Err(_) => return None,
+        };
+        let (header, bytes) = buffer.get(..length)?.split_first_chunk::<{wire::UPDATE_REGION_HEADER}>()?;
+        let fields = header.as_chunks::<4>().0;
+        let [total, first] = core::array::from_fn(|i| u32::from_le_bytes(fields[i]) as usize);
+        let (records, tail) = bytes.as_chunks::<{wire::UPDATE_REGION_RECTANGLE}>();
+        if total > Region::RECTANGLE_LIMIT || first != rects.len() || first + records.len() > total
+            || *expected.get_or_insert(total) != total || !tail.is_empty()
+            || (records.is_empty() && first != total)
+        {
+            return None;
+        }
+        for record in records {
+            let fields = record.as_chunks::<4>().0;
+            let [l, b, r, t] = core::array::from_fn(|i| i32::from_le_bytes(fields[i]));
+            rects.extend(&[Rect::new(l, b, r, t)]).ok()?;
+        }
+        if rects.len() == total {
+            return region.load_disjoint_rects(rects.iter().copied()).ok();
+        }
+    }
+}
+
 pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     let Some(queue) = queue_descriptor(thread) else { return 0; };
     let root = session_window(hwnd);
@@ -1275,21 +1319,25 @@ pub(super) extern "C" fn update_window(thread: &mut Thread<'_>, hwnd: u32) -> u3
 }
 
 fn take_damage_region(fd: i32, hwnd: u32) -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
+    // Reserve storage before asking the service to take the window's damage.
+    let mut region = empty_region_storage()?;
+    read_paint_region(fd, hwnd, &mut region)?;
+    Some(region)
+}
+
+fn empty_region_storage() -> Option<alloc::boxed::Box<dcpu32_gpi::region::Region>> {
     use alloc::{alloc::{alloc, Layout}, boxed::Box};
     use core::ptr::NonNull;
     use dcpu32_gpi::region::Region;
 
     static EMPTY: Region = Region::EMPTY;
 
-    // Reserve storage before asking the service to take the window's damage.
     let region = NonNull::new(unsafe { alloc(Layout::new::<Region>()) }.cast::<Region>())?;
     // Initialize directly from the static value so no full Region is staged on the stack.
-    let mut region = unsafe {
+    unsafe {
         core::ptr::copy_nonoverlapping(&EMPTY, region.as_ptr(), 1);
-        Box::from_raw(region.as_ptr())
-    };
-    read_paint_region(fd, hwnd, &mut region)?;
-    Some(region)
+        Some(Box::from_raw(region.as_ptr()))
+    }
 }
 
 fn read_paint_region(fd: i32, hwnd: u32, region: &mut dcpu32_gpi::region::Region) -> Option<()> {

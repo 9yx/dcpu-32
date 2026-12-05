@@ -2185,15 +2185,62 @@ fn check_window_surface(
     {
         return Err(line!());
     }
+    check_window_update_region(entry, thread, hwnd, (screen_x, screen_y), &mut paint)?;
+    write_all(1, marker).map_err(|_| line!())?;
+    // Let the image test sample the framebuffer before the window is destroyed.
+    dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
+        .map_err(|_| line!())
+}
+
+#[inline(never)]
+fn query_test_region(ps: &mut dcpu32_gpi::Gpi<'_>) -> Result<Box<dcpu32_gpi::region::RegionHandle>, u32> {
+    Ok(Box::write(Box::new_uninit(), ps.create_region(&[]).map_err(|_| line!())?))
+}
+
+#[inline(never)]
+fn check_window_update_region(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    hwnd: u32, (screen_x, screen_y): (i32, i32), paint: &mut Paint<'_, '_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{Gpi, Point, Rect, Rgb};
+
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let query_region: extern "C" fn(u32, Option<&dcpu32_gpi::region::RegionHandle>) -> i16 =
+        unsafe { core::mem::transmute(entry(52, b"WINQUERYUPDATEREGION")?) };
+
+    let fill: extern "C" fn(Option<&mut Gpi<'_>>, Option<&RectL>, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(173, b"WINFILLRECT")?) };
+    let full = RectL::new(0, 0, 50, 60);
+    let mut bounds = RectL::EMPTY;
     let wide_patch = RectL::new(0, 59, 4, 60);
     let validated = RectL::new(1, 59, 3, 60);
     let ps = paint.presentation_space();
+    let region = query_test_region(ps)?;
     ps.set_foreground(-2).map_err(|_| line!())?;
     ps.set_pel_at(Point::new(1, 59)).map_err(|_| line!())?;
     if invalidate(thread, hwnd, Some(&wide_patch), 0) != 1
+        || query_region(hwnd, Some(&region)) != 2
         || validate(thread, hwnd, Some(&validated), 0) != 1
         || query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != wide_patch
-        || begin(thread, hwnd, &mut paint, Some(&mut bounds)) != 1 || bounds != wide_patch
+        || query_region(hwnd, Some(&region)) != 3 || query_region(0, Some(&region)) != 0
+        || query_region(hwnd, None) != 0
+    {
+        return Err(line!());
+    }
+    let expected_region = [Rect::new(0, 59, 1, 60), Rect::new(3, 59, 4, 60)];
+    if !ps.resolve_region(&region).map_err(|_| line!())?.rectangles().eq(expected_region)
+        || query_region(HWND_DESKTOP, Some(&region)) != 1
+        || query_region(HWND_OBJECT, Some(&region)) != 1
+        || begin(thread, hwnd, paint, Some(&mut bounds)) != 1 || bounds != wide_patch
     {
         return Err(line!());
     }
@@ -2202,9 +2249,10 @@ fn check_window_surface(
         || ps.pel_at(Point::new(0, 59)) != Ok(Rgb::WHITE)
         || ps.pel_at(Point::new(2, 59)).is_ok()
         || ps.pel_at(Point::new(3, 59)) != Ok(Rgb::WHITE)
-        || end(thread, &mut paint) != 1
+        || end(thread, paint) != 1
         || paint.presentation_space().pel_at(Point::new(2, 59)) != Ok(Rgb::BLACK)
         || query(thread, hwnd, Some(&mut bounds)) != 0
+        || query_region(hwnd, Some(&region)) != 1
     {
         return Err(line!());
     }
@@ -2217,10 +2265,30 @@ fn check_window_surface(
     {
         return Err(line!());
     }
-    write_all(1, marker).map_err(|_| line!())?;
-    // Let the image test sample the framebuffer before the window is destroyed.
-    dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
-        .map_err(|_| line!())
+    if invalidate(thread, hwnd, None, 0) != 1 { return Err(line!()); }
+    for x in (1..32).step_by(2) {
+        let stripe = RectL::new(x, 0, x + 1, 60);
+        if validate(thread, hwnd, Some(&stripe), 0) != 1 { return Err(line!()); }
+    }
+    for y in (1..34).step_by(2) {
+        let stripe = RectL::new(0, y, 50, y + 1);
+        if validate(thread, hwnd, Some(&stripe), 0) != 1 { return Err(line!()); }
+    }
+    if query_region(hwnd, Some(&region)) != 3 { return Err(line!()); }
+    {
+        let snapshot = paint.presentation_space().resolve_region(&region).map_err(|_| line!())?;
+        if snapshot.rectangles().count() != 17 * 18
+            || !snapshot.contains(Point::new(49, 59)) || snapshot.contains(Point::new(1, 40))
+        {
+            return Err(line!());
+        }
+    }
+    if query(thread, hwnd, Some(&mut bounds)) != 1 || bounds != full
+        || validate(thread, hwnd, None, 0) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 fn check_timers(

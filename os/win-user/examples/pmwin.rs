@@ -310,6 +310,12 @@ pub extern "C" fn WINQUERYUPDATERECT(thread: &Thread<'_>, hwnd: u32, output: Opt
     unsafe { (DCPU32_PMWIN_QUEUE.query_update_rect)(thread, hwnd, output) }
 }
 
+#[link_section = ".text.os2.52"]
+#[no_mangle]
+pub extern "C" fn WINQUERYUPDATEREGION(hwnd: u32, output: Option<&dcpu32_gpi::region::RegionHandle>) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_update_region)(hwnd, output) }
+}
+
 #[link_section = ".text.os2.53"]
 #[no_mangle]
 pub extern "C" fn WINUPDATEWINDOW(thread: &mut Thread<'_>, hwnd: u32) -> u32 {

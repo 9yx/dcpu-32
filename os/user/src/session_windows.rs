@@ -237,14 +237,14 @@ struct PmWindow {
 }
 
 // PM rectangles are stored in client coordinates, with the smaller y first.
-enum PmDamage {
+pub(crate) enum PmDamage {
     Empty,
     Rectangle([i32; 4]),
     Region(DamageBuffer<[i32; 4]>),
 }
 
 impl PmDamage {
-    fn rectangles(&self) -> &[[i32; 4]] {
+    pub(crate) fn rectangles(&self) -> &[[i32; 4]] {
         match self {
             Self::Empty => &[],
             Self::Rectangle(rect) => core::slice::from_ref(rect),
@@ -276,24 +276,29 @@ impl PmDamage {
             .map(|&[l, b, r, t]| RasterRect::new(l, b, r, t))).map_err(|_| EINVAL)?;
         let next = current.combine(&Region::rectangle(RasterRect::new(l, b, r, t)), mode)
             .map_err(|_| ENOSPC)?;
-        *self = match next.rectangles() {
-            [] => Self::Empty,
-            [rect] => Self::Rectangle([rect.left, rect.top, rect.right, rect.bottom]),
-            rects => {
+        *self = Self::from_rectangles(next.rectangles().iter()
+            .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]))?;
+        Ok(())
+    }
+
+    fn from_rectangles(mut rects: impl ExactSizeIterator<Item = [i32; 4]>) -> Result<Self, u32> {
+        let count = rects.len();
+        Ok(match count {
+            0 => Self::Empty,
+            1 => Self::Rectangle(rects.next().unwrap()),
+            _ => {
                 let mut storage = DamageBuffer::new();
                 #[cfg(not(target_arch = "dcpu32"))]
-                storage.try_reserve_exact(rects.len()).map_err(|_| crate::ENOMEM)?;
+                storage.try_reserve_exact(count).map_err(|_| crate::ENOMEM)?;
                 for rect in rects {
-                    let value = [rect.left, rect.top, rect.right, rect.bottom];
                     #[cfg(target_arch = "dcpu32")]
-                    storage.extend(&[value])?;
+                    storage.extend(&[rect])?;
                     #[cfg(not(target_arch = "dcpu32"))]
-                    storage.push(value);
+                    storage.push(rect);
                 }
                 Self::Region(storage)
             }
-        };
-        Ok(())
+        })
     }
 
     fn clip(&mut self, bounds: [i32; 4]) {
@@ -1239,6 +1244,11 @@ impl SessionWindows {
 
     pub(crate) fn pm_damage_rectangles(&self, hwnd: u32) -> Result<&[[i32; 4]], u32> {
         Ok(self.pm_damage[self.pm_slot(hwnd).ok_or(ENOENT)?].rectangles())
+    }
+
+    pub(crate) fn snapshot_pm_damage(&self, hwnd: u32) -> Result<PmDamage, u32> {
+        if matches!(hwnd, 1 | 2) { return Ok(PmDamage::Empty); }
+        PmDamage::from_rectangles(self.pm_damage_rectangles(hwnd)?.iter().copied())
     }
 
     pub(crate) fn pm_ready_for_update(&self, hwnd: u32, [width, height]: [i32; 2]) -> bool {

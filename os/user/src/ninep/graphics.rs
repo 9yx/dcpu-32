@@ -1553,6 +1553,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::QUERY_UPDATE_REGION && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    self.pm_queues.begin_damage_region(queue, self.windows.snapshot_pm_damage(window)?)?;
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
                     let count = u16::try_from(u32::from_le_bytes(range)).map_err(|_| EINVAL)?;
                     self.pm_queues.begin_position_batch(queue, count, self.pm_data_allocate.ok_or(ENOSPC)?)?;
@@ -3262,6 +3267,8 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle) => {
                 if let Some(request) = self.pm_queues.take_window_reply(handle, output.len())? {
                     return match request {
+                        pm_queue::WindowReply::DamageRegionPage(first) =>
+                            self.pm_queues.read_damage_region(handle, first, output),
                         pm_queue::WindowReply::PaintDamage(window) => {
                             let rectangles = self.windows.pm_damage_rectangles(window)?;
                             let size = 4 + rectangles.len() * pm_queue::PAINT_RECTANGLE_BYTES;
@@ -7647,6 +7654,45 @@ mod tests {
         let rects = bytes[4..20].as_chunks::<2>().0;
         assert_eq!(core::array::from_fn::<_, 8, _>(|i| u16::from_le_bytes(rects[i])), [0, 0, 5, 20, 15, 0, 20, 20]);
         assert_eq!(export.windows.pm_damage(window), Ok(None));
+    }
+
+    #[test]
+    fn pmqueue_reads_an_unchanged_region_across_multiple_pages() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(0));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let fd = export.open_io(node, O_RDWR, 20).unwrap();
+        let window = export.windows.reserve_pm(10, 7, 1, 0).unwrap();
+        export.windows.position_pm(window, [0, 0, 100_000, 20], true, false, 0).unwrap();
+        for x in (70_000..70_520).step_by(2) {
+            export.windows.invalidate_pm(window, Some([x, 0, x + 1, 20]), false).unwrap();
+        }
+        let query = pm_queue::window_request(0, 0, pm_queue::QUERY_UPDATE_REGION, window);
+        assert_eq!(export.write(fd, 0, &query), Ok(query.len()));
+        assert_eq!(export.read(fd, 0, &mut [0; 8]), Err(EINVAL));
+        let mut page = [0; pm_queue::UPDATE_REGION_PAGE];
+        let first = (page.len() - pm_queue::UPDATE_REGION_HEADER) / pm_queue::UPDATE_REGION_RECTANGLE;
+        assert_eq!(export.read(fd, 0, &mut page), Ok(pm_queue::UPDATE_REGION_HEADER + first * pm_queue::UPDATE_REGION_RECTANGLE));
+        let header = |page: &[u8]| {
+            let (words, _) = page[..8].as_chunks::<4>();
+            [u32::from_le_bytes(words[0]), u32::from_le_bytes(words[1])]
+        };
+        assert_eq!(header(&page), [260, 0]);
+
+        export.windows.validate_pm(window, false).unwrap();
+        export.windows.invalidate_pm(window, Some([1, 2, 3, 4]), false).unwrap();
+        assert_eq!(export.read(fd, 0, &mut page), Ok(pm_queue::UPDATE_REGION_HEADER + (260 - first) * pm_queue::UPDATE_REGION_RECTANGLE));
+        assert_eq!(header(&page), [260, first as u32]);
+        assert_eq!(i32::from_le_bytes(page[8..12].try_into().unwrap()), 70_000 + 2 * first as i32);
+
+        assert_eq!(export.write(fd, 0, &query), Ok(query.len()));
+        assert_eq!(export.read(fd, 0, &mut page), Ok(24));
+        assert_eq!(header(&page), [1, 0]);
+        assert_eq!(export.windows.pm_damage(window), Ok(Some([1, 2, 3, 4])));
+        export.close(fd);
     }
 
     #[test]
