@@ -312,6 +312,21 @@ impl Kernel {
         }
     }
 
+    pub(super) fn proc_id_map(&mut self, caller: usize, target: u32, kind: u32, index: u32) {
+        let result = (|| {
+            let viewer = self.proc_viewer(caller)?;
+            let slot = self.proc_target(viewer, target)?;
+            if !visible_to(&self.tasks[slot], self.tasks[viewer].user_ids.effective) { return Err(ESRCH); }
+            if kind > 1 { return Err(EINVAL); }
+            // The initial namespace maps every ID except the all-ones sentinel.
+            Ok(if index == 0 { [0, 0, u32::MAX, 0] } else { [0; 4] })
+        })();
+        match result {
+            Ok(words) => self.tasks[caller].frame.complete(0, 0, words),
+            Err(error) => self.tasks[caller].error(error),
+        }
+    }
+
     fn proc_target(&self, viewer: usize, endpoint: u32) -> Result<usize, u32> {
         self.process_slot(endpoint).filter(|_| self.visible_process_id(viewer, endpoint) != 0).ok_or(ESRCH)
     }

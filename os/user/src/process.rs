@@ -20,6 +20,13 @@ pub fn cgroup_control(op:u32,group:u32,a:u32,b:u32)->Result<[u32;4],u32>{
 }
 
 #[cfg(target_arch = "dcpu32")]
+pub fn proc_id_map(pid: u32, groups: bool, index: u32) -> Result<[u32; 3], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_ID_MAP, pid, [u32::from(groups), index, 0, 0]);
+    let [inside, outside, count, _] = reply.words;
+    if reply.status == 0 { Ok([inside, outside, count]) } else { Err(reply.words[0]) }
+}
+
+#[cfg(target_arch = "dcpu32")]
 pub fn proc_viewer() -> Result<u32, u32> {
     let reply = crate::transport::invoke(dcpu32_os_abi::process::PROC_VIEWER, 0, [0; 4]);
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }

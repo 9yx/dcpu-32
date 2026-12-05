@@ -54,7 +54,7 @@ fn run() -> i32 {
     let trees = BootTrees::with_root(storage, &mut [])
         .with_clock(|| clock_gettime(CLOCK_REALTIME))
         .with_cgroups(process::cgroup_control)
-        .with_process_snapshot(process::procfs_snapshot, rows, end == b"/".len(), process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_viewer, process::memory_pages)
+        .with_process_snapshot(process::procfs_snapshot, rows, end == b"/".len(), process::proc_accounting, process::proc_map, process::proc_cmdline, process::proc_id_map, process::proc_viewer, process::memory_pages)
         .with_file_maps(unsafe { &mut *core::ptr::addr_of_mut!(MAP_FILES) }, process::proc_mapping);
     let trees = match host_share::connect() {
         Ok(host) => trees.with_host(host),

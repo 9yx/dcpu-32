@@ -101,6 +101,15 @@ fn file_mapping_identity() {
 }
 
 fn run() -> i32 {
+    for path in [b"/proc/self/uid_map", b"/proc/self/gid_map"] {
+        let fd = os::open(path, O_RDONLY).unwrap();
+        let mut bytes = [0; 33];
+        assert_eq!(os::read(fd, &mut bytes[..11]), Ok(11));
+        assert_eq!(os::read(fd, &mut bytes[11..]), Ok(22));
+        assert_eq!(&bytes, b"         0          0 4294967295\n");
+        assert_eq!(os::read(fd, &mut bytes), Ok(0));
+        os::close(fd).unwrap();
+    }
     if os::fstat(20).is_ok() {
         target(b"/proc/self/exe", SELF);
         let exe = os::open(b"/proc/self/exe", O_RDONLY).unwrap();

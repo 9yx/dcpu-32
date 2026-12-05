@@ -110,9 +110,10 @@ impl<'a, A: Tree> BootTrees<'a, A> {
         mut self, snapshot: Snapshot, rows: &'a mut SnapshotRows, case_insensitive: bool,
         accounting: fn(u32) -> Result<dcpu32_os_abi::process::ProcessAccounting, u32>,
         map: fn(u32, u32) -> Result<[u32; 4], u32>, cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
+        id_map: fn(u32, bool, u32) -> Result<[u32; 3], u32>,
         viewer: fn() -> Result<u32, u32>, memory: fn() -> Result<[u32; 2], u32>,
     ) -> Self {
-        self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, viewer, memory }));
+        self.proc = ProcExport(Some(proc::ProcSources { files: None, descriptor_views: [(0,0,false);crate::process::MAX_TASKS], snapshot, accounting, rows: RefCell::new(rows), map: proc::MapSource::Basic(map), cmdline, id_map, viewer, memory }));
         self.case_insensitive = case_insensitive;
         self
     }

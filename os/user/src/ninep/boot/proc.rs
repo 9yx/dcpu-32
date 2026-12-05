@@ -35,6 +35,7 @@ pub enum ProcNode {
     Maps(u32),
     Stat(u32),
     Cmdline(u32),
+    IdMap(u32, bool),
     SelfLink,
     CpuInfo,
     MemInfo,
@@ -88,6 +89,7 @@ pub(super) struct ProcSources<'a> {
     pub rows: RefCell<&'a mut SnapshotRows>,
     pub map: MapSource,
     pub cmdline: fn(u32, u64, &mut [u8]) -> Result<usize, u32>,
+    pub id_map: fn(u32, bool, u32) -> Result<[u32; 3], u32>,
     pub viewer: fn() -> Result<u32, u32>,
     pub memory: fn() -> Result<[u32; 2], u32>,
 }
@@ -128,7 +130,7 @@ impl ProcExport<'_> {
                 self.status(pid)?;
                 if self.descriptor_view(pid)?.1 {Ok(())} else {Err(ENOENT)}
             }
-            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::NetLink(pid) | ProcNode::NetHandle(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
+            ProcNode::FileDescriptors(pid) | ProcNode::Process(pid) | ProcNode::Namespaces(pid) | ProcNode::NetLink(pid) | ProcNode::NetHandle(pid) | ProcNode::MountLink(pid) | ProcNode::MountHandle(pid) | ProcNode::UtsLink(pid) | ProcNode::UtsHandle(pid) | ProcNode::Status(pid) | ProcNode::IdMap(pid, _) | ProcNode::Cmdline(pid) | ProcNode::Maps(pid) | ProcNode::Stat(pid) => self.status(pid).map(|_| ()),
         }
     }
 }
@@ -161,6 +163,8 @@ impl Tree for ProcExport<'_> {
                     b"ns" => Ok(ProcNode::Namespaces(pid)),
                     b"stat" => Ok(ProcNode::Stat(pid)),
                     b"maps" => Ok(ProcNode::Maps(pid)),
+                    b"uid_map" => Ok(ProcNode::IdMap(pid, false)),
+                    b"gid_map" => Ok(ProcNode::IdMap(pid, true)),
                     b"cmdline" => Ok(ProcNode::Cmdline(pid)),
                     b"status" => Ok(ProcNode::Status(pid)),
                     _ => Err(ENOENT),
@@ -194,6 +198,7 @@ impl Tree for ProcExport<'_> {
             ProcNode::MountHandle(pid) => (DT_REG, (1 << 45) | u64::from(pid)),
             ProcNode::UtsLink(pid) => (DT_LNK, (1 << 39) | u64::from(pid)),
             ProcNode::UtsHandle(pid) => (DT_REG, (1 << 40) | u64::from(pid)),
+            ProcNode::IdMap(pid, groups) => (DT_REG, (1 << 48) | (u64::from(groups) << 32) | u64::from(pid)),
             ProcNode::Stat(pid) => (DT_REG, (1 << 37) | u64::from(pid)),
             ProcNode::Maps(pid) => (DT_REG, (1 << 36) | u64::from(pid)),
             ProcNode::Cmdline(pid) => (DT_REG, (1 << 35) | u64::from(pid)),
@@ -265,6 +270,27 @@ impl Tree for ProcExport<'_> {
 
     fn read(&mut self, node: ProcNode, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
 
+        if let ProcNode::IdMap(pid, groups) = node {
+            let map = self.0.as_ref().ok_or(ENOENT)?.id_map;
+            let mut skip = offset;
+            let mut copied = 0;
+            let mut index = 0;
+            while copied < output.len() {
+                let [inside, outside, count] = map(pid, groups, index)
+                    .map_err(|error| if error == crate::ESRCH { ENOENT } else { error })?;
+                if count == 0 { break; }
+                let mut line = [0; 33];
+                let mut writer = Bytes(&mut line);
+                writeln!(writer, "{inside:10} {outside:10} {count:10}").map_err(|_| EIO)?;
+                let start = skip.min(line.len() as u64) as usize;
+                skip -= start as u64;
+                let n = (line.len() - start).min(output.len() - copied);
+                output[copied..copied + n].copy_from_slice(&line[start..start + n]);
+                copied += n;
+                index += 1;
+            }
+            return Ok(copied);
+        }
         if let ProcNode::Maps(pid) = node {
             let sources = self.0.as_ref().ok_or(ENOENT)?;
             let mut page = 0;
@@ -371,7 +397,8 @@ impl Tree for ProcExport<'_> {
             ProcNode::Process(pid) => {
                 self.status(pid)?;
                 for (i, (child, name)) in [(ProcNode::Status(pid), b"status".as_slice()),
-                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat"), (ProcNode::Namespaces(pid), b"ns"), (ProcNode::FileDescriptors(pid), b"fd"), (ProcNode::Executable(pid), b"exe")].into_iter().enumerate() {
+                                          (ProcNode::Cmdline(pid), b"cmdline"), (ProcNode::Maps(pid), b"maps"), (ProcNode::Stat(pid), b"stat"), (ProcNode::Namespaces(pid), b"ns"), (ProcNode::FileDescriptors(pid), b"fd"), (ProcNode::Executable(pid), b"exe"), (ProcNode::IdMap(pid, false), b"uid_map"),
+                                          (ProcNode::IdMap(pid, true), b"gid_map")].into_iter().enumerate() {
                     let next = i as u64 + 1;
                     if matches!(child,ProcNode::Executable(_)) && !self.descriptor_view(pid)?.1 {continue}
                     if next > offset && !emit(DirectoryEntry { qid: self.qid(child), next, kind: match child { ProcNode::Namespaces(_)|ProcNode::FileDescriptors(_)=>DT_DIR,ProcNode::Executable(_)=>DT_LNK,_=>DT_REG }, name }) { break; }
@@ -467,7 +494,7 @@ mod tests {
                 rows[0] = ProcessStatus { pid: 1, endpoint: 8, ..ProcessStatus::EMPTY };
                 Ok(1)
             },
-            viewer: || Ok(1), accounting: |_| unreachable!(), map: MapSource::Basic(|_, _| unreachable!()),
+            id_map: |_, _, _| unreachable!(), viewer: || Ok(1), accounting: |_| unreachable!(), map: MapSource::Basic(|_, _| unreachable!()),
             cmdline: |_, _, _| unreachable!(), memory: || unreachable!(),
         }));
         let original = tree.walk(ProcNode::Root, b"1").unwrap();
@@ -485,6 +512,31 @@ mod tests {
         let replacement = tree.walk(ProcNode::Root, b"1").unwrap();
         assert_ne!(tree.qid(replacement).path, original_qid);
         assert!(matches!(tree.walk(replacement, b"status"), Ok(ProcNode::Status(9))));
+    }
+
+    #[test]
+    fn id_map_read_spans_ranges_and_keeps_uid_and_gid_distinct() {
+        let mut rows = [ProcessStatus::EMPTY; MAX_TASKS];
+        let mut tree = ProcExport(Some(ProcSources {
+            rows: RefCell::new(&mut rows), files: None, descriptor_views: [(0, 0, false); MAX_TASKS],
+            snapshot: |_| unreachable!(), viewer: || unreachable!(), accounting: |_| unreachable!(),
+            map: MapSource::Basic(|_, _| unreachable!()), cmdline: |_, _, _| unreachable!(),
+            memory: || unreachable!(), id_map: |endpoint, groups, index| {
+                assert_eq!(endpoint, 17);
+                Ok(match (groups, index) {
+                    (false, 0) => [0, 1000, 1],
+                    (false, 1) => [20, 2000, 12],
+                    (true, 0) => [1, 21, 4],
+                    _ => [0; 3],
+                })
+            },
+        }));
+        let mut out = [0; 35];
+        assert_eq!(tree.read(ProcNode::IdMap(17, false), 31, &mut out), Ok(35));
+        assert_eq!(&out, b"1\n        20       2000         12\n");
+        assert_eq!(tree.read(ProcNode::IdMap(17, true), 11, &mut out), Ok(22));
+        assert_eq!(&out[..22], b"        21          4\n");
+        assert_eq!(tree.read(ProcNode::IdMap(17, true), u64::MAX, &mut out), Ok(0));
     }
 
     #[test]

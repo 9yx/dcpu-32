@@ -14,6 +14,9 @@ pub const SNAPSHOT: u32 = 68;
 pub const MEMORY_PAGES: u32 = 241;
 /// Archive service: process ID on whose behalf the current 9P exchange runs.
 pub const PROC_VIEWER: u32 = 242;
+/// Archive service: A=target endpoint, B=0 for uid_map or 1 for gid_map,
+/// C=range index. Reply: local start, parent start and range length (zero at EOF).
+pub const PROC_ID_MAP: u32 = 255;
 /// Archive service: read a visible process's live argv bytes at the given offset.
 pub const PROC_CMDLINE: u32 = 243;
 /// Next mapped run, as first and exclusive end virtual page numbers, protection

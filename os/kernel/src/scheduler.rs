@@ -1480,6 +1480,9 @@ impl Kernel {
                 let [address, capacity, offset, _] = frame.payload();
                 self.proc_cmdline(caller, frame.regs[A], address, capacity, offset, &mut transfer);
             }
+            (process_abi::PROC_ID_MAP, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
+                self.proc_id_map(caller, frame.regs[A], frame.regs[B], frame.regs[C]);
+            }
             (process_abi::PROC_VIEWER, caller) if caller == ARCHIVE_SLOT && self.services & BOOT_ARCHIVE != 0 => {
                 match self.proc_viewer(caller) {
                     Ok(viewer) => {
