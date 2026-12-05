@@ -215,6 +215,70 @@ static void check_utf8_printf(void) {
         wide[0] != 0xe2 || wide[1] != 0) _Exit(127);
 }
 
+static void check_utf8_scanf(void) {
+    const char input[] = "\xe2\x82\xac\xf0\x9f\xa6\x80 X";
+    wchar_t result[4] = {L'!', L'!', L'!', L'!'};
+    int count = -1;
+    char next = 0;
+    if (setlocale(LC_CTYPE, "C.UTF-8") == NULL ||
+        sscanf(input, "%1lc%n%1ls %c", result, &count, result + 1, &next) != 3 ||
+        count != 3 || result[0] != 0x20ac || result[1] != 0x1f980 ||
+        result[2] != 0 || next != 'X') _Exit(130);
+
+    wchar_t *allocated_wide = NULL;
+    if (sscanf(input, "%1ml[\xe2\x82\xac]%n", &allocated_wide, &count) != 1 ||
+        count != 3 || allocated_wide == NULL || allocated_wide[0] != 0x20ac ||
+        allocated_wide[1] != 0) _Exit(131);
+    free(allocated_wide);
+
+    char output[10];
+    memset(output, '!', sizeof(output));
+    if (swscanf(L"\x20ac\x1f980", L"%2c%n", output, &count) != 1 || count != 2 ||
+        memcmp(output, input, 7) != 0 || output[7] != '!') _Exit(132);
+    char *allocated = NULL;
+    if (swscanf(L"\x3000\x20ac\x1f980\x3000!" , L"%ms%n %c", &allocated, &count, &next) != 2 ||
+        count != 3 || next != '!' || allocated == NULL ||
+        memcmp(allocated, input, 7) != 0 || allocated[7] != 0) _Exit(133);
+    free(allocated);
+    if (swscanf(L"\x20ac\x1f980!", L"%1[\x20ac]%n%c", output, &count, output + 4) != 2 ||
+        count != 1 || memcmp(output, input, 3) != 0 || output[3] != 0 ||
+        memcmp(output + 4, input + 3, 4) != 0 || output[8] != '!') _Exit(134);
+
+    errno = 0;
+    if (sscanf("\xe2\x82", "%lc", result) != EOF || errno != EILSEQ) _Exit(135);
+    errno = 0;
+    if (swscanf(L"\xd800", L"%c", output) != EOF || errno != EILSEQ) _Exit(136);
+
+    FILE *stream = tmpfile();
+    if (stream == NULL || fwrite(input, 1, sizeof(input) - 1, stream) != sizeof(input) - 1)
+        _Exit(137);
+    rewind(stream);
+    if (fscanf(stream, "%l[\xe2\x82\xac]%n", result, &count) != 1 || count != 3 ||
+        result[0] != 0x20ac || result[1] != 0 || ftell(stream) != 3 ||
+        fgetc(stream) != 0xf0 || fclose(stream) != 0) _Exit(138);
+
+    int channel[2];
+    if (pipe(channel) != 0 || fcntl(channel[0], F_SETFL, O_NONBLOCK) != 0)
+        _Exit(139);
+    stream = fdopen(channel[0], "r");
+    if (stream == NULL || write(channel[1], "\xf0\x9f\xa6", 3) != 3)
+        _Exit(140);
+    errno = 0;
+    if (fscanf(stream, "%lc", result) != EOF || errno != EAGAIN || !ferror(stream))
+        _Exit(141);
+    clearerr(stream);
+    int number;
+    if (fscanf(stream, "%d", &number) != 0 || write(channel[1], "\x80", 1) != 1 ||
+        fscanf(stream, "%lc%n", result, &count) != 1 || count != 4 ||
+        result[0] != 0x1f980 || fclose(stream) != 0 || close(channel[1]) != 0)
+        _Exit(142);
+
+    if (setlocale(LC_CTYPE, "C") == NULL ||
+        sscanf("\xe9", "%lc", result) != 1 || result[0] != 0xe9 ||
+        swscanf(L"\xe9", L"%c", output) != 1 || (unsigned char)output[0] != 0xe9)
+        _Exit(143);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -257,6 +321,7 @@ void _start(void) {
     check_utf8_streams();
     check_utf8_classes();
     check_utf8_printf();
+    check_utf8_scanf();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }

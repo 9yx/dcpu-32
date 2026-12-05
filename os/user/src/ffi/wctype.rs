@@ -73,6 +73,10 @@ classes! {
     xdigit => iswxdigit, iswxdigit_l, isxdigit, _mask => false;
 }
 
+pub(super) fn utf8_whitespace(wc: i32) -> bool {
+    isspace(wc as Wint, true) != 0
+}
+
 /// # Safety
 /// A non-null property must point to a readable NUL-terminated string.
 #[no_mangle]

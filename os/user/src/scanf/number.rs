@@ -8,7 +8,7 @@ pub(super) struct Field<'a, T, F, S> {
     pub remaining: usize,
 }
 
-impl<T: Copy + Into<i32>, F: FnMut() -> Result<Option<T>, u32>, S: Scratch<T>> Field<'_, T, F, S> {
+impl<T: Copy + Default + Into<i32>, F: FnMut() -> Result<Option<T>, u32>, S: Scratch<T>> Field<'_, T, F, S> {
     fn take(&mut self, accept: impl FnOnce(T) -> bool) -> Result<bool, u32> {
         if self.remaining == 0 {
             return Ok(false);

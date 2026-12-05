@@ -54,14 +54,18 @@ impl Stream {
     }
 
     pub(crate) fn push_back_bytes(&mut self, bytes: &[u8]) -> bool {
-        if self.direction == Direction::Writing || self.pushed != 0 || bytes.len() > self.pushback.len() {
+        self.pushed == 0 && self.restore_read(bytes)
+    }
+
+    pub(crate) fn restore_read(&mut self, bytes: &[u8]) -> bool {
+        if self.direction == Direction::Writing || bytes.len() > self.pushback.len() - self.pushed {
             return false;
         }
         self.direction = Direction::Reading;
-        for (slot, &byte) in self.pushback.iter_mut().zip(bytes.iter().rev()) {
+        for (slot, &byte) in self.pushback[self.pushed..].iter_mut().zip(bytes.iter().rev()) {
             *slot = byte;
         }
-        self.pushed = bytes.len();
+        self.pushed += bytes.len();
         self.eof = false;
         true
     }
