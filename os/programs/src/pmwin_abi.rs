@@ -80,6 +80,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_clipboard_owner: window::set_clipboard_owner,
     query_clipboard_owner: window::query_clipboard_owner,
     empty_clipboard: clipboard::empty_clipboard,
+    set_clipboard_viewer: clipboard::set_viewer,
+    query_clipboard_viewer: window::query_clipboard_viewer,
 };
 
 fn device_rect(rect: RectL) -> Rect {

@@ -303,4 +303,6 @@ pub struct QueueApi {
     pub set_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_clipboard_owner: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub empty_clipboard: extern "C" fn(&mut Thread<'_>, u32) -> u32,
+    pub set_clipboard_viewer: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
 }

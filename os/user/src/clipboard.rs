@@ -20,13 +20,22 @@ pub(crate) const WM_CHANGECBCHAIN: u32 = 0x030d;
 pub(crate) const WM_HSCROLLCLIPBOARD: u32 = 0x030e;
 
 pub(crate) struct ClipboardViewers {
+    pm: Option<ClipboardOwner>,
     entries: [Option<ClipboardOwner>; MAX_WINDOWS],
     len: usize,
 }
 
 impl ClipboardViewers {
     pub(crate) const fn new() -> Self {
-        Self { entries: [None; MAX_WINDOWS], len: 0 }
+        Self { pm: None, entries: [None; MAX_WINDOWS], len: 0 }
+    }
+
+    pub(crate) fn pm_viewer(&self) -> Option<ClipboardOwner> {
+        self.pm
+    }
+
+    pub(crate) fn set_pm_viewer(&mut self, viewer: Option<ClipboardOwner>) {
+        self.pm = viewer;
     }
 
     pub(crate) fn head(&self) -> Option<ClipboardOwner> {
@@ -98,6 +107,7 @@ impl ClipboardViewers {
         &mut self, remove: impl Fn(ClipboardOwner) -> bool,
         mut notify: impl FnMut(ClipboardOwner, u32, u32),
     ) {
+        if self.pm.is_some_and(&remove) { self.pm = None; }
         let mut len = 0;
         let mut removed = None;
         for index in 0..self.len {

@@ -4,7 +4,7 @@ use dcpu32_user::{
 };
 use dcpu32_win_user::pmwin::{QueueLease, Thread};
 
-use super::{await_send, dispatch_sent, owner, queue_reply, window::queue_descriptor, wire, write_record};
+use super::{await_send, dispatch_sent, owner, queue_reply, window::{queue_descriptor, session_window}, wire, write_record};
 
 fn request(command: ClipboardCommand, value: u32) -> [u8; 5] {
     let [a, b, c, d] = value.to_le_bytes();
@@ -67,7 +67,18 @@ pub(super) extern "C" fn open_clipboard(thread: &mut Thread<'_>, _anchor: u32) -
 
 pub(super) extern "C" fn close_clipboard(thread: &mut Thread<'_>, _anchor: u32) -> u32 {
     let Some(lease) = owner().and_then(|owner| thread.take_clipboard(owner)) else { return 1; };
-    u32::from(write_record(lease.descriptor, &[ClipboardCommand::ClosePm as u8]).is_ok())
+    let [a, b, c, d] = lease.handle.to_le_bytes();
+    let call = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC).ok();
+    let armed = call.is_some_and(|fd| write_record(fd, &[a, b, c, d, wire::CLIPBOARD_CLOSE_ARM]).is_ok());
+    let closed = write_record(lease.descriptor, &[ClipboardCommand::ClosePm as u8]).is_ok();
+    if let Some(fd) = call {
+        if armed && closed {
+            let queue = queue_descriptor(thread);
+            let _ = await_send(thread, queue, fd);
+        }
+        let _ = close(fd);
+    }
+    u32::from(closed)
 }
 
 pub(super) extern "C" fn enum_formats(thread: &Thread<'_>, _anchor: u32, last: u16) -> u16 {
@@ -98,4 +109,14 @@ pub(super) extern "C" fn empty_clipboard(thread: &mut Thread<'_>, anchor: u32) -
     let emptied = empty_with_lease(thread, handle).is_ok();
     let closed = !temporary || close_clipboard(thread, anchor) != 0;
     u32::from(emptied && closed)
+}
+
+pub(super) extern "C" fn set_viewer(thread: &mut Thread<'_>, _anchor: u32, hwnd: u32) -> u32 {
+    let queue = queue_descriptor(thread);
+    let source = queue.map_or(0, |(handle, _)| handle);
+    let request = wire::window_relation(wire::SET_CLIPBOARD_VIEWER, session_window(hwnd), source);
+    let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let result = write_record(call, &request).and_then(|()| await_send(thread, queue, call));
+    let _ = close(call);
+    u32::from(result.is_ok())
 }

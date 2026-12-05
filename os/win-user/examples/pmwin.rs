@@ -523,3 +523,15 @@ pub extern "C" fn WINSETCLIPBRDOWNER(thread: &Thread<'_>, anchor: u32, hwnd: u32
 pub extern "C" fn WINQUERYCLIPBRDOWNER(thread: &Thread<'_>, anchor: u32, lock: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_owner)(thread, anchor, lock) }
 }
+
+#[link_section = ".text.os2.120"]
+#[no_mangle]
+pub extern "C" fn WINSETCLIPBRDVIEWER(thread: &mut Thread<'_>, anchor: u32, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_clipboard_viewer)(thread, anchor, hwnd) }
+}
+
+#[link_section = ".text.os2.121"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCLIPBRDVIEWER(thread: &Thread<'_>, anchor: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_clipboard_viewer)(thread, anchor, lock) }
+}

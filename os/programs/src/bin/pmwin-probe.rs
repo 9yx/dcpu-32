@@ -39,6 +39,7 @@ static FOCUS_QUERY: AtomicUsize = AtomicUsize::new(0);
 static FOCUS_TRACE: AtomicU32 = AtomicU32::new(0);
 static FOCUS_PEER: AtomicU32 = AtomicU32::new(0);
 static CLIPBOARD_TRACE: AtomicU32 = AtomicU32::new(0);
+static VIEWER_TRACE: AtomicU32 = AtomicU32::new(0);
 static LOCK_TEST_WINDOW: AtomicU32 = AtomicU32::new(0);
 static LOCK_DESTROY_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 
@@ -92,6 +93,10 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             FOCUS_PEER.store(first as u32, Relaxed);
             FOCUS_TRACE.store((FOCUS_TRACE.load(Relaxed) << 4) | marker, Release);
+            0
+        }
+        0x0067 => {
+            if first == 0 && second == 0 { VIEWER_TRACE.fetch_add(1, Relaxed); }
             0
         }
         0x0061 | 0x0062 => {
@@ -148,6 +153,32 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
 }
 
 type QueryClipboardOwner = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+
+fn check_clipboard_viewer(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    anchor: u32, hwnd: u32,
+) -> Result<QueryClipboardOwner, u32> {
+    let set: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(120, b"WINSETCLIPBRDVIEWER")?) };
+    let query: QueryClipboardOwner =
+        unsafe { core::mem::transmute(entry(121, b"WINQUERYCLIPBRDVIEWER")?) };
+    let empty: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(113, b"WINEMPTYCLIPBRD")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    VIEWER_TRACE.store(0, Relaxed);
+    if query(thread, anchor, 0) != 0 || set(thread, anchor, hwnd) != 1
+        || VIEWER_TRACE.load(Relaxed) != 1 || set(thread, anchor, hwnd) != 1
+        || VIEWER_TRACE.load(Relaxed) != 2 || query(thread, anchor, 1) != hwnd
+        || count(thread, hwnd) != 1 || lock(thread, hwnd, 0) != hwnd
+        || empty(thread, anchor) != 1 || VIEWER_TRACE.load(Relaxed) != 3
+        || set(thread, anchor, 0) != 1 || query(thread, anchor, 0) != 0
+        || set(thread, anchor, hwnd) != 1 || VIEWER_TRACE.load(Relaxed) != 4
+    {
+        return Err(line!());
+    }
+    Ok(query)
+}
 
 fn check_clipboard_owner(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
@@ -422,6 +453,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(rejected != 0 && post_window(&mut thread, rejected, 0x481, 8, 9) == 0);
     expect!(TRACE.load(Relaxed) == 0x12121);
 
+    let query_clipboard_viewer = check_clipboard_viewer(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_owner = check_clipboard_owner(&entry, &mut thread, anchor, hwnd)?;
 
     let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
@@ -454,6 +486,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     TRACE.store(0, Relaxed);
     expect!(destroy_window(&mut thread, parent) == 1 && TRACE.load(Relaxed) == 0x45);
     expect!(query_clipboard_owner(&thread, 0, 0) == 0 && CLIPBOARD_TRACE.load(Relaxed) == 0x21);
+    expect!(query_clipboard_viewer(&thread, anchor, 0) == 0);
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 0);
     expect!(post_window(&mut thread, hwnd, 0x481, 3, 4) == 0);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);

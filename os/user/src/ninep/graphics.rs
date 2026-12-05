@@ -1088,6 +1088,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
+    fn pm_clipboard_window(&self, window: u32) -> Result<Option<ClipboardOwner>, u32> {
+        match window {
+            0 => Ok(None),
+            1 | pm_queue::HWND_OBJECT => Ok(Some(ClipboardOwner { process: 0, window })),
+            _ => {
+                if Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) { return Err(EBUSY); }
+                let target = self.windows.pm_queue(window).ok_or(ENOENT)?;
+                let process = self.pm_queues.bound_process(target)?;
+                Ok(Some(ClipboardOwner { process, window }))
+            }
+        }
+    }
+
     fn pm_atom_request(&mut self, queue: u32, header: &[u8; 12], name: &[u8]) -> Result<usize, u32> {
         use pm_queue::*;
 
@@ -1265,20 +1278,17 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_reply(queue, hwnd);
                     return Ok(record.len());
                 }
+                if operation == pm_queue::QUERY_CLIPBOARD_VIEWER && window == 0 && u32::from_le_bytes(range) <= 1 {
+                    let process = self.pm_queues.query_process(queue)?;
+                    self.clipboard.as_ref().ok_or(ENOENT)?;
+                    let hwnd = self.viewers.chain.pm_viewer().map_or(0, |viewer| viewer.window);
+                    if hwnd != 0 && range[0] != 0 { self.lock_pm_window(process, hwnd, true)?; }
+                    self.pm_queues.set_reply(queue, hwnd);
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::SET_CLIPBOARD_OWNER && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
-                    let owner = match window {
-                        0 => None,
-                        1 | pm_queue::HWND_OBJECT => Some(ClipboardOwner { process: 0, window }),
-                        _ => {
-                            if Self::pm_destruction_pending(&self.pm_queues, &self.windows, window) {
-                                return Err(EBUSY);
-                            }
-                            let target = self.windows.pm_queue(window).ok_or(ENOENT)?;
-                            let process = self.pm_queues.bound_process(target)?;
-                            Some(ClipboardOwner { process, window })
-                        }
-                    };
+                    let owner = self.pm_clipboard_window(window)?;
                     self.clipboard.as_mut().ok_or(ENOENT)?.set_pm_owner(owner)?;
                     self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
@@ -1522,6 +1532,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn reap_pm_window_resources(&mut self) {
+        if self.viewers.chain.pm_viewer().is_some_and(|viewer| !self.windows.pm_exists(viewer.window)) {
+            self.viewers.chain.set_pm_viewer(None);
+        }
         let removed_owner = self.clipboard.as_ref().and_then(ClipboardControl::owner).filter(|owner| {
             owner.window & PM_HWND != 0 && !self.windows.pm_exists(owner.window)
         });
@@ -1568,13 +1581,44 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             process: viewer.process, window: viewer.window, id: WM_DRAWCLIPBOARD, wparam: owner, lparam: 0,
         });
         if !self.calls.clipboard_closed(lease, message) && dirty {
-            self.enqueue_clipboard_draw(owner);
+            self.enqueue_win_clipboard_draw(owner);
+        }
+        let pm = dirty.then(|| self.pm_clipboard_draw()).flatten();
+        if !self.calls.pm_clipboard_closed(lease, pm) && dirty {
+            self.enqueue_pm_clipboard_draw(pm);
+        }
+    }
+
+    fn pm_clipboard_draw(&self) -> Option<(u32, SessionMessage)> {
+        let viewer = self.viewers.chain.pm_viewer()?;
+        let queue = self.windows.pm_queue(viewer.window)?;
+        Some((queue, Self::pm_clipboard_draw_message(viewer)))
+    }
+
+    fn pm_clipboard_draw_message(viewer: ClipboardOwner) -> SessionMessage {
+        SessionMessage {
+            process: viewer.process, window: viewer.window, id: u32::from(pm_queue::WM_DRAWCLIPBOARD),
+            wparam: 0, lparam: 0,
         }
     }
 
     fn enqueue_clipboard_draw(&mut self, owner: u32) {
+        self.enqueue_win_clipboard_draw(owner);
+        self.enqueue_pm_clipboard_draw(self.pm_clipboard_draw());
+    }
+
+    fn enqueue_win_clipboard_draw(&mut self, owner: u32) {
         if let (Some(viewer), Ok(stamp)) = (self.viewers.chain.head(), self.message_stamp()) {
             self.events.draw_clipboard(viewer, owner, stamp);
+        }
+    }
+
+    fn enqueue_pm_clipboard_draw(&mut self, target: Option<(u32, SessionMessage)>) {
+        if let (Some((queue, message)), Ok(stamp)) = (target, self.message_stamp()) {
+            let record = pm_queue::post(queue, pm_queue::WM_DRAWCLIPBOARD, 0, 0);
+            let [x, y] = stamp.position;
+            let _ = self.pm_queues.post(&record, Some((queue, message.window)),
+                (stamp.time_us / 1_000) as u32, x, self.pointer_clip.bottom - 1 - y);
         }
     }
 
@@ -2902,7 +2946,27 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     let lease = u32::from_le_bytes(request[..4].try_into().unwrap());
                     let thread = self.clipboard.as_ref().ok_or(ENOENT)?.pm_thread(process, lease)?;
                     let source = self.pm_queues.bound_handle(process, thread).unwrap_or_default();
+                    if request[4] == pm_queue::CLIPBOARD_CLOSE_ARM && offset == 0 {
+                        self.calls.arm_pm_clipboard_close(slot, lease, source)?;
+                        return Ok(request.len());
+                    }
                     return self.empty_clipboard(slot, process, offset, request, Some(source));
+                }
+                if let Ok(request) = <&[u8; 12]>::try_from(bytes) {
+                    let [source, verb, window] = request.as_chunks::<4>().0 else { unreachable!() };
+                    if offset != 0 || u32::from_le_bytes(*verb) != pm_queue::SET_CLIPBOARD_VIEWER { return Err(EINVAL); }
+                    self.clipboard.as_ref().ok_or(ENOENT)?;
+                    let (process, _) = self.calls.sender(slot)?;
+                    let source = u32::from_le_bytes(*source);
+                    if source != 0 && self.pm_queues.owner_for_window_request(source)? != process { return Err(EPERM); }
+                    let viewer = self.pm_clipboard_window(u32::from_le_bytes(*window))?;
+                    if let Some((viewer, target)) = viewer.and_then(|viewer| self.windows.pm_queue(viewer.window).map(|target| (viewer, target))) {
+                        self.calls.initiate_pm(slot, source, target, Self::pm_clipboard_draw_message(viewer))?;
+                    } else {
+                        self.calls.notify(slot, None, 0)?;
+                    }
+                    self.viewers.chain.set_pm_viewer(viewer);
+                    return Ok(request.len());
                 }
                 let [source, id, first, second, window] = bytes.as_chunks::<4>().0 else { return Err(EINVAL); };
                 if bytes.len() != pm_queue::SEND_BYTES { return Err(EINVAL); }

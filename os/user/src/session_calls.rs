@@ -339,6 +339,13 @@ impl<'a> SessionCalls<'a> {
         self.begin(slot, SessionMessage::EMPTY.into(), State::ArmedClipboard(lease))
     }
 
+    pub(crate) fn arm_pm_clipboard_close(&mut self, slot: u8, lease: u32, source: u32) -> Result<(), u32> {
+        self.arm_clipboard_close(slot, lease)?;
+        self.senders[usize::from(slot)].as_mut().unwrap().invocation.as_mut().unwrap().pm =
+            Some(PmRoute { source, target: 0 });
+        Ok(())
+    }
+
     fn begin(&mut self, slot: u8, message: CallMessage, state: State) -> Result<(), u32> {
         let sender = self.senders[usize::from(slot)].as_mut().ok_or(EBADF)?;
         if sender.invocation.is_some() {
@@ -396,9 +403,23 @@ impl<'a> SessionCalls<'a> {
         }
     }
 
+    pub(crate) fn pm_clipboard_closed(&mut self, lease: u32, viewer: Option<(u32, SessionMessage)>) -> bool {
+        let call = self.senders.iter_mut().flatten().filter_map(|sender| sender.invocation.as_mut())
+            .find(|call| call.pm.is_some() && matches!(call.state, State::ArmedClipboard(id) if id == lease));
+        let Some(call) = call else { return false; };
+        if let Some((target, message)) = viewer {
+            call.pm.as_mut().unwrap().target = target;
+            call.message = message.into();
+            call.state = State::Pending;
+        } else {
+            call.state = State::Answered(0, 0);
+        }
+        true
+    }
+
     pub(crate) fn clipboard_closed(&mut self, lease: u32, message: Option<SessionMessage>) -> bool {
         let Some(sender) = self.senders.iter_mut().flatten().find(|sender| {
-            sender.invocation.is_some_and(|call| matches!(call.state, State::ArmedClipboard(id) if id == lease))
+            sender.invocation.is_some_and(|call| call.pm.is_none() && matches!(call.state, State::ArmedClipboard(id) if id == lease))
         }) else {
             return false;
         };

@@ -113,7 +113,7 @@ fn window_query<const N: usize>(thread: &Thread<'_>, request: &[u8]) -> Option<[
     result
 }
 
-fn session_window(hwnd: u32) -> u32 {
+pub(super) fn session_window(hwnd: u32) -> u32 {
     match hwnd {
         DESKTOP_WINDOW => HWND_DESKTOP,
         OBJECT_WINDOW => HWND_OBJECT,
@@ -587,6 +587,11 @@ pub(super) extern "C" fn set_clipboard_owner(thread: &Thread<'_>, _anchor: u32, 
 
 pub(super) extern "C" fn query_clipboard_owner(thread: &Thread<'_>, _anchor: u32, lock: u32) -> u32 {
     let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_CLIPBOARD_OWNER, 0);
+    public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
+}
+
+pub(super) extern "C" fn query_clipboard_viewer(thread: &Thread<'_>, _anchor: u32, lock: u32) -> u32 {
+    let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_CLIPBOARD_VIEWER, 0);
     public_window(window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default())
 }
 
