@@ -158,11 +158,25 @@ fn prepare_exec(caller: u32, image: &[u8], args: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
+pub const IMAGE_SCRATCH_BYTES: usize = 512 * 1024;
+
+fn stage_exec(size: usize, load: &mut dyn FnMut(&mut [u8]) -> Result<(), u32>) -> Result<(), u32> {
+    use dcpu32_user::vm::{mmap, munmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+
+    let staging = unsafe {
+        mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    }?;
+    // The mapping is private to the service and the loader runs synchronously.
+    let result = load(unsafe { core::slice::from_raw_parts_mut(staging, size) });
+    result.and(unsafe { munmap(staging, size) })
+}
+
 pub const fn service<'a, D: BlockDevice>(
     disk: D,
     scratch: &'a mut [u8],
 ) -> Server<'a, D> {
     Server::with_process_ops(disk, fork_caller, prepare_exec, scratch)
+        .with_exec_staging(stage_exec)
         .with_buffer_copy(copy_to_caller)
         .with_input_copy(copy_from_caller)
         .with_vector_offset(dcpu32_user::uio::caller_vector_offset)

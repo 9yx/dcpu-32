@@ -1,13 +1,12 @@
 #![no_std]
 #![no_main]
 
-use dcpu32_os_abi::EXEC_IMAGE_MAX;
 use dcpu32_user::{archive::NoDisk, exchange_archive, ninep::{ArchiveFrame, ArchiveMount}, server::Server};
 
 #[path = "platform/posix.rs"]
 mod posix;
 
-static mut SCRATCH: [u8; EXEC_IMAGE_MAX] = [0; EXEC_IMAGE_MAX];
+static mut SCRATCH: [u8; posix::IMAGE_SCRATCH_BYTES] = [0; posix::IMAGE_SCRATCH_BYTES];
 static mut FRAME: ArchiveFrame = ArchiveFrame::ZERO;
 static mut ARCHIVE: ArchiveMount<'static> = ArchiveMount::new(
     unsafe { &mut (*core::ptr::addr_of_mut!(FRAME)).0.bytes },

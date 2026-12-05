@@ -6,7 +6,7 @@ use crate::{
     stat::{Stat, S_IFMT, S_IFREG},
     E2BIG, EACCES, EINVAL, ENOMEM,
 };
-use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX, EXEC_IMAGE_MAX};
+use dcpu32_os_abi::{exec_argument_bytes, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
 
 #[cfg(target_arch = "dcpu32")]
 mod search;
@@ -150,9 +150,6 @@ impl ExecTransfer {
         let file = found.existing()?;
         let stat = fs.stat(file)?;
         executable_access(stat, credentials)?;
-        if stat.st_size > EXEC_IMAGE_MAX as i64 {
-            return Err(ENOMEM);
-        }
         let held=fs.pin_executable(file,found.remote_object())?;
         fs.proc_opened(&found,held);
         self.file=Some(held);
@@ -167,7 +164,8 @@ impl ExecTransfer {
         fs: &mut FileSystem<'_, D>,
         credentials: &Credentials,
         image: &mut [u8],
-        prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
+        stage: ExecStaging,
+        prepare: impl FnMut(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<Option<FileAccess>, u32> {
         let file = self.file.ok_or(EINVAL)?;
         if offset != self.received || chunk.len() > self.size - self.received {
@@ -179,13 +177,13 @@ impl ExecTransfer {
         if end != self.size {
             return Ok(None);
         }
-        Self::prepare_image(file, &self.bytes[..end], fs, credentials, image, prepare)
+        Self::prepare_image(file, &self.bytes[..end], fs, credentials, image, stage, prepare)
             .map(Some)
     }
 
     pub(crate) fn prepare_image<D: BlockDevice>(
         file: Node, args: &[u8], fs: &mut FileSystem<'_, D>, credentials: &Credentials,
-        image: &mut [u8], prepare: impl FnOnce(&[u8], &[u8]) -> Result<(), u32>,
+        image: &mut [u8], stage: ExecStaging, mut prepare: impl FnMut(&[u8], &[u8]) -> Result<(), u32>,
     ) -> Result<FileAccess, u32> {
         let argc = u16::from_le_bytes([args[0], args[1]]) as usize;
         let envc = u16::from_le_bytes([args[2], args[3]]) as usize;
@@ -201,12 +199,23 @@ impl ExecTransfer {
         let stat = fs.stat(file)?;
         let mut identity = executable_access(stat, credentials)?;
         identity.mode = fs.exec_mode(file, identity.mode)?;
-        let elf = image.get_mut(..stat.st_size as usize).ok_or(ENOMEM)?;
-        fs.read_image(file, elf)?;
-        prepare(elf, args)?;
+        let size = usize::try_from(stat.st_size).map_err(|_| ENOMEM)?;
+        let mut load = |buffer: &mut [u8]| {
+            let elf = buffer.get_mut(..size).ok_or(ENOMEM)?;
+            fs.read_image(file, elf)?;
+            prepare(elf, args)
+        };
+        if let Some(elf) = image.get_mut(..size) {
+            load(elf)?;
+        } else {
+            stage(size, &mut load)?;
+        }
         Ok(identity)
     }
 }
+
+/// Run the loader once with temporary writable storage of at least the requested size.
+pub type ExecStaging = fn(usize, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>) -> Result<(), u32>;
 
 #[cfg(test)]
 mod tests {

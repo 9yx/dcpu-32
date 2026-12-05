@@ -4,7 +4,7 @@ use crate::{
     credentials::{Credentials, FileAccess, EXECUTE},
     descriptors::{Descriptors, FifoOpenWait, FileDescription, OpenFile, OpenFiles},
     dirent::{DIRENT_BYTES, DT_FORCE_TYPE, LEGACY_DIRENT_BYTES},
-    exec::ExecTransfer,
+    exec::{ExecStaging, ExecTransfer},
     filesystem::{FileSystem, Node, RemoteObject, SpecialFile},
     pathname::{self, AbsolutePath, FinalLink, Pathname, SearchBase, WorkingDirectory},
     pipe::End,
@@ -242,6 +242,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     files: OpenFiles,
     fork_caller: fn(u32, Message) -> Result<u32, u32>,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+    exec_staging: ExecStaging,
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
     borrow_shared: file_mapping::BorrowShared,
@@ -315,6 +316,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     ) -> Self {
         Self {
             exec_caller,
+            exec_staging: |_, _| Err(crate::ENOMEM),
             publish_mapping: |_, _, _| Err(ENOSYS),
             map_shared: |_, _, _| Err(ENOSYS),
             borrow_shared: |_, _, _, _| Err(ENOSYS),
@@ -377,6 +379,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             capability_check: |_, _, euid| euid == 0,
             may_exec_setid: |_, _, _| true,
         }
+    }
+
+    pub const fn with_exec_staging(mut self, stage: ExecStaging) -> Self {
+        self.exec_staging = stage;
+        self
     }
 
     pub const fn with_buffer_copy(mut self, copy: fn(u32, &[u8]) -> Result<(), u32>) -> Self {
@@ -1333,6 +1340,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             file_wait: &mut transfer.file_wait,
             process_pins,
             exec_caller: self.exec_caller,
+            exec_staging: self.exec_staging,
             copy_caller: self.copy_caller,
             copy_input: self.copy_input,
             writable_mapping_leases: self.writable_mapping_leases,
@@ -2100,6 +2108,7 @@ struct Request<'a, 'ram, D: BlockDevice> {
     file_wait: &'a mut Option<file_transfer::Pending>,
     process_pins: u32,
     exec_caller: fn(u32, &[u8], &[u8]) -> Result<(), u32>,
+    exec_staging: ExecStaging,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     writable_mapping_leases: fn(u64) -> Result<u64, u32>,
@@ -2575,7 +2584,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
 
     fn chunk(&mut self, caller: u32, op: u32, offset: usize, bytes: &[u8]) -> Result<u32, u32> {
         if op == EXEC_ARGS {
-            let prepared = self.exec.append(offset, bytes, self.fs, self.credentials, self.scratch, |elf, args| {
+            let prepared = self.exec.append(offset, bytes, self.fs, self.credentials, self.scratch, self.exec_staging, |elf, args| {
                 (self.exec_caller)(caller, elf, args)
             })?;
             if let Some(file) = prepared {
@@ -2654,7 +2663,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             (self.copy_input)(caller, chunk)?;
         }
         let identity = ExecTransfer::prepare_image(
-            file, args, self.fs, self.credentials, self.scratch,
+            file, args, self.fs, self.credentials, self.scratch, self.exec_staging,
             |elf, args| (self.exec_caller)(caller, elf, args),
         )?;
         self.commit_exec(caller, identity, Some(file));

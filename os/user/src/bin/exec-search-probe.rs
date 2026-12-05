@@ -47,7 +47,7 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
             Some(b"large") => {
                 const DATA: usize = 0x800000;
                 let size = unsafe { ((DATA + 4) as *const u32).read_volatile() } as usize;
-                assert!((4096..=512 * 1024).contains(&size));
+                assert!((512 * 1024 + 1..=1024 * 1024).contains(&size));
                 let end = DATA + size;
                 for (address, expected) in [(DATA, 0x52), (end - 1, 0x9a), (end, 0), (end + 8191, 0)] {
                     assert_eq!(unsafe { (address as *const u8).read_volatile() }, expected);

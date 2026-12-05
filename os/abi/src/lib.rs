@@ -252,7 +252,6 @@ pub const ARG_MAX: usize = 5128;
 pub const EXEC_ARG_HEADER_BYTES: usize = 4;
 /// The transfer replaces the vector terminators with its header and omits pointers.
 pub const EXEC_ARG_MAX: usize = ARG_MAX - exec_argument_bytes(0, 0) + EXEC_ARG_HEADER_BYTES;
-pub const EXEC_IMAGE_MAX: usize = 512 * 1024;
 
 pub const fn exec_argument_bytes(text_bytes: usize, strings: usize) -> usize {
     text_bytes + (strings + 2) * core::mem::size_of::<u32>()

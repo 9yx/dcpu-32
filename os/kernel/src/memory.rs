@@ -7,7 +7,7 @@ mod frames;
 
 use crate::scheduler::{BufferCopy, BufferOperation, ExecImage, ExecRequest, VectorCopy};
 use core::{ptr, slice};
-use dcpu32_os_abi::{vm, ARCHIVE_FRAME_MAX, EXEC_ARG_MAX, EXEC_IMAGE_MAX, IO_GRANT_SPANS_MAX, RLIM_INFINITY};
+use dcpu32_os_abi::{vm, ARCHIVE_FRAME_MAX, EXEC_ARG_MAX, IO_GRANT_SPANS_MAX, RLIM_INFINITY};
 use frames::FramePool;
 
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -315,9 +315,6 @@ impl ForkMemory {
         base: usize,
         request: ExecRequest,
     ) -> Result<ExecImage, u32> {
-        if request.image_len as usize > EXEC_IMAGE_MAX {
-            return Err(ENOMEM);
-        }
         let mut arg_bytes = [0; EXEC_ARG_MAX];
         let args = arg_bytes
             .get_mut(..request.args_len as usize)
@@ -326,12 +323,19 @@ impl ForkMemory {
             base,
             limit: self.limit,
         };
-        // Only the boot POSIX service can submit EXEC_CALLER. Its root,
-        // tables and readable frames must all be in the boot image.
-        // No task runs while this source is being read.
-        let source = Ram { base, limit: self.lower };
-        source.validate_read(request.server_root, request.image, request.image_len)?;
-        source.copy_user(request.server_root, request.args, args)?;
+        // Only the boot POSIX service can submit EXEC_CALLER. No task runs
+        // while the image is copied. Arguments still come from boot RAM.
+        let boot = Ram { base, limit: self.lower };
+        boot.frame(request.server_root)?;
+        let source_limit = if (vm::START..vm::END).contains(&request.image) {
+            ram.validate_exec_staging(request.server_root, request.image, request.image_len, &self.frames)?;
+            self.limit
+        } else {
+            boot.validate_read(request.server_root, request.image, request.image_len)?;
+            self.lower
+        };
+        let source = Ram { base, limit: source_limit };
+        boot.copy_user(request.server_root, request.args, args)?;
         let root = self.frames.take()?;
         unsafe { ptr::write_bytes(ram.word(root), 0, ENTRIES as usize) };
         let result = exec::load(
@@ -792,6 +796,24 @@ impl Ram {
             }
             page += PAGE;
         }
+    }
+
+    fn validate_exec_staging(&self, root: u32, va: u32, len: u32, frames: &FramePool) -> Result<(), u32> {
+        let end = va.checked_add(len).filter(|&end| end <= vm::END).ok_or(EFAULT)?;
+        for page in ((va & FRAME)..end).step_by(PAGE as usize) {
+            let (table, index) = self.user_entry(root, page)?;
+            let pte = unsafe { self.word(table + index * 4).read() };
+            let frame = pte & FRAME;
+            if pte & !FRAME != 0x17
+                || !frames.allocated(frame)
+                || frames.shared_refs(frame) != 0
+                || frames.dma_page(frame)
+                || self.grant(frames.grant_table(table), index) != PageGrant::default()
+            {
+                return Err(EFAULT);
+            }
+        }
+        Ok(())
     }
 
     fn copy_user(&self, root: u32, mut va: u32, mut output: &mut [u8]) -> Result<(), u32> {
@@ -1278,5 +1300,33 @@ mod tests {
         assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));
         words[(2 * ENTRIES + 2) as usize] = 6 * PAGE | 0x19;
         assert_eq!(unsafe { memory.prepare_exec_in(base, req) }, Err(EFAULT));
+
+        let image = vm::START;
+        let index = (image >> 22) as usize;
+        let table = memory.frames.take().unwrap();
+        let frame = memory.frames.take().unwrap();
+        words[(table / 4) as usize..(table / 4 + ENTRIES) as usize].fill(0);
+        words[ENTRIES as usize + index] = table | 1;
+        words[(table / 4) as usize] = frame | 0x17;
+        write(frame, &file);
+        let staged = ExecRequest { image, ..req };
+        let loaded = unsafe { memory.prepare_exec_in(base, staged) }.unwrap();
+        assert_eq!(loaded.pc, first.pc);
+        unsafe { memory.release_process_in(base, loaded.root) };
+        let available = memory.frames.available();
+        memory.frames.set_shared(frame, true);
+        assert_eq!(unsafe { memory.prepare_exec_in(base, staged) }, Err(EFAULT));
+        memory.frames.set_shared(frame, false);
+        words[(table / 4) as usize] = frame | 0x13;
+        assert_eq!(unsafe { memory.prepare_exec_in(base, staged) }, Err(EFAULT));
+        words[(table / 4) as usize] = frame | 0x17;
+        let tags = memory.frames.allocate_grant_table(table);
+        words[(tags / 4) as usize..(tags / 4 + ENTRIES) as usize].fill(0);
+        ram.replace_grant(tags, 0, PageGrant::anonymous_alias(true));
+        assert_eq!(unsafe { memory.prepare_exec_in(base, staged) }, Err(EFAULT));
+        memory.frames.release_grant_table(table);
+        // A missing second page fails before allocating a destination.
+        assert_eq!(unsafe { memory.prepare_exec_in(base, ExecRequest { image_len: PAGE + 1, ..staged }) }, Err(EFAULT));
+        assert_eq!(memory.frames.available(), available);
     }
 }
