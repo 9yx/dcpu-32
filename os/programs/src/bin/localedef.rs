@@ -14,7 +14,7 @@ use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
     encoding::conversion::Converter,
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MESSAGE_RECORD_MAX, Messages, valid_name},
+    locale_data::{DIRECTORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, Messages, Numeric, valid_name},
     mkdir, read, stat, stat::{S_IFDIR, S_IFMT},
     regex::{Regex, Syntax},
 };
@@ -66,29 +66,51 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let [yes, no] = match source::parse(&data) {
-        Ok(patterns) => patterns,
+    let mut buffer = [0; RECORD_MAX];
+    let (category, record) = match source::parse(&data).and_then(|definition| compile(definition, converter, &mut buffer)) {
+        Ok(record) => record,
         Err(message) => {
             diagnostic(NAME, input_path, message);
             return 2;
         }
     };
-    let mut yes_bytes = [MaybeUninit::uninit(); MESSAGE_RECORD_MAX];
-    let mut no_bytes = [MaybeUninit::uninit(); MESSAGE_RECORD_MAX];
-    let (Some(yes), Some(no)) = (pattern(&yes, converter, &mut yes_bytes), pattern(&no, converter, &mut no_bytes)) else {
-        diagnostic(NAME, input_path, b"invalid or unrepresentable response expression");
-        return 2;
-    };
-    let mut record = [0; MESSAGE_RECORD_MAX];
-    let Some(record) = (Messages { yes, no }).write_record(&mut record) else {
-        diagnostic(NAME, input_path, b"message category exceeds the record size");
-        return 2;
-    };
-    if install(destination, record).is_err() {
+    if install(destination, category, record).is_err() {
         diagnostic(NAME, destination, b"cannot install locale category");
         return 2;
     }
     0
+}
+
+fn compile(
+    definition: source::Definition, converter: Converter, output: &mut [u8],
+) -> Result<(&'static [u8], &[u8]), &'static [u8]> {
+    match definition {
+        source::Definition::Messages(yes, no) => {
+            let mut yes_bytes = [MaybeUninit::uninit(); RECORD_MAX];
+            let mut no_bytes = [MaybeUninit::uninit(); RECORD_MAX];
+            let invalid = b"invalid or unrepresentable response expression".as_slice();
+            let yes = pattern(&yes, converter, &mut yes_bytes).ok_or(invalid)?;
+            let no = pattern(&no, converter, &mut no_bytes).ok_or(invalid)?;
+            let record = (Messages { yes, no }).write_record(output)
+                .ok_or(b"message category exceeds the record size".as_slice())?;
+            Ok((MESSAGE_CATEGORY, record))
+        }
+        source::Definition::Numeric(radix, thousands, grouping) => {
+            let invalid = b"invalid or unrepresentable numeric conventions".as_slice();
+            let mut scalars = core::str::from_utf8(&thousands).map_err(|_| invalid)?.chars();
+            let separator = scalars.next();
+            if scalars.next().is_some() {
+                return Err(invalid);
+            }
+            let mut radix_bytes = [MaybeUninit::uninit(); 5];
+            let mut thousands_bytes = [MaybeUninit::uninit(); 5];
+            let radix = encoded_string(&radix, converter, &mut radix_bytes).ok_or(invalid)?;
+            let thousands = encoded_string(&thousands, converter, &mut thousands_bytes).ok_or(invalid)?;
+            let grouping = CStr::from_bytes_with_nul(&grouping).map_err(|_| invalid)?;
+            let record = (Numeric { radix, thousands, grouping, separator }).write_record(output).ok_or(invalid)?;
+            Ok((NUMERIC_CATEGORY, record))
+        }
+    }
 }
 
 fn usage() -> i32 {
@@ -117,6 +139,10 @@ fn read_source(fd: i32) -> Result<Vec<u8>, u32> {
 
 fn pattern<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>]) -> Option<&'a CStr> {
     Regex::compile(utf8, Syntax::Extended { minimal: false }).ok()?;
+    encoded_string(utf8, converter, output)
+}
+
+fn encoded_string<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u8>]) -> Option<&'a CStr> {
     let used = {
         let limit = output.len().checked_sub(1)?;
         let result = converter.convert(utf8, &mut output[..limit]);
@@ -131,7 +157,7 @@ fn pattern<'a>(utf8: &[u8], converter: Converter, output: &'a mut [MaybeUninit<u
     CStr::from_bytes_with_nul(bytes).ok()
 }
 
-fn install(destination: &[u8], record: &[u8]) -> Result<(), u32> {
+fn install(destination: &[u8], category: &[u8], record: &[u8]) -> Result<(), u32> {
     let mut path = Vec::new();
     if !destination.contains(&b'/') {
         if !valid_name(destination) || matches!(destination, b"C" | b"POSIX") {
@@ -140,7 +166,7 @@ fn install(destination: &[u8], record: &[u8]) -> Result<(), u32> {
         path.extend_from_slice(DIRECTORY);
         path.push(b'/');
     }
-    if path.len() + destination.len() + MESSAGE_CATEGORY.len() + 1 >= PATH_MAX {
+    if path.len() + destination.len() + category.len() + 1 >= PATH_MAX {
         return Err(dcpu32_user::ENAMETOOLONG);
     }
     path.extend_from_slice(destination);
@@ -153,7 +179,7 @@ fn install(destination: &[u8], record: &[u8]) -> Result<(), u32> {
     if !path.ends_with(b"/") {
         path.push(b'/');
     }
-    path.extend_from_slice(MESSAGE_CATEGORY);
+    path.extend_from_slice(category);
     let mode = stat(&path).ok().map(|file| file.st_mode & 0o777);
     atomic_file::publish(&path, mode, record, b".localedef.XXXXXX")
 }

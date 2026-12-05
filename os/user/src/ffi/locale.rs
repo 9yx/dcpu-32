@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
 use crate::encoding::Charmap;
 use crate::locale_data::{self, Messages};
@@ -33,6 +33,7 @@ pub struct Locale {
     categories: [Builtin; LC_MESSAGES as usize],
     messages: MessageName,
     message_patterns: Messages<'static>,
+    numeric: Option<(MessageName, &'static installed::NumericProfile)>,
     composite: [u8; COMPOSITE_CAPACITY],
 }
 
@@ -157,11 +158,11 @@ const POSIX_CONVENTIONS: Lconv = Lconv {
     int_n_sign_posn: c_char::MAX,
 };
 
-const fn russian_numeric(conventions: Lconv) -> Lconv {
+const fn numeric_conventions(number: &NumericLocale, conventions: Lconv) -> Lconv {
     Lconv {
-        decimal_point: RUSSIAN_NUMERIC.radix.as_ptr().cast_mut(),
-        thousands_sep: RUSSIAN_NUMERIC.thousands.as_ptr().cast_mut(),
-        grouping: RUSSIAN_NUMERIC.grouping.as_ptr().cast_mut(),
+        decimal_point: number.radix.as_ptr().cast_mut(),
+        thousands_sep: number.thousands.as_ptr().cast_mut(),
+        grouping: number.grouping.as_ptr().cast_mut(),
         ..conventions
     }
 }
@@ -191,9 +192,9 @@ const RUSSIAN_MONEY_CONVENTIONS: Lconv = Lconv {
 };
 
 static mut CONVENTIONS: Lconv = POSIX_CONVENTIONS;
-static mut RUSSIAN_NUMERIC_CONVENTIONS: Lconv = russian_numeric(POSIX_CONVENTIONS);
+static mut RUSSIAN_NUMERIC_CONVENTIONS: Lconv = numeric_conventions(&RUSSIAN_NUMERIC, POSIX_CONVENTIONS);
 static mut RUSSIAN_MONETARY_CONVENTIONS: Lconv = RUSSIAN_MONEY_CONVENTIONS;
-static mut RUSSIAN_NUMERIC_AND_MONETARY_CONVENTIONS: Lconv = russian_numeric(RUSSIAN_MONEY_CONVENTIONS);
+static mut RUSSIAN_NUMERIC_AND_MONETARY_CONVENTIONS: Lconv = numeric_conventions(&RUSSIAN_NUMERIC, RUSSIAN_MONEY_CONVENTIONS);
 
 fn category_mask(category: c_int) -> Option<c_int> {
     match category {
@@ -204,7 +205,7 @@ fn category_mask(category: c_int) -> Option<c_int> {
 }
 
 const MESSAGE_LIMIT: usize = locale_data::NAME_CAPACITY;
-const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + MESSAGE_LIMIT;
+const COMPOSITE_CAPACITY: usize = 6 * (12 + 16 + 2) + 2 * MESSAGE_LIMIT;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -242,7 +243,7 @@ static LOCALE_LOCK: Mutex = Mutex::new();
 static mut GLOBAL: Locale = Locale::POSIX;
 static GLOBAL_CHARMAP: AtomicU8 = AtomicU8::new(Charmap::Latin1 as u8);
 static GLOBAL_RUSSIAN_TIME: AtomicBool = AtomicBool::new(false);
-static GLOBAL_RUSSIAN_NUMERIC: AtomicBool = AtomicBool::new(false);
+static GLOBAL_NUMERIC: AtomicPtr<NumericLocale> = AtomicPtr::new(ptr::addr_of!(POSIX_NUMERIC).cast_mut());
 static GLOBAL_RUSSIAN_MONETARY: AtomicBool = AtomicBool::new(false);
 static GLOBAL_RUSSIAN_COLLATION: AtomicBool = AtomicBool::new(false);
 
@@ -251,6 +252,7 @@ impl Locale {
         categories: [Builtin::Posix; LC_MESSAGES as usize],
         messages: MessageName::C,
         message_patterns: Messages::POSIX,
+        numeric: None,
         composite: [0; COMPOSITE_CAPACITY],
     };
 
@@ -258,7 +260,7 @@ impl Locale {
         match category {
             category if category == LC_ALL as usize => {
                 let first = self.categories[0].name();
-                if self.categories.iter().all(|category| category.name() == first)
+                if (0..self.categories.len()).all(|index| self.name(index) == first)
                     && self.messages.bytes() == first.to_bytes()
                 {
                     first
@@ -269,6 +271,10 @@ impl Locale {
             category if category == LC_MESSAGES as usize => {
                 CStr::from_bytes_until_nul(&self.messages.bytes).unwrap()
             }
+            category if category == LC_NUMERIC as usize => self.numeric.as_ref()
+                .map_or_else(|| self.categories[category].name(), |(name, _)| {
+                    CStr::from_bytes_until_nul(&name.bytes).unwrap()
+                }),
             category => self.categories[category].name(),
         }
     }
@@ -280,10 +286,28 @@ impl Locale {
             self.messages = name;
         } else if index == LC_CTYPE as usize {
             self.categories[index] = Builtin::named_ctype(name).ok_or(ENOENT)?;
+        } else if index == LC_NUMERIC as usize {
+            if let Some(builtin) = Builtin::named(name) {
+                self.categories[index] = builtin;
+                self.numeric = None;
+            } else {
+                let name = MessageName::new(name).ok_or(ENOENT)?;
+                self.numeric = Some((name, installed::numeric(name.bytes())?));
+            }
         } else {
             self.categories[index] = Builtin::named(name).ok_or(ENOENT)?;
         }
         Ok(())
+    }
+
+    fn numeric(&self) -> &'static NumericLocale {
+        if let Some((_, profile)) = self.numeric {
+            &profile.data
+        } else if matches!(self.categories[LC_NUMERIC as usize], Builtin::Russian) {
+            &RUSSIAN_NUMERIC
+        } else {
+            &POSIX_NUMERIC
+        }
     }
 
     fn summarize(&mut self) {
@@ -392,12 +416,11 @@ pub fn time_locale() -> &'static TimeLocale {
 }
 
 pub(super) unsafe fn numeric_locale_for(locale: *mut Locale) -> &'static NumericLocale {
-    let russian = if locale.is_null() || locale == LC_GLOBAL_LOCALE {
-        GLOBAL_RUSSIAN_NUMERIC.load(Ordering::Acquire)
+    if locale.is_null() || locale == LC_GLOBAL_LOCALE {
+        unsafe { &*GLOBAL_NUMERIC.load(Ordering::Acquire) }
     } else {
-        matches!(unsafe { (*locale).categories[LC_NUMERIC as usize] }, Builtin::Russian)
-    };
-    if russian { &RUSSIAN_NUMERIC } else { &POSIX_NUMERIC }
+        unsafe { (&*locale).numeric() }
+    }
 }
 
 pub(super) fn numeric_locale() -> &'static NumericLocale {
@@ -459,7 +482,7 @@ pub unsafe extern "C" fn setlocale(category: c_int, name: *const c_char) -> *mut
             unsafe { GLOBAL = locale };
             GLOBAL_RUSSIAN_MONETARY.store(matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_RUSSIAN_COLLATION.store(matches!(locale.categories[LC_COLLATE as usize], Builtin::Russian), Ordering::Release);
-            GLOBAL_RUSSIAN_NUMERIC.store(matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian), Ordering::Release);
+            GLOBAL_NUMERIC.store(ptr::from_ref(locale.numeric()).cast_mut(), Ordering::Release);
             GLOBAL_RUSSIAN_TIME.store(matches!(locale.categories[LC_TIME as usize], Builtin::Russian), Ordering::Release);
             GLOBAL_CHARMAP.store(locale.categories[LC_CTYPE as usize].charmap() as u8, Ordering::Release);
         }
@@ -481,9 +504,13 @@ pub extern "C" fn localeconv() -> *mut Lconv {
     let Some(locale) = (unsafe { snapshot(active) }) else {
         return ptr::addr_of_mut!(CONVENTIONS);
     };
+    let russian_money = matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian);
+    if let Some((_, profile)) = locale.numeric {
+        return profile.conventions(russian_money);
+    }
     match (
         matches!(locale.categories[LC_NUMERIC as usize], Builtin::Russian),
-        matches!(locale.categories[LC_MONETARY as usize], Builtin::Russian),
+        russian_money,
     ) {
         (false, false) => ptr::addr_of_mut!(CONVENTIONS),
         (true, false) => ptr::addr_of_mut!(RUSSIAN_NUMERIC_CONVENTIONS),

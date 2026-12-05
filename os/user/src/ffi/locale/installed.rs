@@ -1,18 +1,57 @@
 //! File adapter for compiled locale categories.
 
-use core::{ffi::CStr, mem::size_of, ptr, slice};
+use core::{ffi::{c_char, CStr}, mem::size_of, ptr, slice};
 
 use crate::{
-    locale_data::{DIRECTORY, MESSAGE_CATEGORY, MESSAGE_RECORD_MAX, Messages},
+    format::NumericLocale,
+    locale_data::{DIRECTORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING, Messages, Numeric},
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
-    EFBIG, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, O_NONBLOCK, O_RDONLY,
+    EFBIG, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
     PATH_MAX, close, fstat, open, read,
 };
+use super::{Lconv, POSIX_CONVENTIONS, RUSSIAN_MONEY_CONVENTIONS, numeric_conventions};
 
 struct Record {
     next: *mut Record,
     length: usize,
+    numeric: *const NumericProfile,
+}
+
+pub(super) struct NumericProfile {
+    pub data: NumericLocale,
+    conventions: [Lconv; 2],
+}
+
+impl NumericProfile {
+    pub fn conventions(&self, russian_money: bool) -> *mut Lconv {
+        ptr::from_ref(&self.conventions[usize::from(russian_money)]).cast_mut()
+    }
+
+    fn new(number: Numeric<'static>) -> Result<&'static Self, u32> {
+        let groups = number.grouping.to_bytes_with_nul();
+        let node = super::super::malloc(size_of::<Self>() + groups.len()).cast::<Self>();
+        if node.is_null() {
+            return Err(ENOMEM);
+        }
+        unsafe {
+            let bytes = node.add(1).cast::<u8>();
+            ptr::copy_nonoverlapping(groups.as_ptr(), bytes, groups.len());
+            if groups.len() >= 2 && groups[groups.len() - 2] == STOP_GROUPING {
+                bytes.add(groups.len() - 2).write(c_char::MAX as u8);
+            }
+            let grouping = CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, groups.len()));
+            let data = NumericLocale {
+                radix: number.radix, thousands: number.thousands, grouping, separator: number.separator,
+            };
+            let conventions = [
+                numeric_conventions(&data, POSIX_CONVENTIONS),
+                numeric_conventions(&data, RUSSIAN_MONEY_CONVENTIONS),
+            ];
+            node.write(Self { data, conventions });
+            Ok(&*node)
+        }
+    }
 }
 
 static LOCK: Mutex = Mutex::new();
@@ -27,6 +66,28 @@ pub(super) fn messages(name: &[u8]) -> Result<Messages<'static>, u32> {
         return Ok(Messages::POSIX);
     }
 
+    lookup(name, MESSAGE_CATEGORY, |bytes| Messages::from_record(bytes).is_some(), |record| {
+        Messages::from_record(unsafe { payload(record) }).ok_or(EINVAL)
+    }).map(|data| data.unwrap_or(Messages::POSIX))
+}
+
+pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericProfile, u32> {
+    lookup(name, NUMERIC_CATEGORY, |bytes| Numeric::from_record(bytes).is_some(), |record| {
+        // The record cache lock serializes publication of the profile.
+        unsafe {
+            if (*record).numeric.is_null() {
+                let number = Numeric::from_record(payload(record)).ok_or(EINVAL)?;
+                (*record).numeric = NumericProfile::new(number)?;
+            }
+            Ok(&*(*record).numeric)
+        }
+    })?.ok_or(ENOENT)
+}
+
+fn lookup<T>(
+    name: &[u8], category: &[u8], valid: impl Fn(&[u8]) -> bool,
+    access: impl Fn(*mut Record) -> Result<T, u32>,
+) -> Result<Option<T>, u32> {
     let variable = unsafe { super::super::getenv(c"LOCPATH".as_ptr()) };
     let search = if !variable.is_null() && crate::client::startup_ids_match() == Ok(true) {
         unsafe { CStr::from_ptr(variable) }.to_bytes()
@@ -36,39 +97,43 @@ pub(super) fn messages(name: &[u8]) -> Result<Messages<'static>, u32> {
     for root in search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
         .chain(core::iter::once(DIRECTORY))
     {
-        match load(root, name) {
-            Ok(data) => return Ok(data),
+        match load(root, name, category, &valid, &access) {
+            Ok(data) => return Ok(Some(data)),
             Err(ENOENT | ENOTDIR) => (),
             Err(error) => return Err(error),
         }
     }
-    // A name can still select a gettext catalog without an LC_MESSAGES record.
-    Ok(Messages::POSIX)
+    Ok(None)
 }
 
-fn load(root: &[u8], name: &[u8]) -> Result<Messages<'static>, u32> {
+fn load<T>(
+    root: &[u8], name: &[u8], category: &[u8], valid: &impl Fn(&[u8]) -> bool,
+    access: &impl Fn(*mut Record) -> Result<T, u32>,
+) -> Result<T, u32> {
     let mut path = [0; PATH_MAX];
     let mut length = 0usize;
-    for field in [root, b"/", name, b"/", MESSAGE_CATEGORY] {
+    for field in [root, b"/", name, b"/", category] {
         let end = length.checked_add(field.len()).ok_or(ENAMETOOLONG)?;
         path.get_mut(length..end).ok_or(ENAMETOOLONG)?.copy_from_slice(field);
         length = end;
     }
-    let fd = open(&path[..length], O_RDONLY | O_NONBLOCK)?;
-    let mut record = [0; MESSAGE_RECORD_MAX + 1];
+    let fd = open(&path[..length], O_RDONLY | O_NONBLOCK | O_CLOEXEC)?;
+    let mut record = [0; RECORD_MAX + 1];
     let result = read_record(fd, &mut record);
     let closed = close(fd);
     let length = result?;
     closed?;
 
     let bytes = &record[..length];
-    Messages::from_record(bytes).ok_or(EINVAL)?;
+    if !valid(bytes) {
+        return Err(EINVAL);
+    }
     LOCK.lock()?;
-    let stored = unsafe { intern(bytes) };
+    let stored = unsafe { intern(bytes) }.and_then(access);
     let unlocked = LOCK.unlock();
     let stored = stored?;
     unlocked?;
-    Messages::from_record(stored).ok_or(EINVAL)
+    Ok(stored)
 }
 
 fn read_record(fd: i32, output: &mut [u8]) -> Result<usize, u32> {
@@ -90,13 +155,16 @@ fn read_record(fd: i32, output: &mut [u8]) -> Result<usize, u32> {
 // Keep immutable data for the lifetime of the process. Multiple locale
 // objects, and C pointers returned by nl_langinfo, can share one record.
 // Caller holds LOCK.
-unsafe fn intern(bytes: &[u8]) -> Result<&'static [u8], u32> {
+unsafe fn payload(record: *const Record) -> &'static [u8] {
+    unsafe { slice::from_raw_parts(record.add(1).cast(), (*record).length) }
+}
+
+unsafe fn intern(bytes: &[u8]) -> Result<*mut Record, u32> {
     unsafe {
         let mut current = RECORDS;
         while !current.is_null() {
-            let existing = slice::from_raw_parts(current.add(1).cast(), (*current).length);
-            if existing == bytes {
-                return Ok(existing);
+            if payload(current) == bytes {
+                return Ok(current);
             }
             current = (*current).next;
         }
@@ -105,10 +173,10 @@ unsafe fn intern(bytes: &[u8]) -> Result<&'static [u8], u32> {
         if node.is_null() {
             return Err(ENOMEM);
         }
-        node.write(Record { next: RECORDS, length: bytes.len() });
+        node.write(Record { next: RECORDS, length: bytes.len(), numeric: ptr::null() });
         let payload = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());
         RECORDS = node;
-        Ok(slice::from_raw_parts(payload, bytes.len()))
+        Ok(node)
     }
 }

@@ -1,14 +1,19 @@
-//! Read the LC_MESSAGES section of a POSIX locale source.
+//! Read a supported category section from a POSIX locale source.
 
 use alloc::vec::Vec;
-use dcpu32_user::locale_data::Messages;
+use dcpu32_user::locale_data::{MESSAGE_CATEGORY, NUMERIC_CATEGORY, STOP_GROUPING, Messages};
 
-pub(super) fn parse(text: &[u8]) -> Result<[Vec<u8>; 2], &'static [u8]> {
+pub(super) enum Definition {
+    Messages(Vec<u8>, Vec<u8>),
+    Numeric(Vec<u8>, Vec<u8>, Vec<u8>),
+}
+
+pub(super) fn parse(text: &[u8]) -> Result<Definition, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
-    let mut started = false;
+    let mut category = None;
     let mut ended = false;
-    let mut values = [None, None];
+    let mut values = [None, None, None];
 
     for line in text.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii) {
         if line.is_empty() || line[0] == comment {
@@ -19,46 +24,81 @@ pub(super) fn parse(text: &[u8]) -> Result<[Vec<u8>; 2], &'static [u8]> {
         let (key, tail) = line.split_at(split);
         let tail = tail.trim_ascii_start();
         if ended {
-            return Err(b"unexpected content after LC_MESSAGES");
+            return Err(b"unexpected content after locale category");
         }
-        if !started {
+        let Some(active) = category else {
             match key {
                 b"comment_char" => comment = directive(tail, comment)?,
                 b"escape_char" => escape = directive(tail, comment)?,
-                b"LC_MESSAGES" if terminator(tail, comment) => started = true,
-                _ => return Err(b"expected LC_MESSAGES"),
+                MESSAGE_CATEGORY | NUMERIC_CATEGORY if terminator(tail, comment) => category = Some(key),
+                _ => return Err(b"expected LC_MESSAGES or LC_NUMERIC"),
             }
             continue;
-        }
+        };
 
-        match key {
-            b"END" if tail.split(|&byte| byte == comment).next().map(<[u8]>::trim_ascii) == Some(b"LC_MESSAGES") => {
-                ended = true;
+        if key == b"END" && uncomment(tail, comment) == active {
+            ended = true;
+            continue;
+        }
+        if key == b"copy" && values.iter().all(Option::is_none) {
+            if !matches!(quoted(tail, escape, comment)?.as_slice(), b"C" | b"POSIX") {
+                return Err(b"unsupported locale in copy");
             }
-            b"copy" if values.iter().all(Option::is_none) => {
-                if !matches!(quoted(tail, escape, comment)?.as_slice(), b"C" | b"POSIX") {
-                    return Err(b"unsupported locale in copy");
-                }
-                values = [
+            values = if active == MESSAGE_CATEGORY {
+                [
                     Some(Messages::POSIX.yes.to_bytes().to_vec()),
                     Some(Messages::POSIX.no.to_bytes().to_vec()),
-                ];
-            }
-            b"yesexpr" | b"noexpr" => {
-                let slot = &mut values[usize::from(key == b"noexpr")];
-                if slot.is_some() {
-                    return Err(b"duplicate response expression");
-                }
-                *slot = Some(quoted(tail, escape, comment)?);
-            }
-            _ => return Err(b"unsupported LC_MESSAGES keyword"),
+                    None,
+                ]
+            } else {
+                [Some(b".".to_vec()), Some(Vec::new()), Some(alloc::vec![0])]
+            };
+            continue;
         }
+        let index = match (active, key) {
+            (MESSAGE_CATEGORY, b"yesexpr") | (NUMERIC_CATEGORY, b"decimal_point") => 0,
+            (MESSAGE_CATEGORY, b"noexpr") | (NUMERIC_CATEGORY, b"thousands_sep") => 1,
+            (NUMERIC_CATEGORY, b"grouping") => 2,
+            _ => return Err(b"unsupported locale category keyword"),
+        };
+        if values[index].is_some() {
+            return Err(b"duplicate locale category keyword");
+        }
+        values[index] = Some(if index == 2 {
+            groups(uncomment(tail, comment))?
+        } else {
+            quoted(tail, escape, comment)?
+        });
     }
 
-    match (ended, values) {
-        (true, [Some(yes), Some(no)]) => Ok([yes, no]),
-        _ => Err(b"incomplete LC_MESSAGES section"),
+    match (ended, category, values) {
+        (true, Some(MESSAGE_CATEGORY), [Some(yes), Some(no), None]) => Ok(Definition::Messages(yes, no)),
+        (true, Some(NUMERIC_CATEGORY), [Some(radix), Some(separator), Some(groups)]) => {
+            Ok(Definition::Numeric(radix, separator, groups))
+        }
+        _ => Err(b"incomplete locale category"),
     }
+}
+
+fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
+    tail.split(|&byte| byte == comment).next().unwrap_or_default().trim_ascii()
+}
+
+fn groups(source: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    let mut output = Vec::new();
+    let mut values = source.split(|&byte| byte == b';').peekable();
+    while let Some(value) = values.next() {
+        let value = value.trim_ascii();
+        if value == b"-1" && values.peek().is_none() {
+            output.push(STOP_GROUPING);
+        } else {
+            let size = core::str::from_utf8(value).ok().and_then(|value| value.parse::<u8>().ok())
+                .filter(|size| (1..=126).contains(size)).ok_or(b"invalid numeric grouping".as_slice())?;
+            output.push(size);
+        }
+    }
+    output.push(0);
+    Ok(output)
 }
 
 fn terminator(tail: &[u8], comment: u8) -> bool {

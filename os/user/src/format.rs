@@ -6,6 +6,7 @@ pub(crate) struct NumericLocale {
     pub radix: &'static CStr,
     pub thousands: &'static CStr,
     pub grouping: &'static CStr,
+    pub separator: Option<char>,
 }
 
 impl NumericLocale {
@@ -15,13 +16,74 @@ impl NumericLocale {
 }
 
 pub(crate) static POSIX_NUMERIC: NumericLocale = NumericLocale {
-    radix: c".", thousands: c"", grouping: c"",
+    radix: c".", thousands: c"", grouping: c"", separator: None,
 };
 
 // Russian number symbols and the inherited decimal pattern from Unicode CLDR 48.
 pub(crate) static RUSSIAN_NUMERIC: NumericLocale = NumericLocale {
-    radix: c",", thousands: c" ", grouping: c"\x03",
+    radix: c",", thousands: c" ", grouping: c"\x03", separator: Some(' '),
 };
+
+/// A grouping pattern specifies widths from the least significant digit.
+pub(crate) struct DigitGroups<'a> {
+    first: usize,
+    repeat: usize,
+    explicit: &'a [u8],
+}
+
+impl<'a> DigitGroups<'a> {
+    pub fn new(mut digits: usize, pattern: &'a [u8], stop: u8) -> Self {
+        let mut used = 0;
+        let sizes = pattern.strip_suffix(&[stop]).unwrap_or(pattern);
+        for &size in sizes {
+            let size = usize::from(size);
+            if digits <= size {
+                break;
+            }
+            digits -= size;
+            used += 1;
+        }
+        let explicit = &sizes[..used];
+        let repeat = if used == sizes.len() && sizes.len() == pattern.len() {
+            explicit.last().map_or(0, |&size| {
+                let size = usize::from(size);
+                let repeat = digits.saturating_sub(1) / size;
+                digits -= repeat * size;
+                repeat
+            })
+        } else {
+            0
+        };
+        Self { first: digits, repeat, explicit }
+    }
+
+    pub fn separators(&self) -> usize {
+        self.explicit.len() + self.repeat
+    }
+
+    pub fn widths(&self) -> impl Iterator<Item = usize> + '_ {
+        let recurring = usize::from(self.explicit.last().copied().unwrap_or(0));
+        core::iter::once(self.first)
+            .chain(core::iter::repeat_n(recurring, self.repeat))
+            .chain(self.explicit.iter().rev().map(|&size| usize::from(size)))
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    #[test]
+    fn groups_repeat_or_stop_at_the_last_explicit_width() {
+        let repeat = DigitGroups::new(8, &[3, 2], 127);
+        assert_eq!(repeat.separators(), 3);
+        assert!(repeat.widths().eq([1, 2, 2, 3]));
+        let stop = DigitGroups::new(8, &[3, 127], 127);
+        assert_eq!(stop.separators(), 1);
+        assert!(stop.widths().eq([5, 3]));
+        assert!(DigitGroups::new(2, &[3, 2], 127).widths().eq([2]));
+    }
+}
 
 pub(crate) fn group_count(digits: usize, every: usize) -> usize {
     (digits.saturating_sub(1)) / every

@@ -12,6 +12,10 @@ bins = Path(binaries)
 script = b"""set -e
 localedef -i /responses /tmp/custom
 LOCPATH=/missing:/tmp LC_MESSAGES=custom locale -k LC_MESSAGES decimal_point
+localedef -i /number /tmp/custom
+LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k LC_NUMERIC yesexpr
+localedef -i /number-stop /tmp/custom
+LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom locale -k LC_NUMERIC yesexpr
 if localedef -i /invalid /tmp/custom; then exit 90; fi
 LOCPATH=/tmp LC_MESSAGES=custom locale -k yesexpr noexpr
 localedef /tmp/custom </replacement
@@ -27,6 +31,14 @@ expected = b"""$ sh /checks
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
+decimal_point=","
+thousands_sep="."
+grouping=3;2;0
+yesexpr="^[sS]"
+decimal_point=","
+thousands_sep="\xe2\x80\xaf"
+grouping=3;-1
+yesexpr="^[sS]"
 localedef: /invalid: invalid or unrepresentable response expression
 yesexpr="^[sS]"
 noexpr="^[nN]"
@@ -67,6 +79,8 @@ with TemporaryDirectory() as temporary:
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\nyesexpr "^[s<U0053>]"\n'
                          b'noexpr "^[nN]"\nEND LC_MESSAGES\n')
         add("invalid", b'LC_MESSAGES\nyesexpr "["\nnoexpr "^[nN]"\nEND LC_MESSAGES\n')
+        add("number", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3;2\nEND LC_NUMERIC\n')
+        add("number-stop", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "<U202F>"\ngrouping 3;-1\nEND LC_NUMERIC\n')
         add("replacement", b'LC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add("cyrillic", 'LC_MESSAGES\nyesexpr "^[Дд]"\nnoexpr "^[Нн]"\nEND LC_MESSAGES\n'.encode())
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
@@ -80,4 +94,4 @@ with TemporaryDirectory() as temporary:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
-print("localedef installed and reloaded LC_MESSAGES in both boot profiles")
+print("localedef installed and reloaded LC_MESSAGES and LC_NUMERIC in both boot profiles")

@@ -1,7 +1,7 @@
 //! POSIX format parsing and rendering. Argument acquisition is an ABI port.
 use core::{ffi::{c_void, CStr}, slice};
 
-use crate::{encoding::{multibyte::{decode, encode}, Charmap}, format::{group_count, write_digit_groups, Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
+use crate::{encoding::{multibyte::{decode, encode}, Charmap}, format::{DigitGroups, Field, NumericLocale, Output}, EILSEQ, EINVAL, EOVERFLOW};
 
 mod float;
 pub(crate) use float::with_fixed_decimal;
@@ -307,34 +307,36 @@ impl<O: PrintOutput> Counted<'_, O> {
 struct Grouping {
     separator: &'static [u8],
     wide: i32,
-    every: usize,
+    pattern: &'static [u8],
 }
 
 impl Grouping {
     fn new(locale: &NumericLocale) -> Option<Self> {
         let separator = locale.thousands.to_bytes();
-        let wide = locale.thousands.to_str().ok()?.chars().next()? as i32;
-        let every = usize::from(*locale.grouping.to_bytes().first()?);
-        Some(Self { separator, wide, every })
+        let wide = locale.separator? as i32;
+        let pattern = locale.grouping.to_bytes();
+        (!pattern.is_empty()).then_some(Self { separator, wide, pattern })
     }
 
     fn extra<O: PrintOutput>(self, length: usize) -> usize {
         let units = if O::WIDE { 1 } else { self.separator.len() };
-        group_count(length, self.every) * units
+        DigitGroups::new(length, self.pattern, core::ffi::c_char::MAX as u8).separators() * units
     }
 
-    fn write<O: PrintOutput>(self, out: &mut Counted<'_, O>, digits: &[u8]) -> Result<(), u32> {
-        write_digit_groups(digits, self.every, |group, more| {
-            out.bytes(group)?;
-            if more {
+    fn write<O: PrintOutput>(self, out: &mut Counted<'_, O>, mut digits: &[u8]) -> Result<(), u32> {
+        let groups = DigitGroups::new(digits.len(), self.pattern, core::ffi::c_char::MAX as u8);
+        for (index, width) in groups.widths().enumerate() {
+            if index != 0 {
                 if O::WIDE {
                     out.wide(&[self.wide])?;
                 } else {
                     out.bytes(self.separator)?;
                 }
             }
-            Ok(())
-        })
+            out.bytes(&digits[..width])?;
+            digits = &digits[width..];
+        }
+        Ok(())
     }
 }
 
