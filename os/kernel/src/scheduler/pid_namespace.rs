@@ -1,6 +1,13 @@
 //! A process has one PID in each namespace from the root to its own.
 //! Namespace identities are generation-tagged IPC endpoints of their init processes.
-use super::{task_slot, Kernel, EAGAIN, MAX_TASKS};
+use super::{task_slot, Kernel, Task, EAGAIN, MAX_TASKS};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Children {
+    Current,
+    AwaitingInit,
+    WithInit(u32),
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -40,6 +47,12 @@ impl PidPath {
 
     fn entries(&self) -> &[Entry] {
         &self.private[..self.depth]
+    }
+}
+
+impl Task {
+    pub(super) fn may_create_pid_namespace(&self) -> bool {
+        self.sets().effective & (1 << dcpu32_os_abi::capability::SYS_ADMIN) != 0
     }
 }
 
@@ -110,6 +123,44 @@ impl Kernel {
 
     pub(super) fn visible_process_slot(&self, viewer: usize, pid: u32) -> Option<usize> {
         self.resolve_process_id(viewer, pid).and_then(|endpoint| self.process_slot(endpoint))
+    }
+
+    pub(super) fn unshare_caller_pid_namespace(&mut self) {
+        use super::{SERVER, EINVAL, EPERM};
+        let Some(slot) = self.transaction_owner() else { return };
+        let task = &self.tasks[slot];
+        let error = if !task.may_create_pid_namespace() {
+            Some(EPERM)
+        } else if task.children_pid_namespace != Children::Current
+            || self.tasks[..self.slot_end].iter().enumerate().any(|(i, other)|
+                i != slot && other.process_id == task.process_id && other.alive()) {
+            Some(EINVAL)
+        } else if task.pid_path.depth == MAX_TASKS {
+            Some(28) // ENOSPC
+        } else { None };
+        if let Some(errno) = error {
+            self.tasks[SERVER].error(errno);
+        } else {
+            self.tasks[slot].children_pid_namespace = Children::AwaitingInit;
+            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+        }
+    }
+
+    pub(super) fn fork_namespace_parent(&self, parent: usize, new_pid: bool) -> Result<(usize, bool), u32> {
+        use Children::*;
+        match self.tasks[parent].children_pid_namespace {
+            Current => Ok((self.tasks[parent].leader_slot(), new_pid)),
+            _ if new_pid => Err(super::EINVAL),
+            AwaitingInit => Ok((self.tasks[parent].leader_slot(), true)),
+            WithInit(endpoint) => {
+                let slot = task_slot(endpoint).unwrap();
+                if self.tasks[slot].pid == endpoint && self.tasks[slot].alive() {
+                    Ok((slot, false))
+                } else {
+                    Err(12) // ENOMEM: this namespace no longer accepts new children.
+                }
+            }
+        }
     }
 
     pub(super) fn child_pid_path(&self, parent: usize, endpoint: u32, new_namespace: bool)

@@ -180,6 +180,7 @@ struct Task {
     user_namespace: u8,
     pid_path: pid_namespace::PidPath,
     next_namespace_pid: u32,
+    children_pid_namespace: pid_namespace::Children,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
     process_id: u32,
     sighand_group: u8, // Owned by the process leader.
@@ -219,6 +220,7 @@ impl Task {
         user_namespace: 0,
         pid_path: pid_namespace::PidPath::ROOT,
         next_namespace_pid: 2,
+        children_pid_namespace: pid_namespace::Children::Current,
         pid: 0,
         process_id: 0,
         sighand_group: 0,
@@ -898,6 +900,9 @@ impl Kernel {
         use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
 
         let Some(caller) = self.transaction_owner() else { return; };
+        if self.tasks[caller].children_pid_namespace != pid_namespace::Children::Current {
+            return self.tasks[SERVER].error(EINVAL);
+        }
         let [entry, top, argument, flags] = self.tasks[SERVER].frame.payload();
         const START_BYTES: u32 = ENTRY_ARGUMENT_HOME_BYTES + THREAD_CONTROL_BYTES;
         if entry == 0 || entry & 3 != 0 || top < START_BYTES || top & 15 != 0 || flags & !(process_abi::START_DETACHED | process_abi::START_LOCAL_TID | process_abi::START_SCHEDULING_MASK | process_abi::START_STACK_PAGES_MASK) != 0 {
@@ -1002,11 +1007,15 @@ impl Kernel {
                 Err(errno) => return self.tasks[SERVER].error(errno),
             }
         } else { self.tasks[parent].user_namespace };
-        if new_pid && !new_user && !self.tasks[parent].capable(dcpu32_os_abi::capability::SYS_ADMIN) {
+        if new_pid && !new_user && !self.tasks[parent].may_create_pid_namespace() {
             return self.tasks[SERVER].error(EPERM);
         }
         let leader = self.tasks[parent].leader_slot();
-        let path = match self.child_pid_path(leader, pid, new_pid) {
+        let (namespace_parent, create_namespace) = match self.fork_namespace_parent(parent, new_pid) {
+            Ok(selection) => selection,
+            Err(errno) => return self.tasks[SERVER].error(errno),
+        };
+        let path = match self.child_pid_path(namespace_parent, pid, create_namespace) {
             Ok(path) => path,
             Err(errno) => return self.tasks[SERVER].error(errno),
         };
@@ -1028,7 +1037,7 @@ impl Kernel {
             frame.complete(0, SERVER_PID, [0; 4]);
             frame
         };
-        self.consume_namespace_pids(leader);
+        self.consume_namespace_pids(namespace_parent);
         if new_user {
             let parent_ns = self.tasks[parent].user_namespace;
             self.user_namespaces[user_namespace as usize] = user_namespace::UserNamespace::child(
@@ -1040,6 +1049,7 @@ impl Kernel {
             user_namespace,
             pid_path: path,
             next_namespace_pid: 2,
+            children_pid_namespace: pid_namespace::Children::Current,
             pid,
             process_id: pid,
             sighand_group: if share_sighand { self.tasks[leader].sighand_group } else { self.private_sighand_group(slot) },
@@ -1271,8 +1281,17 @@ impl Kernel {
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     words[1] = self.visible_process_id(slot, self.tasks[child].pid);
+                    if self.tasks[slot].children_pid_namespace == pid_namespace::Children::AwaitingInit {
+                        self.tasks[slot].children_pid_namespace = pid_namespace::Children::WithInit(self.tasks[child].pid);
+                    }
                     self.tasks[child].state = State::Ready;
                     self.track_inherited_scheduling(child);
+                    // The namespace init can exit while the service prepares the reply.
+                    if let Some(init) = self.tasks[child].pid_path.init() {
+                        if init != self.tasks[child].pid && !self.process_slot(init).is_some_and(|slot| self.tasks[slot].alive()) {
+                            self.terminate_process(child, ChildStatus::Killed(dcpu32_os_abi::signal::SIGKILL));
+                        }
+                    }
                 } else {
                     self.retire_task(child);
                     self.tasks[child].release();
@@ -1889,6 +1908,7 @@ impl Kernel {
                 self.cancellation_call(caller, frame.regs[B], frame.regs[A]);
             }
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
+            (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_pid_namespace(),
             (FORK_CALLER, SERVER) => self.fork_caller(copy, &mut transfer),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
@@ -3963,6 +3983,42 @@ mod tests {
         let endpoint = k.tasks[SERVER].frame.regs[B];
         run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
         (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
+    }
+
+    #[test]
+    fn failed_fork_reply_preserves_unshare_for_the_next_child() {
+        let mut kernel = boot();
+        let owner = kernel.tasks[CLIENT].pid;
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, process_abi::UNSHARE_CALLER_PID, owner, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        run(&mut kernel, SERVER, 3, owner, [0; 4]);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, FORK_CALLER, owner, [0; 4]);
+        let aborted = kernel.tasks[SERVER].frame.regs[B];
+        run(&mut kernel, SERVER, 3, owner, [EINVAL, 0, 0, 0]);
+        let (child, external) = fork_with_pid_flags(&mut kernel, CLIENT, 0);
+        assert_ne!(external, aborted);
+        assert_eq!(kernel.visible_process_id(child, external), 1);
+        assert_eq!(kernel.tasks[CLIENT].pid_path.depth(), 0);
+    }
+
+    #[test]
+    fn namespace_init_exiting_during_fork_does_not_leave_a_runnable_child() {
+        let mut kernel = boot();
+        let owner = kernel.tasks[CLIENT].pid;
+        let (init, endpoint) = fork_with_pid_flags(&mut kernel, CLIENT, process_abi::FORK_NEW_PID_NAMESPACE);
+        kernel.tasks[CLIENT].children_pid_namespace = pid_namespace::Children::WithInit(endpoint);
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        run(&mut kernel, SERVER, FORK_CALLER, owner, [0; 4]);
+        let child = kernel.tasks[SERVER].frame.regs[B];
+        run(&mut kernel, init, 0, 0, [0; 4]);
+        run(&mut kernel, SERVER, 3, owner, [0, child, 0, 0]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[1], child);
+        assert!(matches!(kernel.tasks[task_slot(child).unwrap()].state, State::Zombie(_)));
     }
 
     #[test]

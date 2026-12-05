@@ -278,6 +278,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     file_caps: Option<crate::credentials::FileCaps>,
     identity_check: fn(u32, u32, bool, u32) -> bool,
+    unshare_pid_namespace: fn(u32) -> Result<(), u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     may_exec_setid: fn(u32, u32, u32) -> bool,
 }
@@ -357,6 +358,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             translate_ids: |_, _, ids| Ok(ids),
             file_caps: None,
             identity_check: |_, _, _, euid| euid == 0,
+            unshare_pid_namespace: |_| Err(ENOSYS),
             capability_check: |_, _, euid| euid == 0,
             may_exec_setid: |_, _, _| true,
         }
@@ -512,6 +514,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_identity_check(mut self, check: fn(u32, u32, bool, u32) -> bool) -> Self {
         self.identity_check = check;
+        self
+    }
+
+    pub const fn with_pid_unshare(mut self, unshare: fn(u32) -> Result<(), u32>) -> Self {
+        self.unshare_pid_namespace = unshare;
         self
     }
 
@@ -881,7 +888,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 || (flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0) {
                 return Some([EINVAL, 0, 0, 0]);
             }
-            if flags & CLONE_NEWUSER == 0 && flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
+            if flags & CLONE_NEWUSER == 0 && flags & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(caller, slot) {
                 return Some([EPERM, 0, 0, 0]);
             }
             let net = if flags & CLONE_NEWNET != 0 {

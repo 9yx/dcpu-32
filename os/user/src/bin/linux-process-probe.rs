@@ -117,7 +117,41 @@ extern "C" fn user_namespace_child(_: *mut c_void) -> i32 {
         dcpu32_user::exit(0);
     }
     assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    future_pid_namespace();
     41
+}
+
+fn future_pid_namespace() {
+    use dcpu32_user::{exit, fork, getpid, getppid, pipe, read, EINVAL, ENOMEM};
+    use dcpu32_user::linux_process::CLONE_NEWPID;
+    let creator = fork().unwrap();
+    if creator == 0 {
+        let own_pid = getpid().unwrap();
+        let (reader, writer) = pipe().unwrap();
+        unshare(CLONE_NEWPID).unwrap();
+        assert_eq!(getpid(), Ok(own_pid));
+        assert_eq!(unshare(CLONE_NEWPID), Err(EINVAL));
+        let init = fork().unwrap();
+        if init == 0 {
+            assert_eq!(getpid(), Ok(1));
+            assert_eq!(getppid(), Ok(0));
+            assert_eq!(read(reader, &mut [0]), Ok(1));
+            exit(13);
+        }
+        let second = fork().unwrap();
+        if second == 0 {
+            assert_eq!(getpid(), Ok(2));
+            assert_eq!(getppid(), Ok(0));
+            exit(14);
+        }
+        assert_eq!(waitpid(second, 0), Ok((second, 14 << 8)));
+        write(writer, b"x").unwrap();
+        assert_eq!(waitpid(init, 0), Ok((init, 13 << 8)));
+        assert_eq!(fork(), Err(ENOMEM));
+        exit(0);
+    }
+    assert_eq!(waitpid(creator, 0), Ok((creator, 0)));
+    write(1, b"Linux unshare PID ok\n").unwrap();
 }
 
 fn private_user_namespace() {
@@ -131,6 +165,7 @@ fn private_user_namespace() {
     if parent == 0 {
         dcpu32_user::setgid(1000).unwrap();
         dcpu32_user::setuid(1000).unwrap();
+        assert_eq!(unshare(dcpu32_user::linux_process::CLONE_NEWPID), Err(dcpu32_user::EPERM));
         let top = unsafe { ptr::addr_of_mut!(CHILD.0).cast::<u8>().add(16384) };
         let flags = SIGCHLD | dcpu32_user::linux_process::CLONE_NEWUSER as i32;
         let child = unsafe { clone(user_namespace_child, top, flags, ptr::null_mut()) };
