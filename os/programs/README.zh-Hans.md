@@ -125,7 +125,9 @@ exit
 
 在 `LC_CTYPE` 节中，你可以定义标准字符类别。例如，CP1251 源中的 `upper <U0410>;...;<U0412>` 将 А、Б 和 В 添加到大写字母类别。这些类别用于字节和宽字符 libc 函数。编译器保存必需的 POSIX 组并检查不兼容的成员关系。`copy "C"` 使用可移植类别和 C 大小写规则。`toupper` 和 `tolower` 接受形式为 `(<U0430>,<U0410>)` 的对。如果缺少 `toupper`，则使用 ASCII 对。如果缺少 `tolower`，则构建反向表。如果一个大写字母有多个小写对应，反向表选择 Unicode 编号最高的小写字母。对于命名类别，声明 `charclass "CyrTest"` 并用字符串 `CyrTest <U0410>;...;<U0412>` 设置字符。没有列表的声明使类别保持为空。名称由 1–14 个拉丁字母和数字组成，并以字母开头。`grep`、`sh` 和 `tr` 在启动时选择 `LC_CTYPE` 并接受这些类别用于单字节字符。用户定义的编码尚不可用。
 
-`locale` 显示 `LANG`、`LC_*` 的值以及默认所选类别的有效设置。`locale -ck LC_NUMERIC` 打印数值 libc 设置，`locale charmap` — 当前区域设置的编码，`locale -a` — 公共名称 `C`、`C.ASCII`、`C.UTF-8`、`POSIX` 和 `ru_RU.UTF-8`。`locale -m` 列出内置配置文件 `LC_CTYPE` 的编码，包括 ASCII、ISO‑8859‑1 和 UTF‑8。翻译目录名称可以通过 `LC_MESSAGES` 选择。`LC_TIME=ru_RU.UTF-8 date +%B` 显示月份的俄语名称。[入口点](src/bin/locale.rs) · [关键字](src/bin/locale/keywords.rs) · [客户机检查](../tests/locale-command.py) · [POSIX.1-2024 区域设置](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/locale.html)
+`locale` 显示 `LANG`、`LC_*` 的值以及默认所选类别的有效设置。`locale -ck LC_NUMERIC` 打印数值 libc 设置，`locale charmap` — 当前区域设置的编码。`locale -m` 列出内置配置文件 `LC_CTYPE` 的编码，包括 ASCII、ISO‑8859‑1 和 UTF‑8。翻译目录名称可以通过 `LC_MESSAGES` 选择。`LC_TIME=ru_RU.UTF-8 date +%B` 显示月份的俄语名称。[入口点](src/bin/locale.rs) · [关键字](src/bin/locale/keywords.rs) · [客户机检查](../tests/locale-command.py) · [POSIX.1-2024 区域设置](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/locale.html)
+
+`locale -a` 按字节顺序列出内置名称以及 `LOCPATH` 和 `/usr/lib/locale` 中至少有一个可用类别的区域设置，每个名称只显示一次。
 
 默认情况下，无效或无法表示的字符被替换为 `?`，而 `-c` 跳过它们。`-s` 禁用字符错误消息。出现此类错误时，所有模式返回状态 1。跳过的 `-f` 或 `-t` 按该顺序使用由 `LC_ALL`、`LC_CTYPE` 和 `LANG` 选择的编码。该实用程序按块读取数据，并在同一文件的读取之间保留不完整的字符。[入口点](src/bin/iconv.rs) · [通用转换器](../user/src/encoding/conversion.rs) · [客户机检查](../tests/iconv.py) · [POSIX iconv](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/iconv.html)
 

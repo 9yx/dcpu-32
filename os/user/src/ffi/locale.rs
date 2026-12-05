@@ -122,6 +122,11 @@ pub(super) fn named_ctype_at(name: &[u8], path: &[u8]) -> Result<&'static CtypeP
 }
 
 /// Locale names available for all standard categories, including the POSIX alias.
+/// Visit installed locale names with at least one usable category.
+pub fn visit_installed_locale_names(search: &[u8], visit: impl FnMut(&[u8])) -> Result<(), u32> {
+    installed::visit_names(search, visit)
+}
+
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
     [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
 }

@@ -4,6 +4,8 @@ use core::{ffi::{c_char, CStr}, mem::{size_of, MaybeUninit}, ptr, slice};
 
 use crate::{
     calendar::TimeLocale,
+    dirent::{DT_DIR, DT_LNK, DT_UNKNOWN, DirEntry},
+    encoding::conversion::LocaleCodeset,
     encoding::conversion::Converter,
     format::NumericLocale,
     locale_data::{
@@ -13,8 +15,8 @@ use crate::{
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
-    EFBIG, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, O_CLOEXEC, O_NONBLOCK, O_RDONLY,
-    PATH_MAX, close, fstat, open, read,
+    EACCES, EFBIG, EINTR, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, EPERM,
+    O_CLOEXEC, O_DIRECTORY, O_NONBLOCK, O_RDONLY, PATH_MAX, close, fstat, open, read, read_dir,
 };
 
 
@@ -229,12 +231,15 @@ fn encode_time<'a>(
     Some(fields)
 }
 
-pub(super) fn copy_record(
-    name: &[u8], category: &[u8], search: &[u8], codeset: crate::encoding::conversion::LocaleCodeset,
-) -> Result<Option<&'static [u8]>, u32> {
-    let ctype_codeset = |bytes: &[u8]| read_class_record(bytes).map(|classes| classes.codeset)
-        .or_else(|| read_width_record(bytes).map(|widths| widths.codeset));
-    let valid = |bytes: &[u8]| match category {
+const CATEGORIES: &[&[u8]] = &[CTYPE_CATEGORY, COLLATE_CATEGORY, TIME_CATEGORY, MESSAGE_CATEGORY, NUMERIC_CATEGORY, MONETARY_CATEGORY];
+
+fn ctype_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
+    read_class_record(bytes).map(|classes| classes.codeset)
+        .or_else(|| read_width_record(bytes).map(|widths| widths.codeset))
+}
+
+fn valid_record(category: &[u8], bytes: &[u8]) -> bool {
+    match category {
         CTYPE_CATEGORY => ctype_codeset(bytes).is_some(),
         COLLATE_CATEGORY => read_collation(bytes).is_some(),
         TIME_CATEGORY => read_time_record(bytes).is_some(),
@@ -242,7 +247,68 @@ pub(super) fn copy_record(
         NUMERIC_CATEGORY => Numeric::from_record(bytes).is_some(),
         MONETARY_CATEGORY => Monetary::from_record(bytes).is_some(),
         _ => false,
+    }
+}
+
+pub(super) fn visit_names(search: &[u8], mut visit: impl FnMut(&[u8])) -> Result<(), u32> {
+    let roots = search_roots(Some(search));
+    let mut record = [0; RECORD_MAX + 1];
+    let mut check = |name: &[u8]| {
+        for &category in CATEGORIES {
+            let category_available = locate(roots.clone(), |root| {
+                let bytes = read_category(root, name, category, &mut record)?;
+                Ok(valid_record(category, bytes))
+            });
+            match category_available {
+                Ok(Some((true, _))) => {
+                    visit(name);
+                    break;
+                }
+                Ok(_) | Err(EINVAL | EFBIG | EACCES | EPERM | ELOOP) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     };
+    for root in roots.clone() {
+        let fd = match open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(ENOENT | ENOTDIR | EACCES | EPERM | ELOOP) => continue,
+            Err(error) => return Err(error),
+        };
+        let read = collect_names(fd, &mut check);
+        let closed = close(fd);
+        read.and(closed)?;
+    }
+    Ok(())
+}
+
+fn collect_names(fd: i32, visit: &mut impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
+    let mut entries = [DirEntry::EMPTY; 4];
+    loop {
+        let count = match read_dir(fd, &mut entries, 0) {
+            Err(EINTR) => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        for entry in &entries[..count] {
+            if !matches!(entry.d_type, DT_DIR | DT_LNK | DT_UNKNOWN) {
+                continue;
+            }
+            let name = entry.name();
+            if crate::locale_data::valid_name(name) {
+                visit(name)?;
+            }
+        }
+    }
+}
+
+pub(super) fn copy_record(
+    name: &[u8], category: &[u8], search: &[u8], codeset: LocaleCodeset,
+) -> Result<Option<&'static [u8]>, u32> {
+    let valid = |bytes: &[u8]| valid_record(category, bytes);
     let Some((bytes, root)) = find(name, category, Some(search), valid, |record| {
         Ok(unsafe { payload(record) })
     })? else {
@@ -301,15 +367,24 @@ fn find<'a, T>(
     name: &[u8], category: &[u8], search: Option<&'a [u8]>, valid: impl Fn(&[u8]) -> bool,
     access: impl Fn(*mut Record) -> Result<T, u32>,
 ) -> Result<Option<(T, &'a [u8])>, u32> {
+    locate(search_roots(search), |root| load(root, name, category, &valid, &access))
+}
+
+fn search_roots(search: Option<&[u8]>) -> impl Iterator<Item = &[u8]> + Clone {
     let search = search.unwrap_or_else(|| {
         let variable = unsafe { super::super::getenv(c"LOCPATH".as_ptr()) };
         if variable.is_null() { b"" } else { unsafe { CStr::from_ptr(variable) }.to_bytes() }
     });
     let search = if !search.is_empty() && crate::client::startup_ids_match() != Ok(true) { b"" } else { search };
-    for root in search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
+    search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
         .chain(core::iter::once(DIRECTORY))
-    {
-        match load(root, name, category, &valid, &access) {
+}
+
+fn locate<'a, T>(
+    roots: impl Iterator<Item = &'a [u8]>, mut read: impl FnMut(&'a [u8]) -> Result<T, u32>,
+) -> Result<Option<(T, &'a [u8])>, u32> {
+    for root in roots {
+        match read(root) {
             Ok(data) => return Ok(Some((data, root))),
             Err(ENOENT | ENOTDIR) => (),
             Err(error) => return Err(error),
@@ -322,21 +397,8 @@ fn load<T>(
     root: &[u8], name: &[u8], category: &[u8], valid: &impl Fn(&[u8]) -> bool,
     access: &impl Fn(*mut Record) -> Result<T, u32>,
 ) -> Result<T, u32> {
-    let mut path = [0; PATH_MAX];
-    let mut length = 0usize;
-    for field in [root, b"/", name, b"/", category] {
-        let end = length.checked_add(field.len()).ok_or(ENAMETOOLONG)?;
-        path.get_mut(length..end).ok_or(ENAMETOOLONG)?.copy_from_slice(field);
-        length = end;
-    }
-    let fd = open(&path[..length], O_RDONLY | O_NONBLOCK | O_CLOEXEC)?;
     let mut record = [0; RECORD_MAX + 1];
-    let result = read_record(fd, &mut record);
-    let closed = close(fd);
-    let length = result?;
-    closed?;
-
-    let bytes = &record[..length];
+    let bytes = read_category(root, name, category, &mut record)?;
     if !valid(bytes) {
         return Err(EINVAL);
     }
@@ -346,6 +408,25 @@ fn load<T>(
     let stored = stored?;
     unlocked?;
     Ok(stored)
+}
+
+fn read_category<'a>(
+    root: &[u8], name: &[u8], category: &[u8], record: &'a mut [u8; RECORD_MAX + 1],
+) -> Result<&'a [u8], u32> {
+    let mut path = [0; PATH_MAX];
+    let mut length = 0usize;
+    for field in [root, b"/", name, b"/", category] {
+        let end = length.checked_add(field.len()).ok_or(ENAMETOOLONG)?;
+        path.get_mut(length..end).ok_or(ENAMETOOLONG)?.copy_from_slice(field);
+        length = end;
+    }
+    let fd = open(&path[..length], O_RDONLY | O_NONBLOCK | O_CLOEXEC)?;
+    let result = read_record(fd, record);
+    let closed = close(fd);
+    let length = result?;
+    closed?;
+
+    Ok(&record[..length])
 }
 
 fn read_record(fd: i32, output: &mut [u8]) -> Result<usize, u32> {

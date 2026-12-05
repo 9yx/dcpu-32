@@ -17,6 +17,11 @@ LANG="one'two \$three" LC_MESSAGES=C locale >/tmp/locale-env
 printf '<%s> <%s> <%s>\n' "$LANG" "$LC_MESSAGES" "$LC_NUMERIC"
 unset LANG LC_ALL LC_CTYPE LC_COLLATE LC_TIME LC_NUMERIC LC_MONETARY LC_MESSAGES
 locale -a
+LOCPATH=:/missing:/locale-catalog:/checks:/locale-fallback:/locale-catalog locale -a
+localedef -i /user-locale-source /tmp/user-test
+LOCPATH=/tmp:/locale-catalog:/locale-fallback locale -a
+LOCPATH=/tmp LC_NUMERIC=user-test locale -k decimal_point
+LC_MESSAGES=system-test locale -k yesexpr
 LC_ALL=C.UTF-8 locale -m
 LANG=C.UTF-8 locale charmap
 LANG=C.ASCII locale charmap
@@ -74,6 +79,28 @@ C.ASCII
 C.UTF-8
 POSIX
 ru_RU.UTF-8
+system-test
+C
+C.ASCII
+C.UTF-8
+POSIX
+catalog-test
+duplicate
+mixed
+ru_RU.UTF-8
+system-test
+C
+C.ASCII
+C.UTF-8
+POSIX
+catalog-test
+duplicate
+mixed
+ru_RU.UTF-8
+system-test
+user-test
+decimal_point=","
+yesexpr="^[sS]"
 ISO-8859-1
 UTF-8
 WINDOWS-1251
@@ -137,26 +164,45 @@ console: stopped
 """.encode()
 
 
-def add(archive, name, data, mode=0o644):
+def add(archive, name, data=None, mode=0o644):
     entry = tarfile.TarInfo(name)
-    entry.size, entry.mode = len(data), mode
-    archive.addfile(entry, BytesIO(data))
+    if data is None:
+        entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(entry)
+    else:
+        entry.size, entry.mode = len(data), mode
+        archive.addfile(entry, BytesIO(data))
 
 
 with TemporaryDirectory() as directory:
     volume = Path(directory) / "locale.ustar"
     events = Path(directory) / "uart.events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        entry = tarfile.TarInfo("bin")
-        entry.type, entry.mode = tarfile.DIRTYPE, 0o755
-        archive.addfile(entry)
-        for name in ("sh", "locale", "printf", "date"):
+        for directory in (
+            "bin", "usr", "usr/lib", "usr/lib/locale", "usr/lib/locale/system-test",
+            "locale-catalog", "locale-fallback", "locale-catalog/catalog-test",
+            "locale-catalog/duplicate", "locale-fallback/duplicate", "locale-catalog/invalid!",
+            "locale-catalog/empty", "locale-catalog/corrupt", "locale-catalog/shadowed",
+            "locale-fallback/shadowed", "locale-catalog/mixed", "locale-fallback/mixed",
+        ):
+            add(archive, directory)
+        for name in ("sh", "locale", "printf", "date", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        messages = b"DCPU32-LOCALE\x01M^[sS]\0^[nN]\0"
+        for directory in ("usr/lib/locale/system-test", "locale-catalog/catalog-test",
+                          "locale-catalog/duplicate", "locale-fallback/duplicate",
+                          "locale-catalog/invalid!", "locale-fallback/shadowed"):
+            add(archive, directory + "/LC_MESSAGES", messages)
+        for directory in ("locale-catalog/corrupt", "locale-catalog/shadowed", "locale-catalog/mixed"):
+            add(archive, directory + "/LC_MESSAGES", messages[:-1])
+        add(archive, "locale-catalog/plain-file", messages)
+        add(archive, "locale-fallback/mixed/LC_NUMERIC", b"DCPU32-LOCALE\x01N" + bytes(4) + b",\0\0\0")
+        add(archive, "user-locale-source", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n')
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "850000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)

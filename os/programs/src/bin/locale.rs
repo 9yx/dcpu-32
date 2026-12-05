@@ -9,10 +9,11 @@ mod keywords;
 #[allow(dead_code)]
 mod lines;
 
+use alloc::collections::BTreeSet;
 use core::ffi::{CStr, c_char};
 use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::ffi::{
-    builtin_charmap_names, builtin_locale_names, locale_name_from_environment, localeconv, setlocale, Lconv,
+    builtin_charmap_names, builtin_locale_names, locale_name_from_environment, visit_installed_locale_names, localeconv, setlocale, Lconv,
 };
 use keywords::{CATEGORIES, Category, Keyword, Kind, langinfo};
 use lines::BufferedOutput;
@@ -61,9 +62,19 @@ fn run(start: &Startup<'_>) -> i32 {
             return usage();
         }
         if list_locales {
-            write_names(builtin_locale_names(), &mut output)
+            let search = start.environment_value(c"LOCPATH").map(CStr::to_bytes).unwrap_or_default();
+            let mut names: BTreeSet<_> = builtin_locale_names().map(|name| name.to_bytes().to_vec()).collect();
+            if visit_installed_locale_names(search, |name| {
+                if !names.contains(name) {
+                    names.insert(name.to_vec());
+                }
+            }).is_err() {
+                diagnostic(NAME, b"", b"cannot list installed locales");
+                return 1;
+            }
+            write_names(names.iter().map(|name| name.as_slice()), &mut output)
         } else {
-            write_names(builtin_charmap_names(), &mut output)
+            write_names(builtin_charmap_names().map(CStr::to_bytes), &mut output)
         }
     } else if args.peek().is_none() {
         if show_categories || show_keywords { return usage(); }
@@ -85,9 +96,9 @@ fn usage() -> i32 {
     2
 }
 
-fn write_names(names: impl Iterator<Item = &'static CStr>, output: &mut BufferedOutput) -> Result<(), u32> {
+fn write_names<'a>(names: impl Iterator<Item = &'a [u8]>, output: &mut BufferedOutput) -> Result<(), u32> {
     for name in names {
-        output.append(name.to_bytes())?;
+        output.append(name)?;
         output.append(b"\n")?;
     }
     Ok(())
