@@ -1,4 +1,7 @@
 //! POSIX C ABI adapter for the guest collation engine.
+extern crate alloc;
+
+use alloc::string::String;
 use core::{
     ffi::{c_char, c_int, CStr},
     mem::MaybeUninit,
@@ -24,7 +27,11 @@ unsafe extern "C" fn strcoll_l(
     let right = unsafe { CStr::from_ptr(right) }.to_bytes();
     (match profile {
         CollationProfile::Installed(record) => record.compare_bytes(left, right),
-        _ => Russian::new().compare(left, right),
+        CollationProfile::Russian(codeset) => {
+            Russian::new().compare(codeset.collation_utf8(left, &mut String::new()),
+                                   codeset.collation_utf8(right, &mut String::new()))
+        }
+        CollationProfile::Byte => unreachable!(),
     }) as c_int
 }
 
@@ -42,8 +49,9 @@ unsafe extern "C" fn strxfrm_l(
         CollationProfile::Installed(record) => {
             record.byte_key(src.to_bytes(), unsafe { destination(dst.cast::<u8>(), capacity) })
         }
-        CollationProfile::Russian => {
-            Russian::new().key(src.to_bytes(), unsafe { destination(dst.cast::<u8>(), capacity) })
+        CollationProfile::Russian(codeset) => {
+            Russian::new().key(codeset.collation_utf8(src.to_bytes(), &mut String::new()),
+                               unsafe { destination(dst.cast::<u8>(), capacity) })
         }
         CollationProfile::Byte => {
             let len = src.to_bytes().len();
@@ -90,7 +98,7 @@ unsafe extern "C" fn wcsxfrm_l(
         CollationProfile::Installed(record) => record.wide_key(
             unsafe { slice::from_raw_parts(src, len) }, unsafe { destination(dst, count) },
         ),
-        CollationProfile::Russian => Russian::new().wide_key(
+        CollationProfile::Russian(_) => Russian::new().wide_key(
             unsafe { slice::from_raw_parts(src, len) }, unsafe { destination(dst, count) },
         ),
         CollationProfile::Byte => {

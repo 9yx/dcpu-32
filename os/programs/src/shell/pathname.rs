@@ -39,7 +39,9 @@ pub(super) fn lookup(
 }
 
 /// Order one list without encoding pathnames as lines or shell source.
-pub(super) fn sort_russian(text: &[u8], paths: &mut [Word]) -> Result<(), Error> {
+pub(super) fn sort_russian(
+    text: &[u8], paths: &mut [Word], codeset: dcpu32_user::encoding::conversion::LocaleCodeset,
+) -> Result<(), Error> {
     use dcpu32_user::{close, dup2, execve, exit, fork, pipe, waitpid, wordexp::MAX_WORDS, EINTR};
 
     let mut argv = [&[][..]; MAX_WORDS + 2];
@@ -50,6 +52,11 @@ pub(super) fn sort_russian(text: &[u8], paths: &mut [Word]) -> Result<(), Error>
     for (argument, path) in arguments.iter_mut().zip(paths.iter()) {
         *argument = path.get(text);
     }
+    let key = b"DCPU32_PATHNAME_CODESET=";
+    let mut variable = [0; 48];
+    let len = key.len() + codeset.name().len();
+    variable[..key.len()].copy_from_slice(key);
+    variable[key.len()..len].copy_from_slice(codeset.name());
 
     let (reader, writer) = pipe().map_err(|_| Error::Capture)?;
     let child = match fork() {
@@ -61,7 +68,7 @@ pub(super) fn sort_russian(text: &[u8], paths: &mut [Word]) -> Result<(), Error>
                 }
                 let _ = close(writer);
             }
-            let _ = execve(b"/bin/sort", &argv[..argc], &[]);
+            let _ = execve(b"/bin/sort", &argv[..argc], &[&variable[..len]]);
             exit(1);
         }
         Ok(child) => child,

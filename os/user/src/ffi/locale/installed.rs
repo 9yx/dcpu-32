@@ -12,7 +12,7 @@ use crate::{
         CTYPE_CATEGORY, DIRECTORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, RECORD_MAX, STOP_GROUPING,
         TIME_CATEGORY, Messages, Monetary, Numeric, TimeFields, TimeRecord, read_time_record, read_width_record, recorded_text_codeset,
         classes::{read_builtin_ctype_record, read_class_record},
-        collation::{COLLATE_CATEGORY, read_builtin_record as read_builtin_collation, read_record as read_collation},
+        collation::{BuiltinOrder, COLLATE_CATEGORY, read_builtin_record as read_builtin_collation, read_record as read_collation},
     },
     pthread::Mutex,
     stat::{S_IFMT, S_IFREG},
@@ -103,16 +103,24 @@ pub(super) fn collation_at(
     lookup_at(name, COLLATE_CATEGORY, search, |bytes| collation_codeset(bytes).is_some(), |record| {
         unsafe {
             let bytes = payload(record);
-            if let Some(builtin) = read_builtin_collation(bytes) {
-                return Ok(builtin.profile());
+            let builtin = read_builtin_collation(bytes);
+            match builtin {
+                Some(BuiltinOrder::Byte) => return Ok(&super::BYTE_COLLATION),
+                Some(BuiltinOrder::Russian(codeset)) if codeset.name() == b"UTF-8" => {
+                    return Ok(&super::RUSSIAN_COLLATION);
+                }
+                _ => {}
             }
             if (*record).collation.is_null() {
-                let data = read_collation(bytes).ok_or(EINVAL)?;
+                let data = match builtin {
+                    Some(BuiltinOrder::Russian(codeset)) => super::CollationProfile::Russian(codeset),
+                    _ => super::CollationProfile::Installed(read_collation(bytes).ok_or(EINVAL)?),
+                };
                 let profile = super::super::malloc(size_of::<super::CollationProfile>()).cast::<super::CollationProfile>();
                 if profile.is_null() {
                     return Err(ENOMEM);
                 }
-                profile.write(super::CollationProfile::Installed(data));
+                profile.write(data);
                 (*record).collation = profile;
             }
             Ok(&*(*record).collation)
@@ -246,11 +254,8 @@ fn ctype_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
 }
 
 fn collation_codeset(bytes: &[u8]) -> Option<LocaleCodeset> {
-    if read_builtin_collation(bytes).is_some() {
-        Some(LocaleCodeset::UTF8)
-    } else {
-        read_collation(bytes).map(|record| record.codeset())
-    }
+    read_builtin_collation(bytes).map(BuiltinOrder::codeset)
+        .or_else(|| read_collation(bytes).map(|record| record.codeset()))
 }
 
 fn valid_record(category: &[u8], bytes: &[u8]) -> bool {

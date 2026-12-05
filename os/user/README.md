@@ -761,7 +761,7 @@ The name in a `copy` statement and names of custom `LC_CTYPE` classes can be wri
 
 Copying a built-in `LC_CTYPE` uses the selected output codeset's built-in classes, case conversions and Unicode column widths. An explicit `WIDTH` section in a target charmap can override those widths.
 
-Copying a built-in `LC_COLLATE` preserves its comparison algorithm. The Russian profile uses ICU and requires UTF-8. Byte-order profiles such as `C.UTF-8` also work with other target codesets.
+Copying a built-in `LC_COLLATE` preserves its comparison algorithm. The Russian profile uses ICU. With `localedef -f CP1251`, for example, the copied profile decodes CP1251 input before comparing strings or producing sort keys. Byte-order profiles such as `C.UTF-8` compare raw bytes in any target codeset.
 
 For `LC_NUMERIC`, the source requires `decimal_point`. If omitted, `thousands_sep` is empty and `grouping` specifies no digit grouping. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.
 

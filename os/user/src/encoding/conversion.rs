@@ -147,6 +147,18 @@ impl LocaleCodeset {
         self.charmap().name().to_bytes()
     }
 
+    /// Input bytes for a Unicode consumer that handles malformed UTF-8 itself.
+    pub fn collation_utf8<'a, T: FromIterator<char> + AsRef<[u8]>>(
+        self, input: &'a [u8], scratch: &'a mut T,
+    ) -> &'a [u8] {
+        if matches!(self.0, Encoding::Utf8) || input.is_ascii() {
+            return input;
+        }
+        let charmap = self.charmap();
+        *scratch = input.iter().map(|&byte| charmap.decode_byte(byte).unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+        T::as_ref(scratch)
+    }
+
     pub(crate) fn charmap(self) -> Charmap {
         match self.0 {
             Encoding::Utf8 => Charmap::Utf8,

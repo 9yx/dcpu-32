@@ -1,15 +1,15 @@
 //! Selection of a prefix or suffix for shell parameter expansion.
 pub(in crate::shell) use dcpu32_user::{locale_data::collation::CollationRecord, pattern::Pattern};
-use dcpu32_user::pattern::PatternCtype;
+use dcpu32_user::{encoding::conversion::LocaleCodeset, pattern::PatternCtype};
 use super::{Error, Word};
 
-pub(in crate::shell) type PathSort = fn(&[u8], &mut [Word]) -> Result<(), Error>;
+pub(in crate::shell) type PathSort = fn(&[u8], &mut [Word], LocaleCodeset) -> Result<(), Error>;
 
 #[derive(Clone, Copy)]
 pub(in crate::shell) struct PatternLocale<'a> {
     pub collation: Option<CollationRecord<'a>>,
     pub ctype: PatternCtype,
-    pub path_sort: Option<PathSort>,
+    pub path_sort: Option<(PathSort, LocaleCodeset)>,
 }
 
 impl<'a> PatternLocale<'a> {

@@ -51,12 +51,11 @@ rmdir /tmp/builtin-cp1251
 localedef -i /copy-russian-collation /tmp/builtin-collation
 LOCPATH=/tmp localedef -i /copy-installed-russian-collation /tmp/builtin-collation-copy
 LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
-if LOCPATH=/tmp localedef -f CP1251 -i /copy-installed-russian-collation /tmp/builtin-collation-copy; then
-    exit 185
-else
-    case $? in 4) ;; *) exit 186;; esac
-fi
-LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
+LOCPATH=/tmp localedef -f CP1251 -i /copy-installed-russian-collation /tmp/builtin-collation-copy
+LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-cp1251
+LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sh /encoded-collation-shell
+LOCPATH=/tmp localedef -i /copy-encoded-russian-collation /tmp/builtin-collation
+LOCPATH=/tmp LC_COLLATE=builtin-collation sort /russian-collation-words
 localedef -f CP1251 -i /copy-byte-collation /tmp/builtin-collation-copy
 LOCPATH=/tmp LC_COLLATE=builtin-collation-copy sort /russian-collation-words
 unlink /tmp/builtin-collation/LC_COLLATE
@@ -275,7 +274,12 @@ LC_COLLATE
 \xd0\xb5
 \xd1\x91
 \xd0\xb6
-localedef: /copy-installed-russian-collation: invalid or incompatible copied locale record
+LC_COLLATE
+\xe5
+\xb8
+\xe6
+encoded collation glob ok
+LC_COLLATE
 \xd0\xb5
 \xd1\x91
 \xd0\xb6
@@ -590,7 +594,7 @@ with TemporaryDirectory() as temporary:
 
         for folder in ("bin", "i18n", "i18n/locales", "usr", "usr/lib", "usr/share", "usr/share/i18n", "usr/share/i18n/charmaps",
                        "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "fixtures/compiled-cp1251", "fixtures/compiled-untagged",
-                       "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
+                       "shadow", "shadow/compiled-cp1251", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes", "encoded-russian"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -661,6 +665,11 @@ echo ru-arguments-ok
             add(f"russian-path/{name}", b"")
         for name in ("е\nline", "ё", "\udcff"):
             add(f"russian-bytes/{name}", b"")
+        for name in ("\udce5", "\udcb8", "\udce6"):
+            add(f"encoded-russian/{name}", b"")
+        add("encoded-collation-shell", b"set -e\nset -- /encoded-russian/*\n"
+            b"[ \"$*\" = '/encoded-russian/\xe5 /encoded-russian/\xb8 /encoded-russian/\xe6' ]\n"
+            b"echo encoded collation glob ok\n")
         add("utf8-shell", b"""set -e
 case \xf0\x9f\x99\x82 in ?) echo utf8-case-ok;; *) exit 124;; esac
 case \xce\xb2 in [[:alpha:]]) echo utf8-class-ok;; *) exit 125;; esac
@@ -880,8 +889,10 @@ echo ifs-characters-ok
         add("copy-builtin-ctype-installed", b'LC_CTYPE\ncopy "builtin-ctype"\nEND LC_CTYPE\n')
         add("copy-russian-collation", b'LC_COLLATE\ncopy "ru_RU.UTF-8"\nEND LC_COLLATE\n')
         add("copy-installed-russian-collation", b'LC_COLLATE\ncopy "builtin-collation"\nEND LC_COLLATE\n')
+        add("copy-encoded-russian-collation", b'LC_COLLATE\ncopy "builtin-collation-copy"\nEND LC_COLLATE\n')
         add("copy-byte-collation", b'LC_COLLATE\ncopy "C.UTF-8"\nEND LC_COLLATE\n')
         add("russian-collation-words", "ж\nё\nе\n".encode())
+        add("russian-collation-cp1251", "ж\nё\nе\n".encode("cp1251"))
         add("named-lines-utf8", "A\nБ\n".encode())
         add("classes-copy", b'LC_CTYPE\ncopy C\nEND LC_CTYPE\n')
         range_class = b'LC_CTYPE\ncharclass "RangeTest"\nRangeTest %s\nEND LC_CTYPE\n'

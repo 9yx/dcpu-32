@@ -430,7 +430,7 @@ fn lookup_pattern_locale(
     if matches!(purpose, super::parameters::LocaleUse::Pattern) {
         match named_collation_at(name(b"LC_COLLATE"), path) {
             Ok(CollationProfile::Installed(record)) => locale.collation = Some(*record),
-            Ok(CollationProfile::Russian) => locale.path_sort = Some(pathname::sort_russian),
+            Ok(CollationProfile::Russian(codeset)) => locale.path_sort = Some((pathname::sort_russian, *codeset)),
             _ => (),
         }
     }

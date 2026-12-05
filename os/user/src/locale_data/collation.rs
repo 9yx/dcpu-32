@@ -27,23 +27,38 @@ const KEY_BASE: u32 = 254;
 #[derive(Clone, Copy)]
 pub(crate) enum BuiltinOrder {
     Byte,
-    Russian,
+    Russian(LocaleCodeset),
+}
+
+impl BuiltinOrder {
+    pub(crate) fn codeset(self) -> LocaleCodeset {
+        match self {
+            Self::Byte => LocaleCodeset::UTF8,
+            Self::Russian(codeset) => codeset,
+        }
+    }
 }
 
 pub(crate) fn read_builtin_record(record: &[u8]) -> Option<BuiltinOrder> {
     match record.strip_prefix(BUILTIN_MAGIC)? {
         b"B" => Some(BuiltinOrder::Byte),
-        b"R" => Some(BuiltinOrder::Russian),
+        b"R" => Some(BuiltinOrder::Russian(LocaleCodeset::UTF8)),
+        [b'R', name @ ..] => {
+            let name = CStr::from_bytes_with_nul(name).ok()?;
+            LocaleCodeset::named(name.to_bytes()).map(BuiltinOrder::Russian)
+        }
         _ => None,
     }
 }
 
 pub(crate) fn write_builtin_record(order: BuiltinOrder, output: &mut [u8]) -> Option<&[u8]> {
-    let tag = match order {
-        BuiltinOrder::Byte => b"B",
-        BuiltinOrder::Russian => b"R",
-    };
-    write_parts(output, &[BUILTIN_MAGIC, tag])
+    match order {
+        BuiltinOrder::Byte => write_parts(output, &[BUILTIN_MAGIC, b"B"]),
+        BuiltinOrder::Russian(codeset) if codeset.name() == b"UTF-8" => {
+            write_parts(output, &[BUILTIN_MAGIC, b"R"])
+        }
+        BuiltinOrder::Russian(codeset) => write_parts(output, &[BUILTIN_MAGIC, b"R", codeset.name(), b"\0"]),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -87,8 +102,8 @@ pub fn read_record(record: &[u8]) -> Option<CollationRecord<'_>> {
 pub fn reencode_record<'a>(record: &[u8], codeset: LocaleCodeset, output: &'a mut [u8]) -> Option<&'a [u8]> {
     if let Some(builtin) = read_builtin_record(record) {
         return match builtin {
-            BuiltinOrder::Russian if codeset.name() != b"UTF-8" => None,
-            _ => write_parts(output, &[record]),
+            BuiltinOrder::Russian(_) => write_builtin_record(BuiltinOrder::Russian(codeset), output),
+            BuiltinOrder::Byte => write_parts(output, &[record]),
         };
     }
     let (_, payload) = split_input_codeset(record)?;

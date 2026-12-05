@@ -59,8 +59,8 @@ impl<'a> Output<'a> {
                 self.push(pattern.bytes())?;
             } else if self.len > start + 1 {
                 let paths = &mut self.words[start..self.len];
-                if let Some(sort) = locale.path_sort {
-                    sort(self.text, paths)?;
+                if let Some((sort, codeset)) = locale.path_sort {
+                    sort(self.text, paths, codeset)?;
                 } else {
                     sort_paths(self.text, paths, |left, right| {
                         locale.collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right))
