@@ -121,6 +121,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     get_ps: window::get_ps,
     release_ps: window::release_ps,
     get_clip_ps: window::get_clip_ps,
+    get_screen_ps: window::get_screen_ps,
 };
 
 fn device_rect(rect: RectL) -> Rect {

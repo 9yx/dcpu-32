@@ -2484,6 +2484,7 @@ fn check_cached_window_ps(
         if set_pos(thread, &pos) != 1 { return Err(line!()); }
     }
     check_clipped_window_ps(entry, thread, child)?;
+    check_screen_ps(entry, thread, child)?;
     let dc = NativeDc::default();
     let persistent = (dc_api.open)(child, Some(&dc));
     let mut first = cached_ps_storage();
@@ -2575,6 +2576,58 @@ fn check_clipped_window_ps(
     ps.fill_device_rectangle(pixel, -1).map_err(|_| line!())?;
     if release(bypass, Some(&mut slot)) != 1 || lock(thread, HWND_DESKTOP, 0) != 1 {
         return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_screen_ps(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, region::RegionKind, Point, Rect, Rgb};
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let lock: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(55, b"WINLOCKWINDOWUPDATE")?) };
+    let mut slot = cached_ps_storage();
+    for window in [0, child, HWND_OBJECT] {
+        if !get(window, Some(&mut slot)).is_null() { return Err(line!()); }
+    }
+    if !get(HWND_DESKTOP, None).is_null() { return Err(line!()); }
+
+    // This pixel is inside the visible child at desktop position (25, 36).
+    let sample = Point::new(25, 36);
+    for desktop in [HWND_DESKTOP, DESKTOP_WINDOW] {
+        let screen = get(desktop, Some(&mut slot));
+        let ps = slot.presentation().ok_or(line!())?;
+        if screen.is_null() || ps.query_clip_box()
+            != Ok((RegionKind::Simple, Rect::new(0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32)))
+            || ps.point_visible(Point::new(-1, -1)) != Ok(false)
+            || lock(thread, HWND_DESKTOP, child) != 1
+            || ps.point_visible(sample) != Ok(true)
+        {
+            return Err(line!());
+        }
+        let pixel = Rect::new(sample.x, sample.y, sample.x + 1, sample.y + 1);
+        let before = ps.pel_at(sample).map_err(|_| line!())?;
+        let (color, expected, restore) = if before == Rgb::WHITE {
+            (-1, Rgb::BLACK, -2)
+        } else {
+            (-2, Rgb::WHITE, -1)
+        };
+        ps.fill_device_rectangle(pixel, color).map_err(|_| line!())?;
+        if ps.pel_at(sample) != Ok(expected) { return Err(line!()); }
+        ps.fill_device_rectangle(pixel, restore).map_err(|_| line!())?;
+        if lock(thread, HWND_DESKTOP, 0) != 1 || lock(thread, HWND_DESKTOP, HWND_DESKTOP) != 1
+            || ps.point_visible(sample) != Ok(false) || lock(thread, HWND_DESKTOP, 0) != 1
+            || ps.point_visible(sample) != Ok(true) || release(screen, Some(&mut slot)) != 1
+        {
+            return Err(line!());
+        }
     }
     Ok(())
 }

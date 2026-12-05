@@ -68,6 +68,8 @@ WinGetPS uses a temporary lease to open a micro presentation space in caller-pro
 
 WinGetClipPS uses an explicit clipping profile for its temporary HPS. In build 4.99 the target window is the Z-order reference. PSF_CLIPSIBLINGS and PSF_CLIPUPWARDS exclude windows above it, and PSF_CLIPDOWNWARDS excludes windows below it. PSF_CLIPCHILDREN and PSF_CLIPSIBLINGS combine and take precedence over the parent and directional flags. PSF_LOCKWINDOWUPDATE permits drawing while WinLockWindowUpdate holds the window.
 
+WinGetScreenPS opens a temporary HPS for the whole display in `CachedWindowPs` storage. Pass HWND_DESKTOP or the desktop window handle. Top-level windows do not clip the screen HPS. A desktop update lock suppresses drawing, and WinReleasePS returns the lease.
+
 The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
 
 Window DC reads sample the displayed pixels inside the client clip. When the clip allows a window to draw over a child or sibling, the drawing appears immediately on the screen. A subsequent composition restores the covered window’s stored pixels.

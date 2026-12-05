@@ -374,6 +374,13 @@ pub(super) extern "C" fn get_ps(
     cached_ps(hwnd, None, slot)
 }
 
+pub(super) extern "C" fn get_screen_ps(
+    desktop: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
+) -> *mut () {
+    if session_window(desktop) != HWND_DESKTOP { return core::ptr::null_mut(); }
+    cached_ps(desktop, Some(0), slot)
+}
+
 pub(super) extern "C" fn get_clip_ps(
     hwnd: u32, _clip_window: u32, flags: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>,
 ) -> *mut () {

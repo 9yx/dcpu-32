@@ -300,6 +300,12 @@ pub extern "C" fn WINQUERYWINDOWDC(thread: &Thread<'_>, hwnd: u32) -> *const () 
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_dc)(thread, hwnd) }
 }
 
+#[link_section = ".text.os2.42"]
+#[no_mangle]
+pub extern "C" fn WINGETSCREENPS(desktop: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut () {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_screen_ps)(desktop, slot) }
+}
+
 #[link_section = ".text.os2.43"]
 #[no_mangle]
 pub extern "C" fn WINGETPS(hwnd: u32, slot: Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut () {

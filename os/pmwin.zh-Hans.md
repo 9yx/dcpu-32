@@ -70,6 +70,8 @@ WinGetPS 使用临时租约在调用方提供且地址固定的 `CachedWindowPs`
 
 WinGetClipPS 为临时 HPS 指定显式裁剪规则。与 4.99 版相同，Z 顺序以目标窗口为基准。PSF_CLIPSIBLINGS 和 PSF_CLIPUPWARDS 排除其上方的窗口，PSF_CLIPDOWNWARDS 排除其下方的窗口。PSF_CLIPCHILDREN 和 PSF_CLIPSIBLINGS 可以组合使用，优先于父窗口和方向裁剪标志。PSF_LOCKWINDOWUPDATE 允许在 WinLockWindowUpdate 锁定期间绘制。
 
+WinGetScreenPS 使用调用方提供的 `CachedWindowPs` 打开覆盖整个显示区域的临时 HPS，接受 HWND_DESKTOP 或桌面窗口句柄。该 HPS 的绘制区域覆盖顶层窗口。锁定桌面更新会暂停绘制。WinReleasePS 释放租约。
+
 原生 GPI 窗口光栅适配器将调用方持有的 HDC 与该流关联。适配器在绘制和查询可见性时刷新客户区裁剪，并将相邻写入合并为扫描线片段。客户区尺寸改变时，呈现空间保留其页面设置。
 
 窗口 HDC 读取客户区裁剪范围内当前显示的像素。如果裁剪规则允许绘制覆盖子窗口或同级窗口，绘制结果会立即出现在屏幕上。下一次合成时会恢复被覆盖窗口保存的像素。
