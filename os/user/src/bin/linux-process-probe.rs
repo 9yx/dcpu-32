@@ -154,6 +154,61 @@ fn future_pid_namespace() {
     write(1, b"Linux unshare PID ok\n").unwrap();
 }
 
+fn pidfd_namespace_for_children() {
+    use dcpu32_user::{exit, fork, getpid, getppid, pipe, read, EINVAL, ESRCH};
+    use dcpu32_user::linux_process::CLONE_NEWPID;
+    let controller = getpid().unwrap();
+    let original = pidfd_open(controller as i32, 0).unwrap();
+    let (receive, release) = pipe().unwrap();
+    let creator = fork().unwrap();
+    if creator == 0 {
+        dcpu32_user::setresgid(u32::MAX, u32::MAX, 1234).unwrap();
+        unshare(CLONE_NEWPID).unwrap();
+        let init = fork().unwrap();
+        if init == 0 {
+            assert_eq!(getpid(), Ok(1));
+            assert_eq!(setns(original, CLONE_NEWPID), Err(EINVAL));
+            assert_eq!(read(receive, &mut [0]), Ok(1));
+            exit(0);
+        }
+        dcpu32_user::setresgid(u32::MAX, u32::MAX, 0).unwrap();
+        let target = pidfd_open(init, 0).unwrap();
+        // Selecting this process restores the caller's own active namespace.
+        setns(original, CLONE_NEWPID).unwrap();
+        let outside = fork().unwrap();
+        if outside == 0 {
+            assert_ne!(getpid(), Ok(2));
+            use dcpu32_os_abi::capability::{Data, Header, VERSION_3, SYS_PTRACE};
+            use dcpu32_user::ffi::{capget, capset};
+            let mut header = Header { version: VERSION_3, pid: 0 };
+            let mut caps = [Data::default(); 2];
+            assert_eq!(capget(&mut header, caps.as_mut_ptr()), 0);
+            let saved = caps;
+            caps[0].effective &= !(1 << SYS_PTRACE);
+            assert_eq!(capset(&mut header, caps.as_ptr()), 0);
+            assert_eq!(setns(target, CLONE_NEWPID), Err(dcpu32_user::EPERM));
+            assert_eq!(capset(&mut header, saved.as_ptr()), 0);
+            setns(target, CLONE_NEWPID).unwrap();
+            let joined = fork().unwrap();
+            if joined == 0 {
+                assert_eq!(getpid(), Ok(2));
+                assert_eq!(getppid(), Ok(0));
+                exit(15);
+            }
+            assert_eq!(waitpid(joined, 0), Ok((joined, 15 << 8)));
+            exit(0);
+        }
+        assert_eq!(waitpid(outside, 0), Ok((outside, 0)));
+        write(release, b"x").unwrap();
+        assert_eq!(waitpid(init, 0), Ok((init, 0)));
+        assert_eq!(setns(target, CLONE_NEWPID), Err(ESRCH));
+        exit(0);
+    }
+    assert_eq!(waitpid(creator, 0), Ok((creator, 0)));
+    for fd in [original, receive, release] { close(fd).unwrap(); }
+    write(1, b"Linux pidfd setns PID ok\n").unwrap();
+}
+
 fn private_user_namespace() {
     use dcpu32_user::{fchown, open_mode, O_CREAT, O_RDWR};
     for (name, id) in [(b"/tmp/userns-owned".as_slice(), 1000), (b"/tmp/userns-foreign", 0)] {
@@ -352,6 +407,7 @@ fn pivot_mount_tree() {
 }
 
 fn run() -> i32 {
+    pidfd_namespace_for_children();
     private_user_namespace();
     pivot_mount_tree();
     write(1, b"Linux mount pivot ok\n").unwrap();

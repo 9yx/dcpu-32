@@ -5,7 +5,7 @@ use dcpu32_os_abi::capability as abi;
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Sets {
     pub(super) effective: u64,
-    permitted: u64,
+    pub(super) permitted: u64,
     inheritable: u64,
 }
 

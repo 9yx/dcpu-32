@@ -17,6 +17,7 @@
 #define CAP_SETFCAP 31
 #define CAP_SETPCAP 8
 #define CAP_NET_ADMIN 12
+#define CAP_SYS_PTRACE 19
 #define CAP_SYS_ADMIN 21
 #define CAP_SYS_NICE 23
 #define CAP_SYS_RESOURCE 24

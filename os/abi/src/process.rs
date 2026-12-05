@@ -21,6 +21,8 @@ pub const PROC_ID_MAP: u32 = 255;
 pub const PROC_MAP_FILE: u32 = 256;
 /// POSIX service: select a new PID namespace for children of authenticated caller A.
 pub const UNSHARE_CALLER_PID: u32 = 258;
+/// POSIX service: choose the active PID namespace of generation-tagged process B for caller A's future children. C is the target's saved GID from POSIX.
+pub const SETNS_CALLER_PID: u32 = 259;
 /// POSIX service: A identifies its blocked caller. B marks GID lanes by bit,
 /// C/D/X carry three IDs. By default the reply contains namespace IDs.
 pub const CALLER_TRANSLATE_IDS: u32 = 257;

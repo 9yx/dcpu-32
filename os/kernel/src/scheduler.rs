@@ -180,6 +180,7 @@ struct Task {
     user_namespace: u8,
     pid_path: pid_namespace::PidPath,
     next_namespace_pid: u32,
+    pid_namespace_owner: u8, // User namespace owning the PID namespace created for this init.
     children_pid_namespace: pid_namespace::Children,
     pid: u32, // Generation-tagged task ID used for IPC and synchronization.
     process_id: u32,
@@ -220,6 +221,7 @@ impl Task {
         user_namespace: 0,
         pid_path: pid_namespace::PidPath::ROOT,
         next_namespace_pid: 2,
+        pid_namespace_owner: 0,
         children_pid_namespace: pid_namespace::Children::Current,
         pid: 0,
         process_id: 0,
@@ -1049,6 +1051,7 @@ impl Kernel {
             user_namespace,
             pid_path: path,
             next_namespace_pid: 2,
+            pid_namespace_owner: if new_pid { user_namespace } else { self.tasks[parent].user_namespace },
             children_pid_namespace: pid_namespace::Children::Current,
             pid,
             process_id: pid,
@@ -1908,6 +1911,7 @@ impl Kernel {
                 self.cancellation_call(caller, frame.regs[B], frame.regs[A]);
             }
             (process_abi::START_CALLER_THREAD, SERVER) => self.start_caller_thread(&mut transfer),
+            (process_abi::SETNS_CALLER_PID, SERVER) => self.setns_caller_pid_namespace(frame.regs[B], frame.regs[C]),
             (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_pid_namespace(),
             (FORK_CALLER, SERVER) => self.fork_caller(copy, &mut transfer),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
@@ -3983,6 +3987,31 @@ mod tests {
         let endpoint = k.tasks[SERVER].frame.regs[B];
         run(k, SERVER, 3, owner, [0, endpoint, 0, 0]);
         (task_slot(endpoint).unwrap(), k.tasks[parent].frame.payload()[1])
+    }
+
+    #[test]
+    fn pidfd_setns_checks_namespace_owner_and_retains_the_selection_on_error() {
+        let mut kernel = boot();
+        let both = process_abi::FORK_NEW_PID_NAMESPACE | process_abi::FORK_NEW_USER_NAMESPACE;
+        let (init, init_pid) = fork_with_pid_flags(&mut kernel, CLIENT, both);
+        let (other, other_pid) = fork_with_pid_flags(&mut kernel, CLIENT, both);
+        assert_ne!(kernel.tasks[init].user_namespace, kernel.tasks[other].user_namespace);
+        let join = |k: &mut Kernel, caller: usize, target| {
+            let pid = k.tasks[caller].pid;
+            run(k, caller, 1, SERVER_PID, [0; 4]);
+            run(k, SERVER, 2, 0, [0; 4]);
+            run(k, SERVER, process_abi::SETNS_CALLER_PID, pid, [target, 0, 0, 0]);
+            let errno = k.tasks[SERVER].frame.regs[B];
+            run(k, SERVER, 3, pid, [errno, 0, 0, 0]);
+            errno
+        };
+        assert_eq!(join(&mut kernel, CLIENT, init_pid), 0);
+        assert_eq!(join(&mut kernel, init, other_pid), EPERM);
+        assert!(kernel.tasks[init].children_pid_namespace == pid_namespace::Children::Current);
+        assert_eq!(join(&mut kernel, CLIENT, init_pid + MAX_TASKS as u32), ESRCH);
+        assert!(kernel.tasks[CLIENT].children_pid_namespace == pid_namespace::Children::WithInit(init_pid));
+        let (member, _) = fork_with_pid_flags(&mut kernel, CLIENT, 0);
+        assert_eq!(kernel.visible_process_id(member, init_pid), 1);
     }
 
     #[test]

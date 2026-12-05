@@ -246,7 +246,7 @@ impl<D: BlockDevice> Server<'_, D> {
             let net = if arg & CLONE_NEWNET != 0 { Some(self.free_network_group()?) } else { None };
             let mount_group = if arg & CLONE_NEWNS != 0 { Some(self.fs.mounts.copy_group(tid, &self.files)?) } else { None };
             if arg & CLONE_NEWPID != 0 {
-                (self.unshare_pid_namespace)(tid)?;
+                (self.select_pid_namespace)(tid, None)?;
             }
             if let Some(mount_group) = mount_group {
                 self.fs.mounts.assign(tid, pid, mount_group);
@@ -263,7 +263,7 @@ impl<D: BlockDevice> Server<'_, D> {
             }
             return Ok(0);
         }
-        if !self.may_administer_uts(tid, slot) {
+        if !(op == UTS_SETNS && request[2] == CLONE_NEWPID) && !self.may_administer_uts(tid, slot) {
             return Err(EPERM);
         }
         match op {
@@ -302,7 +302,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     }
                 }
                 let flags = request[2];
-                if flags == 0 || flags & !(CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWNS) != 0 {
+                if flags == 0 || flags & !(CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWUTS | CLONE_NEWNS) != 0 {
                     return Err(EINVAL);
                 }
                 let target = self.process_handle_pid(handle).ok_or(EINVAL)?;
@@ -312,6 +312,11 @@ impl<D: BlockDevice> Server<'_, D> {
                 }
                 if flags & CLONE_NEWNS != 0 {
                     self.require_private_fs(tid, pid)?;
+                }
+                if flags & CLONE_NEWPID != 0 {
+                    (self.select_pid_namespace)(tid, Some((target, owner.credentials.group.values()[2])))?;
+                }
+                if flags & CLONE_NEWNS != 0 {
                     self.fs.mounts.assign(tid, pid, self.fs.mounts.group(target));
                 }
                 if flags & CLONE_NEWNET != 0 { self.uts.assign_network(tid, pid, self.uts.network(target)); }

@@ -146,6 +146,32 @@ impl Kernel {
         }
     }
 
+    pub(super) fn setns_caller_pid_namespace(&mut self, endpoint: u32, saved_gid: u32) {
+        use super::{SERVER, EINVAL, EPERM, ESRCH};
+        use dcpu32_os_abi::capability::SYS_ADMIN;
+        let Some(caller) = self.transaction_owner() else { return };
+        let Some(target) = self.process_slot(endpoint).filter(|&slot| self.tasks[slot].alive()) else {
+            return self.tasks[SERVER].error(ESRCH);
+        };
+        let task = &self.tasks[caller];
+        let path = &self.tasks[target].pid_path;
+        let init = path.init();
+        let owner = init.map_or(0, |id| self.tasks[task_slot(id).unwrap()].pid_namespace_owner);
+        if !task.may_create_pid_namespace() || !self.capable_in(caller, owner, SYS_ADMIN)
+            || !self.may_read_pidfd_namespaces(caller, target, saved_gid) {
+            return self.tasks[SERVER].error(EPERM);
+        }
+        if path.number_in(&task.pid_path, endpoint) == 0 {
+            return self.tasks[SERVER].error(EINVAL);
+        }
+        self.tasks[caller].children_pid_namespace = if init == task.pid_path.init() {
+            Children::Current
+        } else {
+            Children::WithInit(init.unwrap())
+        };
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+    }
+
     pub(super) fn fork_namespace_parent(&self, parent: usize, new_pid: bool) -> Result<(usize, bool), u32> {
         use Children::*;
         match self.tasks[parent].children_pid_namespace {

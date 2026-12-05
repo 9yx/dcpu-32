@@ -180,6 +180,23 @@ impl MapFile {
 }
 
 impl Kernel {
+    pub(super) fn capable_in(&self, caller: usize, namespace: u8, bit: u32) -> bool {
+        Authority::from_task(&self.tasks[caller]).capable(&self.user_namespaces, namespace, bit)
+    }
+
+    pub(super) fn may_read_pidfd_namespaces(&self, caller: usize, target: usize, saved_gid: u32) -> bool {
+        let reader = &self.tasks[caller];
+        let task = &self.tasks[target];
+        if reader.process_id == task.process_id || self.capable_in(caller, task.user_namespace, cap::SYS_PTRACE) {
+            return true;
+        }
+        let ids = task.user_ids;
+        reader.user_namespace == task.user_namespace
+            && [ids.real, ids.effective, ids.saved] == [reader.user_ids.real; 3]
+            && task.group_ids == [reader.group_ids[0]; 2] && saved_gid == reader.group_ids[0]
+            && task.sets().permitted & !reader.sets().permitted == 0
+    }
+
     fn open_map_file(&mut self, viewer: usize, endpoint: u32, kind: u32) -> Result<u32, u32> {
         if kind > abi::SETGROUPS { return Err(EINVAL); }
         let target = self.proc_target(viewer, endpoint)?;

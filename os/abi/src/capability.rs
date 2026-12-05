@@ -16,6 +16,7 @@ pub const SETUID: u32 = 7;
 pub const SETFCAP: u32 = 31;
 pub const SETPCAP: u32 = 8;
 pub const NET_ADMIN: u32 = 12;
+pub const SYS_PTRACE: u32 = 19;
 pub const SYS_ADMIN: u32 = 21;
 pub const SYS_NICE: u32 = 23;
 pub const SYS_RESOURCE: u32 = 24;
@@ -24,6 +25,7 @@ pub const SUPPORTED: u64 = FILE_CAPS as u64 | 1 << KILL
     | 1 << SETGID | 1 << SETUID | 1 << SETFCAP
     | 1 << SETPCAP
     | 1 << NET_ADMIN
+    | 1 << SYS_PTRACE
     | 1 << SYS_ADMIN
     | 1 << SYS_NICE
     | 1 << SYS_RESOURCE

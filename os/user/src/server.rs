@@ -278,7 +278,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
     file_caps: Option<crate::credentials::FileCaps>,
     identity_check: fn(u32, u32, bool, u32) -> bool,
-    unshare_pid_namespace: fn(u32) -> Result<(), u32>,
+    select_pid_namespace: fn(u32, Option<(u32, u32)>) -> Result<(), u32>,
     capability_check: fn(u32, u32, u32) -> bool,
     may_exec_setid: fn(u32, u32, u32) -> bool,
 }
@@ -358,7 +358,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             translate_ids: |_, _, ids| Ok(ids),
             file_caps: None,
             identity_check: |_, _, _, euid| euid == 0,
-            unshare_pid_namespace: |_| Err(ENOSYS),
+            select_pid_namespace: |_, _| Err(ENOSYS),
             capability_check: |_, _, euid| euid == 0,
             may_exec_setid: |_, _, _| true,
         }
@@ -517,8 +517,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         self
     }
 
-    pub const fn with_pid_unshare(mut self, unshare: fn(u32) -> Result<(), u32>) -> Self {
-        self.unshare_pid_namespace = unshare;
+    pub const fn with_pid_namespace(mut self, select: fn(u32, Option<(u32, u32)>) -> Result<(), u32>) -> Self {
+        self.select_pid_namespace = select;
         self
     }
 
