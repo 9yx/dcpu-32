@@ -97,6 +97,7 @@ LC_ALL=C grep -Fix XX /case-regex
 localedef -i /collation-expansion /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
+LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-escaped-weight
 localedef -i /collation-expansion-position /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /expansion-words
 if localedef -c -i /collation-range /tmp/custom; then exit 205; else case $? in 1) ;; *) exit 206;; esac; fi
@@ -823,12 +824,13 @@ echo ifs-characters-ok
         add("case-1251", b"\xe0\xc0\n")
         add("fixed-case", b"K\xe2\x84\xaa\nx\xe2\x84\xaakz\nKx\n")
         add("fixed-patterns", b"Kk\nx\xe2\x84\xaaKz\n")
-        expansion = (b'LC_COLLATE\norder_start backward\n<a>\n<b>\n<U003B>\n<U0023>\n'
-                     b'<x> "<a><b>"\n<y> ";#" # literal weights\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
+        expansion = (b'comment_char ;\nLC_COLLATE\norder_start backward\n<a>\n<b>\n\\;\n<U0023>\n'
+                     b'<x> "<a><b>"\n<y> ";#" ; literal weights\n<z> \\;\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
         add("collation-expansion", expansion)
         add("collation-expansion-position", expansion.replace(b"backward\n", b"backward,position\n"))
         add("expansion-equivalence-a", b"ba\nx\n")
         add("expansion-equivalence-b", b"x\nba\n")
+        add("expansion-escaped-weight", b"z\n;\nz\n")
         add("expansion-words", b"y\nab\nx\nba\na\n#;\nb\n")
         add("collation-range", b'LC_COLLATE\norder_start\n...\n<C>\n... ...\n<F>\n'
             b'<Q> <D>\n<R> "<D><E>"\n...\norder_end\nEND LC_COLLATE\n')

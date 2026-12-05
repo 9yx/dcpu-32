@@ -365,12 +365,9 @@ fn identify(
 }
 
 fn symbolic_keyword(line: &[u8], escape: u8, comment: u8) -> (&[u8], &[u8]) {
-    if let Ok((_, rest)) = symbolic_prefix(line, escape) {
-        if rest.first().is_none_or(|&byte| byte.is_ascii_whitespace() || byte == comment) {
-            return (&line[..line.len() - rest.len()], rest.trim_ascii_start());
-        }
-    }
-    keyword(line, comment)
+    let split = symbolic_separator(line, escape, |byte| byte.is_ascii_whitespace() || byte == comment);
+    let (key, tail) = line.split_at(split);
+    (key, tail.trim_ascii_start())
 }
 
 fn levels(source: &[u8]) -> Result<Vec<u8>, Error> {
