@@ -450,7 +450,21 @@ fn check_window_state(
     {
         return Err(line!());
     }
-    check_window_surface(&entry, api, thread, hab, root)?;
+    check_window_surface(&entry, api, thread, hab, root, b"native PMWIN surface visible\n")?;
+    let child_pos = WindowPos {
+        flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, width: 50, height: 60, x: -1, y: 0, window: child,
+        ..WindowPos::default()
+    };
+    if set_pos(thread, &child_pos) != 1 { return Err(line!()); }
+    if validate(thread, root, None, 1) != 1
+        || invalidate(thread, root, Some(&RectL::new(0, 0, 3, 2)), 1) != 1
+        || query_update(thread, child, Some(&mut rect)) != 1 || rect != RectL::new(1, 0, 4, 2)
+        || validate(thread, root, None, 1) != 1
+        || query_update(thread, child, Some(&mut rect)) != 0 || rect != RectL::EMPTY
+    {
+        return Err(line!());
+    }
+    check_window_surface(&entry, api, thread, hab, child, b"native PMWIN child surface visible\n")?;
     if invalidate(thread, root, Some(&RectL::new(-3, 5, 10, 70)), 0) != 1
         || invalidate(thread, root, Some(&RectL::new(8, 2, 20, 8)), 0) != 1
         || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 2, 20, 60)
@@ -472,7 +486,7 @@ fn paint_storage<'a>() -> Box<Option<dcpu32_gpi::Gpi<'a>>> {
 #[inline(never)]
 fn check_window_surface(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
-    hab: u32, hwnd: u32,
+    hab: u32, hwnd: u32, marker: &[u8],
 ) -> Result<(), u32> {
     use dcpu32_gpi::{
         bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
@@ -549,7 +563,7 @@ fn check_window_surface(
     {
         return Err(line!());
     }
-    write_all(1, b"native PMWIN surface visible\n").map_err(|_| line!())?;
+    write_all(1, marker).map_err(|_| line!())?;
     // Let the image test sample the framebuffer before the window is destroyed.
     dcpu32_user::time::nanosleep(Timespec::new(0, 50_000_000), None)
         .map_err(|_| line!())

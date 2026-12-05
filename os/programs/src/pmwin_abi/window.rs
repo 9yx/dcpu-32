@@ -334,15 +334,15 @@ pub(super) extern "C" fn query_window_rect(thread: &Thread<'_>, hwnd: u32, outpu
 
 pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
-    if children != 0 { return 0; }
     let rect = bounds.map(|rect| [rect.left, rect.bottom, rect.right, rect.top]);
-    u32::from(write_record(fd, &wire::invalidate(hwnd, rect)).is_ok())
+    u32::from(write_record(fd, &wire::invalidate(hwnd, rect, children != 0)).is_ok())
 }
 
 pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
     let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
-    if bounds.is_some() || children != 0 { return 0; }
-    u32::from(write_record(fd, &wire::window_request(0, 0, wire::VALIDATE_WINDOW, hwnd)).is_ok())
+    if bounds.is_some() { return 0; }
+    let flags = u16::from(children != 0);
+    u32::from(write_record(fd, &wire::window_request(flags, 0, wire::VALIDATE_WINDOW, hwnd)).is_ok())
 }
 
 pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
@@ -397,7 +397,7 @@ pub(super) extern "C" fn end_paint(thread: &Thread<'_>, paint: &mut Paint<'_, '_
             return true;
         }
         let rect = [bounds.left, bounds.bottom, bounds.right, bounds.top];
-        let _ = write_record(fd, &wire::invalidate(hwnd, Some(rect)));
+        let _ = write_record(fd, &wire::invalidate(hwnd, Some(rect), false));
         false
     }))
 }

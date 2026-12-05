@@ -13,6 +13,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut output = Vec::new();
     let mut idle = 0;
     let mut painted = false;
+    let mut child_painted = false;
     for _ in 0..30_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
@@ -27,12 +28,23 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert_eq!(frame.pixels[offset + 1], frame.pixels[offset + 4]);
             painted = true;
         }
-        let success = b"native PMWIN queue passed\n";
-        if output.windows(success.len()).any(|line| line == success) {
+        let child = b"native PMWIN child surface visible\n";
+        if !child_painted && output.windows(child.len()).any(|line| line == child) {
             assert!(painted);
             let frame = machine.bus.hgc().unwrap().frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;
+            assert_eq!(frame.pixels[offset - 1], frame.pixels[offset]);
+            assert_ne!(frame.pixels[offset], frame.pixels[offset + 2]);
+            assert_eq!(frame.pixels[offset], frame.pixels[offset + 3]);
+            child_painted = true;
+        }
+        let success = b"native PMWIN queue passed\n";
+        if output.windows(success.len()).any(|line| line == success) {
+            assert!(child_painted);
+            let frame = machine.bus.hgc().unwrap().frame();
+            let offset = (frame.height - 30 - 60) * frame.width + 20;
             assert_eq!(frame.pixels[offset], frame.pixels[offset + 1]);
+            assert_eq!(frame.pixels[offset], frame.pixels[offset + 2]);
             return;
         }
         if steps == 0 {

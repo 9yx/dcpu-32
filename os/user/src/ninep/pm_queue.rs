@@ -88,9 +88,10 @@ pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: boo
     out
 }
 
-pub fn invalidate(window: u32, bounds: Option<[i32; 4]>) -> [u8; 28] {
+pub fn invalidate(window: u32, bounds: Option<[i32; 4]>, children: bool) -> [u8; 28] {
     let mut out = [0; 28];
-    out[..12].copy_from_slice(&window_request(u16::from(bounds.is_some()), 0, INVALIDATE_WINDOW, window));
+    let flags = u16::from(bounds.is_some()) | (u16::from(children) << 1);
+    out[..12].copy_from_slice(&window_request(flags, 0, INVALIDATE_WINDOW, window));
     for (field, value) in out[12..].as_chunks_mut::<4>().0.iter_mut().zip(bounds.unwrap_or_default()) {
         *field = value.to_le_bytes();
     }

@@ -71,6 +71,12 @@ struct PmWindow {
     damage: Option<[i32; 4]>,
 }
 
+pub(crate) struct PmSurfacePlacement {
+    pub depth: usize,
+    pub top_left: [i64; 2],
+    pub clip: [i64; 4],
+}
+
 const PM_HWND: u32 = 1 << 31;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
@@ -189,12 +195,17 @@ impl SessionWindows {
         Ok(PM_HWND | id)
     }
 
-    fn pm_window(&self, hwnd: u32) -> Option<PmWindow> {
+    fn pm_entry(&self, hwnd: u32) -> Option<(&Window, PmWindow)> {
         if hwnd & PM_HWND == 0 {
             return None;
         }
         let id = hwnd & !PM_HWND;
-        self.windows.iter().flatten().find(|window| window.id == id)?.pm
+        let window = self.windows.iter().flatten().find(|window| window.id == id)?;
+        Some((window, window.pm?))
+    }
+
+    fn pm_window(&self, hwnd: u32) -> Option<PmWindow> {
+        Some(self.pm_entry(hwnd)?.1)
     }
 
     pub(crate) fn pm_queue(&self, hwnd: u32) -> Option<u32> {
@@ -202,18 +213,60 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_desktop_surface(&self, process: u32, hwnd: u32) -> Option<[i32; 4]> {
-        let pm = self.pm_window(hwnd)?;
-        (pm.parent == 1 && self.windows.iter().flatten().any(|window|
-            window.id == (hwnd & !PM_HWND) && window.process == process)).then_some(pm.bounds)
+        let (window, pm) = self.pm_entry(hwnd)?;
+        if window.process != process { return None; }
+        let mut ancestor = pm.parent;
+        while let Some(parent) = self.pm_window(ancestor) {
+            ancestor = parent.parent;
+        }
+        (ancestor == 1).then_some(pm.bounds)
     }
 
-    pub(crate) fn pm_surface_placement(&self, hwnd: u32) -> Option<(u32, [i32; 4])> {
-        let pm = self.pm_window(hwnd)?;
-        if pm.parent != 1 || !pm.visible {
-            return None;
+    /// Window origin and visible ancestor bounds in desktop PM coordinates (y up).
+    pub(crate) fn pm_surface_placement(&self, hwnd: u32) -> Option<PmSurfacePlacement> {
+        self.pm_geometry(hwnd, 1)
+    }
+
+    fn pm_geometry(&self, mut hwnd: u32, ancestor: u32) -> Option<PmSurfacePlacement> {
+        let [_, _, width, height] = self.pm_window(hwnd)?.bounds.map(i64::from);
+        let mut top_left = [0, height];
+        let mut clip = [0, 0, width, height];
+        let mut depth = 0;
+        while hwnd != ancestor {
+            let window = self.pm_window(hwnd)?;
+            if !window.visible { return None; }
+            let [x, y, width, height] = window.bounds.map(i64::from);
+            let [left, bottom, right, top] = clip;
+            let bounds = [left.max(0), bottom.max(0), right.min(width), top.min(height)];
+            if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] { return None; }
+            let [left, bottom, right, top] = bounds;
+            clip = [left + x, bottom + y, right + x, top + y];
+            top_left[0] += x;
+            top_left[1] += y;
+            hwnd = window.parent;
+            depth += 1;
         }
-        let window = self.windows.iter().flatten().find(|window| window.id == (hwnd & !PM_HWND))?;
-        Some((window.sibling_order, pm.bounds))
+        Some(PmSurfacePlacement { depth, top_left, clip })
+    }
+
+    /// Back-to-front paint order: parent first, then sibling branches by z-order.
+    pub(crate) fn compare_pm_surfaces(&self, (mut a, a_depth): (u32, usize), (mut b, b_depth): (u32, usize)) -> core::cmp::Ordering {
+        for _ in b_depth..a_depth {
+            a = self.pm_window(a).unwrap().parent;
+        }
+        for _ in a_depth..b_depth {
+            b = self.pm_window(b).unwrap().parent;
+        }
+        if a == b { return a_depth.cmp(&b_depth); }
+        loop {
+            let (left, left_pm) = self.pm_entry(a).unwrap();
+            let (right, right_pm) = self.pm_entry(b).unwrap();
+            if left_pm.parent == right_pm.parent {
+                return right.sibling_order.cmp(&left.sibling_order).then_with(|| a.cmp(&b));
+            }
+            a = left_pm.parent;
+            b = right_pm.parent;
+        }
     }
 
     fn pm_window_mut(&mut self, hwnd: u32) -> Option<&mut PmWindow> {
@@ -272,20 +325,51 @@ impl SessionWindows {
         Ok(())
     }
 
-    pub(crate) fn invalidate_pm(&mut self, hwnd: u32, bounds: Option<[i32; 4]>) -> Result<(), u32> {
+    fn invalidate_pm_window(&mut self, hwnd: u32, rect: [i32; 4]) -> Result<(), u32> {
         let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
-        let [_, _, width, height] = window.bounds;
+        window.damage = Some(window.damage.map_or(rect, |old| [
+            rect[0].min(old[0]), rect[1].min(old[1]), rect[2].max(old[2]), rect[3].max(old[3]),
+        ]));
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_pm(&mut self, hwnd: u32, bounds: Option<[i32; 4]>, children: bool) -> Result<(), u32> {
+        let [_, _, width, height] = self.pm_window(hwnd).ok_or(ENOENT)?.bounds;
         let client = [0, 0, width, height];
-        if let Some(rect) = pm_clip(bounds.unwrap_or(client), client) {
-            window.damage = Some(window.damage.map_or(rect, |old| [
-                rect[0].min(old[0]), rect[1].min(old[1]), rect[2].max(old[2]), rect[3].max(old[3]),
-            ]));
+        let Some(rect) = pm_clip(bounds.unwrap_or(client), client) else { return Ok(()); };
+        self.invalidate_pm_window(hwnd, rect)?;
+        if children && self.pm_visible(hwnd) {
+            let [left, bottom, right, top] = rect.map(i64::from);
+            for slot in 0..self.windows.len() {
+                let Some(window) = self.windows[slot].as_ref() else { continue; };
+                let Some(child) = window.pm else { continue; };
+                let target = window.id | PM_HWND;
+                if target == hwnd { continue; }
+                let Some(placement) = self.pm_geometry(target, hwnd) else { continue; };
+                let [cl, cb, cr, ct] = placement.clip;
+                let clipped = [left.max(cl), bottom.max(cb), right.min(cr), top.min(ct)];
+                if clipped[0] < clipped[2] && clipped[1] < clipped[3] {
+                    let [x, top_y] = placement.top_left;
+                    let y = top_y - i64::from(child.bounds[3]);
+                    let [l, b, r, t] = clipped;
+                    self.invalidate_pm_window(target, [(l - x) as i32, (b - y) as i32, (r - x) as i32, (t - y) as i32])?;
+                }
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn validate_pm(&mut self, hwnd: u32) -> Result<(), u32> {
+    pub(crate) fn validate_pm(&mut self, hwnd: u32, children: bool) -> Result<(), u32> {
         self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage = None;
+        if children {
+            for slot in 0..self.windows.len() {
+                let Some(window) = self.windows[slot].as_ref() else { continue; };
+                let target = window.id | PM_HWND;
+                if target != hwnd && self.pm_in_subtree(hwnd, target) {
+                    self.pm_window_mut(target).unwrap().damage = None;
+                }
+            }
+        }
         Ok(())
     }
 

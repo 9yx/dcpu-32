@@ -390,22 +390,25 @@ impl ChildLayers {
         if base.is_none() && !self.pm_output { return }
         let mut order = [(0, 0, 0, (0, 0), [0; 4], 0u8); LAYER_LIMIT];
         let mut count = 0;
-        let mut pm_order = [(core::cmp::Reverse(0), 0, 0, [0; 2], [0; 4]); LAYER_LIMIT];
+        let mut pm_order = [(0, 0, 0, [0i64; 2], [0; 4]); LAYER_LIMIT];
         let mut pm_count = 0;
         for (slot, &surface) in self.surfaces.iter().enumerate() {
             let Some(surface) = surface else { continue };
             if surface.pm {
-                let Some((rank, [left, bottom, width, height])) = windows.pm_surface_placement(surface.window) else {
+                let Some(placement) = windows.pm_surface_placement(surface.window) else {
                     continue;
                 };
-                let top = (HGC_HEIGHT as i32).saturating_sub(bottom.saturating_add(height));
-                let bounds = intersect(SCREEN, [
-                    left, top,
-                    left.saturating_add(width.min(surface.bounds[2])),
-                    top.saturating_add(height.min(surface.bounds[3])),
-                ]);
-                if !empty(bounds) {
-                    pm_order[pm_count] = (core::cmp::Reverse(rank), surface.window, slot, [left, top], bounds);
+                let [left, y] = placement.top_left;
+                let height = HGC_HEIGHT as i64;
+                let top = height - y;
+                let [clip_left, clip_bottom, clip_right, clip_top] = placement.clip;
+                let bounds = [
+                    left.max(clip_left).max(0), top.max(height - clip_top).max(0),
+                    (left + i64::from(surface.bounds[2])).min(clip_right).min(HGC_WIDTH as i64),
+                    (top + i64::from(surface.bounds[3])).min(height - clip_bottom).min(height),
+                ];
+                if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
+                    pm_order[pm_count] = (surface.window, placement.depth, slot, [left, top], bounds.map(|edge| edge as i32));
                     pm_count += 1;
                 }
                 continue;
@@ -431,7 +434,9 @@ impl ChildLayers {
                 return;
             }
         }
-        pm_order[..pm_count].sort_unstable();
+        pm_order[..pm_count].sort_unstable_by(|&(a, a_depth, ..), &(b, b_depth, ..)| {
+            windows.compare_pm_surfaces((a, a_depth), (b, b_depth))
+        });
         order[..count].sort_unstable_by(|&(a_depth, a_id, a_slot, a_root, ..), &(b_depth, b_id, b_slot, b_root, ..)| {
             a_root.cmp(&b_root).then_with(|| windows.compare_branches(
                 (a_depth, a_id, self.surfaces[a_slot].unwrap().owner),
@@ -492,10 +497,10 @@ impl ChildLayers {
                 let y = y as i32;
                 if !(top..bottom).contains(&y) { continue; }
                 let surface = self.surfaces[slot].unwrap();
-                let start = (y - source_top) as usize * surface.stride();
+                let start = (i64::from(y) - source_top) as usize * surface.stride();
                 let source = &self.pixels[slot][start..start + surface.stride()];
                 for x in left..right {
-                    write_bit(&mut row, x as usize, bit_is_set(source, (x - source_left) as usize));
+                    write_bit(&mut row, x as usize, bit_is_set(source, (i64::from(x) - source_left) as usize));
                 }
             }
             display.stage(start, &row);

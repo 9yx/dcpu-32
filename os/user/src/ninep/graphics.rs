@@ -1054,10 +1054,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             let [mode, op, hwnd, left, bottom, right, top] = *record.as_chunks::<4>().0 else { unreachable!() };
             let hwnd = u32::from_le_bytes(hwnd);
             let mode = u32::from_le_bytes(mode);
-            if u32::from_le_bytes(op) != pm_queue::INVALIDATE_WINDOW || mode > 1 { return Err(EINVAL); }
+            if u32::from_le_bytes(op) != pm_queue::INVALIDATE_WINDOW || mode > 3 { return Err(EINVAL); }
             self.pm_queues.owner_for_window_request(queue)?;
             if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
-            self.windows.invalidate_pm(hwnd, (mode == 1).then(|| [left, bottom, right, top].map(i32::from_le_bytes)))?;
+            let bounds = (mode & 1 != 0).then(|| [left, bottom, right, top].map(i32::from_le_bytes));
+            self.windows.invalidate_pm(hwnd, bounds, mode & 2 != 0)?;
             return Ok(record.len());
         }
         if let Ok(record) = <&[u8; 16]>::try_from(bytes) {
@@ -1086,9 +1087,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.pm_queues.set_reply(queue, u32::from(self.windows.pm_visible(window)));
                         return Ok(record.len());
                     }
-                    pm_queue::VALIDATE_WINDOW if range == [0; 4] => {
+                    pm_queue::VALIDATE_WINDOW if u32::from_le_bytes(range) <= 1 => {
                         if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
-                        self.windows.validate_pm(window)?;
+                        self.windows.validate_pm(window, range[0] != 0)?;
                         return Ok(record.len());
                     }
                     pm_queue::QUERY_DAMAGE | pm_queue::TAKE_DAMAGE if range == [0; 4] => {
@@ -3807,26 +3808,54 @@ mod tests {
         let queue = export.open_io(node, O_RDWR, 10).unwrap();
         export.write(queue, 0, &pm_queue::bind(5, 2)).unwrap();
         export.read(queue, 0, &mut [0; 4]).unwrap();
-        let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1);
-        let mut windows = [0; 2];
-        for hwnd in &mut windows {
+        let mut create_window = |parent| {
+            let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent);
             export.write(queue, 0, &create).unwrap();
             let mut reply = [0; 4];
             export.read(queue, 0, &mut reply).unwrap();
-            *hwnd = u32::from_le_bytes(reply);
-        }
-        let [back, front] = windows;
+            u32::from_le_bytes(reply)
+        };
+        let back = create_window(1);
+        let front = create_window(1);
+        let child = create_window(front);
+        let grandchild = create_window(child);
         let position = |hwnd, x: i32, flags, behind| {
             let mut request = [0; 32];
+            let y = if hwnd == child || hwnd == grandchild { 0 } else { HGC_HEIGHT as u32 - 1 };
             sysmem::encode(&mut request, &[flags, pm_queue::POSITION_WINDOW, hwnd, x as u32,
-                HGC_HEIGHT as u32 - 1, 8, 1, behind]);
+                y, 8, 1, behind]);
             request
         };
         export.write(queue, 0, &position(back, 0, 1, 3)).unwrap();
         export.write(queue, 0, &position(front, 0, 1, 3)).unwrap();
+        export.write(queue, 0, &position(child, -2, 1, 3)).unwrap();
+        export.write(queue, 0, &position(grandchild, 2, 1, 3)).unwrap();
+        let damage = pm_queue::invalidate(front, Some([1, 0, 3, 1]), true);
+        export.write(queue, 0, &damage).unwrap();
+        let query_damage = |export: &mut GraphicsExport<'_, _>, window| {
+            let query = pm_queue::window_request(0, 0, pm_queue::QUERY_DAMAGE, window);
+            export.write(queue, 0, &query).unwrap();
+            let mut reply = [0; 16];
+            assert_eq!(export.read(queue, 0, &mut reply), Ok(16));
+            sysmem::words::<4>(&reply).unwrap()
+        };
+        assert_eq!(query_damage(&mut export, child), [3, 0, 5, 1]);
+        assert_eq!(query_damage(&mut export, grandchild), [1, 0, 3, 1]);
+        assert_eq!(query_damage(&mut export, back), [0; 4]);
+        let validate = pm_queue::window_request(1, 0, pm_queue::VALIDATE_WINDOW, front);
+        export.write(queue, 0, &validate).unwrap();
+        assert_eq!(query_damage(&mut export, front), [0; 4]);
+        assert_eq!(query_damage(&mut export, child), [0; 4]);
+        assert_eq!(query_damage(&mut export, grandchild), [0; 4]);
+        export.write(queue, 0, &position(child, -2, 0, 0)).unwrap();
+        export.write(queue, 0, &damage).unwrap();
+        assert_eq!(query_damage(&mut export, child), [0; 4]);
+        assert_eq!(query_damage(&mut export, grandchild), [0; 4]);
+        export.write(queue, 0, &validate).unwrap();
 
         for (hwnd, owner, pixels, result) in [(back, 11, 0x80, Err(EPERM)),
-            (back, 10, 0x80, Ok(21)), (front, 10, 0x40, Ok(21))]
+            (back, 10, 0x80, Ok(21)), (front, 10, 0x40, Ok(21)),
+            (child, 11, 0x20, Err(EPERM)), (child, 10, 0x20, Ok(21))]
         {
             let control = export.open_io(GraphicsNode::Standard(DeviceNode::SysmemControl), O_RDWR, owner).unwrap();
             let mut request = [0; sysmem::CREATE_BYTES];
@@ -3853,6 +3882,14 @@ mod tests {
         assert_eq!(visible.get().0, 0x80);
         export.write(queue, 0, &position(front, 1, 1, 0)).unwrap();
         assert_eq!(visible.get().0, 0xa0);
+        export.write(queue, 0, &position(child, -2, 1, 0)).unwrap();
+        assert_eq!(visible.get().0, 0xc0);
+        export.write(queue, 0, &position(front, 3, 1, 0)).unwrap();
+        assert_eq!(visible.get().0, 0x90);
+        export.write(queue, 0, &position(front, 3, 1, 4)).unwrap();
+        assert_eq!(visible.get().0, 0x80);
+        export.write(queue, 0, &position(front, 3, 1, 3)).unwrap();
+        assert_eq!(visible.get().0, 0x90);
         export.write(queue, 0, &position(front, 1, 0, 0)).unwrap();
         assert_eq!(visible.get().0, 0x80);
         export.close(queue);
