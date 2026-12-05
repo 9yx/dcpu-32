@@ -1033,6 +1033,31 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; 32]>::try_from(bytes) {
+            let [flags, op, hwnd, x, y, width, height, behind] = *record.as_chunks::<4>().0 else { unreachable!() };
+            let hwnd = u32::from_le_bytes(hwnd);
+            let flags = u32::from_le_bytes(flags);
+            let bounds = [x, y, width, height].map(i32::from_le_bytes);
+            if u32::from_le_bytes(op) != pm_queue::POSITION_WINDOW || flags & !3 != 0
+                || bounds[2] < 0 || bounds[3] < 0
+            {
+                return Err(EINVAL);
+            }
+            self.pm_queues.owner_for_window_request(queue)?;
+            if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
+            self.windows.position_pm(hwnd, bounds, flags & 1 != 0, flags & 2 != 0, u32::from_le_bytes(behind))?;
+            return Ok(record.len());
+        }
+        if let Ok(record) = <&[u8; 28]>::try_from(bytes) {
+            let [mode, op, hwnd, left, bottom, right, top] = *record.as_chunks::<4>().0 else { unreachable!() };
+            let hwnd = u32::from_le_bytes(hwnd);
+            let mode = u32::from_le_bytes(mode);
+            if u32::from_le_bytes(op) != pm_queue::INVALIDATE_WINDOW || mode > 1 { return Err(EINVAL); }
+            self.pm_queues.owner_for_window_request(queue)?;
+            if self.windows.pm_queue(hwnd) != Some(queue) { return Err(EPERM); }
+            self.windows.invalidate_pm(hwnd, (mode == 1).then(|| [left, bottom, right, top].map(i32::from_le_bytes)))?;
+            return Ok(record.len());
+        }
         if let Ok(record) = <&[u8; 16]>::try_from(bytes) {
             let [id, operation, window, interval] = *record.as_chunks::<4>().0 else { unreachable!() };
             if u32::from_le_bytes(operation) != pm_queue::START_TIMER {
@@ -1055,6 +1080,21 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let window = u32::from_le_bytes(window);
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
+                    pm_queue::QUERY_VISIBLE if range == [0; 4] => {
+                        self.pm_queues.set_reply(queue, u32::from(self.windows.pm_visible(window)));
+                        return Ok(record.len());
+                    }
+                    pm_queue::VALIDATE_WINDOW if range == [0; 4] => {
+                        if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        self.windows.validate_pm(window)?;
+                        return Ok(record.len());
+                    }
+                    pm_queue::QUERY_DAMAGE if range == [0; 4] => {
+                        if self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                        let bounds = self.windows.pm_damage(window)?.unwrap_or_default();
+                        self.pm_queues.set_rect_reply(queue, bounds);
+                        return Ok(record.len());
+                    }
                     pm_queue::STOP_TIMER => {
                         if window != 0 && self.windows.pm_queue(window) != Some(queue) {
                             return Err(EPERM);
@@ -1108,6 +1148,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.calls.close_pm_queue(queue);
         }
         Ok(size + (bytes.len() - request.len()))
+    }
+
+    fn pm_paint(&self, queue: u32) -> Option<u32> {
+        self.windows.pm_paint(queue, self.pm_queues.paint_filter(queue)?)
     }
 
     fn reserve_window(&mut self, process: u32) -> Result<u32, u32> {
@@ -1634,9 +1678,12 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
             GraphicsNode::PmQueueOwner(handle)
                 if self.pm_queues.dispatches_sent(handle) && self.calls.pm_call_pending(handle)
                 => pm_queue::SEND_BYTES as i64,
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
-                self.windows.pm_in_subtree(parent, hwnd)
-            })?,
+            GraphicsNode::PmQueueOwner(handle) => {
+                let ready = self.pm_queues.ready_bytes(handle, self.pm_queue_time(handle)?, |parent, hwnd| {
+                    self.windows.pm_in_subtree(parent, hwnd)
+                })?;
+                if ready == 0 && self.pm_paint(handle).is_some() { pm_queue::MESSAGE_BYTES as i64 } else { ready }
+            }
             GraphicsNode::PmCall(slot) => self.calls.result_size(slot) as i64,
             GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
             GraphicsNode::CaretBlinkWatch(revision, owner) => {
@@ -2037,9 +2084,17 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 let now = self.pm_queue_time(handle)?;
                 let [x, y] = self.routed_pointer;
                 let point = [x, self.pointer_clip.bottom - 1 - y];
-                self.pm_queues.read(handle, output, now, point, |parent, hwnd| {
+                let result = self.pm_queues.read(handle, output, now, point, |parent, hwnd| {
                     self.windows.pm_in_subtree(parent, hwnd)
-                })
+                });
+                if result != Err(EAGAIN) { return result; }
+                let Some(window) = self.pm_paint(handle) else { return result; };
+                let record = output.get_mut(..pm_queue::MESSAGE_BYTES).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
+                pm_queue::Message {
+                    window, id: u32::from(pm_queue::WM_PAINT), first: 0, second: 0,
+                    time: ((self.message_clock)()? / 1_000) as u32, x: point[0], y: point[1],
+                }.write(record);
+                Ok(pm_queue::MESSAGE_BYTES)
             }
             GraphicsNode::VirtioInput => self.input_events.ok_or(ENOENT)?(output),
             GraphicsNode::SysmemLease { id, .. } => self.standard.sysmem()?.info(id, offset, output),

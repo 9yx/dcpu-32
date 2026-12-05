@@ -66,9 +66,17 @@ struct Window {
 struct PmWindow {
     queue: u32,
     parent: u32,
+    bounds: [i32; 4],
+    visible: bool,
+    damage: Option<[i32; 4]>,
 }
 
 const PM_HWND: u32 = 1 << 31;
+
+fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
+    let bounds = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
+    (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
+}
 
 impl Window {
     fn is_published(&self) -> bool {
@@ -169,7 +177,7 @@ impl SessionWindows {
     }
 
     pub(crate) fn reserve_pm(&mut self, process: u32, queue: u32, parent: u32) -> Result<u32, u32> {
-        if parent != 2 && self.pm_queue(parent) != Some(queue) {
+        if !matches!(parent, 1 | 2) && self.pm_queue(parent) != Some(queue) {
             return Err(EPERM);
         }
         if self.next >= PM_HWND {
@@ -177,7 +185,7 @@ impl SessionWindows {
         }
         let id = self.reserve(process)?;
         let window = self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap();
-        window.pm = Some(PmWindow { queue, parent });
+        window.pm = Some(PmWindow { queue, parent, bounds: [0; 4], visible: false, damage: None });
         Ok(PM_HWND | id)
     }
 
@@ -191,6 +199,93 @@ impl SessionWindows {
 
     pub(crate) fn pm_queue(&self, hwnd: u32) -> Option<u32> {
         Some(self.pm_window(hwnd)?.queue)
+    }
+
+    fn pm_window_mut(&mut self, hwnd: u32) -> Option<&mut PmWindow> {
+        if hwnd & PM_HWND == 0 { return None; }
+        let id = hwnd & !PM_HWND;
+        self.windows.iter_mut().flatten().find(|window| window.id == id)?.pm.as_mut()
+    }
+
+    pub(crate) fn pm_visible(&self, mut hwnd: u32) -> bool {
+        while let Some(window) = self.pm_window(hwnd) {
+            if !window.visible { return false; }
+            hwnd = window.parent;
+        }
+        hwnd == 1
+    }
+
+    pub(crate) fn position_pm(
+        &mut self, hwnd: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32,
+    ) -> Result<(), u32> {
+        let Some(old) = self.pm_window(hwnd) else { return Err(ENOENT); };
+        if behind != 0 {
+            let mut siblings = [(0, 0); MAX_WINDOWS];
+            let mut len = 0;
+            for (slot, window) in self.windows.iter().enumerate() {
+                if let Some(window) = window.filter(|window| window.pm.is_some_and(|pm| pm.parent == old.parent)
+                    && (window.id | PM_HWND) != hwnd)
+                {
+                    siblings[len] = (window.sibling_order, slot);
+                    len += 1;
+                }
+            }
+            siblings[..len].sort_unstable();
+            let insert = match behind {
+                3 => 0,
+                4 => len,
+                other => siblings[..len].iter().position(|&(_, slot)| {
+                    (self.windows[slot].unwrap().id | PM_HWND) == other
+                }).ok_or(EINVAL)? + 1,
+            };
+            for (rank, &(_, slot)) in siblings[..len].iter().enumerate() {
+                self.windows[slot].as_mut().unwrap().sibling_order =
+                    (rank + usize::from(rank >= insert)) as u32;
+            }
+            let id = hwnd & !PM_HWND;
+            self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap().sibling_order = insert as u32;
+        }
+        let window = self.pm_window_mut(hwnd).unwrap();
+        window.bounds = bounds;
+        window.visible = visible;
+        let [_, _, width, height] = bounds;
+        let client = [0, 0, width, height];
+        window.damage = window.damage.and_then(|damage| pm_clip(damage, client));
+        if visible && redraw && (old.bounds != bounds || !old.visible || behind != 0) {
+            window.damage = pm_clip(client, client);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_pm(&mut self, hwnd: u32, bounds: Option<[i32; 4]>) -> Result<(), u32> {
+        let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        let [_, _, width, height] = window.bounds;
+        let client = [0, 0, width, height];
+        if let Some(rect) = pm_clip(bounds.unwrap_or(client), client) {
+            window.damage = Some(window.damage.map_or(rect, |old| [
+                rect[0].min(old[0]), rect[1].min(old[1]), rect[2].max(old[2]), rect[3].max(old[3]),
+            ]));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pm(&mut self, hwnd: u32) -> Result<(), u32> {
+        self.pm_window_mut(hwnd).ok_or(ENOENT)?.damage = None;
+        Ok(())
+    }
+
+    pub(crate) fn pm_damage(&self, hwnd: u32) -> Result<Option<[i32; 4]>, u32> {
+        Ok(self.pm_window(hwnd).ok_or(ENOENT)?.damage)
+    }
+
+    pub(crate) fn pm_paint(&self, queue: u32, ancestor: u32) -> Option<u32> {
+        self.windows.iter().flatten().filter_map(|window| {
+            let hwnd = window.id | PM_HWND;
+            let pm = window.pm?;
+            (pm.queue == queue && pm.damage.is_some()
+                && (ancestor == 0 || self.pm_in_subtree(ancestor, hwnd)) && self.pm_visible(hwnd))
+                .then_some(hwnd)
+        }).next()
     }
 
     pub(crate) fn pm_in_subtree(&self, ancestor: u32, mut hwnd: u32) -> bool {

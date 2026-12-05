@@ -9,11 +9,18 @@ pub const DESKTOP_WINDOW: u32 = 0x7fff_fffe;
 pub const OBJECT_WINDOW: u32 = 0x7fff_fffd;
 pub const WM_CREATE: u32 = 1;
 pub const WM_DESTROY: u32 = 2;
+pub const WM_SHOW: u32 = 5;
+pub const WM_MOVE: u32 = 6;
+pub const WM_SIZE: u32 = 7;
 pub const WM_ADJUSTWINDOWPOS: u32 = 8;
+pub const WM_CALCVALIDRECTS: u32 = 9;
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0051;
 pub const SWP_SIZE: u32 = 1;
 pub const SWP_MOVE: u32 = 2;
 pub const SWP_ZORDER: u32 = 4;
+pub const SWP_SHOW: u32 = 8;
 pub const SWP_HIDE: u32 = 0x0010;
+pub const SWP_NOREDRAW: u32 = 0x0020;
 pub const SWP_NOADJUST: u32 = 0x0040;
 pub const SWP_RESTORE: u32 = 0x1000;
 
@@ -64,6 +71,7 @@ struct Window {
     parent: u32,
     proc: WindowProc,
     position: WindowPos,
+    class_style: u32,
     destroying: u32,
 }
 
@@ -98,16 +106,16 @@ impl Windows {
 
 impl Thread<'_> {
     pub fn window_child_allowed(&self, parent: u32) -> bool {
-        matches!(parent, HWND_OBJECT | OBJECT_WINDOW)
+        matches!(parent, HWND_OBJECT | OBJECT_WINDOW | HWND_DESKTOP | DESKTOP_WINDOW)
             || self.windows.find(parent).is_some_and(|window| window.destroying == 0)
     }
 
-    pub fn remember_window(&mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos) -> bool {
+    pub fn remember_window(&mut self, handle: u32, parent: u32, proc: WindowProc, position: WindowPos, class_style: u32) -> bool {
         if handle <= parent || self.windows.find(handle).is_some() || !self.window_child_allowed(parent) {
             return false;
         }
         let Some(slot) = self.windows.0.iter_mut().find(|slot| slot.is_none()) else { return false; };
-        *slot = Some(Window { handle, parent, proc, position, destroying: 0 });
+        *slot = Some(Window { handle, parent, proc, position, class_style, destroying: 0 });
         true
     }
 
@@ -117,6 +125,10 @@ impl Thread<'_> {
 
     pub fn window_position(&self, hwnd: u32) -> Option<WindowPos> {
         Some(self.windows.find(hwnd)?.position)
+    }
+
+    pub fn window_class_style(&self, hwnd: u32) -> Option<u32> {
+        Some(self.windows.find(hwnd)?.class_style)
     }
 
     pub fn set_window_position(&mut self, hwnd: u32, position: WindowPos) -> bool {

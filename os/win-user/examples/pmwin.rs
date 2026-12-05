@@ -1,7 +1,7 @@
 //! Native DCPU-32 PMWIN entry points using the OS/2 4.99 export ordinals.
 #![no_std]
 
-use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, PostStamp, QueueApi, Thread, WindowPos, WindowProc};
+use dcpu32_win_user::pmwin::{ClassInfo, CreateWindow, Message, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_win_user::Point;
 
 #[path = "pmwin/rects.rs"]
@@ -61,6 +61,48 @@ pub extern "C" fn WINDESTROYWINDOW(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn WINQUERYWINDOWPOS(thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_window_pos)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.8"]
+#[no_mangle]
+pub extern "C" fn WINSETWINDOWPOS(thread: &mut Thread<'_>, position: &WindowPos) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_window_pos)(thread, position) }
+}
+
+#[link_section = ".text.os2.13"]
+#[no_mangle]
+pub extern "C" fn WINSHOWWINDOW(thread: &mut Thread<'_>, hwnd: u32, show: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.show_window)(thread, hwnd, show) }
+}
+
+#[link_section = ".text.os2.15"]
+#[no_mangle]
+pub extern "C" fn WINISWINDOWVISIBLE(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_window_visible)(thread, hwnd) }
+}
+
+#[link_section = ".text.os2.26"]
+#[no_mangle]
+pub extern "C" fn WINQUERYWINDOWRECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_window_rect)(thread, hwnd, output) }
+}
+
+#[link_section = ".text.os2.47"]
+#[no_mangle]
+pub extern "C" fn WININVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option<&RectL>, children: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.invalidate_rect)(thread, hwnd, rect, children) }
+}
+
+#[link_section = ".text.os2.49"]
+#[no_mangle]
+pub extern "C" fn WINVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option<&RectL>, children: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.validate_rect)(thread, hwnd, rect, children) }
+}
+
+#[link_section = ".text.os2.51"]
+#[no_mangle]
+pub extern "C" fn WINQUERYUPDATERECT(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_update_rect)(thread, hwnd, output) }
 }
 
 #[link_section = ".text.os2.68"]

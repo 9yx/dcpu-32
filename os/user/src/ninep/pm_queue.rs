@@ -13,11 +13,17 @@ pub const REPLY_SENT: u32 = 7;
 pub const START_TIMER: u32 = 8;
 pub const STOP_TIMER: u32 = 9;
 pub const TIMER_WAIT: u32 = 10;
+pub const POSITION_WINDOW: u32 = 11;
+pub const QUERY_VISIBLE: u32 = 12;
+pub const INVALIDATE_WINDOW: u32 = 13;
+pub const VALIDATE_WINDOW: u32 = 14;
+pub const QUERY_DAMAGE: u32 = 15;
 pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
 pub const WM_TIMER: u16 = 0x0024;
+pub const WM_PAINT: u16 = 0x0023;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
     let a = thread.to_le_bytes();
@@ -70,6 +76,26 @@ pub fn start_timer(window: u32, id: u16, milliseconds: u32) -> [u8; 16] {
     out
 }
 
+pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32) -> [u8; 32] {
+    let mut out = [0; 32];
+    let flags = u16::from(visible) | (u16::from(redraw) << 1);
+    out[..12].copy_from_slice(&window_request(flags, 0, POSITION_WINDOW, window));
+    for (field, value) in out[12..28].as_chunks_mut::<4>().0.iter_mut().zip(bounds) {
+        *field = value.to_le_bytes();
+    }
+    out[28..].copy_from_slice(&behind.to_le_bytes());
+    out
+}
+
+pub fn invalidate(window: u32, bounds: Option<[i32; 4]>) -> [u8; 28] {
+    let mut out = [0; 28];
+    out[..12].copy_from_slice(&window_request(u16::from(bounds.is_some()), 0, INVALIDATE_WINDOW, window));
+    for (field, value) in out[12..].as_chunks_mut::<4>().0.iter_mut().zip(bounds.unwrap_or_default()) {
+        *field = value.to_le_bytes();
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Message {
     pub window: u32,
@@ -89,7 +115,7 @@ impl Message {
             time: word(4), x: word(5) as i32, y: word(6) as i32 }
     }
 
-    fn write(self, bytes: &mut [u8; MESSAGE_BYTES]) {
+    pub(super) fn write(self, bytes: &mut [u8; MESSAGE_BYTES]) {
         for (field, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
             self.window, self.id, self.first, self.second, self.time, self.x as u32, self.y as u32,
         ]) {
@@ -133,8 +159,33 @@ struct Queue {
     observed: u64,
     observed_time: Option<u64>,
     handle_pending: bool,
-    reply: Option<u32>,
+    reply: Option<Reply>,
     selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Word(u32),
+    Rect([i32; 4]),
+}
+
+impl Reply {
+    fn size(self) -> usize {
+        match self { Self::Word(_) => 4, Self::Rect(_) => 16 }
+    }
+
+    fn write(self, output: &mut [u8]) -> Result<usize, u32> {
+        let output = output.get_mut(..self.size()).ok_or(EINVAL)?;
+        match self {
+            Self::Word(word) => output.copy_from_slice(&word.to_le_bytes()),
+            Self::Rect(rect) => {
+                for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(rect) {
+                    *field = value.to_le_bytes();
+                }
+            }
+        }
+        Ok(output.len())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -276,7 +327,12 @@ impl Queues {
 
     pub fn set_reply(&mut self, handle: u32, value: u32) {
         let slot = self.index(handle).unwrap();
-        self.queues[slot].as_mut().unwrap().reply = Some(value);
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Word(value));
+    }
+
+    pub fn set_rect_reply(&mut self, handle: u32, rect: [i32; 4]) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Rect(rect));
     }
 
     pub fn request(&mut self, handle: u32, bytes: &[u8], window: u32) -> Result<usize, u32> {
@@ -367,9 +423,18 @@ impl Queues {
         })
     }
 
+    pub fn paint_filter(&self, handle: u32) -> Option<u32> {
+        let queue = self.queues[self.index(handle).ok()?]?;
+        let selection = queue.selection?;
+        (queue.reply.is_none() && matches!(selection.op, GET | PEEK) && selection.matches(WM_PAINT))
+            .then_some(selection.window)
+    }
+
     pub fn ready_bytes(&self, handle: u32, now: u64, in_window: impl Fn(u32, u32) -> bool) -> Result<i64, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
-        if queue.handle_pending || queue.reply.is_some() { return Ok(4); }
+        if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(Reply::Word(handle))) {
+            return Ok(reply.size() as i64);
+        }
         let ready = queue.selection.is_some_and(|selection| {
             self.matching(queue, selection, &in_window).is_some()
                 || self.next_timer(queue, selection, in_window).is_some_and(|(_, due)| due <= now)
@@ -380,12 +445,12 @@ impl Queues {
     pub fn read(&mut self, handle: u32, out: &mut [u8], now: u64, pointer: [i32; 2], in_window: impl Fn(u32, u32) -> bool) -> Result<usize, u32> {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
-        if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(handle)) {
-            out.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&reply.to_le_bytes());
+        if let Some(reply) = queue.reply.or(queue.handle_pending.then_some(Reply::Word(handle))) {
+            let size = reply.write(out)?;
             queue.handle_pending = false;
             queue.reply = None;
             self.queues[slot] = Some(queue);
-            return Ok(4);
+            return Ok(size);
         }
         let selection = queue.selection.ok_or(EINVAL)?;
         if selection.op == SENT_ONLY { return Err(EAGAIN); }

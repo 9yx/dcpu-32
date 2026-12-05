@@ -1,17 +1,23 @@
 use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
 use dcpu32_user::{getpid, process::sched_yield, EINTR};
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Message, Thread, WindowPos, WindowProc, DESKTOP_WINDOW, HWND_BOTTOM, HWND_DESKTOP,
-    HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST, SWP_RESTORE, SWP_SIZE,
-    SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY,
+    ClassInfo, CreateWindow, Message, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
+    HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
+    SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
+    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_MOVE, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
 
-use super::{owner, read, wire, write_record};
+use super::{owner, queue_reply, read, wire, write_record};
 
 const CLASS_NAME_LIMIT: usize = 255;
 const CLASS_LIMIT: usize = 32;
 const CLASS_WINDOW_STYLES: u32 = 0x2000_0000 | 0x1000_0000 | 0x0800_0000 | 0x0400_0000 | 0x0200_0000;
 const PRIVATE_OBJECT_CLASS_STYLES: u32 = CLASS_WINDOW_STYLES | 0x0001 | 0x0004 | 0x0008;
+const CS_MOVENOTIFY: u32 = 0x0001;
+const CS_SIZEREDRAW: u32 = 0x0004;
+const WS_VISIBLE: u32 = 0x8000_0000;
+const PLACEMENT_FLAGS: u32 = SWP_SIZE | SWP_MOVE | SWP_ZORDER;
+const CHANGE_FLAGS: u32 = PLACEMENT_FLAGS | SWP_SHOW | SWP_HIDE;
 
 struct Class {
     name: [u8; CLASS_NAME_LIMIT],
@@ -147,18 +153,22 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
 }
 
 pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
-    const WS_VISIBLE: u32 = 0x8000_0000;
     if !thread.window_child_allowed(create.parent) || create.owner != 0
-        || create.style & WS_VISIBLE != 0 || !create.presentation.is_null()
+        || !create.presentation.is_null() || create.width < 0 || create.height < 0
         || !matches!(create.behind, HWND_TOP | HWND_BOTTOM)
     {
         return 0;
     }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     let Some(name) = (unsafe { class_name(create.class) }) else { return 0; };
-    let Some(proc) = private_class(name).and_then(|class| class.proc) else { return 0; };
+    let Some(class) = private_class(name) else { return 0; };
+    let Some(proc) = class.proc else { return 0; };
 
-    let parent = if create.parent == OBJECT_WINDOW { wire::HWND_OBJECT } else { create.parent };
+    let parent = match create.parent {
+        OBJECT_WINDOW => wire::HWND_OBJECT,
+        DESKTOP_WINDOW => HWND_DESKTOP,
+        value => value,
+    };
     let mut reply = [0; 4];
     if write_record(queue, &wire::window_request(0, 0, wire::CREATE_WINDOW, parent)).is_err() {
         return 0;
@@ -172,16 +182,20 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
     }
     let hwnd = u32::from_le_bytes(reply);
     let mut position = WindowPos {
-        flags: SWP_SIZE | SWP_MOVE | SWP_ZORDER | SWP_HIDE | SWP_RESTORE, height: create.height, width: create.width,
+        flags: PLACEMENT_FLAGS | SWP_HIDE | SWP_RESTORE, height: create.height, width: create.width,
         y: create.y, x: create.x, behind: create.behind, window: hwnd, reserved: [0; 2],
     };
-    if !thread.remember_window(hwnd, parent, proc, position) {
+    if !thread.remember_window(hwnd, parent, proc, position, class.style) {
         let _ = write_record(queue, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd));
         return 0;
     }
 
     let mut info = *create;
-    info.parent = if parent == wire::HWND_OBJECT { OBJECT_WINDOW } else { parent };
+    info.parent = match parent {
+        wire::HWND_OBJECT => OBJECT_WINDOW,
+        HWND_DESKTOP => DESKTOP_WINDOW,
+        value => value,
+    };
     let info_ptr = &mut info as *mut CreateWindow;
     if proc(thread, hwnd, WM_CREATE, create.control as usize, info_ptr as usize) != 0 {
         release_window(thread, hwnd, false);
@@ -191,7 +205,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
         return 0;
     }
     let mut adjusted = position;
-    adjusted.flags = SWP_SIZE | SWP_MOVE | SWP_ZORDER | SWP_NOADJUST;
+    adjusted.flags = PLACEMENT_FLAGS | SWP_NOADJUST;
     if proc(thread, hwnd, WM_ADJUSTWINDOWPOS, &mut adjusted as *mut WindowPos as usize, 0) != 0 {
         if adjusted.flags & SWP_MOVE != 0 {
             position.x = adjusted.x;
@@ -202,9 +216,150 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
             position.height = adjusted.height;
         }
     }
-    if thread.set_window_position(hwnd, position) { hwnd } else { 0 }
+    if create.style & WS_VISIBLE != 0 {
+        position.flags = (position.flags & !SWP_HIDE) | SWP_SHOW;
+    }
+    if !commit_position(thread, position, true, position.behind) {
+        release_window(thread, hwnd, false);
+        return 0;
+    }
+    if position.flags & SWP_SHOW != 0 {
+        let previous = WindowPos { flags: SWP_HIDE, ..position };
+        notify_position(thread, proc, position, previous, SWP_SHOW, class.style);
+    }
+    if thread.window_proc(hwnd).is_some() { hwnd } else { 0 }
 }
 
+fn commit_position(thread: &mut Thread<'_>, position: WindowPos, redraw: bool, behind: u32) -> bool {
+    let Some((_, fd)) = queue_descriptor(thread) else { return false; };
+    if thread.window_proc(position.window).is_none() { return false; }
+    let bounds = [position.x, position.y, position.width, position.height];
+    let request = wire::position_window(position.window, bounds, position.flags & SWP_SHOW != 0, redraw, behind);
+    write_record(fd, &request).is_ok() && thread.set_window_position(position.window, position)
+}
+
+fn notify_position(thread: &mut Thread<'_>, proc: WindowProc, position: WindowPos, previous: WindowPos, changes: u32, style: u32) {
+    fn pair(low: i32, high: i32) -> usize {
+        (u32::from(low as u16) | (u32::from(high as u16) << 16)) as usize
+    }
+    let hwnd = position.window;
+    let mut positions = [WindowPos { flags: changes, ..position }, previous];
+    proc(thread, hwnd, WM_WINDOWPOSCHANGED, positions.as_mut_ptr() as usize, 0);
+    if changes & SWP_MOVE != 0 && style & CS_MOVENOTIFY != 0 && thread.window_proc(hwnd).is_some() {
+        proc(thread, hwnd, WM_MOVE, pair(previous.x, previous.y), pair(position.x, position.y));
+    }
+    if changes & SWP_SIZE != 0 && thread.window_proc(hwnd).is_some() {
+        proc(thread, hwnd, WM_SIZE, pair(previous.width, previous.height), pair(position.width, position.height));
+    }
+    if changes & (SWP_SHOW | SWP_HIDE) != 0 && thread.window_proc(hwnd).is_some() {
+        proc(thread, hwnd, WM_SHOW, usize::from(changes & SWP_SHOW != 0), 0);
+    }
+}
+
+pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &WindowPos) -> u32 {
+    let hwnd = request.window;
+    if queue_descriptor(thread).is_none() || request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW) != 0
+        || request.flags & (SWP_SHOW | SWP_HIDE) == (SWP_SHOW | SWP_HIDE)
+    {
+        return 0;
+    }
+    let (Some(proc), Some(previous), Some(style)) =
+        (thread.window_proc(hwnd), thread.window_position(hwnd), thread.window_class_style(hwnd))
+    else { return 0; };
+    let mut change = *request;
+    if change.flags & SWP_NOADJUST == 0 {
+        if proc(thread, hwnd, WM_ADJUSTWINDOWPOS, &mut change as *mut WindowPos as usize, 0) == 0 {
+            change = *request;
+        }
+    }
+    let mut position = previous;
+    let mut changed = 0;
+    if change.flags & SWP_MOVE != 0 && (change.x, change.y) != (previous.x, previous.y) {
+        position.x = change.x;
+        position.y = change.y;
+        changed |= SWP_MOVE;
+    }
+    if change.flags & SWP_SIZE != 0 && (change.width, change.height) != (previous.width, previous.height) {
+        if change.width < 0 || change.height < 0 { return 0; }
+        position.width = change.width;
+        position.height = change.height;
+        changed |= SWP_SIZE;
+    }
+    if change.flags & SWP_ZORDER != 0 {
+        if change.behind == 0 { return 0; }
+        position.behind = change.behind;
+        changed |= SWP_ZORDER;
+    }
+    let visibility = change.flags & (SWP_SHOW | SWP_HIDE);
+    if visibility == (SWP_SHOW | SWP_HIDE) { return 0; }
+    if visibility != 0 && visibility & previous.flags == 0 {
+        position.flags = (previous.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
+        changed |= visibility;
+    }
+    if changed == 0 { return u32::from(thread.window_proc(hwnd).is_some()); }
+    if changed & SWP_SIZE != 0 && style & CS_SIZEREDRAW == 0 {
+        let rect = |pos: WindowPos| RectL::new(pos.x, pos.y,
+            pos.x.saturating_add(pos.width), pos.y.saturating_add(pos.height));
+        let mut old = rect(previous);
+        let mut new = rect(position);
+        proc(thread, hwnd, WM_CALCVALIDRECTS, &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
+    }
+    let behind = if changed & SWP_ZORDER != 0 { position.behind } else { 0 };
+    if thread.window_position(hwnd) != Some(previous)
+        || !commit_position(thread, position, change.flags & SWP_NOREDRAW == 0, behind)
+    {
+        return 0;
+    }
+    notify_position(thread, proc, position, previous, changed, style);
+    1
+}
+
+pub(super) extern "C" fn show_window(thread: &mut Thread<'_>, hwnd: u32, show: u32) -> u32 {
+    let visibility = if show != 0 { SWP_SHOW } else { SWP_HIDE };
+    set_window_pos(thread, &WindowPos { window: hwnd, flags: visibility | SWP_NOADJUST, ..WindowPos::default() })
+}
+
+pub(super) extern "C" fn is_window_visible(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let hwnd = if hwnd == DESKTOP_WINDOW { HWND_DESKTOP } else { hwnd };
+    queue_reply(fd, &wire::window_request(0, 0, wire::QUERY_VISIBLE, hwnd)).unwrap_or(0)
+}
+
+pub(super) extern "C" fn query_window_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
+    if queue_descriptor(thread).is_none() { return 0; }
+    let (Some(position), Some(output)) = (thread.window_position(hwnd), output) else { return 0; };
+    *output = RectL::new(0, 0, position.width, position.height);
+    1
+}
+
+pub(super) extern "C" fn invalidate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    if children != 0 { return 0; }
+    let rect = bounds.map(|rect| [rect.left, rect.bottom, rect.right, rect.top]);
+    u32::from(write_record(fd, &wire::invalidate(hwnd, rect)).is_ok())
+}
+
+pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    if bounds.is_some() || children != 0 { return 0; }
+    u32::from(write_record(fd, &wire::window_request(0, 0, wire::VALIDATE_WINDOW, hwnd)).is_ok())
+}
+
+pub(super) extern "C" fn query_update_rect(thread: &Thread<'_>, hwnd: u32, output: Option<&mut RectL>) -> u32 {
+    let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
+    if write_record(fd, &wire::window_request(0, 0, wire::QUERY_DAMAGE, hwnd)).is_err() { return 0; }
+    let mut reply = [0; 16];
+    loop {
+        match read(fd, &mut reply) {
+            Ok(length) if length == reply.len() => break,
+            Err(EINTR) => continue,
+            _ => return 0,
+        }
+    }
+    let [left, bottom, right, top] = core::array::from_fn(|i| i32::from_le_bytes(reply.as_chunks::<4>().0[i]));
+    *output = RectL::new(left, bottom, right, top);
+    u32::from(left < right && bottom < top)
+}
 pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     u32::from(release_window(thread, hwnd, true))
 }

@@ -22,6 +22,13 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     send_window,
     start_timer,
     stop_timer,
+    set_window_pos: window::set_window_pos,
+    show_window: window::show_window,
+    is_window_visible: window::is_window_visible,
+    query_window_rect: window::query_window_rect,
+    invalidate_rect: window::invalidate_rect,
+    validate_rect: window::validate_rect,
+    query_update_rect: window::query_update_rect,
 };
 
 fn owner() -> Option<(u32, u32)> {

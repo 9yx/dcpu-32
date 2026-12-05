@@ -5,7 +5,8 @@ use dcpu32_programs::{gpi_files::NativeModule, io::{number, write_all}, startup:
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, PostStamp, RectL, Thread, WindowPos, WindowProc, HWND_DESKTOP, HWND_OBJECT,
-    HWND_TOP, PM_REMOVE, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_QUIT, WM_TIMER,
+    HWND_TOP, PM_REMOVE, SWP_MOVE, SWP_NOADJUST, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CREATE,
+    WM_DESTROY, WM_PAINT, WM_QUIT, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -22,6 +23,7 @@ static SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
 static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
+static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
@@ -77,6 +79,11 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             let destroy: DestroyQueue = unsafe { core::mem::transmute(DESTROY_QUEUE_ENTRY.load(Relaxed)) };
             SEND_CANCELED.store(destroy(thread, first as u32), Relaxed);
             77
+        }
+        WM_WINDOWPOSCHANGED | WM_SHOW | WM_SIZE => {
+            let event = match message { WM_WINDOWPOSCHANGED => 1, WM_SHOW => 2, _ => 3 };
+            POSITION_TRACE.store((POSITION_TRACE.load(Relaxed) << 4) | event, Relaxed);
+            0
         }
         _ => 0,
     }
@@ -362,8 +369,89 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     {
         return Err(line!());
     }
-    check_timers(entry, test, &mut thread, hab, local)?;
+    check_timers(&entry, test, &mut thread, hab, local)?;
+    check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_window_state(
+    entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    let set_pos: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let query_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let query_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(26, b"WINQUERYWINDOWRECT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let query_update: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+
+    let new_window = |thread: &mut Thread<'_>, parent, style| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: 31_usize as *const _, id: 31, behind: HWND_TOP,
+            owner: 0, height: 20, width: 30, y: 8, x: -5, style,
+            text: c"Position test".as_ptr().cast(), class: c"ProbeWindow".as_ptr().cast(), parent,
+        })
+    };
+    // The test window procedure checks a zero style during WM_CREATE.
+    let root = new_window(thread, HWND_DESKTOP, 0);
+    let child = new_window(thread, root, 0);
+    if root == 0 || child == 0 || show(thread, child, 1) != 1
+        || visible(thread, HWND_DESKTOP) != 1 || visible(thread, root) != 0 || visible(thread, child) != 0
+    {
+        return Err(line!());
+    }
+
+    POSITION_TRACE.store(0, Relaxed);
+    if show(thread, root, 1) != 1 || visible(thread, child) != 1
+        || show(thread, root, 1) != 1 || POSITION_TRACE.load(Relaxed) != 0x12
+    {
+        return Err(line!());
+    }
+    let paint = WM_PAINT as u16;
+    let mut message = Message::default();
+    let mut rect = RectL::EMPTY;
+    if (api.get)(thread, hab, Some(&mut message), root, paint, paint) != 1 || message.window != root
+        || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 0, 30, 20)
+        || validate(thread, root, None, 0) != 1
+        || (api.peek)(thread, hab, Some(&mut message), child, paint, paint, PM_REMOVE) != 1
+        || message.window != child || validate(thread, child, None, 0) != 1
+    {
+        return Err(line!());
+    }
+    POSITION_TRACE.store(0, Relaxed);
+    let mut pos = WindowPos {
+        flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, width: 50, height: 60, x: 20, y: 30, window: root,
+        ..WindowPos::default()
+    };
+    if set_pos(thread, &pos) != 1 || POSITION_TRACE.load(Relaxed) != 0x13
+        || query_pos(thread, root, Some(&mut pos)) != 1
+        || (pos.x, pos.y, pos.width, pos.height) != (20, 30, 50, 60)
+        || query_rect(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 0, 50, 60)
+        || validate(thread, root, None, 0) != 1
+    {
+        return Err(line!());
+    }
+    if invalidate(thread, root, Some(&RectL::new(-3, 5, 10, 70)), 0) != 1
+        || invalidate(thread, root, Some(&RectL::new(8, 2, 20, 8)), 0) != 1
+        || query_update(thread, root, Some(&mut rect)) != 1 || rect != RectL::new(0, 2, 20, 60)
+        || show(thread, root, 0) != 1 || visible(thread, child) != 0
+        || (api.peek)(thread, hab, Some(&mut message), root, paint, paint, PM_REMOVE) != 0
+        || destroy(thread, root) != 1
+        || show(thread, child, 1) != 0
+    {
         return Err(line!());
     }
     Ok(())
