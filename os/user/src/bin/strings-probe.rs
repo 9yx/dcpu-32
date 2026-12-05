@@ -360,7 +360,7 @@ fn character_types_and_locale() {
 fn wide_character_types() {
     type Narrow = extern "C" fn(i32) -> i32;
     type Wide = extern "C" fn(Wint) -> i32;
-    type LocalWide = extern "C" fn(Wint, *mut Locale) -> i32;
+    type LocalWide = unsafe extern "C" fn(Wint, *mut Locale) -> i32;
     let classes: [(&CStr, Narrow, Wide, LocalWide); 12] = [
         (c"alnum", isalnum, iswalnum, iswalnum_l),
         (c"alpha", isalpha, iswalpha, iswalpha_l),
@@ -390,14 +390,16 @@ fn wide_character_types() {
             assert_ne!(explicit, 0);
             let expected = if wc <= 255 { narrow(wc as i32) } else { 0 };
             assert_eq!(wide(wc), expected);
-            assert_eq!(local(wc, locale), expected);
+            assert_eq!(unsafe { local(wc, locale) }, expected);
             assert_eq!(iswctype(wc, desc), expected);
-            assert_eq!(iswctype_l(wc, explicit, locale), expected);
+            assert_eq!(unsafe { iswctype_l(wc, explicit, locale) }, expected);
         }
         let low = if wc <= 255 { tolower(wc as i32) as Wint } else { wc };
         let high = if wc <= 255 { toupper(wc as i32) as Wint } else { wc };
-        assert_eq!((towlower(wc), towlower_l(wc, locale), towctrans_l(wc, lower, locale)), (low, low, low));
-        assert_eq!((towupper(wc), towupper_l(wc, locale), towctrans(wc, upper)), (high, high, high));
+        unsafe {
+            assert_eq!((towlower(wc), towlower_l(wc, locale), towctrans_l(wc, lower, locale)), (low, low, low));
+            assert_eq!((towupper(wc), towupper_l(wc, locale), towctrans(wc, upper)), (high, high, high));
+        }
     }
     unsafe {
         let errno = __dcpu_errno_location();

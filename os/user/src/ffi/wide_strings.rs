@@ -6,7 +6,7 @@ use super::{
     locale::Locale,
     malloc,
     multibyte::Wchar,
-    wctype::{iswprint, towlower},
+    wctype::{lower_in, width},
 };
 use crate::ENOMEM;
 
@@ -173,7 +173,8 @@ pub unsafe extern "C" fn wcscmp(left: *const Wchar, right: *const Wchar) -> c_in
 
 #[no_mangle]
 pub unsafe extern "C" fn wcsncasecmp(left: *const Wchar, right: *const Wchar, limit: usize) -> c_int {
-    unsafe { compare(left, right, limit, true, |wc| towlower(wc as u32) as Wchar) }
+    let utf8 = super::locale::uses_utf8();
+    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, utf8) as Wchar) }
 }
 
 #[no_mangle]
@@ -182,15 +183,16 @@ pub unsafe extern "C" fn wcscasecmp(left: *const Wchar, right: *const Wchar) -> 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wcscasecmp_l(left: *const Wchar, right: *const Wchar, _locale: *mut Locale) -> c_int {
-    unsafe { wcscasecmp(left, right) }
+pub unsafe extern "C" fn wcscasecmp_l(left: *const Wchar, right: *const Wchar, locale: *mut Locale) -> c_int {
+    unsafe { wcsncasecmp_l(left, right, usize::MAX, locale) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wcsncasecmp_l(
-    left: *const Wchar, right: *const Wchar, limit: usize, _locale: *mut Locale,
+    left: *const Wchar, right: *const Wchar, limit: usize, locale: *mut Locale,
 ) -> c_int {
-    unsafe { wcsncasecmp(left, right, limit) }
+    let utf8 = unsafe { super::locale::locale_uses_utf8(locale) };
+    unsafe { compare(left, right, limit, true, |wc| lower_in(wc as u32, utf8) as Wchar) }
 }
 
 #[no_mangle]
@@ -336,21 +338,27 @@ pub unsafe extern "C" fn wcstok(
 
 #[no_mangle]
 pub extern "C" fn wcwidth(wc: Wchar) -> c_int {
-    match wc {
-        0 => 0,
-        wc if iswprint(wc as u32) != 0 => 1,
-        _ => -1,
-    }
+    width(wc as u32, wc as u32 >= 128 && super::locale::uses_utf8())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wcswidth(string: *const Wchar, limit: usize) -> c_int {
+    let utf8 = super::locale::uses_utf8();
+    let mut columns: c_int = 0;
     for index in 0..limit {
-        match wcwidth(unsafe { string.add(index).read() }) {
-            -1 => return -1,
-            0 => return index as c_int,
-            _ => {}
+        let wc = unsafe { string.add(index).read() };
+        if wc == 0 {
+            break;
         }
+        let count = width(wc as u32, utf8);
+        if count < 0 {
+            return -1;
+        }
+        let Some(total) = columns.checked_add(count) else {
+            super::failure(crate::EOVERFLOW as c_int);
+            return -1;
+        };
+        columns = total;
     }
-    limit as c_int
+    columns
 }

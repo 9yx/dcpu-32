@@ -1,5 +1,6 @@
 #include <uchar.h>
 #include <wchar.h>
+#include <wctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <langinfo.h>
@@ -115,6 +116,46 @@ static void check_utf8_streams(void) {
         fclose(stream) != 0 || close(channel[1]) != 0 || setlocale(LC_CTYPE, "C") == NULL) _Exit(113);
 }
 
+static void check_utf8_classes(void) {
+    locale_t utf8 = newlocale(LC_CTYPE_MASK, "C.UTF-8", NULL);
+    locale_t posix = newlocale(LC_CTYPE_MASK, "C", NULL);
+    if (utf8 == NULL || posix == NULL || iswalpha(0x410) ||
+        !iswalpha_l(0x410, utf8) || iswalpha_l(0x410, posix) ||
+        towlower_l(0x410, utf8) != 0x430 || towlower_l(0x410, posix) != 0x410 ||
+        wcscasecmp_l(L"\x410", L"\x430", utf8) != 0 ||
+        wcsncasecmp_l(L"\x410", L"\x430", 1, posix) == 0) _Exit(114);
+
+    if (uselocale(utf8) != LC_GLOBAL_LOCALE || !iswupper(0x410) || !iswlower(0x430) ||
+        towupper(0x430) != 0x410 || towlower(0x130) != L'i' ||
+        towupper(0x00df) != 0x00df || towlower(WEOF) != WEOF ||
+        towupper(0x10428) != 0x10400 || iswprint(0xd800) || iswprint(0x110000) ||
+        iswprint(0x378) || iswprint(WEOF) || wcscasecmp(L"\x410", L"\x430") != 0)
+        _Exit(115);
+
+    wctype_t alpha = wctype("alpha");
+    wctype_t explicit_alpha = wctype_l("alpha", posix);
+    wctrans_t upper = wctrans("toupper");
+    if (alpha == 0 || !iswctype(0x4e00, alpha) || explicit_alpha == 0 ||
+        iswctype_l(0x4e00, explicit_alpha, posix) ||
+        !iswctype_l(0x4e00, wctype_l("alpha", utf8), utf8) || upper == 0 ||
+        towctrans(0x430, upper) != 0x410 ||
+        towctrans_l(0x430, wctrans_l("toupper", posix), posix) != 0x430 ||
+        !iswalnum(0x0661) || iswdigit(0x0661) || iswxdigit(0xff21) ||
+        !iswblank(0x3000) || !iswspace(0x2028) || !iswcntrl(0x2028) ||
+        iswspace(0xa0) || !iswgraph(0xa0) || !iswpunct(0x2014)) _Exit(116);
+
+    if (wcwidth(0) != 0 || wcwidth(0x301) != 0 || wcwidth(0x200d) != 0 ||
+        wcwidth(0x1161) != 0 || wcwidth(0x115f) != 2 || wcwidth(0x116d0) != 1 ||
+        wcwidth(0x4e00) != 2 || wcwidth(0x1f980) != 2 || wcwidth(0xad) != 1 ||
+        wcwidth(L'\n') != -1 || wcswidth(L"e\x301\x4e00!", 4) != 4 ||
+        wcswidth(L"e\x301\x4e00!", 2) != 1 || wcswidth(L"e\n", 2) != -1)
+        _Exit(117);
+    if (uselocale(LC_GLOBAL_LOCALE) != utf8 || wcwidth(0x4e00) != -1 ||
+        wcswidth(L"ASCII", 6) != 5) _Exit(118);
+    freelocale(posix);
+    freelocale(utf8);
+}
+
 void _start(void) {
     mbstate_t state = {0}, other = {0};
     char16_t u16;
@@ -155,6 +196,7 @@ void _start(void) {
         _Exit(95);
     check_utf8();
     check_utf8_streams();
+    check_utf8_classes();
     write(1, "uchar ok\n", 9);
     _Exit(0);
 }
