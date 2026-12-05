@@ -4,6 +4,7 @@
 #[cfg(target_arch = "dcpu32")]
 mod tty;
 mod screen;
+mod input;
 
 #[cfg(target_arch = "dcpu32")]
 pub use tty::*;

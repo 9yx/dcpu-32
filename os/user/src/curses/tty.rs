@@ -8,7 +8,7 @@ use crate::{
     tcgetattr, tcgetwinsize, tcsetattr,
 };
 
-use super::screen::{Grid, BLANK};
+use super::{input::Input, screen::{Grid, BLANK}};
 
 const ERR: c_int = -1;
 const OK: c_int = 0;
@@ -23,6 +23,8 @@ pub struct Window {
     cells: *mut u32,
     attributes: u32,
     timeout: c_int,
+    keypad: bool,
+    no_escape_timeout: bool,
     dirty: core::ops::Range<usize>,
 }
 
@@ -39,7 +41,8 @@ impl Window {
         }
         unsafe {
             window.write(Self {
-                grid, origin, cells, attributes: 0, timeout: -1, dirty: 0..grid.rows,
+                grid, origin, cells, attributes: 0, timeout: -1, keypad: false,
+                no_escape_timeout: false, dirty: 0..grid.rows,
             });
         }
         window
@@ -91,6 +94,8 @@ struct Screen {
     program: Termios,
     active: bool,
     echo: bool,
+    application_keys: Option<bool>,
+    input: Input,
     clear: bool,
 }
 
@@ -151,7 +156,7 @@ pub unsafe extern "C" fn initscr() -> *mut Window {
     let visible = allocate_cells(grid);
     let mut screen = Screen {
         grid, pending, visible, cursor: (0, 0), shell, program,
-        active: false, echo: true, clear: true,
+        active: false, echo: true, application_keys: Some(false), input: Input::new(), clear: true,
     };
     if pending.is_null() || visible.is_null() || screen.resume().is_err() {
         unsafe {
@@ -176,6 +181,15 @@ impl Screen {
             tcsetattr(0, TCSANOW, &self.program)?;
             self.clear = true;
             self.active = true;
+        }
+        Ok(())
+    }
+
+    fn set_application_keys(&mut self, enabled: bool) -> fmt::Result {
+        if self.application_keys != Some(enabled) {
+            self.application_keys = None;
+            write_all(if enabled { b"\x1b[?1h\x1b=" } else { b"\x1b[?1l\x1b>" })?;
+            self.application_keys = Some(enabled);
         }
         Ok(())
     }
@@ -275,7 +289,9 @@ pub unsafe extern "C" fn endwin() -> c_int {
     screen.active = false;
     let rows = screen.grid.rows;
     let mut output = Output::new();
-    status(write!(output, "\x1b[0m\x1b[{rows};1H\r\n").and_then(|()| output.flush()).is_ok())
+    let keys = screen.set_application_keys(false);
+    let cursor = write!(output, "\x1b[0m\x1b[{rows};1H\r\n").and_then(|()| output.flush());
+    status(keys.and(cursor).is_ok())
 }
 
 #[no_mangle]
@@ -468,28 +484,64 @@ pub unsafe extern "C" fn nodelay(window: *mut Window, enabled: bool) -> c_int {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn keypad(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.keypad = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn notimeout(window: *mut Window, enabled: bool) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    window.no_escape_timeout = enabled;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ungetch(value: c_int) -> c_int {
+    status(value != ERR && unsafe { screen() }.is_some_and(|screen| screen.input.push(value)))
+}
+
+fn read_byte(timeout: c_int) -> Option<u8> {
+    if timeout >= 0 {
+        let mut ready = [PollFd::new(0, POLLIN)];
+        if !matches!(poll(&mut ready, timeout), Ok(1)) || ready[0].revents & POLLIN == 0 {
+            return None;
+        }
+    }
+    let mut byte = [0];
+    (crate::read(0, &mut byte) == Ok(1)).then_some(byte[0])
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wgetch(window: *mut Window) -> c_int {
-    let Some(timeout) = (unsafe { window.as_ref() }).map(|window| window.timeout) else {
+    let Some((timeout, keypad, no_escape_timeout)) = (unsafe { window.as_ref() })
+        .map(|window| (window.timeout, window.keypad, window.no_escape_timeout))
+    else {
         return ERR;
     };
     if unsafe { wrefresh(window) } == ERR {
         return ERR;
     }
-    let mut byte = [0];
-    if timeout >= 0 {
-        let mut ready = [PollFd::new(0, POLLIN)];
-        if !matches!(poll(&mut ready, timeout), Ok(1)) || ready[0].revents & POLLIN == 0 {
-            return ERR;
-        }
-    }
-    if crate::read(0, &mut byte) != Ok(1) {
+    let Some(screen) = (unsafe { screen() }) else {
+        return ERR;
+    };
+    if screen.set_application_keys(keypad).is_err() {
         return ERR;
     }
-    if unsafe { screen() }.is_some_and(|screen| screen.echo) {
+    let escape_timeout = if no_escape_timeout { -1 } else { 100 };
+    let Some(key) = screen.input.read(keypad, timeout, escape_timeout, read_byte) else {
+        return ERR;
+    };
+    if screen.echo && (0..=255).contains(&key) {
         unsafe {
-            waddch(window, u32::from(byte[0]));
+            waddch(window, key as u32);
             wrefresh(window);
         }
     }
-    c_int::from(byte[0])
+    key
 }

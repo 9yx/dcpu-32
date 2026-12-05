@@ -23,18 +23,32 @@ void _start(void) {
 
     WINDOW *window = newwin(2, 20, 2, 3);
     check(window != NULL);
-    check(wattrset(window, A_REVERSE) == OK && waddstr(window, "Press q") == OK);
+    check(wattrset(window, A_REVERSE) == OK && waddstr(window, "Press r") == OK);
     check(wnoutrefresh(window) == OK);
     check(doupdate() == OK);
 
-    check(wmove(window, 0, 0) == OK && waddch(window, 'T') == OK);
+    check(wmove(window, 0, 6) == OK && waddch(window, 'q') == OK);
     check(wrefresh(window) == OK);
+    check(ungetch(KEY_UP) == OK && ungetch('x') == OK);
+    check(wgetch(window) == 'x' && getch() == KEY_UP);
     check(delwin(window) == OK);
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
     check(move(4, 0) == OK && addstr("READY") == OK && refresh() == OK);
-    check(getch() == 'q');
+    check(keypad(stdscr, true) == OK);
+    check(notimeout(stdscr, true) == OK);
+    int input = getch();
+    check(notimeout(stdscr, false) == OK);
+    if (input != 'q') {
+        check(input == KEY_UP);
+        check(getch() == KEY_F(20));
+        const unsigned char literal[] = "\033[99~";
+        for (unsigned int i = 0; i + 1 < sizeof(literal); i++) check(getch() == literal[i]);
+        check(getch() == 27);
+        check(move(5, 0) == OK && addstr("ESCAPE OK") == OK && refresh() == OK);
+        check(getch() == 'q');
+    }
     check(endwin() == OK && isendwin());
     check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag);
     for (unsigned int i = 0; i < NCCS; i++) check(after.c_cc[i] == before.c_cc[i]);

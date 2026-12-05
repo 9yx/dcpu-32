@@ -18,6 +18,22 @@ typedef uint32_t chtype;
 #define A_REVERSE (1U << 9)
 #define A_UNDERLINE (1U << 10)
 
+#define KEY_DOWN 0x102
+#define KEY_UP 0x103
+#define KEY_LEFT 0x104
+#define KEY_RIGHT 0x105
+#define KEY_HOME 0x106
+#define KEY_BACKSPACE 0x107
+#define KEY_F0 0x108
+#define KEY_F(number) (KEY_F0 + (number))
+#define KEY_DC 0x14a
+#define KEY_IC 0x14b
+#define KEY_NPAGE 0x152
+#define KEY_PPAGE 0x153
+#define KEY_ENTER 0x157
+#define KEY_BTAB 0x161
+#define KEY_END 0x168
+
 extern WINDOW *stdscr;
 extern int LINES;
 extern int COLS;
@@ -41,6 +57,9 @@ int echo(void);
 int noecho(void);
 void wtimeout(WINDOW *window, int timeout);
 int nodelay(WINDOW *window, bool enabled);
+int keypad(WINDOW *window, bool enabled);
+int notimeout(WINDOW *window, bool enabled);
+int ungetch(int value);
 int wgetch(WINDOW *window);
 
 #define move(row, col) wmove(stdscr, (row), (col))
