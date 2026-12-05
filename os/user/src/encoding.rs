@@ -19,11 +19,13 @@ pub(crate) enum Charmap {
     Koi8R,
     Cp866,
     Iso8859_5,
+    Ascii,
 }
 
 impl Charmap {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Latin1, Self::Utf8, Self::Windows1251, Self::Koi8R, Self::Cp866, Self::Iso8859_5,
+        Self::Ascii,
     ];
 
     pub(crate) fn name(self) -> &'static CStr {
@@ -34,6 +36,7 @@ impl Charmap {
             Self::Koi8R => c"KOI8-R",
             Self::Cp866 => c"CP866",
             Self::Iso8859_5 => c"ISO-8859-5",
+            Self::Ascii => c"ASCII",
         }
     }
 
@@ -43,7 +46,7 @@ impl Charmap {
             Self::Koi8R => Some(&KOI8_R),
             Self::Cp866 => Some(&CP866),
             Self::Iso8859_5 => Some(&ISO_8859_5),
-            Self::Latin1 | Self::Utf8 => None,
+            Self::Latin1 | Self::Utf8 | Self::Ascii => None,
         }
     }
 

@@ -62,12 +62,13 @@ static BUILTIN_CTYPE: [CtypeProfile; Charmap::ALL.len()] = {
 enum Builtin {
     Posix,
     Utf8,
+    Ascii,
     Russian,
     Cyrillic(Charmap),
 }
 
 impl Builtin {
-    const ALL: [Self; 3] = [Self::Posix, Self::Utf8, Self::Russian];
+    const ALL: [Self; 4] = [Self::Posix, Self::Utf8, Self::Ascii, Self::Russian];
 
     fn named(name: &[u8]) -> Option<Self> {
         match name {
@@ -82,18 +83,20 @@ impl Builtin {
         match self {
             Self::Posix => c"C",
             Self::Utf8 => c"C.UTF-8",
+            Self::Ascii => c"C.ASCII",
             Self::Russian => c"ru_RU.UTF-8",
             Self::Cyrillic(Charmap::Windows1251) => c"ru_RU.CP1251",
             Self::Cyrillic(Charmap::Koi8R) => c"ru_RU.KOI8-R",
             Self::Cyrillic(Charmap::Cp866) => c"ru_RU.CP866",
             Self::Cyrillic(Charmap::Iso8859_5) => c"ru_RU.ISO-8859-5",
-            Self::Cyrillic(Charmap::Latin1 | Charmap::Utf8) => unreachable!(),
+            Self::Cyrillic(Charmap::Latin1 | Charmap::Utf8 | Charmap::Ascii) => unreachable!(),
         }
     }
 
     fn charmap(self) -> Charmap {
         match self {
             Self::Posix => Charmap::Latin1,
+            Self::Ascii => Charmap::Ascii,
             Self::Utf8 | Self::Russian => Charmap::Utf8,
             Self::Cyrillic(charmap) => charmap,
         }
@@ -110,7 +113,7 @@ impl Builtin {
 
 /// Locale names available for all standard categories, including the POSIX alias.
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
-    [Builtin::Posix.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
+    [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), c"POSIX", Builtin::Russian.name()].into_iter()
 }
 
 /// Charmaps available in the built-in LC_CTYPE profiles.

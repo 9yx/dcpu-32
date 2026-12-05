@@ -2,7 +2,7 @@
 
 use core::{mem::MaybeUninit, slice};
 
-use crate::{encoding::encode_wide, E2BIG, EILSEQ, EINVAL};
+use crate::{E2BIG, EILSEQ, EINVAL};
 
 pub(super) mod single_byte;
 use super::Charmap;
@@ -11,8 +11,6 @@ use super::Charmap;
 enum Encoding {
     Utf8,
     Utf16(ByteOrder),
-    Latin1,
-    Ascii,
     SingleByte(Charmap),
 }
 
@@ -57,8 +55,8 @@ impl ByteOrder {
 
 const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"UTF-8", b"UTF8"], Encoding::Utf8),
-    (&[b"ISO-8859-1", b"ISO8859-1", b"LATIN1"], Encoding::Latin1),
-    (&[b"ASCII", b"US-ASCII"], Encoding::Ascii),
+    (&[b"ISO-8859-1", b"ISO8859-1", b"LATIN1"], Encoding::SingleByte(Charmap::Latin1)),
+    (&[b"ASCII", b"US-ASCII"], Encoding::SingleByte(Charmap::Ascii)),
     (&[b"UTF-16LE", b"UTF16LE"], Encoding::Utf16(ByteOrder::Little)),
     (&[b"UTF-16BE", b"UTF16BE"], Encoding::Utf16(ByteOrder::Big)),
     (&[b"WINDOWS-1251", b"CP1251"], Encoding::SingleByte(Charmap::Windows1251)),
@@ -84,20 +82,13 @@ impl LocaleCodeset {
     }
 
     pub fn name(self) -> &'static [u8] {
-        match self.0 {
-            Encoding::Utf8 => b"UTF-8",
-            Encoding::Latin1 => b"ISO-8859-1",
-            Encoding::Ascii => b"ASCII",
-            Encoding::SingleByte(charmap) => charmap.name().to_bytes(),
-            Encoding::Utf16(_) => unreachable!(),
-        }
+        self.charmap().name().to_bytes()
     }
 
     pub(crate) fn charmap(self) -> Charmap {
         match self.0 {
             Encoding::Utf8 => Charmap::Utf8,
             Encoding::SingleByte(charmap) => charmap,
-            Encoding::Latin1 | Encoding::Ascii => Charmap::Latin1,
             Encoding::Utf16(_) => unreachable!(),
         }
     }
@@ -142,8 +133,6 @@ impl Encoding {
         let first = input[0];
         match self {
             Self::Utf16(order) => order.decode(input),
-            Self::Ascii if !first.is_ascii() => Err(DecodeError::Illegal(1)),
-            Self::Latin1 | Self::Ascii => Ok((char::from(first), 1)),
             Self::SingleByte(charmap) => charmap.decode_byte(first).map(|ch| (ch, 1)).ok_or(DecodeError::Illegal(1)),
             Self::Utf8 => decode_utf8(input),
         }
@@ -160,10 +149,7 @@ impl Encoding {
                 }
                 return Some(&buffer[..units.len() * 2]);
             }
-            Self::Latin1 => buffer[0] = encode_wide(ch as i32)?,
             Self::SingleByte(charmap) => buffer[0] = charmap.encode_byte(ch)?,
-            Self::Ascii if ch.is_ascii() => buffer[0] = ch as u8,
-            Self::Ascii => return None,
         }
         Some(&buffer[..1])
     }

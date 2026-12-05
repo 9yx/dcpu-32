@@ -32,9 +32,6 @@ pub fn read_width_record(record: &[u8]) -> Option<WidthRecord<'_>> {
     let tail = record.strip_prefix(MAGIC)?;
     let name = CStr::from_bytes_until_nul(tail).ok()?;
     let codeset = LocaleCodeset::named(name.to_bytes())?;
-    if codeset.name() == b"ASCII" {
-        return None;
-    }
     let tail = &tail[name.to_bytes_with_nul().len()..];
     let (default, tail) = tail.split_first_chunk::<4>()?;
     let default = i32::from_le_bytes(*default);

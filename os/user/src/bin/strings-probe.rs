@@ -5,7 +5,7 @@ use core::{ffi::{c_char, CStr}, panic::PanicInfo, ptr};
 use dcpu32_guest::StartBlock;
 use dcpu32_user::{
     ffi::*, signal::SIGPIPE, vm::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE,
-        PROT_NONE, PROT_READ, PROT_WRITE}, EACCES, EINVAL, ENOENT, ERANGE,
+        PROT_NONE, PROT_READ, PROT_WRITE}, EACCES, EILSEQ, EINVAL, ENOENT, ERANGE,
 };
 
 #[unsafe(no_mangle)]
@@ -862,6 +862,29 @@ fn installed_widths() {
         assert_eq!(CStr::from_ptr(nl_langinfo(CODESET)), c"WINDOWS-1251");
         assert_eq!(wcwidth(0x2116), 4);
         assert_eq!(wcwidth(columns[2]), 1);
+        assert!(!setlocale(LC_CTYPE, c"width-ascii".as_ptr()).is_null());
+        assert_eq!(CStr::from_ptr(nl_langinfo(CODESET)), c"ASCII");
+        assert_eq!(wcwidth(columns[0]), 5);
+        assert_eq!(btowc(0x7f), 0x7f);
+        assert_eq!(btowc(0x80), WEOF);
+        assert_eq!(wctob(0x80), -1);
+        let mut state = MbState::default();
+        let mut wc = 0;
+        assert_eq!(mbrtowc(&mut wc, c"\x7f".as_ptr(), 1, &mut state), 1);
+        assert_eq!(wc, 0x7f);
+        assert_eq!(mbrtowc(&mut wc, c"\x80".as_ptr(), 1, &mut state), usize::MAX);
+        assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
+        let mut byte = b'?' as c_char;
+        assert_eq!(wcrtomb(&mut byte, 0x80, &mut state), usize::MAX);
+        assert_eq!(__dcpu_errno_location().read(), EILSEQ as i32);
+        assert_eq!(byte, b'?' as c_char);
+        let selected = setlocale(LC_ALL, c"C.ASCII".as_ptr());
+        assert!(!selected.is_null());
+        assert_eq!(CStr::from_ptr(selected), c"C.ASCII");
+        assert_eq!(wcwidth(columns[0]), 1);
+        assert_eq!(btowc(0x80), WEOF);
+        assert!(!setlocale(LC_ALL, c"C".as_ptr()).is_null());
+        assert_eq!(btowc(0x80), 0x80);
     }
 }
 

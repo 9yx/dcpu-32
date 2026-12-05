@@ -61,6 +61,7 @@ LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
 localedef -f /charmap-width -i /number /tmp/width
 if localedef -f /charmap-width-duplicate -i /number /tmp/width; then exit 106; fi
 localedef -f /charmap-width-cp1251 -i /number /tmp/width-cp1251
+localedef -f /charmap-width-ascii -i /number /tmp/width-ascii
 LOCPATH=/tmp:/fixtures CHECK_LOCALE_WIDTH=1 strings-probe
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
@@ -213,13 +214,15 @@ with TemporaryDirectory() as temporary:
         add("charmap-width-cp1251",
             b'<code_set_name> CP1251\n<escape_char> /\nCHARMAP\n'
             b'<U0451> /xb8\n<U2116> /xb9\n<U0410> /xc0\nEND CHARMAP\nWIDTH\n<U0451>...<U0410> 4\nEND WIDTH\n')
+        add("charmap-width-ascii", b'<code_set_name> US-ASCII\n<escape_char> /\nCHARMAP\n'
+            b'<A> /x41\nEND CHARMAP\nWIDTH\n<A> 5\nEND WIDTH\n')
         add("fixtures/readonly/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]\0")
         add("fixtures/corrupt/LC_MESSAGES", b"DCPU32-LOCALE\x01M^[oO]\0^[nN]")
         add("fixtures/corrupt/LC_CTYPE", b"DCPU32-LOCALE\x01WUTF-8\0\xff\xff\xff\xff")
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "280000000", "--ram-mib", "16",
+            [emulator, "run", image, "350000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
