@@ -221,7 +221,7 @@ fn range(
         return Err(Failure::Invalid(invalid));
     }
     if end - begin >= MAX_CLASS_ENTRIES as u32 {
-        return Err(Failure::Limit(invalid));
+        return Err(Failure::Limit(b"LC_CTYPE character range exceeds the record size"));
     }
     for value in (begin..end).map(|value| value + 1) {
         insert(decode(&value.to_be_bytes()[4 - width..], decoder)?)?;

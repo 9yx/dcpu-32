@@ -93,7 +93,7 @@ pub(super) fn parse(
 fn named_copy<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, category: &[u8], escape: u8, comment: u8,
     characters: SourceCharacters<'_>,
-) -> Result<Option<Vec<u8>>, &'static [u8]> {
+) -> Result<Option<Vec<u8>>, Failure> {
     let line = next_keyword(lines, escape, comment)?;
     let (key, tail) = keyword(line.trim_ascii(), comment);
     if key != b"copy" {
@@ -104,12 +104,12 @@ fn named_copy<'a>(
         return Ok(None);
     }
     if !valid_name(&name) {
-        return Err(b"invalid copied locale name");
+        return Err(Failure::Invalid(b"invalid copied locale name"));
     }
     let end = next_keyword(lines, escape, comment)?;
     let (key, tail) = keyword(end.trim_ascii(), comment);
     if key != b"END" {
-        return Err(b"copy must be the only locale category keyword");
+        return Err(Failure::Invalid(b"copy must be the only locale category keyword"));
     }
     check_end(category, uncomment(tail, comment))?;
     Ok(Some(name))
@@ -117,7 +117,7 @@ fn named_copy<'a>(
 
 fn next_keyword<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
-) -> Result<Cow<'a, [u8]>, &'static [u8]> {
+) -> Result<Cow<'a, [u8]>, Failure> {
     loop {
         let line = logical_line(lines, escape, comment, b"incomplete locale category")?;
         let key = line.trim_ascii_start();
@@ -127,8 +127,8 @@ fn next_keyword<'a>(
     }
 }
 
-fn check_end(category: &[u8], actual: &[u8]) -> Result<(), &'static [u8]> {
-    if actual == category { Ok(()) } else { Err(b"mismatched END locale category") }
+fn check_end(category: &[u8], actual: &[u8]) -> Result<(), Failure> {
+    if actual == category { Ok(()) } else { Err(Failure::Invalid(b"mismatched END locale category")) }
 }
 
 pub(super) fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
@@ -141,7 +141,7 @@ pub(super) fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
 fn section<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, active: &[u8], escape: u8, comment: u8,
     characters: SourceCharacters<'_>,
-) -> Result<Definition, &'static [u8]> {
+) -> Result<Definition, Failure> {
     let mut values = [None, None, None];
     let mut money_strings: [Option<Vec<u8>>; MONETARY_STRINGS.len()] = Default::default();
     let mut money_settings: [Option<u8>; MONETARY_SETTINGS.len()] = Default::default();
@@ -162,14 +162,14 @@ fn section<'a>(
             break;
         }
         if copied {
-            return Err(b"copy must be the only locale category keyword");
+            return Err(Failure::Invalid(b"copy must be the only locale category keyword"));
         }
         if key == b"copy" && values.iter().all(Option::is_none)
             && money_strings.iter().all(Option::is_none) && money_settings.iter().all(Option::is_none)
             && time_fields.iter().all(Option::is_none) && alternate_digits.is_none() && era.iter().all(Option::is_none)
         {
             if !matches!(quoted(tail, escape, comment, characters)?.as_slice(), b"C" | b"POSIX") {
-                return Err(b"unsupported locale in copy");
+                return Err(Failure::Invalid(b"unsupported locale in copy"));
             }
             copied = true;
             values = if active == MESSAGE_CATEGORY {
@@ -188,14 +188,14 @@ fn section<'a>(
         if active == TIME_CATEGORY {
             if key == b"alt_digits" {
                 if alternate_digits.is_some() {
-                    return Err(b"duplicate locale category keyword");
+                    return Err(Failure::Invalid(b"duplicate locale category keyword"));
                 }
                 alternate_digits = Some(compound(tail, escape, comment, ALT_DIGITS_MAX, characters)?);
                 continue;
             }
             if let Some(index) = ERA_KEYWORDS.iter().position(|&field| field == key) {
                 if era[index].is_some() {
-                    return Err(b"duplicate locale category keyword");
+                    return Err(Failure::Invalid(b"duplicate locale category keyword"));
                 }
                 era[index] = Some(if key == b"era" {
                     compound(tail, escape, comment, RECORD_MAX, characters)?
@@ -207,7 +207,7 @@ fn section<'a>(
             let index = TIME_KEYWORDS.iter().position(|&(field, _)| field == key)
                 .ok_or(b"unsupported LC_TIME keyword".as_slice())?;
             if time_fields[index].is_some() {
-                return Err(b"duplicate locale category keyword");
+                return Err(Failure::Invalid(b"duplicate locale category keyword"));
             }
             let count = TIME_KEYWORDS[index].1;
             time_fields[index] = Some(quoted_list(tail, escape, comment, count..=count, characters)?);
@@ -217,7 +217,7 @@ fn section<'a>(
             if let Some(index) = MONETARY_STRINGS.iter().position(|&field| field == key) {
                 let slot = &mut money_strings[index];
                 if slot.is_some() {
-                    return Err(b"duplicate locale category keyword");
+                    return Err(Failure::Invalid(b"duplicate locale category keyword"));
                 }
                 *slot = Some(if key == b"mon_grouping" {
                     groups(uncomment(tail, comment))?
@@ -227,7 +227,7 @@ fn section<'a>(
             } else if let Some(index) = MONETARY_SETTINGS.iter().position(|&(field, _)| field == key) {
                 let slot = &mut money_settings[index];
                 if slot.is_some() {
-                    return Err(b"duplicate locale category keyword");
+                    return Err(Failure::Invalid(b"duplicate locale category keyword"));
                 }
                 let value = uncomment(tail, comment);
                 *slot = Some(if value == b"-1" {
@@ -238,7 +238,7 @@ fn section<'a>(
                         .ok_or(b"invalid monetary setting".as_slice())?
                 });
             } else {
-                return Err(b"unsupported locale category keyword");
+                return Err(Failure::Invalid(b"unsupported locale category keyword"));
             }
             continue;
         }
@@ -246,10 +246,10 @@ fn section<'a>(
             (MESSAGE_CATEGORY, b"yesexpr") | (NUMERIC_CATEGORY, b"decimal_point") => 0,
             (MESSAGE_CATEGORY, b"noexpr") | (NUMERIC_CATEGORY, b"thousands_sep") => 1,
             (NUMERIC_CATEGORY, b"grouping") => 2,
-            _ => return Err(b"unsupported locale category keyword"),
+            _ => return Err(Failure::Invalid(b"unsupported locale category keyword")),
         };
         if values[index].is_some() {
-            return Err(b"duplicate locale category keyword");
+            return Err(Failure::Invalid(b"duplicate locale category keyword"));
         }
         values[index] = Some(if index == 2 {
             groups(uncomment(tail, comment))?
@@ -273,7 +273,7 @@ fn section<'a>(
             ))
         }
         (TIME_CATEGORY, _) => Ok(Definition::Time { fields: time_fields, alternate_digits, era }),
-        _ => Err(b"incomplete locale category"),
+        _ => Err(Failure::Invalid(b"incomplete locale category")),
     }
 }
 
@@ -283,7 +283,7 @@ pub(super) fn uncomment(tail: &[u8], comment: u8) -> &[u8] {
 
 pub(super) fn logical_line<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8, missing: &'static [u8],
-) -> Result<Cow<'a, [u8]>, &'static [u8]> {
+) -> Result<Cow<'a, [u8]>, Failure> {
     let mut logical = None::<Vec<u8>>;
     let mut quoted = false;
     loop {
@@ -292,21 +292,23 @@ pub(super) fn logical_line<'a>(
         } else {
             missing
         })?;
-        let mut line = physical.strip_suffix(b"\n").unwrap_or(physical);
-        if line.len() != physical.len() {
-            line = line.strip_suffix(b"\r").unwrap_or(line);
-            if continues(line, escape, comment, &mut quoted) {
-                logical.get_or_insert_with(Vec::new).extend_from_slice(&line[..line.len() - 1]);
-                continue;
+        let (line, continued) = match physical.strip_suffix(b"\n") {
+            Some(line) => {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                (line, continues(line, escape, comment, &mut quoted))
             }
+            None => (physical, false),
+        };
+        if !continued && logical.is_none() {
+            return Ok(Cow::Borrowed(line));
         }
-        return Ok(match logical {
-            Some(mut bytes) => {
-                bytes.extend_from_slice(line);
-                Cow::Owned(bytes)
-            }
-            None => Cow::Borrowed(line),
-        });
+        let chunk = if continued { &line[..line.len() - 1] } else { line };
+        let bytes = logical.get_or_insert_with(Vec::new);
+        bytes.try_reserve(chunk.len()).map_err(|_| Failure::Limit(b"continued locale line exceeds available memory"))?;
+        bytes.extend_from_slice(chunk);
+        if !continued {
+            return Ok(Cow::Owned(logical.take().unwrap()));
+        }
     }
 }
 

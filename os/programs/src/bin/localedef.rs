@@ -128,7 +128,9 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, message);
         warned = true;
     };
-    let records = match source::parse(&data, symbols, codeset, None, &mut warn).and_then(|definitions| {
+    let definitions = source::parse(&data, symbols, codeset, None, &mut warn);
+    drop(data);
+    let records = match definitions.and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
         let mut width_buffer = [0; RECORD_MAX];
         let widths = if let Some(widths) = widths {
@@ -293,9 +295,6 @@ fn read_source(fd: i32) -> Result<Vec<u8>, u32> {
         match read(fd, &mut buffer) {
             Ok(0) => return Ok(source),
             Ok(count) => {
-                if source.len() + count > 32768 {
-                    return Err(dcpu32_user::EFBIG);
-                }
                 source.try_reserve(count).map_err(|_| ENOMEM)?;
                 source.extend_from_slice(&buffer[..count]);
             }

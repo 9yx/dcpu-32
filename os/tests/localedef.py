@@ -126,7 +126,7 @@ localedef -uCP1251 -f /charmap-unicode -i /symbolic /tmp/symbolic
 if localedef -u ASCII -f /charmap-unicode -i /symbolic /tmp/symbolic; then exit 111; fi
 if localedef -u UTF-8 -f /charmap -i /symbolic /tmp/symbolic; then exit 112; fi
 if localedef -u unknown -i /symbolic /tmp/symbolic; then exit 113; else case $? in 2) ;; *) exit 166;; esac; fi
-if localedef -i /too-large /tmp/symbolic; then exit 167; else case $? in 2) ;; *) exit 168;; esac; fi
+if localedef -i /overlong-class /tmp/symbolic; then exit 167; else case $? in 2) ;; *) exit 168;; esac; fi
 if localedef -i /missing-source-file /tmp/symbolic; then exit 169; else case $? in 4) ;; *) exit 170;; esac; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
 localedef -f /charmap -i /symbolic /tmp/symbolic
@@ -135,7 +135,7 @@ if localedef -f /charmap -i /undefined-symbol /tmp/symbolic; then exit 102; fi
 if localedef -f /charmap-duplicate -i /symbolic /tmp/symbolic; then exit 104; fi
 if localedef -f /charmap-overflow -i /symbolic /tmp/symbolic; then exit 105; fi
 LOCPATH=/tmp LC_MESSAGES=symbolic LC_CTYPE=ru_RU.CP1251 locale -k yesexpr noexpr
-localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-number /tmp/symbolic
+localedef -u UTF-8 -f /charmap-unicode-utf8 /tmp/symbolic </numeric-long
 if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-incomplete /tmp/symbolic; then exit 171; else case $? in 4) ;; *) exit 172;; esac; fi
 if localedef -u UTF-8 -f /charmap-unicode-utf8 -i /numeric-absent /tmp/symbolic; then exit 173; else case $? in 4) ;; *) exit 174;; esac; fi
 LOCPATH=/tmp LC_NUMERIC=symbolic locale -k thousands_sep
@@ -377,7 +377,7 @@ LC_MESSAGES
 localedef: /charmap-unicode: Unicode charmap value cannot be encoded in target codeset
 localedef: /charmap: charmap codeset conflicts with -u
 localedef: unknown: unsupported target codeset
-localedef: /too-large: cannot read locale source
+localedef: /overlong-class: LC_CTYPE character range exceeds the record size
 localedef: /missing-source-file: cannot read locale source
 yesexpr="^[\xc0\xe4]"
 noexpr="^[\xcd\xed]"
@@ -480,7 +480,7 @@ with TemporaryDirectory() as temporary:
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
-        add("too-large", b"# comment\n" * 3277)
+        add("overlong-class", b"LC_CTYPE\nalpha <U0800>;...;<U0FFF>\nEND LC_CTYPE\n")
         collation = (b"LC_COLLATE\ncollating-symbol <base>\ncollating-element <ch> from \"\\143\\d104\"\norder_start forward;backward,position\n"
                      b"<base>\n<U002D> IGNORE;IGNORE\n<a> <base>;<a>\n<U00E4> <base>;<U00E4>\n"
                      b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
@@ -718,7 +718,8 @@ echo ifs-characters-ok
         add("charmap-incomplete", charmap_utf8.replace(b"/x80/xae", b"/x80"))
         add("symbolic-number", b'LC_NUMERIC\ndecimal_point "."\nthousands_sep "<U202F>"\ngrouping 3\nEND LC_NUMERIC\n')
         numeric_number = b'escape_char /\nLC_NUMERIC\ndecimal_point "."\nthousands_sep "/xe2/200/d175"\ngrouping 3\nEND LC_NUMERIC\n'
-        add("numeric-number", numeric_number)
+        long_gap = b"/\n" + (b" " * 1022 + b"/\n") * 33
+        add("numeric-long", numeric_number.replace(b'decimal_point "."', b'decimal_point ' + long_gap + b'"."'))
         add("numeric-incomplete", numeric_number.replace(b"/d175", b""))
         add("numeric-absent", numeric_number.replace(b"/xe2/200/d175", b"/x41"))
         charmap_width = (b'<code_set_name> UTF-8\n<mb_cur_max> 4\n<escape_char> /\nCHARMAP\n'
