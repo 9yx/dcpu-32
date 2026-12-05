@@ -6,10 +6,13 @@ use dcpu32_user::encoding::conversion::LocaleCodeset;
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
     ALT_DIGITS_MAX, CTYPE_CATEGORY, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
-    STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages, collation::COLLATE_CATEGORY,
+    STOP_GROUPING, TIME_CATEGORY, TIME_KEYWORDS, Messages, valid_name, collation::COLLATE_CATEGORY,
 };
 
+const CATEGORIES: &[&[u8]] = &[COLLATE_CATEGORY, CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, NUMERIC_CATEGORY, TIME_CATEGORY];
+
 pub(super) enum Definition {
+    Copy(Vec<u8>),
     Ctype(ctype_source::Definition),
     Collate(collate_source::Definition),
     Messages(Vec<u8>, Vec<u8>),
@@ -22,7 +25,9 @@ pub(super) enum Definition {
     },
 }
 
-pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodeset) -> Result<Vec<Definition>, &'static [u8]> {
+pub(super) fn parse(
+    text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodeset, only: Option<&[u8]>,
+) -> Result<Vec<(&'static [u8], Definition)>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut definitions = Vec::new();
@@ -43,27 +48,84 @@ pub(super) fn parse(text: &[u8], symbols: Option<&Symbols>, codeset: LocaleCodes
                 escape = directive(tail, comment)?;
                 continue;
             }
-            COLLATE_CATEGORY | CTYPE_CATEGORY | MESSAGE_CATEGORY | NUMERIC_CATEGORY | MONETARY_CATEGORY | TIME_CATEGORY
-                if terminator(tail, comment) => key,
+            _ if terminator(tail, comment) => CATEGORIES.iter().copied().find(|&category| category == key)
+                .ok_or(b"expected a supported locale category".as_slice())?,
             _ => return Err(b"expected a supported locale category"),
         };
         if categories.contains(&category) {
             return Err(b"duplicate locale category");
         }
-        let definition = if category == CTYPE_CATEGORY {
+        categories.push(category);
+        if only.is_some_and(|wanted| wanted != category) {
+            loop {
+                let line = next_keyword(&mut lines, escape, comment)?;
+                let (key, tail) = keyword(line.trim_ascii(), comment);
+                if key == b"END" {
+                    check_end(category, uncomment(tail, comment))?;
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut copied_lines = lines.clone();
+        let definition = if let Some(name) = named_copy(&mut copied_lines, category, escape, comment, symbols)? {
+            lines = copied_lines;
+            Definition::Copy(name)
+        } else if category == CTYPE_CATEGORY {
             Definition::Ctype(ctype_source::parse(&mut lines, escape, comment, symbols, codeset)?)
         } else if category == COLLATE_CATEGORY {
             Definition::Collate(collate_source::parse(&mut lines, escape, comment, symbols, codeset)?)
         } else {
             section(&mut lines, category, escape, comment, symbols)?
         };
-        definitions.push(definition);
-        categories.push(category);
+        definitions.push((category, definition));
     }
     if definitions.is_empty() {
-        return Err(b"incomplete locale category");
+        return Err(if only.is_some() { b"copied locale lacks the requested category".as_slice() }
+            else { b"incomplete locale category" });
     }
     Ok(definitions)
+}
+
+fn named_copy<'a>(
+    lines: &mut impl Iterator<Item = &'a [u8]>, category: &[u8], escape: u8, comment: u8,
+    symbols: Option<&Symbols>,
+) -> Result<Option<Vec<u8>>, &'static [u8]> {
+    let line = next_keyword(lines, escape, comment)?;
+    let (key, tail) = keyword(line.trim_ascii(), comment);
+    if key != b"copy" {
+        return Ok(None);
+    }
+    let name = quoted(tail, escape, comment, symbols)?;
+    if matches!(name.as_slice(), b"C" | b"POSIX") {
+        return Ok(None);
+    }
+    if !valid_name(&name) {
+        return Err(b"invalid copied locale name");
+    }
+    let end = next_keyword(lines, escape, comment)?;
+    let (key, tail) = keyword(end.trim_ascii(), comment);
+    if key != b"END" {
+        return Err(b"copy must be the only locale category keyword");
+    }
+    check_end(category, uncomment(tail, comment))?;
+    Ok(Some(name))
+}
+
+fn next_keyword<'a>(
+    lines: &mut impl Iterator<Item = &'a [u8]>, escape: u8, comment: u8,
+) -> Result<Cow<'a, [u8]>, &'static [u8]> {
+    loop {
+        let line = logical_line(lines, escape, comment, b"incomplete locale category")?;
+        let key = line.trim_ascii_start();
+        if !key.is_empty() && key[0] != comment {
+            return Ok(line);
+        }
+    }
+}
+
+fn check_end(category: &[u8], actual: &[u8]) -> Result<(), &'static [u8]> {
+    if actual == category { Ok(()) } else { Err(b"mismatched END locale category") }
 }
 
 pub(super) fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
@@ -93,9 +155,7 @@ fn section<'a>(
         }
         let (key, tail) = keyword(line, comment);
         if key == b"END" {
-            if uncomment(tail, comment) != active {
-                return Err(b"mismatched END locale category");
-            }
+            check_end(active, uncomment(tail, comment))?;
             break;
         }
         if copied {

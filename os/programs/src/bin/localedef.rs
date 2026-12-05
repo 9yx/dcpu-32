@@ -9,6 +9,8 @@ mod atomic_file;
 mod charmap_file;
 #[path = "localedef/collate_source.rs"]
 mod collate_source;
+#[path = "localedef/copy_source.rs"]
+mod copy_source;
 #[path = "localedef/ctype_source.rs"]
 mod ctype_source;
 #[path = "localedef/source.rs"]
@@ -90,7 +92,7 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let records = match source::parse(&data, symbols, codeset).and_then(|definitions| {
+    let records = match source::parse(&data, symbols, codeset, None).and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
         let mut width_buffer = [0; RECORD_MAX];
         let widths = if let Some(widths) = widths {
@@ -101,7 +103,9 @@ fn run(start: &Startup<'_>) -> i32 {
             &[]
         };
         let mut records = Vec::new();
-        for definition in definitions {
+        let search = start.environment_value(c"I18NPATH").map(CStr::to_bytes).unwrap_or_default();
+        for (category, definition) in definitions {
+            let definition = copy_source::resolve(category, definition, symbols, codeset, search)?;
             let (category, bytes) = compile(definition, codeset, widths, &mut buffer)?;
             records.push((category, bytes.to_vec()));
         }
@@ -130,6 +134,7 @@ fn compile<'a>(
 ) -> Result<(&'static [u8], &'a [u8]), &'static [u8]> {
     let converter = Converter::new(codeset.name(), b"UTF-8").unwrap();
     match definition {
+        source::Definition::Copy(_) => unreachable!("copy resolved before compilation"),
         source::Definition::Ctype(data) => {
             let named = data.named.iter().map(|(name, members)| (name.as_slice(), members.iter().copied()));
             let record = write_class_record(codeset, widths, data.entries.into_iter(),

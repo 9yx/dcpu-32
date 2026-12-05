@@ -119,6 +119,8 @@ exit
 
 `localedef -i locale.src -f UTF-8 /tmp/example` 在单个源中接受 `LC_CTYPE`、`LC_MESSAGES`、`LC_NUMERIC`、`LC_MONETARY`、`LC_TIME` 和 `LC_COLLATE` 节，顺序任意。每个类别可以出现一次。任何节中出现解析或编译错误时，安装不会开始。每个完成的条目被原子地替换，因此安装期间的文件系统错误可能会留下一些新条目。没有 `-i` 时，从 stdin 读取源。支持带引号的字符串、Unicode 名称 `<Uxxxx>` 和 `copy "C"`。`-f` 接受内置编码的名称，默认是 UTF-8。[入口点](src/bin/localedef.rs) · [区域设置加载](../user/README.zh-Hans.md#локали-и-кодировки)
 
+`copy "名称"` 从指定的区域设置源文件读取当前类别，并使用选定的 charmap 编译。对 `I18NPATH` 中的每个非空目录，先搜索其 `locales/` 子目录，再搜索该目录本身，最后搜索 `/usr/share/i18n/locales`。引用的源文件也可以使用 `copy`。libc 通过 `LOCPATH` 加载编译后的数据。
+
 `localedef -f ./charmap -i locale.src /tmp/example` 从文件读取符号名称表。在头部，`<code_set_name>` 指定内置编码，在 `CHARMAP` 内部，形式为 `<cyrillic-de> /xe4` 的条目将名称与单个字符关联。对于此条目，设置 `<escape_char> /` 和 CP1251 编码，然后在源字符串中使用 `<cyrillic-de>`。字节可以用十六进制、十进制或八进制形式指定。范围 `<upper009>...<upper011>` 保留十进制后缀的宽度。也支持带十六进制后缀的两点形式，例如 `<U202E>..<U202F>`。初始编码值对每个后续名称递增一。如果存在 `WIDTH` 或 `WIDTH_DEFAULT`，编译器还保存带宽度的 `LC_CTYPE`。`WIDTH` 接受表中的名称或指定表中编码值范围的一对名称。默认宽度为一列。如果存在 `LC_CTYPE` 节，宽度表连同其类别一起保存。没有这样的节时，使用所选编码的内置类别。[charmap 格式](https://man7.org/linux/man-pages/man5/charmap.5.html)
 
 在 `LC_CTYPE` 节中，你可以定义标准字符类别。例如，CP1251 源中的 `upper <U0410>;...;<U0412>` 将 А、Б 和 В 添加到大写字母类别。这些类别用于字节和宽字符 libc 函数。编译器保存必需的 POSIX 组并检查不兼容的成员关系。`copy "C"` 使用可移植类别和 C 大小写规则。`toupper` 和 `tolower` 接受形式为 `(<U0430>,<U0410>)` 的对。如果缺少 `toupper`，则使用 ASCII 对。如果缺少 `tolower`，则构建反向表。如果一个大写字母有多个小写对应，反向表选择 Unicode 编号最高的小写字母。对于命名类别，声明 `charclass "CyrTest"` 并用字符串 `CyrTest <U0410>;...;<U0412>` 设置字符。没有列表的声明使类别保持为空。名称由 1–14 个拉丁字母和数字组成，并以字母开头。`grep`、`sh` 和 `tr` 在启动时选择 `LC_CTYPE` 并接受这些类别用于单字节字符。用户定义的编码尚不可用。

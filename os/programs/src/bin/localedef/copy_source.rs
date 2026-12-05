@@ -1,0 +1,46 @@
+//! Resolve named locale sources before compiling the requested category.
+
+use alloc::{collections::BTreeSet, vec::Vec};
+use dcpu32_programs::io::input;
+use dcpu32_user::{ENOENT, ENOTDIR, PATH_MAX, encoding::conversion::LocaleCodeset};
+
+use super::{charmap_file::Symbols, read_source, source::{self, Definition}};
+
+pub(super) fn resolve(
+    category: &[u8], mut definition: Definition, symbols: Option<&Symbols>, codeset: LocaleCodeset,
+    search: &[u8],
+) -> Result<Definition, &'static [u8]> {
+    let mut visited = BTreeSet::new();
+    while let Definition::Copy(name) = definition {
+        if visited.contains(&name) {
+            return Err(b"cycle in copied locale sources");
+        }
+        let text = load(&name, search)?;
+        visited.insert(name);
+        let mut definitions = source::parse(&text, symbols, codeset, Some(category))?;
+        definition = definitions.pop().ok_or(b"copied locale lacks the requested category".as_slice())?.1;
+    }
+    Ok(definition)
+}
+
+fn load(name: &[u8], search: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    let directories = search.split(|&byte| byte == b':').filter(|root| !root.is_empty())
+        .flat_map(|root| [(root, b"/locales/".as_slice()), (root, b"/".as_slice())])
+        .chain(core::iter::once((b"/usr/share/i18n/locales".as_slice(), b"/".as_slice())));
+    let mut path = Vec::new();
+    for (root, separator) in directories {
+        if root.len() >= PATH_MAX - separator.len() - name.len() {
+            return Err(b"copied locale source path too long");
+        }
+        path.clear();
+        path.extend_from_slice(root);
+        path.extend_from_slice(separator);
+        path.extend_from_slice(name);
+        match input(&path, read_source) {
+            Ok(data) => return Ok(data),
+            Err(ENOENT | ENOTDIR) => continue,
+            Err(_) => return Err(b"cannot read copied locale source"),
+        }
+    }
+    Err(b"copied locale source not found")
+}

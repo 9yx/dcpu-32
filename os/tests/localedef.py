@@ -76,6 +76,13 @@ LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 locale -k abday d_fmt
 LOCPATH=/tmp LC_TIME=legacy LC_CTYPE=ru_RU.CP1251 date -u '+\xcf\xf0\xe8\xe2\xe5\xf2 %a %x'
 localedef -f KOI8-R -i /calendar-legacy /tmp/koi-calendar
 LOCPATH=/tmp LC_TIME=koi-calendar LC_CTYPE=ru_RU.KOI8-R date -u '+%a %x'
+I18NPATH=/missing:/i18n localedef -f /charmap -i /copy-named /tmp/custom
+LOCPATH=/tmp LC_NUMERIC=custom LC_MESSAGES=custom LC_CTYPE=ru_RU.CP1251 locale -k decimal_point yesexpr
+if I18NPATH=/i18n localedef -i /copy-cycle /tmp/custom; then exit 136; fi
+if I18NPATH=/i18n localedef -i /copy-missing /tmp/custom; then exit 137; fi
+if I18NPATH=/i18n localedef -i /copy-incomplete /tmp/custom; then exit 138; fi
+if I18NPATH=/i18n localedef -i /copy-mixed /tmp/custom; then exit 139; fi
+LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
 localedef -i /combined /tmp/custom
 LOCPATH=/tmp LC_TIME=custom LC_NUMERIC=custom LC_MONETARY=custom LC_MESSAGES=custom locale -k d_fmt decimal_point currency_symbol yesexpr
 if localedef -i /combined-invalid /tmp/custom; then exit 96; fi
@@ -223,6 +230,13 @@ abday="Sun;Mon;\xc2\xf2;Wed;Thu;Fri;Sat"
 d_fmt="%d \xff\xed\xe2 %Y"
 \xcf\xf0\xe8\xe2\xe5\xf2 \xc2\xf2 02 \xff\xed\xe2 2024
 \xf7\xd4 02 \xd1\xce\xd7 2024
+decimal_point=":"
+yesexpr="^[\xc4\xe4]"
+localedef: /copy-cycle: cycle in copied locale sources
+localedef: /copy-missing: copied locale source not found
+localedef: /copy-incomplete: copied locale lacks the requested category
+localedef: /copy-mixed: copy must be the only locale category keyword
+decimal_point=":"
 d_fmt="%d %B %Y"
 decimal_point=":"
 currency_symbol="T$"
@@ -276,7 +290,7 @@ with TemporaryDirectory() as temporary:
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
 
-        for folder in ("bin", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
+        for folder in ("bin", "i18n", "i18n/locales", "fixtures", "fixtures/readonly", "fixtures/corrupt", "fixtures/bad-case", "named", "locale-path", "utf8-path", "russian-path", "russian-bytes"):
             entry = tarfile.TarInfo(folder)
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
@@ -474,6 +488,19 @@ echo ifs-characters-ok
                         b'% Responses\nLC_MESSAGES % responses\n'
                         b'yesexpr "^[j<U004A>]"\nnoexpr "^[nN]"\nEND LC_MESSAGES % end\n')
         number_copy = b'LC_NUMERIC\ncopy "C"\nEND LC_NUMERIC\n'
+        add("copy-named", b'LC_NUMERIC\ncopy "numeric-source"\nEND LC_NUMERIC\n'
+                          b'LC_MESSAGES\ncopy "message-alias"\nEND LC_MESSAGES\n')
+        add("copy-cycle", number_copy + b'LC_MESSAGES\ncopy "cycle-a"\nEND LC_MESSAGES\n')
+        add("copy-missing", b'LC_MESSAGES\ncopy "missing-source"\nEND LC_MESSAGES\n')
+        add("copy-incomplete", b'LC_TIME\ncopy "numeric-source"\nEND LC_TIME\n')
+        add("copy-mixed", b'LC_MESSAGES\ncopy "message-source"\nyesexpr "^y"\nEND LC_MESSAGES\n')
+        add("i18n/numeric-source", b'LC_NUMERIC\ndecimal_point ":"\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n')
+        add("i18n/locales/message-alias", b'LC_MESSAGES\ncopy "message-source"\nEND LC_MESSAGES\n')
+        add("i18n/locales/message-source", b'comment_char %\nLC_MESSAGES\nyesexpr "^[<upper010><da>]"\n'
+                                         b'noexpr "^[<U041D><nyet>]"\nEND LC_MESSAGES\n'
+                                         b'LC_TIME\nd_fmt "<unused-symbol>"\nEND LC_TIME\n')
+        add("i18n/locales/cycle-a", b'LC_MESSAGES\ncopy "cycle-b"\nEND LC_MESSAGES\n')
+        add("i18n/locales/cycle-b", b'LC_MESSAGES\ncopy "cycle-a"\nEND LC_MESSAGES\n')
         add("combined-invalid", number_copy + b'LC_MESSAGES\nyesexpr "["\nnoexpr "n"\nEND LC_MESSAGES\n')
         add("duplicate", number_copy * 2)
         add("mismatched", number_copy + b'LC_MESSAGES\ncopy "C"\nEND LC_TIME\n')
@@ -530,7 +557,7 @@ echo ifs-characters-ok
 
     for image in (direct, ninep):
         result = subprocess.run(
-            [emulator, "run", image, "950000000", "--ram-mib", "16",
+            [emulator, "run", image, "1150000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result)
