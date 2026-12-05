@@ -735,6 +735,8 @@ Strings with POSIX rules are supported, for example `EST5EDT,M3.2.0,M11.1.0`, as
 
 In `LC_COLLATE`, a missing charmap symbol also produces a warning. The compiler omits unavailable elements and any ranges with a missing endpoint. It removes missing references from a weight sequence and uses the element's default weight when no references remain.
 
+`localedef` reports each successfully installed category on its own line on standard output and writes diagnostics to standard error. Redirect standard output to `/dev/null` to suppress the category list.
+
 For `LC_NUMERIC`, the source specifies `decimal_point`, `thousands_sep`, and `grouping`. For example, `grouping 3;2` outputs `12.34.56.789` with separator `.`. The last value `-1` stops grouping. Install the section with the command `localedef -i numbers /tmp/example` and select it via `LOCPATH=/tmp LC_NUMERIC=example`. The decimal point currently occupies one ASCII byte. The group separator may occupy several bytes but denotes one character. Installing a separate category preserves the files of other categories in the same directory.
 
 `LC_MONETARY` sets the currency symbol and code, separate monetary separators, grouping, precision, signs, and their placement. Install the section with the command `localedef -i money /tmp/example`, then select it via `LOCPATH=/tmp LC_MONETARY=example`. `locale -k LC_MONETARY`, `localeconv`, `strfmon`, and `strfmon_l` use this record. Different rules can be set for the national and international formats. `LC_NUMERIC` independently controls the formatting of ordinary numbers.

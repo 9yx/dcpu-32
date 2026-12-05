@@ -109,7 +109,7 @@ LOCPATH=/tmp LC_NUMERIC=custom locale -k decimal_point
 localedef -i /combined /tmp/custom
 LOCPATH=/tmp LC_TIME=custom LC_NUMERIC=custom LC_MONETARY=custom LC_MESSAGES=custom locale -k d_fmt decimal_point currency_symbol yesexpr
 if localedef -i /combined-invalid /tmp/custom; then exit 96; fi
-if localedef -i /combined-invalid /tmp/fresh; then exit 97; fi
+if localedef -i /combined-invalid /tmp/fresh 2>/dev/null; then exit 97; fi
 if LOCPATH=/tmp LC_NUMERIC=fresh locale -k decimal_point; then exit 98; fi
 if localedef -i /duplicate /tmp/custom; then exit 99; fi
 if localedef -i /mismatched /tmp/custom; then exit 100; fi
@@ -158,7 +158,7 @@ if localedef -f /charmap-classes -i /classes-warning /tmp/classes; then exit 152
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
 if localedef -c -f /charmap-classes -i /classes-warning /tmp/classes; then exit 154; else case $? in 1) ;; *) exit 155;; esac; fi
 LOCPATH=/tmp LC_CTYPE=classes grep -x '[[:CyrTest:]]' /named-lines
-if localedef -c -i /collation-warning /tmp/custom; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
+if localedef -c -i /collation-warning /tmp/custom 2>/dev/null; then exit 156; else case $? in 1) ;; *) exit 157;; esac; fi
 LOCPATH=/tmp LC_COLLATE=custom sort /warning-order
 unlink /tmp/width/LC_CTYPE
 unlink /tmp/width-cp1251/LC_CTYPE
@@ -174,6 +174,7 @@ LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
 echo localedef-ok
 """
 expected = b"""$ sh /checks
+LC_COLLATE
 localedef: /collation-warning: too many LC_COLLATE sort levels
 localedef: /collation-invalid: weight missing from collation order
 -a
@@ -218,6 +219,8 @@ K\xe2\x84\xaa
 2
 \xe0\xc0
 xx
+LC_COLLATE
+LC_COLLATE
 a
 ba
 x
@@ -225,6 +228,7 @@ b
 ab
 #;
 y
+LC_COLLATE
 localedef: /collation-range-invalid: LC_COLLATE range endpoints are out of encoded order
 A
 B
@@ -233,12 +237,14 @@ D
 F
 S
 \xf4\x8f\xbf\xbe
+LC_COLLATE
 \xff
 \xb8
 \xb9
 \xba
 \xc0
 \xc0
+LC_COLLATE
 localedef: /copy-collate-installed: invalid or incompatible copied locale record
 \xd1\x8f
 \xd1\x91
@@ -246,10 +252,13 @@ localedef: /copy-collate-installed: invalid or incompatible copied locale record
 \xd1\x94
 \xd0\x90
 \xd0\x90
+LC_COLLATE
 A
 a
+LC_MESSAGES
 yesexpr="^[oO]"
 noexpr="^[nN]"
+LC_MESSAGES
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
 localedef: /copy-compiled-corrupt: invalid or incompatible copied locale record
@@ -257,24 +266,37 @@ localedef: /copy-compiled-ctype: invalid or incompatible copied locale record
 localedef: /copy-compiled-untagged: copied locale category lacks encoding information
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+LC_NUMERIC
+LC_MONETARY
+LC_MESSAGES
+LC_NUMERIC
+LC_MONETARY
+LC_MESSAGES
 thousands_sep="\xa0"
 currency_symbol="\xf0\xf3\xe1"
 yesexpr="^[\xc4\xe4]"
+LC_NUMERIC
+LC_MONETARY
+LC_MESSAGES
 localedef: /copy-tagged: invalid or unrepresentable numeric conventions
 thousands_sep="\xc2\xa0"
 currency_symbol="\xd1\x80\xd1\x83\xd0\xb1"
 yesexpr="^[\xd0\x94\xd0\xb4]"
+LC_MESSAGES
 decimal_point="."
 yesexpr="^[sS]"
 noexpr="^[nN]"
+LC_NUMERIC
 decimal_point=","
 thousands_sep="."
 grouping=3;2;0
 yesexpr="^[sS]"
+LC_NUMERIC
 decimal_point=","
 thousands_sep="\xe2\x80\xaf"
 grouping=3;-1
 yesexpr="^[sS]"
+LC_MONETARY
 decimal_point=","
 currency_symbol="T$"
 mon_decimal_point=":"
@@ -283,6 +305,7 @@ int_frac_digits=3
 n_sign_posn=4
 localedef: /money-invalid: invalid monetary setting
 currency_symbol="T$"
+LC_TIME
 abday="Sun;Mon;M\xc3\xa1r;Wed;Thu;Fri;Sat"
 d_fmt="%d %B %Y"
 t_fmt="%Hh%M"
@@ -298,17 +321,24 @@ d_fmt="%d %B %Y"
 localedef: /invalid: invalid or unrepresentable response expression
 yesexpr="^[sS]"
 noexpr="^[nN]"
+LC_MESSAGES
 yesexpr="^[yY]"
 noexpr="^[nN]"
+LC_MESSAGES
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+LC_TIME
 localedef: /calendar-unrepresentable: invalid, recursive or unrepresentable calendar definition
 abday="Sun;Mon;\xc2\xf2;Wed;Thu;Fri;Sat"
 d_fmt="%d \xff\xed\xe2 %Y"
 \xcf\xf0\xe8\xe2\xe5\xf2 \xc2\xf2 02 \xff\xed\xe2 2024
+LC_TIME
 abday="Sun;Mon;\xd0\x92\xd1\x82;Wed;Thu;Fri;Sat"
 d_fmt="%d \xd1\x8f\xd0\xbd\xd0\xb2 %Y"
+LC_TIME
 \xf7\xd4 02 \xd1\xce\xd7 2024
+LC_NUMERIC
+LC_MESSAGES
 decimal_point=":"
 yesexpr="^[\xc4\xe4]"
 localedef: /copy-cycle: cycle in copied locale sources
@@ -316,37 +346,51 @@ localedef: /copy-missing: copied locale source or category not found
 localedef: /copy-incomplete: copied locale lacks the requested category
 localedef: /copy-mixed: copy must be the only locale category keyword
 decimal_point=":"
+LC_NUMERIC
+LC_MESSAGES
 d_fmt="%d %B %Y"
 decimal_point=":"
 currency_symbol="T$"
 yesexpr="^[jJ]"
-localedef: /combined-invalid: invalid or unrepresentable response expression
 localedef: /combined-invalid: invalid or unrepresentable response expression
 locale: LC_NUMERIC: unsupported locale
 localedef: /duplicate: duplicate locale category
 localedef: /mismatched: mismatched END locale category
 decimal_point=":"
 yesexpr="^[jJ]"
+LC_MESSAGES
 yesexpr="^[\xc4\xe4]"
+LC_MESSAGES
 localedef: /charmap-unicode: Unicode charmap value cannot be encoded in target codeset
 localedef: /charmap: charmap codeset conflicts with -u
 localedef: unknown: unsupported target codeset
 yesexpr="^[\xc0\xe4]"
 noexpr="^[\xcd\xed]"
+LC_MESSAGES
 localedef: /charmap-conflict: charmap mapping conflicts with its Unicode name
 localedef: /undefined-symbol: undefined charmap symbolic name
 localedef: /charmap-duplicate: duplicate charmap symbolic name
 localedef: /charmap-overflow: charmap range exceeds encoded byte width
 yesexpr="^[\xc4\xe4]"
 noexpr="^[\xcd\xed]"
+LC_NUMERIC
 thousands_sep="\xe2\x80\xaf"
+LC_NUMERIC
 localedef: /charmap-incomplete: invalid charmap byte sequence
 thousands_sep="\xe2\x80\xaf"
+LC_NUMERIC
+LC_CTYPE
 localedef: /charmap-width-duplicate: duplicate charmap character width
+LC_NUMERIC
+LC_CTYPE
+LC_CTYPE
+LC_CTYPE
+LC_CTYPE
 localedef: /copy-classes-source: invalid or incompatible copied locale record
 UTF-8
 \xd0\x91
 \xd0\x91
+LC_CTYPE
 localedef: /classes-invalid: incompatible character classes
 localedef: /case-invalid: LC_CTYPE case pair conflicts with character classes
 localedef: /class-name-invalid: invalid LC_CTYPE class name
@@ -361,8 +405,9 @@ shell-parameter-ok
 localedef: /classes-warning: undefined LC_CTYPE symbolic name
 \xc1
 localedef: /classes-warning: undefined LC_CTYPE symbolic name
+LC_CTYPE
 A
-localedef: /collation-warning: too many LC_COLLATE sort levels
+LC_COLLATE
 b
 a
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
@@ -373,6 +418,7 @@ a
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
 localedef: /collation-missing: undefined LC_COLLATE symbolic name
+LC_COLLATE
 b
 a
 d

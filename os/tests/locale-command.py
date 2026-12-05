@@ -89,6 +89,7 @@ duplicate
 mixed
 ru_RU.UTF-8
 system-test
+LC_NUMERIC
 C
 C.ASCII
 C.UTF-8

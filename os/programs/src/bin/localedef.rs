@@ -20,7 +20,7 @@ mod source;
 
 use alloc::vec::Vec;
 use core::{ffi::CStr, mem::MaybeUninit};
-use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 use dcpu32_user::{
     EEXIST, EINTR, ENOMEM, ENOTDIR, PATH_MAX,
     encoding::conversion::{Converter, LocaleCodeset},
@@ -155,11 +155,21 @@ fn run(start: &Startup<'_>) -> i32 {
     if warned && !allow_warnings {
         return 4;
     }
-    for (category, record) in records {
-        if install(destination, category, &record).is_err() {
-            diagnostic(NAME, destination, b"cannot install locale category");
-            return 2;
-        }
+    let mut report = Vec::new();
+    let installation = records.into_iter().try_for_each(|(category, record)| {
+        install(destination, category, &record)?;
+        report.extend_from_slice(category);
+        report.push(b'\n');
+        Ok::<(), u32>(())
+    });
+    let printed = write_all(1, &report);
+    if installation.is_err() {
+        diagnostic(NAME, destination, b"cannot install locale category");
+        return 2;
+    }
+    if printed.is_err() {
+        diagnostic(NAME, b"", b"cannot write locale category report");
+        return 4;
     }
     i32::from(warned)
 }
