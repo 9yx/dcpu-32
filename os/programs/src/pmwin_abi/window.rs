@@ -869,16 +869,30 @@ fn notify_position(thread: &mut Thread<'_>, position: WindowPos, previous: Windo
     }
 }
 
-pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &WindowPos) -> u32 {
+#[derive(Clone, Copy)]
+struct PreparedPosition {
+    position: WindowPos,
+    previous: WindowPos,
+    changed: u32,
+    style: u32,
+    redraw: bool,
+}
+
+impl PreparedPosition {
+    fn behind(self) -> u32 {
+        if self.changed & SWP_ZORDER != 0 { self.position.behind } else { 0 }
+    }
+}
+
+fn prepare_position(thread: &mut Thread<'_>, request: &WindowPos, previous: WindowPos) -> Option<PreparedPosition> {
     let hwnd = request.window;
-    if queue_descriptor(thread).is_none() || request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW) != 0
+    if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW) != 0
         || request.flags & (SWP_SHOW | SWP_HIDE) == (SWP_SHOW | SWP_HIDE)
     {
-        return 0;
+        return None;
     }
-    let (Some(proc), Some(previous), Some(style)) =
-        (thread.window_proc(hwnd), current_window_position(thread, hwnd), thread.window_class_style(hwnd))
-    else { return 0; };
+    let (Some(proc), Some(style)) = (thread.window_proc(hwnd), thread.window_class_style(hwnd))
+    else { return None; };
     let mut change = *request;
     if change.flags & SWP_NOADJUST == 0 {
         if proc(thread, hwnd, WM_ADJUSTWINDOWPOS, &mut change as *mut WindowPos as usize, 0) == 0 {
@@ -893,23 +907,22 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         changed |= SWP_MOVE;
     }
     if change.flags & SWP_SIZE != 0 && (change.width, change.height) != (previous.width, previous.height) {
-        if change.width < 0 || change.height < 0 { return 0; }
+        if change.width < 0 || change.height < 0 { return None; }
         position.width = change.width;
         position.height = change.height;
         changed |= SWP_SIZE;
     }
     if change.flags & SWP_ZORDER != 0 {
-        if change.behind == 0 { return 0; }
+        if change.behind == 0 { return None; }
         position.behind = change.behind;
         changed |= SWP_ZORDER;
     }
     let visibility = change.flags & (SWP_SHOW | SWP_HIDE);
-    if visibility == (SWP_SHOW | SWP_HIDE) { return 0; }
+    if visibility == (SWP_SHOW | SWP_HIDE) { return None; }
     if visibility != 0 && visibility & previous.flags == 0 {
         position.flags = (previous.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
         changed |= visibility;
     }
-    if changed == 0 { return u32::from(thread.window_proc(hwnd).is_some()); }
     if changed & SWP_SIZE != 0 && style & CS_SIZEREDRAW == 0 {
         let rect = |pos: WindowPos| RectL::new(pos.x, pos.y,
             pos.x.saturating_add(pos.width), pos.y.saturating_add(pos.height));
@@ -918,13 +931,96 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
         call_local_window(thread, hwnd, WM_CALCVALIDRECTS,
             &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
     }
-    let behind = if changed & SWP_ZORDER != 0 { position.behind } else { 0 };
-    if current_window_position(thread, hwnd) != Some(previous)
-        || !commit_position(thread, position, change.flags & SWP_NOREDRAW == 0, behind)
+    Some(PreparedPosition { position, previous, changed, style, redraw: change.flags & SWP_NOREDRAW == 0 })
+}
+
+pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &WindowPos) -> u32 {
+    if queue_descriptor(thread).is_none() { return 0; }
+    let Some(previous) = current_window_position(thread, request.window) else { return 0; };
+    let Some(change) = prepare_position(thread, request, previous) else { return 0; };
+    if change.changed == 0 { return u32::from(thread.window_proc(request.window).is_some()); }
+    if current_window_position(thread, request.window) != Some(previous)
+        || !commit_position(thread, change.position, change.redraw, change.behind())
     {
         return 0;
     }
-    notify_position(thread, position, previous, changed, style);
+    notify_position(thread, change.position, previous, change.changed, change.style);
+    1
+}
+
+/// # Safety
+/// For a nonzero count, positions must point to count readable WindowPos records.
+pub(super) unsafe extern "C" fn set_mult_window_pos(
+    thread: &mut Thread<'_>, anchor: u32, positions: *const WindowPos, count: u16,
+) -> u32 {
+    use dcpu32_win_user::pmwin::{QW_PARENT, WINDOW_CAPACITY};
+
+    let length = usize::from(count);
+    if !thread.valid_anchor(anchor) || (length != 0 && positions.is_null()) { return 0; }
+    if length == 0 { return 1; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+
+    let mut records = dcpu32_user::allocator::Buffer::new();
+    if records.extend(unsafe { core::slice::from_raw_parts(positions, length) }).is_err() { return 0; }
+    let parent = query_window(thread, records[0].window, QW_PARENT, 0);
+    if parent == 0 { return 0; }
+    let mut originals = [WindowPos::default(); WINDOW_CAPACITY];
+    let mut distinct = 0;
+    for record in records.iter() {
+        let hwnd = record.window;
+        if originals[..distinct].iter().any(|position| position.window == hwnd) { continue; }
+        if distinct == WINDOW_CAPACITY || thread.window_proc(hwnd).is_none()
+            || query_window(thread, hwnd, QW_PARENT, 0) != parent
+        {
+            return 0;
+        }
+        let Some(previous) = current_window_position(thread, hwnd) else { return 0; };
+        originals[distinct] = previous;
+        distinct += 1;
+    }
+
+    let mut changes = dcpu32_user::allocator::Buffer::new();
+    for record in records.iter() {
+        let Some(&previous) = originals[..distinct].iter().find(|position| position.window == record.window)
+        else { return 0; };
+        let Some(prepared) = prepare_position(thread, record, previous) else { return 0; };
+        if changes.extend(&[prepared]).is_err() { return 0; }
+    }
+    if queue_descriptor(thread) != Some(queue)
+        || originals[..distinct].iter().any(|previous| current_window_position(thread, previous.window) != Some(*previous))
+    {
+        return 0;
+    }
+
+    let streaming = length > WINDOW_CAPACITY;
+    if streaming && write_record(queue.1, &wire::window_request(count, 0, wire::BEGIN_POSITION_BATCH, 0)).is_err() {
+        return 0;
+    }
+    let header = if streaming { wire::POSITION_BATCH_CHUNK } else { wire::POSITION_BATCH_HEADER };
+    let mut request = [0; wire::POSITION_BATCH_HEADER.len() + WINDOW_CAPACITY * wire::POSITION_FIELDS_BYTES];
+    request[..header.len()].copy_from_slice(&header);
+    for chunk in changes.chunks(WINDOW_CAPACITY) {
+        let mut length = header.len();
+        for change in chunk {
+            let position = change.position;
+            let fields = wire::position_fields(
+                position.window, [position.x, position.y, position.width, position.height],
+                position.flags & SWP_SHOW != 0, change.redraw, change.behind(),
+            );
+            request[length..length + fields.len()].copy_from_slice(&fields);
+            length += fields.len();
+        }
+        if write_record(queue.1, &request[..length]).is_err() {
+            if streaming { let _ = write_record(queue.1, &wire::CANCEL_POSITION_BATCH); }
+            return 0;
+        }
+    }
+    for change in changes.iter() {
+        thread.set_window_position(change.position.window, change.position);
+    }
+    for change in changes.iter().filter(|change| change.changed != 0) {
+        notify_position(thread, change.position, change.previous, change.changed, change.style);
+    }
     1
 }
 

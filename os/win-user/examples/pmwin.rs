@@ -80,6 +80,16 @@ pub extern "C" fn WINSETWINDOWPOS(thread: &mut Thread<'_>, position: &WindowPos)
     unsafe { (DCPU32_PMWIN_QUEUE.set_window_pos)(thread, position) }
 }
 
+/// # Safety
+/// For a nonzero count, positions must point to count readable WindowPos records.
+#[link_section = ".text.os2.9"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSETMULTWINDOWPOS(
+    thread: &mut Thread<'_>, anchor: u32, positions: *const WindowPos, count: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_mult_window_pos)(thread, anchor, positions, count) }
+}
+
 #[link_section = ".text.os2.11"]
 #[no_mangle]
 pub extern "C" fn WINENABLEWINDOW(thread: &mut Thread<'_>, hwnd: u32, enable: u32) -> u32 {

@@ -105,6 +105,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     enum_dialog_item: window::enum_dialog_item,
     query_window_proc: window::query_window_proc,
     query_queue_info: window::query_queue_info,
+    set_mult_window_pos: window::set_mult_window_pos,
     query_clipboard_viewer: window::query_clipboard_viewer,
 };
 

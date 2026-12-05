@@ -153,6 +153,15 @@ use crate::{EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, EPERM, SharedRam};
 pub const USER_SESSION_WINDOW_LIMIT: usize = 128;
 pub(crate) const PM_CLASS_BYTES: usize = 256;
 pub(crate) const HWND_THREADCAPTURE: u32 = 5;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PmPlacement {
+    pub window: u32,
+    pub bounds: [i32; 4],
+    pub visible: bool,
+    pub redraw: bool,
+    pub behind: u32,
+}
+
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
 pub const USER_WINDOW_CLASS_BYTES: usize = 32;
 pub const USER_CLASS_RECORD_BYTES: usize = USER_WINDOW_CLASS_BYTES + 1;
@@ -966,6 +975,32 @@ impl SessionWindows {
                 self.invalidate_pm_window(hwnd, [l, b, r, t])?;
                 self.invalidate_pm_window(old.parent, [l + x, b + y, r + x, t + y])?;
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn position_pm_batch(
+        &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
+    ) -> Result<(), u32> {
+        let first = batch.clone().next().ok_or(EINVAL)??;
+        let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
+        for placement in batch.clone() {
+            let placement = placement?;
+            let window = self.pm_window(placement.window).ok_or(ENOENT)?;
+            if window.queue != queue { return Err(EPERM); }
+            if window.parent != parent || placement.bounds[2] < 0 || placement.bounds[3] < 0 {
+                return Err(EINVAL);
+            }
+            if !matches!(placement.behind, 0 | 3 | 4)
+                && (placement.behind == placement.window
+                    || self.pm_window(placement.behind).is_none_or(|sibling| sibling.parent != parent))
+            {
+                return Err(EINVAL);
+            }
+        }
+        for placement in batch {
+            let PmPlacement { window, bounds, visible, redraw, behind } = placement?;
+            self.position_pm(window, bounds, visible, redraw, behind)?;
         }
         Ok(())
     }
@@ -2441,6 +2476,31 @@ mod tests {
         windows.release_pm(hwnd);
         assert!(windows.pm_data.iter().all(Option::is_none));
         assert_eq!(windows.query_pm_data(hwnd, 0, 4), Err(ENOENT));
+    }
+
+    #[test]
+    fn pm_position_batch_validates_the_entire_batch_before_changing_geometry() {
+        let mut windows = SessionWindows::new();
+        let parent = windows.reserve_pm(10, 20, 1, 0).unwrap();
+        let first = windows.reserve_pm(10, 20, parent, 12).unwrap();
+        let second = windows.reserve_pm(10, 20, parent, 13).unwrap();
+        let nested = windows.reserve_pm(10, 20, second, 14).unwrap();
+        let mut batch = [
+            PmPlacement { window: first, bounds: [20, 30, 40, 50], behind: 3, ..PmPlacement::default() },
+            PmPlacement { window: nested, bounds: [1, 2, 3, 4], ..PmPlacement::default() },
+        ];
+        assert_eq!(windows.position_pm_batch(20, batch.iter().copied().map(Ok)), Err(EINVAL));
+        assert_eq!(windows.pm_window(first).unwrap().bounds, [0; 4]);
+        batch[1].window = second;
+        batch[1].behind = second;
+        assert_eq!(windows.position_pm_batch(20, batch.iter().copied().map(Ok)), Err(EINVAL));
+        assert_eq!(windows.pm_window(first).unwrap().bounds, [0; 4]);
+        batch[1].behind = first;
+        assert_eq!(windows.position_pm_batch(21, batch.iter().copied().map(Ok)), Err(EPERM));
+        assert_eq!(windows.position_pm_batch(20, batch.iter().copied().map(Ok)), Ok(()));
+        assert_eq!(windows.pm_window(first).unwrap().bounds, batch[0].bounds);
+        assert_eq!(windows.pm_window(second).unwrap().bounds, batch[1].bounds);
+        assert_eq!(windows.query_pm_window(parent, 2), Some(first));
     }
 
     #[test]

@@ -83,6 +83,12 @@ pub const ENUM_DIALOG_ITEM: u32 = 75;
 pub const QUERY_QUEUE_INFO: u32 = 76;
 pub const HMQ_CURRENT: u32 = 1;
 pub const QUEUE_INFO_BYTES: usize = 20;
+pub const POSITION_WINDOW_BATCH: u32 = 77;
+pub const BEGIN_POSITION_BATCH: u32 = 78;
+pub const POSITION_BATCH_CHUNK: [u8; 8] = select(0, 0, 79);
+pub const CANCEL_POSITION_BATCH: [u8; 8] = select(0, 0, 80);
+pub const POSITION_FIELDS_BYTES: usize = 28;
+pub const POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, POSITION_WINDOW_BATCH);
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
@@ -223,14 +229,24 @@ pub fn start_timer(window: u32, id: u16, milliseconds: u32) -> [u8; 16] {
     out
 }
 
-pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32) -> [u8; 32] {
-    let mut out = [0; 32];
-    let flags = u16::from(visible) | (u16::from(redraw) << 1);
-    out[..12].copy_from_slice(&window_request(flags, 0, POSITION_WINDOW, window));
-    for (field, value) in out[12..28].as_chunks_mut::<4>().0.iter_mut().zip(bounds) {
+pub fn position_fields(
+    window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32,
+) -> [u8; POSITION_FIELDS_BYTES] {
+    let mut out = [0; POSITION_FIELDS_BYTES];
+    let flags = u32::from(visible) | (u32::from(redraw) << 1);
+    let words = [flags, window, bounds[0] as u32, bounds[1] as u32, bounds[2] as u32, bounds[3] as u32, behind];
+    for (field, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *field = value.to_le_bytes();
     }
-    out[28..].copy_from_slice(&behind.to_le_bytes());
+    out
+}
+
+pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32) -> [u8; 32] {
+    let fields = position_fields(window, bounds, visible, redraw, behind);
+    let mut out = [0; 32];
+    out[..4].copy_from_slice(&fields[..4]);
+    out[4..8].copy_from_slice(&POSITION_WINDOW.to_le_bytes());
+    out[8..].copy_from_slice(&fields[4..]);
     out
 }
 
@@ -438,8 +454,30 @@ impl Timer {
     }
 }
 
+pub(super) struct PositionUpload {
+    storage: crate::SharedRam,
+    received: usize,
+}
+
+impl PositionUpload {
+    pub fn records(&self) -> impl Iterator<Item = [u8; POSITION_FIELDS_BYTES]> + Clone + '_ {
+        (0..self.received / POSITION_FIELDS_BYTES).map(|index| {
+            let mut record = [0; POSITION_FIELDS_BYTES];
+            self.storage.read(index * POSITION_FIELDS_BYTES, &mut record);
+            record
+        })
+    }
+}
+
+impl Drop for PositionUpload {
+    fn drop(&mut self) {
+        let _ = self.storage.release();
+    }
+}
+
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
+    position_uploads: [Option<PositionUpload>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
     messages: [Option<Queued>; MESSAGES],
@@ -451,7 +489,7 @@ pub(super) struct Queues {
 
 impl Queues {
     pub const fn new() -> Self {
-        Self { queues: [None; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
+        Self { queues: [None; QUEUES], position_uploads: [const { None }; QUEUES], atom_names: [[0; ATOM_NAME_BYTES]; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
             messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
             last_handle: HMQ_CURRENT, last_sequence: 0 }
@@ -475,6 +513,7 @@ impl Queues {
     pub fn close(&mut self, handle: u32) {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
+            self.position_uploads[index] = None;
             self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
             self.remove_timers(|timer| timer.queue == handle);
@@ -554,6 +593,41 @@ impl Queues {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
         Ok(queue.process)
+    }
+
+    pub fn begin_position_batch(
+        &mut self, handle: u32, count: u16, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+    ) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        if count == 0 { return Err(EINVAL); }
+        let index = self.index(handle)?;
+        self.position_uploads[index] = None;
+        let storage = allocate(usize::from(count) * POSITION_FIELDS_BYTES)?;
+        self.position_uploads[index] = Some(PositionUpload { storage, received: 0 });
+        Ok(())
+    }
+
+    pub fn append_positions(&mut self, handle: u32, bytes: &[u8]) -> Result<Option<PositionUpload>, u32> {
+        self.owner_for_window_request(handle)?;
+        let index = self.index(handle)?;
+        let slot = &mut self.position_uploads[index];
+        let upload = slot.as_mut().ok_or(ENOENT)?;
+        if bytes.is_empty() || bytes.len() % POSITION_FIELDS_BYTES != 0
+            || bytes.len() > upload.storage.len() - upload.received
+        {
+            *slot = None;
+            return Err(EINVAL);
+        }
+        upload.storage.write(upload.received, bytes);
+        upload.received += bytes.len();
+        if upload.received == upload.storage.len() { Ok(slot.take()) } else { Ok(None) }
+    }
+
+    pub fn cancel_position_batch(&mut self, handle: u32) -> Result<(), u32> {
+        self.owner_for_window_request(handle)?;
+        let index = self.index(handle)?;
+        self.position_uploads[index] = None;
+        Ok(())
     }
 
     pub fn query_info(&mut self, receiver: u32, target: u32) -> Result<(), u32> {

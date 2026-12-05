@@ -1309,6 +1309,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(header.len() + name.len())
     }
 
+    fn decode_pm_placement(record: &[u8; pm_queue::POSITION_FIELDS_BYTES]) -> Result<crate::session_windows::PmPlacement, u32> {
+        let [flags, window, x, y, width, height, behind] = *record.as_chunks::<4>().0 else { unreachable!() };
+        let flags = u32::from_le_bytes(flags);
+        if flags & !3 != 0 { return Err(EINVAL); }
+        Ok(crate::session_windows::PmPlacement {
+            window: u32::from_le_bytes(window), bounds: [x, y, width, height].map(i32::from_le_bytes),
+            visible: flags & 1 != 0, redraw: flags & 2 != 0, behind: u32::from_le_bytes(behind),
+        })
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
         if let Some((header, payload)) = bytes.split_first_chunk::<{pm_queue::TEXT_REQUEST_BYTES}>() {
             let [token, operation, offset, length] = header.as_chunks::<4>().0 else { unreachable!() };
@@ -1388,6 +1398,25 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pm_queues.set_reply(queue, hit.unwrap_or_default());
             return Ok(record.len());
         }
+        if let Some(fields) = bytes.strip_prefix(&pm_queue::POSITION_BATCH_HEADER) {
+            let (records, tail) = fields.as_chunks::<{pm_queue::POSITION_FIELDS_BYTES}>();
+            if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
+            self.pm_queues.owner_for_window_request(queue)?;
+            self.windows.position_pm_batch(queue, records.iter().map(Self::decode_pm_placement))?;
+            self.redraw_child_layers(false);
+            return Ok(bytes.len());
+        }
+        if let Some(fields) = bytes.strip_prefix(&pm_queue::POSITION_BATCH_CHUNK) {
+            if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
+                self.windows.position_pm_batch(queue, upload.records().map(|record| Self::decode_pm_placement(&record)))?;
+                self.redraw_child_layers(false);
+            }
+            return Ok(bytes.len());
+        }
+        if bytes == pm_queue::CANCEL_POSITION_BATCH {
+            self.pm_queues.cancel_position_batch(queue)?;
+            return Ok(bytes.len());
+        }
         if let Ok(record) = <&[u8; 32]>::try_from(bytes) {
             let [flags, op, hwnd, x, y, width, height, behind] = *record.as_chunks::<4>().0 else { unreachable!() };
             let hwnd = u32::from_le_bytes(hwnd);
@@ -1462,6 +1491,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::BEGIN_POSITION_BATCH && window == 0 {
+                    let count = u16::try_from(u32::from_le_bytes(range)).map_err(|_| EINVAL)?;
+                    self.pm_queues.begin_position_batch(queue, count, self.pm_data_allocate.ok_or(ENOSPC)?)?;
+                    return Ok(record.len());
+                }
                 if operation == pm_queue::QUERY_QUEUE_INFO && range == [0; 4] {
                     self.pm_queues.query_info(queue, window)?;
                     return Ok(record.len());
@@ -5460,6 +5494,44 @@ mod tests {
         assert_eq!(export.windows.pm_system_modal(), Some(other));
         export.close(other_fd);
         assert_eq!(export.windows.pm_system_modal(), None);
+    }
+
+    #[test]
+    fn pm_position_upload_applies_only_a_complete_valid_batch() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(owner, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(owner, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let target = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        let start = pm_queue::window_request(129, 0, pm_queue::BEGIN_POSITION_BATCH, 0);
+        let fields = pm_queue::position_fields(target, [95, 94, 10, 10], false, false, 0);
+        let header = pm_queue::POSITION_BATCH_CHUNK;
+        let mut chunk = [0; 8 + 128 * pm_queue::POSITION_FIELDS_BYTES];
+        chunk[..8].copy_from_slice(&header);
+        for record in chunk[8..].chunks_exact_mut(fields.len()) { record.copy_from_slice(&fields); }
+        let mut last = [0; 8 + pm_queue::POSITION_FIELDS_BYTES];
+        last[..8].copy_from_slice(&header);
+        last[8..].copy_from_slice(&pm_queue::position_fields(0, [0; 4], false, false, 0));
+        for final_record in [&last, chunk[..last.len()].try_into().unwrap()] {
+            export.write(owner, 0, &start).unwrap();
+            assert_eq!(export.write(owner, 12, &chunk), Ok(chunk.len()));
+            assert_eq!(export.windows.pm_map_offset(target, 1), Some([0, 0]));
+            let result = export.write(owner, 12 + chunk.len() as u64, final_record);
+            if final_record == &last {
+                assert_eq!(result, Err(ENOENT));
+                assert_eq!(export.windows.pm_map_offset(target, 1), Some([0, 0]));
+            } else {
+                assert_eq!(result, Ok(last.len()));
+                assert_eq!(export.windows.pm_map_offset(target, 1), Some([95, 94]));
+            }
+            assert_eq!(export.write(owner, 0, final_record), Err(ENOENT));
+        }
     }
 
     #[test]

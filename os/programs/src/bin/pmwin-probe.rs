@@ -38,6 +38,10 @@ static DESTROY_QUEUE_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_TRACE: AtomicU32 = AtomicU32::new(0);
 static IN_SEND_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static SEND_CANCELED: AtomicU32 = AtomicU32::new(0);
+static BATCH_NOTICE_WINDOW: AtomicU32 = AtomicU32::new(0);
+static BATCH_OTHER_WINDOW: AtomicU32 = AtomicU32::new(0);
+static BATCH_QUERY_POSITION: AtomicUsize = AtomicUsize::new(0);
+static BATCH_OTHER_X: AtomicU32 = AtomicU32::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
 static ENABLE_QUERY: AtomicUsize = AtomicUsize::new(0);
 static ENABLE_TRACE: AtomicU32 = AtomicU32::new(0);
@@ -231,6 +235,14 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             77
         }
         WM_WINDOWPOSCHANGED | WM_SHOW | WM_SIZE => {
+            if message == WM_WINDOWPOSCHANGED && hwnd == BATCH_NOTICE_WINDOW.load(Relaxed) {
+                let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+                    unsafe { core::mem::transmute(BATCH_QUERY_POSITION.load(Relaxed)) };
+                let mut other = WindowPos::default();
+                if query(thread, BATCH_OTHER_WINDOW.load(Relaxed), Some(&mut other)) == 1 {
+                    BATCH_OTHER_X.store(other.x as u32, Relaxed);
+                }
+            }
             let event = match message { WM_WINDOWPOSCHANGED => 1, WM_SHOW => 2, _ => 3 };
             POSITION_TRACE.store((POSITION_TRACE.load(Relaxed) << 4) | event, Relaxed);
             0
@@ -1182,6 +1194,7 @@ fn check_window_state(
         &entry, thread, root, child, sister, set_pos, destroy, |thread| new_window(thread, root, 33, 0),
     )?;
     check_dialog_item_enum(&entry, thread, destroy, |thread, parent, id| new_window(thread, parent, u32::from(id), 0))?;
+    check_mult_window_pos(&entry, thread, hab, destroy, |thread, parent, id| new_window(thread, parent, id, 0))?;
     check_window_lock(&entry, thread, root, grandchild, destroy)?;
     if validate(thread, root, None, 1) != 1 {
         return Err(line!());
@@ -1567,6 +1580,71 @@ fn check_window_data(
         || set_bits(thread, hwnd, -2, 0, 0x8000_0000) != 1 || visible(thread, hwnd) != 0
         || show(thread, hwnd, 1) != 1 || get_long(thread, hwnd, -2) != (initial_style | 0x8000_0000)
         || show(thread, hwnd, 0) != 1 || get_long(thread, hwnd, -2) != initial_style
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_mult_window_pos(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    anchor: u32, destroy: DestroyWindow, create: impl Fn(&mut Thread<'_>, u32, u32) -> u32,
+) -> Result<(), u32> {
+    let move_batch: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let parent = create(thread, HWND_OBJECT, 31);
+    if parent == 0 { return Err(line!()); }
+    let a = create(thread, parent, 40);
+    let b = create(thread, parent, 41);
+    let nested = create(thread, a, 42);
+    if [a, b, nested].contains(&0) { return Err(line!()); }
+    let moved = |window, x, y| WindowPos {
+        window, x, y, flags: SWP_MOVE | SWP_NOADJUST, ..WindowPos::default()
+    };
+    BATCH_NOTICE_WINDOW.store(a, Relaxed);
+    BATCH_OTHER_WINDOW.store(b, Relaxed);
+    BATCH_QUERY_POSITION.store(query as usize, Relaxed);
+    BATCH_OTHER_X.store(0, Relaxed);
+    let pair = [moved(a, 53, -12), moved(b, 71, 16)];
+    let result = unsafe { move_batch(thread, anchor, pair.as_ptr(), pair.len() as u16) };
+    BATCH_NOTICE_WINDOW.store(0, Relaxed);
+    let mut position = WindowPos::default();
+    if result != 1 || BATCH_OTHER_X.load(Relaxed) != 71
+        || query(thread, a, Some(&mut position)) != 1 || (position.x, position.y) != (53, -12)
+    {
+        return Err(line!());
+    }
+    for other in [nested, 0] {
+        let invalid = [moved(a, 88, 90), moved(other, 81, 73)];
+        if unsafe { move_batch(thread, anchor, invalid.as_ptr(), invalid.len() as u16) } != 0
+            || query(thread, a, Some(&mut position)) != 1 || (position.x, position.y) != (53, -12)
+        {
+            return Err(line!());
+        }
+    }
+    let repeated = [moved(a, 88, 90), WindowPos {
+        window: a, width: 65, height: 35, flags: SWP_SIZE | SWP_NOADJUST, ..WindowPos::default()
+    }];
+    if unsafe { move_batch(thread, anchor, repeated.as_ptr(), repeated.len() as u16) } != 1
+        || query(thread, a, Some(&mut position)) != 1 || (position.x, position.y, position.width, position.height) != (53, -12, 65, 35)
+        || unsafe { move_batch(thread, anchor, core::ptr::null(), 0) } != 1
+        || unsafe { move_batch(thread, 0, core::ptr::null(), 0) } != 0
+    {
+        return Err(line!());
+    }
+    let mut large = [moved(a, 95, 94); 129];
+    large[128] = moved(nested, 9, 8);
+    if unsafe { move_batch(thread, anchor, large.as_ptr(), large.len() as u16) } != 0
+        || query(thread, a, Some(&mut position)) != 1 || (position.x, position.y) != (53, -12)
+    {
+        return Err(line!());
+    }
+    large[128] = moved(a, 95, 94);
+    if unsafe { move_batch(thread, anchor, large.as_ptr(), large.len() as u16) } != 1
+        || query(thread, a, Some(&mut position)) != 1 || (position.x, position.y) != (95, 94)
+        || destroy(thread, parent) != 1
     {
         return Err(line!());
     }

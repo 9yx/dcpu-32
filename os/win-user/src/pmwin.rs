@@ -399,5 +399,6 @@ pub struct QueueApi {
     pub enum_dialog_item: extern "C" fn(&Thread<'_>, u32, u32, u16, u32) -> u32,
     pub query_window_proc: extern "C" fn(u32) -> Option<WindowProc>,
     pub query_queue_info: unsafe extern "C" fn(&Thread<'_>, u32, *mut QueueInfo, u16) -> u32,
+    pub set_mult_window_pos: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32,
     pub query_clipboard_viewer: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
 }
