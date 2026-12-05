@@ -1028,6 +1028,48 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(SessionMessageStamp { time_us: (self.message_clock)()?, position: self.routed_pointer })
     }
 
+    fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        let window = match <&[u8; 12]>::try_from(bytes) {
+            Ok(record) => {
+                let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
+                let operation = u32::from_le_bytes(operation);
+                let window = u32::from_le_bytes(window);
+                let process = self.pm_queues.owner_for_window_request(queue)?;
+                match operation {
+                    pm_queue::CREATE_WINDOW if range == [0; 4] => {
+                        let hwnd = self.windows.reserve_pm(process, queue, window)?;
+                        self.pm_queues.set_window_reply(queue, hwnd);
+                        return Ok(record.len());
+                    }
+                    pm_queue::DESTROY_WINDOW if range == [0; 4] => {
+                        if self.windows.pm_queue(window) != Some(queue) {
+                            return Err(EPERM);
+                        }
+                        while let Some(hwnd) = self.windows.pm_subtree_leaf(window) {
+                            self.pm_queues.discard_window(hwnd);
+                            self.windows.release_pm(hwnd);
+                        }
+                        return Ok(record.len());
+                    }
+                    pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT => {
+                        if window != 0 && self.windows.pm_queue(window) != Some(queue) {
+                            return Err(ENOENT);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+                window
+            }
+            Err(_) => 0,
+        };
+        let request = if bytes.len() == 12 { &bytes[..8] } else { bytes };
+        let size = self.pm_queues.request(queue, request, window)?;
+        if bytes == pm_queue::select(0, 0, pm_queue::DESTROY) {
+            self.windows.reset_pm_queue(queue);
+        }
+        Ok(size + (bytes.len() - request.len()))
+    }
+
     fn reserve_window(&mut self, process: u32) -> Result<u32, u32> {
         let result = self.windows.reserve(process);
         if result == Err(ENOSPC) && self.windows.first_published(process).is_none() {
@@ -1543,7 +1585,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         }
         let mut stat = self.stat(node);
         stat.st_size = match io_node {
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle)?,
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.ready_bytes(handle, |parent, hwnd| {
+                self.windows.pm_in_subtree(parent, hwnd)
+            })?,
             GraphicsNode::CaptureWatch(owner) => i64::from(owner != self.windows.capture()) * 8,
             GraphicsNode::CaretBlinkWatch(revision, owner) => {
                 i64::from(revision != self.caret_blink_revision || owner != self.windows.caret())
@@ -1918,7 +1962,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn read(&mut self, node: Self::Node, offset: u64, output: &mut [u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.read(handle, output),
+            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.read(handle, output, |parent, hwnd| {
+                self.windows.pm_in_subtree(parent, hwnd)
+            }),
             GraphicsNode::VirtioInput => self.input_events.ok_or(ENOENT)?(output),
             GraphicsNode::SysmemLease { id, .. } => self.standard.sysmem()?.info(id, offset, output),
             GraphicsNode::GreSegmentAllocation(id) => self.gre_segment_storage()?.read_control(id, offset, output),
@@ -2260,11 +2306,20 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn write(&mut self, node: Self::Node, offset: u64, bytes: &[u8]) -> Result<usize, u32> {
         match node {
-            GraphicsNode::PmQueueOwner(handle) => return self.pm_queues.request(handle, bytes),
+            GraphicsNode::PmQueueOwner(handle) => return self.pm_queue_request(handle, bytes),
             GraphicsNode::PmQueuePost => {
+                let (record, target) = if let Ok(window) = <[u8; 4]>::try_from(bytes.get(16..).unwrap_or_default()) {
+                    if bytes[..4] != [0; 4] { return Err(EINVAL); }
+                    let hwnd = u32::from_le_bytes(window);
+                    let queue = self.windows.pm_queue(hwnd).ok_or(ENOENT)?;
+                    (&bytes[..16], Some((queue, hwnd)))
+                } else {
+                    (bytes, None)
+                };
                 let stamp = self.message_stamp()?;
                 let y = self.pointer_clip.bottom - 1 - stamp.position[1];
-                return self.pm_queues.post(bytes, (stamp.time_us / 1000) as u32, stamp.position[0], y);
+                self.pm_queues.post(record, target, (stamp.time_us / 1000) as u32, stamp.position[0], y)?;
+                return Ok(bytes.len());
             }
             _ => (),
         }
@@ -3244,7 +3299,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
 
     fn close(&mut self, node: Self::Node) {
         match node {
-            GraphicsNode::PmQueueOwner(handle) => self.pm_queues.close(handle),
+            GraphicsNode::PmQueueOwner(handle) => {
+                self.windows.reset_pm_queue(handle);
+                self.pm_queues.close(handle);
+            }
             GraphicsNode::SysmemLease { id, .. } => {
                 if self.color_lease == Some(id) {
                     self.color.as_mut().unwrap().release();
@@ -5080,6 +5138,59 @@ mod tests {
         assert_eq!(export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::DESTROY)), Ok(8));
         assert_eq!(export.stat_open(node, receiver).err(), Some(EBADF));
         assert_eq!(export.write(sender, 0, &payload), Err(ENOENT));
+    }
+
+    #[test]
+    fn pmqueue_routes_window_subtrees_and_revokes_destroyed_handles() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible,
+            enabled: &enabled,
+            graphics: true,
+            staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let node = export.walk(GraphicsNode::Standard(DeviceNode::Root), b"pmqueue").unwrap();
+        let receiver = export.open_io(node, O_RDWR, 10).unwrap();
+        let other_queue = export.open_io(node, O_RDWR, 20).unwrap();
+        let sender = export.open_io(node, O_WRONLY, 20).unwrap();
+        for owner in [receiver, other_queue] {
+            assert_eq!(export.write(owner, 0, &pm_queue::bind(5, 2)), Ok(8));
+            assert_eq!(export.read(owner, 0, &mut [0; 4]), Ok(4));
+        }
+
+        let mut create = |parent| {
+            let request = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, parent);
+            assert_eq!(export.write(receiver, 0, &request), Ok(request.len()));
+            let mut handle = [0; 4];
+            assert_eq!(export.read(receiver, 0, &mut handle), Ok(4));
+            u32::from_le_bytes(handle)
+        };
+        let parent = create(pm_queue::HWND_OBJECT);
+        let child = create(parent);
+        let sibling = create(pm_queue::HWND_OBJECT);
+        let get_parent = pm_queue::window_request(0x401, 0x401, pm_queue::GET, parent);
+        assert_eq!(export.write(receiver, 0, &get_parent), Ok(12));
+        assert_eq!(export.write(other_queue, 0, &get_parent), Err(ENOENT));
+        assert_eq!(export.write(sender, 0, &pm_queue::post_window(sibling, 0x401, 1, 2)), Ok(20));
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, 0);
+        let payload = pm_queue::post_window(child, 0x401, 3, 4);
+        assert_eq!(export.write(sender, 0, &payload), Ok(20));
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, pm_queue::MESSAGE_BYTES as i64);
+        let mut bytes = [0; pm_queue::MESSAGE_BYTES];
+        assert_eq!(export.read(receiver, 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(pm_queue::Message::from_bytes(bytes).window, child);
+        assert_eq!(export.write(sender, 0, &payload), Ok(20));
+        let destroy = pm_queue::window_request(0, 0, pm_queue::DESTROY_WINDOW, parent);
+        assert_eq!(export.write(other_queue, 0, &destroy), Err(EPERM));
+        assert_eq!(export.write(receiver, 0, &destroy), Ok(12));
+        assert_eq!(export.write(sender, 0, &payload), Err(ENOENT));
+        assert_eq!(export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::GET)), Ok(8));
+        assert_eq!(export.read(receiver, 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(pm_queue::Message::from_bytes(bytes).window, sibling);
+        assert_eq!(export.stat_open(node, receiver).unwrap().st_size, 0);
+        export.close(receiver);
+        assert_eq!(export.write(sender, 0, &pm_queue::post_window(sibling, 0x401, 0, 0)), Err(ENOENT));
     }
 
     #[test]

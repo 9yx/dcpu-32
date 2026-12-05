@@ -45,6 +45,7 @@ struct DialogRecovery {
 struct Window {
     id: u32,
     process: u32,
+    pm: Option<PmWindow>,
     registration: Option<NonZeroU32>,
     top_level: Option<TopLevelOrder>,
     structural_parent: Option<(u32, u32)>,
@@ -60,6 +61,14 @@ struct Window {
     modal_predecessor: Option<(u32, u32)>,
     dialog_recovery: Option<DialogRecovery>,
 }
+
+#[derive(Clone, Copy)]
+struct PmWindow {
+    queue: u32,
+    parent: u32,
+}
+
+const PM_HWND: u32 = 1 << 31;
 
 impl Window {
     fn is_published(&self) -> bool {
@@ -155,12 +164,70 @@ impl SessionWindows {
         let slot = self.windows.iter_mut().find(|slot| slot.is_none()).ok_or(ENOSPC)?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(EOVERFLOW)?;
-        *slot = Some(Window { id, process, registration: None, top_level: None, structural_parent: None, popup_owner: None, popup_owner_visibility: None, sibling_order: 0, parent_lost: false, client_bounds: None, parent_client_changed: false, names: None, pointer_bounds: None, child_pointer_bounds: None, modal_predecessor: None, dialog_recovery: None });
+        *slot = Some(Window { id, process, pm: None, registration: None, top_level: None, structural_parent: None, popup_owner: None, popup_owner_visibility: None, sibling_order: 0, parent_lost: false, client_bounds: None, parent_client_changed: false, names: None, pointer_bounds: None, child_pointer_bounds: None, modal_predecessor: None, dialog_recovery: None });
         Ok(id)
     }
 
+    pub(crate) fn reserve_pm(&mut self, process: u32, queue: u32, parent: u32) -> Result<u32, u32> {
+        if parent != 2 && self.pm_queue(parent) != Some(queue) {
+            return Err(EPERM);
+        }
+        if self.next >= PM_HWND {
+            return Err(EOVERFLOW);
+        }
+        let id = self.reserve(process)?;
+        let window = self.windows.iter_mut().flatten().find(|window| window.id == id).unwrap();
+        window.pm = Some(PmWindow { queue, parent });
+        Ok(PM_HWND | id)
+    }
+
+    fn pm_window(&self, hwnd: u32) -> Option<PmWindow> {
+        if hwnd & PM_HWND == 0 {
+            return None;
+        }
+        let id = hwnd & !PM_HWND;
+        self.windows.iter().flatten().find(|window| window.id == id)?.pm
+    }
+
+    pub(crate) fn pm_queue(&self, hwnd: u32) -> Option<u32> {
+        Some(self.pm_window(hwnd)?.queue)
+    }
+
+    pub(crate) fn pm_in_subtree(&self, ancestor: u32, mut hwnd: u32) -> bool {
+        while let Some(window) = self.pm_window(hwnd) {
+            if hwnd == ancestor {
+                return true;
+            }
+            hwnd = window.parent;
+        }
+        false
+    }
+
+    pub(crate) fn pm_subtree_leaf(&self, ancestor: u32) -> Option<u32> {
+        // Parents always precede their children in the ID sequence.
+        self.windows.iter().flatten().filter(|window| window.pm.is_some())
+            .map(|window| PM_HWND | window.id)
+            .filter(|&hwnd| self.pm_in_subtree(ancestor, hwnd)).max()
+    }
+
+    pub(crate) fn release_pm(&mut self, hwnd: u32) {
+        if let Some(slot) = self.windows.iter_mut().find(|slot| {
+            slot.is_some_and(|window| window.pm.is_some() && (window.id | PM_HWND) == hwnd)
+        }) {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn reset_pm_queue(&mut self, queue: u32) {
+        for slot in &mut self.windows {
+            if slot.and_then(|window| window.pm).is_some_and(|window| window.queue == queue) {
+                *slot = None;
+            }
+        }
+    }
+
     pub(crate) fn publish(&mut self, id: u32) -> Result<(), u32> {
-        let index = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id))
+        let index = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id && window.pm.is_none()))
             .ok_or(ENOENT)?;
         let process = self.windows[index].unwrap().process;
         let registration = self.process_registration(process).unwrap_or_else(|| NonZeroU32::new(id).unwrap());
@@ -999,7 +1066,7 @@ impl SessionWindows {
 
     pub(crate) fn cancel_reservation(&mut self, id: u32) {
         if let Some(slot) = self.windows.iter_mut().find(|slot| {
-            slot.is_some_and(|window| window.id == id && !window.is_published())
+            slot.is_some_and(|window| window.id == id && window.pm.is_none() && !window.is_published())
         }) {
             *slot = None;
         }

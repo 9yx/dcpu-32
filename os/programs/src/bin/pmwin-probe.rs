@@ -32,6 +32,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
     let wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32 =
         unsafe { core::mem::transmute(entry(67, b"WINWAITMSG")?) };
+    let post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
 
     let mut storage = [Message::default(); 2];
     let mut thread = Thread::new(&mut storage);
@@ -69,6 +71,41 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(message.id == 0x401);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);
 
+    use dcpu32_user::{getpid, ninep::pm_queue as wire, pthread::thread_self, read, write};
+    let descriptor = thread.descriptor(anchor, (getpid().map_err(|_| line!())?, thread_self()))
+        .ok_or(line!())?;
+    let create_hwnd = |parent| {
+        let request = wire::window_request(0, 0, wire::CREATE_WINDOW, parent);
+        let mut reply = [0; 4];
+        if write(descriptor, &request) == Ok(request.len()) && read(descriptor, &mut reply) == Ok(4) {
+            Ok(u32::from_le_bytes(reply))
+        } else {
+            Err(line!())
+        }
+    };
+    let parent = create_hwnd(wire::HWND_OBJECT)?;
+    let hwnd = create_hwnd(parent)?;
+    let sender = dcpu32_user::fork().map_err(|_| line!())?;
+    if sender == 0 {
+        let mut unused = [];
+        let mut sender = Thread::new(&mut unused);
+        let result = post_window(&mut sender, 0, 0x481, 8, 9) == 0
+            && post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
+        dcpu32_user::exit(i32::from(!result));
+    }
+    expect!(dcpu32_user::waitpid(sender, 0) == Ok((sender, 0)));
+    expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
+    expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);
+    expect!((message.window, message.param1, message.param2) == (hwnd, 8, 9));
+    expect!(get(&mut thread, anchor, Some(&mut message), 0, 0, 0) == 1);
+    expect!((message.window, message.param1, message.param2) == (0, 6, 7));
+    expect!(post_window(&mut thread, hwnd, 0x481, 3, 4) == 1);
+    let request = wire::window_request(0, 0, wire::DESTROY_WINDOW, parent);
+    expect!(write(descriptor, &request) == Ok(request.len()));
+    expect!(post_window(&mut thread, hwnd, 0x481, 3, 4) == 0);
+    expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);
+    let auto_closed_hwnd = create_hwnd(wire::HWND_OBJECT)?;
+
     expect!(post(&mut thread, queue, 0x480, 1, 0, &stamp) == 1);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0x480, 0x480, 0) == 1);
     let old_time = message.time;
@@ -95,6 +132,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(get(&mut thread, anchor, Some(&mut message), 0, 0, 0) == 0);
     expect!(message.window == 0 && message.id == WM_QUIT && message.param1 == 9);
     expect!(destroy(&mut thread, queue) == 1);
+    expect!(post_window(&mut thread, auto_closed_hwnd, 0x481, 3, 4) == 0);
     expect!(post(&mut thread, queue, 0x401, 0, 0, &stamp) == 0);
     expect!(dcpu32_user::write(release_write, &[1]) == Ok(1));
     expect!(dcpu32_user::close(release_write).is_ok());

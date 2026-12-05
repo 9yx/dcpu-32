@@ -8,7 +8,7 @@ use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, Thread, P
 use dcpu32_win_user::Point;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
-    initialize, terminate, create, destroy, post, peek, query_pos, query_time, get, wait,
+    initialize, terminate, create, destroy, post, peek, query_pos, query_time, get, wait, post_window,
 };
 
 fn owner() -> Option<(u32, u32)> {
@@ -52,15 +52,32 @@ extern "C" fn destroy(thread: &mut Thread<'_>, queue: u32) -> u32 {
 }
 
 extern "C" fn post(_thread: &mut Thread<'_>, queue: u32, id: u16, param1: u32, param2: u32, _stamp: &PostStamp) -> u32 {
+    send(&wire::post(queue, id, param1, param2))
+}
+
+extern "C" fn post_window(thread: &mut Thread<'_>, window: u32, id: u16, param1: u32, param2: u32) -> u32 {
+    if window == 0 {
+        let Some(queue) = owner().and_then(|owner| thread.current_queue(owner)) else { return 0; };
+        send(&wire::post(queue, id, param1, param2))
+    } else {
+        send(&wire::post_window(window, id, param1, param2))
+    }
+}
+
+fn send(record: &[u8]) -> u32 {
     let Ok(fd) = open(wire::PATH, O_WRONLY | O_CLOEXEC) else { return 0; };
-    let result = write_record(fd, &wire::post(queue, id, param1, param2));
+    let result = write_record(fd, record);
     let _ = close(fd);
     u32::from(result.is_ok())
 }
 
-fn receive(thread: &mut Thread<'_>, anchor: u32, first: u16, last: u16, op: u32, block: bool) -> Option<Message> {
+fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: u16, op: u32, block: bool) -> Option<Message> {
     let fd = thread.descriptor(anchor, owner()?)?;
-    write_record(fd, &wire::select(first, last, op)).ok()?;
+    if window == 0 {
+        write_record(fd, &wire::select(first, last, op)).ok()?;
+    } else {
+        write_record(fd, &wire::window_request(first, last, op, window)).ok()?;
+    }
     let mut bytes = [0; wire::MESSAGE_BYTES];
     loop {
         if block {
@@ -87,9 +104,8 @@ extern "C" fn peek(
     window: u32, first: u16, last: u16, flags: u32,
 ) -> u32 {
     let Some(output) = output else { return 0 };
-    if window != 0 { return 0; }
     let op = if flags & PM_REMOVE != 0 { wire::GET } else { wire::PEEK };
-    let Some(message) = receive(thread, anchor, first, last, op, false) else { return 0 };
+    let Some(message) = receive(thread, anchor, window, first, last, op, false) else { return 0 };
     *output = message;
     1
 }
@@ -98,14 +114,13 @@ extern "C" fn get(
     thread: &mut Thread<'_>, anchor: u32, output: Option<&mut Message>, window: u32, first: u16, last: u16,
 ) -> u32 {
     let Some(output) = output else { return 0; };
-    if window != 0 { return 0; }
-    let Some(message) = receive(thread, anchor, first, last, wire::GET, true) else { return 0; };
+    let Some(message) = receive(thread, anchor, window, first, last, wire::GET, true) else { return 0; };
     *output = message;
     u32::from(message.id != WM_QUIT)
 }
 
 extern "C" fn wait(thread: &mut Thread<'_>, anchor: u32, first: u16, last: u16) -> u32 {
-    u32::from(receive(thread, anchor, first, last, wire::WAIT, true).is_some())
+    u32::from(receive(thread, anchor, 0, first, last, wire::WAIT, true).is_some())
 }
 
 extern "C" fn query_pos(thread: &Thread<'_>, anchor: u32, output: Option<&mut Point>) -> u32 {

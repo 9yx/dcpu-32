@@ -43,6 +43,14 @@ pub extern "C" fn WINPOSTQUEUEMSG(
     unsafe { (DCPU32_PMWIN_QUEUE.post)(thread, queue, id, param1, param2, stamp) }
 }
 
+#[link_section = ".text.os2.69"]
+#[no_mangle]
+pub extern "C" fn WINPOSTMSG(
+    thread: &mut Thread<'_>, window: u32, id: u16, param1: u32, param2: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.post_window)(thread, window, id, param1, param2) }
+}
+
 #[link_section = ".text.os2.66"]
 #[no_mangle]
 pub extern "C" fn WINPEEKMSG(

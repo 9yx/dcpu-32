@@ -122,6 +122,10 @@ impl<'a> Thread<'a> {
             .map(|lease| lease.descriptor)
     }
 
+    pub fn current_queue(&self, owner: (u32, u32)) -> Option<u32> {
+        self.lease.as_ref().filter(|lease| owner == lease.owner).map(|lease| lease.handle)
+    }
+
     pub fn destroy_queue(&mut self, queue: u32) -> bool {
         if queue == 0 || queue != self.queue {
             return false;
@@ -186,4 +190,5 @@ pub struct QueueApi {
     pub query_time: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub get: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32,
     pub wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32,
+    pub post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32,
 }

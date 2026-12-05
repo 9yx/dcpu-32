@@ -5,7 +5,10 @@ pub const PEEK: u32 = 0;
 pub const GET: u32 = 1;
 pub const WAIT: u32 = 2;
 pub const DESTROY: u32 = 3;
+pub const CREATE_WINDOW: u32 = 4;
+pub const DESTROY_WINDOW: u32 = 5;
 pub const MESSAGE_BYTES: usize = 28;
+pub const HWND_OBJECT: u32 = 2;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
     let a = thread.to_le_bytes();
@@ -17,11 +20,25 @@ pub const fn select(first: u16, last: u16, operation: u32) -> [u8; 8] {
     bind(first as u32 | ((last as u32) << 16), operation)
 }
 
+pub fn window_request(first: u16, last: u16, operation: u32, window: u32) -> [u8; 12] {
+    let mut out = [0; 12];
+    out[..8].copy_from_slice(&select(first, last, operation));
+    out[8..].copy_from_slice(&window.to_le_bytes());
+    out
+}
+
 pub fn post(queue: u32, id: u16, first: u32, second: u32) -> [u8; 16] {
     let mut out = [0; 16];
     for (field, value) in out.chunks_exact_mut(4).zip([queue, u32::from(id), first, second]) {
         field.copy_from_slice(&value.to_le_bytes());
     }
+    out
+}
+
+pub fn post_window(window: u32, id: u16, first: u32, second: u32) -> [u8; 20] {
+    let mut out = [0; 20];
+    out[..16].copy_from_slice(&post(0, id, first, second));
+    out[16..].copy_from_slice(&window.to_le_bytes());
     out
 }
 
@@ -63,6 +80,7 @@ struct Selection {
     first: u16,
     last: u16,
     op: u32,
+    window: u32,
 }
 
 impl Selection {
@@ -83,6 +101,7 @@ struct Queue {
     capacity: usize,
     observed: u64,
     handle_pending: bool,
+    window_reply: Option<u32>,
     selection: Option<Selection>,
 }
 
@@ -111,7 +130,7 @@ impl Queues {
         let slot = self.queues.iter_mut().find(|queue| queue.is_none()).ok_or(ENOSPC)?;
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
-            handle_pending: false, selection: None });
+            handle_pending: false, window_reply: None, selection: None });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -124,16 +143,24 @@ impl Queues {
     pub fn close(&mut self, handle: u32) {
         if let Ok(index) = self.index(handle) {
             self.queues[index] = None;
-            let mut end = 0;
-            for queued in 0..self.len {
-                if self.messages[queued].is_some_and(|record| record.handle != handle) {
-                    self.messages[end] = self.messages[queued];
-                    end += 1;
-                }
-            }
-            self.messages[end..self.len].fill(None);
-            self.len = end;
+            self.retain_messages(|record| record.handle != handle);
         }
+    }
+
+    fn retain_messages(&mut self, mut keep: impl FnMut(Queued) -> bool) {
+        let mut end = 0;
+        for queued in 0..self.len {
+            if self.messages[queued].is_some_and(&mut keep) {
+                self.messages[end] = self.messages[queued];
+                end += 1;
+            }
+        }
+        self.messages[end..self.len].fill(None);
+        self.len = end;
+    }
+
+    pub fn discard_window(&mut self, window: u32) {
+        self.retain_messages(|record| record.message.window != window);
     }
 
     pub fn reset_process(&mut self, process: u32) {
@@ -144,7 +171,20 @@ impl Queues {
         }
     }
 
-    pub fn request(&mut self, handle: u32, bytes: &[u8]) -> Result<usize, u32> {
+    pub fn owner_for_window_request(&self, handle: u32) -> Result<u32, u32> {
+        let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
+        if queue.thread == 0 || queue.handle_pending || queue.window_reply.is_some() {
+            return Err(EINVAL);
+        }
+        Ok(queue.process)
+    }
+
+    pub fn set_window_reply(&mut self, handle: u32, window: u32) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().window_reply = Some(window);
+    }
+
+    pub fn request(&mut self, handle: u32, bytes: &[u8], window: u32) -> Result<usize, u32> {
         let [first, second] = bytes.as_chunks::<4>().0 else { return Err(EINVAL) };
         if bytes.len() != 8 { return Err(EINVAL); }
         let first = u32::from_le_bytes(*first);
@@ -152,7 +192,7 @@ impl Queues {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
         if queue.thread == 0 {
-            if first == 0 || second > MESSAGES as u32 { return Err(EINVAL); }
+            if window != 0 || first == 0 || second > MESSAGES as u32 { return Err(EINVAL); }
             if self.queues.iter().flatten().any(|entry| entry.process == queue.process && entry.thread == first) {
                 return Err(EBUSY);
             }
@@ -164,24 +204,24 @@ impl Queues {
             queue.capacity = capacity;
             queue.handle_pending = true;
         } else {
-            if queue.handle_pending { return Err(EINVAL); }
-            if second == DESTROY && first == 0 {
+            if queue.handle_pending || queue.window_reply.is_some() { return Err(EINVAL); }
+            if second == DESTROY && first == 0 && window == 0 {
                 self.close(handle);
                 return Ok(bytes.len());
             }
             if !matches!(second, PEEK | GET | WAIT) {
                 return Err(EINVAL);
             }
-            queue.selection = Some(Selection { first: first as u16, last: (first >> 16) as u16, op: second });
+            queue.selection = Some(Selection { first: first as u16, last: (first >> 16) as u16, op: second, window });
         }
         self.queues[slot] = Some(queue);
         Ok(bytes.len())
     }
 
-    pub fn post(&mut self, bytes: &[u8], time: u32, x: i32, y: i32) -> Result<usize, u32> {
+    pub fn post(&mut self, bytes: &[u8], target: Option<(u32, u32)>, time: u32, x: i32, y: i32) -> Result<usize, u32> {
         let [handle, id, first, second] = bytes.as_chunks::<4>().0 else { return Err(EINVAL) };
         if bytes.len() != 16 { return Err(EINVAL); }
-        let handle = u32::from_le_bytes(*handle);
+        let (handle, window) = target.unwrap_or((u32::from_le_bytes(*handle), 0));
         let id = u32::from_le_bytes(*id);
         if id > u16::MAX as u32 { return Err(EINVAL); }
         let queue = self.queues[self.index(handle).map_err(|_| ENOENT)?].ok_or(ENOENT)?;
@@ -191,40 +231,42 @@ impl Queues {
         }
         let sequence = self.last_sequence.checked_add(1).ok_or(ENOSPC)?;
         self.messages[self.len] = Some(Queued { handle, sequence, message: Message {
-            window: 0, id, first: u32::from_le_bytes(*first), second: u32::from_le_bytes(*second), time, x, y,
+            window, id, first: u32::from_le_bytes(*first), second: u32::from_le_bytes(*second), time, x, y,
         } });
         self.len += 1;
         self.last_sequence = sequence;
         Ok(bytes.len())
     }
 
-    fn matching(&self, queue: Queue, selection: Selection) -> Option<usize> {
+    fn matching(&self, queue: Queue, selection: Selection, in_window: impl Fn(u32, u32) -> bool) -> Option<usize> {
         self.messages[..self.len].iter().position(|record| record.is_some_and(|record| {
             record.handle == queue.handle && selection.matches(record.message.id as u16)
+                && (selection.window == 0 || in_window(selection.window, record.message.window))
                 && (selection.op != WAIT || record.sequence > queue.observed)
         }))
     }
 
-    pub fn ready_bytes(&self, handle: u32) -> Result<i64, u32> {
+    pub fn ready_bytes(&self, handle: u32, in_window: impl Fn(u32, u32) -> bool) -> Result<i64, u32> {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
-        if queue.handle_pending { return Ok(4); }
-        Ok(queue.selection.and_then(|selection| self.matching(queue, selection))
+        if queue.handle_pending || queue.window_reply.is_some() { return Ok(4); }
+        Ok(queue.selection.and_then(|selection| self.matching(queue, selection, in_window))
             .map_or(0, |_| MESSAGE_BYTES as i64))
     }
 
-    pub fn read(&mut self, handle: u32, out: &mut [u8]) -> Result<usize, u32> {
+    pub fn read(&mut self, handle: u32, out: &mut [u8], in_window: impl Fn(u32, u32) -> bool) -> Result<usize, u32> {
         let slot = self.index(handle)?;
         let mut queue = self.queues[slot].ok_or(EBADF)?;
-        if queue.handle_pending {
-            out.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&handle.to_le_bytes());
+        if let Some(reply) = queue.window_reply.or(queue.handle_pending.then_some(handle)) {
+            out.get_mut(..4).ok_or(EINVAL)?.copy_from_slice(&reply.to_le_bytes());
             queue.handle_pending = false;
+            queue.window_reply = None;
             self.queues[slot] = Some(queue);
             return Ok(4);
         }
         let selection = queue.selection.ok_or(EINVAL)?;
         let out: &mut [u8; MESSAGE_BYTES] = out.get_mut(..MESSAGE_BYTES).ok_or(EINVAL)?
             .try_into().map_err(|_| EINVAL)?;
-        let matched = self.matching(queue, selection);
+        let matched = self.matching(queue, selection, in_window);
         if matched.is_some() || selection.op != WAIT {
             queue.observed = self.last_sequence;
             self.queues[slot] = Some(queue);
@@ -246,10 +288,10 @@ mod tests {
 
     fn bound(queues: &mut Queues, pid: u32, thread: u32, capacity: u32) -> u32 {
         let queue = queues.open(pid).unwrap();
-        assert_eq!(queues.request(queue, &bind(thread, capacity)), Ok(8));
-        assert_eq!(queues.ready_bytes(queue), Ok(4));
+        assert_eq!(queues.request(queue, &bind(thread, capacity), 0), Ok(8));
+        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(4));
         let mut reply = [0; 4];
-        assert_eq!(queues.read(queue, &mut reply), Ok(4));
+        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(4));
         assert_eq!(u32::from_le_bytes(reply), queue);
         queue
     }
@@ -260,35 +302,35 @@ mod tests {
         let queue = bound(&mut queues, 1, 1, 2);
         let other = bound(&mut queues, 1, 2, 1);
         let duplicate = queues.open(1).unwrap();
-        assert_eq!(queues.request(duplicate, &bind(1, 2)), Err(EBUSY));
+        assert_eq!(queues.request(duplicate, &bind(1, 2), 0), Err(EBUSY));
         let mut reply = [0; MESSAGE_BYTES];
-        assert_eq!(queues.post(&post(queue, 20, 1, 2), 3, 4, 5), Ok(16));
-        assert_eq!(queues.post(&post(other, 20, 8, 9), 10, 11, 12), Ok(16));
-        queues.request(queue, &select(40, 40, PEEK)).unwrap();
-        assert_eq!(queues.read(queue, &mut reply), Err(EAGAIN));
-        queues.request(queue, &select(20, 20, WAIT)).unwrap();
-        assert_eq!(queues.ready_bytes(queue), Ok(0));
-        assert_eq!(queues.post(&post(queue, 20, 6, 7), 8, 9, 10), Ok(16));
-        assert_eq!(queues.post(&post(queue, 21, 0, 0), 0, 0, 0), Err(EAGAIN));
-        assert_eq!(queues.ready_bytes(queue), Ok(MESSAGE_BYTES as i64));
-        assert_eq!(queues.read(queue, &mut reply), Ok(MESSAGE_BYTES));
+        assert_eq!(queues.post(&post(queue, 20, 1, 2), None, 3, 4, 5), Ok(16));
+        assert_eq!(queues.post(&post(other, 20, 8, 9), None, 10, 11, 12), Ok(16));
+        queues.request(queue, &select(40, 40, PEEK), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Err(EAGAIN));
+        queues.request(queue, &select(20, 20, WAIT), 0).unwrap();
+        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(0));
+        assert_eq!(queues.post(&post(queue, 20, 6, 7), None, 8, 9, 10), Ok(16));
+        assert_eq!(queues.post(&post(queue, 21, 0, 0), None, 0, 0, 0), Err(EAGAIN));
+        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(MESSAGE_BYTES as i64));
+        assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
         assert_eq!(Message::from_bytes(reply).first, 6);
-        assert_eq!(queues.ready_bytes(queue), Ok(0));
-        queues.request(queue, &select(0, 0, GET)).unwrap();
+        assert_eq!(queues.ready_bytes(queue, |_, _| false), Ok(0));
+        queues.request(queue, &select(0, 0, GET), 0).unwrap();
         for expected in [1, 6] {
-            assert_eq!(queues.read(queue, &mut reply), Ok(MESSAGE_BYTES));
+            assert_eq!(queues.read(queue, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
             assert_eq!(Message::from_bytes(reply).first, expected);
         }
-        assert_eq!(queues.request(queue, &select(0, 0, DESTROY)), Ok(8));
+        assert_eq!(queues.request(queue, &select(0, 0, DESTROY), 0), Ok(8));
         queues.close(queue);
-        assert_eq!(queues.post(&post(queue, 20, 0, 0), 0, 0, 0), Err(ENOENT));
+        assert_eq!(queues.post(&post(queue, 20, 0, 0), None, 0, 0, 0), Err(ENOENT));
         assert_eq!(queues.open(1).map(|id| id > queue), Ok(true));
-        queues.request(other, &select(0, 0, GET)).unwrap();
-        assert_eq!(queues.read(other, &mut reply), Ok(MESSAGE_BYTES));
+        queues.request(other, &select(0, 0, GET), 0).unwrap();
+        assert_eq!(queues.read(other, &mut reply, |_, _| false), Ok(MESSAGE_BYTES));
         assert_eq!(Message::from_bytes(reply).first, 8);
         let unrelated = bound(&mut queues, 2, 1, 1);
         queues.reset_process(1);
-        assert_eq!(queues.ready_bytes(other), Err(EBADF));
-        assert_eq!(queues.post(&post(unrelated, 20, 0, 0), 0, 0, 0), Ok(16));
+        assert_eq!(queues.ready_bytes(other, |_, _| false), Err(EBADF));
+        assert_eq!(queues.post(&post(unrelated, 20, 0, 0), None, 0, 0, 0), Ok(16));
     }
 }
