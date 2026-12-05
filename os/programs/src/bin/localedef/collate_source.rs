@@ -57,6 +57,8 @@ pub(super) fn parse<'a>(
     let mut rows = Vec::new();
     let mut finished = false;
     let mut declared_levels = 0;
+    // Inside order statements a semicolon separates levels, even if it also marks comment lines.
+    let inline_comment = (comment != b';').then_some(comment);
 
     loop {
         let logical = logical_line(lines, escape, comment, b"incomplete LC_COLLATE category")?;
@@ -109,7 +111,8 @@ pub(super) fn parse<'a>(
                     names.insert(name.into_owned(), element);
                 }
                 b"order_start" => {
-                    definition.flags = levels(uncomment(tail, comment))?;
+                    let rules = inline_comment.map_or(tail.trim_ascii(), |marker| uncomment(tail, marker));
+                    definition.flags = levels(rules)?;
                     declared_levels = definition.flags.len();
                     if declared_levels > MAX_LEVELS {
                         warn(b"too many LC_COLLATE sort levels");
@@ -141,13 +144,14 @@ pub(super) fn parse<'a>(
         if element != Element::Missing && order.insert(element.clone(), rank).is_some() {
             return Err(Failure::Invalid(b"duplicate LC_COLLATE element"));
         }
-        let mut weights = if uncomment(tail, comment).is_empty() {
+        let short_tail = inline_comment.map_or(tail.trim_ascii(), |marker| uncomment(tail, marker));
+        let mut weights = if short_tail.is_empty() {
             Vec::new()
         } else {
             if matches!(element, Element::Symbol(_)) {
                 return Err(Failure::Invalid(b"collating symbols cannot specify weights"));
             }
-            parse_weights(tail, comment, escape, characters, &element, resolve)?
+            parse_weights(tail, inline_comment, escape, characters, &element, resolve)?
         };
         if weights.len() > declared_levels { return Err(Failure::Invalid(b"too many weights for LC_COLLATE element")); }
         weights.truncate(MAX_LEVELS);
@@ -282,7 +286,7 @@ fn encode_weights(
 }
 
 fn parse_weights(
-    mut tail: &[u8], comment: u8, escape: u8, characters: SourceCharacters<'_>, element: &Element,
+    mut tail: &[u8], comment: Option<u8>, escape: u8, characters: SourceCharacters<'_>, element: &Element,
     mut identify: impl FnMut(&[u8]) -> Result<Element, Error>,
 ) -> Result<Vec<Weight>, Error> {
     let mut weights = Vec::new();
@@ -293,7 +297,7 @@ fn parse_weights(
             tail = rest.trim_ascii_start();
             if expansion.is_empty() { Weight::Own } else { Weight::Expansion(expansion) }
         } else {
-            let end = symbolic_separator(tail, escape, |byte| byte == b';' || byte == comment);
+            let end = symbolic_separator(tail, escape, |byte| byte == b';' || Some(byte) == comment);
             let (token, rest) = tail.split_at(end);
             tail = rest;
             match token.trim_ascii() {
@@ -307,7 +311,7 @@ fn parse_weights(
             }
         };
         weights.push(value);
-        if tail.is_empty() || tail[0] == comment { return Ok(weights); }
+        if tail.is_empty() || comment == Some(tail[0]) { return Ok(weights); }
         tail = tail.strip_prefix(b";").ok_or(b"expected a collation weight separator".as_slice())?;
     }
 }

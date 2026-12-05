@@ -341,9 +341,10 @@ pub(super) fn logical_line<'a>(
 }
 
 fn continues(line: &[u8], escape: u8, comment: u8, quoted: &mut bool) -> bool {
+    let comment_ends_line = comment != b';' || line.trim_ascii_start().first() == Some(&comment);
     let mut bytes = line.iter().copied();
     while let Some(byte) = bytes.next() {
-        if byte == comment && !*quoted {
+        if byte == comment && !*quoted && comment_ends_line {
             return false;
         }
         if byte == escape {

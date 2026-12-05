@@ -118,6 +118,7 @@ LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
 localedef -i /collation-undefined-multi /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom grep -x '[[=D=]]' /undefined-pair
 LOCPATH=/tmp LC_COLLATE=custom sort -u /undefined-pair
+LOCPATH=/tmp LC_COLLATE=custom sort -u /semicolon-weights
 localedef -i /collation-copy /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /collation-copy-words
 unlink /tmp/custom/LC_COLLATE
@@ -409,6 +410,10 @@ D
 C
 C
 D
+C
+D
+B
+A
 LC_COLLATE
 A
 a
@@ -825,7 +830,7 @@ echo ifs-characters-ok
         add("fixed-case", b"K\xe2\x84\xaa\nx\xe2\x84\xaakz\nKx\n")
         add("fixed-patterns", b"Kk\nx\xe2\x84\xaaKz\n")
         expansion = (b'comment_char ;\nLC_COLLATE\norder_start backward\n<a>\n<b>\n\\;\n<U0023>\n'
-                     b'<x> "<a><b>"\n<y> ";#" ; literal weights\n<z> \\;\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
+                     b'<x> "<a><b>"\n; literal weights\n<y> ";#"\n<z> \\;\nUNDEFINED IGNORE\norder_end\nEND LC_COLLATE\n')
         add("collation-expansion", expansion)
         add("collation-expansion-position", expansion.replace(b"backward\n", b"backward,position\n"))
         add("expansion-equivalence-a", b"ba\nx\n")
@@ -843,8 +848,10 @@ echo ifs-characters-ok
         add("collation-import-utf8-words", "А\nє\n№\nя\nё\n".encode())
         undefined = b"LC_COLLATE\norder_start%s\nUNDEFINED\n<A>\norder_end\nEND LC_COLLATE\n"
         add("collation-undefined-single", undefined % b"")
-        add("collation-undefined-multi", undefined % b" forward;forward")
+        add("collation-undefined-multi", b"comment_char ;\nLC_COLLATE\norder_start forward;\\\nforward\n"
+            b"UNDEFINED\n<B> <A>;\\\n<B>\n<A> <A>;<A>\norder_end\nEND LC_COLLATE\n")
         add("undefined-pair", b"D\nC\n")
+        add("semicolon-weights", b"D\nC\nA\nB\n")
         add("collation-copy", b'LC_COLLATE\ncopy "C"\nEND LC_COLLATE\n')
         add("collation-copy-words", b"a\nA\n")
         add("responses", b'comment_char %\nescape_char /\nLC_MESSAGES % example\n'
