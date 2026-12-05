@@ -3,6 +3,8 @@
 #[cfg(target_arch = "dcpu32")]
 use crate::{encoding::Charmap, locale_data::classes::{Class, ClassRecord, NamedClass}};
 
+mod collating;
+
 pub const FNM_PATHNAME: u32 = 1 << 0;
 pub const FNM_NOESCAPE: u32 = 1 << 1;
 pub const FNM_PERIOD: u32 = 1 << 2;
@@ -264,6 +266,16 @@ impl ByteClass {
             #[cfg(target_arch = "dcpu32")]
             ByteClassKind::Named(map, class) =>
                 map.decode_byte(byte).is_some_and(|ch| class.contains(ch as u32)),
+        }
+    }
+
+    pub(crate) fn contains_scalar(self, character: char) -> bool {
+        match self.0 {
+            ByteClassKind::Portable(class) => u8::try_from(character as u32).is_ok_and(class),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Installed(_, record, class) => record.contains(character as u32, class),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Named(_, class) => class.contains(character as u32),
         }
     }
 

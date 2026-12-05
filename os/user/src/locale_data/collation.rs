@@ -266,7 +266,7 @@ fn contraction(bytes: &[u8], levels: usize) -> Option<(&str, &[u8])> {
 }
 
 #[derive(Clone, Copy)]
-enum Weights<'a> {
+pub(crate) enum Weights<'a> {
     One(u32),
     Many(&'a [u8]),
     Wide(&'a [u8]),
@@ -331,11 +331,10 @@ impl<'a> CollationRecord<'a> {
         (text, &bytes[end..end + self.flags.len() * 2])
     }
 
-    fn forward_rank<I: Iterator<Item = u32> + Clone>(self, units: &mut I, level: usize) -> Option<Weights<'a>> {
-        let first = units.next()?;
-        if self.contractions.is_empty() { return Some(self.rank(first, level)); }
+    fn contractions_for(self, first: u32) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        let count = self.contraction_offsets.len() / 2;
         let mut low = 0;
-        let mut high = self.contraction_offsets.len() / 2;
+        let mut high = count;
         let first_scalar = |text: &str| text.chars().next().unwrap() as u32;
         while low < high {
             let mid = low + (high - low) / 2;
@@ -345,14 +344,50 @@ impl<'a> CollationRecord<'a> {
                 high = mid;
             }
         }
+        (low..count).map(move |index| self.contraction_at(index))
+            .take_while(move |(text, _)| first_scalar(text) == first)
+    }
+
+    pub(crate) fn character(self, input: &[u8]) -> Option<(char, usize)> {
+        self.codeset.decode_first(input)
+    }
+
+    /// Visit every collating element that starts at this position. A
+    /// bracket can accept either a character or a longer named element.
+    pub(crate) fn primary_prefixes(
+        self, input: &[u8], mut visit: impl FnMut(usize, Weights<'a>),
+    ) {
+        let Some((first, length)) = self.character(input) else { return };
+        let single = if self.flags.is_empty() {
+            Weights::One(first as u32 + 1)
+        } else {
+            self.rank(first as u32, 0)
+        };
+        visit(length, single);
+        for (text, weights) in self.contractions_for(first as u32) {
+            let mut tail = Bytes { codeset: self.codeset, input: &input[length..] };
+            if text.chars().skip(1).all(|ch| tail.next() == Some(ch as u32)) {
+                visit(input.len() - tail.input.len(), self.weights(weight(weights)));
+            }
+        }
+    }
+
+    pub(crate) fn primary_element(self, input: &[u8]) -> Option<Weights<'a>> {
+        let mut result = None;
+        self.primary_prefixes(input, |length, weights| {
+            if length == input.len() { result = Some(weights); }
+        });
+        result
+    }
+
+    fn forward_rank<I: Iterator<Item = u32> + Clone>(self, units: &mut I, level: usize) -> Option<Weights<'a>> {
+        let first = units.next()?;
+        if self.contractions.is_empty() { return Some(self.rank(first, level)); }
         let mut matched = None;
         // A longer match follows its shorter prefix in the sorted directory.
-        for index in low..self.contraction_offsets.len() / 2 {
-            let (text, weights) = self.contraction_at(index);
-            let mut chars = text.chars();
-            if chars.next().unwrap() as u32 != first { break; }
+        for (text, weights) in self.contractions_for(first) {
             let mut tail = units.clone();
-            if chars.all(|ch| tail.next() == Some(ch as u32)) {
+            if text.chars().skip(1).all(|ch| tail.next() == Some(ch as u32)) {
                 matched = Some((tail, weights));
             }
         }

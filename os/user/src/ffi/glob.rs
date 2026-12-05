@@ -8,6 +8,7 @@ use core::{
 
 use crate::{
     allocator::{allocate, release, ALIGN},
+    locale_data::collation::CollationRecord,
     glob::{self as expansion, Error, GLOB_ERR, GLOB_MARK, GLOB_NOESCAPE},
     EINVAL,
 };
@@ -77,13 +78,15 @@ impl Paths<'_> {
         Ok(())
     }
 
-    fn sort_new(&mut self, previous: usize) {
+    fn sort_new(&mut self, previous: usize, collation: Option<CollationRecord<'_>>) {
         let count = self.result.gl_pathc - previous;
         if count > 1 {
             let first = self.result.gl_offs + previous;
             let paths = unsafe { slice::from_raw_parts_mut(self.result.gl_pathv.add(first), count) };
             paths.sort_unstable_by(|&left, &right| unsafe {
-                CStr::from_ptr(left).to_bytes().cmp(CStr::from_ptr(right).to_bytes())
+                let left = CStr::from_ptr(left).to_bytes();
+                let right = CStr::from_ptr(right).to_bytes();
+                collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right))
             });
         }
     }
@@ -123,14 +126,16 @@ pub unsafe extern "C" fn glob(
         (result.gl_offs + previous + 1) * size_of::<*mut c_char>()
     };
     let mut paths = Paths { result, capacity };
+    let collation = super::pattern::installed_collation();
     let status = expansion::expand(
         pattern,
         flags,
+        collation,
         |path, errno| callback.is_some_and(|call| unsafe { call(path.as_ptr(), errno as c_int) != 0 }),
         |path, mark| paths.push(path, mark),
     );
     if flags & GLOB_NOSORT == 0 {
-        paths.sort_new(previous);
+        paths.sort_new(previous, collation);
     }
     match status {
         Ok(()) if paths.result.gl_pathc != previous => 0,
