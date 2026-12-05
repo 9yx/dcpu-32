@@ -1,8 +1,10 @@
 #include <curses.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <term.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static void check(int condition) {
@@ -10,6 +12,40 @@ static void check(int condition) {
         endwin();
         _Exit(1);
     }
+}
+
+static char captured[32];
+static unsigned int received;
+
+static int capture(int byte) {
+    check(received < sizeof(captured) - 1);
+    captured[received++] = (char)byte;
+    return -1; /* tputs() ignores the callback return value. */
+}
+
+static void check_capability_output(void) {
+    const char *cup = tigetstr("cup");
+    check(cup != NULL && cup != (char *)-1);
+    const char *move_cursor = tparm(cup, 4L, 17L, 0, 0, 0, 0, 0, 0, 0);
+    check(move_cursor != NULL && strcmp(move_cursor, "\033[05;18H$<1/>") == 0);
+    struct timespec before, after;
+    check(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    check(tputs(move_cursor, 1, capture) == OK);
+    check(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    long elapsed = after.tv_nsec - before.tv_nsec;
+    if (after.tv_sec > before.tv_sec) elapsed += 1000000000;
+    check(elapsed >= 1000000);
+    check(strcmp(captured, "\033[05;18H") == 0);
+    check(putp(move_cursor) == OK && fflush(stdout) == 0);
+
+    const char *choice = tiparm("%?%p1%{8}%<%tlow%e%p1%{16}%<%tmid%ehigh%;", 9);
+    check(choice != NULL && strcmp(choice, "mid") == 0);
+    const char *last = tparm("%p9%d", 0, 0, 0, 0, 0, 0, 0, 0, 29L);
+    check(last != NULL && strcmp(last, "29") == 0);
+    last = tiparm("%p9%d", 0, 0, 0, 0, 0, 0, 0, 0, 31);
+    check(last != NULL && strcmp(last, "31") == 0);
+    check(tiparm("%p1%s") == NULL);
+    check(tparm("%d", 0, 0, 0, 0, 0, 0, 0, 0, 0) == NULL);
 }
 
 static void check_terminfo(void) {
@@ -23,7 +59,8 @@ static void check_terminfo(void) {
     check(tigetflag("clear") == -1 && tigetnum("clear") == -2);
     const char *clear = tigetstr("clear");
     check(clear != NULL && clear != (char *)-1 && strcmp(clear, "fixture clear") == 0);
-    check(tigetstr("cup") == NULL && tigetstr("cols") == (char *)-1);
+    check(tigetstr("sgr") == NULL && tigetstr("cols") == (char *)-1);
+    check_capability_output();
 
     check(setupterm("v-invalid", 1, &status) == ERR && status == 0);
     check(cur_term == file && strcmp(tigetstr("clear"), "fixture clear") == 0);

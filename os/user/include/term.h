@@ -15,6 +15,11 @@ int del_curterm(TERMINAL *terminal);
 int tigetflag(const char *code);
 int tigetnum(const char *code);
 char *tigetstr(const char *code);
+char *tparm(const char *format, long p1, long p2, long p3, long p4,
+            long p5, long p6, long p7, long p8, long p9);
+char *tiparm(const char *format, ...);
+int tputs(const char *string, int affected_lines, int (*output)(int));
+int putp(const char *string);
 
 #ifdef __cplusplus
 }

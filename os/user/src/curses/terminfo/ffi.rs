@@ -1,4 +1,4 @@
-use core::{ffi::{c_char, c_int, CStr}, mem::size_of, ptr, slice};
+use core::{ffi::{c_char, c_int, c_long, CStr}, mem::size_of, ptr, slice};
 
 use crate::{
     client::read_uncancellable,
@@ -7,7 +7,7 @@ use crate::{
     EINTR, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY, PATH_MAX,
 };
 
-use super::{entry::{Layout, MAX_ENTRY}, names};
+use super::{entry::{Layout, MAX_ENTRY}, names, padding, parameter};
 
 const SYSTEM_DIRECTORY: &[u8] = b"/usr/share/terminfo";
 
@@ -31,6 +31,8 @@ impl Drop for FileEntry {
 
 pub struct Terminal {
     file: Option<FileEntry>,
+    parameters: [i32; 26],
+    output_fd: c_int,
 }
 
 impl Terminal {
@@ -157,7 +159,7 @@ fn in_directory(directory: &[u8], name: &[u8]) -> Option<FileEntry> {
     None
 }
 
-unsafe fn find(name: &[u8]) -> Result<Terminal, c_int> {
+unsafe fn find(name: &[u8], output_fd: c_int) -> Result<Terminal, c_int> {
     let override_dir = unsafe { environment(c"TERMINFO") }.filter(|dir| !dir.is_empty());
     let home = unsafe { environment(c"HOME") };
     let mut local = [0; PATH_MAX - 1];
@@ -176,7 +178,7 @@ unsafe fn find(name: &[u8]) -> Result<Terminal, c_int> {
     let mut database_exists = false;
     for directory in directories {
         if let Some(file) = in_directory(directory, name) {
-            let terminal = Terminal { file: Some(file) };
+            let terminal = Terminal { file: Some(file), parameters: [0; 26], output_fd };
             if terminal.flag(b"hc", 7) {
                 return Err(1);
             }
@@ -190,19 +192,19 @@ unsafe fn find(name: &[u8]) -> Result<Terminal, c_int> {
         });
     }
     if name == b"vt510" {
-        return Ok(Terminal { file: None });
+        return Ok(Terminal { file: None, parameters: [0; 26], output_fd });
     }
     Err(if database_exists { 0 } else { -1 })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn setupterm(term: *const c_char, _filedes: c_int, errret: *mut c_int) -> c_int {
+pub unsafe extern "C" fn setupterm(term: *const c_char, filedes: c_int, errret: *mut c_int) -> c_int {
     let term = if term.is_null() {
         unsafe { environment(c"TERM") }.unwrap_or(b"vt510")
     } else {
         unsafe { CStr::from_ptr(term) }.to_bytes()
     };
-    let result = if terminal_name(term) { unsafe { find(term) } } else { Err(0) };
+    let result = if terminal_name(term) { unsafe { find(term, filedes) } } else { Err(0) };
     let result = result.and_then(|terminal| {
         let address = malloc(size_of::<Terminal>()).cast::<Terminal>();
         if address.is_null() {
@@ -276,4 +278,98 @@ pub unsafe extern "C" fn tigetstr(code: *const c_char) -> *mut c_char {
         return usize::MAX as *mut c_char;
     };
     term.string(code, index).map_or(ptr::null_mut(), |bytes| bytes.as_ptr().cast_mut().cast())
+}
+
+const PARAMETER_OUTPUT_SIZE: usize = 4096;
+static mut PARAMETER_OUTPUT: [u8; PARAMETER_OUTPUT_SIZE] = [0; PARAMETER_OUTPUT_SIZE];
+static mut PARAMETER_VARIABLES: [i32; 26] = [0; 26];
+
+unsafe fn capability_string<'a>(address: *const c_char) -> Option<&'a [u8]> {
+    if address.is_null() || address.addr() == usize::MAX {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(address) }.to_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tparm(
+    format: *const c_char, p1: c_long, p2: c_long, p3: c_long, p4: c_long,
+    p5: c_long, p6: c_long, p7: c_long, p8: c_long, p9: c_long,
+) -> *mut c_char {
+    let Some(input) = (unsafe { capability_string(format) }) else {
+        return ptr::null_mut();
+    };
+    let params = [p1, p2, p3, p4, p5, p6, p7, p8, p9].map(|value| value as i32);
+    unsafe { expand_parameters(input, params) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tiparm(format: *const c_char, mut args: ...) -> *mut c_char {
+    let Some(input) = (unsafe { capability_string(format) }) else {
+        return ptr::null_mut();
+    };
+    let Some(count) = parameter::arguments(input) else {
+        return ptr::null_mut();
+    };
+    let mut parameters = [0; 9];
+    for value in &mut parameters[..count] {
+        *value = unsafe { args.next_arg::<c_int>() };
+    }
+    unsafe { expand_parameters(input, parameters) }
+}
+
+unsafe fn expand_parameters(input: &[u8], params: [i32; 9]) -> *mut c_char {
+    let variables = unsafe { cur_term.as_mut() }.map_or_else(
+        || unsafe { &mut *ptr::addr_of_mut!(PARAMETER_VARIABLES) },
+        |term| &mut term.parameters,
+    );
+    // The input may be the output of the previous call.
+    let mut buffer = [0; PARAMETER_OUTPUT_SIZE];
+    let Some(length) = parameter::expand(input, params, variables, &mut buffer[..PARAMETER_OUTPUT_SIZE - 1]) else {
+        return ptr::null_mut();
+    };
+    let output = ptr::addr_of_mut!(PARAMETER_OUTPUT).cast::<u8>();
+    unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), output, length + 1) };
+    output.cast()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tputs(
+    string: *const c_char, lines: c_int, output: Option<unsafe extern "C" fn(c_int) -> c_int>,
+) -> c_int {
+    let (Some(bytes), Some(output)) = (unsafe { capability_string(string) }, output) else {
+        return -1;
+    };
+    let terminal = unsafe { cur_term.as_ref() };
+    let xon = terminal.is_some_and(|term| term.flag(b"xon", 20));
+    let padding_baud = terminal.and_then(|term| term.number(b"pb", 5))
+        .and_then(|baud| u32::try_from(baud).ok());
+    let fd = terminal.map_or(1, |term| term.output_fd);
+    let mut baud = None;
+    let result = padding::emit(bytes, lines.max(0) as u32, |byte| {
+        unsafe { output(c_int::from(byte)) };
+    }, |micros, mandatory| {
+        if micros == 0 || (!mandatory && (xon || padding_baud.is_some_and(|minimum| {
+            let speed = baud.get_or_insert_with(|| crate::tcgetattr(fd).ok()
+                .and_then(|attrs| crate::termios::baud_rate(crate::termios::cfgetospeed(&attrs)))
+                .unwrap_or(0));
+            *speed < minimum
+        }))) {
+            return Ok(());
+        }
+        let mut request = crate::stat::Timespec::new(i64::from(micros / 1_000_000), ((micros % 1_000_000) * 1000) as i32);
+        loop {
+            let mut remaining = crate::stat::Timespec::default();
+            match crate::time::nanosleep(request, Some(&mut remaining)) {
+                Err(EINTR) => request = remaining,
+                result => return result,
+            }
+        }
+    });
+    if result.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn putp(string: *const c_char) -> c_int {
+    unsafe { tputs(string, 1, Some(crate::ffi::putchar)) }
 }

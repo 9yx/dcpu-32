@@ -22,12 +22,16 @@ def wait_for(process, output, marker):
 def create_archive(path):
     directory = "usr/share/terminfo"
     names = b"vt510-test|Curses test entry\0"
-    strings = b"fixture clear\0"
-    header = struct.pack("<6h", 0o432, len(names), 2, 1, 6, len(strings))
+    clear = b"fixture clear\0"
+    strings = clear + b"\x1b[%i%p1%02d;%p2%dH$<1/>\0"
+    header = struct.pack("<6h", 0o432, len(names), 2, 1, 11, len(strings))
     prefix = header + names + b"\0\x01"
     prefix += bytes(len(prefix) % 2)
-    legacy = prefix + struct.pack("<7h", 93, -1, -1, -1, -1, -1, 0) + strings
-    invalid = prefix + struct.pack("<7h", 93, -1, -1, -1, -1, -1, len(strings)) + strings
+    offsets = [-1] * 11
+    offsets[5], offsets[10] = 0, len(clear)
+    legacy = prefix + struct.pack("<12h", 93, *offsets) + strings
+    offsets[5] = len(strings)
+    invalid = prefix + struct.pack("<12h", 93, *offsets) + strings
     names = b"term-wide|Wide number entry\0"
     wide = struct.pack("<6h", 0o1036, len(names), 0, 14, 0, 0) + names
     wide += bytes(len(wide) % 2)
@@ -61,6 +65,7 @@ for image in images:
             tail, errors = process.communicate(b"q", timeout=5)
             output.extend(tail)
             assert process.returncode == 0, (output, errors)
+            assert b"\x1b[05;18H" in output and b"$<1/>" not in output, output
             assert output.count(b"\x1b[2J") == 1 and output.count(b"DCPU-32") == 1, output
             assert b"\x1b[3;4H\x1b[0;7mPress r" in output, output
             assert b"\x1b[3;10H\x1b[0;7mq\x1b[0m" in output, output
