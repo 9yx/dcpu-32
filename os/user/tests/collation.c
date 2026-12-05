@@ -1,11 +1,48 @@
 #include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
 #include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <wchar.h>
 
-#define CHECK(condition) do { if (!(condition)) _Exit(__LINE__); } while (0)
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        static const char message[] = "collation check failed: " #condition "\n"; \
+        write(2, message, sizeof message - 1); \
+        _Exit(__LINE__); \
+    } \
+} while (0)
+
+static void check_glob(locale_t unicode) {
+    const char *const z = "/tmp/collation-z";
+    const char *const umlaut = "/tmp/collation-ä";
+    const char *const pattern = "/tmp/collation-*";
+    int file = open(z, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(file >= 0 && close(file) == 0);
+    file = open(umlaut, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(file >= 0 && close(file) == 0);
+
+    glob_t sorted, original, unsorted;
+    CHECK(glob(pattern, 0, NULL, &sorted) == 0);
+    CHECK(sorted.gl_pathc == 2 && strcmp(sorted.gl_pathv[0], z) == 0);
+    CHECK(glob(pattern, GLOB_NOSORT, NULL, &original) == 0 && original.gl_pathc == 2);
+
+    CHECK(uselocale(unicode) == LC_GLOBAL_LOCALE);
+    CHECK(glob(pattern, GLOB_APPEND, NULL, &sorted) == 0);
+    CHECK(sorted.gl_pathc == 4 && sorted.gl_pathv[4] == NULL);
+    CHECK(strcmp(sorted.gl_pathv[0], z) == 0 && strcmp(sorted.gl_pathv[1], umlaut) == 0);
+    CHECK(strcmp(sorted.gl_pathv[2], umlaut) == 0 && strcmp(sorted.gl_pathv[3], z) == 0);
+    CHECK(glob(pattern, GLOB_NOSORT, NULL, &unsorted) == 0 && unsorted.gl_pathc == 2);
+    CHECK(strcmp(unsorted.gl_pathv[0], original.gl_pathv[0]) == 0);
+    CHECK(strcmp(unsorted.gl_pathv[1], original.gl_pathv[1]) == 0);
+    CHECK(uselocale(LC_GLOBAL_LOCALE) == unicode);
+    globfree(&sorted);
+    globfree(&original);
+    globfree(&unsorted);
+    CHECK(unlink(z) == 0 && unlink(umlaut) == 0);
+}
 
 void _start(void) {
     const wchar_t yo[] = {0x451, 0x436, 0}, zh[] = {0x436, 0};
@@ -54,6 +91,7 @@ void _start(void) {
     CHECK(strxfrm_l(b, "z", sizeof b, unicode) < sizeof b && strcmp(a, b) < 0);
     const wchar_t umlaut[] = {0xe4, 0}, z[] = {'z', 0};
     CHECK(wcscoll_l(umlaut, z, unicode) < 0);
+    check_glob(unicode);
     freelocale(unicode);
     CHECK(write(1, "collation ok\n", 13) == 13);
     _Exit(0);

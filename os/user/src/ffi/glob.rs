@@ -2,13 +2,13 @@
 
 use core::{
     alloc::Layout,
+    cmp::Ordering,
     ffi::{c_char, c_int, CStr},
     ptr, slice,
 };
 
 use crate::{
     allocator::{allocate, release, ALIGN},
-    locale_data::collation::CollationRecord,
     glob::{self as expansion, Error, GLOB_ERR, GLOB_MARK, GLOB_NOESCAPE},
     EINVAL,
 };
@@ -25,7 +25,7 @@ const GLOB_NOMATCH: c_int = 3;
 const FLAGS: c_int = GLOB_APPEND | GLOB_DOOFFS | GLOB_ERR | GLOB_MARK | GLOB_NOCHECK
     | GLOB_NOESCAPE | GLOB_NOSORT;
 
-type Callback = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+pub type GlobErrorCallback = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 
 #[repr(C)]
 pub struct GlobResult {
@@ -78,7 +78,7 @@ impl Paths<'_> {
         Ok(())
     }
 
-    fn sort_new(&mut self, previous: usize, collation: Option<CollationRecord<'_>>) {
+    fn sort_new(&mut self, previous: usize, mut compare: impl FnMut(&[u8], &[u8]) -> Ordering) {
         let count = self.result.gl_pathc - previous;
         if count > 1 {
             let first = self.result.gl_offs + previous;
@@ -86,7 +86,7 @@ impl Paths<'_> {
             paths.sort_unstable_by(|&left, &right| unsafe {
                 let left = CStr::from_ptr(left).to_bytes();
                 let right = CStr::from_ptr(right).to_bytes();
-                collation.map_or_else(|| left.cmp(right), |record| record.compare_bytes(left, right))
+                compare(left, right)
             });
         }
     }
@@ -96,9 +96,9 @@ impl Paths<'_> {
 /// The pattern must be a readable C string and result must be writable. With
 /// GLOB_DOOFFS initialize gl_offs. With GLOB_APPEND pass the previous result
 /// using the same GLOB_DOOFFS setting. The callback may only borrow its path.
-#[no_mangle]
-pub unsafe extern "C" fn glob(
-    pattern: *const c_char, flags: c_int, callback: Option<Callback>, result: *mut GlobResult,
+pub unsafe fn glob_with_compare(
+    pattern: *const c_char, flags: c_int, callback: Option<GlobErrorCallback>, result: *mut GlobResult,
+    compare: impl FnMut(&[u8], &[u8]) -> Ordering,
 ) -> c_int {
     if result.is_null() {
         failure(EINVAL as c_int);
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn glob(
         |path, mark| paths.push(path, mark),
     );
     if flags & GLOB_NOSORT == 0 {
-        paths.sort_new(previous, collation);
+        paths.sort_new(previous, compare);
     }
     match status {
         Ok(()) if paths.result.gl_pathc != previous => 0,

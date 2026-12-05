@@ -3,12 +3,16 @@ extern crate alloc;
 
 use alloc::string::String;
 use core::{
+    cmp::Ordering,
     ffi::{c_char, c_int, CStr},
     mem::MaybeUninit,
     ptr, slice,
 };
 use dcpu32_collation::UnicodeCollator;
-use dcpu32_user::ffi::{collation_profile, strcmp, wcscmp, wcslen, CollationProfile, Locale, Wchar};
+use dcpu32_user::ffi::{
+    collation_profile, glob_with_compare, strcmp, wcscmp, wcslen, CollationProfile, GlobErrorCallback, GlobResult,
+    Locale, Wchar,
+};
 use dcpu32_user::locale_data::collation::UnicodeOrder;
 
 fn unicode_collator(order: UnicodeOrder) -> UnicodeCollator {
@@ -16,6 +20,29 @@ fn unicode_collator(order: UnicodeOrder) -> UnicodeCollator {
         UnicodeOrder::Root => UnicodeCollator::root(),
         UnicodeOrder::Russian => UnicodeCollator::new(),
     }
+}
+
+fn compare_bytes(profile: &CollationProfile) -> impl FnMut(&[u8], &[u8]) -> Ordering + '_ {
+    let mut unicode = None;
+    move |left, right| match profile {
+        CollationProfile::Byte => left.cmp(right),
+        CollationProfile::Installed(record) => record.compare_bytes(left, right),
+        CollationProfile::Unicode(order, codeset) => {
+            let collator = unicode.get_or_insert_with(|| unicode_collator(*order));
+            collator.compare(
+                codeset.collation_utf8(left, &mut String::new()),
+                codeset.collation_utf8(right, &mut String::new()),
+            )
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn glob(
+    pattern: *const c_char, flags: c_int, callback: Option<GlobErrorCallback>, result: *mut GlobResult,
+) -> c_int {
+    let profile = unsafe { collation_profile(ptr::null_mut()) };
+    unsafe { glob_with_compare(pattern, flags, callback, result, compare_bytes(profile)) }
 }
 
 #[no_mangle]
@@ -33,14 +60,7 @@ unsafe extern "C" fn strcoll_l(
     }
     let left = unsafe { CStr::from_ptr(left) }.to_bytes();
     let right = unsafe { CStr::from_ptr(right) }.to_bytes();
-    (match profile {
-        CollationProfile::Installed(record) => record.compare_bytes(left, right),
-        CollationProfile::Unicode(order, codeset) => {
-            unicode_collator(*order).compare(codeset.collation_utf8(left, &mut String::new()),
-                                   codeset.collation_utf8(right, &mut String::new()))
-        }
-        CollationProfile::Byte => unreachable!(),
-    }) as c_int
+    compare_bytes(profile)(left, right) as c_int
 }
 
 #[no_mangle]

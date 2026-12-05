@@ -117,7 +117,7 @@ pub use directory::*;
 pub(crate) use environment::caller_path;
 pub use environment::{environ, getenv, putenv, secure_getenv, setenv, unsetenv};
 pub use exec::{execl, execle, execlp, execv, execve, execvp, fexecve};
-pub use glob::{glob, globfree, GlobResult};
+pub use glob::{glob_with_compare, globfree, GlobErrorCallback, GlobResult};
 pub use group::{endgrent, getgrent, getgrgid, getgrgid_r, getgrnam, getgrnam_r, setgrent, Group};
 pub use hash_search::{hcreate, hdestroy, hsearch, HashEntry};
 pub use iconv::{iconv, iconv_close, iconv_open};
