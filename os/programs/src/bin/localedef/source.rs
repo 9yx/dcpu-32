@@ -1,6 +1,7 @@
 //! Read supported category sections from a POSIX locale source.
 
 use alloc::vec::Vec;
+use super::charmap_file::Symbols;
 use core::ops::RangeInclusive;
 use dcpu32_user::locale_data::{
     ALT_DIGITS_MAX, ERA_KEYWORDS, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_SETTINGS, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
@@ -18,7 +19,7 @@ pub(super) enum Definition {
     },
 }
 
-pub(super) fn parse(text: &[u8]) -> Result<Vec<Definition>, &'static [u8]> {
+pub(super) fn parse(text: &[u8], symbols: Option<&Symbols<'_>>) -> Result<Vec<Definition>, &'static [u8]> {
     let mut comment = b'#';
     let mut escape = b'\\';
     let mut definitions = Vec::new();
@@ -45,7 +46,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Vec<Definition>, &'static [u8]> {
         if categories.contains(&category) {
             return Err(b"duplicate locale category");
         }
-        definitions.push(section(&mut lines, category, escape, comment)?);
+        definitions.push(section(&mut lines, category, escape, comment, symbols)?);
         categories.push(category);
     }
     if definitions.is_empty() {
@@ -63,6 +64,7 @@ fn keyword(line: &[u8], comment: u8) -> (&[u8], &[u8]) {
 
 fn section<'a>(
     lines: &mut impl Iterator<Item = &'a [u8]>, active: &[u8], escape: u8, comment: u8,
+    symbols: Option<&Symbols<'_>>,
 ) -> Result<Definition, &'static [u8]> {
     let mut values = [None, None, None];
     let mut money_strings: [Option<Vec<u8>>; MONETARY_STRINGS.len()] = Default::default();
@@ -100,7 +102,7 @@ fn section<'a>(
             && money_strings.iter().all(Option::is_none) && money_settings.iter().all(Option::is_none)
             && time_fields.iter().all(Option::is_none) && alternate_digits.is_none() && era.iter().all(Option::is_none)
         {
-            if !matches!(quoted(tail, escape, comment)?.as_slice(), b"C" | b"POSIX") {
+            if !matches!(quoted(tail, escape, comment, symbols)?.as_slice(), b"C" | b"POSIX") {
                 return Err(b"unsupported locale in copy");
             }
             copied = true;
@@ -122,7 +124,7 @@ fn section<'a>(
                 if alternate_digits.is_some() {
                     return Err(b"duplicate locale category keyword");
                 }
-                alternate_digits = Some(compound(tail, escape, comment, ALT_DIGITS_MAX)?);
+                alternate_digits = Some(compound(tail, escape, comment, ALT_DIGITS_MAX, symbols)?);
                 continue;
             }
             if let Some(index) = ERA_KEYWORDS.iter().position(|&field| field == key) {
@@ -130,9 +132,9 @@ fn section<'a>(
                     return Err(b"duplicate locale category keyword");
                 }
                 era[index] = Some(if key == b"era" {
-                    compound(tail, escape, comment, RECORD_MAX)?
+                    compound(tail, escape, comment, RECORD_MAX, symbols)?
                 } else {
-                    quoted(tail, escape, comment)?
+                    quoted(tail, escape, comment, symbols)?
                 });
                 continue;
             }
@@ -142,7 +144,7 @@ fn section<'a>(
                 return Err(b"duplicate locale category keyword");
             }
             let count = TIME_KEYWORDS[index].1;
-            time_fields[index] = Some(quoted_list(tail, escape, comment, count..=count)?);
+            time_fields[index] = Some(quoted_list(tail, escape, comment, count..=count, symbols)?);
             continue;
         }
         if active == MONETARY_CATEGORY {
@@ -154,7 +156,7 @@ fn section<'a>(
                 *slot = Some(if key == b"mon_grouping" {
                     groups(uncomment(tail, comment))?
                 } else {
-                    quoted(tail, escape, comment)?
+                    quoted(tail, escape, comment, symbols)?
                 });
             } else if let Some(index) = MONETARY_SETTINGS.iter().position(|&(field, _)| field == key) {
                 let slot = &mut money_settings[index];
@@ -186,7 +188,7 @@ fn section<'a>(
         values[index] = Some(if index == 2 {
             groups(uncomment(tail, comment))?
         } else {
-            quoted(tail, escape, comment)?
+            quoted(tail, escape, comment, symbols)?
         });
     }
 
@@ -253,7 +255,7 @@ fn terminator(tail: &[u8], comment: u8) -> bool {
     tail.is_empty() || tail[0] == comment
 }
 
-fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
+pub(super) fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
     let (&value, rest) = tail.split_first().ok_or(b"missing directive character".as_slice())?;
     if !value.is_ascii_punctuation() || value == b'"' || !terminator(rest, comment) {
         return Err(b"invalid directive character");
@@ -261,8 +263,8 @@ fn directive(tail: &[u8], comment: u8) -> Result<u8, &'static [u8]> {
     Ok(value)
 }
 
-fn quoted(tail: &[u8], escape: u8, comment: u8) -> Result<Vec<u8>, &'static [u8]> {
-    let (value, rest) = quoted_prefix(tail, escape)?;
+fn quoted(tail: &[u8], escape: u8, comment: u8, symbols: Option<&Symbols<'_>>) -> Result<Vec<u8>, &'static [u8]> {
+    let (value, rest) = quoted_prefix(tail, escape, symbols)?;
     if !terminator(rest, comment) {
         return Err(b"unexpected text after quoted string");
     }
@@ -271,10 +273,11 @@ fn quoted(tail: &[u8], escape: u8, comment: u8) -> Result<Vec<u8>, &'static [u8]
 
 fn quoted_list(
     mut tail: &[u8], escape: u8, comment: u8, count: RangeInclusive<usize>,
+    symbols: Option<&Symbols<'_>>,
 ) -> Result<Vec<Vec<u8>>, &'static [u8]> {
     let mut values = Vec::new();
     loop {
-        let (value, next) = quoted_prefix(tail, escape)?;
+        let (value, next) = quoted_prefix(tail, escape, symbols)?;
         values.push(value);
         tail = next.trim_ascii_start();
         if terminator(tail, comment) && count.contains(&values.len()) {
@@ -287,15 +290,27 @@ fn quoted_list(
     }
 }
 
-fn compound(tail: &[u8], escape: u8, comment: u8, limit: usize) -> Result<Vec<u8>, &'static [u8]> {
-    let values = quoted_list(tail, escape, comment, 1..=limit)?;
+fn compound(
+    tail: &[u8], escape: u8, comment: u8, limit: usize, symbols: Option<&Symbols<'_>>,
+) -> Result<Vec<u8>, &'static [u8]> {
+    let values = quoted_list(tail, escape, comment, 1..=limit, symbols)?;
     if values.iter().any(|value| value.contains(&b';')) {
         return Err(b"a locale list entry cannot contain the list separator");
     }
     Ok(values.join(&b';'))
 }
 
-fn quoted_prefix(mut tail: &[u8], escape: u8) -> Result<(Vec<u8>, &[u8]), &'static [u8]> {
+pub(super) fn unicode_name(symbol: &[u8]) -> Option<char> {
+    let digits = symbol.strip_prefix(b"U")?;
+    if !matches!(digits.len(), 4 | 8) || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    char::from_u32(u32::from_str_radix(core::str::from_utf8(digits).ok()?, 16).ok()?)
+}
+
+fn quoted_prefix<'a>(
+    mut tail: &'a [u8], escape: u8, symbols: Option<&Symbols<'_>>,
+) -> Result<(Vec<u8>, &'a [u8]), &'static [u8]> {
     tail = tail.strip_prefix(b"\"").ok_or(b"expected quoted string".as_slice())?;
     let mut result = Vec::new();
     while let Some((&byte, rest)) = tail.split_first() {
@@ -308,12 +323,13 @@ fn quoted_prefix(mut tail: &[u8], escape: u8) -> Result<(Vec<u8>, &[u8]), &'stat
             let (&literal, rest) = tail.split_first().ok_or(b"unfinished escape".as_slice())?;
             tail = rest;
             result.push(literal);
-        } else if byte == b'<' && tail.first() == Some(&b'U') {
-            let end = tail.iter().position(|&value| value == b'>').ok_or(b"unfinished Unicode name".as_slice())?;
-            let name = &tail[1..end];
-            let name = core::str::from_utf8(name).map_err(|_| b"invalid Unicode name".as_slice())?;
-            let number = u32::from_str_radix(name, 16).ok().filter(|_| matches!(name.len(), 4 | 8));
-            let scalar = number.and_then(char::from_u32).ok_or(b"invalid Unicode name".as_slice())?;
+        } else if byte == b'<' && (symbols.is_some() || tail.first() == Some(&b'U')) {
+            let end = tail.iter().position(|&value| value == b'>').ok_or(b"unfinished symbolic name".as_slice())?;
+            let name = &tail[..end];
+            let scalar = match symbols {
+                Some(symbols) => symbols.get(name).copied().ok_or(b"undefined charmap symbolic name".as_slice())?,
+                None => unicode_name(name).ok_or(b"invalid Unicode name".as_slice())?,
+            };
             let mut utf8 = [0; 4];
             result.extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes());
             tail = &tail[end + 1..];

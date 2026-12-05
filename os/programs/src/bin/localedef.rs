@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
+#[path = "localedef/charmap.rs"]
+mod charmap_file;
 #[path = "localedef/source.rs"]
 mod source;
 
@@ -58,16 +60,33 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let charmap = charmap.unwrap_or(b"UTF-8");
-    let Some(codeset) = LocaleCodeset::named(charmap) else {
-        diagnostic(NAME, charmap, b"unsupported charmap");
-        return 2;
+    let charmap_data;
+    let charmap_file;
+    let (codeset, symbols) = if let Some(codeset) = LocaleCodeset::named(charmap) {
+        (codeset, None)
+    } else {
+        charmap_data = match input(charmap, read_source) {
+            Ok(data) => data,
+            Err(_) => {
+                diagnostic(NAME, charmap, b"cannot read charmap");
+                return 2;
+            }
+        };
+        charmap_file = match charmap_file::parse(&charmap_data) {
+            Ok(file) => file,
+            Err(message) => {
+                diagnostic(NAME, charmap, message);
+                return 2;
+            }
+        };
+        (charmap_file.codeset, Some(&charmap_file.symbols))
     };
     let input_path = input_path.unwrap_or(b"-");
     let Ok(data) = input(input_path, read_source) else {
         diagnostic(NAME, input_path, b"cannot read locale source");
         return 2;
     };
-    let records = match source::parse(&data).and_then(|definitions| {
+    let records = match source::parse(&data, symbols).and_then(|definitions| {
         let mut buffer = [0; RECORD_MAX];
         definitions.into_iter().map(|definition| {
             let (category, bytes) = compile(definition, codeset, &mut buffer)?;
