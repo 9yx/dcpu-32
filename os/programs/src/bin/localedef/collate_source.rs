@@ -122,6 +122,9 @@ pub(super) fn parse<'a>(
         }
 
         if key == b"order_end" && uncomment(tail, comment).is_empty() {
+            if rows.is_empty() {
+                return Err(Failure::Invalid(b"LC_COLLATE order list is empty"));
+            }
             finished = true;
             continue;
         }

@@ -76,6 +76,7 @@ rmdir /tmp/custom/LC_MESSAGES
 unlink /tmp/custom/LC_NUMERIC
 if localedef -i /collation-warning /tmp/custom; then exit 150; else case $? in 4) ;; *) exit 151;; esac; fi
 if localedef -i /collation-invalid /tmp/custom; then exit 113; fi
+if localedef -c -i /collation-empty /tmp/custom; then exit 211; else case $? in 4) ;; *) exit 212;; esac; fi
 LOCPATH=/missing:/tmp LC_ALL=custom LC_COLLATE=C sort /collation-words
 if LOCPATH=/tmp LC_COLLATE=custom sort -C /collation-words; then exit 114; fi
 sh /collating-shell
@@ -320,6 +321,7 @@ decimal_point=","
 localedef: /collation-warning: too many LC_COLLATE sort levels
 localedef: /collation-warning: LC_COLLATE omits characters without UNDEFINED
 localedef: /collation-invalid: weight missing from collation order
+localedef: /collation-empty: LC_COLLATE order list is empty
 -a
 \xc3\xa4
 a-
@@ -664,6 +666,7 @@ with TemporaryDirectory() as temporary:
                      b"<b>\n<ch>\n<c>\nUNDEFINED ...;...\norder_end\nEND LC_COLLATE\n")
         add("collation", collation)
         add("collation-invalid", collation.replace(b"<base>;<a>", b"<base>;<q>"))
+        add("collation-empty", b"LC_COLLATE\ncollating-symbol <base>\norder_start\n# no order statements\norder_end\nEND LC_COLLATE\n")
         add("collation-warning", b"LC_COLLATE\norder_start " + b";".join([b"forward"] * 9)
             + b"\nb " + b";".join([b"b"] * 9) + b"\na\norder_end\nEND LC_COLLATE\n")
         add("warning-order", b"a\nb\n")
