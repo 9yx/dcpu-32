@@ -1,0 +1,193 @@
+//! Wide Curses ABI for the single-byte POSIX locale.
+
+use core::ffi::{c_int, c_short, c_void};
+
+use crate::ffi::{btowc, iswcntrl, wcwidth, wctob, Wchar, Wint};
+
+use super::{ungetch, wgetch, wmove, wrefresh, Window, ATTRIBUTES, ERR, OK};
+
+const KEY_CODE_YES: c_int = 0x100;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CChar {
+    characters: [Wchar; 6],
+    attributes: u32,
+    pair: c_short,
+}
+
+impl CChar {
+    fn new(character: Wchar, attributes: u32, pair: c_short) -> Self {
+        Self { characters: [character, 0, 0, 0, 0, 0], attributes, pair }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setcchar(
+    output: *mut CChar, characters: *const Wchar, attributes: u32, pair: c_short,
+    options: *const c_void,
+) -> c_int {
+    if output.is_null() || characters.is_null() || pair < 0 || !options.is_null() {
+        return ERR;
+    }
+    let character = unsafe { characters.read() };
+    if character != 0 && (unsafe { characters.add(1).read() } != 0
+        || (wcwidth(character) != 1 && iswcntrl(character as Wint) == 0))
+    {
+        return ERR;
+    }
+    unsafe { output.write(CChar::new(character, attributes, pair)) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getcchar(
+    input: *const CChar, characters: *mut Wchar, attributes: *mut u32, pair: *mut c_short,
+    options: *mut c_void,
+) -> c_int {
+    if input.is_null() || !options.is_null() {
+        return ERR;
+    }
+    let value = unsafe { input.read() };
+    if characters.is_null() {
+        return if value.characters[0] == 0 { 1 } else { 2 };
+    }
+    if attributes.is_null() || pair.is_null() {
+        return ERR;
+    }
+    unsafe {
+        characters.write(value.characters[0]);
+        if value.characters[0] != 0 {
+            characters.add(1).write(0);
+        }
+        attributes.write(value.attributes);
+        pair.write(value.pair);
+    }
+    OK
+}
+
+fn put(window: &mut Window, character: Wchar, attributes: u32) -> c_int {
+    let byte = wctob(character as Wint);
+    match byte {
+        8 | 9 | 10 | 13 | 32..=126 => window.put(byte as u32 | attributes),
+        0..=31 | 127 => {
+            if window.put(u32::from(b'^') | attributes) == ERR {
+                return ERR;
+            }
+            window.put((byte as u32 ^ 0x40) | attributes)
+        }
+        _ => ERR,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wadd_wch(window: *mut Window, input: *const CChar) -> c_int {
+    if input.is_null() {
+        return ERR;
+    }
+    let value = unsafe { input.read() };
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    if value.pair != 0 {
+        return ERR;
+    }
+    if value.characters[0] == 0 {
+        return OK;
+    }
+    put(window, value.characters[0], value.attributes & ATTRIBUTES)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn waddnwstr(
+    window: *mut Window, characters: *const Wchar, count: c_int,
+) -> c_int {
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return ERR;
+    };
+    if characters.is_null() {
+        return ERR;
+    }
+    for index in 0..usize::try_from(count).unwrap_or(usize::MAX) {
+        let character = unsafe { characters.add(index).read() };
+        if character == 0 {
+            break;
+        }
+        if put(window, character, 0) == ERR {
+            return ERR;
+        }
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn win_wch(window: *mut Window, output: *mut CChar) -> c_int {
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        return ERR;
+    };
+    if output.is_null() {
+        return ERR;
+    }
+    let grid = window.grid;
+    let cell = unsafe { window.cells.add(grid.row * grid.cols + grid.col).read() };
+    unsafe { output.write(CChar::new(Wchar::from(cell as u8), cell & ATTRIBUTES, 0)) };
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wget_wch(window: *mut Window, output: *mut Wint) -> c_int {
+    if output.is_null() {
+        return ERR;
+    }
+    let value = unsafe { wgetch(window) };
+    match value {
+        0..=255 => {
+            unsafe { output.write(btowc(value)) };
+            OK
+        }
+        256..=c_int::MAX => {
+            unsafe { output.write(value as Wint) };
+            KEY_CODE_YES
+        }
+        _ => ERR,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unget_wch(character: Wchar) -> c_int {
+    let byte = wctob(character as Wint);
+    if byte == -1 { ERR } else { unsafe { ungetch(byte) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwadd_wch(
+    window: *mut Window, row: c_int, col: c_int, input: *const CChar,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wadd_wch(window, input) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwaddnwstr(
+    window: *mut Window, row: c_int, col: c_int, characters: *const Wchar, count: c_int,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { waddnwstr(window, characters, count) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwin_wch(
+    window: *mut Window, row: c_int, col: c_int, output: *mut CChar,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { win_wch(window, output) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mvwget_wch(
+    window: *mut Window, row: c_int, col: c_int, output: *mut Wint,
+) -> c_int {
+    if unsafe { wmove(window, row, col) } == ERR { ERR } else { unsafe { wget_wch(window, output) } }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wecho_wchar(window: *mut Window, input: *const CChar) -> c_int {
+    if unsafe { wadd_wch(window, input) } == ERR { ERR } else { unsafe { wrefresh(window) } }
+}

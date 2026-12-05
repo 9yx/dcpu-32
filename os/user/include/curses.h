@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <wchar.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,6 +11,12 @@ extern "C" {
 
 typedef struct dcpu32_curses_window WINDOW;
 typedef uint32_t chtype;
+typedef uint32_t attr_t;
+typedef struct {
+    wchar_t _characters[6];
+    attr_t _attributes;
+    short _pair;
+} cchar_t;
 
 #define OK 0
 #define ERR (-1)
@@ -17,7 +24,12 @@ typedef uint32_t chtype;
 #define A_BOLD (1U << 8)
 #define A_REVERSE (1U << 9)
 #define A_UNDERLINE (1U << 10)
+#define WA_NORMAL A_NORMAL
+#define WA_BOLD A_BOLD
+#define WA_REVERSE A_REVERSE
+#define WA_UNDERLINE A_UNDERLINE
 
+#define KEY_CODE_YES 0x100
 #define KEY_DOWN 0x102
 #define KEY_UP 0x103
 #define KEY_LEFT 0x104
@@ -67,6 +79,20 @@ int keypad(WINDOW *window, bool enabled);
 int notimeout(WINDOW *window, bool enabled);
 int ungetch(int value);
 int wgetch(WINDOW *window);
+int setcchar(cchar_t *cell, const wchar_t *characters, attr_t attributes, short pair,
+             const void *options);
+int getcchar(const cchar_t *cell, wchar_t *characters, attr_t *attributes, short *pair,
+             void *options);
+int wadd_wch(WINDOW *window, const cchar_t *cell);
+int waddnwstr(WINDOW *window, const wchar_t *text, int count);
+int win_wch(WINDOW *window, cchar_t *cell);
+int wget_wch(WINDOW *window, wint_t *key);
+int unget_wch(const wchar_t character);
+int mvwadd_wch(WINDOW *window, int row, int col, const cchar_t *cell);
+int mvwaddnwstr(WINDOW *window, int row, int col, const wchar_t *text, int count);
+int mvwin_wch(WINDOW *window, int row, int col, cchar_t *cell);
+int mvwget_wch(WINDOW *window, int row, int col, wint_t *key);
+int wecho_wchar(WINDOW *window, const cchar_t *cell);
 
 #define move(row, col) wmove(stdscr, (row), (col))
 #define addch(cell) waddch(stdscr, (cell))
@@ -78,6 +104,19 @@ int wgetch(WINDOW *window);
 #define refresh() wrefresh(stdscr)
 #define timeout(delay) wtimeout(stdscr, (delay))
 #define getch() wgetch(stdscr)
+#define add_wch(cell) wadd_wch(stdscr, (cell))
+#define mvadd_wch(row, col, cell) mvwadd_wch(stdscr, (row), (col), (cell))
+#define waddwstr(window, text) waddnwstr((window), (text), -1)
+#define addnwstr(text, count) waddnwstr(stdscr, (text), (count))
+#define addwstr(text) addnwstr((text), -1)
+#define mvaddnwstr(row, col, text, count) mvwaddnwstr(stdscr, (row), (col), (text), (count))
+#define mvwaddwstr(window, row, col, text) mvwaddnwstr((window), (row), (col), (text), -1)
+#define mvaddwstr(row, col, text) mvaddnwstr((row), (col), (text), -1)
+#define in_wch(cell) win_wch(stdscr, (cell))
+#define mvin_wch(row, col, cell) mvwin_wch(stdscr, (row), (col), (cell))
+#define get_wch(key) wget_wch(stdscr, (key))
+#define mvget_wch(row, col, key) mvwget_wch(stdscr, (row), (col), (key))
+#define echo_wchar(cell) wecho_wchar(stdscr, (cell))
 
 #ifdef __cplusplus
 }

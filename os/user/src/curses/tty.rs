@@ -14,6 +14,9 @@ use super::{
     terminfo::{padding::{parts, Part}, Delay, Terminal},
 };
 
+mod wide;
+pub use wide::*;
+
 const ERR: c_int = -1;
 const OK: c_int = 0;
 const A_BOLD: u32 = 1 << 8;

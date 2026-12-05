@@ -96,6 +96,8 @@ for image in images:
             assert output.count(b"\x1b[10;4H\x1b[00mbbb\x1b[10;11H!") == 2, output
             assert b"\x1b[10;4H\x1b[00m   \x1b[10;11H \x1b[11;4Hbbb\x1b[11;11H!" in output, output
             assert output.count(b"\x1b[00m\x1b[10;6H") == 2, output
+            assert b"\x1b[15;3H\x1b[00m\x1b[01mW\x1b[00mIDE" in output, output
+            assert b"\x1b[16;3H^A" in output, output
             assert b"\x1b[?01h\x1b=" in output and b"\x1b[?01l\x1b>" in output, output
             assert output.endswith(b"curses ok\nconsole: stopped\n"), output
         finally:

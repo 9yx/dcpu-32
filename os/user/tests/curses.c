@@ -122,6 +122,37 @@ static void check_scrolling(void) {
     check(delwin(window) == OK);
 }
 
+static void check_wide_characters(void) {
+    WINDOW *window = newwin(2, 14, 14, 2);
+    check(window != NULL);
+    cchar_t cell, read;
+    wchar_t text[2] = {L'X', L'X'};
+    attr_t attributes = WA_NORMAL;
+    short pair = -1;
+    check(setcchar(&cell, L"W", WA_BOLD, 0, NULL) == OK);
+    check(setcchar(&cell, L"WW", WA_BOLD, 0, NULL) == ERR);
+    check(getcchar(&cell, NULL, NULL, NULL, NULL) == 2);
+    check(wadd_wch(window, &cell) == OK);
+    check(waddnwstr(window, L"IDEhidden", 3) == OK);
+    check(mvwin_wch(window, 0, 0, &read) == OK);
+    check(getcchar(&read, text, &attributes, &pair, NULL) == OK);
+    check(text[0] == L'W' && text[1] == L'\0' && attributes == WA_BOLD && pair == 0);
+    check(mvwin_wch(window, 0, 4, &read) == OK);
+    check(getcchar(&read, text, &attributes, &pair, NULL) == OK && text[0] == L' ');
+    check(setcchar(&cell, L"\1", WA_NORMAL, 0, NULL) == OK);
+    check(mvwadd_wch(window, 1, 0, &cell) == OK);
+
+    wint_t key = WEOF;
+    check(ungetch(KEY_UP) == OK && unget_wch(L'q') == OK);
+    check(wget_wch(window, &key) == OK && key == L'q');
+    check(wget_wch(window, &key) == KEY_CODE_YES && key == KEY_UP);
+    check(unget_wch((wchar_t)0x20ac) == ERR);
+    check(nodelay(window, true) == OK);
+    key = WEOF;
+    check(wget_wch(window, &key) == ERR && key == WEOF);
+    check(delwin(window) == OK);
+}
+
 void _start(void) {
     check_terminfo();
     struct termios before, during, after;
@@ -155,16 +186,18 @@ void _start(void) {
     check(wgetch(window) == 'x' && getch() == KEY_UP);
     check(delwin(window) == OK);
     check_scrolling();
+    check_wide_characters();
     check(nodelay(stdscr, true) == OK);
     check(getch() == ERR);
     check(nodelay(stdscr, false) == OK);
     check(move(4, 0) == OK && addstr("READY") == OK && refresh() == OK);
     check(keypad(stdscr, true) == OK);
     check(notimeout(stdscr, true) == OK);
-    int input = getch();
+    wint_t input = WEOF;
+    int input_type = get_wch(&input);
     check(notimeout(stdscr, false) == OK);
     if (input != 'q') {
-        check(input == KEY_UP);
+        check(input_type == KEY_CODE_YES && input == KEY_UP);
         check(getch() == KEY_F(20));
         check(getch() == KEY_DOWN);
         check(getch() == KEY_F(63));
@@ -173,7 +206,7 @@ void _start(void) {
         check(getch() == 27);
         check(move(5, 0) == OK && addstr("ESCAPE OK") == OK && refresh() == OK);
         check(getch() == 'q');
-    }
+    } else check(input_type == OK);
     check(endwin() == OK && isendwin());
     check(tcgetattr(0, &after) == 0 && after.c_lflag == before.c_lflag);
     for (unsigned int i = 0; i < NCCS; i++) check(after.c_cc[i] == before.c_cc[i]);
