@@ -26,6 +26,9 @@ pub const SETNS_CALLER_PID: u32 = 259;
 /// Procfs leases a PID namespace across the lifetime of an open 9P fid.
 pub const PROC_PID_NAMESPACE: u32 = 260;
 pub const SETNS_CALLER_PID_FILE: u32 = 261;
+/// POSIX service: move authenticated caller A into a new user namespace.
+/// B=1 also selects a new PID namespace for future children in the same transaction.
+pub const UNSHARE_CALLER_USER: u32 = 262;
 pub mod pid_namespace_file {
     pub const LOOKUP: u32 = 0;
     pub const OPEN: u32 = 1;

@@ -105,6 +105,15 @@ impl Kernel {
         Ok(result)
     }
 
+    pub(super) fn create_user_namespace(&mut self, caller: usize, target: u8) {
+        let task = &self.tasks[caller];
+        let parent = task.user_namespace;
+        self.user_namespaces[target as usize] = UserNamespace::child(
+            parent, task.user_ids.effective, self.user_namespaces[parent as usize].allow_setgroups,
+            task.sets().effective & (1 << cap::SETFCAP) != 0,
+        );
+    }
+
     pub(super) fn free_user_namespace(&self, caller: usize) -> Result<u8, u32> {
         let task = &self.tasks[caller];
         let maps = &self.user_namespaces[task.user_namespace as usize].maps;

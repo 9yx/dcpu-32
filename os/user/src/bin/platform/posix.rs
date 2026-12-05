@@ -199,6 +199,11 @@ pub const fn service<'a, D: BlockDevice>(
         .with_exec_privilege_check(|tid, uid, gid| dcpu32_user::process::control(
             dcpu32_os_abi::process_control::CALLER_MAY_EXEC_SETID, [tid, uid, gid, 0],
         ) == Ok(1))
+        .with_user_namespace_unshare(|tid, new_pid| {
+            let op = dcpu32_os_abi::process::UNSHARE_CALLER_USER;
+            let reply = unsafe { dcpu32_guest::syscall(op, tid, [u32::from(new_pid), 0, 0, 0]) };
+            if reply.status == 0 { Ok(()) } else { Err(reply.words[0]) }
+        })
         .with_pid_namespace(|tid, target| {
             use dcpu32_os_abi::process::{SETNS_CALLER_PID, SETNS_CALLER_PID_FILE, UNSHARE_CALLER_PID};
             use dcpu32_user::server::PidNamespaceSelection::*;

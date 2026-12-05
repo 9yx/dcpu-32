@@ -5,7 +5,7 @@ use super::{task_slot, Kernel, Task, EAGAIN, MAX_TASKS};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Children {
     Current,
-    AwaitingInit,
+    AwaitingInit { owner: u8 },
     WithInit(u32),
 }
 
@@ -139,25 +139,34 @@ impl Kernel {
         self.resolve_process_id(viewer, pid).and_then(|endpoint| self.process_slot(endpoint))
     }
 
-    pub(super) fn unshare_caller_pid_namespace(&mut self) {
-        use super::{SERVER, EINVAL, EPERM};
+    pub(super) fn unshare_caller_namespaces(&mut self, user: bool, pid: bool) {
+        use super::{capability::Sets, SERVER, EINVAL, EPERM};
         let Some(slot) = self.transaction_owner() else { return };
         let task = &self.tasks[slot];
-        let error = if !task.may_create_pid_namespace() {
-            Some(EPERM)
-        } else if task.children_pid_namespace != Children::Current
+        if pid && !user && !task.may_create_pid_namespace() {
+            return self.tasks[SERVER].error(EPERM);
+        }
+        if (pid && task.children_pid_namespace != Children::Current)
             || self.tasks[..self.slot_end].iter().enumerate().any(|(i, other)|
                 i != slot && other.process_id == task.process_id && other.alive()) {
-            Some(EINVAL)
-        } else if task.pid_path.depth == MAX_TASKS {
-            Some(28) // ENOSPC
-        } else { None };
-        if let Some(errno) = error {
-            self.tasks[SERVER].error(errno);
-        } else {
-            self.tasks[slot].children_pid_namespace = Children::AwaitingInit;
-            self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
+            return self.tasks[SERVER].error(EINVAL);
         }
+        if pid && task.pid_path.depth == MAX_TASKS {
+            return self.tasks[SERVER].error(28); // ENOSPC
+        }
+        if user {
+            let namespace = match self.free_user_namespace(slot) {
+                Ok(namespace) => namespace,
+                Err(errno) => return self.tasks[SERVER].error(errno),
+            };
+            self.create_user_namespace(slot, namespace);
+            self.tasks[slot].user_namespace = namespace;
+            self.tasks[slot].capabilities = Some(Sets::NEW_NAMESPACE);
+        }
+        if pid {
+            self.tasks[slot].children_pid_namespace = Children::AwaitingInit { owner: self.tasks[slot].user_namespace };
+        }
+        self.tasks[SERVER].frame.complete(0, 0, [0; 4]);
     }
 
     pub(super) fn setns_caller_pid_namespace(&mut self, endpoint: u32, saved_gid: u32) {
@@ -243,7 +252,7 @@ impl Kernel {
         match self.tasks[parent].children_pid_namespace {
             Current => Ok((self.tasks[parent].leader_slot(), new_pid)),
             _ if new_pid => Err(super::EINVAL),
-            AwaitingInit => Ok((self.tasks[parent].leader_slot(), true)),
+            AwaitingInit { .. } => Ok((self.tasks[parent].leader_slot(), true)),
             WithInit(endpoint) => {
                 let slot = task_slot(endpoint).unwrap();
                 if self.tasks[slot].pid == endpoint && self.tasks[slot].alive() {

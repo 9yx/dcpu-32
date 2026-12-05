@@ -261,6 +261,32 @@ fn pid_namespace_file() {
     write(1, b"Linux proc PID namespace file ok\n").unwrap();
 }
 
+extern "C" fn unshare_user_namespace(_: *mut c_void) -> i32 {
+    use dcpu32_user::{fork, getgid, getpid, getuid, umask, EINVAL, EPERM};
+    use dcpu32_user::linux_process::{CLONE_NEWPID, CLONE_NEWUSER};
+    let pid = getpid().unwrap();
+    let both = CLONE_NEWUSER | CLONE_NEWPID;
+    unshare(both).unwrap();
+    assert_eq!(getpid(), Ok(pid));
+    assert_eq!((getuid(), getgid()), (Ok(65534), Ok(65534)));
+    assert_eq!(unshare(CLONE_NEWUSER), Err(EPERM));
+    umask(0o077).unwrap();
+    write_user_map(b"/proc/self/uid_map", b"42 1000 1\n").unwrap();
+    write_user_map(b"/proc/self/setgroups", b"deny").unwrap();
+    write_user_map(b"/proc/self/gid_map", b"43 1000 1\n").unwrap();
+    // A second PID selection fails before changing the user's existing maps.
+    assert_eq!(unshare(both), Err(EINVAL));
+    assert_eq!((getuid(), getgid()), (Ok(42), Ok(43)));
+    let child = fork().unwrap();
+    if child == 0 {
+        assert_eq!(getpid(), Ok(1));
+        assert_eq!((getuid(), getgid()), (Ok(42), Ok(43)));
+        dcpu32_user::exit(0);
+    }
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    42
+}
+
 fn private_user_namespace() {
     use dcpu32_user::{fchown, open_mode, O_CREAT, O_RDWR};
     for (name, id) in [(b"/tmp/userns-owned".as_slice(), 1000), (b"/tmp/userns-foreign", 0)] {
@@ -278,6 +304,12 @@ fn private_user_namespace() {
         let child = unsafe { clone(user_namespace_child, top, flags, ptr::null_mut()) };
         assert!(child > 0);
         assert_eq!(waitpid(child, 0), Ok((child, 41 << 8)));
+        dcpu32_user::umask(0o022).unwrap();
+        let share_fs = SIGCHLD | dcpu32_user::linux_process::CLONE_FS as i32;
+        let child = unsafe { clone(unshare_user_namespace, top, share_fs, ptr::null_mut()) };
+        assert!(child > 0);
+        assert_eq!(waitpid(child, 0), Ok((child, 42 << 8)));
+        assert_eq!(dcpu32_user::umask(0o022), Ok(0o022));
         assert_eq!(dcpu32_user::getuid(), Ok(1000));
         dcpu32_user::exit(0);
     }
@@ -286,6 +318,7 @@ fn private_user_namespace() {
 }
 
 extern "C" fn pid_namespace_worker(_: *mut c_void) -> i32 {
+    assert_eq!(unshare(dcpu32_user::linux_process::CLONE_NEWUSER), Err(dcpu32_user::EINVAL));
     assert_eq!(dcpu32_user::getpid(), Ok(1));
     STATE.store(unsafe { gettid() } as u32, Ordering::Release);
     0

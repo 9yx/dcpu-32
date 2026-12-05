@@ -220,7 +220,7 @@ impl<D: BlockDevice> Server<'_, D> {
         slot: usize,
         request: Message,
     ) -> Result<u32, u32> {
-        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUTS};
+        use crate::linux_process::{CLONE_FILES, CLONE_FS, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS};
         let [op, arg, _, len] = request;
         let group = self.uts.group(tid);
         if op == UTS_UNAME {
@@ -237,15 +237,19 @@ impl<D: BlockDevice> Server<'_, D> {
             return Ok(len);
         }
         if op == UTS_UNSHARE {
-            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS) != 0 {
+            if arg & !(CLONE_FILES | CLONE_FS | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS) != 0 {
                 return Err(EINVAL);
             }
-            if arg & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(tid, slot) {
+            let new_user = arg & CLONE_NEWUSER != 0;
+            if !new_user && arg & (CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWUTS) != 0 && !self.may_administer_uts(tid, slot) {
                 return Err(EPERM);
             }
             let net = if arg & CLONE_NEWNET != 0 { Some(self.free_network_group()?) } else { None };
             let mount_group = if arg & CLONE_NEWNS != 0 { Some(self.fs.mounts.copy_group(tid, &self.files)?) } else { None };
-            if arg & CLONE_NEWPID != 0 {
+            if new_user {
+                (self.unshare_user_namespace)(tid, arg & CLONE_NEWPID != 0)?;
+                self.processes[slot].credentials.private_user_namespace = true;
+            } else if arg & CLONE_NEWPID != 0 {
                 (self.select_pid_namespace)(tid, PidNamespaceSelection::New)?;
             }
             if let Some(mount_group) = mount_group {
@@ -255,7 +259,7 @@ impl<D: BlockDevice> Server<'_, D> {
             if arg & CLONE_NEWUTS != 0 {
                 self.uts.unshare(tid, pid, &self.files);
             }
-            if arg & (CLONE_FS | CLONE_NEWNS) != 0 {
+            if arg & (CLONE_FS | CLONE_NEWNS | CLONE_NEWUSER) != 0 {
                 self.unshare_fs(tid, pid);
             }
             if arg & CLONE_FILES != 0 {

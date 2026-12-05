@@ -1044,17 +1044,16 @@ impl Kernel {
         };
         self.consume_namespace_pids(namespace_parent);
         if new_user {
-            let parent_ns = self.tasks[parent].user_namespace;
-            self.user_namespaces[user_namespace as usize] = user_namespace::UserNamespace::child(
-                parent_ns, self.tasks[parent].user_ids.effective,
-                self.user_namespaces[parent_ns as usize].allow_setgroups,
-                self.tasks[parent].sets().effective & (1 << dcpu32_os_abi::capability::SETFCAP) != 0);
+            self.create_user_namespace(parent, user_namespace);
         }
         self.tasks[slot] = Task {
             user_namespace,
             pid_path: path,
             next_namespace_pid: 2,
-            pid_namespace_owner: if new_pid { user_namespace } else { self.tasks[parent].user_namespace },
+            pid_namespace_owner: match self.tasks[parent].children_pid_namespace {
+                pid_namespace::Children::AwaitingInit { owner } => owner,
+                _ => user_namespace,
+            },
             children_pid_namespace: pid_namespace::Children::Current,
             pid,
             process_id: pid,
@@ -1287,7 +1286,7 @@ impl Kernel {
             Some(Prepared::Fork(child)) => {
                 if words[0] == 0 && words[1] == self.tasks[child].pid {
                     words[1] = self.visible_process_id(slot, self.tasks[child].pid);
-                    if self.tasks[slot].children_pid_namespace == pid_namespace::Children::AwaitingInit {
+                    if matches!(self.tasks[slot].children_pid_namespace, pid_namespace::Children::AwaitingInit { .. }) {
                         self.tasks[slot].children_pid_namespace = pid_namespace::Children::WithInit(self.tasks[child].pid);
                     }
                     self.tasks[child].state = State::Ready;
@@ -1925,7 +1924,9 @@ impl Kernel {
                 self.proc_pid_namespace(caller, frame.regs[A], frame.regs[B]),
             (process_abi::SETNS_CALLER_PID_FILE, SERVER) => self.setns_caller_pid_file(frame.regs[B]),
             (process_abi::SETNS_CALLER_PID, SERVER) => self.setns_caller_pid_namespace(frame.regs[B], frame.regs[C]),
-            (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_pid_namespace(),
+            (process_abi::UNSHARE_CALLER_PID, SERVER) => self.unshare_caller_namespaces(false, true),
+            (process_abi::UNSHARE_CALLER_USER, SERVER) if frame.regs[B] <= 1 =>
+                self.unshare_caller_namespaces(true, frame.regs[B] != 0),
             (FORK_CALLER, SERVER) => self.fork_caller(copy, &mut transfer),
             (EXEC_CALLER, SERVER) => self.exec_caller(exec),
             (op @ (COPY_TO_CALLER | COPY_FROM_CALLER), server) if self.is_service(server) => {
@@ -4070,6 +4071,23 @@ mod tests {
         assert!(kernel.tasks[CLIENT].children_pid_namespace == pid_namespace::Children::WithInit(init_pid));
         let (member, _) = fork_with_pid_flags(&mut kernel, CLIENT, 0);
         assert_eq!(kernel.visible_process_id(member, init_pid), 1);
+    }
+
+    #[test]
+    fn pending_pid_namespace_keeps_its_owner_when_caller_unshares_user() {
+        let mut kernel = boot();
+        let owner = kernel.tasks[CLIENT].pid;
+        for op in [process_abi::UNSHARE_CALLER_PID, process_abi::UNSHARE_CALLER_USER] {
+            run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+            run(&mut kernel, SERVER, 2, 0, [0; 4]);
+            run(&mut kernel, SERVER, op, owner, [0; 4]);
+            assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+            run(&mut kernel, SERVER, 3, owner, [0; 4]);
+        }
+        let (init, _) = fork_with_pid_flags(&mut kernel, CLIENT, 0);
+        assert_ne!(kernel.tasks[CLIENT].user_namespace, 0);
+        assert_eq!(kernel.tasks[init].user_namespace, kernel.tasks[CLIENT].user_namespace);
+        assert_eq!(kernel.tasks[init].pid_namespace_owner, 0);
     }
 
     #[test]
