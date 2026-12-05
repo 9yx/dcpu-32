@@ -29,7 +29,7 @@ use core::{ffi::CStr, mem::MaybeUninit};
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 use failure::Failure;
 use dcpu32_user::{
-    EINTR, ENOMEM,
+    EINTR, ENOENT, ENOMEM,
     encoding::conversion::{Converter, LocaleCodeset},
     locale_data::{
         CTYPE_CATEGORY, MESSAGE_CATEGORY, MONETARY_CATEGORY, MONETARY_STRINGS, NUMERIC_CATEGORY, RECORD_MAX,
@@ -85,30 +85,35 @@ fn run(start: &Startup<'_>) -> i32 {
         },
         None => None,
     };
-    let charmap = charmap.unwrap_or_else(|| requested.unwrap_or(LocaleCodeset::UTF8).name());
-    let charmap_file;
-    let (codeset, symbols, widths) = if let Some(codeset) = LocaleCodeset::named(charmap) {
-        if requested.is_some_and(|target| target.name() != codeset.name()) {
-            diagnostic(NAME, charmap, b"charmap codeset conflicts with -u");
-            return 4;
+    let (builtin, file) = match charmap {
+        Some(path) => {
+            let builtin = LocaleCodeset::named(path);
+            match input(path, read_source) {
+                Ok(data) => match charmap_file::parse(&data, requested) {
+                    Ok(file) => (None, Some(file)),
+                    Err(failure) => {
+                        diagnostic(NAME, path, failure.message());
+                        return failure.status();
+                    }
+                },
+                Err(ENOENT) if builtin.is_some() => {
+                    if requested.is_some_and(|target| Some(target.name()) != builtin.map(LocaleCodeset::name)) {
+                        diagnostic(NAME, path, b"charmap codeset conflicts with -u");
+                        return 4;
+                    }
+                    (builtin, None)
+                }
+                Err(error) => {
+                    diagnostic(NAME, path, b"cannot read charmap");
+                    return Failure::from_io(error, b"cannot read charmap").status();
+                }
+            }
         }
-        (codeset, None, None)
-    } else {
-        let charmap_data = match input(charmap, read_source) {
-            Ok(data) => data,
-            Err(error) => {
-                diagnostic(NAME, charmap, b"cannot read charmap");
-                return Failure::from_io(error, b"cannot read charmap").status();
-            }
-        };
-        charmap_file = match charmap_file::parse(&charmap_data, requested) {
-            Ok(file) => file,
-            Err(failure) => {
-                diagnostic(NAME, charmap, failure.message());
-                return failure.status();
-            }
-        };
-        (charmap_file.codeset, Some(&charmap_file.symbols), charmap_file.widths.as_ref())
+        None => (requested, None),
+    };
+    let (codeset, symbols, widths) = match &file {
+        Some(file) => (file.codeset, Some(&file.symbols), file.widths.as_ref()),
+        None => (builtin.unwrap_or(LocaleCodeset::UTF8), None, None),
     };
     let input_path = input_path.unwrap_or(b"-");
     let data = match input(input_path, read_source) {
