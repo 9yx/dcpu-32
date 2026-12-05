@@ -76,6 +76,20 @@ pub(super) fn wait(pid: c_int) -> Result<c_int, u32> {
     checkpoint(wait_for_shell(pid))
 }
 
+/// On cancellation, finish managing the child and leave thread exit to the caller.
+pub(super) fn wait_for_owned_shell(pid: c_int) -> Result<c_int, u32> {
+    let result = wait_for_shell(pid);
+    // The kernel has disabled cancellation for cleanup. Only signal a child
+    // that still belongs to this process and needs reaping.
+    if result == Err(CANCEL_PENDING)
+        && matches!(waitpid_result(pid, WNOHANG), Ok((0, _)))
+        && matches!(kill(pid, SIGKILL), Ok(()) | Err(ESRCH))
+    {
+        let _ = wait_for_shell(pid);
+    }
+    result
+}
+
 fn wait_for_shell(pid: c_int) -> Result<c_int, u32> {
     loop {
         match waitpid_result(pid, 0) {
@@ -100,18 +114,7 @@ fn run(command: *const c_char) -> Result<c_int, u32> {
                 attrs.signal_default |= signal_bit(signal).unwrap();
             }
         }
-        let pid = unsafe { spawn_shell(command, None, Some(&attrs)) }?;
-        let result = wait_for_shell(pid);
-        if result == Err(CANCEL_PENDING) {
-            // The kernel has disabled cancellation for cleanup. Only signal
-            // a child that still belongs to this process and needs reaping.
-            if matches!(waitpid_result(pid, WNOHANG), Ok((0, _)))
-                && matches!(kill(pid, SIGKILL), Ok(()) | Err(ESRCH))
-            {
-                let _ = wait_for_shell(pid);
-            }
-        }
-        result
+        unsafe { spawn_shell(command, None, Some(&attrs)) }.and_then(wait_for_owned_shell)
     });
 
     // Restore dispositions before unblocking a pending SIGCHLD handler.

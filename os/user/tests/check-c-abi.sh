@@ -1094,7 +1094,9 @@ for source in "$root/os/user/tests/pty.c" "$root/os/user/tests/console-job.c" "$
             set -- --disk-ro "$tmp/wordexp.ustar"
             steps=500000000
         fi
-        if [ "$name" = pthread-cancel-system ]; then set -- --disk-ro "$tmp/wordexp.ustar"; fi
+        case "$name" in
+            pthread-cancel-system|pthread-cancel-pclose) set -- --disk-ro "$tmp/wordexp.ustar" ;;
+        esac
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
             aio|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;

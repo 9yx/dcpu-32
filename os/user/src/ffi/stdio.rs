@@ -454,27 +454,30 @@ fn finish(file: &mut File, index: usize) -> Result<c_int, u32> {
         Backing::Closed => Err(EBADF),
     };
     let child = core::mem::take(&mut file.child);
-    let status = if child == 0 { 0 } else { super::command::wait(child)? };
+    let status = if child == 0 { 0 } else { super::command::wait_for_owned_shell(child)? };
     flushed.and(closed).map(|()| status)
 }
 
 // Release only after the operation has stopped borrowing the old File,
 // including when freopen closes the original stream and fails to reopen.
 fn with_closing_file<T>(stream: *mut File, action: impl FnOnce(&mut File, usize) -> Result<T, u32>) -> Result<T, u32> {
-    with_file(stream, |file, index| {
+    let result = with_file(stream, |file, index| {
         let result = action(file, index);
         if matches!(file.backing, Backing::Closed) {
             LOCKS[index].keep_one_acquisition();
             CLAIMED[index].store(0, Ordering::Release);
         }
         result
-    })
+    });
+    crate::pthread::cancellation::checkpoint(result)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut File) -> *mut File {
     let result = with_closing_file(stream, |file, index| {
-        let _ = finish(file, index);
+        if let Err(canceled @ dcpu32_os_abi::process::CANCEL_PENDING) = finish(file, index) {
+            return Err(canceled);
+        }
         let path = unsafe { c_string(path) }?;
         let mode = open_mode(unsafe { c_string(mode) }?)?;
         let fd = crate::client::open_mode_internal(path, mode.flags, 0o666)?;

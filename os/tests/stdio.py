@@ -4,8 +4,9 @@ import sys
 
 emulator, volume, *images = sys.argv[1:]
 for image in images:
+    # The complete probe takes over 90 million steps with the 9P archive server.
     result = subprocess.run(
-        [emulator, "run", image, "80000000", "--ram-mib", "16", "--disk-ro", volume],
+        [emulator, "run", image, "120000000", "--ram-mib", "16", "--disk-ro", volume],
         capture_output=True, timeout=30,
     )
     assert result.returncode == 0, (image, result)
