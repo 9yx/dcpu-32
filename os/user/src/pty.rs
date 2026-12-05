@@ -178,6 +178,9 @@ impl Pair {
             return Err(EINVAL);
         }
         let attrs = attrs.apply_speeds()?;
+        if action != TCSANOW {
+            self.drain()?;
+        }
         if action == TCSAFLUSH {
             self.flush_slave_input();
         }
@@ -198,9 +201,13 @@ impl Pair {
             }
             PtyControl::Flush { queue } => self.flush(end, queue)?,
             PtyControl::Flow { action } => self.flow(end, action)?,
-            // Successful PTY writes are already available to the peer. A byte
-            // stream also has no serial line on which to transmit a break.
-            PtyControl::Drain | PtyControl::SendBreak => (),
+            PtyControl::Drain => {
+                if matches!(end, End::Slave) {
+                    self.drain()?;
+                }
+            }
+            // A byte stream has no serial line on which to transmit a break.
+            PtyControl::SendBreak => (),
             PtyControl::TakeEvents => {
                 let events = core::mem::take(&mut self.events);
                 return Ok(if events == 0 { 0 } else { (events << EVENT_SHIFT) | self.id.number() });
@@ -208,6 +215,16 @@ impl Pair {
             _ => return Err(crate::ENOTTY),
         }
         Ok(0)
+    }
+
+    fn drain(&self) -> Result<(), u32> {
+        // Bytes in to_master are already delivered. Echo can still be held
+        // upstream by output flow control or lack of space in that queue.
+        if self.terminal.output_pending() {
+            Err(EAGAIN)
+        } else {
+            Ok(())
+        }
     }
 
     fn flush_slave_input(&mut self) {

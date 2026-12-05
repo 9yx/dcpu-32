@@ -2,7 +2,7 @@
 use super::{read_reply, BlockDevice, Server, SIGTTIN};
 use crate::{
     descriptors::{OpenFile, OpenFiles},
-    filesystem::{FileSystem, RemoteHandle},
+    filesystem::{FileSystem, Node, RemoteHandle},
     protocol::{Message, INLINE, READ, READ_BUFFER, READ_PIPE, READ_VECTOR},
     terminal::{ReadTimer, Terminal},
     termios::{Termios, ICANON},
@@ -20,7 +20,7 @@ enum Delivery {
 #[derive(Clone, Copy)]
 pub(super) enum OutputWait {
     Write(TerminalWrite),
-    Drain(Option<TerminalAttrs>),
+    Drain(TerminalDrain),
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +53,29 @@ pub(super) fn discard_terminal_input(
     while get()?.is_some() {}
     terminal.flush_input();
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TerminalDrain {
+    Console(Option<TerminalAttrs>),
+    Pty { index: usize, change: Option<(u32, Termios)> },
+}
+
+impl TerminalDrain {
+    pub(super) fn complete_pty<D: BlockDevice>(
+        fs: &mut FileSystem<'_, D>, node: Node, change: Option<(u32, Termios)>,
+    ) -> Result<(), u32> {
+        match change {
+            Some(change) => fs.pty_attrs(node, Some(change)).map(|_| ()),
+            None => fs.pty_control(node, crate::pty::PtyControl::Drain).map(|_| ()),
+        }
+    }
+
+    pub(super) fn release(self, files: &mut OpenFiles) {
+        if let Self::Pty { index, .. } = self {
+            files.release_io(OpenFile::Filesystem(index));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +381,7 @@ mod tests {
         assert_eq!(server.terminal.attrs.c_lflag, Termios::INITIAL.c_lflag);
         assert_eq!(server.next_terminal_output_reply(unopened, || panic!()), None);
         assert!(server.cancel_io(1));
-        assert!(server.transfers.iter().all(|transfer| transfer.terminal_attrs.is_none()));
+        assert!(server.transfers.iter().all(|transfer| transfer.terminal_drain.is_none()));
         assert_eq!(server.request(1, change, unopened, |_| Ok(None)), None);
         assert_eq!(server.dispatch(3, [TCFLUSH, 1, TCOFLUSH, 0], unopened, |_| Ok(None)), [0; 4]);
         assert_eq!(server.next_terminal_output_reply(unopened, || panic!()), Some((1, [0; 4])));
@@ -617,39 +640,47 @@ impl<D: BlockDevice> Server<'_, D> {
         &mut self, mut put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<(u32, Message)> {
         self.terminal.service_output(&mut put);
-        let mut ready = 0;
+        let mut ready = self.terminal_drainers;
         if !self.terminal.output_stopped() {
             ready |= self.terminal_writers;
         }
-        if !self.terminal.output_pending() {
-            ready |= self.terminal_drainers;
-        }
-        if ready == 0 {
-            return None;
-        }
-        let slot = ready.trailing_zeros() as usize;
-        let bit = 1 << slot;
-        let transfer = &mut self.transfers[slot];
-        let caller = transfer.endpoint;
-        if let Some(write) = transfer.terminal_write.take() {
-            self.terminal_writers &= !bit;
-            let handle = self.files.terminal_handle(write.file);
-            let input = &transfer.pipe.internet_buffer()[..write.count];
-            let reply = super::Request::<D>::send_terminal(
-                &mut self.fs, &mut self.terminal, handle, input, &mut put,
-            ).map_or_else(|errno| [errno, 0, 0, 0], |count| [0, count, 0, 0]);
-            transfer.pipe.release_hold(&mut self.files);
-            self.finish_file_releases();
-            Some((caller, reply))
-        } else {
-            self.terminal_drainers &= !bit;
-            let reply = match transfer.terminal_attrs.take() {
-                Some(change) => change.apply(&mut self.terminal, get)
-                    .map_or_else(|errno| [errno, 0, 0, 0], |()| [0; 4]),
-                None => [0; 4],
+        while ready != 0 {
+            let slot = ready.trailing_zeros() as usize;
+            let bit = 1 << slot;
+            ready &= !bit;
+            let transfer = &mut self.transfers[slot];
+            let caller = transfer.endpoint;
+            if let Some(write) = transfer.terminal_write.take() {
+                self.terminal_writers &= !bit;
+                let handle = self.files.terminal_handle(write.file);
+                let input = &transfer.pipe.internet_buffer()[..write.count];
+                let reply = super::Request::<D>::send_terminal(
+                    &mut self.fs, &mut self.terminal, handle, input, &mut put,
+                ).map_or_else(|errno| [errno, 0, 0, 0], |count| [0, count, 0, 0]);
+                transfer.pipe.release_hold(&mut self.files);
+                self.finish_file_releases();
+                return Some((caller, reply));
+            }
+            let wait = transfer.terminal_drain.expect("pending terminal drain");
+            let result = match wait {
+                TerminalDrain::Console(_) if self.terminal.output_pending() => continue,
+                TerminalDrain::Console(Some(change)) => change.apply(&mut self.terminal, get),
+                TerminalDrain::Console(None) => Ok(()),
+                TerminalDrain::Pty { index, change } => {
+                    let result = TerminalDrain::complete_pty(&mut self.fs, self.files.file_ref(index).node, change);
+                    if result == Err(EAGAIN) {
+                        continue;
+                    }
+                    result
+                }
             };
-            Some((caller, reply))
+            self.terminal_drainers &= !bit;
+            transfer.terminal_drain = None;
+            wait.release(&mut self.files);
+            self.finish_file_releases();
+            return Some((caller, result.map_or_else(|errno| [errno, 0, 0, 0], |()| [0; 4])));
         }
+        None
     }
 
     pub(super) fn begin_terminal_read(

@@ -62,7 +62,7 @@ mod poll;
 mod terminal_io;
 use poll::PollRequest;
 use pipe_io::{PipeRequest, PipeState};
-use terminal_io::{discard_terminal_input, OutputWait, TerminalAttrs, TerminalRead, TerminalWrite};
+use terminal_io::{discard_terminal_input, OutputWait, TerminalAttrs, TerminalDrain, TerminalRead, TerminalWrite};
 
 
 /// Whether a reply should deliver SIGPIPE to its caller.
@@ -166,7 +166,7 @@ struct TaskTransfer {
     internet_wait: Option<InternetWait>,
     socket_wait: Option<SocketWait>,
     terminal_write: Option<TerminalWrite>,
-    terminal_attrs: Option<TerminalAttrs>,
+    terminal_drain: Option<TerminalDrain>,
 }
 
 impl TaskTransfer {
@@ -174,7 +174,7 @@ impl TaskTransfer {
         Self {
             endpoint: 0, process: 0, pathname: Pathname::new(), exec: ExecTransfer::new(),
             fifo_wait: None, file_wait: None, lock_wait: None, pipe: PipeState::new(), stream_deadline: None, internet_wait: None, socket_wait: None, terminal_write: None,
-            terminal_attrs: None,
+            terminal_drain: None,
         }
     }
 
@@ -188,7 +188,9 @@ impl TaskTransfer {
         self.clear_internet_wait(files);
         self.clear_socket_wait(files);
         self.terminal_write = None;
-        self.terminal_attrs = None;
+        if let Some(wait) = self.terminal_drain.take() {
+            wait.release(files);
+        }
         if let Some(wait) = self.file_wait.take() { wait.release(files); }
         if let Some(wait) = self.fifo_wait.take() {
             wait.cancel(files);
@@ -1323,8 +1325,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.terminal_writers |= 1 << endpoint_slot;
                 None
             }
-            Some(OutputWait::Drain(attrs)) => {
-                transfer.terminal_attrs = attrs;
+            Some(OutputWait::Drain(wait)) => {
+                if let TerminalDrain::Pty { index, .. } = wait {
+                    self.files.retain(OpenFile::Filesystem(index));
+                }
+                transfer.terminal_drain = Some(wait);
                 self.terminal_drainers |= 1 << endpoint_slot;
                 None
             }
@@ -1502,7 +1507,10 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             if self.terminal_drainers & (1 << slot) != 0 {
                 self.terminal_drainers &= !(1 << slot);
-                transfer.terminal_attrs = None;
+                if let Some(wait) = transfer.terminal_drain.take() {
+                    wait.release(&mut self.files);
+                }
+                self.finish_file_releases();
                 return true;
             }
             if let Some(wait) = transfer.file_wait.take() {
@@ -3968,8 +3976,11 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         if let Some(node) = pty {
             self.check_pty_change(caller, node)?;
             let previous = self.fs.pty_attrs(node, None)?;
-            self.fs.pty_attrs(node, Some((action, attrs(previous)?)))?;
-            return Ok(0);
+            let change = (action, attrs(previous)?);
+            if action == TCSANOW {
+                return self.fs.pty_attrs(node, Some(change)).map(|_| 0);
+            }
+            return self.pty_drain(fd, node, Some(change));
         }
         // A background caller may retry the original trap. Keep its grant
         // intact until the terminal access check succeeds.
@@ -3979,7 +3990,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
             flush: action == TCSAFLUSH,
         };
         if action != TCSANOW && self.terminal.output_pending() {
-            self.output_wait = Some(OutputWait::Drain(Some(change)));
+            self.output_wait = Some(OutputWait::Drain(TerminalDrain::Console(Some(change))));
         } else {
             change.apply(self.terminal, || get(false))?;
         }
@@ -3989,14 +4000,28 @@ impl<D: BlockDevice> Request<'_, '_, D> {
     fn drain_terminal(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {
         if let Some(node) = self.pty_description(fd)? {
             self.check_pty_change(caller, node)?;
-            return self.fs.pty_control(node, PtyControl::Drain);
+            return self.pty_drain(fd, node, None);
         }
         self.check_terminal(fd)?;
         (self.terminal_access)(caller, SIGTTOU)?;
         if self.terminal.output_pending() {
-            self.output_wait = Some(OutputWait::Drain(None));
+            self.output_wait = Some(OutputWait::Drain(TerminalDrain::Console(None)));
         }
         Ok(0)
+    }
+
+    fn pty_drain(
+        &mut self, fd: u32, node: Node, change: Option<(u32, Termios)>,
+    ) -> Result<u32, u32> {
+        let result = TerminalDrain::complete_pty(self.fs, node, change);
+        if result == Err(crate::EAGAIN) {
+            let OpenFile::Filesystem(index) = self.descriptors.get(fd)? else {
+                return Err(ENOTTY);
+            };
+            self.output_wait = Some(OutputWait::Drain(TerminalDrain::Pty { index, change }));
+            return Ok(0);
+        }
+        result.map(|()| 0)
     }
 
     fn send_terminal_break(&mut self, caller: u32, fd: u32) -> Result<u32, u32> {

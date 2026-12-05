@@ -1902,7 +1902,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
     ) -> Result<crate::termios::Termios, u32> {
         let handle = node.remote_handle().ok_or(crate::ENOTTY)?;
         let result = self.mount(true)?.pty_attrs(handle, change);
-        if change.is_some() {
+        if change.is_some() && result.is_ok() {
             self.take_pty_events(handle);
         }
         result
