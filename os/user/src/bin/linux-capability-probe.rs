@@ -39,6 +39,17 @@ fn run() -> i32 {
         assert_eq!(capget(&mut header, data.as_mut_ptr()), 0);
         assert_eq!(data[0].effective & mask, 0);
         assert_ne!(data[0].permitted & mask, 0);
+        let path = b"/tmp/file-caps";
+        let fd = dcpu32_user::open_mode(path, dcpu32_user::O_CREAT | dcpu32_user::O_RDWR, 0o600).unwrap();
+        dcpu32_user::fchown(fd, 1001, 1002).unwrap();
+        dcpu32_user::fchmod(fd, 0).unwrap();
+        dcpu32_user::close(dcpu32_user::open(path, dcpu32_user::O_RDONLY).unwrap()).unwrap();
+        data[0].effective &= !dcpu32_os_abi::capability::FILE_CAPS;
+        assert_eq!(capset(&mut header, data.as_ptr()), 0);
+        assert_eq!(dcpu32_user::open(path, dcpu32_user::O_RDONLY), Err(dcpu32_user::EACCES));
+        assert_eq!(dcpu32_user::fchown(fd, 0, 0), Err(EPERM));
+        assert_eq!(dcpu32_user::fchmod(fd, 0o600), Err(EPERM));
+        dcpu32_user::close(fd).unwrap();
         data[0].effective &= !((1 << dcpu32_os_abi::capability::SETUID) | (1 << dcpu32_os_abi::capability::SETGID));
         assert_eq!(capset(&mut header, data.as_ptr()), 0);
         assert_eq!(dcpu32_user::setuid(1234), Err(EPERM));

@@ -84,6 +84,20 @@ impl Task {
 }
 
 impl Kernel {
+    pub(super) fn file_caps(&self, owner: usize, uid: u32, gid: u32, real: bool) -> u32 {
+        let task = &self.tasks[owner];
+        let ns = &self.user_namespaces[task.user_namespace as usize];
+        if ns.maps[0].local(uid).is_none() {
+            return 0;
+        }
+        let sets = task.sets();
+        let caps = if !real { sets.effective } else if ns.root_uid() == Some(task.user_ids.real) {
+            sets.permitted
+        } else { 0 };
+        let mapped = if ns.maps[1].local(gid).is_some() { abi::FILE_CAPS } else { 1 << abi::FOWNER };
+        caps as u32 & mapped
+    }
+
     pub(super) fn process_control(&mut self, caller: usize, op: u32, words: [u32; 4]) {
         use dcpu32_os_abi::process_control as ctl;
         let result = match (op, words) {
@@ -112,6 +126,8 @@ impl Kernel {
                     u32::from(!task.no_new_privs && maps[0].local(uid).is_some() && maps[1].local(gid).is_some())
                 }).ok_or(3)
             }
+            (ctl::CALLER_FILE_CAPS, [tid, uid, gid, real]) if caller == super::SERVER && real <= 1 =>
+                self.credential_reply_owner(tid).map(|owner| self.file_caps(owner, uid, gid, real != 0)).ok_or(3),
             (ctl::CALLER_GLOBAL_CAPABLE, [tid, bit, 0, 0]) if caller == super::SERVER && bit < 64 =>
                 self.credential_reply_owner(tid)
                     .map(|owner| u32::from(self.tasks[owner].capable(bit))).ok_or(3),

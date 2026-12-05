@@ -1,4 +1,5 @@
 //! Process identity and POSIX mode-bit decisions, independent of IPC.
+use dcpu32_os_abi::capability as cap;
 use crate::{
     stat::{S_IFDIR, S_IFMT, S_IFREG, S_ISGID, S_ISUID, S_ISVTX},
     EACCES, EINVAL, EPERM, NGROUPS_MAX,
@@ -76,11 +77,14 @@ impl Identity {
     }
 }
 
+pub(crate) type FileCaps = fn(u32, u32, u32, bool) -> u32;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Credentials {
     pub(crate) user: Identity,
     pub(crate) group: Identity,
     pub(crate) mask: u32,
+    pub(crate) file_authority: Option<(u32, FileCaps)>,
     groups: [u32; NGROUPS_MAX],
     group_count: usize,
     startup_ids_match: bool,
@@ -89,7 +93,7 @@ pub(crate) struct Credentials {
 impl Credentials {
     pub(crate) const BOOT: Self = Self {
         user: Identity::ROOT, group: Identity::ROOT, mask: 0,
-        groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
+        file_authority: None, groups: [0; NGROUPS_MAX], group_count: 0, startup_ids_match: true,
     };
 
     pub(crate) fn ids(&self) -> dcpu32_os_abi::process::CredentialIds {
@@ -160,11 +164,11 @@ impl Credentials {
     }
 
     pub(crate) fn effective(&self) -> AccessSubject<'_> {
-        AccessSubject { uid: self.user.effective, gid: self.group.effective, groups: self.supplementary_groups() }
+        AccessSubject { uid: self.user.effective, gid: self.group.effective, groups: self.supplementary_groups(), authority: self.file_authority, real: false }
     }
 
     pub(crate) fn real(&self) -> AccessSubject<'_> {
-        AccessSubject { uid: self.user.real, gid: self.group.real, groups: self.supplementary_groups() }
+        AccessSubject { uid: self.user.real, gid: self.group.real, groups: self.supplementary_groups(), authority: self.file_authority, real: true }
     }
 
     pub(crate) fn permits_entry_change(&self, parent: FileAccess, entry: Option<FileAccess>) -> Result<(), u32> {
@@ -199,26 +203,35 @@ pub(crate) struct AccessSubject<'a> {
     uid: u32,
     gid: u32,
     groups: &'a [u32],
+    authority: Option<(u32, FileCaps)>,
+    real: bool,
 }
 
 impl AccessSubject<'_> {
     pub(crate) const fn new(uid: u32, gid: u32, groups: &[u32]) -> AccessSubject<'_> {
-        AccessSubject { uid, gid, groups }
+        AccessSubject { uid, gid, groups, authority: None, real: false }
     }
 
     pub(crate) fn privileged(self) -> bool {
-        self.uid == 0
+        self.authority.is_none() && self.uid == 0
+    }
+
+    fn capable(self, file: FileAccess, bit: u32) -> bool {
+        match self.authority {
+            Some((tid, check)) => check(tid, file.uid, file.gid, self.real) & (1 << bit) != 0,
+            None => self.uid == 0,
+        }
     }
 
     pub(crate) fn owns(self, file: FileAccess) -> bool {
-        self.privileged() || self.uid == file.uid
+        self.uid == file.uid || self.capable(file, cap::FOWNER)
     }
 
     pub(crate) fn ownership(self, file: FileAccess, uid: u32, gid: u32) -> Result<(u32, u32), u32> {
         let new_uid = if uid == u32::MAX { file.uid } else { uid };
         let new_gid = if gid == u32::MAX { file.gid } else { gid };
-        if !self.privileged() && (!self.owns(file) || new_uid != file.uid
-            || (gid != u32::MAX && !self.in_group(gid)))
+        if (self.uid != file.uid || new_uid != file.uid
+            || (gid != u32::MAX && gid != file.gid && !self.in_group(gid))) && !self.capable(file, cap::CHOWN)
         {
             return Err(EPERM);
         }
@@ -231,7 +244,7 @@ impl AccessSubject<'_> {
         }
         let allowed = if file.mode & S_IFMT == S_IFDIR { 0o3777 } else { 0o6777 };
         let mut mode = mode & allowed;
-        if !self.privileged() && !self.in_group(file.gid) {
+        if mode & S_ISGID != 0 && !self.in_group(file.gid) && !self.capable(file, cap::FSETID) {
             mode &= !S_ISGID;
         }
         Ok(mode)
@@ -262,14 +275,15 @@ impl AccessSubject<'_> {
     }
 
     pub(crate) fn permits(self, file: FileAccess, rights: u32) -> Result<(), u32> {
-        if self.privileged() {
-            if rights & EXECUTE == 0 || file.mode & S_IFMT == S_IFDIR || file.mode & 0o111 != 0 {
-                return Ok(());
-            }
-            return Err(EACCES);
-        }
         let shift = if self.uid == file.uid { 6 } else if self.in_group(file.gid) { 3 } else { 0 };
-        if (file.mode >> shift) & rights == rights { Ok(()) } else { Err(EACCES) }
+        if (file.mode >> shift) & rights == rights {
+            return Ok(());
+        }
+        if (rights & EXECUTE == 0 || file.mode & S_IFMT == S_IFDIR || file.mode & 0o111 != 0)
+            && self.capable(file, cap::DAC_OVERRIDE) {
+            return Ok(());
+        }
+        Err(EACCES)
     }
 }
 

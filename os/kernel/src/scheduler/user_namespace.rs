@@ -293,6 +293,23 @@ mod tests {
     }
 
     #[test]
+    fn inode_capabilities_follow_owner_maps_and_real_id_access_rules() {
+        let mut kernel = Kernel::new();
+        let mut ns = UserNamespace::child(0, 1000, false, false);
+        ns.maps[0].install(&IdMap::ROOT, &[extent(0, 1000, 2)]).unwrap();
+        ns.maps[1].install(&IdMap::ROOT, &[extent(0, 2000, 1)]).unwrap();
+        kernel.user_namespaces[1] = ns;
+        kernel.tasks[0].user_namespace = 1;
+        kernel.tasks[0].capabilities = Some(super::super::capability::Sets::NEW_NAMESPACE);
+        assert_eq!(kernel.file_caps(0, 1001, 2000, false), cap::FILE_CAPS);
+        assert_eq!(kernel.file_caps(0, 1001, 5000, false), 1 << cap::FOWNER);
+        assert_eq!(kernel.file_caps(0, 0, 2000, false), 0);
+        assert_eq!(kernel.file_caps(0, 1001, 2000, true), 0);
+        kernel.tasks[0].user_ids.real = 1000;
+        assert_eq!(kernel.file_caps(0, 1001, 2000, true), cap::FILE_CAPS);
+    }
+
+    #[test]
     fn only_mapped_root_can_restore_effective_capabilities_at_exec() {
         let mut kernel = Kernel::new();
         let task = &mut kernel.tasks[0];

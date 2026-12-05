@@ -200,6 +200,9 @@ pub const fn service<'a, D: BlockDevice>(
             dcpu32_os_abi::process_control::CALLER_MAY_EXEC_SETID, [tid, uid, gid, 0],
         ) == Ok(1))
         .with_translate_ids(dcpu32_user::process::caller_translate_ids)
+        .with_file_caps(|tid, uid, gid, real| dcpu32_user::process::control(
+            dcpu32_os_abi::process_control::CALLER_FILE_CAPS, [tid, uid, gid, real as u32],
+        ).unwrap_or(0))
         .with_identity_check(|tid, bit, groups, _| dcpu32_user::process::control(
             dcpu32_os_abi::process_control::CALLER_ID_CAPABLE, [tid, bit, groups as u32, 0],
         ) == Ok(1))

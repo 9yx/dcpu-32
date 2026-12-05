@@ -10,5 +10,7 @@ pub const CALLER_GLOBAL_CAPABLE: u32 = 0x10001;
 pub const CALLER_ID_CAPABLE: u32 = 0x10002;
 /// POSIX exec broker: both inode owners must map and no_new_privs must be clear.
 pub const CALLER_MAY_EXEC_SETID: u32 = 0x10003;
+/// POSIX broker: [tid, inode uid, inode gid, use real IDs]. Returns file capability bits.
+pub const CALLER_FILE_CAPS: u32 = 0x10004;
 pub const GET_SECCOMP: u32 = 21;
 pub const SET_SECCOMP: u32 = 22;

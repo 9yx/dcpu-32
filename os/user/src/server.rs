@@ -276,6 +276,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     terminal_pollers: u32,
     poll_clock: fn() -> Result<u64, u32>,
     translate_ids: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>,
+    file_caps: Option<crate::credentials::FileCaps>,
     identity_check: fn(u32, u32, bool, u32) -> bool,
     capability_check: fn(u32, u32, u32) -> bool,
     may_exec_setid: fn(u32, u32, u32) -> bool,
@@ -354,6 +355,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             terminal_pollers: 0,
             poll_clock: || Err(ENOSYS),
             translate_ids: |_, _, ids| Ok(ids),
+            file_caps: None,
             identity_check: |_, _, _, euid| euid == 0,
             capability_check: |_, _, euid| euid == 0,
             may_exec_setid: |_, _, _| true,
@@ -500,6 +502,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_translate_ids(mut self, translate: fn(u32, u32, [u32; 3]) -> Result<[u32; 3], u32>) -> Self {
         self.translate_ids = translate;
+        self
+    }
+
+    pub const fn with_file_caps(mut self, check: fn(u32, u32, u32, bool) -> u32) -> Self {
+        self.file_caps = Some(check);
         self
     }
 
@@ -690,6 +697,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | INOTIFY_ADD | FILE_USAGE | SOCKET_BIND | SOCKET_CONNECT => true,
             _ => false,
         };
+        self.processes[slot].credentials.file_authority = self.file_caps.map(|check| (caller, check));
         if resolve_path {
             self.capture_proc_links(caller, process_id);
         }

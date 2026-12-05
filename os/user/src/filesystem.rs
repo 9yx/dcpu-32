@@ -1334,7 +1334,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         if !matches!(kind, S_IFBLK | S_IFCHR) || mode & !(S_IFMT | 0o7777) != 0 {
             return Err(EINVAL);
         }
-        if !credentials.effective().privileged() {
+        if !credentials.privileged() {
             return Err(EPERM);
         }
         let (node, parent, directory, name) = found.parts();
@@ -1561,7 +1561,7 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
 
     fn change_entry(&mut self, credentials: &Credentials, parent: Node, entry: Option<Node>) -> Result<(), u32> {
         if parent.backing_mount() >= 2 { return Err(EROFS); }
-        if credentials.privileged() {
+        if credentials.effective().privileged() {
             return Ok(());
         }
         let file = entry.map(|node| self.access(node)).transpose()?;
