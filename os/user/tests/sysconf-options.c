@@ -1,4 +1,7 @@
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mqueue.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,6 +28,30 @@
 #if _POSIX_THREAD_PROCESS_SHARED != 202405L
 #error Missing Thread Process-Shared Synchronization option in unistd.h
 #endif
+#if _POSIX_SPAWN != 202405L || _POSIX_MESSAGE_PASSING != 202405L
+#error Missing Spawn or Message Passing option in unistd.h
+#endif
+
+static void check_message_priority(void) {
+    const char *name = "/feature-message-priority";
+    long limit = sysconf(_SC_MQ_PRIO_MAX);
+    if (limit < _POSIX_MQ_PRIO_MAX) _Exit(113);
+
+    struct mq_attr attributes = {.mq_maxmsg = 2, .mq_msgsize = 1};
+    mqd_t queue = mq_open(name, O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0600, &attributes);
+    if (queue < 0) _Exit(114);
+    if (mq_send(queue, "x", 1, (unsigned)limit) != -1 || errno != EINVAL ||
+        mq_send(queue, "l", 1, 0) ||
+        mq_send(queue, "h", 1, (unsigned)limit - 1)) _Exit(115);
+
+    char message;
+    unsigned priority;
+    if (mq_receive(queue, &message, 1, &priority) != 1 ||
+        message != 'h' || priority != (unsigned)limit - 1 ||
+        mq_receive(queue, &message, 1, &priority) != 1 ||
+        message != 'l' || priority != 0 ||
+        mq_close(queue) || mq_unlink(name)) _Exit(116);
+}
 
 static void check_process_shared(void) {
     const char *name = "/feature-process-shared";
@@ -107,7 +134,9 @@ void _start(void) {
         sysconf(_SC_THREAD_CPUTIME) != _POSIX_THREAD_CPUTIME ||
         sysconf(_SC_THREAD_PROCESS_SHARED) != _POSIX_THREAD_PROCESS_SHARED ||
         sysconf(_SC_JOB_CONTROL) != _POSIX_JOB_CONTROL ||
-        sysconf(_SC_SAVED_IDS) != _POSIX_SAVED_IDS) _Exit(91);
+        sysconf(_SC_SAVED_IDS) != _POSIX_SAVED_IDS ||
+        sysconf(_SC_SPAWN) != _POSIX_SPAWN ||
+        sysconf(_SC_MESSAGE_PASSING) != _POSIX_MESSAGE_PASSING) _Exit(91);
 
     struct timespec now;
     uid_t r, e, s;
@@ -122,6 +151,7 @@ void _start(void) {
         _Exit(95);
     check_advisory_info();
     check_process_shared();
+    check_message_priority();
     write(1, "sysconf-options ok\n", 19);
     _Exit(0);
 }

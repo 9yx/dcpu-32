@@ -1415,6 +1415,8 @@ In C, include `<unistd.h>` and call `sysconf(_SC_OPEN_MAX)`. In Rust, use `dcpu3
 
 `_SC_ARG_MAX` returns 5128 bytes according to the accounting rules in the section [Program replacement](#замена-программы). `_SC_CHILD_MAX` returns 25. On `fork` the kernel counts processes with the same real UID, including the parent and children whose status is still awaiting `waitpid`. System services occupy slots in the shared table of 32 tasks. Reaching the limit when creating a process yields `EAGAIN`. The requests `_SC_VERSION` and `_SC_XOPEN_VERSION` currently return `-1`. [Guest argument check](src/bin/exec-search-probe.rs) · [Guest descriptor check](src/bin/file-probe.rs) · [POSIX limits.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/limits.h.html)
 
+`sysconf(_SC_SPAWN)` and `sysconf(_SC_MESSAGE_PASSING)` return `202405`. `sysconf(_SC_MQ_PRIO_MAX)` returns 32, so valid message priorities range from 0 to 31. The same values are available through `getconf`.
+
 `dcpu32_user::config::confstr(CS_PATH)` returns `/bin:/usr/bin`, the same path is used when searching for a program via `execvp` and `posix_spawnp` without a specified `PATH`. The C call `confstr(_CS_PATH, NULL, 0)` returns the length including the terminating NUL. With a short buffer, the result is truncated and terminated with NUL, while the returned length remains full. Compilation flag selectors that are not yet in the guest profile return 0 while preserving `errno`. An unknown selector yields `EINVAL`. [C declarations](include/unistd.h) · [POSIX confstr](https://pubs.opengroup.org/onlinepubs/9799919799/functions/confstr.html)
 
 <a id="ограничения-пути-и-дескриптора"></a>

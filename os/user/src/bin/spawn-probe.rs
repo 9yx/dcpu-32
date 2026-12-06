@@ -80,6 +80,7 @@ fn check_status(child: i32, status: i32) {
 }
 
 fn parent() {
+    assert_eq!(os::config::sysconf(os::config::SC_SPAWN), Ok(Some(202405)));
     let handler = Some(unexpected_fork_handler as unsafe extern "C" fn());
     assert_eq!(unsafe { os::ffi::pthread_atfork(handler, handler, handler) }, 0);
     let mut actions = FileActions::new();

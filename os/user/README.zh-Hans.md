@@ -1523,6 +1523,8 @@ C 中的 `getrlimit(RLIMIT_NOFILE, &limit)` 和 `setrlimit(RLIMIT_NOFILE, &limit
 
 `_SC_ARG_MAX` 根据 [Program replacement](#замена-программы) 一节中的核算规则返回 5128 字节。`_SC_CHILD_MAX` 返回 25。在 `fork` 上，内核统计具有相同真实 UID 的进程，包括父进程和状态仍在等待 `waitpid` 的子进程。系统服务占用 32 任务的共享表中的槽位。创建进程时达到限制会产生 `EAGAIN`。请求 `_SC_VERSION` 和 `_SC_XOPEN_VERSION` 当前返回 `-1`。[Guest argument check](src/bin/exec-search-probe.rs) · [Guest descriptor check](src/bin/file-probe.rs) · [POSIX limits.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/limits.h.html)
 
+`sysconf(_SC_SPAWN)` 和 `sysconf(_SC_MESSAGE_PASSING)` 返回 `202405`。`sysconf(_SC_MQ_PRIO_MAX)` 返回 32，因此消息优先级范围为 0 到 31。`getconf` 也可以查询这些值。
+
 `dcpu32_user::config::confstr(CS_PATH)` 返回 `/bin:/usr/bin`，在通过 `execvp` 和 `posix_spawnp` 搜索程序且未指定 `PATH` 时使用同一路径。C 调用 `confstr(_CS_PATH, NULL, 0)` 返回包含终止 NUL 的长度。若缓冲区过短，结果被截断并以 NUL 终止，而返回的长度仍为完整长度。尚未加入客户机配置文件的编译标志选择器返回 0，同时保留 `errno`。未知选择器产生 `EINVAL`。[C 声明](include/unistd.h) · [POSIX confstr](https://pubs.opengroup.org/onlinepubs/9799919799/functions/confstr.html)
 
 <a id="ограничения-пути-и-дескриптора"></a>

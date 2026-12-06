@@ -53,6 +53,8 @@ pub const SC_IOV_MAX: i32 = 33;
 pub const SC_JOB_CONTROL: i32 = 35;
 pub const SC_MEMLOCK: i32 = 39;
 pub const SC_MEMLOCK_RANGE: i32 = 40;
+pub const SC_MESSAGE_PASSING: i32 = 42;
+pub const SC_MQ_PRIO_MAX: i32 = 45;
 pub const SC_LOGIN_NAME_MAX: i32 = 37;
 pub const SC_MONOTONIC_CLOCK: i32 = 43;
 pub const SC_NGROUPS_MAX: i32 = 46;
@@ -71,6 +73,7 @@ pub const SC_SEM_NSEMS_MAX: i32 = 61;
 pub const SC_SEM_VALUE_MAX: i32 = 62;
 pub const SC_SHARED_MEMORY_OBJECTS: i32 = 64;
 pub const SC_SIGQUEUE_MAX: i32 = 66;
+pub const SC_SPAWN: i32 = 67;
 pub const SC_SPIN_LOCKS: i32 = 68;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
@@ -121,7 +124,8 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         | SC_THREAD_CPUTIME | SC_THREAD_PROCESS_SHARED | SC_DEVICE_CONTROL
         | SC_THREAD_PRIO_INHERIT | SC_THREAD_ROBUST_PRIO_INHERIT
         | SC_THREAD_PRIO_PROTECT | SC_THREAD_ROBUST_PRIO_PROTECT | SC_ADVISORY_INFO
-        | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF => 202405,
+        | SC_ASYNCHRONOUS_IO | SC_2_LOCALEDEF | SC_MESSAGE_PASSING | SC_SPAWN => 202405,
+        SC_MQ_PRIO_MAX => crate::named_message_queue::PRIORITY_MAX as usize,
         SC_NGROUPS_MAX => NGROUPS_MAX,
         SC_NSIG => SIGNALS + 1,
         #[cfg(target_arch = "dcpu32")]
@@ -160,6 +164,8 @@ mod tests {
             (b"POSIX2_LOCALEDEF", SC_2_LOCALEDEF),
             (b"_POSIX_ADVISORY_INFO", SC_ADVISORY_INFO),
             (b"_POSIX_ASYNCHRONOUS_IO", SC_ASYNCHRONOUS_IO),
+            (b"_POSIX_MESSAGE_PASSING", SC_MESSAGE_PASSING),
+            (b"_POSIX_SPAWN", SC_SPAWN),
             (b"_POSIX_THREAD_PRIORITY_SCHEDULING", SC_THREAD_PRIORITY_SCHEDULING),
             (b"_POSIX_THREAD_CPUTIME", SC_THREAD_CPUTIME),
             (b"_POSIX_THREAD_PROCESS_SHARED", SC_THREAD_PROCESS_SHARED),
@@ -172,6 +178,8 @@ mod tests {
         assert_eq!(sysconf(SC_AIO_MAX), Ok(Some(crate::aio::LIST_MAX as i32)));
         assert_eq!(sysconf(SC_AIO_LISTIO_MAX), sysconf(SC_AIO_MAX));
         assert_eq!(sysconf(SC_AIO_PRIO_DELTA_MAX), Ok(Some(0)));
+        assert_eq!(sysconf_selector(b"MQ_PRIO_MAX"), Some(SC_MQ_PRIO_MAX));
+        assert_eq!(sysconf(SC_MQ_PRIO_MAX), Ok(Some(crate::named_message_queue::PRIORITY_MAX as i32)));
         assert_eq!(pathconf_selector(b"_POSIX_ASYNC_IO"), Some(PC_ASYNC_IO));
         assert_eq!(sysconf_selector(b"_XOPEN_VERSION"), Some(SC_XOPEN_VERSION));
         assert_eq!(sysconf_selector(b"_XOPEN_CRYPT"), Some(SC_XOPEN_CRYPT));
@@ -229,6 +237,8 @@ mod tests {
             ("JOB_CONTROL", SC_JOB_CONTROL),
             ("MEMLOCK", SC_MEMLOCK),
             ("MEMLOCK_RANGE", SC_MEMLOCK_RANGE),
+            ("MESSAGE_PASSING", SC_MESSAGE_PASSING),
+            ("MQ_PRIO_MAX", SC_MQ_PRIO_MAX),
             ("LOGIN_NAME_MAX", SC_LOGIN_NAME_MAX),
             ("MONOTONIC_CLOCK", SC_MONOTONIC_CLOCK),
             ("NGROUPS_MAX", SC_NGROUPS_MAX),
@@ -243,6 +253,7 @@ mod tests {
             ("SAVED_IDS", SC_SAVED_IDS),
             ("SHARED_MEMORY_OBJECTS", SC_SHARED_MEMORY_OBJECTS),
             ("SIGQUEUE_MAX", SC_SIGQUEUE_MAX),
+            ("SPAWN", SC_SPAWN),
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
             ("THREAD_CPUTIME", SC_THREAD_CPUTIME),

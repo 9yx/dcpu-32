@@ -1523,6 +1523,8 @@ Cの`getrlimit(RLIMIT_NOFILE, &limit)`と`setrlimit(RLIMIT_NOFILE, &limit)`は`<
 
 `_SC_ARG_MAX`は、セクション[プログラム置換](#замена-программы)の会計規則に従って5128バイトを返します。`_SC_CHILD_MAX`は25を返します。`fork`では、カーネルは同じ実UIDを持つプロセスを数えます。これには、ステータスがまだ`waitpid`を待っている親と子も含まれます。システムサービスは32タスクの共有テーブルのスロットを占有します。プロセス作成時に制限に達すると`EAGAIN`を返します。リクエスト`_SC_VERSION`と`_SC_XOPEN_VERSION`は現在`-1`を返します。[ゲスト引数チェック](src/bin/exec-search-probe.rs) · [ゲストディスクリプタチェック](src/bin/file-probe.rs) · [POSIX limits.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/limits.h.html)
 
+`sysconf(_SC_SPAWN)` と `sysconf(_SC_MESSAGE_PASSING)` は `202405` を返します。`sysconf(_SC_MQ_PRIO_MAX)` は 32 を返し、メッセージ優先度は 0 から 31 までです。`getconf` でも同じ値を取得できます。
+
 `dcpu32_user::config::confstr(CS_PATH)`は`/bin:/usr/bin`を返し、同じパスは`PATH`を指定せずに`execvp`と`posix_spawnp`を介してプログラムを検索する際に使用されます。C呼び出し`confstr(_CS_PATH, NULL, 0)`は終端NULを含む長さを返します。バッファが短い場合、結果は切り詰められてNULで終端されますが、返される長さは完全なままです。ゲストプロファイルにまだないコンパイルフラグセレクタは、`errno`を保持しつつ0を返します。未知のセレクタは`EINVAL`を返します。[C宣言](include/unistd.h) · [POSIX confstr](https://pubs.opengroup.org/onlinepubs/9799919799/functions/confstr.html)
 
 <a id="ограничения-пути-и-дескриптора"></a>
