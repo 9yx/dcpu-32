@@ -313,7 +313,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `pr -2 -h report file` はヘッダと 2 列でテキストをページ分割する。`-a` は列を左から右へ埋め、`-m` はファイルを行単位でマージし、`-n` は行に番号を付け、`-t` はヘッダとページ余白を削除する。ユーティリティは 1 ページをメモリに保持する。ヘッダの日付はファイルの変更時刻から取得され、stdin とマージの場合はゲストの現在時刻が使用される。ヘッダの日時は `LC_TIME` と `TZ` に従う。テキスト幅は C ロケール向けに計算される。`-p` は各ページの前に `/dev/tty` を介して Enter を待つ。[エントリポイント](src/bin/pr.rs) · [ページレイアウト](src/bin/pr/layout.rs) · [ゲストチェック](../tests/pr.py) · [POSIX.1-2024 pr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pr.html)
 
-`cal 9 1752` は 2 から 14 9 月への移行を伴う 9 月を表示する。`cal 1752` は 12 か月すべてを出力し、`cal` はオペランドなしでゲストクロックと `TZ` によって現在の月を選択する。範囲は 1 から 9999 までの年である。月名と曜日名は C ロケールを使用する。[エントリポイント](src/bin/cal.rs) · [カレンダーレイアウト](src/bin/cal/layout.rs) · [ゲストチェック](../tests/cal.py) · [POSIX.1-2024 cal](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cal.html)
+`cal 9 1752` は 2 から 14 9 月への移行を伴う 9 月を表示する。`cal 1752` は 12 か月すべてを出力し、`cal` はオペランドなしでゲストクロックと `TZ` によって現在の月を選択する。範囲は 1 から 9999 までの年である。月名と曜日名は `LC_TIME` に従い、画面上の列幅で揃える。[エントリポイント](src/bin/cal.rs) · [カレンダーレイアウト](src/bin/cal/layout.rs) · [ゲストチェック](../tests/cal.py) · [POSIX.1-2024 cal](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cal.html)
 
 `nl -b 'p^root:' /etc/passwd` は BRE に一致する行に番号を付ける。論理ページのヘッダ、本文、フッタに対して、規則は別々に設定される。番号付けは 1 ページのセクション間で継続し、次のページに移るとリセットされる。`-p` は連続番号付けを保持する。番号のない行にはプレフィックスがない。`-d` の区切り文字と `-l` でまとめる空白行は `LC_CTYPE` に従う。BRE の文字クラスと照合要素には、それぞれ `LC_CTYPE` と `LC_COLLATE` を使用する。[エントリポイント](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 

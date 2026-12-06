@@ -16,6 +16,13 @@ cal 1 1
 cal 12 9999
 cal -- 83
 cal 1752
+LC_TIME=ru_RU.UTF-8 cal 1 2024
+LC_TIME=ru_RU.UTF-8 cal 2024
+LC_ALL=C LC_TIME=ru_RU.UTF-8 cal 1 2024
+localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null || exit 98
+LOCPATH=/tmp LC_TIME=timefmt cal 1 2024
+localedef -i /wide-time.src -f UTF-8 /tmp/widetime >/dev/null || exit 97
+LOCPATH=/tmp LC_TIME=widetime cal 1 2024
 date -u 010100002024 >/dev/null || exit 99
 TZ=UTC0 cal
 TZ=EST5 cal
@@ -26,6 +33,9 @@ cal 1 2024 2; printf 'extra-operand:%s\n' "$?"
 """
 
 WEEK = "Su Mo Tu We Th Fr Sa"
+RUSSIAN_WEEK = "вс пн вт ср чт пт сб"
+RUSSIAN_MONTHS = ("", "январь", "февраль", "март", "апрель", "май", "июнь",
+                  "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
 
 
 def centered(text, width):
@@ -57,16 +67,16 @@ def grid(year, month):
     return [row for row in rows if row]
 
 
-def month_view(year, month):
-    return [centered(f"{month_name[month]} {year}", 20), WEEK, *grid(year, month)]
+def month_view(year, month, names=month_name, week=WEEK):
+    return [centered(f"{names[month]} {year}", 20), week, *grid(year, month)]
 
 
-def year_view(year):
+def year_view(year, names=month_name, weekdays=WEEK):
     rows = [centered(str(year), 64)]
     for first in range(1, 13, 3):
         months = range(first, first + 3)
-        rows.extend(("", "  ".join(centered(month_name[m], 20).ljust(20) for m in months).rstrip(),
-                     "  ".join([WEEK] * 3)))
+        rows.extend(("", "  ".join(centered(names[m], 20).ljust(20) for m in months).rstrip(),
+                     "  ".join([weekdays] * 3)))
         grids = [grid(year, month) for month in months]
         for week in range(max(map(len, grids))):
             rows.append("  ".join((days[week] if week < len(days) else "").ljust(20) for days in grids).rstrip())
@@ -76,11 +86,16 @@ def year_view(year):
 expected = ["$ sh /checks"]
 for year, month in [(1752, 9), (1700, 2), (1900, 2), (2000, 2), (1, 1), (9999, 12)]:
     expected += month_view(year, month)
-expected += year_view(83) + year_view(1752) + month_view(2024, 1) + month_view(2023, 12)
+expected += year_view(83) + year_view(1752)
+russian_month = month_view(2024, 1, RUSSIAN_MONTHS, RUSSIAN_WEEK)
+expected += russian_month + year_view(2024, RUSSIAN_MONTHS, RUSSIAN_WEEK) + month_view(2024, 1)
+expected_bytes = ("\n".join(expected) + "\n").encode() + ("\n".join(russian_month) + "\n").encode("cp1251")
+expected = month_view(2024, 1, week="月 Mo Tu We Th Fr Sa")
+expected += month_view(2024, 1) + month_view(2023, 12)
 for label in ("invalid-month", "invalid-year", "invalid-decimal", "extra-operand"):
     expected += ["cal: usage: cal [[month] year]", f"{label}:2"]
 expected += ["$ exit", "console: stopped", ""]
-expected = "\n".join(expected).encode()
+expected = expected_bytes + "\n".join(expected).encode()
 
 
 def add(archive, name, data, mode=0o644):
@@ -96,8 +111,11 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "cal", "date", "printf"):
+        for name in ("sh", "cal", "date", "printf", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
+        add(archive, "russian-time.src", b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n')
+        add(archive, "wide-time.src", ('LC_TIME\nabday "月曜";"Mon";"Tue";"Wed";"Thu";"Fri";"Sat"\n'
+                                      'END LC_TIME\n').encode())
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
@@ -108,7 +126,8 @@ with TemporaryDirectory() as directory:
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
         if result.stdout != expected:
             from difflib import unified_diff
-            diff = "".join(unified_diff(expected.decode().splitlines(True), result.stdout.decode().splitlines(True)))
+            diff = "".join(unified_diff(expected.decode(errors="backslashreplace").splitlines(True),
+                                        result.stdout.decode(errors="backslashreplace").splitlines(True)))
             raise AssertionError((image, diff))
 
-print("XSI cal passed calendar reform, leap years, year bounds and TZ in both profiles")
+print("XSI cal passed calendar reform, leap years, year bounds, LC_TIME and TZ in both profiles")

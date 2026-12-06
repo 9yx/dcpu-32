@@ -1,16 +1,27 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 #[path = "cal/layout.rs"]
 mod layout;
+#[path = "common/time_locale.rs"]
+mod time_locale;
+#[path = "common/lines.rs"]
+#[allow(dead_code)]
+mod lines;
 
-use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::{
     calendar::{CivilTime, TimeZone},
+    ffi::select_environment_ctype,
     time::{CLOCK_REALTIME, clock_gettime},
 };
 
 dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();
@@ -45,12 +56,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some(year @ 1..=9999) = year else { return usage(); };
     let mut buffer = [0; 20];
     let digits = number(year as u64, &mut buffer);
-    let output = |bytes: &[u8]| write_all(1, bytes);
+    let locale = time_locale::from_environment(start);
+    let _ = unsafe { select_environment_ctype() };
+    let mut output_buffer = lines::BufferedOutput::new(1);
+    let output = |bytes: &[u8]| output_buffer.append(bytes);
     let result = match month {
-        Some(month) => layout::month(year, month, digits, output),
-        None => layout::year(year, digits, output),
+        Some(month) => layout::month(year, month, digits, locale, output),
+        None => layout::year(year, digits, locale, output),
     };
-    if result.is_err() {
+    if result.and_then(|()| output_buffer.flush()).is_err() {
         diagnostic(b"cal", b"", b"cannot write calendar");
         return 1;
     }

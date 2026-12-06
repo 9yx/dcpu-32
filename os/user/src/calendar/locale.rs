@@ -47,6 +47,11 @@ pub struct TimeLocale {
 }
 
 impl TimeLocale {
+    /// Decode the first character of a calendar string using its stored encoding.
+    pub fn decode(&self, bytes: &[u8]) -> Option<(char, usize)> {
+        LocaleCodeset::for_charmap(self.charmap).decode_first(bytes)
+    }
+
     pub(crate) fn from_fields(fields: crate::locale_data::TimeFields<'static>) -> Self {
         Self {
             charmap: Charmap::Utf8, unicode: None,

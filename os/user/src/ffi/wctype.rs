@@ -236,6 +236,11 @@ pub unsafe extern "C" fn towctrans_l(wc: Wint, desc: Wctrans, locale: *mut Local
     transform(wc, desc, unsafe { ctype_for(locale) })
 }
 
+/// Unicode column width when the active LC_CTYPE cannot represent a character.
+pub fn unicode_columns(ch: char) -> Option<usize> {
+    usize::try_from(width(ch as u32, true)).ok()
+}
+
 pub(super) fn width(wc: Wint, utf8: bool) -> c_int {
     if wc == 0 {
         return 0;

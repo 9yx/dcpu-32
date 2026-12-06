@@ -1,46 +1,49 @@
 //! Month grids for the civil calendar specified by XSI for cal.
-use dcpu32_user::calendar::{MONTHS, days_from_civil, month_length};
+use dcpu32_user::{
+    calendar::{TimeLocale, days_from_civil, month_length},
+    ffi::{unicode_columns, wcwidth},
+};
 
 const WIDTH: usize = 20;
 const GUTTER: usize = 2;
 const YEAR_WIDTH: usize = 3 * WIDTH + 2 * GUTTER;
-const WEEKDAYS: &[u8] = b"Su Mo Tu We Th Fr Sa";
+const SPACES: &[u8; YEAR_WIDTH] = &[b' '; YEAR_WIDTH];
 const TRANSITION_YEAR: i64 = 1752;
 
 type Output<R> = core::result::Result<(), R>;
 
 pub(super) fn month<R>(
-    year: i64, month: i64, digits: &[u8], mut write: impl FnMut(&[u8]) -> Output<R>,
+    year: i64, month: i64, digits: &[u8], locale: &TimeLocale, mut write: impl FnMut(&[u8]) -> Output<R>,
 ) -> Output<R> {
-    let name = MONTHS[(month - 1) as usize].to_bytes();
-    let mut title = [b' '; WIDTH];
-    let start = (WIDTH - name.len() - 1 - digits.len()) / 2;
-    title[start..start + name.len()].copy_from_slice(name);
-    let date = start + name.len() + 1;
-    title[date..date + digits.len()].copy_from_slice(digits);
-    line(&title, &mut write)?;
-    line(WEEKDAYS, &mut write)?;
+    let (name, width) = fit(locale, locale.standalone_months[(month - 1) as usize].to_bytes(),
+                            WIDTH - digits.len() - 1);
+    write(&SPACES[..(WIDTH - width - digits.len() - 1) / 2])?;
+    write(name)?;
+    write(b" ")?;
+    write(digits)?;
+    write(b"\n")?;
+    weekdays(locale, 1, &mut write)?;
     weeks(&[Grid::new(year, month)], &mut write)
 }
 
 pub(super) fn year<R>(
-    year: i64, digits: &[u8], mut write: impl FnMut(&[u8]) -> Output<R>,
+    year: i64, digits: &[u8], locale: &TimeLocale, mut write: impl FnMut(&[u8]) -> Output<R>,
 ) -> Output<R> {
-    let mut title = [b' '; YEAR_WIDTH];
-    center(&mut title, digits);
-    line(&title, &mut write)?;
-    for first in [1, 4, 7, 10] {
+    write(&SPACES[..(YEAR_WIDTH - digits.len()) / 2])?;
+    write(digits)?;
+    write(b"\n")?;
+    for (quarter, months) in locale.standalone_months.chunks_exact(3).enumerate() {
         write(b"\n")?;
-        let mut labels = [b' '; YEAR_WIDTH];
-        for (index, column) in labels.chunks_mut(WIDTH + GUTTER).enumerate() {
-            center(&mut column[..WIDTH], MONTHS[first - 1 + index].to_bytes());
+        for (index, month) in months.iter().enumerate() {
+            let (name, width) = fit(locale, month.to_bytes(), WIDTH);
+            let left = (WIDTH - width) / 2;
+            write(&SPACES[..left])?;
+            write(name)?;
+            if index < 2 { write(&SPACES[..WIDTH + GUTTER - width - left])?; }
         }
-        line(&labels, &mut write)?;
-        for column in labels.chunks_mut(WIDTH + GUTTER) {
-            column[..WIDTH].copy_from_slice(WEEKDAYS);
-        }
-        line(&labels, &mut write)?;
-        let first = first as i64;
+        write(b"\n")?;
+        weekdays(locale, 3, &mut write)?;
+        let first = quarter as i64 * 3 + 1;
         let grids = [Grid::new(year, first), Grid::new(year, first + 1), Grid::new(year, first + 2)];
         weeks(&grids, &mut write)?;
     }
@@ -82,9 +85,29 @@ fn julian_ordinal(year: i64, month: i64, day: i64) -> i64 {
     days_from_civil(year, month, day) + prior / 100 - prior / 400
 }
 
-fn center(field: &mut [u8], text: &[u8]) {
-    let start = (field.len() - text.len()) / 2;
-    field[start..start + text.len()].copy_from_slice(text);
+fn fit<'a>(locale: &TimeLocale, text: &'a [u8], limit: usize) -> (&'a [u8], usize) {
+    let mut end = 0;
+    let mut columns = 0;
+    while let Some((ch, bytes)) = locale.decode(&text[end..]) {
+        if ch.is_control() { break; }
+        let Some(width) = usize::try_from(wcwidth(ch as i32)).ok().or_else(|| unicode_columns(ch)) else { break; };
+        if columns + width > limit { break; }
+        columns += width;
+        end += bytes;
+    }
+    (&text[..end], columns)
+}
+
+fn weekdays<R>(locale: &TimeLocale, months: usize, write: &mut impl FnMut(&[u8]) -> Output<R>) -> Output<R> {
+    let labels = locale.short_weekdays.map(|day| fit(locale, day.to_bytes(), 2));
+    for month in 0..months {
+        if month != 0 { write(&SPACES[..GUTTER])?; }
+        for (index, (name, columns)) in labels.iter().enumerate() {
+            write(&SPACES[..2 - columns + usize::from(index != 0)])?;
+            write(name)?;
+        }
+    }
+    write(b"\n")
 }
 
 fn weeks<R>(grids: &[Grid], write: &mut impl FnMut(&[u8]) -> Output<R>) -> Output<R> {
