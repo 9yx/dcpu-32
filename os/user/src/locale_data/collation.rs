@@ -630,6 +630,63 @@ impl<'a> CollationRecord<'a> {
         self.rank(left, 0).eq(self.rank(right, 0))
     }
 
+    /// Count subset members preceding a character, breaking collation ties
+    /// by scalar value. Returns None if implicit weights need a general scan.
+    pub fn character_rank_in(
+        self, value: char, count_below: impl Fn(u32) -> usize, includes: impl Fn(char) -> bool,
+    ) -> Option<usize> {
+        let value = value as u32;
+        if self.flags.is_empty() {
+            return Some(count_below(value));
+        }
+        if !self.ranges.is_empty() {
+            return None;
+        }
+
+        // The default weights are either constant or increase with the scalar.
+        // Count that prefix in one step, then correct for explicit table entries.
+        let is_utf8 = self.weight_codeset.name() == b"UTF-8";
+        let offset = if is_utf8 { 0 } else { 256 };
+        let precedes = |scalar: u32, ordinal: u32| {
+            (0..self.flags.len()).find_map(|level| {
+                let raw = weight(&self.undefined[level * 2..]);
+                let left = core::iter::once(self.dynamic_weights(raw, ordinal));
+                let right = core::iter::once(self.rank(value, level));
+                let flags = self.flags[level];
+                let expanded = !self.expansions.is_empty();
+                let order = positioned(left, flags, expanded).cmp(positioned(right, flags, expanded));
+                (!order.is_eq()).then_some(order)
+            }).unwrap_or_else(|| scalar.cmp(&value)).is_lt()
+        };
+        let mut low = 0;
+        let mut high = char::MAX as u32 + 1;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if precedes(mid, mid + offset) { low = mid + 1; } else { high = mid; }
+        }
+        let mut rank = count_below(low);
+        if !is_utf8 {
+            // The encodable members of a single-byte collation use byte
+            // ordinals before the fallback ordinals of all other scalars.
+            for byte in 0..=u8::MAX {
+                let Some(ch) = self.weight_codeset.charmap().decode_byte(byte).filter(|&ch| includes(ch)) else { continue; };
+                let encoded = u32::from(byte);
+                if encoded_ordinal(self.weight_codeset, ch) == Some(encoded) {
+                    let scalar = ch as u32;
+                    rank = rank + usize::from(precedes(scalar, encoded)) - usize::from(scalar < low);
+                }
+            }
+        }
+        for row in self.entries.chunks_exact(4 + self.flags.len() * 2) {
+            let explicit = scalar(row);
+            let Some(ch) = char::from_u32(explicit).filter(|&ch| includes(ch)) else { continue; };
+            let implicit = encoded_ordinal(self.weight_codeset, ch).unwrap_or(explicit + offset);
+            let actual = self.compare_wide(&[ch as i32], &[value as i32]).then(explicit.cmp(&value)).is_lt();
+            rank = rank + usize::from(actual) - usize::from(precedes(explicit, implicit));
+        }
+        Some(rank)
+    }
+
     fn key<I: DoubleEndedIterator<Item = u32> + Clone, T: From<u8>>(
         self, input: I, output: &mut [MaybeUninit<T>],
     ) -> usize {

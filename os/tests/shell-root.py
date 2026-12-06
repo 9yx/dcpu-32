@@ -268,7 +268,7 @@ tr_utf8_filter_cases = (
     ("printf 'éêë\\n'|LC_ALL=C.UTF-8 tr -d ê".encode(), "éë\n".encode()),
     ("printf 'éééXéé\\n'|LC_ALL=C.UTF-8 tr -s '\\303\\251'".encode(), "éXé\n".encode()),
     ("printf 'ЖéЖЖ\\n'|LC_ALL=C.UTF-8 tr -ds é '[:alpha:]'".encode(), "Ж\n".encode()),
-    ("printf 'éêé'|LC_ALL=C.UTF-8 tr -Cd é;echo".encode(), "éé\n".encode()),
+    ("printf 'éêé'|LC_ALL=C.UTF-8 tr -Cd é '[:ignored:]';echo".encode(), "éé\n".encode()),
 )
 tr_utf8_boundary_cases = (
     ("printf '%4095s%s' '' éé|LC_ALL=C.UTF-8 tr -s é|wc -c".encode(), b"4097\n"),
@@ -290,6 +290,15 @@ tr_utf8_translation_boundary = (
 tr_utf8_translation_empty = (
     (rb"printf 'LC_CTYPE\ncharclass Empty\nEND LC_CTYPE\n'|localedef -f UTF-8 /tmp/t >/dev/null", b""),
     ("printf 'éé\\n'|LOCPATH=/tmp LC_CTYPE=t tr -s '[:Empty:]' '[é*]'".encode(), "éé\n".encode()),
+)
+tr_utf8_complement_cases = (
+    ("printf 'abé😀!'|LC_ALL=C.UTF-8 tr -Cs '\\000-\\140' '12[💡*]';echo".encode(), "12💡!\n".encode()),
+    (rb"printf '\364\217\277\277'|LC_ALL=C.UTF-8 tr -C x '[a*]Z';echo", b"Z\n"),
+    ("printf é|LC_ALL=C.UTF-8@unicode tr -C x '12[3*]';echo".encode(), b"3\n"),
+)
+tr_utf8_complement_collation = (
+    (rb"printf 'LC_COLLATE\norder_start\n<b>\n<a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n'|localedef -f ASCII /tmp/t >/dev/null", b""),
+    ("printf 'abéx'|LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_COLLATE=t tr -C x '12[3*]';echo".encode(), b"213x\n"),
 )
 
 od_cases = (
@@ -463,6 +472,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(tr_utf8_equivalence_cases),
                                command_session(tr_utf8_translation_cases), command_session(tr_utf8_translation_boundary),
                                command_session(tr_utf8_translation_empty),
+                               command_session(tr_utf8_complement_cases), command_session(tr_utf8_complement_collation),
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),

@@ -12,11 +12,11 @@ mod lines;
 use dcpu32_programs::{
     io::diagnostic,
     startup::Startup,
-    tr::{CharacterFilter, Options, Translator},
+    tr::{CharacterFilter, CharacterOrder, Options, Translator},
 };
 use dcpu32_user::{
     EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, locale_pattern_class, select_environment_ctype,
-                 tolower, towlower, toupper, towupper, WEOF}, read,
+                 tolower, towlower, toupper, towupper, CollationProfile, WEOF}, read,
 };
 use lines::BufferedOutput;
 
@@ -47,12 +47,30 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(first), second, None) = (args.next(), args.next(), args.next()) else {
         return usage();
     };
-    if __dcpu_mb_cur_max() > 1
-        && (!options.complement || character_complement && (options.delete || second.is_none()))
-    {
-        let profile = collation::profile_from_environment(start).pattern_record();
+    let second = if options.complement && options.delete && !options.squeeze { None } else { second };
+    if __dcpu_mb_cur_max() > 1 && (!options.complement || character_complement) {
+        let profile = collation::profile_from_environment(start);
+        let order_profile = if options.complement && !options.delete && second.is_some() {
+            profile
+        } else {
+            &CollationProfile::Byte
+        };
+        let unicode = match order_profile {
+            CollationProfile::Unicode(order, _) => Some(collation::unicode_collator(*order)),
+            _ => None,
+        };
+        let compare = |left: char, right: char| {
+            unicode.as_ref().unwrap().compare(left.encode_utf8(&mut [0; 4]).as_bytes(),
+                                              right.encode_utf8(&mut [0; 4]).as_bytes())
+        };
+        let order = match order_profile {
+            CollationProfile::Byte => CharacterOrder::Scalar,
+            CollationProfile::Installed(record) => CharacterOrder::Installed(*record),
+            CollationProfile::Unicode(..) => CharacterOrder::Locale(&compare),
+        };
         let case_map = |ch, upper| char::from_u32(if upper { towupper(ch as u32) } else { towlower(ch as u32) }).unwrap_or(ch);
-        let Ok(mut filter) = CharacterFilter::new(options, first, second, locale_pattern_class, profile, case_map) else {
+        let Ok(mut filter) = CharacterFilter::new(options, first, second, locale_pattern_class,
+                                                  profile.pattern_record(), order, case_map) else {
             return usage();
         };
         return stream(|bytes, end, output| filter.apply(bytes, end, |part| output.append(part)));

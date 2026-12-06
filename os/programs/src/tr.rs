@@ -5,6 +5,7 @@ mod character_filter;
 mod character_translation;
 
 pub use character_filter::CharacterFilter;
+pub use character_translation::CharacterOrder;
 
 use dcpu32_user::pattern::{ClassLookup, portable_class};
 use operand::{Array, Case, Role};

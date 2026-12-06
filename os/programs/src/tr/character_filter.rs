@@ -5,21 +5,23 @@ extern crate alloc;
 use alloc::vec::Vec;
 use dcpu32_user::{locale_data::collation::CollationRecord, pattern::ClassLookup};
 
-use super::{Invalid, Options, character_translation::Translation, operand::{Case, Part, Role, parts, take_utf8}};
+use super::{CharacterOrder, Invalid, Options, character_translation::Translation, operand::{Case, Part, Role, parts, take_utf8}};
 
-pub struct CharacterFilter {
+pub struct CharacterFilter<'a> {
     options: Options,
     first: Vec<Part>,
     second: Vec<Part>,
     collation: Option<CollationRecord<'static>>,
+    order: CharacterOrder<'a>,
     translation: Option<Translation>,
     previous: Option<char>,
 }
 
-impl CharacterFilter {
+impl<'a> CharacterFilter<'a> {
     pub fn new(
         options: Options, first: &[u8], second: Option<&[u8]>, classes: ClassLookup,
         collation: Option<CollationRecord<'static>>,
+        order: CharacterOrder<'a>,
         case_map: fn(char, bool) -> char,
     ) -> Result<Self, Invalid> {
         if !options.valid(second.is_some()) {
@@ -29,7 +31,7 @@ impl CharacterFilter {
         let role = if options.delete { Role::Squeeze } else { Role::Translation };
         let mut second = collect(second.unwrap_or_default(), role, classes)?;
         let translation = if !options.delete && !second.is_empty() {
-            Some(Translation::new(&first, &second, collation, case_map)?)
+            Some(Translation::new(&first, &second, collation, case_map, options.complement)?)
         } else {
             None
         };
@@ -45,7 +47,7 @@ impl CharacterFilter {
                 second.remove(position);
             }
         }
-        Ok(Self { options, first, second, collation, translation, previous: None })
+        Ok(Self { options, first, second, collation, order, translation, previous: None })
     }
 
     /// Return the number of consumed input bytes.
@@ -71,7 +73,7 @@ impl CharacterFilter {
             let end = from + if character.is_some() { width } else { 1 };
             if let Some(ch) = character {
                 let selected = contains(&self.first, ch, self.collation) != self.options.complement;
-                let mapped = self.translation.as_ref().map_or(ch, |rules| rules.map(ch, selected));
+                let mapped = self.translation.as_mut().map_or(ch, |rules| rules.map(ch, selected, self.order));
                 let squeeze = self.options.squeeze && self.previous == Some(mapped)
                     && if let Some(rules) = &self.translation {
                         rules.squeezes(mapped)
@@ -125,7 +127,7 @@ pub(super) fn scalars() -> impl Iterator<Item = char> {
     (0..=char::MAX as u32).filter_map(char::from_u32)
 }
 
-fn contains(parts: &[Part], ch: char, collation: Option<CollationRecord<'static>>) -> bool {
+pub(super) fn contains(parts: &[Part], ch: char, collation: Option<CollationRecord<'static>>) -> bool {
     parts.iter().any(|part| matches(part, ch, collation))
 }
 
