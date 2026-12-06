@@ -50,6 +50,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs val [-s] [-m name] [-r SID] [-y type] file...` checks SCCS v4 histories and reports discrepancies using a POSIX status bitmask. `sccs val -` reads one argument list per line. `sccs admin -h` checks history structure and checksum. `sccs admin -z` repairs the checksum and publishes the change only if the resulting history passes validation.
 
+`sccs prs [-a] [-d dataspec] [-e|-l] [-r[SID] | -c cutoff] file...` reports SCCS v4 metadata, comments, modification requests, and revision contents. For example, `sccs prs -d':I:\t:P:\t:D:' history` prints the latest SID, author and date. Use `-a` to include removed deltas or `-e/-l` for inclusive selection by SID or date.
+
 `sccs rmdel -r SID file...` removes an unchecked-out branch tip that no other live revision depends on. It preserves the other revisions and permits reuse of the removed SID. The delta author, history owner, or directory owner may remove the delta.
 
 `sccs sact file...` lists pending checkouts. `sccs unget [-ns] [-r sid] file...` cancels a checkout belonging to the caller. Use `-n` to keep the edited file. Both commands accept directory operands or a list of history paths on stdin with `-`.

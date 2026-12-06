@@ -2,6 +2,9 @@
 use alloc::{collections::{BTreeMap, BTreeSet}, format, vec::Vec};
 use core::ops::Range;
 
+#[path = "report.rs"]
+pub(super) mod report;
+
 use super::changes;
 use super::uu::{Format as UuFormat, decode_historical};
 
@@ -14,6 +17,10 @@ struct Delta<'a> {
     name: &'a [u8],
     author: &'a [u8],
     kind_record: &'a [u8],
+    date: &'a [u8],
+    time: &'a [u8],
+    stats: &'a [u8],
+    notes: &'a [u8],
     predecessor: u32,
     removed: bool,
     include: Vec<u32>,
@@ -228,11 +235,13 @@ fn next_sid(deltas: &BTreeMap<u32, Delta<'_>>, base: Sid, branch: bool, release:
     Ok(if b == 0 { format!("{r}.{l}") } else { format!("{r}.{l}.{b}.{s}") }.into_bytes())
 }
 
-fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BTreeSet<u32>, DecodeError> {
+fn applied_deltas(
+    deltas: &BTreeMap<u32, Delta<'_>>, selected: u32, allow_removed: bool,
+) -> Result<BTreeSet<u32>, DecodeError> {
     let mut applied = BTreeSet::new();
     let mut serial = selected;
     while serial != 0 {
-        let delta = deltas.get(&serial).filter(|delta| !delta.removed).ok_or(FORMAT)?;
+        let delta = deltas.get(&serial).filter(|delta| allow_removed || !delta.removed).ok_or(FORMAT)?;
         applied.insert(serial);
         serial = delta.predecessor;
     }
@@ -242,7 +251,7 @@ fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BT
     for (serial, delta) in deltas.range(..=selected).rev() {
         if applied.contains(serial) {
             for included in &delta.include {
-                if deltas.get(included).is_none_or(|delta| delta.removed) { return Err(FORMAT); }
+                if deltas.get(included).is_none_or(|delta| !allow_removed && delta.removed) { return Err(FORMAT); }
                 applied.insert(*included);
             }
         }
@@ -334,15 +343,24 @@ fn read_deltas(archive: &[u8]) -> Result<(Lines<'_>, BTreeMap<u32, Delta<'_>>), 
         let name = fields.next().ok_or(FORMAT)?;
         let (sid, count) = sid(name)?;
         if count != 2 && count != 4 { return Err(FORMAT); }
-        let author = fields.nth(2).ok_or(FORMAT)?;
+        let date = fields.next().ok_or(FORMAT)?;
+        let time = fields.next().ok_or(FORMAT)?;
+        let author = fields.next().ok_or(FORMAT)?;
         let serial = number(fields.next().ok_or(FORMAT)?)?;
         let predecessor = number(fields.next().ok_or(FORMAT)?)?;
         if serial == 0 || predecessor >= serial || fields.next().is_some() { return Err(FORMAT); }
-        let mut delta = Delta { sid, name, author, kind_record, predecessor, removed, include: Vec::new(), exclude: Vec::new(), ignore: Vec::new() };
+        let notes_start = section_offset(archive, &lines);
+        let mut delta = Delta {
+            sid, name, author, kind_record, date, time, stats, notes: b"", predecessor, removed,
+            include: Vec::new(), exclude: Vec::new(), ignore: Vec::new(),
+        };
         loop {
             let line = lines.next().ok_or(FORMAT)?;
             let (code, list) = match line.get(..2) {
-                Some(b"\x01e") if control(line, b'e') == Some(b"") => break,
+                Some(b"\x01e") if control(line, b'e') == Some(b"") => {
+                    delta.notes = &archive[notes_start..line_offset(archive, line)];
+                    break;
+                }
                 Some(b"\x01i") => (b'i', &mut delta.include),
                 Some(b"\x01x") => (b'x', &mut delta.exclude),
                 Some(b"\x01g") => (b'g', &mut delta.ignore),
@@ -373,14 +391,18 @@ struct Header<'a> {
     floor: u32,
     ceiling: u32,
     locks: &'a [u8],
+    users: &'a [u8],
+    flags: &'a [u8],
+    description: &'a [u8],
 }
 
-fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Header<'a>, DecodeError> {
+fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Header<'a>, DecodeError> {
     let mut restricted = false;
     let mut authorized = false;
-    loop {
+    let start = section_offset(archive, lines);
+    let users = loop {
         let line = lines.next().ok_or(FORMAT)?;
-        if control(line, b'U') == Some(b"") { break; }
+        if control(line, b'U') == Some(b"") { break &archive[start..line_offset(archive, line)]; }
         let Some(edit) = edit else { continue; };
         let line = line.trim_ascii();
         if line.is_empty() { continue; }
@@ -391,7 +413,7 @@ fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Hea
             if denied { return Err(b"user is not authorized to edit SCCS history"); }
             authorized = true;
         }
-    }
+    };
     if restricted && !authorized { return Err(b"user is not authorized to edit SCCS history"); }
     let mut default_sid = None;
     let mut module = None;
@@ -404,9 +426,10 @@ fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Hea
     let mut floor = 0;
     let mut ceiling = u32::MAX;
     let mut locks = b"".as_slice();
-    loop {
+    let start = section_offset(archive, lines);
+    let flags = loop {
         let line = lines.next().ok_or(FORMAT)?;
-        if control(line, b't') == Some(b"") { break; }
+        if control(line, b't') == Some(b"") { break &archive[start..line_offset(archive, line)]; }
         let flag = control(line, b'f').ok_or(FORMAT)?;
         let value = flag.get(1..).ok_or(FORMAT)?.trim_ascii();
         match flag.first() {
@@ -427,10 +450,14 @@ fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Hea
             },
             _ => (),
         }
-    }
-    if !lines.by_ref().any(|line| control(line, b'T') == Some(b"")) { return Err(FORMAT); }
+    };
+    let start = section_offset(archive, lines);
+    let end = lines.find(|line| control(line, b'T') == Some(b"")).ok_or(FORMAT)?;
+    let description = &archive[start..line_offset(archive, end)];
 
-    Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks })
+    Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks,
+        users, flags, description })
+
 }
 
 fn weave_control(line: &[u8]) -> Result<(u8, u32), DecodeError> {
@@ -483,7 +510,7 @@ impl Inspection<'_> {
 
 pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
-    let header = read_header(&mut lines, None)?;
+    let header = read_header(archive, &mut lines, None)?;
     let mut revisions = BTreeSet::new();
     for delta in deltas.values() {
         let missing = |serial: &u32| !deltas.contains_key(serial);
@@ -530,7 +557,7 @@ pub(super) fn remove_delta(
 ) -> Result<Vec<u8>, DecodeError> {
     let (requested, _) = sid(revision)?;
     let (mut lines, deltas) = read_deltas(archive)?;
-    read_header(&mut lines, None)?;
+    read_header(archive, &mut lines, None)?;
     let (&serial, target) = deltas.iter().find(|(_, delta)| !delta.removed && delta.sid == requested)
         .ok_or(b"SCCS revision not found".as_slice())?;
     if !authorized(target.author) { return Err(b"user is not authorized to remove SCCS delta"); }
@@ -571,8 +598,8 @@ fn decode_revision<'a>(
     edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
-    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks } =
-        read_header(&mut lines, edit)?;
+    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks, .. } =
+        read_header(archive, &mut lines, edit)?;
 
     let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
     let new_release = if edit.is_some() && count == 1
@@ -601,7 +628,7 @@ fn decode_revision<'a>(
     } else {
         None
     };
-    let mut applied = applied_deltas(&deltas, selected)?;
+    let mut applied = applied_deltas(&deltas, selected, false)?;
     let mut excluded = listed_deltas(&deltas, selection.exclude)?;
     applied.retain(|serial| !excluded.contains(serial));
     let included = listed_deltas(&deltas, selection.include)?;
@@ -640,6 +667,10 @@ fn decode_revision<'a>(
         raw
     };
     Ok(Revision { id: delta.name, text, next, trace, policy: MrPolicy { validator, kind } })
+}
+
+fn section_offset(archive: &[u8], lines: &Lines<'_>) -> usize {
+    lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line))
 }
 
 fn line_offset(archive: &[u8], line: &[u8]) -> usize {

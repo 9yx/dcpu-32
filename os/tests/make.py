@@ -1366,6 +1366,95 @@ $ exit 0
 console: stopped
 """
 
+sccs_prs_payload = (
+    sccs_val_payload.replace(b"D 1.1 26/01/01", b"D 1.1 25/12/31")
+    .replace(b"\x01c update\n", b"\x01m FIX-7\n\x01c update\n\x01c details\n")
+    .replace(b"\x01u\n\x01U", b"\x01u\ntest\n\x01U")
+    .replace(b"\x01t\n\x01T", b"\x01t\na report fixture\n\x01T")
+)
+sccs_prs_history = b"\x01h%05d\n" % (sum(sccs_prs_payload) & 0xFFFF) + sccs_prs_payload
+sccs_prs_script = br"""set -e
+cd /tmp
+/bin/sccs prs /s.prs
+/bin/sccs prs -d ':F:|:PN:|:M:|:Y:|:I:|:R:. :L: :B: :S:|:DS:|:DP:|:unknown:' /s.prs
+/bin/sccs prs -r1.1 -d ':I:\t:Dy:/:Dm:/:Dd: :Th:::Tm:::Ts:\n' /s.prs
+/bin/sccs prs -r1.2 -d ':UN::FD::FL::MR::C:' /s.prs
+/bin/sccs prs -r1.2 -d ':GB:' /s.prs
+/bin/sccs prs -r1.2 -d ':BD:' /s.prs > body
+/bin/cmp body /expected-prs-weave
+/bin/sccs prs -r1.1 -d ':GB:' /s.binary > body
+/bin/cmp body /expected-prs-binary
+/bin/sccs prs -e -c2512 -d ':I:' /s.prs
+/bin/sccs prs -l -c251231000000 -d ':I:' /s.prs
+/bin/sccs prs -r1.1.1.1 -d ':B:|:S:' /s.selection
+/bin/sccs prs -e -r1.1.1.1 -d ':I:' /s.selection
+/bin/sccs prs -l -r1.1.1.1 -d ':I:' /s.selection
+/bin/sccs prs -a -r1.2 -d ':DT:|:I:|:GB:' /s.removed
+/bin/sccs prs -e -r1.5 -d ':I:|:DI:' /s.selection
+/bin/cp /s.selection s.prs-merge
+/bin/sccs rmdel -r1.5 s.prs-merge
+/bin/sccs prs -a -r1.5 -d ':GB:' s.prs-merge
+if /bin/sccs prs -r1.2 -d ':I:' /s.removed 2>/dev/null; then exit 71; fi
+if /bin/sccs prs -l -c250229 -d ':I:' /s.prs 2>/dev/null; then exit 72; fi
+/bin/printf '%s\n' /s.prs | /bin/sccs prs -r -d ':I:' -
+echo sccs-prs-ok
+"""
+sccs_prs_expected = b"""$ /bin/sh /sccs-prs-checks
+/s.prs:
+
+D 1.2 26/01/01 00:00:00 test 2 1\t00001/00001/00000
+MRs:
+FIX-7
+COMMENTS:
+update
+details
+
+D 1.1 25/12/31 00:00:00 test 1 0\t00001/00000/00000
+MRs:
+COMMENTS:
+initial
+
+s.prs|/s.prs|fixture|text|1.2|1. 2  |2|1|:unknown:
+1.1\t25/12/31 00:00:00
+test
+a report fixture
+module\tfixture
+type\ttext
+FIX-7
+update
+details
+
+all: ; @echo validated
+
+1.1
+1.2
+1.1
+1|1
+1.1.1.1
+1.1
+1.5
+1.4
+1.3
+1.2
+1.1.1.1
+R|1.2|initial
+
+1.5|//3
+1.4|/2/
+1.3|2//
+1.2|//
+1.1.1.1|//
+1.1|//
+base
+included
+excluded
+
+1.2
+sccs-prs-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1400,6 +1489,9 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-prs-checks", sccs_prs_script), ("s.prs", sccs_prs_history),
+            ("expected-prs-weave", sccs_prs_payload.split(b"\x01T\n", 1)[1] + b"\n"),
+            ("expected-prs-binary", binary_first + b"\n"),
             ("sccs-rmdel-checks", sccs_rmdel_script),
             ("s.discard", sccs_history(b"discard")), ("expected-rmdel", sccs_rmdel_oracle),
             ("sccs-val-checks", sccs_val_script), ("expected-val-report", sccs_val_report),
@@ -1467,6 +1559,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-prs-checks\nexit 0\n", sccs_prs_expected),
         (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),
         (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),
         (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),

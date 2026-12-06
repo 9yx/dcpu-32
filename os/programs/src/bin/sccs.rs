@@ -17,6 +17,8 @@ mod render;
 mod delta;
 #[path = "sccs/edit.rs"]
 mod edit;
+#[path = "sccs/prs.rs"]
+mod prs;
 #[path = "sccs/rmdel.rs"]
 mod rmdel;
 #[path = "sccs/pending.rs"]
@@ -60,12 +62,13 @@ fn run(start: &Startup<'_>) -> i32 {
         Some(b"get") => run_get(start, args),
         Some(b"admin") => admin::run(start, args),
         Some(b"delta") => delta::run(start, args),
+        Some(b"prs") => prs::run(args),
         Some(b"rmdel") => rmdel::run(args),
         Some(b"sact") => pending::sact(args),
         Some(b"unget") => pending::unget(args),
         Some(b"val") => val::run(args),
         _ => {
-            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|rmdel|sact|unget|val} ...");
+            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|prs|rmdel|sact|unget|val} ...");
             2
         }
     }
