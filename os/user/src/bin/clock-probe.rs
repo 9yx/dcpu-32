@@ -597,6 +597,13 @@ fn check_local_calendar() {
         assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"CST");
 
         assert_eq!(setenv(c"TZ".as_ptr(), c"<+03>-3".as_ptr(), 1), 0);
+        let mut converted = MaybeUninit::<Tm>::uninit();
+        assert_eq!(localtime_r(&0, converted.as_mut_ptr()), converted.as_mut_ptr());
+        let converted = converted.assume_init_ref();
+        assert_eq!(converted.tm_hour, 3);
+        assert_eq!(CStr::from_ptr(converted.tm_zone).to_bytes(), b"+03");
+        assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"CST");
+        assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (21_600, 0));
         assert_eq!((*localtime(&0)).tm_hour, 3);
         assert_eq!((*(&raw const TZ_STANDARD_WEST), *(&raw const TZ_HAS_DAYLIGHT)), (-10_800, 0));
         assert_eq!(CStr::from_ptr(TZ_NAMES[0]).to_bytes(), b"+03");

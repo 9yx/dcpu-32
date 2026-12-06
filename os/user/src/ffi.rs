@@ -6,6 +6,7 @@ mod aio;
 mod array;
 mod atomic;
 mod calendar;
+pub(crate) use calendar::reset_zone_lock_in_child;
 mod catgets;
 pub use catgets::{catclose, catgets, catopen};
 pub(crate) use catgets::reset_lock_in_child as reset_catalog_lock_in_child;

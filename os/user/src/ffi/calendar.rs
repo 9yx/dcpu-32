@@ -38,6 +38,14 @@ static mut STANDARD_NAME: [u8; TZNAME_MAX + 1] = {
     name
 };
 static mut DAYLIGHT_NAME: [u8; TZNAME_MAX + 1] = [0; TZNAME_MAX + 1];
+// tm_zone storage is independent of the public variables set by tzset.
+static mut TM_ZONE_NAMES: [[u8; TZNAME_MAX + 1]; 2] = [[0; TZNAME_MAX + 1]; 2];
+static ZONE_LOCK: crate::pthread::Mutex = crate::pthread::Mutex::new();
+
+pub(crate) fn reset_zone_lock_in_child() {
+    ZONE_LOCK.reset_in_child();
+}
+
 
 #[export_name = "tzname"]
 pub static mut TZ_NAMES: [*mut c_char; 2] = [
@@ -65,8 +73,7 @@ unsafe fn caller_zone<'a>() -> TimeZone<'a> {
 
 unsafe fn publish_zone(zone: &TimeZone<'_>) {
     let (standard, daylight, west) = zone.standard_info();
-    // Guest libc has one thread per address space. The abbreviations have
-    // separate storage so converting winter and summer dates preserves both.
+    ZONE_LOCK.lock().expect("private timezone mutex");
     unsafe {
         copy_name(ptr::addr_of_mut!(STANDARD_NAME).cast(), standard);
         copy_name(ptr::addr_of_mut!(DAYLIGHT_NAME).cast(), daylight.unwrap_or(""));
@@ -77,6 +84,19 @@ unsafe fn publish_zone(zone: &TimeZone<'_>) {
         TZ_HAS_DAYLIGHT = c_int::from(daylight.is_some());
         TZ_STANDARD_WEST = west as c_long;
     }
+    ZONE_LOCK.unlock().expect("private timezone mutex");
+}
+
+fn tm_zone_name(name: &str, dst: bool) -> *const c_char {
+    ZONE_LOCK.lock().expect("private timezone mutex");
+    let output = unsafe { ptr::addr_of_mut!(TM_ZONE_NAMES[usize::from(dst)]).cast::<u8>() };
+    // A caller may still read tm_zone after another conversion with the same TZ.
+    // The buffer stays NUL-terminated, including in an image copied during fork.
+    if unsafe { core::ffi::CStr::from_ptr(output.cast()) }.to_bytes() != name.as_bytes() {
+        unsafe { copy_name(output, name) };
+    }
+    ZONE_LOCK.unlock().expect("private timezone mutex");
+    output.cast()
 }
 
 unsafe fn copy_name(output: *mut u8, name: &str) {
@@ -98,7 +118,14 @@ pub unsafe extern "C" fn tzset() {
 #[no_mangle]
 pub unsafe extern "C" fn localtime(timer: *const i64) -> *mut Tm {
     let output = ptr::addr_of_mut!(BROKEN_DOWN_TIME).cast::<Tm>();
-    unsafe { localtime_r(timer, output) }
+    if timer.is_null() {
+        return tz_error(super::EFAULT);
+    }
+    let zone = unsafe { caller_zone() };
+    unsafe {
+        publish_zone(&zone);
+        store_local_tm(timer.read(), &zone, output)
+    }
 }
 
 /// # Safety
@@ -111,10 +138,7 @@ pub unsafe extern "C" fn localtime_r(timer: *const i64, result: *mut Tm) -> *mut
     }
     let utc = unsafe { timer.read() };
     let zone = unsafe { caller_zone() };
-    unsafe {
-        publish_zone(&zone);
-        store_local_tm(utc, &zone, result)
-    }
+    unsafe { store_local_tm(utc, &zone, result) }
 }
 
 /// # Safety
@@ -356,9 +380,10 @@ pub unsafe extern "C" fn strptime(
             let (dst, name) = match parsed_zone {
                 ParsedZone::Utc => (0, c"UTC".as_ptr()),
                 ParsedZone::Standard | ParsedZone::Daylight => {
-                    let dst = c_int::from(matches!(parsed_zone, ParsedZone::Daylight));
+                    let dst = matches!(parsed_zone, ParsedZone::Daylight);
                     publish_zone(&zone);
-                    (dst, TZ_NAMES[dst as usize].cast_const())
+                    let name = if dst { daylight.unwrap_or("") } else { standard };
+                    (c_int::from(dst), tm_zone_name(name, dst))
                 }
             };
             if parsed.offset.is_none() {
@@ -457,12 +482,11 @@ pub unsafe extern "C" fn ctime_r(timer: *const i64, output: *mut c_char) -> *mut
 }
 
 unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut Tm {
-    let (west, _, dst) = zone.at(utc);
+    let (west, name, dst) = zone.at(utc);
     let Some(local) = utc.checked_sub(west) else {
         return tz_error(EOVERFLOW as c_int);
     };
-    let name = if dst { ptr::addr_of!(DAYLIGHT_NAME) } else { ptr::addr_of!(STANDARD_NAME) };
-    unsafe { store_tm(local, west, dst, name.cast(), result) }
+    unsafe { store_tm(local, west, dst, tm_zone_name(name, dst), result) }
 }
 
 /// # Safety
