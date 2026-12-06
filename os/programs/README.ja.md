@@ -317,7 +317,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `nl -b 'p^root:' /etc/passwd` は BRE に一致する行に番号を付ける。論理ページのヘッダ、本文、フッタに対して、規則は別々に設定される。番号付けは 1 ページのセクション間で継続し、次のページに移るとリセットされる。`-p` は連続番号付けを保持する。番号のない行にはプレフィックスがない。`-d` の区切り文字と `-l` でまとめる空白行は `LC_CTYPE` に従う。BRE の文字クラスと照合要素には、それぞれ `LC_CTYPE` と `LC_COLLATE` を使用する。[エントリポイント](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 
-`od -A x -t x1 -j 4 -N 16 file` は 4 番目のオフセットから始めて最大 16 バイトを出力する。ユーティリティは入力ファイルを単一のストリームにマージし、DCPU‑32 ABI の数値、文字、浮動小数点形式をサポートする。連続する同一のグループは `*` に折り畳まれ、`-v` を指定するとすべてのグループが出力される。`-c` と `-t c` は `LC_CTYPE` に従って文字をデコードし、印刷可能な文字の継続バイトを `**` で表示する。[エントリポイント](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
+`od -A x -t x1 -j 4 -N 16 file` は 4 番目のオフセットから始めて最大 16 バイトを出力する。ユーティリティは入力ファイルを単一のストリームにマージし、DCPU‑32 ABI の数値、文字、浮動小数点形式をサポートする。連続する同一のグループは `*` に折り畳まれ、`-v` を指定するとすべてのグループが出力される。`-c` と `-t c` は `LC_CTYPE` に従って文字をデコードし、印刷可能な文字の継続バイトを `**` で表示する。浮動小数点形式は `LC_NUMERIC` の小数点文字を使用する。[エントリポイント](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
 
 `file /bin/sh /dev/tty file.txt` はオブジェクト型を判定し、通常ファイルの内容をその先頭バイトによって認識する。`-h` はシンボリックリンクのターゲットを表示し、`-i` はチェックをメタデータに限定し、`-m rules` は POSIX マジック形式規則を追加し、`-M rules` は `-d` が明示的に渡されない限り指定された規則のみを使用する。規則は DCPU‑32 バイト順で数値を読み取り、任意のオフセットでのチェックをサポートする。[エントリポイント](src/bin/file.rs) · [マジック規則](src/bin/file/magic.rs) · [ゲストチェック](../tests/file.py) · [POSIX.1-2024 file](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/file.html)
 

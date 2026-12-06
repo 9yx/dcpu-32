@@ -80,7 +80,7 @@ impl Format {
         }
     }
 
-    pub fn write<E>(self, data: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    pub fn write<E>(self, data: &[u8], radix: u8, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         for bytes in data.chunks(self.bytes) {
             let value = bits(bytes);
             let mut digits = [0; 24];
@@ -108,7 +108,13 @@ impl Format {
                     } else {
                         let _ = write!(floating, "{:e}", f64::from_bits(value));
                     }
-                    &floating.bytes[..floating.used]
+                    let text = &mut floating.bytes[..floating.used];
+                    if radix != b'.' {
+                        if let Some(point) = text.iter_mut().find(|byte| **byte == b'.') {
+                            *point = radix;
+                        }
+                    }
+                    text
                 }
             };
             let spaces = [b' '; 25];
@@ -135,6 +141,10 @@ impl Format {
 
     pub fn is_character(self) -> bool {
         self.kind == Kind::Character
+    }
+
+    pub fn is_float(self) -> bool {
+        self.kind == Kind::Float
     }
 }
 
@@ -164,7 +174,7 @@ impl CharacterRow {
                 *continued = width - 1;
             } else {
                 let format = Format { kind: Kind::Character, bytes: 1 };
-                let _: Result<(), core::convert::Infallible> = format.write(&data[offset..offset + 1], |text| {
+                let _: Result<(), core::convert::Infallible> = format.write(&data[offset..offset + 1], b'.', |text| {
                     row.append(text);
                     Ok(())
                 });
@@ -314,7 +324,7 @@ mod tests {
     fn dump(types: &[u8], bytes: &[u8]) -> Vec<u8> {
         let mut result = Vec::new();
         let format = Format::parse(&mut &*types).unwrap();
-        format.write(bytes, |chunk| {
+        format.write(bytes, b'.', |chunk| {
             result.extend_from_slice(chunk);
             Ok::<(), ()>(())
         }).unwrap();

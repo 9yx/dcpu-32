@@ -16,7 +16,8 @@ use dcpu32_programs::{
     startup::Startup,
 };
 use dcpu32_user::{
-    EINTR, EOVERFLOW, SEEK_CUR, ffi::{__dcpu_mb_cur_max, iswprint, wcwidth},
+    EINTR, EOVERFLOW, SEEK_CUR,
+    ffi::{LC_NUMERIC, __dcpu_mb_cur_max, iswprint, locale_name_from_environment, named_numeric_symbols, wcwidth},
     fstat, lseek, read, stat::{S_IFMT, S_IFREG},
 };
 use lines::BufferedOutput;
@@ -120,8 +121,14 @@ fn run(start: &Startup<'_>) -> i32 {
         move |data: &[u8]| decode(data).flatten()
     });
     let lookahead = if decode.is_some() && __dcpu_mb_cur_max() > 1 { CHARACTER_LOOKAHEAD } else { 0 };
+    let radix = if formats.iter().any(|format| format.is_float()) {
+        locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
+            .and_then(|name| named_numeric_symbols(name).ok()).map_or(b'.', |(radix, _)| radix)
+    } else {
+        b'.'
+    };
     let formats = if formats.is_empty() { &[Format::DEFAULT] } else { formats.as_slice() };
-    let mut dump = Dump::new(address, formats, verbose, skip, decode, lookahead);
+    let mut dump = Dump::new(address, formats, verbose, skip, decode, lookahead, radix);
     let default = paths.is_empty();
     for path in paths.into_iter().chain(default.then_some(b"-".as_slice())) {
         if input(path, |fd| dump.read(fd, &mut skip, &mut remaining)).is_err() {
@@ -153,6 +160,7 @@ struct Dump<'a, D> {
     repeated: bool,
     block: [u8; BLOCK + CHARACTER_LOOKAHEAD],
     lookahead: usize,
+    radix: u8,
     decode: Option<D>,
     continued: usize,
     previous_characters: Option<CharacterRow>,
@@ -161,11 +169,14 @@ struct Dump<'a, D> {
 }
 
 impl<'a, D: Fn(&[u8]) -> Option<(usize, usize)>> Dump<'a, D> {
-    fn new(address: Address, formats: &'a [Format], verbose: bool, offset: u64, decode: Option<D>, lookahead: usize) -> Self {
+    fn new(
+        address: Address, formats: &'a [Format], verbose: bool, offset: u64,
+        decode: Option<D>, lookahead: usize, radix: u8,
+    ) -> Self {
         Self {
             address, formats, verbose, offset,
             previous: [0; BLOCK], previous_len: 0, repeated: false,
-            block: [0; BLOCK + CHARACTER_LOOKAHEAD], lookahead, decode, continued: 0,
+            block: [0; BLOCK + CHARACTER_LOOKAHEAD], lookahead, radix, decode, continued: 0,
             previous_characters: None, used: 0, output: BufferedOutput::new(1),
         }
     }
@@ -234,7 +245,7 @@ impl<'a, D: Fn(&[u8]) -> Option<(usize, usize)>> Dump<'a, D> {
                 if format.is_character() {
                     self.output.append(rendered.unwrap_or_default())?;
                 } else {
-                    format.write(data, |bytes| self.output.append(bytes))?;
+                    format.write(data, self.radix, |bytes| self.output.append(bytes))?;
                 }
                 self.output.append(b"\n")?;
             }

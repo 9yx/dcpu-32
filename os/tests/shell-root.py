@@ -332,6 +332,15 @@ od_character_repeats = (
      + b"   0" * 14 + "   à\n  **\n".encode()),
     (b"printf '%032d' 0|LC_ALL=C.UTF-8 od -An -tc", b"   0" * 16 + b"\n*\n"),
 )
+od_numeric_cases = (
+    (rb"printf '\000\000\300\077'|LC_NUMERIC=ru_RU.UTF-8 od -An -tfFx4", b"            1,5e0\n 3fc00000\n"),
+    (rb"printf '\000\000\300\077'|LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 od -An -tfF", b"            1.5e0\n"),
+    (rb"printf '\000\000\000\000\000\000\002\300'|LANG=ru_RU.UTF-8 od -An -tfD", b" " * 18 + b"-2,25e0\n"),
+)
+od_numeric_installed = (
+    (rb"""printf 'LC_NUMERIC\ndecimal_point ":"\nEND LC_NUMERIC\n'|localedef -f ASCII /tmp/n >/dev/null""", b""),
+    (rb"printf '\000\000\300\077'|LOCPATH=/tmp LC_NUMERIC=n od -An -tfF", b"            1:5e0\n"),
+)
 
 nl_cases = (
     (b"nl -b 'p^root:' /etc/passwd", b"     1\troot:*:0:0:root:/root:/bin/sh\n"),
@@ -493,6 +502,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(od_character_cases), command_session(od_character_boundaries),
                                command_session(od_character_repeats),
+                               command_session(od_numeric_cases), command_session(od_numeric_installed),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),
                                command_session(nl_locale_collation),
