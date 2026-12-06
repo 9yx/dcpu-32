@@ -8,7 +8,7 @@ mod input;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
-    io::{diagnostic, input as open_input, read_byte, read_confirmation_from, write_all},
+    io::{LocalizedConfirmation, diagnostic, input as open_input, read_byte, write_all},
     startup::Startup,
 };
 use dcpu32_user::{
@@ -108,7 +108,15 @@ fn run(start: &Startup<'_>) -> i32 {
         command: options.size.unwrap_or(max),
         combined: max.saturating_sub(HEADROOM + environment_bytes + 2 * POINTER),
     };
-    let context = Context { options, limits, environment: &environment };
+    let confirmation = if options.prompt {
+        match LocalizedConfirmation::from_environment(start) {
+            Ok(confirmation) => Some(confirmation),
+            Err(_) => return i32::from(failure(b"", b"cannot compile affirmative response pattern")),
+        }
+    } else {
+        None
+    };
+    let mut context = Context { options, limits, environment: &environment, confirmation };
     match context.run(&prefix) {
         Ok(different) => i32::from(different),
         Err(status) => i32::from(status),
@@ -131,10 +139,11 @@ struct Context<'a> {
     options: Options<'a>,
     limits: Limits,
     environment: &'a [&'a [u8]],
+    confirmation: Option<LocalizedConfirmation>,
 }
 
 impl Context<'_> {
-    fn run(&self, prefix: &[&[u8]]) -> Result<bool, u8> {
+    fn run(&mut self, prefix: &[&[u8]]) -> Result<bool, u8> {
         let mut reader = Input::new();
         let mut argument = Vec::new();
         let mut batch = Vec::<Vec<u8>>::new();
@@ -195,7 +204,7 @@ impl Context<'_> {
         Ok(failed)
     }
 
-    fn flush(&self, prefix: &[&[u8]], batch: &mut Vec<Vec<u8>>) -> Result<bool, u8> {
+    fn flush(&mut self, prefix: &[&[u8]], batch: &mut Vec<Vec<u8>>) -> Result<bool, u8> {
         if batch.is_empty() {
             return Ok(false);
         }
@@ -205,7 +214,7 @@ impl Context<'_> {
         result
     }
 
-    fn substitute(&self, prefix: &[&[u8]], marker: &[u8], argument: &[u8]) -> Result<bool, u8> {
+    fn substitute(&mut self, prefix: &[&[u8]], marker: &[u8], argument: &[u8]) -> Result<bool, u8> {
         let mut expanded = Vec::new();
         let mut total = prefix[0].len() + 1;
         for &fixed in &prefix[1..] {
@@ -233,12 +242,13 @@ impl Context<'_> {
         self.invoke(&args)
     }
 
-    fn invoke(&self, args: &[&[u8]]) -> Result<bool, u8> {
-        if self.options.trace || self.options.prompt {
-            trace(args, self.options.prompt).map_err(|_| failure(b"", b"cannot write trace"))?;
+    fn invoke(&mut self, args: &[&[u8]]) -> Result<bool, u8> {
+        let prompt = self.confirmation.is_some();
+        if self.options.trace || prompt {
+            trace(args, prompt).map_err(|_| failure(b"", b"cannot write trace"))?;
         }
-        if self.options.prompt {
-            let approved = open_input(b"/dev/tty", read_confirmation_from)
+        if let Some(confirmation) = &mut self.confirmation {
+            let approved = open_input(b"/dev/tty", |fd| confirmation.read_from(fd))
                 .map_err(|_| failure(b"/dev/tty", b"cannot read confirmation"))?;
             if !approved {
                 return Ok(false);

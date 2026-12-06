@@ -8,12 +8,12 @@ mod expression;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
-    accounts, io::{LocalizedConfirmation, diagnostic, write_all}, startup::Startup,
+    accounts, io::{LocalizedConfirmation, diagnostic, select_pattern_locale, write_all}, startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator, config::{sysconf, SC_ARG_MAX},
     execvp_iter, exit, fork, current_umask, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
-    ffi::{FnmatchLocale, LC_COLLATE, LC_MESSAGES, locale_name_from_environment, select_environment_ctype, setlocale},
+    ffi::FnmatchLocale,
     pattern::FNM_CASEFOLD,
     stat::{Stat, Timespec, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
@@ -70,21 +70,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let asks_confirmation = expression.code.iter().any(|op| {
         matches!(op, Instruction::Execute(Execution { confirm: true, .. }))
     });
-    if asks_confirmation || expression.code.iter().any(|op| matches!(op, Instruction::Pattern(..))) {
-        let _ = unsafe { select_environment_ctype() };
-        if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
-            unsafe { setlocale(LC_COLLATE, locale.as_ptr()) };
-        }
-    }
     let confirmation = if asks_confirmation {
-        if let Some(locale) = locale_name_from_environment(LC_MESSAGES, |name| start.environment_value(name)) {
-            unsafe { setlocale(LC_MESSAGES, locale.as_ptr()) };
-        }
-        match LocalizedConfirmation::from_current_locale() {
+        match LocalizedConfirmation::from_environment(start) {
             Ok(confirmation) => Some(confirmation),
             Err(_) => return error(b"", b"cannot compile affirmative response pattern"),
         }
     } else {
+        if expression.code.iter().any(|op| matches!(op, Instruction::Pattern(..))) {
+            select_pattern_locale(start);
+        }
         None
     };
     let environment: Vec<_> = start.environment().collect();

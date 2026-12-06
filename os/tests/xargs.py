@@ -73,6 +73,10 @@ quoting=1
 prompt = br"""xargs -p -n1 echo </answers
 printf 'prompt=%s\n' "$?"
 """
+locale_prompt = br"""localedef -i /yes-locale -f UTF-8 /tmp/xargs-locale >/dev/null || exit 98
+LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_MESSAGES=xargs-locale xargs -p -n1 echo </locale-answers
+printf 'localized-prompt=%s\n' "$?"
+"""
 
 
 def add(archive, name, data, mode=0o644):
@@ -108,6 +112,14 @@ def check_prompt(image, volume):
                 os.write(master, b"n\n")
                 declined = receive(master, b"prompt=0\r\n")
                 assert b"\r\ndeclined\r\n" not in declined, declined
+                os.write(master, b". /locale-prompt\n")
+                receive(master, b"echo localized-declined?...")
+                os.write(master, "да! лишнее\n".encode())
+                skipped = receive(master, b"echo localized-approved?...")
+                assert b"\r\nlocalized-declined\r\n" not in skipped, skipped
+                os.write(master, "да!\n".encode())
+                localized = receive(master, b"localized-prompt=0\r\n")
+                assert b"\r\nlocalized-approved\r\n" in localized, localized
                 os.write(master, b"exit 0\n")
                 _, error = guest.communicate(timeout=10)
                 assert guest.returncode == 0 and b"Halted " in error, error
@@ -129,10 +141,12 @@ with TemporaryDirectory() as temporary:
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             archive.addfile(entry)
-        for name in ("sh", "xargs", "find", "echo", "printf", "cat"):
+        for name in ("sh", "xargs", "find", "echo", "printf", "cat", "localedef"):
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         for name, data in (
             ("checks", checks), ("prompt", prompt), ("answers", b"approved declined\n"),
+            ("locale-prompt", locale_prompt), ("locale-answers", b"localized-declined localized-approved\n"),
+            ("yes-locale", 'LC_MESSAGES\nyesexpr "^да!$"\nnoexpr "^нет$"\nEND LC_MESSAGES\n'.encode()),
             ("words", b"one 'two words' escaped\\ space ''\n"),
             ("nul", b"space name\0quo'te\0\0"), ("names/a b", b""), ("names/quo'te", b""),
             ("stop", b"first 'END' ignored\n"), ("lines", b"one two \n\nthree\nfour\n"),

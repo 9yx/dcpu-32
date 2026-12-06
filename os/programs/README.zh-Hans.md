@@ -265,7 +265,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `env [-i] [name=value...] [utility [argument...]]` 使用指定的变量运行程序。`-i` 以空环境开始。重复赋值时，最后一个值生效，所得的 `PATH` 决定在哪里查找程序。没有程序名时，`env` 按名称的字节顺序每行一对地打印环境。[代码](src/bin/env.rs) · [客户机检查](../tests/env.py)
 
-`xargs` 将 stdin 转换为一个或多个命令的参数。对于文件名，使用 `find путь -print0 | xargs -0 команда`。`-n` 限制每次调用的参数数量，`-L` 对逻辑行分组，`-I` 用字符串替换指定模板。`-s` 限制参数字符串的大小，`-x` 禁止在超过限制时缩小批次，`-E` 设置输入结束标记，`-r` 跳过空输入，`-t` 打印命令，`-p` 在控制终端上请求确认。[代码](src/bin/xargs.rs) · [客户机检查](../tests/xargs.py)
+`xargs` 将 stdin 转换为一个或多个命令的参数。对于文件名，使用 `find путь -print0 | xargs -0 команда`。`-n` 限制每次调用的参数数量，`-L` 对逻辑行分组，`-I` 用字符串替换指定模板。`-s` 限制参数字符串的大小，`-x` 禁止在超过限制时缩小批次，`-E` 设置输入结束标记，`-r` 跳过空输入，`-t` 打印命令，`-p` 从控制终端读取确认，并用 `LC_MESSAGES` 中的 `yesexpr` 检查。[代码](src/bin/xargs.rs) · [客户机检查](../tests/xargs.py)
 
 `nice [-n increment] utility [argument...]` 更改所运行命令的 nice 值。例如，`nice -n 5 wc -l /sample` 将 5 加到当前 nice 值上。默认添加 10。如果没有足够权限降低该值，程序会以原始优先级运行。`nice` 传递参数和环境，通过 `PATH` 查找命令，并返回其退出码。代码 126 和 127 分别表示找到的命令启动错误和命令不存在。[入口点](src/bin/nice.rs) · [进程优先级](../user/README.zh-Hans.md#приоритет-процессов) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nice.html)
 

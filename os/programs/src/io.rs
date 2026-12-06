@@ -1,8 +1,10 @@
 //! File descriptor I/O for guest entry points.
 use core::{ffi::CStr, ptr};
+use crate::startup::Startup;
 use dcpu32_user::{
     EINVAL, ENOMEM, O_RDONLY, allocator::Buffer, close, open, read, write,
-    ffi::{YESEXPR, collation_profile, locale_regex_case, locale_regex_class, nl_langinfo},
+    ffi::{LC_COLLATE, LC_MESSAGES, YESEXPR, collation_profile, locale_name_from_environment,
+        locale_regex_case, locale_regex_class, nl_langinfo, select_environment_ctype, setlocale},
     regex::{CompileError, MatchOptions, Regex, Syntax},
 };
 
@@ -27,6 +29,13 @@ pub fn read_confirmation_from(fd: i32) -> Result<bool, u32> {
     Ok(matches!(first, Some(b'y' | b'Y')))
 }
 
+pub fn select_pattern_locale(start: &Startup<'_>) {
+    let _ = unsafe { select_environment_ctype() };
+    if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
+        unsafe { setlocale(LC_COLLATE, locale.as_ptr()) };
+    }
+}
+
 /// Read affirmative responses in the selected POSIX locale.
 pub struct LocalizedConfirmation {
     affirmative: Regex,
@@ -34,7 +43,11 @@ pub struct LocalizedConfirmation {
 }
 
 impl LocalizedConfirmation {
-    pub fn from_current_locale() -> Result<Self, u32> {
+    pub fn from_environment(start: &Startup<'_>) -> Result<Self, u32> {
+        select_pattern_locale(start);
+        if let Some(locale) = locale_name_from_environment(LC_MESSAGES, |name| start.environment_value(name)) {
+            unsafe { setlocale(LC_MESSAGES, locale.as_ptr()) };
+        }
         // YESEXPR returns a NUL-terminated string owned by the locale.
         let pattern = unsafe { CStr::from_ptr(nl_langinfo(YESEXPR)) }.to_bytes();
         if pattern.is_empty() {
