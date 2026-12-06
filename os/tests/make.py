@@ -1036,6 +1036,50 @@ $ exit 0
 console: stopped
 """
 
+sccs_identification_script = br"""set -e
+cd /tmp
+echo 'plain %K%' > initial
+if /bin/sccs admin -iinitial -fi s.reject 2>/dev/null; then exit 70; fi
+test ! -e s.reject
+/bin/sccs admin -n -fi s.empty
+/bin/sccs admin -iinitial s.demo
+if /bin/sccs admin -fiinvalid s.demo 2>/dev/null; then exit 71; fi
+/bin/sccs admin '-fibuild %I% tag' s.demo
+test "$(/bin/sccs prs -d:KV: s.demo)" = 'build %I% tag'
+if /bin/sccs get -s s.demo 2>/dev/null; then exit 72; fi
+test ! -e demo
+if /bin/sccs get -sp s.demo > captured 2>/dev/null; then exit 73; fi
+test ! -s captured
+test "$(/bin/sccs get -skp s.demo)" = 'plain %K%'
+/bin/sccs get -sg s.demo
+/bin/sccs edit -s s.demo
+/bin/cp s.demo saved
+/bin/cp p.demo reservation
+echo 'build %I% wrong' > demo
+if /bin/sccs delta -syreject s.demo 2>/dev/null; then exit 74; fi
+/bin/cmp saved s.demo
+/bin/cmp reservation p.demo
+test "$(/bin/cat demo)" = 'build %I% wrong'
+test ! -e z.demo
+echo 'label build %I% tag end' > demo
+/bin/sccs delta -syaccept s.demo
+test "$(/bin/sccs get -sp s.demo)" = 'label build 1.2 tag end'
+test ! -e p.demo
+/bin/sccs admin -di s.demo
+test "$(/bin/sccs get -sp -r1.1 s.demo)" = 'plain %K%'
+/bin/sccs admin -fi s.demo
+/bin/sccs edit -s s.demo
+echo 'module %M%' > demo
+/bin/sccs delta -syany s.demo
+test "$(/bin/sccs get -sp s.demo)" = 'module demo'
+echo sccs-identification-ok
+"""
+sccs_identification_expected = b"""$ /bin/sh /sccs-identification-checks
+sccs-identification-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_edit_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
@@ -2038,6 +2082,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
+            ("sccs-identification-checks", sccs_identification_script),
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
@@ -2121,6 +2166,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
+        (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),

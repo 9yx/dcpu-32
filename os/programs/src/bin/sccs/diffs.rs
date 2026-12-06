@@ -85,7 +85,7 @@ fn compare_file(
     let (path, working, module) = layout.paths(file)?;
     let (archive_stat, archive) = snapshot(&path)?;
     let (working_stat, bytes) = snapshot(&working)?;
-    let revision = history::decode(&archive, &options.selection, module, false, None)?;
+    let revision = history::decode(&archive, &options.selection, module, history::Keywords::Raw, None)?;
     let difference = compare::files(&revision.text, &bytes, options.format, options.space)
         .map_err(|_| b"cannot compare SCCS revision and working file".as_slice())?;
     for part in [b"\n------- ".as_slice(), &working, b" -------\n"] {

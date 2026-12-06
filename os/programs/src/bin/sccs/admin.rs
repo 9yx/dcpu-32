@@ -221,6 +221,9 @@ impl Create {
 
     fn write(&self, start: &Startup<'_>, layout: Layout<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {
         let (history_path, working, _) = layout.paths(path)?;
+        if options.source.is_some() {
+            history::check_identification(&self.source, options.metadata.value(b'i'))?;
+        }
         let contents = self.archive(start, options, &working, &self.source)?;
         publish_file(&history_path, &contents, None, 0o444)
             .map_err(|_| b"cannot create history without replacing an existing file".as_slice())
@@ -249,8 +252,9 @@ impl Create {
             let (original, working_bytes) = snapshot(source_path)?;
             let in_place = same_path(source_path, &working)?;
             let source = if options.source.is_some() { &self.source } else { &working_bytes };
+            history::check_identification(source, options.metadata.value(b'i'))?;
             let archive = self.archive(start, options, &working, source)?;
-            let revision = history::decode(&archive, &history::Selection::default(), module, true, None)?;
+            let revision = history::decode(&archive, &history::Selection::default(), module, history::Keywords::Expand, None)?;
 
             let (parent, name) = split_path(source_path);
             let mut backup = joined(parent, b",");

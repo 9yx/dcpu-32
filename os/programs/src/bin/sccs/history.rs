@@ -38,15 +38,16 @@ pub(super) struct Revision<'a> {
     pub summary: Option<Vec<u8>>,
     pub adjusted_lists: Option<(Vec<u8>, Vec<u8>)>,
     policy: MrPolicy<'a>,
-    trace: Option<Trace>,
+    trace: Option<Trace<'a>>,
 }
 
-struct Trace {
+struct Trace<'a> {
     body: usize,
     lines: Vec<Range<usize>>,
     predecessor: u32,
     serial: u32,
     encoded: bool,
+    identification: Option<&'a [u8]>,
     include: BTreeSet<u32>,
     exclude: BTreeSet<u32>,
     ignore: BTreeSet<u32>,
@@ -298,8 +299,32 @@ fn listed_deltas(deltas: &BTreeMap<u32, Delta<'_>>, list: Option<&[u8]>) -> Resu
     Ok(listed)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Keywords {
+    Raw,
+    Expand,
+    RequireWhenConfigured,
+}
+
+pub(super) fn has_identification(text: &[u8]) -> bool {
+    text.windows(3).any(|word| {
+        word[0] == b'%' && word[2] == b'%' && b"MIRLBSDHTEGUYFPQCZWA".contains(&word[1])
+    })
+}
+
+pub(super) fn check_identification(text: &[u8], requirement: Option<&[u8]>) -> Result<(), DecodeError> {
+    let Some(required) = requirement else { return Ok(()); };
+    if required.is_empty() && has_identification(text)
+        || !required.is_empty() && text.windows(required.len()).any(|window| window == required)
+    {
+        Ok(())
+    } else {
+        Err(b"SCCS identification keyword requirement not met")
+    }
+}
+
 pub(super) fn decode<'a>(
-    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords,
     edit: Option<&Edit<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     decode_revision(archive, selection, module, keywords, edit, None)
@@ -390,6 +415,7 @@ struct Header<'a> {
     users: &'a [u8],
     flags: &'a [u8],
     description: &'a [u8],
+    identification: Option<&'a [u8]>,
 }
 
 fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Header<'a>, DecodeError> {
@@ -422,12 +448,14 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
     let mut floor = 0;
     let mut ceiling = u32::MAX;
     let mut locks = b"".as_slice();
+    let mut identification = None;
     let start = section_offset(archive, lines);
     let flags = loop {
         let line = lines.next().ok_or(FORMAT)?;
         if control(line, b't') == Some(b"") { break &archive[start..line_offset(archive, line)]; }
         let flag = control(line, b'f').ok_or(FORMAT)?;
-        let value = flag.get(1..).ok_or(FORMAT)?.trim_ascii();
+        let raw_value = flag.get(1..).ok_or(FORMAT)?;
+        let value = raw_value.trim_ascii();
         match flag.first() {
             Some(b'd') => default_sid = Some(value),
             Some(b'm') => module = Some(value),
@@ -435,6 +463,9 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
             Some(b'q') => custom = value,
             Some(b'b') => branches = true,
             Some(b'j') => joint = true,
+            Some(b'i') => identification = Some(
+                raw_value.strip_prefix(b" ").or_else(|| raw_value.strip_prefix(b"\t")).unwrap_or(raw_value)
+            ),
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
@@ -452,7 +483,7 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
     let description = &archive[start..line_offset(archive, end)];
 
     Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks,
-        users, flags, description })
+        users, flags, description, identification })
 
 }
 
@@ -620,11 +651,11 @@ pub(super) fn remove_delta(
 }
 
 fn decode_revision<'a>(
-    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords,
     edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
-    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks, .. } =
+    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks, identification, .. } =
         read_header(archive, &mut lines, edit)?;
 
     let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
@@ -705,7 +736,7 @@ fn decode_revision<'a>(
             body: lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line)),
             lines: Vec::new(), predecessor: selected,
             serial: deltas.keys().next_back().ok_or(FORMAT)?.checked_add(1).ok_or(FORMAT)?,
-            encoded, include: included, exclude: excluded,
+            encoded, identification, include: included, exclude: excluded,
             ignore: listed_deltas(&deltas, new.ignore)?,
             ids: deltas.values().filter(|delta| !delta.removed).map(|delta| delta.sid).collect(),
         })
@@ -714,9 +745,9 @@ fn decode_revision<'a>(
     };
 
     let raw = collect_revision(archive, lines, &deltas, &applied, trace.as_mut())?;
-    let text = if encoded {
-        decode_binary(&raw)?
-    } else if keywords {
+    let raw = if encoded { decode_binary(&raw)? } else { raw };
+    if matches!(keywords, Keywords::RequireWhenConfigured) { check_identification(&raw, identification)?; }
+    let text = if !encoded && !matches!(keywords, Keywords::Raw) {
         expand_keywords(&raw, delta.name, named_module.unwrap_or(module), kind, custom)
     } else {
         raw
@@ -760,7 +791,7 @@ fn delta_summary(deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>, rea
 
 fn collect_revision(
     archive: &[u8], lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
-    mut trace: Option<&mut Trace>,
+    mut trace: Option<&mut Trace<'_>>,
 ) -> Result<Vec<u8>, DecodeError> {
     let mut raw = Vec::new();
     walk_weave(lines, deltas, applied, |line, visible| {
@@ -817,9 +848,10 @@ pub(super) fn commit<'a>(
     archive: &'a [u8], base: &Selection<'_>, delta: NewDelta<'_>, editor: &Edit<'_>,
     notes: impl FnOnce(MrPolicy<'_>) -> Result<Notes, DecodeError>,
 ) -> Result<Update<'a>, DecodeError> {
-    let revision = decode_revision(archive, base, b"", false, Some(editor), Some(&delta))?;
+    let revision = decode_revision(archive, base, b"", Keywords::Raw, Some(editor), Some(&delta))?;
     if Some(revision.id) != base.revision { return Err(b"invalid SCCS checkout base SID"); }
     let trace = revision.trace.ok_or(FORMAT)?;
+    check_identification(delta.source, trace.identification)?;
     let (id, count) = sid(delta.id)?;
     if !matches!(count, 2 | 4) || trace.ids.contains(&id) { return Err(b"SCCS delta SID is already used or invalid"); }
     if !trace.encoded && needs_encoding(delta.source) {
@@ -902,7 +934,7 @@ pub(super) fn commit<'a>(
     seal(&mut output);
 
     let exact = Selection { revision: Some(delta.id), ..Selection::default() };
-    if decode(&output, &exact, b"", false, None)?.text != delta.source {
+    if decode(&output, &exact, b"", Keywords::Raw, None)?.text != delta.source {
         return Err(b"new SCCS delta did not reproduce the working file");
     }
     if !trace.ignore.is_empty() {
@@ -914,7 +946,7 @@ pub(super) fn commit<'a>(
         record.push(b'\n');
         output.splice(ignore_at..ignore_at, record);
         seal(&mut output);
-        decode(&output, &exact, b"", false, None)?;
+        decode(&output, &exact, b"", Keywords::Raw, None)?;
     }
     let diff = delta.report.then(|| DiffReport {
         before: trace.lines.into_iter().map(|line| &archive[line]).collect(),

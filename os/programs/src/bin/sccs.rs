@@ -212,7 +212,12 @@ fn get(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'
 fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
     let retrieve = |context: Option<&history::Edit<'_>>, pending: Option<(&[u8], Option<Stat>, &[u8])>| {
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
-        let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), context)?;
+        let keywords = if options.raw || options.edit || options.no_output {
+            history::Keywords::Raw
+        } else {
+            history::Keywords::RequireWhenConfigured
+        };
+        let revision = history::decode(&archive, &options.selection, module, keywords, context)?;
         let output = || {
             if let Some(summary) = &revision.summary {
                 if options.list_stdout {

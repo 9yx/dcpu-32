@@ -14,15 +14,16 @@ pub(in super::super) struct Changes<'a> {
 impl<'a> Changes<'a> {
     pub fn flag(&mut self, argument: &'a [u8], remove: bool) -> Option<()> {
         let (&name, value) = argument.split_first()?;
-        if value.iter().any(u8::is_ascii_control) { return None; }
+        if value.iter().any(|byte| byte.is_ascii_control() && !(name == b'i' && *byte == b'\t')) { return None; }
         let valid = match (name, remove) {
             (b'l', _) => value == b"a" || (remove && value.is_empty())
                 || (!value.is_empty() && value.split(|&byte| byte == b',').all(|field| release(field).is_some())),
-            (b'b' | b'c' | b'd' | b'f' | b'j' | b'm' | b'q' | b't' | b'v', true) => value.is_empty(),
+            (b'b' | b'c' | b'd' | b'f' | b'i' | b'j' | b'm' | b'q' | b't' | b'v', true) => value.is_empty(),
             (b'b' | b'j', false) => value.is_empty(),
             (b'c', false) => release(value).is_some(),
             (b'f', false) => release(value).is_some_and(|release| release < 9999),
             (b'd', false) => sid(value).is_ok(),
+            (b'i', false) => value.is_empty() || super::has_identification(value),
             (b'm' | b'q' | b't' | b'v', false) => true,
             _ => false,
         };

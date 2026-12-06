@@ -73,7 +73,7 @@ fn remove(
         };
 
         let selected = history::Selection { revision: Some(revision), ..history::Selection::default() };
-        let removed = history::decode(&archive, &selected, module, false, None)?;
+        let removed = history::decode(&archive, &selected, module, history::Keywords::Raw, None)?;
         let working_info = working_file(&working)?;
         let install = || {
             publish_file(&path, &updated.archive, Some(original), mode)?;
@@ -93,7 +93,7 @@ fn remove(
             let count = getgroups(&mut groups[..NGROUPS_MAX]).map_err(|_| b"cannot read group IDs".as_slice())?;
             groups[count] = getgid().map_err(|_| b"cannot read group ID".as_slice())?;
             let context = history::Edit { person: author, groups: &groups[..=count], branch: false, reserved: &reserved };
-            let base = history::decode(&updated.archive, &selection, module, false, Some(&context))?;
+            let base = history::decode(&updated.archive, &selection, module, history::Keywords::Raw, Some(&context))?;
             edit::reserve(&reservation, pending_info, &reservations, &base, &selection, author, &edit::timestamp(start)?, install)?;
             Some(base)
         } else {

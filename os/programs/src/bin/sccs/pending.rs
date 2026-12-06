@@ -177,7 +177,7 @@ fn restore(layout: Layout<'_>, path: &[u8], author: &[u8]) -> Result<(), Error> 
         }
 
         let (_, archive) = snapshot(&history)?;
-        let revision = history::decode(&archive, &Selection::default(), module, true, None)?;
+        let revision = history::decode(&archive, &Selection::default(), module, history::Keywords::Expand, None)?;
         let working_info = match lstat(&working) {
             Ok(info) if info.st_mode & S_IFMT == S_IFREG => Some(info),
             Ok(_) => return Err(b"refusing to replace a non-regular SCCS working file"),
