@@ -1,10 +1,12 @@
 #![no_std]
 #![no_main]
 
+#[path = "common/time_locale.rs"]
+mod time_locale;
+
 use core::fmt::{self, Write};
 use dcpu32_programs::{
     calendar::LocalTime,
-    calendar_format,
     io::{diagnostic, write_all},
     startup::Startup,
     terminal_messages::{device_path, terminal_name},
@@ -12,6 +14,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     close, open, stat, tcgetsid, ttyname, EINVAL, EIO, ENODEV, ENOTTY, ENXIO,
     O_NOCTTY, O_RDONLY, TTY_NAME_MAX,
+    calendar::{TimeLocale, format::format_localized},
     stat::{Stat, S_IFCHR, S_IFMT},
     time::{clock_gettime, last_realtime_change, CLOCK_REALTIME},
     utmpx::{self, Utmpx, BOOT_TIME, DEAD_PROCESS, INIT_PROCESS, LOGIN_PROCESS, NEW_TIME, OLD_TIME, USER_PROCESS},
@@ -118,6 +121,7 @@ fn report(start: &Startup<'_>, options: Options, file: Option<&[u8]>) -> Result<
         None
     };
     let zone = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or_default();
+    let locale = if options.quick { dcpu32_user::ffi::time_locale() } else { time_locale::from_environment(start) };
     let now = options.idle.then(|| clock_gettime(CLOCK_REALTIME).map(|time| time.tv_sec).ok()).flatten();
     let mut count = 0;
     if options.headings {
@@ -157,18 +161,18 @@ fn report(start: &Startup<'_>, options: Options, file: Option<&[u8]>) -> Result<
                 count += 1;
                 return Ok(());
             }
-            print_entry(entry, line, zone, now, &options)
+            print_entry(entry, line, zone, locale, now, &options)
         })?;
     }
     if let Some((before, after)) = clock_change {
         for (ut_type, ut_tv) in [(OLD_TIME, before), (NEW_TIME, after)] {
-            print_entry(Utmpx { ut_type, ut_tv, ..Utmpx::EMPTY }, b"", zone, now, &options)?;
+            print_entry(Utmpx { ut_type, ut_tv, ..Utmpx::EMPTY }, b"", zone, locale, now, &options)?;
         }
     }
     if options.quick {
         let mut line = Line::new();
         writeln!(line, "\n# users={count}").map_err(|_| EIO)?;
-        write_all(1, line.as_bytes())?;
+        line.flush()?;
     }
     Ok(())
 }
@@ -194,7 +198,7 @@ fn terminal_info(line: &[u8]) -> Option<Stat> {
 }
 
 fn print_entry(
-    entry: Utmpx, terminal: &[u8], zone: &[u8], now: Option<i64>, options: &Options,
+    entry: Utmpx, terminal: &[u8], zone: &[u8], locale: &TimeLocale, now: Option<i64>, options: &Options,
 ) -> Result<(), u32> {
     let mut line = Line::new();
     let (name, device) = match entry.ut_type {
@@ -219,7 +223,7 @@ fn print_entry(
     line.bytes(device)?;
     line.bytes(b" ")?;
     let local = LocalTime::new(entry.ut_tv.tv_sec, zone).ok_or(EINVAL)?;
-    calendar_format::format(&mut line, "%b %e %H:%M", &local).map_err(|_| EIO)?;
+    format_localized(&mut |bytes: &[u8]| line.bytes(bytes), b"%b %e %H:%M", &local, locale)?;
     if options.idle && entry.ut_type == USER_PROCESS {
         line.bytes(b" ")?;
         match now.zip(info).filter(|(_, info)| info.st_atim.tv_sec != 0 || info.st_atim.tv_nsec != 0) {
@@ -254,20 +258,28 @@ impl Line {
         Self { data: [0; 160], used: 0 }
     }
 
-    fn as_bytes(&self) -> &[u8] {
-        &self.data[..self.used]
+    fn flush(&mut self) -> Result<(), u32> {
+        write_all(1, &self.data[..self.used])?;
+        self.used = 0;
+        Ok(())
     }
 
-    fn bytes(&mut self, data: &[u8]) -> Result<(), u32> {
-        let end = self.used + data.len();
-        self.data.get_mut(self.used..end).ok_or(EIO)?.copy_from_slice(data);
-        self.used = end;
+    fn bytes(&mut self, mut data: &[u8]) -> Result<(), u32> {
+        while !data.is_empty() {
+            if self.used == self.data.len() {
+                self.flush()?;
+            }
+            let count = data.len().min(self.data.len() - self.used);
+            self.data[self.used..self.used + count].copy_from_slice(&data[..count]);
+            self.used += count;
+            data = &data[count..];
+        }
         Ok(())
     }
 
     fn finish(mut self) -> Result<(), u32> {
         self.bytes(b"\n")?;
-        write_all(1, self.as_bytes())
+        self.flush()
     }
 }
 

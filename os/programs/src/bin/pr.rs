@@ -7,16 +7,19 @@ extern crate alloc;
 mod layout;
 #[path = "common/lines.rs"]
 mod lines;
+#[path = "common/time_locale.rs"]
+mod time_locale;
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use dcpu32_programs::{
-    calendar::LocalTime, calendar_format,
+    calendar::LocalTime,
     io::{diagnostic, read_byte, write_all},
     startup::Startup,
 };
 use dcpu32_user::{
-    EINTR, EINVAL, O_RDONLY, close, fstat, isatty, open,
+    EINTR, EINVAL, ENOMEM, O_RDONLY, close, fstat, isatty, open,
+    calendar::{TimeLocale, format::format_localized},
     signal::{SIGINT, SigAction, raise, sigaction},
     time::{CLOCK_REALTIME, clock_gettime},
 };
@@ -118,6 +121,11 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     }
     let timezone = start.environment().find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or(b"");
+    let locale = if !options.plain && options.length > 10 {
+        time_locale::from_environment(start)
+    } else {
+        dcpu32_user::ffi::time_locale()
+    };
     let mut output = BufferedOutput::new(1);
     let mut stdin = LineReader::new();
     let mut errors = Vec::new();
@@ -145,7 +153,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         let columns = sources.len();
         let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal };
-        if columns != 0 && format(&mut io, &options, columns, None, b"", timezone).is_err() {
+        if columns != 0 && format(&mut io, &options, columns, None, b"", timezone, locale).is_err() {
             report(b"", b"cannot format or write input", false);
         }
     } else {
@@ -162,7 +170,7 @@ fn run(start: &Startup<'_>) -> i32 {
             let title = if fd.is_some() { path } else { b"" };
             let mut sources = [Some(source)];
             let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal };
-            if format(&mut io, &options, options.columns, fd, title, timezone).is_err() {
+            if format(&mut io, &options, options.columns, fd, title, timezone, locale).is_err() {
                 report(path, b"cannot format or write input", false);
                 break;
             }
@@ -184,18 +192,22 @@ fn run(start: &Startup<'_>) -> i32 {
 
 fn format(
     io: &mut GuestIo<'_>, options: &Options<'_>, columns: usize, file: Option<i32>,
-    title: &[u8], timezone: &[u8],
+    title: &[u8], timezone: &[u8], locale: &TimeLocale,
 ) -> Result<(), u32> {
-    let mut date = String::new();
+    let mut date = Vec::new();
     if !options.plain && options.length > 10 {
         let time = match file {
             Some(fd) => fstat(fd)?.st_mtim.tv_sec,
             None => clock_gettime(CLOCK_REALTIME)?.tv_sec,
         };
         let local = LocalTime::new(time, timezone).ok_or(EINVAL)?;
-        calendar_format::format(&mut date, "%b %e %H:%M %Y", &local).map_err(|_| EINVAL)?;
+        format_localized(&mut |bytes: &[u8]| {
+            date.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
+            date.extend_from_slice(bytes);
+            Ok(())
+        }, b"%b %e %H:%M %Y", &local, locale)?;
     }
-    layout::format(io, options, columns, options.header.unwrap_or(title), date.as_bytes())
+    layout::format(io, options, columns, options.header.unwrap_or(title), &date)
 }
 
 fn parse<'a>(start: &Startup<'a>) -> Option<(Options<'a>, Vec<&'a [u8]>)> {

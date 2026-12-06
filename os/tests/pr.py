@@ -33,6 +33,10 @@ printf 'double\n'
 pr -dt /short
 printf 'header\n'
 TZ=UTC0 pr -F -l12 -h report /short
+printf 'localized headers\n'
+TZ=UTC0 LC_TIME=ru_RU.UTF-8 pr -F -l12 -h report /short
+localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null
+TZ=EST5 LOCPATH=/tmp LC_TIME=timefmt pr -F -l12 -h report /short
 printf 'empty\n'
 pr /empty
 printf 'quiet\n'
@@ -45,6 +49,7 @@ fixtures = {
     "short": b"b1\n",
     "empty": b"",
     "long": b"abcdef\nuvwxyz\n",
+    "russian-time.src": b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n',
 }
 expected = b"""$ sh /checks
 a1|a3
@@ -90,13 +95,26 @@ Jan  1 00:00 1970 report Page 1
 
 
 b1
+\x0clocalized headers
+
+
+MONTH_UTF8  1 00:00 1970 report Page 1
+
+
+b1
+\x0c
+
+MONTH_CP1251 31 19:00 1969 report Page 1
+
+
+b1
 \x0cempty
 quiet
 b1
 quiet-status:1
 $ exit
 console: stopped
-"""
+""".replace(b"MONTH_UTF8", "янв.".encode()).replace(b"MONTH_CP1251", "дек.".encode("cp1251"))
 
 
 def add(archive, name, data, mode=0o644):
@@ -155,7 +173,7 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "pr", "printf"):
+        for name in ("sh", "pr", "printf", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in fixtures.items():
             add(archive, name, data)

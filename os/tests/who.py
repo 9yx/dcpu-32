@@ -28,6 +28,11 @@ records = b"".join((
     record(b"", b"", 0, 4),
     record(b"", b"", 0, 3),
 ))
+long_month = b"m" * 180
+long_time_source = (
+    b'LC_TIME\nabmon "Jan";"Feb";"Mar";"Apr";"May";"Jun";"Jul";"Aug";"Sep";"Oct";"'
+    + long_month + b'";"Dec"\nEND LC_TIME\n'
+)
 checks = br"""set -e
 who -q
 TZ=UTC0 who -qTam /records
@@ -43,6 +48,12 @@ TZ=UTC0 who -l /records
 TZ=UTC0 who -d /records
 TZ=UTC0 who -p /records
 TZ=UTC0 who -t /records
+TZ=UTC0 LC_TIME=ru_RU.UTF-8 who -b /records
+TZ=UTC0 LC_ALL=C LC_TIME=ru_RU.UTF-8 who -b /records
+localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null
+TZ=UTC0 LOCPATH=/tmp LC_TIME=timefmt who -t /records
+localedef -i /long-time.src -f UTF-8 /tmp/longtime >/dev/null
+TZ=UTC0 LOCPATH=/tmp LC_TIME=longtime who -b /records
 umask 022
 mkdir /tmp/.dcpu32-accounting
 cat /records >/tmp/.dcpu32-accounting/utmpx
@@ -67,7 +78,11 @@ expected = (
     b"initproc  Nov 14 22:13 22\n"
     b" old time Nov 14 22:13\n"
     b" new time Nov 14 22:13\n"
-    b"alice tty Nov 15 00:13\n"
+    + " system boot нояб. 14 22:13\n".encode()
+    + b" system boot Nov 14 22:13\n"
+    + " old time нояб. 14 22:13\n new time нояб. 14 22:13\n".encode("cp1251")
+    + b" system boot " + long_month + b" 14 22:13\n"
+    + b"alice tty Nov 15 00:13\n"
     b"NAME LINE TIME IDLE PID\n"
     b"alice tty Nov 14 22:13 . 1\n"
     b"bob pts/17 Nov 14 22:13 ? 14\n"
@@ -94,15 +109,15 @@ def receive(step, data):
     return "".join(f"{step} rx {byte}\n" for byte in data)
 
 
-def replay(image, volume, script):
+def replay(image, volume, script, max_steps=70_000_000):
     events.write_text(script)
-    return run([emulator, "run", image, "70000000", "--ram-mib", "16",
+    return run([emulator, "run", image, str(max_steps), "--ram-mib", "16",
                 "--disk-ro", volume, "--events", events, "--rtc-us", "1700000000000000"],
                capture_output=True, timeout=30)
 
 
-def boot(image, volume, commands, expected):
-    result = replay(image, volume, receive(0, commands))
+def boot(image, volume, commands, expected, max_steps=70_000_000):
+    result = replay(image, volume, receive(0, commands), max_steps)
     assert result.returncode == 0 and b"Halted " in result.stderr, result
     assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
 
@@ -127,18 +142,21 @@ with TemporaryDirectory() as temp:
     temp = Path(temp)
     volume = temp / "root.ustar"
     configured = temp / "configured.ustar"
-    archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat"),
-                  (("records", records), ("checks", checks), ("invalid", bytes(181))))
+    archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat", "localedef"),
+                  (("records", records), ("checks", checks), ("invalid", bytes(181)),
+                   ("russian-time.src", b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n'),
+                   ("long-time.src", long_time_source)))
     utf8_prefix = b"a" * 255 + "🙂 Л\u2003".encode()
     legacy_message = "Привет\n".encode("cp1251")
+    restart_script = b"who -q\nTZ=UTC0 who -b\nTZ=UTC0 LC_TIME=ru_RU.UTF-8 who -t\nTZ=UTC0 who am i\n"
     archive_files(configured, ("sh", "who", "date", "write", "echo"),
                   (("etc/console-login", b"root\n"), ("message", b"hello\x1b\x07\n"),
                    ("utf8-message", utf8_prefix + b"\x1b\x9b\xff\t\n\xe2\x82"),
-                   ("legacy-message", legacy_message)))
+                   ("legacy-message", legacy_message), ("restart", restart_script)))
     events = temp / "events"
     first_step = b"date -u 111423002023 >/dev/null"
     second_step = b"date -u 111423452023 >/dev/null"
-    restart = b"exec /bin/sh -c 'who -q; TZ=UTC0 who -b; TZ=UTC0 who -t; TZ=UTC0 who am i'"
+    restart = b"exec /bin/sh /restart"
     message = b"TZ=UTC0 write root /dev/tty </message"
     missing = b"write root pts/99 </message 2>/dev/null; echo $?"
     commands = b"\n".join((b"TZ=UTC0 who am i", message, missing, b"who -t",
@@ -153,9 +171,8 @@ with TemporaryDirectory() as temp:
         b"$ " + second_step + b"\n"
         b"$ " + restart + b"\nroot\n# users=1\n"
         b" system boot Nov 14 22:13\n"
-        b" old time Nov 14 23:00\n"
-        b" new time Nov 14 23:45\n"
-        b"root tty Nov 14 22:13\nconsole: stopped\n"
+        + " old time нояб. 14 23:00\n new time нояб. 14 23:45\n".encode()
+        + b"root tty Nov 14 22:13\nconsole: stopped\n"
     )
     utf8 = b"TZ=UTC0 LC_CTYPE=C.UTF-8 write root </utf8-message"
     legacy = b"TZ=UTC0 LC_CTYPE=ru_RU.CP1251 write root </legacy-message"
@@ -169,7 +186,7 @@ with TemporaryDirectory() as temp:
         b"$ exit\nconsole: stopped\n"
     )
     for image in (direct, ninep):
-        boot(image, volume, b"sh /checks\nexit $?\n", expected)
+        boot(image, volume, b"sh /checks\nexit $?\n", expected, max_steps=160_000_000)
         boot(image, configured, commands, configured_output)
         interrupt_write(image, configured)
         boot(image, configured, locale_commands, locale_output)
