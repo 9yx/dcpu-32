@@ -227,10 +227,18 @@ impl Region {
 
     pub fn offset(&self, delta: Point) -> Result<Self, Error> {
         let mut result = *self;
-        for rect in &mut result.rects[..result.len] {
+        result.offset_in_place(delta)?;
+        Ok(result)
+    }
+
+    pub fn offset_in_place(&mut self, delta: Point) -> Result<(), Error> {
+        // The bounding edges are the extrema of all member rectangles.
+        // Check them first so an overflow leaves the region unchanged.
+        self.bounds().offset(delta)?;
+        for rect in &mut self.rects[..self.len] {
             *rect = rect.offset(delta)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     #[inline(never)]

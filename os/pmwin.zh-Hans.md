@@ -14,6 +14,8 @@ WinSystemShutdown 通过图形服务启动 PM 关闭流程。服务依次将系�
 
 WinSetQueueProc 在队列所属线程中注册回调。WinSendQueueMsg 等待回调返回，并在队列属于其他线程时使用现有的 9P 发送端点。WinDispatchMsg 对没有窗口句柄的消息调用队列过程。原生 WinQueueWndProc 接受队列句柄。WinDefQueueProc 将应用程序消息发送到该队列的桌面顶层窗口。空回调会禁用队列过程，直到重新创建队列。
 
+EngCreateRectRgn、EngSetRectRgn、EngOffsetRgn、EngGetRgnBox、EngRectInRegion、EngCombineRgn 和 EngDestroyRgn 共享 PMGRE 的区域操作。原生调用显式接收 Gpi 上下文，区域句柄属于创建它的设备。EngCombineRgn 中省略的源表示目标区域。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

@@ -713,4 +713,7 @@ pub struct QueueApi {
     pub send_queue_message: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> usize,
     pub set_queue_proc: extern "C" fn(&mut Thread<'_>, u32, Option<WindowProc>) -> usize,
     pub def_queue_proc: WindowProc,
+    pub engine_region: extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::pmgre::RegionOperation<'_>, u32,
+    ) -> i32,
 }

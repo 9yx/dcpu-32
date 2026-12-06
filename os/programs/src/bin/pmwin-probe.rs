@@ -5966,6 +5966,7 @@ fn check_window_state(
     check_window_surface(&entry, api, thread, hab, child, (19, 30), b"native PMWIN child surface visible\n")?;
     check_window_dc_gpi(dc_api.open, child)?;
     check_window_dc_overdraw(&entry, thread, dc_api.open, root, child)?;
+    check_engine_regions(&entry, dc_api.open, root, child)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8013,6 +8014,98 @@ fn check_window_dc_overdraw(
     let restored = (set_bits(thread, parent, -2, WS_CLIPCHILDREN, WS_CLIPCHILDREN) == 1)
         .then_some(()).ok_or(line!());
     result.and(restored)
+}
+
+#[inline(never)]
+fn check_engine_regions(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, open: OpenWindowDc, hwnd: u32, other_window: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{Gpi, Point, Rect, region::RegionHandle};
+
+    let bounds: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(515, b"ENGGETRGNBOX")?) };
+    let set: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(516, b"ENGSETRECTRGN")?) };
+    let offset: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &Point) -> i32 =
+        unsafe { core::mem::transmute(entry(520, b"ENGOFFSETRGN")?) };
+    let create: extern "C" fn(&mut Gpi<'_>, &Rect, &mut Option<RegionHandle>) -> i32 =
+        unsafe { core::mem::transmute(entry(523, b"ENGCREATERECTRGN")?) };
+    let rect_in: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(524, b"ENGRECTINREGION")?) };
+    let combine: extern "C" fn(
+        &mut Gpi<'_>, &RegionHandle, Option<&RegionHandle>, Option<&RegionHandle>, i32,
+    ) -> i32 = unsafe { core::mem::transmute(entry(527, b"ENGCOMBINERGN")?) };
+    let destroy: extern "C" fn(&mut Gpi<'_>, &RegionHandle) -> i32 =
+        unsafe { core::mem::transmute(entry(531, b"ENGDESTROYRGN")?) };
+
+    // Keep the region operation's stack independent of the window regression.
+    // The resolved function pointers and window handles are process-wide.
+    run_engine_region_probe(move || {
+        let initial = Rect::new(10, 20, 40, 60);
+        let mut foreign_region = Box::write(Box::new_uninit(), None);
+        with_window_raster(open, other_window, |ps| {
+            if create(ps, &initial, &mut foreign_region) != 1 { return Err(line!()); }
+            Ok(())
+        })?;
+        let foreign_region = foreign_region.as_ref().as_ref().ok_or(line!())?;
+        with_window_raster(open, hwnd, |ps| {
+            let mut region = Box::write(Box::new_uninit(), None);
+            let mut neighbor = Box::write(Box::new_uninit(), None);
+            if create(ps, &initial, &mut region) != 1
+                || create(ps, &initial, &mut region) != 0
+                || create(ps, &Rect::new(34, 24, 60, 54), &mut neighbor) != 1
+            {
+                return Err(line!());
+            }
+            let region = region.as_ref().as_ref().ok_or(line!())?;
+            let neighbor = neighbor.as_ref().as_ref().ok_or(line!())?;
+            let mut out = Rect::default();
+            if bounds(ps, region, &mut out) != 2 || out != initial
+                || offset(ps, region, &Point::new(-3, 5)) != 1
+                || bounds(ps, region, &mut out) != 2 || out != Rect::new(7, 25, 37, 65)
+                || set(ps, region, &Rect::new(-6, 24, 34, 54)) != 1
+                || rect_in(ps, region, &Rect::new(0, 25, 30, 50)) != 3
+                || rect_in(ps, region, &Rect::new(100, 110, 120, 130)) != 1
+                || combine(ps, region, None, Some(neighbor), 1) != 2
+                || bounds(ps, region, &mut out) != 2 || out != Rect::new(-6, 24, 60, 54)
+            {
+                return Err(line!());
+            }
+
+            if bounds(ps, foreign_region, &mut out) != 0 || out != Rect::new(-6, 24, 60, 54)
+                || destroy(ps, foreign_region) != 0
+                || set(ps, region, &Rect::new(0, 0, 1, 1)) != 1
+                || set(ps, neighbor, &Rect::new(i32::MAX - 1, 0, i32::MAX, 1)) != 1
+                || combine(ps, region, None, Some(neighbor), 1) != 3
+                || offset(ps, region, &Point::new(1, 0)) != 0
+                || bounds(ps, region, &mut out) != 3 || out != Rect::new(0, 0, i32::MAX, 1)
+                || destroy(ps, region) != 1 || bounds(ps, region, &mut out) != 0
+                || destroy(ps, region) != 0 || destroy(ps, neighbor) != 1
+            {
+                return Err(line!());
+            }
+            Ok(())
+        })
+    })
+}
+
+fn run_engine_region_probe<F: FnOnce() -> Result<(), u32> + Send + 'static>(visit: F) -> Result<(), u32> {
+    unsafe extern "C" fn run<F: FnOnce() -> Result<(), u32>>(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        let visit = unsafe { Box::from_raw(argument.cast::<F>()) };
+        core::ptr::without_provenance_mut(visit().err().unwrap_or(0) as usize)
+    }
+
+    let argument = Box::into_raw(Box::new(visit));
+    let mut worker = 0;
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut worker, core::ptr::null(), run::<F>, argument.cast()) } != 0 {
+        drop(unsafe { Box::from_raw(argument) });
+        return Err(line!());
+    }
+    match dcpu32_user::pthread::thread_join(worker) {
+        Ok(0) => Ok(()),
+        Ok(check) => Err(check),
+        Err(_) => Err(line!()),
+    }
 }
 
 #[inline(never)]

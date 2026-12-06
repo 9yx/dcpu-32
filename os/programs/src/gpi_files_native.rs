@@ -709,7 +709,7 @@ extern "C" fn clip_select<'a>(ps: &mut Gpi<'a>, selection: &mut ClipSelection<'a
     kind as i32
 }
 
-extern "C" fn region_operation(ps: &mut Gpi<'_>, op: &mut RegionOperation<'_>, selector: u32) -> i32 {
+pub(crate) extern "C" fn region_operation(ps: &mut Gpi<'_>, op: &mut RegionOperation<'_>, selector: u32) -> i32 {
     use dcpu32_gpi::region::{CombineMode, Coverage};
     match (selector, op) {
         (pmgre::CREATE_REGION, RegionOperation::Create(rects, slot)) if slot.is_none() => {

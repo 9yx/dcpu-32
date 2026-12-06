@@ -222,6 +222,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     send_queue_message: queue_proc::send,
     set_queue_proc: queue_proc::set,
     def_queue_proc: queue_proc::default_proc,
+    engine_region: crate::gpi_files::region_operation,
 };
 
 fn device_rect(rect: RectL) -> Rect {

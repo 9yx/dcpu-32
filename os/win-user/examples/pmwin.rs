@@ -9,6 +9,8 @@ use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData, Point
 
 #[path = "pmwin/rects.rs"]
 mod rects;
+#[path = "pmwin/engine_regions.rs"]
+mod engine_regions;
 
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;

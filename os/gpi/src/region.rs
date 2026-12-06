@@ -319,9 +319,9 @@ impl<'a> Gpi<'a> {
 
     #[inline(never)]
     pub fn offset_region(&self, handle: &RegionHandle, delta: Point) -> GpiResult<()> {
-        let region = self.resolve_region(handle)?.offset(delta).map_err(region_error)?;
-        *handle.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)? = region;
-        Ok(())
+        self.validate_unselected_region(handle)?;
+        let mut region = handle.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
+        region.0.offset_in_place(raster::Point::new(delta.x, delta.y)).map_err(region_error)
     }
 
     /// None selects the destination as a source, without aliasing a writable handle.
