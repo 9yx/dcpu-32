@@ -162,10 +162,16 @@ extern "C" fn movable_title_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, f
     }
 }
 
-extern "C" fn box_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usize, second: usize) -> usize {
+pub(in crate::pmwin_abi) extern "C" fn box_proc(
+    thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usize, second: usize,
+) -> usize {
+    if thread.window_proc(hwnd).is_none() { return 0; }
     match msg {
         WM_PAINT => paint_box(thread, hwnd),
-        WM_COMMAND => choose(thread, hwnd, first as u16),
+        WM_COMMAND => {
+            choose(thread, hwnd, first as u16);
+            0
+        }
         WM_HELP if first as u16 == MBID_HELP && second as u16 == 1 => choose(thread, hwnd, MBID_HELP),
         WM_HELP => request_context_help(thread, hwnd),
         WM_CLOSE => close_box(thread, hwnd),

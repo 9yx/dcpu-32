@@ -655,4 +655,5 @@ pub struct QueueApi {
     pub titlebar_proc: WindowProc,
     pub size_border_proc: WindowProc,
     pub desktop_proc: WindowProc,
+    pub message_box_proc: WindowProc,
 }

@@ -122,6 +122,8 @@ HK_DESTROYWINDOW 在窗口所属线程中调用，调用时 WM_DESTROY 窗口过
 
 WinMessageBox 创建标准模态消息框并返回选中按钮的 MBID。它使用 PM 控件、系统图标以及带有 MSGF_MESSAGEBOX 的模态消息循环。它支持标准按钮组合、键盘导航和指定默认按钮。如果有取消按钮，按 Escape 即可取消。应用程序模态模式在调用期间禁用所有者窗口。MB_SYSTEMMODAL 使用 9P 图形会话的输入限制，并在返回时恢复先前的系统模态窗口。 MB_ICONHAND 的硬系统模态和完整的系统菜单命令仍待实现。
 
+WinMessageBoxWndProc 公开 WinMessageBox 安装的同一个原生窗口过程。 按钮命令由窗口过程返回零。WinMessageBox 返回所选的 MBID。
+
 HK_HELP 按后注册者优先的顺序调用当前消息队列的帮助钩子，并在首次收到非零返回值时停止。钩子会收到帮助模式、主题、子主题以及使用桌面坐标的矩形。应用程序加速键表处理完毕后，默认的 F1 加速键可触发帮助。普通窗口、框架、菜单和消息框各自为 WM_HELP 提供上下文。 WinCallHelpHook 可直接调用同一队列的钩子链，并传入指定矩形或空指针。
 
 标准按钮过程（WinButtonWndProc）处理 BM_CLICK、选中和高亮状态、默认按钮标志以及单选按钮组的选择。普通按钮将命令、系统命令或帮助消息投递给所有者。复选框和单选按钮同步发送 WM_CONTROL。消息框使用同一个过程。 用户定义按钮通过 BN_PAINT 将临时呈现空间及当前和上一次绘制标志传给本地所有者。 直接创建按钮或从对话框模板加载时，BTNCDATA 指定初始选中和高亮状态。选中的单选按钮参与 Tab 键导航。 普通按钮可显示来自原生 BTNCDATA 句柄或已加载对话框中 #id 资源的位图或图标。BS_TEXT 将文字放在图像下方。 BS_AUTOSIZE 自动设置创建时指定为 -1 的尺寸。BM_AUTOSIZE 根据当前内容调整笔记本按钮的尺寸。 按钮和静态标签根据文本响应 WM_MATCHMNEMONIC。默认对话框处理程序在匹配时移动焦点或激活已获得焦点的按钮，并处理 Tab、方向键、Enter 和 Escape。 Tab 和方向键跳过隐藏或禁用的控件。未设置 BS_NOCURSORSELECT 时，方向键会选中自动单选按钮。

@@ -1851,16 +1851,16 @@ fn check_message_box(
     type Find = extern "C" fn(&Thread<'_>, u32, u16) -> u32;
     type Query = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
     struct Probe {
-        find: Find, enabled: IsWindowEnabled, sys_modal: Query, focus: Query,
+        find: Find, enabled: IsWindowEnabled, visible: IsWindowEnabled, sys_modal: Query, focus: Query,
         send: SendWindow, update: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
-        owner: u32, code: u32, window: u32, observed: bool,
+        proc: WindowProc, owner: u32, code: u32, window: u32, observed: bool,
     }
 
     extern "C" fn filter(thread: &mut Thread<'_>, _: u32, msg: &mut Message, code: u32) -> u32 {
         if msg.id != 0x4ab || code != MSGF_MESSAGEBOX { return 0; }
         let probe = unsafe { &mut *(msg.param1 as *mut Probe) };
         probe.window = (probe.find)(thread, HWND_DESKTOP, 0x23a);
-        let system = matches!(msg.param2, 0x0f | 0x100);
+        let system = matches!(msg.param2, 0x0f | 0x100 | 0x200);
         let default = if system { 1 } else { 7 };
         let button = (probe.find)(thread, probe.window, default);
         probe.observed = probe.window != 0 && button != 0 && (probe.enabled)(thread, probe.owner) == 0
@@ -1875,6 +1875,15 @@ fn check_message_box(
         }
         probe.code = code;
         msg.window = probe.window;
+        if msg.param2 == 0x200 {
+            probe.observed = probe.observed
+                && (probe.proc)(thread, probe.window, dcpu32_win_user::pmwin::WM_INITDLG, button as usize, 0) == 0
+                && (probe.proc)(thread, probe.window, WM_COMMAND, 2, 1) == 0
+                && (probe.visible)(thread, probe.window) == 0;
+            if probe.observed { return 1; }
+            msg.id = WM_QUIT;
+            return 0;
+        }
         (msg.id, msg.param1, msg.param2) = match (probe.window, msg.param2) {
             (0, _) => (WM_QUIT, 0, 0),
             (_, 0x20) => (WM_HELP, 0, 3),
@@ -1903,13 +1912,17 @@ fn check_message_box(
     let mut probe = Probe {
         find: unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) },
         enabled: unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) },
+        visible: unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) },
         sys_modal: unsafe { core::mem::transmute(entry(82, b"WINQUERYSYSMODALWINDOW")?) },
         focus: unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) },
         send: unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) },
         update: unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) },
+        proc: unsafe { core::mem::transmute(entry(187, b"WINMESSAGEBOXWNDPROC")?) },
         owner, code: 0, window: 0, observed: false,
     };
-    if owner == 0 { return Err(line!()); }
+    if owner == 0 || (probe.proc)(thread, 0, dcpu32_win_user::pmwin::WM_INITDLG, 0, usize::MAX) != 0 {
+        return Err(line!());
+    }
     if show(thread, owner, 1) != 1 { return Err(line!()); }
     if set(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 { return Err(line!()); }
     HELP_TRACE.store(0, Relaxed);
@@ -1925,7 +1938,11 @@ fn check_message_box(
         return Err(line!());
     }
     HELP_TRACE.store(0, Relaxed);
-    for (style, help, key, answer, trace) in [(0x2114, 0x20, 0x1e, 7, 1), (0x7001, 0x100, 0x0f, 2, 3)] {
+    for (style, help, key, answer, trace) in [
+        (0x2114, 0x20, 0x1e, 7, 1),
+        (0x7001, 0x100, 0x0f, 2, 3),
+        (0x7001, 0x100, 0x200, 2, 3),
+    ] {
         probe.observed = false;
         let probe_pointer = core::ptr::from_mut(&mut probe) as usize as u32;
         if (api.post)(thread, 0, 0x4ab, probe_pointer, help) != 1
