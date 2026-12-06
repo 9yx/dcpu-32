@@ -1,9 +1,10 @@
-//! Streaming counts in the guest's current single-byte locale.
+//! Streaming byte and text counts for wc.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Counts {
     pub lines: u64,
     pub words: u64,
     pub bytes: u64,
+    pub chars: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -31,20 +32,30 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn push(&mut self, data: &[u8], fields: Fields) {
+    pub fn push_bytes(&mut self, data: &[u8], fields: Fields) {
         self.counts.bytes += data.len() as u64;
         if fields.has(Fields::LINES) {
             self.counts.lines += count_lines(data) as u64;
         }
-        if fields.has(Fields::WORDS) {
-            let mut starts = 0;
-            for &byte in data {
-                let word = !matches!(byte, b'\t'..=b'\r' | b' ');
-                starts += usize::from(word && !self.in_word);
-                self.in_word = word;
+    }
+
+    /// Count complete characters and return the consumed byte count. The decoder
+    /// returns a width and whitespace flag, or None for an incomplete character.
+    pub fn push_text(
+        &mut self, data: &[u8], words: bool, eof: bool,
+        decode: impl Fn(&[u8]) -> Option<(usize, bool)>,
+    ) -> usize {
+        let mut used = 0;
+        while used < data.len() {
+            let Some((width, space)) = decode(&data[used..]).or(eof.then_some((1, false))) else { break };
+            used += width;
+            self.counts.chars += 1;
+            if words {
+                self.counts.words += u64::from(!space && !self.in_word);
+                self.in_word = !space;
             }
-            self.counts.words += starts as u64;
         }
+        used
     }
 
     pub fn counts(self) -> Counts {
@@ -81,6 +92,7 @@ impl Counts {
         self.lines += other.lines;
         self.words += other.words;
         self.bytes += other.bytes;
+        self.chars += other.chars;
     }
 }
 
@@ -92,9 +104,26 @@ mod tests {
     fn word_state_spans_buffers_and_only_lf_counts_as_newline() {
         let mut counter = Counter::default();
         for block in [b"ab".as_slice(), b"cd\x0bxy\r", b"z\nlast", b""] {
-            counter.push(block, Fields::new(0));
+            counter.push_bytes(block, Fields::new(0));
+            counter.push_text(block, true, false, |text| {
+                Some((1, matches!(text[0], b'\t'..=b'\r' | b' ')))
+            });
         }
-        assert_eq!(counter.counts(), Counts { lines: 1, words: 4, bytes: 14 });
+        assert_eq!(counter.counts(), Counts { lines: 1, words: 4, bytes: 14, chars: 14 });
+    }
+
+    #[test]
+    fn incomplete_character_remains_pending_without_ending_the_word() {
+        let mut counter = Counter::default();
+        let decode = |bytes: &[u8]| match bytes[0] {
+            0xe2 if bytes.len() < 3 => None,
+            0xe2 => Some((3, true)),
+            _ => Some((1, false)),
+        };
+        assert_eq!(counter.push_text(b"a\xe2", true, false, decode), 1);
+        assert_eq!(counter.push_text(b"\xe2\x80\x83b\xe2", true, false, decode), 4);
+        assert_eq!(counter.push_text(b"\xe2", true, true, decode), 1);
+        assert_eq!(counter.counts(), Counts { lines: 0, words: 2, bytes: 0, chars: 4 });
     }
 
     #[test]

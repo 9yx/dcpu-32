@@ -171,7 +171,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 - `wait "$!"` 按关联 PID 返回后台启动的状态。启用 `pipefail` 时，它等待管道的所有阶段。`wait %1` 等待作业 #1 的所有阶段并返回其最终状态。有多个参数时，结果由最后一个决定。未知 PID 产生 127。不带参数的 `wait` 等待已知作业、返回 0 并释放其保存的状态。shell 按 PID 最多存储 25 个已收集的状态，包括在 `Done` 通知之后。Ctrl+C 以代码 130 中断交互式等待，并允许重复它。[wait 实现](src/shell/wait.rs)
 
-`cat [-u] [file ...]` 将文件复制到 stdout。没有文件或使用操作数 `-` 时，读取 stdin。`wc [-c|-m] [-lw] [file ...]` 统计字节、单字节区域设置的字符、换行和单词。没有参数时，它打印换行、单词和字节的数量。没有 LF 的未完成行不会增加行数。
+`cat [-u] [file ...]` 将文件复制到 stdout。没有文件或使用操作数 `-` 时，读取 stdin。`wc [-c|-m] [-lw] [file ...]` 统计字节、字符、换行和单词。字符解码和空白判定遵循 `LC_CTYPE`，每个无法解码的字节计为一个非空白字符。没有参数时，它打印换行、单词和字节的数量。没有 LF 的未完成行不会增加行数。 [POSIX wc](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/wc.html)
 
 `iconv -f WINDOWS-1251 -t UTF-8 /data > /tmp/utf8` 转换文件并将结果写入 stdout。操作数 `-` 或没有文件时选择 stdin。`iconv -l` 列出可用的名称和别名 UTF-8、UTF-16、UTF-32、UTF-16LE、UTF-16BE、UTF-32LE、UTF-32BE、ISO-8859-1、ASCII、Windows-1251、KOI8-R、CP866 和 ISO-8859-5。如果只指定一种编码，另一种则取自区域设置。 `UTF-16` 和 `UTF-32` 输入按开头的字节顺序标记（BOM）确定字节序，无标记时使用大端序。输出采用大端序，每个非空的文件转换结果写入一个标记。明确指定 LE 或 BE 时，U+FEFF 作为字符保留。
 
