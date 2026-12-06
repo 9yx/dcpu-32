@@ -46,7 +46,9 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs create file...` stores existing working files in new SCCS v4 histories. It saves each original as `,file` and installs the initial revision as a read-only working copy with expanded keywords. It accepts the history initialization options from `admin`. Existing histories and backup files are protected from replacement. With a configured project layout, the backup remains beside the named input and the working copy is installed in the current directory.
 
-`sccs admin -i[source] [-r release] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
+`sccs admin -i[source] [-r SID] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
+
+An initial SID may specify a release alone (`-r3` means `3.1`) or a release and level (`-r3.2`). Explicit zero branch components are accepted and omitted from the resulting SID. `sccs admin -n -` reads new `s.` pathnames from standard input, one per line.
 
 `sccs admin [-a login] [-e login] [-f flag] [-d flag] [-t[description]] history...` updates v4 metadata while preserving the revisions. Logins and numeric group IDs can be prefixed with `!` to deny edits. Bare `-t` removes the description. Supported flags are `b`, `c`, `d`, `f`, `i`, `j`, `l`, `m`, `n`, `q`, `t` and `v`. Use `-dl1,2` to unlock specific releases or `-dla` to clear the lock list.
 

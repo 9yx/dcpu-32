@@ -1134,6 +1134,50 @@ $ exit 0
 console: stopped
 """
 
+sccs_initial_sid_script = br"""set -e
+cd /tmp
+echo 'original %I%' > initial
+/bin/sccs admin -iinitial -r03.002.0.0 s.demo
+test "$(/bin/sccs prs -d:I: s.demo)" = 3.2
+test "$(/bin/sccs get -sp -r3 s.demo)" = 'original 3.2'
+/bin/sccs edit -s s.demo
+read base next author date time < p.demo
+test "$base/$next" = 3.2/3.3
+echo 'updated %I%' > demo
+/bin/sccs delta -syupdated s.demo
+test "$(/bin/sccs get -sp s.demo)" = 'updated 3.3'
+for sid in 3.0 3.2.1 3.2.0.1 3.2.0.0.0 10000.1; do
+    if /bin/sccs admin -iinitial -r"$sid" s.rejected 2>/dev/null; then exit 70; fi
+    test ! -e s.rejected
+    test ! -e z.rejected
+done
+/bin/printf '%s\n' s.first note 's.second entry' | /bin/sccs admin -n -
+test -f s.first
+test -f 's.second entry'
+test ! -e note
+test ! -e z.first
+test ! -e 'z.second entry'
+/bin/printf '%s\n' s.listed | /bin/sccs admin -iinitial -r 4.5 -
+test "$(/bin/sccs get -sp s.listed)" = 'original 4.5'
+if /bin/printf '%s\n' s.ambiguous | /bin/sccs admin -i - 2>/dev/null; then exit 71; fi
+test ! -e s.ambiguous
+/bin/touch z.locked
+if /bin/sccs admin -iinitial -r4.5 s.locked 2>/dev/null; then exit 72; fi
+test -f z.locked
+test ! -e s.locked
+echo 'created %I%' > created
+/bin/sccs -p . create -r7.4 created >/dev/null
+test "$(/bin/cat created)" = 'created 7.4'
+test "$(/bin/cat ,created)" = 'created %I%'
+/bin/sccs admin -h s.demo s.first 's.second entry' s.listed s.created
+echo sccs-initial-sid-ok
+"""
+sccs_initial_sid_expected = b"""$ /bin/sh /sccs-initial-sid-checks
+sccs-initial-sid-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_admin_metadata_script = br"""set -e
 cd /tmp
 echo '%M% %Q% %Y% %I%' > initial
@@ -2330,6 +2374,7 @@ with TemporaryDirectory() as temporary:
             ("s.keyword-fields", sccs_keyword_fields_history),
             ("expected-binary-prefixes", binary_with_prefixes),
             ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
+            ("sccs-initial-sid-checks", sccs_initial_sid_script),
             ("sccs-identification-checks", sccs_identification_script),
             ("sccs-null-deltas-checks", sccs_null_deltas_script),
             ("sccs-edit-checks", sccs_edit_script),
@@ -2419,6 +2464,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-batch-get-checks\nexit 0\n", sccs_batch_get_expected),
         (b"/bin/sh /sccs-keyword-fields-checks\nexit 0\n", sccs_keyword_fields_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
+        (b"/bin/sh /sccs-initial-sid-checks\nexit 0\n", sccs_initial_sid_expected),
         (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),
         (b"/bin/sh /sccs-null-deltas-checks\nexit 0\n", sccs_null_deltas_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),

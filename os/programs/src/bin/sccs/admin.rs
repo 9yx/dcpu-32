@@ -15,7 +15,7 @@ struct Options<'a> {
     source: Option<&'a [u8]>,
     description: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
-    release: Option<u32>,
+    initial_sid: Option<(u32, u32)>,
     metadata: Changes<'a>,
     requests: Option<&'a [u8]>,
 }
@@ -33,7 +33,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
     let Some(options) = parse(&mut args) else { return usage(); };
     if !options.create && options.source.is_none() {
         let paths: Vec<_> = args.collect();
-        if paths.is_empty() || options.release.is_some() || options.requests.is_some()
+        if paths.is_empty() || options.initial_sid.is_some() || options.requests.is_some()
             || options.comment.is_some() || options.binary
         {
             return usage();
@@ -46,17 +46,34 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
             modify(layout, path, &options.metadata, description.as_deref())
         });
     }
-    let Some(first) = args.next() else { return usage(); };
-    if (options.source.is_none() && options.release.is_some())
-        || (options.source.is_some() && args.peek().is_some())
-    {
+    let operands: Vec<_> = args.collect();
+    if operands.is_empty() || (options.source.is_none() && options.initial_sid.is_some()) {
         return usage();
     }
+    let names;
+    let paths = if operands == [b"-".as_slice()] {
+        if options.source == Some(b"-") { return usage(); }
+        names = match input(b"-", read_file) {
+            Ok(names) => names,
+            Err(_) => {
+                diagnostic(NAME, b"-", b"cannot read new SCCS history names");
+                return 1;
+            }
+        };
+        names.split(|&byte| byte == b'\n').filter(|path| {
+            let name = split_path(path).1;
+            name.starts_with(b"s.") && name.len() > 2
+        }).collect()
+    } else {
+        operands
+    };
+    let Some(&first) = paths.first() else { return 0; };
+    if options.source.is_some() && paths.len() > 1 { return usage(); }
 
     match Create::prepare(start, &options) {
         Ok(create) => {
             let mut failed = false;
-            for path in core::iter::once(first).chain(args) {
+            for path in paths {
                 if let Err(message) = create.write(start, layout, &options, path) {
                     diagnostic(NAME, path, message);
                     failed = true;
@@ -94,7 +111,7 @@ pub(super) fn create<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Ite
 }
 
 fn create_usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs create [-b] [-f flag] [-i[source]] [-m list] [-r release] [-tdescription] [-ycomment] file...");
+    diagnostic(NAME, b"", b"usage: sccs create [-b] [-f flag] [-i[source]] [-m list] [-r SID] [-tdescription] [-ycomment] file...");
     2
 }
 
@@ -133,8 +150,8 @@ fn parse<'a>(args: &mut Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<Opti
                         if argument.is_none() { return None; }
                         options.requests = argument;
                     } else {
-                        options.release = argument.and_then(release);
-                        if options.release.is_none() { return None; }
+                        options.initial_sid = argument.and_then(history::initial_trunk_sid);
+                        if options.initial_sid.is_none() { return None; }
                     }
                     break;
                 }
@@ -146,7 +163,7 @@ fn parse<'a>(args: &mut Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<Opti
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs admin [-i[source] [-r release] | -n] [-a login] [-e login] [-f flag] [-d flag] [-t[description]] history... | sccs admin {-h|-z} history...");
+    diagnostic(NAME, b"", b"usage: sccs admin [-i[source] [-r SID] | -n] [-a login] [-e login] [-f flag] [-d flag] [-t[description]] history... | sccs admin {-h|-z} history...");
     2
 }
 
@@ -185,11 +202,6 @@ fn validate(layout: Layout<'_>, path: &[u8], repair: bool) -> Result<(), Error> 
     }
 }
 
-fn release(bytes: &[u8]) -> Option<u32> {
-    if !bytes.iter().all(u8::is_ascii_digit) { return None; }
-    core::str::from_utf8(bytes).ok()?.parse().ok().filter(|value| (1..=9999).contains(value))
-}
-
 struct Create {
     source: Vec<u8>,
     description: Vec<u8>,
@@ -215,18 +227,26 @@ impl Create {
             comment
         };
         let comment = options.comment.map_or_else(default_comment, <[u8]>::to_vec);
-        let sid = format!("{}.1", options.release.unwrap_or(1));
+        let (release, level) = options.initial_sid.unwrap_or((1, 1));
+        let sid = format!("{release}.{level}");
         Ok(Self { source, description, timestamp, author, comment, sid })
     }
 
     fn write(&self, start: &Startup<'_>, layout: Layout<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {
         let (history_path, working, _) = layout.paths(path)?;
-        if options.source.is_some() {
-            history::check_identification(&self.source, options.metadata.value(b'i'))?;
-        }
-        let contents = self.archive(start, options, &working, &self.source)?;
-        publish_file(&history_path, &contents, None, 0o444)
-            .map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+        edit::locked(&history_path, || {
+            match lstat(&history_path) {
+                Err(ENOENT) => (),
+                Err(_) => return Err(b"cannot check new SCCS history path"),
+                Ok(_) => return Err(b"cannot create history without replacing an existing file"),
+            }
+            if options.source.is_some() {
+                history::check_identification(&self.source, options.metadata.value(b'i'))?;
+            }
+            let contents = self.archive(start, options, &working, &self.source)?;
+            publish_file(&history_path, &contents, None, 0o444)
+                .map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+        })
     }
 
     fn archive(

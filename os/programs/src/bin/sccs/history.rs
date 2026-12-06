@@ -185,16 +185,28 @@ fn number(bytes: &[u8]) -> Result<u32, DecodeError> {
     core::str::from_utf8(bytes).ok().and_then(|value| value.parse().ok()).ok_or(FORMAT)
 }
 
-fn sid(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
+fn sid_components(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
     let mut fields = [0; 4];
     let mut count = 0;
     for field in bytes.split(|&byte| byte == b'.') {
-        let field = number(field)?;
-        if count == fields.len() || field == 0 { return Err(FORMAT); }
-        fields[count] = field;
+        *fields.get_mut(count).ok_or(FORMAT)? = number(field)?;
         count += 1;
     }
     Ok((fields, count))
+}
+
+fn sid(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
+    let (fields, count) = sid_components(bytes)?;
+    if fields[..count].contains(&0) { return Err(FORMAT); }
+    Ok((fields, count))
+}
+
+pub(super) fn initial_trunk_sid(bytes: &[u8]) -> Option<(u32, u32)> {
+    let ([release, level, branch, sequence], count) = sid_components(bytes).ok()?;
+    if !(1..=9999).contains(&release) || (count > 1 && level == 0) || branch != 0 || sequence != 0 {
+        return None;
+    }
+    Some((release, level.max(1)))
 }
 
 pub(super) fn full_sid(bytes: &[u8]) -> bool {
