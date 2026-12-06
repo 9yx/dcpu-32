@@ -57,8 +57,7 @@ impl<'a, D: BlockDevice> BootExports<'a, D> {
 }
 
 impl<'a, A: Tree> BootTrees<'a, A> {
-    // Archive root, 13 open files and two walks, plus the mutable root and
-    // up to two fids per tmpfs inode, with room for temporary walks.
+    // Shared by the boot exports, including fids for temporary walks.
     pub const FID_CAPACITY: usize = 96;
 
     pub const fn with_root(root: A, ram: &'a mut [u8]) -> Self {

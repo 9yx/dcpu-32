@@ -36,10 +36,10 @@ fn lookup_attributes(
         }
     }
 }
-// One root and two walking fids can be live in addition to the open files.
-const OPEN_FILES: usize = 13;
-const BOOT_INPUT: usize = OPEN_FILES;
-const BOOT_OUTPUT: usize = OPEN_FILES + 1;
+// Reserve the last two local handles for the boot console.
+const OPEN_FILES: usize = u32::BITS as usize - 2;
+const BOOT_INPUT: RemoteHandle = RemoteHandle::new(OPEN_FILES);
+const BOOT_OUTPUT: RemoteHandle = RemoteHandle::new(OPEN_FILES + 1);
 
 #[derive(Clone, Copy)]
 struct OpenFile {
@@ -910,7 +910,7 @@ impl ArchivePort for ArchiveMount<'_> {
         match terminal.open(device, qid, O_WRONLY) {
             Ok(output) => {
                 self.console = Some([input, output]);
-                Ok([RemoteHandle::new(BOOT_INPUT), RemoteHandle::new(BOOT_OUTPUT)])
+                Ok([BOOT_INPUT, BOOT_OUTPUT])
             }
             Err(errno) => {
                 terminal.close(input.fid);
