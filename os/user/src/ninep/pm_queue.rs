@@ -63,6 +63,7 @@ pub const QUERY_CLIPBOARD_VIEWER: u32 = 50;
 pub const SET_CLIPBOARD_VIEWER: u32 = 51;
 pub const QUERY_SYS_VALUE: u32 = 52;
 pub const SET_SYS_VALUE: u32 = 53;
+pub const SV_INSERTMODE: i16 = 59;
 pub const DESKTOP_ALARM: u32 = 54;
 pub const QUERY_SYS_COLOR: u32 = 55;
 pub const SET_SYS_COLORS: u32 = 56;

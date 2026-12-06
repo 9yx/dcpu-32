@@ -25,8 +25,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut flashed = false;
     let mut track_phase = 0;
     let mut hit_test = false;
-    // Cover button and modal message-box painting, the flash timer and tracking round trips.
-    for _ in 0..670_000 {
+    // Cover entry field editing, modal painting, the flash timer and tracking round trips.
+    for _ in 0..700_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let static_pointer = b"native PMWIN static pointer\n";

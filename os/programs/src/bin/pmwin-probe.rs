@@ -1439,6 +1439,7 @@ fn check_entry_field(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
     owner: u32,
 ) -> Result<(), u32> {
+    use dcpu32_user::ninep::pm_queue::SV_INSERTMODE;
     use dcpu32_win_user::pmwin::{CursorInfo, CURSOR_FLASH, CURSOR_FRAME};
 
     let standard: WindowProc = unsafe { core::mem::transmute(entry(183, b"WINEDITWNDPROC")?) };
@@ -1456,6 +1457,10 @@ fn check_entry_field(
         unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
     let caret: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32 =
         unsafe { core::mem::transmute(entry(101, b"WINQUERYCURSORINFO")?) };
+    let query_value: extern "C" fn(u32, i16) -> i32 =
+        unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
+    let set_value: extern "C" fn(u32, i16, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(150, b"WINSETSYSVALUE")?) };
     let control = [8u16, 6, 1, 3];
     let window = unsafe { (api.create_window)(thread, &CreateWindow {
         presentation: core::ptr::null(), control: control.as_ptr().cast(), id: 52, behind: HWND_TOP,
@@ -1464,6 +1469,9 @@ fn check_entry_field(
     }) };
     let mut buffer = [0; 12];
     if window == 0 || standard(thread, window, 0x3a, 0, 0) != 1
+        || query_value(HWND_DESKTOP, SV_INSERTMODE) != 1
+        || standard(thread, owner, 0x14c, 0, 0) != 0
+        || query_value(HWND_DESKTOP, SV_INSERTMODE) != 1
         || send(thread, window, 0x141, 0, 0) != 0x0003_0001
         || send(thread, window, 0x145, 0, 0) != 1
         || send(thread, window, dcpu32_win_user::pmwin::WM_CHAR as u16, 0x0001_0001, b'x' as usize) != 1
@@ -1506,12 +1514,36 @@ fn check_entry_field(
     if send(thread, window, 0x142, 0x0001_0001, 0) != 1
         || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.position.x <= first.x
         || send(thread, window, 0x14c, 0, 0) != 1
+        || query_value(HWND_DESKTOP, SV_INSERTMODE) != 0
         || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.size.x <= 1
         || cursor.flags != CURSOR_FLASH | CURSOR_FRAME
         || send(thread, window, 0x142, 0x0002_0000, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 0
         || send(thread, window, 0x142, 0, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 1
         || focus(thread, HWND_DESKTOP, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 0
         || destroy(thread, window) != 1
+    {
+        return Err(line!());
+    }
+    let other = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 53, behind: HWND_TOP,
+        owner, height: 22, width: 58, y: 80, x: 150, style: 0x8002_0000,
+        text: c"ABC".as_ptr().cast(), class: 0xffff_0006usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    let char_msg = dcpu32_win_user::pmwin::WM_CHAR as u16;
+    if other == 0 || focus(thread, HWND_DESKTOP, other) != 1
+        || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.window != other || cursor.flags & CURSOR_FRAME == 0
+        || send(thread, other, char_msg, 0x0001_0001, b'X' as usize) != 1
+        || unsafe { query(thread, other, 12, buffer.as_mut_ptr()) } != 3 || &buffer[..4] != b"XBC\0"
+        || send(thread, other, char_msg, 0x0001_0002, 0x001a_0000) != 1
+        || query_value(HWND_DESKTOP, SV_INSERTMODE) != 1
+        || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.flags != CURSOR_FLASH
+        || send(thread, other, char_msg, 0x0001_0001, b'Y' as usize) != 1
+        || unsafe { query(thread, other, 12, buffer.as_mut_ptr()) } != 4 || &buffer[..5] != b"XYBC\0"
+        || set_value(HWND_DESKTOP, SV_INSERTMODE, 0) != 1
+        || send(thread, other, char_msg, 0x0001_0001, b'Z' as usize) != 1
+        || unsafe { query(thread, other, 12, buffer.as_mut_ptr()) } != 4 || &buffer[..5] != b"XYZC\0"
+        || set_value(HWND_DESKTOP, SV_INSERTMODE, 1) != 1
+        || destroy(thread, other) != 1
     {
         return Err(line!());
     }

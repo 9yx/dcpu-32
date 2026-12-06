@@ -124,6 +124,8 @@ WC_ENTRYFIELD 使用 WinEditWndProc 编辑单行文本。ENTRYFDATA 设置文本
 
 有焦点的输入字段使用会话的闪烁插入光标。覆盖模式下光标会改变形状，选中文本时光标会隐藏。ES_AUTOTAB 会在追加到末尾的字符填满字段时，将焦点移到对话框中的下一个 Tab 停靠点。
 
+输入字段共享会话的 SV_INSERTMODE 设置。EM_SETINSERTMODE 返回先前的模式，Insert 键用于切换模式。
+
 处理物理指针输入时，图形服务向带有 CS_HITTEST 的窗口发送 WM_HITTEST。收到 HT_TRANSPARENT 后，服务继续检查该窗口后方的窗口。指针捕获优先，投递的消息保留原始事件的坐标和时间。
 
 静态图像控件显示 WinLoadDlg 从 NE 资源加载的位图和图标，也可以按资源编号显示系统图标。SM_SETHANDLE 和 SM_QUERYHANDLE 同步使用进程本地句柄。WM_ADJUSTWINDOWPOS 根据图像调整控件大小。

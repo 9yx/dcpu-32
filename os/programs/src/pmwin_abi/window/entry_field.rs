@@ -2,6 +2,7 @@ use core::{ffi::CStr, ops::Range};
 
 use dcpu32_gpi::Gpi;
 use dcpu32_user::allocator::Buffer;
+use dcpu32_user::ninep::pm_queue::SV_INSERTMODE;
 use dcpu32_win_user::pmwin::{
     ClassInfo, ClipboardBuffer, ClipboardInput, ClipboardOutput, CreateWindow, Paint, RectL, Thread,
     WindowParams, CFI_POINTER, CURSOR_FLASH, CURSOR_FRAME, CURSOR_SETPOS, DT_VCENTER, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
@@ -12,9 +13,9 @@ use dcpu32_win_user::Point;
 
 use super::{
     alloc::boxed::Box, begin_paint, create_cursor, destroy_cursor, dialog, end_paint, frame,
-    invalidate_rect, is_window_enabled, is_window_visible, query_capture, query_focus, query_window,
+    invalidate_rect, is_window_enabled, is_window_visible, query_capture, query_focus, query_sys_value, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus, set_window_bits,
-    show_cursor, WINDOWS,
+    set_sys_value, show_cursor, WINDOWS,
 };
 use super::super::{clipboard, draw_border, draw_text, fill_rect, send_window};
 
@@ -64,7 +65,6 @@ pub(super) struct EntryField {
     limit: usize,
     changed: bool,
     focused: bool,
-    insert: bool,
     caret: Option<Caret>,
 }
 
@@ -140,7 +140,7 @@ fn initialize(hwnd: u32, control: usize, create: &CreateWindow) -> bool {
         else { return false; };
         window.entry_field = Some(EntryField {
             anchor: anchor.min(title.len()), cursor: cursor.min(title.len()), first: 0, limit,
-            changed: false, focused: false, insert: true, caret: None,
+            changed: false, focused: false, caret: None,
         });
         window.title = Some(title);
         true
@@ -175,18 +175,19 @@ fn caret_geometry(thread: &Thread<'_>, hwnd: u32, style: u32) -> Option<Caret> {
     let clip = RectL::new(margin, margin, bounds.right - margin, bounds.top - margin);
     if clip.right <= clip.left || clip.top <= clip.bottom { return None; }
     let cell = crate::gpi_window_dc::system_font_cell();
+    let insert = query_sys_value(HWND_DESKTOP, SV_INSERTMODE) != 0;
     with_entry(hwnd, |field, text| {
         if !field.selection().is_empty() || field.cursor < field.first { return None; }
         let start = text_origin(style, bounds.right, text.len(), cell.x);
         let x = start + (field.cursor - field.first) as i32 * cell.x;
         if x >= clip.right { return None; }
         let y = ((bounds.top - cell.y) / 2).max(clip.bottom);
-        let width = if field.insert { 1 } else { cell.x };
+        let width = if insert { 1 } else { cell.x };
         Some(Caret {
             position: Point::new(x, y),
             size: Point::new(width, cell.y.min(clip.top - y)),
             clip,
-            flags: CURSOR_FLASH | if field.insert { 0 } else { CURSOR_FRAME },
+            flags: CURSOR_FLASH | if insert { 0 } else { CURSOR_FRAME },
         })
     }).flatten()
 }
@@ -238,7 +239,7 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, range: EditRange<'_>, insert: &[u
             EditRange::All => selected = 0..text.len(),
             EditRange::Before if selected.is_empty() => selected.start = selected.start.saturating_sub(1),
             EditRange::After if selected.is_empty() => selected.end = (selected.end + 1).min(text.len()),
-            EditRange::Overtype if selected.is_empty() && !field.insert => {
+            EditRange::Overtype if selected.is_empty() => {
                 selected.end = (selected.end + input.len()).min(text.len());
             }
             EditRange::Cut { selection, bytes } if selection != selected || &text[selected.clone()] != bytes => {
@@ -316,8 +317,12 @@ fn character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize, st
                 return usize::from(replace(thread, hwnd, range, &[]));
             }
             0x1a if style & ES_READONLY == 0 => {
-                with_entry(hwnd, |field, _| field.insert = !field.insert);
-                update_caret(thread, hwnd, style);
+                if with_entry(hwnd, |_, _| ()).is_none() { return 0; }
+                let previous = query_sys_value(HWND_DESKTOP, SV_INSERTMODE);
+                if set_sys_value(HWND_DESKTOP, SV_INSERTMODE, i32::from(previous == 0)) == 0 {
+                    return 0;
+                }
+                refresh(thread, hwnd);
                 notify(thread, hwnd, EN_INSERTMODETOGGLE);
                 return 1;
             }
@@ -334,7 +339,12 @@ fn character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize, st
             field.focused && field.cursor == text.len() && field.selection().is_empty()
                 && text.len() + repeat == field.limit
         }).unwrap_or(false);
-        let changed = replace(thread, hwnd, EditRange::Overtype, &buffer[..repeat]);
+        let range = if query_sys_value(HWND_DESKTOP, SV_INSERTMODE) != 0 {
+            EditRange::Selection
+        } else {
+            EditRange::Overtype
+        };
+        let changed = replace(thread, hwnd, range, &buffer[..repeat]);
         if changed && tab && query_focus(thread, HWND_DESKTOP, 0) == hwnd {
             dialog::forward_character(thread, hwnd, VIRTUAL, 0x0006_0000);
         }
@@ -460,11 +470,13 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             usize::from(previous)
         }
         EM_SETINSERTMODE => {
-            let previous = with_entry(hwnd, |field, _| {
-                usize::from(core::mem::replace(&mut field.insert, first as u16 != 0))
-            }).unwrap_or(0);
-            update_caret(thread, hwnd, query_window_ulong(thread, hwnd, -2));
-            previous
+            if with_entry(hwnd, |_, _| ()).is_none() { return 0; }
+            let previous = query_sys_value(HWND_DESKTOP, SV_INSERTMODE);
+            if set_sys_value(HWND_DESKTOP, SV_INSERTMODE, i32::from(first as u16 != 0)) == 0 {
+                return 0;
+            }
+            refresh(thread, hwnd);
+            usize::from(previous != 0)
         }
         EM_CLEAR if query_window_ulong(thread, hwnd, -2) & ES_READONLY == 0 => {
             usize::from(replace(thread, hwnd, EditRange::Selection, &[]))
@@ -524,6 +536,7 @@ fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
         with_entry(hwnd, |field, text| paint_text(thread, ps, bounds, style, field, text));
     }
     end_paint(thread, &mut painting);
+    update_caret(thread, hwnd, style);
     0
 }
 

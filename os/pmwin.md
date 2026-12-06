@@ -122,6 +122,8 @@ WC_ENTRYFIELD uses WinEditWndProc for single-line editing. ENTRYFDATA initialize
 
 The focused field uses the session's flashing caret. The caret changes shape for overtype and disappears while text is selected. ES_AUTOTAB advances to the next dialog tab stop when a character appended at the end fills the field.
 
+Entry fields share the session's SV_INSERTMODE setting. EM_SETINSERTMODE returns the previous mode, and the Insert key toggles the setting.
+
 For physical pointer input, the graphics service sends WM_HITTEST to windows whose class has CS_HITTEST. A transparent result continues hit testing behind that window. Pointer capture takes precedence and the delivered message retains the original event coordinates and time.
 
 Static image controls display NE bitmap and icon resources loaded by WinLoadDlg or system icons selected by resource number. SM_SETHANDLE and SM_QUERYHANDLE use synchronous process-local handles. WM_ADJUSTWINDOWPOS sizes the control to its image.

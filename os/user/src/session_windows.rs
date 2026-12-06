@@ -13,6 +13,8 @@ pub(crate) mod cursor;
 #[cfg(feature = "graphics")]
 pub(crate) mod scroll;
 pub(crate) mod settings {
+    use crate::ninep::pm_queue::SV_INSERTMODE;
+
     const SPEAKER_PIT_HZ: u32 = 1_193_182;
 
     pub use dcpu32_gpi::color::SYSTEM_COLORS;
@@ -101,11 +103,17 @@ pub(crate) mod settings {
     }
 
 
-    pub(crate) struct SystemValues([i32; 14]);
+    pub(crate) struct SystemValues {
+        values: [i32; 14],
+        insert_mode: bool,
+    }
 
     impl SystemValues {
         pub(crate) const fn new() -> Self {
-            Self([8, 4, 4, 4, 1, 200, 50, 0, 880, 1760, 440, 50, 100, 100])
+            Self {
+                values: [8, 4, 4, 4, 1, 200, 50, 0, 880, 1760, 440, 50, 100, 100],
+                insert_mode: true,
+            }
         }
 
         fn slot(index: i16) -> Option<usize> {
@@ -117,14 +125,19 @@ pub(crate) mod settings {
         }
 
         pub(crate) fn set(&mut self, index: i16, value: i32) -> bool {
+            if index == SV_INSERTMODE {
+                self.insert_mode = value != 0;
+                return true;
+            }
             let Some(slot) = Self::slot(index) else { return false; };
-            self.0[slot] = value;
+            self.values[slot] = value;
             true
         }
 
         pub(crate) fn query(&self, index: i16) -> i32 {
-            if let Some(slot) = Self::slot(index) { return self.0[slot]; }
+            if let Some(slot) = Self::slot(index) { return self.values[slot]; }
             match index {
+                SV_INSERTMODE => i32::from(self.insert_mode),
                 22 => 17,
                 23 => 15,
                 24 => 16,
