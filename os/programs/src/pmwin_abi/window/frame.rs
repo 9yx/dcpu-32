@@ -58,6 +58,11 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
     thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
 ) -> usize {
     match message {
+        dcpu32_win_user::pmwin::WM_SETACCELTABLE => {
+            super::accelerator::set_frame_table(hwnd, first as u32);
+            0
+        }
+        dcpu32_win_user::pmwin::WM_QUERYACCELTABLE => super::accelerator::frame_table(hwnd) as usize,
         WM_FOCUSCHANGE => {
             super::frame_focus_change(thread, hwnd, first, second as u32);
             0

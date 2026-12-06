@@ -28,6 +28,12 @@ pub const BMSG_FRAMEONLY: u16 = 8;
 pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
+pub const WM_COMMAND: u32 = 0x0020;
+pub const WM_SYSCOMMAND: u32 = 0x0021;
+pub const WM_HELP: u32 = 0x0022;
+pub const WM_SETACCELTABLE: u32 = 0x0049;
+pub const WM_QUERYACCELTABLE: u32 = 0x004a;
+pub const WM_CHAR: u32 = 0x007a;
 pub const KEY_STATE_BYTES: usize = 256;
 pub const CURSOR_SOLID: u32 = 0;
 pub const CURSOR_HALFTONE: u32 = 1;
@@ -142,6 +148,7 @@ pub struct Thread<'a> {
     last_handle: u32,
     anchor: u32,
     queue: u32,
+    queue_accelerator: u32,
     capacity: usize,
     len: usize,
     last_message: PostStamp,
@@ -156,7 +163,7 @@ pub struct Thread<'a> {
 impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
-            messages, last_handle: 0, anchor: 0, queue: 0,
+            messages, last_handle: 0, anchor: 0, queue: 0, queue_accelerator: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
             windows: window::Windows::new(), resolve_window_proc: None,
@@ -251,11 +258,20 @@ impl<'a> Thread<'a> {
         self.lease.as_ref().filter(|lease| owner == lease.owner).map(|lease| lease.handle)
     }
 
+    pub fn queue_accelerator(&self) -> u32 {
+        self.queue_accelerator
+    }
+
+    pub fn set_queue_accelerator(&mut self, handle: u32) {
+        self.queue_accelerator = handle;
+    }
+
     pub fn destroy_queue(&mut self, queue: u32) -> bool {
         if queue == 0 || queue != self.queue {
             return false;
         }
         self.queue = 0;
+        self.queue_accelerator = 0;
         self.len = 0;
         self.windows = window::Windows::new();
         self.lease = None;
@@ -472,4 +488,7 @@ pub struct QueueApi {
     pub create_accel_table: unsafe extern "C" fn(&Thread<'_>, u32, *const u8) -> u32,
     pub destroy_accel_table: extern "C" fn(u32) -> u32,
     pub copy_accel_table: unsafe extern "C" fn(u32, *mut u8, u16) -> u16,
+    pub translate_accel: extern "C" fn(&Thread<'_>, u32, u32, u32, Option<&mut Message>) -> u32,
+    pub set_accel_table: extern "C" fn(&mut Thread<'_>, u32, u32, u32) -> u32,
+    pub query_accel_table: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
 }

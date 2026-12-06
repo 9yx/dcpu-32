@@ -67,6 +67,7 @@ struct WindowProcedure {
     queue_fd: i32,
     proc: WindowProc,
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
+    accelerator: u32,
 }
 
 struct ProcessWindows {
@@ -180,7 +181,7 @@ pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
 fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
-        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None });
+        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None, accelerator: 0 });
         true
     }).unwrap_or(false)
 }

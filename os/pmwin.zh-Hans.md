@@ -64,6 +64,8 @@ WinSetPointer 为桌面选择系统指针或应用程序指针。图形 9P 服�
 
 WinCreateAccelTable 创建进程拥有的 ACCELTABLE 副本，并保留代码页。WinLoadAccelTable 通过借用的 POSIX 文件描述符读取 OS/2 NE 文件中的 RT_ACCELTABLE 资源，并保持文件偏移量。向 WinCopyAccelTable 传入空输出指针时，它返回所需字节数，否则在缓冲区容量内复制。WinDestroyAccelTable 释放表句柄。
 
+窗口句柄为零时，WinSetAccelTable 将表绑定到当前队列，否则向指定框架发送 WM_SETACCELTABLE。WinQueryAccelTable 读取该绑定。显式调用 WinTranslateAccel 会将匹配的 WM_CHAR 消息原地转换为 WM_COMMAND、WM_SYSCOMMAND 或 WM_HELP，并保留时间戳和坐标。
+
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。

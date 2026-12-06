@@ -852,6 +852,26 @@ pub unsafe extern "C" fn WINCOPYACCELTABLE(handle: u32, output: *mut u8, capacit
     unsafe { (DCPU32_PMWIN_QUEUE.copy_accel_table)(handle, output, capacity) }
 }
 
+#[link_section = ".text.os2.105"]
+#[no_mangle]
+pub extern "C" fn WINTRANSLATEACCEL(
+    thread: &Thread<'_>, anchor: u32, window: u32, handle: u32, message: Option<&mut Message>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.translate_accel)(thread, anchor, window, handle, message) }
+}
+
+#[link_section = ".text.os2.106"]
+#[no_mangle]
+pub extern "C" fn WINSETACCELTABLE(thread: &mut Thread<'_>, anchor: u32, handle: u32, frame: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_accel_table)(thread, anchor, handle, frame) }
+}
+
+#[link_section = ".text.os2.107"]
+#[no_mangle]
+pub extern "C" fn WINQUERYACCELTABLE(thread: &mut Thread<'_>, anchor: u32, frame: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_accel_table)(thread, anchor, frame) }
+}
+
 #[link_section = ".text.os2.177"]
 #[no_mangle]
 pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handle: u32, flags: u32) -> u32 {

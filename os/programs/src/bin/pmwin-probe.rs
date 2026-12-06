@@ -1376,6 +1376,7 @@ fn check_standard_window(
     {
         return Err(line!());
     }
+    check_accel_translation(entry, thread, hab, frame, client)?;
     let mut caption = [0; 9];
     if unsafe { text(thread, frame, 9, caption.as_mut_ptr()) } != 8 || &caption != b"Standard\0" {
         return Err(line!());
@@ -1720,6 +1721,68 @@ fn check_system_pointer(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, f
         return Err(line!());
     }
     Ok(icon)
+}
+
+#[inline(never)]
+fn check_accel_translation(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    anchor: u32, frame: u32, client: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{WM_CHAR, WM_COMMAND, WM_HELP, WM_SYSCOMMAND};
+    let create: unsafe extern "C" fn(&Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(103, b"WINCREATEACCELTABLE")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(104, b"WINDESTROYACCELTABLE")?) };
+    let translate: extern "C" fn(&Thread<'_>, u32, u32, u32, Option<&mut Message>) -> u32 =
+        unsafe { core::mem::transmute(entry(105, b"WINTRANSLATEACCEL")?) };
+    let set: extern "C" fn(&mut Thread<'_>, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(106, b"WINSETACCELTABLE")?) };
+    let query: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(107, b"WINQUERYACCELTABLE")?) };
+    let input: [u16; 20] = [
+        6, 437, 1, 0x78, 0x101, 9, 0x78, 0x102, 0x112, 0x21, 0x103,
+        4, 0x2d, 0x104, 0x41, 0x6c, 0x105, 0x201, 0x68, 0x106,
+    ];
+    let table = unsafe { create(thread, anchor, input.as_ptr().cast()) };
+    if table == 0 || query(thread, anchor, frame) != 0 || query(thread, anchor, 0) != 0
+        || set(thread, anchor, table, frame) != 1 || set(thread, anchor, table, 0) != 1
+        || query(thread, anchor, frame) != table || query(thread, anchor, 0) != table
+        || set(thread, 0, 0, frame) != 0 || query(thread, 0, frame) != 0
+    {
+        return Err(line!());
+    }
+    for (flags, detail, expected) in [
+        (0x0001, 0x78, Some((WM_COMMAND, 0x101))),
+        (0x0001, 0x58, None),
+        (0x0009, 0x78, Some((WM_COMMAND, 0x102))),
+        (0x0011, 0x78, None),
+        (0x0041, 0x78, None),
+        (0x0081, 0x78, Some((WM_COMMAND, 0x101))),
+        (0x0012, 0x21 << 16, Some((WM_SYSCOMMAND, 0x103))),
+        (0x2d00_0004, 0, Some((WM_COMMAND, 0x104))),
+        (0x0141, 0x6c, Some((WM_COMMAND, 0x105))),
+        (0x0041, 0x6c, None),
+        (0x0001, 0x68, Some((WM_HELP, 0x106))),
+    ] {
+        let before = Message { window: client, id: WM_CHAR, param1: flags | 0x10000, param2: detail,
+            time: 123, x: -8, y: 9 };
+        let mut message = before;
+        let result = translate(thread, anchor, frame, table, Some(&mut message));
+        if result != u32::from(expected.is_some()) || message != expected.map_or(before, |(id, command)| {
+            Message { window: frame, id, param1: command, param2: 3, ..before }
+        }) {
+            return Err(line!());
+        }
+    }
+    let mut stale = Message { window: client, id: WM_CHAR, param1: 1, param2: 0x78, ..Message::default() };
+    if destroy(table) != 1 || query(thread, anchor, frame) != table || query(thread, anchor, 0) != table
+        || translate(thread, anchor, frame, table, Some(&mut stale)) != 0 || stale.window != client
+        || set(thread, anchor, 0, frame) != 1 || set(thread, anchor, 0, 0) != 1
+        || query(thread, anchor, frame) != 0 || query(thread, anchor, 0) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

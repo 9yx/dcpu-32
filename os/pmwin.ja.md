@@ -64,6 +64,8 @@ WinSetPointer はデスクトップで使うシステムポインタまたはア
 
 WinCreateAccelTable はコードページを含む ACCELTABLE のプロセス所有コピーを作成する。WinLoadAccelTable は借用した POSIX ファイル記述子で OS/2 NE ファイルの RT_ACCELTABLE リソースを読み込み、ファイルオフセットを保持する。WinCopyAccelTable は出力ポインターがヌルの場合に必要なバイト数を返し、バッファーがある場合は容量の範囲内でコピーする。WinDestroyAccelTable はテーブルのハンドルを解放する。
 
+WinSetAccelTable はウィンドウハンドルがゼロの場合に現在のキューへテーブルを関連付け、それ以外の場合は指定のフレームへ WM_SETACCELTABLE を送る。WinQueryAccelTable はその関連付けを取得する。WinTranslateAccel を明示的に呼び出すと、一致する WM_CHAR を WM_COMMAND、WM_SYSCOMMAND、または WM_HELP へその場で変換し、時刻と座標を保持する。
+
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。
 
 WinCalcFrameRect は対象のウィンドウプロシージャに WM_CALCFRAMERECT を送り、フレーム矩形とクライアント矩形を相互変換する。キューをまたぐ場合はグラフィックス 9P サービスが矩形のコピーを渡し、プロシージャが FALSE を返した場合も変更を呼び出し側に返す。

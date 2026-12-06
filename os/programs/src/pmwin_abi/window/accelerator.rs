@@ -1,7 +1,7 @@
 use dcpu32_user::allocator::Buffer;
-use dcpu32_win_user::pmwin::{AccelTable, Thread};
+use dcpu32_win_user::pmwin::{AccelTable, Message, Thread, WM_QUERYACCELTABLE, WM_SETACCELTABLE};
 
-use super::{read_resource_module, WINDOWS};
+use super::{queue_descriptor, read_resource_module, WINDOWS};
 
 pub(in crate::pmwin_abi) extern "C" fn load(thread: &Thread<'_>, anchor: u32, fd: i32, id: u16) -> u32 {
     if !thread.valid_anchor(anchor) { return 0; }
@@ -45,5 +45,61 @@ pub(in crate::pmwin_abi) unsafe extern "C" fn copy(handle: u32, output: *mut u8,
         let count = bytes.len().min(usize::from(capacity));
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, count); }
         count as u16
+    }).unwrap_or_default()
+}
+
+pub(in crate::pmwin_abi) extern "C" fn translate(
+    thread: &Thread<'_>, anchor: u32, window: u32, handle: u32, message: Option<&mut Message>,
+) -> u32 {
+    if !thread.valid_anchor(anchor) { return 0; }
+    let Some(message) = message else { return 0; };
+    u32::from(translate_message(handle, window, message))
+}
+
+fn translate_message(handle: u32, window: u32, message: &mut Message) -> bool {
+    if handle == 0 { return false; }
+    WINDOWS.with_table(|table| {
+        table.accelerators.iter().find(|(id, _)| *id == handle)
+            .and_then(|(_, bytes)| AccelTable::parse(bytes))
+            .is_some_and(|table| table.translate(window, message))
+    }).unwrap_or(false)
+}
+
+pub(in crate::pmwin_abi) extern "C" fn set_table(
+    thread: &mut Thread<'_>, anchor: u32, handle: u32, frame: u32,
+) -> u32 {
+    if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
+    if handle != 0 && !WINDOWS.with_table(|table| {
+        table.accelerators.iter().any(|(id, _)| *id == handle)
+    }).unwrap_or(false) {
+        return 0;
+    }
+    if frame == 0 {
+        thread.set_queue_accelerator(handle);
+        return 1;
+    }
+    if super::registered_window_proc(frame).is_none() { return 0; }
+    super::super::send_window(thread, frame, WM_SETACCELTABLE as u16, handle as usize, 0);
+    1
+}
+
+pub(in crate::pmwin_abi) extern "C" fn query_table(thread: &mut Thread<'_>, anchor: u32, frame: u32) -> u32 {
+    if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
+    if frame == 0 { return thread.queue_accelerator(); }
+    super::super::send_window(thread, frame, WM_QUERYACCELTABLE as u16, 0, 0) as u32
+}
+
+pub(super) fn set_frame_table(frame: u32, handle: u32) {
+    WINDOWS.with_table(|table| {
+        if let Some(window) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == frame) {
+            window.accelerator = handle;
+        }
+    });
+}
+
+pub(super) fn frame_table(frame: u32) -> u32 {
+    WINDOWS.with_table(|table| {
+        table.procedures.iter().flatten().find(|entry| entry.hwnd == frame)
+            .map_or(0, |entry| entry.accelerator)
     }).unwrap_or_default()
 }
