@@ -1,5 +1,5 @@
 //! Physical and logical file copying through the guest filesystem interface.
-use crate::io::{diagnostic, read_confirmation, write_all};
+use crate::io::{LocalizedConfirmation, diagnostic, write_all};
 use dcpu32_user::{
     allocator::Buffer, close, dirent::{DirEntry, directory_position}, fchmod, fchmodat, fchown, fcntl,
     fchownat, fstat, fstatat, ftruncate, futimens, getpid, renameat,
@@ -21,7 +21,6 @@ pub enum Links {
 
 pub struct Options {
     pub force: bool,
-    pub interactive: bool,
     pub preserve: bool,
     pub recursive: bool,
     pub links: Links,
@@ -100,6 +99,7 @@ impl From<u32> for Error {
 
 pub struct Copier {
     options: Options,
+    confirmation: Option<LocalizedConfirmation>,
     mask: u32,
     buffer: [u8; 4096],
     pub failed: bool,
@@ -107,8 +107,8 @@ pub struct Copier {
 }
 
 impl Copier {
-    pub fn new(options: Options, mask: u32) -> Self {
-        Self { options, mask, buffer: [0; 4096], failed: false, moving: false }
+    pub fn new(options: Options, mask: u32, confirmation: Option<LocalizedConfirmation>) -> Self {
+        Self { options, confirmation, mask, buffer: [0; 4096], failed: false, moving: false }
     }
 
     pub fn entry(&mut self, pair: Pair<'_>) {
@@ -297,7 +297,7 @@ impl Copier {
         if dst.is_some_and(|dst| dst.st_mode & S_IFMT != S_IFREG && !stream_kind(dst.st_mode)) {
             return Err(Error::Unsupported);
         }
-        if (dst.is_some() || leaf.is_some()) && self.options.interactive && !approve(pair.target)? {
+        if (dst.is_some() || leaf.is_some()) && !self.approve(pair.target)? {
             return Ok(());
         }
         let flags = O_RDONLY | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
@@ -423,7 +423,7 @@ impl Copier {
             if dst.st_mode & S_IFMT == S_IFDIR {
                 return Err(Error::NotDirectory);
             }
-            if self.options.interactive && !approve(pair.target)? {
+            if !self.approve(pair.target)? {
                 return Ok(());
             }
         }
@@ -449,12 +449,12 @@ impl Copier {
         }
     }
 
-    fn special(&self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
+    fn special(&mut self, pair: Pair<'_>, src: Stat, dst: Option<Stat>) -> CopyResult<()> {
         if let Some(dst) = dst {
             if dst.st_mode & S_IFMT == S_IFDIR {
                 return Err(EISDIR.into());
             }
-            if self.options.interactive && !approve(pair.target)? {
+            if !self.approve(pair.target)? {
                 return Ok(());
             }
             if self.options.force {
@@ -462,6 +462,14 @@ impl Copier {
             }
         }
         self.create_special(pair, src)
+    }
+
+    fn approve(&mut self, target: &[u8]) -> CopyResult<bool> {
+        let Some(confirmation) = &mut self.confirmation else { return Ok(true); };
+        write_all(2, b"cp: overwrite ")?;
+        write_all(2, target)?;
+        write_all(2, b"? ")?;
+        Ok(confirmation.read_from(0)?)
     }
 
     fn replace_leaf<T>(
@@ -540,8 +548,8 @@ impl Copier {
 /// Duplicate the source physically under a new name before committing a move.
 pub fn copy_for_move(pair: Pair<'_>, source: Stat) -> bool {
     let mut copy = Copier::new(Options {
-        force: false, interactive: false, preserve: true, recursive: true, links: Links::Physical,
-    }, 0);
+        force: false, preserve: true, recursive: true, links: Links::Physical,
+    }, 0, None);
     copy.moving = true;
     copy.copy_entry(pair, Some(identity(source)));
     !copy.failed
@@ -635,13 +643,6 @@ fn preserve(fd: i32, src: Stat, moving: bool) -> CopyResult<()> {
     let modified = fchmod(fd, mode);
     let times = futimens(fd, Some([src.st_atim, src.st_mtim]));
     modified.and(times).and(if moving { owner } else { Ok(()) }).map_err(Into::into)
-}
-
-fn approve(target: &[u8]) -> CopyResult<bool> {
-    write_all(2, b"cp: overwrite ")?;
-    write_all(2, target)?;
-    write_all(2, b"? ")?;
-    Ok(read_confirmation()?)
 }
 
 pub fn report(path: &[u8], error: Error) -> i32 {

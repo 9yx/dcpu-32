@@ -3,7 +3,7 @@
 
 use dcpu32_programs::{
     file_copy::{report, split_name, Copier, Error, Links, Options, Pair},
-    io::diagnostic,
+    io::{LocalizedConfirmation, diagnostic},
     startup::Startup,
 };
 use dcpu32_user::{close, lstat, openat, stat, umask, AT_FDCWD, ELOOP, ENOENT, O_CLOEXEC, O_SEARCH,
@@ -11,10 +11,14 @@ use dcpu32_user::{close, lstat, openat, stat, umask, AT_FDCWD, ELOOP, ENOENT, O_
 
 dcpu32_programs::entry!(run);
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 fn run(start: &Startup<'_>) -> i32 {
     let mut options = Options {
-        force: false, interactive: false, preserve: false, recursive: false, links: Links::Default,
+        force: false, preserve: false, recursive: false, links: Links::Default,
     };
+    let mut interactive = false;
     let mut args = start.operands().peekable();
     let mut option_count = 0;
     while let Some(arg) = args.peek().copied().filter(|arg| arg.len() > 1 && arg[0] == b'-') {
@@ -26,7 +30,7 @@ fn run(start: &Startup<'_>) -> i32 {
         for flag in &arg[1..] {
             match flag {
                 b'f' => options.force = true,
-                b'i' => options.interactive = true,
+                b'i' => interactive = true,
                 b'p' => options.preserve = true,
                 b'R' => options.recursive = true,
                 b'H' => options.links = Links::Operands,
@@ -56,7 +60,18 @@ fn run(start: &Startup<'_>) -> i32 {
         Ok(mask) => mask,
         Err(error) => return report(b"", error.into()),
     };
-    let mut copy = Copier::new(options, mask);
+    let confirmation = if interactive {
+        match LocalizedConfirmation::from_environment(start) {
+            Ok(confirmation) => Some(confirmation),
+            Err(_) => {
+                diagnostic(b"cp", b"", b"cannot compile affirmative response pattern");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let mut copy = Copier::new(options, mask, confirmation);
     if !target_is_directory {
         copy.entry(Pair::new(AT_FDCWD, first, AT_FDCWD, target));
         return i32::from(copy.failed);

@@ -1,9 +1,9 @@
 //! Physical file removal and bounded directory traversal.
-use crate::io::{read_confirmation, write_all};
+use crate::io::{LocalizedConfirmation, write_all};
 use dcpu32_user::{
     allocator::Buffer, close, dirent::{DirEntry, directory_position}, faccessat, fstat, fstatat, openat, read_dir,
     unlinkat, AT_EACCESS, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN,
-    EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, EPERM, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
+    EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, EPERM, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW,
     O_RDONLY, W_OK,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
 };
@@ -54,7 +54,7 @@ struct Removal<'a> {
     program: &'a [u8],
     directory: i32,
     options: Options,
-    terminal: bool,
+    responses: Option<&'a mut LocalizedConfirmation>,
     operand: &'a [u8],
     root: Identity,
     expected: Option<Identity>,
@@ -64,10 +64,10 @@ struct Removal<'a> {
 
 pub fn remove(
     program: &[u8], directory: i32, operand: &[u8], root: Identity,
-    options: Options, terminal: bool, expected: Option<Identity>,
+    options: Options, responses: Option<&mut LocalizedConfirmation>, expected: Option<Identity>,
 ) -> bool {
     let mut removal = Removal {
-        program, directory, options, terminal, operand, root, expected, suffix: Buffer::new(),
+        program, directory, options, responses, operand, root, expected, suffix: Buffer::new(),
         failed: false,
     };
     removal.run();
@@ -290,7 +290,8 @@ impl Removal<'_> {
 
     fn approve(&mut self, fd: i32, path: EntryPath, kind: u32, action: &[u8]) -> bool {
         let always = self.options.confirmation == Confirmation::Always;
-        let protected = self.terminal && kind != S_IFLNK
+        let protected = self.options.confirmation == Confirmation::Terminal
+            && self.responses.is_some() && kind != S_IFLNK
             && faccessat(fd, self.name(path), W_OK, AT_EACCESS).is_err();
         (!always && !protected) || self.prompt(path, action)
     }
@@ -303,7 +304,7 @@ impl Removal<'_> {
         let response = write_all(2, self.program).and_then(|()| write_all(2, b": "))
             .and_then(|()| write_all(2, action))
             .and_then(|()| self.display(2, path)).and_then(|()| write_all(2, b"? "))
-            .and_then(|()| read_confirmation());
+            .and_then(|()| self.responses.as_mut().ok_or(EINVAL)?.read_from(0));
         match response {
             Ok(answer) => answer,
             Err(_) => {

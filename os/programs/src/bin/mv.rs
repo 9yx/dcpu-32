@@ -4,18 +4,21 @@
 use dcpu32_programs::{
     file_copy::{copy_for_move, split_name, temporary_directory, Pair},
     file_remove::{identity, remove, Confirmation, Options},
-    io::{diagnostic, read_confirmation, write_all},
+    io::{LocalizedConfirmation, diagnostic, write_all},
     startup::Startup,
 };
 use dcpu32_user::{
     close, faccessat, fstat, fstatat, isatty, openat, renameat, stat, umask,
-    AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST,
+    AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES, EAGAIN, EEXIST, EINVAL,
     ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EXDEV, O_CLOEXEC,
     O_NOFOLLOW, O_SEARCH, W_OK,
     stat::{Stat, S_IFDIR, S_IFLNK, S_IFMT},
 };
 
 dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 const CLEANUP: Options = Options {
     confirmation: Confirmation::Force, directories: true, recursive: true, verbose: false,
@@ -52,8 +55,19 @@ fn run(start: &Startup<'_>) -> i32 {
         Ok(_) | Err(ENOENT) => return report(target, ENOTDIR),
         Err(error) => return report(target, error),
     };
+    let mut responses = if confirmation == Confirmation::Always || terminal {
+        match LocalizedConfirmation::from_environment(start) {
+            Ok(responses) => Some(responses),
+            Err(_) => {
+                diagnostic(b"mv", b"", b"cannot compile affirmative response pattern");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     if !is_directory {
-        return move_one(first, AT_FDCWD, target, confirmation, terminal);
+        return move_one(first, AT_FDCWD, target, confirmation, responses.as_mut());
     }
     let parent = match openat(AT_FDCWD, target, SEARCH, 0) {
         Ok(fd) => fd,
@@ -62,12 +76,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut status = 0;
     for source in start.operands().skip(options).take(count) {
         let (_, name) = split_name(source);
-        status |= move_one(source, parent, name, confirmation, terminal);
+        status |= move_one(source, parent, name, confirmation, responses.as_mut());
     }
     status | close(parent).err().map_or(0, |error| report(target, error))
 }
 
-fn move_one(source: &[u8], parent: i32, name: &[u8], confirmation: Confirmation, terminal: bool) -> i32 {
+fn move_one(
+    source: &[u8], parent: i32, name: &[u8], confirmation: Confirmation,
+    responses: Option<&mut LocalizedConfirmation>,
+) -> i32 {
     let result = (|| {
         let src = fstatat(AT_FDCWD, source, AT_SYMLINK_NOFOLLOW)?;
         if name.ends_with(b"/") && !directory(src) {
@@ -75,10 +92,10 @@ fn move_one(source: &[u8], parent: i32, name: &[u8], confirmation: Confirmation,
         }
         let dst = lookup(parent, name)?;
         if let Some(dst) = dst {
-            let protected = terminal && dst.st_mode & S_IFMT != S_IFLNK
-                && faccessat(parent, name, W_OK, AT_EACCESS).is_err();
+            let protected = confirmation == Confirmation::Terminal && responses.is_some()
+                && dst.st_mode & S_IFMT != S_IFLNK && faccessat(parent, name, W_OK, AT_EACCESS).is_err();
             if confirmation == Confirmation::Always || protected {
-                if !approve(name)? {
+                if !approve(name, responses.ok_or(EINVAL)?)? {
                     return Ok(true);
                 }
                 if lookup(parent, name)?.map(identity) != Some(identity(dst))
@@ -139,10 +156,10 @@ fn stage_move(source: &[u8], src: Stat, parent: i32, target: &[u8], dst: Option<
             return Err(EAGAIN);
         }
         renameat(stage, b"entry", parent, target)?;
-        Ok(remove(b"mv", AT_FDCWD, source, root, CLEANUP, false, Some(identity(src))))
+        Ok(remove(b"mv", AT_FDCWD, source, root, CLEANUP, None, Some(identity(src))))
     })();
     let closed = close(stage);
-    let cleaned = pinned.is_ok_and(|id| remove(b"mv", parent, &temporary, root, CLEANUP, false, Some(id)));
+    let cleaned = pinned.is_ok_and(|id| remove(b"mv", parent, &temporary, root, CLEANUP, None, Some(id)));
     result.and_then(|success| closed.map(|()| success && cleaned))
 }
 
@@ -158,11 +175,11 @@ fn directory(info: Stat) -> bool {
     info.st_mode & S_IFMT == S_IFDIR
 }
 
-fn approve(target: &[u8]) -> Result<bool, u32> {
+fn approve(target: &[u8], responses: &mut LocalizedConfirmation) -> Result<bool, u32> {
     write_all(2, b"mv: overwrite ")?;
     write_all(2, target)?;
     write_all(2, b"? ")?;
-    read_confirmation()
+    responses.read_from(0)
 }
 
 fn usage() -> i32 {

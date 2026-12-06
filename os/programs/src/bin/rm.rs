@@ -3,12 +3,15 @@
 
 use dcpu32_programs::{
     file_remove::{identity, remove, Confirmation, Options},
-    io::diagnostic,
+    io::{LocalizedConfirmation, diagnostic},
     startup::Startup,
 };
 use dcpu32_user::{isatty, stat, AT_FDCWD};
 
 dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut options = Options {
@@ -42,9 +45,20 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     };
     let terminal = options.confirmation == Confirmation::Terminal && isatty(0).unwrap_or(false);
+    let mut responses = if options.confirmation == Confirmation::Always || terminal {
+        match LocalizedConfirmation::from_environment(start) {
+            Ok(responses) => Some(responses),
+            Err(_) => {
+                diagnostic(b"rm", b"", b"cannot compile affirmative response pattern");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let mut status = 0;
     for operand in args {
-        status |= i32::from(!remove(b"rm", AT_FDCWD, operand, identity(root), options, terminal, None));
+        status |= i32::from(!remove(b"rm", AT_FDCWD, operand, identity(root), options, responses.as_mut(), None));
     }
     status
 }

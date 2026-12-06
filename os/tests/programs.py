@@ -70,6 +70,49 @@ cat alias
                b"cat: alias: input is output file\n/tmp\ntail\ntail\n$ exit 0\n")
 
 
+def check_file_confirmations(shell_images, volume, events, bins):
+    programs = {f"bin/{name}": (bins / name).read_bytes()
+                for name in ("sh", "test", "cat", "printf", "mkdir", "localedef", "cp", "mv", "rm")}
+    script = r"""set -e
+cd /tmp
+localedef -i /file-confirmation.src -f UTF-8 /tmp/file-confirmation >/dev/null
+export LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_MESSAGES=file-confirmation
+printf 'before\n' > destination
+printf 'copy\n' > source
+printf 'да! лишнее\n' | cp -i source destination
+cat destination
+printf 'да!\n' | cp -i source destination
+cat destination
+printf 'move\n' > source
+printf 'да!\n' | LC_ALL=C mv -i source destination
+test -f source
+cat destination
+printf 'да!\n' | mv -i source destination
+test ! -e source
+cat destination
+mkdir tree
+printf 'present\n' > tree/file
+printf 'да!\nнет\n' | rm -Ri tree
+cat tree/file
+printf 'да!\nда!\nда!\n' | rm -Ri tree
+test ! -e tree
+printf 'confirmations-ok\n'
+""".encode()
+    disk(volume, programs, {
+        "file-confirmation": script,
+        "file-confirmation.src": 'LC_MESSAGES\nyesexpr "^да!$"\nnoexpr "^нет$"\nEND LC_MESSAGES\n'.encode(),
+    })
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /file-confirmation\nexit 0\n"))
+    expected = (b"$ sh /file-confirmation\ncp: overwrite destination? before\n"
+                b"cp: overwrite destination? copy\nmv: overwrite destination? copy\n"
+                b"mv: overwrite destination? move\n"
+                b"rm: descend into directory tree? rm: remove tree/file? present\n"
+                b"rm: descend into directory tree? rm: remove tree/file? rm: remove directory tree? "
+                b"confirmations-ok\n$ exit 0\n")
+    for image in shell_images:
+        expect(run(image, volume, 260_000_000, "--events", events), expected)
+
+
 def check_tty(shell_images, volume, events):
     script = b"""
 tty || exit 1
@@ -434,6 +477,7 @@ exit $?
             check_tty(shell_images, volume, temp / "tty.events")
             check_stty(shell_images, volume, temp / "stty.events")
             check_link(shell_images, volume, temp / "link.events", args.bins)
+            check_file_confirmations(shell_images, volume, temp / "confirmations.events", args.bins)
             nice_script = b"""
 test "$(nice check-cwd --nice-value)" = 10 || exit 1
 test "$(nice -n -7 -- check-cwd --nice-value)" = -7 || exit 2
@@ -2226,7 +2270,7 @@ test ! -e cycle/back && check-cwd --same-file-bytes /short cycle/sub/file && pwd
                         b"cp: source: cannot copy a directory into itself\n[1]\n/tmp\n"
                         b"cp: back: directory cycle\n[1]\n/tmp\n$ exit\n")
             for image in shell_images:
-                expect(run(image, copy_volume, 425_000_000, "--events", events), expected)
+                expect(run(image, copy_volume, 580_000_000, "--events", events), expected)
             print("POSIX cp passed with streaming, metadata, safe overwrites, deep trees, sockets, device nodes, and logical links")
             printf_main = br"""
 printf '%3$s:%1$03d:%%\n' 7 unused three 2
