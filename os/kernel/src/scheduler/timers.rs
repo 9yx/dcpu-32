@@ -81,11 +81,13 @@ pub(super) struct Timers {
     armed: u64,
     cpu_armed: u64,
     owned: [u64; MAX_TASKS],
+    thread_cursor: [u8; MAX_TASKS],
 }
 
 impl Timers {
     pub(super) const EMPTY: Self = Self {
         entries: [Timer::EMPTY; SYSTEM_TIMERS], next_id: 0, armed: 0, cpu_armed: 0, owned: [0; MAX_TASKS],
+        thread_cursor: [0; MAX_TASKS],
     };
 
     fn index(&self, owner: usize, id: u32) -> Result<usize, u32> {
@@ -101,6 +103,19 @@ impl Timers {
             owned &= owned - 1;
         }
         Err(EINVAL)
+    }
+
+    fn thread_timers(&self, owner: usize) -> u64 {
+        let mut owned = self.owned[owner];
+        let mut timers = 0;
+        while owned != 0 {
+            let index = owned.trailing_zeros() as usize;
+            owned &= owned - 1;
+            if self.entries[index].notice == Notice::Thread {
+                timers |= 1 << index;
+            }
+        }
+        timers
     }
 
     fn create(&mut self, owner: usize, clock: Clock, [notify, signal, value, _]: [u32; 4]) -> Result<u32, u32> {
@@ -206,30 +221,43 @@ impl Kernel {
         }
     }
 
-    fn timer_waiter(&self, id: u32) -> Option<usize> {
-        self.tasks[..self.slot_end].iter().position(|task| task.state == State::WaitingTimer(id))
+    fn timer_waiter(&self, owner: usize, id: u32) -> Option<usize> {
+        let process = self.tasks[owner].pid;
+        self.tasks[..self.slot_end].iter().position(|task| {
+            task.process_id == process && task.state == State::WaitingTimer(id)
+        })
     }
 
     fn wait_timer(&mut self, caller: usize, owner: usize, id: u32) {
-        let Ok(index) = self.timers.index(owner, id) else {
-            return self.tasks[caller].error(EINVAL);
-        };
-        let timer = self.timers.entries[index];
-        if timer.notice != Notice::Thread || self.timer_waiter(id).is_some() {
-            return self.tasks[caller].error(EINVAL);
-        }
-        if timer.thread_pending {
-            self.deliver_thread_timer(index, caller);
+        let timers = if id == 0 {
+            self.timers.thread_timers(owner)
         } else {
-            self.tasks[caller].state = State::WaitingTimer(id);
+            match self.timers.index(owner, id) {
+                Ok(index) if self.timers.entries[index].notice == Notice::Thread => 1 << index,
+                _ => 0,
+            }
+        };
+        if timers == 0 || self.timer_waiter(owner, id).is_some() {
+            return self.tasks[caller].error(EINVAL);
         }
+        let cursor = self.timers.thread_cursor[owner] as u32;
+        let mut candidates = timers.rotate_right(cursor);
+        while candidates != 0 {
+            let index = ((candidates.trailing_zeros() + cursor) as usize) % SYSTEM_TIMERS;
+            candidates &= candidates - 1;
+            if self.timers.entries[index].thread_pending {
+                return self.deliver_thread_timer(index, caller);
+            }
+        }
+        self.tasks[caller].state = State::WaitingTimer(id);
     }
 
     fn deliver_thread_timer(&mut self, index: usize, caller: usize) {
         let timer = &mut self.timers.entries[index];
         timer.thread_pending = false;
         timer.last_overruns = timer.pending_overruns.min(i32::MAX as u64) as u32;
-        self.tasks[caller].frame.complete(0, 0, [0; 4]);
+        self.timers.thread_cursor[timer.owner] = ((index + 1) % SYSTEM_TIMERS) as u8;
+        self.tasks[caller].frame.complete(0, 0, [timer.id, 0, 0, 0]);
         self.tasks[caller].state = State::Ready;
     }
 
@@ -237,8 +265,13 @@ impl Kernel {
         let id = self.timers.entries[index].id;
         self.timers.remove(index);
         self.discard_timer_signal(owner, id);
-        if let Some(waiter) = self.timer_waiter(id) {
+        if let Some(waiter) = self.timer_waiter(owner, id) {
             self.tasks[waiter].error(EINVAL);
+        }
+        if let Some(waiter) = self.timer_waiter(owner, 0) {
+            if self.timers.thread_timers(owner) == 0 {
+                self.tasks[waiter].error(EINVAL);
+            }
         }
     }
 
@@ -360,7 +393,7 @@ impl Kernel {
                         count - 1
                     };
                     timer.thread_pending = true;
-                    if let Some(waiter) = self.timer_waiter(id) {
+                    if let Some(waiter) = self.timer_waiter(owner, id).or_else(|| self.timer_waiter(owner, 0)) {
                         self.deliver_thread_timer(index, waiter);
                     }
                     continue;
@@ -424,6 +457,39 @@ mod tests {
         kernel.timer_call(worker, TIMER_WAIT, id, [0; 4]);
         assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(id));
         kernel.timer_call(CLIENT, TIMER_DELETE, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::Ready);
+        assert_eq!(kernel.tasks[worker].frame.regs[B], EINVAL);
+    }
+
+    #[test]
+    fn wait_any_returns_owned_timer_ids_in_rotation_and_wakes_on_last_delete() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0]], dcpu32_os_abi::BOOT_ARCHIVE);
+        let worker = 3;
+        kernel.tasks[worker].process_id = kernel.tasks[CLIENT].pid;
+
+        let mut ids = [0; 2];
+        for id in &mut ids {
+            kernel.timer_call(CLIENT, TIMER_CREATE, 1, [SIGEV_THREAD, 0, 0, 0]);
+            *id = kernel.tasks[CLIENT].frame.regs[B];
+            kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, *id, [10, 0, 10, 0]);
+        }
+        kernel.timer_call(SERVER, TIMER_WAIT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        kernel.timer_call(worker, TIMER_WAIT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(0));
+        kernel.expire_timers(10, 10, None);
+        assert_eq!(kernel.tasks[worker].frame.regs[B], ids[0]);
+        kernel.expire_timers(20, 20, None);
+        for id in [ids[1], ids[0]] {
+            kernel.timer_call(worker, TIMER_WAIT, 0, [0; 4]);
+            assert_eq!(kernel.tasks[worker].frame.regs[B], id);
+        }
+        kernel.timer_call(worker, TIMER_WAIT, 0, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(0));
+        kernel.timer_call(CLIENT, TIMER_DELETE, ids[0], [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(0));
+        kernel.timer_call(CLIENT, TIMER_DELETE, ids[1], [0; 4]);
         assert_eq!(kernel.tasks[worker].state, State::Ready);
         assert_eq!(kernel.tasks[worker].frame.regs[B], EINVAL);
     }

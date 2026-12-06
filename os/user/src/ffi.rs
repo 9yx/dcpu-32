@@ -2622,6 +2622,7 @@ pub unsafe extern "C" fn timer_create(
 }
 
 mod timer_thread;
+pub(crate) use timer_thread::reset_in_child as reset_timer_threads_in_child;
 
 #[no_mangle]
 pub extern "C" fn timer_delete(timer: u32) -> c_int {

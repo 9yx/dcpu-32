@@ -185,7 +185,8 @@ pub const TIMER_GETTIME: u32 = 53;
 pub const TIMER_SET_RELATIVE: u32 = 54;
 pub const TIMER_SET_ABSOLUTE: u32 = 55;
 pub const TIMER_GETOVERRUN: u32 = 56;
-/// Wait for a SIGEV_THREAD timer owned by the caller's process. A holds the timer ID.
+/// Wait for an owned SIGEV_THREAD timer. A selects a timer ID or zero for any.
+/// B returns the ID of the expired timer.
 pub const TIMER_WAIT: u32 = 281;
 /// A selects self or waited descendants. B/C and X/Y carry 64-bit user and system microseconds.
 pub const PROCESS_USAGE: u32 = 59;

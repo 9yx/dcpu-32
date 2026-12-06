@@ -496,6 +496,7 @@ pub(crate) fn fork_with_flags(flags:u32) -> Result<i32,u32> {
         crate::ffi::reset_gettext_lock_in_child();
         crate::ffi::reset_locale_lock_in_child();
         crate::ffi::reset_utmpx_lock_in_child();
+        crate::ffi::reset_timer_threads_in_child();
         crate::aio::reset_in_child();
         crate::pthread::once::after_fork();
     }
