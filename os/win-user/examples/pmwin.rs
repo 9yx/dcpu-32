@@ -810,6 +810,12 @@ pub extern "C" fn WINQUERYSYSPOINTER(desktop: u32, id: i16, copy: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_sys_pointer)(desktop, id, copy) }
 }
 
+#[link_section = ".text.os2.94"]
+#[no_mangle]
+pub extern "C" fn WINSHOWPOINTER(desktop: u32, show: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.show_pointer)(desktop, show) }
+}
+
 #[link_section = ".text.os2.177"]
 #[no_mangle]
 pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handle: u32, flags: u32) -> u32 {

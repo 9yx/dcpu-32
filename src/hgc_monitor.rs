@@ -23,6 +23,7 @@ pub struct Monitor {
     next_refresh: Instant,
     buttons: u8,
     warp_echo: Option<((f32, f32), Instant)>,
+    host_pointer_hidden: bool,
 }
 
 impl Monitor {
@@ -43,6 +44,7 @@ impl Monitor {
             next_refresh: Instant::now(),
             buttons: 0,
             warp_echo: None,
+            host_pointer_hidden: false,
         })
     }
 
@@ -71,6 +73,11 @@ impl Monitor {
     }
 
     pub fn update(&mut self, board: &mut Board, events: &sdl3::EventPump, force: bool) -> io::Result<()> {
+        let hide = board.pointer_managed() && self.window.has_mouse_focus();
+        if hide != self.host_pointer_hidden {
+            self.mouse.show_cursor(!hide);
+            self.host_pointer_hidden = hide;
+        }
         if let Some(point) = board.take_pointer_warp() {
             if self.window.has_mouse_focus() {
                 if let Some(at) = window_pointer_position(point, self.window.size(), self.window.size_in_pixels()) {
@@ -137,6 +144,12 @@ impl Monitor {
                 .map_err(io::Error::other)?;
         }
         target.update_window().map_err(io::Error::other)
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if self.host_pointer_hidden { self.mouse.show_cursor(true); }
     }
 }
 

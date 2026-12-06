@@ -463,4 +463,5 @@ pub struct QueueApi {
     pub load_pointer: extern "C" fn(u32, i32, u16) -> u32,
     pub query_pointer_info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32,
     pub query_sys_pointer: extern "C" fn(u32, i16, u32) -> u32,
+    pub show_pointer: extern "C" fn(u32, u32) -> u32,
 }

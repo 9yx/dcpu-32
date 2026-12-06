@@ -58,6 +58,8 @@ WinSetPointerPos と WinQueryPointerPos はグラフィックスサービスの�
 
 WinQuerySysPointer は PM Build 4.99 の 19 種類の SPTR 識別子を受け付ける。fLoad が FALSE の場合は共有ハンドルを返し、TRUE の場合はプロセスが所有するコピーを返す。コピーは WinDestroyPointer で解放できる。どちらのハンドルも WinQueryPointerInfo、WinDrawPointer、WM_SETICON で使用できる。組み込みのモノクロ形状は、デスクトップのポインタまたはアイコンのサイズに合わせて描画される。
 
+WinShowPointer はグラフィックス 9P サービスを通じてデスクトップ共通のポインタ表示レベルを変更する。非表示にするとレベルが増え、表示すると減る。レベルがゼロのときに表示を要求すると FALSE を返し、レベルはゼロのままとなる。デスクトップの各プロセスは WinQuerySysValue と SV_POINTERLEVEL で同じ値を得る。Hercules ではレベルが初めて正常に変更された後、サービスがデスクトップポインタを管理する。レベルがゼロのときに矢印を描画し、入力処理、描画、画面の読み取りの前に下の画素を復元する。SDL Hercules モニターは、ゲストがポインタを管理し、モニターにマウスフォーカスがある間、ホスト側のカーソルを隠す。
+
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。
 
 WinCalcFrameRect は対象のウィンドウプロシージャに WM_CALCFRAMERECT を送り、フレーム矩形とクライアント矩形を相互変換する。キューをまたぐ場合はグラフィックス 9P サービスが矩形のコピーを渡し、プロシージャが FALSE を返した場合も変更を呼び出し側に返す。

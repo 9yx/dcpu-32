@@ -2381,6 +2381,7 @@ fn check_window_state(
     check_system_modal(&entry, thread, root, child)?;
     check_pointer_capture(&entry, thread, root, child)?;
     check_pointer_position(&entry, thread)?;
+    check_pointer_visibility(&entry, thread)?;
     let sister = new_window(thread, root, 31, child);
     if sister == 0 { return Err(line!()); }
     check_window_data(&entry, thread, sister, query_pos, show, visible)?;
@@ -2654,6 +2655,41 @@ fn check_pointer_position(
         || query(thread, DESKTOP_WINDOW, Some(&mut point)) != 1 || point != Point::new(0, 0)
         || set(thread, HWND_DESKTOP, initial.x as i16, initial.y as i16) != 1
     {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_pointer_visibility(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    let show: extern "C" fn(u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(94, b"WINSHOWPOINTER")?) };
+    let system: extern "C" fn(u32, i16) -> i32 =
+        unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(95, b"WINSETPOINTERPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let level = || system(HWND_DESKTOP, 44);
+    let mut previous = Point::default();
+    if query(thread, HWND_DESKTOP, Some(&mut previous)) != 1
+        || level() != 0 || show(HWND_OBJECT, 0) != 0 || show(HWND_DESKTOP, 1) != 0 || level() != 0
+        || show(DESKTOP_WINDOW, 0) != 1 || show(HWND_DESKTOP, 0) != 1 || level() != 2
+        || show(HWND_DESKTOP, 1) != 1 || level() != 1
+        || position(thread, HWND_DESKTOP, 580, 100) != 1
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN pointer hidden\n").map_err(|_| line!())?;
+    if show(HWND_DESKTOP, 1) != 1 || level() != 0 { return Err(line!()); }
+    write_all(1, b"native PMWIN pointer visible\n").map_err(|_| line!())?;
+    if position(thread, HWND_DESKTOP, 630, 100) != 1 { return Err(line!()); }
+    write_all(1, b"native PMWIN pointer moved\n").map_err(|_| line!())?;
+    if show(HWND_DESKTOP, 0) != 1 || level() != 1 { return Err(line!()); }
+    write_all(1, b"native PMWIN pointer restored\n").map_err(|_| line!())?;
+    if position(thread, HWND_DESKTOP, previous.x as i16, previous.y as i16) != 1 {
         return Err(line!());
     }
     Ok(())

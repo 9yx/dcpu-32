@@ -31,6 +31,7 @@ impl dcpu32_user::ninep::ColorScanout for virtio_gpu::Driver {
 const REGISTER_BASE: usize = 0xffff_4000;
 const KEYBOARD_DATA: *const u32 = (REGISTER_BASE + 0x100) as *const u32;
 const POINTER_WARP: *mut u32 = (REGISTER_BASE + 0x104) as *mut u32;
+const POINTER_MANAGED: *mut u32 = (REGISTER_BASE + 0x108) as *mut u32;
 const SPEAKER_BASE: usize = 0xffff_5000;
 const PAGE_BASE: usize = 0xfffe_0000;
 const PAGE_BYTES: usize = 0x8000;
@@ -175,6 +176,10 @@ fn send_parallel(bytes: &[u8]) -> Result<usize, u32> {
 impl FrameSink for Hercules {
     fn mouse_present(&self) -> bool {
         unsafe { POINTER_WARP.read_volatile() != 0 }
+    }
+
+    fn set_pointer_managed(&mut self, managed: bool) {
+        if Self::attached() { unsafe { POINTER_MANAGED.write_volatile(u32::from(managed)) } }
     }
 
     fn stage(&mut self, mut offset: usize, mut input: &[u8]) {

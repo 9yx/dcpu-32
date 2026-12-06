@@ -17,6 +17,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut pressed = false;
     let mut released = false;
     let mut cursor_samples = Vec::new();
+    let mut pointer_samples = Vec::new();
     let mut flash_initial = None;
     let mut flashed = false;
     // Allow time for the PM flash timer as well as the queue and pixel checks.
@@ -85,9 +86,34 @@ fn loads_presentation_manager_queue_api_over_9p() {
             let initial = flash_initial.get_or_insert(frame.pixels[index]);
             flashed = frame.pixels[index] != *initial;
         }
+        if let Some(marker) = [
+            &b"native PMWIN pointer hidden\n"[..],
+            &b"native PMWIN pointer visible\n"[..],
+            &b"native PMWIN pointer moved\n"[..],
+            &b"native PMWIN pointer restored\n"[..],
+        ].get(pointer_samples.len()) {
+            if output.windows(marker.len()).any(|line| line == *marker) {
+                assert!(machine.bus.pointer_managed());
+                let frame = machine.bus.hgc().unwrap().frame();
+                let samples = [576, 626].map(|x| {
+                    (242..274).flat_map(|y| {
+                        frame.pixels[y * frame.width + x..y * frame.width + x + 32].iter().copied()
+                    }).collect::<Vec<_>>()
+                });
+                pointer_samples.push(samples);
+            }
+        }
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
             assert_eq!(cursor_samples.len(), 3);
+            let [hidden, shown, moved, restored] = pointer_samples.as_slice() else {
+                panic!("expected four desktop pointer samples");
+            };
+            assert_ne!(hidden[0], shown[0]);
+            assert_eq!(hidden[1], shown[1]);
+            assert_eq!(hidden[0], moved[0]);
+            assert_ne!(hidden[1], moved[1]);
+            assert_eq!(hidden, restored);
             assert!(flashed);
             let frame = machine.bus.hgc().unwrap().frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;

@@ -332,6 +332,11 @@ pub(super) extern "C" fn query_sys_value(desktop: u32, index: i16) -> i32 {
     desktop_result(&request).unwrap_or_default() as i32
 }
 
+pub(super) extern "C" fn show_pointer(desktop: u32, show: u32) -> u32 {
+    let request = wire::window_relation(wire::SHOW_POINTER, session_window(desktop), u32::from(show != 0));
+    desktop_result(&request).unwrap_or_default()
+}
+
 pub(super) extern "C" fn create_cursor(
     thread: &Thread<'_>, hwnd: u32, position: &Point, size: &Point, flags: u32, clip: Option<&RectL>,
 ) -> u32 {

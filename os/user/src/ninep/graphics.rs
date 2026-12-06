@@ -1,6 +1,8 @@
 //! The framebuffer export, independent of MMIO and kernel transport.
 
 use core::num::NonZeroU32;
+mod pointer;
+use pointer::PointerOverlay;
 use dcpu32_gdi::Rect;
 
 use super::{
@@ -389,6 +391,8 @@ pub trait FrameSink {
     fn mouse_present(&self) -> bool {
         false
     }
+
+    fn set_pointer_managed(&mut self, _managed: bool) {}
 }
 
 /// A color scanout consumes a sysmem allocation directly through the board DMA aperture.
@@ -418,6 +422,9 @@ pub struct GraphicsExport<'a, D> {
     pm_cursor_overlay: Option<(dcpu32_gdi::Rect, u32)>,
     pm_cursor_clip: dcpu32_gdi::Region,
     pm_cursor_deadline: Option<u64>,
+    pm_pointer_level: Option<u32>,
+    pm_pointer_managed: bool,
+    pm_pointer_overlay: Option<PointerOverlay>,
     pm_text_transfers: [Option<PmTextTransfer>; CALL_SLOTS],
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
@@ -825,6 +832,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pm_cursor_overlay: None,
             pm_cursor_clip: dcpu32_gdi::Region::EMPTY,
             pm_cursor_deadline: None,
+            pm_pointer_level: None,
+            pm_pointer_managed: false,
+            pm_pointer_overlay: None,
             pm_text_transfers: [const { None }; CALL_SLOTS],
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
@@ -881,12 +891,27 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     /// Remove the overlay before processing a request that may read or replace visible pels.
     pub fn erase_pm_cursor_overlay(&mut self) {
+        if let Some(overlay) = self.pm_pointer_overlay.take() {
+            overlay.erase(&mut self.display);
+        }
         if let Some((shape, flags)) = self.pm_cursor_overlay.take() {
             xor_pm_cursor(&mut self.display, &self.pm_cursor_clip, shape, flags);
         }
     }
 
     pub fn compose_pm_cursor_overlay(&mut self) {
+        self.compose_pm_caret();
+        let managed = self.pm_pointer_level.is_some() && self.display.graphics_mode();
+        if self.pm_pointer_managed != managed {
+            self.display.set_pointer_managed(managed);
+            self.pm_pointer_managed = managed;
+        }
+        if managed && self.pm_pointer_level == Some(0) && self.pm_pointer_overlay.is_none() {
+            self.pm_pointer_overlay = PointerOverlay::compose(&mut self.display, self.pointer);
+        }
+    }
+
+    fn compose_pm_caret(&mut self) {
         use dcpu32_gdi::Rect;
         use super::pm_window_dc::{PSF_CLIPCHILDREN, PSF_CLIPSIBLINGS};
 
@@ -2796,12 +2821,26 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             26 | 27 => 1,
             37 => HGC_HEIGHT as i32 - self.pm_system_values.query(30),
             43 => if self.pointer_output.is_some() { 3 } else { 0 },
-            44 => i32::from(self.pointer_output.is_none()),
+            44 => self.pointer_level() as i32,
             45 => self.pm_cursor.level().min(i32::MAX as u32) as i32,
             47 => pm_queue::TIMERS as i32,
             48 => i32::from(self.pointer_output.is_some()),
             _ => self.pm_system_values.query(index),
         }
+    }
+
+    fn pointer_level(&self) -> u32 {
+        self.pm_pointer_level.unwrap_or_else(|| {
+            u32::from(self.pointer_output.is_none() && !self.display.mouse_present())
+        })
+    }
+
+    fn show_pm_pointer(&mut self, show: bool) -> bool {
+        let level = self.pointer_level();
+        let next = if show { level.checked_sub(1) } else { level.checked_add(1) };
+        let Some(next) = next.filter(|&level| level <= i32::MAX as u32) else { return false; };
+        self.pm_pointer_level = Some(next);
+        true
     }
 
     fn pm_set_sys_value(&mut self, index: i16, value: i32) -> Result<bool, u32> {
@@ -4383,6 +4422,14 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             self.calls.notify(slot, None, self.pm_sys_value(index))?;
                             return Ok(request.len());
                         }
+                        pm_queue::SHOW_POINTER if u32::from_le_bytes(*window) == 1 => {
+                            let show = u32::from_le_bytes(*source);
+                            if show > 1 { return Err(EINVAL); }
+                            self.calls.notify(slot, None, 0)?;
+                            let changed = self.show_pm_pointer(show != 0);
+                            self.calls.replace_local_result(slot, i32::from(changed))?;
+                            return Ok(request.len());
+                        }
                         pm_queue::DESKTOP_ALARM if u32::from_le_bytes(*window) == 1 => {
                             let style = u16::try_from(u32::from_le_bytes(*source)).map_err(|_| EINVAL)?;
                             self.calls.notify(slot, None, 0)?;
@@ -5364,6 +5411,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     self.modifier_scans = [0x80; 2];
                     self.caret_blink_time = 500;
                     self.pm_cursor = Cursor::new();
+                    self.pm_pointer_level = None;
                     self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
                     self.caret_blink_changed_at = ((self.message_clock)().unwrap_or_default() / 1_000) as u32;
                     while let Some(process) = self.windows.first_process() {
@@ -5811,6 +5859,38 @@ mod tests {
         }
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::QUERY_POINTER_POS, 0)), Err(EINVAL));
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::SET_POINTER_POS, pm_queue::HWND_OBJECT)), Err(EINVAL));
+    }
+
+    #[test]
+    fn pm_pointer_visibility_is_shared_and_restores_clipped_pixels() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0x55; HGC_FRAME_BYTES],
+        }, || Ok(42));
+        fn change<D: FrameSink>(export: &mut GraphicsExport<'_, D>, process: u32, show: u32) -> u32 {
+            let fd = export.open_io(GraphicsNode::PmSend, O_RDWR, process).unwrap();
+            let request = pm_queue::window_relation(pm_queue::SHOW_POINTER, 1, show);
+            assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+            let mut answer = [0; 8];
+            assert_eq!(export.read(fd, 0, &mut answer), Ok(8));
+            assert_eq!(answer[..4], [0; 4]);
+            export.close(fd);
+            u32::from_le_bytes(answer[4..].try_into().unwrap())
+        }
+        assert_eq!(export.pm_sys_value(44), 1);
+        assert_eq!(change(&mut export, 10, 1), 1);
+        assert_eq!(change(&mut export, 20, 1), 0);
+        assert_eq!(export.pm_sys_value(44), 0);
+        export.pointer = [0, HGC_HEIGHT as i32 - 1];
+        export.compose_pm_cursor_overlay();
+        assert!(export.display.staging.iter().any(|&byte| byte != 0x55));
+        export.erase_pm_cursor_overlay();
+        assert!(export.display.staging.iter().all(|&byte| byte == 0x55));
+        assert_eq!(change(&mut export, 20, 0), 1);
+        assert_eq!(export.pm_sys_value(44), 1);
+        export.compose_pm_cursor_overlay();
+        assert!(export.display.staging.iter().all(|&byte| byte == 0x55));
     }
 
     #[test]

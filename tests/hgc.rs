@@ -1,4 +1,4 @@
-use dcpu32::board::{Board, HGC_POINTER_WARP, HGC_REGS, HGC_VRAM, KEYBOARD_DATA};
+use dcpu32::board::{Board, HGC_POINTER_MANAGED, HGC_POINTER_WARP, HGC_REGS, HGC_VRAM, KEYBOARD_DATA};
 use dcpu32::cpu::RunState;
 use dcpu32::hgc::{Intensity, FIRST_PORT};
 use dcpu32::ports::{Bus, BusError, Mode, Width};
@@ -93,6 +93,22 @@ fn pointer_warps_publish_the_latest_valid_position_without_asserting_input_irq()
     assert_eq!(board.pending(), 0);
     assert_eq!(board.take_pointer_warp(), Some((719, 347)));
     assert_eq!(board.take_pointer_warp(), None);
+}
+
+#[test]
+fn pm_pointer_management_is_a_separate_graphics_register() {
+    let mut board = Board::new(16 << 20, &[]).unwrap();
+    assert_eq!(board.write(HGC_POINTER_MANAGED, Width::Word, 1, Mode::User), Err(BusError));
+    board.attach_hgc();
+    assert!(!board.pointer_managed());
+    assert_eq!(board.write(HGC_POINTER_MANAGED, Width::Byte, 1, Mode::User), Err(BusError));
+    assert_eq!(board.write(HGC_POINTER_MANAGED, Width::Word, 2, Mode::User), Err(BusError));
+    board.write(HGC_POINTER_MANAGED, Width::Word, 1, Mode::User).unwrap();
+    assert!(board.pointer_managed());
+    assert_eq!(board.pending(), 0);
+    assert_eq!(board.take_pointer_warp(), None);
+    board.write(HGC_POINTER_MANAGED, Width::Word, 0, Mode::User).unwrap();
+    assert!(!board.pointer_managed());
 }
 
 #[test]

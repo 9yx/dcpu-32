@@ -128,6 +128,7 @@ pub const FRAME_POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, 113);
 pub const QUERY_APPLIED_PLACEMENT: u32 = 114;
 pub const APPLIED_PLACEMENT_BYTES: usize = 20;
 pub const PREVIEW_ICON_POSITION: u32 = 115;
+pub const SHOW_POINTER: u32 = 116;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;

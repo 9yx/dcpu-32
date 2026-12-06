@@ -228,6 +228,7 @@ pub mod device;
 #[cfg(feature = "pm-paint")]
 pub mod window_raster;
 pub mod pmgre;
+pub mod pointer;
 mod printer;
 pub use dcpu32_ne_resources::os2::Exports;
 

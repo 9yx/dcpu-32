@@ -29,6 +29,7 @@ pub const DISK: u32 = 0xffff_3000;
 pub const HGC_REGS: u32 = 0xffff_4000;
 pub const KEYBOARD_DATA: u32 = HGC_REGS + 0x100;
 pub const HGC_POINTER_WARP: u32 = HGC_REGS + 0x104;
+pub const HGC_POINTER_MANAGED: u32 = HGC_REGS + 0x108;
 pub const SPEAKER: u32 = 0xffff_5000;
 pub const ENTROPY: u32 = 0xffff_6000;
 pub const ETHERNET: u32 = 0xffff_7000;
@@ -386,6 +387,7 @@ pub struct Board {
     input: VecDeque<u32>,
     pending_pointer_motion: Option<u32>,
     pointer_warp: Option<(u16, u16)>,
+    pointer_managed: bool,
     speaker: Speaker,
 }
 
@@ -435,6 +437,7 @@ impl Board {
             input: VecDeque::new(),
             pending_pointer_motion: None,
             pointer_warp: None,
+            pointer_managed: false,
             speaker: Speaker::default(),
         })
     }
@@ -630,6 +633,10 @@ impl Board {
     /// Take the latest guest request to move the monitor's host pointer.
     pub fn take_pointer_warp(&mut self) -> Option<(u16, u16)> {
         self.pointer_warp.take()
+    }
+
+    pub fn pointer_managed(&self) -> bool {
+        self.pointer_managed
     }
 
     /// Accept a byte when the UART has room. A sender that can wait may
@@ -857,6 +864,7 @@ impl Bus for Board {
             (SPEAKER, offset) => self.speaker.read(offset),
             (HGC_REGS, 0x100) => Ok(self.read_input()),
             (HGC_REGS, 0x104) => Ok(u32::from(self.hgc.is_some())),
+            (HGC_REGS, 0x108) if width == Width::Word => Ok(u32::from(self.pointer_managed)),
             (HGC_REGS, offset) => self
                 .hgc
                 .as_ref()
@@ -925,6 +933,10 @@ impl Bus for Board {
                     return Err(BusError);
                 }
                 self.pointer_warp = Some((x, y));
+                Ok(())
+            }
+            (HGC_REGS, 0x108) if self.hgc.is_some() && width == Width::Word && value <= 1 => {
+                self.pointer_managed = value == 1;
                 Ok(())
             }
             (HGC_REGS, offset) => {

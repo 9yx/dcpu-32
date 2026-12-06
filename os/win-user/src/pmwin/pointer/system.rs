@@ -1,4 +1,4 @@
-use dcpu32_gpi::{bitmap::BitmapInfo, Point};
+use dcpu32_gpi::{bitmap::BitmapInfo, pointer::{arrow_mask, ARROW_HOTSPOT, ARROW_SIDE}, Point};
 
 use super::PointerImage;
 
@@ -22,7 +22,7 @@ pub const SPTR_FOLDER: i16 = 20;
 pub const SPTR_MULTFILE: i16 = 21;
 pub const SPTR_PROGRAM: i16 = 22;
 
-const SIDE: i32 = 16;
+const SIDE: i32 = ARROW_SIDE;
 
 /// Whether this desktop resource uses the pointer or icon dimensions.
 pub fn system_pointer_size(id: i16) -> Option<bool> {
@@ -37,7 +37,7 @@ impl PointerImage {
     pub fn from_system(id: i16, size: Point) -> Option<Self> {
         let pointer_size = system_pointer_size(id)?;
         let hotspot = match id {
-            SPTR_ARROW => Point::new(2, 13),
+            SPTR_ARROW => ARROW_HOTSPOT,
             _ if pointer_size => Point::new(8, 8),
             _ => Point::new(0, 0),
         };
@@ -45,13 +45,18 @@ impl PointerImage {
         let mut xor = [0; SIDE as usize * 4];
         for y in 0..SIDE {
             for x in 0..SIDE {
-                let ink = glyph(id, x, y);
-                let edge = !ink && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
-                    .into_iter().any(|(x, y)| glyph(id, x, y));
+                let (keep, flip) = if id == SPTR_ARROW {
+                    arrow_mask(x, y)
+                } else {
+                    let ink = glyph(id, x, y);
+                    let edge = !ink && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                        .into_iter().any(|(x, y)| glyph(id, x, y));
+                    (!ink && !edge, edge)
+                };
                 let byte = y as usize * 4 + x as usize / 8;
                 let bit = 0x80 >> (x % 8);
-                if ink || edge { and[byte] &= !bit; }
-                if edge { xor[byte] |= bit; }
+                if !keep { and[byte] &= !bit; }
+                if flip { xor[byte] |= bit; }
             }
         }
         let info = BitmapInfo { width: SIDE as u16, height: (SIDE * 2) as u16, bits: 1 };
@@ -86,8 +91,6 @@ fn glyph(id: i16, x: i32, y: i32) -> bool {
     let center = (x - 7).abs();
     let vertical = (y - 7).abs();
     match id {
-        SPTR_ARROW => ((2..=13).contains(&y) && (2..=15 - y).contains(&x) && x <= 10 && y >= x - 2)
-            || ((2..=7).contains(&y) && x == 9 - y / 2),
         SPTR_TEXT => (x == 7 && (3..=12).contains(&y))
             || ((y == 3 || y == 12) && (5..=9).contains(&x)),
         SPTR_WAIT => (vertical == 5 && center <= 4)
