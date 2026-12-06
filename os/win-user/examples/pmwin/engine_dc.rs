@@ -46,6 +46,24 @@ pub extern "C" fn ENGDELETEDC<'a>(
     unsafe { (DCPU32_PMWIN_QUEUE.engine_delete_dc)(dc, handle, released) }
 }
 
+#[link_section = ".text.os2.541"]
+#[no_mangle]
+pub extern "C" fn ENGSETFILLCOLOR(ps: &mut Gpi<'_>, color: i32) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_fill_color)(ps, color) }
+}
+
+#[link_section = ".text.os2.542"]
+#[no_mangle]
+pub extern "C" fn ENGSETFILLPATTERN<'a>(ps: &mut Gpi<'a>, bitmap: Option<&'a Bitmap<'a>>) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_fill_pattern)(ps, bitmap) }
+}
+
+#[link_section = ".text.os2.543"]
+#[no_mangle]
+pub extern "C" fn ENGSETPOINTER(bitmap: Option<&Bitmap<'_>>, hotspot: Option<&Point>) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.engine_set_pointer)(bitmap, hotspot) }
+}
+
 #[link_section = ".text.os2.548"]
 #[no_mangle]
 pub extern "C" fn ENGGETDCBOUNDS(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {

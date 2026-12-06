@@ -290,6 +290,20 @@ pub const AREA_SET_MASK: u32 = 0x10;
 pub const AREA_SYMBOL_MASK: u32 = 0x20;
 pub const AREA_REFERENCE_MASK: u32 = 0x40;
 
+pub fn set_engine_fill_color(ps: &mut Gpi<'_>, color: i32) -> GpiResult<()> {
+    ps.resolve(color)?;
+    ps.apply_color(color, false, false)?;
+    ps.apply_pattern_set(0, false)?;
+    ps.apply_pattern(16, false)
+}
+
+pub fn set_engine_fill_pattern<'a>(ps: &mut Gpi<'a>, bitmap: &'a crate::bitmap::Bitmap<'a>) -> GpiResult<()> {
+    // The engine selects logical set 64 even when the bitmap ID is already bound.
+    const ENGINE_PATTERN_SET: u8 = 64;
+    let _ = ps.set_bitmap_id(ENGINE_PATTERN_SET, bitmap);
+    ps.apply_pattern_set(ENGINE_PATTERN_SET, false)
+}
+
 // PMGPI passes zero in the bitmap slot to transfer the bitmap selected in the DC.
 pub fn gre_entry8_set_bitmap_bits(
     ps: &mut Gpi<'_>, bitmap: u32, start: u16, count: u16, info: crate::bitmap::BitmapInfo,

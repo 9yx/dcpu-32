@@ -156,6 +156,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
             &b"native PMWIN pointer visible\n"[..],
             &b"native PMWIN pointer moved\n"[..],
             &b"native PMWIN pointer custom\n"[..],
+            &b"native PMWIN engine pointer moved hotspot\n"[..],
+            &b"native PMWIN engine pointer cleared\n"[..],
             &b"native PMWIN pointer restored\n"[..],
         ].get(pointer_samples.len()) {
             if output.windows(marker.len()).any(|line| line == *marker) {
@@ -203,8 +205,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);
-            let [hidden, shown, moved, custom, restored] = pointer_samples.as_slice() else {
-                panic!("expected five desktop pointer samples");
+            let [hidden, shown, moved, custom, engine, engine_cleared, restored] = pointer_samples.as_slice() else {
+                panic!("expected seven desktop pointer samples");
             };
             assert_ne!(hidden[0], shown[0]);
             assert_eq!(hidden[1], shown[1]);
@@ -213,6 +215,10 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert_eq!(hidden[0], custom[0]);
             assert_ne!(moved[1], custom[1]);
             assert_ne!(hidden[1], custom[1]);
+            assert_eq!(hidden[0], engine[0]);
+            assert_ne!(hidden[1], engine[1]);
+            assert_ne!(custom[1], engine[1]);
+            assert_eq!(hidden, engine_cleared);
             assert_eq!(hidden, restored);
             assert!(flashed);
             assert_eq!(track_phase, 4);

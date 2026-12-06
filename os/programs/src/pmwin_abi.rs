@@ -243,6 +243,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_delete_dc,
     engine_set_origin,
     engine_query_origin,
+    engine_fill_color,
+    engine_fill_pattern,
+    engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
     engine_process_control,
 };
@@ -374,6 +377,14 @@ extern "C" fn engine_set_origin(ps: &mut Gpi<'_>, origin: &dcpu32_gpi::Point) ->
 
 extern "C" fn engine_query_origin(ps: &Gpi<'_>, out: &mut dcpu32_gpi::Point) {
     *out = ps.dc_origin();
+}
+
+extern "C" fn engine_fill_color(ps: &mut Gpi<'_>, color: i32) -> i32 {
+    i32::from(dcpu32_gpi::pmgre::set_engine_fill_color(ps, color).is_ok())
+}
+
+extern "C" fn engine_fill_pattern<'a>(ps: &mut Gpi<'a>, bitmap: Option<&'a Bitmap<'a>>) -> i32 {
+    i32::from(bitmap.is_some_and(|bitmap| dcpu32_gpi::pmgre::set_engine_fill_pattern(ps, bitmap).is_ok()))
 }
 
 extern "C" fn engine_take_bounds(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {

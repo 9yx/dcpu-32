@@ -748,6 +748,11 @@ pub struct QueueApi {
     ) -> i32,
     pub engine_set_origin: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &dcpu32_gpi::Point) -> i32,
     pub engine_query_origin: extern "C" fn(&dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Point),
+    pub engine_fill_color: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, i32) -> i32,
+    pub engine_fill_pattern: for<'a> extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'a>, Option<&'a dcpu32_gpi::bitmap::Bitmap<'a>>,
+    ) -> i32,
+    pub engine_set_pointer: extern "C" fn(Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, Option<&dcpu32_gpi::Point>) -> i32,
     pub engine_take_bounds: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Rect) -> i32,
     pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,
 }

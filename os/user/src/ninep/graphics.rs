@@ -4438,6 +4438,21 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     return self.upload_pm_window_text(slot, bytes);
                 }
                 if bytes.len() == pm_queue::pointer::SET_POINTER_BYTES
+                    && bytes[4..8] == pm_queue::pointer::SET_ENGINE_POINTER.to_le_bytes()
+                {
+                    if offset != 0 || bytes[8..12] != 1u32.to_le_bytes() { return Err(EINVAL); }
+                    let payload = bytes[12..].try_into().unwrap();
+                    let shape = match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                        0 if bytes[12..].iter().all(|&byte| byte == 0) => None,
+                        1 => Some(pm_queue::pointer::PointerShape::decode(payload).ok_or(EINVAL)?),
+                        _ => return Err(EINVAL),
+                    };
+                    self.calls.notify(slot, None, 1)?;
+                    self.pm_pointer.set_device_shape(shape);
+                    self.pm_pointer_level = Some(self.pointer_level());
+                    return Ok(bytes.len());
+                }
+                if bytes.len() == pm_queue::pointer::SET_POINTER_BYTES
                     && bytes[4..8] == pm_queue::SET_POINTER.to_le_bytes()
                 {
                     if offset != 0 || bytes[8..12] != 1u32.to_le_bytes() { return Err(EINVAL); }
@@ -6065,6 +6080,22 @@ mod tests {
             u32::from_le_bytes(result[4..8].try_into().unwrap())
         };
         assert_eq!(query(&mut export, 10), SYSTEM_POINTER | 1);
+        let mut device_shape = PointerShape::system(2).unwrap();
+        device_shape.hotspot = [-7, 9];
+        let engine = PointerShape::engine_request(Some(device_shape));
+        assert!(request::<_, 8>(&mut export, 10, &engine).is_ok());
+        assert!(export.pm_pointer.shape() == Some(device_shape));
+        assert_eq!(query(&mut export, 10), SYSTEM_POINTER | 1);
+        let mut malformed = engine;
+        malformed[0] = 0;
+        assert_eq!(request::<_, 8>(&mut export, 10, &malformed), Err(EINVAL));
+        assert!(export.pm_pointer.shape() == Some(device_shape));
+        assert!(request::<_, 8>(&mut export, 10, &PointerShape::engine_request(None)).is_ok());
+        assert!(export.pm_pointer.shape().is_none());
+        assert_eq!(query(&mut export, 10), SYSTEM_POINTER | 1);
+        let restore = pm_queue::window_relation(pm_queue::SET_POINTER, 1, SYSTEM_POINTER | 1);
+        assert!(request::<_, 8>(&mut export, 10, &restore).is_ok());
+        assert!(export.pm_pointer.shape() == PointerShape::system(1));
         let mut shape = PointerShape::system(2).unwrap();
         shape.hotspot = [-3, 5];
         let upload = shape.set_request(1, 7);

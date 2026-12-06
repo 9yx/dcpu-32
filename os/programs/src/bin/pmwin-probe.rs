@@ -5971,6 +5971,7 @@ fn check_window_state(
     check_engine_text(&entry)?;
     check_engine_bitmap(&entry)?;
     check_engine_blits(&entry)?;
+    check_engine_fill(&entry)?;
     check_engine_dc(&entry, dc_api.open, child)?;
     check_engine_origin(&entry, dc_api.open, child)?;
     check_scroll_children(&entry, thread, root, child)?;
@@ -6540,6 +6541,19 @@ fn check_pointer_visibility(
         return Err(line!());
     }
     write_all(1, b"native PMWIN pointer custom\n").map_err(|_| line!())?;
+    let engine_pointer: extern "C" fn(Option<&Bitmap<'_>>, Option<&Point>) -> i32 =
+        unsafe { core::mem::transmute(entry(543, b"ENGSETPOINTER")?) };
+    if engine_pointer(Some(&bitmap), None) != 0
+        || engine_pointer(Some(&bitmap), Some(&Point::new(8, 26))) != 1
+        || current(HWND_DESKTOP) != custom || level() != 0
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN engine pointer moved hotspot\n").map_err(|_| line!())?;
+    if engine_pointer(None, None) != 1 || current(HWND_DESKTOP) != custom || level() != 0 {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN engine pointer cleared\n").map_err(|_| line!())?;
     if set_pointer(HWND_DESKTOP, 0) != 1 || show(HWND_DESKTOP, 1) != 0
         || current(HWND_DESKTOP) != 0 || level() != 0
         || info(custom, Some(&mut image)) != 0 || set_pointer(HWND_DESKTOP, custom) != 0
@@ -8421,6 +8435,67 @@ fn check_engine_blits(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> 
         source.set_bitmap(&mut source_bitmap).map_err(|_| line!())?;
         target_device.destroy(None).map_err(|_| line!())?;
         source_device.destroy(None).map_err(|_| line!())
+    })
+}
+
+#[inline(never)]
+fn check_engine_fill(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::{Bitmap, BitmapInfo}, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        DeviceContext, Gpi, Point, Rect, Rgb,
+    };
+
+    let color: extern "C" fn(&mut Gpi<'_>, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(541, b"ENGSETFILLCOLOR")?) };
+    let select: for<'a> extern "C" fn(&mut Gpi<'a>, Option<&'a Bitmap<'a>>) -> i32 =
+        unsafe { core::mem::transmute(entry(542, b"ENGSETFILLPATTERN")?) };
+    let set_text: extern "C" fn(&mut Gpi<'_>, i32, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(544, b"ENGSETTEXTCOLORS")?) };
+    let get_text: extern "C" fn(&mut Gpi<'_>, &mut [i32; 2]) -> i32 =
+        unsafe { core::mem::transmute(entry(545, b"ENGGETTEXTCOLORS")?) };
+    let paint: extern "C" fn(&mut Gpi<'_>, &Rect, u8) -> i32 =
+        unsafe { core::mem::transmute(entry(540, b"ENGPATBLT")?) };
+
+    run_engine_probe(move || {
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let first = [0xa5; 32];
+        let second = [0x69; 32];
+        let tile = BitmapInfo { width: 8, height: 8, bits: 1 };
+        let first = Bitmap::new(tile, &colors, &first).map_err(|_| line!())?;
+        let second = Bitmap::new(tile, &colors, &second).map_err(|_| line!())?;
+        let mut pixels = [0; 32 * 6];
+        let mut scan_bytes = [0; 4 * 6];
+        let mut scan_colors = [Rgb::BLACK; 2];
+        let mut storage = paint_storage();
+        let dc = NativeDc::default();
+        let context = DeviceContext::memory(&mut pixels, 32, 6, &colors).map_err(|_| line!())?;
+        let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
+        let ps = device.create(Point::new(32, 6), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let format = BitmapInfo { width: 32, height: 6, bits: 1 };
+        let mut bitmap = Some(ps.create_bitmap(format, None, &mut scan_bytes, &mut scan_colors).map_err(|_| line!())?);
+        ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+
+        let mut text = [0; 2];
+        let row = |y| Rect::new(0, y, 32, y + 1);
+        if set_text(ps, 3, 0) != 1 || color(ps, -2) != 1 || get_text(ps, &mut text) != 1 || text != [-2, 0]
+            || paint(ps, &row(0), 0xf0) != 1 || select(ps, Some(&first)) != 1
+            || paint(ps, &row(1), 0xf0) != 1 || select(ps, Some(&first)) != 1
+            || paint(ps, &row(2), 0xf0) != 1 || select(ps, Some(&second)) != 1
+            || paint(ps, &row(3), 0xf0) != 1 || select(ps, None) != 0
+            || color(ps, i32::MAX) != 0 || paint(ps, &row(4), 0xf0) != 1
+            || color(ps, -2) != 1 || paint(ps, &row(5), 0xf0) != 1
+        {
+            return Err(line!());
+        }
+        let mut output = [0; 24];
+        let mut palette = colors;
+        if ps.query_bitmap_bits(0, 6, 1, &mut palette, &mut output) != Ok(6)
+            || output != [0xff, 0xff, 0xff, 0xff, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+                           0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xff, 0xff, 0xff, 0xff]
+        {
+            return Err(line!());
+        }
+        Ok(())
     })
 }
 

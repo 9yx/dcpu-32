@@ -125,6 +125,23 @@ pub(in crate::pmwin_abi) extern "C" fn set_desktop(desktop: u32, handle: u32) ->
     desktop_result(&request).unwrap_or_default()
 }
 
+pub(in crate::pmwin_abi) extern "C" fn set_engine(bitmap: Option<&Bitmap<'_>>, hotspot: Option<&Point>) -> i32 {
+    let shape = match bitmap {
+        None => None,
+        Some(bitmap) => {
+            let Some(hotspot) = hotspot else { return 0; };
+            let (Ok(x), Ok(y)) = (i16::try_from(hotspot.x), i16::try_from(hotspot.y)) else { return 0; };
+            let side = DESKTOP_POINTER_SIDE as i32;
+            let Some(image) = PointerImage::from_bitmap(bitmap, Point::new(side, side), *hotspot, true) else { return 0; };
+            let Some(device_bitmap) = image.bitmap() else { return 0; };
+            let Some((masks, _)) = device_bitmap.monochrome_rows() else { return 0; };
+            let Ok(masks) = masks.try_into() else { return 0; };
+            Some(PointerShape { hotspot: [x, y], mouse: true, masks })
+        }
+    };
+    desktop_result(&PointerShape::engine_request(shape)).unwrap_or_default() as i32
+}
+
 pub(in crate::pmwin_abi) extern "C" fn query_desktop(desktop: u32) -> u32 {
     let request = pm_queue::window_relation(pm_queue::QUERY_POINTER, session_window(desktop), 0);
     desktop_result(&request).unwrap_or_default()

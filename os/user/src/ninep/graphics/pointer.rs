@@ -15,16 +15,19 @@ enum Selection {
 
 pub(super) struct DesktopPointer {
     selection: Selection,
+    // Outer None follows the window manager. An explicit None hides the device shape.
+    device_shape: Option<Option<PointerShape>>,
     generation: u32,
 }
 
 impl DesktopPointer {
     pub(super) const fn new() -> Self {
-        Self { selection: Selection::Default, generation: 0 }
+        Self { selection: Selection::Default, device_shape: None, generation: 0 }
     }
 
     pub(super) fn reset(&mut self) {
         self.selection = Selection::Default;
+        self.device_shape = None;
     }
 
     pub(super) fn detach(&mut self, process: u32) {
@@ -44,7 +47,12 @@ impl DesktopPointer {
         }
     }
 
+    pub(super) fn set_device_shape(&mut self, shape: Option<PointerShape>) {
+        self.device_shape = Some(shape);
+    }
+
     pub(super) fn shape(&self) -> Option<PointerShape> {
+        if let Some(shape) = self.device_shape { return shape; }
         match self.selection {
             Selection::Default => PointerShape::system(SPTR_ARROW),
             Selection::Hidden => None,
@@ -65,6 +73,7 @@ impl DesktopPointer {
             if matches!(self.selection, Selection::Application { owner, local, shape: current, .. }
                 if owner == process && local == handle && current == shape)
             {
+                self.device_shape = None;
                 return Ok(());
             }
             self.generation = self.generation.checked_add(1)
@@ -82,6 +91,7 @@ impl DesktopPointer {
                 return Err(EINVAL);
             };
         }
+        self.device_shape = None;
         Ok(())
     }
 }

@@ -3,6 +3,7 @@ use dcpu32_gpi::pointer::{system_masks, DESKTOP_MASK_BYTES};
 pub const SYSTEM_POINTER: u32 = 1 << 31;
 pub const SHARED_POINTER: u32 = 1 << 30;
 pub const POINTER_SHAPE_BYTES: usize = 8 + DESKTOP_MASK_BYTES * 2;
+pub(crate) const SET_ENGINE_POINTER: u32 = 131;
 pub const SET_POINTER_BYTES: usize = 12 + POINTER_SHAPE_BYTES;
 
 /// Desktop pointer image in device format, with bottom-up DWORD scanlines.
@@ -45,6 +46,16 @@ impl PointerShape {
         let bytes = self.encode();
         let words = bytes.as_chunks::<4>().0;
         core::array::from_fn(|index| u32::from_le_bytes(words[index]))
+    }
+
+    pub fn engine_request(shape: Option<Self>) -> [u8; SET_POINTER_BYTES] {
+        let mut record = [0; SET_POINTER_BYTES];
+        let present = u32::from(shape.is_some());
+        record[..12].copy_from_slice(&super::window_relation(SET_ENGINE_POINTER, 1, present));
+        if let Some(shape) = shape {
+            record[12..].copy_from_slice(&shape.encode());
+        }
+        record
     }
 
     pub fn set_request(self, desktop: u32, handle: u32) -> [u8; SET_POINTER_BYTES] {
