@@ -1,5 +1,6 @@
-//! Evaluate dependency rules against a file and recipe execution port.
+//! Evaluate dependency rules and schedule ready recipes through a process port.
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::task::Poll::{self, Pending, Ready};
 
 use super::description::{archive_member, Automatic, Description, Rule};
 
@@ -8,7 +9,10 @@ pub(super) type Timestamp = (i64, i32);
 pub(super) trait Port {
     fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()>;
     fn echo(&mut self, recipe: &[u8]) -> Result<(), ()>;
-    fn execute(&mut self, recipe: &[u8], ignore_failure: bool) -> Result<bool, ()>;
+    fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()>;
+    fn wait(&mut self) -> Result<(i32, bool), ()>;
+    fn take_token(&mut self) -> Result<bool, ()>;
+    fn return_token(&mut self) -> Result<(), ()>;
     fn touch(&mut self, target: &[u8], quiet: bool) -> Result<(), ()>;
     fn diagnostic(&mut self, target: &[u8], message: &[u8]);
 }
@@ -21,6 +25,7 @@ pub(super) struct Options {
     pub silent: bool,
     pub ignore: bool,
     pub keep_going: bool,
+    pub jobs: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -32,40 +37,77 @@ struct ResultStamp {
 #[derive(Clone, Copy)]
 enum State {
     Visiting,
+    Running,
     Finished(Result<ResultStamp, ()>),
 }
 
+struct Command {
+    text: Vec<u8>,
+    echo: bool,
+    execute: bool,
+    ignore: bool,
+    recursive: bool,
+}
+
+struct Job {
+    target: Vec<u8>,
+    stamp: Option<Timestamp>,
+    commands: alloc::vec::IntoIter<Result<Command, &'static [u8]>>,
+    pid: i32,
+    ignore: bool,
+    token: bool,
+}
+
+struct Plan<'a> {
+    stamp: Option<Timestamp>,
+    phony: bool,
+    dependencies: &'a [Vec<u8>],
+    recipes: &'a [Vec<u8>],
+    next_dependency: usize,
+    failed: bool,
+    implicit: Option<Vec<u8>>,
+    stem: Option<Vec<u8>>,
+}
+
 pub(super) fn run(description: &Description, goals: &[Vec<u8>], options: &Options, port: &mut impl Port) -> i32 {
-    let mut build = Build { description, options, port, state: BTreeMap::new() };
+    let mut build = Build::new(description, options, port);
     let mut out_of_date = false;
     let mut failed = false;
-    for goal in goals {
-        match build.visit(goal, 0) {
-            Ok(result) => out_of_date |= result.updated,
-            Err(()) => {
-                failed = true;
-                if !options.keep_going { break; }
+    loop {
+        if !failed || options.keep_going {
+            for goal in goals {
+                match build.visit(goal, 0) {
+                    Ready(Ok(result)) => out_of_date |= result.updated,
+                    Ready(Err(())) => {
+                        failed = true;
+                        if !options.keep_going { break; }
+                    }
+                    Pending if build.limit == 1 => break,
+                    Pending => (),
+                }
             }
         }
+        if build.jobs.is_empty() { break; }
+        failed |= build.reap().is_err();
     }
     if failed { 2 } else { i32::from(options.question && out_of_date) }
 }
 
 pub(super) fn remake_include(description: &Description, path: &[u8], invocation: &Options, port: &mut impl Port) -> Result<(), ()> {
     let options = Options { silent: invocation.silent, ignore: invocation.ignore, ..Options::default() };
-    let mut build = Build { description, options: &options, port, state: BTreeMap::new() };
+    let mut build = Build::new(description, &options, port);
     if description.rules.contains_key(path)
         || build.infer(path, false).is_some()
-        || (description.rules.contains_key(b".DEFAULT".as_slice()) && build.port.modified(path)? == None)
+        || (description.rules.contains_key(b".DEFAULT".as_slice()) && build.port.modified(path)?.is_none())
     {
-        build.visit(path, 0)?;
+        if run(description, &[path.to_vec()], &options, port) != 0 { return Err(()); }
     }
     Ok(())
 }
 
 struct Inference<'a> {
     source: Vec<u8>,
-    stem: &'a [u8],
+    stem: Vec<u8>,
     rule: &'a Rule,
 }
 
@@ -74,28 +116,52 @@ struct Build<'a, P> {
     options: &'a Options,
     port: &'a mut P,
     state: BTreeMap<Vec<u8>, State>,
+    plans: BTreeMap<Vec<u8>, Plan<'a>>,
+    jobs: Vec<Job>,
+    limit: usize,
 }
 
 impl<'a, P: Port> Build<'a, P> {
-    fn visit(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
+    fn new(description: &'a Description, options: &'a Options, port: &'a mut P) -> Self {
+        let limit = if description.rules.contains_key(b".NOTPARALLEL".as_slice()) { 1 } else { options.jobs.max(1) };
+        Self { description, options, port, state: BTreeMap::new(), plans: BTreeMap::new(), jobs: Vec::new(), limit }
+    }
+
+    fn visit(&mut self, target: &[u8], depth: usize) -> Poll<Result<ResultStamp, ()>> {
         match self.state.get(target) {
-            Some(State::Finished(result)) => return *result,
-            Some(State::Visiting) => return self.error(target, b"dependency cycle"),
+            Some(State::Finished(result)) => return Ready(*result),
+            Some(State::Running) => return Pending,
+            Some(State::Visiting) => return Ready(self.error(target, b"dependency cycle")),
             None => (),
         }
-        // Keep malformed or generated makefiles from exhausting the guest stack.
         if depth == 128 {
-            return self.error(target, b"dependency nesting exceeds 128 targets");
+            return Ready(self.error(target, b"dependency nesting exceeds 128 targets"));
         }
+        if target == b".WAIT" {
+            return Ready(Ok(ResultStamp { stamp: None, updated: false }));
+        }
+        let mut plan = match self.plans.remove(target).map_or_else(|| self.plan(target), Ok) {
+            Ok(plan) => plan,
+            Err(()) => {
+                self.state.insert(target.to_vec(), State::Finished(Err(())));
+                return Ready(Err(()));
+            }
+        };
         self.state.insert(target.to_vec(), State::Visiting);
-        let result = self.update(target, depth);
-        *self.state.get_mut(target).expect("registered target") = State::Finished(result);
+        let result = self.update(target, depth, &mut plan);
+        match result {
+            Ready(result) => { self.state.insert(target.to_vec(), State::Finished(result)); }
+            Pending if matches!(self.state.get(target), Some(State::Visiting)) => {
+                self.state.remove(target);
+                self.plans.insert(target.to_vec(), plan);
+            }
+            Pending => (),
+        }
         result
     }
 
-    fn update(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
-        let archive = archive_member(target);
-        if archive.is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
+    fn plan(&mut self, target: &[u8]) -> Result<Plan<'a>, ()> {
+        if archive_member(target).is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
             return self.error(target, b"invalid archive member target");
         }
         let phony = self.special(b".PHONY", target, false);
@@ -118,54 +184,98 @@ impl<'a, P: Port> Build<'a, P> {
             .or(inference.as_ref().map(|inferred| inferred.rule))
             .or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
         let dependencies = rule.map_or(&[][..], |rule| rule.prerequisites.as_slice());
-        let implicit = inference.as_ref().map(|inferred| &inferred.source)
-            .filter(|source| !dependencies.contains(source));
+        let (implicit, stem) = inference.map_or((None, None), |inferred| {
+            (Some(inferred.source), Some(inferred.stem))
+        });
+        Ok(Plan { stamp, phony, dependencies, recipes, next_dependency: 0, failed: false, implicit, stem })
+    }
+
+    fn update(&mut self, target: &[u8], depth: usize, plan: &mut Plan<'a>) -> Poll<Result<ResultStamp, ()>> {
+        let implicit = plan.implicit.as_ref().filter(|source| !plan.dependencies.contains(source));
+        let dependencies = plan.dependencies.iter().chain(implicit);
+        let mut waiting = false;
+        for prerequisite in dependencies.clone().skip(plan.next_dependency) {
+            if prerequisite == b".WAIT" {
+                if waiting || plan.failed { break; }
+            } else {
+                match self.visit(prerequisite, depth + 1) {
+                    Ready(Ok(_)) => (),
+                    Ready(Err(())) => {
+                        plan.failed = true;
+                        if !self.options.keep_going { break; }
+                    }
+                    Pending => {
+                        waiting = true;
+                        if self.jobs.len() >= self.limit { break; }
+                    }
+                }
+            }
+            // Finished prerequisites stay finished across scheduler passes.
+            if !waiting { plan.next_dependency += 1; }
+        }
+        if waiting && (!plan.failed || self.options.keep_going) { return Pending; }
+        if plan.failed { return Ready(Err(())); }
+        let stamp = plan.stamp;
+        let archive = archive_member(target);
         let mut newer = Vec::new();
         let mut prerequisites = Vec::new();
-        let mut failed = false;
-        for prerequisite in dependencies.iter().chain(implicit) {
-            // Evaluation is sequential, so a WAIT boundary is already observed.
-            if prerequisite == b".WAIT" { continue; }
+        for prerequisite in dependencies.filter(|path| path.as_slice() != b".WAIT") {
             prerequisites.push(prerequisite.as_slice());
-            match self.visit(prerequisite, depth + 1) {
-                Ok(result) if stamp.is_none() || result.updated
-                    || newer_stamp(result.stamp, stamp, archive.is_some() || archive_member(prerequisite).is_some()) => {
+            if let Some(State::Finished(Ok(result))) = self.state.get(prerequisite) {
+                if stamp.is_none() || result.updated
+                    || newer_stamp(result.stamp, stamp, archive.is_some() || archive_member(prerequisite).is_some())
+                {
                     if !newer.is_empty() { newer.push(b' '); }
                     newer.extend_from_slice(prerequisite);
                 }
-                Ok(_) => (),
-                Err(()) => {
-                    failed = true;
-                    if !self.options.keep_going { break; }
-                }
             }
         }
-        if failed { return Err(()); }
         if stamp.is_some() && newer.is_empty() {
-            return Ok(ResultStamp { stamp, updated: false });
+            return Ready(Ok(ResultStamp { stamp, updated: false }));
+        }
+        if plan.recipes.is_empty() {
+            return Ready(Ok(ResultStamp { stamp, updated: true }));
+        }
+        if self.jobs.len() >= self.limit || archive.is_some_and(|(path, _)| {
+            self.jobs.iter().any(|job| archive_member(&job.target).is_some_and(|(other, _)| path == other))
+        }) {
+            return Pending;
         }
         let (archive_path, member) = archive.unwrap_or((target, b""));
         let automatic = Automatic {
-            target: archive_path,
-            member,
-            first: inference.as_ref().map(|inferred| inferred.source.as_slice())
-                .or(prerequisites.first().copied()).unwrap_or(if rule.is_none() { target } else { b"" }),
-            newer: &newer,
-            prerequisites: &prerequisites,
-            stem: inference.as_ref().map(|inferred| inferred.stem),
+            target: archive_path, member,
+            first: plan.implicit.as_deref().or(prerequisites.first().copied())
+                .unwrap_or(if self.description.rules.contains_key(target) { b"" } else { target }),
+            newer: &newer, prerequisites: &prerequisites, stem: plan.stem.as_deref(),
         };
-        if self.options.touch && !phony && !recipes.is_empty() {
-            self.port.touch(target, self.options.silent || self.special(b".SILENT", target, true))
-                .map_err(|()| self.port.diagnostic(target, b"cannot touch target"))?;
+        // Each invocation already owns one slot, including when its parent is a make.
+        let token = if self.jobs.iter().all(|job| job.token) { false } else {
+            match self.port.take_token() {
+                Ok(true) => true,
+                Ok(false) => return Pending,
+                Err(()) => return Ready(self.error(target, b"cannot acquire job token")),
+            }
+        };
+        let commands = self.commands(target, plan.recipes, automatic);
+        let mut job = Job { target: target.to_vec(), stamp, commands: commands.into_iter(), pid: 0, ignore: false, token };
+        let result = if self.options.touch && !plan.phony
+            && self.port.touch(target, self.options.silent || self.special(b".SILENT", target, true)).is_err()
+        {
+            self.error(target, b"cannot touch target")
+        } else {
+            self.advance(&mut job)
+        };
+        match result {
+            Ok(true) => {
+                self.jobs.push(job);
+                self.state.insert(target.to_vec(), State::Running);
+                Pending
+            }
+            result => Ready(self.finish(job, result.map(|_| ()))),
         }
-        self.execute(target, recipes, automatic)?;
-        Ok(ResultStamp { stamp, updated: true })
     }
 
-    fn infer<'b>(&mut self, target: &'b [u8], explicit: bool) -> Option<Inference<'b>>
-    where
-        'a: 'b,
-    {
+    fn infer(&mut self, target: &[u8], explicit: bool) -> Option<Inference<'a>> {
         let suffixes = self.description.suffixes();
         let (stem, target_suffix) = if let Some((_, member)) = archive_member(target) {
             let archive = b".a".as_slice();
@@ -189,15 +299,16 @@ impl<'a, P: Port> Build<'a, P> {
             let mut source = stem.to_vec();
             source.extend_from_slice(source_suffix);
             if source != target && self.port.modified(&source).is_ok_and(|stamp| stamp.is_some()) {
-                return Some(Inference { source, stem, rule });
+                return Some(Inference { source, stem: stem.to_vec(), rule });
             }
         }
         None
     }
 
-    fn execute(&mut self, target: &[u8], recipes: &[Vec<u8>], automatic: Automatic<'_>) -> Result<(), ()> {
+    fn commands(&self, target: &[u8], recipes: &[Vec<u8>], automatic: Automatic<'_>) -> Vec<Result<Command, &'static [u8]>> {
         let silent = self.options.silent || self.special(b".SILENT", target, true);
         let ignore = self.options.ignore || self.special(b".IGNORE", target, true);
+        let mut commands = Vec::new();
         for recipe in recipes {
             let mut command = recipe.trim_ascii_start();
             let (mut quiet, mut tolerate, mut force) = (false, ignore, false);
@@ -210,22 +321,79 @@ impl<'a, P: Port> Build<'a, P> {
                 }
                 command = command[1..].trim_ascii_start();
             }
-            if (self.options.question || self.options.touch) && !force {
-                continue;
-            }
-            let command = self.description.expand(command, automatic)
-                .map_err(|message| self.port.diagnostic(target, message))?;
-            if command.trim_ascii().is_empty() { continue; }
-            if !silent && (!quiet || self.options.dry_run) {
-                self.port.echo(&command).map_err(|()| self.port.diagnostic(target, b"cannot write recipe"))?;
-            }
-            if (force || !self.options.dry_run) && !self.port.execute(&command, tolerate).unwrap_or(false) {
-                if !tolerate {
-                    return self.error(target, b"recipe failed");
+            if (self.options.question || self.options.touch) && !force { continue; }
+            let (text, invokes_make) = match self.description.expand_recipe(command, automatic) {
+                Ok(expansion) => expansion,
+                Err(message) => {
+                    commands.push(Err(message));
+                    break;
                 }
+            };
+            if !text.trim_ascii().is_empty() {
+                commands.push(Ok(Command {
+                    text, echo: !silent && (!quiet || self.options.dry_run),
+                    execute: force || invokes_make || !self.options.dry_run,
+                    ignore: tolerate, recursive: force || invokes_make,
+                }));
             }
         }
-        Ok(())
+        commands
+    }
+
+    fn advance(&mut self, job: &mut Job) -> Result<bool, ()> {
+        for command in job.commands.by_ref() {
+            let command = command.map_err(|message| self.port.diagnostic(&job.target, message))?;
+            if command.echo && self.port.echo(&command.text).is_err() {
+                return self.error(&job.target, b"cannot write recipe");
+            }
+            if !command.execute { continue; }
+            match self.port.start(&command.text, command.ignore, command.recursive) {
+                Ok(pid) => {
+                    job.pid = pid;
+                    job.ignore = command.ignore;
+                    return Ok(true);
+                }
+                Err(()) if command.ignore => (),
+                Err(()) => return self.error(&job.target, b"recipe failed"),
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(&mut self, job: Job, result: Result<(), ()>) -> Result<ResultStamp, ()> {
+        if job.token && self.port.return_token().is_err() {
+            return self.error(&job.target, b"cannot return job token");
+        }
+        result.map(|()| ResultStamp { stamp: job.stamp, updated: true })
+    }
+
+    fn reap(&mut self) -> Result<(), ()> {
+        let (pid, success) = match self.port.wait() {
+            Ok(result) => result,
+            Err(()) => {
+                self.port.diagnostic(b"", b"cannot wait for recipe processes");
+                while let Some(job) = self.jobs.pop() {
+                    self.state.insert(job.target.clone(), State::Finished(Err(())));
+                    let _ = self.finish(job, Err(()));
+                }
+                return Err(());
+            }
+        };
+        let Some(index) = self.jobs.iter().position(|job| job.pid == pid) else { return Ok(()); };
+        let mut job = self.jobs.swap_remove(index);
+        let result = if success || job.ignore {
+            self.advance(&mut job)
+        } else {
+            self.error(&job.target, b"recipe failed")
+        };
+        if result == Ok(true) {
+            self.jobs.push(job);
+            return Ok(());
+        }
+        let target = job.target.clone();
+        let complete = self.finish(job, result.map(|_| ()));
+        self.state.insert(target, State::Finished(complete));
+        complete.map(|_| ())
     }
 
     fn special(&self, name: &[u8], target: &[u8], empty_applies: bool) -> bool {

@@ -201,12 +201,20 @@ impl Description {
     }
 
     pub fn expand(&self, input: &[u8], automatic: Automatic<'_>) -> Result<Vec<u8>, ParseError> {
-        let mut output = Vec::new();
-        self.expand_into(input, automatic, 0, &mut output)?;
-        Ok(output)
+        self.expand_recipe(input, automatic).map(|(output, _)| output)
     }
 
-    fn expand_into(&self, mut input: &[u8], automatic: Automatic<'_>, depth: usize, output: &mut Vec<u8>) -> Result<(), ParseError> {
+    pub fn expand_recipe(&self, input: &[u8], automatic: Automatic<'_>) -> Result<(Vec<u8>, bool), ParseError> {
+        let mut output = Vec::new();
+        let mut invokes_make = false;
+        self.expand_into(input, automatic, 0, &mut output, &mut invokes_make)?;
+        Ok((output, invokes_make))
+    }
+
+    fn expand_into(
+        &self, mut input: &[u8], automatic: Automatic<'_>, depth: usize,
+        output: &mut Vec<u8>, invokes_make: &mut bool,
+    ) -> Result<(), ParseError> {
         if depth >= EXPANSION_DEPTH {
             return Err(b"recursive macro expansion");
         }
@@ -232,12 +240,15 @@ impl Description {
                     &single
                 }
             };
-            self.expand_reference(name, automatic, depth + 1, output)?;
+            self.expand_reference(name, automatic, depth + 1, output, invokes_make)?;
         }
         append(output, input)
     }
 
-    fn expand_reference(&self, name: &[u8], automatic: Automatic<'_>, depth: usize, output: &mut Vec<u8>) -> Result<(), ParseError> {
+    fn expand_reference(
+        &self, name: &[u8], automatic: Automatic<'_>, depth: usize,
+        output: &mut Vec<u8>, invokes_make: &mut bool,
+    ) -> Result<(), ParseError> {
         let (name, replacement) = split(name, b':')
             .and_then(|(name, spec)| split(spec, b'=').map(|pair| (name, Some(pair))))
             .unwrap_or((name, None));
@@ -266,12 +277,13 @@ impl Description {
             _ => (),
         }
         let Some(entry) = self.macros.get(name) else { return Ok(()); };
+        *invokes_make |= name == b"MAKE";
         if let Some((before, after)) = replacement {
             let mut value = Vec::new();
             if entry.immediate {
                 append(&mut value, &entry.value)?;
             } else {
-                self.expand_into(&entry.value, automatic, depth, &mut value)?;
+                self.expand_into(&entry.value, automatic, depth, &mut value, invokes_make)?;
             }
             let mut words = words(&value).peekable();
             while let Some(word) = words.next() {
@@ -289,7 +301,7 @@ impl Description {
         } else if entry.immediate {
             append(output, &entry.value)
         } else {
-            self.expand_into(&entry.value, automatic, depth, output)
+            self.expand_into(&entry.value, automatic, depth, output, invokes_make)
         }
     }
 

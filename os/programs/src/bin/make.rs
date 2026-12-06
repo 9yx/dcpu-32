@@ -9,13 +9,16 @@ mod build;
 mod archive;
 #[path = "make/description.rs"]
 mod description;
+#[path = "make/jobserver.rs"]
+mod jobserver;
 
 use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
-use dcpu32_user::{close, open, open_mode, read, spawn::posix_spawn, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
+use dcpu32_user::{close, open, open_mode, read, spawn::{posix_spawn, FileActions}, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
 
 use build::{Options, Port, Timestamp};
+use jobserver::JobServer;
 use description::{archive_member, split, Automatic, Description, Origin};
 
 dcpu32_programs::entry!(run);
@@ -55,6 +58,12 @@ impl Invocation {
                     b'r' => self.no_inference_defaults = true,
                     b's' => self.options.silent = true,
                     b't' => self.options.touch = true,
+                    b'j' => {
+                        let count = if rest.is_empty() { args.next().ok_or(())? } else { rest };
+                        self.options.jobs = core::str::from_utf8(count).map_err(|_| ())?
+                            .parse::<usize>().ok().filter(|&value| value > 0).ok_or(())?;
+                        break;
+                    }
                     b'f' => {
                         let file = if rest.is_empty() { args.next().ok_or(())? } else { rest };
                         self.files.push(file.to_vec());
@@ -86,7 +95,12 @@ impl Invocation {
         }
         if !flags.is_empty() {
             result.push(b'-');
-            result.extend(flags);
+            result.extend_from_slice(&flags);
+        }
+        if self.options.jobs != 0 {
+            if flags.is_empty() { result.push(b'-'); }
+            result.push(b'j');
+            result.extend_from_slice(number(self.options.jobs as u64, &mut [0; 20]));
         }
         for (name, value) in &self.macros {
             if result.len() > b"MAKEFLAGS=".len() { result.push(b' '); }
@@ -138,10 +152,27 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, b"MAKEFLAGS", b"invalid inherited options");
         return 2;
     }
+    let inherited_jobs = core::mem::take(&mut invocation.options.jobs);
     if invocation.args(start.operands()).is_err() {
-        diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [macro=value ...] [target ...]");
+        diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [-j maxjobs] [macro=value ...] [target ...]");
         return 2;
     }
+    let inherited_server = start.environment_value(c"DCPU32_MAKE_JOBSERVER")
+        .and_then(|value| JobServer::from_environment(value.to_bytes(), inherited_jobs));
+    let jobserver = if invocation.options.jobs == 0 && inherited_server.is_some() {
+        invocation.options.jobs = inherited_jobs;
+        inherited_server
+    } else {
+        drop(inherited_server);
+        if invocation.options.jobs == 0 { invocation.options.jobs = inherited_jobs; }
+        match JobServer::create(invocation.options.jobs) {
+            Ok(server) => server,
+            Err(_) => {
+                diagnostic(NAME, b"", b"cannot create jobserver pipe");
+                return 2;
+            }
+        }
+    };
     let mut description = Description::default();
     description.define(b"MAKE", start.name().unwrap_or(b"make"), Origin::Default);
     description.define(b"SHELL", b"/bin/sh", Origin::Default);
@@ -163,7 +194,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let environment_origin = if invocation.environment_overrides { Origin::OverrideEnvironment } else { Origin::Environment };
     for entry in start.environment() {
         if let Some((name, value)) = split(entry, b'=') {
-            if !matches!(name, b"SHELL" | b"MAKEFLAGS") {
+            if !matches!(name, b"SHELL" | b"MAKEFLAGS" | jobserver::VARIABLE) {
                 description.define(name, value, environment_origin);
             }
         }
@@ -174,9 +205,10 @@ fn run(start: &Startup<'_>) -> i32 {
     let makeflags = invocation.makeflags();
     description.define(b"MAKEFLAGS", &makeflags[b"MAKEFLAGS=".len()..], Origin::CommandLine);
     let mut environment: Vec<_> = start.environment()
-        .filter(|entry| !entry.starts_with(b"MAKEFLAGS=")).collect();
+        .filter(|entry| !entry.starts_with(b"MAKEFLAGS=") && !entry.starts_with(b"DCPU32_MAKE_JOBSERVER="))
+        .collect();
     environment.push(&makeflags);
-    let mut port = Guest { environment, shell: Vec::new() };
+    let mut port = Guest { environment, shell: Vec::new(), jobserver };
     if !load_description(&mut description, &invocation, &mut port) {
         return 2;
     }
@@ -288,6 +320,7 @@ fn dump_description(description: &Description) -> Result<(), u32> {
 struct Guest<'a> {
     environment: Vec<&'a [u8]>,
     shell: Vec<u8>,
+    jobserver: Option<JobServer>,
 }
 
 impl Guest<'_> {
@@ -317,17 +350,41 @@ impl Port for Guest<'_> {
         write_all(1, recipe).and_then(|()| write_all(1, b"\n")).map_err(|_| ())
     }
 
-    fn execute(&mut self, recipe: &[u8], ignore_failure: bool) -> Result<bool, ()> {
+    fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()> {
         let mode = if ignore_failure { b"-c".as_slice() } else { b"-ec" };
-        let pid = posix_spawn(&self.shell, None, None, &[&self.shell, mode, recipe], &self.environment)
-            .map_err(|_| ())?;
+        let args = [self.shell.as_slice(), mode, recipe];
+        match &self.jobserver {
+            Some(server) if recursive => {
+                let entry = server.environment();
+                let mut environment = self.environment.clone();
+                environment.push(&entry);
+                posix_spawn(&self.shell, None, None, &args, &environment)
+            }
+            Some(server) => {
+                let mut actions = FileActions::new();
+                server.close_in_child(&mut actions).map_err(|_| ())?;
+                posix_spawn(&self.shell, Some(&actions), None, &args, &self.environment)
+            }
+            None => posix_spawn(&self.shell, None, None, &args, &self.environment),
+        }.map_err(|_| ())
+    }
+
+    fn wait(&mut self) -> Result<(i32, bool), ()> {
         loop {
-            match waitpid(pid, 0) {
-                Ok((_, status)) => return Ok(status == 0),
+            match waitpid(-1, 0) {
+                Ok((pid, status)) => return Ok((pid, status == 0)),
                 Err(EINTR) => (),
                 Err(_) => return Err(()),
             }
         }
+    }
+
+    fn take_token(&mut self) -> Result<bool, ()> {
+        self.jobserver.as_ref().map_or(Ok(false), JobServer::take)
+    }
+
+    fn return_token(&mut self) -> Result<(), ()> {
+        self.jobserver.as_ref().ok_or(())?.release()
     }
 
     fn touch(&mut self, target: &[u8], quiet: bool) -> Result<(), ()> {

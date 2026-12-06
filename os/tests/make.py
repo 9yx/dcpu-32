@@ -154,6 +154,66 @@ archive_expected = b"\n".join([
     b"",
 ])
 
+parallel_rules = b""".POSIX:
+SUBMAKE = $(MAKE)
+parallel: left right .WAIT barrier
+left:
+	@: > /tmp/left
+	@while ! test -f /tmp/right; do :; done
+	@: > /tmp/left-done
+right:
+	@test -z "$$DCPU32_MAKE_JOBSERVER"
+	@: > /tmp/right
+	@while ! test -f /tmp/left; do :; done
+	@: > /tmp/right-done
+barrier:
+	@test -f /tmp/left-done && test -f /tmp/right-done
+outer: nested gate
+nested:
+	@while ! test -f /tmp/gate; do :; done; test -n "$$DCPU32_MAKE_JOBSERVER"; $(SUBMAKE) -s -f /sub.mk sub EXPECTED="$$DCPU32_MAKE_JOBSERVER"
+gate:
+	@: > /tmp/gate
+	@while ! test -f /tmp/sub-first; do :; done
+	@: > /tmp/release
+failure: sibling broken .WAIT skipped
+sibling:
+	@: > /tmp/sibling
+	@while ! test -f /tmp/fail; do :; done
+	@: > /tmp/drained
+broken:
+	@while ! test -f /tmp/sibling; do :; done
+	@: > /tmp/fail; exit 1
+skipped:
+	@: > /tmp/skipped
+independent:
+	@: > /tmp/kept
+"""
+sub_rules = b""".POSIX:
+sub: first second
+first:
+	+@test "$$DCPU32_MAKE_JOBSERVER" = "$(EXPECTED)"
+	@: > /tmp/sub-first
+	@while ! test -f /tmp/release; do :; done
+second:
+	@test -f /tmp/release
+serial: serial-first serial-second
+serial-first:
+	@: > /tmp/serial-first
+serial-second:
+	@test -f /tmp/serial-first
+	@test "$$MAKEFLAGS" = "-sj2"
+"""
+parallel_script = b"""set -e
+if /bin/make -j0 -f /parallel.mk parallel 2>/dev/null; then exit 35; else test "$?" -eq 2; fi
+/bin/make -j 2 -f /parallel.mk parallel
+/bin/make -j2 -f /parallel.mk outer
+/bin/make -sj2 -f /sub.mk -f /serial.mk serial
+if /bin/make -kj2 -f /parallel.mk failure independent 2>/dev/null; then exit 36; else test "$?" -eq 2; fi
+test -f /tmp/drained && test -f /tmp/kept && test ! -f /tmp/skipped
+echo parallel-ok
+"""
+parallel_expected = b"$ . /parallel-checks\nparallel-ok\n$ exit 0\nconsole: stopped\n"
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -177,6 +237,8 @@ with TemporaryDirectory() as temporary:
             ("missing-include.mk", b"include /not-present.mk\n"),
             ("include-cycle.mk", b"include /include-cycle.mk\n"),
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
+            ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
+            ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
@@ -184,6 +246,7 @@ with TemporaryDirectory() as temporary:
     for session, output in (
         (b". /checks\nexit 0\n", expected),
         (b". /archive-checks\nexit 0\n", archive_expected),
+        (b". /parallel-checks\nexit 0\n", parallel_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -195,4 +258,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options and shell recipes passed in both profiles")
+print("make dependencies, archive members, timestamps, options and parallel recipes passed in both profiles")
