@@ -1985,8 +1985,10 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
             return Err(EINVAL);
         }
         let result = self.mount(true)?.pty_control(handle, control);
-        use crate::pty::PtyControl::{Flow, Flush, SetWindowSize};
-        if matches!(control, Flow { .. } | Flush { .. } | SetWindowSize(_)) {
+        use crate::pty::PtyControl::{Flow, FlowReady, Flush, SetWindowSize, WriteReady};
+        if matches!(control, Flow { .. } | Flush { .. } | SetWindowSize(_))
+            || (node.pty_slave().is_none() && matches!(control, WriteReady { .. } | FlowReady { .. }))
+        {
             self.take_pty_events(handle);
         }
         result

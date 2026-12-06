@@ -36,6 +36,13 @@ static void *read_terminal(void *arg) {
     return arg;
 }
 
+static void *send_to_master(void *arg) {
+    int flow = *(int *)arg;
+    check(write(entered[1], "w", 1) == 1);
+    check(flow ? tcflow(slave, TCIOFF) == 0 : write(slave, "Y", 1) == 1);
+    return arg;
+}
+
 void _start(void) {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     check(master >= 0);
@@ -87,6 +94,35 @@ void _start(void) {
     check(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
     char byte;
     check(read(slave, &byte, 1) == -1 && errno == EAGAIN);
+    check(fcntl(slave, F_SETFL, 0) == 0);
+    check(tcflow(slave, TCOOFF) == 0);
+    int flow = 0;
+    pthread_t writer;
+    check(pthread_create(&writer, &sporadic, send_to_master, &flow) == 0);
+    check(read(entered[0], &entered_byte, 1) == 1 && entered_byte == 'w');
+    check(tcflow(slave, TCOON) == 0);
+    check(pthread_join(writer, &result) == 0 && result == &flow);
+    check(read(master, &byte, 1) == 1 && byte == 'Y');
+
+    char block[256];
+    for (unsigned i = 0; i < sizeof(block); ++i) block[i] = 'Z';
+    check(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
+    unsigned queued = 0;
+    while (write(slave, block, sizeof(block)) == (ssize_t)sizeof(block)) {
+        queued += sizeof(block);
+        check(queued <= 8192);
+    }
+    check(queued != 0 && errno == EAGAIN);
+    check(fcntl(slave, F_SETFL, 0) == 0);
+    flow = 1;
+    check(pthread_create(&writer, &sporadic, send_to_master, &flow) == 0);
+    check(read(entered[0], &entered_byte, 1) == 1 && entered_byte == 'w');
+    check(read(master, block, sizeof(block)) == (ssize_t)sizeof(block));
+    check(pthread_join(writer, &result) == 0 && result == &flow);
+    for (unsigned remaining = queued - sizeof(block); remaining != 0; remaining -= sizeof(block)) {
+        check(read(master, block, sizeof(block)) == (ssize_t)sizeof(block));
+    }
+    check(read(master, &byte, 1) == 1 && byte == (char)attrs.c_cc[VSTOP]);
     check(pthread_attr_destroy(&sporadic) == 0);
     check(close(entered[0]) == 0 && close(entered[1]) == 0);
     check(close(slave) == 0 && close(master) == 0);

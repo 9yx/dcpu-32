@@ -102,6 +102,8 @@ pub enum PtyControl {
     SendBreak,
     TakeEvents,
     AttributesDrainReady,
+    WriteReady { first: u8 },
+    FlowReady { action: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +210,8 @@ impl Pair {
                 }
             }
             PtyControl::AttributesDrainReady => self.drain()?,
+            PtyControl::WriteReady { first } => self.check_write(end, first)?,
+            PtyControl::FlowReady { action } => self.check_flow(end, action)?,
             // A byte stream has no serial line on which to transmit a break.
             PtyControl::SendBreak => (),
             PtyControl::TakeEvents => {
@@ -267,12 +271,7 @@ impl Pair {
                 }
             },
             TCIOFF | TCION => {
-                let cc = if action == TCIOFF { VSTOP } else { VSTART };
-                let byte = self.terminal.attrs.c_cc[cc];
-                if byte != 0 {
-                    if self.peer_hung_up(end) {
-                        return Err(EIO);
-                    }
+                if let Some(byte) = self.flow_byte(end, action)? {
                     match end {
                         End::Master => self.write_master(&[byte])?,
                         End::Slave => self.to_master.write(&[byte], false, true, true)
@@ -283,6 +282,69 @@ impl Pair {
             _ => return Err(EINVAL),
         }
         Ok(())
+    }
+
+    fn flow_byte(&self, end: End, action: u32) -> Result<Option<u8>, u32> {
+        let cc = match action {
+            TCIOFF => VSTOP,
+            TCION => VSTART,
+            TCOOFF | TCOON => return Ok(None),
+            _ => return Err(EINVAL),
+        };
+        let byte = self.terminal.attrs.c_cc[cc];
+        if byte == 0 {
+            Ok(None)
+        } else if self.peer_hung_up(end) {
+            Err(EIO)
+        } else {
+            Ok(Some(byte))
+        }
+    }
+
+    fn check_flow(&mut self, end: End, action: u32) -> Result<(), u32> {
+        let Some(byte) = self.flow_byte(end, action)? else {
+            return Ok(());
+        };
+        match end {
+            End::Master => self.check_master_byte(byte),
+            End::Slave if self.to_master.queued_bytes() == CAPACITY => Err(EAGAIN),
+            End::Slave => Ok(()),
+        }
+    }
+
+    fn check_write(&mut self, end: End, byte: u8) -> Result<(), u32> {
+        if self.peer_hung_up(end) {
+            return Err(EIO);
+        }
+        match end {
+            End::Master if self.master_output_stopped => Err(EAGAIN),
+            End::Master => self.check_master_byte(byte),
+            End::Slave => {
+                self.resume_echo();
+                let space = CAPACITY - self.to_master.queued_bytes();
+                if self.terminal.pty_write_fits(byte, space) { Ok(()) } else { Err(EAGAIN) }
+            }
+        }
+    }
+
+    fn check_master_byte(&mut self, byte: u8) -> Result<(), u32> {
+        if self.canonical() {
+            self.service_input();
+        }
+        if self.master_accepts(byte) { Ok(()) } else { Err(EAGAIN) }
+    }
+
+    fn master_accepts(&self, byte: u8) -> bool {
+        if self.terminal.is_pty_control_byte(byte) {
+            return true;
+        }
+        if self.canonical() {
+            return self.to_slave.queued_bytes() == 0 && self.terminal.pty_input_room();
+        }
+        let attrs = self.terminal.attrs;
+        self.to_slave.queued_bytes() < CAPACITY
+            && ((attrs.c_iflag == 0 && attrs.c_lflag & (ECHO | ISIG) == 0)
+                || CAPACITY - self.to_master.queued_bytes() >= self.terminal.pty_echo_space(byte))
     }
 
     fn canonical(&self) -> bool {
@@ -348,9 +410,7 @@ impl Pair {
         self.service_input();
         let mut count = 0;
         for &byte in input {
-            if (self.to_slave.queued_bytes() != 0 && !self.terminal.is_pty_control_byte(byte))
-                || !self.terminal.pty_receive(byte)
-            {
+            if !self.master_accepts(byte) || !self.terminal.pty_receive(byte) {
                 break;
             }
             self.capture_signal();
@@ -541,10 +601,7 @@ impl Pair {
         }
         let mut count = 0;
         for &byte in input {
-            if (self.to_slave.queued_bytes() == CAPACITY
-                || CAPACITY - self.to_master.queued_bytes() < self.terminal.pty_echo_space(byte))
-                && !self.terminal.is_pty_control_byte(byte)
-            {
+            if !self.master_accepts(byte) {
                 break;
             }
             let output = &mut self.to_master;

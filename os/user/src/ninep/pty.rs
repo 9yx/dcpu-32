@@ -409,10 +409,39 @@ mod tests {
             assert_eq!(client.write_pty_input(master, &block), Ok((Ok(block.len()), 0)));
         }
         assert_eq!(client.write_pty_input(master, b"full"), Ok((Err(EAGAIN), 0)));
-        let (written, events) = client.write_pty_input(master, &[attrs.c_cc[VINTR]]).unwrap();
+        assert_eq!(client.pty_control(master, PtyControl::Events), Ok(0));
+        assert_eq!(client.pty_control(master, PtyControl::WriteReady { first: b'f' }), Err(EAGAIN));
+        let interrupt = attrs.c_cc[VINTR];
+        assert_eq!(client.pty_control(master, PtyControl::WriteReady { first: interrupt }), Ok(0));
+        assert_eq!(client.pty_control(master, PtyControl::TakeEvents), Ok(0));
+        let (written, events) = client.write_pty_input(master, &[interrupt]).unwrap();
         assert_eq!(written, Ok(1));
         assert_eq!(PtyId::decode_events(events), Some((id, dcpu32_os_abi::terminal::INTERRUPT)));
         assert_eq!(client.read(slave, 0, &mut bytes), Err(EAGAIN));
+
+        use crate::termios::{ONLCR, OPOST, TCIOFF};
+        attrs.c_oflag = ONLCR | OPOST;
+        client.pty_attrs(slave, Some((TCSANOW, attrs))).unwrap();
+        for _ in 0..blocks {
+            assert_eq!(client.write(slave, 0, &block), Ok(block.len()));
+        }
+        assert_eq!(client.pty_control(slave, PtyControl::FlowReady { action: TCIOFF }), Err(EAGAIN));
+        assert_eq!(client.read(master, 0, &mut bytes[..1]), Ok(1));
+        assert_eq!(client.pty_control(slave, PtyControl::FlowReady { action: TCIOFF }), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::WriteReady { first: b'\n' }), Err(EAGAIN));
+        assert_eq!(client.pty_control(slave, PtyControl::WriteReady { first: b'!' }), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::WriteReady { first: b'!' }), Ok(0));
+        assert_eq!(client.read(master, 0, &mut bytes), Ok(bytes.len()));
+        for _ in 1..blocks {
+            assert_eq!(client.read(master, 0, &mut read_block), Ok(read_block.len()));
+            assert_eq!(read_block, block);
+        }
+        assert_eq!(client.read(master, 0, &mut read_block), Ok(block.len() - bytes.len() - 1));
+        assert_eq!(client.read(master, 0, &mut bytes), Err(EAGAIN));
+        let read_only = walked(&mut client, root, &[b"pts", name]);
+        let read_only = client.open(read_only, O_RDONLY).unwrap();
+        assert_eq!(client.pty_control(read_only, PtyControl::WriteReady { first: b'!' }), Err(crate::EBADF));
+        client.clunk(read_only.fid).unwrap();
 
         for _ in 1..8 {
             let other = walked(&mut client, root, &[b"ptmx"]);

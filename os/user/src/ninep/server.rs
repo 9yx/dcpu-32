@@ -622,11 +622,18 @@ impl<N: Copy> Connection<N> {
                     Some(10) => PtyControl::SendBreak,
                     Some(11) => PtyControl::TakeEvents,
                     Some(12) => PtyControl::AttributesDrainReady,
+                    Some(13) => PtyControl::WriteReady {
+                        first: u8::try_from(body.u32().ok_or(EINVAL)?).map_err(|_| EINVAL)?,
+                    },
+                    Some(14) => PtyControl::FlowReady { action: body.u32().ok_or(EINVAL)? },
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }
                 let (flags, node) = self.entry(fid)?.opened.ok_or(EBADF)?;
                 if matches!(control, PtyControl::Consume { .. }) && flags & wire::ACCESS_MODE == wire::OPEN_WRITE_ONLY {
+                    return Err(EBADF);
+                }
+                if matches!(control, PtyControl::WriteReady { .. }) && flags & wire::ACCESS_MODE == wire::OPEN_READ_ONLY {
                     return Err(EBADF);
                 }
                 payload[..4].copy_from_slice(&tree.pty_control(node, control)?.to_le_bytes());

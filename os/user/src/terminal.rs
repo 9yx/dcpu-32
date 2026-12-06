@@ -489,13 +489,7 @@ impl Terminal {
         // The caller flushes pending echo before supplying the remaining space.
         let mut written = 0;
         for &byte in input {
-            let mut column = self.column;
-            let mut bytes = [0; 2];
-            let mut len = 0;
-            Self::write_processed(self.attrs.c_oflag, &mut column, &[byte], &mut |out| {
-                bytes[len] = out;
-                len += 1;
-            });
+            let (bytes, len, column) = self.pty_output_byte(byte);
             if len > space {
                 break;
             }
@@ -505,6 +499,21 @@ impl Terminal {
             written += 1;
         }
         written
+    }
+
+    pub(crate) fn pty_write_fits(&self, byte: u8, space: usize) -> bool {
+        !self.output_stopped() && !self.output_pending() && self.pty_output_byte(byte).1 <= space
+    }
+
+    fn pty_output_byte(&self, byte: u8) -> ([u8; 2], usize, usize) {
+        let mut column = self.column;
+        let mut bytes = [0; 2];
+        let mut len = 0;
+        Self::write_processed(self.attrs.c_oflag, &mut column, &[byte], &mut |out| {
+            bytes[len] = out;
+            len += 1;
+        });
+        (bytes, len, column)
     }
 
     pub(crate) fn pty_resume_echo(&mut self, space: usize, put: &mut impl FnMut(u8)) -> bool {

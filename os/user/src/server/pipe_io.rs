@@ -268,9 +268,9 @@ impl PipeState {
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
         scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
-        mut admit_pty_read: impl FnMut() -> bool,
+        mut admit_pty: impl FnMut() -> bool,
     ) -> Option<Message> {
-        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, clock, copy, Some(&mut admit_pty_read))?;
+        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, clock, copy, Some(&mut admit_pty))?;
         self.pending = None;
         Some(reply)
     }
@@ -279,14 +279,14 @@ impl PipeState {
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
         io: PipeIo, scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
-        mut admit_pty_read: Option<&mut dyn FnMut() -> bool>,
+        mut admit_pty: Option<&mut dyn FnMut() -> bool>,
     ) -> Option<Message> {
         match io {
             PipeIo::Pty { index, transfer, count, nonblocking } => {
                 let node = files.file_ref(index).node;
                 let reading = matches!(transfer, PtyTransfer::ReadInline | PtyTransfer::ReadBuffer | PtyTransfer::ReadVector);
-                let deferred = admit_pty_read.is_some();
-                let mut admit = || admit_pty_read.as_mut().is_none_or(|admit| admit());
+                let deferred = admit_pty.is_some();
+                let mut admit = || admit_pty.as_mut().is_none_or(|admit| admit());
                 if !nonblocking && reading {
                     match fs.pty_read_state(node) {
                         Ok(Some(state)) => match self.pty_timer.ready(
@@ -300,6 +300,21 @@ impl PipeState {
                         },
                         Ok(None) => self.pty_timer = ReadTimer::IDLE,
                         Err(error) => return admit().then_some([error, 0, 0, 0]),
+                    }
+                }
+                if deferred {
+                    let readiness = match transfer {
+                        PtyTransfer::Write => Some(PtyControl::WriteReady { first: self.write.bytes[0] }),
+                        PtyTransfer::Flow(action) => Some(PtyControl::FlowReady { action }),
+                        _ => None,
+                    };
+                    if let Some(control) = readiness {
+                        match fs.pty_control(node, control) {
+                            Err(EAGAIN) if !nonblocking => return None,
+                            Err(errno) => return admit().then_some([errno, 0, 0, 0]),
+                            Ok(_) if !admit() => return None,
+                            Ok(_) => (),
+                        }
                     }
                 }
                 let mut interrupted = false;

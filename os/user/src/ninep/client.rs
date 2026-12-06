@@ -362,6 +362,14 @@ impl<'a, F: FnMut(&mut [u8], usize) -> Result<usize, u32>> Client<'a, F> {
                 PtyControl::SendBreak => out.u32(10),
                 PtyControl::TakeEvents => out.u32(11),
                 PtyControl::AttributesDrainReady => out.u32(12),
+                PtyControl::WriteReady { first } => {
+                    out.u32(13)?;
+                    out.u32(u32::from(first))
+                }
+                PtyControl::FlowReady { action } => {
+                    out.u32(14)?;
+                    out.u32(action)
+                }
             }
         })?;
         let value = reply.u32().ok_or(EPROTO)?;
