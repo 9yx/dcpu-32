@@ -978,6 +978,38 @@ type CreateHwnd = unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32;
 type PostWindow = extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32;
 type GetMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16) -> u32;
 type PeekMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16, u32) -> u32;
+type SendHookEntry = extern "C" fn(
+    &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::SendMessageHook>, u32,
+) -> u32;
+
+static SEND_HOOK_CONTEXTS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn newest_send_hook(
+    _: &mut Thread<'_>, _: u32, message: &mut dcpu32_win_user::pmwin::SendHookMessage, intertask: u32,
+) {
+    if message.id == 0x48a && message.model == dcpu32_win_user::pmwin::PM_MODEL_2X && intertask < 2 {
+        message.id = 0x481;
+        message.param1 += 1;
+        message.param2 = 100;
+        SEND_HOOK_CONTEXTS.fetch_or(1 << intertask, Relaxed);
+    }
+}
+
+extern "C" fn oldest_send_hook(
+    _: &mut Thread<'_>, _: u32, message: &mut dcpu32_win_user::pmwin::SendHookMessage, _: u32,
+) {
+    if message.id == 0x481 && message.param2 == 100 {
+        message.param1 *= 2;
+    }
+}
+
+extern "C" fn receiver_send_hook(
+    _: &mut Thread<'_>, _: u32, message: &mut dcpu32_win_user::pmwin::SendHookMessage, _: u32,
+) {
+    if message.id == 0x481 && message.param2 == 100 {
+        message.param2 = 500;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SendTest {
@@ -989,6 +1021,7 @@ struct SendTest {
     peek: PeekMsg,
     set_last_error: SetLastError,
     get_last_error: GetLastError,
+    set_send_hook: SendHookEntry,
     report: i32,
 }
 
@@ -1018,6 +1051,9 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
         && (test.get_last_error)(&thread, 0) == 0x0002_1003
         && (test.get_last_error)(&thread, 0) == 0;
     let (hab, hmq, hwnd) = test.create_object(&mut thread);
+    let hook_installed = (test.set_send_hook)(
+        &mut thread, hab, hmq, dcpu32_win_user::pmwin::HK_SENDMSG, Some(receiver_send_hook), 0,
+    ) == 1;
     let extra = test.new_object(&mut thread);
     let mut handles = [0; 12];
     handles[..4].copy_from_slice(&hwnd.to_le_bytes());
@@ -1033,7 +1069,7 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
         && (message.param1, message.param2) == (7, 8)
         && dcpu32_user::write(test.report, &[1]) == Ok(1)
         && (test.get)(&mut thread, hab, Some(&mut message), hwnd, 0x501, 0x501) == 0;
-    usize::from(!(passed && error_isolated)) as *mut core::ffi::c_void
+    usize::from(!(passed && error_isolated && hook_installed)) as *mut core::ffi::c_void
 }
 
 fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
@@ -1047,6 +1083,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         peek: unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) },
         set_last_error: unsafe { core::mem::transmute(entry(242, b"WINSETLASTERROR")?) },
         get_last_error: unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) },
+        set_send_hook: unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) },
         report,
     };
     let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
@@ -1088,6 +1125,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..8].try_into().unwrap());
     let remote_child = u32::from_le_bytes(handles[8..].try_into().unwrap());
+    check_send_hooks(&entry, &mut thread, test.set_send_hook, send, local, remote)?;
     check_queue_info(&entry, &thread, remote_queue, receiver)?;
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
     check_calc_frame_rect(&entry, &mut thread, local, remote)?;
@@ -1155,6 +1193,29 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_send_hooks(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, set: SendHookEntry,
+    send: SendWindow, local: u32, remote: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{HK_SENDMSG, HMQ_CURRENT};
+
+    let release: SendHookEntry = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let hab = thread.anchor();
+    SEND_HOOK_CONTEXTS.store(0, Relaxed);
+    if set(thread, hab, HMQ_CURRENT, HK_SENDMSG, Some(oldest_send_hook), 0) != 1
+        || set(thread, hab, HMQ_CURRENT, HK_SENDMSG, Some(newest_send_hook), 0) != 1
+        || send(thread, local, 0x48a, 8, 0) != 118 || SEND_HOOK_CONTEXTS.load(Relaxed) != 1
+        || send(thread, remote, 0x48a, 8, 0) != 118 || SEND_HOOK_CONTEXTS.load(Relaxed) != 3
+        || release(thread, hab, HMQ_CURRENT, HK_SENDMSG, Some(newest_send_hook), 0) != 1
+        || send(thread, remote, 0x48a, 8, 0) != 0
+        || release(thread, hab, HMQ_CURRENT, HK_SENDMSG, Some(oldest_send_hook), 0) != 1
+    {
         return Err(line!());
     }
     Ok(())

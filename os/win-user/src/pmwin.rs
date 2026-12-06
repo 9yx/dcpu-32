@@ -216,8 +216,9 @@ pub struct Thread<'a> {
     error_details: error::ErrorDetails,
     queue: u32,
     queue_accelerator: u32,
-    input_hooks: hooks::MessageFilters,
-    message_filters: hooks::MessageFilters,
+    input_hooks: hooks::HookChain<MessageHook>,
+    send_hooks: hooks::HookChain<SendMessageHook>,
+    message_filters: hooks::HookChain<MessageHook>,
     capacity: usize,
     len: usize,
     last_message: PostStamp,
@@ -234,8 +235,9 @@ impl<'a> Thread<'a> {
         Self {
             messages, last_handle: 0, anchor: 0, last_error: Cell::new(0),
             error_details: error::ErrorDetails::default(), queue: 0, queue_accelerator: 0,
-            input_hooks: hooks::MessageFilters::default(),
-            message_filters: hooks::MessageFilters::default(),
+            input_hooks: hooks::HookChain::default(),
+            send_hooks: hooks::HookChain::default(),
+            message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
             windows: window::Windows::new(), resolve_window_proc: None,
@@ -373,6 +375,7 @@ impl<'a> Thread<'a> {
         self.queue = 0;
         self.queue_accelerator = 0;
         self.input_hooks.clear();
+        self.send_hooks.clear();
         self.message_filters.clear();
         self.len = 0;
         self.windows = window::Windows::new();
@@ -630,7 +633,7 @@ pub struct QueueApi {
     ) -> i32,
     pub track_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::Gpi<'_>>, Option<&mut TrackInfo>) -> u32,
     pub show_track_rect: extern "C" fn(u32, u32) -> u32,
-    pub set_hook: extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageFilterHook>, u32) -> u32,
-    pub release_hook: extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageFilterHook>, u32) -> u32,
+    pub set_hook: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32,
+    pub release_hook: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32,
     pub call_msg_filter: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32) -> u32,
 }

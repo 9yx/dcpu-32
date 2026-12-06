@@ -5,8 +5,8 @@ use dcpu32_user::{
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, MixMode, Rect};
-use dcpu32_win_user::pmwin::{Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL, Thread,
-    PM_NOREMOVE, PM_REMOVE, WM_QUIT};
+use dcpu32_win_user::pmwin::{Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
+    SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
     DB_PATCOPY, DB_PATINVERT, DB_ROP, DB_STANDARD};
@@ -403,11 +403,22 @@ fn send(record: &[u8]) -> u32 {
 
 extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: usize, second: usize) -> usize {
     let Some(queue) = window::queue_descriptor(thread) else { return 0; };
-    if let Some(proc) = thread.window_proc(hwnd) {
-        return proc(thread, hwnd, u32::from(id), first, second);
+    let mut message = SendHookMessage {
+        param2: second, param1: first, id: u32::from(id), window: hwnd, model: PM_MODEL_2X,
+    };
+    if thread.has_send_hooks() {
+        let intertask = thread.window_proc(hwnd).is_none();
+        if intertask && window::query_window_process(thread, hwnd, None, None) == 0 { return 0; }
+        thread.call_send_hooks(&mut message, intertask);
+        if window::queue_descriptor(thread) != Some(queue) { return 0; }
     }
-    if window::menu::local_pointer_message(u32::from(id)) { return 0; }
-    let (Ok(first), Ok(second)) = (u32::try_from(first), u32::try_from(second)) else { return 0; };
+    let SendHookMessage { window: hwnd, id, param1: first, param2: second, .. } = message;
+    if let Some(proc) = thread.window_proc(hwnd) {
+        return proc(thread, hwnd, id, first, second);
+    }
+    if window::menu::local_pointer_message(id) { return 0; }
+    let (Ok(id), Ok(first), Ok(second)) =
+        (u16::try_from(id), u32::try_from(first), u32::try_from(second)) else { return 0; };
     let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
     let result = write_record(call, &wire::send_message(queue.0, hwnd, id, first, second))
         .and_then(|()| await_send(thread, Some(queue), call));

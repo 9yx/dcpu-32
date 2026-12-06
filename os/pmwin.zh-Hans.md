@@ -108,6 +108,8 @@ WinSetHook 和 WinReleaseHook 管理当前线程消息队列中的应用程序 H
 
 WinSetHook 和 WinReleaseHook 还管理当前线程消息队列中的 HK_INPUT。WinGetMsg 和 WinPeekMsg 将选中的 QMSG 连同 PM_REMOVE 或 PM_NOREMOVE 传给钩子，优先调用最后注册的钩子。钩子可以修改交付给应用程序的消息。返回非零值时会停止调用链并重新选择消息。使用 PM_NOREMOVE 时，原始记录仍留在队列中，因此可能再次被选中。WinWaitMsg 只等待消息可用。
 
+HK_SENDMSG 在发送方线程中执行，早于 WinSendMsg 调用本地窗口过程或向其他线程发送请求。钩子收到可修改的 SMHSTRUCT，其中包含原生模型字段，另有一个跨线程发送标志。所有已注册的钩子按后注册者优先的顺序执行，接收方收到处理后的消息。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

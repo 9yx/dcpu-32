@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use super::{Message, Thread};
 
 pub const HMQ_CURRENT: u32 = 1;
+pub const HK_SENDMSG: i32 = 0;
 pub const HK_INPUT: i32 = 1;
 pub const HK_MSGFILTER: i32 = 2;
 pub const MSGF_DIALOGBOX: u32 = 1;
@@ -14,6 +15,19 @@ pub const MSGF_TRACK: u32 = 8;
 /// Native PM callbacks receive their thread context alongside the HAB.
 pub type MessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut Message, u32) -> u32;
 pub type MessageFilterHook = MessageHook;
+pub type HookProcedure = unsafe extern "C" fn();
+pub type SendMessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut SendHookMessage, u32);
+
+pub const PM_MODEL_2X: u32 = 1;
+
+#[repr(C)]
+pub struct SendHookMessage {
+    pub param2: usize,
+    pub param1: usize,
+    pub id: u32,
+    pub window: u32,
+    pub model: u32,
+}
 
 #[derive(Clone, Copy)]
 pub enum MessageHookKind {
@@ -21,14 +35,44 @@ pub enum MessageHookKind {
     Filter,
 }
 
-#[derive(Default)]
-pub(super) struct MessageFilters {
+pub(super) struct HookChain<F> {
     last: u64,
-    entries: Vec<(u64, MessageHook)>,
+    entries: Vec<(u64, F)>,
+}
+
+impl<F> Default for HookChain<F> {
+    fn default() -> Self {
+        Self { last: 0, entries: Vec::new() }
+    }
+}
+
+impl<F: Copy> HookChain<F> {
+    fn install(&mut self, hook: F) -> bool {
+        let Some(id) = self.last.checked_add(1) else { return false; };
+        if self.entries.try_reserve(1).is_err() { return false; }
+        self.last = id;
+        self.entries.push((id, hook));
+        true
+    }
+
+    fn release(&mut self, matches: impl Fn(F) -> bool) -> bool {
+        let Some(index) = self.entries.iter().rposition(|&(_, hook)| matches(hook)) else { return false; };
+        self.entries.remove(index);
+        true
+    }
+
+    fn next(&self, upper: u64) -> Option<(u64, F)> {
+        let index = self.entries.partition_point(|&(serial, _)| serial <= upper);
+        index.checked_sub(1).map(|index| self.entries[index])
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
 }
 
 impl Thread<'_> {
-    fn message_hooks(&mut self, kind: MessageHookKind) -> &mut MessageFilters {
+    fn message_hooks(&mut self, kind: MessageHookKind) -> &mut HookChain<MessageHook> {
         match kind {
             MessageHookKind::Input => &mut self.input_hooks,
             MessageHookKind::Filter => &mut self.message_filters,
@@ -36,21 +80,11 @@ impl Thread<'_> {
     }
 
     pub fn install_message_hook(&mut self, kind: MessageHookKind, hook: MessageHook) -> bool {
-        if self.queue == 0 { return false; }
-        let filters = self.message_hooks(kind);
-        let Some(id) = filters.last.checked_add(1) else { return false; };
-        if filters.entries.try_reserve(1).is_err() { return false; }
-        filters.last = id;
-        filters.entries.push((id, hook));
-        true
+        self.queue != 0 && self.message_hooks(kind).install(hook)
     }
 
     pub fn release_message_hook(&mut self, kind: MessageHookKind, hook: MessageHook) -> bool {
-        let filters = &mut self.message_hooks(kind).entries;
-        let Some(index) = filters.iter().rposition(|&(_, registered)| core::ptr::fn_addr_eq(registered, hook))
-            else { return false; };
-        filters.remove(index);
-        true
+        self.message_hooks(kind).release(|registered| core::ptr::fn_addr_eq(registered, hook))
     }
 
     pub fn call_message_filters(&mut self, message: &mut Message, code: u32) -> bool {
@@ -66,23 +100,33 @@ impl Thread<'_> {
     }
 
     pub fn call_message_hooks(&mut self, kind: MessageHookKind, message: &mut Message, code: u32) -> bool {
-        let mut next = self.message_hooks(kind).last;
-        while next != 0 {
-            let filters = &self.message_hooks(kind).entries;
-            let index = filters.partition_point(|&(serial, _)| serial <= next);
-            let Some((serial, hook)) = index.checked_sub(1).map(|index| filters[index]) else { break; };
-            // Call with no borrow of the chain. Retain the original upper serial
-            // bound when a callback changes the chain or destroys its queue.
+        let mut upper = self.message_hooks(kind).last;
+        // A callback can change the chain. Retain the original upper serial bound.
+        while let Some((serial, hook)) = self.message_hooks(kind).next(upper) {
             if hook(self, self.anchor, message, code) != 0 { return true; }
-            next = serial - 1;
+            upper = serial - 1;
         }
         false
     }
-}
 
-impl MessageFilters {
-    pub(super) fn clear(&mut self) {
-        self.entries = Vec::new();
+    pub fn install_send_hook(&mut self, hook: SendMessageHook) -> bool {
+        self.queue != 0 && self.send_hooks.install(hook)
+    }
+
+    pub fn release_send_hook(&mut self, hook: SendMessageHook) -> bool {
+        self.send_hooks.release(|registered| core::ptr::fn_addr_eq(registered, hook))
+    }
+
+    pub fn has_send_hooks(&self) -> bool {
+        !self.send_hooks.entries.is_empty()
+    }
+
+    pub fn call_send_hooks(&mut self, message: &mut SendHookMessage, intertask: bool) {
+        let mut upper = self.send_hooks.last;
+        while let Some((serial, hook)) = self.send_hooks.next(upper) {
+            hook(self, self.anchor, message, u32::from(intertask));
+            upper = serial - 1;
+        }
     }
 }
 
