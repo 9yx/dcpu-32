@@ -179,6 +179,87 @@ mod tests {
     }
 
     #[test]
+    fn deferred_record_lock_waits_for_budget_and_acknowledgement() {
+        use crate::protocol::{FILE_LOCK, FORK, OPEN_BEGIN, OPEN_CHUNK};
+        use crate::{O_CREAT, O_RDWR};
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+        static FD: AtomicU32 = AtomicU32::new(0);
+        static UNLOCK: AtomicBool = AtomicBool::new(false);
+        static ADMITTED: AtomicBool = AtomicBool::new(false);
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        static SELECTIONS: AtomicU32 = AtomicU32::new(0);
+        static RELEASES: AtomicU32 = AtomicU32::new(0);
+        static ACKS: AtomicU32 = AtomicU32::new(0);
+        let mut ram = [0; crate::tmpfs::FILE_BYTES];
+        let mut server = Server::with_disk(crate::archive::NoDisk, |_, _| Ok(3))
+            .with_tmpfs(&mut ram)
+            .with_input_copy(|pid, input| {
+                let (command, kind) = match pid {
+                    1 if UNLOCK.load(Relaxed) => (F_SETLK, F_UNLCK),
+                    1 => (F_SETLK, F_WRLCK),
+                    3 => (F_SETLKW, F_WRLCK),
+                    _ => unreachable!(),
+                };
+                let request = Flock {
+                    l_type: kind, l_whence: SEEK_SET as i16, l_start: 2, l_len: 4, l_pid: 0,
+                };
+                input[..4].copy_from_slice(&FD.load(Relaxed).to_le_bytes());
+                input[4..LOCK_HEADER].copy_from_slice(&command.to_le_bytes());
+                input[LOCK_HEADER..].copy_from_slice(&request.encode());
+                Ok(())
+            })
+            .with_buffer_copy(|pid, bytes| {
+                assert_eq!((pid, bytes), (3, &[0][..]));
+                ACKS.fetch_add(1, Relaxed);
+                if INTERRUPTED.load(Relaxed) { Err(EAGAIN) } else { Ok(()) }
+            })
+            .with_deferred_cpu_client(|pid| {
+                if pid == 0 {
+                    RELEASES.fetch_add(1, Relaxed);
+                    return true;
+                }
+                assert_eq!(pid, 3);
+                SELECTIONS.fetch_add(1, Relaxed);
+                ADMITTED.load(Relaxed)
+            });
+        let call = |server: &mut Server<'_, crate::archive::NoDisk>, pid, request| {
+            server.request(pid, request, |_| unreachable!(), |_| unreachable!())
+        };
+        let open = [OPEN_BEGIN | 6 << 16, O_CREAT | O_RDWR, 0o600, 0];
+        let path = [OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), u32::from_le_bytes(*b"/l\0\0")];
+        assert_eq!(call(&mut server, 1, open), Some([0; 4]));
+        let Some([0, fd, 0, 0]) = call(&mut server, 1, path) else { panic!("unable to open /tmp/l") };
+        FD.store(fd, Relaxed);
+        let size = (LOCK_HEADER + FLOCK_BYTES) as u32;
+        let request = [FILE_LOCK, size, 0, size];
+        assert_eq!(call(&mut server, 1, request), Some([0; 4]));
+        assert_eq!(call(&mut server, 1, [FORK, 0, 0, 0]), Some([0, 3, 0, 0]));
+        assert_eq!(call(&mut server, 3, request), None);
+
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTIONS.load(Relaxed), 0);
+        UNLOCK.store(true, Relaxed);
+        assert_eq!(call(&mut server, 1, request), Some([0; 4]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTIONS.load(Relaxed), 1);
+        assert_eq!(ACKS.load(Relaxed), 0);
+        assert!(server.files.locks.is_empty());
+
+        ADMITTED.store(true, Relaxed);
+        INTERRUPTED.store(true, Relaxed);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(RELEASES.load(Relaxed), 1);
+        assert_eq!(ACKS.load(Relaxed), 1);
+        assert!(server.files.locks.is_empty());
+
+        INTERRUPTED.store(false, Relaxed);
+        assert_eq!(server.next_pipe_reply(), Some((3, [0; 4])));
+        assert_eq!(ACKS.load(Relaxed), 2);
+        assert!(!server.files.locks.is_empty());
+    }
+
+    #[test]
     fn exec_releases_process_locks_but_keeps_an_open_alias_lock() {
         use crate::{
             descriptors::{Descriptors, OpenFiles}, filesystem::{Node, OpenTarget}, tmpfs::TmpNode,

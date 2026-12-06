@@ -8,6 +8,7 @@ use dcpu32_user::{
         fcntl_lock, lockf, Flock, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_RDLCK,
         F_SETLK, F_SETLKW, F_TEST, F_TLOCK, F_ULOCK, F_UNLCK, F_WRLCK,
     },
+    process::{set_scheduling, SchedParam, SCHED_OTHER, SCHED_SPORADIC},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     time::{nanosleep, Timespec},
     EAGAIN, EBADF, EDEADLK, EINTR, O_CREAT, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -150,7 +151,15 @@ fn blocked_range(fd: i32, interrupted: bool) {
         assert_eq!(write(write_state, b"r"), Ok(1));
         let mut lock = region(F_WRLCK, 0, 2);
         lock.l_whence = SEEK_CUR as i16;
+        assert_eq!(set_scheduling(0, Some(SCHED_SPORADIC), SchedParam {
+            sched_priority: 9,
+            sched_ss_low_priority: 2,
+            sched_ss_repl_period: Timespec::new(0, 20_000_000),
+            sched_ss_init_budget: Timespec::new(0, 2_000_000),
+            sched_ss_max_repl: 4,
+        }), Ok(SCHED_OTHER));
         let result = fcntl_lock(fd, F_SETLKW, &mut lock);
+        assert_eq!(set_scheduling(0, Some(SCHED_OTHER), SchedParam::with_priority(0)), Ok(SCHED_SPORADIC));
         assert_eq!(result, if interrupted { Err(EINTR) } else { Ok(()) });
         assert_eq!(write(write_state, b"a"), Ok(1));
         wait_byte(read_done);

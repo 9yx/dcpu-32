@@ -1943,6 +1943,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let transfer = &mut self.transfers[slot];
             if let Some(wait) = transfer.lock_wait {
                 let caller = transfer.endpoint;
+                if self.files.locks.conflicts(wait.request).next().is_some()
+                    || !(self.deferred_cpu_client)(caller)
+                {
+                    continue;
+                }
                 if let Some(reply) = locks::resume(&mut self.files.locks, wait.request, || copy_output(caller, &[0])) {
                     transfer.clear_lock_wait(&mut self.files);
                     self.pending_io &= !(1 << slot);
@@ -1950,6 +1955,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     self.finish_file_releases();
                     return Some((caller, reply));
                 }
+                (self.deferred_cpu_client)(0);
                 continue;
             }
             if self.named_queues.as_ref().is_some_and(|queues| queues.has_wait(slot)) {
