@@ -377,6 +377,49 @@ directory_expected = b"\n".join([
     b"",
 ])
 
+pattern_rules = b""".POSIX:
+SELECTOR = SOURCES
+$(SELECTOR) = src/a.c src/b.c notes.txt src/.c
+CHOICE = PICK.c
+PICK = SOURCES
+DRIVER = MAKE
+PATTERN = src/%.c
+MODIFIER = $(PATTERN)=obj/%-%=x.o
+ODD = preone-x% preone-xZ
+INPUTS = src/a.c src/b.c
+all: $(INPUTS:src/%.c=/tmp/%.o)
+	@echo 'pattern $(${SELECTOR}:$(MODIFIER))'
+	@echo 'name ${$(CHOICE:.c=)}'
+	@echo 'suffix $(SOURCES:.c=.o) | $(LINES:.c=.o)'
+	@echo 'literal $(ODD:pre%-x%=obj/%)'
+	@echo 'delete $(SOURCES:src/%.c=) | <$(UNDEFINED:src/%.c=empty)>'
+	@echo 'auto $(@:%=run/%) | $(^:.o=.ready)'
+	@test -n "$$DCPU32_MAKE_JOBSERVER"; ${$(DRIVER)} -s -f /patterns.mk child
+/tmp/a.o /tmp/b.o:
+	@: > $@
+child:
+	@echo child-pattern
+"""
+pattern_script = b"""set -e
+LINES='one.c
+two.c' /bin/make -sj2 -f /patterns.mk all
+echo patterns-ok
+"""
+pattern_expected = b"\n".join([
+    b"$ /bin/sh /pattern-checks",
+    b"pattern obj/a-%=x.o obj/b-%=x.o notes.txt obj/-%=x.o",
+    b"name SOURCES",
+    b"suffix src/a.o src/b.o notes.txt src/.o | one.o two.o",
+    b"literal obj/one preone-xZ",
+    b"delete notes.txt | <>",
+    b"auto run/all | /tmp/a.ready /tmp/b.ready",
+    b"child-pattern",
+    b"patterns-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -406,6 +449,7 @@ with TemporaryDirectory() as temporary:
             ("macro.mk", macro_rules), ("macro-checks", macro_script),
             ("capture.mk", shell_assignment_rules), ("capture-checks", shell_assignment_script),
             ("directory.mk", directory_rules), ("directory-checks", directory_script),
+            ("patterns.mk", pattern_rules), ("pattern-checks", pattern_script),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -422,6 +466,7 @@ with TemporaryDirectory() as temporary:
         (b". /macro-checks\nexit 0\n", macro_expected),
         (b"/bin/sh /capture-checks\nexit 0\n", shell_assignment_expected),
         (b"/bin/sh /directory-checks\nexit 0\n", directory_expected),
+        (b"/bin/sh /pattern-checks\nexit 0\n", pattern_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -433,4 +478,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments and working directories passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions and working directories passed in both profiles")

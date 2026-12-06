@@ -1,5 +1,5 @@
 //! Parse makefile descriptions and expand macros without accessing the guest.
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Origin {
@@ -177,6 +177,10 @@ impl Description {
         &mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool, port: &mut impl ParsePort,
     ) -> Result<(), ParseError> {
         if let Some((name, operator, value)) = assignment(line) {
+            let name = self.expand_fragment(name, Automatic::default(), 0, &mut Expansion::default())?;
+            if !valid_macro_name(&name) {
+                return Err(b"invalid macro name");
+            }
             let value = trim_left(value);
             if operator == Assignment::Shell {
                 let (command, recursive) = self.expand_recipe(value, Automatic::default())?;
@@ -187,12 +191,15 @@ impl Description {
                 for byte in &mut value {
                     if *byte == b'\n' { *byte = b' '; }
                 }
-                self.define(name, &value, Origin::File);
+                self.define(&name, &value, Origin::File);
                 return Ok(());
             }
-            return self.assign(name, operator, value, Origin::File);
+            return self.assign(&name, operator, value, Origin::File);
         }
-        let (header, recipe) = split(line, b';').map_or((line, None), |(header, recipe)| (header, Some(recipe)));
+        let (header, recipe) = match syntax_byte(line, None, b';') {
+            Some(index) => (&line[..index], Some(&line[index + 1..])),
+            None => (line, None),
+        };
         let expanded = self.expand(header, Automatic::default())?;
         let (names, dependencies) = split(&expanded, b':').ok_or(b"expected a target rule" as ParseError)?;
         if dependencies.starts_with(b":") {
@@ -324,7 +331,7 @@ impl Description {
             let single = [first];
             let name = match first {
                 b'(' | b'{' => {
-                    let end = closing_delimiter(remaining, first).ok_or(b"unterminated macro reference" as ParseError)?;
+                    let end = syntax_byte(remaining, Some(first), 0).ok_or(b"unterminated macro reference" as ParseError)?;
                     input = &remaining[end + 1..];
                     &remaining[..end]
                 }
@@ -338,13 +345,38 @@ impl Description {
         append(output, input)
     }
 
+    fn expand_fragment<'a>(
+        &self, source: &'a [u8], automatic: Automatic<'_>, depth: usize, expansion: &mut Expansion,
+    ) -> Result<Cow<'a, [u8]>, ParseError> {
+        if !source.contains(&b'$') {
+            return Ok(Cow::Borrowed(source));
+        }
+        let mut expanded = Vec::new();
+        self.expand_into(source, automatic, depth, &mut expanded, expansion)?;
+        Ok(Cow::Owned(expanded))
+    }
+
     fn expand_reference(
+        &self, reference: &[u8], automatic: Automatic<'_>, depth: usize,
+        output: &mut Vec<u8>, expansion: &mut Expansion,
+    ) -> Result<(), ParseError> {
+        if let Some(index) = syntax_byte(reference, None, b':') {
+            let name = self.expand_fragment(&reference[..index], automatic, depth, expansion)?;
+            let right = self.expand_fragment(&reference[index + 1..], automatic, depth, expansion)?;
+            let (before, after) = split(&right, b'=').ok_or(b"missing '=' in macro substitution".as_slice())?;
+            let mut value = Vec::new();
+            self.expand_named(&name, automatic, depth, &mut value, expansion)?;
+            substitute(output, &value, before, after)
+        } else {
+            let name = self.expand_fragment(reference, automatic, depth, expansion)?;
+            self.expand_named(&name, automatic, depth, output, expansion)
+        }
+    }
+
+    fn expand_named(
         &self, name: &[u8], automatic: Automatic<'_>, depth: usize,
         output: &mut Vec<u8>, expansion: &mut Expansion,
     ) -> Result<(), ParseError> {
-        let (name, replacement) = split(name, b':')
-            .and_then(|(name, spec)| split(spec, b'=').map(|pair| (name, Some(pair))))
-            .unwrap_or((name, None));
         let (symbol, part) = match name {
             [symbol] => (*symbol, 0),
             [symbol, part @ (b'D' | b'F')] => (*symbol, *part),
@@ -371,27 +403,7 @@ impl Description {
         }
         let Some(entry) = self.macros.get(name) else { return Ok(()); };
         expansion.invokes_make |= name == b"MAKE";
-        if let Some((before, after)) = replacement {
-            let mut value = Vec::new();
-            if entry.immediate {
-                append(&mut value, &entry.value)?;
-            } else {
-                self.expand_into(&entry.value, automatic, depth, &mut value, expansion)?;
-            }
-            let mut words = words(&value).peekable();
-            while let Some(word) = words.next() {
-                if let Some(base) = word.strip_suffix(before) {
-                    append(output, base)?;
-                    append(output, after)?;
-                } else {
-                    append(output, word)?;
-                }
-                if words.peek().is_some() {
-                    append(output, b" ")?;
-                }
-            }
-            Ok(())
-        } else if entry.immediate {
+        if entry.immediate {
             append(output, &entry.value)
         } else {
             self.expand_into(&entry.value, automatic, depth, output, expansion)
@@ -456,12 +468,13 @@ pub(super) fn split(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
 }
 
 pub(super) fn command_assignment(operand: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
-    assignment(operand).filter(|(_, operator, _)| matches!(operator,
+    assignment(operand).filter(|(name, operator, _)| valid_macro_name(name) && matches!(operator,
         Assignment::Deferred | Assignment::Immediate | Assignment::DeferredAfterExpansion))
 }
 
 fn assignment(line: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
-    let (left, value) = split(line, b'=')?;
+    let equal = syntax_byte(line, None, b'=')?;
+    let (left, value) = (&line[..equal], &line[equal + 1..]);
     let (name, operator) = [
         (b":::".as_slice(), Assignment::DeferredAfterExpansion),
         (b"::", Assignment::Immediate),
@@ -472,8 +485,32 @@ fn assignment(line: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
     ].into_iter().find_map(|(suffix, operator)| left.strip_suffix(suffix).map(|name| (name, operator)))
         .unwrap_or((left, Assignment::Deferred));
     let name = trim(name);
-    (!name.is_empty() && name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
-        .then_some((name, operator, value))
+    macro_name_expression(name).then_some((name, operator, value))
+}
+
+fn macro_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+}
+
+fn valid_macro_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().copied().all(macro_name_byte)
+}
+
+fn macro_name_expression(mut name: &[u8]) -> bool {
+    if name.is_empty() { return false; }
+    while let Some((&byte, rest)) = name.split_first() {
+        name = rest;
+        if macro_name_byte(byte) { continue; }
+        if byte != b'$' { return false; }
+        let Some((&next, rest)) = rest.split_first() else { return false; };
+        name = if matches!(next, b'(' | b'{') {
+            let Some(end) = syntax_byte(rest, Some(next), 0) else { return false; };
+            &rest[end + 1..]
+        } else {
+            rest
+        };
+    }
+    true
 }
 
 pub(super) fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -513,19 +550,64 @@ fn strip_comment(line: &[u8], allow_inline_recipe: bool) -> Vec<u8> {
     result
 }
 
-fn closing_delimiter(input: &[u8], open: u8) -> Option<usize> {
-    let close = if open == b'(' { b')' } else { b'}' };
-    let mut depth = 1;
-    for (index, &byte) in input.iter().enumerate() {
-        if byte == open {
-            depth += 1;
+// Find a separator outside macro references, or the end of one bracketed reference.
+fn syntax_byte(input: &[u8], open: Option<u8>, separator: u8) -> Option<usize> {
+    let mut brackets = [0; EXPANSION_DEPTH];
+    let mut depth = 0;
+    if let Some(open) = open {
+        brackets[0] = open;
+        depth = 1;
+    }
+    let mut bytes = input.iter().copied().enumerate();
+    while let Some((index, byte)) = bytes.next() {
+        if depth == 0 && byte == separator {
+            return Some(index);
         }
-        if byte == close {
-            depth -= 1;
-            if depth == 0 { return Some(index); }
+        if byte == b'$' {
+            if let Some((_, next @ (b'(' | b'{'))) = bytes.next() {
+                *brackets.get_mut(depth)? = next;
+                depth += 1;
+            }
+        } else if depth > 0 {
+            let current = brackets[depth - 1];
+            if byte == current {
+                *brackets.get_mut(depth)? = current;
+                depth += 1;
+            } else if (current, byte) == (b'(', b')') || (current, byte) == (b'{', b'}') {
+                depth -= 1;
+                if depth == 0 && open.is_some() {
+                    return Some(index);
+                }
+            }
         }
     }
     None
+}
+
+fn substitute(output: &mut Vec<u8>, value: &[u8], before: &[u8], after: &[u8]) -> Result<(), ParseError> {
+    let pattern = split(before, b'%');
+    let replacement = split(after, b'%');
+    let empty = b"".as_slice();
+    let words = value.split(|&byte| matches!(byte, b' ' | b'\t' | b'\n')
+        || (pattern.is_some() && matches!(byte, b'\x0b'..=b'\r')));
+    let mut emitted = false;
+    for word in words.filter(|word| !word.is_empty()) {
+        let (prefix, middle, suffix) = if let Some((prefix, suffix)) = pattern {
+            match word.strip_prefix(prefix).and_then(|base| base.strip_suffix(suffix)) {
+                Some(stem) => replacement.map_or((after, empty, empty), |(left, right)| (left, stem, right)),
+                None => (word, empty, empty),
+            }
+        } else {
+            word.strip_suffix(before).map_or((word, empty, empty), |base| (base, after, empty))
+        };
+        if prefix.is_empty() && middle.is_empty() && suffix.is_empty() { continue; }
+        if emitted { append(output, b" ")?; }
+        append(output, prefix)?;
+        append(output, middle)?;
+        append(output, suffix)?;
+        emitted = true;
+    }
+    Ok(())
 }
 
 fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ParseError> {
