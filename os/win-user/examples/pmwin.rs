@@ -1261,3 +1261,15 @@ pub extern "C" fn WINDISMISSDLG(thread: &mut Thread<'_>, hwnd: u32, result: u16)
 pub extern "C" fn WINDEFDLGPROC(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.def_dialog)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.136"]
+#[no_mangle]
+pub extern "C" fn WINLOADMENU(thread: &mut Thread<'_>, parent: u32, descriptor: i32, id: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_menu)(thread, parent, descriptor, id) }
+}
+
+#[link_section = ".text.os2.137"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATEMENU(thread: &mut Thread<'_>, parent: u32, bytes: *const u8, size: usize) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_menu)(thread, parent, bytes, size) }
+}

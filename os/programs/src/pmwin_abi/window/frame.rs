@@ -518,18 +518,22 @@ fn set_frame_flags(thread: &Thread<'_>, hwnd: u32, flags: u32) -> bool {
     query_window_data(thread, hwnd, FRAME_FLAGS_OFFSET, 4) == Some(value)
 }
 
-fn discard_controls(thread: &mut Thread<'_>, handles: &[u32; CONTROL_CLASSES.len()]) {
+fn discard_controls(thread: &mut Thread<'_>, handles: &[u32]) {
     for &child in handles.iter().filter(|&&child| child != 0) {
         destroy_window(thread, child);
     }
 }
 
 fn add_controls(
-    thread: &mut Thread<'_>, queue: i32, hwnd: u32, flags: u32, title: &[u8],
-) -> Option<[u32; CONTROL_CLASSES.len()]> {
-    // Application menu resources require a PM resource-backed menu class.
-    if flags & FCF_MENU != 0 { return None; }
-    let mut created = [0; CONTROL_CLASSES.len()];
+    thread: &mut Thread<'_>, queue: i32, hwnd: u32, flags: u32, title: &[u8], resources: (u32, u16),
+) -> Option<[u32; CONTROL_CLASSES.len() + 1]> {
+    let mut created = [0; CONTROL_CLASSES.len() + 1];
+    if flags & FCF_MENU != 0 {
+        let fd = i32::try_from(resources.0).ok()?;
+        let menu = super::menu::load_with_id(thread, hwnd, fd, resources.1, FID_SYSMENU + 3);
+        if menu == 0 { return None; }
+        created[CONTROL_CLASSES.len()] = menu;
+    }
     for (index, (flag, id, class, style)) in CONTROL_CLASSES.into_iter().enumerate() {
         if flags & flag == 0 { continue; }
         let create = CreateWindow {
@@ -551,13 +555,13 @@ fn add_controls(
 }
 
 /// Read a native FRAMECDATA only after checking the length field.
-unsafe fn control_flags(data: *const FrameCreateData) -> Option<u32> {
+unsafe fn control_data(data: *const FrameCreateData) -> Option<FrameCreateData> {
     if data.is_null()
         || (unsafe { core::ptr::addr_of!((*data).size).read() } as usize) < core::mem::size_of::<FrameCreateData>()
     {
         return None;
     }
-    Some(unsafe { core::ptr::addr_of!((*data).flags).read() })
+    Some(unsafe { data.read() })
 }
 
 unsafe fn title_text<'a>(title: *const u8, flags: u32) -> &'a [u8] {
@@ -569,24 +573,23 @@ unsafe fn title_text<'a>(title: *const u8, flags: u32) -> &'a [u8] {
 /// Non-null control data must refer to a native FRAMECDATA, and the frame title
 /// must be a readable C string when a title bar is requested.
 pub(super) unsafe fn create_frame(thread: &mut Thread<'_>, queue: i32, create: &CreateWindow) -> u32 {
-    let flags = if create.control.is_null() {
-        DEFAULT_FRAME_CONTROLS
+    let (flags, resources) = if create.control.is_null() {
+        (DEFAULT_FRAME_CONTROLS, (0, 0))
     } else {
-        let Some(flags) = (unsafe { control_flags(create.control.cast()) }) else { return 0; };
-        flags
+        let Some(data) = (unsafe { control_data(create.control.cast()) }) else { return 0; };
+        (data.flags, (data.module, data.resource_id))
     };
     let title = unsafe { title_text(create.text, flags) };
-    create_frame_window(thread, queue, create, flags, title)
+    create_frame_window(thread, queue, create, flags, title, resources)
 }
 
 fn create_frame_window(
-    thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, flags: u32, title: &[u8],
+    thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, flags: u32, title: &[u8], resources: (u32, u16),
 ) -> u32 {
-    if flags & FCF_MENU != 0 { return 0; }
     let hidden = CreateWindow { style: create.style & !WS_VISIBLE, ..*create };
     let hwnd = create_named_window(thread, queue, &hidden, CLASS_NAME, CLASS);
     if hwnd == 0 { return 0; }
-    if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title).is_none()
+    if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title, resources).is_none()
         || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1)
     {
         destroy_window(thread, hwnd);
@@ -598,13 +601,15 @@ fn create_frame_window(
 /// # Safety
 /// The control data must be readable and a non-null title must be a readable C string.
 pub(crate) unsafe extern "C" fn create_frame_controls(
-    thread: &mut Thread<'_>, hwnd: u32, data: *const FrameCreateData, title: *const u8, _module: u32,
+    thread: &mut Thread<'_>, hwnd: u32, data: *const FrameCreateData, title: *const u8, module: u32,
 ) -> u32 {
     if thread.window_proc(hwnd).is_none() || !thread.window_child_allowed(hwnd) { return 0; }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
-    let Some(flags) = (unsafe { control_flags(data) }) else { return 0; };
+    let Some(data) = (unsafe { control_data(data) }) else { return 0; };
+    let flags = data.flags;
+    let module = if data.module == 0 { module } else { data.module };
     let title = unsafe { title_text(title, flags) };
-    let Some(controls) = add_controls(thread, queue, hwnd, flags, title) else { return 0; };
+    let Some(controls) = add_controls(thread, queue, hwnd, flags, title, (module, data.resource_id)) else { return 0; };
     if class_prefix(thread, hwnd) == *b"#1\0\0" {
         let previous = frame_flags(thread, hwnd).unwrap_or_default();
         if !set_frame_flags(thread, hwnd, previous | flags) {
@@ -631,7 +636,7 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
         owner: 0, height: 0, width: 0, y: 0, x: 0, style: create.style & !WS_VISIBLE, text: create.title,
         class: WC_FRAME as usize as *const u8, parent: create.parent,
     };
-    let hwnd = create_frame_window(thread, queue, &frame, flags, title);
+    let hwnd = create_frame_window(thread, queue, &frame, flags, title, (create.module, create.id));
     if hwnd == 0 { return 0; }
     let rollback = |thread: &mut Thread<'_>| {
         destroy_window(thread, hwnd);

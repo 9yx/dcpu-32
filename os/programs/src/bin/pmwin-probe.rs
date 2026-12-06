@@ -1062,6 +1062,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_dialog_construction(&entry, test, &mut thread, hab)?;
+    check_menu_construction(&entry, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
     (test.get_last_error)(&thread, hab);
@@ -1407,6 +1408,144 @@ fn check_frame_control_factory(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_menu_construction(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::{
+        CreateStdWindow, FID_SYSMENU, FrameCreateData, MenuItemInfo, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID,
+        MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH,
+        OBJECT_WINDOW, QW_OWNER, QW_PARENT, WC_MENU,
+    };
+
+    let standard: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(141, b"WINCREATEFRAMECONTROLS")?) };
+    let query_class: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(5, b"WINQUERYCLASSINFO")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, usize) -> u32 =
+        unsafe { core::mem::transmute(entry(137, b"WINCREATEMENU")?) };
+    let load: extern "C" fn(&mut Thread<'_>, u32, i32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(136, b"WINLOADMENU")?) };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let exists: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let send_window: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+
+    let template = [
+        39, 0, 0, 0, 0x52, 0x03, 4, 0, 2, 0,
+        0x11, 0, 1, 0, b'~', b'F', 0,
+        18, 0, 0, 0, 0x52, 0x03, 4, 0, 1, 0,
+        1, 0xf0, 100, 0, b'R', b'u', b'n', 0,
+        4, 0, 0xff, 0xff,
+    ];
+    let no_controls = 0;
+    let mut class = ClassInfo { style: 0, proc: None, window_data: 0 };
+    if unsafe { query_class(thread, hab, WC_MENU as usize as *const u8, Some(&mut class)) } != 1
+        || class.proc.is_none() || (class.style, class.window_data) != (0x0200_0014, 22)
+    {
+        return Err(line!());
+    }
+    let frame_input = CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &no_controls, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 76, client: core::ptr::null_mut(),
+    };
+    let frame = unsafe { standard(thread, &frame_input) };
+    let menu = unsafe { create(thread, frame, template.as_ptr(), template.len()) };
+    if menu == 0 || relation(thread, menu, QW_PARENT, 0) != frame || relation(thread, menu, QW_OWNER, 0) != frame
+        || unsafe { create(thread, frame, template.as_ptr(), template.len() - 1) } != 0
+        || unsafe { create(thread, HWND_DESKTOP, template.as_ptr(), template.len()) } != 0
+    {
+        return Err(line!());
+    }
+
+    let send = |thread: &mut Thread<'_>, hwnd, id, first, second| send_window(thread, hwnd, id as u16, first, second);
+    let mut item = MenuItemInfo::default();
+    if send(thread, menu, MM_QUERYITEMCOUNT, 0, 0) != 2
+        || send(thread, menu, MM_ITEMIDFROMPOSITION, 0, 0) != 1
+        || send(thread, menu, MM_ITEMIDFROMPOSITION, 2, 0) != usize::from(u16::MAX)
+        || send(thread, menu, MM_QUERYITEM, 1, core::ptr::from_mut(&mut item) as usize) != 1
+        || (item.position, item.style, item.attributes, item.id) != (0, 0x11, 0, 1)
+    {
+        return Err(line!());
+    }
+    let child = item.submenu;
+    let mut text = [0xffu8; 4];
+    let asynchronous = Message { window: menu, id: MM_QUERYITEM, param1: 1,
+        param2: core::ptr::from_mut(&mut item) as u32, ..Message::default() };
+    if child == 0 || relation(thread, child, QW_PARENT, 0) != OBJECT_WINDOW || relation(thread, child, QW_OWNER, 0) != menu
+        || send(thread, child, MM_QUERYITEMCOUNT, 0, 0) != 1
+        || send(thread, menu, MM_ITEMPOSITIONFROMID, 0x10064, 0) != 0
+        || send(thread, menu, MM_QUERYITEMATTR, 0x10064, 0xf000) != 0xf000
+        || send(thread, child, MM_QUERYITEMTEXTLENGTH, 100, 0) != 3
+        || send(thread, child, MM_QUERYITEMTEXT, 0x30064, text.as_mut_ptr() as usize) != 2
+        || &text != b"Run\xff"
+        || send(thread, child, MM_QUERYITEMTEXT, 0x40064, text.as_mut_ptr() as usize) != 3
+        || &text != b"Run\0"
+        || dispatch(thread, hab, Some(&asynchronous)) != 0
+        || destroy(thread, menu) != 1 || exists(thread, hab, child) != 0
+    {
+        return Err(line!());
+    }
+
+    let mut module = [0; 199];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    for (offset, value) in [(92, 1u16), (98, 64), (100, 72), (102, 76), (114, 4), (116, 1),
+        (128, 10), (130, 39), (136, 3), (138, 200)]
+    {
+        module[offset..offset+2].copy_from_slice(&value.to_le_bytes());
+    }
+    module[118] = 1;
+    module[160..].copy_from_slice(&template);
+    let path = b"/tmp/pmwin-menu.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let loaded = load(thread, frame, fd, 200);
+        if loaded == 0 || load(thread, frame, fd, 201) != 0 || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+            || send(thread, loaded, MM_QUERYITEMCOUNT, 0, 0) != 2
+        {
+            return Err(line!());
+        }
+        let menu_flag = 4;
+        let frame_data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
+            flags: menu_flag, module: 0, resource_id: 200 };
+        if unsafe { controls(thread, frame, &frame_data, core::ptr::null(), fd as u32) } != 1 {
+            return Err(line!());
+        }
+        let control_menu = find(thread, frame, FID_SYSMENU + 3);
+        if send(thread, control_menu, MM_QUERYITEMCOUNT, 0, 0) != 2 {
+            return Err(line!());
+        }
+        let with_menu = CreateStdWindow { flags: &menu_flag, module: fd as u32, id: 200, ..frame_input };
+        let another_frame = unsafe { standard(thread, &with_menu) };
+        let attached = find(thread, another_frame, FID_SYSMENU + 3);
+        if attached == 0 || send(thread, attached, MM_QUERYITEMCOUNT, 0, 0) != 2
+            || send(thread, attached, MM_QUERYITEM, 1, core::ptr::from_mut(&mut item) as usize) != 1
+            || destroy(thread, another_frame) != 1 || exists(thread, hab, item.submenu) != 0
+            || destroy(thread, frame) != 1 || exists(thread, hab, loaded) != 0
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd);
+    let removed = unlink(path);
+    result?;
+    if closed.is_err() || removed.is_err() { return Err(line!()); }
     Ok(())
 }
 

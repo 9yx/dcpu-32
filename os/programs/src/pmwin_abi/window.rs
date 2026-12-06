@@ -22,6 +22,7 @@ pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
+pub(super) mod menu;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn get_min_position(
@@ -71,6 +72,7 @@ struct WindowProcedure {
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
     dialog: Option<dialog::DialogState>,
+    menu: alloc::vec::Vec<menu::Item>,
 }
 
 struct ProcessWindows {
@@ -184,7 +186,9 @@ pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
 fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
-        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None });
+        *slot = Some(WindowProcedure {
+            hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None, menu: alloc::vec::Vec::new(),
+        });
         true
     }).unwrap_or(false)
 }
@@ -206,10 +210,21 @@ fn with_dialog<T>(hwnd: u32, action: impl FnOnce(&mut dialog::DialogState) -> T)
     }).flatten()
 }
 
-fn forget_window_proc(hwnd: u32) {
+fn forget_window_proc(hwnd: u32, submenus: &mut [u32]) {
     WINDOWS.with_table(|table| {
-        if let Some(slot) = table.procedures.iter_mut().find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd)) {
-            *slot = None;
+        let entry = table.procedures.iter_mut()
+            .find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd))
+            .and_then(Option::take);
+        if let Some(entry) = entry {
+            let children = entry.menu.iter().map(|item| item.submenu()).filter(|&window| window != 0);
+            for (slot, child) in submenus.iter_mut().filter(|slot| **slot == 0).zip(children) {
+                *slot = child;
+            }
+        }
+        for entry in table.procedures.iter_mut().flatten() {
+            for item in &mut entry.menu {
+                item.forget_submenu(hwnd);
+            }
         }
     });
 }
@@ -818,6 +833,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
     match class {
         0xffff_0001 => Some(frame::CLASS_NAME),
         0xffff_0003 => Some(b"#3"),
+        0xffff_0004 => Some(menu::CLASS_NAME),
         0xffff_0005 => Some(b"#5"),
         _ => None,
     }
@@ -834,6 +850,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
     match name {
         b"#1" => return Some(frame::CLASS),
         b"#3" => return Some(dialog::BUTTON_CLASS),
+        b"#4" => return Some(menu::CLASS),
         b"#5" => return Some(dialog::STATIC_CLASS),
         _ => (),
     }
@@ -1158,24 +1175,32 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     // The callback can destroy the queue and release its server HWNDs.
     let still_owned = queue_descriptor(thread) == Some(queue);
     let removed = !still_owned || wait_for_destroy(queue.1, hwnd);
+    let mut submenus = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
     if removed {
         let mut previous = 0;
         while let Some((window, _)) = thread.next_destroying_window(hwnd, previous) {
-            forget_window_proc(window);
+            forget_window_proc(window, &mut submenus);
             previous = window;
         }
     } else {
         cancel();
     }
     thread.end_window_destruction(hwnd, removed);
+    for submenu in submenus.into_iter().take_while(|&window| window != 0) {
+        release_window(thread, submenu, notify);
+    }
     removed
 }
 
 pub(super) fn receive_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     if !thread.mark_window_destruction(hwnd, &[hwnd]) { return 0; }
     call_local_window(thread, hwnd, WM_DESTROY, 0, 0);
-    forget_window_proc(hwnd);
+    let mut submenus = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
+    forget_window_proc(hwnd, &mut submenus);
     thread.end_window_destruction(hwnd, true);
+    for submenu in submenus.into_iter().take_while(|&window| window != 0) {
+        destroy_window(thread, submenu);
+    }
     1
 }
 
@@ -1249,7 +1274,7 @@ fn create_named_window(thread: &mut Thread<'_>, queue: i32, create: &CreateWindo
     if !remember_window_proc(hwnd, queue, proc)
         || !thread.remember_window(hwnd, parent, proc, position, class.style)
     {
-        forget_window_proc(hwnd);
+        forget_window_proc(hwnd, &mut []);
         if let Some(queue) = queue_descriptor(thread) {
             let _ = write_visibility_change(thread, queue, &wire::window_request(0, 0, wire::DESTROY_WINDOW, hwnd));
         }
@@ -2170,7 +2195,7 @@ pub(super) fn local_frame_message(id: u32) -> bool {
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
-    if local_frame_message(message.id) { return 0; }
+    if local_frame_message(message.id) || menu::local_pointer_message(message.id) { return 0; }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

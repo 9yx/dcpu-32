@@ -169,6 +169,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     dialog_box: window::dialog::dialog_box,
     dismiss_dialog: window::dialog::dismiss,
     def_dialog: window::dialog::def_proc,
+    load_menu: window::menu::load,
+    create_menu: window::menu::create,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -366,7 +368,7 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
         wire::PM_QUERY_WINDOW_TEXT => window::receive_query_text(thread, hwnd, queue.1, token, first, u32::from_le_bytes(*second)),
         wire::PM_NOTIFY_WINDOW_DESTROY => window::receive_window_destroy(thread, hwnd),
-        message if window::local_frame_message(message) => 0,
+        message if window::local_frame_message(message) || window::menu::local_pointer_message(message) => 0,
         _ => thread.dispatch_sent(hwnd, id, first as usize, u32::from_le_bytes(*second) as usize) as u32,
     };
     if window::queue_descriptor(thread) == Some(queue) {

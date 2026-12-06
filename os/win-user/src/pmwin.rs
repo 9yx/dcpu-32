@@ -27,7 +27,10 @@ pub use error::ErrorInfo;
 mod dialog;
 pub use dialog::{dialog_point, DialogClass, DialogItem, DialogTemplate};
 mod menu;
-pub use menu::{MenuItem, MenuTemplate};
+pub use menu::{
+    MenuItem, MenuItemInfo, MenuTemplate, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID,
+    MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, WC_MENU,
+};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -550,4 +553,6 @@ pub struct QueueApi {
     pub dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16,
     pub dismiss_dialog: extern "C" fn(&mut Thread<'_>, u32, u16) -> u32,
     pub def_dialog: WindowProc,
+    pub load_menu: extern "C" fn(&mut Thread<'_>, u32, i32, u16) -> u32,
+    pub create_menu: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, usize) -> u32,
 }

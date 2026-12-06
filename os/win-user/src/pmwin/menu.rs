@@ -8,6 +8,27 @@ const ITEM_BYTES: usize = 4;
 const MIS_SEPARATOR: u16 = 0x0004;
 const MIS_SUBMENU: u16 = 0x0010;
 
+pub const WC_MENU: u32 = 0xffff_0004;
+pub const MM_QUERYITEM: u32 = 0x0182;
+pub const MM_QUERYITEMCOUNT: u32 = 0x0184;
+pub const MM_QUERYITEMTEXT: u32 = 0x018b;
+pub const MM_QUERYITEMTEXTLENGTH: u32 = 0x018c;
+pub const MM_ITEMPOSITIONFROMID: u32 = 0x018f;
+pub const MM_ITEMIDFROMPOSITION: u32 = 0x0190;
+pub const MM_QUERYITEMATTR: u32 = 0x0191;
+
+/// Native MENUITEM returned by the menu control.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct MenuItemInfo {
+    pub position: i16,
+    pub style: u16,
+    pub attributes: u16,
+    pub id: u16,
+    pub submenu: u32,
+    pub handle: u32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MenuTemplate<'a> {
     records: &'a [u8],
