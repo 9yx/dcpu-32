@@ -339,7 +339,7 @@ LC_MESSAGES
 d_fmt="%d.%m.%Y"
 decimal_point=","
 currency_symbol="\xe2\x82\xbd"
-yesexpr="^[yY]"
+yesexpr="^[+1yY\xd0\x94\xd0\xb4]"
 localedef: /copy-builtin-time: copied calendar is not representable in the selected charmap
 \xd1\x8f\xd0\xbd\xd0\xb2\xd0\xb0\xd1\x80\xd1\x8f
 LC_TIME

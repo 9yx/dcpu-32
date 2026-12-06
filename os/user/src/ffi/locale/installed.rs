@@ -171,7 +171,7 @@ pub(super) fn messages(name: &[u8]) -> Result<Messages<'static>, u32> {
 
     lookup(name, MESSAGE_CATEGORY, |bytes| Messages::from_record(bytes).is_some(), |record| {
         Messages::from_record(unsafe { payload(record) }).ok_or(EINVAL)
-    }).map(|data| data.unwrap_or(Messages::POSIX))
+    }).map(|data| data.unwrap_or_else(|| super::builtin_messages(name)))
 }
 
 pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericLocale, u32> {
@@ -192,33 +192,41 @@ pub(super) fn numeric(name: &[u8]) -> Result<&'static NumericLocale, u32> {
 }
 
 pub(super) fn monetary(name: &[u8]) -> Result<&'static MonetaryProfile, u32> {
-    lookup(name, MONETARY_CATEGORY, |bytes| Monetary::from_record(bytes).is_some(), |record| {
-        unsafe {
-            if (*record).monetary.is_null() {
-                let data = Monetary::from_record(payload(record)).ok_or(EINVAL)?;
-                let symbol = data.currency.to_bytes();
-                let prefix = match (data.settings[2], data.settings[5]) {
-                    (1, 1) => Some(b'-'),
-                    (0, 0) => Some(b'+'),
-                    _ => None,
-                }.filter(|_| !symbol.is_empty());
-                let extra = prefix.map_or(0, |_| symbol.len() + 2);
-                let (node, grouping) = profile_storage::<MonetaryProfile>(data.grouping, extra)?;
-                let currency_string = if let Some(prefix) = prefix {
-                    let bytes = node.add(1).cast::<u8>().add(grouping.to_bytes_with_nul().len());
-                    bytes.write(prefix);
-                    ptr::copy_nonoverlapping(symbol.as_ptr(), bytes.add(1), symbol.len());
-                    bytes.add(extra - 1).write(0);
-                    CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, extra))
-                } else {
-                    c""
-                };
-                node.write(MonetaryProfile { data, grouping, currency_string });
-                (*record).monetary = node;
-            }
-            Ok(&*(*record).monetary)
+    lookup(name, MONETARY_CATEGORY, |bytes| Monetary::from_record(bytes).is_some(), cached_monetary)?.ok_or(ENOENT)
+}
+
+pub(super) fn builtin_monetary(name: &[u8]) -> Result<&'static MonetaryProfile, u32> {
+    let mut buffer = [0; RECORD_MAX];
+    let (bytes, _) = super::write_builtin_locale_category(name, MONETARY_CATEGORY, &mut buffer)?.ok_or(ENOENT)?;
+    cache(bytes, &cached_monetary)
+}
+
+fn cached_monetary(record: *mut Record) -> Result<&'static MonetaryProfile, u32> {
+    unsafe {
+        if (*record).monetary.is_null() {
+            let data = Monetary::from_record(payload(record)).ok_or(EINVAL)?;
+            let symbol = data.currency.to_bytes();
+            let prefix = match (data.settings[2], data.settings[5]) {
+                (1, 1) => Some(b'-'),
+                (0, 0) => Some(b'+'),
+                _ => None,
+            }.filter(|_| !symbol.is_empty());
+            let extra = prefix.map_or(0, |_| symbol.len() + 2);
+            let (node, grouping) = profile_storage::<MonetaryProfile>(data.grouping, extra)?;
+            let currency_string = if let Some(prefix) = prefix {
+                let bytes = node.add(1).cast::<u8>().add(grouping.to_bytes_with_nul().len());
+                bytes.write(prefix);
+                ptr::copy_nonoverlapping(symbol.as_ptr(), bytes.add(1), symbol.len());
+                bytes.add(extra - 1).write(0);
+                CStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(bytes, extra))
+            } else {
+                c""
+            };
+            node.write(MonetaryProfile { data, grouping, currency_string });
+            (*record).monetary = node;
         }
-    })?.ok_or(ENOENT)
+        Ok(&*(*record).monetary)
+    }
 }
 
 pub(super) fn time(name: &[u8]) -> Result<&'static TimeLocale, u32> {

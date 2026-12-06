@@ -56,6 +56,20 @@ LOCPATH=/tmp LC_TIME=ru-time-copy date -u '+%A %B %OB %x'
 localedef -f CP1251 -i /override-russian-time /tmp/ru_RU.CP1251
 LOCPATH=/tmp LC_TIME=ru_RU.CP1251 date -u '+%A %B %OB %x'
 rm -r /tmp/ru-time-copy /tmp/ru_RU.CP1251
+for codeset in CP1251 KOI8-R CP866 ISO-8859-5; do
+    LC_ALL="ru_RU.$codeset" locale -k d_fmt decimal_point currency_symbol yesexpr noexpr
+done
+LC_MESSAGES=ru_RU.UTF-8 locale -k yesexpr noexpr
+localedef -f KOI8-R -i /copy-russian-conventions /tmp/ru-conventions
+LOCPATH=/tmp LC_ALL=ru-conventions locale -k currency_symbol yesexpr noexpr
+localedef -f CP1251 -i /override-russian-conventions /tmp/ru_RU.CP1251
+LOCPATH=/tmp LC_ALL=ru_RU.CP1251 locale -k currency_symbol yesexpr noexpr
+rm -r /tmp/ru-conventions /tmp/ru_RU.CP1251
+: >/tmp/confirm-legacy
+LC_ALL=ru_RU.CP1251 rm -i /tmp/confirm-legacy </cp1251-no
+test -f /tmp/confirm-legacy
+LC_ALL=ru_RU.CP1251 rm -i /tmp/confirm-legacy </cp1251-yes
+test ! -e /tmp/confirm-legacy
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
 locale -k currency_symbol mon_grouping frac_digits int_n_sign_posn
@@ -170,6 +184,7 @@ p_sep_by_space=1
 decimal_point="."
 вторник января январь 02.01.2024
 @encoded-time@
+@encoded-conventions@
 LC_CTYPE
 charmap="ISO-8859-1"
 LC_NUMERIC
@@ -245,6 +260,21 @@ console: stopped
     + b"LC_TIME\nLC_CTYPE\nTuesday January January 01/02/24\n",
 )
 
+time_and_number = 'd_fmt="%d.%m.%Y"\ndecimal_point=","\n'
+money = 'currency_symbol="руб."\n'
+messages = 'yesexpr="^[+1yYДд]"\nnoexpr="^[-0nNНн]"\n'
+expected = expected.replace(b"ru_RU.UTF-8\n",
+                            b"ru_RU.CP1251\nru_RU.CP866\nru_RU.ISO-8859-5\nru_RU.KOI8-R\nru_RU.UTF-8\n")
+expected = expected.replace(
+    b"@encoded-conventions@\n",
+    b"".join((time_and_number + money + messages).encode(codeset)
+             for codeset in ("CP1251", "KOI8-R", "CP866", "ISO-8859-5"))
+    + messages.encode()
+    + b"LC_MONETARY\nLC_MESSAGES\nLC_CTYPE\n" + (money + messages).encode("KOI8-R")
+    + b'LC_MONETARY\nLC_MESSAGES\nLC_CTYPE\ncurrency_symbol=""\nyesexpr="^[yY]"\nnoexpr="^[nN]"\n'
+    + b"rm: remove /tmp/confirm-legacy? rm: remove /tmp/confirm-legacy? ",
+)
+
 
 def add(archive, name, data=None, mode=0o644):
     entry = tarfile.TarInfo(name)
@@ -296,6 +326,12 @@ with TemporaryDirectory() as directory:
         add(archive, "user-locale-source", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n')
         add(archive, "copy-russian-time", b'LC_TIME\ncopy "ru_RU.CP1251"\nEND LC_TIME\n')
         add(archive, "override-russian-time", b'LC_TIME\ncopy "C"\nEND LC_TIME\n')
+        add(archive, "copy-russian-conventions",
+            b'LC_MONETARY\ncopy "ru_RU.CP1251"\nEND LC_MONETARY\nLC_MESSAGES\ncopy "ru_RU.UTF-8"\nEND LC_MESSAGES\n')
+        add(archive, "override-russian-conventions",
+            b'LC_MONETARY\ncopy "C"\nEND LC_MONETARY\nLC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
+        add(archive, "cp1251-yes", "Да\n".encode("CP1251"))
+        add(archive, "cp1251-no", "Нет\n".encode("CP1251"))
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:

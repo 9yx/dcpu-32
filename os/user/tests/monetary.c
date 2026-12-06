@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <langinfo.h>
 #include <locale.h>
 #include <monetary.h>
 #include <stdlib.h>
@@ -84,6 +85,16 @@ void _start(void) {
     CHECK(strcmp(localeconv()->decimal_point, ",") == 0);
     CHECK(strcmp(localeconv()->currency_symbol, "") == 0);
     EXPECT("12.50", "%n", 12.5);
+
+    CHECK(setlocale(LC_ALL, "ru_RU.CP1251") != NULL);
+    CHECK(strcmp(setlocale(LC_ALL, NULL), "ru_RU.CP1251") == 0);
+    CHECK(strcmp(localeconv()->currency_symbol, "\xf0\xf3\xe1.") == 0);
+    CHECK(strcmp(nl_langinfo(CRNCYSTR), "+\xf0\xf3\xe1.") == 0);
+    CHECK(strcmp(nl_langinfo(YESEXPR), "^[+1yY\xc4\xe4]") == 0);
+    CHECK(strcmp(nl_langinfo(NOEXPR), "^[-0nN\xcd\xed]") == 0);
+    EXPECT("1\xa0" "234,50 \xf0\xf3\xe1.", "%n", 1234.5);
+    EXPECT("-1\xa0" "234,50 RUB", "%i", -1234.5);
+    CHECK(setlocale(LC_ALL, "C") != NULL);
     CHECK(write(1, "monetary ok\n", 12) == 12);
     _Exit(0);
 }

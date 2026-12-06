@@ -75,6 +75,8 @@ enum Builtin {
     Cyrillic(Charmap),
 }
 
+const RUSSIAN_CODEPAGES: [Charmap; 4] = [Charmap::Windows1251, Charmap::Koi8R, Charmap::Cp866, Charmap::Iso8859_5];
+
 impl Builtin {
     const ALL: [Self; 5] = [Self::Posix, Self::Utf8, Self::Unicode, Self::Ascii, Self::Russian];
 
@@ -113,7 +115,7 @@ impl Builtin {
 
     fn named_with_codepage(name: &[u8]) -> Option<Self> {
         Self::named(name).or_else(|| {
-            [Charmap::Windows1251, Charmap::Koi8R, Charmap::Cp866, Charmap::Iso8859_5]
+            RUSSIAN_CODEPAGES
                 .into_iter().map(Self::Cyrillic)
                 .find(|locale| locale.name().to_bytes().eq_ignore_ascii_case(name))
         })
@@ -136,6 +138,7 @@ pub fn visit_installed_locale_names(search: &[u8], visit: impl FnMut(&[u8])) -> 
 
 pub fn builtin_locale_names() -> impl Iterator<Item = &'static CStr> {
     [Builtin::Posix.name(), Builtin::Ascii.name(), Builtin::Utf8.name(), Builtin::Unicode.name(), c"POSIX", Builtin::Russian.name()].into_iter()
+        .chain(RUSSIAN_CODEPAGES.into_iter().map(|charmap| Builtin::Cyrillic(charmap).name()))
 }
 
 /// Serialize a built-in category and report the codeset used in the record.
@@ -176,15 +179,42 @@ pub fn write_builtin_locale_category<'a>(
         return locale_data::write_time_record(&locale_data::time_fields(locale), codeset, output)
             .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
     }
-    let Some(builtin) = Builtin::named(name) else { return Ok(None) };
-    let locale = Locale { categories: [builtin; LC_MESSAGES as usize], ..Locale::POSIX };
-    let utf8 = LocaleCodeset::UTF8;
+    let Some(builtin) = Builtin::named_with_codepage(name) else { return Ok(None) };
+    let codeset = match builtin {
+        Builtin::Cyrillic(charmap) => LocaleCodeset::for_charmap(charmap),
+        _ => LocaleCodeset::UTF8,
+    };
     let record = match category {
-        locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
-        locale_data::MONETARY_CATEGORY => locale.monetary().write_encoded_record(utf8, output),
+        locale_data::MESSAGE_CATEGORY => builtin_messages(name).write_encoded_record(codeset, output),
+        locale_data::MONETARY_CATEGORY => builtin_monetary(builtin).write_encoded_record(codeset, output),
         _ => return Ok(None),
     };
-    record.map(|record| Some((record, utf8))).ok_or(crate::E2BIG)
+    record.map(|record| Some((record, codeset))).ok_or(crate::E2BIG)
+}
+
+fn builtin_messages(name: &[u8]) -> Messages<'static> {
+    let (yes, no) = match Builtin::named_with_codepage(name) {
+        Some(Builtin::Russian) => (c"^[+1yYДд]", c"^[-0nNНн]"),
+        Some(Builtin::Cyrillic(Charmap::Windows1251)) => (c"^[+1yY\xc4\xe4]", c"^[-0nN\xcd\xed]"),
+        Some(Builtin::Cyrillic(Charmap::Koi8R)) => (c"^[+1yY\xe4\xc4]", c"^[-0nN\xee\xce]"),
+        Some(Builtin::Cyrillic(Charmap::Cp866)) => (c"^[+1yY\x84\xa4]", c"^[-0nN\x8d\xad]"),
+        Some(Builtin::Cyrillic(Charmap::Iso8859_5)) => (c"^[+1yY\xb4\xd4]", c"^[-0nN\xbd\xdd]"),
+        _ => return Messages::POSIX,
+    };
+    Messages { yes, no }
+}
+
+fn builtin_monetary(builtin: Builtin) -> MonetaryLocale {
+    // The four legacy code pages can spell «руб.» but cannot encode U+20BD.
+    let currency = match builtin {
+        Builtin::Russian => return RUSSIAN_MONETARY,
+        Builtin::Cyrillic(Charmap::Windows1251) => c"\xf0\xf3\xe1.",
+        Builtin::Cyrillic(Charmap::Koi8R) => c"\xd2\xd5\xc2.",
+        Builtin::Cyrillic(Charmap::Cp866) => c"\xe0\xe3\xa1.",
+        Builtin::Cyrillic(Charmap::Iso8859_5) => c"\xe0\xe3\xd1.",
+        _ => return POSIX_MONETARY,
+    };
+    MonetaryLocale { currency, thousands: builtin_numeric(builtin).thousands, ..RUSSIAN_MONETARY }
 }
 
 /// Charmaps available in the built-in LC_CTYPE profiles.
@@ -439,7 +469,12 @@ impl Locale {
                 self.monetary = None;
             } else {
                 let name = MessageName::new(name).ok_or(ENOENT)?;
-                self.monetary = Some((name, installed::monetary(name.bytes())?));
+                let profile = match installed::monetary(name.bytes()) {
+                    Ok(profile) => profile,
+                    Err(ENOENT) => installed::builtin_monetary(name.bytes())?,
+                    Err(error) => return Err(error),
+                };
+                self.monetary = Some((name, profile));
             }
         } else if index == LC_TIME as usize {
             if let Some(builtin) = Builtin::named(name) {
