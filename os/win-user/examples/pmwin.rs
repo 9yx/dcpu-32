@@ -727,6 +727,12 @@ pub extern "C" fn WINDEFWINDOWPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, 
     unsafe { (DCPU32_PMWIN_QUEUE.def_window_proc)(thread, hwnd, id, first, second) }
 }
 
+#[link_section = ".text.os2.180"]
+#[no_mangle]
+pub extern "C" fn WINFRAMEWNDPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.frame_window_proc)(thread, hwnd, id, first, second) }
+}
+
 #[link_section = ".text.os2.95"]
 #[no_mangle]
 pub extern "C" fn WINSETPOINTERPOS(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {

@@ -133,6 +133,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_active_window: window::set_active_window,
     query_active_window: window::query_active_window,
     def_window_proc: window::def_window_proc,
+    frame_window_proc: window::frame_window_proc,
     focus_change: window::focus_change,
 };
 
@@ -315,7 +316,7 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
         wire::PM_QUERY_WINDOW_TEXT => window::receive_query_text(thread, hwnd, queue.1, token, first),
         wire::PM_NOTIFY_WINDOW_DESTROY => window::receive_window_destroy(thread, hwnd),
-        dcpu32_win_user::pmwin::WM_CALCFRAMERECT => 0,
+        dcpu32_win_user::pmwin::WM_CALCFRAMERECT | dcpu32_win_user::pmwin::WM_QUERYBORDERSIZE => 0,
         _ => thread.dispatch_sent(hwnd, id, first as usize, u32::from_le_bytes(*second) as usize) as u32,
     };
     if window::queue_descriptor(thread) == Some(queue) {

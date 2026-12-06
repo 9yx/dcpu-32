@@ -18,7 +18,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
-pub(super) use frame::{create_frame_controls, create_std_window, format_frame};
+pub(super) use frame::{create_frame_controls, create_std_window, format_frame, procedure as frame_window_proc};
 
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
@@ -1917,7 +1917,9 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
-    if message.id == dcpu32_win_user::pmwin::WM_CALCFRAMERECT { return 0; }
+    if matches!(message.id, dcpu32_win_user::pmwin::WM_CALCFRAMERECT | dcpu32_win_user::pmwin::WM_QUERYBORDERSIZE) {
+        return 0;
+    }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

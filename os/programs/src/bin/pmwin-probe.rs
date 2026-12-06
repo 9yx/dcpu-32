@@ -1336,10 +1336,11 @@ fn check_standard_window(
     let mut bounds = WindowPos::default();
     if query(thread, client, Some(&mut bounds)) != 1
         || (bounds.x, bounds.y, bounds.width, bounds.height) != (4, 18, 56, 63)
-        || destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0
     {
         return Err(line!());
     }
+    check_frame_update(entry, thread, frame, client, horizontal)?;
+    if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
     client = u32::MAX;
@@ -1349,6 +1350,59 @@ fn check_standard_window(
     request.client_class = core::ptr::null();
     let frame = unsafe { create(thread, &request) };
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_update(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    frame: u32, client: u32, horizontal: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{FrameCreateData, FID_SYSMENU, WM_QUERYBORDERSIZE, WM_UPDATEFRAME};
+
+    let frame_proc: WindowProc = unsafe { core::mem::transmute(entry(180, b"WINFRAMEWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let create_controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(141, b"WINCREATEFRAMECONTROLS")?) };
+    const HORIZONTAL_SCROLL: usize = 0x80;
+
+    let mut border = Point::default();
+    if frame_proc(thread, frame, WM_QUERYBORDERSIZE, core::ptr::from_mut(&mut border) as usize, 0) != 1
+        || border != Point::new(4, 4)
+        || frame_proc(thread, frame, WM_QUERYBORDERSIZE, 0, 0) != 0
+        || destroy(thread, horizontal) != 1
+        || send(thread, frame, WM_UPDATEFRAME as u16, HORIZONTAL_SCROLL, 0) != 1
+    {
+        return Err(line!());
+    }
+
+    let mut bounds = WindowPos::default();
+    if query(thread, client, Some(&mut bounds)) != 1
+        || (bounds.x, bounds.y, bounds.width, bounds.height) != (4, 4, 56, 77)
+    {
+        return Err(line!());
+    }
+    let data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
+        flags: HORIZONTAL_SCROLL as u32, module: 0, resource_id: 0 };
+    if unsafe { create_controls(thread, frame, &data, core::ptr::null(), 0) } != 1 {
+        return Err(line!());
+    }
+    let horizontal = find(thread, frame, FID_SYSMENU + 5);
+    if horizontal == 0 || query(thread, horizontal, Some(&mut bounds)) != 1
+        || (bounds.width, bounds.height) != (0, 0)
+        || frame_proc(thread, frame, WM_UPDATEFRAME, HORIZONTAL_SCROLL, 0) != 1
+        || query(thread, horizontal, Some(&mut bounds)) != 1
+        || (bounds.x, bounds.y, bounds.width, bounds.height) != (3, 3, 58, 15)
+        || query(thread, client, Some(&mut bounds)) != 1
+        || (bounds.x, bounds.y, bounds.width, bounds.height) != (4, 18, 56, 63)
+    {
         return Err(line!());
     }
     Ok(())

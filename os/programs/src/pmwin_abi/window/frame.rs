@@ -2,9 +2,10 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateStdWindow, CreateWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
     RectL, Thread, WindowPos, FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, FS_BORDER, FS_DLGBORDER,
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
-    WM_ACTIVATE, WM_FOCUSCHANGE, WM_PAINT, WM_SETFOCUS, WM_SETSELECTION, WM_SETWINDOWPARAMS,
-    WM_SIZE, WPM_CCHTEXT, WPM_TEXT,
+    WM_ACTIVATE, WM_FOCUSCHANGE, WM_PAINT, WM_QUERYBORDERSIZE, WM_SETFOCUS, WM_SETSELECTION,
+    WM_SETWINDOWPARAMS, WM_SIZE, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
+use dcpu32_win_user::Point;
 
 use super::{
     create_named_window, create_window, destroy_window, is_window, query_class_name, query_sys_value,
@@ -45,7 +46,9 @@ const CONTROL_CLASSES: [(u32, u16, &[u8], u32); 6] = [
 const FRAME_FLAGS_OFFSET: i16 = 70;
 const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
 
-extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(in crate::pmwin_abi) extern "C" fn procedure(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
     match message {
         WM_FOCUSCHANGE => {
             super::frame_focus_change(thread, hwnd, first, second as u32);
@@ -57,8 +60,22 @@ extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first:
             0
         }
         WM_SIZE if frame_flags(thread, hwnd).is_some() => {
-            position_controls(thread, hwnd);
+            position_controls(thread, hwnd, None);
             0
+        }
+        WM_UPDATEFRAME => {
+            let Some(proc) = thread.window_proc(hwnd) else { return 0; };
+            let mut size = Point::default();
+            let queried = proc(thread, hwnd, WM_QUERYBORDERSIZE, core::ptr::from_mut(&mut size) as usize, 0);
+            let border = (queried != 0).then_some([size.x, size.y]);
+            if !position_controls(thread, hwnd, border) { return 0; }
+            super::update_window(thread, hwnd);
+            1
+        }
+        WM_QUERYBORDERSIZE if first != 0 && thread.window_proc(hwnd).is_some() => {
+            let [x, y] = frame_border(query_window_ulong(thread, hwnd, -2), frame_flags(thread, hwnd));
+            unsafe { (first as *mut Point).write(Point::new(x, y)); }
+            1
         }
         WM_PAINT => paint_control(thread, hwnd, false),
         WM_CALCFRAMERECT if first != 0 => {
@@ -137,7 +154,7 @@ pub(crate) unsafe extern "C" fn format_frame(
         return 0;
     }
     let frame = unsafe { frame.read() };
-    let (positions, bounds) = layout(thread, hwnd, frame);
+    let (positions, bounds) = layout(thread, hwnd, frame, None);
     let mut count = 0;
     for position in positions.into_iter().filter(|position| position.window != 0).take(usize::from(capacity)) {
         unsafe { output.add(count).write(position); }
@@ -149,15 +166,14 @@ pub(crate) unsafe extern "C" fn format_frame(
     count as i16
 }
 
-fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL) -> ([WindowPos; 8], RectL) {
+fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL, border: Option<[i32; 2]>) -> ([WindowPos; 8], RectL) {
     let [system_menu, title, min_max, menu_bar, vertical_scroll, horizontal_scroll, content] =
         core::array::from_fn(|index| window_from_id(thread, hwnd, FID_SYSMENU + index as u16));
     let controls = FrameControls { system_menu, title, min_max, menu_bar, vertical_scroll, horizontal_scroll,
         client: content };
-    let style = query_window_ulong(thread, hwnd, -2);
     let standard_frame = class_prefix(thread, hwnd) == *b"#1\0\0";
     let flags = if standard_frame { frame_flags(thread, hwnd) } else { None };
-    let border = frame_border(style, flags);
+    let border = border.unwrap_or_else(|| frame_border(query_window_ulong(thread, hwnd, -2), flags));
     let border_window = window_from_id(thread, hwnd, FID_SIZEBORDER);
     let min_max_width = if flags.is_some_and(|value| (value & FCF_MINMAX).count_ones() == 1) {
         metric(33) / 2
@@ -174,9 +190,9 @@ fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL) -> ([WindowPos; 8], Rect
     controls.format(frame, border_window, metrics)
 }
 
-fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+fn position_controls(thread: &mut Thread<'_>, hwnd: u32, border: Option<[i32; 2]>) -> bool {
     let Some(frame) = thread.window_position(hwnd) else { return false; };
-    let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height));
+    let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height), border);
     let mut children = [WindowPos::default(); 8];
     let mut count = 0;
     for position in positions.into_iter().filter(|position| position.window != 0) {
@@ -393,7 +409,7 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
         if client == 0 { return rollback(thread); }
         client
     };
-    if !position_controls(thread, hwnd) || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1) {
+    if !position_controls(thread, hwnd, None) || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1) {
         return rollback(thread);
     }
     if !create.client.is_null() {
