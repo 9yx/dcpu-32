@@ -10,42 +10,49 @@ pub(super) struct Scanner {
     minimum: u64,
     position: u64,
     prefix: Vec<u8>,
+    prefix_characters: u64,
     printing: bool,
 }
 
 impl Scanner {
     pub(super) fn new(minimum: u64) -> Self {
-        Self { minimum, position: 0, prefix: Vec::new(), printing: false }
+        Self { minimum, position: 0, prefix: Vec::new(), prefix_characters: 0, printing: false }
     }
 
     pub(super) fn push<E>(
         &mut self,
         bytes: &[u8],
+        decode: &impl Fn(&[u8]) -> Option<(usize, bool)>,
         emit: &mut impl FnMut(Option<u64>, &[u8]) -> Result<(), E>,
-    ) -> Result<(), Error<E>> {
-        for span in bytes.chunk_by(|&left, &right| printable(left) == printable(right)) {
+    ) -> Result<usize, Error<E>> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let Some((width, printable)) = decode(rest) else { break };
+            let (character, next) = rest.split_at(width);
+            rest = next;
             let start = self.position;
-            self.position = start.checked_add(span.len() as u64).ok_or(Error::Offset)?;
-            if !printable(span[0]) {
+            self.position = start.checked_add(width as u64).ok_or(Error::Offset)?;
+            if !printable {
                 self.finish(emit)?;
             } else if self.printing {
-                emit(None, span).map_err(Error::Output)?;
-            } else if self.prefix.len() as u64 + span.len() as u64 >= self.minimum {
+                emit(None, character).map_err(Error::Output)?;
+            } else if self.prefix_characters + 1 == self.minimum {
                 let offset = start - self.prefix.len() as u64;
                 if self.prefix.is_empty() {
-                    emit(Some(offset), span).map_err(Error::Output)?;
+                    emit(Some(offset), character).map_err(Error::Output)?;
                 } else {
                     emit(Some(offset), &self.prefix).map_err(Error::Output)?;
-                    emit(None, span).map_err(Error::Output)?;
                     self.prefix.clear();
+                    emit(None, character).map_err(Error::Output)?;
                 }
                 self.printing = true;
             } else {
-                self.prefix.try_reserve(span.len()).map_err(|_| Error::Memory)?;
-                self.prefix.extend_from_slice(span);
+                self.prefix.try_reserve(width).map_err(|_| Error::Memory)?;
+                self.prefix.extend_from_slice(character);
+                self.prefix_characters += 1;
             }
         }
-        Ok(())
+        Ok(bytes.len() - rest.len())
     }
 
     pub(super) fn finish<E>(
@@ -53,13 +60,10 @@ impl Scanner {
         emit: &mut impl FnMut(Option<u64>, &[u8]) -> Result<(), E>,
     ) -> Result<(), Error<E>> {
         self.prefix.clear();
+        self.prefix_characters = 0;
         if core::mem::take(&mut self.printing) {
             emit(None, b"\n").map_err(Error::Output)?;
         }
         Ok(())
     }
-}
-
-fn printable(byte: u8) -> bool {
-    matches!(byte, b' '..=b'~')
 }

@@ -377,7 +377,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `ipcs -a` 输出 System V 消息队列、共享内存和信号量的状态。`-qms` 选择对象类型，`-bcopt` 添加列。POSIX 服务返回对象的一致快照。用户可以看到自己的对象、自己创建的对象以及自己拥有读权限的记录。该命令在客户机文件系统中查找所有者和组名称。[入口点](src/bin/ipcs.rs) · [IPC 快照](../user/src/ipc_status.rs) · [客户机检查](../tests/ipcs-command.py) · [POSIX.1-2024 ipcs](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ipcs.html)
 
-`strings -a -t x -n 6 /bin/sh` 输出至少六个字符的可打印序列，并带有十六进制字节偏移。默认情况下，最小值为四，且隐藏偏移。`-t d` 和 `-t o` 选择十进制和八进制表示法。该实用程序始终扫描整个文件，包括 ELF，并在没有操作数时读取 stdin。在 C 和 POSIX 区域设置中，字符串由任何不可打印字节或文件结尾终止。[入口点](src/bin/strings.rs) · [流式扫描器](src/bin/strings/scan.rs) · [客户机检查](../tests/strings-command.py) · [POSIX.1-2024 strings](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/strings.html)
+`strings -a -t x -n 6 /bin/sh` 输出至少六个字符的可打印序列，并带有十六进制字节偏移。默认情况下，最小值为四，且隐藏偏移。`-t d` 和 `-t o` 选择十进制和八进制表示法。该实用程序始终扫描整个文件，包括 ELF，并在没有操作数时读取 stdin。`LC_CTYPE` 决定字符的解码方式和可打印性。最小长度按字符计数，`-t` 输出字节偏移。不可打印字符、无效字节或文件结尾都会终止序列。[入口点](src/bin/strings.rs) · [流式扫描器](src/bin/strings/scan.rs) · [客户机检查](../tests/strings-command.py) · [POSIX.1-2024 strings](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/strings.html)
 
 `dd if=/archive.bin of=/tmp/part bs=4k skip=2 count=1` 通过客户机文件服务在跳过前两个块后复制一个块。`ibs` 和 `obs` 独立设置大小，`iflags=fullblock` 组装来自管道的短读取。`seek` 保留输出文件的前缀，`conv=notrunc` 还保留尾部。`count=0` 执行打开和定位而不读取输入块。大小写转换、`swab`、固定记录 `block` 和 `unblock` 以及 ASCII/EBCDIC 表均可用。完成时和收到 SIGINT 时，块报告会发送到 stderr。[入口点](src/bin/dd.rs) · [记录转换](src/bin/dd/records.rs) · [客户机检查](../tests/dd.py) · [POSIX.1-2024 dd](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/dd.html)
 

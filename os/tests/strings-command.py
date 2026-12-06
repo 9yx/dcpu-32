@@ -10,6 +10,7 @@ emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
 sample = b"abc\0ELF magic\n\x01next\xfflast"
 long = b"L" * 10_000
+localized = "абвг\nééé\0界abc\0".encode() + b"\xe2!"
 cases = (
     (b"strings /sample", b"ELF magic\nnext\nlast\n", 0),
     (b"strings -atd /sample", b"4 ELF magic\n15 next\n20 last\n", 0),
@@ -20,6 +21,9 @@ cases = (
     (b"cat /sample | strings", b"ELF magic\nnext\nlast\n", 0),
     (b"strings -n4097 -td /long", b"4094 " + long + b"\n", 0),
     (b"strings -n10001 /long", b"", 0),
+    (b"LC_ALL=C.UTF-8 strings -td /localized", "0 абвг\n16 界abc\n".encode(), 0),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 strings -td /localized", b"", 0),
+    (b"LC_ALL=C.UTF-8 strings -td /boundary", "4095 界abc\n".encode(), 0),
     (b"strings -t d /empty /sample /sample", b"4 ELF magic\n15 next\n20 last\n" * 2, 0),
     (b"strings /missing /sample",
      b"strings: /missing: cannot read input\nELF magic\nnext\nlast\n", 1),
@@ -45,6 +49,8 @@ with TemporaryDirectory() as directory:
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         add(archive, "sample", sample)
         add(archive, "long", b"\0" * 4094 + long + b"\0")
+        add(archive, "localized", localized)
+        add(archive, "boundary", b"\0" * 4095 + "界abc".encode() + b"\xe2\x80")
         add(archive, "empty", b"")
         add(archive, "checks", b"".join(command + b"\nprintf 'status:%s\\n' \"$?\"\n"
                                       for command, _, _ in cases))
@@ -60,6 +66,10 @@ with TemporaryDirectory() as directory:
             capture_output=True, timeout=30, check=True,
         )
         assert b"Halted " in result.stderr, result.stderr
-        assert result.stdout == expected, (image, result.stdout[:200], result.stdout[-250:])
+        if result.stdout != expected:
+            offset = next((i for i, pair in enumerate(zip(result.stdout, expected))
+                           if pair[0] != pair[1]), min(len(result.stdout), len(expected)))
+            raise AssertionError((image, offset, result.stdout[offset:offset + 160],
+                                  expected[offset:offset + 160]))
 
 print(f"POSIX strings passed {len(cases)} cases in each filesystem profile")

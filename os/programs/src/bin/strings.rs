@@ -6,6 +6,9 @@ extern crate alloc;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
+#[path = "common/display.rs"]
+#[allow(dead_code)]
+mod display;
 #[path = "strings/scan.rs"]
 mod scan;
 
@@ -14,7 +17,7 @@ use dcpu32_programs::{
     split::decimal,
     startup::Startup,
 };
-use dcpu32_user::{read, ENOMEM, EOVERFLOW};
+use dcpu32_user::{ffi::iswprint, read, ENOMEM, EOVERFLOW};
 use lines::BufferedOutput;
 use scan::{Error, Scanner};
 
@@ -66,12 +69,16 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let mut status = 0;
+    let decode = display::decode_from_environment(
+        |value, width| (width, iswprint(value) != 0),
+        (1, false),
+    );
     let mut output = BufferedOutput::new(1);
     let first = args.next().unwrap_or(b"-");
     for path in core::iter::once(first).chain(args) {
         let mut output_error = false;
         let result = input(path, |fd| {
-            scan(fd, minimum, |offset, bytes| {
+            scan(fd, minimum, &decode, |offset, bytes| {
                 let result = (|| {
                     if let (Some(base), Some(offset)) = (base, offset) {
                         output.append(format_offset(offset, base, &mut [0; 22]))?;
@@ -107,14 +114,22 @@ fn run(start: &Startup<'_>) -> i32 {
 fn scan(
     fd: i32,
     minimum: u64,
+    decode: &impl Fn(&[u8]) -> Option<(usize, bool)>,
     mut emit: impl FnMut(Option<u64>, &[u8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
     let mut scanner = Scanner::new(minimum);
-    let mut buffer = [0; 4096];
+    const BLOCK: usize = 4096;
+    let mut buffer = [0; BLOCK + 3];
+    let mut pending = 0;
     loop {
-        match read(fd, &mut buffer) {
+        match read(fd, &mut buffer[pending..pending + BLOCK]) {
             Ok(0) => return scanner.finish(&mut emit).map_err(errno),
-            Ok(count) => scanner.push(&buffer[..count], &mut emit).map_err(errno)?,
+            Ok(count) => {
+                let end = pending + count;
+                let consumed = scanner.push(&buffer[..end], decode, &mut emit).map_err(errno)?;
+                buffer.copy_within(consumed..end, 0);
+                pending = end - consumed;
+            }
             Err(error) => {
                 scanner.finish(&mut emit).map_err(errno)?;
                 return Err(error);
