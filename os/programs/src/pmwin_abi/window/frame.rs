@@ -2,7 +2,8 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateStdWindow, CreateWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
     RectL, Thread, WindowPos, FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, FS_BORDER, FS_DLGBORDER,
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
-    WM_ACTIVATE, WM_FOCUSCHANGE, WM_PAINT, WM_QUERYBORDERSIZE, WM_SETFOCUS, WM_SETSELECTION,
+    STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
+    WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
     WM_SETWINDOWPARAMS, WM_SIZE, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_win_user::Point;
@@ -60,15 +61,13 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             0
         }
         WM_SIZE if frame_flags(thread, hwnd).is_some() => {
-            position_controls(thread, hwnd, None);
+            reformat_frame(thread, hwnd);
             0
         }
+        WM_QUERYFRAMECTLCOUNT if thread.window_proc(hwnd).is_some() => STANDARD_FRAME_CONTROL_CAPACITY,
+        WM_FORMATFRAME if first != 0 && second != 0 => format_frame_message(thread, hwnd, first, second),
         WM_UPDATEFRAME => {
-            let Some(proc) = thread.window_proc(hwnd) else { return 0; };
-            let mut size = Point::default();
-            let queried = proc(thread, hwnd, WM_QUERYBORDERSIZE, core::ptr::from_mut(&mut size) as usize, 0);
-            let border = (queried != 0).then_some([size.x, size.y]);
-            if !position_controls(thread, hwnd, border) { return 0; }
+            if !reformat_frame(thread, hwnd) { return 0; }
             super::update_window(thread, hwnd);
             1
         }
@@ -155,18 +154,61 @@ pub(crate) unsafe extern "C" fn format_frame(
     }
     let frame = unsafe { frame.read() };
     let (positions, bounds) = layout(thread, hwnd, frame, None);
-    let mut count = 0;
-    for position in positions.into_iter().filter(|position| position.window != 0).take(usize::from(capacity)) {
-        unsafe { output.add(count).write(position); }
-        count += 1;
-    }
+    let count = unsafe { write_positions(positions, output, usize::from(capacity)) };
     if !client.is_null() {
         unsafe { client.write(bounds); }
     }
     count as i16
 }
 
-fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL, border: Option<[i32; 2]>) -> ([WindowPos; 8], RectL) {
+unsafe fn write_positions(
+    positions: [WindowPos; STANDARD_FRAME_CONTROL_CAPACITY], output: *mut WindowPos, capacity: usize,
+) -> usize {
+    let present = positions.into_iter().filter(|position| position.window != 0).take(capacity);
+    let mut count = 0;
+    for (index, position) in present.enumerate() {
+        unsafe { output.add(index).write(position); }
+        count += 1;
+    }
+    count
+}
+
+fn format_frame_message(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
+    if thread.window_proc(hwnd).is_none() { return 0; }
+    let client = window_from_id(thread, hwnd, FID_CLIENT);
+    if let Some(client_proc) = thread.window_proc(client) {
+        let count = client_proc(thread, client, WM_FORMATFRAME, first, second) as u16;
+        if count != 0 { return usize::from(count); }
+    }
+    let Some(proc) = thread.window_proc(hwnd) else { return 0; };
+    let mut size = Point::default();
+    let queried = proc(thread, hwnd, WM_QUERYBORDERSIZE, core::ptr::from_mut(&mut size) as usize, 0);
+    let border = (queried != 0).then_some([size.x, size.y]);
+    if thread.window_proc(hwnd).is_none() { return 0; }
+    let rect = unsafe { (second as *const RectL).read() };
+    let (positions, _) = layout(thread, hwnd, rect, border);
+    unsafe { write_positions(positions, first as *mut WindowPos, STANDARD_FRAME_CONTROL_CAPACITY) }
+}
+
+fn reformat_frame(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+    let Some(proc) = thread.window_proc(hwnd) else { return false; };
+    let capacity = usize::from(proc(thread, hwnd, WM_QUERYFRAMECTLCOUNT, 0, 0) as u16);
+    if capacity > WINDOW_CAPACITY { return false; }
+    let Some(frame) = thread.window_position(hwnd) else { return false; };
+    let Some(proc) = thread.window_proc(hwnd) else { return false; };
+    let slots = capacity.max(STANDARD_FRAME_CONTROL_CAPACITY);
+    let mut positions = super::alloc::vec::Vec::new();
+    if positions.try_reserve_exact(slots).is_err() { return false; }
+    positions.resize(slots, WindowPos::default());
+    let mut rect = RectL::new(0, 0, frame.width, frame.height);
+    let count = usize::from(proc(thread, hwnd, WM_FORMATFRAME, positions.as_mut_ptr() as usize,
+        core::ptr::from_mut(&mut rect) as usize) as u16);
+    count <= capacity && thread.window_proc(hwnd).is_some() && set_window_positions(thread, &positions[..count]) == 1
+}
+
+fn layout(
+    thread: &Thread<'_>, hwnd: u32, frame: RectL, border: Option<[i32; 2]>,
+) -> ([WindowPos; STANDARD_FRAME_CONTROL_CAPACITY], RectL) {
     let [system_menu, title, min_max, menu_bar, vertical_scroll, horizontal_scroll, content] =
         core::array::from_fn(|index| window_from_id(thread, hwnd, FID_SYSMENU + index as u16));
     let controls = FrameControls { system_menu, title, min_max, menu_bar, vertical_scroll, horizontal_scroll,
@@ -190,10 +232,10 @@ fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL, border: Option<[i32; 2]>
     controls.format(frame, border_window, metrics)
 }
 
-fn position_controls(thread: &mut Thread<'_>, hwnd: u32, border: Option<[i32; 2]>) -> bool {
+fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     let Some(frame) = thread.window_position(hwnd) else { return false; };
-    let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height), border);
-    let mut children = [WindowPos::default(); 8];
+    let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height), None);
+    let mut children = [WindowPos::default(); STANDARD_FRAME_CONTROL_CAPACITY];
     let mut count = 0;
     for position in positions.into_iter().filter(|position| position.window != 0) {
         children[count] = position;
@@ -409,7 +451,7 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
         if client == 0 { return rollback(thread); }
         client
     };
-    if !position_controls(thread, hwnd, None) || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1) {
+    if !position_controls(thread, hwnd) || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1) {
         return rollback(thread);
     }
     if !create.client.is_null() {

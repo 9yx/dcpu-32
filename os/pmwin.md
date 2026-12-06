@@ -50,6 +50,8 @@ WinCreateStdWindow creates a frame and an optional client window. It creates the
 
 WinFrameWndProc exposes the same procedure used by WC_FRAME. WM_UPDATEFRAME recalculates the placement of existing frame controls and the client after controls are added or removed, then updates pending paint. WM_QUERYBORDERSIZE writes the border dimensions to a POINTL in the current process.
 
+For native frame layout, WM_QUERYFRAMECTLCOUNT supplies capacity for the standard controls and WM_FORMATFRAME writes the actual SWP records, with the client last. The frame offers the client the opportunity to supply the layout. Resizing and WM_UPDATEFRAME apply the returned positions in one 9P batch. The output array and the input rectangle stay in the local window procedure call.
+
 WinCreateFrameControls creates the standard children of a window on the current thread using native FrameCreateData (FRAMECDATA). The children start with zero size. Repeated calls create additional children. WinCreateWindow for WC_FRAME accepts the same data and supplies the usual title, system menu, min/max box and sizing border when its control data is null. Loading application menu, icon and accelerator resources and control interaction remain open.
 
 WinMultWindowFromIDs returns the bottommost window for each ID and counts all matching immediate children, including duplicates. WinRegisterClass allows the size of each window's data to be specified. The graphics service stores it until the HWND is destroyed and checks byte-offset bounds for USHORT, ULONG and the WinSetWindowBits mask. QWS_ID changes the ID in the search tree. QWL_STYLE is tied to window visibility. QWL_HMQ is readable. Reassigning the queue via QWL_HMQ is still open.

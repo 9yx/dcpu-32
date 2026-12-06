@@ -66,7 +66,8 @@ static REGISTERED_DESTROY_TRACE: AtomicU32 = AtomicU32::new(0);
 static BROADCAST_COUNT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message == 0x0490 { 42 } else { window_proc(thread, hwnd, message, first, second) }
+    if matches!(message, 0x0490 | dcpu32_win_user::pmwin::WM_FORMATFRAME) { 42 }
+    else { window_proc(thread, hwnd, message, first, second) }
 }
 
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
@@ -1028,6 +1029,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         || subclass(0, Some(replacement_proc)).is_some()
         || subclass(remote, None).is_some()
         || send(&mut thread, remote, 0x0490, 0, 0) != 42
+        || send(&mut thread, remote, dcpu32_win_user::pmwin::WM_FORMATFRAME as u16, 1, 1) != 0
         || send(&mut thread, local, 0x0490, 0, 0) != 0
         || subclass(remote, original).map(|proc| proc as usize) != Some(replacement_proc as WindowProc as usize)
         || send(&mut thread, remote, 0x0490, 0, 0) != 0
@@ -1340,6 +1342,7 @@ fn check_standard_window(
         return Err(line!());
     }
     check_frame_update(entry, thread, frame, client, horizontal)?;
+    check_frame_layout_messages(entry, thread, frame, client)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1402,6 +1405,58 @@ fn check_frame_update(
         || (bounds.x, bounds.y, bounds.width, bounds.height) != (3, 3, 58, 15)
         || query(thread, client, Some(&mut bounds)) != 1
         || (bounds.x, bounds.y, bounds.width, bounds.height) != (4, 18, 56, 63)
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+extern "C" fn client_layout(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    if message == dcpu32_win_user::pmwin::WM_FORMATFRAME {
+        unsafe {
+            (first as *mut WindowPos).write(WindowPos {
+                x: 7, y: 8, width: 41, height: 42, window: hwnd,
+                flags: SWP_MOVE | SWP_SIZE | SWP_NOADJUST, ..WindowPos::default()
+            });
+        }
+        return 1;
+    }
+    window_proc(thread, hwnd, message, first, second)
+}
+
+#[inline(never)]
+fn check_frame_layout_messages(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, frame: u32, client: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{STANDARD_FRAME_CONTROL_CAPACITY, WM_FORMATFRAME, WM_QUERYFRAMECTLCOUNT};
+
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let capacity = send(thread, frame, WM_QUERYFRAMECTLCOUNT as u16, 0, 0);
+    if capacity != STANDARD_FRAME_CONTROL_CAPACITY { return Err(line!()); }
+
+    let sentinel = WindowPos { window: u32::MAX, ..WindowPos::default() };
+    let mut positions = [sentinel; STANDARD_FRAME_CONTROL_CAPACITY + 1];
+    let mut rect = RectL::new(10, 20, 90, 120);
+    let count = send(thread, frame, WM_FORMATFRAME as u16, positions.as_mut_ptr() as usize,
+        core::ptr::from_mut(&mut rect) as usize);
+    if count != 5 || positions[count..].iter().any(|&position| position != sentinel)
+        || (positions[4].window, positions[4].x, positions[4].y) != (client, 14, 38)
+        || (positions[4].width, positions[4].height) != (56, 63) || rect != RectL::new(10, 20, 90, 120)
+    {
+        return Err(line!());
+    }
+    let Some(previous) = subclass(client, Some(client_layout)) else { return Err(line!()); };
+    let mut position = WindowPos::default();
+    if set(thread, &WindowPos { flags: SWP_SIZE | SWP_NOADJUST, width: 90, height: 110, window: frame,
+        ..WindowPos::default() }) != 1
+        || query(thread, client, Some(&mut position)) != 1
+        || (position.x, position.y, position.width, position.height) != (7, 8, 41, 42)
+        || subclass(client, Some(previous)).is_none()
     {
         return Err(line!());
     }

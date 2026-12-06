@@ -8,6 +8,7 @@ pub const FS_SIZEBORDER: u32 = 0x0800;
 pub const FID_SIZEBORDER: u16 = 0x8001;
 pub const FID_SYSMENU: u16 = 0x8002;
 pub const FID_CLIENT: u16 = 0x8008;
+pub const STANDARD_FRAME_CONTROL_CAPACITY: usize = (FID_CLIENT - FID_SIZEBORDER + 1) as usize;
 
 /// Native parameters for WinCreateStdWindow.
 #[repr(C)]
@@ -59,7 +60,7 @@ impl FrameControls {
     /// standard controls in placement order and the full client rectangle.
     pub fn format(
         self, outer: RectL, size_border: u32, metrics: FrameMetrics,
-    ) -> ([WindowPos; 8], RectL) {
+    ) -> ([WindowPos; STANDARD_FRAME_CONTROL_CAPACITY], RectL) {
         let [x, y] = metrics.border.map(|value| value.max(0));
         let RectL { left, bottom, right, top } = outer;
         let left = left.saturating_add(x);

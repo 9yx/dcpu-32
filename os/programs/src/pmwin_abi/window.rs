@@ -1914,12 +1914,15 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
     u32::from(release_window(thread, hwnd, true))
 }
 
+pub(super) fn local_frame_message(id: u32) -> bool {
+    use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE};
+    matches!(id, WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE)
+}
+
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
-    if matches!(message.id, dcpu32_win_user::pmwin::WM_CALCFRAMERECT | dcpu32_win_user::pmwin::WM_QUERYBORDERSIZE) {
-        return 0;
-    }
+    if local_frame_message(message.id) { return 0; }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

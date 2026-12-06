@@ -7,7 +7,7 @@ pub use rect::RectL;
 mod frame;
 pub use frame::{
     CreateStdWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
-    FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU,
+    FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, STANDARD_FRAME_CONTROL_CAPACITY,
     FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, FS_SIZEBORDER, WC_FRAME,
 };
 mod window;
