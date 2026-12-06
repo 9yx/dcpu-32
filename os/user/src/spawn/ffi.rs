@@ -2,7 +2,7 @@
 use super::{spawn, validate_flags, Attributes, FileActions, DEFAULT_PATH};
 use crate::{
     ffi::{bounded_string, caller_path, encode_c_arguments},
-    process::{SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR},
+    process::{SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_SPORADIC},
     signal::SigSet,
     EINVAL, ENAMETOOLONG, PATH_MAX,
 };
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn posix_spawnattr_getschedpolicy(attrs: *const Attributes
 /// The attribute object is initialized and writable.
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_setschedpolicy(attrs: *mut Attributes, policy: c_int) -> c_int {
-    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR) { return EINVAL as c_int; }
+    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR | SCHED_SPORADIC) { return EINVAL as c_int; }
     unsafe { (*attrs).sched_policy = policy };
     0
 }
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn posix_spawnattr_getschedparam(attrs: *const Attributes,
 /// The attribute object is initialized and writable. The parameters are readable.
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_setschedparam(attrs: *mut Attributes, param: *const SchedParam) -> c_int {
-    let param = unsafe { param.read() };
+    let param = unsafe { SchedParam::read_for_policy(param, (*attrs).sched_policy) };
     if !(0..=SCHED_RT_MAX).contains(&param.sched_priority) { return EINVAL as c_int; }
     unsafe { (*attrs).sched_param = param };
     0
@@ -216,5 +216,5 @@ macro_rules! spawn_entry {
 spawn_entry!(posix_spawn, false);
 spawn_entry!(posix_spawnp, true);
 
-const _: () = assert!(core::mem::size_of::<Attributes>() == 24);
+const _: () = assert!(core::mem::size_of::<Attributes>() == 72 && core::mem::align_of::<Attributes>() == 8);
 const _: () = assert!(core::mem::size_of::<FileActions>() == 4872);

@@ -132,18 +132,80 @@ pub fn snapshot(output: &mut [ProcessStatus]) -> Result<usize, u32> {
     snapshot_inner(output, SNAPSHOT_WITH_GROUPS, RECORD_BYTES)
 }
 
-pub use dcpu32_os_abi::process::{SCHED_FIFO, SCHED_OTHER, SCHED_RR};
+pub use dcpu32_os_abi::process::{SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_SPORADIC};
+use crate::stat::Timespec;
+#[cfg(target_arch = "dcpu32")]
+use dcpu32_os_abi::process::SporadicParams;
 
 /// POSIX scheduling parameters for processes and threads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct SchedParam {
     pub sched_priority: i32,
+    pub sched_ss_low_priority: i32,
+    pub sched_ss_repl_period: Timespec,
+    pub sched_ss_init_budget: Timespec,
+    pub sched_ss_max_repl: i32,
 }
 
 #[cfg(target_arch = "dcpu32")]
-pub(crate) fn scheduling_info(id: u32, op: u32, policy: i32, priority: i32) -> Result<[u32; 4], u32> {
-    let reply = crate::transport::invoke(dcpu32_os_abi::process::SCHEDULING_INFO, id, [op, policy as u32, priority as u32, 0]);
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<SchedParam>() == 48 && align_of::<SchedParam>() == 8);
+    assert!(offset_of!(SchedParam, sched_ss_low_priority) == 4);
+    assert!(offset_of!(SchedParam, sched_ss_repl_period) == 8);
+    assert!(offset_of!(SchedParam, sched_ss_init_budget) == 24);
+    assert!(offset_of!(SchedParam, sched_ss_max_repl) == 40);
+};
+
+impl SchedParam {
+    pub fn with_priority(sched_priority: i32) -> Self {
+        Self { sched_priority, ..Self::default() }
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) unsafe fn read_for_policy(param: *const Self, policy: i32) -> Self {
+        // FIFO and RR callers may initialize only sched_priority. Even for
+        // sporadic, the reserved words of C's timespec may be uninitialized.
+        use core::ptr::addr_of;
+        let mut result = Self::with_priority(unsafe { addr_of!((*param).sched_priority).read() });
+        if policy == SCHED_SPORADIC {
+            unsafe {
+                result.sched_ss_low_priority = addr_of!((*param).sched_ss_low_priority).read();
+                result.sched_ss_repl_period = Timespec::new(
+                    addr_of!((*param).sched_ss_repl_period.tv_sec).read(),
+                    addr_of!((*param).sched_ss_repl_period.tv_nsec).read(),
+                );
+                result.sched_ss_init_budget = Timespec::new(
+                    addr_of!((*param).sched_ss_init_budget.tv_sec).read(),
+                    addr_of!((*param).sched_ss_init_budget.tv_nsec).read(),
+                );
+                result.sched_ss_max_repl = addr_of!((*param).sched_ss_max_repl).read();
+            }
+        }
+        result
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    fn sporadic_wire(self) -> Result<SporadicParams, u32> {
+        use crate::{time::to_micros, EINVAL};
+        let period = self.sched_ss_repl_period;
+        let budget = self.sched_ss_init_budget;
+        if (budget.tv_sec, budget.tv_nsec) > (period.tv_sec, period.tv_nsec) {
+            return Err(EINVAL);
+        }
+        Ok(SporadicParams {
+            low_priority: u32::try_from(self.sched_ss_low_priority).map_err(|_| EINVAL)?,
+            max_replenishments: u32::try_from(self.sched_ss_max_repl).map_err(|_| EINVAL)?,
+            budget_us: to_micros(budget, true).map_err(|_| EINVAL)?,
+            period_us: to_micros(period, true).map_err(|_| EINVAL)?,
+        })
+    }
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn scheduling_info(id: u32, op: u32, policy: i32, priority: i32, address: u32) -> Result<[u32; 4], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::process::SCHEDULING_INFO, id, [op, policy as u32, priority as u32, address]);
     match (reply.status, reply.words[0]) {
         (0, _) => Ok(reply.words),
         (_, 0) => Err(crate::ENOSYS),
@@ -154,26 +216,56 @@ pub(crate) fn scheduling_info(id: u32, op: u32, policy: i32, priority: i32) -> R
 #[cfg(target_arch = "dcpu32")]
 pub(crate) fn process_scheduling(pid: i32) -> Result<[u32; 4], u32> {
     if pid < 0 { return Err(crate::ESRCH); }
-    scheduling_info(pid as u32, dcpu32_os_abi::process::SCHED_PROCESS_GET, SCHED_OTHER, 0)
+    scheduling_info(pid as u32, dcpu32_os_abi::process::SCHED_PROCESS_GET, SCHED_OTHER, 0, 0)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn scheduling_parameters(id: u32, op: u32) -> Result<(i32, SchedParam), u32> {
+    let mut buffer = [0; SporadicParams::BYTES];
+    let words = scheduling_info(id, op, SCHED_OTHER, 0, buffer.as_mut_ptr() as u32)?;
+    let policy = words[0] as i32;
+    let mut params = SchedParam::with_priority(words[1] as i32);
+    if policy == SCHED_SPORADIC {
+        let wire = SporadicParams::decode(&buffer);
+        params.sched_ss_low_priority = wire.low_priority as i32;
+        params.sched_ss_max_repl = wire.max_replenishments as i32;
+        params.sched_ss_repl_period = crate::time::from_micros(wire.period_us);
+        params.sched_ss_init_budget = crate::time::from_micros(wire.budget_us);
+    }
+    Ok((policy, params))
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn set_scheduling_parameters(id: u32, op: u32, policy: i32, param: SchedParam) -> Result<i32, u32> {
+    let record = if policy == SCHED_SPORADIC { Some(param.sporadic_wire()?.encode()) } else { None };
+    let address = record.as_ref().map_or(0, |bytes| bytes.as_ptr() as u32);
+    scheduling_info(id, op, policy, param.sched_priority, address).map(|words| words[0] as i32)
 }
 
 /// Query the policy and parameters of a process. Zero selects the calling process.
 #[cfg(target_arch = "dcpu32")]
 pub fn scheduling(pid: i32) -> Result<(i32, SchedParam), u32> {
-    let words = process_scheduling(pid)?;
-    Ok((words[0] as i32, SchedParam { sched_priority: words[1] as i32 }))
+    if pid < 0 { return Err(crate::ESRCH); }
+    scheduling_parameters(pid as u32, dcpu32_os_abi::process::SCHED_PROCESS_GET)
 }
 
 /// Change the parameters and optionally the policy, returning the previous policy.
 #[cfg(target_arch = "dcpu32")]
 pub fn set_scheduling(pid: i32, policy: Option<i32>, param: SchedParam) -> Result<i32, u32> {
+    set_scheduling_with(pid, policy, |_| param)
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn set_scheduling_with(
+    pid: i32, policy: Option<i32>, params: impl FnOnce(i32) -> SchedParam,
+) -> Result<i32, u32> {
     use dcpu32_os_abi::process::{SCHED_PROCESS_PRIORITY, SCHED_PROCESS_SET};
     if pid < 0 { return Err(crate::ESRCH); }
     let (op, policy) = match policy {
         Some(policy) => (SCHED_PROCESS_SET, policy),
-        None => (SCHED_PROCESS_PRIORITY, 0),
+        None => (SCHED_PROCESS_PRIORITY, process_scheduling(pid)?[0] as i32),
     };
-    scheduling_info(pid as u32, op, policy, param.sched_priority).map(|words| words[0] as i32)
+    set_scheduling_parameters(pid as u32, op, policy, params(policy))
 }
 
 /// Give the next runnable task a turn without arming a timer.

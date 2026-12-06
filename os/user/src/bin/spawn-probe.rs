@@ -5,7 +5,7 @@ use core::{ffi::CStr, panic::PanicInfo, ptr};
 use dcpu32_guest::{Args, StartBlock};
 use dcpu32_user::{
     self as os,
-    process::{self, SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR},
+    process::{self, SchedParam, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_SPORADIC},
     resource::{getrlimit, setrlimit, Rlimit, RLIMIT_NOFILE},
     signal::{sigaction, signal_bit, sigprocmask, SigAction, SIGUSR1, SIGUSR2, SIG_SETMASK},
     spawn::{
@@ -58,6 +58,9 @@ unsafe extern "C" fn _start(block: *const StartBlock) -> ! {
             Some(b"inherited fifo") => expect_schedule(SCHED_FIFO, 7),
             Some(b"changed priority") => expect_schedule(SCHED_FIFO, 11),
             Some(b"explicit rr") => expect_schedule(SCHED_RR, 15),
+            Some(b"explicit sporadic") => {
+                assert_eq!(process::scheduling(0), Ok((SCHED_SPORADIC, sporadic_params())));
+            }
             Some(b"descriptor actions") => {
                 assert_eq!(os::getcwd(&mut [0; 16]).unwrap(), b"/");
                 assert_eq!(os::fcntl(19, F_GETFD, 0), Err(EBADF));
@@ -176,11 +179,11 @@ fn descriptor_actions() {
 }
 
 fn expect_schedule(policy: i32, priority: i32) {
-    assert_eq!(process::scheduling(0), Ok((policy, SchedParam { sched_priority: priority })));
+    assert_eq!(process::scheduling(0), Ok((policy, SchedParam::with_priority(priority))));
 }
 
 fn scheduling_spawn() {
-    let params = |sched_priority| SchedParam { sched_priority };
+    let params = SchedParam::with_priority;
     let mut attrs = Attributes {
         flags: POSIX_SPAWN_SETSCHEDULER,
         sched_policy: SCHED_RR,
@@ -207,7 +210,80 @@ fn scheduling_spawn() {
     check_status(posix_spawn(EXE, None, Some(&attrs), explicit, ENV).unwrap(), 0);
     expect_schedule(SCHED_FIFO, 7);
     assert_eq!(process::set_scheduling(0, Some(SCHED_OTHER), params(0)), Ok(SCHED_FIFO));
+    sporadic_c_api();
     os::seteuid(1001).unwrap();
+}
+
+fn sporadic_params() -> SchedParam {
+    use os::stat::Timespec;
+    SchedParam {
+        sched_priority: 10,
+        sched_ss_low_priority: 2,
+        sched_ss_repl_period: Timespec::new(0, 20_000_000),
+        sched_ss_init_budget: Timespec::new(0, 2_000_000),
+        sched_ss_max_repl: 2,
+    }
+}
+
+fn sporadic_c_api() {
+    extern "C" {
+        fn sched_get_priority_min(policy: i32) -> i32;
+        fn sched_get_priority_max(policy: i32) -> i32;
+        fn sched_getparam(pid: i32, params: *mut SchedParam) -> i32;
+        fn sched_setparam(pid: i32, params: *const SchedParam) -> i32;
+        fn sched_setscheduler(pid: i32, policy: i32, params: *const SchedParam) -> i32;
+        fn pthread_getschedparam(thread: u32, policy: *mut i32, params: *mut SchedParam) -> i32;
+        fn pthread_setschedparam(thread: u32, policy: i32, params: *const SchedParam) -> i32;
+        fn pthread_setschedprio(thread: u32, priority: i32) -> i32;
+    }
+
+    let params = sporadic_params();
+    let mut actual = SchedParam::default();
+    let mut policy = -1;
+    let mut attrs = core::mem::MaybeUninit::uninit();
+    unsafe {
+        // Existing FIFO callers may leave every new field uninitialized.
+        let mut fifo = core::mem::MaybeUninit::<SchedParam>::uninit();
+        core::ptr::addr_of_mut!((*fifo.as_mut_ptr()).sched_priority).write(7);
+        assert_eq!(sched_setscheduler(0, SCHED_FIFO, fifo.as_ptr()), SCHED_OTHER);
+        assert_eq!(sched_getparam(0, &mut actual), 0);
+        assert_eq!(actual, SchedParam::with_priority(7));
+
+        assert_eq!(sched_get_priority_min(SCHED_SPORADIC), 1);
+        assert_eq!(sched_get_priority_max(SCHED_SPORADIC), 32);
+        assert_eq!(sched_setscheduler(0, SCHED_SPORADIC, &params), SCHED_FIFO);
+        assert_eq!(sched_getparam(0, &mut actual), 0);
+        assert_eq!(actual, params);
+        let mut changed = params;
+        changed.sched_ss_max_repl = 3;
+        assert_eq!(sched_setparam(0, &changed), 0);
+        let thread = os::ffi::pthread_self();
+        assert_eq!(pthread_getschedparam(thread, &mut policy, &mut actual), 0);
+        assert_eq!((policy, actual), (SCHED_SPORADIC, changed));
+        assert_eq!(pthread_setschedprio(thread, 11), 0);
+        changed.sched_priority = 11;
+        assert_eq!(pthread_getschedparam(thread, &mut policy, &mut actual), 0);
+        assert_eq!(actual, changed);
+        assert_eq!(pthread_setschedparam(thread, SCHED_OTHER, &SchedParam::default()), 0);
+        assert_eq!(pthread_setschedparam(thread, SCHED_SPORADIC, &params), 0);
+        assert_eq!(pthread_getschedparam(thread, &mut policy, &mut actual), 0);
+        assert_eq!((policy, actual), (SCHED_SPORADIC, params));
+        assert_eq!(sched_setscheduler(0, SCHED_OTHER, &SchedParam::default()), SCHED_SPORADIC);
+
+        assert_eq!(ffi::posix_spawnattr_init(attrs.as_mut_ptr()), 0);
+        assert_eq!(ffi::posix_spawnattr_setschedpolicy(attrs.as_mut_ptr(), SCHED_SPORADIC), 0);
+        assert_eq!(ffi::posix_spawnattr_setschedparam(attrs.as_mut_ptr(), &params), 0);
+        assert_eq!(ffi::posix_spawnattr_getschedparam(attrs.as_ptr(), &mut actual), 0);
+        assert_eq!(actual, params);
+        assert_eq!(ffi::posix_spawnattr_setflags(attrs.as_mut_ptr(), POSIX_SPAWN_SETSCHEDULER as i16), 0);
+        let argv = [c"spawn-probe".as_ptr(), c"explicit sporadic".as_ptr(), ptr::null()];
+        let envp = [c"PATH=/unusable".as_ptr(), ptr::null()];
+        let mut child = 0;
+        assert_eq!(ffi::posix_spawn(&mut child, c"/bin/spawn-probe".as_ptr(), ptr::null(),
+                   attrs.as_ptr(), argv.as_ptr(), envp.as_ptr()), 0);
+        check_status(child, 0);
+        assert_eq!(ffi::posix_spawnattr_destroy(attrs.as_mut_ptr()), 0);
+    }
 }
 
 unsafe fn c_spawn() {
@@ -223,7 +299,7 @@ unsafe fn c_spawn() {
         assert_eq!(ffi::posix_spawnattr_init(attrs.as_mut_ptr()), 0);
         assert_eq!(ffi::posix_spawn_file_actions_addchdir(actions.as_mut_ptr(), c"/tmp".as_ptr()), 0);
         let mut policy = -1;
-        let mut param = SchedParam { sched_priority: -1 };
+        let mut param = SchedParam::with_priority(-1);
         assert_eq!(ffi::posix_spawnattr_setschedpolicy(attrs.as_mut_ptr(), -1), EINVAL as i32);
         assert_eq!(ffi::posix_spawnattr_setschedpolicy(attrs.as_mut_ptr(), SCHED_OTHER), 0);
         assert_eq!(ffi::posix_spawnattr_getschedpolicy(attrs.as_ptr(), &mut policy), 0);

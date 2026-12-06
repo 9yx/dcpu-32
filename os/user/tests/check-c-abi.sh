@@ -602,8 +602,15 @@ int check_named_memory(void) {
     int fd = shm_open("/header-check", O_CREAT | O_RDWR, 0600);
     return fd >= 0 && close(fd) == 0 && shm_unlink("/header-check") == 0;
 }
-_Static_assert(sizeof(posix_spawnattr_t) == 24 && sizeof(posix_spawn_file_actions_t) == 4872 &&
-               _Alignof(posix_spawnattr_t) == 4 && _Alignof(posix_spawn_file_actions_t) == 4,
+_Static_assert(SCHED_SPORADIC == 3 && sizeof(struct sched_param) == 48 &&
+               _Alignof(struct sched_param) == 8 &&
+               __builtin_offsetof(struct sched_param, sched_ss_low_priority) == 4 &&
+               __builtin_offsetof(struct sched_param, sched_ss_repl_period) == 8 &&
+               __builtin_offsetof(struct sched_param, sched_ss_init_budget) == 24 &&
+               __builtin_offsetof(struct sched_param, sched_ss_max_repl) == 40,
+               "scheduling ABI");
+_Static_assert(sizeof(posix_spawnattr_t) == 72 && sizeof(posix_spawn_file_actions_t) == 4872 &&
+               _Alignof(posix_spawnattr_t) == 8 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
 int check_termination(void (*cleanup)(void)) {
     if (atexit(cleanup)) _Exit(EXIT_FAILURE);

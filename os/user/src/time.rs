@@ -365,6 +365,6 @@ fn words_to_micros(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-fn from_micros(value: u64) -> Timespec {
+pub(crate) fn from_micros(value: u64) -> Timespec {
     Timespec::new((value / 1_000_000) as i64, ((value % 1_000_000) * 1000) as i32)
 }

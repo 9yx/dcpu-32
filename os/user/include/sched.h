@@ -5,11 +5,16 @@
 
 struct sched_param {
     int sched_priority;
-};
+    int sched_ss_low_priority;
+    struct timespec sched_ss_repl_period;
+    struct timespec sched_ss_init_budget;
+    int sched_ss_max_repl;
+} __attribute__((__aligned__(8)));
 
 #define SCHED_OTHER 0
 #define SCHED_FIFO 1
 #define SCHED_RR 2
+#define SCHED_SPORADIC 3
 
 #ifdef __cplusplus
 extern "C" {

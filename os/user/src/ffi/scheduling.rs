@@ -1,9 +1,13 @@
 //! POSIX scheduling over the microkernel.
 use super::{pid_result, PthreadAttr};
-use crate::{process::{process_scheduling, scheduling_info, set_scheduling, SchedParam}, stat::Timespec, EINVAL, EOPNOTSUPP};
+use crate::{
+    process::{process_scheduling, scheduling, scheduling_info, scheduling_parameters,
+              set_scheduling_parameters, set_scheduling_with, SchedParam},
+    stat::Timespec, EINVAL, EOPNOTSUPP,
+};
 use core::ffi::c_int;
 use dcpu32_os_abi::process::{
-    SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX,
+    SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC,
     SCHED_THREAD_GET, SCHED_THREAD_PRIORITY, SCHED_THREAD_SET, START_SCHEDULING_SHIFT,
 };
 
@@ -51,12 +55,12 @@ pub(super) fn start_flags(attr: &PthreadAttr) -> Result<u32, u32> {
 
 #[no_mangle]
 pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
-    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR => Ok(1), _ => Err(EINVAL) })
+    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR | SCHED_SPORADIC => Ok(1), _ => Err(EINVAL) })
 }
 
 #[no_mangle]
 pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
-    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR => Ok(SCHED_RT_MAX), _ => Err(EINVAL) })
+    pid_result(match policy { SCHED_OTHER => Ok(0), SCHED_FIFO | SCHED_RR | SCHED_SPORADIC => Ok(SCHED_RT_MAX), _ => Err(EINVAL) })
 }
 
 #[no_mangle]
@@ -67,8 +71,8 @@ pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn sched_getparam(pid: c_int, param: *mut SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    pid_result(process_scheduling(pid).map(|words| {
-        unsafe { param.write(SchedParam { sched_priority: words[1] as c_int }) };
+    pid_result(scheduling(pid).map(|(_, params)| {
+        unsafe { param.write(params) };
         0
     }))
 }
@@ -85,23 +89,27 @@ pub unsafe extern "C" fn sched_rr_get_interval(pid: c_int, interval: *mut Timesp
 #[no_mangle]
 pub unsafe extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    pid_result(set_scheduling(pid, Some(policy), unsafe { param.read() }))
+    pid_result(set_scheduling_with(pid, Some(policy), |policy| unsafe {
+        SchedParam::read_for_policy(param, policy)
+    }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sched_setparam(pid: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return pid_result(Err(EINVAL)); }
-    pid_result(set_scheduling(pid, None, unsafe { param.read() }).map(|_| 0))
+    pid_result(set_scheduling_with(pid, None, |policy| unsafe {
+        SchedParam::read_for_policy(param, policy)
+    }).map(|_| 0))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getschedparam(thread: u32, policy: *mut c_int, param: *mut SchedParam) -> c_int {
     if policy.is_null() || param.is_null() { return EINVAL as c_int; }
-    match scheduling_info(thread, SCHED_THREAD_GET, SCHED_OTHER, 0) {
-        Ok(words) => {
+    match scheduling_parameters(thread, SCHED_THREAD_GET) {
+        Ok((current, params)) => {
             unsafe {
-                policy.write(words[0] as c_int);
-                param.write(SchedParam { sched_priority: words[1] as c_int });
+                policy.write(current);
+                param.write(params);
             }
             0
         }
@@ -112,13 +120,14 @@ pub unsafe extern "C" fn pthread_getschedparam(thread: u32, policy: *mut c_int, 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setschedparam(thread: u32, policy: c_int, param: *const SchedParam) -> c_int {
     if param.is_null() { return EINVAL as c_int; }
-    let result = scheduling_info(thread, SCHED_THREAD_SET, policy, unsafe { (*param).sched_priority });
+    let params = unsafe { SchedParam::read_for_policy(param, policy) };
+    let result = set_scheduling_parameters(thread, SCHED_THREAD_SET, policy, params);
     result.err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_setschedprio(thread: u32, priority: c_int) -> c_int {
-    scheduling_info(thread, SCHED_THREAD_PRIORITY, 0, priority).err().unwrap_or(0) as c_int
+    scheduling_info(thread, SCHED_THREAD_PRIORITY, 0, priority, 0).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
@@ -142,7 +151,7 @@ pub unsafe extern "C" fn pthread_attr_setinheritsched(attr: *mut PthreadAttr, in
 pub unsafe extern "C" fn pthread_attr_getschedparam(attr: *const PthreadAttr, param: *mut SchedParam) -> c_int {
     let attr = unsafe { &*attr };
     saved_attributes(attr).map(|()| {
-        unsafe { param.write(SchedParam { sched_priority: priority(attr) }) };
+        unsafe { param.write(SchedParam::with_priority(priority(attr))) };
     }).err().unwrap_or(0) as c_int
 }
 

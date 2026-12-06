@@ -7,7 +7,7 @@
 
 /* Storage for initialized objects. Use the functions below to access it. */
 typedef struct { unsigned int _storage[1218]; } posix_spawn_file_actions_t;
-typedef struct { unsigned int _storage[6]; } posix_spawnattr_t;
+typedef struct { unsigned int _storage[18]; } __attribute__((__aligned__(8))) posix_spawnattr_t;
 
 #define POSIX_SPAWN_RESETIDS 1
 #define POSIX_SPAWN_SETPGROUP 2

@@ -128,12 +128,12 @@ fn shared_waits() {
     let [monotonic, interrupted, realtime] = children;
     kill(interrupted, SIGUSR1).unwrap();
     assert_eq!(waitpid(interrupted, 0), Ok((interrupted, 0)));
-    assert_eq!(set_scheduling(monotonic, Some(SCHED_RR), SchedParam { sched_priority: 5 }), Ok(SCHED_OTHER));
-    assert_eq!(set_scheduling(realtime, Some(SCHED_FIFO), SchedParam { sched_priority: 10 }), Ok(SCHED_OTHER));
-    assert_eq!(set_scheduling(0, Some(SCHED_FIFO), SchedParam { sched_priority: 15 }), Ok(SCHED_OTHER));
+    assert_eq!(set_scheduling(monotonic, Some(SCHED_RR), SchedParam::with_priority(5)), Ok(SCHED_OTHER));
+    assert_eq!(set_scheduling(realtime, Some(SCHED_FIFO), SchedParam::with_priority(10)), Ok(SCHED_OTHER));
+    assert_eq!(set_scheduling(0, Some(SCHED_FIFO), SchedParam::with_priority(15)), Ok(SCHED_OTHER));
     sem.post().unwrap();
     let stolen = sem.try_wait();
-    set_scheduling(0, Some(SCHED_OTHER), SchedParam { sched_priority: 0 }).unwrap();
+    set_scheduling(0, Some(SCHED_OTHER), SchedParam::with_priority(0)).unwrap();
     if stolen.is_ok() {
         // Let both children exit so a regression reports failure without leaving a blocked child.
         let _ = write(2, b"sem_trywait took a posted waiter token\n");
