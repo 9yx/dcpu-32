@@ -15,9 +15,15 @@ emulator, binaries, *images = sys.argv[1:]
 bins = Path(binaries)
 checks = br"""cat /words | xargs -n2 /bin/printf '<%s>\n'
 xargs -0 /bin/printf '[%s]\n' </nul
+xargs -0 -L 2 /batch </nul
 find /names -type f -print0 | xargs -0 /bin/printf 'file=<%s>\n'
 xargs -E END </stop
-xargs -L 1 </lines
+xargs -L 1 /bin/printf '<%s>\n' </lines
+LC_ALL=C.UTF-8 xargs -n1 /bin/printf '<%s>\n' </localized-words
+LC_ALL=C LC_CTYPE=C.UTF-8 xargs -n1 /bin/printf '<%s>\n' </localized-words
+LC_ALL=C.UTF-8 xargs -L 2 /bin/echo item </localized-lines
+LC_ALL=C.UTF-8 xargs -I '{}' /bin/printf '<%s>\n' '{}' </localized-insert
+LC_ALL=C.UTF-8 xargs /bin/printf '<%s>\n' </boundary
 xargs -I '{}' /bin/printf '%s\n' 'prefix={}!' </replace
 xargs -s 15 echo </sized
 xargs -xs 15 echo </sized
@@ -37,7 +43,7 @@ xargs </unmatched
 printf 'quoting=%s\n' "$?"
 xargs /batch </big
 """
-expected_prefix = b"""$ . /checks
+expected_prefix = """$ . /checks
 <one>
 <two words>
 <escaped space>
@@ -45,11 +51,24 @@ expected_prefix = b"""$ . /checks
 [space name]
 [quo'te]
 []
+batch=2
+batch=1
 file=</names/a b>
 file=</names/quo'te>
 first
-one two three
-four
+<one twothree>
+<four>
+<a>
+<b>
+<c\u2003d>
+<e\u2003f>
+<a\u2003b>
+<c\u2003d>
+<e\u2003f>
+item ab c\u2003
+item d\u2003
+<x\u2003y\u2003>
+<edge>
 prefix=two words!
 prefix=third line!
 12345
@@ -69,7 +88,7 @@ xargs: /blocked: cannot execute
 blocked=126
 xargs: unmatched quote
 quoting=1
-"""
+""".encode()
 prompt = br"""xargs -p -n1 echo </answers
 printf 'prompt=%s\n' "$?"
 """
@@ -149,7 +168,11 @@ with TemporaryDirectory() as temporary:
             ("yes-locale", 'LC_MESSAGES\nyesexpr "^да!$"\nnoexpr "^нет$"\nEND LC_MESSAGES\n'.encode()),
             ("words", b"one 'two words' escaped\\ space ''\n"),
             ("nul", b"space name\0quo'te\0\0"), ("names/a b", b""), ("names/quo'te", b""),
-            ("stop", b"first 'END' ignored\n"), ("lines", b"one two \n\nthree\nfour\n"),
+            ("stop", b"first 'END' ignored\n"), ("lines", b"one two \t\n\nthree\nfour\n"),
+            ("localized-words", "a\u2003b 'c\u2003d' e\\\u2003f\n".encode()),
+            ("localized-lines", "a\u2003\n\nb\nc\\\u2003\nd'\u2003'\n".encode()),
+            ("localized-insert", "\u2003x\u2003y\u2003\n".encode()),
+            ("boundary", b" " * 4095 + "\u2003edge\n".encode()),
             ("replace", b"  two words\n 'third line'\n"), ("empty", b""),
             ("codes", b"127 0\n"), ("fatal", b"255 0\n"), ("unmatched", b"'never closed\n"),
             ("sized", b"12345 67890\n"), ("big", (b"X" * 100 + b"\n") * 80),

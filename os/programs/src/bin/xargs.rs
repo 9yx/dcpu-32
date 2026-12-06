@@ -14,9 +14,10 @@ use dcpu32_programs::{
 use dcpu32_user::{
     EINTR, ENOENT, ENOTDIR, O_CLOEXEC, O_RDONLY,
     allocator::Allocator, close, config::{SC_ARG_MAX, sysconf}, dup2, execvp_iter,
-    exit, fork, open, pipe2, signal::{SIGCHLD, SigAction, sigaction}, waitpid,
+    exit, ffi::{__dcpu_mb_cur_max, locale_regex_case, select_environment_ctype},
+    fork, open, pipe2, signal::{SIGCHLD, SigAction, sigaction}, waitpid,
 };
-use input::{Input, Token};
+use input::{Input, Mode};
 
 dcpu32_programs::entry!(run);
 
@@ -114,6 +115,9 @@ fn run(start: &Startup<'_>) -> i32 {
             Err(_) => return i32::from(failure(b"", b"cannot compile affirmative response pattern")),
         }
     } else {
+        if !options.nul {
+            let _ = unsafe { select_environment_ctype() };
+        }
         None
     };
     let mut context = Context { options, limits, environment: &environment, confirmation };
@@ -144,35 +148,28 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn run(&mut self, prefix: &[&[u8]]) -> Result<bool, u8> {
-        let mut reader = Input::new();
+        let mut reader = Input::new(locale_regex_case(), __dcpu_mb_cur_max() > 1);
         let mut argument = Vec::new();
         let mut batch = Vec::<Vec<u8>>::new();
         let mut failed = false;
         let mut consumed = false;
         let fixed: usize = prefix.iter().map(|arg| arg.len() + 1).sum();
         let mut bytes = fixed;
-        let mut lines = 0;
         let insert = matches!(self.options.group, Group::Insert(_));
+        let mode = if self.options.nul {
+            Mode::Null
+        } else {
+            match self.options.group {
+                Group::Insert(_) => Mode::Insert,
+                Group::Lines(_) => Mode::Lines,
+                _ => Mode::Words,
+            }
+        };
         if !insert && !self.limits.fits(fixed, prefix.len()) {
             return Err(failure(prefix[0], b"initial command line is too large"));
         }
-        loop {
-            let token_limit = if insert { self.limits.combined } else { self.limits.combined.min(self.limits.command) };
-            let token = reader.token(&mut argument, token_limit,
-                                     self.options.nul, insert).map_err(|message| failure(b"", message))?;
-            match token {
-                Token::End => break,
-                Token::Line => {
-                    lines += 1;
-                    if matches!(self.options.group, Group::Lines(max) if lines == max) {
-                        failed |= self.flush(prefix, &mut batch)?;
-                        lines = 0;
-                        bytes = fixed;
-                    }
-                    continue;
-                }
-                Token::Argument => {}
-            }
+        let token_limit = if insert { self.limits.combined } else { self.limits.combined.min(self.limits.command) };
+        while reader.argument(&mut argument, token_limit, mode).map_err(|message| failure(b"", message))? {
             if !self.options.nul && self.options.eof.is_some_and(|eof| eof == argument) {
                 break;
             }
@@ -187,12 +184,11 @@ impl Context<'_> {
                     return Err(failure(prefix[0], b"command line is too large"));
                 }
                 failed |= self.flush(prefix, &mut batch)?;
-                lines = 0;
                 bytes = fixed;
             }
             batch.push(core::mem::take(&mut argument));
             bytes += cost;
-            if matches!(self.options.group, Group::Arguments(max) if batch.len() == max) {
+            if matches!(self.options.group, Group::Arguments(max) | Group::Lines(max) if batch.len() == max) {
                 failed |= self.flush(prefix, &mut batch)?;
                 bytes = fixed;
             }

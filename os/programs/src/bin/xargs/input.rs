@@ -1,119 +1,152 @@
-//! Buffered byte input and the POSIX xargs quoting rules.
+//! Buffered input and POSIX xargs quoting rules.
 use alloc::vec::Vec;
-use dcpu32_user::read;
+use dcpu32_user::{encoding::case::CaseMapping, ffi::iswblank, read};
 
-pub(super) enum Token {
-    Argument,
-    Line,
-    End,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Words,
+    Insert,
+    Lines,
+    Null,
 }
 
 pub(super) struct Input {
     buffer: [u8; 4096],
     from: usize,
     end: usize,
-    line_pending: bool,
-    line_has_argument: bool,
-    trailing_blank: bool,
+    ctype: CaseMapping,
+    multibyte: bool,
 }
 
 impl Input {
-    pub(super) const fn new() -> Self {
-        Self { buffer: [0; 4096], from: 0, end: 0,
-               line_pending: false, line_has_argument: false, trailing_blank: false }
+    pub(super) const fn new(ctype: CaseMapping, multibyte: bool) -> Self {
+        Self { buffer: [0; 4096], from: 0, end: 0, ctype, multibyte }
     }
 
-    fn byte(&mut self) -> Result<Option<u8>, &'static [u8]> {
-        if self.from == self.end {
-            self.end = read(0, &mut self.buffer).map_err(|_| b"cannot read stdin".as_slice())?;
+    fn fill(&mut self, minimum: usize) -> Result<(), &'static [u8]> {
+        if self.end - self.from < minimum {
+            self.buffer.copy_within(self.from..self.end, 0);
+            self.end -= self.from;
             self.from = 0;
+            while self.end < minimum {
+                let count = read(0, &mut self.buffer[self.end..]).map_err(|_| b"cannot read stdin".as_slice())?;
+                if count == 0 { break; }
+                self.end += count;
+            }
         }
-        let Some(&byte) = self.buffer[..self.end].get(self.from) else { return Ok(None) };
-        self.from += 1;
-        Ok(Some(byte))
+        Ok(())
     }
 
-    pub(super) fn token(
-        &mut self, output: &mut Vec<u8>, limit: usize, nul: bool, insert: bool,
-    ) -> Result<Token, &'static [u8]> {
-        if core::mem::take(&mut self.line_pending) {
-            return Ok(Token::Line);
+    fn character(&mut self, mode: Mode) -> Result<Option<(&[u8], bool)>, &'static [u8]> {
+        self.fill(1)?;
+        let Some(&first) = self.buffer[..self.end].get(self.from) else { return Ok(None); };
+        if mode == Mode::Null {
+            self.from += 1;
+            return Ok(Some((&self.buffer[self.from - 1..self.from], false)));
         }
-        output.clear();
-        if nul {
-            while let Some(byte) = self.byte()? {
-                if byte == 0 {
-                    self.line_pending = true;
-                    return Ok(Token::Argument);
-                }
-                append(output, byte, limit)?;
-            }
-            return Ok(if output.is_empty() { Token::End } else { Token::Argument });
+        if self.multibyte {
+            let width = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 1,
+            };
+            self.fill(width)?;
         }
+        let start = self.from;
+        let (width, blank) = self.ctype.decode(&self.buffer[start..self.end])
+            .map_or((1, false), |(ch, width)| (width, iswblank(ch as u32) != 0));
+        self.from += width;
+        Ok(Some((&self.buffer[start..self.from], blank)))
+    }
 
+    pub(super) fn argument(
+        &mut self, output: &mut Vec<u8>, limit: usize, mode: Mode,
+    ) -> Result<bool, &'static [u8]> {
+        output.clear();
         let mut quote = None;
         let mut started = false;
-        while let Some(byte) = self.byte()? {
-            if byte == 0 {
-                return Err(b"NUL byte in text input");
+        let mut physical_line = false;
+        let mut trailing = None;
+        let mut trailing_too_long = false;
+
+        while let Some((bytes, blank)) = self.character(mode)? {
+            if mode == Mode::Null {
+                if bytes == b"\0" { return Ok(true); }
+                append(output, bytes, limit)?;
+                started = true;
+                continue;
             }
+
+            if bytes == b"\0" { return Err(b"NUL byte in text input"); }
             if let Some(delimiter) = quote {
-                if byte == delimiter {
+                if bytes == [delimiter] {
                     quote = None;
-                } else if byte == b'\n' {
+                } else if bytes == b"\n" {
                     return Err(b"unmatched quote");
                 } else {
-                    append(output, byte, limit)?;
+                    append(output, bytes, limit)?;
                 }
                 continue;
             }
-            match byte {
-                b' ' | b'\t' if !insert || !started => {
-                    self.trailing_blank = true;
-                    if started {
-                        return Ok(Token::Argument);
-                    }
+
+            if bytes == b"\n" {
+                if let Some(end) = trailing.take() {
+                    output.truncate(end);
+                    trailing_too_long = false;
+                    physical_line = false;
                     continue;
                 }
-                b'\n' => {
-                    let line = self.line_has_argument && !self.trailing_blank;
-                    self.line_has_argument = false;
-                    self.trailing_blank = false;
-                    if started {
-                        self.line_pending = !insert && line;
-                        return Ok(Token::Argument);
+                if started && physical_line { return Ok(true); }
+                continue;
+            }
+
+            if blank && !matches!(bytes, b"'" | b"\"" | b"\\") {
+                match mode {
+                    Mode::Words => {
+                        if started { return Ok(true); }
+                        continue;
                     }
-                    if !insert && line {
-                        return Ok(Token::Line);
+                    Mode::Insert if !started => continue,
+                    Mode::Lines => {
+                        trailing.get_or_insert(output.len());
+                        if bytes.len() <= limit - output.len() && !trailing_too_long {
+                            append(output, bytes, limit)?;
+                        } else {
+                            trailing_too_long = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    Mode::Insert | Mode::Null => (),
                 }
-                b'\'' | b'"' => quote = Some(byte),
-                b'\\' => {
-                    let escaped = self.byte()?.ok_or(b"trailing backslash".as_slice())?;
-                    if escaped == 0 {
-                        return Err(b"NUL byte in text input");
-                    }
+            }
+
+            if trailing_too_long { return Err(b"an input argument is too large"); }
+            trailing = None;
+            match bytes {
+                [delimiter @ (b'\'' | b'"')] => quote = Some(*delimiter),
+                b"\\" => {
+                    let (escaped, _) = self.character(mode)?.ok_or(b"trailing backslash".as_slice())?;
+                    if escaped == b"\0" { return Err(b"NUL byte in text input"); }
                     append(output, escaped, limit)?;
                 }
-                _ => append(output, byte, limit)?,
+                _ => append(output, bytes, limit)?,
             }
             started = true;
-            self.line_has_argument = true;
-            self.trailing_blank = false;
+            physical_line = true;
         }
-        if quote.is_some() {
-            return Err(b"unmatched quote");
-        }
-        Ok(if started { Token::Argument } else { Token::End })
+
+        if quote.is_some() { return Err(b"unmatched quote"); }
+        if trailing_too_long { return Err(b"an input argument is too large"); }
+        Ok(started)
     }
 }
 
-fn append(output: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), &'static [u8]> {
-    if output.len() == limit {
+fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), &'static [u8]> {
+    if bytes.len() > limit - output.len() {
         return Err(b"an input argument is too large");
     }
-    output.try_reserve(1).map_err(|_| b"out of memory".as_slice())?;
-    output.push(byte);
+    output.try_reserve(bytes.len()).map_err(|_| b"out of memory".as_slice())?;
+    output.extend_from_slice(bytes);
     Ok(())
 }
