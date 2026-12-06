@@ -1,10 +1,10 @@
-use dcpu32_win_user::pmwin::{ClassInfo, Paint, RectL, Thread, UserButton, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
+use dcpu32_win_user::pmwin::{ButtonControlData, ClassInfo, CreateWindow, Paint, RectL, Thread, UserButton, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
     HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
-    WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND};
+    WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND, WS_TABSTOP};
 
 use super::{dialog, enum_dialog_item, invalidate_rect, is_window_enabled, query_capture, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus,
-    set_window_ulong, with_title, WINDOWS};
+    set_window_bits, set_window_ulong, with_title, WINDOWS};
 
 const BM_CLICK: u32 = 0x0120;
 const BM_QUERYCHECKINDEX: u32 = 0x0121;
@@ -31,6 +31,7 @@ const AUTO_RADIO: u32 = 4;
 const THREE_STATE: u32 = 5;
 const AUTO_THREE_STATE: u32 = 6;
 const USER: u32 = 7;
+pub(super) const CONTROL_DATA_BYTES: usize = core::mem::size_of::<ButtonControlData>();
 const BN_PAINT: u32 = 3;
 const BDS_HILITED: u32 = 0x0100;
 const BDS_DISABLED: u32 = 0x0200;
@@ -59,6 +60,18 @@ fn style(thread: &Thread<'_>, hwnd: u32) -> u32 {
 
 fn primary(style: u32) -> u32 { style & 0x0f }
 
+fn check_limit(kind: u32) -> u16 {
+    match kind {
+        CHECK..=AUTO_RADIO => 1,
+        THREE_STATE | AUTO_THREE_STATE | USER => 2,
+        _ => 0,
+    }
+}
+
+fn set_radio_tabstop(thread: &Thread<'_>, hwnd: u32, checked: bool) {
+    set_window_bits(thread, hwnd, -2, if checked { WS_TABSTOP } else { 0 }, WS_TABSTOP);
+}
+
 fn redraw(thread: &mut Thread<'_>, hwnd: u32) {
     invalidate_rect(thread, hwnd, None, 0);
     update_user_button(thread, hwnd);
@@ -72,8 +85,11 @@ fn update_user_button(thread: &mut Thread<'_>, hwnd: u32) {
     }
 }
 
-fn set_check(thread: &Thread<'_>, hwnd: u32, value: u16) -> usize {
+fn set_check(thread: &Thread<'_>, hwnd: u32, value: u16, radio: bool) -> usize {
     let previous = state(hwnd, |record| record.as_mut().map(|state| core::mem::replace(&mut state.check, value))).flatten();
+    if radio && previous.is_some() {
+        set_radio_tabstop(thread, hwnd, value != 0);
+    }
     if previous.is_some_and(|previous| previous != value) {
         invalidate_rect(thread, hwnd, None, 0);
     }
@@ -111,11 +127,11 @@ fn activate(thread: &mut Thread<'_>, hwnd: u32, style: u32, mouse: bool, double:
     match kind {
         AUTO_CHECK | AUTO_THREE_STATE => {
             let check = state(hwnd, |record| record.unwrap_or_default().check).unwrap_or_default();
-            set_check(thread, hwnd, (check + 1) % if kind == AUTO_CHECK { 2 } else { 3 });
+            set_check(thread, hwnd, (check + 1) % if kind == AUTO_CHECK { 2 } else { 3 }, false);
         }
         AUTO_RADIO => {
             for window in radio_group(thread, hwnd) {
-                set_check(thread, window, u16::from(window == hwnd));
+                set_check(thread, window, u16::from(window == hwnd), true);
             }
         }
         _ => {}
@@ -140,8 +156,26 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
 ) -> usize {
     match message {
         WM_CREATE => {
-            state(hwnd, |record| *record = Some(State::default()));
-            dialog::static_proc(thread, hwnd, message, first, second)
+            if state(hwnd, |record| record.is_none()) != Some(true) { return 1; }
+            let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
+            let kind = primary(create.style);
+            let mut initial = State::default();
+            if first != 0 {
+                let control = first as *const ButtonControlData;
+                // The caller supplies live control data. Dialog resources are checked before this call.
+                let size = unsafe { control.cast::<u16>().read_unaligned() };
+                if usize::from(size) != CONTROL_DATA_BYTES { return 1; }
+                let control = unsafe { control.read_unaligned() };
+                let check = control.check_state;
+                if check <= check_limit(kind) { initial.check = check; }
+                initial.highlighted = control.highlight_state != 0;
+            }
+            if dialog::static_proc(thread, hwnd, message, first, second) != 0 { return 1; }
+            state(hwnd, |record| *record = Some(initial));
+            if first != 0 && matches!(kind, RADIO | AUTO_RADIO) {
+                set_radio_tabstop(thread, hwnd, initial.check != 0);
+            }
+            0
         }
         BM_CLICK => { activate(thread, hwnd, style(thread, hwnd), false, false); 0 }
         BM_QUERYCHECKINDEX => {
@@ -154,14 +188,11 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         BM_SETHILITE => set_hilite(thread, hwnd, first as u16 != 0),
         BM_QUERYCHECK => state(hwnd, |record| usize::from(record.unwrap_or_default().check)).unwrap_or_default(),
         BM_SETCHECK => {
-            let limit = match primary(style(thread, hwnd)) {
-                CHECK..=AUTO_RADIO => 1,
-                THREE_STATE | AUTO_THREE_STATE | USER => 2,
-                _ => 0,
-            };
+            let kind = primary(style(thread, hwnd));
+            let limit = check_limit(kind);
             let value = first as u16;
             if limit != 0 && value <= limit {
-                let old = set_check(thread, hwnd, value);
+                let old = set_check(thread, hwnd, value, matches!(kind, RADIO | AUTO_RADIO));
                 if old != usize::from(value) { update_user_button(thread, hwnd); }
                 old
             }

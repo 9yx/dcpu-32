@@ -1301,27 +1301,34 @@ fn check_buttons(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest,
     thread: &mut Thread<'_>, hab: u32,
 ) -> Result<(), u32> {
-    use dcpu32_win_user::pmwin::{HWND_BOTTOM, WM_COMMAND, WM_HELP, WM_SYSCOMMAND};
+    use dcpu32_win_user::pmwin::{ButtonControlData, HWND_BOTTOM, WM_COMMAND, WM_HELP, WM_SYSCOMMAND, WS_TABSTOP};
 
     let standard: WindowProc = unsafe { core::mem::transmute(entry(182, b"WINBUTTONWNDPROC")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let style: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
     let owner = api.new_object(thread);
     if owner == 0 { return Err(line!()); }
-    let create = |thread: &mut Thread<'_>, id, style| unsafe {
+    let create = |thread: &mut Thread<'_>, id, style, control: *const ButtonControlData| unsafe {
         (api.create_window)(thread, &CreateWindow {
-            presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_BOTTOM,
+            presentation: core::ptr::null(), control: control.cast(), id, behind: HWND_BOTTOM,
             owner, height: 20, width: 52, y: 1, x: (id as i32 & 3) * 55,
             style, text: c"~Test".as_ptr().cast(), class: 0xffff_0003usize as *const u8, parent: owner,
         })
     };
-    let normal = create(thread, 40, 0);
-    let help = create(thread, 41, 0x0300);
-    let system = create(thread, 42, 0x0200);
-    let check = create(thread, 0x530, 2);
-    let radio = create(thread, 0x531, 0x0001_0004);
-    let second_radio = create(thread, 0x532, 4);
+    let empty = core::ptr::null();
+    let checked = ButtonControlData {
+        size: core::mem::size_of::<ButtonControlData>() as u16,
+        check_state: 1, highlight_state: 1, image: 0,
+    };
+    let normal = create(thread, 40, 0, empty);
+    let help = create(thread, 41, 0x0300, empty);
+    let system = create(thread, 42, 0x0200, empty);
+    let check = create(thread, 0x530, 2, &checked);
+    let radio = create(thread, 0x531, 0x0001_0004, &checked);
+    let second_radio = create(thread, 0x532, 4, empty);
     if [normal, help, system, check, radio, second_radio].contains(&0) { return Err(line!()); }
     let mut message = Message::default();
     for (window, id, notification) in [(normal, 40, WM_COMMAND), (help, 41, WM_HELP), (system, 42, WM_SYSCOMMAND)] {
@@ -1341,11 +1348,13 @@ fn check_buttons(
     }
     BUTTON_NOTICE.store(0, Relaxed);
     BUTTON_SOURCE.store(0, Relaxed);
-    if send(thread, check, 0x120, 1, 0) != 0 || send(thread, check, 0x124, 0, 0) != 1
+    if send(thread, check, 0x124, 0, 0) != 1 || send(thread, check, 0x122, 0, 0) != 1
+        || send(thread, check, 0x120, 1, 0) != 0 || send(thread, check, 0x124, 0, 0) != 0
         || BUTTON_NOTICE.load(Relaxed) != 0x10530 || BUTTON_SOURCE.load(Relaxed) != check
-        || send(thread, check, 0x125, 0, 0) != 1 || send(thread, check, 0x124, 0, 0) != 0
-        || send(thread, radio, 0x125, 1, 0) != 0 || send(thread, second_radio, 0x121, 0, 0) != 0
+        || send(thread, check, 0x125, 1, 0) != 0 || send(thread, check, 0x124, 0, 0) != 1
+        || style(thread, radio, -2) & WS_TABSTOP == 0 || send(thread, second_radio, 0x121, 0, 0) != 0
         || send(thread, second_radio, 0x120, 1, 0) != 0 || send(thread, radio, 0x124, 0, 0) != 0
+        || style(thread, radio, -2) & WS_TABSTOP != 0 || style(thread, second_radio, -2) & WS_TABSTOP == 0
         || send(thread, radio, 0x121, 0, 0) != 1
         || BUTTON_NOTICE.load(Relaxed) != 0x10532 || BUTTON_SOURCE.load(Relaxed) != second_radio
         || send(thread, check, 0x126, 1, 0) != 0
@@ -2873,12 +2882,13 @@ fn check_dialog_construction(
         (16, 2), (20, 1), (30, 12), (32, 12), (34, 120), (36, 56), (38, 200),
         (50, 5), (52, 4), (54, 104), (60, 6), (62, 32), (64, 55), (66, 12), (68, 13),
         (80, 3), (82, 2), (84, 109), (90, 6), (92, 8), (94, 38), (96, 12), (98, 14),
+        (102, 116), (116, 10), (120, 1),
     ] {
         word(&mut template, offset, value);
     }
     template[26..30].copy_from_slice(&0x8000_0000_u32.to_le_bytes());
     template[56..60].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
-    template[86..90].copy_from_slice(&0x8001_0000_u32.to_le_bytes());
+    template[86..90].copy_from_slice(&0x8002_0000_u32.to_le_bytes());
     template[104..108].copy_from_slice(b"[%0]");
     template[109..111].copy_from_slice(b"OK");
 
@@ -2891,6 +2901,7 @@ fn check_dialog_construction(
     let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
     if visible(thread, dialog) != 1 || label == 0 || button == 0 || DIALOG_FOCUS.load(Relaxed) != button || DIALOG_TRACE.load(Relaxed) != 2
+        || send(thread, button, 0x122, 0, 0) != 1
         || unsafe { text(thread, label, 16, caption.as_mut_ptr()) } != 7 || &caption[..8] != b"[ready]\0"
     {
         return Err(line!());
@@ -2923,7 +2934,9 @@ fn check_dialog_construction(
     let result = (|| {
         write_all(fd, &module).map_err(|_| line!())?;
         let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
-        if loaded == 0 || find(thread, loaded, 13) == 0 || DIALOG_TRACE.load(Relaxed) != 2 {
+        if loaded == 0 || find(thread, loaded, 13) == 0 || DIALOG_TRACE.load(Relaxed) != 2
+            || send(thread, find(thread, loaded, 14), 0x122, 0, 0) != 1
+        {
             return Err(line!());
         }
         let dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16 =

@@ -4,18 +4,16 @@ use dcpu32_win_user::{pmwin::{
     dialog_point, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
     Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
     QW_OWNER, WINDOW_CAPACITY, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
-    WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING,
+    WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING, WS_TABSTOP,
 }, Point};
 
 use super::{
-    call_local_window, create_window, destroy_window, dispatch_message, enable_window, frame,
-    is_window_enabled, query_focus, query_window, read_resource_module,
+    button, call_local_window, create_window, destroy_window, dispatch_message, enable_window, frame,
+    is_window_enabled, query_focus, query_window, query_window_ulong, read_resource_module,
     register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
-
-const WS_TABSTOP: u32 = 0x0001_0000;
 
 pub(super) const STATIC_CLASS: ClassInfo = ClassInfo { proc: Some(static_proc), style: 0, window_data: 0 };
 
@@ -184,7 +182,7 @@ fn populate<'a>(
         parent.1 -= 1;
         let child = create_item(thread, item, parent.0, parent.0, hwnd);
         if child == 0 { return false; }
-        if item.style & WS_TABSTOP != 0 && first_tab == 0 { first_tab = child; }
+        if first_tab == 0 && query_window_ulong(thread, child, -2) & WS_TABSTOP != 0 { first_tab = child; }
         if focus_index.is_some_and(|target| usize::from(target) == index + 1) { focused = child; }
         if item.children != 0 {
             parents[depth] = (child, item.children);
@@ -239,6 +237,11 @@ fn create_item(thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner
             flags, module: 0, resource_id: item.id };
         ptr::from_ref(&frame_data).cast()
     } else {
+        if matches!(item.class, DialogClass::System(3) | DialogClass::Named(b"#3"))
+            && item.control_data.is_some_and(|data| data.len() < button::CONTROL_DATA_BYTES)
+        {
+            return 0;
+        }
         item.control_data.map_or(ptr::null(), |data| data.as_ptr().cast())
     };
     let create = CreateWindow {

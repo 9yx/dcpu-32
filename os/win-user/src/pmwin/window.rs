@@ -16,6 +16,7 @@ pub const QW_OWNER: u16 = 4;
 pub const QW_PARENT: u16 = 5;
 pub const QW_FRAMEOWNER: u16 = 8;
 pub const QWP_PFNWP: i16 = -3;
+pub const WS_TABSTOP: u32 = 0x0002_0000;
 pub const WM_CREATE: u32 = 1;
 pub const WM_DESTROY: u32 = 2;
 pub const WM_ENABLE: u32 = 4;
@@ -264,6 +265,16 @@ impl Thread<'_> {
         }
     }
 }
+/// Initial control data supplied to WC_BUTTON at creation.
+#[derive(Clone, Copy)]
+#[repr(C, packed(2))]
+pub struct ButtonControlData {
+    pub size: u16,
+    pub check_state: u16,
+    pub highlight_state: u16,
+    pub image: u32,
+}
+
 /// Drawing request delivered to the owner of a user button for the duration of BN_PAINT.
 #[derive(Clone, Copy)]
 #[repr(C)]
