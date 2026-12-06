@@ -35,6 +35,7 @@ pub mod tabs;
 pub mod terminal_messages;
 pub mod test_expression;
 pub mod tr;
+pub mod uniq;
 
 #[cfg(target_arch = "dcpu32")]
 pub mod test_command;

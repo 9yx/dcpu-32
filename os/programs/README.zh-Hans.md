@@ -193,7 +193,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 在客户机 shell 中，`sort -t : -k 3,3n /etc/passwd` 按数字 UID 对记录排序。`-t` 可使用 `LC_CTYPE` 中的单个字符作为分隔符，包括多字节字符。 `sort -m` 合并已排序的输入，`-c` 检查顺序，`-C` 执行相同的检查但不报告违规。`-u` 为每个键保留一行。`-o` 可以指向输入文件或其硬链接。对于普通文本比较，`LC_COLLATE=ru_RU.UTF-8 sort words` 使用俄语顺序。区域设置由 `LC_ALL`、`LC_COLLATE` 和 `LANG` 选择。编译后的顺序可以用 `LOCPATH=/tmp LC_COLLATE=example sort words` 命令选择。`-k` 位置按 `LC_CTYPE` 中的字符计数。 `-d`、`-f`、`-i` 和 `-n` 保留 C 规则。普通排序将输入保留在进程内存中，流式合并从每个输入读取一行，并在输出 inode 与某个输入匹配时缓冲结果。[入口点](src/bin/sort.rs) · [键比较](src/sort.rs) · [客户机检查](../tests/sort.py) · [POSIX sort](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html)
 
-`uniq -c input` 输出每组相邻匹配的第一行以及该组中的行数。`-d` 仅保留重复组，`-u` 保留单行。`-f` 在比较时跳过字段，然后 `-s` 在 C 区域设置中跳过字符。如果没有给出文件名，则使用 stdin 和 stdout。第二个操作数指定输出文件。命令在更改其长度之前检查它不指向同一 inode。[入口点](src/bin/uniq.rs) · [块行读取](src/bin/common/lines.rs) · [客户机检查](../tests/uniq.py) · [uniq 规范](https://man7.org/linux/man-pages/man1/uniq.1p.html)
+`uniq -c input` 输出每组相邻匹配的第一行以及该组中的行数。`-d` 仅保留重复组，`-u` 保留单行。`-f` 按 `LC_CTYPE` 的空白字符类跳过字段，然后 `-s` 按同一区域设置跳过字符。剩余文本逐字节相同的行才匹配。如果没有给出文件名，则使用 stdin 和 stdout。第二个操作数指定输出文件。命令在更改其长度之前检查它不指向同一 inode。[入口点](src/bin/uniq.rs) · [块行读取](src/bin/common/lines.rs) · [客户机检查](../tests/uniq.py) · [uniq 规范](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/uniq.html)
 
 `sync` 请求写入待处理的文件系统更改，并在成功时返回状态 0。该命令作用于所有客户机文件系统。`make -C os exfat-check` 在带有打开描述符的情况下强制停止模拟器并用同一磁盘重新启动后，检查读取已写入的文件。[客户机命令](src/bin/sync.rs) · [POSIX 服务中的请求处理](../user/src/server/file_mapping.rs)
 

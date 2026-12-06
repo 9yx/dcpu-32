@@ -10,9 +10,11 @@ use alloc::vec::Vec;
 use dcpu32_programs::{
     io::{diagnostic, input, number},
     startup::Startup,
+    uniq,
 };
 use dcpu32_user::{
     close, fstat, ftruncate, open_mode, ENOMEM, EOVERFLOW, O_CREAT, O_WRONLY,
+    ffi::{ctype_codeset, iswblank, mbrtowc, select_environment_ctype, MbState},
     stat::{S_IFMT, S_IFREG},
 };
 
@@ -77,6 +79,9 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.next().is_some() {
         return usage();
     }
+    if selection.fields != 0 || selection.chars != 0 {
+        let _ = unsafe { select_environment_ctype() };
+    }
     let mut output_error = false;
     let result = input(source, |fd| {
         if destination == b"-" {
@@ -132,8 +137,9 @@ fn filter(source: i32, destination: i32, selection: &Selection) -> Result<(), u3
     let mut previous = Vec::new();
     let mut key_start = 0;
     let mut count = 0u64;
+    let codeset = ctype_codeset();
     for_each_line(source, |line| {
-        let start = selection.key_start(line);
+        let start = uniq::key_start(line, selection.fields, selection.chars, codeset, classify);
         if count != 0 && line[start..] == previous[key_start..] {
             count = count.checked_add(1).ok_or(EOVERFLOW)?;
         } else {
@@ -151,20 +157,6 @@ fn filter(source: i32, destination: i32, selection: &Selection) -> Result<(), u3
 }
 
 impl Selection {
-    fn key_start(&self, mut line: &[u8]) -> usize {
-        let length = line.len();
-        for _ in 0..self.fields {
-            let word = line.iter().position(|byte| !blank(*byte)).unwrap_or(line.len());
-            line = &line[word..];
-            let end = line.iter().position(|byte| blank(*byte)).unwrap_or(line.len());
-            line = &line[end..];
-            if line.is_empty() {
-                break;
-            }
-        }
-        length - line.len() + self.chars.min(line.len() as u64) as usize
-    }
-
     fn emit(&self, line: &[u8], count: u64, mut output: impl FnMut(&[u8]) -> Result<(), u32>) -> Result<(), u32> {
         if count == 0 || self.mode == Mode::Repeated && count == 1 || self.mode == Mode::Unique && count != 1 {
             return Ok(());
@@ -178,6 +170,17 @@ impl Selection {
     }
 }
 
-fn blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
+fn classify(line: &[u8]) -> (usize, bool) {
+    let byte = line[0];
+    if byte.is_ascii() {
+        return (1, iswblank(u32::from(byte)) != 0);
+    }
+    let mut value = 0;
+    let mut state = MbState::default();
+    let width = unsafe { mbrtowc(&mut value, line.as_ptr().cast(), line.len(), &mut state) };
+    if width > line.len() {
+        (1, false)
+    } else {
+        (width, iswblank(value as u32) != 0)
+    }
 }
