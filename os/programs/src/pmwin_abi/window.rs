@@ -20,6 +20,21 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 mod frame;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
+pub(super) extern "C" fn get_min_position(
+    thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>, preferred: Option<&Point>,
+) -> u32 {
+    let (Some((_, fd)), Some(output)) = (queue_descriptor(thread), output) else { return 0; };
+    let request = wire::reserve_icon_position(hwnd, preferred.map(|point| [point.x, point.y]));
+    let Some(reply) = super::queue_record::<16>(fd, &request) else { return 0; };
+    let [x, y, width, height] = reply.as_chunks::<4>().0 else { unreachable!() };
+    output.x = i32::from_le_bytes(*x);
+    output.y = i32::from_le_bytes(*y);
+    output.width = i32::from_le_bytes(*width);
+    output.height = i32::from_le_bytes(*height);
+    output.flags |= SWP_MOVE | SWP_SIZE;
+    1
+}
+
 pub(super) extern "C" fn flash_window(thread: &mut Thread<'_>, hwnd: u32, flash: u32) -> u32 {
     super::send_window(
         thread, hwnd, dcpu32_win_user::pmwin::WM_FLASHWINDOW as u16, usize::from(flash != 0), 0,

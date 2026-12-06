@@ -1688,6 +1688,17 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 self.pm_queues.set_reply(queue, 1);
                 return Ok(record.len());
             }
+            if operation == pm_queue::RESERVE_ICON_POSITION {
+                if flags > 1 { return Err(EINVAL); }
+                let process = self.pm_queues.owner_for_window_request(queue)?;
+                if Self::pm_destruction_pending(&self.pm_queues, &self.windows, hwnd) { return Err(EBUSY); }
+                let preferred = (flags != 0).then(|| [i32::from_le_bytes(*x), i32::from_le_bytes(*y)]);
+                let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+                let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
+                let placement = self.windows.reserve_pm_icon_position(process, hwnd, preferred, screen, icon)?;
+                self.pm_queues.set_rect_reply(queue, placement);
+                return Ok(record.len());
+            }
             if operation != pm_queue::WINDOW_FROM_POINT || flags > 3 {
                 return Err(EINVAL);
             }

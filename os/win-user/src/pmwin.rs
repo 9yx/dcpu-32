@@ -454,4 +454,5 @@ pub struct QueueApi {
     pub focus_change: extern "C" fn(&mut Thread<'_>, u32, u32, u16) -> u32,
     pub flash_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub get_max_position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
+    pub get_min_position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>, Option<&Point>) -> u32,
 }

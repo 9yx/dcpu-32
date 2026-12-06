@@ -57,6 +57,14 @@ pub extern "C" fn WINGETMAXPOSITION(thread: &Thread<'_>, hwnd: u32, output: Opti
     unsafe { (DCPU32_PMWIN_QUEUE.get_max_position)(thread, hwnd, output) }
 }
 
+#[link_section = ".text.os2.146"]
+#[no_mangle]
+pub extern "C" fn WINGETMINPOSITION(
+    thread: &Thread<'_>, hwnd: u32, output: Option<&mut WindowPos>, preferred: Option<&Point>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_min_position)(thread, hwnd, output, preferred) }
+}
+
 /// # Safety
 /// The rectangle pointers and the output array must be valid for the provided lengths.
 #[link_section = ".text.os2.142"]

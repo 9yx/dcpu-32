@@ -42,6 +42,8 @@ WinFlashWindow sends WM_FLASHWINDOW synchronously and returns the window procedu
 
 WinGetMaxPosition reads the current parent size from the graphics 9P service and expands it by the standard frame border on each side. It adds SWP_MOVE and SWP_SIZE to the supplied flags and fills in the position and size fields. The call leaves the frame geometry as it was.
 
+WinGetMinPosition reserves an icon position among sibling frames in a single graphics 9P request. An optional screen point selects the starting cell in the desktop grid, and the search advances if another frame has reserved it. The call returns false when every cell is occupied. Success writes QWS_XMINIMIZE and QWS_YMINIMIZE, sets the minimized style bit, and returns the position and icon size in SWP. Moving the frame and drawing its minimized icon are separate operations.
+
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.

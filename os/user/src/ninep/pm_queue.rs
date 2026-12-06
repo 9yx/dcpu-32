@@ -120,6 +120,7 @@ pub const APPLY_FRAME_FOCUS: u32 = 108;
 pub const SCROLL_WINDOW: u32 = 109;
 pub const SCROLL_PAINT_SCOPE: u32 = 110;
 pub const QUERY_PARENT_SIZE: u32 = 111;
+pub const RESERVE_ICON_POSITION: u32 = 112;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;
@@ -234,6 +235,15 @@ pub fn window_request_with_value(first: u16, last: u16, operation: u32, window: 
     out[..12].copy_from_slice(&window_request(first, last, operation, window));
     out[12..].copy_from_slice(&value.to_le_bytes());
     out
+}
+
+pub fn reserve_icon_position(window: u32, preferred: Option<[i32; 2]>) -> [u8; 20] {
+    let mut record = [0; 20];
+    record[..12].copy_from_slice(&window_request(u16::from(preferred.is_some()), 0, RESERVE_ICON_POSITION, window));
+    let [x, y] = preferred.unwrap_or_default();
+    record[12..16].copy_from_slice(&x.to_le_bytes());
+    record[16..].copy_from_slice(&y.to_le_bytes());
+    record
 }
 
 pub fn window_text_request(operation: u32, window: u32, source: u32, length: u32) -> [u8; TEXT_REQUEST_BYTES] {

@@ -442,6 +442,8 @@ const PM_CLIP_CHILDREN: u32 = 1 << 29;
 const PM_CLIP_SIBLINGS: u32 = 1 << 28;
 const PM_PARENT_CLIP: u32 = 1 << 27;
 const PM_SYNC_PAINT: u32 = 1 << 25;
+const PM_MINIMIZED: u32 = 1 << 24;
+const MINIMIZED_POSITION: i16 = 20;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
     let bounds = [rect[0].max(clip[0]), rect[1].max(clip[1]), rect[2].min(clip[2]), rect[3].min(clip[3])];
@@ -742,6 +744,50 @@ impl SessionWindows {
 
     pub(crate) fn pm_parent_size(&self, hwnd: u32, desktop: [i32; 2]) -> Option<[i32; 2]> {
         self.pm_client_size(self.pm_window(hwnd)?.parent, desktop)
+    }
+
+    pub(crate) fn reserve_pm_icon_position(
+        &mut self, process: u32, hwnd: u32, preferred: Option<[i32; 2]>, screen: [i32; 2], icon: [i32; 2],
+    ) -> Result<[i32; 4], u32> {
+        let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
+        let window = self.windows[slot].ok_or(ENOENT)?;
+        if window.process != process { return Err(EPERM); }
+        if self.pm_class_name(hwnd) != Some(b"#1") { return Err(EINVAL); }
+        let parent = window.pm.unwrap().parent;
+        let (data, offset) = self.pm_data_range(slot, MINIMIZED_POSITION, 4)?;
+        if icon.into_iter().zip(screen).any(|(image, extent)| image <= 0 || image > extent) {
+            return Err(ENOSPC);
+        }
+
+        // The icon grid leaves room for the label and the gap between icons.
+        let limit = core::array::from_fn::<_, 2, _>(|axis| i64::from((screen[axis] - icon[axis]).min(i32::from(i16::MAX))));
+        let origin: [i64; 2] = core::array::from_fn(|axis| [8, 14][axis].min(limit[axis]));
+        let step = [i64::from(icon[0]) + 17, i64::from(icon[1]) + 18];
+        let [columns, rows] = core::array::from_fn(|axis| (limit[axis] - origin[axis]) / step[axis] + 1);
+        let mut start = 0;
+        if let Some(point) = preferred {
+            let [column, row] = core::array::from_fn(|axis| {
+                i64::from(point[axis]).div_euclid(step[axis]).clamp(0, [columns, rows][axis] - 1)
+            });
+            start = row * columns + column;
+        }
+        let cells = columns * rows;
+        let position = (0..cells.min(MAX_WINDOWS as i64)).find_map(|advance| {
+            let cell = (start + advance) % cells;
+            let x = (origin[0] + cell % columns * step[0]) as i16;
+            let y = (origin[1] + cell / columns * step[1]) as i16;
+            let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+            let taken = self.pm_children(parent).any(|(sibling, pm)| {
+                let handle = sibling.id | PM_HWND;
+                handle != hwnd && pm.style & PM_MINIMIZED != 0
+                    && self.query_pm_data(handle, MINIMIZED_POSITION, 4) == Ok(packed)
+            });
+            (!taken).then_some((x, y, packed))
+        }).ok_or(ENOSPC)?;
+        let (x, y, packed) = position;
+        data.write(offset, &packed.to_le_bytes());
+        self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap().style |= PM_MINIMIZED;
+        Ok([i32::from(x), i32::from(y), icon[0], icon[1]])
     }
 
     fn pm_children(&self, parent: u32) -> impl Iterator<Item = (&Window, PmWindow)> {
@@ -3417,6 +3463,32 @@ mod tests {
         windows.release_pm(hwnd);
         assert!(windows.pm_data.iter().all(Option::is_none));
         assert_eq!(windows.query_pm_data(hwnd, 0, 4), Err(ENOENT));
+    }
+
+    #[test]
+    fn pm_icon_slots_reserve_under_the_same_parent_and_release_on_destroy() {
+        let mut windows = SessionWindows::new();
+        let frame = |windows: &mut SessionWindows, process| windows.reserve_pm_configured(process, process, PmWindowSpec {
+            parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+        }).unwrap();
+        let first = frame(&mut windows, 10);
+        let second = frame(&mut windows, 20);
+        let screen = [45, 50];
+        let icon = [32, 32];
+        assert_eq!(windows.reserve_pm_icon_position(20, first, None, screen, icon), Err(EPERM));
+        assert_eq!(windows.reserve_pm_icon_position(10, first, None, screen, icon), Ok([8, 14, 32, 32]));
+        assert_eq!(windows.reserve_pm_icon_position(20, second, None, screen, icon), Err(ENOSPC));
+        assert_eq!(windows.query_pm_data(second, -2, 4), Ok(0));
+        assert_eq!(windows.query_pm_data(second, MINIMIZED_POSITION, 4), Ok(0));
+        windows.release_pm(first);
+        assert_eq!(windows.reserve_pm_icon_position(20, second, None, screen, icon), Ok([8, 14, 32, 32]));
+
+        let parent = windows.reserve_pm(10, 10, 1, 0).unwrap();
+        windows.position_pm(parent, [110, 30, 47, 51], true, false, 0).unwrap();
+        let nested = windows.reserve_pm_configured(10, 10, PmWindowSpec {
+            parent, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+        }).unwrap();
+        assert_eq!(windows.reserve_pm_icon_position(10, nested, Some([120, 45]), [640, 350], icon), Ok([106, 14, 32, 32]));
     }
 
     #[test]

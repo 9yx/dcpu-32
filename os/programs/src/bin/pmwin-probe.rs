@@ -1394,6 +1394,7 @@ fn check_standard_window(
     check_frame_layout_messages(entry, thread, frame, client)?;
     check_flash_window(entry, api, thread, hab, frame, title)?;
     check_frame_max_position(entry, thread, frame, client)?;
+    check_frame_min_position(entry, thread, frame)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1406,6 +1407,52 @@ fn check_standard_window(
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_min_position(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, frame: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::CreateStdWindow;
+    let get: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>, Option<&Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(146, b"WINGETMINPOSITION")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let word: extern "C" fn(&Thread<'_>, u32, i16) -> u16 =
+        unsafe { core::mem::transmute(entry(29, b"WINQUERYWINDOWUSHORT")?) };
+    let data: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let sibling = unsafe { create(thread, &CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 75, client: core::ptr::null_mut(),
+    }) };
+    let mut before = WindowPos::default();
+    let initial = WindowPos { flags: SWP_NOADJUST, behind: HWND_TOP, window: frame, reserved: [31, 32],
+        ..WindowPos::default() };
+    let mut output = initial;
+    let point = Point::new(147, 100);
+    if sibling == 0 || query(thread, frame, Some(&mut before)) != 1
+        || get(thread, frame, None, Some(&point)) != 0
+        || get(thread, 0, Some(&mut output), None) != 0 || output != initial
+        || get(thread, frame, Some(&mut output), Some(&point)) != 1
+        || output != (WindowPos {
+            x: 155, y: 114, width: 32, height: 32,
+            flags: SWP_NOADJUST | SWP_MOVE | SWP_SIZE, ..initial
+        })
+        || (word(thread, frame, 20), word(thread, frame, 22)) != (155, 114)
+        || data(thread, frame, -2) & 0x0100_0000 == 0
+        || get(thread, sibling, Some(&mut output), Some(&point)) != 1
+        || (output.x, output.y, output.width, output.height) != (204, 114, 32, 32)
+        || destroy(thread, sibling) != 1
+    {
+        return Err(line!());
+    }
+    let mut after = WindowPos::default();
+    if query(thread, frame, Some(&mut after)) != 1 || after != before { return Err(line!()); }
     Ok(())
 }
 
