@@ -106,6 +106,8 @@ WinTrackRect 使用鼠标或方向键移动轮廓或调整其大小。TRACKINFO 
 
 WinSetHook 和 WinReleaseHook 管理当前线程消息队列中的应用程序 HK_MSGFILTER。WinCallMsgFilter 优先调用最后注册的回调，遇到第一个非零返回值即停止。模态对话框和跟踪操作分别以 MSGF_DIALOGBOX 和 MSGF_TRACK 调用同一过滤链。销毁队列会清除其过滤器。系统级钩子、DLL 回调和其他钩子类型仍待实现。
 
+WinSetHook 和 WinReleaseHook 还管理当前线程消息队列中的 HK_INPUT。WinGetMsg 和 WinPeekMsg 将选中的 QMSG 连同 PM_REMOVE 或 PM_NOREMOVE 传给钩子，优先调用最后注册的钩子。钩子可以修改交付给应用程序的消息。返回非零值时会停止调用链并重新选择消息。使用 PM_NOREMOVE 时，原始记录仍留在队列中，因此可能再次被选中。WinWaitMsg 只等待消息可用。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

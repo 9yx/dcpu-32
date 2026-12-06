@@ -790,6 +790,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(message.id == 0x401);
     expect!(queue_status(&thread, HWND_DESKTOP) == 0);
     expect!(peek(&mut thread, anchor, Some(&mut message), 0, 0, 0, PM_REMOVE) == 0);
+    check_input_hook(&entry, &mut thread, queue)?;
 
     let desktop_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(1, b"WINQUERYDESKTOPWINDOW")?) };
@@ -4124,6 +4125,76 @@ fn check_window_state(
     let child = new_window(thread, parent, 32, 0);
     check_cached_window_ps(&entry, dc_api, thread, parent, child)?;
     check_tracking_filters(&entry, thread)
+}
+
+static INPUT_PEEKS: AtomicU32 = AtomicU32::new(0);
+static INPUT_REMOVALS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn input_hook(_: &mut Thread<'_>, _: u32, message: &mut Message, flags: u32) -> u32 {
+    use dcpu32_win_user::pmwin::{PM_NOREMOVE, WM_QUIT};
+
+    match (message.id, flags) {
+        (0x480, PM_NOREMOVE) => {
+            message.id = 0x482;
+            message.param1 += 16;
+            u32::from(INPUT_PEEKS.fetch_add(1, Relaxed) == 0)
+        }
+        (0x480, PM_REMOVE) => {
+            INPUT_REMOVALS.fetch_add(1, Relaxed);
+            1
+        }
+        (0x481 | WM_QUIT, PM_REMOVE) => {
+            message.param1 += 16;
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[inline(never)]
+fn check_input_hook(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, queue: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{MessageHook, HK_INPUT, HMQ_CURRENT, PM_NOREMOVE, WM_QUIT};
+
+    type Hook = extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageHook>, u32) -> u32;
+    let set: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, &PostStamp) -> u32 =
+        unsafe { core::mem::transmute(entry(70, b"WINPOSTQUEUEMSG")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let get: GetMsg = unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
+    let wait: extern "C" fn(&mut Thread<'_>, u32, u16, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(67, b"WINWAITMSG")?) };
+    let anchor = thread.anchor();
+    let stamp = PostStamp::default();
+    let mut message = Message::default();
+    INPUT_PEEKS.store(0, Relaxed);
+    INPUT_REMOVALS.store(0, Relaxed);
+    if set(thread, anchor, queue, HK_INPUT, Some(input_hook), 0) != 1
+        || post(thread, queue, 0x480, 1, 0, &stamp) != 1
+        || post(thread, queue, 0x481, 2, 0, &stamp) != 1
+        || wait(thread, anchor, 0x480, 0x480) != 1
+        || INPUT_PEEKS.load(Relaxed) != 0 || INPUT_REMOVALS.load(Relaxed) != 0
+        || peek(thread, anchor, Some(&mut message), 0, 0x480, 0x480, PM_NOREMOVE) != 1
+        || message.id != 0x482 || message.param1 != 17 || INPUT_PEEKS.load(Relaxed) != 2
+    {
+        return Err(line!());
+    }
+    if get(thread, anchor, Some(&mut message), 0, 0x480, 0x481) != 1
+        || message.id != 0x481 || message.param1 != 18 || INPUT_REMOVALS.load(Relaxed) != 1
+        || peek(thread, anchor, Some(&mut message), 0, 0x480, 0x481, PM_REMOVE) != 0
+        || post(thread, queue, WM_QUIT as u16, 3, 0, &stamp) != 1
+        || get(thread, anchor, Some(&mut message), 0, 0, 0) != 0
+        || message.id != WM_QUIT || message.param1 != 19
+        || release(thread, anchor, HMQ_CURRENT, HK_INPUT, Some(input_hook), 0) != 1
+        || post(thread, queue, 0x480, 1, 0, &stamp) != 1
+        || peek(thread, anchor, Some(&mut message), 0, 0x480, 0x480, PM_REMOVE) != 1
+        || message.id != 0x480 || message.param1 != 1 || INPUT_REMOVALS.load(Relaxed) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 static TRACK_FILTER_KEYS: AtomicU32 = AtomicU32::new(0);

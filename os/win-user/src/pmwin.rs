@@ -44,6 +44,7 @@ pub use dcpu32_gpi::bitmap::system::{
     SBMP_SYSMENU, SBMP_TREEMINUS, SBMP_TREEPLUS,
 };
 
+pub const PM_NOREMOVE: u32 = 0;
 pub const PM_REMOVE: u32 = 1;
 pub const DBM_NORMAL: u32 = 0;
 pub const DBM_INVERT: u32 = 1;
@@ -215,6 +216,7 @@ pub struct Thread<'a> {
     error_details: error::ErrorDetails,
     queue: u32,
     queue_accelerator: u32,
+    input_hooks: hooks::MessageFilters,
     message_filters: hooks::MessageFilters,
     capacity: usize,
     len: usize,
@@ -232,6 +234,7 @@ impl<'a> Thread<'a> {
         Self {
             messages, last_handle: 0, anchor: 0, last_error: Cell::new(0),
             error_details: error::ErrorDetails::default(), queue: 0, queue_accelerator: 0,
+            input_hooks: hooks::MessageFilters::default(),
             message_filters: hooks::MessageFilters::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
@@ -369,6 +372,7 @@ impl<'a> Thread<'a> {
         }
         self.queue = 0;
         self.queue_accelerator = 0;
+        self.input_hooks.clear();
         self.message_filters.clear();
         self.len = 0;
         self.windows = window::Windows::new();
@@ -391,21 +395,28 @@ impl<'a> Thread<'a> {
         if anchor == 0 || anchor != self.anchor || self.queue == 0 || window != 0 {
             return None;
         }
-        let index = self.messages[..self.len].iter().position(|message| {
-            let id = message.id as u16;
-            match (first, last) {
-                (0, 0) => true,
-                (a, b) if a > b => id < b || id > a,
-                (a, b) => (a..=b).contains(&id),
+        let queue = self.queue;
+        let flags = flags & PM_REMOVE;
+        while self.queue == queue {
+            let index = self.messages[..self.len].iter().position(|message| {
+                let id = message.id as u16;
+                match (first, last) {
+                    (0, 0) => true,
+                    (a, b) if a > b => id < b || id > a,
+                    (a, b) => (a..=b).contains(&id),
+                }
+            })?;
+            let mut message = self.messages[index];
+            self.record_message(message);
+            if flags == PM_REMOVE {
+                self.messages.copy_within(index + 1..self.len, index);
+                self.len -= 1;
             }
-        })?;
-        let message = self.messages[index];
-        self.record_message(message);
-        if flags & PM_REMOVE != 0 {
-            self.messages.copy_within(index + 1..self.len, index);
-            self.len -= 1;
+            if !self.call_message_hooks(MessageHookKind::Input, &mut message, flags) {
+                return Some(message);
+            }
         }
-        Some(message)
+        None
     }
 
     pub fn last_message(&self, anchor: u32) -> Option<PostStamp> {

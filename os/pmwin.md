@@ -104,6 +104,8 @@ WinTrackRect moves or resizes an outline with the mouse or arrow keys. TRACKINFO
 
 WinSetHook and WinReleaseHook manage application HK_MSGFILTER callbacks on the current thread’s message queue. WinCallMsgFilter invokes the newest callback first and stops at the first nonzero return. Modal dialogs and tracking call the same chain with MSGF_DIALOGBOX and MSGF_TRACK. Destroying the queue discards its filters. System-wide hooks, callbacks in DLLs and other hook types are pending.
 
+WinSetHook and WinReleaseHook also manage HK_INPUT on the current thread’s message queue. WinGetMsg and WinPeekMsg pass the selected QMSG to the newest hook first with PM_REMOVE or PM_NOREMOVE. Hooks can edit the delivered message. A nonzero result stops the chain and retries the selection. With PM_NOREMOVE the original record stays queued, so the retry can select it again. WinWaitMsg only waits for availability.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

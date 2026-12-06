@@ -5,7 +5,8 @@ use dcpu32_user::{
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, MixMode, Rect};
-use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
+use dcpu32_win_user::pmwin::{Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL, Thread,
+    PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
     DB_PATCOPY, DB_PATINVERT, DB_ROP, DB_STANDARD};
@@ -536,6 +537,11 @@ fn receive(
     let fd = thread.descriptor(anchor, owner()?)?;
     let queue = window::queue_descriptor(thread)?;
     let mut bytes = [0; wire::MESSAGE_BYTES];
+    let hook_flags = match op {
+        wire::GET | wire::GET_WITH_SOURCE => Some(PM_REMOVE),
+        wire::PEEK_WITH_SOURCE => Some(PM_NOREMOVE),
+        _ => None,
+    };
     loop {
         if window::queue_descriptor(thread) != Some(queue)
             || modal.is_some_and(|hwnd| !window::dialog::running(thread, hwnd))
@@ -558,20 +564,26 @@ fn receive(
             }
         }
         match read(fd, &mut bytes) {
-            Ok(count) if count == bytes.len() => break,
+            Ok(count) if count == bytes.len() => {
+                let wire = wire::Message::from_bytes(bytes);
+                let mut message = Message { window: wire.window, id: wire.id & !wire::HARDWARE_KEY,
+                    param1: wire.first, param2: wire.second, time: wire.time, x: wire.x, y: wire.y };
+                thread.record_message(message);
+                if wire.id & wire::HARDWARE_KEY != 0 {
+                    window::accelerator::translate_input(thread, &mut message);
+                }
+                if hook_flags.is_some_and(|flags| thread.call_message_hooks(MessageHookKind::Input, &mut message, flags)) {
+                    // Repeat the same selection. A peek leaves the original
+                    // record queued, including when a callback rejects it.
+                    continue;
+                }
+                return Some(message);
+            }
             Ok(wire::SEND_BYTES) => dispatch_sent(thread, queue, &bytes[..wire::SEND_BYTES]),
             Err(EAGAIN) if block => continue,
             _ => return None,
         }
     }
-    let wire = wire::Message::from_bytes(bytes);
-    let mut message = Message { window: wire.window, id: wire.id & !wire::HARDWARE_KEY, param1: wire.first, param2: wire.second,
-        time: wire.time, x: wire.x, y: wire.y };
-    thread.record_message(message);
-    if wire.id & wire::HARDWARE_KEY != 0 {
-        window::accelerator::translate_input(thread, &mut message);
-    }
-    Some(message)
 }
 
 extern "C" fn peek(
