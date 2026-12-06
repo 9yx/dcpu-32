@@ -3,6 +3,7 @@
 #include <locale.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -65,6 +66,38 @@ static void check_thread_locales(void) {
     freelocale(parent);
 }
 
+static void *change_global_locale(void *unused) {
+    (void)unused;
+    check(setlocale(LC_CTYPE, "ru_RU.CP1251") != NULL);
+    const char *name = getlocalename_l(LC_ALL, LC_GLOBAL_LOCALE);
+    check(name && strstr(name, "LC_CTYPE=ru_RU.CP1251;") == name);
+    return NULL;
+}
+
+static void check_global_locale_names(void) {
+    check(setlocale(LC_ALL, "C") != NULL);
+    check(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    const char *before = getlocalename_l(LC_ALL, LC_GLOBAL_LOCALE);
+    check(before && strstr(before, "LC_CTYPE=C.UTF-8;") == before);
+
+    pthread_t thread;
+    check(pthread_create(&thread, NULL, change_global_locale, NULL) == 0);
+    check(pthread_join(thread, NULL) == 0);
+    if (strstr(before, "LC_CTYPE=C.UTF-8;") != before) _Exit(2);
+    check(pthread_getspecific(key) == &main_value);
+
+    locale_t local = newlocale(LC_ALL_MASK, "C", NULL);
+    check(local && strcmp(getlocalename_l(LC_ALL, local), "C") == 0);
+    check(strstr(before, "LC_CTYPE=C.UTF-8;") == before);
+    freelocale(local);
+
+    const char *after = getlocalename_l(LC_ALL, LC_GLOBAL_LOCALE);
+    check(after && strstr(after, "LC_CTYPE=ru_RU.CP1251;") == after);
+    errno = 0;
+    check(getlocalename_l(-1, LC_GLOBAL_LOCALE) == NULL && errno == EINVAL);
+    check(setlocale(LC_ALL, "C") != NULL);
+}
+
 void _start(void) {
     check_thread_locales();
     pthread_key_t keys[PTHREAD_KEYS_MAX], extra;
@@ -72,6 +105,7 @@ void _start(void) {
     check(sysconf(_SC_THREAD_DESTRUCTOR_ITERATIONS) == PTHREAD_DESTRUCTOR_ITERATIONS);
     check(pthread_key_create(&key, destroy) == 0);
     check(pthread_setspecific(key, &main_value) == 0);
+    check_global_locale_names();
     for (int i = 0; i < 2; ++i) {
         pthread_t thread;
         void *arg = i ? &main_value : 0, *result;

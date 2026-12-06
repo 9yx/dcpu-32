@@ -75,19 +75,27 @@ pub unsafe fn set(handle: u32, data: *const c_void) -> Result<(), u32> {
     let (index, generation) = decode(handle);
     let key = &KEYS[index];
     key.callback(generation).ok_or(EINVAL)?;
+    let values = if data.is_null() {
+        let values = unsafe { thread_values().read() };
+        if values.is_null() { return Ok(()); }
+        values
+    } else {
+        values_page()?
+    };
+    unsafe { values.add(index).write(Value { generation, data: data.cast_mut() }) };
+    Ok(())
+}
+
+fn values_page() -> Result<*mut Value, u32> {
     let head = thread_values();
     unsafe {
-        let mut values = head.read();
-        if values.is_null() {
-            if data.is_null() { return Ok(()); }
-            let Ok(page) = vm::mmap(ptr::null_mut(), vm::PAGE_SIZE as usize, vm::PROT_READ | vm::PROT_WRITE,
-                vm::MAP_PRIVATE | vm::MAP_ANONYMOUS, -1, 0) else { return Err(ENOMEM); };
-            values = page.cast();
-            head.write(values);
-        }
-        values.add(index).write(Value { generation, data: data.cast_mut() });
+        let cached = head.read();
+        if !cached.is_null() { return Ok(cached); }
+        let page = vm::mmap(ptr::null_mut(), vm::PAGE_SIZE as usize, vm::PROT_READ | vm::PROT_WRITE,
+            vm::MAP_PRIVATE | vm::MAP_ANONYMOUS, -1, 0).map_err(|_| ENOMEM)?;
+        head.write(page.cast());
+        Ok(page.cast())
     }
-    Ok(())
 }
 
 pub fn get(handle: u32) -> *mut c_void {
@@ -98,7 +106,13 @@ pub fn get(handle: u32) -> *mut c_void {
     if value.generation == generation { value.data } else { ptr::null_mut() }
 }
 
-const _: () = assert!(PTHREAD_KEYS_MAX * mem::size_of::<Value>() <= vm::PAGE_SIZE as usize);
+const KEY_STORAGE_BYTES: usize = PTHREAD_KEYS_MAX * mem::size_of::<Value>();
+pub(crate) const LOCALE_NAME_BYTES: usize = vm::PAGE_SIZE as usize - KEY_STORAGE_BYTES;
+
+pub(crate) fn locale_name_buffer() -> Result<*mut u8, u32> {
+    // The remaining part of the thread's values page shares its lifetime.
+    Ok(unsafe { values_page()?.cast::<u8>().add(KEY_STORAGE_BYTES) })
+}
 
 pub(crate) fn destroy_values() {
     let head = thread_values();

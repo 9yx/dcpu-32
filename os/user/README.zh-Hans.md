@@ -825,6 +825,8 @@ C 语言中的客户机应用程序从 `<setjmp.h>` 获取 `setjmp`、`longjmp`�
 
 在 `<locale.h>` 中，`setlocale`、`localeconv`、`newlocale`、`duplocale`、`freelocale`、`uselocale` 和 `getlocalename_l` 可用。内置名称 `"C"` 和 `"POSIX"` 表示规范名称为 `"C"` 的单个区域设置。空名称按 `LC_ALL`、类别变量和 `LANG` 的顺序选择区域设置。不支持的选择名称会导致错误。在 C 区域设置中，`localeconv` 报告小数点和空分组。在 `ru_RU.UTF-8` 中，类别 `LC_NUMERIC` 设置三位数字组之间的逗号和不间断空格。小数分隔符用于 `printf`、`scanf` 和 `strtod` 及其宽字符变体。`printf` 中的标志 `'` 启用分组。`strftime_l` 接受显式区域设置的句柄。[C header](include/locale.h) · [POSIX locale.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/locale.h.html)
 
+`getlocalename_l(category, LC_GLOBAL_LOCALE)` 返回调用线程中的名称快照。该字符串在此线程再次查询全局区域设置或退出之前有效。 [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getlocalename_l.html)
+
 `uselocale(locale)` 更改调用线程的选择并返回其先前的句柄。`uselocale(NULL)` 查询当前选择。新的 pthread 以 `LC_GLOBAL_LOCALE` 开始。`fork()` 之后的子进程接收调用线程的选择。[客户机检查](tests/pthread-keys.c)
 
 `setlocale(LC_CTYPE, "C.UTF-8")` 为多字节转换启用 UTF-8。该选择也可在显式的 `locale_t` 对象中使用。在混合区域设置中，`setlocale(LC_ALL, NULL)` 返回的字符串包含每个类别的选择，并且可以传回给 `setlocale()`。对于其余类别，内置的 `C.UTF-8` 使用 C 区域设置数据。

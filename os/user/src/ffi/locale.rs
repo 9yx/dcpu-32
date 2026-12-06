@@ -1009,10 +1009,27 @@ pub unsafe extern "C" fn uselocale(locale: *mut Locale) -> *mut Locale {
 #[no_mangle]
 pub unsafe extern "C" fn getlocalename_l(category: c_int, locale: *mut Locale) -> *const c_char {
     if category_mask(category).is_none() || locale.is_null() {
+        super::failure(EINVAL as c_int);
         return ptr::null();
     }
-    if locale == LC_GLOBAL_LOCALE {
-        return unsafe { setlocale(category, ptr::null()) };
+    let category = category as usize;
+    if locale != LC_GLOBAL_LOCALE {
+        return unsafe { (*locale).name(category).as_ptr() };
     }
-    unsafe { (*locale).name(category as usize).as_ptr() }
+
+    use crate::pthread::keys::{locale_name_buffer, LOCALE_NAME_BYTES};
+    const _: () = assert!(COMPOSITE_CAPACITY <= LOCALE_NAME_BYTES);
+
+    let result: Result<*const c_char, u32> = (|| {
+        let buffer = locale_name_buffer()?;
+        LOCALE_LOCK.lock()?;
+        let bytes = unsafe { (&*ptr::addr_of!(GLOBAL)).name(category) }.to_bytes_with_nul();
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
+        LOCALE_LOCK.unlock()?;
+        Ok(buffer.cast::<c_char>().cast_const())
+    })();
+    result.unwrap_or_else(|error| {
+        super::failure(error as c_int);
+        ptr::null()
+    })
 }

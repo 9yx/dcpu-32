@@ -825,6 +825,8 @@ POSIX ルールを持つ文字列、例えば `EST5EDT,M3.2.0,M11.1.0` がサポ
 
 `<locale.h>`、`setlocale`、`localeconv`、`newlocale`、`duplocale`、`freelocale`、`uselocale`、および`getlocalename_l`が利用可能です。組み込み名`"C"`と`"POSIX"`は、正規名`"C"`を持つ単一のロケールを表します。空の名前は、`LC_ALL`、カテゴリ変数、および`LANG`の順にロケールを選択します。サポートされていない名前が選択された場合はエラーになります。Cロケールでは、`localeconv`は小数点と空のグループ化を報告します。`ru_RU.UTF-8`では、カテゴリ`LC_NUMERIC`が3桁ごとのグループ間にカンマと非改行スペースを設定します。小数点記号は`printf`、`scanf`、および`strtod`とそれらのワイド版で使用されます。`printf`のフラグ`'`はグループ化を有効にします。`strftime_l`は明示的なロケールへのハンドルを受け付けます。[Cヘッダー](include/locale.h) · [POSIX locale.h](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/locale.h.html)
 
+`getlocalename_l(category, LC_GLOBAL_LOCALE)` は呼び出しスレッドにロケール名のスナップショットを返します。そのスレッドが再びグローバルロケールを照会するか終了するまで有効です。 [POSIX](https://pubs.opengroup.org/onlinepubs/9799919799/functions/getlocalename_l.html)
+
 `uselocale(locale)` は呼び出しスレッドの選択を変更し、その前のハンドルを返す。`uselocale(NULL)` は現在の選択を照会する。新しい pthread は `LC_GLOBAL_LOCALE` で開始する。`fork()` 後の子プロセスは呼び出しスレッドの選択を受け取る。[ゲストチェック](tests/pthread-keys.c)
 
 `setlocale(LC_CTYPE, "C.UTF-8")` はマルチバイト変換のために UTF-8 を有効にする。選択は明示的な `locale_t` オブジェクトでも利用可能である。混合ロケールでは、`setlocale(LC_ALL, NULL)` によって返される文字列に各カテゴリの選択が含まれ、`setlocale()` に戻すことができる。残りのカテゴリでは、組み込みの `C.UTF-8` が C ロケールデータを使用する。
