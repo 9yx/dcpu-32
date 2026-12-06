@@ -57,6 +57,7 @@ pub struct NamedQueueService {
     arrived: [u64; MAX_TASKS],
     sequence: u64,
     priority: fn(u32) -> u32,
+    cpu_client: fn(u32) -> bool,
     bytes: [[u8; IO_BUFFER_MAX]; MAX_TASKS],
     realtime: fn() -> Result<u64, u32>,
     signal: fn(u32, QueueSignal) -> Result<(), u32>,
@@ -69,6 +70,7 @@ impl NamedQueueService {
             descriptors: [[None; DESCRIPTORS]; MAX_TASKS], pending: [None; MAX_TASKS],
             thread_notifications: [None; MAX_TASKS],
             arrived: [0; MAX_TASKS], sequence: 0, priority: |mask| mask,
+            cpu_client: |_| true,
             bytes: [[0; IO_BUFFER_MAX]; MAX_TASKS],
             realtime, signal: |_, _| Err(crate::ENOSYS),
         }
@@ -81,6 +83,11 @@ impl NamedQueueService {
 
     pub const fn with_priority(mut self, priority: fn(u32) -> u32) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub const fn with_deferred_cpu_client(mut self, cpu_client: fn(u32) -> bool) -> Self {
+        self.cpu_client = cpu_client;
         self
     }
 
@@ -413,9 +420,13 @@ impl NamedQueueService {
                 .max_by_key(|&slot| self.sequence.wrapping_sub(self.arrived[slot]))?;
             ready &= !(1 << slot);
             let wait = self.pending[slot].expect("ready queue waiter");
+            if !(self.cpu_client)(wait.caller) {
+                continue;
+            }
             if let Some(reply) = self.transfer(slot, wait, true, write, &mut now) {
                 return Some((slot, wait.caller, reply));
             }
+            (self.cpu_client)(0);
         }
         None
     }

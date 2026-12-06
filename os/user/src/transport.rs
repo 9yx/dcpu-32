@@ -386,6 +386,15 @@ pub fn deferred_priority_mask(candidates: u32) -> u32 {
     if reply.status == 0 { reply.words[0] } else { 0 }
 }
 
+/// Bind scheduling to a ready deferred caller until reply, or release with zero.
+pub fn deferred_cpu_client(caller: u32) -> bool {
+    use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU};
+    let reply = invoke(SCHEDULING_INFO, SCHED_DEFERRED_CPU, [caller, 0, 0, 0]);
+    // Older kernels do not support the accounting operation. Their existing
+    // copy and reply checks still authorize the deferred operation.
+    reply.status != 0 || reply.words[0] != 0
+}
+
 pub fn terminal_readers() -> u32 {
     terminal_readiness(0).0
 }

@@ -155,6 +155,9 @@ pub const SCHED_PROCESS_PRIORITY: u32 = 4;
 pub const SCHED_THREAD_PRIORITY: u32 = 5;
 /// POSIX service only. B is a candidate task mask. B returns its highest-priority deferred clients.
 pub const SCHED_DEFERRED_PRIORITY: u32 = 6;
+/// POSIX service only. B identifies the ready deferred caller, or zero to end
+/// an unfinished attempt. B in the reply reports whether the attempt may proceed.
+pub const SCHED_DEFERRED_CPU: u32 = 7;
 pub const SCHED_YIELD: u32 = 102;
 pub const SCHED_OTHER: i32 = 0;
 pub const SCHED_FIFO: i32 = 1;

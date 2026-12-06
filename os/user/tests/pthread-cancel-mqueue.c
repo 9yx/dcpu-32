@@ -58,6 +58,10 @@ static void *blocked_waiter(void *arg) {
 
 static void *other_receiver(void *arg) {
     (void)arg;
+    struct sched_param params;
+    int policy;
+    check(pthread_getschedparam(pthread_self(), &policy, &params) == 0);
+    check(policy == SCHED_SPORADIC && params.sched_priority == 9);
     char byte;
     unsigned priority;
     check(write(entered[1], "y", 1) == 1);
@@ -73,6 +77,18 @@ void _start(void) {
     check(queue != (mqd_t)-1 && nonblocking != (mqd_t)-1 && pipe(entered) == 0);
     check(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
     deadline.tv_sec += 1000;
+    pthread_attr_t sporadic;
+    struct sched_param params = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_init(&sporadic) == 0);
+    check(pthread_attr_setschedpolicy(&sporadic, SCHED_SPORADIC) == 0);
+    check(pthread_attr_setschedparam(&sporadic, &params) == 0);
+    check(pthread_attr_setinheritsched(&sporadic, PTHREAD_EXPLICIT_SCHED) == 0);
 
     for (enum operation operation = EARLY_SEND; operation <= TIMED_SEND; ++operation) {
         int receiving = operation == RECEIVE || operation == TIMED_RECEIVE;
@@ -80,7 +96,7 @@ void _start(void) {
         if (full) check(mq_send(queue, "A", 1, 1) == 0);
         pthread_t blocked, other;
         check(pthread_create(&blocked, NULL, blocked_waiter, &operation) == 0);
-        if (receiving) check(pthread_create(&other, NULL, other_receiver, NULL) == 0);
+        if (receiving) check(pthread_create(&other, &sporadic, other_receiver, NULL) == 0);
         char byte;
         check(read(entered[0], &byte, 1) == 1);
         if (receiving) check(read(entered[0], &byte, 1) == 1);
@@ -102,6 +118,7 @@ void _start(void) {
         check(mq_receive(nonblocking, &byte, 1, NULL) == -1 && errno == EAGAIN);
     }
     check(mq_close(nonblocking) == 0 && mq_close(queue) == 0 && mq_unlink(name) == 0);
+    check(pthread_attr_destroy(&sporadic) == 0);
     static const char ok[] = "cancel-mqueue ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);

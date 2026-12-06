@@ -1183,6 +1183,9 @@ impl Kernel {
     }
 
     fn receive(&mut self, server: usize, mode: Receive) {
+        if server == SERVER {
+            self.set_deferred_cpu_client(0);
+        }
         if self.reply_owner[server].is_some() {
             self.tasks[server].fail();
             return;
@@ -1283,6 +1286,7 @@ impl Kernel {
             self.restore_exchange_mask(slot);
         }
         if deferred {
+            self.finish_deferred_cpu_client(pid);
             self.deferred_interrupts &= !(1 << slot);
             let task = &mut self.tasks[slot];
             if words[0] == RESTART_DEFERRED {
@@ -1436,6 +1440,7 @@ impl Kernel {
         };
         // Only the server can acknowledge cancellation. It has already dropped
         // the pending I/O, so the client can run a handler or submit a new call.
+        self.finish_deferred_cpu_client(pid);
         self.deferred_interrupts &= !(1 << slot);
         if let Some(error) = self.acknowledge_deferred_cancellation(slot) {
             self.restore_exchange_mask(slot);
@@ -2002,6 +2007,10 @@ impl Kernel {
             (process_abi::SCHEDULING_INFO, SERVER) if frame.regs[A] == process_abi::SCHED_DEFERRED_PRIORITY => {
                 let ready = self.highest_deferred_priority(frame.regs[B]);
                 self.tasks[SERVER].frame.complete(0, 0, [ready, 0, 0, 0]);
+            }
+            (process_abi::SCHEDULING_INFO, SERVER) if frame.regs[A] == process_abi::SCHED_DEFERRED_CPU => {
+                let ready = self.set_deferred_cpu_client(frame.regs[B]);
+                self.tasks[SERVER].frame.complete(0, 0, [u32::from(ready), 0, 0, 0]);
             }
             (process_abi::SCHEDULING_INFO, caller) if !self.is_service(caller) => {
                 self.scheduling_call(caller, frame.regs[A], frame.payload(), &mut transfer);

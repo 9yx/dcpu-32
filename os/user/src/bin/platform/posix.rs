@@ -8,7 +8,7 @@ use dcpu32_user::server::NamedQueueService;
 use dcpu32_user::vm;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use dcpu32_user::{
-    deferred_priority_mask, deliver_queue_signal,
+    deferred_cpu_client, deferred_priority_mask, deliver_queue_signal,
     archive::BlockDevice, cancel_deferred, copy_from_caller, copy_to_caller, decode_io_defer, defer_io_reply,
     defer_reply, exec_caller, fork_caller,
     exchange_graphics_for_process, exchange_network_broker, exchange_network_namespace,
@@ -75,7 +75,8 @@ static mut TERMINAL_CONNECTION: TerminalConnection = TerminalConnection::new();
 static mut MESSAGE_QUEUES: MessageQueueService = MessageQueueService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut SEMAPHORE_SETS: SemaphoreSetService = SemaphoreSetService::new(|| clock_gettime(CLOCK_REALTIME));
 static mut NAMED_QUEUES: NamedQueueService = NamedQueueService::new(realtime_micros)
-    .with_signal(deliver_queue_signal).with_priority(deferred_priority_mask);
+    .with_signal(deliver_queue_signal).with_priority(deferred_priority_mask)
+    .with_deferred_cpu_client(deferred_cpu_client);
 static mut SHARED_MEMORY: SharedMemoryService = SharedMemoryService::new(
     || clock_gettime(CLOCK_REALTIME),
     |length| unsafe {
