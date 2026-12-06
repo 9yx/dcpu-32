@@ -586,9 +586,14 @@ pub(super) fn same_sid(left: &[u8], right: &[u8]) -> bool {
     sid(left).is_ok_and(|id| sid(right) == Ok(id))
 }
 
+pub(super) struct Removal {
+    pub archive: Vec<u8>,
+    pub has_live_revisions: bool,
+}
+
 pub(super) fn remove_delta(
     archive: &[u8], revision: &[u8], authorized: impl FnOnce(&[u8]) -> bool,
-) -> Result<Vec<u8>, DecodeError> {
+) -> Result<Removal, DecodeError> {
     let (requested, _) = sid(revision)?;
     let (mut lines, deltas) = read_deltas(archive)?;
     read_header(archive, &mut lines, None)?;
@@ -623,8 +628,8 @@ pub(super) fn remove_delta(
         if !inserted { output.extend_from_slice(line); }
     }
     seal(&mut output);
-    inspect(&output)?;
-    Ok(output)
+    let has_live_revisions = !inspect(&output)?.revisions.is_empty();
+    Ok(Removal { archive: output, has_live_revisions })
 }
 
 fn decode_revision<'a>(

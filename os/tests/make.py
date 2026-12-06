@@ -1877,6 +1877,87 @@ $ exit 0
 console: stopped
 """
 
+sccs_fix_script = br"""set -e
+cd /tmp
+echo 'original %I%' > initial
+/bin/sccs admin -fb -iinitial s.trunk
+/bin/sccs admin -fb -iinitial s.branch
+/bin/sccs edit -s s.trunk
+echo 'trunk %I%' > trunk
+/bin/sccs delta -sytrunk s.trunk
+/bin/sccs fix -r 1.2 s.trunk
+test "$(/bin/cat trunk)" = 'trunk %I%'
+read base next author date time < p.trunk
+test "$base" = 1.1
+test "$next" = 1.2
+status=0
+/bin/sccs val -s -r1.2 s.trunk || status=$?
+test "$status" = 4
+echo 'revised %I%' > trunk
+/bin/sccs delta -syrevised s.trunk
+test "$(/bin/sccs get -sp -r1.2 s.trunk)" = 'revised 1.2'
+if /bin/sccs fix -r1.1 s.trunk 2>/dev/null; then exit 70; fi
+test ! -e trunk
+test ! -e p.trunk
+/bin/sccs edit -s s.branch
+echo 'trunk %I%' > branch
+/bin/sccs delta -sytrunk s.branch
+/bin/sccs get -bes -r1.1 s.branch
+echo 'branch %I%' > branch
+/bin/sccs delta -sybranch s.branch
+/bin/sccs fix -r1.1.1.1 s.branch
+test "$(/bin/cat branch)" = 'branch %I%'
+read base next author date time < p.branch
+test "$base" = 1.2
+test "$next" = 1.3
+if /bin/sccs fix -r1.2 s.branch 2>/dev/null; then exit 71; fi
+test "$(/bin/cat branch)" = 'branch %I%'
+read base next author date time < p.branch
+test "$base" = 1.2
+test "$next" = 1.3
+test "$(/bin/sccs get -sp -r1.2 s.branch)" = 'trunk 1.2'
+echo sccs-fix-ok
+"""
+sccs_fix_expected = b"""$ /bin/sh /sccs-fix-checks
+1.2
+1 lines
+1.1
+new delta 1.2
+1.1.1.1
+1 lines
+1.2
+new delta 1.3
+sccs-fix-ok
+$ exit 0
+console: stopped
+"""
+
+sccs_fix_rollback_script = br"""set -e
+cd /tmp
+/bin/sccs admin -n s.last
+/bin/sccs fix -r1.1 s.last
+/bin/sccs admin -h s.last
+test -f last
+test ! -s last
+test ! -e p.last
+/bin/cp /s.val s.fix-readonly
+cd /
+if error=$(/bin/sccs fix -r1.2 /tmp/s.fix-readonly 2>&1); then exit 72; fi
+test "$error" = 'sccs: /tmp/s.fix-readonly: cannot create working file'
+/bin/cmp /s.val /tmp/s.fix-readonly
+test ! -e /tmp/p.fix-readonly
+test ! -e /tmp/z.fix-readonly
+test ! -e /fix-readonly
+echo sccs-fix-rollback-ok
+"""
+sccs_fix_rollback_expected = b"""$ /bin/sh /sccs-fix-rollback-checks
+1.1
+0 lines
+sccs-fix-rollback-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1912,6 +1993,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
             ("sccs-checkpoint-checks", sccs_checkpoint_script),
+            ("sccs-fix-checks", sccs_fix_script),
+            ("sccs-fix-rollback-checks", sccs_fix_rollback_script),
             ("sccs-cutoff-checks", sccs_cutoff_script), ("s.cutoff", sccs_cutoff_history),
             ("sccs-create-checks", sccs_create_script),
             ("sccs-diffs-checks", sccs_diffs_script),
@@ -1992,6 +2075,8 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
         (b"/bin/sh /sccs-checkpoint-checks\nexit 0\n", sccs_checkpoint_expected),
+        (b"/bin/sh /sccs-fix-checks\nexit 0\n", sccs_fix_expected),
+        (b"/bin/sh /sccs-fix-rollback-checks\nexit 0\n", sccs_fix_rollback_expected),
         (b"/bin/sh /sccs-cutoff-checks\nexit 0\n", sccs_cutoff_expected),
         (b"/bin/sh /sccs-create-checks\nexit 0\n", sccs_create_expected),
         (b"/bin/sh /sccs-diffs-checks\nexit 0\n", sccs_diffs_expected),

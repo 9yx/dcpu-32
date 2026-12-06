@@ -60,6 +60,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs rmdel -r SID file...` removes an unchecked-out branch tip that no other live revision depends on. It preserves the other revisions and permits reuse of the removed SID. The delta author, history owner, or directory owner may remove the delta.
 
+`sccs fix -r SID file...` removes an eligible terminal delta and puts its contents in a writable working copy with keywords left intact. It reserves an edit from the default revision that remains. If the archive has no live revisions left, the command only leaves the working copy.
+
 `sccs info` lists checkout reservations, `sccs tell` prints each checked-out filename once, and `sccs check` returns 1 when a matching checkout exists. Use `-b` to select trunk revisions, `-u user` to select an editor, or `-U` for the current editor. An optional directory operand selects the subdirectory whose histories are checked.
 
 `sccs diffs file...` compares a working copy with an SCCS v4 revision without expanding identification keywords. Use `-r SID`, `-c cutoff`, `-t`, `-i` and `-x` to select the comparison base. `-C` selects context output, `-b` compares whitespace as in `diff -b`, and `-l` paginates with `pr`. A successful comparison returns 0 even when it prints differences.
