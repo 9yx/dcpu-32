@@ -117,6 +117,10 @@ pub const REPLY_FRAME_RECT: u32 = 105;
 pub const QUERY_ACTIVE_WINDOW: u32 = 106;
 pub const BEGIN_ACTIVATION: u32 = 107;
 pub const APPLY_FRAME_FOCUS: u32 = 108;
+pub const FRAME_FOCUS_ACTIVATE: u32 = 1;
+pub const FRAME_FOCUS_RAISE: u32 = 2;
+/// Build 4.99 skips default focus processing for these two flag bits.
+pub const FRAME_FOCUS_SKIP_DEFAULT: u16 = 0x0600;
 pub const FRAME_RECT_BYTES: usize = 16;
 pub const FRAME_RECT_REQUEST_BYTES: usize = 16 + FRAME_RECT_BYTES;
 pub const FRAME_RECT_REPLY_BYTES: usize = 12 + FRAME_RECT_BYTES;

@@ -1142,6 +1142,7 @@ fn check_active_window(
     {
         return Err(line!());
     }
+    check_focus_change_flags(entry, thread, first, first_client, second, second_client)?;
     if set_focus(thread, HWND_DESKTOP, first) != 1 || data(thread, first, 24) != first
         || activate(thread, HWND_DESKTOP, second_client) != 1 || activate(thread, HWND_DESKTOP, first_client) != 1
         || focus(thread, HWND_DESKTOP, 0) != first || activate(thread, HWND_DESKTOP, HWND_OBJECT) != 0
@@ -1155,13 +1156,21 @@ fn check_active_window(
 
 static DEFAULT_FOCUS_PROC: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_TRACE: AtomicU32 = AtomicU32::new(0);
+static SELECTION_TRACE: AtomicU32 = AtomicU32::new(0);
+static FOCUS_CHANGE_PARAMS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn active_client_proc(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
-    use dcpu32_win_user::pmwin::{WM_ACTIVATE, WM_SETFOCUS};
+    use dcpu32_win_user::pmwin::{WM_ACTIVATE, WM_SETFOCUS, WM_SETSELECTION};
     let event = match id {
         WM_FOCUSCHANGE => {
+            FOCUS_CHANGE_PARAMS.store(second as u32, Relaxed);
             let proc: WindowProc = unsafe { core::mem::transmute(DEFAULT_FOCUS_PROC.load(Relaxed)) };
             return proc(thread, hwnd, id, first, second);
+        }
+        WM_SETSELECTION => {
+            let event = if first != 0 { 1 } else { 2 };
+            SELECTION_TRACE.store((SELECTION_TRACE.load(Relaxed) << 4) | event, Relaxed);
+            return 0;
         }
         WM_ACTIVATE => if first != 0 { 1 } else { 2 },
         WM_SETFOCUS => if second != 0 { 3 } else { 4 },
@@ -1169,6 +1178,56 @@ extern "C" fn active_client_proc(thread: &mut Thread<'_>, hwnd: u32, id: u32, fi
     };
     ACTIVE_TRACE.store((ACTIVE_TRACE.load(Relaxed) << 4) | event, Relaxed);
     0
+}
+
+#[inline(never)]
+fn check_focus_change_flags(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    first: u32, first_client: u32, second: u32, second_client: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{
+        FC_NOBRINGTOTOP, FC_NOBRINGTOTOPFIRSTWINDOW, FC_NOLOSEACTIVE, FC_NOLOSEFOCUS,
+        FC_NOLOSESELECTION, FC_NOSETACTIVE, FC_NOSETFOCUS, FC_NOSETSELECTION,
+    };
+    let change: extern "C" fn(&mut Thread<'_>, u32, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(286, b"WINFOCUSCHANGE")?) };
+    let active: QueryFocus = unsafe { core::mem::transmute(entry(80, b"WINQUERYACTIVEWINDOW")?) };
+    let focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let cases = [
+        (FC_NOSETFOCUS, 0x421, 0x21, second, second),
+        (FC_NOLOSEFOCUS, 0x213, 0x21, second, second),
+        (FC_NOSETACTIVE, 0x423, 0x21, 0, second),
+        (FC_NOLOSEACTIVE, 0x413, 0x21, second, second),
+        (FC_NOSETSELECTION, 0x4213, 0x2, second, second),
+        (FC_NOLOSESELECTION, 0x4213, 0x1, second, second),
+        (FC_NOSETACTIVE | FC_NOLOSEACTIVE | FC_NOBRINGTOTOP, 0x43, 0x21, first, first),
+        (FC_NOBRINGTOTOPFIRSTWINDOW, 0x4213, 0x21, second, first),
+        (0x0100, 0x4213, 0x21, second, second),
+        (0x0200, 0, 0, first, first),
+        (0x0400, 0, 0, first, first),
+    ];
+    for (flags, events, selection, active_frame, top) in cases {
+        if change(thread, HWND_DESKTOP, first_client, 0) != 1
+            || set(thread, &WindowPos { flags: SWP_ZORDER | SWP_NOADJUST, window: first, behind: HWND_TOP,
+                ..WindowPos::default() }) != 1
+        {
+            return Err(line!());
+        }
+        ACTIVE_TRACE.store(0, Relaxed);
+        SELECTION_TRACE.store(0, Relaxed);
+        if change(thread, HWND_DESKTOP, second_client, flags) != 1
+            || focus(thread, HWND_DESKTOP, 0) != second_client || active(thread, HWND_DESKTOP, 0) != active_frame
+            || relation(thread, HWND_DESKTOP, QW_TOP, 0) != top || ACTIVE_TRACE.load(Relaxed) != events
+            || SELECTION_TRACE.load(Relaxed) != selection
+            || FOCUS_CHANGE_PARAMS.load(Relaxed) != (u32::from(flags & !0x0100) << 16 | 1)
+        {
+            return Err(line!());
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -34,6 +34,8 @@ WinEnableWindowUpdate 更改窗口及其子树的可见性，而不发送 WM_SHO
 
 WinSetFocus 更改桌面内的焦点，并同步发送 WM_FOCUSCHANGE。焦点丢失时 WinQueryFocus 返回先前的 HWND，获得焦点时返回新的 HWND。销毁窗口会在 WM_DESTROY 之前移除焦点。WinQueryFocus 可锁定返回的 HWND。
 
+WinFocusChange 使用同一个焦点事务，并将标志放在 WM_FOCUSCHANGE 第二个参数的高字中。各标志可独立抑制焦点、选择和激活通知，也可禁止把框架移到最前方。保留原活动框架时，焦点仍可转移到指定窗口。
+
 WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。首次激活时，FID_CLIENT 或框架本身获得焦点。WinQueryActiveWindow 可以锁定活动框架。标准框架和 WinDefWindowProc 处理 WM_FOCUSCHANGE 并发送 WM_ACTIVATE、WM_SETSELECTION 和 WM_SETFOCUS。WinDefWindowProc 还会验证 WM_PAINT 的更新区域。其余默认消息仍待实现。图形服务根据焦点、可见性、启用状态和模态窗口传递硬件按键。
 
 WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。

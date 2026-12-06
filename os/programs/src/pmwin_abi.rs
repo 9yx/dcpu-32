@@ -133,6 +133,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_active_window: window::set_active_window,
     query_active_window: window::query_active_window,
     def_window_proc: window::def_window_proc,
+    focus_change: window::focus_change,
 };
 
 fn device_rect(rect: RectL) -> Rect {

@@ -393,6 +393,7 @@ struct PmFocusChange {
     process: u32,
     queue: u32,
     target: u32,
+    flags: u16,
     committed: bool,
 }
 
@@ -1340,31 +1341,50 @@ impl SessionWindows {
     }
 
     /// Apply a frame's default focus processing during the serialized focus change.
-    pub(crate) fn apply_pm_frame_focus(&mut self, queue: u32, frame: u32, gaining: bool) -> Result<[u32; 2], u32> {
+    pub(crate) fn apply_pm_frame_focus(
+        &mut self, queue: u32, frame: u32, gaining: bool, forwarded_flags: u16,
+    ) -> Result<[u32; 2], u32> {
+        use crate::ninep::pm_queue::{FRAME_FOCUS_ACTIVATE, FRAME_FOCUS_RAISE, FRAME_FOCUS_SKIP_DEFAULT};
+
+        const NO_SET_ACTIVE: u16 = 0x0004;
+        const NO_LOSE_ACTIVE: u16 = 0x0008;
+        const NO_RAISE: u16 = 0x0040 | 0x0080;
+
         let change = self.pm_focus_change.filter(|change| change.committed == gaining).ok_or(EPERM)?;
         let focus = self.pm_focus;
         if self.pm_queue(frame) != Some(queue) || self.pm_parent_frame(focus) != Some(frame) {
             return Err(EPERM);
         }
-        let mut changed = false;
+        let flags = change.flags | forwarded_flags;
+        let mut actions = u32::from(flags) << 16;
+        if flags & FRAME_FOCUS_SKIP_DEFAULT != 0 { return Ok([focus, actions]); }
         if gaining {
             let slot = self.pm_slot(frame).ok_or(ENOENT)?;
             let (data, offset) = self.pm_data_range(slot, 24, 4)?;
             data.write(offset, &focus.to_le_bytes());
-            changed = self.pm_active != frame;
-            self.pm_active = frame;
-        } else if self.pm_active == frame && self.pm_parent_frame(change.target) != Some(frame) {
+            if self.pm_active != frame && flags & NO_RAISE == 0 { actions |= FRAME_FOCUS_RAISE; }
+            if flags & NO_SET_ACTIVE == 0 {
+                if self.pm_active != frame { actions |= FRAME_FOCUS_ACTIVATE; }
+                self.pm_active = frame;
+            }
+        } else if self.pm_active == frame && flags & NO_LOSE_ACTIVE == 0
+            && self.pm_parent_frame(change.target) != Some(frame)
+        {
             self.pm_active = 0;
-            changed = true;
+            actions |= FRAME_FOCUS_ACTIVATE;
         }
-        Ok([focus, u32::from(changed)])
+        Ok([focus, actions])
     }
 
     pub(crate) fn begin_pm_focus(&mut self, process: u32, queue: u32, target: u32) -> Result<u32, u32> {
+        self.begin_pm_focus_with_flags(process, queue, target, 0)
+    }
+
+    pub(crate) fn begin_pm_focus_with_flags(&mut self, process: u32, queue: u32, target: u32, flags: u16) -> Result<u32, u32> {
         if self.pm_focus_change.is_some() { return Err(EBUSY); }
         if target != 0 && !self.pm_in_subtree(1, target) { return Err(ENOENT); }
         if target != self.pm_focus {
-            self.pm_focus_change = Some(PmFocusChange { process, queue, target, committed: false });
+            self.pm_focus_change = Some(PmFocusChange { process, queue, target, flags, committed: false });
         }
         Ok(self.pm_focus)
     }
@@ -3067,23 +3087,49 @@ mod tests {
         assert_eq!(windows.pm_activation_target(frame), Ok(client));
         assert_eq!(windows.pm_activation_target(other), Err(ENOENT));
         assert_eq!(windows.begin_pm_focus(10, 20, sibling), Ok(0));
-        assert_eq!(windows.apply_pm_frame_focus(20, frame, true), Err(EPERM));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, true, 0), Err(EPERM));
         assert_eq!(windows.commit_pm_focus(20, sibling), Ok(()));
         assert_eq!(windows.pm_active_window(), 0);
-        assert_eq!(windows.apply_pm_frame_focus(21, frame, true), Err(EPERM));
-        assert_eq!(windows.apply_pm_frame_focus(20, frame, true), Ok([sibling, 1]));
+        assert_eq!(windows.apply_pm_frame_focus(21, frame, true, 0), Err(EPERM));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, true, 0), Ok([sibling, 3]));
         assert_eq!(windows.pm_active_window(), frame);
         assert_eq!(windows.query_pm_data(frame, 24, 4), Ok(sibling));
         assert_eq!(windows.end_pm_focus(20), Ok(()));
 
         assert_eq!(windows.begin_pm_focus(11, 21, other), Ok(sibling));
-        assert_eq!(windows.apply_pm_frame_focus(20, frame, false), Ok([sibling, 1]));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, false, 0), Ok([sibling, 1]));
         assert_eq!(windows.pm_active_window(), 0);
         assert_eq!(windows.commit_pm_focus(21, other), Ok(()));
         assert_eq!(windows.end_pm_focus(21), Ok(()));
         assert_eq!(windows.pm_activation_target(client), Ok(sibling));
         windows.release_pm(sibling);
         assert_eq!(windows.pm_activation_target(frame), Ok(client));
+    }
+
+    #[test]
+    fn focus_flags_can_retain_the_active_frame_without_retaining_focus() {
+        let mut windows = SessionWindows::new();
+        let (first, second) = (
+            windows.reserve_pm_configured(10, 20, PmWindowSpec {
+                parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+            }).unwrap(),
+            windows.reserve_pm_configured(11, 21, PmWindowSpec {
+                parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+            }).unwrap(),
+        );
+        assert_eq!(windows.begin_pm_focus(10, 20, first), Ok(0));
+        assert_eq!(windows.commit_pm_focus(20, first), Ok(()));
+        assert_eq!(windows.apply_pm_frame_focus(20, first, true, 0), Ok([first, 3]));
+        assert_eq!(windows.end_pm_focus(20), Ok(()));
+
+        assert_eq!(windows.begin_pm_focus_with_flags(11, 21, second, 0x4c), Ok(first));
+        assert_eq!(windows.apply_pm_frame_focus(20, first, false, 0), Ok([first, 0x4c0000]));
+        assert_eq!(windows.commit_pm_focus(21, second), Ok(()));
+        assert_eq!(windows.apply_pm_frame_focus(21, second, true, 0), Ok([second, 0x4c0000]));
+        assert_eq!(windows.pm_focus(), second);
+        assert_eq!(windows.pm_active_window(), first);
+        assert_eq!(windows.query_pm_data(second, 24, 4), Ok(second));
+        assert_eq!(windows.end_pm_focus(21), Ok(()));
     }
 
     #[test]

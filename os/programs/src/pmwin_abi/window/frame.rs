@@ -48,7 +48,7 @@ const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
 extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
         WM_FOCUSCHANGE => {
-            super::frame_focus_change(thread, hwnd, first, second as u16 != 0);
+            super::frame_focus_change(thread, hwnd, first, second as u32);
             0
         }
         WM_ACTIVATE | WM_SETFOCUS | WM_SETSELECTION => {

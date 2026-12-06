@@ -703,6 +703,12 @@ pub extern "C" fn WINQUERYFOCUS(thread: &Thread<'_>, desktop: u32, lock: u32) ->
     unsafe { (DCPU32_PMWIN_QUEUE.query_focus)(thread, desktop, lock) }
 }
 
+#[link_section = ".text.os2.286"]
+#[no_mangle]
+pub extern "C" fn WINFOCUSCHANGE(thread: &mut Thread<'_>, desktop: u32, target: u32, flags: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.focus_change)(thread, desktop, target, flags) }
+}
+
 #[link_section = ".text.os2.79"]
 #[no_mangle]
 pub extern "C" fn WINSETACTIVEWINDOW(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
