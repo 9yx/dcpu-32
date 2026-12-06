@@ -12,6 +12,8 @@ type Sid = [u32; 4];
 struct Delta<'a> {
     sid: Sid,
     name: &'a [u8],
+    author: &'a [u8],
+    kind_record: &'a [u8],
     predecessor: u32,
     removed: bool,
     include: Vec<u32>,
@@ -323,18 +325,20 @@ fn read_deltas(archive: &[u8]) -> Result<(Lines<'_>, BTreeMap<u32, Delta<'_>>), 
         }
         if counts.next().is_some() { return Err(FORMAT); }
         let mut fields = words(control(lines.next().ok_or(FORMAT)?, b'd').ok_or(FORMAT)?);
-        let removed = match fields.next() {
-            Some(b"D") => false,
-            Some(b"R") => true,
+        let kind_record = fields.next().ok_or(FORMAT)?;
+        let removed = match kind_record {
+            b"D" => false,
+            b"R" => true,
             _ => return Err(FORMAT),
         };
         let name = fields.next().ok_or(FORMAT)?;
         let (sid, count) = sid(name)?;
         if count != 2 && count != 4 { return Err(FORMAT); }
-        let serial = number(fields.nth(3).ok_or(FORMAT)?)?;
+        let author = fields.nth(2).ok_or(FORMAT)?;
+        let serial = number(fields.next().ok_or(FORMAT)?)?;
         let predecessor = number(fields.next().ok_or(FORMAT)?)?;
         if serial == 0 || predecessor >= serial || fields.next().is_some() { return Err(FORMAT); }
-        let mut delta = Delta { sid, name, predecessor, removed, include: Vec::new(), exclude: Vec::new(), ignore: Vec::new() };
+        let mut delta = Delta { sid, name, author, kind_record, predecessor, removed, include: Vec::new(), exclude: Vec::new(), ignore: Vec::new() };
         loop {
             let line = lines.next().ok_or(FORMAT)?;
             let (code, list) = match line.get(..2) {
@@ -429,6 +433,12 @@ fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Hea
     Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks })
 }
 
+fn weave_control(line: &[u8]) -> Result<(u8, u32), DecodeError> {
+    let code = *line.get(1).ok_or(FORMAT)?;
+    let sequence = number(control(line, code).ok_or(FORMAT)?)?;
+    Ok((code, sequence))
+}
+
 fn walk_weave(
     lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
     mut data: impl FnMut(&[u8], bool) -> Result<(), DecodeError>,
@@ -438,8 +448,7 @@ fn walk_weave(
     for line in lines {
         if !line.ends_with(b"\n") { return Err(FORMAT); }
         if line.starts_with(b"\x01") {
-            let code = *line.get(1).ok_or(FORMAT)?;
-            let sequence = number(control(line, code).ok_or(FORMAT)?)?;
+            let (code, sequence) = weave_control(line)?;
             let applied = applied.contains(&sequence);
             match code {
                 b'I' | b'D' if deltas.contains_key(&sequence) => {
@@ -485,7 +494,7 @@ pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
             return Err(FORMAT);
         }
     }
-    if deltas.is_empty() || lines.clone().next().is_none() { return Err(FORMAT); }
+    if deltas.is_empty() || (!revisions.is_empty() && lines.clone().next().is_none()) { return Err(FORMAT); }
     if let Some(default) = header.default_sid { sid(default)?; }
     let mut terminator = false;
     walk_weave(lines, &deltas, &BTreeSet::new(), |line, _| {
@@ -496,7 +505,7 @@ pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
         }
         Ok(())
     })?;
-    if header.encoded && !terminator { return Err(FORMAT); }
+    if header.encoded && !revisions.is_empty() && !terminator { return Err(FORMAT); }
     Ok(Inspection { module: header.module, kind: header.kind, revisions })
 }
 
@@ -510,6 +519,51 @@ pub(super) fn repair_checksum(archive: &mut [u8]) -> Result<(), DecodeError> {
     seal(archive);
     inspect(archive)?;
     Ok(())
+}
+
+pub(super) fn same_sid(left: &[u8], right: &[u8]) -> bool {
+    sid(left).is_ok_and(|id| sid(right) == Ok(id))
+}
+
+pub(super) fn remove_delta(
+    archive: &[u8], revision: &[u8], authorized: impl FnOnce(&[u8]) -> bool,
+) -> Result<Vec<u8>, DecodeError> {
+    let (requested, _) = sid(revision)?;
+    let (mut lines, deltas) = read_deltas(archive)?;
+    read_header(&mut lines, None)?;
+    let (&serial, target) = deltas.iter().find(|(_, delta)| !delta.removed && delta.sid == requested)
+        .ok_or(b"SCCS revision not found".as_slice())?;
+    if !authorized(target.author) { return Err(b"user is not authorized to remove SCCS delta"); }
+    if deltas.values().any(|delta| !delta.removed && (delta.predecessor == serial
+        || delta.include.contains(&serial) || delta.exclude.contains(&serial) || delta.ignore.contains(&serial)))
+    {
+        return Err(b"SCCS delta is used by another revision");
+    }
+
+    walk_weave(lines.clone(), &deltas, &BTreeSet::new(), |_, _| Ok(()))?;
+    let header_end = archive.iter().position(|&byte| byte == b'\n').ok_or(FORMAT)? + 1;
+    let marker = line_offset(archive, target.kind_record);
+    let weave = lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line));
+    let mut output = b"\x01h00000\n".to_vec();
+    output.extend_from_slice(&archive[header_end..marker]);
+    output.push(b'R');
+    output.extend_from_slice(&archive[marker + 1..weave]);
+
+    let mut inserted = false;
+    for line in lines {
+        if line.starts_with(b"\x01") {
+            let (code, sequence) = weave_control(line)?;
+            if sequence == serial {
+                inserted = code == b'I';
+                continue;
+            }
+            if inserted { return Err(b"SCCS insertion contains another delta"); }
+        }
+        if !inserted { output.extend_from_slice(line); }
+    }
+    seal(&mut output);
+    inspect(&output)?;
+    Ok(output)
 }
 
 fn decode_revision<'a>(
@@ -560,7 +614,7 @@ fn decode_revision<'a>(
             serial: deltas.keys().next_back().ok_or(FORMAT)?.checked_add(1).ok_or(FORMAT)?,
             encoded, include: included, exclude: excluded,
             ignore: listed_deltas(&deltas, new.ignore)?,
-            ids: deltas.values().map(|delta| delta.sid).collect(),
+            ids: deltas.values().filter(|delta| !delta.removed).map(|delta| delta.sid).collect(),
         })
     } else {
         None

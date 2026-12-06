@@ -50,6 +50,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs val [-s] [-m name] [-r SID] [-y type] file...` checks SCCS v4 histories and reports discrepancies using a POSIX status bitmask. `sccs val -` reads one argument list per line. `sccs admin -h` checks history structure and checksum. `sccs admin -z` repairs the checksum and publishes the change only if the resulting history passes validation.
 
+`sccs rmdel -r SID file...` removes an unchecked-out branch tip that no other live revision depends on. It preserves the other revisions and permits reuse of the removed SID. The delta author, history owner, or directory owner may remove the delta.
+
 `sccs sact file...` lists pending checkouts. `sccs unget [-ns] [-r sid] file...` cancels a checkout belonging to the caller. Use `-n` to keep the edited file. Both commands accept directory operands or a list of history paths on stdin with `-`.
 
 `cmp [-l|-s] file1 file2` compares two files, or a file and standard input if one of the operands is `-`. By default, it prints the position of the first difference, counting bytes and lines from one. `-l` lists the differing byte pairs in octal form. `-s` suppresses output. The return code is 0 on match, 1 on difference, 2 on error. [Code](src/bin/cmp.rs) · [Guest check](../tests/cmp.py)

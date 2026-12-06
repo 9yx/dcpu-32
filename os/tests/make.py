@@ -1299,6 +1299,73 @@ $ exit 0
 console: stopped
 """
 
+# GNU CSSC rmdel -r1.2 on sccs_history(b"discard").
+sccs_rmdel_oracle = (
+    b"\x01h10900\n"
+    b"\x01s 00001/00001/00000\n\x01d R 1.2 26/01/01 00:00:00 test 2 1\n\x01c update\n\x01e\n"
+    b"\x01s 00001/00000/00000\n\x01d D 1.1 26/01/01 00:00:00 test 1 0\n\x01c initial\n\x01e\n"
+    b"\x01u\n\x01U\n\x01f e 0\n\x01t\n\x01T\n\x01I 1\nall: ; @echo old-history\n\x01E 1\n"
+)
+sccs_rmdel_script = br"""set -e
+cd /tmp
+echo initial > initial
+/bin/sccs admin -fb -iinitial s.source
+/bin/sccs get -es s.source
+echo trunk > source
+/bin/sccs delta -sytrunk s.source
+/bin/sccs get -es -b -r1.1 s.source
+echo branch > source
+/bin/sccs delta -sybranch s.source
+/bin/sccs get -sp -r1.1 s.source > before-base
+/bin/sccs get -sp -r1.2 s.source > before-trunk
+/bin/sccs get -es -r1.1.1.1 s.source
+/bin/cp s.source history-before
+/bin/cp p.source pending-before
+if /bin/sccs rmdel -r 1.1.1.1 s.source 2>/dev/null; then exit 71; fi
+if /bin/sccs rmdel -r1.1 s.source 2>/dev/null; then exit 72; fi
+/bin/cmp s.source history-before
+/bin/cmp p.source pending-before
+/bin/sccs unget -s s.source
+/bin/printf '%s\n' s.source | /bin/sccs rmdel -r1.1.1.1 -
+/bin/sccs admin -h s.source
+status=0
+/bin/sccs val -s -r1.1.1.1 s.source || status=$?
+test "$status" -eq 4
+/bin/sccs get -sp -r1.1 s.source > after-base
+/bin/sccs get -sp -r1.2 s.source > after-trunk
+/bin/cmp before-base after-base
+/bin/cmp before-trunk after-trunk
+/bin/sccs get -es -b -r1.1 s.source
+echo reused > source
+/bin/sccs delta -syreused s.source
+test "$(/bin/sccs get -sp -r1.1.1.1 s.source)" = reused
+/bin/sccs admin -h s.source
+/bin/cp /s.selection s.selection
+if /bin/sccs rmdel -r1.1.1.1 s.selection 2>/dev/null; then exit 73; fi
+/bin/cmp /s.selection s.selection
+/bin/cp /s.binary s.binary
+/bin/sccs rmdel -r1.2 s.binary
+/bin/sccs get -sp s.binary > binary-after
+/bin/cmp binary-after /binary-first
+/bin/sccs rmdel -r1.1 s.binary
+/bin/sccs admin -h s.binary
+status=0
+/bin/sccs val -s -r1.1 s.binary || status=$?
+test "$status" -eq 4
+test ! -e z.source
+test ! -e z.binary
+/bin/mkdir discard
+/bin/cp /s.discard discard/s.discard
+/bin/sccs rmdel -r1.2 discard
+/bin/cmp discard/s.discard /expected-rmdel
+echo sccs-rmdel-ok
+"""
+sccs_rmdel_expected = b"""$ /bin/sh /sccs-rmdel-checks
+sccs-rmdel-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1333,6 +1400,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-rmdel-checks", sccs_rmdel_script),
+            ("s.discard", sccs_history(b"discard")), ("expected-rmdel", sccs_rmdel_oracle),
             ("sccs-val-checks", sccs_val_script), ("expected-val-report", sccs_val_report),
             ("s.val", sccs_val_history), ("s.bad-sum", sccs_val_bad_sum), ("s.bad-weave", sccs_val_bad_weave),
             ("s.selection", sccs_selection_history),
@@ -1398,6 +1467,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),
         (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),
         (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),
     ):
