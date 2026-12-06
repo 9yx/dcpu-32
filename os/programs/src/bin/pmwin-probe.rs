@@ -1182,6 +1182,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_dialog_construction(&entry, test, &mut thread, hab)?;
     check_static_controls(&entry, test, &mut thread, local)?;
     check_static_images(&entry, test, &mut thread, local)?;
+    check_static_pointer(&entry, test, &mut thread, hab, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
@@ -1398,6 +1399,34 @@ fn check_static_images(
         || query(thread, icon, Some(&mut position)) != 1
         || position.width <= 0 || position.width != position.height
         || destroy(thread, icon) != 1 || create(thread, 11, 49, 145, c"#32767".as_ptr().cast()) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_static_pointer(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, owner: u32,
+) -> Result<(), u32> {
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let create = |thread: &mut Thread<'_>, style: u32, id, x| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_TOP,
+            owner, height: 20, width: 40, y: 80, x,
+            style: 0x8000_0000 | style, text: c"".as_ptr().cast(),
+            class: 0xffff_0005usize as *const u8, parent: HWND_DESKTOP,
+        })
+    };
+    let below = create(thread, 1, 50, 90);
+    let above = create(thread, 6, 51, 96);
+    if below == 0 || above == 0 { return Err(line!()); }
+    write_all(1, b"native PMWIN static pointer\n").map_err(|_| line!())?;
+    let mut message = Message::default();
+    if (api.get)(thread, hab, Some(&mut message), 0, 0x71, 0x71) != 1
+        || message.window != below || message.param1 != 0x0005_000c
+        || destroy(thread, above) != 1 || destroy(thread, below) != 1
     {
         return Err(line!());
     }

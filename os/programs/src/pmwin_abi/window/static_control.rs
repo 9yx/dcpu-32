@@ -25,15 +25,14 @@ const SS_SYSICON: u32 = 11;
 
 const SM_SETHANDLE: u32 = 0x0100;
 const SM_QUERYHANDLE: u32 = 0x0101;
-const WM_HITTEST: u32 = 0x000c;
-const HT_TRANSPARENT: usize = usize::MAX;
+use dcpu32_user::ninep::pm_queue::{CS_HITTEST, HT_TRANSPARENT, WM_HITTEST};
 const DLGC_STATIC: usize = 0x0008;
 const SYSCLR_WINDOWSTATICTEXT: i32 = -26;
 const SYSCLR_BACKGROUND: i32 = -24;
 const SYSCLR_WINDOW: i32 = -20;
 const SYSCLR_WINDOWFRAME: i32 = -19;
 
-pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0, window_data: 0 };
+pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: CS_HITTEST, window_data: 0 };
 
 fn kind(style: u32) -> u32 { style & 0x007f }
 
@@ -193,7 +192,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         }
         WM_ENABLE => { invalidate_rect(thread, hwnd, None, 0); 0 }
         WM_HITTEST if matches!(kind(query_window_ulong(thread, hwnd, -2)),
-            SS_GROUPBOX | SS_FGNDRECT..=SS_BKGNDFRAME) => HT_TRANSPARENT,
+            SS_GROUPBOX | SS_FGNDRECT..=SS_BKGNDFRAME) => HT_TRANSPARENT as usize,
         WM_QUERYDLGCODE => DLGC_STATIC,
         WM_MATCHMNEMONIC => with_title(hwnd, |text| {
             usize::from(draw_text::mnemonic_matches(text, first as u16))

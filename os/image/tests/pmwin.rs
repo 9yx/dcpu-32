@@ -24,10 +24,17 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut flash_initial = None;
     let mut flashed = false;
     let mut track_phase = 0;
+    let mut hit_test = false;
     // Cover button and modal message-box painting, the flash timer and tracking round trips.
     for _ in 0..670_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
+        let static_pointer = b"native PMWIN static pointer\n";
+        if !hit_test && output.windows(static_pointer.len()).any(|line| line == static_pointer) {
+            let height = machine.bus.hgc().unwrap().frame().height as u16;
+            assert!(machine.bus.receive_pointer(102, height - 1 - 85, 1, 1));
+            hit_test = true;
+        }
         let press = b"native PMWIN press key\n";
         if !pressed && output.windows(press.len()).any(|line| line == press) {
             assert!(machine.bus.receive_key(b'A', 0x1e, 0));
@@ -161,7 +168,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             }
         }
         if output.windows(success.len()).any(|line| line == success) {
-            assert!(released && child_painted);
+            assert!(released && child_painted && hit_test);
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);

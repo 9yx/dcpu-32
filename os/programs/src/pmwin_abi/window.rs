@@ -1292,8 +1292,10 @@ fn create_named_window(
     };
     let mut reply = [0; 4];
     let mut request = [0; 20 + CLASS_NAME_LIMIT];
+    let operation = if class.style & wire::CS_HITTEST != 0 { wire::CREATE_HIT_TEST_WINDOW }
+        else { wire::CREATE_NAMED_WINDOW };
     request[..16].copy_from_slice(&wire::window_request_with_value(
-        create.id as u16, class.window_data as u16, wire::CREATE_NAMED_WINDOW, parent,
+        create.id as u16, class.window_data as u16, operation, parent,
         create.style | (class.style & CLASS_WINDOW_STYLES),
     ));
     request[16..20].copy_from_slice(&session_window(create.owner).to_le_bytes());
@@ -1762,6 +1764,7 @@ pub(super) extern "C" fn def_window_proc(
     thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize,
 ) -> usize {
     match id {
+        wire::WM_HITTEST if is_window_enabled(thread, hwnd) == 0 => return wire::HT_ERROR as usize,
         dcpu32_win_user::pmwin::WM_MENUSELECT => return 1,
         dcpu32_win_user::pmwin::WM_HELP => return help::default_window(thread, hwnd, first, second),
         dcpu32_win_user::pmwin::WM_CHAR if menu::tracking::activate_for_child(thread, hwnd, first, second) => return 1,

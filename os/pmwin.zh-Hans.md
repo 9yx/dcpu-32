@@ -120,6 +120,8 @@ HK_HELP 按后注册者优先的顺序调用当前消息队列的帮助钩子，
 
 WinStaticWndProc 绘制格式化文本、助记符、分组框、填充矩形、边框和半色调图形。几何控件在收到 WM_HITTEST 时返回 HT_TRANSPARENT。
 
+处理物理指针输入时，图形服务向带有 CS_HITTEST 的窗口发送 WM_HITTEST。收到 HT_TRANSPARENT 后，服务继续检查该窗口后方的窗口。指针捕获优先，投递的消息保留原始事件的坐标和时间。
+
 静态图像控件显示 WinLoadDlg 从 NE 资源加载的位图和图标，也可以按资源编号显示系统图标。SM_SETHANDLE 和 SM_QUERYHANDLE 同步使用进程本地句柄。WM_ADJUSTWINDOWPOS 根据图像调整控件大小。
 
 在对话框模板中，图像资源 ID 可以写成 `#` 加十进制数字，也可以编码成 `0xff` 加两个小端序 ID 字节。 WinCreateWindow 对系统图标接受这两种格式。SM_SETHANDLE 成功时返回传入的句柄。

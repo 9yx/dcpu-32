@@ -247,6 +247,7 @@ struct PmWindow {
     owner: u32,
     child_id: u16,
     style: u32,
+    hit_test: bool,
     bounds: [i32; 4],
     visible: bool,
     positioned: bool,
@@ -657,12 +658,20 @@ impl SessionWindows {
         let id = self.reserve(process)?;
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
-            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, positioned: false, iconified: false,
+            Some(PmWindow { queue, parent, owner, child_id, style, hit_test: false, bounds: [0; 4], visible: false, positioned: false, iconified: false,
                 paint_generation: 0, destroy_registrations: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
         self.pm_classes[slot][..class.len()].copy_from_slice(class);
         Ok(PM_HWND | id)
+    }
+
+    pub(crate) fn enable_pm_hit_test(&mut self, hwnd: u32) {
+        if let Some(window) = self.pm_window_mut(hwnd) { window.hit_test = true; }
+    }
+
+    pub(crate) fn pm_hit_test(&self, hwnd: u32) -> bool {
+        self.pm_window(hwnd).is_some_and(|window| window.hit_test)
     }
 
     fn pm_slot(&self, hwnd: u32) -> Option<usize> {
@@ -1069,6 +1078,13 @@ impl SessionWindows {
     pub(crate) fn pm_window_from_point(
         &self, hwnd: u32, point: [i32; 2], descendants: bool, desktop: [i32; 2],
     ) -> Option<u32> {
+        self.pm_window_at_point(hwnd, point, descendants, desktop, |_| true)
+    }
+
+    pub(crate) fn pm_window_at_point(
+        &self, hwnd: u32, point: [i32; 2], descendants: bool, desktop: [i32; 2],
+        accept: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
         fn contains([left, bottom, right, top]: [i64; 4], [x, y]: [i64; 2]) -> bool {
             (left..right).contains(&x) && (bottom..top).contains(&y)
         }
@@ -1086,16 +1102,18 @@ impl SessionWindows {
             absolute
         };
         if !contains(screen, absolute) { return None; }
-        if self.pm_window(hwnd).is_some_and(|window| window.iconified) { return Some(hwnd); }
+        if self.pm_window(hwnd).is_some_and(|window| window.iconified) {
+            return accept(hwnd).then_some(hwnd);
+        }
 
         self.windows.iter().flatten().filter_map(|window| {
             let candidate = window.id | PM_HWND;
-            if candidate == hwnd || window.pm.is_none() { return None; }
+            if candidate == hwnd || window.pm.is_none() || !accept(candidate) { return None; }
             let placement = self.pm_geometry(candidate, hwnd)?;
             (contains(placement.clip, [x, y]) && (descendants || placement.depth == 1))
                 .then_some((candidate, placement.depth))
         }).max_by(|&a, &b| self.compare_pm_surfaces(a, b))
-            .map(|(target, _)| target).or(Some(hwnd))
+            .map(|(target, _)| target).or_else(|| accept(hwnd).then_some(hwnd))
     }
 
     pub(crate) fn pm_desktop_surface(&self, process: u32, hwnd: u32) -> Option<[i32; 4]> {
