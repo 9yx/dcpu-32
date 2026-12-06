@@ -413,7 +413,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `mesg` 显示或更改其他用户写入终端的权限。该工具按顺序检查 stdin、stdout 和 stderr。`mesg y` 启用组写入和其他用户写入，`mesg n` 禁用它们。9P 服务器在从 PTY 或启动控制台的 `/dev/console` 上应用该模式。新的打开操作会检查当前模式。它可以由所有者或 root 更改。[入口点](src/bin/mesg.rs) · [客户机检查](../tests/who.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/mesg.html)
 
-`write user [terminal]` 在 utmpx 中查找接收者的会话，并通过文件服务打开其终端进行写入。如果未指定终端，命令选择第一个可写入的终端。新打开的权限由设备模式决定，`mesg` 会更改该模式。文本可以从标准输入、文件或通过管道传递。发送者需要一个已注册的带终端会话。该命令使用 C 语言环境的字符分类，并以八进制形式传递不可打印字节。[入口点](src/bin/write.rs) · [客户机检查](../tests/who.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/write.html)
+`write user [terminal]` 在 utmpx 中查找接收者的会话，并通过文件服务打开其终端进行写入。如果未指定终端，命令选择第一个可写入的终端。新打开的权限由设备模式决定，`mesg` 会更改该模式。文本可以从标准输入、文件或通过管道传递。发送者需要一个已注册的带终端会话。该命令按原编码发送 `LC_CTYPE` 定义的可打印字符和空白字符。接收方的终端应使用相同的编码。无法识别的字节和其他不可打印字节以八进制转义显示。[入口点](src/bin/write.rs) · [客户机检查](../tests/who.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/write.html)
 
 <a id="десятичные-вычисления"></a>
 

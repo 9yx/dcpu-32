@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+#[path = "common/display.rs"]
+mod display;
+
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicI32, Ordering::Relaxed},
@@ -10,18 +13,22 @@ use dcpu32_programs::{
     calendar_format,
     io::{diagnostic, write_all},
     startup::Startup,
-    terminal_messages::{device_path, terminal_name},
+    terminal_messages::{device_path, escape_text, terminal_name},
 };
 use dcpu32_user::{
     close, ctermid, exit, isatty, open, read, ttyname, EINTR, EIO, ENOENT, ENOTTY,
     O_NOCTTY, O_NOFOLLOW, O_WRONLY, TTY_NAME_MAX,
     config::LOGIN_NAME_MAX, login::getlogin,
+    ffi::{iswprint, iswspace},
     signal::{sigaction, SigAction, SIGINT},
     time::{clock_gettime, CLOCK_REALTIME},
     utmpx::{self, USER_PROCESS},
 };
 
 dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
 
 static RECIPIENT: AtomicI32 = AtomicI32::new(-1);
 
@@ -172,19 +179,35 @@ fn announce(fd: i32, user: &[u8], line: &[u8], zone: &[u8]) -> Result<(), u32> {
 }
 
 fn transfer(fd: i32) -> Result<(), u32> {
+    let decode = display::decode_from_environment(|value, width| {
+        let pass = match value {
+            7 | 9..=13 => true,
+            0..=31 | 127 => false,
+            _ => iswprint(value) != 0 || iswspace(value) != 0,
+        };
+        (width, pass)
+    }, (1, false));
     let mut out = Output { fd, data: [0; 1024], used: 0 };
-    let mut input = [0; 256];
+    const BLOCK: usize = 256;
+    // UTF-8 needs at most three carry bytes. The other locale encodings are single-byte.
+    let mut input = [0; BLOCK + 3];
+    let mut pending = 0;
     loop {
-        match read(0, &mut input) {
+        match read(0, input.get_mut(pending..pending + BLOCK).ok_or(EIO)?) {
             Ok(0) => break,
             Ok(count) => {
-                out.escaped(&input[..count])?;
+                let end = pending + count;
+                let used = escape_text(&input[..end], false, &decode, |bytes| out.put(bytes))?;
+                input.copy_within(used..end, 0);
+                pending = end - used;
                 out.flush()?;
             }
             Err(EINTR) => continue,
             Err(error) => return Err(error),
         }
     }
+    escape_text(&input[..pending], true, &decode, |bytes| out.put(bytes))?;
+    out.flush()?;
     write_all(fd, b"EOT\n")
 }
 
@@ -211,19 +234,8 @@ impl Output {
     }
 
     fn escaped(&mut self, input: &[u8]) -> Result<(), u32> {
-        for &byte in input {
-            if matches!(byte, b' '..=b'~' | 7 | b'\t'..=b'\r') {
-                self.put(&[byte])?;
-            } else {
-                self.put(&[
-                    b'\\',
-                    b'0' + (byte >> 6),
-                    b'0' + (byte >> 3 & 7),
-                    b'0' + (byte & 7),
-                ])?;
-            }
-        }
-        Ok(())
+        let ascii = |bytes: &[u8]| Some((1, matches!(bytes[0], b' '..=b'~' | 7 | b'\t'..=b'\r')));
+        escape_text(input, true, &ascii, |bytes| self.put(bytes)).map(|_| ())
     }
 }
 

@@ -129,8 +129,12 @@ with TemporaryDirectory() as temp:
     configured = temp / "configured.ustar"
     archive_files(volume, ("sh", "who", "mesg", "mkdir", "cat"),
                   (("records", records), ("checks", checks), ("invalid", bytes(181))))
+    utf8_prefix = b"a" * 255 + "🙂 Л\u2003".encode()
+    legacy_message = "Привет\n".encode("cp1251")
     archive_files(configured, ("sh", "who", "date", "write", "echo"),
-                  (("etc/console-login", b"root\n"), ("message", b"hello\x1b\x07\n")))
+                  (("etc/console-login", b"root\n"), ("message", b"hello\x1b\x07\n"),
+                   ("utf8-message", utf8_prefix + b"\x1b\x9b\xff\t\n\xe2\x82"),
+                   ("legacy-message", legacy_message)))
     events = temp / "events"
     first_step = b"date -u 111423002023 >/dev/null"
     second_step = b"date -u 111423452023 >/dev/null"
@@ -153,9 +157,21 @@ with TemporaryDirectory() as temp:
         b" new time Nov 14 23:45\n"
         b"root tty Nov 14 22:13\nconsole: stopped\n"
     )
+    utf8 = b"TZ=UTC0 LC_CTYPE=C.UTF-8 write root </utf8-message"
+    legacy = b"TZ=UTC0 LC_CTYPE=ru_RU.CP1251 write root </legacy-message"
+    posix = b"TZ=UTC0 LC_ALL=C LC_CTYPE=ru_RU.CP1251 write root </legacy-message"
+    message_header = b"\n\nMessage from root (tty) [Nov 14 22:13]...\n\x07\x07"
+    locale_commands = b"\n".join((utf8, legacy, posix, b"exit", b""))
+    locale_output = (
+        b"$ " + utf8 + message_header + utf8_prefix + b"\\033\\233\\377\t\n\\342\\202EOT\n"
+        b"$ " + legacy + message_header + legacy_message + b"EOT\n"
+        b"$ " + posix + message_header + b"\\317\\360\\350\\342\\345\\362\nEOT\n"
+        b"$ exit\nconsole: stopped\n"
+    )
     for image in (direct, ninep):
         boot(image, volume, b"sh /checks\nexit $?\n", expected)
         boot(image, configured, commands, configured_output)
         interrupt_write(image, configured)
+        boot(image, configured, locale_commands, locale_output)
 
 print("who, mesg, and write passed through both guest profiles")
