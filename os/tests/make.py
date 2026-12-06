@@ -987,6 +987,46 @@ $ exit 0
 console: stopped
 """
 
+sccs_edit_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS
+/bin/cp /keyword-history SCCS/s.keyword
+/bin/sccs get -s keyword
+/bin/sccs get -es keyword
+test "$(/bin/cat keyword)" = 'all: ; @echo %I%'
+read old next author stamp time < SCCS/p.keyword
+test "$old" = 1.2
+test "$next" = 1.3
+test -n "$author"
+test -n "$stamp"
+test -n "$time"
+test ! -e SCCS/z.keyword
+echo 'working edit' > keyword
+/bin/cp SCCS/p.keyword saved
+if /bin/sccs get -es keyword 2>/dev/null; then exit 59; fi
+/bin/cmp saved SCCS/p.keyword
+test "$(/bin/cat keyword)" = 'working edit'
+/bin/cp /s.selection s.branch
+/bin/sccs get -es -r1.1 -i1.1.1.1 s.branch
+read old next author stamp time include < p.branch
+test "$old" = 1.1
+test "$next" = 1.1.2.1
+test "$include" = '-i1.1.1.1'
+test ! -e z.branch
+/bin/cp /keyword-history s.conflict
+echo 'existing edit' > conflict
+if /bin/sccs get -es s.conflict 2>/dev/null; then exit 60; fi
+test ! -e p.conflict
+test ! -e z.conflict
+test "$(/bin/cat conflict)" = 'existing edit'
+echo sccs-edit-ok
+"""
+sccs_edit_expected = b"""$ /bin/sh /sccs-edit-checks
+sccs-edit-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1017,6 +1057,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-selection-checks", sccs_selection_script),
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
+            ("sccs-edit-checks", sccs_edit_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1071,6 +1112,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
+        (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):

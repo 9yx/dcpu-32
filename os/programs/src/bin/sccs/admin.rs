@@ -1,10 +1,9 @@
 //! Initialize an SCCS history through the guest POSIX filesystem.
 use alloc::{format, vec::Vec};
 
-use dcpu32_programs::{calendar::LocalTime, io::{diagnostic, input, number}, startup::Startup};
-use dcpu32_user::{accounts::getpwuid, calendar::format, getuid, time::{clock_gettime, CLOCK_REALTIME}};
+use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 
-use super::{history::{initial_history, InitialDelta}, history_path, publish_file, read_file, split_path, Error, NAME};
+use super::{edit, history::{initial_history, InitialDelta}, history_path, publish_file, read_file, split_path, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -87,30 +86,19 @@ impl Create {
         let description = options.description.map(|path| input(path, read_file)).transpose()
             .map_err(|_| b"cannot read SCCS description".as_slice())?.unwrap_or_default();
 
-        let now = clock_gettime(CLOCK_REALTIME).map_err(|_| b"cannot read guest clock".as_slice())?;
-        let timezone = start.environment_value(c"TZ").map_or(b"".as_slice(), |value| value.to_bytes());
-        let local = LocalTime::new(now.tv_sec, timezone).ok_or(b"invalid SCCS timestamp".as_slice())?;
-        let mut timestamp = Vec::new();
-        format::format(&mut |bytes: &[u8]| { timestamp.extend_from_slice(bytes); Ok(()) },
-            b"%y/%m/%d %H:%M:%S", &local).map_err(|_| b"cannot format SCCS timestamp".as_slice())?;
-
-        let uid = getuid().map_err(|_| b"cannot read user ID".as_slice())?;
-        let mut account = [0; 1024];
-        let name = getpwuid(uid, &mut account).ok().flatten().map(|user| user.name.to_bytes());
-        let mut uid_bytes = [0; 20];
-        let author = name.filter(|name| !name.is_empty() && !name.iter().any(u8::is_ascii_whitespace))
-            .unwrap_or_else(|| number(u64::from(uid), &mut uid_bytes));
+        let timestamp = edit::timestamp(start)?;
+        let author = edit::identity()?;
         let default_comment = || {
             let mut comment = b"date and time created ".to_vec();
             comment.extend_from_slice(&timestamp);
             comment.extend_from_slice(b" by ");
-            comment.extend_from_slice(author);
+            comment.extend_from_slice(&author);
             comment
         };
         let comment = options.comment.map_or_else(default_comment, <[u8]>::to_vec);
         let sid = format!("{}.1", options.release.unwrap_or(1));
         let contents = initial_history(InitialDelta {
-            sid: sid.as_bytes(), timestamp: &timestamp, author, comment: &comment,
+            sid: sid.as_bytes(), timestamp: &timestamp, author: &author, comment: &comment,
             description: &description, source: &source, binary: options.binary,
         })?;
         Ok(Self { contents })
@@ -121,6 +109,6 @@ impl Create {
         let module = name.strip_prefix(b"s.").unwrap_or(name);
         if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid history name"); }
         let path = history_path(path);
-        publish_file(&path, &self.contents, None).map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+        publish_file(&path, &self.contents, None, 0o444).map_err(|_| b"cannot create history without replacing an existing file".as_slice())
     }
 }

@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "sccs/admin.rs"]
 mod admin;
+#[path = "sccs/edit.rs"]
+mod edit;
 #[path = "sccs/history.rs"]
 mod history;
 #[path = "common/uu.rs"]
@@ -13,7 +15,7 @@ mod uu;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{ENOENT, close, fchmod, link, lstat, read, rename, unlink};
+use dcpu32_user::{ENOENT, NGROUPS_MAX, close, fchmod, getgid, getgroups, link, lstat, read, rename, unlink};
 use dcpu32_user::{stat::{S_IFMT, S_IFREG, Stat}, temporary::mkstemp};
 
 dcpu32_programs::entry!(run);
@@ -29,13 +31,15 @@ struct Options<'a> {
     stdout: bool,
     quiet: bool,
     raw: bool,
+    edit: bool,
+    branch: bool,
     selection: history::Selection<'a>,
 }
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();
     match args.next() {
-        Some(b"get") => run_get(args),
+        Some(b"get") => run_get(start, args),
         Some(b"admin") => admin::run(start, args),
         _ => {
             diagnostic(NAME, b"", b"usage: sccs get ... | sccs admin ...");
@@ -44,7 +48,7 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 }
 
-fn run_get<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+fn run_get<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut options = Options::default();
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -56,6 +60,8 @@ fn run_get<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
                 b'p' => options.stdout = true,
                 b's' => options.quiet = true,
                 b'k' => options.raw = true,
+                b'e' => options.edit = true,
+                b'b' => options.branch = true,
                 b'r' | b'i' | b'x' => {
                     let Some(value) = (if rest.is_empty() { args.next() } else { Some(rest) }) else {
                         return usage();
@@ -75,7 +81,7 @@ fn run_get<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
     if args.peek().is_none() { return usage(); }
     let mut failed = false;
     for name in args {
-        if let Err(message) = get(name, &options) {
+        if let Err(message) = get(start, name, &options) {
             diagnostic(NAME, name, message);
             failed = true;
         }
@@ -84,11 +90,11 @@ fn run_get<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs get [-kps] [-r sid] [-i list] [-x list] file...");
+    diagnostic(NAME, b"", b"usage: sccs get [-bekps] [-r sid] [-i list] [-x list] file...");
     2
 }
 
-fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+fn get(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
     let (parent, name) = split_path(path);
     let (history_path, working_path, module) = if let Some(module) = name.strip_prefix(b"s.") {
         let working_parent = if parent == b"SCCS/" {
@@ -101,18 +107,43 @@ fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
         (history_path(path), path.to_vec(), name)
     };
     if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
-    let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
-    let revision = history::decode(&archive, &options.selection, module, !options.raw)?;
-    if options.stdout {
-        write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())?;
+    let retrieve = |edit| {
+        let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
+        let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), edit)?;
+        let output = || {
+            if options.stdout {
+                write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())
+            } else {
+                let original = working_file(&working_path)?;
+                let mode = if options.raw || options.edit { 0o644 } else { 0o444 };
+                publish_file(&working_path, &revision.text, original, mode)
+            }
+        };
+        if let Some(edit) = edit {
+            edit::reserve(&history_path, &revision, &options.selection, edit.person, &edit::timestamp(start)?, output)?;
+        } else {
+            output()?;
+        }
+        if !options.quiet {
+            let fd = if options.stdout { 2 } else { 1 };
+            write_all(fd, revision.id).and_then(|()| write_all(fd, b"\n")).map_err(|_| b"cannot write revision ID".as_slice())?;
+            if let Some(next) = revision.next {
+                write_all(fd, b"new delta ").and_then(|()| write_all(fd, &next)).and_then(|()| write_all(fd, b"\n"))
+                    .map_err(|_| b"cannot write next revision ID".as_slice())?;
+            }
+        }
+        Ok(())
+    };
+    if options.edit {
+        let author = edit::identity()?;
+        let mut groups = [0; NGROUPS_MAX + 1];
+        let count = getgroups(&mut groups[..NGROUPS_MAX]).map_err(|_| b"cannot read group IDs".as_slice())?;
+        groups[count] = getgid().map_err(|_| b"cannot read group ID".as_slice())?;
+        let context = history::Edit { person: &author, groups: &groups[..=count], branch: options.branch };
+        edit::locked(&history_path, || retrieve(Some(&context)))
     } else {
-        install(&working_path, &revision.text)?;
+        retrieve(None)
     }
-    if !options.quiet {
-        let fd = if options.stdout { 2 } else { 1 };
-        write_all(fd, revision.id).and_then(|()| write_all(fd, b"\n")).map_err(|_| b"cannot write revision ID".as_slice())?;
-    }
-    Ok(())
 }
 
 fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
@@ -140,16 +171,11 @@ fn working_file(path: &[u8]) -> Result<Option<Stat>, Error> {
     }
 }
 
-fn install(path: &[u8], text: &[u8]) -> Result<(), Error> {
-    let original = working_file(path)?;
-    publish_file(path, text, original)
-}
-
-fn publish_file(path: &[u8], text: &[u8], original: Option<Stat>) -> Result<(), Error> {
+fn publish_file(path: &[u8], text: &[u8], original: Option<Stat>, mode: u32) -> Result<(), Error> {
     let (parent, _) = split_path(path);
     let mut temporary = joined(parent, b".sccs-XXXXXX");
     let fd = mkstemp(&mut temporary).map_err(|_| b"cannot create working file".as_slice())?;
-    let prepared = write_all(fd, text).and_then(|()| fchmod(fd, 0o444));
+    let prepared = write_all(fd, text).and_then(|()| fchmod(fd, mode));
     let closed = close(fd);
     let result = prepared.and(closed).map_err(|_| b"cannot prepare working file".as_slice()).and_then(|()| {
         if let Some(before) = original {

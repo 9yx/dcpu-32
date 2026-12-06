@@ -20,6 +20,7 @@ struct Delta<'a> {
 pub(super) struct Revision<'a> {
     pub id: &'a [u8],
     pub text: Vec<u8>,
+    pub next: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -27,6 +28,12 @@ pub(super) struct Selection<'a> {
     pub revision: Option<&'a [u8]>,
     pub include: Option<&'a [u8]>,
     pub exclude: Option<&'a [u8]>,
+}
+
+pub(super) struct Edit<'a> {
+    pub person: &'a [u8],
+    pub groups: &'a [u32],
+    pub branch: bool,
 }
 
 pub(super) struct InitialDelta<'a> {
@@ -129,6 +136,28 @@ fn control(line: &[u8], code: u8) -> Option<&[u8]> {
     tail.first().is_none_or(u8::is_ascii_whitespace).then(|| tail.trim_ascii())
 }
 
+fn next_sid(deltas: &BTreeMap<u32, Delta<'_>>, base: Sid, branch: bool, release: u32) -> Result<Vec<u8>, DecodeError> {
+    let active = deltas.values().filter(|delta| !delta.removed);
+    let [r, l, b, s] = base;
+    let later = active.clone().any(|delta| {
+        let next = delta.sid;
+        if b == 0 { next[2] == 0 && next > base } else { next[..3] == base[..3] && next[3] > s }
+    });
+    if branch || later {
+        let maximum = active.filter(|delta| delta.sid[..2] == base[..2]).map(|delta| delta.sid[2]).max().unwrap_or(0);
+        let branch = maximum.checked_add(1).ok_or(FORMAT)?;
+        return Ok(format!("{r}.{l}.{branch}.1").into_bytes());
+    }
+    if release > r { return Ok(format!("{release}.1").into_bytes()); }
+    if b == 0 {
+        let level = l.checked_add(1).ok_or(FORMAT)?;
+        Ok(format!("{r}.{level}").into_bytes())
+    } else {
+        let sequence = s.checked_add(1).ok_or(FORMAT)?;
+        Ok(format!("{r}.{l}.{b}.{sequence}").into_bytes())
+    }
+}
+
 fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BTreeSet<u32>, DecodeError> {
     let mut applied = BTreeSet::new();
     let mut serial = selected;
@@ -196,6 +225,7 @@ fn listed_deltas(deltas: &BTreeMap<u32, Delta<'_>>, list: Option<&[u8]>) -> Resu
 
 pub(super) fn decode<'a>(
     archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
+    edit: Option<&Edit<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let mut lines = archive.split_inclusive(|&byte| byte == b'\n');
     let header = lines.next().ok_or(FORMAT)?;
@@ -243,12 +273,32 @@ pub(super) fn decode<'a>(
         if deltas.insert(serial, delta).is_some() { return Err(FORMAT); }
     }
 
-    if !lines.by_ref().any(|line| control(line, b'U') == Some(b"")) { return Err(FORMAT); }
+    let mut restricted = false;
+    let mut authorized = false;
+    loop {
+        let line = lines.next().ok_or(FORMAT)?;
+        if control(line, b'U') == Some(b"") { break; }
+        let Some(edit) = edit else { continue; };
+        let line = line.trim_ascii();
+        if line.is_empty() { continue; }
+        restricted = true;
+        let denied = line.starts_with(b"!");
+        let entry = line.strip_prefix(b"!").unwrap_or(line);
+        if entry == edit.person || number(entry).is_ok_and(|group| edit.groups.contains(&group)) {
+            if denied { return Err(b"user is not authorized to edit SCCS history"); }
+            authorized = true;
+        }
+    }
+    if restricted && !authorized { return Err(b"user is not authorized to edit SCCS history"); }
     let mut default_sid = None;
     let mut module = module;
     let mut kind = b"".as_slice();
     let mut custom = b"".as_slice();
     let mut encoded = false;
+    let mut branches = false;
+    let mut floor = 0;
+    let mut ceiling = u32::MAX;
+    let mut locks = b"".as_slice();
     loop {
         let line = lines.next().ok_or(FORMAT)?;
         if control(line, b't') == Some(b"") { break; }
@@ -259,6 +309,10 @@ pub(super) fn decode<'a>(
             Some(b'm') => module = value,
             Some(b't') => kind = value,
             Some(b'q') => custom = value,
+            Some(b'b') => branches = true,
+            Some(b'f') if edit.is_some() => floor = number(value)?,
+            Some(b'c') if edit.is_some() => ceiling = number(value)?,
+            Some(b'l') if edit.is_some() => locks = value,
             Some(b'e') => match value {
                 b"0" => encoded = false,
                 b"1" => encoded = true,
@@ -270,9 +324,27 @@ pub(super) fn decode<'a>(
     if !lines.by_ref().any(|line| control(line, b'T') == Some(b"")) { return Err(FORMAT); }
 
     let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
+    let new_release = if edit.is_some() && count == 1
+        && deltas.values().all(|delta| delta.removed || delta.sid[0] < prefix[0])
+    {
+        prefix[0]
+    } else {
+        0
+    };
     let (&selected, delta) = deltas.iter().filter(|(_, delta)| {
-        !delta.removed && delta.sid[..count] == prefix[..count] && (count >= 3 || delta.sid[2] == 0)
+        !delta.removed && (new_release != 0 || delta.sid[..count] == prefix[..count]) && (count >= 3 || delta.sid[2] == 0)
     }).max_by_key(|(_, delta)| delta.sid).ok_or(b"SCCS revision not found".as_slice())?;
+    let next = if let Some(edit) = edit {
+        let next = next_sid(&deltas, delta.sid, edit.branch && branches, new_release)?;
+        let (next_id, _) = sid(&next)?;
+        if !(floor..=ceiling).contains(&next_id[0]) { return Err(b"SCCS release is outside the permitted range"); }
+        for lock in locks.split(|byte| byte.is_ascii_whitespace() || *byte == b',').filter(|lock| !lock.is_empty()) {
+            if lock == b"a" || number(lock)? == delta.sid[0] { return Err(b"SCCS release is locked"); }
+        }
+        Some(next)
+    } else {
+        None
+    };
     let mut applied = applied_deltas(&deltas, selected)?;
     let excluded = listed_deltas(&deltas, selection.exclude)?;
     applied.retain(|serial| !excluded.contains(serial));
@@ -312,7 +384,7 @@ pub(super) fn decode<'a>(
     } else {
         raw
     };
-    Ok(Revision { id: delta.name, text })
+    Ok(Revision { id: delta.name, text, next })
 }
 
 fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
