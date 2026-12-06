@@ -44,7 +44,7 @@ exit
 
 XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时恢复缺失或过时的源文件。工作副本上的任意写权限位都会阻止替换。内置配方会调用客户机的 `sccs` 命令，也可以在 makefile 中提供自定义配方。未指定 `-f` 且普通 makefile 不存在时，`make` 依次查找 `s.makefile`、`SCCS/s.makefile`、`s.Makefile` 和 `SCCS/s.Makefile`，并从 `sccs get -s -p` 的输出读取所选版本。
 
-`sccs get [-kps] [-r sid] 文件...` 从 SCCS v4 文本历史中提取修订版。`-p` 写入标准输出，`-s` 省略修订标识，`-k` 保留关键字原文。未指定 `-p` 时生成只读工作文件。目前未支持编码的历史、增量选择覆盖或 SCCS v6 格式。[命令](src/bin/sccs.rs) · 目前支持展开 `I R L B S M Y Q Z W` 关键字。 [历史解码器](src/bin/sccs/history.rs) · [客户机测试](../tests/make.py)
+`sccs get [-kps] [-r sid] 文件...` 从 SCCS v4 文本历史中提取修订版。`-p` 写入标准输出，`-s` 省略修订标识，`-k` 保留关键字原文。未指定 `-p` 时生成只读工作文件。提取时遵循历史中的增量包含、排除和忽略记录。目前未支持编码的历史或 SCCS v6 格式。[命令](src/bin/sccs.rs) · 目前支持展开 `I R L B S M Y Q Z W` 关键字。 [历史解码器](src/bin/sccs/history.rs) · [客户机测试](../tests/make.py)
 
 `cmp [-l|-s] file1 file2` 比较两个文件，或者如果其中一个操作数是 `-`，则比较文件和标准输入。默认情况下，它打印第一个差异的位置，从 1 开始计数字节和行。`-l` 以八进制形式列出不同的字节对。`-s` 抑制输出。返回码在匹配时为 0，在差异时为 1，在错误时为 2。[代码](src/bin/cmp.rs) · [客户机检查](../tests/cmp.py)
 

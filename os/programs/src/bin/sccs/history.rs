@@ -1,5 +1,5 @@
 //! SCCS v4 text history decoding. This module has no filesystem dependencies.
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
 
 type DecodeError = &'static [u8];
 const FORMAT: DecodeError = b"invalid SCCS v4 history";
@@ -10,7 +10,9 @@ struct Delta<'a> {
     name: &'a [u8],
     predecessor: u32,
     removed: bool,
-    has_overrides: bool,
+    include: Vec<u32>,
+    exclude: Vec<u32>,
+    ignore: Vec<u32>,
 }
 
 pub(super) struct Revision<'a> {
@@ -46,6 +48,46 @@ fn control(line: &[u8], code: u8) -> Option<&[u8]> {
     tail.first().is_none_or(u8::is_ascii_whitespace).then(|| tail.trim_ascii())
 }
 
+fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BTreeSet<u32>, DecodeError> {
+    let mut applied = BTreeSet::new();
+    let mut serial = selected;
+    while serial != 0 {
+        let delta = deltas.get(&serial).filter(|delta| !delta.removed).ok_or(FORMAT)?;
+        applied.insert(serial);
+        serial = delta.predecessor;
+    }
+
+    // Work from newer to older so that an included delta can add its own inclusions.
+    // An inclusion names a delta directly; the selected revision supplies the ancestry.
+    for (serial, delta) in deltas.range(..=selected).rev() {
+        if applied.contains(serial) {
+            for included in &delta.include {
+                if deltas.get(included).is_none_or(|delta| delta.removed) { return Err(FORMAT); }
+                applied.insert(*included);
+            }
+        }
+    }
+    // An older delta's exclusions still apply if a newer delta excludes that delta later.
+    for (serial, delta) in deltas.range(..=selected) {
+        if applied.contains(serial) {
+            for excluded in &delta.exclude {
+                if !deltas.contains_key(excluded) { return Err(FORMAT); }
+                applied.remove(excluded);
+            }
+        }
+    }
+    // Ignoring a delta suppresses that delta's changes and leaves its ancestors available.
+    for (serial, delta) in deltas.range(..=selected).rev() {
+        if applied.contains(serial) {
+            for ignored in &delta.ignore {
+                if !deltas.contains_key(ignored) { return Err(FORMAT); }
+                applied.remove(ignored);
+            }
+        }
+    }
+    Ok(applied)
+}
+
 pub(super) fn decode<'a>(
     archive: &'a [u8], requested: Option<&[u8]>, module: &[u8], keywords: bool,
 ) -> Result<Revision<'a>, DecodeError> {
@@ -77,17 +119,23 @@ pub(super) fn decode<'a>(
         let serial = number(fields.nth(3).ok_or(FORMAT)?)?;
         let predecessor = number(fields.next().ok_or(FORMAT)?)?;
         if serial == 0 || predecessor >= serial || fields.next().is_some() { return Err(FORMAT); }
-        let mut has_overrides = false;
+        let mut delta = Delta { sid, name, predecessor, removed, include: Vec::new(), exclude: Vec::new(), ignore: Vec::new() };
         loop {
             let line = lines.next().ok_or(FORMAT)?;
-            match line.get(..2) {
+            let (code, list) = match line.get(..2) {
                 Some(b"\x01e") if control(line, b'e') == Some(b"") => break,
-                Some(b"\x01i" | b"\x01x" | b"\x01g") => has_overrides = true,
-                Some(b"\x01c" | b"\x01m") => (),
+                Some(b"\x01i") => (b'i', &mut delta.include),
+                Some(b"\x01x") => (b'x', &mut delta.exclude),
+                Some(b"\x01g") => (b'g', &mut delta.ignore),
+                Some(b"\x01c" | b"\x01m") => continue,
                 _ => return Err(FORMAT),
+            };
+            for field in words(control(line, code).ok_or(FORMAT)?) {
+                let reference = number(field)?;
+                if reference == 0 || reference > serial { return Err(FORMAT); }
+                if reference != serial { list.push(reference); }
             }
         }
-        let delta = Delta { sid, name, predecessor, removed, has_overrides };
         if deltas.insert(serial, delta).is_some() { return Err(FORMAT); }
     }
 
@@ -116,15 +164,7 @@ pub(super) fn decode<'a>(
     let (&selected, delta) = deltas.iter().filter(|(_, delta)| {
         !delta.removed && delta.sid[..count] == prefix[..count] && (count >= 3 || delta.sid[2] == 0)
     }).max_by_key(|(_, delta)| delta.sid).ok_or(b"SCCS revision not found".as_slice())?;
-    let mut active = Vec::new();
-    let mut serial = selected;
-    while serial != 0 {
-        let entry = deltas.get(&serial).filter(|entry| !entry.removed).ok_or(FORMAT)?;
-        if entry.has_overrides { return Err(b"SCCS delta selection overrides are unsupported"); }
-        active.push(serial);
-        serial = entry.predecessor;
-    }
-    active.reverse();
+    let applied = applied_deltas(&deltas, selected)?;
 
     let mut open = BTreeMap::new();
     let mut visible = false;
@@ -133,7 +173,7 @@ pub(super) fn decode<'a>(
         if line.starts_with(b"\x01") {
             let code = *line.get(1).ok_or(FORMAT)?;
             let sequence = number(control(line, code).ok_or(FORMAT)?)?;
-            let applied = active.binary_search(&sequence).is_ok();
+            let applied = applied.contains(&sequence);
             match code {
                 b'I' | b'D' if deltas.contains_key(&sequence) => {
                     let disposition = if code == b'I' { Some(applied) } else { applied.then_some(false) };

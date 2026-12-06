@@ -772,6 +772,101 @@ def sccs_history(result):
     )
     return b"\x01h%05d\n" % (sum(payload) & 0xFFFF) + payload
 
+# GNU CSSC generated the branch, merge and exclusion. The last delta also
+# has a stored ignore record, which GNU CSSC independently reads back.
+sccs_selection_history = (
+    b'\x01h30689\n'
+    b'\x01s 00001/00000/00004\n'
+    b'\x01d D 1.5 26/01/01 00:00:00 test 6 5\n'
+    b'\x01g 3\n'
+    b'\x01c ignore\n'
+    b'\x01e\n'
+    b'\x01s 00001/00000/00003\n'
+    b'\x01d D 1.4 26/01/01 00:00:00 test 5 4\n'
+    b'\x01x 2\n'
+    b'\x01c exclude\n'
+    b'\x01e\n'
+    b'\x01s 00001/00000/00003\n'
+    b'\x01d D 1.3 26/01/01 00:00:00 test 4 3\n'
+    b'\x01i 2\n'
+    b'\x01c include\n'
+    b'\x01e\n'
+    b'\x01s 00001/00000/00001\n'
+    b'\x01d D 1.2 26/01/01 00:00:00 test 3 1\n'
+    b'\x01c trunk\n'
+    b'\x01e\n'
+    b'\x01s 00001/00000/00001\n'
+    b'\x01d D 1.1.1.1 26/01/01 00:00:00 test 2 1\n'
+    b'\x01c branch\n'
+    b'\x01e\n'
+    b'\x01s 00001/00000/00000\n'
+    b'\x01d D 1.1 26/01/01 00:00:00 test 1 0\n'
+    b'\x01c initial\n'
+    b'\x01e\n'
+    b'\x01u\n'
+    b'\x01U\n'
+    b'\x01f b\n'
+    b'\x01f e 0\n'
+    b'\x01t\n'
+    b'\x01T\n'
+    b'\x01I 1\n'
+    b'base\n'
+    b'\x01E 1\n'
+    b'\x01I 2\n'
+    b'branch\n'
+    b'\x01E 2\n'
+    b'\x01I 3\n'
+    b'trunk\n'
+    b'\x01E 3\n'
+    b'\x01I 4\n'
+    b'included\n'
+    b'\x01E 4\n'
+    b'\x01I 5\n'
+    b'excluded\n'
+    b'\x01E 5\n'
+    b'\x01I 6\n'
+    b'ignored\n'
+    b'\x01E 6\n'
+)
+sccs_bad_selection = sccs_selection_history.split(b"\n", 1)[1].replace(b"\x01g 3\n", b"\x01g 99\n")
+sccs_bad_selection = b"\x01h%05d\n" % (sum(sccs_bad_selection) & 0xFFFF) + sccs_bad_selection
+sccs_selection_script = b"""set -e
+for revision in 1.1 1.1.1.1 1.2 1.3 1.4 1.5; do
+    echo "$revision"
+    /bin/sccs get -sp -r"$revision" /s.selection
+done
+if /bin/sccs get -sp /s.bad-selection 2>/dev/null; then exit 53; fi
+echo sccs-selection-ok
+"""
+sccs_selection_expected = b"""$ /bin/sh /sccs-selection-checks
+1.1
+base
+1.1.1.1
+base
+branch
+1.2
+base
+trunk
+1.3
+base
+branch
+trunk
+included
+1.4
+base
+trunk
+included
+excluded
+1.5
+base
+included
+excluded
+ignored
+sccs-selection-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -799,6 +894,8 @@ with TemporaryDirectory() as temporary:
             ("archive-inference.mk", archive_inference_rules), ("archive-inference-checks", archive_inference_script),
             ("sccs.mk", sccs_rules), ("sccs-checks", sccs_script),
             ("sccs-default-checks", sccs_default_script),
+            ("sccs-selection-checks", sccs_selection_script),
+            ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
             ("history-upper", sccs_history(b"history-upper")),
             ("local-history-upper", sccs_history(b"local-history-upper")),
             ("history-lower", sccs_history(b"history-lower")),
@@ -847,6 +944,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /goal-checks\nexit 0\n", goal_expected),
         (b"/bin/sh /sccs-checks\nexit 0\n", sccs_expected),
         (b"/bin/sh /sccs-default-checks\nexit 0\n", sccs_default_expected),
+        (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
