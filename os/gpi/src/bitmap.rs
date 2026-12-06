@@ -838,7 +838,8 @@ impl<'a> Bitmap<'a> {
         Ok(bitmap)
     }
 
-    pub(crate) fn raster(&self) -> (&[u8], &[Rgb]) {
+    /// Packed, bottom-up scan lines and their indexed-color palette.
+    pub fn raster(&self) -> (&[u8], &[Rgb]) {
         (&self.bytes, self.palette)
     }
 

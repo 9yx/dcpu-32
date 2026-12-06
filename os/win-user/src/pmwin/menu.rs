@@ -39,6 +39,8 @@ pub struct MenuItemInfo {
     pub attributes: u16,
     pub id: u16,
     pub submenu: u32,
+    /// With MIS_BITMAP, a nonzero value passed for a new image addresses a live
+    /// native GPI Bitmap borrowed until the local synchronous message returns.
     pub handle: u32,
 }
 

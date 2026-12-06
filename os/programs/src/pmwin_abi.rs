@@ -319,10 +319,12 @@ extern "C" fn destroy(thread: &mut Thread<'_>, queue: u32) -> u32 {
 }
 
 extern "C" fn post(_thread: &mut Thread<'_>, queue: u32, id: u16, param1: u32, param2: u32, _stamp: &PostStamp) -> u32 {
+    if window::menu::local_pointer_message(u32::from(id)) { return 0; }
     send(&wire::post(queue, id, param1, param2))
 }
 
 extern "C" fn post_window(thread: &mut Thread<'_>, window: u32, id: u16, param1: u32, param2: u32) -> u32 {
+    if window::menu::local_pointer_message(u32::from(id)) { return 0; }
     if window == 0 {
         let Some(queue) = owner().and_then(|owner| thread.current_queue(owner)) else { return 0; };
         send(&wire::post(queue, id, param1, param2))
@@ -343,6 +345,7 @@ extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: us
     if let Some(proc) = thread.window_proc(hwnd) {
         return proc(thread, hwnd, u32::from(id), first, second);
     }
+    if window::menu::local_pointer_message(u32::from(id)) { return 0; }
     let (Ok(first), Ok(second)) = (u32::try_from(first), u32::try_from(second)) else { return 0; };
     let Ok(call) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
     let result = write_record(call, &wire::send_message(queue.0, hwnd, id, first, second))
@@ -354,6 +357,7 @@ extern "C" fn send_window(thread: &mut Thread<'_>, hwnd: u32, id: u16, first: us
 extern "C" fn broadcast_message(
     thread: &mut Thread<'_>, parent: u32, id: u16, first: u32, second: u32, flags: u16,
 ) -> u32 {
+    if window::menu::local_pointer_message(u32::from(id)) { return 0; }
     let Some(queue) = window::queue_descriptor(thread) else { return 0; };
     let parent = if parent == 0 { 1 } else { window::session_window(parent) };
     let record = wire::broadcast(queue.0, parent, id, first, second, flags);

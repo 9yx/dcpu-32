@@ -1612,7 +1612,119 @@ fn check_bitmap_menu_paint(
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
         return Err(line!());
     }
-    bitmap_drawing
+    bitmap_drawing?;
+    check_application_menu_bitmaps(entry, thread, menu, bar.height)
+}
+
+#[inline(never)]
+fn check_application_menu_bitmaps(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    menu: u32, original_height: i32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{bitmap::{delete_bitmap, Bitmap, BitmapInfo}, Rgb};
+    use dcpu32_win_user::pmwin::{
+        MenuItemInfo, MIS_BITMAP, MM_DELETEITEM, MM_INSERTITEM, MM_QUERYITEM, MM_SETITEM, MM_SETITEMHANDLE,
+    };
+
+    let send_window: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let post_window: PostWindow = unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let send = |thread: &mut Thread<'_>, id, first, second| send_window(thread, menu, id as u16, first, second);
+
+    let mut palette = [Rgb::BLACK; 16];
+    palette[1] = Rgb::WHITE;
+    let mut first_pixels = [0; 96];
+    first_pixels[0] = 0x10;
+    let mut second_pixels = [0; 112];
+    second_pixels[0] = 0x01;
+    let make = |height, pixels| Bitmap::new(BitmapInfo { width: 2, height, bits: 4 }, &palette, pixels);
+    let mut first = Some(make(24, &first_pixels).map_err(|_| line!())?);
+    let mut second = Some(make(28, &second_pixels).map_err(|_| line!())?);
+    let first_handle = core::ptr::from_ref(first.as_ref().unwrap()) as u32;
+    let second_handle = core::ptr::from_ref(second.as_ref().unwrap()) as u32;
+    let mut item = MenuItemInfo { position: -1, style: MIS_BITMAP, id: 471, handle: first_handle, ..MenuItemInfo::default() };
+    if send(thread, MM_INSERTITEM, core::ptr::from_ref(&item) as usize, 0) != 1
+        || send(thread, MM_QUERYITEM, 471, core::ptr::from_mut(&mut item) as usize) != 1
+        || (item.position, item.handle) != (1, first_handle)
+    {
+        return Err(line!());
+    }
+
+    delete_bitmap(&mut first).map_err(|_| line!())?;
+    item.attributes = 0x2000;
+    if send(thread, MM_SETITEM, 0, core::ptr::from_ref(&item) as usize) != 1 {
+        return Err(line!());
+    }
+    check_application_menu_pels(entry, thread, menu, 24, [Rgb::WHITE, Rgb::BLACK])?;
+
+    let message = Message { window: menu, id: MM_SETITEMHANDLE, param1: 471, param2: second_handle, ..Message::default() };
+    let anchor = thread.anchor();
+    if post_window(thread, menu, MM_SETITEMHANDLE as u16, 471, second_handle) != 0
+        || dispatch(thread, anchor, Some(&message)) != 0
+        || send(thread, MM_QUERYITEM, 471, core::ptr::from_mut(&mut item) as usize) != 1
+        || item.handle != first_handle
+    {
+        return Err(line!());
+    }
+
+    item.handle = second_handle;
+    if send(thread, MM_SETITEM, 0, core::ptr::from_ref(&item) as usize) != 1 {
+        return Err(line!());
+    }
+    delete_bitmap(&mut second).map_err(|_| line!())?;
+    check_application_menu_pels(entry, thread, menu, 28, [Rgb::BLACK, Rgb::WHITE])?;
+
+    let mut third_pixels = [0; 104];
+    third_pixels[0] = 0x11;
+    let mut third = Some(make(26, &third_pixels).map_err(|_| line!())?);
+    let third_handle = core::ptr::from_ref(third.as_ref().unwrap()) as usize;
+    if send(thread, MM_SETITEMHANDLE, 471, third_handle) != 1 {
+        return Err(line!());
+    }
+    delete_bitmap(&mut third).map_err(|_| line!())?;
+    check_application_menu_pels(entry, thread, menu, 26, [Rgb::WHITE, Rgb::WHITE])?;
+
+    let mut bar = WindowPos::default();
+    if send(thread, MM_SETITEMHANDLE, 471, 0) != 1
+        || position(thread, menu, Some(&mut bar)) != 1 || bar.height != original_height
+        || send(thread, MM_DELETEITEM, 471, 0) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_application_menu_pels(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    menu: u32, height: i32, expected: [dcpu32_gpi::Rgb; 2],
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Point};
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let mut bar = WindowPos::default();
+    if position(thread, menu, Some(&mut bar)) != 1 || bar.height != height + 2 {
+        return Err(line!());
+    }
+    send(thread, menu, WM_PAINT as u16, 0, 0);
+    let mut slot = cached_ps_storage();
+    let hps = get(menu, 0, 0, Some(&mut slot));
+    if hps.is_null() { return Err(line!()); }
+    let ps = slot.presentation().ok_or(line!())?;
+    let bottom = bar.height / 2 - height / 2;
+    let actual = [20, 21].map(|x| ps.pel_at(Point::new(x, bottom)));
+    if release(hps, Some(&mut slot)) != 1 || actual != expected.map(Ok) {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

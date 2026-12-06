@@ -43,13 +43,28 @@ struct MenuBitmap {
 
 impl MenuBitmap {
     fn copy(resource: BitmapResource<'_>) -> Option<Self> {
+        Self::copy_raster(resource.info, resource.pixels,
+            resource.colors.iter().map(|&[blue, green, red]| Rgb::new(red, green, blue)))
+    }
+
+    fn copy_raster(info: BitmapInfo, raster: &[u8], palette: impl ExactSizeIterator<Item = Rgb>) -> Option<Self> {
         let mut colors = Vec::new();
         let mut pixels = Vec::new();
-        colors.try_reserve_exact(resource.colors.len()).ok()?;
-        pixels.try_reserve_exact(resource.pixels.len()).ok()?;
-        colors.extend(resource.colors.iter().map(|&[blue, green, red]| Rgb::new(red, green, blue)));
-        pixels.extend_from_slice(resource.pixels);
-        Some(Self { info: resource.info, colors, pixels })
+        colors.try_reserve_exact(palette.len()).ok()?;
+        pixels.try_reserve_exact(raster.len()).ok()?;
+        colors.extend(palette);
+        pixels.extend_from_slice(raster);
+        Some(Self { info, colors, pixels })
+    }
+
+    fn from_local_handle(style: u16, handle: u32) -> Option<Option<Self>> {
+        if style & MIS_BITMAP == 0 || handle == 0 { return Some(None); }
+        let pointer = handle as usize as *const Bitmap<'_>;
+        if !pointer.is_aligned() { return None; }
+        // The native synchronous caller supplies a live Bitmap until the copy returns.
+        let bitmap = unsafe { &*pointer };
+        let (raster, palette) = bitmap.raster();
+        Self::copy_raster(bitmap.parameters(), raster, palette.iter().copied()).map(Some)
     }
 
     fn view(&self) -> Option<Bitmap<'_>> {
@@ -70,7 +85,7 @@ impl Item {
 }
 
 pub(in crate::pmwin_abi) fn local_pointer_message(message: u32) -> bool {
-    matches!(message, MM_INSERTITEM | MM_QUERYITEM | MM_SETITEM | MM_QUERYITEMTEXT | MM_SETITEMTEXT
+    matches!(message, MM_INSERTITEM | MM_QUERYITEM | MM_SETITEM | MM_QUERYITEMTEXT | MM_SETITEMHANDLE | MM_SETITEMTEXT
         | WM_MEASUREITEM | WM_DRAWITEM)
 }
 
@@ -328,6 +343,7 @@ fn renumber(items: &mut [Item], start: usize) {
 fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
     let Some(info) = read_item(first) else { return MID_ERROR; };
     let Some(text) = read_text(if info.style & MIS_TEXT != 0 { second } else { 0 }) else { return MID_ERROR; };
+    let Some(bitmap) = MenuBitmap::from_local_handle(info.style, info.handle) else { return MID_ERROR; };
     let Some(index) = edit_menu(hwnd, |items| {
         let index = if info.position == -1 { items.len() } else { usize::try_from(info.position).ok()? };
         if index > items.len() || items.len() > i16::MAX as usize { return None; }
@@ -336,7 +352,7 @@ fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> us
     }).flatten() else { return MID_ERROR; };
     let Some(previous_owner) = attach(thread, hwnd, info.submenu) else { return MID_ERROR; };
     if edit_menu(hwnd, |items| {
-        items.insert(index, Item { info, text, bitmap: None, owner_size: None, painted_attributes: None });
+        items.insert(index, Item { info, text, bitmap, owner_size: None, painted_attributes: None });
         renumber(items, index);
     }).is_none() {
         if info.submenu != 0 { set_owner(thread, info.submenu, previous_owner); }
@@ -380,6 +396,13 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
     let Some(mut info) = read_item(second) else { return 0; };
     let Some((menu, index)) = position(hwnd, info.id, (first >> 16) as u16 != 0) else { return 0; };
     let Some(old) = edit_menu(menu, |items| items[index].info) else { return 0; };
+    let replace_bitmap = (info.style ^ old.style) & MIS_BITMAP != 0 || info.handle != old.handle;
+    let bitmap = if replace_bitmap {
+        let Some(bitmap) = MenuBitmap::from_local_handle(info.style, info.handle) else { return 0; };
+        bitmap
+    } else {
+        None
+    };
     let previous_owner = if old.submenu == info.submenu {
         0
     } else {
@@ -388,8 +411,8 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
     };
     info.position = old.position;
     if edit_menu(menu, |items| {
-        if info.style & MIS_BITMAP == 0 || info.handle != old.handle {
-            items[index].bitmap = None;
+        if replace_bitmap {
+            items[index].bitmap = bitmap;
         }
         items[index].info = info;
         items[index].owner_size = None;
@@ -417,10 +440,10 @@ fn update(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second
                 item.info.attributes = (item.info.attributes & !mask) | (value & mask);
             }
             MM_SETITEMHANDLE => {
-                if item.info.handle != second as u32 {
-                    item.bitmap = None;
-                }
-                item.info.handle = second as u32;
+                let Ok(handle) = u32::try_from(second) else { return false; };
+                let Some(bitmap) = MenuBitmap::from_local_handle(item.info.style, handle) else { return false; };
+                item.bitmap = bitmap;
+                item.info.handle = handle;
                 item.owner_size = None;
             }
             MM_SETITEMTEXT if item.info.style & MIS_TEXT != 0 => {
