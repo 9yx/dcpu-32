@@ -7,14 +7,14 @@ use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 use super::{edit, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, Layout, publish_file, render, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
-struct Options<'a> {
-    quiet: bool,
-    keep: bool,
-    report: bool,
-    ignore: Option<&'a [u8]>,
-    revision: Option<&'a [u8]>,
-    comment: Option<&'a [u8]>,
-    requests: Option<&'a [u8]>,
+pub(super) struct Options<'a> {
+    pub(super) quiet: bool,
+    pub(super) keep: bool,
+    pub(super) report: bool,
+    pub(super) ignore: Option<&'a [u8]>,
+    pub(super) revision: Option<&'a [u8]>,
+    pub(super) comment: Option<&'a [u8]>,
+    pub(super) requests: Option<&'a [u8]>,
 }
 
 pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
@@ -60,7 +60,7 @@ fn usage() -> i32 {
     2
 }
 
-fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
     let (archive_path, working_path, _) = layout.paths(path)?;
     edit::locked(&archive_path, || {
         let author = edit::identity()?;

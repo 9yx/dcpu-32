@@ -1803,6 +1803,80 @@ $ exit 0
 console: stopped
 """
 
+sccs_checkpoint_script = br"""set -e
+cd /tmp
+echo 'first %I%' > initial
+/bin/sccs admin -iinitial s.source
+/bin/sccs edit -s s.source
+echo 'second %I%' > source
+/bin/sccs delget -s -ysecond s.source
+test "$(/bin/cat source)" = 'second 1.2'
+test ! -e p.source
+/bin/sccs edit -s s.source
+echo 'third %I%' > source
+/bin/sccs deledit -slythird s.source
+test "$(/bin/cat source)" = 'third %I%'
+read base next author date time < p.source
+test "$base" = 1.3
+test "$next" = 1.4
+test -s l.source
+read listed stamp time author < l.source
+test "$listed" = 1.3
+echo 'fourth %I%' > source
+/bin/sccs delget -sk -r1.4 -yfourth s.source
+test "$(/bin/cat source)" = 'fourth %I%'
+test ! -e p.source
+/bin/chmod a-w source
+/bin/sccs edit -s s.source
+echo 'fifth %I%' > source
+/bin/sccs admin -n s.block
+if /bin/sccs delget -syfifth s.source s.block 2>/dev/null; then exit 70; fi
+test ! -e source
+test ! -e p.source
+test "$(/bin/sccs get -sp s.source)" = 'fifth 1.5'
+test ! -e block
+/bin/sccs get -sc2512 -p /s.prs
+/bin/sccs get -sgL -c2512 /s.prs
+echo sccs-checkpoint-ok
+"""
+sccs_checkpoint_expected = b"""$ /bin/sh /sccs-checkpoint-checks
+all: ; @echo old-history
+**C 1.2\t26/01/01 00:00:00 test
+\tFIX-7
+\tupdate
+\tdetails
+
+    1.1\t25/12/31 00:00:00 test
+\tinitial
+
+sccs-checkpoint-ok
+$ exit 0
+console: stopped
+"""
+
+sccs_cutoff_script = br"""set -e
+cd /tmp
+/bin/cp /s.cutoff s.demo
+/bin/sccs get -esc2512 -i1.2 s.demo
+test "$(/bin/cat demo)" = 'all: ; @echo old-history'
+read base next user date time exclude < p.demo
+test "$base" = 1.1
+test "$next" = 1.1.1.1
+test "$exclude" = '-x1.2'
+echo edited > demo
+/bin/sccs delta -syedit s.demo
+test "$(/bin/sccs get -sp -r1.1.1.1 s.demo)" = edited
+test "$(/bin/sccs get -sp -r1.2 s.demo)" = 'all: ; @echo validated'
+echo sccs-cutoff-ok
+"""
+sccs_cutoff_payload = sccs_prs_payload.replace(b"\x01u\ntest\n\x01U", b"\x01u\n\x01U")
+sccs_cutoff_history = b"\x01h%05d\n" % (sum(sccs_cutoff_payload) & 0xFFFF) + sccs_cutoff_payload
+sccs_cutoff_expected = b"""$ /bin/sh /sccs-cutoff-checks
+sccs-cutoff-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1837,6 +1911,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-checkpoint-checks", sccs_checkpoint_script),
+            ("sccs-cutoff-checks", sccs_cutoff_script), ("s.cutoff", sccs_cutoff_history),
             ("sccs-create-checks", sccs_create_script),
             ("sccs-diffs-checks", sccs_diffs_script),
             ("sccs-clean-checks", sccs_clean_script),
@@ -1915,6 +1991,8 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-checkpoint-checks\nexit 0\n", sccs_checkpoint_expected),
+        (b"/bin/sh /sccs-cutoff-checks\nexit 0\n", sccs_cutoff_expected),
         (b"/bin/sh /sccs-create-checks\nexit 0\n", sccs_create_expected),
         (b"/bin/sh /sccs-diffs-checks\nexit 0\n", sccs_diffs_expected),
         (b"/bin/sh /sccs-clean-checks\nexit 0\n", sccs_clean_expected),

@@ -54,7 +54,14 @@ pub(super) fn reserve(
         line.push(b' ');
     }
     line.extend_from_slice(timestamp);
-    for (flag, list) in [(b" -i", selection.include), (b" -x", selection.exclude)] {
+    let (include, exclude) = revision.adjusted_lists.as_ref().map_or(
+        (selection.include, selection.exclude),
+        |(include, exclude)| (
+            (!include.is_empty()).then_some(include.as_slice()),
+            (!exclude.is_empty()).then_some(exclude.as_slice()),
+        ),
+    );
+    for (flag, list) in [(b" -i", include), (b" -x", exclude)] {
         if let Some(list) = list {
             line.extend_from_slice(flag);
             line.extend_from_slice(list);

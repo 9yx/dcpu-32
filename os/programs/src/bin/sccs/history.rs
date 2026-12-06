@@ -32,6 +32,8 @@ pub(super) struct Revision<'a> {
     pub id: &'a [u8],
     pub text: Vec<u8>,
     pub next: Option<Vec<u8>>,
+    pub summary: Option<Vec<u8>>,
+    pub adjusted_lists: Option<(Vec<u8>, Vec<u8>)>,
     policy: MrPolicy<'a>,
     trace: Option<Trace>,
 }
@@ -55,6 +57,7 @@ pub(super) struct Selection<'a> {
     pub exclude: Option<&'a [u8]>,
     pub cutoff: Option<report::Date>,
     pub top: bool,
+    pub summary: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -239,6 +242,7 @@ fn next_sid(deltas: &BTreeMap<u32, Delta<'_>>, base: Sid, branch: bool, release:
 
 fn applied_deltas(
     deltas: &BTreeMap<u32, Delta<'_>>, selected: u32, allow_removed: bool,
+    mut reasons: Option<&mut BTreeMap<u32, u8>>,
 ) -> Result<BTreeSet<u32>, DecodeError> {
     let mut applied = BTreeSet::new();
     let mut serial = selected;
@@ -255,6 +259,7 @@ fn applied_deltas(
             for included in &delta.include {
                 if deltas.get(included).is_none_or(|delta| !allow_removed && delta.removed) { return Err(FORMAT); }
                 applied.insert(*included);
+                if let Some(reasons) = &mut reasons { reasons.insert(*included, b'I'); }
             }
         }
     }
@@ -264,6 +269,7 @@ fn applied_deltas(
             for excluded in &delta.exclude {
                 if !deltas.contains_key(excluded) { return Err(FORMAT); }
                 applied.remove(excluded);
+                if let Some(reasons) = &mut reasons { reasons.insert(*excluded, b'X'); }
             }
         }
     }
@@ -273,6 +279,7 @@ fn applied_deltas(
             for ignored in &delta.ignore {
                 if !deltas.contains_key(ignored) { return Err(FORMAT); }
                 applied.remove(ignored);
+                if let Some(reasons) = &mut reasons { reasons.insert(*ignored, b'G'); }
             }
         }
     }
@@ -551,7 +558,7 @@ pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8]) -> Result
     validate_deltas(&deltas, header.default_sid, lines.clone().next().is_some())?;
     let module = header.module.unwrap_or(module);
     for (&serial, delta) in deltas.iter().rev().filter(|(_, delta)| !delta.removed) {
-        let applied = applied_deltas(&deltas, serial, false)?;
+        let applied = applied_deltas(&deltas, serial, false, None)?;
         let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None)?;
         let matches = if header.encoded {
             decode_binary(&raw)? == working
@@ -670,21 +677,36 @@ fn decode_revision<'a>(
     } else {
         None
     };
-    let mut applied = applied_deltas(&deltas, selected, false)?;
+    let mut reasons = selection.summary.then(BTreeMap::new);
+    let mut applied = applied_deltas(&deltas, selected, false, reasons.as_mut())?;
     let mut excluded = listed_deltas(&deltas, selection.exclude)?;
     applied.retain(|serial| !excluded.contains(serial));
     let included = listed_deltas(&deltas, selection.include)?;
     applied.extend(included.iter().copied());
-    if let Some(cutoff) = selection.cutoff {
-        let eligible = applied.iter().copied().filter_map(|serial| {
-            match report::Date::from_delta(&deltas[&serial]) {
-                Ok(date) if date <= cutoff => Some(Ok(serial)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            }
-        }).collect::<Result<BTreeSet<_>, _>>()?;
-        applied = eligible;
+    if let Some(reasons) = &mut reasons {
+        reasons.extend(excluded.iter().map(|&serial| (serial, b'X')));
+        reasons.extend(included.iter().map(|&serial| (serial, b'I')));
     }
+
+    let mut adjusted_lists = None;
+    if let Some(cutoff) = selection.cutoff {
+        let mut cut_off = BTreeSet::new();
+        for (&serial, delta) in deltas.iter().filter(|(_, delta)| !delta.removed) {
+            if (applied.contains(&serial) || reasons.is_some()) && report::Date::from_delta(delta)? > cutoff {
+                if applied.remove(&serial) { cut_off.insert(serial); }
+                if let Some(reasons) = &mut reasons { reasons.insert(serial, b'C'); }
+            }
+        }
+        if edit.is_some() && !cut_off.is_empty() {
+            let include = joined_sids(included.difference(&cut_off), &deltas);
+            let mut effective_excludes: BTreeSet<u32> = excluded.difference(&included).copied().collect();
+            effective_excludes.extend(cut_off);
+            let exclude = joined_sids(effective_excludes.iter(), &deltas);
+            adjusted_lists = Some((include, exclude));
+        }
+    }
+    let summary = reasons.map(|reasons| delta_summary(&deltas, &applied, &reasons));
+
     let mut trace = if let Some(new) = trace {
         excluded.retain(|serial| !included.contains(serial));
         Some(Trace {
@@ -707,7 +729,41 @@ fn decode_revision<'a>(
     } else {
         raw
     };
-    Ok(Revision { id: delta.name, text, next, trace, policy: MrPolicy { validator, kind } })
+    Ok(Revision { id: delta.name, text, next, summary, adjusted_lists, trace, policy: MrPolicy { validator, kind } })
+}
+
+fn joined_sids<'a>(serials: impl Iterator<Item = &'a u32>, deltas: &BTreeMap<u32, Delta<'_>>) -> Vec<u8> {
+    let mut list = Vec::new();
+    for serial in serials {
+        if !list.is_empty() { list.push(b','); }
+        list.extend_from_slice(deltas[serial].name);
+    }
+    list
+}
+
+fn delta_summary(deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>, reasons: &BTreeMap<u32, u8>) -> Vec<u8> {
+    let mut summary = Vec::new();
+    for (&serial, delta) in deltas.iter().rev().filter(|(_, delta)| !delta.removed) {
+        let used = applied.contains(&serial);
+        let reason = reasons.get(&serial).copied().unwrap_or(b' ');
+        summary.extend_from_slice(&[
+            if used { b' ' } else { b'*' },
+            if used || reason == b'G' { b' ' } else { b'*' },
+            if reason == b'G' { b' ' } else { reason },
+            b' ',
+        ]);
+        for part in [delta.name, b"\t", delta.date, b" ", delta.time, b" ", delta.author, b"\n"] {
+            summary.extend_from_slice(part);
+        }
+        for note in delta.notes.split_inclusive(newline) {
+            if let Some(text) = note.strip_prefix(b"\x01m").or_else(|| note.strip_prefix(b"\x01c")) {
+                summary.push(b'\t');
+                summary.extend_from_slice(text.strip_prefix(b" ").or_else(|| text.strip_prefix(b"\t")).unwrap_or(text));
+            }
+        }
+        summary.push(b'\n');
+    }
+    summary
 }
 
 fn collect_revision(

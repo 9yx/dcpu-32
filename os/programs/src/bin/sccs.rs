@@ -27,6 +27,8 @@ mod edit;
 mod prs;
 #[path = "sccs/rmdel.rs"]
 mod rmdel;
+#[path = "sccs/checkpoint.rs"]
+mod checkpoint;
 #[path = "sccs/clean.rs"]
 mod clean;
 #[path = "sccs/status.rs"]
@@ -66,6 +68,8 @@ struct Options<'a> {
     raw: bool,
     edit: bool,
     branch: bool,
+    no_output: bool,
+    list_stdout: bool,
     selection: history::Selection<'a>,
 }
 
@@ -117,6 +121,7 @@ fn run(start: &Startup<'_>) -> i32 {
         b"admin" => admin::run(start, layout, args),
         b"diffs" => diffs::run(start, layout, args),
         b"create" => admin::create(start, layout, args),
+        b"delget" | b"deledit" => checkpoint::run(start, layout, args, command == b"deledit"),
         b"delta" => delta::run(start, layout, args),
         b"prs" | b"print" => prs::run(layout, args),
         b"info" => status::run(layout, status::Mode::Info, args),
@@ -133,7 +138,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn front_usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|clean|create|delta|diffs|edit|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
+    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|clean|create|deledit|delget|delta|diffs|edit|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
     2
 }
 
@@ -159,7 +164,11 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
                 b'k' => options.raw = true,
                 b'e' => options.edit = true,
                 b'b' => options.branch = true,
-                b'r' | b'i' | b'x' => {
+                b'g' => options.no_output = true,
+                b'l' => options.selection.summary = true,
+                b'L' => { options.selection.summary = true; options.list_stdout = true; }
+                b't' => options.selection.top = true,
+                b'r' | b'i' | b'x' | b'c' => {
                     let Some(value) = (if rest.is_empty() { args.next() } else { Some(rest) }) else {
                         return usage();
                     };
@@ -167,6 +176,10 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
                     match flag {
                         b'i' => selection.include = Some(value),
                         b'x' => selection.exclude = Some(value),
+                        b'c' => {
+                            let Ok(cutoff) = history::report::Date::get_cutoff(value) else { return usage(); };
+                            selection.cutoff = Some(cutoff);
+                        }
                         _ => selection.revision = Some(value),
                     }
                     break;
@@ -187,7 +200,7 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs get [-bekps] [-r sid] [-i list] [-x list] file...");
+    diagnostic(NAME, b"", b"usage: sccs get [-begkLlpst] [-c cutoff] [-r sid] [-i list] [-x list] file...");
     2
 }
 
@@ -201,7 +214,19 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
         let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), context)?;
         let output = || {
-            if options.stdout {
+            if let Some(summary) = &revision.summary {
+                if options.list_stdout {
+                    write_all(1, summary).map_err(|_| b"cannot write SCCS delta summary".as_slice())?;
+                } else {
+                    let (directory, _) = split_path(working_path);
+                    let mut list_file = joined(directory, b"l.");
+                    list_file.extend_from_slice(module);
+                    publish_file(&list_file, summary, working_file(&list_file)?, 0o444)?;
+                }
+            }
+            if options.no_output {
+                Ok(())
+            } else if options.stdout {
                 write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())
             } else {
                 let original = working_file(&working_path)?;
@@ -215,7 +240,7 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
             output()?;
         }
         if !options.quiet {
-            let fd = if options.stdout { 2 } else { 1 };
+            let fd = if options.stdout || options.list_stdout { 2 } else { 1 };
             write_all(fd, revision.id).and_then(|()| write_all(fd, b"\n")).map_err(|_| b"cannot write revision ID".as_slice())?;
             if let Some(next) = revision.next {
                 write_all(fd, b"new delta ").and_then(|()| write_all(fd, &next)).and_then(|()| write_all(fd, b"\n"))
