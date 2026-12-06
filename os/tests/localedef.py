@@ -274,6 +274,13 @@ LOCPATH=/tmp LC_COLLATE=custom sort /missing-order
 LOCPATH=/fixtures LC_MESSAGES=readonly locale -k yesexpr noexpr
 if LOCPATH=/fixtures LC_MESSAGES=corrupt locale -k LC_MESSAGES; then exit 91; fi
 LOCPATH=/fixtures LC_MESSAGES=C locale -k yesexpr noexpr
+localedef -i /join-collation /tmp/join-test
+LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-left >/tmp/join-left
+LOCPATH=/tmp LC_COLLATE=join-test sort -b -k 1,1 /join-right >/tmp/join-right
+LOCPATH=/tmp LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
+LC_ALL=C sort -b -k 1,1 /join-left >/tmp/join-left
+LC_ALL=C sort -b -k 1,1 /join-right >/tmp/join-right
+LOCPATH=/tmp LC_ALL=C LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
 echo localedef-ok
 """
 expected = b"""$ sh /checks
@@ -642,6 +649,15 @@ noexpr="^[nN]"
 locale: LC_MESSAGES: unsupported locale
 yesexpr="^[yY]"
 noexpr="^[nN]"
+LC_COLLATE
+b L0 R0
+a L1 R1
+a L1 R2
+A L2 R1
+A L2 R2
+A L2 R1
+a L1 R2
+b L0 R0
 localedef-ok
 $ exit 0
 console: stopped
@@ -669,10 +685,13 @@ with TemporaryDirectory() as temporary:
         public = tarfile.TarInfo("usr/lib/locale")
         public.type, public.mode, public.linkname = tarfile.SYMTYPE, 0o777, "/tmp/public"
         tar.addfile(public)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "ls", "unlink",
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "join", "ls", "unlink",
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
+        add("join-collation", b"LC_COLLATE\norder_start forward\n<b>\n<a>\n<A> <a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n")
+        add("join-left", b"a L1\nb L0\nA L2\n")
+        add("join-right", b"a R2\nb R0\nA R1\n")
         charmap_path = "usr/share/i18n/charmaps/US-ASCII"
         charmap_ascii = (Path(__file__).resolve().parents[1] / "rootfs" / charmap_path).read_bytes()
         charmap_ascii = charmap_ascii.replace(b"END CHARMAP", b"<radix-test> \\x2c\nEND CHARMAP")

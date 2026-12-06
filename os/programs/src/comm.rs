@@ -1,4 +1,4 @@
-//! Selection of the next row in a merge of sorted C-locale lines.
+//! Selection of the next row in a merge of sorted inputs.
 
 use core::cmp::Ordering;
 
@@ -11,8 +11,15 @@ pub enum Column {
 
 impl Column {
     pub fn next<'a>(left: Option<&'a [u8]>, right: Option<&'a [u8]>) -> Option<(Self, &'a [u8])> {
+        Self::next_by(left, right, <[u8]>::cmp)
+    }
+
+    pub fn next_by<'a>(
+        left: Option<&'a [u8]>, right: Option<&'a [u8]>,
+        compare: impl FnOnce(&[u8], &[u8]) -> Ordering,
+    ) -> Option<(Self, &'a [u8])> {
         Some(match (left, right) {
-            (Some(left), Some(right)) => match left.cmp(right) {
+            (Some(left), Some(right)) => match compare(left, right) {
                 Ordering::Less => (Self::Left, left),
                 Ordering::Greater => (Self::Right, right),
                 Ordering::Equal => (Self::Both, left),

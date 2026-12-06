@@ -5,8 +5,11 @@ extern crate alloc;
 
 #[path = "common/lines.rs"]
 mod lines;
+#[path = "common/collation.rs"]
+mod collation;
 
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use dcpu32_programs::{
     comm::Column,
     io::{diagnostic, input},
@@ -78,11 +81,12 @@ fn run(start: &Startup<'_>) -> i32 {
     }
 
     let layout = Layout { separator, keys, projection: &projection, empty };
+    let collate = collation::from_environment(start);
     let result = input(left, |left| input(right, |right| {
         if left == right {
             return Err(EBADF);
         }
-        merge(left, right, &layout, pairs, unmatched)
+        merge(left, right, &layout, pairs, unmatched, &collate)
     }));
     if result.is_err() {
         diagnostic(b"join", b"", b"cannot join inputs or write output");
@@ -124,7 +128,10 @@ impl Group {
     }
 }
 
-fn merge(left: i32, right: i32, layout: &Layout<'_>, pairs: bool, unmatched: [bool; 2]) -> Result<(), u32> {
+fn merge(
+    left: i32, right: i32, layout: &Layout<'_>, pairs: bool, unmatched: [bool; 2],
+    collate: &impl Fn(&[u8], &[u8]) -> Ordering,
+) -> Result<(), u32> {
     let mut left_reader = LineReader::new();
     let mut right_reader = LineReader::new();
     let mut output = BufferedOutput::new(1);
@@ -133,8 +140,8 @@ fn merge(left: i32, right: i32, layout: &Layout<'_>, pairs: bool, unmatched: [bo
     let mut b = right_reader.next(right)?;
     let mut key = Vec::new();
     let mut group = Group::default();
-    while let Some((column, selected)) = Column::next(
-        a.map(|row| layout.key(0, row)), b.map(|row| layout.key(1, row)),
+    while let Some((column, selected)) = Column::next_by(
+        a.map(|row| layout.key(0, row)), b.map(|row| layout.key(1, row)), collate,
     ) {
         match column {
             Column::Left => {
@@ -154,13 +161,13 @@ fn merge(left: i32, right: i32, layout: &Layout<'_>, pairs: bool, unmatched: [bo
                 key.try_reserve(selected.len()).map_err(|_| ENOMEM)?;
                 key.extend_from_slice(selected);
                 group.clear();
-                while let Some(row) = b.filter(|row| layout.key(1, row) == key) {
+                while let Some(row) = b.filter(|row| collate(layout.key(1, row), &key).is_eq()) {
                     if pairs {
                         group.push(row)?;
                     }
                     b = right_reader.next(right)?;
                 }
-                while let Some(row) = a.filter(|row| layout.key(0, row) == key) {
+                while let Some(row) = a.filter(|row| collate(layout.key(0, row), &key).is_eq()) {
                     for other in group.rows() {
                         layout.write_row([Some(row), Some(other)], &mut emit)?;
                     }
