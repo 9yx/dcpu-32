@@ -9,6 +9,7 @@ pub mod calendar_format;
 pub mod comm;
 pub mod count;
 pub mod expr;
+mod fields;
 pub mod file_mode;
 pub mod fold;
 #[cfg(test)]

@@ -25,6 +25,15 @@ if LOCPATH=/tmp LC_COLLATE=join-test sort -Cu /comm-sorted; then exit 214; fi
 LOCPATH=/tmp LC_COLLATE=join-test sort /comm-right >/tmp/join-right
 LOCPATH=/tmp LC_COLLATE=join-test sort /comm-left |
     LOCPATH=/tmp LC_COLLATE=join-test comm - /tmp/join-right
+separator='\xe2\x94\x82'
+LC_COLLATE=C LC_CTYPE=C.UTF-8 sort -t "$separator" -k 2,2 /separator-left >/tmp/join-left
+LC_COLLATE=C LC_CTYPE=C.UTF-8 sort -t "$separator" -k 2,2 /separator-right >/tmp/join-right
+LC_COLLATE=C LC_CTYPE=C.UTF-8 join -t "$separator" -1 2 -2 2 /tmp/join-left /tmp/join-right
+LC_COLLATE=C LC_CTYPE=C.UTF-8 join -t "$separator" -1 2 -2 2 -o '0,1.1,1.3,2.1,2.3,2.4' -e '?' /tmp/join-left /tmp/join-right
+LC_ALL=ru_RU.CP1251 sort -t '\xa7' -k 2,2 /separator-1251-left >/tmp/join-left
+LC_ALL=ru_RU.CP1251 join -t '\xa7' -1 2 -2 2 /tmp/join-left /separator-1251-right
+if LC_ALL=C.UTF-8 sort -t "$separator$separator" /separator-left >/dev/null 2>&1; then exit 217; fi
+if LC_ALL=C.UTF-8 join -t '\xe2\x94' /separator-left /separator-right >/dev/null 2>&1; then exit 218; fi
 unlink /tmp/join-left
 unlink /tmp/join-right
 unlink /tmp/join-test/LC_COLLATE
@@ -313,6 +322,12 @@ a
 \tb
 \tA
 a
+a\xe2\x94\x82\xe2\x94\x82\xe2\x94\x9c\xe2\x94\x82\xe2\x94\x82\xe2\x94\x82
+b\xe2\x94\x82z\xe2\x94\x82left-b\xe2\x94\x82y\xe2\x94\x82right-b
+a\xe2\x94\x82?\xe2\x94\x82\xe2\x94\x9c\xe2\x94\x82?\xe2\x94\x82?\xe2\x94\x82?
+b\xe2\x94\x82z\xe2\x94\x82left-b\xe2\x94\x82y\xe2\x94\x82right-b\xe2\x94\x82?
+a\xa7z\xa7r
+b\xa7x\xa7s
 LC_NUMERIC
 LC_MESSAGES
 decimal_point=":"
@@ -716,6 +731,10 @@ with TemporaryDirectory() as temporary:
         add("comm-sorted", b"b\nA\na\n")
         add("comm-right", b"A\nb\nb\nb\n")
         add("comm-left", b"a\nb\nb\n")
+        add("separator-left", "z│b│left-b\n│a│├\n".encode())
+        add("separator-right", "y│b│right-b\n│a││\n".encode())
+        add("separator-1251-left", b"x\xa7b\nz\xa7a\n")
+        add("separator-1251-right", b"r\xa7a\ns\xa7b\n")
         charmap_path = "usr/share/i18n/charmaps/US-ASCII"
         charmap_ascii = (Path(__file__).resolve().parents[1] / "rootfs" / charmap_path).read_bytes()
         charmap_ascii = charmap_ascii.replace(b"END CHARMAP", b"<radix-test> \\x2c\nEND CHARMAP")

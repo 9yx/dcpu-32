@@ -7,6 +7,8 @@ extern crate alloc;
 mod lines;
 #[path = "common/collation.rs"]
 mod collation;
+#[path = "common/field_separator.rs"]
+mod field_separator;
 
 use alloc::{collections::BinaryHeap, string::String, vec::Vec};
 use core::{cmp::Ordering, ops::Range};
@@ -42,7 +44,7 @@ struct Options<'a> {
     output: Option<&'a [u8]>,
     modifiers: Modifiers,
     keys: Vec<Key>,
-    separator: Option<u8>,
+    separator: Option<&'a [u8]>,
     unique: bool,
 }
 
@@ -76,7 +78,7 @@ impl<'a> Options<'a> {
                         let value = if rest.is_empty() { args.next()? } else { rest };
                         match flag {
                             b'o' => options.output = Some(value),
-                            b't' if value.len() == 1 => options.separator = Some(value[0]),
+                            b't' if field_separator::is_character(value) => options.separator = Some(value),
                             b'k' => {
                                 options.keys.try_reserve(1).ok()?;
                                 options.keys.push(Key::parse(value)?);

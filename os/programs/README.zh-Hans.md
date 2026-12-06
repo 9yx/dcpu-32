@@ -191,7 +191,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `cut -d : -f 1,6 /etc/passwd`输出用户名和主目录。`-f`用指定分隔符或默认制表符选择字段。不含分隔符的行完整保留，使用`-s`时则跳过。`-b`选择字节，`-c`选择单字节 C 语言环境的字符。在此语言环境中，`-n`配合`-b`保持相同结果。位置从 1 开始。范围可按任意顺序指定，输出按输入顺序且不重复。无文件且带操作数`-`时，命令读取标准输入。[入口点](src/bin/cut.rs) · [范围选择](src/bin/cut/selection.rs) · [客户机检查](../tests/cut.py) · [cut 规范](https://man7.org/linux/man-pages/man1/cut.1p.html)
 
-在客户机 shell 中，`sort -t : -k 3,3n /etc/passwd` 按数字 UID 对记录排序。`sort -m` 合并已排序的输入，`-c` 检查顺序，`-C` 执行相同的检查但不报告违规。`-u` 为每个键保留一行。`-o` 可以指向输入文件或其硬链接。对于普通文本比较，`LC_COLLATE=ru_RU.UTF-8 sort words` 使用俄语顺序。区域设置由 `LC_ALL`、`LC_COLLATE` 和 `LANG` 选择。编译后的顺序可以用 `LOCPATH=/tmp LC_COLLATE=example sort words` 命令选择。位置 `-k` 仍按字节计数，而 `-d`、`-f`、`-i` 和 `-n` 保留 C 规则。普通排序将输入保留在进程内存中，流式合并从每个输入读取一行，并在输出 inode 与某个输入匹配时缓冲结果。[入口点](src/bin/sort.rs) · [键比较](src/sort.rs) · [客户机检查](../tests/sort.py) · [POSIX sort](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html)
+在客户机 shell 中，`sort -t : -k 3,3n /etc/passwd` 按数字 UID 对记录排序。`-t` 可使用 `LC_CTYPE` 中的单个字符作为分隔符，包括多字节字符。 `sort -m` 合并已排序的输入，`-c` 检查顺序，`-C` 执行相同的检查但不报告违规。`-u` 为每个键保留一行。`-o` 可以指向输入文件或其硬链接。对于普通文本比较，`LC_COLLATE=ru_RU.UTF-8 sort words` 使用俄语顺序。区域设置由 `LC_ALL`、`LC_COLLATE` 和 `LANG` 选择。编译后的顺序可以用 `LOCPATH=/tmp LC_COLLATE=example sort words` 命令选择。位置 `-k` 仍按字节计数，而 `-d`、`-f`、`-i` 和 `-n` 保留 C 规则。普通排序将输入保留在进程内存中，流式合并从每个输入读取一行，并在输出 inode 与某个输入匹配时缓冲结果。[入口点](src/bin/sort.rs) · [键比较](src/sort.rs) · [客户机检查](../tests/sort.py) · [POSIX sort](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html)
 
 `uniq -c input` 输出每组相邻匹配的第一行以及该组中的行数。`-d` 仅保留重复组，`-u` 保留单行。`-f` 在比较时跳过字段，然后 `-s` 在 C 区域设置中跳过字符。如果没有给出文件名，则使用 stdin 和 stdout。第二个操作数指定输出文件。命令在更改其长度之前检查它不指向同一 inode。[入口点](src/bin/uniq.rs) · [块行读取](src/bin/common/lines.rs) · [客户机检查](../tests/uniq.py) · [uniq 规范](https://man7.org/linux/man-pages/man1/uniq.1p.html)
 
@@ -391,7 +391,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `tr '[:lower:]' '[:upper:]'` 在 C 区域设置中将 stdin 转换为大写。该实用程序理解替换字符串中的范围、类、八进制代码和重复。`-d` 删除选定的字节，`-c` 和 `-C` 选择第一个集合的补集，`-s` 在转换后压缩重复。对于较短的替换字符串，其最后一个字节会重复。[入口点](src/bin/tr.rs) · [POSIX tr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html)
 
-`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` 按第三个字段匹配已排序的记录，并输出键和名称。重复的键按输入顺序产生所有记录对。`-a` 包含指定文件中未匹配的行，`-v` 仅保留它们，`-e` 填充通过 `-o` 选择的空字段。键比较与 `sort` 共用 `LC_COLLATE` 排序规则。排序权重相同的键会匹配，即使字节不同。[入口点](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
+`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` 按第三个字段匹配已排序的记录，并输出键和名称。重复的键按输入顺序产生所有记录对。`-a` 包含指定文件中未匹配的行，`-v` 仅保留它们，`-e` 填充通过 `-o` 选择的空字段。键比较与 `sort` 共用 `LC_COLLATE` 排序规则。排序权重相同的键会匹配，即使字节不同。`-t` 使用 `LC_CTYPE` 中的单个字符分隔输入和输出，并保留相邻分隔符之间的空字段。 [入口点](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
 
 `tsort [-w] [file]` 从文件或标准输入读取名称对。例如，`printf 'headers objects\nobjects program\n' | tsort` 将在单独的行上输出 `headers`、`objects` 和 `program`。遇到循环时，该命令在 stderr 中列出其节点并继续输出。`-w` 选项返回检测到的循环数，最大为 124。状态 125 保留用于输入、输出和参数错误。[实用程序](src/bin/tsort.rs) · [算法](src/bin/tsort/graph.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tsort.html)
 

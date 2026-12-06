@@ -29,19 +29,16 @@ pub fn field_index(number: &[u8]) -> Option<usize> {
 }
 
 pub struct Layout<'a> {
-    pub separator: Option<u8>,
+    pub separator: Option<&'a [u8]>,
     pub keys: [usize; 2],
     pub projection: &'a [Field],
     pub empty: &'a [u8],
 }
 
-impl Layout<'_> {
-    fn fields<'a>(&self, line: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+impl<'s> Layout<'s> {
+    fn fields<'a>(&self, line: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + use<'a, 's> {
         let separator = self.separator;
-        line.split(move |&byte| match separator {
-            Some(separator) => byte == separator,
-            None => matches!(byte, b' ' | b'\t'),
-        }).filter(move |field| separator.is_some() || !field.is_empty())
+        crate::fields::split(line, separator).filter(move |field| separator.is_some() || !field.is_empty())
     }
 
     pub fn key<'a>(&self, side: usize, line: &'a [u8]) -> &'a [u8] {
@@ -51,7 +48,7 @@ impl Layout<'_> {
     pub fn write_row<E>(
         &self, rows: [Option<&[u8]>; 2], mut emit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let separator = [self.separator.unwrap_or(b' ')];
+        let separator = self.separator.unwrap_or(b" ");
         let key = rows[0].map(|row| self.key(0, row))
             .or_else(|| rows[1].map(|row| self.key(1, row))).unwrap_or_default();
         if self.projection.is_empty() {
@@ -60,7 +57,7 @@ impl Layout<'_> {
                 if let Some(row) = row {
                     for (index, field) in self.fields(row).enumerate() {
                         if index != self.keys[side] {
-                            emit(&separator)?;
+                            emit(separator)?;
                             emit(field)?;
                         }
                     }
@@ -69,7 +66,7 @@ impl Layout<'_> {
         } else {
             for (index, &field) in self.projection.iter().enumerate() {
                 if index != 0 {
-                    emit(&separator)?;
+                    emit(separator)?;
                 }
                 let value = match field {
                     Field::Key => key,
@@ -107,7 +104,7 @@ mod tests {
     #[test]
     fn explicit_separator_keeps_empty_fields_and_projection_uses_present_side_key() {
         let projection = [b"0".as_slice(), b"1.2", b"2.1", b"2.3"].map(|v| Field::parse(v).unwrap());
-        let layout = Layout { separator: Some(b':'), keys: [0, 1], projection: &projection, empty: b"?" };
+        let layout = Layout { separator: Some(b":"), keys: [0, 1], projection: &projection, empty: b"?" };
         assert_eq!(row(layout, [None, Some(b"r:k:")]), b"k:?:r:?\n");
         assert_eq!(Field::parse(b"1.0"), None);
         assert_eq!(Field::parse(b"3.1"), None);

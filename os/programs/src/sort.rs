@@ -91,7 +91,7 @@ impl Key {
         })
     }
 
-    fn extract<'a>(&self, line: &'a [u8], separator: Option<u8>, global: Modifiers) -> &'a [u8] {
+    fn extract<'a>(&self, line: &'a [u8], separator: Option<&[u8]>, global: Modifiers) -> &'a [u8] {
         let bounds = |position: Position, skip: bool| {
             let mut field = field_range(line, separator, position.field);
             if skip {
@@ -155,15 +155,15 @@ fn strip_blanks(line: &[u8]) -> &[u8] {
     &line[line.iter().take_while(|&&byte| is_blank(byte)).count()..]
 }
 
-fn field_range(line: &[u8], separator: Option<u8>, field: usize) -> Range<usize> {
+fn field_range(line: &[u8], separator: Option<&[u8]>, field: usize) -> Range<usize> {
     let mut start = 0;
     if let Some(separator) = separator {
-        for (index, part) in line.split(|&byte| byte == separator).enumerate() {
+        for (index, part) in crate::fields::split(line, Some(separator)).enumerate() {
             let end = start + part.len();
             if index + 1 == field {
                 return start..end;
             }
-            start = end + 1;
+            start = end + separator.len();
         }
         return line.len()..line.len();
     }
@@ -193,7 +193,7 @@ pub fn compare_lines(left: &[u8], right: &[u8], collate: &Collate<'_>) -> Orderi
 
 pub struct Order<'a> {
     pub modifiers: Modifiers,
-    pub separator: Option<u8>,
+    pub separator: Option<&'a [u8]>,
     pub keys: &'a [Key],
     pub unique: bool,
     pub collate: &'a Collate<'a>,
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(field_range(b"word \t", None, 2), 4..6);
         assert_eq!(field_range(b"word \t", None, 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b':'), unique: true, collate: &<[u8]>::cmp };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }

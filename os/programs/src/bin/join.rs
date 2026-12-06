@@ -7,6 +7,8 @@ extern crate alloc;
 mod lines;
 #[path = "common/collation.rs"]
 mod collation;
+#[path = "common/field_separator.rs"]
+mod field_separator;
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -55,7 +57,7 @@ fn run(start: &Startup<'_>) -> i32 {
                 pairs &= *flag != b'v';
             }
             b'e' => empty = value,
-            b't' if value.len() == 1 => separator = Some(value[0]),
+            b't' if field_separator::is_character(value) => separator = Some(value),
             b'o' => {
                 let previous = projection.len();
                 for token in value.split(|byte| matches!(byte, b',' | b' ' | b'\t')).filter(|word| !word.is_empty()) {
