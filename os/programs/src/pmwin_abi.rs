@@ -17,6 +17,7 @@ mod draw_text;
 mod hooks;
 mod clipboard;
 mod code_page;
+mod queue_proc;
 mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
@@ -217,6 +218,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_msg_interest: hooks::set_msg_interest,
     system_shutdown,
     cancel_shutdown,
+    queue_window_proc: queue_proc::window_proc,
+    send_queue_message: queue_proc::send,
+    set_queue_proc: queue_proc::set,
+    def_queue_proc: queue_proc::default_proc,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -555,6 +560,11 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
         return;
     }
     let result = match id {
+        message if hwnd == 0 && matches!(message & !u32::from(u16::MAX),
+            wire::SEND_QUEUE_PROC | wire::SEND_DEFAULT_QUEUE_PROC) =>
+        {
+            queue_proc::receive(thread, queue.0, message, first, u32::from_le_bytes(*second)) as u32
+        }
         wire::PM_QUERY_TEXT_LENGTH => u32::from(window::query_text_length(thread, hwnd, true)),
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
         wire::PM_QUERY_WINDOW_TEXT => window::receive_query_text(thread, hwnd, queue.1, token, first, u32::from_le_bytes(*second)),

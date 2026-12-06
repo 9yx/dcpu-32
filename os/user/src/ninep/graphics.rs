@@ -4671,11 +4671,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 let source = u32::from_le_bytes(*source);
                 let (caller, _) = self.calls.sender(slot)?;
                 if self.pm_queues.owner_for_window_request(source)? != caller { return Err(EPERM); }
-                let window = u32::from_le_bytes(*window);
-                let target = self.windows.pm_queue(window).ok_or(ENOENT)?;
-                let process = self.pm_queues.bound_process(target)?;
                 let id = u32::from_le_bytes(*id);
-                if id > u16::MAX as u32 || target == source { return Err(EINVAL); }
+                let address = u32::from_le_bytes(*window);
+                let (window, target) = match id & !u32::from(u16::MAX) {
+                    0 => (address, self.windows.pm_queue(address).ok_or(ENOENT)?),
+                    pm_queue::SEND_QUEUE_PROC | pm_queue::SEND_DEFAULT_QUEUE_PROC => (0, address),
+                    _ => return Err(EINVAL),
+                };
+                let process = self.pm_queues.bound_process(target)?;
+                if target == source { return Err(EINVAL); }
                 self.calls.initiate_pm(slot, source, target, SessionMessage {
                     process, window, id, wparam: u32::from_le_bytes(*first), lparam: i32::from_le_bytes(*second),
                 })?;
@@ -9773,7 +9777,7 @@ mod tests {
             (fd, u32::from_le_bytes(queue))
         };
         let (source, hmq) = open_queue(10, 5);
-        let (target, _) = open_queue(10, 6);
+        let (target, target_hmq) = open_queue(10, 6);
         let (other, _) = open_queue(20, 7);
         let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, pm_queue::HWND_OBJECT);
         assert_eq!(export.write(target, 0, &create), Ok(12));
@@ -9804,6 +9808,21 @@ mod tests {
         let mut result = [0; pm_queue::SEND_RESULT_BYTES];
         assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
         assert_eq!(result, [0, 0, 0, 0, 1, 0, 0, 128]);
+        export.close(call);
+
+        let call = export.open_io(send_node, O_RDWR, 10).unwrap();
+        let queue_request = pm_queue::send_queue_message(hmq, target_hmq, 0x1200, 5, 6, false);
+        assert_eq!(export.write(foreign, 0, &queue_request), Err(EPERM));
+        assert_eq!(export.write(call, 0, &queue_request), Ok(queue_request.len()));
+        assert_eq!(export.read(target, 0, &mut record), Ok(record.len()));
+        let message = SessionMessage::from_bytes(record);
+        assert_eq!((message.window, message.id, message.wparam, message.lparam),
+            (0, pm_queue::SEND_QUEUE_PROC | 0x1200, 5, 6));
+        let reply = pm_queue::sent_reply(message.process, 31);
+        assert_eq!(export.write(other, 0, &reply), Err(EPERM));
+        assert_eq!(export.write(target, 0, &reply), Ok(reply.len()));
+        assert_eq!(export.read(call, 0, &mut result), Ok(result.len()));
+        assert_eq!(result, [0, 0, 0, 0, 31, 0, 0, 0]);
         export.close(call);
 
         let call = export.open_io(send_node, O_RDWR, 10).unwrap();

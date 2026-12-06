@@ -2363,6 +2363,11 @@ pub(super) fn local_control_message(id: u32) -> bool {
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
+    if message.window == 0 {
+        return super::queue_proc::window_proc(
+            thread, dcpu32_win_user::pmwin::HMQ_CURRENT, message.id, message.param1 as usize, message.param2 as usize,
+        );
+    }
     if local_frame_message(message.id) || local_control_message(message.id) { return 0; }
     if session_window(message.window) == HWND_DESKTOP {
         return desktop::procedure(thread, message.window, message.id, message.param1 as usize, message.param2 as usize);

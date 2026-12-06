@@ -183,6 +183,8 @@ pub const UPDATE_REGION_RECTANGLE: usize = 16;
 pub const UPDATE_REGION_PAGE: usize = dcpu32_os_abi::IO_BUFFER_MAX - 24;
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
 pub const PM_CALC_FRAME_RECT: u32 = 0x0001_0005;
+pub const SEND_QUEUE_PROC: u32 = 0x0002_0000;
+pub const SEND_DEFAULT_QUEUE_PROC: u32 = 0x0003_0000;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
@@ -337,6 +339,15 @@ pub fn send_message(queue: u32, window: u32, id: u16, first: u32, second: u32) -
     let mut out = post_window(window, id, first, second);
     out[..4].copy_from_slice(&queue.to_le_bytes());
     out
+}
+
+pub fn send_queue_message(
+    source: u32, target: u32, id: u16, first: u32, second: u32, default: bool,
+) -> [u8; SEND_BYTES] {
+    let route = if default { SEND_DEFAULT_QUEUE_PROC } else { SEND_QUEUE_PROC };
+    let mut record = send_message(source, target, id, first, second);
+    record[4..8].copy_from_slice(&(route | u32::from(id)).to_le_bytes());
+    record
 }
 
 pub fn sent_reply(token: u32, result: u32) -> [u8; 12] {

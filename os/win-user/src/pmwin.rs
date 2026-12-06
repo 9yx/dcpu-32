@@ -213,6 +213,13 @@ impl Drop for QueueLease {
     }
 }
 
+#[derive(Clone, Copy)]
+enum QueueProc {
+    Default,
+    Callback(WindowProc),
+    Disabled,
+}
+
 /// A presentation thread supplies its message storage. Handles belong to this context.
 pub struct Thread<'a> {
     messages: &'a mut [Message],
@@ -222,6 +229,7 @@ pub struct Thread<'a> {
     error_details: error::ErrorDetails,
     queue: u32,
     queue_accelerator: u32,
+    queue_proc: QueueProc,
     input_hooks: hooks::HookChain<MessageHook>,
     send_hooks: hooks::HookChain<SendMessageHook>,
     destroy_window_hooks: hooks::HookChain<DestroyWindowHook>,
@@ -244,6 +252,7 @@ impl<'a> Thread<'a> {
         Self {
             messages, last_handle: 0, anchor: 0, last_error: Cell::new(0),
             error_details: error::ErrorDetails::default(), queue: 0, queue_accelerator: 0,
+            queue_proc: QueueProc::Default,
             input_hooks: hooks::HookChain::default(),
             send_hooks: hooks::HookChain::default(),
             destroy_window_hooks: hooks::HookChain::default(),
@@ -380,12 +389,27 @@ impl<'a> Thread<'a> {
         self.queue_accelerator = handle;
     }
 
+    pub fn set_queue_proc(&mut self, proc: Option<WindowProc>) {
+        if !matches!(self.queue_proc, QueueProc::Disabled) {
+            self.queue_proc = proc.map_or(QueueProc::Disabled, QueueProc::Callback);
+        }
+    }
+
+    pub fn queue_proc(&self, default: WindowProc) -> Option<WindowProc> {
+        match self.queue_proc {
+            QueueProc::Default => Some(default),
+            QueueProc::Callback(proc) => Some(proc),
+            QueueProc::Disabled => None,
+        }
+    }
+
     pub fn destroy_queue(&mut self, queue: u32) -> bool {
         if queue == 0 || queue != self.queue {
             return false;
         }
         self.queue = 0;
         self.queue_accelerator = 0;
+        self.queue_proc = QueueProc::Default;
         self.input_hooks.clear();
         self.send_hooks.clear();
         self.destroy_window_hooks.clear();
@@ -447,11 +471,16 @@ impl<'a> Thread<'a> {
 
     pub fn dispatch_sent(&mut self, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
         let Some(proc) = self.window_proc(hwnd) else { return 0; };
-        let previous = core::mem::replace(&mut self.in_send_message, true);
         let render = if id == u32::from(WM_RENDERFMT) { Some((hwnd, first as u16)) } else { None };
         let previous_render = core::mem::replace(&mut self.clipboard_render, render);
-        let result = proc(self, hwnd, id, first, second);
+        let result = self.call_sent_proc(proc, hwnd, id, first, second);
         self.clipboard_render = previous_render;
+        result
+    }
+
+    pub fn call_sent_proc(&mut self, proc: WindowProc, target: u32, id: u32, first: usize, second: usize) -> usize {
+        let previous = core::mem::replace(&mut self.in_send_message, true);
+        let result = proc(self, target, id, first, second);
         self.in_send_message = previous;
         result
     }
@@ -680,4 +709,8 @@ pub struct QueueApi {
     pub set_msg_interest: extern "C" fn(&mut Thread<'_>, u32, u32, i32) -> u32,
     pub system_shutdown: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub cancel_shutdown: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub queue_window_proc: WindowProc,
+    pub send_queue_message: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> usize,
+    pub set_queue_proc: extern "C" fn(&mut Thread<'_>, u32, Option<WindowProc>) -> usize,
+    pub def_queue_proc: WindowProc,
 }

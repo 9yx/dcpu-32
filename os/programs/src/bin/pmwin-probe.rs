@@ -1101,6 +1101,7 @@ struct SendTest {
     get_last_error: GetLastError,
     set_send_hook: SendHookEntry,
     set_destroy_hook: DestroyHookEntry,
+    set_queue_proc: SetQueueProc,
     report: i32,
 }
 
@@ -1130,6 +1131,7 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
         && (test.get_last_error)(&thread, 0) == 0x0002_1003
         && (test.get_last_error)(&thread, 0) == 0;
     let (hab, hmq, hwnd) = test.create_object(&mut thread);
+    (test.set_queue_proc)(&mut thread, hab, Some(queue_callback));
     let hook_installed = (test.set_send_hook)(
         &mut thread, hab, hmq, dcpu32_win_user::pmwin::HK_SENDMSG, Some(receiver_send_hook), 0,
     ) == 1 && (test.set_destroy_hook)(
@@ -1153,6 +1155,80 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
     usize::from(!(passed && error_isolated && hook_installed)) as *mut core::ffi::c_void
 }
 
+type SetQueueProc = extern "C" fn(&mut Thread<'_>, u32, Option<WindowProc>) -> usize;
+type SendQueue = extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> usize;
+const QUEUE_PROC_MESSAGE: u16 = 0x1200;
+
+extern "C" fn queue_callback(thread: &mut Thread<'_>, hmq: u32, id: u32, first: usize, second: usize) -> usize {
+    if id != u32::from(QUEUE_PROC_MESSAGE) || first != hmq as usize { return 0; }
+    second | if thread.in_send_message() { 1 << 31 } else { 0 }
+}
+
+static QUEUE_DEFAULT_DELIVERIES: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn queue_test_window(_: &mut Thread<'_>, _: u32, id: u32, first: usize, second: usize) -> usize {
+    if id == u32::from(QUEUE_PROC_MESSAGE) && (first, second) == (7, 9) {
+        QUEUE_DEFAULT_DELIVERIES.fetch_add(1, Relaxed);
+    }
+    0
+}
+
+#[inline(never)]
+fn check_queue_procedures(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hmq: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::HMQ_CURRENT;
+    let send: SendQueue = unsafe { core::mem::transmute(entry(281, b"WINSENDQUEUEMSG")?) };
+    let window_proc: WindowProc = unsafe { core::mem::transmute(entry(280, b"WINQUEUEWNDPROC")?) };
+    let default: WindowProc = unsafe { core::mem::transmute(entry(283, b"WINDEFQUEUEPROC")?) };
+    let register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(3, b"WINREGISTERCLASS")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, &PostStamp) -> u32 =
+        unsafe { core::mem::transmute(entry(70, b"WINPOSTQUEUEMSG")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let hab = thread.anchor();
+    let id = QUEUE_PROC_MESSAGE;
+    let class = c"QueueDefaultProbe".as_ptr().cast();
+    QUEUE_DEFAULT_DELIVERIES.store(0, Relaxed);
+    if unsafe { register(thread, hab, class, Some(queue_test_window), 0, 0) } != 1 { return Err(line!()); }
+    let new_window = |thread: &mut Thread<'_>, parent, id| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_TOP,
+            owner: 0, height: 20, width: 30, y: 0, x: 0, style: 0,
+            text: core::ptr::null(), class, parent,
+        })
+    };
+    let first = new_window(thread, HWND_DESKTOP, 1);
+    let second = new_window(thread, HWND_DESKTOP, 2);
+    let child = new_window(thread, first, 3);
+    let object = new_window(thread, HWND_OBJECT, 4);
+    if [first, second, child, object].contains(&0) || send(thread, hmq, id, 7, 9) != 0
+        || QUEUE_DEFAULT_DELIVERIES.load(Relaxed) != 2
+        || (api.set_queue_proc)(thread, hab, Some(queue_callback)) != 0
+        || window_proc(thread, hmq, u32::from(id), hmq as usize, 11) != 11
+        || send(thread, HMQ_CURRENT, id, hmq, 12) != 12
+        || default(thread, hmq, u32::from(id), 7, 9) != 0
+        || QUEUE_DEFAULT_DELIVERIES.load(Relaxed) != 4
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    if post(thread, hmq, id, hmq, 13, &PostStamp::default()) != 1
+        || (api.peek)(thread, hab, Some(&mut message), 0, id, id, PM_REMOVE) != 1
+        || dispatch(thread, hab, Some(&message)) != 13
+        || (api.set_queue_proc)(thread, hab, None) != 0
+        || send(thread, hmq, id, hmq, 14) != 0
+        || (api.set_queue_proc)(thread, hab, Some(queue_callback)) != 0
+        || send(thread, hmq, id, hmq, 15) != 0
+        || destroy(thread, object) != 1 || destroy(thread, second) != 1 || destroy(thread, first) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
 fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::HK_DESTROYWINDOW;
 
@@ -1168,6 +1244,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         get_last_error: unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) },
         set_send_hook: unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) },
         set_destroy_hook: unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) },
+        set_queue_proc: unsafe { core::mem::transmute(entry(282, b"WINSETQUEUEPROC")?) },
         report,
     };
     let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
@@ -1195,6 +1272,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_menu_construction(&entry, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
+    check_queue_procedures(&entry, test, &mut thread, hmq)?;
     (test.get_last_error)(&thread, hab);
     if (test.set_last_error)(&thread, hab, 0x0008_1001) != 0
         || (test.set_last_error)(&thread, 0, 0x0002_1003) != 0x0008_1001
@@ -1217,6 +1295,12 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let remote = u32::from_le_bytes(handles[..4].try_into().unwrap());
     let remote_queue = u32::from_le_bytes(handles[4..8].try_into().unwrap());
     let remote_child = u32::from_le_bytes(handles[8..].try_into().unwrap());
+    let send_queue: SendQueue = unsafe { core::mem::transmute(entry(281, b"WINSENDQUEUEMSG")?) };
+    if send_queue(&mut thread, remote_queue, QUEUE_PROC_MESSAGE, remote_queue, 19) != 0x8000_0013
+        || thread.in_send_message()
+    {
+        return Err(line!());
+    }
     check_send_hooks(&entry, &mut thread, test.set_send_hook, send, local, remote)?;
     check_queue_info(&entry, &thread, remote_queue, receiver)?;
     check_window_metadata(&entry, &thread, local, remote, receiver)?;

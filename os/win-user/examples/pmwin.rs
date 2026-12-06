@@ -1607,3 +1607,27 @@ pub extern "C" fn WINSYSTEMSHUTDOWN(thread: &Thread<'_>, anchor: u32) -> u32 {
 pub extern "C" fn WINCANCELSHUTDOWN(thread: &mut Thread<'_>, queue: u32, always: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.cancel_shutdown)(thread, queue, always) }
 }
+
+#[link_section = ".text.os2.280"]
+#[no_mangle]
+pub extern "C" fn WINQUEUEWNDPROC(thread: &mut Thread<'_>, queue: u32, id: u32, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.queue_window_proc)(thread, queue, id, first, second) }
+}
+
+#[link_section = ".text.os2.281"]
+#[no_mangle]
+pub extern "C" fn WINSENDQUEUEMSG(thread: &mut Thread<'_>, queue: u32, id: u16, first: u32, second: u32) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.send_queue_message)(thread, queue, id, first, second) }
+}
+
+#[link_section = ".text.os2.282"]
+#[no_mangle]
+pub extern "C" fn WINSETQUEUEPROC(thread: &mut Thread<'_>, anchor: u32, proc: Option<WindowProc>) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_queue_proc)(thread, anchor, proc) }
+}
+
+#[link_section = ".text.os2.283"]
+#[no_mangle]
+pub extern "C" fn WINDEFQUEUEPROC(thread: &mut Thread<'_>, queue: u32, id: u32, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.def_queue_proc)(thread, queue, id, first, second) }
+}

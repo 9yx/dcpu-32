@@ -12,6 +12,8 @@
 
 WinSystemShutdown 通过图形服务启动 PM 关闭流程。服务依次将系统 WM_QUIT 放入参与的消息队列，并等待队列关闭或确认。WinCancelShutdown 可以确认本轮请求，也可以禁止后续各轮的系统 WM_QUIT。应用程序投递的 WM_QUIT 保留在队列中。按照 PMSHELL 约定，最后一个队列确认后，发起方的队列会收到完成消息 0x0054。 服务先按关闭流程开始时的桌面窗口堆叠顺序选择队列，再处理其余队列。如果活动窗口属于确认队列，确认当前请求时会将该窗口移至底层并取消激活。
 
+WinSetQueueProc 在队列所属线程中注册回调。WinSendQueueMsg 等待回调返回，并在队列属于其他线程时使用现有的 9P 发送端点。WinDispatchMsg 对没有窗口句柄的消息调用队列过程。原生 WinQueueWndProc 接受队列句柄。WinDefQueueProc 将应用程序消息发送到该队列的桌面顶层窗口。空回调会禁用队列过程，直到重新创建队列。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。
