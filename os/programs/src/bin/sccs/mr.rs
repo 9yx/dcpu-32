@@ -1,9 +1,9 @@
 //! Parse SCCS modification requests and invoke an optional guest validator.
 use alloc::vec::Vec;
 use dcpu32_programs::startup::Startup;
-use dcpu32_user::{EINTR, execvp_iter, exit, fork, waitpid};
+use dcpu32_user::{execvp_iter, exit, fork};
 
-use super::{history::MrPolicy, Error};
+use super::{history::MrPolicy, interrupt, Error};
 
 pub(super) const VALIDATION_FAILED: Error = b"SCCS modification-request validation failed";
 
@@ -32,14 +32,7 @@ pub(super) fn validate(
         Ok(child) => child,
         Err(_) => return Err(b"cannot start SCCS modification-request validator"),
     };
-    loop {
-        match waitpid(child, 0) {
-            Ok((_, 0)) => return Ok(requests),
-            Ok(_) => return Err(VALIDATION_FAILED),
-            Err(EINTR) => (),
-            Err(_) => return Err(b"cannot wait for SCCS modification-request validator"),
-        }
-    }
+    if interrupt::wait_validator(child)? == 0 { Ok(requests) } else { Err(VALIDATION_FAILED) }
 }
 
 fn parse(mut list: &[u8]) -> Result<Vec<Vec<u8>>, Error> {

@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 
-use super::{Layout, NAME, Options, delta, get, history::report::Date, mr};
+use super::{Layout, NAME, Options, delta, get, history::report::Date, interrupt, mr};
 
 pub(super) fn run<'a>(
     start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>, edit: bool,
@@ -47,6 +47,10 @@ pub(super) fn run<'a>(
     }
 
     if args.peek().is_none() { return usage(); }
+    if let Err(message) = interrupt::install() {
+        diagnostic(NAME, b"", message);
+        return 1;
+    }
     let mut committed = Vec::new();
     let mut failed = false;
     for file in args {
@@ -55,11 +59,11 @@ pub(super) fn run<'a>(
             Err(message) => {
                 diagnostic(NAME, file, message);
                 failed = true;
-                if message == mr::VALIDATION_FAILED { break; }
+                if message == mr::VALIDATION_FAILED || interrupt::check().is_err() { break; }
             }
         }
     }
-    if failed { return 1; }
+    if failed || interrupt::check().is_err() { return interrupt::status(1); }
 
     let heading = committed.len() > 1;
     for (file, id) in committed {
@@ -67,12 +71,15 @@ pub(super) fn run<'a>(
         selection.top = selection.cutoff.is_some();
         selection.revision = (!selection.top).then_some(id.as_slice());
         let options = Options { selection, ..retrieve };
-        if let Err(message) = get(start, layout, file, &options, heading) {
+        if let Err(message) = interrupt::protected(|| {
+            interrupt::check()?;
+            get(start, layout, file, &options, heading)
+        }) {
             diagnostic(NAME, file, message);
             failed = true;
         }
     }
-    i32::from(failed)
+    interrupt::status(i32::from(failed))
 }
 
 fn usage() -> i32 {

@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs, cmp, pr = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs, cmp, pr, mkfifo = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -1615,6 +1615,66 @@ $ exit 0
 console: stopped
 """
 
+sccs_interrupt_validator = b"""#!/bin/sh
+case "$3" in
+    OK) exit 0 ;;
+    HOLD)
+        echo "$$" > /tmp/sccs-validator-ready
+        while ! test -f /tmp/sccs-validator-release; do :; done
+        ;;
+esac
+"""
+sccs_interrupt_script = br"""set -e
+cd /tmp
+echo 'original %I%' > initial
+/bin/sccs admin -iinitial s.demo
+/bin/sccs edit -s s.demo
+echo 'interrupted %I%' > demo
+/bin/cp s.demo saved
+/bin/cp p.demo reservation
+/bin/mkfifo note
+(trap - INT; exec /bin/sccs delta -s s.demo < note 2> diagnostics) &
+runner=$!
+exec 3>note
+while ! test -f z.demo; do :; done
+/bin/printf '%s' unfinished >&3
+kill -s INT "$runner"
+if wait "$runner"; then exit 70; else test "$?" -eq 130; fi
+exec 3>&-
+test ! -e z.demo
+/bin/cmp saved s.demo
+/bin/cmp reservation p.demo
+test "$(/bin/cat demo)" = 'interrupted %I%'
+/bin/sccs delta -syretried s.demo
+test "$(/bin/sccs get -sp s.demo)" = 'interrupted 1.2'
+
+PATH=/bin /bin/sccs admin -iinitial -fvwait-mr -mOK s.issue
+/bin/sccs edit -s s.issue
+echo 'validated %I%' > issue
+/bin/cp s.issue saved
+/bin/cp p.issue reservation
+(trap - INT; PATH=/bin exec /bin/sccs delta -syvalidator -mHOLD s.issue 2> diagnostics) &
+runner=$!
+while ! test -s sccs-validator-ready; do :; done
+read validator < sccs-validator-ready
+kill -s 0 "$validator"
+kill -s INT "$runner"
+if wait "$runner"; then exit 71; else test "$?" -eq 130; fi
+test ! -e z.issue
+if kill -s 0 "$validator" 2>/dev/null; then exit 72; fi
+/bin/cmp saved s.issue
+/bin/cmp reservation p.issue
+test "$(/bin/cat issue)" = 'validated %I%'
+PATH=/bin /bin/sccs delta -syretried -mOK s.issue
+test "$(/bin/sccs get -sp s.issue)" = 'validated 1.2'
+echo sccs-interrupt-ok
+"""
+sccs_interrupt_expected = b"""$ /bin/sh /sccs-interrupt-checks
+sccs-interrupt-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_mr_validator = b"""#!/bin/sh
 test "$#" -eq 4 && test "$1" = issue && test "$2" = text || exit 81
 case "$3,$4" in
@@ -2435,7 +2495,7 @@ with TemporaryDirectory() as temporary:
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
                            ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir),
-                           ("sccs", sccs), ("cmp", cmp), ("pr", pr)):
+                           ("sccs", sccs), ("cmp", cmp), ("pr", pr), ("mkfifo", mkfifo)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -2489,6 +2549,7 @@ with TemporaryDirectory() as temporary:
             ("s.selection", sccs_selection_history),
             ("s.plain", b"not an SCCS file\n"), ("s.removed", sccs_val_removed),
             ("sccs-mr-checks", sccs_mr_script), ("bin/check-mr", sccs_mr_validator),
+            ("sccs-interrupt-checks", sccs_interrupt_script), ("bin/wait-mr", sccs_interrupt_validator),
             ("sccs-batch-delta-checks", sccs_batch_delta_script),
             ("sccs-delta-sid-checks", sccs_delta_sid_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
@@ -2524,7 +2585,7 @@ with TemporaryDirectory() as temporary:
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
-            if name == "bin/check-mr":
+            if name in ("bin/check-mr", "bin/wait-mr"):
                 entry.mode = 0o755
             archive.addfile(entry, BytesIO(contents))
     for session, output in (
@@ -2573,6 +2634,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),
         (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),
         (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),
+        (b"/bin/sh /sccs-interrupt-checks\nexit 0\n", sccs_interrupt_expected),
         (b"/bin/sh /sccs-batch-delta-checks\nexit 0\n", sccs_batch_delta_expected),
         (b"/bin/sh /sccs-delta-sid-checks\nexit 0\n", sccs_delta_sid_expected),
     ):

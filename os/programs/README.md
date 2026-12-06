@@ -60,6 +60,8 @@ An initial SID may specify a release alone (`-r3` means `3.1`) or a release and 
 
 `delta` accepts a directory of histories or a single `-` operand to read paths from standard input. The list form requires `-y` and also `-m` for MR-enabled histories. `-r` accepts the new SID or a release or branch prefix that identifies one of the caller’s pending checkouts.
 
+Interrupting `delta` with `SIGINT` before publication releases the lock and leaves the checkout available to retry. Once publication begins, the command finishes updating the archive and checkout before handling the interrupt.
+
 `admin -fv[program] -m list` enables modification requests when creating a history. `delta -m list` records them on a new delta. A configured validator receives the working filename, module type from `admin -fttype`, and the request numbers before the history is published.
 
 `sccs val [-s] [-m name] [-r SID] [-y type] file...` checks SCCS v4 histories and reports discrepancies using a POSIX status bitmask. `sccs val -` reads one argument list per line. `sccs admin -h` checks history structure and checksum. `sccs admin -z` repairs the checksum and publishes the change only if the resulting history passes validation.

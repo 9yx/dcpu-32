@@ -4,7 +4,7 @@ use alloc::{format, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
-use super::{edit, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, Layout, publish_file, render, same_file, snapshot, Error, NAME};
+use super::{edit, interrupt, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, Layout, publish_file, render, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 pub(super) struct Options<'a> {
@@ -52,13 +52,18 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
         diagnostic(NAME, b"-", b"SCCS delta requires -y when reading history names from stdin");
         return 2;
     }
+    if let Err(message) = interrupt::install() {
+        diagnostic(NAME, b"", message);
+        return 1;
+    }
     let mut validator_failed = false;
-    pending::visit(layout, &paths, |layout, path, _| {
-        if validator_failed { return Ok(()); }
+    let status = pending::visit(layout, &paths, |layout, path, _| {
+        if validator_failed || interrupt::check().is_err() { return Ok(()); }
         record(start, layout, path, &options).map(|_| ()).inspect_err(|&error| {
             validator_failed = error == mr::VALIDATION_FAILED;
         })
-    })
+    });
+    interrupt::status(status)
 }
 
 fn usage() -> i32 {
@@ -105,15 +110,20 @@ pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], optio
             };
             Ok(Notes { comment, requests })
         })?;
-        if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
-        if !same_file(&pending_path, pending_stat) { return Err(b"checkout reservation changed during SCCS delta"); }
-        publish_file(&archive_path, &update.archive, Some(archive_stat), archive_stat.st_mode & 0o777)?;
-        pending::replace(&pending_path, Some(pending_stat), &remaining)
-            .map_err(|_| b"delta recorded but checkout reservation could not be removed".as_slice())?;
-        if !options.keep {
-            if !same_file(&working_path, source_stat) { return Err(b"delta recorded but working file changed"); }
-            unlink(&working_path).map_err(|_| b"delta recorded but working file could not be removed".as_slice())?;
-        }
+        interrupt::protected(|| {
+            interrupt::check()?;
+            if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
+            if !same_file(&pending_path, pending_stat) { return Err(b"checkout reservation changed during SCCS delta"); }
+            publish_file(&archive_path, &update.archive, Some(archive_stat), archive_stat.st_mode & 0o777)?;
+            pending::replace(&pending_path, Some(pending_stat), &remaining)
+                .map_err(|_| b"delta recorded but checkout reservation could not be removed".as_slice())?;
+            if !options.keep {
+                if !same_file(&working_path, source_stat) { return Err(b"delta recorded but working file changed"); }
+                unlink(&working_path).map_err(|_| b"delta recorded but working file could not be removed".as_slice())?;
+            }
+            Ok(())
+        })?;
+        interrupt::check()?;
         let report_error = |_| b"cannot report committed SCCS delta".as_slice();
         if !options.quiet {
             write_all(1, id).and_then(|()| write_all(1, b"\n")).map_err(report_error)?;
@@ -170,21 +180,24 @@ fn read_note(prompt: &[u8], continuation: u8) -> Result<Vec<u8>, Error> {
     if isatty(0).unwrap_or(false) {
         write_all(1, prompt).map_err(|_| b"cannot write SCCS prompt".as_slice())?;
     }
-    let mut result = Vec::new();
-    let mut byte = [0];
-    loop {
-        match read(0, &mut byte) {
-            Ok(0) => return Ok(result),
-            Ok(_) if byte[0] == b'\n' => {
-                if result.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 0 {
-                    return Ok(result);
+    interrupt::input(|mask| {
+        let mut result = Vec::new();
+        let mut byte = [0];
+        loop {
+            interrupt::wait_input(mask)?;
+            match read(0, &mut byte) {
+                Ok(0) => return Ok(result),
+                Ok(_) if byte[0] == b'\n' => {
+                    if result.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 == 0 {
+                        return Ok(result);
+                    }
+                    result.pop();
+                    result.push(continuation);
                 }
-                result.pop();
-                result.push(continuation);
+                Ok(_) => result.push(byte[0]),
+                Err(EINTR) => (),
+                Err(_) => return Err(b"cannot read SCCS modification requests or comment"),
             }
-            Ok(_) => result.push(byte[0]),
-            Err(EINTR) => (),
-            Err(_) => return Err(b"cannot read SCCS modification requests or comment"),
         }
-    }
+    })
 }

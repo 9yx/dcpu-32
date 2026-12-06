@@ -41,6 +41,8 @@ mod layout;
 mod val;
 #[path = "sccs/mr.rs"]
 mod mr;
+#[path = "sccs/interrupt.rs"]
+mod interrupt;
 #[path = "sccs/history.rs"]
 mod history;
 #[path = "common/uu.rs"]

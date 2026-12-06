@@ -6,7 +6,7 @@ use dcpu32_user::{
     PATH_MAX, getcwd, getpid, getuid, realpath, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
 };
 
-use super::{history, joined, pending, publish_file, split_path, Error};
+use super::{history, interrupt, joined, pending, publish_file, split_path, Error};
 
 pub(super) fn identity() -> Result<Vec<u8>, Error> {
     let uid = getuid().map_err(|_| b"cannot read user ID".as_slice())?;
@@ -60,10 +60,13 @@ pub(super) fn timestamp(start: &Startup<'_>) -> Result<Vec<u8>, Error> {
 pub(super) fn locked<T>(path: &[u8], action: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     let lock = auxiliary(path, b"z.")?;
     let pid = getpid().map_err(|_| b"cannot read process ID".as_slice())?;
-    publish_file(&lock, &pid.to_ne_bytes(), None, 0o444)
-        .map_err(|_| b"cannot acquire SCCS history lock".as_slice())?;
-    let result = action();
-    let released = unlink(&lock).map_err(|_| b"cannot remove SCCS history lock".as_slice());
+    interrupt::protected(|| {
+        interrupt::check()?;
+        publish_file(&lock, &pid.to_ne_bytes(), None, 0o444)
+            .map_err(|_| b"cannot acquire SCCS history lock".as_slice())
+    })?;
+    let result = interrupt::check().and_then(|()| action());
+    let released = interrupt::protected(|| unlink(&lock).map_err(|_| b"cannot remove SCCS history lock".as_slice()));
     result.and_then(|value| released.map(|()| value))
 }
 
