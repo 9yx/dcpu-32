@@ -91,16 +91,18 @@ pub(super) const EXPANSION_BYTES: usize = 1024 * 1024;
 
 impl Description {
     pub fn define(&mut self, name: &[u8], value: &[u8], origin: Origin) {
+        self.define_value(name, value, origin, false);
+    }
+
+    pub fn define_literal(&mut self, name: &[u8], value: &[u8], origin: Origin) {
+        self.define_value(name, value, origin, true);
+    }
+
+    fn define_value(&mut self, name: &[u8], value: &[u8], origin: Origin, immediate: bool) {
         if self.macros.get(name).is_some_and(|entry| entry.origin > origin) {
             return;
         }
-        self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate: false });
-    }
-
-    pub fn define_makeflags(&mut self, value: &[u8]) {
-        self.macros.insert(b"MAKEFLAGS".to_vec(), Macro {
-            origin: Origin::CommandLine, value: value.to_vec(), immediate: true,
-        });
+        self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate });
     }
 
     pub fn parse(
@@ -272,10 +274,12 @@ impl Description {
             .map(|(name, entry)| (name.as_slice(), entry.value.as_slice(), entry.immediate))
     }
 
-    pub fn command_environment(&self) -> Result<Vec<Vec<u8>>, ParseError> {
+    pub fn command_environment(&self, update_curdir: bool) -> Result<Vec<Vec<u8>>, ParseError> {
         self.macros.iter()
-            .filter(|(name, entry)| entry.origin == Origin::CommandLine
-                && !matches!(name.as_slice(), b"MAKEFLAGS" | b"SHELL"))
+            .filter(|(name, entry)| {
+                (update_curdir && name.as_slice() == b"CURDIR")
+                    || (entry.origin == Origin::CommandLine && !matches!(name.as_slice(), b"MAKEFLAGS" | b"SHELL"))
+            })
             .map(|(name, entry)| {
                 let mut value = name.clone();
                 value.push(b'=');

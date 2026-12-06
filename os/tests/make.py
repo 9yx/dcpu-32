@@ -343,6 +343,40 @@ shell_assignment_expected = b"\n".join([
     b"",
 ])
 
+directory_rules = b""".POSIX:
+root: report
+	@cd /tmp; "$(MAKE)" -sf /directory.mk report
+report:
+	@echo "$(CURDIR)|$${CURDIR-unset}|$$(pwd -P)"
+identity:
+	@echo '$(MAKE)'
+"""
+directory_script = b"""set -e
+unset CURDIR MAKE
+CURDIR=/wrong ./bin/make -sf /directory.mk root
+CURDIR=/environment /bin/make -esf /directory.mk report
+CURDIR=/wrong /bin/make -sf /directory.mk -f /directory-override.mk report
+MAKEFLAGS='CURDIR=from-flags' ./bin/make -sf /directory.mk root
+/bin/make -sf /directory.mk CURDIR=from-cli report
+MAKE=from-env /bin/make -sf /directory.mk identity
+echo directory-ok
+"""
+directory_expected = b"\n".join([
+    b"$ /bin/sh /directory-checks",
+    b"/|/|/",
+    b"/tmp|/tmp|/tmp",
+    b"/environment|/environment|/",
+    b"from-file|from-file|/",
+    b"from-flags|unset|/",
+    b"/tmp|unset|/tmp",
+    b"from-cli|from-cli|/",
+    b"from-env",
+    b"directory-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -371,6 +405,8 @@ with TemporaryDirectory() as temporary:
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
             ("macro.mk", macro_rules), ("macro-checks", macro_script),
             ("capture.mk", shell_assignment_rules), ("capture-checks", shell_assignment_script),
+            ("directory.mk", directory_rules), ("directory-checks", directory_script),
+            ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
              b"/tmp/protected: ; @: > /tmp/protected; while test -f /tmp/protected; do :; done\n"),
@@ -385,6 +421,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /interrupt-checks\nexit 0\n", interrupt_expected),
         (b". /macro-checks\nexit 0\n", macro_expected),
         (b"/bin/sh /capture-checks\nexit 0\n", shell_assignment_expected),
+        (b"/bin/sh /directory-checks\nexit 0\n", directory_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -396,4 +433,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption and macro assignments passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments and working directories passed in both profiles")

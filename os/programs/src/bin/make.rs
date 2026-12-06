@@ -18,12 +18,12 @@ use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
 use dcpu32_user::{
-    close, open, open_mode, pipe2, read, unlink, utimensat, waitpid,
+    close, getcwd, open, open_mode, pipe2, read, unlink, utimensat, waitpid,
     poll::{PollFd, POLLIN},
     signal::{kill, SIGTERM},
     spawn::{posix_spawn, FileActions},
     stat::{S_IFDIR, S_IFMT}, stat,
-    AT_FDCWD, EINTR, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_WRONLY,
+    AT_FDCWD, EINTR, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
 };
 
 use build::{Options, Port, Timestamp};
@@ -185,8 +185,22 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     };
+    let mut cwd = [0; PATH_MAX];
+    let Ok(cwd) = getcwd(&mut cwd) else {
+        diagnostic(NAME, b"", b"cannot determine working directory");
+        return 2;
+    };
     let mut description = Description::default();
-    description.define(b"MAKE", start.name().unwrap_or(b"make"), Origin::Default);
+    description.define_literal(b"CURDIR", cwd, Origin::Default);
+    let executable = start.name().unwrap_or(b"make");
+    if !executable.starts_with(b"/") && executable.contains(&b'/') {
+        let mut absolute = cwd.to_vec();
+        if !absolute.ends_with(b"/") { absolute.push(b'/'); }
+        absolute.extend_from_slice(executable);
+        description.define_literal(b"MAKE", &absolute, Origin::Default);
+    } else {
+        description.define_literal(b"MAKE", executable, Origin::Default);
+    }
     description.define(b"SHELL", b"/bin/sh", Origin::Default);
     if !invocation.no_inference_defaults {
         for (name, value) in [
@@ -204,7 +218,9 @@ fn run(start: &Startup<'_>) -> i32 {
     let environment_origin = if invocation.environment_overrides { Origin::OverrideEnvironment } else { Origin::Environment };
     for entry in start.environment() {
         if let Some((name, value)) = split(entry, b'=') {
-            if !matches!(name, b"SHELL" | b"MAKEFLAGS" | jobserver::VARIABLE) {
+            if !matches!(name, b"SHELL" | b"MAKEFLAGS" | jobserver::VARIABLE)
+                && (name != b"CURDIR" || invocation.environment_overrides)
+            {
                 description.define(name, value, environment_origin);
             }
         }
@@ -217,7 +233,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     let makeflags = invocation.makeflags(&description);
-    description.define_makeflags(&makeflags[b"MAKEFLAGS=".len()..]);
+    description.define_literal(b"MAKEFLAGS", &makeflags[b"MAKEFLAGS=".len()..], Origin::CommandLine);
     let mut environment: Vec<_> = start.environment()
         .filter(|entry| !entry.starts_with(b"MAKEFLAGS=") && !entry.starts_with(b"DCPU32_MAKE_JOBSERVER="))
         .collect();
@@ -230,8 +246,9 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     };
     let remove_targets = !(invocation.options.dry_run || invocation.options.question || invocation.dump);
+    let update_curdir = !invocation.environment_overrides && start.environment_value(c"CURDIR").is_some();
     let mut port = Guest {
-        environment, exports: Ok(Vec::new()), shell: Vec::new(), jobserver, signals, remove_targets, reported_interrupt: false,
+        environment, update_curdir, exports: Ok(Vec::new()), shell: Vec::new(), jobserver, signals, remove_targets, reported_interrupt: false,
     };
     let status = run_build(&mut description, &mut invocation, &mut port);
     port.signals.finish(status, port.reported_interrupt)
@@ -364,6 +381,7 @@ fn dump_description(description: &Description) -> Result<(), u32> {
 
 struct Guest<'a> {
     environment: Vec<&'a [u8]>,
+    update_curdir: bool,
     exports: Result<Vec<Vec<u8>>, &'static [u8]>,
     shell: Vec<u8>,
     jobserver: Option<JobServer>,
@@ -378,7 +396,7 @@ impl Guest<'_> {
         if shell.is_empty() {
             return Err(b"invalid shell path");
         }
-        self.exports = description.command_environment().map(|mut exports| {
+        self.exports = description.command_environment(self.update_curdir).map(|mut exports| {
             exports.retain(|entry| split(entry, b'=').is_some_and(|(name, _)| name != jobserver::VARIABLE));
             exports
         });
