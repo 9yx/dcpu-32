@@ -491,12 +491,36 @@ impl FramePool {
         let bit = free.trailing_zeros();
         let page = word as u32 * 32 + bit;
         debug_assert!(page < self.end);
-        self.used[word] |= 1 << bit;
+        self.occupy(page);
         self.next = page + 1;
+        Ok(page * PAGE)
+    }
+
+    pub fn take_contiguous(&mut self, pages: u32) -> Result<u32, u32> {
+        debug_assert!(pages > 0);
+        if pages > self.available() {
+            return Err(ENOMEM);
+        }
+        let mut start = self.next;
+        for page in self.next..self.end {
+            if self.allocated(page * PAGE) {
+                start = page + 1;
+            } else if page - start + 1 == pages {
+                for member in start..=page {
+                    self.occupy(member);
+                }
+                // Ordinary allocations can still use holes before this extent.
+                return Ok(start * PAGE);
+            }
+        }
+        Err(ENOMEM)
+    }
+
+    fn occupy(&mut self, page: u32) {
+        self.used[(page / 32) as usize] |= 1 << (page % 32);
         self.available -= 1;
         self.frame_group[page as usize] = self.charge_group;
         self.charge(self.charge_group as usize, true);
-        Ok(page * PAGE)
     }
 
     /// Boot pages and MMIO are outside the pool and remain reserved.

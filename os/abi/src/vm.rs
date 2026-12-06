@@ -3,6 +3,10 @@
 pub const MAP: u32 = 43;
 pub const UNMAP: u32 = 44;
 pub const PROTECT: u32 = 45;
+/// POSIX service only. B is a nonzero page-multiple byte length.
+/// A, C, X and Y must be zero. Returns a read/write virtual address in B
+/// backed by shared, zeroed, physically contiguous ordinary RAM.
+pub const ALLOC_CONTIGUOUS: u32 = 282;
 /// Publish prepared private pages in the calling task. A is the staging
 /// address, B the length, C the protection, X the copied byte count, and Y
 /// the fixed destination or zero to publish in place.

@@ -108,6 +108,7 @@ impl ForkMemory {
         let tables = Tables { ram, root };
         match request.operation {
             DMA_MAP => tables.map_dma(request, &mut self.frames),
+            ALLOC_CONTIGUOUS => tables.map_contiguous(request, &mut self.frames),
             MAP => tables.map(request, &mut self.frames),
             PUBLISH_PRIVATE => tables.publish_private(request, &mut self.frames),
             MAP_SHARED_CALLER => tables.map_shared(request, &mut self.frames),
@@ -387,6 +388,37 @@ impl Tables {
         Ok(target.start)
     }
 
+    fn map_contiguous(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
+        let length = request.length;
+        if request.address != 0 || request.protection != 0 || request.flags != 0
+            || request.destination != 0 || length == 0 || length % PAGE != 0
+        {
+            return Err(EINVAL);
+        }
+        let pages = length / PAGE;
+        if pages > frames.available() || (request.address_limit != RLIM_INFINITY
+            && self.ram.user_pages(self.root)? + pages > request.address_limit / PAGE)
+        {
+            return Err(ENOMEM);
+        }
+        let target = self.find(0, length)?;
+        if pages + self.missing_tables(&target, frames) > frames.available() {
+            return Err(ENOMEM);
+        }
+        let rights = protection(PROT_READ | PROT_WRITE)?;
+        let first = frames.take_contiguous(pages)?;
+        self.allocate_tables(&target, frames);
+        for page in Self::pages(target.clone()) {
+            let frame = first + (page - target.start);
+            frames.set_shared(frame, true);
+            unsafe {
+                ptr::write_bytes(self.ram.word(frame), 0, ENTRIES as usize);
+                self.entry(page).expect("preallocated table").write(frame | rights);
+            }
+        }
+        Ok(target.start)
+    }
+
     fn map(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let flags = request.flags;
         if flags & !(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) != 0
@@ -608,6 +640,56 @@ mod tests {
     use super::*;
     use crate::{memory::UserPage, scheduler::MappingBacking};
     use std::vec;
+
+    #[test]
+    fn contiguous_mapping_checks_capacity_and_fragmentation_before_allocating() {
+        let mut memory = ForkMemory::new();
+        let limit = 12 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        let root = PAGE;
+        let tables = Tables { ram: Ram { base, limit }, root };
+        let request = VmRequest {
+            root, operation: ALLOC_CONTIGUOUS, address: 0, length: 3 * PAGE,
+            protection: 0, flags: 0, destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        memory.configure(2 * PAGE, limit);
+        for page in 2..12 {
+            assert_eq!(memory.frames.take(), Ok(page * PAGE));
+        }
+        for page in [2, 4, 6, 8, 10] {
+            memory.frames.release(page * PAGE);
+        }
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Err(ENOMEM));
+        assert_eq!(memory.frames.available(), 5);
+        assert_eq!(tables.mapping(START), 0);
+
+        memory.frames.release(7 * PAGE);
+        words[(7 * PAGE / 4) as usize] = u32::MAX;
+        assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest {
+            address_limit: 2 * PAGE, ..request
+        }) }, Err(ENOMEM));
+        assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest {
+            length: PAGE + 1, ..request
+        }) }, Err(EINVAL));
+        assert_eq!(memory.frames.available(), 6);
+        assert_eq!(tables.mapping(START), 0);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Ok(START));
+        for index in 0..3 {
+            let frame = (6 + index) * PAGE;
+            assert_eq!(tables.mapping(START + index * PAGE), frame | 0x17);
+            assert_eq!(memory.frames.shared_refs(frame), 1);
+        }
+        assert_eq!(words[(7 * PAGE / 4) as usize], 0);
+        let hole = memory.frames.take().unwrap();
+        assert_eq!(hole, 4 * PAGE);
+        memory.frames.release(hole);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, VmRequest {
+            operation: UNMAP, address: START, ..request
+        }) }, Ok(0));
+        assert_eq!(memory.frames.available(), 6);
+        assert_eq!(tables.mapping(START), 0);
+    }
 
     #[test]
     fn gpu_dma_reservation_rejects_live_or_boot_frames_atomically() {

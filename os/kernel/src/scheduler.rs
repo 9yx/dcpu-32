@@ -1599,7 +1599,9 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE | vm::MEMORY_LOCK | vm::DMA_MAP), slot) => {
+            (vm::ALLOC_CONTIGUOUS, slot) if slot != SERVER => self.tasks[slot].error(EPERM),
+            (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE
+                | vm::MEMORY_LOCK | vm::DMA_MAP | vm::ALLOC_CONTIGUOUS), slot) => {
                 let [length, protection, flags, destination] = frame.payload();
                 if operation == vm::DMA_MAP {
                     let disk = if self.services & BOOT_ARCHIVE != 0 { ARCHIVE_SLOT } else { SERVER };
@@ -2497,6 +2499,27 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], services);
         kernel
+    }
+
+    #[test]
+    fn only_posix_service_can_allocate_contiguous_ram() {
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
+        let args = [vm::PAGE_SIZE, 0, 0, 0];
+        for slot in [CLIENT, GRAPHICS_SLOT, ARCHIVE_SLOT] {
+            run(&mut kernel, slot, vm::ALLOC_CONTIGUOUS, 0, args);
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], EPERM);
+        }
+        kernel.current = SERVER;
+        let mut frame = kernel.tasks[SERVER].frame;
+        frame.complete(vm::ALLOC_CONTIGUOUS, 0, args);
+        kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |r| {
+            assert_eq!((r.root, r.operation, r.address, r.length),
+                       (frame.root, vm::ALLOC_CONTIGUOUS, 0, vm::PAGE_SIZE));
+            Ok(vm::START)
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [vm::START, 0, 0, 0]);
     }
 
     #[test]

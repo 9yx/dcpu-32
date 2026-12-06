@@ -29,6 +29,13 @@ pub(crate) fn map_dma(physical: u32, bytes: usize) -> Result<u32, u32> {
     invoke(dcpu32_os_abi::vm::DMA_MAP, physical as *mut u8, [bytes as u32, 0, 0, 0])
 }
 
+/// Allocate physically contiguous shared backing in the POSIX service.
+pub fn allocate_contiguous_shared(length: usize) -> Result<*mut u8, u32> {
+    let length = u32::try_from(length).map_err(|_| EOVERFLOW)?;
+    invoke(dcpu32_os_abi::vm::ALLOC_CONTIGUOUS, core::ptr::null_mut(), [length, 0, 0, 0])
+        .map(|address| address as *mut u8)
+}
+
 /// # Safety
 /// A fixed mapping must not replace memory referenced by any live Rust value.
 pub unsafe fn mmap(
