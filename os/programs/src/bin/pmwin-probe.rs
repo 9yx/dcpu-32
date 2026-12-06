@@ -26,6 +26,8 @@ type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
 static BUTTON_NOTICE: AtomicU32 = AtomicU32::new(0);
 static BUTTON_SOURCE: AtomicU32 = AtomicU32::new(0);
+static BUTTON_PAINT: AtomicU32 = AtomicU32::new(0);
+static BUTTON_PAINT_WINDOW: AtomicU32 = AtomicU32::new(0);
 static REJECTED_WINDOW: AtomicU32 = AtomicU32::new(0);
 static ACCEL_TEST_CLIENT: AtomicU32 = AtomicU32::new(0);
 static ACCEL_COMMAND: AtomicU32 = AtomicU32::new(0);
@@ -79,6 +81,22 @@ extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32,
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
+        0x0030 if first == 0x3_0533 => {
+            use dcpu32_gpi::{Gpi, Rect};
+            use dcpu32_win_user::pmwin::UserButton;
+
+            let Some(request) = (unsafe { (second as *const UserButton).as_ref() }) else { return 0; };
+            if request.window != BUTTON_PAINT_WINDOW.load(Relaxed) { return 0; }
+            let send: SendWindow = unsafe { core::mem::transmute(SEND_ENTRY.load(Relaxed)) };
+            if send(thread, request.window, 0x122, 0, 0) != usize::from(request.state & 0x100 != 0) {
+                return 0;
+            }
+            let Some(ps) = (unsafe { request.presentation_space.cast::<Gpi<'_>>().as_mut() }) else { return 0; };
+            if ps.fill_device_rectangle(Rect::new(0, 0, 40, 20), -18).is_ok() {
+                BUTTON_PAINT.store(0x8000_0000 | (request.old_state << 16) | request.state, Relaxed);
+            }
+            0
+        }
         0x0030 if matches!(first as u16, 0x530..=0x532) => {
             BUTTON_NOTICE.store(first as u32, Relaxed);
             BUTTON_SOURCE.store(second as u32, Relaxed);
@@ -1330,7 +1348,24 @@ fn check_buttons(
         || send(thread, second_radio, 0x120, 1, 0) != 0 || send(thread, radio, 0x124, 0, 0) != 0
         || send(thread, radio, 0x121, 0, 0) != 1
         || BUTTON_NOTICE.load(Relaxed) != 0x10532 || BUTTON_SOURCE.load(Relaxed) != second_radio
-        || destroy(thread, owner) != 1
+        || send(thread, check, 0x126, 1, 0) != 0
+    {
+        return Err(line!());
+    }
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let user = unsafe { (api.create_window)(thread, &CreateWindow {
+        parent: HWND_DESKTOP, owner, behind: HWND_TOP, id: 0x533, x: 90, y: 80, width: 40, height: 20,
+        style: 0x8000_0007, class: 0xffff_0003usize as *const u8, text: core::ptr::null(),
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    }) };
+    if user == 0 { return Err(line!()); }
+    BUTTON_PAINT_WINDOW.store(user, Relaxed);
+    if update(thread, user) != 1 || BUTTON_PAINT.load(Relaxed) != 0x8000_0000
+        || send(thread, user, 0x123, 1, 0) != 0 || BUTTON_PAINT.load(Relaxed) != 0x8000_0100
+        || send(thread, user, 0x126, 1, 0) != 1 || BUTTON_PAINT.load(Relaxed) != 0x8100_0500
+        || enable(thread, user, 0) != 1 || BUTTON_PAINT.load(Relaxed) != 0x8500_0700
+        || destroy(thread, user) != 1 || destroy(thread, owner) != 1
     {
         return Err(line!());
     }

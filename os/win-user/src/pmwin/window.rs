@@ -264,3 +264,12 @@ impl Thread<'_> {
         }
     }
 }
+/// Drawing request delivered to the owner of a user button for the duration of BN_PAINT.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UserButton {
+    pub window: u32,
+    pub presentation_space: *mut (),
+    pub state: u32,
+    pub old_state: u32,
+}

@@ -1,4 +1,4 @@
-use dcpu32_win_user::pmwin::{ClassInfo, Paint, RectL, Thread, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
+use dcpu32_win_user::pmwin::{ClassInfo, Paint, RectL, Thread, UserButton, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
     HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
     WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND};
 
@@ -31,6 +31,10 @@ const AUTO_RADIO: u32 = 4;
 const THREE_STATE: u32 = 5;
 const AUTO_THREE_STATE: u32 = 6;
 const USER: u32 = 7;
+const BN_PAINT: u32 = 3;
+const BDS_HILITED: u32 = 0x0100;
+const BDS_DISABLED: u32 = 0x0200;
+const BDS_DEFAULT: u32 = 0x0400;
 
 pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0, window_data: 0 };
 
@@ -38,6 +42,8 @@ pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0,
 pub(super) struct State {
     check: u16,
     highlighted: bool,
+    last_drawn: Option<u32>,
+    drawing: bool,
 }
 
 fn state<T>(hwnd: u32, action: impl FnOnce(&mut Option<State>) -> T) -> Option<T> {
@@ -53,6 +59,19 @@ fn style(thread: &Thread<'_>, hwnd: u32) -> u32 {
 
 fn primary(style: u32) -> u32 { style & 0x0f }
 
+fn redraw(thread: &mut Thread<'_>, hwnd: u32) {
+    invalidate_rect(thread, hwnd, None, 0);
+    update_user_button(thread, hwnd);
+}
+
+fn update_user_button(thread: &mut Thread<'_>, hwnd: u32) {
+    if primary(style(thread, hwnd)) == USER
+        && state(hwnd, |record| record.is_some_and(|button| !button.drawing)) == Some(true)
+    {
+        super::update_window(thread, hwnd);
+    }
+}
+
 fn set_check(thread: &Thread<'_>, hwnd: u32, value: u16) -> usize {
     let previous = state(hwnd, |record| record.as_mut().map(|state| core::mem::replace(&mut state.check, value))).flatten();
     if previous.is_some_and(|previous| previous != value) {
@@ -61,12 +80,12 @@ fn set_check(thread: &Thread<'_>, hwnd: u32, value: u16) -> usize {
     usize::from(previous.unwrap_or_default())
 }
 
-fn set_hilite(thread: &Thread<'_>, hwnd: u32, highlighted: bool) -> usize {
+fn set_hilite(thread: &mut Thread<'_>, hwnd: u32, highlighted: bool) -> usize {
     let previous = state(hwnd, |record| record.as_mut().map(|state| {
         core::mem::replace(&mut state.highlighted, highlighted)
     })).flatten();
     if previous.is_some_and(|previous| previous != highlighted) {
-        invalidate_rect(thread, hwnd, None, 0);
+        redraw(thread, hwnd);
     }
     usize::from(previous.unwrap_or_default())
 }
@@ -137,21 +156,24 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         BM_SETCHECK => {
             let limit = match primary(style(thread, hwnd)) {
                 CHECK..=AUTO_RADIO => 1,
-                THREE_STATE | AUTO_THREE_STATE => 2,
+                THREE_STATE | AUTO_THREE_STATE | USER => 2,
                 _ => 0,
             };
             let value = first as u16;
-            if limit != 0 && value <= limit { set_check(thread, hwnd, value) }
+            if limit != 0 && value <= limit {
+                let old = set_check(thread, hwnd, value);
+                if old != usize::from(value) { update_user_button(thread, hwnd); }
+                old
+            }
             else { state(hwnd, |record| usize::from(record.unwrap_or_default().check)).unwrap_or_default() }
         }
         BM_SETDEFAULT => {
             let style = style(thread, hwnd);
-            if matches!(primary(style), PUSH | USER) {
-                let value = (style & !BS_DEFAULT) | if first as u16 != 0 { BS_DEFAULT } else { 0 };
-                if value != style {
-                    set_window_ulong(thread, hwnd, -2, value);
-                    invalidate_rect(thread, hwnd, None, 0);
-                }
+            if !matches!(primary(style), PUSH | USER) { return 0; }
+            let value = (style & !BS_DEFAULT) | if first as u16 != 0 { BS_DEFAULT } else { 0 };
+            if value != style {
+                set_window_ulong(thread, hwnd, -2, value);
+                redraw(thread, hwnd);
             }
             1
         }
@@ -195,45 +217,83 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if release { activate(thread, hwnd, style(thread, hwnd), false, false); }
             0
         }
-        WM_ENABLE => { invalidate_rect(thread, hwnd, None, 0); 0 }
+        WM_ENABLE => { redraw(thread, hwnd); 0 }
         WM_PAINT => paint_button(thread, hwnd),
         _ => dialog::static_proc(thread, hwnd, message, first, second),
     }
 }
 
-fn paint_button(thread: &Thread<'_>, hwnd: u32) -> usize {
+fn paint_button(thread: &mut Thread<'_>, hwnd: u32) -> usize {
     use super::alloc::boxed::Box;
 
     let style = style(thread, hwnd);
     let button = state(hwnd, |record| record.unwrap_or_default()).unwrap_or_default();
+    if button.drawing { return 0; }
     let mut storage = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
     let mut paint = Paint::cached(&mut storage);
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0
         || super::begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
     if let Some(ps) = paint.try_presentation_space() {
-        super::super::fill_rect(Some(ps), Some(&bounds), -14);
-        if matches!(primary(style), CHECK..=AUTO_THREE_STATE) {
-            let side = bounds.top.min(14);
-            let bottom = (bounds.top - side) / 2;
-            let mark = RectL::new(0, bottom, side, bottom + side);
-            super::super::draw_border(thread, Some(ps), Some(&mark), 1, 1, -1, -14, 0);
-            if button.check != 0 && side > 4 {
-                let selected = RectL::new(3, bottom + 3, side - 3, if button.check == 1 { bottom + side - 3 } else { bottom + side / 2 });
-                super::super::fill_rect(Some(ps), Some(&selected), -1);
-            }
-            bounds.left = side + 4;
-        } else if style & BS_NOBORDER == 0 {
-            let edge = if style & BS_DEFAULT != 0 { 2 } else { 1 };
-            super::super::draw_border(thread, Some(ps), Some(&bounds), edge, edge, -1, -14, 0);
+        if primary(style) == USER {
+            draw_user_button(thread, hwnd, style, button, ps);
+        } else {
+            draw_standard_button(thread, hwnd, style, button, ps, bounds);
         }
-        let flags = DT_VCENTER | DT_MNEMONIC | if bounds.left == 0 { DT_CENTER } else { 0 };
-        with_title(hwnd, |text| unsafe {
-            super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
-                Some(&mut bounds), -1, -14, flags)
-        });
-        if button.highlighted { super::super::invert_rect(Some(ps), Some(&bounds)); }
     }
     super::end_paint(thread, &mut paint);
     0
+}
+
+fn draw_user_button(thread: &mut Thread<'_>, hwnd: u32, style: u32, button: State, ps: &mut dcpu32_gpi::Gpi<'_>) {
+    let owner = query_window(thread, hwnd, QW_OWNER, 0);
+    let Some(procedure) = thread.window_proc(owner) else { return; };
+    let id = u32::from(query_window_ushort(thread, hwnd, -1));
+    let flags = (if button.highlighted { BDS_HILITED } else { 0 })
+        | (if is_window_enabled(thread, hwnd) == 0 { BDS_DISABLED } else { 0 })
+        | (if style & BS_DEFAULT != 0 { BDS_DEFAULT } else { 0 });
+    let mut request = UserButton {
+        window: hwnd,
+        presentation_space: core::ptr::from_mut(ps).cast(),
+        state: flags,
+        old_state: button.last_drawn.unwrap_or(flags),
+    };
+    state(hwnd, |record| {
+        if let Some(button) = record { button.drawing = true; }
+    });
+    // Both the request and its presentation space are borrowed by this local callback.
+    procedure(thread, owner, u32::from(WM_CONTROL), (id | (BN_PAINT << 16)) as usize,
+        core::ptr::from_mut(&mut request) as usize);
+    state(hwnd, |record| {
+        if let Some(button) = record {
+            button.last_drawn = Some(flags);
+            button.drawing = false;
+        }
+    });
+}
+
+fn draw_standard_button(
+    thread: &Thread<'_>, hwnd: u32, style: u32, button: State, ps: &mut dcpu32_gpi::Gpi<'_>, mut bounds: RectL,
+) {
+    super::super::fill_rect(Some(ps), Some(&bounds), -14);
+    if matches!(primary(style), CHECK..=AUTO_THREE_STATE) {
+        let side = bounds.top.min(14);
+        let bottom = (bounds.top - side) / 2;
+        let mark = RectL::new(0, bottom, side, bottom + side);
+        super::super::draw_border(thread, Some(ps), Some(&mark), 1, 1, -1, -14, 0);
+        if button.check != 0 && side > 4 {
+            let selected = RectL::new(3, bottom + 3, side - 3, if button.check == 1 { bottom + side - 3 } else { bottom + side / 2 });
+            super::super::fill_rect(Some(ps), Some(&selected), -1);
+        }
+        bounds.left = side + 4;
+    } else if style & BS_NOBORDER == 0 {
+        let edge = if style & BS_DEFAULT != 0 { 2 } else { 1 };
+        super::super::draw_border(thread, Some(ps), Some(&bounds), edge, edge, -1, -14, 0);
+    }
+    let flags = DT_VCENTER | DT_MNEMONIC | if bounds.left == 0 { DT_CENTER } else { 0 };
+    with_title(hwnd, |text| unsafe {
+        super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
+            Some(&mut bounds), -1, -14, flags)
+    });
+    if button.highlighted { super::super::invert_rect(Some(ps), Some(&bounds)); }
 }
