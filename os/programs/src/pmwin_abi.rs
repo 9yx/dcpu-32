@@ -248,6 +248,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_fill_pattern,
     engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
+    msg_semaphore_wait,
     translate_keyboard_message,
     load_character_table,
     load_scan_table,
@@ -425,6 +426,60 @@ extern "C" fn query_scan_table<'a>(
 
 extern "C" fn scan_id_from_virtual_key(layout: &KeyboardLayout<'_>, key: u16) -> u16 {
     layout.scan_id(key)
+}
+
+extern "C" fn msg_semaphore_wait(
+    thread: &mut Thread<'_>, request: &dcpu32_win_user::pmwin::MsgSemaphoreWait<'_>, ready: &mut u16,
+) -> u32 {
+    msg_semaphore_wait_inner(thread, request.descriptors, request.timeout_ms, ready).err().unwrap_or_default()
+}
+
+fn msg_semaphore_wait_inner(
+    thread: &mut Thread<'_>, descriptors: &[i32], timeout_ms: i32, ready: &mut u16,
+) -> Result<(), u32> {
+    use dcpu32_user::{poll::{POLLERR, POLLHUP, POLLNVAL}, time::monotonic_micros, EBADF, EINVAL, ETIMEDOUT};
+
+    const MAX_SEMAPHORES: usize = 15;
+    if !(1..=MAX_SEMAPHORES).contains(&descriptors.len()) || timeout_ms < -1 {
+        return Err(EINVAL);
+    }
+    let queue = window::queue_descriptor(thread);
+    if descriptors.iter().any(|&fd| fd < 0 || queue.is_some_and(|(_, queue_fd)| queue_fd == fd)) {
+        return Err(EBADF);
+    }
+    let mut fds = [PollFd::new(-1, POLLIN); MAX_SEMAPHORES + 1];
+    let (semaphores, queue_fds) = fds[..descriptors.len() + 1].split_at_mut(descriptors.len());
+    for (item, &fd) in semaphores.iter_mut().zip(descriptors) { item.fd = fd; }
+    queue_fds[0].fd = queue.map_or(-1, |(_, fd)| fd);
+    let deadline = if timeout_ms > 0 {
+        Some(monotonic_micros()?.saturating_add(timeout_ms as u64 * 1000))
+    } else {
+        None
+    };
+    let fds = &mut fds[..descriptors.len() + 1];
+    loop {
+        if let Some((_, fd)) = queue {
+            if window::queue_descriptor(thread) != queue { return Err(EBADF); }
+            write_record(fd, &wire::select(0, 0, wire::SENT_ONLY))?;
+        }
+        let remaining = match deadline {
+            Some(deadline) => deadline.saturating_sub(monotonic_micros()?).div_ceil(1000) as i32,
+            None => timeout_ms,
+        };
+        if poll(fds, remaining)? == 0 { return Err(ETIMEDOUT); }
+        let (semaphores, queue_fds) = fds.split_at(descriptors.len());
+        if semaphores.iter().any(|fd| fd.revents & POLLNVAL != 0) { return Err(EBADF); }
+        if let Some(index) = semaphores.iter().position(|fd| fd.revents & POLLIN != 0) {
+            *ready = index as u16;
+            return Ok(());
+        }
+        if semaphores.iter().any(|fd| fd.revents & (POLLERR | POLLHUP) != 0) {
+            return Err(EBADF);
+        }
+        if remaining == 0 { return Err(ETIMEDOUT); }
+        let Some(queue) = queue.filter(|_| queue_fds[0].revents & POLLIN != 0) else { return Err(EIO); };
+        receive_sent_record(thread, queue)?;
+    }
 }
 
 extern "C" fn translate_keyboard_message(
@@ -828,14 +883,19 @@ fn await_send_record<const N: usize>(thread: &mut Thread<'_>, queue: Option<(u32
             }
         }
         let Some(queue) = queue.filter(|_| fds[1].revents & POLLIN != 0) else { return Err(EIO); };
-        let mut bytes = [0; wire::SEND_BYTES];
-        match read(queue.1, &mut bytes) {
-            Ok(count) if count == bytes.len() => dispatch_sent(thread, queue, &bytes),
-            Err(EINTR | EAGAIN) => (),
-            Err(error) => return Err(error),
-            _ => return Err(EIO),
-        }
+        receive_sent_record(thread, queue)?;
     }
+}
+
+fn receive_sent_record(thread: &mut Thread<'_>, queue: (u32, i32)) -> Result<(), u32> {
+    let mut bytes = [0; wire::SEND_BYTES];
+    match read(queue.1, &mut bytes) {
+        Ok(count) if count == bytes.len() => dispatch_sent(thread, queue, &bytes),
+        Err(EINTR | EAGAIN) => (),
+        Err(error) => return Err(error),
+        _ => return Err(EIO),
+    }
+    Ok(())
 }
 
 extern "C" fn in_send_message(thread: &Thread<'_>, _anchor: u32) -> u32 {

@@ -26,6 +26,22 @@ unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;
 }
 
+#[link_section = ".text.os2.274"]
+#[no_mangle]
+pub extern "C" fn WINMSGSEMWAIT(thread: &mut Thread<'_>, descriptor: i32, timeout_ms: i32) -> u32 {
+    let request = dcpu32_win_user::pmwin::MsgSemaphoreWait { descriptors: core::slice::from_ref(&descriptor), timeout_ms };
+    let mut ready = 0;
+    unsafe { (DCPU32_PMWIN_QUEUE.msg_semaphore_wait)(thread, &request, &mut ready) }
+}
+
+#[link_section = ".text.os2.275"]
+#[no_mangle]
+pub extern "C" fn WINMSGMUXSEMWAIT(
+    thread: &mut Thread<'_>, request: &dcpu32_win_user::pmwin::MsgSemaphoreWait<'_>, ready: &mut u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.msg_semaphore_wait)(thread, request, ready) }
+}
+
 #[link_section = ".text.os2.197"]
 #[no_mangle]
 pub extern "C" fn WINSYNCSTARTPGM(program: &dcpu32_win_user::pmwin::SyncProgram<'_>) -> u32 {

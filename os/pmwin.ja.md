@@ -42,6 +42,8 @@ WinLoadCharXlateTbl はシステムコードページの表を構築するか、
 
 WinVkeyGlyphCharXlate は選択した仮想キー表、グリフ表、文字表を使ってネイティブのキーボードメッセージを変換します。KeyboardTranslation は各入力ストリームのスキャンコード状態とデッドキーの合成途中の状態を保持します。呼び出し側は配列に応じたデッドキーの組み合わせを渡します。
 
+WinMsgSemWait と WinMsgMuxSemWait はセマフォが解除されて読み取り可能になる POSIX 記述子を待ちます。イベントを利用側に残し、待機中は 9P キューを通して他のスレッドの同期 PM メッセージを処理します。複数待機は最大 15 個の記述子を受け付け、0 から始まるインデックスを返します。
+
 グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。

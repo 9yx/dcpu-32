@@ -40,6 +40,8 @@ WinLoadCharXlateTbl builds a system code-page table or loads a character table r
 
 WinVkeyGlyphCharXlate translates native keyboard messages through the selected virtual-key, glyph and character tables. Each input stream keeps scan state and pending dead-key composition in its KeyboardTranslation. The caller supplies any dead-key combinations that apply to its layout.
 
+WinMsgSemWait and WinMsgMuxSemWait wait on POSIX descriptors that become readable when the caller’s semaphore clears. They leave the event available to its consumer and handle synchronous PM messages from other threads through the queue’s 9P endpoint. The multiplexed call returns a zero-based index and accepts up to 15 descriptors.
+
 The graphics service allocates HWNDs for object windows via `/dev/pmqueue` and associates them with the HMQ. The application registers a private class via WinRegisterClass and reads its description via WinQueryClassInfo. WinCreateWindow creates an object window from the registered class and calls its window procedure with WM_CREATE and WM_ADJUSTWINDOWPOS. WinQueryWindowPos returns the resulting geometry. WinDispatchMsg passes a message from the QMSG to the window procedure and returns its result. WinDestroyWindow notifies the parent and children via WM_DESTROY. The service revokes the HWNDs of the subtree and deletes messages addressed to it.
 
 WinPostMsg directs a message to the window's queue, and with a zero HWND uses the current thread's queue. WinGetMsg and WinPeekMsg select messages of the specified window and its child windows. WinCreateWindow supports private classes without additional class data, object windows, desktop windows and child windows in the same thread.

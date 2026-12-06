@@ -758,6 +758,7 @@ pub struct QueueApi {
     ) -> i32,
     pub engine_set_pointer: extern "C" fn(Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, Option<&dcpu32_gpi::Point>) -> i32,
     pub engine_take_bounds: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Rect) -> i32,
+    pub msg_semaphore_wait: extern "C" fn(&mut Thread<'_>, &MsgSemaphoreWait<'_>, &mut u16) -> u32,
     pub translate_keyboard_message: extern "C" fn(
         &mut KeyboardTranslation, &KeyboardLayout<'_>, &KeyboardCharacterTable, &KeyboardComposition<'_>, &mut Message,
     ) -> u32,
@@ -773,6 +774,12 @@ pub struct QueueApi {
     pub sync_start_program: extern "C" fn(&SyncProgram<'_>) -> u32,
     pub debug_break: extern "C" fn(),
     pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct MsgSemaphoreWait<'a> {
+    pub descriptors: &'a [i32],
+    pub timeout_ms: i32,
 }
 
 #[repr(C)]

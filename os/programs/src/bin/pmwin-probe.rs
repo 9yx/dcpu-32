@@ -916,6 +916,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let reparent: extern "C" fn(&Thread<'_>, u32, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
+    check_msg_semaphore_wait(&entry, &mut thread, anchor, hwnd)?;
     let sender = dcpu32_user::fork().map_err(|_| line!())?;
     if sender == 0 {
         let mut unused = [];
@@ -5014,6 +5015,90 @@ fn check_detailed_error(
         return Err(line!());
     }
     Ok(())
+}
+
+#[inline(never)]
+fn check_msg_semaphore_wait(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, anchor: u32, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, pipe2, read, waitpid, EBADF, EINVAL, ETIMEDOUT, O_CLOEXEC};
+    use dcpu32_user::signal::{kill, SIGKILL};
+    use dcpu32_win_user::pmwin::{MsgSemaphoreWait, PM_REMOVE};
+
+    const UNBLOCK: u16 = 0x4a9;
+    const POSTED: u16 = 0x491;
+    const REPLY: usize = 0x5a77;
+    extern "C" fn unblock(_: &mut Thread<'_>, _: u32, id: u32, fd: usize, _: usize) -> usize {
+        if id == u32::from(UNBLOCK) && write_all(fd as i32, b"W").is_ok() { REPLY } else { 0 }
+    }
+
+    let one: extern "C" fn(&mut Thread<'_>, i32, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(274, b"WINMSGSEMWAIT")?) };
+    let many: extern "C" fn(&mut Thread<'_>, &MsgSemaphoreWait<'_>, &mut u16) -> u32 =
+        unsafe { core::mem::transmute(entry(275, b"WINMSGMUXSEMWAIT")?) };
+    let initialize: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) };
+    let create: extern "C" fn(&mut Thread<'_>, u32, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(58, b"WINCREATEMSGQUEUE")?) };
+    let post_window: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let peek: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u16, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let send_window: extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize =
+        unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let (idle, idle_writer) = pipe2(O_CLOEXEC).map_err(|_| line!())?;
+    let (signal, signal_writer) = match pipe2(O_CLOEXEC) {
+        Ok(pipe) => pipe,
+        Err(_) => {
+            let _ = close(idle);
+            let _ = close(idle_writer);
+            return Err(line!());
+        }
+    };
+    let result = (|| {
+        let mut index = u16::MAX;
+        if one(thread, -1, 0) != EBADF || one(thread, idle, 0) != ETIMEDOUT
+            || many(thread, &MsgSemaphoreWait { descriptors: &[], timeout_ms: 0 }, &mut index) != EINVAL
+            || index != u16::MAX || post_window(thread, hwnd, POSTED, 7, 9) != 1
+        {
+            return Err(line!());
+        }
+        let previous = subclass(hwnd, Some(unblock)).ok_or(line!())?;
+        let waited = (|| {
+            let child = dcpu32_user::fork().map_err(|_| line!())?;
+            if child == 0 {
+                let mut queue_storage = [];
+                let mut sender = Thread::new(&mut queue_storage);
+                let child_anchor = initialize(&mut sender, 0);
+                let queue = create(&mut sender, child_anchor, 2);
+                dcpu32_user::exit(i32::from(queue == 0
+                    || send_window(&mut sender, hwnd, UNBLOCK, signal_writer as usize, 0) != REPLY));
+            }
+            let request = MsgSemaphoreWait { descriptors: &[idle, signal], timeout_ms: 5000 };
+            if many(thread, &request, &mut index) != 0 || index != 1 {
+                let _ = kill(child, SIGKILL);
+                let _ = waitpid(child, 0);
+                return Err(line!());
+            }
+            if waitpid(child, 0) != Ok((child, 0)) { return Err(line!()); }
+            let mut ready = [0; 1];
+            let mut posted = Message::default();
+            if one(thread, signal, 0) != 0 || read(signal, &mut ready) != Ok(1) || ready != *b"W"
+                || one(thread, signal, 0) != ETIMEDOUT
+                || peek(thread, anchor, Some(&mut posted), hwnd, POSTED, POSTED, PM_REMOVE) != 1
+                || (posted.id, posted.param1, posted.param2) != (u32::from(POSTED), 7, 9)
+            {
+                return Err(line!());
+            }
+            Ok(())
+        })();
+        if subclass(hwnd, Some(previous)).is_none() { return Err(line!()); }
+        waited
+    })();
+    for fd in [idle, idle_writer, signal, signal_writer] { let _ = close(fd); }
+    result
 }
 
 #[inline(never)]
