@@ -955,6 +955,42 @@ $ exit 0
 console: stopped
 """
 
+sccs_line_prefix_script = br"""set -e
+cd /tmp
+/bin/printf '%s\n' 'one %I%' 'keep %M%' > initial
+/bin/sccs admin -fb -fmnamed -iinitial s.demo
+/bin/sccs edit -s s.demo
+/bin/printf '%s\n' 'changed %I%' 'keep %M%' > demo
+/bin/sccs delta -sysecond s.demo
+/bin/sccs get -smp s.demo > actual
+/bin/printf '1.2\tchanged 1.2\n1.1\tkeep named\n' > expected
+/bin/cmp actual expected
+/bin/sccs get -snp s.demo > actual
+/bin/printf 'named\tchanged 1.2\nnamed\tkeep named\n' > expected
+/bin/cmp actual expected
+/bin/sccs get -smn s.demo
+/bin/printf 'named\t1.2\tchanged 1.2\nnamed\t1.1\tkeep named\n' > expected
+/bin/cmp demo expected
+/bin/sccs get -skmnp -r1.1 s.demo > actual
+/bin/printf 'named\t1.1\tone %%I%%\nnamed\t1.1\tkeep %%M%%\n' > expected
+/bin/cmp actual expected
+/bin/sccs get -bes -r1.1 s.demo
+/bin/printf '%s\n' 'branch %I%' 'keep %M%' > demo
+/bin/sccs delta -sybranch s.demo
+/bin/sccs get -smnp -r1.1.1.1 s.demo > actual
+/bin/printf 'named\t1.1.1.1\tbranch 1.1.1.1\nnamed\t1.1\tkeep named\n' > expected
+/bin/cmp actual expected
+/bin/sccs get -smnp /s.binary > actual
+/bin/cmp actual /expected-binary-prefixes
+echo sccs-line-prefix-ok
+"""
+sccs_line_prefix_expected = b"""$ /bin/sh /sccs-line-prefix-checks
+sccs-line-prefix-ok
+$ exit 0
+console: stopped
+"""
+binary_with_prefixes = b"binary\t1.2\t" + binary_second.replace(b"\n", b"\nbinary\t1.2\t")
+
 sccs_admin_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
@@ -2128,6 +2164,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-selection-checks", sccs_selection_script),
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
+            ("sccs-line-prefix-checks", sccs_line_prefix_script),
+            ("expected-binary-prefixes", binary_with_prefixes),
             ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
             ("sccs-identification-checks", sccs_identification_script),
             ("sccs-null-deltas-checks", sccs_null_deltas_script),
@@ -2213,6 +2251,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
+        (b"/bin/sh /sccs-line-prefix-checks\nexit 0\n", sccs_line_prefix_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
         (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),
         (b"/bin/sh /sccs-null-deltas-checks\nexit 0\n", sccs_null_deltas_expected),

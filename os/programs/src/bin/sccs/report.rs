@@ -133,8 +133,8 @@ pub(crate) fn print(
         };
         let mut get = || {
             let applied = applied_deltas(&deltas, serial, delta.removed, None)?;
-            let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None)?;
-            if header.encoded && !(delta.removed && raw.is_empty()) { decode_binary(&raw) }
+            let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None, None)?;
+            if header.encoded && !(delta.removed && raw.is_empty()) { decode_binary(&raw, None) }
             else { Ok(expand_keywords(&raw, delta.name, module, header.kind, header.custom)) }
         };
         render.format(options.dataspec.unwrap_or(DEFAULT), &mut buffer, &mut get)?;

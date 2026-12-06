@@ -62,6 +62,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs delget` commits the pending edits and retrieves the resulting revision as a read-only working copy by default. `sccs deledit` commits the edits, keeps the working copy, and reserves another edit. If any commit fails, both commands skip the retrieval phase. `sccs get -c cutoff` applies a date limit, `-t` selects the top delta, and `-l` or `-L` reports which deltas were applied.
 
+`sccs get -m` prefixes each line with the SID of the delta that inserted it. `-n` prefixes each line with the module name. With both options, the module comes first and the fields are separated by tabs. `-k` keeps the original keywords in the line text.
+
 `sccs prs [-a] [-d dataspec] [-e|-l] [-r[SID] | -c cutoff] file...` reports SCCS v4 metadata, comments, modification requests, and revision contents. For example, `sccs prs -d':I:\t:P:\t:D:' history` prints the latest SID, author and date. Use `-a` to include removed deltas or `-e/-l` for inclusive selection by SID or date.
 
 `sccs rmdel -r SID file...` removes an unchecked-out branch tip that no other live revision depends on. It preserves the other revisions and permits reuse of the removed SID. The delta author, history owner, or directory owner may remove the delta.

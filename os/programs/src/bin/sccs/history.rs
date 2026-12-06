@@ -63,6 +63,8 @@ pub(super) struct Selection<'a> {
     pub cutoff: Option<report::Date>,
     pub top: bool,
     pub summary: bool,
+    pub prefix_sid: bool,
+    pub prefix_module: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -501,10 +503,10 @@ fn weave_control(line: &[u8]) -> Result<(u8, u32), DecodeError> {
 
 fn walk_weave(
     lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
-    mut data: impl FnMut(&[u8], bool) -> Result<(), DecodeError>,
+    mut data: impl FnMut(&[u8], Option<u32>) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
     let mut open = BTreeMap::new();
-    let mut visible = false;
+    let mut visible_origin = None;
     for line in lines {
         if !line.ends_with(b"\n") { return Err(FORMAT); }
         if line.starts_with(b"\x01") {
@@ -519,10 +521,12 @@ fn walk_weave(
                 _ => return Err(FORMAT),
             }
             // Controls may overlap. The most recent applicable marker determines visibility.
-            visible = open.values().rev().find_map(|&disposition| disposition).unwrap_or(false);
+            visible_origin = open.iter().rev()
+                .find_map(|(&serial, &disposition)| disposition.map(|visible| visible.then_some(serial)))
+                .flatten();
         } else {
             if open.is_empty() { return Err(FORMAT); }
-            data(line, visible)?;
+            data(line, visible_origin)?;
         }
     }
     if !open.is_empty() { return Err(FORMAT); }
@@ -583,9 +587,9 @@ pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8]) -> Result
     let module = header.module.unwrap_or(module);
     for (&serial, delta) in deltas.iter().rev().filter(|(_, delta)| !delta.removed) {
         let applied = applied_deltas(&deltas, serial, false, None)?;
-        let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None)?;
+        let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None, None)?;
         let matches = if header.encoded {
-            decode_binary(&raw)? == working
+            decode_binary(&raw, None)? == working
         } else {
             raw == working || expand_keywords(&raw, delta.name, module, header.kind, header.custom) == working
         };
@@ -750,11 +754,35 @@ fn decode_revision<'a>(
         None
     };
 
-    let raw = collect_revision(archive, lines, &deltas, &applied, trace.as_mut())?;
-    let raw = if encoded { decode_binary(&raw)? } else { raw };
+    let mut origins = Vec::new();
+    let raw = collect_revision(
+        archive, lines, &deltas, &applied, trace.as_mut(), selection.prefix_sid.then_some(&mut origins),
+    )?;
+    let raw = if encoded { decode_binary(&raw, selection.prefix_sid.then_some(&mut origins))? } else { raw };
     if matches!(keywords, Keywords::RequireWhenConfigured) { check_identification(&raw, identification)?; }
-    let text = if !encoded && !matches!(keywords, Keywords::Raw) {
-        expand_keywords(&raw, delta.name, named_module.unwrap_or(module), kind, custom)
+    let module = named_module.unwrap_or(module);
+    let expand = !encoded && !matches!(keywords, Keywords::Raw);
+    let text = if selection.prefix_sid || selection.prefix_module {
+        let mut output = Vec::with_capacity(raw.len());
+        for (index, line) in raw.split_inclusive(newline).enumerate() {
+            if selection.prefix_module {
+                output.extend_from_slice(module);
+                output.push(b'\t');
+            }
+            if selection.prefix_sid {
+                let serial = origins.get(index).ok_or(FORMAT)?;
+                output.extend_from_slice(deltas.get(serial).ok_or(FORMAT)?.name);
+                output.push(b'\t');
+            }
+            if expand {
+                append_expanded_keywords(&mut output, line, delta.name, module, kind, custom);
+            } else {
+                output.extend_from_slice(line);
+            }
+        }
+        output
+    } else if expand {
+        expand_keywords(&raw, delta.name, module, kind, custom)
     } else {
         raw
     };
@@ -797,11 +825,12 @@ fn delta_summary(deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>, rea
 
 fn collect_revision(
     archive: &[u8], lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
-    mut trace: Option<&mut Trace<'_>>,
+    mut trace: Option<&mut Trace<'_>>, mut origins: Option<&mut Vec<u32>>,
 ) -> Result<Vec<u8>, DecodeError> {
     let mut raw = Vec::new();
-    walk_weave(lines, deltas, applied, |line, visible| {
-        if visible {
+    walk_weave(lines, deltas, applied, |line, origin| {
+        if let Some(serial) = origin {
+            if let Some(origins) = &mut origins { origins.push(serial); }
             if let Some(trace) = &mut trace {
                 let offset = line_offset(archive, line);
                 trace.lines.push(offset..offset + line.len());
@@ -988,18 +1017,28 @@ pub(super) fn commit<'a>(
     Ok(Update { archive: output, inserted, deleted, unchanged, diff })
 }
 
-fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
+fn decode_binary(raw: &[u8], mut origins: Option<&mut Vec<u32>>) -> Result<Vec<u8>, DecodeError> {
     const INVALID: DecodeError = b"invalid SCCS binary revision";
     let mut lines = raw.split_inclusive(|&byte| byte == b'\n');
     let mut output = Vec::new();
     let mut chunk = [0; 45];
+    let mut encoded_origins = origins.as_deref_mut().map(|origins| core::mem::take(origins).into_iter());
+    let mut start_of_line = true;
     for line in lines.by_ref() {
         let line = line.strip_suffix(b"\n").ok_or(INVALID)?;
         let count = decode_historical(line, &mut chunk).ok_or(INVALID)?;
         if count == 0 {
             return if lines.next().is_none() { Ok(output) } else { Err(INVALID) };
         }
-        output.extend_from_slice(&chunk[..count]);
+        let bytes = &chunk[..count];
+        if let (Some(origins), Some(encoded_origins)) = (&mut origins, &mut encoded_origins) {
+            let origin = encoded_origins.next().ok_or(INVALID)?;
+            for &byte in bytes {
+                if start_of_line { origins.push(origin); }
+                start_of_line = byte == b'\n';
+            }
+        }
+        output.extend_from_slice(bytes);
     }
     Err(INVALID)
 }
@@ -1015,6 +1054,11 @@ fn write_delta_header(output: &mut Vec<u8>, id: &[u8], delta: &NewDelta<'_>, ser
 
 fn expand_keywords(raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(raw.len());
+    append_expanded_keywords(&mut output, raw, id, module, kind, custom);
+    output
+}
+
+fn append_expanded_keywords(output: &mut Vec<u8>, raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) {
     let mut parts = id.split(|&byte| byte == b'.');
     let release = parts.next().unwrap_or(b"0");
     let level = parts.next().unwrap_or(b"0");
@@ -1051,5 +1095,4 @@ fn expand_keywords(raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[
             tail = rest;
         }
     }
-    output
 }

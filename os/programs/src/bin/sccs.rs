@@ -165,6 +165,8 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
                 b'e' => options.edit = true,
                 b'b' => options.branch = true,
                 b'g' => options.no_output = true,
+                b'm' => options.selection.prefix_sid = true,
+                b'n' => options.selection.prefix_module = true,
                 b'l' => options.selection.summary = true,
                 b'L' => { options.selection.summary = true; options.list_stdout = true; }
                 b't' => options.selection.top = true,
@@ -189,6 +191,10 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
         }
     }
     if args.peek().is_none() { return usage(); }
+    if options.no_output {
+        options.selection.prefix_sid = false;
+        options.selection.prefix_module = false;
+    }
     let mut failed = false;
     for name in args {
         if let Err(message) = get(start, layout, name, &options) {
@@ -200,7 +206,7 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs get [-begkLlpst] [-c cutoff] [-r sid] [-i list] [-x list] file...");
+    diagnostic(NAME, b"", b"usage: sccs get [-begkLlmnpst] [-c cutoff] [-r sid] [-i list] [-x list] file...");
     2
 }
 
