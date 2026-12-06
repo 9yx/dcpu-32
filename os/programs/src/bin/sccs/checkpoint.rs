@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 
-use super::{Layout, NAME, Options, delta, get, history::report::Date};
+use super::{Layout, NAME, Options, delta, get, history::report::Date, mr};
 
 pub(super) fn run<'a>(
     start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>, edit: bool,
@@ -55,6 +55,7 @@ pub(super) fn run<'a>(
             Err(message) => {
                 diagnostic(NAME, file, message);
                 failed = true;
+                if message == mr::VALIDATION_FAILED { break; }
             }
         }
     }

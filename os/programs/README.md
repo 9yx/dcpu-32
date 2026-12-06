@@ -58,6 +58,8 @@ An initial SID may specify a release alone (`-r3` means `3.1`) or a release and 
 
 `sccs delta [-nps] [-g list] [-m list] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set. `-p` prints the normal line-by-line diff. Use `-sp` to print the diff without the activity summary. `-g list` stores the SIDs to ignore when retrieving the new revision.
 
+`delta` accepts a directory of histories or a single `-` operand to read paths from standard input. The list form requires `-y` and also `-m` for MR-enabled histories. `-r` accepts the new SID or a release or branch prefix that identifies one of the caller’s pending checkouts.
+
 `admin -fv[program] -m list` enables modification requests when creating a history. `delta -m list` records them on a new delta. A configured validator receives the working filename, module type from `admin -fttype`, and the request numbers before the history is published.
 
 `sccs val [-s] [-m name] [-r SID] [-y type] file...` checks SCCS v4 histories and reports discrepancies using a POSIX status bitmask. `sccs val -` reads one argument list per line. `sccs admin -h` checks history structure and checksum. `sccs admin -z` repairs the checksum and publishes the change only if the resulting history passes validation.

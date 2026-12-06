@@ -16,7 +16,7 @@ use super::uu::{Format as UuFormat, decode_historical};
 
 type DecodeError = &'static [u8];
 const FORMAT: DecodeError = b"invalid SCCS v4 history";
-type Sid = [u32; 4];
+pub(super) type Sid = [u32; 4];
 
 struct Delta<'a> {
     sid: Sid,
@@ -195,7 +195,7 @@ fn sid_components(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
     Ok((fields, count))
 }
 
-fn sid(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
+pub(super) fn sid(bytes: &[u8]) -> Result<(Sid, usize), DecodeError> {
     let (fields, count) = sid_components(bytes)?;
     if fields[..count].contains(&0) { return Err(FORMAT); }
     Ok((fields, count))
@@ -628,6 +628,12 @@ pub(super) fn repair_checksum(archive: &mut [u8]) -> Result<(), DecodeError> {
     seal(archive);
     inspect(archive)?;
     Ok(())
+}
+
+pub(super) fn nearest_trunk_release(archive: &[u8], release: u32) -> Result<Option<u32>, DecodeError> {
+    let (_, deltas) = read_deltas(archive)?;
+    Ok(deltas.values().filter(|delta| !delta.removed && delta.sid[2] == 0 && delta.sid[0] <= release)
+        .map(|delta| delta.sid[0]).max())
 }
 
 pub(super) fn same_sid(left: &[u8], right: &[u8]) -> bool {

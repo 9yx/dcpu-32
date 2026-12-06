@@ -5,6 +5,8 @@ use dcpu32_user::{EINTR, execvp_iter, exit, fork, waitpid};
 
 use super::{history::MrPolicy, Error};
 
+pub(super) const VALIDATION_FAILED: Error = b"SCCS modification-request validation failed";
+
 pub(super) fn validate(
     start: &Startup<'_>, working: &[u8], policy: MrPolicy<'_>, list: Option<&[u8]>,
 ) -> Result<Vec<Vec<u8>>, Error> {
@@ -33,7 +35,7 @@ pub(super) fn validate(
     loop {
         match waitpid(child, 0) {
             Ok((_, 0)) => return Ok(requests),
-            Ok(_) => return Err(b"SCCS modification-request validation failed"),
+            Ok(_) => return Err(VALIDATION_FAILED),
             Err(EINTR) => (),
             Err(_) => return Err(b"cannot wait for SCCS modification-request validator"),
         }

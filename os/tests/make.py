@@ -1530,6 +1530,91 @@ $ exit 0
 console: stopped
 """
 
+sccs_batch_delta_script = br"""set -e
+cd /tmp
+/bin/mkdir histories
+echo 'original %I%' > initial
+/bin/sccs admin -iinitial histories/s.one
+/bin/sccs admin -iinitial histories/s.two
+echo ignored > histories/noise
+/bin/sccs get -es histories
+echo 'first %I%' > one
+echo 'second %I%' > two
+/bin/sccs delta -syfolder histories
+test "$(/bin/sccs get -sp histories/s.one)" = 'first 1.2'
+test "$(/bin/sccs get -sp histories/s.two)" = 'second 1.2'
+/bin/sccs get -es histories
+echo 'another first %I%' > one
+echo 'another second %I%' > two
+if /bin/printf '%s\n' histories/s.one histories/s.two | /bin/sccs delta -s - 2>/dev/null; then exit 70; fi
+test -s histories/p.one
+test -s histories/p.two
+/bin/printf '%s\n' histories/s.two histories/noise histories/s.missing histories/s.one |
+    /bin/sccs delta -sylist -
+test "$(/bin/sccs get -sp histories/s.one)" = 'another first 1.3'
+test "$(/bin/sccs get -sp histories/s.two)" = 'another second 1.3'
+test ! -e histories/p.one
+test ! -e histories/p.two
+PATH=/bin /bin/sccs admin -iinitial -fvcheck-mr -fttext -m 'INIT-1 INIT-2' s.issue
+/bin/sccs admin -iinitial -fv -mINIT s.other
+/bin/sccs get -es s.issue s.other
+echo 'issue %I%' > issue
+echo 'other %I%' > other
+if /bin/printf '%s\n' s.issue | PATH=/bin /bin/sccs delta -sylist - 2>/dev/null; then exit 71; fi
+if /bin/printf '%s\n' s.issue s.other | PATH=/bin /bin/sccs delta -sylist -mBAD - 2>/dev/null; then exit 72; fi
+test -s p.issue
+test -s p.other
+test "$(/bin/sccs get -sp s.issue)" = 'original 1.1'
+test "$(/bin/sccs get -sp s.other)" = 'original 1.1'
+/bin/printf '%s\n' s.issue s.other | PATH=/bin /bin/sccs delta -sylist -m 'FIX-1 FIX-2' -
+test "$(/bin/sccs get -sp s.issue)" = 'issue 1.2'
+test "$(/bin/sccs get -sp s.other)" = 'other 1.2'
+echo sccs-batch-delta-ok
+"""
+sccs_batch_delta_expected = b"""$ /bin/sh /sccs-batch-delta-checks
+sccs-batch-delta-ok
+$ exit 0
+console: stopped
+"""
+
+sccs_delta_sid_script = br"""set -e
+cd /tmp
+echo 'initial %I%' > initial
+/bin/sccs admin -iinitial -fb -fj s.demo
+/bin/sccs get -es -r5 s.demo
+echo 'fifth %I%' > demo
+/bin/sccs delta -syrelease -r05 s.demo
+test "$(/bin/sccs get -sp -r5.1 s.demo)" = 'fifth 5.1'
+/bin/sccs get -es -r3 s.demo
+echo 'branch %I%' > demo
+/bin/sccs delta -syolder -r3 s.demo
+test "$(/bin/sccs get -sp -r1.1.1.1 s.demo)" = 'branch 1.1.1.1'
+/bin/sccs get -es -r1.1.1 s.demo
+echo 'branch continued %I%' > demo
+/bin/sccs delta -sybranch -r01.01.01 s.demo
+test "$(/bin/sccs get -sp -r1.1.1.2 s.demo)" = 'branch continued 1.1.1.2'
+/bin/sccs get -esg -r1.1 s.demo
+/bin/sccs get -es -r1.1 s.demo
+echo 'selected %I%' > demo
+/bin/cp s.demo saved
+/bin/cp p.demo reservations
+if /bin/sccs delta -syambiguous -r1 s.demo 2>/dev/null; then exit 73; fi
+/bin/cmp saved s.demo
+/bin/cmp reservations p.demo
+test "$(/bin/cat demo)" = 'selected %I%'
+test ! -e z.demo
+/bin/sccs delta -syexact -r01.01.02.01 s.demo
+test "$(/bin/sccs get -sp -r1.1.2.1 s.demo)" = 'selected 1.1.2.1'
+read base next author date time < p.demo
+test "$base/$next" = 1.1/1.1.3.1
+echo sccs-delta-sid-ok
+"""
+sccs_delta_sid_expected = b"""$ /bin/sh /sccs-delta-sid-checks
+sccs-delta-sid-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_mr_validator = b"""#!/bin/sh
 test "$#" -eq 4 && test "$1" = issue && test "$2" = text || exit 81
 case "$3,$4" in
@@ -2404,6 +2489,8 @@ with TemporaryDirectory() as temporary:
             ("s.selection", sccs_selection_history),
             ("s.plain", b"not an SCCS file\n"), ("s.removed", sccs_val_removed),
             ("sccs-mr-checks", sccs_mr_script), ("bin/check-mr", sccs_mr_validator),
+            ("sccs-batch-delta-checks", sccs_batch_delta_script),
+            ("sccs-delta-sid-checks", sccs_delta_sid_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -2486,6 +2573,8 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),
         (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),
         (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),
+        (b"/bin/sh /sccs-batch-delta-checks\nexit 0\n", sccs_batch_delta_expected),
+        (b"/bin/sh /sccs-delta-sid-checks\nexit 0\n", sccs_delta_sid_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):

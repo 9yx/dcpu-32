@@ -15,6 +15,7 @@ pub(super) struct Options<'a> {
     pub(super) revision: Option<&'a [u8]>,
     pub(super) comment: Option<&'a [u8]>,
     pub(super) requests: Option<&'a [u8]>,
+    pub(super) stdin_paths: bool,
 }
 
 pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
@@ -44,15 +45,20 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
             }
         }
     }
-    if args.peek().is_none() { return usage(); }
-    let mut failed = false;
-    for path in args {
-        if let Err(message) = record(start, layout, path, &options) {
-            diagnostic(NAME, path, message);
-            failed = true;
-        }
+    let paths: Vec<_> = args.collect();
+    if paths.is_empty() { return usage(); }
+    options.stdin_paths = paths == [b"-".as_slice()];
+    if options.stdin_paths && options.comment.is_none() {
+        diagnostic(NAME, b"-", b"SCCS delta requires -y when reading history names from stdin");
+        return 2;
     }
-    i32::from(failed)
+    let mut validator_failed = false;
+    pending::visit(layout, &paths, |layout, path, _| {
+        if validator_failed { return Ok(()); }
+        record(start, layout, path, &options).map(|_| ()).inspect_err(|&error| {
+            validator_failed = error == mr::VALIDATION_FAILED;
+        })
+    })
 }
 
 fn usage() -> i32 {
@@ -73,19 +79,20 @@ pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], optio
         let pending_path = edit::auxiliary(&archive_path, b"p.")?;
         let (pending_stat, bytes) = snapshot(&pending_path).map_err(|_| b"cannot read checkout reservation".as_slice())?;
         let records: Vec<_> = pending::records(&bytes).collect::<Result<_, _>>()?;
-        let checkout = pick_checkout(&records, &author, options.revision)?;
+        let (archive_stat, archive) = snapshot(&archive_path)?;
+        let checkout = pick_checkout(&records, &author, options.revision, &archive)?;
         let others = || records.iter().filter(|record| !core::ptr::eq(*record, checkout));
         let remaining: Vec<u8> = others().flat_map(|record| record.line.iter().copied()).collect();
         let reserved: Vec<_> = others().map(|record| record.next).collect();
         let id = checkout.next;
         let (source_stat, source) = snapshot(&working_path)?;
-        let (archive_stat, archive) = snapshot(&archive_path)?;
         let update = history::commit(&archive, &checkout.selection, NewDelta {
             id, source: &source, author: &author, timestamp: &timestamp,
             ignore: options.ignore, report: options.report, reserved: &reserved,
         }, &editor, |policy| {
             let prompted;
             let list = if options.requests.is_none() && policy.validator.is_some() {
+                if options.stdin_paths { return Err(b"SCCS delta requires -m when reading history names from stdin".as_slice()); }
                 prompted = read_note(b"MRs? ", b' ')?;
                 Some(prompted.as_slice())
             } else {
@@ -126,16 +133,37 @@ pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], optio
 }
 
 fn pick_checkout<'a, 'b>(
-    records: &'a [pending::Checkout<'b>], author: &[u8], requested: Option<&[u8]>,
+    records: &'a [pending::Checkout<'b>], author: &[u8], requested: Option<&[u8]>, archive: &[u8],
 ) -> Result<&'a pending::Checkout<'b>, Error> {
     let owned = records.iter().filter(|record| record.author == author);
-    if let Some(id) = requested {
-        if let Some(exact) = owned.clone().find(|record| record.next == id) { return Ok(exact); }
+    let matches: Vec<_> = if let Some(requested) = requested {
+        let (prefix, count) = history::sid(requested).map_err(|_| b"invalid SCCS checkout SID".as_slice())?;
+        let mut matches: Vec<_> = owned.clone().filter(|record| history::same_sid(record.next, requested)).collect();
+        if matches.is_empty() {
+            matches.extend(owned.clone().filter(|record| history::same_sid(record.base, requested)));
+        }
+        if matches.is_empty() {
+            let has_prefix = |id| history::sid(id).is_ok_and(|(sid, fields)| fields >= count && sid[..count] == prefix[..count]);
+            matches.extend(owned.clone().filter(|record| has_prefix(record.base) || has_prefix(record.next)));
+        }
+        if matches.is_empty() && count == 1 {
+            if let Some(release) = history::nearest_trunk_release(archive, prefix[0])? {
+                let base_release = |record: &pending::Checkout<'_>| history::sid(record.base).ok().map(|(sid, _)| sid[0]);
+                matches.extend(owned.filter(|record| base_release(record).is_some_and(|base| base <= prefix[0])));
+                if let [checkout] = matches.as_slice() {
+                    if base_release(checkout) != Some(release) { matches.clear(); }
+                }
+            }
+        }
+        matches
+    } else {
+        owned.collect()
+    };
+    match matches.as_slice() {
+        [checkout] => Ok(*checkout),
+        [] => Err(b"no matching SCCS checkout belongs to the current user"),
+        _ => Err(b"multiple SCCS checkouts match; specify the new SID"),
     }
-    let mut matching = owned.filter(|record| requested.is_none_or(|id| record.base == id));
-    let checkout = matching.next().ok_or(b"no matching SCCS checkout belongs to the current user".as_slice())?;
-    if matching.next().is_some() { return Err(b"multiple SCCS checkouts match; specify the new SID"); }
-    Ok(checkout)
 }
 
 fn read_note(prompt: &[u8], continuation: u8) -> Result<Vec<u8>, Error> {
