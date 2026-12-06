@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[path = "sccs/admin.rs"]
+mod admin;
 #[path = "sccs/history.rs"]
 mod history;
 #[path = "common/uu.rs"]
@@ -31,8 +33,19 @@ struct Options<'a> {
 }
 
 fn run(start: &Startup<'_>) -> i32 {
-    let mut args = start.operands().peekable();
-    if args.next() != Some(b"get".as_slice()) { return usage(); }
+    let mut args = start.operands();
+    match args.next() {
+        Some(b"get") => run_get(args),
+        Some(b"admin") => admin::run(start, args),
+        _ => {
+            diagnostic(NAME, b"", b"usage: sccs get ... | sccs admin ...");
+            2
+        }
+    }
+}
+
+fn run_get<'a>(args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    let mut args = args.peekable();
     let mut options = Options::default();
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
         if option == b"--" { break; }
@@ -85,12 +98,10 @@ fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
         };
         (path.to_vec(), joined(working_parent, module), module)
     } else {
-        let mut history_path = joined(parent, b"SCCS/s.");
-        history_path.extend_from_slice(name);
-        (history_path, path.to_vec(), name)
+        (history_path(path), path.to_vec(), name)
     };
     if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
-    let archive = input(&history_path, read_history).map_err(|_| b"cannot read SCCS history".as_slice())?;
+    let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
     let revision = history::decode(&archive, &options.selection, module, !options.raw)?;
     if options.stdout {
         write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())?;
@@ -104,7 +115,7 @@ fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_history(fd: i32) -> Result<Vec<u8>, u32> {
+fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     loop {
@@ -131,6 +142,10 @@ fn working_file(path: &[u8]) -> Result<Option<Stat>, Error> {
 
 fn install(path: &[u8], text: &[u8]) -> Result<(), Error> {
     let original = working_file(path)?;
+    publish_file(path, text, original)
+}
+
+fn publish_file(path: &[u8], text: &[u8], original: Option<Stat>) -> Result<(), Error> {
     let (parent, _) = split_path(path);
     let mut temporary = joined(parent, b".sccs-XXXXXX");
     let fd = mkstemp(&mut temporary).map_err(|_| b"cannot create working file".as_slice())?;
@@ -149,6 +164,14 @@ fn install(path: &[u8], text: &[u8]) -> Result<(), Error> {
     });
     let _ = unlink(&temporary);
     result
+}
+
+fn history_path(path: &[u8]) -> Vec<u8> {
+    let (parent, name) = split_path(path);
+    if name.starts_with(b"s.") { return path.to_vec(); }
+    let mut history = joined(parent, b"SCCS/s.");
+    history.extend_from_slice(name);
+    history
 }
 
 fn split_path(path: &[u8]) -> (&[u8], &[u8]) {

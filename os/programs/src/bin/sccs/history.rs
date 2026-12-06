@@ -1,7 +1,7 @@
-//! SCCS v4 text history decoding. This module has no filesystem dependencies.
-use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+//! SCCS v4 history encoding and decoding without filesystem dependencies.
+use alloc::{collections::{BTreeMap, BTreeSet}, format, vec::Vec};
 
-use super::uu::decode_historical;
+use super::uu::{Format as UuFormat, decode_historical};
 
 type DecodeError = &'static [u8];
 const FORMAT: DecodeError = b"invalid SCCS v4 history";
@@ -27,6 +27,78 @@ pub(super) struct Selection<'a> {
     pub revision: Option<&'a [u8]>,
     pub include: Option<&'a [u8]>,
     pub exclude: Option<&'a [u8]>,
+}
+
+pub(super) struct InitialDelta<'a> {
+    pub sid: &'a [u8],
+    pub timestamp: &'a [u8],
+    pub author: &'a [u8],
+    pub comment: &'a [u8],
+    pub description: &'a [u8],
+    pub source: &'a [u8],
+    pub binary: bool,
+}
+
+pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, DecodeError> {
+    let has_control_record = |bytes: &[u8]| {
+        bytes.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"\x01"))
+    };
+    if delta.comment.contains(&0) || delta.description.contains(&0)
+        || has_control_record(delta.description)
+        || (!delta.description.is_empty() && !delta.description.ends_with(b"\n"))
+    {
+        return Err(b"invalid SCCS comment or description");
+    }
+
+    let encoded = delta.binary || delta.source.contains(&0) || has_control_record(delta.source)
+        || (!delta.source.is_empty() && !delta.source.ends_with(b"\n"));
+    let line_bytes = UuFormat::Historical.line_bytes();
+    let inserted = if encoded {
+        delta.source.len().div_ceil(line_bytes) + 1
+    } else {
+        delta.source.iter().filter(|&&byte| byte == b'\n').count()
+    };
+    let mut archive = b"\x01h00000\n".to_vec();
+    archive.extend_from_slice(format!("\x01s {:05}/00000/00000\n", inserted.min(99999)).as_bytes());
+    archive.extend_from_slice(b"\x01d D ");
+    for field in [delta.sid, delta.timestamp, delta.author] {
+        archive.extend_from_slice(field);
+        archive.push(b' ');
+    }
+    archive.extend_from_slice(b"1 0\n");
+    if !delta.comment.is_empty() {
+        for line in delta.comment.split(|&byte| byte == b'\n') {
+            archive.extend_from_slice(b"\x01c ");
+            archive.extend_from_slice(line);
+            archive.push(b'\n');
+        }
+    }
+    archive.extend_from_slice(b"\x01e\n\x01u\n\x01U\n");
+    archive.extend_from_slice(if encoded { b"\x01f e 1\n" } else { b"\x01f e 0\n" });
+    archive.extend_from_slice(b"\x01t\n");
+    archive.extend_from_slice(delta.description);
+    archive.extend_from_slice(b"\x01T\n\x01I 1\n");
+    if encoded {
+        let mut line = [0; 77];
+        for chunk in delta.source.chunks(line_bytes) {
+            let count = UuFormat::Historical.encode_line(chunk, &mut line);
+            archive.extend_from_slice(&line[..count]);
+        }
+        archive.extend_from_slice(b"`\n");
+    } else {
+        archive.extend_from_slice(delta.source);
+    }
+    archive.extend_from_slice(b"\x01E 1\n");
+
+    let (signed, _) = checksums(&archive[8..]);
+    archive[2..7].copy_from_slice(format!("{signed:05}").as_bytes());
+    Ok(archive)
+}
+
+fn checksums(payload: &[u8]) -> (u16, u16) {
+    payload.iter().fold((0u16, 0u16), |(signed, unsigned), &byte| {
+        (signed.wrapping_add_signed(i16::from(byte as i8)), unsigned.wrapping_add(u16::from(byte)))
+    })
 }
 
 fn number(bytes: &[u8]) -> Result<u32, DecodeError> {
@@ -131,9 +203,7 @@ pub(super) fn decode<'a>(
     if checksum.starts_with(b"V") { return Err(b"unsupported SCCS history version"); }
     let wanted = u16::try_from(number(checksum)?).map_err(|_| FORMAT)?;
     let payload = &archive[header.len()..];
-    let (signed, unsigned) = payload.iter().fold((0u16, 0u16), |(signed, unsigned), &byte| {
-        (signed.wrapping_add_signed(i16::from(byte as i8)), unsigned.wrapping_add(u16::from(byte)))
-    });
+    let (signed, unsigned) = checksums(payload);
     if wanted != signed && wanted != unsigned { return Err(b"SCCS history checksum mismatch"); }
 
     let mut deltas = BTreeMap::new();

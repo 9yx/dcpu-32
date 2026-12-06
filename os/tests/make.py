@@ -955,6 +955,38 @@ $ exit 0
 console: stopped
 """
 
+sccs_admin_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS
+/bin/printf '%s\n' 'all: ; @echo generated-history' > source
+/bin/printf '%s\n' 'first description line' 'second description line' > description
+/bin/sccs admin -isource -r3 -tdescription -yinitial s.makefile
+/bin/make -s
+/bin/sccs get -sp -r3.1 s.makefile > retrieved
+/bin/cmp source retrieved
+/bin/cp s.makefile saved
+if /bin/sccs admin -n s.makefile 2>/dev/null; then exit 58; fi
+/bin/cmp saved s.makefile
+/bin/sccs admin -n s.empty one
+/bin/sccs get -sp s.empty > empty
+test ! -s empty
+/bin/sccs get -sp one > empty
+test ! -s empty
+/bin/sccs admin -i s.binary < /binary-second
+/bin/sccs get -sp s.binary > binary
+/bin/cmp binary /binary-second
+/bin/sccs admin -bi s.forced < source
+/bin/sccs get -sp s.forced > retrieved
+/bin/cmp source retrieved
+echo sccs-admin-ok
+"""
+sccs_admin_expected = b"""$ /bin/sh /sccs-admin-checks
+generated-history
+sccs-admin-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -984,6 +1016,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-default-checks", sccs_default_script),
             ("sccs-selection-checks", sccs_selection_script),
             ("sccs-binary-checks", sccs_binary_script),
+            ("sccs-admin-checks", sccs_admin_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1037,6 +1070,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-default-checks\nexit 0\n", sccs_default_expected),
         (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
+        (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
