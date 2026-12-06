@@ -5,6 +5,7 @@ use dcpu32_programs::io::number;
 use dcpu32_user::{
     EINVAL, ENOMEM, EOVERFLOW,
     encoding::{case::CaseMapping, conversion::LocaleCodeset},
+    ffi::{iswprint, locale_regex_case, wcwidth},
     regex::{CaptureError, CaptureMatcher, MatchOptions},
 };
 use super::script::{Address, Command, Instruction, Program, Replacement, Substitution, Translation, extend, push};
@@ -338,27 +339,41 @@ fn line(io: &mut impl Io, bytes: &[u8]) -> Result<(), u32> {
     io.write(b"\n")
 }
 
-fn list(io: &mut impl Io, bytes: &[u8]) -> Result<(), u32> {
+fn list(io: &mut impl Io, mut bytes: &[u8]) -> Result<(), u32> {
+    let ctype = locale_regex_case();
     let mut column = 0;
-    for &byte in bytes {
-        let octal = [b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)];
-        let repr: &[u8] = match byte {
-            b'\\' => b"\\\\",
-            7 => b"\\a",
-            8 => b"\\b",
-            12 => b"\\f",
-            b'\r' => b"\\r",
-            b'\t' => b"\\t",
-            11 => b"\\v",
-            b' '..=b'~' => core::slice::from_ref(&byte),
-            _ => &octal,
+    while let Some(&first) = bytes.first() {
+        let decoded = ctype.decode(bytes);
+        let (character_bytes, rest) = bytes.split_at(decoded.map_or(1, |(_, width)| width));
+        let escape: Option<&[u8]> = match first {
+            b'\\' => Some(b"\\\\"),
+            7 => Some(b"\\a"),
+            8 => Some(b"\\b"),
+            12 => Some(b"\\f"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            11 => Some(b"\\v"),
+            _ => None,
         };
-        if column + repr.len() > 69 {
+        let mut octal = [0; 16];
+        let (repr, columns) = if let Some(escape) = escape {
+            (escape, escape.len())
+        } else if let Some((character, _)) = decoded.filter(|&(ch, _)| iswprint(ch as u32) != 0) {
+            (character_bytes, usize::try_from(wcwidth(character as i32)).unwrap_or(1))
+        } else {
+            for (&byte, digits) in character_bytes.iter().zip(octal.chunks_exact_mut(4)) {
+                digits.copy_from_slice(&[b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)]);
+            }
+            let len = character_bytes.len() * 4;
+            (&octal[..len], len)
+        };
+        if column + columns > 69 {
             io.write(b"\\\n")?;
             column = 0;
         }
         io.write(repr)?;
-        column += repr.len();
+        column += columns;
+        bytes = rest;
     }
     io.write(b"$\n")
 }
