@@ -166,13 +166,22 @@ pub fn write_builtin_locale_category<'a>(
         return locale_data::collation::write_builtin_record(order, output)
             .map(|record| Some((record, order.codeset()))).ok_or(crate::E2BIG);
     }
+    if category == locale_data::TIME_CATEGORY {
+        let Some(builtin) = Builtin::named_with_codepage(name) else { return Ok(None) };
+        let (locale, codeset) = match builtin {
+            Builtin::Russian => (&RUSSIAN_TIME, LocaleCodeset::UTF8),
+            Builtin::Cyrillic(charmap) => (&RUSSIAN_TIME, LocaleCodeset::for_charmap(charmap)),
+            _ => (&POSIX_TIME, LocaleCodeset::UTF8),
+        };
+        return locale_data::write_time_record(&locale_data::time_fields(locale), codeset, output)
+            .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
+    }
     let Some(builtin) = Builtin::named(name) else { return Ok(None) };
     let locale = Locale { categories: [builtin; LC_MESSAGES as usize], ..Locale::POSIX };
     let utf8 = LocaleCodeset::UTF8;
     let record = match category {
         locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
         locale_data::MONETARY_CATEGORY => locale.monetary().write_encoded_record(utf8, output),
-        locale_data::TIME_CATEGORY => locale_data::write_time_record(&locale_data::time_fields(locale.time()), utf8, output),
         _ => return Ok(None),
     };
     record.map(|record| Some((record, utf8))).ok_or(crate::E2BIG)
@@ -438,7 +447,12 @@ impl Locale {
                 self.time = None;
             } else {
                 let name = MessageName::new(name).ok_or(ENOENT)?;
-                self.time = Some((name, installed::time(name.bytes())?));
+                let profile = match installed::time(name.bytes()) {
+                    Ok(profile) => profile,
+                    Err(ENOENT) => installed::builtin_time(name.bytes())?,
+                    Err(error) => return Err(error),
+                };
+                self.time = Some((name, profile));
             }
         } else {
             self.select_collation(name, None)?;

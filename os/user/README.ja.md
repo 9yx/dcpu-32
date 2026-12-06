@@ -831,7 +831,7 @@ POSIX ルールを持つ文字列、例えば `EST5EDT,M3.2.0,M11.1.0` がサポ
 
 `LC_CTYPE=C.ASCII`は厳密な7ビットエンコーディングを有効にします。`nl_langinfo(CODESET)`は`ASCII`を返します。バイト`0x80`およびASCII外のワイド文字は、`mbrtowc`と`wcrtomb`を介して変換されると`EILSEQ`を生成します。`<code_set_name> US-ASCII`を含む幅レコードは同じ規則を使用します。
 
-カテゴリ`LC_CTYPE`は`ru_RU.CP1251`、`ru_RU.KOI8-R`、`ru_RU.CP866`、および`ru_RU.ISO-8859-5`も受け付けます。これらの名前はシングルバイト変換、文字クラス、および大文字小文字を選択します。たとえば、`ru_RU.CP1251`ではバイト`0xA8`が`Ё`に変換され、`tolower`は`ё`に対して`0xB8`を返します。環境で`LC_CTYPE=ru_RU.CP1251`を使用するか、`newlocale(LC_CTYPE_MASK, "ru_RU.CP1251", NULL)`を使用してください。`LC_NUMERIC` もこれら4つの名前を受け付け、選択したコードページのコンマと改行しない空白を使用します。`LC_COLLATE` も同じ名前を受け付け、選択したコードページでデコードした文字列にロシア語の順序を適用します。残りのカテゴリは独立して選択できます。[エンコーディング](src/encoding.rs) · [ゲストチェック](tests/uchar.c)
+カテゴリ`LC_CTYPE`は`ru_RU.CP1251`、`ru_RU.KOI8-R`、`ru_RU.CP866`、および`ru_RU.ISO-8859-5`も受け付けます。これらの名前はシングルバイト変換、文字クラス、および大文字小文字を選択します。たとえば、`ru_RU.CP1251`ではバイト`0xA8`が`Ё`に変換され、`tolower`は`ё`に対して`0xB8`を返します。環境で`LC_CTYPE=ru_RU.CP1251`を使用するか、`newlocale(LC_CTYPE_MASK, "ru_RU.CP1251", NULL)`を使用してください。`LC_NUMERIC` もこれら4つの名前を受け付け、選択したコードページのコンマと改行しない空白を使用します。`LC_COLLATE` も同じ名前を受け付け、選択したコードページでデコードした文字列にロシア語の順序を適用します。`LC_TIME` も同じ名前を受け付け、日付と時刻のバイト文字列に選択したコードページを使います。 残りのカテゴリは独立して選択できます。[エンコーディング](src/encoding.rs) · [ゲストチェック](tests/uchar.c)
 
 `nl_langinfo(CODESET)` は呼び出しスレッドの `LC_CTYPE` からエンコーディングを取得する。`nl_langinfo_l()` は渡されたオブジェクトを使用する。C の結果は `ISO-8859-1`、`C.UTF-8` の場合は `UTF-8` である。`RADIXCHAR` は小数点を返し、`D_T_FMT` は日付と時刻の形式を返す。不明なセレクタと欠落したオプションデータは空文字列を生じる。[C ヘッダー](include/langinfo.h) · [POSIX nl_langinfo](https://pubs.opengroup.org/onlinepubs/9799919799/functions/nl_langinfo.html)
 

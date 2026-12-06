@@ -831,7 +831,7 @@ C 语言中的客户机应用程序从 `<setjmp.h>` 获取 `setjmp`、`longjmp`�
 
 `LC_CTYPE=C.ASCII` 启用严格的七位编码。`nl_langinfo(CODESET)` 返回 `ASCII`。字节 `0x80` 和 ASCII 之外的宽字符在通过 `mbrtowc` 和 `wcrtomb` 转换时产生 `EILSEQ`。带有 `<code_set_name> US-ASCII` 的宽度记录使用相同的规则。
 
-类别 `LC_CTYPE` 还接受 `ru_RU.CP1251`、`ru_RU.KOI8-R`、`ru_RU.CP866` 和 `ru_RU.ISO-8859-5`。这些名称选择单字节转换、字符类和大小写。例如，在 `ru_RU.CP1251` 中，字节 `0xA8` 被转换为 `Ё`，而 `tolower` 对 `ё` 返回 `0xB8`。在环境中使用 `LC_CTYPE=ru_RU.CP1251` 或 `newlocale(LC_CTYPE_MASK, "ru_RU.CP1251", NULL)`。`LC_NUMERIC` 也接受这四种名称，并使用逗号和以所选代码页编码的不间断空格。`LC_COLLATE` 也接受这些名称，按所选代码页解码后使用俄语排序规则。其余类别可以独立选择。[编码](src/encoding.rs) · [客户机检查](tests/uchar.c)
+类别 `LC_CTYPE` 还接受 `ru_RU.CP1251`、`ru_RU.KOI8-R`、`ru_RU.CP866` 和 `ru_RU.ISO-8859-5`。这些名称选择单字节转换、字符类和大小写。例如，在 `ru_RU.CP1251` 中，字节 `0xA8` 被转换为 `Ё`，而 `tolower` 对 `ё` 返回 `0xB8`。在环境中使用 `LC_CTYPE=ru_RU.CP1251` 或 `newlocale(LC_CTYPE_MASK, "ru_RU.CP1251", NULL)`。`LC_NUMERIC` 也接受这四种名称，并使用逗号和以所选代码页编码的不间断空格。`LC_COLLATE` 也接受这些名称，按所选代码页解码后使用俄语排序规则。`LC_TIME` 也接受这些名称，并使用所选代码页编码日期和时间的字节字符串。 其余类别可以独立选择。[编码](src/encoding.rs) · [客户机检查](tests/uchar.c)
 
 `nl_langinfo(CODESET)` 从调用线程的 `LC_CTYPE` 获取编码。`nl_langinfo_l()` 使用传入的对象。C 的结果是 `ISO-8859-1`，对于 `C.UTF-8` 是 `UTF-8`。`RADIXCHAR` 返回小数点，`D_T_FMT` 返回日期和时间格式。未知选择器和缺失的可选数据会产生空字符串。[C 头文件](include/langinfo.h) · [POSIX nl_langinfo](https://pubs.opengroup.org/onlinepubs/9799919799/functions/nl_langinfo.html)
 

@@ -48,6 +48,14 @@ LC_NUMERIC=ru_RU.UTF-8 locale -k LC_NUMERIC
 LC_MONETARY=ru_RU.UTF-8 locale -k decimal_point currency_symbol int_curr_symbol mon_decimal_point mon_thousands_sep mon_grouping frac_digits p_sep_by_space
 LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 locale -k decimal_point
 LC_TIME=ru_RU.UTF-8 date -u '+%A %B %OB %x'
+for codeset in CP1251 KOI8-R CP866 ISO-8859-5; do
+    LC_TIME="ru_RU.$codeset" date -u '+%A %B %OB %x'
+done
+localedef -f KOI8-R -i /copy-russian-time /tmp/ru-time-copy
+LOCPATH=/tmp LC_TIME=ru-time-copy date -u '+%A %B %OB %x'
+localedef -f CP1251 -i /override-russian-time /tmp/ru_RU.CP1251
+LOCPATH=/tmp LC_TIME=ru_RU.CP1251 date -u '+%A %B %OB %x'
+rm -r /tmp/ru-time-copy /tmp/ru_RU.CP1251
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
 locale -k currency_symbol mon_grouping frac_digits int_n_sign_posn
@@ -161,6 +169,7 @@ frac_digits=2
 p_sep_by_space=1
 decimal_point="."
 вторник января январь 02.01.2024
+@encoded-time@
 LC_CTYPE
 charmap="ISO-8859-1"
 LC_NUMERIC
@@ -227,7 +236,14 @@ z
 locale passed
 $ exit
 console: stopped
-""".encode()
+""".encode().replace(
+    b"@encoded-time@\n",
+    b"".join("вторник января январь 02.01.2024\n".encode(codeset)
+             for codeset in ("CP1251", "KOI8-R", "CP866", "ISO-8859-5"))
+    + b"LC_TIME\nLC_CTYPE\n"
+    + "вторник января январь 02.01.2024\n".encode("KOI8-R")
+    + b"LC_TIME\nLC_CTYPE\nTuesday January January 01/02/24\n",
+)
 
 
 def add(archive, name, data=None, mode=0o644):
@@ -253,7 +269,7 @@ with TemporaryDirectory() as directory:
             "locale-fallback/shadowed", "locale-catalog/mixed", "locale-fallback/mixed",
         ):
             add(archive, directory)
-        for name in ("sh", "locale", "printf", "date", "localedef", "sort", "grep"):
+        for name in ("sh", "locale", "printf", "date", "localedef", "sort", "grep", "rm"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         charmap = "usr/share/i18n/charmaps/US-ASCII"
         add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
@@ -278,6 +294,8 @@ with TemporaryDirectory() as directory:
         add(archive, "locale-catalog/plain-file", messages)
         add(archive, "locale-fallback/mixed/LC_NUMERIC", b"DCPU32-LOCALE\x01N" + bytes(4) + b",\0\0\0")
         add(archive, "user-locale-source", b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n')
+        add(archive, "copy-russian-time", b'LC_TIME\ncopy "ru_RU.CP1251"\nEND LC_TIME\n')
+        add(archive, "override-russian-time", b'LC_TIME\ncopy "C"\nEND LC_TIME\n')
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:

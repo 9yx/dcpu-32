@@ -365,6 +365,21 @@ static void check_russian_time(void) {
         strcmp(setlocale(LC_ALL, NULL), "ru_RU.UTF-8") != 0 ||
         setlocale(LC_ALL, "C") == NULL) _Exit(149);
     freelocale(russian);
+
+    locale_t cp1251 = newlocale(LC_TIME_MASK | LC_CTYPE_MASK, "ru_RU.CP1251", NULL);
+    const char *january = "\xff\xed\xe2\xe0\xf0\xff";
+    if (cp1251 == NULL || strcmp(nl_langinfo_l(MON_1, cp1251), january) != 0 ||
+        strcmp(nl_langinfo_l(CODESET, cp1251), "WINDOWS-1251") != 0 ||
+        strftime_l(text, sizeof(text), "%B", &time, cp1251) != 6 ||
+        strcmp(text, january) != 0) _Exit(164);
+    if (uselocale(cp1251) != LC_GLOBAL_LOCALE || wcsftime(wide, 32, L"%B %OB", &time) != 13 ||
+        wcscmp(wide, L"января январь") != 0) _Exit(165);
+
+    parsed = (struct tm){0};
+    tail = strptime("02 \xdf\xcd\xc2\xc0\xd0\xdf 2024!", "%d %B %Y", &parsed);
+    if (tail == NULL || *tail != '!' || parsed.tm_mday != 2 || parsed.tm_mon != 0 ||
+        parsed.tm_year != 124 || uselocale(LC_GLOBAL_LOCALE) != cp1251) _Exit(166);
+    freelocale(cp1251);
 }
 
 static void check_russian_numeric(void) {

@@ -222,15 +222,24 @@ pub(super) fn monetary(name: &[u8]) -> Result<&'static MonetaryProfile, u32> {
 }
 
 pub(super) fn time(name: &[u8]) -> Result<&'static TimeLocale, u32> {
-    lookup(name, TIME_CATEGORY, |bytes| read_time_record(bytes).is_some(), |record| {
-        unsafe {
-            if (*record).time.is_null() {
-                let time = read_time_record(payload(record)).ok_or(EINVAL)?;
-                (*record).time = allocate_time(time)?;
-            }
-            Ok(&*(*record).time)
+    lookup(name, TIME_CATEGORY, |bytes| read_time_record(bytes).is_some(), cached_time)?.ok_or(ENOENT)
+}
+
+pub(super) fn builtin_time(name: &[u8]) -> Result<&'static TimeLocale, u32> {
+    let mut buffer = [0; RECORD_MAX];
+    let (bytes, _) = super::write_builtin_locale_category(name, TIME_CATEGORY, &mut buffer)?.ok_or(ENOENT)?;
+    cache(bytes, &cached_time)
+}
+
+fn cached_time(record: *mut Record) -> Result<&'static TimeLocale, u32> {
+    // Both locale sources use the same immutable, interned calendar profile.
+    unsafe {
+        if (*record).time.is_null() {
+            let time = read_time_record(payload(record)).ok_or(EINVAL)?;
+            (*record).time = allocate_time(time)?;
         }
-    })?.ok_or(ENOENT)
+        Ok(&*(*record).time)
+    }
 }
 
 fn allocate_time(record: TimeRecord<'static>) -> Result<&'static TimeLocale, u32> {
@@ -456,6 +465,10 @@ fn load<T>(
     if !valid(bytes) {
         return Err(EINVAL);
     }
+    cache(bytes, access)
+}
+
+fn cache<T>(bytes: &[u8], access: &impl Fn(*mut Record) -> Result<T, u32>) -> Result<T, u32> {
     LOCK.lock()?;
     let stored = unsafe { intern(bytes) }.and_then(access);
     let unlocked = LOCK.unlock();
