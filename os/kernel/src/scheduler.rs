@@ -924,6 +924,21 @@ impl Kernel {
             1 => Scheduling::NORMAL,
             2..=33 => Scheduling::new(process_abi::SCHED_FIFO, code as i32 - 1).unwrap(),
             34..=65 => Scheduling::new(process_abi::SCHED_RR, code as i32 - 33).unwrap(),
+            process_abi::START_SCHEDULING_SPORADIC => {
+                let mut bytes = [0; process_abi::SporadicThreadStart::BYTES];
+                if let Err(errno) = transfer(BufferOperation::ReadUser {
+                    root: self.tasks[caller].frame.root,
+                    address: top - START_BYTES,
+                    output: &mut bytes,
+                }) {
+                    return self.tasks[SERVER].error(errno);
+                }
+                let request = process_abi::SporadicThreadStart::decode(&bytes);
+                let Some(scheduling) = Scheduling::sporadic(request.priority, request.params) else {
+                    return self.tasks[SERVER].error(EINVAL);
+                };
+                scheduling
+            }
             _ => return self.tasks[SERVER].error(EINVAL),
         };
         if code != 0 && scheduling.priority != 0 && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_NICE) {
@@ -2245,7 +2260,7 @@ mod tests {
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [0x402000, 0x9001, 0, 0]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
-        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 66 << process_abi::START_SCHEDULING_SHIFT]);
+        run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], start[1], start[2], 67 << process_abi::START_SCHEDULING_SHIFT]);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
         for top in [0x9000, vm::START + 16, vm::END + vm::PAGE_SIZE, 0xfffffff0] {
             run(&mut kernel, SERVER, START_CALLER_THREAD, 1, [start[0], top, 0, 1 << process_abi::START_STACK_PAGES_SHIFT]);
@@ -2281,6 +2296,54 @@ mod tests {
         assert_eq!(kernel.tasks[CLIENT].frame.regs[B], mask);
         run(&mut kernel, SERVER, START_CALLER_THREAD, 1, start);
         assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+    }
+
+    #[test]
+    fn sporadic_start_reads_the_caller_record_before_publishing_the_thread() {
+        use dcpu32_os_abi::process::{SporadicParams, SporadicThreadStart, START_CALLER_THREAD};
+
+        let mut kernel = boot();
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [0; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        let flags = process_abi::START_SCHEDULING_SPORADIC << process_abi::START_SCHEDULING_SHIFT;
+        let start = SporadicThreadStart {
+            priority: 12,
+            params: SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 25, period_us: 100 },
+        };
+        for error in [EFAULT, EINVAL, 0] {
+            kernel.current = SERVER;
+            let mut frame = kernel.tasks[SERVER].frame;
+            frame.complete(START_CALLER_THREAD, 1, [0x402000, 0x9000, 0x1234, flags]);
+            let mut read = false;
+            kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| match op {
+                BufferOperation::ReadUser { root, address, output } => {
+                    assert_eq!((root, address, output.len()), (0x2000, 0x8fe0, SporadicThreadStart::BYTES));
+                    if error == EFAULT { return Err(error); }
+                    let mut record = start;
+                    if error == EINVAL { record.params.budget_us = 101; }
+                    output.copy_from_slice(&record.encode());
+                    read = true;
+                    Ok(())
+                }
+                BufferOperation::WriteUser { root, address, bytes } => {
+                    assert!(read && error == 0);
+                    assert_eq!((root, address, bytes), (0x2000, 0x8fe0, &[0; 32][..]));
+                    Ok(())
+                }
+                _ => unreachable!(),
+            });
+            if error != 0 {
+                assert_eq!(kernel.tasks[SERVER].frame.regs[B], error);
+                assert_eq!(kernel.tasks[CLIENT].state, State::AwaitingReply);
+                assert_eq!(kernel.slot_end, 2);
+            }
+        }
+        assert_eq!(kernel.current, 2);
+        assert_eq!(kernel.tasks[2].scheduling.policy, process_abi::SCHED_SPORADIC);
+        assert_eq!(kernel.tasks[2].scheduling.priority, 12);
+        assert_eq!(kernel.tasks[2].scheduling.sporadic_params(), Some(start.params));
+        assert_eq!(kernel.dispatch_quantum(), 25);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload(), [0, 3, 0, 0]);
     }
 
     #[test]

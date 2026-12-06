@@ -187,18 +187,24 @@ impl SchedParam {
     }
 
     #[cfg(target_arch = "dcpu32")]
-    fn sporadic_wire(self) -> Result<SporadicParams, u32> {
+    pub(crate) fn sporadic_wire(self) -> Result<SporadicParams, u32> {
         use crate::{time::to_micros, EINVAL};
+        use dcpu32_os_abi::process::{SCHED_RT_MAX, SS_REPL_MAX};
         let period = self.sched_ss_repl_period;
         let budget = self.sched_ss_init_budget;
-        if (budget.tv_sec, budget.tv_nsec) > (period.tv_sec, period.tv_nsec) {
+        let budget_us = to_micros(budget, true).map_err(|_| EINVAL)?;
+        let period_us = to_micros(period, true).map_err(|_| EINVAL)?;
+        let low_priority = u32::try_from(self.sched_ss_low_priority).map_err(|_| EINVAL)?;
+        let max_replenishments = u32::try_from(self.sched_ss_max_repl).map_err(|_| EINVAL)?;
+        if (budget.tv_sec, budget.tv_nsec) > (period.tv_sec, period.tv_nsec)
+            || budget_us == 0 || !(1..=SCHED_RT_MAX).contains(&self.sched_priority)
+            || !(1..self.sched_priority as u32).contains(&low_priority)
+            || !(1..=SS_REPL_MAX).contains(&max_replenishments)
+        {
             return Err(EINVAL);
         }
         Ok(SporadicParams {
-            low_priority: u32::try_from(self.sched_ss_low_priority).map_err(|_| EINVAL)?,
-            max_replenishments: u32::try_from(self.sched_ss_max_repl).map_err(|_| EINVAL)?,
-            budget_us: to_micros(budget, true).map_err(|_| EINVAL)?,
-            period_us: to_micros(period, true).map_err(|_| EINVAL)?,
+            low_priority, max_replenishments, budget_us, period_us,
         })
     }
 }

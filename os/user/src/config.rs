@@ -75,6 +75,7 @@ pub const SC_SHARED_MEMORY_OBJECTS: i32 = 64;
 pub const SC_SIGQUEUE_MAX: i32 = 66;
 pub const SC_SPAWN: i32 = 67;
 pub const SC_SPIN_LOCKS: i32 = 68;
+pub const SC_SS_REPL_MAX: i32 = 70;
 pub const SC_STREAM_MAX: i32 = 71;
 pub const SC_SYMLOOP_MAX: i32 = 72;
 pub const SC_THREAD_DESTRUCTOR_ITERATIONS: i32 = 77;
@@ -140,6 +141,7 @@ pub fn sysconf(name: i32) -> Result<Option<i32>, u32> {
         SC_SEM_NSEMS_MAX => crate::tmpfs::FILES,
         SC_SEM_VALUE_MAX => SEM_VALUE_MAX as usize,
         SC_SIGQUEUE_MAX => SIGQUEUE_MAX,
+        SC_SS_REPL_MAX => dcpu32_os_abi::process::SS_REPL_MAX as usize,
         SC_STREAM_MAX => STREAM_MAX,
         SC_SYMLOOP_MAX => SYMLOOP_MAX,
         SC_TTY_NAME_MAX => crate::TTY_NAME_MAX,
@@ -160,6 +162,8 @@ mod tests {
         assert_eq!(sysconf_selector(b"_POSIX_THREADS"), Some(SC_THREADS));
         assert_eq!(sysconf_selector(b"_POSIX_CPUTIME"), Some(SC_CPUTIME));
         assert_eq!(sysconf(SC_CPUTIME), Ok(Some(202405)));
+        assert_eq!(sysconf_selector(b"SS_REPL_MAX"), Some(SC_SS_REPL_MAX));
+        assert_eq!(sysconf(SC_SS_REPL_MAX), Ok(Some(dcpu32_os_abi::process::SS_REPL_MAX as i32)));
         for (name, selector) in [
             (b"_POSIX_PRIORITY_SCHEDULING".as_slice(), SC_PRIORITY_SCHEDULING),
             (b"_POSIX2_LOCALEDEF", SC_2_LOCALEDEF),
@@ -257,6 +261,7 @@ mod tests {
             ("SHARED_MEMORY_OBJECTS", SC_SHARED_MEMORY_OBJECTS),
             ("SIGQUEUE_MAX", SC_SIGQUEUE_MAX),
             ("SPAWN", SC_SPAWN),
+            ("SS_REPL_MAX", SC_SS_REPL_MAX),
             ("STREAM_MAX", SC_STREAM_MAX),
             ("SYMLOOP_MAX", SC_SYMLOOP_MAX),
             ("THREAD_CPUTIME", SC_THREAD_CPUTIME),

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <poll.h>
@@ -105,6 +106,62 @@ static void *worker(void *arg) {
     return arg;
 }
 
+static void *check_start_policy(void *arg) {
+    const int expected = *(const int *)arg;
+    struct sched_param actual;
+    int policy;
+    check(pthread_getschedparam(pthread_self(), &policy, &actual) == 0);
+    check(policy == expected);
+    if (expected == SCHED_SPORADIC) {
+        check(actual.sched_priority == 9 && actual.sched_ss_low_priority == 2);
+        check(actual.sched_ss_repl_period.tv_nsec == 20000000);
+        check(actual.sched_ss_init_budget.tv_nsec == 2000000 && actual.sched_ss_max_repl == SS_REPL_MAX);
+    }
+    return arg;
+}
+
+static void sporadic_start(void) {
+    static _Alignas(16) unsigned char caller_stack[64 * 1024];
+    pthread_attr_t attr;
+    pthread_t tid;
+    int sporadic = SCHED_SPORADIC, ordinary = SCHED_OTHER;
+    struct sched_param params = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = SS_REPL_MAX,
+    };
+    check(sysconf(_SC_SS_REPL_MAX) == SS_REPL_MAX);
+    check(pthread_attr_init(&attr) == 0);
+    check(pthread_attr_setschedpolicy(&attr, SCHED_SPORADIC) == 0);
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    check(pthread_create(&tid, &attr, check_start_policy, &sporadic) == EINVAL);
+    check(pthread_attr_setschedparam(&attr, &params) == 0);
+    params.sched_ss_max_repl++;
+    check(pthread_attr_setschedparam(&attr, &params) == EINVAL);
+    check(pthread_attr_getschedparam(&attr, &params) == 0 && params.sched_ss_max_repl == SS_REPL_MAX);
+    check(pthread_create(&tid, &attr, check_start_policy, &sporadic) == 0);
+    check(pthread_join(tid, 0) == 0);
+    check(pthread_attr_setstack(&attr, caller_stack, sizeof(caller_stack)) == 0);
+    check(pthread_create(&tid, &attr, check_start_policy, &sporadic) == 0);
+    check(pthread_join(tid, 0) == 0);
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_INHERIT_SCHED) == 0);
+    check(pthread_create(&tid, &attr, check_start_policy, &ordinary) == 0);
+    check(pthread_join(tid, 0) == 0);
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    pid_t child = fork();
+    check(child >= 0);
+    if (!child) {
+        check(setuid(2000) == 0);
+        check(pthread_create(&tid, &attr, check_start_policy, &sporadic) == EPERM);
+        _Exit(0);
+    }
+    int status;
+    check(waitpid(child, &status, 0) == child && status == 0);
+    check(pthread_attr_destroy(&attr) == 0);
+}
+
 void _start(void) {
     struct sched_param param = {-1};
     check(sched_getscheduler(0) == SCHED_OTHER);
@@ -173,6 +230,7 @@ void _start(void) {
     check(waitpid(child, &status, 0) == child && status == 0);
     check(sched_getscheduler(child) == -1 && errno == ESRCH);
     realtime();
+    sporadic_start();
     write(1, "scheduling ok\n", 14);
     _Exit(0);
 }

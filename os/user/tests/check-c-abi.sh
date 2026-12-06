@@ -612,6 +612,7 @@ _Static_assert(SCHED_SPORADIC == 3 && sizeof(struct sched_param) == 48 &&
 _Static_assert(sizeof(posix_spawnattr_t) == 72 && sizeof(posix_spawn_file_actions_t) == 4872 &&
                _Alignof(posix_spawnattr_t) == 8 && _Alignof(posix_spawn_file_actions_t) == 4,
                "spawn ABI");
+_Static_assert(sizeof(pthread_attr_t) == 64 && _Alignof(pthread_attr_t) == 8, "pthread attribute ABI");
 int check_termination(void (*cleanup)(void)) {
     if (atexit(cleanup)) _Exit(EXIT_FAILURE);
     if (!getenv("HOME")) exit(EXIT_SUCCESS);

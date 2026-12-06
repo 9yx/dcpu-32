@@ -113,9 +113,10 @@ pub const START_DETACHED: u32 = 1;
 /// Return a Linux TID to the client of clone. The service still gets the endpoint.
 pub const START_LOCAL_TID: u32 = 1 << 16;
 /// Bits 1..7 encode inherited scheduling (zero), explicit OTHER (one),
-/// FIFO 1..32 (2..33), or RR 1..32 (34..65).
+/// FIFO 1..32 (2..33), RR 1..32 (34..65), or explicit sporadic (66).
 pub const START_SCHEDULING_SHIFT: u32 = 1;
 pub const START_SCHEDULING_MASK: u32 = 0x7f << START_SCHEDULING_SHIFT;
+pub const START_SCHEDULING_SPORADIC: u32 = 66;
 /// Bits 8..15 count pages owned by the worker, ending at the page boundary
 /// at or above C. Zero leaves stack ownership with the application.
 pub const START_STACK_PAGES_SHIFT: u32 = 8;
@@ -160,6 +161,7 @@ pub const SCHED_FIFO: i32 = 1;
 pub const SCHED_RR: i32 = 2;
 pub const SCHED_SPORADIC: i32 = 3;
 pub const SCHED_RT_MAX: i32 = 32;
+pub const SS_REPL_MAX: u32 = 8;
 
 /// For SCHEDULING_INFO, the fourth request word can point to this
 /// little-endian record for sporadic SET, PROCESS_PRIORITY, or GET.
@@ -192,6 +194,35 @@ impl SporadicParams {
         }
     }
 }
+
+/// For START_SCHEDULING_SPORADIC, the caller places this record at the
+/// bottom of the reserved entry argument and thread control area. The
+/// kernel consumes the record before initializing that area for the child.
+#[derive(Clone, Copy)]
+pub struct SporadicThreadStart {
+    pub priority: i32,
+    pub params: SporadicParams,
+}
+
+impl SporadicThreadStart {
+    pub const BYTES: usize = 4 + SporadicParams::BYTES;
+
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        bytes[..4].copy_from_slice(&self.priority.to_le_bytes());
+        bytes[4..].copy_from_slice(&self.params.encode());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        Self {
+            priority: i32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            params: SporadicParams::decode(bytes[4..].try_into().unwrap()),
+        }
+    }
+}
+
+const _: () = assert!(SporadicThreadStart::BYTES <= (crate::ENTRY_ARGUMENT_HOME_BYTES + crate::THREAD_CONTROL_BYTES) as usize);
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;

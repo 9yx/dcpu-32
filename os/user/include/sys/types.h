@@ -18,7 +18,8 @@ typedef struct {
     size_t __stacksize;
     size_t __guardsize;
     unsigned int __flags;
-} pthread_attr_t;
+    unsigned int __sched[12];
+} __attribute__((__aligned__(8))) pthread_attr_t;
 typedef int key_t;
 typedef unsigned int id_t;
 typedef long long off_t;

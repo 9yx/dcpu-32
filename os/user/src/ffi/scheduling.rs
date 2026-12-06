@@ -3,20 +3,20 @@ use super::{pid_result, PthreadAttr};
 use crate::{
     process::{process_scheduling, scheduling, scheduling_info, scheduling_parameters,
               set_scheduling_parameters, set_scheduling_with, SchedParam},
+    pthread::StartOptions,
     stat::Timespec, EINVAL, EOPNOTSUPP,
 };
 use core::ffi::c_int;
 use dcpu32_os_abi::process::{
     SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC,
     SCHED_THREAD_GET, SCHED_THREAD_PRIORITY, SCHED_THREAD_SET, START_SCHEDULING_SHIFT,
+    START_SCHEDULING_SPORADIC, SporadicThreadStart,
 };
 
 const EXPLICIT_SCHED: u32 = 1 << 1;
 
 const POLICY_SHIFT: u32 = 2;
 const POLICY_MASK: u32 = 3 << POLICY_SHIFT;
-const PRIORITY_SHIFT: u32 = 4;
-const PRIORITY_MASK: u32 = 0x3f << PRIORITY_SHIFT;
 
 fn saved_attributes(attr: &PthreadAttr) -> Result<(), u32> {
     if attr.flags == u32::MAX { Err(EINVAL) } else { Ok(()) }
@@ -26,31 +26,32 @@ fn policy(attr: &PthreadAttr) -> c_int {
     ((attr.flags & POLICY_MASK) >> POLICY_SHIFT) as c_int
 }
 
-fn priority(attr: &PthreadAttr) -> c_int {
-    ((attr.flags & PRIORITY_MASK) >> PRIORITY_SHIFT) as c_int
-}
-
 fn check_priority(policy: c_int, priority: c_int) -> Result<(), u32> {
     match (policy, priority) {
-        (SCHED_OTHER, 0) | (SCHED_FIFO | SCHED_RR, 1..=SCHED_RT_MAX) => Ok(()),
+        (SCHED_OTHER, 0) | (SCHED_FIFO | SCHED_RR | SCHED_SPORADIC, 1..=SCHED_RT_MAX) => Ok(()),
         _ => Err(EINVAL),
     }
 }
 
-pub(super) fn start_flags(attr: &PthreadAttr) -> Result<u32, u32> {
+pub(super) fn start_options(attr: &PthreadAttr) -> Result<StartOptions, u32> {
+    let mut sporadic = None;
     let code = if attr.flags & EXPLICIT_SCHED == 0 {
         0
     } else {
         let policy = policy(attr);
-        let priority = priority(attr);
+        let priority = attr.scheduling.sched_priority;
         check_priority(policy, priority)?;
         match policy {
             SCHED_OTHER => 1,
             SCHED_FIFO => 1 + priority as u32,
+            SCHED_SPORADIC => {
+                sporadic = Some(SporadicThreadStart { priority, params: attr.scheduling.sporadic_wire()? });
+                START_SCHEDULING_SPORADIC
+            }
             _ => 1 + SCHED_RT_MAX as u32 + priority as u32,
         }
     };
-    Ok((code << START_SCHEDULING_SHIFT) | (attr.flags & 1))
+    Ok(StartOptions { flags: (code << START_SCHEDULING_SHIFT) | (attr.flags & 1), sporadic })
 }
 
 #[no_mangle]
@@ -151,17 +152,24 @@ pub unsafe extern "C" fn pthread_attr_setinheritsched(attr: *mut PthreadAttr, in
 pub unsafe extern "C" fn pthread_attr_getschedparam(attr: *const PthreadAttr, param: *mut SchedParam) -> c_int {
     let attr = unsafe { &*attr };
     saved_attributes(attr).map(|()| {
-        unsafe { param.write(SchedParam::with_priority(priority(attr))) };
+        unsafe { param.write(attr.scheduling) };
     }).err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setschedparam(attr: *mut PthreadAttr, param: *const SchedParam) -> c_int {
     let attr = unsafe { &mut *attr };
-    let priority = unsafe { (*param).sched_priority };
-    saved_attributes(attr).and_then(|()| check_priority(policy(attr), priority)).map(|()| {
-        attr.flags = (attr.flags & !PRIORITY_MASK) | ((priority as u32) << PRIORITY_SHIFT);
-    }).err().unwrap_or(0) as c_int
+    let result = saved_attributes(attr).and_then(|()| {
+        let policy = policy(attr);
+        let params = unsafe { SchedParam::read_for_policy(param, policy) };
+        check_priority(policy, params.sched_priority)?;
+        if policy == SCHED_SPORADIC {
+            params.sporadic_wire()?;
+        }
+        attr.scheduling = params;
+        Ok(())
+    });
+    result.err().unwrap_or(0) as c_int
 }
 
 #[no_mangle]
@@ -175,7 +183,7 @@ pub unsafe extern "C" fn pthread_attr_getschedpolicy(attr: *const PthreadAttr, r
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setschedpolicy(attr: *mut PthreadAttr, policy: c_int) -> c_int {
     let attr = unsafe { &mut *attr };
-    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR) { return EINVAL as c_int; }
+    if !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR | SCHED_SPORADIC) { return EINVAL as c_int; }
     saved_attributes(attr).map(|()| {
         attr.flags = (attr.flags & !POLICY_MASK) | ((policy as u32) << POLICY_SHIFT);
     }).err().unwrap_or(0) as c_int

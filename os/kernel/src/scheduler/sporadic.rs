@@ -3,7 +3,7 @@
 //! The run queue supplies monotonic timestamps and reports when a thread
 //! enters the nominal-priority queue or leaves it to block.
 
-pub(super) const SS_REPL_MAX: usize = 8;
+const SS_REPL_MAX: usize = dcpu32_os_abi::process::SS_REPL_MAX as usize;
 
 #[derive(Clone, Copy)]
 struct Activation {

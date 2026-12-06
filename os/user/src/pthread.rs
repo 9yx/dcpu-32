@@ -107,18 +107,29 @@ pub unsafe fn create_on_stack(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { create_on_stack_with_flags(stack, length, function, argument, u32::from(detached)) }
+    unsafe { create_on_stack_with_options(stack, length, function, argument, StartOptions::new(u32::from(detached))) }
 }
 
-pub(crate) unsafe fn create_on_stack_with_flags(
+pub(crate) struct StartOptions {
+    pub flags: u32,
+    pub sporadic: Option<dcpu32_os_abi::process::SporadicThreadStart>,
+}
+
+impl StartOptions {
+    fn new(flags: u32) -> Self {
+        Self { flags, sporadic: None }
+    }
+}
+
+pub(crate) unsafe fn create_on_stack_with_options(
     stack: *mut u8, length: usize,
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-    argument: *mut core::ffi::c_void, flags: u32,
+    argument: *mut core::ffi::c_void, options: StartOptions,
 ) -> Result<u32, u32> {
-    unsafe { launch_routine(stack, length, StartRoutine { function: StartFunction::Posix(function), argument }, flags) }
+    unsafe { launch_routine(stack, length, StartRoutine { function: StartFunction::Posix(function), argument }, options) }
 }
 
-unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, flags: u32) -> Result<u32, u32> {
+unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, options: StartOptions) -> Result<u32, u32> {
     use dcpu32_os_abi::{ENTRY_ARGUMENT_HOME_BYTES, THREAD_CONTROL_BYTES};
 
     let base = stack.addr();
@@ -133,7 +144,11 @@ unsafe fn launch_routine(stack: *mut u8, length: usize, routine: StartRoutine, f
     let top = stack.with_addr(address);
     unsafe {
         top.cast::<StartRoutine>().write(routine);
-        start(run_start_routine, top, address as u32, flags)
+        if let Some(record) = options.sporadic {
+            let bytes = record.encode();
+            top.sub(launch_bytes).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
+        start(run_start_routine, top, address as u32, options.flags)
     }
 }
 
@@ -163,15 +178,15 @@ pub unsafe fn create(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
     argument: *mut core::ffi::c_void, detached: bool,
 ) -> Result<u32, u32> {
-    unsafe { create_with_size(function, argument, u32::from(detached), DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
+    unsafe { create_with_size(function, argument, StartOptions::new(u32::from(detached)), DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
 pub(crate) unsafe fn create_with_size(
     function: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-    argument: *mut core::ffi::c_void, flags: u32, stack_size: usize, guard_size: usize,
+    argument: *mut core::ffi::c_void, options: StartOptions, stack_size: usize, guard_size: usize,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::Posix(function), argument };
-    unsafe { create_routine(routine, flags, stack_size, guard_size) }
+    unsafe { create_routine(routine, options, stack_size, guard_size) }
 }
 
 pub(crate) unsafe fn create_c11(
@@ -179,10 +194,10 @@ pub(crate) unsafe fn create_c11(
     argument: *mut core::ffi::c_void,
 ) -> Result<u32, u32> {
     let routine = StartRoutine { function: StartFunction::C11(function), argument };
-    unsafe { create_routine(routine, 0, DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
+    unsafe { create_routine(routine, StartOptions::new(0), DEFAULT_STACK_SIZE, DEFAULT_GUARD_SIZE) }
 }
 
-unsafe fn create_routine(routine: StartRoutine, flags: u32, stack_size: usize, guard_size: usize) -> Result<u32, u32> {
+unsafe fn create_routine(routine: StartRoutine, mut options: StartOptions, stack_size: usize, guard_size: usize) -> Result<u32, u32> {
     use crate::vm::{self, MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
     if !valid_stack_size(stack_size) { return Err(EINVAL); }
     let guard_pages = guard_size.div_ceil(PAGE);
@@ -200,8 +215,8 @@ unsafe fn create_routine(routine: StartRoutine, flags: u32, stack_size: usize, g
         unsafe { vm::mprotect(mapping, guard_length, PROT_NONE) }
     };
     let result = protection.and_then(|()| {
-        let flags = ((pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT) | flags;
-        unsafe { launch_routine(mapping.add(guard_length), length - guard_length, routine, flags) }
+        options.flags |= (pages as u32) << dcpu32_os_abi::process::START_STACK_PAGES_SHIFT;
+        unsafe { launch_routine(mapping.add(guard_length), length - guard_length, routine, options) }
     });
     if result.is_err() { unsafe { vm::munmap(mapping, length) }?; }
     result

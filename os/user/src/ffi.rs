@@ -438,7 +438,10 @@ pub struct PthreadAttr {
     stack_size: usize,
     guard_size: usize,
     flags: u32,
+    scheduling: crate::process::SchedParam,
 }
+
+const _: () = assert!(core::mem::size_of::<PthreadAttr>() == 64 && core::mem::align_of::<PthreadAttr>() == 8);
 
 impl Default for PthreadAttr {
     fn default() -> Self {
@@ -447,6 +450,7 @@ impl Default for PthreadAttr {
             stack_size: crate::pthread::DEFAULT_STACK_SIZE,
             guard_size: crate::pthread::DEFAULT_GUARD_SIZE,
             flags: 0,
+            scheduling: crate::process::SchedParam::default(),
         }
     }
 }
@@ -467,11 +471,11 @@ impl PthreadAttr {
         if self.flags == u32::MAX {
             return Err(EINVAL);
         }
-        let flags = scheduling::start_flags(&self)?;
+        let options = scheduling::start_options(&self)?;
         if self.stack.is_null() {
-            unsafe { crate::pthread::create_with_size(start, argument, flags, self.stack_size, self.guard_size) }
+            unsafe { crate::pthread::create_with_size(start, argument, options, self.stack_size, self.guard_size) }
         } else {
-            unsafe { crate::pthread::create_on_stack_with_flags(self.stack, self.stack_size, start, argument, flags) }
+            unsafe { crate::pthread::create_on_stack_with_options(self.stack, self.stack_size, start, argument, options) }
         }
     }
 }
