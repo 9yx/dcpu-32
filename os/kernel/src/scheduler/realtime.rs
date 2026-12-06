@@ -1,5 +1,5 @@
 //! POSIX realtime run order and priority inheritance for synchronous IPC.
-use super::{backend_slots, Kernel, SERVER, SERVER_PID, State, A};
+use super::{backend_enabled, backend_slots, Kernel, SERVER, SERVER_PID, State};
 use super::sporadic::SporadicBudget;
 use dcpu32_os_abi::process::{SporadicParams, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC};
 
@@ -260,11 +260,20 @@ impl Kernel {
         }
     }
 
+    fn broker_queued_at(&self, executor: usize) -> bool {
+        let broker = &self.tasks[SERVER];
+        broker.state == State::Sending && broker.frame.call_target() == self.tasks[executor].pid
+            && backend_enabled(self.services, executor) && self.pending[..self.pending_count].contains(&SERVER)
+    }
+
     pub(super) fn service_cpu_client(&self, executor: usize) -> Option<usize> {
         match self.service_client(executor) {
             Some(SERVER) => self.deferred_cpu_client().or(Some(SERVER)),
             Some(client) => Some(client),
             None if executor == SERVER => self.deferred_cpu_client().or_else(|| self.sporadic_admission()),
+            None if self.broker_queued_at(executor) => self.reply_owner[SERVER]
+                .or_else(|| self.deferred_cpu_client())
+                .filter(|&slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC),
             None => None,
         }
     }
@@ -428,10 +437,8 @@ impl Kernel {
             // Complete the active transaction before entering the next receive.
             // A backend receives the same rank while serving the POSIX endpoint.
             for slot in backend_slots(self.services).chain([SERVER]) {
-                let server = &self.tasks[SERVER];
-                let queued = server.state == State::Sending && server.frame.regs[A] == self.tasks[slot].pid;
                 if self.tasks[slot].runnable()
-                    && (slot == SERVER || self.reply_owner[slot] == Some(SERVER) || queued)
+                    && (slot == SERVER || self.reply_owner[slot] == Some(SERVER) || self.broker_queued_at(slot))
                 {
                     return Some(slot);
                 }
@@ -444,7 +451,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{ARCHIVE_SLOT, CLIENT};
+    use crate::scheduler::{A, ARCHIVE_SLOT, CLIENT};
     use dcpu32_os_abi::BOOT_ARCHIVE;
 
     fn boot() -> Kernel {
@@ -510,11 +517,10 @@ mod tests {
         k.pending_count = 0;
         k.tasks[CLIENT].state = State::AwaitingReply;
         k.reply_owner[SERVER] = Some(CLIENT);
-        k.tasks[SERVER].state = State::Sending;
         k.tasks[SERVER].frame.regs[A] = k.tasks[ARCHIVE_SLOT].pid;
+        k.call(ARCHIVE_SLOT, SERVER);
         assert_eq!(k.realtime_next(), Some(ARCHIVE_SLOT));
-        k.tasks[SERVER].state = State::AwaitingReply;
-        k.reply_owner[ARCHIVE_SLOT] = Some(SERVER);
+        k.receive(ARCHIVE_SLOT, super::super::Receive::Plain);
         assert_eq!(k.realtime_next(), Some(ARCHIVE_SLOT));
         k.tasks[ARCHIVE_SLOT].state = State::Receiving(super::super::Receive::Plain);
         k.tasks[SERVER].state = State::Ready;
@@ -686,6 +692,35 @@ mod tests {
         kernel.rotate();
         assert_eq!(kernel.current, ARCHIVE_SLOT);
         assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn queued_9p_work_charges_the_client_before_the_backend_receives() {
+        use crate::scheduler::Receive;
+        use dcpu32_os_abi::{ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CLOCK_MONOTONIC_US};
+
+        let mut kernel = sporadic_syscall_kernel();
+        kernel.tasks[SERVER].state = State::Receiving(Receive::Plain);
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        assert_eq!(kernel.current, SERVER);
+        account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 106, 108);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.tasks[SERVER].state, State::Sending);
+        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+        assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], None);
+        assert_eq!(kernel.dispatch_quantum(), 7);
+
+        account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 110, 111);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 11);
+        assert_eq!(kernel.dispatch_quantum(), 4);
+        account_ipc_trap(&mut kernel, 2, 0, [0; 4], 112, 113);
+        assert_eq!(kernel.reply_owner[ARCHIVE_SLOT], Some(SERVER));
+        assert_eq!(kernel.dispatch_quantum(), 2);
+
+        account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 114, 115);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.tasks[CLIENT].scheduling.assigned_priority(), 2);
+        assert_eq!(kernel.current, 3);
     }
 
     #[test]
