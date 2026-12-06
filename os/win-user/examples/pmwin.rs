@@ -923,6 +923,15 @@ pub extern "C" fn WINFILLRECT(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, co
     unsafe { (DCPU32_PMWIN_QUEUE.fill_rect)(ps, rect, color) }
 }
 
+#[link_section = ".text.os2.266"]
+#[no_mangle]
+pub extern "C" fn WINDRAWBORDER(
+    thread: &Thread<'_>, ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, x: i32, y: i32,
+    foreground: i32, background: i32, flags: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.draw_border)(thread, ps, rect, x, y, foreground, background, flags) }
+}
+
 #[link_section = ".text.os2.268"]
 #[no_mangle]
 pub unsafe extern "C" fn WINDRAWBITMAP(

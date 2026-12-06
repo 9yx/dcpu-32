@@ -4,9 +4,11 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, Rect};
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, MixMode, Rect};
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
+use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
+    DB_PATCOPY, DB_PATINVERT, DB_ROP, DB_STANDARD};
 use dcpu32_win_user::Point;
 
 mod atoms;
@@ -175,6 +177,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     draw_bitmap,
     load_bitmap,
     get_sys_bitmap,
+    draw_border,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -195,6 +198,55 @@ extern "C" fn invert_rect(ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>) -> u32
     let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
     ps.invert_device_rectangle(device_rect(*rect));
     1
+}
+
+extern "C" fn draw_border(
+    thread: &Thread<'_>, ps: Option<&mut Gpi<'_>>, rect: Option<&RectL>, mut x: i32, mut y: i32,
+    mut foreground: i32, background: i32, flags: u32,
+) -> u32 {
+    let (Some(ps), Some(rect)) = (ps, rect) else { return 0; };
+    if flags & !(DB_ROP | DB_INTERIOR | DB_AREAATTRS | DB_STANDARD | DB_DLGBORDER) != 0 {
+        thread.record_error(0x0008_1019, &[c"WinDrawBorder received an invalid flag."]);
+        return 0;
+    }
+    let operation = flags & DB_ROP;
+    let dialog = flags & DB_DLGBORDER != 0;
+    let mut mix = match operation {
+        DB_PATCOPY => MixMode::Overwrite,
+        DB_PATINVERT => MixMode::Xor,
+        DB_DESTINVERT => MixMode::Invert,
+        DB_AREAMIXMODE => ps.mix(),
+        _ => {
+            thread.record_error(0x0008_2068, &[c"WinDrawBorder received an invalid mix option."]);
+            return 0;
+        }
+    };
+    if dialog {
+        x = window::query_sys_value(HWND_DESKTOP, 28);
+        y = window::query_sys_value(HWND_DESKTOP, 29);
+        foreground = if operation == DB_PATINVERT { -22 } else { -23 };
+        mix = MixMode::Overwrite;
+    } else {
+        if x < 0 || y < 0 {
+            thread.record_error(0x0008_2068, &[c"WinDrawBorder received a negative side width."]);
+            return 0;
+        }
+        if flags & DB_STANDARD != 0 {
+            x = x.saturating_mul(window::query_sys_value(HWND_DESKTOP, 26));
+            y = y.saturating_mul(window::query_sys_value(HWND_DESKTOP, 27));
+        }
+    }
+    let background = if dialog && flags & DB_INTERIOR == 0 { foreground } else { background };
+    let colors = (dialog || flags & DB_AREAATTRS == 0).then_some((foreground, background));
+    let (ink, paper) = colors.unwrap_or_else(|| (ps.foreground(), ps.background()));
+    if mix != MixMode::Invert && mix != MixMode::Leave
+        && [ink, paper].iter().any(|color| (-26..=-10).contains(color))
+    {
+        let Some(colors) = window::system_colors() else { return 0; };
+        ps.set_system_colors(colors);
+    }
+    u32::from(ps.draw_device_border(device_rect(*rect), dcpu32_gpi::Point::new(x, y), colors,
+        mix, flags & DB_INTERIOR != 0, !dialog).is_ok())
 }
 
 unsafe extern "C" fn draw_bitmap(

@@ -22,8 +22,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut pointer_samples = Vec::new();
     let mut flash_initial = None;
     let mut flashed = false;
-    // Allow time for the PM flash timer as well as the queue and pixel checks.
-    for _ in 0..500_000 {
+    // Allow time for the PM flash timer and the queue and pixel checks, including WinDrawBorder.
+    for _ in 0..550_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let press = b"native PMWIN press key\n";

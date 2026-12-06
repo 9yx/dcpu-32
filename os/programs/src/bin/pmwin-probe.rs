@@ -1608,12 +1608,74 @@ fn check_bitmap_menu_paint(
     let pixels = (ps.pel_at(Point::new(4, bottom)), ps.pel_at(Point::new(4, bottom + 1)));
     let bitmap_drawing = check_draw_bitmap(entry, ps)
         .and_then(|()| check_load_bitmap(entry, thread, ps, fd))
-        .and_then(|()| check_system_bitmap(entry, ps));
+        .and_then(|()| check_system_bitmap(entry, ps))
+        .and_then(|()| check_draw_border(entry, thread, ps));
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
         return Err(line!());
     }
     bitmap_drawing?;
     check_application_menu_bitmaps(entry, thread, menu, bar.height)
+}
+
+#[inline(never)]
+fn check_draw_border(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    ps: &mut dcpu32_gpi::Gpi<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{Gpi, MixMode, Point, Rgb};
+    use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER,
+        DB_INTERIOR, DB_PATCOPY, DB_PATINVERT, DB_STANDARD};
+
+    let draw: extern "C" fn(&Thread<'_>, Option<&mut Gpi<'_>>, Option<&RectL>, i32, i32, i32, i32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(266, b"WINDRAWBORDER")?) };
+    let last_error: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
+    let query: extern "C" fn(u32, i32, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(152, b"WINQUERYSYSCOLOR")?) };
+    let rect = RectL::new(76, 2, 92, 18);
+    let at = |ps: &Gpi<'_>, x, y| ps.pel_at(Point::new(x, y));
+    let position = Point::new(7, 9);
+    ps.set_pattern(0).map_err(|_| line!())?;
+    ps.set_position(position).map_err(|_| line!())?;
+    if draw(thread, Some(ps), Some(&rect), 2, 1, -2, -1, DB_PATCOPY | DB_INTERIOR | DB_STANDARD) != 1
+        || at(ps, 76, 2) != Ok(Rgb::WHITE) || at(ps, 77, 3) != Ok(Rgb::WHITE)
+        || at(ps, 78, 3) != Ok(Rgb::BLACK)
+        || draw(thread, Some(ps), Some(&rect), 2, 1, i32::MAX, i32::MAX, DB_DESTINVERT) != 1
+        || at(ps, 76, 2) != Ok(Rgb::BLACK) || at(ps, 77, 3) != Ok(Rgb::BLACK)
+        || at(ps, 78, 3) != Ok(Rgb::BLACK)
+    {
+        return Err(line!());
+    }
+
+    ps.set_pattern(17).map_err(|_| line!())?;
+    ps.set_pattern_ref_point(Point::new(0, 0)).map_err(|_| line!())?;
+    ps.set_foreground(-2).map_err(|_| line!())?;
+    ps.set_background(-1).map_err(|_| line!())?;
+    ps.set_mix(MixMode::Xor).map_err(|_| line!())?;
+    if draw(thread, Some(ps), Some(&rect), 1, 1, i32::MAX, i32::MAX, DB_AREAATTRS | DB_AREAMIXMODE) != 1
+        || at(ps, 76, 2) != Ok(Rgb::WHITE) || at(ps, 77, 2) != Ok(Rgb::BLACK)
+        || draw(thread, Some(ps), Some(&rect), 1, 1, -2, -1, DB_PATINVERT) != 1
+        || at(ps, 76, 2) != Ok(Rgb::BLACK) || at(ps, 77, 2) != Ok(Rgb::BLACK)
+        || at(ps, 78, 3) != Ok(Rgb::BLACK)
+    {
+        return Err(line!());
+    }
+    let active_color = ps.query_nearest_color(0, query(HWND_DESKTOP, -23, 0)).map_err(|_| line!())?;
+    let inactive_color = ps.query_nearest_color(0, query(HWND_DESKTOP, -22, 0)).map_err(|_| line!())?;
+    let active = draw(thread, Some(ps), Some(&rect), -1, -1, 0, -2, DB_DLGBORDER | DB_INTERIOR) == 1
+        && at(ps, 80, 5) == Ok(active_color) && at(ps, 81, 7) == Ok(Rgb::WHITE);
+    let inactive = draw(thread, Some(ps), Some(&rect), -1, -1, 0, -1, DB_DLGBORDER | DB_PATINVERT | DB_INTERIOR) == 1
+        && at(ps, 80, 5) == Ok(inactive_color) && at(ps, 81, 7) == Ok(Rgb::BLACK);
+    if !active || !inactive || ps.position() != position || ps.pattern() != 17 || ps.mix() != MixMode::Xor
+        || (ps.foreground(), ps.background()) != (-2, -1)
+        || draw(thread, Some(ps), Some(&rect), 1, 1, -2, -1, 0x8000) != 0
+        || last_error(thread, thread.anchor()) != 0x0008_1019
+        || draw(thread, Some(ps), Some(&rect), -1, 1, -2, -1, DB_PATCOPY) != 0
+        || last_error(thread, thread.anchor()) != 0x0008_2068
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -46,6 +46,15 @@ pub const DBM_INVERT: u32 = 1;
 pub const DBM_HALFTONE: u32 = 2;
 pub const DBM_STRETCH: u32 = 4;
 pub const DBM_IMAGEATTRS: u32 = 8;
+pub const DB_PATCOPY: u32 = 0;
+pub const DB_PATINVERT: u32 = 1;
+pub const DB_DESTINVERT: u32 = 2;
+pub const DB_AREAMIXMODE: u32 = 3;
+pub const DB_ROP: u32 = 7;
+pub const DB_INTERIOR: u32 = 8;
+pub const DB_AREAATTRS: u32 = 0x0010;
+pub const DB_STANDARD: u32 = 0x0100;
+pub const DB_DLGBORDER: u32 = 0x0200;
 pub const BMSG_POST: u16 = 0;
 pub const BMSG_SEND: u16 = 1;
 pub const BMSG_POSTQUEUE: u16 = 2;
@@ -580,4 +589,7 @@ pub struct QueueApi {
         &Thread<'_>, Option<&dcpu32_gpi::Gpi<'_>>, i32, u16, i32, i32, &mut dcpu32_gpi::bitmap::LoadBitmap<'_, '_>,
     ) -> u32,
     pub get_sys_bitmap: extern "C" fn(u32, u16, &mut dcpu32_gpi::bitmap::LoadBitmap<'_, '_>) -> u32,
+    pub draw_border: extern "C" fn(
+        &Thread<'_>, Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>, i32, i32, i32, i32, u32,
+    ) -> u32,
 }

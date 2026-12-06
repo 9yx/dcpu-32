@@ -96,6 +96,8 @@ Moving, shrinking, hiding or destroying a child window invalidates the exposed p
 
 WinFillRect fills a half-open rectangle with a color from the logical table. WinInvertRect inverts the pixel bits. Both functions work in device coordinates, respect HPS clipping and preserve its attributes.
 
+WinDrawBorder paints the sides of a half-open device rectangle and optionally its interior. It supports pattern copy, pattern XOR, destination inversion and the current area mix. DB_STANDARD scales the widths by the desktop border metrics. DB_DLGBORDER uses dialog metrics and the active or inactive title color. Drawing respects the HPS clip and preserves its current position and drawing attributes.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

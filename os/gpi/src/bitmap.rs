@@ -1,5 +1,5 @@
 //! GpiBitBlt works in device coordinates regardless of the modelling transform.
-use crate::{point_bounds, transform::Space, DeviceContext, Gpi, GpiError, GpiResult, Point, Rect, Rgb};
+use crate::{point_bounds, transform::Space, DeviceContext, Gpi, GpiError, GpiResult, MixMode, Point, Rect, Rgb};
 use crate::device::DriverKind;
 use dcpu32_gdi::{ColorRef, Rop3};
 
@@ -130,6 +130,63 @@ impl Gpi<'_> {
             ps.draw_device_rectangle(rect, |surface, index, _| surface.invert_pel(index));
             Ok(())
         });
+    }
+
+    /// Paint disjoint sides of a half-open device rectangle and optionally its interior.
+    pub fn draw_device_border(
+        &mut self, rect: Rect, sides: Point, colors: Option<(i32, i32)>,
+        mix: MixMode, fill: bool, patterned: bool,
+    ) -> GpiResult<()> {
+        if sides.x < 0 || sides.y < 0 {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        if rect.is_empty() || mix == MixMode::Leave {
+            return Ok(());
+        }
+        let interior = Rect::new(
+            rect.left.saturating_add(sides.x), rect.bottom.saturating_add(sides.y),
+            rect.right.saturating_sub(sides.x), rect.top.saturating_sub(sides.y),
+        );
+        self.draw_window(|ps| {
+            let invert = mix == MixMode::Invert;
+            let pattern = (patterned && !invert).then(|| ps.fill_pattern()).transpose()?;
+            let (ink, paper) = if invert {
+                (Rgb::BLACK, Rgb::BLACK)
+            } else if let Some((ink, paper)) = colors {
+                (ps.resolve(ink)?, ps.resolve_background(paper)?)
+            } else {
+                ps.paint_colors()?
+            };
+            let mut draw = |rect, ink, paper| {
+                ps.draw_device_rectangle(rect, |surface, index, point| {
+                    if invert {
+                        surface.invert_pel(index);
+                    } else {
+                        let source = match &pattern {
+                            Some(pattern) => pattern.sample(point, ink).unwrap_or(paper),
+                            None => ink,
+                        };
+                        surface.mix_pel(point, source, mix);
+                    }
+                });
+            };
+            if interior.is_empty() {
+                draw(rect, ink, paper);
+            } else {
+                for side in [
+                    Rect::new(rect.left, rect.bottom, rect.right, interior.bottom),
+                    Rect::new(rect.left, interior.top, rect.right, rect.top),
+                    Rect::new(rect.left, interior.bottom, interior.left, interior.top),
+                    Rect::new(interior.right, interior.bottom, rect.right, interior.top),
+                ] {
+                    draw(side, ink, paper);
+                }
+                if fill {
+                    draw(interior, paper, ink);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Apply a monochrome AND/XOR mask in device coordinates.
@@ -1157,6 +1214,30 @@ impl crate::DeviceContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_swaps_pattern_colors_inside_and_inverts_overlap_once() {
+        let mut pixels = [0; 20];
+        let mut ps = Gpi::new(&mut pixels, 5, 4, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+        let bounds = Rect::new(0, 0, 5, 4);
+        let position = Point::new(3, 2);
+        ps.set_position(position).unwrap();
+        ps.set_pattern(17).unwrap();
+        ps.draw_device_border(bounds, Point::new(1, 1), Some((-2, -1)), MixMode::Overwrite, true, true).unwrap();
+        for (x, y, color) in [(0, 0, Rgb::WHITE), (1, 0, Rgb::BLACK), (1, 1, Rgb::BLACK), (2, 1, Rgb::WHITE)] {
+            assert_eq!(ps.pel_at(Point::new(x, y)), Ok(color));
+        }
+        let mut expected = [0; 20];
+        expected.copy_from_slice(ps.pixels());
+        ps.reset_clip(Rect::new(0, 0, 3, 4)).unwrap();
+        for row in expected.chunks_exact_mut(5) {
+            row[..3].iter_mut().for_each(|pel| *pel ^= 1);
+        }
+        ps.draw_device_border(bounds, Point::new(3, 1), None, MixMode::Invert, false, true).unwrap();
+        assert_eq!(ps.pixels(), &expected);
+        assert_eq!(ps.position(), position);
+        assert_eq!(ps.pattern(), 17);
+    }
 
     #[test]
     fn bitmap_resource_scales_independent_axes_without_converting_bgr_pels() {

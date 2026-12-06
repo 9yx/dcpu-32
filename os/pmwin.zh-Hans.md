@@ -98,6 +98,8 @@ WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹�
 
 WinFillRect 用逻辑表中的颜色填充半开矩形。WinInvertRect 反转像素位。两个函数都在设备坐标中工作，遵守 HPS 裁剪并保留其属性。
 
+WinDrawBorder 在设备坐标中绘制半开矩形的边框，并可填充内部。它支持图案复制、图案异或、目标像素反转和当前区域混合模式。DB_STANDARD 按桌面边框度量缩放边宽；DB_DLGBORDER 使用对话框度量以及活动或非活动标题颜色。绘制遵循 HPS 裁剪并保留其当前位置和绘制属性。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。
