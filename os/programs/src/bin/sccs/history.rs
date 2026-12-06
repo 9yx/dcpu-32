@@ -48,6 +48,7 @@ pub(super) struct Edit<'a> {
     pub person: &'a [u8],
     pub groups: &'a [u32],
     pub branch: bool,
+    pub reserved: &'a [(&'a [u8], &'a [u8])],
 }
 
 pub(super) struct InitialDelta<'a> {
@@ -58,6 +59,8 @@ pub(super) struct InitialDelta<'a> {
     pub description: &'a [u8],
     pub source: &'a [u8],
     pub binary: bool,
+    pub branches: bool,
+    pub joint: bool,
 }
 
 pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, DecodeError> {
@@ -94,7 +97,9 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
         }
     }
     archive.extend_from_slice(b"\x01e\n\x01u\n\x01U\n");
+    if delta.branches { archive.extend_from_slice(b"\x01f b\n"); }
     archive.extend_from_slice(if encoded { b"\x01f e 1\n" } else { b"\x01f e 0\n" });
+    if delta.joint { archive.extend_from_slice(b"\x01f j\n"); }
     archive.extend_from_slice(b"\x01t\n");
     archive.extend_from_slice(delta.description);
     archive.extend_from_slice(b"\x01T\n\x01I 1\n");
@@ -166,26 +171,30 @@ fn control(line: &[u8], code: u8) -> Option<&[u8]> {
     tail.first().is_none_or(u8::is_ascii_whitespace).then(|| tail.trim_ascii())
 }
 
-fn next_sid(deltas: &BTreeMap<u32, Delta<'_>>, base: Sid, branch: bool, release: u32) -> Result<Vec<u8>, DecodeError> {
+fn next_sid(deltas: &BTreeMap<u32, Delta<'_>>, base: Sid, branch: bool, release: u32, reserved: &[Sid]) -> Result<Vec<u8>, DecodeError> {
     let active = deltas.values().filter(|delta| !delta.removed);
     let [r, l, b, s] = base;
     let later = active.clone().any(|delta| {
         let next = delta.sid;
         if b == 0 { next[2] == 0 && next > base } else { next[..3] == base[..3] && next[3] > s }
     });
-    if branch || later {
-        let maximum = active.filter(|delta| delta.sid[..2] == base[..2]).map(|delta| delta.sid[2]).max().unwrap_or(0);
+    let next = if release > r {
+        [release, 1, 0, 0]
+    } else if b == 0 {
+        let level = l.checked_add(1).ok_or(FORMAT)?;
+        [r, level, 0, 0]
+    } else {
+        let sequence = s.checked_add(1).ok_or(FORMAT)?;
+        [r, l, b, sequence]
+    };
+    if branch || later || reserved.contains(&next) {
+        let maximum = active.map(|delta| delta.sid).chain(reserved.iter().copied())
+            .filter(|id| id[..2] == base[..2]).map(|id| id[2]).max().unwrap_or(0);
         let branch = maximum.checked_add(1).ok_or(FORMAT)?;
         return Ok(format!("{r}.{l}.{branch}.1").into_bytes());
     }
-    if release > r { return Ok(format!("{release}.1").into_bytes()); }
-    if b == 0 {
-        let level = l.checked_add(1).ok_or(FORMAT)?;
-        Ok(format!("{r}.{level}").into_bytes())
-    } else {
-        let sequence = s.checked_add(1).ok_or(FORMAT)?;
-        Ok(format!("{r}.{l}.{b}.{sequence}").into_bytes())
-    }
+    let [r, l, b, s] = next;
+    Ok(if b == 0 { format!("{r}.{l}") } else { format!("{r}.{l}.{b}.{s}") }.into_bytes())
 }
 
 fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BTreeSet<u32>, DecodeError> {
@@ -333,6 +342,7 @@ fn decode_revision<'a>(
     let mut custom = b"".as_slice();
     let mut encoded = false;
     let mut branches = false;
+    let mut joint = false;
     let mut floor = 0;
     let mut ceiling = u32::MAX;
     let mut locks = b"".as_slice();
@@ -347,6 +357,7 @@ fn decode_revision<'a>(
             Some(b't') => kind = value,
             Some(b'q') => custom = value,
             Some(b'b') => branches = true,
+            Some(b'j') => joint = true,
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
@@ -373,7 +384,12 @@ fn decode_revision<'a>(
         !delta.removed && (new_release != 0 || delta.sid[..count] == prefix[..count]) && (count >= 3 || delta.sid[2] == 0)
     }).max_by_key(|(_, delta)| delta.sid).ok_or(b"SCCS revision not found".as_slice())?;
     let next = if let Some(edit) = edit {
-        let next = next_sid(&deltas, delta.sid, edit.branch && branches, new_release)?;
+        let mut reserved = Vec::new();
+        for &(base, next) in edit.reserved {
+            if !joint && sid(base)?.0 == delta.sid { return Err(b"SCCS base revision is already checked out"); }
+            reserved.push(sid(next)?.0);
+        }
+        let next = next_sid(&deltas, delta.sid, edit.branch && branches, new_release, &reserved)?;
         let (next_id, _) = sid(&next)?;
         if !(floor..=ceiling).contains(&next_id[0]) { return Err(b"SCCS release is outside the permitted range"); }
         for lock in locks.split(|byte| byte.is_ascii_whitespace() || *byte == b',').filter(|lock| !lock.is_empty()) {

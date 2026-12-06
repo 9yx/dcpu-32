@@ -40,9 +40,9 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs get [-bekps] [-r sid] [-i list] [-x list] file...` extracts a text or binary revision from an SCCS v4 history. `-p` writes to stdout, `-s` omits revision IDs, and `-k` preserves identification keywords. Without `-p`, the working file is read-only by default and owner-writable with `-k` or `-e`. Retrieval honors the history’s include, exclude and ignore records. UU-encoded revisions preserve their original bytes. SCCS v6 is currently unsupported. Keyword expansion currently covers `I R L B S M Y Q Z W`. Use `-i list` or `-x list` to include or exclude deltas explicitly. Lists accept full SIDs and inclusive ancestor ranges separated by commas. [Command](src/bin/sccs.rs) · [History decoder](src/bin/sccs/history.rs) · [Guest check](../tests/make.py)
 
-`sccs get -e` reserves the next SID in a p-file and writes an owner-writable copy with keywords preserved. A history currently supports one pending checkout at a time.
+`sccs get -e` reserves the next SID in a p-file and writes an owner-writable copy with keywords preserved. A history supports simultaneous checkouts of different base revisions. Create it with `admin -fj` to allow multiple checkouts from the same base. An explicit `s.` path uses a working file in the current directory. Use `delta -r` or `unget -r` to select a pending SID when several reservations match.
 
-`sccs admin -i[source] [-r release] [-b] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
+`sccs admin -i[source] [-r release] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
 
 `sccs delta [-ns] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set.
 

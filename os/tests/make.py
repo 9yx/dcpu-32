@@ -1105,7 +1105,7 @@ echo '1.2 1.4 other 26/01/01 00:00:00 -i1.1' >> SCCS/p.shared
 /bin/cat shared-active >> directory-expected
 /bin/printf '%s\\n' '1.2 1.4 other 26/01/01 00:00:00' >> directory-expected
 /bin/cmp directory-output directory-expected
-/bin/printf '%s\\n' not-a-history SCCS/s.shared | /bin/sccs unget -s -
+/bin/printf '%s\\n' not-a-history SCCS/s.shared | /bin/sccs unget -sn -
 test -f shared
 test ! -e SCCS/z.shared
 test "$(/bin/cat SCCS/p.shared)" = '1.2 1.4 other 26/01/01 00:00:00 -i1.1'
@@ -1116,6 +1116,66 @@ echo sccs-unget-ok
 sccs_unget_expected = b"""$ /bin/sh /sccs-unget-checks
 1.3
 sccs-unget-ok
+$ exit 0
+console: stopped
+"""
+
+sccs_joint_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS first second third
+/bin/cp /history-upper SCCS/s.shared
+cd first
+/bin/sccs get -es /tmp/SCCS/s.shared
+echo first-edit > shared
+/bin/cp /tmp/SCCS/p.shared /tmp/original-pending
+cd /tmp/second
+echo keep-me > shared
+if /bin/sccs get -es -r1.1 /tmp/SCCS/s.shared 2>/dev/null; then exit 64; fi
+/bin/cmp /tmp/original-pending /tmp/SCCS/p.shared
+test "$(/bin/cat shared)" = keep-me
+/bin/chmod a-w shared
+if /bin/sccs get -es /tmp/SCCS/s.shared 2>/dev/null; then exit 65; fi
+/bin/sccs get -es -r1.1 /tmp/SCCS/s.shared
+echo second-edit > shared
+if /bin/sccs delta -syambiguous /tmp/SCCS/s.shared 2>/dev/null; then exit 66; fi
+/bin/sccs delta -sr1.1.1.1 -ybranch /tmp/SCCS/s.shared
+test ! -e shared
+/bin/cmp /tmp/original-pending /tmp/SCCS/p.shared
+cd /tmp/first
+test "$(/bin/cat shared)" = first-edit
+/bin/sccs delta -sr1.3 -ytrunk /tmp/SCCS/s.shared
+test ! -e /tmp/SCCS/p.shared
+/bin/sccs get -sp -r1.3 /tmp/SCCS/s.shared
+/bin/sccs get -sp -r1.1.1.1 /tmp/SCCS/s.shared
+
+cd /tmp
+echo initial > initial
+/bin/sccs admin -fj -iinitial SCCS/s.joint
+cd first
+/bin/sccs get -es /tmp/SCCS/s.joint
+cd /tmp/second
+/bin/sccs get -es /tmp/SCCS/s.joint
+cd /tmp/third
+/bin/sccs get -es /tmp/SCCS/s.joint
+/bin/sccs unget -r1.1.2.1 /tmp/SCCS/s.joint
+test ! -e joint
+cd /tmp/second
+/bin/sccs unget -r1.1.1.1 /tmp/SCCS/s.joint
+test ! -e joint
+cd /tmp/first
+/bin/sccs unget -r1.2 /tmp/SCCS/s.joint
+test ! -e joint
+test ! -e /tmp/SCCS/p.joint
+test ! -e /tmp/SCCS/z.joint
+echo sccs-joint-ok
+"""
+sccs_joint_expected = b"""$ /bin/sh /sccs-joint-checks
+first-edit
+second-edit
+1.1.2.1
+1.1.1.1
+1.2
+sccs-joint-ok
 $ exit 0
 console: stopped
 """
@@ -1153,6 +1213,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
+            ("sccs-joint-checks", sccs_joint_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1210,6 +1271,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
+        (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):

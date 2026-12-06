@@ -1,7 +1,7 @@
 //! Commit a pending SCCS checkout through the guest POSIX filesystem.
 use alloc::{format, vec::Vec};
 
-use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
 use super::{edit, history::{self, Edit, NewDelta}, pending, paths, publish_file, same_file, snapshot, Error, NAME};
@@ -59,17 +59,14 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         let mut groups = [0; NGROUPS_MAX + 1];
         let count = getgroups(&mut groups[..NGROUPS_MAX]).map_err(|_| b"cannot read group IDs".as_slice())?;
         groups[count] = getgid().map_err(|_| b"cannot read group ID".as_slice())?;
-        let editor = Edit { person: &author, groups: &groups[..=count], branch: false };
+        let editor = Edit { person: &author, groups: &groups[..=count], branch: false, reserved: &[] };
 
         let pending_path = edit::auxiliary(&archive_path, b"p.")?;
-        let (pending_stat, pending) = snapshot(&pending_path).map_err(|_| b"cannot read checkout reservation".as_slice())?;
-        let mut records = pending::records(&pending);
-        let checkout = records.next().ok_or(b"missing SCCS checkout reservation".as_slice())??;
-        if records.next().is_some() { return Err(b"multiple pending SCCS checkouts are unsupported"); }
-        if checkout.author != author { return Err(b"SCCS checkout belongs to another user"); }
-        if options.revision.is_some_and(|id| id != checkout.base && id != checkout.next) {
-            return Err(b"no SCCS checkout with the requested SID");
-        }
+        let (pending_stat, bytes) = snapshot(&pending_path).map_err(|_| b"cannot read checkout reservation".as_slice())?;
+        let records: Vec<_> = pending::records(&bytes).collect::<Result<_, _>>()?;
+        let checkout = pick_checkout(&records, &author, options.revision)?;
+        let remaining: Vec<u8> = records.iter().filter(|record| !core::ptr::eq(*record, checkout))
+            .flat_map(|record| record.line.iter().copied()).collect();
         let id = checkout.next;
         let (source_stat, source) = snapshot(&working_path)?;
         let (archive_stat, archive) = snapshot(&archive_path)?;
@@ -83,7 +80,8 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
         if !same_file(&pending_path, pending_stat) { return Err(b"checkout reservation changed during SCCS delta"); }
         publish_file(&archive_path, &update.archive, Some(archive_stat), archive_stat.st_mode & 0o777)?;
-        unlink(&pending_path).map_err(|_| b"delta recorded but checkout reservation could not be removed".as_slice())?;
+        pending::replace(&pending_path, Some(pending_stat), &remaining)
+            .map_err(|_| b"delta recorded but checkout reservation could not be removed".as_slice())?;
         if !options.keep {
             if !same_file(&working_path, source_stat) { return Err(b"delta recorded but working file changed"); }
             unlink(&working_path).map_err(|_| b"delta recorded but working file could not be removed".as_slice())?;
@@ -95,6 +93,19 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         }
         Ok(())
     })
+}
+
+fn pick_checkout<'a, 'b>(
+    records: &'a [pending::Checkout<'b>], author: &[u8], requested: Option<&[u8]>,
+) -> Result<&'a pending::Checkout<'b>, Error> {
+    let owned = records.iter().filter(|record| record.author == author);
+    if let Some(id) = requested {
+        if let Some(exact) = owned.clone().find(|record| record.next == id) { return Ok(exact); }
+    }
+    let mut matching = owned.filter(|record| requested.is_none_or(|id| record.base == id));
+    let checkout = matching.next().ok_or(b"no matching SCCS checkout belongs to the current user".as_slice())?;
+    if matching.next().is_some() { return Err(b"multiple SCCS checkouts match; specify the new SID"); }
+    Ok(checkout)
 }
 
 fn read_comment() -> Result<Vec<u8>, Error> {

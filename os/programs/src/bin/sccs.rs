@@ -109,14 +109,9 @@ fn get(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Er
 }
 
 fn paths(path: &[u8]) -> Result<(Vec<u8>, Vec<u8>, &[u8]), Error> {
-    let (parent, name) = split_path(path);
+    let (_, name) = split_path(path);
     let (history_path, working_path, module) = if let Some(module) = name.strip_prefix(b"s.") {
-        let working_parent = if parent == b"SCCS/" {
-            b"".as_slice()
-        } else {
-            parent.strip_suffix(b"/SCCS/").map_or(parent, |prefix| &parent[..prefix.len() + 1])
-        };
-        (path.to_vec(), joined(working_parent, module), module)
+        (path.to_vec(), module.to_vec(), module)
     } else {
         (history_path(path), path.to_vec(), name)
     };
@@ -125,9 +120,9 @@ fn paths(path: &[u8]) -> Result<(Vec<u8>, Vec<u8>, &[u8]), Error> {
 }
 
 fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
-    let retrieve = |edit| {
+    let retrieve = |context: Option<&history::Edit<'_>>, pending: Option<(&[u8], Option<Stat>, &[u8])>| {
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
-        let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), edit)?;
+        let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), context)?;
         let output = || {
             if options.stdout {
                 write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())
@@ -137,8 +132,8 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
                 publish_file(&working_path, &revision.text, original, mode)
             }
         };
-        if let Some(edit) = edit {
-            edit::reserve(&history_path, &revision, &options.selection, edit.person, &edit::timestamp(start)?, output)?;
+        if let (Some(edit), Some((path, original, bytes))) = (context, pending) {
+            edit::reserve(path, original, bytes, &revision, &options.selection, edit.person, &edit::timestamp(start)?, output)?;
         } else {
             output()?;
         }
@@ -157,10 +152,16 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
         let mut groups = [0; NGROUPS_MAX + 1];
         let count = getgroups(&mut groups[..NGROUPS_MAX]).map_err(|_| b"cannot read group IDs".as_slice())?;
         groups[count] = getgid().map_err(|_| b"cannot read group ID".as_slice())?;
-        let context = history::Edit { person: &author, groups: &groups[..=count], branch: options.branch };
-        edit::locked(&history_path, || retrieve(Some(&context)))
+        edit::locked(&history_path, || {
+            let path = edit::auxiliary(history_path, b"p.")?;
+            let (original, bytes) = pending::snapshot_if_present(&path)?;
+            let reservations = pending::records(&bytes).map(|record| record.map(|record| (record.base, record.next)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let context = history::Edit { person: &author, groups: &groups[..=count], branch: options.branch, reserved: &reservations };
+            retrieve(Some(&context), Some((&path, original, &bytes)))
+        })
     } else {
-        retrieve(None)
+        retrieve(None, None)
     }
 }
 

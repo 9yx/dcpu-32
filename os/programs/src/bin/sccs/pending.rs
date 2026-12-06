@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use dcpu32_programs::io::{diagnostic, input, write_all};
 use dcpu32_user::{
     ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, R_OK, access, close,
-    dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFDIR, S_IFMT, S_IFREG}, unlink,
+    dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFDIR, S_IFMT, S_IFREG, Stat}, unlink,
 };
 
 use super::{edit, history::{Selection, full_sid}, joined, paths, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
@@ -16,11 +16,29 @@ pub(super) struct Checkout<'a> {
     pub selection: Selection<'a>,
     date: &'a [u8],
     time: &'a [u8],
-    line: &'a [u8],
+    pub line: &'a [u8],
 }
 
 pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = Result<Checkout<'_>, Error>> {
     bytes.split_inclusive(|&byte| byte == b'\n').map(parse)
+}
+
+pub(super) fn snapshot_if_present(path: &[u8]) -> Result<(Option<Stat>, Vec<u8>), Error> {
+    match lstat(path) {
+        Err(ENOENT) => Ok((None, Vec::new())),
+        Err(_) => Err(b"cannot stat SCCS checkout reservations"),
+        Ok(_) => snapshot(path).map(|(original, bytes)| (Some(original), bytes)),
+    }
+}
+
+pub(super) fn replace(path: &[u8], original: Option<Stat>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.is_empty() {
+        let Some(original) = original else { return Ok(()); };
+        if !same_file(path, original) { return Err(b"SCCS checkout reservations changed"); }
+        return unlink(path).map_err(|_| b"cannot remove SCCS checkout reservations".as_slice());
+    }
+    let mode = original.map_or(0o644, |info| info.st_mode & 0o777);
+    publish_file(path, bytes, original, mode)
 }
 
 fn parse(line: &[u8]) -> Result<Checkout<'_>, Error> {
@@ -144,8 +162,7 @@ fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> R
             }
         }
         let cancelled = cancelled.ok_or(b"no matching SCCS checkout belongs to the current user".as_slice())?;
-        // A shared working pathname may still be needed by another reservation.
-        let working_info = if keep || !remaining.is_empty() {
+        let working_info = if keep {
             None
         } else {
             match lstat(&working) {
@@ -155,12 +172,7 @@ fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> R
                 Err(_) => return Err(b"cannot stat SCCS working file"),
             }
         };
-        if !same_file(&pending, original) { return Err(b"checkout reservations changed during SCCS cancellation"); }
-        if remaining.is_empty() {
-            unlink(&pending).map_err(|_| b"cannot remove SCCS checkout reservation".as_slice())?;
-        } else {
-            publish_file(&pending, &remaining, Some(original), original.st_mode & 0o777)?;
-        }
+        replace(&pending, Some(original), &remaining)?;
         if let Some(info) = working_info {
             if !same_file(&working, info) { return Err(b"checkout cancelled but working file changed"); }
             unlink(&working).map_err(|_| b"checkout cancelled but working file could not be removed".as_slice())?;

@@ -3,10 +3,10 @@ use alloc::vec::Vec;
 use dcpu32_programs::{calendar::LocalTime, io::number, startup::Startup};
 use dcpu32_user::{
     accounts::getpwuid, calendar::format::{self, CalendarField, CalendarFields},
-    getpid, getuid, time::{clock_gettime, CLOCK_REALTIME}, unlink,
+    getpid, getuid, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
 };
 
-use super::{history, joined, publish_file, split_path, Error};
+use super::{history, joined, pending, publish_file, snapshot, split_path, Error};
 
 pub(super) fn identity() -> Result<Vec<u8>, Error> {
     let uid = getuid().map_err(|_| b"cannot read user ID".as_slice())?;
@@ -43,11 +43,11 @@ pub(super) fn locked<T>(path: &[u8], action: impl FnOnce() -> Result<T, Error>) 
 }
 
 pub(super) fn reserve(
-    path: &[u8], revision: &history::Revision<'_>, selection: &history::Selection<'_>,
+    path: &[u8], original: Option<Stat>, reservations: &[u8],
+    revision: &history::Revision<'_>, selection: &history::Selection<'_>,
     author: &[u8], timestamp: &[u8], output: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let pending = auxiliary(path, b"p.")?;
-    let mut line = Vec::new();
+    let mut line = reservations.to_vec();
     let next = revision.next.as_deref().ok_or(b"missing next SCCS revision".as_slice())?;
     for field in [revision.id, next, author] {
         line.extend_from_slice(field);
@@ -61,10 +61,12 @@ pub(super) fn reserve(
         }
     }
     line.push(b'\n');
-    publish_file(&pending, &line, None, 0o644)
-        .map_err(|_| b"cannot reserve revision; history may already be checked out".as_slice())?;
+    pending::replace(path, original, &line)?;
     if let Err(error) = output() {
-        unlink(&pending).map_err(|_| b"cannot roll back failed SCCS checkout".as_slice())?;
+        let (updated, actual) = snapshot(path)?;
+        if actual != line { return Err(b"SCCS checkout reservations changed before rollback"); }
+        pending::replace(path, Some(updated), reservations)
+            .map_err(|_| b"cannot roll back failed SCCS checkout".as_slice())?;
         return Err(error);
     }
     Ok(())

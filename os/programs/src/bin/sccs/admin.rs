@@ -9,6 +9,8 @@ use super::{edit, history::{initial_history, InitialDelta}, history_path, publis
 struct Options<'a> {
     create: bool,
     binary: bool,
+    branches: bool,
+    joint: bool,
     source: Option<&'a [u8]>,
     description: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
@@ -26,6 +28,15 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
             match flag {
                 b'n' => options.create = true,
                 b'b' => options.binary = true,
+                b'f' => {
+                    let value = if rest.is_empty() { args.next() } else { Some(rest) };
+                    match value {
+                        Some(b"b") => options.branches = true,
+                        Some(b"j") => options.joint = true,
+                        _ => return usage(),
+                    }
+                    break;
+                }
                 b'i' => { options.source = Some(if rest.is_empty() { b"-" } else { rest }); break; }
                 b't' if !rest.is_empty() => { options.description = Some(rest); break; }
                 b'y' => { options.comment = Some(rest); break; }
@@ -66,7 +77,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-tdescription] [-ycomment] history...");
+    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-fb] [-fj] [-tdescription] [-ycomment] history...");
     2
 }
 
@@ -100,6 +111,7 @@ impl Create {
         let contents = initial_history(InitialDelta {
             sid: sid.as_bytes(), timestamp: &timestamp, author: &author, comment: &comment,
             description: &description, source: &source, binary: options.binary,
+            branches: options.branches, joint: options.joint,
         })?;
         Ok(Self { contents })
     }
