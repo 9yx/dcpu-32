@@ -716,4 +716,9 @@ pub struct QueueApi {
     pub engine_region: extern "C" fn(
         &mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::pmgre::RegionOperation<'_>, u32,
     ) -> i32,
+    pub engine_clip_edit: for<'a> extern "C" fn(&mut dcpu32_gpi::Gpi<'a>, &dcpu32_gpi::pmgre::ClipRegionEdit<'a>) -> i32,
+    pub engine_clip_query: for<'a> extern "C" fn(&dcpu32_gpi::Gpi<'a>) -> Option<&'a dcpu32_gpi::region::RegionHandle>,
+    pub engine_clip_select: for<'a> extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'a>, Option<&'a dcpu32_gpi::region::RegionHandle>,
+    ) -> i32,
 }

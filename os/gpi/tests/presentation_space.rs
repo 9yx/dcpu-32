@@ -3119,6 +3119,7 @@ fn graphics_field_is_in_page_units_and_tracks_the_viewport() {
     ps.set_page_viewport(Rect::new(2, 2, 6, 6)).unwrap();
     assert_eq!(ps.graphics_field(), field);
     assert_eq!(ps.query_clip_box().unwrap().1, Rect::new(-2, 0, 2, 4));
+    assert_eq!(ps.query_device_clip_box().unwrap().1, Rect::new(2, 2, 4, 4));
     assert!(ps.set_graphics_field(Rect::new(4, 4, 2, 2)).is_err());
     ps.restore(-1).unwrap();
     assert_eq!(ps.page_viewport(), Rect::new(0, 0, 8, 8));

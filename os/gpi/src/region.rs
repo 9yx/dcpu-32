@@ -374,20 +374,57 @@ impl<'a> Gpi<'a> {
         Ok((kind, previous))
     }
 
+    /// Select an engine clip, releasing a different previously selected handle.
+    pub fn select_owned_clip_region(&mut self, next: Option<&'a RegionHandle>) -> GpiResult<RegionKind> {
+        let geometry = next.map(|handle| {
+            self.validate_region_handle(handle)?;
+            handle.window_region()
+        }).transpose()?;
+        self.surface.refresh_window()?;
+        let kind = self.clip_box_for_region(Space::Device, geometry.as_deref())?.0;
+        drop(geometry);
+        let previous = self.clip_region_handle();
+        self.state.region = next.map(ClipRegion::Handle);
+        if let Some(previous) = previous.filter(|previous| next.is_none_or(|next| !core::ptr::eq(*previous, next))) {
+            self.destroy_region(previous)?;
+        }
+        Ok(kind)
+    }
+
     /// An implicit clip takes its handle from application storage on the first edit.
-    #[inline(never)]
     pub fn edit_clip_region(
         &mut self, edit: ClipEdit, storage: Option<&'a RegionHandle>,
     ) -> GpiResult<RegionKind> {
+        self.apply_clip_edit(edit, storage, false)
+    }
+
+    /// Edit the engine clip and report the resulting effective device complexity.
+    pub fn edit_device_clip_region(
+        &mut self, edit: ClipEdit, storage: Option<&'a RegionHandle>,
+    ) -> GpiResult<RegionKind> {
+        self.apply_clip_edit(edit, storage, true)
+    }
+
+    #[inline(never)]
+    fn apply_clip_edit(
+        &mut self, edit: ClipEdit, storage: Option<&'a RegionHandle>, device_complexity: bool,
+    ) -> GpiResult<RegionKind> {
         let handle = self.clip_region_handle().or(storage).ok_or(GpiError::INVALID_HANDLE)?;
         self.validate_region_handle(handle)?;
-        let result = match edit {
+        if device_complexity {
+            self.surface.refresh_window()?;
+        }
+        let result = Region(match edit {
             ClipEdit::Intersect(rect) => self.clip_intersection(rect),
             ClipEdit::Exclude(rect) => self.clip_exclusion(rect)?,
             ClipEdit::Offset(delta) => self.clip_offset(delta)?,
+        });
+        let kind = if device_complexity {
+            self.clip_box_for_region(Space::Device, Some(&result))?.0
+        } else {
+            result.kind()
         };
-        let kind = result.kind();
-        *handle.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)? = Region(result);
+        *handle.region.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)? = result;
         self.state.region = Some(ClipRegion::Handle(handle));
         Ok(kind)
     }
@@ -613,22 +650,37 @@ impl<'a> Gpi<'a> {
     }
 
     fn for_clip_spans(&self, span: &mut impl FnMut(Rect) -> GpiResult<()>) -> GpiResult<()> {
-        ClipRegion::with_region(self.state.region, |region| {
-            if let Some(region) = region {
-                for rect in region.rectangles() {
-                    self.visible_spans(rect, span)?;
-                }
-                Ok(())
-            } else {
-                self.visible_spans(self.state.clip, span)
+        ClipRegion::with_region(self.state.region, |region| self.for_region_spans(region, span))
+    }
+
+    fn for_region_spans(&self, region: Option<&Region>, span: &mut impl FnMut(Rect) -> GpiResult<()>) -> GpiResult<()> {
+        if let Some(region) = region {
+            for rect in region.rectangles() {
+                self.visible_spans(rect, span)?;
             }
-        })
+            Ok(())
+        } else {
+            self.visible_spans(self.state.clip, span)
+        }
     }
 
     /// Enclose the visible device pels in world coordinates. Convert every
     /// contributing span, so a shear of a disconnected region stays tight.
     pub fn query_clip_box(&self) -> GpiResult<(RegionKind, Rect)> {
+        self.clip_box_in(Space::World)
+    }
+
+    /// Return the effective visible bounds in half-open device coordinates.
+    pub fn query_device_clip_box(&self) -> GpiResult<(RegionKind, Rect)> {
+        self.clip_box_in(Space::Device)
+    }
+
+    fn clip_box_in(&self, coordinates: Space) -> GpiResult<(RegionKind, Rect)> {
         self.surface.refresh_window()?;
+        ClipRegion::with_region(self.state.region, |region| self.clip_box_for_region(coordinates, region))
+    }
+
+    fn clip_box_for_region(&self, coordinates: Space, region: Option<&Region>) -> GpiResult<(RegionKind, Rect)> {
         let mut world = None::<Rect>;
         let mut device = None::<Rect>;
         let mut count = 0u64;
@@ -638,21 +690,23 @@ impl<'a> Gpi<'a> {
             };
             extend(&mut device, r);
             count += raster::Rect::from(r).area();
-            for x in [r.left, r.right] {
-                for y in [r.bottom, r.top] {
-                    let p = self.convert_point(Space::Device, Space::World, Point::new(x, y))?;
-                    extend(&mut world, Rect::new(p.x, p.y, p.x, p.y));
+            if coordinates == Space::World {
+                for x in [r.left, r.right] {
+                    for y in [r.bottom, r.top] {
+                        let p = self.convert_point(Space::Device, Space::World, Point::new(x, y))?;
+                        extend(&mut world, Rect::new(p.x, p.y, p.x, p.y));
+                    }
                 }
             }
             Ok(())
         };
-        self.for_clip_spans(&mut span)?;
+        self.for_region_spans(region, &mut span)?;
         let kind = match device {
             None => RegionKind::Empty,
             Some(d) if raster::Rect::from(d).area() == count => RegionKind::Simple,
             _ => RegionKind::Complex,
         };
-        Ok((kind, world.unwrap_or_default()))
+        Ok((kind, world.or(device).unwrap_or_default()))
     }
 }
 

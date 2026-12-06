@@ -4,7 +4,7 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, MixMode, Rect};
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, pmgre::ClipRegionEdit, region::RegionHandle, Gpi, MixMode, Rect};
 use dcpu32_win_user::pmwin::{Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
@@ -223,7 +223,22 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_queue_proc: queue_proc::set,
     def_queue_proc: queue_proc::default_proc,
     engine_region: crate::gpi_files::region_operation,
+    engine_clip_edit,
+    engine_clip_query,
+    engine_clip_select,
 };
+
+extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {
+    ps.clip_region_handle()
+}
+
+extern "C" fn engine_clip_edit<'a>(ps: &mut Gpi<'a>, request: &ClipRegionEdit<'a>) -> i32 {
+    ps.edit_device_clip_region(request.edit, request.storage).map_or(0, |kind| kind as i32)
+}
+
+extern "C" fn engine_clip_select<'a>(ps: &mut Gpi<'a>, next: Option<&'a RegionHandle>) -> i32 {
+    ps.select_owned_clip_region(next).map_or(0, |kind| kind as i32)
+}
 
 fn device_rect(rect: RectL) -> Rect {
     let rect = rect.word_coordinates();

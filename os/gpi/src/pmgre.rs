@@ -146,6 +146,7 @@ pub enum RegionOperation<'a> {
     Offset(&'a RegionHandle, &'a Point),
     Combine(&'a RegionHandle, Option<&'a RegionHandle>, Option<&'a RegionHandle>, i32),
     ClipBox(&'a mut Rect),
+    DeviceClipBox(&'a mut Rect),
 }
 
 pub struct RegionRectQuery<'a> {

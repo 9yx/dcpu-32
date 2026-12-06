@@ -767,6 +767,11 @@ pub(crate) extern "C" fn region_operation(ps: &mut Gpi<'_>, op: &mut RegionOpera
             **out = bounds;
             kind as i32
         }
+        (pmgre::QUERY_CLIP_BOX, RegionOperation::DeviceClipBox(out)) => {
+            let Ok((kind, bounds)) = ps.query_device_clip_box() else { return 0; };
+            **out = bounds;
+            kind as i32
+        }
         _ => 0,
     }
 }

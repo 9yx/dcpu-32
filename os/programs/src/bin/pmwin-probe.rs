@@ -5967,6 +5967,7 @@ fn check_window_state(
     check_window_dc_gpi(dc_api.open, child)?;
     check_window_dc_overdraw(&entry, thread, dc_api.open, root, child)?;
     check_engine_regions(&entry, dc_api.open, root, child)?;
+    check_engine_clip(&entry, dc_api.open, child)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8123,6 +8124,90 @@ fn with_window_raster(
     if ps.native_device_handle() != handle { return Err(line!()); }
     visit(ps)?;
     device.destroy(None).map_err(|_| line!())
+}
+
+#[inline(never)]
+fn check_engine_clip(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, open: OpenWindowDc, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS}, region::RegionHandle, Gpi, Point, Rect,
+    };
+
+    type EditClip = for<'a> extern "C" fn(&mut Gpi<'a>, &Rect, Option<&'a RegionHandle>) -> i32;
+    let clip_box: extern "C" fn(&mut Gpi<'_>, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(518, b"ENGGETCLIPBOX")?) };
+    let intersect: EditClip = unsafe { core::mem::transmute(entry(521, b"ENGINTERSECTCLIPRECT")?) };
+    let exclude: EditClip = unsafe { core::mem::transmute(entry(522, b"ENGEXCLUDECLIPRECT")?) };
+    let query: for<'a> extern "C" fn(&Gpi<'a>) -> Option<&'a RegionHandle> =
+        unsafe { core::mem::transmute(entry(528, b"ENGGETCLIPRGN")?) };
+    let select: for<'a> extern "C" fn(&mut Gpi<'a>, Option<&'a RegionHandle>) -> i32 =
+        unsafe { core::mem::transmute(entry(529, b"ENGSETCLIPRGN")?) };
+    let create: extern "C" fn(&mut Gpi<'_>, &Rect, &mut Option<RegionHandle>) -> i32 =
+        unsafe { core::mem::transmute(entry(523, b"ENGCREATERECTRGN")?) };
+    let bounds: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(515, b"ENGGETRGNBOX")?) };
+
+    run_engine_region_probe(move || {
+        let mut implicit = Box::write(Box::new_uninit(), None);
+        let mut explicit = Box::write(Box::new_uninit(), None);
+        let mut offscreen = Box::write(Box::new_uninit(), None);
+        let dc = NativeDc::default();
+        let handle = open(hwnd, Some(&dc));
+        if handle.is_null() || dc.window_handle() != Some(hwnd) { return Err(line!()); }
+        let mut storage = paint_storage();
+        let mut device = NativeDevice::unopened(&dc, &mut storage).map_err(|_| line!())?;
+        let ps = device.create(Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+
+        let rect = Rect::new(-10, 20, 40, 60);
+        let clip = Rect::new(12, 21, 42, 50);
+        let cut = Rect::new(20, 25, 35, 35);
+        let same = |handle: Option<&RegionHandle>, expected: &RegionHandle| {
+            handle.is_some_and(|handle| core::ptr::eq(handle, expected))
+        };
+        if ps.native_device_handle() != handle || query(ps).is_some()
+            || create(ps, &Rect::default(), &mut implicit) != 1
+            || create(ps, &rect, &mut explicit) != 1
+            || create(ps, &Rect::new(710, 420, 740, 460), &mut offscreen) != 1
+        {
+            return Err(line!());
+        }
+        let implicit = implicit.as_ref().as_ref().ok_or(line!())?;
+        let explicit = explicit.as_ref().as_ref().ok_or(line!())?;
+        let offscreen = offscreen.as_ref().as_ref().ok_or(line!())?;
+        let mut out = Rect::default();
+        if intersect(ps, &clip, Some(implicit)) != 2 || !same(query(ps), implicit)
+            || clip_box(ps, &mut out) != 2 || out != clip
+            || select(ps, Some(offscreen)) != 1 || bounds(ps, implicit, &mut out) != 0
+            || !same(query(ps), offscreen)
+            || clip_box(ps, &mut out) != 1 || out != Rect::default()
+            || select(ps, Some(explicit)) != 2 || bounds(ps, offscreen, &mut out) != 0
+            || select(ps, Some(implicit)) != 0 || !same(query(ps), explicit)
+            || select(ps, Some(explicit)) != 2 || !same(query(ps), explicit)
+            || clip_box(ps, &mut out) != 2 || out.left < 0
+        {
+            return Err(line!());
+        }
+        let visible = out;
+        if exclude(ps, &Rect::new(-8, 25, -2, 35), None) != 2
+            || clip_box(ps, &mut out) != 2 || out != visible
+            || intersect(ps, &clip, None) != 2
+            || clip_box(ps, &mut out) != 2 || out != Rect::new(12, 21, 39, 50)
+            || exclude(ps, &cut, None) != 3 || !same(query(ps), explicit)
+            || clip_box(ps, &mut out) != 3 || out != Rect::new(12, 21, 39, 50)
+            || ps.point_visible(Point::new(20, 25)) != Ok(false)
+            || ps.point_visible(Point::new(39, 50)) != Ok(true)
+            || exclude(ps, &Rect::new(0, 0, i32::MAX, 10), None) != 0
+            || clip_box(ps, &mut out) != 3
+            || intersect(ps, &Rect::new(112, 121, 142, 150), None) != 1
+            || clip_box(ps, &mut out) != 1 || out != Rect::default()
+            || select(ps, None) != 2 || query(ps).is_some()
+            || bounds(ps, explicit, &mut out) != 0 || out != Rect::default()
+        {
+            return Err(line!());
+        }
+        device.destroy(None).map_err(|_| line!())
+    })
 }
 
 #[inline(never)]
