@@ -7,6 +7,7 @@ mod client;
 #[cfg(feature = "graphics")]
 mod clipboard_control;
 mod devices;
+pub(crate) use devices::TYPED_RAM_QID;
 #[cfg(feature = "exfat")]
 mod exfat;
 #[cfg(feature = "graphics")]

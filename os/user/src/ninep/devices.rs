@@ -7,6 +7,8 @@ use crate::{
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
 
+pub(crate) const TYPED_RAM_QID: u64 = 0x1_0011;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeviceNode {
     Root,
@@ -65,7 +67,7 @@ impl DeviceNode {
             Self::SysmemBuffers => (0x80, 48),
             Self::SysmemBuffer(id) => (0, (4u64 << 32) | u64::from(id)),
             Self::TypedMemory => (0x80, 0x1_0010),
-            Self::TypedRam => (0, 0x1_0011),
+            Self::TypedRam => (0, TYPED_RAM_QID),
             Self::Pty(_) => unreachable!(),
         };
         Qid { kind, version: 0, path }
@@ -102,7 +104,7 @@ impl DeviceNode {
                 if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
             Self::Root | Self::SysmemBuffers | Self::TypedMemory => Err(EISDIR),
             Self::TypedRam if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
-            Self::TypedRam if matches!(flags, O_RDONLY | O_RDWR) => Ok(()),
+            Self::TypedRam if matches!(flags, O_RDONLY | O_WRONLY | O_RDWR) => Ok(()),
             Self::TypedRam => Err(EACCES),
             Self::SysmemControl | Self::SysmemLease(_) | Self::SysmemBuffer(_) => Err(EACCES),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),

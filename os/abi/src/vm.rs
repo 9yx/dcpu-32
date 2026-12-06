@@ -214,6 +214,10 @@ pub const POSIX_MADV_SEQUENTIAL: u32 = 2;
 pub const POSIX_MADV_WILLNEED: u32 = 3;
 pub const POSIX_MADV_DONTNEED: u32 = 4;
 
+pub const POSIX_TYPED_MEM_ALLOCATE: u32 = 1;
+pub const POSIX_TYPED_MEM_ALLOCATE_CONTIG: u32 = 2;
+pub const POSIX_TYPED_MEM_MAP_ALLOCATABLE: u32 = 4;
+
 pub const MAP_SHARED: u32 = 1;
 pub const MAP_PRIVATE: u32 = 2;
 pub const MAP_FIXED: u32 = 0x10;

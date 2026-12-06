@@ -136,8 +136,29 @@ pub(crate) struct FileDescription {
     pub(crate) fifo: Option<FifoEnd>,
     pub(crate) offset: u64,
     pub(crate) flags: u32,
+    pub(crate) typed_memory: Option<TypedMemoryMode>,
     nonblocking: bool,
     refs: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypedMemoryMode {
+    Selected,
+    Contiguous,
+    KeepAvailable,
+}
+
+impl TypedMemoryMode {
+    pub(crate) fn from_flags(flags: u32) -> Result<Self, u32> {
+        use dcpu32_os_abi::vm::*;
+        match flags {
+            0 => Ok(Self::Selected),
+            POSIX_TYPED_MEM_ALLOCATE_CONTIG => Ok(Self::Contiguous),
+            POSIX_TYPED_MEM_MAP_ALLOCATABLE => Ok(Self::KeepAvailable),
+            POSIX_TYPED_MEM_ALLOCATE => Err(crate::ENOTSUP),
+            _ => Err(crate::EINVAL),
+        }
+    }
 }
 
 pub(crate) struct Opened {
@@ -888,6 +909,7 @@ impl Descriptors {
             fifo,
             offset: 0,
             flags: flags & (O_ACCMODE | O_APPEND | O_DSYNC | O_RSYNC | O_SYNC),
+            typed_memory: None,
             nonblocking,
             refs: 1,
         });

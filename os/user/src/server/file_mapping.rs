@@ -5,12 +5,34 @@ use dcpu32_os_abi::vm::{
 };
 
 use crate::{
-    archive::BlockDevice, descriptors::{FileDescription, OpenFile, OpenFiles}, filesystem::{FileSystem, Node},
+    archive::BlockDevice, descriptors::{FileDescription, OpenFile, OpenFiles, TypedMemoryMode}, filesystem::{FileSystem, Node},
     stat::{S_IFMT, S_IFREG, Stat},
     EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC,
 };
 
 use super::{FileTarget, Server};
+
+pub(super) fn typed_ram(node: Node) -> bool {
+    matches!(node, Node::Remote(stat, _)
+        if stat.st_dev == crate::filesystem::DEV_MOUNT_ID && stat.st_ino == crate::ninep::TYPED_RAM_QID)
+}
+
+fn starts_for_run(mut free: u64, pages: u32) -> u64 {
+    let available = free;
+    for offset in 1..pages {
+        free &= available >> offset;
+    }
+    free
+}
+
+fn longest_run(mut free: u64) -> u32 {
+    let mut pages = 0;
+    while free != 0 {
+        free &= free >> 1;
+        pages += 1;
+    }
+    pages
+}
 
 pub(super) type Publish = fn(u32, PreparedMapping, u32) -> Result<u32, u32>;
 pub(super) type MapShared = fn(
@@ -87,6 +109,15 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub const fn with_borrow_shared(mut self, borrow: BorrowShared) -> Self {
         self.borrow_shared = borrow;
+        self
+    }
+
+    pub const fn with_typed_ram_mappings(
+        mut self, borrow: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
+        usage: fn(u32, u32) -> Result<u64, u32>,
+    ) -> Self {
+        self.borrow_keep_available = borrow;
+        self.borrowed_page_usage = usage;
         self
     }
 
@@ -187,12 +218,42 @@ impl<D: BlockDevice> Server<'_, D> {
         Ok((index, stat))
     }
 
+    fn typed_free_pages(&self, node: Node, size: u32) -> Result<u64, u32> {
+        let pages = size / PAGE_SIZE;
+        if !(1..=u64::BITS).contains(&pages) || size % PAGE_SIZE != 0 {
+            return Err(EIO);
+        }
+        let used = match node.locking_file().and_then(|object| self.files.shared_mapping_lease(object)) {
+            Some(lease) => (self.borrowed_page_usage)(lease, 0)?,
+            None => 0,
+        };
+        Ok((u64::MAX >> (u64::BITS - pages)) & !used)
+    }
+
+    pub(super) fn typed_memory_info(&mut self, slot: usize, fd: u32) -> Result<u32, u32> {
+        let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(fd)? else {
+            return Err(ENODEV);
+        };
+        let file = *self.files.file_ref(index);
+        let mode = file.typed_memory.ok_or(ENODEV)?;
+        let size = u32::try_from(self.fs.stat(file.node)?.st_size).map_err(|_| EIO)?;
+        if mode == TypedMemoryMode::Contiguous {
+            let free = self.typed_free_pages(file.node, size)?;
+            Ok(longest_run(free) * PAGE_SIZE)
+        } else {
+            Ok(size)
+        }
+    }
+
     pub(super) fn pin_mapping_file(&mut self, slot: usize, fd: u32) -> Result<(u32, u64), u32> {
         let flags = self.processes[slot].descriptors.fcntl(fd, F_GETFL, 0, &mut self.files)?;
         if !matches!(flags & O_ACCMODE, O_RDONLY | O_RDWR) {
             return Err(EACCES);
         }
         let (index, stat) = self.mapping_file(slot, FileTarget::Descriptor(fd))?;
+        if self.files.file_ref(index).typed_memory.is_some() {
+            return Err(ENOTSUP);
+        }
         let key = self.processes[slot].descriptors.pin_io(OpenFile::Filesystem(index), &mut self.files)?;
         Ok((key, stat.st_size.max(0) as u64))
     }
@@ -270,6 +331,19 @@ impl<D: BlockDevice> Server<'_, D> {
         {
             return Err(EINVAL);
         }
+        if let Some(mode) = description.typed_memory {
+            let size = u32::try_from(stat.st_size).map_err(|_| EIO)?;
+            if mode == TypedMemoryMode::Contiguous {
+                if request.offset != 0 { return Err(EINVAL); }
+                if rounded > size { return Err(ENOMEM); }
+                let free = self.typed_free_pages(node, size)?;
+                let starts = starts_for_run(free, rounded / PAGE_SIZE);
+                if starts == 0 { return Err(ENOMEM); }
+                request.offset = u64::from(starts.trailing_zeros()) * u64::from(PAGE_SIZE);
+            } else if request.offset + u64::from(rounded) > u64::from(size) {
+                return Err(crate::ENXIO);
+            }
+        }
         let temporary = matches!(node, Node::Tmp(..));
         let (lease, fresh) = self.files.retain_shared_mapping(index)?;
         let result = (|| {
@@ -289,7 +363,12 @@ impl<D: BlockDevice> Server<'_, D> {
                 let mapping = SharedMapping {
                     request, lease, bytes, staging,
                 };
-                let address = (self.borrow_shared)(caller, owner, mapping, max_write)?;
+                let address = if description.typed_memory == Some(TypedMemoryMode::KeepAvailable) {
+                    if owner != dcpu32_os_abi::SERVER_PID { return Err(EIO); }
+                    (self.borrow_keep_available)(caller, mapping, max_write)?
+                } else {
+                    (self.borrow_shared)(caller, owner, mapping, max_write)?
+                };
                 if max_write {
                     self.files.mark_mapping_writable(lease);
                 }
@@ -471,6 +550,17 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn typed_ram_reports_and_selects_contiguous_runs() {
+        let free = 0b1110_0110u64;
+        assert_eq!(longest_run(free), 3);
+        assert_eq!(starts_for_run(free, 2), 0b0110_0010);
+        assert_eq!(starts_for_run(free, 3), 0b0010_0000);
+        assert_eq!(starts_for_run(free, 4), 0);
+        assert_eq!(longest_run(u64::MAX), 64);
+        assert_eq!(starts_for_run(u64::MAX, 64), 1);
+    }
     use crate::{
         archive::NoDisk, filesystem::{ArchivePort, OpenTarget, RemoteHandle},
         protocol::{FSYNC, GETEUID}, O_RDONLY,

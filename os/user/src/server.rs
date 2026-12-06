@@ -246,6 +246,8 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     publish_mapping: file_mapping::Publish,
     map_shared: file_mapping::MapShared,
     borrow_shared: file_mapping::BorrowShared,
+    borrow_keep_available: fn(u32, dcpu32_os_abi::vm::SharedMapping, bool) -> Result<u32, u32>,
+    borrowed_page_usage: fn(u32, u32) -> Result<u64, u32>,
     shared_leases: file_mapping::SharedLeases,
     acknowledge_write_times: fn(u64) -> Result<(), u32>,
     released_write_times: fn(u64) -> Result<u64, u32>,
@@ -320,6 +322,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             publish_mapping: |_, _, _| Err(ENOSYS),
             map_shared: |_, _, _| Err(ENOSYS),
             borrow_shared: |_, _, _, _| Err(ENOSYS),
+            borrow_keep_available: |_, _, _| Err(ENOSYS),
+            borrowed_page_usage: |_, _| Err(ENOSYS),
             shared_leases: |_, _, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
@@ -729,7 +733,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 )
             }
             OPENAT | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINKAT | REMOVE | CHMODAT
-            | FACCESSAT | FCHOWNAT | TRUNCATE | UTIMENSAT | TMPFILE | SHM_OPEN | SHM_UNLINK
+            | FACCESSAT | FCHOWNAT | TRUNCATE | UTIMENSAT | TMPFILE | SHM_OPEN | SHM_UNLINK | TYPED_MEM_OPEN
             | SEM_OPEN | SEM_UNLINK | MQ_OPEN | MQ_UNLINK | BIND_MOUNT | PIVOT_ROOT | RENAME | LINK | RENAMEAT | LINKAT
             | SYMLINKAT | READLINKAT_FETCH | STAT_FETCH | FSTATAT_FETCH | STATVFS_FETCH
             | PATHCONF_FETCH | REALPATH | GETDENTS | GETDENTS_WIDE | EXEC_ARGS | FEXECVE
@@ -842,6 +846,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | MEMFD_CREATE | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
+            | TYPED_MEM_OPEN | TYPED_MEM_INFO
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | BIND_MOUNT | PIVOT_ROOT | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
@@ -953,6 +958,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             return Some(match self.pin_mapping_file(slot, request[1]) {
                 Ok((key, length)) => [0, key, length as u32, (length >> 32) as u32],
                 Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if [request[0], request[2], request[3]] == [TYPED_MEM_INFO, 0, 0] {
+            return Some(match self.typed_memory_info(slot, request[1]) {
+                Ok(length) => [0, length, 0, 0],
+                Err(error) => [error, 0, 0, 0],
             });
         }
         if matches!(request[0], PUBLISH_FILE_MAPPING | PUBLISH_PINNED_FILE_MAPPING | MAP_SHARED_FILE) {
@@ -2285,7 +2296,7 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                 .and_then(|offset| self.write_buffer(caller, FileTarget::Descriptor(fd), hi as usize, true, Some(offset), &mut put)),
             TMPFILE if request == [TMPFILE, 0, 0, 0] => self.open_temporary_file(),
             op @ (OPENAT | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINKAT | REMOVE | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE
-                | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE)
+                | SHM_OPEN | SHM_UNLINK | SEM_UNLINK | TMPFILE | TYPED_MEM_OPEN)
                 if header == op || op == FCHOWNAT =>
             {
                 self.operate_at(caller, header, fd as i32, hi as usize)
@@ -2821,7 +2832,8 @@ impl<D: BlockDevice> Request<'_, '_, D> {
         let second = u32::from_le_bytes(input[4..AT_PATH_HEADER].try_into().unwrap());
         let path = &input[AT_PATH_HEADER..];
         if path.contains(&0)
-            || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | MKSPECIALAT | MKNOD_DEVICE_AT) && second != 0)
+            || (!matches!(op, OPENAT | CHMODAT | FACCESSAT | FCHOWNAT | TRUNCATE | SHM_OPEN | MKSPECIALAT | MKNOD_DEVICE_AT
+                | TYPED_MEM_OPEN) && second != 0)
         {
             return Err(EINVAL);
         }
@@ -2857,21 +2869,44 @@ impl<D: BlockDevice> Request<'_, '_, D> {
                     fs.truncate_path(found, self.credentials, length, &mut self.size_limit).map(|()| 0)
                 })
             }
-            OPENAT => {
+            OPENAT | TYPED_MEM_OPEN => {
                 pathname::validate_open_flags(first)?;
+                let typed_memory = if op == TYPED_MEM_OPEN {
+                    use crate::descriptors::TypedMemoryMode;
+                    if !path.starts_with(b"/") || dirfd != AT_FDCWD
+                        || !matches!(first, O_RDONLY | crate::O_WRONLY | O_RDWR)
+                    {
+                        return Err(EINVAL);
+                    }
+                    let mode = TypedMemoryMode::from_flags(second)?;
+                    if mode == TypedMemoryMode::KeepAvailable
+                        && (self.credentials.user.effective != 0 || self.credentials.private_user_namespace)
+                    {
+                        return Err(EPERM);
+                    }
+                    Some(mode)
+                } else {
+                    None
+                };
                 let mut mount = base.directory.mount;
                 let opened = self.descriptors.open(first, self.files, |files, description| {
                     pathname::with_open(self.fs, &base, subject, path, first, |fs, found| {
+                        if typed_memory.is_some() && !file_mapping::typed_ram(found.existing()?) {
+                            return Err(ENOENT);
+                        }
                         mount = found.mount(&base);
-                        fs.open(Some(description), found, self.credentials, first, second, || files.tmp_pins() | self.process_pins,
+                        fs.open(Some(description), found, self.credentials, first,
+                                if typed_memory.is_some() { 0 } else { second }, || files.tmp_pins() | self.process_pins,
                                 || open_terminal(self.terminal_control, self.terminal_session, caller))
                     })
                 })?;
                 *self.fifo_wait = opened.waiting;
                 if let Ok(OpenFile::Filesystem(index)) = self.descriptors.get(opened.fd) {
-                self.files.file(index).mount = mount;
-            }
-            self.attach_uts(opened.fd);
+                    let file = self.files.file(index);
+                    file.mount = mount;
+                    file.typed_memory = typed_memory;
+                }
+                self.attach_uts(opened.fd);
                 self.attach_pty(caller, opened.fd, first);
                 Ok(opened.fd)
             }

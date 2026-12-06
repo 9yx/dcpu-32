@@ -3,6 +3,7 @@ pub use dcpu32_os_abi::vm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MCL_CURRENT, MCL_FUTURE, MS_ASYNC, MS_INVALIDATE, MS_SYNC,
     PAGE_SIZE, POSIX_MADV_DONTNEED, POSIX_MADV_NORMAL, POSIX_MADV_RANDOM, POSIX_MADV_SEQUENTIAL,
     POSIX_MADV_WILLNEED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    POSIX_TYPED_MEM_ALLOCATE, POSIX_TYPED_MEM_ALLOCATE_CONTIG, POSIX_TYPED_MEM_MAP_ALLOCATABLE,
 };
 use dcpu32_os_abi::vm::{
     PreparedMapping, SharedMapRequest, SharedMapping, ACK_MAPPED_WRITE_TIMES, ACTIVE_WRITE_TIMES,
@@ -14,6 +15,15 @@ use dcpu32_os_abi::vm::{
 use crate::{file_io::FileIoPin, protocol::{IO_PIN_READ, PUBLISH_PINNED_FILE_MAPPING}, EACCES, EAGAIN, EINVAL, ENOMEM, EOVERFLOW};
 
 pub const MAP_ANON: u32 = MAP_ANONYMOUS;
+
+pub fn posix_typed_mem_open(name: &[u8], oflag: u32, tflag: u32) -> Result<i32, u32> {
+    crate::client::path_at(crate::protocol::TYPED_MEM_OPEN, crate::AT_FDCWD, name, oflag, tflag)
+        .map(|fd| fd as i32)
+}
+
+pub fn posix_typed_mem_get_info(fd: i32) -> Result<usize, u32> {
+    crate::transport::call([crate::protocol::TYPED_MEM_INFO, fd as u32, 0, 0]).map(|length| length as usize)
+}
 
 fn invoke(operation: u32, address: *mut u8, arguments: [u32; 4]) -> Result<u32, u32> {
     let reply = crate::transport::invoke(operation, address as u32, arguments);

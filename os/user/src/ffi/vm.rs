@@ -1,6 +1,36 @@
 //! POSIX virtual-memory signatures for the guest C ABI.
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
+#[repr(C)]
+pub struct PosixTypedMemInfo {
+    pub posix_tmi_length: usize,
+}
+
+/// # Safety
+/// `name` points to a readable NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn posix_typed_mem_open(name: *const c_char, oflag: c_int, tflag: c_int) -> c_int {
+    unsafe { super::bounded_string(name, crate::PATH_MAX, crate::ENAMETOOLONG) }
+        .and_then(|name| crate::vm::posix_typed_mem_open(name, oflag as u32, tflag as u32))
+        .unwrap_or_else(|error| super::failure(error as c_int) as c_int)
+}
+
+/// # Safety
+/// `info` is null or points to a writable structure.
+#[no_mangle]
+pub unsafe extern "C" fn posix_typed_mem_get_info(fd: c_int, info: *mut PosixTypedMemInfo) -> c_int {
+    if info.is_null() {
+        return crate::EFAULT as c_int;
+    }
+    match crate::vm::posix_typed_mem_get_info(fd) {
+        Ok(length) => {
+            unsafe { info.write(PosixTypedMemInfo { posix_tmi_length: length }); }
+            0
+        }
+        Err(error) => error as c_int,
+    }
+}
+
 /// # Safety
 /// `name` points to a readable NUL-terminated string.
 #[no_mangle]
