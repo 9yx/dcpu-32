@@ -23,6 +23,7 @@ pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
 pub(super) mod button;
+mod control_bitmap;
 pub(super) mod help;
 pub(super) mod message_box;
 pub(super) mod menu;
@@ -77,6 +78,7 @@ struct WindowProcedure {
     accelerator: u32,
     dialog: Option<dialog::DialogState>,
     button: Option<button::State>,
+    button_image: Option<button::Image>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -196,6 +198,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
         *slot = Some(WindowProcedure {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
             button: None,
+            button_image: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,

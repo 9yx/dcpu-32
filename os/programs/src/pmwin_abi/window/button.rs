@@ -1,8 +1,11 @@
-use dcpu32_win_user::pmwin::{ButtonControlData, ClassInfo, CreateWindow, Paint, RectL, Thread, UserButton, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource}, Gpi, Point, Rect};
+use dcpu32_win_user::pmwin::{ButtonControlData, ClassInfo, CreateWindow, Paint, PointerImage, PointerResource,
+    RectL, Thread, UserButton, DP_HALFTONED, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
     HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
     WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND, WS_TABSTOP};
 
-use super::{dialog, enum_dialog_item, invalidate_rect, is_window_enabled, query_capture, query_window,
+use super::{alloc::boxed::Box, control_bitmap::ControlBitmap, dialog, enum_dialog_item, invalidate_rect,
+    is_window_enabled, pointer, query_capture, query_sys_value, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus,
     set_window_bits, set_window_ulong, with_title, WINDOWS};
 
@@ -18,6 +21,11 @@ const WM_QUERYDLGCODE: u32 = 0x003a;
 const WM_BUTTON1DOWN: u32 = 0x0071;
 const WM_BUTTON1UP: u32 = 0x0072;
 const WM_BUTTON1DBLCLK: u32 = 0x0073;
+const BS_TEXT: u32 = 0x10;
+const BS_MINIICON: u32 = 0x20;
+const BS_BITMAP: u32 = 0x40;
+const BS_ICON: u32 = 0x80;
+const IMAGE_STYLES: u32 = BS_MINIICON | BS_BITMAP | BS_ICON;
 pub(super) const BS_HELP: u32 = 0x0100;
 const BS_SYSCOMMAND: u32 = 0x0200;
 pub(super) const BS_DEFAULT: u32 = 0x0400;
@@ -45,6 +53,60 @@ pub(super) struct State {
     highlighted: bool,
     last_drawn: Option<u32>,
     drawing: bool,
+}
+
+pub(super) enum Image {
+    Bitmap(ControlBitmap),
+    Icon(Box<PointerImage>),
+}
+
+fn image_style(style: u32) -> bool {
+    primary(style) == PUSH && style & IMAGE_STYLES != 0
+}
+
+unsafe fn image_from_handle(style: u32, handle: u32) -> Option<Image> {
+    if handle == 0 || !image_style(style) { return None; }
+    if style & BS_BITMAP != 0 {
+        let bitmap = handle as usize as *const Bitmap<'_>;
+        if !bitmap.is_aligned() { return None; }
+        // The native caller lends a GPI bitmap while creating the control.
+        ControlBitmap::from_bitmap(unsafe { &*bitmap }).map(Image::Bitmap)
+    } else {
+        pointer::query(handle).map(|image| Image::Icon(Box::new(image)))
+    }
+}
+
+fn resource_label(title: &[u8]) -> Option<(u16, &[u8])> {
+    let title = title.strip_prefix(b"#")?;
+    let (number, rest) = title.split_at(title.iter().position(|&byte| byte == b'\t').unwrap_or(title.len()));
+    let caption = rest.get(1..).unwrap_or_default();
+    if number.is_empty() || !number.iter().all(u8::is_ascii_digit) { return None; }
+    let id = core::str::from_utf8(number).ok()?.parse().ok()?;
+    Some((id, caption))
+}
+
+fn store_image(hwnd: u32, image: Image) {
+    WINDOWS.with_table(|table| {
+        if let Some(entry) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd) {
+            entry.button_image = Some(image);
+        }
+    });
+}
+
+pub(super) fn set_resource_image(thread: &Thread<'_>, hwnd: u32, style: u32, module: &[u8]) {
+    if !image_style(style) { return; }
+    let Some(id) = with_title(hwnd, |text| resource_label(text).map(|(id, _)| id)).flatten() else { return; };
+    let image = if style & BS_BITMAP != 0 {
+        BitmapResource::from_module(module, id).ok().flatten().and_then(ControlBitmap::copy).map(Image::Bitmap)
+    } else {
+        let size = Point::new(query_sys_value(HWND_DESKTOP, 38), query_sys_value(HWND_DESKTOP, 39));
+        PointerResource::from_module(module, id).and_then(|resource| resource.image(size))
+            .map(|image| Image::Icon(Box::new(image)))
+    };
+    if let Some(image) = image {
+        store_image(hwnd, image);
+        invalidate_rect(thread, hwnd, None, 0);
+    }
 }
 
 fn state<T>(hwnd: u32, action: impl FnOnce(&mut Option<State>) -> T) -> Option<T> {
@@ -160,6 +222,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
             let kind = primary(create.style);
             let mut initial = State::default();
+            let mut image_handle = 0;
             if first != 0 {
                 let control = first as *const ButtonControlData;
                 // The caller supplies live control data. Dialog resources are checked before this call.
@@ -169,9 +232,13 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 let check = control.check_state;
                 if check <= check_limit(kind) { initial.check = check; }
                 initial.highlighted = control.highlight_state != 0;
+                image_handle = control.image;
             }
             if dialog::static_proc(thread, hwnd, message, first, second) != 0 { return 1; }
             state(hwnd, |record| *record = Some(initial));
+            if let Some(image) = unsafe { image_from_handle(create.style, image_handle) } {
+                store_image(hwnd, image);
+            }
             if first != 0 && matches!(kind, RADIO | AUTO_RADIO) {
                 set_radio_tabstop(thread, hwnd, initial.check != 0);
             }
@@ -255,8 +322,6 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
 }
 
 fn paint_button(thread: &mut Thread<'_>, hwnd: u32) -> usize {
-    use super::alloc::boxed::Box;
-
     let style = style(thread, hwnd);
     let button = state(hwnd, |record| record.unwrap_or_default()).unwrap_or_default();
     if button.drawing { return 0; }
@@ -322,9 +387,54 @@ fn draw_standard_button(
         super::super::draw_border(thread, Some(ps), Some(&bounds), edge, edge, -1, -14, 0);
     }
     let flags = DT_VCENTER | DT_MNEMONIC | if bounds.left == 0 { DT_CENTER } else { 0 };
-    with_title(hwnd, |text| unsafe {
-        super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
-            Some(&mut bounds), -1, -14, flags)
+    let halftone = image_style(style) && is_window_enabled(thread, hwnd) == 0;
+    WINDOWS.with_table(|table| {
+        let Some(entry) = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd) else { return; };
+        let mut text = entry.title.as_deref().unwrap_or_default();
+        let mut area = bounds;
+        if image_style(style) {
+            text = if style & BS_TEXT == 0 { &[] }
+                else { resource_label(text).map_or(text, |(_, caption)| caption) };
+            if let Some(image) = &entry.button_image {
+                let caption_height = if text.is_empty() { 0 } else { 14 };
+                let image_area = Rect::new(area.left, area.bottom + caption_height, area.right, area.top);
+                draw_image(ps, image, style, image_area, halftone);
+                area.top = area.bottom + caption_height;
+            }
+        }
+        if !text.is_empty() {
+            unsafe {
+                super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
+                    Some(&mut area), -1, -14, flags);
+            }
+        }
     });
     if button.highlighted { super::super::invert_rect(Some(ps), Some(&bounds)); }
+}
+
+fn centered(area: Rect, width: i32, height: i32) -> Rect {
+    let x = area.left + (area.width() - width) / 2;
+    let y = area.bottom + (area.height() - height) / 2;
+    Rect::new(x, y, x + width, y + height)
+}
+
+fn draw_image(ps: &mut Gpi<'_>, image: &Image, style: u32, area: Rect, halftone: bool) {
+    if area.is_empty() { return; }
+    match image {
+        Image::Bitmap(bitmap) => {
+            let Some(bitmap) = bitmap.view() else { return; };
+            let info = bitmap.parameters();
+            let (width, height) = (i32::from(info.width), i32::from(info.height));
+            let source = Rect::new(0, 0, width, height);
+            let _ = ps.draw_device_bitmap(&bitmap, source, centered(area, width, height), None, false, halftone);
+        }
+        Image::Icon(icon) => {
+            let Some(bitmap) = icon.bitmap() else { return; };
+            let info = bitmap.parameters();
+            let divisor = if style & BS_MINIICON == 0 { 1 } else { 2 };
+            let width = i32::from(info.width) / divisor;
+            let height = i32::from(info.height) / (2 * divisor);
+            icon.draw_in(ps, centered(area, width, height), if halftone { DP_HALFTONED } else { 0 });
+        }
+    }
 }

@@ -1,7 +1,7 @@
 use core::{ffi::CStr, ptr, slice};
 
 use dcpu32_win_user::{pmwin::{
-    dialog_point, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
+    dialog_point, ButtonControlData, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
     Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
     QW_OWNER, WINDOW_CAPACITY, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
     WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING, WS_TABSTOP,
@@ -124,7 +124,7 @@ pub(in crate::pmwin_abi) unsafe extern "C" fn create(
     if bytes.is_null() || size > isize::MAX as usize { return 0; }
     let bytes = unsafe { slice::from_raw_parts(bytes, size) };
     let Ok(dialog) = DialogTemplate::parse(bytes) else { return 0; };
-    instantiate(thread, parent, owner, procedure, dialog, parameters)
+    instantiate(thread, parent, owner, procedure, dialog, None, parameters)
 }
 
 pub(in crate::pmwin_abi) extern "C" fn load(
@@ -133,19 +133,19 @@ pub(in crate::pmwin_abi) extern "C" fn load(
 ) -> u32 {
     let Some(module) = read_resource_module(fd) else { return 0; };
     let Ok(Some(dialog)) = DialogTemplate::from_module(&module, id) else { return 0; };
-    instantiate(thread, parent, owner, procedure, dialog, parameters)
+    instantiate(thread, parent, owner, procedure, dialog, Some(&module), parameters)
 }
 
 fn instantiate(
     thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
-    dialog: DialogTemplate<'_>, parameters: usize,
+    dialog: DialogTemplate<'_>, module: Option<&[u8]>, parameters: usize,
 ) -> u32 {
     let mut items = dialog.items();
     if items.len() > WINDOW_CAPACITY { return 0; }
     let Some(root) = items.next() else { return 0; };
-    let hwnd = create_item(thread, root, parent, owner, 0);
+    let hwnd = create_item(thread, root, parent, owner, 0, module);
     if hwnd == 0 { return 0; }
-    if populate(thread, hwnd, root, items, dialog.focus_index, procedure, parameters) {
+    if populate(thread, hwnd, root, items, dialog.focus_index, procedure, module, parameters) {
         hwnd
     } else {
         destroy_window(thread, hwnd);
@@ -155,7 +155,7 @@ fn instantiate(
 
 fn populate<'a>(
     thread: &mut Thread<'_>, hwnd: u32, root: DialogItem<'_>, items: impl ExactSizeIterator<Item = DialogItem<'a>>,
-    focus_index: Option<u16>, procedure: Option<WindowProc>, parameters: usize,
+    focus_index: Option<u16>, procedure: Option<WindowProc>, module: Option<&[u8]>, parameters: usize,
 ) -> bool {
     let Some(default_proc) = subclass_window(hwnd, Some(procedure.unwrap_or(def_proc))) else {
         return false;
@@ -180,7 +180,7 @@ fn populate<'a>(
         if depth == 0 { return false; }
         let parent = &mut parents[depth - 1];
         parent.1 -= 1;
-        let child = create_item(thread, item, parent.0, parent.0, hwnd);
+        let child = create_item(thread, item, parent.0, parent.0, hwnd, module);
         if child == 0 { return false; }
         if first_tab == 0 && query_window_ulong(thread, child, -2) & WS_TABSTOP != 0 { first_tab = child; }
         if focus_index.is_some_and(|target| usize::from(target) == index + 1) { focused = child; }
@@ -205,7 +205,9 @@ fn populate<'a>(
     thread.window_proc(hwnd).is_some()
 }
 
-fn create_item(thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner: u32, dialog: u32) -> u32 {
+fn create_item(
+    thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner: u32, dialog: u32, module: Option<&[u8]>,
+) -> u32 {
     if item.presentation.is_some() { return 0; }
     let mut name = [0; CLASS_NAME_LIMIT + 1];
     let class = match item.class {
@@ -225,6 +227,8 @@ fn create_item(thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner
     if dialog != 0 && thread.window_proc(dialog).is_none() { return 0; }
 
     let frame_data;
+    let button_data;
+    let button_class = matches!(item.class, DialogClass::System(3) | DialogClass::Named(b"#3"));
     let control = if matches!(item.class, DialogClass::System(1)) {
         let flags = match item.control_data {
             Some(data) => {
@@ -236,12 +240,14 @@ fn create_item(thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner
         frame_data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
             flags, module: 0, resource_id: item.id };
         ptr::from_ref(&frame_data).cast()
+    } else if let Some(data) = item.control_data.filter(|_| button_class) {
+        if data.len() < button::CONTROL_DATA_BYTES { return 0; }
+        let mut data = unsafe { data.as_ptr().cast::<ButtonControlData>().read_unaligned() };
+        // Resource bytes cannot supply a live process handle. The image ID is in the title.
+        data.image = 0;
+        button_data = data;
+        ptr::from_ref(&button_data).cast()
     } else {
-        if matches!(item.class, DialogClass::System(3) | DialogClass::Named(b"#3"))
-            && item.control_data.is_some_and(|data| data.len() < button::CONTROL_DATA_BYTES)
-        {
-            return 0;
-        }
         item.control_data.map_or(ptr::null(), |data| data.as_ptr().cast())
     };
     let create = CreateWindow {
@@ -251,7 +257,11 @@ fn create_item(thread: &mut Thread<'_>, item: DialogItem<'_>, parent: u32, owner
         style: if dialog == 0 { item.style & !WS_VISIBLE } else { item.style },
         text: text.as_ptr(), class,
     };
-    unsafe { create_window(thread, &create) }
+    let window = unsafe { create_window(thread, &create) };
+    if window != 0 && button_class {
+        if let Some(module) = module { button::set_resource_image(thread, window, item.style, module); }
+    }
+    window
 }
 
 fn item_text(thread: &mut Thread<'_>, dialog: u32, source: &[u8]) -> Option<dcpu32_user::allocator::Buffer<u8>> {

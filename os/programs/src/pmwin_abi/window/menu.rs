@@ -1,6 +1,6 @@
 use core::{ffi::CStr, ptr, slice};
 
-use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo, BitmapResource}, Rgb};
+use dcpu32_gpi::bitmap::{Bitmap, BitmapResource};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, MenuItemInfo, MenuTemplate, Thread, HWND_OBJECT, HWND_TOP,
     MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
@@ -11,7 +11,7 @@ use dcpu32_win_user::pmwin::{
 };
 
 use super::{
-    alloc::vec::Vec,
+    alloc::vec::Vec, control_bitmap::ControlBitmap,
     create_named_window, def_window_proc, destroy_window, invalidate_rect, query_window,
     queue_descriptor, read_resource_module, set_owner, show_window, window_from_id, ProcessWindows, WINDOWS,
 };
@@ -30,46 +30,18 @@ mod owner_draw;
 pub(super) struct Item {
     info: MenuItemInfo,
     text: Vec<u8>,
-    bitmap: Option<MenuBitmap>,
+    bitmap: Option<ControlBitmap>,
     owner_size: Option<dcpu32_win_user::Point>,
     painted_attributes: Option<u16>,
 }
 
-struct MenuBitmap {
-    info: BitmapInfo,
-    colors: Vec<Rgb>,
-    pixels: Vec<u8>,
-}
-
-impl MenuBitmap {
-    fn copy(resource: BitmapResource<'_>) -> Option<Self> {
-        Self::copy_raster(resource.info, resource.pixels,
-            resource.colors.iter().map(|&[blue, green, red]| Rgb::new(red, green, blue)))
-    }
-
-    fn copy_raster(info: BitmapInfo, raster: &[u8], palette: impl ExactSizeIterator<Item = Rgb>) -> Option<Self> {
-        let mut colors = Vec::new();
-        let mut pixels = Vec::new();
-        colors.try_reserve_exact(palette.len()).ok()?;
-        pixels.try_reserve_exact(raster.len()).ok()?;
-        colors.extend(palette);
-        pixels.extend_from_slice(raster);
-        Some(Self { info, colors, pixels })
-    }
-
-    fn from_local_handle(style: u16, handle: u32) -> Option<Option<Self>> {
-        if style & MIS_BITMAP == 0 || handle == 0 { return Some(None); }
-        let pointer = handle as usize as *const Bitmap<'_>;
-        if !pointer.is_aligned() { return None; }
-        // The native synchronous caller supplies a live Bitmap until the copy returns.
-        let bitmap = unsafe { &*pointer };
-        let (raster, palette) = bitmap.raster();
-        Self::copy_raster(bitmap.parameters(), raster, palette.iter().copied()).map(Some)
-    }
-
-    fn view(&self) -> Option<Bitmap<'_>> {
-        Bitmap::new(self.info, &self.colors, &self.pixels).ok()
-    }
+fn bitmap_from_local_handle(style: u16, handle: u32) -> Option<Option<ControlBitmap>> {
+    if style & MIS_BITMAP == 0 || handle == 0 { return Some(None); }
+    let pointer = handle as usize as *const Bitmap<'_>;
+    if !pointer.is_aligned() { return None; }
+    // The native synchronous caller supplies a live Bitmap until the copy returns.
+    let bitmap = unsafe { &*pointer };
+    ControlBitmap::from_bitmap(bitmap).map(Some)
 }
 
 impl Item {
@@ -135,7 +107,7 @@ fn instantiate(
         if item.flags & MIS_BITMAP != 0 {
             if let Some(module) = module {
                 if let Some(bytes) = item.bitmap(module).ok()? {
-                    bitmap = Some(MenuBitmap::copy(BitmapResource::parse(bytes).ok()?)?);
+                    bitmap = Some(ControlBitmap::copy(BitmapResource::parse(bytes).ok()?)?);
                 }
             }
         } else {
@@ -344,7 +316,7 @@ fn renumber(items: &mut [Item], start: usize) {
 fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
     let Some(info) = read_item(first) else { return MID_ERROR; };
     let Some(text) = read_text(if info.style & MIS_TEXT != 0 { second } else { 0 }) else { return MID_ERROR; };
-    let Some(bitmap) = MenuBitmap::from_local_handle(info.style, info.handle) else { return MID_ERROR; };
+    let Some(bitmap) = bitmap_from_local_handle(info.style, info.handle) else { return MID_ERROR; };
     let Some(index) = edit_menu(hwnd, |items| {
         let index = if info.position == -1 { items.len() } else { usize::try_from(info.position).ok()? };
         if index > items.len() || items.len() > i16::MAX as usize { return None; }
@@ -399,7 +371,7 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
     let Some(old) = edit_menu(menu, |items| items[index].info) else { return 0; };
     let replace_bitmap = (info.style ^ old.style) & MIS_BITMAP != 0 || info.handle != old.handle;
     let bitmap = if replace_bitmap {
-        let Some(bitmap) = MenuBitmap::from_local_handle(info.style, info.handle) else { return 0; };
+        let Some(bitmap) = bitmap_from_local_handle(info.style, info.handle) else { return 0; };
         bitmap
     } else {
         None
@@ -442,7 +414,7 @@ fn update(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second
             }
             MM_SETITEMHANDLE => {
                 let Ok(handle) = u32::try_from(second) else { return false; };
-                let Some(bitmap) = MenuBitmap::from_local_handle(item.info.style, handle) else { return false; };
+                let Some(bitmap) = bitmap_from_local_handle(item.info.style, handle) else { return false; };
                 item.bitmap = bitmap;
                 item.info.handle = handle;
                 item.owner_size = None;

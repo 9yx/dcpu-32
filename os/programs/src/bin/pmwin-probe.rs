@@ -1374,10 +1374,58 @@ fn check_buttons(
         || send(thread, user, 0x123, 1, 0) != 0 || BUTTON_PAINT.load(Relaxed) != 0x8000_0100
         || send(thread, user, 0x126, 1, 0) != 1 || BUTTON_PAINT.load(Relaxed) != 0x8100_0500
         || enable(thread, user, 0) != 1 || BUTTON_PAINT.load(Relaxed) != 0x8500_0700
-        || destroy(thread, user) != 1 || destroy(thread, owner) != 1
+        || destroy(thread, user) != 1
     {
         return Err(line!());
     }
+    let bitmap_window = {
+        use dcpu32_gpi::bitmap::{Bitmap, BitmapInfo};
+        let pixels = [0x80, 0, 0, 0];
+        let bitmap = Bitmap::new(BitmapInfo { width: 2, height: 1, bits: 1 }, &[], &pixels).map_err(|_| line!())?;
+        let data = ButtonControlData { image: core::ptr::from_ref(&bitmap) as u32, ..checked };
+        unsafe { (api.create_window)(thread, &CreateWindow {
+            parent: HWND_DESKTOP, owner, behind: HWND_TOP, id: 0x534, x: 90, y: 80, width: 40, height: 20,
+            style: 0x8000_0040, class: 0xffff_0003usize as *const u8, text: core::ptr::null(),
+            control: core::ptr::from_ref(&data).cast(), presentation: core::ptr::null(),
+        }) }
+    };
+    check_button_bitmap(entry, thread, bitmap_window)?;
+    if destroy(thread, bitmap_window) != 1 || destroy(thread, owner) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_button_bitmap(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, window: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::device::CachedWindowPs;
+
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let map: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(36, b"WINMAPWINDOWPOINTS")?) };
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let mut position = WindowPos::default();
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    if window == 0 || query(thread, window, Some(&mut position)) != 1 { return Err(line!()); }
+    if invalidate(thread, window, None, 0) != 1 { return Err(line!()); }
+    if update(thread, window) != 1 { return Err(line!()); }
+    let mut pixel = Point::new((position.width - 2) / 2, (position.height - 1) / 2);
+    if unsafe { map(thread, window, HWND_DESKTOP, &mut pixel, 1) } != 1 { return Err(line!()); }
+    let mut slot = cached_ps_storage();
+    let screen = get(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    let pair = (ps.pel_at(dcpu32_gpi::Point::new(pixel.x, pixel.y)),
+        ps.pel_at(dcpu32_gpi::Point::new(pixel.x + 1, pixel.y)));
+    if screen.is_null() || release(screen, Some(&mut slot)) != 1
+        || !matches!(pair, (Ok(left), Ok(right)) if left != right)
+    { return Err(line!()); }
     Ok(())
 }
 
@@ -2916,19 +2964,30 @@ fn check_dialog_construction(
     check_modal_dialog(entry, api, thread, hab, dialog, &template)?;
     if destroy(thread, dialog) != 1 { return Err(line!()); }
 
-    let mut module = [0; 286];
+    let mut module = [0; 356];
     module[..2].copy_from_slice(b"MZ");
     module[60] = 64;
     module[64..66].copy_from_slice(b"NE");
-    for (offset, value) in [(28, 1), (34, 64), (36, 72), (38, 76), (50, 4), (52, 1)] {
+    for (offset, value) in [(28, 2), (34, 64), (36, 80), (38, 88), (50, 4), (52, 2)] {
         word(&mut module, 64 + offset, value);
     }
     module[64 + 54] = 1;
     word(&mut module, 128, 10);
     word(&mut module, 130, 126);
-    word(&mut module, 136, 4);
-    word(&mut module, 138, 200);
-    module[160..].copy_from_slice(&template);
+    for (offset, value) in [(136, 20), (138, 36), (144, 4), (146, 200), (148, 2), (150, 1)] {
+        word(&mut module, offset, value);
+    }
+    module[160..286].copy_from_slice(&template);
+    // Allow the button to paint independently of the test dialog procedure.
+    module[186..190].copy_from_slice(&0xa000_0000_u32.to_le_bytes());
+    module[246..250].copy_from_slice(&0x8002_0040_u32.to_le_bytes());
+    module[269..271].copy_from_slice(b"#1");
+    module[320..346].copy_from_slice(&[
+        b'B', b'M', 36, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0,
+        12, 0, 0, 0, 2, 0, 1, 0, 1, 0, 1, 0,
+    ]);
+    module[349..352].fill(255);
+    module[352] = 0x80;
     let path = b"/tmp/pmwin-dialog.ne";
     let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
     let result = (|| {
@@ -2939,6 +2998,7 @@ fn check_dialog_construction(
         {
             return Err(line!());
         }
+        check_button_bitmap(entry, thread, find(thread, loaded, 14))?;
         let dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16 =
             unsafe { core::mem::transmute(entry(125, b"WINDLGBOX")?) };
         let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
