@@ -27,22 +27,22 @@ impl Case {
     }
 }
 
-enum Part {
-    Range(u8, u8),
-    Equivalent(u8),
+pub(super) enum Part {
+    Range(u32, u32),
+    Equivalent(u32),
     Class(ByteClass, Case, Option<CaseMap>),
-    Repeat(u8, usize),
-    Fill(u8),
+    Repeat(u32, usize),
+    Fill(u32),
 }
 
 impl Part {
     fn run(self, fill: usize) -> Run {
         match self {
-            Self::Range(start, end) => Run::Range(start..=end),
-            Self::Equivalent(byte) => Run::Range(byte..=byte),
+            Self::Range(start, end) => Run::Range(start as u8..=end as u8),
+            Self::Equivalent(byte) => Run::Range(byte as u8..=byte as u8),
             Self::Class(contains, case, mapping) => Run::Class(0..=u8::MAX, contains, case, mapping),
-            Self::Repeat(byte, count) => Run::Repeat(byte, count),
-            Self::Fill(byte) => Run::Repeat(byte, fill),
+            Self::Repeat(byte, count) => Run::Repeat(byte as u8, count),
+            Self::Fill(byte) => Run::Repeat(byte as u8, fill),
         }
     }
 }
@@ -93,18 +93,18 @@ pub(super) struct Array<'a> {
 impl<'a> Array<'a> {
     pub(super) fn parse(text: &'a [u8], role: Role, classes: ClassLookup, case_map: CaseMap) -> Result<Self, Invalid> {
         let mut array = Self { text, length: 0, mask: [false; 256], fill: None, classes, role, case_map };
-        for part in parts(text, classes, role, case_map) {
+        for part in parts(text, classes, role, Some(case_map), take_byte_value) {
             let part = part?;
             let count = match part {
                 Part::Equivalent(_) | Part::Class(_, Case::Plain, _) if matches!(role, Role::Translation) => {
                     return Err(Invalid);
                 }
                 Part::Fill(byte) if !matches!(role, Role::First) && array.fill.is_none() => {
-                    array.fill = Some(byte);
+                    array.fill = Some(byte as u8);
                     continue;
                 }
                 Part::Repeat(byte, count) if !matches!(role, Role::First) => {
-                    array.mask[usize::from(byte)] = true;
+                    array.mask[byte as usize] = true;
                     count
                 }
                 Part::Repeat(..) | Part::Fill(_) => return Err(Invalid),
@@ -126,17 +126,20 @@ impl<'a> Array<'a> {
     pub(super) fn bytes(&self, source_length: usize) -> impl Iterator<Item = (u8, Case)> + '_ {
         let fill = source_length.saturating_sub(self.length);
         // parse() already validated the same immutable byte slice.
-        parts(self.text, self.classes, self.role, self.case_map)
+        parts(self.text, self.classes, self.role, Some(self.case_map), take_byte_value)
             .map_while(Result::ok).flat_map(move |part| part.run(fill)).map(|(byte, case, _)| (byte, case))
     }
 }
 
-fn parts(mut input: &[u8], classes: ClassLookup, role: Role, case_map: CaseMap) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
+pub(super) fn parts(
+    mut input: &[u8], classes: ClassLookup, role: Role, case_map: Option<CaseMap>,
+    take: fn(&mut &[u8]) -> Result<u32, Invalid>,
+) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
     core::iter::from_fn(move || {
         if input.is_empty() {
             return None;
         }
-        let part = parse_part(&mut input, classes, role, case_map);
+        let part = parse_part(&mut input, classes, role, case_map, take);
         if part.is_err() {
             input = &[];
         }
@@ -144,7 +147,10 @@ fn parts(mut input: &[u8], classes: ClassLookup, role: Role, case_map: CaseMap) 
     })
 }
 
-fn parse_part(input: &mut &[u8], classes: ClassLookup, role: Role, case_map: CaseMap) -> Result<Part, Invalid> {
+fn parse_part(
+    input: &mut &[u8], classes: ClassLookup, role: Role, case_map: Option<CaseMap>,
+    take: fn(&mut &[u8]) -> Result<u32, Invalid>,
+) -> Result<Part, Invalid> {
     if let [b'[', marker @ (b':' | b'='), body @ ..] = *input {
         let end = body.windows(2).position(|pair| pair == [*marker, b']']).ok_or(Invalid)?;
         let mut name = &body[..end];
@@ -152,20 +158,20 @@ fn parse_part(input: &mut &[u8], classes: ClassLookup, role: Role, case_map: Cas
         if *marker == b':' {
             let case = Case::named(name);
             let (members, mapping) = match (role, case) {
-                (Role::Translation, Case::Lower) => (b"upper".as_slice(), Some(case_map)),
-                (Role::Translation, Case::Upper) => (b"lower".as_slice(), Some(case_map)),
+                (Role::Translation, Case::Lower) => (b"upper".as_slice(), case_map),
+                (Role::Translation, Case::Upper) => (b"lower".as_slice(), case_map),
                 _ => (name, None),
             };
             return Ok(Part::Class(classes(members).ok_or(Invalid)?, case, mapping));
         }
-        let byte = take_byte(&mut name)?;
+        let byte = take(&mut name)?;
         if !name.is_empty() {
             return Err(Invalid);
         }
         return Ok(Part::Equivalent(byte));
     }
     if let Some(mut body) = input.strip_prefix(b"[") {
-        if let Ok(byte) = take_byte(&mut body) {
+        if let Ok(byte) = take(&mut body) {
             if let Some(digits) = body.strip_prefix(b"*") {
                 if let Some(end) = digits.iter().position(|&byte| byte == b']') {
                     let count = repeat_count(&digits[..end])?;
@@ -175,10 +181,10 @@ fn parse_part(input: &mut &[u8], classes: ClassLookup, role: Role, case_map: Cas
             }
         }
     }
-    let start = take_byte(input)?;
+    let start = take(input)?;
     if let Some(rest) = input.strip_prefix(b"-").filter(|rest| !rest.is_empty()) {
         *input = rest;
-        let end = take_byte(input)?;
+        let end = take(input)?;
         if end < start {
             return Err(Invalid);
         }
@@ -196,6 +202,27 @@ fn repeat_count(digits: &[u8]) -> Result<usize, Invalid> {
         }
         value.checked_mul(base).and_then(|value| value.checked_add(digit)).ok_or(Invalid)
     })
+}
+
+fn take_byte_value(input: &mut &[u8]) -> Result<u32, Invalid> {
+    take_byte(input).map(u32::from)
+}
+
+pub(super) fn take_utf8(input: &mut &[u8]) -> Result<u32, Invalid> {
+    let mut buffer = [0; 4];
+    buffer[0] = take_byte(input)?;
+    let width = match buffer[0] {
+        0..=0x7f => return Ok(u32::from(buffer[0])),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Err(Invalid),
+    };
+    for byte in &mut buffer[1..width] {
+        *byte = take_byte(input)?;
+    }
+    let text = core::str::from_utf8(&buffer[..width]).map_err(|_| Invalid)?;
+    text.chars().next().map(u32::from).ok_or(Invalid)
 }
 
 fn take_byte(input: &mut &[u8]) -> Result<u8, Invalid> {

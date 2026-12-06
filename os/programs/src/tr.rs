@@ -1,6 +1,9 @@
 //! POSIX tr byte transformation tables and streaming state.
 
 mod operand;
+mod character_filter;
+
+pub use character_filter::CharacterFilter;
 
 use dcpu32_user::pattern::{ClassLookup, portable_class};
 use operand::{Array, Case, Role};
@@ -13,6 +16,16 @@ pub struct Options {
     pub complement: bool,
     pub delete: bool,
     pub squeeze: bool,
+}
+
+impl Options {
+    fn valid(self, second: bool) -> bool {
+        match (self.delete, self.squeeze) {
+            (true, false) => !second,
+            (true, true) | (false, false) => second,
+            (false, true) => true,
+        }
+    }
 }
 
 pub struct Translator {
@@ -34,10 +47,7 @@ impl Translator {
         case_map: fn(u8, bool) -> u8,
         complement_order: Option<&[u8]>,
     ) -> Result<Self, Invalid> {
-        if (options.delete && options.squeeze && second.is_none())
-            || (options.delete && !options.squeeze && second.is_some())
-            || (!options.delete && !options.squeeze && second.is_none())
-        {
+        if !options.valid(second.is_some()) {
             return Err(Invalid);
         }
 

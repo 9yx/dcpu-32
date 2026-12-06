@@ -9,10 +9,11 @@ mod collation;
 use dcpu32_programs::{
     io::{diagnostic, write_all},
     startup::Startup,
-    tr::{Options, Translator},
+    tr::{CharacterFilter, Options, Translator},
 };
 use dcpu32_user::{
-    EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, select_environment_ctype, tolower, toupper, WEOF}, read,
+    EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, locale_pattern_class, select_environment_ctype,
+                 tolower, toupper, WEOF}, read,
 };
 
 dcpu32_programs::entry!(run; allocator);
@@ -42,6 +43,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(first), second, None) = (args.next(), args.next(), args.next()) else {
         return usage();
     };
+    if __dcpu_mb_cur_max() > 1 && (options.delete || second.is_none())
+        && (!options.complement || character_complement)
+    {
+        let profile = collation::profile_from_environment(start).pattern_record();
+        let Ok(mut filter) = CharacterFilter::new(options, first, second, locale_pattern_class, profile) else {
+            return usage();
+        };
+        return stream(|bytes, end| filter.apply(bytes, end));
+    }
     let mut alphabet = [0; 256];
     let complement_order = if character_complement && __dcpu_mb_cur_max() == 1 {
         let mut length = 0;
@@ -67,10 +77,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let Ok(mut translator) = Translator::new_with_locale(options, first, second, locale_byte_class, case_map, complement_order) else {
         return usage();
     };
-    let mut block = [0; 4096];
+    stream(|bytes, _| (bytes.len(), translator.apply(bytes)))
+}
+
+fn stream(mut apply: impl FnMut(&mut [u8], bool) -> (usize, usize)) -> i32 {
+    const BLOCK: usize = 4096;
+    let mut block = [0; BLOCK + 3];
+    let mut pending = 0;
     loop {
-        let length = match read(0, &mut block) {
-            Ok(0) => return 0,
+        let length = match read(0, &mut block[pending..pending + BLOCK]) {
             Ok(length) => length,
             Err(EINTR) => continue,
             Err(_) => {
@@ -78,11 +93,17 @@ fn run(start: &Startup<'_>) -> i32 {
                 return 1;
             }
         };
-        let length = translator.apply(&mut block[..length]);
-        if write_all(1, &block[..length]).is_err() {
+        let end = pending + length;
+        let (consumed, used) = apply(&mut block[..end], length == 0);
+        if write_all(1, &block[..used]).is_err() {
             diagnostic(b"tr", b"", b"cannot write output");
             return 1;
         }
+        if length == 0 {
+            return 0;
+        }
+        pending = end - consumed;
+        block.copy_within(consumed..end, 0);
     }
 }
 

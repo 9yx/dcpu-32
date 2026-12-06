@@ -339,7 +339,7 @@ impl ByteClass {
         }
     }
 
-    pub(crate) fn contains_scalar(self, character: char) -> bool {
+    pub fn contains_scalar(self, character: char) -> bool {
         match self.0 {
             ByteClassKind::Portable(class) => u8::try_from(character as u32).is_ok_and(class),
             #[cfg(target_arch = "dcpu32")]

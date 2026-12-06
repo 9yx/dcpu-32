@@ -622,6 +622,14 @@ impl<'a> CollationRecord<'a> {
         self.compare(left.iter().map(wide_scalar), right.iter().map(wide_scalar))
     }
 
+    pub fn equivalent_characters(self, left: char, right: char) -> bool {
+        let (left, right) = (left as u32, right as u32);
+        if self.flags.is_empty() {
+            return self.identity_primary(left) == self.identity_primary(right);
+        }
+        self.rank(left, 0).eq(self.rank(right, 0))
+    }
+
     fn key<I: DoubleEndedIterator<Item = u32> + Clone, T: From<u8>>(
         self, input: I, output: &mut [MaybeUninit<T>],
     ) -> usize {
