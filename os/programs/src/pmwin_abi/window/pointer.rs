@@ -22,7 +22,11 @@ pub(in crate::pmwin_abi) extern "C" fn create(
 pub(in crate::pmwin_abi) extern "C" fn load(desktop: u32, module_fd: i32, id: u16) -> u32 {
     if !matches!(desktop, DESKTOP_WINDOW | HWND_DESKTOP) { return 0; }
     let Some(file) = read_resource_module(module_fd) else { return 0; };
-    let Some(resource) = PointerResource::from_module(&file, id) else { return 0; };
+    load_resource(desktop, &file, id)
+}
+
+pub(super) fn load_resource(desktop: u32, file: &[u8], id: u16) -> u32 {
+    let Some(resource) = PointerResource::from_module(file, id) else { return 0; };
     let size = dimensions(desktop, resource.pointer_size);
     resource.image(size).map_or(0, insert)
 }

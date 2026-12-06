@@ -80,6 +80,7 @@ struct WindowProcedure {
     dialog: Option<dialog::DialogState>,
     button: Option<button::State>,
     button_image: Option<button::Image>,
+    static_image: Option<static_control::Image>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -200,6 +201,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
             button: None,
             button_image: None,
+            static_image: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
@@ -230,6 +232,11 @@ fn forget_window_proc(hwnd: u32, submenus: &mut [u32]) {
         let entry = table.procedures.iter_mut()
             .find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd))
             .and_then(Option::take);
+        if let Some(handle) = entry.as_ref().and_then(|entry| entry.static_image.as_ref())
+            .and_then(static_control::Image::owned_pointer)
+        {
+            table.pointers.retain(|(id, _)| *id != handle);
+        }
         if let Some(items) = entry.and_then(|entry| entry.menu) {
             let children = items.iter().map(|item| item.submenu()).filter(|&window| window != 0);
             for (slot, child) in submenus.iter_mut().filter(|slot| **slot == 0).zip(children) {
@@ -1338,6 +1345,10 @@ fn create_named_window(
             if position.height == -1 { position.height = size.y; }
         }
     }
+    if name == b"#5" && !static_control::initialize_image(hwnd, create.style, module) {
+        release_window(thread, hwnd, false);
+        return 0;
+    }
     let Some(proc) = thread.window_proc(hwnd) else { return 0; };
     let mut adjusted = position;
     adjusted.flags = PLACEMENT_FLAGS | SWP_NOADJUST;
@@ -2238,13 +2249,17 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 
 pub(super) fn local_frame_message(id: u32) -> bool {
     use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE, WM_TRANSLATEACCEL};
-    matches!(id, WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE | WM_TRANSLATEACCEL)
+    matches!(id, WM_ADJUSTWINDOWPOS | WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE | WM_TRANSLATEACCEL)
+}
+
+pub(super) fn local_control_message(id: u32) -> bool {
+    menu::local_pointer_message(id) || static_control::local_pointer_message(id)
 }
 
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
-    if local_frame_message(message.id) || menu::local_pointer_message(message.id) { return 0; }
+    if local_frame_message(message.id) || local_control_message(message.id) { return 0; }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

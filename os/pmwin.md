@@ -118,6 +118,8 @@ The standard button procedure (WinButtonWndProc) handles BM_CLICK, check and hig
 
 WinStaticWndProc draws formatted text and mnemonics as well as group boxes, solid rectangles, frames and halftones. Geometric controls return HT_TRANSPARENT when queried with WM_HITTEST.
 
+Static image controls display NE bitmap and icon resources loaded by WinLoadDlg or system icons selected by resource number. SM_SETHANDLE and SM_QUERYHANDLE use synchronous process-local handles. WM_ADJUSTWINDOWPOS sizes the control to its image.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

@@ -1,23 +1,30 @@
-use dcpu32_gpi::Gpi;
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource}, Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::{
     ClassInfo, Paint, RectL, Thread, DB_INTERIOR, DT_BOTTOM, DT_CENTER, DT_ERASERECT,
     DT_EXTERNALLEADING, DT_HALFTONE, DT_MNEMONIC, DT_RIGHT, DT_VCENTER, DT_WORDBREAK,
-    WM_CHAR, WM_ENABLE, WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE,
+    PointerImage, WindowPos, HWND_DESKTOP, SWP_SIZE, WM_ADJUSTWINDOWPOS, WM_CHAR,
+    WM_ENABLE, WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE,
 };
 
-use super::{alloc::boxed::Box, begin_paint, dialog, end_paint, frame, invalidate_rect,
-    is_window_enabled, query_window_rect, query_window_ulong, with_title};
+use super::{alloc::boxed::Box, begin_paint, control_bitmap::{ControlBitmap, ResourceBitmap},
+    dialog, end_paint, frame, invalidate_rect, is_window_enabled, pointer,
+    query_window_rect, query_window_ulong, with_title, WINDOWS};
 use super::super::{draw_border, draw_text, fill_rect};
 
 const SS_TEXT: u32 = 1;
 const SS_GROUPBOX: u32 = 2;
+const SS_ICON: u32 = 3;
+const SS_BITMAP: u32 = 4;
 const SS_FGNDRECT: u32 = 5;
 const SS_HALFTONERECT: u32 = 6;
 const SS_BKGNDRECT: u32 = 7;
 const SS_FGNDFRAME: u32 = 8;
 const SS_HALFTONEFRAME: u32 = 9;
 const SS_BKGNDFRAME: u32 = 10;
+const SS_SYSICON: u32 = 11;
 
+const SM_SETHANDLE: u32 = 0x0100;
+const SM_QUERYHANDLE: u32 = 0x0101;
 const WM_HITTEST: u32 = 0x000c;
 const HT_TRANSPARENT: usize = usize::MAX;
 const DLGC_STATIC: usize = 0x0008;
@@ -30,11 +37,147 @@ pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0,
 
 fn kind(style: u32) -> u32 { style & 0x007f }
 
+pub(super) fn local_pointer_message(message: u32) -> bool {
+    matches!(message, SM_SETHANDLE | SM_QUERYHANDLE)
+}
+
+fn image_style(style: u32) -> bool {
+    matches!(kind(style), SS_ICON | SS_BITMAP | SS_SYSICON)
+}
+
+pub(super) enum Image {
+    ResourceBitmap(ResourceBitmap),
+    Bitmap(usize, ControlBitmap),
+    Icon(u32, Box<PointerImage>, bool),
+}
+
+impl Image {
+    fn handle(&self) -> usize {
+        match self {
+            Self::ResourceBitmap(bitmap) => bitmap.bitmap() as *const Bitmap<'_> as usize,
+            Self::Bitmap(handle, _) => *handle,
+            Self::Icon(handle, _, _) => *handle as usize,
+        }
+    }
+
+    pub(super) fn owned_pointer(&self) -> Option<u32> {
+        match self {
+            Self::Icon(handle, _, true) => Some(*handle),
+            _ => None,
+        }
+    }
+
+    fn size(&self) -> Option<Point> {
+        let info = match self {
+            Self::ResourceBitmap(bitmap) => bitmap.bitmap().parameters(),
+            Self::Bitmap(_, bitmap) => bitmap.info,
+            Self::Icon(_, icon, _) => {
+                let info = icon.bitmap()?.parameters();
+                return Some(Point::new(i32::from(info.width), i32::from(info.height) / 2));
+            }
+        };
+        Some(Point::new(i32::from(info.width), i32::from(info.height)))
+    }
+}
+
+fn with_image<T>(hwnd: u32, action: impl FnOnce(&Image) -> T) -> Option<T> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd)?;
+        entry.static_image.as_ref().map(action)
+    }).flatten()
+}
+
+fn install_image(hwnd: u32, image: Option<Image>) -> bool {
+    let resource = image.as_ref().and_then(Image::owned_pointer);
+    let installed = WINDOWS.with_table(|table| {
+        let Some(entry) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)
+        else { return false; };
+        let previous = core::mem::replace(&mut entry.static_image, image);
+        if let Some(handle) = previous.as_ref().and_then(Image::owned_pointer) {
+            table.pointers.retain(|(id, _)| *id != handle);
+        }
+        true
+    }).unwrap_or(false);
+    if !installed {
+        if let Some(handle) = resource { pointer::destroy(handle); }
+    }
+    installed
+}
+
+#[inline(never)]
+pub(super) fn initialize_image(hwnd: u32, style: u32, module: Option<&[u8]>) -> bool {
+    if !image_style(style) { return true; }
+    let Some(id) = with_title(hwnd, |text| {
+        let number = text.strip_prefix(b"#").filter(|s| s.iter().all(u8::is_ascii_digit))?;
+        core::str::from_utf8(number).ok()?.parse::<u16>().ok()
+    }) else { return false; };
+    let Some(id) = id else { return true; };
+    if kind(style) == SS_BITMAP {
+        let Some(bitmap) = module.and_then(|m| BitmapResource::from_module(m, id).ok().flatten())
+            .and_then(ControlBitmap::copy).and_then(ResourceBitmap::new)
+        else { return false; };
+        return install_image(hwnd, Some(Image::ResourceBitmap(bitmap)));
+    }
+    let owned = kind(style) == SS_ICON;
+    let handle = if owned {
+        module.map_or(0, |file| pointer::load_resource(HWND_DESKTOP, file, id))
+    } else {
+        i16::try_from(id).map_or(0, |id| pointer::query_system(HWND_DESKTOP, id, 0))
+    };
+    let Some(icon) = pointer::query(handle) else {
+        if owned { pointer::destroy(handle); }
+        return false;
+    };
+    install_image(hwnd, Some(Image::Icon(handle, Box::new(icon), owned)))
+}
+
+#[inline(never)]
+fn set_handle(thread: &Thread<'_>, hwnd: u32, style: u32, handle: usize) -> usize {
+    if with_image(hwnd, |image| {
+        image.handle() == handle && (matches!(image, Image::ResourceBitmap(_)) || image.owned_pointer().is_some())
+    }) == Some(true) {
+        invalidate_rect(thread, hwnd, None, 0);
+        return handle;
+    }
+    let image = if handle == 0 {
+        None
+    } else if kind(style) == SS_BITMAP {
+        let bitmap = handle as *const Bitmap<'_>;
+        if !bitmap.is_aligned() { return 0; }
+        // Only a synchronous native call may lend a GPI bitmap to the control.
+        let Some(snapshot) = ControlBitmap::from_bitmap(unsafe { &*bitmap }) else { return 0; };
+        Some(Image::Bitmap(handle, snapshot))
+    } else {
+        let Ok(handle) = u32::try_from(handle) else { return 0; };
+        let Some(icon) = pointer::query(handle) else { return 0; };
+        Some(Image::Icon(handle, Box::new(icon), false))
+    };
+    if !install_image(hwnd, image) { return 0; }
+    invalidate_rect(thread, hwnd, None, 0);
+    handle
+}
+
 pub(in crate::pmwin_abi) extern "C" fn procedure(
     thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
 ) -> usize {
     match message {
         WM_PAINT => paint(thread, hwnd),
+        SM_QUERYHANDLE if image_style(query_window_ulong(thread, hwnd, -2)) => {
+            with_image(hwnd, Image::handle).unwrap_or_default()
+        }
+        SM_SETHANDLE => {
+            let style = query_window_ulong(thread, hwnd, -2);
+            if image_style(style) { set_handle(thread, hwnd, style, first) } else { 0 }
+        }
+        WM_ADJUSTWINDOWPOS if image_style(query_window_ulong(thread, hwnd, -2)) => {
+            let Some(size) = with_image(hwnd, Image::size).flatten() else { return 0; };
+            // Window placement supplies a mutable SWP in the caller's address space.
+            let Some(position) = (unsafe { (first as *mut WindowPos).as_mut() }) else { return 0; };
+            if position.flags & SWP_SIZE == 0 { return 0; }
+            position.width = size.x;
+            position.height = size.y;
+            1
+        }
         WM_ENABLE => { invalidate_rect(thread, hwnd, None, 0); 0 }
         WM_HITTEST if matches!(kind(query_window_ulong(thread, hwnd, -2)),
             SS_GROUPBOX | SS_FGNDRECT..=SS_BKGNDFRAME) => HT_TRANSPARENT,
@@ -49,7 +192,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
 
 fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     let style = query_window_ulong(thread, hwnd, -2);
-    if !matches!(kind(style), 0 | SS_TEXT | SS_GROUPBOX | SS_FGNDRECT..=SS_BKGNDFRAME) {
+    if !matches!(kind(style), 0..=SS_SYSICON) {
         return frame::paint_control(thread, hwnd, Some(hwnd), false, false);
     }
     let mut bounds = RectL::EMPTY;
@@ -59,6 +202,10 @@ fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     if begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
     if let Some(ps) = paint.try_presentation_space() {
         match kind(style) {
+            SS_ICON | SS_BITMAP | SS_SYSICON => {
+                fill_rect(Some(ps), Some(&bounds), SYSCLR_WINDOW);
+                with_image(hwnd, |image| draw_image(ps, image));
+            }
             SS_GROUPBOX => {
                 with_title(hwnd, |text| group_box(thread, ps, bounds, text));
             }
@@ -89,6 +236,22 @@ fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     }
     end_paint(thread, &mut paint);
     0
+}
+
+fn draw_image(ps: &mut Gpi<'_>, image: &Image) {
+    let Some(size) = image.size() else { return; };
+    let bounds = Rect::new(0, 0, size.x, size.y);
+    match image {
+        Image::ResourceBitmap(bitmap) => {
+            let _ = ps.draw_device_bitmap(bitmap.bitmap(), bounds, bounds, None, false, false);
+        }
+        Image::Bitmap(_, bitmap) => {
+            if let Some(bitmap) = bitmap.view() {
+                let _ = ps.draw_device_bitmap(&bitmap, bounds, bounds, None, false, false);
+            }
+        }
+        Image::Icon(_, icon, _) => { icon.draw_in(ps, bounds, 0); }
+    }
 }
 
 fn text_lines(thread: &Thread<'_>, ps: &mut Gpi<'_>, mut bounds: RectL, mut text: &[u8], flags: u32) {

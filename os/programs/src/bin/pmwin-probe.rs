@@ -1181,6 +1181,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_dialog_construction(&entry, test, &mut thread, hab)?;
     check_static_controls(&entry, test, &mut thread, local)?;
+    check_static_images(&entry, test, &mut thread, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
@@ -1343,6 +1344,66 @@ fn check_static_controls(
 }
 
 #[inline(never)]
+fn check_static_images(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    owner: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::bitmap::{Bitmap, BitmapInfo};
+    use dcpu32_win_user::pmwin::SWP_SIZE;
+
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let system: extern "C" fn(u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
+    let create = |thread: &mut Thread<'_>, style: u32, id, x, text: &core::ffi::CStr| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_TOP,
+            owner, height: 12, width: 20, y: 80, x,
+            style: 0x8000_0000 | style, text: text.as_ptr().cast(),
+            class: 0xffff_0005usize as *const u8, parent: HWND_DESKTOP,
+        })
+    };
+    let window = create(thread, 4, 48, 90, c"");
+    let bitmap = Bitmap::new(BitmapInfo { width: 2, height: 1, bits: 1 }, &[], &[0x80, 0, 0, 0])
+        .map_err(|_| line!())?;
+    let handle = &bitmap as *const Bitmap<'_> as usize;
+    if window == 0 || send(thread, window, 0x101, 0, 0) != 0
+        || (api.post)(thread, window, 0x100, handle as u32, 0) != 0
+        || send(thread, window, 0x100, handle, 0) != handle
+        || send(thread, window, 0x101, 0, 0) != handle
+    {
+        return Err(line!());
+    }
+    let mut position = WindowPos::default();
+    if set(thread, &WindowPos { window, width: 15, height: 15, flags: SWP_SIZE, ..position }) != 1
+        || query(thread, window, Some(&mut position)) != 1
+        || (position.width, position.height) != (2, 1)
+    {
+        return Err(line!());
+    }
+    check_control_bitmap(entry, thread, window)?;
+    if send(thread, window, 0x100, 0, 0) != 0 || send(thread, window, 0x101, 0, 0) != 0
+        || destroy(thread, window) != 1
+    {
+        return Err(line!());
+    }
+
+    let icon = create(thread, 11, 49, 145, c"#1");
+    let handle = system(HWND_DESKTOP, 1, 0) as usize;
+    if icon == 0 || handle == 0 || send(thread, icon, 0x101, 0, 0) != handle
+        || query(thread, icon, Some(&mut position)) != 1
+        || position.width <= 0 || position.width != position.height
+        || destroy(thread, icon) != 1 || create(thread, 11, 49, 145, c"#32767") != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn check_buttons(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest,
     thread: &mut Thread<'_>, hab: u32,
@@ -1435,7 +1496,7 @@ fn check_buttons(
             control: core::ptr::from_ref(&data).cast(), presentation: core::ptr::null(),
         }) }
     };
-    check_button_bitmap(entry, thread, bitmap_window)?;
+    check_control_bitmap(entry, thread, bitmap_window)?;
     let notebook = create(thread, 43, 8, empty);
     check_button_autosize(entry, thread, send, help, notebook, bitmap_window)?;
     if destroy(thread, notebook) != 1 { return Err(line!()); }
@@ -1471,7 +1532,7 @@ fn check_button_autosize(
 }
 
 #[inline(never)]
-fn check_button_bitmap(
+fn check_control_bitmap(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, window: u32,
 ) -> Result<(), u32> {
     use dcpu32_gpi::device::CachedWindowPs;
@@ -3104,7 +3165,7 @@ fn check_dialog_navigation(
 fn check_dialog_construction(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hab: u32,
 ) -> Result<(), u32> {
-    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR, SEEK_SET};
     use dcpu32_win_user::pmwin::WM_COMMAND;
 
     type LoadDialog = extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u32;
@@ -3195,7 +3256,7 @@ fn check_dialog_construction(
         {
             return Err(line!());
         }
-        check_button_bitmap(entry, thread, find(thread, loaded, 14))?;
+        check_control_bitmap(entry, thread, find(thread, loaded, 14))?;
         let dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16 =
             unsafe { core::mem::transmute(entry(125, b"WINDLGBOX")?) };
         let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
@@ -3208,6 +3269,44 @@ fn check_dialog_construction(
         }
         if load(thread, HWND_DESKTOP, 0, None, fd, 201, 0) != 0
             || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) || destroy(thread, loaded) != 1
+        {
+            return Err(line!());
+        }
+        word(&mut module, 240, 5);
+        module[246..250].copy_from_slice(&0x8000_0004_u32.to_le_bytes());
+        word(&mut module, 254, 38);
+        if lseek(fd, 0, SEEK_SET) != Ok(0) { return Err(line!()); }
+        write_all(fd, &module).map_err(|_| line!())?;
+        let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
+        let bitmap = find(thread, loaded, 14);
+        if loaded == 0 || bitmap == 0 { return Err(line!()); }
+        let handle = send(thread, bitmap, 0x101, 0, 0) as *const dcpu32_gpi::bitmap::Bitmap<'_>;
+        let info = unsafe { handle.as_ref() }.ok_or(line!())?.parameters();
+        if (info.width, info.height) != (2, 1) || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) {
+            return Err(line!());
+        }
+        check_control_bitmap(entry, thread, bitmap)?;
+        if destroy(thread, loaded) != 1 { return Err(line!()); }
+        module[246..250].copy_from_slice(&0x8000_0003_u32.to_le_bytes());
+        word(&mut module, 148, 1);
+        let image = &mut module[320..];
+        image.fill(0);
+        image[..2].copy_from_slice(b"IC");
+        image[2] = 36;
+        image[10] = 28;
+        image[14..22].copy_from_slice(&[4, 0, 2, 0, 1, 0, 1, 0]);
+        image[25..28].fill(255);
+        image[28] = 0x80;
+        if lseek(fd, 0, SEEK_SET) != Ok(0) { return Err(line!()); }
+        write_all(fd, &module).map_err(|_| line!())?;
+        let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
+        if loaded == 0 { return Err(line!()); }
+        let icon = send(thread, find(thread, loaded, 14), 0x101, 0, 0) as u32;
+        let pointer_info: extern "C" fn(u32, Option<&mut dcpu32_win_user::pmwin::PointerImage>) -> u32 =
+            unsafe { core::mem::transmute(entry(90, b"WINQUERYPOINTERINFO")?) };
+        let mut output = dcpu32_win_user::pmwin::PointerImage::default();
+        if icon == 0 || pointer_info(icon, Some(&mut output)) != 1 || destroy(thread, loaded) != 1
+            || pointer_info(icon, Some(&mut output)) != 0
         {
             return Err(line!());
         }

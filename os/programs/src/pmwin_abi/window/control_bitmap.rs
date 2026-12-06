@@ -1,6 +1,28 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo, BitmapResource}, Rgb};
 
-use super::alloc::vec::Vec;
+use super::alloc::{boxed::Box, vec::Vec};
+
+pub(super) struct ResourceBitmap {
+    bitmap: Box<Bitmap<'static>>,
+    _storage: ControlBitmap,
+}
+
+impl ResourceBitmap {
+    pub(super) fn new(storage: ControlBitmap) -> Option<Self> {
+        // The vectors retain their allocations for the entire lifetime of the
+        // boxed handle. The slices never escape independently of the bitmap.
+        let (colors, pixels) = unsafe {
+            (core::slice::from_raw_parts(storage.colors.as_ptr(), storage.colors.len()),
+             core::slice::from_raw_parts(storage.pixels.as_ptr(), storage.pixels.len()))
+        };
+        let bitmap = Box::new(Bitmap::new(storage.info, colors, pixels).ok()?);
+        Some(Self { bitmap, _storage: storage })
+    }
+
+    pub(super) fn bitmap(&self) -> &Bitmap<'_> {
+        &self.bitmap
+    }
+}
 
 pub(super) struct ControlBitmap {
     pub(super) info: BitmapInfo,
