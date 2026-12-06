@@ -1,5 +1,7 @@
 use dcpu32_user::allocator::Buffer;
-use dcpu32_win_user::pmwin::{AccelTable, Message, Thread, WM_QUERYACCELTABLE, WM_SETACCELTABLE};
+use dcpu32_win_user::pmwin::{
+    AccelTable, Message, Thread, HWND_DESKTOP, WM_QUERYACCELTABLE, WM_SETACCELTABLE, WM_TRANSLATEACCEL,
+};
 
 use super::{queue_descriptor, read_resource_module, WINDOWS};
 
@@ -56,13 +58,32 @@ pub(in crate::pmwin_abi) extern "C" fn translate(
     u32::from(translate_message(handle, window, message))
 }
 
-fn translate_message(handle: u32, window: u32, message: &mut Message) -> bool {
+pub(super) fn translate_message(handle: u32, window: u32, message: &mut Message) -> bool {
     if handle == 0 { return false; }
     WINDOWS.with_table(|table| {
         table.accelerators.iter().find(|(id, _)| *id == handle)
             .and_then(|(_, bytes)| AccelTable::parse(bytes))
             .is_some_and(|table| table.translate(window, message))
     }).unwrap_or(false)
+}
+
+pub(in crate::pmwin_abi) fn translate_input(thread: &mut Thread<'_>, message: &mut Message) {
+    let target = message.window;
+    if translate_at_window(thread, target, message) { return; }
+    let active = super::query_active_window(thread, HWND_DESKTOP, 0);
+    let destination = if thread.window_proc(active).is_some() { active } else { target };
+    if destination != target && translate_at_window(thread, destination, message) { return; }
+    translate_message(thread.queue_accelerator(), destination, message);
+}
+
+fn translate_at_window(thread: &mut Thread<'_>, window: u32, message: &mut Message) -> bool {
+    let Some(proc) = thread.window_proc(window) else { return false; };
+    let mut candidate = *message;
+    if proc(thread, window, WM_TRANSLATEACCEL, core::ptr::from_mut(&mut candidate) as usize, 0) == 0 {
+        return false;
+    }
+    *message = candidate;
+    true
 }
 
 pub(in crate::pmwin_abi) extern "C" fn set_table(

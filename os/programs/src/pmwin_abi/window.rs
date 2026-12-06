@@ -2112,8 +2112,8 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 }
 
 pub(super) fn local_frame_message(id: u32) -> bool {
-    use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE};
-    matches!(id, WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE)
+    use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE, WM_TRANSLATEACCEL};
+    matches!(id, WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE | WM_TRANSLATEACCEL)
 }
 
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

@@ -66,6 +66,8 @@ WinCreateAccelTable 创建进程拥有的 ACCELTABLE 副本，并保留代码页
 
 窗口句柄为零时，WinSetAccelTable 将表绑定到当前队列，否则向指定框架发送 WM_SETACCELTABLE。WinQueryAccelTable 读取该绑定。显式调用 WinTranslateAccel 会将匹配的 WM_CHAR 消息原地转换为 WM_COMMAND、WM_SYSCOMMAND 或 WM_HELP，并保留时间戳和坐标。
 
+WinGetMsg 和 WinPeekMsg 在接收进程中通过 WM_TRANSLATEACCEL 转换硬件键盘输入。焦点窗口可以首先处理消息，随后使用活动框架和队列表。图形 9P 服务按 PMWIN 的请求提供输入来源。应用程序投递的 WM_CHAR 消息保留原始内容。查看而不移除消息时，原始事件仍留在队列中。
+
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。

@@ -7,6 +7,10 @@ pub const SEND_PATH: &[u8] = b"/dev/pmsend";
 pub const CLIPBOARD_PATH: &[u8] = b"/dev/pmclipboard";
 pub const PEEK: u32 = 0;
 pub const GET: u32 = 1;
+/// Opt in to the hardware-key tag on the returned message ID.
+pub const PEEK_WITH_SOURCE: u32 = 1 << 31;
+pub const GET_WITH_SOURCE: u32 = PEEK_WITH_SOURCE | GET;
+pub const HARDWARE_KEY: u32 = 1 << 31;
 pub const WAIT: u32 = 2;
 pub const DESTROY: u32 = 3;
 pub const CREATE_WINDOW: u32 = 4;
@@ -414,6 +418,7 @@ struct Selection {
     last: u16,
     op: u32,
     window: u32,
+    include_source: bool,
 }
 
 impl Selection {
@@ -1099,10 +1104,13 @@ impl Queues {
                 self.close(handle);
                 return Ok(bytes.len());
             }
-            if !matches!(second, PEEK | GET | WAIT | SENT_ONLY) {
-                return Err(EINVAL);
-            }
-            queue.selection = Some(Selection { first: first as u16, last: (first >> 16) as u16, op: second, window });
+            let (op, include_source) = match second {
+                PEEK_WITH_SOURCE => (PEEK, true),
+                GET_WITH_SOURCE => (GET, true),
+                PEEK | GET | WAIT | SENT_ONLY => (second, false),
+                _ => return Err(EINVAL),
+            };
+            queue.selection = Some(Selection { first: first as u16, last: (first >> 16) as u16, op, window, include_source });
         }
         self.queues[slot] = Some(queue);
         Ok(bytes.len())
@@ -1277,7 +1285,11 @@ impl Queues {
         }
         let index = matched.ok_or(EAGAIN)?;
         let record = self.messages[index].ok_or(EBADF)?;
-        record.message.write(out);
+        let mut message = record.message;
+        if selection.include_source && record.source == QS_KEY {
+            message.id |= HARDWARE_KEY;
+        }
+        message.write(out);
         if selection.op == GET {
             record.update_logical_key(&mut self.key_states[slot]);
             self.messages.copy_within(index + 1..self.len, index);
@@ -1330,13 +1342,19 @@ mod tests {
         let mut message = [0; MESSAGE_BYTES];
         queues.request(queue, &select(0, 0, PEEK), 0).unwrap();
         assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(message).id, u32::from(WM_CHAR));
+        queues.request(queue, &select(0, 0, PEEK_WITH_SOURCE), 0).unwrap();
+        assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(message).id, u32::from(WM_CHAR) | HARDWARE_KEY);
         assert_eq!(queues.logical_key_state(queue, 32), Ok(0x18));
-        queues.request(queue, &select(0, 0, GET), 0).unwrap();
-        for expected in [0x8019, 0x8019, 0x19, 0x19] {
+        queues.request(queue, &select(0, 0, GET_WITH_SOURCE), 0).unwrap();
+        for (expected, source) in [(0x8019, HARDWARE_KEY), (0x8019, HARDWARE_KEY), (0x19, HARDWARE_KEY), (0x19, 0)] {
             assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+            assert_eq!(Message::from_bytes(message).id, u32::from(WM_CHAR) | source);
             assert_eq!(queues.logical_key_state(queue, 32), Ok(expected));
         }
         assert_eq!(queues.read(queue, &mut message, 0, [0; 2], |_, _| true), Ok(MESSAGE_BYTES));
+        assert_eq!(Message::from_bytes(message).id, 0x71);
         assert_eq!(queues.logical_key_state(queue, 1), Ok(0x8001));
         queues.close(queue);
         let next = bound(&mut queues, 1, 3, 8);

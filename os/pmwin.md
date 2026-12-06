@@ -64,6 +64,8 @@ WinCreateAccelTable makes a process-owned copy of an ACCELTABLE record, includin
 
 WinSetAccelTable binds a table to the current queue for a zero window handle, or sends WM_SETACCELTABLE to the specified frame. WinQueryAccelTable reads the binding. WinTranslateAccel explicitly converts a matching WM_CHAR message to WM_COMMAND, WM_SYSCOMMAND or WM_HELP in place and preserves its timestamp and coordinates.
 
+WinGetMsg and WinPeekMsg translate hardware keyboard input through WM_TRANSLATEACCEL in the receiving process. The focus window can handle the message first, followed by the active frame and then the queue table. The graphics 9P service supplies the keyboard origin when PMWIN requests it. Application-posted WM_CHAR messages retain their original contents. A peek without removal leaves the original event queued.
+
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.
 
 WinCalcFrameRect sends WM_CALCFRAMERECT to the target window procedure to convert a frame rectangle to a client rectangle or back. Between message queues, the graphics 9P service copies the rectangle into the receiver and returns any edits even when the procedure returns FALSE.

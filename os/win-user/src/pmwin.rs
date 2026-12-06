@@ -33,6 +33,7 @@ pub const WM_SYSCOMMAND: u32 = 0x0021;
 pub const WM_HELP: u32 = 0x0022;
 pub const WM_SETACCELTABLE: u32 = 0x0049;
 pub const WM_QUERYACCELTABLE: u32 = 0x004a;
+pub const WM_TRANSLATEACCEL: u32 = 0x004b;
 pub const WM_CHAR: u32 = 0x007a;
 pub const KEY_STATE_BYTES: usize = 256;
 pub const CURSOR_SOLID: u32 = 0;

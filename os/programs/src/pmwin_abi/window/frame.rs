@@ -63,6 +63,15 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             0
         }
         dcpu32_win_user::pmwin::WM_QUERYACCELTABLE => super::accelerator::frame_table(hwnd) as usize,
+        dcpu32_win_user::pmwin::WM_TRANSLATEACCEL if first != 0 => {
+            let message = unsafe { &mut *(first as *mut dcpu32_win_user::pmwin::Message) };
+            usize::from(super::accelerator::translate_message(super::accelerator::frame_table(hwnd), hwnd, message))
+        }
+        dcpu32_win_user::pmwin::WM_COMMAND => {
+            let client = window_from_id(thread, hwnd, FID_CLIENT);
+            if client == 0 { return 0; }
+            super::super::send_window(thread, client, message as u16, first, second)
+        }
         WM_FOCUSCHANGE => {
             super::frame_focus_change(thread, hwnd, first, second as u32);
             0

@@ -14,19 +14,24 @@ pub(crate) struct PhysicalKeyboard {
     locks: u8,
     scans_down: [u32; 4],
     new_presses: [u32; 4],
+    lone_scan: Option<u8>,
 }
 
 impl PhysicalKeyboard {
     pub(crate) const fn new() -> Self {
-        Self { held: 0, locks: 0, scans_down: [0; 4], new_presses: [0; 4] }
+        Self { held: 0, locks: 0, scans_down: [0; 4], new_presses: [0; 4], lone_scan: None }
     }
 
-    pub(crate) fn update(&mut self, virtual_key: u32, scan: u32) -> bool {
+    pub(crate) fn update(&mut self, virtual_key: u32, scan: u32) -> (bool, bool) {
         let code = (scan & 0x7f) as usize;
         let word = &mut self.scans_down[code / 32];
         let mask = 1 << (code % 32);
         let was_down = *word & mask != 0;
         let released = scan & 0x80 != 0;
+        let lone = released && was_down && self.lone_scan == Some(code as u8);
+        if released == was_down {
+            self.lone_scan = (!released).then_some(code as u8);
+        }
         if released {
             *word &= !mask;
         } else {
@@ -41,7 +46,7 @@ impl PhysicalKeyboard {
             0x91 => 0x10,
             0x90 => 0x20,
             0x14 => 0x40,
-            _ => return was_down,
+            _ => return (was_down, lone),
         };
         if released {
             self.held &= !bit;
@@ -49,7 +54,7 @@ impl PhysicalKeyboard {
             self.locks ^= bit & 0x70 & !self.held;
             self.held |= bit;
         }
-        was_down
+        (was_down, lone)
     }
 
     pub(crate) fn take_scan_state(&mut self, scan: usize) -> u16 {
@@ -144,7 +149,7 @@ impl SessionKey {
     }
 }
 
-pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was_down: bool) -> (u32, u32) {
+pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was_down: bool, lone: bool) -> (u32, u32) {
     const KC_CHAR: u16 = 1;
     const KC_VIRTUALKEY: u16 = 2;
     const KC_SCANCODE: u16 = 4;
@@ -153,6 +158,7 @@ pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was
     const KC_ALT: u16 = 32;
     const KC_KEYUP: u16 = 64;
     const KC_PREVDOWN: u16 = 128;
+    const KC_LONEKEY: u16 = 256;
 
     let shift = modifiers & KC_SHIFT != 0;
     let virtual_key = match key {
@@ -171,7 +177,8 @@ pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was
         0x91 => 0x1c,
         _ => 0,
     };
-    let character = if modifiers & (KC_CTRL | KC_ALT) != 0 {
+    let modified = modifiers & (KC_CTRL | KC_ALT) != 0;
+    let character = if modified && virtual_key != 0 {
         0
     } else {
         match key {
@@ -187,10 +194,11 @@ pub(crate) fn pm_key_params(key: u32, scan: u32, modifiers: u16, caps: bool, was
         }
     };
     let flags = modifiers | KC_SCANCODE
-        | u16::from(character != 0) * KC_CHAR
+        | u16::from(character != 0 && !modified) * KC_CHAR
         | u16::from(virtual_key != 0) * KC_VIRTUALKEY
         | u16::from(scan & 0x80 != 0) * KC_KEYUP
-        | u16::from(was_down) * KC_PREVDOWN;
+        | u16::from(was_down) * KC_PREVDOWN
+        | u16::from(lone) * KC_LONEKEY;
     ((scan & 0x7f) << 24 | 1 << 16 | u32::from(flags), virtual_key << 16 | u32::from(character))
 }
 

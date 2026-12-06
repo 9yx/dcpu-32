@@ -5,6 +5,7 @@ const CHAR: u16 = 1;
 const VIRTUAL_KEY: u16 = 2;
 const SCAN_CODE: u16 = 4;
 const MODIFIERS: u16 = 0x0038;
+const CONTROL_OR_ALT: u16 = 0x0030;
 const KEY_UP: u16 = 0x0040;
 const LONE_KEY: u16 = 0x0100;
 const AF_LONE_KEY: u16 = 0x0040;
@@ -44,7 +45,9 @@ impl<'a> AccelTable<'a> {
                 continue;
             }
             let value = match flags & (CHAR | VIRTUAL_KEY | SCAN_CODE) {
-                CHAR if input & CHAR != 0 => message.param2 as u16,
+                CHAR if input & CHAR != 0 || (input & CONTROL_OR_ALT != 0 && message.param2 as u16 != 0) => {
+                    message.param2 as u16
+                }
                 VIRTUAL_KEY if input & VIRTUAL_KEY != 0 => (message.param2 >> 16) as u16,
                 SCAN_CODE if input & SCAN_CODE != 0 => (message.param1 >> 24) as u16,
                 _ => continue,

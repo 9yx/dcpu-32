@@ -405,9 +405,12 @@ fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: 
         }
     }
     let wire = wire::Message::from_bytes(bytes);
-    let message = Message { window: wire.window, id: wire.id, param1: wire.first, param2: wire.second,
+    let mut message = Message { window: wire.window, id: wire.id & !wire::HARDWARE_KEY, param1: wire.first, param2: wire.second,
         time: wire.time, x: wire.x, y: wire.y };
     thread.record_message(message);
+    if wire.id & wire::HARDWARE_KEY != 0 {
+        window::accelerator::translate_input(thread, &mut message);
+    }
     Some(message)
 }
 
@@ -416,7 +419,7 @@ extern "C" fn peek(
     window: u32, first: u16, last: u16, flags: u32,
 ) -> u32 {
     let Some(output) = output else { return 0 };
-    let op = if flags & PM_REMOVE != 0 { wire::GET } else { wire::PEEK };
+    let op = if flags & PM_REMOVE != 0 { wire::GET_WITH_SOURCE } else { wire::PEEK_WITH_SOURCE };
     let Some(message) = receive(thread, anchor, window, first, last, op, false) else { return 0 };
     *output = message;
     1
@@ -426,7 +429,7 @@ extern "C" fn get(
     thread: &mut Thread<'_>, anchor: u32, output: Option<&mut Message>, window: u32, first: u16, last: u16,
 ) -> u32 {
     let Some(output) = output else { return 0; };
-    let Some(message) = receive(thread, anchor, window, first, last, wire::GET, true) else { return 0; };
+    let Some(message) = receive(thread, anchor, window, first, last, wire::GET_WITH_SOURCE, true) else { return 0; };
     *output = message;
     u32::from(message.id != WM_QUIT)
 }

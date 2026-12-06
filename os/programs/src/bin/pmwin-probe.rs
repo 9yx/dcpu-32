@@ -25,6 +25,8 @@ type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usiz
 type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
 static REJECTED_WINDOW: AtomicU32 = AtomicU32::new(0);
+static ACCEL_TEST_CLIENT: AtomicU32 = AtomicU32::new(0);
+static ACCEL_COMMAND: AtomicU32 = AtomicU32::new(0);
 static DIALOG_NUMBER_OUTPUT: AtomicU32 = AtomicU32::new(0);
 const DIALOG_NUMBER_OUTPUTS: &[&[u8]] = &[b"", b"-32768", b"65535", b"0", b"-1"];
 static DIALOG_NUMBER_INPUT: AtomicU32 = AtomicU32::new(0);
@@ -73,6 +75,21 @@ extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32,
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
+        dcpu32_win_user::pmwin::WM_TRANSLATEACCEL if hwnd == ACCEL_TEST_CLIENT.load(Relaxed) && first != 0 => {
+            let key = unsafe { &mut *(first as *mut Message) };
+            if key.param2 as u16 == u16::from(b'z') && key.param1 & 0x0040 == 0 {
+                key.id = dcpu32_win_user::pmwin::WM_COMMAND;
+                key.param1 = 0x401;
+                key.param2 = 3;
+                1
+            } else {
+                0
+            }
+        }
+        dcpu32_win_user::pmwin::WM_COMMAND if hwnd == ACCEL_TEST_CLIENT.load(Relaxed) => {
+            ACCEL_COMMAND.store(first as u32, Relaxed);
+            1
+        }
         dcpu32_win_user::pmwin::WM_CALCFRAMERECT if first != 0 => {
             let rect = unsafe { &mut *(first as *mut RectL) };
             rect.left += 7;
@@ -117,6 +134,10 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             };
             ENABLE_TRACE.store((ENABLE_TRACE.load(Relaxed) << 4) | marker, Release);
             0
+        }
+        WM_FOCUSCHANGE if hwnd == ACCEL_TEST_CLIENT.load(Relaxed) => {
+            let default: WindowProc = unsafe { core::mem::transmute(DEFAULT_FOCUS_PROC.load(Relaxed)) };
+            default(thread, hwnd, message, first, second)
         }
         WM_FOCUSCHANGE => {
             let address = FOCUS_QUERY.load(Acquire);
@@ -1398,6 +1419,7 @@ fn check_standard_window(
     check_frame_max_position(entry, thread, frame, client)?;
     check_frame_state_changes(entry, thread, hab, frame)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
+    check_queued_accelerators(entry, api, thread, hab, frame, client)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1782,6 +1804,93 @@ fn check_accel_translation(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_queued_accelerators(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    anchor: u32, frame: u32, client: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{WM_CHAR, WM_COMMAND};
+    let create: unsafe extern "C" fn(&Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(103, b"WINCREATEACCELTABLE")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(104, b"WINDESTROYACCELTABLE")?) };
+    let set_table: extern "C" fn(&mut Thread<'_>, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(106, b"WINSETACCELTABLE")?) };
+    let set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let query_focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let activate: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(79, b"WINSETACTIVEWINDOW")?) };
+    let query_active: QueryFocus = unsafe { core::mem::transmute(entry(80, b"WINQUERYACTIVEWINDOW")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    DEFAULT_FOCUS_PROC.store(entry(178, b"WINDEFWINDOWPROC")? as usize, Relaxed);
+
+    let frame_data = [1u16, 437, 1, 0x78, 0x301];
+    let queue_data = [3u16, 437, 1, 0x78, 0x201, 0x11, 0x79, 0x202, 0x41, 0x78, 0x203];
+    let frame_table = unsafe { create(thread, anchor, frame_data.as_ptr().cast()) };
+    let queue_table = unsafe { create(thread, anchor, queue_data.as_ptr().cast()) };
+    let old_focus = query_focus(thread, HWND_DESKTOP, 0);
+    ACCEL_TEST_CLIENT.store(client, Relaxed);
+    ACCEL_COMMAND.store(0, Relaxed);
+    if frame_table == 0 || queue_table == 0 || set_table(thread, anchor, frame_table, frame) != 1
+        || set_table(thread, anchor, queue_table, 0) != 1
+        || activate(thread, HWND_DESKTOP, frame) != 1
+        || set_focus(thread, HWND_DESKTOP, client) != 1 || query_focus(thread, HWND_DESKTOP, 0) != client
+        || query_active(thread, HWND_DESKTOP, 0) != frame
+    {
+        return Err(line!());
+    }
+
+    let key_id = WM_CHAR as u16;
+    let mut message = Message::default();
+    if (api.post)(thread, client, key_id, 0x2d01_0005, 0x78) != 1
+        || (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1, message.param2) != (client, WM_CHAR, 0x2d01_0005, 0x78)
+    {
+        return Err(line!());
+    }
+
+    write_all(1, b"native PMWIN accelerator x\n").map_err(|_| line!())?;
+    let mut preview = Message::default();
+    loop {
+        if (api.peek)(thread, anchor, Some(&mut preview), client, key_id, key_id, 0) != 0 { break; }
+        dcpu32_user::process::sched_yield().map_err(|_| line!())?;
+    }
+    if (preview.window, preview.id, preview.param1, preview.param2) != (frame, WM_COMMAND, 0x301, 3)
+        || (api.peek)(thread, anchor, Some(&mut message), client, key_id, key_id, 0) != 1 || message != preview
+        || (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1 || message != preview
+        || dispatch(thread, anchor, Some(&message)) != 1 || ACCEL_COMMAND.load(Relaxed) != 0x301
+        || (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1, message.param2) != (frame, WM_COMMAND, 0x203, 3)
+    {
+        return Err(line!());
+    }
+
+    write_all(1, b"native PMWIN accelerator y\n").map_err(|_| line!())?;
+    if (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1, message.param2) != (frame, WM_COMMAND, 0x202, 3)
+        || (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1 & 0x51, message.param2) != (client, WM_CHAR, 0x50, 0x79)
+    {
+        return Err(line!());
+    }
+
+    write_all(1, b"native PMWIN accelerator z\n").map_err(|_| line!())?;
+    if (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1, message.param2) != (client, WM_COMMAND, 0x401, 3)
+        || (api.get)(thread, anchor, Some(&mut message), client, key_id, key_id) != 1
+        || (message.window, message.id, message.param1 & 0x40) != (client, WM_CHAR, 0x40)
+        || set_table(thread, anchor, 0, frame) != 1 || set_table(thread, anchor, 0, 0) != 1
+        || destroy(frame_table) != 1 || destroy(queue_table) != 1
+        || set_focus(thread, HWND_DESKTOP, old_focus) != 1
+    {
+        return Err(line!());
+    }
+    ACCEL_TEST_CLIENT.store(0, Relaxed);
     Ok(())
 }
 

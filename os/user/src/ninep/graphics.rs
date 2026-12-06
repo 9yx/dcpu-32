@@ -561,7 +561,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             return Err(EINVAL);
         }
         let previous_flags = self.physical_keyboard.bios_flags();
-        let previous_key_down = physical.then(|| self.physical_keyboard.update(virtual_key, scan));
+        let previous_key = physical.then(|| self.physical_keyboard.update(virtual_key, scan));
         if self.display.graphics_mode() {
             if physical {
                 match virtual_key {
@@ -571,7 +571,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
             }
             let modal = self.windows.pm_system_modal();
-            if let Some(was_down) = previous_key_down {
+            if let Some((was_down, lone)) = previous_key {
                 let focus = self.windows.pm_focus();
                 let target = modal.map(|root| {
                     if self.windows.pm_in_subtree(root, focus)
@@ -591,7 +591,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         let bios = self.physical_keyboard.bios_flags();
                         let mods = self.pm_input_modifiers()
                             | (modifiers as u16 & 1) << 3 | (modifiers as u16 & 2) << 3;
-                        let (first, second) = pm_key_params(virtual_key, scan, mods, bios & 0x40 != 0, was_down);
+                        let (first, second) = pm_key_params(virtual_key, scan, mods, bios & 0x40 != 0, was_down, lone);
                         self.post_pm_input(window, pm_queue::WM_CHAR, first, second, time_us)?;
                     }
                     return Ok(());
@@ -606,7 +606,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             {
                 let time_us = (self.message_clock)()?;
                 let mut key = SessionKey { process, window, virtual_key, scan, modifiers, time_us };
-                if let Some(was_down) = previous_key_down {
+                if let Some((was_down, _)) = previous_key {
                     key = key.with_hardware_context(previous_flags, was_down);
                 }
                 self.push_device_input(SessionInput::Key(key), physical)?;
@@ -2437,7 +2437,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         }
                         return Ok(record.len());
                     }
-                    pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT => {
+                    pm_queue::PEEK | pm_queue::GET | pm_queue::WAIT | pm_queue::PEEK_WITH_SOURCE | pm_queue::GET_WITH_SOURCE => {
                         if window != 0 && self.windows.pm_queue(window) != Some(queue) {
                             return Err(ENOENT);
                         }

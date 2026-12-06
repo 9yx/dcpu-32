@@ -16,6 +16,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut child_painted = false;
     let mut pressed = false;
     let mut released = false;
+    let mut accelerator_keys = 0;
     let mut cursor_samples = Vec::new();
     let mut pointer_samples = Vec::new();
     let mut flash_initial = None;
@@ -34,6 +35,17 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert!(pressed);
             assert!(machine.bus.receive_key(b'A', 0x9e, 0));
             released = true;
+        }
+        if let Some((marker, key, scan, modifiers)) = [
+            (&b"native PMWIN accelerator x\n"[..], b'X', 0x2d, 0),
+            (&b"native PMWIN accelerator y\n"[..], b'Y', 0x15, 2),
+            (&b"native PMWIN accelerator z\n"[..], b'Z', 0x2c, 0),
+        ].get(accelerator_keys).copied() {
+            if output.windows(marker.len()).any(|line| line == marker) {
+                assert!(machine.bus.receive_key(key, scan, modifiers));
+                assert!(machine.bus.receive_key(key, scan | 0x80, modifiers));
+                accelerator_keys += 1;
+            }
         }
         let surface = b"native PMWIN surface visible\n";
         if !painted && output.windows(surface.len()).any(|line| line == surface) {
@@ -106,6 +118,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
         }
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
+            assert_eq!(accelerator_keys, 3);
             assert_eq!(cursor_samples.len(), 3);
             let [hidden, shown, moved, custom, restored] = pointer_samples.as_slice() else {
                 panic!("expected five desktop pointer samples");
