@@ -1338,6 +1338,7 @@ impl Kernel {
                 self.priority_ceiling.clear(slot);
                 self.delete_task_timers(slot);
                 self.retire_task(slot);
+                self.reset_exec_thread_clock(slot);
                 self.tasks[slot].frame = Context::launch(image.root, image.pc, image.sp, image.start_block);
                 self.tasks[slot].executed = true;
                 self.tasks[slot].command = image.command;
@@ -5331,6 +5332,42 @@ mod tests {
         let mut retired = std::vec::Vec::new();
         k.release_retired(|address| retired.push(address));
         assert_eq!(retired, [root]);
+    }
+
+    #[test]
+    fn exec_resets_only_the_initial_thread_clock_after_the_final_broker_charge() {
+        use dcpu32_os_abi::{CPU_CLOCK_THREAD, PROCESS_CPU_CLOCK};
+
+        for success in [false, true] {
+            let mut k = boot();
+            let pid = k.tasks[CLIENT].pid;
+            k.current = CLIENT;
+            k.account_dispatch(100);
+            k.account_trap(170, true);
+            run(&mut k, CLIENT, 1, SERVER_PID, [88; 4]);
+            k.account_kernel(170, 180);
+            run(&mut k, SERVER, 2, 0, [0; 4]);
+            exec(&mut k, pid, |_| Ok(NEW_IMAGE));
+            assert_eq!(k.tasks[CLIENT].thread_cpu_us, 80);
+            assert_eq!(k.tasks[CLIENT].cpu_times.total_us(), 80);
+
+            k.current = SERVER;
+            k.account_dispatch(180);
+            k.account_trap(190, true);
+            run(&mut k, SERVER, 3, pid, [if success { 0 } else { EINVAL }, 0, 0, 0]);
+            k.account_kernel(190, 195);
+            assert_eq!(k.tasks[CLIENT].frame.root == NEW_IMAGE.root, success);
+            run(&mut k, CLIENT, PROCESS_CPU_CLOCK, 0, [CPU_CLOCK_THREAD, 0, 0, 0]);
+            assert_eq!(k.tasks[CLIENT].frame.payload()[..2], [if success { 0 } else { 95 }, 0]);
+            run(&mut k, CLIENT, PROCESS_CPU_CLOCK, 0, [0; 4]);
+            assert_eq!(k.tasks[CLIENT].frame.payload()[..2], [95, 0]);
+
+            k.current = CLIENT;
+            k.account_dispatch(195);
+            k.account_trap(198, false);
+            run(&mut k, CLIENT, PROCESS_CPU_CLOCK, 0, [CPU_CLOCK_THREAD, 0, 0, 0]);
+            assert_eq!(k.tasks[CLIENT].frame.payload()[..2], [if success { 3 } else { 98 }, 0]);
+        }
     }
 
     #[test]

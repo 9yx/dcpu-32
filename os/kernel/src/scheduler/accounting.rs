@@ -46,7 +46,7 @@ struct CpuLimit {
 #[derive(Clone, Copy)]
 pub(super) enum SystemCharge {
     UserSlice(usize),
-    Process { leader: usize, thread: usize, sporadic_user_us: Option<u32> },
+    Process { leader: usize, thread: usize, charge_thread_clock: bool, sporadic_user_us: Option<u32> },
     ReapedChildOf(usize),
 }
 
@@ -84,6 +84,7 @@ impl Kernel {
             Some(SystemCharge::Process {
                 leader: bill,
                 thread,
+                charge_thread_clock: true,
                 sporadic_user_us: defer_sporadic.then_some(user_us),
             })
         } else if times.limit.soft != RLIM_INFINITY || self.timers.has_cpu_deadlines(bill) {
@@ -105,14 +106,25 @@ impl Kernel {
         }
     }
 
+    pub(super) fn reset_exec_thread_clock(&mut self, slot: usize) {
+        self.tasks[slot].thread_cpu_us = 0;
+        // The reply trap still belongs to the old image. Its process CPU
+        // time and any active scheduling budget must still be charged.
+        if let Some(SystemCharge::Process { thread, charge_thread_clock, .. }) = &mut self.system_charge {
+            if *thread == slot {
+                *charge_thread_clock = false;
+            }
+        }
+    }
+
     pub fn account_kernel(&mut self, entered: u32, now: u64) {
         let Some(charge) = self.system_charge.take() else {
             return;
         };
         let elapsed = u64::from((now as u32).wrapping_sub(entered));
-        let sporadic = if let SystemCharge::Process { thread, sporadic_user_us, .. } = charge {
+        let sporadic = if let SystemCharge::Process { thread, charge_thread_clock, sporadic_user_us, .. } = charge {
             let task = &mut self.tasks[thread];
-            if task.thread_alive() {
+            if charge_thread_clock && task.thread_alive() {
                 task.thread_cpu_us = task.thread_cpu_us.saturating_add(elapsed);
             }
             sporadic_user_us.map(|user_us| (thread, u64::from(user_us) + elapsed))
