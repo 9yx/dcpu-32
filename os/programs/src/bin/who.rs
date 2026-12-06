@@ -19,6 +19,9 @@ use dcpu32_user::{
 
 dcpu32_programs::entry!(run);
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 const USERS: u16 = 1 << USER_PROCESS;
 const CLOCK_TIMES: u16 = (1 << OLD_TIME) | (1 << NEW_TIME);
 const ALL: u16 = USERS | (1 << BOOT_TIME) | (1 << DEAD_PROCESS) | (1 << INIT_PROCESS)

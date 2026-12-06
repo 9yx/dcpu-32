@@ -6,6 +6,9 @@ use dcpu32_user::{fchmod, fstat, isatty};
 
 dcpu32_programs::entry!(run);
 
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
 const MESSAGE_WRITE: u32 = 0o022;
 
 fn run(start: &Startup<'_>) -> i32 {
