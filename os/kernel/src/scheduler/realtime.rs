@@ -1,5 +1,5 @@
 //! POSIX realtime run order and priority inheritance for synchronous IPC.
-use super::{backend_slots, Kernel, SERVER, State, A};
+use super::{backend_slots, Kernel, SERVER, SERVER_PID, State, A};
 use super::sporadic::SporadicBudget;
 use dcpu32_os_abi::process::{SporadicParams, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC};
 
@@ -96,12 +96,13 @@ impl Scheduling {
 pub(super) struct RealtimeQueue {
     tasks: u32,
     sporadic: u32,
+    broker_admission: Option<usize>,
     head: i64,
     tail: i64,
 }
 
 impl RealtimeQueue {
-    pub const EMPTY: Self = Self { tasks: 0, sporadic: 0, head: 0, tail: 0 };
+    pub const EMPTY: Self = Self { tasks: 0, sporadic: 0, broker_admission: None, head: 0, tail: 0 };
 }
 
 type Rank = (u8, core::cmp::Reverse<i64>);
@@ -206,9 +207,31 @@ impl Kernel {
         earliest
     }
 
+    fn queued_for_broker(&self, slot: usize) -> bool {
+        let task = &self.tasks[slot];
+        !task.stopped && task.state == State::Sending && task.frame.call_target() == SERVER_PID
+            && self.pending[..self.pending_count].contains(&slot)
+    }
+
+    // Admission conveys a scheduling budget only. Reply ownership is
+    // established by deliver() when the broker accepts the request.
+    pub(super) fn sporadic_admission(&self) -> Option<usize> {
+        self.realtime_queue.broker_admission.filter(|&slot| {
+            self.reply_owner[SERVER].is_none() && self.queued_for_broker(slot)
+        })
+    }
+
+    pub(super) fn service_cpu_client(&self, executor: usize) -> Option<usize> {
+        self.service_client(executor).or_else(|| {
+            if executor == SERVER { self.sporadic_admission() } else { None }
+        })
+    }
+
     fn sporadic_execution_ready(&self, slot: usize) -> bool {
         let task = &self.tasks[slot];
         task.runnable()
+            || (self.reply_owner[SERVER].is_none() && self.tasks[SERVER].runnable()
+                && self.queued_for_broker(slot))
             || (!task.stopped && task.state == State::AwaitingReply
                 && backend_slots(self.services).chain([SERVER]).any(|executor| {
                     self.tasks[executor].runnable() && self.service_client(executor) == Some(slot)
@@ -297,6 +320,7 @@ impl Kernel {
     }
 
     pub(super) fn realtime_next(&mut self) -> Option<usize> {
+        self.realtime_queue.broker_admission = None;
         if self.has_sporadic() {
             self.refresh_sporadic();
         }
@@ -308,6 +332,7 @@ impl Kernel {
         remaining |= boosted;
         let mut best = ((0, core::cmp::Reverse(0)), None);
         let mut service_rank = (0, core::cmp::Reverse(0));
+        let mut admission = None;
         let active_client = self.reply_owner[SERVER];
         let active_sporadic = active_client.is_some_and(|slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC);
         while remaining != 0 {
@@ -340,7 +365,13 @@ impl Kernel {
                 let different_reservation = active_client.is_some()
                     && (active_sporadic || task.scheduling.policy == SCHED_SPORADIC);
                 if !task.stopped && (active_client == Some(slot) || (waiting && !different_reservation)) {
-                    service_rank = service_rank.max(self.rank(slot, inherited[slot]));
+                    let queued_sporadic = active_client.is_none() && task.scheduling.policy == SCHED_SPORADIC
+                        && self.queued_for_broker(slot);
+                    let rank = self.rank(slot, inherited[slot]);
+                    if rank > service_rank && (!queued_sporadic || self.tasks[SERVER].runnable()) {
+                        service_rank = rank;
+                        admission = queued_sporadic.then_some(slot);
+                    }
                 }
                 if task.scheduling.sporadic.is_none() || !self.sporadic_execution_ready(slot) {
                     self.tasks[slot].scheduling.order = 0;
@@ -348,6 +379,10 @@ impl Kernel {
             }
         }
         if service_rank > best.0 {
+            if let Some(slot) = admission {
+                self.realtime_queue.broker_admission = Some(slot);
+                return Some(SERVER);
+            }
             // Complete the active transaction before entering the next receive.
             // A backend receives the same rank while serving the POSIX endpoint.
             for slot in backend_slots(self.services).chain([SERVER]) {
@@ -527,6 +562,61 @@ mod tests {
         kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
         kernel.account_kernel(entered, u64::from(finished));
         kernel.account_dispatch(finished);
+    }
+
+    #[test]
+    fn queued_sporadic_client_pays_for_admission_and_is_received_first() {
+        use dcpu32_os_abi::CLOCK_MONOTONIC_US;
+
+        let mut kernel = sporadic_syscall_kernel();
+        let earlier = 4;
+        kernel.tasks[earlier].frame.regs[A] = SERVER_PID;
+        kernel.call(SERVER, earlier);
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [1, 2, 3, 4], 102, 103);
+        assert_eq!(kernel.current, SERVER);
+        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.service_client(SERVER), None);
+        assert_eq!(kernel.sporadic_admission(), Some(CLIENT));
+        assert_eq!(kernel.dispatch_quantum(), 12);
+
+        account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 105, 107);
+        assert_eq!(kernel.dispatch_quantum(), 8);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 7);
+        assert_eq!(kernel.tasks[earlier].thread_cpu_us, 0);
+
+        account_ipc_trap(&mut kernel, 2, 0, [0; 4], 110, 112);
+        assert_eq!(kernel.reply_owner[SERVER], Some(CLIENT));
+        assert_eq!(kernel.sporadic_admission(), None);
+        assert_eq!(kernel.pending[..kernel.pending_count], [earlier]);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [1, 2, 3, 4]);
+        assert_eq!(kernel.dispatch_quantum(), 3);
+    }
+
+    #[test]
+    fn admission_stops_at_budget_exhaustion_and_is_revoked_when_the_call_is_removed() {
+        let mut kernel = sporadic_syscall_kernel();
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        assert_eq!(kernel.current, SERVER);
+        kernel.account_trap(115, false);
+        kernel.sample_clock(115);
+        kernel.rotate();
+        assert_eq!(kernel.tasks[CLIENT].scheduling.assigned_priority(), 2);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.sporadic_admission(), None);
+        assert_eq!(kernel.current, 3);
+        assert_eq!(kernel.timer_delay(), 25);
+
+        kernel.sample_clock(140);
+        kernel.rotate();
+        assert_eq!(kernel.current, SERVER);
+        assert_eq!(kernel.sporadic_admission(), Some(CLIENT));
+        assert_eq!(kernel.dispatch_quantum(), 15);
+        kernel.remove_pending(0);
+        assert_eq!(kernel.sporadic_admission(), None);
+        assert_eq!(kernel.service_cpu_client(SERVER), None);
+        assert_eq!(kernel.reply_owner[SERVER], None);
+        kernel.rotate();
+        assert_eq!(kernel.current, 3);
     }
 
     #[test]

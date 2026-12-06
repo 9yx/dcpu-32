@@ -1230,7 +1230,10 @@ impl Kernel {
         let caller = if realtime_due || (posix_deadline_due && self.event_deadline_first) {
             None
         } else {
-            self.pending[..self.pending_count].iter().position(|&caller| self.tasks[caller].frame.call_target() == pid)
+            let pending = &self.pending[..self.pending_count];
+            let admission = if server == SERVER { self.sporadic_admission() } else { None };
+            admission.and_then(|slot| pending.iter().position(|&caller| caller == slot))
+                .or_else(|| pending.iter().position(|&caller| self.tasks[caller].frame.call_target() == pid))
         };
         if let Some(index) = caller {
             let caller = self.pending[index];

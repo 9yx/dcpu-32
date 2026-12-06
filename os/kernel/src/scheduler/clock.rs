@@ -158,7 +158,7 @@ impl Kernel {
         let task = &self.tasks[self.current];
         let limit = task.scheduling.dispatch_limit(task.nice);
         let limit = if self.has_sporadic() {
-            self.service_client(self.current).map_or(limit, |client| {
+            self.service_cpu_client(self.current).map_or(limit, |client| {
                 self.tasks[client].scheduling.limit_to_sporadic_budget(limit)
             })
         } else {

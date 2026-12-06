@@ -65,7 +65,7 @@ impl Kernel {
     pub fn account_trap(&mut self, now: u32, syscall: bool) {
         let running = self.current;
         // POSIX and its backend can both serve the same client.
-        let client = self.service_client(running);
+        let client = self.service_cpu_client(running);
         let thread = client.unwrap_or(running);
         let bill = self.tasks[thread].leader_slot();
         let user_us = now.wrapping_sub(self.dispatched_at);
