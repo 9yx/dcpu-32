@@ -69,6 +69,13 @@ cases = [
     (b"LC_COLLATE=ru_RU.UTF-8 ls /names | cat", "е\u0308ж\nёж\nжук\n".encode(), 0),
     (b"LC_ALL=C LC_COLLATE=ru_RU.UTF-8 ls /names | cat", "е\u0308ж\nжук\nёж\n".encode(), 0),
     (b"LC_COLLATE=ru_RU.UTF-8 ls -Sr /names | cat", "жук\nёж\nе\u0308ж\n".encode(), 0),
+    (b"LC_CTYPE=C.UTF-8 ls -q /unicode-quirks", b"e?x\nx?y\n", 0),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 ls -q /unicode-quirks", b"e??x\nx?y\n", 0),
+    (b"LC_CTYPE=C.UTF-8 ls /wide", "a\nb\u0301\nc\n界\n".encode(), 0),
+    (b"LC_CTYPE=C.UTF-8 COLUMNS=6 ls -C /wide", "a   c\nb\u0301   界\n".encode(), 0),
+    (b"LC_CTYPE=C.UTF-8 COLUMNS=6 ls -x /wide", "a   b\u0301\nc   界\n".encode(), 0),
+    (b"LC_CTYPE=C.UTF-8 COLUMNS=6 ls -m /wide | cat", "a, b\u0301, \nc, 界\n".encode(), 0),
+    (b"LC_CTYPE=C.UTF-8 ls /unicode-quirks | cat", b"e\xc2\x85x\nx\xffy\n", 0),
 ]
 
 with TemporaryDirectory() as directory:
@@ -89,6 +96,12 @@ with TemporaryDirectory() as directory:
         add(archive, "blocks/two", 0o644, data=bytes(1025))
         add(archive, "quirks", 0o755)
         add(archive, "quirks/a\x01b", 0o644, data=b"")
+        add(archive, "unicode-quirks", 0o755)
+        add(archive, "unicode-quirks/e\u0085x", 0o644, data=b"")
+        add(archive, "unicode-quirks/x\udcffy", 0o644, data=b"")
+        add(archive, "wide", 0o755)
+        for name in ("a", "b\u0301", "c", "界"):
+            add(archive, "wide/" + name, 0o644, data=b"")
         add(archive, "names", 0o755)
         add(archive, "names/ёж", 0o644, data=b"")
         add(archive, "names/жук", 0o644, data=b"")

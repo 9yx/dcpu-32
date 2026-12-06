@@ -22,6 +22,38 @@ impl Layout {
 }
 
 #[derive(Clone, Copy)]
+pub struct NameCharacter {
+    pub bytes: usize,
+    /// A column count for a printable character, including a zero-width mark.
+    pub columns: Option<usize>,
+}
+
+impl NameCharacter {
+    pub const UNDECODED: Self = Self { bytes: 1, columns: None };
+}
+
+pub type NameDecoder<'a> = dyn Fn(&[u8]) -> Option<NameCharacter> + 'a;
+
+pub fn display_name(name: &[u8], quote: bool, decode: &NameDecoder<'_>, mut emit: impl FnMut(&[u8])) -> usize {
+    let mut width = 0usize;
+    let mut offset = 0;
+    let mut copied = 0;
+    while offset < name.len() {
+        let character = decode(&name[offset..]).unwrap_or(NameCharacter::UNDECODED);
+        let next = offset + character.bytes;
+        if quote && character.columns.is_none() {
+            emit(&name[copied..offset]);
+            emit(b"?");
+            copied = next;
+        }
+        width = width.saturating_add(character.columns.unwrap_or(1));
+        offset = next;
+    }
+    emit(&name[copied..]);
+    width
+}
+
+#[derive(Clone, Copy)]
 pub struct Grid {
     count: usize,
     columns: usize,
@@ -32,7 +64,7 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(count: usize, longest: usize, width: usize, across: bool) -> Self {
-        let stride = longest + 2;
+        let stride = longest.saturating_add(2);
         let columns = count.max(1).min((width.saturating_add(2) / stride).max(1));
         Self { count, columns, rows: count.div_ceil(columns), stride, across }
     }
@@ -176,6 +208,7 @@ mod tests {
         assert!(across.row(1).eq([3, 4]));
         assert_eq!(Grid::new(4, 20, 1, true).rows, 4);
         assert_eq!(Grid::new(0, 0, 80, false).rows, 0);
+        assert_eq!(Grid::new(2, usize::MAX, usize::MAX, true).rows, 2);
     }
 
     #[test]

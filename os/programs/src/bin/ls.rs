@@ -5,18 +5,21 @@ extern crate alloc;
 
 #[path = "common/collation.rs"]
 mod collation;
+#[path = "common/display.rs"]
+mod display;
 
 use alloc::{string::String, vec::Vec};
 use core::cmp::Ordering;
 use dcpu32_programs::{
     accounts, calendar_format,
     io::{diagnostic, number, write_all},
-    listing::{block_units, permissions, Grid, Hidden, Layout, Mark, Sort, Timestamp},
+    listing::{block_units, display_name, permissions, Grid, Hidden, Layout, Mark, NameCharacter, NameDecoder, Sort, Timestamp},
     startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
     readlinkat, stat, tcgetwinsize,
+    ffi::wcwidth,
     stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
@@ -145,11 +148,18 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     options.quote |= isatty(1).unwrap_or(false);
     let width = if options.layout.uses_width() { output_width(start) } else { 0 };
+    let decode = (options.quote || options.layout.uses_width()).then(|| {
+        display::decode_from_environment(|value, bytes| NameCharacter {
+            bytes,
+            columns: usize::try_from(wcwidth(value as i32)).ok(),
+        }, NameCharacter::UNDECODED)
+    });
     let now = if options.long() { clock_gettime(CLOCK_REALTIME).map_or(0, |time| time.tv_sec) } else { 0 };
     let collate = (!matches!(options.sort, Sort::DirectoryOrder)).then(|| collation::from_environment(start));
     let mut listing = Listing {
         options,
         collate,
+        decode_name: decode.as_ref().map(|decode| decode as &NameDecoder<'_>),
         timezone: start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or(b"UTC0"),
         width,
         now,
@@ -178,6 +188,7 @@ fn output_width(start: &Startup<'_>) -> usize {
 struct Listing<'a, C> {
     options: Options,
     collate: Option<C>,
+    decode_name: Option<&'a NameDecoder<'a>>,
     timezone: &'a [u8],
     width: usize,
     now: i64,
@@ -360,25 +371,32 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
                 let grid = Grid::new(entries.len(), longest, self.width, self.options.layout == Layout::Across);
                 for row in 0..grid.rows {
                     self.line.clear();
+                    let mut columns = 0;
                     for (column, index) in grid.row(row).enumerate() {
-                        self.line.resize(column * grid.stride, b' ');
-                        self.append_entry(fd, &entries[index])?;
+                        let start = column * grid.stride;
+                        let padding = start.saturating_sub(columns);
+                        self.line.try_reserve(padding).map_err(|_| ENOMEM)?;
+                        self.line.resize(self.line.len() + padding, b' ');
+                        columns = start.saturating_add(self.append_entry(fd, &entries[index])?);
                     }
                     self.finish_line()?;
                 }
             }
             Layout::Commas => {
                 self.line.clear();
+                let mut columns = 0usize;
                 for (index, entry) in entries.iter().enumerate() {
                     if !self.line.is_empty() {
                         self.line.extend_from_slice(b", ");
+                        columns = columns.saturating_add(2);
                         let suffix = 2 * usize::from(index + 1 < entries.len());
-                        if self.line.len() + self.short_width(entry) + suffix > self.width {
+                        if columns.saturating_add(self.short_width(entry)).saturating_add(suffix) > self.width {
                             self.finish_line()?;
                             self.line.clear();
+                            columns = 0;
                         }
                     }
-                    self.append_entry(fd, entry)?;
+                    columns = columns.saturating_add(self.append_entry(fd, entry)?);
                 }
                 if !entries.is_empty() {
                     self.finish_line()?;
@@ -391,7 +409,11 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
     fn short_width(&self, entry: &Entry) -> usize {
         let inode = self.options.inode.then(|| number(entry.info.st_ino, &mut [0; 20]).len() + 1);
         let blocks = self.options.blocks.then(|| number(self.blocks(entry), &mut [0; 20]).len() + 1);
-        entry.name.len() + usize::from(self.mark(entry).is_some()) + inode.unwrap_or(0) + blocks.unwrap_or(0)
+        let width = self.decode_name.map_or(entry.name.len(), |decode| {
+            display_name(&entry.name, self.options.quote, decode, |_| ())
+        });
+        let extra = usize::from(self.mark(entry).is_some()) + inode.unwrap_or(0) + blocks.unwrap_or(0);
+        width.saturating_add(extra)
     }
 
     fn blocks(&self, entry: &Entry) -> u64 {
@@ -403,8 +425,9 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
             .filter(|&mark| mark != b'/' || !entry.name.ends_with(b"/"))
     }
 
-    fn append_entry(&mut self, fd: i32, entry: &Entry) -> Result<(), u32> {
+    fn append_entry(&mut self, fd: i32, entry: &Entry) -> Result<usize, u32> {
         let info = &entry.info;
+        let start = self.line.len();
         if self.options.inode {
             self.push_number(info.st_ino);
         }
@@ -435,9 +458,11 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
             self.line.extend_from_slice(date.as_bytes());
             self.line.push(b' ');
         }
-        self.push_name(&entry.name);
+        let prefix = self.line.len() - start;
+        let mut width = prefix.saturating_add(self.push_name(&entry.name));
         if let Some(mark) = self.mark(entry) {
             self.line.push(mark);
+            width = width.saturating_add(1);
         }
         if self.options.long() && info.st_mode & S_IFMT == S_IFLNK {
             let mut target = [0u8; PATH_MAX];
@@ -446,7 +471,7 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
                 Err(_) => self.error(&entry.name, b"cannot read symbolic link"),
             }
         }
-        Ok(())
+        Ok(width)
     }
 
     fn finish_line(&mut self) -> Result<(), u32> {
@@ -454,10 +479,13 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
         self.output()
     }
 
-    fn push_name(&mut self, name: &[u8]) {
-        self.line.extend(name.iter().map(|&byte| {
-            if self.options.quote && !(byte == b' ' || byte.is_ascii_graphic()) { b'?' } else { byte }
-        }));
+    fn push_name(&mut self, name: &[u8]) -> usize {
+        if let Some(decode) = self.decode_name {
+            display_name(name, self.options.quote, decode, |bytes| self.line.extend_from_slice(bytes))
+        } else {
+            self.line.extend_from_slice(name);
+            name.len()
+        }
     }
 
     fn push_number(&mut self, value: u64) {
