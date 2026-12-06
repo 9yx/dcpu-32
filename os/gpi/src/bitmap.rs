@@ -459,6 +459,38 @@ pub struct BitmapInfo {
     pub bits: u16,
 }
 
+/// Borrowed raster and BGR palette from a single OS/2 1.x BM resource.
+pub struct BitmapResource<'a> {
+    pub info: BitmapInfo,
+    pub colors: &'a [[u8; 3]],
+    pub pixels: &'a [u8],
+}
+
+impl<'a> BitmapResource<'a> {
+    pub fn parse(bytes: &'a [u8]) -> GpiResult<Self> {
+        let invalid = GpiError::INVALID_PARAMETER;
+        let header = bytes.get(..14).filter(|header| header.starts_with(b"BM")).ok_or(invalid)?;
+        let size = u32::from_le_bytes(header[2..6].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(header[10..14].try_into().unwrap()) as usize;
+        let (metadata, pixels) = bytes.get(14..size).and_then(|body| {
+            body.split_at_checked(offset.checked_sub(14)?)
+        }).ok_or(invalid)?;
+        let (info, length) = if metadata.starts_with(&12u32.to_le_bytes()) {
+            (BitmapInfo::parse(metadata)?, 12)
+        } else {
+            // Early OS/2 resource compilers omitted cbFix.
+            let fields = metadata.get(..8).ok_or(invalid)?;
+            let mut modern = [0; 12];
+            modern[..4].copy_from_slice(&12u32.to_le_bytes());
+            modern[4..].copy_from_slice(fields);
+            (BitmapInfo::parse(&modern)?, 8)
+        };
+        let palette = metadata.get(length..length + info.colors() * 3).ok_or(invalid)?;
+        let pixels = pixels.get(..info.byte_len()?).ok_or(invalid)?;
+        Ok(Self { info, colors: palette.as_chunks::<3>().0, pixels })
+    }
+}
+
 impl BitmapInfo {
     pub fn parse(bytes: &[u8]) -> GpiResult<Self> {
         let h = bytes.get(..12).ok_or(GpiError::INVALID_PARAMETER)?;
@@ -1018,8 +1050,33 @@ impl crate::DeviceContext<'_> {
 }
 
 #[cfg(test)]
-mod clipboard_bitmap_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn reads_single_plane_os2_bitmap_resource_headers() {
+        let fields = [8, 0, 1, 0, 1, 0, 1, 0];
+        for header_size in [8, 12] {
+            let mut resource = [0; 36];
+            let pixels = 14 + header_size + 6;
+            resource[..2].copy_from_slice(b"BM");
+            resource[2..6].copy_from_slice(&((pixels + 4) as u32).to_le_bytes());
+            resource[10..14].copy_from_slice(&(pixels as u32).to_le_bytes());
+            if header_size == 12 {
+                resource[14..18].copy_from_slice(&12u32.to_le_bytes());
+            }
+            resource[pixels - 14..pixels - 6].copy_from_slice(&fields);
+            resource[pixels - 3..pixels].copy_from_slice(&[21, 43, 65]);
+            resource[pixels] = 0x80;
+            let bitmap = BitmapResource::parse(&resource).unwrap();
+            assert_eq!(bitmap.info, BitmapInfo { width: 8, height: 1, bits: 1 });
+            assert_eq!(bitmap.colors, &[[0, 0, 0], [21, 43, 65]]);
+            assert_eq!(bitmap.pixels, &[0x80, 0, 0, 0]);
+            assert!(BitmapResource::parse(&resource[..pixels + 3]).is_err());
+            resource[10] -= 1;
+            assert!(BitmapResource::parse(&resource).is_err());
+        }
+    }
 
     #[test]
     fn bitmap_clipboard_transfer_preserves_palette_dimensions_and_pels() {

@@ -1,11 +1,12 @@
 use core::{ffi::CStr, ptr, slice};
 
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo, BitmapResource}, Rgb};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, MenuItemInfo, MenuTemplate, Thread, HWND_OBJECT, HWND_TOP,
     MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
     MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
     MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
-    MM_STARTMENUMODE, OBJECT_WINDOW, QW_OWNER, QW_PARENT, FID_SYSMENU, WM_CHAR, WM_DESTROY,
+    MM_STARTMENUMODE, MIS_BITMAP, OBJECT_WINDOW, QW_OWNER, QW_PARENT, FID_SYSMENU, WM_CHAR, WM_DESTROY,
     WM_DRAWITEM, WM_MEASUREITEM, WM_PAINT, WM_SETFOCUS,
 };
 
@@ -29,8 +30,31 @@ mod owner_draw;
 pub(super) struct Item {
     info: MenuItemInfo,
     text: Vec<u8>,
+    bitmap: Option<MenuBitmap>,
     owner_size: Option<dcpu32_win_user::Point>,
     painted_attributes: Option<u16>,
+}
+
+struct MenuBitmap {
+    info: BitmapInfo,
+    colors: Vec<Rgb>,
+    pixels: Vec<u8>,
+}
+
+impl MenuBitmap {
+    fn copy(resource: BitmapResource<'_>) -> Option<Self> {
+        let mut colors = Vec::new();
+        let mut pixels = Vec::new();
+        colors.try_reserve_exact(resource.colors.len()).ok()?;
+        pixels.try_reserve_exact(resource.pixels.len()).ok()?;
+        colors.extend(resource.colors.iter().map(|&[blue, green, red]| Rgb::new(red, green, blue)));
+        pixels.extend_from_slice(resource.pixels);
+        Some(Self { info: resource.info, colors, pixels })
+    }
+
+    fn view(&self) -> Option<Bitmap<'_>> {
+        Bitmap::new(self.info, &self.colors, &self.pixels).ok()
+    }
 }
 
 impl Item {
@@ -58,7 +82,7 @@ pub(in crate::pmwin_abi) unsafe extern "C" fn create(
     }
     let bytes = unsafe { slice::from_raw_parts(template, size) };
     let Ok(template) = MenuTemplate::parse(bytes) else { return 0; };
-    action_bar(thread, parent, template, 0)
+    action_bar(thread, parent, template, None, 0)
 }
 
 pub(in crate::pmwin_abi) extern "C" fn load(thread: &mut Thread<'_>, parent: u32, fd: i32, id: u16) -> u32 {
@@ -68,15 +92,15 @@ pub(in crate::pmwin_abi) extern "C" fn load(thread: &mut Thread<'_>, parent: u32
 pub(super) fn load_with_id(thread: &mut Thread<'_>, parent: u32, fd: i32, id: u16, window_id: u16) -> u32 {
     let Some(module) = read_resource_module(fd) else { return 0; };
     let Ok(Some(template)) = MenuTemplate::from_module(&module, id) else { return 0; };
-    action_bar(thread, parent, template, window_id)
+    action_bar(thread, parent, template, Some(&module), window_id)
 }
 
-fn action_bar(thread: &mut Thread<'_>, parent: u32, template: MenuTemplate<'_>, id: u16) -> u32 {
+fn action_bar(thread: &mut Thread<'_>, parent: u32, template: MenuTemplate<'_>, module: Option<&[u8]>, id: u16) -> u32 {
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     if thread.window_proc(parent).is_none() || !thread.window_child_allowed(parent) {
         return 0;
     }
-    let Some(hwnd) = instantiate(thread, queue, parent, parent, template, id) else { return 0; };
+    let Some(hwnd) = instantiate(thread, queue, parent, parent, template, module, id) else { return 0; };
     if show_window(thread, hwnd, 1) == 0 {
         destroy_window(thread, hwnd);
         return 0;
@@ -85,14 +109,24 @@ fn action_bar(thread: &mut Thread<'_>, parent: u32, template: MenuTemplate<'_>, 
 }
 
 fn instantiate(
-    thread: &mut Thread<'_>, queue: i32, parent: u32, owner: u32, template: MenuTemplate<'_>, id: u16,
+    thread: &mut Thread<'_>, queue: i32, parent: u32, owner: u32, template: MenuTemplate<'_>,
+    module: Option<&[u8]>, id: u16,
 ) -> Option<u32> {
     let mut records = Vec::new();
     records.try_reserve_exact(template.items().len()).ok()?;
     for (position, item) in template.items().enumerate() {
         let mut text = Vec::new();
-        text.try_reserve_exact(item.text.len()).ok()?;
-        text.extend_from_slice(item.text);
+        let mut bitmap = None;
+        if item.flags & MIS_BITMAP != 0 {
+            if let Some(module) = module {
+                if let Some(bytes) = item.bitmap(module).ok()? {
+                    bitmap = Some(MenuBitmap::copy(BitmapResource::parse(bytes).ok()?)?);
+                }
+            }
+        } else {
+            text.try_reserve_exact(item.text.len()).ok()?;
+            text.extend_from_slice(item.text);
+        }
         records.push(Item {
             info: MenuItemInfo {
                 position: position as i16,
@@ -102,6 +136,7 @@ fn instantiate(
                 ..MenuItemInfo::default()
             },
             text,
+            bitmap,
             owner_size: None,
             painted_attributes: None,
         });
@@ -129,7 +164,7 @@ fn instantiate(
     }
     for (index, item) in template.items().enumerate() {
         let Some(submenu) = item.submenu else { continue; };
-        let Some(child) = instantiate(thread, queue, HWND_OBJECT, hwnd, submenu, 0) else {
+        let Some(child) = instantiate(thread, queue, HWND_OBJECT, hwnd, submenu, module, 0) else {
             destroy_window(thread, hwnd);
             return None;
         };
@@ -301,7 +336,7 @@ fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> us
     }).flatten() else { return MID_ERROR; };
     let Some(previous_owner) = attach(thread, hwnd, info.submenu) else { return MID_ERROR; };
     if edit_menu(hwnd, |items| {
-        items.insert(index, Item { info, text, owner_size: None, painted_attributes: None });
+        items.insert(index, Item { info, text, bitmap: None, owner_size: None, painted_attributes: None });
         renumber(items, index);
     }).is_none() {
         if info.submenu != 0 { set_owner(thread, info.submenu, previous_owner); }
@@ -353,6 +388,9 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
     };
     info.position = old.position;
     if edit_menu(menu, |items| {
+        if info.style & MIS_BITMAP == 0 || info.handle != old.handle {
+            items[index].bitmap = None;
+        }
         items[index].info = info;
         items[index].owner_size = None;
         items[index].painted_attributes = None;
@@ -379,6 +417,9 @@ fn update(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second
                 item.info.attributes = (item.info.attributes & !mask) | (value & mask);
             }
             MM_SETITEMHANDLE => {
+                if item.info.handle != second as u32 {
+                    item.bitmap = None;
+                }
                 item.info.handle = second as u32;
                 item.owner_size = None;
             }

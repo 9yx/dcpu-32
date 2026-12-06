@@ -6,6 +6,7 @@ use super::RectL;
 const RT_MENU: u16 = 3;
 const HEADER_BYTES: usize = 10;
 const ITEM_BYTES: usize = 4;
+pub const MIS_BITMAP: u16 = 0x0002;
 const MIS_SEPARATOR: u16 = 0x0004;
 const MIS_SUBMENU: u16 = 0x0010;
 
@@ -72,6 +73,22 @@ pub struct MenuItem<'a> {
     pub submenu: Option<MenuTemplate<'a>>,
 }
 
+impl<'a> MenuItem<'a> {
+    pub fn bitmap(self, module: &'a [u8]) -> Result<Option<&'a [u8]>, InvalidResource> {
+        if self.flags & MIS_BITMAP == 0 { return Ok(None); }
+        let id = match self.text {
+            [0xff, low, high] => Some(u16::from_le_bytes([*low, *high])),
+            [b'#', digits @ ..] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) =>
+                core::str::from_utf8(digits).ok().and_then(|text| text.parse().ok()),
+            _ => None,
+        };
+        match id {
+            Some(id) => os2::resource(module, 2, id),
+            None => Ok(None),
+        }
+    }
+}
+
 impl<'a> MenuTemplate<'a> {
     pub fn from_module(module: &'a [u8], id: u16) -> Result<Option<Self>, InvalidResource> {
         os2::resource(module, RT_MENU, id)?.map(Self::parse).transpose()
@@ -134,7 +151,12 @@ fn item_prefix(bytes: &[u8]) -> Result<(MenuItem<'_>, &[u8]), InvalidResource> {
     let mut tail = &bytes[ITEM_BYTES..];
     let mut text = &tail[..0];
     if flags & MIS_SEPARATOR == 0 {
-        let end = tail.iter().position(|&byte| byte == 0).ok_or(InvalidResource)?;
+        let end = if flags & MIS_BITMAP != 0 && tail.starts_with(&[0xff]) {
+            if tail.get(3) != Some(&0) { return Err(InvalidResource); }
+            3
+        } else {
+            tail.iter().position(|&byte| byte == 0).ok_or(InvalidResource)?
+        };
         text = &tail[..end];
         tail = &tail[end + 1..];
     }

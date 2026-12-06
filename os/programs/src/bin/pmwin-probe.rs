@@ -1502,23 +1502,33 @@ fn check_menu_construction(
         return Err(line!());
     }
 
-    let mut module = [0; 199];
+    let mut module = [0; 410];
     module[..2].copy_from_slice(b"MZ");
     module[60] = 64;
     module[64..66].copy_from_slice(b"NE");
-    for (offset, value) in [(92, 1u16), (98, 64), (100, 72), (102, 76), (114, 4), (116, 1),
-        (128, 10), (130, 39), (136, 3), (138, 200)]
+    for (offset, value) in [(92, 3u16), (98, 64), (100, 88), (102, 100), (114, 4), (116, 3),
+        (128, 11), (130, 39), (136, 14), (138, 18), (144, 16), (146, 154),
+        (152, 3), (154, 200), (156, 3), (158, 201), (160, 2), (162, 1)]
     {
         module[offset..offset+2].copy_from_slice(&value.to_le_bytes());
     }
     module[118] = 1;
-    module[160..].copy_from_slice(&template);
+    module[176..215].copy_from_slice(&template);
+    module[224..242].copy_from_slice(&[18, 0, 0, 0, 0, 0, 4, 0, 1, 0,
+        2, 0, 7, 0, 0xff, 1, 0, 0]);
+    let bitmap = &mut module[256..];
+    bitmap[..26].copy_from_slice(&[
+        b'B', b'M', 154, 0, 0, 0, 0, 0, 0, 0, 74, 0, 0, 0,
+        12, 0, 0, 0, 8, 0, 20, 0, 1, 0, 4, 0,
+    ]);
+    bitmap[29..32].fill(255);
+    bitmap[74..78].fill(0x11);
     let path = b"/tmp/pmwin-menu.ne";
     let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
     let result = (|| {
         write_all(fd, &module).map_err(|_| line!())?;
         let loaded = load(thread, frame, fd, 200);
-        if loaded == 0 || load(thread, frame, fd, 201) != 0 || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        if loaded == 0 || load(thread, frame, fd, 202) != 0 || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
             || send(thread, loaded, MM_QUERYITEMCOUNT, 0, 0) != 2
         {
             return Err(line!());
@@ -1549,12 +1559,56 @@ fn check_menu_construction(
         {
             return Err(line!());
         }
+        let bitmap_frame = unsafe { standard(thread, &CreateStdWindow { id: 201, ..with_menu }) };
+        let bitmap_menu = find(thread, bitmap_frame, FID_SYSMENU + 3);
+        check_bitmap_menu_paint(entry, thread, bitmap_frame, bitmap_menu)?;
+        if destroy(thread, bitmap_frame) != 1 { return Err(line!()); }
         Ok(())
     })();
     let closed = close(fd);
     let removed = unlink(path);
     result?;
     if closed.is_err() || removed.is_err() { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_bitmap_menu_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    frame: u32, menu: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Point};
+    use dcpu32_win_user::pmwin::SWP_SHOW;
+
+    let set: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let frame_pos = WindowPos {
+        flags: SWP_MOVE | SWP_SIZE | SWP_SHOW | SWP_ZORDER | SWP_NOADJUST,
+        window: frame, x: 400, y: 25, width: 96, height: 100, behind: HWND_TOP, ..WindowPos::default()
+    };
+    let mut bar = WindowPos::default();
+    if menu == 0 || set(thread, &frame_pos) != 1 || position(thread, menu, Some(&mut bar)) != 1
+        || bar.height < 22
+    {
+        return Err(line!());
+    }
+    send(thread, menu, WM_PAINT as u16, 0, 0);
+    let mut slot = cached_ps_storage();
+    let hps = get(menu, 0, 0, Some(&mut slot));
+    if hps.is_null() { return Err(line!()); }
+    let ps = slot.presentation().ok_or(line!())?;
+    let bottom = bar.height / 2 - 10;
+    let pixels = (ps.pel_at(Point::new(4, bottom)), ps.pel_at(Point::new(4, bottom + 1)));
+    if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
+        return Err(line!());
+    }
     Ok(())
 }
 

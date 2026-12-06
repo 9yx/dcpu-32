@@ -1,4 +1,4 @@
-use dcpu32_gpi::{Gpi, Point, Rect};
+use dcpu32_gpi::{bitmap::Compression, Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::{Paint, RectL, Thread, HWND_DESKTOP};
 
 use super::{edit_menu, items, owner_draw, Item, MIS_SUBMENU, MIS_TEXT, WINDOWS};
@@ -86,7 +86,8 @@ fn item_width(item: &Item) -> i32 {
     }
     let first = item.text.splitn(2, |&byte| byte == b'\t').next().unwrap_or_default();
     let content = item.owner_size.map_or(0, |size| size.x);
-    text_width(first).max(content).max(CELL).saturating_add(PADDING * 2)
+    let bitmap = item.bitmap.as_ref().map_or(0, |b| i32::from(b.info.width));
+    text_width(first).max(content).max(bitmap).max(CELL).saturating_add(PADDING * 2)
 }
 
 fn fill(ps: &mut Gpi<'_>, rect: RectL, color: i32) {
@@ -136,6 +137,18 @@ fn draw_item(ps: &mut Gpi<'_>, item: &Item, rect: RectL, bar: bool) {
             draw_label(ps, b">", right - CELL, baseline, CELL, color);
         }
     }
+    if let Some(bitmap) = item.bitmap.as_ref().and_then(|bmp| bmp.view()) {
+        let info = bitmap.parameters();
+        let width = i32::from(info.width).min((right - left - if bar { 0 } else { CELL }).max(0));
+        let height = i32::from(info.height);
+        let bottom = center - height / 2;
+        let points = [
+            Point::new(left, bottom), Point::new(left + width, bottom + height),
+            Point::new(0, 0), Point::new(width, height),
+        ];
+        let _ = ps.wc_bit_blt(Some(&bitmap), &points, 0xcc, Compression::Ignore);
+        return;
+    }
     if item.info.style & MIS_TEXT == 0 {
         return;
     }
@@ -170,7 +183,11 @@ pub(super) fn popup_size(items: &[Item], row_height: i32) -> Point {
 }
 
 fn measured_height(items: &[Item], default: i32) -> i32 {
-    items.iter().filter_map(|item| item.owner_size).fold(default, |height, size| height.max(size.y))
+    items.iter().fold(default, |height, item| {
+        let owner = item.owner_size.map_or(0, |size| size.y);
+        let bitmap = item.bitmap.as_ref().map_or(0, |b| i32::from(b.info.height) + 2);
+        height.max(owner).max(bitmap)
+    })
 }
 
 pub(super) fn layout<'a>(
