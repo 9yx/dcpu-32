@@ -549,6 +549,43 @@ timestamp_expected = b"\n".join([
     b"",
 ])
 
+line_rules = (
+    b".POSIX:\n"
+    b"WORDS = left\\\n"
+    b"\t  right\n"
+    b"TRAIL = keep" + b"  \n"
+    b"COMMENT = b\\#c # discarded\n"
+    b"all: inline tab generated show\n"
+    b"inline: \\\n"
+    b"\t/empty.mk ; @/bin/printf '%s\\n' 'inline\\\n"
+    b"\t\tcontinued'\n"
+    b"tab:\n"
+    b"\t@/bin/printf '%s\\n' 'tab\\\n"
+    b"\tsecond'\n"
+    b"generated:\n"
+    b"\t@$(RECIPE_TEXT)\n"
+    b"show:\n"
+    b"\t@/bin/printf '<%s>|<%s>|<%s>\\n' '$(WORDS)' '$(TRAIL)' '$(COMMENT)'\n"
+)
+line_script = br"""set -e
+RECIPE_TEXT='/bin/printf "%s\n" "macro\
+	line"' /bin/make -sf /line.mk all
+echo line-syntax-ok
+"""
+line_expected = b"\n".join([
+    b"$ /bin/sh /line-checks",
+    b"inline\\",
+    b"\tcontinued",
+    b"tab\\",
+    b"second",
+    b"macroline",
+    b"<left right>|<keep  >|<b#c >",
+    b"line-syntax-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -584,6 +621,7 @@ with TemporaryDirectory() as temporary:
             ("named-special.mk", named_special_rules),
             ("flags.mk", flags_rules), ("flags-child.mk", flags_child), ("flags-checks", flags_script),
             ("timestamps.mk", timestamp_rules), ("timestamp-checks", timestamp_script),
+            ("line.mk", line_rules), ("line-checks", line_script),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -604,6 +642,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /special-checks\nexit 0\n", special_expected),
         (b"/bin/sh /flags-checks\nexit 0\n", flags_expected),
         (b"/bin/sh /timestamp-checks\nexit 0\n", timestamp_expected),
+        (b"/bin/sh /line-checks\nexit 0\n", line_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -615,4 +654,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags and working directories passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories and continued lines passed in both profiles")

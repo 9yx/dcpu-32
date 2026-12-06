@@ -355,13 +355,14 @@ impl<'a, P: Port> Build<'a, P> {
                 command = command[1..].trim_ascii_start();
             }
             if (self.options.question || self.options.touch) && !force { continue; }
-            let (text, invokes_make) = match self.description.expand_recipe(command, automatic) {
+            let (mut text, invokes_make) = match self.description.expand_recipe(command, automatic) {
                 Ok(expansion) => expansion,
                 Err(message) => {
                     commands.push(Err(message));
                     break;
                 }
             };
+            strip_continuation_tabs(&mut text);
             if !text.trim_ascii().is_empty() {
                 commands.push(Ok(Command {
                     text, echo: !silent && (!quiet || self.options.dry_run),
@@ -457,6 +458,18 @@ impl<'a, P: Port> Build<'a, P> {
         self.port.diagnostic(target, message);
         Err(())
     }
+}
+
+fn strip_continuation_tabs(command: &mut Vec<u8>) {
+    if !command.contains(&b'\n') { return; }
+    let mut backslash = false;
+    let mut after_continuation = false;
+    command.retain(|&byte| {
+        let skip = after_continuation && byte == b'\t';
+        after_continuation = backslash && byte == b'\n';
+        backslash = byte == b'\\' && !backslash;
+        !skip
+    });
 }
 
 fn newer_stamp(candidate: Option<Timestamp>, target: Option<Timestamp>, whole_seconds: bool) -> bool {

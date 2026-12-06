@@ -123,25 +123,29 @@ impl Description {
         let mut lines = input.split_inclusive(|&byte| byte == b'\n').enumerate();
         while let Some((line_number, line)) = lines.next() {
             let fail = |message| error(line_number + 1, message);
-            let recipe = line.starts_with(b"\t");
+            let recipe = line.starts_with(b"\t") && !pending.targets.is_empty();
+            let mut in_command = recipe;
             let mut line = line.strip_suffix(b"\n").unwrap_or(line).to_vec();
             while trailing_escape(&line) {
                 let Some((_, next)) = lines.next() else { break; };
                 let next = next.strip_suffix(b"\n").unwrap_or(next);
-                if recipe {
+                in_command |= inline_recipe_start(&line).is_some();
+                if in_command {
                     line.push(b'\n');
-                    line.extend_from_slice(next.strip_prefix(b"\t").unwrap_or(next));
+                    line.extend_from_slice(next);
                 } else {
                     line.pop();
                     line.push(b' ');
-                    line.extend_from_slice(trim_left(next));
+                    let start = next.iter().position(|&byte| !matches!(byte, b' ' | b'\t'..=b'\r'))
+                        .unwrap_or(next.len());
+                    line.extend_from_slice(&next[start..]);
                 }
             }
 
-            let result = if recipe && !pending.targets.is_empty() {
+            let result = if recipe {
                 self.add_recipe(&pending.targets, &line[1..], &mut pending.has_recipe)
             } else {
-                let parts = strip_comment(&line, assignment(trim(&line)).is_none());
+                let parts = strip_comment(&line);
                 if let Some((argument, optional)) = include_argument(&parts) {
                     let paths = self.expand(argument, Automatic::default()).map_err(fail)?;
                     for child in words(&paths) {
@@ -160,7 +164,7 @@ impl Description {
                     }
                     continue;
                 }
-                let text = trim(&parts);
+                let text = trim_left(&parts);
                 if text.is_empty() {
                     continue;
                 }
@@ -530,24 +534,34 @@ fn trailing_escape(line: &[u8]) -> bool {
     line.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 != 0
 }
 
-fn strip_comment(line: &[u8], allow_inline_recipe: bool) -> Vec<u8> {
+fn inline_recipe_start(line: &[u8]) -> Option<usize> {
+    let index = syntax_byte(line, None, b';')?;
+    let header = &line[..index];
+    if include_argument(trim_left(header)).is_some()
+        || assignment(header).is_some()
+        || !(header.contains(&b':') || header.contains(&b'$'))
+    {
+        return None;
+    }
+    let has_comment = header.iter().enumerate()
+        .any(|(index, &byte)| byte == b'#' && !trailing_escape(&header[..index]));
+    (!has_comment).then_some(index)
+}
+
+fn strip_comment(line: &[u8]) -> Vec<u8> {
+    let end = inline_recipe_start(line).unwrap_or(line.len());
     let mut result = Vec::new();
-    let mut rule = false;
-    for (index, &byte) in line.iter().enumerate() {
-        rule |= byte == b':';
-        if byte == b';' && allow_inline_recipe && rule {
-            result.extend_from_slice(&line[index..]);
-            break;
-        }
+    for &byte in &line[..end] {
         if byte == b'#' {
             if trailing_escape(&result) {
                 result.pop();
             } else {
-                break;
+                return result;
             }
         }
         result.push(byte);
     }
+    result.extend_from_slice(&line[end..]);
     result
 }
 
