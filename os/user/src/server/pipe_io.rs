@@ -74,6 +74,29 @@ impl PipeIo {
         Ok(())
     }
 
+    pub(super) fn local_completion_ready(self, state: &PipeState, files: &mut OpenFiles, scratch_len: usize) -> bool {
+        match self {
+            Self::Read { index, count, wait, nonblocking, .. } => {
+                files.pipes.get(index).readable_count(count, wait, nonblocking).is_some()
+            }
+            Self::ReadBuffer { index, count, control, nonblocking, .. } => {
+                let prefix = control.map_or(0, |control| control.capacity * 4);
+                let control_only = count == 0 && prefix != 0;
+                let packet = files.pending_rights(index, count.max(usize::from(control_only)));
+                let count = packet.as_ref().map_or(count, |(limit, _)| count.min(*limit));
+                prefix + count > scratch_len ||
+                    files.pipes.get(index).readable_count(count.max(usize::from(control_only)), true, nonblocking).is_some()
+            }
+            Self::Write { index, count, large, stream, nonblocking, .. } => {
+                let rights_full = state.rights.is_some_and(|rights| !rights.files().is_empty())
+                    && count != 0 && files.rights_full();
+                let pipe = files.pipes.get(index);
+                rights_full || pipe.writable_count(count, large, stream, nonblocking).is_some()
+            }
+            Self::Pty { .. } | Self::PacketRead(_) | Self::PacketWrite(_) => false,
+        }
+    }
+
     pub(super) fn completed_fifo_io(self, reply: Option<Message>) -> Option<(usize, End)> {
         let [errno, transferred, _, _] = reply?;
         if errno != 0 {

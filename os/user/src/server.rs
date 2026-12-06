@@ -260,6 +260,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     pending_mapping_releases: u64,
     mapping_release_deadline: Option<u64>,
     copy_caller: fn(u32, &[u8]) -> Result<(), u32>,
+    deferred_cpu_client: fn(u32) -> bool,
     copy_input: fn(u32, &mut [u8]) -> Result<(), u32>,
     vector_offset: fn(u32, bool) -> Result<i64, u32>,
     foreground: fn(u32, u32) -> Result<u32, u32>,
@@ -338,6 +339,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             pending_mapping_releases: 0,
             mapping_release_deadline: None,
             copy_caller: |_, _| Err(ENOSYS),
+            deferred_cpu_client: |_| true,
             copy_input: |_, _| Err(ENOSYS),
             vector_offset: |_, _| Err(ENOSYS),
             foreground: |_, _| Err(ENOSYS),
@@ -391,6 +393,11 @@ impl<'a, D: BlockDevice> Server<'a, D> {
 
     pub const fn with_exec_staging(mut self, stage: ExecStaging) -> Self {
         self.exec_staging = stage;
+        self
+    }
+
+    pub const fn with_deferred_cpu_client(mut self, client: fn(u32) -> bool) -> Self {
+        self.deferred_cpu_client = client;
         self
     }
 
@@ -1855,7 +1862,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let slot = (self.next_pending + i) % MAX_TASKS;
             if self.pending_fifo & (1 << slot) != 0 {
                 let transfer = &mut self.transfers[slot];
-                if transfer.fifo_wait.as_ref().is_some_and(|wait| wait.ready(&self.files)) {
+                if transfer.fifo_wait.as_ref().is_some_and(|wait| wait.ready(&self.files))
+                    && (self.deferred_cpu_client)(transfer.endpoint)
+                {
                     let wait = transfer.fifo_wait.take().unwrap();
                     self.pending_fifo &= !(1 << slot);
                     let endpoint = transfer.endpoint;
@@ -1989,7 +1998,14 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 interrupted_copy = result == Err(crate::EAGAIN);
                 result
             };
+            let mut bound = false;
             let reply = if let Some(io) = pending_stream {
+                if io.local_completion_ready(&transfer.pipe, &mut self.files, self.scratch.len()) {
+                    if !(self.deferred_cpu_client)(caller) {
+                        continue;
+                    }
+                    bound = true;
+                }
                 let reply = match io.check_pty_access(&self.files, &mut self.fs, caller, true, self.terminal_control) {
                     Ok(()) => process.descriptors.as_caller(pid,limit,|desc|transfer.pipe.resume(desc, &mut self.files, &mut self.fs,
                         self.scratch, self.poll_clock, |bytes| copy(caller, bytes))),
@@ -2028,7 +2044,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     Ok(_) => crate::EAGAIN,
                     Err(errno) => errno,
                 };
-                Some([errno, 0, 0, 0])
+                (bound || (self.deferred_cpu_client)(caller)).then_some([errno, 0, 0, 0])
             });
             if let Some(reply) = reply {
                 if pending_stream.is_some() {
@@ -2041,6 +2057,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.next_pending = (slot + 1) % MAX_TASKS;
                 self.finish_file_releases();
                 return Some((caller, reply));
+            }
+            if bound {
+                (self.deferred_cpu_client)(0);
             }
         }
         None
@@ -4648,7 +4667,14 @@ mod tests {
 
     #[test]
     fn pipe_reads_and_writes_defer_until_progress_or_last_endpoint_close() {
-        let mut server = Server::with_disk(NoDisk, |_, _| Ok(3));
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static SELECTED: AtomicU32 = AtomicU32::new(0);
+        static REVOKED: AtomicU32 = AtomicU32::new(0);
+        let mut server = Server::with_disk(NoDisk, |_, _| Ok(3))
+            .with_deferred_cpu_client(|caller| {
+                SELECTED.store(caller, Relaxed);
+                caller == 0 || caller != REVOKED.load(Relaxed)
+            });
         let request = |server: &mut Server<'_, NoDisk>, pid, words| {
             server.request(pid, words, |_| panic!(), |_| panic!())
         };
@@ -4660,8 +4686,14 @@ mod tests {
         assert_eq!(request(&mut server, 3, [CLOSE, 3, 0, 0]), Some([0; 4]));
         assert_eq!(request(&mut server, 1, read), None);
         assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTED.swap(0, Relaxed), 0);
         assert_eq!(request(&mut server, 3, write), Some([0, 8, 0, 0]));
+        REVOKED.store(1, Relaxed);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTED.swap(0, Relaxed), 1);
+        REVOKED.store(0, Relaxed);
         assert_eq!(server.next_pipe_reply(), Some((1, [0, READ_PIPE | 8, 42, 0])));
+        assert_eq!(SELECTED.swap(0, Relaxed), 1);
 
         assert_eq!(request(&mut server, 1, read), None);
         assert!(!server.cancel_io(1 + MAX_TASKS as u32));
@@ -4676,8 +4708,10 @@ mod tests {
         }
         assert_eq!(request(&mut server, 3, write), None);
         assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTED.swap(0, Relaxed), 0);
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));
         assert_eq!(server.next_pipe_reply(), Some((3, [0, 8, 0, 0])));
+        assert_eq!(SELECTED.swap(0, Relaxed), 3);
         assert_eq!(request(&mut server, 3, write), None);
         assert!(server.cancel_io(3));
         assert_eq!(request(&mut server, 1, read), Some([0, READ_PIPE | 8, 42, 0]));

@@ -129,7 +129,19 @@ void _start(void) {
     check(pthread_cancel(0) == ESRCH);
     check(pipe(entered) == 0 && pipe(release) == 0);
     check(pthread_key_create(&key, destroy) == 0);
-    check(pthread_create(&target, NULL, blocked_target, &result) == 0);
+    pthread_attr_t sporadic;
+    struct sched_param params = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_init(&sporadic) == 0);
+    check(pthread_attr_setschedpolicy(&sporadic, SCHED_SPORADIC) == 0);
+    check(pthread_attr_setschedparam(&sporadic, &params) == 0);
+    check(pthread_attr_setinheritsched(&sporadic, PTHREAD_EXPLICIT_SCHED) == 0);
+    check(pthread_create(&target, &sporadic, blocked_target, &result) == 0);
 
     pid_t child = fork();
     check(child >= 0);
@@ -162,7 +174,8 @@ void _start(void) {
     check(pthread_create(&waiter, NULL, async_switch, &cleaned) == 0);
     check(pthread_join(waiter, &value) == 0 && value == PTHREAD_CANCELED && cleaned == 1);
     cleaned = 0;
-    check(pthread_create(&waiter, NULL, async_read, &cleaned) == 0);
+    check(pthread_create(&waiter, &sporadic, async_read, &cleaned) == 0);
+    check(pthread_attr_destroy(&sporadic) == 0);
     receive(entered[0]);
     check(sched_yield() == 0);
     check(pthread_cancel(waiter) == 0);

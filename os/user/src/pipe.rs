@@ -117,17 +117,25 @@ impl Pipe {
     }
 
     pub(crate) fn peek(&self, out: &mut [u8], wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
-        if self.shut[End::Read as usize] {
-            return Some(Ok(0));
-        }
-        if wait && !out.is_empty() && self.len == 0 && !self.write_closed() {
-            return nonblocking.then_some(Err(EAGAIN));
-        }
-        let n = out.len().min(self.len);
+        let n = match self.readable_count(out.len(), wait, nonblocking)? {
+            Ok(0) => return Some(Ok(0)),
+            Ok(count) => count,
+            Err(errno) => return Some(Err(errno)),
+        };
         let first = n.min(CAPACITY - self.head);
         out[..first].copy_from_slice(&self.data[self.head..self.head + first]);
         out[first..n].copy_from_slice(&self.data[..n - first]);
         Some(Ok(n))
+    }
+
+    pub(crate) fn readable_count(&self, limit: usize, wait: bool, nonblocking: bool) -> Option<Result<usize, u32>> {
+        if self.shut[End::Read as usize] || limit == 0 {
+            return Some(Ok(0));
+        }
+        if wait && self.len == 0 && !self.write_closed() {
+            return nonblocking.then_some(Err(EAGAIN));
+        }
+        Some(Ok(self.len.min(limit)))
     }
 
     pub(crate) fn consume(&mut self, count: usize) {
@@ -139,23 +147,33 @@ impl Pipe {
         self.len
     }
 
-    pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool, nonblocking: bool)
+    pub(crate) fn writable_count(&self, len: usize, large: bool, stream: bool, nonblocking: bool)
         -> Option<Result<usize, u32>> {
-        if data.is_empty() && !stream {
+        if len == 0 && !stream {
             return Some(Ok(0));
         }
         if self.write_disconnected() {
             return Some(Err(EPIPE));
         }
-        if data.is_empty() {
+        if len == 0 {
             return Some(Ok(0));
         }
         let space = CAPACITY - self.len;
-        let minimum = if stream || (large && nonblocking) { 1 } else { data.len() };
+        let minimum = if stream || (large && nonblocking) { 1 } else { len };
         if space < minimum {
             return nonblocking.then_some(Err(EAGAIN));
         }
-        let data = &data[..data.len().min(space)];
+        Some(Ok(len.min(space)))
+    }
+
+    pub(crate) fn write(&mut self, data: &[u8], large: bool, stream: bool, nonblocking: bool)
+        -> Option<Result<usize, u32>> {
+        let count = match self.writable_count(data.len(), large, stream, nonblocking)? {
+            Ok(0) => return Some(Ok(0)),
+            Ok(count) => count,
+            Err(errno) => return Some(Err(errno)),
+        };
+        let data = &data[..count];
         let tail = (self.head + self.len) % CAPACITY;
         let first = data.len().min(CAPACITY - tail);
         self.data[tail..tail + first].copy_from_slice(&data[..first]);

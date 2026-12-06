@@ -180,6 +180,7 @@ pub const fn service<'a, D: BlockDevice>(
     Server::with_process_ops(disk, fork_caller, prepare_exec, scratch)
         .with_exec_staging(stage_exec)
         .with_buffer_copy(copy_to_caller)
+        .with_deferred_cpu_client(deferred_cpu_client)
         .with_input_copy(copy_from_caller)
         .with_vector_offset(dcpu32_user::uio::caller_vector_offset)
         .with_mapping_publish(dcpu32_user::vm::publish_caller)
