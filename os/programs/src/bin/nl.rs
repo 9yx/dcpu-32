@@ -12,7 +12,13 @@ use dcpu32_programs::{
     nl::{Alignment, Page, Section},
     startup::Startup,
 };
-use dcpu32_user::{EOVERFLOW, regex::{MatchOptions, Matcher, Regex, Syntax}};
+use dcpu32_user::{
+    EOVERFLOW,
+    encoding::case::CaseMapping,
+    ffi::{LC_COLLATE, ctype_codeset, iswblank, locale_name_from_environment, locale_regex_case,
+        locale_regex_class, named_collation, select_environment_ctype},
+    regex::{MatchOptions, Matcher, Regex, Syntax},
+};
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -28,12 +34,19 @@ enum Rule {
 }
 
 impl Rule {
-    fn parse(value: &[u8]) -> Option<Self> {
+    fn parse(value: &[u8], start: &Startup<'_>) -> Option<Self> {
         Some(match value {
             b"n" => Self::Never,
             b"t" => Self::Text,
             b"a" => Self::All,
-            [b'p', pattern @ ..] => Self::Pattern(Regex::compile(pattern, Syntax::Basic).ok()?),
+            [b'p', pattern @ ..] => {
+                let collation = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+                    .and_then(|name| named_collation(name).ok())
+                    .and_then(|profile| profile.pattern_record());
+                Self::Pattern(Regex::compile_with_ctype(
+                    pattern, Syntax::Basic, locale_regex_class, collation, locale_regex_case(), false,
+                ).ok()?)
+            }
             _ => return None,
         })
     }
@@ -47,9 +60,11 @@ impl Rule {
 }
 
 fn run(start: &Startup<'_>) -> i32 {
+    let _ = unsafe { select_environment_ctype() };
+    let codeset = ctype_codeset();
     let mut args = start.operands().peekable();
     let mut rules = [Rule::Never, Rule::Text, Rule::Never];
-    let mut marker = *br"\:";
+    let mut marker = [b"\\".as_slice(), b":".as_slice()];
     let (mut initial, mut increment) = (1, 1);
     let mut continuous = false;
     let mut group = NonZeroUsize::new(1).unwrap();
@@ -76,15 +91,16 @@ fn run(start: &Startup<'_>) -> i32 {
             flags = b"";
             match flag {
                 b'h' | b'b' | b'f' => {
-                    let Some(rule) = Rule::parse(value) else { return usage() };
+                    let Some(rule) = Rule::parse(value, start) else { return usage() };
                     let section = match flag { b'h' => Section::Header, b'b' => Section::Body, _ => Section::Footer };
                     rules[section as usize] = rule;
                 }
-                b'd' => marker = match value {
-                    [first] => [*first, b':'],
-                    [first, second] => [*first, *second],
-                    _ => return usage(),
-                },
+                b'd' => {
+                    if value.is_empty() { return usage(); }
+                    let (first, rest) = value.split_at(codeset.first_character_width(value));
+                    if rest.len() > codeset.first_character_width(rest) { return usage(); }
+                    marker = [first, if rest.is_empty() { b":" } else { rest }];
+                }
                 b'i' | b'v' => {
                     let Some(number) = core::str::from_utf8(value).ok().and_then(|value| value.parse::<i64>().ok()) else {
                         return usage();
@@ -123,8 +139,9 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn process(
-    fd: i32, mut page: Page, rules: &[Rule; 3], alignment: Alignment, width: usize, separator: &[u8],
+    fd: i32, mut page: Page<'_>, rules: &[Rule; 3], alignment: Alignment, width: usize, separator: &[u8],
 ) -> Result<(), u32> {
+    let ctype = locale_regex_case();
     let [header, body, footer] = rules.each_ref().map(Rule::matcher);
     let mut matchers = [header?, body?, footer?];
     let mut reader = LineReader::new();
@@ -135,7 +152,7 @@ fn process(
             let number = match &rules[section] {
                 Rule::Never => false,
                 Rule::Text => !line.is_empty(),
-                Rule::All => page.all(line),
+                Rule::All => page.all(is_blank_line(line, ctype)),
                 Rule::Pattern(_) => matchers[section].as_mut().unwrap().is_match(line, MatchOptions::default())?,
             };
             if number {
@@ -149,6 +166,17 @@ fn process(
         }
     }
     output.flush()
+}
+
+fn is_blank_line(mut line: &[u8], ctype: CaseMapping) -> bool {
+    while !line.is_empty() {
+        let Some((character, width)) = ctype.decode(line) else { return false };
+        if iswblank(character as u32) == 0 {
+            return false;
+        }
+        line = &line[width..];
+    }
+    true
 }
 
 fn usage() -> i32 {

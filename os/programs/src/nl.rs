@@ -1,4 +1,4 @@
-//! Logical pages and signed number formatting for XSI nl in the C locale.
+//! Logical pages and signed number formatting for XSI nl.
 
 use core::num::NonZeroUsize;
 
@@ -9,8 +9,8 @@ pub enum Section {
     Footer,
 }
 
-pub struct Page {
-    marker: [u8; 2],
+pub struct Page<'a> {
+    marker: [&'a [u8]; 2],
     section: Section,
     start: i64,
     increment: i64,
@@ -20,8 +20,8 @@ pub struct Page {
     blank_group: NonZeroUsize,
 }
 
-impl Page {
-    pub fn new(marker: [u8; 2], start: i64, increment: i64, continuous: bool, blank_group: NonZeroUsize) -> Self {
+impl<'a> Page<'a> {
+    pub fn new(marker: [&'a [u8]; 2], start: i64, increment: i64, continuous: bool, blank_group: NonZeroUsize) -> Self {
         Self {
             marker, section: Section::Body, start, increment, next: Some(start),
             continuous, blanks: 0, blank_group,
@@ -34,13 +34,18 @@ impl Page {
 
     /// Consume a section marker. Repeating a section or going back starts a new page.
     pub fn delimiter(&mut self, line: &[u8]) -> bool {
-        let section = match line.len() {
-            2 => Section::Footer,
-            4 => Section::Body,
-            6 => Section::Header,
+        let [first, second] = self.marker;
+        let width = first.len() + second.len();
+        if width == 0 || line.len() % width != 0 {
+            return false;
+        }
+        let section = match line.len() / width {
+            1 => Section::Footer,
+            2 => Section::Body,
+            3 => Section::Header,
             _ => return false,
         };
-        if !line.chunks_exact(2).all(|pair| pair == self.marker) {
+        if !line.chunks_exact(width).all(|pair| pair.strip_prefix(first) == Some(second)) {
             return false;
         }
         if !self.continuous && section <= self.section {
@@ -52,8 +57,8 @@ impl Page {
     }
 
     /// Select lines under the "all" rule, respecting the adjacent blank lines.
-    pub fn all(&mut self, line: &[u8]) -> bool {
-        if line.iter().all(|&byte| matches!(byte, b' ' | b'\t')) {
+    pub fn all(&mut self, blank: bool) -> bool {
+        if blank {
             self.blanks += 1;
             if self.blanks < self.blank_group.get() {
                 return false;
@@ -130,7 +135,7 @@ mod tests {
 
     #[test]
     fn page_counter_flows_through_sections_and_restarts_at_header_or_repeat() {
-        let mut page = Page::new(*b"::", 3, 2, false, NonZeroUsize::new(1).unwrap());
+        let mut page = Page::new([b":", b":"], 3, 2, false, NonZeroUsize::new(1).unwrap());
         assert_eq!(page.number(), Some(3));
         assert!(page.delimiter(b"::::::"));
         assert_eq!(page.number(), Some(3));
@@ -145,14 +150,14 @@ mod tests {
 
     #[test]
     fn blank_groups_restart_on_text_and_delimiters() {
-        let mut page = Page::new(*b"::", 1, 1, true, NonZeroUsize::new(2).unwrap());
-        assert!(!page.all(b""));
-        assert!(page.all(b" \t"));
-        assert!(!page.all(b""));
-        assert!(page.all(b"x"));
-        assert!(!page.all(b""));
+        let mut page = Page::new([b":", b":"], 1, 1, true, NonZeroUsize::new(2).unwrap());
+        assert!(!page.all(true));
+        assert!(page.all(true));
+        assert!(!page.all(true));
+        assert!(page.all(false));
+        assert!(!page.all(true));
         assert!(page.delimiter(b"::::"));
-        assert!(!page.all(b""));
+        assert!(!page.all(true));
     }
 
     #[test]

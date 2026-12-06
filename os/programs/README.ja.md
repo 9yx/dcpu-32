@@ -315,7 +315,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `cal 9 1752` は 2 から 14 9 月への移行を伴う 9 月を表示する。`cal 1752` は 12 か月すべてを出力し、`cal` はオペランドなしでゲストクロックと `TZ` によって現在の月を選択する。範囲は 1 から 9999 までの年である。月名と曜日名は C ロケールを使用する。[エントリポイント](src/bin/cal.rs) · [カレンダーレイアウト](src/bin/cal/layout.rs) · [ゲストチェック](../tests/cal.py) · [POSIX.1-2024 cal](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cal.html)
 
-`nl -b 'p^root:' /etc/passwd` は BRE に一致する行に番号を付ける。論理ページのヘッダ、本文、フッタに対して、規則は別々に設定される。番号付けは 1 ページのセクション間で継続し、次のページに移るとリセットされる。`-p` は連続番号付けを保持する。番号のない行にはプレフィックスがない。[エントリポイント](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
+`nl -b 'p^root:' /etc/passwd` は BRE に一致する行に番号を付ける。論理ページのヘッダ、本文、フッタに対して、規則は別々に設定される。番号付けは 1 ページのセクション間で継続し、次のページに移るとリセットされる。`-p` は連続番号付けを保持する。番号のない行にはプレフィックスがない。`-d` の区切り文字と `-l` でまとめる空白行は `LC_CTYPE` に従う。BRE の文字クラスと照合要素には、それぞれ `LC_CTYPE` と `LC_COLLATE` を使用する。[エントリポイント](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 
 `od -A x -t x1 -j 4 -N 16 file` は 4 番目のオフセットから始めて最大 16 バイトを出力する。ユーティリティは入力ファイルを単一のストリームにマージし、DCPU‑32 ABI の数値、文字、浮動小数点形式をサポートする。連続する同一のグループは `*` に折り畳まれ、`-v` を指定するとすべてのグループが出力される。[エントリポイント](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
 

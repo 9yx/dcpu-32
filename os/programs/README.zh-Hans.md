@@ -315,7 +315,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `cal 9 1752` 显示九月，并带有从 2 到 14 九月的过渡。`cal 1752` 输出全部十二个月，而 `cal` 不带操作数时根据客户机时钟和 `TZ` 选择当前月份。范围为从 1 到 9999 的年份。月份和星期名称使用 C 区域设置。[入口点](src/bin/cal.rs) · [日历布局](src/bin/cal/layout.rs) · [客户机检查](../tests/cal.py) · [POSIX.1-2024 cal](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cal.html)
 
-`nl -b 'p^root:' /etc/passwd` 为匹配 BRE 的行编号。对于逻辑页的页眉、正文和页脚，规则分别设置。编号在一个页面的各节之间继续，并在移动到下一页时重置。`-p` 保留连续编号。没有编号的行没有前缀。[入口点](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
+`nl -b 'p^root:' /etc/passwd` 为匹配 BRE 的行编号。对于逻辑页的页眉、正文和页脚，规则分别设置。编号在一个页面的各节之间继续，并在移动到下一页时重置。`-p` 保留连续编号。没有编号的行没有前缀。`-d` 的分隔符和 `-l` 分组的空白行遵循 `LC_CTYPE`。BRE 的字符类和排序元素分别遵循 `LC_CTYPE` 和 `LC_COLLATE`。[入口点](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 
 `od -A x -t x1 -j 4 -N 16 file` 从第四个偏移量开始输出最多 16 字节。该实用程序将输入文件合并为单一流，并支持 DCPU‑32 ABI 的数字、字符和浮点格式。连续的相同组折叠为 `*`；使用 `-v` 时输出所有组。[入口点](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
 

@@ -279,6 +279,24 @@ nl_page_cases = (
     (b"nl -p -d:: -ha -fa -v -2 -i -3 -nrz -w4 -s: /tmp/nl",
      b"\n-002:H\n\n-005:B\n\n-008:F\n\n-011:Z\n"),
 )
+nl_locale_pages = (
+    (r"printf 'é🙂é🙂é🙂\nH\né🙂é🙂\nB\né🙂\nF\n' | LC_ALL=C.UTF-8 nl -dé🙂 -ha -fa -w1 -s:".encode(),
+     b"\n1:H\n\n2:B\n\n3:F\n"),
+    (r"printf '§:§:\nB\n' | LC_ALL=C.UTF-8 nl -d§ -w1 -s:".encode(), b"\n1:B\n"),
+)
+nl_locale_text = (
+    ("printf '\u2003\\n\\nx\\n' | LC_ALL=C.UTF-8 nl -ba -l2 -w1 -s:".encode(),
+     "\u2003\n1:\n2:x\n".encode()),
+    (r"printf 'Ж\nx\né\n' | LC_ALL=C.UTF-8 nl -b 'p^[[:upper:]]$' -w1 -s:".encode(),
+     "1:Ж\nx\né\n".encode()),
+    (br"printf '\300\nb\n' | LC_ALL=ru_RU.CP1251 nl -b 'p^[[:upper:]]$' -w1 -s:",
+     b"1:\xc0\nb\n"),
+)
+nl_locale_collation = (
+    (br"printf 'LC_COLLATE\norder_start\n<a>\n<A> <a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n' | localedef -f UTF-8 /tmp/nl-locale >/dev/null", b""),
+    (br"printf 'A\nb\n' | LOCPATH=/tmp LC_COLLATE=nl-locale nl -b 'p[[=a=]]' -w1 -s:",
+     b"1:A\nb\n"),
+)
 
 split_cases = (
     (rb"printf 'a\nb\nc' >/tmp/in; split -l2 /tmp/in /tmp/p-", b""),
@@ -402,6 +420,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(tr_cases), command_session(tr_binary_cases),
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(nl_cases), command_session(nl_page_cases),
+                               command_session(nl_locale_pages), command_session(nl_locale_text),
+                               command_session(nl_locale_collation),
                                command_session(split_cases), command_session(split_guard_cases)):
         events.write_text("".join(f"0 rx {byte}\n" for byte in script))
         for image in (direct, ninep):
