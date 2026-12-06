@@ -1040,13 +1040,13 @@ test -f p.source
 /bin/cmp initial old
 /bin/printf '%s\n' first keep insert last > source
 /bin/cp source trunk-expected
-/bin/sccs delta -r1.2 -ytrunk s.source
+/bin/sccs delta -p -r1.2 -ytrunk s.source
 test ! -e source
 test ! -e p.source
 test ! -e z.source
 /bin/sccs get -es -r1.1 s.source
 /bin/printf '%s\n' first branch keep remove last > source
-/bin/sccs delta -nsybranch s.source
+/bin/sccs delta -nspybranch s.source
 test -f source
 test ! -e p.source
 /bin/sccs get -sp -r1.1.1.1 s.source > branch
@@ -1063,13 +1063,32 @@ test ! -e p.source
 /bin/cmp binary /binary-second
 /bin/sccs get -sp -r1.1 s.blob > binary
 /bin/cmp binary /binary-first
+/bin/cp /history-upper s.ignore
+/bin/sccs get -es s.ignore
+echo extra >> ignore
+if /bin/sccs delta -sg9.1 -ybad s.ignore 2>/dev/null; then exit 67; fi
+test -f p.ignore
+/bin/sccs delta -sp -g 1.2 -yignore s.ignore
+/bin/sccs get -sp -r1.2 s.ignore
+/bin/sccs get -sp -r1.3 s.ignore
 echo sccs-delta-ok
 """
 sccs_delta_expected = b"""$ /bin/sh /sccs-delta-checks
 1.2
+3c3
+< remove
+---
+> insert
 1 inserted
 1 deleted
 3 unchanged
+1a2
+> branch
+1a2
+> extra
+all: ; @echo history-upper
+all: ; @echo old-history
+extra
 sccs-delta-ok
 $ exit 0
 console: stopped

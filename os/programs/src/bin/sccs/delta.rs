@@ -4,12 +4,14 @@ use alloc::{format, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
-use super::{edit, history::{self, Edit, NewDelta}, pending, paths, publish_file, same_file, snapshot, Error, NAME};
+use super::{edit, history::{self, Edit, NewDelta}, lines::BufferedOutput, pending, paths, publish_file, render, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
     quiet: bool,
     keep: bool,
+    report: bool,
+    ignore: Option<&'a [u8]>,
     revision: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
 }
@@ -25,10 +27,12 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
             match flag {
                 b'n' => options.keep = true,
                 b's' => options.quiet = true,
+                b'p' => options.report = true,
                 b'y' => { options.comment = Some(rest); break; }
-                b'r' => {
-                    options.revision = if rest.is_empty() { args.next() } else { Some(rest) };
-                    if options.revision.is_none() { return usage(); }
+                b'r' | b'g' => {
+                    let value = if rest.is_empty() { args.next() } else { Some(rest) };
+                    if value.is_none() { return usage(); }
+                    if flag == b'r' { options.revision = value; } else { options.ignore = value; }
                     break;
                 }
                 _ => return usage(),
@@ -47,7 +51,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs delta [-ns] [-r sid] [-ycomment] history...");
+    diagnostic(NAME, b"", b"usage: sccs delta [-nps] [-g list] [-r sid] [-ycomment] history...");
     2
 }
 
@@ -76,6 +80,7 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         };
         let update = history::commit(&archive, &checkout.selection, NewDelta {
             id, source: &source, author: &author, timestamp: &timestamp, comment: &comment,
+            ignore: options.ignore, report: options.report,
         }, &editor)?;
         if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
         if !same_file(&pending_path, pending_stat) { return Err(b"checkout reservation changed during SCCS delta"); }
@@ -86,10 +91,19 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
             if !same_file(&working_path, source_stat) { return Err(b"delta recorded but working file changed"); }
             unlink(&working_path).map_err(|_| b"delta recorded but working file could not be removed".as_slice())?;
         }
+        let report_error = |_| b"cannot report committed SCCS delta".as_slice();
         if !options.quiet {
-            write_all(1, id).and_then(|()| write_all(1, format!("\n{} inserted\n{} deleted\n{} unchanged\n",
-                update.inserted, update.deleted, update.unchanged).as_bytes()))
-                .map_err(|_| b"cannot report committed SCCS delta".as_slice())?;
+            write_all(1, id).and_then(|()| write_all(1, b"\n")).map_err(report_error)?;
+        }
+        if let Some(diff) = update.diff {
+            let after: Vec<_> = diff.after.split_inclusive(|&byte| byte == b'\n').collect();
+            let mut output = BufferedOutput::new(1);
+            render::write_normal(&mut output, &diff.before, &after, &diff.changes)
+                .and_then(|()| output.flush()).map_err(report_error)?;
+        }
+        if !options.quiet {
+            write_all(1, format!("{} inserted\n{} deleted\n{} unchanged\n",
+                update.inserted, update.deleted, update.unchanged).as_bytes()).map_err(report_error)?;
         }
         Ok(())
     })

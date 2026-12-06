@@ -44,7 +44,7 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs admin -i[source] [-r release] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
 
-`sccs delta [-ns] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set.
+`sccs delta [-nps] [-g list] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set. `-p` prints the normal line-by-line diff. Use `-sp` to print the diff without the activity summary. `-g list` stores the SIDs to ignore when retrieving the new revision.
 
 `sccs sact file...` lists pending checkouts. `sccs unget [-ns] [-r sid] file...` cancels a checkout belonging to the caller. Use `-n` to keep the edited file. Both commands accept directory operands or a list of history paths on stdin with `-`.
 

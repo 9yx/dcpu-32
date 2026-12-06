@@ -25,7 +25,7 @@ pub(super) fn write(
 ) -> Result<(), u32> {
     let output = &mut Output(output);
     match format {
-        Format::Normal => normal(output, left.lines, right.lines, changes),
+        Format::Normal => write_normal(output.0, left.lines, right.lines, changes),
         Format::Ed => changes.iter().rev().try_for_each(|change| ed(output, right.lines, change, false)),
         Format::Forward => changes.iter().try_for_each(|change| ed(output, right.lines, change, true)),
         Format::Context(width) | Format::Unified(width) => {
@@ -56,6 +56,12 @@ pub(super) fn write(
             Ok(())
         }
     }
+}
+
+pub(super) fn write_normal(
+    output: &mut BufferedOutput, left: &[&[u8]], right: &[&[u8]], changes: &[Change],
+) -> Result<(), u32> {
+    normal(&mut Output(output), left, right, changes)
 }
 
 fn action(change: &Change) -> u8 {

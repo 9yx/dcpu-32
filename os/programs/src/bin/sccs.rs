@@ -7,6 +7,12 @@ extern crate alloc;
 mod admin;
 #[path = "diff/changes.rs"]
 mod changes;
+#[path = "common/lines.rs"]
+#[allow(dead_code)]
+mod lines;
+#[path = "diff/render.rs"]
+#[allow(dead_code)]
+mod render;
 #[path = "sccs/delta.rs"]
 mod delta;
 #[path = "sccs/edit.rs"]

@@ -34,6 +34,7 @@ struct Trace {
     encoded: bool,
     include: BTreeSet<u32>,
     exclude: BTreeSet<u32>,
+    ignore: BTreeSet<u32>,
     ids: BTreeSet<Sid>,
 }
 
@@ -266,12 +267,12 @@ pub(super) fn decode<'a>(
     archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
     edit: Option<&Edit<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
-    decode_revision(archive, selection, module, keywords, edit, false)
+    decode_revision(archive, selection, module, keywords, edit, None)
 }
 
 fn decode_revision<'a>(
     archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
-    edit: Option<&Edit<'_>>, trace: bool,
+    edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let mut lines = archive.split_inclusive(|&byte| byte == b'\n');
     let header = lines.next().ok_or(FORMAT)?;
@@ -361,7 +362,7 @@ fn decode_revision<'a>(
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
-            Some(b'v') if trace => return Err(b"SCCS history requires modification-request validation"),
+            Some(b'v') if trace.is_some() => return Err(b"SCCS history requires modification-request validation"),
             Some(b'e') => match value {
                 b"0" => encoded = false,
                 b"1" => encoded = true,
@@ -404,13 +405,14 @@ fn decode_revision<'a>(
     applied.retain(|serial| !excluded.contains(serial));
     let included = listed_deltas(&deltas, selection.include)?;
     applied.extend(included.iter().copied());
-    let mut trace = if trace {
+    let mut trace = if let Some(new) = trace {
         excluded.retain(|serial| !included.contains(serial));
         Some(Trace {
             body: lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line)),
             lines: Vec::new(), predecessor: selected,
             serial: deltas.keys().next_back().ok_or(FORMAT)?.checked_add(1).ok_or(FORMAT)?,
             encoded, include: included, exclude: excluded,
+            ignore: listed_deltas(&deltas, new.ignore)?,
             ids: deltas.values().map(|delta| delta.sid).collect(),
         })
     } else {
@@ -467,19 +469,28 @@ pub(super) struct NewDelta<'a> {
     pub author: &'a [u8],
     pub timestamp: &'a [u8],
     pub comment: &'a [u8],
+    pub ignore: Option<&'a [u8]>,
+    pub report: bool,
 }
 
-pub(super) struct Update {
+pub(super) struct DiffReport<'a> {
+    pub before: Vec<&'a [u8]>,
+    pub after: Vec<u8>,
+    pub changes: Vec<changes::Change>,
+}
+
+pub(super) struct Update<'a> {
     pub archive: Vec<u8>,
     pub inserted: usize,
     pub deleted: usize,
     pub unchanged: usize,
+    pub diff: Option<DiffReport<'a>>,
 }
 
-pub(super) fn commit(
-    archive: &[u8], base: &Selection<'_>, delta: NewDelta<'_>, editor: &Edit<'_>,
-) -> Result<Update, DecodeError> {
-    let revision = decode_revision(archive, base, b"", false, Some(editor), true)?;
+pub(super) fn commit<'a>(
+    archive: &'a [u8], base: &Selection<'_>, delta: NewDelta<'_>, editor: &Edit<'_>,
+) -> Result<Update<'a>, DecodeError> {
+    let revision = decode_revision(archive, base, b"", false, Some(editor), Some(&delta))?;
     if Some(revision.id) != base.revision { return Err(b"invalid SCCS checkout base SID"); }
     let trace = revision.trace.ok_or(FORMAT)?;
     let (id, count) = sid(delta.id)?;
@@ -515,6 +526,7 @@ pub(super) fn commit(
             output.push(b'\n');
         }
     }
+    let ignore_at = output.len();
     for line in delta.comment.split(|&byte| byte == b'\n') {
         output.extend_from_slice(b"\x01c ");
         output.extend_from_slice(line);
@@ -527,7 +539,7 @@ pub(super) fn commit(
     let insertion = format!("\x01I {}\n", trace.serial);
     let end = format!("\x01E {}\n", trace.serial);
     let mut cursor = trace.body;
-    for change in changes {
+    for change in &changes {
         let removed = &trace.lines[change.before.clone()];
         let mut lines = removed.iter().peekable();
         while let Some(first) = lines.next() {
@@ -550,7 +562,7 @@ pub(super) fn commit(
             });
             output.extend_from_slice(&archive[cursor..anchor]);
             output.extend_from_slice(insertion.as_bytes());
-            for line in &new_lines[change.after] {
+            for line in &new_lines[change.after.clone()] {
                 output.extend_from_slice(line);
             }
             output.extend_from_slice(end.as_bytes());
@@ -564,7 +576,23 @@ pub(super) fn commit(
     if decode(&output, &exact, b"", false, None)?.text != delta.source {
         return Err(b"new SCCS delta did not reproduce the working file");
     }
-    Ok(Update { archive: output, inserted, deleted, unchanged })
+    if !trace.ignore.is_empty() {
+        // The ignore list changes subsequent retrieval, not the edit already recorded.
+        let mut record = b"\x01g".to_vec();
+        for serial in trace.ignore {
+            record.extend_from_slice(format!(" {serial}").as_bytes());
+        }
+        record.push(b'\n');
+        output.splice(ignore_at..ignore_at, record);
+        seal(&mut output);
+        decode(&output, &exact, b"", false, None)?;
+    }
+    let diff = delta.report.then(|| DiffReport {
+        before: trace.lines.into_iter().map(|line| &archive[line]).collect(),
+        after: source,
+        changes,
+    });
+    Ok(Update { archive: output, inserted, deleted, unchanged, diff })
 }
 
 fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
