@@ -12,7 +12,7 @@ use dcpu32_programs::{
     tr::{Options, Translator},
 };
 use dcpu32_user::{
-    EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, select_environment_ctype, WEOF}, read,
+    EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, select_environment_ctype, tolower, toupper, WEOF}, read,
 };
 
 dcpu32_programs::entry!(run; allocator);
@@ -60,7 +60,11 @@ fn run(start: &Startup<'_>) -> i32 {
     } else {
         None
     };
-    let Ok(mut translator) = Translator::new_with_locale(options, first, second, locale_byte_class, complement_order) else {
+    let case_map = |byte: u8, upper| {
+        let value = i32::from(byte);
+        (if upper { toupper(value) } else { tolower(value) }) as u8
+    };
+    let Ok(mut translator) = Translator::new_with_locale(options, first, second, locale_byte_class, case_map, complement_order) else {
         return usage();
     };
     let mut block = [0; 4096];

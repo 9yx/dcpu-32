@@ -3,6 +3,8 @@ use dcpu32_user::pattern::{ByteClass, ClassLookup};
 
 use super::Invalid;
 
+pub(super) type CaseMap = fn(u8, bool) -> u8;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Case {
     Plain,
@@ -28,7 +30,7 @@ impl Case {
 enum Part {
     Range(u8, u8),
     Equivalent(u8),
-    Class(ByteClass, Case),
+    Class(ByteClass, Case, Option<CaseMap>),
     Repeat(u8, usize),
     Fill(u8),
 }
@@ -38,7 +40,7 @@ impl Part {
         match self {
             Self::Range(start, end) => Run::Range(start..=end),
             Self::Equivalent(byte) => Run::Range(byte..=byte),
-            Self::Class(contains, case) => Run::Class(0..=u8::MAX, contains, case),
+            Self::Class(contains, case, mapping) => Run::Class(0..=u8::MAX, contains, case, mapping),
             Self::Repeat(byte, count) => Run::Repeat(byte, count),
             Self::Fill(byte) => Run::Repeat(byte, fill),
         }
@@ -47,25 +49,31 @@ impl Part {
 
 enum Run {
     Range(RangeInclusive<u8>),
-    Class(RangeInclusive<u8>, ByteClass, Case),
+    Class(RangeInclusive<u8>, ByteClass, Case, Option<CaseMap>),
     Repeat(u8, usize),
 }
 
 impl Iterator for Run {
-    type Item = (u8, Case);
+    type Item = (u8, Case, bool);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Range(bytes) => bytes.next().map(|byte| (byte, Case::Plain)),
-            Self::Class(bytes, contains, case) => bytes.find(|&byte| contains.contains(byte)).map(|byte| (byte, *case)),
+            Self::Range(bytes) => bytes.next().map(|byte| (byte, Case::Plain, true)),
+            Self::Class(bytes, contains, case, mapping) => {
+                let byte = bytes.find(|&byte| contains.contains(byte))?;
+                let mapped = mapping.map_or(byte, |map| map(byte, *case == Case::Upper));
+                // Unmapped source members retain their positions without joining the squeeze set.
+                Some((mapped, *case, mapping.is_none() || mapped != byte))
+            }
             Self::Repeat(byte, count) => {
                 *count = count.checked_sub(1)?;
-                Some((*byte, Case::Plain))
+                Some((*byte, Case::Plain, true))
             }
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Role {
     First,
     Translation,
@@ -78,15 +86,17 @@ pub(super) struct Array<'a> {
     mask: [bool; 256],
     fill: Option<u8>,
     classes: ClassLookup,
+    role: Role,
+    case_map: CaseMap,
 }
 
 impl<'a> Array<'a> {
-    pub(super) fn parse(text: &'a [u8], role: Role, classes: ClassLookup) -> Result<Self, Invalid> {
-        let mut array = Self { text, length: 0, mask: [false; 256], fill: None, classes };
-        for part in parts(text, classes) {
+    pub(super) fn parse(text: &'a [u8], role: Role, classes: ClassLookup, case_map: CaseMap) -> Result<Self, Invalid> {
+        let mut array = Self { text, length: 0, mask: [false; 256], fill: None, classes, role, case_map };
+        for part in parts(text, classes, role, case_map) {
             let part = part?;
             let count = match part {
-                Part::Equivalent(_) | Part::Class(_, Case::Plain) if matches!(role, Role::Translation) => {
+                Part::Equivalent(_) | Part::Class(_, Case::Plain, _) if matches!(role, Role::Translation) => {
                     return Err(Invalid);
                 }
                 Part::Fill(byte) if !matches!(role, Role::First) && array.fill.is_none() => {
@@ -98,7 +108,7 @@ impl<'a> Array<'a> {
                     count
                 }
                 Part::Repeat(..) | Part::Fill(_) => return Err(Invalid),
-                _ => part.run(0).map(|(byte, _)| array.mask[usize::from(byte)] = true).count(),
+                _ => part.run(0).map(|(byte, _, included)| array.mask[usize::from(byte)] |= included).count(),
             };
             array.length = array.length.checked_add(count).ok_or(Invalid)?;
         }
@@ -116,16 +126,17 @@ impl<'a> Array<'a> {
     pub(super) fn bytes(&self, source_length: usize) -> impl Iterator<Item = (u8, Case)> + '_ {
         let fill = source_length.saturating_sub(self.length);
         // parse() already validated the same immutable byte slice.
-        parts(self.text, self.classes).map_while(Result::ok).flat_map(move |part| part.run(fill))
+        parts(self.text, self.classes, self.role, self.case_map)
+            .map_while(Result::ok).flat_map(move |part| part.run(fill)).map(|(byte, case, _)| (byte, case))
     }
 }
 
-fn parts(mut input: &[u8], classes: ClassLookup) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
+fn parts(mut input: &[u8], classes: ClassLookup, role: Role, case_map: CaseMap) -> impl Iterator<Item = Result<Part, Invalid>> + '_ {
     core::iter::from_fn(move || {
         if input.is_empty() {
             return None;
         }
-        let part = parse_part(&mut input, classes);
+        let part = parse_part(&mut input, classes, role, case_map);
         if part.is_err() {
             input = &[];
         }
@@ -133,13 +144,19 @@ fn parts(mut input: &[u8], classes: ClassLookup) -> impl Iterator<Item = Result<
     })
 }
 
-fn parse_part(input: &mut &[u8], classes: ClassLookup) -> Result<Part, Invalid> {
+fn parse_part(input: &mut &[u8], classes: ClassLookup, role: Role, case_map: CaseMap) -> Result<Part, Invalid> {
     if let [b'[', marker @ (b':' | b'='), body @ ..] = *input {
         let end = body.windows(2).position(|pair| pair == [*marker, b']']).ok_or(Invalid)?;
         let mut name = &body[..end];
         *input = &body[end + 2..];
         if *marker == b':' {
-            return Ok(Part::Class(classes(name).ok_or(Invalid)?, Case::named(name)));
+            let case = Case::named(name);
+            let (members, mapping) = match (role, case) {
+                (Role::Translation, Case::Lower) => (b"upper".as_slice(), Some(case_map)),
+                (Role::Translation, Case::Upper) => (b"lower".as_slice(), Some(case_map)),
+                _ => (name, None),
+            };
+            return Ok(Part::Class(classes(members).ok_or(Invalid)?, case, mapping));
         }
         let byte = take_byte(&mut name)?;
         if !name.is_empty() {

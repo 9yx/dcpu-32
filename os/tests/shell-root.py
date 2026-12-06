@@ -258,6 +258,12 @@ tr_collation_cases = (
     (b"printf ab|tr -C x '12[3*]';echo", b"21\n"),
     (b"printf ab|tr -c x '12[3*]';echo", b"33\n"),
 )
+tr_case_mapping_cases = (
+    (rb"printf 'LC_CTYPE\ntoupper (a,C)\nEND LC_CTYPE\n'|localedef -f ASCII /tmp/t >/dev/null", b""),
+    (b"export LOCPATH=/tmp LC_CTYPE=t", b""),
+    (rb"printf 'aaBBbz!\n'|tr -s '[:lower:]!' '[:upper:]?'", b"CBBbz?\n"),
+    (rb"printf 'CCBB\n'|tr -s '[:upper:]' '[:lower:]'", b"aBB\n"),
+)
 
 od_cases = (
     (b"od -Ax -tx1 -N4 /etc/passwd", b"000000 72 6f 6f 74\n000004\n"),
@@ -425,7 +431,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(join_cases), command_session(join_pipe_cases),
                                command_session(join_locale_cases), command_session(join_locale_sort_cases),
                                command_session(tr_cases), command_session(tr_binary_cases), command_session(tr_collation_cases),
-                               command_session(tr_ascii_cases),
+                               command_session(tr_ascii_cases), command_session(tr_case_mapping_cases),
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),

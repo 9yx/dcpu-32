@@ -24,11 +24,14 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(options: Options, first: &[u8], second: Option<&[u8]>) -> Result<Self, Invalid> {
-        Self::new_with_locale(options, first, second, portable_class, None)
+        Self::new_with_locale(options, first, second, portable_class, |byte, upper| {
+            if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() }
+        }, None)
     }
 
     pub fn new_with_locale(
         options: Options, first: &[u8], second: Option<&[u8]>, classes: ClassLookup,
+        case_map: fn(u8, bool) -> u8,
         complement_order: Option<&[u8]>,
     ) -> Result<Self, Invalid> {
         if (options.delete && options.squeeze && second.is_none())
@@ -38,7 +41,7 @@ impl Translator {
             return Err(Invalid);
         }
 
-        let first = Array::parse(first, Role::First, classes)?;
+        let first = Array::parse(first, Role::First, classes, case_map)?;
         let binary_order: [u8; 256] = core::array::from_fn(|byte| byte as u8);
         let alphabet = complement_order.unwrap_or(&binary_order);
         let first_mask = first.mask(0);
@@ -65,7 +68,7 @@ impl Translator {
 
         if let Some(second) = second {
             let role = if options.delete { Role::Squeeze } else { Role::Translation };
-            let second = Array::parse(second, role, classes)?;
+            let second = Array::parse(second, role, classes, case_map)?;
             if options.squeeze {
                 translator.squeezing = second.mask(length);
             }
