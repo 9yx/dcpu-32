@@ -6,6 +6,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, num::NonZeroU32};
 
 use dcpu32_gpi::{device::{CachedWindowPs, NativeDc}, region::Region, window_raster::{WindowGeometry, WindowRaster}, GpiError, GpiResult, Point, Rect};
+use dcpu32_gpi::{font::ImageFont, logical_font::FontCatalog, Gpi};
 use dcpu32_user::{
     close, ninep::pm_window_dc as wire, open, read, write, EBADF, EINTR, O_CLOEXEC, O_RDWR,
 };
@@ -14,6 +15,17 @@ struct WindowDcFile {
     fd: i32,
     hwnd: u32,
     packet: RefCell<Vec<u8>>,
+}
+
+static SYSTEM_FONT: [ImageFont<'static>; 1] = [ImageFont::hercules(
+    include_bytes!("../../../crates/hgc/assets/mda9.f14"),
+)];
+
+pub(crate) fn select_system_font(ps: &mut Gpi<'_>) -> GpiResult<()> {
+    if ps.char_set() == 0 && ps.current_font().is_err() {
+        ps.set_font_catalog(FontCatalog { public: &SYSTEM_FONT, private: &[] })?;
+    }
+    Ok(())
 }
 
 impl Drop for WindowDcFile {
@@ -110,7 +122,9 @@ pub(crate) fn open_cached_ps<'slot, 'storage>(
 
     let raster = open_window_raster(wire::CACHE_PATH, hwnd)?;
     if let Some(flags) = flags { raster.write_record(&wire::cache_clip(flags))?; }
-    slot.open(Point::new(HGC_WIDTH as i32, HGC_HEIGHT as i32), raster)
+    let ps = slot.open(Point::new(HGC_WIDTH as i32, HGC_HEIGHT as i32), raster)?;
+    select_system_font(ps)?;
+    Ok(ps)
 }
 
 fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<WindowDcFile>> {

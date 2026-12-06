@@ -783,7 +783,7 @@ impl Gpi<'_> {
     }
 
     pub(super) fn paint_character_path(
-        &mut self, color: crate::Rgb, mix: crate::MixMode, clip: Option<Rect>,
+        &mut self, color: crate::Rgb, mix: crate::MixMode, clip: Option<Rect>, halftone: bool,
     ) -> GpiResult<()> {
         if self.path.len < 3 || mix == crate::MixMode::Leave {
             return Ok(());
@@ -800,6 +800,9 @@ impl Gpi<'_> {
                 let end = bounds.right.min(right.saturating_add(1));
                 for x in left.max(next)..end {
                     let point = Point::new(x, y);
+                    if halftone && (x ^ y) & 1 == 0 {
+                        continue;
+                    }
                     if let Some(clip) = clip {
                         let mut world = [point];
                         self.convert(crate::transform::Space::Device, crate::transform::Space::World, &mut world)?;

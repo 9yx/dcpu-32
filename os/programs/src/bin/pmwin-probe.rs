@@ -1609,7 +1609,8 @@ fn check_bitmap_menu_paint(
     let bitmap_drawing = check_draw_bitmap(entry, ps)
         .and_then(|()| check_load_bitmap(entry, thread, ps, fd))
         .and_then(|()| check_system_bitmap(entry, ps))
-        .and_then(|()| check_draw_border(entry, thread, ps));
+        .and_then(|()| check_draw_border(entry, thread, ps))
+        .and_then(|()| check_draw_text(entry, thread, ps));
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
         return Err(line!());
     }
@@ -1672,6 +1673,79 @@ fn check_draw_border(
         || last_error(thread, thread.anchor()) != 0x0008_1019
         || draw(thread, Some(ps), Some(&rect), -1, 1, -2, -1, DB_PATCOPY) != 0
         || last_error(thread, thread.anchor()) != 0x0008_2068
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_draw_text(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    ps: &mut dcpu32_gpi::Gpi<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{Gpi, MixMode, Point, Rect, Rgb};
+    use dcpu32_win_user::pmwin::{DT_CENTER, DT_ERASERECT, DT_HALFTONE, DT_MNEMONIC,
+        DT_QUERYEXTENT, DT_TEXTATTRS, DT_VCENTER, DT_WORDBREAK};
+
+    let draw: unsafe extern "C" fn(
+        &Thread<'_>, Option<&mut Gpi<'_>>, i32, *const u8, Option<&mut RectL>, i32, i32, u32,
+    ) -> i32 = unsafe { core::mem::transmute(entry(267, b"WINDRAWTEXT")?) };
+    let last_error: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
+    let query: extern "C" fn(u32, i32, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(152, b"WINQUERYSYSCOLOR")?) };
+    let run = |ps: &mut Gpi<'_>, text: &[u8], rect: &mut RectL, flags| {
+        unsafe { draw(thread, Some(ps), -1, text.as_ptr(), Some(rect), -2, -1, flags) }
+    };
+    let mut bounds = RectL::new(0, 0, 40, 20);
+    if run(ps, b"AB\0", &mut bounds, DT_QUERYEXTENT | DT_CENTER | DT_VCENTER) != 2
+        || bounds != RectL::new(12, 3, 28, 17)
+    {
+        return Err(line!());
+    }
+    let mut bounds = RectL::new(0, 0, 10, 20);
+    if run(ps, b"one   two\0", &mut bounds, DT_QUERYEXTENT | DT_WORDBREAK) != 6
+        || bounds != RectL::new(0, 6, 24, 20)
+    {
+        return Err(line!());
+    }
+    let mut bounds = RectL::new(0, 0, 40, 20);
+    if run(ps, b"~A~~B\rZ\0", &mut bounds, DT_QUERYEXTENT | DT_MNEMONIC) != 6
+        || bounds != RectL::new(0, 6, 40, 20)
+    {
+        return Err(line!());
+    }
+
+    ps.set_mix(MixMode::Overwrite).map_err(|_| line!())?;
+    ps.set_attrs(2, 1, 0, &(-2i32).to_le_bytes()).map_err(|_| line!())?;
+    ps.fill_device_rectangle(Rect::new(60, 2, 92, 23), -1).map_err(|_| line!())?;
+    let mut rect = RectL::new(60, 2, 68, 16);
+    let saved = rect;
+    let position = ps.position();
+    let attrs = ps.formatted_text_colors();
+    let mut empty_clip = RectL::new(60, 2, 68, 2);
+    if run(ps, b"HH\0", &mut rect, 0) != 2 || rect != saved
+        || run(ps, b"HH\0", &mut empty_clip, 0) != 2
+        || ps.position() != position || ps.formatted_text_colors() != attrs
+    {
+        return Err(line!());
+    }
+    let mut half = RectL::new(76, 2, 84, 16);
+    if run(ps, b"H\0", &mut half, DT_TEXTATTRS | DT_HALFTONE) != 1 {
+        return Err(line!());
+    }
+    // Both pels are part of the upper left stroke of the Hercules 'H'.
+    for (x, expected) in [(61, Rgb::WHITE), (62, Rgb::WHITE), (69, Rgb::BLACK),
+        (77, Rgb::BLACK), (78, Rgb::WHITE)]
+    {
+        if ps.pel_at(Point::new(x, 13)) != Ok(expected) { return Err(line!()); }
+    }
+    let mut erased = RectL::new(60, 17, 64, 22);
+    let blank = ps.query_nearest_color(0, query(HWND_DESKTOP, -20, 0)).map_err(|_| line!())?;
+    if run(ps, b"\0", &mut erased, DT_ERASERECT) != 0
+        || ps.pel_at(Point::new(63, 21)) != Ok(blank)
+        || run(ps, b"A\0", &mut rect, 4) != 0 || last_error(thread, thread.anchor()) != 0x0008_1019
     {
         return Err(line!());
     }

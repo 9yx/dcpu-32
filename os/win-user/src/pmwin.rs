@@ -55,6 +55,21 @@ pub const DB_INTERIOR: u32 = 8;
 pub const DB_AREAATTRS: u32 = 0x0010;
 pub const DB_STANDARD: u32 = 0x0100;
 pub const DB_DLGBORDER: u32 = 0x0200;
+pub const DT_LEFT: u32 = 0;
+pub const DT_TOP: u32 = 0;
+pub const DT_QUERYEXTENT: u32 = 0x0002;
+pub const DT_UNDERSCORE: u32 = 0x0010;
+pub const DT_STRIKEOUT: u32 = 0x0020;
+pub const DT_TEXTATTRS: u32 = 0x0040;
+pub const DT_EXTERNALLEADING: u32 = 0x0080;
+pub const DT_CENTER: u32 = 0x0100;
+pub const DT_RIGHT: u32 = 0x0200;
+pub const DT_VCENTER: u32 = 0x0400;
+pub const DT_BOTTOM: u32 = 0x0800;
+pub const DT_HALFTONE: u32 = 0x1000;
+pub const DT_MNEMONIC: u32 = 0x2000;
+pub const DT_WORDBREAK: u32 = 0x4000;
+pub const DT_ERASERECT: u32 = 0x8000;
 pub const BMSG_POST: u16 = 0;
 pub const BMSG_SEND: u16 = 1;
 pub const BMSG_POSTQUEUE: u16 = 2;
@@ -592,4 +607,7 @@ pub struct QueueApi {
     pub draw_border: extern "C" fn(
         &Thread<'_>, Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&RectL>, i32, i32, i32, i32, u32,
     ) -> u32,
+    pub draw_text: unsafe extern "C" fn(
+        &Thread<'_>, Option<&mut dcpu32_gpi::Gpi<'_>>, i32, *const u8, Option<&mut RectL>, i32, i32, u32,
+    ) -> i32,
 }

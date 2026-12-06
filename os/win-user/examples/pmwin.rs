@@ -932,6 +932,17 @@ pub extern "C" fn WINDRAWBORDER(
     unsafe { (DCPU32_PMWIN_QUEUE.draw_border)(thread, ps, rect, x, y, foreground, background, flags) }
 }
 
+#[link_section = ".text.os2.267"]
+#[no_mangle]
+/// # Safety
+/// Text must be readable for count bytes, or NUL-terminated when count is -1.
+pub unsafe extern "C" fn WINDRAWTEXT(
+    thread: &Thread<'_>, ps: Option<&mut Gpi<'_>>, count: i32, text: *const u8,
+    rect: Option<&mut RectL>, foreground: i32, background: i32, flags: u32,
+) -> i32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.draw_text)(thread, ps, count, text, rect, foreground, background, flags) }
+}
+
 #[link_section = ".text.os2.268"]
 #[no_mangle]
 pub unsafe extern "C" fn WINDRAWBITMAP(

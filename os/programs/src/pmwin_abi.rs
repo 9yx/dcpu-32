@@ -12,6 +12,7 @@ use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLG
 use dcpu32_win_user::Point;
 
 mod atoms;
+mod draw_text;
 mod clipboard;
 mod window;
 
@@ -178,6 +179,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     load_bitmap,
     get_sys_bitmap,
     draw_border,
+    draw_text: draw_text::draw_text,
 };
 
 fn device_rect(rect: RectL) -> Rect {
