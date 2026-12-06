@@ -490,6 +490,9 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             character(thread, hwnd, first, second, style)
         }
         WM_BUTTON1DOWN | WM_MOUSEMOVE | WM_BUTTON1UP => {
+            if message == WM_MOUSEMOVE {
+                super::pointer::set_for_window(thread, hwnd, dcpu32_win_user::pmwin::SPTR_TEXT);
+            }
             let start = message == WM_BUTTON1DOWN;
             if start && is_window_enabled(thread, hwnd) != 0 {
                 set_focus(thread, HWND_DESKTOP, hwnd);

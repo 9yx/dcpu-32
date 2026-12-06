@@ -386,6 +386,20 @@ pub trait FrameSink {
     fn stage(&mut self, offset: usize, bytes: &[u8]);
     fn read_visible_row(&self, y: usize, row: &mut [u8; HGC_STRIDE]);
     fn write_visible_row(&mut self, y: usize, row: &[u8; HGC_STRIDE]);
+
+    fn read_visible_span(&self, y: usize, start: usize, bytes: &mut [u8]) {
+        let mut row = [0; HGC_STRIDE];
+        self.read_visible_row(y, &mut row);
+        bytes.copy_from_slice(&row[start..start + bytes.len()]);
+    }
+
+    fn write_visible_span(&mut self, y: usize, start: usize, bytes: &[u8]) {
+        let mut row = [0; HGC_STRIDE];
+        self.read_visible_row(y, &mut row);
+        row[start..start + bytes.len()].copy_from_slice(bytes);
+        self.write_visible_row(y, &row);
+    }
+
     fn present(&mut self);
     fn set_output_enabled(&mut self, enabled: bool);
     fn graphics_mode(&self) -> bool;

@@ -1,7 +1,7 @@
 use dcpu32_gpi::pointer::{DESKTOP_MASK_BYTES, DESKTOP_POINTER_SIDE, SPTR_ARROW};
 use crate::{EINVAL, EOVERFLOW};
 
-use super::{pm_queue::pointer::{PointerShape, SHARED_POINTER, SYSTEM_POINTER}, FrameSink, HGC_HEIGHT, HGC_STRIDE, HGC_WIDTH};
+use super::{pm_queue::pointer::{PointerShape, SHARED_POINTER, SYSTEM_POINTER}, FrameSink, HGC_HEIGHT, HGC_WIDTH};
 
 const SIDE: i32 = DESKTOP_POINTER_SIDE as i32;
 const SAVED_BYTES: usize = SIDE as usize / 8 + 1;
@@ -103,38 +103,71 @@ impl PointerOverlay {
         if end_x <= start_x || end_y <= start_y { return None; }
         let first = start_x as usize / 8;
         let end = (end_x as usize).div_ceil(8);
+        let source_x = first as i32 * 8 - left;
+        let first_source_byte = source_x.div_euclid(8);
+        let shift = source_x.rem_euclid(8) as u32;
+        let (and_mask, xor_mask) = shape.masks.split_at(DESKTOP_MASK_BYTES);
         let mut overlay = Self {
             first_row: start_y as usize, first_byte: first, width: end - first,
             rows: (end_y - start_y) as usize, saved: [[0; SAVED_BYTES]; SIDE as usize],
         };
-        let mut row = [0; HGC_STRIDE];
         for y in start_y..end_y {
-            display.read_visible_row(y as usize, &mut row);
-            overlay.saved[(y - start_y) as usize][..end - first].copy_from_slice(&row[first..end]);
+            let saved = &mut overlay.saved[(y - start_y) as usize];
+            display.read_visible_span(y as usize, first, &mut saved[..overlay.width]);
+            let mut row = *saved;
             let source_y = (SIDE - 1 - (y - top)) as usize;
-            for x in start_x..end_x {
-                let source_x = (x - left) as usize;
-                let source_bit = 0x80 >> (source_x % 8);
-                let source = source_y * (DESKTOP_POINTER_SIDE / 8) + source_x / 8;
-                let keep = shape.masks[source] & source_bit != 0;
-                let flip = shape.masks[DESKTOP_MASK_BYTES + source] & source_bit != 0;
-                let index = x as usize / 8;
-                let bit = 0x80 >> (x % 8);
-                if !keep { row[index] &= !bit; }
-                if flip { row[index] ^= bit; }
+            let stride = DESKTOP_POINTER_SIDE / 8;
+            let source_row = source_y * stride..(source_y + 1) * stride;
+            let and_row = &and_mask[source_row.clone()];
+            let xor_row = &xor_mask[source_row];
+            for (index, pixels) in row[..overlay.width].iter_mut().enumerate() {
+                let source_byte = first_source_byte + index as i32;
+                let keep = aligned_mask_byte(and_row, source_byte, shift, u8::MAX);
+                let flip = aligned_mask_byte(xor_row, source_byte, shift, 0);
+                *pixels = (*pixels & keep) ^ flip;
             }
-            display.write_visible_row(y as usize, &row);
+            display.write_visible_span(y as usize, first, &row[..overlay.width]);
         }
         Some(overlay)
     }
 
     pub(super) fn erase(self, display: &mut impl FrameSink) {
-        let mut row = [0; HGC_STRIDE];
         for (index, saved) in self.saved[..self.rows].iter().enumerate() {
-            let y = self.first_row + index;
-            display.read_visible_row(y, &mut row);
-            row[self.first_byte..self.first_byte + self.width].copy_from_slice(&saved[..self.width]);
-            display.write_visible_row(y, &row);
+            display.write_visible_span(self.first_row + index, self.first_byte, &saved[..self.width]);
+        }
+    }
+}
+
+fn aligned_mask_byte(row: &[u8], index: i32, shift: u32, transparent: u8) -> u8 {
+    let byte = |index| row.get(index as usize).copied().unwrap_or(transparent);
+    let pair = u16::from_be_bytes([byte(index), byte(index + 1)]);
+    ((pair << shift) >> 8) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_keep_uncovered_pels_at_every_alignment() {
+        let row = [0x82, 0x4c, 0xe9, 0x53];
+        for transparent in [0, u8::MAX] {
+            for start in -7i32..SIDE {
+                let expected = (0..8).fold(0, |mask, bit| {
+                    let pixel = start + bit;
+                    let set = if (0..SIDE).contains(&pixel) {
+                        row[pixel as usize / 8] >> (7 - pixel % 8) & 1
+                    } else {
+                        transparent & 1
+                    };
+                    (mask << 1) | set
+                });
+                assert_eq!(
+                    aligned_mask_byte(&row, start.div_euclid(8), start.rem_euclid(8) as u32, transparent),
+                    expected,
+                    "mask at bit {start}, outside fill {transparent}",
+                );
+            }
         }
     }
 }

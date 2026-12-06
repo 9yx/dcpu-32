@@ -26,8 +26,9 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut track_phase = 0;
     let mut hit_test = false;
     let mut sizing_pointer = false;
-    // Cover control editing, title-bar placement, modal painting, and tracking round trips.
-    for _ in 0..750_000 {
+    let mut sizing_client = false;
+    // Include the software pointer overlay during the control and painting round trips.
+    for _ in 0..1_500_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let sizing = b"native PMWIN sizing border\n";
@@ -35,6 +36,12 @@ fn loads_presentation_manager_queue_api_over_9p() {
             let height = machine.bus.hgc().unwrap().frame().height as u16;
             assert!(machine.bus.receive_pointer(434, height - 1 - 190, 0, 0));
             sizing_pointer = true;
+        }
+        let client = b"native PMWIN sizing client\n";
+        if !sizing_client && output.windows(client.len()).any(|line| line == client) {
+            let height = machine.bus.hgc().unwrap().frame().height as u16;
+            assert!(machine.bus.receive_pointer(370, height - 1 - 185, 0, 0));
+            sizing_client = true;
         }
         let static_pointer = b"native PMWIN static pointer\n";
         if !hit_test && output.windows(static_pointer.len()).any(|line| line == static_pointer) {
@@ -175,7 +182,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
             }
         }
         if output.windows(success.len()).any(|line| line == success) {
-            assert!(released && child_painted && hit_test && sizing_pointer);
+            assert!(released && child_painted && hit_test && sizing_pointer && sizing_client);
             assert_eq!(accelerator_keys, 3);
             assert!(menu_key && menu_help);
             assert_eq!(cursor_samples.len(), 3);

@@ -191,7 +191,11 @@ pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: 
         WM_PAINT => paint::paint(thread, hwnd),
         WM_CHAR => tracking::key(thread, hwnd, first, second),
         dcpu32_win_user::pmwin::WM_HELP => tracking::help(thread, hwnd),
-        0x70..=0x72 => tracking::pointer(thread, hwnd, message, first),
+        0x70 => {
+            super::pointer::set_for_window(thread, hwnd, dcpu32_win_user::pmwin::SPTR_ARROW);
+            tracking::pointer(thread, hwnd, message, first)
+        }
+        0x71..=0x72 => tracking::pointer(thread, hwnd, message, first),
         MM_STARTMENUMODE => tracking::begin(thread, hwnd, first as u16 != 0, (first >> 16) as u16 != 0),
         MM_ENDMENUMODE => {
             tracking::end_from(thread, hwnd, first as u16 != 0);

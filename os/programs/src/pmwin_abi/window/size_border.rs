@@ -95,7 +95,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 edges if edges == TF_LEFT | TF_TOP || edges == TF_RIGHT | TF_BOTTOM => SPTR_SIZENWSE,
                 _ => SPTR_SIZENESW,
             };
-            pointer::set_desktop(HWND_DESKTOP, pointer::query_system(HWND_DESKTOP, pointer, 0));
+            pointer::set_for_window(thread, hwnd, pointer);
             0
         }
         WM_BUTTON1DOWN => {

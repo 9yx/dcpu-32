@@ -172,6 +172,11 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let inverted = (iconic || title == 0) && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
             paint_control(thread, hwnd, iconic.then_some(if title == 0 { hwnd } else { title }), inverted, iconic, -14)
         }
+        id if id == u32::from(dcpu32_user::ninep::pm_queue::WM_MOUSEMOVE)
+            || id == dcpu32_win_user::pmwin::WM_CONTROLPOINTER =>
+        {
+            super::def_window_proc(thread, hwnd, message, first, second)
+        }
         WM_CALCFRAMERECT if first != 0 => {
             let style = query_window_ulong(thread, hwnd, -2);
             let flags = frame_flags(thread, hwnd);

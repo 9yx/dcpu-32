@@ -1,8 +1,25 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, pointer::DESKTOP_POINTER_SIDE, Gpi, Point};
 use dcpu32_user::ninep::pm_queue::{self, pointer::{PointerShape, POINTER_SHAPE_BYTES, SHARED_POINTER, SYSTEM_POINTER}};
-use dcpu32_win_user::pmwin::{system_pointer_size, PointerImage, PointerResource, DESKTOP_WINDOW, HWND_DESKTOP};
+use dcpu32_win_user::pmwin::{system_pointer_size, PointerImage, PointerResource, Thread,
+    DESKTOP_WINDOW, HWND_DESKTOP, HWND_OBJECT, QW_OWNER, WM_CONTROLPOINTER};
 
-use super::{desktop_record, desktop_result, query_sys_value, read_resource_module, session_window, WINDOWS};
+use super::{desktop_record, desktop_result, query_sys_value, query_window, query_window_ushort,
+    read_resource_module, session_window, WINDOWS};
+
+pub(super) fn set_for_window(thread: &mut Thread<'_>, hwnd: u32, system_id: i16) {
+    if session_window(hwnd) != HWND_DESKTOP && thread.window_proc(hwnd).is_none() { return; }
+    let default = query_system(HWND_DESKTOP, system_id, 0);
+    let owner = query_window(thread, hwnd, QW_OWNER, 0);
+    if session_window(owner) > HWND_OBJECT && owner != hwnd {
+        let id = query_window_ushort(thread, hwnd, -1);
+        let override_pointer = super::super::send_window(
+            thread, owner, WM_CONTROLPOINTER as u16, usize::from(id), default as usize,
+        ) as u32;
+        if thread.window_proc(hwnd).is_none() { return; }
+        if override_pointer != 0 && set_desktop(HWND_DESKTOP, override_pointer) != 0 { return; }
+    }
+    set_desktop(HWND_DESKTOP, default);
+}
 
 fn dimensions(desktop: u32, pointer_size: bool) -> Point {
     let index = if pointer_size { 40 } else { 38 };

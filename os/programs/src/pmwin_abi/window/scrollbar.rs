@@ -364,7 +364,11 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let Some(params) = (unsafe { (first as *const WindowParams).as_ref() }) else { return 0; };
             usize::from(set_params(thread, hwnd, params))
         }
-        WM_MOUSEMOVE | WM_BUTTON1DOWN | WM_BUTTON1UP | WM_BUTTON1DBLCLK => interact(thread, hwnd, message, first),
+        WM_MOUSEMOVE => {
+            super::pointer::set_for_window(thread, hwnd, dcpu32_win_user::pmwin::SPTR_ARROW);
+            interact(thread, hwnd, message, first)
+        }
+        WM_BUTTON1DOWN | WM_BUTTON1UP | WM_BUTTON1DBLCLK => interact(thread, hwnd, message, first),
         WM_TIMER if first as u16 == TID_SCROLL => interact(thread, hwnd, message, 0),
         SBM_QUERYPOS => with_bar(hwnd, |bar| bar.position as usize).unwrap_or(0),
         SBM_QUERYRANGE => with_bar(hwnd, |bar| bar.first as usize | ((bar.last as usize) << 16)).unwrap_or(0),

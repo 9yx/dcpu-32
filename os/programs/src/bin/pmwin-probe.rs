@@ -3796,14 +3796,26 @@ fn check_titlebar(
 
 extern "C" fn veto_track(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize { 0 }
 
+extern "C" fn sizing_pointer_owner(
+    _: &mut Thread<'_>, _: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    use dcpu32_user::ninep::pm_queue::pointer::SYSTEM_POINTER;
+    use dcpu32_win_user::pmwin::{SPTR_ARROW, SPTR_WAIT, WM_CONTROLPOINTER};
+    if message == WM_CONTROLPOINTER && first == 57 && second == (SYSTEM_POINTER | SPTR_ARROW as u32) as usize {
+        (SYSTEM_POINTER | SPTR_WAIT as u32) as usize
+    } else {
+        0
+    }
+}
+
 #[inline(never)]
 fn check_size_border(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
     hab: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::{pmwin::{
-        FrameCreateData, FID_SIZEBORDER, SPTR_SIZEWE, SWP_MOVE, SWP_SHOW, SWP_SIZE, TF_BOTTOM, TF_LEFT, TF_RIGHT,
-        TrackInfo, WC_FRAME, WM_CHAR, WM_QUERYTRACKINFO, WM_TRACKFRAME,
+        FrameCreateData, FID_SIZEBORDER, SPTR_ARROW, SPTR_SIZEWE, SPTR_WAIT, SWP_MOVE, SWP_SHOW, SWP_SIZE,
+        TF_BOTTOM, TF_LEFT, TF_RIGHT, TrackInfo, WC_FRAME, WM_CHAR, WM_CONTROLPOINTER, WM_QUERYTRACKINFO, WM_TRACKFRAME,
     }, Point};
     let standard: WindowProc = unsafe { core::mem::transmute(entry(189, b"WINSIZEWNDPROC")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
@@ -3828,6 +3840,7 @@ fn check_size_border(
         unsafe { core::mem::transmute(entry(92, b"WINSETPOINTER")?) };
     let system_pointer: extern "C" fn(u32, i16, u32) -> u32 =
         unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
+    let default_proc: WindowProc = unsafe { core::mem::transmute(entry(178, b"WINDEFWINDOWPROC")?) };
 
     let data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
         flags: 8, module: 0, resource_id: 0 };
@@ -3882,7 +3895,34 @@ fn check_size_border(
     let mut sized = WindowPos::default();
     if query(thread, frame, Some(&mut sized)) != 1
         || (sized.x, sized.y, sized.width, sized.height) != (335, 145, 108, 100)
-        || destroy(thread, frame) != 1
+    {
+        return Err(line!());
+    }
+    let owner = api.new_object(thread);
+    let client = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 57, behind: HWND_TOP,
+        owner, height: 45, width: 50, y: 20, x: 20, style: 0x8000_0000,
+        text: core::ptr::null(), class: 0xffff_0005usize as *const u8, parent: frame,
+    }) };
+    while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
+    if owner == 0 || client == 0 { return Err(line!()); }
+    write_all(1, b"native PMWIN sizing client\n").map_err(|_| line!())?;
+    if (api.get)(thread, hab, Some(&mut message), client, 0x70, 0x70) != 1
+        || (message.window, message.param1) != (client, 20 << 16 | 15)
+    {
+        return Err(line!());
+    }
+    dispatch(thread, hab, Some(&message));
+    let arrow = system_pointer(HWND_DESKTOP, SPTR_ARROW, 0);
+    if get_pointer(HWND_DESKTOP) != arrow
+        || default_proc(thread, owner, WM_CONTROLPOINTER, 57, arrow as usize) != arrow as usize
+        || subclass(owner, Some(sizing_pointer_owner)).is_none()
+    {
+        return Err(line!());
+    }
+    send(thread, client, 0x70, message.param1 as usize, 0);
+    if get_pointer(HWND_DESKTOP) != system_pointer(HWND_DESKTOP, SPTR_WAIT, 0)
+        || destroy(thread, frame) != 1 || destroy(thread, owner) != 1
         || warp(thread, HWND_DESKTOP, old_pointer.x as i16, old_pointer.y as i16) != 1
         || set_pointer(HWND_DESKTOP, old_shape) != 1
     {

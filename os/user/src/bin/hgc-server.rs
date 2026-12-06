@@ -199,19 +199,27 @@ impl FrameSink for Hercules {
     }
 
     fn read_visible_row(&self, y: usize, row: &mut [u8; HGC_STRIDE]) {
-        if !self.graphics_mode() { row.fill(0); return; }
+        self.read_visible_span(y, 0, row);
+    }
+
+    fn read_visible_span(&self, y: usize, start: usize, bytes: &mut [u8]) {
+        if !self.graphics_mode() { bytes.fill(0); return; }
         let page = usize::from(self.mode & PAGE_ONE != 0);
-        let address = Self::row_address(page, y);
-        for (index, byte) in row.iter_mut().enumerate() {
+        let address = Self::row_address(page, y) + start;
+        for (index, byte) in bytes.iter_mut().enumerate() {
             *byte = unsafe { ((address + index) as *const u8).read_volatile() };
         }
     }
 
     fn write_visible_row(&mut self, y: usize, row: &[u8; HGC_STRIDE]) {
+        self.write_visible_span(y, 0, row);
+    }
+
+    fn write_visible_span(&mut self, y: usize, start: usize, bytes: &[u8]) {
         if !Self::attached() { return; }
         let page = usize::from(self.mode & PAGE_ONE != 0);
-        let address = Self::row_address(page, y);
-        for (index, &byte) in row.iter().enumerate() {
+        let address = Self::row_address(page, y) + start;
+        for (index, &byte) in bytes.iter().enumerate() {
             unsafe { ((address + index) as *mut u8).write_volatile(byte) };
         }
     }

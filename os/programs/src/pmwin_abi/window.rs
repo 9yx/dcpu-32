@@ -1785,6 +1785,10 @@ pub(super) extern "C" fn def_window_proc(
 ) -> usize {
     match id {
         wire::WM_HITTEST if is_window_enabled(thread, hwnd) == 0 => return wire::HT_ERROR as usize,
+        dcpu32_win_user::pmwin::WM_CONTROLPOINTER => return second,
+        id if id == u32::from(wire::WM_MOUSEMOVE) => {
+            pointer::set_for_window(thread, hwnd, dcpu32_win_user::pmwin::SPTR_ARROW);
+        }
         dcpu32_win_user::pmwin::WM_MENUSELECT => return 1,
         dcpu32_win_user::pmwin::WM_HELP => return help::default_window(thread, hwnd, first, second),
         dcpu32_win_user::pmwin::WM_CHAR if menu::tracking::activate_for_child(thread, hwnd, first, second) => return 1,

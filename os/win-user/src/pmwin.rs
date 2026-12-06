@@ -86,6 +86,7 @@ pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
 pub const WM_COMMAND: u32 = 0x0020;
 pub const WM_SYSCOMMAND: u32 = 0x0021;
+pub const WM_CONTROLPOINTER: u32 = 0x0038;
 pub const WM_HELP: u32 = 0x0022;
 pub const WM_INITMENU: u32 = 0x0033;
 pub const WM_MENUSELECT: u32 = 0x0034;
