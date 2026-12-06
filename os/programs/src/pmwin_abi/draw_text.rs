@@ -46,10 +46,7 @@ fn format_text(
     flags: u32,
 ) -> GpiResult<i32> {
     crate::gpi_window_dc::select_system_font(ps)?;
-    // The logical line consumes the first CR or LF, including it in the returned byte count.
-    let line_end = text.iter().position(|&byte| matches!(byte, b'\r' | b'\n')).map_or(text.len(), |i| i + 1);
-    let source = &text[..line_end];
-    let (text, prefix) = line_text(source, flags & DT_MNEMONIC != 0)?;
+    let (text, prefix) = line_text(first_line(text), flags & DT_MNEMONIC != 0)?;
     let clip = super::device_rect(*rect);
     let width = clip.right.saturating_sub(clip.left);
     let height = clip.top.saturating_sub(clip.bottom);
@@ -106,6 +103,21 @@ fn format_text(
         })?;
     }
     Ok(consumed)
+}
+
+fn first_line(text: &[u8]) -> &[u8] {
+    // Include the line terminator in the byte count returned by WinDrawText.
+    let end = text.iter().position(|&byte| matches!(byte, b'\r' | b'\n')).map_or(text.len(), |i| i + 1);
+    &text[..end]
+}
+
+pub(super) fn button_label_size(text: &[u8]) -> Point {
+    let line = first_line(text);
+    if line.is_empty() { return Point::default(); }
+    let mnemonic = line[..line.len() - usize::from(matches!(line.last(), Some(b'\r' | b'\n')))]
+        .windows(2).any(|pair| pair[0] == b'~');
+    let cell = crate::gpi_window_dc::system_font_cell();
+    Point::new(cell.x * (line.len() as i32 - i32::from(mnemonic)), cell.y)
 }
 
 fn measure(ps: &Gpi<'_>, text: &[u8]) -> GpiResult<Rect> {

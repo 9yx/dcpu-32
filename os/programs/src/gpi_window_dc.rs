@@ -21,6 +21,11 @@ static SYSTEM_FONT: [ImageFont<'static>; 1] = [ImageFont::hercules(
     include_bytes!("../../../crates/hgc/assets/mda9.f14"),
 )];
 
+pub(crate) fn system_font_cell() -> Point {
+    let glyph = SYSTEM_FONT[0].glyph(u16::from(b' '));
+    Point::new(glyph.advance, i32::from(glyph.height))
+}
+
 pub(crate) fn select_system_font(ps: &mut Gpi<'_>) -> GpiResult<()> {
     if ps.char_set() == 0 && ps.current_font().is_err() {
         ps.set_font_catalog(FontCatalog { public: &SYSTEM_FONT, private: &[] })?;

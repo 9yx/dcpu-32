@@ -1384,13 +1384,43 @@ fn check_buttons(
         let bitmap = Bitmap::new(BitmapInfo { width: 2, height: 1, bits: 1 }, &[], &pixels).map_err(|_| line!())?;
         let data = ButtonControlData { image: core::ptr::from_ref(&bitmap) as u32, ..checked };
         unsafe { (api.create_window)(thread, &CreateWindow {
-            parent: HWND_DESKTOP, owner, behind: HWND_TOP, id: 0x534, x: 90, y: 80, width: 40, height: 20,
-            style: 0x8000_0040, class: 0xffff_0003usize as *const u8, text: core::ptr::null(),
+            parent: HWND_DESKTOP, owner, behind: HWND_TOP, id: 0x534, x: 90, y: 80, width: -1, height: 20,
+            style: 0x8000_4040, class: 0xffff_0003usize as *const u8, text: core::ptr::null(),
             control: core::ptr::from_ref(&data).cast(), presentation: core::ptr::null(),
         }) }
     };
     check_button_bitmap(entry, thread, bitmap_window)?;
+    let notebook = create(thread, 43, 8, empty);
+    check_button_autosize(entry, thread, send, help, notebook, bitmap_window)?;
+    if destroy(thread, notebook) != 1 { return Err(line!()); }
     if destroy(thread, bitmap_window) != 1 || destroy(thread, owner) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_button_autosize(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    send: SendWindow, normal: u32, notebook: u32, bitmap: u32,
+) -> Result<(), u32> {
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let set_title: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    let mut position = WindowPos::default();
+    if query(thread, bitmap, Some(&mut position)) != 1 || position.width != 12 || position.height != 20
+        || send(thread, normal, 0x128, 0, 0) != 0
+        || notebook == 0 || send(thread, notebook, 0x128, 0, 0) != 1
+        || query(thread, notebook, Some(&mut position)) != 1
+    {
+        return Err(line!());
+    }
+    let first = position;
+    if unsafe { set_title(thread, notebook, c"~Longer notebook caption".as_ptr().cast()) } != 1
+        || send(thread, notebook, 0x128, 0, 0) != 1
+        || query(thread, notebook, Some(&mut position)) != 1
+        || position.width <= first.width
+        || (position.x, position.y, position.height) != (first.x, first.y, first.height)
+    { return Err(line!()); }
     Ok(())
 }
 
@@ -2980,7 +3010,8 @@ fn check_dialog_construction(
     module[160..286].copy_from_slice(&template);
     // Allow the button to paint independently of the test dialog procedure.
     module[186..190].copy_from_slice(&0xa000_0000_u32.to_le_bytes());
-    module[246..250].copy_from_slice(&0x8002_0040_u32.to_le_bytes());
+    module[246..250].copy_from_slice(&0x8002_4040_u32.to_le_bytes());
+    word(&mut module, 254, u16::MAX);
     module[269..271].copy_from_slice(b"#1");
     module[320..346].copy_from_slice(&[
         b'B', b'M', 36, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0,

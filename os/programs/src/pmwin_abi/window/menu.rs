@@ -141,7 +141,7 @@ fn instantiate(
         control: ptr::null(),
         presentation: ptr::null(),
     };
-    let hwnd = create_named_window(thread, queue, &create, CLASS_NAME, CLASS);
+    let hwnd = create_named_window(thread, queue, &create, CLASS_NAME, CLASS, None);
     if hwnd == 0 {
         return None;
     }

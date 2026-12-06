@@ -133,7 +133,7 @@ fn create_box(
                 | if id == MBID_HELP { super::button::BS_HELP } else { 0 },
             text: LABELS[usize::from(id - 1)].as_ptr().cast(), class: ptr::null(),
         };
-        let hwnd = super::create_named_window(thread, queue, &button, b"#3", class);
+        let hwnd = super::create_named_window(thread, queue, &button, b"#3", class, None);
         if hwnd == 0 { return rollback(thread); }
         handles[index] = (id, hwnd);
     }

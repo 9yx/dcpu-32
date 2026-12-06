@@ -562,7 +562,7 @@ fn add_controls(
         };
         let proc = if flag == FCF_TITLEBAR { title_proc } else { control_proc };
         let control = ClassInfo { style: style & 0x0e00_0000, proc: Some(proc), window_data: 0 };
-        let child = create_named_window(thread, queue, &create, class, control);
+        let child = create_named_window(thread, queue, &create, class, control, None);
         created[index] = child;
         if child == 0 || (flag == FCF_TITLEBAR && !store_title(child, title)) {
             discard_controls(thread, &created);
@@ -605,7 +605,7 @@ fn create_frame_window(
     thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, flags: u32, title: &[u8], resources: (u32, u16),
 ) -> u32 {
     let hidden = CreateWindow { style: create.style & !WS_VISIBLE, ..*create };
-    let hwnd = create_named_window(thread, queue, &hidden, CLASS_NAME, CLASS);
+    let hwnd = create_named_window(thread, queue, &hidden, CLASS_NAME, CLASS, None);
     if hwnd == 0 { return 0; }
     if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title, resources).is_none()
         || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1)

@@ -1,13 +1,14 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource}, Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::{ButtonControlData, ClassInfo, CreateWindow, Paint, PointerImage, PointerResource,
-    RectL, Thread, UserButton, DP_HALFTONED, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
+    RectL, Thread, UserButton, WindowPos, DP_HALFTONED, DT_CENTER, DT_MNEMONIC,
+    DT_VCENTER, SWP_NOADJUST, SWP_SIZE,
     HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
     WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND, WS_TABSTOP};
 
 use super::{alloc::boxed::Box, control_bitmap::ControlBitmap, dialog, enum_dialog_item, invalidate_rect,
     is_window_enabled, pointer, query_capture, query_sys_value, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus,
-    set_window_bits, set_window_ulong, with_title, WINDOWS};
+    set_window_bits, set_window_pos, set_window_ulong, with_title, WINDOWS};
 
 const BM_CLICK: u32 = 0x0120;
 const BM_QUERYCHECKINDEX: u32 = 0x0121;
@@ -16,6 +17,7 @@ const BM_SETHILITE: u32 = 0x0123;
 const BM_QUERYCHECK: u32 = 0x0124;
 const BM_SETCHECK: u32 = 0x0125;
 const BM_SETDEFAULT: u32 = 0x0126;
+const BM_AUTOSIZE: u32 = 0x0128;
 const WM_CONTROL: u16 = 0x0030;
 const WM_QUERYDLGCODE: u32 = 0x003a;
 const WM_BUTTON1DOWN: u32 = 0x0071;
@@ -31,6 +33,7 @@ const BS_SYSCOMMAND: u32 = 0x0200;
 pub(super) const BS_DEFAULT: u32 = 0x0400;
 const BS_NOPOINTERFOCUS: u32 = 0x0800;
 const BS_NOBORDER: u32 = 0x1000;
+const BS_AUTOSIZE: u32 = 0x4000;
 const PUSH: u32 = 0;
 const CHECK: u32 = 1;
 const AUTO_CHECK: u32 = 2;
@@ -39,6 +42,9 @@ const AUTO_RADIO: u32 = 4;
 const THREE_STATE: u32 = 5;
 const AUTO_THREE_STATE: u32 = 6;
 const USER: u32 = 7;
+const NOTEBOOK: u32 = 8;
+const MARK_SIZE: i32 = 14;
+const MARK_GAP: i32 = 4;
 pub(super) const CONTROL_DATA_BYTES: usize = core::mem::size_of::<ButtonControlData>();
 const BN_PAINT: u32 = 3;
 const BDS_HILITED: u32 = 0x0100;
@@ -61,7 +67,7 @@ pub(super) enum Image {
 }
 
 fn image_style(style: u32) -> bool {
-    primary(style) == PUSH && style & IMAGE_STYLES != 0
+    push_button(primary(style)) && style & IMAGE_STYLES != 0
 }
 
 unsafe fn image_from_handle(style: u32, handle: u32) -> Option<Image> {
@@ -93,7 +99,7 @@ fn store_image(hwnd: u32, image: Image) {
     });
 }
 
-pub(super) fn set_resource_image(thread: &Thread<'_>, hwnd: u32, style: u32, module: &[u8]) {
+pub(super) fn set_resource_image(hwnd: u32, style: u32, module: &[u8]) {
     if !image_style(style) { return; }
     let Some(id) = with_title(hwnd, |text| resource_label(text).map(|(id, _)| id)).flatten() else { return; };
     let image = if style & BS_BITMAP != 0 {
@@ -105,8 +111,48 @@ pub(super) fn set_resource_image(thread: &Thread<'_>, hwnd: u32, style: u32, mod
     };
     if let Some(image) = image {
         store_image(hwnd, image);
-        invalidate_rect(thread, hwnd, None, 0);
     }
+}
+
+pub(super) fn auto_size_dimensions(style: u32, width: i32, height: i32) -> bool {
+    style & BS_AUTOSIZE != 0 && width >= -1 && height >= -1
+}
+
+fn push_button(kind: u32) -> bool { matches!(kind, PUSH | NOTEBOOK) }
+
+fn caption(style: u32, text: &[u8]) -> &[u8] {
+    if !image_style(style) { text }
+    else if style & BS_TEXT == 0 { &[] }
+    else { resource_label(text).map_or(text, |(_, caption)| caption) }
+}
+
+fn border_width(style: u32) -> i32 {
+    if style & BS_NOBORDER != 0 { 0 }
+    else if style & BS_DEFAULT != 0 { 2 }
+    else { 1 }
+}
+
+#[inline(never)]
+pub(super) fn preferred_size(hwnd: u32, style: u32) -> Option<Point> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd)?;
+        let text = caption(style, entry.title.as_deref().unwrap_or_default());
+        let label = super::super::draw_text::button_label_size(text);
+        let picture = entry.button_image.as_ref().filter(|_| image_style(style)).and_then(|image| image.size(style));
+        let mut width = label.x;
+        let mut height = label.y;
+        if let Some(image) = picture {
+            width = width.max(image.x);
+            height += image.y;
+        }
+        if matches!(primary(style), CHECK..=AUTO_THREE_STATE) {
+            width += MARK_SIZE + MARK_GAP;
+            height = height.max(MARK_SIZE);
+        }
+        let border = 2 * border_width(style);
+        Some(Point::new((width + 8 + border).min(i32::from(i16::MAX)),
+            (height + 4 + border).min(i32::from(i16::MAX))))
+    }).flatten()
 }
 
 fn state<T>(hwnd: u32, action: impl FnOnce(&mut Option<State>) -> T) -> Option<T> {
@@ -202,8 +248,8 @@ fn activate(thread: &mut Thread<'_>, hwnd: u32, style: u32, mouse: bool, double:
     if owner == 0 { return; }
     let id = u32::from(query_window_ushort(thread, hwnd, -1));
     let message = if style & BS_HELP != 0 { WM_HELP }
-        else if style & BS_SYSCOMMAND != 0 && kind == PUSH { WM_SYSCOMMAND }
-        else if kind == PUSH { WM_COMMAND } else { 0 };
+        else if style & BS_SYSCOMMAND != 0 && push_button(kind) { WM_SYSCOMMAND }
+        else if push_button(kind) { WM_COMMAND } else { 0 };
     if message != 0 {
         let source = 1 | (u32::from(mouse) << 16);
         super::super::post_window(thread, owner, message as u16, id, source);
@@ -267,13 +313,22 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         }
         BM_SETDEFAULT => {
             let style = style(thread, hwnd);
-            if !matches!(primary(style), PUSH | USER) { return 0; }
+            if !push_button(primary(style)) && primary(style) != USER { return 0; }
             let value = (style & !BS_DEFAULT) | if first as u16 != 0 { BS_DEFAULT } else { 0 };
             if value != style {
                 set_window_ulong(thread, hwnd, -2, value);
                 redraw(thread, hwnd);
             }
             1
+        }
+        BM_AUTOSIZE => {
+            let style = style(thread, hwnd);
+            if primary(style) != NOTEBOOK { return 0; }
+            let Some(size) = preferred_size(hwnd, style) else { return 0; };
+            set_window_pos(thread, &WindowPos {
+                flags: SWP_SIZE | SWP_NOADJUST, window: hwnd, width: size.x, height: size.y,
+                ..WindowPos::default()
+            }) as usize
         }
         WM_QUERYDLGCODE => {
             let style = style(thread, hwnd);
@@ -373,7 +428,7 @@ fn draw_standard_button(
 ) {
     super::super::fill_rect(Some(ps), Some(&bounds), -14);
     if matches!(primary(style), CHECK..=AUTO_THREE_STATE) {
-        let side = bounds.top.min(14);
+        let side = bounds.top.min(MARK_SIZE);
         let bottom = (bounds.top - side) / 2;
         let mark = RectL::new(0, bottom, side, bottom + side);
         super::super::draw_border(thread, Some(ps), Some(&mark), 1, 1, -1, -14, 0);
@@ -381,22 +436,19 @@ fn draw_standard_button(
             let selected = RectL::new(3, bottom + 3, side - 3, if button.check == 1 { bottom + side - 3 } else { bottom + side / 2 });
             super::super::fill_rect(Some(ps), Some(&selected), -1);
         }
-        bounds.left = side + 4;
-    } else if style & BS_NOBORDER == 0 {
-        let edge = if style & BS_DEFAULT != 0 { 2 } else { 1 };
+        bounds.left = side + MARK_GAP;
+    } else if let edge @ 1..=2 = border_width(style) {
         super::super::draw_border(thread, Some(ps), Some(&bounds), edge, edge, -1, -14, 0);
     }
     let flags = DT_VCENTER | DT_MNEMONIC | if bounds.left == 0 { DT_CENTER } else { 0 };
     let halftone = image_style(style) && is_window_enabled(thread, hwnd) == 0;
     WINDOWS.with_table(|table| {
         let Some(entry) = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd) else { return; };
-        let mut text = entry.title.as_deref().unwrap_or_default();
+        let text = caption(style, entry.title.as_deref().unwrap_or_default());
         let mut area = bounds;
         if image_style(style) {
-            text = if style & BS_TEXT == 0 { &[] }
-                else { resource_label(text).map_or(text, |(_, caption)| caption) };
             if let Some(image) = &entry.button_image {
-                let caption_height = if text.is_empty() { 0 } else { 14 };
+                let caption_height = super::super::draw_text::button_label_size(text).y;
                 let image_area = Rect::new(area.left, area.bottom + caption_height, area.right, area.top);
                 draw_image(ps, image, style, image_area, halftone);
                 area.top = area.bottom + caption_height;
@@ -418,22 +470,29 @@ fn centered(area: Rect, width: i32, height: i32) -> Rect {
     Rect::new(x, y, x + width, y + height)
 }
 
+impl Image {
+    fn size(&self, style: u32) -> Option<Point> {
+        match self {
+            Self::Bitmap(bitmap) => Some(Point::new(i32::from(bitmap.info.width), i32::from(bitmap.info.height))),
+            Self::Icon(icon) => {
+                let info = icon.bitmap()?.parameters();
+                let divisor = if style & BS_MINIICON == 0 { 1 } else { 2 };
+                Some(Point::new(i32::from(info.width) / divisor, i32::from(info.height) / (2 * divisor)))
+            }
+        }
+    }
+}
+
 fn draw_image(ps: &mut Gpi<'_>, image: &Image, style: u32, area: Rect, halftone: bool) {
     if area.is_empty() { return; }
+    let Some(Point { x: width, y: height }) = image.size(style) else { return; };
     match image {
         Image::Bitmap(bitmap) => {
             let Some(bitmap) = bitmap.view() else { return; };
-            let info = bitmap.parameters();
-            let (width, height) = (i32::from(info.width), i32::from(info.height));
             let source = Rect::new(0, 0, width, height);
             let _ = ps.draw_device_bitmap(&bitmap, source, centered(area, width, height), None, false, halftone);
         }
         Image::Icon(icon) => {
-            let Some(bitmap) = icon.bitmap() else { return; };
-            let info = bitmap.parameters();
-            let divisor = if style & BS_MINIICON == 0 { 1 } else { 2 };
-            let width = i32::from(info.width) / divisor;
-            let height = i32::from(info.height) / (2 * divisor);
             icon.draw_in(ps, centered(area, width, height), if halftone { DP_HALFTONED } else { 0 });
         }
     }

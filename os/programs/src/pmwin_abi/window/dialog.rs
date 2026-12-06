@@ -8,7 +8,7 @@ use dcpu32_win_user::{pmwin::{
 }, Point};
 
 use super::{
-    button, call_local_window, create_window, destroy_window, dispatch_message, enable_window, frame,
+    button, call_local_window, create_window_with_resources, destroy_window, dispatch_message, enable_window, frame,
     is_window_enabled, query_focus, query_window, query_window_ulong, read_resource_module,
     register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
@@ -219,7 +219,12 @@ fn create_item(
         }
     };
     let [x, y, width, height] = item.position.map(i32::from);
-    if width < 0 || height < 0 { return 0; }
+    let button_class = matches!(item.class, DialogClass::System(3) | DialogClass::Named(b"#3"));
+    if (width < 0 || height < 0)
+        && (!button_class || !button::auto_size_dimensions(item.style, width, height))
+    {
+        return 0;
+    }
     let origin = dialog_point(Point::new(x, y), true);
     let size = dialog_point(Point::new(width, height), true);
     if i16::try_from(origin.x).is_err() || i16::try_from(size.x).is_err() { return 0; }
@@ -228,7 +233,6 @@ fn create_item(
 
     let frame_data;
     let button_data;
-    let button_class = matches!(item.class, DialogClass::System(3) | DialogClass::Named(b"#3"));
     let control = if matches!(item.class, DialogClass::System(1)) {
         let flags = match item.control_data {
             Some(data) => {
@@ -253,15 +257,12 @@ fn create_item(
     let create = CreateWindow {
         presentation: ptr::null(), control, id: u32::from(item.id),
         behind: if dialog == 0 { HWND_TOP } else { HWND_BOTTOM }, owner,
-        height: size.y, width: size.x, y: origin.y, x: origin.x, parent,
+        height: if height == -1 { height } else { size.y },
+        width: if width == -1 { width } else { size.x }, y: origin.y, x: origin.x, parent,
         style: if dialog == 0 { item.style & !WS_VISIBLE } else { item.style },
         text: text.as_ptr(), class,
     };
-    let window = unsafe { create_window(thread, &create) };
-    if window != 0 && button_class {
-        if let Some(module) = module { button::set_resource_image(thread, window, item.style, module); }
-    }
-    window
+    unsafe { create_window_with_resources(thread, &create, module) }
 }
 
 fn item_text(thread: &mut Thread<'_>, dialog: u32, source: &[u8]) -> Option<dcpu32_user::allocator::Buffer<u8>> {

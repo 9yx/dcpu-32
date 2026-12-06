@@ -1249,20 +1249,32 @@ fn wait_for_destroy(fd: i32, hwnd: u32) -> bool {
 }
 
 pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &CreateWindow) -> u32 {
+    unsafe { create_window_with_resources(thread, create, None) }
+}
+
+unsafe fn create_window_with_resources(thread: &mut Thread<'_>, create: &CreateWindow, module: Option<&[u8]>) -> u32 {
     if !thread.window_child_allowed(create.parent)
-        || !create.presentation.is_null() || create.width < 0 || create.height < 0
+        || !create.presentation.is_null()
         || !matches!(create.behind, HWND_TOP | HWND_BOTTOM)
     {
         return 0;
     }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     let Some(name) = (unsafe { class_name(create.class) }) else { return 0; };
+    if (create.width < 0 || create.height < 0)
+        && (name != b"#3" || !button::auto_size_dimensions(create.style, create.width, create.height))
+    {
+        return 0;
+    }
     if name == frame::CLASS_NAME { return unsafe { frame::create_frame(thread, queue, create) }; }
     let Some(class) = window_class(name) else { return 0; };
-    create_named_window(thread, queue, create, name, class)
+    create_named_window(thread, queue, create, name, class, module)
 }
 
-fn create_named_window(thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, name: &[u8], class: ClassInfo) -> u32 {
+fn create_named_window(
+    thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, name: &[u8], class: ClassInfo,
+    module: Option<&[u8]>,
+) -> u32 {
     let Some(proc) = class.proc else { return 0; };
 
     let parent = match create.parent {
@@ -1313,6 +1325,17 @@ fn create_named_window(thread: &mut Thread<'_>, queue: i32, create: &CreateWindo
     if proc(thread, hwnd, WM_CREATE, create.control as usize, info_ptr as usize) != 0 {
         release_window(thread, hwnd, false);
         return 0;
+    }
+    if name == b"#3" {
+        if let Some(module) = module { button::set_resource_image(hwnd, create.style, module); }
+        if position.width == -1 || position.height == -1 {
+            let Some(size) = button::preferred_size(hwnd, create.style) else {
+                release_window(thread, hwnd, false);
+                return 0;
+            };
+            if position.width == -1 { position.width = size.x; }
+            if position.height == -1 { position.height = size.y; }
+        }
     }
     let Some(proc) = thread.window_proc(hwnd) else { return 0; };
     let mut adjusted = position;
