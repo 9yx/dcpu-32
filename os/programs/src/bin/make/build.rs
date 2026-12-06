@@ -272,11 +272,13 @@ impl<'a, P: Port> Build<'a, P> {
             return Pending;
         }
         let (archive_path, member) = archive.unwrap_or((target, b""));
+        let inferred_archive_source = archive.and(plan.implicit.as_deref());
         let automatic = Automatic {
             target: archive_path, member,
             first: plan.implicit.as_deref().or(prerequisites.first().copied())
                 .unwrap_or(if self.description.rules.contains_key(target) { b"" } else { target }),
-            newer: &newer, prerequisites: &prerequisites, stem: plan.stem.as_deref(),
+            newer: inferred_archive_source.unwrap_or(&newer),
+            prerequisites: &prerequisites, inferred_archive_source, stem: plan.stem.as_deref(),
         };
         // Each invocation already owns one slot, including when its parent is a make.
         let token = if self.jobs.iter().all(|job| job.token) { false } else {

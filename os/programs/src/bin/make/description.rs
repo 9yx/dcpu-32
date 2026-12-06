@@ -55,6 +55,7 @@ pub(super) struct Automatic<'a> {
     pub first: &'a [u8],
     pub newer: &'a [u8],
     pub prerequisites: &'a [&'a [u8]],
+    pub inferred_archive_source: Option<&'a [u8]>,
     pub stem: Option<&'a [u8]>,
 }
 
@@ -402,6 +403,9 @@ impl Description {
             b'?' => return append_paths(output, words(automatic.newer), part),
             b'+' => return append_paths(output, automatic.prerequisites.iter().copied(), part),
             b'^' => {
+                if let Some(source) = automatic.inferred_archive_source {
+                    return append(output, path_part(source, part));
+                }
                 let distinct = automatic.prerequisites.iter().enumerate()
                     .filter(|(index, path)| !automatic.prerequisites[..*index].contains(path))
                     .map(|(_, path)| *path);

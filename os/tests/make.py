@@ -618,6 +618,38 @@ goal_expected = b"\n".join([
     b"",
 ])
 
+archive_inference_rules = b""".POSIX:
+.SUFFIXES:
+.SUFFIXES: .src .a
+.src.a:
+	@echo "$@|$%|$*|$<|$^|$?|$(^F)|$(?D)|$+"
+	@/bin/cp "$<" "$%"
+	@/bin/touch -t 200101010000 "$%"
+	@/bin/ar -rc "$@" "$%"
+lib.a(member.o): header header
+"""
+archive_inference_script = b"""set -e
+cd /tmp
+echo source > member.src
+echo dependency > header
+/bin/touch -t 200001010000 member.src
+/bin/touch -t 200201010000 header
+/bin/make -sf /archive-inference.mk 'lib.a(member.o)'
+/bin/make -sf /archive-inference.mk 'lib.a(member.o)'
+/bin/ar -p lib.a member.o
+echo archive-inference-ok
+"""
+archive_inference_expected = b"\n".join([
+    b"$ /bin/sh /archive-inference-checks",
+    b"lib.a|member.o|member|member.src|member.src|member.src|member.src|.|header header member.src",
+    b"lib.a|member.o|member|member.src|member.src|member.src|member.src|.|header header member.src",
+    b"source",
+    b"archive-inference-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -641,6 +673,7 @@ with TemporaryDirectory() as temporary:
             ("missing-include.mk", b"include /not-present.mk\n"),
             ("include-cycle.mk", b"include /include-cycle.mk\n"),
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
+            ("archive-inference.mk", archive_inference_rules), ("archive-inference-checks", archive_inference_script),
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
@@ -670,6 +703,7 @@ with TemporaryDirectory() as temporary:
     for session, output in (
         (b". /checks\nexit 0\n", expected),
         (b". /archive-checks\nexit 0\n", archive_expected),
+        (b"/bin/sh /archive-inference-checks\nexit 0\n", archive_inference_expected),
         (b". /parallel-checks\nexit 0\n", parallel_expected),
         (b"/bin/sh /interrupt-checks\nexit 0\n", interrupt_expected),
         (b". /macro-checks\nexit 0\n", macro_expected),
@@ -692,4 +726,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories, continued lines and default goals passed in both profiles")
+print("make dependencies, archive inference, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories, continued lines and default goals passed in both profiles")
