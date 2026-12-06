@@ -475,7 +475,7 @@ impl Kernel {
     pub fn selected(&mut self, mut write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
         if self.tasks[self.current].runnable() && !self.eligible(self.current) {self.rotate();}
         while self.eligible(self.current) {
-            if self.deliver_user_signal(&mut write) {
+            if self.deliver_user_signal(&mut write) && self.prepare_async_cancellation() {
                 return &mut self.tasks[self.current].frame;
             }
             self.rotate();

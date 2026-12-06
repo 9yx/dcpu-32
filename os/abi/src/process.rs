@@ -128,11 +128,16 @@ pub const EXIT_LAST_THREAD: u32 = 1;
 pub const JOIN_THREAD: u32 = 99;
 /// A identifies a thread of the caller's process. Discard its result on exit.
 pub const DETACH_THREAD: u32 = 100;
-/// A carries the target TID or new state. B selects the cancellation operation.
+/// A carries the target TID, new state, or async cancellation entry.
+/// B selects the cancellation operation.
 pub const THREAD_CANCEL: u32 = 109;
 pub const CANCEL_REQUEST: u32 = 0;
 pub const CANCEL_SET_STATE: u32 = 1;
 pub const CANCEL_TEST: u32 = 2;
+/// A zero selects deferred cancellation. An aligned user entry selects async cancellation.
+pub const CANCEL_SET_TYPE: u32 = 3;
+pub const CANCEL_DEFERRED: u32 = 0;
+pub const CANCEL_ASYNCHRONOUS: u32 = 1;
 pub const CANCEL_ENABLE: u32 = 0;
 pub const CANCEL_DISABLE: u32 = 1;
 pub const CANCELED_VALUE: u32 = u32::MAX;

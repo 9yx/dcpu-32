@@ -1110,7 +1110,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
         esac
         if [ "$name" = protocol-db ] || [ "$name" = nameinfo ] || [ "$name" = addrinfo ] || [ "$name" = catgets ]; then set -- --disk-ro "$tmp/protocols.ustar"; fi
         case "$name" in
-            aio|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
+            aio|pthread-cancel|pthread-cpu-clock|pthread-scheduling|pty) set -- --console ;;
             pthread-cancel-terminal|pthread-cancel-console-read|pthread-terminal-attrs|console-job)
                 # Inject input at the point where the guest has blocked in read.
                 "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 --rtc-us 0 \

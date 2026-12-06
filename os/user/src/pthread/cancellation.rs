@@ -1,12 +1,16 @@
 //! POSIX cancellation requests and explicit checkpoints for the guest runtime.
 
 use core::ffi::c_int;
-use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_DISABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_TEST, THREAD_CANCEL};
-use crate::{EINVAL, ENOTSUP};
+use dcpu32_os_abi::process::{CANCELED_VALUE, CANCEL_ASYNCHRONOUS, CANCEL_DEFERRED, CANCEL_DISABLE, CANCEL_PENDING, CANCEL_REQUEST, CANCEL_SET_STATE, CANCEL_SET_TYPE, CANCEL_TEST, THREAD_CANCEL};
+use crate::EINVAL;
+
+extern "C" fn cancel_exit() -> ! {
+    match super::exit_worker(CANCELED_VALUE).expect("POSIX service rejected canceled thread exit") {}
+}
 
 pub(crate) fn checkpoint<T>(result: Result<T, u32>) -> Result<T, u32> {
     if matches!(result, Err(CANCEL_PENDING)) {
-        match super::exit_worker(CANCELED_VALUE).expect("POSIX service rejected canceled thread exit") {}
+        cancel_exit();
     }
     result
 }
@@ -46,15 +50,19 @@ pub unsafe extern "C" fn pthread_setcancelstate(state: c_int, previous: *mut c_i
 /// A non-null `previous` must point to a writable cancellation-type integer.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_setcanceltype(kind: c_int, previous: *mut c_int) -> c_int {
-    match kind {
-        0 => {
+    let entry = match kind as u32 {
+        CANCEL_DEFERRED => 0,
+        CANCEL_ASYNCHRONOUS => cancel_exit as *const () as u32,
+        _ => return EINVAL as c_int,
+    };
+    match control(CANCEL_SET_TYPE, entry) {
+        Ok(old) => {
             if !previous.is_null() {
-                unsafe { previous.write(0) };
+                unsafe { previous.write(old as c_int) };
             }
             0
         }
-        1 => ENOTSUP as c_int,
-        _ => EINVAL as c_int,
+        Err(error) => error as c_int,
     }
 }
 

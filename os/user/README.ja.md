@@ -452,6 +452,8 @@ C では、呼び出し `pthread_create(&thread, NULL, start, arg)` は 64 KiB �
 
 `pthread_cancel` は自身のプロセス内のスレッドの遅延キャンセルを要求します。これは `pthread_testcancel`、`pthread_join`、条件変数とセマフォでの待機、`wait`、`waitpid`、`waitid`、`sleep`、`nanosleep`、`clock_nanosleep`、`thrd_sleep`、`sigwait`、`sigwaitinfo`、`sigtimedwait`、`sigsuspend`、および `pause` で機能します。すでにブロックされている呼び出しもキャンセルできます。キャンセル時、libc はクリーンアップハンドラを逆順に呼び出し、次にキーデストラクタを呼び出します。成功した `pthread_join` は出力パラメータに `PTHREAD_CANCELED` を書き込みます。待機者のキャンセルは、次の呼び出しのためにターゲットスレッドの結果または子プロセスのステータスを保持します。[ゲストスリープと待機チェック](tests/pthread-cancel-process.c)
 
+新しいスレッドは遅延キャンセルで開始します。`PTHREAD_CANCEL_ASYNCHRONOUS` を選ぶと、システムコールを行わないループでも、マイクロカーネルがユーザーコードを再開するときに保留中の要求を処理します。ファイル操作がブロック中の場合は、クリーンアップハンドラーの実行前に POSIX サーバーとのキャンセル処理を完了します。キャンセルが無効な間は要求が保留されます。[ゲスト側チェック](tests/pthread-cancel.c)
+
 `pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old)` は、状態が復元され次のキャンセルポイントに達するまで要求の処理を遅延させます。新しいスレッドはモード `PTHREAD_CANCEL_ENABLE`、タイプ `PTHREAD_CANCEL_DEFERRED` で開始します。要求 `PTHREAD_CANCEL_ASYNCHRONOUS` は `ENOTSUP` を返します。残りの必須 POSIX キャンセルポイントはまだ接続されていません。[ゲストチェック](tests/pthread-cancel.c) · [マイクロカーネル実装](../kernel/src/scheduler/cancellation.rs)
 
 `pread`、`pwrite`、`preadv`、および `pwritev` は、要求を POSIX サービスに転送する前にスレッドの保留中のキャンセルをチェックします。キャンセルが有効で既に要求されている場合、関数は読み取りまたは書き込みの前に `PTHREAD_CANCELED` でスレッドを終了します。[ゲストチェック](tests/pthread-cancel-positioned.c)

@@ -452,6 +452,8 @@ install -m 755 target/release/dcpu32-ld "$sysroot/lib/rustlib/$host/bin/dcpu32-l
 
 `pthread_cancel` 请求对其自身进程中的线程进行延迟取消。它适用于 `pthread_testcancel`、`pthread_join`、对条件变量和信号量的等待、`wait`、`waitpid`、`waitid`、`sleep`、`nanosleep`、`clock_nanosleep`、`thrd_sleep`、`sigwait`、`sigwaitinfo`、`sigtimedwait`、`sigsuspend` 和 `pause`。已阻塞的调用也可以被取消。取消时，libc 按相反顺序调用清理处理程序，然后调用键析构函数。成功的 `pthread_join` 将 `PTHREAD_CANCELED` 写入输出参数。取消等待者会为目标线程的结果或子进程状态保留给下一次调用。[客户机睡眠和等待检查](tests/pthread-cancel-process.c)
 
+新线程默认使用延迟取消。选择 `PTHREAD_CANCEL_ASYNCHRONOUS` 后，微内核恢复用户代码时会处理待取消请求，包括不执行系统调用的循环。文件操作阻塞时，线程会先与 POSIX 服务完成取消流程，再运行清理处理程序。取消被禁用时，请求保持待处理状态。[客户机检查](tests/pthread-cancel.c)
+
 `pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old)` 将请求处理推迟到状态恢复和下一个取消点。新线程以模式 `PTHREAD_CANCEL_ENABLE` 和类型 `PTHREAD_CANCEL_DEFERRED` 启动。请求 `PTHREAD_CANCEL_ASYNCHRONOUS` 返回 `ENOTSUP`。其余强制 POSIX 取消点尚待连接。[客户机检查](tests/pthread-cancel.c) · [微内核实现](../kernel/src/scheduler/cancellation.rs)
 
 `pread`、`pwrite`、`preadv` 和 `pwritev` 在将请求转发给 POSIX 服务之前检查线程的待处理取消。如果取消已启用且已请求，函数在读取或写入之前以 `PTHREAD_CANCELED` 终止线程。[客户机检查](tests/pthread-cancel-positioned.c)
