@@ -57,6 +57,7 @@ pub struct SemaphoreStatus {
 
 #[derive(Clone, Copy)]
 struct Wait {
+    endpoint: u32,
     pid: i32,
     id: i32,
     index: u16,
@@ -230,41 +231,47 @@ impl SemaphoreSets {
         &mut self, id: i32, operations: &[SemaphoreOperation], caller: Caller,
         confirm: impl FnOnce() -> Result<(), u32>,
     ) -> Result<OperationResult, u32> {
+        self.operate_for(caller.pid as u32, id, operations, caller, |commit| {
+            if commit { confirm() } else { Ok(()) }
+        })
+    }
+
+    /// The endpoint owns its wait, while the process owns its undo adjustments.
+    /// The ready callback runs before reporting an error or committing a batch.
+    pub(crate) fn operate_for(
+        &mut self, endpoint: u32, id: i32, operations: &[SemaphoreOperation], caller: Caller,
+        confirm: impl FnOnce(bool) -> Result<(), u32>,
+    ) -> Result<OperationResult, u32> {
         let process = process_slot(caller.pid).ok_or(EINVAL)?;
-        let previous = self.waits[process].filter(|wait| wait.pid == caller.pid && wait.id == id);
-        let slot = match self.set_index(id) {
-            Ok(slot) => slot,
-            Err(_) if previous.is_some() => {
-                self.waits[process] = None;
-                return Err(EIDRM);
-            }
-            Err(errno) => return Err(errno),
-        };
-        let set = self.sets[slot].as_mut().unwrap();
-        let adjustment = set.undo[process];
-        let mut undo = if adjustment.pid == caller.pid { adjustment.values } else { Undo::EMPTY.values };
-        let mut values = set.values;
-        let wait = match set.evaluate(caller, operations, &mut values, &mut undo) {
-            Ok(wait) => wait,
-            Err(errno) => {
-                self.waits[process] = None;
-                return Err(errno);
-            }
-        };
-        if let Some(wait) = wait {
-            self.waits[process] = Some(wait);
+        let waiter = task_slot(endpoint).ok_or(EINVAL)?;
+        let previously_waiting = self.waits[waiter].is_some_and(|wait| {
+            wait.endpoint == endpoint && wait.pid == caller.pid && wait.id == id
+        });
+        let result = (|| {
+            let slot = self.set_index(id).map_err(|errno| if previously_waiting { EIDRM } else { errno })?;
+            let set = self.sets[slot].as_ref().unwrap();
+            let adjustment = set.undo[process];
+            let mut undo = if adjustment.pid == caller.pid { adjustment.values } else { Undo::EMPTY.values };
+            let mut values = set.values;
+            let wait = set.evaluate(caller, operations, &mut values, &mut undo)?;
+            Ok::<_, u32>((slot, values, undo, wait))
+        })();
+
+        if let Ok((_, _, _, Some((index, reason)))) = result {
+            self.waits[waiter] = Some(Wait { endpoint, pid: caller.pid, id, index, reason });
             return Ok(OperationResult::Blocked);
         }
 
-        // A deferred adapter verifies that the reply grant still belongs to
-        // this caller. A cancellation can therefore win before we commit.
-        if let Err(errno) = confirm() {
+        // Cancellation can win before the batch is published, even once ready.
+        if let Err(errno) = confirm(result.is_ok()) {
             if errno != EAGAIN {
-                self.waits[process] = None;
+                self.waits[waiter] = None;
             }
             return Err(errno);
         }
-        self.waits[process] = None;
+        self.waits[waiter] = None;
+        let (slot, values, undo, _) = result?;
+        let set = self.sets[slot].as_mut().unwrap();
         set.values = values;
         set.undo[process] = Undo { pid: caller.pid, values: undo };
         for operation in operations {
@@ -276,8 +283,12 @@ impl SemaphoreSets {
     }
 
     pub fn cancel(&mut self, pid: i32) -> bool {
-        let Some(slot) = process_slot(pid) else { return false };
-        if self.waits[slot].is_some_and(|wait| wait.pid == pid) {
+        u32::try_from(pid).is_ok_and(|endpoint| self.cancel_endpoint(endpoint))
+    }
+
+    pub(crate) fn cancel_endpoint(&mut self, endpoint: u32) -> bool {
+        let Some(slot) = task_slot(endpoint) else { return false; };
+        if self.waits[slot].is_some_and(|wait| wait.endpoint == endpoint) {
             self.waits[slot] = None;
             return true;
         }
@@ -285,7 +296,11 @@ impl SemaphoreSets {
     }
 
     pub fn process_exited(&mut self, pid: i32) {
-        self.cancel(pid);
+        for wait in &mut self.waits {
+            if wait.is_some_and(|wait| wait.pid == pid) {
+                *wait = None;
+            }
+        }
         let Some(slot) = process_slot(pid) else { return };
         for set in self.sets.iter_mut().flatten() {
             if set.undo[slot].pid != pid {
@@ -336,7 +351,7 @@ impl Set {
     fn evaluate(
         &self, caller: Caller, operations: &[SemaphoreOperation],
         values: &mut [u16; SEMAPHORES_MAX], undo: &mut [i16; SEMAPHORES_MAX],
-    ) -> Result<Option<Wait>, u32> {
+    ) -> Result<Option<(u16, WaitFor)>, u32> {
         if operations.is_empty() {
             return Err(EINVAL);
         }
@@ -359,7 +374,7 @@ impl Set {
                 if operation.nowait {
                     return Err(EAGAIN);
                 }
-                return Ok(Some(Wait { pid: caller.pid, id: self.id, index: operation.index, reason }));
+                return Ok(Some((operation.index, reason)));
             }
             if next > i32::from(VALUE_MAX) {
                 return Err(ERANGE);

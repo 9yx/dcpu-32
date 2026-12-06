@@ -861,7 +861,8 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             None
         };
         if sibling && request[0] != FORK && route.is_none() && internet_operation.is_none()
-            && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation) && !matches!(operation,
+            && !NamedQueueService::handles(operation) && !MessageQueueService::handles(operation)
+            && !SemaphoreSetService::handles(operation) && !matches!(operation,
             GETUID | GETEUID | GETGID | GETEGID | GETRESUID | GETRESGID | GETGROUPS | STARTUP_IDS_MATCH | GETRLIMIT
             | STAT_BEGIN | STAT_PATH | STAT_FETCH | FSTAT | FSTATAT_FETCH
             | STATVFS_FETCH | FSTATVFS | PATHCONF_FETCH | FPATHCONF | GETDENTS | GETDENTS_WIDE
@@ -922,9 +923,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             let Some(sets) = &mut self.semaphore_sets else {
                 return Some([ENOSYS, 0, 0, 0]);
             };
-            let reply = sets.request(slot, caller, process.credentials, request, self.copy_input, self.copy_caller);
+            let reply = sets.request(endpoint_slot, caller, process_id, process.credentials, request, self.copy_input, self.copy_caller);
             if reply.is_none() {
-                self.pending_io |= 1 << slot;
+                self.pending_io |= 1 << endpoint_slot;
             }
             return reply;
         }
@@ -1539,6 +1540,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 self.exit_fs_member(caller,process);
                 if caller!=process {self.uts.exit(caller); self.fs.mounts.exit(caller);}
                 if let Some(slot) = task_slot(caller) {
+                    if self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(caller)) {
+                        self.pending_io &= !(1 << slot);
+                    }
                     if self.has_pending_poll(caller) {
                         self.clear_poll(slot);
                     }
@@ -1567,6 +1571,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if let Some(queues) = &mut self.message_queues {
             self.pending_io &= !queues.cancel_process(pid);
+        }
+        if let Some(sets) = &mut self.semaphore_sets {
+            self.pending_io &= !sets.cancel_process(pid);
         }
         for (endpoint_slot, transfer) in self.transfers.iter_mut().enumerate() {
             if transfer.process == pid {
@@ -1629,6 +1636,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         }
         if self.named_queues.as_mut().is_some_and(|queues| queues.cancel(pid))
             || self.message_queues.as_mut().is_some_and(|queues| queues.cancel(pid))
+            || self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(pid))
         {
             self.pending_io &= !(1 << slot);
             return true;
@@ -1687,11 +1695,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 return true;
             }
         }
-        if self.processes[slot].pid != pid {
-            return false;
-        }
-        self.pending_io &= !(1 << slot);
-        self.semaphore_sets.as_mut().is_some_and(|sets| sets.cancel(slot, pid))
+        false
     }
 
     #[inline]
@@ -1986,6 +1990,31 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     continue;
                 }
             }
+            if let Some(sets) = &mut self.semaphore_sets {
+                if let Some((caller, process)) = sets.waiting(slot) {
+                    let Some(owner) = task_slot(process).map(|slot| &self.processes[slot])
+                        .filter(|owner| owner.pid == process)
+                    else {
+                        sets.cancel(caller);
+                        self.pending_io &= !(1 << slot);
+                        continue;
+                    };
+                    let mut bound = false;
+                    let reply = sets.resume(slot, owner.credentials, || {
+                        bound = (self.deferred_cpu_client)(caller);
+                        bound
+                    }, copy_output);
+                    if let Some(reply) = reply {
+                        self.pending_io &= !(1 << slot);
+                        self.next_pending = (slot + 1) % MAX_TASKS;
+                        return Some((caller, reply));
+                    }
+                    if bound {
+                        (self.deferred_cpu_client)(0);
+                    }
+                    continue;
+                }
+            }
             if let Some(wait) = transfer.internet_wait.as_mut() {
                 let caller = transfer.endpoint;
                 let mut selected = None;
@@ -2126,9 +2155,6 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                             continue;
                         }
                         self.files.connect_result(index).map(|result| [result.err().unwrap_or(0), 0, 0, 0])
-                    }
-                    None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
-                        self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                     }
                     None => None,
                 }

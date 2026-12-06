@@ -502,6 +502,7 @@ fn run() -> i32 {
     check_atfork();
     // The message-queue probe configures schedulers before the UID quota test drops privileges.
     message_queues::check();
+    semaphore_sets::check_worker_undo();
     check_process_limit();
     semaphore_sets::check();
     named_queues::check();
