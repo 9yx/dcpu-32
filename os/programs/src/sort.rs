@@ -42,6 +42,14 @@ impl Modifiers {
         self.has(NUMERIC)
     }
 
+    pub fn text(self) -> Option<TextModifiers> {
+        (self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0).then(|| TextModifiers {
+            dictionary: self.has(DICTIONARY),
+            printable: self.has(PRINTABLE),
+            fold: self.has(FOLD),
+        })
+    }
+
     fn direction(self, order: Ordering) -> Ordering {
         if self.has(REVERSE) { order.reverse() } else { order }
     }
@@ -50,20 +58,26 @@ impl Modifiers {
         let order = if self.numeric() {
             let parse = |text| Decimal::parse(order.strip_blanks(text), order.numeric);
             parse(left).cmp(parse(right), order.numeric.thousands)
-        } else if self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0 {
-            self.characters(left).cmp(self.characters(right))
+        } else if let Some(modifiers) = self.text() {
+            order.text.expect("text key comparison requires a locale adapter").compare(left, right, modifiers)
         } else {
             (order.collate)(left, right)
         };
         self.direction(order)
     }
+}
 
-    fn characters(self, bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
-        bytes.iter().copied().filter(move |&byte| {
-            (!self.has(DICTIONARY) || is_blank(byte) || byte.is_ascii_alphanumeric())
-                && (!self.has(PRINTABLE) || (b' '..=b'~').contains(&byte))
-        }).map(move |byte| if self.has(FOLD) { byte.to_ascii_uppercase() } else { byte })
-    }
+pub struct TextModifiers {
+    pub dictionary: bool,
+    pub printable: bool,
+    pub fold: bool,
+}
+
+pub trait TextKeyOrder {
+    /// Reserve storage for a line before it can enter the sort or merge.
+    fn reserve(&self, bytes: usize) -> Result<(), u32>;
+
+    fn compare(&self, left: &[u8], right: &[u8], modifiers: TextModifiers) -> Ordering;
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +97,10 @@ pub struct Key {
 impl Key {
     pub fn uses_numeric(&self) -> bool {
         self.local.numeric()
+    }
+
+    pub fn uses_text(&self) -> bool {
+        self.local.text().is_some()
     }
 
     pub fn parse(spec: &[u8]) -> Option<Self> {
@@ -161,10 +179,6 @@ fn number(bytes: &[u8]) -> Option<(usize, &[u8])> {
     Some((number, &bytes[digits..]))
 }
 
-fn is_blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
 /// Centralize the final tie-break and key equality so check, sort and merge agree.
 pub type Collate<'a> = dyn Fn(&[u8], &[u8]) -> Ordering + 'a;
 
@@ -192,9 +206,14 @@ pub struct Order<'a> {
     pub codeset: LocaleCodeset,
     pub decode: &'a dyn Fn(&[u8]) -> Option<Character>,
     pub numeric: NumericSymbols<'a>,
+    pub text: Option<&'a dyn TextKeyOrder>,
 }
 
 impl Order<'_> {
+    pub fn reserve_text(&self, bytes: usize) -> Result<(), u32> {
+        self.text.map_or(Ok(()), |text| text.reserve(bytes))
+    }
+
     fn span(&self, line: &[u8], blanks: bool) -> usize {
         let mut offset = 0;
         while offset < line.len() {
@@ -352,14 +371,14 @@ mod tests {
     fn field_blanks_and_local_overrides_are_independent() {
         let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
         let codeset = LocaleCodeset::named(b"ISO-8859-1").unwrap();
-        let decode = |bytes: &[u8]| Some(Character { blank: is_blank(bytes[0]), ..Character::UNDECODED });
-        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX };
+        let decode = |bytes: &[u8]| Some(Character { blank: matches!(bytes[0], b' ' | b'\t'), ..Character::UNDECODED });
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX, text: None };
         assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
         assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
         assert_eq!(order.field_range(b"word \t", 2), 4..6);
         assert_eq!(order.field_range(b"word \t", 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX, text: None };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }

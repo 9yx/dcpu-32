@@ -11,12 +11,14 @@ mod collation;
 mod display;
 #[path = "common/field_separator.rs"]
 mod field_separator;
+#[path = "sort/text_keys.rs"]
+mod text_keys;
 
 use alloc::{collections::BinaryHeap, string::String, vec::Vec};
 use core::{cmp::Ordering, ops::Range};
 use dcpu32_programs::{
     io::{diagnostic, input, number, write_all},
-    sort::{Key, Modifiers, NumericSymbols, Order, PATHNAME_ORDER_OPTION},
+    sort::{Key, Modifiers, NumericSymbols, Order, TextKeyOrder, PATHNAME_ORDER_OPTION},
     startup::Startup,
 };
 use dcpu32_user::{
@@ -135,7 +137,8 @@ fn run(start: &Startup<'_>) -> i32 {
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));
     let collate = collation::from_environment(start);
-    let decoder = (!options.keys.is_empty() || options.modifiers.uses_locale_blanks())
+    let needs_text = options.modifiers.text().is_some() || options.keys.iter().any(Key::uses_text);
+    let decoder = (!options.keys.is_empty() || options.modifiers.uses_locale_blanks() || needs_text)
         .then(|| display::from_environment(false, true));
     let decode = |bytes: &[u8]| decoder.as_ref().and_then(|decode| decode(bytes));
     let mut numeric = NumericSymbols::POSIX;
@@ -146,6 +149,7 @@ fn run(start: &Startup<'_>) -> i32 {
             numeric = NumericSymbols { radix, thousands };
         }
     }
+    let text = needs_text.then(|| text_keys::TextKeys::new(&collate));
     let order = Order {
         modifiers: options.modifiers,
         separator: options.separator,
@@ -155,6 +159,7 @@ fn run(start: &Startup<'_>) -> i32 {
         codeset: ctype_codeset(),
         decode: &decode,
         numeric,
+        text: text.as_ref().map(|text| text as &dyn TextKeyOrder),
     };
 
     let result = match options.mode {
@@ -201,6 +206,7 @@ fn check(fd: i32, order: &Order<'_>) -> Result<Option<u64>, u32> {
     let mut previous = Vec::new();
     let mut number = 0;
     while let Some(line) = reader.next(fd)? {
+        order.reserve_text(line.len())?;
         let comparison = order.compare(&previous, line);
         if number != 0 && (comparison == Ordering::Greater || (order.unique && comparison == Ordering::Equal)) {
             return Ok(Some(number + 1));
@@ -218,6 +224,7 @@ fn sort<'a>(inputs: impl Iterator<Item = &'a [u8]>, order: &Order<'_>, output: O
     let mut rows: Vec<Range<usize>> = Vec::new();
     for path in inputs {
         input(path, |fd| for_each_line(fd, |line| {
+            order.reserve_text(line.len())?;
             let start = text.len();
             append(&mut text, line)?;
             rows.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -293,6 +300,7 @@ fn merge<'a>(paths: impl Iterator<Item = &'a [u8]>, order: &Order<'_>, output: O
         let mut source = Source { fd, owned, reader: LineReader::new() };
         let index = sources.len();
         if let Some(line) = source.reader.next(fd).map_err(|errno| (path, errno))? {
+            order.reserve_text(line.len()).map_err(|errno| (path, errno))?;
             let mut head = Head { index, line: Vec::new(), order };
             append(&mut head.line, line).map_err(|errno| (path, errno))?;
             heap.push(head);
@@ -337,6 +345,7 @@ fn merge<'a>(paths: impl Iterator<Item = &'a [u8]>, order: &Order<'_>, output: O
             }
             let (path, source) = &mut sources[head.index];
             if let Some(line) = source.reader.next(source.fd).map_err(|errno| (*path, errno))? {
+                order.reserve_text(line.len()).map_err(|errno| (*path, errno))?;
                 replace(&mut head.line, line).map_err(|errno| (*path, errno))?;
                 heap.push(head);
             }

@@ -47,6 +47,16 @@ cases = [
      b"z:0,09\na:0,8\nb:999.999.999.999.999.999.999,99\nc:1.000.000.000.000.000.000.000,01\n", 0),
     (b"sort -df /dictionary", b"A.a\n-b\nz\n", 0),
     (b"sort -i /nonprintable", b"a\n\tb\nc\n", 0),
+    (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -du /locale-dictionary | wc -l", b"2\n", 0),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 sort -du /locale-dictionary | wc -l", b"1\n", 0),
+    (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -iu /locale-printable | wc -l", b"2\n", 0),
+    (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -fu /locale-fold | wc -l", b"3\n", 0),
+    (b"LC_CTYPE=ru_RU.CP1251 LC_COLLATE=C sort -fu /cp1251-fold | wc -l", b"2\n", 0),
+    (b"LC_COLLATE=ru_RU.UTF-8 LC_CTYPE=C.UTF-8 sort -f /russian", "еж\nёж\nжук\n".encode(), 0),
+    (b"LC_ALL=ru_RU.UTF-8 sort -C -k 1,1f /locale-fold-sorted", b"", 0),
+    (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -mfu /locale-fold-left /locale-fold-right",
+     b"abc\nBbc\n" + b"z" * 100 + "\né\n".encode(), 0),
+    (b"LC_ALL=C.UTF-8 sort -f /long | wc -c", b"10005\n", 0),
     (b"LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nёж\nжук\n".encode(), 0),
     (b"LC_ALL=C LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nжук\nёж\n".encode(), 0),
     (b"LANG=ru_RU.UTF-8 sort -u /equivalent | wc -l", b"1\n", 0),
@@ -94,6 +104,13 @@ files = {
     "number-locale.src": b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n',
     "installed-numbers": b"a:0,8\nc:1.000.000.000.000.000.000.000,01\nz:0,09\nb:999.999.999.999.999.999.999,99\n",
     "dictionary": b"z\n-b\nA.a\n",
+    "locale-dictionary": "é!\nê?\né\n".encode(),
+    "locale-printable": "é\n\x01é\nê\n".encode(),
+    "locale-fold": "ё\nЁ\nЕ\nȿ\nⱾ\n".encode(),
+    "cp1251-fold": b"\xb8\n\xa8\n\xc5\n",
+    "locale-fold-sorted": "еж\nЁЖ\nжук\n".encode(),
+    "locale-fold-left": b"abc\n" + b"z" * 100 + "\né\n".encode(),
+    "locale-fold-right": b"ABC\nBbc\n",
     "nonprintable": b"\tb\nc\na\n",
     "russian": "жук\nёж\nеж\n".encode(),
     "equivalent": "ёж\nе\u0308ж\n".encode(),
@@ -132,7 +149,7 @@ with TemporaryDirectory() as temporary:
 
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "420000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "600000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
