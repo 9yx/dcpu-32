@@ -39,6 +39,7 @@ pub(super) struct Revision<'a> {
     pub text: Vec<u8>,
     pub next: Option<Vec<u8>>,
     pub summary: Option<Vec<u8>>,
+    pub selection_report: Vec<u8>,
     pub adjusted_lists: Option<(Vec<u8>, Vec<u8>)>,
     policy: MrPolicy<'a>,
     trace: Option<Trace<'a>>,
@@ -58,7 +59,7 @@ struct Trace<'a> {
     ids: BTreeSet<Sid>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Selection<'a> {
     pub revision: Option<&'a [u8]>,
     pub include: Option<&'a [u8]>,
@@ -68,6 +69,7 @@ pub(super) struct Selection<'a> {
     pub summary: bool,
     pub prefix_sid: bool,
     pub prefix_module: bool,
+    pub report_lists: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -745,6 +747,17 @@ fn decode_revision<'a>(
         }
     }
     let summary = reasons.map(|reasons| delta_summary(&deltas, &applied, &reasons));
+    let mut selection_report = Vec::new();
+    if selection.report_lists {
+        for (heading, serials) in [(b"Included:\n", &included), (b"Excluded:\n", &excluded)] {
+            if serials.is_empty() { continue; }
+            selection_report.extend_from_slice(heading);
+            for serial in serials {
+                selection_report.extend_from_slice(deltas[serial].name);
+                selection_report.push(b'\n');
+            }
+        }
+    }
 
     let mut trace = if let Some(new) = trace {
         excluded.retain(|serial| !included.contains(serial));
@@ -799,7 +812,7 @@ fn decode_revision<'a>(
     } else {
         raw
     };
-    Ok(Revision { id: delta.name, text, next, summary, adjusted_lists, trace, policy: MrPolicy { validator, kind } })
+    Ok(Revision { id: delta.name, text, next, summary, selection_report, adjusted_lists, trace, policy: MrPolicy { validator, kind } })
 }
 
 fn joined_sids<'a>(serials: impl Iterator<Item = &'a u32>, deltas: &BTreeMap<u32, Delta<'_>>) -> Vec<u8> {

@@ -49,7 +49,7 @@ mod uu;
 
 use alloc::vec::Vec;
 use layout::Layout;
-use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
 use dcpu32_user::{ENOENT, NGROUPS_MAX, close, fchmod, getgid, getgroups, getresgid, getresuid, link, lstat, read, rename, setresgid, setresuid, unlink};
 use dcpu32_user::{stat::{S_IFMT, S_IFREG, Stat}, temporary::mkstemp};
 
@@ -190,19 +190,15 @@ fn run_get<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item
             }
         }
     }
-    if args.peek().is_none() { return usage(); }
+    let paths: Vec<_> = args.collect();
+    if paths.is_empty() { return usage(); }
     if options.no_output {
         options.selection.prefix_sid = false;
         options.selection.prefix_module = false;
     }
-    let mut failed = false;
-    for name in args {
-        if let Err(message) = get(start, layout, name, &options) {
-            diagnostic(NAME, name, message);
-            failed = true;
-        }
-    }
-    i32::from(failed)
+    pending::visit(layout, &paths, |layout, path, heading| {
+        get(start, layout, path, &options, heading)
+    })
 }
 
 fn usage() -> i32 {
@@ -210,12 +206,15 @@ fn usage() -> i32 {
     2
 }
 
-fn get(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+fn get(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>, heading: bool) -> Result<(), Error> {
     let (history_path, working_path, module) = layout.paths(path)?;
-    retrieve(start, &history_path, &working_path, module, options)
+    retrieve(start, &history_path, &working_path, module, options, heading.then_some(path))
 }
 
-fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
+fn retrieve(
+    start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>,
+    heading: Option<&[u8]>,
+) -> Result<(), Error> {
     let retrieve = |context: Option<&history::Edit<'_>>, pending: Option<(&[u8], Option<Stat>, &[u8])>| {
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
         let absolute;
@@ -229,7 +228,8 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
             };
             history::Keywords::RequireWhenConfigured(&keyword_context)
         };
-        let revision = history::decode(&archive, &options.selection, module, keywords, context)?;
+        let selection = history::Selection { report_lists: !options.quiet, ..options.selection };
+        let revision = history::decode(&archive, &selection, module, keywords, context)?;
         let output = || {
             if let Some(summary) = &revision.summary {
                 if options.list_stdout {
@@ -258,11 +258,7 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
         }
         if !options.quiet {
             let fd = if options.stdout || options.list_stdout { 2 } else { 1 };
-            write_all(fd, revision.id).and_then(|()| write_all(fd, b"\n")).map_err(|_| b"cannot write revision ID".as_slice())?;
-            if let Some(next) = revision.next {
-                write_all(fd, b"new delta ").and_then(|()| write_all(fd, &next)).and_then(|()| write_all(fd, b"\n"))
-                    .map_err(|_| b"cannot write next revision ID".as_slice())?;
-            }
+            report_get(fd, heading, &revision, options.no_output)?;
         }
         Ok(())
     };
@@ -282,6 +278,30 @@ fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], modul
     } else {
         retrieve(None, None)
     }
+}
+
+fn report_get(fd: i32, heading: Option<&[u8]>, revision: &history::Revision<'_>, no_output: bool) -> Result<(), Error> {
+    let write = |bytes| write_all(fd, bytes).map_err(|_| b"cannot write SCCS retrieval report".as_slice());
+    if let Some(path) = heading {
+        write(b"\n")?;
+        write(path)?;
+        write(b":\n")?;
+    }
+    write(&revision.selection_report)?;
+    write(revision.id)?;
+    write(b"\n")?;
+    if let Some(next) = &revision.next {
+        write(b"new delta ")?;
+        write(next)?;
+        write(b"\n")?;
+    }
+    if !no_output {
+        let lines = revision.text.split_inclusive(|&byte| byte == b'\n').count();
+        let mut digits = [0; 20];
+        write(number(lines as u64, &mut digits))?;
+        write(b" lines\n")?;
+    }
+    Ok(())
 }
 
 fn read_file(fd: i32) -> Result<Vec<u8>, u32> {

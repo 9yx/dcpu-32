@@ -1055,6 +1055,53 @@ console: stopped
 """
 binary_with_prefixes = b"binary\t1.2\t" + binary_second.replace(b"\n", b"\nbinary\t1.2\t")
 
+sccs_batch_get_script = br"""set -e
+cd /tmp
+/bin/mkdir data data/s.directory
+/bin/printf '%s\n' 'first %I%' 'old %M%' > initial
+/bin/sccs admin -iinitial data/s.one
+echo 'second %I%' > initial
+/bin/sccs admin -iinitial data/s.two
+echo ignored > data/noise
+/bin/sccs get -p data > actual 2> reports
+/bin/printf 'first 1.1\nold one\nsecond 1.1\n' > expected
+/bin/cmp actual expected
+/bin/printf '\ndata/s.one:\n1.1\n2 lines\n\ndata/s.two:\n1.1\n1 lines\n' > expected
+/bin/cmp reports expected
+/bin/printf '%s\n' data/s.two data/noise data/s.missing data/s.directory data/s.one |
+    /bin/sccs -d /tmp get -sp - > actual 2> reports
+/bin/printf 'second 1.1\nfirst 1.1\nold one\n' > expected
+/bin/cmp actual expected
+test ! -s reports
+echo 'bad history' > s.bad
+if /bin/sccs get -p data/s.one s.bad data/s.two > actual 2> reports; then exit 70; fi
+/bin/printf 'first 1.1\nold one\nsecond 1.1\n' > expected
+/bin/cmp actual expected
+/bin/printf '\ndata/s.one:\n1.1\n2 lines\nsccs: s.bad: invalid SCCS v4 history\n\ndata/s.two:\n1.1\n1 lines\n' > expected
+/bin/cmp reports expected
+/bin/sccs get -eg data/s.one data/s.two > reports
+/bin/printf '\ndata/s.one:\n1.1\nnew delta 1.2\n\ndata/s.two:\n1.1\nnew delta 1.2\n' > expected
+/bin/cmp reports expected
+test ! -e one
+test ! -e two
+test -s data/p.one
+test -s data/p.two
+/bin/sccs get -gp -r1.1 -i1.2 /s.val > actual 2> reports
+/bin/printf 'Included:\n1.2\n1.1\n' > expected
+/bin/cmp reports expected
+test ! -s actual
+/bin/sccs get -gp -r1.2 -x1.2 /s.val > actual 2> reports
+/bin/printf 'Excluded:\n1.2\n1.2\n' > expected
+/bin/cmp reports expected
+test ! -s actual
+echo sccs-batch-get-ok
+"""
+sccs_batch_get_expected = b"""$ /bin/sh /sccs-batch-get-checks
+sccs-batch-get-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_admin_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
@@ -2229,6 +2276,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-line-prefix-checks", sccs_line_prefix_script),
+            ("sccs-batch-get-checks", sccs_batch_get_script),
             ("sccs-keyword-fields-checks", sccs_keyword_fields_script),
             ("s.keyword-fields", sccs_keyword_fields_history),
             ("expected-binary-prefixes", binary_with_prefixes),
@@ -2318,6 +2366,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-line-prefix-checks\nexit 0\n", sccs_line_prefix_expected),
+        (b"/bin/sh /sccs-batch-get-checks\nexit 0\n", sccs_batch_get_expected),
         (b"/bin/sh /sccs-keyword-fields-checks\nexit 0\n", sccs_keyword_fields_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
         (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),

@@ -62,6 +62,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs delget` commits the pending edits and retrieves the resulting revision as a read-only working copy by default. `sccs deledit` commits the edits, keeps the working copy, and reserves another edit. If any commit fails, both commands skip the retrieval phase. `sccs get -c cutoff` applies a date limit, `-t` selects the top delta, and `-l` or `-L` reports which deltas were applied.
 
+`sccs get` accepts a directory of histories or a single `-` operand to read history paths from standard input. It skips unrelated and unreadable files in either mode. The report names each file in a batch and shows the retrieved SID and line count. With `-p`, the report goes to standard error while the revision text goes to standard output.
+
 `sccs get -m` prefixes each line with the SID of the delta that inserted it. `-n` prefixes each line with the module name. With both options, the module comes first and the fields are separated by tabs. `-k` keeps the original keywords in the line text.
 
 Keyword expansion uses the archive basename and absolute path for `%F%` and `%P%`, and the one-based output line number for `%C%`. `%D%`, `%H%` and `%T%` use the guest clock and `TZ`. `%E%`, `%G%` and `%U%` refer to the newest applied delta. `%A%` expands to the SCCS identification string.

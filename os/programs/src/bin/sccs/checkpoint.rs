@@ -57,8 +57,9 @@ pub(super) fn run<'a>(
     }
     if failed { return 1; }
 
+    let heading = files.len() > 1;
     for file in files {
-        if let Err(message) = get(start, layout, file, &retrieve) {
+        if let Err(message) = get(start, layout, file, &retrieve, heading) {
             diagnostic(NAME, file, message);
             failed = true;
         }
