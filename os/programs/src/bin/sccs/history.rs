@@ -2,6 +2,9 @@
 use alloc::{collections::{BTreeMap, BTreeSet}, format, vec::Vec};
 use core::ops::Range;
 
+#[path = "history/keywords.rs"]
+pub(super) mod keywords;
+
 #[path = "history/metadata.rs"]
 pub(super) mod metadata;
 
@@ -303,10 +306,10 @@ fn listed_deltas(deltas: &BTreeMap<u32, Delta<'_>>, list: Option<&[u8]>) -> Resu
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Keywords {
+pub(super) enum Keywords<'a> {
     Raw,
-    Expand,
-    RequireWhenConfigured,
+    Expand(&'a keywords::Context<'a>),
+    RequireWhenConfigured(&'a keywords::Context<'a>),
 }
 
 pub(super) fn has_identification(text: &[u8]) -> bool {
@@ -327,7 +330,7 @@ pub(super) fn check_identification(text: &[u8], requirement: Option<&[u8]>) -> R
 }
 
 pub(super) fn decode<'a>(
-    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords,
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords<'_>,
     edit: Option<&Edit<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     decode_revision(archive, selection, module, keywords, edit, None)
@@ -580,7 +583,7 @@ fn validate_deltas(
     Ok(revisions)
 }
 
-pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8]) -> Result<bool, DecodeError> {
+pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8], context: &keywords::Context<'_>) -> Result<bool, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
     let header = read_header(archive, &mut lines, None)?;
     validate_deltas(&deltas, header.default_sid, lines.clone().next().is_some())?;
@@ -591,7 +594,10 @@ pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8]) -> Result
         let matches = if header.encoded {
             decode_binary(&raw, None)? == working
         } else {
-            raw == working || expand_keywords(&raw, delta.name, module, header.kind, header.custom) == working
+            raw == working || keywords::Expansion::new(
+                delta.name, module, header.kind, header.custom, context,
+                newest_keyword_date(&raw, &deltas, &applied)?,
+            ).render(&raw) == working
         };
         if matches { return Ok(true); }
     }
@@ -661,7 +667,7 @@ pub(super) fn remove_delta(
 }
 
 fn decode_revision<'a>(
-    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords,
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: Keywords<'_>,
     edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
@@ -759,9 +765,16 @@ fn decode_revision<'a>(
         archive, lines, &deltas, &applied, trace.as_mut(), selection.prefix_sid.then_some(&mut origins),
     )?;
     let raw = if encoded { decode_binary(&raw, selection.prefix_sid.then_some(&mut origins))? } else { raw };
-    if matches!(keywords, Keywords::RequireWhenConfigured) { check_identification(&raw, identification)?; }
+    if matches!(keywords, Keywords::RequireWhenConfigured(_)) { check_identification(&raw, identification)?; }
     let module = named_module.unwrap_or(module);
-    let expand = !encoded && !matches!(keywords, Keywords::Raw);
+    let expansion = match keywords {
+        Keywords::Expand(context) | Keywords::RequireWhenConfigured(context) if !encoded => {
+            Some(keywords::Expansion::new(
+                delta.name, module, kind, custom, context, newest_keyword_date(&raw, &deltas, &applied)?,
+            ))
+        }
+        _ => None,
+    };
     let text = if selection.prefix_sid || selection.prefix_module {
         let mut output = Vec::with_capacity(raw.len());
         for (index, line) in raw.split_inclusive(newline).enumerate() {
@@ -774,15 +787,15 @@ fn decode_revision<'a>(
                 output.extend_from_slice(deltas.get(serial).ok_or(FORMAT)?.name);
                 output.push(b'\t');
             }
-            if expand {
-                append_expanded_keywords(&mut output, line, delta.name, module, kind, custom);
+            if let Some(expansion) = &expansion {
+                expansion.append_line(&mut output, line, index + 1);
             } else {
                 output.extend_from_slice(line);
             }
         }
         output
-    } else if expand {
-        expand_keywords(&raw, delta.name, module, kind, custom)
+    } else if let Some(expansion) = expansion {
+        expansion.render(&raw)
     } else {
         raw
     };
@@ -1052,47 +1065,9 @@ fn write_delta_header(output: &mut Vec<u8>, id: &[u8], delta: &NewDelta<'_>, ser
     output.extend_from_slice(format!("{serial} {predecessor}\n").as_bytes());
 }
 
-fn expand_keywords(raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(raw.len());
-    append_expanded_keywords(&mut output, raw, id, module, kind, custom);
-    output
-}
-
-fn append_expanded_keywords(output: &mut Vec<u8>, raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) {
-    let mut parts = id.split(|&byte| byte == b'.');
-    let release = parts.next().unwrap_or(b"0");
-    let level = parts.next().unwrap_or(b"0");
-    let branch = parts.next().unwrap_or(b"0");
-    let sequence = parts.next().unwrap_or(b"0");
-    let mut tail = raw;
-    while let Some((&byte, rest)) = tail.split_first() {
-        let value = match tail {
-            [b'%', keyword, b'%', ..] => match keyword {
-                b'I' => Some(id),
-                b'R' => Some(release),
-                b'L' => Some(level),
-                b'B' => Some(branch),
-                b'S' => Some(sequence),
-                b'M' => Some(module),
-                b'Y' => Some(kind),
-                b'Q' => Some(custom),
-                b'Z' => Some(b"@(#)".as_slice()),
-                b'W' => {
-                    output.extend_from_slice(b"@(#)");
-                    output.extend_from_slice(module);
-                    output.push(b'\t');
-                    Some(id)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(value) = value {
-            output.extend_from_slice(value);
-            tail = &tail[3..];
-        } else {
-            output.push(byte);
-            tail = rest;
-        }
-    }
+fn newest_keyword_date(
+    raw: &[u8], deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
+) -> Result<Option<report::Date>, DecodeError> {
+    if !raw.windows(3).any(|word| matches!(word, b"%E%" | b"%G%" | b"%U%")) { return Ok(None); }
+    applied.iter().next_back().and_then(|serial| deltas.get(serial)).map(report::Date::from_delta).transpose()
 }

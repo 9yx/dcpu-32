@@ -1,7 +1,7 @@
 //! Inspect and cancel SCCS checkout reservations.
 use alloc::vec::Vec;
 
-use dcpu32_programs::io::{diagnostic, input, write_all};
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 use dcpu32_user::{
     ENOENT, O_CLOEXEC, O_DIRECTORY, O_RDONLY, R_OK, access, close,
     dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFMT, S_IFREG, Stat}, unlink,
@@ -144,7 +144,7 @@ pub(super) fn unget<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>
     })
 }
 
-pub(super) fn unedit<'a>(layout: Layout<'_>, mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn unedit<'a>(start: &Startup<'a>, layout: Layout<'_>, mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
     const USAGE: &[u8] = b"usage: sccs unedit file...";
     let first = args.next();
     let files: Vec<_> = if first == Some(b"--".as_slice()) {
@@ -159,10 +159,10 @@ pub(super) fn unedit<'a>(layout: Layout<'_>, mut args: impl Iterator<Item = &'a 
         Ok(author) => author,
         Err(message) => { diagnostic(NAME, b"", message); return 1; }
     };
-    visit(layout, &files, |layout, file, _| restore(layout, file, &author))
+    visit(layout, &files, |layout, file, _| restore(start, layout, file, &author))
 }
 
-fn restore(layout: Layout<'_>, path: &[u8], author: &[u8]) -> Result<(), Error> {
+fn restore(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], author: &[u8]) -> Result<(), Error> {
     let (history, working, module) = layout.paths(path)?;
     edit::locked(&history, || {
         let pending = edit::auxiliary(&history, b"p.")?;
@@ -177,7 +177,13 @@ fn restore(layout: Layout<'_>, path: &[u8], author: &[u8]) -> Result<(), Error> 
         }
 
         let (_, archive) = snapshot(&history)?;
-        let revision = history::decode(&archive, &Selection::default(), module, history::Keywords::Expand, None)?;
+        let absolute = edit::keyword_path(&history)?;
+        let keyword_context = history::keywords::Context {
+            name: split_path(&history).1, path: &absolute, now: Some(edit::keyword_time(start, None)?),
+        };
+        let revision = history::decode(
+            &archive, &Selection::default(), module, history::Keywords::Expand(&keyword_context), None,
+        )?;
         let working_info = match lstat(&working) {
             Ok(info) if info.st_mode & S_IFMT == S_IFREG => Some(info),
             Ok(_) => return Err(b"refusing to replace a non-regular SCCS working file"),

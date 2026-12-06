@@ -64,6 +64,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs get -m` prefixes each line with the SID of the delta that inserted it. `-n` prefixes each line with the module name. With both options, the module comes first and the fields are separated by tabs. `-k` keeps the original keywords in the line text.
 
+Keyword expansion uses the archive basename and absolute path for `%F%` and `%P%`, and the one-based output line number for `%C%`. `%D%`, `%H%` and `%T%` use the guest clock and `TZ`. `%E%`, `%G%` and `%U%` refer to the newest applied delta. `%A%` expands to the SCCS identification string.
+
 `sccs prs [-a] [-d dataspec] [-e|-l] [-r[SID] | -c cutoff] file...` reports SCCS v4 metadata, comments, modification requests, and revision contents. For example, `sccs prs -d':I:\t:P:\t:D:' history` prints the latest SID, author and date. Use `-a` to include removed deltas or `-e/-l` for inclusive selection by SID or date.
 
 `sccs rmdel -r SID file...` removes an unchecked-out branch tip that no other live revision depends on. It preserves the other revisions and permits reuse of the removed SID. The delta author, history owner, or directory owner may remove the delta.

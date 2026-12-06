@@ -1,12 +1,12 @@
 //! Remove working copies whose contents can be recreated from SCCS.
 use alloc::vec::Vec;
 
-use dcpu32_programs::io::diagnostic;
+use dcpu32_programs::{io::diagnostic, startup::Startup};
 use dcpu32_user::{ENOENT, lstat, stat::{S_IFMT, S_IFREG}, unlink};
 
 use super::{edit, history, pending, same_file, snapshot, split_path, Error, Layout, NAME};
 
-pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut trunk_only = false;
     while let Some(arg) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -26,7 +26,7 @@ pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) 
     };
     let mut failed = false;
     for archive in files {
-        if let Err(message) = remove(&archive, directory, layout.configured, trunk_only) {
+        if let Err(message) = remove(start, &archive, directory, layout.configured, trunk_only) {
             diagnostic(NAME, &archive, message);
             failed = true;
         }
@@ -34,7 +34,7 @@ pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) 
     i32::from(failed)
 }
 
-fn remove(archive: &[u8], directory: &[u8], configured: bool, trunk_only: bool) -> Result<(), Error> {
+fn remove(start: &Startup<'_>, archive: &[u8], directory: &[u8], configured: bool, trunk_only: bool) -> Result<(), Error> {
     let (_, name) = split_path(archive);
     let module = name.strip_prefix(b"s.").ok_or(b"invalid SCCS history filename".as_slice())?;
     let mut working = Vec::new();
@@ -61,7 +61,11 @@ fn remove(archive: &[u8], directory: &[u8], configured: bool, trunk_only: bool) 
 
         let (original, working_bytes) = snapshot(&working)?;
         let (archive_info, archive_bytes) = snapshot(archive)?;
-        if !history::recreates(&archive_bytes, module, &working_bytes)? { return Ok(()); }
+        let absolute = edit::keyword_path(archive)?;
+        let keyword_context = history::keywords::Context {
+            name, path: &absolute, now: Some(edit::keyword_time(start, Some(original.st_mtim.tv_sec))?),
+        };
+        if !history::recreates(&archive_bytes, module, &working_bytes, &keyword_context)? { return Ok(()); }
         if !same_file(&working, original) || !same_file(archive, archive_info) {
             return Err(b"SCCS history or working file changed during clean");
         }

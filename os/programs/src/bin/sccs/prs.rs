@@ -1,12 +1,12 @@
 //! POSIX CLI adapter for SCCS history reports.
 use alloc::vec::Vec;
 
-use dcpu32_programs::io::{diagnostic, write_all};
+use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{PATH_MAX, realpath};
 
-use super::{history::{full_sid, report::{self, Date, Direction, Options}}, Layout, pending, snapshot, split_path, NAME};
+use super::{edit, history::{full_sid, report::{self, Date, Direction, Options}}, Layout, pending, snapshot, split_path, NAME};
 
-pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
+pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
     let mut options = Options::default();
     while let Some(arg) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -52,12 +52,19 @@ pub(super) fn run<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) 
         let (_, archive) = snapshot(&path)?;
         let (_, name) = split_path(&path);
         let mut resolved = [0; PATH_MAX];
-        let full = if options.dataspec.is_some_and(|spec| spec.windows(4).any(|field| field == b":PN:")) {
+        let has_field = |field: &[u8]| options.dataspec.is_some_and(|spec| spec.windows(4).any(|word| word == field));
+        let with_body = has_field(b":GB:");
+        let absolute;
+        let full = if has_field(b":PN:") {
             realpath(&path, &mut resolved).unwrap_or(&path)
+        } else if with_body {
+            absolute = edit::keyword_path(&path)?;
+            &absolute
         } else {
             &path
         };
-        report::print(&archive, name, &path, full, module, &options, |bytes| {
+        let now = with_body.then(|| edit::keyword_time(start, None)).transpose()?;
+        report::print(&archive, name, &path, full, module, now, &options, |bytes| {
             write_all(1, bytes).map_err(|_| b"cannot write SCCS report".as_slice())
         })
     })

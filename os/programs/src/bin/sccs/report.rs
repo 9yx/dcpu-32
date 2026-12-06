@@ -3,7 +3,7 @@ use alloc::{format, vec::Vec};
 
 use super::{
     DecodeError, Delta, FORMAT, Header, applied_deltas, collect_revision, control, decode_binary,
-    expand_keywords, newline, number, read_deltas, read_header, section_offset, sid,
+    keywords::{Context, Expansion}, newest_keyword_date, newline, number, read_deltas, read_header, section_offset, sid,
 };
 
 const DEFAULT: &[u8] = br":Dt:\t:DL:\nMRs:\n:MR:COMMENTS:\n:C:";
@@ -46,6 +46,20 @@ impl Date {
         for item in &mut date[1..] { *item = number(fields.next().ok_or(FORMAT)?)?; }
         if fields.next().is_some() { return Err(FORMAT); }
         Self::validate(date)
+    }
+
+    pub(crate) fn from_clock_fields(fields: [u32; 6]) -> Self { Self(fields) }
+
+    pub(super) fn keyword_parts(self) -> [[u8; 8]; 3] {
+        let [year, month, day, hour, minute, second] = self.0.map(|value| {
+            [b'0' + ((value / 10) % 10) as u8, b'0' + (value % 10) as u8]
+        });
+        let join = |[a, b]: [u8; 2], [c, d]: [u8; 2], [e, f]: [u8; 2], separator| [a, b, separator, c, d, separator, e, f];
+        [
+            join(year, month, day, b'/'),
+            join(month, day, year, b'/'),
+            join(hour, minute, second, b':'),
+        ]
     }
 
     fn validate(date: [u32; 6]) -> Result<Self, DecodeError> {
@@ -92,7 +106,7 @@ pub(crate) struct Options<'a> {
 
 pub(crate) fn print(
     archive: &[u8], name: &[u8], path: &[u8], full_path: &[u8], module: &[u8],
-    options: &Options<'_>, mut output: impl FnMut(&[u8]) -> Result<(), DecodeError>,
+    now: Option<Date>, options: &Options<'_>, mut output: impl FnMut(&[u8]) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
     let header = read_header(archive, &mut lines, None)?;
@@ -135,7 +149,11 @@ pub(crate) fn print(
             let applied = applied_deltas(&deltas, serial, delta.removed, None)?;
             let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None, None)?;
             if header.encoded && !(delta.removed && raw.is_empty()) { decode_binary(&raw, None) }
-            else { Ok(expand_keywords(&raw, delta.name, module, header.kind, header.custom)) }
+            else {
+                let context = Context { name, path: full_path, now };
+                let latest = newest_keyword_date(&raw, &deltas, &applied)?;
+                Ok(Expansion::new(delta.name, module, header.kind, header.custom, &context, latest).render(&raw))
+            }
         };
         render.format(options.dataspec.unwrap_or(DEFAULT), &mut buffer, &mut get)?;
         buffer.push(b'\n');

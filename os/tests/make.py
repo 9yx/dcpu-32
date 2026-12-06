@@ -772,6 +772,70 @@ def sccs_history(result):
     )
     return b"\x01h%05d\n" % (sum(payload) & 0xFFFF) + payload
 
+sccs_keyword_fields_script = br"""set -e
+cd /tmp
+export TZ=UTC0
+/bin/cp /s.keyword-fields s.fields
+/bin/sccs get -sp s.fields > actual
+{
+    read first
+    read second
+    read third
+} < actual
+test "$first" = 's.fields|/tmp/s.fields|1|25/01/02|01/02/25|01:02:03|@(#)textfields1.2@(#)|%K%'
+test "$second" = 'line 2'
+case "$third" in
+    '10/01/01|01/01/10|00:'[0-5][0-9]:[0-5][0-9]) ;;
+    *) exit 70 ;;
+esac
+/bin/sccs get -smp -r1.1 -i1.2 s.fields > actual
+{
+    read -r first
+    read -r second
+} < actual
+tab=$(/bin/printf '\t')
+test "$first" = "1.2${tab}s.fields|/tmp/s.fields|1|25/01/02|01/02/25|01:02:03|@(#)textfields1.1@(#)|%K%"
+test "$second" = "1.2${tab}line 2"
+test "$(/bin/sccs get -skp -r1.1 s.fields)" = 'old %E% %C%'
+test "$(/bin/sccs get -sp -r1.1 s.fields)" = 'old 24/12/31 1'
+case "$(/bin/sccs prs -d:GB: s.fields)" in
+    's.fields|/tmp/s.fields|1|25/01/02|01/02/25|01:02:03|@(#)textfields1.2@(#)|%K%'*) ;;
+    *) exit 71 ;;
+esac
+echo '%F%|%P%|%C%' > created
+/bin/sccs -p . create created >/dev/null
+test "$(/bin/cat created)" = 's.created|/tmp/s.created|1'
+/bin/sccs edit -s s.fields
+echo local > fields
+/bin/sccs unedit s.fields >/dev/null
+read -r first < fields
+test "$first" = 's.fields|/tmp/s.fields|1|25/01/02|01/02/25|01:02:03|@(#)textfields1.2@(#)|%K%'
+/bin/sccs -p . clean
+test ! -e fields
+echo sccs-keyword-fields-ok
+"""
+sccs_keyword_fields_expected = b"""$ /bin/sh /sccs-keyword-fields-checks
+sccs-keyword-fields-ok
+$ exit 0
+console: stopped
+"""
+sccs_keyword_fields_payload = sccs_history(b"field-keywords")[8:].replace(
+    b"1.2 26/01/01 00:00:00", b"1.2 25/01/02 01:02:03"
+).replace(
+    b"1.1 26/01/01 00:00:00", b"1.1 24/12/31 21:22:23"
+).replace(
+    b"\x01f e 0\n", b"\x01f e 0\n\x01f t text\n"
+).replace(
+    b"all: ; @echo old-history", b"old %E% %C%"
+).replace(
+    b"all: ; @echo field-keywords", b"%F%|%P%|%C%|%E%|%G%|%U%|%A%|%K%\nline %C%\n%D%|%H%|%T%"
+).replace(
+    b"00001/00001/00000", b"00003/00001/00000", 1
+)
+sccs_keyword_fields_history = (
+    b"\x01h%05d\n" % (sum(sccs_keyword_fields_payload) & 0xFFFF) + sccs_keyword_fields_payload
+)
+
 # GNU CSSC generated the branch, merge and exclusion. The last delta also
 # has a stored ignore record, which GNU CSSC independently reads back.
 sccs_selection_history = (
@@ -2165,6 +2229,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-line-prefix-checks", sccs_line_prefix_script),
+            ("sccs-keyword-fields-checks", sccs_keyword_fields_script),
+            ("s.keyword-fields", sccs_keyword_fields_history),
             ("expected-binary-prefixes", binary_with_prefixes),
             ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
             ("sccs-identification-checks", sccs_identification_script),
@@ -2252,6 +2318,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-line-prefix-checks\nexit 0\n", sccs_line_prefix_expected),
+        (b"/bin/sh /sccs-keyword-fields-checks\nexit 0\n", sccs_keyword_fields_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
         (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),
         (b"/bin/sh /sccs-null-deltas-checks\nexit 0\n", sccs_null_deltas_expected),

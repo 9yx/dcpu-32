@@ -254,7 +254,13 @@ impl Create {
             let source = if options.source.is_some() { &self.source } else { &working_bytes };
             history::check_identification(source, options.metadata.value(b'i'))?;
             let archive = self.archive(start, options, &working, source)?;
-            let revision = history::decode(&archive, &history::Selection::default(), module, history::Keywords::Expand, None)?;
+            let absolute = edit::keyword_path(&history_path)?;
+            let keyword_context = history::keywords::Context {
+                name: split_path(&history_path).1, path: &absolute, now: Some(edit::keyword_time(start, None)?),
+            };
+            let revision = history::decode(
+                &archive, &history::Selection::default(), module, history::Keywords::Expand(&keyword_context), None,
+            )?;
 
             let (parent, name) = split_path(source_path);
             let mut backup = joined(parent, b",");

@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use dcpu32_programs::{calendar::LocalTime, io::number, startup::Startup};
 use dcpu32_user::{
     accounts::getpwuid, calendar::format::{self, CalendarField, CalendarFields},
-    getpid, getuid, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
+    PATH_MAX, getcwd, getpid, getuid, realpath, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
 };
 
 use super::{history, joined, pending, publish_file, split_path, Error};
@@ -17,10 +17,35 @@ pub(super) fn identity() -> Result<Vec<u8>, Error> {
         .unwrap_or_else(|| number(u64::from(uid), &mut uid_bytes)).to_vec())
 }
 
-pub(super) fn timestamp(start: &Startup<'_>) -> Result<Vec<u8>, Error> {
-    let now = clock_gettime(CLOCK_REALTIME).map_err(|_| b"cannot read guest clock".as_slice())?;
+fn local_time<'a>(start: &Startup<'a>, seconds: Option<i64>) -> Result<LocalTime<'a>, Error> {
+    let seconds = match seconds {
+        Some(seconds) => seconds,
+        None => clock_gettime(CLOCK_REALTIME).map_err(|_| b"cannot read guest clock".as_slice())?.tv_sec,
+    };
     let timezone = start.environment_value(c"TZ").map_or(b"".as_slice(), |value| value.to_bytes());
-    let local = LocalTime::new(now.tv_sec, timezone).ok_or(b"invalid SCCS timestamp".as_slice())?;
+    LocalTime::new(seconds, timezone).ok_or(b"invalid SCCS timestamp".as_slice())
+}
+
+pub(super) fn keyword_time(start: &Startup<'_>, seconds: Option<i64>) -> Result<history::report::Date, Error> {
+    use CalendarField::{Day, Hour, Minute, Month, Second, Year};
+    let local = local_time(start, seconds)?;
+    let fields = [Year, Month, Day, Hour, Minute, Second].map(|field| local.get(field).rem_euclid(100) as u32);
+    Ok(history::report::Date::from_clock_fields(fields))
+}
+
+pub(super) fn keyword_path(path: &[u8]) -> Result<Vec<u8>, Error> {
+    let (parent, name) = split_path(path);
+    let mut buffer = [0; PATH_MAX];
+    let directory = if parent.is_empty() { getcwd(&mut buffer) } else { realpath(parent, &mut buffer) }
+        .map_err(|_| b"cannot resolve SCCS history directory".as_slice())?;
+    let mut absolute = directory.to_vec();
+    if !absolute.ends_with(b"/") { absolute.push(b'/'); }
+    absolute.extend_from_slice(name);
+    Ok(absolute)
+}
+
+pub(super) fn timestamp(start: &Startup<'_>) -> Result<Vec<u8>, Error> {
+    let local = local_time(start, None)?;
     let pattern = if (1969..=2068).contains(&local.get(CalendarField::Year)) {
         b"%y/%m/%d %H:%M:%S".as_slice()
     } else {

@@ -123,14 +123,14 @@ fn run(start: &Startup<'_>) -> i32 {
         b"create" => admin::create(start, layout, args),
         b"delget" | b"deledit" => checkpoint::run(start, layout, args, command == b"deledit"),
         b"delta" => delta::run(start, layout, args),
-        b"prs" | b"print" => prs::run(layout, args),
+        b"prs" | b"print" => prs::run(start, layout, args),
         b"info" => status::run(layout, status::Mode::Info, args),
         b"tell" => status::run(layout, status::Mode::Tell, args),
-        b"clean" => clean::run(layout, args),
+        b"clean" => clean::run(start, layout, args),
         b"check" => status::run(layout, status::Mode::Check, args),
         b"rmdel" | b"fix" => rmdel::run(start, layout, args, command == b"fix"),
         b"sact" => pending::sact(layout, args),
-        b"unedit" => pending::unedit(layout, args),
+        b"unedit" => pending::unedit(start, layout, args),
         b"unget" => pending::unget(layout, args),
         b"val" => val::run(layout, args),
         _ => front_usage(),
@@ -218,10 +218,16 @@ fn get(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'
 fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
     let retrieve = |context: Option<&history::Edit<'_>>, pending: Option<(&[u8], Option<Stat>, &[u8])>| {
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
+        let absolute;
+        let keyword_context;
         let keywords = if options.raw || options.edit || options.no_output {
             history::Keywords::Raw
         } else {
-            history::Keywords::RequireWhenConfigured
+            absolute = edit::keyword_path(history_path)?;
+            keyword_context = history::keywords::Context {
+                name: split_path(history_path).1, path: &absolute, now: Some(edit::keyword_time(start, None)?),
+            };
+            history::Keywords::RequireWhenConfigured(&keyword_context)
         };
         let revision = history::decode(&archive, &options.selection, module, keywords, context)?;
         let output = || {
