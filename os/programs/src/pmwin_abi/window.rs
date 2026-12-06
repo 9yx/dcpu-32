@@ -16,7 +16,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
-pub(super) use frame::{create_std_window, format_frame};
+pub(super) use frame::{create_frame_controls, create_std_window, format_frame};
 
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
@@ -1074,6 +1074,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
     }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     let Some(name) = (unsafe { class_name(create.class) }) else { return 0; };
+    if name == frame::CLASS_NAME { return unsafe { frame::create_frame(thread, queue, create) }; }
     let Some(class) = window_class(name) else { return 0; };
     create_named_window(thread, queue, create, name, class)
 }

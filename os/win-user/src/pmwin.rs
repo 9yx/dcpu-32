@@ -6,7 +6,8 @@ mod rect;
 pub use rect::RectL;
 mod frame;
 pub use frame::{
-    CreateStdWindow, FrameControls, FrameInsets, FrameMetrics, FID_CLIENT, FID_SYSMENU,
+    CreateStdWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
+    FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU,
     FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, FS_SIZEBORDER, WC_FRAME,
 };
 mod window;
@@ -443,4 +444,5 @@ pub struct QueueApi {
     pub calc_frame_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&mut RectL>, u32) -> u32,
     pub format_frame: unsafe extern "C" fn(&Thread<'_>, u32, *const RectL, *mut WindowPos, u16, *mut RectL) -> i16,
     pub create_std_window: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32,
+    pub create_frame_controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32,
 }

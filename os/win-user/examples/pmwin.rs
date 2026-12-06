@@ -4,7 +4,7 @@
 use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
 use dcpu32_win_user::Point;
-use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo};
+use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData};
 
 #[path = "pmwin/rects.rs"]
 mod rects;
@@ -67,6 +67,16 @@ pub unsafe extern "C" fn WINFORMATFRAME(
 #[no_mangle]
 pub unsafe extern "C" fn WINCREATESTDWINDOW(thread: &mut Thread<'_>, create: &CreateStdWindow) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.create_std_window)(thread, create) }
+}
+
+/// # Safety
+/// The control data must be readable, and a non-null title must be NUL-terminated.
+#[link_section = ".text.os2.141"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATEFRAMECONTROLS(
+    thread: &mut Thread<'_>, hwnd: u32, data: *const FrameCreateData, title: *const u8, module: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_frame_controls)(thread, hwnd, data, title, module) }
 }
 
 #[link_section = ".text.os2.2"]

@@ -5,6 +5,7 @@ pub const FS_NOBYTEALIGN: u32 = 0x0010;
 pub const FS_DLGBORDER: u32 = 0x0080;
 pub const FS_BORDER: u32 = 0x0100;
 pub const FS_SIZEBORDER: u32 = 0x0800;
+pub const FID_SIZEBORDER: u16 = 0x8001;
 pub const FID_SYSMENU: u16 = 0x8002;
 pub const FID_CLIENT: u16 = 0x8008;
 
@@ -20,6 +21,15 @@ pub struct CreateStdWindow {
     pub module: u32,
     pub id: u16,
     pub client: *mut u32,
+}
+
+/// Native FRAMECDATA for constructing the controls of a frame window.
+#[repr(C)]
+pub struct FrameCreateData {
+    pub size: u16,
+    pub flags: u32,
+    pub module: u32,
+    pub resource_id: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,10 +55,10 @@ pub struct FrameMetrics {
 }
 
 impl FrameControls {
-    /// Return the outer frame (when it owns a border), followed by the
+    /// Return the sizing border (when present), followed by the
     /// standard controls in placement order and the full client rectangle.
     pub fn format(
-        self, outer: RectL, bordered_frame: u32, metrics: FrameMetrics,
+        self, outer: RectL, size_border: u32, metrics: FrameMetrics,
     ) -> ([WindowPos; 8], RectL) {
         let [x, y] = metrics.border.map(|value| value.max(0));
         let RectL { left, bottom, right, top } = outer;
@@ -86,7 +96,7 @@ impl FrameControls {
         };
         let horizontal_bottom = if horizontal_height == 0 { bottom } else { bottom.saturating_sub(1) };
         ([
-            position(bordered_frame, outer),
+            position(size_border, outer),
             position(self.system_menu, RectL::new(left, caption_bottom, title_left, top)),
             position(self.title, RectL::new(title_left, caption_bottom, title_right, top)),
             position(self.min_max, RectL::new(title_right, caption_bottom, right, top)),

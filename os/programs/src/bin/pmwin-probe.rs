@@ -1005,6 +1005,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_class(&entry, test, &mut thread, hab)?;
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, &mut thread)?;
+    check_frame_control_factory(&entry, test, &mut thread)?;
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1082,6 +1083,68 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_control_factory(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{FrameCreateData, FID_SIZEBORDER, FID_SYSMENU, WC_FRAME};
+    let create_controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(141, b"WINCREATEFRAMECONTROLS")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let format: unsafe extern "C" fn(&Thread<'_>, u32, *const RectL, *mut WindowPos, u16, *mut RectL) -> i16 =
+        unsafe { core::mem::transmute(entry(142, b"WINFORMATFRAME")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+
+    let mut data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
+        flags: 0x49, module: 0, resource_id: 0 };
+    let create = CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::from_ref(&data).cast(), id: 76,
+        behind: HWND_TOP, owner: 0, height: 100, width: 80, y: 0, x: 0, style: 0,
+        text: c"Controls".as_ptr().cast(), class: WC_FRAME as usize as *const u8, parent: HWND_DESKTOP,
+    };
+    let frame = unsafe { (api.create_window)(thread, &create) };
+    let border = find(thread, frame, FID_SIZEBORDER);
+    let title = find(thread, frame, FID_SYSMENU + 1);
+    let vertical = find(thread, frame, FID_SYSMENU + 4);
+    let mut pos = WindowPos::default();
+    if [frame, border, title, vertical].contains(&0) || border == frame
+        || query(thread, title, Some(&mut pos)) != 1 || pos.width != 0 || pos.height != 0
+        || find(thread, frame, FID_SYSMENU) != 0
+    {
+        return Err(line!());
+    }
+    let outer = RectL::new(0, 0, 80, 100);
+    let mut bounds = RectL::EMPTY;
+    if unsafe { format(thread, frame, &outer, &mut pos, 1, &mut bounds) } != 1
+        || pos.window != border || bounds != RectL::new(4, 4, 60, 81) || destroy(thread, frame) != 1
+    {
+        return Err(line!());
+    }
+
+    let ordinary = api.new_object(thread);
+    data.flags = 1;
+    if ordinary == 0 || unsafe { create_controls(thread, ordinary, &data, c"Title".as_ptr().cast(), 0) } != 1 {
+        return Err(line!());
+    }
+    let first = find(thread, ordinary, FID_SYSMENU + 1);
+    if first == 0 || unsafe { create_controls(thread, ordinary, &data, core::ptr::null(), 0) } != 1
+        || destroy(thread, first) != 1 || find(thread, ordinary, FID_SYSMENU + 1) == 0
+    {
+        return Err(line!());
+    }
+    data.size = 0;
+    if unsafe { create_controls(thread, ordinary, &data, core::ptr::null(), 0) } != 0
+        || unsafe { create_controls(thread, 0, core::ptr::null(), core::ptr::null(), 0) } != 0
+        || destroy(thread, ordinary) != 1
+    {
         return Err(line!());
     }
     Ok(())

@@ -1,7 +1,7 @@
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateStdWindow, CreateWindow, FrameControls, FrameInsets, FrameMetrics, RectL, Thread,
-    WindowPos, FID_CLIENT, FID_SYSMENU, FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, FS_SIZEBORDER,
-    WindowParams, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT, WM_CREATE,
+    ClassInfo, CreateStdWindow, CreateWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
+    RectL, Thread, WindowPos, FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, FS_BORDER, FS_DLGBORDER,
+    FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     WM_PAINT, WM_SETWINDOWPARAMS, WM_SIZE, WPM_CCHTEXT, WPM_TEXT,
 };
 
@@ -29,6 +29,16 @@ const FCF_DLGBORDER: u32 = 0x0100;
 const FCF_BORDER: u32 = 0x0200;
 const FCF_NOBYTEALIGN: u32 = 0x1000;
 const FCF_STANDARD: u32 = 0xcc3f;
+const DEFAULT_FRAME_CONTROLS: u32 = FCF_TITLEBAR | FCF_SYSMENU | FCF_SIZEBORDER | FCF_MINMAX;
+
+const CONTROL_CLASSES: [(u32, u16, &[u8], u32); 6] = [
+    (FCF_SIZEBORDER, FID_SIZEBORDER, b"#10", 0x0a00_0000),
+    (FCF_SYSMENU, FID_SYSMENU, b"#4", 0x0200_0003),
+    (FCF_TITLEBAR, FID_SYSMENU + 1, b"#9", 0x0a00_0000),
+    (FCF_MINMAX, FID_SYSMENU + 2, b"#4", 0x0200_0003),
+    (FCF_VERTSCROLL, FID_SYSMENU + 4, b"#8", 0x0a00_0001),
+    (FCF_HORZSCROLL, FID_SYSMENU + 5, b"#8", 0x0a00_0000),
+];
 
 // Keep creation flags in the standard frame's window data, accessible to other queues.
 const FRAME_FLAGS_OFFSET: i16 = 70;
@@ -36,8 +46,6 @@ const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
 
 extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
-        // FRAMECDATA needs the control factory used by WinCreateStdWindow.
-        WM_CREATE => usize::from(first != 0),
         WM_SIZE if frame_flags(thread, hwnd).is_some() => {
             position_controls(thread, hwnd);
             0
@@ -47,11 +55,11 @@ extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first:
             let style = query_window_ulong(thread, hwnd, -2);
             let flags = frame_flags(thread, hwnd);
             let [x, y] = frame_border(style, flags);
-            let title_height = if flags.is_none_or(|value| value & FCF_TITLEBAR != 0) { metric(30) } else { 0 };
-            let horizontal = if flags.is_some_and(|value| value & FCF_HORZSCROLL != 0) {
+            let title_height = if window_from_id(thread, hwnd, FID_SYSMENU + 1) != 0 { metric(30) } else { 0 };
+            let horizontal = if window_from_id(thread, hwnd, FID_SYSMENU + 5) != 0 {
                 metric(23).saturating_sub(1)
             } else { 0 };
-            let vertical = if flags.is_some_and(|value| value & FCF_VERTSCROLL != 0) {
+            let vertical = if window_from_id(thread, hwnd, FID_SYSMENU + 4) != 0 {
                 metric(22).saturating_sub(1)
             } else { 0 };
             let insets = FrameInsets {
@@ -140,7 +148,7 @@ fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL) -> ([WindowPos; 8], Rect
     let standard_frame = class_prefix(thread, hwnd) == *b"#1\0\0";
     let flags = if standard_frame { frame_flags(thread, hwnd) } else { None };
     let border = frame_border(style, flags);
-    let bordered_frame = if (standard_frame && border != [0, 0]) || style & FS_SIZEBORDER != 0 { hwnd } else { 0 };
+    let border_window = window_from_id(thread, hwnd, FID_SIZEBORDER);
     let min_max_width = if flags.is_some_and(|value| (value & FCF_MINMAX).count_ones() == 1) {
         metric(33) / 2
     } else { metric(33) };
@@ -153,15 +161,15 @@ fn layout(thread: &Thread<'_>, hwnd: u32, frame: RectL) -> ([WindowPos; 8], Rect
         vertical_scroll_width: metric(22),
         horizontal_scroll_height: metric(23),
     };
-    controls.format(frame, bordered_frame, metrics)
+    controls.format(frame, border_window, metrics)
 }
 
 fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     let Some(frame) = thread.window_position(hwnd) else { return false; };
     let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height));
-    let mut children = [WindowPos::default(); 7];
+    let mut children = [WindowPos::default(); 8];
     let mut count = 0;
-    for position in positions.into_iter().skip(1).filter(|position| position.window != 0) {
+    for position in positions.into_iter().filter(|position| position.window != 0) {
         children[count] = position;
         count += 1;
     }
@@ -234,6 +242,110 @@ pub(super) fn title_params(
     })
 }
 
+fn set_frame_flags(thread: &Thread<'_>, hwnd: u32, flags: u32) -> bool {
+    let value = flags | FRAME_FLAGS_PRESENT;
+    set_window_ulong(thread, hwnd, FRAME_FLAGS_OFFSET, value);
+    query_window_data(thread, hwnd, FRAME_FLAGS_OFFSET, 4) == Some(value)
+}
+
+fn discard_controls(thread: &mut Thread<'_>, handles: &[u32; CONTROL_CLASSES.len()]) {
+    for &child in handles.iter().filter(|&&child| child != 0) {
+        destroy_window(thread, child);
+    }
+}
+
+fn add_controls(
+    thread: &mut Thread<'_>, queue: i32, hwnd: u32, flags: u32, title: &[u8],
+) -> Option<[u32; CONTROL_CLASSES.len()]> {
+    // Application menu resources require a PM resource-backed menu class.
+    if flags & FCF_MENU != 0 { return None; }
+    let mut created = [0; CONTROL_CLASSES.len()];
+    for (index, (flag, id, class, style)) in CONTROL_CLASSES.into_iter().enumerate() {
+        if flags & flag == 0 { continue; }
+        let create = CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id: u32::from(id),
+            behind: if id == FID_SIZEBORDER { HWND_BOTTOM } else { HWND_TOP },
+            owner: hwnd, height: 0, width: 0, y: 0, x: 0, style,
+            text: core::ptr::null(), class: core::ptr::null(), parent: hwnd,
+        };
+        let proc = if flag == FCF_TITLEBAR { title_proc } else { control_proc };
+        let control = ClassInfo { style: style & 0x0e00_0000, proc: Some(proc), window_data: 0 };
+        let child = create_named_window(thread, queue, &create, class, control);
+        created[index] = child;
+        if child == 0 || (flag == FCF_TITLEBAR && !store_title(child, title)) {
+            discard_controls(thread, &created);
+            return None;
+        }
+    }
+    Some(created)
+}
+
+/// Read a native FRAMECDATA only after checking the length field.
+unsafe fn control_flags(data: *const FrameCreateData) -> Option<u32> {
+    if data.is_null()
+        || (unsafe { core::ptr::addr_of!((*data).size).read() } as usize) < core::mem::size_of::<FrameCreateData>()
+    {
+        return None;
+    }
+    Some(unsafe { core::ptr::addr_of!((*data).flags).read() })
+}
+
+unsafe fn title_text<'a>(title: *const u8, flags: u32) -> &'a [u8] {
+    if title.is_null() || flags & FCF_TITLEBAR == 0 { return &[]; }
+    unsafe { core::ffi::CStr::from_ptr(title.cast()) }.to_bytes()
+}
+
+/// # Safety
+/// Non-null control data must refer to a native FRAMECDATA, and the frame title
+/// must be a readable C string when a title bar is requested.
+pub(super) unsafe fn create_frame(thread: &mut Thread<'_>, queue: i32, create: &CreateWindow) -> u32 {
+    let flags = if create.control.is_null() {
+        DEFAULT_FRAME_CONTROLS
+    } else {
+        let Some(flags) = (unsafe { control_flags(create.control.cast()) }) else { return 0; };
+        flags
+    };
+    let title = unsafe { title_text(create.text, flags) };
+    create_frame_window(thread, queue, create, flags, title)
+}
+
+fn create_frame_window(
+    thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, flags: u32, title: &[u8],
+) -> u32 {
+    if flags & FCF_MENU != 0 { return 0; }
+    let hidden = CreateWindow { style: create.style & !WS_VISIBLE, ..*create };
+    let hwnd = create_named_window(thread, queue, &hidden, CLASS_NAME, CLASS);
+    if hwnd == 0 { return 0; }
+    if !set_frame_flags(thread, hwnd, flags) || add_controls(thread, queue, hwnd, flags, title).is_none()
+        || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1)
+    {
+        destroy_window(thread, hwnd);
+        return 0;
+    }
+    hwnd
+}
+
+/// # Safety
+/// The control data must be readable and a non-null title must be a readable C string.
+pub(crate) unsafe extern "C" fn create_frame_controls(
+    thread: &mut Thread<'_>, hwnd: u32, data: *const FrameCreateData, title: *const u8, _module: u32,
+) -> u32 {
+    if thread.window_proc(hwnd).is_none() || !thread.window_child_allowed(hwnd) { return 0; }
+    let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
+    let Some(flags) = (unsafe { control_flags(data) }) else { return 0; };
+    let title = unsafe { title_text(title, flags) };
+    let Some(controls) = add_controls(thread, queue, hwnd, flags, title) else { return 0; };
+    if class_prefix(thread, hwnd) == *b"#1\0\0" {
+        let previous = frame_flags(thread, hwnd).unwrap_or_default();
+        if !set_frame_flags(thread, hwnd, previous | flags) {
+            set_frame_flags(thread, hwnd, previous);
+            discard_controls(thread, &controls);
+            return 0;
+        }
+    }
+    1
+}
+
 /// # Safety
 /// Non-null input pointers are readable and client, when supplied, is writable.
 pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, create: &CreateStdWindow) -> u32 {
@@ -241,49 +353,22 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
         unsafe { create.client.write(0); }
     }
     let flags = unsafe { create.flags.as_ref() }.copied().unwrap_or(FCF_STANDARD);
-    // Application menu resources require a PM resource-backed menu class.
-    if flags & FCF_MENU != 0 { return 0; }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
+    if !thread.window_child_allowed(create.parent) { return 0; }
+    let title = unsafe { title_text(create.title, flags) };
     let mut frame = CreateWindow {
         presentation: core::ptr::null(), control: core::ptr::null(), id: u32::from(create.id), behind: HWND_TOP,
         owner: 0, height: 0, width: 0, y: 0, x: 0, style: create.style & !WS_VISIBLE, text: create.title,
         class: WC_FRAME as usize as *const u8, parent: create.parent,
     };
-    let hwnd = unsafe { create_window(thread, &frame) };
+    let hwnd = create_frame_window(thread, queue, &frame, flags, title);
     if hwnd == 0 { return 0; }
     let rollback = |thread: &mut Thread<'_>| {
         destroy_window(thread, hwnd);
         0
     };
-    set_window_ulong(thread, hwnd, FRAME_FLAGS_OFFSET, flags | FRAME_FLAGS_PRESENT);
-    if query_window_data(thread, hwnd, FRAME_FLAGS_OFFSET, 4) != Some(flags | FRAME_FLAGS_PRESENT) {
-        return rollback(thread);
-    }
 
     frame.parent = hwnd;
-    frame.owner = hwnd;
-    for (flag, id, class, style) in [
-        (FCF_SYSMENU, FID_SYSMENU, b"#4", 0x0200_0003),
-        (FCF_TITLEBAR, FID_SYSMENU + 1, b"#9", 0x0a00_0000),
-        (FCF_MINMAX, FID_SYSMENU + 2, b"#4", 0x0200_0003),
-        (FCF_VERTSCROLL, FID_SYSMENU + 4, b"#8", 0x0a00_0001),
-        (FCF_HORZSCROLL, FID_SYSMENU + 5, b"#8", 0x0a00_0000),
-    ] {
-        if flags & flag == 0 { continue; }
-        frame.id = u32::from(id);
-        frame.style = style;
-        let proc = if flag == FCF_TITLEBAR { title_proc } else { control_proc };
-        let control = ClassInfo { style: style & 0x0e00_0000, proc: Some(proc), window_data: 0 };
-        let child = create_named_window(thread, queue, &frame, class, control);
-        if child == 0 {
-            return rollback(thread);
-        }
-        if flag == FCF_TITLEBAR && !create.title.is_null() {
-            let title = unsafe { core::ffi::CStr::from_ptr(create.title.cast()) }.to_bytes();
-            if !store_title(child, title) { return rollback(thread); }
-        }
-    }
-
     let client = if create.client_class.is_null() {
         0
     } else {
