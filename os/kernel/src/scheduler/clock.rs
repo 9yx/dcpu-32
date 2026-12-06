@@ -112,10 +112,12 @@ impl Kernel {
                         self.fire_alarm(leader, sleep);
                     }
                     let past_deadline = elapsed.saturating_sub(before);
-                    self.expire_timers(
+                    self.expire_timers_before_wait(
                         self.clock_elapsed.saturating_sub(past_deadline),
                         self.realtime.saturating_sub(past_deadline),
-                        Some(slot),
+                        leader,
+                        before,
+                        sleep,
                     );
                     self.finish_signal_wait(slot, set, info, EAGAIN);
                 } else if matches!(self.tasks[slot].state, State::WaitingWord(_)) {
@@ -147,19 +149,23 @@ impl Kernel {
         }
     }
 
-    fn fire_alarm(&mut self, leader: usize, mut unsampled_waits: u32) {
-        self.alarming &= !(1 << leader);
-        // A waiter may still be in the sleep table even though its timeout
-        // precedes the alarm. This scan uses the waits' pre-sample durations.
-        let mut expired_before_alarm = 0;
+    pub(super) fn waits_expiring_before(&self, mut unsampled_waits: u32, deadline: u64) -> u32 {
+        // The unvisited slots still hold their pre-sample wait durations.
+        let mut expired = 0;
         while unsampled_waits != 0 {
             let slot = unsampled_waits.trailing_zeros() as usize;
             unsampled_waits &= unsampled_waits - 1;
-            if self.sleep_time[slot] < self.alarm_time[leader] {
-                expired_before_alarm |= 1 << slot;
+            if self.sleep_time[slot] < deadline {
+                expired |= 1 << slot;
             }
         }
-        self.queue_process_signal(leader, SIGALRM, expired_before_alarm, super::signal::SignalOrigin::KERNEL)
+        expired
+    }
+
+    fn fire_alarm(&mut self, leader: usize, unsampled_waits: u32) {
+        self.alarming &= !(1 << leader);
+        let excluded = self.waits_expiring_before(unsampled_waits, self.alarm_time[leader]);
+        self.queue_process_signal(leader, SIGALRM, excluded, super::signal::SignalOrigin::KERNEL)
             .expect("valid alarm signal");
         if self.deferred_interrupts != 0 {
             self.wake_posix_receiver();

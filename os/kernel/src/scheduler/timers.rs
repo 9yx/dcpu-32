@@ -355,14 +355,23 @@ impl Kernel {
 
     pub(super) fn expire_timers(&mut self, monotonic: u64, realtime: u64, owner: Option<usize>) {
         let mask = owner.map_or(u64::MAX, |owner| self.timers.owned[owner]);
-        self.expire_armed_timers(self.timers.armed & mask, monotonic, realtime);
+        self.expire_armed_timers(self.timers.armed & mask, monotonic, realtime, 0, 0);
+    }
+
+    pub(super) fn expire_timers_before_wait(
+        &mut self, monotonic: u64, realtime: u64, owner: usize, wait_duration: u64, unvisited: u32,
+    ) {
+        let armed = self.timers.armed & self.timers.owned[owner];
+        self.expire_armed_timers(armed, monotonic, realtime, wait_duration, unvisited);
     }
 
     pub(super) fn expire_cpu_timers(&mut self, owner: usize) {
-        self.expire_armed_timers(self.timers.cpu_armed & self.timers.owned[owner], 0, 0);
+        self.expire_armed_timers(self.timers.cpu_armed & self.timers.owned[owner], 0, 0, 0, 0);
     }
 
-    fn expire_armed_timers(&mut self, mut armed: u64, monotonic: u64, realtime: u64) {
+    fn expire_armed_timers(
+        &mut self, mut armed: u64, monotonic: u64, realtime: u64, horizon: u64, unvisited: u32,
+    ) {
         let mut notified = false;
         while armed != 0 {
             let index = armed.trailing_zeros() as usize;
@@ -377,6 +386,7 @@ impl Kernel {
             if now < timer.deadline {
                 continue;
             }
+            let expiration = horizon.saturating_sub(now - timer.deadline);
             let count = timer.advance(now);
             if timer.deadline == 0 {
                 self.timers.armed &= !(1 << index);
@@ -404,7 +414,8 @@ impl Kernel {
             } else {
                 timer.pending_overruns = count - 1;
                 let origin = SignalOrigin { code: SI_TIMER, pid: id, uid: 0, status: value as i32 };
-                self.queue_signal_from(owner, signal, origin).expect("validated timer signal");
+                let excluded = self.waits_expiring_before(unvisited, expiration);
+                self.queue_process_signal(owner, signal, excluded, origin).expect("validated timer signal");
                 notified = true;
             }
         }
@@ -517,6 +528,8 @@ mod tests {
         kernel.account_dispatch(200);
         kernel.account_trap(280, true);
         kernel.account_kernel(280, 300);
+        assert!(kernel.tasks[worker].signals.has_timer(id));
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
         kernel.wait_for_pending_signal(CLIENT, bit, true, Ok(Some(0)));
         assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SIGRTMIN as u32, SI_TIMER as u32]);
         kernel.timer_call(CLIENT, TIMER_GETTIME, id, [0; 4]);
@@ -535,6 +548,9 @@ mod tests {
         let worker = 3;
         kernel.tasks[worker].process_id = kernel.tasks[CLIENT].pid;
         kernel.tasks[worker].frame.root = kernel.tasks[CLIENT].frame.root;
+        kernel.current = worker;
+        kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        kernel.current = CLIENT;
         kernel.timer_call(worker, TIMER_CREATE, CLOCK_PROCESS_CPUTIME_ID as u32, [SIGEV_SIGNAL, SIGRTMIN as u32, 42, 0]);
         let id = kernel.tasks[worker].frame.regs[B];
         kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [1000, 0, 1000, 0]);
@@ -579,6 +595,34 @@ mod tests {
         kernel.cpu_limit_call(worker, dcpu32_os_abi::CPU_LIMIT_SET, 2, 4);
         kernel.cpu_limit_call(CLIENT, dcpu32_os_abi::CPU_LIMIT_GET, 0, 0);
         assert_eq!(kernel.tasks[CLIENT].frame.payload(), [2, 4, 0, 0]);
+    }
+
+    #[test]
+    fn timer_signal_reaches_a_worker_waiting_at_expiration() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[
+            [0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0],
+        ], Default::default());
+        let (leader, later, earlier) = (0, 2, 3);
+        let bit = signal_bit(SIGRTMIN).unwrap();
+        for slot in [leader, later, earlier] {
+            kernel.tasks[slot].process_id = kernel.tasks[leader].pid;
+            kernel.current = slot;
+            kernel.signal_call(SIGMASK, SIG_BLOCK, [bit, 1, 0, 0]);
+        }
+        kernel.timer_call(leader, TIMER_CREATE, 1, [SIGEV_SIGNAL, SIGRTMIN as u32, 42, 0]);
+        let id = kernel.tasks[leader].frame.regs[B];
+        kernel.timer_call(leader, TIMER_SET_RELATIVE, id, [1000, 0, 0, 0]);
+
+        // The scheduler visits the later timeout first in a single clock sample.
+        kernel.wait_for_pending_signal(later, bit, true, Ok(Some(1001)));
+        kernel.wait_for_pending_signal(earlier, bit, true, Ok(Some(999)));
+        kernel.sample_clock(1010);
+        assert_eq!(kernel.tasks[later].frame.payload(), [SIGRTMIN as u32, SI_TIMER as u32, 0, 0]);
+        assert_eq!(kernel.tasks[earlier].frame.regs[B], EAGAIN);
+        assert_eq!(kernel.sleeping, 0);
+        kernel.wait_for_pending_signal(leader, bit, true, Ok(Some(0)));
+        assert_eq!(kernel.tasks[leader].frame.regs[B], EAGAIN);
     }
 
     #[test]
