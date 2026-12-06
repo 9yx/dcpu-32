@@ -22,7 +22,7 @@ use dcpu32_user::{close, open, open_mode, read, spawn::{posix_spawn, FileActions
 use build::{Options, Port, Timestamp};
 use jobserver::JobServer;
 use signals::Signals;
-use description::{archive_member, split, Automatic, Description, Origin};
+use description::{archive_member, command_assignment, split, Assignment, Automatic, Description, Origin};
 
 dcpu32_programs::entry!(run);
 
@@ -36,7 +36,7 @@ struct Invocation {
     options: Options,
     files: Vec<Vec<u8>>,
     goals: Vec<Vec<u8>>,
-    macros: Vec<(Vec<u8>, Vec<u8>)>,
+    macros: Vec<(Vec<u8>, Assignment, Vec<u8>)>,
     environment_overrides: bool,
     dump: bool,
     no_inference_defaults: bool,
@@ -77,8 +77,8 @@ impl Invocation {
             }
         }
         for operand in args {
-            if let Some((name, value)) = split(operand, b'=').filter(|(name, _)| !name.is_empty()) {
-                self.macros.push((name.to_vec(), value.to_vec()));
+            if let Some((name, operator, value)) = command_assignment(operand) {
+                self.macros.push((name.to_vec(), operator, value.to_vec()));
             } else {
                 self.goals.push(operand.to_vec());
             }
@@ -86,7 +86,7 @@ impl Invocation {
         Ok(())
     }
 
-    fn makeflags(&self) -> Vec<u8> {
+    fn makeflags(&self, description: &Description) -> Vec<u8> {
         let mut result = b"MAKEFLAGS=".to_vec();
         let mut flags = Vec::new();
         for (included, flag) in [
@@ -105,11 +105,11 @@ impl Invocation {
             result.push(b'j');
             result.extend_from_slice(number(self.options.jobs as u64, &mut [0; 20]));
         }
-        for (name, value) in &self.macros {
+        for (name, value, immediate) in description.flag_macros() {
             if result.len() > b"MAKEFLAGS=".len() { result.push(b' '); }
-            escape_flag(&mut result, name);
-            result.push(b'=');
-            escape_flag(&mut result, value);
+            result.extend_from_slice(name);
+            result.extend_from_slice(if immediate { b"::=" } else { b"=" });
+            escape_flag(&mut result, value, immediate);
         }
         result
     }
@@ -138,9 +138,10 @@ fn flag_operands(flags: &[u8]) -> Vec<Vec<u8>> {
     operands
 }
 
-fn escape_flag(output: &mut Vec<u8>, input: &[u8]) {
+fn escape_flag(output: &mut Vec<u8>, input: &[u8], literal: bool) {
     for &byte in input {
         if matches!(byte, b' ' | b'\t' | b'\\') { output.push(b'\\'); }
+        if literal && byte == b'$' { output.push(b'$'); }
         output.push(byte);
     }
 }
@@ -156,6 +157,7 @@ fn run(start: &Startup<'_>) -> i32 {
         return 2;
     }
     let inherited_jobs = core::mem::take(&mut invocation.options.jobs);
+    let inherited_macros = invocation.macros.len();
     if invocation.args(start.operands()).is_err() {
         diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [-j maxjobs] [macro=value ...] [target ...]");
         return 2;
@@ -202,11 +204,15 @@ fn run(start: &Startup<'_>) -> i32 {
             }
         }
     }
-    for (name, value) in &invocation.macros {
-        description.define(name, value, Origin::CommandLine);
+    for (index, (name, operator, value)) in invocation.macros.iter().enumerate() {
+        let origin = if index < inherited_macros { Origin::InheritedFlags } else { Origin::CommandLine };
+        if let Err(message) = description.assign(name, *operator, value, origin) {
+            diagnostic(NAME, name, message);
+            return 2;
+        }
     }
-    let makeflags = invocation.makeflags();
-    description.define(b"MAKEFLAGS", &makeflags[b"MAKEFLAGS=".len()..], Origin::CommandLine);
+    let makeflags = invocation.makeflags(&description);
+    description.define_makeflags(&makeflags[b"MAKEFLAGS=".len()..]);
     let mut environment: Vec<_> = start.environment()
         .filter(|entry| !entry.starts_with(b"MAKEFLAGS=") && !entry.starts_with(b"DCPU32_MAKE_JOBSERVER="))
         .collect();
@@ -220,7 +226,7 @@ fn run(start: &Startup<'_>) -> i32 {
     };
     let remove_targets = !(invocation.options.dry_run || invocation.options.question || invocation.dump);
     let mut port = Guest {
-        environment, shell: Vec::new(), jobserver, signals, remove_targets, reported_interrupt: false,
+        environment, exports: Ok(Vec::new()), shell: Vec::new(), jobserver, signals, remove_targets, reported_interrupt: false,
     };
     let status = run_build(&mut description, &mut invocation, &mut port);
     port.signals.finish(status, port.reported_interrupt)
@@ -241,8 +247,8 @@ fn run_build(description: &mut Description, invocation: &mut Invocation, port: &
             return 2;
         }
     }
-    if port.select_shell(description).is_err() {
-        diagnostic(NAME, b"SHELL", b"invalid shell path");
+    if let Err(message) = port.prepare_recipes(description) {
+        diagnostic(NAME, b"SHELL", message);
         return 2;
     }
     build::run(description, &invocation.goals, &invocation.options, port)
@@ -285,7 +291,7 @@ fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
 
 fn parse_description(description: &mut Description, path: &[u8], data: &[u8], options: &Options, port: &mut Guest<'_>) -> bool {
     let result = description.parse(path, data, |current, path, optional| {
-        port.select_shell(current)?;
+        port.prepare_recipes(current)?;
         if build::remake_include(current, path, options, port).is_err() && !optional {
             return Err(b"include rule failed".as_slice());
         }
@@ -338,6 +344,7 @@ fn dump_description(description: &Description) -> Result<(), u32> {
 
 struct Guest<'a> {
     environment: Vec<&'a [u8]>,
+    exports: Result<Vec<Vec<u8>>, &'static [u8]>,
     shell: Vec<u8>,
     jobserver: Option<JobServer>,
     signals: Signals,
@@ -346,11 +353,15 @@ struct Guest<'a> {
 }
 
 impl Guest<'_> {
-    fn select_shell(&mut self, description: &Description) -> Result<(), &'static [u8]> {
+    fn prepare_recipes(&mut self, description: &Description) -> Result<(), &'static [u8]> {
         let shell = description.expand(b"$(SHELL)", Automatic::default())?;
         if shell.is_empty() {
             return Err(b"invalid shell path");
         }
+        self.exports = description.command_environment().map(|mut exports| {
+            exports.retain(|entry| split(entry, b'=').is_some_and(|(name, _)| name != jobserver::VARIABLE));
+            exports
+        });
         self.shell = shell;
         Ok(())
     }
@@ -376,19 +387,25 @@ impl Port for Guest<'_> {
         let mode = if ignore_failure { b"-c".as_slice() } else { b"-ec" };
         let args = [self.shell.as_slice(), mode, recipe];
         let attrs = Some(self.signals.spawn_attributes());
+        let exports = self.exports.as_ref().map_err(|message| diagnostic(NAME, b"", message))?;
+        let mut environment: Vec<_> = self.environment.iter().copied()
+            .filter(|entry| !exports.iter().any(|export| {
+                split(export, b'=').is_some_and(|(name, _)| entry.starts_with(name) && entry.get(name.len()) == Some(&b'='))
+            }))
+            .chain(exports.iter().map(Vec::as_slice))
+            .collect();
         match &self.jobserver {
             Some(server) if recursive => {
                 let entry = server.environment();
-                let mut environment = self.environment.clone();
                 environment.push(&entry);
                 posix_spawn(&self.shell, None, attrs, &args, &environment)
             }
             Some(server) => {
                 let mut actions = FileActions::new();
                 server.close_in_child(&mut actions).map_err(|_| ())?;
-                posix_spawn(&self.shell, Some(&actions), attrs, &args, &self.environment)
+                posix_spawn(&self.shell, Some(&actions), attrs, &args, &environment)
             }
-            None => posix_spawn(&self.shell, None, attrs, &args, &self.environment),
+            None => posix_spawn(&self.shell, None, attrs, &args, &environment),
         }.map_err(|_| ())
     }
 

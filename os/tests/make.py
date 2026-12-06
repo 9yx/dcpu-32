@@ -272,6 +272,39 @@ interrupt_expected = b"\n".join([
     b"",
 ])
 
+macro_rules = b""".POSIX:
+FILE_SEED = before
+FILE_SIMPLE ::= $(FILE_SEED):$$(literal)
+FILE_SIMPLE += $(FILE_SEED)
+FILE_TRIPLE :::= $(FILE_SEED):$$(literal)
+FILE_TRIPLE += $(FILE_SEED)
+FILE_SEED = after
+top:
+	@echo 'parent $(FIX)|$(PART)|$(DEFER)|$(SPACES)|$(FLAG)'
+	@echo "env $$FIX|$$PART|$$DEFER|$$SPACES|$${FLAG-unset}"
+	@echo 'file $(FILE_SIMPLE)|$(FILE_TRIPLE)|$(CHAIN0)'
+	@$(MAKE) -s -f /macro.mk SEED=child child
+child:
+	@echo 'child $(FIX)|$(PART)|$(DEFER)|$(SPACES)|$(FLAG)'
+"""
+macro_rules += b"".join(f"CHAIN{i} = $(CHAIN{i + 1})\n".encode() for i in range(100)) + b"CHAIN100 = depth-ok\n"
+macro_script = br"""set -e
+MAKEFLAGS='FLAG=inherited' SEED=environment /bin/make -sf /macro.mk SEED=first 'FIX::=$(SEED):$$(literal)' 'PART:::=$(SEED):$$(literal)' 'DEFER=$(SEED)' 'SPACES=two words\here' SEED=parent top
+/bin/make -sf /macro.mk -q 'CYCLE=$(CYCLE)' /macro.mk
+echo macros-ok
+"""
+macro_expected = b"\n".join([
+    b"$ . /macro-checks",
+    br"parent first:$(literal)|first:$(literal)|parent|two words\here|inherited",
+    br"env first:$(literal)|first:$(literal)|parent|two words\here|unset",
+    b"file before:$(literal) before|before:$(literal) after|depth-ok",
+    br"child first:$(literal)|first:$(literal)|child|two words\here|inherited",
+    b"macros-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -298,6 +331,7 @@ with TemporaryDirectory() as temporary:
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
+            ("macro.mk", macro_rules), ("macro-checks", macro_script),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
              b"/tmp/protected: ; @: > /tmp/protected; while test -f /tmp/protected; do :; done\n"),
         ):
@@ -309,6 +343,7 @@ with TemporaryDirectory() as temporary:
         (b". /archive-checks\nexit 0\n", archive_expected),
         (b". /parallel-checks\nexit 0\n", parallel_expected),
         (b"/bin/sh /interrupt-checks\nexit 0\n", interrupt_expected),
+        (b". /macro-checks\nexit 0\n", macro_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -320,4 +355,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes and interruption passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption and command-line macros passed in both profiles")

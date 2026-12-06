@@ -7,7 +7,23 @@ pub(super) enum Origin {
     Environment,
     File,
     OverrideEnvironment,
+    InheritedFlags,
     CommandLine,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Assignment {
+    Deferred,
+    Immediate,
+    DeferredAfterExpansion,
+    Append,
+    Conditional,
+}
+
+#[derive(Default)]
+struct Expansion {
+    invokes_make: bool,
+    keep_double_dollars: bool,
 }
 
 struct Macro {
@@ -54,7 +70,7 @@ struct PendingRule {
 }
 
 const INCLUDE_DEPTH: usize = 32;
-const EXPANSION_DEPTH: usize = 64;
+const EXPANSION_DEPTH: usize = 128;
 const EXPANSION_BYTES: usize = 1024 * 1024;
 
 impl Description {
@@ -63,6 +79,12 @@ impl Description {
             return;
         }
         self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate: false });
+    }
+
+    pub fn define_makeflags(&mut self, value: &[u8]) {
+        self.macros.insert(b"MAKEFLAGS".to_vec(), Macro {
+            origin: Origin::CommandLine, value: value.to_vec(), immediate: true,
+        });
     }
 
     pub fn parse(
@@ -135,7 +157,7 @@ impl Description {
 
     fn parse_rule(&mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool) -> Result<(), ParseError> {
         if let Some((name, operator, value)) = assignment(line) {
-            return self.assign(name, operator, value);
+            return self.assign(name, operator, trim_left(value), Origin::File);
         }
         let (header, recipe) = split(line, b';').map_or((line, None), |(header, recipe)| (header, Some(recipe)));
         let expanded = self.expand(header, Automatic::default())?;
@@ -182,14 +204,24 @@ impl Description {
         Ok(())
     }
 
-    fn assign(&mut self, name: &[u8], operator: u8, value: &[u8]) -> Result<(), ParseError> {
+    pub fn assign(&mut self, name: &[u8], operator: Assignment, value: &[u8], origin: Origin) -> Result<(), ParseError> {
+        use Assignment::*;
         let old = self.macros.get(name);
-        if old.is_some_and(|entry| entry.origin > Origin::File) || (operator == b'?' && old.is_some()) {
+        if old.is_some_and(|entry| entry.origin > origin) || (operator == Conditional && old.is_some()) {
             return Ok(());
         }
-        let immediate = operator == b':' || (operator == b'+' && old.is_some_and(|entry| entry.immediate));
-        let value = if immediate { self.expand(value, Automatic::default())? } else { value.to_vec() };
-        let mut destination = if operator == b'+' {
+        let immediate = operator == Immediate || (operator == Append && old.is_some_and(|entry| entry.immediate));
+        let value = if operator == DeferredAfterExpansion {
+            let mut value_out = Vec::new();
+            let mut expansion = Expansion { keep_double_dollars: true, ..Expansion::default() };
+            self.expand_into(value, Automatic::default(), 0, &mut value_out, &mut expansion)?;
+            value_out
+        } else if immediate {
+            self.expand(value, Automatic::default())?
+        } else {
+            value.to_vec()
+        };
+        let mut destination = if operator == Append {
             self.macros.remove(name).map_or_else(Vec::new, |entry| entry.value)
         } else {
             Vec::new()
@@ -198,8 +230,32 @@ impl Description {
             destination.push(b' ');
         }
         destination.extend_from_slice(&value);
-        self.macros.insert(name.to_vec(), Macro { origin: Origin::File, value: destination, immediate });
+        self.macros.insert(name.to_vec(), Macro { origin, value: destination, immediate });
         Ok(())
+    }
+
+    pub fn flag_macros(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
+        self.macros.iter()
+            .filter(|(name, entry)| entry.origin >= Origin::InheritedFlags
+                && !matches!(name.as_slice(), b"MAKEFLAGS" | b"CURDIR"))
+            .map(|(name, entry)| (name.as_slice(), entry.value.as_slice(), entry.immediate))
+    }
+
+    pub fn command_environment(&self) -> Result<Vec<Vec<u8>>, ParseError> {
+        self.macros.iter()
+            .filter(|(name, entry)| entry.origin == Origin::CommandLine
+                && !matches!(name.as_slice(), b"MAKEFLAGS" | b"SHELL"))
+            .map(|(name, entry)| {
+                let mut value = name.clone();
+                value.push(b'=');
+                if entry.immediate {
+                    append(&mut value, &entry.value)?;
+                } else {
+                    self.expand_into(&entry.value, Automatic::default(), 0, &mut value, &mut Expansion::default())?;
+                }
+                Ok(value)
+            })
+            .collect()
     }
 
     pub fn expand(&self, input: &[u8], automatic: Automatic<'_>) -> Result<Vec<u8>, ParseError> {
@@ -208,14 +264,14 @@ impl Description {
 
     pub fn expand_recipe(&self, input: &[u8], automatic: Automatic<'_>) -> Result<(Vec<u8>, bool), ParseError> {
         let mut output = Vec::new();
-        let mut invokes_make = false;
-        self.expand_into(input, automatic, 0, &mut output, &mut invokes_make)?;
-        Ok((output, invokes_make))
+        let mut expansion = Expansion::default();
+        self.expand_into(input, automatic, 0, &mut output, &mut expansion)?;
+        Ok((output, expansion.invokes_make))
     }
 
     fn expand_into(
         &self, mut input: &[u8], automatic: Automatic<'_>, depth: usize,
-        output: &mut Vec<u8>, invokes_make: &mut bool,
+        output: &mut Vec<u8>, expansion: &mut Expansion,
     ) -> Result<(), ParseError> {
         if depth >= EXPANSION_DEPTH {
             return Err(b"recursive macro expansion");
@@ -225,7 +281,7 @@ impl Description {
             input = &input[index + 1..];
             let Some((&first, remaining)) = input.split_first() else { return Err(b"missing macro name after '$'"); };
             if first == b'$' {
-                append(output, b"$")?;
+                append(output, if expansion.keep_double_dollars { b"$$" } else { b"$" })?;
                 input = remaining;
                 continue;
             }
@@ -242,14 +298,14 @@ impl Description {
                     &single
                 }
             };
-            self.expand_reference(name, automatic, depth + 1, output, invokes_make)?;
+            self.expand_reference(name, automatic, depth + 1, output, expansion)?;
         }
         append(output, input)
     }
 
     fn expand_reference(
         &self, name: &[u8], automatic: Automatic<'_>, depth: usize,
-        output: &mut Vec<u8>, invokes_make: &mut bool,
+        output: &mut Vec<u8>, expansion: &mut Expansion,
     ) -> Result<(), ParseError> {
         let (name, replacement) = split(name, b':')
             .and_then(|(name, spec)| split(spec, b'=').map(|pair| (name, Some(pair))))
@@ -279,13 +335,13 @@ impl Description {
             _ => (),
         }
         let Some(entry) = self.macros.get(name) else { return Ok(()); };
-        *invokes_make |= name == b"MAKE";
+        expansion.invokes_make |= name == b"MAKE";
         if let Some((before, after)) = replacement {
             let mut value = Vec::new();
             if entry.immediate {
                 append(&mut value, &entry.value)?;
             } else {
-                self.expand_into(&entry.value, automatic, depth, &mut value, invokes_make)?;
+                self.expand_into(&entry.value, automatic, depth, &mut value, expansion)?;
             }
             let mut words = words(&value).peekable();
             while let Some(word) = words.next() {
@@ -303,7 +359,7 @@ impl Description {
         } else if entry.immediate {
             append(output, &entry.value)
         } else {
-            self.expand_into(&entry.value, automatic, depth, output, invokes_make)
+            self.expand_into(&entry.value, automatic, depth, output, expansion)
         }
     }
 
@@ -364,15 +420,24 @@ pub(super) fn split(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..index], &bytes[index + 1..]))
 }
 
-fn assignment(line: &[u8]) -> Option<(&[u8], u8, &[u8])> {
+pub(super) fn command_assignment(operand: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
+    assignment(operand).filter(|(_, operator, _)| matches!(operator,
+        Assignment::Deferred | Assignment::Immediate | Assignment::DeferredAfterExpansion))
+}
+
+fn assignment(line: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
     let (left, value) = split(line, b'=')?;
-    let operator = left.last().copied().filter(|byte| matches!(byte, b':' | b'+' | b'?')).unwrap_or(b'=');
-    let name = if operator == b':' { left.trim_ascii_end().strip_suffix(b"::").unwrap_or(&left[..left.len() - 1]) }
-               else if operator == b'=' { left }
-               else { &left[..left.len() - 1] };
+    let (name, operator) = [
+        (b":::".as_slice(), Assignment::DeferredAfterExpansion),
+        (b"::", Assignment::Immediate),
+        (b":", Assignment::Immediate),
+        (b"+", Assignment::Append),
+        (b"?", Assignment::Conditional),
+    ].into_iter().find_map(|(suffix, operator)| left.strip_suffix(suffix).map(|name| (name, operator)))
+        .unwrap_or((left, Assignment::Deferred));
     let name = trim(name);
-    (!name.is_empty() && name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
-        .then_some((name, operator, trim_left(value)))
+    (!name.is_empty() && name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+        .then_some((name, operator, value))
 }
 
 pub(super) fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
