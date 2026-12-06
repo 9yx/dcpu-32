@@ -20,6 +20,13 @@ pub(super) struct Revision<'a> {
     pub text: Vec<u8>,
 }
 
+#[derive(Default)]
+pub(super) struct Selection<'a> {
+    pub revision: Option<&'a [u8]>,
+    pub include: Option<&'a [u8]>,
+    pub exclude: Option<&'a [u8]>,
+}
+
 fn number(bytes: &[u8]) -> Result<u32, DecodeError> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return Err(FORMAT);
@@ -88,8 +95,33 @@ fn applied_deltas(deltas: &BTreeMap<u32, Delta<'_>>, selected: u32) -> Result<BT
     Ok(applied)
 }
 
+fn listed_deltas(deltas: &BTreeMap<u32, Delta<'_>>, list: Option<&[u8]>) -> Result<BTreeSet<u32>, DecodeError> {
+    let mut listed = BTreeSet::new();
+    let Some(list) = list else { return Ok(listed); };
+    const INVALID_LIST: DecodeError = b"invalid SCCS SID list";
+    let serial = |name| {
+        let (id, count) = sid(name).map_err(|_| INVALID_LIST)?;
+        if !matches!(count, 2 | 4) { return Err(INVALID_LIST); }
+        deltas.iter().find(|(_, delta)| !delta.removed && delta.sid == id)
+            .map(|(&serial, _)| serial).ok_or(b"SCCS SID in list not found".as_slice())
+    };
+    for range in list.split(|&byte| byte == b',') {
+        let mut endpoints = range.splitn(2, |&byte| byte == b'-');
+        let start = serial(endpoints.next().ok_or(INVALID_LIST)?)?;
+        let mut current = endpoints.next().map(serial).transpose()?.unwrap_or(start);
+        while current != start {
+            if current < start { return Err(b"SCCS range start is not an ancestor of its end"); }
+            let delta = deltas.get(&current).ok_or(FORMAT)?;
+            if !delta.removed { listed.insert(current); }
+            current = delta.predecessor;
+        }
+        listed.insert(start);
+    }
+    Ok(listed)
+}
+
 pub(super) fn decode<'a>(
-    archive: &'a [u8], requested: Option<&[u8]>, module: &[u8], keywords: bool,
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
 ) -> Result<Revision<'a>, DecodeError> {
     let mut lines = archive.split_inclusive(|&byte| byte == b'\n');
     let header = lines.next().ok_or(FORMAT)?;
@@ -160,11 +192,15 @@ pub(super) fn decode<'a>(
     }
     if !lines.by_ref().any(|line| control(line, b'T') == Some(b"")) { return Err(FORMAT); }
 
-    let (prefix, count) = requested.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
+    let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
     let (&selected, delta) = deltas.iter().filter(|(_, delta)| {
         !delta.removed && delta.sid[..count] == prefix[..count] && (count >= 3 || delta.sid[2] == 0)
     }).max_by_key(|(_, delta)| delta.sid).ok_or(b"SCCS revision not found".as_slice())?;
-    let applied = applied_deltas(&deltas, selected)?;
+    let mut applied = applied_deltas(&deltas, selected)?;
+    let excluded = listed_deltas(&deltas, selection.exclude)?;
+    applied.retain(|serial| !excluded.contains(serial));
+    // Explicit inclusion takes priority when the same SID occurs in both lists.
+    applied.extend(listed_deltas(&deltas, selection.include)?);
 
     let mut open = BTreeMap::new();
     let mut visible = false;

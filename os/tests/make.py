@@ -835,6 +835,19 @@ for revision in 1.1 1.1.1.1 1.2 1.3 1.4 1.5; do
     echo "$revision"
     /bin/sccs get -sp -r"$revision" /s.selection
 done
+echo include-list
+/bin/sccs get -sp -r1.5 -i 1.1.1.1,1.2 /s.selection
+echo include-range
+/bin/sccs get -sp -r1.1 -i1.3-1.4 /s.selection
+echo exclude-range
+/bin/sccs get -sp -r1.5 -x1.3-1.4 /s.selection
+echo cross-branch-range
+/bin/sccs get -sp -r1.5 -x1.1-1.1.1.1 /s.selection
+echo include-precedence
+/bin/sccs get -sp -r1.5 -x 1.1.1.1 -i1.1.1.1 /s.selection
+if /bin/sccs get -sp -x1.2-1.1.1.1 /s.selection 2>/dev/null; then exit 54; fi
+if /bin/sccs get -sp -i1.2, /s.selection 2>/dev/null; then exit 55; fi
+if /bin/sccs get -sp -i9.9 /s.selection 2>/dev/null; then exit 56; fi
 if /bin/sccs get -sp /s.bad-selection 2>/dev/null; then exit 53; fi
 echo sccs-selection-ok
 """
@@ -859,6 +872,30 @@ included
 excluded
 1.5
 base
+included
+excluded
+ignored
+include-list
+base
+branch
+trunk
+included
+excluded
+ignored
+include-range
+base
+included
+excluded
+exclude-range
+base
+ignored
+cross-branch-range
+included
+excluded
+ignored
+include-precedence
+base
+branch
 included
 excluded
 ignored

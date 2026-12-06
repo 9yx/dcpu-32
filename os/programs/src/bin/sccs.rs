@@ -24,7 +24,7 @@ struct Options<'a> {
     stdout: bool,
     quiet: bool,
     raw: bool,
-    revision: Option<&'a [u8]>,
+    selection: history::Selection<'a>,
 }
 
 fn run(start: &Startup<'_>) -> i32 {
@@ -40,11 +40,16 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'p' => options.stdout = true,
                 b's' => options.quiet = true,
                 b'k' => options.raw = true,
-                b'r' => {
-                    let Some(revision) = (if rest.is_empty() { args.next() } else { Some(rest) }) else {
+                b'r' | b'i' | b'x' => {
+                    let Some(value) = (if rest.is_empty() { args.next() } else { Some(rest) }) else {
                         return usage();
                     };
-                    options.revision = Some(revision);
+                    let selection = &mut options.selection;
+                    match flag {
+                        b'i' => selection.include = Some(value),
+                        b'x' => selection.exclude = Some(value),
+                        _ => selection.revision = Some(value),
+                    }
                     break;
                 }
                 _ => return usage(),
@@ -63,7 +68,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs get [-kps] [-r sid] file...");
+    diagnostic(NAME, b"", b"usage: sccs get [-kps] [-r sid] [-i list] [-x list] file...");
     2
 }
 
@@ -83,7 +88,7 @@ fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
     };
     if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
     let archive = input(&history_path, read_history).map_err(|_| b"cannot read SCCS history".as_slice())?;
-    let revision = history::decode(&archive, options.revision, module, !options.raw)?;
+    let revision = history::decode(&archive, &options.selection, module, !options.raw)?;
     if options.stdout {
         write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())?;
     } else {
