@@ -127,6 +127,36 @@ mod tests {
     }
 
     #[test]
+    fn deferred_console_read_leaves_the_line_available_when_cancelled() {
+        static SELECTED: AtomicU64 = AtomicU64::new(0);
+        static RELEASED: AtomicU64 = AtomicU64::new(0);
+        let mut server = Server::new()
+            .with_deferred_cpu_client(|pid| {
+                if pid == 0 {
+                    RELEASED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    SELECTED.store(u64::from(pid), Ordering::Relaxed);
+                }
+                true
+            })
+            .with_buffer_copy(|caller, bytes| {
+                assert_eq!(SELECTED.load(Ordering::Relaxed), u64::from(caller));
+                assert_eq!(bytes, b"x\n");
+                if caller == 1 { Err(EAGAIN) } else { Ok(()) }
+            });
+        let read = [READ_BUFFER, 0, 0, 2];
+        assert_eq!(server.request(1, read, |_| {}, |_| Ok(None)), None);
+        assert_eq!(server.request(3, read, |_| {}, |_| Ok(None)), None);
+        assert_eq!(server.next_terminal_reply(|_| {}, || Ok(None)), None);
+        assert_eq!(SELECTED.load(Ordering::Relaxed), 0);
+        let mut input = [b'x', b'\n'].into_iter();
+        assert_eq!(server.next_terminal_reply(|_| {}, || Ok(input.next())), Some((3, [0, READ_PIPE | 2, 0, 0])));
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        assert!(server.cancel_io(1));
+        assert!(!server.waits_for_terminal());
+    }
+
+    #[test]
     fn legacy_attributes_leave_read_controls_and_pending_timeouts_intact() {
         let mut server = Server::new().with_poll_clock(|| Ok(17));
         let mut attrs = Termios::INITIAL;
@@ -672,7 +702,7 @@ impl<D: BlockDevice> Server<'_, D> {
             if let Some(write) = transfer.terminal_write {
                 let kind = if self.terminal.attrs.c_lflag & TOSTOP != 0 { CHANGE } else { WRITE };
                 let allowed = access(caller, kind);
-                if allowed == Err(EAGAIN) {
+                if allowed == Err(EAGAIN) || !(self.deferred_cpu_client)(caller) {
                     continue;
                 }
                 transfer.terminal_write = None;
@@ -689,13 +719,16 @@ impl<D: BlockDevice> Server<'_, D> {
             let wait = transfer.terminal_drain.expect("pending terminal drain");
             let result = match wait {
                 TerminalDrain::Console(_) if self.terminal.output_pending() => continue,
-                TerminalDrain::Console(change) => match access(caller, CHANGE) {
-                    Err(EAGAIN) => continue,
-                    result => result.and_then(|()| match change {
+                TerminalDrain::Console(change) => {
+                    let allowed = access(caller, CHANGE);
+                    if allowed == Err(EAGAIN) || !(self.deferred_cpu_client)(caller) {
+                        continue;
+                    }
+                    allowed.and_then(|()| match change {
                         Some(change) => change.apply(&mut self.terminal, get),
                         None => Ok(()),
-                    }),
-                },
+                    })
+                }
                 TerminalDrain::Pty { index, change } => {
                     let node = self.files.file_ref(index).node;
                     let result = check_pty_change(self.terminal_control, caller, node, true)
@@ -729,7 +762,7 @@ impl<D: BlockDevice> Server<'_, D> {
         let caller = self.transfers[slot].endpoint;
         match (self.terminal_access)(caller, SIGTTIN) {
             Ok(()) => {
-                if let Some(reply) = self.try_terminal_read(caller, &mut read, nonblocking, put, get) {
+                if let Some(reply) = self.try_terminal_read(caller, &mut read, nonblocking, false, put, get) {
                     return Some(reply);
                 }
                 if nonblocking {
@@ -761,6 +794,9 @@ impl<D: BlockDevice> Server<'_, D> {
             waiters &= !bit;
             let caller = self.transfers[slot].endpoint;
             if denied & bit != 0 {
+                if !(self.deferred_cpu_client)(caller) {
+                    continue;
+                }
                 self.terminal_waiters &= !bit;
                 self.terminal_reads[slot].release(&mut self.files);
                 self.finish_file_releases();
@@ -771,7 +807,7 @@ impl<D: BlockDevice> Server<'_, D> {
                 continue;
             }
             let mut read = self.terminal_reads[slot];
-            let reply = self.try_terminal_read(caller, &mut read, false, &mut put, &mut get);
+            let reply = self.try_terminal_read(caller, &mut read, false, true, &mut put, &mut get);
             self.terminal_reads[slot] = read;
             if let Some(reply) = reply {
                 self.terminal_waiters &= !bit;
@@ -797,26 +833,40 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     fn try_terminal_read(
-        &mut self, caller: u32, read: &mut TerminalRead, nonblocking: bool,
+        &mut self, caller: u32, read: &mut TerminalRead, nonblocking: bool, deferred: bool,
         put: impl FnMut(u8), get: impl FnMut() -> Result<Option<u8>, u32>,
     ) -> Option<Message> {
+        let cpu_client = self.deferred_cpu_client;
+        let admit = || !deferred || cpu_client(caller);
         let copy = |input: &[u8]| (self.copy_caller)(caller, input);
+        let delivery_error = |errno| {
+            if deferred && errno == EAGAIN {
+                // Keep the input and request for the cancellation event.
+                cpu_client(0);
+                None
+            } else {
+                Some([errno, 0, 0, 0])
+            }
+        };
         if self.terminal.attrs.c_lflag & ICANON != 0 {
             read.timer = ReadTimer::IDLE;
             let input = match self.terminal.canonical_line(read.count, put, get) {
                 Ok(input) => input?,
-                Err(errno) => return Some([errno, 0, 0, 0]),
+                Err(errno) => return admit().then_some([errno, 0, 0, 0]),
             };
+            if !admit() {
+                return None;
+            }
             let (count, reply) = match read.deliver(&mut self.fs, input, copy) {
                 Ok(result) => result,
-                Err(errno) => return Some([errno, 0, 0, 0]),
+                Err(errno) => return delivery_error(errno),
             };
             self.terminal.consume_line(count);
             return Some(reply);
         }
 
         if let Err(errno) = self.terminal.poll_input(get) {
-            return Some([errno, 0, 0, 0]);
+            return admit().then_some([errno, 0, 0, 0]);
         }
         let available = self.terminal.raw_available();
         let ready = if nonblocking {
@@ -832,7 +882,8 @@ impl<D: BlockDevice> Server<'_, D> {
         };
         match ready {
             Ok(false) => return None,
-            Err(errno) => return Some([errno, 0, 0, 0]),
+            Err(errno) => return admit().then_some([errno, 0, 0, 0]),
+            Ok(true) if !admit() => return None,
             Ok(true) => (),
         }
         let count = available.min(read.count);
@@ -847,7 +898,7 @@ impl<D: BlockDevice> Server<'_, D> {
         self.terminal.raw_prefix(output);
         let (count, reply) = match read.deliver(&mut self.fs, output, copy) {
             Ok(result) => result,
-            Err(errno) => return Some([errno, 0, 0, 0]),
+            Err(errno) => return delivery_error(errno),
         };
         if count != 0 || matches!(read.delivery, Delivery::Inline) {
             self.terminal.consume_raw(count, put);

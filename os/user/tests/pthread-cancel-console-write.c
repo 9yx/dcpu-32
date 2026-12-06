@@ -56,9 +56,15 @@ void _start(void) {
     pthread_attr_t attr;
     check(pthread_attr_init(&attr) == 0);
     check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
-    check(pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0);
-    priority.sched_priority = 2;
-    check(pthread_attr_setschedparam(&attr, &priority) == 0);
+    check(pthread_attr_setschedpolicy(&attr, SCHED_SPORADIC) == 0);
+    struct sched_param sporadic = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_setschedparam(&attr, &sporadic) == 0);
 
     struct attempt first = { .fd = STDOUT_FILENO };
     struct attempt second = { .fd = open("/dev/tty", O_WRONLY | O_NOCTTY) };
