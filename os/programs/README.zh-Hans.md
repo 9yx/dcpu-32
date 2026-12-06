@@ -317,7 +317,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `nl -b 'p^root:' /etc/passwd` 为匹配 BRE 的行编号。对于逻辑页的页眉、正文和页脚，规则分别设置。编号在一个页面的各节之间继续，并在移动到下一页时重置。`-p` 保留连续编号。没有编号的行没有前缀。`-d` 的分隔符和 `-l` 分组的空白行遵循 `LC_CTYPE`。BRE 的字符类和排序元素分别遵循 `LC_CTYPE` 和 `LC_COLLATE`。[入口点](src/bin/nl.rs) · [POSIX nl](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/nl.html)
 
-`od -A x -t x1 -j 4 -N 16 file` 从第四个偏移量开始输出最多 16 字节。该实用程序将输入文件合并为单一流，并支持 DCPU‑32 ABI 的数字、字符和浮点格式。连续的相同组折叠为 `*`；使用 `-v` 时输出所有组。[入口点](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
+`od -A x -t x1 -j 4 -N 16 file` 从第四个偏移量开始输出最多 16 字节。该实用程序将输入文件合并为单一流，并支持 DCPU‑32 ABI 的数字、字符和浮点格式。连续的相同组折叠为 `*`；使用 `-v` 时输出所有组。`-c` 和 `-t c` 按 `LC_CTYPE` 解码，并用 `**` 标记可打印字符的后续字节。[入口点](src/bin/od.rs) · [POSIX od](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/od.html)
 
 `file /bin/sh /dev/tty file.txt` 确定对象类型，并根据常规文件的初始字节识别其内容。`-h` 显示符号链接的目标，`-i` 将检查限制为元数据，`-m rules` 添加 POSIX magic 格式规则，而 `-M rules` 仅使用指定的规则，除非显式传递 `-d`。这些规则按 DCPU‑32 字节序读取数字，并支持在任意偏移量处进行检查。[入口点](src/bin/file.rs) · [Magic 规则](src/bin/file/magic.rs) · [客户机检查](../tests/file.py) · [POSIX.1-2024 file](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/file.html)
 

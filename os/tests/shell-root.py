@@ -315,6 +315,23 @@ od_pipe_cases = (
     (b"printf '%032d' 0 | od -Ax -tx8",
      b"000000 3030303030303030 3030303030303030\n*\n000020\n"),
 )
+od_character_cases = (
+    ("printf 'é界\\n'|LC_ALL=C.UTF-8 od -An -tcx1".encode(), "   é  **  界  **  **  \\n\n c3 a9 e7 95 8c 0a\n".encode()),
+    ("printf é|LC_ALL=C LC_CTYPE=C.UTF-8 od -An -tc".encode(), b" 303 251\n"),
+    (rb"printf '\340'|LC_ALL=ru_RU.CP1251 od -An -tc", b"   \xe0\n"),
+    ("printf é|LC_ALL=C.UTF-8 od -An -tc -N1".encode(), b" 303\n"),
+)
+od_character_boundaries = (
+    ("printf '%015d%s' 0 界x|LC_ALL=C.UTF-8 od -An -tc".encode(), b"   0" * 15 + "  界\n  **  **   x\n".encode()),
+    (rb"printf '\303' >/tmp/a;printf '\251x' >/tmp/b", b""),
+    (b"LC_ALL=C.UTF-8 od -An -tc /tmp/a /tmp/b", "   é  **   x\n".encode()),
+)
+od_character_repeats = (
+    (rb"printf '%015d\303\251%014d\303\251%014d\303\240' 0 0 0|LC_ALL=C.UTF-8 od -An -tc",
+     b"   0" * 15 + "   é\n  **".encode() + b"   0" * 14 + "   é\n  **".encode()
+     + b"   0" * 14 + "   à\n  **\n".encode()),
+    (b"printf '%032d' 0|LC_ALL=C.UTF-8 od -An -tc", b"   0" * 16 + b"\n*\n"),
+)
 
 nl_cases = (
     (b"nl -b 'p^root:' /etc/passwd", b"     1\troot:*:0:0:root:/root:/bin/sh\n"),
@@ -474,6 +491,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(tr_utf8_translation_empty),
                                command_session(tr_utf8_complement_cases), command_session(tr_utf8_complement_collation),
                                command_session(od_cases), command_session(od_pipe_cases),
+                               command_session(od_character_cases), command_session(od_character_boundaries),
+                               command_session(od_character_repeats),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),
                                command_session(nl_locale_collation),

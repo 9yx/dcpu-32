@@ -5,14 +5,20 @@ extern crate alloc;
 
 #[path = "common/lines.rs"]
 mod lines;
+#[path = "common/display.rs"]
+#[allow(dead_code)]
+mod display;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
     io::{diagnostic, input},
-    od::{Address, BLOCK, Format, count, old_offset},
+    od::{Address, BLOCK, CHARACTER_LOOKAHEAD, CharacterRow, Format, count, old_offset},
     startup::Startup,
 };
-use dcpu32_user::{EINTR, EOVERFLOW, SEEK_CUR, fstat, lseek, read, stat::{S_IFMT, S_IFREG}};
+use dcpu32_user::{
+    EINTR, EOVERFLOW, SEEK_CUR, ffi::{__dcpu_mb_cur_max, iswprint, wcwidth},
+    fstat, lseek, read, stat::{S_IFMT, S_IFREG},
+};
 use lines::BufferedOutput;
 
 dcpu32_programs::entry!(run);
@@ -107,7 +113,15 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
 
-    let mut dump = Dump::new(address, if formats.is_empty() { &[Format::DEFAULT] } else { &formats }, verbose, skip);
+    let decode = formats.iter().any(|format| format.is_character()).then(|| {
+        let decode = display::decode_from_environment(|value, bytes| {
+            (iswprint(value) != 0).then(|| (bytes, usize::try_from(wcwidth(value as i32)).unwrap_or(1)))
+        }, None);
+        move |data: &[u8]| decode(data).flatten()
+    });
+    let lookahead = if decode.is_some() && __dcpu_mb_cur_max() > 1 { CHARACTER_LOOKAHEAD } else { 0 };
+    let formats = if formats.is_empty() { &[Format::DEFAULT] } else { formats.as_slice() };
+    let mut dump = Dump::new(address, formats, verbose, skip, decode, lookahead);
     let default = paths.is_empty();
     for path in paths.into_iter().chain(default.then_some(b"-".as_slice())) {
         if input(path, |fd| dump.read(fd, &mut skip, &mut remaining)).is_err() {
@@ -129,7 +143,7 @@ fn run(start: &Startup<'_>) -> i32 {
     0
 }
 
-struct Dump<'a> {
+struct Dump<'a, D> {
     address: Address,
     formats: &'a [Format],
     verbose: bool,
@@ -137,17 +151,22 @@ struct Dump<'a> {
     previous: [u8; BLOCK],
     previous_len: usize,
     repeated: bool,
-    block: [u8; BLOCK],
+    block: [u8; BLOCK + CHARACTER_LOOKAHEAD],
+    lookahead: usize,
+    decode: Option<D>,
+    continued: usize,
+    previous_characters: Option<CharacterRow>,
     used: usize,
     output: BufferedOutput,
 }
 
-impl<'a> Dump<'a> {
-    fn new(address: Address, formats: &'a [Format], verbose: bool, offset: u64) -> Self {
+impl<'a, D: Fn(&[u8]) -> Option<(usize, usize)>> Dump<'a, D> {
+    fn new(address: Address, formats: &'a [Format], verbose: bool, offset: u64, decode: Option<D>, lookahead: usize) -> Self {
         Self {
             address, formats, verbose, offset,
             previous: [0; BLOCK], previous_len: 0, repeated: false,
-            block: [0; BLOCK], used: 0, output: BufferedOutput::new(1),
+            block: [0; BLOCK + CHARACTER_LOOKAHEAD], lookahead, decode, continued: 0,
+            previous_characters: None, used: 0, output: BufferedOutput::new(1),
         }
     }
 
@@ -173,11 +192,12 @@ impl<'a> Dump<'a> {
             *remaining -= read as u64;
             let mut bytes = &buffer[..read];
             while !bytes.is_empty() {
-                let count = bytes.len().min(BLOCK - self.used);
+                let capacity = BLOCK + self.lookahead;
+                let count = bytes.len().min(capacity - self.used);
                 self.block[self.used..self.used + count].copy_from_slice(&bytes[..count]);
                 self.used += count;
                 bytes = &bytes[count..];
-                if self.used == BLOCK {
+                if self.used == capacity {
                     self.row()?;
                 }
             }
@@ -186,10 +206,21 @@ impl<'a> Dump<'a> {
     }
 
     fn row(&mut self) -> Result<(), u32> {
-        let data = &self.block[..self.used];
-        let next = self.offset.checked_add(data.len() as u64).ok_or(EOVERFLOW)?;
+        let length = self.used.min(BLOCK);
+        let data = &self.block[..length];
+        let characters = self.decode.as_ref().map(|decode| {
+            CharacterRow::render(&self.block[..self.used], length, &mut self.continued, decode)
+        });
+        let next = self.offset.checked_add(length as u64).ok_or(EOVERFLOW)?;
+        let rendered = characters.as_ref().map(CharacterRow::as_bytes);
         let same = !self.verbose && self.previous_len != 0
-            && self.formats.iter().all(|format| format.equivalent(data, &self.previous[..self.previous_len]));
+            && self.formats.iter().all(|format| {
+                if format.is_character() {
+                    rendered == self.previous_characters.as_ref().map(CharacterRow::as_bytes)
+                } else {
+                    format.equivalent(data, &self.previous[..self.previous_len])
+                }
+            });
         if same {
             if !self.repeated {
                 self.output.append(b"*\n")?;
@@ -200,20 +231,26 @@ impl<'a> Dump<'a> {
             let spaces = [b' '; 24];
             for (index, format) in self.formats.iter().enumerate() {
                 self.output.append(if index == 0 { address } else { &spaces[..address.len()] })?;
-                format.write(data, |bytes| self.output.append(bytes))?;
+                if format.is_character() {
+                    self.output.append(rendered.unwrap_or_default())?;
+                } else {
+                    format.write(data, |bytes| self.output.append(bytes))?;
+                }
                 self.output.append(b"\n")?;
             }
             self.previous[..data.len()].copy_from_slice(data);
             self.previous_len = data.len();
+            self.previous_characters = characters;
         }
         self.repeated = same;
         self.offset = next;
-        self.used = 0;
+        self.block.copy_within(length..self.used, 0);
+        self.used -= length;
         Ok(())
     }
 
     fn finish(mut self) -> Result<(), u32> {
-        if self.used != 0 {
+        while self.used != 0 {
             self.row()?;
         }
         let mut digits = [0; 24];

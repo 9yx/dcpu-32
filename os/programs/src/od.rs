@@ -3,6 +3,7 @@
 use core::fmt::{self, Write};
 
 pub const BLOCK: usize = 16;
+pub const CHARACTER_LOOKAHEAD: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -130,6 +131,57 @@ impl Format {
                     _ => false,
                 }
             })
+    }
+
+    pub fn is_character(self) -> bool {
+        self.kind == Kind::Character
+    }
+}
+
+/// One rendered character row, including a cell for each continuation byte.
+pub struct CharacterRow {
+    bytes: [u8; BLOCK * 8],
+    used: usize,
+}
+
+impl CharacterRow {
+    pub fn render(
+        data: &[u8], length: usize, continued: &mut usize,
+        decode: &impl Fn(&[u8]) -> Option<(usize, usize)>,
+    ) -> Self {
+        let length = length.min(BLOCK).min(data.len());
+        let mut row = Self { bytes: [0; BLOCK * 8], used: 0 };
+        let mut offset = 0;
+        while offset < length {
+            if *continued != 0 {
+                row.append(b"  **");
+                *continued -= 1;
+            } else if let Some((width, columns)) = decode(&data[offset..])
+                .filter(|&(width, _)| (1..=4).contains(&width) && width <= data.len() - offset)
+            {
+                row.append(&b"    "[..1 + 3usize.saturating_sub(columns)]);
+                row.append(&data[offset..offset + width]);
+                *continued = width - 1;
+            } else {
+                let format = Format { kind: Kind::Character, bytes: 1 };
+                let _: Result<(), core::convert::Infallible> = format.write(&data[offset..offset + 1], |text| {
+                    row.append(text);
+                    Ok(())
+                });
+            }
+            offset += 1;
+        }
+        row
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.used]
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        let end = self.used + data.len();
+        self.bytes[self.used..end].copy_from_slice(data);
+        self.used = end;
     }
 }
 
