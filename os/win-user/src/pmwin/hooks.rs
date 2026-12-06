@@ -8,7 +8,14 @@ pub const HK_SENDMSG: i32 = 0;
 pub const HK_INPUT: i32 = 1;
 pub const HK_MSGFILTER: i32 = 2;
 pub const HK_HELP: i32 = 5;
+pub const HK_MSGCONTROL: i32 = 8;
 pub const HK_DESTROYWINDOW: i32 = 16;
+pub const MCHK_MSGINTEREST: i32 = 1;
+pub const SMIM_ALL: u32 = 0x0eff;
+pub const SMI_NOINTEREST: i32 = 1;
+pub const SMI_INTEREST: i32 = 2;
+pub const SMI_RESET: i32 = 4;
+pub const SMI_AUTODISPATCH: i32 = 8;
 pub const HLPM_FRAME: i32 = -1;
 pub const HLPM_WINDOW: i32 = -2;
 pub const HLPM_MENU: i32 = -3;
@@ -24,6 +31,8 @@ pub type HookProcedure = unsafe extern "C" fn();
 pub type SendMessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut SendHookMessage, u32);
 pub type DestroyWindowHook = extern "C" fn(&mut Thread<'_>, u32, u32, u32);
 pub type HelpHook = extern "C" fn(&mut Thread<'_>, u32, i32, u32, u32, Option<&mut super::RectL>) -> u32;
+pub type MessageControlHook =
+    extern "C" fn(&mut Thread<'_>, u32, i32, u32, *const u8, u32, i32, &mut u32) -> u32;
 
 pub const PM_MODEL_2X: u32 = 1;
 
@@ -166,6 +175,26 @@ impl Thread<'_> {
         let mut upper = self.help_hooks.last;
         while let Some((serial, hook)) = self.help_hooks.next(upper) {
             if hook(self, self.anchor, mode, topic, subtopic, position.as_deref_mut()) != 0 { return true; }
+            upper = serial - 1;
+        }
+        false
+    }
+
+    pub fn install_message_control_hook(&mut self, hook: MessageControlHook) -> bool {
+        self.queue != 0 && self.message_control_hooks.install(hook)
+    }
+
+    pub fn release_message_control_hook(&mut self, hook: MessageControlHook) -> bool {
+        self.message_control_hooks.release(|registered| core::ptr::fn_addr_eq(registered, hook))
+    }
+
+    pub fn set_message_interest(&mut self, window: u32, class: u32, control: i32) -> bool {
+        let mut upper = self.message_control_hooks.last;
+        let mut success = 0;
+        while let Some((serial, hook)) = self.message_control_hooks.next(upper) {
+            if hook(self, self.anchor, MCHK_MSGINTEREST, window, core::ptr::null(), class, control, &mut success) != 0 {
+                return success != 0;
+            }
             upper = serial - 1;
         }
         false

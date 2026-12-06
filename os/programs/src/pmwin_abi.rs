@@ -214,6 +214,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     prev_char: code_page::prev_char,
     enable_phys_input: window::enable_phys_input,
     is_phys_input_enabled: window::is_phys_input_enabled,
+    set_msg_interest: hooks::set_msg_interest,
 };
 
 fn device_rect(rect: RectL) -> Rect {

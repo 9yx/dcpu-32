@@ -866,6 +866,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     PARENT_WINDOW.store(parent, Relaxed);
     let mut position = WindowPos::default();
     check_detailed_error(&entry, &thread, anchor, query_window_pos)?;
+    check_message_interest(&entry, &mut thread, queue, hwnd)?;
     check_code_pages(&entry, &thread, queue)?;
     check_country_strings(&entry, &thread)?;
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 1);
@@ -5476,6 +5477,66 @@ fn check_visibility_lock(
     let released = lock(thread, HWND_DESKTOP, 0) == 1;
     let joined = dcpu32_user::pthread::thread_join(waiter);
     if !(owner_moved && waiting && partial && still_waiting && released) || joined != Ok(0) {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+static MESSAGE_CONTROL_TRACE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn message_interest_policy(
+    thread: &mut Thread<'_>, anchor: u32, context: i32, window: u32, class_name: *const u8,
+    class: u32, control: i32, success: &mut u32,
+) -> u32 {
+    use dcpu32_win_user::pmwin::{MCHK_MSGINTEREST, SMI_INTEREST, WM_SHOW};
+    if thread.anchor() == anchor && context == MCHK_MSGINTEREST && window != 0 && class_name.is_null()
+        && class == WM_SHOW && control == SMI_INTEREST
+    {
+        MESSAGE_CONTROL_TRACE.fetch_or(1, Relaxed);
+        *success = 1;
+        return 1;
+    }
+    0
+}
+
+extern "C" fn reject_interest_reset(
+    _: &mut Thread<'_>, _: u32, _: i32, _: u32, _: *const u8, _: u32, control: i32, success: &mut u32,
+) -> u32 {
+    use dcpu32_win_user::pmwin::SMI_RESET;
+    if control == SMI_RESET {
+        MESSAGE_CONTROL_TRACE.fetch_or(2, Relaxed);
+        *success = 0;
+        return 1;
+    }
+    0
+}
+
+#[inline(never)]
+fn check_message_interest(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, queue: u32, window: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{HookProcedure, MessageControlHook, HK_MSGCONTROL, SMI_INTEREST, SMI_RESET, WM_SHOW};
+    type Hook = unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32;
+    let set_hook: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release_hook: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let interest: extern "C" fn(&mut Thread<'_>, u32, u32, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(74, b"WINSETMSGINTEREST")?) };
+    let anchor = thread.anchor();
+    let policy = unsafe { core::mem::transmute::<MessageControlHook, HookProcedure>(message_interest_policy) };
+    let reject = unsafe { core::mem::transmute::<MessageControlHook, HookProcedure>(reject_interest_reset) };
+    MESSAGE_CONTROL_TRACE.store(0, Relaxed);
+    if interest(thread, window, WM_SHOW, SMI_INTEREST) != 0
+        || unsafe { set_hook(thread, anchor, queue, HK_MSGCONTROL, Some(policy), 0) } != 1
+        || unsafe { set_hook(thread, anchor, queue, HK_MSGCONTROL, Some(reject), 0) } != 1
+        || interest(thread, window, WM_SHOW, SMI_INTEREST) != 1
+        || interest(thread, window, WM_SHOW, SMI_RESET) != 0
+        || MESSAGE_CONTROL_TRACE.load(Relaxed) != 3
+        || interest(thread, 0, WM_SHOW, SMI_INTEREST) != 0
+        || thread.take_last_error() != 0x0008_1001
+        || unsafe { release_hook(thread, anchor, queue, HK_MSGCONTROL, Some(reject), 0) } != 1
+        || unsafe { release_hook(thread, anchor, queue, HK_MSGCONTROL, Some(policy), 0) } != 1
+        || interest(thread, window, WM_SHOW, SMI_INTEREST) != 0
+    {
         return Err(line!());
     }
     Ok(())

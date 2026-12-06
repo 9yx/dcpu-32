@@ -116,6 +116,8 @@ WinSetHook 和 WinReleaseHook 管理当前线程消息队列中的应用程序 H
 
 WinSetHook 和 WinReleaseHook 还管理当前线程消息队列中的 HK_INPUT。WinGetMsg 和 WinPeekMsg 将选中的 QMSG 连同 PM_REMOVE 或 PM_NOREMOVE 传给钩子，优先调用最后注册的钩子。钩子可以修改交付给应用程序的消息。返回非零值时会停止调用链并重新选择消息。使用 PM_NOREMOVE 时，原始记录仍留在队列中，因此可能再次被选中。WinWaitMsg 只等待消息可用。
 
+WinSetMsgInterest 调用当前队列的 HK_MSGCONTROL 钩子，传入 MCHK_MSGINTEREST、窗口、消息类别及请求的控制值。第一个处理调用的钩子应用策略并给出结果。没有处理程序时，WinSetMsgInterest 返回零。
+
 HK_SENDMSG 在发送方线程中执行，早于 WinSendMsg 调用本地窗口过程或向其他线程发送请求。钩子收到可修改的 SMHSTRUCT，其中包含原生模型字段，另有一个跨线程发送标志。所有已注册的钩子按后注册者优先的顺序执行，接收方收到处理后的消息。
 
 HK_DESTROYWINDOW 在窗口所属线程中调用，调用时 WM_DESTROY 窗口过程已经返回，HWND 仍然有效。属于其他线程的子窗口在其线程通过 9P 处理销毁通知时调用钩子。回调的保留参数为零。

@@ -226,6 +226,7 @@ pub struct Thread<'a> {
     send_hooks: hooks::HookChain<SendMessageHook>,
     destroy_window_hooks: hooks::HookChain<DestroyWindowHook>,
     help_hooks: hooks::HookChain<HelpHook>,
+    message_control_hooks: hooks::HookChain<MessageControlHook>,
     message_filters: hooks::HookChain<MessageHook>,
     capacity: usize,
     len: usize,
@@ -247,6 +248,7 @@ impl<'a> Thread<'a> {
             send_hooks: hooks::HookChain::default(),
             destroy_window_hooks: hooks::HookChain::default(),
             help_hooks: hooks::HookChain::default(),
+            message_control_hooks: hooks::HookChain::default(),
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
@@ -388,6 +390,7 @@ impl<'a> Thread<'a> {
         self.send_hooks.clear();
         self.destroy_window_hooks.clear();
         self.help_hooks.clear();
+        self.message_control_hooks.clear();
         self.message_filters.clear();
         self.len = 0;
         self.windows = window::Windows::new();
@@ -674,4 +677,5 @@ pub struct QueueApi {
     pub prev_char: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8, *const u8) -> *const u8,
     pub enable_phys_input: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub is_phys_input_enabled: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub set_msg_interest: extern "C" fn(&mut Thread<'_>, u32, u32, i32) -> u32,
 }

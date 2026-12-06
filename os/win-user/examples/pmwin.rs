@@ -1589,3 +1589,9 @@ pub extern "C" fn WINENABLEPHYSINPUT(thread: &Thread<'_>, desktop: u32, enable: 
 pub extern "C" fn WINISPHYSINPUTENABLED(thread: &Thread<'_>, desktop: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.is_phys_input_enabled)(thread, desktop) }
 }
+
+#[link_section = ".text.os2.74"]
+#[no_mangle]
+pub extern "C" fn WINSETMSGINTEREST(thread: &mut Thread<'_>, window: u32, class: u32, control: i32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_msg_interest)(thread, window, class, control) }
+}

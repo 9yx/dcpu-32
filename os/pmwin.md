@@ -114,6 +114,8 @@ WinSetHook and WinReleaseHook manage application HK_MSGFILTER callbacks on the c
 
 WinSetHook and WinReleaseHook also manage HK_INPUT on the current thread’s message queue. WinGetMsg and WinPeekMsg pass the selected QMSG to the newest hook first with PM_REMOVE or PM_NOREMOVE. Hooks can edit the delivered message. A nonzero result stops the chain and retries the selection. With PM_NOREMOVE the original record stays queued, so the retry can select it again. WinWaitMsg only waits for availability.
 
+WinSetMsgInterest calls the current queue’s HK_MSGCONTROL hooks with MCHK_MSGINTEREST, the window, the message class and the requested control. The first hook that handles the call supplies the success value. The hook implements the requested policy. With no handler, WinSetMsgInterest returns zero.
+
 HK_SENDMSG runs in the sender’s thread before WinSendMsg calls a local window procedure or sends a request to another thread. It passes a mutable SMHSTRUCT with the native model and an intertask indicator. Every registered hook runs, newest first. The destination receives the resulting message.
 
 HK_DESTROYWINDOW runs on the window’s own queue after its WM_DESTROY procedure returns and while the HWND is still valid. Descendants belonging to another thread run their hooks when that thread handles the destruction notification over 9P. The reserved callback argument is zero.

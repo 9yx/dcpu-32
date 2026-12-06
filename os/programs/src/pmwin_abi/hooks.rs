@@ -1,5 +1,6 @@
-use dcpu32_win_user::pmwin::{DestroyWindowHook, HelpHook, HookProcedure, Message, MessageHook, MessageHookKind,
-    SendMessageHook, Thread, HK_DESTROYWINDOW, HK_HELP, HK_INPUT, HK_MSGFILTER, HK_SENDMSG, HMQ_CURRENT};
+use dcpu32_win_user::pmwin::{DestroyWindowHook, HelpHook, HookProcedure, Message, MessageControlHook,
+    MessageHook, MessageHookKind, SendMessageHook, Thread, HK_DESTROYWINDOW, HK_HELP, HK_INPUT,
+    HK_MSGCONTROL, HK_MSGFILTER, HK_SENDMSG, HMQ_CURRENT};
 
 use super::owner;
 
@@ -8,6 +9,7 @@ enum LocalHook {
     Send(SendMessageHook),
     DestroyWindow(DestroyWindowHook),
     Help(HelpHook),
+    Control(MessageControlHook),
 }
 
 // The exported hook entry points require a callback with the signature
@@ -36,6 +38,7 @@ unsafe fn local_hook(
             Some(LocalHook::DestroyWindow(unsafe { core::mem::transmute(procedure) }))
         }
         (HK_HELP, Some(procedure), 0) => Some(LocalHook::Help(unsafe { core::mem::transmute(procedure) })),
+        (HK_MSGCONTROL, Some(procedure), 0) => Some(LocalHook::Control(unsafe { core::mem::transmute(procedure) })),
         _ => {
             thread.record_error(0x0008_1019, &[c"The hook requires an application message hook procedure."]);
             None
@@ -52,6 +55,7 @@ pub(super) unsafe extern "C" fn set_hook(
         Some(LocalHook::Send(procedure)) => thread.install_send_hook(procedure),
         Some(LocalHook::DestroyWindow(procedure)) => thread.install_destroy_window_hook(procedure),
         Some(LocalHook::Help(procedure)) => thread.install_help_hook(procedure),
+        Some(LocalHook::Control(procedure)) => thread.install_message_control_hook(procedure),
         None => false,
     })
 }
@@ -65,8 +69,17 @@ pub(super) unsafe extern "C" fn release_hook(
         Some(LocalHook::Send(procedure)) => thread.release_send_hook(procedure),
         Some(LocalHook::DestroyWindow(procedure)) => thread.release_destroy_window_hook(procedure),
         Some(LocalHook::Help(procedure)) => thread.release_help_hook(procedure),
+        Some(LocalHook::Control(procedure)) => thread.release_message_control_hook(procedure),
         None => false,
     })
+}
+
+pub(super) extern "C" fn set_msg_interest(thread: &mut Thread<'_>, window: u32, class: u32, control: i32) -> u32 {
+    if super::window::is_window(thread, thread.anchor(), window) == 0 {
+        thread.record_error(0x0008_1001, &[c"WinSetMsgInterest requires an existing window."]);
+        return 0;
+    }
+    u32::from(thread.set_message_interest(window, class, control))
 }
 
 pub(super) extern "C" fn call_msg_filter(
