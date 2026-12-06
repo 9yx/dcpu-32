@@ -189,7 +189,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 默认情况下，无效或无法表示的字符被替换为 `?`，而 `-c` 跳过它们。`-s` 禁用字符错误消息。出现此类错误时，所有模式返回状态 1。跳过的 `-f` 或 `-t` 按该顺序使用由 `LC_ALL`、`LC_CTYPE` 和 `LANG` 选择的编码。该实用程序按块读取数据，并在同一文件的读取之间保留不完整的字符。[入口点](src/bin/iconv.rs) · [通用转换器](../user/src/encoding/conversion.rs) · [客户机检查](../tests/iconv.py) · [POSIX iconv](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/iconv.html)
 
-`cut -d : -f 1,6 /etc/passwd`输出用户名和主目录。`-f`用指定分隔符或默认制表符选择字段。不含分隔符的行完整保留，使用`-s`时则跳过。`-b`选择字节，`-c`选择单字节 C 语言环境的字符。在此语言环境中，`-n`配合`-b`保持相同结果。位置从 1 开始。范围可按任意顺序指定，输出按输入顺序且不重复。无文件且带操作数`-`时，命令读取标准输入。[入口点](src/bin/cut.rs) · [范围选择](src/bin/cut/selection.rs) · [客户机检查](../tests/cut.py) · [cut 规范](https://man7.org/linux/man-pages/man1/cut.1p.html)
+`cut -d : -f 1,6 /etc/passwd`输出用户名和主目录。`-f`用指定分隔符或默认制表符选择字段。不含分隔符的行完整保留，使用`-s`时则跳过。`-b` 选择字节，`-c` 根据 `LC_CTYPE` 选择字符。`-b list -n` 在字符的最后一个字节被选中时输出整个字符。`-d` 接受单个字符，包括多字节字符。位置从 1 开始。范围可按任意顺序指定，输出按输入顺序且不重复。无文件且带操作数`-`时，命令读取标准输入。[入口点](src/bin/cut.rs) · [范围选择](src/cut.rs) · [客户机检查](../tests/cut.py) · [cut 规范](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/cut.html)
 
 在客户机 shell 中，`sort -t : -k 3,3n /etc/passwd` 按数字 UID 对记录排序。`-t` 可使用 `LC_CTYPE` 中的单个字符作为分隔符，包括多字节字符。 `sort -m` 合并已排序的输入，`-c` 检查顺序，`-C` 执行相同的检查但不报告违规。`-u` 为每个键保留一行。`-o` 可以指向输入文件或其硬链接。对于普通文本比较，`LC_COLLATE=ru_RU.UTF-8 sort words` 使用俄语顺序。区域设置由 `LC_ALL`、`LC_COLLATE` 和 `LANG` 选择。编译后的顺序可以用 `LOCPATH=/tmp LC_COLLATE=example sort words` 命令选择。`-k` 位置按 `LC_CTYPE` 中的字符计数。 `-d`、`-f`、`-i` 和 `-n` 保留 C 规则。普通排序将输入保留在进程内存中，流式合并从每个输入读取一行，并在输出 inode 与某个输入匹配时缓冲结果。[入口点](src/bin/sort.rs) · [键比较](src/sort.rs) · [客户机检查](../tests/sort.py) · [POSIX sort](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sort.html)
 

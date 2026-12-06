@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod calendar_format;
 pub mod comm;
 pub mod count;
+pub mod cut;
 pub mod expr;
 mod fields;
 pub mod file_mode;

@@ -6,12 +6,11 @@ extern crate alloc;
 #[path = "common/lines.rs"]
 mod lines;
 
-#[path = "cut/selection.rs"]
-mod selection;
+#[path = "common/field_separator.rs"]
+mod field_separator;
 
-use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
-use dcpu32_user::ENOMEM;
-use selection::Mode;
+use dcpu32_programs::{cut::{self as selection, Mode}, io::{diagnostic, input}, startup::Startup};
+use dcpu32_user::{ffi::{ctype_codeset, select_environment_ctype, __dcpu_mb_cur_max}, ENOMEM};
 
 use lines::{BufferedOutput, for_each_line};
 
@@ -42,8 +41,10 @@ fn run(start: &Startup<'_>) -> i32 {
                 b'b' | b'c' | b'f' | b'd' => {
                     let value = if rest.is_empty() { args.next().unwrap_or(b"") } else { rest };
                     if option == b'd' {
-                        let [byte] = value else { return usage() };
-                        delimiter = Some(*byte);
+                        if !field_separator::is_character(value) {
+                            return usage();
+                        }
+                        delimiter = Some(value);
                     } else if list.replace((option, value)).is_some() {
                         return usage();
                     }
@@ -57,10 +58,21 @@ fn run(start: &Startup<'_>) -> i32 {
     let Some((kind, list)) = list else { return usage() };
     let mode = match kind {
         b'f' if !no_split => Mode::Fields {
-            delimiter: delimiter.unwrap_or(b'\t'),
+            delimiter: delimiter.unwrap_or(b"\t"),
             suppress_undelimited: suppress,
         },
-        b'b' | b'c' if !(suppress || delimiter.is_some() || no_split && kind == b'c') => Mode::Bytes,
+        b'b' | b'c' if !(suppress || delimiter.is_some() || no_split && kind == b'c') => {
+            if kind == b'c' || no_split {
+                let _ = unsafe { select_environment_ctype() };
+                if __dcpu_mb_cur_max() > 1 {
+                    Mode::Characters { codeset: ctype_codeset(), by_last_byte: no_split }
+                } else {
+                    Mode::Bytes
+                }
+            } else {
+                Mode::Bytes
+            }
+        }
         _ => return usage(),
     };
     let Some(ranges) = selection::ranges(list) else {

@@ -24,6 +24,16 @@ cases = [
     (b"cut -c 7-2 /short", b"cut: 7-2: cannot use selection list\n", 1),
     (b"cut -c '1,,3' /short", b"cut: 1,,3: cannot use selection list\n", 1),
     (b"cut -b1 /short >&-", b"cut: cannot write stdout\n", 1),
+    (b"LC_CTYPE=C.UTF-8 cut -c '4,2-3' /utf8", "é│🙂\n".encode(), 0),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 cut -c 2 /utf8", b"\xc3\n", 0),
+    (b"LC_ALL=C.UTF-8 cut -b 2 /utf8", b"\xc3\n", 0),
+    (b"LC_ALL=C.UTF-8 cut -b '2,5,9' -n /utf8", b"\n", 0),
+    (b"LC_ALL=C.UTF-8 cut -b '10,3,2-3,5,1,7-9' -n /utf8", "aé🙂\n".encode(), 0),
+    (b"LC_ALL=C.UTF-8 cut -b 5-6 -n /utf8", "│\n".encode(), 0),
+    (b"LC_ALL=C.UTF-8 cut -b 8- -n /utf8", "🙂z\n".encode(), 0),
+    ("LC_ALL=C.UTF-8 cut -d '│' -f 1,3-4 /utf8-fields".encode(), "│├│\nplain\n││d\n".encode(), 0),
+    ("LC_ALL=C.UTF-8 cut -sd '│' -f 2 /utf8-fields".encode(), b"a\nb\n", 0),
+    (b"LC_ALL=ru_RU.CP1251 cut -d '\xa7' -f 1,3 /cp1251-fields", b"\xc0\xa7\xc2\n", 0),
 ]
 
 
@@ -54,6 +64,9 @@ with TemporaryDirectory() as temporary:
             ("letters", b"abcdefghi\n"), ("short", b"xy"), ("empty", b""),
             ("fields", b"alpha::gamma:omega\nplain\n:left:\n\n"),
             ("long", b"x" * 4095 + b":" + b"y" * 8191 + b":z\nq\n"),
+            ("utf8", "aé│🙂z\n".encode()),
+            ("utf8-fields", "│a│├│\nplain\n│b││d\n".encode()),
+            ("cp1251-fields", b"\xc0\xa7\xc1\xa7\xc2\n"),
             ("checks", script),
         ):
             add(archive, name, contents)
