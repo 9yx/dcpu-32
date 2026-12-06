@@ -1439,3 +1439,11 @@ pub extern "C" fn WINTITLEBARWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.titlebar_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.189"]
+#[no_mangle]
+pub extern "C" fn WINSIZEWNDPROC(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.size_border_proc)(thread, hwnd, message, first, second) }
+}

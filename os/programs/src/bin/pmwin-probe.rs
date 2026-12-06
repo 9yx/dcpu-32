@@ -1294,7 +1294,8 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     REPARENT_DESTROY_TARGET.store(0, Relaxed);
     check_timers(&entry, test, &mut thread, hab, local)?;
     check_visibility_lock(&entry, test, &mut thread, local)?;
-    check_window_state(entry, test, &mut thread, hab)?;
+    check_window_state(&entry, test, &mut thread, hab)?;
+    check_size_border(&entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
         return Err(line!());
     }
@@ -3789,6 +3790,104 @@ fn check_titlebar(
         return Err(line!());
     }
     // Pointer warps enqueue motion in the same two-slot queue used by the accelerator probe.
+    while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
+    Ok(())
+}
+
+extern "C" fn veto_track(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize { 0 }
+
+#[inline(never)]
+fn check_size_border(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::{pmwin::{
+        FrameCreateData, FID_SIZEBORDER, SPTR_SIZEWE, SWP_MOVE, SWP_SHOW, SWP_SIZE, TF_BOTTOM, TF_LEFT, TF_RIGHT,
+        TrackInfo, WC_FRAME, WM_CHAR, WM_QUERYTRACKINFO, WM_TRACKFRAME,
+    }, Point};
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(189, b"WINSIZEWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let post: PostWindow = unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let pointer: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let warp: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(95, b"WINSETPOINTERPOS")?) };
+    let get_pointer: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(93, b"WINQUERYPOINTER")?) };
+    let set_pointer: extern "C" fn(u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(92, b"WINSETPOINTER")?) };
+    let system_pointer: extern "C" fn(u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
+
+    let data = FrameCreateData { size: core::mem::size_of::<FrameCreateData>() as u16,
+        flags: 8, module: 0, resource_id: 0 };
+    let frame = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::from_ref(&data).cast(), id: 76,
+        behind: HWND_TOP, owner: 0, height: 0, width: 0, y: 145, x: 335, style: 0,
+        text: core::ptr::null(), class: WC_FRAME as usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    let mut old_pointer = Point::new(0, 0);
+    if frame == 0 || pointer(thread, HWND_DESKTOP, Some(&mut old_pointer)) != 1
+        || set(thread, &WindowPos { flags: SWP_MOVE | SWP_SIZE | SWP_SHOW, window: frame,
+            x: 335, y: 145, width: 100, height: 100, ..WindowPos::default() }) != 1
+    {
+        return Err(line!());
+    }
+    let old_shape = get_pointer(HWND_DESKTOP);
+    let border = find(thread, frame, FID_SIZEBORDER);
+    let mut info = TrackInfo::default();
+    let mut thickness = Point::new(0, 0);
+    if border == 0 || standard(thread, border, 0x1c2, core::ptr::from_mut(&mut thickness) as usize, 0) != 1
+        || thickness.x <= 0 || thickness.y <= 0
+        || standard(thread, border, 0x0c, 50 << 16 | 50, 0) as i32 != -1
+        || standard(thread, border, 0x0c, 0, 0) != (TF_BOTTOM | TF_LEFT) as usize
+        || standard(thread, border, 0x0c, 45 << 16 | 99, 0) != TF_RIGHT as usize
+        || send(thread, frame, WM_QUERYTRACKINFO as u16, TF_RIGHT as usize, core::ptr::from_mut(&mut info) as usize) != 1
+        || info.track != RectL::new(335, 145, 435, 245) || info.flags != TF_RIGHT
+    {
+        return Err(line!());
+    }
+    let Some(frame_proc) = subclass(frame, Some(veto_track)) else { return Err(line!()); };
+    if frame_proc(thread, frame, WM_TRACKFRAME, TF_RIGHT as usize, 0) != 0
+        || subclass(frame, Some(frame_proc)).is_none()
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
+    write_all(1, b"native PMWIN sizing border\n").map_err(|_| line!())?;
+    if (api.get)(thread, hab, Some(&mut message), border, 0x70, 0x70) != 1
+        || (message.window, message.param1, message.param2 as u16) != (border, 45 << 16 | 99, TF_RIGHT as u16)
+    {
+        return Err(line!());
+    }
+    dispatch(thread, hab, Some(&message));
+    if get_pointer(HWND_DESKTOP) != system_pointer(HWND_DESKTOP, SPTR_SIZEWE, 0)
+        || post(thread, border, WM_CHAR as u16, 2, 0x17 << 16) != 1
+        || post(thread, border, WM_CHAR as u16, 2, 0x08 << 16) != 1
+        || send(thread, border, 0x71, message.param1 as usize, message.param2 as usize) != 1
+    {
+        return Err(line!());
+    }
+    let mut sized = WindowPos::default();
+    if query(thread, frame, Some(&mut sized)) != 1
+        || (sized.x, sized.y, sized.width, sized.height) != (335, 145, 108, 100)
+        || destroy(thread, frame) != 1
+        || warp(thread, HWND_DESKTOP, old_pointer.x as i16, old_pointer.y as i16) != 1
+        || set_pointer(HWND_DESKTOP, old_shape) != 1
+    {
+        return Err(line!());
+    }
     while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
     Ok(())
 }

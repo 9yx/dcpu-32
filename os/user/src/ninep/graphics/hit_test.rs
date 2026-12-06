@@ -81,16 +81,19 @@ impl<D: FrameSink> GraphicsExport<'_, D> {
             let mut hit = self.pm_pointer_hit_tests[index].take().unwrap();
             let result = self.calls.result(slot);
             self.calls.close(slot);
-            let message = hit.route.message;
+            let mut message = hit.route.message;
             if !self.windows.pm_visible(message.window) || matches!(result, Ok(CallResult::Returned(0, HT_TRANSPARENT))) {
                 if let Some(slot) = hit.transparent.iter_mut().find(|entry| **entry == 0) {
                     *slot = message.window;
                     let _ = self.route_pm_pointer_message(hit.route, hit.transparent);
                 }
-            } else if matches!(result, Ok(CallResult::Returned(0, 0))) {
-                let _ = self.post_pm_input_message(hit.route.queue, message);
-            } else if matches!(result, Ok(CallResult::Returned(0, HT_ERROR))) {
-                self.pm_pointer_error(message);
+            } else if let Ok(CallResult::Returned(0, code)) = result {
+                if let Ok(hit_code) = u16::try_from(code) {
+                    message.second = (message.second & 0xffff_0000) | u32::from(hit_code);
+                    let _ = self.post_pm_input_message(hit.route.queue, message);
+                } else if code == HT_ERROR {
+                    self.pm_pointer_error(message);
+                }
             }
         }
     }

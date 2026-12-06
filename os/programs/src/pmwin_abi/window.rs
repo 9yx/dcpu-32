@@ -25,6 +25,7 @@ pub(super) mod dialog;
 pub(super) mod entry_field;
 pub(super) mod scrollbar;
 pub(super) mod titlebar;
+pub(super) mod size_border;
 pub(super) mod button;
 mod control_bitmap;
 pub(super) mod static_control;
@@ -87,6 +88,7 @@ struct WindowProcedure {
     entry_field: Option<entry_field::EntryField>,
     scrollbar: Option<scrollbar::ScrollBar>,
     title_highlighted: Option<bool>,
+    size_border: Option<size_border::SizeBorder>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -211,6 +213,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             entry_field: None,
             scrollbar: None,
             title_highlighted: None,
+            size_border: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
@@ -845,7 +848,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#8" | b"#9") { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#8" | b"#9" | b"#10") { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -869,6 +872,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
         0xffff_0006 => Some(b"#6"),
         0xffff_0008 => Some(b"#8"),
         0xffff_0009 => Some(b"#9"),
+        0xffff_000a => Some(b"#10"),
         _ => None,
     }
 }
@@ -889,6 +893,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#6" => return Some(entry_field::CLASS),
         b"#8" => return Some(scrollbar::CLASS),
         b"#9" => return Some(titlebar::CLASS),
+        b"#10" => return Some(size_border::CLASS),
         _ => (),
     }
     private_class(name)
@@ -2266,14 +2271,15 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 }
 
 pub(super) fn local_frame_message(id: u32) -> bool {
-    use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE, WM_TRANSLATEACCEL};
-    matches!(id, WM_ADJUSTWINDOWPOS | WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE | WM_TRANSLATEACCEL)
+    use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE, WM_QUERYTRACKINFO, WM_TRANSLATEACCEL};
+    matches!(id, WM_ADJUSTWINDOWPOS | WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE
+        | WM_QUERYTRACKINFO | WM_TRANSLATEACCEL)
 }
 
 pub(super) fn local_control_message(id: u32) -> bool {
     use dcpu32_win_user::pmwin::{WM_QUERYWINDOWPARAMS, WM_SETWINDOWPARAMS};
     matches!(id, WM_QUERYWINDOWPARAMS | WM_SETWINDOWPARAMS)
-        || menu::local_pointer_message(id) || static_control::local_pointer_message(id)
+        || id == size_border::QUERY_SIZE || menu::local_pointer_message(id) || static_control::local_pointer_message(id)
 }
 
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

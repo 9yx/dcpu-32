@@ -88,6 +88,8 @@ WinCreateStdWindow 创建框架和可选的客户窗口。它为可调整大小�
 
 WinTitleBarWndProc 处理独立的 WC_TITLEBAR 窗口和标准框架的标题栏。TBM_QUERYHILITE 和 TBM_SETHILITE 用于读取和修改高亮状态。标准框架在激活状态变化时更新高亮。按下标题栏会请求跟踪框架移动，双击会向队列投递系统命令，将所有者窗口最大化或还原。
 
+WinSizeWndProc 处理标准框架的尺寸调整边框。边框内部对指针命中测试透明。边和角决定调整方向及对应的指针形状。标准框架在移动或调整大小前通过 WM_QUERYTRACKINFO 请求 TRACKINFO，窗口过程可以修改限制或取消操作。
+
 WinFrameWndProc 提供 WC_FRAME 使用的同一个窗口过程。增删边框控件后，WM_UPDATEFRAME 重新计算现有控件和客户窗口的位置与大小，并处理待执行的重绘。WM_QUERYBORDERSIZE 将边框尺寸写入当前进程的 POINTL。
 
 在原生边框布局中，WM_QUERYFRAMECTLCOUNT 返回标准控件所需的数组容量，WM_FORMATFRAME 写入实际的 SWP 记录，客户窗口排在最后。客户窗口过程可以提供自定义布局。调整窗口大小及处理 WM_UPDATEFRAME 时，返回的位置通过单个 9P 批次应用。输出数组和输入矩形只在本地窗口过程调用中传递。

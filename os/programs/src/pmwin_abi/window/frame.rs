@@ -5,7 +5,7 @@ use dcpu32_win_user::pmwin::{
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
     DP_NORMAL, QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, TBM_SETHILITE,
-    TF_MOVE, TrackInfo, WM_FLASHWINDOW, WM_MINMAXFRAME, WM_QUERYICON, WM_SETICON, WM_SETWINDOWPARAMS,
+    TF_MOVE, TrackInfo, WM_FLASHWINDOW, WM_MINMAXFRAME, WM_QUERYICON, WM_QUERYTRACKINFO, WM_SETICON, WM_SETWINDOWPARAMS,
     WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_TRACKFRAME, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_user::ninep::pm_queue::PmFramePlacement;
@@ -96,8 +96,18 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let client = window_from_id(thread, hwnd, FID_CLIENT);
             super::call_local_window(thread, client, message, first, second)
         }
-        WM_TRACKFRAME if first as u32 & TF_MOVE == TF_MOVE => {
-            usize::from(track_move(thread, hwnd, u32::from(first as u16)))
+        WM_QUERYTRACKINFO => {
+            let Some(info) = (unsafe { (second as *mut TrackInfo).as_mut() }) else { return 0; };
+            let Some(defaults) = default_track_info(thread, hwnd, u32::from(first as u16)) else { return 0; };
+            *info = defaults;
+            1
+        }
+        WM_TRACKFRAME if first as u32 & TF_MOVE != 0 => {
+            let mut info = TrackInfo::default();
+            if super::call_local_window(thread, hwnd, WM_QUERYTRACKINFO, first, core::ptr::from_mut(&mut info) as usize) == 0 {
+                return 0;
+            }
+            usize::from(apply_track(thread, hwnd, &mut info))
         }
         WM_SYSCOMMAND if matches!(first as u16, super::titlebar::SC_MAXIMIZE | 0x8003
             | super::titlebar::SC_RESTORE | 0x8008) =>
@@ -112,6 +122,10 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if message == WM_ACTIVATE {
                 let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
                 if title != 0 { super::super::send_window(thread, title, TBM_SETHILITE as u16, first, 0); }
+                let border = window_from_id(thread, hwnd, FID_SIZEBORDER);
+                if border != 0 {
+                    super::super::send_window(thread, border, super::size_border::SET_HIGHLIGHT as u16, first, 0);
+                }
             }
             let client = window_from_id(thread, hwnd, FID_CLIENT);
             if client != 0 { super::super::send_window(thread, client, message as u16, first, second); }
@@ -224,24 +238,48 @@ fn minimized(thread: &Thread<'_>, hwnd: u32) -> bool {
 }
 
 pub(super) fn track_move(thread: &mut Thread<'_>, hwnd: u32, flags: u32) -> bool {
-    let Some(position) = super::current_window_position(thread, hwnd) else { return false; };
+    let Some(mut info) = default_track_info(thread, hwnd, flags) else { return false; };
+    apply_track(thread, hwnd, &mut info)
+}
+
+fn default_track_info(thread: &mut Thread<'_>, hwnd: u32, flags: u32) -> Option<TrackInfo> {
+    let position = super::current_window_position(thread, hwnd)?;
     let parent = query_window(thread, hwnd, QW_PARENT, 0);
     let bounds = thread.window_position(parent).map_or_else(
         || RectL::new(0, 0, metric(20), metric(21)),
         |pos| RectL::new(0, 0, pos.width, pos.height),
     );
     let size = Point::new(position.width, position.height);
-    let mut info = TrackInfo {
+    let moving = flags & TF_MOVE == TF_MOVE;
+    if !moving && position.flags & (SWP_MINIMIZE | SWP_MAXIMIZE) != 0 { return None; }
+    let (minimum, maximum) = if moving {
+        (size, size)
+    } else {
+        let mut client = RectL::new(0, 0, 1, 1);
+        super::call_local_window(thread, hwnd, WM_CALCFRAMERECT, core::ptr::from_mut(&mut client) as usize, 0);
+        let width = client.right.saturating_sub(client.left).clamp(1, size.x.max(1));
+        let height = client.top.saturating_sub(client.bottom).clamp(1, size.y.max(1));
+        (Point::new(width, height), Point::new(bounds.right.max(size.x), bounds.top.max(size.y)))
+    };
+    Some(TrackInfo {
         flags,
         track: RectL::new(position.x, position.y, position.x.saturating_add(size.x), position.y.saturating_add(size.y)),
         boundary: bounds, border: Point::new(1, 1),
-        minimum: size, maximum: size,
+        minimum, maximum,
         ..TrackInfo::default()
-    };
-    if super::track::track_rect(thread, parent, None, Some(&mut info)) == 0 { return false; }
-    if flags & dcpu32_win_user::pmwin::TF_VALIDATETRACKRECT != 0 { return true; }
-    super::set_window_pos(thread, &WindowPos { flags: SWP_MOVE, x: info.track.left,
-        y: info.track.bottom, window: hwnd, ..WindowPos::default() }) != 0
+    })
+}
+
+fn apply_track(thread: &mut Thread<'_>, hwnd: u32, info: &mut TrackInfo) -> bool {
+    let parent = query_window(thread, hwnd, QW_PARENT, 0);
+    if parent == 0 || super::track::track_rect(thread, parent, None, Some(info)) == 0 { return false; }
+    if info.flags & dcpu32_win_user::pmwin::TF_VALIDATETRACKRECT != 0 { return true; }
+    let flags = if info.flags & TF_MOVE == TF_MOVE { SWP_MOVE } else { SWP_MOVE | SWP_SIZE };
+    super::set_window_pos(thread, &WindowPos {
+        flags, x: info.track.left, y: info.track.bottom, window: hwnd,
+        width: info.track.right.saturating_sub(info.track.left),
+        height: info.track.top.saturating_sub(info.track.bottom), ..WindowPos::default()
+    }) != 0
 }
 
 fn frame_flags(thread: &Thread<'_>, hwnd: u32) -> Option<u32> {
@@ -267,6 +305,11 @@ fn frame_border(style: u32, flags: Option<u32>) -> [i32; 2] {
     } else {
         extra
     }
+}
+
+pub(super) fn sizing_border_dimensions(thread: &Thread<'_>, frame: u32) -> [i32; 2] {
+    let style = query_window_ulong(thread, frame, -2) | FS_SIZEBORDER;
+    frame_border(style, frame_flags(thread, frame))
 }
 
 pub(in crate::pmwin_abi) extern "C" fn get_max_position(
@@ -595,6 +638,7 @@ fn add_controls(
         let control = match class {
             b"#8" => super::scrollbar::CLASS,
             b"#9" => super::titlebar::CLASS,
+            b"#10" => super::size_border::CLASS,
             _ => ClassInfo { style: style & 0x0e00_0000, proc: Some(control_proc), window_data: 0 },
         };
         let child = create_named_window(thread, queue, &create, class, control, None);

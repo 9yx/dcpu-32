@@ -15,7 +15,7 @@ pub use frame::{
     CreateStdWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
     FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, STANDARD_FRAME_CONTROL_CAPACITY,
     FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, FS_SIZEBORDER, TBM_QUERYHILITE, TBM_SETHILITE, WC_FRAME,
-    WC_TITLEBAR, WM_TRACKFRAME,
+    WC_SIZEBORDER, WC_TITLEBAR, WM_QUERYTRACKINFO, WM_TRACKFRAME,
 };
 mod window;
 pub use window::*;
@@ -652,4 +652,5 @@ pub struct QueueApi {
     pub edit_proc: WindowProc,
     pub scrollbar_proc: WindowProc,
     pub titlebar_proc: WindowProc,
+    pub size_border_proc: WindowProc,
 }
