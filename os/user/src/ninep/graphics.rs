@@ -1521,17 +1521,77 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     fn invalidate_pm_region(
         &mut self, queue: u32, window: u32, region: Option<&dcpu32_gdi::Region>, children: bool,
     ) -> Result<(), u32> {
+        self.save_pm_invalidation(queue, window, region, children)?;
+        self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::SyncPaintScope);
+        Ok(())
+    }
+
+    fn save_pm_invalidation(
+        &mut self, queue: u32, window: u32, region: Option<&dcpu32_gdi::Region>, children: bool,
+    ) -> Result<(), u32> {
         let descendants = self.windows.pm_window_snapshot(window, children)?;
         let scope = pm_queue::Queues::allocate_paint_scope(self.pm_data_allocate)?;
         let targets = self.windows.invalidate_pm_region(window, region, children, [HGC_WIDTH as i32, HGC_HEIGHT as i32])?;
         let ordered = core::iter::once(window).chain(descendants).filter(|target| {
             *target != 0 && targets.contains(target) && self.windows.pm_queue(*target) == Some(queue)
         });
-        self.pm_queues.set_paint_scope(queue, Some(scope), ordered);
+        self.pm_queues.save_paint_scope(queue, Some(scope), ordered);
         Ok(())
     }
 
+    #[inline(never)]
+    fn scroll_pm_window(
+        &mut self, queue: u32, window: u32, delta: dcpu32_gdi::Point, flags: u32,
+        area: Option<dcpu32_gdi::Rect>, clip: Option<dcpu32_gdi::Rect>,
+    ) -> Result<(), u32> {
+        use crate::session_windows::{scroll::ScrollPlan, PmDamage};
+        use dcpu32_gdi::{Rect, Region};
+
+        self.pm_queues.owner_for_window_request(queue)?;
+        if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+        let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+        let [width, height] = self.windows.pm_client_size(window, screen).ok_or(ENOENT)?;
+        let backing = self.child_layers.as_ref().map_or_else(Rect::default, |layers| layers.pm_scroll_backing(window, height));
+        let plan = ScrollPlan::new(Rect::new(0, 0, width, height), area, clip, delta);
+        let mut copied = Region::EMPTY;
+        let mut exposed = Region::EMPTY;
+        plan.regions(backing, self.windows.pm_damage_rectangles(window)?, &mut copied, &mut exposed)?;
+        let damage = PmDamage::from_rectangles(exposed.rectangles().iter().map(|rect| {
+            [rect.left, rect.top, rect.right, rect.bottom]
+        }))?;
+        if flags & pm_queue::SW_INVALIDATERGN != 0 && !exposed.rectangles().is_empty() {
+            self.save_pm_invalidation(queue, window, Some(&exposed), true)?;
+        } else {
+            self.pm_queues.save_paint_scope(queue, None, core::iter::empty());
+        }
+        if !self.windows.pm_output_locked(window) {
+            if let Some(layers) = self.child_layers.as_mut() {
+                layers.scroll_pm_surface(window, height, plan.delta, &copied);
+            }
+            if !copied.rectangles().is_empty() { self.redraw_child_layers(true); }
+        }
+        self.pm_cursor.translate(window, [delta.x, delta.y]);
+        self.pm_queues.begin_damage_region(queue, damage, false)
+    }
+
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; pm_queue::SCROLL_WINDOW_BYTES]>::try_from(bytes) {
+            let fields: [[u8; 4]; 14] = record.as_chunks::<4>().0.try_into().unwrap();
+            let [flags, op, window, present, dx, dy, al, ab, ar, at, cl, cb, cr, ct] = fields.map(u32::from_le_bytes);
+            if op == pm_queue::SCROLL_WINDOW {
+                if present > 3 || flags & !(pm_queue::SW_SCROLLCHILDREN | pm_queue::SW_INVALIDATERGN) != 0 {
+                    return Err(EINVAL);
+                }
+                let rect = |words: [u32; 4]| {
+                    let [l, b, r, t] = words.map(|word| word as i32);
+                    dcpu32_gdi::Rect::new(l, b, r, t)
+                };
+                self.scroll_pm_window(queue, window, dcpu32_gdi::Point::new(dx as i32, dy as i32), flags,
+                    (present & 1 != 0).then(|| rect([al, ab, ar, at])),
+                    (present & 2 != 0).then(|| rect([cl, cb, cr, ct])))?;
+                return Ok(record.len());
+            }
+        }
         if let Ok(record) = <&[u8; pm_queue::FRAME_RECT_REPLY_BYTES]>::try_from(bytes) {
             let (header, rect) = record.split_first_chunk::<12>().unwrap();
             let [token, operation, result] = header.as_chunks::<4>().0 else { unreachable!() };
@@ -2176,6 +2236,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     pm_queue::WINDOW_UPDATE_SCOPE if range == [0; 4] => {
                         if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
                         self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::UpdateScope(window));
+                        return Ok(record.len());
+                    }
+                    pm_queue::SCROLL_PAINT_SCOPE if range == [0; 4] && window == 0 => {
+                        self.pm_queues.owner_for_window_request(queue)?;
+                        self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::SyncPaintScope);
                         return Ok(record.len());
                     }
                     pm_queue::WINDOW_UPDATE_TARGET => {
@@ -8259,6 +8324,36 @@ mod tests {
             assert_eq!(export.read(fd, 0, &mut bytes), Ok(4));
             assert_eq!(&bytes[..4], &[0; 4]);
         }
+    }
+
+    #[test]
+    fn pm_scroll_window_returns_damage_before_the_sync_paint_scope() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000)).with_sysmem(crate::SharedRam::allocate);
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        export.write(owner, 0, &pm_queue::bind(3, 8)).unwrap();
+        let mut field = [0; 4];
+        export.read(owner, 0, &mut field).unwrap();
+        let queue = u32::from_le_bytes(field);
+        let window = export.windows.reserve_pm(40, queue, 1, 0).unwrap();
+        export.windows.position_pm(window, [0, 0, 20, 20], true, false, 0).unwrap();
+        export.windows.set_pm_data(40, window, -2, 4, 0x8200_0000).unwrap();
+        export.windows.validate_pm(window, false).unwrap();
+        let flags = pm_queue::SW_INVALIDATERGN;
+        let request = pm_queue::scroll_window(window, [3, 0], Some([0, 0, 10, 8]), None, flags);
+        assert_eq!(export.write(owner, 0, &request), Ok(request.len()));
+        let mut reply = [0; pm_queue::UPDATE_REGION_PAGE];
+        assert_eq!(export.read(owner, 0, &mut reply), Ok(24));
+        let words = reply[..24].as_chunks::<4>().0;
+        assert_eq!(core::array::from_fn::<_, 6, _>(|i| i32::from_le_bytes(words[i])), [1, 0, 0, 0, 10, 8]);
+        let request = pm_queue::window_request(0, 0, pm_queue::SCROLL_PAINT_SCOPE, 0);
+        assert_eq!(export.write(owner, 0, &request), Ok(request.len()));
+        assert_eq!(export.read(owner, 0, &mut reply), Ok(pm_queue::WINDOW_SCOPE_BYTES));
+        assert_eq!(&reply[..4], &1u32.to_le_bytes());
+        assert_eq!(&reply[4..8], &window.to_le_bytes());
     }
 
     #[test]

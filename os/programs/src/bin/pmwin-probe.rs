@@ -1800,6 +1800,7 @@ fn check_window_state(
     check_window_surface(&entry, api, thread, hab, root, (20, 30), b"native PMWIN surface visible\n")?;
     let dc_api = WindowDcApi::load(&entry)?;
     check_window_dc_gpi(dc_api.open, root)?;
+    check_window_scroll(&entry, thread, dc_api.open, root)?;
     let grandchild = new_window(thread, child, 32, 0);
     for (window, x, y, width, height) in [(child, 4, 5, 12, 10), (grandchild, 2, 1, 6, 6)] {
         let pos = WindowPos {
@@ -1847,6 +1848,7 @@ fn check_window_state(
     check_window_surface(&entry, api, thread, hab, child, (19, 30), b"native PMWIN child surface visible\n")?;
     check_window_dc_gpi(dc_api.open, child)?;
     check_window_dc_overdraw(&entry, thread, dc_api.open, root, child)?;
+    check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
     });
@@ -2740,8 +2742,8 @@ fn check_window_surface(
     let full = RectL::new(0, 0, 50, 60);
     let patch = RectL::new(3, 59, 5, 60);
     let clip_destination;
-    let mut pels = [0; 50 * 60];
-    let mut bitmap_bytes = [0; 8 * 60];
+    let mut pels = alloc::vec![0; 50 * 60];
+    let mut bitmap_bytes = alloc::vec![0; 8 * 60];
     let mut bitmap_colors = [Rgb::BLACK, Rgb::WHITE];
     let mut storage = paint_storage();
     let dc = NativeDc::default();
@@ -3437,6 +3439,96 @@ fn check_window_dc_gpi(open: OpenWindowDc, hwnd: u32) -> Result<(), u32> {
         if ps.pel_at(sample) != Ok(Rgb::WHITE) { return Err(line!()); }
         Ok(())
     })
+}
+
+#[inline(never)]
+fn check_window_scroll(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    open: OpenWindowDc, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{Point, Rgb};
+    use dcpu32_user::ninep::pm_queue::SW_INVALIDATERGN;
+    use dcpu32_win_user::pmwin::ScrollWindow;
+
+    let scroll: unsafe extern "C" fn(&mut Thread<'_>, &ScrollWindow) -> i16 =
+        unsafe { core::mem::transmute(entry(153, b"WINSCROLLWINDOW")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let validate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(49, b"WINVALIDATERECT")?) };
+    let source = Point::new(2, 3);
+    let destination = Point::new(5, 3);
+    with_window_raster(open, hwnd, |ps| {
+        ps.set_foreground(-1).map_err(|_| line!())?;
+        ps.set_pel_at(destination).map_err(|_| line!())?;
+        ps.set_foreground(-2).map_err(|_| line!())?;
+        ps.set_pel_at(source).map_err(|_| line!())
+    })?;
+    let area = RectL::new(0, 0, 10, 8);
+    let mut bounds = RectL::EMPTY;
+    let mut request = ScrollWindow {
+        window: hwnd, dx: 3, dy: 0, area: &area, clip: core::ptr::null(),
+        update_region: core::ptr::null(), update_bounds: &mut bounds, flags: SW_INVALIDATERGN,
+    };
+    if unsafe { scroll(thread, &request) } != 2 { return Err(line!()); }
+    if bounds != RectL::new(0, 0, 3, 8) { return Err(line!()); }
+    if query(thread, hwnd, Some(&mut bounds)) != 1 { return Err(line!()); }
+    if bounds != RectL::new(0, 0, 3, 8) { return Err(line!()); }
+    with_window_raster(open, hwnd, |ps| {
+        if ps.pel_at(destination) != Ok(Rgb::WHITE) { return Err(line!()); }
+        Ok(())
+    })?;
+    request.dx = 0;
+    request.update_bounds = core::ptr::from_mut(&mut bounds);
+    if validate(thread, hwnd, None, 0) != 1
+        || unsafe { scroll(thread, &request) } != 1 || bounds != RectL::new(0, 0, 3, 8)
+        || query(thread, hwnd, Some(&mut bounds)) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_scroll_children(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, parent: u32, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::ninep::pm_queue::SW_SCROLLCHILDREN;
+    use dcpu32_win_user::pmwin::ScrollWindow;
+
+    let scroll: unsafe extern "C" fn(&mut Thread<'_>, &ScrollWindow) -> i16 =
+        unsafe { core::mem::transmute(entry(153, b"WINSCROLLWINDOW")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) };
+    let query_pos: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let lock_count: QueryLockCount = unsafe { core::mem::transmute(entry(39, b"WINQUERYWINDOWLOCKCOUNT")?) };
+    let previous_locks = lock_count(thread, child);
+    let mut before = WindowPos::default();
+    let mut after = WindowPos::default();
+    let mut bounds = RectL::EMPTY;
+    let mut request = ScrollWindow {
+        window: parent, dx: 2, dy: -1, area: core::ptr::null(), clip: core::ptr::null(),
+        update_region: core::ptr::null(), update_bounds: core::ptr::null_mut(), flags: SW_SCROLLCHILDREN,
+    };
+    if query_pos(thread, child, Some(&mut before)) != 1
+        || unsafe { scroll(thread, &request) } != 3
+        || query_pos(thread, child, Some(&mut after)) != 1
+        || (after.x, after.y) != (before.x + 2, before.y - 1)
+        || query(thread, parent, Some(&mut bounds)) != 0
+    {
+        return Err(line!());
+    }
+    request.dx = -request.dx;
+    request.dy = -request.dy;
+    if unsafe { scroll(thread, &request) } != 3
+        || query_pos(thread, child, Some(&mut after)) != 1
+        || (after.x, after.y) != (before.x, before.y)
+        || lock_count(thread, child) != previous_locks
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -1580,7 +1580,11 @@ pub(super) extern "C" fn invalidate_region(
     {
         return 0;
     }
-    let Some((windows, count)) = read_window_scope(queue.1) else { return 0; };
+    u32::from(paint_pending_scope(thread, queue))
+}
+
+fn paint_pending_scope(thread: &mut Thread<'_>, queue: (u32, i32)) -> bool {
+    let Some((windows, count)) = read_window_scope(queue.1) else { return false; };
     for &window in &windows[..count] {
         if queue_descriptor(thread) != Some(queue) { break; }
         let request = wire::window_request(0, 0, wire::SYNC_PAINT_READY, window);
@@ -1588,7 +1592,70 @@ pub(super) extern "C" fn invalidate_region(
             super::send_window(thread, window, wire::WM_PAINT, 0, 0);
         }
     }
-    1
+    true
+}
+
+/// # Safety
+/// Non-null request pointers reference live native objects with appropriate access.
+pub(super) unsafe extern "C" fn scroll_window(
+    thread: &mut Thread<'_>, request: &dcpu32_win_user::pmwin::ScrollWindow,
+) -> i16 {
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    if request.flags & !(wire::SW_SCROLLCHILDREN | wire::SW_INVALIDATERGN) != 0 { return 0; }
+    let target_region = unsafe { request.update_region.as_ref() };
+    if target_region.is_some_and(|region| region.window_region().is_err()) { return 0; }
+    let Some(mut region) = empty_region_storage() else { return 0; };
+    let unpack = |rect: *const RectL| {
+        unsafe { rect.as_ref() }.map(|rect| [rect.left, rect.bottom, rect.right, rect.top])
+    };
+    let hwnd = session_window(request.window);
+    let delta = [request.dx, request.dy];
+    let record = wire::scroll_window(hwnd, delta, unpack(request.area), unpack(request.clip), request.flags);
+    if write_record(queue.1, &record).is_err()
+        || read_damage_pages(queue.1, wire::SCROLL_WINDOW, &mut region).is_none()
+    {
+        return 0;
+    }
+    let kind = region.kind() as i16;
+    let bounds = region.bounds();
+    if let Some(target) = target_region {
+        if target.replace_window_region(&mut region).is_err() { return 0; }
+    }
+    if !bounds.is_empty() && !request.update_bounds.is_null() {
+        unsafe { request.update_bounds.write(RectL::new(bounds.left, bounds.bottom, bounds.right, bounds.top)); }
+    }
+    if request.flags & wire::SW_SCROLLCHILDREN != 0 && delta != [0, 0] {
+        let enumeration = begin_enum_windows(thread, hwnd);
+        if enumeration == 0 { return 0; }
+        let mut positions = dcpu32_user::allocator::Buffer::new();
+        let mut allocated = true;
+        let redraw = if request.flags & wire::SW_INVALIDATERGN != 0 { 0 } else { SWP_NOREDRAW };
+        loop {
+            let child = get_next_window(thread, enumeration);
+            if child == 0 { break; }
+            let position = thread.window_position(child);
+            // WinGetNextWindow pins each returned handle until WinLockWindow releases it.
+            if lock_window(thread, child, 0) != child {
+                allocated = false;
+                break;
+            }
+            if let Some(position) = position {
+                let position = WindowPos {
+                    x: position.x.saturating_add(delta[0]), y: position.y.saturating_add(delta[1]),
+                    flags: SWP_MOVE | SWP_NOADJUST | redraw, ..position
+                };
+                allocated = positions.extend(&[position]).is_ok();
+                if !allocated { break; }
+            }
+        }
+        end_enum_windows(thread, enumeration);
+        if !allocated || set_window_positions(thread, &positions) != 1 { return 0; }
+    }
+    if request.flags & wire::SW_INVALIDATERGN != 0 {
+        let record = wire::window_request(0, 0, wire::SCROLL_PAINT_SCOPE, 0);
+        if write_record(queue.1, &record).is_err() || !paint_pending_scope(thread, queue) { return 0; }
+    }
+    kind
 }
 
 pub(super) extern "C" fn validate_rect(thread: &Thread<'_>, hwnd: u32, bounds: Option<&RectL>, children: u32) -> u32 {
@@ -1673,10 +1740,14 @@ fn read_update_region(hwnd: u32, operation: u32, region: &mut dcpu32_gpi::region
 }
 
 fn read_update_region_pages(fd: i32, hwnd: u32, operation: u32, region: &mut dcpu32_gpi::region::Region) -> Option<bool> {
+    write_record(fd, &wire::window_request(0, 0, operation, hwnd)).ok()?;
+    read_damage_pages(fd, operation, region)
+}
+
+fn read_damage_pages(fd: i32, operation: u32, region: &mut dcpu32_gpi::region::Region) -> Option<bool> {
     use dcpu32_gpi::{region::Region, Rect};
     use dcpu32_user::allocator::Buffer;
 
-    write_record(fd, &wire::window_request(0, 0, operation, hwnd)).ok()?;
     let mut buffer = [0; wire::UPDATE_REGION_PAGE];
     let mut rects = Buffer::new();
     let mut expected = None;

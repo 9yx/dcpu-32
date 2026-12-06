@@ -10,6 +10,8 @@ use alloc::vec::Vec as DamageBuffer;
 pub(crate) mod atoms;
 #[cfg(feature = "graphics")]
 pub(crate) mod cursor;
+#[cfg(feature = "graphics")]
+pub(crate) mod scroll;
 pub(crate) mod settings {
     const SPEAKER_PIT_HZ: u32 = 1_193_182;
 
@@ -318,7 +320,7 @@ impl PmDamage {
         Self::from_rectangles(next.rectangles().iter().map(|rect| [rect.left, rect.top, rect.right, rect.bottom]))
     }
 
-    fn from_rectangles(mut rects: impl ExactSizeIterator<Item = [i32; 4]>) -> Result<Self, u32> {
+    pub(crate) fn from_rectangles(mut rects: impl ExactSizeIterator<Item = [i32; 4]>) -> Result<Self, u32> {
         let count = rects.len();
         Ok(match count {
             0 => Self::Empty,

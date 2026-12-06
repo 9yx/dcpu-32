@@ -53,6 +53,19 @@ pub const SWP_RESTORE: u32 = 0x1000;
 
 pub type WindowProc = extern "C" fn(&mut Thread<'_>, u32, u32, usize, usize) -> usize;
 
+/// Native WinScrollWindow arguments. Rectangles and the update region are optional.
+#[repr(C)]
+pub struct ScrollWindow {
+    pub window: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub area: *const super::RectL,
+    pub clip: *const super::RectL,
+    pub update_region: *const dcpu32_gpi::region::RegionHandle,
+    pub update_bounds: *mut super::RectL,
+    pub flags: u32,
+}
+
 pub const WM_SETWINDOWPARAMS: u32 = 0x000a;
 pub const WM_QUERYWINDOWPARAMS: u32 = 0x000b;
 pub const WPM_TEXT: u16 = 0x0001;

@@ -446,6 +446,39 @@ impl ChildLayers {
         removed
     }
 
+    pub(super) fn pm_scroll_backing(&self, window: u32, height: i32) -> dcpu32_gdi::Rect {
+        let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
+        let Some(surface) = self.surfaces.iter().flatten().find(|surface| surface.window == window && surface.pm)
+        else { return dcpu32_gdi::Rect::default(); };
+        let [left, top, right, bottom] = surface.bounds;
+        dcpu32_gdi::Rect::new(left, height.saturating_sub(bottom), right, height.saturating_sub(top))
+    }
+
+    /// Copy from a snapshot so overlapping strips always read the pre-scroll pixels.
+    pub(super) fn scroll_pm_surface(
+        &mut self, window: u32, height: i32, delta: dcpu32_gdi::Point, copied: &dcpu32_gdi::Region,
+    ) {
+        if copied.rectangles().is_empty() { return; }
+        let window = if window == 1 { PM_DESKTOP_SURFACE } else { window };
+        let Some(slot) = self.surfaces.iter().position(|entry| entry.is_some_and(|surface| surface.window == window && surface.pm))
+        else { return; };
+        let surface = self.surfaces[slot].unwrap();
+        let (pixels, scratch) = self.pixels[slot].split_at_mut(HGC_FRAME_BYTES);
+        scratch[..surface.len()].copy_from_slice(&pixels[..surface.len()]);
+        let [left, top, _, _] = surface.bounds;
+        let row = |y: i32| (height - 1 - y - top) as usize * surface.stride();
+        for rect in copied.rectangles() {
+            for y in rect.top..rect.bottom {
+                let source = &scratch[row(y - delta.y)..];
+                let target = &mut pixels[row(y)..];
+                for x in rect.left..rect.right {
+                    let light = bit_is_set(source, (x - delta.x - left) as usize);
+                    write_bit(target, (x - left) as usize, light);
+                }
+            }
+        }
+    }
+
     pub(super) fn reset_process(&mut self, owner: u32) {
         #[cfg(test)]
         if self.upload.as_ref().is_some_and(|upload| upload.owner == owner) {

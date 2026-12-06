@@ -405,6 +405,14 @@ pub extern "C" fn WININVALIDATERECT(thread: &Thread<'_>, hwnd: u32, rect: Option
     unsafe { (DCPU32_PMWIN_QUEUE.invalidate_rect)(thread, hwnd, rect, children) }
 }
 
+/// # Safety
+/// Non-null argument pointers must reference live native objects, with writable update bounds.
+#[link_section = ".text.os2.153"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSCROLLWINDOW(thread: &mut Thread<'_>, request: &dcpu32_win_user::pmwin::ScrollWindow) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.scroll_window)(thread, request) }
+}
+
 #[link_section = ".text.os2.48"]
 #[no_mangle]
 pub extern "C" fn WININVALIDATEREGION(

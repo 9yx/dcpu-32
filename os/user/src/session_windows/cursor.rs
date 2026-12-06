@@ -27,6 +27,13 @@ impl Cursor {
     pub fn shape(&self) -> Option<CursorShape> { self.shape.map(|(_, shape)| shape) }
     pub fn level(&self) -> u32 { self.level }
 
+    pub fn translate(&mut self, window: u32, [dx, dy]: [i32; 2]) {
+        if let Some((_, shape)) = self.shape.as_mut().filter(|(_, shape)| shape.window == window) {
+            shape.bounds[0] = shape.bounds[0].saturating_add(dx);
+            shape.bounds[1] = shape.bounds[1].saturating_add(dy);
+        }
+    }
+
     pub fn create(&mut self, queue: u32, mut shape: CursorShape, border: [i32; 2], now: u64) -> Result<(), u32> {
         if shape.flags & !(HALFTONE | FRAME | FLASH | SET_POSITION) != 0 { return Err(EINVAL); }
         if shape.flags & SET_POSITION != 0 {

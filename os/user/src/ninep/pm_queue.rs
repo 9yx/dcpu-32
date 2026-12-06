@@ -117,6 +117,11 @@ pub const REPLY_FRAME_RECT: u32 = 105;
 pub const QUERY_ACTIVE_WINDOW: u32 = 106;
 pub const BEGIN_ACTIVATION: u32 = 107;
 pub const APPLY_FRAME_FOCUS: u32 = 108;
+pub const SCROLL_WINDOW: u32 = 109;
+pub const SCROLL_PAINT_SCOPE: u32 = 110;
+pub const SCROLL_WINDOW_BYTES: usize = 56;
+pub const SW_SCROLLCHILDREN: u32 = 1;
+pub const SW_INVALIDATERGN: u32 = 2;
 pub const FRAME_FOCUS_ACTIVATE: u32 = 1;
 pub const FRAME_FOCUS_RAISE: u32 = 2;
 /// Build 4.99 skips default focus processing for these two flag bits.
@@ -184,6 +189,21 @@ pub const MESSAGE_BYTES: usize = 28;
 pub const SEND_BYTES: usize = 20;
 pub const SEND_RESULT_BYTES: usize = 8;
 pub const HWND_OBJECT: u32 = 2;
+
+pub fn scroll_window(
+    window: u32, delta: [i32; 2], area: Option<[i32; 4]>, clip: Option<[i32; 4]>, flags: u32,
+) -> [u8; SCROLL_WINDOW_BYTES] {
+    let mut record = [0; SCROLL_WINDOW_BYTES];
+    let present = u32::from(area.is_some()) | (u32::from(clip.is_some()) << 1);
+    let words = [flags, SCROLL_WINDOW, window, present, delta[0] as u32, delta[1] as u32];
+    for (field, word) in record.as_chunks_mut::<4>().0.iter_mut().zip(
+        words.into_iter().chain(area.unwrap_or_default().map(|edge| edge as u32))
+            .chain(clip.unwrap_or_default().map(|edge| edge as u32)),
+    ) {
+        *field = word.to_le_bytes();
+    }
+    record
+}
 pub const WM_TIMER: u16 = 0x0024;
 pub const WM_PAINT: u16 = 0x0023;
 const QS_TIMER: u32 = 0x0008;
@@ -911,6 +931,13 @@ impl Queues {
     pub fn set_paint_scope(
         &mut self, handle: u32, scope: Option<RecordUpload<4>>, targets: impl Iterator<Item = u32>,
     ) {
+        self.save_paint_scope(handle, scope, targets);
+        self.set_window_reply(handle, WindowReply::SyncPaintScope);
+    }
+
+    pub fn save_paint_scope(
+        &mut self, handle: u32, scope: Option<RecordUpload<4>>, targets: impl Iterator<Item = u32>,
+    ) {
         let slot = self.index(handle).unwrap();
         self.paint_scopes[slot] = scope.map(|scope| {
             let mut count = 0usize;
@@ -922,7 +949,6 @@ impl Queues {
             scope.storage.zero(4 + count * 4, WINDOW_SCOPE_BYTES);
             scope
         });
-        self.set_window_reply(handle, WindowReply::SyncPaintScope);
     }
 
     pub fn read_paint_scope(&mut self, handle: u32, output: &mut [u8]) -> Result<usize, u32> {

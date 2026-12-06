@@ -363,6 +363,7 @@ pub struct QueueApi {
     pub query_window_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
     pub invalidate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     pub invalidate_region: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32,
+    pub scroll_window: unsafe extern "C" fn(&mut Thread<'_>, &ScrollWindow) -> i16,
     pub validate_rect: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32,
     pub validate_region: extern "C" fn(&Thread<'_>, u32, Option<&dcpu32_gpi::region::RegionHandle>, u32) -> u32,
     pub query_update_rect: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
