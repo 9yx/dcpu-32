@@ -48,6 +48,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs admin -i[source] [-r release] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
 
+`sccs admin [-a login] [-e login] [-f flag] [-d flag] [-t[description]] history...` updates v4 metadata while preserving the revisions. Logins and numeric group IDs can be prefixed with `!` to deny edits. Bare `-t` removes the description. Supported flags are `b`, `c`, `d`, `f`, `j`, `l`, `m`, `q`, `t` and `v`. Use `-dl1,2` to unlock specific releases or `-dla` to clear the lock list.
+
 `sccs delta [-nps] [-g list] [-m list] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set. `-p` prints the normal line-by-line diff. Use `-sp` to print the diff without the activity summary. `-g list` stores the SIDs to ignore when retrieving the new revision.
 
 `admin -fv[program] -m list` enables modification requests when creating a history. `delta -m list` records them on a new delta. A configured validator receives the working filename, module type from `admin -fttype`, and the request numbers before the history is published.

@@ -987,6 +987,55 @@ $ exit 0
 console: stopped
 """
 
+sccs_admin_metadata_script = br"""set -e
+cd /tmp
+echo '%M% %Q% %Y% %I%' > initial
+echo 'original description' > description
+/bin/sccs admin -iinitial -aother -tdescription s.demo
+test "$(/bin/sccs prs -d:UN: s.demo)" = other
+test "$(/bin/sccs prs -d:FD: s.demo)" = 'original description'
+author=$(/bin/sccs prs -d:P: s.demo)
+if /bin/sccs edit -s s.demo 2>/dev/null; then exit 70; fi
+echo 'updated description' > description
+/bin/sccs admin -e other -a "$author" -fmexample -fqtag -ftsource -tdescription s.demo
+test "$(/bin/sccs prs -d:UN: s.demo)" = "$author"
+test "$(/bin/sccs prs -d:FD: s.demo)" = 'updated description'
+test "$(/bin/sccs get -sp s.demo)" = 'example tag source 1.1'
+/bin/sccs edit -s s.demo
+echo 'second %I%' > demo
+/bin/sccs delta -sysecond s.demo
+/bin/sccs admin -a "!$author" -fd1.1 -fl1,2,3 -t s.demo
+test "$(/bin/sccs prs -d:FD: s.demo)" = none
+test "$(/bin/sccs get -sp s.demo)" = 'example tag source 1.1'
+test "$(/bin/sccs get -sp -r1.2 s.demo)" = 'second 1.2'
+if /bin/sccs edit -s s.demo 2>/dev/null; then exit 71; fi
+/bin/sccs admin -e "!$author" s.demo
+if /bin/sccs edit -s s.demo 2>/dev/null; then exit 72; fi
+/bin/sccs admin -dl1 -dl3 s.demo
+test "$(/bin/sccs prs -d:LK: s.demo)" = 2
+/bin/sccs edit -s s.demo
+/bin/sccs unget -s s.demo
+/bin/sccs admin -dd -dm -dq -dt -dla s.demo
+test "$(/bin/sccs get -sp s.demo)" = 'second 1.2'
+test "$(/bin/sccs get -sp -r1.1 s.demo)" = 'demo   1.1'
+/bin/cp s.demo saved
+/bin/printf '%s' broken > description
+if /bin/sccs admin -a other -tdescription s.demo 2>/dev/null; then exit 73; fi
+/bin/cmp saved s.demo
+test ! -e z.demo
+/bin/touch z.demo
+if /bin/sccs admin -a other s.demo 2>/dev/null; then exit 74; fi
+/bin/cmp saved s.demo
+test -f z.demo
+/bin/sccs admin -h s.demo
+echo sccs-admin-metadata-ok
+"""
+sccs_admin_metadata_expected = b"""$ /bin/sh /sccs-admin-metadata-checks
+sccs-admin-metadata-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_edit_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
@@ -1988,6 +2037,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-selection-checks", sccs_selection_script),
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
+            ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
@@ -2070,6 +2120,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-selection-checks\nexit 0\n", sccs_selection_expected),
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
+        (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),

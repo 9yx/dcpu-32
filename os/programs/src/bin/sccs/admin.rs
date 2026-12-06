@@ -6,19 +6,17 @@ use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 
 use dcpu32_user::{ENOENT, PATH_MAX, link, lstat, realpath, stat::Stat, unlink};
 
-use super::{edit, history::{self, initial_history, InitialDelta, MrPolicy}, mr, Layout, joined, pending, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
+use super::{edit, history::{self, initial_history, InitialDelta, MrPolicy, metadata::Changes}, mr, Layout, joined, pending, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
     create: bool,
     binary: bool,
-    branches: bool,
-    joint: bool,
     source: Option<&'a [u8]>,
     description: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
     release: Option<u32>,
-    policy: MrPolicy<'a>,
+    metadata: Changes<'a>,
     requests: Option<&'a [u8]>,
 }
 
@@ -33,9 +31,23 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
         return pending::visit(layout, &paths, |layout, path, _| validate(layout, path, mode == b"-z"));
     }
     let Some(options) = parse(&mut args) else { return usage(); };
+    if !options.create && options.source.is_none() {
+        let paths: Vec<_> = args.collect();
+        if paths.is_empty() || options.release.is_some() || options.requests.is_some()
+            || options.comment.is_some() || options.binary
+        {
+            return usage();
+        }
+        let description = match options.read_description() {
+            Ok(description) => description,
+            Err(message) => { diagnostic(NAME, b"", message); return 1; }
+        };
+        return pending::visit(layout, &paths, |layout, path, _| {
+            modify(layout, path, &options.metadata, description.as_deref())
+        });
+    }
     let Some(first) = args.next() else { return usage(); };
-    if (!options.create && options.source.is_none())
-        || (options.source.is_none() && options.release.is_some())
+    if (options.source.is_none() && options.release.is_some())
         || (options.source.is_some() && args.peek().is_some())
     {
         return usage();
@@ -96,19 +108,24 @@ fn parse<'a>(args: &mut Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<Opti
             match flag {
                 b'n' => options.create = true,
                 b'b' => options.binary = true,
-                b'f' => {
-                    let value = if rest.is_empty() { args.next() } else { Some(rest) };
-                    match value {
-                        Some(b"b") => options.branches = true,
-                        Some(b"j") => options.joint = true,
-                        Some([b'v', program @ ..]) => options.policy.validator = Some(program),
-                        Some([b't', kind @ ..]) => options.policy.kind = kind,
-                        _ => return None,
+                b'a' | b'e' | b'd' | b'f' => {
+                    let argument = if rest.is_empty() { args.next()? } else { rest };
+                    match flag {
+                        b'a' | b'e' => {
+                            let name = argument.strip_prefix(b"!").unwrap_or(argument);
+                            if name.is_empty() || argument.iter().any(|byte| {
+                                byte.is_ascii_whitespace() || byte.is_ascii_control()
+                            }) { return None; }
+                            let users = if flag == b'a' { &mut options.metadata.add_users }
+                                else { &mut options.metadata.remove_users };
+                            users.push(argument);
+                        }
+                        _ => options.metadata.flag(argument, flag == b'd')?,
                     }
                     break;
                 }
                 b'i' => { options.source = Some(if rest.is_empty() { b"-" } else { rest }); break; }
-                b't' if !rest.is_empty() => { options.description = Some(rest); break; }
+                b't' => { options.description = Some(rest); break; }
                 b'y' => { options.comment = Some(rest); break; }
                 b'r' | b'm' => {
                     let argument = if rest.is_empty() { args.next() } else { Some(rest) };
@@ -129,8 +146,28 @@ fn parse<'a>(args: &mut Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<Opti
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-f flag] [-m list] [-tdescription] [-ycomment] history... | sccs admin {-h|-z} history...");
+    diagnostic(NAME, b"", b"usage: sccs admin [-i[source] [-r release] | -n] [-a login] [-e login] [-f flag] [-d flag] [-t[description]] history... | sccs admin {-h|-z} history...");
     2
+}
+
+fn modify(layout: Layout<'_>, path: &[u8], changes: &Changes<'_>, description: Option<&[u8]>) -> Result<(), Error> {
+    if changes.is_empty() && description.is_none() { return validate(layout, path, false); }
+    let (path, _, _) = layout.paths(path)?;
+    edit::locked(&path, || {
+        let (original, archive) = snapshot(&path)?;
+        let updated = changes.apply(&archive, description)?;
+        if updated == archive { return Ok(()); }
+        publish_file(&path, &updated, Some(original), original.st_mode & 0o777)
+    })
+}
+
+impl Options<'_> {
+    fn read_description(&self) -> Result<Option<Vec<u8>>, Error> {
+        self.description.map(|path| {
+            if path.is_empty() { return Ok(Vec::new()); }
+            input(path, read_file).map_err(|_| b"cannot read SCCS description".as_slice())
+        }).transpose()
+    }
 }
 
 fn validate(layout: Layout<'_>, path: &[u8], repair: bool) -> Result<(), Error> {
@@ -166,8 +203,7 @@ impl Create {
     fn prepare(start: &Startup<'_>, options: &Options<'_>) -> Result<Self, Error> {
         let source = options.source.map(|path| input(path, read_file)).transpose()
             .map_err(|_| b"cannot read initial source".as_slice())?.unwrap_or_default();
-        let description = options.description.map(|path| input(path, read_file)).transpose()
-            .map_err(|_| b"cannot read SCCS description".as_slice())?.unwrap_or_default();
+        let description = options.read_description()?.unwrap_or_default();
 
         let timestamp = edit::timestamp(start)?;
         let author = edit::identity()?;
@@ -193,13 +229,16 @@ impl Create {
     fn archive(
         &self, start: &Startup<'_>, options: &Options<'_>, working: &[u8], source: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        let requests = mr::validate(start, working, options.policy, options.requests)?;
-        initial_history(InitialDelta {
+        let policy = MrPolicy {
+            validator: options.metadata.value(b'v'), kind: options.metadata.value(b't').unwrap_or_default(),
+        };
+        let requests = mr::validate(start, working, policy, options.requests)?;
+        let archive = initial_history(InitialDelta {
             sid: self.sid.as_bytes(), timestamp: &self.timestamp, author: &self.author, comment: &self.comment,
             description: &self.description, source, binary: options.binary,
-            branches: options.branches, joint: options.joint,
-            policy: options.policy, requests: &requests,
-        })
+            requests: &requests,
+        })?;
+        if options.metadata.is_empty() { Ok(archive) } else { options.metadata.apply(&archive, None) }
     }
 
     fn install(&self, start: &Startup<'_>, layout: Layout<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {

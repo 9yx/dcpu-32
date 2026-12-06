@@ -2,6 +2,9 @@
 use alloc::{collections::{BTreeMap, BTreeSet}, format, vec::Vec};
 use core::ops::Range;
 
+#[path = "history/metadata.rs"]
+pub(super) mod metadata;
+
 #[path = "report.rs"]
 pub(super) mod report;
 
@@ -75,9 +78,6 @@ pub(super) struct InitialDelta<'a> {
     pub description: &'a [u8],
     pub source: &'a [u8],
     pub binary: bool,
-    pub branches: bool,
-    pub joint: bool,
-    pub policy: MrPolicy<'a>,
     pub requests: &'a [Vec<u8>],
 }
 
@@ -87,14 +87,13 @@ pub(super) struct MrPolicy<'a> {
     pub kind: &'a [u8],
 }
 
+fn valid_description(text: &[u8]) -> bool {
+    !text.contains(&0) && (text.is_empty() || text.ends_with(b"\n"))
+        && !text.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"\x01"))
+}
+
 pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, DecodeError> {
-    let has_control_record = |bytes: &[u8]| {
-        bytes.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"\x01"))
-    };
-    if delta.comment.contains(&0) || delta.description.contains(&0)
-        || has_control_record(delta.description)
-        || (!delta.description.is_empty() && !delta.description.ends_with(b"\n"))
-    {
+    if delta.comment.contains(&0) || !valid_description(delta.description) {
         return Err(b"invalid SCCS comment or description");
     }
 
@@ -122,19 +121,7 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
         }
     }
     archive.extend_from_slice(b"\x01e\n\x01u\n\x01U\n");
-    if delta.branches { archive.extend_from_slice(b"\x01f b\n"); }
     archive.extend_from_slice(if encoded { b"\x01f e 1\n" } else { b"\x01f e 0\n" });
-    if delta.joint { archive.extend_from_slice(b"\x01f j\n"); }
-    if !delta.policy.kind.is_empty() {
-        archive.extend_from_slice(b"\x01f t ");
-        archive.extend_from_slice(delta.policy.kind);
-        archive.push(b'\n');
-    }
-    if let Some(validator) = delta.policy.validator {
-        archive.extend_from_slice(b"\x01f v ");
-        archive.extend_from_slice(validator);
-        archive.push(b'\n');
-    }
     archive.extend_from_slice(b"\x01t\n");
     archive.extend_from_slice(delta.description);
     archive.extend_from_slice(b"\x01T\n\x01I 1\n");
