@@ -1693,6 +1693,32 @@ pub(super) extern "C" fn query_queue_status(thread: &Thread<'_>, desktop: u32) -
     queue_reply(fd, &request).unwrap_or_default()
 }
 
+pub(super) extern "C" fn query_cp(thread: &Thread<'_>, queue: u32) -> u32 {
+    let request = wire::window_request(0, 0, wire::QUERY_QUEUE_CODE_PAGE, queue);
+    match window_query(thread, &request) {
+        Some(reply) => u32::from_le_bytes(reply),
+        None => super::code_page::error(thread, 0x1002),
+    }
+}
+
+pub(super) extern "C" fn set_cp(thread: &Thread<'_>, queue: u32, page: u32) -> u32 {
+    let request = wire::window_relation(wire::SET_QUEUE_CODE_PAGE, queue, page);
+    let result = if let Some((_, fd)) = queue_descriptor(thread) {
+        write_record(fd, &request)
+    } else {
+        open(wire::PATH, O_RDWR | O_CLOEXEC).and_then(|fd| {
+            let result = write_record(fd, &request);
+            let _ = close(fd);
+            result
+        })
+    };
+    match result {
+        Ok(()) => 1,
+        Err(dcpu32_user::ENOENT) => super::code_page::error(thread, 0x100a),
+        Err(_) => super::code_page::error(thread, 0x1002),
+    }
+}
+
 pub(super) extern "C" fn set_pointer_pos(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {
     let request = wire::window_request(x as u16, y as u16, wire::SET_POINTER_POS, session_window(desktop));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()

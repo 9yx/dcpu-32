@@ -218,6 +218,10 @@ WinGetPhysKeyState はグラフィックスサービスを介してスキャン�
 
 WinGetKeyState はキュー内のテーブルから仮想キーを読み取る。WinSetKeyboardStateTable は 256 バイトのテーブル全体をアプリケーションとサービスの間でコピーする。ハードウェアメッセージを受信すると論理キーとボタンが更新される。ハードウェア状態は WinGetPhysKeyState を介して独立して利用可能である。
 
+WinQueryProcessCP はゲスト PM プロセスの既定コードページである IBM 437 を返します。WinSetCp と WinQueryCp は 9P 経由でグラフィックスサービスのキューの状態を操作します。各キューの初期値は 437 で、437、850、1004 を個別に選択できます。WinQueryCpList には変換専用のコードページも含まれます。WinCpTranslateChar と WinCpTranslateString は変換先のページにない文字をバイト `0xff` に置き換えます。
+
+グラフィックスサービスはハードウェア由来の WM_CHAR の文字バイトをキューのコードページに変換します。WinCompareStrings は国別の照合順序を使い、WinUpper と WinUpperChar は対応する大文字変換を行います。国コード 0 は米国のプロファイルを選択します。コードページ 500 と 1004 では、共通の文字に CP850 の照合ウェイトを使います。WinNextChar と WinPrevChar は対応する 1 バイト文字列の末尾と先頭をそれぞれ越えずに移動します。
+
 WinRegisterWindowDestroy はウィンドウの登録カウンタを変更する。カウンタが正の間、WinDestroyWindow は WM_DESTROY の前にデスクトップウィンドウに同期的に WM_OTHERWINDOWDESTROYED を配信する。メッセージは破棄されるウィンドウの HWND を運ぶ。
 
 WinBroadcastMsg は選択されたウィンドウに同期または遅延メッセージを送信する。グラフィックスサービスは配信前に受信者リストを固定し、BMSG_POSTQUEUE モードは各アクティブキューに null HWND を持つメッセージをポストする。

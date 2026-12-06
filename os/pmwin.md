@@ -216,6 +216,10 @@ WinGetPhysKeyState reads the hardware state by scan code through the graphics se
 
 WinGetKeyState reads a virtual key from the queue table. WinSetKeyboardStateTable copies the entire 256-byte table between the application and the service. Receiving hardware messages updates the logical keys and buttons. The hardware state is available independently through WinGetPhysKeyState.
 
+WinQueryProcessCP returns the guest PM process default, IBM 437. WinSetCp and WinQueryCp use the queue state held by the graphical service through 9P. Each queue starts at 437 and can select 437, 850 or 1004 independently. WinQueryCpList also includes the pages available for conversion. WinCpTranslateChar and WinCpTranslateString preserve representable characters and substitute byte `0xff` for characters missing from the target page.
+
+The graphics service translates character bytes in hardware WM_CHAR messages into the queue code page. WinCompareStrings uses country-specific collation, and WinUpper and WinUpperChar use the corresponding case mappings. Country zero selects the US profile. Pages 500 and 1004 use the CP850 collation weights where the same characters exist. WinNextChar and WinPrevChar move through the supported single-byte strings and preserve the terminating and starting boundaries respectively.
+
 WinRegisterWindowDestroy changes the window's registration counter. While the counter is positive, WinDestroyWindow synchronously delivers WM_OTHERWINDOWDESTROYED to desktop windows before WM_DESTROY. The message carries the HWND of the window being destroyed.
 
 WinBroadcastMsg sends a synchronous or deferred message to selected windows. The graphics service fixes the recipient list before delivery, and the BMSG_POSTQUEUE mode posts a message with a null HWND to each active queue.

@@ -16,6 +16,7 @@ mod atoms;
 mod draw_text;
 mod hooks;
 mod clipboard;
+mod code_page;
 mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
@@ -200,6 +201,17 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     menu_proc: window::menu::procedure,
     list_box_proc: window::list_box::procedure,
     icon_text_proc: window::icon_text::procedure,
+    query_process_cp: code_page::query_process,
+    set_cp: window::set_cp,
+    query_cp: window::query_cp,
+    query_cp_list: code_page::query_list,
+    cp_translate_string: code_page::translate_string,
+    cp_translate_char: code_page::translate_char,
+    compare_strings: code_page::compare_strings,
+    upper: code_page::upper,
+    upper_char: code_page::upper_char,
+    next_char: code_page::next_char,
+    prev_char: code_page::prev_char,
 };
 
 fn device_rect(rect: RectL) -> Rect {

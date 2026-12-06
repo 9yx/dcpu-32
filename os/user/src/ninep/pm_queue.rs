@@ -145,6 +145,8 @@ pub const UPDATE_TRACK_RECT: u32 = 122;
 pub const END_TRACK_RECT: u32 = 123;
 pub const SHOW_TRACK_RECT: u32 = 124;
 pub const CREATE_HIT_TEST_WINDOW: u32 = 125;
+pub const QUERY_QUEUE_CODE_PAGE: u32 = 126;
+pub const SET_QUEUE_CODE_PAGE: u32 = 127;
 pub const CANCEL_TRACK_RECT_MESSAGE: u16 = 0x7ffe;
 pub const TRACK_RECT_HEADER_BYTES: usize = 20;
 pub const TRACK_RECT_UPDATE_BYTES: usize = 24;
@@ -418,7 +420,7 @@ impl Message {
     }
 }
 
-use crate::{EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC};
+use crate::{EAGAIN, EBADF, EBUSY, EINVAL, ENOENT, ENOSPC, EPERM};
 
 const QUEUES: usize = 24;
 const MESSAGES: usize = 256;
@@ -462,6 +464,7 @@ struct Queue {
     process: u32,
     thread: u32,
     capacity: usize,
+    code_page: u32,
     observed: u64,
     observed_time: Option<u64>,
     status_seen: QueueStatusSeen,
@@ -691,6 +694,7 @@ impl Queues {
         let slot = self.queues.iter_mut().find(|queue| queue.is_none()).ok_or(ENOSPC)?;
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
+            code_page: crate::encoding::pm::DEFAULT,
             observed_time: None, status_seen: QueueStatusSeen::default(),
             handle_pending: false, reply: None, selection: None, destroy_scope: 0, cursor_paint: None });
         self.last_handle = handle;
@@ -881,6 +885,27 @@ impl Queues {
         let info = [QUEUE_INFO_BYTES as u32, queue.process, queue.thread, queue.capacity as u32, 0];
         let index = self.index(receiver)?;
         self.queues[index].as_mut().unwrap().reply = Some(Reply::QueueInfo(info));
+        Ok(())
+    }
+
+    pub fn query_code_page(&mut self, receiver: u32, target: u32) -> Result<(), u32> {
+        self.query_process(receiver)?;
+        let target = if target == HMQ_CURRENT { receiver } else { target };
+        let queue = self.queues[self.index(target)?].filter(|queue| queue.thread != 0 && !queue.handle_pending)
+            .ok_or(EBADF)?;
+        self.set_reply(receiver, queue.code_page);
+        Ok(())
+    }
+
+    pub fn set_code_page(&mut self, receiver: u32, target: u32, page: u32) -> Result<(), u32> {
+        let owner = self.query_process(receiver)?;
+        let target = if target == HMQ_CURRENT { receiver } else { target };
+        let index = self.index(target)?;
+        let queue = self.queues[index].as_mut().filter(|queue| queue.thread != 0 && !queue.handle_pending)
+            .ok_or(EBADF)?;
+        if queue.process != owner { return Err(EPERM); }
+        if !matches!(page, 437 | 850 | 1004) { return Err(ENOENT); }
+        queue.code_page = page;
         Ok(())
     }
 
@@ -1164,11 +1189,19 @@ impl Queues {
         self.retain_messages(|record| record.source == QS_POSTMSG || keep(record.message.window));
     }
 
-    fn append_message(&mut self, handle: u32, source: u32, message: Message) -> Result<(), u32> {
+    fn append_message(&mut self, handle: u32, source: u32, mut message: Message) -> Result<(), u32> {
         let queue = self.queues[self.index(handle).map_err(|_| ENOENT)?].ok_or(ENOENT)?;
         if queue.thread == 0 || queue.handle_pending { return Err(ENOENT); }
         if self.messages[..self.len].iter().flatten().filter(|record| record.handle == handle).count() == queue.capacity {
             return Err(EAGAIN);
+        }
+        // Hardware WM_CHAR carries the keyboard byte in the low word of mp2.
+        use crate::encoding::pm::{CodePage, DEFAULT};
+        if source == QS_KEY && message.first & 1 != 0 && queue.code_page != DEFAULT {
+            if let (Some(keyboard), Some(destination)) = (CodePage::from_id(DEFAULT), CodePage::from_id(queue.code_page)) {
+                let byte = keyboard.translate(message.second as u8, destination);
+                message.second = (message.second & 0xffff_0000) | u32::from(byte);
+            }
         }
         let sequence = self.last_sequence.checked_add(1).ok_or(ENOSPC)?;
         self.messages[self.len] = Some(Queued { handle, source, sequence, message });

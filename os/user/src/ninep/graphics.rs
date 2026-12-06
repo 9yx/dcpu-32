@@ -2066,6 +2066,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.query_info(queue, window)?;
                     return Ok(record.len());
                 }
+                if operation == pm_queue::QUERY_QUEUE_CODE_PAGE && range == [0; 4] {
+                    self.pm_queues.query_code_page(queue, window)?;
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::SET_QUEUE_CODE_PAGE {
+                    self.pm_queues.set_code_page(queue, window, u32::from_le_bytes(range))?;
+                    return Ok(record.len());
+                }
                 if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
                     self.pm_queues.query_process(queue)?;
                     if window != 1 { return Err(EINVAL); }
@@ -6398,6 +6406,52 @@ mod tests {
         export.close(GraphicsNode::Printer);
         assert!(export.open_io(GraphicsNode::Printer, O_WRONLY, 8).is_ok());
         assert_eq!(export.write(opened, 0, b"reset"), Err(EPERM));
+    }
+
+    #[test]
+    fn pm_code_page_requests_keep_queue_state_and_process_ownership() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut bind = |pid, tid| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, pid).unwrap();
+            export.write(fd, 0, &pm_queue::bind(tid, 8)).unwrap();
+            let mut field = [0; 4];
+            export.read(fd, 0, &mut field).unwrap();
+            (fd, u32::from_le_bytes(field))
+        };
+        let (first, queue) = bind(40, 3);
+        let (other, _) = bind(50, 4);
+        let current = pm_queue::HMQ_CURRENT;
+        let set = |target, page| pm_queue::window_relation(pm_queue::SET_QUEUE_CODE_PAGE, target, page);
+        let query = |export: &mut GraphicsExport<'_, Probe<'_>>, fd, target| {
+            let request = pm_queue::window_relation(pm_queue::QUERY_QUEUE_CODE_PAGE, target, 0);
+            assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+            let mut field = [0; 4];
+            assert_eq!(export.read(fd, 0, &mut field), Ok(4));
+            u32::from_le_bytes(field)
+        };
+        assert_eq!(query(&mut export, first, current), 437);
+        assert_eq!(export.write(first, 0, &set(current, 850)), Ok(12));
+        assert_eq!(query(&mut export, first, current), 850);
+        assert_eq!(query(&mut export, other, current), 437);
+        assert_eq!(export.write(other, 0, &set(queue, 437)), Err(EPERM));
+        assert_eq!(export.write(first, 0, &set(current, 500)), Err(ENOENT));
+        assert_eq!(query(&mut export, first, queue), 850);
+        let char_message = pm_queue::Message {
+            id: u32::from(pm_queue::WM_CHAR), first: 1, second: 0x0010_009b,
+            ..pm_queue::Message::default()
+        };
+        export.post_pm_input_message(queue, char_message).unwrap();
+        let get = pm_queue::select(pm_queue::WM_CHAR, pm_queue::WM_CHAR, pm_queue::GET);
+        assert_eq!(export.write(first, 0, &get), Ok(get.len()));
+        let mut bytes = [0; pm_queue::MESSAGE_BYTES];
+        assert_eq!(export.read(first, 0, &mut bytes), Ok(bytes.len()));
+        assert_eq!(pm_queue::Message::from_bytes(bytes).second, 0x0010_00bd);
+        export.close(first);
+        assert_eq!(export.write(other, 0, &set(queue, 850)), Err(EBADF));
     }
 
     #[test]

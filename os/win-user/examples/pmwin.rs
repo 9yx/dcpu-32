@@ -1503,3 +1503,77 @@ pub extern "C" fn WINICONTEXTWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.icon_text_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.210"]
+#[no_mangle]
+pub extern "C" fn WINQUERYPROCESSCP() -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_process_cp)() }
+}
+
+#[link_section = ".text.os2.215"]
+#[no_mangle]
+pub extern "C" fn WINSETCP(thread: &Thread<'_>, queue: u32, page: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_cp)(thread, queue, page) }
+}
+
+#[link_section = ".text.os2.216"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCP(thread: &Thread<'_>, queue: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_cp)(thread, queue) }
+}
+
+#[link_section = ".text.os2.217"]
+#[no_mangle]
+pub unsafe extern "C" fn WINQUERYCPLIST(thread: &Thread<'_>, anchor: u32, capacity: u32, output: *mut u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_cp_list)(thread, anchor, capacity, output) }
+}
+
+#[link_section = ".text.os2.218"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCPTRANSLATESTRING(
+    thread: &Thread<'_>, anchor: u32, from: u32, source: *const u8, to: u32, capacity: u32, output: *mut u8,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.cp_translate_string)(thread, anchor, from, source, to, capacity, output) }
+}
+
+#[link_section = ".text.os2.219"]
+#[no_mangle]
+pub extern "C" fn WINCPTRANSLATECHAR(thread: &Thread<'_>, anchor: u32, from: u32, byte: u8, to: u32) -> u8 {
+    unsafe { (DCPU32_PMWIN_QUEUE.cp_translate_char)(thread, anchor, from, byte, to) }
+}
+
+#[link_section = ".text.os2.220"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCOMPARESTRINGS(
+    thread: &Thread<'_>, anchor: u32, page: u32, country: u32, left: *const u8, right: *const u8, reserved: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.compare_strings)(thread, anchor, page, country, left, right, reserved) }
+}
+
+#[link_section = ".text.os2.221"]
+#[no_mangle]
+pub unsafe extern "C" fn WINUPPER(thread: &Thread<'_>, anchor: u32, page: u32, country: u32, text: *mut u8) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.upper)(thread, anchor, page, country, text) }
+}
+
+#[link_section = ".text.os2.222"]
+#[no_mangle]
+pub extern "C" fn WINUPPERCHAR(thread: &Thread<'_>, anchor: u32, page: u32, country: u32, byte: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.upper_char)(thread, anchor, page, country, byte) }
+}
+
+#[link_section = ".text.os2.223"]
+#[no_mangle]
+pub unsafe extern "C" fn WINNEXTCHAR(
+    thread: &Thread<'_>, anchor: u32, page: u32, country: u32, current: *const u8,
+) -> *const u8 {
+    unsafe { (DCPU32_PMWIN_QUEUE.next_char)(thread, anchor, page, country, current) }
+}
+
+#[link_section = ".text.os2.224"]
+#[no_mangle]
+pub unsafe extern "C" fn WINPREVCHAR(
+    thread: &Thread<'_>, anchor: u32, page: u32, country: u32, start: *const u8, current: *const u8,
+) -> *const u8 {
+    unsafe { (DCPU32_PMWIN_QUEUE.prev_char)(thread, anchor, page, country, start, current) }
+}

@@ -3,9 +3,9 @@
 
 const UNDEFINED: u16 = 0xffff;
 
-pub(in crate::encoding) struct SingleByte {
-    upper: [u16; 128],
-    sorted: [u8; 128],
+pub(in crate::encoding) struct SingleByte<const N: usize = 128> {
+    scalars: [u16; N],
+    sorted: [u8; N],
 }
 
 impl SingleByte {
@@ -24,28 +24,32 @@ impl SingleByte {
         }
         Self::new(upper)
     }
+}
 
-    const fn new(upper: [u16; 128]) -> Self {
+impl<const N: usize> SingleByte<N> {
+    const FIRST: usize = 256 - N;
+
+    pub(in crate::encoding) const fn new(scalars: [u16; N]) -> Self {
         // Sort offsets at compile time so encoding never scans the full table.
-        let mut sorted = [0; 128];
+        let mut sorted = [0; N];
         let mut index = 1;
         while index < sorted.len() {
             let mut slot = index;
-            while slot > 0 && upper[sorted[slot - 1] as usize] > upper[index] {
+            while slot > 0 && scalars[sorted[slot - 1] as usize] > scalars[index] {
                 sorted[slot] = sorted[slot - 1];
                 slot -= 1;
             }
             sorted[slot] = index as u8;
             index += 1;
         }
-        Self { upper, sorted }
+        Self { scalars, sorted }
     }
 
     pub(in crate::encoding) fn decode(&self, byte: u8) -> Option<char> {
-        if byte.is_ascii() {
+        if usize::from(byte) < Self::FIRST {
             return Some(char::from(byte));
         }
-        let scalar = self.upper[(byte - 0x80) as usize];
+        let scalar = self.scalars[usize::from(byte) - Self::FIRST];
         if scalar == UNDEFINED {
             return None;
         }
@@ -53,15 +57,15 @@ impl SingleByte {
     }
 
     pub(in crate::encoding) fn encode(&self, ch: char) -> Option<u8> {
-        if ch.is_ascii() {
+        if (ch as usize) < Self::FIRST {
             return Some(ch as u8);
         }
         let scalar = u16::try_from(u32::from(ch)).ok()?;
         if scalar == UNDEFINED {
             return None;
         }
-        let index = self.sorted.binary_search_by_key(&scalar, |&offset| self.upper[offset as usize]).ok()?;
-        Some(0x80 + self.sorted[index])
+        let index = self.sorted.binary_search_by_key(&scalar, |&offset| self.scalars[offset as usize]).ok()?;
+        Some((Self::FIRST + usize::from(self.sorted[index])) as u8)
     }
 }
 

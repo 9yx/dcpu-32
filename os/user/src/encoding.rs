@@ -5,6 +5,7 @@ use conversion::single_byte::{SingleByte, CP866, ISO_8859_5, ISO_8859_15, KOI8_R
 
 pub mod conversion;
 pub mod case;
+pub mod pm;
 pub(crate) mod multibyte;
 
 pub(crate) fn encode_wide(value: i32) -> Option<u8> {

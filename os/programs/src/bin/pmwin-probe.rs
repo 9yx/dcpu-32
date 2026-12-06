@@ -866,6 +866,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     PARENT_WINDOW.store(parent, Relaxed);
     let mut position = WindowPos::default();
     check_detailed_error(&entry, &thread, anchor, query_window_pos)?;
+    check_code_pages(&entry, &thread, queue)?;
+    check_country_strings(&entry, &thread)?;
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 1);
     expect!((position.x, position.y, position.width, position.height) == (-2, 8, 30, 20));
     expect!(position.flags == 0x1017 && position.window == hwnd && position.reserved == [0; 2]);
@@ -5474,6 +5476,92 @@ fn check_visibility_lock(
     let released = lock(thread, HWND_DESKTOP, 0) == 1;
     let joined = dcpu32_user::pthread::thread_join(waiter);
     if !(owner_moved && waiting && partial && still_waiting && released) || joined != Ok(0) {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_code_pages(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, queue: u32,
+) -> Result<(), u32> {
+    let process: extern "C" fn() -> u32 =
+        unsafe { core::mem::transmute(entry(210, b"WINQUERYPROCESSCP")?) };
+    let set: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(215, b"WINSETCP")?) };
+    let query: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(216, b"WINQUERYCP")?) };
+    let list: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut u32) -> u32 =
+        unsafe { core::mem::transmute(entry(217, b"WINQUERYCPLIST")?) };
+    let translate: unsafe extern "C" fn(&Thread<'_>, u32, u32, *const u8, u32, u32, *mut u8) -> u32 =
+        unsafe { core::mem::transmute(entry(218, b"WINCPTRANSLATESTRING")?) };
+    let translate_char: extern "C" fn(&Thread<'_>, u32, u32, u8, u32) -> u8 =
+        unsafe { core::mem::transmute(entry(219, b"WINCPTRANSLATECHAR")?) };
+    let anchor = thread.anchor();
+    let mut pages = [0; 3];
+    if process() != 437 || query(thread, queue) != 437
+        || set(thread, queue, 850) != 1
+        || query(thread, dcpu32_win_user::pmwin::HMQ_CURRENT) != 850 || process() != 437
+        || set(thread, queue, 500) != 0 || thread.take_last_error() != 0x0008_100a
+        || query(thread, queue) != 850 || set(thread, queue, 437) != 1
+        || unsafe { list(thread, anchor, 2, pages.as_mut_ptr()) } != 7 || pages != [437, 850, 0]
+        || translate_char(thread, anchor, 437, 0x9b, 850) != 0xbd
+        || translate_char(thread, anchor, 437, b'A', 500) != 0xc1
+        || translate_char(thread, anchor, 0, b'A', 500) != 0
+        || thread.take_last_error() != 0x0008_101d
+    {
+        return Err(line!());
+    }
+    let source = [0x9b, 0xe0, 0];
+    let mut output = [0xab; 4];
+    if unsafe { translate(thread, anchor, 437, source.as_ptr(), 850, 2, output.as_mut_ptr()) } != 0
+        || thread.take_last_error() != 0x0008_1003 || output != [0xab; 4]
+        || unsafe { translate(thread, anchor, 437, source.as_ptr(), 850, 3, output.as_mut_ptr()) } != 1
+        || output != [0xbd, 0xff, 0, 0xab]
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+fn check_country_strings(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    let compare: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8, *const u8, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(220, b"WINCOMPARESTRINGS")?) };
+    let upper: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *mut u8) -> u32 =
+        unsafe { core::mem::transmute(entry(221, b"WINUPPER")?) };
+    let upper_char: extern "C" fn(&Thread<'_>, u32, u32, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(222, b"WINUPPERCHAR")?) };
+    let next: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8) -> *const u8 =
+        unsafe { core::mem::transmute(entry(223, b"WINNEXTCHAR")?) };
+    let prev: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8, *const u8) -> *const u8 =
+        unsafe { core::mem::transmute(entry(224, b"WINPREVCHAR")?) };
+    let anchor = thread.anchor();
+    let e = b"e\0".as_ptr();
+    let acute = b"\x82\0".as_ptr();
+    let umlaut = b"\x84\0".as_ptr();
+    let z = b"Z\0".as_ptr();
+    let mut text = [b'e', 0x82, 0, b'e'];
+    let start = b"E\x90\0x".as_ptr();
+    let second = start.wrapping_add(1);
+    let nul = start.wrapping_add(2);
+    let beyond = start.wrapping_add(3);
+    if unsafe { compare(thread, anchor, 0, 0, e, acute, 0) } != 1
+        || unsafe { compare(thread, anchor, 850, 1, umlaut, z, 0) } != 2
+        || unsafe { compare(thread, anchor, 850, 46, umlaut, z, 0) } != 3
+        || unsafe { compare(thread, anchor, 850, u32::MAX, e, acute, 0) } != 0
+        || thread.take_last_error() != 0x0008_1003
+        || upper_char(thread, anchor, 850, 46, 0x82) != 0x90
+        || unsafe { upper(thread, anchor, 0, 0, text.as_mut_ptr()) } != 2
+        || text != [b'E', b'E', 0, b'e']
+        || unsafe { next(thread, anchor, 0, 0, start) } != second
+        || unsafe { next(thread, anchor, 0, 0, second) } != nul
+        || unsafe { next(thread, anchor, 0, 0, nul) } != nul
+        || unsafe { prev(thread, anchor, 850, 0, start, nul) } != second
+        || unsafe { prev(thread, anchor, 850, 0, start, start) } != start
+        || !unsafe { prev(thread, anchor, 850, 0, start, beyond) }.is_null()
+        || thread.take_last_error() != 0x0008_165a
+    {
         return Err(line!());
     }
     Ok(())
