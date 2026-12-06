@@ -1180,6 +1180,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_dialog_construction(&entry, test, &mut thread, hab)?;
+    check_static_controls(&entry, test, &mut thread, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
@@ -1292,6 +1293,51 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
         return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_static_controls(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    owner: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Point};
+    use dcpu32_win_user::pmwin::{DT_CENTER, DT_ERASERECT, DT_VCENTER};
+
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let procedure: WindowProc = unsafe { core::mem::transmute(entry(181, b"WINSTATICWNDPROC")?) };
+    let mut windows = [0; 3];
+    for (index, style) in [1 | DT_CENTER | DT_VCENTER | DT_ERASERECT, 2, 6].into_iter().enumerate() {
+        let window = unsafe { (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id: 45 + index as u32, behind: HWND_TOP,
+            owner, height: 20, width: 40, y: 80, x: 90 + index as i32 * 45,
+            style: 0x8000_0000 | style, text: c"~I".as_ptr().cast(),
+            class: 0xffff_0005usize as *const u8, parent: HWND_DESKTOP,
+        }) };
+        if window == 0 || update(thread, window) != 1 { return Err(line!()); }
+        let hit = procedure(thread, window, 0x000c, 0, 0);
+        if hit != if index == 0 { 0 } else { usize::MAX } { return Err(line!()); }
+        windows[index] = window;
+    }
+
+    let mut slot = cached_ps_storage();
+    let screen = get(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    let samples = [(109, 89), (91, 89), (139, 93), (155, 93), (181, 85), (182, 85)]
+        .map(|(x, y)| ps.pel_at(Point::new(x, y)));
+    if screen.is_null() || release(screen, Some(&mut slot)) != 1 { return Err(line!()); }
+    let [Ok(letter), Ok(text_bg), Ok(caption_gap), Ok(frame), Ok(light), Ok(dark)] = samples
+        else { return Err(line!()); };
+    if letter == text_bg || caption_gap == frame || light == dark { return Err(line!()); }
+    for window in windows {
+        if destroy(thread, window) != 1 { return Err(line!()); }
     }
     Ok(())
 }

@@ -1,10 +1,10 @@
 use core::{ffi::CStr, ptr, slice};
 
 use dcpu32_win_user::{pmwin::{
-    dialog_point, ButtonControlData, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
+    dialog_point, ButtonControlData, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
     Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
     QW_NEXT, QW_OWNER, QW_PARENT, QW_TOP, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_INITDLG,
-    WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_QUIT, WM_SETWINDOWPARAMS,
+    WM_MATCHMNEMONIC, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_QUIT, WM_SETWINDOWPARAMS,
     WM_SUBSTITUTESTRING, WS_TABSTOP,
 }, Point};
 
@@ -16,8 +16,6 @@ use super::{
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
-
-pub(super) const STATIC_CLASS: ClassInfo = ClassInfo { proc: Some(static_proc), style: 0, window_data: 0 };
 
 const KC_CHAR: usize = 0x0001;
 const KC_VIRTUALKEY: usize = 0x0002;
@@ -390,7 +388,7 @@ fn item_text(thread: &mut Thread<'_>, dialog: u32, source: &[u8]) -> Option<dcpu
     Some(output)
 }
 
-pub(in crate::pmwin_abi) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(super) fn control_text(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
         WM_CREATE => {
             let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
@@ -398,12 +396,6 @@ pub(in crate::pmwin_abi) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd
                 else { unsafe { CStr::from_ptr(create.text.cast()) }.to_bytes() };
             usize::from(!store_title(hwnd, text))
         }
-        WM_PAINT => frame::paint_control(thread, hwnd, Some(hwnd), false, false),
-        WM_QUERYDLGCODE => DLGC_STATIC,
-        WM_MATCHMNEMONIC => super::with_title(hwnd, |text| {
-            usize::from(super::super::draw_text::mnemonic_matches(text, first as u16))
-        }).unwrap_or(0),
-        WM_CHAR => forward_character(thread, hwnd, first, second),
         WM_SETWINDOWPARAMS | WM_QUERYWINDOWPARAMS => {
             let Some(params) = (unsafe { (first as *mut WindowParams).as_mut() }) else { return 0; };
             usize::from(frame::control_text_params(thread, hwnd, message, params).unwrap_or(false))

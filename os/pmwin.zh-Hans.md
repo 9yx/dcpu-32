@@ -118,6 +118,8 @@ HK_HELP 按后注册者优先的顺序调用当前消息队列的帮助钩子，
 
 标准按钮过程（WinButtonWndProc）处理 BM_CLICK、选中和高亮状态、默认按钮标志以及单选按钮组的选择。普通按钮将命令、系统命令或帮助消息投递给所有者。复选框和单选按钮同步发送 WM_CONTROL。消息框使用同一个过程。 用户定义按钮通过 BN_PAINT 将临时呈现空间及当前和上一次绘制标志传给本地所有者。 直接创建按钮或从对话框模板加载时，BTNCDATA 指定初始选中和高亮状态。选中的单选按钮参与 Tab 键导航。 普通按钮可显示来自原生 BTNCDATA 句柄或已加载对话框中 #id 资源的位图或图标。BS_TEXT 将文字放在图像下方。 BS_AUTOSIZE 自动设置创建时指定为 -1 的尺寸。BM_AUTOSIZE 根据当前内容调整笔记本按钮的尺寸。 按钮和静态标签根据文本响应 WM_MATCHMNEMONIC。默认对话框处理程序在匹配时移动焦点或激活已获得焦点的按钮，并处理 Tab、方向键、Enter 和 Escape。 Tab 和方向键跳过隐藏或禁用的控件。未设置 BS_NOCURSORSELECT 时，方向键会选中自动单选按钮。
 
+WinStaticWndProc 绘制格式化文本、助记符、分组框、填充矩形、边框和半色调图形。几何控件在收到 WM_HITTEST 时返回 HT_TRANSPARENT。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

@@ -285,7 +285,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 initial.highlighted = control.highlight_state != 0;
                 image_handle = control.image;
             }
-            if dialog::static_proc(thread, hwnd, message, first, second) != 0 { return 1; }
+            if dialog::control_text(thread, hwnd, message, first, second) != 0 { return 1; }
             state(hwnd, |record| *record = Some(initial));
             if let Some(image) = unsafe { image_from_handle(create.style, image_handle) } {
                 store_image(hwnd, image);
@@ -384,7 +384,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         WM_CHAR => dialog::forward_character(thread, hwnd, first, second),
         WM_ENABLE => { redraw(thread, hwnd); 0 }
         WM_PAINT => paint_button(thread, hwnd),
-        _ => dialog::static_proc(thread, hwnd, message, first, second),
+        _ => dialog::control_text(thread, hwnd, message, first, second),
     }
 }
 

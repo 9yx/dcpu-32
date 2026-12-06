@@ -24,6 +24,7 @@ pub(super) mod text_resource;
 pub(super) mod dialog;
 pub(super) mod button;
 mod control_bitmap;
+pub(super) mod static_control;
 pub(super) mod help;
 pub(super) mod message_box;
 pub(super) mod menu;
@@ -865,7 +866,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#1" => return Some(frame::CLASS),
         b"#3" => return Some(button::CLASS),
         b"#4" => return Some(menu::CLASS),
-        b"#5" => return Some(dialog::STATIC_CLASS),
+        b"#5" => return Some(static_control::CLASS),
         _ => (),
     }
     private_class(name)
