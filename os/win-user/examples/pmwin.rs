@@ -51,6 +51,16 @@ pub extern "C" fn WINCALCFRAMERECT(thread: &mut Thread<'_>, hwnd: u32, rect: Opt
     unsafe { (DCPU32_PMWIN_QUEUE.calc_frame_rect)(thread, hwnd, rect, client) }
 }
 
+/// # Safety
+/// The rectangle pointers and the output array must be valid for the provided lengths.
+#[link_section = ".text.os2.142"]
+#[no_mangle]
+pub unsafe extern "C" fn WINFORMATFRAME(
+    thread: &Thread<'_>, hwnd: u32, frame: *const RectL, positions: *mut WindowPos, capacity: u16, client: *mut RectL,
+) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.format_frame)(thread, hwnd, frame, positions, capacity, client) }
+}
+
 #[link_section = ".text.os2.2"]
 #[no_mangle]
 pub extern "C" fn WINQUERYOBJECTWINDOW(desktop: u32) -> u32 {

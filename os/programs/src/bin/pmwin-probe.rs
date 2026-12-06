@@ -1000,6 +1000,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let (hab, hmq, local) = test.create_object(&mut thread);
     if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
     check_frame_class(&entry, test, &mut thread, hab)?;
+    check_frame_format(&entry, test, &mut thread)?;
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1077,6 +1078,58 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_format(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    let format: unsafe extern "C" fn(&Thread<'_>, u32, *const RectL, *mut WindowPos, u16, *mut RectL) -> i16 =
+        unsafe { core::mem::transmute(entry(142, b"WINFORMATFRAME")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let frame = api.new_object(thread);
+    if frame == 0 { return Err(line!()); }
+    let controls = [0x8003, 0x8006, 0x8007, 0x8008].map(|id| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: id as usize as *const _, id, behind: HWND_TOP,
+            owner: 0, height: 0, width: 0, y: 0, x: 0, style: 0, text: core::ptr::null(),
+            class: c"ProbeWindow".as_ptr().cast(), parent: frame,
+        })
+    });
+    if controls.contains(&0) { return Err(line!()); }
+    let bounds = RectL::new(10, 20, 90, 120);
+    let expected = RectL::new(14, 38, 70, 101);
+    let mut client = RectL::EMPTY;
+    let mut records = [WindowPos::default(); 5];
+    if unsafe { format(thread, frame, &bounds, records.as_mut_ptr(), 5, &mut client) } != 4
+        || client != expected || records[4] != WindowPos::default()
+    {
+        return Err(line!());
+    }
+    for (record, (hwnd, (x, y, width, height))) in records.iter().zip(
+        controls.into_iter().zip([(14, 101, 72, 15), (70, 37, 17, 65), (13, 23, 58, 15), (14, 38, 56, 63)]),
+    ) {
+        if (record.window, record.flags, record.behind, record.reserved) != (hwnd, 0x4b, 0, [0; 2])
+            || (record.x, record.y, record.width, record.height) != (x, y, width, height)
+        {
+            return Err(line!());
+        }
+    }
+    client = RectL::EMPTY;
+    let mut partial = [WindowPos::default(); 3];
+    if unsafe { format(thread, frame, &bounds, partial.as_mut_ptr(), 2, &mut client) } != 2
+        || partial[..2] != records[..2] || partial[2] != WindowPos::default() || client != expected
+    {
+        return Err(line!());
+    }
+    client = RectL::EMPTY;
+    if unsafe { format(thread, frame, &bounds, core::ptr::null_mut(), 0, &mut client) } != 0 || client != expected
+        || unsafe { format(thread, 0, &bounds, records.as_mut_ptr(), 5, &mut client) } != 0 || client != expected
+        || destroy(thread, frame) != 1
+    {
         return Err(line!());
     }
     Ok(())

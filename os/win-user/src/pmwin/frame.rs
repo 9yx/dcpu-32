@@ -1,9 +1,90 @@
-use super::RectL;
+use super::{RectL, WindowPos, SWP_HIDE, SWP_MOVE, SWP_NOADJUST, SWP_SHOW, SWP_SIZE};
 
 pub const WC_FRAME: u32 = 0xffff_0001;
 pub const FS_NOBYTEALIGN: u32 = 0x0010;
 pub const FS_DLGBORDER: u32 = 0x0080;
 pub const FS_BORDER: u32 = 0x0100;
+pub const FS_SIZEBORDER: u32 = 0x0800;
+pub const FID_SYSMENU: u16 = 0x8002;
+pub const FID_CLIENT: u16 = 0x8008;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameControls {
+    pub system_menu: u32,
+    pub title: u32,
+    pub min_max: u32,
+    pub menu_bar: u32,
+    pub vertical_scroll: u32,
+    pub horizontal_scroll: u32,
+    pub client: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameMetrics {
+    pub border: [i32; 2],
+    pub title_height: i32,
+    pub system_menu_width: i32,
+    pub min_max_width: i32,
+    pub menu_height: i32,
+    pub vertical_scroll_width: i32,
+    pub horizontal_scroll_height: i32,
+}
+
+impl FrameControls {
+    /// Return the outer frame (when it owns a border), followed by the
+    /// standard controls in placement order and the full client rectangle.
+    pub fn format(
+        self, outer: RectL, bordered_frame: u32, metrics: FrameMetrics,
+    ) -> ([WindowPos; 8], RectL) {
+        let [x, y] = metrics.border.map(|value| value.max(0));
+        let RectL { left, bottom, right, top } = outer;
+        let left = left.saturating_add(x);
+        let bottom = bottom.saturating_add(y);
+        let right = right.saturating_sub(x).max(left);
+        let top = top.saturating_sub(y).max(bottom);
+
+        let title_present = self.title != 0 || self.system_menu != 0 || self.min_max != 0;
+        let title_height = if title_present { metrics.title_height.clamp(0, top.saturating_sub(bottom)) } else { 0 };
+        let caption_bottom = top - title_height;
+        let system_width = if self.system_menu != 0 { metrics.system_menu_width.max(0) } else { 0 };
+        let min_max_width = if self.min_max != 0 { metrics.min_max_width.max(0) } else { 0 };
+        let title_left = left.saturating_add(system_width);
+        let title_right = right.saturating_sub(min_max_width);
+
+        let menu_height = if self.menu_bar != 0 {
+            metrics.menu_height.clamp(0, caption_bottom.saturating_sub(bottom))
+        } else { 0 };
+        let client_top = caption_bottom - menu_height;
+        let client_height = client_top.saturating_sub(bottom);
+        let horizontal_height = if self.horizontal_scroll != 0 && client_height != 0 {
+            metrics.horizontal_scroll_height.clamp(0, client_height.saturating_add(1))
+        } else { 0 };
+        let client_bottom = bottom.saturating_add(horizontal_height.saturating_sub(1).max(0));
+        let vertical_width = if self.vertical_scroll != 0 { metrics.vertical_scroll_width.max(0) } else { 0 };
+        let client_right = right.saturating_sub(vertical_width.saturating_sub(1).max(0)).max(left);
+        let client = RectL::new(left, client_bottom, client_right, client_top);
+        let position = |window, rect: RectL| {
+            let width = rect.right.saturating_sub(rect.left);
+            let height = rect.top.saturating_sub(rect.bottom);
+            let flags = if width > 0 && height > 0 { SWP_MOVE | SWP_SIZE | SWP_SHOW } else { SWP_HIDE };
+            WindowPos { flags: flags | SWP_NOADJUST, width, height, x: rect.left, y: rect.bottom, window,
+                ..WindowPos::default() }
+        };
+        let horizontal_bottom = if horizontal_height == 0 { bottom } else { bottom.saturating_sub(1) };
+        ([
+            position(bordered_frame, outer),
+            position(self.system_menu, RectL::new(left, caption_bottom, title_left, top)),
+            position(self.title, RectL::new(title_left, caption_bottom, title_right, top)),
+            position(self.min_max, RectL::new(title_right, caption_bottom, right, top)),
+            position(self.menu_bar, RectL::new(left, client_top, right, caption_bottom)),
+            position(self.vertical_scroll, RectL::new(client_right, client_bottom.saturating_sub(1),
+                client_right.saturating_add(vertical_width), client_top.saturating_add(1))),
+            position(self.horizontal_scroll, RectL::new(left.saturating_sub(1), horizontal_bottom,
+                client_right.saturating_add(1), horizontal_bottom.saturating_add(horizontal_height))),
+            position(self.client, client),
+        ], client)
+    }
+}
 
 /// Insets measured from the frame edges to the client edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +122,22 @@ impl FrameInsets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_standard_controls_in_os2_order() {
+        let controls = FrameControls { title: 2, vertical_scroll: 3, horizontal_scroll: 4, client: 5,
+            ..FrameControls::default() };
+        let metrics = FrameMetrics { border: [4, 4], title_height: 15, vertical_scroll_width: 17,
+            horizontal_scroll_height: 15, ..FrameMetrics::default() };
+        let (positions, client) = controls.format(RectL::new(10, 20, 90, 120), 1, metrics);
+        assert_eq!(client, RectL::new(14, 38, 70, 101));
+        let records = positions.map(|pos| (pos.window, pos.flags, pos.x, pos.y, pos.width, pos.height));
+        assert_eq!(
+            [records[0], records[2], records[5], records[6], records[7]],
+            [(1, 0x4b, 10, 20, 80, 100), (2, 0x4b, 14, 101, 72, 15), (3, 0x4b, 70, 37, 17, 65),
+             (4, 0x4b, 13, 23, 58, 15), (5, 0x4b, 14, 38, 56, 63)],
+        );
+    }
 
     #[test]
     fn converts_os2_frame_rectangles_in_both_directions() {

@@ -5,7 +5,10 @@ use crate::Point;
 mod rect;
 pub use rect::RectL;
 mod frame;
-pub use frame::{FrameInsets, FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, WC_FRAME};
+pub use frame::{
+    FrameControls, FrameInsets, FrameMetrics, FID_CLIENT, FID_SYSMENU,
+    FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, FS_SIZEBORDER, WC_FRAME,
+};
 mod window;
 pub use window::*;
 mod paint;
@@ -438,4 +441,5 @@ pub struct QueueApi {
     pub show_cursor: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_cursor: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32,
     pub calc_frame_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&mut RectL>, u32) -> u32,
+    pub format_frame: unsafe extern "C" fn(&Thread<'_>, u32, *const RectL, *mut WindowPos, u16, *mut RectL) -> i16,
 }

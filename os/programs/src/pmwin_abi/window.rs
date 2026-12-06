@@ -16,6 +16,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
+pub(super) use frame::format_frame;
 
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;

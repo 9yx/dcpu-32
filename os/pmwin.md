@@ -38,7 +38,9 @@ WinWindowFromID searches among immediate children and, when IDs match, returns t
 
 WinCalcFrameRect sends WM_CALCFRAMERECT to the target window procedure to convert a frame rectangle to a client rectangle or back. Between message queues, the graphics 9P service copies the rectangle into the receiver and returns any edits even when the procedure returns FALSE.
 
-The built-in WC_FRAME class accepts the class constant and the name "#1". Its rectangle calculation uses the system border, title-bar and alignment metrics. Creation with FRAMECDATA, the frame controls and their layout remain open.
+The built-in WC_FRAME class accepts the class constant and the name "#1". Its rectangle calculation uses the system border, title-bar and alignment metrics.
+
+WinFormatFrame finds existing standard controls by their FID identifiers in the 9P window tree. It calculates their positions and sizes and returns up to the requested number of SWP records. The optional client rectangle is calculated even when the record capacity is zero. Creating the controls from FRAMECDATA and applying the layout on frame resize remain open.
 
 WinMultWindowFromIDs returns the bottommost window for each ID and counts all matching immediate children, including duplicates. WinRegisterClass allows the size of each window's data to be specified. The graphics service stores it until the HWND is destroyed and checks byte-offset bounds for USHORT, ULONG and the WinSetWindowBits mask. QWS_ID changes the ID in the search tree. QWL_STYLE is tied to window visibility. QWL_HMQ is readable. Reassigning the queue via QWL_HMQ is still open.
 

@@ -127,6 +127,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     show_cursor: window::show_cursor,
     query_cursor: window::query_cursor,
     calc_frame_rect: window::calc_frame_rect,
+    format_frame: window::format_frame,
 };
 
 fn device_rect(rect: RectL) -> Rect {
