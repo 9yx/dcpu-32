@@ -120,6 +120,12 @@ fn entry(bytes: &[u8; ENTRY_SIZE]) -> (u32, u16) {
 }
 
 impl<'a> ClassRecord<'a> {
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn members(self, class: Class) -> impl Iterator<Item = char> + 'a {
+        self.entries.iter().map(entry).filter(move |&(_, mask)| mask & class.bit() != 0)
+            .filter_map(|(value, _)| char::from_u32(value))
+    }
+
     pub(crate) fn contains(self, character: u32, class: Class) -> bool {
         self.entries.binary_search_by_key(&character, |bytes| entry(bytes).0)
             .is_ok_and(|index| entry(&self.entries[index]).1 & class.bit() != 0)

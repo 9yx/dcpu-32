@@ -5,16 +5,20 @@ extern crate alloc;
 
 #[path = "common/collation.rs"]
 mod collation;
+#[path = "common/lines.rs"]
+#[allow(dead_code)]
+mod lines;
 
 use dcpu32_programs::{
-    io::{diagnostic, write_all},
+    io::diagnostic,
     startup::Startup,
     tr::{CharacterFilter, Options, Translator},
 };
 use dcpu32_user::{
     EINTR, ffi::{__dcpu_mb_cur_max, btowc, locale_byte_class, locale_pattern_class, select_environment_ctype,
-                 tolower, toupper, WEOF}, read,
+                 tolower, towlower, toupper, towupper, WEOF}, read,
 };
+use lines::BufferedOutput;
 
 dcpu32_programs::entry!(run; allocator);
 
@@ -43,14 +47,15 @@ fn run(start: &Startup<'_>) -> i32 {
     let (Some(first), second, None) = (args.next(), args.next(), args.next()) else {
         return usage();
     };
-    if __dcpu_mb_cur_max() > 1 && (options.delete || second.is_none())
-        && (!options.complement || character_complement)
+    if __dcpu_mb_cur_max() > 1
+        && (!options.complement || character_complement && (options.delete || second.is_none()))
     {
         let profile = collation::profile_from_environment(start).pattern_record();
-        let Ok(mut filter) = CharacterFilter::new(options, first, second, locale_pattern_class, profile) else {
+        let case_map = |ch, upper| char::from_u32(if upper { towupper(ch as u32) } else { towlower(ch as u32) }).unwrap_or(ch);
+        let Ok(mut filter) = CharacterFilter::new(options, first, second, locale_pattern_class, profile, case_map) else {
             return usage();
         };
-        return stream(|bytes, end| filter.apply(bytes, end));
+        return stream(|bytes, end, output| filter.apply(bytes, end, |part| output.append(part)));
     }
     let mut alphabet = [0; 256];
     let complement_order = if character_complement && __dcpu_mb_cur_max() == 1 {
@@ -74,16 +79,22 @@ fn run(start: &Startup<'_>) -> i32 {
         let value = i32::from(byte);
         (if upper { toupper(value) } else { tolower(value) }) as u8
     };
-    let Ok(mut translator) = Translator::new_with_locale(options, first, second, locale_byte_class, case_map, complement_order) else {
+    let classes = if __dcpu_mb_cur_max() == 1 { locale_pattern_class } else { locale_byte_class };
+    let Ok(mut translator) = Translator::new_with_locale(options, first, second, classes, case_map, complement_order) else {
         return usage();
     };
-    stream(|bytes, _| (bytes.len(), translator.apply(bytes)))
+    stream(|bytes, _, output| {
+        let used = translator.apply(bytes);
+        output.append(&bytes[..used])?;
+        Ok(bytes.len())
+    })
 }
 
-fn stream(mut apply: impl FnMut(&mut [u8], bool) -> (usize, usize)) -> i32 {
+fn stream(mut apply: impl FnMut(&mut [u8], bool, &mut BufferedOutput) -> Result<usize, u32>) -> i32 {
     const BLOCK: usize = 4096;
     let mut block = [0; BLOCK + 3];
     let mut pending = 0;
+    let mut output = BufferedOutput::new(1);
     loop {
         let length = match read(0, &mut block[pending..pending + BLOCK]) {
             Ok(length) => length,
@@ -94,11 +105,12 @@ fn stream(mut apply: impl FnMut(&mut [u8], bool) -> (usize, usize)) -> i32 {
             }
         };
         let end = pending + length;
-        let (consumed, used) = apply(&mut block[..end], length == 0);
-        if write_all(1, &block[..used]).is_err() {
+        let Ok(consumed) = apply(&mut block[..end], length == 0, &mut output)
+            .and_then(|consumed| output.flush().map(|()| consumed))
+        else {
             diagnostic(b"tr", b"", b"cannot write output");
             return 1;
-        }
+        };
         if length == 0 {
             return 0;
         }

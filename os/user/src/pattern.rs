@@ -351,6 +351,32 @@ impl ByteClass {
         }
     }
 
+    /// Visit the characters in this class once in codeset order.
+    pub fn try_for_each_scalar<E>(self, visit: impl FnMut(char) -> Result<(), E>) -> Result<(), E> {
+        match self.0 {
+            ByteClassKind::Portable(class) => (0..=u8::MAX).filter(|&value| class(value))
+                .map(char::from).try_for_each(visit),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Wide(Charmap::Utf8, _) => {
+                let mut visit = visit;
+                (0..=127).map(char::from).filter(|&ch| self.contains_scalar(ch)).try_for_each(&mut visit)?;
+                for (start, end) in crate::encoding::case::property_ranges() {
+                    if char::from_u32(start).is_some_and(|ch| self.contains_scalar(ch)) {
+                        (start..=end).filter_map(char::from_u32).try_for_each(&mut visit)?;
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Wide(charmap, _) => (0..=u8::MAX).filter_map(|byte| charmap.decode_byte(byte))
+                .filter(|&ch| self.contains_scalar(ch)).try_for_each(visit),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Installed(_, record, class) => record.members(class).try_for_each(visit),
+            #[cfg(target_arch = "dcpu32")]
+            ByteClassKind::Named(_, class) => class.members().try_for_each(visit),
+        }
+    }
+
     #[cfg(target_arch = "dcpu32")]
     pub(crate) fn installed(name: &[u8], map: Charmap, record: ClassRecord<'static>) -> Option<Self> {
         if let Some(class) = Class::named(name) {

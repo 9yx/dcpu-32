@@ -2,6 +2,7 @@
 
 mod operand;
 mod character_filter;
+mod character_translation;
 
 pub use character_filter::CharacterFilter;
 

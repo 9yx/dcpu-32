@@ -278,6 +278,19 @@ tr_utf8_equivalence_cases = (
     (rb"printf 'LC_COLLATE\norder_start\n<a>\n<U00E0> <a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n'|localedef -f UTF-8 /tmp/t >/dev/null", b""),
     ("printf 'aàb\\n'|LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_COLLATE=t tr -d '[=a=]'".encode(), b"b\n"),
 )
+tr_utf8_translation_cases = (
+    ("printf 'éàé\\n'|LC_ALL=C.UTF-8 tr éà 💡x".encode(), "💡x💡\n".encode()),
+    ("printf 'ааёб!\\n'|LC_ALL=C.UTF-8 tr -s '[:lower:]!' '[:upper:]?'".encode(), "АЁБ?\n".encode()),
+    ("printf 'абвг\\n'|LC_ALL=C.UTF-8 tr а-г 'x[💡*]y'".encode(), "x💡💡y\n".encode()),
+    (rb"printf '\340\270\n'|LC_ALL=ru_RU.CP1251 tr '[:lower:]' '[:upper:]'", b"\xc0\xa8\n"),
+)
+tr_utf8_translation_boundary = (
+    ("printf '%4095s%s' '' éé|LC_ALL=C.UTF-8 tr -s é 💡|wc -c".encode(), b"4099\n"),
+)
+tr_utf8_translation_empty = (
+    (rb"printf 'LC_CTYPE\ncharclass Empty\nEND LC_CTYPE\n'|localedef -f UTF-8 /tmp/t >/dev/null", b""),
+    ("printf 'éé\\n'|LOCPATH=/tmp LC_CTYPE=t tr -s '[:Empty:]' '[é*]'".encode(), "éé\n".encode()),
+)
 
 od_cases = (
     (b"od -Ax -tx1 -N4 /etc/passwd", b"000000 72 6f 6f 74\n000004\n"),
@@ -448,6 +461,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(tr_ascii_cases), command_session(tr_case_mapping_cases),
                                command_session(tr_utf8_filter_cases), command_session(tr_utf8_boundary_cases),
                                command_session(tr_utf8_equivalence_cases),
+                               command_session(tr_utf8_translation_cases), command_session(tr_utf8_translation_boundary),
+                               command_session(tr_utf8_translation_empty),
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),

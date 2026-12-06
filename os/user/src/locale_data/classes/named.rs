@@ -17,9 +17,14 @@ pub struct NamedClass<'a> {
     members: &'a [[u8; 4]],
 }
 
-impl NamedClass<'_> {
+impl<'a> NamedClass<'a> {
     pub fn contains(self, scalar: u32) -> bool {
         self.members.binary_search_by_key(&scalar, |bytes| u32::from_le_bytes(*bytes)).is_ok()
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn members(self) -> impl Iterator<Item = char> + 'a {
+        self.members.iter().filter_map(|bytes| char::from_u32(u32::from_le_bytes(*bytes)))
     }
 }
 

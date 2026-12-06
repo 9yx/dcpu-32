@@ -125,6 +125,11 @@ pub(crate) fn properties(value: u32) -> u16 {
     index.checked_sub(1).map_or(0, |previous| (PROPERTY_TRANSITIONS[previous] & PROPERTY_MASK) as u16)
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn property_ranges() -> impl Iterator<Item = (u32, u32)> {
+    unicode17::PROPERTIES.iter().map(|&(start, end, _)| (start, end))
+}
+
 pub(crate) fn lookup<T: Copy + Default>(table: &[(u32, u32, T)], value: u32) -> T {
     let index = table.partition_point(|&(_, end, _)| end < value);
     table.get(index).filter(|&&(start, _, _)| start <= value).map_or_else(T::default, |&(_, _, item)| item)
