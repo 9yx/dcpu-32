@@ -1234,3 +1234,30 @@ pub extern "C" fn WINLOADDLG(
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.load_dialog)(thread, parent, owner, procedure, descriptor, id, parameters) }
 }
+
+#[link_section = ".text.os2.124"]
+#[no_mangle]
+pub extern "C" fn WINPROCESSDLG(thread: &mut Thread<'_>, hwnd: u32) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.process_dialog)(thread, hwnd) }
+}
+
+#[link_section = ".text.os2.125"]
+#[no_mangle]
+pub extern "C" fn WINDLGBOX(
+    thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
+    descriptor: i32, id: u16, parameters: usize,
+) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.dialog_box)(thread, parent, owner, procedure, descriptor, id, parameters) }
+}
+
+#[link_section = ".text.os2.126"]
+#[no_mangle]
+pub extern "C" fn WINDISMISSDLG(thread: &mut Thread<'_>, hwnd: u32, result: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.dismiss_dialog)(thread, hwnd, result) }
+}
+
+#[link_section = ".text.os2.179"]
+#[no_mangle]
+pub extern "C" fn WINDEFDLGPROC(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.def_dialog)(thread, hwnd, message, first, second) }
+}

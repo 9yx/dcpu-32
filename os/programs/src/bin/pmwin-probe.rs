@@ -1413,6 +1413,15 @@ fn check_frame_control_factory(
 static DIALOG_TRACE: AtomicU32 = AtomicU32::new(0);
 static DIALOG_ROOT: AtomicU32 = AtomicU32::new(0);
 static DIALOG_FOCUS: AtomicU32 = AtomicU32::new(0);
+static MODAL_OWNER: AtomicU32 = AtomicU32::new(0);
+static MODAL_OWNER_DISABLED: AtomicU32 = AtomicU32::new(0);
+static MODAL_UNRELATED: AtomicU32 = AtomicU32::new(0);
+static MODAL_DEFAULT: AtomicUsize = AtomicUsize::new(0);
+static MODAL_DISMISS: AtomicUsize = AtomicUsize::new(0);
+static MODAL_IS_ENABLED: AtomicUsize = AtomicUsize::new(0);
+
+type DismissDialog = extern "C" fn(&mut Thread<'_>, u32, u16) -> u32;
+type CreateDialog = unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32;
 
 extern "C" fn dialog_probe_proc(_thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     use dcpu32_win_user::pmwin::{WM_INITDLG, WM_SUBSTITUTESTRING};
@@ -1428,8 +1437,86 @@ extern "C" fn dialog_probe_proc(_thread: &mut Thread<'_>, hwnd: u32, message: u3
             DIALOG_FOCUS.store(first as u32, Relaxed);
             1
         }
+        0x450 => {
+            MODAL_UNRELATED.store(first as u32, Relaxed);
+            0
+        }
         _ => 0,
     }
+}
+
+extern "C" fn modal_probe_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    use dcpu32_win_user::pmwin::{WM_COMMAND, WM_INITDLG, WM_SUBSTITUTESTRING};
+    if message == WM_INITDLG && second == 0x4321 {
+        let dismiss: DismissDialog = unsafe { core::mem::transmute(MODAL_DISMISS.load(Relaxed)) };
+        return dismiss(thread, hwnd, 0x6789) as usize;
+    }
+    if matches!(message, WM_INITDLG | WM_SUBSTITUTESTRING) {
+        return dialog_probe_proc(thread, hwnd, message, first, second);
+    }
+    if message == WM_COMMAND {
+        let enabled: extern "C" fn(&Thread<'_>, u32) -> u32 =
+            unsafe { core::mem::transmute(MODAL_IS_ENABLED.load(Relaxed)) };
+        MODAL_OWNER_DISABLED.store(u32::from(enabled(thread, MODAL_OWNER.load(Relaxed)) == 0), Relaxed);
+    }
+    let default: WindowProc = unsafe { core::mem::transmute(MODAL_DEFAULT.load(Relaxed)) };
+    default(thread, hwnd, message, first, second)
+}
+
+#[inline(never)]
+fn check_modal_dialog(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, owner: u32, template: &[u8],
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{DID_CANCEL, DID_ERROR, WM_COMMAND, WM_QUIT};
+
+    let create: CreateDialog = unsafe { core::mem::transmute(entry(123, b"WINCREATEDLG")?) };
+    let process: extern "C" fn(&mut Thread<'_>, u32) -> u16 =
+        unsafe { core::mem::transmute(entry(124, b"WINPROCESSDLG")?) };
+    let dismiss: DismissDialog = unsafe { core::mem::transmute(entry(126, b"WINDISMISSDLG")?) };
+    let enabled_addr = entry(12, b"WINISWINDOWENABLED")?;
+    let enabled: extern "C" fn(&Thread<'_>, u32) -> u32 = unsafe { core::mem::transmute(enabled_addr) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    MODAL_OWNER.store(owner, Relaxed);
+    MODAL_OWNER_DISABLED.store(0, Relaxed);
+    MODAL_UNRELATED.store(0, Relaxed);
+    MODAL_DEFAULT.store(entry(179, b"WINDEFDLGPROC")? as usize, Relaxed);
+    MODAL_DISMISS.store(dismiss as usize, Relaxed);
+    MODAL_IS_ENABLED.store(enabled_addr as usize, Relaxed);
+    let new_dialog = |thread: &mut Thread<'_>| unsafe {
+        create(thread, HWND_DESKTOP, owner, Some(modal_probe_proc), template.as_ptr(), template.len(), 0x1234)
+    };
+    let dialog = new_dialog(thread);
+    if dialog == 0 || (api.post)(thread, owner, 0x450, 0x44, 0) != 1
+        || (api.post)(thread, dialog, WM_COMMAND as u16, 0x1234, 1) != 1
+        || process(thread, dialog) != 0x1234 || visible(thread, dialog) != 0 || enabled(thread, owner) != 1
+        || MODAL_OWNER_DISABLED.load(Relaxed) != 1 || MODAL_UNRELATED.load(Relaxed) != 0x44
+        || process(thread, dialog) != 0x1234 || destroy(thread, dialog) != 1
+    {
+        return Err(line!());
+    }
+
+    let dialog = new_dialog(thread);
+    if dialog == 0 || dismiss(thread, dialog, 0x4567) != 1 || process(thread, dialog) != 0x4567
+        || visible(thread, dialog) != 0 || destroy(thread, dialog) != 1
+    {
+        return Err(line!());
+    }
+
+    let dialog = new_dialog(thread);
+    let mut message = Message::default();
+    if dialog == 0 || (api.post)(thread, 0, WM_QUIT as u16, 0x77, 0x88) != 1
+        || process(thread, dialog) != DID_CANCEL || visible(thread, dialog) != 0
+        || (api.peek)(thread, hab, Some(&mut message), 0, WM_QUIT as u16, WM_QUIT as u16, PM_REMOVE) != 1
+        || (message.id, message.param1, message.param2) != (WM_QUIT, 0x77, 0x88)
+        || enabled(thread, owner) != 1 || destroy(thread, dialog) != 1
+        || process(thread, 0) != DID_ERROR || dismiss(thread, 0, 0) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1439,7 +1526,6 @@ fn check_dialog_construction(
     use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
     use dcpu32_win_user::pmwin::WM_COMMAND;
 
-    type CreateDialog = unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32;
     type LoadDialog = extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u32;
     let create: CreateDialog = unsafe { core::mem::transmute(entry(123, b"WINCREATEDLG")?) };
     let load: LoadDialog = unsafe { core::mem::transmute(entry(122, b"WINLOADDLG")?) };
@@ -1483,10 +1569,12 @@ fn check_dialog_construction(
     send(thread, button, 0x72, 0, 0);
     let mut message = Message::default();
     if (api.peek)(thread, hab, Some(&mut message), dialog, WM_COMMAND as u16, WM_COMMAND as u16, PM_REMOVE) != 1
-        || message.param1 != 14 || destroy(thread, dialog) != 1
+        || message.param1 != 14
     {
         return Err(line!());
     }
+    check_modal_dialog(entry, api, thread, hab, dialog, &template)?;
+    if destroy(thread, dialog) != 1 { return Err(line!()); }
 
     let mut module = [0; 286];
     module[..2].copy_from_slice(b"MZ");
@@ -1506,8 +1594,20 @@ fn check_dialog_construction(
     let result = (|| {
         write_all(fd, &module).map_err(|_| line!())?;
         let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
-        if loaded == 0 || find(thread, loaded, 13) == 0 || DIALOG_TRACE.load(Relaxed) != 2
-            || load(thread, HWND_DESKTOP, 0, None, fd, 201, 0) != 0
+        if loaded == 0 || find(thread, loaded, 13) == 0 || DIALOG_TRACE.load(Relaxed) != 2 {
+            return Err(line!());
+        }
+        let dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16 =
+            unsafe { core::mem::transmute(entry(125, b"WINDLGBOX")?) };
+        let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+            unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+        if dialog_box(thread, HWND_DESKTOP, 0, Some(modal_probe_proc), fd, 200, 0x4321) != 0x6789
+            || is_window(thread, hab, DIALOG_ROOT.load(Relaxed)) != 0
+            || dialog_box(thread, HWND_DESKTOP, 0, None, fd, 201, 0) != u16::MAX
+        {
+            return Err(line!());
+        }
+        if load(thread, HWND_DESKTOP, 0, None, fd, 201, 0) != 0
             || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) || destroy(thread, loaded) != 1
         {
             return Err(line!());

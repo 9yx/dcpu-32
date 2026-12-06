@@ -39,6 +39,8 @@ pub const WM_PAINT: u32 = 0x0023;
 pub const WM_COMMAND: u32 = 0x0020;
 pub const WM_SYSCOMMAND: u32 = 0x0021;
 pub const WM_HELP: u32 = 0x0022;
+pub const DID_CANCEL: u16 = 2;
+pub const DID_ERROR: u16 = u16::MAX;
 pub const WM_INITDLG: u32 = 0x003b;
 pub const WM_SUBSTITUTESTRING: u32 = 0x003c;
 pub const WM_SETACCELTABLE: u32 = 0x0049;
@@ -226,6 +228,10 @@ impl<'a> Thread<'a> {
 
     pub fn free_error_info(&self, info: *const ErrorInfo) -> bool {
         self.error_details.free(info)
+    }
+
+    pub fn anchor(&self) -> u32 {
+        self.anchor
     }
 
     pub fn valid_anchor(&self, anchor: u32) -> bool {
@@ -538,4 +544,8 @@ pub struct QueueApi {
     pub free_error_info: extern "C" fn(&Thread<'_>, *const ErrorInfo) -> u32,
     pub create_dialog: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32,
     pub load_dialog: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u32,
+    pub process_dialog: extern "C" fn(&mut Thread<'_>, u32) -> u16,
+    pub dialog_box: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u16,
+    pub dismiss_dialog: extern "C" fn(&mut Thread<'_>, u32, u16) -> u32,
+    pub def_dialog: WindowProc,
 }

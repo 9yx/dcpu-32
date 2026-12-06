@@ -165,6 +165,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     free_error_info,
     create_dialog: window::dialog::create,
     load_dialog: window::dialog::load,
+    process_dialog: window::dialog::process,
+    dialog_box: window::dialog::dialog_box,
+    dismiss_dialog: window::dialog::dismiss,
+    def_dialog: window::dialog::def_proc,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -401,12 +405,19 @@ extern "C" fn stop_timer(thread: &Thread<'_>, anchor: u32, hwnd: u32, id: u16) -
     }))
 }
 
-fn receive(thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: u16, op: u32, block: bool) -> Option<Message> {
+fn receive(
+    thread: &mut Thread<'_>, anchor: u32, window: u32, first: u16, last: u16, op: u32,
+    block: bool, modal: Option<u32>,
+) -> Option<Message> {
     let fd = thread.descriptor(anchor, owner()?)?;
     let queue = window::queue_descriptor(thread)?;
     let mut bytes = [0; wire::MESSAGE_BYTES];
     loop {
-        if window::queue_descriptor(thread) != Some(queue) { return None; }
+        if window::queue_descriptor(thread) != Some(queue)
+            || modal.is_some_and(|hwnd| !window::dialog::running(thread, hwnd))
+        {
+            return None;
+        }
         if window == 0 {
             write_record(fd, &wire::select(first, last, op)).ok()?;
         } else {
@@ -445,7 +456,7 @@ extern "C" fn peek(
 ) -> u32 {
     let Some(output) = output else { return 0 };
     let op = if flags & PM_REMOVE != 0 { wire::GET_WITH_SOURCE } else { wire::PEEK_WITH_SOURCE };
-    let Some(message) = receive(thread, anchor, window, first, last, op, false) else { return 0 };
+    let Some(message) = receive(thread, anchor, window, first, last, op, false, None) else { return 0 };
     *output = message;
     1
 }
@@ -454,13 +465,13 @@ extern "C" fn get(
     thread: &mut Thread<'_>, anchor: u32, output: Option<&mut Message>, window: u32, first: u16, last: u16,
 ) -> u32 {
     let Some(output) = output else { return 0; };
-    let Some(message) = receive(thread, anchor, window, first, last, wire::GET_WITH_SOURCE, true) else { return 0; };
+    let Some(message) = receive(thread, anchor, window, first, last, wire::GET_WITH_SOURCE, true, None) else { return 0; };
     *output = message;
     u32::from(message.id != WM_QUIT)
 }
 
 extern "C" fn wait(thread: &mut Thread<'_>, anchor: u32, first: u16, last: u16) -> u32 {
-    u32::from(receive(thread, anchor, 0, first, last, wire::WAIT, true).is_some())
+    u32::from(receive(thread, anchor, 0, first, last, wire::WAIT, true, None).is_some())
 }
 
 extern "C" fn query_pos(thread: &Thread<'_>, anchor: u32, output: Option<&mut Point>) -> u32 {

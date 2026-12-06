@@ -2,15 +2,16 @@ use core::{ffi::CStr, ptr, slice};
 
 use dcpu32_win_user::{pmwin::{
     dialog_point, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
-    Thread, WindowParams, WindowProc, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
+    Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
     QW_OWNER, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
-    WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING,
+    WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING,
 }, Point};
 
 use super::{
-    call_local_window, create_window, destroy_window, frame, is_window_enabled, query_window,
-    query_window_ushort, read_resource_module, set_focus, show_window, store_title,
-    subclass_window, text_buffer, text_resource, window_from_id, CLASS_NAME_LIMIT, WM_CREATE,
+    call_local_window, create_window, destroy_window, dispatch_message, enable_window, frame,
+    is_window_enabled, query_focus, query_window, query_window_ushort, read_resource_module,
+    register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
+    text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
 
@@ -20,6 +21,94 @@ const WM_BUTTON1UP: u32 = 0x0072;
 
 pub(super) const STATIC_CLASS: ClassInfo = ClassInfo { proc: Some(static_proc), style: 0, window_data: 0 };
 pub(super) const BUTTON_CLASS: ClassInfo = ClassInfo { proc: Some(button_proc), style: 0, window_data: 0 };
+
+pub(super) struct DialogState {
+    active: bool,
+    result: Option<u16>,
+    initial_focus: u32,
+    default_proc: WindowProc,
+}
+
+impl DialogState {
+    pub(super) fn new(default_proc: WindowProc) -> Self {
+        Self { active: false, result: None, initial_focus: 0, default_proc }
+    }
+}
+
+pub(in crate::pmwin_abi) fn running(thread: &Thread<'_>, hwnd: u32) -> bool {
+    thread.window_proc(hwnd).is_some()
+        && with_dialog(hwnd, |state| state.active && state.result.is_none()) == Some(true)
+}
+
+pub(in crate::pmwin_abi) extern "C" fn dismiss(thread: &mut Thread<'_>, hwnd: u32, result: u16) -> u32 {
+    if thread.window_proc(hwnd).is_none() || with_dialog(hwnd, |_| ()).is_none() { return 0; }
+    if show_window(thread, hwnd, 0) == 0 { return 0; }
+    u32::from(with_dialog(hwnd, |state| state.result = Some(result)).is_some())
+}
+
+pub(in crate::pmwin_abi) extern "C" fn process(thread: &mut Thread<'_>, hwnd: u32) -> u16 {
+    if thread.window_proc(hwnd).is_none() || super::queue_descriptor(thread).is_none() { return DID_ERROR; }
+    let Some((result, focus)) = with_dialog(hwnd, |state| {
+        if state.active { return None; }
+        state.active = state.result.is_none();
+        Some((state.result, state.initial_focus))
+    }).flatten() else { return DID_ERROR; };
+    if let Some(result) = result { return result; }
+
+    let owner = query_window(thread, hwnd, QW_OWNER, 0);
+    let previous_focus = query_focus(thread, HWND_DESKTOP, 0);
+    let disable_owner = !matches!(owner, 0 | HWND_DESKTOP | DESKTOP_WINDOW)
+        && is_window_enabled(thread, owner) != 0;
+    let owner_disabled = disable_owner && enable_window(thread, owner, 0) != 0;
+    let result = if !disable_owner || owner_disabled { dispatch_modal(thread, hwnd, focus) } else { DID_ERROR };
+    if owner_disabled { enable_window(thread, owner, 1); }
+    if focus != 0 && previous_focus != 0 { set_focus(thread, HWND_DESKTOP, previous_focus); }
+    with_dialog(hwnd, |state| state.active = false);
+    result
+}
+
+fn dispatch_modal(thread: &mut Thread<'_>, hwnd: u32, focus: u32) -> u16 {
+    use super::super::{post_window, receive, wire};
+    let anchor = thread.anchor();
+    if running(thread, hwnd) && show_window(thread, hwnd, 1) == 0 { return DID_ERROR; }
+    if focus != 0 && running(thread, hwnd) && is_window_enabled(thread, focus) != 0 {
+        set_focus(thread, HWND_DESKTOP, focus);
+    }
+    while running(thread, hwnd) {
+        let Some(message) = receive(thread, anchor, 0, 0, 0, wire::GET_WITH_SOURCE, true, Some(hwnd)) else {
+            break;
+        };
+        if message.id == WM_QUIT {
+            dismiss(thread, hwnd, DID_CANCEL);
+            post_window(thread, message.window, WM_QUIT as u16, message.param1, message.param2);
+            return DID_CANCEL;
+        }
+        dispatch_message(thread, anchor, Some(&message));
+    }
+    with_dialog(hwnd, |state| state.result).flatten().unwrap_or(DID_ERROR)
+}
+
+pub(in crate::pmwin_abi) extern "C" fn dialog_box(
+    thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
+    fd: i32, id: u16, parameters: usize,
+) -> u16 {
+    let hwnd = load(thread, parent, owner, procedure, fd, id, parameters);
+    if hwnd == 0 { return DID_ERROR; }
+    let result = process(thread, hwnd);
+    destroy_window(thread, hwnd);
+    result
+}
+
+pub(in crate::pmwin_abi) extern "C" fn def_proc(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    if message == WM_COMMAND {
+        dismiss(thread, hwnd, first as u16);
+        return 0;
+    }
+    let default_proc = with_dialog(hwnd, |state| state.default_proc).unwrap_or(super::def_window_proc);
+    default_proc(thread, hwnd, message, first, second)
+}
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(
     thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
@@ -61,9 +150,10 @@ fn populate<'a>(
     thread: &mut Thread<'_>, hwnd: u32, root: DialogItem<'_>, items: impl ExactSizeIterator<Item = DialogItem<'a>>,
     focus_index: Option<u16>, procedure: Option<WindowProc>, parameters: usize,
 ) -> bool {
-    if let Some(procedure) = procedure {
-        if subclass_window(hwnd, Some(procedure)).is_none() { return false; }
-    }
+    let Some(default_proc) = subclass_window(hwnd, Some(procedure.unwrap_or(def_proc))) else {
+        return false;
+    };
+    if !register_dialog(hwnd, default_proc) { return false; }
 
     if root.text.contains(&b'%') {
         let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
@@ -94,11 +184,15 @@ fn populate<'a>(
     }
     let focus = if focused == 0 { first_tab } else { focused };
     let set_default_focus = call_local_window(thread, hwnd, WM_INITDLG, focus as usize, parameters) == 0;
-    if thread.window_proc(hwnd).is_none() { return false; }
-    if root.style & WS_VISIBLE != 0 {
+    let initial_focus = if set_default_focus { focus } else { 0 };
+    let Some(dismissed) = with_dialog(hwnd, |state| {
+        state.initial_focus = initial_focus;
+        state.result.is_some()
+    }) else { return false; };
+    if !dismissed && root.style & WS_VISIBLE != 0 {
         if show_window(thread, hwnd, 1) == 0 { return false; }
-        if set_default_focus && focus != 0 && is_window_enabled(thread, focus) != 0 {
-            set_focus(thread, HWND_DESKTOP, focus);
+        if initial_focus != 0 && is_window_enabled(thread, initial_focus) != 0 {
+            set_focus(thread, HWND_DESKTOP, initial_focus);
         }
     }
     thread.window_proc(hwnd).is_some()

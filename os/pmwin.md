@@ -180,6 +180,8 @@ WinMapDlgPoints converts dialog coordinates to pixels and back. For PM mode with
 
 WinCreateDlg reads a template from a native byte buffer. WinLoadDlg reads it from an OS/2 NE resource through a borrowed POSIX descriptor and preserves the file offset. Both create the window tree through the graphics 9P service, expand substitution markers before WM_INITDLG, and roll back failed construction. Registered classes and the built-in WC_FRAME, WC_STATIC, and WC_BUTTON classes are available for this path.
 
+WinProcessDlg dispatches the existing PM message queue while the dialog is modal and restores the owner window if it disabled it. WinDismissDlg hides the dialog and records its result, including during WM_INITDLG. WinDefDlgProc dismisses on WM_COMMAND using the command ID. WM_QUIT returns DID_CANCEL and is posted back to the queue. WinDlgBox loads the dialog from an NE resource, runs the modal loop, and destroys the resulting window.
+
 The Rust PM dialog template reader validates OS/2 NE RT_DIALOG resources, including the tree of entries and the offsets to class names, text, and control data. It exposes items in template order and preserves text bytes in the original code page.
 
 WinEnumDlgItem enumerates the immediate children of a dialog in Z-order. The starting HWND may belong to a nested window. The graphics service locks the selected HWND if necessary during the lookup operation.

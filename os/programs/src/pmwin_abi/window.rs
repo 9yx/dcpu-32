@@ -70,6 +70,7 @@ struct WindowProcedure {
     proc: WindowProc,
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
+    dialog: Option<dialog::DialogState>,
 }
 
 struct ProcessWindows {
@@ -183,9 +184,26 @@ pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
 fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
-        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None, accelerator: 0 });
+        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None });
         true
     }).unwrap_or(false)
+}
+
+fn register_dialog(hwnd: u32, default_proc: WindowProc) -> bool {
+    WINDOWS.with_table(|table| {
+        let Some(entry) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd) else {
+            return false;
+        };
+        entry.dialog = Some(dialog::DialogState::new(default_proc));
+        true
+    }).unwrap_or(false)
+}
+
+fn with_dialog<T>(hwnd: u32, action: impl FnOnce(&mut dialog::DialogState) -> T) -> Option<T> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
+        entry.dialog.as_mut().map(action)
+    }).flatten()
 }
 
 fn forget_window_proc(hwnd: u32) {

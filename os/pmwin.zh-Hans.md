@@ -182,6 +182,8 @@ WinMapDlgPoints 将对话框坐标转换为像素并转换回来。对于使用�
 
 WinCreateDlg 从原生字节缓冲区读取模板。WinLoadDlg 通过借用的 POSIX 文件描述符读取 OS/2 NE 资源并保持文件偏移。两者都通过图形 9P 服务创建窗口树，在 WM_INITDLG 之前展开替换标记，并在创建失败时回滚。此路径支持已注册的类以及内置的 WC_FRAME、WC_STATIC 和 WC_BUTTON。
 
+WinProcessDlg 在模态循环中分发 PM 消息，并恢复由它禁用的所有者窗口。WinDismissDlg 隐藏对话框并保存结果，也可在 WM_INITDLG 中调用。WinDefDlgProc 收到 WM_COMMAND 时用命令标识结束对话框。WM_QUIT 以 DID_CANCEL 结束循环，并重新放入队列。WinDlgBox 从 NE 资源加载对话框，运行模态循环，并在退出时销毁窗口。
+
 Rust PM 对话框模板读取器校验 OS/2 NE 的 RT_DIALOG 资源，包括条目树和类名、文本及控件数据的偏移。读取器按模板顺序返回条目，并保留原始代码页中的文本字节。
 
 WinEnumDlgItem 按 Z 序枚举对话框的直接子窗口。起始 HWND 可以属于嵌套窗口。图形服务在查找操作期间根据需要锁定选定的 HWND。
