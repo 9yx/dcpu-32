@@ -11,9 +11,9 @@ mod time_locale;
 #[allow(dead_code)]
 mod lines;
 
-use dcpu32_programs::{io::{diagnostic, number}, startup::Startup};
+use dcpu32_programs::{calendar::with_timezone, io::{diagnostic, number}, startup::Startup};
 use dcpu32_user::{
-    calendar::{CivilTime, TimeZone},
+    calendar::CivilTime,
     ffi::select_environment_ctype,
     time::{CLOCK_REALTIME, clock_gettime},
 };
@@ -35,12 +35,10 @@ fn run(start: &Startup<'_>) -> i32 {
         (None, _) => {
             let timezone = start.environment()
                 .find_map(|value| value.strip_prefix(b"TZ=")).unwrap_or(b"");
-            let (Ok(now), Some(zone)) = (clock_gettime(CLOCK_REALTIME), TimeZone::parse(timezone)) else {
-                diagnostic(b"cal", b"", b"cannot determine the current date");
-                return 1;
-            };
-            let (west, _, _) = zone.at(now.tv_sec);
-            let Some(seconds) = now.tv_sec.checked_sub(west) else {
+            let seconds = clock_gettime(CLOCK_REALTIME).ok().and_then(|now| {
+                with_timezone(timezone, |zone| now.tv_sec.checked_sub(zone.offset_at(now.tv_sec))).flatten()
+            });
+            let Some(seconds) = seconds else {
                 diagnostic(b"cal", b"", b"cannot determine the current date");
                 return 1;
             };

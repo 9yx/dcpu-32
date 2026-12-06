@@ -2,6 +2,28 @@
 use dcpu32_user::calendar::{civil_from_days, days_from_civil, month_length, CivilTime, TimeZone, SECONDS_PER_DAY as DAY};
 use dcpu32_user::stat::Timespec;
 
+#[cfg(target_arch = "dcpu32")]
+extern crate alloc;
+
+/// Resolve a TZ rule or a named guest zone for one calendar operation.
+pub fn with_timezone<R>(timezone: &[u8], use_zone: impl FnOnce(&TimeZone<'_>) -> R) -> Option<R> {
+    if let Some(zone) = TimeZone::parse(timezone) {
+        return Some(use_zone(&zone));
+    }
+    #[cfg(target_arch = "dcpu32")]
+    {
+        const ZONE_FILE_LIMIT: usize = 64 * 1024;
+        let name = timezone.strip_prefix(b":").unwrap_or(timezone);
+        let mut bytes = alloc::vec::Vec::new();
+        bytes.try_reserve_exact(ZONE_FILE_LIMIT).ok()?;
+        bytes.resize(ZONE_FILE_LIMIT, 0);
+        let zone = dcpu32_user::calendar::load_named_zone(name, &mut bytes).ok()?;
+        Some(use_zone(&zone))
+    }
+    #[cfg(not(target_arch = "dcpu32"))]
+    None
+}
+
 pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {
     let dash = input.iter().position(|&byte| byte == b'-')?;
     if dash < 4 {
@@ -29,14 +51,17 @@ pub fn parse_date(input: &[u8], timezone: &[u8]) -> Option<Timespec> {
     }
     let seconds = match tail {
         b"Z" => local,
-        b"" => TimeZone::parse(timezone)?.to_utc(local)?,
+        b"" => with_timezone(timezone, |zone| zone.to_utc(local)).flatten()?,
         _ => return None,
     };
     Some(Timespec::new(seconds + i64::from(second == 60), nanoseconds))
 }
 
 pub fn parse_compact(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec> {
-    let zone = TimeZone::parse(timezone)?;
+    with_timezone(timezone, |zone| parse_compact_in_zone(input, zone, now)).flatten()
+}
+
+fn parse_compact_in_zone(input: &[u8], zone: &TimeZone<'_>, now: i64) -> Option<Timespec> {
     let (fields, seconds) = match input.iter().position(|&byte| byte == b'.') {
         Some(dot) if input.len() == dot + 3 => (&input[..dot], decimal(&input[dot + 1..])?),
         Some(_) => return None,
@@ -67,6 +92,10 @@ pub fn parse_compact(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec
 
 /// Convert the XSI date operand into the year-first form used by touch.
 pub fn parse_clock_setting(input: &[u8], timezone: &[u8], now: i64) -> Option<Timespec> {
+    with_timezone(timezone, |zone| parse_clock_setting_in_zone(input, zone, now)).flatten()
+}
+
+pub fn parse_clock_setting_in_zone(input: &[u8], zone: &TimeZone<'_>, now: i64) -> Option<Timespec> {
     if !matches!(input.len(), 8 | 10 | 12) {
         return None;
     }
@@ -74,7 +103,7 @@ pub fn parse_clock_setting(input: &[u8], timezone: &[u8], now: i64) -> Option<Ti
     let mut compact = [0; 12];
     compact[..year.len()].copy_from_slice(year);
     compact[year.len()..input.len()].copy_from_slice(clock);
-    parse_compact(&compact[..input.len()], timezone, now)
+    parse_compact_in_zone(&compact[..input.len()], zone, now)
 }
 
 pub struct LocalTime<'a> {
@@ -93,10 +122,13 @@ pub struct LocalTime<'a> {
 
 impl<'a> LocalTime<'a> {
     pub fn new(epoch: i64, timezone: &'a [u8]) -> Option<Self> {
+        Self::from_zone(epoch, &TimeZone::parse(timezone)?)
+    }
+
+    pub fn from_zone(epoch: i64, zone: &TimeZone<'a>) -> Option<Self> {
         if !(-1..=1_000_000_000).contains(&year_at(epoch.div_euclid(DAY))) {
             return None;
         }
-        let zone = TimeZone::parse(timezone)?;
         let (west, name, _) = zone.at(epoch);
         let CivilTime { year, month, day, hour, minute, second, weekday, year_day, .. } =
             CivilTime::from_epoch(epoch - west);

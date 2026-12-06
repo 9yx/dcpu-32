@@ -4,9 +4,9 @@
 #[path = "common/time_locale.rs"]
 mod time_locale;
 
-use dcpu32_programs::{calendar::{parse_clock_setting, LocalTime}, io::{diagnostic, write_all}, startup::Startup};
+use dcpu32_programs::{calendar::{parse_clock_setting_in_zone, with_timezone, LocalTime}, io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{
-    calendar::format,
+    calendar::{format, TimeZone},
     time::{clock_gettime, clock_settime, CLOCK_REALTIME}, EPERM,
 };
 
@@ -37,13 +37,21 @@ fn run(start: &Startup<'_>) -> i32 {
     } else {
         start.environment().find_map(|entry| entry.strip_prefix(b"TZ=")).unwrap_or(b"")
     };
-    let Ok(mut current) = clock_gettime(CLOCK_REALTIME) else {
+    let Ok(current) = clock_gettime(CLOCK_REALTIME) else {
         return error(b"cannot read clock");
     };
+    with_timezone(timezone, |zone| run_in_zone(start, operand, zone, current))
+        .unwrap_or_else(|| error(b"invalid date or timezone"))
+}
+
+fn run_in_zone(
+    start: &Startup<'_>, operand: Option<&[u8]>, zone: &TimeZone<'_>,
+    mut current: dcpu32_user::stat::Timespec,
+) -> i32 {
     let pattern = match operand {
         Some(value) if value.starts_with(b"+") => &value[1..],
         Some(value) => {
-            let Some(setting) = parse_clock_setting(value, timezone, current.tv_sec) else {
+            let Some(setting) = parse_clock_setting_in_zone(value, zone, current.tv_sec) else {
                 return error(b"invalid date or timezone");
             };
             match clock_settime(CLOCK_REALTIME, setting) {
@@ -55,7 +63,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
         None => DEFAULT_FORMAT,
     };
-    let Some(time) = LocalTime::new(current.tv_sec, timezone) else {
+    let Some(time) = LocalTime::from_zone(current.tv_sec, zone) else {
         return error(b"invalid date or timezone");
     };
     let locale = time_locale::from_environment(start);

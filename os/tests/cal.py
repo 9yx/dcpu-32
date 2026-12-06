@@ -2,6 +2,7 @@
 from calendar import month_name
 from io import BytesIO
 from pathlib import Path
+from struct import pack
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,16 @@ LOCPATH=/tmp LC_TIME=widetime cal 1 2024
 date -u 010100002024 >/dev/null || exit 99
 TZ=UTC0 cal
 TZ=EST5 cal
+TZ=Asia/Kathmandu date '+%F %H:%M %z %Z'
+TZ=Asia/Kathmandu date 010100002024 >/dev/null || exit 96
+TZ=Asia/Kathmandu cal
+TZ=Asia/Kathmandu date -u '+%F %H:%M'
+TZ=Asia/Kathmandu touch -d 2024-01-01T00:00:00 /tmp/named || exit 95
+touch -d 2023-12-31T18:15:00Z /tmp/utc || exit 94
+if test /tmp/named -nt /tmp/utc || test /tmp/named -ot /tmp/utc; then exit 93; fi
+TZ=:Asia/Kathmandu touch -t 202401010100 /tmp/named || exit 92
+touch -d 2023-12-31T19:15:00Z /tmp/utc || exit 91
+if test /tmp/named -nt /tmp/utc || test /tmp/named -ot /tmp/utc; then exit 90; fi
 cal 0 2024; printf 'invalid-month:%s\n' "$?"
 cal 10000; printf 'invalid-year:%s\n' "$?"
 cal +2024; printf 'invalid-decimal:%s\n' "$?"
@@ -92,6 +103,7 @@ expected += russian_month + year_view(2024, RUSSIAN_MONTHS, RUSSIAN_WEEK) + mont
 expected_bytes = ("\n".join(expected) + "\n").encode() + ("\n".join(russian_month) + "\n").encode("cp1251")
 expected = month_view(2024, 1, week="月 Mo Tu We Th Fr Sa")
 expected += month_view(2024, 1) + month_view(2023, 12)
+expected += ["2024-01-01 05:45 +0545 +0545"] + month_view(2024, 1) + ["2023-12-31 18:15"]
 for label in ("invalid-month", "invalid-year", "invalid-decimal", "extra-operand"):
     expected += ["cal: usage: cal [[month] year]", f"{label}:2"]
 expected += ["$ exit", "console: stopped", ""]
@@ -108,10 +120,15 @@ with TemporaryDirectory() as directory:
     volume = Path(directory) / "cal.ustar"
     events = Path(directory) / "uart.events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
-        entry = tarfile.TarInfo("bin")
-        entry.type, entry.mode = tarfile.DIRTYPE, 0o755
-        archive.addfile(entry)
-        for name in ("sh", "cal", "date", "printf", "localedef"):
+        for name in ("bin", "usr", "usr/share", "usr/share/zoneinfo", "usr/share/zoneinfo/Asia"):
+            entry = tarfile.TarInfo(name)
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(entry)
+        # A fixed-offset TZif keeps the guest regression independent of host tzdata.
+        kathmandu = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 0, 1, 6)
+        kathmandu += pack(">iBB", 20700, 0, 0) + b"+0545\0"
+        add(archive, "usr/share/zoneinfo/Asia/Kathmandu", kathmandu)
+        for name in ("sh", "cal", "date", "printf", "localedef", "touch", "test"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         add(archive, "russian-time.src", b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n')
         add(archive, "wide-time.src", ('LC_TIME\nabday "月曜";"Mon";"Tue";"Wed";"Thu";"Fri";"Sat"\n'
