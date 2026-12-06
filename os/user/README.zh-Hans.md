@@ -967,7 +967,7 @@ nanosleep(Timespec::new(0, 10_000_000), None)?;
 
 `SIGEV_NONE` 禁用通知。`SIGEV_SIGNAL` 将带有指定 `si_value` 的 `SI_TIMER` 递送给处理程序或等待中的调用。定时器记录与 `sigqueue()` 分开保留。当通知待递送时，后续触发会递增 `timer_getoverrun()` 计数器并保留周期相位。默认情况下，`SIGALRM` 以等于定时器 ID 的值触发。
 
-一个进程最多可创建 32 个定时器；共享池容纳 64 个。`fork()` 启动不带定时器的子进程，成功的 `exec()` 删除前一映像的定时器。`SIGEV_THREAD` 需要线程支持，目前返回 `EINVAL`。[客户机时钟检查](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
+一个进程最多可创建 32 个定时器；共享池容纳 64 个。`fork()` 启动不带定时器的子进程，成功的 `exec()` 删除前一映像的定时器。`SIGEV_THREAD` 在 `timer_create()` 时创建调度线程。该线程在微内核中等待到期，并用保存的 `sigev_notify_attributes` 和 `sigev_value` 启动分离的回调线程。投递前累积的到期事件合并并计入超限次数。`timer_delete()` 释放等待线程。[回调客户机检查](tests/pthread-timer-thread.c)[客户机时钟检查](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
 
 <a id="процессорное-время"></a>
 

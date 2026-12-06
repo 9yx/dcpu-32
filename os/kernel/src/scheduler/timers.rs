@@ -1,9 +1,10 @@
 //! Process timers driven by wall clocks or by charged process and thread CPU time.
-use super::{signal::SignalOrigin, task_slot, Kernel, EAGAIN, EINVAL, ESRCH, MAX_TASKS};
+use super::{signal::SignalOrigin, task_slot, Kernel, State, EAGAIN, EINVAL, ESRCH, MAX_TASKS};
 use dcpu32_os_abi::signal::{signal_bit, SIGALRM, SI_TIMER};
 use dcpu32_os_abi::{
-    CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN,
-    TIMER_GETTIME, TIMER_MAX, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
+    CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, SIGEV_DEFAULT, SIGEV_NONE, SIGEV_SIGNAL,
+    SIGEV_THREAD, TIMER_CREATE, TIMER_DELETE, TIMER_GETOVERRUN, TIMER_GETTIME, TIMER_MAX,
+    TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE, TIMER_WAIT,
 };
 
 const SYSTEM_TIMERS: usize = 64;
@@ -15,6 +16,13 @@ enum Clock {
     Realtime,
     Cpu,
     ThreadCpu(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    None,
+    Signal { number: i32, value: u32 },
+    Thread,
 }
 
 impl Clock {
@@ -29,8 +37,8 @@ struct Timer {
     owner: usize,
     clock: Clock,
     absolute_realtime: bool,
-    signal: i32,
-    value: u32,
+    notice: Notice,
+    thread_pending: bool,
     deadline: u64,
     period: u64,
     pending_overruns: u64,
@@ -39,7 +47,8 @@ struct Timer {
 
 impl Timer {
     const EMPTY: Self = Self {
-        id: 0, owner: 0, clock: Clock::Monotonic, absolute_realtime: false, signal: 0, value: 0,
+        id: 0, owner: 0, clock: Clock::Monotonic, absolute_realtime: false,
+        notice: Notice::None, thread_pending: false,
         deadline: 0, period: 0, pending_overruns: 0, last_overruns: 0,
     };
 
@@ -99,14 +108,15 @@ impl Timers {
             return Err(EAGAIN);
         }
         let id = self.next_id.checked_add(1).ok_or(EAGAIN)?;
-        let (signal, value) = match notify {
-            SIGEV_NONE => (0, 0),
-            SIGEV_DEFAULT => (SIGALRM, id),
-            SIGEV_SIGNAL if signal_bit(signal as i32).is_some() => (signal as i32, value),
+        let notice = match notify {
+            SIGEV_NONE => Notice::None,
+            SIGEV_DEFAULT => Notice::Signal { number: SIGALRM, value: id },
+            SIGEV_SIGNAL if signal_bit(signal as i32).is_some() => Notice::Signal { number: signal as i32, value },
+            SIGEV_THREAD => Notice::Thread,
             _ => return Err(EINVAL),
         };
         let index = self.entries.iter().position(|timer| timer.id == 0).ok_or(EAGAIN)?;
-        self.entries[index] = Timer { id, owner, clock, signal, value, ..Timer::EMPTY };
+        self.entries[index] = Timer { id, owner, clock, notice, ..Timer::EMPTY };
         self.owned[owner] |= 1 << index;
         self.next_id = id;
         Ok(id)
@@ -180,6 +190,9 @@ impl Kernel {
         if self.timers.has_cpu_deadlines(owner) {
             self.expire_cpu_timers(owner);
         }
+        if op == TIMER_WAIT {
+            return self.wait_timer(caller, owner, selector);
+        }
         let result = if op == TIMER_CREATE {
             self.timer_clock(caller, selector as i32)
                 .and_then(|clock| self.timers.create(owner, clock, words))
@@ -193,12 +206,47 @@ impl Kernel {
         }
     }
 
+    fn timer_waiter(&self, id: u32) -> Option<usize> {
+        self.tasks[..self.slot_end].iter().position(|task| task.state == State::WaitingTimer(id))
+    }
+
+    fn wait_timer(&mut self, caller: usize, owner: usize, id: u32) {
+        let Ok(index) = self.timers.index(owner, id) else {
+            return self.tasks[caller].error(EINVAL);
+        };
+        let timer = self.timers.entries[index];
+        if timer.notice != Notice::Thread || self.timer_waiter(id).is_some() {
+            return self.tasks[caller].error(EINVAL);
+        }
+        if timer.thread_pending {
+            self.deliver_thread_timer(index, caller);
+        } else {
+            self.tasks[caller].state = State::WaitingTimer(id);
+        }
+    }
+
+    fn deliver_thread_timer(&mut self, index: usize, caller: usize) {
+        let timer = &mut self.timers.entries[index];
+        timer.thread_pending = false;
+        timer.last_overruns = timer.pending_overruns.min(i32::MAX as u64) as u32;
+        self.tasks[caller].frame.complete(0, 0, [0; 4]);
+        self.tasks[caller].state = State::Ready;
+    }
+
+    fn remove_timer(&mut self, owner: usize, index: usize) {
+        let id = self.timers.entries[index].id;
+        self.timers.remove(index);
+        self.discard_timer_signal(owner, id);
+        if let Some(waiter) = self.timer_waiter(id) {
+            self.tasks[waiter].error(EINVAL);
+        }
+    }
+
     fn update_timer(&mut self, owner: usize, index: usize, op: u32, words: [u32; 4]) -> Result<[u32; 4], u32> {
         let timer = self.timers.entries[index];
         match op {
             TIMER_DELETE => {
-                self.timers.remove(index);
-                self.discard_timer_signal(owner, timer.id);
+                self.remove_timer(owner, index);
                 return Ok([0; 4]);
             }
             TIMER_GETOVERRUN => return Ok([timer.last_overruns, 0, 0, 0]),
@@ -249,9 +297,7 @@ impl Kernel {
     pub(super) fn delete_task_timers(&mut self, owner: usize) {
         while self.timers.owned[owner] != 0 {
             let index = self.timers.owned[owner].trailing_zeros() as usize;
-            let id = self.timers.entries[index].id;
-            self.timers.remove(index);
-            self.discard_timer_signal(owner, id);
+            self.remove_timer(owner, index);
         }
     }
 
@@ -303,10 +349,23 @@ impl Kernel {
                 self.timers.armed &= !(1 << index);
                 self.timers.cpu_armed &= !(1 << index);
             }
-            if timer.signal == 0 {
-                continue;
-            }
-            let (owner, id, signal, value) = (timer.owner, timer.id, timer.signal, timer.value);
+            let (owner, id) = (timer.owner, timer.id);
+            let (signal, value) = match timer.notice {
+                Notice::None => continue,
+                Notice::Signal { number, value } => (number, value),
+                Notice::Thread => {
+                    timer.pending_overruns = if timer.thread_pending {
+                        timer.pending_overruns.saturating_add(count)
+                    } else {
+                        count - 1
+                    };
+                    timer.thread_pending = true;
+                    if let Some(waiter) = self.timer_waiter(id) {
+                        self.deliver_thread_timer(index, waiter);
+                    }
+                    continue;
+                }
+            };
             if self.tasks[..self.slot_end].iter().any(|task| task.process_id == self.tasks[owner].process_id && task.thread_alive() && task.signals.has_timer(id)) {
                 timer.pending_overruns = timer.pending_overruns.saturating_add(count);
             } else {
@@ -336,6 +395,38 @@ mod tests {
     use super::*;
     use crate::scheduler::{ARCHIVE_SLOT, B, CLIENT, EX, SERVER};
     use dcpu32_os_abi::signal::{SIGMASK, SIGRTMIN, SIG_BLOCK};
+
+    #[test]
+    fn thread_notification_coalesces_until_delivery_and_delete_wakes_waiter() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x1000, 0, 0], [0x2000, 0, 0], [0x3000, 0, 0], [0x4000, 0, 0]], dcpu32_os_abi::BOOT_ARCHIVE);
+        let worker = 3;
+        kernel.tasks[worker].process_id = kernel.tasks[CLIENT].pid;
+
+        kernel.timer_call(CLIENT, TIMER_CREATE, 1, [SIGEV_THREAD, 0, 0, 0]);
+        let id = kernel.tasks[CLIENT].frame.regs[B];
+        kernel.timer_call(SERVER, TIMER_WAIT, id, [0; 4]);
+        assert_eq!(kernel.tasks[SERVER].frame.regs[B], EINVAL);
+        kernel.timer_call(CLIENT, TIMER_SET_RELATIVE, id, [10, 0, 10, 0]);
+        kernel.timer_call(worker, TIMER_WAIT, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(id));
+        kernel.expire_timers(30, 30, None);
+        assert_eq!(kernel.tasks[worker].state, State::Ready);
+        kernel.timer_call(CLIENT, TIMER_GETOVERRUN, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 2);
+
+        kernel.expire_timers(40, 40, None);
+        kernel.expire_timers(60, 60, None);
+        kernel.timer_call(worker, TIMER_WAIT, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::Ready);
+        kernel.timer_call(CLIENT, TIMER_GETOVERRUN, id, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[B], 2);
+        kernel.timer_call(worker, TIMER_WAIT, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::WaitingTimer(id));
+        kernel.timer_call(CLIENT, TIMER_DELETE, id, [0; 4]);
+        assert_eq!(kernel.tasks[worker].state, State::Ready);
+        assert_eq!(kernel.tasks[worker].frame.regs[B], EINVAL);
+    }
 
     #[test]
     fn thread_timer_counts_only_its_clock_and_notifies_the_process() {

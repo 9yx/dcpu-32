@@ -147,6 +147,7 @@ enum State {
     WaitingChild(WaitTarget, u32),
     Sleeping,
     WaitingWord(u64),
+    WaitingTimer(u32),
     WaitingJoin(u32),
     ThreadExited(u32),
     ForkPending,
@@ -2064,7 +2065,7 @@ impl Kernel {
                 self.wait_word_releasing(caller, frame.regs[A], frame.regs[B], &mut transfer);
             }
             (ALARM, caller) if !self.is_service(caller) => self.set_alarm(caller, frame.regs[A]),
-            (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN), caller)
+            (op @ (dcpu32_os_abi::TIMER_CREATE..=dcpu32_os_abi::TIMER_GETOVERRUN | dcpu32_os_abi::TIMER_WAIT), caller)
                 if !self.is_service(caller) =>
             {
                 self.timer_call(caller, op, frame.regs[A], frame.payload());

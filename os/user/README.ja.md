@@ -967,7 +967,7 @@ nanosleep(Timespec::new(0, 10_000_000), None)?;
 
 `SIGEV_NONE` は通知を無効にする。`SIGEV_SIGNAL` は指定された `si_value` を伴う `SI_TIMER` をハンドラまたは待機中の呼び出しに配送する。タイマーレコードは `sigqueue()` とは別に予約される。通知の配送が保留中に、後続の発火は `timer_getoverrun()` カウンタを増加させ、周期の位相を保持する。デフォルトでは、`SIGALRM` はタイマー ID に等しい値で発火する。
 
-プロセスは最大32個のタイマーを作成でき、共有プールは64個を保持します。`fork()`はタイマーなしで子プロセスを開始し、`exec()`が成功すると前のイメージのタイマーが削除されます。`SIGEV_THREAD`はスレッドサポートを必要とし、現在は`EINVAL`を返します。[ゲストクロックチェック](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
+プロセスは最大32個のタイマーを作成でき、共有プールは64個を保持します。`fork()`はタイマーなしで子プロセスを開始し、`exec()`が成功すると前のイメージのタイマーが削除されます。`SIGEV_THREAD` は `timer_create()` 時にディスパッチスレッドを作成します。スレッドはマイクロカーネルで満了を待ち、保存された `sigev_notify_attributes` と `sigev_value` でデタッチされたコールバックスレッドを起動します。配信前に累積した満了はまとめられ、オーバーランとして数えられます。`timer_delete()` は待機スレッドを解放します。[コールバックのゲストチェック](tests/pthread-timer-thread.c)[ゲストクロックチェック](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
 
 <a id="процессорное-время"></a>
 

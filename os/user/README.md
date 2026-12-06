@@ -915,7 +915,7 @@ The emulator advances the timer from the host time in `--console` mode, in VT510
 
 `SIGEV_NONE` disables the notification. `SIGEV_SIGNAL` delivers `SI_TIMER` with the specified `si_value` to the handler or to a waiting call. The timer record is reserved separately from `sigqueue()`. While a notification is pending delivery, subsequent firings increment the `timer_getoverrun()` counter and preserve the period phase. By default, `SIGALRM` fires with a value equal to the timer ID.
 
-A process can create up to 32 timers; the shared pool holds 64. `fork()` starts a child process without timers, and a successful `exec()` deletes the timers of the previous image. `SIGEV_THREAD` requires thread support and currently returns `EINVAL`. [Guest clock check](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
+A process can create up to 32 timers; the shared pool holds 64. `fork()` starts a child process without timers, and a successful `exec()` deletes the timers of the previous image. `SIGEV_THREAD` reserves a dispatcher at `timer_create()`. It waits in the microkernel and starts detached callback threads with the saved `sigev_notify_attributes` and `sigev_value`. Expirations that accumulate before delivery are combined and counted as overruns. `timer_delete()` releases the waiting dispatcher. [Guest callback check](tests/pthread-timer-thread.c) [Guest clock check](src/bin/clock-probe.rs) · [POSIX timer_create](https://pubs.opengroup.org/onlinepubs/9799919799/functions/timer_create.html)
 
 <a id="процессорное-время"></a>
 

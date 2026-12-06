@@ -49,6 +49,16 @@ pub fn timer_create(clock: i32, notification: Option<TimerNotification>) -> Resu
     Ok(timer_trap(TIMER_CREATE, clock as u32, words)?[0])
 }
 
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn create_thread_timer(clock: i32) -> Result<TimerId, u32> {
+    Ok(timer_trap(TIMER_CREATE, clock as u32, [dcpu32_os_abi::SIGEV_THREAD, 0, 0, 0])?[0])
+}
+
+#[cfg(target_arch = "dcpu32")]
+pub(crate) fn wait_thread_timer(id: TimerId) -> Result<(), u32> {
+    timer_trap(dcpu32_os_abi::TIMER_WAIT, id, [0; 4]).map(|_| ())
+}
+
 pub fn timer_delete(id: TimerId) -> Result<(), u32> {
     timer_trap(TIMER_DELETE, id, [0; 4]).map(|_| ())
 }

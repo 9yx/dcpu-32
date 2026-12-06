@@ -136,7 +136,7 @@ fn process_detail(task: &Task) -> ProcessDetail {
         State::DeferredReply { .. } => WaitChannel::Deferred,
         State::WaitingForUart => WaitChannel::Uart,
         State::WaitingChild(..) | State::WaitingJoin(_) => WaitChannel::Child,
-        State::Sleeping => WaitChannel::Timer,
+        State::Sleeping | State::WaitingTimer(_) => WaitChannel::Timer,
         State::WaitingWord(_) => WaitChannel::Word,
         State::WaitingSignal(_) if task.runnable() => WaitChannel::None,
         State::WaitingSignal(_) => WaitChannel::Signal,

@@ -1056,6 +1056,7 @@ impl Kernel {
                 }
                 State::Sleeping => self.interrupt_sleep(slot),
                 State::WaitingWord(_) => self.finish_word_wait(slot, EINTR),
+                State::WaitingTimer(_) => task.error(EINTR),
                 State::DeferredReply { .. } => self.deferred_interrupts |= 1 << slot,
                 _ => (),
             }

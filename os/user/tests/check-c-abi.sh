@@ -1066,7 +1066,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
     # These ILP32 probes use Clang only for C to IR. llc emits DCPU-32 code.
     frontend=armv7-unknown-none-eabi
     # wasm32 emits byval arguments for datum and sigval, matching the DCPU-32 C ABI.
-    case "$name" in ndbm|aio|pthread-mq-notify) frontend=wasm32-unknown-unknown ;; esac
+    case "$name" in ndbm|aio|pthread-mq-notify|pthread-timer-thread) frontend=wasm32-unknown-unknown ;; esac
     # i386 Clang emits constrained operations for FENV_ACCESS. Code generation remains DCPU-32.
     if [ "$name" = fenv ]; then frontend=i386-unknown-none; fi
     "${CLANG:-$bindir/clang}" -target "$frontend" -ffreestanding -fno-builtin \
@@ -1096,6 +1096,11 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
         if [ "$name" = host-identity ]; then set -- --disk-ro "$tmp/hostid.ustar"; fi
         if [ "$name" = collation ]; then set -- --disk-ro "$tmp/collation.ustar"; fi
         steps=50000000
+        ram=16
+        if [ "$name" = pthread-timer-thread ]; then
+            set -- --console
+            ram=32
+        fi
         if [ "$name" = wordexp ]; then
             set -- --disk-ro "$tmp/wordexp.ustar"
             steps=500000000
@@ -1119,7 +1124,7 @@ for source in "$root/os/user/tests/collation.c" "$root/os/user/tests/pty.c" "$ro
                 set -- --rtc-us 0 --events "$tmp/terminal.events"
                 ;;
         esac
-        "$emulator" run "$tmp/image.bin" "$steps" --ram-mib 16 "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
+        "$emulator" run "$tmp/image.bin" "$steps" --ram-mib "$ram" "$@" < /dev/null > "$tmp/out" 2> "$tmp/status"
         if [ "$name" = fmtmsg ]; then
             printf 'DCPU:probe: ERROR: disk read\nTO FIX: retry DCPU:probe:1\nINFO: console only\nfmtmsg ok\nconsole: stopped\n' | cmp - "$tmp/out"
         elif [ "$name" = syslog ]; then

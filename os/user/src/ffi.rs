@@ -2599,7 +2599,7 @@ pub unsafe extern "C" fn timer_create(
     clock: c_int, event: *const crate::time::SignalEvent, timer: *mut u32,
 ) -> c_int {
     use crate::time::TimerNotification;
-    use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL};
+    use dcpu32_os_abi::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD};
     if timer.is_null() {
         return failure(EFAULT) as c_int;
     }
@@ -2612,11 +2612,16 @@ pub unsafe extern "C" fn timer_create(
                 number: unsafe { ptr::addr_of!((*event).sigev_signo).read() },
                 value: unsafe { ptr::addr_of!((*event).sigev_value.sival_int).read() } as u32,
             }),
+            SIGEV_THREAD => return status_result(unsafe {
+                timer_thread::create(clock, event).map(|id| timer.write(id))
+            }),
             _ => return failure(EINVAL as c_int) as c_int,
         }
     };
     status_result(crate::time::timer_create(clock, notification).map(|id| unsafe { timer.write(id) }))
 }
+
+mod timer_thread;
 
 #[no_mangle]
 pub extern "C" fn timer_delete(timer: u32) -> c_int {
