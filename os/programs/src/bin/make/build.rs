@@ -180,7 +180,7 @@ impl<'a, P: Port> Build<'a, P> {
         if archive_member(target).is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
             return self.error(target, b"invalid archive member target");
         }
-        let phony = self.special(b".PHONY", target, false);
+        let phony = self.special(b".PHONY", target);
         let stamp = if phony { None } else {
             self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
         };
@@ -190,12 +190,13 @@ impl<'a, P: Port> Build<'a, P> {
         } else {
             self.infer(target, rule.is_some())
         };
-        let default = self.description.rules.get(b".DEFAULT".as_slice());
-        if rule.is_none() && inference.is_none() && !phony && stamp.is_none() && default.is_none() {
-            return self.error(target, b"no rule to make target");
-        }
-        let ordinary_file = rule.is_none() && !phony && stamp.is_some();
-        let fallback = if ordinary_file { None } else { default };
+        let unknown = rule.is_none() && inference.is_none() && !phony && stamp.is_none();
+        let fallback = if unknown {
+            Some(self.description.rules.get(b".DEFAULT".as_slice())
+                .ok_or_else(|| self.port.diagnostic(target, b"no rule to make target"))?)
+        } else {
+            None
+        };
         let recipes = rule.filter(|rule| !rule.recipes.is_empty())
             .or(inference.as_ref().map(|inferred| inferred.rule))
             .or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
@@ -275,7 +276,7 @@ impl<'a, P: Port> Build<'a, P> {
         let commands = self.commands(target, plan.recipes, automatic);
         let mut job = Job { target: target.to_vec(), stamp, commands: commands.into_iter(), pid: 0, ignore: false, token };
         let result = if self.options.touch && !plan.phony
-            && self.port.touch(target, self.options.silent || self.special(b".SILENT", target, true)).is_err()
+            && self.port.touch(target, self.options.silent || self.special(b".SILENT", target)).is_err()
         {
             self.error(target, b"cannot touch target")
         } else {
@@ -322,8 +323,8 @@ impl<'a, P: Port> Build<'a, P> {
     }
 
     fn commands(&self, target: &[u8], recipes: &[Vec<u8>], automatic: Automatic<'_>) -> Vec<Result<Command, &'static [u8]>> {
-        let silent = self.options.silent || self.special(b".SILENT", target, true);
-        let ignore = self.options.ignore || self.special(b".IGNORE", target, true);
+        let silent = self.options.silent || self.special(b".SILENT", target);
+        let ignore = self.options.ignore || self.special(b".IGNORE", target);
         let mut commands = Vec::new();
         for recipe in recipes {
             let mut command = recipe.trim_ascii_start();
@@ -389,9 +390,8 @@ impl<'a, P: Port> Build<'a, P> {
         }
         while let Some(job) = self.jobs.pop() {
             if self.port.wait_for_interrupted(job.pid)
-                && !self.description.precious_all
-                && !self.special(b".PRECIOUS", &job.target, false)
-                && !self.special(b".PHONY", &job.target, false)
+                && !self.special(b".PRECIOUS", &job.target)
+                && !self.special(b".PHONY", &job.target)
             {
                 self.port.remove_interrupted(&job.target, job.stamp);
             }
@@ -417,9 +417,9 @@ impl<'a, P: Port> Build<'a, P> {
         complete.map(|_| ())
     }
 
-    fn special(&self, name: &[u8], target: &[u8], empty_applies: bool) -> bool {
-        self.description.rules.get(name).is_some_and(|Rule { prerequisites, .. }| {
-            (empty_applies && prerequisites.is_empty()) || prerequisites.iter().any(|entry| entry == target)
+    fn special(&self, name: &[u8], target: &[u8]) -> bool {
+        self.description.rules.get(name).is_some_and(|rule| {
+            rule.applies_to_all || rule.prerequisites.iter().any(|entry| entry == target)
         })
     }
 

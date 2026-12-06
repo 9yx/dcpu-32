@@ -420,6 +420,46 @@ pattern_expected = b"\n".join([
     b"",
 ])
 
+special_rules = b""".POSIX:
+.IGNORE:
+.SILENT: unrelated
+include /special-controls.mk
+.PHONY: phony-missing
+all: aggregate declared phony-missing continue
+aggregate: missing
+declared:
+continue:
+	false
+	echo continued
+.DEFAULT:
+	echo "fallback <$<> <$@>"
+"""
+named_special_rules = b""".POSIX:
+.IGNORE: relaxed
+.SILENT: relaxed
+relaxed:
+	false
+	echo relaxed
+strict:
+	@false
+"""
+special_script = b"""set -e
+/bin/make -f /special.mk all
+/bin/make -f /named-special.mk relaxed
+if /bin/make -f /named-special.mk strict 2>/dev/null; then exit 42; else test "$?" -eq 2; fi
+echo special-ok
+"""
+special_expected = b"\n".join([
+    b"$ /bin/sh /special-checks",
+    b"fallback <missing> <missing>",
+    b"continued",
+    b"relaxed",
+    b"special-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -450,6 +490,9 @@ with TemporaryDirectory() as temporary:
             ("capture.mk", shell_assignment_rules), ("capture-checks", shell_assignment_script),
             ("directory.mk", directory_rules), ("directory-checks", directory_script),
             ("patterns.mk", pattern_rules), ("pattern-checks", pattern_script),
+            ("special.mk", special_rules), ("special-checks", special_script),
+            ("special-controls.mk", b".IGNORE: unrelated\n.SILENT:\n"),
+            ("named-special.mk", named_special_rules),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -467,6 +510,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /capture-checks\nexit 0\n", shell_assignment_expected),
         (b"/bin/sh /directory-checks\nexit 0\n", directory_expected),
         (b"/bin/sh /pattern-checks\nexit 0\n", pattern_expected),
+        (b"/bin/sh /special-checks\nexit 0\n", special_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -478,4 +522,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions and working directories passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules and working directories passed in both profiles")

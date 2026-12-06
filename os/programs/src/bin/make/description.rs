@@ -37,6 +37,7 @@ struct Macro {
 pub(super) struct Rule {
     pub prerequisites: Vec<Vec<u8>>,
     pub recipes: Vec<Vec<u8>>,
+    pub applies_to_all: bool,
 }
 
 #[derive(Default)]
@@ -44,7 +45,6 @@ pub(super) struct Description {
     macros: BTreeMap<Vec<u8>, Macro>,
     pub rules: BTreeMap<Vec<u8>, Rule>,
     pub first_goal: Option<Vec<u8>>,
-    pub precious_all: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -214,8 +214,10 @@ impl Description {
             if self.first_goal.is_none() && (!target.starts_with(b".") || target.contains(&b'/')) {
                 self.first_goal = Some(target.clone());
             }
-            self.precious_all |= target == b".PRECIOUS" && prerequisites.is_empty();
             let rule = self.rules.entry(target.clone()).or_default();
+            if prerequisites.is_empty() && matches!(target.as_slice(), b".IGNORE" | b".SILENT" | b".PRECIOUS") {
+                rule.applies_to_all = true;
+            }
             if target == b".SUFFIXES" && prerequisites.is_empty() {
                 rule.prerequisites.clear();
             } else {
