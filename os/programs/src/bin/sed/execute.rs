@@ -2,7 +2,11 @@
 use alloc::vec::Vec;
 use core::{mem, ops::Range};
 use dcpu32_programs::io::number;
-use dcpu32_user::{EINVAL, ENOMEM, EOVERFLOW, regex::{CaptureError, CaptureMatcher, MatchOptions}};
+use dcpu32_user::{
+    EINVAL, ENOMEM, EOVERFLOW,
+    encoding::conversion::LocaleCodeset,
+    regex::{CaptureError, CaptureMatcher, MatchOptions},
+};
 use super::script::{Address, Command, Instruction, Program, Replacement, Substitution, extend, push};
 
 pub(super) trait Io {
@@ -13,7 +17,9 @@ pub(super) trait Io {
     fn read_file(&mut self, path: &[u8]) -> Result<(), u32>;
 }
 
-pub(super) fn run(program: &Program<'_>, silent: bool, io: &mut impl Io) -> Result<(), u32> {
+pub(super) fn run(
+    program: &Program<'_>, silent: bool, codeset: LocaleCodeset, io: &mut impl Io,
+) -> Result<(), u32> {
     let mut matchers = Vec::new();
     for regex in &program.regexes {
         push(&mut matchers, regex.matcher()?)?;
@@ -24,7 +30,7 @@ pub(super) fn run(program: &Program<'_>, silent: bool, io: &mut impl Io) -> Resu
 
     let mut state = State {
         matchers, ranges, previous: None, pattern: Vec::new(), hold: Vec::new(),
-        scratch: Vec::new(), pending: Vec::new(), line: 0, replaced: false, silent,
+        scratch: Vec::new(), pending: Vec::new(), line: 0, replaced: false, silent, codeset,
     };
     state.process(program, io)
 }
@@ -40,6 +46,7 @@ struct State<'a> {
     line: u64,
     replaced: bool,
     silent: bool,
+    codeset: LocaleCodeset,
 }
 
 impl State<'_> {
@@ -279,7 +286,11 @@ impl State<'_> {
             if !empty {
                 nonempty_end = Some(end);
             }
-            search = end + usize::from(empty);
+            search = if empty {
+                end + self.codeset.first_character_width(&self.pattern[end..]).max(1)
+            } else {
+                end
+            };
         }
         if replaced {
             extend(&mut self.scratch, &self.pattern[copied..])?;

@@ -45,6 +45,16 @@ cases = (
     (br"""sed 's/{/b/' /empty""", b"", 0),
     (br"""sed 's/[x/y/' /one""", invalid, 1),
     (br"""sed -e 'b missing' /one""", invalid, 1),
+    (r"""printf 'Ж🙂\nxy\n' | LC_ALL=C.UTF-8 sed -n 's/^\([[:alpha:]]\)\(.\)$/\2:\1/p'""".encode(),
+     "🙂:Ж\ny:x\n".encode(), 0),
+    (r"""printf 'é🙂\n' | LC_ALL=C.UTF-8 sed -E 's/(.)/[\1]/g'""".encode(), "[é][🙂]\n".encode(), 0),
+    (r"""printf 'é🙂\n' | LC_ALL=C.UTF-8 sed 's/x*/-/g'""".encode(), "-é-🙂-\n".encode(), 0),
+    (r"""printf 'Ж\nж\n' | LC_ALL=C.UTF-8 sed -n '/^ж$/p;s/ж/X/ip'""".encode(), "X\nж\nX\n".encode(), 0),
+    (br'''printf '\300\n' | LC_ALL=ru_RU.CP1251 sed "s/$(printf '\340')/X/i"''', b"X\n", 0),
+    (r"""printf 'é\n' | LC_ALL=C LC_CTYPE=C.UTF-8 sed 's/./X/g'""".encode(), b"XX\n", 0),
+    (b"localedef -i /collation -f UTF-8 /tmp/sed-locale >/dev/null && "
+     br"""printf 'ch\nc\n' | LOCPATH=/tmp LC_COLLATE=sed-locale sed 's/^[[.ch.]]$/X/'""",
+     b"X\nc\n", 0),
 )
 
 files = {
@@ -60,6 +70,8 @@ files = {
     "text": b"2i\\\nheader\n2a\\\nfooter\n3,4c\\\nchanged\n",
     "read-write": b"1r /insert\n1w /tmp/sed-writes\n2s/two/TWO/w /tmp/sed-writes\n",
     "insert": b"inserted\n",
+    "collation": b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
+                 b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n',
 }
 
 
@@ -76,7 +88,7 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "sed", "printf", "cat"):
+        for name in ("sh", "sed", "printf", "cat", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in files.items():
             add(archive, name, data)

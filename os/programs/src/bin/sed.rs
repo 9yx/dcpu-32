@@ -14,7 +14,11 @@ mod script;
 use alloc::vec::Vec;
 use core::mem;
 use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
-use dcpu32_user::{EINTR, EINVAL, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, open, open_mode, read};
+use dcpu32_user::{
+    EINTR, EINVAL, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, open, open_mode, read,
+    ffi::{LC_COLLATE, ctype_codeset, locale_name_from_environment, locale_regex_case,
+        named_collation, select_environment_ctype},
+};
 use execute::Io;
 use lines::{BufferedOutput, LineReader};
 use script::{extend, push};
@@ -71,7 +75,11 @@ fn run(start: &Startup<'_>) -> i32 {
             return report(b"", b"cannot allocate script");
         }
     }
-    let program = match script::compile(&source, extended) {
+    let _ = unsafe { select_environment_ctype() };
+    let collation = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        .and_then(|name| named_collation(name).ok())
+        .and_then(|profile| profile.pattern_record());
+    let program = match script::compile(&source, extended, locale_regex_case(), collation) {
         Ok(program) => program,
         Err(EINVAL) => return report(b"", b"invalid editing script"),
         Err(_) => return report(b"", b"cannot compile editing script"),
@@ -83,7 +91,7 @@ fn run(start: &Startup<'_>) -> i32 {
             return report(path, b"cannot open script output file");
         }
     }
-    let result = execute::run(&program, silent || source.starts_with(b"#n"), &mut io);
+    let result = execute::run(&program, silent || source.starts_with(b"#n"), ctype_codeset(), &mut io);
     if result.and(io.finish()).is_err() {
         let message = if result == Err(EINVAL) { b"invalid editing operation".as_slice() }
             else { b"cannot read input or write output" };

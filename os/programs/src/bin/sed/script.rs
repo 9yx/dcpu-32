@@ -1,6 +1,12 @@
 //! Parse a sed script into commands with resolved branch and group targets.
 use alloc::vec::Vec;
-use dcpu32_user::{EINVAL, ENOMEM, EOVERFLOW, regex::{CaptureRegex, CompileError, Syntax}};
+use dcpu32_user::{
+    EINVAL, ENOMEM, EOVERFLOW,
+    encoding::case::CaseMapping,
+    ffi::locale_regex_class,
+    locale_data::collation::CollationRecord,
+    regex::{CaptureRegex, CompileError, Syntax},
+};
 
 pub(super) fn push<T>(values: &mut Vec<T>, value: T) -> Result<(), u32> {
     values.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -61,9 +67,12 @@ pub(super) struct Program<'a> {
     pub(super) outputs: Vec<&'a [u8]>,
 }
 
-pub(super) fn compile(source: &[u8], extended: bool) -> Result<Program<'_>, u32> {
+pub(super) fn compile<'a>(
+    source: &'a [u8], extended: bool, case: CaseMapping, collation: Option<CollationRecord<'static>>,
+) -> Result<Program<'a>, u32> {
     Parser {
         rest: source, syntax: if extended { Syntax::Extended { minimal: false } } else { Syntax::Basic },
+        case, collation,
         program: Program { instructions: Vec::new(), regexes: Vec::new(), outputs: Vec::new() },
         groups: Vec::new(), labels: Vec::new(),
     }.parse()
@@ -72,6 +81,8 @@ pub(super) fn compile(source: &[u8], extended: bool) -> Result<Program<'_>, u32>
 struct Parser<'a> {
     rest: &'a [u8],
     syntax: Syntax,
+    case: CaseMapping,
+    collation: Option<CollationRecord<'static>>,
     program: Program<'a>,
     groups: Vec<usize>,
     labels: Vec<(&'a [u8], usize)>,
@@ -288,7 +299,10 @@ impl<'a> Parser<'a> {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                let regex = CaptureRegex::compile(&bytes, self.syntax).map_err(|error| match error {
+                // A later substitution can reuse an earlier address with the i flag.
+                let regex = CaptureRegex::compile_with_ctype(
+                    &bytes, self.syntax, locale_regex_class, self.collation, self.case, true,
+                ).map_err(|error| match error {
                     CompileError::Syntax(_) => EINVAL,
                     CompileError::Space => ENOMEM,
                 })?;
