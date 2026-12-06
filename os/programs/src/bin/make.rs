@@ -11,7 +11,7 @@ mod description;
 use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
-use dcpu32_user::{close, open_mode, read, spawn::posix_spawn, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_WRONLY};
+use dcpu32_user::{close, open, open_mode, read, spawn::posix_spawn, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
 
 use build::{Options, Port, Timestamp};
 use description::{split, Automatic, Description, Origin};
@@ -144,8 +144,18 @@ fn run(start: &Startup<'_>) -> i32 {
     description.define(b"MAKE", start.name().unwrap_or(b"make"), Origin::Default);
     description.define(b"SHELL", b"/bin/sh", Origin::Default);
     if !invocation.no_inference_defaults {
-        for (name, value) in [(b"AR".as_slice(), b"ar".as_slice()), (b"CC", b"c17"), (b"CFLAGS", b""), (b"LDFLAGS", b"")] {
+        for (name, value) in [
+            (b"AR".as_slice(), b"ar".as_slice()), (b"ARFLAGS", b"-rv"),
+            (b"CC", b"c17"), (b"CFLAGS", b"-O 1"), (b"LDFLAGS", b""),
+            (b"YACC", b"yacc"), (b"YFLAGS", b""), (b"LEX", b"lex"), (b"LFLAGS", b""),
+        ] {
             description.define(name, value, Origin::Default);
+        }
+        if description.parse(b"built-in rules", include_bytes!("make/defaults.mk"), |_, _, _| {
+            Err(b"unexpected include in built-in rules")
+        }).is_err() {
+            diagnostic(NAME, b"", b"invalid built-in rules");
+            return 2;
         }
     }
     let environment_origin = if invocation.environment_overrides { Origin::OverrideEnvironment } else { Origin::Environment };
@@ -161,7 +171,11 @@ fn run(start: &Startup<'_>) -> i32 {
     }
     let makeflags = invocation.makeflags();
     description.define(b"MAKEFLAGS", &makeflags[b"MAKEFLAGS=".len()..], Origin::CommandLine);
-    if !load_description(&mut description, &invocation.files) {
+    let mut environment: Vec<_> = start.environment()
+        .filter(|entry| !entry.starts_with(b"MAKEFLAGS=")).collect();
+    environment.push(&makeflags);
+    let mut port = Guest { environment, shell: Vec::new() };
+    if !load_description(&mut description, &invocation, &mut port) {
         return 2;
     }
     if invocation.dump && dump_description(&description).is_err() {
@@ -175,25 +189,18 @@ fn run(start: &Startup<'_>) -> i32 {
             return 2;
         }
     }
-    let shell = match description.expand(b"$(SHELL)", Automatic::default()) {
-        Ok(shell) if !shell.is_empty() => shell,
-        _ => {
-            diagnostic(NAME, b"SHELL", b"invalid shell path");
-            return 2;
-        }
-    };
-    let mut environment: Vec<_> = start.environment()
-        .filter(|entry| !entry.starts_with(b"MAKEFLAGS=")).collect();
-    environment.push(&makeflags);
-    let mut port = Guest { environment, shell };
+    if port.select_shell(&description).is_err() {
+        diagnostic(NAME, b"SHELL", b"invalid shell path");
+        return 2;
+    }
     build::run(&description, &invocation.goals, &invocation.options, &mut port)
 }
 
-fn load_description(description: &mut Description, files: &[Vec<u8>]) -> bool {
-    if files.is_empty() {
+fn load_description(description: &mut Description, invocation: &Invocation, port: &mut Guest<'_>) -> bool {
+    if invocation.files.is_empty() {
         for path in [b"makefile".as_slice(), b"Makefile"] {
             match input(path, read_file) {
-                Ok(data) => return parse_description(description, path, &data),
+                Ok(data) => return parse_description(description, path, &data, &invocation.options, port),
                 Err(ENOENT) => (),
                 Err(_) => {
                     diagnostic(NAME, path, b"cannot read makefile");
@@ -204,8 +211,8 @@ fn load_description(description: &mut Description, files: &[Vec<u8>]) -> bool {
         // Explicit existing file targets are valid even without a makefile.
         return true;
     }
-    files.iter().all(|path| match input(path, read_file) {
-        Ok(data) => parse_description(description, path, &data),
+    invocation.files.iter().all(|path| match input(path, read_file) {
+        Ok(data) => parse_description(description, path, &data, &invocation.options, port),
         Err(_) => {
             diagnostic(NAME, path, b"cannot read makefile");
             false
@@ -224,13 +231,29 @@ fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
     }
 }
 
-fn parse_description(description: &mut Description, path: &[u8], data: &[u8]) -> bool {
-    if let Err((line, message)) = description.parse(data) {
+fn parse_description(description: &mut Description, path: &[u8], data: &[u8], options: &Options, port: &mut Guest<'_>) -> bool {
+    let result = description.parse(path, data, |current, path, optional| {
+        port.select_shell(current)?;
+        if build::remake_include(current, path, options, port).is_err() && !optional {
+            return Err(b"include rule failed".as_slice());
+        }
+        let fd = match open(path, O_RDONLY) {
+            Ok(fd) => fd,
+            Err(_) if optional => return Ok(None),
+            Err(_) => {
+                diagnostic(NAME, path, b"cannot open include file");
+                return Err(b"required include could not be opened");
+            }
+        };
+        let data = read_file(fd);
+        let closed = close(fd);
+        data.and_then(|data| closed.map(|()| Some(data))).map_err(|_| b"cannot read include file".as_slice())
+    });
+    if let Err(description::FileError { mut path, line, message }) = result {
         let mut digits = [0; 20];
-        let mut location = path.to_vec();
-        location.push(b':');
-        location.extend_from_slice(number(line as u64, &mut digits));
-        diagnostic(NAME, &location, message);
+        path.push(b':');
+        path.extend_from_slice(number(line as u64, &mut digits));
+        diagnostic(NAME, &path, message);
         return false;
     }
     true
@@ -263,6 +286,17 @@ fn dump_description(description: &Description) -> Result<(), u32> {
 struct Guest<'a> {
     environment: Vec<&'a [u8]>,
     shell: Vec<u8>,
+}
+
+impl Guest<'_> {
+    fn select_shell(&mut self, description: &Description) -> Result<(), &'static [u8]> {
+        let shell = description.expand(b"$(SHELL)", Automatic::default())?;
+        if shell.is_empty() {
+            return Err(b"invalid shell path");
+        }
+        self.shell = shell;
+        Ok(())
+    }
 }
 
 impl Port for Guest<'_> {

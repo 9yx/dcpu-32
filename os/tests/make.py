@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -31,6 +31,27 @@ other: cycle
 extra = b""".SILENT: extra
 extra: ; echo accessory
 inherited: ; @echo "$(WORD)"
+"""
+inference = b""".SUFFIXES:
+.SUFFIXES: .one .two .out
+.one.out:
+	@echo preliminary > $@
+.one.out:
+	@echo "$* from $< affected by $?" > $@
+.two.out:
+	@echo wrong > $@
+/tmp/tgt.out: /tmp/header
+"""
+outer = b"""/tmp/generated.mk:
+	@echo 'GENERATED = generated' > $@
+LIST = common.mk /tmp/generated.mk
+include $(LIST)
+-include /tmp/optional-missing
+included:
+	@echo "$(COMMON) $(NESTED) $(GENERATED)"
+"""
+common = b"""COMMON = common
+include nested.mk
 """
 script = b"""set -e
 echo input > /tmp/input
@@ -60,6 +81,21 @@ if /bin/make cycle 2>/tmp/ignored; then exit 33; else test "$?" -eq 2; fi
 /bin/make -f /Makefile -f /extra.mk extra
 /bin/make 'WORD=two words' recursive
 echo 'inline: ; @echo hash#value' | /bin/make -f - inline
+/bin/make -n -f /rules/main.mk included > /tmp/include-preview
+test -f /tmp/generated.mk
+/bin/make -f /rules/main.mk included
+if /bin/make -f /missing-include.mk 2>/tmp/ignored; then exit 34; else test "$?" -eq 2; fi
+if /bin/make -f /include-cycle.mk 2>/tmp/ignored; then exit 35; else test "$?" -eq 2; fi
+/bin/cat /tmp/ignored
+: > /tmp/tgt.one
+: > /tmp/tgt.two
+: > /tmp/header
+/bin/make -r -f /inference.mk /tmp/tgt.out
+/bin/cat /tmp/tgt.out
+echo '#!/bin/sh' > /tmp/tool.sh
+if /bin/make -r -f /empty.mk /tmp/tool 2>/tmp/ignored; then exit 36; else test "$?" -eq 2; fi
+/bin/make -s -f /empty.mk /tmp/tool
+test -x /tmp/tool
 echo make-ok
 """
 expected = b"\n".join([
@@ -76,6 +112,9 @@ expected = b"\n".join([
     b"accessory",
     b"two words",
     b"hash#value",
+    b"common nested generated",
+    b"make: /include-cycle.mk:1: include cycle",
+    b"/tmp/tgt from /tmp/tgt.one affected by /tmp/header /tmp/tgt.one",
     b"make-ok",
     b"$ exit 0",
     b"console: stopped",
@@ -87,16 +126,24 @@ with TemporaryDirectory() as temporary:
     disk = directory / "make.ustar"
     events = directory / "uart.events"
     with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
-        entry = tarfile.TarInfo("bin")
-        entry.type = tarfile.DIRTYPE
-        entry.mode = 0o755
-        archive.addfile(entry)
-        for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo)):
+        for directory_name in ("bin", "rules"):
+            entry = tarfile.TarInfo(directory_name)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            archive.addfile(entry)
+        for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
+                           ("cp", cp), ("chmod", chmod)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
                 archive.addfile(entry, program)
-        for name, contents in (("Makefile", rules), ("extra.mk", extra), ("checks", script)):
+        for name, contents in (
+            ("Makefile", rules), ("extra.mk", extra), ("checks", script),
+            ("rules/main.mk", outer), ("common.mk", common), ("nested.mk", b"NESTED = nested\n"),
+            ("inference.mk", inference), ("empty.mk", b""),
+            ("missing-include.mk", b"include /not-present.mk\n"),
+            ("include-cycle.mk", b"include /include-cycle.mk\n"),
+        ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
             archive.addfile(entry, BytesIO(contents))

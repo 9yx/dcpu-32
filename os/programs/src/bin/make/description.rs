@@ -34,9 +34,23 @@ pub(super) struct Automatic<'a> {
     pub target: &'a [u8],
     pub first: &'a [u8],
     pub newer: &'a [u8],
+    pub stem: Option<&'a [u8]>,
 }
 
 type ParseError = &'static [u8];
+pub(super) struct FileError {
+    pub path: Vec<u8>,
+    pub line: usize,
+    pub message: ParseError,
+}
+
+#[derive(Default)]
+struct PendingRule {
+    targets: Vec<Vec<u8>>,
+    has_recipe: bool,
+}
+
+const INCLUDE_DEPTH: usize = 32;
 const EXPANSION_DEPTH: usize = 64;
 const EXPANSION_BYTES: usize = 1024 * 1024;
 
@@ -48,14 +62,24 @@ impl Description {
         self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate: false });
     }
 
-    pub fn parse(&mut self, input: &[u8]) -> Result<(), (usize, ParseError)> {
+    pub fn parse(
+        &mut self, path: &[u8], input: &[u8],
+        mut include: impl FnMut(&Description, &[u8], bool) -> Result<Option<Vec<u8>>, ParseError>,
+    ) -> Result<(), FileError> {
+        self.parse_file(path, input, &mut PendingRule::default(), &mut alloc::vec![path.to_vec()], &mut include)
+    }
+
+    fn parse_file(
+        &mut self, path: &[u8], input: &[u8], pending: &mut PendingRule, stack: &mut Vec<Vec<u8>>,
+        include: &mut impl FnMut(&Description, &[u8], bool) -> Result<Option<Vec<u8>>, ParseError>,
+    ) -> Result<(), FileError> {
+        let error = |line, message| FileError { path: path.to_vec(), line, message };
         if input.contains(&0) {
-            return Err((1, b"NUL byte in makefile"));
+            return Err(error(1, b"NUL byte in makefile"));
         }
         let mut lines = input.split_inclusive(|&byte| byte == b'\n').enumerate();
-        let mut targets = Vec::new();
-        let mut has_recipe = false;
         while let Some((line_number, line)) = lines.next() {
+            let fail = |message| error(line_number + 1, message);
             let recipe = line.starts_with(b"\t");
             let mut line = line.strip_suffix(b"\n").unwrap_or(line).to_vec();
             while trailing_escape(&line) {
@@ -71,19 +95,37 @@ impl Description {
                 }
             }
 
-            let result = if recipe && !targets.is_empty() {
-                self.add_recipe(&targets, &line[1..], &mut has_recipe)
+            let result = if recipe && !pending.targets.is_empty() {
+                self.add_recipe(&pending.targets, &line[1..], &mut pending.has_recipe)
             } else {
                 let parts = strip_comment(&line, assignment(trim(&line)).is_none());
+                if let Some((argument, optional)) = include_argument(&parts) {
+                    let paths = self.expand(argument, Automatic::default()).map_err(fail)?;
+                    for child in words(&paths) {
+                        if stack.iter().any(|entry| entry == child) {
+                            return Err(fail(b"include cycle"));
+                        }
+                        if stack.len() > INCLUDE_DEPTH {
+                            return Err(fail(b"include nesting exceeds 32 files"));
+                        }
+                        if let Some(data) = include(self, child, optional).map_err(fail)? {
+                            stack.push(child.to_vec());
+                            let result = self.parse_file(child, &data, pending, stack, include);
+                            stack.pop();
+                            result?;
+                        }
+                    }
+                    continue;
+                }
                 let text = trim(&parts);
                 if text.is_empty() {
                     continue;
                 }
-                targets.clear();
-                has_recipe = false;
-                self.parse_rule(text, &mut targets, &mut has_recipe)
+                pending.targets.clear();
+                pending.has_recipe = false;
+                self.parse_rule(text, &mut pending.targets, &mut pending.has_recipe)
             };
-            result.map_err(|error| (line_number + 1, error))?;
+            result.map_err(fail)?;
         }
         Ok(())
     }
@@ -107,7 +149,12 @@ impl Description {
             if self.first_goal.is_none() && (!target.starts_with(b".") || target.contains(&b'/')) {
                 self.first_goal = Some(target.clone());
             }
-            self.rules.entry(target.clone()).or_default().prerequisites.extend(prerequisites.iter().cloned());
+            let rule = self.rules.entry(target.clone()).or_default();
+            if target == b".SUFFIXES" && prerequisites.is_empty() {
+                rule.prerequisites.clear();
+            } else {
+                rule.prerequisites.extend(prerequisites.iter().cloned());
+            }
         }
         if let Some(recipe) = recipe {
             self.add_recipe(targets, trim_left(recipe), has_recipe)?;
@@ -117,9 +164,13 @@ impl Description {
 
     fn add_recipe(&mut self, targets: &[Vec<u8>], recipe: &[u8], has_recipe: &mut bool) -> Result<(), ParseError> {
         for target in targets {
+            let inference = self.inference_name(target);
             let rule = self.rules.get_mut(target).expect("parsed target");
             if !*has_recipe && !rule.recipes.is_empty() {
-                return Err(b"target has more than one recipe");
+                if !inference {
+                    return Err(b"target has more than one recipe");
+                }
+                rule.recipes.clear();
             }
             rule.recipes.push(recipe.to_vec());
         }
@@ -192,11 +243,13 @@ impl Description {
             b"@" => Some(automatic.target),
             b"<" => Some(automatic.first),
             b"?" => Some(automatic.newer),
-            b"*" => Some(stem(automatic.target)),
+            b"*" => Some(automatic.stem.unwrap_or_else(|| stem(automatic.target))),
             b"@D" => Some(directory(automatic.target)),
             b"@F" => Some(basename(automatic.target)),
             b"<D" => Some(directory(automatic.first)),
             b"<F" => Some(basename(automatic.first)),
+            b"*D" => Some(directory(automatic.stem.unwrap_or_else(|| stem(automatic.target)))),
+            b"*F" => Some(basename(automatic.stem.unwrap_or_else(|| stem(automatic.target)))),
             _ => None,
         };
         if let Some(value) = auto {
@@ -233,6 +286,23 @@ impl Description {
     pub fn macros(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.macros.iter().map(|(name, entry)| (name.as_slice(), entry.value.as_slice()))
     }
+
+    pub fn suffixes(&self) -> &[Vec<u8>] {
+        self.rules.get(b".SUFFIXES".as_slice()).map_or(&[], |rule| &rule.prerequisites)
+    }
+
+    fn inference_name(&self, name: &[u8]) -> bool {
+        self.suffixes().iter().any(|prefix| {
+            name.strip_prefix(prefix.as_slice())
+                .is_some_and(|tail| tail.is_empty() || self.suffixes().iter().any(|suffix| suffix == tail))
+        })
+    }
+}
+
+fn include_argument(line: &[u8]) -> Option<(&[u8], bool)> {
+    let (argument, optional) = line.strip_prefix(b"include").map(|rest| (rest, false))
+        .or_else(|| line.strip_prefix(b"-include").map(|rest| (rest, true)))?;
+    argument.first().is_some_and(|byte| matches!(byte, b' ' | b'\t')).then_some((argument, optional))
 }
 
 pub(super) fn split(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {

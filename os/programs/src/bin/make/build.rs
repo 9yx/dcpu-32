@@ -51,6 +51,24 @@ pub(super) fn run(description: &Description, goals: &[Vec<u8>], options: &Option
     if failed { 2 } else { i32::from(options.question && out_of_date) }
 }
 
+pub(super) fn remake_include(description: &Description, path: &[u8], invocation: &Options, port: &mut impl Port) -> Result<(), ()> {
+    let options = Options { silent: invocation.silent, ignore: invocation.ignore, ..Options::default() };
+    let mut build = Build { description, options: &options, port, state: BTreeMap::new() };
+    if description.rules.contains_key(path)
+        || build.infer(path, false).is_some()
+        || (description.rules.contains_key(b".DEFAULT".as_slice()) && build.port.modified(path)? == None)
+    {
+        build.visit(path, 0)?;
+    }
+    Ok(())
+}
+
+struct Inference<'a> {
+    source: Vec<u8>,
+    stem: &'a [u8],
+    rule: &'a Rule,
+}
+
 struct Build<'a, P> {
     description: &'a Description,
     options: &'a Options,
@@ -58,7 +76,7 @@ struct Build<'a, P> {
     state: BTreeMap<Vec<u8>, State>,
 }
 
-impl<P: Port> Build<'_, P> {
+impl<'a, P: Port> Build<'a, P> {
     fn visit(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
         match self.state.get(target) {
             Some(State::Finished(result)) => return *result,
@@ -81,19 +99,27 @@ impl<P: Port> Build<'_, P> {
             self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
         };
         let rule = self.description.rules.get(target);
+        let inference = if phony || rule.is_some_and(|entry| !entry.recipes.is_empty()) {
+            None
+        } else {
+            self.infer(target, rule.is_some())
+        };
         let default = self.description.rules.get(b".DEFAULT".as_slice());
-        if rule.is_none() && !phony && stamp.is_none() && default.is_none() {
+        if rule.is_none() && inference.is_none() && !phony && stamp.is_none() && default.is_none() {
             return self.error(target, b"no rule to make target");
         }
         let ordinary_file = rule.is_none() && !phony && stamp.is_some();
         let fallback = if ordinary_file { None } else { default };
         let recipes = rule.filter(|rule| !rule.recipes.is_empty())
+            .or(inference.as_ref().map(|inferred| inferred.rule))
             .or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
         let dependencies = rule.map_or(&[][..], |rule| rule.prerequisites.as_slice());
+        let implicit = inference.as_ref().map(|inferred| &inferred.source)
+            .filter(|source| !dependencies.contains(source));
         let mut newer = Vec::new();
         let mut first = None;
         let mut failed = false;
-        for prerequisite in dependencies {
+        for prerequisite in dependencies.iter().chain(implicit) {
             // Evaluation is sequential, so a WAIT boundary is already observed.
             if prerequisite == b".WAIT" { continue; }
             first.get_or_insert(prerequisite.as_slice());
@@ -114,7 +140,11 @@ impl<P: Port> Build<'_, P> {
             return Ok(ResultStamp { stamp, updated: false });
         }
         let automatic = Automatic {
-            target, first: first.unwrap_or(if rule.is_none() { target } else { b"" }), newer: &newer,
+            target,
+            first: inference.as_ref().map(|inferred| inferred.source.as_slice())
+                .or(first).unwrap_or(if rule.is_none() { target } else { b"" }),
+            newer: &newer,
+            stem: inference.as_ref().map(|inferred| inferred.stem),
         };
         if self.options.touch && !phony && !recipes.is_empty() {
             self.port.touch(target, self.options.silent || self.special(b".SILENT", target, true))
@@ -122,6 +152,33 @@ impl<P: Port> Build<'_, P> {
         }
         self.execute(target, recipes, automatic)?;
         Ok(ResultStamp { stamp, updated: true })
+    }
+
+    fn infer<'b>(&mut self, target: &'b [u8], explicit: bool) -> Option<Inference<'b>>
+    where
+        'a: 'b,
+    {
+        let suffixes = self.description.suffixes();
+        let suffix = suffixes.iter().find(|suffix| target.ends_with(suffix));
+        let name = target.rsplit(|&byte| byte == b'/').next().unwrap_or(target);
+        let (stem, target_suffix) = match suffix {
+            Some(suffix) => (&target[..target.len() - suffix.len()], suffix.as_slice()),
+            None if !explicit && !name.contains(&b'.') => (target, b"".as_slice()),
+            None => return None,
+        };
+        for source_suffix in suffixes {
+            let mut name = source_suffix.clone();
+            name.extend_from_slice(target_suffix);
+            let Some(rule) = self.description.rules.get(&name).filter(|rule| !rule.recipes.is_empty()) else {
+                continue;
+            };
+            let mut source = stem.to_vec();
+            source.extend_from_slice(source_suffix);
+            if source != target && self.port.modified(&source).is_ok_and(|stamp| stamp.is_some()) {
+                return Some(Inference { source, stem, rule });
+            }
+        }
+        None
     }
 
     fn execute(&mut self, target: &[u8], recipes: &[Vec<u8>], automatic: Automatic<'_>) -> Result<(), ()> {
