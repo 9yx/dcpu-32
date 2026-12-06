@@ -4,6 +4,7 @@ pub const PATHNAME_ORDER_OPTION: &[u8] = b"--dcpu32-pathname-order";
 
 use core::{cmp::Ordering, ops::Range};
 use dcpu32_user::encoding::conversion::LocaleCodeset;
+use crate::tabs::Character;
 
 const BLANKS: u8 = 1 << 0;
 const DICTIONARY: u8 = 1 << 1;
@@ -33,17 +34,21 @@ impl Modifiers {
         self.0 & flag != 0
     }
 
+    pub fn uses_locale_blanks(self) -> bool {
+        self.0 & (BLANKS | NUMERIC) != 0
+    }
+
     fn direction(self, order: Ordering) -> Ordering {
         if self.has(REVERSE) { order.reverse() } else { order }
     }
 
-    fn compare(self, left: &[u8], right: &[u8], collate: &Collate<'_>) -> Ordering {
+    fn compare(self, left: &[u8], right: &[u8], order: &Order<'_>) -> Ordering {
         let order = if self.has(NUMERIC) {
-            Decimal::parse(left).cmp(Decimal::parse(right))
+            Decimal::parse(order.strip_blanks(left)).cmp(Decimal::parse(order.strip_blanks(right)))
         } else if self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0 {
             self.characters(left).cmp(self.characters(right))
         } else {
-            collate(left, right)
+            (order.collate)(left, right)
         };
         self.direction(order)
     }
@@ -94,10 +99,9 @@ impl Key {
 
     fn extract<'a>(&self, line: &'a [u8], order: &Order<'_>) -> &'a [u8] {
         let bounds = |position: Position, skip: bool| {
-            let mut field = field_range(line, order.separator, position.field);
+            let mut field = order.field_range(line, position.field);
             if skip {
-                let blanks = line[field.clone()].iter().take_while(|&&byte| is_blank(byte)).count();
-                field.start += blanks;
+                field.start += order.span(&line[field.clone()], true);
             }
             field
         };
@@ -152,38 +156,6 @@ fn is_blank(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t')
 }
 
-fn strip_blanks(line: &[u8]) -> &[u8] {
-    &line[line.iter().take_while(|&&byte| is_blank(byte)).count()..]
-}
-
-fn field_range(line: &[u8], separator: Option<&[u8]>, field: usize) -> Range<usize> {
-    let mut start = 0;
-    if let Some(separator) = separator {
-        for (index, part) in crate::fields::split(line, Some(separator)).enumerate() {
-            let end = start + part.len();
-            if index + 1 == field {
-                return start..end;
-            }
-            start = end + separator.len();
-        }
-        return line.len()..line.len();
-    }
-    for index in 1..=field {
-        let blanks = line[start..].iter().take_while(|&&byte| is_blank(byte)).count();
-        let data = start + blanks;
-        let end = data + line[data..].iter().take_while(|&&byte| !is_blank(byte)).count();
-        if index == field {
-            return start..end;
-        }
-        if end == line.len() {
-            break;
-        }
-        // The next field includes the preceding sequence of blanks.
-        start = end;
-    }
-    line.len()..line.len()
-}
-
 /// Centralize the final tie-break and key equality so check, sort and merge agree.
 pub type Collate<'a> = dyn Fn(&[u8], &[u8]) -> Ordering + 'a;
 
@@ -199,18 +171,60 @@ pub struct Order<'a> {
     pub unique: bool,
     pub collate: &'a Collate<'a>,
     pub codeset: LocaleCodeset,
+    pub decode: &'a dyn Fn(&[u8]) -> Option<Character>,
 }
 
 impl Order<'_> {
+    fn span(&self, line: &[u8], blanks: bool) -> usize {
+        let mut offset = 0;
+        while offset < line.len() {
+            let character = (self.decode)(&line[offset..]).unwrap_or(Character::UNDECODED);
+            if character.blank != blanks { break; }
+            offset += character.bytes;
+        }
+        offset
+    }
+
+    fn strip_blanks<'a>(&self, line: &'a [u8]) -> &'a [u8] {
+        &line[self.span(line, true)..]
+    }
+
+    fn field_range(&self, line: &[u8], field: usize) -> Range<usize> {
+        let mut start = 0;
+        if let Some(separator) = self.separator {
+            for (index, part) in crate::fields::split(line, Some(separator)).enumerate() {
+                let end = start + part.len();
+                if index + 1 == field {
+                    return start..end;
+                }
+                start = end + separator.len();
+            }
+            return line.len()..line.len();
+        }
+        for index in 1..=field {
+            let data = start + self.span(&line[start..], true);
+            let end = data + self.span(&line[data..], false);
+            if index == field {
+                return start..end;
+            }
+            if end == line.len() {
+                break;
+            }
+            // The next field includes the preceding sequence of blanks.
+            start = end;
+        }
+        line.len()..line.len()
+    }
+
     pub fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
         let order = if self.keys.is_empty() {
-            let key = |line| if self.modifiers.has(BLANKS) { strip_blanks(line) } else { line };
-            self.modifiers.compare(key(left), key(right), self.collate)
+            let key = |line| if self.modifiers.has(BLANKS) { self.strip_blanks(line) } else { line };
+            self.modifiers.compare(key(left), key(right), self)
         } else {
             self.keys.iter().map(|key| {
                 let modifiers = if key.local.0 == 0 { self.modifiers } else { key.local };
                 let extract = |line| key.extract(line, self);
-                modifiers.compare(extract(left), extract(right), self.collate)
+                modifiers.compare(extract(left), extract(right), self)
             }).find(|&order| order != Ordering::Equal).unwrap_or(Ordering::Equal)
         };
         if order == Ordering::Equal && !self.unique {
@@ -228,9 +242,7 @@ struct Decimal<'a> {
 }
 
 impl<'a> Decimal<'a> {
-    fn parse(bytes: &'a [u8]) -> Self {
-        let blanks = bytes.iter().take_while(|&&byte| is_blank(byte)).count();
-        let text = &bytes[blanks..];
+    fn parse(text: &'a [u8]) -> Self {
         let (negative, text) = match text.strip_prefix(b"-") {
             Some(magnitude) => (true, magnitude),
             None => (false, text),
@@ -270,7 +282,7 @@ mod tests {
         for pair in values.windows(2) {
             assert_eq!(Decimal::parse(pair[0]).cmp(Decimal::parse(pair[1])), Ordering::Less);
         }
-        assert_eq!(Decimal::parse(b"\t -000.00").cmp(Decimal::parse(b"none")), Ordering::Equal);
+        assert_eq!(Decimal::parse(b"-000.00").cmp(Decimal::parse(b"none")), Ordering::Equal);
         assert_eq!(Decimal::parse(b"1.300text").cmp(Decimal::parse(b"001.3")), Ordering::Equal);
     }
 
@@ -278,13 +290,14 @@ mod tests {
     fn field_blanks_and_local_overrides_are_independent() {
         let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
         let codeset = LocaleCodeset::named(b"ISO-8859-1").unwrap();
-        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset };
+        let decode = |bytes: &[u8]| Some(Character { blank: is_blank(bytes[0]), ..Character::UNDECODED });
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode };
         assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
         assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
-        assert_eq!(field_range(b"word \t", None, 2), 4..6);
-        assert_eq!(field_range(b"word \t", None, 3), 6..6);
+        assert_eq!(order.field_range(b"word \t", 2), 4..6);
+        assert_eq!(order.field_range(b"word \t", 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }
