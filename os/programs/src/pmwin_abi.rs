@@ -149,6 +149,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     show_pointer: window::show_pointer,
     set_pointer: window::pointer::set_desktop,
     query_pointer: window::pointer::query_desktop,
+    load_accel_table: window::accelerator::load,
+    create_accel_table: window::accelerator::create,
+    destroy_accel_table: window::accelerator::destroy,
+    copy_accel_table: window::accelerator::copy,
 };
 
 fn device_rect(rect: RectL) -> Rect {

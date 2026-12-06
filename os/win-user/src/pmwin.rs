@@ -16,6 +16,8 @@ mod paint;
 pub use paint::Paint;
 mod pointer;
 pub use pointer::*;
+mod accelerator;
+pub use accelerator::AccelTable;
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -466,4 +468,8 @@ pub struct QueueApi {
     pub show_pointer: extern "C" fn(u32, u32) -> u32,
     pub set_pointer: extern "C" fn(u32, u32) -> u32,
     pub query_pointer: extern "C" fn(u32) -> u32,
+    pub load_accel_table: extern "C" fn(&Thread<'_>, u32, i32, u16) -> u32,
+    pub create_accel_table: unsafe extern "C" fn(&Thread<'_>, u32, *const u8) -> u32,
+    pub destroy_accel_table: extern "C" fn(u32) -> u32,
+    pub copy_accel_table: unsafe extern "C" fn(u32, *mut u8, u16) -> u16,
 }

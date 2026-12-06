@@ -828,6 +828,30 @@ pub extern "C" fn WINSHOWPOINTER(desktop: u32, show: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.show_pointer)(desktop, show) }
 }
 
+#[link_section = ".text.os2.102"]
+#[no_mangle]
+pub extern "C" fn WINLOADACCELTABLE(thread: &Thread<'_>, anchor: u32, fd: i32, id: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_accel_table)(thread, anchor, fd, id) }
+}
+
+#[link_section = ".text.os2.103"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATEACCELTABLE(thread: &Thread<'_>, anchor: u32, input: *const u8) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_accel_table)(thread, anchor, input) }
+}
+
+#[link_section = ".text.os2.104"]
+#[no_mangle]
+pub extern "C" fn WINDESTROYACCELTABLE(handle: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.destroy_accel_table)(handle) }
+}
+
+#[link_section = ".text.os2.108"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCOPYACCELTABLE(handle: u32, output: *mut u8, capacity: u16) -> u16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.copy_accel_table)(handle, output, capacity) }
+}
+
 #[link_section = ".text.os2.177"]
 #[no_mangle]
 pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handle: u32, flags: u32) -> u32 {

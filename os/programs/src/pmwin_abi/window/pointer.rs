@@ -1,9 +1,8 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, pointer::DESKTOP_POINTER_SIDE, Gpi, Point};
 use dcpu32_user::ninep::pm_queue::{self, pointer::{PointerShape, POINTER_SHAPE_BYTES, SHARED_POINTER, SYSTEM_POINTER}};
-use dcpu32_user::{fstat, pread, stat::{S_IFMT, S_IFREG}, EINTR};
 use dcpu32_win_user::pmwin::{system_pointer_size, PointerImage, PointerResource, DESKTOP_WINDOW, HWND_DESKTOP};
 
-use super::{alloc::vec::Vec, desktop_record, desktop_result, query_sys_value, session_window, WINDOWS};
+use super::{desktop_record, desktop_result, query_sys_value, read_resource_module, session_window, WINDOWS};
 
 fn dimensions(desktop: u32, pointer_size: bool) -> Point {
     let index = if pointer_size { 40 } else { 38 };
@@ -22,21 +21,7 @@ pub(in crate::pmwin_abi) extern "C" fn create(
 
 pub(in crate::pmwin_abi) extern "C" fn load(desktop: u32, module_fd: i32, id: u16) -> u32 {
     if !matches!(desktop, DESKTOP_WINDOW | HWND_DESKTOP) { return 0; }
-    let Ok(stat) = fstat(module_fd) else { return 0; };
-    let Ok(length) = usize::try_from(stat.st_size) else { return 0; };
-    if stat.st_mode & S_IFMT != S_IFREG || length < 64 || length > isize::MAX as usize { return 0; }
-    let mut file = Vec::new();
-    if file.try_reserve_exact(length).is_err() { return 0; }
-    file.resize(length, 0);
-    let mut offset = 0;
-    while offset < length {
-        match pread(module_fd, &mut file[offset..], offset as i64) {
-            Ok(0) => return 0,
-            Ok(count) => offset += count,
-            Err(EINTR) => continue,
-            Err(_) => return 0,
-        }
-    }
+    let Some(file) = read_resource_module(module_fd) else { return 0; };
     let Some(resource) = PointerResource::from_module(&file, id) else { return 0; };
     let size = dimensions(desktop, resource.pointer_size);
     resource.image(size).map_or(0, insert)

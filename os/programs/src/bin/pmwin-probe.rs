@@ -723,6 +723,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     }
 
     expect!(anchor != 0 && queue != 0);
+    check_accel_tables(&entry, &thread, anchor)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -1719,6 +1720,87 @@ fn check_system_pointer(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, f
         return Err(line!());
     }
     Ok(icon)
+}
+
+#[inline(never)]
+fn check_accel_tables(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, anchor: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use core::ptr::{null, null_mut};
+
+    let load: extern "C" fn(&Thread<'_>, u32, i32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(102, b"WINLOADACCELTABLE")?) };
+    let create: unsafe extern "C" fn(&Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(103, b"WINCREATEACCELTABLE")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(104, b"WINDESTROYACCELTABLE")?) };
+    let copy: unsafe extern "C" fn(u32, *mut u8, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(108, b"WINCOPYACCELTABLE")?) };
+    let original = [2, 0, 0xb5, 1, 0x12, 0, 0x21, 0, 0, 5, 9, 0, 0x78, 0, 1, 5];
+    let mut input = original;
+    let handle = unsafe { create(thread, anchor, input.as_ptr()) };
+    input.fill(0);
+    let empty = unsafe { create(thread, anchor, input.as_ptr()) };
+    if handle == 0 || empty == 0 || handle == empty
+        || unsafe { create(thread, 0, original.as_ptr()) } != 0
+        || unsafe { create(thread, anchor, null()) } != 0
+        || unsafe { create(thread, anchor, [0xffu8; 4].as_ptr()) } != 0
+        || unsafe { copy(empty, null_mut(), 0) } != 4
+        || destroy(empty) != 1
+        || unsafe { copy(handle, null_mut(), 0) } != 16
+    {
+        return Err(line!());
+    }
+    for limit in [0u16, 1, 3, 4, 5, 9, 10, 15, 16, 24] {
+        let mut output = [0xee; 24];
+        let count = usize::from(unsafe { copy(handle, output.as_mut_ptr(), limit) });
+        if count != usize::from(limit.min(16)) || output[..count] != original[..count]
+            || output[count..].iter().any(|&byte| byte != 0xee)
+        {
+            return Err(line!());
+        }
+    }
+    if destroy(handle) != 1 || destroy(handle) != 0 || unsafe { copy(handle, null_mut(), 0) } != 0 {
+        return Err(line!());
+    }
+
+    // One RT_ACCELTABLE segment in an OS/2 NE file.
+    let mut module = [0; 160];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 1;
+    module[64 + 34] = 64;
+    module[64 + 36] = 72;
+    module[64 + 38] = 76;
+    module[64 + 50] = 4;
+    module[64 + 52] = 1;
+    module[64 + 54] = 1;
+    module[128..132].copy_from_slice(&[9, 0, 16, 0]);
+    module[136..140].copy_from_slice(&[8, 0, 7, 0]);
+    module[144..].copy_from_slice(&original);
+
+    let path = b"/tmp/pmwin-accelerator.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        if load(thread, anchor, fd, 8) != 0 || load(thread, 0, fd, 7) != 0 { return Err(line!()); }
+        let loaded = load(thread, anchor, fd, 7);
+        if loaded == 0 || loaded == handle || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) {
+            return Err(line!());
+        }
+        Ok(loaded)
+    })();
+    let closed = close(fd);
+    let removed = unlink(path);
+    let loaded = result?;
+    if closed.is_err() || removed.is_err() { return Err(line!()); }
+    let mut output = [0; 16];
+    if unsafe { copy(loaded, output.as_mut_ptr(), 16) } != 16 || output != original || destroy(loaded) != 1 {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -19,6 +19,7 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
 pub(super) mod pointer;
+pub(super) mod accelerator;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn get_min_position(
@@ -74,6 +75,8 @@ struct ProcessWindows {
     procedures: [Option<WindowProcedure>; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
     pointers: alloc::vec::Vec<(u32, dcpu32_win_user::pmwin::PointerImage)>,
     last_pointer: u32,
+    accelerators: alloc::vec::Vec<(u32, dcpu32_user::allocator::Buffer<u8>)>,
+    last_accelerator: u32,
 }
 
 struct WindowRegistry {
@@ -92,6 +95,8 @@ static WINDOWS: WindowRegistry = WindowRegistry {
         procedures: [const { None }; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
         pointers: alloc::vec::Vec::new(),
         last_pointer: 0,
+        accelerators: alloc::vec::Vec::new(),
+        last_accelerator: 0,
     }),
 };
 
@@ -115,12 +120,36 @@ impl WindowRegistry {
             table.classes = [const { None }; CLASS_LIMIT];
             for entry in &mut table.procedures { *entry = None; }
             table.pointers.clear();
+            table.accelerators.clear();
             table.process = process;
         }
         let result = action(table);
         self.locking_process.store(0, Ordering::Release);
         Some(result)
     }
+}
+
+fn read_resource_module(fd: i32) -> Option<alloc::vec::Vec<u8>> {
+    use dcpu32_user::{fstat, pread, stat::{S_IFMT, S_IFREG}};
+
+    let stat = fstat(fd).ok()?;
+    let length = usize::try_from(stat.st_size).ok()?;
+    if stat.st_mode & S_IFMT != S_IFREG || !(64..=isize::MAX as usize).contains(&length) {
+        return None;
+    }
+    let mut file = alloc::vec::Vec::new();
+    file.try_reserve_exact(length).ok()?;
+    file.resize(length, 0);
+    let mut offset = 0;
+    while offset < length {
+        match pread(fd, &mut file[offset..], offset as i64) {
+            Ok(0) => return None,
+            Ok(count) => offset += count,
+            Err(EINTR) => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(file)
 }
 
 unsafe fn class_name<'a>(name: *const u8) -> Option<&'a [u8]> {
