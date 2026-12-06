@@ -101,7 +101,7 @@ impl Gpi<'_> {
         }
         let pel = self.surface.pel_for(self.resolve(color)?);
         self.draw_window(|ps| {
-            ps.draw_device_rectangle(rect, |surface, index| surface.store_pel(index, pel));
+            ps.draw_device_rectangle(rect, |surface, index, _| surface.store_pel(index, pel));
             Ok(())
         })
     }
@@ -109,13 +109,32 @@ impl Gpi<'_> {
     /// Complement the stored device pels inside a half-open device rectangle.
     pub fn invert_device_rectangle(&mut self, rect: Rect) {
         let _ = self.draw_window(|ps| {
-            ps.draw_device_rectangle(rect, |surface, index| surface.invert_pel(index));
+            ps.draw_device_rectangle(rect, |surface, index, _| surface.invert_pel(index));
             Ok(())
         });
     }
 
+    /// Apply a monochrome AND/XOR mask in device coordinates.
+    pub fn draw_device_mask(
+        &mut self, rect: Rect, mut masks: impl FnMut(Point) -> (bool, bool),
+    ) -> GpiResult<()> {
+        let black = self.surface.pel_for(Rgb::new(0, 0, 0));
+        let white = self.surface.pel_for(Rgb::new(255, 255, 255));
+        self.draw_window(|ps| {
+            ps.draw_device_rectangle(rect, |surface, index, point| {
+                match masks(point) {
+                    (false, false) => surface.store_pel(index, black),
+                    (false, true) => surface.store_pel(index, white),
+                    (true, false) => {}
+                    (true, true) => { surface.invert_pel(index); }
+                }
+            });
+            Ok(())
+        })
+    }
+
     fn draw_device_rectangle(
-        &mut self, rect: Rect, mut draw: impl FnMut(&mut DeviceContext<'_>, usize),
+        &mut self, rect: Rect, mut draw: impl FnMut(&mut DeviceContext<'_>, usize, Point),
     ) {
         let Some(bounds) = self.drawable_bounds().intersection(rect) else { return; };
         for y in bounds.bottom..bounds.top {
@@ -128,7 +147,7 @@ impl Gpi<'_> {
                     self.note_pick(point);
                     if self.display_enabled {
                         if let Some(index) = self.surface.index(point) {
-                            draw(&mut self.surface, index);
+                            draw(&mut self.surface, index, point);
                         }
                     }
                 }
@@ -631,6 +650,11 @@ impl<'a> Bitmap<'a> {
     #[inline]
     pub fn parameters(&self) -> BitmapInfo {
         self.info
+    }
+
+    /// Packed, bottom-up, DWORD-aligned scan lines of a monochrome bitmap.
+    pub fn monochrome_rows(&self) -> Option<(&[u8], usize)> {
+        (self.info.bits == 1).then(|| (self.raster().0, self.stride))
     }
 
     /// Store the bitmap header, physical dimensions, BGR palette and packed scan lines.

@@ -46,7 +46,9 @@ WinGetMinPosition reserves an icon position among sibling frames in a single gra
 
 WinSetWindowPos and WinSetMultWindowPos apply SWP_MAXIMIZE and SWP_RESTORE to standard frames. Maximizing saves the normal rectangle in the QWS restore words and uses WinGetMaxPosition for the new geometry. Restoring reads those words, including changes made by the application. Explicit SWP_MOVE or SWP_SIZE values override the corresponding saved fields. The WM_MINMAXFRAME handler can suppress the default transition. The graphics 9P service validates placement records before applying the frame state and geometry.
 
-SWP_MINIMIZE applies the icon placement through the same batch, including reservations from WinGetMinPosition. While minimized, the frame draws a default icon and caption, and its children are effectively hidden. Restoring shows the children according to their own visibility settings.
+SWP_MINIMIZE applies the icon placement through the same batch, including reservations from WinGetMinPosition. While minimized, the frame draws its assigned icon or the default icon, together with the caption, and its children are effectively hidden. Restoring shows the children according to their own visibility settings.
+
+WinCreatePointer copies a monochrome GPI bitmap into a process-owned HPOINTER. The bottom half holds the AND mask and the top half holds the XOR mask. The masks are scaled to the current system pointer or icon size. WinDrawPointer composites them in device coordinates and respects the presentation space's clip. A standard frame accepts the handle through WM_SETICON, returns it through WM_QUERYICON and redraws an already minimized frame when the icon changes. Passing zero to WM_SETICON restores the default icon. WinDestroyPointer releases the process's handle.
 
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 

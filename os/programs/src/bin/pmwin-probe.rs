@@ -1619,6 +1619,50 @@ fn check_minimized_paint(
     {
         return Err(line!());
     }
+    use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, Gpi};
+    use dcpu32_win_user::pmwin::{DP_NORMAL, WM_QUERYICON, WM_SETICON};
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let create: extern "C" fn(u32, Option<&Bitmap<'_>>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(88, b"WINCREATEPOINTER")?) };
+    let destroy: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(entry(89, b"WINDESTROYPOINTER")?) };
+    let draw: extern "C" fn(Option<&mut Gpi<'_>>, i16, i16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(177, b"WINDRAWPOINTER")?) };
+    let icon = {
+        let bitmap = Bitmap::new(BitmapInfo { width: 4, height: 2, bits: 1 }, &[],
+            &[0, 0, 0, 0, 0x80, 0, 0, 0]).map_err(|_| line!())?;
+        if create(frame, Some(&bitmap), 0, 0, 0) != 0 || create(HWND_DESKTOP, None, 0, 0, 0) != 0 {
+            return Err(line!());
+        }
+        create(HWND_DESKTOP, Some(&bitmap), 0, 0, 0)
+    };
+    if icon == 0 || send(thread, frame, WM_QUERYICON as u16, 0, 0) != 0
+        || send(thread, frame, WM_SETICON as u16, icon as usize, 0) != 1
+        || send(thread, frame, WM_QUERYICON as u16, 0, 0) != icon as usize
+        || update(thread, frame) != 1
+    {
+        return Err(line!());
+    }
+    let custom = pixels()?;
+    if custom[0] != before[0] || custom[1] != before[2] || custom[2] != before[1] {
+        return Err(line!());
+    }
+    drop(pixels);
+    let screen = get(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    if screen.is_null() || draw(Some(ps), origin.x as i16, origin.y as i16, icon, DP_NORMAL) != 1
+        || ps.pel_at(dcpu32_gpi::Point::new(origin.x, origin.y)) != before[2]
+        || release(screen, Some(&mut slot)) != 1
+    {
+        return Err(line!());
+    }
+    if destroy(icon) != 1 || destroy(icon) != 0
+        || send(thread, frame, WM_QUERYICON as u16, 0, 0) != 0
+        || send(thread, frame, WM_SETICON as u16, icon as usize, 0) != 0
+        || send(thread, frame, WM_SETICON as u16, 0, 0) != 1
+        || update(thread, frame) != 1
+    {
+        return Err(line!());
+    }
     Ok(())
 }
 

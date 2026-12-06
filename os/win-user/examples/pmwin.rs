@@ -3,6 +3,7 @@
 
 use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
+use dcpu32_gpi::bitmap::Bitmap;
 use dcpu32_win_user::Point;
 use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData};
 
@@ -777,6 +778,24 @@ pub extern "C" fn WINSETPOINTERPOS(thread: &Thread<'_>, desktop: u32, x: i16, y:
 #[no_mangle]
 pub extern "C" fn WINQUERYPOINTERPOS(thread: &Thread<'_>, desktop: u32, output: Option<&mut Point>) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_pointer_pos)(thread, desktop, output) }
+}
+
+#[link_section = ".text.os2.88"]
+#[no_mangle]
+pub extern "C" fn WINCREATEPOINTER(desktop: u32, bitmap: Option<&Bitmap<'_>>, pointer: u32, x: i16, y: i16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_pointer)(desktop, bitmap, pointer, x, y) }
+}
+
+#[link_section = ".text.os2.89"]
+#[no_mangle]
+pub extern "C" fn WINDESTROYPOINTER(handle: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.destroy_pointer)(handle) }
+}
+
+#[link_section = ".text.os2.177"]
+#[no_mangle]
+pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handle: u32, flags: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.draw_pointer)(ps, x, y, handle, flags) }
 }
 
 #[link_section = ".text.os2.86"]

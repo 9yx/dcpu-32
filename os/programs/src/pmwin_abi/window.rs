@@ -18,6 +18,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
+pub(super) mod pointer;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn get_min_position(
@@ -71,6 +72,8 @@ struct ProcessWindows {
     process: u32,
     classes: [Option<Class>; CLASS_LIMIT],
     procedures: [Option<WindowProcedure>; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
+    pointers: alloc::vec::Vec<(u32, dcpu32_win_user::pmwin::PointerImage)>,
+    last_pointer: u32,
 }
 
 struct WindowRegistry {
@@ -87,6 +90,8 @@ static WINDOWS: WindowRegistry = WindowRegistry {
         process: 0,
         classes: [const { None }; CLASS_LIMIT],
         procedures: [const { None }; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
+        pointers: alloc::vec::Vec::new(),
+        last_pointer: 0,
     }),
 };
 
@@ -109,6 +114,7 @@ impl WindowRegistry {
         if table.process != process {
             table.classes = [const { None }; CLASS_LIMIT];
             for entry in &mut table.procedures { *entry = None; }
+            table.pointers.clear();
             table.process = process;
         }
         let result = action(table);

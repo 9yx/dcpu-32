@@ -14,6 +14,8 @@ mod window;
 pub use window::*;
 mod paint;
 pub use paint::Paint;
+mod pointer;
+pub use pointer::{PointerImage, DP_HALFTONED, DP_INVERTED, DP_NORMAL};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -455,4 +457,7 @@ pub struct QueueApi {
     pub flash_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub get_max_position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
     pub get_min_position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>, Option<&Point>) -> u32,
+    pub create_pointer: extern "C" fn(u32, Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, u32, i16, i16) -> u32,
+    pub destroy_pointer: extern "C" fn(u32) -> u32,
+    pub draw_pointer: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, i16, i16, u32, u32) -> u32,
 }

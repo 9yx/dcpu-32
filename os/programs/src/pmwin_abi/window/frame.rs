@@ -4,8 +4,8 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
-    WM_MINMAXFRAME, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    DP_NORMAL, QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
+    WM_MINMAXFRAME, WM_QUERYICON, WM_SETICON, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_user::ninep::pm_queue::PmFramePlacement;
 use dcpu32_win_user::Point;
@@ -48,6 +48,7 @@ const CONTROL_CLASSES: [(u32, u16, &[u8], u32); 6] = [
 // Keep creation flags in the standard frame's window data, accessible to other queues.
 const FRAME_FLAGS_OFFSET: i16 = 70;
 const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
+const ICON_OFFSET: i16 = 64;
 const FLASH_PHASE_OFFSET: i16 = 68;
 const TID_FLASHWINDOW: u16 = 0xfffd;
 const FLASH_INTERVAL_MS: u32 = 500;
@@ -87,6 +88,17 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             1
         }
         WM_FLASHWINDOW => usize::from(set_flashing(thread, hwnd, first as u16 != 0)),
+        WM_SETICON => {
+            let handle = first as u32;
+            if handle != 0 && super::pointer::query(handle).is_none() { return 0; }
+            if set_window_ulong(thread, hwnd, ICON_OFFSET, handle) == 0 { return 0; }
+            if minimized(thread, hwnd) { super::invalidate_rect(thread, hwnd, None, 0); }
+            1
+        }
+        WM_QUERYICON => {
+            let handle = query_window_ulong(thread, hwnd, ICON_OFFSET);
+            if super::pointer::query(handle).is_some() { handle as usize } else { 0 }
+        }
         WM_TIMER if first as u16 == TID_FLASHWINDOW => {
             if let Some(phase) = flash_phase(thread, hwnd).filter(|phase| *phase != 0) {
                 let phase = if phase == AUDIBLE_FLASH_PHASES + 2 { AUDIBLE_FLASH_PHASES + 1 } else { phase + 1 };
@@ -395,6 +407,11 @@ fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
 fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool) -> usize {
     use super::alloc::boxed::Box;
 
+    let icon = if iconic {
+        super::pointer::query(query_window_ulong(thread, hwnd, ICON_OFFSET))
+    } else {
+        None
+    };
     let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
     let mut paint = dcpu32_win_user::pmwin::Paint::cached(&mut slot);
     let mut area = RectL::EMPTY;
@@ -402,8 +419,12 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: b
         if let Some(ps) = paint.try_presentation_space() {
             super::super::fill_rect(Some(ps), Some(&area), -14);
             if iconic {
-                super::super::fill_rect(Some(ps), Some(&RectL::new(8, 12, 24, 28)), -1);
-                super::super::fill_rect(Some(ps), Some(&RectL::new(9, 13, 23, 24)), -2);
+                if let Some(icon) = icon {
+                    icon.draw_in(ps, dcpu32_gpi::Rect::new(8, 12, 24, 28), DP_NORMAL);
+                } else {
+                    super::super::fill_rect(Some(ps), Some(&RectL::new(8, 12, 24, 28)), -1);
+                    super::super::fill_rect(Some(ps), Some(&RectL::new(9, 13, 23, 24)), -2);
+                }
             }
             if let Some(title) = title {
                 let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
