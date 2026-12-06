@@ -1685,7 +1685,8 @@ impl Kernel {
                         _ => return self.tasks[SERVER].error(EPERM),
                     };
                     if !matches!(ceiling, 0 | vm::PROT_WRITE)
-                        || (mode != 0 && (mode != vm::BORROW_KEEP_AVAILABLE || source != SERVER))
+                        || (mode != 0
+                            && (!matches!(mode, vm::BORROW_KEEP_AVAILABLE | vm::BORROW_SELECTED_PAGES) || source != SERVER))
                     {
                         return self.tasks[SERVER].error(EINVAL);
                     }

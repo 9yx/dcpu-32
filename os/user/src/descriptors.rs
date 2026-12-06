@@ -144,6 +144,7 @@ pub(crate) struct FileDescription {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypedMemoryMode {
     Selected,
+    Allocate,
     Contiguous,
     KeepAvailable,
 }
@@ -155,7 +156,7 @@ impl TypedMemoryMode {
             0 => Ok(Self::Selected),
             POSIX_TYPED_MEM_ALLOCATE_CONTIG => Ok(Self::Contiguous),
             POSIX_TYPED_MEM_MAP_ALLOCATABLE => Ok(Self::KeepAvailable),
-            POSIX_TYPED_MEM_ALLOCATE => Err(crate::ENOTSUP),
+            POSIX_TYPED_MEM_ALLOCATE => Ok(Self::Allocate),
             _ => Err(crate::EINVAL),
         }
     }

@@ -34,6 +34,17 @@ fn longest_run(mut free: u64) -> u32 {
     pages
 }
 
+fn first_free_pages(mut free: u64, pages: u32) -> Result<u64, u32> {
+    if free.count_ones() < pages {
+        return Err(ENOMEM);
+    }
+    let available = free;
+    for _ in 0..pages {
+        free &= free - 1;
+    }
+    Ok(available ^ free)
+}
+
 pub(super) type Publish = fn(u32, PreparedMapping, u32) -> Result<u32, u32>;
 pub(super) type MapShared = fn(
     u32, SharedMapping, &mut dyn FnMut(&mut [u8]) -> Result<(), u32>,
@@ -114,9 +125,11 @@ impl<D: BlockDevice> Server<'_, D> {
 
     pub const fn with_typed_ram_mappings(
         mut self, borrow: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
+        selected: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
         usage: fn(u32, u32) -> Result<u64, u32>,
     ) -> Self {
         self.borrow_keep_available = borrow;
+        self.borrow_selected = selected;
         self.borrowed_page_usage = usage;
         self
     }
@@ -237,9 +250,10 @@ impl<D: BlockDevice> Server<'_, D> {
         let file = *self.files.file_ref(index);
         let mode = file.typed_memory.ok_or(ENODEV)?;
         let size = u32::try_from(self.fs.stat(file.node)?.st_size).map_err(|_| EIO)?;
-        if mode == TypedMemoryMode::Contiguous {
+        if matches!(mode, TypedMemoryMode::Allocate | TypedMemoryMode::Contiguous) {
             let free = self.typed_free_pages(file.node, size)?;
-            Ok(longest_run(free) * PAGE_SIZE)
+            let pages = if mode == TypedMemoryMode::Allocate { free.count_ones() } else { longest_run(free) };
+            Ok(pages * PAGE_SIZE)
         } else {
             Ok(size)
         }
@@ -331,15 +345,21 @@ impl<D: BlockDevice> Server<'_, D> {
         {
             return Err(EINVAL);
         }
+        let mut selected = None;
         if let Some(mode) = description.typed_memory {
             let size = u32::try_from(stat.st_size).map_err(|_| EIO)?;
-            if mode == TypedMemoryMode::Contiguous {
+            if matches!(mode, TypedMemoryMode::Allocate | TypedMemoryMode::Contiguous) {
                 if request.offset != 0 { return Err(EINVAL); }
                 if rounded > size { return Err(ENOMEM); }
                 let free = self.typed_free_pages(node, size)?;
-                let starts = starts_for_run(free, rounded / PAGE_SIZE);
-                if starts == 0 { return Err(ENOMEM); }
-                request.offset = u64::from(starts.trailing_zeros()) * u64::from(PAGE_SIZE);
+                let pages = rounded / PAGE_SIZE;
+                if mode == TypedMemoryMode::Allocate {
+                    selected = Some(first_free_pages(free, pages)?);
+                } else {
+                    let starts = starts_for_run(free, pages);
+                    if starts == 0 { return Err(ENOMEM); }
+                    request.offset = u64::from(starts.trailing_zeros()) * u64::from(PAGE_SIZE);
+                }
             } else if request.offset + u64::from(rounded) > u64::from(size) {
                 return Err(crate::ENXIO);
             }
@@ -355,19 +375,27 @@ impl<D: BlockDevice> Server<'_, D> {
                 self.fs.shared_remote_extent(pinned_node, writer)?
             };
             if let Some((owner, extent)) = borrowed {
-                let bytes = u64::from(extent.bytes).saturating_sub(request.offset)
-                    .min(u64::from(rounded)) as u32;
-                let staging = if bytes == 0 { 0 } else {
-                    extent.address.checked_add(request.offset as u32).ok_or(EIO)?
-                };
-                let mapping = SharedMapping {
-                    request, lease, bytes, staging,
-                };
-                let address = if description.typed_memory == Some(TypedMemoryMode::KeepAvailable) {
-                    if owner != dcpu32_os_abi::SERVER_PID { return Err(EIO); }
-                    (self.borrow_keep_available)(caller, mapping, max_write)?
+                let address = if let Some(bitmap) = selected {
+                    let pool_end = (u64::BITS - bitmap.leading_zeros()) * PAGE_SIZE;
+                    if owner != dcpu32_os_abi::SERVER_PID || pool_end > extent.bytes { return Err(EIO); }
+                    let mapping = SharedMapping {
+                        request: SharedMapRequest { offset: bitmap, ..request }, lease,
+                        bytes: rounded, staging: extent.address,
+                    };
+                    (self.borrow_selected)(caller, mapping, max_write)?
                 } else {
-                    (self.borrow_shared)(caller, owner, mapping, max_write)?
+                    let bytes = u64::from(extent.bytes).saturating_sub(request.offset)
+                        .min(u64::from(rounded)) as u32;
+                    let staging = if bytes == 0 { 0 } else {
+                        extent.address.checked_add(request.offset as u32).ok_or(EIO)?
+                    };
+                    let mapping = SharedMapping { request, lease, bytes, staging };
+                    if description.typed_memory == Some(TypedMemoryMode::KeepAvailable) {
+                        if owner != dcpu32_os_abi::SERVER_PID { return Err(EIO); }
+                        (self.borrow_keep_available)(caller, mapping, max_write)?
+                    } else {
+                        (self.borrow_shared)(caller, owner, mapping, max_write)?
+                    }
                 };
                 if max_write {
                     self.files.mark_mapping_writable(lease);
@@ -558,6 +586,8 @@ mod tests {
         assert_eq!(starts_for_run(free, 2), 0b0110_0010);
         assert_eq!(starts_for_run(free, 3), 0b0010_0000);
         assert_eq!(starts_for_run(free, 4), 0);
+        assert_eq!(first_free_pages(free, 4), Ok(0b0110_0110));
+        assert_eq!(first_free_pages(free, 6), Err(ENOMEM));
         assert_eq!(longest_run(u64::MAX), 64);
         assert_eq!(starts_for_run(u64::MAX, 64), 1);
     }

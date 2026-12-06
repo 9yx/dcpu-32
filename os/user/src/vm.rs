@@ -175,6 +175,11 @@ pub fn borrow_shared_keep_available(caller: u32, mapping: SharedMapping, writabl
     borrow_shared(caller, dcpu32_os_abi::SERVER_PID, mapping, writable, dcpu32_os_abi::vm::BORROW_KEEP_AVAILABLE)
 }
 
+/// Map the selected pool pages in ascending order into one virtual range.
+pub fn borrow_shared_selected(caller: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
+    borrow_shared(caller, dcpu32_os_abi::SERVER_PID, mapping, writable, dcpu32_os_abi::vm::BORROW_SELECTED_PAGES)
+}
+
 fn borrow_shared(caller: u32, owner: u32, mapping: SharedMapping, writable: bool, mode: u32) -> Result<u32, u32> {
     let bytes = mapping.to_bytes();
     let reply = crate::transport::invoke(

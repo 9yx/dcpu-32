@@ -7,19 +7,33 @@ use super::{
 use crate::memory::ASID_LIMIT;
 use core::ptr;
 use dcpu32_os_abi::{
-    vm::{BORROW_KEEP_AVAILABLE, FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
+    vm::{BORROW_KEEP_AVAILABLE, BORROW_SELECTED_PAGES, FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
     RLIM_INFINITY,
 };
+
+fn source_pages(count: u32, file_page: u32, selected: Option<u64>) -> impl Iterator<Item = (u32, u32)> {
+    let mut remaining = selected.unwrap_or(0);
+    (0..count).map(move |index| {
+        if selected.is_some() {
+            let page = remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            (page, page)
+        } else {
+            (index, file_page + index)
+        }
+    })
+}
 
 impl Tables {
     pub(super) fn borrow_shared(&self, request: VmRequest, frames: &mut FramePool) -> Result<u32, u32> {
         let backing = request.backing.ok_or(EINVAL)?;
         let length = rounded_length(request.length)?;
         let lease = backing.lease;
-        if request.flags & !MAP_FIXED != 0 || backing.bytes > length || backing.offset % u64::from(PAGE) != 0
+        let selected = (request.destination == BORROW_SELECTED_PAGES).then_some(backing.offset);
+        if request.flags & !MAP_FIXED != 0 || backing.bytes > length
             || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
             || (!frames.unused_lease(lease) && !frames.borrowed_lease(lease))
-            || !matches!(request.destination, 0 | BORROW_KEEP_AVAILABLE)
+            || !matches!(request.destination, 0 | BORROW_KEEP_AVAILABLE | BORROW_SELECTED_PAGES)
         {
             return Err(EINVAL);
         }
@@ -40,19 +54,30 @@ impl Tables {
             root: self.ram.frame(backing.root)?,
         };
         let source_flags = protection(PROT_READ | if backing.max_write { PROT_WRITE } else { 0 })?;
-        let mut file_page = 0;
+        let file_page = if let Some(bitmap) = selected {
+            if backing.bytes != length || bitmap.count_ones() != length / PAGE {
+                return Err(EINVAL);
+            }
+            range(backing.staging, (u64::BITS - bitmap.leading_zeros()) * PAGE)?;
+            0
+        } else {
+            if backing.offset % u64::from(PAGE) != 0 { return Err(EINVAL); }
+            (backing.offset / u64::from(PAGE)) as u32
+        };
+        let count = backing.bytes.div_ceil(PAGE);
+        let pages = || source_pages(count, file_page, selected);
         if backing.bytes != 0 {
-            let rounded = rounded_length(backing.bytes)?;
-            if u64::from(ASID_LIMIT).checked_sub(backing.offset)
+            let rounded = count * PAGE;
+            if selected.is_none() && u64::from(ASID_LIMIT).checked_sub(backing.offset)
                 .is_none_or(|remaining| u64::from(rounded) > remaining)
             {
                 return Err(EINVAL);
             }
-            file_page = backing.offset as u32 / PAGE;
             let window = range(backing.staging, rounded)?;
             let last = window.end - PAGE;
             let partial = backing.bytes % PAGE != 0;
-            for page in Self::pages(window) {
+            for (index, _) in pages() {
+                let page = backing.staging + index * PAGE;
                 let pte = source.mapping(page);
                 let frame = pte & FRAME;
                 let required = source_flags | if partial && page == last { PROT_WRITE << 1 } else { 0 };
@@ -98,13 +123,14 @@ impl Tables {
         let end_frame = has_end.then(|| self.end_extent(target.start, backing.offset, lease, frames));
         // Keep the lease alive even when replacing its last old alias.
         // The separate owner root keeps every source frame alive.
-        for offset in Self::pages(0..length) {
-            if offset < backing.bytes { frames.retain_lease(lease); }
+        for _ in 0..count {
+            frames.retain_lease(lease);
         }
+        let mut source_pages = pages();
         for page in Self::pages(target.clone()) {
             let offset = page - target.start;
-            let entry = if offset < backing.bytes {
-                let frame = source.mapping(backing.staging + offset) & FRAME;
+            let (entry, position) = if let Some((index, position)) = source_pages.next() {
+                let frame = source.mapping(backing.staging + index * PAGE) & FRAME;
                 let initialized = (backing.bytes - offset).min(PAGE);
                 if initialized < PAGE {
                     // The last page is shared, so the clear and publication
@@ -118,13 +144,12 @@ impl Tables {
                     };
                 }
                 frames.retain_shared(frame);
-                frame | (rights & !WRITE_PTE)
+                (frame | (rights & !WRITE_PTE), position)
             } else {
                 let frame = end_frame.expect("EOF extent");
                 frames.retain_shared(frame);
-                frame | FILE_END | EOF_EXTENT | (rights & 0x0e)
+                (frame | FILE_END | EOF_EXTENT | (rights & 0x0e), 0)
             };
-            let position = if offset < backing.bytes { file_page + offset / PAGE } else { 0 };
             let grant = PageGrant::new(lease, backing.max_write, position).with_write(rights & WRITE_PTE != 0);
             let grant = if request.destination == BORROW_KEEP_AVAILABLE { grant.keep_available() } else { grant };
             self.replace_mapping(page, entry, grant, frames);
@@ -143,6 +168,46 @@ mod tests {
         PROT_NONE, START, UNMAP,
     };
     use std::vec;
+
+    #[test]
+    fn selected_borrow_validates_every_page_before_replacing_the_target() {
+        let mut memory = ForkMemory::new();
+        let limit = 48 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        let [owner, client] = [PAGE, 2 * PAGE];
+        let tables = |root| Tables { ram: Ram { base, limit }, root };
+        memory.configure(8 * PAGE, limit);
+        let storage = VmRequest {
+            root: owner, operation: MAP, address: START, length: 4 * PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+            destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Ok(START));
+        let old = VmRequest { root: client, length: 2 * PAGE, ..storage };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, old) }, Ok(START));
+        let before = [tables(client).mapping(START), tables(client).mapping(START + PAGE)];
+        let request = VmRequest {
+            operation: BORROW_SHARED_CALLER, flags: MAP_FIXED, destination: BORROW_SELECTED_PAGES,
+            backing: Some(MappingBacking {
+                root: owner, staging: START, lease: 1, bytes: 2 * PAGE, offset: 0b1_0010, max_write: true,
+            }),
+            ..old
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, request) }, Err(EFAULT));
+        assert_eq!([tables(client).mapping(START), tables(client).mapping(START + PAGE)], before);
+        let selected = VmRequest {
+            backing: Some(MappingBacking { offset: 0b1010, ..request.backing.unwrap() }),
+            ..request
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, selected) }, Ok(START));
+        for (index, pool_page) in [1, 3].into_iter().enumerate() {
+            let address = START + index as u32 * PAGE;
+            assert_eq!(tables(client).mapping(address) & FRAME, tables(owner).mapping(START + pool_page * PAGE) & FRAME);
+            assert_eq!(tables(client).grant(address, &memory.frames).file_offset(), pool_page * PAGE);
+        }
+        assert_eq!(memory.borrowed_page_usage(Ram { base, limit }, 1, 0, &[client]), Ok(0b1010));
+    }
 
     #[test]
     fn borrowed_usage_follows_live_mapping_pages_across_fork_and_replacement() {

@@ -29,10 +29,14 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 /// (zero or PROT_WRITE). SharedMapping.staging is the source virtual address.
 /// The byte count describes the accessible prefix and offset is its file offset.
 /// The final partial page is zeroed beyond the prefix and its source must be writable.
-/// Y is zero, or BORROW_KEEP_AVAILABLE for POSIX-owned backing whose pages
-/// should not count as occupied in BORROWED_PAGE_USAGE.
+/// Y is zero, BORROW_KEEP_AVAILABLE for POSIX-owned backing whose pages
+/// should not count as occupied, or BORROW_SELECTED_PAGES for POSIX-owned
+/// backing with a bitmap of pool pages instead of a byte offset.
 pub const BORROW_SHARED_CALLER: u32 = 74;
 pub const BORROW_KEEP_AVAILABLE: u32 = 1;
+/// SharedMapping.staging is the pool base, request.offset is the page
+/// bitmap, and bytes is the page-rounded length of the requested mapping.
+pub const BORROW_SELECTED_PAGES: u32 = 2;
 /// Read the service-owned shared file leases intersecting the current POSIX
 /// caller's mapped range. A is the caller PID, B the address, C the length.
 /// X is one to start a new write epoch, or zero to only inspect the range.
