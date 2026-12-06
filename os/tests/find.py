@@ -55,6 +55,12 @@ cases = [
     (b"find /tree/a.TXT -exec test x = '{}' '+'", b"", 1),
     (b"find /tree/a.TXT -exec test x = '{}' ';' -o -print", b"/tree/a.TXT\n", 0),
     (b"printf 'yes\\n' | find /tree/a.TXT -ok printf '%s\\n' '{}' ';'", b"printf /tree/a.TXT ? /tree/a.TXT\n", 0),
+    (b"sh /find-confirmations",
+     b"printf /tree/a.TXT ? \n"
+     b"sh /tree/a.TXT ? sh /tree/sub/b.txt ? shared /tree/sub/b.txt\n"
+     b"printf /tree/a.TXT ? /tree/a.TXT\n"
+     b"printf /tree/a.TXT ? \n"
+     b"printf /tree/a.TXT ? /tree/a.TXT\n", 0),
     (b"find -L /tree -path /tree/alias -prune -o -name b.txt -print",
      b"/tree/sub/b.txt\nfind: /tree/sub/back: directory cycle\n", 1),
     (b"find -L /tree -xdev \\( -name sub -o -name alias \\) -prune -o -name mount -print", b"/tree/mount\n", 0),
@@ -93,6 +99,20 @@ with TemporaryDirectory() as directory:
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
         add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
         add(archive, "find-links", data=b"\n".join((*setup, b'ln -s "$component" via', b"")), mode=0o644)
+        add(archive, "find-confirmations", mode=0o644, data=r"""
+localedef -i /find-response -f UTF-8 /tmp/find-response >/dev/null || exit 98
+localedef -i /collation -f UTF-8 /tmp/find-locale >/dev/null || exit 99
+export LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_MESSAGES=find-response LC_COLLATE=find-locale
+printf 'да! лишнее\n' | find /tree/a.TXT -ok printf '%s\n' '{}' ';'
+printf '\n'
+printf 'нет\nда!\nshared\n' | find /tree/a.TXT /tree/sub/b.txt -ok sh -c 'read tail; printf "%s %s\n" "$tail" "$1"' sh '{}' ';'
+printf 'Accept\n' | find /tree/a.TXT -ok printf '%s\n' '{}' ';'
+printf 'да!\000\n' | find /tree/a.TXT -ok printf '%s\n' '{}' ';'
+printf '\n'
+printf 'yes\n' | LC_ALL=C find /tree/a.TXT -ok printf '%s\n' '{}' ';'
+""".encode())
+        add(archive, "find-response", mode=0o644,
+            data='LC_MESSAGES\nyesexpr "^(да!|[[=a=]]ccept)$"\nnoexpr "^нет$"\nEND LC_MESSAGES\n'.encode())
         add(archive, "locked", mode=0o700)
         add(archive, "locked/child", data=b"", mode=0o644)
         add(archive, "directories-work", mode=0o644, data=br"""
@@ -119,7 +139,7 @@ printf 'inaccessible:%s\n' "$?"
         for name in ("Ж.txt", "é.txt", "ch.txt"):
             add(archive, f"names/{name}", data=b"", mode=0o644)
         add(archive, "collation", data=b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
-            b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n', mode=0o644)
+            b'order_start\n<a>\n<A> <a>\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n', mode=0o644)
         add(archive, "batch")
         for name in batch_names:
             add(archive, name, data=b"", mode=0o644)

@@ -1,5 +1,10 @@
 //! File descriptor I/O for guest entry points.
-use dcpu32_user::{close, open, read, write, O_RDONLY};
+use core::{ffi::CStr, ptr};
+use dcpu32_user::{
+    EINVAL, ENOMEM, O_RDONLY, allocator::Buffer, close, open, read, write,
+    ffi::{YESEXPR, collation_profile, locale_regex_case, locale_regex_class, nl_langinfo},
+    regex::{CompileError, MatchOptions, Regex, Syntax},
+};
 
 const EIO: u32 = 5;
 
@@ -20,6 +25,46 @@ pub fn read_confirmation_from(fd: i32) -> Result<bool, u32> {
         while !matches!(read_byte(fd)?, None | Some(b'\n')) {}
     }
     Ok(matches!(first, Some(b'y' | b'Y')))
+}
+
+/// Read affirmative responses in the selected POSIX locale.
+pub struct LocalizedConfirmation {
+    affirmative: Regex,
+    response: Buffer<u8>,
+}
+
+impl LocalizedConfirmation {
+    pub fn from_current_locale() -> Result<Self, u32> {
+        // YESEXPR returns a NUL-terminated string owned by the locale.
+        let pattern = unsafe { CStr::from_ptr(nl_langinfo(YESEXPR)) }.to_bytes();
+        if pattern.is_empty() {
+            return Err(EINVAL);
+        }
+        let collation = unsafe { collation_profile(ptr::null_mut()) }.pattern_record();
+        let affirmative = Regex::compile_with_ctype(
+            pattern, Syntax::Extended { minimal: false }, locale_regex_class,
+            collation, locale_regex_case(), false,
+        ).map_err(|error| match error {
+            CompileError::Syntax(_) => EINVAL,
+            CompileError::Space => ENOMEM,
+        })?;
+        Ok(Self { affirmative, response: Buffer::new() })
+    }
+
+    pub fn read_from(&mut self, fd: i32) -> Result<bool, u32> {
+        self.response.truncate(0);
+        loop {
+            match read_byte(fd)? {
+                None if self.response.is_empty() => return Ok(false),
+                None | Some(b'\n') => break,
+                Some(byte) => self.response.extend(&[byte])?,
+            }
+        }
+        if self.response.contains(&0) {
+            return Ok(false);
+        }
+        self.affirmative.matcher()?.is_match(&self.response, MatchOptions::default())
+    }
 }
 
 pub fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), u32> {

@@ -8,12 +8,12 @@ mod expression;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{
-    accounts, io::{diagnostic, read_confirmation, write_all}, startup::Startup,
+    accounts, io::{LocalizedConfirmation, diagnostic, write_all}, startup::Startup,
 };
 use dcpu32_user::{
     allocator::Allocator, config::{sysconf, SC_ARG_MAX},
     execvp_iter, exit, fork, current_umask, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
-    ffi::{FnmatchLocale, LC_COLLATE, locale_name_from_environment, select_environment_ctype, setlocale},
+    ffi::{FnmatchLocale, LC_COLLATE, LC_MESSAGES, locale_name_from_environment, select_environment_ctype, setlocale},
     pattern::FNM_CASEFOLD,
     stat::{Stat, Timespec, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
@@ -67,15 +67,30 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, word, b"invalid expression");
     }) else { return 1 };
 
-    if expression.code.iter().any(|op| matches!(op, Instruction::Pattern(..))) {
+    let asks_confirmation = expression.code.iter().any(|op| {
+        matches!(op, Instruction::Execute(Execution { confirm: true, .. }))
+    });
+    if asks_confirmation || expression.code.iter().any(|op| matches!(op, Instruction::Pattern(..))) {
         let _ = unsafe { select_environment_ctype() };
         if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
             unsafe { setlocale(LC_COLLATE, locale.as_ptr()) };
         }
     }
+    let confirmation = if asks_confirmation {
+        if let Some(locale) = locale_name_from_environment(LC_MESSAGES, |name| start.environment_value(name)) {
+            unsafe { setlocale(LC_MESSAGES, locale.as_ptr()) };
+        }
+        match LocalizedConfirmation::from_current_locale() {
+            Ok(confirmation) => Some(confirmation),
+            Err(_) => return error(b"", b"cannot compile affirmative response pattern"),
+        }
+    } else {
+        None
+    };
     let environment: Vec<_> = start.environment().collect();
     let mut execution = Context {
         matcher: FnmatchLocale::current(),
+        confirmation,
         path: environment.iter().find_map(|entry| entry.strip_prefix(b"PATH=")),
         env_cost: environment.iter().map(|arg| arg_bytes(arg)).sum::<usize>() + 8,
         environment,
@@ -142,6 +157,7 @@ fn error(object: &[u8], reason: &[u8]) -> i32 {
 
 struct Context<'a> {
     matcher: FnmatchLocale,
+    confirmation: Option<LocalizedConfirmation>,
     environment: Vec<&'a [u8]>,
     path: Option<&'a [u8]>,
     arg_max: usize,
@@ -229,7 +245,7 @@ impl Context<'_> {
             write_all(2, b" ")?;
             write_all(2, path)?;
             write_all(2, b" ? ")?;
-            if !read_confirmation()? {
+            if !self.confirmation.as_mut().ok_or(EINVAL)?.read_from(0)? {
                 return Ok(false);
             }
         }
