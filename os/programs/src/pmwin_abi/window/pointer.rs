@@ -1,17 +1,47 @@
 use dcpu32_gpi::{bitmap::Bitmap, Gpi, Point};
-use dcpu32_win_user::pmwin::{PointerImage, DESKTOP_WINDOW, HWND_DESKTOP};
+use dcpu32_user::{fstat, pread, stat::{S_IFMT, S_IFREG}, EINTR};
+use dcpu32_win_user::pmwin::{PointerImage, PointerResource, DESKTOP_WINDOW, HWND_DESKTOP};
 
-use super::{query_sys_value, WINDOWS};
+use super::{alloc::vec::Vec, query_sys_value, WINDOWS};
+
+fn dimensions(desktop: u32, pointer_size: bool) -> Point {
+    let index = if pointer_size { 40 } else { 38 };
+    Point::new(query_sys_value(desktop, index), query_sys_value(desktop, index + 1))
+}
 
 pub(in crate::pmwin_abi) extern "C" fn create(
     desktop: u32, bitmap: Option<&Bitmap<'_>>, pointer: u32, x_hotspot: i16, y_hotspot: i16,
 ) -> u32 {
     let Some(bitmap) = bitmap else { return 0; };
     if !matches!(desktop, DESKTOP_WINDOW | HWND_DESKTOP) { return 0; }
-    let index = if pointer == 0 { 38 } else { 40 };
-    let size = Point::new(query_sys_value(desktop, index), query_sys_value(desktop, index + 1));
+    let size = dimensions(desktop, pointer != 0);
     let hotspot = Point::new(i32::from(x_hotspot), i32::from(y_hotspot));
-    let Some(image) = PointerImage::from_bitmap(bitmap, size, hotspot, pointer != 0) else { return 0; };
+    PointerImage::from_bitmap(bitmap, size, hotspot, pointer != 0).map_or(0, insert)
+}
+
+pub(in crate::pmwin_abi) extern "C" fn load(desktop: u32, module_fd: i32, id: u16) -> u32 {
+    if !matches!(desktop, DESKTOP_WINDOW | HWND_DESKTOP) { return 0; }
+    let Ok(stat) = fstat(module_fd) else { return 0; };
+    let Ok(length) = usize::try_from(stat.st_size) else { return 0; };
+    if stat.st_mode & S_IFMT != S_IFREG || length < 64 || length > isize::MAX as usize { return 0; }
+    let mut file = Vec::new();
+    if file.try_reserve_exact(length).is_err() { return 0; }
+    file.resize(length, 0);
+    let mut offset = 0;
+    while offset < length {
+        match pread(module_fd, &mut file[offset..], offset as i64) {
+            Ok(0) => return 0,
+            Ok(count) => offset += count,
+            Err(EINTR) => continue,
+            Err(_) => return 0,
+        }
+    }
+    let Some(resource) = PointerResource::from_module(&file, id) else { return 0; };
+    let size = dimensions(desktop, resource.pointer_size);
+    resource.image(size).map_or(0, insert)
+}
+
+fn insert(image: PointerImage) -> u32 {
     WINDOWS.with_table(|table| {
         let handle = table.last_pointer.checked_add(1)?;
         table.pointers.try_reserve(1).ok()?;
@@ -19,6 +49,12 @@ pub(in crate::pmwin_abi) extern "C" fn create(
         table.last_pointer = handle;
         Some(handle)
     }).flatten().unwrap_or_default()
+}
+
+pub(in crate::pmwin_abi) extern "C" fn query_info(handle: u32, output: Option<&mut PointerImage>) -> u32 {
+    let (Some(output), Some(image)) = (output, query(handle)) else { return 0; };
+    *output = image;
+    1
 }
 
 pub(in crate::pmwin_abi) extern "C" fn destroy(handle: u32) -> u32 {

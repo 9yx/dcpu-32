@@ -5,7 +5,7 @@ use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateW
 use dcpu32_gpi::Gpi;
 use dcpu32_gpi::bitmap::Bitmap;
 use dcpu32_win_user::Point;
-use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData};
+use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData, PointerImage};
 
 #[path = "pmwin/rects.rs"]
 mod rects;
@@ -780,6 +780,12 @@ pub extern "C" fn WINQUERYPOINTERPOS(thread: &Thread<'_>, desktop: u32, output: 
     unsafe { (DCPU32_PMWIN_QUEUE.query_pointer_pos)(thread, desktop, output) }
 }
 
+#[link_section = ".text.os2.87"]
+#[no_mangle]
+pub extern "C" fn WINLOADPOINTER(desktop: u32, module_fd: i32, id: u16) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_pointer)(desktop, module_fd, id) }
+}
+
 #[link_section = ".text.os2.88"]
 #[no_mangle]
 pub extern "C" fn WINCREATEPOINTER(desktop: u32, bitmap: Option<&Bitmap<'_>>, pointer: u32, x: i16, y: i16) -> u32 {
@@ -790,6 +796,12 @@ pub extern "C" fn WINCREATEPOINTER(desktop: u32, bitmap: Option<&Bitmap<'_>>, po
 #[no_mangle]
 pub extern "C" fn WINDESTROYPOINTER(handle: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.destroy_pointer)(handle) }
+}
+
+#[link_section = ".text.os2.90"]
+#[no_mangle]
+pub extern "C" fn WINQUERYPOINTERINFO(handle: u32, output: Option<&mut PointerImage>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_pointer_info)(handle, output) }
 }
 
 #[link_section = ".text.os2.177"]

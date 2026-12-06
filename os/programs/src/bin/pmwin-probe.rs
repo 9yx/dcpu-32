@@ -1635,6 +1635,8 @@ fn check_minimized_paint(
         }
         create(HWND_DESKTOP, Some(&bitmap), 0, 0, 0)
     };
+    if icon == 0 || destroy(icon) != 1 { return Err(line!()); }
+    let icon = load_test_icon(entry)?;
     if icon == 0 || send(thread, frame, WM_QUERYICON as u16, 0, 0) != 0
         || send(thread, frame, WM_SETICON as u16, icon as usize, 0) != 1
         || send(thread, frame, WM_QUERYICON as u16, 0, 0) != icon as usize
@@ -1664,6 +1666,75 @@ fn check_minimized_paint(
         return Err(line!());
     }
     Ok(())
+}
+
+#[inline(never)]
+fn load_test_icon(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<u32, u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::PointerImage;
+    let load: extern "C" fn(u32, i32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(87, b"WINLOADPOINTER")?) };
+    let info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32 =
+        unsafe { core::mem::transmute(entry(90, b"WINQUERYPOINTERINFO")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(89, b"WINDESTROYPOINTER")?) };
+
+    // One RT_POINTER segment, sector 9, using the early IC header.
+    let mut module = [0; 180];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 1;
+    module[64 + 34] = 64;
+    module[64 + 36] = 72;
+    module[64 + 38] = 76;
+    module[64 + 50] = 4;
+    module[64 + 52] = 1;
+    module[64 + 54] = 1;
+    module[128..132].copy_from_slice(&[9, 0, 36, 0]);
+    module[136..140].copy_from_slice(&[1, 0, 7, 0]);
+    let resource = &mut module[144..];
+    resource[..2].copy_from_slice(b"IC");
+    resource[2] = 36;
+    resource[6..10].copy_from_slice(&[2, 0, 1, 0]);
+    resource[10] = 28;
+    resource[14..22].copy_from_slice(&[4, 0, 2, 0, 1, 0, 1, 0]);
+    resource[25..28].fill(255);
+    resource[28] = 0x80;
+
+    let path = b"/tmp/pmwin-pointer.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        if load(HWND_DESKTOP, fd, 8) != 0 { return Err(line!()); }
+        let icon = load(HWND_DESKTOP, fd, 7);
+        let temporary = load(HWND_DESKTOP, fd, 7);
+        if icon == 0 || temporary == 0 || temporary == icon
+            || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        {
+            return Err(line!());
+        }
+        Ok((icon, temporary))
+    })();
+    let closed = close(fd);
+    let removed = unlink(path);
+    let (icon, temporary) = result?;
+    if closed.is_err() || removed.is_err() { return Err(line!()); }
+    let mut output = PointerImage::default();
+    if info(temporary, None) != 0 || info(temporary, Some(&mut output)) != 1 || destroy(temporary) != 1
+        || info(temporary, Some(&mut output)) != 0 || output.hotspot != dcpu32_gpi::Point::new(2, 1)
+        || output.pointer_size
+    {
+        return Err(line!());
+    }
+    let bitmap = output.bitmap().ok_or(line!())?;
+    let (bits, stride) = bitmap.monochrome_rows().ok_or(line!())?;
+    if bitmap.parameters().width != 32 || bitmap.parameters().height != 64 || stride != 4
+        || bits[..128].iter().any(|&byte| byte != 0) || bits[128..132] != [255, 0, 0, 0]
+    {
+        return Err(line!());
+    }
+    Ok(icon)
 }
 
 #[inline(never)]

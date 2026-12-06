@@ -52,6 +52,8 @@ WinCreatePointer copies a monochrome GPI bitmap into a process-owned HPOINTER. T
 
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 
+The native WinLoadPointer takes a borrowed POSIX file descriptor for an OS/2 NE resource module and the numeric resource ID. It loads monochrome RT_POINTER resources with IC or PT headers, preserving the hotspot and scaling the masks to the system icon or pointer size. The descriptor's offset is preserved, and the caller can close it after loading. WinQueryPointerInfo copies the hotspot, size category and both masks into a caller-owned PointerImage. Its bitmap() method exposes the masks as a GPI bitmap, which remains available through the copy after WinDestroyPointer.
+
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.
 
 WinCalcFrameRect sends WM_CALCFRAMERECT to the target window procedure to convert a frame rectangle to a client rectangle or back. Between message queues, the graphics 9P service copies the rectangle into the receiver and returns any edits even when the procedure returns FALSE.
