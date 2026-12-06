@@ -829,17 +829,17 @@ impl Kernel {
 
     // sigqueue, message queues and POSIX timers target the process. Preserve
     // their pending notifications when the receiving thread exits.
-    pub(super) fn move_process_queue(&mut self, from: usize, to: usize) {
+    pub(super) fn move_process_queue(&mut self, from: usize, to: usize) -> bool {
         let queue = &mut self.tasks[from].signals.queued;
         let len = queue.len;
-        if len == 0 { return; }
+        if len == 0 { return false; }
         let entries = queue.entries;
         queue.len = 0;
         queue.mask = 0;
         for event in &entries[..len] {
             self.tasks[to].signals.queued.push(event.bit, event.origin, event.sender_endpoint);
         }
-        self.interrupt_for_signal(to);
+        true
     }
 
     fn signal_thread(&mut self, id: u32, number: i32) -> Result<(), u32> {

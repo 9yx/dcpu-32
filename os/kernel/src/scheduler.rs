@@ -640,7 +640,7 @@ impl Kernel {
         }
         let process = self.tasks[dead].process_id;
         let linked_jobs = self.linked_stopped_groups();
-        self.retire_sibling_tasks(dead);
+        self.retire_sibling_tasks(dead, false);
         let init = self.tasks[dead].pid_path.init();
         let adopter = if let Some(init) = init.filter(|&pid| pid != process
             && self.process_slot(pid).is_some_and(|slot| self.tasks[slot].alive())) {
@@ -723,7 +723,9 @@ impl Kernel {
             self.drop_task_execution(slot);
         }
         self.tasks[slot].state = State::ThreadExited(value);
-        self.move_process_queue(slot, sibling);
+        if self.move_process_queue(slot, sibling) {
+            self.interrupt_for_signal(sibling);
+        }
         match self.tasks[slot].join {
             JoinStatus::Detached => self.release_thread_result(slot),
             JoinStatus::Claimed(owner) => {
@@ -798,11 +800,14 @@ impl Kernel {
         }
     }
 
-    fn retire_sibling_tasks(&mut self, leader: usize) {
+    fn retire_sibling_tasks(&mut self, leader: usize, preserve_process_notifications: bool) {
         let process = self.tasks[leader].process_id;
         for sibling in 0..self.slot_end {
             if sibling != leader && self.tasks[sibling].process_id == process {
                 self.drop_task_execution(sibling);
+                if preserve_process_notifications {
+                    self.move_process_queue(sibling, leader);
+                }
                 self.tasks[sibling].release();
             }
         }
@@ -1340,9 +1345,9 @@ impl Kernel {
                 self.tasks[slot].frame.complete(0, SERVER_PID, words);
             }
             Some(Prepared::Exec(image)) if words[0] == 0 => {
-                self.retire_sibling_tasks(slot);
-                self.priority_ceiling.clear(slot);
                 self.delete_task_timers(slot);
+                self.retire_sibling_tasks(slot, true);
+                self.priority_ceiling.clear(slot);
                 self.retire_task(slot);
                 self.reset_exec_thread_clock(slot);
                 self.tasks[slot].frame = Context::launch(image.root, image.pc, image.sp, image.start_block);
@@ -5359,6 +5364,39 @@ mod tests {
         let mut retired = std::vec::Vec::new();
         k.release_retired(|address| retired.push(address));
         assert_eq!(retired, [root]);
+    }
+
+    #[test]
+    fn exec_retains_process_notifications_queued_to_a_retired_worker() {
+        use dcpu32_os_abi::signal::{signal_bit, AIO_SIGNAL, SIG_BLOCK, SIGPENDING, SIGRTMIN, SIGUSR1, THREAD_KILL};
+
+        let mut kernel = boot();
+        let process = kernel.tasks[CLIENT].pid;
+        let (worker, endpoint) = fork(&mut kernel, CLIENT);
+        kernel.tasks[worker].process_id = process;
+        kernel.tasks[worker].frame.root = kernel.tasks[CLIENT].frame.root;
+        let process_signal = signal_bit(SIGRTMIN).unwrap();
+        let thread_signal = signal_bit(SIGUSR1).unwrap();
+        let both = process_signal | thread_signal;
+        run(&mut kernel, CLIENT, SIGMASK, SIG_BLOCK, [both, 1, 0, 0]);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, 0, [0; 4]);
+        run(&mut kernel, CLIENT, AIO_SIGNAL, SIGRTMIN as u32, [55, 0, 0, 0]);
+        run(&mut kernel, worker, SIGMASK, SIG_BLOCK, [both, 1, 0, 0]);
+        run(&mut kernel, CLIENT, THREAD_KILL, endpoint, [SIGUSR1 as u32, 0, 0, 0]);
+        run(&mut kernel, worker, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[worker].frame.payload()[0], both);
+        run(&mut kernel, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 0);
+
+        run(&mut kernel, CLIENT, 1, SERVER_PID, [88; 4]);
+        run(&mut kernel, SERVER, 2, 0, [0; 4]);
+        exec(&mut kernel, process, |_| Ok(NEW_IMAGE));
+        run(&mut kernel, SERVER, 3, process, [0; 4]);
+
+        assert_eq!(kernel.tasks[worker].state, State::Dead);
+        assert_eq!(kernel.tasks[CLIENT].frame.root, NEW_IMAGE.root);
+        run(&mut kernel, CLIENT, SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], process_signal);
     }
 
     #[test]
