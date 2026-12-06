@@ -45,6 +45,12 @@ pub extern "C" fn WINQUERYCURSORINFO(desktop: u32, output: Option<&mut CursorInf
     unsafe { (DCPU32_PMWIN_QUEUE.query_cursor)(desktop, output) }
 }
 
+#[link_section = ".text.os2.143"]
+#[no_mangle]
+pub extern "C" fn WINCALCFRAMERECT(thread: &mut Thread<'_>, hwnd: u32, rect: Option<&mut RectL>, client: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.calc_frame_rect)(thread, hwnd, rect, client) }
+}
+
 #[link_section = ".text.os2.2"]
 #[no_mangle]
 pub extern "C" fn WINQUERYOBJECTWINDOW(desktop: u32) -> u32 {

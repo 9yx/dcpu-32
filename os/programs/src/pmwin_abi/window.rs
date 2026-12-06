@@ -161,6 +161,64 @@ pub(super) extern "C" fn query_object_window(desktop: u32) -> u32 {
     if matches!(desktop, HWND_DESKTOP | DESKTOP_WINDOW) { OBJECT_WINDOW } else { 0 }
 }
 
+pub(super) extern "C" fn calc_frame_rect(
+    thread: &mut Thread<'_>, hwnd: u32, rect: Option<&mut RectL>, client: u32,
+) -> u32 {
+    let Some(rect) = rect else { return 0; };
+    let hwnd = session_window(hwnd);
+    if let Some(proc) = thread.window_proc(hwnd) {
+        return u32::from(proc(thread, hwnd, dcpu32_win_user::pmwin::WM_CALCFRAMERECT,
+            core::ptr::from_mut(rect) as usize, client as usize) != 0);
+    }
+
+    let queue = queue_descriptor(thread);
+    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let mut request = [0; wire::FRAME_RECT_REQUEST_BYTES];
+    let header = wire::window_request_with_value(0, 0, wire::CALC_FRAME_RECT, hwnd, client);
+    request[..16].copy_from_slice(&header);
+    request[..4].copy_from_slice(&queue.map_or(0, |(queue, _)| queue).to_le_bytes());
+    request[16..].copy_from_slice(&encode_frame_rect(*rect));
+    let result = write_record(fd, &request).and_then(|()|
+        super::await_send_record::<{wire::SEND_RESULT_BYTES + wire::FRAME_RECT_BYTES}>(thread, queue, fd));
+    let _ = close(fd);
+    let Ok(result) = result else { return 0; };
+    let (header, bytes) = result.split_first_chunk::<{wire::SEND_RESULT_BYTES}>().unwrap();
+    *rect = decode_frame_rect(bytes.try_into().unwrap());
+    u32::from(header[4..] != [0; 4])
+}
+
+pub(super) fn receive_calc_frame_rect(
+    thread: &mut Thread<'_>, hwnd: u32, queue: (u32, i32), token: u32, client: u32,
+) {
+    let request = wire::window_relation(wire::READ_FRAME_RECT, 0, token);
+    let Some(bytes) = queue_record::<{wire::FRAME_RECT_BYTES}>(queue.1, &request) else {
+        let _ = write_record(queue.1, &wire::sent_reply(token, 0));
+        return;
+    };
+    let mut rect = decode_frame_rect(bytes);
+    let result = thread.dispatch_sent(hwnd, dcpu32_win_user::pmwin::WM_CALCFRAMERECT,
+        core::ptr::from_mut(&mut rect) as usize, client as usize);
+    if queue_descriptor(thread) != Some(queue) { return; }
+    let mut reply = [0; wire::FRAME_RECT_REPLY_BYTES];
+    let header = wire::window_relation(wire::REPLY_FRAME_RECT, result as u32, token);
+    reply[..12].copy_from_slice(&header);
+    reply[12..].copy_from_slice(&encode_frame_rect(rect));
+    let _ = write_record(queue.1, &reply);
+}
+
+fn encode_frame_rect(rect: RectL) -> [u8; wire::FRAME_RECT_BYTES] {
+    let mut bytes = [0; wire::FRAME_RECT_BYTES];
+    for (field, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([rect.left, rect.bottom, rect.right, rect.top]) {
+        *field = value.to_le_bytes();
+    }
+    bytes
+}
+
+fn decode_frame_rect(bytes: [u8; wire::FRAME_RECT_BYTES]) -> RectL {
+    let [l, b, r, t] = *bytes.as_chunks::<4>().0 else { unreachable!() };
+    RectL::new(i32::from_le_bytes(l), i32::from_le_bytes(b), i32::from_le_bytes(r), i32::from_le_bytes(t))
+}
+
 fn window_query<const N: usize>(thread: &Thread<'_>, request: &[u8]) -> Option<[u8; N]> {
     if let Some((_, fd)) = queue_descriptor(thread) {
         return queue_record(fd, request);

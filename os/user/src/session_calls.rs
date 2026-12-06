@@ -390,6 +390,30 @@ impl<'a> SessionCalls<'a> {
         Ok(())
     }
 
+    pub(crate) fn initiate_pm_rect(
+        &mut self, slot: u8, source: u32, target: u32, message: SessionMessage, rect: [u8; USER_WINDOW_RECT_BYTES],
+    ) -> Result<(), u32> {
+        self.initiate_pm(slot, source, target, message)?;
+        let index = usize::from(slot);
+        self.payloads[index][..rect.len()].copy_from_slice(&rect);
+        self.senders[index].as_mut().unwrap().invocation.as_mut().unwrap().payload_length = rect.len();
+        Ok(())
+    }
+
+    pub(crate) fn pm_rect(&self, queue: u32, token: u32, message: u32) -> Result<[u8; USER_WINDOW_RECT_BYTES], u32> {
+        let slot = self.pm_delivered_slot(queue, token, message)?;
+        Ok(self.payloads[slot][..USER_WINDOW_RECT_BYTES].try_into().unwrap())
+    }
+
+    pub(crate) fn reply_pm_rect(
+        &mut self, queue: u32, token: u32, message: u32, result: i32, rect: [u8; USER_WINDOW_RECT_BYTES],
+    ) -> Result<(), u32> {
+        let slot = self.pm_delivered_slot(queue, token, message)?;
+        self.reply_pm(queue, token, result)?;
+        self.payloads[slot][..rect.len()].copy_from_slice(&rect);
+        Ok(())
+    }
+
     fn pending_pm(&self, queue: u32) -> impl Iterator<Item = (usize, Invocation)> + '_ {
         self.senders.iter().enumerate().filter_map(move |(index, sender)| {
             let call = sender.as_ref()?.invocation?;

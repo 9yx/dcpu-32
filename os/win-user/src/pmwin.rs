@@ -435,4 +435,5 @@ pub struct QueueApi {
     pub destroy_cursor: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub show_cursor: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub query_cursor: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32,
+    pub calc_frame_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&mut RectL>, u32) -> u32,
 }

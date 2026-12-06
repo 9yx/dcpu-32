@@ -26,6 +26,7 @@ pub const WM_ADJUSTWINDOWPOS: u32 = 8;
 pub const WM_CALCVALIDRECTS: u32 = 9;
 pub const WM_SETFOCUS: u32 = 0x0043;
 pub const WM_WINDOWPOSCHANGED: u32 = 0x0051;
+pub const WM_CALCFRAMERECT: u32 = 0x0053;
 pub const SWP_SIZE: u32 = 1;
 pub const SWP_MOVE: u32 = 2;
 pub const SWP_ZORDER: u32 = 4;

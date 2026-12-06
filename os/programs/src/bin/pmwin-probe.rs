@@ -72,6 +72,12 @@ extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32,
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
+        dcpu32_win_user::pmwin::WM_CALCFRAMERECT if first != 0 => {
+            let rect = unsafe { &mut *(first as *mut RectL) };
+            rect.left += 7;
+            rect.right += 13;
+            usize::from(second != 2)
+        }
         WM_CREATE => {
             let create = unsafe { &*(second as *const CreateWindow) };
             if first != create.id as usize || first != create.control as usize || create.style != 0 {
@@ -1006,6 +1012,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let remote_child = u32::from_le_bytes(handles[8..].try_into().unwrap());
     check_queue_info(&entry, &thread, remote_queue, receiver)?;
     check_window_metadata(&entry, &thread, local, remote, receiver)?;
+    check_calc_frame_rect(&entry, &mut thread, local, remote)?;
     let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
         unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let original = subclass(remote, Some(replacement_proc));
@@ -1069,6 +1076,33 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_calc_frame_rect(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    local: u32, remote: u32,
+) -> Result<(), u32> {
+    let calc: extern "C" fn(&mut Thread<'_>, u32, Option<&mut RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(143, b"WINCALCFRAMERECT")?) };
+    let initial = RectL::new(80_000, -100, 90_000, 30);
+    for window in [local, remote] {
+        for flag in [0, 1, 2] {
+            let mut rect = initial;
+            if calc(thread, window, Some(&mut rect), flag) != u32::from(flag != 2)
+                || rect != RectL::new(80_007, -100, 90_013, 30)
+            {
+                return Err(line!());
+            }
+        }
+    }
+    let mut invalid = initial;
+    if calc(thread, 0, Some(&mut invalid), 1) != 0 || invalid != initial
+        || calc(thread, local, None, 1) != 0
+    {
         return Err(line!());
     }
     Ok(())

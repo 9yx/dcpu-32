@@ -111,6 +111,12 @@ pub const DESTROY_CURSOR: u32 = 99;
 pub const SHOW_CURSOR: u32 = 100;
 pub const QUERY_CURSOR: u32 = 101;
 pub const SUPPRESS_PAINT_CURSOR: u32 = 102;
+pub const CALC_FRAME_RECT: u32 = 103;
+pub const READ_FRAME_RECT: u32 = 104;
+pub const REPLY_FRAME_RECT: u32 = 105;
+pub const FRAME_RECT_BYTES: usize = 16;
+pub const FRAME_RECT_REQUEST_BYTES: usize = 16 + FRAME_RECT_BYTES;
+pub const FRAME_RECT_REPLY_BYTES: usize = 12 + FRAME_RECT_BYTES;
 pub const CREATE_CURSOR_BYTES: usize = 48;
 pub const CURSOR_INFO_BYTES: usize = 40;
 pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;
@@ -125,6 +131,7 @@ pub const UPDATE_REGION_HEADER: usize = 8;
 pub const UPDATE_REGION_RECTANGLE: usize = 16;
 pub const UPDATE_REGION_PAGE: usize = dcpu32_os_abi::IO_BUFFER_MAX - 24;
 pub const PM_NOTIFY_WINDOW_DESTROY: u32 = 0x0001_0004;
+pub const PM_CALC_FRAME_RECT: u32 = 0x0001_0005;
 pub const TEXT_CHUNK_BYTES: usize = 2048;
 pub const NULL_WINDOW_TEXT: u32 = u32::MAX;
 pub const WINDOW_TEXT_TRANSFER_FAILED: u32 = u32::MAX;
@@ -406,6 +413,7 @@ pub(super) enum WindowReply {
     SyncPaintScope,
     PaintDamage(u32),
     CursorInfo([u8; CURSOR_INFO_BYTES]),
+    FrameRectangle([u8; FRAME_RECT_BYTES]),
     DamageRegionPage(usize),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
@@ -422,6 +430,7 @@ impl Reply {
             Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_) | WindowReply::SyncPaintScope) => WINDOW_SCOPE_BYTES,
             Self::Window(WindowReply::PaintDamage(_)) => 4,
             Self::Window(WindowReply::CursorInfo(_)) => CURSOR_INFO_BYTES,
+            Self::Window(WindowReply::FrameRectangle(_)) => FRAME_RECT_BYTES,
             Self::Window(WindowReply::DamageRegionPage(_)) => UPDATE_REGION_HEADER,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,

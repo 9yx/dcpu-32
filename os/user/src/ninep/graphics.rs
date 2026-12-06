@@ -1532,6 +1532,16 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; pm_queue::FRAME_RECT_REPLY_BYTES]>::try_from(bytes) {
+            let (header, rect) = record.split_first_chunk::<12>().unwrap();
+            let [token, operation, result] = header.as_chunks::<4>().0 else { unreachable!() };
+            if u32::from_le_bytes(*operation) == pm_queue::REPLY_FRAME_RECT {
+                self.pm_queues.owner_for_window_request(queue)?;
+                self.calls.reply_pm_rect(queue, u32::from_le_bytes(*token), pm_queue::PM_CALC_FRAME_RECT,
+                    i32::from_le_bytes(*result), rect.try_into().unwrap())?;
+                return Ok(bytes.len());
+            }
+        }
         if let Ok(record) = <&[u8; pm_queue::CREATE_CURSOR_BYTES]>::try_from(bytes) {
             let [op, window, x, y, w, h, flags, clipped, l, b, r, t] = record.as_chunks::<4>().0 else { unreachable!() };
             if u32::from_le_bytes(*op) == pm_queue::CREATE_CURSOR {
@@ -2106,6 +2116,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         self.pm_cursor.show(queue, window, range[0] != 0, (self.message_clock)()?)?;
                         return Ok(record.len());
                     }
+                    pm_queue::READ_FRAME_RECT if window == 0 => {
+                        let rect = self.calls.pm_rect(queue, u32::from_le_bytes(range), pm_queue::PM_CALC_FRAME_RECT)?;
+                        self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::FrameRectangle(rect));
+                        return Ok(record.len());
+                    }
                     pm_queue::QUERY_QUEUE_STATUS if window == 1 && range == [0; 4] => {
                         let now = self.pm_queue_time(queue)?;
                         let paint = self.windows.pending_pm_paint(queue);
@@ -2461,7 +2476,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.calls.replace_local_result(slot, i32::from(accepted))
     }
 
-    fn resolve_pm_text_target(&self, slot: u8, source: u32, window: u32) -> Result<(u32, u32), u32> {
+    fn resolve_pm_target(&self, slot: u8, source: u32, window: u32) -> Result<(u32, u32), u32> {
         let (caller, _) = self.calls.sender(slot)?;
         if source != 0 && self.pm_queues.owner_for_window_request(source)? != caller {
             return Err(EPERM);
@@ -2472,7 +2487,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn set_pm_window_text(&mut self, slot: u8, source: u32, window: u32, length: u32) -> Result<(), u32> {
-        let (process, target) = self.resolve_pm_text_target(slot, source, window)?;
+        let (process, target) = self.resolve_pm_target(slot, source, window)?;
         if self.pm_text_transfers[usize::from(slot)].is_some() { return Err(EBUSY); }
         if length == 0 || length == pm_queue::NULL_WINDOW_TEXT {
             return self.calls.initiate_pm(slot, source, target, SessionMessage {
@@ -2489,7 +2504,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn query_pm_window_text(&mut self, slot: u8, source: u32, window: u32, capacity: u32) -> Result<(), u32> {
-        let (process, target) = self.resolve_pm_text_target(slot, source, window)?;
+        let (process, target) = self.resolve_pm_target(slot, source, window)?;
         let length = usize::from(u16::try_from(capacity).map_err(|_| EINVAL)?);
         if length > i16::MAX as usize { return Err(EINVAL); }
         if self.pm_text_transfers[usize::from(slot)].is_some() { return Err(EBUSY); }
@@ -2542,7 +2557,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         transfer.received += bytes.len();
         if transfer.received == transfer.length {
             let (source, window, length) = (transfer.source, transfer.window, transfer.length);
-            let (process, target) = self.resolve_pm_text_target(slot, source, window)?;
+            let (process, target) = self.resolve_pm_target(slot, source, window)?;
             self.calls.initiate_pm(slot, source, target, SessionMessage {
                 process, window, id: pm_queue::PM_SET_WINDOW_TEXT, wparam: length as u32, lparam: 0,
             })?;
@@ -3679,6 +3694,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             output[..info.len()].copy_from_slice(&info);
                             Ok(info.len())
                         }
+                        pm_queue::WindowReply::FrameRectangle(rect) => {
+                            output[..rect.len()].copy_from_slice(&rect);
+                            Ok(rect.len())
+                        }
                         pm_queue::WindowReply::DestroyScope(root) | pm_queue::WindowReply::UpdateScope(root) => {
                             let windows = if matches!(request, pm_queue::WindowReply::DestroyScope(pm_queue::WHOLE_QUEUE_SCOPE)) {
                                 self.windows.pm_queue_scope(handle)
@@ -4098,6 +4117,20 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                 if self.pm_text_transfers[usize::from(slot)].as_ref().is_some_and(|transfer| !transfer.query && transfer.received < transfer.length) {
                     return self.upload_pm_window_text(slot, bytes);
                 }
+                if let Ok(request) = <&[u8; pm_queue::FRAME_RECT_REQUEST_BYTES]>::try_from(bytes) {
+                    let (header, rect) = request.split_first_chunk::<16>().unwrap();
+                    let [source, operation, window, client] = header.as_chunks::<4>().0 else { unreachable!() };
+                    if u32::from_le_bytes(*operation) == pm_queue::CALC_FRAME_RECT {
+                        if offset != 0 { return Err(EINVAL); }
+                        let (source, window, client) = (u32::from_le_bytes(*source), u32::from_le_bytes(*window),
+                            u32::from_le_bytes(*client));
+                        let (process, target) = self.resolve_pm_target(slot, source, window)?;
+                        self.calls.initiate_pm_rect(slot, source, target, SessionMessage {
+                            process, window, id: pm_queue::PM_CALC_FRAME_RECT, wparam: client, lparam: 0,
+                        }, rect.try_into().unwrap())?;
+                        return Ok(bytes.len());
+                    }
+                }
                 if let Ok(request) = <&[u8; pm_queue::TEXT_REQUEST_BYTES]>::try_from(bytes) {
                     let [source, operation, window, length] = request.as_chunks::<4>().0 else { unreachable!() };
                     match u32::from_le_bytes(*operation) {
@@ -4243,7 +4276,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                         pm_queue::QUERY_WINDOW_TEXT_LENGTH => {
                             let source = u32::from_le_bytes(*source);
                             let window = u32::from_le_bytes(*window);
-                            let (process, target) = self.resolve_pm_text_target(slot, source, window)?;
+                            let (process, target) = self.resolve_pm_target(slot, source, window)?;
                             self.calls.initiate_pm(slot, source, target, SessionMessage {
                                 process, window, id: pm_queue::PM_QUERY_TEXT_LENGTH, wparam: 0, lparam: 0,
                             })?;
@@ -6164,6 +6197,48 @@ mod tests {
             }
             assert_eq!(export.write(owner, 0, final_record), Err(ENOENT));
         }
+    }
+
+    #[test]
+    fn pm_frame_rectangle_round_trip_requires_the_target_queue() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let receiver = export.open_io(GraphicsNode::PmQueue, O_RDWR, 40).unwrap();
+        let foreign = export.open_io(GraphicsNode::PmQueue, O_RDWR, 50).unwrap();
+        let mut field = [0; 4];
+        export.write(foreign, 0, &pm_queue::bind(5, 8)).unwrap();
+        export.read(foreign, 0, &mut field).unwrap();
+        export.write(receiver, 0, &pm_queue::bind(3, 8)).unwrap();
+        export.read(receiver, 0, &mut field).unwrap();
+        let target = export.windows.reserve_pm(40, u32::from_le_bytes(field), 1, 0).unwrap();
+        let caller = export.open_io(GraphicsNode::PmSend, O_RDWR, 30).unwrap();
+        let mut request = [0; pm_queue::FRAME_RECT_REQUEST_BYTES];
+        request[..16].copy_from_slice(&pm_queue::window_text_request(pm_queue::CALC_FRAME_RECT, target, 0, 2));
+        request[16..].fill(42);
+        export.write(caller, 0, &request).unwrap();
+        export.write(receiver, 0, &pm_queue::select(0, 0, pm_queue::SENT_ONLY)).unwrap();
+        let mut sent = [0; pm_queue::SEND_BYTES];
+        export.read(receiver, 0, &mut sent).unwrap();
+        let message = SessionMessage::from_bytes(sent);
+        assert_eq!((message.window, message.id, message.wparam), (target, pm_queue::PM_CALC_FRAME_RECT, 2));
+        let take = pm_queue::window_relation(pm_queue::READ_FRAME_RECT, 0, message.process);
+        assert_eq!(export.write(foreign, 0, &take), Err(EPERM));
+        export.write(receiver, 0, &take).unwrap();
+        let mut rect = [0; pm_queue::FRAME_RECT_BYTES];
+        assert_eq!(export.read(receiver, 0, &mut rect), Ok(rect.len()));
+        assert_eq!(rect, [42; pm_queue::FRAME_RECT_BYTES]);
+        let mut reply = [0; pm_queue::FRAME_RECT_REPLY_BYTES];
+        reply[..12].copy_from_slice(&pm_queue::window_relation(pm_queue::REPLY_FRAME_RECT, 0, message.process));
+        reply[12..].fill(36);
+        assert_eq!(export.write(foreign, 0, &reply), Err(EPERM));
+        export.write(receiver, 0, &reply).unwrap();
+        let mut result = [0; pm_queue::SEND_RESULT_BYTES + pm_queue::FRAME_RECT_BYTES];
+        assert_eq!(export.read(caller, 0, &mut result), Ok(result.len()));
+        assert_eq!(result[..pm_queue::SEND_RESULT_BYTES], [0; pm_queue::SEND_RESULT_BYTES]);
+        assert_eq!(result[pm_queue::SEND_RESULT_BYTES..], [36; pm_queue::FRAME_RECT_BYTES]);
     }
 
     #[test]

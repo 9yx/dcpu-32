@@ -126,6 +126,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     destroy_cursor: window::destroy_cursor,
     show_cursor: window::show_cursor,
     query_cursor: window::query_cursor,
+    calc_frame_rect: window::calc_frame_rect,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -245,6 +246,11 @@ extern "C" fn broadcast_message(
 }
 
 fn await_send(thread: &mut Thread<'_>, queue: Option<(u32, i32)>, call: i32) -> Result<u32, u32> {
+    let answer = await_send_record::<{wire::SEND_RESULT_BYTES}>(thread, queue, call)?;
+    Ok(u32::from_le_bytes(answer[4..].try_into().unwrap()))
+}
+
+fn await_send_record<const N: usize>(thread: &mut Thread<'_>, queue: Option<(u32, i32)>, call: i32) -> Result<[u8; N], u32> {
     loop {
         if let Some((_, fd)) = queue {
             if window::queue_descriptor(thread) != queue { return Err(EIO); }
@@ -259,13 +265,14 @@ fn await_send(thread: &mut Thread<'_>, queue: Option<(u32, i32)>, call: i32) -> 
             other => { other?; }
         }
         if fds[0].revents & POLLIN != 0 {
-            let mut answer = [0; wire::SEND_RESULT_BYTES];
+            let mut answer = [0; N];
             match read(call, &mut answer) {
                 Err(EINTR | EAGAIN) => continue,
-                Ok(count) if count == answer.len() => {
+                Ok(count) if count >= wire::SEND_RESULT_BYTES => {
                     let errno = u32::from_le_bytes(answer[..4].try_into().unwrap());
-                    let value = u32::from_le_bytes(answer[4..].try_into().unwrap());
-                    return if errno == 0 { Ok(value) } else { Err(errno) };
+                    return if errno != 0 { Err(errno) }
+                        else if count == N { Ok(answer) }
+                        else { Err(EIO) };
                 }
                 Err(error) => return Err(error),
                 _ => return Err(EIO),
@@ -292,6 +299,10 @@ fn dispatch_sent(thread: &mut Thread<'_>, queue: (u32, i32), bytes: &[u8]) {
     let token = u32::from_le_bytes(*token);
     let id = u32::from_le_bytes(*id);
     let first = u32::from_le_bytes(*first);
+    if id == wire::PM_CALC_FRAME_RECT {
+        window::receive_calc_frame_rect(thread, hwnd, queue, token, first);
+        return;
+    }
     let result = match id {
         wire::PM_QUERY_TEXT_LENGTH => u32::from(window::query_text_length(thread, hwnd, true)),
         wire::PM_SET_WINDOW_TEXT => window::receive_set_text(thread, hwnd, queue.1, token, first),
