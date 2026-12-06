@@ -1674,8 +1674,8 @@ impl Kernel {
             }
             (operation @ (vm::MAP_SHARED_CALLER | vm::BORROW_SHARED_CALLER), SERVER) => {
                 let Some(caller) = self.transaction_owner() else { return; };
-                let (root, max_write) = if operation == vm::BORROW_SHARED_CALLER {
-                    let [_, owner, ceiling, _] = frame.payload();
+                let (root, max_write, borrow_mode) = if operation == vm::BORROW_SHARED_CALLER {
+                    let [_, owner, ceiling, mode] = frame.payload();
                     let source = match owner {
                         SERVER_PID => SERVER,
                         ARCHIVE_PID if self.services & BOOT_ARCHIVE != 0
@@ -1684,12 +1684,14 @@ impl Kernel {
                             && self.tasks[GRAPHICS_SLOT].alive() => GRAPHICS_SLOT,
                         _ => return self.tasks[SERVER].error(EPERM),
                     };
-                    if !matches!(ceiling, 0 | vm::PROT_WRITE) {
+                    if !matches!(ceiling, 0 | vm::PROT_WRITE)
+                        || (mode != 0 && (mode != vm::BORROW_KEEP_AVAILABLE || source != SERVER))
+                    {
                         return self.tasks[SERVER].error(EINVAL);
                     }
-                    (self.tasks[source].frame.root, ceiling == vm::PROT_WRITE)
+                    (self.tasks[source].frame.root, ceiling == vm::PROT_WRITE, mode)
                 } else {
-                    (frame.root, false)
+                    (frame.root, false, 0)
                 };
                 let mut bytes = [0; vm::SharedMapping::BYTES];
                 if let Err(error) = transfer(BufferOperation::ReadUser {
@@ -1704,7 +1706,7 @@ impl Kernel {
                 let request = VmRequest {
                     root: self.tasks[caller].frame.root, operation,
                     address: request.address, length: request.length,
-                    protection: request.protection, flags: request.flags, destination: 0,
+                    protection: request.protection, flags: request.flags, destination: borrow_mode,
                     address_limit: self.address_limit(caller)[0],
                     backing: Some(MappingBacking {
                         root, staging, lease, bytes, offset: request.offset, max_write,
@@ -1791,6 +1793,20 @@ impl Kernel {
                 let mut range = [0; 2];
                 match transfer(BufferOperation::MappedWriteRange { lease, output: &mut range }) {
                     Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [range[0], range[1], 0, 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
+            (vm::BORROWED_PAGE_USAGE, slot) if slot != SERVER => self.tasks[slot].error(EPERM),
+            (vm::BORROWED_PAGE_USAGE, SERVER) => {
+                let [lease, first, x, y] = frame.payload();
+                if frame.regs[A] != 0 || x != 0 || y != 0 {
+                    return self.tasks[SERVER].error(EINVAL);
+                }
+                let roots = self.tasks.each_ref().map(|task| task.frame.root);
+                let mut occupied = 0;
+                let request = BufferOperation::BorrowedPageUsage { lease, first, roots: &roots, output: &mut occupied };
+                match transfer(request) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [occupied as u32, (occupied >> 32) as u32, 0, 0]),
                     Err(error) => self.tasks[SERVER].error(error),
                 }
             }
@@ -2499,6 +2515,30 @@ mod tests {
             [0x5000, 0x400000, 0xa000],
         ], services);
         kernel
+    }
+
+    #[test]
+    fn borrowed_page_usage_is_private_to_the_posix_service() {
+        let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
+        for slot in [CLIENT, GRAPHICS_SLOT, ARCHIVE_SLOT] {
+            run(&mut kernel, slot, vm::BORROWED_PAGE_USAGE, 0, [1, 0, 0, 0]);
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], u32::MAX);
+            assert_eq!(kernel.tasks[slot].frame.payload()[0], EPERM);
+        }
+        kernel.current = SERVER;
+        let mut frame = kernel.tasks[SERVER].frame;
+        frame.complete(vm::BORROWED_PAGE_USAGE, 0, [2, 64, 0, 0]);
+        let root = kernel.tasks[CLIENT].frame.root;
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::BorrowedPageUsage { lease, first, roots, output } = op else { panic!("unexpected VM request"); };
+            assert_eq!(lease, 2);
+            assert_eq!(first, 64);
+            assert!(roots.contains(&root));
+            *output = (1 << 63) | 2;
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
+        assert_eq!(kernel.tasks[SERVER].frame.payload(), [2, 1 << 31, 0, 0]);
     }
 
     #[test]

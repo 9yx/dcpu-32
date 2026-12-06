@@ -157,12 +157,31 @@ pub fn map_shared_caller(
 pub fn borrow_shared_caller(
     caller: u32, owner: u32, mapping: SharedMapping, writable: bool,
 ) -> Result<u32, u32> {
+    borrow_shared(caller, owner, mapping, writable, 0)
+}
+
+/// Map POSIX-owned backing without occupying pages in the usage query.
+pub fn borrow_shared_keep_available(caller: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
+    borrow_shared(caller, dcpu32_os_abi::SERVER_PID, mapping, writable, dcpu32_os_abi::vm::BORROW_KEEP_AVAILABLE)
+}
+
+fn borrow_shared(caller: u32, owner: u32, mapping: SharedMapping, writable: bool, mode: u32) -> Result<u32, u32> {
     let bytes = mapping.to_bytes();
     let reply = crate::transport::invoke(
         BORROW_SHARED_CALLER, caller,
-        [bytes.as_ptr() as u32, owner, if writable { PROT_WRITE } else { 0 }, 0],
+        [bytes.as_ptr() as u32, owner, if writable { PROT_WRITE } else { 0 }, mode],
     );
     if reply.status == 0 { Ok(reply.words[0]) } else { Err(reply.words[0]) }
+}
+
+/// Return occupied pages in a borrowed backing object starting at a page offset.
+pub fn borrowed_page_usage(lease: u32, first_page: u32) -> Result<u64, u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::vm::BORROWED_PAGE_USAGE, 0, [lease, first_page, 0, 0]);
+    if reply.status == 0 {
+        Ok(u64::from(reply.words[0]) | (u64::from(reply.words[1]) << 32))
+    } else {
+        Err(reply.words[0])
+    }
 }
 
 pub fn alias_anonymous_caller(

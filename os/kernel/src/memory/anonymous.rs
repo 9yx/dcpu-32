@@ -85,6 +85,34 @@ impl ForkMemory {
         pending
     }
 
+    pub(super) fn borrowed_page_usage(&self, ram: Ram, lease: u32, first: u32, roots: &[u32]) -> Result<u64, u32> {
+        if !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease) || first >= super::ASID_LIMIT / PAGE {
+            return Err(EINVAL);
+        }
+        if !self.frames.borrowed_lease(lease) {
+            return Ok(0);
+        }
+        let mut occupied = 0;
+        for (i, &root) in roots.iter().enumerate() {
+            if root == 0 || roots[..i].contains(&root) { continue; }
+            let tables = Tables { ram: Ram { base: ram.base, limit: ram.limit }, root };
+            for directory in Tables::directories(&(START..END)) {
+                let Some(table) = tables.table(directory) else { continue; };
+                let Some(tags) = self.frames.grant_table(table) else { continue; };
+                for index in 0..ENTRIES {
+                    let grant = ram.grant(Some(tags), index);
+                    if grant.lease() != lease || !grant.reserves_page() { continue; }
+                    let page = (grant.file_offset() / PAGE).wrapping_sub(first);
+                    if page < u64::BITS && !file_end(unsafe { ram.word(table + index * 4).read() }) {
+                        occupied |= 1u64 << page;
+                    }
+                }
+                if occupied == u64::MAX { return Ok(occupied); }
+            }
+        }
+        Ok(occupied)
+    }
+
     pub fn virtual_memory(&mut self, request: VmRequest) -> Result<u32, u32> {
         // Architectural traps run in supervisor mode with no preemption
         // while this address space is being examined or modified.

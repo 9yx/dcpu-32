@@ -51,6 +51,7 @@ impl PageGrant {
     const MAY_WRITE: u32 = 0x80;
     const WANTS_WRITE: u32 = 0xc0;
     const RIGHTS: u32 = 0xc0;
+    const KEEP_AVAILABLE: u32 = 1 << 31;
     // Tags with no file rights bits are reserved for anonymous aliases.
     const ALIAS_READ_ONLY: u32 = 1;
     const ALIAS_READ_WRITE: u32 = 2;
@@ -91,7 +92,15 @@ impl PageGrant {
     }
 
     fn file_offset(self) -> u32 {
-        (self.0 >> 8) * PAGE
+        ((self.0 & !Self::KEEP_AVAILABLE) >> 8) * PAGE
+    }
+
+    fn keep_available(self) -> Self {
+        Self(self.0 | Self::KEEP_AVAILABLE)
+    }
+
+    fn reserves_page(self) -> bool {
+        self.0 & Self::KEEP_AVAILABLE == 0
     }
 }
 
@@ -214,6 +223,10 @@ impl ForkMemory {
             }
             BufferOperation::WritableMappingLeases { leases, roots, output } => {
                 *output = self.writable_mapping_leases(ram, leases, roots);
+                Ok(())
+            }
+            BufferOperation::BorrowedPageUsage { lease, first, roots, output } => {
+                *output = self.borrowed_page_usage(ram, lease, first, roots)?;
                 Ok(())
             }
             BufferOperation::BeginMappedWriteSync { leases, roots, output } => {
@@ -488,6 +501,13 @@ struct Ram {
 
 impl Ram {
     const GRANT_COUNT: u32 = 3 * ENTRIES;
+    // The tags and page offsets occupy three bytes per PTE. A bitmap
+    // after the count stores whether each grant leaves the page available.
+    const GRANT_KEEP_AVAILABLE: u32 = Self::GRANT_COUNT + 4;
+
+    fn grant_availability(&self, table: u32, index: u32) -> (*mut u32, u32) {
+        (self.word(table + Self::GRANT_KEEP_AVAILABLE + index / 32 * 4), 1 << (index % 32))
+    }
 
     fn grant(&self, table: Option<u32>, index: u32) -> PageGrant {
         table.map_or(PageGrant::default(), |table| {
@@ -496,7 +516,9 @@ impl Ram {
                 return PageGrant::default();
             }
             let page = unsafe { self.word(table + ENTRIES).cast::<u16>().add(index as usize).read() };
-            PageGrant(u32::from(page) << 8 | u32::from(tag))
+            let (available, bit) = self.grant_availability(table, index);
+            let grant = PageGrant(u32::from(page) << 8 | u32::from(tag));
+            if unsafe { available.read() } & bit != 0 { grant.keep_available() } else { grant }
         })
     }
 
@@ -505,6 +527,10 @@ impl Ram {
         unsafe {
             self.word(table).cast::<u8>().add(index as usize).write(grant.0 as u8);
             self.word(table + ENTRIES).cast::<u16>().add(index as usize).write((grant.0 >> 8) as u16);
+            if previous.reserves_page() != grant.reserves_page() {
+                let (available, bit) = self.grant_availability(table, index);
+                available.write(available.read() ^ bit);
+            }
             if (previous.0 == 0) != (grant.0 == 0) {
                 // One byte of flags and two bytes of offset per PTE.
                 let count = self.word(table + Self::GRANT_COUNT);

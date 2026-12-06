@@ -39,6 +39,7 @@ pub enum BufferOperation<'a> {
     BeginMappedWriteSync { leases: u64, roots: &'a [u32], output: &'a mut u64 },
     BeginReleasedWriteSync { leases: u64, output: &'a mut u64 },
     WritableMappingLeases { leases: u64, roots: &'a [u32], output: &'a mut u64 },
+    BorrowedPageUsage { lease: u32, first: u32, roots: &'a [u32], output: &'a mut u64 },
     BeginActiveWriteSync { roots: &'a [u32], output: &'a mut u64 },
     AcknowledgeMappedWriteTimes { leases: u64 },
     MappedWriteRange { lease: u32, output: &'a mut [u32; 2] },

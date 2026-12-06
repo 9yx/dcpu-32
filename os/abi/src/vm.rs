@@ -7,6 +7,10 @@ pub const PROTECT: u32 = 45;
 /// A, C, X and Y must be zero. Returns a read/write virtual address in B
 /// backed by shared, zeroed, physically contiguous ordinary RAM.
 pub const ALLOC_CONTIGUOUS: u32 = 282;
+/// POSIX service only. B is a borrowed mapping lease and C is the first
+/// page offset within its backing object. Returns the occupied-page bitmap
+/// for the next 64 pages in B/C, low word first.
+pub const BORROWED_PAGE_USAGE: u32 = 283;
 /// Publish prepared private pages in the calling task. A is the staging
 /// address, B the length, C the protection, X the copied byte count, and Y
 /// the fixed destination or zero to publish in place.
@@ -25,7 +29,10 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 /// (zero or PROT_WRITE). SharedMapping.staging is the source virtual address.
 /// The byte count describes the accessible prefix and offset is its file offset.
 /// The final partial page is zeroed beyond the prefix and its source must be writable.
+/// Y is zero, or BORROW_KEEP_AVAILABLE for POSIX-owned backing whose pages
+/// should not count as occupied in BORROWED_PAGE_USAGE.
 pub const BORROW_SHARED_CALLER: u32 = 74;
+pub const BORROW_KEEP_AVAILABLE: u32 = 1;
 /// Read the service-owned shared file leases intersecting the current POSIX
 /// caller's mapped range. A is the caller PID, B the address, C the length.
 /// X is one to start a new write epoch, or zero to only inspect the range.

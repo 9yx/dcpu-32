@@ -7,7 +7,7 @@ use super::{
 use crate::memory::ASID_LIMIT;
 use core::ptr;
 use dcpu32_os_abi::{
-    vm::{FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
+    vm::{BORROW_KEEP_AVAILABLE, FILE_MAPPING_SLOTS, MAP_FIXED, PROT_READ, PROT_WRITE},
     RLIM_INFINITY,
 };
 
@@ -19,6 +19,7 @@ impl Tables {
         if request.flags & !MAP_FIXED != 0 || backing.bytes > length || backing.offset % u64::from(PAGE) != 0
             || !(1..=FILE_MAPPING_SLOTS as u32).contains(&lease)
             || (!frames.unused_lease(lease) && !frames.borrowed_lease(lease))
+            || !matches!(request.destination, 0 | BORROW_KEEP_AVAILABLE)
         {
             return Err(EINVAL);
         }
@@ -125,6 +126,7 @@ impl Tables {
             };
             let position = if offset < backing.bytes { file_page + offset / PAGE } else { 0 };
             let grant = PageGrant::new(lease, backing.max_write, position).with_write(rights & WRITE_PTE != 0);
+            let grant = if request.destination == BORROW_KEEP_AVAILABLE { grant.keep_available() } else { grant };
             self.replace_mapping(page, entry, grant, frames);
         }
         if let Some(frame) = end_frame { frames.release(frame); }
@@ -141,6 +143,59 @@ mod tests {
         PROT_NONE, START, UNMAP,
     };
     use std::vec;
+
+    #[test]
+    fn borrowed_usage_follows_live_mapping_pages_across_fork_and_replacement() {
+        let mut memory = ForkMemory::new();
+        let limit = 48 * PAGE;
+        let mut words = vec![0u32; limit as usize / 4];
+        let base = words.as_mut_ptr() as usize;
+        let ram = || Ram { base, limit };
+        let [owner, client] = [PAGE, 2 * PAGE];
+        memory.configure(8 * PAGE, limit);
+        let storage = VmRequest {
+            root: owner, operation: MAP, address: START, length: 2 * PAGE,
+            protection: PROT_READ | PROT_WRITE, flags: MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+            destination: 0, address_limit: RLIM_INFINITY, backing: None,
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, storage) }, Ok(START));
+        let selected = VmRequest {
+            root: client, operation: BORROW_SHARED_CALLER, address: START, length: 3 * PAGE,
+            flags: MAP_FIXED, protection: PROT_READ | PROT_WRITE,
+            backing: Some(MappingBacking {
+                root: owner, staging: START, lease: 1, bytes: 2 * PAGE,
+                offset: 63 * u64::from(PAGE), max_write: true,
+            }),
+            ..storage
+        };
+        let available = VmRequest {
+            address: START + 3 * PAGE, length: PAGE, destination: BORROW_KEEP_AVAILABLE,
+            backing: Some(MappingBacking { bytes: PAGE, ..selected.backing.unwrap() }),
+            ..selected
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, available) }, Ok(available.address));
+        let usage = |memory: &ForkMemory, roots: &[u32], first| {
+            memory.borrowed_page_usage(ram(), 1, first, roots).unwrap()
+        };
+        assert_eq!(usage(&memory, &[client], 0), 0);
+        let written = ram().write_user(client, available.address, b".", &memory.frames).unwrap();
+        assert_eq!(written[0].file_offset(), 63 * PAGE);
+        assert_eq!(unsafe { memory.virtual_memory_in(base, selected) }, Ok(START));
+        assert_eq!(usage(&memory, &[owner, client, client], 0), 1 << 63);
+        assert_eq!(usage(&memory, &[client], 63), 3);
+        let child = unsafe { memory.clone_in(base, client) }.unwrap();
+        let unmap = VmRequest { operation: UNMAP, length: PAGE, ..selected };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, unmap) }, Ok(0));
+        assert_eq!(usage(&memory, &[client, child], 63), 3);
+        let replacement = VmRequest { root: child, length: PAGE, ..storage };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, replacement) }, Ok(START));
+        assert_eq!(usage(&memory, &[client, child], 63), 2);
+        unsafe {
+            memory.release_process_in(base, client);
+            memory.release_process_in(base, child);
+        }
+        assert_eq!(usage(&memory, &[owner], 63), 0);
+    }
 
     #[test]
     fn service_frames_keep_distinct_alias_rights_after_fork_and_replacement() {
