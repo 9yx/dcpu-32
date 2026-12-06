@@ -55,6 +55,10 @@ impl Pipe {
         Self { readers: 1, writers: 1, ..Self::EMPTY }
     }
 
+    fn unused(&self) -> bool {
+        self.readers == 0 && self.writers == 0
+    }
+
     fn refs(&mut self, end: End) -> &mut usize {
         match end {
             End::Read => &mut self.readers,
@@ -191,7 +195,7 @@ impl Pipes {
     }
 
     fn allocate(&mut self) -> Result<usize, u32> {
-        let index = self.0.iter().position(|p| p.readers == 0 && p.writers == 0).ok_or(crate::ENFILE)?;
+        let index = self.0.iter().position(Pipe::unused).ok_or(crate::ENFILE)?;
         let pipe = &mut self.0[index];
         pipe.head = 0;
         pipe.len = 0;
@@ -235,6 +239,10 @@ impl Pipes {
     pub(crate) fn fifo_opened(&self, fifo: FifoEnd, before: u64) -> bool {
         // An arriving peer can close again before the waiting IPC is resumed.
         self.0[fifo.queue].arrivals[fifo.end.other() as usize] != before
+    }
+
+    pub(crate) fn has_free_pair(&self) -> bool {
+        self.0.iter().filter(|pipe| pipe.unused()).nth(1).is_some()
     }
 
     pub(crate) fn create_pair(&mut self, nonblocking: bool) -> Result<(usize, usize), u32> {

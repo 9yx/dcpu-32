@@ -1859,7 +1859,35 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     }
 
     fn next_pipe_completion(&mut self, deadline_event: bool) -> Option<(u32, Message)> {
-        self.files.advance_connects(self.poll_clock);
+        let transfers = &self.transfers;
+        let cpu_client = self.deferred_cpu_client;
+        let pending_io = self.pending_io;
+        if let Some(slot) = self.files.advance_connects(self.poll_clock, |socket| {
+            let mut pending = pending_io;
+            let mut has_waiter = false;
+            while pending != 0 {
+                let slot = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let transfer = &transfers[slot];
+                if matches!(transfer.socket_wait, Some(SocketWait::Connect(index)) if index == socket) {
+                    has_waiter = true;
+                    if cpu_client(transfer.endpoint) {
+                        return Ok(Some(slot));
+                    }
+                }
+            }
+            if has_waiter { Err(()) } else { Ok(None) }
+        }) {
+            let transfer = &mut self.transfers[slot];
+            let Some(SocketWait::Connect(index)) = transfer.socket_wait else { unreachable!() };
+            let result = self.files.connect_result(index).expect("completed connection attempt");
+            let caller = transfer.endpoint;
+            transfer.clear_socket_wait(&mut self.files);
+            self.pending_io &= !(1 << slot);
+            self.next_pending = (slot + 1) % MAX_TASKS;
+            self.finish_file_releases();
+            return Some((caller, [result.err().unwrap_or(0), 0, 0, 0]));
+        }
         if self.pending_io | self.pending_fifo == 0 {
             return None;
         }
@@ -4613,6 +4641,82 @@ mod tests {
         assert_eq!(SELECTED.load(Relaxed), 1);
         assert!(server.cancel_io(1));
         assert_eq!(request(&mut server, 1, read), Some(read_reply(1, *b"x\0\0\0\0\0\0\0")));
+    }
+
+    #[test]
+    fn deferred_unix_connect_waits_for_budget_admission() {
+        use crate::socket::{AF_UNIX, SOCK_NONBLOCK, SOCK_STREAM, SO_SNDTIMEO};
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        static ADMITTED: AtomicBool = AtomicBool::new(false);
+        static CHECKS: AtomicU32 = AtomicU32::new(0);
+        static NOW: AtomicU32 = AtomicU32::new(0);
+        let mut server = Server::with_disk(NoDisk, |_, _| Ok(3))
+            .with_poll_clock(|| Ok(u64::from(NOW.load(Relaxed))))
+            .with_input_copy(|_, bytes| {
+                bytes.copy_from_slice(&[AF_UNIX as u8, 0, 0, b'x']);
+                Ok(())
+            })
+            .with_deferred_cpu_client(|pid| {
+                assert_eq!(pid, 3);
+                CHECKS.fetch_add(1, Relaxed);
+                ADMITTED.load(Relaxed)
+            });
+        let request = |server: &mut Server<'_, NoDisk>, pid, words| {
+            server.request(pid, words, |_| unreachable!(), |_| unreachable!())
+        };
+        let open = |server: &mut Server<'_, NoDisk>, pid, flags| {
+            let [0, fd, 0, 0] = request(server, pid, [SOCKET, AF_UNIX as u32, (SOCK_STREAM | flags) as u32, 0]).unwrap()
+            else { panic!("socket creation failed") };
+            fd
+        };
+        let listener = open(&mut server, 1, SOCK_NONBLOCK);
+        assert_eq!(request(&mut server, 1, [SOCKET_BIND, listener, 0, 4]), Some([0; 4]));
+        assert_eq!(request(&mut server, 1, [SOCKET_LISTEN, listener, 1, 0]), Some([0; 4]));
+        let first = open(&mut server, 1, 0);
+        assert_eq!(request(&mut server, 1, [SOCKET_CONNECT, first, 0, 4]), Some([0; 4]));
+        assert_eq!(request(&mut server, 1, [FORK, 0, 0, 0]), Some([0, 3, 0, 0]));
+        let waiting = open(&mut server, 3, 0);
+        assert_eq!(request(&mut server, 3, [SOCKET_CONNECT, waiting, 0, 4]), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(CHECKS.load(Relaxed), 0);
+        let accept = [SOCKET_ACCEPT, listener, 0, 0];
+        assert_eq!(request(&mut server, 1, accept).unwrap()[0], 0);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(request(&mut server, 1, accept), Some([crate::EAGAIN, 0, 0, 0]));
+        assert_eq!(CHECKS.load(Relaxed), 1);
+        ADMITTED.store(true, Relaxed);
+        assert_eq!(server.next_pipe_reply(), Some((3, [0; 4])));
+        assert_eq!(request(&mut server, 1, accept).unwrap()[0], 0);
+        assert_eq!(request(&mut server, 1, accept), Some([crate::EAGAIN, 0, 0, 0]));
+
+        // Retracting the IPC leaves the connection attempt on its socket.
+        let queued = open(&mut server, 1, 0);
+        assert_eq!(request(&mut server, 1, [SOCKET_CONNECT, queued, 0, 4]), Some([0; 4]));
+        let interrupted = open(&mut server, 3, 0);
+        assert_eq!(request(&mut server, 3, [SOCKET_CONNECT, interrupted, 0, 4]), None);
+        assert!(server.cancel_io(3));
+        assert_eq!(request(&mut server, 1, accept).unwrap()[0], 0);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(CHECKS.load(Relaxed), 2);
+        assert_eq!(request(&mut server, 1, accept).unwrap()[0], 0);
+        assert_eq!(request(&mut server, 1, accept), Some([crate::EAGAIN, 0, 0, 0]));
+
+        // A stopped or interrupted reply waiter cannot defer the socket deadline.
+        ADMITTED.store(false, Relaxed);
+        let queued = open(&mut server, 1, 0);
+        assert_eq!(request(&mut server, 1, [SOCKET_CONNECT, queued, 0, 4]), Some([0; 4]));
+        let timed = open(&mut server, 3, 0);
+        let timeout = SOCKET_SET_TIMEOUT | (SO_SNDTIMEO as u32) << 16;
+        assert_eq!(request(&mut server, 3, [timeout, timed, 50, 0]), Some([0; 4]));
+        assert_eq!(request(&mut server, 3, [SOCKET_CONNECT, timed, 0, 4]), None);
+        assert_eq!(server.io_deadline(), Some(50));
+        NOW.store(50, Relaxed);
+        assert_eq!(server.next_pipe_deadline_reply(), None);
+        assert_eq!(server.io_deadline(), None);
+        assert_eq!(request(&mut server, 1, accept).unwrap()[0], 0);
+        ADMITTED.store(true, Relaxed);
+        assert_eq!(server.next_pipe_reply(), Some((3, [crate::EAGAIN, 0, 0, 0])));
+        assert_eq!(request(&mut server, 1, accept), Some([crate::EAGAIN, 0, 0, 0]));
     }
 
     #[test]

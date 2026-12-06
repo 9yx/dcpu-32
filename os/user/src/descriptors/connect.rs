@@ -74,7 +74,9 @@ impl OpenFiles {
         &mut self, index: usize, inode: (u32, u64), clock: fn() -> Result<u64, u32>,
     ) -> Result<bool, u32> {
         self.socket(index).connect_error = None;
-        match self.try_connect(index, inode) {
+        let result = self.connect_target(index, inode)
+            .and_then(|(listener, accepted)| self.establish_connect(index, inode, listener, accepted));
+        match result {
             Ok(()) => Ok(false),
             Err(EAGAIN | ENFILE) => {
                 let socket = self.socket(index);
@@ -94,19 +96,24 @@ impl OpenFiles {
         self.connects.attempts[..self.connects.len].iter().map(|attempt| attempt.deadline).min()
     }
 
-    pub(crate) fn advance_connects(&mut self, clock: fn() -> Result<u64, u32>) {
+    /// Progress background attempts and return after completing one admitted IPC.
+    /// The callback selects a waiting reply slot or allows asynchronous progress when no IPC is waiting.
+    pub(crate) fn advance_connects(
+        &mut self, clock: fn() -> Result<u64, u32>,
+        mut admit: impl FnMut(usize) -> Result<Option<usize>, ()>,
+    ) -> Option<usize> {
         if self.connects.len == 0 {
-            return;
+            return None;
         }
         let now = clock();
         let mut position = 0;
         while position < self.connects.len {
             let Attempt { socket, inode, deadline, timed } = self.connects.attempts[position];
             let due = now.is_ok_and(|now| now >= deadline);
-            let result = now.and_then(|now| {
-                if now >= deadline && !timed { Err(ETIMEDOUT) } else { self.try_connect(socket, inode) }
+            let target = now.and_then(|now| {
+                if now >= deadline && !timed { Err(ETIMEDOUT) } else { self.connect_target(socket, inode) }
             });
-            let result = match result {
+            let target = match target {
                 Err(EAGAIN | ENFILE) if now.is_ok() && !due => {
                     position += 1;
                     continue;
@@ -114,11 +121,25 @@ impl OpenFiles {
                 Err(EAGAIN | ENFILE) if due && timed => Err(EAGAIN),
                 other => other,
             };
+            let (waiter, target) = match admit(socket) {
+                Ok(waiter) => (waiter, target),
+                // The socket's deadline still expires while its caller cannot receive a reply.
+                Err(()) if due => (None, Err(target.err().unwrap_or(EAGAIN))),
+                Err(()) => {
+                    position += 1;
+                    continue;
+                }
+            };
+            let result = target.and_then(|(listener, accepted)| self.establish_connect(socket, inode, listener, accepted));
             self.connects.remove(position);
             if let Err(errno) = result {
                 self.socket(socket).connect_error = Some((errno, true));
             }
+            if waiter.is_some() {
+                return waiter;
+            }
         }
+        None
     }
 
     pub(crate) fn connect_result(&mut self, index: usize) -> Option<Result<(), u32>> {
@@ -137,7 +158,7 @@ impl OpenFiles {
         })))
     }
 
-    fn try_connect(&mut self, index: usize, inode: (u32, u64)) -> Result<(), u32> {
+    fn connect_target(&mut self, index: usize, inode: (u32, u64)) -> Result<(usize, usize), u32> {
         let listener = self.bound_socket_index(inode).ok_or(ECONNREFUSED)?;
         let kind = self.socket(index).kind;
         let acceptor = self.socket(listener);
@@ -150,9 +171,25 @@ impl OpenFiles {
         if acceptor.count >= acceptor.backlog {
             return Err(EAGAIN);
         }
+        let accepted = self.sockets.iter().position(Option::is_none).ok_or(ENFILE)?;
+        let available = if kind == SocketKind::SeqPacket {
+            self.packets.can_create_socket()
+        } else {
+            self.pipes.has_free_pair()
+        };
+        if !available {
+            return Err(ENFILE);
+        }
+        Ok((listener, accepted))
+    }
+
+    fn establish_connect(
+        &mut self, index: usize, inode: (u32, u64), listener: usize, accepted: usize,
+    ) -> Result<(), u32> {
+        let kind = self.socket(index).kind;
+        let acceptor = self.socket(listener);
         let address = acceptor.address();
         let group = acceptor.network_group;
-        let accepted = self.sockets.iter().position(Option::is_none).ok_or(ENFILE)?;
         let mut server = if kind == SocketKind::SeqPacket {
             self.connect_packet(index, accepted)?
         } else {

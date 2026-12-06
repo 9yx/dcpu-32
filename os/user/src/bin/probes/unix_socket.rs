@@ -7,6 +7,7 @@ use dcpu32_user::{
     dirent::{DirEntry, DT_SOCK},
     ffi,
     poll::{poll, PollFd, POLLERR, POLLIN, POLLOUT},
+    process::{set_scheduling, SchedParam, SCHED_OTHER, SCHED_SPORADIC},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     socket::{
         accept, accept4, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send,
@@ -243,7 +244,15 @@ fn blocking_connect(signal_flags: Option<u32>) {
     }
     close(listener).unwrap();
     close(resume).unwrap();
+    assert_eq!(set_scheduling(0, Some(SCHED_SPORADIC), SchedParam {
+        sched_priority: 9,
+        sched_ss_low_priority: 2,
+        sched_ss_repl_period: Timespec::new(0, 20_000_000),
+        sched_ss_init_budget: Timespec::new(0, 2_000_000),
+        sched_ss_max_repl: 4,
+    }), Ok(SCHED_OTHER));
     let result = connect(next, &address);
+    assert_eq!(set_scheduling(0, Some(SCHED_OTHER), SchedParam::with_priority(0)), Ok(SCHED_SPORADIC));
     if signal_flags == Some(0) {
         assert_eq!(result, Err(EINTR));
         assert_eq!(connect(next, &address), Err(EALREADY));

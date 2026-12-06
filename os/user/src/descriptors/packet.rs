@@ -79,6 +79,10 @@ impl PacketSockets {
         Self { last_generation: 0, used: 0, packets: [const { Packet::EMPTY }; PACKETS] }
     }
 
+    pub(super) fn can_create_socket(&self) -> bool {
+        self.last_generation < u64::MAX
+    }
+
     pub(super) fn socket(&mut self, slot: usize, kind: SocketKind, nonblocking: bool) -> Result<LocalSocket, u32> {
         let generation = self.last_generation.checked_add(1).ok_or(ENFILE)?;
         self.last_generation = generation;
