@@ -2006,14 +2006,20 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     }
                     bound = true;
                 }
+                let mut admit = || {
+                    if !bound {
+                        bound = (self.deferred_cpu_client)(caller);
+                    }
+                    bound
+                };
                 let reply = match io.check_pty_access(&self.files, &mut self.fs, caller, true, self.terminal_control) {
                     Ok(()) => process.descriptors.as_caller(pid,limit,|desc|transfer.pipe.resume(desc, &mut self.files, &mut self.fs,
-                        self.scratch, self.poll_clock, |bytes| copy(caller, bytes))),
+                        self.scratch, self.poll_clock, |bytes| copy(caller, bytes), &mut admit)),
                     Err(crate::EAGAIN) => {
                         transfer.pipe.suspend_pty_timer();
                         continue;
                     }
-                    Err(errno) => Some([errno, 0, 0, 0]),
+                    Err(errno) => admit().then_some([errno, 0, 0, 0]),
                 };
                 if let Some((index, end)) = io.completed_fifo_io(reply) {
                     self.fs.record_fifo_io(self.files.file(index).node, end);

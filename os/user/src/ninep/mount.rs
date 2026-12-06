@@ -439,11 +439,9 @@ impl ArchivePort for ArchiveMount<'_> {
         }
         let bytes = self.client.read_packet(super::wire::TPTYPEEK, file, 0, count)?;
         let count = bytes.len();
-        if count != 0 {
-            // The broker serializes device requests, including this copy and consume.
-            deliver(bytes)?;
-        }
-        // A zero-byte canonical record is an input EOF character, not a closed stream.
+        // Admit the caller before consumption, even for an empty canonical EOF record.
+        // The broker serializes device requests across peek, delivery and consume.
+        deliver(bytes)?;
         self.client.pty_control(file, crate::pty::PtyControl::Consume { count: count as u32 })?;
         Ok(count)
     }
@@ -1184,5 +1182,19 @@ mod pty_tests {
         assert_eq!(mount.read_pty(slave, 8, &mut |_| unreachable!()), Err(EAGAIN));
         let state = mount.pty_read_state(slave).unwrap().unwrap();
         assert_eq!((state.available, state.received), (0, 8));
+
+        let attrs = crate::termios::Termios { c_lflag: crate::termios::ICANON, ..crate::termios::Termios::INITIAL };
+        mount.pty_attrs(slave, Some((crate::termios::TCSANOW, attrs))).unwrap();
+        let eof = attrs.c_cc[crate::termios::VEOF];
+        assert_eq!(ArchivePort::write(&mut mount, master, 0, &[eof]), Ok(1));
+        assert_eq!(mount.read_pty(slave, 8, &mut |bytes| {
+            assert!(bytes.is_empty());
+            Err(EAGAIN)
+        }), Err(EAGAIN));
+        assert_eq!(mount.read_pty(slave, 8, &mut |bytes| {
+            assert!(bytes.is_empty());
+            Ok(())
+        }), Ok(0));
+        assert_eq!(mount.read_pty(slave, 8, &mut |_| unreachable!()), Err(EAGAIN));
     }
 }

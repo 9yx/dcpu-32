@@ -229,7 +229,7 @@ impl PipeState {
     ) -> Option<Message> {
         // The kernel keeps this process asleep until the server sends a reply.
         // Its pending write therefore retains exclusive use of this buffer.
-        let reply = self.try_pipe(descriptors, files, fs, io, scratch, clock, copy);
+        let reply = self.try_pipe(descriptors, files, fs, io, scratch, clock, copy, None);
         if reply.is_none() {
             self.pending = Some(io);
         }
@@ -268,8 +268,9 @@ impl PipeState {
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
         scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         copy: impl FnMut(&[u8]) -> Result<(), u32>,
+        mut admit_pty_read: impl FnMut() -> bool,
     ) -> Option<Message> {
-        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, clock, copy)?;
+        let reply = self.try_pipe(descriptors, files, fs, self.pending?, scratch, clock, copy, Some(&mut admit_pty_read))?;
         self.pending = None;
         Some(reply)
     }
@@ -278,31 +279,44 @@ impl PipeState {
         &mut self, descriptors: &mut Descriptors, files: &mut OpenFiles, fs: &mut FileSystem<'_, D>,
         io: PipeIo, scratch: &mut [u8], clock: fn() -> Result<u64, u32>,
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
+        mut admit_pty_read: Option<&mut dyn FnMut() -> bool>,
     ) -> Option<Message> {
         match io {
             PipeIo::Pty { index, transfer, count, nonblocking } => {
                 let node = files.file_ref(index).node;
-                if !nonblocking && matches!(transfer, PtyTransfer::ReadInline | PtyTransfer::ReadBuffer | PtyTransfer::ReadVector) {
+                let reading = matches!(transfer, PtyTransfer::ReadInline | PtyTransfer::ReadBuffer | PtyTransfer::ReadVector);
+                let deferred = admit_pty_read.is_some();
+                let mut admit = || admit_pty_read.as_mut().is_none_or(|admit| admit());
+                if !nonblocking && reading {
                     match fs.pty_read_state(node) {
                         Ok(Some(state)) => match self.pty_timer.ready(
                             // MIN counts received bytes, independent of the caller's buffer size.
                             state.controls, usize::MAX, state.available, state.received, clock,
                         ) {
                             Ok(false) => return None,
-                            Ok(true) if state.available == 0 => return Some(transfer.completed(0, [0; INLINE])),
+                            Ok(true) if state.available == 0 => return admit().then(|| transfer.completed(0, [0; INLINE])),
                             Ok(true) => (),
-                            Err(error) => return Some([error, 0, 0, 0]),
+                            Err(error) => return admit().then_some([error, 0, 0, 0]),
                         },
                         Ok(None) => self.pty_timer = ReadTimer::IDLE,
-                        Err(error) => return Some([error, 0, 0, 0]),
+                        Err(error) => return admit().then_some([error, 0, 0, 0]),
                     }
                 }
                 let mut interrupted = false;
                 let mut inline = [0; INLINE];
                 let result = match transfer {
-                    PtyTransfer::ReadInline => fs.read(node, 0, &mut inline[..count]),
-                    PtyTransfer::ReadBuffer | PtyTransfer::ReadVector => fs.read_pty(node, count, |bytes| {
-                        let result = copy(bytes);
+                    PtyTransfer::ReadInline if !deferred => fs.read(node, 0, &mut inline[..count]),
+                    PtyTransfer::ReadInline | PtyTransfer::ReadBuffer | PtyTransfer::ReadVector => fs.read_pty(node, count, |bytes| {
+                        let result = if !admit() {
+                            Err(EAGAIN)
+                        } else if matches!(transfer, PtyTransfer::ReadInline) {
+                            inline[..bytes.len()].copy_from_slice(bytes);
+                            Ok(())
+                        } else if bytes.is_empty() {
+                            Ok(())
+                        } else {
+                            copy(bytes)
+                        };
                         interrupted = result == Err(EAGAIN);
                         result
                     }),
@@ -312,7 +326,7 @@ impl PipeState {
                 match result {
                     Ok(n) => Some(transfer.completed(n, inline)),
                     Err(EAGAIN) if !nonblocking || interrupted => None,
-                    Err(errno) => Some([errno, 0, 0, 0]),
+                    Err(errno) => (!reading || admit()).then_some([errno, 0, 0, 0]),
                 }
             }
             PipeIo::PacketRead(read) => read.try_receive(descriptors, files, scratch, copy),
@@ -699,8 +713,8 @@ mod tests {
 
         assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |_| unreachable!()), None);
         assert_eq!(files.pipes.get(index).write(message, false, true, false), Some(Ok(message.len())));
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EAGAIN)), None);
-        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EFAULT)), Some([EFAULT, 0, 0, 0]));
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EAGAIN), || unreachable!()), None);
+        assert_eq!(state.resume(&mut descriptors, &mut files, &mut fs, &mut scratch, || unreachable!(), |_| Err(EFAULT), || unreachable!()), Some([EFAULT, 0, 0, 0]));
         assert_eq!(state.submit(&mut descriptors, &mut files, &mut fs, io, &mut scratch, || unreachable!(), |data| {
             assert_eq!(data, message);
             Ok(())
