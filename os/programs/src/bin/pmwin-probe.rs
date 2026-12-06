@@ -5969,6 +5969,7 @@ fn check_window_state(
     check_engine_regions(&entry, dc_api.open, root, child)?;
     check_engine_clip(&entry, dc_api.open, child)?;
     check_engine_text(&entry)?;
+    check_engine_bitmap(&entry)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8273,6 +8274,80 @@ fn check_engine_text(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> R
             return Err(line!());
         }
         ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+        device.destroy(None).map_err(|_| line!())
+    })
+}
+
+#[inline(never)]
+fn check_engine_bitmap(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::{Bitmap, BitmapInfo}, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        pmgre::{BitmapScans, CreateBitmap}, DeviceContext, Gpi, Point, Rgb,
+    };
+
+    type Transfer = extern "C" fn(&mut Gpi<'_>, Option<&mut Bitmap<'_>>, u16, &mut BitmapScans<'_>) -> i32;
+    let create: extern "C" fn(&Gpi<'_>, u32, &mut CreateBitmap<'_, '_>) -> i32 =
+        unsafe { core::mem::transmute(entry(532, b"ENGCREATEBITMAP")?) };
+    let delete: extern "C" fn(&mut Option<Bitmap<'_>>) -> i32 =
+        unsafe { core::mem::transmute(entry(533, b"ENGDELETEBITMAP")?) };
+    let select: for<'a> extern "C" fn(&mut Gpi<'a>, &mut Option<Bitmap<'a>>) -> i32 =
+        unsafe { core::mem::transmute(entry(534, b"ENGSETBITMAP")?) };
+    let write_scans: Transfer = unsafe { core::mem::transmute(entry(535, b"ENGSETBITMAPBITS")?) };
+    let read_scans: Transfer = unsafe { core::mem::transmute(entry(536, b"ENGGETBITMAPBITS")?) };
+    let parameters: extern "C" fn(Option<&Bitmap<'_>>, &mut BitmapInfo) -> i32 =
+        unsafe { core::mem::transmute(entry(537, b"ENGGETBITMAPPARAMS")?) };
+
+    run_engine_probe(move || {
+        let mut pixels = [0; 32 * 16];
+        let mut bitmap_bytes = [0; 4 * 16];
+        let mut bitmap_colors = [Rgb::BLACK; 2];
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let mut storage = paint_storage();
+        let dc = NativeDc::default();
+        let context = DeviceContext::memory(&mut pixels, 32, 16, &colors).map_err(|_| line!())?;
+        let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
+        let ps = device.create(Point::new(32, 16), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let format = BitmapInfo { width: 32, height: 16, bits: 1 };
+        let mut bitmap = None;
+        let mut request = CreateBitmap {
+            format, storage: Some((&mut bitmap_bytes, &mut bitmap_colors)), initial: None, slot: &mut bitmap,
+        };
+        if create(ps, 4, &mut request) != 0 || request.storage.is_none()
+            || create(ps, 3, &mut request) != 1 || request.storage.is_some()
+            || create(ps, 0, &mut request) != 0
+        {
+            return Err(line!());
+        }
+        let mut info = BitmapInfo { width: 0, height: 0, bits: 0 };
+        let original = [0x80, 0x04, 0x20, 0x01, 0xaa, 0x55, 0xaa, 0x55];
+        let mut written = BitmapScans::Write { format, palette: &colors, bytes: &original };
+        let mut output = [0; 8];
+        let mut palette = [Rgb::BLACK; 2];
+        if parameters(bitmap.as_ref(), &mut info) != 1 || info != format
+            || write_scans(ps, bitmap.as_mut(), 2, &mut written) != 2
+            || read_scans(ps, None, 2, &mut BitmapScans::Read { bits: 1, palette: &mut palette, bytes: &mut output }) != -1
+            || read_scans(ps, bitmap.as_mut(), 2, &mut BitmapScans::Read { bits: 1, palette: &mut palette, bytes: &mut output[..7] }) != -1
+            || output != [0; 8] || palette != [Rgb::BLACK; 2]
+            || read_scans(ps, bitmap.as_mut(), 2, &mut BitmapScans::Read { bits: 1, palette: &mut palette, bytes: &mut output }) != 2
+            || output != original || palette != colors
+            || select(ps, &mut bitmap) != 1 || bitmap.is_some()
+            || parameters(bitmap.as_ref(), &mut info) != 0 || info != format
+            || delete(&mut bitmap) != 0
+            || read_scans(ps, None, 2, &mut BitmapScans::Read { bits: 1, palette: &mut palette, bytes: &mut output }) != 2
+            || output != original
+        {
+            return Err(line!());
+        }
+        let changed = [0xff; 8];
+        if write_scans(ps, None, 2, &mut BitmapScans::Write { format, palette: &colors, bytes: &changed }) != 2
+            || ps.pel_at(Point::new(0, 0)) != Ok(Rgb::WHITE)
+            || select(ps, &mut bitmap) != 1 || bitmap.is_none()
+            || read_scans(ps, bitmap.as_mut(), 2, &mut BitmapScans::Read { bits: 1, palette: &mut palette, bytes: &mut output }) != 2
+            || output != changed || delete(&mut bitmap) != 1 || bitmap.is_some()
+            || delete(&mut bitmap) != 0
+        {
+            return Err(line!());
+        }
         device.destroy(None).map_err(|_| line!())
     })
 }

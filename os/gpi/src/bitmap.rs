@@ -762,6 +762,10 @@ pub fn delete_bitmap(handle: &mut Option<Bitmap<'_>>) -> GpiResult<()> {
 }
 
 impl<'a> Bitmap<'a> {
+    pub fn info(&self) -> BitmapInfo {
+        self.info
+    }
+
     pub fn new(info: BitmapInfo, palette: &'a [Rgb], bytes: &'a [u8]) -> GpiResult<Self> {
         let stride = info.stride()?;
         let size = info.byte_len()?;
@@ -811,6 +815,36 @@ impl<'a> Bitmap<'a> {
             self.info.set_index(&mut bytes[row..], x, index);
             self.palette[usize::from(index)]
         }
+    }
+
+    fn write_scan_data(
+        &mut self, start: u16, info: BitmapInfo, palette: &[Rgb], data: &[u8], stride: usize,
+        mut indexed: Option<(&mut [u8], &[Rgb])>,
+    ) -> GpiResult<()> {
+        if !matches!(self.bytes, BitmapBytes::Writable(_)) {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+        let same_format = info.bits == self.info.bits && &palette[..info.colors()] == self.palette;
+        let width = usize::from(info.width);
+        for (dy, row) in data.chunks_exact(stride).enumerate() {
+            let scan = usize::from(start) + dy;
+            if same_format {
+                let BitmapBytes::Writable(dest) = &mut self.bytes else { unreachable!() };
+                info.copy_row(row, &mut dest[scan * self.stride..]);
+                if indexed.is_none() {
+                    continue;
+                }
+            }
+            let device_row = (usize::from(self.info.height) - 1 - scan) * width;
+            for x in 0..width {
+                let rgb = info.rgb(row, x, palette);
+                let stored = if same_format { rgb } else { self.write_pixel(device_row + x, rgb) };
+                if let Some((pixels, colors)) = &mut indexed {
+                    pixels[device_row + x] = dcpu32_pmgre::nearest_index(colors, stored);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn invert_pixel(&mut self, index: usize) -> Rgb {
@@ -1058,20 +1092,32 @@ impl Gpi<'_> {
         palette: &[Rgb],
         bytes: &[u8],
     ) -> GpiResult<usize> {
-        if self.surface.hercules_display
-            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none())
+        self.write_bitmap_scans_to(None, start, count, info, palette, bytes)
+    }
+
+    /// Write to a detached bitmap, or to the current device when the bitmap is omitted.
+    pub fn write_bitmap_scans_to(
+        &mut self, bitmap: Option<&mut Bitmap<'_>>, start: u16, count: u16,
+        info: BitmapInfo, palette: &[Rgb], bytes: &[u8],
+    ) -> GpiResult<usize> {
+        if bitmap.is_none() && (self.surface.hercules_display
+            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none()))
         {
             return Err(GpiError::INVALID_HANDLE);
         }
 
+        let (width, height) = bitmap.as_ref().map_or_else(
+            || (self.width(), self.height()),
+            |bitmap| (i32::from(bitmap.info.width), i32::from(bitmap.info.height)),
+        );
         let stride = info.stride()?;
-        if i32::from(info.width) != self.width()
+        if i32::from(info.width) != width
             || palette.len() < info.colors()
-            || i32::from(start) > self.height()
+            || i32::from(start) > height
         {
             return Err(GpiError::INVALID_PARAMETER);
         }
-        let rows = usize::from(count).min((self.height() - i32::from(start)) as usize);
+        let rows = usize::from(count).min((height - i32::from(start)) as usize);
         let len = rows
             .checked_mul(stride)
             .ok_or(GpiError::INVALID_PARAMETER)?;
@@ -1079,26 +1125,20 @@ impl Gpi<'_> {
         if stride == 0 {
             return Ok(0);
         }
+        if let Some(bitmap) = bitmap {
+            bitmap.write_scan_data(start, info, palette, data, stride, None)?;
+            return Ok(rows);
+        }
+        if let Some(bitmap) = &mut self.surface.selected_bitmap {
+            let indexed = (&mut *self.surface.pixels, self.surface.colors);
+            bitmap.write_scan_data(start, info, palette, data, stride, Some(indexed))?;
+            return Ok(rows);
+        }
         for (dy, row) in data.chunks_exact(stride).enumerate() {
-            let device_row =
-                (self.height() as usize - 1 - usize::from(start) - dy) * usize::from(info.width);
-            if let Some(bitmap) = &mut self.surface.selected_bitmap {
-                let same_format = info.bits == bitmap.info.bits && &palette[..info.colors()] == bitmap.palette;
-                if same_format {
-                    let BitmapBytes::Writable(dest) = &mut bitmap.bytes else { unreachable!() };
-                    let at = (usize::from(start) + dy) * bitmap.stride;
-                    info.copy_row(row, &mut dest[at..]);
-                }
-                for x in 0..usize::from(info.width) {
-                    let rgb = info.rgb(row, x, palette);
-                    let stored = if same_format { rgb } else { bitmap.write_pixel(device_row + x, rgb) };
-                    self.surface.pixels[device_row + x] = dcpu32_pmgre::nearest_index(self.surface.colors, stored);
-                }
-            } else {
-                for x in 0..usize::from(info.width) {
-                    let rgb = info.rgb(row, x, palette);
-                    self.surface.store_pel(device_row + x, self.surface.pel_for(rgb));
-                }
+            let device_row = (height as usize - 1 - usize::from(start) - dy) * usize::from(info.width);
+            for x in 0..usize::from(info.width) {
+                let rgb = info.rgb(row, x, palette);
+                self.surface.store_pel(device_row + x, self.surface.pel_for(rgb));
             }
         }
         Ok(rows)
@@ -1123,18 +1163,32 @@ impl Gpi<'_> {
         palette: &mut [Rgb],
         out: &mut [u8],
     ) -> GpiResult<usize> {
-        if self.surface.hercules_display
-            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none())
+        self.read_bitmap_scans_from(None, start, count, bits, palette, out)
+    }
+
+    /// Read from a detached bitmap, or from the current device when the bitmap is omitted.
+    pub fn read_bitmap_scans_from(
+        &self, bitmap: Option<&Bitmap<'_>>, start: u16, count: u16,
+        bits: u16, palette: &mut [Rgb], out: &mut [u8],
+    ) -> GpiResult<usize> {
+        if bitmap.is_none() && (self.surface.hercules_display
+            || (self.surface.memory_extent.is_some() && self.surface.selected_bitmap.is_none()))
         {
             return Err(GpiError::INVALID_HANDLE);
         }
 
-        let info = self.bitmap_parameters(bits)?;
+        let info = match bitmap {
+            Some(bitmap) => BitmapInfo { bits, ..bitmap.info },
+            None => self.bitmap_parameters(bits)?,
+        };
+        let bitmap = bitmap.or(self.surface.selected_bitmap.as_ref());
         let stride = info.stride()?;
-        if i32::from(start) > self.height() || palette.len() < info.colors() {
+        if start > info.height || palette.len() < info.colors()
+            || bitmap.is_some_and(|bitmap| bitmap.palette.len() < bitmap.info.colors())
+        {
             return Err(GpiError::INVALID_PARAMETER);
         }
-        let rows = usize::from(count).min((self.height() - i32::from(start)) as usize);
+        let rows = usize::from(count.min(info.height - start));
         let data = out
             .get_mut(
                 ..rows
@@ -1143,9 +1197,8 @@ impl Gpi<'_> {
             )
             .ok_or(GpiError::INVALID_PARAMETER)?;
         let table = &mut palette[..info.colors()];
-        let bitmap = self.surface.selected_bitmap.as_ref();
         if let Some(bitmap) = bitmap.filter(|b| b.info.bits == bits) {
-            table.copy_from_slice(bitmap.palette);
+            table.copy_from_slice(&bitmap.palette[..info.colors()]);
             for (dy, row) in data.chunks_exact_mut(stride).enumerate() {
                 let at = (usize::from(start) + dy) * bitmap.stride;
                 row.fill(0);
@@ -1174,8 +1227,7 @@ impl Gpi<'_> {
         }
         for (dy, row) in data.chunks_exact_mut(stride).enumerate() {
             row.fill(0);
-            let device_row =
-                (self.height() as usize - 1 - usize::from(start) - dy) * usize::from(info.width);
+            let device_row = (usize::from(info.height) - 1 - usize::from(start) - dy) * usize::from(info.width);
             for x in 0..usize::from(info.width) {
                 let color = if let Some(bitmap) = bitmap {
                     let at = (usize::from(start) + dy) * bitmap.stride;

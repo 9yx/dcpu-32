@@ -4,7 +4,11 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, pmgre::ClipRegionEdit, region::RegionHandle, Gpi, MixMode, Rect};
+use dcpu32_gpi::{
+    bitmap::{delete_bitmap, Bitmap, BitmapInfo, BitmapResource, LoadBitmap},
+    pmgre::{BitmapScans, ClipRegionEdit, CreateBitmap},
+    region::RegionHandle, Gpi, MixMode, Rect,
+};
 use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
@@ -227,6 +231,11 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_clip_query,
     engine_clip_select,
     engine_text,
+    engine_bitmap_create,
+    engine_bitmap_delete,
+    engine_bitmap_select: crate::gpi_files::set_bitmap,
+    engine_bitmap_scans,
+    engine_bitmap_parameters,
 };
 
 extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {
@@ -295,6 +304,27 @@ extern "C" fn engine_text(ps: &mut Gpi<'_>, operation: &mut EngineTextOperation<
             1
         }
     }
+}
+
+extern "C" fn engine_bitmap_create(ps: &Gpi<'_>, flags: u32, request: &mut CreateBitmap<'_, '_>) -> i32 {
+    // Both historical allocation flags use the same caller-owned raster in the native engine.
+    i32::from(flags <= 3 && request.initialize(ps, 0).is_ok())
+}
+
+extern "C" fn engine_bitmap_delete(slot: &mut Option<Bitmap<'_>>) -> i32 {
+    i32::from(delete_bitmap(slot).is_ok())
+}
+
+extern "C" fn engine_bitmap_scans(
+    ps: &mut Gpi<'_>, bitmap: Option<&mut Bitmap<'_>>, rows: u16, scans: &mut BitmapScans<'_>, selector: u32,
+) -> i32 {
+    crate::gpi_files::bitmap_scans_for(ps, bitmap, 0, rows, scans, selector)
+}
+
+extern "C" fn engine_bitmap_parameters(bitmap: Option<&Bitmap<'_>>, out: &mut BitmapInfo) -> i32 {
+    let Some(bitmap) = bitmap else { return 0; };
+    *out = bitmap.info();
+    1
 }
 
 fn device_rect(rect: RectL) -> Rect {

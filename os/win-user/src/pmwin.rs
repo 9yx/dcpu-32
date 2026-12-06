@@ -722,6 +722,18 @@ pub struct QueueApi {
         &mut dcpu32_gpi::Gpi<'a>, Option<&'a dcpu32_gpi::region::RegionHandle>,
     ) -> i32,
     pub engine_text: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut EngineTextOperation<'_>) -> i32,
+    pub engine_bitmap_create: extern "C" fn(&dcpu32_gpi::Gpi<'_>, u32, &mut dcpu32_gpi::pmgre::CreateBitmap<'_, '_>) -> i32,
+    pub engine_bitmap_delete: extern "C" fn(&mut Option<dcpu32_gpi::bitmap::Bitmap<'_>>) -> i32,
+    pub engine_bitmap_select: for<'a> extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'a>, &mut Option<dcpu32_gpi::bitmap::Bitmap<'a>>,
+    ) -> i32,
+    pub engine_bitmap_scans: extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'_>, Option<&mut dcpu32_gpi::bitmap::Bitmap<'_>>,
+        u16, &mut dcpu32_gpi::pmgre::BitmapScans<'_>, u32,
+    ) -> i32,
+    pub engine_bitmap_parameters: extern "C" fn(
+        Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, &mut dcpu32_gpi::bitmap::BitmapInfo,
+    ) -> i32,
 }
 
 #[repr(C)]

@@ -20,6 +20,8 @@ EngGetClipBox、EngIntersectClipRect 和 EngExcludeClipRect 使用设备坐标�
 
 EngTextOut 使用选中的 GPI 字体从指定位置绘制文本。EngSetTextColors 设置前景色和背景色，EngGetTextColors 读取字符颜色。EngGetTextExtent 返回 GPI 文本框的宽度和高度。EngGetFontAttributes 返回当前字体度量中的六项数值。原生文本调用通过 EngineString 接收字节切片。 未选择字体时，演示空间使用系统字体。
 
+EngCreateBitmap 在调用方提供的存储中创建位图。两个分配标志都使用本机光栅存储。EngSetBitmap 将应用槽中的位图与内存上下文中选中的位图交换。EngGetBitmapParams 返回尺寸和位深，EngDeleteBitmap 释放槽中的位图。EngSetBitmapBits 和 EngGetBitmapBits 从第零行起按自下而上的顺序传输扫描行。显式传入位图可在选择前传输。省略位图时使用当前设备位图。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

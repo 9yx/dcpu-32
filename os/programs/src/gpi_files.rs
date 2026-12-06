@@ -175,4 +175,4 @@ pub fn query_font_file_descriptions_by_name(
 #[path = "gpi_files_native.rs"]
 mod native;
 pub use native::{NativeModule, SegmentAllocation};
-pub(crate) use native::region_operation;
+pub(crate) use native::{bitmap_scans_for, region_operation, set_bitmap};

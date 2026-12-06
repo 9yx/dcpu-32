@@ -1175,7 +1175,7 @@ extern "C" fn segment_partial_arc<'a>(
 
 static SET_BITMAP: for<'a> extern "C" fn(&mut Gpi<'a>, &mut Option<Bitmap<'a>>) -> i32 = set_bitmap;
 
-extern "C" fn set_bitmap<'a>(ps: &mut Gpi<'a>, slot: &mut Option<Bitmap<'a>>) -> i32 {
+pub(crate) extern "C" fn set_bitmap<'a>(ps: &mut Gpi<'a>, slot: &mut Option<Bitmap<'a>>) -> i32 {
     i32::from(ps.set_bitmap(slot).is_ok())
 }
 
@@ -1415,12 +1415,19 @@ static BITMAP_SCANS: extern "C" fn(&mut Gpi<'_>, u16, u16, &mut BitmapScans<'_>,
     bitmap_scans;
 
 extern "C" fn bitmap_scans(ps: &mut Gpi<'_>, start: u16, count: u16, scans: &mut BitmapScans<'_>, selector: u32) -> i32 {
+    bitmap_scans_for(ps, None, start, count, scans, selector)
+}
+
+pub(crate) fn bitmap_scans_for(
+    ps: &mut Gpi<'_>, bitmap: Option<&mut Bitmap<'_>>, start: u16, count: u16,
+    scans: &mut BitmapScans<'_>, selector: u32,
+) -> i32 {
     let result = match (selector, scans) {
         (pmgre::SET_BITMAP_BITS, BitmapScans::Write { format, palette, bytes }) => {
-            ps.set_bitmap_bits(start, count, *format, palette, bytes)
+            ps.write_bitmap_scans_to(bitmap, start, count, *format, palette, bytes)
         }
         (pmgre::QUERY_BITMAP_BITS, BitmapScans::Read { bits, palette, bytes }) => {
-            ps.query_bitmap_bits(start, count, *bits, palette, bytes)
+            ps.read_bitmap_scans_from(bitmap.as_deref(), start, count, *bits, palette, bytes)
         }
         _ => return -1,
     };
