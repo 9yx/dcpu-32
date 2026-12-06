@@ -181,12 +181,12 @@ fn handle_character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: us
             VK_TAB | VK_BACKTAB => {
                 let code = u16::from(vk == VK_BACKTAB) + if focus == 0 { 0 } else { 2 };
                 let target = enum_dialog_item(thread, hwnd, focus, code, 0);
-                return target != 0 && set_focus(thread, HWND_DESKTOP, target) != 0;
+                return selectable(thread, target) && set_focus(thread, HWND_DESKTOP, target) != 0;
             }
             VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN if focus != 0 => {
                 let code = if matches!(vk, VK_LEFT | VK_UP) { 7 } else { 6 };
                 let target = enum_dialog_item(thread, hwnd, focus, code, 0);
-                if target == 0 || set_focus(thread, HWND_DESKTOP, target) == 0 { return false; }
+                if !selectable(thread, target) || set_focus(thread, HWND_DESKTOP, target) == 0 { return false; }
                 if focus != target && button::auto_radio_cursor_select(thread, target) {
                     send_window(thread, target, button::BM_CLICK as u16, 1, 0);
                 }
@@ -222,7 +222,7 @@ fn handle_character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: us
         return true;
     }
     let target = if code & DLGC_STATIC != 0 { enum_dialog_item(thread, hwnd, target, 2, 0) } else { target };
-    target != 0 && set_focus(thread, HWND_DESKTOP, target) != 0
+    selectable(thread, target) && set_focus(thread, HWND_DESKTOP, target) != 0
 }
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(

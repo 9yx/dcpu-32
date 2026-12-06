@@ -2989,6 +2989,68 @@ fn check_dialog_keyboard(
     {
         return Err(line!());
     }
+    check_dialog_navigation(entry, api, thread, dialog, button)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn check_dialog_navigation(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    dialog: u32, push: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{ButtonControlData, HWND_BOTTOM, WM_CHAR, WS_TABSTOP};
+
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let style: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let checked = ButtonControlData {
+        size: core::mem::size_of::<ButtonControlData>() as u16,
+        check_state: 1, highlight_state: 0, image: 0,
+    };
+    let make = |thread: &mut Thread<'_>, id, style, control: *const ButtonControlData| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: control.cast(), id, behind: HWND_BOTTOM,
+            owner: dialog, height: 12, width: 40, y: 48, x: (id as i32 & 7) * 24,
+            style, text: c"Option".as_ptr().cast(), class: 0xffff_0003usize as *const u8, parent: dialog,
+        })
+    };
+    let none = core::ptr::null();
+    let disabled = make(thread, 40, 0xc003_0000, none);
+    let hidden = make(thread, 41, WS_TABSTOP, none);
+    let first = make(thread, 42, 0x8001_0004, &checked);
+    let second = make(thread, 43, 0x8000_0004, none);
+    let no_select = make(thread, 44, 0x8000_2004, none);
+    let windows = [disabled, hidden, first, second, no_select];
+    if windows.contains(&0) { return Err(line!()); }
+
+    let key = |thread: &mut Thread<'_>, from, virtual_key: usize, expected| {
+        send(thread, from, WM_CHAR as u16, 2, virtual_key << 16) == 1
+            && query(thread, HWND_DESKTOP, 0) == expected
+    };
+    let selected = |thread: &mut Thread<'_>, hwnd, expected| {
+        send(thread, hwnd, 0x124, 0, 0) == usize::from(expected)
+            && (style(thread, hwnd, -2) & WS_TABSTOP != 0) == expected
+    };
+    if !key(thread, push, 0x06, first) || !key(thread, first, 0x06, push)
+        || !key(thread, push, 0x07, first)
+    { return Err(line!()); }
+    if !key(thread, first, 0x17, second) || !selected(thread, second, true) || !selected(thread, first, false)
+        || !key(thread, second, 0x18, no_select)
+        || !selected(thread, no_select, false) || !selected(thread, second, true)
+        || !key(thread, no_select, 0x17, first) || !selected(thread, first, true)
+        || !key(thread, first, 0x15, no_select)
+    { return Err(line!()); }
+    if enable(thread, second, 0) != 1 || !key(thread, no_select, 0x16, first) || !selected(thread, first, true) {
+        return Err(line!());
+    }
+
+    for window in windows {
+        if destroy(thread, window) != 1 { return Err(line!()); }
+    }
     Ok(())
 }
 
