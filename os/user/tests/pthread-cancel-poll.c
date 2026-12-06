@@ -61,10 +61,19 @@ static void *blocked_waiter(void *arg) {
 }
 
 static void *other_waiter(void *arg) {
-    (void)arg;
-    struct pollfd entry = { survivor[0], POLLIN, 0 };
+    enum operation operation = *(enum operation *)arg;
     check(write(ready[1], "y", 1) == 1);
-    check(poll(&entry, 1, -1) == 1 && entry.revents == POLLIN);
+    if (operation == SELECT || operation == PSELECT) {
+        fd_set readers;
+        FD_ZERO(&readers);
+        FD_SET(survivor[0], &readers);
+        check(select(survivor[0] + 1, &readers, NULL, NULL, NULL) == 1);
+        check(FD_ISSET(survivor[0], &readers));
+    } else {
+        struct pollfd entry = { survivor[0], POLLIN, 0 };
+        check(poll(&entry, 1, -1) == 1 && entry.revents == POLLIN);
+    }
+    check(poll(NULL, 0, 5) == 0);
     return NULL;
 }
 
@@ -73,9 +82,21 @@ void _start(void) {
     check(sigemptyset(&original) == 0 && sigaddset(&original, SIGUSR1) == 0);
     check(sigemptyset(&temporary) == 0 && sigaddset(&temporary, SIGUSR2) == 0);
     check(pthread_sigmask(SIG_SETMASK, &original, NULL) == 0);
+    pthread_attr_t sporadic;
+    struct sched_param params = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_init(&sporadic) == 0);
+    check(pthread_attr_setschedpolicy(&sporadic, SCHED_SPORADIC) == 0);
+    check(pthread_attr_setschedparam(&sporadic, &params) == 0);
+    check(pthread_attr_setinheritsched(&sporadic, PTHREAD_EXPLICIT_SCHED) == 0);
     for (enum operation operation = EARLY; operation <= PSELECT; ++operation) {
         pthread_t blocked, other;
-        check(pthread_create(&other, NULL, other_waiter, NULL) == 0);
+        check(pthread_create(&other, &sporadic, other_waiter, &operation) == 0);
         check(pthread_create(&blocked, NULL, blocked_waiter, &operation) == 0);
         char byte;
         check(read(ready[0], &byte, 1) == 1 && read(ready[0], &byte, 1) == 1);
@@ -90,6 +111,7 @@ void _start(void) {
         check(pthread_join(other, &result) == 0 && result == NULL);
         check(read(survivor[0], &byte, 1) == 1 && byte == 's');
     }
+    check(pthread_attr_destroy(&sporadic) == 0);
     static const char ok[] = "cancel-poll ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);

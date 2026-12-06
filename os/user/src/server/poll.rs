@@ -157,9 +157,16 @@ impl<D: BlockDevice> Server<'_, D> {
             0
         };
         let poll = &self.polls[slot];
+        let waiting = self.poll_waiters & bit != 0;
+        let caller = poll.caller;
+        let cpu_client = self.deferred_cpu_client;
+        let admit = || !waiting || cpu_client(caller);
         let Some(_) = task_slot(poll.process).map(|slot| &self.processes[slot])
             .filter(|process| process.pid == poll.process)
         else {
+            if !admit() {
+                return None;
+            }
             self.clear_poll(slot);
             return Some([EBADF, 0, 0, 0]);
         };
@@ -199,16 +206,23 @@ impl<D: BlockDevice> Server<'_, D> {
                     return None;
                 },
                 Err(errno) => {
+                    if !admit() {
+                        return None;
+                    }
                     self.clear_poll(slot);
                     return Some([errno, 0, 0, 0]);
                 }
                 Ok(_) => (),
             }
         }
+        if !admit() {
+            return None;
+        }
         let len = (poll.count * 2).max(1);
-        let result = (self.copy_caller)(poll.caller, &output[..len]);
-        if result == Err(EAGAIN) && self.poll_waiters & bit != 0 {
-            // The kernel has queued a cancellation; leave it attached for that event.
+        let result = (self.copy_caller)(caller, &output[..len]);
+        if result == Err(EAGAIN) && waiting {
+            // Leave the request attached for the cancellation event.
+            cpu_client(0);
             return None;
         }
         self.clear_poll(slot);
@@ -341,5 +355,70 @@ pub(super) fn file_events<D: BlockDevice>(
                     _ => 0,
                 }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::NoDisk;
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[test]
+    fn deferred_poll_only_admits_ready_completions_and_releases_a_failed_copy() {
+        static SELECTED: AtomicU32 = AtomicU32::new(0);
+        static RELEASES: AtomicU32 = AtomicU32::new(0);
+        static COPIES: AtomicU32 = AtomicU32::new(0);
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        let mut server = Server::<NoDisk>::new()
+            .with_poll_clock(|| Ok(5))
+            .with_input_copy(|_, wire| {
+                wire.copy_from_slice(&6u64.to_le_bytes());
+                Ok(())
+            })
+            .with_deferred_cpu_client(|pid| {
+                if pid == 0 {
+                    RELEASES.fetch_add(1, Relaxed);
+                } else {
+                    SELECTED.store(pid, Relaxed);
+                }
+                MODE.load(Relaxed) != 0
+            })
+            .with_buffer_copy(|_pid, events| {
+                assert_eq!(events, &[0]);
+                COPIES.fetch_add(1, Relaxed);
+                if MODE.load(Relaxed) == 1 { Err(EAGAIN) } else { Ok(()) }
+            });
+        let slot = task_slot(1).unwrap();
+        assert_eq!(server.request(1, [crate::protocol::POLL, HEADER as u32, 0, 0], |_| {}, |_| Ok(None)), None);
+        assert!(server.has_pending_poll(1));
+        assert_eq!(server.next_poll_reply(|_| {}), None);
+        assert_eq!(SELECTED.swap(0, Relaxed), 0);
+
+        server.polls[slot].deadline = 5;
+        assert_eq!(server.next_poll_reply(|_| {}), None);
+        assert!(server.has_pending_poll(1));
+        assert_eq!(SELECTED.swap(0, Relaxed), 1);
+        assert_eq!(COPIES.load(Relaxed), 0);
+
+        MODE.store(1, Relaxed);
+        assert_eq!(server.next_poll_reply(|_| {}), None);
+        assert!(server.has_pending_poll(1));
+        assert_eq!(SELECTED.swap(0, Relaxed), 1);
+        assert_eq!(RELEASES.load(Relaxed), 1);
+        assert_eq!(COPIES.load(Relaxed), 1);
+
+        MODE.store(2, Relaxed);
+        assert_eq!(server.next_poll_reply(|_| {}), Some((1, [0; 4])));
+        assert!(!server.has_pending_poll(1));
+        assert_eq!(SELECTED.swap(0, Relaxed), 1);
+        assert_eq!(COPIES.load(Relaxed), 2);
+
+        server.polls[slot].caller = 1;
+        server.polls[slot].process = 1;
+        server.polls[slot].deadline = 0;
+        assert_eq!(server.complete_poll(slot, &mut |_| {}, &mut None), Some([0; 4]));
+        assert_eq!(SELECTED.load(Relaxed), 0);
+        assert_eq!(COPIES.load(Relaxed), 3);
     }
 }
