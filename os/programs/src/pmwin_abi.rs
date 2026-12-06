@@ -156,6 +156,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     translate_accel: window::accelerator::translate,
     set_accel_table: window::accelerator::set_table,
     query_accel_table: window::accelerator::query_table,
+    load_string: window::text_resource::load_string,
+    load_message: window::text_resource::load_message,
 };
 
 fn device_rect(rect: RectL) -> Rect {

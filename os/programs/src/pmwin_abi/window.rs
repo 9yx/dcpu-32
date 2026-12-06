@@ -20,6 +20,7 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 mod frame;
 pub(super) mod pointer;
 pub(super) mod accelerator;
+pub(super) mod text_resource;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn get_min_position(

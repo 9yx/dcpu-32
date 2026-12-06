@@ -18,6 +18,8 @@ mod pointer;
 pub use pointer::*;
 mod accelerator;
 pub use accelerator::AccelTable;
+mod text_resource;
+pub use text_resource::TextResource;
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -492,4 +494,6 @@ pub struct QueueApi {
     pub translate_accel: extern "C" fn(&Thread<'_>, u32, u32, u32, Option<&mut Message>) -> u32,
     pub set_accel_table: extern "C" fn(&mut Thread<'_>, u32, u32, u32) -> u32,
     pub query_accel_table: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
+    pub load_string: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
+    pub load_message: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
 }

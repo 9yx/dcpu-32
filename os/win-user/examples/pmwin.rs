@@ -878,6 +878,22 @@ pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handl
     unsafe { (DCPU32_PMWIN_QUEUE.draw_pointer)(ps, x, y, handle, flags) }
 }
 
+#[link_section = ".text.os2.157"]
+#[no_mangle]
+pub unsafe extern "C" fn WINLOADSTRING(
+    thread: &Thread<'_>, anchor: u32, fd: i32, id: u16, capacity: i16, output: *mut u8,
+) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_string)(thread, anchor, fd, id, capacity, output) }
+}
+
+#[link_section = ".text.os2.158"]
+#[no_mangle]
+pub unsafe extern "C" fn WINLOADMESSAGE(
+    thread: &Thread<'_>, anchor: u32, fd: i32, id: u16, capacity: i16, output: *mut u8,
+) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_message)(thread, anchor, fd, id, capacity, output) }
+}
+
 #[link_section = ".text.os2.86"]
 #[no_mangle]
 pub extern "C" fn WINGETCURRENTTIME(anchor: u32) -> u32 {

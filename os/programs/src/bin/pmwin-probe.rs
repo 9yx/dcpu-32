@@ -745,6 +745,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
 
     expect!(anchor != 0 && queue != 0);
     check_accel_tables(&entry, &thread, anchor)?;
+    check_text_resources(&entry, &thread, anchor)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -1972,6 +1973,79 @@ fn check_accel_tables(
     if unsafe { copy(loaded, output.as_mut_ptr(), 16) } != 16 || output != original || destroy(loaded) != 1 {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_text_resources(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, anchor: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+
+    type Load = unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16;
+    let string: Load = unsafe { core::mem::transmute(entry(157, b"WINLOADSTRING")?) };
+    let message: Load = unsafe { core::mem::transmute(entry(158, b"WINLOADMESSAGE")?) };
+
+    // Two resource types with the same block ID, followed by a truncated block.
+    let mut module = [0; 245];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 3;
+    module[64 + 34] = 64;
+    module[64 + 36] = 88;
+    module[64 + 38] = 100;
+    module[64 + 50] = 4;
+    module[64 + 52] = 3;
+    module[64 + 54] = 1;
+    for (index, (sector, size, kind, id)) in [(11, 32, 5, 2), (13, 32, 10, 2), (15, 5, 5, 3)].into_iter().enumerate() {
+        let segment = 128 + index * 8;
+        module[segment..segment + 4].copy_from_slice(&[sector, 0, size, 0]);
+        let resource = 152 + index * 4;
+        module[resource..resource + 4].copy_from_slice(&[kind, 0, id, 0]);
+    }
+    let strings = b"\x52\x03\0\x05alpha";
+    let messages = b"\x52\x03\0\x08Message!\x03x\x82y\x04abc\0";
+    module[176..176 + strings.len()].copy_from_slice(strings);
+    module[208..208 + messages.len()].copy_from_slice(messages);
+    module[240..].copy_from_slice(&[0x52, 3, 10, b'x', b'y']);
+
+    let path = b"/tmp/pmwin-text.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let cases: [(Load, u16, i16, i16, &[u8]); 11] = [
+            (string, 17, 12, 5, b"alpha\0"),
+            (string, 17, 4, 3, b"alp\0"),
+            (string, 17, 1, 0, b"\0"),
+            (string, 17, 0, 0, b""),
+            (string, 17, -1, 0, b""),
+            (string, 16, 12, 0, b"\0"),
+            (string, 32, 12, 0, b""),
+            (string, 48, 12, 0, b""),
+            (message, 17, 12, 8, b"Message!\0"),
+            (message, 18, 12, 3, b"x\x82y\0"),
+            (message, 19, 12, 4, b"abc\0\0"),
+        ];
+        for (load, id, limit, count, expected) in cases {
+            let mut output = [0xee; 12];
+            if unsafe { load(thread, anchor, fd, id, limit, output.as_mut_ptr()) } != count
+                || &output[..expected.len()] != expected || output[expected.len()..].iter().any(|&byte| byte != 0xee)
+            {
+                return Err(line!());
+            }
+        }
+        if unsafe { string(thread, anchor, fd, 17, 1, core::ptr::null_mut()) } != 0
+            || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd);
+    let removed = unlink(path);
+    result?;
+    if closed.is_err() || removed.is_err() { return Err(line!()); }
     Ok(())
 }
 
