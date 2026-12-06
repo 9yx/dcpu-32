@@ -72,6 +72,21 @@ impl<'a> TimeZone<'a> {
         (self.standard.1, daylight, self.standard.0)
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn table_designation(&self, name: &str) -> Option<&'a core::ffi::CStr> {
+        self.table.as_ref()?.designation(name)
+    }
+
+    #[cfg(target_arch = "dcpu32")]
+    pub(crate) fn abbreviation_offset(&self, dst: bool) -> i64 {
+        if !dst {
+            return self.standard.0;
+        }
+        self.daylight.map(|(west, _, _, _)| west)
+            .or_else(|| self.table.as_ref()?.latest().find(|&(_, _, dst)| dst).map(|(west, _, _)| west))
+            .unwrap_or(self.standard.0)
+    }
+
     /// Return seconds west of UTC, the abbreviation, and whether DST is active.
     pub fn at(&self, utc: i64) -> (i64, &'a str, bool) {
         if let Some(table) = &self.table {

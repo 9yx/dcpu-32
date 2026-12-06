@@ -13,6 +13,7 @@ GRAPHICS_RAM_MIB := 40
 GRAPHICS_CLIENTS := -p dcpu32-user -p dcpu32-programs --features dcpu32-programs/graphics
 INTERACTIVE_STEPS := 18446744073709551615
 SHELL_ROOT := $(OUT)/shell-root
+TZDATA_DIR ?= /usr/share/zoneinfo
 MAN_CATALOG := usr/share/man/commands.tsv
 ASCII_CHARMAP := usr/share/i18n/charmaps/US-ASCII
 PRIMARY_EQUIVALENCES := usr/share/i18n/primary-equivalences.bin
@@ -72,9 +73,17 @@ $(OUT)/primary-equivalences.bin: Makefile Cargo.toml Cargo.lock collation/Cargo.
 
 $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equivalences.bin
 	@set -e; \
-	if test -f "$@"; then \
+	tzdata=; \
+	if test -n "$(TZDATA_DIR)" && test -d "$(TZDATA_DIR)"; then \
+	    tzdata=$$(cd "$(TZDATA_DIR)" && pwd -P); \
+	fi; \
+	if test -f "$@" && test -f "$@.tzdata" && test "$$(cat "$@.tzdata")" = "$$tzdata"; then \
 	    stale=$$(find Makefile $(SHELL_FILES) "$(OUT)/primary-equivalences.bin" $(foreach exe,$(SHELL_EXES),"$(exe)") \
 	        \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
+	    if test -z "$$stale" && test -n "$$tzdata"; then \
+	        stale=$$(find "$$tzdata" \( -name posix -o -name right \) -prune -o \
+	            \( -newer "$@" -o -cnewer "$@" \) -print -quit); \
+	    fi; \
 	    if test -z "$$stale"; then exit 0; fi; \
 	fi; \
 	install -d -m 755 "$(SHELL_ROOT)/bin" "$(SHELL_ROOT)/etc"; \
@@ -91,7 +100,13 @@ $(OUT)/shell.ustar: shell-programs Makefile $(SHELL_FILES) $(OUT)/primary-equiva
 	tar --format=ustar --no-recursion --numeric-owner --owner=0 --group=0 -C "$(SHELL_ROOT)" -cf "$$temp" \
 	    bin $(addprefix bin/,$(SHELL_TOOLS)) "bin/[" etc $(addprefix etc/,$(SHELL_ETC)) root usr usr/share usr/share/man "$(MAN_CATALOG)" \
 	    usr/share/i18n usr/share/i18n/charmaps "$(ASCII_CHARMAP)" "$(PRIMARY_EQUIVALENCES)" usr/share/i18n/locales $(LOCALE_SOURCES); \
-	mv "$$temp" "$@"
+	if test -n "$$tzdata"; then \
+	    tar --format=ustar --append --hard-dereference --numeric-owner --owner=0 --group=0 --sort=name \
+	        --exclude=./posix --exclude=./right --transform='flags=rh;s,^\.$$,usr/share/zoneinfo,;s,^\./,usr/share/zoneinfo/,' \
+	        -C "$$tzdata" -f "$$temp" .; \
+	fi; \
+	mv "$$temp" "$@"; \
+	printf '%s\n' "$$tzdata" > "$@.tzdata"
 
 shell: $(OUT)/shell-9p.bin $(OUT)/shell.ustar emulator
 	"$(EMU)" run "$(OUT)/shell-9p.bin" $(INTERACTIVE_STEPS) --ram-mib 16 --console --disk-ro "$(OUT)/shell.ustar"

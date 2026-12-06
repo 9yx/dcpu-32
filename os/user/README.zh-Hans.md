@@ -805,7 +805,7 @@ C 语言中的客户机应用程序从 `<setjmp.h>` 获取 `setjmp`、`longjmp`�
 
 `localtime` 和 `localtime_r` 使用应用程序环境中的 `TZ`。`tzset()` 更新 `tzname[0]` 和 `tzname[1]`、标志 `daylight` 以及以 UTC 以西秒数表示的 `timezone`。两个转换函数也会更新这些变量。`tm_gmtoff` 以 UTC 以东秒数表示，`tm_zone` 指向所选季节的缩写。更改 `TZ` 后，获取新结果。`localtime` 和 `gmtime` 使用共享的静态 `struct tm`。
 
-支持带 POSIX 规则的字符串，例如 `EST5EDT,M3.2.0,M11.1.0`，也支持内置名称 `UTC`、`GMT`、`Etc/UTC`、`:UTC`。`TZ` 为空、缺失或不支持的值表示 UTC。IANA 数据库尚未连接。`dcpu32_user::calendar::TimeZone` 模块使用显式传递的时区执行计算，包括客户机实用程序使用的转换规则。[POSIX localtime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/localtime.html) · [POSIX tzset](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tzset.html)
+支持带 POSIX 规则的字符串，例如 `EST5EDT,M3.2.0,M11.1.0`，也支持内置名称 `UTC`、`GMT`、`Etc/UTC`、`:UTC`。`TZ` 为空、缺失或不支持的值表示 UTC。Libc 通过客户机命名空间从 `/usr/share/zoneinfo` 加载 `Europe/London` 等 IANA 时区。在 `os` 中运行 `make shell-image TZDATA_DIR=/path/to/zoneinfo` 可重建归档并更新数据库。构建默认使用主机上的 `/usr/share/zoneinfo`。`dcpu32_user::calendar::TimeZone` 模块使用显式传递的时区执行计算，包括客户机实用程序使用的转换规则。[POSIX localtime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/localtime.html) · [POSIX tzset](https://pubs.opengroup.org/onlinepubs/9799919799/functions/tzset.html)
 
 `mktime(&tm)` 执行反向转换。它规范化带符号的日历字段，并在成功时以与 `localtime` 相同的方式填充 `struct tm`。零 `tm_isdst` 选择标准偏移，正值选择夏令时偏移（如果已定义）。对于负的 `tm_isdst`，重复的小时按较早的时刻解决，跳过的小时按标准偏移解决。值 `-1` 可能表示 UTC 中一年中 1969 的最后一秒。溢出时，函数设置 `EOVERFLOW` 并保留 `tm_wday`，因此可以预先将此成员设置为 `-1` 以检查结果。[POSIX mktime](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mktime.html)
 

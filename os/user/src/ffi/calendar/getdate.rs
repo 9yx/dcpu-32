@@ -7,7 +7,7 @@ use crate::calendar::parse::{parse_template_localized, ParsedTime, TemplateMatch
 use crate::{O_CLOEXEC, O_NONBLOCK, O_RDONLY};
 use crate::stat::{S_IFMT, S_IFREG};
 
-use super::{caller_zone, publish_zone, store_local_tm, Tm};
+use super::{with_caller_zone, publish_zone, store_local_tm, Tm};
 use super::super::{__dcpu_errno_location, fclose, fdopen, ferror, free, getenv, getline, File};
 
 const MISSING_MASK: c_int = 1;
@@ -63,20 +63,21 @@ unsafe fn read_date(input: *const c_char) -> Result<*mut Tm, c_int> {
         }
     };
 
-    let zone = unsafe { caller_zone() };
-    let (standard, daylight, _) = zone.standard_info();
-    let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
-    let input = unsafe { CStr::from_ptr(input) }.to_bytes();
-    let parsed = unsafe { find_template(stream, input, zones) };
-    unsafe { fclose(stream) };
-    let parsed = parsed?;
+    with_caller_zone(|zone| {
+        let (standard, daylight, _) = zone.standard_info();
+        let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
+        let input = unsafe { CStr::from_ptr(input) }.to_bytes();
+        let parsed = unsafe { find_template(stream, input, zones) };
+        unsafe { fclose(stream) };
+        let parsed = parsed?;
 
-    let now = crate::time::time().map_err(|_| INVALID)?;
-    let utc = crate::calendar::template::resolve(&parsed, now, &zone).ok_or(INVALID)?;
-    let output = ptr::addr_of_mut!(RESULT).cast::<Tm>();
-    unsafe { publish_zone(&zone) };
-    let result = unsafe { store_local_tm(utc, &zone, output) };
-    if result.is_null() { Err(INVALID) } else { Ok(result) }
+        let now = crate::time::time().map_err(|_| INVALID)?;
+        let utc = crate::calendar::template::resolve(&parsed, now, zone).ok_or(INVALID)?;
+        let output = ptr::addr_of_mut!(RESULT).cast::<Tm>();
+        unsafe { publish_zone(zone) };
+        let result = unsafe { store_local_tm(utc, zone, output) };
+        if result.is_null() { Err(INVALID) } else { Ok(result) }
+    })
 }
 
 unsafe fn find_template(

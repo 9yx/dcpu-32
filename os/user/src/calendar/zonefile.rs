@@ -145,6 +145,13 @@ impl<'a> Tzif<'a> {
         self.record(start.checked_sub(1).map_or(0, |index| self.indices[index]))
     }
 
+    #[cfg(target_arch = "dcpu32")]
+    pub(super) fn designation(&self, name: &str) -> Option<&'a core::ffi::CStr> {
+        let start = name.as_ptr().addr().checked_sub(self.names.as_ptr().addr())?;
+        let end = start.checked_add(name.len())?.checked_add(1)?;
+        core::ffi::CStr::from_bytes_with_nul(self.names.get(start..end)?).ok()
+    }
+
     pub(super) fn types(&self) -> impl Iterator<Item = LocalTime<'a>> + '_ {
         self.records.chunks_exact(6).filter_map(|record| self.local_type(record))
     }

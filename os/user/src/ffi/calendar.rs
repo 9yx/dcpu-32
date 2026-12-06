@@ -9,6 +9,8 @@ use crate::calendar::format::{self, CalendarField, CalendarFields};
 use crate::calendar::parse::{self, ParsedZone};
 
 mod getdate;
+mod named_zone;
+use named_zone::with_caller_zone;
 pub use getdate::{getdate, GETDATE_ERR};
 use crate::{EOVERFLOW, ERANGE};
 use super::{multibyte::Wchar, wide_strings::wcslen};
@@ -44,6 +46,7 @@ static ZONE_LOCK: crate::pthread::Mutex = crate::pthread::Mutex::new();
 
 pub(crate) fn reset_zone_lock_in_child() {
     ZONE_LOCK.reset_in_child();
+    named_zone::reset_lock_in_child();
 }
 
 
@@ -62,15 +65,6 @@ fn tz_error(error: c_int) -> *mut Tm {
     ptr::null_mut()
 }
 
-unsafe fn caller_zone<'a>() -> TimeZone<'a> {
-    let input = unsafe { super::getenv(c"TZ".as_ptr()) };
-    if input.is_null() {
-        return TimeZone::UTC;
-    }
-    let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
-    TimeZone::parse(bytes).unwrap_or(TimeZone::UTC)
-}
-
 unsafe fn publish_zone(zone: &TimeZone<'_>) {
     let (standard, daylight, west) = zone.standard_info();
     ZONE_LOCK.lock().expect("private timezone mutex");
@@ -87,7 +81,10 @@ unsafe fn publish_zone(zone: &TimeZone<'_>) {
     ZONE_LOCK.unlock().expect("private timezone mutex");
 }
 
-fn tm_zone_name(name: &str, dst: bool) -> *const c_char {
+fn tm_zone_name(zone: &TimeZone<'_>, name: &str, dst: bool) -> *const c_char {
+    if let Some(stored) = zone.table_designation(name) {
+        return stored.as_ptr();
+    }
     ZONE_LOCK.lock().expect("private timezone mutex");
     let output = unsafe { ptr::addr_of_mut!(TM_ZONE_NAMES[usize::from(dst)]).cast::<u8>() };
     // A caller may still read tm_zone after another conversion with the same TZ.
@@ -110,7 +107,7 @@ unsafe fn copy_name(output: *mut u8, name: &str) {
 /// The process environment must contain readable C strings.
 #[no_mangle]
 pub unsafe extern "C" fn tzset() {
-    unsafe { publish_zone(&caller_zone()) };
+    unsafe { with_caller_zone(|zone| publish_zone(zone)) };
 }
 
 /// # Safety
@@ -121,11 +118,12 @@ pub unsafe extern "C" fn localtime(timer: *const i64) -> *mut Tm {
     if timer.is_null() {
         return tz_error(super::EFAULT);
     }
-    let zone = unsafe { caller_zone() };
-    unsafe {
-        publish_zone(&zone);
-        store_local_tm(timer.read(), &zone, output)
-    }
+    with_caller_zone(|zone| {
+        unsafe {
+            publish_zone(zone);
+            store_local_tm(timer.read(), zone, output)
+        }
+    })
 }
 
 /// # Safety
@@ -137,8 +135,9 @@ pub unsafe extern "C" fn localtime_r(timer: *const i64, result: *mut Tm) -> *mut
         return tz_error(super::EFAULT);
     }
     let utc = unsafe { timer.read() };
-    let zone = unsafe { caller_zone() };
-    unsafe { store_local_tm(utc, &zone, result) }
+    with_caller_zone(|zone| {
+        unsafe { store_local_tm(utc, zone, result) }
+    })
 }
 
 /// # Safety
@@ -149,15 +148,16 @@ pub unsafe extern "C" fn mktime(input: *mut Tm) -> i64 {
     if input.is_null() {
         return super::failure(super::EFAULT) as i64;
     }
-    let zone = unsafe { caller_zone() };
-    unsafe { publish_zone(&zone) };
-    let Some(utc) = (unsafe { resolve_tm(input, &zone) }) else {
-        return super::failure(EOVERFLOW as c_int) as i64;
-    };
-    if unsafe { store_local_tm(utc, &zone, input) }.is_null() {
-        return -1;
-    }
-    utc
+    with_caller_zone(|zone| {
+        unsafe { publish_zone(zone) };
+        let Some(utc) = (unsafe { resolve_tm(input, zone) }) else {
+            return super::failure(EOVERFLOW as c_int) as i64;
+        };
+        if unsafe { store_local_tm(utc, zone, input) }.is_null() {
+            return -1;
+        }
+        utc
+    })
 }
 
 unsafe fn resolve_tm(input: *const Tm, zone: &TimeZone<'_>) -> Option<i64> {
@@ -243,33 +243,34 @@ unsafe fn strftime_with(
         super::failure(super::EFAULT);
         return 0;
     }
-    let zone = unsafe { caller_zone() };
-    unsafe { publish_zone(&zone) };
-    if capacity == 0 {
-        super::failure(ERANGE as c_int);
-        return 0;
-    }
+    with_caller_zone(|zone| {
+        unsafe { publish_zone(zone) };
+        if capacity == 0 {
+            super::failure(ERANGE as c_int);
+            return 0;
+        }
 
-    let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
-    let mut used = 0;
-    let mut write = |bytes: &[u8]| {
-        if bytes.len() > capacity - 1 - used {
-            return Err(ERANGE);
+        let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
+        let mut used = 0;
+        let mut write = |bytes: &[u8]| {
+            if bytes.len() > capacity - 1 - used {
+                return Err(ERANGE);
+            }
+            unsafe { output.cast::<u8>().add(used).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+            used += bytes.len();
+            Ok(())
+        };
+        match format::format_localized(&mut write, pattern, &CalendarInput { tm: time, zone: zone }, locale) {
+            Ok(()) => {
+                unsafe { output.add(used).write(0) };
+                used
+            }
+            Err(error) => {
+                super::failure(error as c_int);
+                0
+            }
         }
-        unsafe { output.cast::<u8>().add(used).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-        used += bytes.len();
-        Ok(())
-    };
-    match format::format_localized(&mut write, pattern, &CalendarInput { tm: time, zone: &zone }, locale) {
-        Ok(()) => {
-            unsafe { output.add(used).write(0) };
-            used
-        }
-        Err(error) => {
-            super::failure(error as c_int);
-            0
-        }
-    }
+    })
 }
 
 /// # Safety
@@ -287,33 +288,34 @@ pub unsafe extern "C" fn wcsftime(
         super::failure(super::EFAULT);
         return 0;
     }
-    let zone = unsafe { caller_zone() };
-    unsafe { publish_zone(&zone) };
-    if capacity == 0 {
-        super::failure(ERANGE as c_int);
-        return 0;
-    }
+    with_caller_zone(|zone| {
+        unsafe { publish_zone(zone) };
+        if capacity == 0 {
+            super::failure(ERANGE as c_int);
+            return 0;
+        }
 
-    let pattern = unsafe { slice::from_raw_parts(pattern, wcslen(pattern)) };
-    let mut used = 0;
-    let write = |characters: &[Wchar]| {
-        if characters.len() > capacity - 1 - used {
-            return Err(ERANGE);
+        let pattern = unsafe { slice::from_raw_parts(pattern, wcslen(pattern)) };
+        let mut used = 0;
+        let write = |characters: &[Wchar]| {
+            if characters.len() > capacity - 1 - used {
+                return Err(ERANGE);
+            }
+            unsafe { output.add(used).copy_from_nonoverlapping(characters.as_ptr(), characters.len()) };
+            used += characters.len();
+            Ok(())
+        };
+        match format::format_wide_localized(write, pattern, &CalendarInput { tm: time, zone: zone }, super::locale::time_locale()) {
+            Ok(()) => {
+                unsafe { output.add(used).write(0) };
+                used
+            }
+            Err(error) => {
+                super::failure(error as c_int);
+                0
+            }
         }
-        unsafe { output.add(used).copy_from_nonoverlapping(characters.as_ptr(), characters.len()) };
-        used += characters.len();
-        Ok(())
-    };
-    match format::format_wide_localized(write, pattern, &CalendarInput { tm: time, zone: &zone }, super::locale::time_locale()) {
-        Ok(()) => {
-            unsafe { output.add(used).write(0) };
-            used
-        }
-        Err(error) => {
-            super::failure(error as c_int);
-            0
-        }
-    }
+    })
 }
 
 /// # Safety
@@ -347,54 +349,55 @@ pub unsafe extern "C" fn strptime(
         return ptr::null_mut();
     }
 
-    let zone = unsafe { caller_zone() };
-    let (standard, daylight, _) = zone.standard_info();
-    let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
-    let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
-    let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
-    let Some((parsed, remaining)) = parse::parse_localized(bytes, pattern, zones, super::locale::time_locale()) else {
-        return ptr::null_mut();
-    };
-    let consumed = bytes.len() - remaining.len();
+    with_caller_zone(|zone| {
+        let (standard, daylight, _) = zone.standard_info();
+        let zones = [standard.as_bytes(), daylight.unwrap_or("").as_bytes()];
+        let bytes = unsafe { core::ffi::CStr::from_ptr(input) }.to_bytes();
+        let pattern = unsafe { core::ffi::CStr::from_ptr(pattern) }.to_bytes();
+        let Some((parsed, remaining)) = parse::parse_localized(bytes, pattern, zones, super::locale::time_locale()) else {
+            return ptr::null_mut();
+        };
+        let consumed = bytes.len() - remaining.len();
 
-    // Write only fields set by a conversion. In particular, tm_isdst is
-    // left alone unless the input supplies a timezone or an epoch value.
-    unsafe {
-        macro_rules! field {
-            ($source:ident, $target:ident) => {
-                if let Some(value) = parsed.$source {
-                    ptr::addr_of_mut!((*output).$target).write(value);
-                }
-            };
-        }
-        field!(year, tm_year);
-        field!(month, tm_mon);
-        field!(day, tm_mday);
-        field!(hour, tm_hour);
-        field!(minute, tm_min);
-        field!(second, tm_sec);
-        field!(weekday, tm_wday);
-        field!(year_day, tm_yday);
-        field!(offset, tm_gmtoff);
-        if let Some(parsed_zone) = parsed.zone {
-            let (dst, name) = match parsed_zone {
-                ParsedZone::Utc => (0, c"UTC".as_ptr()),
-                ParsedZone::Standard | ParsedZone::Daylight => {
-                    let dst = matches!(parsed_zone, ParsedZone::Daylight);
-                    publish_zone(&zone);
-                    let name = if dst { daylight.unwrap_or("") } else { standard };
-                    (c_int::from(dst), tm_zone_name(name, dst))
-                }
-            };
-            if parsed.offset.is_none() {
-                let west = zone.resolve_wall_time(0, Some(dst != 0)).unwrap_or(0);
-                ptr::addr_of_mut!((*output).tm_gmtoff).write(-west as c_long);
+        // Write only fields set by a conversion. In particular, tm_isdst is
+        // left alone unless the input supplies a timezone or an epoch value.
+        unsafe {
+            macro_rules! field {
+                ($source:ident, $target:ident) => {
+                    if let Some(value) = parsed.$source {
+                        ptr::addr_of_mut!((*output).$target).write(value);
+                    }
+                };
             }
-            ptr::addr_of_mut!((*output).tm_isdst).write(dst);
-            ptr::addr_of_mut!((*output).tm_zone).write(name);
+            field!(year, tm_year);
+            field!(month, tm_mon);
+            field!(day, tm_mday);
+            field!(hour, tm_hour);
+            field!(minute, tm_min);
+            field!(second, tm_sec);
+            field!(weekday, tm_wday);
+            field!(year_day, tm_yday);
+            field!(offset, tm_gmtoff);
+            if let Some(parsed_zone) = parsed.zone {
+                let (dst, name) = match parsed_zone {
+                    ParsedZone::Utc => (0, c"UTC".as_ptr()),
+                    ParsedZone::Standard | ParsedZone::Daylight => {
+                        let dst = matches!(parsed_zone, ParsedZone::Daylight);
+                        publish_zone(zone);
+                        let name = if dst { daylight.unwrap_or("") } else { standard };
+                        (c_int::from(dst), tm_zone_name(zone, name, dst))
+                    }
+                };
+                if parsed.offset.is_none() {
+                    let west = if matches!(parsed_zone, ParsedZone::Utc) { 0 } else { zone.abbreviation_offset(dst != 0) };
+                    ptr::addr_of_mut!((*output).tm_gmtoff).write(-west as c_long);
+                }
+                ptr::addr_of_mut!((*output).tm_isdst).write(dst);
+                ptr::addr_of_mut!((*output).tm_zone).write(name);
+            }
+            input.add(consumed).cast_mut()
         }
-        input.add(consumed).cast_mut()
-    }
+    })
 }
 
 // The caller supplies an aligned Tm with the calendar fields initialized.
@@ -474,7 +477,7 @@ pub unsafe extern "C" fn ctime_r(timer: *const i64, output: *mut c_char) -> *mut
         return ptr::null_mut();
     }
     let mut time = MaybeUninit::uninit();
-    let local = unsafe { store_local_tm(timer.read(), &caller_zone(), time.as_mut_ptr()) };
+    let local = with_caller_zone(|zone| unsafe { store_local_tm(timer.read(), zone, time.as_mut_ptr()) });
     if local.is_null() {
         return ptr::null_mut();
     }
@@ -486,7 +489,7 @@ unsafe fn store_local_tm(utc: i64, zone: &TimeZone<'_>, result: *mut Tm) -> *mut
     let Some(local) = utc.checked_sub(west) else {
         return tz_error(EOVERFLOW as c_int);
     };
-    unsafe { store_tm(local, west, dst, tm_zone_name(name, dst), result) }
+    unsafe { store_tm(local, west, dst, tm_zone_name(zone, name, dst), result) }
 }
 
 /// # Safety
