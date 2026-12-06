@@ -24,6 +24,8 @@ mod text_resource;
 pub use text_resource::{substitute_strings, TextResource};
 mod error;
 pub use error::ErrorInfo;
+mod dialog;
+pub use dialog::{DialogClass, DialogItem, DialogTemplate};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;

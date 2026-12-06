@@ -178,6 +178,8 @@ WinQueryWindowPtr and WinSetWindowPtr read and write pointer values in the reser
 
 WinMapDlgPoints converts dialog coordinates to pixels and back. For PM mode with the system font 8×8, the horizontal unit equals a quarter of the character cell width, and the vertical unit equals an eighth of its height.
 
+The Rust PM dialog template reader validates OS/2 NE RT_DIALOG resources, including the tree of entries and the offsets to class names, text, and control data. It exposes items in template order and preserves text bytes in the original code page.
+
 WinEnumDlgItem enumerates the immediate children of a dialog in Z-order. The starting HWND may belong to a nested window. The graphics service locks the selected HWND if necessary during the lookup operation.
 
 WinQueryQueueInfo returns the PID, TID, and queue capacity. HMQ_CURRENT denotes the calling thread's queue. An incomplete request copies only the requested integer words of the structure.

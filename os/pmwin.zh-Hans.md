@@ -180,6 +180,8 @@ WinQueryWindowPtr 和 WinSetWindowPtr 在窗口的保留内存中读取和写入
 
 WinMapDlgPoints 将对话框坐标转换为像素并转换回来。对于使用系统字体 8×8 的 PM 模式，水平单位等于字符单元宽度的四分之一，垂直单位等于其高度的八分之一。
 
+Rust PM 对话框模板读取器校验 OS/2 NE 的 RT_DIALOG 资源，包括条目树和类名、文本及控件数据的偏移。读取器按模板顺序返回条目，并保留原始代码页中的文本字节。
+
 WinEnumDlgItem 按 Z 序枚举对话框的直接子窗口。起始 HWND 可以属于嵌套窗口。图形服务在查找操作期间根据需要锁定选定的 HWND。
 
 WinQueryQueueInfo 返回 PID、TID 和队列容量。HMQ_CURRENT 表示调用线程的队列。不完整的请求仅复制结构中请求的整数字。
