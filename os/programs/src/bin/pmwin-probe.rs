@@ -1665,7 +1665,60 @@ fn check_minimized_paint(
     {
         return Err(line!());
     }
+    let system = check_system_pointer(entry, frame)?;
+    if send(thread, frame, WM_SETICON as u16, system as usize, 0) != 1
+        || send(thread, frame, WM_QUERYICON as u16, 0, 0) != system as usize
+        || update(thread, frame) != 1
+    {
+        return Err(line!());
+    }
+    let screen = get(HWND_DESKTOP, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    let border = ps.pel_at(dcpu32_gpi::Point::new(origin.x + 10, origin.y + 14));
+    let outline = ps.pel_at(dcpu32_gpi::Point::new(origin.x + 10, origin.y + 13));
+    if screen.is_null() || release(screen, Some(&mut slot)) != 1
+        || border != Ok(dcpu32_gpi::Rgb::new(0, 0, 0))
+        || outline != Ok(dcpu32_gpi::Rgb::new(255, 255, 255))
+        || send(thread, frame, WM_SETICON as u16, 0, 0) != 1
+    {
+        return Err(line!());
+    }
     Ok(())
+}
+
+#[inline(never)]
+fn check_system_pointer(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, frame: u32) -> Result<u32, u32> {
+    use dcpu32_win_user::pmwin::{PointerImage, SPTR_APPICON, SPTR_ARROW};
+    let system: extern "C" fn(u32, i16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(91, b"WINQUERYSYSPOINTER")?) };
+    let info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32 =
+        unsafe { core::mem::transmute(entry(90, b"WINQUERYPOINTERINFO")?) };
+    let destroy: extern "C" fn(u32) -> u32 =
+        unsafe { core::mem::transmute(entry(89, b"WINDESTROYPOINTER")?) };
+    let arrow = system(HWND_DESKTOP, SPTR_ARROW, 0);
+    let icon = system(HWND_DESKTOP, SPTR_APPICON, 0);
+    let copy = system(DESKTOP_WINDOW, SPTR_ARROW, 1);
+    let mut original = PointerImage::default();
+    let mut duplicate = PointerImage::default();
+    if arrow == 0 || icon == 0 || icon == arrow || copy == 0 || copy == arrow
+        || system(DESKTOP_WINDOW, SPTR_ARROW, 0) != arrow
+        || system(HWND_DESKTOP, -1, 0) != 0 || system(HWND_DESKTOP, 15, 1) != 0
+        || system(frame, SPTR_ARROW, 0) != 0
+        || destroy(arrow) != 0 || destroy(icon) != 0
+        || info(arrow, Some(&mut original)) != 1 || info(copy, Some(&mut duplicate)) != 1
+        || !original.pointer_size || !duplicate.pointer_size || original.hotspot != duplicate.hotspot
+    {
+        return Err(line!());
+    }
+    let original_bitmap = original.bitmap().ok_or(line!())?;
+    let duplicate_bitmap = duplicate.bitmap().ok_or(line!())?;
+    if original_bitmap.monochrome_rows() != duplicate_bitmap.monochrome_rows()
+        || destroy(copy) != 1 || info(copy, Some(&mut duplicate)) != 0
+        || info(icon, Some(&mut duplicate)) != 1 || duplicate.pointer_size
+    {
+        return Err(line!());
+    }
+    Ok(icon)
 }
 
 #[inline(never)]

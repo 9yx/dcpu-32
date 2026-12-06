@@ -56,6 +56,8 @@ WinSetPointerPos と WinQueryPointerPos はグラフィックスサービスの�
 
 ネイティブの WinLoadPointer は、開いている OS/2 NE リソースモジュールの POSIX ファイルディスクリプターと数値のリソース ID を受け取る。IC または PT ヘッダーを持つモノクロの RT_POINTER リソースを読み込み、ホットスポットを保持してマスクをシステムのアイコンまたはポインタのサイズに拡大縮小する。ファイルオフセットは維持され、読み込み後に呼び出し側でディスクリプターを閉じられる。WinQueryPointerInfo はホットスポット、サイズの種別、両方のマスクを呼び出し側が所有する PointerImage にコピーする。bitmap() メソッドはマスクを GPI ビットマップとして公開し、そのコピーは WinDestroyPointer の後も使用できる。
 
+WinQuerySysPointer は PM Build 4.99 の 19 種類の SPTR 識別子を受け付ける。fLoad が FALSE の場合は共有ハンドルを返し、TRUE の場合はプロセスが所有するコピーを返す。コピーは WinDestroyPointer で解放できる。どちらのハンドルも WinQueryPointerInfo、WinDrawPointer、WM_SETICON で使用できる。組み込みのモノクロ形状は、デスクトップのポインタまたはアイコンのサイズに合わせて描画される。
+
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。
 
 WinCalcFrameRect は対象のウィンドウプロシージャに WM_CALCFRAMERECT を送り、フレーム矩形とクライアント矩形を相互変換する。キューをまたぐ場合はグラフィックス 9P サービスが矩形のコピーを渡し、プロシージャが FALSE を返した場合も変更を呼び出し側に返す。

@@ -15,7 +15,7 @@ pub use window::*;
 mod paint;
 pub use paint::Paint;
 mod pointer;
-pub use pointer::{PointerImage, PointerResource, DP_HALFTONED, DP_INVERTED, DP_NORMAL};
+pub use pointer::*;
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -462,4 +462,5 @@ pub struct QueueApi {
     pub draw_pointer: extern "C" fn(Option<&mut dcpu32_gpi::Gpi<'_>>, i16, i16, u32, u32) -> u32,
     pub load_pointer: extern "C" fn(u32, i32, u16) -> u32,
     pub query_pointer_info: extern "C" fn(u32, Option<&mut PointerImage>) -> u32,
+    pub query_sys_pointer: extern "C" fn(u32, i16, u32) -> u32,
 }

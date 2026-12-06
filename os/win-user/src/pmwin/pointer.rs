@@ -1,5 +1,8 @@
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo}, Gpi, Point, Rect};
 
+mod system;
+pub use system::*;
+
 pub const DP_NORMAL: u32 = 0;
 pub const DP_HALFTONED: u32 = 1;
 pub const DP_INVERTED: u32 = 2;

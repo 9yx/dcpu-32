@@ -56,6 +56,8 @@ WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐�
 
 原生 WinLoadPointer 接收已打开的 OS/2 NE 资源模块的 POSIX 文件描述符和数字资源 ID。它加载带 IC 或 PT 头的单色 RT_POINTER 资源，保留热点，并将掩码缩放到系统图标或指针的尺寸。调用保持文件偏移不变，加载后调用方可以关闭描述符。WinQueryPointerInfo 将热点、尺寸类别和两个掩码复制到调用方拥有的 PointerImage 中。其 bitmap() 方法将掩码作为 GPI 位图提供。调用 WinDestroyPointer 后，仍可通过该副本使用位图。
 
+WinQuerySysPointer 接受 PM Build 4.99 的 19 个 SPTR 标识符。当 fLoad 为 FALSE 时，它返回共享句柄。当 fLoad 为 TRUE 时，它返回进程拥有的副本。WinDestroyPointer 释放副本。两种句柄均可用于 WinQueryPointerInfo、WinDrawPointer 和 WM_SETICON。内置单色形状采用桌面的指针或图标尺寸。
+
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。

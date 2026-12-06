@@ -145,6 +145,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     draw_pointer: window::pointer::draw,
     load_pointer: window::pointer::load,
     query_pointer_info: window::pointer::query_info,
+    query_sys_pointer: window::pointer::query_system,
 };
 
 fn device_rect(rect: RectL) -> Rect {

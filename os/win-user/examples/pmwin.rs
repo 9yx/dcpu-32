@@ -804,6 +804,12 @@ pub extern "C" fn WINQUERYPOINTERINFO(handle: u32, output: Option<&mut PointerIm
     unsafe { (DCPU32_PMWIN_QUEUE.query_pointer_info)(handle, output) }
 }
 
+#[link_section = ".text.os2.91"]
+#[no_mangle]
+pub extern "C" fn WINQUERYSYSPOINTER(desktop: u32, id: i16, copy: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_sys_pointer)(desktop, id, copy) }
+}
+
 #[link_section = ".text.os2.177"]
 #[no_mangle]
 pub extern "C" fn WINDRAWPOINTER(ps: Option<&mut Gpi<'_>>, x: i16, y: i16, handle: u32, flags: u32) -> u32 {
