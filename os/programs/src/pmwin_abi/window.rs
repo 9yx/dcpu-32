@@ -73,6 +73,7 @@ struct WindowProcedure {
     accelerator: u32,
     dialog: Option<dialog::DialogState>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
+    menu_tracking: Option<menu::tracking::Tracking>,
 }
 
 struct ProcessWindows {
@@ -189,6 +190,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
         *slot = Some(WindowProcedure {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
+            menu_tracking: None,
         });
         true
     }).unwrap_or(false)
@@ -1706,6 +1708,8 @@ pub(super) extern "C" fn def_window_proc(
     thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize,
 ) -> usize {
     match id {
+        dcpu32_win_user::pmwin::WM_MENUSELECT => return 1,
+        dcpu32_win_user::pmwin::WM_CHAR if menu::tracking::activate_for_child(thread, hwnd, first, second) => return 1,
         WM_FOCUSCHANGE => {
             let parent = session_window(query_window(thread, hwnd, QW_PARENT, 0));
             if parent > HWND_OBJECT {

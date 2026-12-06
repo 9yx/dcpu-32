@@ -72,6 +72,19 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if client == 0 { return 0; }
             super::super::send_window(thread, client, message as u16, first, second)
         }
+        dcpu32_win_user::pmwin::WM_INITMENU | dcpu32_win_user::pmwin::WM_MENUSELECT |
+        dcpu32_win_user::pmwin::WM_MENUEND => {
+            let client = window_from_id(thread, hwnd, FID_CLIENT);
+            if client == 0 { return super::def_window_proc(thread, hwnd, message, first, second); }
+            super::super::send_window(thread, client, message as u16, first, second)
+        }
+        dcpu32_win_user::pmwin::WM_CHAR => {
+            let menu = window_from_id(thread, hwnd, FID_SYSMENU + 3);
+            if menu != 0 && super::menu::tracking::activate_key(thread, menu, first, second) {
+                return 1;
+            }
+            super::def_window_proc(thread, hwnd, message, first, second)
+        }
         WM_FOCUSCHANGE => {
             super::frame_focus_change(thread, hwnd, first, second as u32);
             0

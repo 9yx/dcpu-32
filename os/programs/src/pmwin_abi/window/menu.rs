@@ -2,10 +2,11 @@ use core::{ffi::CStr, ptr, slice};
 
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, MenuItemInfo, MenuTemplate, Thread, HWND_OBJECT, HWND_TOP,
-    MM_DELETEITEM, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
+    MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
     MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
-    MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT, OBJECT_WINDOW, QW_OWNER, QW_PARENT,
-    FID_SYSMENU, WM_PAINT, WM_UPDATEFRAME,
+    MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
+    MM_STARTMENUMODE, OBJECT_WINDOW, QW_OWNER, QW_PARENT, FID_SYSMENU, WM_CHAR, WM_DESTROY,
+    WM_PAINT, WM_SETFOCUS, WM_UPDATEFRAME,
 };
 
 use super::{
@@ -22,6 +23,7 @@ const MENU_ATTRIBUTES: u16 = 0xf000;
 const MID_ERROR: usize = u16::MAX as usize;
 
 pub(super) mod paint;
+pub(super) mod tracking;
 
 pub(super) struct Item {
     info: MenuItemInfo,
@@ -158,6 +160,23 @@ fn find_position(table: &ProcessWindows, hwnd: u32, id: u16, nested: bool) -> Op
 pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
         WM_PAINT => paint::paint(thread, hwnd),
+        WM_CHAR => tracking::key(thread, hwnd, first, second),
+        0x70..=0x72 => tracking::pointer(thread, hwnd, message, first),
+        MM_STARTMENUMODE => tracking::begin(thread, hwnd, first as u16 != 0, (first >> 16) as u16 != 0),
+        MM_ENDMENUMODE => {
+            tracking::end_from(thread, hwnd, first as u16 != 0);
+            0
+        }
+        MM_SELECTITEM => tracking::select(thread, hwnd, first, second as u16 != 0),
+        MM_QUERYSELITEMID => tracking::selected_id(hwnd),
+        WM_SETFOCUS if second == 0 => {
+            tracking::end(thread, hwnd, true, false);
+            0
+        }
+        WM_DESTROY => {
+            tracking::destroyed(thread, hwnd);
+            def_window_proc(thread, hwnd, message, first, second)
+        }
         MM_INSERTITEM => insert(thread, hwnd, first, second),
         MM_DELETEITEM | MM_REMOVEITEM => remove(thread, hwnd, first, message == MM_DELETEITEM),
         MM_SETITEM => replace(thread, hwnd, first, second),
@@ -298,6 +317,7 @@ fn remove(thread: &mut Thread<'_>, hwnd: u32, first: usize, delete: bool) -> usi
     }) else { return 0; };
     let submenu = item.submenu();
     if submenu != 0 {
+        tracking::detach_popup(thread, submenu);
         let released = if delete { destroy_window(thread, submenu) } else { set_owner(thread, submenu, 0) };
         if released == 0 {
             return edit_menu(menu, |items| {
@@ -328,6 +348,9 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
     if edit_menu(menu, |items| items[index].info = info).is_none() {
         if info.submenu != 0 && info.submenu != old.submenu { set_owner(thread, info.submenu, previous_owner); }
         return 0;
+    }
+    if old.submenu != 0 && old.submenu != info.submenu {
+        tracking::detach_popup(thread, old.submenu);
     }
     redraw(thread, menu, true);
     1

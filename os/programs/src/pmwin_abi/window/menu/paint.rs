@@ -1,5 +1,5 @@
 use dcpu32_gpi::{Gpi, Point, Rect};
-use dcpu32_win_user::pmwin::{Paint, RectL, Thread};
+use dcpu32_win_user::pmwin::{Paint, RectL, Thread, HWND_DESKTOP};
 
 use super::{items, Item, MIS_SUBMENU, MIS_TEXT, WINDOWS};
 use super::super::{
@@ -7,10 +7,10 @@ use super::super::{
 };
 
 const MS_ACTIONBAR: u32 = 1;
-const MIS_SEPARATOR: u16 = 4;
+pub(super) const MIS_SEPARATOR: u16 = 4;
 const MIA_CHECKED: u16 = 0x2000;
-const MIA_DISABLED: u16 = 0x4000;
-const MIA_HILITED: u16 = 0x8000;
+pub(super) const MIA_DISABLED: u16 = 0x4000;
+pub(super) const MIA_HILITED: u16 = 0x8000;
 const CELL: i32 = 8;
 const PADDING: i32 = 4;
 const MIN_HEIGHT: i32 = 12;
@@ -69,6 +69,11 @@ fn label(bytes: &[u8]) -> impl Iterator<Item = (u8, bool)> + '_ {
     })
 }
 
+pub(super) fn mnemonic(item: &Item, key: u8) -> bool {
+    let title = item.text.split(|&byte| byte == b'\t').next().unwrap_or_default();
+    label(title).any(|(byte, marked)| marked && byte.eq_ignore_ascii_case(&key))
+}
+
 fn text_width(text: &[u8]) -> i32 {
     i32::try_from(label(text).count()).unwrap_or(i32::MAX).saturating_mul(CELL)
 }
@@ -87,11 +92,14 @@ fn fill(ps: &mut Gpi<'_>, rect: RectL, color: i32) {
 
 fn draw_label(ps: &mut Gpi<'_>, text: &[u8], x: i32, baseline: i32, width: i32, color: i32) {
     let cells = (width / CELL).max(0) as usize;
+    let mut plain = super::super::alloc::vec::Vec::new();
+    if plain.try_reserve_exact(cells.min(text.len())).is_err() { return; }
+    plain.extend(label(text).take(cells).map(|(byte, _)| byte));
     let _ = ps.set_attrs(2, 1, 0, &color.to_le_bytes());
-    for (column, (byte, mnemonic)) in label(text).take(cells).enumerate() {
-        let x = x + column as i32 * CELL;
-        let _ = ps.char_string_at(Point::new(x, baseline), None, &[byte]);
+    let _ = ps.char_string_at(Point::new(x, baseline), None, &plain);
+    for (column, (_, mnemonic)) in label(text).take(cells).enumerate() {
         if mnemonic {
+            let x = x + column as i32 * CELL;
             fill(ps, RectL::new(x, baseline, x + CELL - 1, baseline + 1), color);
         }
     }
@@ -141,13 +149,46 @@ fn draw_item(ps: &mut Gpi<'_>, item: &Item, rect: RectL, bar: bool) {
     draw_label(ps, title, left, baseline, label_right - left, color);
 }
 
+pub(super) fn row_height() -> i32 {
+    super::super::query_sys_value(HWND_DESKTOP, 35).max(MIN_HEIGHT)
+}
+
+pub(super) fn actionbar(thread: &Thread<'_>, hwnd: u32) -> bool {
+    query_window_ulong(thread, hwnd, -2) & MS_ACTIONBAR != 0
+}
+
+pub(super) fn popup_size(items: &[Item], row_height: i32) -> Point {
+    let mut width = 4 * CELL;
+    for item in items {
+        let shortcut = item.text.splitn(2, |&byte| byte == b'\t').nth(1).map_or(0, text_width);
+        width = width.max(item_width(item).saturating_add(shortcut).saturating_add(3 * CELL));
+    }
+    Point::new(width, (items.len().max(1) as i32).saturating_mul(row_height))
+}
+
+pub(super) fn layout<'a>(
+    items: &'a [Item], bounds: RectL, bar: bool, height: i32,
+) -> impl Iterator<Item = (&'a Item, RectL)> + 'a {
+    let mut rows = BarRows::new(bounds.right, height);
+    items.iter().enumerate().map(move |(index, item)| {
+        let rect = if bar {
+            rows.next(item)
+        } else {
+            let top = -(index as i32).saturating_mul(height);
+            RectL::new(0, top.saturating_sub(height), bounds.right, top)
+        };
+        (item, RectL::new(rect.left, rect.bottom.saturating_add(bounds.top),
+            rect.right, rect.top.saturating_add(bounds.top)))
+    }).take_while(move |(_, rect)| rect.top > bounds.bottom)
+}
+
 pub(super) fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 {
         return 0;
     }
-    let bar = query_window_ulong(thread, hwnd, -2) & MS_ACTIONBAR != 0;
-    let height = super::super::query_sys_value(dcpu32_win_user::pmwin::HWND_DESKTOP, 35).max(MIN_HEIGHT);
+    let bar = actionbar(thread, hwnd);
+    let height = row_height();
     let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
     let mut paint = Paint::cached(&mut slot);
     if begin_paint(thread, hwnd, &mut paint, None) == 0 {
@@ -157,17 +198,7 @@ pub(super) fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     if let Some(ps) = paint.try_presentation_space() {
         fill(ps, bounds, -21);
         WINDOWS.with_table(|table| {
-            let mut rows = BarRows::new(bounds.right, height);
-            for (index, item) in items(table, hwnd).unwrap_or_default().iter().enumerate() {
-                let rect = if bar {
-                    rows.next(item)
-                } else {
-                    let top = -(index as i32).saturating_mul(height);
-                    RectL::new(0, top.saturating_sub(height), bounds.right, top)
-                };
-                let rect = RectL::new(rect.left, rect.bottom.saturating_add(bounds.top),
-                    rect.right, rect.top.saturating_add(bounds.top));
-                if rect.top <= bounds.bottom { break; }
+            for (item, rect) in layout(items(table, hwnd).unwrap_or_default(), bounds, bar, height) {
                 draw_item(ps, item, rect, bar);
             }
         });

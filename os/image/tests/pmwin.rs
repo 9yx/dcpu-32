@@ -17,6 +17,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut pressed = false;
     let mut released = false;
     let mut accelerator_keys = 0;
+    let mut menu_key = false;
     let mut cursor_samples = Vec::new();
     let mut pointer_samples = Vec::new();
     let mut flash_initial = None;
@@ -35,6 +36,12 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert!(pressed);
             assert!(machine.bus.receive_key(b'A', 0x9e, 0));
             released = true;
+        }
+        let menu = b"native PMWIN menu down key\n";
+        if !menu_key && output.windows(menu.len()).any(|line| line == menu) {
+            assert!(machine.bus.receive_key(0x28, 0x50, 0));
+            assert!(machine.bus.receive_key(0x28, 0xd0, 0));
+            menu_key = true;
         }
         if let Some((marker, key, scan, modifiers)) = [
             (&b"native PMWIN accelerator x\n"[..], b'X', 0x2d, 0),
@@ -119,6 +126,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
             assert_eq!(accelerator_keys, 3);
+            assert!(menu_key);
             assert_eq!(cursor_samples.len(), 3);
             let [hidden, shown, moved, custom, restored] = pointer_samples.as_slice() else {
                 panic!("expected five desktop pointer samples");

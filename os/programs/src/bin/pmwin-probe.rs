@@ -1542,6 +1542,7 @@ fn check_menu_construction(
             return Err(line!());
         }
         check_menu_paint(entry, thread, another_frame, attached)?;
+        check_menu_tracking(entry, thread, hab, another_frame, attached, item.submenu)?;
         if destroy(thread, another_frame) != 1 || exists(thread, hab, item.submenu) != 0
             || destroy(thread, frame) != 1 || exists(thread, hab, loaded) != 0
         {
@@ -1605,6 +1606,133 @@ fn check_menu_paint(
         if release(hps, Some(&mut slot)) != 1 || !text_pixels {
             return Err(line!());
         }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_menu_tracking(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hab: u32, frame: u32, menu: u32, popup: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{
+        MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEMATTR, MM_STARTMENUMODE, OBJECT_WINDOW, WM_CHAR,
+        WM_COMMAND, WM_INITMENU, WM_MENUSELECT,
+    };
+
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let post: PostWindow = unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let get: GetMsg = unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let query_focus: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let capture: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(76, b"WINQUERYCAPTURE")?) };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let map: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(36, b"WINMAPWINDOWPOINTS")?) };
+
+    static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
+    static ALLOW: AtomicU32 = AtomicU32::new(0);
+    static PROPOSED: AtomicU32 = AtomicU32::new(0);
+    static MENU: AtomicU32 = AtomicU32::new(0);
+    static POPUP: AtomicU32 = AtomicU32::new(0);
+    static INIT_POPUP: AtomicU32 = AtomicU32::new(0);
+    static SEND: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn owner(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+        if message == WM_MENUSELECT {
+            if first >> 16 != 0 { PROPOSED.store(first as u32 & 0xffff, Relaxed); }
+            return ALLOW.load(Relaxed) as usize;
+        }
+        if message == WM_INITMENU && second as u32 == POPUP.load(Relaxed)
+            && INIT_POPUP.fetch_add(1, Relaxed) == 0
+        {
+            let send: SendWindow = unsafe { core::mem::transmute(SEND.load(Relaxed)) };
+            send(thread, MENU.load(Relaxed), MM_SELECTITEM as u16, 1, 1);
+        }
+        let previous: WindowProc = unsafe { core::mem::transmute(FRAME_PROC.load(Relaxed)) };
+        previous(thread, hwnd, message, first, second)
+    }
+
+    let previous = subclass(frame, Some(owner)).ok_or(line!())?;
+    FRAME_PROC.store(previous as usize, Relaxed);
+    ALLOW.store(0, Relaxed);
+    PROPOSED.store(0, Relaxed);
+    MENU.store(menu, Relaxed);
+    POPUP.store(popup, Relaxed);
+    INIT_POPUP.store(0, Relaxed);
+    SEND.store(send as usize, Relaxed);
+    let mut msg = Message::default();
+    if focus(thread, HWND_DESKTOP, frame) != 1
+        || send(thread, popup, MM_SETITEMATTR as u16, 100, 0xc000) != 1
+        || post(thread, menu, MM_STARTMENUMODE as u16, 0, 0) != 1
+        || peek(thread, hab, Some(&mut msg), menu, MM_STARTMENUMODE as u16, MM_STARTMENUMODE as u16, PM_REMOVE) != 1
+        || dispatch(thread, hab, Some(&msg)) != 1
+        || query_focus(thread, HWND_DESKTOP, 0) != menu || capture(thread, HWND_DESKTOP, 0) != menu
+        || send(thread, menu, MM_QUERYSELITEMID as u16, 0, 0) != 1
+    {
+        return Err(line!());
+    }
+    let command = |thread: &mut Thread<'_>, msg: &mut Message| {
+        peek(thread, hab, Some(msg), frame, WM_COMMAND as u16, WM_COMMAND as u16, PM_REMOVE)
+    };
+    write_all(1, b"native PMWIN menu down key\n").map_err(|_| line!())?;
+    if get(thread, hab, Some(&mut msg), menu, WM_CHAR as u16, WM_CHAR as u16) != 1
+        || msg.param2 >> 16 != 0x18 || dispatch(thread, hab, Some(&msg)) != 1 || visible(thread, popup) != 1
+        || INIT_POPUP.load(Relaxed) != 1
+        || send(thread, popup, MM_QUERYSELITEMID as u16, 0, 0) != 100
+        || send(thread, menu, WM_CHAR as u16, 2, 0x08_0000) != 1
+        || PROPOSED.load(Relaxed) != 100 || command(thread, &mut msg) != 0 || visible(thread, popup) != 1
+    {
+        return Err(line!());
+    }
+    ALLOW.store(1, Relaxed);
+    if send(thread, menu, WM_CHAR as u16, 2, 0x08_0000) != 1 || command(thread, &mut msg) != 1
+        || (msg.param1, msg.param2) != (100, 2) || visible(thread, popup) != 0
+        || relation(thread, popup, QW_PARENT, 0) != OBJECT_WINDOW
+        || query_focus(thread, HWND_DESKTOP, 0) != frame || capture(thread, HWND_DESKTOP, 0) != 0
+    {
+        return Err(line!());
+    }
+
+    let mut bar = WindowPos::default();
+    let mut popup_pos = WindowPos::default();
+    let params = |p: Point| usize::from(p.x as u16) | (usize::from(p.y as u16) << 16);
+    if position(thread, menu, Some(&mut bar)) != 1
+        || send(thread, menu, 0x71, params(Point::new(5, bar.height - 2)), 0) != 1
+        || visible(thread, popup) != 1 || position(thread, popup, Some(&mut popup_pos)) != 1
+    {
+        return Err(line!());
+    }
+    let mut target = Point::new(2, popup_pos.height / 2);
+    if unsafe { map(thread, popup, menu, &mut target, 1) } != 1
+        || send(thread, menu, 0x70, params(target), 0) != 1 || command(thread, &mut msg) != 0
+        || send(thread, menu, 0x72, params(target), 0) != 1 || command(thread, &mut msg) != 1
+        || (msg.param1, msg.param2) != (100, 0x10002) || visible(thread, popup) != 0
+        || capture(thread, HWND_DESKTOP, 0) != 0
+    {
+        return Err(line!());
+    }
+    if send(thread, frame, WM_CHAR as u16, 2, 0x29_0000) != 1
+        || send(thread, menu, WM_CHAR as u16, 2, 0x18_0000) != 1 || visible(thread, popup) != 1
+        || send(thread, menu, WM_CHAR as u16, 2, 0x0f_0000) != 1 || visible(thread, popup) != 0
+        || capture(thread, HWND_DESKTOP, 0) != menu
+        || send(thread, menu, WM_CHAR as u16, 2, 0x0f_0000) != 1
+        || capture(thread, HWND_DESKTOP, 0) != 0 || query_focus(thread, HWND_DESKTOP, 0) != frame
+        || command(thread, &mut msg) != 0 || subclass(frame, Some(previous)).is_none()
+    {
+        return Err(line!());
     }
     Ok(())
 }
