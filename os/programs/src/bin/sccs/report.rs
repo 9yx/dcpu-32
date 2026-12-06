@@ -2,8 +2,8 @@
 use alloc::{format, vec::Vec};
 
 use super::{
-    DecodeError, Delta, FORMAT, Header, applied_deltas, control, decode_binary,
-    expand_keywords, newline, number, read_deltas, read_header, section_offset, sid, walk_weave,
+    DecodeError, Delta, FORMAT, Header, applied_deltas, collect_revision, control, decode_binary,
+    expand_keywords, newline, number, read_deltas, read_header, section_offset, sid,
 };
 
 const DEFAULT: &[u8] = br":Dt:\t:DL:\nMRs:\n:MR:COMMENTS:\n:C:";
@@ -119,11 +119,7 @@ pub(crate) fn print(
         };
         let mut get = || {
             let applied = applied_deltas(&deltas, serial, delta.removed)?;
-            let mut raw = Vec::new();
-            walk_weave(lines.clone(), &deltas, &applied, |line, visible| {
-                if visible { raw.extend_from_slice(line); }
-                Ok(())
-            })?;
+            let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None)?;
             if header.encoded && !(delta.removed && raw.is_empty()) { decode_binary(&raw) }
             else { Ok(expand_keywords(&raw, delta.name, module, header.kind, header.custom)) }
         };

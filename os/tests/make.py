@@ -1618,6 +1618,60 @@ $ exit 0
 console: stopped
 """
 
+sccs_clean_script = br"""set -e
+cd /tmp
+/bin/mkdir -p repo/src/history
+echo 'original %I%' > initial
+/bin/sccs -d repo -p history admin -iinitial src/doc
+/bin/sccs -d repo -p history edit -s src/doc
+echo 'latest %I%' > doc
+/bin/sccs -d repo -p history delta -syupdated src/doc
+/bin/sccs -d repo -p history get -sr1.1 src/doc
+/bin/sccs -d repo -p history admin -iinitial src/trunk
+/bin/sccs -d repo -p history edit -s src/trunk
+/bin/sccs -d repo -p history admin -fb -iinitial src/branch
+/bin/sccs -d repo -p history edit -bs src/branch
+/bin/sccs -d repo -p history admin -iinitial src/changed
+echo 'local edits' > changed
+/bin/chmod a-w changed
+/bin/cp /s.binary repo/src/history/s.zbinary
+/bin/sccs -d repo -p history get -s src/zbinary
+/bin/cp /s.bad-sum repo/src/history/s.corrupt
+echo 'local data' > corrupt
+status=0
+error=$(/bin/sccs -d repo -p history clean src 2>&1) || status=$?
+test "$status" -eq 1
+test "$error" = 'sccs: repo/src/history/s.corrupt: SCCS history checksum mismatch'
+test ! -e doc
+test ! -e zbinary
+test -e trunk
+test -e branch
+test "$(/bin/cat corrupt)" = 'local data'
+test "$(/bin/cat changed)" = 'local edits'
+test "$(/bin/cat initial)" = 'original %I%'
+test -f repo/src/history/p.branch
+test -f repo/src/history/p.trunk
+/bin/mkdir special
+/bin/sccs -d repo -p history admin -n src/special
+status=0
+/bin/sccs -d repo -p history clean -b src 2>/dev/null || status=$?
+test "$status" -eq 1
+test ! -e branch
+test -d special
+test -e trunk
+test -f repo/src/history/p.branch
+test -f repo/src/history/p.trunk
+test ! -e repo/src/history/z.corrupt
+/bin/sccs -d repo -p history get -s src/doc
+test "$(/bin/cat doc)" = 'latest 1.2'
+echo sccs-clean-ok
+"""
+sccs_clean_expected = b"""$ /bin/sh /sccs-clean-checks
+sccs-clean-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1652,6 +1706,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-clean-checks", sccs_clean_script),
             ("sccs-unedit-checks", sccs_unedit_script),
             ("rollback", b"existing working copy\n"), ("expected-unedit-rollback", b"existing working copy\n"),
             ("sccs-status-checks", sccs_status_script),
@@ -1727,6 +1782,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-clean-checks\nexit 0\n", sccs_clean_expected),
         (b"/bin/sh /sccs-unedit-checks\nexit 0\n", sccs_unedit_expected),
         (b"/bin/sh /sccs-status-checks\nexit 0\n", sccs_status_expected),
         (b"/bin/sh /sccs-layout-checks\nexit 0\n", sccs_layout_expected),

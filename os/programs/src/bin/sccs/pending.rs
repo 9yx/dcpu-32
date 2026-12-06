@@ -19,6 +19,12 @@ pub(super) struct Checkout<'a> {
     pub line: &'a [u8],
 }
 
+impl Checkout<'_> {
+    pub fn is_branch(&self) -> bool {
+        self.next.iter().filter(|&&byte| byte == b'.').count() > 1
+    }
+}
+
 pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = Result<Checkout<'_>, Error>> {
     bytes.split_inclusive(|&byte| byte == b'\n').map(parse)
 }

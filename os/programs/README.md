@@ -58,6 +58,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs info` lists checkout reservations, `sccs tell` prints each checked-out filename once, and `sccs check` returns 1 when a matching checkout exists. Use `-b` to select trunk revisions, `-u user` to select an editor, or `-U` for the current editor. An optional directory operand selects the subdirectory whose histories are checked.
 
+`sccs clean [-b] [directory]` removes a regular working file if its bytes match a revision stored in SCCS. It keeps local modifications and honours checkout reservations. With `-b`, a branch-only reservation does not protect a reproducible copy.
+
 `sccs unedit file...` cancels the caller’s reservations for each file and restores the current revision as a read-only working copy with expanded keywords. The successful command discards local changes. If restoring the working copy fails, its checkout reservations are restored.
 
 `sccs sact file...` lists pending checkouts. `sccs unget [-ns] [-r sid] file...` cancels a checkout belonging to the caller. Use `-n` to keep the edited file. Both commands accept directory operands or a list of history paths on stdin with `-`.

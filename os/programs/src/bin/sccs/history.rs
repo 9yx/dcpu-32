@@ -511,18 +511,7 @@ impl Inspection<'_> {
 pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
     let header = read_header(archive, &mut lines, None)?;
-    let mut revisions = BTreeSet::new();
-    for delta in deltas.values() {
-        let missing = |serial: &u32| !deltas.contains_key(serial);
-        if (delta.predecessor != 0 && missing(&delta.predecessor))
-            || delta.include.iter().chain(&delta.exclude).chain(&delta.ignore).any(missing)
-            || (!delta.removed && !revisions.insert(delta.sid))
-        {
-            return Err(FORMAT);
-        }
-    }
-    if deltas.is_empty() || (!revisions.is_empty() && lines.clone().next().is_none()) { return Err(FORMAT); }
-    if let Some(default) = header.default_sid { sid(default)?; }
+    let revisions = validate_deltas(&deltas, header.default_sid, lines.clone().next().is_some())?;
     let mut terminator = false;
     walk_weave(lines, &deltas, &BTreeSet::new(), |line, _| {
         let data = &line[..line.len() - 1];
@@ -534,6 +523,42 @@ pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
     })?;
     if header.encoded && !revisions.is_empty() && !terminator { return Err(FORMAT); }
     Ok(Inspection { module: header.module, kind: header.kind, revisions })
+}
+
+fn validate_deltas(
+    deltas: &BTreeMap<u32, Delta<'_>>, default_sid: Option<&[u8]>, has_body: bool,
+) -> Result<BTreeSet<Sid>, DecodeError> {
+    let mut revisions = BTreeSet::new();
+    for delta in deltas.values() {
+        let missing = |serial: &u32| !deltas.contains_key(serial);
+        if (delta.predecessor != 0 && missing(&delta.predecessor))
+            || delta.include.iter().chain(&delta.exclude).chain(&delta.ignore).any(missing)
+            || (!delta.removed && !revisions.insert(delta.sid))
+        {
+            return Err(FORMAT);
+        }
+    }
+    if deltas.is_empty() || (!revisions.is_empty() && !has_body) { return Err(FORMAT); }
+    if let Some(default) = default_sid { sid(default)?; }
+    Ok(revisions)
+}
+
+pub(super) fn recreates(archive: &[u8], module: &[u8], working: &[u8]) -> Result<bool, DecodeError> {
+    let (mut lines, deltas) = read_deltas(archive)?;
+    let header = read_header(archive, &mut lines, None)?;
+    validate_deltas(&deltas, header.default_sid, lines.clone().next().is_some())?;
+    let module = header.module.unwrap_or(module);
+    for (&serial, delta) in deltas.iter().rev().filter(|(_, delta)| !delta.removed) {
+        let applied = applied_deltas(&deltas, serial, false)?;
+        let raw = collect_revision(archive, lines.clone(), &deltas, &applied, None)?;
+        let matches = if header.encoded {
+            decode_binary(&raw)? == working
+        } else {
+            raw == working || expand_keywords(&raw, delta.name, module, header.kind, header.custom) == working
+        };
+        if matches { return Ok(true); }
+    }
+    Ok(false)
 }
 
 pub(super) fn repair_checksum(archive: &mut [u8]) -> Result<(), DecodeError> {
@@ -647,8 +672,23 @@ fn decode_revision<'a>(
         None
     };
 
+    let raw = collect_revision(archive, lines, &deltas, &applied, trace.as_mut())?;
+    let text = if encoded {
+        decode_binary(&raw)?
+    } else if keywords {
+        expand_keywords(&raw, delta.name, named_module.unwrap_or(module), kind, custom)
+    } else {
+        raw
+    };
+    Ok(Revision { id: delta.name, text, next, trace, policy: MrPolicy { validator, kind } })
+}
+
+fn collect_revision(
+    archive: &[u8], lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
+    mut trace: Option<&mut Trace>,
+) -> Result<Vec<u8>, DecodeError> {
     let mut raw = Vec::new();
-    walk_weave(lines, &deltas, &applied, |line, visible| {
+    walk_weave(lines, deltas, applied, |line, visible| {
         if visible {
             if let Some(trace) = &mut trace {
                 let offset = line_offset(archive, line);
@@ -659,14 +699,7 @@ fn decode_revision<'a>(
         Ok(())
     })?;
 
-    let text = if encoded {
-        decode_binary(&raw)?
-    } else if keywords {
-        expand_keywords(&raw, delta.name, named_module.unwrap_or(module), kind, custom)
-    } else {
-        raw
-    };
-    Ok(Revision { id: delta.name, text, next, trace, policy: MrPolicy { validator, kind } })
+    Ok(raw)
 }
 
 fn section_offset(archive: &[u8], lines: &Lines<'_>) -> usize {

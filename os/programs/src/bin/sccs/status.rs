@@ -85,8 +85,7 @@ fn scan(path: &[u8], mode: Mode, filters: &Filters<'_>) -> Result<bool, Error> {
     let records = pending::records(&bytes).collect::<Result<Vec<_>, _>>()?;
     let mut found = false;
     for checkout in records {
-        let branch = checkout.next.iter().filter(|&&byte| byte == b'.').count() > 1;
-        if (filters.trunk && branch) || filters.author.is_some_and(|author| author != checkout.author) { continue; }
+        if (filters.trunk && checkout.is_branch()) || filters.author.is_some_and(|author| author != checkout.author) { continue; }
         found = true;
         if mode == Mode::Tell {
             print(&[name, b"\n"])?;
