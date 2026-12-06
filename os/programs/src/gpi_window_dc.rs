@@ -13,7 +13,7 @@ use dcpu32_user::{
 
 struct WindowDcFile {
     fd: i32,
-    hwnd: u32,
+    hwnd: Option<u32>,
     packet: RefCell<Vec<u8>>,
 }
 
@@ -64,7 +64,7 @@ impl WindowDcFile {
 }
 
 impl WindowRaster for WindowDcFile {
-    fn window(&self) -> Option<u32> { Some(self.hwnd) }
+    fn window(&self) -> Option<u32> { self.hwnd }
 
     fn geometry(&self, clip: &mut Region) -> GpiResult<WindowGeometry> {
         let mut packet = self.packet.try_borrow_mut().map_err(|_| GpiError::DEVICE_ERROR)?;
@@ -120,6 +120,12 @@ pub fn open_window_device(hwnd: u32, dc: &NativeDc<'_>) -> GpiResult<()> {
     dc.open_window(hwnd, open_window_raster(wire::PATH, hwnd)?)
 }
 
+pub(crate) fn open_engine_display(dc: &NativeDc<'_>) -> GpiResult<()> {
+    let raster = open_raster(wire::CACHE_PATH, dcpu32_win_user::pmwin::HWND_DESKTOP, None)?;
+    raster.write_record(&wire::cache_clip(0))?;
+    dc.open_display_raster(raster)
+}
+
 pub(crate) fn open_cached_ps<'slot, 'storage>(
     hwnd: u32, flags: Option<u32>, slot: &'slot mut CachedWindowPs<'storage>,
 ) -> GpiResult<&'slot mut dcpu32_gpi::Gpi<'storage>> {
@@ -133,8 +139,12 @@ pub(crate) fn open_cached_ps<'slot, 'storage>(
 }
 
 fn open_window_raster(prefix: &[u8], hwnd: u32) -> GpiResult<Rc<WindowDcFile>> {
+    open_raster(prefix, hwnd, Some(hwnd))
+}
+
+fn open_raster(prefix: &[u8], target: u32, hwnd: Option<u32>) -> GpiResult<Rc<WindowDcFile>> {
     let mut digits = [0; 20];
-    let id = crate::io::number(u64::from(hwnd), &mut digits);
+    let id = crate::io::number(u64::from(target), &mut digits);
     let mut path = [0; wire::PATH.len() + wire::CACHE_PATH.len() + 10];
     let length = prefix.len() + id.len();
     path[..prefix.len()].copy_from_slice(prefix);

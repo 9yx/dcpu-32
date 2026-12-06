@@ -738,6 +738,14 @@ pub struct QueueApi {
         &mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::pmgre::BlitSource<'_, '_>,
         *const dcpu32_gpi::Point, i32, i32, u32,
     ) -> i32,
+    pub engine_visible_region: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut Option<dcpu32_gpi::region::RegionHandle>) -> i32,
+    pub engine_create_dc: for<'a> extern "C" fn(
+        &mut dcpu32_gpi::device::NativeDevice<'a, '_>, &EngineString<'_>,
+        Option<&dcpu32_gpi::device::NativeDc<'_>>, &mut dcpu32_gpi::device::DeviceOpen<'a>,
+    ) -> *const (),
+    pub engine_delete_dc: for<'a> extern "C" fn(
+        &mut dcpu32_gpi::device::NativeDevice<'a, '_>, *const (), &mut Option<dcpu32_gpi::bitmap::Bitmap<'a>>,
+    ) -> i32,
 }
 
 #[repr(C)]

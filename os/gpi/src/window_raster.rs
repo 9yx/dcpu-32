@@ -128,6 +128,10 @@ impl WindowTarget {
         Ok(())
     }
 
+    pub(crate) fn copy_visibility(&self, out: &mut Region) {
+        out.clone_from(&self.geometry.borrow());
+    }
+
     pub(crate) fn begin(&self) -> GpiResult<()> {
         if self.depth.get() == 0 {
             self.refresh()?;

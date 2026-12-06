@@ -24,6 +24,8 @@ EngCreateBitmap 在调用方提供的存储中创建位图。两个分配标志�
 
 EngBitBlt 在设备坐标中从源上下文复制，并应用指定的光栅运算。同一上下文内的复制使用调用方提供的暂存区，以保留重叠的源像素。EngPatBlt 对设备矩形应用无源光栅运算。两者都通过 PMGRE 光栅并遵循当前裁剪区域。
 
+EngCreateDC 通过桌面的 9P 端点打开显示光栅。传入有效的参考设备时，会在调用方存储中打开内存上下文。EngDeleteDC 关闭所属的上下文，并通过传入的槽返回选中的位图。EngGetVisRgn 将图形服务维护的窗口可见区域复制到调用方拥有的区域。EngSetVisRgn 和 EngSetDCState 沿用原版的直接返回行为。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

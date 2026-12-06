@@ -194,14 +194,29 @@ impl<'a> NativeDc<'a> {
     pub fn open_window(
         &self, window: u32, raster: alloc::rc::Rc<dyn crate::window_raster::WindowRaster>,
     ) -> GpiResult<()> {
+        if window == 0 { return Err(GpiError::INVALID_HANDLE); }
+        self.open_raster_context(Some(window), raster)
+    }
+
+    #[cfg(feature = "pm-paint")]
+    pub fn open_display_raster(&self, raster: alloc::rc::Rc<dyn crate::window_raster::WindowRaster>) -> GpiResult<()> {
+        self.open_raster_context(None, raster)
+    }
+
+    #[cfg(feature = "pm-paint")]
+    fn open_raster_context(
+        &self, window: Option<u32>, raster: alloc::rc::Rc<dyn crate::window_raster::WindowRaster>,
+    ) -> GpiResult<()> {
         use alloc::rc::Rc;
 
-        if window == 0 || self.standard_spool.is_some() { return Err(GpiError::INVALID_HANDLE); }
+        if self.standard_spool.is_some() { return Err(GpiError::INVALID_HANDLE); }
         let mut state = self.state.try_borrow_mut().map_err(|_| GpiError::INVALID_HANDLE)?;
         if !matches!(*state, DcState::Closed) { return Err(GpiError::INVALID_HANDLE); }
         let target = Rc::new(crate::window_raster::WindowTarget::new(raster, None)?);
         let context = DeviceContext::window_raster(target.clone());
-        self.window.replace(Some((window, target)));
+        if let Some(window) = window {
+            self.window.replace(Some((window, target)));
+        }
         *state = DcState::Available(context);
         Ok(())
     }
@@ -604,6 +619,33 @@ impl<'a, 'slot> NativeDevice<'a, 'slot> {
         self.device.driver_info.set(0);
         self.device.standard_close.set(false);
         Ok(())
+    }
+
+    /// Close an engine raster DC while returning ownership of any selected bitmap.
+    pub fn close_engine_dc(
+        &mut self, handle: *const (), released: &mut Option<crate::bitmap::Bitmap<'a>>,
+    ) -> GpiResult<()> {
+        #[cfg(feature = "pm-paint")]
+        if self.device.window.borrow().is_some() { return Err(GpiError::INVALID_HANDLE); }
+        if handle != self.device.handle()
+            || self.presentation.as_ref().is_some_and(|ps| ps.native_device_handle() != handle)
+        {
+            return Err(GpiError::INVALID_HANDLE);
+        }
+        self.with_context_mut(|context| {
+            if context.metafile_device || !(context.hercules_display || context.memory_extent.is_some()) {
+                return Err(GpiError::INVALID_HANDLE);
+            }
+            if context.selected_bitmap.is_some() {
+                if released.is_some() { return Err(GpiError::INVALID_PARAMETER); }
+                *released = context.selected_bitmap.take();
+            }
+            Ok(())
+        })?;
+        if self.presentation.is_some() {
+            self.destroy(None)?;
+        }
+        self.close()
     }
 
     pub fn with_context<T>(&self, f: impl FnOnce(&DeviceContext<'a>) -> T) -> Option<T> {

@@ -17,6 +17,8 @@ mod engine_text;
 mod engine_bitmap;
 #[path = "pmwin/engine_blt.rs"]
 mod engine_blt;
+#[path = "pmwin/engine_dc.rs"]
+mod engine_dc;
 
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;

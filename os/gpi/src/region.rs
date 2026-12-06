@@ -632,6 +632,18 @@ impl<'a> Gpi<'a> {
         self.surface.window.as_ref()?.window()
     }
 
+    /// Copy the service-owned visibility into a new region owned by this device.
+    #[cfg(feature = "pm-paint")]
+    pub fn create_visible_window_region(&mut self) -> GpiResult<Option<RegionHandle>> {
+        let Some(window) = self.surface.window.clone().filter(|window| window.window().is_some()) else {
+            return Ok(None);
+        };
+        window.refresh()?;
+        let mut region = self.create_region(&[])?;
+        window.copy_visibility(region.region.get_mut());
+        Ok(Some(region))
+    }
+
     #[cfg(feature = "pm-paint")]
     pub fn device_clip_bounds(&self) -> GpiResult<Rect> {
         self.surface.refresh_window()?;

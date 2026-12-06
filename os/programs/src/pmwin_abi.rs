@@ -6,10 +6,11 @@ use dcpu32_user::{
 };
 use dcpu32_gpi::{
     bitmap::{delete_bitmap, Bitmap, BitmapInfo, BitmapResource, LoadBitmap},
+    device::{DeviceOpen, NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, OD_MEMORY, PU_PELS},
     pmgre::{BitmapScans, ClipRegionEdit, CreateBitmap},
     region::RegionHandle, Gpi, MixMode, Rect,
 };
-use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
+use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineString, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
@@ -237,6 +238,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_bitmap_scans,
     engine_bitmap_parameters,
     engine_blt: crate::gpi_files::bit_blt,
+    engine_visible_region,
+    engine_create_dc,
+    engine_delete_dc,
 };
 
 extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {
@@ -326,6 +330,38 @@ extern "C" fn engine_bitmap_parameters(bitmap: Option<&Bitmap<'_>>, out: &mut Bi
     let Some(bitmap) = bitmap else { return 0; };
     *out = bitmap.info();
     1
+}
+
+extern "C" fn engine_visible_region(ps: &mut Gpi<'_>, out: &mut Option<RegionHandle>) -> i32 {
+    if out.is_some() { return 0; }
+    let Ok(Some(region)) = ps.create_visible_window_region() else { return 0; };
+    *out = Some(region);
+    1
+}
+
+extern "C" fn engine_create_dc<'a>(
+    dc: &mut NativeDevice<'a, '_>, driver: &EngineString<'_>, reference: Option<&NativeDc<'_>>, storage: &mut DeviceOpen<'a>,
+) -> *const () {
+    if !driver.bytes.eq_ignore_ascii_case(b"DISPLAY") || dc.presentation().is_some() {
+        return core::ptr::null();
+    }
+    let opened = match reference {
+        Some(reference) if reference.is_open() => dc.open(OD_MEMORY, storage),
+        Some(_) => return core::ptr::null(),
+        None => crate::gpi_window_dc::open_engine_display(dc.device_slot()),
+    };
+    if opened.is_err() { return core::ptr::null(); }
+    if dc.create(dcpu32_gpi::Point::default(), PU_PELS | GPIF_LONG | GPIA_ASSOC).is_err() {
+        let _ = dc.close();
+        return core::ptr::null();
+    }
+    dc.device_slot().handle()
+}
+
+extern "C" fn engine_delete_dc<'a>(
+    dc: &mut NativeDevice<'a, '_>, handle: *const (), released: &mut Option<Bitmap<'a>>,
+) -> i32 {
+    i32::from(dc.close_engine_dc(handle, released).is_ok())
 }
 
 fn device_rect(rect: RectL) -> Rect {

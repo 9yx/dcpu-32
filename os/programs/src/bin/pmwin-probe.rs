@@ -5971,6 +5971,7 @@ fn check_window_state(
     check_engine_text(&entry)?;
     check_engine_bitmap(&entry)?;
     check_engine_blits(&entry)?;
+    check_engine_dc(&entry, dc_api.open, child)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8419,6 +8420,126 @@ fn check_engine_blits(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> 
         source.set_bitmap(&mut source_bitmap).map_err(|_| line!())?;
         target_device.destroy(None).map_err(|_| line!())?;
         source_device.destroy(None).map_err(|_| line!())
+    })
+}
+
+#[inline(never)]
+fn check_engine_dc(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, open: OpenWindowDc, hwnd: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::{Bitmap, BitmapInfo}, device::{DeviceOpen, NativeDc, NativeDevice},
+        region::RegionHandle, Gpi, Point, Rect, Rgb,
+    };
+    use dcpu32_win_user::pmwin::EngineString;
+
+    let create: for<'a> extern "C" fn(
+        &mut NativeDevice<'a, '_>, &EngineString<'_>, Option<&NativeDc<'_>>, &mut DeviceOpen<'a>,
+    ) -> *const () = unsafe { core::mem::transmute(entry(549, b"ENGCREATEDC")?) };
+    let delete: for<'a> extern "C" fn(&mut NativeDevice<'a, '_>, *const (), &mut Option<Bitmap<'a>>) -> i32 =
+        unsafe { core::mem::transmute(entry(550, b"ENGDELETEDC")?) };
+    let visibility: extern "C" fn(&mut Gpi<'_>, &mut Option<RegionHandle>) -> i32 =
+        unsafe { core::mem::transmute(entry(526, b"ENGGETVISRGN")?) };
+    let set_visibility: extern "C" fn(&Gpi<'_>, Option<&RegionHandle>) =
+        unsafe { core::mem::transmute(entry(530, b"ENGSETVISRGN")?) };
+    let set_state: extern "C" fn(&Gpi<'_>) = unsafe { core::mem::transmute(entry(538, b"ENGSETDCSTATE")?) };
+    let pattern: extern "C" fn(&mut Gpi<'_>, &Rect, u8) -> i32 =
+        unsafe { core::mem::transmute(entry(540, b"ENGPATBLT")?) };
+    let bounds: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &mut Rect) -> i32 =
+        unsafe { core::mem::transmute(entry(515, b"ENGGETRGNBOX")?) };
+
+    run_engine_probe(move || {
+        with_window_raster(open, hwnd, |ps| {
+            let mut first = Box::write(Box::new_uninit(), None);
+            let mut second = Box::write(Box::new_uninit(), None);
+            let (kind, expected) = ps.query_device_clip_box().map_err(|_| line!())?;
+            if visibility(ps, &mut first) != 1 || visibility(ps, &mut first) != 0 { return Err(line!()); }
+            let first = first.as_ref().as_ref().ok_or(line!())?;
+            let mut out = Rect::default();
+            if bounds(ps, first, &mut out) != kind as i32 || out != expected { return Err(line!()); }
+            set_visibility(ps, None);
+            if visibility(ps, &mut second) != 1 { return Err(line!()); }
+            let second = second.as_ref().as_ref().ok_or(line!())?;
+            if bounds(ps, second, &mut out) != kind as i32 || out != expected { return Err(line!()); }
+            ps.destroy_region(first).and_then(|()| ps.destroy_region(second)).map_err(|_| line!())
+        })?;
+
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let driver = EngineString { bytes: b"DISPLAY" };
+        let mut screen_request = DeviceOpen { pixels: None, size: Point::default(), colors: &colors };
+        let mut screen_storage = paint_storage();
+        let screen_dc = NativeDc::default();
+        let mut screen = NativeDevice::unopened(&screen_dc, &mut screen_storage).map_err(|_| line!())?;
+        if !create(&mut screen, &EngineString { bytes: b"unknown" }, None, &mut screen_request).is_null() {
+            return Err(line!());
+        }
+        let screen_handle = create(&mut screen, &driver, None, &mut screen_request);
+        let screen_ps = screen.presentation().ok_or(line!())?;
+        let mut display_visible = Box::write(Box::new_uninit(), None);
+        if screen_handle.is_null() || screen_ps.native_device_handle() != screen_handle
+            || visibility(screen_ps, &mut display_visible) != 0 || display_visible.is_some()
+        {
+            return Err(line!());
+        }
+        let point = Point::new(screen_ps.width() - 2, screen_ps.height() - 2);
+        let patch = Rect::new(point.x, point.y, point.x + 1, point.y + 1);
+        let mut other_request = DeviceOpen { pixels: None, size: Point::default(), colors: &colors };
+        let mut other_storage = paint_storage();
+        let other_dc = NativeDc::default();
+        let mut other = NativeDevice::unopened(&other_dc, &mut other_storage).map_err(|_| line!())?;
+        let other_handle = create(&mut other, &driver, None, &mut other_request);
+        let other_ps = other.presentation().ok_or(line!())?;
+        if other_handle.is_null() || other_handle == screen_handle {
+            return Err(line!());
+        }
+        let before = screen_ps.pel_at(point).map_err(|_| line!())?;
+        if pattern(screen_ps, &patch, 0x55) != 1 || other_ps.pel_at(point).map_err(|_| line!())? == before
+            || pattern(other_ps, &patch, 0x55) != 1 || screen_ps.pel_at(point) != Ok(before)
+            || delete(&mut other, other_handle, &mut None) != 1 || other_dc.is_open()
+        {
+            return Err(line!());
+        }
+
+        let mut pels = [0; 32 * 16];
+        let mut bitmap_bytes = [0; 4 * 16];
+        let mut bitmap_colors = [Rgb::BLACK; 2];
+        let mut memory_request = DeviceOpen { pixels: Some(&mut pels), size: Point::new(32, 16), colors: &colors };
+        let mut memory_storage = paint_storage();
+        let memory_dc = NativeDc::default();
+        let closed = NativeDc::default();
+        let mut memory = NativeDevice::unopened(&memory_dc, &mut memory_storage).map_err(|_| line!())?;
+        if !create(&mut memory, &driver, Some(&closed), &mut memory_request).is_null()
+            || memory_request.pixels.is_none()
+        {
+            return Err(line!());
+        }
+        let memory_handle = create(&mut memory, &driver, Some(&screen_dc), &mut memory_request);
+        let memory_ps = memory.presentation().ok_or(line!())?;
+        if memory_handle.is_null() || memory_ps.native_device_handle() != memory_handle
+            || memory_handle == screen_handle || visibility(memory_ps, &mut display_visible) != 0
+        {
+            return Err(line!());
+        }
+        let format = BitmapInfo { width: 32, height: 16, bits: 1 };
+        let mut slot = Some(memory_ps.create_bitmap(format, None, &mut bitmap_bytes, &mut bitmap_colors).map_err(|_| line!())?);
+        memory_ps.set_bitmap(&mut slot).map_err(|_| line!())?;
+        memory_ps.set_position(Point::new(3, 5)).map_err(|_| line!())?;
+        set_state(memory_ps);
+        if memory_ps.position() != Point::new(3, 5)
+            || pattern(memory_ps, &Rect::new(0, 0, 32, 1), 0xff) != 1
+            || delete(&mut memory, screen_handle, &mut slot) != 0
+            || delete(&mut memory, memory_handle, &mut slot) != 1 || memory_dc.is_open()
+            || slot.as_ref().is_none_or(|bitmap| bitmap.info() != format || bitmap.raster().0[..4] != [0xff; 4])
+            || delete(&mut memory, memory_handle, &mut slot) != 0
+            || delete(&mut screen, screen_handle, &mut None) != 1 || screen_dc.is_open()
+        {
+            return Err(line!());
+        }
+        let reopened = create(&mut screen, &driver, None, &mut screen_request);
+        if reopened != screen_handle || delete(&mut screen, reopened, &mut None) != 1 {
+            return Err(line!());
+        }
+        Ok(())
     })
 }
 
