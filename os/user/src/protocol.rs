@@ -204,6 +204,7 @@ pub(crate) const TCSETWINSIZE: u32 = 110;
 pub(crate) const CTERMID: u32 = 111;
 pub(crate) const TTYNAME: u32 = 112;
 pub(crate) const PUBLISH_FILE_MAPPING: u32 = 113;
+pub(crate) const PUBLISH_PINNED_FILE_MAPPING: u32 = PUBLISH_FILE_MAPPING | (1 << 16);
 pub(crate) const MAP_SHARED_FILE: u32 = 114;
 pub(crate) const MSYNC: u32 = 115;
 // Signed 64-bit offset and length in a caller read buffer.
@@ -300,6 +301,7 @@ pub(crate) const SYSLOG_WRITE: u32 = 175;
 // The POSIX service owns pinned descriptions until explicitly released,
 // or until the process exits or executes a new image.
 pub(crate) const IO_PIN: u32 = 176;
+pub(crate) const IO_PIN_FOR_MAPPING: u32 = 1;
 pub(crate) const IO_UNPIN: u32 = 177;
 pub(crate) const IO_PIN_READ: u32 = 178;
 pub(crate) const IO_PIN_WRITE: u32 = 179;

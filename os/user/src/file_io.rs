@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use dcpu32_os_abi::{CALL_READ_VECTOR, CALL_WRITE_VECTOR};
 
 use crate::{
-    protocol::{IO_DESCRIPTION, IO_PIN, IO_PIN_READ, IO_PIN_SYNC, IO_PIN_WRITE, IO_UNPIN},
+    protocol::{IO_DESCRIPTION, IO_PIN, IO_PIN_FOR_MAPPING, IO_PIN_READ, IO_PIN_SYNC, IO_PIN_WRITE, IO_UNPIN},
     transport::call_words,
     uio::{call_vector_at, IoVec},
     EINVAL,
@@ -14,13 +14,25 @@ use crate::{
 /// after the original descriptor is closed and is scoped to the current process.
 pub struct FileIoPin {
     key: u32,
-    pub(crate) description: u32,
 }
 
 impl FileIoPin {
     pub fn from_fd(fd: i32) -> Result<Self, u32> {
+        Self::from_fd_with_description(fd).map(|(pin, _)| pin)
+    }
+
+    pub(crate) fn from_fd_with_description(fd: i32) -> Result<(Self, u32), u32> {
         call_words([IO_PIN, fd as u32, 0, 0])
-            .map(|words| Self { key: words[1], description: words[2] })
+            .map(|words| (Self { key: words[1] }, words[2]))
+    }
+
+    pub(crate) fn for_mapping(fd: i32) -> Result<(Self, u64), u32> {
+        let [_, key, low, high] = call_words([IO_PIN, fd as u32, IO_PIN_FOR_MAPPING, 0])?;
+        Ok((Self { key }, u64::from(low) | u64::from(high) << 32))
+    }
+
+    pub(crate) fn key(&self) -> u32 {
+        self.key
     }
 
     pub(crate) fn description_of(fd: i32) -> Result<u32, u32> {

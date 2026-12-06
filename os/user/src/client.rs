@@ -145,17 +145,8 @@ pub fn pread(fd: i32, bytes: &mut [u8], offset: i64) -> Result<usize, u32> {
 /// The destination must be writable for len bytes and may be uninitialized.
 #[cfg(target_arch = "dcpu32")]
 pub(crate) unsafe fn pread_into(fd: i32, buffer: *mut u8, len: usize, offset: i64) -> Result<usize, u32> {
-    crate::pthread::cancellation::pthread_testcancel();
-    unsafe { pread_uncancellable_into(fd, buffer, len, offset) }
-}
-
-/// The destination must be writable for len bytes and may be uninitialized.
-#[cfg(target_arch = "dcpu32")]
-pub(crate) unsafe fn pread_uncancellable_into(
-    fd: i32, buffer: *mut u8, len: usize, offset: i64,
-) -> Result<usize, u32> {
     let vector = crate::uio::IoVec { iov_base: buffer.cast(), iov_len: len };
-    unsafe { crate::uio::positioned_transfer(fd, &vector, 1, offset, false) }
+    unsafe { crate::uio::positioned_raw(fd, &vector, 1, offset, false) }
 }
 
 /// Write at an absolute offset without changing the open description's cursor.

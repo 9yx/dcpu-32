@@ -140,8 +140,8 @@ fn submit_locked(
     state: &mut State, slot: usize, key: usize, fd: i32, operation: Operation,
     notification: Option<Notification>, group: Option<usize>,
 ) -> Result<(), u32> {
-    let file = FileIoPin::from_fd(fd)?;
-    let target = Target { fd, description: file.description };
+    let (file, description) = FileIoPin::from_fd_with_description(fd)?;
+    let target = Target { fd, description };
     if !state.worker {
         // A library worker inherits the blocked signal mask.
         unsafe { pthread::create(run, core::ptr::null_mut(), true) }?;

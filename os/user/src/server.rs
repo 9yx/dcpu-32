@@ -949,11 +949,21 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 Err(errno) => [errno, 0, 0, 0],
             });
         }
-        if matches!(request[0], PUBLISH_FILE_MAPPING | MAP_SHARED_FILE) {
-            let result = if request[0] == MAP_SHARED_FILE {
-                self.map_shared_file(slot, caller, request[1], request[3] as usize)
-            } else {
-                self.publish_file_mapping(slot, caller, request[1], request[3] as usize)
+        if [IO_PIN, IO_PIN_FOR_MAPPING, 0] == [request[0], request[2], request[3]] {
+            return Some(match self.pin_mapping_file(slot, request[1]) {
+                Ok((key, length)) => [0, key, length as u32, (length >> 32) as u32],
+                Err(errno) => [errno, 0, 0, 0],
+            });
+        }
+        if matches!(request[0], PUBLISH_FILE_MAPPING | PUBLISH_PINNED_FILE_MAPPING | MAP_SHARED_FILE) {
+            let result = match request[0] {
+                MAP_SHARED_FILE => self.map_shared_file(slot, caller, request[1], request[3] as usize),
+                PUBLISH_PINNED_FILE_MAPPING => self.publish_file_mapping(
+                    slot, caller, FileTarget::Pinned(request[1]), request[3] as usize,
+                ),
+                _ => self.publish_file_mapping(
+                    slot, caller, FileTarget::Descriptor(request[1]), request[3] as usize,
+                ),
             };
             return Some(match result {
                 Ok(address) => [0, address, 0, 0],
@@ -4262,6 +4272,58 @@ fn read_reply(count: u32, bytes: [u8; INLINE]) -> Message {
 mod tests {
     use super::*;
     use crate::EMFILE;
+
+    #[test]
+    fn private_file_mapping_keeps_its_open_file_after_descriptor_replacement() {
+        use dcpu32_os_abi::vm::{PreparedMapping, PAGE_SIZE, PROT_READ, START};
+
+        let mut ram = [0; 2 * crate::tmpfs::FILE_BYTES];
+        let mut scratch = [0; 16];
+        let mut server = Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+            .with_tmpfs(&mut ram)
+            .with_vector_offset(|_, _| Ok(0))
+            .with_buffer_copy(|_, bytes| {
+                assert_eq!(bytes, b"A");
+                Ok(())
+            })
+            .with_input_copy(|_, bytes| {
+                bytes.copy_from_slice(&PreparedMapping {
+                    address: START, length: PAGE_SIZE, protection: PROT_READ,
+                    copied: 1, destination: 0, offset: 0,
+                }.to_bytes());
+                Ok(())
+            })
+            .with_mapping_publish(|_, _, lease| {
+                assert_eq!(lease, 1);
+                Ok(START)
+            });
+        let call = |server: &mut Server<'_, NoDisk>, request| {
+            server.dispatch(1, request, |_| unreachable!(), |_| unreachable!())
+        };
+        let open = |server: &mut Server<'_, NoDisk>, name, data: u8| {
+            assert_eq!(call(server, [OPEN_BEGIN | 6 << 16, O_CREAT | O_RDWR, 0o600, 0]), [0; 4]);
+            let path = u32::from_le_bytes([b'/', name, 0, 0]);
+            let [status, fd, ..] = call(server, [OPEN_CHUNK | 6 << 16, 0, u32::from_le_bytes(*b"/tmp"), path]);
+            assert_eq!(status, 0);
+            assert_eq!(call(server, [WRITE | 1 << 16, fd, u32::from(data), 0]), [0, 1, 0, 0]);
+            fd
+        };
+        let original = open(&mut server, b'a', b'A');
+        let original_pin = server.files.tmp_pins();
+        assert_ne!(original_pin, 0);
+        let replacement = open(&mut server, b'b', b'B');
+
+        let [status, key, low, high] = call(&mut server, [IO_PIN, original, IO_PIN_FOR_MAPPING, 0]);
+        assert_eq!([status, low, high], [0, 1, 0]);
+        assert_eq!(call(&mut server, [DUP2, replacement, original, 0]), [0, original, 0, 0]);
+        assert_eq!(call(&mut server, [IO_PIN_READ, key, 0, 1]), [0, 1, 0, 0]);
+        assert_eq!(call(&mut server, [PUBLISH_PINNED_FILE_MAPPING, key, 0, PreparedMapping::BYTES as u32]),
+                   [0, START, 0, 0]);
+        assert_eq!(call(&mut server, [IO_UNPIN, key, 0, 0]), [0; 4]);
+        assert_eq!(server.files.tmp_pins() & original_pin, original_pin);
+        server.release_file_mappings(1);
+        assert_eq!(server.files.tmp_pins() & original_pin, 0);
+    }
 
     #[test]
     fn bind_aliases_and_old_root_resolve_in_the_selected_namespace() {

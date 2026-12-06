@@ -7,10 +7,10 @@ use dcpu32_os_abi::vm::{
 use crate::{
     archive::BlockDevice, descriptors::{FileDescription, OpenFile, OpenFiles}, filesystem::{FileSystem, Node},
     stat::{S_IFMT, S_IFREG, Stat},
-    EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDWR, O_RSYNC, O_SYNC,
+    EACCES, EINVAL, EIO, ENODEV, ENOMEM, ENOTSUP, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR, O_RSYNC, O_SYNC,
 };
 
-use super::Server;
+use super::{FileTarget, Server};
 
 pub(super) type Publish = fn(u32, PreparedMapping, u32) -> Result<u32, u32>;
 pub(super) type MapShared = fn(
@@ -172,8 +172,8 @@ impl<D: BlockDevice> Server<'_, D> {
         Ok(())
     }
 
-    fn mapping_file(&mut self, slot: usize, fd: u32) -> Result<(usize, Stat), u32> {
-        let OpenFile::Filesystem(index) = self.processes[slot].descriptors.get(fd)? else {
+    fn mapping_file(&mut self, slot: usize, target: FileTarget) -> Result<(usize, Stat), u32> {
+        let OpenFile::Filesystem(index) = target.resolve(&self.processes[slot].descriptors)? else {
             return Err(ENODEV);
         };
         let description = *self.files.file_ref(index);
@@ -187,13 +187,23 @@ impl<D: BlockDevice> Server<'_, D> {
         Ok((index, stat))
     }
 
+    pub(super) fn pin_mapping_file(&mut self, slot: usize, fd: u32) -> Result<(u32, u64), u32> {
+        let flags = self.processes[slot].descriptors.fcntl(fd, F_GETFL, 0, &mut self.files)?;
+        if !matches!(flags & O_ACCMODE, O_RDONLY | O_RDWR) {
+            return Err(EACCES);
+        }
+        let (index, stat) = self.mapping_file(slot, FileTarget::Descriptor(fd))?;
+        let key = self.processes[slot].descriptors.pin_io(OpenFile::Filesystem(index), &mut self.files)?;
+        Ok((key, stat.st_size.max(0) as u64))
+    }
+
     pub(super) fn publish_file_mapping(
-        &mut self, slot: usize, caller: u32, fd: u32, size: usize,
+        &mut self, slot: usize, caller: u32, target: FileTarget, size: usize,
     ) -> Result<u32, u32> {
         if size != PreparedMapping::BYTES && size != 20 {
             return Err(EINVAL);
         }
-        let (index, stat) = self.mapping_file(slot, fd)?;
+        let (index, stat) = self.mapping_file(slot, target)?;
         let mut bytes = [0; PreparedMapping::BYTES];
         (self.copy_input)(caller, &mut bytes[..size])?;
         let mapping = PreparedMapping::from_bytes(bytes);
@@ -242,7 +252,7 @@ impl<D: BlockDevice> Server<'_, D> {
         {
             return Err(EACCES);
         }
-        let (index, stat) = self.mapping_file(slot, fd)?;
+        let (index, stat) = self.mapping_file(slot, FileTarget::Descriptor(fd))?;
         if self.rings.contains(OpenFile::Filesystem(index)) {
             if request.length > PAGE_SIZE {return Err(EINVAL)}
             request.offset=match request.offset {crate::io_uring::SQ_RING | crate::io_uring::CQ_RING => 0, crate::io_uring::SQES => u64::from(PAGE_SIZE), _=>return Err(EINVAL)};

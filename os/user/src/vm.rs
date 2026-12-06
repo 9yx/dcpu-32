@@ -11,10 +11,7 @@ use dcpu32_os_abi::vm::{
     SHARED_LEASES_CALLER, UNMAP,
 };
 
-use crate::{
-    stat::{S_IFMT, S_IFREG},
-    EACCES, EAGAIN, EINVAL, ENODEV, ENOMEM, EOVERFLOW, F_GETFL, O_ACCMODE, O_RDONLY, O_RDWR,
-};
+use crate::{file_io::FileIoPin, protocol::{IO_PIN_READ, PUBLISH_PINNED_FILE_MAPPING}, EACCES, EAGAIN, EINVAL, ENOMEM, EOVERFLOW};
 
 pub const MAP_ANON: u32 = MAP_ANONYMOUS;
 
@@ -73,24 +70,20 @@ unsafe fn map_file(
         return crate::transport::call_read_buffer(crate::protocol::MAP_SHARED_FILE, fd as u32, &request.to_bytes())
             .map(|address| address as *mut u8);
     }
-    let access = crate::fcntl(fd, F_GETFL, 0)? as u32 & O_ACCMODE;
-    if !matches!(access, O_RDONLY | O_RDWR) {
-        return Err(EACCES);
-    }
-    let info = crate::fstat(fd)?;
-    if info.st_mode & S_IFMT != S_IFREG {
-        return Err(ENODEV);
-    }
+    let (file, file_length) = FileIoPin::for_mapping(fd)?;
     offset.checked_add(length as i64).ok_or(EOVERFLOW)?;
     let mask = PAGE_SIZE as usize - 1;
     let rounded = length.checked_add(mask).ok_or(ENOMEM)? & !mask;
-    let readable = (info.st_size.saturating_sub(offset).max(0) as u64).min(rounded as u64) as usize;
+    let readable = file_length.saturating_sub(offset as u64).min(rounded as u64) as usize;
     let staging = invoke(MAP, address, [length as u32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0])? as *mut u8;
     let result = (|| {
         let mut copied = 0;
         while copied < readable {
             let count = unsafe {
-                crate::client::pread_uncancellable_into(fd, staging.add(copied), readable - copied, offset + copied as i64)
+                file.transfer(
+                    staging.add(copied).cast(), readable - copied, offset + copied as i64,
+                    dcpu32_os_abi::CALL_WRITE_VECTOR, IO_PIN_READ,
+                )
             }?;
             if count == 0 {
                 break;
@@ -101,7 +94,7 @@ unsafe fn map_file(
             address: staging as u32, length: length as u32, protection, offset: offset as u64, copied: copied as u32,
             destination: if fixed { address as u32 } else { 0 },
         };
-        crate::transport::call_read_buffer(crate::protocol::PUBLISH_FILE_MAPPING, fd as u32, &mapping.to_bytes())
+        crate::transport::call_read_buffer(PUBLISH_PINNED_FILE_MAPPING, file.key(), &mapping.to_bytes())
             .map(|address| address as *mut u8)
     })();
     if result.is_err() {
