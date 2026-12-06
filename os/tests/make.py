@@ -1238,6 +1238,67 @@ $ exit 0
 console: stopped
 """
 
+# Keep the malformed reference's checksum valid so validation must inspect the weave.
+sccs_val_history = sccs_history(b"validated")
+sccs_val_payload = sccs_val_history[8:].replace(b"\x01f e 0\n", b"\x01f e 0\n\x01f m fixture\n\x01f t text\n")
+sccs_val_history = b"\x01h%05d\n" % (sum(sccs_val_payload) & 0xFFFF) + sccs_val_payload
+sccs_val_bad_sum = b"\x01h00000\n" + sccs_val_payload
+sccs_val_bad_weave = sccs_val_payload.replace(b"\x01I 2\n", b"\x01I 9\n")
+sccs_val_bad_weave = b"\x01h%05d\n" % (sum(sccs_val_bad_weave) & 0xFFFF) + sccs_val_bad_weave
+# GNU CSSC rmdel leaves the serial in the table with type R.
+sccs_val_removed = (
+    b"\x01s 00001/00001/00000\n\x01d R 1.2 26/01/01 00:01:00 test 2 1\n\x01c removed\n\x01e\n"
+    b"\x01s 00001/00000/00000\n\x01d D 1.1 26/01/01 00:00:00 test 1 0\n\x01c initial\n\x01e\n"
+    b"\x01u\n\x01U\n\x01f e 0\n\x01t\n\x01T\n\x01I 1\ninitial\n\x01E 1\n"
+)
+sccs_val_removed = b"\x01h%05d\n" % (sum(sccs_val_removed) & 0xFFFF) + sccs_val_removed
+sccs_val_script = br"""set -e
+cd /tmp
+/bin/sccs val -r1.2 -m fixture -y text /s.val
+/bin/sccs val -r1.5 /s.selection
+/bin/sccs val /s.binary
+/bin/sccs admin -h /s.val /s.selection /s.binary
+status=0
+/bin/sccs val -s -r1 /s.val || status=$?
+test "$status" -eq 8
+status=0
+/bin/sccs val -s -r 1.2 /s.removed || status=$?
+test "$status" -eq 4
+status=0
+/bin/sccs val -s -r 4.1 -y binary -m other /s.val /s.absent /s.bad-sum /s.bad-weave /s.plain || status=$?
+test "$status" -eq 55
+status=0
+/bin/sccs val -s /s.unterminated || status=$?
+test "$status" -eq 32
+status=0
+/bin/sccs val || status=$?
+test "$status" -eq 128
+status=0
+/bin/sccs val -ss /s.val || status=$?
+test "$status" -eq 64
+status=0
+/bin/printf '%s\n' '-r 1.1 /s.val' '-m other /s.val' '-s /s.absent' '/s.bad-sum' | /bin/sccs val - > val-report || status=$?
+test "$status" -eq 49
+/bin/cmp val-report /expected-val-report
+if /bin/sccs admin -h /s.bad-sum 2>/dev/null; then exit 75; fi
+if /bin/sccs admin -h /s.bad-weave 2>/dev/null; then exit 76; fi
+/bin/cp /s.bad-sum s.repair
+/bin/sccs admin -z s.repair
+/bin/cmp s.repair /s.val
+/bin/printf '%s\n' 's.repair' | /bin/sccs admin -h -
+/bin/cp /s.bad-weave s.refuse
+if /bin/sccs admin -z s.refuse 2>/dev/null; then exit 77; fi
+/bin/cmp s.refuse /s.bad-weave
+test ! -e z.refuse
+echo sccs-val-ok
+"""
+sccs_val_report = b"-m other /s.val\n\n /s.val: module name mismatch\n/s.bad-sum\n\n /s.bad-sum: corrupted SCCS file\n"
+sccs_val_expected = b"""$ /bin/sh /sccs-val-checks
+sccs-val-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1272,6 +1333,10 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-val-checks", sccs_val_script), ("expected-val-report", sccs_val_report),
+            ("s.val", sccs_val_history), ("s.bad-sum", sccs_val_bad_sum), ("s.bad-weave", sccs_val_bad_weave),
+            ("s.selection", sccs_selection_history),
+            ("s.plain", b"not an SCCS file\n"), ("s.removed", sccs_val_removed),
             ("sccs-mr-checks", sccs_mr_script), ("bin/check-mr", sccs_mr_validator),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
@@ -1333,6 +1398,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-val-checks\nexit 0\n", sccs_val_expected),
         (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))

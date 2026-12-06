@@ -181,7 +181,7 @@ fn cancel(path: &[u8], author: &[u8], requested: Option<&[u8]>, keep: bool) -> R
     })
 }
 
-fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Result<(), Error>) -> i32 {
+pub(super) fn visit(paths: &[&[u8]], mut action: impl FnMut(&[u8], bool) -> Result<(), Error>) -> i32 {
     let mut failed = false;
     let mut invoke = |path: &[u8], heading: bool| {
         if let Err(message) = action(path, heading) {

@@ -19,6 +19,8 @@ mod delta;
 mod edit;
 #[path = "sccs/pending.rs"]
 mod pending;
+#[path = "sccs/val.rs"]
+mod val;
 #[path = "sccs/mr.rs"]
 mod mr;
 #[path = "sccs/history.rs"]
@@ -58,8 +60,9 @@ fn run(start: &Startup<'_>) -> i32 {
         Some(b"delta") => delta::run(start, args),
         Some(b"sact") => pending::sact(args),
         Some(b"unget") => pending::unget(args),
+        Some(b"val") => val::run(args),
         _ => {
-            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|sact|unget} ...");
+            diagnostic(NAME, b"", b"usage: sccs {admin|delta|get|sact|unget|val} ...");
             2
         }
     }

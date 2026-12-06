@@ -298,11 +298,12 @@ pub(super) fn decode<'a>(
     decode_revision(archive, selection, module, keywords, edit, None)
 }
 
-fn decode_revision<'a>(
-    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
-    edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
-) -> Result<Revision<'a>, DecodeError> {
-    let mut lines = archive.split_inclusive(|&byte| byte == b'\n');
+type Lines<'a> = core::slice::SplitInclusive<'a, u8, fn(&u8) -> bool>;
+
+fn newline(byte: &u8) -> bool { *byte == b'\n' }
+
+fn read_deltas(archive: &[u8]) -> Result<(Lines<'_>, BTreeMap<u32, Delta<'_>>), DecodeError> {
+    let mut lines = archive.split_inclusive(newline as fn(&u8) -> bool);
     let header = lines.next().ok_or(FORMAT)?;
     let checksum = header.strip_prefix(b"\x01h").and_then(|line| line.strip_suffix(b"\n")).ok_or(FORMAT)?;
     if checksum.starts_with(b"V") { return Err(b"unsupported SCCS history version"); }
@@ -315,7 +316,12 @@ fn decode_revision<'a>(
     loop {
         let line = lines.next().ok_or(FORMAT)?;
         if control(line, b'u') == Some(b"") { break; }
-        control(line, b's').ok_or(FORMAT)?;
+        let stats = control(line, b's').ok_or(FORMAT)?;
+        let mut counts = stats.split(|&byte| byte == b'/');
+        for _ in 0..3 {
+            if number(counts.next().ok_or(FORMAT)?)? > 99_999 { return Err(FORMAT); }
+        }
+        if counts.next().is_some() { return Err(FORMAT); }
         let mut fields = words(control(lines.next().ok_or(FORMAT)?, b'd').ok_or(FORMAT)?);
         let removed = match fields.next() {
             Some(b"D") => false,
@@ -348,6 +354,24 @@ fn decode_revision<'a>(
         if deltas.insert(serial, delta).is_some() { return Err(FORMAT); }
     }
 
+    Ok((lines, deltas))
+}
+
+struct Header<'a> {
+    module: Option<&'a [u8]>,
+    kind: &'a [u8],
+    validator: Option<&'a [u8]>,
+    custom: &'a [u8],
+    default_sid: Option<&'a [u8]>,
+    encoded: bool,
+    branches: bool,
+    joint: bool,
+    floor: u32,
+    ceiling: u32,
+    locks: &'a [u8],
+}
+
+fn read_header<'a>(lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Header<'a>, DecodeError> {
     let mut restricted = false;
     let mut authorized = false;
     loop {
@@ -366,7 +390,7 @@ fn decode_revision<'a>(
     }
     if restricted && !authorized { return Err(b"user is not authorized to edit SCCS history"); }
     let mut default_sid = None;
-    let mut module = module;
+    let mut module = None;
     let mut kind = b"".as_slice();
     let mut validator = None;
     let mut custom = b"".as_slice();
@@ -383,7 +407,7 @@ fn decode_revision<'a>(
         let value = flag.get(1..).ok_or(FORMAT)?.trim_ascii();
         match flag.first() {
             Some(b'd') => default_sid = Some(value),
-            Some(b'm') => module = value,
+            Some(b'm') => module = Some(value),
             Some(b't') => kind = value,
             Some(b'q') => custom = value,
             Some(b'b') => branches = true,
@@ -401,6 +425,100 @@ fn decode_revision<'a>(
         }
     }
     if !lines.by_ref().any(|line| control(line, b'T') == Some(b"")) { return Err(FORMAT); }
+
+    Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks })
+}
+
+fn walk_weave(
+    lines: Lines<'_>, deltas: &BTreeMap<u32, Delta<'_>>, applied: &BTreeSet<u32>,
+    mut data: impl FnMut(&[u8], bool) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    let mut open = BTreeMap::new();
+    let mut visible = false;
+    for line in lines {
+        if !line.ends_with(b"\n") { return Err(FORMAT); }
+        if line.starts_with(b"\x01") {
+            let code = *line.get(1).ok_or(FORMAT)?;
+            let sequence = number(control(line, code).ok_or(FORMAT)?)?;
+            let applied = applied.contains(&sequence);
+            match code {
+                b'I' | b'D' if deltas.contains_key(&sequence) => {
+                    let disposition = if code == b'I' { Some(applied) } else { applied.then_some(false) };
+                    if open.insert(sequence, disposition).is_some() { return Err(FORMAT); }
+                }
+                b'E' => { open.remove(&sequence).ok_or(FORMAT)?; }
+                _ => return Err(FORMAT),
+            }
+            // Controls may overlap. The most recent applicable marker determines visibility.
+            visible = open.values().rev().find_map(|&disposition| disposition).unwrap_or(false);
+        } else {
+            if open.is_empty() { return Err(FORMAT); }
+            data(line, visible)?;
+        }
+    }
+    if !open.is_empty() { return Err(FORMAT); }
+    Ok(())
+}
+
+pub(super) struct Inspection<'a> {
+    pub module: Option<&'a [u8]>,
+    pub kind: &'a [u8],
+    revisions: BTreeSet<Sid>,
+}
+
+impl Inspection<'_> {
+    pub(super) fn contains(&self, revision: &[u8]) -> bool {
+        sid(revision).is_ok_and(|(id, _)| self.revisions.contains(&id))
+    }
+}
+
+pub(super) fn inspect(archive: &[u8]) -> Result<Inspection<'_>, DecodeError> {
+    let (mut lines, deltas) = read_deltas(archive)?;
+    let header = read_header(&mut lines, None)?;
+    let mut revisions = BTreeSet::new();
+    for delta in deltas.values() {
+        let missing = |serial: &u32| !deltas.contains_key(serial);
+        if (delta.predecessor != 0 && missing(&delta.predecessor))
+            || delta.include.iter().chain(&delta.exclude).chain(&delta.ignore).any(missing)
+            || (!delta.removed && !revisions.insert(delta.sid))
+        {
+            return Err(FORMAT);
+        }
+    }
+    if deltas.is_empty() || lines.clone().next().is_none() { return Err(FORMAT); }
+    if let Some(default) = header.default_sid { sid(default)?; }
+    let mut terminator = false;
+    walk_weave(lines, &deltas, &BTreeSet::new(), |line, _| {
+        let data = &line[..line.len() - 1];
+        if data.contains(&0) { return Err(FORMAT); }
+        if header.encoded {
+            terminator |= decode_historical(data, &mut [0; 45]).ok_or(FORMAT)? == 0;
+        }
+        Ok(())
+    })?;
+    if header.encoded && !terminator { return Err(FORMAT); }
+    Ok(Inspection { module: header.module, kind: header.kind, revisions })
+}
+
+pub(super) fn repair_checksum(archive: &mut [u8]) -> Result<(), DecodeError> {
+    let header = archive.get(..8).ok_or(FORMAT)?;
+    if !header.starts_with(b"\x01h") || header[7] != b'\n'
+        || !header[2..7].iter().all(u8::is_ascii_digit)
+    {
+        return Err(FORMAT);
+    }
+    seal(archive);
+    inspect(archive)?;
+    Ok(())
+}
+
+fn decode_revision<'a>(
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
+    edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
+) -> Result<Revision<'a>, DecodeError> {
+    let (mut lines, deltas) = read_deltas(archive)?;
+    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks } =
+        read_header(&mut lines, edit)?;
 
     let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
     let new_release = if edit.is_some() && count == 1
@@ -448,40 +566,22 @@ fn decode_revision<'a>(
         None
     };
 
-    let mut open = BTreeMap::new();
-    let mut visible = false;
     let mut raw = Vec::new();
-    for line in lines {
-        if line.starts_with(b"\x01") {
-            let code = *line.get(1).ok_or(FORMAT)?;
-            let sequence = number(control(line, code).ok_or(FORMAT)?)?;
-            let applied = applied.contains(&sequence);
-            match code {
-                b'I' | b'D' if deltas.contains_key(&sequence) => {
-                    let disposition = if code == b'I' { Some(applied) } else { applied.then_some(false) };
-                    if open.insert(sequence, disposition).is_some() { return Err(FORMAT); }
-                }
-                b'E' => { open.remove(&sequence).ok_or(FORMAT)?; }
-                _ => return Err(FORMAT),
-            }
-            // Controls may overlap. The most recent applicable marker determines visibility.
-            visible = open.values().rev().find_map(|&disposition| disposition).unwrap_or(false);
-        } else if visible {
+    walk_weave(lines, &deltas, &applied, |line, visible| {
+        if visible {
             if let Some(trace) = &mut trace {
                 let offset = line_offset(archive, line);
                 trace.lines.push(offset..offset + line.len());
             }
             raw.extend_from_slice(line);
-        } else if open.is_empty() {
-            return Err(FORMAT);
         }
-    }
-    if !open.is_empty() { return Err(FORMAT); }
+        Ok(())
+    })?;
 
     let text = if encoded {
         decode_binary(&raw)?
     } else if keywords {
-        expand_keywords(&raw, delta.name, module, kind, custom)
+        expand_keywords(&raw, delta.name, named_module.unwrap_or(module), kind, custom)
     } else {
         raw
     };

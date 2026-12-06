@@ -3,7 +3,7 @@ use alloc::{format, vec::Vec};
 
 use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 
-use super::{edit, history::{initial_history, InitialDelta, MrPolicy}, history_path, mr, paths, publish_file, read_file, Error, NAME};
+use super::{edit, history::{self, initial_history, InitialDelta, MrPolicy}, history_path, mr, paths, pending, publish_file, read_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -21,6 +21,14 @@ struct Options<'a> {
 
 pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut args = args.peekable();
+    if let Some(mode) = args.next_if(|arg| matches!(*arg, b"-h" | b"-z")) {
+        let literal = args.next_if_eq(&b"--".as_slice()).is_some();
+        let paths: Vec<_> = args.collect();
+        if paths.is_empty() || (!literal && paths.iter().any(|arg| arg.starts_with(b"-") && *arg != b"-")) {
+            return usage();
+        }
+        return pending::visit(&paths, |path, _| validate(path, mode == b"-z"));
+    }
     let mut options = Options::default();
     while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
         if option == b"--" { break; }
@@ -86,8 +94,23 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-f flag] [-m list] [-tdescription] [-ycomment] history...");
+    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-f flag] [-m list] [-tdescription] [-ycomment] history... | sccs admin {-h|-z} history...");
     2
+}
+
+fn validate(path: &[u8], repair: bool) -> Result<(), Error> {
+    let (path, _, _) = paths(path)?;
+    if repair {
+        edit::locked(&path, || {
+            let (original, mut archive) = snapshot(&path)?;
+            history::repair_checksum(&mut archive)?;
+            publish_file(&path, &archive, Some(original), original.st_mode & 0o777)
+        })
+    } else {
+        let (_, archive) = snapshot(&path)?;
+        history::inspect(&archive)?;
+        Ok(())
+    }
 }
 
 fn release(bytes: &[u8]) -> Option<u32> {
