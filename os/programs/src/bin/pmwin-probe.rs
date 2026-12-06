@@ -1005,7 +1005,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
     check_frame_class(&entry, test, &mut thread, hab)?;
     check_frame_format(&entry, test, &mut thread)?;
-    check_standard_window(&entry, &mut thread)?;
+    check_standard_window(&entry, test, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
 
@@ -1345,7 +1345,7 @@ fn check_frame_control_factory(
 
 #[inline(never)]
 fn check_standard_window(
-    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hab: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::{CreateStdWindow, FID_CLIENT, FID_SYSMENU};
     let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
@@ -1392,6 +1392,7 @@ fn check_standard_window(
     }
     check_frame_update(entry, thread, frame, client, horizontal)?;
     check_frame_layout_messages(entry, thread, frame, client)?;
+    check_flash_window(entry, api, thread, hab, frame, title)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1404,6 +1405,87 @@ fn check_standard_window(
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
         return Err(line!());
     }
+    Ok(())
+}
+
+extern "C" fn flash_probe_proc(
+    _: &mut Thread<'_>, _: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    use dcpu32_win_user::pmwin::WM_FLASHWINDOW;
+    if message == WM_FLASHWINDOW && second == 0 { 0x40 + first } else { 0 }
+}
+
+#[inline(never)]
+fn check_flash_window(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, frame: u32, title: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::device::CachedWindowPs;
+    use dcpu32_win_user::pmwin::SWP_SHOW;
+    let flash: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(144, b"WINFLASHWINDOW")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let stop: extern "C" fn(&Thread<'_>, u32, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(85, b"WINSTOPTIMER")?) };
+    let Some(previous) = subclass(frame, Some(flash_probe_proc)) else { return Err(line!()); };
+    if flash(thread, 0, 1) != 0 || flash(thread, frame, u32::MAX) != 0x41
+        || flash(thread, frame, 0) != 0x40 || subclass(frame, Some(previous)).is_none()
+    {
+        return Err(line!());
+    }
+
+    if set(thread, &WindowPos { flags: SWP_SHOW | SWP_ZORDER, window: frame, behind: HWND_TOP,
+        ..WindowPos::default() }) != 1
+    {
+        return Err(line!());
+    }
+    update(thread, frame);
+    let mut bounds = WindowPos::default();
+    if query(thread, title, Some(&mut bounds)) != 1 { return Err(line!()); }
+    let mut slot = cached_ps_storage();
+    let sample = dcpu32_gpi::Point::new(bounds.x + 1, bounds.y + 1);
+    let mut pixel = || {
+        let screen = get(HWND_DESKTOP, Some(&mut slot));
+        let result = slot.presentation().ok_or(line!())?.pel_at(sample).map_err(|_| line!());
+        if screen.is_null() || release(screen, Some(&mut slot)) != 1 { return Err(line!()); }
+        result
+    };
+    let normal = pixel()?;
+    if flash(thread, frame, 1) != 1 || flash(thread, frame, 1) != 1
+        || update(thread, title) != 1 || pixel()? == normal
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    let timer = WM_TIMER as u16;
+    if (api.get)(thread, hab, Some(&mut message), frame, timer, timer) != 1
+        || (message.window, message.id, message.param1) != (frame, WM_TIMER, 0xfffd)
+    {
+        return Err(line!());
+    }
+    dispatch(thread, hab, Some(&message));
+    if update(thread, title) != 1 || pixel()? != normal { return Err(line!()); }
+    dispatch(thread, hab, Some(&message));
+    if update(thread, title) != 1 || pixel()? == normal
+        || flash(thread, frame, 0) != 1 || update(thread, title) != 1 || pixel()? != normal
+        || stop(thread, hab, frame, 0xfffd) != 0
+    {
+        return Err(line!());
+    }
+    dispatch(thread, hab, Some(&message));
+    if pixel()? != normal { return Err(line!()); }
     Ok(())
 }
 

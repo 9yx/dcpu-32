@@ -27,6 +27,7 @@ pub const WM_CALCVALIDRECTS: u32 = 9;
 pub const WM_ACTIVATE: u32 = 0x000d;
 pub const WM_SETFOCUS: u32 = 0x000f;
 pub const WM_SETSELECTION: u32 = 0x0010;
+pub const WM_FLASHWINDOW: u32 = 0x0040;
 pub const WM_FORMATFRAME: u32 = 0x0041;
 pub const WM_UPDATEFRAME: u32 = 0x0042;
 pub const WM_FOCUSCHANGE: u32 = 0x0043;

@@ -741,6 +741,12 @@ pub extern "C" fn WINDEFWINDOWPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, 
     unsafe { (DCPU32_PMWIN_QUEUE.def_window_proc)(thread, hwnd, id, first, second) }
 }
 
+#[link_section = ".text.os2.144"]
+#[no_mangle]
+pub extern "C" fn WINFLASHWINDOW(thread: &mut Thread<'_>, hwnd: u32, flash: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.flash_window)(thread, hwnd, flash) }
+}
+
 #[link_section = ".text.os2.180"]
 #[no_mangle]
 pub extern "C" fn WINFRAMEWNDPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {

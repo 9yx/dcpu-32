@@ -20,6 +20,12 @@ use super::{owner, queue_record, queue_reply, read, wire, write_record};
 mod frame;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, procedure as frame_window_proc};
 
+pub(super) extern "C" fn flash_window(thread: &mut Thread<'_>, hwnd: u32, flash: u32) -> u32 {
+    super::send_window(
+        thread, hwnd, dcpu32_win_user::pmwin::WM_FLASHWINDOW as u16, usize::from(flash != 0), 0,
+    ) as u32
+}
+
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
 const CLASS_WINDOW_STYLES: u32 = 0x2000_0000 | 0x1000_0000 | 0x0800_0000 | 0x0400_0000 | 0x0200_0000;

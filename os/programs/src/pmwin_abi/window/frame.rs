@@ -4,13 +4,13 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    WM_SETWINDOWPARAMS, WM_SIZE, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    QW_PARENT, WM_FLASHWINDOW, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_win_user::Point;
 
 use super::{
     create_named_window, create_window, destroy_window, is_window, query_class_name, query_sys_value,
-    query_window_data, query_window_ulong, queue_descriptor, set_window_positions, set_window_ulong,
+    query_window, query_window_data, query_window_ulong, queue_descriptor, set_window_positions, set_window_ulong, set_window_ushort,
     show_window, store_title, validate_rect, window_from_id, with_title, WS_VISIBLE,
 };
 
@@ -46,6 +46,10 @@ const CONTROL_CLASSES: [(u32, u16, &[u8], u32); 6] = [
 // Keep creation flags in the standard frame's window data, accessible to other queues.
 const FRAME_FLAGS_OFFSET: i16 = 70;
 const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
+const FLASH_PHASE_OFFSET: i16 = 68;
+const TID_FLASHWINDOW: u16 = 0xfffd;
+const FLASH_INTERVAL_MS: u32 = 500;
+const AUDIBLE_FLASH_PHASES: u16 = 10;
 
 pub(in crate::pmwin_abi) extern "C" fn procedure(
     thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
@@ -76,7 +80,19 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             unsafe { (first as *mut Point).write(Point::new(x, y)); }
             1
         }
-        WM_PAINT => paint_control(thread, hwnd, false),
+        WM_FLASHWINDOW => usize::from(set_flashing(thread, hwnd, first as u16 != 0)),
+        WM_TIMER if first as u16 == TID_FLASHWINDOW => {
+            if let Some(phase) = flash_phase(thread, hwnd).filter(|phase| *phase != 0) {
+                let phase = if phase == AUDIBLE_FLASH_PHASES + 2 { AUDIBLE_FLASH_PHASES + 1 } else { phase + 1 };
+                paint_flash_phase(thread, hwnd, phase);
+            }
+            0
+        }
+        WM_PAINT => {
+            let inverted = flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0)
+                && window_from_id(thread, hwnd, FID_SYSMENU + 1) == 0;
+            paint_control(thread, hwnd, false, inverted)
+        }
         WM_CALCFRAMERECT if first != 0 => {
             let style = query_window_ulong(thread, hwnd, -2);
             let flags = frame_flags(thread, hwnd);
@@ -99,6 +115,43 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         }
         _ => 0,
     }
+}
+
+fn flash_phase(thread: &Thread<'_>, frame: u32) -> Option<u16> {
+    let phase = query_window_data(thread, frame, FLASH_PHASE_OFFSET, 2)? as u16;
+    (phase <= AUDIBLE_FLASH_PHASES + 2).then_some(phase)
+}
+
+fn set_flashing(thread: &Thread<'_>, frame: u32, start: bool) -> bool {
+    let Some(phase) = flash_phase(thread, frame) else { return false; };
+    if start == (phase != 0) { return true; }
+    let Some((_, fd)) = queue_descriptor(thread) else { return false; };
+    use dcpu32_user::ninep::pm_queue as wire;
+    let stop = wire::window_request(TID_FLASHWINDOW, 0, wire::STOP_TIMER, frame);
+    if start {
+        if super::super::queue_reply(fd, &wire::start_timer(frame, TID_FLASHWINDOW, FLASH_INTERVAL_MS))
+            != Some(u32::from(TID_FLASHWINDOW))
+        {
+            return false;
+        }
+        if paint_flash_phase(thread, frame, 1) { return true; }
+        let _ = super::super::write_record(fd, &stop);
+        return false;
+    }
+    if !matches!(super::super::write_record(fd, &stop), Ok(()) | Err(dcpu32_user::ENOENT)) {
+        return false;
+    }
+    paint_flash_phase(thread, frame, 0)
+}
+
+fn paint_flash_phase(thread: &Thread<'_>, frame: u32, phase: u16) -> bool {
+    if set_window_ushort(thread, frame, FLASH_PHASE_OFFSET, phase) == 0 { return false; }
+    let title = window_from_id(thread, frame, FID_SYSMENU + 1);
+    super::invalidate_rect(thread, if title == 0 { frame } else { title }, None, 0);
+    if phase % 2 != 0 && phase < AUDIBLE_FLASH_PHASES {
+        super::alarm(HWND_DESKTOP, 1);
+    }
+    true
 }
 
 fn frame_flags(thread: &Thread<'_>, hwnd: u32) -> Option<u32> {
@@ -244,7 +297,7 @@ fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     set_window_positions(thread, &children[..count]) == 1
 }
 
-fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool) -> usize {
+fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool, inverted: bool) -> usize {
     use super::alloc::boxed::Box;
 
     let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
@@ -258,6 +311,7 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool) -> usize {
                     let _ = ps.char_string_at(dcpu32_gpi::Point::new(4, 4), None, text);
                 });
             }
+            if inverted { super::super::invert_rect(Some(ps), Some(&area)); }
         }
         super::end_paint(thread, &mut paint);
     } else {
@@ -267,13 +321,15 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool) -> usize {
 }
 
 extern "C" fn control_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, false) }
+    if message == WM_PAINT { paint_control(thread, hwnd, false, false) }
     else { super::def_window_proc(thread, hwnd, message, first, second) }
 }
 
 extern "C" fn title_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, true) }
-    else { super::def_window_proc(thread, hwnd, message, first, second) }
+    if message != WM_PAINT { return super::def_window_proc(thread, hwnd, message, first, second); }
+    let frame = query_window(thread, hwnd, QW_PARENT, 0);
+    let inverted = flash_phase(thread, frame).is_some_and(|phase| phase % 2 != 0);
+    paint_control(thread, hwnd, true, inverted)
 }
 
 pub(super) fn title_params(
