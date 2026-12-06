@@ -1431,3 +1431,11 @@ pub extern "C" fn WINSCROLLBARWNDPROC2(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.scrollbar_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.188"]
+#[no_mangle]
+pub extern "C" fn WINTITLEBARWNDPROC(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.titlebar_proc)(thread, hwnd, message, first, second) }
+}

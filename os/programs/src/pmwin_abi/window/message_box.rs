@@ -1,12 +1,12 @@
 use core::{ffi::CStr, ptr};
 
 use dcpu32_user::{allocator::Buffer, ninep::{HGC_HEIGHT, HGC_WIDTH}};
-use dcpu32_win_user::{pmwin::{
-    ClassInfo, CreateWindow, FrameCreateData, Paint, RectL, Thread, TrackInfo, WindowPos, DID_ERROR,
+use dcpu32_win_user::pmwin::{
+    ClassInfo, CreateWindow, FrameCreateData, Paint, RectL, Thread, DID_ERROR,
     DP_NORMAL, DT_WORDBREAK, FID_SYSMENU, HWND_DESKTOP, HWND_TOP,
-    HLPM_WINDOW, QW_OWNER, QW_PARENT, SWP_MOVE, TF_ALLINBOUNDARY, TF_MOVE, WM_CHAR, WM_COMMAND, WM_HELP, WM_PAINT,
+    HLPM_WINDOW, QW_OWNER, QW_PARENT, TF_ALLINBOUNDARY, TF_MOVE, WM_CHAR, WM_COMMAND, WM_HELP, WM_PAINT,
     WM_SYSCOMMAND,
-}, Point};
+};
 
 use super::{alloc::boxed::Box, dialog, pointer, with_dialog, WS_VISIBLE};
 
@@ -155,32 +155,10 @@ extern "C" fn movable_title_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, f
     match msg {
         0x0071 => {
             let frame = super::query_window(thread, hwnd, QW_PARENT, 0);
-            move_box(thread, frame);
+            super::frame::track_move(thread, frame, TF_MOVE | TF_ALLINBOUNDARY);
             0
         }
-        WM_PAINT => super::frame::paint_control(thread, hwnd, Some(hwnd), false, false),
-        _ => super::def_window_proc(thread, hwnd, msg, first, second),
-    }
-}
-
-fn move_box(thread: &mut Thread<'_>, hwnd: u32) {
-    let Some(position) = thread.window_position(hwnd) else { return; };
-    let parent = super::query_window(thread, hwnd, QW_PARENT, 0);
-    let bounds = thread.window_position(parent).map_or(
-        RectL::new(0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32),
-        |p| RectL::new(0, 0, p.width, p.height),
-    );
-    let mut info = TrackInfo {
-        flags: TF_MOVE | TF_ALLINBOUNDARY,
-        track: RectL::new(position.x, position.y, position.x + position.width, position.y + position.height),
-        boundary: bounds, border: Point::new(1, 1),
-        minimum: Point::new(position.width, position.height),
-        maximum: Point::new(position.width, position.height),
-        ..TrackInfo::default()
-    };
-    if super::track::track_rect(thread, parent, None, Some(&mut info)) != 0 {
-        super::set_window_pos(thread, &WindowPos { flags: SWP_MOVE, x: info.track.left,
-            y: info.track.bottom, window: hwnd, ..WindowPos::default() });
+        _ => super::titlebar::procedure(thread, hwnd, msg, first, second),
     }
 }
 
@@ -194,7 +172,7 @@ extern "C" fn box_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usiz
         WM_SYSCOMMAND if first as u16 == SC_CLOSE => close_box(thread, hwnd),
         WM_SYSCOMMAND if first as u16 == SC_MOVE => {
             if with_dialog(hwnd, |state| state.message_box.as_ref().is_some_and(|box_| box_.moveable)) == Some(true) {
-                move_box(thread, hwnd);
+                super::frame::track_move(thread, hwnd, TF_MOVE | TF_ALLINBOUNDARY);
             }
             0
         }

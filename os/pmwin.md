@@ -84,6 +84,8 @@ WinFormatFrame finds existing standard controls by their FID identifiers in the 
 
 WinCreateStdWindow creates a frame and an optional client window. It creates the requested sizing border, title bar, system menu, min/max box and scroll bar windows with standard FID identifiers, and applies the layout on frame resize. The title is accessible through the PM window text functions.
 
+WinTitleBarWndProc handles both WC_TITLEBAR windows and the standard frame's title bar. TBM_QUERYHILITE and TBM_SETHILITE read and change its highlight state. A standard frame updates that state on activation. Pressing the title bar requests frame tracking, and double-clicking posts a system command to maximize or restore its owner.
+
 WinFrameWndProc exposes the same procedure used by WC_FRAME. WM_UPDATEFRAME recalculates the placement of existing frame controls and the client after controls are added or removed, then updates pending paint. WM_QUERYBORDERSIZE writes the border dimensions to a POINTL in the current process.
 
 For native frame layout, WM_QUERYFRAMECTLCOUNT supplies capacity for the standard controls and WM_FORMATFRAME writes the actual SWP records, with the client last. The frame offers the client the opportunity to supply the layout. Resizing and WM_UPDATEFRAME apply the returned positions in one 9P batch. The output array and the input rectangle stay in the local window procedure call.

@@ -3692,6 +3692,7 @@ fn check_standard_window(
     check_frame_max_position(entry, thread, frame, client)?;
     check_frame_state_changes(entry, thread, hab, frame)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
+    check_titlebar(entry, api, thread, hab, frame, title)?;
     check_queued_accelerators(entry, api, thread, hab, frame, client)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
@@ -3705,6 +3706,90 @@ fn check_standard_window(
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_titlebar(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, frame: u32, title: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::Point;
+    use dcpu32_win_user::pmwin::{SWP_MAXIMIZE, SWP_RESTORE, TBM_QUERYHILITE, TBM_SETHILITE,
+        WC_TITLEBAR, WM_ACTIVATE, WM_CHAR, WM_QUERYWINDOWPARAMS, WM_SYSCOMMAND, WPM_CBCTLDATA, WindowParams};
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(188, b"WINTITLEBARWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let post: PostWindow = unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let text: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16 =
+        unsafe { core::mem::transmute(entry(17, b"WINQUERYWINDOWTEXT")?) };
+    let set_text: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let pointer: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let warp: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(95, b"WINSETPOINTERPOS")?) };
+
+    let standalone = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 56, behind: HWND_TOP,
+        owner: 0, height: 15, width: 80, y: 120, x: 90, style: 0,
+        text: c"Initial".as_ptr().cast(), class: WC_TITLEBAR as usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    let mut buffer = [0; 8];
+    let mut params = WindowParams { status: WPM_CBCTLDATA, control_bytes: 17, ..WindowParams::default() };
+    let params_ptr = core::ptr::from_mut(&mut params) as usize;
+    if standalone == 0 || unsafe { text(thread, standalone, 8, buffer.as_mut_ptr()) } != 7
+        || &buffer != b"Initial\0" || unsafe { set_text(thread, standalone, c"Changed".as_ptr().cast()) } != 1
+        || unsafe { text(thread, standalone, 8, buffer.as_mut_ptr()) } != 7 || &buffer != b"Changed\0"
+        || standard(thread, standalone, TBM_QUERYHILITE, 0, 0) != 0
+        || standard(thread, standalone, TBM_SETHILITE, 1, 0) != 1
+        || send(thread, standalone, TBM_QUERYHILITE as u16, 0, 0) != 1
+        || standard(thread, standalone, WM_QUERYWINDOWPARAMS, params_ptr, 0) != 1 || params.control_bytes != 0
+        || destroy(thread, standalone) != 1
+    {
+        return Err(line!());
+    }
+    send(thread, frame, WM_ACTIVATE as u16, 1, 0);
+    if send(thread, title, TBM_QUERYHILITE as u16, 0, 0) != 1 { return Err(line!()); }
+    send(thread, frame, WM_ACTIVATE as u16, 0, 0);
+    if send(thread, title, TBM_QUERYHILITE as u16, 0, 0) != 0 { return Err(line!()); }
+
+    let mut position = WindowPos::default();
+    let mut message = Message::default();
+    for (command, state) in [(4, SWP_MAXIMIZE), (9, SWP_RESTORE)] {
+        send(thread, title, 0x73, 0, 0);
+        if (api.peek)(thread, hab, Some(&mut message), frame, WM_SYSCOMMAND as u16, WM_SYSCOMMAND as u16, PM_REMOVE) != 1
+            || (message.window, message.param1, message.param2) != (frame, command, 1 << 16)
+        {
+            return Err(line!());
+        }
+        dispatch(thread, hab, Some(&message));
+        if query(thread, frame, Some(&mut position)) != 1 || position.flags & state == 0 { return Err(line!()); }
+    }
+
+    let mut original = Point::new(0, 0);
+    if pointer(thread, HWND_DESKTOP, Some(&mut original)) != 1 || warp(thread, HWND_DESKTOP, 250, 150) != 1 {
+        return Err(line!());
+    }
+    while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
+    if post(thread, title, WM_CHAR as u16, 2, 0x17 << 16) != 1
+        || post(thread, title, WM_CHAR as u16, 2, 0x08 << 16) != 1
+        || send(thread, title, 0x71, 0, 0) != 1
+    {
+        return Err(line!());
+    }
+    let mut moved = WindowPos::default();
+    if query(thread, frame, Some(&mut moved)) != 1 || moved.x != position.x + 8 || moved.y != position.y
+        || warp(thread, HWND_DESKTOP, original.x as i16, original.y as i16) != 1
+    {
+        return Err(line!());
+    }
+    // Pointer warps enqueue motion in the same two-slot queue used by the accelerator probe.
+    while (api.peek)(thread, hab, Some(&mut message), 0, 0x70, 0x70, PM_REMOVE) != 0 {}
     Ok(())
 }
 

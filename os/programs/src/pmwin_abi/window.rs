@@ -24,6 +24,7 @@ pub(super) mod text_resource;
 pub(super) mod dialog;
 pub(super) mod entry_field;
 pub(super) mod scrollbar;
+pub(super) mod titlebar;
 pub(super) mod button;
 mod control_bitmap;
 pub(super) mod static_control;
@@ -85,6 +86,7 @@ struct WindowProcedure {
     static_image: Option<static_control::Image>,
     entry_field: Option<entry_field::EntryField>,
     scrollbar: Option<scrollbar::ScrollBar>,
+    title_highlighted: Option<bool>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -208,6 +210,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             static_image: None,
             entry_field: None,
             scrollbar: None,
+            title_highlighted: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
@@ -842,7 +845,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#8") { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6" | b"#8" | b"#9") { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -865,6 +868,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
         0xffff_0005 => Some(b"#5"),
         0xffff_0006 => Some(b"#6"),
         0xffff_0008 => Some(b"#8"),
+        0xffff_0009 => Some(b"#9"),
         _ => None,
     }
 }
@@ -884,6 +888,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#5" => return Some(static_control::CLASS),
         b"#6" => return Some(entry_field::CLASS),
         b"#8" => return Some(scrollbar::CLASS),
+        b"#9" => return Some(titlebar::CLASS),
         _ => (),
     }
     private_class(name)

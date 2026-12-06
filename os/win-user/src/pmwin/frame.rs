@@ -1,6 +1,10 @@
 use super::{RectL, WindowPos, SWP_HIDE, SWP_MOVE, SWP_NOADJUST, SWP_SHOW, SWP_SIZE};
 
 pub const WC_FRAME: u32 = 0xffff_0001;
+pub const WC_TITLEBAR: u32 = 0xffff_0009;
+pub const TBM_SETHILITE: u32 = 0x01e3;
+pub const TBM_QUERYHILITE: u32 = 0x01e4;
+pub const WM_TRACKFRAME: u32 = 0x0045;
 pub const FS_NOBYTEALIGN: u32 = 0x0010;
 pub const FS_DLGBORDER: u32 = 0x0080;
 pub const FS_BORDER: u32 = 0x0100;

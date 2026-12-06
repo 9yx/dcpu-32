@@ -4,8 +4,9 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    DP_NORMAL, QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
-    WM_MINMAXFRAME, WM_QUERYICON, WM_SETICON, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    DP_NORMAL, QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, TBM_SETHILITE,
+    TF_MOVE, TrackInfo, WM_FLASHWINDOW, WM_MINMAXFRAME, WM_QUERYICON, WM_SETICON, WM_SETWINDOWPARAMS,
+    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_TRACKFRAME, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_user::ninep::pm_queue::PmFramePlacement;
 use dcpu32_win_user::Point;
@@ -95,7 +96,23 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let client = window_from_id(thread, hwnd, FID_CLIENT);
             super::call_local_window(thread, client, message, first, second)
         }
+        WM_TRACKFRAME if first as u32 & TF_MOVE == TF_MOVE => {
+            usize::from(track_move(thread, hwnd, u32::from(first as u16)))
+        }
+        WM_SYSCOMMAND if matches!(first as u16, super::titlebar::SC_MAXIMIZE | 0x8003
+            | super::titlebar::SC_RESTORE | 0x8008) =>
+        {
+            let flags = if matches!(first as u16, super::titlebar::SC_MAXIMIZE | 0x8003) {
+                SWP_MAXIMIZE
+            } else { SWP_RESTORE };
+            super::set_window_pos(thread, &WindowPos { window: hwnd, flags, ..WindowPos::default() });
+            0
+        }
         WM_ACTIVATE | WM_SETFOCUS | WM_SETSELECTION => {
+            if message == WM_ACTIVATE {
+                let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
+                if title != 0 { super::super::send_window(thread, title, TBM_SETHILITE as u16, first, 0); }
+            }
             let client = window_from_id(thread, hwnd, FID_CLIENT);
             if client != 0 { super::super::send_window(thread, client, message as u16, first, second); }
             0
@@ -139,7 +156,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             let iconic = minimized(thread, hwnd);
             let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
             let inverted = (iconic || title == 0) && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
-            paint_control(thread, hwnd, iconic.then_some(if title == 0 { hwnd } else { title }), inverted, iconic)
+            paint_control(thread, hwnd, iconic.then_some(if title == 0 { hwnd } else { title }), inverted, iconic, -14)
         }
         WM_CALCFRAMERECT if first != 0 => {
             let style = query_window_ulong(thread, hwnd, -2);
@@ -165,7 +182,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
     }
 }
 
-fn flash_phase(thread: &Thread<'_>, frame: u32) -> Option<u16> {
+pub(super) fn flash_phase(thread: &Thread<'_>, frame: u32) -> Option<u16> {
     let phase = query_window_data(thread, frame, FLASH_PHASE_OFFSET, 2)? as u16;
     (phase <= AUDIBLE_FLASH_PHASES + 2).then_some(phase)
 }
@@ -204,6 +221,27 @@ fn paint_flash_phase(thread: &Thread<'_>, frame: u32, phase: u16) -> bool {
 
 fn minimized(thread: &Thread<'_>, hwnd: u32) -> bool {
     thread.window_position(hwnd).is_some_and(|position| position.flags & SWP_MINIMIZE != 0)
+}
+
+pub(super) fn track_move(thread: &mut Thread<'_>, hwnd: u32, flags: u32) -> bool {
+    let Some(position) = super::current_window_position(thread, hwnd) else { return false; };
+    let parent = query_window(thread, hwnd, QW_PARENT, 0);
+    let bounds = thread.window_position(parent).map_or_else(
+        || RectL::new(0, 0, metric(20), metric(21)),
+        |pos| RectL::new(0, 0, pos.width, pos.height),
+    );
+    let size = Point::new(position.width, position.height);
+    let mut info = TrackInfo {
+        flags,
+        track: RectL::new(position.x, position.y, position.x.saturating_add(size.x), position.y.saturating_add(size.y)),
+        boundary: bounds, border: Point::new(1, 1),
+        minimum: size, maximum: size,
+        ..TrackInfo::default()
+    };
+    if super::track::track_rect(thread, parent, None, Some(&mut info)) == 0 { return false; }
+    if flags & dcpu32_win_user::pmwin::TF_VALIDATETRACKRECT != 0 { return true; }
+    super::set_window_pos(thread, &WindowPos { flags: SWP_MOVE, x: info.track.left,
+        y: info.track.bottom, window: hwnd, ..WindowPos::default() }) != 0
 }
 
 fn frame_flags(thread: &Thread<'_>, hwnd: u32) -> Option<u32> {
@@ -436,7 +474,9 @@ pub(super) fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     set_window_positions(thread, &children[..count]) == 1
 }
 
-pub(super) fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool) -> usize {
+pub(super) fn paint_control(
+    thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool, background: i32,
+) -> usize {
     use super::alloc::boxed::Box;
 
     let icon = if iconic {
@@ -449,7 +489,7 @@ pub(super) fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, 
     let mut area = RectL::EMPTY;
     if super::begin_paint(thread, hwnd, &mut paint, Some(&mut area)) != 0 {
         if let Some(ps) = paint.try_presentation_space() {
-            super::super::fill_rect(Some(ps), Some(&area), -14);
+            super::super::fill_rect(Some(ps), Some(&area), background);
             if iconic {
                 if let Some(icon) = icon {
                     icon.draw_in(ps, dcpu32_gpi::Rect::new(8, 12, 24, 28), DP_NORMAL);
@@ -459,6 +499,7 @@ pub(super) fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, 
                 }
             }
             if let Some(title) = title {
+                if matches!(background, -22 | -23) { let _ = ps.set_foreground(-16); }
                 let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
                 with_title(title, |text| {
                     let _ = ps.char_string_at(baseline, None, text);
@@ -477,15 +518,8 @@ pub(super) fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, 
 }
 
 extern "C" fn control_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, None, false, false) }
+    if message == WM_PAINT { paint_control(thread, hwnd, None, false, false, -14) }
     else { super::def_window_proc(thread, hwnd, message, first, second) }
-}
-
-extern "C" fn title_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message != WM_PAINT { return super::def_window_proc(thread, hwnd, message, first, second); }
-    let frame = query_window(thread, hwnd, QW_PARENT, 0);
-    let inverted = flash_phase(thread, frame).is_some_and(|phase| phase % 2 != 0);
-    paint_control(thread, hwnd, Some(hwnd), inverted, false)
 }
 
 pub(super) fn title_params(
@@ -494,8 +528,6 @@ pub(super) fn title_params(
     let proc = thread.window_proc(hwnd)?;
     let title = if core::ptr::fn_addr_eq(proc, procedure as dcpu32_win_user::pmwin::WindowProc) {
         window_from_id(thread, hwnd, FID_SYSMENU + 1)
-    } else if core::ptr::fn_addr_eq(proc, title_proc as dcpu32_win_user::pmwin::WindowProc) {
-        hwnd
     } else {
         return None;
     };
@@ -560,9 +592,11 @@ fn add_controls(
             owner: hwnd, height: 0, width: 0, y: 0, x: 0, style,
             text: core::ptr::null(), class: core::ptr::null(), parent: hwnd,
         };
-        let proc = if flag == FCF_TITLEBAR { title_proc } else { control_proc };
-        let control = if class == b"#8" { super::scrollbar::CLASS }
-            else { ClassInfo { style: style & 0x0e00_0000, proc: Some(proc), window_data: 0 } };
+        let control = match class {
+            b"#8" => super::scrollbar::CLASS,
+            b"#9" => super::titlebar::CLASS,
+            _ => ClassInfo { style: style & 0x0e00_0000, proc: Some(control_proc), window_data: 0 },
+        };
         let child = create_named_window(thread, queue, &create, class, control, None);
         created[index] = child;
         if child == 0 || (flag == FCF_TITLEBAR && !store_title(child, title)) {

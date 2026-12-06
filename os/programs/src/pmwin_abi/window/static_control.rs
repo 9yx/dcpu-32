@@ -205,7 +205,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
 fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     let style = query_window_ulong(thread, hwnd, -2);
     if !matches!(kind(style), 0..=SS_SYSICON) {
-        return frame::paint_control(thread, hwnd, Some(hwnd), false, false);
+        return frame::paint_control(thread, hwnd, Some(hwnd), false, false, -14);
     }
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return 0; }
