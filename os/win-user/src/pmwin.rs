@@ -26,6 +26,8 @@ mod error;
 pub use error::ErrorInfo;
 mod dialog;
 pub use dialog::{dialog_point, DialogClass, DialogItem, DialogTemplate};
+mod menu;
+pub use menu::{MenuItem, MenuTemplate};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;

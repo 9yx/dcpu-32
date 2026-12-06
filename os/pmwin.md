@@ -182,6 +182,8 @@ WinCreateDlg reads a template from a native byte buffer. WinLoadDlg reads it fro
 
 WinProcessDlg dispatches the existing PM message queue while the dialog is modal and restores the owner window if it disabled it. WinDismissDlg hides the dialog and records its result, including during WM_INITDLG. WinDefDlgProc dismisses on WM_COMMAND using the command ID. WM_QUIT returns DID_CANCEL and is posted back to the queue. WinDlgBox loads the dialog from an NE resource, runs the modal loop, and destroys the resulting window.
 
+The Rust PM menu parser reads version 0 templates from bytes or from NE resources of type RT_MENU. It retains each submenu's code page, reads the packed item flags and labels, and checks nested lengths and item counts before returning the template.
+
 The Rust PM dialog template reader validates OS/2 NE RT_DIALOG resources, including the tree of entries and the offsets to class names, text, and control data. It exposes items in template order and preserves text bytes in the original code page.
 
 WinEnumDlgItem enumerates the immediate children of a dialog in Z-order. The starting HWND may belong to a nested window. The graphics service locks the selected HWND if necessary during the lookup operation.

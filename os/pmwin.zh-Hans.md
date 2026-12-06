@@ -184,6 +184,8 @@ WinCreateDlg 从原生字节缓冲区读取模板。WinLoadDlg 通过借用的 P
 
 WinProcessDlg 在模态循环中分发 PM 消息，并恢复由它禁用的所有者窗口。WinDismissDlg 隐藏对话框并保存结果，也可在 WM_INITDLG 中调用。WinDefDlgProc 收到 WM_COMMAND 时用命令标识结束对话框。WM_QUIT 以 DID_CANCEL 结束循环，并重新放入队列。WinDlgBox 从 NE 资源加载对话框，运行模态循环，并在退出时销毁窗口。
 
+Rust PM 菜单解析器从字节序列或 RT_MENU 类型的 NE 资源读取版本 0 模板。它保留各子菜单的代码页，读取打包的菜单项标志和标签，并检查嵌套模板的长度和菜单项数量。
+
 Rust PM 对话框模板读取器校验 OS/2 NE 的 RT_DIALOG 资源，包括条目树和类名、文本及控件数据的偏移。读取器按模板顺序返回条目，并保留原始代码页中的文本字节。
 
 WinEnumDlgItem 按 Z 序枚举对话框的直接子窗口。起始 HWND 可以属于嵌套窗口。图形服务在查找操作期间根据需要锁定选定的 HWND。
