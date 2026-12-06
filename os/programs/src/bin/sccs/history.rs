@@ -23,6 +23,7 @@ pub(super) struct Revision<'a> {
     pub id: &'a [u8],
     pub text: Vec<u8>,
     pub next: Option<Vec<u8>>,
+    policy: MrPolicy<'a>,
     trace: Option<Trace>,
 }
 
@@ -62,6 +63,14 @@ pub(super) struct InitialDelta<'a> {
     pub binary: bool,
     pub branches: bool,
     pub joint: bool,
+    pub policy: MrPolicy<'a>,
+    pub requests: &'a [Vec<u8>],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct MrPolicy<'a> {
+    pub validator: Option<&'a [u8]>,
+    pub kind: &'a [u8],
 }
 
 pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, DecodeError> {
@@ -90,6 +99,7 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
         archive.push(b' ');
     }
     archive.extend_from_slice(b"1 0\n");
+    write_requests(&mut archive, delta.requests);
     if !delta.comment.is_empty() {
         for line in delta.comment.split(|&byte| byte == b'\n') {
             archive.extend_from_slice(b"\x01c ");
@@ -101,6 +111,16 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
     if delta.branches { archive.extend_from_slice(b"\x01f b\n"); }
     archive.extend_from_slice(if encoded { b"\x01f e 1\n" } else { b"\x01f e 0\n" });
     if delta.joint { archive.extend_from_slice(b"\x01f j\n"); }
+    if !delta.policy.kind.is_empty() {
+        archive.extend_from_slice(b"\x01f t ");
+        archive.extend_from_slice(delta.policy.kind);
+        archive.push(b'\n');
+    }
+    if let Some(validator) = delta.policy.validator {
+        archive.extend_from_slice(b"\x01f v ");
+        archive.extend_from_slice(validator);
+        archive.push(b'\n');
+    }
     archive.extend_from_slice(b"\x01t\n");
     archive.extend_from_slice(delta.description);
     archive.extend_from_slice(b"\x01T\n\x01I 1\n");
@@ -109,6 +129,14 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
 
     seal(&mut archive);
     Ok(archive)
+}
+
+fn write_requests(output: &mut Vec<u8>, requests: &[Vec<u8>]) {
+    for request in requests {
+        output.extend_from_slice(b"\x01m ");
+        output.extend_from_slice(request);
+        output.push(b'\n');
+    }
 }
 
 fn needs_encoding(source: &[u8]) -> bool {
@@ -340,6 +368,7 @@ fn decode_revision<'a>(
     let mut default_sid = None;
     let mut module = module;
     let mut kind = b"".as_slice();
+    let mut validator = None;
     let mut custom = b"".as_slice();
     let mut encoded = false;
     let mut branches = false;
@@ -362,7 +391,7 @@ fn decode_revision<'a>(
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
-            Some(b'v') if trace.is_some() => return Err(b"SCCS history requires modification-request validation"),
+            Some(b'v') => validator = Some(value),
             Some(b'e') => match value {
                 b"0" => encoded = false,
                 b"1" => encoded = true,
@@ -456,7 +485,7 @@ fn decode_revision<'a>(
     } else {
         raw
     };
-    Ok(Revision { id: delta.name, text, next, trace })
+    Ok(Revision { id: delta.name, text, next, trace, policy: MrPolicy { validator, kind } })
 }
 
 fn line_offset(archive: &[u8], line: &[u8]) -> usize {
@@ -468,9 +497,13 @@ pub(super) struct NewDelta<'a> {
     pub source: &'a [u8],
     pub author: &'a [u8],
     pub timestamp: &'a [u8],
-    pub comment: &'a [u8],
     pub ignore: Option<&'a [u8]>,
     pub report: bool,
+}
+
+pub(super) struct Notes {
+    pub comment: Vec<u8>,
+    pub requests: Vec<Vec<u8>>,
 }
 
 pub(super) struct DiffReport<'a> {
@@ -489,13 +522,13 @@ pub(super) struct Update<'a> {
 
 pub(super) fn commit<'a>(
     archive: &'a [u8], base: &Selection<'_>, delta: NewDelta<'_>, editor: &Edit<'_>,
+    notes: impl FnOnce(MrPolicy<'_>) -> Result<Notes, DecodeError>,
 ) -> Result<Update<'a>, DecodeError> {
     let revision = decode_revision(archive, base, b"", false, Some(editor), Some(&delta))?;
     if Some(revision.id) != base.revision { return Err(b"invalid SCCS checkout base SID"); }
     let trace = revision.trace.ok_or(FORMAT)?;
     let (id, count) = sid(delta.id)?;
     if !matches!(count, 2 | 4) || trace.ids.contains(&id) { return Err(b"SCCS delta SID is already used or invalid"); }
-    if delta.comment.contains(&0) { return Err(b"invalid SCCS delta comment"); }
     if !trace.encoded && needs_encoding(delta.source) {
         return Err(b"working file needs a binary SCCS history");
     }
@@ -509,6 +542,8 @@ pub(super) fn commit<'a>(
     let inserted = changes.iter().map(|change| change.after.len()).sum::<usize>();
     let deleted = changes.iter().map(|change| change.before.len()).sum::<usize>();
     let unchanged = trace.lines.len() - deleted;
+    let notes = notes(revision.policy)?;
+    if notes.comment.contains(&0) { return Err(b"invalid SCCS delta comment"); }
     let mut output = b"\x01h00000\n".to_vec();
     output.extend_from_slice(format!("\x01s {:05}/{:05}/{:05}\n", inserted.min(99999), deleted.min(99999), unchanged.min(99999)).as_bytes());
     output.extend_from_slice(b"\x01d D ");
@@ -527,7 +562,8 @@ pub(super) fn commit<'a>(
         }
     }
     let ignore_at = output.len();
-    for line in delta.comment.split(|&byte| byte == b'\n') {
+    write_requests(&mut output, &notes.requests);
+    for line in notes.comment.split(|&byte| byte == b'\n') {
         output.extend_from_slice(b"\x01c ");
         output.extend_from_slice(line);
         output.push(b'\n');

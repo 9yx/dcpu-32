@@ -4,7 +4,7 @@ use alloc::{format, vec::Vec};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EINTR, NGROUPS_MAX, getgid, getgroups, isatty, read, unlink};
 
-use super::{edit, history::{self, Edit, NewDelta}, lines::BufferedOutput, pending, paths, publish_file, render, same_file, snapshot, Error, NAME};
+use super::{edit, history::{self, Edit, NewDelta, Notes}, lines::BufferedOutput, mr, pending, paths, publish_file, render, same_file, snapshot, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -14,6 +14,7 @@ struct Options<'a> {
     ignore: Option<&'a [u8]>,
     revision: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
+    requests: Option<&'a [u8]>,
 }
 
 pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
@@ -29,10 +30,14 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
                 b's' => options.quiet = true,
                 b'p' => options.report = true,
                 b'y' => { options.comment = Some(rest); break; }
-                b'r' | b'g' => {
+                b'r' | b'g' | b'm' => {
                     let value = if rest.is_empty() { args.next() } else { Some(rest) };
                     if value.is_none() { return usage(); }
-                    if flag == b'r' { options.revision = value; } else { options.ignore = value; }
+                    match flag {
+                        b'r' => options.revision = value,
+                        b'g' => options.ignore = value,
+                        _ => options.requests = value,
+                    }
                     break;
                 }
                 _ => return usage(),
@@ -51,7 +56,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs delta [-nps] [-g list] [-r sid] [-ycomment] history...");
+    diagnostic(NAME, b"", b"usage: sccs delta [-nps] [-g list] [-m list] [-r sid] [-ycomment] history...");
     2
 }
 
@@ -74,14 +79,24 @@ fn record(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(),
         let id = checkout.next;
         let (source_stat, source) = snapshot(&working_path)?;
         let (archive_stat, archive) = snapshot(&archive_path)?;
-        let comment = match options.comment {
-            Some(comment) => comment.to_vec(),
-            None => read_comment()?,
-        };
         let update = history::commit(&archive, &checkout.selection, NewDelta {
-            id, source: &source, author: &author, timestamp: &timestamp, comment: &comment,
+            id, source: &source, author: &author, timestamp: &timestamp,
             ignore: options.ignore, report: options.report,
-        }, &editor)?;
+        }, &editor, |policy| {
+            let prompted;
+            let list = if options.requests.is_none() && policy.validator.is_some() {
+                prompted = read_note(b"MRs? ", b' ')?;
+                Some(prompted.as_slice())
+            } else {
+                options.requests
+            };
+            let requests = mr::validate(start, &working_path, policy, list)?;
+            let comment = match options.comment {
+                Some(comment) => comment.to_vec(),
+                None => read_note(b"comments? ", b'\n')?,
+            };
+            Ok(Notes { comment, requests })
+        })?;
         if !same_file(&working_path, source_stat) { return Err(b"working file changed during SCCS delta"); }
         if !same_file(&pending_path, pending_stat) { return Err(b"checkout reservation changed during SCCS delta"); }
         publish_file(&archive_path, &update.archive, Some(archive_stat), archive_stat.st_mode & 0o777)?;
@@ -122,9 +137,9 @@ fn pick_checkout<'a, 'b>(
     Ok(checkout)
 }
 
-fn read_comment() -> Result<Vec<u8>, Error> {
+fn read_note(prompt: &[u8], continuation: u8) -> Result<Vec<u8>, Error> {
     if isatty(0).unwrap_or(false) {
-        write_all(1, b"comments? ").map_err(|_| b"cannot prompt for SCCS comment".as_slice())?;
+        write_all(1, prompt).map_err(|_| b"cannot write SCCS prompt".as_slice())?;
     }
     let mut result = Vec::new();
     let mut byte = [0];
@@ -136,11 +151,11 @@ fn read_comment() -> Result<Vec<u8>, Error> {
                     return Ok(result);
                 }
                 result.pop();
-                result.push(b'\n');
+                result.push(continuation);
             }
             Ok(_) => result.push(byte[0]),
             Err(EINTR) => (),
-            Err(_) => return Err(b"cannot read SCCS comment"),
+            Err(_) => return Err(b"cannot read SCCS modification requests or comment"),
         }
     }
 }

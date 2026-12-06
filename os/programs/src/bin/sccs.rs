@@ -19,6 +19,8 @@ mod delta;
 mod edit;
 #[path = "sccs/pending.rs"]
 mod pending;
+#[path = "sccs/mr.rs"]
+mod mr;
 #[path = "sccs/history.rs"]
 mod history;
 #[path = "common/uu.rs"]

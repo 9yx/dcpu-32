@@ -3,7 +3,7 @@ use alloc::{format, vec::Vec};
 
 use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 
-use super::{edit, history::{initial_history, InitialDelta}, history_path, publish_file, read_file, split_path, Error, NAME};
+use super::{edit, history::{initial_history, InitialDelta, MrPolicy}, history_path, mr, paths, publish_file, read_file, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -15,6 +15,8 @@ struct Options<'a> {
     description: Option<&'a [u8]>,
     comment: Option<&'a [u8]>,
     release: Option<u32>,
+    policy: MrPolicy<'a>,
+    requests: Option<&'a [u8]>,
 }
 
 pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
@@ -33,6 +35,8 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
                     match value {
                         Some(b"b") => options.branches = true,
                         Some(b"j") => options.joint = true,
+                        Some([b'v', program @ ..]) => options.policy.validator = Some(program),
+                        Some([b't', kind @ ..]) => options.policy.kind = kind,
                         _ => return usage(),
                     }
                     break;
@@ -40,10 +44,15 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
                 b'i' => { options.source = Some(if rest.is_empty() { b"-" } else { rest }); break; }
                 b't' if !rest.is_empty() => { options.description = Some(rest); break; }
                 b'y' => { options.comment = Some(rest); break; }
-                b'r' => {
+                b'r' | b'm' => {
                     let argument = if rest.is_empty() { args.next() } else { Some(rest) };
-                    options.release = argument.and_then(release);
-                    if options.release.is_none() { return usage(); }
+                    if flag == b'm' {
+                        if argument.is_none() { return usage(); }
+                        options.requests = argument;
+                    } else {
+                        options.release = argument.and_then(release);
+                        if options.release.is_none() { return usage(); }
+                    }
                     break;
                 }
                 _ => return usage(),
@@ -62,7 +71,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
         Ok(create) => {
             let mut failed = false;
             for path in core::iter::once(first).chain(args) {
-                if let Err(message) = create.write(path) {
+                if let Err(message) = create.write(start, &options, path) {
                     diagnostic(NAME, path, message);
                     failed = true;
                 }
@@ -77,7 +86,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, args: impl Iterator<Item = &'a [u8]>)
 }
 
 fn usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-fb] [-fj] [-tdescription] [-ycomment] history...");
+    diagnostic(NAME, b"", b"usage: sccs admin {-i[source] [-r release] | -n} [-b] [-f flag] [-m list] [-tdescription] [-ycomment] history...");
     2
 }
 
@@ -87,7 +96,12 @@ fn release(bytes: &[u8]) -> Option<u32> {
 }
 
 struct Create {
-    contents: Vec<u8>,
+    source: Vec<u8>,
+    description: Vec<u8>,
+    timestamp: Vec<u8>,
+    author: Vec<u8>,
+    comment: Vec<u8>,
+    sid: alloc::string::String,
 }
 
 impl Create {
@@ -108,19 +122,19 @@ impl Create {
         };
         let comment = options.comment.map_or_else(default_comment, <[u8]>::to_vec);
         let sid = format!("{}.1", options.release.unwrap_or(1));
-        let contents = initial_history(InitialDelta {
-            sid: sid.as_bytes(), timestamp: &timestamp, author: &author, comment: &comment,
-            description: &description, source: &source, binary: options.binary,
-            branches: options.branches, joint: options.joint,
-        })?;
-        Ok(Self { contents })
+        Ok(Self { source, description, timestamp, author, comment, sid })
     }
 
-    fn write(&self, path: &[u8]) -> Result<(), Error> {
-        let (_, name) = split_path(path);
-        let module = name.strip_prefix(b"s.").unwrap_or(name);
-        if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid history name"); }
+    fn write(&self, start: &Startup<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {
+        let (_, working, _) = paths(path)?;
+        let requests = mr::validate(start, &working, options.policy, options.requests)?;
+        let contents = initial_history(InitialDelta {
+            sid: self.sid.as_bytes(), timestamp: &self.timestamp, author: &self.author, comment: &self.comment,
+            description: &self.description, source: &self.source, binary: options.binary,
+            branches: options.branches, joint: options.joint,
+            policy: options.policy, requests: &requests,
+        })?;
         let path = history_path(path);
-        publish_file(&path, &self.contents, None, 0o444).map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+        publish_file(&path, &contents, None, 0o444).map_err(|_| b"cannot create history without replacing an existing file".as_slice())
     }
 }

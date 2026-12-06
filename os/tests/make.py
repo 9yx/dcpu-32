@@ -1199,6 +1199,45 @@ $ exit 0
 console: stopped
 """
 
+sccs_mr_validator = b"""#!/bin/sh
+test "$#" -eq 4 && test "$1" = issue && test "$2" = text || exit 81
+case "$3,$4" in
+    INIT-1,INIT-2|FIX-1,FIX-2) exit 0 ;;
+    *) exit 82 ;;
+esac
+"""
+sccs_mr_script = b"""set -e
+cd /tmp
+echo initial > initial
+if /bin/sccs admin -iinitial -mINIT-1 s.no-policy 2>/dev/null; then exit 71; fi
+test ! -e s.no-policy
+if /bin/sccs admin -iinitial -fvcheck-mr -fttext -mBAD s.issue 2>/dev/null; then exit 72; fi
+test ! -e s.issue
+PATH=/bin /bin/sccs admin -iinitial -fvcheck-mr -fttext -m 'INIT-1 INIT-2' s.issue
+/bin/sccs get -es s.issue
+echo edited > issue
+/bin/cp s.issue history-before
+/bin/cp p.issue pending-before
+if PATH=/bin /bin/sccs delta -syreject -mBAD s.issue 2>/dev/null; then exit 73; fi
+/bin/cmp s.issue history-before
+/bin/cmp p.issue pending-before
+test "$(/bin/cat issue)" = edited
+test ! -e z.issue
+/bin/printf '%s\\n' 'FIX-1 FIX-2' | PATH=/bin /bin/sccs delta -sychecked s.issue
+test ! -e p.issue
+/bin/sccs get -sp s.issue
+/bin/sccs admin -n -fv -m '' s.empty-mr
+/bin/sccs get -sp s.empty-mr > empty-mr
+test ! -s empty-mr
+echo sccs-mr-ok
+"""
+sccs_mr_expected = b"""$ /bin/sh /sccs-mr-checks
+edited
+sccs-mr-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1233,6 +1272,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-mr-checks", sccs_mr_script), ("bin/check-mr", sccs_mr_validator),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1266,6 +1306,8 @@ with TemporaryDirectory() as temporary:
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
+            if name == "bin/check-mr":
+                entry.mode = 0o755
             archive.addfile(entry, BytesIO(contents))
     for session, output in (
         (b". /checks\nexit 0\n", expected),
@@ -1291,6 +1333,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-mr-checks\nexit 0\n", sccs_mr_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
