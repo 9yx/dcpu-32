@@ -395,7 +395,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `tsort [-w] [file]` 从文件或标准输入读取名称对。例如，`printf 'headers objects\nobjects program\n' | tsort` 将在单独的行上输出 `headers`、`objects` 和 `program`。遇到循环时，该命令在 stderr 中列出其节点并继续输出。`-w` 选项返回检测到的循环数，最大为 124。状态 125 保留用于输入、输出和参数错误。[实用程序](src/bin/tsort.rs) · [算法](src/bin/tsort/graph.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tsort.html)
 
-`sort file1 | comm -12 - file2` 在 C 语言环境下，如果 `file2` 已经排序，则输出公共行。没有过滤器时，`comm` 为第一个文件的行、第二个文件的行以及匹配项输出三列。`-1`、`-2` 和 `-3` 选项隐藏相应的列。重复项按对匹配。[入口点](src/bin/comm.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html)
+`sort file1 | comm -12 - file2` 在 `file2` 使用相同的 `LC_COLLATE` 排序时输出公共行。排序权重相同的行按字节排列，只有完全相同的行才匹配。没有过滤器时，`comm` 为第一个文件的行、第二个文件的行以及匹配项输出三列。`-1`、`-2` 和 `-3` 选项隐藏相应的列。重复项按对匹配。[入口点](src/bin/comm.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html)
 
 `paste -d ',' /etc/passwd /etc/group` 用逗号连接对应的行。`-s` 将每个文件的所有行连接为一行。每个 `-` 操作数从单个 stdin 读取，因此 `paste - -` 将输入拆分为成对的行。分隔符列表在 C 区域设置中循环使用。`\0` 表示空分隔符。[入口点](src/bin/paste.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html)
 

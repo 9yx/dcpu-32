@@ -186,6 +186,11 @@ fn field_range(line: &[u8], separator: Option<u8>, field: usize) -> Range<usize>
 /// Centralize the final tie-break and key equality so check, sort and merge agree.
 pub type Collate<'a> = dyn Fn(&[u8], &[u8]) -> Ordering + 'a;
 
+/// Total ordering of whole lines for sort and comm. Key equality uses the locale alone.
+pub fn compare_lines(left: &[u8], right: &[u8], collate: &Collate<'_>) -> Ordering {
+    collate(left, right).then_with(|| left.cmp(right))
+}
+
 pub struct Order<'a> {
     pub modifiers: Modifiers,
     pub separator: Option<u8>,
@@ -207,7 +212,7 @@ impl Order<'_> {
             }).find(|&order| order != Ordering::Equal).unwrap_or(Ordering::Equal)
         };
         if order == Ordering::Equal && !self.unique {
-            self.modifiers.direction((self.collate)(left, right))
+            self.modifiers.direction(compare_lines(left, right, self.collate))
         } else {
             order
         }

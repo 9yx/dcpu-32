@@ -395,7 +395,7 @@ USTAR、PAX、および CPIO アーカイブの書き込みおよび展開時に
 
 `tsort [-w] [file]` はファイルまたは標準入力から名前のペアを読み取ります。例えば、`printf 'headers objects\nobjects program\n' | tsort` は `headers`、`objects`、および `program` を別々の行に出力します。循環時には、コマンドはそのノードを stderr に列挙し、出力を続けます。`-w` オプションは検出された循環の数を最大 124 で返します。ステータス 125 は入力、出力、および引数エラーのために予約されています。[ユーティリティ](src/bin/tsort.rs) · [アルゴリズム](src/bin/tsort/graph.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tsort.html)
 
-`sort file1 | comm -12 - file2` は、`file2` が C ロケールですでにソートされている場合、共通行を出力します。フィルタなしでは、`comm` は最初のファイルの行、2 番目のファイルの行、および一致の 3 つの列を出力します。`-1`、`-2`、および `-3` オプションは対応する列を非表示にします。繰り返しはペアごとに照合されます。[エントリポイント](src/bin/comm.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html)
+`sort file1 | comm -12 - file2` は、`file2` が同じ `LC_COLLATE` でソートされていれば、共通行を出力します。照合順序で等しい行はバイト順に並び、完全に同じ行だけが一致します。フィルタなしでは、`comm` は最初のファイルの行、2 番目のファイルの行、および一致の 3 つの列を出力します。`-1`、`-2`、および `-3` オプションは対応する列を非表示にします。繰り返しはペアごとに照合されます。[エントリポイント](src/bin/comm.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html)
 
 `paste -d ',' /etc/passwd /etc/group` は対応する行をカンマで結合します。`-s` は各ファイルのすべての行を 1 つに結合します。各 `-` オペランドは単一の stdin から読み取るため、`paste - -` は入力を行のペアに分割します。区切り文字のリストは C ロケールで循環的に使用されます。`\0` は空の区切り文字を表します。[エントリポイント](src/bin/paste.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html)
 

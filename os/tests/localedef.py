@@ -18,6 +18,13 @@ LOCPATH=/tmp LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
 LC_ALL=C sort -b -k 1,1 /join-left >/tmp/join-left
 LC_ALL=C sort -b -k 1,1 /join-right >/tmp/join-right
 LOCPATH=/tmp LC_ALL=C LC_COLLATE=join-test join /tmp/join-left /tmp/join-right
+LOCPATH=/tmp LC_COLLATE=join-test sort /comm-order
+if LOCPATH=/tmp LC_COLLATE=join-test sort -C /comm-order; then exit 213; fi
+LOCPATH=/tmp LC_COLLATE=join-test sort -C /comm-sorted
+if LOCPATH=/tmp LC_COLLATE=join-test sort -Cu /comm-sorted; then exit 214; fi
+LOCPATH=/tmp LC_COLLATE=join-test sort /comm-right >/tmp/join-right
+LOCPATH=/tmp LC_COLLATE=join-test sort /comm-left |
+    LOCPATH=/tmp LC_COLLATE=join-test comm - /tmp/join-right
 unlink /tmp/join-left
 unlink /tmp/join-right
 unlink /tmp/join-test/LC_COLLATE
@@ -109,8 +116,9 @@ LC_ALL=ru_RU.CP1251 grep -Fix '\xc0\xc0' /case-1251
 LC_ALL=C grep -Fix XX /case-regex
 localedef -i /collation-expansion /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-a
-LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b
+if LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-equivalence-b; then exit 215; fi
 LOCPATH=/tmp LC_COLLATE=custom sort -C /expansion-escaped-weight
+if LOCPATH=/tmp LC_COLLATE=custom sort -Cu /expansion-escaped-weight; then exit 216; fi
 localedef -i /collation-expansion-position /tmp/custom
 LOCPATH=/tmp LC_COLLATE=custom sort /expansion-words
 if localedef -c -i /collation-range /tmp/custom; then exit 205; else case $? in 1) ;; *) exit 206;; esac; fi
@@ -297,6 +305,14 @@ A L2 R2
 A L2 R1
 a L1 R2
 b L0 R0
+b
+A
+a
+\t\tb
+\t\tb
+\tb
+\tA
+a
 LC_NUMERIC
 LC_MESSAGES
 decimal_point=":"
@@ -689,13 +705,17 @@ with TemporaryDirectory() as temporary:
         public = tarfile.TarInfo("usr/lib/locale")
         public.type, public.mode, public.linkname = tarfile.SYMTYPE, 0o777, "/tmp/public"
         tar.addfile(public)
-        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "join", "ls", "unlink",
+        for binary in ("sh", "localedef", "locale", "echo", "date", "strings-probe", "tr", "grep", "sort", "join", "comm", "ls", "unlink",
                        "mkdir", "rmdir"):
             add(f"bin/{binary}", (bins / binary).read_bytes(), 0o755)
         add("checks", script)
         add("join-collation", b"LC_COLLATE\norder_start forward\n<b>\n<a>\n<A> <a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n")
         add("join-left", b"a L1\nb L0\nA L2\n")
         add("join-right", b"a R2\nb R0\nA R1\n")
+        add("comm-order", b"b\na\nA\n")
+        add("comm-sorted", b"b\nA\na\n")
+        add("comm-right", b"A\nb\nb\nb\n")
+        add("comm-left", b"a\nb\nb\n")
         charmap_path = "usr/share/i18n/charmaps/US-ASCII"
         charmap_ascii = (Path(__file__).resolve().parents[1] / "rootfs" / charmap_path).read_bytes()
         charmap_ascii = charmap_ascii.replace(b"END CHARMAP", b"<radix-test> \\x2c\nEND CHARMAP")
@@ -870,12 +890,12 @@ echo ifs-characters-ok
         add("collation-expansion-position", expansion.replace(b"backward\n", b"backward,position\n"))
         add("expansion-equivalence-a", b"ba\nx\n")
         add("expansion-equivalence-b", b"x\nba\n")
-        add("expansion-escaped-weight", b"z\n;\nz\n")
+        add("expansion-escaped-weight", b";\nz\n")
         add("expansion-words", b"y\nab\nx\nba\na\n#;\nb\n")
         add("collation-range", b'LC_COLLATE\norder_start\n...\n<C>\n... ...\n<F>\n'
             b'<Q> <D>\n<R> "<D><E>"\n...\norder_end\nEND LC_COLLATE\n')
         add("collation-range-invalid", b"LC_COLLATE\norder_start\n<D>\n...\n<C>\norder_end\nEND LC_COLLATE\n")
-        add("range-equivalence", b"D\nQ\nD\nDE\nR\nDE\n")
+        add("range-equivalence", b"D\nD\nQ\nDE\nDE\nR\n")
         add("range-words", b"\xf4\x8f\xbf\xbe\nF\nA\nD\nC\nB\nS\n")
         add("collation-cp1251", b"LC_COLLATE\norder_start\n<U044F>\n<U0451>\n...\n<U0410>\norder_end\nEND LC_COLLATE\n")
         add("collation-cp1251-words", b"\xc0\n\xba\n\xb9\n\xff\n\xb8\n")
