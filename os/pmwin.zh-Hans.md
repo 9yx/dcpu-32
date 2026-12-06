@@ -218,6 +218,8 @@ WinGetPhysKeyState 通过图形服务按扫描码读取硬件状态。高位指�
 
 WinGetKeyState 从队列表读取虚拟键。WinSetKeyboardStateTable 在应用程序和服务之间复制整个 256 字节表。接收硬件消息会更新逻辑键和按钮。硬件状态可通过 WinGetPhysKeyState 独立获取。
 
+WinEnablePhysInput 设置桌面是否将硬件键盘和鼠标事件加入队列，并返回先前的状态。WinIsPhysInputEnabled 通过 9P 从图形服务读取该状态。禁用事件入队后，物理键状态和指针位置仍然更新。应用程序仍可投递消息和移动指针。
+
 WinQueryProcessCP 返回来宾 PM 进程的默认代码页 IBM 437。WinSetCp 和 WinQueryCp 通过 9P 访问图形服务保存的队列状态。每个队列的初始代码页为 437，可以独立选择 437、850 或 1004。WinQueryCpList 还包含可用于转换的代码页。WinCpTranslateChar 和 WinCpTranslateString 保留目标代码页中可表示的字符，并将无法表示的字符替换为字节 `0xff`。
 
 图形服务将硬件 WM_CHAR 消息中的字符字节转换为队列的代码页。WinCompareStrings 使用指定国家的排序规则，WinUpper 和 WinUpperChar 使用相应的大写映射。国家代码 0 选择美国规则。对于代码页 500 和 1004，与 CP850 共有的字符使用 CP850 排序权重。WinNextChar 和 WinPrevChar 在受支持的单字节字符串中移动，并分别遵守字符串结束和起始边界。

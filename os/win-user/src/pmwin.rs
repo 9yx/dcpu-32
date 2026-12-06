@@ -672,4 +672,6 @@ pub struct QueueApi {
     pub upper_char: extern "C" fn(&Thread<'_>, u32, u32, u32, u32) -> u32,
     pub next_char: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8) -> *const u8,
     pub prev_char: unsafe extern "C" fn(&Thread<'_>, u32, u32, u32, *const u8, *const u8) -> *const u8,
+    pub enable_phys_input: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub is_phys_input_enabled: extern "C" fn(&Thread<'_>, u32) -> u32,
 }

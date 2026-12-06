@@ -218,6 +218,8 @@ WinGetPhysKeyState はグラフィックスサービスを介してスキャン�
 
 WinGetKeyState はキュー内のテーブルから仮想キーを読み取る。WinSetKeyboardStateTable は 256 バイトのテーブル全体をアプリケーションとサービスの間でコピーする。ハードウェアメッセージを受信すると論理キーとボタンが更新される。ハードウェア状態は WinGetPhysKeyState を介して独立して利用可能である。
 
+WinEnablePhysInput はデスクトップのハードウェアキーボードとポインターのイベントのキュー登録を切り替え、変更前の状態を返します。WinIsPhysInputEnabled はその状態を 9P 経由でグラフィックスサービスから読み取ります。キュー登録を無効にしても、物理キーの状態とポインターの位置は更新されます。アプリケーションによるメッセージ投稿とポインター移動は引き続き利用できます。
+
 WinQueryProcessCP はゲスト PM プロセスの既定コードページである IBM 437 を返します。WinSetCp と WinQueryCp は 9P 経由でグラフィックスサービスのキューの状態を操作します。各キューの初期値は 437 で、437、850、1004 を個別に選択できます。WinQueryCpList には変換専用のコードページも含まれます。WinCpTranslateChar と WinCpTranslateString は変換先のページにない文字をバイト `0xff` に置き換えます。
 
 グラフィックスサービスはハードウェア由来の WM_CHAR の文字バイトをキューのコードページに変換します。WinCompareStrings は国別の照合順序を使い、WinUpper と WinUpperChar は対応する大文字変換を行います。国コード 0 は米国のプロファイルを選択します。コードページ 500 と 1004 では、共通の文字に CP850 の照合ウェイトを使います。WinNextChar と WinPrevChar は対応する 1 バイト文字列の末尾と先頭をそれぞれ越えずに移動します。

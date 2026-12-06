@@ -5729,6 +5729,7 @@ fn check_window_state(
     check_window_enabled(&entry, thread, root, Some(child))?;
     check_window_update(&entry, thread, root, child, visible)?;
     check_window_focus(&entry, thread, child, grandchild)?;
+    check_physical_input_switch(&entry, thread, grandchild)?;
     check_system_modal(&entry, thread, root, child)?;
     check_pointer_capture(&entry, thread, root, child)?;
     check_pointer_position(&entry, thread)?;
@@ -6187,6 +6188,64 @@ fn check_window_focus(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_physical_input_switch(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, window: u32,
+) -> Result<(), u32> {
+    let enable: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(214, b"WINENABLEPHYSINPUT")?) };
+    let enabled: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(264, b"WINISPHYSINPUTENABLED")?) };
+    let raw_key: extern "C" fn(u32, i16) -> i16 =
+        unsafe { core::mem::transmute(entry(212, b"WINGETPHYSKEYSTATE")?) };
+    let pointer: extern "C" fn(&Thread<'_>, u32, Option<&mut Point>) -> u32 =
+        unsafe { core::mem::transmute(entry(96, b"WINQUERYPOINTERPOS")?) };
+    let move_pointer: extern "C" fn(&Thread<'_>, u32, i16, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(95, b"WINSETPOINTERPOS")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let post: PostWindow = unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+    let anchor = thread.anchor();
+    let mut message = Message::default();
+    while peek(thread, anchor, Some(&mut message), 0, 0x70, 0x7a, PM_REMOVE) != 0 {}
+    let mut initial_pointer = Point::new(0, 0);
+    if pointer(thread, HWND_DESKTOP, Some(&mut initial_pointer)) != 1
+        || enabled(thread, HWND_DESKTOP) != 1
+        || enable(thread, HWND_OBJECT, 0) != 0
+        || thread.take_last_error() != 0x0008_1001
+        || enable(thread, HWND_DESKTOP, 0) != 1
+        || enabled(thread, DESKTOP_WINDOW) != 0
+        || enable(thread, DESKTOP_WINDOW, 0) != 0
+    {
+        return Err(line!());
+    }
+
+    write_all(1, b"native PMWIN disabled hardware input\n").map_err(|_| line!())?;
+    let mut key_arrived = false;
+    let mut key_released = false;
+    let mut point = Point::new(0, 0);
+    for _ in 0..128 {
+        let scan_state = raw_key(HWND_DESKTOP, 0x30) as u16;
+        key_arrived |= scan_state & 1 != 0;
+        key_released = key_arrived && scan_state & 0x8000 == 0;
+        if pointer(thread, HWND_DESKTOP, Some(&mut point)) == 1 && point == Point::new(28, 39) && key_released {
+            break;
+        }
+    }
+    if !key_released || point != Point::new(28, 39)
+        || peek(thread, anchor, Some(&mut message), 0, 0x70, 0x7a, PM_REMOVE) != 0
+        || post(thread, window, 0x0601, 0x12, 0x34) != 1
+        || peek(thread, anchor, Some(&mut message), window, 0x0601, 0x0601, PM_REMOVE) != 1
+        || (message.param1, message.param2) != (0x12, 0x34)
+        || move_pointer(thread, HWND_DESKTOP, initial_pointer.x as i16, initial_pointer.y as i16) != 1
+        || enable(thread, DESKTOP_WINDOW, 1) != 0
+        || enabled(thread, HWND_DESKTOP) != 1
+    {
+        return Err(line!());
+    }
+    while peek(thread, anchor, Some(&mut message), 0, 0x70, 0x7a, PM_REMOVE) != 0 {}
     Ok(())
 }
 

@@ -16,6 +16,7 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut child_painted = false;
     let mut pressed = false;
     let mut released = false;
+    let mut disabled_input = false;
     let mut accelerator_keys = 0;
     let mut menu_key = false;
     let mut menu_help = false;
@@ -66,6 +67,15 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert!(pressed);
             assert!(machine.bus.receive_key(b'A', 0x9e, 0));
             released = true;
+        }
+        let disabled = b"native PMWIN disabled hardware input\n";
+        if !disabled_input && output.windows(disabled.len()).any(|line| line == disabled) {
+            let height = machine.bus.hgc().unwrap().frame().height as u16;
+            assert!(machine.bus.receive_key(b'B', 0x30, 0));
+            assert!(machine.bus.receive_key(b'B', 0xb0, 0));
+            assert!(machine.bus.receive_pointer(27, height - 1 - 39, 1, 1));
+            assert!(machine.bus.receive_pointer(28, height - 1 - 39, 2, 0));
+            disabled_input = true;
         }
         let menu = b"native PMWIN menu down key\n";
         if !menu_key && output.windows(menu.len()).any(|line| line == menu) {

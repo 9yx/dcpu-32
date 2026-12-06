@@ -539,6 +539,25 @@ pub(super) extern "C" fn get_phys_key_state(desktop: u32, scan: i16) -> i16 {
     desktop_result(&request).unwrap_or_default() as i16
 }
 
+fn physical_input(thread: &Thread<'_>, desktop: u32, operation: u32) -> u32 {
+    let desktop = session_window(desktop);
+    if desktop != HWND_DESKTOP {
+        thread.record_error(0x0008_1001, &[c"Physical input requires a desktop window."]);
+        return 0;
+    }
+    let request = wire::window_relation(wire::PHYSICAL_INPUT, desktop, operation);
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn enable_phys_input(thread: &Thread<'_>, desktop: u32, enable: u32) -> u32 {
+    let operation = if enable == 0 { wire::PHYS_INPUT_DISABLE } else { wire::PHYS_INPUT_ENABLE };
+    physical_input(thread, desktop, operation)
+}
+
+pub(super) extern "C" fn is_phys_input_enabled(thread: &Thread<'_>, desktop: u32) -> u32 {
+    physical_input(thread, desktop, wire::PHYS_INPUT_QUERY)
+}
+
 pub(super) extern "C" fn query_sys_color(desktop: u32, index: i32, _reserved: i32) -> i32 {
     let request = wire::window_relation(wire::QUERY_SYS_COLOR, session_window(desktop), index as u32);
     desktop_result(&request).unwrap_or(u32::MAX) as i32

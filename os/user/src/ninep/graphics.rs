@@ -480,6 +480,7 @@ pub struct GraphicsExport<'a, D> {
     pm_queues: pm_queue::Queues,
     input: SessionDeviceInput,
     physical_keyboard: PhysicalKeyboard,
+    physical_input_enabled: bool,
     modifier_scans: [u8; 2],
     pointer: [i32; 2],
     routed_pointer: [i32; 2],
@@ -590,6 +591,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     0x12 => self.modifier_scans[1] = scan as u8,
                     _ => {}
                 }
+                if !self.physical_input_enabled { return Ok(()); }
             }
             let modal = self.windows.pm_system_modal();
             if let Some((was_down, lone)) = previous_key {
@@ -646,6 +648,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     /// Resolve session capture or the frontmost published window at this point.
     pub fn enqueue_hardware_pointer(&mut self, x: u16, y: u16, action: u8, buttons: u8) -> Result<(), u32> {
+        self.enqueue_pointer(x, y, action, buttons, true)
+    }
+
+    fn enqueue_pointer(&mut self, x: u16, y: u16, action: u8, buttons: u8, hardware: bool) -> Result<(), u32> {
         if x >= HGC_WIDTH as u16 || y >= HGC_HEIGHT as u16 || action > 6 || buttons > 7 {
             return Err(EINVAL);
         }
@@ -654,7 +660,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             self.pointer_buttons = buttons;
             self.pointer = self.clip_pointer([x.into(), y.into()]);
             self.routed_pointer = self.pointer;
-            self.route_pointer(action, time_us, true)?;
+            if !hardware || self.physical_input_enabled {
+                self.route_pointer(action, time_us, true)?;
+            }
         }
         Ok(())
     }
@@ -833,7 +841,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
 
     fn move_pointer(&mut self, x: i32, y: i32, route: bool) -> Result<(), u32> {
         if route && self.display.graphics_mode() {
-            self.enqueue_hardware_pointer(x as u16, y as u16, 0, self.pointer_buttons)?;
+            self.enqueue_pointer(x as u16, y as u16, 0, self.pointer_buttons, false)?;
             if let Some(move_pointer) = self.pointer_output {
                 move_pointer(self.pointer[0] as u16, self.pointer[1] as u16);
             }
@@ -914,6 +922,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             routed_pointer: [0; 2],
             pointer_clip: POINTER_SCREEN,
             physical_keyboard: PhysicalKeyboard::new(),
+            physical_input_enabled: true,
             modifier_scans: [0x80; 2],
             pointer_buttons: 0,
             pointer_output: None,
@@ -2072,6 +2081,19 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 if operation == pm_queue::SET_QUEUE_CODE_PAGE {
                     self.pm_queues.set_code_page(queue, window, u32::from_le_bytes(range))?;
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::PHYSICAL_INPUT {
+                    if window != 1 { return Err(EINVAL); }
+                    self.pm_queues.query_process(queue)?;
+                    let previous = self.physical_input_enabled;
+                    match u32::from_le_bytes(range) {
+                        pm_queue::PHYS_INPUT_QUERY => {}
+                        pm_queue::PHYS_INPUT_DISABLE => self.physical_input_enabled = false,
+                        pm_queue::PHYS_INPUT_ENABLE => self.physical_input_enabled = true,
+                        _ => return Err(EINVAL),
+                    }
+                    self.pm_queues.set_reply(queue, u32::from(previous));
                     return Ok(record.len());
                 }
                 if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
@@ -6452,6 +6474,65 @@ mod tests {
         assert_eq!(pm_queue::Message::from_bytes(bytes).second, 0x0010_00bd);
         export.close(first);
         assert_eq!(export.write(other, 0, &set(queue, 850)), Err(EBADF));
+    }
+
+    #[test]
+    fn pm_physical_input_switch_preserves_posted_messages_and_device_state() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(false);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, 30).unwrap();
+        export.write(fd, 0, &pm_queue::bind(2, 8)).unwrap();
+        let mut word = [0; 4];
+        export.read(fd, 0, &mut word).unwrap();
+        let queue = u32::from_le_bytes(word);
+        let create = pm_queue::window_request(0, 0, pm_queue::CREATE_WINDOW, 1);
+        export.write(fd, 0, &create).unwrap();
+        export.read(fd, 0, &mut word).unwrap();
+        let hwnd = u32::from_le_bytes(word);
+        export.windows.position_pm(hwnd, [10, 0, 20, 10], true, false, 3).unwrap();
+        export.windows.begin_pm_focus(30, queue, hwnd).unwrap();
+        export.windows.commit_pm_focus(queue, hwnd).unwrap();
+        export.windows.end_pm_focus(queue).unwrap();
+
+        let request = |export: &mut GraphicsExport<'_, Probe<'_>>, desktop, command| {
+            let record = pm_queue::window_relation(pm_queue::PHYSICAL_INPUT, desktop, command);
+            export.write(fd, 0, &record)?;
+            let mut word = [0; 4];
+            assert_eq!(export.read(fd, 0, &mut word), Ok(4));
+            Ok(u32::from_le_bytes(word))
+        };
+        assert_eq!(request(&mut export, 1, pm_queue::PHYS_INPUT_QUERY), Ok(1));
+        assert_eq!(request(&mut export, 2, pm_queue::PHYS_INPUT_DISABLE), Err(EINVAL));
+        assert_eq!(request(&mut export, 1, pm_queue::PHYS_INPUT_DISABLE), Ok(1));
+        assert_eq!(request(&mut export, 1, pm_queue::PHYS_INPUT_QUERY), Ok(0));
+        let y = HGC_HEIGHT as u16 - 4;
+        export.enqueue_hardware_key(u32::from(b'A'), 0x1e, 0).unwrap();
+        export.enqueue_hardware_pointer(11, y, 1, 1).unwrap();
+        assert_eq!(export.physical_keyboard.take_scan_state(0x1e), 0x8001);
+        assert_eq!(export.pointer, [11, i32::from(y)]);
+
+        let read = |export: &mut GraphicsExport<'_, Probe<'_>>, first, last| {
+            export.write(fd, 0, &pm_queue::select(first, last, pm_queue::GET))?;
+            let mut bytes = [0; pm_queue::MESSAGE_BYTES];
+            export.read(fd, 0, &mut bytes)?;
+            Ok(pm_queue::Message::from_bytes(bytes))
+        };
+        assert_eq!(read(&mut export, 0x70, pm_queue::WM_CHAR), Err(EAGAIN));
+        let post = export.open_io(GraphicsNode::PmQueue, O_WRONLY, 30).unwrap();
+        let record = pm_queue::post_window(hwnd, 0x0601, 0x12, 0x34);
+        assert_eq!(export.write(post, 0, &record), Ok(record.len()));
+        let posted = read(&mut export, 0x0601, 0x0601).unwrap();
+        assert_eq!((posted.window, posted.first, posted.second), (hwnd, 0x12, 0x34));
+
+        assert_eq!(request(&mut export, 1, pm_queue::PHYS_INPUT_ENABLE), Ok(0));
+        assert_eq!(request(&mut export, 1, pm_queue::PHYS_INPUT_QUERY), Ok(1));
+        export.enqueue_hardware_key(u32::from(b'B'), 0x30, 0).unwrap();
+        export.enqueue_hardware_pointer(12, y, 2, 0).unwrap();
+        assert_eq!(read(&mut export, pm_queue::WM_CHAR, pm_queue::WM_CHAR).unwrap().window, hwnd);
+        assert_eq!(read(&mut export, 0x72, 0x72).unwrap().window, hwnd);
     }
 
     #[test]

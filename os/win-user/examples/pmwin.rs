@@ -1577,3 +1577,15 @@ pub unsafe extern "C" fn WINPREVCHAR(
 ) -> *const u8 {
     unsafe { (DCPU32_PMWIN_QUEUE.prev_char)(thread, anchor, page, country, start, current) }
 }
+
+#[link_section = ".text.os2.214"]
+#[no_mangle]
+pub extern "C" fn WINENABLEPHYSINPUT(thread: &Thread<'_>, desktop: u32, enable: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.enable_phys_input)(thread, desktop, enable) }
+}
+
+#[link_section = ".text.os2.264"]
+#[no_mangle]
+pub extern "C" fn WINISPHYSINPUTENABLED(thread: &Thread<'_>, desktop: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_phys_input_enabled)(thread, desktop) }
+}
