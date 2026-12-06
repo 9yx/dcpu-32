@@ -45,6 +45,7 @@ struct Invocation {
     goals: Vec<Vec<u8>>,
     macros: Vec<(Vec<u8>, Assignment, Vec<u8>)>,
     environment_overrides: bool,
+    error_policy_explicit: bool,
     dump: bool,
     no_inference_defaults: bool,
 }
@@ -60,8 +61,10 @@ impl Invocation {
                 match flag {
                     b'e' => self.environment_overrides = true,
                     b'i' => self.options.ignore = true,
-                    b'k' => self.options.keep_going = true,
-                    b'S' => self.options.keep_going = false,
+                    b'k' | b'S' => {
+                        self.options.keep_going = flag == b'k';
+                        self.error_policy_explicit = true;
+                    }
                     b'n' => self.options.dry_run = true,
                     b'p' => self.dump = true,
                     b'q' => self.options.question = true,
@@ -97,8 +100,9 @@ impl Invocation {
         let mut result = b"MAKEFLAGS=".to_vec();
         let mut flags = Vec::new();
         for (included, flag) in [
-            (self.environment_overrides, b'e'), (self.options.ignore, b'i'), (self.options.keep_going, b'k'),
-            (self.options.dry_run, b'n'), (self.dump, b'p'), (self.options.question, b'q'),
+            (self.environment_overrides, b'e'), (self.options.ignore, b'i'),
+            (self.error_policy_explicit, if self.options.keep_going { b'k' } else { b'S' }),
+            (self.options.dry_run, b'n'), (self.options.question, b'q'),
             (self.no_inference_defaults, b'r'), (self.options.silent, b's'), (self.options.touch, b't'),
         ] {
             if included { flags.push(flag); }
@@ -112,8 +116,13 @@ impl Invocation {
             result.push(b'j');
             result.extend_from_slice(number(self.options.jobs as u64, &mut [0; 20]));
         }
-        for (name, value, immediate) in description.flag_macros() {
+        let mut macros = description.flag_macros().peekable();
+        if macros.peek().is_some() {
             if result.len() > b"MAKEFLAGS=".len() { result.push(b' '); }
+            result.extend_from_slice(b"--");
+        }
+        for (name, value, immediate) in macros {
+            result.push(b' ');
             result.extend_from_slice(name);
             result.extend_from_slice(if immediate { b"::=" } else { b"=" });
             escape_flag(&mut result, value, immediate);
@@ -363,6 +372,10 @@ fn dump_description(description: &Description) -> Result<(), u32> {
         write_all(1, b"\n")?;
     }
     for (target, rule) in &description.rules {
+        if rule.applies_to_all && !rule.prerequisites.is_empty() {
+            write_all(1, target)?;
+            write_all(1, b":\n")?;
+        }
         write_all(1, target)?;
         write_all(1, b":")?;
         for dependency in &rule.prerequisites {

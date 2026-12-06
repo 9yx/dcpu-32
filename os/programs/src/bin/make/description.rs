@@ -278,8 +278,7 @@ impl Description {
 
     pub fn flag_macros(&self) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
         self.macros.iter()
-            .filter(|(name, entry)| entry.origin >= Origin::InheritedFlags
-                && !matches!(name.as_slice(), b"MAKEFLAGS" | b"CURDIR"))
+            .filter(|(name, entry)| entry.origin >= Origin::InheritedFlags && name.as_slice() != b"MAKEFLAGS")
             .map(|(name, entry)| (name.as_slice(), entry.value.as_slice(), entry.immediate))
     }
 

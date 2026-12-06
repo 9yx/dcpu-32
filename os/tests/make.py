@@ -357,7 +357,7 @@ CURDIR=/wrong ./bin/make -sf /directory.mk root
 CURDIR=/environment /bin/make -esf /directory.mk report
 CURDIR=/wrong /bin/make -sf /directory.mk -f /directory-override.mk report
 MAKEFLAGS='CURDIR=from-flags' ./bin/make -sf /directory.mk root
-/bin/make -sf /directory.mk CURDIR=from-cli report
+/bin/make -sf /directory.mk CURDIR=from-cli root
 MAKE=from-env /bin/make -sf /directory.mk identity
 echo directory-ok
 """
@@ -368,8 +368,9 @@ directory_expected = b"\n".join([
     b"/environment|/environment|/",
     b"from-file|from-file|/",
     b"from-flags|unset|/",
-    b"/tmp|unset|/tmp",
+    b"from-flags|unset|/tmp",
     b"from-cli|from-cli|/",
+    b"from-cli|from-cli|/tmp",
     b"from-env",
     b"directory-ok",
     b"$ exit 0",
@@ -460,6 +461,52 @@ special_expected = b"\n".join([
     b"",
 ])
 
+flags_rules = b""".POSIX:
+.SILENT:
+.SILENT: unrelated
+root:
+	@$(MAKE) -f /flags-child.mk child
+macro-root:
+	@$(MAKE) -f /flags-child.mk macro
+effective:
+	@echo "effective $$MAKEFLAGS"
+sequence: broken independent
+broken:
+	@false
+independent:
+	@echo continued-after-failure
+"""
+flags_child = b""".POSIX:
+child:
+	@echo "child $$MAKEFLAGS"
+macro:
+	@echo 'macro $(-VALUE)'
+"""
+flags_script = b"""set -e
+dump=$(/bin/make -spr -f /flags.mk root)
+case "$dump" in *'child -rs') ;; *) exit 43 ;; esac
+case "$dump" in *'child:'*) exit 44 ;; esac
+case "$dump" in *'.SILENT:
+.SILENT: unrelated'*) ;; *) exit 45 ;; esac
+echo dump-local
+MAKEFLAGS=ks /bin/make -Sf /flags.mk effective
+if MAKEFLAGS=ks /bin/make -Sf /flags.mk sequence 2>/dev/null; then exit 46; else test "$?" -eq 2; fi
+if MAKEFLAGS='-S -k' /bin/make -sf /flags.mk sequence 2>/dev/null; then exit 47; else test "$?" -eq 2; fi
+/bin/make -sf /flags.mk -- '-VALUE=two words' macro-root
+echo flags-ok
+"""
+flags_expected = b"\n".join([
+    b"$ /bin/sh /flags-checks",
+    b"dump-local",
+    b"effective -Ss",
+    b"continued-after-failure",
+    b"macro two words",
+    b"flags-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -493,6 +540,7 @@ with TemporaryDirectory() as temporary:
             ("special.mk", special_rules), ("special-checks", special_script),
             ("special-controls.mk", b".IGNORE: unrelated\n.SILENT:\n"),
             ("named-special.mk", named_special_rules),
+            ("flags.mk", flags_rules), ("flags-child.mk", flags_child), ("flags-checks", flags_script),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -511,6 +559,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /directory-checks\nexit 0\n", directory_expected),
         (b"/bin/sh /pattern-checks\nexit 0\n", pattern_expected),
         (b"/bin/sh /special-checks\nexit 0\n", special_expected),
+        (b"/bin/sh /flags-checks\nexit 0\n", flags_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -522,4 +571,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules and working directories passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags and working directories passed in both profiles")
