@@ -500,6 +500,11 @@ pub struct BitmapResource<'a> {
 }
 
 impl<'a> BitmapResource<'a> {
+    pub fn from_module(module: &'a [u8], id: u16) -> GpiResult<Option<Self>> {
+        dcpu32_ne_resources::os2::resource(module, 2, id).map_err(|_| GpiError::INVALID_PARAMETER)?
+            .map(Self::parse).transpose()
+    }
+
     pub fn parse(bytes: &'a [u8]) -> GpiResult<Self> {
         let invalid = GpiError::INVALID_PARAMETER;
         let header = bytes.get(..14).filter(|header| header.starts_with(b"BM")).ok_or(invalid)?;
@@ -521,6 +526,60 @@ impl<'a> BitmapResource<'a> {
         let palette = metadata.get(length..length + info.colors() * 3).ok_or(invalid)?;
         let pixels = pixels.get(..info.byte_len()?).ok_or(invalid)?;
         Ok(Self { info, colors: palette.as_chunks::<3>().0, pixels })
+    }
+}
+
+/// Caller-owned buffers and output slot for the native bitmap resource loader.
+pub struct LoadBitmap<'call, 'storage> {
+    pub storage: Option<(&'storage mut [u8], &'storage mut [Rgb])>,
+    pub slot: &'call mut Option<Bitmap<'storage>>,
+}
+
+impl LoadBitmap<'_, '_> {
+    pub fn initialize(&mut self, ps: &Gpi<'_>, resource: BitmapResource<'_>, width: u16, height: u16) -> GpiResult<()> {
+        if self.slot.is_some() {
+            return Err(GpiError::INVALID_PARAMETER);
+        }
+        let source = resource.info;
+        let format = BitmapInfo {
+            width: if width == 0 { source.width } else { width },
+            height: if height == 0 { source.height } else { height },
+            bits: source.bits,
+        };
+        let (source_stride, stride) = (source.stride()?, format.stride()?);
+        let source_pixels = resource.pixels.get(..source.byte_len()?).ok_or(GpiError::INVALID_PARAMETER)?;
+        let source_colors = resource.colors.get(..source.colors()).ok_or(GpiError::INVALID_PARAMETER)?;
+        let size = format.byte_len()?;
+        let (pixels, palette) = self.storage.as_ref().ok_or(GpiError::INVALID_PARAMETER)?;
+        if pixels.len() < size || palette.len() < source_colors.len() {
+            return Err(GpiError::CAPACITY);
+        }
+
+        let (pixels, palette) = self.storage.take().unwrap();
+        let pixels = &mut pixels[..size];
+        let palette = &mut palette[..source_colors.len()];
+        for (color, &[blue, green, red]) in palette.iter_mut().zip(source_colors) {
+            *color = Rgb::new(red, green, blue);
+        }
+        if source == format {
+            pixels.copy_from_slice(source_pixels);
+        } else {
+            pixels.fill(0);
+            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                let source_y = y * usize::from(source.height) / usize::from(format.height);
+                let source_row = &source_pixels[source_y * source_stride..][..source_stride];
+                for x in 0..usize::from(format.width) {
+                    let source_x = x * usize::from(source.width) / usize::from(format.width);
+                    if format.bits == 24 {
+                        row[x * 3..][..3].copy_from_slice(&source_row[source_x * 3..][..3]);
+                    } else {
+                        format.set_index(row, x, source.index(source_row, source_x));
+                    }
+                }
+            }
+        }
+        *self.slot = Some(Bitmap::from_initialized(format, palette, pixels, ps.surface.driver_kind())?);
+        Ok(())
     }
 }
 
@@ -584,6 +643,14 @@ impl BitmapInfo {
     fn index(self, row: &[u8], x: usize) -> u8 {
         let bits = usize::from(self.bits);
         (row[x * bits / 8] >> (8 - bits - (x * bits) % 8)) & (255 >> (8 - bits))
+    }
+
+    fn set_index(self, row: &mut [u8], x: usize, index: u8) {
+        let bits = usize::from(self.bits);
+        let shift = 8 - bits - x * bits % 8;
+        let mask = (255u8 >> (8 - bits)) << shift;
+        let byte = &mut row[x * bits / 8];
+        *byte = (*byte & !mask) | (index << shift);
     }
 }
 
@@ -676,11 +743,7 @@ impl<'a> Bitmap<'a> {
             color
         } else {
             let index = dcpu32_pmgre::nearest_index(self.palette, color);
-            let bits = usize::from(self.info.bits);
-            let shift = 8 - bits - x * bits % 8;
-            let mask = (255u8 >> (8 - bits)) << shift;
-            let byte = &mut bytes[row + x * bits / 8];
-            *byte = (*byte & !mask) | (index << shift);
+            self.info.set_index(&mut bytes[row..], x, index);
             self.palette[usize::from(index)]
         }
     }
@@ -1085,6 +1148,26 @@ impl crate::DeviceContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_resource_scales_independent_axes_without_converting_bgr_pels() {
+        let mut screen = [0];
+        let ps = Gpi::new(&mut screen, 1, 1, &[Rgb::BLACK, Rgb::WHITE]).unwrap();
+        let mut pixels = [0xff; 24];
+        let mut palette = [];
+        let mut slot = None;
+        let mut request = LoadBitmap { storage: Some((&mut pixels, &mut palette)), slot: &mut slot };
+        let mut load = |width| request.initialize(&ps, BitmapResource {
+            info: BitmapInfo { width: 2, height: 2, bits: 24 },
+            colors: &[],
+            pixels: &[1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0],
+        }, width, 0);
+        assert_eq!(load(9), Err(GpiError::CAPACITY));
+        load(3).unwrap();
+        let bitmap = slot.unwrap();
+        assert_eq!(bitmap.parameters(), BitmapInfo { width: 3, height: 2, bits: 24 });
+        assert_eq!(bitmap.raster().0, &[1, 2, 3, 1, 2, 3, 4, 5, 6, 0, 0, 0, 7, 8, 9, 7, 8, 9, 10, 11, 12, 0, 0, 0]);
+    }
 
     #[test]
     fn reads_single_plane_os2_bitmap_resource_headers() {

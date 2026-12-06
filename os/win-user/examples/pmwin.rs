@@ -3,7 +3,7 @@
 
 use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
-use dcpu32_gpi::bitmap::Bitmap;
+use dcpu32_gpi::bitmap::{Bitmap, LoadBitmap};
 use dcpu32_win_user::Point;
 use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo, FrameCreateData, PointerImage};
 
@@ -930,6 +930,15 @@ pub unsafe extern "C" fn WINDRAWBITMAP(
     destination: *const Point, foreground: i32, background: i32, flags: u32,
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.draw_bitmap)(ps, bitmap, source, destination, foreground, background, flags) }
+}
+
+#[link_section = ".text.os2.156"]
+#[no_mangle]
+pub extern "C" fn GPILOADBITMAP(
+    thread: &Thread<'_>, ps: Option<&Gpi<'_>>, fd: i32, id: u16, width: i32, height: i32,
+    output: &mut LoadBitmap<'_, '_>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_bitmap)(thread, ps, fd, id, width, height, output) }
 }
 
 #[link_section = ".text.os2.233"]

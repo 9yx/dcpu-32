@@ -137,7 +137,7 @@ impl WindowRegistry {
     }
 }
 
-fn read_resource_module(fd: i32) -> Option<alloc::vec::Vec<u8>> {
+pub(super) fn read_resource_module(fd: i32) -> Option<alloc::vec::Vec<u8>> {
     use dcpu32_user::{fstat, pread, stat::{S_IFMT, S_IFREG}};
 
     let stat = fstat(fd).ok()?;

@@ -4,7 +4,7 @@ use dcpu32_user::{
     close, getpid, ninep::pm_queue as wire, open, poll::{poll, PollFd, POLLIN},
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
-use dcpu32_gpi::{bitmap::Bitmap, Gpi, Rect};
+use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, Rect};
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH};
 use dcpu32_win_user::Point;
@@ -173,6 +173,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     load_menu: window::menu::load,
     create_menu: window::menu::create,
     draw_bitmap,
+    load_bitmap,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -228,6 +229,26 @@ unsafe extern "C" fn draw_bitmap(
 fn owner() -> Option<(u32, u32)> {
     let thread = thread_self();
     (thread != 0).then_some((getpid().ok()?, thread))
+}
+
+extern "C" fn load_bitmap(
+    thread: &Thread<'_>, ps: Option<&Gpi<'_>>, fd: i32, id: u16, width: i32, height: i32,
+    output: &mut LoadBitmap<'_, '_>,
+) -> u32 {
+    let Some(ps) = ps else {
+        thread.record_error(0x0008_207f, &[c"GpiLoadBitmap requires a presentation space."]);
+        return 0;
+    };
+    let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
+        thread.record_error(0x0008_2048, &[c"GpiLoadBitmap received an invalid bitmap dimension."]);
+        return 0;
+    };
+    let module = window::read_resource_module(fd);
+    let Some(resource) = module.as_deref().and_then(|module| BitmapResource::from_module(module, id).ok().flatten()) else {
+        thread.record_error(0x0008_200a, &[c"GpiLoadBitmap could not read the bitmap resource."]);
+        return 0;
+    };
+    u32::from(output.initialize(ps, resource, width, height).is_ok())
 }
 
 fn write_record(fd: i32, record: &[u8]) -> Result<(), u32> {

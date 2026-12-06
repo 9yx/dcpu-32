@@ -1522,7 +1522,7 @@ fn check_menu_construction(
         12, 0, 0, 0, 8, 0, 20, 0, 1, 0, 4, 0,
     ]);
     bitmap[29..32].fill(255);
-    bitmap[74..78].fill(0x11);
+    bitmap[74..78].fill(0x10);
     let path = b"/tmp/pmwin-menu.ne";
     let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
     let result = (|| {
@@ -1561,7 +1561,7 @@ fn check_menu_construction(
         }
         let bitmap_frame = unsafe { standard(thread, &CreateStdWindow { id: 201, ..with_menu }) };
         let bitmap_menu = find(thread, bitmap_frame, FID_SYSMENU + 3);
-        check_bitmap_menu_paint(entry, thread, bitmap_frame, bitmap_menu)?;
+        check_bitmap_menu_paint(entry, thread, bitmap_frame, bitmap_menu, fd)?;
         if destroy(thread, bitmap_frame) != 1 { return Err(line!()); }
         Ok(())
     })();
@@ -1575,7 +1575,7 @@ fn check_menu_construction(
 #[inline(never)]
 fn check_bitmap_menu_paint(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
-    frame: u32, menu: u32,
+    frame: u32, menu: u32, fd: i32,
 ) -> Result<(), u32> {
     use dcpu32_gpi::{device::CachedWindowPs, Point};
     use dcpu32_win_user::pmwin::SWP_SHOW;
@@ -1606,11 +1606,58 @@ fn check_bitmap_menu_paint(
     let ps = slot.presentation().ok_or(line!())?;
     let bottom = bar.height / 2 - 10;
     let pixels = (ps.pel_at(Point::new(4, bottom)), ps.pel_at(Point::new(4, bottom + 1)));
-    let bitmap_drawing = check_draw_bitmap(entry, ps);
+    let bitmap_drawing = check_draw_bitmap(entry, ps).and_then(|()| check_load_bitmap(entry, thread, ps, fd));
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
         return Err(line!());
     }
     bitmap_drawing
+}
+
+#[inline(never)]
+fn check_load_bitmap(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+    ps: &mut dcpu32_gpi::Gpi<'_>, fd: i32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{bitmap::{Bitmap, BitmapInfo, LoadBitmap}, Gpi, Point, Rgb};
+    use dcpu32_user::{lseek, SEEK_CUR};
+    use dcpu32_win_user::{pmwin::DBM_NORMAL, Point as PmPoint};
+
+    let load: extern "C" fn(&Thread<'_>, Option<&Gpi<'_>>, i32, u16, i32, i32, &mut LoadBitmap<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(156, b"GPILOADBITMAP")?) };
+    let last_error: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
+    let draw: unsafe extern "C" fn(
+        Option<&mut Gpi<'_>>, Option<&Bitmap<'_>>, Option<&RectL>, *const PmPoint, i32, i32, u32,
+    ) -> u32 = unsafe { core::mem::transmute(entry(268, b"WINDRAWBITMAP")?) };
+    let offset = lseek(fd, 0, SEEK_CUR).map_err(|_| line!())?;
+    let mut pixels = [0; 16];
+    let mut palette = [Rgb::BLACK; 16];
+    let mut bitmap = None;
+    let mut record = LoadBitmap { storage: Some((&mut pixels, &mut palette)), slot: &mut bitmap };
+    if load(thread, Some(ps), fd, 1, -1, 0, &mut record) != 0
+        || last_error(thread, thread.anchor()) != 0x0008_2048
+        || load(thread, Some(ps), fd, 999, 0, 0, &mut record) != 0
+        || last_error(thread, thread.anchor()) != 0x0008_200a
+        || load(thread, Some(ps), fd, 1, 0, 0, &mut record) != 0
+        || record.slot.is_some() || record.storage.is_none()
+        || load(thread, Some(ps), fd, 1, 16, 1, &mut record) != 1
+        || record.storage.is_some() || lseek(fd, 0, SEEK_CUR) != Ok(offset)
+    {
+        return Err(line!());
+    }
+
+    let bitmap = bitmap.as_ref().ok_or(line!())?;
+    let dest = PmPoint { x: 40, y: 4 };
+    if bitmap.parameters() != (BitmapInfo { width: 16, height: 1, bits: 4 })
+        || unsafe { draw(Some(ps), Some(bitmap), None, &dest, 0, 0, DBM_NORMAL) } != 1
+        || ps.pel_at(Point::new(40, 4)) != Ok(Rgb::WHITE)
+        || ps.pel_at(Point::new(41, 4)) != Ok(Rgb::WHITE)
+        || ps.pel_at(Point::new(42, 4)) != Ok(Rgb::BLACK)
+        || ps.pel_at(Point::new(43, 4)) != Ok(Rgb::BLACK)
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]

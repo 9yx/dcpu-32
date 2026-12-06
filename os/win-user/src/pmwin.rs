@@ -570,4 +570,7 @@ pub struct QueueApi {
     pub draw_bitmap: unsafe extern "C" fn(
         Option<&mut dcpu32_gpi::Gpi<'_>>, Option<&Bitmap<'_>>, Option<&RectL>, *const Point, i32, i32, u32,
     ) -> u32,
+    pub load_bitmap: extern "C" fn(
+        &Thread<'_>, Option<&dcpu32_gpi::Gpi<'_>>, i32, u16, i32, i32, &mut dcpu32_gpi::bitmap::LoadBitmap<'_, '_>,
+    ) -> u32,
 }
