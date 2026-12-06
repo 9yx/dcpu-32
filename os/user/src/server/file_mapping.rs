@@ -124,8 +124,8 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     pub const fn with_typed_ram_mappings(
-        mut self, borrow: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
-        selected: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
+        mut self, borrow: BorrowShared,
+        selected: BorrowShared,
         usage: fn(u32, u32) -> Result<u64, u32>,
         region: fn(u32, u32, u32, u64) -> Result<[u32; 3], u32>,
     ) -> Self {
@@ -393,12 +393,12 @@ impl<D: BlockDevice> Server<'_, D> {
             if let Some((owner, extent)) = borrowed {
                 let address = if let Some(bitmap) = selected {
                     let pool_end = (u64::BITS - bitmap.leading_zeros()) * PAGE_SIZE;
-                    if owner != dcpu32_os_abi::SERVER_PID || pool_end > extent.bytes { return Err(EIO); }
+                    if pool_end > extent.bytes { return Err(EIO); }
                     let mapping = SharedMapping {
                         request: SharedMapRequest { offset: bitmap, ..request }, lease,
                         bytes: rounded, staging: extent.address,
                     };
-                    (self.borrow_selected)(caller, mapping, max_write)?
+                    (self.borrow_selected)(caller, owner, mapping, max_write)?
                 } else {
                     let bytes = u64::from(extent.bytes).saturating_sub(request.offset)
                         .min(u64::from(rounded)) as u32;
@@ -407,8 +407,7 @@ impl<D: BlockDevice> Server<'_, D> {
                     };
                     let mapping = SharedMapping { request, lease, bytes, staging };
                     if description.typed_memory == Some(TypedMemoryMode::KeepAvailable) {
-                        if owner != dcpu32_os_abi::SERVER_PID { return Err(EIO); }
-                        (self.borrow_keep_available)(caller, mapping, max_write)?
+                        (self.borrow_keep_available)(caller, owner, mapping, max_write)?
                     } else {
                         (self.borrow_shared)(caller, owner, mapping, max_write)?
                     }

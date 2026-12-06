@@ -799,6 +799,13 @@ mod tests {
         let borrow_pixel = VmRequest {
             backing: Some(MappingBacking { staging: mapped + PAGE, ..borrow.backing.unwrap() }), ..borrow
         };
+        for (destination, offset) in [(BORROW_KEEP_AVAILABLE, 0), (BORROW_SELECTED_PAGES, 1)] {
+            let typed = VmRequest {
+                destination, backing: Some(MappingBacking { offset, ..borrow_pixel.backing.unwrap() }),
+                ..borrow_pixel
+            };
+            assert_eq!(unsafe { memory.virtual_memory_in(base, typed) }, Err(EFAULT));
+        }
         assert_eq!(unsafe { memory.virtual_memory_in(base, borrow_pixel) }, Ok(START));
         assert_eq!(tables(client).mapping(START) & FRAME, framebuffer);
         assert_eq!(memory.frames.shared_refs(framebuffer), 2);

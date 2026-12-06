@@ -1078,6 +1078,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self
     }
 
+    pub const fn with_typed_ram(mut self, allocate: fn(usize) -> Result<crate::SharedRam, u32>) -> Self {
+        self.standard = self.standard.with_typed_ram(super::TYPED_RAM_BYTES, allocate);
+        self
+    }
+
     pub fn attach_input(&mut self, read: fn(&mut [u8]) -> Result<usize, u32>) {
         self.input_events = Some(read);
     }

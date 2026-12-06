@@ -1599,7 +1599,8 @@ impl Kernel {
             (process_abi::READ_ARGUMENTS, caller) if !self.is_service(caller) => {
                 self.read_process_arguments(caller, frame.regs[A], frame.regs[B], frame.regs[C] as usize, &mut transfer);
             }
-            (vm::ALLOC_CONTIGUOUS, slot) if slot != SERVER => self.tasks[slot].error(EPERM),
+            (vm::ALLOC_CONTIGUOUS, slot) if slot != SERVER
+                && !(slot == GRAPHICS_SLOT && self.services & BOOT_GRAPHICS != 0) => self.tasks[slot].error(EPERM),
             (operation @ (vm::MAP | vm::UNMAP | vm::PROTECT | vm::PUBLISH_PRIVATE | vm::ADVISE
                 | vm::MEMORY_LOCK | vm::DMA_MAP | vm::ALLOC_CONTIGUOUS), slot) => {
                 let [length, protection, flags, destination] = frame.payload();
@@ -1686,7 +1687,8 @@ impl Kernel {
                     };
                     if !matches!(ceiling, 0 | vm::PROT_WRITE)
                         || (mode != 0
-                            && (!matches!(mode, vm::BORROW_KEEP_AVAILABLE | vm::BORROW_SELECTED_PAGES) || source != SERVER))
+                            && (!matches!(mode, vm::BORROW_KEEP_AVAILABLE | vm::BORROW_SELECTED_PAGES)
+                                || !matches!(source, SERVER | GRAPHICS_SLOT)))
                     {
                         return self.tasks[SERVER].error(EINVAL);
                     }
@@ -2554,24 +2556,29 @@ mod tests {
     }
 
     #[test]
-    fn only_posix_service_can_allocate_contiguous_ram() {
+    fn only_device_tree_services_can_allocate_contiguous_ram() {
         let mut kernel = boot_four_with_services(BOOT_ARCHIVE | BOOT_GRAPHICS);
         let args = [vm::PAGE_SIZE, 0, 0, 0];
-        for slot in [CLIENT, GRAPHICS_SLOT, ARCHIVE_SLOT] {
+        for slot in [CLIENT, ARCHIVE_SLOT] {
             run(&mut kernel, slot, vm::ALLOC_CONTIGUOUS, 0, args);
             assert_eq!(kernel.tasks[slot].frame.regs[EX], u32::MAX);
             assert_eq!(kernel.tasks[slot].frame.payload()[0], EPERM);
         }
-        kernel.current = SERVER;
-        let mut frame = kernel.tasks[SERVER].frame;
-        frame.complete(vm::ALLOC_CONTIGUOUS, 0, args);
-        kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |r| {
-            assert_eq!((r.root, r.operation, r.address, r.length),
-                       (frame.root, vm::ALLOC_CONTIGUOUS, 0, vm::PAGE_SIZE));
-            Ok(vm::START)
-        });
-        assert_eq!(kernel.tasks[SERVER].frame.regs[EX], 0);
-        assert_eq!(kernel.tasks[SERVER].frame.payload(), [vm::START, 0, 0, 0]);
+        for slot in [SERVER, GRAPHICS_SLOT] {
+            kernel.current = slot;
+            let mut frame = kernel.tasks[slot].frame;
+            frame.complete(vm::ALLOC_CONTIGUOUS, 0, args);
+            kernel.syscall_trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!(), |r| {
+                assert_eq!((r.root, r.operation, r.address, r.length),
+                           (frame.root, vm::ALLOC_CONTIGUOUS, 0, vm::PAGE_SIZE));
+                Ok(vm::START)
+            });
+            assert_eq!(kernel.tasks[slot].frame.regs[EX], 0);
+            assert_eq!(kernel.tasks[slot].frame.payload(), [vm::START, 0, 0, 0]);
+        }
+        kernel.services &= !BOOT_GRAPHICS;
+        run(&mut kernel, GRAPHICS_SLOT, vm::ALLOC_CONTIGUOUS, 0, args);
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload()[0], EPERM);
     }
 
     #[test]

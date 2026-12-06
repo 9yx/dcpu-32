@@ -115,7 +115,7 @@ pub use viewer_control::{
     CLIPBOARD_VIEWER_BYTES, CLIPBOARD_VIEWER_PATH, CLIPBOARD_VIEWER_SET_REPLY_BYTES, CLIPBOARD_VIEWER_SET_SYNC,
     CLIPBOARD_VIEWER_SUCCESSOR,
 };
-pub use devices::{EntropySource, StandardDevices};
+pub use devices::{EntropySource, StandardDevices, TYPED_RAM_BYTES};
 #[cfg(feature = "exfat")]
 pub use exfat::{ExfatExport, ExfatNodes};
 #[cfg(feature = "graphics")]

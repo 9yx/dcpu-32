@@ -66,7 +66,7 @@ static mut DEVICE_SESSION: Session<StandardDevices> =
     Session::new(
         StandardDevices::with_entropy(entropy::fill)
             .with_sysmem(dcpu32_user::SharedRam::allocate)
-            .with_typed_ram(64 * 1024, dcpu32_user::SharedRam::allocate_contiguous)
+            .with_typed_ram(dcpu32_user::ninep::TYPED_RAM_BYTES, dcpu32_user::SharedRam::allocate_contiguous)
             .with_clock(|| clock_gettime(CLOCK_REALTIME))
             .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) }),
         IO_BUFFER_MAX as u32,

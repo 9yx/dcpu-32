@@ -3,7 +3,7 @@
 pub const MAP: u32 = 43;
 pub const UNMAP: u32 = 44;
 pub const PROTECT: u32 = 45;
-/// POSIX service only. B is a nonzero page-multiple byte length.
+/// POSIX service or enabled graphics service only. B is a nonzero page-multiple byte length.
 /// A, C, X and Y must be zero. Returns a read/write virtual address in B
 /// backed by shared, zeroed, physically contiguous ordinary RAM.
 pub const ALLOC_CONTIGUOUS: u32 = 282;
@@ -34,9 +34,9 @@ pub const MAP_SHARED_CALLER: u32 = 73;
 /// (zero or PROT_WRITE). SharedMapping.staging is the source virtual address.
 /// The byte count describes the accessible prefix and offset is its file offset.
 /// The final partial page is zeroed beyond the prefix and its source must be writable.
-/// Y is zero, BORROW_KEEP_AVAILABLE for POSIX-owned backing whose pages
-/// should not count as occupied, or BORROW_SELECTED_PAGES for POSIX-owned
-/// backing with a bitmap of pool pages instead of a byte offset.
+/// Y is zero, BORROW_KEEP_AVAILABLE for pool pages that should stay
+/// available, or BORROW_SELECTED_PAGES for a bitmap of pool pages instead
+/// of a byte offset. The pool owner is the POSIX or enabled graphics service.
 pub const BORROW_SHARED_CALLER: u32 = 74;
 pub const BORROW_KEEP_AVAILABLE: u32 = 1;
 /// SharedMapping.staging is the pool base, request.offset is the page

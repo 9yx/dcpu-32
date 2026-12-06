@@ -57,7 +57,7 @@ pub(crate) fn map_dma(physical: u32, bytes: usize) -> Result<u32, u32> {
     invoke(dcpu32_os_abi::vm::DMA_MAP, physical as *mut u8, [bytes as u32, 0, 0, 0])
 }
 
-/// Allocate physically contiguous shared backing in the POSIX service.
+/// Allocate physically contiguous shared backing in a device-tree service.
 pub fn allocate_contiguous_shared(length: usize) -> Result<*mut u8, u32> {
     let length = u32::try_from(length).map_err(|_| EOVERFLOW)?;
     invoke(dcpu32_os_abi::vm::ALLOC_CONTIGUOUS, core::ptr::null_mut(), [length, 0, 0, 0])
@@ -188,14 +188,14 @@ pub fn borrow_shared_caller(
     borrow_shared(caller, owner, mapping, writable, 0)
 }
 
-/// Map POSIX-owned backing without occupying pages in the usage query.
-pub fn borrow_shared_keep_available(caller: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
-    borrow_shared(caller, dcpu32_os_abi::SERVER_PID, mapping, writable, dcpu32_os_abi::vm::BORROW_KEEP_AVAILABLE)
+/// Map pool backing without occupying pages in the usage query.
+pub fn borrow_shared_keep_available(caller: u32, owner: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
+    borrow_shared(caller, owner, mapping, writable, dcpu32_os_abi::vm::BORROW_KEEP_AVAILABLE)
 }
 
 /// Map the selected pool pages in ascending order into one virtual range.
-pub fn borrow_shared_selected(caller: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
-    borrow_shared(caller, dcpu32_os_abi::SERVER_PID, mapping, writable, dcpu32_os_abi::vm::BORROW_SELECTED_PAGES)
+pub fn borrow_shared_selected(caller: u32, owner: u32, mapping: SharedMapping, writable: bool) -> Result<u32, u32> {
+    borrow_shared(caller, owner, mapping, writable, dcpu32_os_abi::vm::BORROW_SELECTED_PAGES)
 }
 
 fn borrow_shared(caller: u32, owner: u32, mapping: SharedMapping, writable: bool, mode: u32) -> Result<u32, u32> {

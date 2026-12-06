@@ -67,6 +67,7 @@ static mut GRAPHICS_SESSION: Session<GraphicsExport<'static, Hercules>> = Sessio
         .with_ptys(unsafe { &mut *core::ptr::addr_of_mut!(PTY_EXPORT) })
         .with_gre_segments(dcpu32_user::SharedRam::allocate)
         .with_sysmem(dcpu32_user::SharedRam::allocate)
+        .with_typed_ram(dcpu32_user::SharedRam::allocate_contiguous)
         .with_system_menu_trees(dcpu32_user::SharedRam::allocate)
         .with_fonts(unsafe { &mut *core::ptr::addr_of_mut!(FONT_STORAGE) })
         .with_gpi_fonts(unsafe { &mut *core::ptr::addr_of_mut!(GPI_FONT_STORAGE) })

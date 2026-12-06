@@ -8,6 +8,7 @@ use crate::{
 };
 
 pub(crate) const TYPED_RAM_QID: u64 = 0x1_0011;
+pub const TYPED_RAM_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeviceNode {
