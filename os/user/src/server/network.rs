@@ -165,6 +165,7 @@ pub trait NetworkPort {
         deliver: &mut dyn FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<usize, u32>;
     fn send(&mut self, handle: u8, bytes: &[u8]) -> Result<usize, u32>;
+    fn datagram_send_ready(&mut self, handle: u8, peer: SocketAddr, count: usize) -> Result<(), u32>;
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32>;
     /// Returns successfully without delivering a record once the read side reaches EOF.
     fn receive_datagram(

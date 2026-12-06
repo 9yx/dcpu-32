@@ -72,8 +72,11 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
-            wait_for_output(process, b"POSIX UDP receive ready\n")
+            wait_for_output(process, b"POSIX UDP send queue full\n")
             prime_arp(peer, guest)
+            for byte in b"12345":
+                assert receive_udp(peer, guest) == bytes([byte])
+            wait_for_output(process, b"POSIX UDP receive ready\n")
             peer.sendto(udp_frame(bytes(i % 251 for i in range(1472))), guest)
             assert receive_udp(peer, guest) == bytes(range(8))
             peer.sendto(udp_frame(b""), guest)

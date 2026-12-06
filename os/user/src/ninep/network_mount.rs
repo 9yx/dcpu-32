@@ -286,6 +286,11 @@ impl NetworkPort for NetworkMount<'_> {
         }
     }
 
+    fn datagram_send_ready(&mut self, handle: u8, peer: SocketAddr, count: usize) -> Result<(), u32> {
+        let peer = self.scoped_address(handle, peer)?;
+        self.control(handle, format_args!("send-ready {}!{} {}", peer.ip(), peer.port(), count))
+    }
+
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32> {
         let connection = self.connection(handle)?;
         let peer = self.scoped_address(handle, peer)?;

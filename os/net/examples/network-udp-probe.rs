@@ -489,6 +489,18 @@ mod guest {
         assert_eq!(listen(socket, 1), Err(EOPNOTSUPP));
         assert_eq!(send(socket, b"x", 0), Err(EDESTADDRREQ));
         assert_eq!(sendto_ipv4(socket, &[0; IPV4_UDP_PAYLOAD_MAX + 1], 0, remote), Err(EMSGSIZE));
+        for byte in b"1234" {
+            assert_eq!(sendto_ipv4(socket, &[*byte], MSG_DONTWAIT, remote), Ok(1));
+        }
+        assert_eq!(sendto_ipv4(socket, b"5", MSG_DONTWAIT, remote), Err(EAGAIN));
+        let timeout = dcpu32_user::socket::SO_SNDTIMEO;
+        setsockopt_timeval(socket, SOL_SOCKET, timeout, Timeval { tv_sec: 0, tv_usec: 3_000 }).unwrap();
+        let start = monotonic_micros().unwrap();
+        assert_eq!(sendto_ipv4(socket, b"5", 0, remote), Err(EAGAIN));
+        assert!(monotonic_micros().unwrap() >= start + 3_000);
+        setsockopt_timeval(socket, SOL_SOCKET, timeout, Timeval { tv_sec: 0, tv_usec: 0 }).unwrap();
+        write(1, b"POSIX UDP send queue full\n").unwrap();
+        assert_eq!(sendto_ipv4(socket, b"5", 0, remote), Ok(1));
         let alias = dup(socket).unwrap();
         let mut readiness = [PollFd::new(alias, POLLIN)];
         assert_eq!(poll(&mut readiness, 0), Ok(0));

@@ -83,6 +83,11 @@ impl NetworkPort for NetworkNamespaces<'_> {
         mount.send(local, bytes)
     }
 
+    fn datagram_send_ready(&mut self, handle: u8, peer: SocketAddr, count: usize) -> Result<(), u32> {
+        let (mount, local) = self.owner(handle)?;
+        mount.datagram_send_ready(local, peer, count)
+    }
+
     fn send_datagram(&mut self, handle: u8, peer: SocketAddr, bytes: &[u8]) -> Result<(), u32> {
         let (mount, local) = self.owner(handle)?;
         mount.send_datagram(local, peer, bytes)

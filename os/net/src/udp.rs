@@ -391,9 +391,7 @@ impl<'a> Sessions<'a> {
         })
     }
 
-    pub fn send(
-        &mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8], addresses: &[IpCidr],
-    ) -> Result<(), u32> {
+    fn checked_destination(&self, id: u32, peer: IpEndpoint, count: usize, addresses: &[IpCidr]) -> Result<IpEndpoint, u32> {
         let entry = self.find(id)?;
         if entry.send_closed {
             return Err(EPIPE);
@@ -402,9 +400,31 @@ impl<'a> Sessions<'a> {
         check_peer(entry, peer, addresses)?;
         let family = peer.addr.version();
         let limit = if family == IpVersion::Ipv6 { IPV6_UDP_PAYLOAD_MAX } else { UDP_PAYLOAD_MAX };
-        if bytes.len() > limit {
+        if count > limit {
             return Err(dcpu32_user::EMSGSIZE);
         }
+        Ok(peer)
+    }
+
+    pub fn send_ready(&self, sockets: &SocketSet<'_>, id: u32, peer: IpEndpoint, count: usize, addresses: &[IpCidr])
+        -> Result<(), u32>
+    {
+        self.checked_destination(id, peer, count, addresses)?;
+        let socket = sockets.get::<Socket>(self.find(id)?.socket);
+        let available = socket.payload_send_capacity() - socket.send_queue();
+        if !socket.can_send() || count > available {
+            return Err(EAGAIN);
+        }
+        // The socket's enqueue still checks contiguous space and wrap padding.
+        Ok(())
+    }
+
+    pub fn send(
+        &mut self, sockets: &mut SocketSet<'_>, id: u32, peer: IpEndpoint, bytes: &[u8], addresses: &[IpCidr],
+    ) -> Result<(), u32> {
+        let peer = self.checked_destination(id, peer, bytes.len(), addresses)?;
+        let family = peer.addr.version();
+        let entry = self.find(id)?;
         if entry.local.port == 0 {
             self.bind(sockets, id, wildcard(entry.family.version), 0)?;
         }
@@ -438,6 +458,28 @@ mod tests {
     use super::*;
     use crate::ephemeral::FIRST_PORT;
     use smoltcp::iface::SocketStorage;
+
+    #[test]
+    fn send_readiness_checks_the_datagram_without_binding_or_enqueueing() {
+        let mut storage = [SocketStorage::EMPTY; UDP_SESSIONS];
+        let mut buffers = UdpBuffers::new();
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut sessions = Sessions::new(&mut sockets, &mut buffers, || Ok(0));
+        let id = sessions.allocate(IpVersion::Ipv4, 1).unwrap();
+        let peer = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 9000);
+        let handle = sessions.find(id).unwrap().socket;
+        assert_eq!(sessions.send_ready(&sockets, id, peer, UDP_PAYLOAD_MAX, &[]), Ok(()));
+        assert_eq!(sessions.local(id).unwrap().port, 0);
+        assert_eq!(sockets.get::<Socket>(handle).send_queue(), 0);
+        for _ in 0..QUEUE_PACKETS {
+            sessions.send(&mut sockets, id, peer, &[], &[]).unwrap();
+        }
+        // Empty datagrams use slots even though they use no payload bytes.
+        assert_eq!(sockets.get::<Socket>(handle).send_queue(), 0);
+        assert_eq!(sessions.send_ready(&sockets, id, peer, 0, &[]), Err(EAGAIN));
+        assert_eq!(sessions.send_ready(&sockets, id, peer, UDP_PAYLOAD_MAX + 1, &[]), Err(dcpu32_user::EMSGSIZE));
+        assert_eq!(sessions.send_ready(&sockets, id, IpEndpoint::new(peer.addr, 0), 0, &[]), Err(EINVAL));
+    }
 
     #[test]
     fn multicast_subscription_follows_the_last_socket_and_open_reference() {

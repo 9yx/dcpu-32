@@ -209,6 +209,11 @@ impl<'a, D: Device> TcpExport<'a, D> {
                 let source = self.interface.get_source_address(&address);
                 udp.connect(sockets, id, IpEndpoint::new(address, port), source, self.interface.ip_addrs())
             }
+            (Some("send-ready"), Some(endpoint), Some(count), None) => {
+                let (address, port) = address_and_port(endpoint)?;
+                let count = count.parse::<usize>().map_err(|_| EINVAL)?;
+                udp.send_ready(sockets, id, IpEndpoint::new(address, port), count, self.interface.ip_addrs())
+            }
             (Some("disconnect"), None, None, None) => udp.disconnect(id),
             (Some("shutdown"), Some(direction), None, None) => {
                 let (receive, send) = shutdown_directions(direction)?;

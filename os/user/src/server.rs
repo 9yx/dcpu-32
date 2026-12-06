@@ -1946,19 +1946,27 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             if let Some(wait) = transfer.internet_wait.as_mut() {
                 let caller = transfer.endpoint;
-                let attributed = !matches!(wait.operation, InternetOperation::Datagram(network::DatagramRequest::Send { .. }));
                 let mut selected = None;
-                let mut admit = || !attributed || *selected.get_or_insert_with(|| (self.deferred_cpu_client)(caller));
+                let mut admit = || *selected.get_or_insert_with(|| (self.deferred_cpu_client)(caller));
                 let reply = match *now.get_or_insert_with(self.poll_clock) {
                     Ok(now) => {
                         let expired = wait.expires.is_some_and(|expires| now >= expires);
                         if !expired && now < wait.retry_at {
                             continue;
                         }
-                        if let Some(mask) = wait.operation.readiness_mask() {
-                            let ready = expired || self.network.as_mut().is_none_or(|network| {
-                                network.events(wait.handle).map_or(true, |events| events & mask != 0)
-                            });
+                        let ready = match wait.operation {
+                            InternetOperation::Datagram(network::DatagramRequest::Send { peer, count }) => {
+                                Some(expired || self.network.as_mut().is_none_or(|network| {
+                                    network.datagram_send_ready(wait.handle, peer, count) != Err(crate::EAGAIN)
+                                }))
+                            }
+                            operation => operation.readiness_mask().map(|mask| {
+                                expired || self.network.as_mut().is_none_or(|network| {
+                                    network.events(wait.handle).map_or(true, |events| events & mask != 0)
+                                })
+                            }),
+                        };
+                        if let Some(ready) = ready {
                             // Accept still checks descriptor availability when the listen queue is empty.
                             if !ready && !matches!(wait.operation, InternetOperation::Accept(_)) {
                                 wait.retry_at = now.saturating_add(INTERNET_POLL_US);
