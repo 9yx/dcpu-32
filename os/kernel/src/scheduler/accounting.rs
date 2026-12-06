@@ -57,17 +57,22 @@ impl Kernel {
         self.dispatched_at = now;
     }
 
+    /// Resolve service CPU to the client of the POSIX server or its backend.
+    pub(super) fn service_client(&self, running: usize) -> Option<usize> {
+        self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner))
+    }
+
     pub fn account_trap(&mut self, now: u32, syscall: bool) {
         let running = self.current;
         // POSIX and its backend can both serve the same client.
-        let client = self.reply_owner[running].map(|owner| self.reply_owner[owner].unwrap_or(owner));
+        let client = self.service_client(running);
         let thread = client.unwrap_or(running);
         let bill = self.tasks[thread].leader_slot();
         let user_us = now.wrapping_sub(self.dispatched_at);
         self.charge_round_robin(running, user_us);
-        let defer_sporadic = syscall && client.is_none() && self.tasks[running].scheduling.has_nominal_budget();
+        let defer_sporadic = syscall && self.tasks[thread].scheduling.has_active_sporadic_budget();
         if !defer_sporadic {
-            self.charge_sporadic(running, u64::from(user_us));
+            self.charge_sporadic(thread, u64::from(user_us));
         }
         self.groups.charge(self.tasks[bill].cgroup,u64::from(user_us));
         let elapsed = u64::from(user_us);

@@ -45,6 +45,10 @@ impl SporadicBudget {
         if self.pending == self.max_pending { 0 } else { self.available }
     }
 
+    pub(super) fn active_capacity(&self) -> u64 {
+        if self.activation.is_some() { self.available } else { 0 }
+    }
+
     pub(super) fn parameters(&self) -> (u64, u64, usize) {
         (self.initial, self.period, self.max_pending)
     }

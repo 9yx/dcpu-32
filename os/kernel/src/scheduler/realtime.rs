@@ -50,8 +50,8 @@ impl Scheduling {
         }
     }
 
-    pub fn has_nominal_budget(&self) -> bool {
-        self.sporadic.as_ref().is_some_and(|(_, budget)| budget.nominal_capacity() != 0)
+    pub fn has_active_sporadic_budget(&self) -> bool {
+        self.sporadic.as_ref().is_some_and(|(_, budget)| budget.active_capacity() != 0)
     }
 
     pub fn with_sporadic_priority(mut self, priority: i32) -> Option<Self> {
@@ -82,10 +82,13 @@ impl Scheduling {
         if self.policy == SCHED_RR {
             return self.remaining;
         }
-        let normal = super::clock::quantum_us(nice);
-        match self.sporadic.as_ref().map(|(_, budget)| budget.nominal_capacity()) {
-            Some(capacity) if capacity != 0 => u64::from(normal).min(capacity) as u32,
-            _ => normal,
+        self.limit_to_sporadic_budget(super::clock::quantum_us(nice))
+    }
+
+    pub fn limit_to_sporadic_budget(&self, quantum: u32) -> u32 {
+        match self.sporadic.as_ref().map(|(_, budget)| budget.active_capacity()) {
+            Some(capacity) if capacity != 0 => u64::from(quantum).min(capacity) as u32,
+            _ => quantum,
         }
     }
 }
@@ -203,23 +206,32 @@ impl Kernel {
         earliest
     }
 
+    fn sporadic_execution_ready(&self, slot: usize) -> bool {
+        let task = &self.tasks[slot];
+        task.runnable()
+            || (!task.stopped && task.state == State::AwaitingReply
+                && backend_slots(self.services).chain([SERVER]).any(|executor| {
+                    self.tasks[executor].runnable() && self.service_client(executor) == Some(slot)
+                }))
+    }
+
     fn refresh_sporadic(&mut self) {
         let mut pending = self.realtime_queue.sporadic;
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
             pending &= pending - 1;
-            let task = &mut self.tasks[slot];
-            if !task.thread_alive() {
+            if !self.tasks[slot].thread_alive() {
                 self.realtime_queue.sporadic &= !(1 << slot);
                 continue;
             }
-            let runnable = task.runnable();
-            let Some((_, budget)) = task.scheduling.sporadic.as_mut() else { continue };
+            let runnable = self.sporadic_execution_ready(slot);
+            let scheduling = &mut self.tasks[slot].scheduling;
+            let Some((_, budget)) = scheduling.sporadic.as_mut() else { continue };
             if !runnable {
                 budget.end_activation();
             }
             let promoted = budget.replenish(self.clock_elapsed);
-            if promoted && runnable {
+            if runnable && (promoted || scheduling.order == 0) {
                 self.realtime_tail(slot);
             }
         }
@@ -228,11 +240,11 @@ impl Kernel {
     pub(super) fn realtime_tail(&mut self, slot: usize) {
         if self.mutex_priority_floor(slot) != 0 {
             self.realtime_queue.tail += 1;
-            let runnable = self.tasks[slot].runnable();
+            let activate = self.tasks[slot].scheduling.sporadic.is_some() && self.sporadic_execution_ready(slot);
             let scheduling = &mut self.tasks[slot].scheduling;
             scheduling.order = self.realtime_queue.tail;
             scheduling.remaining = RR_QUANTUM_US;
-            if runnable {
+            if activate {
                 if let Some((_, budget)) = scheduling.sporadic.as_mut() {
                     budget.activate(self.clock_elapsed);
                 }
@@ -253,18 +265,17 @@ impl Kernel {
         let mut blocked = false;
         if self.tasks[slot].thread_alive() {
             self.charge_sporadic(slot, elapsed);
-            let task = &mut self.tasks[slot];
             // End the activation before advancing the clock, which can wake
             // a thread whose blocking syscall has already passed its deadline.
-            if !task.runnable() {
-                if let Some((_, budget)) = task.scheduling.sporadic.as_mut() {
+            if !self.sporadic_execution_ready(slot) {
+                if let Some((_, budget)) = self.tasks[slot].scheduling.sporadic.as_mut() {
                     budget.end_activation();
                     blocked = true;
                 }
             }
         }
         self.sample_clock(now);
-        if blocked && self.tasks[slot].runnable() {
+        if blocked && self.sporadic_execution_ready(slot) {
             self.realtime_tail(slot);
         }
         self.rotate();
@@ -327,7 +338,9 @@ impl Kernel {
                 {
                     service_rank = service_rank.max(self.rank(slot, inherited[slot]));
                 }
-                self.tasks[slot].scheduling.order = 0;
+                if task.scheduling.sporadic.is_none() || !self.sporadic_execution_ready(slot) {
+                    self.tasks[slot].scheduling.order = 0;
+                }
             }
         }
         if service_rank > best.0 {
@@ -496,6 +509,70 @@ mod tests {
         assert_eq!(kernel.current, CLIENT);
         kernel.account_dispatch(100);
         kernel
+    }
+
+    fn account_ipc_trap(kernel: &mut Kernel, op: u32, endpoint: u32, words: [u32; 4], entered: u32, finished: u32) {
+        use crate::scheduler::{B, EX};
+
+        kernel.account_trap(entered, true);
+        kernel.sample_clock(u64::from(entered));
+        let mut frame = kernel.tasks[kernel.current].frame;
+        frame.regs[EX] = op;
+        frame.regs[A] = endpoint;
+        frame.regs[B..B + 4].copy_from_slice(&words);
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |_| unreachable!());
+        kernel.account_kernel(entered, u64::from(finished));
+        kernel.account_dispatch(finished);
+    }
+
+    #[test]
+    fn synchronous_posix_and_9p_work_share_the_callers_sporadic_budget() {
+        use crate::scheduler::Receive;
+        use dcpu32_os_abi::{ARCHIVE_PID, CALL_EXCHANGE_BUFFER, CLOCK_MONOTONIC_US, SERVER_PID};
+
+        let mut kernel = sporadic_syscall_kernel();
+        for service in [SERVER, ARCHIVE_SLOT] {
+            kernel.tasks[service].state = State::Receiving(Receive::Plain);
+        }
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        assert_eq!(kernel.current, SERVER);
+        assert_eq!(kernel.dispatch_quantum(), 12);
+
+        account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 106, 108);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.dispatch_quantum(), 7);
+        account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 111, 115);
+
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.tasks[CLIENT].scheduling.assigned_priority(), 2);
+        assert_eq!(kernel.current, 3);
+        kernel.sample_clock(140);
+        kernel.rotate();
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn deferring_the_posix_reply_ends_the_clients_sporadic_activation() {
+        use crate::scheduler::Receive;
+        use dcpu32_os_abi::{CLOCK_MONOTONIC_US, DEFER_REPLY, SERVER_PID};
+
+        let mut kernel = sporadic_syscall_kernel();
+        kernel.tasks[SERVER].state = State::Receiving(Receive::Plain);
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        assert_eq!(kernel.current, SERVER);
+        let client = kernel.tasks[CLIENT].pid;
+        account_ipc_trap(&mut kernel, DEFER_REPLY, client, [0; 4], 105, 107);
+        assert_eq!(kernel.reply_owner[SERVER], None);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 7);
+        assert_eq!(kernel.sporadic_delay(), Some(33));
+
+        assert_eq!(kernel.current, SERVER);
+        account_ipc_trap(&mut kernel, CLOCK_MONOTONIC_US, 0, [0; 4], 114, 118);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 7);
+        let (_, budget) = kernel.tasks[CLIENT].scheduling.sporadic.as_ref().unwrap();
+        assert_eq!(budget.nominal_capacity(), 8);
+        assert_eq!(budget.next_replenishment(), Some(140));
     }
 
     #[test]

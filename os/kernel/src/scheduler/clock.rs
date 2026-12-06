@@ -156,7 +156,15 @@ impl Kernel {
 
     pub fn dispatch_quantum(&self) -> u32 {
         let task = &self.tasks[self.current];
-        self.group_quantum(task.scheduling.dispatch_limit(task.nice))
+        let limit = task.scheduling.dispatch_limit(task.nice);
+        let limit = if self.has_sporadic() {
+            self.service_client(self.current).map_or(limit, |client| {
+                self.tasks[client].scheduling.limit_to_sporadic_budget(limit)
+            })
+        } else {
+            limit
+        };
+        self.group_quantum(limit)
     }
 
     pub fn timer_delay(&self) -> u32 {
