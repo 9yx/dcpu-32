@@ -7,8 +7,10 @@ extern crate alloc;
 mod collation;
 #[path = "common/display.rs"]
 mod display;
+#[path = "common/time_locale.rs"]
+mod time_locale;
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use dcpu32_programs::{
     accounts, calendar_format,
@@ -19,8 +21,9 @@ use dcpu32_programs::{
 use dcpu32_user::{
     allocator::Allocator, close, dirent::DirEntry, fstat, fstatat, isatty, lstat, open, read_dir,
     readlinkat, stat, tcgetwinsize,
+    calendar::TimeLocale,
     ffi::wcwidth,
-    stat::{Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
+    stat::{Stat, Timespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EIO, ELOOP, ENAMETOOLONG, ENOMEM, O_CLOEXEC, O_DIRECTORY,
     O_NOFOLLOW, O_RDONLY, PATH_MAX,
@@ -154,13 +157,18 @@ fn run(start: &Startup<'_>) -> i32 {
             columns: usize::try_from(wcwidth(value as i32)).ok(),
         }, NameCharacter::UNDECODED)
     });
-    let now = if options.long() { clock_gettime(CLOCK_REALTIME).map_or(0, |time| time.tv_sec) } else { 0 };
+    let (now, timestamp_locale) = if options.long() {
+        (clock_gettime(CLOCK_REALTIME).unwrap_or_default(), time_locale::from_environment(start))
+    } else {
+        (Timespec::default(), dcpu32_user::ffi::time_locale())
+    };
     let collate = (!matches!(options.sort, Sort::DirectoryOrder)).then(|| collation::from_environment(start));
     let mut listing = Listing {
         options,
         collate,
         decode_name: decode.as_ref().map(|decode| decode as &NameDecoder<'_>),
         timezone: start.environment().find_map(|item| item.strip_prefix(b"TZ=")).unwrap_or(b"UTC0"),
+        timestamp_locale,
         width,
         now,
         line: Vec::new(),
@@ -190,8 +198,9 @@ struct Listing<'a, C> {
     collate: Option<C>,
     decode_name: Option<&'a NameDecoder<'a>>,
     timezone: &'a [u8],
+    timestamp_locale: &'a TimeLocale,
     width: usize,
-    now: i64,
+    now: Timespec,
     line: Vec<u8>,
     printed: bool,
     status: i32,
@@ -451,11 +460,11 @@ impl<C: Fn(&[u8], &[u8]) -> Ordering> Listing<'_, C> {
             } else {
                 self.push_number(info.st_size.max(0) as u64);
             }
-            let seconds = self.options.time.select(info).tv_sec;
-            let mut date = String::new();
-            calendar_format::long_listing_date(&mut date, seconds, self.now, self.timezone)
-                .map_err(|_| EIO)?;
-            self.line.extend_from_slice(date.as_bytes());
+            calendar_format::long_listing_date(&mut |bytes| {
+                self.line.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
+                self.line.extend_from_slice(bytes);
+                Ok(())
+            }, self.options.time.select(info), self.now, self.timezone, self.timestamp_locale)?;
             self.line.push(b' ');
         }
         let prefix = self.line.len() - start;

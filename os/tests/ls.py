@@ -9,11 +9,12 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 
-def add(archive, name, mode, *, data=None, link=None, uid=0, gid=0):
+def add(archive, name, mode, *, data=None, link=None, uid=0, gid=0, mtime=0):
     entry = tarfile.TarInfo(name)
     entry.mode = mode
     entry.uid = uid
     entry.gid = gid
+    entry.mtime = mtime
     if data is not None:
         entry.size = len(data)
         archive.addfile(entry, BytesIO(data))
@@ -76,6 +77,18 @@ cases = [
     (b"LC_CTYPE=C.UTF-8 COLUMNS=6 ls -x /wide", "a   b\u0301\nc   界\n".encode(), 0),
     (b"LC_CTYPE=C.UTF-8 COLUMNS=6 ls -m /wide | cat", "a, b\u0301, \nc, 界\n".encode(), 0),
     (b"LC_CTYPE=C.UTF-8 ls /unicode-quirks | cat", b"e\xc2\x85x\nx\xffy\n", 0),
+    (b"LC_TIME=ru_RU.UTF-8 ls -l link",
+     re.compile(rb"lrwxrwxrwx 1 root root \d+ " + re.escape("янв.  1  1970 link -> nested\n".encode())), 0),
+    (b"LC_ALL=C LC_TIME=ru_RU.UTF-8 ls -l link",
+     re.compile(rb"lrwxrwxrwx 1 root root \d+ Jan  1  1970 link -> nested\n"), 0),
+    (b"ls -ld /dates/recent /dates/old /dates/future",
+     b"-rw-r--r-- 1 root root 0 Nov 15  2023 /dates/future\n"
+     b"-rw-r--r-- 1 root root 0 May 14  2023 /dates/old\n"
+     b"-rw-r--r-- 1 root root 0 May 17 22:13 /dates/recent\n", 0),
+    (b"localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null", b"", 0),
+    (b"LOCPATH=/tmp LC_TIME=timefmt ls -l link | cat",
+     re.compile(rb"lrwxrwxrwx 1 root root \d+ " + re.escape("янв.  1  1970 link -> nested\n".encode("cp1251"))), 0),
+    (b"LC_TIME=ru_RU.UTF-8 date -u +%b", "нояб.\n".encode(), 0),
 ]
 
 with TemporaryDirectory() as directory:
@@ -88,9 +101,16 @@ with TemporaryDirectory() as directory:
         add(archive, "bin/printf", 0o755, data=binary.with_name("printf").read_bytes())
         add(archive, "bin/stty", 0o755, data=binary.with_name("stty").read_bytes())
         add(archive, "bin/cat", 0o755, data=binary.with_name("cat").read_bytes())
+        add(archive, "bin/localedef", 0o755, data=binary.with_name("localedef").read_bytes())
+        add(archive, "bin/date", 0o755, data=binary.with_name("date").read_bytes())
         add(archive, "etc", 0o755)
         add(archive, "etc/passwd", 0o644, data=b"root:x:0:0:root:/:/bin/sh\n")
         add(archive, "etc/group", 0o644, data=b"root:x:0:\n")
+        add(archive, "russian-time.src", 0o644, data=b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n')
+        add(archive, "dates", 0o755)
+        add(archive, "dates/recent", 0o644, data=b"", mtime=1_684_361_600)
+        add(archive, "dates/old", 0o644, data=b"", mtime=1_684_102_400)
+        add(archive, "dates/future", 0o644, data=b"", mtime=1_700_086_400)
         add(archive, "blocks", 0o755)
         add(archive, "blocks/one", 0o644, data=b"1", uid=42, gid=77)
         add(archive, "blocks/two", 0o644, data=bytes(1025))

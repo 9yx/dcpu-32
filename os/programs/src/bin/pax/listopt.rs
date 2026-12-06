@@ -13,8 +13,9 @@ use dcpu32_programs::{
     printf::{self, Spec},
 };
 use dcpu32_user::{
-    EINVAL, EIO, accounts,
-    stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG},
+    EINVAL, ENOMEM, accounts,
+    calendar::{TimeLocale, format::format_localized},
+    stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Timespec},
 };
 
 const FILE_DATA: &[u8] = b"c_filedata";
@@ -22,8 +23,9 @@ const FILE_DATA: &[u8] = b"c_filedata";
 pub(super) fn write_long(
     reader: &Reader<'_>,
     member: &Member,
-    now: i64,
+    now: Timespec,
     timezone: &[u8],
+    locale: &TimeLocale,
 ) -> Result<(), u32> {
     let entry = Entry {
         reader,
@@ -56,17 +58,16 @@ pub(super) fn write_long(
         };
         line.extend_from_slice(number(size, &mut [0; 20]));
     }
-    let mut stamp = String::new();
-    if !reader.removed(b"mtime") {
-        calendar_format::long_listing_date(&mut stamp, member.mtime.tv_sec, now, timezone)
-            .map_err(|_| EIO)?;
-    }
     line.push(b' ');
-    line.extend_from_slice(if stamp.is_empty() {
-        b"? ? ?"
-    } else {
-        stamp.as_bytes()
-    });
+    let stamp = line.len();
+    if !reader.removed(b"mtime") {
+        calendar_format::long_listing_date(
+            &mut |bytes| append_date_bytes(&mut line, bytes), member.mtime, now, timezone, locale,
+        )?;
+    }
+    if line.len() == stamp {
+        line.extend_from_slice(b"? ? ?");
+    }
     line.push(b' ');
     line.extend_from_slice(&member.name);
     if matches!(member.kind, Kind::Symlink | Kind::Hardlink) {
@@ -191,6 +192,7 @@ impl ListFormat {
         reader: &mut Reader<'_>,
         member: &Member,
         timezone: &[u8],
+        locale: &TimeLocale,
         original_link: Option<&[u8]>,
     ) -> Result<bool, u32> {
         let mut consumed = false;
@@ -234,7 +236,7 @@ impl ListFormat {
             };
             let value = match kind {
                 b'M' => Cow::Owned(permissions(mode(&entry, key)?).to_vec()),
-                b'T' => Cow::Owned(date(&entry, key, timezone)?.into_bytes()),
+                b'T' => Cow::Owned(date(&entry, key, timezone, locale)?),
                 b'F' | b'L' => pathname(&entry, key, *kind),
                 b'D' if matches!(mode(&entry, b"")? & S_IFMT, S_IFBLK | S_IFCHR) => {
                     spec = spec.conversion(b's').map_err(|_| EINVAL)?;
@@ -405,14 +407,14 @@ fn device(entry: &Entry<'_, '_>) -> Result<String, u32> {
     Ok(format!("{major},{minor}"))
 }
 
-fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8]) -> Result<String, u32> {
+fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8], locale: &TimeLocale) -> Result<Vec<u8>, u32> {
     let (key, pattern) = match key.iter().position(|&byte| byte == b'=') {
         Some(split) => (&key[..split], &key[split + 1..]),
         None => (key, b"%b %e %H:%M %Y".as_slice()),
     };
     let checked_key = if key.is_empty() { b"mtime" } else { key };
     if entry.reader.removed(checked_key) {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let epoch = match key {
         b"" | b"mtime" => Some(entry.member.mtime.tv_sec),
@@ -427,15 +429,16 @@ fn date(entry: &Entry<'_, '_>, key: &[u8], timezone: &[u8]) -> Result<String, u3
         },
     };
     let Some(epoch) = epoch else {
-        return Ok(String::new());
+        return Ok(Vec::new());
     };
     let local = LocalTime::new(epoch, timezone).ok_or(EINVAL)?;
-    let mut output = String::new();
-    calendar_format::format(
-        &mut output,
-        core::str::from_utf8(pattern).map_err(|_| EINVAL)?,
-        &local,
-    )
-    .map_err(|_| EIO)?;
+    let mut output = Vec::new();
+    format_localized(&mut |bytes: &[u8]| append_date_bytes(&mut output, bytes), pattern, &local, locale)?;
     Ok(output)
+}
+
+fn append_date_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
+    output.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
+    output.extend_from_slice(bytes);
+    Ok(())
 }

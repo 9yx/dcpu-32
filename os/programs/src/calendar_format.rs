@@ -1,6 +1,10 @@
 //! Calendar formatting for guest utilities.
 use core::fmt::{self, Write};
-use dcpu32_user::{calendar::format::{self as calendar, CalendarField, CalendarFields}, EIO};
+use dcpu32_user::{
+    calendar::{TimeLocale, format::{self as calendar, CalendarField, CalendarFields}},
+    stat::Timespec,
+    EIO,
+};
 
 use crate::calendar::LocalTime;
 
@@ -11,16 +15,25 @@ pub fn format(out: &mut impl Write, pattern: &str, time: &LocalTime<'_>) -> fmt:
     }, pattern.as_bytes(), time).map_err(|_| fmt::Error)
 }
 
-pub fn long_listing_date(out: &mut impl Write, seconds: i64, now: i64, timezone: &[u8]) -> fmt::Result {
-    let pattern = if (0..180 * 86_400).contains(&now.saturating_sub(seconds)) {
-        "%b %e %H:%M"
-    } else {
-        "%b %e  %Y"
-    };
-    if let Some(time) = LocalTime::new(seconds, timezone).or_else(|| LocalTime::new(seconds, b"UTC0")) {
-        format(out, pattern, &time)?;
+pub fn long_listing_date(
+    out: &mut impl FnMut(&[u8]) -> Result<(), u32>,
+    timestamp: Timespec, now: Timespec, timezone: &[u8], locale: &TimeLocale,
+) -> Result<(), u32> {
+    if let Some(time) = LocalTime::new(timestamp.tv_sec, timezone).or_else(|| LocalTime::new(timestamp.tv_sec, b"UTC0")) {
+        calendar::format_localized(out, listing_pattern(timestamp, now), &time, locale)?;
     }
     Ok(())
+}
+
+fn listing_pattern(timestamp: Timespec, now: Timespec) -> &'static [u8] {
+    // Half the mean Gregorian year (365.2425 days).
+    const HALF_YEAR: i64 = 15_778_476;
+    let age = (now.tv_sec.saturating_sub(timestamp.tv_sec), now.tv_nsec - timestamp.tv_nsec);
+    if ((0, 0)..=(HALF_YEAR, 0)).contains(&age) {
+        b"%b %e %H:%M"
+    } else {
+        b"%b %e  %Y"
+    }
 }
 
 impl CalendarFields for LocalTime<'_> {
@@ -68,6 +81,16 @@ mod tests {
         assert_eq!(render(1_710_053_999, zone, "%a %b %e %T %Z %Y %z"), "Sun Mar 10 01:59:59 EST 2024 -0500");
         assert_eq!(render(1_710_054_000, zone, "%c %Z %z %r"), "Sun Mar 10 03:00:00 2024 EDT -0400 03:00:00 AM");
         assert_eq!(render(-1, b"", "%D %X %% %s %j %Od"), "12/31/69 23:59:59 % -1 365 31");
+    }
+
+    #[test]
+    fn listing_recency_respects_subsecond_boundaries() {
+        let now = Timespec::new(1_700_000_000, 100);
+        assert_eq!(listing_pattern(Timespec::new(now.tv_sec, 101), now), b"%b %e  %Y");
+        assert_eq!(listing_pattern(Timespec::new(now.tv_sec, 100), now), b"%b %e %H:%M");
+        let boundary = now.tv_sec - 15_778_476;
+        assert_eq!(listing_pattern(Timespec::new(boundary, 100), now), b"%b %e %H:%M");
+        assert_eq!(listing_pattern(Timespec::new(boundary, 99), now), b"%b %e  %Y");
     }
 
     #[test]

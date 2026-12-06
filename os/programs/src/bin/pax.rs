@@ -24,6 +24,8 @@ mod rename;
 mod stream;
 #[path = "pax/tar.rs"]
 mod tar;
+#[path = "common/time_locale.rs"]
+mod time_locale;
 
 use alloc::{collections::BTreeMap, format, vec, vec::Vec};
 use archive::{Format, Kind, Reader};
@@ -32,7 +34,7 @@ use dcpu32_programs::{
     io::{diagnostic, write_all},
     startup::Startup,
 };
-use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, fstat, open, pattern::fnmatch, stat};
+use dcpu32_user::{EINVAL, EIO, O_CLOEXEC, O_RDONLY, calendar::TimeLocale, fstat, open, pattern::fnmatch, stat, stat::Timespec};
 use extract::Extractor;
 use rename::Naming;
 use stream::{Fd, Writer};
@@ -347,7 +349,12 @@ fn run(start: &Startup<'_>) -> i32 {
         } else if options.write {
             write_archive(&options, &operands, &mut naming, tmpdir)
         } else {
-            read_archive(&options, &operands, &mut naming, timezone)
+            let locale = if !options.read && (options.verbose || options.list_format.is_some()) {
+                time_locale::from_environment(start)
+            } else {
+                dcpu32_user::ffi::time_locale()
+            };
+            read_archive(&options, &operands, &mut naming, timezone, locale)
         }
     });
     match result {
@@ -389,6 +396,7 @@ fn read_archive(
     patterns: &[&[u8]],
     naming: &mut Naming<'_>,
     timezone: &[u8],
+    locale: &TimeLocale,
 ) -> Result<(), u32> {
     let input = match options.archive.as_deref() {
         Some(path) if path != b"-" => Some(Fd(open(path, O_RDONLY | O_CLOEXEC)?)),
@@ -407,9 +415,9 @@ fn read_archive(
     let long_listing = !options.read && options.verbose && options.list_format.is_none();
     let now = if long_listing {
         dcpu32_user::time::clock_gettime(dcpu32_user::time::CLOCK_REALTIME)
-            .map_or(0, |time| time.tv_sec)
+            .unwrap_or_default()
     } else {
-        0
+        Timespec::default()
     };
     let mut listed_links = BTreeMap::<u64, Vec<u8>>::new();
     let mut failed = false;
@@ -528,13 +536,13 @@ fn read_archive(
         } else {
             if let Some(format) = &options.list_format {
                 failed |=
-                    !format.write(&mut reader, &member, timezone, original_link.as_deref())?;
+                    !format.write(&mut reader, &member, timezone, locale, original_link.as_deref())?;
             } else {
                 if long_listing {
                     if let Some(target) = listed_target {
                         naming.listed_hardlink(&mut member, target)?;
                     }
-                    listopt::write_long(&reader, &member, now, timezone)?;
+                    listopt::write_long(&reader, &member, now, timezone, locale)?;
                 } else {
                     print_name(1, &member.name)?;
                 }

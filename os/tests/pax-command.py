@@ -189,6 +189,10 @@ verbose_script = rb"""set -e
 cd /tmp
 TZ=EST5 pax -v -f /verbose.tar >verbose-tar
 cmp verbose-tar /verbose-tar-expected
+TZ=EST5 LC_TIME=ru_RU.UTF-8 pax -v -f /verbose.tar report >verbose-localized
+cmp verbose-localized /verbose-localized-expected
+TZ=EST5 LC_TIME=ru_RU.UTF-8 pax -f /verbose.tar -o 'listopt=%(mtime=%b|%e)T' report >time-localized
+cmp time-localized /time-localized-expected
 TZ=EST5 pax -v -f /devices.tar -o 'mtime:=946684800' >verbose-devices
 cmp verbose-devices /verbose-devices-expected
 TZ=EST5 pax -v -f /verbose.cpio >verbose-cpio
@@ -902,6 +906,8 @@ with TemporaryDirectory() as directory:
                 b"-rw-r--r-- 1 0 0 0 Dec 31  1999 alias == report\n"
                 b"lrwxrwxrwx 1 0 0 6 Dec 31  1999 link -> report\n"
             ),
+            "verbose-localized-expected": "-rw-r----- 1 legacy staff 4 дек. 31  1999 report\n".encode(),
+            "time-localized-expected": "дек.|31\n".encode(),
             "verbose-devices-expected": (
                 b"crw-r--r-- 1 0 0 12,34 Dec 31  1999 character\n"
                 b"brw-r--r-- 1 0 0 7,1 Dec 31  1999 block\n"
