@@ -8,6 +8,20 @@ pub const FS_SIZEBORDER: u32 = 0x0800;
 pub const FID_SYSMENU: u16 = 0x8002;
 pub const FID_CLIENT: u16 = 0x8008;
 
+/// Native parameters for WinCreateStdWindow.
+#[repr(C)]
+pub struct CreateStdWindow {
+    pub parent: u32,
+    pub style: u32,
+    pub flags: *const u32,
+    pub client_class: *const u8,
+    pub title: *const u8,
+    pub client_style: u32,
+    pub module: u32,
+    pub id: u16,
+    pub client: *mut u32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameControls {
     pub system_menu: u32,

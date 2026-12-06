@@ -80,7 +80,10 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
         }
         WM_CREATE => {
             let create = unsafe { &*(second as *const CreateWindow) };
-            if first != create.id as usize || first != create.control as usize || create.style != 0 {
+            let standard_client = create.id == u32::from(dcpu32_win_user::pmwin::FID_CLIENT) && first == 0;
+            if (!standard_client && first != create.id as usize)
+                || first != create.control as usize || create.style != 0
+            {
                 record(0xf);
                 return 1;
             }
@@ -1001,6 +1004,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
     check_frame_class(&entry, test, &mut thread, hab)?;
     check_frame_format(&entry, test, &mut thread)?;
+    check_standard_window(&entry, &mut thread)?;
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1078,6 +1082,68 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_standard_window(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{CreateStdWindow, FID_CLIENT, FID_SYSMENU};
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let text: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16 =
+        unsafe { core::mem::transmute(entry(17, b"WINQUERYWINDOWTEXT")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+
+    let flags = 0xc9;
+    let mut client = 0;
+    let mut request = CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &flags, client_class: c"ProbeWindow".as_ptr().cast(),
+        title: c"Standard".as_ptr().cast(), client_style: 0, module: 0, id: 73, client: &mut client,
+    };
+    let frame = unsafe { create(thread, &request) };
+    let title = find(thread, frame, FID_SYSMENU + 1);
+    let vertical = find(thread, frame, FID_SYSMENU + 4);
+    let horizontal = find(thread, frame, FID_SYSMENU + 5);
+    if frame == 0 || ![title, vertical, horizontal, client].iter().all(|&window| window != 0)
+        || find(thread, frame, FID_CLIENT) != client || find(thread, HWND_DESKTOP, 73) != frame
+        || find(thread, frame, FID_SYSMENU) != 0
+    {
+        return Err(line!());
+    }
+    let mut caption = [0; 9];
+    if unsafe { text(thread, frame, 9, caption.as_mut_ptr()) } != 8 || &caption != b"Standard\0" {
+        return Err(line!());
+    }
+    if set(thread, &WindowPos { flags: SWP_SIZE | SWP_NOADJUST, width: 80, height: 100, window: frame,
+        ..WindowPos::default() }) != 1
+    {
+        return Err(line!());
+    }
+    let mut bounds = WindowPos::default();
+    if query(thread, client, Some(&mut bounds)) != 1
+        || (bounds.x, bounds.y, bounds.width, bounds.height) != (4, 18, 56, 63)
+        || destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0
+    {
+        return Err(line!());
+    }
+
+    request.client_class = c"MissingClient".as_ptr().cast();
+    client = u32::MAX;
+    if unsafe { create(thread, &request) } != 0 || client != 0 || find(thread, HWND_DESKTOP, 73) != 0 {
+        return Err(line!());
+    }
+    request.client_class = core::ptr::null();
+    let frame = unsafe { create(thread, &request) };
+    if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
         return Err(line!());
     }
     Ok(())

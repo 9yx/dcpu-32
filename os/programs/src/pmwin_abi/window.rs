@@ -16,7 +16,7 @@ use dcpu32_win_user::Point;
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
 mod frame;
-pub(super) use frame::format_frame;
+pub(super) use frame::{create_std_window, format_frame};
 
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
@@ -34,11 +34,11 @@ struct Class {
     info: ClassInfo,
 }
 
-#[derive(Clone, Copy)]
 struct WindowProcedure {
     hwnd: u32,
     queue_fd: i32,
     proc: WindowProc,
+    title: Option<dcpu32_user::allocator::Buffer<u8>>,
 }
 
 struct ProcessWindows {
@@ -60,7 +60,7 @@ static WINDOWS: WindowRegistry = WindowRegistry {
     table: UnsafeCell::new(ProcessWindows {
         process: 0,
         classes: [const { None }; CLASS_LIMIT],
-        procedures: [None; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
+        procedures: [const { None }; dcpu32_win_user::pmwin::WINDOW_CAPACITY],
     }),
 };
 
@@ -82,7 +82,7 @@ impl WindowRegistry {
         let table = unsafe { &mut *self.table.get() };
         if table.process != process {
             table.classes = [const { None }; CLASS_LIMIT];
-            table.procedures.fill(None);
+            for entry in &mut table.procedures { *entry = None; }
             table.process = process;
         }
         let result = action(table);
@@ -119,14 +119,14 @@ pub(super) extern "C" fn query_window_proc(hwnd: u32) -> Option<WindowProc> {
 fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
-        *slot = Some(WindowProcedure { hwnd, queue_fd, proc });
+        *slot = Some(WindowProcedure { hwnd, queue_fd, proc, title: None });
         true
     }).unwrap_or(false)
 }
 
 fn forget_window_proc(hwnd: u32) {
     WINDOWS.with_table(|table| {
-        if let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_some_and(|entry| entry.hwnd == hwnd)) {
+        if let Some(slot) = table.procedures.iter_mut().find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd)) {
             *slot = None;
         }
     });
@@ -135,7 +135,7 @@ fn forget_window_proc(hwnd: u32) {
 pub(super) fn close_queue(fd: i32) -> Result<(), u32> {
     WINDOWS.with_table(|table| {
         for slot in &mut table.procedures {
-            if slot.is_some_and(|entry| entry.queue_fd == fd) { *slot = None; }
+            if slot.as_ref().is_some_and(|entry| entry.queue_fd == fd) { *slot = None; }
         }
     });
     close(fd)
@@ -906,12 +906,33 @@ pub(super) fn query_text_length(thread: &mut Thread<'_>, hwnd: u32, sent: bool) 
 fn run_window_params(
     thread: &mut Thread<'_>, hwnd: u32, message: u32, params: &mut dcpu32_win_user::pmwin::WindowParams, sent: bool,
 ) -> usize {
+    if let Some(result) = frame::title_params(thread, hwnd, message, params) {
+        return usize::from(result);
+    }
     let parameter = params as *mut _ as usize;
     if sent {
         thread.dispatch_sent(hwnd, message, parameter, 0)
     } else {
         call_local_window(thread, hwnd, message, parameter, 0)
     }
+}
+
+fn with_title<T>(hwnd: u32, action: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd)?;
+        Some(action(entry.title.as_deref().unwrap_or_default()))
+    }).flatten()
+}
+
+fn store_title(hwnd: u32, bytes: &[u8]) -> bool {
+    let mut buffer = dcpu32_user::allocator::Buffer::new();
+    if bytes.len() > u16::MAX as usize || buffer.extend(bytes).is_err() { return false; }
+    WINDOWS.with_table(|table| {
+        let Some(entry) = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)
+        else { return false; };
+        entry.title = Some(buffer);
+        true
+    }).unwrap_or(false)
 }
 
 fn call_local_window(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
@@ -1054,6 +1075,10 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     let Some(name) = (unsafe { class_name(create.class) }) else { return 0; };
     let Some(class) = window_class(name) else { return 0; };
+    create_named_window(thread, queue, create, name, class)
+}
+
+fn create_named_window(thread: &mut Thread<'_>, queue: i32, create: &CreateWindow, name: &[u8], class: ClassInfo) -> u32 {
     let Some(proc) = class.proc else { return 0; };
 
     let parent = match create.parent {
@@ -1242,15 +1267,20 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
 pub(super) unsafe extern "C" fn set_mult_window_pos(
     thread: &mut Thread<'_>, anchor: u32, positions: *const WindowPos, count: u16,
 ) -> u32 {
-    use dcpu32_win_user::pmwin::{QW_PARENT, WINDOW_CAPACITY};
-
     let length = usize::from(count);
     if !thread.valid_anchor(anchor) || (length != 0 && positions.is_null()) { return 0; }
     if length == 0 { return 1; }
-    let Some(queue) = queue_descriptor(thread) else { return 0; };
 
     let mut records = dcpu32_user::allocator::Buffer::new();
     if records.extend(unsafe { core::slice::from_raw_parts(positions, length) }).is_err() { return 0; }
+    set_window_positions(thread, &records)
+}
+
+fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
+    use dcpu32_win_user::pmwin::{QW_PARENT, WINDOW_CAPACITY};
+
+    if records.is_empty() { return 1; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
     let parent = query_window(thread, records[0].window, QW_PARENT, 0);
     if parent == 0 { return 0; }
     let mut originals = [WindowPos::default(); WINDOW_CAPACITY];
@@ -1281,8 +1311,8 @@ pub(super) unsafe extern "C" fn set_mult_window_pos(
         return 0;
     }
 
-    let streaming = length > WINDOW_CAPACITY;
-    if streaming && write_record(queue.1, &wire::window_request(count, 0, wire::BEGIN_POSITION_BATCH, 0)).is_err() {
+    let streaming = records.len() > WINDOW_CAPACITY;
+    if streaming && write_record(queue.1, &wire::window_request(records.len() as u16, 0, wire::BEGIN_POSITION_BATCH, 0)).is_err() {
         return 0;
     }
     let header = if streaming { wire::POSITION_BATCH_CHUNK } else { wire::POSITION_BATCH_HEADER };

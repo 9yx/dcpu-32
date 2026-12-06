@@ -4,7 +4,7 @@
 use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
 use dcpu32_win_user::Point;
-use dcpu32_win_user::pmwin::CursorInfo;
+use dcpu32_win_user::pmwin::{CreateStdWindow, CursorInfo};
 
 #[path = "pmwin/rects.rs"]
 mod rects;
@@ -59,6 +59,14 @@ pub unsafe extern "C" fn WINFORMATFRAME(
     thread: &Thread<'_>, hwnd: u32, frame: *const RectL, positions: *mut WindowPos, capacity: u16, client: *mut RectL,
 ) -> i16 {
     unsafe { (DCPU32_PMWIN_QUEUE.format_frame)(thread, hwnd, frame, positions, capacity, client) }
+}
+
+/// # Safety
+/// Non-null parameters must point to valid native inputs and a writable client handle.
+#[link_section = ".text.os2.140"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATESTDWINDOW(thread: &mut Thread<'_>, create: &CreateStdWindow) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_std_window)(thread, create) }
 }
 
 #[link_section = ".text.os2.2"]

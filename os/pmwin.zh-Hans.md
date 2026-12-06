@@ -42,7 +42,9 @@ WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形�
 
 内置类 WC_FRAME 接受类常量和名称 "#1"。其矩形计算使用系统设置中的边框、标题栏和对齐尺寸。
 
-WinFormatFrame 按 FID 标识符在 9P 窗口树中查找已有的标准控件，计算其位置和大小，并返回不超过指定容量的 SWP 记录。即使容量为零，也会计算可选的客户区矩形。根据 FRAMECDATA 创建控件以及在框架大小改变时应用布局仍待实现。
+WinFormatFrame 按 FID 标识符在 9P 窗口树中查找已有的标准控件，计算其位置和大小，并返回不超过指定容量的 SWP 记录。即使容量为零，也会计算可选的客户区矩形。
+
+WinCreateStdWindow 创建框架和可选的客户窗口。它为标题栏、系统菜单、最小化与最大化按钮区和滚动条窗口分配标准的 FID 标识符，并在框架大小改变时应用布局。标题可通过窗口文本函数访问。菜单、图标和快捷键资源的加载、控件交互以及通过 FRAMECDATA 创建控件仍待实现。
 
 WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读。通过 QWL_HMQ 重新分配队列仍未确定。
 
