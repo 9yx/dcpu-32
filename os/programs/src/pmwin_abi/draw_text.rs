@@ -114,10 +114,21 @@ fn first_line(text: &[u8]) -> &[u8] {
 pub(super) fn button_label_size(text: &[u8]) -> Point {
     let line = first_line(text);
     if line.is_empty() { return Point::default(); }
-    let mnemonic = line[..line.len() - usize::from(matches!(line.last(), Some(b'\r' | b'\n')))]
-        .windows(2).any(|pair| pair[0] == b'~');
+    let mnemonic = mnemonic_prefix(line).is_some();
     let cell = crate::gpi_window_dc::system_font_cell();
     Point::new(cell.x * (line.len() as i32 - i32::from(mnemonic)), cell.y)
+}
+
+fn mnemonic_prefix(line: &[u8]) -> Option<usize> {
+    let printable = line.len() - usize::from(matches!(line.last(), Some(b'\r' | b'\n')));
+    line[..printable].windows(2).position(|pair| pair[0] == b'~')
+}
+
+pub(super) fn mnemonic_matches(text: &[u8], key: u16) -> bool {
+    let line = first_line(text);
+    let Some(prefix) = mnemonic_prefix(line) else { return false; };
+    let marked = line[prefix + 1];
+    marked != b'~' && u8::try_from(key).is_ok_and(|key| marked.eq_ignore_ascii_case(&key))
 }
 
 fn measure(ps: &Gpi<'_>, text: &[u8]) -> GpiResult<Rect> {
@@ -150,11 +161,7 @@ fn word_prefix(ps: &Gpi<'_>, text: &[u8], width: i32) -> GpiResult<(usize, usize
 fn line_text(text: &[u8], enabled: bool) -> GpiResult<(Cow<'_, [u8]>, Option<usize>)> {
     let terminator = matches!(text.last(), Some(b'\r' | b'\n'));
     let printable = text.len() - usize::from(terminator);
-    let prefix = if enabled {
-        text[..printable].windows(2).position(|pair| pair[0] == b'~')
-    } else {
-        None
-    };
+    let prefix = if enabled { mnemonic_prefix(text) } else { None };
     if prefix.is_none() && !terminator { return Ok((Cow::Borrowed(text), None)); }
     let mut plain = Vec::new();
     plain.try_reserve_exact(text.len() - usize::from(prefix.is_some())).map_err(|_| GpiError::CAPACITY)?;

@@ -99,6 +99,8 @@ pub const WM_SETACCELTABLE: u32 = 0x0049;
 pub const WM_QUERYACCELTABLE: u32 = 0x004a;
 pub const WM_TRANSLATEACCEL: u32 = 0x004b;
 pub const WM_CHAR: u32 = 0x007a;
+pub const WM_QUERYDLGCODE: u32 = 0x003a;
+pub const WM_MATCHMNEMONIC: u32 = 0x003d;
 pub const KEY_STATE_BYTES: usize = 256;
 pub const CURSOR_SOLID: u32 = 0;
 pub const CURSOR_HALFTONE: u32 = 1;
@@ -645,4 +647,5 @@ pub struct QueueApi {
     pub message_box: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, *const u8, *const u8, u32, u32) -> u32,
     pub call_help_hook: extern "C" fn(&mut Thread<'_>, i32, u32, u32, Option<&mut RectL>) -> u32,
     pub button_proc: WindowProc,
+    pub static_proc: WindowProc,
 }

@@ -2825,7 +2825,7 @@ type DismissDialog = extern "C" fn(&mut Thread<'_>, u32, u16) -> u32;
 type CreateDialog = unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32;
 
 extern "C" fn dialog_probe_proc(_thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    use dcpu32_win_user::pmwin::{WM_INITDLG, WM_SUBSTITUTESTRING};
+    use dcpu32_win_user::pmwin::{WM_CHAR, WM_INITDLG, WM_SUBSTITUTESTRING};
 
     match message {
         WM_SUBSTITUTESTRING if first == 0 && second == 0 => {
@@ -2841,6 +2841,10 @@ extern "C" fn dialog_probe_proc(_thread: &mut Thread<'_>, hwnd: u32, message: u3
         0x450 => {
             MODAL_UNRELATED.store(first as u32, Relaxed);
             0
+        }
+        WM_CHAR if MODAL_DEFAULT.load(Relaxed) != 0 => {
+            let default: WindowProc = unsafe { core::mem::transmute(MODAL_DEFAULT.load(Relaxed)) };
+            default(_thread, hwnd, message, first, second)
         }
         _ => 0,
     }
@@ -2936,6 +2940,59 @@ fn check_modal_dialog(
 }
 
 #[inline(never)]
+fn check_dialog_keyboard(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, dialog: u32, label: u32, button: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{DID_CANCEL, WM_CHAR, WM_COMMAND, WM_MATCHMNEMONIC, WM_QUERYDLGCODE};
+
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let static_proc: WindowProc = unsafe { core::mem::transmute(entry(181, b"WINSTATICWNDPROC")?) };
+    let focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let title: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    MODAL_DEFAULT.store(entry(179, b"WINDEFDLGPROC")? as usize, Relaxed);
+    if unsafe { title(thread, label, c"~Label".as_ptr().cast()) } != 1
+        || static_proc(thread, label, WM_QUERYDLGCODE, 0, 0) != 8
+        || static_proc(thread, label, WM_MATCHMNEMONIC, usize::from(b'l'), 0) != 1
+        || send(thread, button, WM_MATCHMNEMONIC as u16, usize::from(b'o'), 0) != 1
+        || send(thread, button, WM_MATCHMNEMONIC as u16, usize::from(b'p'), 0) != 0
+    {
+        return Err(line!());
+    }
+
+    let mut message = Message::default();
+    let mut command = |thread: &mut Thread<'_>| {
+        let found = (api.peek)(thread, hab, Some(&mut message), dialog, WM_COMMAND as u16, WM_COMMAND as u16, PM_REMOVE);
+        (found == 1).then_some(message.param1)
+    };
+    if focus(thread, HWND_DESKTOP, dialog) != 1
+        || send(thread, dialog, WM_CHAR as u16, 1, usize::from(b'O')) != 1
+        || query(thread, HWND_DESKTOP, 0) != button || command(thread).is_some()
+        || send(thread, button, WM_CHAR as u16, 0x41, usize::from(b'o')) != 0
+        || command(thread).is_some()
+        || send(thread, button, WM_CHAR as u16, 1, usize::from(b'o')) != 1
+        || command(thread) != Some(14)
+    {
+        return Err(line!());
+    }
+    if focus(thread, HWND_DESKTOP, dialog) != 1
+        || send(thread, dialog, WM_CHAR as u16, 1, usize::from(b'l')) != 1
+        || query(thread, HWND_DESKTOP, 0) != button
+        || send(thread, button, WM_CHAR as u16, 2, 0x001e_0000) != 1
+        || command(thread) != Some(14)
+        || send(thread, button, WM_CHAR as u16, 2, 0x000f_0000) != 1
+        || command(thread) != Some(u32::from(DID_CANCEL))
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn check_dialog_construction(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hab: u32,
 ) -> Result<(), u32> {
@@ -2968,7 +3025,7 @@ fn check_dialog_construction(
     template[56..60].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
     template[86..90].copy_from_slice(&0x8002_0000_u32.to_le_bytes());
     template[104..108].copy_from_slice(b"[%0]");
-    template[109..111].copy_from_slice(b"OK");
+    template[109..111].copy_from_slice(b"~O");
 
     DIALOG_TRACE.store(0, Relaxed);
     let dialog = unsafe { create(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), template.as_ptr(), template.len(), 0x1234) };
@@ -2991,6 +3048,7 @@ fn check_dialog_construction(
     {
         return Err(line!());
     }
+    check_dialog_keyboard(entry, api, thread, hab, dialog, label, button)?;
     check_modal_dialog(entry, api, thread, hab, dialog, &template)?;
     if destroy(thread, dialog) != 1 { return Err(line!()); }
 

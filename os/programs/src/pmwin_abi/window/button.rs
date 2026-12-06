@@ -3,14 +3,14 @@ use dcpu32_win_user::pmwin::{ButtonControlData, ClassInfo, CreateWindow, Paint, 
     RectL, Thread, UserButton, WindowPos, DP_HALFTONED, DT_CENTER, DT_MNEMONIC,
     DT_VCENTER, SWP_NOADJUST, SWP_SIZE,
     HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
-    WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND, WS_TABSTOP};
+    WM_ENABLE, WM_HELP, WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE, WM_SYSCOMMAND, WS_TABSTOP};
 
 use super::{alloc::boxed::Box, control_bitmap::ControlBitmap, dialog, enum_dialog_item, invalidate_rect,
     is_window_enabled, pointer, query_capture, query_sys_value, query_window,
     query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus,
     set_window_bits, set_window_pos, set_window_ulong, with_title, WINDOWS};
 
-const BM_CLICK: u32 = 0x0120;
+pub(super) const BM_CLICK: u32 = 0x0120;
 const BM_QUERYCHECKINDEX: u32 = 0x0121;
 const BM_QUERYHILITE: u32 = 0x0122;
 const BM_SETHILITE: u32 = 0x0123;
@@ -19,7 +19,6 @@ const BM_SETCHECK: u32 = 0x0125;
 const BM_SETDEFAULT: u32 = 0x0126;
 const BM_AUTOSIZE: u32 = 0x0128;
 const WM_CONTROL: u16 = 0x0030;
-const WM_QUERYDLGCODE: u32 = 0x003a;
 const WM_BUTTON1DOWN: u32 = 0x0071;
 const WM_BUTTON1UP: u32 = 0x0072;
 const WM_BUTTON1DBLCLK: u32 = 0x0073;
@@ -33,6 +32,7 @@ const BS_SYSCOMMAND: u32 = 0x0200;
 pub(super) const BS_DEFAULT: u32 = 0x0400;
 const BS_NOPOINTERFOCUS: u32 = 0x0800;
 const BS_NOBORDER: u32 = 0x1000;
+const BS_NOCURSORSELECT: u32 = 0x2000;
 const BS_AUTOSIZE: u32 = 0x4000;
 const PUSH: u32 = 0;
 const CHECK: u32 = 1;
@@ -167,6 +167,11 @@ fn style(thread: &Thread<'_>, hwnd: u32) -> u32 {
 }
 
 fn primary(style: u32) -> u32 { style & 0x0f }
+
+pub(super) fn auto_radio_cursor_select(thread: &Thread<'_>, hwnd: u32) -> bool {
+    let flags = style(thread, hwnd);
+    primary(flags) == AUTO_RADIO && flags & BS_NOCURSORSELECT == 0
+}
 
 fn check_limit(kind: u32) -> u16 {
     match kind {
@@ -339,6 +344,12 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 _ => 0x0020,
             }
         }
+        WM_MATCHMNEMONIC => {
+            let style = style(thread, hwnd);
+            with_title(hwnd, |text| {
+                usize::from(super::super::draw_text::mnemonic_matches(caption(style, text), first as u16))
+            }).unwrap_or(0)
+        }
         WM_BUTTON1DOWN => {
             if is_window_enabled(thread, hwnd) != 0 {
                 let flags = style(thread, hwnd);
@@ -370,6 +381,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if release { activate(thread, hwnd, style(thread, hwnd), false, false); }
             0
         }
+        WM_CHAR => dialog::forward_character(thread, hwnd, first, second),
         WM_ENABLE => { redraw(thread, hwnd); 0 }
         WM_PAINT => paint_button(thread, hwnd),
         _ => dialog::static_proc(thread, hwnd, message, first, second),

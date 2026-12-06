@@ -3,19 +3,38 @@ use core::{ffi::CStr, ptr, slice};
 use dcpu32_win_user::{pmwin::{
     dialog_point, ButtonControlData, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
     Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
-    QW_OWNER, WINDOW_CAPACITY, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
-    WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING, WS_TABSTOP,
+    QW_NEXT, QW_OWNER, QW_PARENT, QW_TOP, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_INITDLG,
+    WM_MATCHMNEMONIC, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_QUIT, WM_SETWINDOWPARAMS,
+    WM_SUBSTITUTESTRING, WS_TABSTOP,
 }, Point};
 
 use super::{
-    button, call_local_window, create_window_with_resources, destroy_window, dispatch_message, enable_window, frame,
-    is_window_enabled, query_focus, query_window, query_window_ulong, read_resource_module,
+    button, call_local_window, create_window_with_resources, destroy_window, dispatch_message, enable_window,
+    enum_dialog_item, frame, is_child, is_window_enabled, is_window_visible, query_focus, query_window,
+    query_window_ulong, read_resource_module,
     register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
 
 pub(super) const STATIC_CLASS: ClassInfo = ClassInfo { proc: Some(static_proc), style: 0, window_data: 0 };
+
+const KC_CHAR: usize = 0x0001;
+const KC_VIRTUALKEY: usize = 0x0002;
+const KC_KEYUP: usize = 0x0040;
+const VK_TAB: u16 = 0x06;
+const VK_BACKTAB: u16 = 0x07;
+const VK_NEWLINE: u16 = 0x08;
+const VK_ESC: u16 = 0x0f;
+const VK_LEFT: u16 = 0x15;
+const VK_UP: u16 = 0x16;
+const VK_RIGHT: u16 = 0x17;
+const VK_DOWN: u16 = 0x18;
+const VK_ENTER: u16 = 0x1e;
+const DLGC_BUTTON: usize = 0x0002;
+const DLGC_STATIC: usize = 0x0008;
+const DLGC_DEFAULT: usize = 0x0010;
+const DLGC_PUSHBUTTON: usize = 0x0020;
 
 pub(super) struct DialogState {
     active: bool,
@@ -113,8 +132,97 @@ pub(in crate::pmwin_abi) extern "C" fn def_proc(
         dismiss(thread, hwnd, first as u16);
         return 0;
     }
+    if message == WM_CHAR && handle_character(thread, hwnd, first, second) { return 1; }
     let default_proc = with_dialog(hwnd, |state| state.default_proc).unwrap_or(super::def_window_proc);
     default_proc(thread, hwnd, message, first, second)
+}
+
+pub(super) fn forward_character(thread: &mut Thread<'_>, source: u32, first: usize, second: usize) -> usize {
+    let mut parent = source;
+    for _ in 0..WINDOW_CAPACITY {
+        parent = query_window(thread, parent, QW_PARENT, 0);
+        if matches!(parent, 0 | HWND_DESKTOP | DESKTOP_WINDOW) { break; }
+        if with_dialog(parent, |_| ()).is_some() {
+            return super::super::send_window(thread, parent, WM_CHAR as u16, first, second);
+        }
+    }
+    super::def_window_proc(thread, source, WM_CHAR, first, second)
+}
+
+fn selectable(thread: &Thread<'_>, hwnd: u32) -> bool {
+    hwnd != 0 && is_window_visible(thread, hwnd) != 0 && is_window_enabled(thread, hwnd) != 0
+}
+
+fn find_dialog_control(
+    thread: &mut Thread<'_>, dialog: u32, mut matches: impl FnMut(&mut Thread<'_>, u32) -> bool,
+) -> u32 {
+    let mut child = query_window(thread, dialog, QW_TOP, 0);
+    for _ in 0..WINDOW_CAPACITY {
+        if child == 0 { break; }
+        // A subclass can change the child list while answering the query.
+        let next = query_window(thread, child, QW_NEXT, 0);
+        if selectable(thread, child) && matches(thread, child) && is_child(thread, child, dialog) != 0 {
+            return child;
+        }
+        child = next;
+    }
+    0
+}
+
+fn handle_character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> bool {
+    use super::super::{post_window, send_window};
+
+    if first & KC_KEYUP != 0 || with_dialog(hwnd, |_| ()).is_none() { return false; }
+    let focus = query_focus(thread, HWND_DESKTOP, 0);
+    let focus = if is_child(thread, focus, hwnd) != 0 { focus } else { 0 };
+    if first & KC_VIRTUALKEY != 0 {
+        let vk = (second >> 16) as u16;
+        match vk {
+            VK_TAB | VK_BACKTAB => {
+                let code = u16::from(vk == VK_BACKTAB) + if focus == 0 { 0 } else { 2 };
+                let target = enum_dialog_item(thread, hwnd, focus, code, 0);
+                return target != 0 && set_focus(thread, HWND_DESKTOP, target) != 0;
+            }
+            VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN if focus != 0 => {
+                let code = if matches!(vk, VK_LEFT | VK_UP) { 7 } else { 6 };
+                let target = enum_dialog_item(thread, hwnd, focus, code, 0);
+                if target == 0 || set_focus(thread, HWND_DESKTOP, target) == 0 { return false; }
+                if focus != target && button::auto_radio_cursor_select(thread, target) {
+                    send_window(thread, target, button::BM_CLICK as u16, 1, 0);
+                }
+                return true;
+            }
+            VK_ENTER | VK_NEWLINE => {
+                let target = if selectable(thread, focus)
+                    && send_window(thread, focus, WM_QUERYDLGCODE as u16, 0, 0) & (DLGC_PUSHBUTTON | DLGC_DEFAULT) != 0
+                {
+                    focus
+                } else {
+                    find_dialog_control(thread, hwnd, |thread, child| {
+                        send_window(thread, child, WM_QUERYDLGCODE as u16, 0, 0) & DLGC_DEFAULT != 0
+                    })
+                };
+                if target == 0 { return false; }
+                send_window(thread, target, button::BM_CLICK as u16, 1, 0);
+                return true;
+            }
+            VK_ESC => return post_window(thread, hwnd, WM_COMMAND as u16, u32::from(DID_CANCEL), 1) != 0,
+            _ => {}
+        }
+    }
+    if first & KC_CHAR == 0 { return false; }
+    let character = usize::from(second as u16);
+    let target = find_dialog_control(thread, hwnd, |thread, child| {
+        send_window(thread, child, WM_MATCHMNEMONIC as u16, character, 0) != 0
+    });
+    if target == 0 { return false; }
+    let code = send_window(thread, target, WM_QUERYDLGCODE as u16, 0, 0);
+    if target == focus && code & DLGC_BUTTON != 0 {
+        send_window(thread, target, button::BM_CLICK as u16, 1, 0);
+        return true;
+    }
+    let target = if code & DLGC_STATIC != 0 { enum_dialog_item(thread, hwnd, target, 2, 0) } else { target };
+    target != 0 && set_focus(thread, HWND_DESKTOP, target) != 0
 }
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(
@@ -282,7 +390,7 @@ fn item_text(thread: &mut Thread<'_>, dialog: u32, source: &[u8]) -> Option<dcpu
     Some(output)
 }
 
-pub(super) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(in crate::pmwin_abi) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
         WM_CREATE => {
             let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
@@ -291,6 +399,11 @@ pub(super) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message
             usize::from(!store_title(hwnd, text))
         }
         WM_PAINT => frame::paint_control(thread, hwnd, Some(hwnd), false, false),
+        WM_QUERYDLGCODE => DLGC_STATIC,
+        WM_MATCHMNEMONIC => super::with_title(hwnd, |text| {
+            usize::from(super::super::draw_text::mnemonic_matches(text, first as u16))
+        }).unwrap_or(0),
+        WM_CHAR => forward_character(thread, hwnd, first, second),
         WM_SETWINDOWPARAMS | WM_QUERYWINDOWPARAMS => {
             let Some(params) = (unsafe { (first as *mut WindowParams).as_mut() }) else { return 0; };
             usize::from(frame::control_text_params(thread, hwnd, message, params).unwrap_or(false))
