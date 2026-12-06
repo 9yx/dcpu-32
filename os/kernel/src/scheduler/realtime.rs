@@ -308,6 +308,8 @@ impl Kernel {
         remaining |= boosted;
         let mut best = ((0, core::cmp::Reverse(0)), None);
         let mut service_rank = (0, core::cmp::Reverse(0));
+        let active_client = self.reply_owner[SERVER];
+        let active_sporadic = active_client.is_some_and(|slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC);
         while remaining != 0 {
             let slot = remaining.trailing_zeros() as usize;
             remaining &= remaining - 1;
@@ -331,11 +333,13 @@ impl Kernel {
                 }
             } else {
                 // Capture the position for IPC donation before requeuing on wake.
-                if !task.stopped
-                    && (self.reply_owner[SERVER] == Some(slot)
-                        || matches!(task.state, State::DeferredReply { .. })
-                        || (task.state == State::Sending && self.pending[..self.pending_count].contains(&slot)))
-                {
+                let waiting = matches!(task.state, State::DeferredReply { .. })
+                    || (task.state == State::Sending && self.pending[..self.pending_count].contains(&slot));
+                // An active sporadic reservation follows the reply owner.
+                // A bystander's priority must not lift work billed to another client.
+                let different_reservation = active_client.is_some()
+                    && (active_sporadic || task.scheduling.policy == SCHED_SPORADIC);
+                if !task.stopped && (active_client == Some(slot) || (waiting && !different_reservation)) {
                     service_rank = service_rank.max(self.rank(slot, inherited[slot]));
                 }
                 if task.scheduling.sporadic.is_none() || !self.sporadic_execution_ready(slot) {
@@ -550,6 +554,62 @@ mod tests {
         kernel.rotate();
         assert_eq!(kernel.current, ARCHIVE_SLOT);
         assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn queued_priority_cannot_raise_a_depleted_sporadic_transactions_backend() {
+        use crate::scheduler::Receive;
+        use dcpu32_os_abi::{ARCHIVE_PID, CALL_EXCHANGE_BUFFER, SERVER_PID};
+
+        let mut kernel = sporadic_syscall_kernel();
+        let outsider = 4;
+        for service in [SERVER, ARCHIVE_SLOT] {
+            kernel.tasks[service].state = State::Receiving(Receive::Plain);
+        }
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 106, 108);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        kernel.set_scheduling(outsider, Scheduling::new(SCHED_FIFO, 12).unwrap(), false);
+        kernel.tasks[outsider].frame.regs[A] = SERVER_PID;
+        kernel.call(SERVER, outsider);
+        assert_eq!(kernel.tasks[outsider].state, State::Sending);
+
+        kernel.account_trap(115, false);
+        kernel.sample_clock(115);
+        kernel.rotate();
+        assert_eq!(kernel.tasks[CLIENT].scheduling.assigned_priority(), 2);
+        assert_eq!(kernel.current, 3);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 15);
+        assert_eq!(kernel.tasks[outsider].thread_cpu_us, 0);
+
+        kernel.sample_clock(140);
+        kernel.rotate();
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn waiting_sporadic_priority_applies_only_when_the_broker_has_no_other_owner() {
+        for deferred in [false, true] {
+            let mut kernel = sporadic_syscall_kernel();
+            let outsider = 4;
+            let donor = kernel.tasks[CLIENT].scheduling;
+            kernel.set_scheduling(outsider, donor.inherited(), false);
+            kernel.set_scheduling(CLIENT, Scheduling::new(SCHED_FIFO, 3).unwrap(), false);
+            kernel.tasks[CLIENT].state = State::AwaitingReply;
+            kernel.reply_owner[SERVER] = Some(CLIENT);
+            kernel.tasks[outsider].frame.regs[A] = dcpu32_os_abi::SERVER_PID;
+            if deferred {
+                kernel.tasks[outsider].state = State::DeferredReply { restart: false };
+            } else {
+                kernel.call(SERVER, outsider);
+            }
+            assert_eq!(kernel.realtime_next(), Some(3));
+
+            kernel.reply_owner[SERVER] = None;
+            kernel.tasks[CLIENT].state = State::Sleeping;
+            assert_eq!(kernel.realtime_next(), Some(SERVER));
+        }
     }
 
     #[test]
