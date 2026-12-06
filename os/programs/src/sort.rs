@@ -38,13 +38,18 @@ impl Modifiers {
         self.0 & (BLANKS | NUMERIC) != 0
     }
 
+    pub fn numeric(self) -> bool {
+        self.has(NUMERIC)
+    }
+
     fn direction(self, order: Ordering) -> Ordering {
         if self.has(REVERSE) { order.reverse() } else { order }
     }
 
     fn compare(self, left: &[u8], right: &[u8], order: &Order<'_>) -> Ordering {
-        let order = if self.has(NUMERIC) {
-            Decimal::parse(order.strip_blanks(left)).cmp(Decimal::parse(order.strip_blanks(right)))
+        let order = if self.numeric() {
+            let parse = |text| Decimal::parse(order.strip_blanks(text), order.numeric);
+            parse(left).cmp(parse(right), order.numeric.thousands)
         } else if self.0 & (DICTIONARY | PRINTABLE | FOLD) != 0 {
             self.characters(left).cmp(self.characters(right))
         } else {
@@ -76,6 +81,10 @@ pub struct Key {
 }
 
 impl Key {
+    pub fn uses_numeric(&self) -> bool {
+        self.local.numeric()
+    }
+
     pub fn parse(spec: &[u8]) -> Option<Self> {
         let mut parts = spec.split(|&byte| byte == b',');
         let (start, start_flags) = position(parts.next()?, 1)?;
@@ -164,6 +173,16 @@ pub fn compare_lines(left: &[u8], right: &[u8], collate: &Collate<'_>) -> Orderi
     collate(left, right).then_with(|| left.cmp(right))
 }
 
+#[derive(Clone, Copy)]
+pub struct NumericSymbols<'a> {
+    pub radix: u8,
+    pub thousands: &'a [u8],
+}
+
+impl NumericSymbols<'_> {
+    pub const POSIX: Self = Self { radix: b'.', thousands: b"" };
+}
+
 pub struct Order<'a> {
     pub modifiers: Modifiers,
     pub separator: Option<&'a [u8]>,
@@ -172,6 +191,7 @@ pub struct Order<'a> {
     pub collate: &'a Collate<'a>,
     pub codeset: LocaleCodeset,
     pub decode: &'a dyn Fn(&[u8]) -> Option<Character>,
+    pub numeric: NumericSymbols<'a>,
 }
 
 impl Order<'_> {
@@ -238,29 +258,51 @@ impl Order<'_> {
 struct Decimal<'a> {
     negative: bool,
     integer: &'a [u8],
+    integer_digits: usize,
     fraction: &'a [u8],
 }
 
 impl<'a> Decimal<'a> {
-    fn parse(text: &'a [u8]) -> Self {
+    fn parse(text: &'a [u8], symbols: NumericSymbols<'_>) -> Self {
         let (negative, text) = match text.strip_prefix(b"-") {
             Some(magnitude) => (true, magnitude),
             None => (false, text),
         };
-        let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let integer = &text[..digits];
-        let leading_zeros = integer.iter().take_while(|&&byte| byte == b'0').count();
-        let integer = &integer[leading_zeros..];
-        let fraction = text[digits..].strip_prefix(b".").unwrap_or_default();
+        let mut end = 0;
+        let mut start = None;
+        let mut integer_digits = 0;
+        while let Some(&digit) = text.get(end).filter(|byte| byte.is_ascii_digit()) {
+            if digit != b'0' || start.is_some() {
+                start.get_or_insert(end);
+                integer_digits += 1;
+            }
+            end += 1;
+            // A grouping separator has digits on both sides and occurs only in the integer part.
+            if !symbols.thousands.is_empty()
+                && text[end..].strip_prefix(symbols.thousands)
+                    .and_then(|tail| tail.first()).is_some_and(u8::is_ascii_digit)
+            {
+                end += symbols.thousands.len();
+            }
+        }
+        let integer = &text[start.unwrap_or(end)..end];
+        let fraction = text[end..].strip_prefix(&[symbols.radix]).unwrap_or_default();
         let digits = fraction.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let length = fraction[..digits].iter().rposition(|&byte| byte != b'0').map_or(0, |i| i + 1);
         let fraction = &fraction[..length];
-        Self { negative: negative && (!integer.is_empty() || !fraction.is_empty()), integer, fraction }
+        Self { negative: negative && (integer_digits != 0 || !fraction.is_empty()),
+            integer, integer_digits, fraction }
     }
 
-    fn cmp(self, other: Self) -> Ordering {
-        let magnitude = || self.integer.len().cmp(&other.integer.len())
-            .then_with(|| self.integer.cmp(other.integer))
+    fn cmp(self, other: Self, thousands: &[u8]) -> Ordering {
+        let magnitude = || self.integer_digits.cmp(&other.integer_digits)
+            .then_with(|| {
+                if thousands.is_empty() {
+                    self.integer.cmp(other.integer)
+                } else {
+                    digits(self.integer, thousands).cmp(digits(other.integer, thousands))
+                }
+            })
             .then_with(|| self.fraction.cmp(other.fraction));
         match (self.negative, other.negative) {
             (true, true) => magnitude().reverse(),
@@ -271,19 +313,39 @@ impl<'a> Decimal<'a> {
     }
 }
 
+fn digits<'a>(mut text: &'a [u8], thousands: &'a [u8]) -> impl Iterator<Item = u8> + 'a {
+    core::iter::from_fn(move || {
+        let (&digit, rest) = text.split_first()?;
+        text = rest.strip_prefix(thousands)
+            .filter(|tail| tail.first().is_some_and(u8::is_ascii_digit)).unwrap_or(rest);
+        Some(digit)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn decimals_compare_without_bounded_arithmetic() {
+        let parse = |text| Decimal::parse(text, NumericSymbols::POSIX);
         let values: &[&[u8]] = &[b"-1000000000000000000000000000001", b"-1.01", b"-.3", b"-.01",
             b"-0.000", b".000001", b".12", b".1200001", b"10", b"99999999999999999999999999999"];
         for pair in values.windows(2) {
-            assert_eq!(Decimal::parse(pair[0]).cmp(Decimal::parse(pair[1])), Ordering::Less);
+            assert_eq!(parse(pair[0]).cmp(parse(pair[1]), b""), Ordering::Less);
         }
-        assert_eq!(Decimal::parse(b"-000.00").cmp(Decimal::parse(b"none")), Ordering::Equal);
-        assert_eq!(Decimal::parse(b"1.300text").cmp(Decimal::parse(b"001.3")), Ordering::Equal);
+        assert_eq!(parse(b"-000.00").cmp(parse(b"none"), b""), Ordering::Equal);
+        assert_eq!(parse(b"1.300text").cmp(parse(b"001.3"), b""), Ordering::Equal);
+    }
+
+    #[test]
+    fn grouped_digits_and_radix_are_exact() {
+        let symbols = NumericSymbols { radix: b',', thousands: "\u{a0}".as_bytes() };
+        let cmp = |left, right| Decimal::parse(left, symbols).cmp(Decimal::parse(right, symbols), symbols.thousands);
+        assert_eq!(cmp("00\u{a0}012\u{a0}345,600suffix".as_bytes(), b"12345,6"), Ordering::Equal);
+        assert_eq!(cmp("-999\u{a0}000,01".as_bytes(), "-999\u{a0}000,1".as_bytes()), Ordering::Greater);
+        assert_eq!(cmp("1\u{a0}\u{a0}000".as_bytes(), b"1"), Ordering::Equal);
+        assert_eq!(cmp("1,2\u{a0}345".as_bytes(), b"1,2"), Ordering::Equal);
     }
 
     #[test]
@@ -291,13 +353,13 @@ mod tests {
         let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
         let codeset = LocaleCodeset::named(b"ISO-8859-1").unwrap();
         let decode = |bytes: &[u8]| Some(Character { blank: is_blank(bytes[0]), ..Character::UNDECODED });
-        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode };
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX };
         assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
         assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
         assert_eq!(order.field_range(b"word \t", 2), 4..6);
         assert_eq!(order.field_range(b"word \t", 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset, decode: &decode, numeric: NumericSymbols::POSIX };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }

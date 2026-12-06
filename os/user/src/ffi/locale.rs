@@ -404,8 +404,7 @@ impl Locale {
                 self.categories[index] = builtin;
                 self.numeric = None;
             } else {
-                let name = MessageName::new(name).ok_or(ENOENT)?;
-                self.numeric = Some((name, installed::numeric(name.bytes())?));
+                self.numeric = Some(installed_numeric(name)?);
             }
         } else if index == LC_MONETARY as usize {
             if let Some(builtin) = Builtin::named(name) {
@@ -453,13 +452,7 @@ impl Locale {
     }
 
     fn numeric(&self) -> &'static NumericLocale {
-        if let Some((_, profile)) = self.numeric {
-            profile
-        } else if matches!(self.categories[LC_NUMERIC as usize], Builtin::Russian) {
-            &RUSSIAN_NUMERIC
-        } else {
-            &POSIX_NUMERIC
-        }
+        self.numeric.map_or_else(|| builtin_numeric(self.categories[LC_NUMERIC as usize]), |(_, profile)| profile)
     }
 
     fn monetary(&self) -> &'static MonetaryLocale {
@@ -747,6 +740,25 @@ pub fn copy_installed_locale_record(
 
 pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {
     collation_named(name.to_bytes(), None)
+}
+
+fn builtin_numeric(builtin: Builtin) -> &'static NumericLocale {
+    if matches!(builtin, Builtin::Russian) { &RUSSIAN_NUMERIC } else { &POSIX_NUMERIC }
+}
+
+fn installed_numeric(name: &[u8]) -> Result<(MessageName, &'static NumericLocale), u32> {
+    let name = MessageName::new(name).ok_or(ENOENT)?;
+    Ok((name, installed::numeric(name.bytes())?))
+}
+
+/// Read the radix and thousands separator without changing another locale category.
+pub fn named_numeric_symbols(name: &CStr) -> Result<(u8, &'static [u8]), u32> {
+    let numeric = if let Some(builtin) = Builtin::named(name.to_bytes()) {
+        builtin_numeric(builtin)
+    } else {
+        installed_numeric(name.to_bytes())?.1
+    };
+    Ok((numeric.radix_byte(), numeric.thousands.to_bytes()))
 }
 
 /// Resolve a category using a caller-supplied LOCPATH.

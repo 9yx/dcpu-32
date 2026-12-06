@@ -16,13 +16,13 @@ use alloc::{collections::BinaryHeap, string::String, vec::Vec};
 use core::{cmp::Ordering, ops::Range};
 use dcpu32_programs::{
     io::{diagnostic, input, number, write_all},
-    sort::{Key, Modifiers, Order, PATHNAME_ORDER_OPTION},
+    sort::{Key, Modifiers, NumericSymbols, Order, PATHNAME_ORDER_OPTION},
     startup::Startup,
 };
 use dcpu32_user::{
     close, fstat, ftruncate, open, open_mode, ENOMEM, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     encoding::conversion::LocaleCodeset,
-    ffi::ctype_codeset,
+    ffi::{LC_NUMERIC, ctype_codeset, locale_name_from_environment, named_numeric_symbols},
     locale_data::collation::UnicodeOrder,
     stat::{S_IFMT, S_IFREG},
 };
@@ -138,6 +138,14 @@ fn run(start: &Startup<'_>) -> i32 {
     let decoder = (!options.keys.is_empty() || options.modifiers.uses_locale_blanks())
         .then(|| display::from_environment(false, true));
     let decode = |bytes: &[u8]| decoder.as_ref().and_then(|decode| decode(bytes));
+    let mut numeric = NumericSymbols::POSIX;
+    if options.modifiers.numeric() || options.keys.iter().any(Key::uses_numeric) {
+        if let Some((radix, thousands)) = locale_name_from_environment(LC_NUMERIC, |name| start.environment_value(name))
+            .and_then(|name| named_numeric_symbols(name).ok())
+        {
+            numeric = NumericSymbols { radix, thousands };
+        }
+    }
     let order = Order {
         modifiers: options.modifiers,
         separator: options.separator,
@@ -146,6 +154,7 @@ fn run(start: &Startup<'_>) -> i32 {
         collate: &collate,
         codeset: ctype_codeset(),
         decode: &decode,
+        numeric,
     };
 
     let result = match options.mode {

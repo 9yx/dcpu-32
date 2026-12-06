@@ -37,6 +37,14 @@ cases = [
     (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -C -k 2,2 /locale-fields", b"", 1),
     (b"LC_CTYPE=C.UTF-8 LC_COLLATE=C sort -m -k 2,2 /locale-left /locale-right",
      "z\u2003a\na\u2003z\n".encode(), 0),
+    (b"LC_NUMERIC=ru_RU.UTF-8 sort -n /localized-numbers",
+     "-0,1\n-0,02\n2,1\n2,9\n999,99\n1\u00a0000,01\n".encode(), 0),
+    (b"LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 sort -n /localized-numbers",
+     "-0,02\n-0,1\n1\u00a0000,01\n2,1\n2,9\n999,99\n".encode(), 0),
+    (b"LC_NUMERIC=ru_RU.UTF-8 sort -nu /localized-equal | wc -l", b"2\n", 0),
+    (b"localedef -i /number-locale.src -f UTF-8 /tmp/sort-number", b"LC_NUMERIC\nLC_CTYPE\n", 0),
+    (b"LOCPATH=/tmp LC_NUMERIC=sort-number sort -t : -k 2,2n /installed-numbers",
+     b"z:0,09\na:0,8\nb:999.999.999.999.999.999.999,99\nc:1.000.000.000.000.000.000.000,01\n", 0),
     (b"sort -df /dictionary", b"A.a\n-b\nz\n", 0),
     (b"sort -i /nonprintable", b"a\n\tb\nc\n", 0),
     (b"LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nёж\nжук\n".encode(), 0),
@@ -81,6 +89,10 @@ files = {
     "locale-right": "z\u2003a\n".encode(),
     "locale-key-blanks": "a:z\nz:\u2003a\n".encode(),
     "locale-numeric-blanks": "\u200310\n2\n".encode(),
+    "localized-numbers": "2,9\n1\u00a0000,01\n-0,02\n999,99\n2,1\n-0,1\n".encode(),
+    "localized-equal": "0,0\n-0,000\n0001\u00a0234,050\n1234,05\n".encode(),
+    "number-locale.src": b'LC_NUMERIC\ndecimal_point ","\nthousands_sep "."\ngrouping 3\nEND LC_NUMERIC\n',
+    "installed-numbers": b"a:0,8\nc:1.000.000.000.000.000.000.000,01\nz:0,09\nb:999.999.999.999.999.999.999,99\n",
     "dictionary": b"z\n-b\nA.a\n",
     "nonprintable": b"\tb\nc\na\n",
     "russian": "жук\nёж\nеж\n".encode(),
@@ -112,7 +124,7 @@ with TemporaryDirectory() as temporary:
         entry.type = tarfile.DIRTYPE
         entry.mode = 0o755
         archive.addfile(entry)
-        for name in ("sort", "cat", "printf", "wc", "ln"):
+        for name in ("sort", "cat", "printf", "wc", "ln", "localedef"):
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         for name, contents in files.items():
             add(archive, name, contents)
