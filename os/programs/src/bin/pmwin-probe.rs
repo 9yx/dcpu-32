@@ -1104,6 +1104,7 @@ fn check_active_window(
     let activate: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(79, b"WINSETACTIVEWINDOW")?) };
     let active: QueryFocus = unsafe { core::mem::transmute(entry(80, b"WINQUERYACTIVEWINDOW")?) };
+    let active_thread: IsThreadActive = unsafe { core::mem::transmute(entry(83, b"WINISTHREADACTIVE")?) };
     let focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
     let set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
@@ -1131,7 +1132,7 @@ fn check_active_window(
     let first = new_frame(thread, &mut first_client);
     let second = new_frame(thread, &mut second_client);
     ACTIVE_TRACE.store(0, Relaxed);
-    if [first, second, first_client, second_client].contains(&0)
+    if active_thread(thread, hab) != 0 || [first, second, first_client, second_client].contains(&0)
         || activate(thread, HWND_DESKTOP, first) != 1 || focus(thread, HWND_DESKTOP, 0) != first_client
         || active(thread, DESKTOP_WINDOW, 1) != first || lock(thread, first, 0) != first
         || relation(thread, HWND_DESKTOP, QW_TOP, 0) != first
@@ -1139,6 +1140,8 @@ fn check_active_window(
     {
         return Err(line!());
     }
+    if active_thread(thread, 0) != 0 || active_thread(thread, hab) != 1 { return Err(line!()); }
+    check_other_active_thread(entry, first, active_thread, active)?;
     if activate(thread, HWND_DESKTOP, second_client) != 1 || focus(thread, HWND_DESKTOP, 0) != second_client
         || active(thread, HWND_DESKTOP, 0) != second || ACTIVE_TRACE.load(Relaxed) != 0x134213
     {
@@ -1149,7 +1152,53 @@ fn check_active_window(
         || activate(thread, HWND_DESKTOP, second_client) != 1 || activate(thread, HWND_DESKTOP, first_client) != 1
         || focus(thread, HWND_DESKTOP, 0) != first || activate(thread, HWND_DESKTOP, HWND_OBJECT) != 0
         || set_focus(thread, HWND_DESKTOP, 0) != 1 || active(thread, HWND_DESKTOP, 0) != 0
+        || active_thread(thread, hab) != 0
         || destroy(thread, second) != 1 || destroy(thread, first) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+type IsThreadActive = extern "C" fn(&Thread<'_>, u32) -> u32;
+
+struct ActiveThreadCheck {
+    initialize: Initialize,
+    create_queue: CreateQueue,
+    destroy_queue: DestroyQueue,
+    active_thread: IsThreadActive,
+    query_active_window: QueryFocus,
+    window: u32,
+}
+
+unsafe extern "C" fn other_active_thread(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let check = unsafe { &*argument.cast::<ActiveThreadCheck>() };
+    let mut buffer = [];
+    let mut thread = Thread::new(&mut buffer);
+    let anchor = (check.initialize)(&mut thread, 0);
+    let queue = (check.create_queue)(&mut thread, anchor, 2);
+    let observed = queue != 0
+        && (check.query_active_window)(&thread, HWND_DESKTOP, 0) == check.window
+        && (check.active_thread)(&thread, anchor) == 0;
+    let closed = (check.destroy_queue)(&mut thread, queue) == 1;
+    core::ptr::without_provenance_mut(usize::from(!observed || !closed))
+}
+
+#[inline(never)]
+fn check_other_active_thread(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, window: u32,
+    active_thread: IsThreadActive, query_active_window: QueryFocus,
+) -> Result<(), u32> {
+    let mut check = ActiveThreadCheck {
+        initialize: unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) },
+        create_queue: unsafe { core::mem::transmute(entry(58, b"WINCREATEMSGQUEUE")?) },
+        destroy_queue: unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) },
+        active_thread, query_active_window, window,
+    };
+    let mut worker = 0;
+    let argument = core::ptr::from_mut(&mut check).cast();
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut worker, core::ptr::null(), other_active_thread, argument) } != 0
+        || dcpu32_user::pthread::thread_join(worker) != Ok(0)
     {
         return Err(line!());
     }

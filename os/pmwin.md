@@ -36,6 +36,8 @@ WinFocusChange uses the same focus transaction and sends the flags in the high w
 
 WinSetActiveWindow resolves the target's frame and restores its saved focus, using FID_CLIENT or the frame itself on first activation. WinQueryActiveWindow can lock the active frame. Standard frames and WinDefWindowProc process WM_FOCUSCHANGE and dispatch WM_ACTIVATE, WM_SETSELECTION and WM_SETFOCUS. WinDefWindowProc also validates WM_PAINT damage. Further default messages remain open. The graphics service routes hardware keys by focus, visibility, enabled state and the active modal window.
 
+WinIsThreadActive returns true when the active frame belongs to the thread identified by the calling anchor. It queries activation through the graphics 9P service without taking a window lock.
+
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.

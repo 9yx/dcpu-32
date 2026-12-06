@@ -729,6 +729,12 @@ pub extern "C" fn WINQUERYACTIVEWINDOW(thread: &Thread<'_>, desktop: u32, lock: 
     unsafe { (DCPU32_PMWIN_QUEUE.query_active_window)(thread, desktop, lock) }
 }
 
+#[link_section = ".text.os2.83"]
+#[no_mangle]
+pub extern "C" fn WINISTHREADACTIVE(thread: &Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.is_thread_active)(thread, anchor) }
+}
+
 #[link_section = ".text.os2.178"]
 #[no_mangle]
 pub extern "C" fn WINDEFWINDOWPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {

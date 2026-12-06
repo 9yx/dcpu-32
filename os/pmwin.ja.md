@@ -38,6 +38,8 @@ WinFocusChange は同じフォーカス変更処理を使い、WM_FOCUSCHANGE �
 
 WinSetActiveWindow は対象ウィンドウのフレームを特定し、保存されたフォーカスを復元する。最初のアクティブ化時は FID_CLIENT またはフレーム自体がフォーカスを得る。WinQueryActiveWindow はアクティブなフレームをロックできる。標準フレームと WinDefWindowProc は WM_FOCUSCHANGE を処理し、WM_ACTIVATE、WM_SETSELECTION、WM_SETFOCUS を送る。WinDefWindowProc は WM_PAINT の更新領域も検証する。その他の既定メッセージは今後の実装項目である。グラフィックスサービスはフォーカス、表示状態、有効状態、モーダルウィンドウに従ってハードウェアのキー入力を配信する。
 
+WinIsThreadActive は、アクティブなフレームが自身の HAB で呼び出したスレッドに属する場合に真を返す。状態はグラフィックス 9P サービスに問い合わせ、ウィンドウはロックしない。
+
 WinSetPointerPos と WinQueryPointerPos はグラフィックスサービスのポインタ位置を使用する。座標は画面の左下隅から測定される。WinSetPointerPos はそれらを画面の端にクランプし、現在のポインタ拘束領域を考慮する。
 
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。

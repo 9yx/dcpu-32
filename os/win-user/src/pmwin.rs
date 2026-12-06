@@ -448,6 +448,7 @@ pub struct QueueApi {
     pub create_frame_controls: unsafe extern "C" fn(&mut Thread<'_>, u32, *const FrameCreateData, *const u8, u32) -> u32,
     pub set_active_window: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub query_active_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub is_thread_active: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub def_window_proc: WindowProc,
     pub frame_window_proc: WindowProc,
     pub focus_change: extern "C" fn(&mut Thread<'_>, u32, u32, u16) -> u32,

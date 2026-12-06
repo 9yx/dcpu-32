@@ -1424,6 +1424,13 @@ pub(super) extern "C" fn query_active_window(thread: &Thread<'_>, desktop: u32, 
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn is_thread_active(thread: &Thread<'_>, anchor: u32) -> u32 {
+    let Some(fd) = owner().and_then(|owner| thread.descriptor(anchor, owner)) else { return 0; };
+    let request = wire::window_request(0, 0, wire::QUERY_ACTIVE_WINDOW, HWND_DESKTOP);
+    let Some(window) = queue_reply(fd, &request) else { return 0; };
+    u32::from(thread.window_position(window).is_some())
+}
+
 pub(super) extern "C" fn set_active_window(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
     if session_window(desktop) != HWND_DESKTOP { return 0; }
     let Some(queue) = queue_descriptor(thread) else { return 0; };

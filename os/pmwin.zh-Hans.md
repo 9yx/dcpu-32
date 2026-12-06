@@ -38,6 +38,8 @@ WinFocusChange 使用同一个焦点事务，并将标志放在 WM_FOCUSCHANGE �
 
 WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。首次激活时，FID_CLIENT 或框架本身获得焦点。WinQueryActiveWindow 可以锁定活动框架。标准框架和 WinDefWindowProc 处理 WM_FOCUSCHANGE 并发送 WM_ACTIVATE、WM_SETSELECTION 和 WM_SETFOCUS。WinDefWindowProc 还会验证 WM_PAINT 的更新区域。其余默认消息仍待实现。图形服务根据焦点、可见性、启用状态和模态窗口传递硬件按键。
 
+活动框架属于使用自身 HAB 发起调用的线程时，WinIsThreadActive 返回真。状态通过图形 9P 服务查询，且不会锁定窗口。
+
 WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。
 
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
