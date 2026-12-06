@@ -99,6 +99,14 @@ pub(crate) unsafe fn positioned_raw(
     fd: i32, vectors: *const IoVec, count: i32, offset: i64, writing: bool,
 ) -> Result<usize, u32> {
     crate::pthread::cancellation::pthread_testcancel();
+    unsafe { positioned_transfer(fd, vectors, count, offset, writing) }
+}
+
+/// Transfer on behalf of an operation that is not a deferred cancellation point.
+/// The vector table and its nonempty buffers must be valid until the call returns.
+pub(crate) unsafe fn positioned_transfer(
+    fd: i32, vectors: *const IoVec, count: i32, offset: i64, writing: bool,
+) -> Result<usize, u32> {
     let count = vector_count(count)?;
     if offset < 0 {
         return Err(EINVAL);

@@ -90,7 +90,7 @@ unsafe fn map_file(
         let mut copied = 0;
         while copied < readable {
             let count = unsafe {
-                crate::client::pread_into(fd, staging.add(copied), readable - copied, offset + copied as i64)
+                crate::client::pread_uncancellable_into(fd, staging.add(copied), readable - copied, offset + copied as i64)
             }?;
             if count == 0 {
                 break;

@@ -452,9 +452,7 @@ C では、呼び出し `pthread_create(&thread, NULL, start, arg)` は 64 KiB �
 
 `pthread_cancel` は自身のプロセス内のスレッドの遅延キャンセルを要求します。これは `pthread_testcancel`、`pthread_join`、条件変数とセマフォでの待機、`wait`、`waitpid`、`waitid`、`sleep`、`nanosleep`、`clock_nanosleep`、`thrd_sleep`、`sigwait`、`sigwaitinfo`、`sigtimedwait`、`sigsuspend`、および `pause` で機能します。すでにブロックされている呼び出しもキャンセルできます。キャンセル時、libc はクリーンアップハンドラを逆順に呼び出し、次にキーデストラクタを呼び出します。成功した `pthread_join` は出力パラメータに `PTHREAD_CANCELED` を書き込みます。待機者のキャンセルは、次の呼び出しのためにターゲットスレッドの結果または子プロセスのステータスを保持します。[ゲストスリープと待機チェック](tests/pthread-cancel-process.c)
 
-新しいスレッドは遅延キャンセルで開始します。`PTHREAD_CANCEL_ASYNCHRONOUS` を選ぶと、システムコールを行わないループでも、マイクロカーネルがユーザーコードを再開するときに保留中の要求を処理します。ファイル操作がブロック中の場合は、クリーンアップハンドラーの実行前に POSIX サーバーとのキャンセル処理を完了します。キャンセルが無効な間は要求が保留されます。[ゲスト側チェック](tests/pthread-cancel.c)
-
-`pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old)` は、状態が復元され次のキャンセルポイントに達するまで要求の処理を遅延させます。新しいスレッドはモード `PTHREAD_CANCEL_ENABLE`、タイプ `PTHREAD_CANCEL_DEFERRED` で開始します。要求 `PTHREAD_CANCEL_ASYNCHRONOUS` は `ENOTSUP` を返します。残りの必須 POSIX キャンセルポイントはまだ接続されていません。[ゲストチェック](tests/pthread-cancel.c) · [マイクロカーネル実装](../kernel/src/scheduler/cancellation.rs)
+新しいスレッドは遅延キャンセルで開始します。`PTHREAD_CANCEL_ASYNCHRONOUS` を選ぶと、システムコールを行わないループでも、マイクロカーネルがユーザーコードを再開するときに保留中の要求を処理します。ファイル操作がブロック中の場合は、クリーンアップハンドラーの実行前に POSIX サーバーとのキャンセル処理を完了します。キャンセルが無効な間は要求が保留されます。[ゲスト側チェック](tests/pthread-cancel.c) · [マイクロカーネル実装](../kernel/src/scheduler/cancellation.rs)
 
 `pread`、`pwrite`、`preadv`、および `pwritev` は、要求を POSIX サービスに転送する前にスレッドの保留中のキャンセルをチェックします。キャンセルが有効で既に要求されている場合、関数は読み取りまたは書き込みの前に `PTHREAD_CANCELED` でスレッドを終了します。[ゲストチェック](tests/pthread-cancel-positioned.c)
 
@@ -1366,6 +1364,8 @@ C では `<sys/mman.h>` をインクルードし、`mmap(0, 4096, PROT_READ | PR
 匿名マッピングは `MAP_PRIVATE` と `MAP_SHARED` をサポートします。`fork` 後、プライベートページはコピーされ、共有マッピングでは親と子が互いの書き込みを見ます。各プロセスは `mprotect` を介して自身のマッピングのパーミッションを変更します。`MAP_FIXED` は範囲全体と利用可能なメモリを検証した後、呼び出しプロセスのマッピングを置き換えます。共有ページはそれへの最後の参照が削除された後に解放されます。操作は長さを 4096 バイトに切り上げます。
 
 ファイル `MAP_PRIVATE` は読み取り用に開かれた通常ファイルのディスクリプタと、ページサイズの倍数であるオフセットを受け付けます。クライアントは位置指定 POSIX 呼び出しを介してデータを読み取り、9P プロファイルではこれがファイルサーバーに接触します。ディスクリプタのオフセットは保持されます。マイクロカーネルは準備されたページを指定されたパーミッションで公開し、`MAP_FIXED` では成功した読み取り後に以前の範囲を置き換えます。最後の部分ページはゼロで埋められます。EOF を超えた完全なページへの許可された操作タイプでのアクセスは `SIGBUS` を生じます。
+
+プライベートファイルマッピングの準備中に行う内部の位置指定読み取りでは、遅延キャンセル要求が保留されます。公開 API の `pread` と `preadv` は引き続きキャンセルポイントです。[ゲスト側チェック](tests/pthread-cancel-positioned.c)
 
 マッピングは、ディスクリプタが閉じられた後もアクセス可能なデータのコピーを保持します。プライベートコピーへの後続の書き込みはプロセス内に残ります。POSIX サービスは、EOF を超えるページや `fork` 後のマッピングを含め、最後のページが削除されるまで、開かれた記述とそれに関連する `fid` を保持します。マイクロカーネルは不透明な番号で解放を報告します。単一の POSIX サービスは一度に最大 64 のファイルマッピングを持ち、それぞれがディスクリプタのクローズ後も存続できます。コピーの準備には、範囲を置き換える場合でも一時的なアドレス空間とメモリが必要です。`make -C os check` は、CPU キャッシュの有無にかかわらず、通常プロファイルと 9P プロファイルでマッピングチェックを実行します。[Rust client](src/vm.rs) · [Reference in the POSIX service](src/server/file_mapping.rs) · [Guest test](src/bin/vm-probe.rs) · [POSIX mmap](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html)
 

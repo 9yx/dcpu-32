@@ -2,6 +2,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -16,7 +17,7 @@
     } \
 } while (0)
 
-enum operation { SCALAR_READ, SCALAR_WRITE, VECTOR_READ, VECTOR_WRITE, CANCEL_DISABLED };
+enum operation { SCALAR_READ, SCALAR_WRITE, VECTOR_READ, VECTOR_WRITE, CANCEL_DISABLED, PRIVATE_MAPPING };
 static int file, cleaned;
 static char received;
 
@@ -45,6 +46,14 @@ static void *worker(void *arg) {
         check(pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL) == 0);
         pwrite(file, &source, 1, 0);
         break;
+    case PRIVATE_MAPPING: {
+        const char *mapping = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, file, 0);
+        check(mapping != MAP_FAILED && mapping[0] == 'A' && mapping[1] == 'B');
+        check(munmap((void *)mapping, 4096) == 0);
+        received = 'A';
+        pthread_testcancel();
+        break;
+    }
     }
     pthread_cleanup_pop(0);
     return (void *)1;
@@ -54,14 +63,14 @@ void _start(void) {
     const char *path = "/tmp/cancel-positioned";
     file = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     check(file >= 0 && write(file, "AB", 2) == 2);
-    for (enum operation operation = SCALAR_READ; operation <= CANCEL_DISABLED; ++operation) {
+    for (enum operation operation = SCALAR_READ; operation <= PRIVATE_MAPPING; ++operation) {
         pthread_t thread;
         void *result;
         received = '0';
         check(pthread_create(&thread, NULL, worker, &operation) == 0);
         check(pthread_join(thread, &result) == 0 && result == PTHREAD_CANCELED);
         check(cleaned == operation + 1);
-        check(received == (operation == CANCEL_DISABLED ? 'A' : '0'));
+        check(received == (operation == CANCEL_DISABLED || operation == PRIVATE_MAPPING ? 'A' : '0'));
         char contents[2];
         check(pread(file, contents, sizeof contents, 0) == 2 && memcmp(contents, "AB", 2) == 0);
         check(lseek(file, 0, SEEK_CUR) == 2);

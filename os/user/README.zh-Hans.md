@@ -452,9 +452,7 @@ install -m 755 target/release/dcpu32-ld "$sysroot/lib/rustlib/$host/bin/dcpu32-l
 
 `pthread_cancel` 请求对其自身进程中的线程进行延迟取消。它适用于 `pthread_testcancel`、`pthread_join`、对条件变量和信号量的等待、`wait`、`waitpid`、`waitid`、`sleep`、`nanosleep`、`clock_nanosleep`、`thrd_sleep`、`sigwait`、`sigwaitinfo`、`sigtimedwait`、`sigsuspend` 和 `pause`。已阻塞的调用也可以被取消。取消时，libc 按相反顺序调用清理处理程序，然后调用键析构函数。成功的 `pthread_join` 将 `PTHREAD_CANCELED` 写入输出参数。取消等待者会为目标线程的结果或子进程状态保留给下一次调用。[客户机睡眠和等待检查](tests/pthread-cancel-process.c)
 
-新线程默认使用延迟取消。选择 `PTHREAD_CANCEL_ASYNCHRONOUS` 后，微内核恢复用户代码时会处理待取消请求，包括不执行系统调用的循环。文件操作阻塞时，线程会先与 POSIX 服务完成取消流程，再运行清理处理程序。取消被禁用时，请求保持待处理状态。[客户机检查](tests/pthread-cancel.c)
-
-`pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old)` 将请求处理推迟到状态恢复和下一个取消点。新线程以模式 `PTHREAD_CANCEL_ENABLE` 和类型 `PTHREAD_CANCEL_DEFERRED` 启动。请求 `PTHREAD_CANCEL_ASYNCHRONOUS` 返回 `ENOTSUP`。其余强制 POSIX 取消点尚待连接。[客户机检查](tests/pthread-cancel.c) · [微内核实现](../kernel/src/scheduler/cancellation.rs)
+新线程默认使用延迟取消。选择 `PTHREAD_CANCEL_ASYNCHRONOUS` 后，微内核恢复用户代码时会处理待取消请求，包括不执行系统调用的循环。文件操作阻塞时，线程会先与 POSIX 服务完成取消流程，再运行清理处理程序。取消被禁用时，请求保持待处理状态。[客户机检查](tests/pthread-cancel.c) · [微内核实现](../kernel/src/scheduler/cancellation.rs)
 
 `pread`、`pwrite`、`preadv` 和 `pwritev` 在将请求转发给 POSIX 服务之前检查线程的待处理取消。如果取消已启用且已请求，函数在读取或写入之前以 `PTHREAD_CANCELED` 终止线程。[客户机检查](tests/pthread-cancel-positioned.c)
 
@@ -1366,6 +1364,8 @@ XSI `drand48` 系列使用单独的 48 位线性同余生成器。`drand48` 返�
 匿名映射支持 `MAP_PRIVATE` 和 `MAP_SHARED`。在 `fork` 之后，私有页面被复制，而在共享映射中父进程和子进程看到彼此的写入。每个进程通过 `mprotect` 更改其映射的权限。`MAP_FIXED` 在验证整个范围和可用内存后替换调用进程的映射。共享页面在对其的最后一个引用被移除后释放。操作将长度向上舍入到 4096 字节。
 
 文件 `MAP_PRIVATE` 接受以读取方式打开的常规文件的文件描述符以及页面大小倍数的偏移。客户端通过位置 POSIX 调用读取数据，在 9P 配置文件中该调用联系文件服务器。文件描述符偏移被保留。微内核以给定权限发布准备好的页面，并在 `MAP_FIXED` 时在成功读取后替换先前的范围。最后一个部分页面用零填充。使用允许的操作类型访问超过 EOF 的整个页面产生 `SIGBUS`。
+
+准备私有文件映射时，内部定位读取会保留待处理的延迟取消请求。公开的 `pread` 和 `preadv` 仍是取消点。[客户机检查](tests/pthread-cancel-positioned.c)
 
 该映射保留一份数据副本，在描述符关闭后仍可访问。对私有副本的后续写入保留在进程中。POSIX 服务持有打开的打开描述及其关联的`fid`，直到最后一页被移除，包括 EOF 之后的页以及`fork`之后的映射。微内核通过一个不透明数字报告释放。单个 POSIX 服务一次最多有64个文件映射，每个映射都可以在描述符关闭后继续存在。即使替换一个范围，准备副本也需要临时地址空间和内存。`make -C os check`在普通配置和 9P 配置中，在有和没有 CPU 缓存的情况下运行映射检查。[Rust 客户端](src/vm.rs) · [POSIX 服务中的参考](src/server/file_mapping.rs) · [客户机测试](src/bin/vm-probe.rs) · [POSIX mmap](https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html)
 
