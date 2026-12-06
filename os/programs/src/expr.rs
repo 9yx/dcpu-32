@@ -139,6 +139,7 @@ impl Operator {
         self,
         left: Value<'a>,
         right: Value<'a>,
+        compare: &impl Fn(&[u8], &[u8]) -> Ordering,
         regex: &mut impl FnMut(&[u8], &[u8]) -> Result<Match, Error>,
     ) -> Result<Value<'a>, Error> {
         Ok(match self {
@@ -152,7 +153,7 @@ impl Operator {
                 let order = if digits(left).is_some() && digits(right).is_some() {
                     integer_order(left, right).unwrap_or_else(|| left.cmp(right))
                 } else {
-                    left.cmp(right)
+                    compare(left, right)
                 };
                 Value::number(i64::from((order == expected) == positive))
             }
@@ -185,9 +186,10 @@ impl Operator {
 
 pub fn evaluate<'a>(
     mut arguments: &[&'a [u8]],
+    compare: impl Fn(&[u8], &[u8]) -> Ordering,
     mut regex: impl FnMut(&[u8], &[u8]) -> Result<Match, Error>,
 ) -> Result<Value<'a>, Error> {
-    let value = expression(&mut arguments, 1, 0, true, &mut regex)?;
+    let value = expression(&mut arguments, 1, 0, true, &compare, &mut regex)?;
     if !arguments.is_empty() {
         return Err(Error::Syntax);
     }
@@ -199,13 +201,14 @@ fn expression<'a>(
     minimum: u8,
     depth: usize,
     active: bool,
+    compare: &impl Fn(&[u8], &[u8]) -> Ordering,
     regex: &mut impl FnMut(&[u8], &[u8]) -> Result<Match, Error>,
 ) -> Result<Value<'a>, Error> {
     let operand = arguments.split_off_first().ok_or(Error::Syntax)?;
     let mut left = match *operand {
         b"(" if depth == EXPR_NEST_MAX => return Err(Error::Syntax),
         b"(" => {
-            let value = expression(arguments, 1, depth + 1, active, regex)?;
+            let value = expression(arguments, 1, depth + 1, active, compare, regex)?;
             if arguments.split_off_first().copied() != Some(b")") {
                 return Err(Error::Syntax);
             }
@@ -220,9 +223,9 @@ fn expression<'a>(
         }
         *arguments = &arguments[1..];
         let evaluate_right = active && !operator.skips_right(&left);
-        let right = expression(arguments, precedence + 1, depth, evaluate_right, regex)?;
+        let right = expression(arguments, precedence + 1, depth, evaluate_right, compare, regex)?;
         if active {
-            left = operator.apply(left, right, regex)?;
+            left = operator.apply(left, right, compare, regex)?;
         }
     }
     Ok(left)
@@ -235,7 +238,7 @@ mod tests {
     use std::vec;
 
     fn evaluate_plain<'a>(arguments: &[&'a [u8]]) -> Result<Value<'a>, Error> {
-        evaluate(arguments, |_, _| panic!("unexpected regex evaluation"))
+        evaluate(arguments, <[u8]>::cmp, |_, _| panic!("unexpected regex evaluation"))
     }
 
     #[test]
@@ -286,7 +289,7 @@ mod tests {
 
     #[test]
     fn regex_can_capture_from_intermediate_results() {
-        let value = evaluate(&[b"(", b"90", b"+", b"33", b")", b":", b"pattern"], |input, pattern| {
+        let value = evaluate(&[b"(", b"90", b"+", b"33", b")", b":", b"pattern"], <[u8]>::cmp, |input, pattern| {
             assert_eq!(input, b"123");
             assert_eq!(pattern, b"pattern");
             Ok(Match::Capture(Some(1..3)))

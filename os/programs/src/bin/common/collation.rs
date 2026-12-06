@@ -17,8 +17,15 @@ pub fn unicode_collator(order: UnicodeOrder) -> UnicodeCollator {
 }
 
 pub fn from_environment(start: &Startup<'_>) -> impl Fn(&[u8], &[u8]) -> Ordering + use<> {
-    let profile = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
-        .and_then(|name| named_collation(name).ok()).unwrap_or(&CollationProfile::Byte);
+    comparator(profile_from_environment(start))
+}
+
+pub fn profile_from_environment(start: &Startup<'_>) -> &'static CollationProfile {
+    locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        .and_then(|name| named_collation(name).ok()).unwrap_or(&CollationProfile::Byte)
+}
+
+pub fn comparator(profile: &'static CollationProfile) -> impl Fn(&[u8], &[u8]) -> Ordering {
     let unicode = match profile {
         CollationProfile::Unicode(order, _) => Some(unicode_collator(*order)),
         _ => None,

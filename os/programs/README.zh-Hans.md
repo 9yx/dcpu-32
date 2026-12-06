@@ -289,7 +289,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `uname` 不带参数时打印操作系统名称 `DCPU-32`。参数 `-s`、`-n`、`-r`、`-v` 和 `-m` 分别选择操作系统名称、节点名称、发行版、版本和架构。`uname -a` 按此顺序打印所有字段。该实用程序安装在标准客户机磁盘的 `/bin` 中。[入口点](src/bin/uname.rs) · [Rust 和 C API](../user/README.zh-Hans.md#идентификация-системы) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/uname.html)
 
-`expr 2 + 3 '*' 4` 打印 `14`，而 `expr root:0 : '\([a-z]*\)'` 使用 BRE 从字符串开头提取 `root`。算术使用有符号 64 位数字，字符串比较和正则表达式使用 C 区域设置。`getconf EXPR_NEST_MAX` 显示允许的括号深度（32）。返回代码 0 和 1 区分非零结果与零或空字符串。代码 2 表示表达式错误，代码 3 表示溢出或执行错误。[入口点](src/bin/expr.rs) · [求值](src/expr.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expr.html)
+`expr 2 + 3 '*' 4` 打印 `14`，而 `expr root:0 : '\([a-z]*\)'` 使用 BRE 从字符串开头提取 `root`。算术使用有符号 64 位数字。字符串比较与 BRE 的排序元素和等价类遵循 `LC_COLLATE`，BRE 的字符类和匹配字符数遵循 `LC_CTYPE`。`getconf EXPR_NEST_MAX` 显示允许的括号深度（32）。返回代码 0 和 1 区分非零结果与零或空字符串。代码 2 表示表达式错误，代码 3 表示溢出或执行错误。[入口点](src/bin/expr.rs) · [求值](src/expr.rs) · [客户机检查](../tests/expr.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expr.html)
 
 `expand -t '4,8,16' file` 在指定位置将制表符替换为空格。默认步长为八列。`unexpand file` 压缩缩进，而 `-a` 和 `-t` 启用行内合适空格的转换。两个命令都可读取文件或标准输入，并按 `LC_CTYPE` 计算字符显示宽度。`unexpand` 也使用同一区域设置的空白字符类。[代码](src/tabs.rs) · [POSIX expand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/expand.html) · [POSIX unexpand](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/unexpand.html)
 
