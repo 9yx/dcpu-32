@@ -1359,6 +1359,10 @@ impl SessionWindows {
         self.pm_update_lock.is_none_or(|lock| lock.queue == queue)
     }
 
+    pub(crate) fn pm_update_unlocked(&self) -> bool {
+        self.pm_update_lock.is_none()
+    }
+
     pub(crate) fn pm_output_locked(&self, window: u32) -> bool {
         self.pm_update_lock.is_some_and(|lock| self.pm_in_subtree(lock.window, window))
     }

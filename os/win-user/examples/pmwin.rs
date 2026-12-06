@@ -943,6 +943,21 @@ pub unsafe extern "C" fn WINDRAWTEXT(
     unsafe { (DCPU32_PMWIN_QUEUE.draw_text)(thread, ps, count, text, rect, foreground, background, flags) }
 }
 
+#[link_section = ".text.os2.154"]
+#[no_mangle]
+pub extern "C" fn WINTRACKRECT(
+    thread: &mut Thread<'_>, hwnd: u32, ps: Option<&Gpi<'_>>,
+    info: Option<&mut dcpu32_win_user::pmwin::TrackInfo>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.track_rect)(thread, hwnd, ps, info) }
+}
+
+#[link_section = ".text.os2.155"]
+#[no_mangle]
+pub extern "C" fn WINSHOWTRACKRECT(hwnd: u32, show: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.show_track_rect)(hwnd, show) }
+}
+
 #[link_section = ".text.os2.268"]
 #[no_mangle]
 pub unsafe extern "C" fn WINDRAWBITMAP(

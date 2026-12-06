@@ -102,6 +102,8 @@ WinDrawBorder 在设备坐标中绘制半开矩形的边框，并可填充内部
 
 WinDrawText 使用当前 GPI 字体，在世界坐标矩形内排版一行文字。DT_QUERYEXTENT 返回对齐后的边界，不执行绘制。DT_WORDBREAK 返回消耗的源字节数，包括最后一个词之后的空格。助记键标记、半色调、下划线和删除线均遵循文本裁剪。绘制保留 HPS 的当前位置和字符属性。 窗口 HPS 默认使用随附的 Hercules 点阵字体。应用程序可通过 GPI 选择其他字体。
 
+WinTrackRect 使用鼠标或方向键移动轮廓或调整其大小。TRACKINFO 指定边界、网格、边框宽度和键盘步长。Enter 确认矩形，Escape 取消操作。图形服务负责鼠标捕获，并在窗口像素之上合成 XOR 轮廓。WinShowTrackRect 维护嵌套隐藏计数，可通过 SV_TRACKRECTLEVEL 查询。传入窗口 HPS 时，还会应用其裁剪。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

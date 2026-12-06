@@ -100,6 +100,8 @@ WinDrawBorder paints the sides of a half-open device rectangle and optionally it
 
 WinDrawText formats one line within a world-coordinate rectangle using the current GPI font. DT_QUERYEXTENT returns the aligned bounds without painting. DT_WORDBREAK returns the number of source bytes consumed, including spaces after the last word. Mnemonics, halftone, underline and strikeout use the same clipping as the text. Drawing preserves the HPS position and character attributes. Window presentation spaces start with the bundled Hercules raster font. Applications can select another font through GPI.
 
+WinTrackRect moves or resizes an outline with the mouse or arrow keys. TRACKINFO supplies the limits, grid, border widths and keyboard steps. Enter accepts the rectangle and Escape cancels. The graphics service owns the capture and composites the XOR outline independently of the underlying window pixels. WinShowTrackRect keeps a nested hide count, available through SV_TRACKRECTLEVEL. A supplied window HPS supplies additional clipping.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

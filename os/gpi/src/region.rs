@@ -606,6 +606,12 @@ impl<'a> Gpi<'a> {
         Ok(bounds.unwrap_or_default())
     }
 
+    #[cfg(feature = "pm-paint")]
+    pub fn visit_device_clip(&self, mut visit: impl FnMut(Rect) -> GpiResult<()>) -> GpiResult<()> {
+        self.surface.refresh_window()?;
+        self.for_clip_spans(&mut visit)
+    }
+
     fn for_clip_spans(&self, span: &mut impl FnMut(Rect) -> GpiResult<()>) -> GpiResult<()> {
         ClipRegion::with_region(self.state.region, |region| {
             if let Some(region) = region {

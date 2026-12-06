@@ -22,8 +22,9 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut pointer_samples = Vec::new();
     let mut flash_initial = None;
     let mut flashed = false;
-    // Allow time for the PM flash timer and the queue and pixel checks, including WinDrawBorder.
-    for _ in 0..550_000 {
+    let mut track_phase = 0;
+    // Cover the flash timer and the mouse and keyboard tracking round trips.
+    for _ in 0..575_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let press = b"native PMWIN press key\n";
@@ -123,6 +124,35 @@ fn loads_presentation_manager_queue_api_over_9p() {
                 pointer_samples.push(samples);
             }
         }
+        let track_ready = if track_phase < 2 { &b"native PMWIN track ready\n"[..] }
+            else { &b"native PMWIN track mouse\n"[..] };
+        if track_phase < 4 && output.windows(track_ready.len()).any(|line| line == track_ready) {
+            let frame = machine.bus.hgc().unwrap().frame();
+            let at = |x, y| frame.pixels[(frame.height - 1 - y) * frame.width + x];
+            let y = (frame.height - 1 - 132) as u16;
+            // Confirm the visible response to each input before submitting the next.
+            match track_phase {
+                0 if at(540usize, 120usize) != at(542, 122) => {
+                    assert!(machine.bus.receive_key(0x27, 0x4d, 0));
+                    assert!(machine.bus.receive_key(0x27, 0xcd, 0));
+                    track_phase = 1;
+                }
+                1 if at(540, 120) == at(575, 120) && at(545, 120) != at(575, 120) => {
+                    assert!(machine.bus.receive_key(0x0d, 0x1c, 0));
+                    track_phase = 2;
+                }
+                2 if at(540, 120) != at(542, 122) => {
+                    assert!(machine.bus.receive_pointer(571, y, 0, 0));
+                    track_phase = 3;
+                }
+                3 if at(563, 123) == at(575, 123) && at(570, 123) != at(575, 123) => {
+                    assert!(machine.bus.receive_pointer(571, y, 1, 1));
+                    assert!(machine.bus.receive_pointer(571, y, 2, 0));
+                    track_phase = 4;
+                }
+                _ => {}
+            }
+        }
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
             assert_eq!(accelerator_keys, 3);
@@ -140,7 +170,13 @@ fn loads_presentation_manager_queue_api_over_9p() {
             assert_ne!(hidden[1], custom[1]);
             assert_eq!(hidden, restored);
             assert!(flashed);
+            assert_eq!(track_phase, 4);
+            let complete = b"native PMWIN track complete\n";
+            assert!(output.windows(complete.len()).any(|line| line == complete));
             let frame = machine.bus.hgc().unwrap().frame();
+            let at = |x, y| frame.pixels[(frame.height - 1 - y) * frame.width + x];
+            assert_eq!(at(540usize, 120usize), at(542, 122));
+            assert_eq!(at(545, 120), at(542, 122));
             let offset = (frame.height - 30 - 60) * frame.width + 20;
             assert_eq!(frame.pixels[offset], frame.pixels[offset + 1]);
             assert_eq!(frame.pixels[offset], frame.pixels[offset + 2]);

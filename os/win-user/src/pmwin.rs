@@ -6,6 +6,8 @@ use crate::Point;
 
 mod rect;
 pub use rect::RectL;
+mod track;
+pub use track::*;
 mod frame;
 pub use frame::{
     CreateStdWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
@@ -610,4 +612,6 @@ pub struct QueueApi {
     pub draw_text: unsafe extern "C" fn(
         &Thread<'_>, Option<&mut dcpu32_gpi::Gpi<'_>>, i32, *const u8, Option<&mut RectL>, i32, i32, u32,
     ) -> i32,
+    pub track_rect: extern "C" fn(&mut Thread<'_>, u32, Option<&dcpu32_gpi::Gpi<'_>>, Option<&mut TrackInfo>) -> u32,
+    pub show_track_rect: extern "C" fn(u32, u32) -> u32,
 }

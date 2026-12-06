@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 mod pointer;
+mod track;
 use pointer::{DesktopPointer, PointerOverlay};
 use dcpu32_gdi::Rect;
 
@@ -420,6 +421,9 @@ pub struct GraphicsExport<'a, D> {
     pm_window_dc_reads: [Option<PmWindowDcRead>; crate::session_windows::PM_WINDOW_DC_SLOTS],
     pm_cursor: Cursor,
     pm_cursor_overlay: Option<(dcpu32_gdi::Rect, u32)>,
+    pm_track: Option<track::TrackingRect>,
+    pm_track_overlay: Option<track::TrackingOverlay>,
+    pm_track_clip: dcpu32_gdi::Region,
     pm_cursor_clip: dcpu32_gdi::Region,
     pm_cursor_deadline: Option<u64>,
     pm_pointer_level: Option<u32>,
@@ -572,6 +576,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             }
             let modal = self.windows.pm_system_modal();
             if let Some((was_down, lone)) = previous_key {
+                if let Some(queue) = self.pm_track.as_ref().map(|track| track.queue) {
+                    let time = (self.message_clock)()?;
+                    let bios = self.physical_keyboard.bios_flags();
+                    let mods = self.pm_input_modifiers()
+                        | (modifiers as u16 & 1) << 3 | (modifiers as u16 & 2) << 3;
+                    let (first, second) = pm_key_params(virtual_key, scan, mods, bios & 0x40 != 0, was_down, lone);
+                    return self.post_pm_input_to(queue, 0, pm_queue::WM_CHAR, first, second, time);
+                }
                 let focus = self.windows.pm_focus();
                 let target = modal.map(|root| {
                     if self.windows.pm_in_subtree(root, focus)
@@ -663,6 +675,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     fn pm_pointer_receiver(
         &self, x: i32, y: i32, capture: Option<(u32, u32)>, modal: Option<u32>,
     ) -> Option<(u32, u32)> {
+        if let Some(track) = &self.pm_track { return Some((track.queue, 0)); }
         if let Some((queue, window)) = capture.filter(|&(queue, window)| {
             modal.is_none_or(|root| {
                 if window == HWND_THREADCAPTURE {
@@ -831,6 +844,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pm_window_dc_reads: [None; crate::session_windows::PM_WINDOW_DC_SLOTS],
             pm_cursor: Cursor::new(),
             pm_cursor_overlay: None,
+            pm_track: None,
+            pm_track_overlay: None,
+            pm_track_clip: dcpu32_gdi::Region::EMPTY,
             pm_cursor_clip: dcpu32_gdi::Region::EMPTY,
             pm_cursor_deadline: None,
             pm_pointer_level: None,
@@ -899,9 +915,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if let Some((shape, flags)) = self.pm_cursor_overlay.take() {
             xor_pm_cursor(&mut self.display, &self.pm_cursor_clip, shape, flags);
         }
+        self.erase_pm_track_rect();
     }
 
     pub fn compose_pm_cursor_overlay(&mut self) {
+        self.compose_pm_track_rect();
         self.compose_pm_caret();
         let managed = self.pm_pointer_level.is_some() && self.display.graphics_mode();
         if self.pm_pointer_managed != managed {
@@ -1137,6 +1155,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     pub fn reset_process(&mut self, process: u32) {
+        self.reset_track_rect(process);
         self.pm_pointer.detach(process);
         if let Some(segments) = self.gre_segments.as_mut() {
             segments.reset_process(process);
@@ -1626,6 +1645,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Some(op) = bytes.get(4..8).map(|op| u32::from_le_bytes(op.try_into().unwrap())) {
+            if op == pm_queue::BEGIN_TRACK_RECT && bytes.len() >= pm_queue::TRACK_RECT_HEADER_BYTES
+                || op == pm_queue::UPDATE_TRACK_RECT && bytes.len() == pm_queue::TRACK_RECT_UPDATE_BYTES
+                || op == pm_queue::END_TRACK_RECT && bytes.len() == 8
+            {
+                return self.pm_track_request(queue, op, bytes);
+            }
+        }
         if let Ok(record) = <&[u8; pm_queue::SCROLL_WINDOW_BYTES]>::try_from(bytes) {
             let fields: [[u8; 4]; 14] = record.as_chunks::<4>().0.try_into().unwrap();
             let [flags, op, window, present, dx, dy, al, ab, ar, at, cl, cb, cr, ct] = fields.map(u32::from_le_bytes);
@@ -2064,6 +2091,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     return Ok(record.len());
                 }
                 if operation == pm_queue::SET_CAPTURE && window == 1 {
+                    if self.pm_track.is_some() { return Err(EBUSY); }
                     let process = self.pm_queues.owner_for_window_request(queue)?;
                     let target = u32::from_le_bytes(range);
                     if Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) { return Err(EBUSY); }
@@ -2466,6 +2494,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn reap_pm_window_resources(&mut self) {
+        self.reap_track_rect();
         if self.viewers.chain.pm_viewer().is_some_and(|viewer| !self.windows.pm_exists(viewer.window)) {
             self.viewers.chain.set_pm_viewer(None);
         }
@@ -2827,6 +2856,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             43 => if self.pointer_output.is_some() { 3 } else { 0 },
             44 => self.pointer_level() as i32,
             45 => self.pm_cursor.level().min(i32::MAX as u32) as i32,
+            46 => self.pm_track.as_ref().map_or(0, |track| track.hidden.min(i32::MAX as u32) as i32),
             47 => pm_queue::TIMERS as i32,
             48 => i32::from(self.pointer_output.is_some()),
             _ => self.pm_system_values.query(index),
@@ -4462,6 +4492,15 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             self.calls.replace_local_result(slot, i32::from(changed))?;
                             return Ok(request.len());
                         }
+                        pm_queue::SHOW_TRACK_RECT => {
+                            let show = u32::from_le_bytes(*source);
+                            if show > 1 { return Err(EINVAL); }
+                            let (process, _) = self.calls.sender(slot)?;
+                            self.calls.notify(slot, None, 0)?;
+                            let changed = self.pm_show_track_rect(process, u32::from_le_bytes(*window), show != 0);
+                            self.calls.replace_local_result(slot, i32::from(changed))?;
+                            return Ok(request.len());
+                        }
                         pm_queue::SET_POINTER if u32::from_le_bytes(*window) == 1 => {
                             self.set_pm_pointer(slot, u32::from_le_bytes(*source), None)?;
                             return Ok(request.len());
@@ -5560,6 +5599,9 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
         match node {
             GraphicsNode::PmWindowDcOpen { window, lease, .. } => self.windows.close_pm_window_dc(window, lease),
             GraphicsNode::PmQueueOwner(handle) => {
+                if self.pm_track.as_ref().is_some_and(|track| track.queue == handle) {
+                    self.pm_track = None;
+                }
                 self.discard_pm_queue_windows(handle);
                 self.pm_queues.close(handle);
                 self.calls.close_pm_queue(handle);
@@ -6354,6 +6396,78 @@ mod tests {
         assert_eq!(query(&mut export, 0x1e), 1);
         assert_eq!(query(&mut export, 0x1e), 0);
         assert_eq!(query(&mut export, u32::MAX), 0);
+    }
+
+    #[test]
+    fn pm_track_rect_keeps_the_capture_and_overlay_in_the_session() {
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(42_000));
+        let mut create_queue = |process| {
+            let fd = export.open_io(GraphicsNode::PmQueue, O_RDWR, process).unwrap();
+            export.write(fd, 0, &pm_queue::bind(2, 8)).unwrap();
+            let mut answer = [0; 4];
+            assert_eq!(export.read(fd, 0, &mut answer), Ok(4));
+            (fd, u32::from_le_bytes(answer))
+        };
+        let (owner, queue) = create_queue(30);
+        let (other, _) = create_queue(31);
+        let mut begin = [0; pm_queue::TRACK_RECT_HEADER_BYTES];
+        crate::sysmem::encode(&mut begin, &[1, pm_queue::BEGIN_TRACK_RECT, 0, 2, 1]);
+        let capture = pm_queue::window_relation(pm_queue::SET_CAPTURE, 1, HWND_THREADCAPTURE);
+        let end = pm_queue::select(0, 0, pm_queue::END_TRACK_RECT);
+        assert_eq!(export.write(other, 0, &capture), Ok(capture.len()));
+        assert_eq!(export.write(owner, 0, &begin), Err(EBUSY));
+        let mut reply = [0; 4];
+        assert_eq!(export.read(other, 0, &mut reply), Ok(4));
+        let release = pm_queue::window_relation(pm_queue::SET_CAPTURE, 1, 0);
+        assert_eq!(export.write(other, 0, &release), Ok(release.len()));
+        assert_eq!(export.read(other, 0, &mut reply), Ok(4));
+
+        assert_eq!(export.write(owner, 0, &begin), Ok(begin.len()));
+        assert_eq!(export.read(owner, 0, &mut reply), Ok(4));
+        assert_eq!(export.windows.pm_capture(), Some((queue, HWND_THREADCAPTURE)));
+        assert!(export.windows.pm_output_locked(1));
+        assert_eq!(export.write(other, 0, &end), Err(ENOENT));
+        let mut update = [0; pm_queue::TRACK_RECT_UPDATE_BYTES];
+        crate::sysmem::encode(&mut update, &[0, pm_queue::UPDATE_TRACK_RECT, 20, 20, 40, 40]);
+        assert_eq!(export.write(owner, 0, &update), Ok(update.len()));
+        export.compose_pm_cursor_overlay();
+        let row = (HGC_HEIGHT - 1 - 20) * HGC_STRIDE;
+        assert_eq!(export.display.staging[row + 3], 255);
+        assert_eq!(export.display.staging[row - HGC_STRIDE + 3], 0);
+
+        let show = |export: &mut GraphicsExport<'_, Probe<'_>>, process, visible| {
+            let fd = export.open_io(GraphicsNode::PmSend, O_RDWR, process).unwrap();
+            let request = pm_queue::window_relation(pm_queue::SHOW_TRACK_RECT, 1, visible);
+            assert_eq!(export.write(fd, 0, &request), Ok(request.len()));
+            let mut reply = [0; 8];
+            assert_eq!(export.read(fd, 0, &mut reply), Ok(8));
+            export.close(fd);
+            u32::from_le_bytes(reply[4..].try_into().unwrap())
+        };
+        export.erase_pm_cursor_overlay();
+        assert_eq!(show(&mut export, 31, 0), 0);
+        assert_eq!(show(&mut export, 30, 0), 1);
+        assert_eq!(show(&mut export, 30, 0), 1);
+        assert_eq!(show(&mut export, 30, 1), 1);
+        assert_eq!(export.pm_sys_value(46), 1);
+        export.compose_pm_cursor_overlay();
+        assert_eq!(export.display.staging[row + 3], 0);
+        assert_eq!(show(&mut export, 30, 1), 1);
+        export.compose_pm_cursor_overlay();
+        assert_eq!(export.display.staging[row + 3], 255);
+
+        export.erase_pm_cursor_overlay();
+        export.reset_process(30);
+        assert!(export.pm_track.is_none());
+        assert_eq!(export.windows.pm_capture(), None);
+        assert!(!export.windows.pm_output_locked(1));
+        assert_eq!(export.pm_sys_value(46), 0);
+        export.compose_pm_cursor_overlay();
+        assert_eq!(export.display.staging[row + 3], 0);
     }
 
     #[test]

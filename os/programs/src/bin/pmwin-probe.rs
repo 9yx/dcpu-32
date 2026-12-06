@@ -4107,7 +4107,75 @@ fn check_window_state(
     if destroy(thread, hidden) != 1 { return Err(line!()); }
     let parent = new_window(thread, HWND_DESKTOP, 31, 0);
     let child = new_window(thread, parent, 32, 0);
-    check_cached_window_ps(&entry, dc_api, thread, parent, child)
+    check_cached_window_ps(&entry, dc_api, thread, parent, child)?;
+    check_track_rect(&entry, thread)
+}
+
+#[inline(never)]
+fn check_track_rect(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Gpi, Rect};
+    use dcpu32_win_user::{pmwin::{TrackInfo, SV_TRACKRECTLEVEL, TF_ALLINBOUNDARY, TF_MOVE, TF_RIGHT,
+        TF_SETPOINTERPOS, TF_VALIDATETRACKRECT, WM_CHAR}, Point};
+
+    let track: extern "C" fn(&mut Thread<'_>, u32, Option<&Gpi<'_>>, Option<&mut TrackInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(154, b"WINTRACKRECT")?) };
+    let show: extern "C" fn(u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(155, b"WINSHOWTRACKRECT")?) };
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let query: extern "C" fn(u32, i16) -> i32 =
+        unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(69, b"WINPOSTMSG")?) };
+
+    let mut info = TrackInfo {
+        border: Point::new(1, 1),
+        keyboard: Point::new(5, 6),
+        track: RectL::new(480, 120, 504, 144),
+        boundary: RectL::new(540, 100, 640, 200),
+        minimum: Point::new(12, 12),
+        maximum: Point::new(60, 60),
+        flags: TF_MOVE | TF_ALLINBOUNDARY | TF_VALIDATETRACKRECT,
+        ..TrackInfo::default()
+    };
+    if track(thread, HWND_DESKTOP, None, Some(&mut info)) != 1
+        || info.track != RectL::new(540, 120, 564, 144)
+        || show(HWND_DESKTOP, 1) != 0 || query(HWND_DESKTOP, SV_TRACKRECTLEVEL) != 0
+    {
+        return Err(line!());
+    }
+
+    let mut slot = cached_ps_storage();
+    let hps = get(HWND_DESKTOP, Some(&mut slot));
+    if hps.is_null() { return Err(line!()); }
+    let ps = slot.presentation().ok_or(line!())?;
+    ps.fill_device_rectangle(Rect::new(535, 115, 576, 150), -1).map_err(|_| line!())?;
+    info.flags = TF_MOVE | TF_ALLINBOUNDARY | TF_SETPOINTERPOS;
+    write_all(1, b"native PMWIN track ready\n").map_err(|_| line!())?;
+    let accepted = track(thread, HWND_DESKTOP, Some(ps), Some(&mut info));
+    if release(hps, Some(&mut slot)) != 1 || accepted != 1
+        || info.track != RectL::new(545, 120, 569, 144)
+        || show(HWND_DESKTOP, 0) != 0 || query(HWND_DESKTOP, SV_TRACKRECTLEVEL) != 0
+    {
+        return Err(line!());
+    }
+    info.track = RectL::new(540, 120, 564, 144);
+    info.flags = TF_RIGHT | TF_ALLINBOUNDARY | TF_SETPOINTERPOS;
+    write_all(1, b"native PMWIN track mouse\n").map_err(|_| line!())?;
+    if track(thread, HWND_DESKTOP, None, Some(&mut info)) != 1
+        || info.track != RectL::new(540, 120, 571, 144)
+        || post(thread, 0, WM_CHAR as u16, 2, 0x0f << 16) != 1
+        || track(thread, HWND_DESKTOP, None, Some(&mut info)) != 0
+        || show(HWND_DESKTOP, 1) != 0 || query(HWND_DESKTOP, SV_TRACKRECTLEVEL) != 0
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN track complete\n").map_err(|_| line!())?;
+    Ok(())
 }
 
 fn check_pointer_capture(

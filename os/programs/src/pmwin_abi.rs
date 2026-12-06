@@ -180,6 +180,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     get_sys_bitmap,
     draw_border,
     draw_text: draw_text::draw_text,
+    track_rect: window::track::track_rect,
+    show_track_rect: window::track::show_track_rect,
 };
 
 fn device_rect(rect: RectL) -> Rect {
