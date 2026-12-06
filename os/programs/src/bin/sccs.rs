@@ -1,0 +1,154 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "sccs/history.rs"]
+mod history;
+
+use alloc::vec::Vec;
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
+use dcpu32_user::{ENOENT, close, fchmod, link, lstat, read, rename, unlink};
+use dcpu32_user::{stat::{S_IFMT, S_IFREG, Stat}, temporary::mkstemp};
+
+dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+const NAME: &[u8] = b"sccs";
+type Error = &'static [u8];
+
+#[derive(Default)]
+struct Options<'a> {
+    stdout: bool,
+    quiet: bool,
+    raw: bool,
+    revision: Option<&'a [u8]>,
+}
+
+fn run(start: &Startup<'_>) -> i32 {
+    let mut args = start.operands().peekable();
+    if args.next() != Some(b"get".as_slice()) { return usage(); }
+    let mut options = Options::default();
+    while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
+        if option == b"--" { break; }
+        let mut flags = &option[1..];
+        while let Some((&flag, rest)) = flags.split_first() {
+            flags = rest;
+            match flag {
+                b'p' => options.stdout = true,
+                b's' => options.quiet = true,
+                b'k' => options.raw = true,
+                b'r' => {
+                    let Some(revision) = (if rest.is_empty() { args.next() } else { Some(rest) }) else {
+                        return usage();
+                    };
+                    options.revision = Some(revision);
+                    break;
+                }
+                _ => return usage(),
+            }
+        }
+    }
+    if args.peek().is_none() { return usage(); }
+    let mut failed = false;
+    for name in args {
+        if let Err(message) = get(name, &options) {
+            diagnostic(NAME, name, message);
+            failed = true;
+        }
+    }
+    i32::from(failed)
+}
+
+fn usage() -> i32 {
+    diagnostic(NAME, b"", b"usage: sccs get [-kps] [-r sid] file...");
+    2
+}
+
+fn get(path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+    let (parent, name) = split_path(path);
+    let (history_path, working_path, module) = if let Some(module) = name.strip_prefix(b"s.") {
+        let working_parent = if parent == b"SCCS/" {
+            b"".as_slice()
+        } else {
+            parent.strip_suffix(b"/SCCS/").map_or(parent, |prefix| &parent[..prefix.len() + 1])
+        };
+        (path.to_vec(), joined(working_parent, module), module)
+    } else {
+        let mut history_path = joined(parent, b"SCCS/s.");
+        history_path.extend_from_slice(name);
+        (history_path, path.to_vec(), name)
+    };
+    if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
+    let archive = input(&history_path, read_history).map_err(|_| b"cannot read SCCS history".as_slice())?;
+    let revision = history::decode(&archive, options.revision, module, !options.raw)?;
+    if options.stdout {
+        write_all(1, &revision.text).map_err(|_| b"cannot write revision to stdout".as_slice())?;
+    } else {
+        install(&working_path, &revision.text)?;
+    }
+    if !options.quiet {
+        let fd = if options.stdout { 2 } else { 1 };
+        write_all(fd, revision.id).and_then(|()| write_all(fd, b"\n")).map_err(|_| b"cannot write revision ID".as_slice())?;
+    }
+    Ok(())
+}
+
+fn read_history(fd: i32) -> Result<Vec<u8>, u32> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match read(fd, &mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => {
+                bytes.try_reserve(count).map_err(|_| dcpu32_user::ENOMEM)?;
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            Err(dcpu32_user::EINTR) => (),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn working_file(path: &[u8]) -> Result<Option<Stat>, Error> {
+    match lstat(path) {
+        Ok(info) if info.st_mode & S_IFMT == S_IFREG && info.st_mode & 0o222 == 0 => Ok(Some(info)),
+        Ok(_) => Err(b"refusing to replace a writable or non-regular file"),
+        Err(ENOENT) => Ok(None),
+        Err(_) => Err(b"cannot stat working file"),
+    }
+}
+
+fn install(path: &[u8], text: &[u8]) -> Result<(), Error> {
+    let original = working_file(path)?;
+    let (parent, _) = split_path(path);
+    let mut temporary = joined(parent, b".sccs-XXXXXX");
+    let fd = mkstemp(&mut temporary).map_err(|_| b"cannot create working file".as_slice())?;
+    let prepared = write_all(fd, text).and_then(|()| fchmod(fd, 0o444));
+    let closed = close(fd);
+    let result = prepared.and(closed).map_err(|_| b"cannot prepare working file".as_slice()).and_then(|()| {
+        if let Some(before) = original {
+            let unchanged = working_file(path)?.is_some_and(|after| {
+                (before.st_dev, before.st_ino, before.st_mtim) == (after.st_dev, after.st_ino, after.st_mtim)
+            });
+            if !unchanged { return Err(b"working file changed during retrieval"); }
+            rename(&temporary, path).map_err(|_| b"cannot replace working file".as_slice())
+        } else {
+            link(&temporary, path).map_err(|_| b"cannot install working file".as_slice())
+        }
+    });
+    let _ = unlink(&temporary);
+    result
+}
+
+fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    path.split_at(path.iter().rposition(|&byte| byte == b'/').map_or(0, |index| index + 1))
+}
+
+fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = parent.to_vec();
+    path.extend_from_slice(name);
+    path
+}

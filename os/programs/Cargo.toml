@@ -162,6 +162,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "sccs"
+test = false
+bench = false
+
+[[bin]]
 name = "compress"
 required-features = ["text-extras"]
 test = false

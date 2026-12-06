@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -705,41 +705,72 @@ sccs_expected = b"\n".join([
 sccs_default_script = b"""set -e
 cd /tmp
 /bin/mkdir SCCS
-echo 'all: ; @echo history-upper' > SCCS/s.Makefile
+/bin/cp /history-upper SCCS/s.Makefile
+/bin/sccs get -sp -r1.1 SCCS/s.Makefile
+/bin/sccs get -sp -r1.2 SCCS/s.Makefile
+/bin/cp /keyword-history SCCS/s.keyword
+/bin/sccs get -sp keyword
+/bin/sccs get -skp keyword
 /bin/make -s
-echo 'all: ; @echo local-history-upper' > s.Makefile
+/bin/cp /local-history-upper s.Makefile
 /bin/make -s
-echo 'all: ; @echo history-lower' > SCCS/s.makefile
+/bin/cp /history-lower SCCS/s.makefile
 /bin/make -s
-echo 'all: ; @echo local-history-lower' > s.makefile
+/bin/cp /local-history-lower s.makefile
 /bin/make -s
 test ! -f makefile
 test ! -f Makefile
-: > reject-get
+echo damaged >> s.makefile
 if /bin/make -s 2>/dev/null; then exit 51; else test "$?" -eq 2; fi
 /bin/make -sf /empty.mk /empty.mk
 echo 'all: ; @echo plain-upper' > Makefile
 /bin/make -s
 echo 'all: ; @echo plain-lower' > makefile
 /bin/make -s
+/bin/cp /history-upper SCCS/s.source
+/bin/sccs get -s source
+/bin/cat source
+/bin/sccs get -s -r1.1 source
+/bin/cat source
+/bin/chmod u+w source
+echo 'working edit' > source
+if /bin/sccs get -s source 2>/dev/null; then exit 52; fi
+/bin/cat source
+/bin/cp /history-upper SCCS/s.from-history
+/bin/make -sf /empty.mk from-history
+/bin/cat from-history
 echo sccs-default-ok
 """
 sccs_default_expected = b"""$ /bin/sh /sccs-default-checks
+all: ; @echo old-history
+all: ; @echo history-upper
+all: ; @echo 1.2
+all: ; @echo %I%
 history-upper
 local-history-upper
 history-lower
 local-history-lower
 plain-upper
 plain-lower
+all: ; @echo history-upper
+all: ; @echo old-history
+working edit
+all: ; @echo history-upper
 sccs-default-ok
 $ exit 0
 console: stopped
 """
-sccs_reader = b"""#!/bin/sh
-test "$#" -eq 4 && test "$1" = get && test "$2" = -s && test "$3" = -p || exit 89
-/bin/cat "$4" || exit 90
-test ! -f reject-get
-"""
+def sccs_history(result):
+    # Two revisions created with GNU CSSC admin, get -e and delta.
+    # The first insertion ends inside the second revision's delete range.
+    payload = (
+        b"\x01s 00001/00001/00000\n\x01d D 1.2 26/01/01 00:00:00 test 2 1\n\x01c update\n\x01e\n"
+        b"\x01s 00001/00000/00000\n\x01d D 1.1 26/01/01 00:00:00 test 1 0\n\x01c initial\n\x01e\n"
+        b"\x01u\n\x01U\n\x01f e 0\n\x01t\n\x01T\n"
+        b"\x01I 1\n\x01D 2\nall: ; @echo old-history\n\x01E 1\n\x01E 2\n"
+        b"\x01I 2\nall: ; @echo " + result + b"\n\x01E 2\n"
+    )
+    return b"\x01h%05d\n" % (sum(payload) & 0xFFFF) + payload
 
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
@@ -752,7 +783,8 @@ with TemporaryDirectory() as temporary:
             entry.mode = 0o755
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
-                           ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir)):
+                           ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir),
+                           ("sccs", sccs)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -766,7 +798,12 @@ with TemporaryDirectory() as temporary:
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
             ("archive-inference.mk", archive_inference_rules), ("archive-inference-checks", archive_inference_script),
             ("sccs.mk", sccs_rules), ("sccs-checks", sccs_script),
-            ("bin/sccs", sccs_reader), ("sccs-default-checks", sccs_default_script),
+            ("sccs-default-checks", sccs_default_script),
+            ("history-upper", sccs_history(b"history-upper")),
+            ("local-history-upper", sccs_history(b"local-history-upper")),
+            ("history-lower", sccs_history(b"history-lower")),
+            ("local-history-lower", sccs_history(b"local-history-lower")),
+            ("keyword-history", sccs_history(b"%I%")),
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
@@ -792,8 +829,6 @@ with TemporaryDirectory() as temporary:
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
-            if name == "bin/sccs":
-                entry.mode = 0o755
             archive.addfile(entry, BytesIO(contents))
     for session, output in (
         (b". /checks\nexit 0\n", expected),
