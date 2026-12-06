@@ -397,7 +397,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `sort file1 | comm -12 - file2` 在 `file2` 使用相同的 `LC_COLLATE` 排序时输出公共行。排序权重相同的行按字节排列，只有完全相同的行才匹配。没有过滤器时，`comm` 为第一个文件的行、第二个文件的行以及匹配项输出三列。`-1`、`-2` 和 `-3` 选项隐藏相应的列。重复项按对匹配。[入口点](src/bin/comm.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/comm.html)
 
-`paste -d ',' /etc/passwd /etc/group` 用逗号连接对应的行。`-s` 将每个文件的所有行连接为一行。每个 `-` 操作数从单个 stdin 读取，因此 `paste - -` 将输入拆分为成对的行。分隔符列表在 C 区域设置中循环使用。`\0` 表示空分隔符。[入口点](src/bin/paste.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html)
+`paste -d ',' /etc/passwd /etc/group` 用逗号连接对应的行。`-s` 将每个文件的所有行连接为一行。每个 `-` 操作数从单个 stdin 读取，因此 `paste - -` 将输入拆分为成对的行。分隔符列表按 `LC_CTYPE` 的完整字符循环。`\0` 表示空分隔符。[入口点](src/bin/paste.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/paste.html)
 
 `grep` 通过客户机文件服务读取文件，支持标准输入和管道。例如，`grep -n '^root:' /etc/passwd` 在归档根目录中搜索，而 `grep -Fix root` 以不区分大小写的方式匹配整行。默认采用基本正则表达式（BRE）。还支持用 `-E` 选择扩展正则表达式（ERE），用 `-F` 匹配整行，重复使用 `-e`，通过 `-f` 从文件读取模式，用 `-c`、`-l` 和 `-n` 控制输出，用 `-q` 启用静默模式，以及用 `-v` 反转匹配。BRE 搜索支持反向引用，例如 `grep -x '\(..\)\1'` 会选中由两个相同的双字符组合构成的行。不区分大小写的 BRE、ERE 和固定字符串搜索均采用所选的 `LC_CTYPE`。例如，`LC_ALL=C.UTF-8 grep -Fix k` 可以匹配包含 `K` 的行。在这种模式下，固定字符串搜索按完整字符比较，并输出原始字节。[入口点](src/bin/grep.rs) · [模式选择](src/bin/grep/patterns.rs) · [客户机测试](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/grep.html)
 

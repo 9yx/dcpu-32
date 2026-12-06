@@ -8,7 +8,10 @@ mod lines;
 
 use alloc::vec::Vec;
 use dcpu32_programs::{io::diagnostic, paste::Delimiters, startup::Startup};
-use dcpu32_user::{close, fcntl, open, F_DUPFD, O_RDONLY};
+use dcpu32_user::{
+    close, fcntl, open, F_DUPFD, O_RDONLY,
+    ffi::{ctype_codeset, select_environment_ctype},
+};
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -87,7 +90,8 @@ fn run(start: &Startup<'_>) -> i32 {
     if args.peek().is_none() {
         return usage();
     }
-    let Some(delimiters) = Delimiters::parse(list) else {
+    let _ = unsafe { select_environment_ctype() };
+    let Some(delimiters) = Delimiters::parse(list, ctype_codeset()) else {
         diagnostic(b"paste", list, b"invalid delimiter list");
         return 1;
     };

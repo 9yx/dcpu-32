@@ -97,6 +97,14 @@ paste_more_cases = (
     (rb"printf '%8193s\n' x | paste - - | wc -c", b"8195\n"),
 )
 paste_twelve = ((b"paste" + b" /etc/group" * 12 + b" | wc -c", b"120\n"),)
+paste_locale_cases = (
+    (r"printf 'a\nb\nc\nd\ne\n' | LC_ALL=C.UTF-8 paste -sd '🙂\0é' -".encode(),
+     "a🙂bcéd🙂e\n".encode()),
+    (r"printf 'a\nb\nc\nd\n' | LC_CTYPE=C.UTF-8 paste -d 'é,' - -".encode(),
+     "aéb\ncéd\n".encode()),
+    (r"printf 'a\nb\nc\nd\n' | LC_ALL=C LC_CTYPE=C.UTF-8 paste -sd 'é,' -".encode(),
+     b"a\xc3b\xa9c,d\n"),
+)
 
 comm_cases = (
     (rb"printf '\na\na\nb\nz\n' >/tmp/a; printf '\na\nc\nz\nz\n' >/tmp/b", b""),
@@ -380,6 +388,7 @@ with tempfile.TemporaryDirectory() as directory:
                                (grep_reference_commands, grep_reference_expected), (expr_commands, expr_expected),
                                (expr_deep_commands, expr_deep_expected), command_session(paste_cases),
                                command_session(paste_more_cases), command_session(paste_twelve),
+                               command_session(paste_locale_cases),
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(comm_long_cases),
                                command_session(sync_cases), command_session(cat_unbuffered_cases), command_session(fold_cases), command_session(fold_stream_cases),
