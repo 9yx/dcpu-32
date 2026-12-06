@@ -66,7 +66,7 @@ fn level(ceiling: u32) -> Result<usize, u32> {
 
 impl Kernel {
     pub(super) fn mutex_priority_floor(&self, slot: usize) -> u8 {
-        self.tasks[slot].scheduling.priority.max(self.priority_ceiling.max(slot))
+        self.tasks[slot].scheduling.assigned_priority().max(self.priority_ceiling.max(slot))
     }
 
     fn ceiling_kind(

@@ -65,6 +65,7 @@ impl Kernel {
         let bill = self.tasks[thread].leader_slot();
         let elapsed = now.wrapping_sub(self.dispatched_at);
         self.charge_round_robin(running, elapsed);
+        self.charge_sporadic(running, elapsed);
         self.groups.charge(self.tasks[bill].cgroup,u64::from(elapsed));
         let elapsed = u64::from(elapsed);
         self.tasks[thread].thread_cpu_us = self.tasks[thread].thread_cpu_us.saturating_add(elapsed);

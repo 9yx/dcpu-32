@@ -519,11 +519,14 @@ impl Kernel {
         })
     }
 
-    pub(super) fn scheduling_call(&mut self, caller: usize, id: u32, [op, policy, priority, _]: [u32; 4]) {
+    pub(super) fn scheduling_call(
+        &mut self, caller: usize, id: u32, [op, policy, priority, address]: [u32; 4],
+        transfer: &mut impl FnMut(BufferOperation<'_>) -> Result<(), u32>,
+    ) {
         use super::Scheduling;
         use dcpu32_os_abi::process::{
             SCHED_PROCESS_GET, SCHED_PROCESS_PRIORITY, SCHED_PROCESS_SET, SCHED_THREAD_GET,
-            SCHED_THREAD_PRIORITY, SCHED_THREAD_SET,
+            SCHED_THREAD_PRIORITY, SCHED_THREAD_SET, SCHED_SPORADIC, SporadicParams,
         };
 
         let target = match op {
@@ -544,14 +547,35 @@ impl Kernel {
             return self.tasks[caller].error(EPERM);
         }
         let previous = self.tasks[slot].scheduling;
-        if !matches!(op, SCHED_PROCESS_GET | SCHED_THREAD_GET) {
+        let root = self.tasks[caller].frame.root;
+        if matches!(op, SCHED_PROCESS_GET | SCHED_THREAD_GET) {
+            if let Some(params) = previous.sporadic_params().filter(|_| address != 0) {
+                if let Err(errno) = transfer(BufferOperation::WriteUser { root, address, bytes: &params.encode() }) {
+                    return self.tasks[caller].error(errno);
+                }
+            }
+        } else {
             let priority_only = op == SCHED_THREAD_PRIORITY;
             let policy = if matches!(op, SCHED_PROCESS_PRIORITY | SCHED_THREAD_PRIORITY) {
                 previous.policy
             } else {
                 policy as i32
             };
-            let Some(scheduling) = Scheduling::new(policy, priority as i32) else {
+            let scheduling = if policy != SCHED_SPORADIC {
+                Scheduling::new(policy, priority as i32)
+            } else if priority_only {
+                previous.with_sporadic_priority(priority as i32)
+            } else {
+                if address == 0 {
+                    return self.tasks[caller].error(EINVAL);
+                }
+                let mut bytes = [0; SporadicParams::BYTES];
+                if let Err(errno) = transfer(BufferOperation::ReadUser { root, address, output: &mut bytes }) {
+                    return self.tasks[caller].error(errno);
+                }
+                Scheduling::sporadic(priority as i32, SporadicParams::decode(&bytes))
+            };
+            let Some(scheduling) = scheduling else {
                 return self.tasks[caller].error(EINVAL);
             };
             if scheduling.priority != 0 && !self.tasks[caller].capable(dcpu32_os_abi::capability::SYS_NICE) {

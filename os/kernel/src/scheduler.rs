@@ -31,6 +31,7 @@ mod pid_namespace;
 mod user_namespace;
 mod priority_ceiling;
 mod realtime;
+mod sporadic;
 use realtime::{RealtimeQueue, Scheduling};
 mod signal;
 mod timers;
@@ -1983,7 +1984,7 @@ impl Kernel {
                 self.tasks[SERVER].frame.complete(0, 0, [ready, 0, 0, 0]);
             }
             (process_abi::SCHEDULING_INFO, caller) if !self.is_service(caller) => {
-                self.scheduling_call(caller, frame.regs[A], frame.payload());
+                self.scheduling_call(caller, frame.regs[A], frame.payload(), &mut transfer);
             }
             (dcpu32_os_abi::PROCESS_CPU_CLOCK, caller) if !self.is_service(caller) => {
                 self.cpu_clock_reply(caller, frame.regs[A], frame.regs[B]);

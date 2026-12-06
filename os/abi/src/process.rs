@@ -158,7 +158,40 @@ pub const SCHED_YIELD: u32 = 102;
 pub const SCHED_OTHER: i32 = 0;
 pub const SCHED_FIFO: i32 = 1;
 pub const SCHED_RR: i32 = 2;
+pub const SCHED_SPORADIC: i32 = 3;
 pub const SCHED_RT_MAX: i32 = 32;
+
+/// For SCHEDULING_INFO, the fourth request word can point to this
+/// little-endian record for sporadic SET, PROCESS_PRIORITY, or GET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SporadicParams {
+    pub low_priority: u32,
+    pub max_replenishments: u32,
+    pub budget_us: u64,
+    pub period_us: u64,
+}
+
+impl SporadicParams {
+    pub const BYTES: usize = 24;
+
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        bytes[..4].copy_from_slice(&self.low_priority.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.max_replenishments.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.budget_us.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.period_us.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        Self {
+            low_priority: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            max_replenishments: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            budget_us: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            period_us: u64::from_le_bytes(bytes[16..].try_into().unwrap()),
+        }
+    }
+}
 pub const ARGUMENT_BYTES: usize = 256;
 pub const SNAPSHOT_WITH_GROUPS: u32 = 1;
 pub const SNAPSHOT_WITH_MEMORY: u32 = 2;

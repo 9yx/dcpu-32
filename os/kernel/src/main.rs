@@ -103,7 +103,7 @@ pub unsafe extern "C" fn kernel_trap(saved: *const Context, cause: u32, bad_addr
     kernel.account_kernel(entered, interrupts::now_low());
     let selected = kernel.selected(write_user);
     let selected = finish_memory_events(kernel, unsafe { &mut *memory }, selected);
-    if timer_irq || kernel.dispatch_quantum() != quantum || (changes_timer && kernel.has_deadlines()) {
+    if timer_irq || kernel.dispatch_quantum() != quantum || kernel.has_sporadic() || (changes_timer && kernel.has_deadlines()) {
         interrupts::arm(kernel.timer_delay());
     }
     let devices = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());
@@ -133,7 +133,7 @@ pub extern "C" fn kernel_wake() -> *mut Context {
     let memory = ptr::addr_of_mut!(FORK_MEMORY);
     let selected = kernel.select_after_idle(|root, address, bytes| unsafe { (&mut *memory).write_user(root, address, bytes) });
     let selected = finish_memory_events(kernel, unsafe { &mut *memory }, selected);
-    if timer_irq || kernel.dispatch_quantum() != quantum {
+    if timer_irq || kernel.dispatch_quantum() != quantum || kernel.has_sporadic() {
         interrupts::arm(kernel.timer_delay());
     }
     let devices = (kernel.waiting_for_uart(), kernel.waiting_for_keyboard());

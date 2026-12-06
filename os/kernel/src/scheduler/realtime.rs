@@ -1,6 +1,7 @@
 //! POSIX realtime run order and priority inheritance for synchronous IPC.
 use super::{backend_slots, Kernel, SERVER, State, A};
-use dcpu32_os_abi::process::{SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX};
+use super::sporadic::SporadicBudget;
+use dcpu32_os_abi::process::{SporadicParams, SCHED_FIFO, SCHED_OTHER, SCHED_RR, SCHED_RT_MAX, SCHED_SPORADIC};
 
 const RR_QUANTUM_US: u32 = 10_000;
 
@@ -10,10 +11,11 @@ pub(super) struct Scheduling {
     pub priority: u8,
     order: i64,
     remaining: u32,
+    sporadic: Option<(u8, SporadicBudget)>,
 }
 
 impl Scheduling {
-    pub const NORMAL: Self = Self { policy: SCHED_OTHER, priority: 0, order: 0, remaining: RR_QUANTUM_US };
+    pub const NORMAL: Self = Self { policy: SCHED_OTHER, priority: 0, order: 0, remaining: RR_QUANTUM_US, sporadic: None };
 
     pub fn new(policy: i32, priority: i32) -> Option<Self> {
         match (policy, priority) {
@@ -25,31 +27,74 @@ impl Scheduling {
         }
     }
 
-    pub fn inherited(self) -> Self {
+    pub fn sporadic(priority: i32, params: SporadicParams) -> Option<Self> {
+        if !(1..=SCHED_RT_MAX).contains(&priority) || params.low_priority == 0 || params.low_priority >= priority as u32 {
+            return None;
+        }
+        let budget = SporadicBudget::new(params.budget_us, params.period_us, params.max_replenishments as usize)?;
+        Some(Self { policy: SCHED_SPORADIC, priority: priority as u8, sporadic: Some((params.low_priority as u8, budget)), ..Self::NORMAL })
+    }
+
+    pub fn sporadic_params(&self) -> Option<SporadicParams> {
+        let (low, budget) = self.sporadic.as_ref()?;
+        let (budget_us, period_us, max_replenishments) = budget.parameters();
+        Some(SporadicParams {
+            low_priority: u32::from(*low), budget_us, period_us, max_replenishments: max_replenishments as u32,
+        })
+    }
+
+    pub fn assigned_priority(&self) -> u8 {
+        match self.sporadic.as_ref() {
+            Some((low, budget)) if budget.nominal_capacity() == 0 => *low,
+            _ => self.priority,
+        }
+    }
+
+    pub fn with_sporadic_priority(mut self, priority: i32) -> Option<Self> {
+        let (low, _) = self.sporadic.as_ref()?;
+        if !(i32::from(*low) + 1..=SCHED_RT_MAX).contains(&priority) {
+            return None;
+        }
+        self.priority = priority as u8;
+        Some(self)
+    }
+
+    pub fn inherited(mut self) -> Self {
+        if let Some((_, budget)) = self.sporadic.as_mut() {
+            budget.reset();
+        }
         Self { order: 0, remaining: RR_QUANTUM_US, ..self }
     }
 
-    pub fn interval(self, nice: i8) -> u32 {
+    pub fn interval(&self, nice: i8) -> u32 {
         match self.policy {
             SCHED_RR => RR_QUANTUM_US,
-            SCHED_FIFO => 0,
+            SCHED_FIFO | SCHED_SPORADIC => 0,
             _ => super::clock::quantum_us(nice),
         }
     }
 
-    pub fn dispatch_limit(self, nice: i8) -> u32 {
-        if self.policy == SCHED_RR { self.remaining } else { super::clock::quantum_us(nice) }
+    pub fn dispatch_limit(&self, nice: i8) -> u32 {
+        if self.policy == SCHED_RR {
+            return self.remaining;
+        }
+        let normal = super::clock::quantum_us(nice);
+        match self.sporadic.as_ref().map(|(_, budget)| budget.nominal_capacity()) {
+            Some(capacity) if capacity != 0 => u64::from(normal).min(capacity) as u32,
+            _ => normal,
+        }
     }
 }
 
 pub(super) struct RealtimeQueue {
     tasks: u32,
+    sporadic: u32,
     head: i64,
     tail: i64,
 }
 
 impl RealtimeQueue {
-    pub const EMPTY: Self = Self { tasks: 0, head: 0, tail: 0 };
+    pub const EMPTY: Self = Self { tasks: 0, sporadic: 0, head: 0, tail: 0 };
 }
 
 type Rank = (u8, core::cmp::Reverse<i64>);
@@ -84,43 +129,116 @@ impl Kernel {
         if change_priority_only && old.priority == scheduling.priority {
             return;
         }
-        let preserve_order = old.priority != scheduling.priority && {
+        let old_priority = old.assigned_priority();
+        let new_priority = scheduling.assigned_priority();
+        let preserve_order = (change_priority_only && old_priority == new_priority) || (old_priority != new_priority && {
             let (_, inherited) = self.inherited_mutex_priorities();
-            self.mutex_priority_floor(slot).max(inherited[slot]) > old.priority
-        };
+            self.mutex_priority_floor(slot).max(inherited[slot]) > old_priority
+        });
         let scheduling = if preserve_order {
             Scheduling { order: old.order, ..scheduling }
         } else {
             scheduling
         };
         self.tasks[slot].scheduling = scheduling;
+        self.track_sporadic(slot);
         if scheduling.priority == 0 {
             self.realtime_queue.tasks &= !(1 << slot);
             return;
         }
         self.realtime_queue.tasks |= 1 << slot;
         if !preserve_order && self.tasks[slot].runnable() {
-            if change_priority_only && scheduling.priority < old.priority {
+            if change_priority_only && new_priority < old_priority {
                 self.realtime_queue.head -= 1;
                 self.tasks[slot].scheduling.order = self.realtime_queue.head;
             } else {
                 self.realtime_tail(slot);
             }
         }
+        if self.tasks[slot].runnable() {
+            if let Some((_, budget)) = self.tasks[slot].scheduling.sporadic.as_mut() {
+                budget.activate(self.clock_elapsed);
+            }
+        }
     }
 
     pub(super) fn track_inherited_scheduling(&mut self, slot: usize) {
+        self.track_sporadic(slot);
         if self.tasks[slot].scheduling.priority != 0 {
             self.realtime_queue.tasks |= 1 << slot;
+        }
+    }
+
+    fn track_sporadic(&mut self, slot: usize) {
+        self.realtime_queue.sporadic &= !(1 << slot);
+        if self.tasks[slot].scheduling.sporadic.is_some() {
+            self.realtime_queue.sporadic |= 1 << slot;
+        }
+    }
+
+    pub fn has_sporadic(&self) -> bool {
+        self.realtime_queue.sporadic != 0
+    }
+
+    pub(super) fn sporadic_delay(&self) -> Option<u64> {
+        let mut pending = self.realtime_queue.sporadic;
+        let mut earliest = None;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if let Some(deadline) = self.tasks[slot].scheduling.sporadic.as_ref()
+                .and_then(|(_, budget)| budget.next_replenishment())
+            {
+                let delay = deadline.saturating_sub(self.clock_elapsed);
+                earliest = Some(earliest.map_or(delay, |current: u64| current.min(delay)));
+            }
+        }
+        earliest
+    }
+
+    fn refresh_sporadic(&mut self) {
+        let mut pending = self.realtime_queue.sporadic;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let task = &mut self.tasks[slot];
+            if !task.thread_alive() {
+                self.realtime_queue.sporadic &= !(1 << slot);
+                continue;
+            }
+            let runnable = task.runnable();
+            let Some((_, budget)) = task.scheduling.sporadic.as_mut() else { continue };
+            if !runnable {
+                budget.end_activation();
+            }
+            let promoted = budget.replenish(self.clock_elapsed);
+            if promoted && runnable {
+                self.realtime_tail(slot);
+            }
         }
     }
 
     pub(super) fn realtime_tail(&mut self, slot: usize) {
         if self.mutex_priority_floor(slot) != 0 {
             self.realtime_queue.tail += 1;
+            let runnable = self.tasks[slot].runnable();
             let scheduling = &mut self.tasks[slot].scheduling;
             scheduling.order = self.realtime_queue.tail;
             scheduling.remaining = RR_QUANTUM_US;
+            if runnable {
+                if let Some((_, budget)) = scheduling.sporadic.as_mut() {
+                    budget.activate(self.clock_elapsed);
+                }
+            }
+        }
+    }
+
+    pub(super) fn charge_sporadic(&mut self, slot: usize, elapsed: u32) {
+        let scheduling = &mut self.tasks[slot].scheduling;
+        if let Some((_, budget)) = scheduling.sporadic.as_mut() {
+            if budget.charge(u64::from(elapsed)) {
+                self.realtime_tail(slot);
+            }
         }
     }
 
@@ -135,11 +253,14 @@ impl Kernel {
     }
 
     fn rank(&self, slot: usize, inherited: u8) -> Rank {
-        let scheduling = self.tasks[slot].scheduling;
+        let scheduling = &self.tasks[slot].scheduling;
         (self.mutex_priority_floor(slot).max(inherited), core::cmp::Reverse(scheduling.order))
     }
 
     pub(super) fn realtime_next(&mut self) -> Option<usize> {
+        if self.has_sporadic() {
+            self.refresh_sporadic();
+        }
         let mut remaining = self.realtime_queue.tasks | self.priority_ceiling.active();
         if remaining == 0 {
             return None;
@@ -158,10 +279,12 @@ impl Kernel {
             if !task.thread_alive() || self.mutex_priority_floor(slot).max(inherited[slot]) == 0 {
                 continue;
             }
-            if task.runnable() && !self.eligible(slot){continue}
             if task.runnable() {
                 if task.scheduling.order == 0 && self.mutex_priority_floor(slot) != 0 {
                     self.realtime_tail(slot);
+                }
+                if !self.eligible(slot) {
+                    continue;
                 }
                 let rank = self.rank(slot, inherited[slot]);
                 if rank > best.0 {
@@ -282,5 +405,56 @@ mod tests {
         assert_eq!(k.realtime_next(), Some(SERVER));
         k.tasks[CLIENT].state = State::Ready;
         assert_eq!(k.realtime_next(), Some(CLIENT));
+    }
+
+    #[test]
+    fn sporadic_syscall_limits_dispatch_and_timer_restores_nominal_priority() {
+        use crate::scheduler::{BufferOperation, B, EX};
+        use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_PROCESS_GET, SCHED_PROCESS_SET};
+
+        let mut kernel = boot();
+        let peer = 3;
+        kernel.set_scheduling(peer, Scheduling::new(SCHED_FIFO, 5).unwrap(), false);
+        kernel.current = CLIENT;
+        kernel.sample_clock(100);
+        let config = SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 15, period_us: 40 };
+        let address = 0x20_000;
+        let mut frame = kernel.tasks[CLIENT].frame;
+        frame.regs[EX] = SCHEDULING_INFO;
+        frame.regs[A] = 0;
+        frame.regs[B..B + 4].copy_from_slice(&[SCHED_PROCESS_SET, SCHED_SPORADIC as u32, 10, address]);
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::ReadUser { address: from, output, .. } = op else { unreachable!() };
+            assert_eq!(from, address);
+            output.copy_from_slice(&config.encode());
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        assert_eq!(kernel.current, CLIENT);
+        assert_eq!(kernel.timer_delay(), 15);
+
+        kernel.account_dispatch(100);
+        kernel.account_trap(115, false);
+        kernel.sample_clock(115);
+        kernel.rotate();
+        assert_eq!(kernel.current, peer);
+        assert_eq!(kernel.timer_delay(), 25);
+        kernel.sample_clock(139);
+        kernel.rotate();
+        assert_eq!(kernel.current, peer);
+        kernel.sample_clock(140);
+        kernel.rotate();
+        assert_eq!(kernel.current, CLIENT);
+        assert_eq!(kernel.timer_delay(), 15);
+
+        frame.regs[B..B + 4].copy_from_slice(&[SCHED_PROCESS_GET, 0, 0, address]);
+        kernel.trap(frame, |_, _| unreachable!(), |_| unreachable!(), |op| {
+            let BufferOperation::WriteUser { address: to, bytes, .. } = op else { unreachable!() };
+            assert_eq!(to, address);
+            assert_eq!(bytes, config.encode());
+            Ok(())
+        });
+        assert_eq!(kernel.tasks[CLIENT].frame.regs[EX], 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[..2], [SCHED_SPORADIC as u32, 10]);
     }
 }

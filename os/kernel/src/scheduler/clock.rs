@@ -1,5 +1,6 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
 use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, GRAPHICS_SLOT, SERVER};
+use dcpu32_os_abi::process::{SCHEDULING_INFO, SCHED_SPORADIC};
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
     network_slot, process::SNAPSHOT, BOOT_GRAPHICS, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
@@ -19,6 +20,7 @@ impl Context {
     pub(crate) fn clock_call(&self) -> bool {
         matches!(self.regs[EX], dcpu32_os_abi::cgroup::CALL | CLOCK_MONOTONIC_US..=CLOCK_SET_REALTIME_US | ALARM | PROCESS_CPU_CLOCK | PROCESS_TIMES | FORK_CALLER | SNAPSHOT)
             || (TIMER_CREATE..=TIMER_GETOVERRUN).contains(&self.regs[EX])
+            || (self.regs[EX] == SCHEDULING_INFO && self.payload()[1] == SCHED_SPORADIC as u32)
             || self.timed_receive() || self.timed_signal_wait() || self.timed_word_wait()
     }
 
@@ -57,6 +59,7 @@ impl Kernel {
     pub fn has_deadlines(&self) -> bool {
         self.groups.deadline(self.clock_elapsed).is_some() || self.sleeping() || self.alarming != 0
             || self.event_wait().is_some() || self.backend_waits().into_iter().any(|wait| wait.is_some())
+            || self.has_sporadic()
     }
 
     fn event_wait(&self) -> Option<Receive> {
@@ -158,6 +161,9 @@ impl Kernel {
 
     pub fn timer_delay(&self) -> u32 {
         let mut delay=u64::from(self.dispatch_quantum());
+        if let Some(replenishment) = self.sporadic_delay() {
+            delay = delay.min(replenishment);
+        }
         if let Some(deadline)=self.groups.deadline(self.clock_elapsed){delay=delay.min(deadline)}
         let mut sleep = self.sleeping;
         while sleep != 0 {
