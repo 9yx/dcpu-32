@@ -32,8 +32,10 @@ pub(super) struct Description {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Automatic<'a> {
     pub target: &'a [u8],
+    pub member: &'a [u8],
     pub first: &'a [u8],
     pub newer: &'a [u8],
+    pub prerequisites: &'a [&'a [u8]],
     pub stem: Option<&'a [u8]>,
 }
 
@@ -239,21 +241,29 @@ impl Description {
         let (name, replacement) = split(name, b':')
             .and_then(|(name, spec)| split(spec, b'=').map(|pair| (name, Some(pair))))
             .unwrap_or((name, None));
-        let auto = match name {
-            b"@" => Some(automatic.target),
-            b"<" => Some(automatic.first),
-            b"?" => Some(automatic.newer),
-            b"*" => Some(automatic.stem.unwrap_or_else(|| stem(automatic.target))),
-            b"@D" => Some(directory(automatic.target)),
-            b"@F" => Some(basename(automatic.target)),
-            b"<D" => Some(directory(automatic.first)),
-            b"<F" => Some(basename(automatic.first)),
-            b"*D" => Some(directory(automatic.stem.unwrap_or_else(|| stem(automatic.target)))),
-            b"*F" => Some(basename(automatic.stem.unwrap_or_else(|| stem(automatic.target)))),
-            _ => None,
+        let (symbol, part) = match name {
+            [symbol] => (*symbol, 0),
+            [symbol, part @ (b'D' | b'F')] => (*symbol, *part),
+            _ => (0, 0),
         };
-        if let Some(value) = auto {
-            return append(output, value);
+        match symbol {
+            b'@' => return append(output, path_part(automatic.target, part)),
+            b'%' => return append(output, path_part(automatic.member, part)),
+            b'<' => return append(output, path_part(automatic.first, part)),
+            b'*' => {
+                let name = if automatic.member.is_empty() { automatic.target } else { automatic.member };
+                return append(output, path_part(automatic.stem.unwrap_or_else(|| stem(name)), part));
+            }
+            b'?' if part == 0 => return append(output, automatic.newer),
+            b'?' => return append_paths(output, words(automatic.newer), part),
+            b'+' => return append_paths(output, automatic.prerequisites.iter().copied(), part),
+            b'^' => {
+                let distinct = automatic.prerequisites.iter().enumerate()
+                    .filter(|(index, path)| !automatic.prerequisites[..*index].contains(path))
+                    .map(|(_, path)| *path);
+                return append_paths(output, distinct, part);
+            }
+            _ => (),
         }
         let Some(entry) = self.macros.get(name) else { return Ok(()); };
         if let Some((before, after)) = replacement {
@@ -297,6 +307,36 @@ impl Description {
                 .is_some_and(|tail| tail.is_empty() || self.suffixes().iter().any(|suffix| suffix == tail))
         })
     }
+}
+
+pub(super) fn archive_member(target: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (archive, suffix) = split(target, b'(')?;
+    let member = suffix.strip_suffix(b")")?;
+    if archive.is_empty() || member.is_empty() || archive.contains(&b')')
+        || member.iter().any(|byte| matches!(byte, b'/' | b'(' | b')'))
+    {
+        return None;
+    }
+    Some((archive, member))
+}
+
+fn path_part(path: &[u8], part: u8) -> &[u8] {
+    match part {
+        b'D' if !path.is_empty() => directory(path),
+        b'F' => basename(path),
+        _ => path,
+    }
+}
+
+fn append_paths<'a>(output: &mut Vec<u8>, paths: impl Iterator<Item = &'a [u8]>, part: u8) -> Result<(), ParseError> {
+    let mut paths = paths.peekable();
+    while let Some(path) = paths.next() {
+        append(output, path_part(path, part))?;
+        if paths.peek().is_some() {
+            append(output, b" ")?;
+        }
+    }
+    Ok(())
 }
 
 fn include_argument(line: &[u8]) -> Option<(&[u8], bool)> {

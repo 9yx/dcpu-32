@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "make/build.rs"]
 mod build;
+#[path = "make/archive.rs"]
+mod archive;
 #[path = "make/description.rs"]
 mod description;
 
@@ -14,7 +16,7 @@ use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Start
 use dcpu32_user::{close, open, open_mode, read, spawn::posix_spawn, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
 
 use build::{Options, Port, Timestamp};
-use description::{split, Automatic, Description, Origin};
+use description::{archive_member, split, Automatic, Description, Origin};
 
 dcpu32_programs::entry!(run);
 
@@ -301,6 +303,9 @@ impl Guest<'_> {
 
 impl Port for Guest<'_> {
     fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()> {
+        if let Some((archive, member)) = archive_member(path) {
+            return archive::modified(archive, member);
+        }
         match stat(path) {
             Ok(info) => Ok(Some((info.st_mtim.tv_sec, info.st_mtim.tv_nsec))),
             Err(ENOENT) => Ok(None),
@@ -329,6 +334,9 @@ impl Port for Guest<'_> {
         if !quiet {
             write_all(1, b"touch ").map_err(|_| ())?;
             self.echo(target)?;
+        }
+        if let Some((archive, member)) = archive_member(target) {
+            return archive::touch(archive, member);
         }
         match utimensat(AT_FDCWD, target, None, 0) {
             Ok(()) => Ok(()),

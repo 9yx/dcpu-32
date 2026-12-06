@@ -10,6 +10,14 @@
 .c.o:
 	$(CC) $(CFLAGS) -c $<
 
+.o.a:
+	$(AR) $(ARFLAGS) "$@" "$<"
+
+.c.a:
+	$(CC) -c $(CFLAGS) $<
+	$(AR) $(ARFLAGS) "$@" "$*.o"
+	rm -f "$*.o"
+
 .y.c:
 	$(YACC) $(YFLAGS) $<
 	mv y.tab.c $@

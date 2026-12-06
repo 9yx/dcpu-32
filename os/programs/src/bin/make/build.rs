@@ -1,7 +1,7 @@
 //! Evaluate dependency rules against a file and recipe execution port.
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use super::description::{Automatic, Description, Rule};
+use super::description::{archive_member, Automatic, Description, Rule};
 
 pub(super) type Timestamp = (i64, i32);
 
@@ -94,6 +94,10 @@ impl<'a, P: Port> Build<'a, P> {
     }
 
     fn update(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
+        let archive = archive_member(target);
+        if archive.is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
+            return self.error(target, b"invalid archive member target");
+        }
         let phony = self.special(b".PHONY", target, false);
         let stamp = if phony { None } else {
             self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
@@ -117,14 +121,15 @@ impl<'a, P: Port> Build<'a, P> {
         let implicit = inference.as_ref().map(|inferred| &inferred.source)
             .filter(|source| !dependencies.contains(source));
         let mut newer = Vec::new();
-        let mut first = None;
+        let mut prerequisites = Vec::new();
         let mut failed = false;
         for prerequisite in dependencies.iter().chain(implicit) {
             // Evaluation is sequential, so a WAIT boundary is already observed.
             if prerequisite == b".WAIT" { continue; }
-            first.get_or_insert(prerequisite.as_slice());
+            prerequisites.push(prerequisite.as_slice());
             match self.visit(prerequisite, depth + 1) {
-                Ok(result) if stamp.is_none() || result.stamp > stamp || result.updated => {
+                Ok(result) if stamp.is_none() || result.updated
+                    || newer_stamp(result.stamp, stamp, archive.is_some() || archive_member(prerequisite).is_some()) => {
                     if !newer.is_empty() { newer.push(b' '); }
                     newer.extend_from_slice(prerequisite);
                 }
@@ -139,11 +144,14 @@ impl<'a, P: Port> Build<'a, P> {
         if stamp.is_some() && newer.is_empty() {
             return Ok(ResultStamp { stamp, updated: false });
         }
+        let (archive_path, member) = archive.unwrap_or((target, b""));
         let automatic = Automatic {
-            target,
+            target: archive_path,
+            member,
             first: inference.as_ref().map(|inferred| inferred.source.as_slice())
-                .or(first).unwrap_or(if rule.is_none() { target } else { b"" }),
+                .or(prerequisites.first().copied()).unwrap_or(if rule.is_none() { target } else { b"" }),
             newer: &newer,
+            prerequisites: &prerequisites,
             stem: inference.as_ref().map(|inferred| inferred.stem),
         };
         if self.options.touch && !phony && !recipes.is_empty() {
@@ -159,12 +167,18 @@ impl<'a, P: Port> Build<'a, P> {
         'a: 'b,
     {
         let suffixes = self.description.suffixes();
-        let suffix = suffixes.iter().find(|suffix| target.ends_with(suffix));
-        let name = target.rsplit(|&byte| byte == b'/').next().unwrap_or(target);
-        let (stem, target_suffix) = match suffix {
-            Some(suffix) => (&target[..target.len() - suffix.len()], suffix.as_slice()),
-            None if !explicit && !name.contains(&b'.') => (target, b"".as_slice()),
-            None => return None,
+        let (stem, target_suffix) = if let Some((_, member)) = archive_member(target) {
+            let archive = b".a".as_slice();
+            if !suffixes.iter().any(|suffix| suffix == archive) { return None; }
+            (member.strip_suffix(b".o")?, archive)
+        } else {
+            let suffix = suffixes.iter().find(|suffix| target.ends_with(suffix));
+            let name = target.rsplit(|&byte| byte == b'/').next().unwrap_or(target);
+            match suffix {
+                Some(suffix) => (&target[..target.len() - suffix.len()], suffix.as_slice()),
+                None if !explicit && !name.contains(&b'.') => (target, b"".as_slice()),
+                None => return None,
+            }
         };
         for source_suffix in suffixes {
             let mut name = source_suffix.clone();
@@ -223,5 +237,13 @@ impl<'a, P: Port> Build<'a, P> {
     fn error<T>(&mut self, target: &[u8], message: &[u8]) -> Result<T, ()> {
         self.port.diagnostic(target, message);
         Err(())
+    }
+}
+
+fn newer_stamp(candidate: Option<Timestamp>, target: Option<Timestamp>, whole_seconds: bool) -> bool {
+    if whole_seconds {
+        candidate.map(|(seconds, _)| seconds) > target.map(|(seconds, _)| seconds)
+    } else {
+        candidate > target
     }
 }

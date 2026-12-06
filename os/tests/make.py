@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -121,6 +121,39 @@ expected = b"\n".join([
     b"",
 ])
 
+archive_rules = b"""lib.a(a.o): a.o a.o
+	@echo "$@|$%|$*|$^|$+|$(^D)|$(+F)"
+	@$(AR) -rc "$@" "$%"
+"""
+archive_script = b"""set -e
+cd /tmp
+echo original > a.o
+echo long > long-object-filename.o
+/bin/touch -d 2000-01-01T00:00:00.500Z a.o long-object-filename.o
+/bin/make -s -f /archive.mk ARFLAGS=-r 'lib.a(a.o)' 'lib.a(long-object-filename.o)'
+/bin/ar t lib.a
+/bin/make -q -f /archive.mk 'lib.a(a.o)' 'lib.a(long-object-filename.o)'
+echo changed > a.o
+/bin/touch -t 200101010000 a.o
+if /bin/make -q -f /archive.mk 'lib.a(a.o)'; then exit 37; else test "$?" -eq 1; fi
+/bin/make -st -f /archive.mk 'lib.a(a.o)'
+/bin/make -q -f /archive.mk 'lib.a(a.o)'
+/bin/ar -p lib.a a.o
+test ! -f 'lib.a(a.o)'
+echo archive-ok
+"""
+archive_expected = b"\n".join([
+    b"$ . /archive-checks",
+    b"lib.a|a.o|a|a.o|a.o a.o|.|a.o a.o",
+    b"a.o",
+    b"long-object-filename.o",
+    b"original",
+    b"archive-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -132,7 +165,7 @@ with TemporaryDirectory() as temporary:
             entry.mode = 0o755
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
-                           ("cp", cp), ("chmod", chmod)):
+                           ("cp", cp), ("chmod", chmod), ("ar", ar)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -143,18 +176,23 @@ with TemporaryDirectory() as temporary:
             ("inference.mk", inference), ("empty.mk", b""),
             ("missing-include.mk", b"include /not-present.mk\n"),
             ("include-cycle.mk", b"include /include-cycle.mk\n"),
+            ("archive.mk", archive_rules), ("archive-checks", archive_script),
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
             archive.addfile(entry, BytesIO(contents))
-    events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
-    for image in (direct, ninep):
-        result = run(
-            [emulator, "run", image, "250000000", "--ram-mib", "32",
-             "--disk-ro", str(disk), "--events", str(events)],
-            capture_output=True, timeout=30,
-        )
-        assert result.returncode == 0 and b"Halted " in result.stderr, result
-        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+    for session, output in (
+        (b". /checks\nexit 0\n", expected),
+        (b". /archive-checks\nexit 0\n", archive_expected),
+    ):
+        events.write_text("".join(f"0 rx {byte}\n" for byte in session))
+        for image in (direct, ninep):
+            result = run(
+                [emulator, "run", image, "250000000", "--ram-mib", "32",
+                 "--disk-ro", str(disk), "--events", str(events), "--rtc-us", "1262304000000000"],
+                capture_output=True, timeout=30,
+            )
+            assert result.returncode == 0 and b"Halted " in result.stderr, result
+            assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, timestamps, options, macro precedence and shell recipes passed in both profiles")
+print("make dependencies, archive members, timestamps, options and shell recipes passed in both profiles")
