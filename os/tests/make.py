@@ -702,6 +702,45 @@ sccs_expected = b"\n".join([
     b"",
 ])
 
+sccs_default_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS
+echo 'all: ; @echo history-upper' > SCCS/s.Makefile
+/bin/make -s
+echo 'all: ; @echo local-history-upper' > s.Makefile
+/bin/make -s
+echo 'all: ; @echo history-lower' > SCCS/s.makefile
+/bin/make -s
+echo 'all: ; @echo local-history-lower' > s.makefile
+/bin/make -s
+test ! -f makefile
+test ! -f Makefile
+: > reject-get
+if /bin/make -s 2>/dev/null; then exit 51; else test "$?" -eq 2; fi
+/bin/make -sf /empty.mk /empty.mk
+echo 'all: ; @echo plain-upper' > Makefile
+/bin/make -s
+echo 'all: ; @echo plain-lower' > makefile
+/bin/make -s
+echo sccs-default-ok
+"""
+sccs_default_expected = b"""$ /bin/sh /sccs-default-checks
+history-upper
+local-history-upper
+history-lower
+local-history-lower
+plain-upper
+plain-lower
+sccs-default-ok
+$ exit 0
+console: stopped
+"""
+sccs_reader = b"""#!/bin/sh
+test "$#" -eq 4 && test "$1" = get && test "$2" = -s && test "$3" = -p || exit 89
+/bin/cat "$4" || exit 90
+test ! -f reject-get
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -727,6 +766,7 @@ with TemporaryDirectory() as temporary:
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
             ("archive-inference.mk", archive_inference_rules), ("archive-inference-checks", archive_inference_script),
             ("sccs.mk", sccs_rules), ("sccs-checks", sccs_script),
+            ("bin/sccs", sccs_reader), ("sccs-default-checks", sccs_default_script),
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
@@ -752,6 +792,8 @@ with TemporaryDirectory() as temporary:
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
+            if name == "bin/sccs":
+                entry.mode = 0o755
             archive.addfile(entry, BytesIO(contents))
     for session, output in (
         (b". /checks\nexit 0\n", expected),
@@ -769,6 +811,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /line-checks\nexit 0\n", line_expected),
         (b"/bin/sh /goal-checks\nexit 0\n", goal_expected),
         (b"/bin/sh /sccs-checks\nexit 0\n", sccs_expected),
+        (b"/bin/sh /sccs-default-checks\nexit 0\n", sccs_default_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):

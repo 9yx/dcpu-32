@@ -298,6 +298,32 @@ fn load_description(description: &mut Description, invocation: &Invocation, port
                 }
             }
         }
+        for path in [
+            b"./s.makefile".as_slice(), b"./SCCS/s.makefile", b"./s.Makefile", b"./SCCS/s.Makefile",
+        ] {
+            match port.file_info(path) {
+                Ok(None) => continue,
+                Ok(Some(_)) => (),
+                Err(()) => {
+                    diagnostic(NAME, path, b"cannot stat SCCS makefile");
+                    return false;
+                }
+            }
+            let data = port.prepare_recipes(description).and_then(|()| {
+                // The operands come from the fixed search list above.
+                let mut command = b"exec sccs get -s -p ".to_vec();
+                command.extend_from_slice(path);
+                let (data, success) = port.capture_shell(&command, false, usize::MAX)?;
+                if success { Ok(data) } else { Err(b"SCCS get failed".as_slice()) }
+            });
+            return match data {
+                Ok(data) => parse_description(description, path, &data, &invocation.options, port),
+                Err(message) => {
+                    diagnostic(NAME, path, message);
+                    false
+                }
+            };
+        }
         // Explicit existing file targets are valid even without a makefile.
         return true;
     }
@@ -348,7 +374,7 @@ impl ParsePort for Makefile<'_, '_> {
 
     fn capture(&mut self, current: &Description, command: &[u8], recursive: bool) -> Result<Vec<u8>, &'static [u8]> {
         self.guest.prepare_recipes(current)?;
-        self.guest.capture_assignment(command, recursive)
+        self.guest.capture_shell(command, recursive, EXPANSION_BYTES).map(|(output, _)| output)
     }
 }
 
@@ -443,9 +469,9 @@ impl Guest<'_> {
         posix_spawn(&self.shell, Some(actions), attrs, &args, &environment).map_err(|_| ())
     }
 
-    fn capture_assignment(&mut self, command: &[u8], recursive: bool) -> Result<Vec<u8>, &'static [u8]> {
-        self.signals.poll_interrupt().map_err(|_| b"cannot check shell assignment signals".as_slice())?;
-        if self.signals.interrupted() { return Err(b"shell assignment interrupted"); }
+    fn capture_shell(&mut self, command: &[u8], recursive: bool, max_bytes: usize) -> Result<(Vec<u8>, bool), &'static [u8]> {
+        self.signals.poll_interrupt().map_err(|_| b"cannot check shell command signals".as_slice())?;
+        if self.signals.interrupted() { return Err(b"shell command interrupted"); }
         let (reader, writer) = pipe2(O_CLOEXEC).map_err(|_| b"cannot open shell output pipe".as_slice())?;
         let mut actions = FileActions::new();
         let pid = actions.add_dup2(writer, 1).map_err(|_| ())
@@ -453,39 +479,40 @@ impl Guest<'_> {
         let _ = close(writer);
         let Ok(pid) = pid else {
             let _ = close(reader);
-            return Err(b"cannot start shell assignment");
+            return Err(b"cannot start shell command");
         };
 
-        let output = self.read_assignment(reader);
+        let output = self.read_shell_output(reader, max_bytes);
         let _ = close(reader);
-        if output.is_ok() {
-            match self.signals.wait() {
-                Ok(Some(_)) => return output,
-                Ok(None) => (),
-                Err(_) => return Err(b"cannot wait for shell assignment"),
-            }
-        }
+        let error = match output {
+            Ok(data) => match self.signals.wait() {
+                Ok(Some((_, success))) => return Ok((data, success)),
+                Ok(None) => b"shell command interrupted".as_slice(),
+                Err(_) => return Err(b"cannot wait for shell command"),
+            },
+            Err(message) => message,
+        };
         if self.signals.interrupted() {
             self.signals.forward(pid);
         } else {
             let _ = kill(pid, SIGTERM);
         }
         self.wait_for_interrupted(pid);
-        output.and(Err(b"shell assignment interrupted"))
+        Err(error)
     }
 
-    fn read_assignment(&mut self, reader: i32) -> Result<Vec<u8>, &'static [u8]> {
+    fn read_shell_output(&mut self, reader: i32, max_bytes: usize) -> Result<Vec<u8>, &'static [u8]> {
         let mut output = Vec::new();
         let mut chunk = [0; 4096];
         let mut fds = [PollFd::new(reader, POLLIN)];
         loop {
             if !self.signals.wait_readable(&mut fds).map_err(|_| b"cannot wait for shell output".as_slice())? {
-                return Err(b"shell assignment interrupted");
+                return Err(b"shell command interrupted");
             }
             match read(reader, &mut chunk) {
                 Ok(0) => return Ok(output),
                 Ok(count) => {
-                    if count > EXPANSION_BYTES - output.len() {
+                    if count > max_bytes - output.len() {
                         return Err(b"shell output is too long");
                     }
                     if chunk[..count].contains(&0) {
