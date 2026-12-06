@@ -1,4 +1,4 @@
-//! POSIX tr transformation tables and streaming state for the C locale.
+//! POSIX tr byte transformation tables and streaming state.
 
 mod operand;
 
@@ -24,11 +24,12 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(options: Options, first: &[u8], second: Option<&[u8]>) -> Result<Self, Invalid> {
-        Self::new_with_classes(options, first, second, portable_class)
+        Self::new_with_locale(options, first, second, portable_class, None)
     }
 
-    pub fn new_with_classes(
+    pub fn new_with_locale(
         options: Options, first: &[u8], second: Option<&[u8]>, classes: ClassLookup,
+        complement_order: Option<&[u8]>,
     ) -> Result<Self, Invalid> {
         if (options.delete && options.squeeze && second.is_none())
             || (options.delete && !options.squeeze && second.is_some())
@@ -38,10 +39,18 @@ impl Translator {
         }
 
         let first = Array::parse(first, Role::First, classes)?;
-        let mut selected = first.mask(0);
-        if options.complement {
-            selected.iter_mut().for_each(|entry| *entry = !*entry);
-        }
+        let binary_order: [u8; 256] = core::array::from_fn(|byte| byte as u8);
+        let alphabet = complement_order.unwrap_or(&binary_order);
+        let first_mask = first.mask(0);
+        let selected = if options.complement {
+            let mut selected = [false; 256];
+            for &byte in alphabet {
+                selected[usize::from(byte)] = !first_mask[usize::from(byte)];
+            }
+            selected
+        } else {
+            first_mask
+        };
         let length = if options.complement {
             selected.iter().filter(|&&included| included).count()
         } else {
@@ -63,7 +72,7 @@ impl Translator {
             if !options.delete {
                 let mut targets = second.bytes(length);
                 let mut last = None;
-                let complement = (0..=u8::MAX).filter(|&byte| selected[usize::from(byte)])
+                let complement = alphabet.iter().copied().filter(|&byte| selected[usize::from(byte)])
                     .map(|byte| (byte, Case::Plain));
                 let source = complement.take(if options.complement { length } else { 0 })
                     .chain(first.bytes(0).take(if options.complement { 0 } else { length }));

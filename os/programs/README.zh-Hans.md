@@ -389,7 +389,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `TEXTDOMAINDIR=/usr/share/locale LC_MESSAGES=fr gettext app 'hello'` 从域 `app` 读取翻译。域按以下顺序选择：操作数、`-d` 选项或 `TEXTDOMAIN`。`ngettext app 'one file' '%d files' 2` 按目录选择复数形式。默认情况下，两个命令都保留反斜杠并写入字符串而不添加换行。`-e` 处理 C 转义，`gettext -s` 用空格连接消息并添加换行，可通过 `-n` 禁用。[命令](src/bin/common/gettext_command.rs) · [客户机检查](../tests/libintl.py) · [POSIX.1-2024 gettext](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/gettext.html)
 
-`tr '[:lower:]' '[:upper:]'` 在 C 区域设置中将 stdin 转换为大写。该实用程序理解替换字符串中的范围、类、八进制代码和重复。`-d` 删除选定的字节，`-c` 和 `-C` 选择第一个集合的补集，`-s` 在转换后压缩重复。对于较短的替换字符串，其最后一个字节会重复。[入口点](src/bin/tr.rs) · [POSIX tr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html)
+`tr '[:lower:]' '[:upper:]'` 在 C 区域设置中将 stdin 转换为大写。该实用程序理解替换字符串中的范围、类、八进制代码和重复。`-d` 删除选定的字节，`-c` 按字节数值顺序选择补集，在单字节区域设置中，`-C` 使用 `LC_CTYPE` 的字符集并按 `LC_COLLATE` 排序，`-s` 在转换后压缩重复。对于较短的替换字符串，其最后一个字节会重复。[入口点](src/bin/tr.rs) · [POSIX tr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html)
 
 `join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` 按第三个字段匹配已排序的记录，并输出键和名称。重复的键按输入顺序产生所有记录对。`-a` 包含指定文件中未匹配的行，`-v` 仅保留它们，`-e` 填充通过 `-o` 选择的空字段。键比较与 `sort` 共用 `LC_COLLATE` 排序规则。排序权重相同的键会匹配，即使字节不同。默认按 `LC_CTYPE` 中连续的空白字符分隔输入字段，输出字段之间使用一个空格。`-o` 列表接受逗号或区域设置中的空白字符。`-t` 使用 `LC_CTYPE` 中的单个字符分隔输入和输出，并保留相邻分隔符之间的空字段。 [入口点](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
 
