@@ -9,13 +9,20 @@ const MIS_SEPARATOR: u16 = 0x0004;
 const MIS_SUBMENU: u16 = 0x0010;
 
 pub const WC_MENU: u32 = 0xffff_0004;
+pub const MM_INSERTITEM: u32 = 0x0180;
+pub const MM_DELETEITEM: u32 = 0x0181;
 pub const MM_QUERYITEM: u32 = 0x0182;
+pub const MM_SETITEM: u32 = 0x0183;
 pub const MM_QUERYITEMCOUNT: u32 = 0x0184;
+pub const MM_REMOVEITEM: u32 = 0x0188;
 pub const MM_QUERYITEMTEXT: u32 = 0x018b;
 pub const MM_QUERYITEMTEXTLENGTH: u32 = 0x018c;
+pub const MM_SETITEMHANDLE: u32 = 0x018d;
+pub const MM_SETITEMTEXT: u32 = 0x018e;
 pub const MM_ITEMPOSITIONFROMID: u32 = 0x018f;
 pub const MM_ITEMIDFROMPOSITION: u32 = 0x0190;
 pub const MM_QUERYITEMATTR: u32 = 0x0191;
+pub const MM_SETITEMATTR: u32 = 0x0192;
 
 /// Native MENUITEM returned by the menu control.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -1494,8 +1494,11 @@ fn check_menu_construction(
         || send(thread, child, MM_QUERYITEMTEXT, 0x40064, text.as_mut_ptr() as usize) != 3
         || &text != b"Run\0"
         || dispatch(thread, hab, Some(&asynchronous)) != 0
-        || destroy(thread, menu) != 1 || exists(thread, hab, child) != 0
     {
+        return Err(line!());
+    }
+    check_menu_edits(entry, thread, hab, menu, child)?;
+    if destroy(thread, menu) != 1 || exists(thread, hab, child) != 0 {
         return Err(line!());
     }
 
@@ -1546,6 +1549,84 @@ fn check_menu_construction(
     let removed = unlink(path);
     result?;
     if closed.is_err() || removed.is_err() { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_menu_edits(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hab: u32, menu: u32, child: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{
+        MenuItemInfo, MM_DELETEITEM, MM_INSERTITEM, MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT,
+        MM_QUERYITEMTEXT, MM_REMOVEITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
+        WC_MENU,
+    };
+
+    let send_window: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let send = |thread: &mut Thread<'_>, window, msg, first, second| {
+        send_window(thread, window, msg as u16, first, second)
+    };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let exists: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let create: CreateHwnd = unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+
+    let mut definition = MenuItemInfo { position: -1, style: 1, id: 7, ..MenuItemInfo::default() };
+    let label = c"~New".as_ptr() as usize;
+    let definition_pointer = core::ptr::from_ref(&definition) as usize;
+    if send(thread, menu, MM_INSERTITEM, definition_pointer, label) != 2
+        || send(thread, menu, MM_INSERTITEM, definition_pointer, label) != 3
+        || send(thread, menu, MM_SETITEMTEXT, 7, c"Changed".as_ptr() as usize) != 1
+        || send(thread, menu, MM_SETITEMHANDLE, 7, 0x4444) != 1
+        || send(thread, menu, MM_SETITEMATTR, 0x10064, 0x2000_6000) != 1
+        || send(thread, menu, MM_QUERYITEMATTR, 0x10064, 0xf000) != 0xb000
+    {
+        return Err(line!());
+    }
+
+    let mut info = MenuItemInfo::default();
+    let mut text = [0xffu8; 8];
+    if send(thread, menu, MM_QUERYITEM, 7, core::ptr::from_mut(&mut info) as usize) != 1
+        || (info.position, info.handle) != (2, 0x4444)
+        || send(thread, menu, MM_QUERYITEMTEXT, 0x80007, text.as_mut_ptr() as usize) != 7
+        || &text != b"Changed\0"
+    {
+        return Err(line!());
+    }
+    definition.position = 0;
+    definition.handle = 0x1234;
+    if send(thread, menu, MM_SETITEM, 0, core::ptr::from_ref(&definition) as usize) != 1
+        || send(thread, menu, MM_QUERYITEM, 7, core::ptr::from_mut(&mut info) as usize) != 1
+        || (info.position, info.handle) != (2, 0x1234)
+        || send(thread, menu, MM_REMOVEITEM, 7, 0) != 3
+        || send(thread, menu, MM_DELETEITEM, 7, 0) != 2
+        || send(thread, menu, MM_DELETEITEM, 7, 0) != 2
+    {
+        return Err(line!());
+    }
+
+    let other = unsafe { create(thread, &CreateWindow {
+        parent: HWND_OBJECT, owner: 0, class: WC_MENU as usize as *const u8,
+        text: core::ptr::null(), style: 0, x: 0, y: 0, width: 0, height: 0, behind: HWND_TOP, id: 0,
+        control: core::ptr::null(), presentation: core::ptr::null(),
+    }) };
+    let submenu = |hwnd, id| MenuItemInfo {
+        position: -1, style: 0x11, id, submenu: hwnd, ..MenuItemInfo::default()
+    };
+    if other == 0 || send(thread, menu, MM_REMOVEITEM, 1, 0) != 1
+        || exists(thread, hab, child) != 1 || relation(thread, child, QW_OWNER, 0) != 0
+        || send(thread, child, MM_INSERTITEM, core::ptr::from_ref(&submenu(other, 8)) as usize, label) != 1
+        || send(thread, other, MM_INSERTITEM, core::ptr::from_ref(&submenu(child, 9)) as usize, label) != usize::from(u16::MAX)
+        || send(thread, menu, MM_INSERTITEM, core::ptr::from_ref(&submenu(child, 1)) as usize, label) != 1
+        || relation(thread, child, QW_OWNER, 0) != menu
+        || send(thread, menu, MM_DELETEITEM, 0x10008, 0) != 1 || exists(thread, hab, other) != 0
+        || send(thread, menu, MM_DELETEITEM, 0x10064, 0) != 0
+        || send(thread, menu, MM_QUERYITEMCOUNT, 0, 0) != 2
+    {
+        return Err(line!());
+    }
     Ok(())
 }
 

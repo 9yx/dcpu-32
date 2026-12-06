@@ -1,20 +1,22 @@
-use core::{ptr, slice};
+use core::{ffi::CStr, ptr, slice};
 
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, MenuItemInfo, MenuTemplate, Thread, HWND_OBJECT, HWND_TOP,
-    MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM, MM_QUERYITEMATTR,
-    MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH,
+    MM_DELETEITEM, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
+    MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
+    MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT, OBJECT_WINDOW, QW_OWNER, QW_PARENT,
 };
 
 use super::{
     alloc::vec::Vec,
-    create_named_window, def_window_proc, destroy_window, queue_descriptor, read_resource_module,
-    show_window, ProcessWindows, WINDOWS,
+    create_named_window, def_window_proc, destroy_window, invalidate_rect, query_window,
+    queue_descriptor, read_resource_module, set_owner, show_window, ProcessWindows, WINDOWS,
 };
 
 pub(super) const CLASS_NAME: &[u8] = b"#4";
 pub(super) const CLASS: ClassInfo = ClassInfo { style: 0x0200_0014, proc: Some(procedure), window_data: 22 };
 const MIS_TEXT: u16 = 1;
+const MIS_SUBMENU: u16 = 0x0010;
 const MENU_ATTRIBUTES: u16 = 0xf000;
 const MID_ERROR: usize = u16::MAX as usize;
 
@@ -36,7 +38,7 @@ impl Item {
 }
 
 pub(in crate::pmwin_abi) fn local_pointer_message(message: u32) -> bool {
-    matches!(message, MM_QUERYITEM | MM_QUERYITEMTEXT)
+    matches!(message, MM_INSERTITEM | MM_QUERYITEM | MM_SETITEM | MM_QUERYITEMTEXT | MM_SETITEMTEXT)
 }
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(
@@ -132,31 +134,30 @@ fn instantiate(
 fn edit_menu<T>(hwnd: u32, action: impl FnOnce(&mut Vec<Item>) -> T) -> Option<T> {
     WINDOWS.with_table(|table| {
         let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
-        Some(action(&mut entry.menu))
+        entry.menu.as_mut().map(action)
     }).flatten()
 }
 
 fn items(table: &ProcessWindows, hwnd: u32) -> Option<&[Item]> {
     let entry = table.procedures.iter().flatten().find(|entry| entry.hwnd == hwnd)?;
-    Some(&entry.menu)
+    entry.menu.as_deref()
 }
 
-fn find_item(table: &ProcessWindows, hwnd: u32, id: u16, nested: bool) -> Option<&Item> {
-    for item in items(table, hwnd)? {
-        if item.info.id == id {
-            return Some(item);
-        }
-        if nested && item.info.submenu != 0 {
-            if let Some(child) = find_item(table, item.info.submenu, id, true) {
-                return Some(child);
-            }
-        }
-    }
-    None
+fn find_position(table: &ProcessWindows, hwnd: u32, id: u16, nested: bool) -> Option<(u32, usize)> {
+    let items = items(table, hwnd)?;
+    items.iter().position(|item| item.info.id == id).map(|index| (hwnd, index)).or_else(|| {
+        if !nested { return None; }
+        items.iter().filter(|item| item.info.submenu != 0)
+            .find_map(|item| find_position(table, item.info.submenu, id, true))
+    })
 }
 
-extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
+        MM_INSERTITEM => insert(thread, hwnd, first, second),
+        MM_DELETEITEM | MM_REMOVEITEM => remove(thread, hwnd, first, message == MM_DELETEITEM),
+        MM_SETITEM => replace(thread, hwnd, first, second),
+        MM_SETITEMATTR | MM_SETITEMHANDLE | MM_SETITEMTEXT => update(thread, hwnd, message, first, second),
         MM_QUERYITEMCOUNT | MM_ITEMIDFROMPOSITION | MM_ITEMPOSITIONFROMID | MM_QUERYITEM |
         MM_QUERYITEMATTR | MM_QUERYITEMTEXT | MM_QUERYITEMTEXTLENGTH => {
             WINDOWS.with_table(|table| query(table, hwnd, message, first, second)).unwrap_or(0)
@@ -176,9 +177,10 @@ fn query(table: &ProcessWindows, hwnd: u32, message: u32, first: usize, second: 
             .map_or(MID_ERROR, |item| usize::from(item.info.id));
     }
     let nested = high != 0 && !matches!(message, MM_QUERYITEMTEXT | MM_QUERYITEMTEXTLENGTH);
-    let Some(item) = find_item(table, hwnd, id, nested) else {
+    let Some((menu, index)) = find_position(table, hwnd, id, nested) else {
         return if message == MM_ITEMPOSITIONFROMID { MID_ERROR } else { 0 };
     };
+    let item = &items(table, menu).unwrap()[index];
     match message {
         MM_ITEMPOSITIONFROMID => item.info.position as usize,
         MM_QUERYITEM if second != 0 => {
@@ -204,4 +206,149 @@ fn query(table: &ProcessWindows, hwnd: u32, message: u32, first: usize, second: 
         }
         _ => 0,
     }
+}
+
+fn position(hwnd: u32, id: u16, nested: bool) -> Option<(u32, usize)> {
+    WINDOWS.with_table(|table| find_position(table, hwnd, id, nested)).flatten()
+}
+
+fn read_item(pointer: usize) -> Option<MenuItemInfo> {
+    if pointer == 0 { return None; }
+    // Pointer-bearing menu messages only reach the procedure from a local call.
+    let item = unsafe { (pointer as *const MenuItemInfo).read_unaligned() };
+    ((item.style & MIS_SUBMENU != 0) == (item.submenu != 0)).then_some(item)
+}
+
+fn read_text(pointer: usize) -> Option<Vec<u8>> {
+    let mut text = Vec::new();
+    if pointer != 0 {
+        let bytes = unsafe { CStr::from_ptr(pointer as *const core::ffi::c_char) }.to_bytes();
+        text.try_reserve_exact(bytes.len()).ok()?;
+        text.extend_from_slice(bytes);
+    }
+    Some(text)
+}
+
+fn reaches(table: &ProcessWindows, from: u32, target: u32) -> bool {
+    from == target || items(table, from).is_some_and(|items| {
+        items.iter().filter(|item| item.submenu() != 0).any(|item| reaches(table, item.submenu(), target))
+    })
+}
+
+fn attach(thread: &Thread<'_>, menu: u32, submenu: u32) -> Option<u32> {
+    if submenu == 0 {
+        return Some(0);
+    }
+    if !thread.window_child_allowed(submenu) || query_window(thread, submenu, QW_PARENT, 0) != OBJECT_WINDOW {
+        return None;
+    }
+    let free = WINDOWS.with_table(|table| {
+        items(table, submenu).is_some() && !reaches(table, submenu, menu)
+            && !table.procedures.iter().flatten().filter_map(|entry| entry.menu.as_ref())
+                .flatten().any(|item| item.submenu() == submenu)
+    }).unwrap_or(false);
+    if !free {
+        return None;
+    }
+    let previous = query_window(thread, submenu, QW_OWNER, 0);
+    (set_owner(thread, submenu, menu) != 0).then_some(previous)
+}
+
+fn renumber(items: &mut [Item], start: usize) {
+    for (index, item) in items.iter_mut().enumerate().skip(start) {
+        item.info.position = index as i16;
+    }
+}
+
+fn insert(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
+    let Some(info) = read_item(first) else { return MID_ERROR; };
+    let Some(text) = read_text(if info.style & MIS_TEXT != 0 { second } else { 0 }) else { return MID_ERROR; };
+    let Some(index) = edit_menu(hwnd, |items| {
+        let index = if info.position == -1 { items.len() } else { usize::try_from(info.position).ok()? };
+        if index > items.len() || items.len() > i16::MAX as usize { return None; }
+        items.try_reserve(1).ok()?;
+        Some(index)
+    }).flatten() else { return MID_ERROR; };
+    let Some(previous_owner) = attach(thread, hwnd, info.submenu) else { return MID_ERROR; };
+    if edit_menu(hwnd, |items| {
+        items.insert(index, Item { info, text });
+        renumber(items, index);
+    }).is_none() {
+        if info.submenu != 0 { set_owner(thread, info.submenu, previous_owner); }
+        return MID_ERROR;
+    }
+    invalidate_rect(thread, hwnd, None, 0);
+    index
+}
+
+fn remove(thread: &mut Thread<'_>, hwnd: u32, first: usize, delete: bool) -> usize {
+    let id = first as u16;
+    let nested = (first >> 16) as u16 != 0;
+    let Some((menu, index)) = position(hwnd, id, nested) else {
+        return edit_menu(hwnd, |items| items.len()).unwrap_or_default();
+    };
+    let Some((item, count)) = edit_menu(menu, |items| {
+        let item = items.remove(index);
+        renumber(items, index);
+        (item, items.len())
+    }) else { return 0; };
+    let submenu = item.submenu();
+    if submenu != 0 {
+        let released = if delete { destroy_window(thread, submenu) } else { set_owner(thread, submenu, 0) };
+        if released == 0 {
+            return edit_menu(menu, |items| {
+                let index = index.min(items.len());
+                if items.try_reserve(1).is_ok() {
+                    items.insert(index, item);
+                    renumber(items, index);
+                }
+                items.len()
+            }).unwrap_or_default();
+        }
+    }
+    invalidate_rect(thread, menu, None, 0);
+    count
+}
+
+fn replace(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
+    let Some(mut info) = read_item(second) else { return 0; };
+    let Some((menu, index)) = position(hwnd, info.id, (first >> 16) as u16 != 0) else { return 0; };
+    let Some(old) = edit_menu(menu, |items| items[index].info) else { return 0; };
+    let previous_owner = if old.submenu == info.submenu {
+        0
+    } else {
+        let Some(owner) = attach(thread, menu, info.submenu) else { return 0; };
+        owner
+    };
+    info.position = old.position;
+    if edit_menu(menu, |items| items[index].info = info).is_none() {
+        if info.submenu != 0 && info.submenu != old.submenu { set_owner(thread, info.submenu, previous_owner); }
+        return 0;
+    }
+    invalidate_rect(thread, menu, None, 0);
+    1
+}
+
+fn update(thread: &Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    let nested = message == MM_SETITEMATTR && (first >> 16) as u16 != 0;
+    let Some((menu, index)) = position(hwnd, first as u16, nested) else { return 0; };
+    let updated = edit_menu(menu, |items| {
+        let item = &mut items[index];
+        match message {
+            MM_SETITEMATTR => {
+                let mask = second as u16;
+                let value = (second >> 16) as u16;
+                item.info.attributes = (item.info.attributes & !mask) | (value & mask);
+            }
+            MM_SETITEMHANDLE => item.info.handle = second as u32,
+            MM_SETITEMTEXT if item.info.style & MIS_TEXT != 0 => {
+                let Some(text) = read_text(second) else { return false; };
+                item.text = text;
+            }
+            _ => return false,
+        }
+        true
+    }).unwrap_or(false);
+    if updated { invalidate_rect(thread, menu, None, 0); }
+    usize::from(updated)
 }

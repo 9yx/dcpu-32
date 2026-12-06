@@ -72,7 +72,7 @@ struct WindowProcedure {
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
     dialog: Option<dialog::DialogState>,
-    menu: alloc::vec::Vec<menu::Item>,
+    menu: Option<alloc::vec::Vec<menu::Item>>,
 }
 
 struct ProcessWindows {
@@ -187,7 +187,8 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
     WINDOWS.with_table(|table| {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
         *slot = Some(WindowProcedure {
-            hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None, menu: alloc::vec::Vec::new(),
+            hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
+            menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
         });
         true
     }).unwrap_or(false)
@@ -215,14 +216,14 @@ fn forget_window_proc(hwnd: u32, submenus: &mut [u32]) {
         let entry = table.procedures.iter_mut()
             .find(|entry| entry.as_ref().is_some_and(|entry| entry.hwnd == hwnd))
             .and_then(Option::take);
-        if let Some(entry) = entry {
-            let children = entry.menu.iter().map(|item| item.submenu()).filter(|&window| window != 0);
+        if let Some(items) = entry.and_then(|entry| entry.menu) {
+            let children = items.iter().map(|item| item.submenu()).filter(|&window| window != 0);
             for (slot, child) in submenus.iter_mut().filter(|slot| **slot == 0).zip(children) {
                 *slot = child;
             }
         }
-        for entry in table.procedures.iter_mut().flatten() {
-            for item in &mut entry.menu {
+        for items in table.procedures.iter_mut().flatten().filter_map(|entry| entry.menu.as_mut()) {
+            for item in items {
                 item.forget_submenu(hwnd);
             }
         }
