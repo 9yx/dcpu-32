@@ -1027,6 +1027,54 @@ $ exit 0
 console: stopped
 """
 
+sccs_delta_script = b"""set -e
+cd /tmp
+/bin/printf '%s\n' first keep remove last > initial
+/bin/sccs admin -iinitial s.source
+/bin/sccs get -es s.source
+/bin/cp /binary-second source
+if /bin/sccs delta -syinvalid s.source 2>/dev/null; then exit 61; fi
+test -f p.source
+/bin/cmp source /binary-second
+/bin/sccs get -sp s.source > old
+/bin/cmp initial old
+/bin/printf '%s\n' first keep insert last > source
+/bin/cp source trunk-expected
+/bin/sccs delta -r1.2 -ytrunk s.source
+test ! -e source
+test ! -e p.source
+test ! -e z.source
+/bin/sccs get -es -r1.1 s.source
+/bin/printf '%s\n' first branch keep remove last > source
+/bin/sccs delta -nsybranch s.source
+test -f source
+test ! -e p.source
+/bin/sccs get -sp -r1.1.1.1 s.source > branch
+/bin/cmp source branch
+/bin/sccs get -sp -r1.2 s.source > trunk
+/bin/cmp trunk-expected trunk
+/bin/sccs get -sp -r1.1 s.source > old
+/bin/cmp initial old
+/bin/sccs admin -bi/binary-first s.blob
+/bin/sccs get -es s.blob
+/bin/cp /binary-second blob
+/bin/sccs delta -sybinary s.blob
+/bin/sccs get -sp s.blob > binary
+/bin/cmp binary /binary-second
+/bin/sccs get -sp -r1.1 s.blob > binary
+/bin/cmp binary /binary-first
+echo sccs-delta-ok
+"""
+sccs_delta_expected = b"""$ /bin/sh /sccs-delta-checks
+1.2
+1 inserted
+1 deleted
+3 unchanged
+sccs-delta-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1058,6 +1106,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-binary-checks", sccs_binary_script),
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-edit-checks", sccs_edit_script),
+            ("sccs-delta-checks", sccs_delta_script),
             ("s.binary", binary_history), ("s.unterminated", binary_unterminated),
             ("binary-first", binary_first), ("binary-second", binary_second),
             ("s.selection", sccs_selection_history), ("s.bad-selection", sccs_bad_selection),
@@ -1113,6 +1162,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-binary-checks\nexit 0\n", sccs_binary_expected),
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
+        (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):

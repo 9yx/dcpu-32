@@ -1,6 +1,8 @@
 //! SCCS v4 history encoding and decoding without filesystem dependencies.
 use alloc::{collections::{BTreeMap, BTreeSet}, format, vec::Vec};
+use core::ops::Range;
 
+use super::changes;
 use super::uu::{Format as UuFormat, decode_historical};
 
 type DecodeError = &'static [u8];
@@ -21,6 +23,18 @@ pub(super) struct Revision<'a> {
     pub id: &'a [u8],
     pub text: Vec<u8>,
     pub next: Option<Vec<u8>>,
+    trace: Option<Trace>,
+}
+
+struct Trace {
+    body: usize,
+    lines: Vec<Range<usize>>,
+    predecessor: u32,
+    serial: u32,
+    encoded: bool,
+    include: BTreeSet<u32>,
+    exclude: BTreeSet<u32>,
+    ids: BTreeSet<Sid>,
 }
 
 #[derive(Default)]
@@ -57,8 +71,7 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
         return Err(b"invalid SCCS comment or description");
     }
 
-    let encoded = delta.binary || delta.source.contains(&0) || has_control_record(delta.source)
-        || (!delta.source.is_empty() && !delta.source.ends_with(b"\n"));
+    let encoded = delta.binary || needs_encoding(delta.source);
     let line_bytes = UuFormat::Historical.line_bytes();
     let inserted = if encoded {
         delta.source.len().div_ceil(line_bytes) + 1
@@ -85,21 +98,34 @@ pub(super) fn initial_history(delta: InitialDelta<'_>) -> Result<Vec<u8>, Decode
     archive.extend_from_slice(b"\x01t\n");
     archive.extend_from_slice(delta.description);
     archive.extend_from_slice(b"\x01T\n\x01I 1\n");
-    if encoded {
-        let mut line = [0; 77];
-        for chunk in delta.source.chunks(line_bytes) {
-            let count = UuFormat::Historical.encode_line(chunk, &mut line);
-            archive.extend_from_slice(&line[..count]);
-        }
-        archive.extend_from_slice(b"`\n");
-    } else {
-        archive.extend_from_slice(delta.source);
-    }
+    append_source(&mut archive, delta.source, encoded);
     archive.extend_from_slice(b"\x01E 1\n");
 
+    seal(&mut archive);
+    Ok(archive)
+}
+
+fn needs_encoding(source: &[u8]) -> bool {
+    source.contains(&0) || (!source.is_empty() && !source.ends_with(b"\n"))
+        || source.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"\x01"))
+}
+
+fn append_source(output: &mut Vec<u8>, source: &[u8], encoded: bool) {
+    if encoded {
+        let mut line = [0; 77];
+        for chunk in source.chunks(UuFormat::Historical.line_bytes()) {
+            let count = UuFormat::Historical.encode_line(chunk, &mut line);
+            output.extend_from_slice(&line[..count]);
+        }
+        output.extend_from_slice(b"`\n");
+    } else {
+        output.extend_from_slice(source);
+    }
+}
+
+fn seal(archive: &mut [u8]) {
     let (signed, _) = checksums(&archive[8..]);
     archive[2..7].copy_from_slice(format!("{signed:05}").as_bytes());
-    Ok(archive)
 }
 
 fn checksums(payload: &[u8]) -> (u16, u16) {
@@ -227,6 +253,13 @@ pub(super) fn decode<'a>(
     archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
     edit: Option<&Edit<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
+    decode_revision(archive, selection, module, keywords, edit, false)
+}
+
+fn decode_revision<'a>(
+    archive: &'a [u8], selection: &Selection<'_>, module: &[u8], keywords: bool,
+    edit: Option<&Edit<'_>>, trace: bool,
+) -> Result<Revision<'a>, DecodeError> {
     let mut lines = archive.split_inclusive(|&byte| byte == b'\n');
     let header = lines.next().ok_or(FORMAT)?;
     let checksum = header.strip_prefix(b"\x01h").and_then(|line| line.strip_suffix(b"\n")).ok_or(FORMAT)?;
@@ -313,6 +346,7 @@ pub(super) fn decode<'a>(
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
+            Some(b'v') if trace => return Err(b"SCCS history requires modification-request validation"),
             Some(b'e') => match value {
                 b"0" => encoded = false,
                 b"1" => encoded = true,
@@ -346,10 +380,22 @@ pub(super) fn decode<'a>(
         None
     };
     let mut applied = applied_deltas(&deltas, selected)?;
-    let excluded = listed_deltas(&deltas, selection.exclude)?;
+    let mut excluded = listed_deltas(&deltas, selection.exclude)?;
     applied.retain(|serial| !excluded.contains(serial));
-    // Explicit inclusion takes priority when the same SID occurs in both lists.
-    applied.extend(listed_deltas(&deltas, selection.include)?);
+    let included = listed_deltas(&deltas, selection.include)?;
+    applied.extend(included.iter().copied());
+    let mut trace = if trace {
+        excluded.retain(|serial| !included.contains(serial));
+        Some(Trace {
+            body: lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line)),
+            lines: Vec::new(), predecessor: selected,
+            serial: deltas.keys().next_back().ok_or(FORMAT)?.checked_add(1).ok_or(FORMAT)?,
+            encoded, include: included, exclude: excluded,
+            ids: deltas.values().map(|delta| delta.sid).collect(),
+        })
+    } else {
+        None
+    };
 
     let mut open = BTreeMap::new();
     let mut visible = false;
@@ -370,6 +416,10 @@ pub(super) fn decode<'a>(
             // Controls may overlap. The most recent applicable marker determines visibility.
             visible = open.values().rev().find_map(|&disposition| disposition).unwrap_or(false);
         } else if visible {
+            if let Some(trace) = &mut trace {
+                let offset = line_offset(archive, line);
+                trace.lines.push(offset..offset + line.len());
+            }
             raw.extend_from_slice(line);
         } else if open.is_empty() {
             return Err(FORMAT);
@@ -384,7 +434,117 @@ pub(super) fn decode<'a>(
     } else {
         raw
     };
-    Ok(Revision { id: delta.name, text, next })
+    Ok(Revision { id: delta.name, text, next, trace })
+}
+
+fn line_offset(archive: &[u8], line: &[u8]) -> usize {
+    line.as_ptr() as usize - archive.as_ptr() as usize
+}
+
+pub(super) struct NewDelta<'a> {
+    pub id: &'a [u8],
+    pub source: &'a [u8],
+    pub author: &'a [u8],
+    pub timestamp: &'a [u8],
+    pub comment: &'a [u8],
+}
+
+pub(super) struct Update {
+    pub archive: Vec<u8>,
+    pub inserted: usize,
+    pub deleted: usize,
+    pub unchanged: usize,
+}
+
+pub(super) fn commit(
+    archive: &[u8], base: &Selection<'_>, delta: NewDelta<'_>, editor: &Edit<'_>,
+) -> Result<Update, DecodeError> {
+    let revision = decode_revision(archive, base, b"", false, Some(editor), true)?;
+    if Some(revision.id) != base.revision { return Err(b"invalid SCCS checkout base SID"); }
+    let trace = revision.trace.ok_or(FORMAT)?;
+    let (id, count) = sid(delta.id)?;
+    if !matches!(count, 2 | 4) || trace.ids.contains(&id) { return Err(b"SCCS delta SID is already used or invalid"); }
+    if delta.comment.contains(&0) { return Err(b"invalid SCCS delta comment"); }
+    if !trace.encoded && needs_encoding(delta.source) {
+        return Err(b"working file needs a binary SCCS history");
+    }
+
+    let mut source = Vec::new();
+    append_source(&mut source, delta.source, trace.encoded);
+    let new_lines: Vec<_> = source.split_inclusive(|&byte| byte == b'\n').collect();
+    let changes = changes::between(trace.lines.len(), new_lines.len(), |old, new| {
+        archive[trace.lines[old].clone()] == *new_lines[new]
+    }).map_err(|_| b"cannot compare SCCS revisions".as_slice())?;
+    let inserted = changes.iter().map(|change| change.after.len()).sum::<usize>();
+    let deleted = changes.iter().map(|change| change.before.len()).sum::<usize>();
+    let unchanged = trace.lines.len() - deleted;
+    let mut output = b"\x01h00000\n".to_vec();
+    output.extend_from_slice(format!("\x01s {:05}/{:05}/{:05}\n", inserted.min(99999), deleted.min(99999), unchanged.min(99999)).as_bytes());
+    output.extend_from_slice(b"\x01d D ");
+    for field in [delta.id, delta.timestamp, delta.author] {
+        output.extend_from_slice(field);
+        output.push(b' ');
+    }
+    output.extend_from_slice(format!("{} {}\n", trace.serial, trace.predecessor).as_bytes());
+    for (record, references) in [(b"\x01i", &trace.include), (b"\x01x", &trace.exclude)] {
+        if !references.is_empty() {
+            output.extend_from_slice(record);
+            for serial in references {
+                output.extend_from_slice(format!(" {serial}").as_bytes());
+            }
+            output.push(b'\n');
+        }
+    }
+    for line in delta.comment.split(|&byte| byte == b'\n') {
+        output.extend_from_slice(b"\x01c ");
+        output.extend_from_slice(line);
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"\x01e\n");
+    output.extend_from_slice(&archive[8..trace.body]);
+
+    let deletion = format!("\x01D {}\n", trace.serial);
+    let insertion = format!("\x01I {}\n", trace.serial);
+    let end = format!("\x01E {}\n", trace.serial);
+    let mut cursor = trace.body;
+    for change in changes {
+        let removed = &trace.lines[change.before.clone()];
+        let mut lines = removed.iter().peekable();
+        while let Some(first) = lines.next() {
+            let mut last = first;
+            while let Some(next) = lines.next_if(|next| next.start == last.end) {
+                last = next;
+            }
+            output.extend_from_slice(&archive[cursor..first.start]);
+            output.extend_from_slice(deletion.as_bytes());
+            output.extend_from_slice(&archive[first.start..last.end]);
+            output.extend_from_slice(end.as_bytes());
+            cursor = last.end;
+        }
+        if !change.after.is_empty() {
+            // Anchor replacement text after the deleted rows. Insertions without a
+            // deletion use the next visible row or the end of the last visible row.
+            let anchor = removed.last().map(|line| line.end).unwrap_or_else(|| {
+                trace.lines.get(change.before.start).map(|line| line.start)
+                    .or_else(|| trace.lines.last().map(|line| line.end)).unwrap_or(archive.len())
+            });
+            output.extend_from_slice(&archive[cursor..anchor]);
+            output.extend_from_slice(insertion.as_bytes());
+            for line in &new_lines[change.after] {
+                output.extend_from_slice(line);
+            }
+            output.extend_from_slice(end.as_bytes());
+            cursor = anchor;
+        }
+    }
+    output.extend_from_slice(&archive[cursor..]);
+    seal(&mut output);
+
+    let exact = Selection { revision: Some(delta.id), ..Selection::default() };
+    if decode(&output, &exact, b"", false, None)?.text != delta.source {
+        return Err(b"new SCCS delta did not reproduce the working file");
+    }
+    Ok(Update { archive: output, inserted, deleted, unchanged })
 }
 
 fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {

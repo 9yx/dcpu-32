@@ -5,6 +5,10 @@ extern crate alloc;
 
 #[path = "sccs/admin.rs"]
 mod admin;
+#[path = "diff/changes.rs"]
+mod changes;
+#[path = "sccs/delta.rs"]
+mod delta;
 #[path = "sccs/edit.rs"]
 mod edit;
 #[path = "sccs/history.rs"]
@@ -41,8 +45,9 @@ fn run(start: &Startup<'_>) -> i32 {
     match args.next() {
         Some(b"get") => run_get(start, args),
         Some(b"admin") => admin::run(start, args),
+        Some(b"delta") => delta::run(start, args),
         _ => {
-            diagnostic(NAME, b"", b"usage: sccs get ... | sccs admin ...");
+            diagnostic(NAME, b"", b"usage: sccs get ... | sccs admin ... | sccs delta ...");
             2
         }
     }
@@ -95,6 +100,11 @@ fn usage() -> i32 {
 }
 
 fn get(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+    let (history_path, working_path, module) = paths(path)?;
+    retrieve(start, &history_path, &working_path, module, options)
+}
+
+fn paths(path: &[u8]) -> Result<(Vec<u8>, Vec<u8>, &[u8]), Error> {
     let (parent, name) = split_path(path);
     let (history_path, working_path, module) = if let Some(module) = name.strip_prefix(b"s.") {
         let working_parent = if parent == b"SCCS/" {
@@ -107,6 +117,10 @@ fn get(start: &Startup<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Er
         (history_path(path), path.to_vec(), name)
     };
     if module.is_empty() || matches!(module, b"." | b"..") { return Err(b"invalid file name"); }
+    Ok((history_path, working_path, module))
+}
+
+fn retrieve(start: &Startup<'_>, history_path: &[u8], working_path: &[u8], module: &[u8], options: &Options<'_>) -> Result<(), Error> {
     let retrieve = |edit| {
         let archive = input(&history_path, read_file).map_err(|_| b"cannot read SCCS history".as_slice())?;
         let revision = history::decode(&archive, &options.selection, module, !(options.raw || options.edit), edit)?;
@@ -179,10 +193,7 @@ fn publish_file(path: &[u8], text: &[u8], original: Option<Stat>, mode: u32) -> 
     let closed = close(fd);
     let result = prepared.and(closed).map_err(|_| b"cannot prepare working file".as_slice()).and_then(|()| {
         if let Some(before) = original {
-            let unchanged = working_file(path)?.is_some_and(|after| {
-                (before.st_dev, before.st_ino, before.st_mtim) == (after.st_dev, after.st_ino, after.st_mtim)
-            });
-            if !unchanged { return Err(b"working file changed during retrieval"); }
+            if !same_file(path, before) { return Err(b"file changed before SCCS publication"); }
             rename(&temporary, path).map_err(|_| b"cannot replace working file".as_slice())
         } else {
             link(&temporary, path).map_err(|_| b"cannot install working file".as_slice())
@@ -190,6 +201,13 @@ fn publish_file(path: &[u8], text: &[u8], original: Option<Stat>, mode: u32) -> 
     });
     let _ = unlink(&temporary);
     result
+}
+
+fn same_file(path: &[u8], before: Stat) -> bool {
+    lstat(path).is_ok_and(|after| {
+        (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtim, before.st_ctim)
+            == (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtim, after.st_ctim)
+    })
 }
 
 fn history_path(path: &[u8]) -> Vec<u8> {

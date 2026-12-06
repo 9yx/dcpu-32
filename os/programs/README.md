@@ -44,6 +44,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs admin -i[source] [-r release] [-b] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
 
+`sccs delta [-ns] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set.
+
 `cmp [-l|-s] file1 file2` compares two files, or a file and standard input if one of the operands is `-`. By default, it prints the position of the first difference, counting bytes and lines from one. `-l` lists the differing byte pairs in octal form. `-s` suppresses output. The return code is 0 on match, 1 on difference, 2 on error. [Code](src/bin/cmp.rs) · [Guest check](../tests/cmp.py)
 
 `realpath [-E|-e] file` prints the absolute path after dereferencing symlinks. By default and with `-e`, the path must exist. `-E` allows a missing final component, including the target of a dangling symlink, if all intermediate directories exist. When specified together, the last flag takes effect. [Code](src/bin/realpath.rs) · [Guest check](../tests/realpath.py)

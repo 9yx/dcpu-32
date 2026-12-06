@@ -70,7 +70,7 @@ pub(super) fn reserve(
     Ok(())
 }
 
-fn auxiliary(path: &[u8], tag: &[u8]) -> Result<Vec<u8>, Error> {
+pub(super) fn auxiliary(path: &[u8], tag: &[u8]) -> Result<Vec<u8>, Error> {
     let (parent, name) = split_path(path);
     let name = name.strip_prefix(b"s.").ok_or(b"invalid SCCS history filename".as_slice())?;
     let mut path = joined(parent, tag);
