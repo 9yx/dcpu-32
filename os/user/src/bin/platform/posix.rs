@@ -185,7 +185,8 @@ pub const fn service<'a, D: BlockDevice>(
         .with_shared_mapping(dcpu32_user::vm::map_shared_caller)
         .with_borrow_shared(dcpu32_user::vm::borrow_shared_caller)
         .with_typed_ram_mappings(dcpu32_user::vm::borrow_shared_keep_available,
-            dcpu32_user::vm::borrow_shared_selected, dcpu32_user::vm::borrowed_page_usage)
+            dcpu32_user::vm::borrow_shared_selected, dcpu32_user::vm::borrowed_page_usage,
+            dcpu32_user::vm::borrowed_region_caller)
         .with_shared_leases(dcpu32_user::vm::shared_leases_caller)
         .with_write_times_ack(dcpu32_user::vm::acknowledge_write_times)
         .with_released_write_times(dcpu32_user::vm::released_write_times)

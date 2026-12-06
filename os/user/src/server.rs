@@ -249,6 +249,7 @@ pub struct Server<'a, D: BlockDevice = NoDisk> {
     borrow_keep_available: fn(u32, dcpu32_os_abi::vm::SharedMapping, bool) -> Result<u32, u32>,
     borrow_selected: fn(u32, dcpu32_os_abi::vm::SharedMapping, bool) -> Result<u32, u32>,
     borrowed_page_usage: fn(u32, u32) -> Result<u64, u32>,
+    borrowed_region: fn(u32, u32, u32, u64) -> Result<[u32; 3], u32>,
     shared_leases: file_mapping::SharedLeases,
     acknowledge_write_times: fn(u64) -> Result<(), u32>,
     released_write_times: fn(u64) -> Result<u64, u32>,
@@ -326,6 +327,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             borrow_keep_available: |_, _, _| Err(ENOSYS),
             borrow_selected: |_, _, _| Err(ENOSYS),
             borrowed_page_usage: |_, _| Err(ENOSYS),
+            borrowed_region: |_, _, _, _| Err(ENOSYS),
             shared_leases: |_, _, _, _| Err(ENOSYS),
             acknowledge_write_times: |_| Err(ENOSYS),
             released_write_times: |_| Err(ENOSYS),
@@ -848,7 +850,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             | FCHMOD | CHMODAT | FACCESSAT | FCHOWN | FCHOWNAT | FUTIMENS | UTIMENSAT
             | TRUNCATE | FTRUNCATE | FALLOCATE | FADVISE | FSYNC | SYNC
             | MAP_SHARED_FILE | PUBLISH_FILE_MAPPING | MSYNC | MEMFD_CREATE | TMPFILE | SHM_OPEN | SHM_UNLINK | SEM_OPEN | SEM_UNLINK
-            | TYPED_MEM_OPEN | TYPED_MEM_INFO
+            | TYPED_MEM_OPEN | TYPED_MEM_INFO | TYPED_MEM_OFFSET
             | CHDIR_BEGIN | CHDIR_PATH | FCHDIR | GETCWD | GETENTROPY_BUFFER | SYSLOG_WRITE | REALPATH | OPEN_BEGIN | OPEN_CHUNK | OPENAT
             | MKDIR_BEGIN | MKDIR_PATH | MKDIRAT | MKSPECIALAT | MKNOD_DEVICE_AT | UNLINK_BEGIN | UNLINK_PATH | UNLINKAT
             | RMDIR_BEGIN | RMDIR_PATH | REMOVE | BIND_MOUNT | PIVOT_ROOT | RENAME | RENAMEAT | LINK | LINKAT | SYMLINKAT | READLINKAT_FETCH
@@ -965,6 +967,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
         if [request[0], request[2], request[3]] == [TYPED_MEM_INFO, 0, 0] {
             return Some(match self.typed_memory_info(slot, request[1]) {
                 Ok(length) => [0, length, 0, 0],
+                Err(error) => [error, 0, 0, 0],
+            });
+        }
+        if request[0] == TYPED_MEM_OFFSET && request[3] == 0 {
+            return Some(match self.typed_memory_offset(slot, caller, request[1], request[2]) {
+                Ok([offset, length, fd]) => [0, offset, length, fd],
                 Err(error) => [error, 0, 0, 0],
             });
         }

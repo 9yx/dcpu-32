@@ -210,6 +210,7 @@ pub(crate) struct OpenFiles {
     memfd_names: [[u8; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
     file: [Option<FileDescription>; FILE_DESCRIPTIONS],
     mappings: [Option<MappingLease>; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+    last_mapping_origin: u64,
     released_remote: [u32; crate::filesystem::REMOTE_MOUNTS],
     closed_tmp: [u32; FILE_DESCRIPTIONS.div_ceil(32)],
     pending_tmp_close:bool,
@@ -234,6 +235,7 @@ pub(crate) struct OpenFiles {
 struct MappingLease {
     file: usize,
     object: Option<LockFile>,
+    origin: u64,
     writable: bool,
 }
 
@@ -244,6 +246,7 @@ impl OpenFiles {
             memfd_names: [[0; crate::memfd::NAME_MAX + 1]; crate::tmpfs::FILES],
             file: [None; OPEN_MAX * MAX_TASKS],
             mappings: [None; dcpu32_os_abi::vm::FILE_MAPPING_SLOTS],
+            last_mapping_origin: 0,
             released_remote: [0; crate::filesystem::REMOTE_MOUNTS],
             closed_tmp: [0; FILE_DESCRIPTIONS.div_ceil(32)],pending_tmp_close:false,
             released_network: 0,
@@ -499,26 +502,50 @@ impl OpenFiles {
     }
 
     pub(crate) fn retain_mapping(&mut self, file: usize) -> Result<u32, u32> {
-        self.add_mapping(file, None)
+        self.add_mapping(file, None, 0)
     }
 
     pub(crate) fn retain_shared_mapping(&mut self, file: usize) -> Result<(u32, bool), u32> {
+        self.retain_shared_mapping_from(file, 0)
+    }
+
+    pub(crate) fn retain_shared_mapping_from(&mut self, file: usize, origin: u64) -> Result<(u32, bool), u32> {
         let object = self.file_ref(file).node.locking_file().ok_or(crate::EIO)?;
-        if let Some(lease) = self.shared_mapping_lease(object) {
+        if let Some(lease) = self.mappings.iter().position(|lease| {
+            lease.is_some_and(|lease| lease.object == Some(object) && lease.origin == origin)
+        }).map(|slot| slot as u32 + 1) {
             return Ok((lease, false));
         }
-        self.add_mapping(file, Some(object)).map(|lease| (lease, true))
+        self.add_mapping(file, Some(object), origin).map(|lease| (lease, true))
     }
 
     pub(crate) fn shared_mapping_lease(&self, object: LockFile) -> Option<u32> {
-        self.mappings.iter().position(|lease| lease.is_some_and(|lease| lease.object == Some(object)))
+        self.mappings.iter().position(|lease| lease.is_some_and(|lease| lease.object == Some(object) && lease.origin == 0))
             .map(|slot| slot as u32 + 1)
     }
 
-    fn add_mapping(&mut self, file: usize, object: Option<LockFile>) -> Result<u32, u32> {
+    pub(crate) fn shared_mapping_leases(&self, object: LockFile) -> impl Iterator<Item = u32> + '_ {
+        self.mappings.iter().enumerate().filter_map(move |(slot, entry)| {
+            entry.filter(|lease| lease.object == Some(object)).map(|_| slot as u32 + 1)
+        })
+    }
+
+    pub(crate) fn typed_mapping_leases(&self) -> u64 {
+        // All typed descriptions currently refer to the one exported RAM pool.
+        self.mappings.iter().enumerate().fold(0, |mask, (slot, entry)| {
+            if entry.is_some_and(|entry| entry.origin != 0) { mask | (1 << slot) } else { mask }
+        })
+    }
+
+    pub(crate) fn mapping_origin(&self, lease: u32) -> Option<u64> {
+        let origin = self.mappings.get(lease.checked_sub(1)? as usize)?.as_ref()?.origin;
+        (origin != 0).then_some(origin)
+    }
+
+    fn add_mapping(&mut self, file: usize, object: Option<LockFile>, origin: u64) -> Result<u32, u32> {
         let slot = self.mappings.iter().position(Option::is_none).ok_or(crate::EMFILE)?;
         self.retain(OpenFile::Filesystem(file));
-        self.mappings[slot] = Some(MappingLease { file, object, writable: false });
+        self.mappings[slot] = Some(MappingLease { file, object, origin, writable: false });
         Ok(slot as u32 + 1)
     }
 
@@ -531,6 +558,16 @@ impl OpenFiles {
         let mapping = self.mappings.get(lease.checked_sub(1)? as usize)?.as_ref()?;
         mapping.object?;
         Some(self.file_ref(mapping.file).node)
+    }
+
+    pub(crate) fn last_shared_mapping_node(&self, lease: u32) -> Option<Node> {
+        let node = self.shared_mapping_node(lease)?;
+        let slot = (lease - 1) as usize;
+        let file = self.mappings[slot]?.file;
+        let other = self.mappings.iter().enumerate().any(|(index, entry)| {
+            index != slot && entry.is_some_and(|entry| entry.file == file && entry.object.is_some())
+        });
+        (!other).then_some(node)
     }
 
     pub(crate) fn mark_mapping_writable(&mut self, lease: u32) {
@@ -618,6 +655,7 @@ struct IoPin {
 /// open description, so the table deliberately has no Clone or Copy impl.
 pub(crate) struct Descriptors {
     slots: [Option<OpenFile>; OPEN_MAX],
+    mapping_origins: [u64; OPEN_MAX],
     io_pins: [Option<IoPin>; IO_PINS],
     last_io_key: u32,
     flags: [u8; OPEN_MAX],
@@ -633,6 +671,7 @@ impl Descriptors {
     pub(crate) const fn new() -> Self {
         Self {
             slots: [None; OPEN_MAX],
+            mapping_origins: [0; OPEN_MAX],
             io_pins: [None; IO_PINS],
             last_io_key: 0,
             flags: [0; OPEN_MAX],
@@ -669,6 +708,7 @@ impl Descriptors {
     /// after a caller splits its descriptor numbers from another thread.
     pub(crate) fn swap_table(&mut self, other: &mut Self) {
         core::mem::swap(&mut self.slots, &mut other.slots);
+        core::mem::swap(&mut self.mapping_origins, &mut other.mapping_origins);
         core::mem::swap(&mut self.flags, &mut other.flags);
         core::mem::swap(&mut self.pid, &mut other.pid);
     }
@@ -681,6 +721,7 @@ impl Descriptors {
             if let Some(file) = file.filter(|_| u32::from(self.flags[fd]) & exclude == 0) {
                 files.retain(file);
                 inherited.slots[fd] = Some(file);
+                inherited.mapping_origins[fd] = self.mapping_origins[fd];
                 inherited.flags[fd] = self.flags[fd];
             }
         }
@@ -712,6 +753,7 @@ impl Descriptors {
             }
         }
         self.flags.fill(0);
+        self.mapping_origins.fill(0);
     }
 
     pub(crate) fn pin_io(&mut self, file: OpenFile, files: &mut OpenFiles) -> Result<u32, u32> {
@@ -749,6 +791,20 @@ impl Descriptors {
         self.slots.get(fd as usize).copied().flatten().ok_or(EBADF)
     }
 
+    pub(crate) fn mapping_origin(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u64, u32> {
+        self.get(fd)?;
+        let origin = &mut self.mapping_origins[fd as usize];
+        if *origin == 0 {
+            files.last_mapping_origin = files.last_mapping_origin.checked_add(1).ok_or(crate::EOVERFLOW)?;
+            *origin = files.last_mapping_origin;
+        }
+        Ok(*origin)
+    }
+
+    pub(crate) fn mapping_fd(&self, origin: u64) -> Option<u32> {
+        self.mapping_origins.iter().position(|candidate| *candidate == origin).map(|fd| fd as u32)
+    }
+
     pub(crate) fn close_range(&mut self, first: u32, last: u32, flags: u32,
                               files: &mut OpenFiles) -> Result<u32, u32> {
         use crate::linux_file::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE};
@@ -768,6 +824,7 @@ impl Descriptors {
     pub(crate) fn close(&mut self, fd: u32, files: &mut OpenFiles) -> Result<u32, u32> {
         let file = self.get(fd)?;
         self.slots[fd as usize] = None;
+        self.mapping_origins[fd as usize] = 0;
         self.flags[fd as usize] = 0;
         files.release(file, self.pid);
         Ok(0)
@@ -820,6 +877,7 @@ impl Descriptors {
             return Err(EBADF);
         }
         let slot = &mut self.slots[target as usize];
+        self.mapping_origins[target as usize] = 0;
         self.flags[target as usize] = flags;
         files.retain(file);
         if let Some(previous) = slot.replace(file) {
@@ -1106,6 +1164,21 @@ fn fd_flags(open_flags: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_origin_tracks_the_descriptor_through_fork_but_not_number_reuse() {
+        let mut files = OpenFiles::new();
+        let mut parent = Descriptors::new();
+        parent.bind_console(0);
+        let origin = parent.mapping_origin(1, &mut files).unwrap();
+        let dup = parent.dup(1, &mut files).unwrap();
+        assert_eq!(parent.mapping_fd(origin), Some(1));
+        let child = parent.inherited(&mut files, 2);
+        parent.dup2(dup, 1, &mut files).unwrap();
+        assert_eq!(parent.mapping_fd(origin), None);
+        assert_eq!(child.mapping_fd(origin), Some(1));
+        assert_ne!(parent.mapping_origin(1, &mut files).unwrap(), origin);
+    }
 
     #[test]
     fn abstract_socket_names_keep_embedded_nuls_and_are_scoped_by_namespace_and_type() {

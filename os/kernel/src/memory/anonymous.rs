@@ -20,6 +20,32 @@ mod locks;
 mod shared;
 
 impl ForkMemory {
+    pub(super) fn borrowed_region(&self, ram: Ram, root: u32, address: u32, length: u32, leases: u64) -> Result<[u32; 3], u32> {
+        if !(START..END).contains(&address) {
+            return Err(EACCES);
+        }
+        let root = ram.frame(root)?;
+        let tables = Tables { ram, root };
+        let first = address & FRAME;
+        let grant = tables.grant(first, &self.frames);
+        let lease = grant.lease();
+        let present = |page| tables.mapping(page) & 1 != 0;
+        if grant.lease_bit() & leases == 0 || !self.frames.borrowed_lease(lease) || !present(first) {
+            return Err(EACCES);
+        }
+        let offset = grant.file_offset();
+        let end = address.saturating_add(length).min(END);
+        let mut stop = first + PAGE;
+        while stop < end {
+            let next = tables.grant(stop, &self.frames);
+            if !present(stop) || next.lease_bit() & leases == 0 || next.file_offset() != offset + (stop - first) {
+                break;
+            }
+            stop += PAGE;
+        }
+        Ok([lease, offset + (address - first), stop.min(end) - address])
+    }
+
     pub(super) fn shared_leases_in(&self, ram: Ram, root: u32, address: u32, length: u32, invalidate: bool) -> Result<u64, u32> {
         if address % PAGE != 0 {
             return Err(EINVAL);

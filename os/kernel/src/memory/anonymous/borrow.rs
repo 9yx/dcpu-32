@@ -207,6 +207,19 @@ mod tests {
             assert_eq!(tables(client).grant(address, &memory.frames).file_offset(), pool_page * PAGE);
         }
         assert_eq!(memory.borrowed_page_usage(Ram { base, limit }, 1, 0, &[client]), Ok(0b1010));
+        assert_eq!(memory.borrowed_region(Ram { base, limit }, client, START + 13, 2 * PAGE, 1),
+            Ok([1, PAGE + 13, PAGE - 13]));
+        assert_eq!(memory.borrowed_region(Ram { base, limit }, client, START + PAGE, 9, 1),
+            Ok([1, 3 * PAGE, 9]));
+        assert_eq!(memory.borrowed_region(Ram { base, limit }, client, START + 2 * PAGE, PAGE, 1), Err(EACCES));
+        let next = VmRequest {
+            address: START + PAGE, length: PAGE,
+            backing: Some(MappingBacking { lease: 2, bytes: PAGE, offset: 0b0100, ..request.backing.unwrap() }),
+            ..selected
+        };
+        assert_eq!(unsafe { memory.virtual_memory_in(base, next) }, Ok(START + PAGE));
+        assert_eq!(memory.borrowed_region(Ram { base, limit }, client, START, 2 * PAGE, 3), Ok([1, PAGE, 2 * PAGE]));
+        assert_eq!(memory.borrowed_region(Ram { base, limit }, client, START, 2 * PAGE, 1), Ok([1, PAGE, PAGE]));
     }
 
     #[test]

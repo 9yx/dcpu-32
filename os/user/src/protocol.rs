@@ -216,6 +216,7 @@ pub(crate) const SHM_OPEN: u32 = 119;
 pub(crate) const SHM_UNLINK: u32 = 120;
 pub(crate) const TYPED_MEM_OPEN: u32 = 248;
 pub(crate) const TYPED_MEM_INFO: u32 = 249;
+pub(crate) const TYPED_MEM_OFFSET: u32 = 250;
 // Set a SOL_SOCKET timeout. The upper half is the option and X/Y are microseconds.
 pub(crate) const SOCKET_SET_TIMEOUT: u32 = 121;
 // Snapshot an absolute receive deadline for a multi-request recv(MSG_WAITALL).

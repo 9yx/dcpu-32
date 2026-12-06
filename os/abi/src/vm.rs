@@ -11,6 +11,11 @@ pub const ALLOC_CONTIGUOUS: u32 = 282;
 /// page offset within its backing object. Returns the occupied-page bitmap
 /// for the next 64 pages in B/C, low word first.
 pub const BORROWED_PAGE_USAGE: u32 = 283;
+/// POSIX service only. A is its current caller, B is the queried virtual
+/// address, C is the byte limit, and X/Y identify the backing object's
+/// permitted leases. Returns the originating lease, backing offset, and
+/// contiguous mapped length in B, C and X respectively.
+pub const BORROWED_REGION_CALLER: u32 = 284;
 /// Publish prepared private pages in the calling task. A is the staging
 /// address, B the length, C the protection, X the copied byte count, and Y
 /// the fixed destination or zero to publish in place.

@@ -229,6 +229,10 @@ impl ForkMemory {
                 *output = self.borrowed_page_usage(ram, lease, first, roots)?;
                 Ok(())
             }
+            BufferOperation::BorrowedRegion { root, address, length, leases, output } => {
+                *output = self.borrowed_region(ram, root, address, length, leases)?;
+                Ok(())
+            }
             BufferOperation::BeginMappedWriteSync { leases, roots, output } => {
                 *output = self.begin_write_sync_in(0, leases, roots);
                 Ok(())

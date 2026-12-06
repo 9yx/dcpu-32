@@ -7,6 +7,28 @@ pub struct PosixTypedMemInfo {
 }
 
 /// # Safety
+/// Each non-null output points to a separate writable value.
+#[no_mangle]
+pub unsafe extern "C" fn posix_mem_offset(
+    address: *const c_void, length: usize, offset: *mut i64, contiguous: *mut usize, fd: *mut c_int,
+) -> c_int {
+    if offset.is_null() || contiguous.is_null() || fd.is_null() {
+        return crate::EFAULT as c_int;
+    }
+    match crate::vm::posix_mem_offset(address.cast(), length) {
+        Ok((pool_offset, bytes, descriptor)) => {
+            unsafe {
+                offset.write(pool_offset);
+                contiguous.write(bytes);
+                fd.write(descriptor);
+            }
+            0
+        }
+        Err(error) => error as c_int,
+    }
+}
+
+/// # Safety
 /// `name` points to a readable NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn posix_typed_mem_open(name: *const c_char, oflag: c_int, tflag: c_int) -> c_int {

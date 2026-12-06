@@ -25,6 +25,24 @@ pub fn posix_typed_mem_get_info(fd: i32) -> Result<usize, u32> {
     crate::transport::call([crate::protocol::TYPED_MEM_INFO, fd as u32, 0, 0]).map(|length| length as usize)
 }
 
+/// Return the pool offset, contiguous bytes, and originating descriptor.
+pub fn posix_mem_offset(address: *const u8, length: usize) -> Result<(i64, usize, i32), u32> {
+    let [_, offset, contiguous, fd] = crate::transport::call_words([
+        crate::protocol::TYPED_MEM_OFFSET, address as u32, length as u32, 0,
+    ])?;
+    Ok((i64::from(offset), contiguous as usize, fd as i32))
+}
+
+pub fn borrowed_region_caller(caller: u32, address: u32, length: u32, leases: u64) -> Result<[u32; 3], u32> {
+    let reply = crate::transport::invoke(dcpu32_os_abi::vm::BORROWED_REGION_CALLER, caller,
+        [address, length, leases as u32, (leases >> 32) as u32]);
+    if reply.status == 0 {
+        Ok([reply.words[0], reply.words[1], reply.words[2]])
+    } else {
+        Err(reply.words[0])
+    }
+}
+
 fn invoke(operation: u32, address: *mut u8, arguments: [u32; 4]) -> Result<u32, u32> {
     let reply = crate::transport::invoke(operation, address as u32, arguments);
     if reply.status == 0 {

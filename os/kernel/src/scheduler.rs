@@ -1798,6 +1798,17 @@ impl Kernel {
                 }
             }
             (vm::BORROWED_PAGE_USAGE, slot) if slot != SERVER => self.tasks[slot].error(EPERM),
+            (vm::BORROWED_REGION_CALLER, SERVER) => {
+                let Some(caller) = self.transaction_owner() else { return; };
+                let [address, length, low, high] = frame.payload();
+                let leases = u64::from(low) | (u64::from(high) << 32);
+                let root = self.tasks[caller].frame.root;
+                let mut output = [0; 3];
+                match transfer(BufferOperation::BorrowedRegion { root, address, length, leases, output: &mut output }) {
+                    Ok(()) => self.tasks[SERVER].frame.complete(0, 0, [output[0], output[1], output[2], 0]),
+                    Err(error) => self.tasks[SERVER].error(error),
+                }
+            }
             (vm::BORROWED_PAGE_USAGE, SERVER) => {
                 let [lease, first, x, y] = frame.payload();
                 if frame.regs[A] != 0 || x != 0 || y != 0 {

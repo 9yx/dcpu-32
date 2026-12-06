@@ -127,10 +127,12 @@ impl<D: BlockDevice> Server<'_, D> {
         mut self, borrow: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
         selected: fn(u32, SharedMapping, bool) -> Result<u32, u32>,
         usage: fn(u32, u32) -> Result<u64, u32>,
+        region: fn(u32, u32, u32, u64) -> Result<[u32; 3], u32>,
     ) -> Self {
         self.borrow_keep_available = borrow;
         self.borrow_selected = selected;
         self.borrowed_page_usage = usage;
+        self.borrowed_region = region;
         self
     }
 
@@ -236,10 +238,11 @@ impl<D: BlockDevice> Server<'_, D> {
         if !(1..=u64::BITS).contains(&pages) || size % PAGE_SIZE != 0 {
             return Err(EIO);
         }
-        let used = match node.locking_file().and_then(|object| self.files.shared_mapping_lease(object)) {
-            Some(lease) => (self.borrowed_page_usage)(lease, 0)?,
-            None => 0,
-        };
+        let object = node.locking_file().ok_or(EIO)?;
+        let mut used = 0;
+        for lease in self.files.shared_mapping_leases(object) {
+            used |= (self.borrowed_page_usage)(lease, 0)?;
+        }
         Ok((u64::MAX >> (u64::BITS - pages)) & !used)
     }
 
@@ -257,6 +260,14 @@ impl<D: BlockDevice> Server<'_, D> {
         } else {
             Ok(size)
         }
+    }
+
+    pub(super) fn typed_memory_offset(&self, slot: usize, caller: u32, address: u32, length: u32) -> Result<[u32; 3], u32> {
+        let leases = self.files.typed_mapping_leases();
+        let [lease, offset, contiguous] = (self.borrowed_region)(caller, address, length, leases)?;
+        let origin = self.files.mapping_origin(lease).ok_or(EACCES)?;
+        let fd = self.processes[slot].descriptors.mapping_fd(origin).unwrap_or(u32::MAX);
+        Ok([offset, contiguous, fd])
     }
 
     pub(super) fn pin_mapping_file(&mut self, slot: usize, fd: u32) -> Result<(u32, u64), u32> {
@@ -365,7 +376,12 @@ impl<D: BlockDevice> Server<'_, D> {
             }
         }
         let temporary = matches!(node, Node::Tmp(..));
-        let (lease, fresh) = self.files.retain_shared_mapping(index)?;
+        let (lease, fresh) = if description.typed_memory.is_some() {
+            let origin = self.processes[slot].descriptors.mapping_origin(fd, &mut self.files)?;
+            self.files.retain_shared_mapping_from(index, origin)?
+        } else {
+            self.files.retain_shared_mapping(index)?
+        };
         let result = (|| {
             let borrowed = if temporary {
                 self.fs.shared_tmp_extent(node)?
@@ -514,7 +530,7 @@ impl<D: BlockDevice> Server<'_, D> {
     }
 
     fn drop_mapping(&mut self, lease: u32) -> Result<(), u32> {
-        if let Some(node) = self.files.shared_mapping_node(lease) {
+        if let Some(node) = self.files.last_shared_mapping_node(lease) {
             self.fs.release_remote_extent(node)?;
         }
         self.fs.forget_mapping(lease);
