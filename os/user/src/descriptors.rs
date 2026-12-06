@@ -1049,20 +1049,24 @@ impl Descriptors {
     pub(crate) fn accept(
         &mut self, listener: usize, flags: u32, files: &mut OpenFiles,
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        admit: impl FnOnce() -> bool,
     ) -> Option<Result<(u32, u32), u32>> {
         let socket = files.socket(listener);
         if socket.kind == SocketKind::Datagram {
-            return Some(Err(crate::EOPNOTSUPP));
+            return admit().then_some(Err(crate::EOPNOTSUPP));
         }
         if socket.backlog == 0 {
-            return Some(Err(EINVAL));
+            return admit().then_some(Err(EINVAL));
         }
         let fd = match self.free_slot_from(0) {
             Ok(fd) => fd,
-            Err(errno) => return Some(Err(errno)),
+            Err(errno) => return admit().then_some(Err(errno)),
         };
         if !socket.has_pending() {
-            return socket.nonblocking.then_some(Err(EAGAIN));
+            return (socket.nonblocking && admit()).then_some(Err(EAGAIN));
+        }
+        if !admit() {
+            return None;
         }
         let accepted = usize::from(socket.pending[0]);
         let result = (|| {

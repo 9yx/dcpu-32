@@ -1214,7 +1214,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             };
             let args = AcceptRequest { size: request[3] as usize, flags };
             let reply = Self::accept_socket(&mut process.descriptors, &mut self.files, listener, args,
-                |bytes| copy_output(caller, bytes));
+                |bytes| copy_output(caller, bytes), || true);
             if reply.is_none() {
                 let file = OpenFile::Socket(listener);
                 let timeout = self.files.socket_timeout(file, End::Read);
@@ -1753,11 +1753,12 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     fn accept_socket(
         descriptors: &mut Descriptors, files: &mut OpenFiles, listener: usize, args: AcceptRequest,
         copy: impl FnOnce(&[u8]) -> Result<(), u32>,
+        admit: impl FnOnce() -> bool,
     ) -> Option<Message> {
         descriptors.accept(listener, args.flags, files, |address| {
             let count = args.size.min(address.len());
             if count == 0 { Ok(()) } else { copy(&address[..count]) }
-        }).map(|result| match result {
+        }, admit).map(|result| match result {
             Ok((fd, len)) => [0, fd, len, 0],
             Err(errno) => [errno, 0, 0, 0],
         })
@@ -2029,20 +2030,24 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 match transfer.socket_wait {
                     Some(SocketWait::Accept(listener, args)) => {
                         process.descriptors.as_caller(pid,limit,|desc|Self::accept_socket(desc, &mut self.files, listener, args,
-                            |bytes| copy(caller, bytes)))
+                            |bytes| copy(caller, bytes), || {
+                                bound = (self.deferred_cpu_client)(caller);
+                                bound
+                            }))
                     }
-                    Some(SocketWait::Connect(index)) => self.files.connect_result(index).map(|result| {
-                        [result.err().unwrap_or(0), 0, 0, 0]
-                    }),
+                    Some(SocketWait::Connect(index)) => {
+                        if self.files.connecting(index) || !(self.deferred_cpu_client)(caller) {
+                            continue;
+                        }
+                        self.files.connect_result(index).map(|result| [result.err().unwrap_or(0), 0, 0, 0])
+                    }
                     None if self.semaphore_sets.as_ref().is_some_and(|sets| sets.has_wait(slot)) => {
                         self.semaphore_sets.as_mut().unwrap().resume(slot, caller, process.credentials, copy_output)
                     }
                     None => None,
                 }
             };
-            if transfer.socket_wait.is_some() && interrupted_copy {
-                continue;
-            }
+            let reply = reply.filter(|_| !(transfer.socket_wait.is_some() && interrupted_copy));
             let reply = reply.or_else(|| {
                 let deadline = transfer.stream_deadline.filter(|_| deadline_event && !interrupted_copy)?;
                 let errno = match *now.get_or_insert_with(self.poll_clock) {
@@ -4539,6 +4544,31 @@ mod tests {
         assert_eq!(call([get, fd, 0, 0]), [0; 4]);
         assert_eq!(call([get, fd, 1, 0]), [EINVAL, 0, 0, 0]);
         assert_eq!(call([get, 0, 0, 0]), [ENOTDIR, 0, 0, 0]);
+    }
+
+    #[test]
+    fn deferred_datagram_survives_a_rejected_budget_binding() {
+        use crate::socket::{AF_UNIX, SOCK_DGRAM};
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static SELECTED: AtomicU32 = AtomicU32::new(0);
+        let mut server = Server::with_disk(NoDisk, |_, _| Ok(3)).with_deferred_cpu_client(|pid| {
+            SELECTED.store(pid, Relaxed);
+            false
+        });
+        let request = |server: &mut Server<'_, NoDisk>, pid, words| {
+            server.request(pid, words, |_| unreachable!(), |_| unreachable!())
+        };
+        let [_, reader, writer, _] = request(&mut server, 1, [SOCKETPAIR, AF_UNIX as u32, SOCK_DGRAM as u32, 0]).unwrap();
+        assert_eq!(request(&mut server, 1, [FORK, 0, 0, 0]), Some([0, 3, 0, 0]));
+        let read = [READ | 1 << 16, reader, 0, 0];
+        assert_eq!(request(&mut server, 1, read), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTED.load(Relaxed), 0);
+        assert_eq!(request(&mut server, 3, [WRITE | 1 << 16, writer, u32::from(b'x'), 0]), Some([0, 1, 0, 0]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTED.load(Relaxed), 1);
+        assert!(server.cancel_io(1));
+        assert_eq!(request(&mut server, 1, read), Some(read_reply(1, *b"x\0\0\0\0\0\0\0")));
     }
 
     #[test]

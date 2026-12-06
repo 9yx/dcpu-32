@@ -93,7 +93,9 @@ impl PipeIo {
                 let pipe = files.pipes.get(index);
                 rights_full || pipe.writable_count(count, large, stream, nonblocking).is_some()
             }
-            Self::Pty { .. } | Self::PacketRead(_) | Self::PacketWrite(_) => false,
+            Self::PacketRead(read) => read.ready(files),
+            Self::PacketWrite(write) => write.ready(files),
+            Self::Pty { .. } => false,
         }
     }
 

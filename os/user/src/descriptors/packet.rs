@@ -198,6 +198,23 @@ impl OpenFiles {
         Ok(())
     }
 
+    pub(crate) fn packet_send_ready(&self, sender: PacketSocketId, target: PacketSocketId, nonblocking: bool) -> bool {
+        if nonblocking {
+            return true;
+        }
+        let (Some(source), Some(receiver)) = (self.packet(sender), self.packet(target)) else {
+            return true;
+        };
+        let local = self.sockets[sender.slot].as_ref().unwrap();
+        source.write_closed || receiver.read_closed || !receiver.allows_sender(sender)
+            || (local.kind == SocketKind::SeqPacket && local.has_error())
+            || self.packet_space(receiver)
+    }
+
+    fn packet_space(&self, receiver: &PacketSocket) -> bool {
+        receiver.count < INBOX_LIMIT && self.packets.used != u16::MAX
+    }
+
     pub(crate) fn send_packet(
         &mut self, sender: PacketSocketId, target: PacketSocketId, bytes: &[u8], nonblocking: bool, connected: bool,
         rights: Option<&RightSet>,
@@ -236,7 +253,7 @@ impl OpenFiles {
         if receiver.read_closed {
             return Some(Err(EPIPE));
         }
-        if receiver.count == INBOX_LIMIT || self.packets.used == u16::MAX {
+        if !self.packet_space(receiver) {
             return nonblocking.then_some(Err(EAGAIN));
         }
         let source = self.sockets[sender.slot].as_ref().unwrap().binding.map(|(_, address)| address);
@@ -254,6 +271,14 @@ impl OpenFiles {
         receiver.inbox[receiver.count] = slot as u8;
         receiver.count += 1;
         Some(Ok(packet.len))
+    }
+
+    pub(crate) fn packet_receive_ready(&self, socket: PacketSocketId, nonblocking: bool) -> bool {
+        let Some(endpoint) = self.packet(socket) else { return true; };
+        let local = self.sockets[socket.slot].as_ref().unwrap();
+        nonblocking || endpoint.count != 0 || endpoint.read_closed
+            || (local.kind == SocketKind::SeqPacket
+                && (local.has_error() || endpoint.peer.is_none() || self.packet_read_closed(endpoint)))
     }
 
     pub(crate) fn peek_packet(&mut self, socket: PacketSocketId, nonblocking: bool)
@@ -357,15 +382,21 @@ mod tests {
         let (a, b) = descriptors.socket_pair(SocketKind::Datagram, 0, &mut files).unwrap();
         let sender = files.packet_id(descriptors.socket_index(a).unwrap()).unwrap();
         let target = files.packet_peer(descriptors.socket_index(a).unwrap()).unwrap();
+        assert!(!files.packet_receive_ready(target, false));
         for _ in 0..INBOX_LIMIT {
+            assert!(files.packet_send_ready(sender, target, false));
             assert_eq!(files.send_packet(sender, target, b"queued", false, true, None), Some(Ok(6)));
         }
+        assert!(files.packet_receive_ready(target, false));
+        assert!(!files.packet_send_ready(sender, target, false));
+        assert!(files.packet_send_ready(sender, target, true));
         assert_eq!(files.send_packet(sender, target, b"waiting", false, true, None), None);
         descriptors.close(b, &mut files).unwrap();
         let replacement = descriptors.socket(SocketKind::Datagram, 0, &mut files).unwrap();
         let replacement = files.packet_id(descriptors.socket_index(replacement).unwrap()).unwrap();
         assert_eq!(replacement.slot, target.slot);
         assert_ne!(replacement.generation, target.generation);
+        assert!(files.packet_send_ready(sender, target, false));
         assert_eq!(files.send_packet(sender, target, b"waiting", false, true, None), Some(Err(ECONNREFUSED)));
         assert!(matches!(files.peek_packet(replacement, true), Some(Err(EAGAIN))));
     }

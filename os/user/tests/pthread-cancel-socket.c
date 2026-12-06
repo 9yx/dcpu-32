@@ -135,6 +135,26 @@ static void *shutdown_from_worker(void *arg) {
     return listener_name_matches(fd, 1) && shutdown(fd, SHUT_WR) == 0 ? arg : NULL;
 }
 
+static void *accept_ready(void *arg) {
+    int *fd = arg;
+    atomic_store(&entered, 1);
+    *fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    return *fd >= 0 ? arg : NULL;
+}
+
+static void *read_datagram(void *arg) {
+    int fd = *(const int *)arg;
+    char byte;
+    atomic_store(&entered, 1);
+    return recv(fd, &byte, 1, 0) == 1 && byte == 'D' ? arg : NULL;
+}
+
+static void *send_datagram(void *arg) {
+    int fd = *(const int *)arg;
+    atomic_store(&entered, 1);
+    return sendto(fd, "Z", 1, 0, (const struct sockaddr *)&packet_address, sizeof packet_address) == 1 ? arg : NULL;
+}
+
 void _start(void) {
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
     check(listener >= 0);
@@ -145,9 +165,15 @@ void _start(void) {
     pthread_attr_t attr;
     check(pthread_attr_init(&attr) == 0);
     check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
-    check(pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0);
-    priority.sched_priority = 2;
-    check(pthread_attr_setschedparam(&attr, &priority) == 0);
+    check(pthread_attr_setschedpolicy(&attr, SCHED_SPORADIC) == 0);
+    struct sched_param sporadic = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_setschedparam(&attr, &sporadic) == 0);
 
     pthread_t control_worker;
     void *result;
@@ -156,6 +182,16 @@ void _start(void) {
 
     cancel_waiter(&attr, ACCEPT);
     check(cleaned == 1);
+    pthread_t waiting_accept;
+    int accepted_later = -1;
+    atomic_store(&entered, 0);
+    check(pthread_create(&waiting_accept, &attr, accept_ready, &accepted_later) == 0);
+    check(atomic_load(&entered) && accepted_later == -1);
+    int later = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(later >= 0 && connect(later, (const struct sockaddr *)&address, sizeof address) == 0);
+    check(pthread_join(waiting_accept, &result) == 0 && result == &accepted_later);
+    check(fcntl(accepted_later, F_GETFD) == FD_CLOEXEC);
+    check(close(accepted_later) == 0 && close(later) == 0);
     int first = socket(AF_UNIX, SOCK_STREAM, 0);
     check(first >= 0 && connect(first, (const struct sockaddr *)&address, sizeof address) == 0);
     connector = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -235,8 +271,11 @@ void _start(void) {
     check(socketpair(AF_UNIX, SOCK_DGRAM, 0, datagram) == 0);
     io_socket = datagram[0];
     cancel_waiter(&attr, RECVFROM);
+    atomic_store(&entered, 0);
+    check(pthread_create(&reader, &attr, read_datagram, &datagram[0]) == 0);
+    check(atomic_load(&entered));
     check(send(datagram[1], "D", 1, 0) == 1);
-    check(recv(datagram[0], &byte, 1, 0) == 1 && byte == 'D');
+    check(pthread_join(reader, &result) == 0 && result == &datagram[0]);
     check(close(datagram[0]) == 0 && close(datagram[1]) == 0);
     int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
     io_socket = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -248,14 +287,21 @@ void _start(void) {
         check(++filled < 256);
     check(filled != 0 && errno == EAGAIN);
     cancel_waiter(&attr, SENDTO);
-    while (filled-- != 0)
+    pthread_t waiting_sender;
+    atomic_store(&entered, 0);
+    check(pthread_create(&waiting_sender, &attr, send_datagram, &io_socket) == 0);
+    check(atomic_load(&entered));
+    check(recv(receiver, &byte, 1, 0) == 1 && byte == 'F');
+    check(pthread_join(waiting_sender, &result) == 0 && result == &io_socket);
+    for (unsigned left = filled - 1; left != 0; --left)
         check(recv(receiver, &byte, 1, 0) == 1 && byte == 'F');
+    check(recv(receiver, &byte, 1, 0) == 1 && byte == 'Z');
     check(recv(receiver, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     check(close(receiver) == 0 && close(io_socket) == 0 && unlink(packet_address.sun_path) == 0);
     check(cleaned == 15);
     check(close(accepted) == 0 && close(connector) == 0 && close(listener) == 0);
     check(unlink(address.sun_path) == 0 && pthread_attr_destroy(&attr) == 0);
-    static const char ok[] = "cancel-socket ok\n";
+    static const char ok[] = "pthread-cancel-socket ok\n";
     check(write(1, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);
 }

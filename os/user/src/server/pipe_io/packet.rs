@@ -27,6 +27,10 @@ pub(in super::super) struct PacketRead {
 }
 
 impl PacketRead {
+    pub(super) fn ready(self, files: &OpenFiles) -> bool {
+        files.packet_receive_ready(self.socket, self.nonblocking)
+    }
+
     pub(super) fn try_receive(
         self, descriptors: &mut Descriptors, files: &mut OpenFiles, scratch: &mut [u8],
         mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
@@ -120,6 +124,10 @@ pub(in super::super) struct PacketWrite {
 }
 
 impl PacketWrite {
+    pub(super) fn ready(self, files: &OpenFiles) -> bool {
+        files.packet_send_ready(self.sender, self.target, self.nonblocking)
+    }
+
     pub(super) fn try_send(self, files: &mut OpenFiles, scratch: &[u8], rights: Option<&RightSet>) -> Option<Message> {
         let offset = if self.connected { rights.map_or(0, |rights| rights.len() * 4) } else { 0 };
         let payload = &scratch[offset..offset + self.count];
