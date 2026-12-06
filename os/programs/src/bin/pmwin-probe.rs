@@ -1542,6 +1542,7 @@ fn check_menu_construction(
             return Err(line!());
         }
         check_menu_paint(entry, thread, another_frame, attached)?;
+        check_owner_menu_paint(entry, thread, hab, another_frame, attached)?;
         check_menu_tracking(entry, thread, hab, another_frame, attached, item.submenu)?;
         if destroy(thread, another_frame) != 1 || exists(thread, hab, item.submenu) != 0
             || destroy(thread, frame) != 1 || exists(thread, hab, loaded) != 0
@@ -1606,6 +1607,116 @@ fn check_menu_paint(
         if release(hps, Some(&mut slot)) != 1 || !text_pixels {
             return Err(line!());
         }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_owner_menu_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hab: u32, frame: u32, menu: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{device::CachedWindowPs, Gpi, Point, Rect, Rgb};
+    use dcpu32_win_user::pmwin::{MenuItemInfo, OwnerItem, MM_DELETEITEM, MM_INSERTITEM, MM_QUERYITEMCOUNT,
+        MM_SETITEMATTR, WM_DRAWITEM, WM_MEASUREITEM};
+
+    let set: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let dispatch: extern "C" fn(&mut Thread<'_>, u32, Option<&Message>) -> usize =
+        unsafe { core::mem::transmute(entry(68, b"WINDISPATCHMSG")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+
+    static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
+    static SEND: AtomicUsize = AtomicUsize::new(0);
+    static MENU: AtomicU32 = AtomicU32::new(0);
+    static MEASURED: AtomicU32 = AtomicU32::new(0);
+    static DRAWN: AtomicU32 = AtomicU32::new(0);
+    static TRANSITION: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn owner(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+        if matches!(message, WM_DRAWITEM | WM_MEASUREITEM) {
+            let Some(item) = (unsafe { (second as *mut OwnerItem).as_mut() }) else { return 0; };
+            if first != 0x8005 || item.window != MENU.load(Relaxed)
+                || item.id != 7 || item.handle != 0x4567 || item.presentation_space.is_null()
+            {
+                return 0;
+            }
+            let send: SendWindow = unsafe { core::mem::transmute(SEND.load(Relaxed)) };
+            if send(thread, item.window, MM_QUERYITEMCOUNT as u16, 0, 0) != 3 { return 0; }
+            if message == WM_MEASUREITEM {
+                item.rect.right = 22;
+                MEASURED.fetch_add(1, Relaxed);
+                return 24;
+            }
+            if item.rect.right - item.rect.left != 30 || item.rect.top - item.rect.bottom != 24 {
+                return 0;
+            }
+            let ps = unsafe { &mut *item.presentation_space.cast::<Gpi<'_>>() };
+            if ps.fill_device_rectangle(Rect::new(0, 0, 96, 80), -18).is_err() { return 0; }
+            TRANSITION.store((u32::from(item.old_state) << 16) | u32::from(item.state), Relaxed);
+            DRAWN.fetch_add(1, Relaxed);
+            return 1;
+        }
+        let previous: WindowProc = unsafe { core::mem::transmute(FRAME_PROC.load(Relaxed)) };
+        previous(thread, hwnd, message, first, second)
+    }
+
+    if set(thread, &WindowPos { flags: SWP_SIZE | SWP_NOADJUST,
+        window: frame, width: 96, height: 80, ..WindowPos::default() }) != 1
+    {
+        return Err(line!());
+    }
+    let previous = subclass(frame, Some(owner)).ok_or(line!())?;
+    FRAME_PROC.store(previous as usize, Relaxed);
+    SEND.store(send as usize, Relaxed);
+    MENU.store(menu, Relaxed);
+    MEASURED.store(0, Relaxed);
+    DRAWN.store(0, Relaxed);
+    TRANSITION.store(0, Relaxed);
+    let item = MenuItemInfo { position: 0, style: 8, id: 7, handle: 0x4567, ..MenuItemInfo::default() };
+    if send(thread, menu, MM_INSERTITEM as u16, core::ptr::from_ref(&item) as usize, 0) != 0
+        || MEASURED.load(Relaxed) != 1
+    {
+        return Err(line!());
+    }
+    let mut bar = WindowPos::default();
+    if position(thread, menu, Some(&mut bar)) != 1 || (bar.width, bar.height) != (96, 24)
+        || invalidate(thread, menu, None, 0) != 1
+    {
+        return Err(line!());
+    }
+    send(thread, menu, WM_PAINT as u16, 0, 0);
+    let before = DRAWN.load(Relaxed);
+    if before == 0 { return Err(line!()); }
+    let outside = Message { window: frame, id: WM_DRAWITEM, param1: 0x8005, param2: 1, ..Message::default() };
+    if dispatch(thread, hab, Some(&outside)) != 0 || DRAWN.load(Relaxed) != before {
+        return Err(line!());
+    }
+    let mut slot = cached_ps_storage();
+    let hps = get(menu, 0, 0, Some(&mut slot));
+    let ps = slot.presentation().ok_or(line!())?;
+    if hps.is_null() || ps.pel_at(Point::new(2, 2)) != Ok(Rgb::BLACK)
+        || ps.pel_at(Point::new(31, 2)) != Ok(Rgb::WHITE) || release(hps, Some(&mut slot)) != 1
+    {
+        return Err(line!());
+    }
+    if send(thread, menu, MM_SETITEMATTR as u16, 7, 0x8000_8000) != 1 {
+        return Err(line!());
+    }
+    send(thread, menu, WM_PAINT as u16, 0, 0);
+    if DRAWN.load(Relaxed) <= before || TRANSITION.load(Relaxed) != 0x8000
+        || send(thread, menu, MM_DELETEITEM as u16, 7, 0) != 2 || subclass(frame, Some(previous)).is_none()
+    {
+        return Err(line!());
     }
     Ok(())
 }

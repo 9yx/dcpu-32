@@ -73,7 +73,8 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             super::super::send_window(thread, client, message as u16, first, second)
         }
         dcpu32_win_user::pmwin::WM_INITMENU | dcpu32_win_user::pmwin::WM_MENUSELECT |
-        dcpu32_win_user::pmwin::WM_MENUEND => {
+        dcpu32_win_user::pmwin::WM_MENUEND | dcpu32_win_user::pmwin::WM_DRAWITEM |
+        dcpu32_win_user::pmwin::WM_MEASUREITEM => {
             let client = window_from_id(thread, hwnd, FID_CLIENT);
             if client == 0 { return super::def_window_proc(thread, hwnd, message, first, second); }
             super::super::send_window(thread, client, message as u16, first, second)
@@ -376,7 +377,7 @@ fn format_frame_message(thread: &mut Thread<'_>, hwnd: u32, first: usize, second
     unsafe { write_positions(positions, first as *mut WindowPos, STANDARD_FRAME_CONTROL_CAPACITY) }
 }
 
-fn reformat_frame(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+pub(super) fn reformat_frame(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     if minimized(thread, hwnd) { return true; }
     let Some(proc) = thread.window_proc(hwnd) else { return false; };
     let capacity = usize::from(proc(thread, hwnd, WM_QUERYFRAMECTLCOUNT, 0, 0) as u16);
@@ -672,6 +673,8 @@ pub(crate) unsafe extern "C" fn create_std_window(thread: &mut Thread<'_>, creat
         if client == 0 { return rollback(thread); }
         client
     };
+    let menu = window_from_id(thread, hwnd, FID_SYSMENU + 3);
+    super::menu::measure_owner_items(thread, menu);
     if !position_controls(thread, hwnd) || (create.style & WS_VISIBLE != 0 && show_window(thread, hwnd, 1) != 1) {
         return rollback(thread);
     }

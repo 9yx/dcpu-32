@@ -6,7 +6,7 @@ use dcpu32_win_user::pmwin::{
     MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
     MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
     MM_STARTMENUMODE, OBJECT_WINDOW, QW_OWNER, QW_PARENT, FID_SYSMENU, WM_CHAR, WM_DESTROY,
-    WM_PAINT, WM_SETFOCUS, WM_UPDATEFRAME,
+    WM_DRAWITEM, WM_MEASUREITEM, WM_PAINT, WM_SETFOCUS,
 };
 
 use super::{
@@ -24,10 +24,13 @@ const MID_ERROR: usize = u16::MAX as usize;
 
 pub(super) mod paint;
 pub(super) mod tracking;
+mod owner_draw;
 
 pub(super) struct Item {
     info: MenuItemInfo,
     text: Vec<u8>,
+    owner_size: Option<dcpu32_win_user::Point>,
+    painted_attributes: Option<u16>,
 }
 
 impl Item {
@@ -43,7 +46,8 @@ impl Item {
 }
 
 pub(in crate::pmwin_abi) fn local_pointer_message(message: u32) -> bool {
-    matches!(message, MM_INSERTITEM | MM_QUERYITEM | MM_SETITEM | MM_QUERYITEMTEXT | MM_SETITEMTEXT)
+    matches!(message, MM_INSERTITEM | MM_QUERYITEM | MM_SETITEM | MM_QUERYITEMTEXT | MM_SETITEMTEXT
+        | WM_MEASUREITEM | WM_DRAWITEM)
 }
 
 pub(in crate::pmwin_abi) unsafe extern "C" fn create(
@@ -98,6 +102,8 @@ fn instantiate(
                 ..MenuItemInfo::default()
             },
             text,
+            owner_size: None,
+            painted_attributes: None,
         });
     }
 
@@ -133,6 +139,7 @@ fn instantiate(
             return None;
         }
     }
+    owner_draw::measure(thread, hwnd);
     Some(hwnd)
 }
 
@@ -294,7 +301,7 @@ fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> us
     }).flatten() else { return MID_ERROR; };
     let Some(previous_owner) = attach(thread, hwnd, info.submenu) else { return MID_ERROR; };
     if edit_menu(hwnd, |items| {
-        items.insert(index, Item { info, text });
+        items.insert(index, Item { info, text, owner_size: None, painted_attributes: None });
         renumber(items, index);
     }).is_none() {
         if info.submenu != 0 { set_owner(thread, info.submenu, previous_owner); }
@@ -345,7 +352,11 @@ fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> u
         owner
     };
     info.position = old.position;
-    if edit_menu(menu, |items| items[index].info = info).is_none() {
+    if edit_menu(menu, |items| {
+        items[index].info = info;
+        items[index].owner_size = None;
+        items[index].painted_attributes = None;
+    }).is_none() {
         if info.submenu != 0 && info.submenu != old.submenu { set_owner(thread, info.submenu, previous_owner); }
         return 0;
     }
@@ -367,25 +378,34 @@ fn update(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second
                 let value = (second >> 16) as u16;
                 item.info.attributes = (item.info.attributes & !mask) | (value & mask);
             }
-            MM_SETITEMHANDLE => item.info.handle = second as u32,
+            MM_SETITEMHANDLE => {
+                item.info.handle = second as u32;
+                item.owner_size = None;
+            }
             MM_SETITEMTEXT if item.info.style & MIS_TEXT != 0 => {
                 let Some(text) = read_text(second) else { return false; };
                 item.text = text;
+                item.owner_size = None;
             }
             _ => return false,
         }
         true
     }).unwrap_or(false);
-    if updated { redraw(thread, menu, message == MM_SETITEMTEXT); }
+    if updated { redraw(thread, menu, matches!(message, MM_SETITEMTEXT | MM_SETITEMHANDLE)); }
     usize::from(updated)
 }
 
 fn redraw(thread: &mut Thread<'_>, menu: u32, layout_changed: bool) {
     if layout_changed {
+        owner_draw::measure(thread, menu);
         let frame = query_window(thread, menu, QW_PARENT, 0);
         if frame != 0 && window_from_id(thread, frame, FID_SYSMENU + 3) == menu {
-            super::super::send_window(thread, frame, WM_UPDATEFRAME as u16, 4, 0);
+            super::frame::reformat_frame(thread, frame);
         }
     }
     invalidate_rect(thread, menu, None, 0);
+}
+
+pub(super) fn measure_owner_items(thread: &mut Thread<'_>, menu: u32) {
+    owner_draw::measure(thread, menu);
 }

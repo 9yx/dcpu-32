@@ -74,6 +74,7 @@ struct WindowProcedure {
     dialog: Option<dialog::DialogState>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
+    menu_owner_callback: bool,
 }
 
 struct ProcessWindows {
@@ -191,6 +192,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
+            menu_owner_callback: false,
         });
         true
     }).unwrap_or(false)

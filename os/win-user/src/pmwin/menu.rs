@@ -1,6 +1,7 @@
 //! Menu resources emitted for OS/2 1.1 Presentation Manager.
 
 use dcpu32_ne_resources::{os2, InvalidResource};
+use super::RectL;
 
 const RT_MENU: u16 = 3;
 const HEADER_BYTES: usize = 10;
@@ -37,6 +38,21 @@ pub struct MenuItemInfo {
     pub attributes: u16,
     pub id: u16,
     pub submenu: u32,
+    pub handle: u32,
+}
+
+/// Native owner-draw data. The presentation space is borrowed for the callback.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OwnerItem {
+    pub window: u32,
+    pub presentation_space: *mut (),
+    pub state: u16,
+    pub attributes: u16,
+    pub old_state: u16,
+    pub old_attributes: u16,
+    pub rect: RectL,
+    pub id: u16,
     pub handle: u32,
 }
 

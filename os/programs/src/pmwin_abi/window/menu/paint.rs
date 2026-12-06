@@ -1,9 +1,10 @@
 use dcpu32_gpi::{Gpi, Point, Rect};
 use dcpu32_win_user::pmwin::{Paint, RectL, Thread, HWND_DESKTOP};
 
-use super::{items, Item, MIS_SUBMENU, MIS_TEXT, WINDOWS};
+use super::{edit_menu, items, owner_draw, Item, MIS_SUBMENU, MIS_TEXT, WINDOWS};
 use super::super::{
-    alloc::boxed::Box, begin_paint, end_paint, query_window_rect, query_window_ulong, validate_rect,
+    alloc::{boxed::Box, vec::Vec}, begin_paint, end_paint, query_window_rect, query_window_ulong,
+    query_window_ushort, validate_rect,
 };
 
 const MS_ACTIONBAR: u32 = 1;
@@ -17,9 +18,10 @@ const MIN_HEIGHT: i32 = 12;
 
 pub(in crate::pmwin_abi) fn bar_height(hwnd: u32, width: i32, height: i32) -> Option<i32> {
     WINDOWS.with_table(|table| {
-        let height = height.max(MIN_HEIGHT);
+        let items = items(table, hwnd)?;
+        let height = measured_height(items, height.max(MIN_HEIGHT));
         let mut layout = BarRows::new(width, height);
-        for item in items(table, hwnd)? {
+        for item in items {
             layout.next(item);
         }
         Some(layout.height())
@@ -83,7 +85,8 @@ fn item_width(item: &Item) -> i32 {
         return PADDING * 2;
     }
     let first = item.text.splitn(2, |&byte| byte == b'\t').next().unwrap_or_default();
-    text_width(first).max(CELL).saturating_add(PADDING * 2)
+    let content = item.owner_size.map_or(0, |size| size.x);
+    text_width(first).max(content).max(CELL).saturating_add(PADDING * 2)
 }
 
 fn fill(ps: &mut Gpi<'_>, rect: RectL, color: i32) {
@@ -163,12 +166,17 @@ pub(super) fn popup_size(items: &[Item], row_height: i32) -> Point {
         let shortcut = item.text.splitn(2, |&byte| byte == b'\t').nth(1).map_or(0, text_width);
         width = width.max(item_width(item).saturating_add(shortcut).saturating_add(3 * CELL));
     }
-    Point::new(width, (items.len().max(1) as i32).saturating_mul(row_height))
+    Point::new(width, (items.len().max(1) as i32).saturating_mul(measured_height(items, row_height)))
+}
+
+fn measured_height(items: &[Item], default: i32) -> i32 {
+    items.iter().filter_map(|item| item.owner_size).fold(default, |height, size| height.max(size.y))
 }
 
 pub(super) fn layout<'a>(
     items: &'a [Item], bounds: RectL, bar: bool, height: i32,
 ) -> impl Iterator<Item = (&'a Item, RectL)> + 'a {
+    let height = measured_height(items, height);
     let mut rows = BarRows::new(bounds.right, height);
     items.iter().enumerate().map(move |(index, item)| {
         let rect = if bar {
@@ -182,7 +190,8 @@ pub(super) fn layout<'a>(
     }).take_while(move |(_, rect)| rect.top > bounds.bottom)
 }
 
-pub(super) fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
+pub(super) fn paint(thread: &mut Thread<'_>, hwnd: u32) -> usize {
+    let Some(_callback) = owner_draw::Callback::acquire(hwnd) else { return 0; };
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 {
         return 0;
@@ -197,11 +206,32 @@ pub(super) fn paint(thread: &Thread<'_>, hwnd: u32) -> usize {
     }
     if let Some(ps) = paint.try_presentation_space() {
         fill(ps, bounds, -21);
+        let mut custom = Vec::new();
         WINDOWS.with_table(|table| {
             for (item, rect) in layout(items(table, hwnd).unwrap_or_default(), bounds, bar, height) {
-                draw_item(ps, item, rect, bar);
+                if item.info.style & owner_draw::MIS_OWNERDRAW != 0 && custom.try_reserve(1).is_ok() {
+                    custom.push((item.info, item.painted_attributes.unwrap_or(item.info.attributes), rect));
+                } else {
+                    draw_item(ps, item, rect, bar);
+                }
             }
         });
+        if !custom.is_empty() {
+            let owner = owner_draw::owner(thread, hwnd);
+            let id = query_window_ushort(thread, hwnd, -1);
+            for (info, old, rect) in custom {
+                let clip = ps.clip();
+                if rect.left >= clip.right || rect.right <= clip.left
+                    || rect.bottom >= clip.top || rect.top <= clip.bottom { continue; }
+                let drawn = owner.is_some_and(|owner| owner_draw::draw(thread, ps, owner, hwnd, id, info, old, rect));
+                edit_menu(hwnd, |items| {
+                    if let Some(item) = items.get_mut(info.position as usize).filter(|item| item.info == info) {
+                        if !drawn { draw_item(ps, item, rect, bar); }
+                        item.painted_attributes = Some(info.attributes);
+                    }
+                });
+            }
+        }
     }
     end_paint(thread, &mut paint);
     0

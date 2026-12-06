@@ -244,6 +244,7 @@ fn show_popup(thread: &mut Thread<'_>, root: u32, menu: u32, index: usize, hwnd:
     }) != Some(true) { return; }
     notify_menu(thread, root, hwnd, WM_INITMENU);
     if active_root(root) != Some(root) || thread.window_proc(hwnd).is_none() { return; }
+    super::measure_owner_items(thread, hwnd);
     let mut bounds = RectL::EMPTY;
     if query_window_rect(thread, menu, Some(&mut bounds)) == 0 { return; }
     let bar = paint::actionbar(thread, menu);
