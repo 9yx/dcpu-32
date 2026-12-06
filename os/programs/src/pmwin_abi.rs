@@ -12,6 +12,7 @@ use dcpu32_gpi::{
 };
 use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineString, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
+use dcpu32_win_user::pmwin::{KeyboardLayout, KeyboardScanTable, ScanTableKind};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
     DB_PATCOPY, DB_PATINVERT, DB_ROP, DB_STANDARD};
@@ -247,6 +248,10 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_fill_pattern,
     engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
+    load_scan_table,
+    set_scan_table,
+    query_scan_table,
+    scan_id_from_virtual_key,
     sync_start_program,
     debug_break,
     engine_process_control,
@@ -396,6 +401,45 @@ extern "C" fn engine_take_bounds(ps: &mut Gpi<'_>, out: &mut Rect) -> i32 {
 
 extern "C" fn engine_process_control(ps: &mut Gpi<'_>, mask: u32, flags: u32) -> i32 {
     i32::from(dcpu32_gpi::pmgre::set_process_control(ps, mask, flags).is_ok())
+}
+
+extern "C" fn set_scan_table<'a>(
+    layout: &mut KeyboardLayout<'a>, selector: u16, table: Option<&'a KeyboardScanTable>,
+    previous: &mut Option<&'a KeyboardScanTable>,
+) -> i32 {
+    let Some(kind) = ScanTableKind::from_selector(selector) else { return -1; };
+    let Ok(value) = layout.exchange(kind, table) else { return -1; };
+    *previous = value;
+    1
+}
+
+extern "C" fn query_scan_table<'a>(
+    layout: &KeyboardLayout<'a>, selector: u16, table: &mut Option<&'a KeyboardScanTable>,
+) -> i32 {
+    let Some(kind) = ScanTableKind::from_selector(selector) else { return -1; };
+    *table = layout.query(kind);
+    1
+}
+
+extern "C" fn scan_id_from_virtual_key(layout: &KeyboardLayout<'_>, key: u16) -> u16 {
+    layout.scan_id(key)
+}
+
+extern "C" fn load_scan_table(
+    fd: i32, keyboard: u16, country: u16, selector: u16, out: &mut Option<KeyboardScanTable>,
+) -> i32 {
+    let Some(kind) = ScanTableKind::from_selector(selector) else { return 0; };
+    let default = |value| matches!(value, 1 | u16::MAX);
+    let table = if fd == -1 && default(keyboard) && default(country) {
+        Some(KeyboardScanTable::system(kind))
+    } else {
+        let (Ok(keyboard), Ok(country)) = (u8::try_from(keyboard), u8::try_from(country)) else { return 0; };
+        let Some(module) = window::read_resource_module(fd) else { return 0; };
+        KeyboardScanTable::from_resource(&module, kind, u16::from_be_bytes([keyboard, country]))
+    };
+    let Some(table) = table else { return 0; };
+    *out = Some(table);
+    1
 }
 
 extern "C" fn sync_start_program(program: &dcpu32_win_user::pmwin::SyncProgram<'_>) -> u32 {

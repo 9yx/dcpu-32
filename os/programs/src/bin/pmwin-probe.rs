@@ -787,6 +787,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(anchor != 0 && queue != 0);
     check_accel_tables(&entry, &thread, anchor)?;
     check_text_resources(&entry, &thread, anchor)?;
+    check_scan_tables(&entry)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -5011,6 +5012,84 @@ fn check_detailed_error(
         return Err(line!());
     }
     Ok(())
+}
+
+#[inline(never)]
+fn check_scan_tables(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::{KeyboardLayout, KeyboardScanTable};
+
+    type Load = extern "C" fn(i32, u16, u16, u16, &mut Option<KeyboardScanTable>) -> i32;
+    type Set = for<'a> extern "C" fn(
+        &mut KeyboardLayout<'a>, u16, Option<&'a KeyboardScanTable>, &mut Option<&'a KeyboardScanTable>,
+    ) -> i32;
+    type Query = for<'a> extern "C" fn(&KeyboardLayout<'a>, u16, &mut Option<&'a KeyboardScanTable>) -> i32;
+    let load: Load = unsafe { core::mem::transmute(entry(202, b"WINLOADVKEYGLYPHXLATETBL")?) };
+    let set: Set = unsafe { core::mem::transmute(entry(204, b"WINSETVKEYGLYPHXLATETBL")?) };
+    let query: Query = unsafe { core::mem::transmute(entry(206, b"WINQUERYVKEYGLYPHXLATETBL")?) };
+    let scan: extern "C" fn(&KeyboardLayout<'_>, u16) -> u16 =
+        unsafe { core::mem::transmute(entry(209, b"WINVKEYTOSCANID")?) };
+
+    let mut module = [0; 180];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 1;
+    module[64 + 34] = 64;
+    module[64 + 36] = 72;
+    module[64 + 38] = 76;
+    module[64 + 50] = 4;
+    module[64 + 52] = 1;
+    module[64 + 54] = 1;
+    module[128..132].copy_from_slice(&[9, 0, 36, 0]);
+    module[136..140].copy_from_slice(&[12, 0, 1, 1]);
+    let data = &mut module[144..];
+    data[..6].copy_from_slice(&[22, 0, b'X', b'G', 1, 0]);
+    data[8] = 1;
+    data[18..24].copy_from_slice(&[1, 0, 22, 0, 24, 0]);
+    data[24..].copy_from_slice(&[2, 0, 10, 11, 77, 0, 78, 0, 20, 20, 79, 0]);
+
+    let path = b"/tmp/pmwin-keys.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let mut loaded = None;
+        let mut glyph = None;
+        if load(fd, 1, 1, 1, &mut loaded) != 1
+            || load(fd, 1, 1, 0, &mut loaded) != 0
+            || load(-1, u16::MAX, u16::MAX, 0, &mut glyph) != 1
+            || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        {
+            return Err(line!());
+        }
+        let custom = loaded.as_ref().ok_or(line!())?;
+        let mut layout = KeyboardLayout::default();
+        let mut previous = None;
+        let mut found = None;
+        if scan(&layout, 32) != 59 || scan(&layout, u16::MAX) != 53
+            || set(&mut layout, 1, glyph.as_ref(), &mut previous) != -1 || previous.is_some()
+            || set(&mut layout, 1, Some(custom), &mut previous) != 1
+            || query(&layout, 1, &mut found) != 1
+            || found.is_none_or(|found| !core::ptr::eq(custom, found))
+            || query(&layout, 2, &mut found) != -1
+            || scan(&layout, 77) != 10 || scan(&layout, 78) != 11 || scan(&layout, 79) != 20
+            || scan(&layout, 32) != 20
+        {
+            return Err(line!());
+        }
+        let system = previous;
+        if set(&mut layout, 1, None, &mut previous) != 1
+            || query(&layout, 1, &mut found) != 1 || found.is_some() || scan(&layout, 32) != 0
+            || set(&mut layout, 1, system, &mut previous) != 1 || previous.is_some()
+            || scan(&layout, 32) != 59
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd).map_err(|_| line!());
+    let removed = unlink(path).map_err(|_| line!());
+    result.and(closed).and(removed)
 }
 
 #[inline(never)]

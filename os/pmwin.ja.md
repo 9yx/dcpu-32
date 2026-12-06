@@ -36,6 +36,8 @@ EngSetFillColor は色を設定し、単色塗りつぶしに戻します。EngS
 
 WinSyncStartPgm は POSIX 名前空間で指定パスのプログラムを起動し、引数と環境変数を渡して子プロセスの終了を待ちます。起動に成功した場合は、子プロセスの終了ステータスがゼロ以外でも成功を返します。
 
+WinLoadVkeyGlyphXlateTbl は POSIX ファイル記述子を通して OS/2 リソースの仮想キー表またはグリフ表を読み込みます。ネイティブの配列はシステム表を初期選択します。WinSetVkeyGlyphXlateTbl は選択した表を交換し、WinQueryVkeyGlyphXlateTbl は現在の表を返します。WinVkeyToScanID は選択した仮想キー表の基本レイヤーでスキャンコードを検索します。ネイティブの呼び出し側は、選択中の読み込み済みの表を保持します。
+
 グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。

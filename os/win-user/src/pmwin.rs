@@ -27,6 +27,8 @@ mod accelerator;
 pub use accelerator::AccelTable;
 mod text_resource;
 pub use text_resource::{substitute_strings, TextResource};
+mod keyboard;
+pub use keyboard::{KeyboardLayout, KeyboardScanTable, ScanTableKind};
 mod error;
 pub use error::ErrorInfo;
 mod dialog;
@@ -754,6 +756,14 @@ pub struct QueueApi {
     ) -> i32,
     pub engine_set_pointer: extern "C" fn(Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, Option<&dcpu32_gpi::Point>) -> i32,
     pub engine_take_bounds: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Rect) -> i32,
+    pub load_scan_table: extern "C" fn(i32, u16, u16, u16, &mut Option<KeyboardScanTable>) -> i32,
+    pub set_scan_table: for<'a> extern "C" fn(
+        &mut KeyboardLayout<'a>, u16, Option<&'a KeyboardScanTable>, &mut Option<&'a KeyboardScanTable>,
+    ) -> i32,
+    pub query_scan_table: for<'a> extern "C" fn(
+        &KeyboardLayout<'a>, u16, &mut Option<&'a KeyboardScanTable>,
+    ) -> i32,
+    pub scan_id_from_virtual_key: extern "C" fn(&KeyboardLayout<'_>, u16) -> u16,
     pub sync_start_program: extern "C" fn(&SyncProgram<'_>) -> u32,
     pub debug_break: extern "C" fn(),
     pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,

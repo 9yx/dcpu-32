@@ -34,6 +34,8 @@ In the reference build, WinResetHang, WinQuitApp, DebugInput, DebugOutput, Debug
 
 WinSyncStartPgm executes the supplied path through the POSIX namespace, passes the specified argument and environment vectors, and waits for the child to terminate. It returns success after a successful launch even when the child exits with a nonzero status.
 
+WinLoadVkeyGlyphXlateTbl loads a virtual-key or glyph table from an OS/2 resource via its POSIX file descriptor. The native layout starts with system tables. WinSetVkeyGlyphXlateTbl exchanges the selected table, and WinQueryVkeyGlyphXlateTbl returns the selection. WinVkeyToScanID searches the base layer of the selected virtual-key table. Native callers own loaded tables and keep them alive while selected.
+
 The graphics service allocates HWNDs for object windows via `/dev/pmqueue` and associates them with the HMQ. The application registers a private class via WinRegisterClass and reads its description via WinQueryClassInfo. WinCreateWindow creates an object window from the registered class and calls its window procedure with WM_CREATE and WM_ADJUSTWINDOWPOS. WinQueryWindowPos returns the resulting geometry. WinDispatchMsg passes a message from the QMSG to the window procedure and returns its result. WinDestroyWindow notifies the parent and children via WM_DESTROY. The service revokes the HWNDs of the subtree and deletes messages addressed to it.
 
 WinPostMsg directs a message to the window's queue, and with a zero HWND uses the current thread's queue. WinGetMsg and WinPeekMsg select messages of the specified window and its child windows. WinCreateWindow supports private classes without additional class data, object windows, desktop windows and child windows in the same thread.
