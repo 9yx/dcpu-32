@@ -75,6 +75,20 @@ extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32,
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
+        dcpu32_win_user::pmwin::WM_SUBSTITUTESTRING if second == 0 => match first {
+            0 if thread.in_send_message() => c"remote%1".as_ptr() as usize,
+            0 => c"local%1".as_ptr() as usize,
+            1 => c"".as_ptr() as usize,
+            3 if thread.in_send_message() => {
+                static LONG: [u8; 2052] = {
+                    let mut text = [b'R'; 2052];
+                    text[2051] = 0;
+                    text
+                };
+                LONG.as_ptr() as usize
+            }
+            _ => 0,
+        },
         dcpu32_win_user::pmwin::WM_TRANSLATEACCEL if hwnd == ACCEL_TEST_CLIENT.load(Relaxed) && first != 0 => {
             let key = unsafe { &mut *(first as *mut Message) };
             if key.param2 as u16 == u16::from(b'z') && key.param1 & 0x0040 == 0 {
@@ -848,6 +862,9 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(unsafe { query_text(&mut thread, 0, 8, label.as_mut_ptr()) } == 8);
     expect!(&label == b"QQQQQQQ\0!");
 
+    let substitute: SubstituteStrings =
+        unsafe { core::mem::transmute(entry(132, b"WINSUBSTITUTESTRINGS")?) };
+    check_substitute_strings(substitute, &mut thread, hwnd, false)?;
     check_clipboard_data(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_viewer = check_clipboard_viewer(&entry, &mut thread, anchor, hwnd)?;
     let query_clipboard_owner = check_clipboard_owner(&entry, &mut thread, anchor, hwnd)?;
@@ -871,6 +888,10 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let queried = text_length(&mut sender, hwnd) == 42 && text_length(&mut sender, parent) == 0;
         let mut caption = [b'Z'; 4102];
         caption[4101] = 0;
+        let substituted = check_substitute_strings(substitute, &mut sender, hwnd, true).is_ok()
+            && unsafe { substitute(&mut sender, hwnd, c"%3".as_ptr().cast(), 2052, caption.as_mut_ptr()) } == 2051
+            && caption[2051] == 0 && caption[..2051].iter().all(|&byte| byte == b'R');
+        caption[..4101].fill(b'Z');
         let set_text = unsafe { set_text(&mut sender, hwnd, caption.as_ptr()) } == 1;
         caption.fill(b'!');
         let read_text = unsafe { query_text(&mut sender, hwnd, 4102, caption.as_mut_ptr()) } == 4101
@@ -888,7 +909,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
         let toggled = enable(&mut sender, hwnd, 0) == 1 && enabled(&sender, hwnd) == 0
             && enable(&mut sender, hwnd, 1) == 1 && enabled(&sender, hwnd) == 1;
         let posted = post_window(&mut sender, hwnd, 0x481, 8, 9) == 1;
-        dcpu32_user::exit(i32::from(!(unbound && queried && set_text && read_text && read_unhandled && reparented && isolated && toggled && posted)));
+        dcpu32_user::exit(i32::from(!(unbound && queried && substituted && set_text && read_text && read_unhandled && reparented && isolated && toggled && posted)));
     }
     expect!(post_window(&mut thread, 0, 0x481, 6, 7) == 1);
     expect!(get(&mut thread, anchor, Some(&mut message), parent, 0x481, 0x481) == 1);
@@ -1971,6 +1992,32 @@ fn check_accel_tables(
     if closed.is_err() || removed.is_err() { return Err(line!()); }
     let mut output = [0; 16];
     if unsafe { copy(loaded, output.as_mut_ptr(), 16) } != 16 || output != original || destroy(loaded) != 1 {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+type SubstituteStrings = unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, i16, *mut u8) -> i16;
+
+#[inline(never)]
+fn check_substitute_strings(substitute: SubstituteStrings, thread: &mut Thread<'_>, hwnd: u32, remote: bool) -> Result<(), u32> {
+    let source = c"a%0b%1c%2d%%e%qf%".as_ptr().cast();
+    let expected: &[u8] = if remote { b"aremote%1bc%2d%e%qf%\0" } else { b"alocal%1bc%2d%e%qf%\0" };
+    let mut output = [b'!'; 32];
+    let length = unsafe { substitute(thread, hwnd, source, 32, output.as_mut_ptr()) };
+    if length as usize + 1 != expected.len() || &output[..expected.len()] != expected
+        || output[expected.len()..].iter().any(|&byte| byte != b'!')
+    {
+        return Err(line!());
+    }
+    output.fill(b'!');
+    if unsafe { substitute(thread, hwnd, source, 5, output.as_mut_ptr()) } != 4
+        || output[..4] != expected[..4] || output[4..6] != [0, b'!']
+        || unsafe { substitute(thread, hwnd, source, 1, output.as_mut_ptr()) } != 0
+        || output[0] != 0
+        || unsafe { substitute(thread, hwnd, source, 0, output.as_mut_ptr().add(5)) } != 0
+        || output[5] != b'!'
+    {
         return Err(line!());
     }
     Ok(())

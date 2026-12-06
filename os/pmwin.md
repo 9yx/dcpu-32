@@ -68,6 +68,8 @@ WinGetMsg and WinPeekMsg translate hardware keyboard input through WM_TRANSLATEA
 
 WinLoadString and WinLoadMessage read RT_STRING and RT_MESSAGE from an OS/2 NE file through a borrowed POSIX descriptor. They select one of sixteen entries from the resource block, copy at most the buffer capacity minus one byte, and append a null byte. A missing block or zero capacity leaves the buffer intact. Neither call changes the descriptor offset.
 
+WinSubstituteStrings expands %0 through %9 by sending WM_SUBSTITUTESTRING, with the digit as the first parameter. A null result keeps the placeholder, an empty string removes it, and %% produces a single percent sign. The result is truncated to leave room for a null byte. Across message queues, the graphics 9P service copies the replacement bytes from the receiving process.
+
 WinWindowFromID searches among immediate children and, when IDs match, returns the topmost window in the current Z-order. WinBeginEnumWindows preserves the original order of children. A zero HWND selects desktop windows. WinGetNextWindow skips destroyed HWNDs and locks each returned window until WinLockWindow is called with FALSE. After a zero result, the next call restarts the traversal of the same snapshot. The graphics service stores up to 16 snapshots per session. WinEndEnumWindows releases the snapshot. Process termination releases its snapshots and locks.
 
 WinCalcFrameRect sends WM_CALCFRAMERECT to the target window procedure to convert a frame rectangle to a client rectangle or back. Between message queues, the graphics 9P service copies the rectangle into the receiver and returns any edits even when the procedure returns FALSE.

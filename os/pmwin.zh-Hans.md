@@ -70,6 +70,8 @@ WinGetMsg 和 WinPeekMsg 在接收进程中通过 WM_TRANSLATEACCEL 转换硬件
 
 WinLoadString 和 WinLoadMessage 通过借用的 POSIX 文件描述符，从 OS/2 NE 文件读取 RT_STRING 和 RT_MESSAGE。函数从资源块的十六个条目中选择一个，为终止零字节保留一个字节，再复制条目数据。资源块缺失或缓冲区容量为零时，缓冲区保持原样。两个调用都保留文件偏移量。
 
+WinSubstituteStrings 通过发送 WM_SUBSTITUTESTRING 展开 %0 到 %9，数字作为第一个参数。空指针保留占位符，空字符串删除占位符，%% 生成一个百分号。结果会截断并为终止空字节留出空间。跨消息队列时，图形 9P 服务从接收进程复制替换字节。
+
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。

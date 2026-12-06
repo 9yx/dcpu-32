@@ -138,6 +138,7 @@ pub const SHOW_POINTER: u32 = 116;
 pub const SET_POINTER: u32 = 117;
 pub const QUERY_POINTER: u32 = 118;
 pub const QUERY_POINTER_SHAPE: u32 = 119;
+pub const SUBSTITUTE_WINDOW_TEXT: u32 = 120;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;

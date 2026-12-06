@@ -912,14 +912,22 @@ pub(super) unsafe extern "C" fn query_window_text(
     if thread.window_proc(hwnd).is_some() {
         return query_text_params(thread, hwnd, capacity, text, false) as i16;
     }
-    let queue = queue_descriptor(thread);
     let request = wire::window_text_request(
-        wire::QUERY_WINDOW_TEXT, hwnd, queue.map_or(0, |(id, _)| id), u32::from(capacity),
+        wire::QUERY_WINDOW_TEXT, hwnd, queue_descriptor(thread).map_or(0, |(id, _)| id), u32::from(capacity),
     );
-    let Ok(fd) = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC) else { return capacity as i16; };
-    let result = write_record(fd, &request).and_then(|()| super::await_send(thread, queue, fd)).and_then(|result| {
+    unsafe { read_window_text_response(thread, &request, text, usize::from(capacity)) }
+        .unwrap_or(u32::from(capacity)) as i16
+}
+
+// A reply may copy up to capacity bytes into output, which may be uninitialized.
+unsafe fn read_window_text_response(
+    thread: &mut Thread<'_>, request: &[u8], output: *mut u8, capacity: usize,
+) -> Result<u32, u32> {
+    let queue = queue_descriptor(thread);
+    let fd = open(wire::SEND_PATH, O_RDWR | O_CLOEXEC)?;
+    let result = write_record(fd, request).and_then(|()| super::await_send(thread, queue, fd)).and_then(|result| {
         let copied = (result >> 16) as usize;
-        if copied > usize::from(capacity) { return Err(dcpu32_user::EIO); }
+        if copied > capacity { return Err(dcpu32_user::EIO); }
         let mut buffer = text_buffer(copied)?;
         for (index, chunk) in buffer.chunks_mut(wire::TEXT_CHUNK_BYTES).enumerate() {
             let offset = (index * wire::TEXT_CHUNK_BYTES) as u32;
@@ -927,20 +935,29 @@ pub(super) unsafe extern "C" fn query_window_text(
             read_text_chunk(fd, &request, chunk)?;
         }
         if copied != 0 {
-            unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), text, copied); }
+            unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), output, copied); }
         }
-        Ok(result as i16)
+        Ok(result)
     });
     let _ = close(fd);
-    result.unwrap_or(capacity as i16)
+    result
 }
 
-pub(super) fn receive_query_text(thread: &mut Thread<'_>, hwnd: u32, fd: i32, token: u32, capacity: u32) -> u32 {
+pub(super) fn receive_query_text(
+    thread: &mut Thread<'_>, hwnd: u32, fd: i32, token: u32, capacity: u32, substitution: u32,
+) -> u32 {
     let Ok(capacity) = u16::try_from(capacity) else { return 0; };
     let limit = usize::from(capacity);
     let Ok(mut buffer) = text_buffer(limit.max(1)) else { return u32::from(capacity); };
-    let text = if capacity == 0 { core::ptr::null_mut() } else { buffer.as_mut_ptr() };
-    let count = query_text_params(thread, hwnd, capacity, text, true);
+    let count = if let Some(digit) = substitution.checked_sub(1) {
+        use dcpu32_win_user::pmwin::WM_SUBSTITUTESTRING;
+        let result = thread.dispatch_sent(hwnd, WM_SUBSTITUTESTRING, digit as usize, 0);
+        let Some(count) = (unsafe { text_resource::copy_replacement(result, &mut buffer) }) else { return 0; };
+        count as u16
+    } else {
+        let text = if capacity == 0 { core::ptr::null_mut() } else { buffer.as_mut_ptr() };
+        query_text_params(thread, hwnd, capacity, text, true)
+    };
     if limit == 0 || count == capacity && buffer.iter().all(|&byte| byte == 0) {
         return u32::from(count);
     }

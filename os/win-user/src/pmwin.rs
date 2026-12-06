@@ -19,7 +19,7 @@ pub use pointer::*;
 mod accelerator;
 pub use accelerator::AccelTable;
 mod text_resource;
-pub use text_resource::TextResource;
+pub use text_resource::{substitute_strings, TextResource};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -33,6 +33,7 @@ pub const WM_PAINT: u32 = 0x0023;
 pub const WM_COMMAND: u32 = 0x0020;
 pub const WM_SYSCOMMAND: u32 = 0x0021;
 pub const WM_HELP: u32 = 0x0022;
+pub const WM_SUBSTITUTESTRING: u32 = 0x003c;
 pub const WM_SETACCELTABLE: u32 = 0x0049;
 pub const WM_QUERYACCELTABLE: u32 = 0x004a;
 pub const WM_TRANSLATEACCEL: u32 = 0x004b;
@@ -496,4 +497,5 @@ pub struct QueueApi {
     pub query_accel_table: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
     pub load_string: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
     pub load_message: unsafe extern "C" fn(&Thread<'_>, u32, i32, u16, i16, *mut u8) -> i16,
+    pub substitute_strings: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, i16, *mut u8) -> i16,
 }

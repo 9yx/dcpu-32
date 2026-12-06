@@ -1187,3 +1187,13 @@ pub unsafe extern "C" fn WINQUERYWINDOWTEXT(thread: &mut Thread<'_>, hwnd: u32, 
 pub extern "C" fn WINSUBCLASSWINDOW(hwnd: u32, proc: Option<WindowProc>) -> Option<WindowProc> {
     unsafe { (DCPU32_PMWIN_QUEUE.subclass_window)(hwnd, proc) }
 }
+
+/// # Safety
+/// Source must be null-terminated and disjoint from the writable output buffer.
+#[link_section = ".text.os2.132"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSUBSTITUTESTRINGS(
+    thread: &mut Thread<'_>, hwnd: u32, source: *const u8, capacity: i16, output: *mut u8,
+) -> i16 {
+    unsafe { (DCPU32_PMWIN_QUEUE.substitute_strings)(thread, hwnd, source, capacity, output) }
+}

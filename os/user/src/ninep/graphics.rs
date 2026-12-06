@@ -2685,7 +2685,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         Ok(())
     }
 
-    fn query_pm_window_text(&mut self, slot: u8, source: u32, window: u32, capacity: u32) -> Result<(), u32> {
+    fn query_pm_window_text(&mut self, slot: u8, source: u32, window: u32, capacity: u32, substitution: i32) -> Result<(), u32> {
         let (process, target) = self.resolve_pm_target(slot, source, window)?;
         let length = usize::from(u16::try_from(capacity).map_err(|_| EINVAL)?);
         if length > i16::MAX as usize { return Err(EINVAL); }
@@ -2696,7 +2696,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             source, window, length, received: 0, query: true, chunk_reply: None, ram,
         };
         self.calls.initiate_pm(slot, source, target, SessionMessage {
-            process, window, id: pm_queue::PM_QUERY_WINDOW_TEXT, wparam: capacity, lparam: 0,
+            process, window, id: pm_queue::PM_QUERY_WINDOW_TEXT, wparam: capacity, lparam: substitution,
         })?;
         self.pm_text_transfers[usize::from(slot)] = Some(transfer);
         Ok(())
@@ -4356,8 +4356,16 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             if operation == &pm_queue::SET_WINDOW_TEXT.to_le_bytes() {
                                 self.set_pm_window_text(slot, source, window, length)?;
                             } else {
-                                self.query_pm_window_text(slot, source, window, length)?;
+                                self.query_pm_window_text(slot, source, window, length, 0)?;
                             }
+                            return Ok(request.len());
+                        }
+                        pm_queue::SUBSTITUTE_WINDOW_TEXT if offset == 0 => {
+                            let fields = u32::from_le_bytes(*length);
+                            let digit = fields >> 16;
+                            if digit > 9 || fields & 0xffff == 0 { return Err(EINVAL); }
+                            self.query_pm_window_text(slot, u32::from_le_bytes(*source), u32::from_le_bytes(*window),
+                                fields & 0xffff, digit as i32 + 1)?;
                             return Ok(request.len());
                         }
                         pm_queue::TAKE_WINDOW_TEXT_CHUNK if *source == [0; 4] => {
