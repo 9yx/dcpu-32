@@ -3,24 +3,21 @@ use core::{ffi::CStr, ptr, slice};
 use dcpu32_win_user::{pmwin::{
     dialog_point, ClassInfo, CreateWindow, DialogClass, DialogItem, DialogTemplate, FrameCreateData,
     Thread, WindowParams, WindowProc, DESKTOP_WINDOW, DID_CANCEL, DID_ERROR, FID_SYSMENU, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP,
-    QW_OWNER, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
+    QW_OWNER, WINDOW_CAPACITY, WM_COMMAND, WM_INITDLG, WM_PAINT, WM_QUERYWINDOWPARAMS,
     WM_QUIT, WM_SETWINDOWPARAMS, WM_SUBSTITUTESTRING,
 }, Point};
 
 use super::{
     call_local_window, create_window, destroy_window, dispatch_message, enable_window, frame,
-    is_window_enabled, query_focus, query_window, query_window_ushort, read_resource_module,
+    is_window_enabled, query_focus, query_window, read_resource_module,
     register_dialog, set_focus, show_window, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
     WS_VISIBLE,
 };
 
 const WS_TABSTOP: u32 = 0x0001_0000;
-const QWS_ID: i16 = -1;
-const WM_BUTTON1UP: u32 = 0x0072;
 
 pub(super) const STATIC_CLASS: ClassInfo = ClassInfo { proc: Some(static_proc), style: 0, window_data: 0 };
-pub(super) const BUTTON_CLASS: ClassInfo = ClassInfo { proc: Some(button_proc), style: 0, window_data: 0 };
 
 pub(super) struct DialogState {
     active: bool,
@@ -271,7 +268,7 @@ fn item_text(thread: &mut Thread<'_>, dialog: u32, source: &[u8]) -> Option<dcpu
     Some(output)
 }
 
-extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(super) extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
         WM_CREATE => {
             let Some(create) = (unsafe { (second as *const CreateWindow).as_ref() }) else { return 1; };
@@ -285,17 +282,5 @@ extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             usize::from(frame::control_text_params(thread, hwnd, message, params).unwrap_or(false))
         }
         _ => super::def_window_proc(thread, hwnd, message, first, second),
-    }
-}
-
-pub(super) extern "C" fn button_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    let space_release = message == WM_CHAR && first & 0x0040 != 0 && second as u16 == u16::from(b' ');
-    if (message == WM_BUTTON1UP || space_release) && is_window_enabled(thread, hwnd) != 0 {
-        let owner = query_window(thread, hwnd, QW_OWNER, 0);
-        let id = query_window_ushort(thread, hwnd, QWS_ID);
-        let source = 1 | (u32::from(message == WM_BUTTON1UP) << 16);
-        super::super::post_window(thread, owner, WM_COMMAND as u16, u32::from(id), source) as usize
-    } else {
-        static_proc(thread, hwnd, message, first, second)
     }
 }

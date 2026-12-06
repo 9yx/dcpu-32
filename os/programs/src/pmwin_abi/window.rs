@@ -22,6 +22,7 @@ pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
+pub(super) mod button;
 pub(super) mod help;
 pub(super) mod message_box;
 pub(super) mod menu;
@@ -75,6 +76,7 @@ struct WindowProcedure {
     title: Option<dcpu32_user::allocator::Buffer<u8>>,
     accelerator: u32,
     dialog: Option<dialog::DialogState>,
+    button: Option<button::State>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -193,6 +195,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
         let Some(slot) = table.procedures.iter_mut().find(|entry| entry.is_none()) else { return false; };
         *slot = Some(WindowProcedure {
             hwnd, queue_fd, proc, title: None, accelerator: 0, dialog: None,
+            button: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
@@ -857,7 +860,7 @@ fn private_class(name: &[u8]) -> Option<ClassInfo> {
 fn window_class(name: &[u8]) -> Option<ClassInfo> {
     match name {
         b"#1" => return Some(frame::CLASS),
-        b"#3" => return Some(dialog::BUTTON_CLASS),
+        b"#3" => return Some(button::CLASS),
         b"#4" => return Some(menu::CLASS),
         b"#5" => return Some(dialog::STATIC_CLASS),
         _ => (),

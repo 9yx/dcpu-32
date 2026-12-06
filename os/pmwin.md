@@ -114,6 +114,8 @@ WinMessageBox creates a standard modal message box and returns the selected MBID
 
 HK_HELP runs the current queue’s help callbacks newest first and stops at the first nonzero result. The callbacks receive the help mode, topic, subtopic and a rectangle in desktop coordinates. F1 uses the default help accelerator after application tables. The window, frame, menu and message-box procedures supply their own context for WM_HELP. WinCallHelpHook invokes the same queue chain directly, using the supplied coordinates or a null rectangle.
 
+The standard button procedure (WinButtonWndProc) handles BM_CLICK, check and highlight state, the default flag and radio-group selection. Push buttons post commands, system commands or help to their owner. Checkbox and radio buttons deliver WM_CONTROL synchronously. Message boxes use the same procedure.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

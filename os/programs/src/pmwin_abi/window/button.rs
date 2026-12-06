@@ -1,0 +1,239 @@
+use dcpu32_win_user::pmwin::{ClassInfo, Paint, RectL, Thread, DT_CENTER, DT_MNEMONIC, DT_VCENTER,
+    HWND_DESKTOP, QW_NEXT, QW_OWNER, QW_PARENT, WINDOW_CAPACITY, WM_CHAR, WM_COMMAND, WM_CREATE,
+    WM_ENABLE, WM_HELP, WM_PAINT, WM_SYSCOMMAND};
+
+use super::{dialog, enum_dialog_item, invalidate_rect, is_window_enabled, query_capture, query_window,
+    query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus,
+    set_window_ulong, with_title, WINDOWS};
+
+const BM_CLICK: u32 = 0x0120;
+const BM_QUERYCHECKINDEX: u32 = 0x0121;
+const BM_QUERYHILITE: u32 = 0x0122;
+const BM_SETHILITE: u32 = 0x0123;
+const BM_QUERYCHECK: u32 = 0x0124;
+const BM_SETCHECK: u32 = 0x0125;
+const BM_SETDEFAULT: u32 = 0x0126;
+const WM_CONTROL: u16 = 0x0030;
+const WM_QUERYDLGCODE: u32 = 0x003a;
+const WM_BUTTON1DOWN: u32 = 0x0071;
+const WM_BUTTON1UP: u32 = 0x0072;
+const WM_BUTTON1DBLCLK: u32 = 0x0073;
+pub(super) const BS_HELP: u32 = 0x0100;
+const BS_SYSCOMMAND: u32 = 0x0200;
+pub(super) const BS_DEFAULT: u32 = 0x0400;
+const BS_NOPOINTERFOCUS: u32 = 0x0800;
+const BS_NOBORDER: u32 = 0x1000;
+const PUSH: u32 = 0;
+const CHECK: u32 = 1;
+const AUTO_CHECK: u32 = 2;
+const RADIO: u32 = 3;
+const AUTO_RADIO: u32 = 4;
+const THREE_STATE: u32 = 5;
+const AUTO_THREE_STATE: u32 = 6;
+const USER: u32 = 7;
+
+pub(super) const CLASS: ClassInfo = ClassInfo { proc: Some(procedure), style: 0, window_data: 0 };
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct State {
+    check: u16,
+    highlighted: bool,
+}
+
+fn state<T>(hwnd: u32, action: impl FnOnce(&mut Option<State>) -> T) -> Option<T> {
+    WINDOWS.with_table(|table| {
+        let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
+        Some(action(&mut entry.button))
+    }).flatten()
+}
+
+fn style(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    query_window_ulong(thread, hwnd, -2)
+}
+
+fn primary(style: u32) -> u32 { style & 0x0f }
+
+fn set_check(thread: &Thread<'_>, hwnd: u32, value: u16) -> usize {
+    let previous = state(hwnd, |record| record.as_mut().map(|state| core::mem::replace(&mut state.check, value))).flatten();
+    if previous.is_some_and(|previous| previous != value) {
+        invalidate_rect(thread, hwnd, None, 0);
+    }
+    usize::from(previous.unwrap_or_default())
+}
+
+fn set_hilite(thread: &Thread<'_>, hwnd: u32, highlighted: bool) -> usize {
+    let previous = state(hwnd, |record| record.as_mut().map(|state| {
+        core::mem::replace(&mut state.highlighted, highlighted)
+    })).flatten();
+    if previous.is_some_and(|previous| previous != highlighted) {
+        invalidate_rect(thread, hwnd, None, 0);
+    }
+    usize::from(previous.unwrap_or_default())
+}
+
+fn radio_group<'a, 'b>(thread: &'a Thread<'b>, hwnd: u32) -> impl Iterator<Item = u32> + use<'a, 'b> {
+    let parent = query_window(thread, hwnd, QW_PARENT, 0);
+    let mut next = enum_dialog_item(thread, parent, hwnd, 4, 0);
+    let last = enum_dialog_item(thread, parent, hwnd, 5, 0);
+    core::iter::from_fn(move || {
+        if next == 0 { return None; }
+        let window = next;
+        next = if window == last { 0 } else { query_window(thread, window, QW_NEXT, 0) };
+        Some(window)
+    }).take(WINDOW_CAPACITY).filter(move |&window| {
+        state(window, |record| record.is_some()) == Some(true)
+            && matches!(primary(style(thread, window)), RADIO | AUTO_RADIO)
+    })
+}
+
+fn activate(thread: &mut Thread<'_>, hwnd: u32, style: u32, mouse: bool, double: bool) {
+    if is_window_enabled(thread, hwnd) == 0 { return; }
+    let kind = primary(style);
+    match kind {
+        AUTO_CHECK | AUTO_THREE_STATE => {
+            let check = state(hwnd, |record| record.unwrap_or_default().check).unwrap_or_default();
+            set_check(thread, hwnd, (check + 1) % if kind == AUTO_CHECK { 2 } else { 3 });
+        }
+        AUTO_RADIO => {
+            for window in radio_group(thread, hwnd) {
+                set_check(thread, window, u16::from(window == hwnd));
+            }
+        }
+        _ => {}
+    }
+    let owner = query_window(thread, hwnd, QW_OWNER, 0);
+    if owner == 0 { return; }
+    let id = u32::from(query_window_ushort(thread, hwnd, -1));
+    let message = if style & BS_HELP != 0 { WM_HELP }
+        else if style & BS_SYSCOMMAND != 0 && kind == PUSH { WM_SYSCOMMAND }
+        else if kind == PUSH { WM_COMMAND } else { 0 };
+    if message != 0 {
+        let source = 1 | (u32::from(mouse) << 16);
+        super::super::post_window(thread, owner, message as u16, id, source);
+    } else {
+        let notification = if double { 2 } else { 1 };
+        super::super::send_window(thread, owner, WM_CONTROL, (id | (notification << 16)) as usize, hwnd as usize);
+    }
+}
+
+pub(in crate::pmwin_abi) extern "C" fn procedure(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    match message {
+        WM_CREATE => {
+            state(hwnd, |record| *record = Some(State::default()));
+            dialog::static_proc(thread, hwnd, message, first, second)
+        }
+        BM_CLICK => { activate(thread, hwnd, style(thread, hwnd), false, false); 0 }
+        BM_QUERYCHECKINDEX => {
+            if !matches!(primary(style(thread, hwnd)), RADIO | AUTO_RADIO) { return u32::MAX as usize; }
+            radio_group(thread, hwnd).position(|window| {
+                state(window, |record| record.is_some_and(|state| state.check != 0)) == Some(true)
+            }).unwrap_or(u32::MAX as usize)
+        }
+        BM_QUERYHILITE => state(hwnd, |record| usize::from(record.unwrap_or_default().highlighted)).unwrap_or_default(),
+        BM_SETHILITE => set_hilite(thread, hwnd, first as u16 != 0),
+        BM_QUERYCHECK => state(hwnd, |record| usize::from(record.unwrap_or_default().check)).unwrap_or_default(),
+        BM_SETCHECK => {
+            let limit = match primary(style(thread, hwnd)) {
+                CHECK..=AUTO_RADIO => 1,
+                THREE_STATE | AUTO_THREE_STATE => 2,
+                _ => 0,
+            };
+            let value = first as u16;
+            if limit != 0 && value <= limit { set_check(thread, hwnd, value) }
+            else { state(hwnd, |record| usize::from(record.unwrap_or_default().check)).unwrap_or_default() }
+        }
+        BM_SETDEFAULT => {
+            let style = style(thread, hwnd);
+            if matches!(primary(style), PUSH | USER) {
+                let value = (style & !BS_DEFAULT) | if first as u16 != 0 { BS_DEFAULT } else { 0 };
+                if value != style {
+                    set_window_ulong(thread, hwnd, -2, value);
+                    invalidate_rect(thread, hwnd, None, 0);
+                }
+            }
+            1
+        }
+        WM_QUERYDLGCODE => {
+            let style = style(thread, hwnd);
+            2 | match primary(style) {
+                RADIO | AUTO_RADIO => 0x0004,
+                CHECK | AUTO_CHECK | THREE_STATE | AUTO_THREE_STATE => 0x0040,
+                _ if style & BS_DEFAULT != 0 => 0x0010,
+                _ => 0x0020,
+            }
+        }
+        WM_BUTTON1DOWN => {
+            if is_window_enabled(thread, hwnd) != 0 {
+                let flags = style(thread, hwnd);
+                if flags & BS_NOPOINTERFOCUS == 0 { set_focus(thread, HWND_DESKTOP, hwnd); }
+                if thread.window_proc(hwnd).is_some() {
+                    set_capture(thread, HWND_DESKTOP, hwnd);
+                    set_hilite(thread, hwnd, true);
+                }
+            }
+            0
+        }
+        WM_BUTTON1UP | WM_BUTTON1DBLCLK => {
+            let held = query_capture(thread, HWND_DESKTOP, 0) == hwnd;
+            if held { set_capture(thread, HWND_DESKTOP, 0); }
+            set_hilite(thread, hwnd, false);
+            let inside = thread.window_position(hwnd).is_some_and(|pos| {
+                let x = i32::from(first as i16);
+                let y = i32::from((first >> 16) as i16);
+                x >= 0 && y >= 0 && x < pos.width && y < pos.height
+            });
+            if !held || inside {
+                activate(thread, hwnd, style(thread, hwnd), true, message == WM_BUTTON1DBLCLK);
+            }
+            0
+        }
+        WM_CHAR if second as u16 == u16::from(b' ') && is_window_enabled(thread, hwnd) != 0 => {
+            let release = first & 0x0040 != 0;
+            set_hilite(thread, hwnd, !release);
+            if release { activate(thread, hwnd, style(thread, hwnd), false, false); }
+            0
+        }
+        WM_ENABLE => { invalidate_rect(thread, hwnd, None, 0); 0 }
+        WM_PAINT => paint_button(thread, hwnd),
+        _ => dialog::static_proc(thread, hwnd, message, first, second),
+    }
+}
+
+fn paint_button(thread: &Thread<'_>, hwnd: u32) -> usize {
+    use super::alloc::boxed::Box;
+
+    let style = style(thread, hwnd);
+    let button = state(hwnd, |record| record.unwrap_or_default()).unwrap_or_default();
+    let mut storage = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
+    let mut paint = Paint::cached(&mut storage);
+    let mut bounds = RectL::EMPTY;
+    if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0
+        || super::begin_paint(thread, hwnd, &mut paint, None) == 0 { return 0; }
+    if let Some(ps) = paint.try_presentation_space() {
+        super::super::fill_rect(Some(ps), Some(&bounds), -14);
+        if matches!(primary(style), CHECK..=AUTO_THREE_STATE) {
+            let side = bounds.top.min(14);
+            let bottom = (bounds.top - side) / 2;
+            let mark = RectL::new(0, bottom, side, bottom + side);
+            super::super::draw_border(thread, Some(ps), Some(&mark), 1, 1, -1, -14, 0);
+            if button.check != 0 && side > 4 {
+                let selected = RectL::new(3, bottom + 3, side - 3, if button.check == 1 { bottom + side - 3 } else { bottom + side / 2 });
+                super::super::fill_rect(Some(ps), Some(&selected), -1);
+            }
+            bounds.left = side + 4;
+        } else if style & BS_NOBORDER == 0 {
+            let edge = if style & BS_DEFAULT != 0 { 2 } else { 1 };
+            super::super::draw_border(thread, Some(ps), Some(&bounds), edge, edge, -1, -14, 0);
+        }
+        let flags = DT_VCENTER | DT_MNEMONIC | if bounds.left == 0 { DT_CENTER } else { 0 };
+        with_title(hwnd, |text| unsafe {
+            super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
+                Some(&mut bounds), -1, -14, flags)
+        });
+        if button.highlighted { super::super::invert_rect(Some(ps), Some(&bounds)); }
+    }
+    super::end_paint(thread, &mut paint);
+    0
+}

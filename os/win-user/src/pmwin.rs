@@ -644,4 +644,5 @@ pub struct QueueApi {
     pub call_msg_filter: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32) -> u32,
     pub message_box: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, *const u8, *const u8, u32, u32) -> u32,
     pub call_help_hook: extern "C" fn(&mut Thread<'_>, i32, u32, u32, Option<&mut RectL>) -> u32,
+    pub button_proc: WindowProc,
 }

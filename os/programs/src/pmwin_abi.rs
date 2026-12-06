@@ -189,6 +189,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     call_msg_filter: hooks::call_msg_filter,
     message_box: window::message_box::show,
     call_help_hook: window::help::call_registered,
+    button_proc: window::button::procedure,
 };
 
 fn device_rect(rect: RectL) -> Rect {

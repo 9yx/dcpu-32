@@ -3,7 +3,7 @@ use core::{ffi::CStr, ptr};
 use dcpu32_user::{allocator::Buffer, ninep::{HGC_HEIGHT, HGC_WIDTH}};
 use dcpu32_win_user::{pmwin::{
     ClassInfo, CreateWindow, FrameCreateData, Paint, RectL, Thread, TrackInfo, WindowPos, DID_ERROR,
-    DP_NORMAL, DT_CENTER, DT_MNEMONIC, DT_VCENTER, DT_WORDBREAK, FID_SYSMENU, HWND_DESKTOP, HWND_TOP,
+    DP_NORMAL, DT_WORDBREAK, FID_SYSMENU, HWND_DESKTOP, HWND_TOP,
     HLPM_WINDOW, QW_OWNER, QW_PARENT, SWP_MOVE, TF_ALLINBOUNDARY, TF_MOVE, WM_CHAR, WM_COMMAND, WM_HELP, WM_PAINT,
     WM_SYSCOMMAND,
 }, Point};
@@ -121,20 +121,23 @@ fn create_box(
         return rollback(thread);
     }
     let class = ClassInfo { proc: Some(button_proc), style: 0, window_data: 0 };
+    let default = ((style >> 8) & 3) as usize;
+    let default = if default < count { default } else { 0 };
     let mut handles = [(0, 0); 4];
     for (index, id) in buttons.iter().copied().chain(help).enumerate() {
         let button = CreateWindow {
             presentation: ptr::null(), control: ptr::null(), id: u32::from(id), behind: HWND_TOP,
             owner: frame, parent: frame, x: (width - row) / 2 + index as i32 * (BUTTON_WIDTH + BUTTON_GAP),
-            y: 12, height: 24, width: BUTTON_WIDTH, style: WS_VISIBLE | 0x0001_0000,
+            y: 12, height: 24, width: BUTTON_WIDTH, style: WS_VISIBLE | 0x0001_0000
+                | if index == default { super::button::BS_DEFAULT } else { 0 }
+                | if id == MBID_HELP { super::button::BS_HELP } else { 0 },
             text: LABELS[usize::from(id - 1)].as_ptr().cast(), class: ptr::null(),
         };
         let hwnd = super::create_named_window(thread, queue, &button, b"#3", class);
         if hwnd == 0 { return rollback(thread); }
         handles[index] = (id, hwnd);
     }
-    let default = ((style >> 8) & 3) as usize;
-    let focus = handles[if default < count { default } else { 0 }].1;
+    let focus = handles[default].1;
     if with_dialog(frame, |state| {
         state.initial_focus = focus;
         state.message_box = Some(State { text: body, buttons: handles, icon, help_id: id, moveable });
@@ -185,6 +188,7 @@ extern "C" fn box_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usiz
     match msg {
         WM_PAINT => paint_box(thread, hwnd),
         WM_COMMAND => choose(thread, hwnd, first as u16),
+        WM_HELP if first as u16 == MBID_HELP && second as u16 == 1 => choose(thread, hwnd, MBID_HELP),
         WM_HELP => request_context_help(thread, hwnd),
         WM_CLOSE => close_box(thread, hwnd),
         WM_SYSCOMMAND if first as u16 == SC_CLOSE => close_box(thread, hwnd),
@@ -272,29 +276,7 @@ extern "C" fn button_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: u
         let owner = super::query_window(thread, hwnd, QW_OWNER, 0);
         if handle_key(thread, owner, first, second) != 0 { return 1; }
     }
-    if msg == WM_PAINT {
-        paint_button(thread, hwnd);
-        0
-    } else {
-        dialog::button_proc(thread, hwnd, msg, first, second)
-    }
-}
-
-fn paint_button(thread: &Thread<'_>, hwnd: u32) {
-    let mut storage = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
-    let mut paint = Paint::cached(&mut storage);
-    let mut rect = RectL::EMPTY;
-    if super::query_window_rect(thread, hwnd, Some(&mut rect)) == 0
-        || super::begin_paint(thread, hwnd, &mut paint, None) == 0 { return; }
-    if let Some(ps) = paint.try_presentation_space() {
-        super::super::fill_rect(Some(ps), Some(&rect), -14);
-        super::super::draw_border(thread, Some(ps), Some(&rect), 1, 1, -1, -14, 0);
-        super::with_title(hwnd, |text| {
-            unsafe { super::super::draw_text::draw_text(thread, Some(ps), text.len() as i32, text.as_ptr(),
-                Some(&mut rect), -1, -14, DT_CENTER | DT_VCENTER | DT_MNEMONIC) };
-        });
-    }
-    super::end_paint(thread, &mut paint);
+    super::button::procedure(thread, hwnd, msg, first, second)
 }
 
 fn paint_box(thread: &Thread<'_>, hwnd: u32) -> usize {

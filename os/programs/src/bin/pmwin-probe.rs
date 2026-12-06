@@ -24,6 +24,8 @@ type InSend = extern "C" fn(&Thread<'_>, u32) -> u32;
 type SendWindow = extern "C" fn(&mut Thread<'_>, u32, u16, usize, usize) -> usize;
 type DestroyQueue = extern "C" fn(&mut Thread<'_>, u32) -> u32;
 static TRACE: AtomicU32 = AtomicU32::new(0);
+static BUTTON_NOTICE: AtomicU32 = AtomicU32::new(0);
+static BUTTON_SOURCE: AtomicU32 = AtomicU32::new(0);
 static REJECTED_WINDOW: AtomicU32 = AtomicU32::new(0);
 static ACCEL_TEST_CLIENT: AtomicU32 = AtomicU32::new(0);
 static ACCEL_COMMAND: AtomicU32 = AtomicU32::new(0);
@@ -77,6 +79,11 @@ extern "C" fn replacement_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32,
 extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let record = |event| TRACE.store((TRACE.load(Relaxed) << 4) | event, Relaxed);
     match message {
+        0x0030 if matches!(first as u16, 0x530..=0x532) => {
+            BUTTON_NOTICE.store(first as u32, Relaxed);
+            BUTTON_SOURCE.store(second as u32, Relaxed);
+            0
+        }
         dcpu32_win_user::pmwin::WM_SUBSTITUTESTRING if second == 0 => match first {
             0 if thread.in_send_message() => c"remote%1".as_ptr() as usize,
             0 => c"local%1".as_ptr() as usize,
@@ -1156,6 +1163,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_dialog_construction(&entry, test, &mut thread, hab)?;
     check_message_box(&entry, test, &mut thread, hab)?;
+    check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
@@ -1265,6 +1273,65 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_buttons(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest,
+    thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{HWND_BOTTOM, WM_COMMAND, WM_HELP, WM_SYSCOMMAND};
+
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(182, b"WINBUTTONWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let owner = api.new_object(thread);
+    if owner == 0 { return Err(line!()); }
+    let create = |thread: &mut Thread<'_>, id, style| unsafe {
+        (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id, behind: HWND_BOTTOM,
+            owner, height: 20, width: 52, y: 1, x: (id as i32 & 3) * 55,
+            style, text: c"~Test".as_ptr().cast(), class: 0xffff_0003usize as *const u8, parent: owner,
+        })
+    };
+    let normal = create(thread, 40, 0);
+    let help = create(thread, 41, 0x0300);
+    let system = create(thread, 42, 0x0200);
+    let check = create(thread, 0x530, 2);
+    let radio = create(thread, 0x531, 0x0001_0004);
+    let second_radio = create(thread, 0x532, 4);
+    if [normal, help, system, check, radio, second_radio].contains(&0) { return Err(line!()); }
+    let mut message = Message::default();
+    for (window, id, notification) in [(normal, 40, WM_COMMAND), (help, 41, WM_HELP), (system, 42, WM_SYSCOMMAND)] {
+        if standard(thread, window, 0x120, 0, 0) != 0
+            || (api.peek)(thread, hab, Some(&mut message), owner, notification as u16, notification as u16, PM_REMOVE) != 1
+            || (message.id, message.param1, message.param2) != (notification, id, 1)
+        {
+            return Err(line!());
+        }
+    }
+    if enable(thread, normal, 0) != 1 || send(thread, normal, 0x120, 1, 0) != 0
+        || (api.peek)(thread, hab, Some(&mut message), owner, WM_COMMAND as u16, WM_COMMAND as u16, PM_REMOVE) != 0
+        || send(thread, normal, 0x126, 1, 0) != 1 || send(thread, normal, 0x3a, 0, 0) != 0x12
+        || send(thread, normal, 0x123, 1, 0) != 0 || send(thread, normal, 0x122, 0, 0) != 1
+    {
+        return Err(line!());
+    }
+    BUTTON_NOTICE.store(0, Relaxed);
+    BUTTON_SOURCE.store(0, Relaxed);
+    if send(thread, check, 0x120, 1, 0) != 0 || send(thread, check, 0x124, 0, 0) != 1
+        || BUTTON_NOTICE.load(Relaxed) != 0x10530 || BUTTON_SOURCE.load(Relaxed) != check
+        || send(thread, check, 0x125, 0, 0) != 1 || send(thread, check, 0x124, 0, 0) != 0
+        || send(thread, radio, 0x125, 1, 0) != 0 || send(thread, second_radio, 0x121, 0, 0) != 0
+        || send(thread, second_radio, 0x120, 1, 0) != 0 || send(thread, radio, 0x124, 0, 0) != 0
+        || send(thread, radio, 0x121, 0, 0) != 1
+        || BUTTON_NOTICE.load(Relaxed) != 0x10532 || BUTTON_SOURCE.load(Relaxed) != second_radio
+        || destroy(thread, owner) != 1
+    {
         return Err(line!());
     }
     Ok(())
@@ -2776,7 +2843,7 @@ fn check_dialog_construction(
     }
     template[26..30].copy_from_slice(&0x8000_0000_u32.to_le_bytes());
     template[56..60].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
-    template[86..90].copy_from_slice(&0x8001_0001_u32.to_le_bytes());
+    template[86..90].copy_from_slice(&0x8001_0000_u32.to_le_bytes());
     template[104..108].copy_from_slice(b"[%0]");
     template[109..111].copy_from_slice(b"OK");
 

@@ -1375,3 +1375,11 @@ pub extern "C" fn WINCALLHELPHOOK(
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.call_help_hook)(thread, mode, topic, subtopic, position) }
 }
+
+#[link_section = ".text.os2.182"]
+#[no_mangle]
+pub extern "C" fn WINBUTTONWNDPROC(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.button_proc)(thread, hwnd, message, first, second) }
+}
