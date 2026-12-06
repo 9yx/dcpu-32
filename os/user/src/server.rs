@@ -1929,9 +1929,17 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             if self.pending_io & (1 << slot) == 0 {
                 continue;
             }
-            if self.transfers[slot].file_wait.is_some() {
+            if let Some(wait) = self.transfers[slot].file_wait {
                 let task = &self.transfers[slot];
                 let (caller, pid) = (task.endpoint, task.process);
+                if !wait.ready(&mut self.files, &mut self.network) || !(self.deferred_cpu_client)(caller) {
+                    let deadline = &mut self.transfers[slot].stream_deadline;
+                    if let Some(at) = deadline.filter(|_| deadline_event) {
+                        *deadline = (*now.get_or_insert_with(self.poll_clock)).ok()
+                            .map(|time| if time >= at { time.saturating_add(INTERNET_POLL_US) } else { at });
+                    }
+                    continue;
+                }
                 self.activate_fds(caller, pid);
                 let reply = self.dispatch_request(caller, pid, [FILE_TRANSFER,0,0,32], |_| {}, |_| Ok(None));
                 self.restore_fds();
@@ -1942,6 +1950,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     self.finish_file_releases();
                     return Some((caller, reply));
                 }
+                (self.deferred_cpu_client)(0);
                 continue;
             }
             let transfer = &mut self.transfers[slot];

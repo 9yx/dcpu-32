@@ -9,8 +9,9 @@ fn main() {}
 mod guest {
     use core::{ffi::{c_int, c_void}, net::{Ipv4Addr, SocketAddrV4}, sync::atomic::{AtomicBool, Ordering}};
     use dcpu32_user::{
-        close, dup, read, write, EAGAIN, EINVAL, ENOTCONN, EOPNOTSUPP, EPIPE,
+        close, dup, pipe, read, write, EAGAIN, EINVAL, ENOTCONN, EOPNOTSUPP, EPIPE,
         ffi::{recvmsg as c_recvmsg, sendmsg as c_sendmsg, MsgHdr},
+        linux_file::{splice, SPLICE_F_NONBLOCK},
         poll::{poll, PollFd, POLLHUP, POLLIN, POLLOUT},
         select::{select, FdSet, Timeval},
         signal::{sigaction, SigAction, SIGPIPE},
@@ -156,8 +157,14 @@ mod guest {
         assert_eq!(&scalar[..count], b"scalar send and recv");
         assert_eq!(send(stream, &scalar[..count], MSG_NOSIGNAL), Ok(count));
         message_io(stream, alias);
-        assert_eq!(read(stream, &mut marker), Ok(1));
+        let (reader, writer) = pipe().unwrap();
+        assert_eq!(splice(stream, None, writer, None, 1, SPLICE_F_NONBLOCK), Err(EAGAIN));
+        write(1, b"POSIX TCP splice ready\n").unwrap();
+        assert_eq!(splice(stream, None, writer, None, 1, 0), Ok(1));
+        assert_eq!(read(reader, &mut marker[..1]), Ok(1));
         assert_eq!(marker[0], b'!');
+        close(reader).unwrap();
+        close(writer).unwrap();
         assert_eq!(unsafe { c_shutdown(stream, SHUT_WR) }, 0);
         sigaction(SIGPIPE, Some(SigAction::handler(mark_pipe, 0, 0))).unwrap();
         assert_eq!(send(alias, b"x", MSG_NOSIGNAL), Err(EPIPE));

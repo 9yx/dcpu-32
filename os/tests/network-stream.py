@@ -61,6 +61,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
                 request = tcp_frame(SOURCE_PORT, local, remote, ACK)
             assert received == expected, (len(received), len(expected))
 
+            wait_for_output(process, b"POSIX TCP splice ready\n")
+
             def receive_fin(frame):
                 packet = receive_tcp(frame, SOURCE_PORT)
                 return packet if packet is not None and packet[2] & FIN else None
@@ -83,4 +85,4 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket
             if process.poll() is None:
                 process.kill()
         assert process.returncode == 0 and b"POSIX stream over 9P complete\n" in out, (out, errors)
-print("Stock POSIX TCP stream passed poll/select, EFAULT recovery, peek, scalar and vector I/O, sendmsg/recvmsg, WAITALL timeout, duplicate descriptors, SHUT_WR, SIGPIPE and EOF")
+print("Stock POSIX TCP stream passed poll/select, EFAULT recovery, peek, scalar and vector I/O, sendmsg/recvmsg, splice into a pipe, WAITALL timeout, duplicate descriptors, SHUT_WR, SIGPIPE and EOF")

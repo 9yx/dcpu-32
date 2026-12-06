@@ -49,6 +49,54 @@ unsafe extern "C" fn shared_worker(arg: *mut core::ffi::c_void) -> *mut core::ff
     core::ptr::null_mut()
 }
 
+fn blocking_sendfile(input: i32) {
+    use os::process::{sched_yield, set_scheduling, snapshot_long, ProcessStatus, SchedParam, WaitChannel, MAX_TASKS, SCHED_OTHER, SCHED_SPORADIC};
+    use os::time::Timespec;
+
+    let mut expected = [0];
+    assert_eq!(pread(input, &mut expected, 2), Ok(1));
+    let (reader, writer) = pipe().unwrap();
+    let mut buffer = [0; 512];
+    for _ in 0..8 {
+        assert_eq!(write(writer, &buffer), Ok(buffer.len()));
+    }
+    let child = fork().unwrap();
+    if child == 0 {
+        close(reader).unwrap();
+        assert_eq!(set_scheduling(0, Some(SCHED_SPORADIC), SchedParam {
+            sched_priority: 9,
+            sched_ss_low_priority: 2,
+            sched_ss_repl_period: Timespec::new(0, 20_000_000),
+            sched_ss_init_budget: Timespec::new(0, 2_000_000),
+            sched_ss_max_repl: 4,
+        }), Ok(SCHED_OTHER));
+        let mut offset = 2;
+        assert_eq!(linux::sendfile(writer, input, Some(&mut offset), 1), Ok(1));
+        assert_eq!(offset, 3);
+        exit(0);
+    }
+    close(writer).unwrap();
+    let mut tasks = [ProcessStatus::EMPTY; MAX_TASKS];
+    let blocked = (0..32).any(|_| {
+        let count = snapshot_long(&mut tasks).unwrap();
+        if tasks[..count].iter().any(|task| {
+            task.pid == child as u32 && task.detail.is_some_and(|detail| detail.wait == WaitChannel::Deferred)
+        }) {
+            return true;
+        }
+        sched_yield().unwrap();
+        false
+    });
+    assert!(blocked);
+    assert_eq!(read(reader, &mut buffer[..1]), Ok(1));
+    assert_eq!(waitpid(child, 0), Ok((child, 0)));
+    for _ in 0..8 {
+        assert_eq!(read(reader, &mut buffer), Ok(buffer.len()));
+    }
+    assert_eq!(buffer[511], expected[0]);
+    close(reader).unwrap();
+}
+
 fn run() -> i32 {
     let path = b"/tmp/linux-file";
     let input = open(path, O_CREAT | O_TRUNC | O_RDWR).unwrap();
@@ -119,6 +167,9 @@ fn run() -> i32 {
     assert_eq!(linux::sendfile(tx, alias, None, 3), Ok(3));
     assert_eq!(read(rx, &mut buf), Ok(3));
     assert_eq!(&buf[..3], b"cde");
+    let mounted_file = open(b"/etc/passwd", O_RDONLY).unwrap();
+    blocking_sendfile(mounted_file);
+    close(mounted_file).unwrap();
     let high = fcntl(input, F_DUPFD, 20).unwrap();
     let high2 = dup(high).unwrap();
     assert_eq!(

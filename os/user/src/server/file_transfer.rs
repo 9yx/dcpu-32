@@ -1,6 +1,7 @@
 //! Transfer one bounded chunk while the POSIX server owns both descriptions.
 use super::*;
 use crate::linux_file::{SENDFILE, SPLICE_F_NONBLOCK};
+use crate::poll::{ALWAYS_EVENTS, POLLOUT, READ_EVENTS};
 use crate::{EAGAIN, ENOTCONN, EOPNOTSUPP};
 
 #[derive(Clone, Copy)]
@@ -18,11 +19,51 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    fn network_handle(files: &mut OpenFiles, file: OpenFile) -> Option<u8> {
+        match file {
+            OpenFile::Socket(index) => files.socket(index).internet,
+            _ => None,
+        }
+    }
+
     pub(super) fn network(self, files: &mut OpenFiles) -> bool {
-        [self.input, self.output].into_iter().any(|f| match f {
-            OpenFile::Socket(i) => files.socket(i).internet.is_some(),
-            _ => false,
-        })
+        [self.input, self.output].into_iter().any(|file| Self::network_handle(files, file).is_some())
+    }
+
+    pub(super) fn ready(self, files: &mut OpenFiles, network: &mut Option<&mut dyn NetworkPort>) -> bool {
+        let input_queue = files.queue(self.input, End::Read);
+        let output_queue = files.queue(self.output, End::Write);
+        let input_handle = Self::network_handle(files, self.input);
+        let output_handle = Self::network_handle(files, self.output);
+        let mut network_ready = |handle, events| network.as_mut().is_none_or(|network| {
+            network.events(handle).map_or(true, |current| current & (events | ALWAYS_EVENTS) != 0)
+        });
+
+        if let Some(input) = input_queue.filter(|_| output_queue.is_some() || output_handle.is_some()) {
+            let input_nb = files.is_nonblocking(self.input);
+            return match files.pipes.get(input).readable_count(1, true, input_nb) {
+                None => false,
+                Some(Ok(0) | Err(_)) => true,
+                Some(Ok(_)) => files.is_nonblocking(self.output) || match output_queue {
+                    Some(output) => files.pipes.get(output).poll_events(End::Write) != 0,
+                    None => network_ready(output_handle.unwrap(), POLLOUT),
+                },
+            };
+        }
+        if let (Some(input), Some(output)) = (input_handle, output_queue) {
+            let output_nb = files.is_nonblocking(self.output);
+            let pipe = files.pipes.get(output);
+            if pipe.write_disconnected() {
+                return true;
+            }
+            if pipe.queued_bytes() == crate::pipe::CAPACITY {
+                return output_nb;
+            }
+            return files.is_nonblocking(self.input) || network_ready(input, READ_EVENTS);
+        }
+
+        // A regular file can return EOF or a backend error before its sink is examined.
+        true
     }
 
     pub(super) fn release(self, files: &mut OpenFiles) {
@@ -257,6 +298,10 @@ mod tests {
 
     #[test]
     fn sleeping_splice_keeps_both_descriptions_after_sibling_reuses_numbers() {
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+        static ADMITTED: AtomicBool = AtomicBool::new(false);
+        static SELECTIONS: AtomicU32 = AtomicU32::new(0);
         let mut scratch = [0; 64];
         let mut server =
             Server::with_process_ops(NoDisk, |_, _| panic!(), |_, _, _| panic!(), &mut scratch)
@@ -266,6 +311,12 @@ mod tests {
                         field.copy_from_slice(&value.to_le_bytes());
                     }
                     Ok(())
+                })
+                .with_poll_clock(|| Ok(100))
+                .with_deferred_cpu_client(|pid| {
+                    assert_eq!(pid, 3);
+                    SELECTIONS.fetch_add(1, Relaxed);
+                    ADMITTED.load(Relaxed)
                 });
         let call = |s: &mut Server<'_>, tid, msg| {
             s.request_for_process(tid, 1, msg, |_| panic!(), |_| panic!())
@@ -273,6 +324,12 @@ mod tests {
         assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
         assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 5, 6, 0]));
         assert_eq!(call(&mut server, 3, [FILE_TRANSFER, 0, 0, 32]), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        // Model the expired poll timer attached to a network-backed wait.
+        server.transfers[task_slot(3).unwrap()].stream_deadline = Some(100);
+        assert_eq!(server.next_pipe_deadline_reply(), None);
+        assert_eq!(server.io_deadline(), Some(100 + INTERNET_POLL_US));
+        assert_eq!(SELECTIONS.load(Relaxed), 0);
         for fd in [3, 6] {
             assert_eq!(call(&mut server, 1, [CLOSE, fd, 0, 0]), Some([0; 4]));
         }
@@ -281,10 +338,43 @@ mod tests {
             call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]),
             Some([0, 1, 0, 0])
         );
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTIONS.load(Relaxed), 1);
+        ADMITTED.store(true, Relaxed);
         assert_eq!(server.next_pipe_reply(), Some((3, [0, 1, 0, 0])));
         assert_eq!(
             call(&mut server, 1, [READ | 1 << 16, 5, 0, 0]),
             Some([0, READ_PIPE | 1, 42, 0])
         );
+    }
+
+    #[test]
+    fn sleeping_splice_observes_source_eof_with_full_sink() {
+        let mut scratch = [0; 64];
+        let mut server =
+            Server::with_process_ops(NoDisk, |_, _| unreachable!(), |_, _, _| unreachable!(), &mut scratch)
+                .with_input_copy(|_, bytes| {
+                    for (field, value) in bytes.chunks_exact_mut(4).zip([3u32, 6, 1, 0, 0, 0, 0, 0]) {
+                        field.copy_from_slice(&value.to_le_bytes());
+                    }
+                    Ok(())
+                });
+        let call = |s: &mut Server<'_>, tid, msg| {
+            s.request_for_process(tid, 1, msg, |_| unreachable!(), |_| unreachable!())
+        };
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 3, 4, 0]));
+        assert_eq!(call(&mut server, 1, [PIPE, 0, 0, 0]), Some([0, 5, 6, 0]));
+        let output = server.processes[task_slot(1).unwrap()].descriptors.get(6).unwrap();
+        let queue = server.files.queue(output, End::Write).unwrap();
+        let padding = [0; crate::pipe::CAPACITY];
+        assert_eq!(server.files.pipes.get(queue).write(&padding, true, true, true), Some(Ok(padding.len())));
+        assert_eq!(call(&mut server, 1, [WRITE | 1 << 16, 4, 42, 0]), Some([0, 1, 0, 0]));
+        assert_eq!(call(&mut server, 3, [FILE_TRANSFER, 0, 0, 32]), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(call(&mut server, 1, [READ | 1 << 16, 3, 0, 0]), Some([0, READ_PIPE | 1, 42, 0]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(call(&mut server, 1, [CLOSE, 4, 0, 0]), Some([0; 4]));
+        assert_eq!(server.next_pipe_reply(), Some((3, [0; 4])));
+        assert_eq!(server.files.pipes.get(queue).queued_bytes(), padding.len());
     }
 }
