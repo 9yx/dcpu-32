@@ -1595,3 +1595,15 @@ pub extern "C" fn WINISPHYSINPUTENABLED(thread: &Thread<'_>, desktop: u32) -> u3
 pub extern "C" fn WINSETMSGINTEREST(thread: &mut Thread<'_>, window: u32, class: u32, control: i32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.set_msg_interest)(thread, window, class, control) }
 }
+
+#[link_section = ".text.os2.276"]
+#[no_mangle]
+pub extern "C" fn WINSYSTEMSHUTDOWN(thread: &Thread<'_>, anchor: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.system_shutdown)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.277"]
+#[no_mangle]
+pub extern "C" fn WINCANCELSHUTDOWN(thread: &mut Thread<'_>, queue: u32, always: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.cancel_shutdown)(thread, queue, always) }
+}

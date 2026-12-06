@@ -215,6 +215,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     enable_phys_input: window::enable_phys_input,
     is_phys_input_enabled: window::is_phys_input_enabled,
     set_msg_interest: hooks::set_msg_interest,
+    system_shutdown,
+    cancel_shutdown,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -362,6 +364,29 @@ extern "C" fn set_last_error(thread: &Thread<'_>, _anchor: u32, error: u32) -> u
 
 extern "C" fn get_last_error(thread: &Thread<'_>, _anchor: u32) -> u32 {
     thread.take_last_error()
+}
+
+extern "C" fn system_shutdown(thread: &Thread<'_>, anchor: u32) -> u32 {
+    let Some(fd) = owner().and_then(|owner| thread.descriptor(anchor, owner)) else {
+        thread.record_error(0x0008_104a, &[c"WinSystemShutdown requires an anchor block with a message queue."]);
+        return 0;
+    };
+    let request = wire::window_relation(wire::BEGIN_SHUTDOWN, 0, 0);
+    queue_reply(fd, &request).unwrap_or_default()
+}
+
+extern "C" fn cancel_shutdown(thread: &mut Thread<'_>, queue: u32, always: u32) -> u32 {
+    if let Some((_, fd)) = window::queue_descriptor(thread) {
+        let request = wire::window_relation(wire::CANCEL_SHUTDOWN, queue, u32::from(always != 0));
+        if let Some(active) = queue_reply(fd, &request) {
+            if active != 1 {
+                window::deactivate_shutdown_window(thread, active);
+            }
+            return 1;
+        }
+    }
+    thread.record_error(0x0008_1002, &[c"WinCancelShutdown requires the current thread's message queue."]);
+    0
 }
 
 extern "C" fn get_error_info(thread: &Thread<'_>, _anchor: u32) -> *mut dcpu32_win_user::pmwin::ErrorInfo {

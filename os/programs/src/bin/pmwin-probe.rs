@@ -867,6 +867,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     let mut position = WindowPos::default();
     check_detailed_error(&entry, &thread, anchor, query_window_pos)?;
     check_message_interest(&entry, &mut thread, queue, hwnd)?;
+    check_shutdown(&entry, &mut thread, queue)?;
     check_code_pages(&entry, &thread, queue)?;
     check_country_strings(&entry, &thread)?;
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 1);
@@ -2209,7 +2210,21 @@ fn check_active_window(
     if set_focus(thread, HWND_DESKTOP, first) != 1 || data(thread, first, 24) != first
         || activate(thread, HWND_DESKTOP, second_client) != 1 || activate(thread, HWND_DESKTOP, first_client) != 1
         || focus(thread, HWND_DESKTOP, 0) != first || activate(thread, HWND_DESKTOP, HWND_OBJECT) != 0
-        || set_focus(thread, HWND_DESKTOP, 0) != 1 || active(thread, HWND_DESKTOP, 0) != 0
+    {
+        return Err(line!());
+    }
+    let begin: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(276, b"WINSYSTEMSHUTDOWN")?) };
+    let cancel: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(277, b"WINCANCELSHUTDOWN")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let complete = dcpu32_user::ninep::pm_queue::WM_SHUTDOWN_COMPLETE;
+    let mut message = Message::default();
+    use dcpu32_win_user::pmwin::{HMQ_CURRENT, QW_BOTTOM};
+    if begin(thread, hab) != 1 || cancel(thread, HMQ_CURRENT, 0) != 1
+        || active(thread, HWND_DESKTOP, 0) != 0 || focus(thread, HWND_DESKTOP, 0) != 0
+        || relation(thread, HWND_DESKTOP, QW_BOTTOM, 0) != first
+        || peek(thread, hab, Some(&mut message), 0, complete, complete, PM_REMOVE) != 1
         || active_thread(thread, hab) != 0
         || destroy(thread, second) != 1 || destroy(thread, first) != 1
     {
@@ -5536,6 +5551,48 @@ fn check_message_interest(
         || unsafe { release_hook(thread, anchor, queue, HK_MSGCONTROL, Some(reject), 0) } != 1
         || unsafe { release_hook(thread, anchor, queue, HK_MSGCONTROL, Some(policy), 0) } != 1
         || interest(thread, window, WM_SHOW, SMI_INTEREST) != 0
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_shutdown(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, queue: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::ninep::pm_queue::WM_SHUTDOWN_COMPLETE;
+    use dcpu32_win_user::pmwin::{HMQ_CURRENT, WM_QUIT};
+    let begin: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(276, b"WINSYSTEMSHUTDOWN")?) };
+    let cancel: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(277, b"WINCANCELSHUTDOWN")?) };
+    let post: extern "C" fn(&mut Thread<'_>, u32, u16, u32, u32, &PostStamp) -> u32 =
+        unsafe { core::mem::transmute(entry(70, b"WINPOSTQUEUEMSG")?) };
+    let peek: PeekMsg = unsafe { core::mem::transmute(entry(66, b"WINPEEKMSG")?) };
+    let get: GetMsg = unsafe { core::mem::transmute(entry(65, b"WINGETMSG")?) };
+    let anchor = thread.anchor();
+    let mut message = Message::default();
+    let quit = WM_QUIT as u16;
+    let complete = WM_SHUTDOWN_COMPLETE;
+    if begin(thread, 0) != 0 || thread.take_last_error() != 0x0008_104a
+        || cancel(thread, 0, 0) != 0 || thread.take_last_error() != 0x0008_1002
+        || post(thread, queue, quit, 41, 42, &PostStamp::default()) != 1
+        || begin(thread, anchor) != 1
+        || cancel(thread, HMQ_CURRENT, 0) != 1
+        || peek(thread, anchor, Some(&mut message), 0, quit, quit, PM_REMOVE) != 1
+        || (message.id, message.param1, message.param2) != (WM_QUIT, 41, 42)
+        || peek(thread, anchor, Some(&mut message), 0, quit, quit, PM_REMOVE) != 0
+        || peek(thread, anchor, Some(&mut message), 0, complete, complete, PM_REMOVE) != 1
+        || begin(thread, anchor) != 1
+        || get(thread, anchor, Some(&mut message), 0, quit, quit) != 0
+        || (message.window, message.id, message.param1, message.param2) != (0, WM_QUIT, 0, 0)
+        || cancel(thread, queue, 1) != 1
+        || peek(thread, anchor, Some(&mut message), 0, complete, complete, PM_REMOVE) != 1
+        || begin(thread, anchor) != 1
+        || peek(thread, anchor, Some(&mut message), 0, quit, quit, PM_REMOVE) != 0
+        || peek(thread, anchor, Some(&mut message), 0, complete, complete, PM_REMOVE) != 1
+        || cancel(thread, queue, 0) != 1
     {
         return Err(line!());
     }

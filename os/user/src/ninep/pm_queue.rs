@@ -151,6 +151,10 @@ pub const PHYSICAL_INPUT: u32 = 128;
 pub const PHYS_INPUT_QUERY: u32 = 0;
 pub const PHYS_INPUT_DISABLE: u32 = 1;
 pub const PHYS_INPUT_ENABLE: u32 = 2;
+pub const BEGIN_SHUTDOWN: u32 = 129;
+pub const CANCEL_SHUTDOWN: u32 = 130;
+pub const WM_SHUTDOWN_COMPLETE: u16 = 0x0054;
+const WM_QUIT: u16 = 0x002a;
 pub const CANCEL_TRACK_RECT_MESSAGE: u16 = 0x7ffe;
 pub const TRACK_RECT_HEADER_BYTES: usize = 20;
 pub const TRACK_RECT_UPDATE_BYTES: usize = 24;
@@ -248,6 +252,7 @@ pub const WM_PAINT: u16 = 0x0023;
 const QS_TIMER: u32 = 0x0008;
 const QS_PAINT: u32 = 0x0010;
 const QS_POSTMSG: u32 = 0x0020;
+const QS_SHUTDOWN: u32 = 0x8000_0000;
 const QS_SENDMSG: u32 = 0x0400;
 
 pub const fn bind(thread: u32, capacity: u32) -> [u8; 8] {
@@ -477,6 +482,17 @@ struct Queue {
     selection: Option<Selection>,
     destroy_scope: u32,
     cursor_paint: Option<u32>,
+    cancel_shutdown_always: bool,
+    cancel_shutdown_round: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Shutdown {
+    initiator: u32,
+    limit: u32,
+    waiting: u32,
+    desktop_order: [u32; QUEUES],
+    stamp: Message,
 }
 
 #[derive(Clone, Copy)]
@@ -676,11 +692,13 @@ pub(super) struct Queues {
     damage_regions: [Option<(crate::session_windows::PmDamage, bool)>; QUEUES],
     atom_names: [[u8; ATOM_NAME_BYTES]; QUEUES],
     key_states: [[u8; KEY_STATE_BYTES]; QUEUES],
-    messages: [Option<Queued>; MESSAGES],
+    // One completion per queue and one in-flight shutdown request can coexist.
+    messages: [Option<Queued>; MESSAGES + QUEUES + 1],
     timers: [Option<Timer>; TIMERS],
     len: usize,
     last_handle: u32,
     last_sequence: u64,
+    shutdown: Option<Shutdown>,
 }
 
 impl Queues {
@@ -690,8 +708,8 @@ impl Queues {
             region_uploads: [const { None }; QUEUES],
             paint_scopes: [const { None }; QUEUES],
             key_states: [[0; KEY_STATE_BYTES]; QUEUES],
-            messages: [None; MESSAGES], timers: [None; TIMERS], len: 0,
-            last_handle: HMQ_CURRENT, last_sequence: 0 }
+            messages: [None; MESSAGES + QUEUES + 1], timers: [None; TIMERS], len: 0,
+            last_handle: HMQ_CURRENT, last_sequence: 0, shutdown: None }
     }
 
     pub fn open(&mut self, process: u32) -> Result<u32, u32> {
@@ -700,7 +718,8 @@ impl Queues {
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
             code_page: crate::encoding::pm::DEFAULT,
             observed_time: None, status_seen: QueueStatusSeen::default(),
-            handle_pending: false, reply: None, selection: None, destroy_scope: 0, cursor_paint: None });
+            handle_pending: false, reply: None, selection: None, destroy_scope: 0, cursor_paint: None,
+            cancel_shutdown_always: false, cancel_shutdown_round: false });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -720,7 +739,83 @@ impl Queues {
             self.key_states[index].fill(0);
             self.retain_messages(|record| record.handle != handle);
             self.remove_timers(|timer| timer.queue == handle);
+            if self.shutdown.is_some_and(|shutdown| shutdown.waiting == handle) {
+                self.advance_shutdown();
+            }
         }
+    }
+
+    pub(crate) fn begin_shutdown(
+        &mut self, initiator: u32, stamp: Message, desktop_queues: impl Iterator<Item = u32>,
+    ) -> Result<(), u32> {
+        self.owner_for_window_request(initiator)?;
+        self.retain_messages(|record| record.source != QS_SHUTDOWN || record.message.id != u32::from(WM_QUIT));
+        for queue in self.queues.iter_mut().flatten() {
+            queue.cancel_shutdown_round = false;
+        }
+        let mut desktop_order = [0; QUEUES];
+        let mut len = 0;
+        for handle in desktop_queues {
+            if self.index(handle).is_ok() && !desktop_order[..len].contains(&handle) {
+                desktop_order[len] = handle;
+                len += 1;
+            }
+        }
+        self.shutdown = Some(Shutdown { initiator, limit: self.last_handle, waiting: 0, desktop_order, stamp });
+        self.advance_shutdown();
+        Ok(())
+    }
+
+    pub(crate) fn cancel_shutdown(&mut self, caller: u32, target: u32, always: bool) -> Result<bool, u32> {
+        self.owner_for_window_request(caller)?;
+        if target != HMQ_CURRENT && target != caller { return Err(EBADF); }
+        let index = self.index(caller)?;
+        let queue = self.queues[index].as_mut().ok_or(EBADF)?;
+        queue.cancel_shutdown_always = always;
+        queue.cancel_shutdown_round = true;
+        let acknowledged = self.shutdown.is_some_and(|shutdown| shutdown.waiting == caller);
+        if acknowledged {
+            self.retain_messages(|record| record.handle != caller || record.source != QS_SHUTDOWN
+                || record.message.id != u32::from(WM_QUIT));
+            self.advance_shutdown();
+        }
+        Ok(acknowledged)
+    }
+
+    pub(crate) fn reset_shutdown(&mut self) {
+        self.shutdown = None;
+        self.retain_messages(|record| record.source != QS_SHUTDOWN);
+        for queue in self.queues.iter_mut().flatten() {
+            queue.cancel_shutdown_always = false;
+            queue.cancel_shutdown_round = false;
+        }
+    }
+
+    fn advance_shutdown(&mut self) {
+        let Some(mut shutdown) = self.shutdown.take() else { return; };
+        let waiting = self.queues.iter().flatten().filter(|queue| {
+            queue.thread != 0 && !queue.handle_pending && !queue.cancel_shutdown_always
+                && !queue.cancel_shutdown_round && queue.handle <= shutdown.limit
+        }).map(|queue| queue.handle).min_by_key(|handle| {
+            let rank = shutdown.desktop_order.iter().position(|item| item == handle).unwrap_or(QUEUES);
+            (rank, *handle)
+        });
+        if let Some(waiting) = waiting {
+            shutdown.waiting = waiting;
+            self.push_shutdown_message(waiting, WM_QUIT, shutdown.stamp);
+            self.shutdown = Some(shutdown);
+        } else if self.index(shutdown.initiator).is_ok() {
+            self.retain_messages(|record| record.handle != shutdown.initiator || record.source != QS_SHUTDOWN
+                || record.message.id != u32::from(WM_SHUTDOWN_COMPLETE));
+            self.push_shutdown_message(shutdown.initiator, WM_SHUTDOWN_COMPLETE, shutdown.stamp);
+        }
+    }
+
+    fn push_shutdown_message(&mut self, handle: u32, id: u16, stamp: Message) {
+        self.last_sequence = self.last_sequence.saturating_add(1);
+        let message = Message { id: u32::from(id), ..stamp };
+        self.messages[self.len] = Some(Queued { handle, source: QS_SHUTDOWN, sequence: self.last_sequence, message });
+        self.len += 1;
     }
 
     fn retain_messages(&mut self, mut keep: impl FnMut(Queued) -> bool) {
@@ -1190,13 +1285,15 @@ impl Queues {
     }
 
     pub(crate) fn retain_input(&mut self, keep: impl Fn(u32) -> bool) {
-        self.retain_messages(|record| record.source == QS_POSTMSG || keep(record.message.window));
+        self.retain_messages(|record| matches!(record.source, QS_POSTMSG | QS_SHUTDOWN) || keep(record.message.window));
     }
 
     fn append_message(&mut self, handle: u32, source: u32, mut message: Message) -> Result<(), u32> {
         let queue = self.queues[self.index(handle).map_err(|_| ENOENT)?].ok_or(ENOENT)?;
         if queue.thread == 0 || queue.handle_pending { return Err(ENOENT); }
-        if self.messages[..self.len].iter().flatten().filter(|record| record.handle == handle).count() == queue.capacity {
+        if self.messages[..self.len].iter().flatten()
+            .filter(|record| record.handle == handle && record.source != QS_SHUTDOWN).count() == queue.capacity
+        {
             return Err(EAGAIN);
         }
         // Hardware WM_CHAR carries the keyboard byte in the low word of mp2.
@@ -1238,7 +1335,8 @@ impl Queues {
         self.owner_for_window_request(handle)?;
         let slot = self.index(handle)?;
         let newest = |source| self.messages[..self.len].iter().flatten()
-            .filter(|message| message.handle == handle && message.source == source)
+            .filter(|message| message.handle == handle
+                && (message.source == source || source == QS_POSTMSG && message.source == QS_SHUTDOWN))
             .map(|message| message.sequence).max().unwrap_or_default();
         let [post, key, button, motion] = [QS_POSTMSG, QS_KEY, QS_MOUSEBUTTON, QS_MOUSEMOVE].map(newest);
         let timer = self.timers.iter().flatten().filter(|timer| timer.queue == handle && timer.due <= now)
@@ -1354,6 +1452,52 @@ impl Queues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_waits_for_each_queue_and_preserves_application_quit_messages() {
+        let mut queues = Queues::new();
+        let initiator = bound(&mut queues, 1, 1, 1);
+        let first = bound(&mut queues, 2, 1, 1);
+        let second = bound(&mut queues, 3, 1, 1);
+        let late = queues.open(4).unwrap();
+        let read = |queues: &mut Queues, handle| {
+            queues.request(handle, &select(0, 0, GET), 0)?;
+            let mut bytes = [0; MESSAGE_BYTES];
+            queues.read(handle, &mut bytes, 42, [0; 2], |_, _| false)?;
+            Ok(Message::from_bytes(bytes))
+        };
+        let stamp = Message { time: 23, x: 8, y: 13, ..Message::default() };
+        assert_eq!(queues.cancel_shutdown(initiator, HMQ_CURRENT, true), Ok(false));
+        queues.post(&post(first, WM_QUIT, 91, 92), None, 0, 0, 0).unwrap();
+        queues.begin_shutdown(initiator, stamp, [second, second, first].into_iter()).unwrap();
+        assert_eq!(queues.cancel_shutdown(second, first, false), Err(EBADF));
+        let quit = Message { id: u32::from(WM_QUIT), ..stamp };
+        assert_eq!(read(&mut queues, second), Ok(quit));
+        assert_eq!(read(&mut queues, first).unwrap().first, 91);
+        assert_eq!(read(&mut queues, first), Err(EAGAIN));
+        queues.post(&post(first, WM_QUIT, 93, 94), None, 0, 0, 0).unwrap();
+        assert_eq!(read(&mut queues, initiator), Err(EAGAIN));
+        queues.close(second);
+        assert_eq!(queues.cancel_shutdown(first, first, false), Ok(true));
+        assert_eq!(read(&mut queues, first).unwrap().first, 93);
+        assert_eq!(read(&mut queues, first), Err(EAGAIN));
+        let complete = Message { id: u32::from(WM_SHUTDOWN_COMPLETE), ..stamp };
+        assert_eq!(read(&mut queues, initiator), Ok(complete));
+
+        assert_eq!(queues.request(late, &bind(1, 1), 0), Ok(8));
+        let mut reply = [0; 4];
+        assert_eq!(queues.read(late, &mut reply, 42, [0; 2], |_, _| false), Ok(4));
+        queues.begin_shutdown(initiator, stamp, core::iter::empty()).unwrap();
+        assert_eq!(read(&mut queues, first), Ok(quit));
+        queues.cancel_shutdown(first, first, true).unwrap();
+        assert_eq!(read(&mut queues, late), Ok(quit));
+        queues.close(late);
+        assert_eq!(read(&mut queues, initiator), Ok(complete));
+
+        queues.begin_shutdown(initiator, stamp, core::iter::empty()).unwrap();
+        assert_eq!(read(&mut queues, first), Err(EAGAIN));
+        assert_eq!(read(&mut queues, initiator), Ok(complete));
+    }
 
     fn bound(queues: &mut Queues, pid: u32, thread: u32, capacity: u32) -> u32 {
         let queue = queues.open(pid).unwrap();

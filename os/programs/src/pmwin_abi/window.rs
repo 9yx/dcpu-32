@@ -1568,6 +1568,15 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
     1
 }
 
+pub(super) fn deactivate_shutdown_window(thread: &mut Thread<'_>, window: u32) {
+    let position = WindowPos {
+        window, behind: dcpu32_win_user::pmwin::HWND_BOTTOM, flags: SWP_ZORDER, ..WindowPos::default()
+    };
+    if set_window_pos(thread, &position) != 0 && query_active_window(thread, HWND_DESKTOP, 0) == window {
+        set_focus(thread, HWND_DESKTOP, 0);
+    }
+}
+
 /// # Safety
 /// For a nonzero count, positions must point to count readable WindowPos records.
 pub(super) unsafe extern "C" fn set_mult_window_pos(

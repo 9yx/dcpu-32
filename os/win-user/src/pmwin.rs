@@ -678,4 +678,6 @@ pub struct QueueApi {
     pub enable_phys_input: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub is_phys_input_enabled: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub set_msg_interest: extern "C" fn(&mut Thread<'_>, u32, u32, i32) -> u32,
+    pub system_shutdown: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub cancel_shutdown: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32,
 }

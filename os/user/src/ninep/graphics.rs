@@ -2096,6 +2096,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_reply(queue, u32::from(previous));
                     return Ok(record.len());
                 }
+                if operation == pm_queue::BEGIN_SHUTDOWN && window == 0 && range == [0; 4] {
+                    let [x, y] = self.pointer;
+                    let time = ((self.message_clock)()? / 1_000) as u32;
+                    let stamp = pm_queue::Message { time, x, y: HGC_HEIGHT as i32 - 1 - y, ..pm_queue::Message::default() };
+                    self.pm_queues.begin_shutdown(queue, stamp, self.windows.pm_desktop_queues())?;
+                    self.pm_queues.set_reply(queue, 1);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::CANCEL_SHUTDOWN {
+                    let mode = u32::from_le_bytes(range);
+                    if mode > 1 { return Err(EINVAL); }
+                    let acknowledged = self.pm_queues.cancel_shutdown(queue, window, mode != 0)?;
+                    let active = self.windows.pm_active_window();
+                    let owned = acknowledged && self.windows.pm_queue(active) == Some(queue);
+                    self.pm_queues.set_reply(queue, if owned { active } else { 1 });
+                    return Ok(record.len());
+                }
                 if matches!(operation, pm_queue::SET_POINTER_POS | pm_queue::QUERY_POINTER_POS) {
                     self.pm_queues.query_process(queue)?;
                     if window != 1 { return Err(EINVAL); }
@@ -5548,6 +5565,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                         return Err(EPERM);
                     }
                     self.session_ended = true;
+                    self.pm_queues.reset_shutdown();
                     self.session_timer_origin = None;
                     self.double_click_time = DEFAULT_DOUBLE_CLICK_TIME;
                     self.mouse_button_swap = 0;

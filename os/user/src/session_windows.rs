@@ -1455,6 +1455,12 @@ impl SessionWindows {
         self.pm_active
     }
 
+    pub(crate) fn pm_desktop_queues(&self) -> impl Iterator<Item = u32> + '_ {
+        let top = self.query_pm_window(1, 2);
+        core::iter::successors(top, |&window| self.query_pm_window(window, 0))
+            .filter_map(|window| self.pm_queue(window))
+    }
+
     fn repair_pm_focus(&mut self) {
         if !self.pm_exists(self.pm_focus) {
             self.pm_focus = 0;
