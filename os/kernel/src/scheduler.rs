@@ -5416,7 +5416,7 @@ mod tests {
         run(&mut kernel, worker, SIGPENDING, 0, [0; 4]);
         assert_eq!(kernel.tasks[worker].frame.payload()[0], both);
         run(&mut kernel, CLIENT, SIGPENDING, 0, [0; 4]);
-        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], 0);
+        assert_eq!(kernel.tasks[CLIENT].frame.payload()[0], process_signal);
 
         run(&mut kernel, CLIENT, 1, SERVER_PID, [88; 4]);
         run(&mut kernel, SERVER, 2, 0, [0; 4]);

@@ -137,7 +137,7 @@ impl SignalQueue {
         self.retain(|event| event.bit & mask == 0);
     }
 
-    fn retain(&mut self, keep: impl Fn(QueuedSignal) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(QueuedSignal) -> bool) {
         let mut kept = 0;
         let mut mask = 0;
         for index in 0..self.len {
@@ -640,6 +640,44 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_can_claim_process_signals_sent_while_all_threads_blocked_them() {
+        let mut kernel = Kernel::new();
+        kernel.start(&[[0x2000, 0, 0x9000], [0x3000, 0, 0x9000], [0x2000, 0, 0x9000]], 0);
+        let (leader, worker) = (0, 2);
+        let process = kernel.tasks[leader].pid;
+        kernel.tasks[worker].process_id = process;
+        let ordinary = signal_bit(SIGUSR1).unwrap();
+        let private = signal_bit(SIGUSR2).unwrap();
+        let queued = signal_bit(SIGRTMIN).unwrap();
+        let all = ordinary | private | queued;
+        for slot in [leader, worker] {
+            kernel.current = slot;
+            kernel.signal_call(SIGMASK, SIG_BLOCK, [all, 1, 0, 0]);
+        }
+        kernel.current = leader;
+        kernel.kill(process as i32, SIGUSR1, false);
+        kernel.signal_thread(process, SIGUSR2).unwrap();
+        kernel.send_queued_signal(process, SIGRTMIN, 41).unwrap();
+        kernel.send_queued_signal(process, SIGRTMIN, 42).unwrap();
+        assert_eq!(kernel.tasks[leader].signals.pending(), all);
+        assert_eq!(kernel.tasks[worker].signals.pending(), 0);
+
+        kernel.current = worker;
+        kernel.signal_call(SIGPENDING, 0, [0; 4]);
+        assert_eq!(kernel.tasks[worker].frame.payload()[0], ordinary | queued);
+        for value in [41, 42] {
+            kernel.wait_for_pending_signal(worker, queued, true, Ok(Some(0)));
+            assert_eq!(kernel.tasks[worker].frame.payload()[..3], [SIGRTMIN as u32, SI_QUEUE as u32, process]);
+            assert_eq!(kernel.tasks[worker].frame.regs[A], value);
+        }
+        kernel.wait_for_pending_signal(worker, private, false, Ok(Some(0)));
+        assert_eq!(kernel.tasks[worker].frame.payload()[0], EAGAIN);
+        kernel.signal_call(SIGMASK, SIG_UNBLOCK, [ordinary, 1, 0, 0]);
+        assert_eq!(kernel.tasks[worker].signals.deliverable(), ordinary);
+        assert_eq!(kernel.tasks[leader].signals.pending(), private);
+    }
+
+    #[test]
     fn queue_limit_follows_the_sending_process_across_tasks_and_receivers() {
         let mut kernel = Kernel::new();
         kernel.start(&[
@@ -849,23 +887,63 @@ impl Kernel {
     }
 
     pub(super) fn move_process_signals(&mut self, from: usize, to: usize) -> bool {
+        self.move_matching_process_signals(from, to, u32::MAX)
+    }
+
+    fn move_matching_process_signals(&mut self, from: usize, to: usize, mask: u32) -> bool {
         let [source, target] = self.tasks.get_disjoint_mut([from, to]).expect("different task slots");
         let source = &mut source.signals;
         let target = &mut target.signals;
-        let moved = source.process_pending != 0 || source.queued.len != 0;
-        let mut pending = core::mem::take(&mut source.process_pending) & !target.process_pending;
+        let moved = (source.process_pending | source.queued.mask) & mask != 0;
+        let mut pending = source.process_pending & mask & !target.process_pending;
+        source.process_pending &= !mask;
         target.process_pending |= pending;
         while pending != 0 {
             let index = pending.trailing_zeros() as usize;
             pending &= pending - 1;
             target.process_origins[index] = source.process_origins[index];
         }
-        for event in &source.queued.entries[..source.queued.len] {
-            target.queued.push(event.bit, event.origin, event.sender_endpoint);
+        if source.queued.mask & mask != 0 {
+            source.queued.retain(|event| {
+                if event.bit & mask == 0 {
+                    return true;
+                }
+                target.queued.push(event.bit, event.origin, event.sender_endpoint);
+                false
+            });
         }
-        source.queued.len = 0;
-        source.queued.mask = 0;
         moved
+    }
+
+    fn claim_blocked_process_signals(&mut self, slot: usize, mask: u32) {
+        if mask == 0 {
+            return;
+        }
+        let process = self.tasks[slot].process_id;
+        for source in 0..self.slot_end {
+            let task = &self.tasks[source];
+            if source == slot || task.process_id != process {
+                continue;
+            }
+            let waiting = match task.state {
+                State::WaitingSignal(SignalWait::Accept { set, .. }) => set,
+                _ => 0,
+            };
+            let claimable = mask & task.signals.mask & !waiting
+                & (task.signals.process_pending | task.signals.queued.mask);
+            if claimable != 0 {
+                self.move_matching_process_signals(source, slot, claimable);
+            }
+        }
+    }
+
+    fn pending_for_thread(&self, slot: usize) -> u32 {
+        let task = &self.tasks[slot];
+        let pending = self.tasks[..self.slot_end].iter()
+            .filter(|member| member.process_id == task.process_id)
+            .fold(task.signals.pending(), |pending, member| pending
+                | member.signals.process_pending | member.signals.queued.mask);
+        pending & task.signals.mask
     }
 
     fn signal_thread(&mut self, id: u32, number: i32) -> Result<(), u32> {
@@ -1124,8 +1202,12 @@ impl Kernel {
                 previous
             }
             SIGALTSTACK => task.signals.alternate_stack(task.frame.regs[SP], number, words),
-            SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| [old, 0, 0, 0]),
-            SIGPENDING => Ok([task.signals.pending() & task.signals.mask, 0, 0, 0]),
+            SIGMASK => task.signals.set_mask(number, words[0], words[1]).map(|old| {
+                let unblocked = old & !self.tasks[current].signals.mask;
+                self.claim_blocked_process_signals(current, unblocked);
+                [old, 0, 0, 0]
+            }),
+            SIGPENDING => Ok([self.pending_for_thread(current), 0, 0, 0]),
             THREAD_KILL => self.signal_thread(number, words[0] as i32).map(|()| [0; 4]),
             SIGQUEUE => self.send_queued_signal(number, words[0] as i32, words[1]).map(|()| [0; 4]),
             AIO_SIGNAL => self.aio_signal(number, words[0]).map(|()| [0; 4]),
@@ -1133,13 +1215,18 @@ impl Kernel {
                 let origin = SignalOrigin::sender(task);
                 self.queue_signal_from(current, number as i32, origin).map(|()| [0; 4])
             }
-            SIGRETURN => match task.signals.restore() {
-                Ok(context) => {
-                    task.frame = context;
-                    return;
+            SIGRETURN => {
+                let old_mask = task.signals.mask;
+                match task.signals.restore() {
+                    Ok(context) => {
+                        task.frame = context;
+                        let unblocked = old_mask & !task.signals.mask;
+                        self.claim_blocked_process_signals(current, unblocked);
+                        return;
+                    }
+                    Err(errno) => Err(errno),
                 }
-                Err(errno) => Err(errno),
-            },
+            }
             _ => unreachable!(),
         };
         if matches!(op, SIGRAISE | SIGQUEUE | THREAD_KILL | AIO_SIGNAL) && self.deferred_interrupts != 0 {
@@ -1165,7 +1252,9 @@ impl Kernel {
             }
             _ => return task.error(EINVAL),
         }
+        let unblocked = old_mask & !task.signals.mask;
         task.state = State::WaitingSignal(SignalWait::Suspend(old_mask));
+        self.claim_blocked_process_signals(slot, unblocked);
     }
 
     /// The POSIX broker may inspect a caller's blocked signals while servicing its fd.
@@ -1214,10 +1303,11 @@ impl Kernel {
         if self.take_cancellation(slot) {
             return self.tasks[slot].error(dcpu32_os_abi::process::CANCEL_PENDING);
         }
-        let task = &mut self.tasks[slot];
-        if set & !task.signals.mask != 0 {
-            return task.error(EINVAL);
+        if set & !self.tasks[slot].signals.mask != 0 {
+            return self.tasks[slot].error(EINVAL);
         }
+        self.claim_blocked_process_signals(slot, set);
+        let task = &mut self.tasks[slot];
         if let Some(origin) = task.accept_pending_signal(set, info) {
             self.record_timer_delivery(slot, origin);
             return;
