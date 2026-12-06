@@ -110,6 +110,8 @@ HK_SENDMSG runs in the sender’s thread before WinSendMsg calls a local window 
 
 HK_DESTROYWINDOW runs on the window’s own queue after its WM_DESTROY procedure returns and while the HWND is still valid. Descendants belonging to another thread run their hooks when that thread handles the destruction notification over 9P. The reserved callback argument is zero.
 
+WinMessageBox creates a standard modal message box and returns the selected MBID. It uses PM window controls, the stock system icons and the modal queue loop with MSGF_MESSAGEBOX. The dialog supports standard button sets, keyboard navigation, the selected default button, and Cancel on Escape when Cancel is present. Application modality disables the owner during the call. MB_SYSTEMMODAL uses the 9P graphics session’s input restriction and restores the previous system-modal window on return. Hard system modality for MB_ICONHAND, the full system menu, and dispatch to HK_HELP remain pending.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

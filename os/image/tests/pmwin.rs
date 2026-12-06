@@ -23,8 +23,8 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut flash_initial = None;
     let mut flashed = false;
     let mut track_phase = 0;
-    // Cover the flash timer and the mouse and keyboard tracking round trips.
-    for _ in 0..575_000 {
+    // Cover the modal message-box paint, flash timer and tracking round trips.
+    for _ in 0..600_000 {
         let (steps, _) = machine.run(2048);
         output.extend(machine.bus.take_output());
         let press = b"native PMWIN press key\n";

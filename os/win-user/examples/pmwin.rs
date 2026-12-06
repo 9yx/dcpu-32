@@ -1358,3 +1358,12 @@ pub extern "C" fn WINLOADMENU(thread: &mut Thread<'_>, parent: u32, descriptor: 
 pub unsafe extern "C" fn WINCREATEMENU(thread: &mut Thread<'_>, parent: u32, bytes: *const u8, size: usize) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.create_menu)(thread, parent, bytes, size) }
 }
+
+#[link_section = ".text.os2.139"]
+#[no_mangle]
+pub unsafe extern "C" fn WINMESSAGEBOX(
+    thread: &mut Thread<'_>, parent: u32, owner: u32, text: *const u8,
+    caption: *const u8, id: u32, style: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.message_box)(thread, parent, owner, text, caption, id, style) }
+}

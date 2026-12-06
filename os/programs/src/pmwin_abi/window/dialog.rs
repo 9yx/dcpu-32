@@ -25,13 +25,14 @@ pub(super) const BUTTON_CLASS: ClassInfo = ClassInfo { proc: Some(button_proc), 
 pub(super) struct DialogState {
     active: bool,
     result: Option<u16>,
-    initial_focus: u32,
+    pub(super) initial_focus: u32,
     default_proc: WindowProc,
+    pub(super) message_box: Option<super::message_box::State>,
 }
 
 impl DialogState {
     pub(super) fn new(default_proc: WindowProc) -> Self {
-        Self { active: false, result: None, initial_focus: 0, default_proc }
+        Self { active: false, result: None, initial_focus: 0, default_proc, message_box: None }
     }
 }
 
@@ -70,6 +71,11 @@ pub(in crate::pmwin_abi) extern "C" fn process(thread: &mut Thread<'_>, hwnd: u3
 fn dispatch_modal(thread: &mut Thread<'_>, hwnd: u32, focus: u32) -> u16 {
     use super::super::{post_window, receive, wire};
     let anchor = thread.anchor();
+    let filter = if with_dialog(hwnd, |state| state.message_box.is_some()) == Some(true) {
+        dcpu32_win_user::pmwin::MSGF_MESSAGEBOX
+    } else {
+        dcpu32_win_user::pmwin::MSGF_DIALOGBOX
+    };
     if running(thread, hwnd) && show_window(thread, hwnd, 1) == 0 { return DID_ERROR; }
     if focus != 0 && running(thread, hwnd) && is_window_enabled(thread, focus) != 0 {
         set_focus(thread, HWND_DESKTOP, focus);
@@ -79,7 +85,7 @@ fn dispatch_modal(thread: &mut Thread<'_>, hwnd: u32, focus: u32) -> u16 {
             break;
         };
         if message.id != WM_QUIT
-            && (thread.call_message_filters(&mut message, dcpu32_win_user::pmwin::MSGF_DIALOGBOX)
+            && (thread.call_message_filters(&mut message, filter)
                 || !running(thread, hwnd))
         {
             continue;
@@ -282,7 +288,7 @@ extern "C" fn static_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
     }
 }
 
-extern "C" fn button_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(super) extern "C" fn button_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let space_release = message == WM_CHAR && first & 0x0040 != 0 && second as u16 == u16::from(b' ');
     if (message == WM_BUTTON1UP || space_release) && is_window_enabled(thread, hwnd) != 0 {
         let owner = query_window(thread, hwnd, QW_OWNER, 0);

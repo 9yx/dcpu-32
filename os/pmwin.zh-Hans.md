@@ -112,6 +112,8 @@ HK_SENDMSG 在发送方线程中执行，早于 WinSendMsg 调用本地窗口过
 
 HK_DESTROYWINDOW 在窗口所属线程中调用，调用时 WM_DESTROY 窗口过程已经返回，HWND 仍然有效。属于其他线程的子窗口在其线程通过 9P 处理销毁通知时调用钩子。回调的保留参数为零。
 
+WinMessageBox 创建标准模态消息框并返回选中按钮的 MBID。它使用 PM 控件、系统图标以及带有 MSGF_MESSAGEBOX 的模态消息循环。它支持标准按钮组合、键盘导航和指定默认按钮。如果有取消按钮，按 Escape 即可取消。应用程序模态模式在调用期间禁用所有者窗口。MB_SYSTEMMODAL 使用 9P 图形会话的输入限制，并在返回时恢复先前的系统模态窗口。 MB_ICONHAND 的硬系统模态、完整的系统菜单命令及 HK_HELP 调用仍待实现。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

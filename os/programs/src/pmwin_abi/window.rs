@@ -22,6 +22,7 @@ pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
+pub(super) mod message_box;
 pub(super) mod menu;
 pub(super) mod track;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};

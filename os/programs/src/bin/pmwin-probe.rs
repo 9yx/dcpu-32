@@ -1122,6 +1122,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, test, &mut thread, hab)?;
     check_dialog_construction(&entry, test, &mut thread, hab)?;
+    check_message_box(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
@@ -1231,6 +1232,89 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_visibility_lock(&entry, test, &mut thread, local)?;
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_message_box(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{MessageHook, HK_MSGFILTER, HMQ_CURRENT, MSGF_MESSAGEBOX};
+
+    type Hook = extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageHook>, u32) -> u32;
+    type Find = extern "C" fn(&Thread<'_>, u32, u16) -> u32;
+    type Query = extern "C" fn(&Thread<'_>, u32, u32) -> u32;
+    struct Probe {
+        find: Find, enabled: IsWindowEnabled, sys_modal: Query, focus: Query,
+        send: SendWindow, update: extern "C" fn(&Thread<'_>, u32, Option<&mut RectL>) -> u32,
+        owner: u32, code: u32, window: u32, observed: bool,
+    }
+
+    extern "C" fn filter(thread: &mut Thread<'_>, _: u32, msg: &mut Message, code: u32) -> u32 {
+        if msg.id != 0x4ab || code != MSGF_MESSAGEBOX { return 0; }
+        let probe = unsafe { &mut *(msg.param1 as *mut Probe) };
+        probe.window = (probe.find)(thread, HWND_DESKTOP, 0x23a);
+        let system = msg.param2 == 0x0f;
+        let default = if system { 1 } else { 7 };
+        let button = (probe.find)(thread, probe.window, default);
+        probe.observed = probe.window != 0 && button != 0 && (probe.enabled)(thread, probe.owner) == 0
+            && (probe.focus)(thread, HWND_DESKTOP, 0) == button
+            && (probe.sys_modal)(thread, HWND_DESKTOP, 0) == if system { probe.window } else { 0 };
+        if probe.observed && !system {
+            let mut damage = RectL::EMPTY;
+            (probe.send)(thread, probe.window, WM_PAINT as u16, 0, 0);
+            (probe.send)(thread, button, WM_PAINT as u16, 0, 0);
+            probe.observed = (probe.update)(thread, probe.window, Some(&mut damage)) == 0
+                && (probe.update)(thread, button, Some(&mut damage)) == 0;
+        }
+        probe.code = code;
+        msg.window = probe.window;
+        msg.id = if probe.window == 0 { WM_QUIT } else { dcpu32_win_user::pmwin::WM_CHAR };
+        msg.param1 = 2;
+        msg.param2 <<= 16;
+        0
+    }
+
+    let msgbox: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, *const u8, *const u8, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(139, b"WINMESSAGEBOX")?) };
+    let set: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
+    let owner = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: 21_usize as *const _, id: 21, behind: HWND_TOP,
+        owner: 0, height: 56, width: 64, y: 8, x: 8, style: 0,
+        text: core::ptr::null(), class: c"ProbeWindow".as_ptr().cast(), parent: HWND_DESKTOP,
+    }) };
+    let mut probe = Probe {
+        find: unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) },
+        enabled: unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) },
+        sys_modal: unsafe { core::mem::transmute(entry(82, b"WINQUERYSYSMODALWINDOW")?) },
+        focus: unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) },
+        send: unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) },
+        update: unsafe { core::mem::transmute(entry(51, b"WINQUERYUPDATERECT")?) },
+        owner, code: 0, window: 0, observed: false,
+    };
+    if owner == 0 { return Err(line!()); }
+    if show(thread, owner, 1) != 1 { return Err(line!()); }
+    if set(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 { return Err(line!()); }
+    for (style, key, answer) in [(0x0114, 0x1e, 7), (0x5001, 0x0f, 2)] {
+        probe.observed = false;
+        if (api.post)(thread, 0, 0x4ab, core::ptr::from_mut(&mut probe) as usize as u32, key) != 1 {
+            return Err(line!());
+        }
+        let result = unsafe { msgbox(thread, HWND_DESKTOP, owner, c"Choose an option.\nSecond line.".as_ptr().cast(),
+            core::ptr::null(), 0x23a, style) };
+        if result != answer { return Err(line!()); }
+        if !probe.observed || probe.code != MSGF_MESSAGEBOX { return Err(line!()); }
+        if (probe.enabled)(thread, owner) != 1 || (probe.sys_modal)(thread, HWND_DESKTOP, 0) != 0
+            || (probe.find)(thread, HWND_DESKTOP, 0x23a) != 0 { return Err(line!()); }
+    }
+    if release(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 || destroy(thread, owner) != 1 {
         return Err(line!());
     }
     Ok(())

@@ -423,7 +423,7 @@ fn layout(
     controls.format(frame, border_window, metrics)
 }
 
-fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+pub(super) fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     let Some(frame) = thread.window_position(hwnd) else { return false; };
     let (positions, _) = layout(thread, hwnd, RectL::new(0, 0, frame.width, frame.height), None);
     let mut children = [WindowPos::default(); STANDARD_FRAME_CONTROL_CAPACITY];

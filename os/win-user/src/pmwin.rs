@@ -639,4 +639,5 @@ pub struct QueueApi {
     pub set_hook: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32,
     pub release_hook: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32,
     pub call_msg_filter: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32) -> u32,
+    pub message_box: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, *const u8, *const u8, u32, u32) -> u32,
 }
