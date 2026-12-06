@@ -41,6 +41,15 @@ cases = (
     (b"cp /table split-alias-aa; split -l 2 split-alias-aa split-alias-; "
      b"printf 'split-alias:%s\\n' \"$?\"; cmp /table split-alias-aa",
      b"split: split-alias-: output aliases the input or is not a regular file\nsplit-alias:1\n"),
+    (b"LC_CTYPE=C.UTF-8 csplit -f utf8- /utf8 '/^[[:upper:]]$/'; cat utf8-00 utf8-01",
+     "6\n8\nstart\nЖ\nrest\n".encode()),
+    (b"LC_ALL=ru_RU.CP1251 csplit -f cp1251- /cp1251 '%^[[:upper:]]$%+1'; cat cp1251-00",
+     b"4\nend\n"),
+    (b"LC_CTYPE=C.UTF-8 LC_ALL=C csplit -f bytes- /utf8 '/^..$/'; cat bytes-01",
+     "6\n8\nЖ\nrest\n".encode()),
+    (b"localedef -i /collation -f UTF-8 /tmp/csplit-locale >/dev/null && "
+     b"LOCPATH=/tmp LC_COLLATE=csplit-locale csplit -f collate- /collated '/^[[.ch.]]$/'; cat collate-01",
+     b"6\n8\nch\nrest\n"),
 )
 
 
@@ -57,11 +66,16 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "csplit", "split", "cat", "printf", "cp", "cmp", "mkdir", "rm"):
+        for name in ("sh", "csplit", "split", "cat", "printf", "cp", "cmp", "mkdir", "rm", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         add(archive, "table", b"a\ncut\nb\ncut\nc\n")
         add(archive, "patterns", b"a\nfoo%bar\nbetween\nbefore\nx/y\nend\n")
         add(archive, "many", b"x\n" * 20)
+        add(archive, "utf8", "start\nЖ\nrest\n".encode())
+        add(archive, "cp1251", b"begin\n\xc0\nend\n")
+        add(archive, "collated", b"start\nch\nrest\n")
+        add(archive, "collation", b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
+            b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n')
         add(archive, "checks", b"mkdir /tmp/csplit-test && cd /tmp/csplit-test || exit 99\n" + b"".join(
             command + b"\nprintf 'status:%s\\n' \"$?\"\n" for command, _ in cases
         ))

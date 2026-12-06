@@ -1,7 +1,7 @@
 //! Evaluate POSIX csplit operands against the indexed input.
 use alloc::vec::Vec;
 use dcpu32_user::{
-    regex::{CompileError, MatchOptions, Regex, Syntax},
+    regex::{MatchOptions, Regex},
     EINVAL, ENOMEM, EOVERFLOW,
 };
 
@@ -39,6 +39,7 @@ impl<'a> Sections<'a> {
 
     pub(super) fn split<'arg>(
         mut self, args: impl Iterator<Item = &'arg [u8]>,
+        compile: impl Fn(&[u8]) -> Result<Regex, u32>,
         mut emit: impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
         let mut args = args.peekable();
@@ -49,7 +50,7 @@ impl<'a> Sections<'a> {
                 None => 0,
             };
             match operand.first() {
-                Some(b'/' | b'%') => self.pattern(operand, repeats, &mut emit)?,
+                Some(b'/' | b'%') => self.pattern(operand, repeats, &compile, &mut emit)?,
                 _ => {
                     let step = decimal(operand).filter(|&step| step != 0).ok_or(EINVAL)?;
                     for repetition in 0..=repeats {
@@ -68,13 +69,11 @@ impl<'a> Sections<'a> {
 
     fn pattern(
         &mut self, operand: &[u8], repeats: usize,
+        compile: &impl Fn(&[u8]) -> Result<Regex, u32>,
         emit: &mut impl FnMut(&[u8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
         let (source, offset) = pattern_operand(operand)?;
-        let regex = Regex::compile(&source, Syntax::Basic).map_err(|error| match error {
-            CompileError::Syntax(_) => EINVAL,
-            CompileError::Space => ENOMEM,
-        })?;
+        let regex = compile(&source)?;
         let mut matcher = regex.matcher()?;
         for _ in 0..=repeats {
             let skip = usize::from(self.searched || self.current != 0);

@@ -299,7 +299,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `split -b 1k input /tmp/part-` はファイルを `/tmp/part-aa` から始まる 1024 バイトの部分に分割します。`-l` は行数を設定し、`-a` は英字サフィックスの長さを変更します。入力 `-` は stdin を意味します。空の入力ではファイルは生成されません。サフィックスを使い果たすと、ユーティリティは書き込まれた部分を保持し、エラーを返します。[Entry point](src/bin/split.rs) · [POSIX split](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/split.html)
 
-`csplit -f part- input '/^chapter/' '{2}'` は POSIX 基本正規表現で見つかった行の前でテキストを分割する。オペランド `%шаблон%` は部分をスキップし、整数は行番号を設定し、`{N}` は前のオペランドを繰り返す。`-n` は数値サフィックスの幅を設定し、`-s` はサイズの出力を無効にし、`-k` はエラー時に新しい部分を保持する。ユーティリティは `-` を介して stdin を受け入れ、入力と行インデックスをメモリに格納する。[エントリポイント](src/bin/csplit.rs) · [部分境界](src/bin/csplit/sections.rs) · [ゲストチェック](../tests/csplit.py) · [POSIX.1-2024 csplit](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/csplit.html)
+`csplit -f part- input '/^chapter/' '{2}'` は POSIX 基本正規表現で見つかった行の前でテキストを分割する。オペランド `%шаблон%` は部分をスキップし、整数は行番号を設定し、`{N}` は前のオペランドを繰り返す。`-n` は数値サフィックスの幅を設定し、`-s` はサイズの出力を無効にし、`-k` はエラー時に新しい部分を保持する。ユーティリティは `-` を介して stdin を受け入れ、入力と行インデックスをメモリに格納する。パターンの文字の解釈と文字クラスには `LC_CTYPE`、照合要素には `LC_COLLATE` を使用する。[エントリポイント](src/bin/csplit.rs) · [部分境界](src/bin/csplit/sections.rs) · [ゲストチェック](../tests/csplit.py) · [POSIX.1-2024 csplit](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/csplit.html)
 
 `uuencode -m file file >file.uue` は名前とアクセス権限を伴う Base64 でバイナリデータをエンコードする。`-m` なしでは、歴史的な形式が使用される。`uudecode -o restored file.uue` はバイトとアクセス権限を復元し、`-o -` と `-o /dev/stdout` はバイトを stdout に出力する。デコーダは出力ファイルを開く前にブロック全体を検証し、検証結果をメモリに保持する。[エンコーダ](src/bin/uuencode.rs) · [デコーダ](src/bin/uudecode.rs) · [ゲストチェック](../tests/uuencode.py)
 

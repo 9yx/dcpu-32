@@ -299,7 +299,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `split -b 1k input /tmp/part-` 将文件拆分为 1024 字节的部分，从 `/tmp/part-aa` 开始。`-l` 设置行数，而 `-a` 更改字母后缀的长度。输入 `-` 表示 stdin。空输入产生零个文件。当后缀耗尽时，该实用程序保留已写入的部分并返回错误。[入口点](src/bin/split.rs) · [POSIX split](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/split.html)
 
-`csplit -f part- input '/^chapter/' '{2}'` 在由 POSIX 基本正则表达式找到的行之前拆分文本。操作数 `%шаблон%` 跳过一个部分，整数设置行号，而 `{N}` 重复前一个操作数。`-n` 设置数字后缀的宽度，`-s` 禁用打印大小，`-k` 在出错时保留新部分。该实用程序通过 `-` 接受 stdin，并将输入和行索引存储在内存中。[入口点](src/bin/csplit.rs) · [部分边界](src/bin/csplit/sections.rs) · [客户机检查](../tests/csplit.py) · [POSIX.1-2024 csplit](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/csplit.html)
+`csplit -f part- input '/^chapter/' '{2}'` 在由 POSIX 基本正则表达式找到的行之前拆分文本。操作数 `%шаблон%` 跳过一个部分，整数设置行号，而 `{N}` 重复前一个操作数。`-n` 设置数字后缀的宽度，`-s` 禁用打印大小，`-k` 在出错时保留新部分。该实用程序通过 `-` 接受 stdin，并将输入和行索引存储在内存中。模式的字符解码和字符类遵循 `LC_CTYPE`，排序元素遵循 `LC_COLLATE`。[入口点](src/bin/csplit.rs) · [部分边界](src/bin/csplit/sections.rs) · [客户机检查](../tests/csplit.py) · [POSIX.1-2024 csplit](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/csplit.html)
 
 `uuencode -m file file >file.uue` 使用名称和访问权限将二进制数据编码为 Base64。没有 `-m` 时，使用历史格式。`uudecode -o restored file.uue` 恢复字节和访问权限，而 `-o -` 和 `-o /dev/stdout` 将字节输出到 stdout。解码器在打开输出文件之前验证整个块，并将验证结果保存在内存中。[编码器](src/bin/uuencode.rs) · [解码器](src/bin/uudecode.rs) · [客户机检查](../tests/uuencode.py)
 

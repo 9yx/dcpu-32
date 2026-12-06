@@ -12,7 +12,11 @@ use alloc::vec::Vec;
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
 use dcpu32_user::{
     allocator::Buffer, close, fstat, fstatat, openat, read, unlinkat,
-    config::{PC_NAME_MAX, fpathconf}, stat::Stat,
+    config::{PC_NAME_MAX, fpathconf},
+    ffi::{LC_COLLATE, locale_name_from_environment, locale_regex_case, locale_regex_class,
+        named_collation, select_environment_ctype},
+    regex::{CompileError, Regex, Syntax},
+    stat::Stat,
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EEXIST, EINTR, EINVAL, ENAMETOOLONG, ENOMEM, EOVERFLOW,
     O_CLOEXEC, O_CREAT, O_EXCL, O_NONBLOCK, O_SEARCH, O_WRONLY, PATH_MAX,
 };
@@ -59,7 +63,19 @@ fn run(start: &Startup<'_>) -> i32 {
         return usage();
     }
 
-    match input(file, |fd| split(fd, prefix, digits, keep, silent, &mut args)) {
+    let compile = |pattern: &[u8]| {
+        let _ = unsafe { select_environment_ctype() };
+        let collation = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+            .and_then(|name| named_collation(name).ok())
+            .and_then(|profile| profile.pattern_record());
+        Regex::compile_with_ctype(
+            pattern, Syntax::Basic, locale_regex_class, collation, locale_regex_case(), false,
+        ).map_err(|error| match error {
+            CompileError::Syntax(_) => EINVAL,
+            CompileError::Space => ENOMEM,
+        })
+    };
+    match input(file, |fd| split(fd, prefix, digits, keep, silent, &mut args, compile)) {
         Ok(()) => 0,
         Err(error) => {
             let message = match error {
@@ -82,6 +98,7 @@ fn usage() -> i32 {
 fn split<'a>(
     fd: i32, prefix: &[u8], digits: usize, keep: bool, silent: bool,
     args: impl Iterator<Item = &'a [u8]>,
+    compile: impl Fn(&[u8]) -> Result<Regex, u32>,
 ) -> Result<(), u32> {
     if prefix.len().checked_add(digits).is_none_or(|size| size >= PATH_MAX) {
         return Err(ENAMETOOLONG);
@@ -112,7 +129,7 @@ fn split<'a>(
             source, dir, name: &mut name[..stem.len() + digits], digits,
             next: 0, created: Vec::new(), keep, silent,
         };
-        let result = Sections::new(&bytes)?.split(args, |section| output.write(section));
+        let result = Sections::new(&bytes)?.split(args, compile, |section| output.write(section));
         if result.is_err() && !keep {
             output.remove_created();
         }
