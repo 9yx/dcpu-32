@@ -40,6 +40,8 @@ exit
 
 `cksum [file...]` 通过 POSIX 打印十进制 CRC 和、字节大小以及每个文件的名称。无操作数以及操作数为 `-` 时，它读取标准输入并打印和与大小。文件和管道以固定大小的块读取。[代码](src/bin/cksum.rs) · [客户机检查](../tests/cksum.py)
 
+`make` 根据显式规则构建目标。它默认读取 `makefile` 或 `Makefile`，支持多个 `-f` 文件，并通过 POSIX 检查依赖项的修改时间。配方由客户机 shell 执行。使用 `make -n target` 打印配方，使用 `make -q target` 检查是否需要更新。目前支持显式规则、文件和命令行宏，以及顺序构建。[入口](src/bin/make.rs) · [规则解析器](src/bin/make/description.rs) · [客户机检查](../tests/make.py)
+
 `cmp [-l|-s] file1 file2` 比较两个文件，或者如果其中一个操作数是 `-`，则比较文件和标准输入。默认情况下，它打印第一个差异的位置，从 1 开始计数字节和行。`-l` 以八进制形式列出不同的字节对。`-s` 抑制输出。返回码在匹配时为 0，在差异时为 1，在错误时为 2。[代码](src/bin/cmp.rs) · [客户机检查](../tests/cmp.py)
 
 `realpath [-E|-e] file` 在解引用符号链接后打印绝对路径。默认情况下以及使用 `-e` 时，路径必须存在。`-E` 允许缺少最后一个组件，包括悬空符号链接的目标，前提是所有中间目录都存在。同时指定时，最后一个标志生效。[代码](src/bin/realpath.rs) · [客户机检查](../tests/realpath.py)

@@ -1,0 +1,113 @@
+"""Check make recipes, dependencies, and timestamps through both guest boot profiles."""
+from io import BytesIO
+from pathlib import Path
+from subprocess import run
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+emulator, direct, ninep, make, shell, cat, touch, echo = sys.argv[1:]
+rules = b""".POSIX:
+WORD = initial
+LABEL = $(WORD)
+all: /tmp/out /tmp/once
+/tmp/out: /tmp/input
+	@echo "$(LABEL):$?" > $@
+/tmp/once:
+	@echo first > $@
+/tmp/dry:
+	@echo dry > /tmp/dry
+forced:
+	+@echo forced > /tmp/forced
+broken:
+	@false
+independent:
+	@echo independent > /tmp/independent
+recursive:
+	@$(MAKE) -f /extra.mk inherited
+cycle: other
+other: cycle
+"""
+extra = b""".SILENT: extra
+extra: ; echo accessory
+inherited: ; @echo "$(WORD)"
+"""
+script = b"""set -e
+echo input > /tmp/input
+/bin/touch -t 200001010000 /tmp/input
+cd /
+/bin/make WORD=command
+/bin/cat /tmp/out /tmp/once
+/bin/touch -t 200001010001 /tmp/out
+/bin/make -q /tmp/out
+/bin/make WORD=unexpected
+/bin/cat /tmp/out
+/bin/touch -t 200001010002 /tmp/input
+if /bin/make -q /tmp/out; then exit 31; else test "$?" -eq 1; fi
+WORD=environment /bin/make -e /tmp/out
+/bin/cat /tmp/out
+/bin/make -n /tmp/dry forced > /tmp/dry-log
+test ! -f /tmp/dry
+/bin/cat /tmp/dry-log
+/bin/cat /tmp/forced
+/bin/make -st /tmp/dry
+test -f /tmp/dry
+test ! -s /tmp/dry
+if /bin/make -k broken independent 2>/tmp/ignored; then exit 32; else test "$?" -eq 2; fi
+/bin/cat /tmp/independent
+if /bin/make cycle 2>/tmp/ignored; then exit 33; else test "$?" -eq 2; fi
+/bin/cat /tmp/ignored
+/bin/make -f /Makefile -f /extra.mk extra
+/bin/make 'WORD=two words' recursive
+echo 'inline: ; @echo hash#value' | /bin/make -f - inline
+echo make-ok
+"""
+expected = b"\n".join([
+    b"$ . /checks",
+    b"command:/tmp/input",
+    b"first",
+    b"command:/tmp/input",
+    b"environment:/tmp/input",
+    b"echo dry > /tmp/dry",
+    b"echo forced > /tmp/forced",
+    b"forced",
+    b"independent",
+    b"make: cycle: dependency cycle",
+    b"accessory",
+    b"two words",
+    b"hash#value",
+    b"make-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
+with TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    disk = directory / "make.ustar"
+    events = directory / "uart.events"
+    with tarfile.open(disk, "w", format=tarfile.USTAR_FORMAT) as archive:
+        entry = tarfile.TarInfo("bin")
+        entry.type = tarfile.DIRTYPE
+        entry.mode = 0o755
+        archive.addfile(entry)
+        for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo)):
+            entry = archive.gettarinfo(path, arcname=f"bin/{name}")
+            entry.mode = 0o755
+            with Path(path).open("rb") as program:
+                archive.addfile(entry, program)
+        for name, contents in (("Makefile", rules), ("extra.mk", extra), ("checks", script)):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(contents)
+            archive.addfile(entry, BytesIO(contents))
+    events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
+    for image in (direct, ninep):
+        result = run(
+            [emulator, "run", image, "250000000", "--ram-mib", "32",
+             "--disk-ro", str(disk), "--events", str(events)],
+            capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0 and b"Halted " in result.stderr, result
+        assert result.stdout == expected, (image, result.stdout, expected, result.stderr)
+
+print("make dependencies, timestamps, options, macro precedence and shell recipes passed in both profiles")

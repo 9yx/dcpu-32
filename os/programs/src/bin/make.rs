@@ -1,0 +1,312 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "make/build.rs"]
+mod build;
+#[path = "make/description.rs"]
+mod description;
+
+use alloc::vec::Vec;
+
+use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
+use dcpu32_user::{close, open_mode, read, spawn::posix_spawn, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_WRONLY};
+
+use build::{Options, Port, Timestamp};
+use description::{split, Automatic, Description, Origin};
+
+dcpu32_programs::entry!(run);
+
+#[global_allocator]
+static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+const NAME: &[u8] = b"make";
+
+#[derive(Default)]
+struct Invocation {
+    options: Options,
+    files: Vec<Vec<u8>>,
+    goals: Vec<Vec<u8>>,
+    macros: Vec<(Vec<u8>, Vec<u8>)>,
+    environment_overrides: bool,
+    dump: bool,
+    no_inference_defaults: bool,
+}
+
+impl Invocation {
+    fn args<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>) -> Result<(), ()> {
+        let mut args = args.peekable();
+        while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
+            if option == b"--" { break; }
+            let mut flags = &option[1..];
+            while let Some((&flag, rest)) = flags.split_first() {
+                flags = rest;
+                match flag {
+                    b'e' => self.environment_overrides = true,
+                    b'i' => self.options.ignore = true,
+                    b'k' => self.options.keep_going = true,
+                    b'S' => self.options.keep_going = false,
+                    b'n' => self.options.dry_run = true,
+                    b'p' => self.dump = true,
+                    b'q' => self.options.question = true,
+                    b'r' => self.no_inference_defaults = true,
+                    b's' => self.options.silent = true,
+                    b't' => self.options.touch = true,
+                    b'f' => {
+                        let file = if rest.is_empty() { args.next().ok_or(())? } else { rest };
+                        self.files.push(file.to_vec());
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+        for operand in args {
+            if let Some((name, value)) = split(operand, b'=').filter(|(name, _)| !name.is_empty()) {
+                self.macros.push((name.to_vec(), value.to_vec()));
+            } else {
+                self.goals.push(operand.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn makeflags(&self) -> Vec<u8> {
+        let mut result = b"MAKEFLAGS=".to_vec();
+        let mut flags = Vec::new();
+        for (included, flag) in [
+            (self.environment_overrides, b'e'), (self.options.ignore, b'i'), (self.options.keep_going, b'k'),
+            (self.options.dry_run, b'n'), (self.dump, b'p'), (self.options.question, b'q'),
+            (self.no_inference_defaults, b'r'), (self.options.silent, b's'), (self.options.touch, b't'),
+        ] {
+            if included { flags.push(flag); }
+        }
+        if !flags.is_empty() {
+            result.push(b'-');
+            result.extend(flags);
+        }
+        for (name, value) in &self.macros {
+            if result.len() > b"MAKEFLAGS=".len() { result.push(b' '); }
+            escape_flag(&mut result, name);
+            result.push(b'=');
+            escape_flag(&mut result, value);
+        }
+        result
+    }
+}
+
+fn flag_operands(flags: &[u8]) -> Vec<Vec<u8>> {
+    let mut operands = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = flags.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => current.push(bytes.next().unwrap_or(b'\\')),
+            b' ' | b'\t' => {
+                if !current.is_empty() { operands.push(core::mem::take(&mut current)); }
+            }
+            _ => current.push(byte),
+        }
+    }
+    if !current.is_empty() { operands.push(current); }
+    // Historical MAKEFLAGS can contain a group of options with no leading '-'.
+    if let Some(first) = operands.first_mut() {
+        if first.iter().all(|byte| b"eikSnpqrst".contains(byte)) {
+            first.insert(0, b'-');
+        }
+    }
+    operands
+}
+
+fn escape_flag(output: &mut Vec<u8>, input: &[u8]) {
+    for &byte in input {
+        if matches!(byte, b' ' | b'\t' | b'\\') { output.push(b'\\'); }
+        output.push(byte);
+    }
+}
+
+fn run(start: &Startup<'_>) -> i32 {
+    let mut invocation = Invocation::default();
+    let inherited = start.environment_value(c"MAKEFLAGS")
+        .map_or_else(Vec::new, |flags| flag_operands(flags.to_bytes()));
+    if invocation.args(inherited.iter().map(Vec::as_slice)).is_err()
+        || !invocation.files.is_empty() || !invocation.goals.is_empty()
+    {
+        diagnostic(NAME, b"MAKEFLAGS", b"invalid inherited options");
+        return 2;
+    }
+    if invocation.args(start.operands()).is_err() {
+        diagnostic(NAME, b"", b"usage: make [-eiknpqrstS] [-f makefile] [macro=value ...] [target ...]");
+        return 2;
+    }
+    let mut description = Description::default();
+    description.define(b"MAKE", start.name().unwrap_or(b"make"), Origin::Default);
+    description.define(b"SHELL", b"/bin/sh", Origin::Default);
+    if !invocation.no_inference_defaults {
+        for (name, value) in [(b"AR".as_slice(), b"ar".as_slice()), (b"CC", b"c17"), (b"CFLAGS", b""), (b"LDFLAGS", b"")] {
+            description.define(name, value, Origin::Default);
+        }
+    }
+    let environment_origin = if invocation.environment_overrides { Origin::OverrideEnvironment } else { Origin::Environment };
+    for entry in start.environment() {
+        if let Some((name, value)) = split(entry, b'=') {
+            if !matches!(name, b"SHELL" | b"MAKEFLAGS") {
+                description.define(name, value, environment_origin);
+            }
+        }
+    }
+    for (name, value) in &invocation.macros {
+        description.define(name, value, Origin::CommandLine);
+    }
+    let makeflags = invocation.makeflags();
+    description.define(b"MAKEFLAGS", &makeflags[b"MAKEFLAGS=".len()..], Origin::CommandLine);
+    if !load_description(&mut description, &invocation.files) {
+        return 2;
+    }
+    if invocation.dump && dump_description(&description).is_err() {
+        return 2;
+    }
+    if invocation.goals.is_empty() {
+        if let Some(goal) = &description.first_goal {
+            invocation.goals.push(goal.clone());
+        } else {
+            diagnostic(NAME, b"", b"no default target");
+            return 2;
+        }
+    }
+    let shell = match description.expand(b"$(SHELL)", Automatic::default()) {
+        Ok(shell) if !shell.is_empty() => shell,
+        _ => {
+            diagnostic(NAME, b"SHELL", b"invalid shell path");
+            return 2;
+        }
+    };
+    let mut environment: Vec<_> = start.environment()
+        .filter(|entry| !entry.starts_with(b"MAKEFLAGS=")).collect();
+    environment.push(&makeflags);
+    let mut port = Guest { environment, shell };
+    build::run(&description, &invocation.goals, &invocation.options, &mut port)
+}
+
+fn load_description(description: &mut Description, files: &[Vec<u8>]) -> bool {
+    if files.is_empty() {
+        for path in [b"makefile".as_slice(), b"Makefile"] {
+            match input(path, read_file) {
+                Ok(data) => return parse_description(description, path, &data),
+                Err(ENOENT) => (),
+                Err(_) => {
+                    diagnostic(NAME, path, b"cannot read makefile");
+                    return false;
+                }
+            }
+        }
+        // Explicit existing file targets are valid even without a makefile.
+        return true;
+    }
+    files.iter().all(|path| match input(path, read_file) {
+        Ok(data) => parse_description(description, path, &data),
+        Err(_) => {
+            diagnostic(NAME, path, b"cannot read makefile");
+            false
+        }
+    })
+}
+
+fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
+    let mut data = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let count = read(fd, &mut chunk)?;
+        if count == 0 { return Ok(data); }
+        data.try_reserve(count).map_err(|_| dcpu32_user::ENOMEM)?;
+        data.extend_from_slice(&chunk[..count]);
+    }
+}
+
+fn parse_description(description: &mut Description, path: &[u8], data: &[u8]) -> bool {
+    if let Err((line, message)) = description.parse(data) {
+        let mut digits = [0; 20];
+        let mut location = path.to_vec();
+        location.push(b':');
+        location.extend_from_slice(number(line as u64, &mut digits));
+        diagnostic(NAME, &location, message);
+        return false;
+    }
+    true
+}
+
+fn dump_description(description: &Description) -> Result<(), u32> {
+    for (name, value) in description.macros() {
+        write_all(1, name)?;
+        write_all(1, b" = ")?;
+        write_all(1, value)?;
+        write_all(1, b"\n")?;
+    }
+    for (target, rule) in &description.rules {
+        write_all(1, target)?;
+        write_all(1, b":")?;
+        for dependency in &rule.prerequisites {
+            write_all(1, b" ")?;
+            write_all(1, dependency)?;
+        }
+        write_all(1, b"\n")?;
+        for recipe in &rule.recipes {
+            write_all(1, b"\t")?;
+            write_all(1, recipe)?;
+            write_all(1, b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+struct Guest<'a> {
+    environment: Vec<&'a [u8]>,
+    shell: Vec<u8>,
+}
+
+impl Port for Guest<'_> {
+    fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()> {
+        match stat(path) {
+            Ok(info) => Ok(Some((info.st_mtim.tv_sec, info.st_mtim.tv_nsec))),
+            Err(ENOENT) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn echo(&mut self, recipe: &[u8]) -> Result<(), ()> {
+        write_all(1, recipe).and_then(|()| write_all(1, b"\n")).map_err(|_| ())
+    }
+
+    fn execute(&mut self, recipe: &[u8], ignore_failure: bool) -> Result<bool, ()> {
+        let mode = if ignore_failure { b"-c".as_slice() } else { b"-ec" };
+        let pid = posix_spawn(&self.shell, None, None, &[&self.shell, mode, recipe], &self.environment)
+            .map_err(|_| ())?;
+        loop {
+            match waitpid(pid, 0) {
+                Ok((_, status)) => return Ok(status == 0),
+                Err(EINTR) => (),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    fn touch(&mut self, target: &[u8], quiet: bool) -> Result<(), ()> {
+        if !quiet {
+            write_all(1, b"touch ").map_err(|_| ())?;
+            self.echo(target)?;
+        }
+        match utimensat(AT_FDCWD, target, None, 0) {
+            Ok(()) => Ok(()),
+            Err(ENOENT) => {
+                let fd = open_mode(target, O_CREAT | O_WRONLY, 0o666).map_err(|_| ())?;
+                close(fd).map_err(|_| ())
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    fn diagnostic(&mut self, target: &[u8], message: &[u8]) {
+        diagnostic(NAME, target, message);
+    }
+}

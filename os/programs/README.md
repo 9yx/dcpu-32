@@ -34,6 +34,8 @@ The first command `cat` prints the saved path `/bin`, and the pipeline prints th
 
 `cksum [file...]` prints the decimal CRC sum via POSIX, the size in bytes, and the name of each file. Without operands and for the operand `-`, it reads standard input and prints the sum and size. Files and pipes are read in fixed-size chunks. [Code](src/bin/cksum.rs) · [Guest check](../tests/cksum.py)
 
+`make` builds targets declared with explicit rules. It loads `makefile` or `Makefile` by default, accepts multiple `-f` files, and checks dependency modification times through POSIX. Recipes run in the guest shell. Use `make -n target` to print recipes or `make -q target` to check whether a target needs updating. The current implementation covers explicit rules, file and command-line macros, and sequential builds. [Entry point](src/bin/make.rs) · [Rule parser](src/bin/make/description.rs) · [Guest check](../tests/make.py)
+
 `cmp [-l|-s] file1 file2` compares two files, or a file and standard input if one of the operands is `-`. By default, it prints the position of the first difference, counting bytes and lines from one. `-l` lists the differing byte pairs in octal form. `-s` suppresses output. The return code is 0 on match, 1 on difference, 2 on error. [Code](src/bin/cmp.rs) · [Guest check](../tests/cmp.py)
 
 `realpath [-E|-e] file` prints the absolute path after dereferencing symlinks. By default and with `-e`, the path must exist. `-E` allows a missing final component, including the target of a dangling symlink, if all intermediate directories exist. When specified together, the last flag takes effect. [Code](src/bin/realpath.rs) · [Guest check](../tests/realpath.py)

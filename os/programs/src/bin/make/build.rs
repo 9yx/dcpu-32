@@ -1,0 +1,170 @@
+//! Evaluate dependency rules against a file and recipe execution port.
+use alloc::{collections::BTreeMap, vec::Vec};
+
+use super::description::{Automatic, Description, Rule};
+
+pub(super) type Timestamp = (i64, i32);
+
+pub(super) trait Port {
+    fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()>;
+    fn echo(&mut self, recipe: &[u8]) -> Result<(), ()>;
+    fn execute(&mut self, recipe: &[u8], ignore_failure: bool) -> Result<bool, ()>;
+    fn touch(&mut self, target: &[u8], quiet: bool) -> Result<(), ()>;
+    fn diagnostic(&mut self, target: &[u8], message: &[u8]);
+}
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub dry_run: bool,
+    pub question: bool,
+    pub touch: bool,
+    pub silent: bool,
+    pub ignore: bool,
+    pub keep_going: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ResultStamp {
+    stamp: Option<Timestamp>,
+    updated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Visiting,
+    Finished(Result<ResultStamp, ()>),
+}
+
+pub(super) fn run(description: &Description, goals: &[Vec<u8>], options: &Options, port: &mut impl Port) -> i32 {
+    let mut build = Build { description, options, port, state: BTreeMap::new() };
+    let mut out_of_date = false;
+    let mut failed = false;
+    for goal in goals {
+        match build.visit(goal, 0) {
+            Ok(result) => out_of_date |= result.updated,
+            Err(()) => {
+                failed = true;
+                if !options.keep_going { break; }
+            }
+        }
+    }
+    if failed { 2 } else { i32::from(options.question && out_of_date) }
+}
+
+struct Build<'a, P> {
+    description: &'a Description,
+    options: &'a Options,
+    port: &'a mut P,
+    state: BTreeMap<Vec<u8>, State>,
+}
+
+impl<P: Port> Build<'_, P> {
+    fn visit(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
+        match self.state.get(target) {
+            Some(State::Finished(result)) => return *result,
+            Some(State::Visiting) => return self.error(target, b"dependency cycle"),
+            None => (),
+        }
+        // Keep malformed or generated makefiles from exhausting the guest stack.
+        if depth == 128 {
+            return self.error(target, b"dependency nesting exceeds 128 targets");
+        }
+        self.state.insert(target.to_vec(), State::Visiting);
+        let result = self.update(target, depth);
+        *self.state.get_mut(target).expect("registered target") = State::Finished(result);
+        result
+    }
+
+    fn update(&mut self, target: &[u8], depth: usize) -> Result<ResultStamp, ()> {
+        let phony = self.special(b".PHONY", target, false);
+        let stamp = if phony { None } else {
+            self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
+        };
+        let rule = self.description.rules.get(target);
+        let default = self.description.rules.get(b".DEFAULT".as_slice());
+        if rule.is_none() && !phony && stamp.is_none() && default.is_none() {
+            return self.error(target, b"no rule to make target");
+        }
+        let ordinary_file = rule.is_none() && !phony && stamp.is_some();
+        let fallback = if ordinary_file { None } else { default };
+        let recipes = rule.filter(|rule| !rule.recipes.is_empty())
+            .or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
+        let dependencies = rule.map_or(&[][..], |rule| rule.prerequisites.as_slice());
+        let mut newer = Vec::new();
+        let mut first = None;
+        let mut failed = false;
+        for prerequisite in dependencies {
+            // Evaluation is sequential, so a WAIT boundary is already observed.
+            if prerequisite == b".WAIT" { continue; }
+            first.get_or_insert(prerequisite.as_slice());
+            match self.visit(prerequisite, depth + 1) {
+                Ok(result) if stamp.is_none() || result.stamp > stamp || result.updated => {
+                    if !newer.is_empty() { newer.push(b' '); }
+                    newer.extend_from_slice(prerequisite);
+                }
+                Ok(_) => (),
+                Err(()) => {
+                    failed = true;
+                    if !self.options.keep_going { break; }
+                }
+            }
+        }
+        if failed { return Err(()); }
+        if stamp.is_some() && newer.is_empty() {
+            return Ok(ResultStamp { stamp, updated: false });
+        }
+        let automatic = Automatic {
+            target, first: first.unwrap_or(if rule.is_none() { target } else { b"" }), newer: &newer,
+        };
+        if self.options.touch && !phony && !recipes.is_empty() {
+            self.port.touch(target, self.options.silent || self.special(b".SILENT", target, true))
+                .map_err(|()| self.port.diagnostic(target, b"cannot touch target"))?;
+        }
+        self.execute(target, recipes, automatic)?;
+        Ok(ResultStamp { stamp, updated: true })
+    }
+
+    fn execute(&mut self, target: &[u8], recipes: &[Vec<u8>], automatic: Automatic<'_>) -> Result<(), ()> {
+        let silent = self.options.silent || self.special(b".SILENT", target, true);
+        let ignore = self.options.ignore || self.special(b".IGNORE", target, true);
+        for recipe in recipes {
+            let mut command = recipe.trim_ascii_start();
+            let (mut quiet, mut tolerate, mut force) = (false, ignore, false);
+            loop {
+                match command.first() {
+                    Some(b'@') => quiet = true,
+                    Some(b'-') => tolerate = true,
+                    Some(b'+') => force = true,
+                    _ => break,
+                }
+                command = command[1..].trim_ascii_start();
+            }
+            if (self.options.question || self.options.touch) && !force {
+                continue;
+            }
+            let command = self.description.expand(command, automatic)
+                .map_err(|message| self.port.diagnostic(target, message))?;
+            if command.trim_ascii().is_empty() { continue; }
+            if !silent && (!quiet || self.options.dry_run) {
+                self.port.echo(&command).map_err(|()| self.port.diagnostic(target, b"cannot write recipe"))?;
+            }
+            if (force || !self.options.dry_run) && !self.port.execute(&command, tolerate).unwrap_or(false) {
+                if !tolerate {
+                    return self.error(target, b"recipe failed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn special(&self, name: &[u8], target: &[u8], empty_applies: bool) -> bool {
+        self.description.rules.get(name).is_some_and(|Rule { prerequisites, .. }| {
+            (empty_applies && prerequisites.is_empty()) || prerequisites.iter().any(|entry| entry == target)
+        })
+    }
+
+    fn error<T>(&mut self, target: &[u8], message: &[u8]) -> Result<T, ()> {
+        self.port.diagnostic(target, message);
+        Err(())
+    }
+}

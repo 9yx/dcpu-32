@@ -21,7 +21,7 @@ SHELL_ETC := passwd group hosts networks protocols services console-login
 SHELL_FILES := $(addprefix rootfs/etc/,$(SHELL_ETC)) rootfs/$(MAN_CATALOG) rootfs/$(ASCII_CHARMAP) $(addprefix rootfs/,$(LOCALE_SOURCES))
 TEXT_EXTRAS := bc compress uncompress zcat
 SHELL_TOOLS := sh cat dd gencat msgfmt xgettext gettext ngettext expr grep sed diff patch ed pr cal paste comm join tr od file ar nm strip asa what compress uncompress zcat pax strings nl split csplit fold expand unexpand iconv locale localedef echo pwd true false sync tee head tail cut sort tsort uniq basename dirname wc link unlink touch date time bpfprof timeout nohup logger ipcs ipcrm uuencode uudecode sleep kill env xargs nice renice id logname who mesg write ps getconf pathchk uname tty stty tabs chmod man \
-	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp
+	tput fuser bc more ctags test mkdir rmdir ln rm cp mv printf mkfifo ls find df du cksum cmp realpath readlink chown chgrp make
 SHELL_EXES := $(addprefix $(BINS)/,$(SHELL_TOOLS))
 
 .PHONY: image emulator run check shell-check shell-image shell shell-9p shell-direct exfat-image exfat-check graphics graphics-check user-window user-window-check user-system-menu-check bench-wc c-runtime
@@ -461,6 +461,7 @@ check: run $(OUT)/programs.bin shell-check dynamic-loader-check tcp-check bpfpro
 	python3 tests/df.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/df" "$(BINS)/echo" "$(OUT)/df-recovery.bin" "$(OUT)/df-device.bin"
 	python3 tests/du.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/du" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/cksum.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/cksum" "$(BINS)/cat" "$(BINS)/echo"
+	python3 tests/make.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/make" "$(BINS)/sh" "$(BINS)/cat" "$(BINS)/touch" "$(BINS)/echo"
 	python3 tests/cmp.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)"
 	python3 tests/realpath.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/realpath" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"
 	python3 tests/readlink.py "$(EMU)" "$(OUT)/shell.bin" "$(OUT)/shell-9p.bin" "$(BINS)/readlink" "$(BINS)/echo" "$(BINS)/ln" "$(BINS)/mkdir"

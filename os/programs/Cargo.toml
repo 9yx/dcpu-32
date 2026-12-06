@@ -280,6 +280,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "make"
+test = false
+bench = false
+
+[[bin]]
 name = "uniq"
 test = false
 bench = false

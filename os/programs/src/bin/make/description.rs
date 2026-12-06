@@ -1,0 +1,331 @@
+//! Parse makefile descriptions and expand macros without accessing the guest.
+use alloc::{collections::BTreeMap, vec::Vec};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Origin {
+    Default,
+    Environment,
+    File,
+    OverrideEnvironment,
+    CommandLine,
+}
+
+struct Macro {
+    origin: Origin,
+    value: Vec<u8>,
+    immediate: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Rule {
+    pub prerequisites: Vec<Vec<u8>>,
+    pub recipes: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct Description {
+    macros: BTreeMap<Vec<u8>, Macro>,
+    pub rules: BTreeMap<Vec<u8>, Rule>,
+    pub first_goal: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Automatic<'a> {
+    pub target: &'a [u8],
+    pub first: &'a [u8],
+    pub newer: &'a [u8],
+}
+
+type ParseError = &'static [u8];
+const EXPANSION_DEPTH: usize = 64;
+const EXPANSION_BYTES: usize = 1024 * 1024;
+
+impl Description {
+    pub fn define(&mut self, name: &[u8], value: &[u8], origin: Origin) {
+        if self.macros.get(name).is_some_and(|entry| entry.origin > origin) {
+            return;
+        }
+        self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate: false });
+    }
+
+    pub fn parse(&mut self, input: &[u8]) -> Result<(), (usize, ParseError)> {
+        if input.contains(&0) {
+            return Err((1, b"NUL byte in makefile"));
+        }
+        let mut lines = input.split_inclusive(|&byte| byte == b'\n').enumerate();
+        let mut targets = Vec::new();
+        let mut has_recipe = false;
+        while let Some((line_number, line)) = lines.next() {
+            let recipe = line.starts_with(b"\t");
+            let mut line = line.strip_suffix(b"\n").unwrap_or(line).to_vec();
+            while trailing_escape(&line) {
+                let Some((_, next)) = lines.next() else { break; };
+                let next = next.strip_suffix(b"\n").unwrap_or(next);
+                if recipe {
+                    line.push(b'\n');
+                    line.extend_from_slice(next.strip_prefix(b"\t").unwrap_or(next));
+                } else {
+                    line.pop();
+                    line.push(b' ');
+                    line.extend_from_slice(trim_left(next));
+                }
+            }
+
+            let result = if recipe && !targets.is_empty() {
+                self.add_recipe(&targets, &line[1..], &mut has_recipe)
+            } else {
+                let parts = strip_comment(&line, assignment(trim(&line)).is_none());
+                let text = trim(&parts);
+                if text.is_empty() {
+                    continue;
+                }
+                targets.clear();
+                has_recipe = false;
+                self.parse_rule(text, &mut targets, &mut has_recipe)
+            };
+            result.map_err(|error| (line_number + 1, error))?;
+        }
+        Ok(())
+    }
+
+    fn parse_rule(&mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool) -> Result<(), ParseError> {
+        if let Some((name, operator, value)) = assignment(line) {
+            return self.assign(name, operator, value);
+        }
+        let (header, recipe) = split(line, b';').map_or((line, None), |(header, recipe)| (header, Some(recipe)));
+        let expanded = self.expand(header, Automatic::default())?;
+        let (names, dependencies) = split(&expanded, b':').ok_or(b"expected a target rule" as ParseError)?;
+        if dependencies.starts_with(b":") {
+            return Err(b"double-colon rules are unsupported");
+        }
+        let prerequisites: Vec<_> = words(dependencies).map(<[u8]>::to_vec).collect();
+        targets.extend(words(names).map(<[u8]>::to_vec));
+        if targets.is_empty() {
+            return Err(b"rule has no targets");
+        }
+        for target in &*targets {
+            if self.first_goal.is_none() && (!target.starts_with(b".") || target.contains(&b'/')) {
+                self.first_goal = Some(target.clone());
+            }
+            self.rules.entry(target.clone()).or_default().prerequisites.extend(prerequisites.iter().cloned());
+        }
+        if let Some(recipe) = recipe {
+            self.add_recipe(targets, trim_left(recipe), has_recipe)?;
+        }
+        Ok(())
+    }
+
+    fn add_recipe(&mut self, targets: &[Vec<u8>], recipe: &[u8], has_recipe: &mut bool) -> Result<(), ParseError> {
+        for target in targets {
+            let rule = self.rules.get_mut(target).expect("parsed target");
+            if !*has_recipe && !rule.recipes.is_empty() {
+                return Err(b"target has more than one recipe");
+            }
+            rule.recipes.push(recipe.to_vec());
+        }
+        *has_recipe = true;
+        Ok(())
+    }
+
+    fn assign(&mut self, name: &[u8], operator: u8, value: &[u8]) -> Result<(), ParseError> {
+        let old = self.macros.get(name);
+        if old.is_some_and(|entry| entry.origin > Origin::File) || (operator == b'?' && old.is_some()) {
+            return Ok(());
+        }
+        let immediate = operator == b':' || (operator == b'+' && old.is_some_and(|entry| entry.immediate));
+        let value = if immediate { self.expand(value, Automatic::default())? } else { value.to_vec() };
+        let mut destination = if operator == b'+' {
+            self.macros.remove(name).map_or_else(Vec::new, |entry| entry.value)
+        } else {
+            Vec::new()
+        };
+        if !destination.is_empty() && !value.is_empty() {
+            destination.push(b' ');
+        }
+        destination.extend_from_slice(&value);
+        self.macros.insert(name.to_vec(), Macro { origin: Origin::File, value: destination, immediate });
+        Ok(())
+    }
+
+    pub fn expand(&self, input: &[u8], automatic: Automatic<'_>) -> Result<Vec<u8>, ParseError> {
+        let mut output = Vec::new();
+        self.expand_into(input, automatic, 0, &mut output)?;
+        Ok(output)
+    }
+
+    fn expand_into(&self, mut input: &[u8], automatic: Automatic<'_>, depth: usize, output: &mut Vec<u8>) -> Result<(), ParseError> {
+        if depth >= EXPANSION_DEPTH {
+            return Err(b"recursive macro expansion");
+        }
+        while let Some(index) = input.iter().position(|&b| b == b'$') {
+            append(output, &input[..index])?;
+            input = &input[index + 1..];
+            let Some((&first, remaining)) = input.split_first() else { return Err(b"missing macro name after '$'"); };
+            if first == b'$' {
+                append(output, b"$")?;
+                input = remaining;
+                continue;
+            }
+
+            let single = [first];
+            let name = match first {
+                b'(' | b'{' => {
+                    let end = closing_delimiter(remaining, first).ok_or(b"unterminated macro reference" as ParseError)?;
+                    input = &remaining[end + 1..];
+                    &remaining[..end]
+                }
+                _ => {
+                    input = remaining;
+                    &single
+                }
+            };
+            self.expand_reference(name, automatic, depth + 1, output)?;
+        }
+        append(output, input)
+    }
+
+    fn expand_reference(&self, name: &[u8], automatic: Automatic<'_>, depth: usize, output: &mut Vec<u8>) -> Result<(), ParseError> {
+        let (name, replacement) = split(name, b':')
+            .and_then(|(name, spec)| split(spec, b'=').map(|pair| (name, Some(pair))))
+            .unwrap_or((name, None));
+        let auto = match name {
+            b"@" => Some(automatic.target),
+            b"<" => Some(automatic.first),
+            b"?" => Some(automatic.newer),
+            b"*" => Some(stem(automatic.target)),
+            b"@D" => Some(directory(automatic.target)),
+            b"@F" => Some(basename(automatic.target)),
+            b"<D" => Some(directory(automatic.first)),
+            b"<F" => Some(basename(automatic.first)),
+            _ => None,
+        };
+        if let Some(value) = auto {
+            return append(output, value);
+        }
+        let Some(entry) = self.macros.get(name) else { return Ok(()); };
+        if let Some((before, after)) = replacement {
+            let mut value = Vec::new();
+            if entry.immediate {
+                append(&mut value, &entry.value)?;
+            } else {
+                self.expand_into(&entry.value, automatic, depth, &mut value)?;
+            }
+            let mut words = words(&value).peekable();
+            while let Some(word) = words.next() {
+                if let Some(base) = word.strip_suffix(before) {
+                    append(output, base)?;
+                    append(output, after)?;
+                } else {
+                    append(output, word)?;
+                }
+                if words.peek().is_some() {
+                    append(output, b" ")?;
+                }
+            }
+            Ok(())
+        } else if entry.immediate {
+            append(output, &entry.value)
+        } else {
+            self.expand_into(&entry.value, automatic, depth, output)
+        }
+    }
+
+    pub fn macros(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.macros.iter().map(|(name, entry)| (name.as_slice(), entry.value.as_slice()))
+    }
+}
+
+pub(super) fn split(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    let index = bytes.iter().position(|&byte| byte == at)?;
+    Some((&bytes[..index], &bytes[index + 1..]))
+}
+
+fn assignment(line: &[u8]) -> Option<(&[u8], u8, &[u8])> {
+    let (left, value) = split(line, b'=')?;
+    let operator = left.last().copied().filter(|byte| matches!(byte, b':' | b'+' | b'?')).unwrap_or(b'=');
+    let name = if operator == b':' { left.trim_ascii_end().strip_suffix(b"::").unwrap_or(&left[..left.len() - 1]) }
+               else if operator == b'=' { left }
+               else { &left[..left.len() - 1] };
+    let name = trim(name);
+    (!name.is_empty() && name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
+        .then_some((name, operator, trim_left(value)))
+}
+
+pub(super) fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|&byte| matches!(byte, b' ' | b'\t')).filter(|word| !word.is_empty())
+}
+
+fn trim_left(text: &[u8]) -> &[u8] {
+    &text[text.iter().position(|&byte| !matches!(byte, b' ' | b'\t')).unwrap_or(text.len())..]
+}
+
+fn trim(text: &[u8]) -> &[u8] {
+    trim_left(text).trim_ascii_end()
+}
+
+fn trailing_escape(line: &[u8]) -> bool {
+    line.iter().rev().take_while(|&&byte| byte == b'\\').count() % 2 != 0
+}
+
+fn strip_comment(line: &[u8], allow_inline_recipe: bool) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut rule = false;
+    for (index, &byte) in line.iter().enumerate() {
+        rule |= byte == b':';
+        if byte == b';' && allow_inline_recipe && rule {
+            result.extend_from_slice(&line[index..]);
+            break;
+        }
+        if byte == b'#' {
+            if trailing_escape(&result) {
+                result.pop();
+            } else {
+                break;
+            }
+        }
+        result.push(byte);
+    }
+    result
+}
+
+fn closing_delimiter(input: &[u8], open: u8) -> Option<usize> {
+    let close = if open == b'(' { b')' } else { b'}' };
+    let mut depth = 1;
+    for (index, &byte) in input.iter().enumerate() {
+        if byte == open {
+            depth += 1;
+        }
+        if byte == close {
+            depth -= 1;
+            if depth == 0 { return Some(index); }
+        }
+    }
+    None
+}
+
+fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ParseError> {
+    if bytes.len() > EXPANSION_BYTES - output.len() {
+        return Err(b"expanded macro value is too long");
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn basename(name: &[u8]) -> &[u8] {
+    name.rsplit(|&byte| byte == b'/').next().unwrap_or(name)
+}
+
+fn directory(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&byte| byte == b'/') {
+        Some(0) => &name[..1],
+        Some(index) => &name[..index],
+        None => b".",
+    }
+}
+
+fn stem(name: &[u8]) -> &[u8] {
+    match basename(name).iter().rposition(|&byte| byte == b'.') {
+        Some(index) => &name[..name.len() - basename(name).len() + index],
+        None => name,
+    }
+}
