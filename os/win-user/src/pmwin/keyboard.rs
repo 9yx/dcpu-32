@@ -5,6 +5,11 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+mod characters;
+pub use characters::KeyboardCharacterTable;
+mod translate;
+pub use translate::{KeyComposition, KeyboardDeadKey, KeyboardTranslation};
+
 const HEADER_BYTES: usize = 22;
 const RANGE_HEADER_BYTES: usize = 2;
 
@@ -69,6 +74,7 @@ impl<'a> ScanTable<'a> {
                 rows = rest;
             }
         }
+        table.validate_modifiers()?;
         Some(table)
     }
 
@@ -138,14 +144,15 @@ impl KeyboardScanTable {
         Some(Self { kind, bytes })
     }
 
+    fn view(&self) -> Option<ScanTable<'_>> {
+        // The resource parser validated the immutable bytes when loading.
+        let layers = usize::from(word(&self.bytes, 18)?);
+        let offset = usize::from(word(&self.bytes, 20)?);
+        Some(ScanTable { kind: self.kind, data: &self.bytes, layer_offsets: &self.bytes[offset..offset + 2 * layers] })
+    }
+
     fn query_scan_id(&self, virtual_key: u16) -> u8 {
-        if self.bytes.is_empty() {
-            return default_scan_id(virtual_key);
-        }
-        // Construction validated all rows. Each call reads the first layer.
-        let offset = usize::from(word(&self.bytes, 20).unwrap());
-        let table = ScanTable { kind: self.kind, data: &self.bytes, layer_offsets: &self.bytes[offset..offset+2] };
-        table.query_scan_id(virtual_key).unwrap_or_default()
+        self.view().map_or_else(|| default_scan_id(virtual_key), |table| table.query_scan_id(virtual_key).unwrap_or_default())
     }
 }
 

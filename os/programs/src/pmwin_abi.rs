@@ -248,6 +248,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_fill_pattern,
     engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
+    translate_keyboard_message,
+    load_character_table,
     load_scan_table,
     set_scan_table,
     query_scan_table,
@@ -423,6 +425,40 @@ extern "C" fn query_scan_table<'a>(
 
 extern "C" fn scan_id_from_virtual_key(layout: &KeyboardLayout<'_>, key: u16) -> u16 {
     layout.scan_id(key)
+}
+
+extern "C" fn translate_keyboard_message(
+    state: &mut dcpu32_win_user::pmwin::KeyboardTranslation, layout: &KeyboardLayout<'_>,
+    characters: &dcpu32_win_user::pmwin::KeyboardCharacterTable,
+    composition: &dcpu32_win_user::pmwin::KeyboardComposition<'_>, message: &mut Message,
+) -> u32 {
+    u32::from(state.translate(layout, characters, composition.dead_keys, message))
+}
+
+extern "C" fn load_character_table(
+    fd: i32, page: u16, out: &mut Option<dcpu32_win_user::pmwin::KeyboardCharacterTable>,
+) -> i32 {
+    use dcpu32_user::encoding::pm::{CodePage, DEFAULT};
+    use dcpu32_win_user::pmwin::KeyboardCharacterTable;
+
+    let table = if fd == -1 {
+        let page = if page == 0 { DEFAULT as u16 } else { page };
+        let Some(destination) = CodePage::from_id(u32::from(page)) else { return 0; };
+        let glyph_page = CodePage::from_id(850).unwrap();
+        Some(KeyboardCharacterTable::system(page, |glyph| match (page, glyph) {
+            (_, 0 | 255) | (437, 189 | 190) => 0,
+            (437, 239) => 39,
+            (437, 247) => b',',
+            (437, 249) => b'"',
+            _ => glyph_page.decode(glyph).and_then(|value| destination.encode(value)).unwrap_or_default(),
+        }))
+    } else {
+        let Some(module) = window::read_resource_module(fd) else { return 0; };
+        KeyboardCharacterTable::from_resource(&module, page)
+    };
+    let Some(table) = table else { return 0; };
+    *out = Some(table);
+    1
 }
 
 extern "C" fn load_scan_table(

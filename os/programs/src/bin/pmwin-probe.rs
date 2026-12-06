@@ -788,6 +788,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     check_accel_tables(&entry, &thread, anchor)?;
     check_text_resources(&entry, &thread, anchor)?;
     check_scan_tables(&entry)?;
+    check_character_tables(&entry)?;
+    check_key_translation(&entry)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -5090,6 +5092,120 @@ fn check_scan_tables(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> R
     let closed = close(fd).map_err(|_| line!());
     let removed = unlink(path).map_err(|_| line!());
     result.and(closed).and(removed)
+}
+
+#[inline(never)]
+fn check_character_tables(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::KeyboardCharacterTable;
+
+    type Load = extern "C" fn(i32, u16, &mut Option<KeyboardCharacterTable>) -> i32;
+    type Set = for<'a> extern "C" fn(
+        &mut Option<&'a KeyboardCharacterTable>, Option<&'a KeyboardCharacterTable>,
+    ) -> Option<&'a KeyboardCharacterTable>;
+    type Query = for<'a> extern "C" fn(&Option<&'a KeyboardCharacterTable>) -> Option<&'a KeyboardCharacterTable>;
+    let load: Load = unsafe { core::mem::transmute(entry(203, b"WINLOADCHARXLATETBL")?) };
+    let set: Set = unsafe { core::mem::transmute(entry(205, b"WINSETCHARXLATETBL")?) };
+    let query: Query = unsafe { core::mem::transmute(entry(207, b"WINQUERYCHARXLATETBL")?) };
+
+    let mut system = None;
+    if load(-1, 0, &mut system) != 1 || load(-1, u16::MAX, &mut system) != 0 {
+        return Err(line!());
+    }
+    let system = system.as_ref().ok_or(line!())?;
+    if system.code_page() != 437 || system.character(65) != Some(65)
+        || system.character(239) != Some(39) || system.character(189).is_some()
+    {
+        return Err(line!());
+    }
+
+    let mut module = [0; 166];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    module[64 + 28] = 1;
+    module[64 + 34] = 64;
+    module[64 + 36] = 72;
+    module[64 + 38] = 76;
+    module[64 + 50] = 4;
+    module[64 + 52] = 1;
+    module[64 + 54] = 1;
+    module[128..132].copy_from_slice(&[9, 0, 22, 0]);
+    module[136..140].copy_from_slice(&[14, 0, 0x52, 3]);
+    module[144..].copy_from_slice(&[
+        14, 0, b'X', b'C', 0x52, 3, 1, 0, 14, 0, 0, 0, 0, 0,
+        65, 0, 66, 0, 0x21, 0, 0x3f, 0,
+    ]);
+
+    let path = b"/tmp/pmwin-characters.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let mut loaded = None;
+        if load(fd, 850, &mut loaded) != 1 || load(fd, 437, &mut loaded) != 0
+            || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64)
+        {
+            return Err(line!());
+        }
+        let custom = loaded.as_ref().ok_or(line!())?;
+        if custom.code_page() != 850 || custom.character(65) != Some(0x21)
+            || custom.character(66) != Some(0x3f) || custom.character(67).is_some()
+        {
+            return Err(line!());
+        }
+        let mut selected = Some(system);
+        if set(&mut selected, Some(custom)).is_none_or(|old| !core::ptr::eq(old, system))
+            || query(&selected).is_none_or(|table| !core::ptr::eq(table, custom))
+            || set(&mut selected, None).is_none_or(|old| !core::ptr::eq(old, custom))
+            || query(&selected).is_some() || set(&mut selected, Some(system)).is_some()
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd).map_err(|_| line!());
+    let removed = unlink(path).map_err(|_| line!());
+    result.and(closed).and(removed)
+}
+
+#[inline(never)]
+fn check_key_translation(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{
+        KeyComposition, KeyboardCharacterTable, KeyboardComposition, KeyboardDeadKey, KeyboardLayout,
+        KeyboardTranslation, WM_CHAR,
+    };
+
+    let translate: extern "C" fn(
+        &mut KeyboardTranslation, &KeyboardLayout<'_>, &KeyboardCharacterTable, &KeyboardComposition<'_>, &mut Message,
+    ) -> u32 = unsafe { core::mem::transmute(entry(208, b"WINVKEYGLYPHCHARXLATE")?) };
+    let mut state = KeyboardTranslation::default();
+    let layout = KeyboardLayout::default();
+    let charset = KeyboardCharacterTable::system(850, |byte| byte);
+    let no_dead_keys = KeyboardComposition { dead_keys: &[] };
+    let acute = KeyboardComposition { dead_keys: &[KeyboardDeadKey {
+        glyph: 39, accent: 39, combinations: &[KeyComposition { glyph: 97, combined: 160 }],
+    }] };
+    for (scan, input, flags, character, virtual_key, status, composition) in [
+        (0x1e, 4, 5, 97, 0, 1, &no_dead_keys),
+        (0x2a, 4, 6, 0, 9, 1, &no_dead_keys),
+        (0x1e, 12, 13, 65, 0, 1, &no_dead_keys),
+        (0x2a, 68, 70, 0, 9, 1, &no_dead_keys),
+        (0x3b, 4, 6, 0, 32, 1, &no_dead_keys),
+        (0x1e, 68, 68, 0, 0, 0, &no_dead_keys),
+        (0x28, 4, 0x205, 39, 0, 1, &acute),
+        (0x1e, 4, 0x405, 160, 0, 1, &acute),
+        (0x28, 4, 0x205, 39, 0, 1, &acute),
+        (0x2d, 4, 0x805, 120, 0, 1, &acute),
+    ] {
+        let header = scan << 24 | 1 << 16;
+        let mut message = Message { id: WM_CHAR, param1: header | input, ..Message::default() };
+        if translate(&mut state, &layout, &charset, composition, &mut message) != status
+            || message.param1 != header | flags || message.param2 != virtual_key << 16 | character
+        {
+            return Err(line!());
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]
