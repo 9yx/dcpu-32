@@ -74,14 +74,15 @@ pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], optio
         let (pending_stat, bytes) = snapshot(&pending_path).map_err(|_| b"cannot read checkout reservation".as_slice())?;
         let records: Vec<_> = pending::records(&bytes).collect::<Result<_, _>>()?;
         let checkout = pick_checkout(&records, &author, options.revision)?;
-        let remaining: Vec<u8> = records.iter().filter(|record| !core::ptr::eq(*record, checkout))
-            .flat_map(|record| record.line.iter().copied()).collect();
+        let others = || records.iter().filter(|record| !core::ptr::eq(*record, checkout));
+        let remaining: Vec<u8> = others().flat_map(|record| record.line.iter().copied()).collect();
+        let reserved: Vec<_> = others().map(|record| record.next).collect();
         let id = checkout.next;
         let (source_stat, source) = snapshot(&working_path)?;
         let (archive_stat, archive) = snapshot(&archive_path)?;
         let update = history::commit(&archive, &checkout.selection, NewDelta {
             id, source: &source, author: &author, timestamp: &timestamp,
-            ignore: options.ignore, report: options.report,
+            ignore: options.ignore, report: options.report, reserved: &reserved,
         }, &editor, |policy| {
             let prompted;
             let list = if options.requests.is_none() && policy.validator.is_some() {

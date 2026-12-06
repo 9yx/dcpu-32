@@ -18,8 +18,8 @@ impl<'a> Changes<'a> {
         let valid = match (name, remove) {
             (b'l', _) => value == b"a" || (remove && value.is_empty())
                 || (!value.is_empty() && value.split(|&byte| byte == b',').all(|field| release(field).is_some())),
-            (b'b' | b'c' | b'd' | b'f' | b'i' | b'j' | b'm' | b'q' | b't' | b'v', true) => value.is_empty(),
-            (b'b' | b'j', false) => value.is_empty(),
+            (b'b' | b'c' | b'd' | b'f' | b'i' | b'j' | b'm' | b'n' | b'q' | b't' | b'v', true) => value.is_empty(),
+            (b'b' | b'j' | b'n', false) => value.is_empty(),
             (b'c', false) => release(value).is_some(),
             (b'f', false) => release(value).is_some_and(|release| release < 9999),
             (b'd', false) => sid(value).is_ok(),

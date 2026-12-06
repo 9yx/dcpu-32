@@ -1044,8 +1044,8 @@ test ! -e s.reject
 /bin/sccs admin -n -fi s.empty
 /bin/sccs admin -iinitial s.demo
 if /bin/sccs admin -fiinvalid s.demo 2>/dev/null; then exit 71; fi
-/bin/sccs admin '-fibuild %I% tag' s.demo
-test "$(/bin/sccs prs -d:KV: s.demo)" = 'build %I% tag'
+/bin/sccs admin '-fibuild %I% tag ' s.demo
+test "$(/bin/sccs prs -d:KV: s.demo)" = 'build %I% tag '
 if /bin/sccs get -s s.demo 2>/dev/null; then exit 72; fi
 test ! -e demo
 if /bin/sccs get -sp s.demo > captured 2>/dev/null; then exit 73; fi
@@ -1055,11 +1055,11 @@ test "$(/bin/sccs get -skp s.demo)" = 'plain %K%'
 /bin/sccs edit -s s.demo
 /bin/cp s.demo saved
 /bin/cp p.demo reservation
-echo 'build %I% wrong' > demo
+echo 'build %I% tag' > demo
 if /bin/sccs delta -syreject s.demo 2>/dev/null; then exit 74; fi
 /bin/cmp saved s.demo
 /bin/cmp reservation p.demo
-test "$(/bin/cat demo)" = 'build %I% wrong'
+test "$(/bin/cat demo)" = 'build %I% tag'
 test ! -e z.demo
 echo 'label build %I% tag end' > demo
 /bin/sccs delta -syaccept s.demo
@@ -1076,6 +1076,53 @@ echo sccs-identification-ok
 """
 sccs_identification_expected = b"""$ /bin/sh /sccs-identification-checks
 sccs-identification-ok
+$ exit 0
+console: stopped
+"""
+
+sccs_null_deltas_script = br"""set -e
+cd /tmp
+echo 'initial %I%' > initial
+/bin/sccs admin -fn -fj -fb -iinitial s.demo
+test "$(/bin/sccs prs -d:ND: s.demo)" = yes
+/bin/sccs get -esg -r3 s.demo
+/bin/sccs get -es -r5 s.demo
+echo 'fifth %I%' > demo
+/bin/cp s.demo saved
+/bin/cp p.demo reservations
+if /bin/sccs delta -syunavailable -r5.1 s.demo 2>/dev/null; then exit 70; fi
+/bin/cmp saved s.demo
+/bin/cmp reservations p.demo
+test "$(/bin/cat demo)" = 'fifth %I%'
+test ! -e z.demo
+echo 'third %I%' > demo
+/bin/sccs delta -sythird -r3.1 s.demo
+test "$(/bin/sccs get -sp -r2.1 s.demo)" = 'initial 2.1'
+test "$(/bin/sccs prs -r2.1 -d:C: s.demo)" = 'AUTO NULL DELTA'
+echo 'fifth %I%' > demo
+/bin/sccs delta -syfifth -r5.1 s.demo
+test "$(/bin/sccs get -sp -r3.1 s.demo)" = 'third 3.1'
+test "$(/bin/sccs get -sp -r4.1 s.demo)" = 'initial 4.1'
+test "$(/bin/sccs get -sp -r5.1 s.demo)" = 'fifth 5.1'
+test ! -e p.demo
+/bin/sccs get -bes -r2.1 s.demo
+echo 'branch %I%' > demo
+/bin/sccs delta -sybranch s.demo
+test "$(/bin/sccs get -sp -r2.1.1.1 s.demo)" = 'branch 2.1.1.1'
+/bin/sccs admin -dn s.demo
+test "$(/bin/sccs prs -d:ND: s.demo)" = no
+/bin/sccs get -es -r7 s.demo
+echo 'seventh %I%' > demo
+/bin/sccs delta -syseventh s.demo
+test "$(/bin/sccs get -sp -r7.1 s.demo)" = 'seventh 7.1'
+status=0
+/bin/sccs val -s -r6.1 s.demo || status=$?
+test "$status" = 4
+/bin/sccs admin -h s.demo
+echo sccs-null-deltas-ok
+"""
+sccs_null_deltas_expected = b"""$ /bin/sh /sccs-null-deltas-checks
+sccs-null-deltas-ok
 $ exit 0
 console: stopped
 """
@@ -2083,6 +2130,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-admin-checks", sccs_admin_script),
             ("sccs-admin-metadata-checks", sccs_admin_metadata_script),
             ("sccs-identification-checks", sccs_identification_script),
+            ("sccs-null-deltas-checks", sccs_null_deltas_script),
             ("sccs-edit-checks", sccs_edit_script),
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
@@ -2167,6 +2215,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-admin-checks\nexit 0\n", sccs_admin_expected),
         (b"/bin/sh /sccs-admin-metadata-checks\nexit 0\n", sccs_admin_metadata_expected),
         (b"/bin/sh /sccs-identification-checks\nexit 0\n", sccs_identification_expected),
+        (b"/bin/sh /sccs-null-deltas-checks\nexit 0\n", sccs_null_deltas_expected),
         (b"/bin/sh /sccs-edit-checks\nexit 0\n", sccs_edit_expected),
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),

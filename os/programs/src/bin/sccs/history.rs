@@ -48,6 +48,7 @@ struct Trace<'a> {
     serial: u32,
     encoded: bool,
     identification: Option<&'a [u8]>,
+    null_deltas: bool,
     include: BTreeSet<u32>,
     exclude: BTreeSet<u32>,
     ignore: BTreeSet<u32>,
@@ -416,6 +417,7 @@ struct Header<'a> {
     flags: &'a [u8],
     description: &'a [u8],
     identification: Option<&'a [u8]>,
+    null_deltas: bool,
 }
 
 fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<'_>>) -> Result<Header<'a>, DecodeError> {
@@ -449,6 +451,7 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
     let mut ceiling = u32::MAX;
     let mut locks = b"".as_slice();
     let mut identification = None;
+    let mut null_deltas = false;
     let start = section_offset(archive, lines);
     let flags = loop {
         let line = lines.next().ok_or(FORMAT)?;
@@ -463,9 +466,12 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
             Some(b'q') => custom = value,
             Some(b'b') => branches = true,
             Some(b'j') => joint = true,
-            Some(b'i') => identification = Some(
-                raw_value.strip_prefix(b" ").or_else(|| raw_value.strip_prefix(b"\t")).unwrap_or(raw_value)
-            ),
+            Some(b'n') => null_deltas = true,
+            Some(b'i') => {
+                let value = line[line_offset(line, flag) + 1..].strip_suffix(b"\n").ok_or(FORMAT)?;
+                identification = Some(value.strip_prefix(b" ").or_else(|| value.strip_prefix(b"\t")).unwrap_or(value));
+            }
+
             Some(b'f') if edit.is_some() => floor = number(value)?,
             Some(b'c') if edit.is_some() => ceiling = number(value)?,
             Some(b'l') if edit.is_some() => locks = value,
@@ -483,7 +489,7 @@ fn read_header<'a>(archive: &'a [u8], lines: &mut Lines<'a>, edit: Option<&Edit<
     let description = &archive[start..line_offset(archive, end)];
 
     Ok(Header { module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks,
-        users, flags, description, identification })
+        users, flags, description, identification, null_deltas })
 
 }
 
@@ -655,7 +661,7 @@ fn decode_revision<'a>(
     edit: Option<&Edit<'_>>, trace: Option<&NewDelta<'_>>,
 ) -> Result<Revision<'a>, DecodeError> {
     let (mut lines, deltas) = read_deltas(archive)?;
-    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks, identification, .. } =
+    let Header { module: named_module, kind, validator, custom, default_sid, encoded, branches, joint, floor, ceiling, locks, identification, null_deltas, .. } =
         read_header(archive, &mut lines, edit)?;
 
     let (prefix, count) = selection.revision.or(default_sid).map(sid).transpose()?.unwrap_or(([0; 4], 0));
@@ -736,7 +742,7 @@ fn decode_revision<'a>(
             body: lines.clone().next().map_or(archive.len(), |line| line_offset(archive, line)),
             lines: Vec::new(), predecessor: selected,
             serial: deltas.keys().next_back().ok_or(FORMAT)?.checked_add(1).ok_or(FORMAT)?,
-            encoded, identification, include: included, exclude: excluded,
+            encoded, identification, null_deltas, include: included, exclude: excluded,
             ignore: listed_deltas(&deltas, new.ignore)?,
             ids: deltas.values().filter(|delta| !delta.removed).map(|delta| delta.sid).collect(),
         })
@@ -823,6 +829,7 @@ pub(super) struct NewDelta<'a> {
     pub timestamp: &'a [u8],
     pub ignore: Option<&'a [u8]>,
     pub report: bool,
+    pub reserved: &'a [&'a [u8]],
 }
 
 pub(super) struct Notes {
@@ -854,6 +861,29 @@ pub(super) fn commit<'a>(
     check_identification(delta.source, trace.identification)?;
     let (id, count) = sid(delta.id)?;
     if !matches!(count, 2 | 4) || trace.ids.contains(&id) { return Err(b"SCCS delta SID is already used or invalid"); }
+    let [base_release, _, base_branch, _] = sid(revision.id)?.0;
+    let [release, level, branch, _] = id;
+    let first_skipped = if trace.null_deltas && base_branch == 0 && branch == 0 && level == 1
+        && release > base_release.saturating_add(1)
+    {
+        if release > 9999 { return Err(b"SCCS null deltas require release numbers at most 9999"); }
+        base_release + 1
+    } else {
+        release
+    };
+    let null_releases: Vec<_> = (first_skipped..release).filter(|&release| {
+        !trace.ids.range([release, 0, 0, 0]..[release + 1, 0, 0, 0]).any(|sid| sid[2] == 0)
+    }).collect();
+    if !null_releases.is_empty() {
+        for &reserved in delta.reserved {
+            let [release, _, branch, _] = sid(reserved)?.0;
+            if branch == 0 && null_releases.binary_search(&release).is_ok() {
+                return Err(b"skipped SCCS release is checked out");
+            }
+        }
+    }
+    let serial = trace.serial.checked_add(null_releases.len() as u32).ok_or(FORMAT)?;
+    let predecessor = if null_releases.is_empty() { trace.predecessor } else { serial - 1 };
     if !trace.encoded && needs_encoding(delta.source) {
         return Err(b"working file needs a binary SCCS history");
     }
@@ -871,12 +901,7 @@ pub(super) fn commit<'a>(
     if notes.comment.contains(&0) { return Err(b"invalid SCCS delta comment"); }
     let mut output = b"\x01h00000\n".to_vec();
     output.extend_from_slice(format!("\x01s {:05}/{:05}/{:05}\n", inserted.min(99999), deleted.min(99999), unchanged.min(99999)).as_bytes());
-    output.extend_from_slice(b"\x01d D ");
-    for field in [delta.id, delta.timestamp, delta.author] {
-        output.extend_from_slice(field);
-        output.push(b' ');
-    }
-    output.extend_from_slice(format!("{} {}\n", trace.serial, trace.predecessor).as_bytes());
+    write_delta_header(&mut output, delta.id, &delta, serial, predecessor);
     for (record, references) in [(b"\x01i", &trace.include), (b"\x01x", &trace.exclude)] {
         if !references.is_empty() {
             output.extend_from_slice(record);
@@ -894,11 +919,18 @@ pub(super) fn commit<'a>(
         output.push(b'\n');
     }
     output.extend_from_slice(b"\x01e\n");
+    for (index, release) in null_releases.into_iter().enumerate().rev() {
+        let null_serial = trace.serial + index as u32;
+        let previous = if index == 0 { trace.predecessor } else { null_serial - 1 };
+        output.extend_from_slice(b"\x01s 00000/00000/00000\n");
+        write_delta_header(&mut output, format!("{release}.1").as_bytes(), &delta, null_serial, previous);
+        output.extend_from_slice(b"\x01c AUTO NULL DELTA\n\x01e\n");
+    }
     output.extend_from_slice(&archive[8..trace.body]);
 
-    let deletion = format!("\x01D {}\n", trace.serial);
-    let insertion = format!("\x01I {}\n", trace.serial);
-    let end = format!("\x01E {}\n", trace.serial);
+    let deletion = format!("\x01D {serial}\n");
+    let insertion = format!("\x01I {serial}\n");
+    let end = format!("\x01E {serial}\n");
     let mut cursor = trace.body;
     for change in &changes {
         let removed = &trace.lines[change.before.clone()];
@@ -970,6 +1002,15 @@ fn decode_binary(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
         output.extend_from_slice(&chunk[..count]);
     }
     Err(INVALID)
+}
+
+fn write_delta_header(output: &mut Vec<u8>, id: &[u8], delta: &NewDelta<'_>, serial: u32, predecessor: u32) {
+    output.extend_from_slice(b"\x01d D ");
+    for field in [id, delta.timestamp, delta.author] {
+        output.extend_from_slice(field);
+        output.push(b' ');
+    }
+    output.extend_from_slice(format!("{serial} {predecessor}\n").as_bytes());
 }
 
 fn expand_keywords(raw: &[u8], id: &[u8], module: &[u8], kind: &[u8], custom: &[u8]) -> Vec<u8> {
