@@ -2141,6 +2141,55 @@ $ exit 0
 console: stopped
 """
 
+sccs_release_selection_script = br"""set -e
+cd /tmp
+echo 'first %I%' > initial
+/bin/sccs admin -fb -iinitial s.release
+/bin/sccs get -es -r5 s.release
+read base next author date time < p.release
+test "$base/$next" = 1.1/5.1
+echo 'fifth %I%' > release
+/bin/sccs delta -syfifth s.release
+test "$(/bin/sccs get -sp -r3 s.release)" = 'first 1.1'
+test "$(/bin/sccs get -sp -r6 s.release)" = 'fifth 5.1'
+if /bin/sccs get -sp -r3.1 s.release 2>/dev/null; then exit 70; fi
+/bin/sccs get -es -r3 s.release
+read base next author date time < p.release
+test "$base/$next" = 1.1/1.1.1.1
+echo 'branch %I%' > release
+/bin/sccs delget -sybranch s.release
+test "$(/bin/cat release)" = 'branch 1.1.1.1'
+test "$(/bin/sccs get -spt s.release)" = 'fifth 5.1'
+test "$(/bin/sccs get -spt -r3 s.release)" = 'branch 1.1.1.1'
+test "$(/bin/sccs get -spt -r6 s.release)" = 'fifth 5.1'
+/bin/sccs get -es -r1.1.1 s.release
+read base next author date time < p.release
+test "$base/$next" = 1.1.1.1/1.1.1.2
+echo 'checkpoint %I%' > release
+/bin/sccs deledit -sycheckpoint s.release
+test "$(/bin/cat release)" = 'checkpoint %I%'
+read base next author date time < p.release
+test "$base/$next" = 1.1.1.2/1.1.1.3
+/bin/sccs unget -s s.release
+/bin/sccs admin -fd3 s.release
+test "$(/bin/sccs get -sp s.release)" = 'first 1.1'
+test "$(/bin/sccs get -spt s.release)" = 'checkpoint 1.1.1.2'
+test "$(/bin/sccs get -sp -r5.1 s.release)" = 'fifth 5.1'
+/bin/sccs admin -dd s.release
+/bin/sccs get -esg -r6 s.release
+read base next author date time < p.release
+test "$base/$next" = 5.1/6.1
+/bin/sccs unget -sn s.release
+/bin/sccs admin -r2 -iinitial s.start
+if /bin/sccs get -sp -r1 s.start 2>/dev/null; then exit 71; fi
+echo sccs-release-selection-ok
+"""
+sccs_release_selection_expected = b"""$ /bin/sh /sccs-release-selection-checks
+sccs-release-selection-ok
+$ exit 0
+console: stopped
+"""
+
 sccs_cutoff_script = br"""set -e
 cd /tmp
 /bin/cp /s.cutoff s.demo
@@ -2291,6 +2340,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-fix-checks", sccs_fix_script),
             ("sccs-fix-rollback-checks", sccs_fix_rollback_script),
             ("sccs-cutoff-checks", sccs_cutoff_script), ("s.cutoff", sccs_cutoff_history),
+            ("sccs-release-selection-checks", sccs_release_selection_script),
             ("sccs-create-checks", sccs_create_script),
             ("sccs-diffs-checks", sccs_diffs_script),
             ("sccs-clean-checks", sccs_clean_script),
@@ -2379,6 +2429,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-fix-checks\nexit 0\n", sccs_fix_expected),
         (b"/bin/sh /sccs-fix-rollback-checks\nexit 0\n", sccs_fix_rollback_expected),
         (b"/bin/sh /sccs-cutoff-checks\nexit 0\n", sccs_cutoff_expected),
+        (b"/bin/sh /sccs-release-selection-checks\nexit 0\n", sccs_release_selection_expected),
         (b"/bin/sh /sccs-create-checks\nexit 0\n", sccs_create_expected),
         (b"/bin/sh /sccs-diffs-checks\nexit 0\n", sccs_diffs_expected),
         (b"/bin/sh /sccs-clean-checks\nexit 0\n", sccs_clean_expected),

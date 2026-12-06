@@ -687,15 +687,15 @@ fn decode_revision<'a>(
     let mut ranked = None;
     let mut selected = 0;
     for (&serial, delta) in &deltas {
-        if delta.removed || (new_release == 0 && delta.sid[..count] != prefix[..count])
-            || (!selection.top && count < 3 && delta.sid[2] != 0)
+        let matches = if count == 1 { delta.sid[0] <= prefix[0] } else { delta.sid[..count] == prefix[..count] };
+        if delta.removed || !matches || (!selection.top && count < 3 && delta.sid[2] != 0)
         {
             continue;
         }
         if let Some(cutoff) = selection.cutoff {
             if report::Date::from_delta(delta)? > cutoff { continue; }
         }
-        let rank = if selection.top { [serial, 0, 0, 0] } else { delta.sid };
+        let rank = if selection.top { [delta.sid[0], serial, 0, 0] } else { delta.sid };
         if ranked.is_none_or(|previous| rank > previous) {
             selected = serial;
             ranked = Some(rank);

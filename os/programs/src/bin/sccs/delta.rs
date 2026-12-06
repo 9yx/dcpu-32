@@ -60,7 +60,7 @@ fn usage() -> i32 {
     2
 }
 
-pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<(), Error> {
+pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], options: &Options<'_>) -> Result<Vec<u8>, Error> {
     let (archive_path, working_path, _) = layout.paths(path)?;
     edit::locked(&archive_path, || {
         let author = edit::identity()?;
@@ -121,7 +121,7 @@ pub(super) fn record(start: &Startup<'_>, layout: Layout<'_>, path: &[u8], optio
             write_all(1, format!("{} inserted\n{} deleted\n{} unchanged\n",
                 update.inserted, update.deleted, update.unchanged).as_bytes()).map_err(report_error)?;
         }
-        Ok(())
+        Ok(id.to_vec())
     })
 }
 

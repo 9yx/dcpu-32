@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use dcpu32_programs::{io::diagnostic, startup::Startup};
 
-use super::{Layout, NAME, Options, delta, get, history::{Selection, report::Date}};
+use super::{Layout, NAME, Options, delta, get, history::report::Date};
 
 pub(super) fn run<'a>(
     start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>, edit: bool,
@@ -11,7 +11,7 @@ pub(super) fn run<'a>(
     let mut args = args.peekable();
     let mut commit = delta::Options { keep: edit, ..delta::Options::default() };
     let mut retrieve = Options {
-        edit, no_output: edit, selection: Selection { top: true, ..Selection::default() },
+        edit, no_output: edit,
         ..Options::default()
     };
     while let Some(word) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
@@ -46,20 +46,27 @@ pub(super) fn run<'a>(
         }
     }
 
-    let files: Vec<_> = args.collect();
-    if files.is_empty() { return usage(); }
+    if args.peek().is_none() { return usage(); }
+    let mut committed = Vec::new();
     let mut failed = false;
-    for &file in &files {
-        if let Err(message) = delta::record(start, layout, file, &commit) {
-            diagnostic(NAME, file, message);
-            failed = true;
+    for file in args {
+        match delta::record(start, layout, file, &commit) {
+            Ok(id) => committed.push((file, id)),
+            Err(message) => {
+                diagnostic(NAME, file, message);
+                failed = true;
+            }
         }
     }
     if failed { return 1; }
 
-    let heading = files.len() > 1;
-    for file in files {
-        if let Err(message) = get(start, layout, file, &retrieve, heading) {
+    let heading = committed.len() > 1;
+    for (file, id) in committed {
+        let mut selection = retrieve.selection;
+        selection.top = selection.cutoff.is_some();
+        selection.revision = (!selection.top).then_some(id.as_slice());
+        let options = Options { selection, ..retrieve };
+        if let Err(message) = get(start, layout, file, &options, heading) {
             diagnostic(NAME, file, message);
             failed = true;
         }

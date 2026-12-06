@@ -64,6 +64,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs get` accepts a directory of histories or a single `-` operand to read history paths from standard input. It skips unrelated and unreadable files in either mode. The report names each file in a batch and shows the retrieved SID and line count. With `-p`, the report goes to standard error while the revision text goes to standard output.
 
+With a release number alone, `sccs get -r3` reads release 3 or the nearest earlier release. A SID with a level or branch component requires a matching revision. `-t` selects the most recently created delta within the selected release and SID prefix.
+
 `sccs get -m` prefixes each line with the SID of the delta that inserted it. `-n` prefixes each line with the module name. With both options, the module comes first and the fields are separated by tabs. `-k` keeps the original keywords in the line text.
 
 Keyword expansion uses the archive basename and absolute path for `%F%` and `%P%`, and the one-based output line number for `%C%`. `%D%`, `%H%` and `%T%` use the guest clock and `TZ`. `%E%`, `%G%` and `%U%` refer to the newest applied delta. `%A%` expands to the SCCS identification string.
