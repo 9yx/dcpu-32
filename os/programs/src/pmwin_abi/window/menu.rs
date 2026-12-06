@@ -3,7 +3,7 @@ use core::{ffi::CStr, ptr, slice};
 use dcpu32_gpi::bitmap::{Bitmap, BitmapResource};
 use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, MenuItemInfo, MenuTemplate, Thread, HWND_OBJECT, HWND_TOP,
-    MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
+    MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ISITEMVALID, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
     MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
     MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
     MM_STARTMENUMODE, MIS_BITMAP, OBJECT_WINDOW, QW_OWNER, QW_PARENT, FID_SYSMENU, WM_CHAR, WM_DESTROY,
@@ -186,7 +186,9 @@ fn find_position(table: &ProcessWindows, hwnd: u32, id: u16, nested: bool) -> Op
     })
 }
 
-pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+pub(in crate::pmwin_abi) extern "C" fn procedure(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
     match message {
         WM_PAINT => paint::paint(thread, hwnd),
         WM_CHAR => tracking::key(thread, hwnd, first, second),
@@ -203,6 +205,7 @@ pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: 
         }
         MM_SELECTITEM => tracking::select(thread, hwnd, first, second as u16 != 0),
         MM_QUERYSELITEMID => tracking::selected_id(hwnd),
+        MM_ISITEMVALID => usize::from(tracking::selectable_item(thread, hwnd, first)),
         WM_SETFOCUS if second == 0 => {
             tracking::end(thread, hwnd, true, false);
             0

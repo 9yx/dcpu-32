@@ -33,7 +33,7 @@ mod dialog;
 pub use dialog::{dialog_point, DialogClass, DialogItem, DialogTemplate};
 mod menu;
 pub use menu::{
-    MenuItem, MenuItemInfo, MenuTemplate, OwnerItem, MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ITEMIDFROMPOSITION,
+    MenuItem, MenuItemInfo, MenuTemplate, OwnerItem, MM_DELETEITEM, MM_ENDMENUMODE, MM_INSERTITEM, MM_ISITEMVALID, MM_ITEMIDFROMPOSITION,
     MM_ITEMPOSITIONFROMID, MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT,
     MM_QUERYITEMTEXTLENGTH, MM_QUERYSELITEMID, MM_REMOVEITEM, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR,
     MM_SETITEMHANDLE, MM_SETITEMTEXT, MM_STARTMENUMODE, MIS_BITMAP, WC_MENU,
@@ -656,4 +656,5 @@ pub struct QueueApi {
     pub size_border_proc: WindowProc,
     pub desktop_proc: WindowProc,
     pub message_box_proc: WindowProc,
+    pub menu_proc: WindowProc,
 }

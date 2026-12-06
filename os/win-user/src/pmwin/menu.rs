@@ -29,6 +29,7 @@ pub const MM_ITEMPOSITIONFROMID: u32 = 0x018f;
 pub const MM_ITEMIDFROMPOSITION: u32 = 0x0190;
 pub const MM_QUERYITEMATTR: u32 = 0x0191;
 pub const MM_SETITEMATTR: u32 = 0x0192;
+pub const MM_ISITEMVALID: u32 = 0x0193;
 
 /// Native MENUITEM returned by the menu control.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

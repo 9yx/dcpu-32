@@ -3000,7 +3000,7 @@ fn check_menu_tracking(
     hab: u32, frame: u32, menu: u32, popup: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::{
-        HK_HELP, HMQ_CURRENT, MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEMATTR, MM_STARTMENUMODE, OBJECT_WINDOW, WM_CHAR,
+        HK_HELP, HMQ_CURRENT, MM_ISITEMVALID, MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEMATTR, MM_STARTMENUMODE, OBJECT_WINDOW, WM_CHAR,
         WM_COMMAND, WM_HELP, WM_INITMENU, WM_MENUSELECT,
     };
 
@@ -3081,6 +3081,9 @@ fn check_menu_tracking(
         || msg.param2 >> 16 != 0x18 || dispatch(thread, hab, Some(&msg)) != 1 || visible(thread, popup) != 1
         || INIT_POPUP.load(Relaxed) != 1
         || send(thread, popup, MM_QUERYSELITEMID as u16, 0, 0) != 100
+        || send(thread, menu, MM_SETITEMATTR as u16, 1, 0x4000_4000) != 1
+        || send(thread, menu, MM_ISITEMVALID as u16, 0x10064, 0) != 1
+        || send(thread, menu, MM_SETITEMATTR as u16, 1, 0x4000) != 1
         || send(thread, menu, WM_CHAR as u16, 2, 0x08_0000) != 1
         || PROPOSED.load(Relaxed) != 100 || command(thread, &mut msg) != 0 || visible(thread, popup) != 1
     {
@@ -3140,12 +3143,13 @@ fn check_menu_edits(
     hab: u32, menu: u32, child: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::{
-        MenuItemInfo, MM_DELETEITEM, MM_INSERTITEM, MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT,
+        MenuItemInfo, MM_DELETEITEM, MM_INSERTITEM, MM_ISITEMVALID, MM_QUERYITEM, MM_QUERYITEMATTR, MM_QUERYITEMCOUNT,
         MM_QUERYITEMTEXT, MM_REMOVEITEM, MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT,
         WC_MENU,
     };
 
     let send_window: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(185, b"MUWNDPROC")?) };
     let send = |thread: &mut Thread<'_>, window, msg, first, second| {
         send_window(thread, window, msg as u16, first, second)
     };
@@ -3158,12 +3162,21 @@ fn check_menu_edits(
     let mut definition = MenuItemInfo { position: -1, style: 1, id: 7, ..MenuItemInfo::default() };
     let label = c"~New".as_ptr() as usize;
     let definition_pointer = core::ptr::from_ref(&definition) as usize;
-    if send(thread, menu, MM_INSERTITEM, definition_pointer, label) != 2
+    if standard(thread, menu, MM_QUERYITEMCOUNT, 0, 0) != 2
+        || standard(thread, menu, MM_ISITEMVALID, 0x10064, 0) != 0
+        || standard(thread, menu, MM_INSERTITEM, definition_pointer, label) != 2
         || send(thread, menu, MM_INSERTITEM, definition_pointer, label) != 3
         || send(thread, menu, MM_SETITEMTEXT, 7, c"Changed".as_ptr() as usize) != 1
         || send(thread, menu, MM_SETITEMHANDLE, 7, 0x4444) != 1
         || send(thread, menu, MM_SETITEMATTR, 0x10064, 0x2000_6000) != 1
         || send(thread, menu, MM_QUERYITEMATTR, 0x10064, 0xf000) != 0xb000
+        || standard(thread, menu, MM_ISITEMVALID, 0x10064, 0) != 1
+        || standard(thread, menu, MM_ISITEMVALID, 100, 0) != 0
+        || standard(thread, menu, MM_ISITEMVALID, 999, 1) != 0
+        || standard(thread, menu, MM_SETITEMATTR, 1, 0x4000_4000) != 1
+        || send(thread, menu, MM_ISITEMVALID, 0x10064, 0) != 0
+        || send(thread, child, MM_ISITEMVALID, 100, 0) != 0
+        || send(thread, menu, MM_SETITEMATTR, 1, 0x4000) != 1
     {
         return Err(line!());
     }

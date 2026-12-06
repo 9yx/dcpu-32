@@ -242,6 +242,8 @@ Rust PM 菜单解析器从字节序列或 RT_MENU 类型的 NE 资源读取版�
 
 WinCreateMenu 根据指定长度的模板创建 PM 菜单。WinLoadMenu 通过 POSIX 描述符读取模板，并保留文件偏移量。父窗口拥有菜单，各子菜单是由包含它的菜单拥有的对象窗口。FCF_MENU 将资源附加为标准框架控件。本地同步消息可查询、插入和编辑菜单项。MM_REMOVEITEM 解除子菜单的关联并保留其窗口，MM_DELETEITEM 则销毁子菜单。GPI 绘制菜单标签、助记键和分隔线。框架较窄时，菜单栏会换行。键盘和指针操作使用菜单的可见布局。菜单暂时取得焦点和指针捕获，并在退出时恢复。所有者可以通过 WM_MENUSELECT 否决命令。对于 MIS_OWNERDRAW 项，所有者通过 WM_MEASUREITEM 指定尺寸，并通过 WM_DRAWITEM 在菜单项的裁剪区域内绘制。对于 MIS_BITMAP 项，WinLoadMenu 在同一 NE 模块中查找二进制或十进制资源 ID。GPI 绘制载入的位图，菜单布局计入位图尺寸。
 
+MUWNDPROC 公开原生 WC_MENU 窗口过程。MM_ISITEMVALID 检查菜单项是否可以选择，并可搜索子菜单。禁用标题会阻止访问已关闭的子菜单，正在操作的子菜单仍可访问。4.99 实现中的第二个消息参数为保留参数。
+
 对于本地 MIS_BITMAP 项，可将有效 GPI Bitmap 的地址作为原生句柄传入 MM_INSERTITEM、MM_SETITEM 或 MM_SETITEMHANDLE。菜单在同步调用期间复制像素和调色板，调用返回后即可释放原位图。句柄相同时，MM_SETITEM 保留原副本。MM_SETITEMHANDLE 更新副本，传入零句柄时清除图像。带指针的菜单消息仅用于本地同步调用。
 
 Rust PM 对话框模板读取器校验 OS/2 NE 的 RT_DIALOG 资源，包括条目树和类名、文本及控件数据的偏移。读取器按模板顺序返回条目，并保留原始代码页中的文本字节。

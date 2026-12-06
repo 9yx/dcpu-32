@@ -100,6 +100,25 @@ fn available(item: &Item) -> bool {
     item.info.style & paint::MIS_SEPARATOR == 0 && item.info.attributes & paint::MIA_DISABLED == 0
 }
 
+pub(super) fn selectable_item(thread: &Thread<'_>, hwnd: u32, first: usize) -> bool {
+    let Some((mut menu, index)) = position(hwnd, first as u16, (first >> 16) as u16 != 0) else { return false; };
+    if edit_menu(menu, |items| items.get(index).is_some_and(available)) != Some(true) {
+        return false;
+    }
+
+    // An open, tracked submenu remains accessible if its heading is disabled.
+    for _ in 0..WINDOW_CAPACITY {
+        if active_root(menu).is_some() { return true; }
+        let owner = query_window(thread, menu, QW_OWNER, 0);
+        match edit_menu(owner, |items| items.iter().find(|item| item.submenu() == menu).map(available)).flatten() {
+            Some(true) => menu = owner,
+            Some(false) => return false,
+            None => return true,
+        }
+    }
+    false
+}
+
 fn neighbor(hwnd: u32, step: i32) -> Option<usize> {
     edit_menu(hwnd, |items| {
         let len = items.len() as i32;
