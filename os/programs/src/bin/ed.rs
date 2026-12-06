@@ -19,6 +19,8 @@ use dcpu32_programs::{
 use dcpu32_user::{
     EINTR, EIO, ENOENT, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, close, isatty, lstat, open,
     open_mode, read, tcflush, write,
+    ffi::{LC_COLLATE, ctype_codeset, locale_name_from_environment, locale_regex_case,
+        named_collation, select_environment_ctype},
     signal::{SIGHUP, SIGINT, SIGQUIT, SigAction, sigaction},
     termios::TCIFLUSH,
 };
@@ -221,7 +223,11 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     }
     let mut io = GuestIo { environment: start.environment().collect() };
-    Editor::new(silent, prompt).run(&mut io, file)
+    let _ = unsafe { select_environment_ctype() };
+    let collation = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
+        .and_then(|name| named_collation(name).ok())
+        .and_then(|profile| profile.pattern_record());
+    Editor::new(silent, prompt, ctype_codeset(), locale_regex_case(), collation).run(&mut io, file)
 }
 
 fn install_signals() -> core::result::Result<(), u32> {

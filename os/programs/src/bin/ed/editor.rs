@@ -1,6 +1,11 @@
 use alloc::{format, rc::Rc, vec::Vec};
 use core::ops::Range;
-use dcpu32_user::regex::{CaptureRegex, MatchOptions, Syntax};
+use dcpu32_user::{
+    encoding::{case::CaseMapping, conversion::LocaleCodeset},
+    ffi::locale_regex_class,
+    locale_data::collation::CollationRecord,
+    regex::{CaptureRegex, MatchOptions, Syntax},
+};
 
 pub(super) type Result<T> = core::result::Result<T, &'static str>;
 
@@ -61,6 +66,9 @@ pub(super) struct Editor<'a> {
     filename: Vec<u8>,
     shell_command: Option<Vec<u8>>,
     pattern: Option<CaptureRegex>,
+    codeset: LocaleCodeset,
+    case: CaseMapping,
+    collation: Option<CollationRecord<'static>>,
     replacement: Option<Vec<Replacement>>,
     error: Option<&'static str>,
     help: bool,
@@ -68,7 +76,10 @@ pub(super) struct Editor<'a> {
 }
 
 impl<'a> Editor<'a> {
-    pub(super) fn new(silent: bool, prompt: Option<&'a [u8]>) -> Self {
+    pub(super) fn new(
+        silent: bool, prompt: Option<&'a [u8]>, codeset: LocaleCodeset, case: CaseMapping,
+        collation: Option<CollationRecord<'static>>,
+    ) -> Self {
         Self {
             buffer: Buffer::default(),
             undo: None,
@@ -82,6 +93,9 @@ impl<'a> Editor<'a> {
             filename: Vec::new(),
             shell_command: None,
             pattern: None,
+            codeset,
+            case,
+            collation,
             replacement: None,
             error: None,
             help: false,
@@ -504,7 +518,7 @@ impl<'a> Editor<'a> {
             }
             b'/' | b'?' => {
                 *input = rest;
-                let (pattern, _) = delimited(input, first, true);
+                let (pattern, _) = delimited(input, core::slice::from_ref(&first), true);
                 self.search(&pattern, first == b'/')?
             }
             b'+' | b'-' => self.buffer.current,
@@ -533,7 +547,9 @@ impl<'a> Editor<'a> {
 
     fn set_pattern(&mut self, bytes: &[u8]) -> Result<()> {
         if !bytes.is_empty() {
-            self.pattern = Some(CaptureRegex::compile(bytes, Syntax::Basic).map_err(|_| "invalid regular expression")?);
+            self.pattern = Some(CaptureRegex::compile_with_ctype(
+                bytes, Syntax::Basic, locale_regex_class, self.collation, self.case, false,
+            ).map_err(|_| "invalid regular expression")?);
         }
         self.pattern.as_ref().map(|_| ()).ok_or("no previous regular expression")
     }
@@ -565,10 +581,11 @@ impl<'a> Editor<'a> {
         mut input: &[u8],
         in_list: bool,
     ) -> Result<()> {
-        let (&delimiter, rest) = input.split_first().ok_or("missing substitution")?;
-        if !valid_delimiter(delimiter) {
+        let &first = input.first().ok_or("missing substitution")?;
+        if !valid_delimiter(first) {
             return Err("invalid substitution delimiter");
         }
+        let (delimiter, rest) = input.split_at(self.codeset.first_character_width(input));
         input = rest;
         let (pattern, closed) = delimited(&mut input, delimiter, true);
         if !closed {
@@ -657,7 +674,11 @@ impl<'a> Editor<'a> {
                     }
                 }
                 if !empty { nonempty_end = Some(end); }
-                search = end + usize::from(empty);
+                search = if empty {
+                    end + self.codeset.first_character_width(&bytes[end..]).max(1)
+                } else {
+                    end
+                };
             }
             if let Some(mut output) = output {
                 output.extend_from_slice(&bytes[copied..]);
@@ -713,10 +734,11 @@ impl<'a> Editor<'a> {
     ) -> Result<bool> {
         let interactive = matches!(command, b'G' | b'V');
         let positive = matches!(command, b'g' | b'G');
-        let (&delimiter, rest) = input.split_first().ok_or("missing regular expression")?;
-        if !valid_delimiter(delimiter) {
+        let &first = input.first().ok_or("missing regular expression")?;
+        if !valid_delimiter(first) {
             return Err("invalid global delimiter");
         }
+        let (delimiter, rest) = input.split_at(self.codeset.first_character_width(input));
         input = rest;
         let (pattern, _) = delimited(&mut input, delimiter, true);
         let list = if interactive {
@@ -989,14 +1011,15 @@ fn decimal(input: &mut &[u8]) -> Result<Option<usize>> {
     Ok(number)
 }
 
-fn delimited(input: &mut &[u8], delimiter: u8, regex: bool) -> (Vec<u8>, bool) {
+fn delimited(input: &mut &[u8], delimiter: &[u8], regex: bool) -> (Vec<u8>, bool) {
     let mut part = Vec::new();
     let mut bracket_start = None;
     while let Some((&byte, rest)) = input.split_first() {
-        *input = rest;
-        if byte == delimiter && bracket_start.is_none() {
+        if let Some(tail) = input.strip_prefix(delimiter).filter(|_| bracket_start.is_none()) {
+            *input = tail;
             return (part, true);
         }
+        *input = rest;
         if let Some(start) = bracket_start {
             if byte == b'[' {
                 if let Some(&kind @ (b':' | b'.' | b'=')) = rest.first() {
@@ -1014,20 +1037,25 @@ fn delimited(input: &mut &[u8], delimiter: u8, regex: bool) -> (Vec<u8>, bool) {
         } else if regex && byte == b'[' {
             bracket_start = Some(part.len());
         }
-        match (byte, rest.split_first()) {
-            (b'\\', Some((&escaped, tail))) => {
-                if escaped != delimiter || if regex {
-                    bracket_start.is_none() && b".[*^$".contains(&delimiter)
-                } else {
-                    b"&%".contains(&delimiter)
-                } {
+        if byte == b'\\' {
+            if let Some(tail) = rest.strip_prefix(delimiter) {
+                let special = if regex {
+                    bracket_start.is_none() && b".[*^$".contains(&delimiter[0])
+                } else { b"&%".contains(&delimiter[0]) };
+                if delimiter.len() == 1 && special {
                     part.push(byte);
                 }
-                part.push(escaped);
+                part.extend_from_slice(delimiter);
                 *input = tail;
+                continue;
             }
-            _ => part.push(byte),
+            if let Some((&escaped, tail)) = rest.split_first() {
+                part.extend_from_slice(&[byte, escaped]);
+                *input = tail;
+                continue;
+            }
         }
+        part.push(byte);
     }
     (part, false)
 }

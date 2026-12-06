@@ -54,12 +54,33 @@ printf ',d\nw\nu\nq\n' | ed -s /tmp/empty
 printf 'undo-after-write:%s\n' "$?"
 printf 'w /tmp/new-empty\nq\n' | ed -s
 test -f /tmp/new-empty; printf 'created-empty:%s\n' "$?"
+LC_ALL=C.UTF-8 ed -s /utf8 < /utf8-edit
+printf 'utf8:%s\n' "$?"
+LC_ALL=ru_RU.CP1251 ed -s /cp1251 < /cp1251-edit
+printf 'cp1251:%s\n' "$?"
+localedef -i /collation -f UTF-8 /tmp/ed-locale >/dev/null &&
+    LOCPATH=/tmp LC_COLLATE=ed-locale ed -s /collated < /collated-edit
+printf 'collation:%s\n' "$?"
 """
 fixtures = {
     "checks": script,
     "old": b"remove\nsame\nwrong\nend\n",
     "new": b"same\n.\nright\nend\n.\n",
     "lines": b"alpha\nbeta\ngamma\nbeta\n",
+    "utf8": "start\nЖ🙂\né🙂\n".encode(),
+    "utf8-edit": r"""/^[[:upper:]]/p
+g🙂[🙂]🙂p
+2s§^\([[:upper:]]\)\(.\)$§\2-\1§p
+3s/x*/-/gp
+1s§st§s\§t§p
+Q
+""".encode(),
+    "cp1251": b"start\n\xc0\n",
+    "cp1251-edit": b"/^[[:upper:]]$/p\nQ\n",
+    "collated": b"c\nch\n",
+    "collated-edit": b"g/^[[.ch.]]$/p\nQ\n",
+    "collation": b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
+                 b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n',
     "launch-failure": b"E !echo " + b"x" * 6000 + b"\nw\nq\n",
     "large": (b"x" * 511 + b"\n") * 18,
     "shell-escape": br"""!echo %
@@ -390,9 +411,9 @@ preserved:0
 ?
 undo-after-write:1
 created-empty:0
-$ exit
-console: stopped
-"""
+""" + "Ж🙂\nЖ🙂\né🙂\n🙂-Ж\n-é-🙂-\ns§tart\nutf8:0\n".encode() + (
+    b"\xc0\ncp1251:0\nch\ncollation:0\n$ exit\nconsole: stopped\n"
+)
 
 
 def add(archive, name, data, mode=0o644):
@@ -408,14 +429,14 @@ with TemporaryDirectory() as directory:
         entry = tarfile.TarInfo("bin")
         entry.type, entry.mode = tarfile.DIRTYPE, 0o755
         archive.addfile(entry)
-        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln", "echo", "mkfifo", "mkdir", "kill", "rm"):
+        for name in ("sh", "ed", "diff", "cp", "cmp", "cat", "printf", "ln", "echo", "mkfifo", "mkdir", "kill", "rm", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in fixtures.items():
             add(archive, name, data)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "750000000", "--ram-mib", "16",
+            [emulator, "run", image, "900000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)
