@@ -20,6 +20,7 @@ use dcpu32_programs::{
 use dcpu32_user::{
     close, fstat, ftruncate, open, open_mode, ENOMEM, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     encoding::conversion::LocaleCodeset,
+    ffi::{ctype_codeset, select_environment_ctype},
     locale_data::collation::UnicodeOrder,
     stat::{S_IFMT, S_IFREG},
 };
@@ -132,12 +133,16 @@ fn run(start: &Startup<'_>) -> i32 {
     let default = args.peek().is_none();
     let mut inputs = args.chain(default.then_some(b"-".as_slice()));
     let collate = collation::from_environment(start);
+    if !options.keys.is_empty() {
+        let _ = unsafe { select_environment_ctype() };
+    }
     let order = Order {
         modifiers: options.modifiers,
         separator: options.separator,
         keys: &options.keys,
         unique: options.unique,
         collate: &collate,
+        codeset: ctype_codeset(),
     };
 
     let result = match options.mode {

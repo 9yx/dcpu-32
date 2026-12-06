@@ -190,6 +190,19 @@ impl LocaleCodeset {
         self.decode_first(bytes).map_or_else(|| usize::from(!bytes.is_empty()), |(_, width)| width)
     }
 
+    /// Return the byte offset after the given number of characters, bounded by the input length.
+    pub fn byte_offset(self, input: &[u8], characters: usize) -> usize {
+        if !matches!(self.0, Encoding::Utf8) || characters >= input.len() {
+            return characters.min(input.len());
+        }
+        let mut offset = 0;
+        for _ in 0..characters {
+            if offset == input.len() { break; }
+            offset += self.first_character_width(&input[offset..]);
+        }
+        offset
+    }
+
     pub(crate) fn decode_first(self, bytes: &[u8]) -> Option<(char, usize)> {
         bytes.first()?;
         self.0.decode(bytes).ok()

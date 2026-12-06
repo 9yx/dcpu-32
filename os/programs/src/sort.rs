@@ -3,6 +3,7 @@
 pub const PATHNAME_ORDER_OPTION: &[u8] = b"--dcpu32-pathname-order";
 
 use core::{cmp::Ordering, ops::Range};
+use dcpu32_user::encoding::conversion::LocaleCodeset;
 
 const BLANKS: u8 = 1 << 0;
 const DICTIONARY: u8 = 1 << 1;
@@ -91,18 +92,18 @@ impl Key {
         })
     }
 
-    fn extract<'a>(&self, line: &'a [u8], separator: Option<&[u8]>, global: Modifiers) -> &'a [u8] {
+    fn extract<'a>(&self, line: &'a [u8], order: &Order<'_>) -> &'a [u8] {
         let bounds = |position: Position, skip: bool| {
-            let mut field = field_range(line, separator, position.field);
+            let mut field = field_range(line, order.separator, position.field);
             if skip {
                 let blanks = line[field.clone()].iter().take_while(|&&byte| is_blank(byte)).count();
                 field.start += blanks;
             }
             field
         };
-        let global_skip = self.local.0 == 0 && global.has(BLANKS);
+        let global_skip = self.local.0 == 0 && order.modifiers.has(BLANKS);
         let first = bounds(self.start, self.skip_start || global_skip);
-        let start = first.start.saturating_add(self.start.character - 1).min(line.len());
+        let start = first.start + order.codeset.byte_offset(&line[first.start..], self.start.character - 1);
         let end = match self.end {
             None => line.len(),
             Some(position) => {
@@ -110,7 +111,7 @@ impl Key {
                 if position.character == 0 {
                     last.end
                 } else {
-                    last.start.saturating_add(position.character).min(line.len())
+                    last.start + order.codeset.byte_offset(&line[last.start..], position.character)
                 }
             }
         };
@@ -197,6 +198,7 @@ pub struct Order<'a> {
     pub keys: &'a [Key],
     pub unique: bool,
     pub collate: &'a Collate<'a>,
+    pub codeset: LocaleCodeset,
 }
 
 impl Order<'_> {
@@ -207,7 +209,7 @@ impl Order<'_> {
         } else {
             self.keys.iter().map(|key| {
                 let modifiers = if key.local.0 == 0 { self.modifiers } else { key.local };
-                let extract = |line| key.extract(line, self.separator, self.modifiers);
+                let extract = |line| key.extract(line, self);
                 modifiers.compare(extract(left), extract(right), self.collate)
             }).find(|&order| order != Ordering::Equal).unwrap_or(Ordering::Equal)
         };
@@ -275,13 +277,14 @@ mod tests {
     #[test]
     fn field_blanks_and_local_overrides_are_independent() {
         let keys = [Key::parse(b"2.2b,2.2b").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp };
+        let codeset = LocaleCodeset::named(b"ISO-8859-1").unwrap();
+        let order = Order { keys: &keys, modifiers: Modifiers(REVERSE), separator: None, unique: true, collate: &<[u8]>::cmp, codeset };
         assert_eq!(order.compare(b"z    ax", b"a by"), Ordering::Less);
         assert_eq!(order.compare(b"z\tax", b"a ax"), Ordering::Equal);
         assert_eq!(field_range(b"word \t", None, 2), 4..6);
         assert_eq!(field_range(b"word \t", None, 3), 6..6);
         let keys = [Key::parse(b"2,2").unwrap()];
-        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp };
+        let order = Order { keys: &keys, modifiers: Modifiers::default(), separator: Some(b":"), unique: true, collate: &<[u8]>::cmp, codeset };
         assert_eq!(order.compare(b"z::x", b"a:a:y"), Ordering::Less);
         assert_eq!(order.compare(b"z::x", b"a::y"), Ordering::Equal);
     }

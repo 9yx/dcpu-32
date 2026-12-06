@@ -771,6 +771,11 @@ pub(super) fn charmap() -> Charmap {
     unsafe { locale_charmap(uselocale(ptr::null_mut())) }
 }
 
+/// Return the encoding selected by the current LC_CTYPE.
+pub fn ctype_codeset() -> LocaleCodeset {
+    LocaleCodeset::for_charmap(charmap())
+}
+
 #[no_mangle]
 pub extern "C" fn __dcpu_mb_cur_max() -> usize {
     if charmap() == Charmap::Utf8 { 4 } else { 1 }
