@@ -20,9 +20,14 @@ pub(crate) static POSIX_NUMERIC: NumericLocale = NumericLocale {
 };
 
 // Russian number symbols and the inherited decimal pattern from Unicode CLDR 48.
-pub(crate) static RUSSIAN_NUMERIC: NumericLocale = NumericLocale {
-    radix: c",", thousands: c" ", grouping: c"\x03", separator: Some(' '),
-};
+const fn russian_numeric(thousands: &'static CStr) -> NumericLocale {
+    NumericLocale { radix: c",", thousands, grouping: c"\x03", separator: Some('\u{a0}') }
+}
+
+pub(crate) static RUSSIAN_NUMERIC: NumericLocale = russian_numeric(c" ");
+pub(crate) static RUSSIAN_NUMERIC_CP1251: NumericLocale = russian_numeric(c"\xa0");
+pub(crate) static RUSSIAN_NUMERIC_KOI8_R: NumericLocale = russian_numeric(c"\x9a");
+pub(crate) static RUSSIAN_NUMERIC_CP866: NumericLocale = russian_numeric(c"\xff");
 
 /// A grouping pattern specifies widths from the least significant digit.
 pub(crate) struct DigitGroups<'a> {

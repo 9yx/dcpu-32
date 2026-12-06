@@ -335,11 +335,25 @@ od_character_repeats = (
 od_numeric_cases = (
     (rb"printf '\000\000\300\077'|LC_NUMERIC=ru_RU.UTF-8 od -An -tfFx4", b"            1,5e0\n 3fc00000\n"),
     (rb"printf '\000\000\300\077'|LC_ALL=C LC_NUMERIC=ru_RU.UTF-8 od -An -tfF", b"            1.5e0\n"),
-    (rb"printf '\000\000\000\000\000\000\002\300'|LANG=ru_RU.UTF-8 od -An -tfD", b" " * 18 + b"-2,25e0\n"),
+    (rb"printf '\000\000\000\000\000\000\002\300'|LANG=ru_RU.CP1251 od -An -tfD", b" " * 18 + b"-2,25e0\n"),
 )
 od_numeric_installed = (
     (rb"""printf 'LC_NUMERIC\ndecimal_point ":"\nEND LC_NUMERIC\n'|localedef -f ASCII /tmp/n >/dev/null""", b""),
     (rb"printf '\000\000\300\077'|LOCPATH=/tmp LC_NUMERIC=n od -An -tfF", b"            1:5e0\n"),
+)
+locale_numeric_codepages = (
+    (b"for v in CP1251 KOI8-R CP866 ISO-8859-5;do LC_NUMERIC=ru_RU.$v locale -k LC_NUMERIC;done",
+     b"".join(b'decimal_point=","\nthousands_sep="' + sep + b'"\ngrouping=3;0\n'
+              for sep in (b"\xa0", b"\x9a", b"\xff", b"\xa0"))),
+)
+locale_numeric_copy = (
+    (rb"""printf 'LC_NUMERIC\ncopy "ru_RU.CP1251"\nEND LC_NUMERIC\n'|localedef -f UTF-8 /tmp/n >/dev/null""", b""),
+    (b"LOCPATH=/tmp LC_NUMERIC=n locale -k LC_NUMERIC",
+     'decimal_point=","\nthousands_sep="\u00a0"\ngrouping=3;0\n'.encode()),
+)
+locale_numeric_override = (
+    (rb"""printf 'LC_NUMERIC\ndecimal_point ":"\nEND LC_NUMERIC\n'|localedef -f CP1251 /tmp/ru_RU.CP1251 >/dev/null""", b""),
+    (b"LOCPATH=/tmp LC_NUMERIC=ru_RU.CP1251 locale -k decimal_point", b'decimal_point=":"\n'),
 )
 
 nl_cases = (
@@ -503,6 +517,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(od_character_cases), command_session(od_character_boundaries),
                                command_session(od_character_repeats),
                                command_session(od_numeric_cases), command_session(od_numeric_installed),
+                               command_session(locale_numeric_codepages), command_session(locale_numeric_copy),
+                               command_session(locale_numeric_override),
                                command_session(nl_cases), command_session(nl_page_cases),
                                command_session(nl_locale_pages), command_session(nl_locale_text),
                                command_session(nl_locale_collation),

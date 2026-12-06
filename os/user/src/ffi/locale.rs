@@ -6,7 +6,11 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::encoding::{conversion::LocaleCodeset, Charmap};
 use crate::locale_data::{self, Messages, WidthRecord, classes::{Class, ClassRecord}, collation::{BuiltinOrder, CollationRecord, UnicodeOrder}};
-use crate::{format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC}, calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT};
+use crate::{
+    format::{NumericLocale, POSIX_NUMERIC, RUSSIAN_NUMERIC, RUSSIAN_NUMERIC_CP1251,
+        RUSSIAN_NUMERIC_CP866, RUSSIAN_NUMERIC_KOI8_R},
+    calendar::locale::{POSIX_TIME, RUSSIAN_TIME, TimeLocale}, pthread::Mutex, EINVAL, ENOENT,
+};
 
 use crate::monetary::{MonetaryLocale, POSIX_MONETARY, RUSSIAN_MONETARY};
 
@@ -107,7 +111,7 @@ impl Builtin {
         }
     }
 
-    fn named_ctype(name: &[u8]) -> Option<Self> {
+    fn named_with_codepage(name: &[u8]) -> Option<Self> {
         Self::named(name).or_else(|| {
             [Charmap::Windows1251, Charmap::Koi8R, Charmap::Cp866, Charmap::Iso8859_5]
                 .into_iter().map(Self::Cyrillic)
@@ -117,7 +121,7 @@ impl Builtin {
 }
 
 pub(super) fn named_ctype_at(name: &[u8], path: &[u8]) -> Result<&'static CtypeProfile, u32> {
-    if let Some(builtin) = Builtin::named_ctype(name) {
+    if let Some(builtin) = Builtin::named_with_codepage(name) {
         return Ok(&BUILTIN_CTYPE[builtin.charmap() as usize]);
     }
     let name = MessageName::new(name).ok_or(ENOENT)?;
@@ -139,9 +143,21 @@ pub fn write_builtin_locale_category<'a>(
     name: &[u8], category: &[u8], output: &'a mut [u8],
 ) -> Result<Option<(&'a [u8], crate::encoding::conversion::LocaleCodeset)>, u32> {
     if category == locale_data::CTYPE_CATEGORY {
-        let Some(builtin) = Builtin::named_ctype(name) else { return Ok(None) };
+        let Some(builtin) = Builtin::named_with_codepage(name) else { return Ok(None) };
         let codeset = LocaleCodeset::for_charmap(builtin.charmap());
         return locale_data::classes::write_builtin_ctype_record(codeset, output)
+            .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
+    }
+    if category == locale_data::NUMERIC_CATEGORY {
+        let Some(builtin) = Builtin::named_with_codepage(name) else { return Ok(None) };
+        let codeset = if matches!(builtin, Builtin::Cyrillic(_)) {
+            LocaleCodeset::for_charmap(builtin.charmap())
+        } else {
+            LocaleCodeset::UTF8
+        };
+        let &NumericLocale { radix, thousands, grouping, separator } = builtin_numeric(builtin);
+        let record = locale_data::Numeric { radix, thousands, grouping, separator };
+        return record.write_encoded_record(codeset, output)
             .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
     }
     let Some(builtin) = Builtin::named(name) else { return Ok(None) };
@@ -152,10 +168,6 @@ pub fn write_builtin_locale_category<'a>(
             locale_data::collation::write_builtin_record(builtin_order(builtin), output)
         }
         locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
-        locale_data::NUMERIC_CATEGORY => {
-            let NumericLocale { radix, thousands, grouping, separator } = *locale.numeric();
-            locale_data::Numeric { radix, thousands, grouping, separator }.write_encoded_record(utf8, output)
-        }
         locale_data::MONETARY_CATEGORY => locale.monetary().write_encoded_record(utf8, output),
         locale_data::TIME_CATEGORY => locale_data::write_time_record(&locale_data::time_fields(locale.time()), utf8, output),
         _ => return Ok(None),
@@ -400,12 +412,7 @@ impl Locale {
         } else if index == LC_CTYPE as usize {
             self.select_ctype(name)?;
         } else if index == LC_NUMERIC as usize {
-            if let Some(builtin) = Builtin::named(name) {
-                self.categories[index] = builtin;
-                self.numeric = None;
-            } else {
-                self.numeric = Some(installed_numeric(name)?);
-            }
+            self.select_numeric(name)?;
         } else if index == LC_MONETARY as usize {
             if let Some(builtin) = Builtin::named(name) {
                 self.categories[index] = builtin;
@@ -433,13 +440,31 @@ impl Locale {
     }
 
     fn select_ctype(&mut self, name: &[u8]) -> Result<(), u32> {
-        if let Some(builtin) = Builtin::named_ctype(name) {
+        if let Some(builtin) = Builtin::named_with_codepage(name) {
             self.categories[LC_CTYPE as usize] = builtin;
             self.ctype = None;
         } else {
             let name = MessageName::new(name).ok_or(ENOENT)?;
             self.ctype = Some((name, installed::ctype(name.bytes())?));
         }
+        Ok(())
+    }
+
+    fn select_numeric(&mut self, name: &[u8]) -> Result<(), u32> {
+        let builtin = if let Some(builtin) = Builtin::named(name) {
+            builtin
+        } else {
+            match installed_numeric(name) {
+                Ok(profile) => {
+                    self.numeric = Some(profile);
+                    return Ok(());
+                }
+                Err(ENOENT) => Builtin::named_with_codepage(name).ok_or(ENOENT)?,
+                Err(error) => return Err(error),
+            }
+        };
+        self.categories[LC_NUMERIC as usize] = builtin;
+        self.numeric = None;
         Ok(())
     }
 
@@ -743,7 +768,13 @@ pub fn named_collation(name: &CStr) -> Result<&'static CollationProfile, u32> {
 }
 
 fn builtin_numeric(builtin: Builtin) -> &'static NumericLocale {
-    if matches!(builtin, Builtin::Russian) { &RUSSIAN_NUMERIC } else { &POSIX_NUMERIC }
+    match builtin {
+        Builtin::Russian => &RUSSIAN_NUMERIC,
+        Builtin::Cyrillic(Charmap::Windows1251 | Charmap::Iso8859_5) => &RUSSIAN_NUMERIC_CP1251,
+        Builtin::Cyrillic(Charmap::Koi8R) => &RUSSIAN_NUMERIC_KOI8_R,
+        Builtin::Cyrillic(Charmap::Cp866) => &RUSSIAN_NUMERIC_CP866,
+        _ => &POSIX_NUMERIC,
+    }
 }
 
 fn installed_numeric(name: &[u8]) -> Result<(MessageName, &'static NumericLocale), u32> {
@@ -753,11 +784,9 @@ fn installed_numeric(name: &[u8]) -> Result<(MessageName, &'static NumericLocale
 
 /// Read the radix and thousands separator without changing another locale category.
 pub fn named_numeric_symbols(name: &CStr) -> Result<(u8, &'static [u8]), u32> {
-    let numeric = if let Some(builtin) = Builtin::named(name.to_bytes()) {
-        builtin_numeric(builtin)
-    } else {
-        installed_numeric(name.to_bytes())?.1
-    };
+    let mut locale = Locale::POSIX;
+    locale.select_numeric(name.to_bytes())?;
+    let numeric = locale.numeric();
     Ok((numeric.radix_byte(), numeric.thousands.to_bytes()))
 }
 
