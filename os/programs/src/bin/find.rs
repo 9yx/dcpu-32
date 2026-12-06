@@ -13,7 +13,8 @@ use dcpu32_programs::{
 use dcpu32_user::{
     allocator::Allocator, config::{sysconf, SC_ARG_MAX},
     execvp_iter, exit, fork, current_umask, waitpid, E2BIG, EINVAL, EINTR, ENOENT,
-    pattern::{fnmatch, FNM_CASEFOLD},
+    ffi::{FnmatchLocale, LC_COLLATE, locale_name_from_environment, select_environment_ctype, setlocale},
+    pattern::FNM_CASEFOLD,
     stat::{Stat, Timespec, S_IFMT},
     time::{clock_gettime, CLOCK_REALTIME},
     walk::{walk_tree, Control, Visit, FTW_DEPTH, FTW_PHYS},
@@ -66,8 +67,15 @@ fn run(start: &Startup<'_>) -> i32 {
         diagnostic(NAME, word, b"invalid expression");
     }) else { return 1 };
 
+    if expression.code.iter().any(|op| matches!(op, Instruction::Pattern(..))) {
+        let _ = unsafe { select_environment_ctype() };
+        if let Some(locale) = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name)) {
+            unsafe { setlocale(LC_COLLATE, locale.as_ptr()) };
+        }
+    }
     let environment: Vec<_> = start.environment().collect();
     let mut execution = Context {
+        matcher: FnmatchLocale::current(),
         path: environment.iter().find_map(|entry| entry.strip_prefix(b"PATH=")),
         env_cost: environment.iter().map(|arg| arg_bytes(arg)).sum::<usize>() + 8,
         environment,
@@ -133,6 +141,7 @@ fn error(object: &[u8], reason: &[u8]) -> i32 {
 }
 
 struct Context<'a> {
+    matcher: FnmatchLocale,
     environment: Vec<&'a [u8]>,
     path: Option<&'a [u8]>,
     arg_max: usize,
@@ -157,7 +166,8 @@ impl Context<'_> {
                 Not => truth = !truth,
                 Literal(value) => truth = *value,
                 Pattern(pattern, full, fold) => {
-                    truth = fnmatch(pattern, if *full { path } else { name }, if *fold { FNM_CASEFOLD } else { 0 });
+                    truth = self.matcher.matches(pattern, if *full { path } else { name },
+                        if *fold { FNM_CASEFOLD } else { 0 })?;
                 }
                 Type(kind) => truth = info.st_mode & S_IFMT == *kind,
                 Links(count) => truth = count.matches(i64::from(info.st_nlink)),

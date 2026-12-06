@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec as Scratch;
 
 use super::{ByteClass, FNM_CASEFOLD, FNM_NOESCAPE, FNM_PATHNAME, Pattern};
-use crate::{ENOMEM, locale_data::{RECORD_MAX, collation::{CollationRecord, Weights}}};
+use crate::{ENOMEM, encoding::case::CaseMapping, locale_data::{RECORD_MAX, collation::{CollationRecord, Weights}}};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Term<'a> {
@@ -102,12 +102,20 @@ impl Pattern<'_> {
 
     /// Match using the locale's characters, collating elements and classes.
     pub fn matches_with_collation(&self, input: &[u8], collation: CollationRecord<'_>) -> Result<bool, u32> {
-        if !self.has_collating_syntax() && (collation.scalar_width() == 1
-            || self.text.is_ascii() && input.is_ascii())
+        self.matches_with_locale(input, collation, None)
+    }
+
+    pub(crate) fn matches_with_locale(
+        &self, input: &[u8], collation: CollationRecord<'_>, case: Option<CaseMapping>,
+    ) -> Result<bool, u32> {
+        let case = case.filter(|case| self.flags & FNM_CASEFOLD != 0 && case.has_local_case());
+        let ascii = self.text.is_ascii() && input.is_ascii();
+        let byte_case = case.is_none_or(|case| ascii && case.custom_pairs().is_none());
+        if byte_case && !self.has_collating_syntax() && (collation.scalar_width() == 1 || ascii)
         {
             return Ok(self.matches(input));
         }
-        Ok(self.match_frontier(input, collation, Starts::Anchored)?[input.len()] != 0)
+        Ok(self.match_frontier(input, collation, Starts::Anchored, case)?[input.len()] != 0)
     }
 
     /// Return the byte boundary of a matching prefix or suffix. If several
@@ -116,21 +124,21 @@ impl Pattern<'_> {
         &self, input: &[u8], collation: CollationRecord<'_>, prefix: bool, longest: bool,
     ) -> Result<Option<usize>, u32> {
         if prefix {
-            let matches = self.match_frontier(input, collation, Starts::Anchored)?;
+            let matches = self.match_frontier(input, collation, Starts::Anchored, None)?;
             Ok(if longest {
                 matches.iter().rposition(|&score| score != 0)
             } else {
                 matches.iter().position(|&score| score != 0)
             })
         } else {
-            let matches = self.match_frontier(input, collation, Starts::Suffix { longest })?;
+            let matches = self.match_frontier(input, collation, Starts::Suffix { longest }, None)?;
             let score = matches[input.len()];
             Ok((score != 0).then(|| if longest { matches.len() - score } else { score - 1 }))
         }
     }
 
     fn match_frontier(
-        &self, input: &[u8], collation: CollationRecord<'_>, starts: Starts,
+        &self, input: &[u8], collation: CollationRecord<'_>, starts: Starts, case: Option<CaseMapping>,
     ) -> Result<Scratch<usize>, u32> {
         let length = input.len().checked_add(1).ok_or(ENOMEM)?;
         let mut current = frontier(length)?;
@@ -171,17 +179,24 @@ impl Pattern<'_> {
             if let Some(bracket) = bracket {
                 for (offset, &score) in current[..input.len()].iter().enumerate() {
                     if score == 0 || !self.wildcard(input, offset) { continue; }
-                    bracket.advance(self, collation, &input[offset..], |width| {
+                    bracket.advance(self, collation, &input[offset..], case, |width| {
                         next[offset + width] = next[offset + width].max(score);
                     });
                 }
                 at = bracket.end;
             } else {
+                let expected = case.and_then(|case| {
+                    case.decode(&self.text[end - 1..]).map(|(ch, width)| (case, ch, width))
+                });
                 for (offset, (&value, &score)) in input.iter().zip(current.iter()).enumerate() {
                     if score == 0 { continue; }
                     let width = if self.special(at, b'?') {
                         if !self.wildcard(input, offset) { continue; }
                         character_width(collation, &input[offset..])
+                    } else if let Some((case, expected, _)) = expected {
+                        let Some((actual, width)) = case.decode(&input[offset..]) else { continue; };
+                        if !case.equivalent(expected, actual) { continue; }
+                        width
                     } else {
                         if !self.any_case(value, |byte| byte == literal) { continue; }
                         1
@@ -189,7 +204,7 @@ impl Pattern<'_> {
                     let after = offset + width;
                     next[after] = next[after].max(score);
                 }
-                at = end;
+                at = expected.map_or(end, |(_, _, width)| end - 1 + width);
             }
             core::mem::swap(&mut current, &mut next);
             if current.iter().all(|&score| score == 0) { break; }
@@ -288,14 +303,22 @@ impl Pattern<'_> {
         }
     }
 
-    fn symbol_prefix(&self, mut start: usize, end: usize, input: &[u8]) -> Option<usize> {
+    fn symbol_prefix(&self, mut start: usize, end: usize, input: &[u8], case: Option<CaseMapping>) -> Option<usize> {
         let mut length = 0;
         while start < end {
             let (symbol, next) = self.literal(start)?;
-            let byte = *input.get(length)?;
-            if !self.any_case(byte, |value| value == symbol) { return None; }
-            start = next;
-            length += 1;
+            if let Some(case) = case {
+                let (expected, bytes) = case.decode(self.text.get(next - 1..end)?)?;
+                let (actual, consumed) = case.decode(&input[length..])?;
+                if !case.equivalent(expected, actual) { return None; }
+                start = next - 1 + bytes;
+                length += consumed;
+            } else {
+                let byte = *input.get(length)?;
+                if !self.any_case(byte, |value| value == symbol) { return None; }
+                start = next;
+                length += 1;
+            }
         }
         Some(length)
     }
@@ -315,7 +338,7 @@ impl Term<'_> {
             Self::Character(character) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| ch == character)),
             Self::Range(start, end) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| (start..=end).contains(&ch))),
             Self::Class(class) => single.is_some_and(|ch| pattern.scalar_matches(ch, |ch| class.contains_scalar(ch))),
-            Self::Symbol { start, end } => pattern.symbol_prefix(start, end, input) == Some(input.len()),
+            Self::Symbol { start, end } => pattern.symbol_prefix(start, end, input, None) == Some(input.len()),
             Self::Equivalent { weights, .. } => primary.is_some_and(|primary| primary.eq(weights)) || single.is_some_and(|ch| {
                 pattern.flags & FNM_CASEFOLD != 0 && ch.is_ascii_alphabetic()
                     && collation.primary_element(&[ch as u8 ^ 0x20]).is_some_and(|other| other.eq(weights))
@@ -323,23 +346,11 @@ impl Term<'_> {
         }
     }
 
-    #[cfg(any(target_arch = "dcpu32", test))]
     pub(crate) fn matches_with_case(
         self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8],
         single: Option<char>, primary: Option<Weights<'_>>, case: crate::encoding::case::CaseMapping,
     ) -> bool {
-        let equal_symbol = |start, end| {
-            let mut symbol = &pattern.text[start..end];
-            let mut candidate = input;
-            while !symbol.is_empty() {
-                let Some((expected, a)) = collation.character(symbol) else { return false; };
-                let Some((actual, b)) = collation.character(candidate) else { return false; };
-                if !case.equivalent(expected, actual) { return false; }
-                symbol = &symbol[a..];
-                candidate = &candidate[b..];
-            }
-            candidate.is_empty()
-        };
+        let equal_symbol = |start, end| pattern.symbol_prefix(start, end, input, Some(case)) == Some(input.len());
         match self {
             Self::Character(character) => single.is_some_and(|ch| case.equivalent(ch, character)),
             Self::Range(start, end) => single.is_some_and(|ch| case.variants(ch).any(|ch| (start..=end).contains(&ch))),
@@ -359,20 +370,24 @@ impl Term<'_> {
 
 impl Bracket<'_> {
     fn advance(
-        &self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8], mut reach: impl FnMut(usize),
+        &self, pattern: &Pattern<'_>, collation: CollationRecord<'_>, input: &[u8],
+        case: Option<CaseMapping>, mut reach: impl FnMut(usize),
     ) {
         let Some((scalar, width)) = collation.character(input) else { return };
         collation.primary_prefixes(input, |len, primary| {
             if self.negated && len != width { return; }
             if pattern.flags & FNM_PATHNAME != 0 && input[..len].contains(&b'/') { return; }
             let single = (len == width).then_some(scalar);
-            let matched = self.terms.iter().any(|term| term.matches(pattern, collation, &input[..len], single, Some(primary)));
+            let matched = self.terms.iter().any(|term| match case {
+                Some(case) => term.matches_with_case(pattern, collation, &input[..len], single, Some(primary), case),
+                None => term.matches(pattern, collation, &input[..len], single, Some(primary)),
+            });
             if matched != self.negated { reach(len); }
         });
         if !self.negated && pattern.flags & FNM_CASEFOLD != 0 {
             for term in self.terms.iter() {
                 if let Term::Symbol { start, end } = *term {
-                    if let Some(len) = pattern.symbol_prefix(start, end, input) {
+                    if let Some(len) = pattern.symbol_prefix(start, end, input, case) {
                         if pattern.flags & FNM_PATHNAME == 0 || !input[..len].contains(&b'/') {
                             reach(len);
                         }
@@ -420,6 +435,23 @@ mod tests {
         assert!(Pattern::posix(b"?", 0).matches_with_collation(b"\xff", locale).unwrap());
         assert!(!Pattern::posix(b"*", FNM_PERIOD).matches_with_collation(".ä".as_bytes(), locale).unwrap());
         assert!(!Pattern::posix(b"*", FNM_PATHNAME).matches_with_collation("ä/β".as_bytes(), locale).unwrap());
+    }
+
+    #[test]
+    fn casefold_consumes_scalars_of_different_byte_lengths() {
+        for (pattern, name, matches) in [
+            ("k?.txt", "Kж.txt", true),
+            ("K?.txt", "Kж.txt", true),
+            (r"\ж*.txt", "Журнал.TXT", true),
+            ("[ж].txt", "Ж.txt", true),
+            ("[!ж].txt", "Ж.txt", false),
+            ("[!ж].txt", "Я.txt", true),
+        ] {
+            let actual = Pattern::posix(pattern.as_bytes(), FNM_CASEFOLD).matches_with_locale(
+                name.as_bytes(), CollationRecord::UTF8_IDENTITY, Some(CaseMapping::UTF8),
+            ).unwrap();
+            assert_eq!(actual, matches, "{pattern:?} on {name:?}");
+        }
     }
 
     #[test]

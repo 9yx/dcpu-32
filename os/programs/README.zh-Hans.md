@@ -122,7 +122,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `-perm` 接受数字或符号模式。符号模式根据 `chmod` 的规则从零模式构建。如果省略访问类，`umask` 排除相应位。例如，`find /tmp -type f -perm '-a+r'` 在任意掩码下检查所有者、组和其他人的读访问权限。[POSIX.1-2024 中的变更](https://www.austingroupbugs.net/view.php?id=1392)
 
-`find /tmp -type f -name '*.txt'` 遍历树并打印匹配路径。条件通过 `!`、`-a`、`-o` 和括号组合。`-prune` 跳过子树，包括没有读权限的起始目录（如果其元数据可用）。`-depth` 更改访问顺序并禁用 `-prune`，而 `-mount` 和 `-xdev` 限制设备之间的下降。`-H` 解引用起始路径列表中的符号链接，`-L` 还在遍历期间解引用符号链接。检测到循环时，命令报告路径并以非零状态终止搜索。
+`find /tmp -type f -name '*.txt'` 遍历树并打印匹配路径。`-name`、`-iname` 和 `-path` 的模式遵循 `LC_CTYPE` 和 `LC_COLLATE`。条件通过 `!`、`-a`、`-o` 和括号组合。`-prune` 跳过子树，包括没有读权限的起始目录（如果其元数据可用）。`-depth` 更改访问顺序并禁用 `-prune`，而 `-mount` 和 `-xdev` 限制设备之间的下降。`-H` 解引用起始路径列表中的符号链接，`-L` 还在遍历期间解引用符号链接。检测到循环时，命令报告路径并以非零状态终止搜索。
 
 `-print0` 用空字节分隔结果。`-exec utility {} ';'` 为每个匹配运行命令，形式 `-exec utility {} +` 在 `ARG_MAX` 内收集路径组，`-ok` 请求确认。操作数限于客户机 `PATH_MAX`。遍历后代时，`find` 将完整路径存储在增长缓冲区中以供输出，并通过 `openat` 逐组件打开长路径目录。这种遍历可能需要第二个文件描述符。`find -L` 从包含符号链接的目录解析后代的相对符号链接。绝对符号链接从命名空间的根开始。原始操作数经过正常路径解析。[入口点](src/bin/find.rs) · [表达式解析](src/bin/find/expression.rs) · [端到端检查](../tests/find.py) · [POSIX find](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/find.html)
 

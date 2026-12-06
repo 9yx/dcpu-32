@@ -125,7 +125,7 @@ pub fn named_pattern_ctype_at(name: &[u8], path: &[u8]) -> Result<PatternCtype, 
     named_ctype_at(name, path).map(pattern_ctype)
 }
 
-fn pattern_ctype(profile: &'static CtypeProfile) -> PatternCtype {
+pub(super) fn pattern_ctype(profile: &'static CtypeProfile) -> PatternCtype {
     PatternCtype::new(profile.charmap, profile.classes.as_ref(), |name| {
         let index = Class::NAMES.iter().position(|&property| property == name)?;
         Some(CLASSES[index].1)

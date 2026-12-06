@@ -27,6 +27,15 @@ binary = Path(binary)
 cases = [
     (b"find /tree/sub/", b"/tree/sub/\n/tree/sub/b.txt\n/tree/sub/back\n", 0),
     (b"find /tree -iname '*.txt'", b"/tree/a.TXT\n/tree/sub/b.txt\n", 0),
+    (b"LC_ALL=C.UTF-8 find /names -name '?.txt'", "/names/Ж.txt\n/names/é.txt\n".encode(), 0),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 find /names -name '?.txt'", b"", 0),
+    (b"LC_ALL=C.UTF-8 find /names -name '[[:upper:]].txt'", "/names/Ж.txt\n".encode(), 0),
+    ("LC_ALL=C.UTF-8 find /names -iname 'ж.TXT'".encode(), "/names/Ж.txt\n".encode(), 0),
+    ("LC_ALL=C.UTF-8 find /names -iname '[ж].TXT'".encode(), "/names/Ж.txt\n".encode(), 0),
+    (b"LC_ALL=C.UTF-8 find /names -path '/names/?.txt'", "/names/Ж.txt\n/names/é.txt\n".encode(), 0),
+    (b"localedef -i /collation -f UTF-8 /tmp/find-locale >/dev/null && "
+     b"LOCPATH=/tmp LC_CTYPE=C.UTF-8 LC_COLLATE=find-locale find /names -name '[[.ch.]].txt'",
+     b"/names/ch.txt\n", 0),
     (b"find /tree -name sub -prune -o -iname '*.txt' -print", b"/tree/a.TXT\n", 0),
     (b"find /tree/sub -prune -a -depth -print", b"/tree/sub/b.txt\n/tree/sub/back\n/tree/sub\n", 0),
     (b"find -H /tree/alias -type f", b"/tree/alias/b.txt\n", 0),
@@ -80,7 +89,7 @@ with TemporaryDirectory() as directory:
     events = path / "events"
     with tarfile.open(volume, "w", format=tarfile.USTAR_FORMAT) as archive:
         add(archive, "bin")
-        for name in ("find", "ln", "mkdir", "printf", "programs-probe", "sh", "test"):
+        for name in ("find", "ln", "localedef", "mkdir", "printf", "programs-probe", "sh", "test"):
             add(archive, f"bin/{name}", data=binary.with_name(name).read_bytes())
         add(archive, "find-setup", data=b"\n".join(setup) + b"\n", mode=0o644)
         add(archive, "find-links", data=b"\n".join((*setup, b'ln -s "$component" via', b"")), mode=0o644)
@@ -106,6 +115,11 @@ printf 'inaccessible:%s\n' "$?"
         add(archive, "tree/alias", link="sub")
         add(archive, "tree/dangling", link="missing")
         add(archive, "tree/mount", link="/tmp")
+        add(archive, "names")
+        for name in ("Ж.txt", "é.txt", "ch.txt"):
+            add(archive, f"names/{name}", data=b"", mode=0o644)
+        add(archive, "collation", data=b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
+            b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n', mode=0o644)
         add(archive, "batch")
         for name in batch_names:
             add(archive, name, data=b"", mode=0o644)
@@ -115,11 +129,11 @@ printf 'inaccessible:%s\n' "$?"
             data = line + b"\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in data))
             run = subprocess.run(
-                [emulator, "run", image, "80000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
+                [emulator, "run", image, "120000000", "--ram-mib", "16", "--rtc-us", "1700000000000000",
                  "--disk-ro", str(volume), "--events", str(events)], capture_output=True,
             )
             expected = b"$ " + line + b"\n" + output + f"status:{status}\n".encode() + b"$ exit\nconsole: stopped\n"
             assert run.returncode == 0 and b"Halted " in run.stderr, (command, run)
             assert run.stdout == expected, (command, expected, run.stdout)
 
-print("find passed traversal, predicates, pruning and command execution in both profiles")
+print("find passed traversal, locale patterns, predicates, pruning and command execution in both profiles")

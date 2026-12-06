@@ -133,7 +133,7 @@ pub use named_message_queue::{mq_close, mq_getattr, mq_open, mq_receive, mq_send
 pub use multibyte::*;
 pub use options::{getopt, getsubopt, optarg, opterr, optind, optopt};
 pub use passwd::{endpwent, getpwent, getpwnam, getpwnam_r, getpwuid, getpwuid_r, setpwent, Passwd};
-pub use pattern::fnmatch;
+pub use pattern::{FnmatchLocale, fnmatch};
 pub use queue::{insque, remque};
 pub use semaphore::*;
 pub use pthread_mutex::*;
