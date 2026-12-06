@@ -2,7 +2,7 @@
 
 use super::{sysmem::VideoBuffers, pty::{PtyExport, PtyNode}, DirectoryEntry, Qid, SetAttributes, StatFs, Tree};
 use crate::{
-    dirent::{DT_CHR, DT_DIR}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, Timespec, S_IFCHR, S_IFDIR}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
+    dirent::{DT_CHR, DT_DIR, DT_REG}, filesystem::{ENTROPY_RDEV, NULL_RDEV}, pty::PtyControl, stat::{Stat, Timespec, S_IFCHR, S_IFDIR, S_IFREG}, terminal::{TerminalDevice, CONSOLE_RDEV, TTY_RDEV},
     EACCES, EINVAL, EISDIR, ENOENT, ENOTDIR, ENXIO, EPERM,
     O_ACCMODE, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY,
 };
@@ -20,6 +20,8 @@ pub enum DeviceNode {
     SysmemLease(u32),
     SysmemBuffers,
     SysmemBuffer(u32),
+    TypedMemory,
+    TypedRam,
 }
 
 impl DeviceNode {
@@ -40,6 +42,8 @@ impl DeviceNode {
             Self::Pty(_) => unreachable!(),
             Self::SysmemControl => b"sysmem",
             Self::SysmemBuffers => b"sysmem-buffers",
+            Self::TypedMemory => b"typed-memory",
+            Self::TypedRam => b"ram",
             Self::SysmemBuffer(_) | Self::SysmemLease(_) => unreachable!(),
             Self::Sysname => b"sysname",
             Self::Null => b"null",
@@ -60,6 +64,8 @@ impl DeviceNode {
             Self::SysmemControl | Self::SysmemLease(_) => (0, 46),
             Self::SysmemBuffers => (0x80, 48),
             Self::SysmemBuffer(id) => (0, (4u64 << 32) | u64::from(id)),
+            Self::TypedMemory => (0x80, 0x1_0010),
+            Self::TypedRam => (0, 0x1_0011),
             Self::Pty(_) => unreachable!(),
         };
         Qid { kind, version: 0, path }
@@ -74,6 +80,8 @@ impl DeviceNode {
             Self::SysmemControl | Self::SysmemLease(_) => S_IFCHR | 0o666,
             Self::SysmemBuffers => S_IFDIR | 0o555,
             Self::SysmemBuffer(_) => crate::stat::S_IFREG | 0o666,
+            Self::TypedMemory => S_IFDIR | 0o555,
+            Self::TypedRam => S_IFREG | 0o600,
             Self::Pty(_) => unreachable!(),
         };
         let mut stat = Stat::device(0, self.qid().path, mode);
@@ -90,8 +98,12 @@ impl DeviceNode {
 
     pub(super) fn open(self, flags: u32) -> Result<(), u32> {
         match self {
-            Self::Root | Self::SysmemBuffers if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
-            Self::Root | Self::SysmemBuffers => Err(EISDIR),
+            Self::Root | Self::SysmemBuffers | Self::TypedMemory
+                if flags == O_RDONLY || flags == O_DIRECTORY => Ok(()),
+            Self::Root | Self::SysmemBuffers | Self::TypedMemory => Err(EISDIR),
+            Self::TypedRam if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
+            Self::TypedRam if matches!(flags, O_RDONLY | O_RDWR) => Ok(()),
+            Self::TypedRam => Err(EACCES),
             Self::SysmemControl | Self::SysmemLease(_) | Self::SysmemBuffer(_) => Err(EACCES),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             Self::Entropy if flags & (O_ACCMODE | crate::O_TRUNC) != O_RDONLY => Err(EACCES),
@@ -109,6 +121,7 @@ fn terminal_member(device: TerminalDevice) -> &'static [u8] {
 
 pub struct StandardDevices {
     pub(super) video_buffers: Option<VideoBuffers>,
+    typed_ram: Option<TypedRam>,
     entropy: Option<EntropySource>,
     ptys: Option<&'static mut PtyExport>,
     console_mode: u32,
@@ -118,8 +131,23 @@ pub struct StandardDevices {
 
 pub type EntropySource = fn(&mut [u8]) -> Result<(), u32>;
 
+struct TypedRam {
+    bytes: usize,
+    allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+    backing: Option<crate::SharedRam>,
+}
+
+impl TypedRam {
+    fn extent(&mut self) -> Result<crate::SharedExtent, u32> {
+        if self.backing.is_none() {
+            self.backing = Some((self.allocate)(self.bytes)?);
+        }
+        Ok(self.backing.as_ref().unwrap().extent(0, self.bytes))
+    }
+}
+
 impl StandardDevices {
-    pub const EMPTY: Self = Self { video_buffers: None, entropy: None, ptys: None, console_mode: 0o200,
+    pub const EMPTY: Self = Self { video_buffers: None, typed_ram: None, entropy: None, ptys: None, console_mode: 0o200,
         console_ctime: Timespec::new(0, 0), clock: || Err(crate::ENOSYS) };
 
     pub const fn with_entropy(entropy: EntropySource) -> Self {
@@ -140,6 +168,14 @@ impl StandardDevices {
         self.video_buffers.as_mut().ok_or(ENOENT)
     }
 
+    pub const fn with_typed_ram(
+        mut self, bytes: usize, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+    ) -> Self {
+        assert!(bytes != 0 && bytes % dcpu32_os_abi::vm::PAGE_SIZE as usize == 0);
+        self.typed_ram = Some(TypedRam { bytes, allocate, backing: None });
+        self
+    }
+
     pub const fn with_clock(mut self, clock: fn() -> Result<Timespec, u32>) -> Self {
         self.clock = clock;
         self
@@ -157,7 +193,9 @@ impl StandardDevices {
             DeviceNode::Pty(PtyNode::Slaves),
         ]);
         let sysmem = self.video_buffers.as_ref().map(|_| [DeviceNode::SysmemControl, DeviceNode::SysmemBuffers]);
-        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten()).chain(core::iter::once(DeviceNode::Sysname))
+        DeviceNode::CHILDREN[..count].iter().copied().chain(ptys.into_iter().flatten()).chain(sysmem.into_iter().flatten())
+            .chain(core::iter::once(DeviceNode::Sysname))
+            .chain(self.typed_ram.as_ref().map(|_| DeviceNode::TypedMemory))
     }
 }
 
@@ -203,6 +241,13 @@ impl Tree for StandardDevices {
     }
 
     fn walk(&mut self, parent: DeviceNode, name: &[u8]) -> Result<DeviceNode, u32> {
+        if parent == DeviceNode::TypedMemory {
+            return match name {
+                b".." => Ok(DeviceNode::Root),
+                b"ram" => Ok(DeviceNode::TypedRam),
+                _ => Err(ENOENT),
+            };
+        }
         if parent == DeviceNode::SysmemBuffers {
             if name == b".." { return Ok(DeviceNode::Root); }
             let id = decimal_id(name).ok_or(ENOENT)?;
@@ -235,6 +280,11 @@ impl Tree for StandardDevices {
             DeviceNode::SysmemBuffer(id) => {
                 let mut stat = node.stat();
                 stat.st_size = self.video_buffers.as_ref().and_then(|store| store.size(id).ok()).unwrap_or(0) as i64;
+                stat
+            }
+            DeviceNode::TypedRam => {
+                let mut stat = node.stat();
+                stat.st_size = self.typed_ram.as_ref().map_or(0, |pool| pool.bytes as i64);
                 stat
             }
             DeviceNode::Console => {
@@ -318,13 +368,19 @@ impl Tree for StandardDevices {
     }
 
     fn shared_extent(&mut self, node: DeviceNode, _: bool, writable: bool) -> Result<crate::SharedExtent, u32> {
-        let DeviceNode::SysmemBuffer(id) = node else { return Err(crate::ENOTSUP); };
-        self.sysmem()?.extent_for(id, writable)
+        match node {
+            DeviceNode::TypedRam => self.typed_ram.as_mut().ok_or(ENOENT)?.extent(),
+            DeviceNode::SysmemBuffer(id) => self.sysmem()?.extent_for(id, writable),
+            _ => Err(crate::ENOTSUP),
+        }
     }
 
     fn sync(&mut self, node: DeviceNode, _: bool) -> Result<(), u32> {
-        let DeviceNode::SysmemBuffer(id) = node else { return Err(crate::ENOSYS); };
-        self.sysmem()?.size(id).map(|_| ())
+        match node {
+            DeviceNode::TypedRam => Ok(()),
+            DeviceNode::SysmemBuffer(id) => self.sysmem()?.size(id).map(|_| ()),
+            _ => Err(crate::ENOSYS),
+        }
     }
 
     fn write_extent(&mut self, node: DeviceNode, _: core::ops::Range<u32>) -> Result<(), u32> {
@@ -360,6 +416,8 @@ impl Tree for StandardDevices {
             DeviceNode::SysmemLease(id) => self.sysmem()?.info(id, offset, output),
             DeviceNode::SysmemControl => Err(EACCES),
             DeviceNode::SysmemBuffers => Err(EISDIR),
+            DeviceNode::TypedRam => Err(crate::ENOTSUP),
+            DeviceNode::TypedMemory => Err(EISDIR),
             DeviceNode::Sysname => {
                 let mut bytes=[0;64]; sysname_io(&mut bytes,false)?;
                 let len=bytes.iter().position(|&b|b==0).unwrap_or(64);
@@ -393,6 +451,8 @@ impl Tree for StandardDevices {
             }
             DeviceNode::SysmemControl => Err(EACCES),
             DeviceNode::SysmemBuffers => Err(EISDIR),
+            DeviceNode::TypedRam => Err(crate::ENOTSUP),
+            DeviceNode::TypedMemory => Err(EISDIR),
             DeviceNode::Sysname => {
                 if offset!=0 || input.len()>64 {return Err(EINVAL);}
                 let mut bytes=[0;64];bytes[..input.len()].copy_from_slice(input);sysname_io(&mut bytes,true)?; Ok(input.len())
@@ -415,6 +475,13 @@ impl Tree for StandardDevices {
             return self.ptys.as_mut().unwrap().visit_directory(node, offset, visit);
         }
         if node == DeviceNode::SysmemBuffers { return Ok(()); }
+        if node == DeviceNode::TypedMemory {
+            if offset == 0 {
+                let ram = DeviceNode::TypedRam;
+                visit(DirectoryEntry { qid: ram.qid(), next: 1, kind: DT_REG, name: ram.name() });
+            }
+            return Ok(());
+        }
         if node != DeviceNode::Root {
             return Err(ENOTDIR);
         }
@@ -477,5 +544,45 @@ mod tests {
         assert_eq!(data, [0x21]);
         client.clunk(buffer.fid).unwrap();
         client.clunk(control.fid).unwrap();
+    }
+
+    #[test]
+    fn typed_ram_exports_one_pool_through_authenticated_page_grants() {
+        const BYTES: usize = 2 * dcpu32_os_abi::vm::PAGE_SIZE as usize;
+        let mut server = Session::new(
+            StandardDevices::EMPTY.with_typed_ram(BYTES, crate::SharedRam::allocate), 512,
+        ).with_local_page_grants();
+        let mut packet = [0; 512];
+        {
+            let mut client = Client::new(&mut packet, |buffer: &mut [u8], size| {
+                let mut input = [0; 512];
+                input[..size].copy_from_slice(&buffer[..size]);
+                server.handle_for_process(&input[..size], buffer, 7).map_err(|_| EINVAL)
+            });
+            client.negotiate().unwrap();
+            let (root, _) = client.attach(0, b"root", b"").unwrap();
+            let lookup = |client: &mut Client<'_, _>| {
+                let Walk::Complete { fid, .. } = client.walk(root, &[b"typed-memory", b"ram"]).unwrap()
+                else { panic!("typed RAM pool missing") };
+                fid
+            };
+            let fid = lookup(&mut client);
+            let (_, stat) = client.getattr(fid, 1).unwrap();
+            assert_eq!(stat.st_size, BYTES as i64);
+            assert_eq!(stat.st_mode, S_IFREG | 0o600);
+            assert_eq!(client.open(fid, O_RDWR | crate::O_TRUNC), Err(EACCES));
+            let reader = client.open(fid, O_RDONLY).unwrap();
+            assert_eq!(client.shared_extent(reader, Some(reader)), Err(EACCES));
+            let first = client.shared_extent(reader, None).unwrap();
+            assert_eq!(first.bytes, BYTES as u32);
+            client.clunk(reader.fid).unwrap();
+
+            let fid = lookup(&mut client);
+            let writer = client.open(fid, O_RDWR).unwrap();
+            assert_eq!(client.shared_extent(writer, Some(writer)).unwrap(), first);
+            assert_eq!(client.read(writer, 0, &mut [0]), Err(crate::ENOTSUP));
+            client.clunk(writer.fid).unwrap();
+        }
+        server.tree_mut().typed_ram.as_mut().unwrap().backing.as_mut().unwrap().release().unwrap();
     }
 }

@@ -31,6 +31,13 @@ impl SharedRam {
         Ok(Self { base: base as usize, bytes })
     }
 
+    /// Reserve ordinary RAM for a physically contiguous pool in the POSIX service.
+    #[cfg(target_arch = "dcpu32")]
+    pub fn allocate_contiguous(bytes: usize) -> Result<Self, u32> {
+        let base = crate::vm::allocate_contiguous_shared(bytes)?;
+        Ok(Self { base: base as usize, bytes })
+    }
+
     #[cfg(target_arch = "dcpu32")]
     pub fn address(&self) -> *mut u8 { self.base as *mut u8 }
 
