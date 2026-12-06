@@ -76,7 +76,10 @@ pub struct ScrollWindow {
 pub const WM_SETWINDOWPARAMS: u32 = 0x000a;
 pub const WM_QUERYWINDOWPARAMS: u32 = 0x000b;
 pub const WPM_TEXT: u16 = 0x0001;
+pub const WPM_CTLDATA: u16 = 0x0002;
+pub const WPM_PRESPARAMS: u16 = 0x0004;
 pub const WPM_CCHTEXT: u16 = 0x0008;
+pub const WPM_CBCTLDATA: u16 = 0x0010;
 
 /// Native WNDPARAMS for setting or querying parameters in a window procedure.
 #[repr(C)]

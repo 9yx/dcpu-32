@@ -1607,7 +1607,67 @@ fn check_scrollbar(
             return Err(line!());
         }
     }
-    if send(thread, bar, 0x1a2, 0, 0) != 60 || destroy(thread, bar) != 1 { return Err(line!()); }
+    if send(thread, bar, 0x1a2, 0, 0) != 60 { return Err(line!()); }
+    check_scrollbar_params(entry, api, thread, bar, owner)?;
+    if destroy(thread, bar) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_scrollbar_params(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    bar: u32, owner: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{WindowParams, WM_QUERYWINDOWPARAMS, WM_SETWINDOWPARAMS, WPM_CBCTLDATA, WPM_CTLDATA};
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(194, b"WINSCROLLBARWNDPROC2")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let mut params = WindowParams { status: WPM_CBCTLDATA, ..WindowParams::default() };
+    let ptr = core::ptr::from_mut(&mut params) as usize;
+    if standard(thread, bar, WM_QUERYWINDOWPARAMS, ptr, 0) != 1 || params.control_bytes != 10 {
+        return Err(line!());
+    }
+
+    let mut short = [0xaau8; 6];
+    params.status = WPM_CTLDATA;
+    params.control_bytes = 5;
+    params.control = short.as_mut_ptr().cast();
+    if send(thread, bar, WM_QUERYWINDOWPARAMS as u16, ptr, 0) != 1 || params.control_bytes != 5
+        || short != [10, 0, 0, 0, 10, 0xaa]
+    {
+        return Err(line!());
+    }
+    let mut data = [10i16, 0, -5, 30, 40];
+    params.control = data.as_mut_ptr().cast();
+    params.control_bytes = 8;
+    if send(thread, bar, WM_SETWINDOWPARAMS as u16, ptr, 0) != 0
+        || send(thread, bar, 0x1a2, 0, 0) != 60
+    {
+        return Err(line!());
+    }
+    params.control_bytes = 10;
+    if send(thread, bar, WM_SETWINDOWPARAMS as u16, ptr, 0) != 1
+        || send(thread, bar, WM_QUERYWINDOWPARAMS as u16, ptr, 0) != 1
+        || data != [10, 0, 0, 30, 30]
+    {
+        return Err(line!());
+    }
+
+    let mut extended = [14i16, 0, 3, 83, 33, 12, 60];
+    let extra = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: extended.as_ptr().cast(), id: 55, behind: HWND_TOP,
+        owner, height: 100, width: 14, y: 145, x: 90, style: 3,
+        text: core::ptr::null(), class: 0xffff_0008usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    extended.fill(-1);
+    params.control = extended.as_mut_ptr().cast();
+    params.control_bytes = 14;
+    if extra == 0 || send(thread, extra, WM_QUERYWINDOWPARAMS as u16, ptr, 0) != 1
+        || params.control_bytes != 14 || extended != [14, 0, 3, 83, 33, 12, 60]
+        || destroy(thread, extra) != 1
+    {
+        return Err(line!());
+    }
     Ok(())
 }
 
@@ -1619,6 +1679,7 @@ fn check_buttons(
     use dcpu32_win_user::pmwin::{ButtonControlData, HWND_BOTTOM, WM_COMMAND, WM_HELP, WM_SYSCOMMAND, WS_TABSTOP};
 
     let standard: WindowProc = unsafe { core::mem::transmute(entry(182, b"WINBUTTONWNDPROC")?) };
+    let second_entry: WindowProc = unsafe { core::mem::transmute(entry(193, b"WINBUTTONWNDPROC2")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let enable: EnableWindow = unsafe { core::mem::transmute(entry(11, b"WINENABLEWINDOW")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
@@ -1644,7 +1705,11 @@ fn check_buttons(
     let check = create(thread, 0x530, 2, &checked);
     let radio = create(thread, 0x531, 0x0001_0004, &checked);
     let second_radio = create(thread, 0x532, 4, empty);
-    if [normal, help, system, check, radio, second_radio].contains(&0) { return Err(line!()); }
+    if [normal, help, system, check, radio, second_radio].contains(&0)
+        || second_entry(thread, normal, 0x3a, 0, 0) != standard(thread, normal, 0x3a, 0, 0)
+    {
+        return Err(line!());
+    }
     let mut message = Message::default();
     for (window, id, notification) in [(normal, 40, WM_COMMAND), (help, 41, WM_HELP), (system, 42, WM_SYSCOMMAND)] {
         if standard(thread, window, 0x120, 0, 0) != 0
@@ -3266,6 +3331,7 @@ fn check_dialog_keyboard(
 
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let static_proc: WindowProc = unsafe { core::mem::transmute(entry(181, b"WINSTATICWNDPROC")?) };
+    let second_entry: WindowProc = unsafe { core::mem::transmute(entry(192, b"WINSTATICWNDPROC2")?) };
     let focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
     let query: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
@@ -3275,6 +3341,7 @@ fn check_dialog_keyboard(
     MODAL_DEFAULT.store(entry(179, b"WINDEFDLGPROC")? as usize, Relaxed);
     if unsafe { title(thread, label, c"~Label".as_ptr().cast()) } != 1
         || static_proc(thread, label, WM_QUERYDLGCODE, 0, 0) != 8
+        || second_entry(thread, label, WM_QUERYDLGCODE, 0, 0) != 8
         || static_proc(thread, label, WM_MATCHMNEMONIC, usize::from(b'l'), 0) != 1
         || send(thread, button, WM_MATCHMNEMONIC as u16, usize::from(b'o'), 0) != 1
         || send(thread, button, WM_MATCHMNEMONIC as u16, usize::from(b'p'), 0) != 0

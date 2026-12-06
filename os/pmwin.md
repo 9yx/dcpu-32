@@ -126,6 +126,8 @@ Entry fields share the session's SV_INSERTMODE setting. EM_SETINSERTMODE returns
 
 WC_SCROLLBAR uses WinScrollBarWndProc for standalone horizontal or vertical controls and the scroll bars in a standard frame. The control accepts SBCDATA, SBMs for the range and slider position, and SBM_SETTHUMBSIZE for proportional sizing. It draws through the window presentation space and posts WM_HSCROLL or WM_VSCROLL through the PM queue. Arrow and page clicks repeat using the session's scroll timing values.
 
+WM_QUERYWINDOWPARAMS reads SBCDATA through WNDPARAMS. WPM_CBCTLDATA reports 10 bytes for a standard control and 14 bytes for SBS_THUMBSIZE. WPM_CTLDATA copies up to the supplied capacity. WM_SETWINDOWPARAMS updates the range and position and accepts the extended thumb fields for SBS_THUMBSIZE. WinStaticWndProc2, WinButtonWndProc2 and WinScrollBarWndProc2 enter the same native procedures as their corresponding exports.
+
 For physical pointer input, the graphics service sends WM_HITTEST to windows whose class has CS_HITTEST. A transparent result continues hit testing behind that window. Pointer capture takes precedence and the delivered message retains the original event coordinates and time.
 
 Static image controls display NE bitmap and icon resources loaded by WinLoadDlg or system icons selected by resource number. SM_SETHANDLE and SM_QUERYHANDLE use synchronous process-local handles. WM_ADJUSTWINDOWPOS sizes the control to its image.

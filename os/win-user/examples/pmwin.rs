@@ -1407,3 +1407,27 @@ pub extern "C" fn WINSCROLLBARWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.scrollbar_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.192"]
+#[no_mangle]
+pub extern "C" fn WINSTATICWNDPROC2(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.static_proc)(thread, hwnd, message, first, second) }
+}
+
+#[link_section = ".text.os2.193"]
+#[no_mangle]
+pub extern "C" fn WINBUTTONWNDPROC2(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.button_proc)(thread, hwnd, message, first, second) }
+}
+
+#[link_section = ".text.os2.194"]
+#[no_mangle]
+pub extern "C" fn WINSCROLLBARWNDPROC2(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.scrollbar_proc)(thread, hwnd, message, first, second) }
+}

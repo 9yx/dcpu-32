@@ -1,6 +1,7 @@
 use dcpu32_win_user::pmwin::{
-    ClassInfo, CreateWindow, Paint, RectL, Thread, HWND_DESKTOP, QW_OWNER, WM_CHAR,
-    WM_CREATE, WM_DESTROY, WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_SHOW, WM_TIMER,
+    ClassInfo, CreateWindow, Paint, RectL, Thread, WindowParams, HWND_DESKTOP, QW_OWNER, WM_CHAR,
+    WM_CREATE, WM_DESTROY, WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS,
+    WM_SETWINDOWPARAMS, WM_SHOW, WM_TIMER, WPM_CBCTLDATA, WPM_CCHTEXT, WPM_CTLDATA, WPM_PRESPARAMS, WPM_TEXT,
 };
 
 use super::{
@@ -67,6 +68,22 @@ impl ScrollBar {
         self.thumb = Some((visible, total));
         visible < total
     }
+
+    // Both callers check the buffer length before reading the fixed fields.
+    unsafe fn apply_control_data(&mut self, data: *const u8, extended: bool) -> Option<bool> {
+        let [_, _, first, last, position] = unsafe { data.cast::<[i16; 5]>().read_unaligned() };
+        self.set_range(first.into(), last.into(), position.into());
+        extended.then(|| {
+            let [visible, total] = unsafe { data.add(10).cast::<[i16; 2]>().read_unaligned() };
+            self.set_thumb(visible.into(), total.into())
+        })
+    }
+
+    fn control_data(self, size: usize) -> [[u8; 2]; 7] {
+        let (visible, total) = self.thumb.unwrap_or_default();
+        [size as i16, 0, self.first as i16, self.last as i16, self.position as i16, visible as i16, total as i16]
+            .map(i16::to_le_bytes)
+    }
 }
 
 fn with_bar<T>(hwnd: u32, action: impl FnOnce(&mut ScrollBar) -> T) -> Option<T> {
@@ -83,12 +100,8 @@ fn initialize(thread: &mut Thread<'_>, hwnd: u32, create: &CreateWindow, data: u
         if usize::from(unsafe { (data as *const u16).read_unaligned() }) < control_bytes(create.style) {
             return false;
         }
-        let [_, _, first, last, position] = unsafe { (data as *const [i16; 5]).read_unaligned() };
-        bar.set_range(first.into(), last.into(), position.into());
-        if create.style & SBS_THUMBSIZE != 0 {
-            let [visible, total] = unsafe { ((data + 10) as *const [i16; 2]).read_unaligned() };
-            enabled = bar.set_thumb(visible.into(), total.into());
-        }
+        enabled = unsafe { bar.apply_control_data(data as *const u8, create.style & SBS_THUMBSIZE != 0) }
+            .unwrap_or(true);
     }
     let installed = WINDOWS.with_table(|table| {
         let Some(window) = table.procedures.iter_mut().flatten().find(|window| window.hwnd == hwnd)
@@ -98,6 +111,41 @@ fn initialize(thread: &mut Thread<'_>, hwnd: u32, create: &CreateWindow, data: u
     }).unwrap_or(false);
     if installed && !enabled { enable_window(thread, hwnd, 0); }
     installed
+}
+
+fn query_params(thread: &Thread<'_>, hwnd: u32, params: &mut WindowParams) -> bool {
+    let Some(bar) = with_bar(hwnd, |bar| *bar) else { return false; };
+    let size = control_bytes(query_window_ulong(thread, hwnd, -2));
+    if params.status & (WPM_CCHTEXT | WPM_TEXT) != 0 { params.text_length = 0; }
+    if params.status & WPM_TEXT != 0 { return false; }
+    if params.status & WPM_CTLDATA != 0 {
+        let count = size.min(usize::from(params.control_bytes));
+        if count != 0 {
+            if params.control.is_null() { return false; }
+            let bytes = bar.control_data(size);
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_flattened().as_ptr(), params.control.cast(), count); }
+        }
+        params.control_bytes = count as u16;
+    }
+    if params.status & WPM_CBCTLDATA != 0 { params.control_bytes = size as u16; }
+    params.presentation_bytes = 0;
+    params.status & WPM_PRESPARAMS == 0
+}
+
+fn set_params(thread: &mut Thread<'_>, hwnd: u32, params: &WindowParams) -> bool {
+    if params.status & WPM_CTLDATA == 0 || params.control.is_null() || params.control_bytes < 10 {
+        return false;
+    }
+    let style = query_window_ulong(thread, hwnd, -2);
+    let length = usize::from(params.control_bytes);
+    let declared = usize::from(unsafe { params.control.cast::<u16>().read_unaligned() });
+    if !(10..=length).contains(&declared) { return false; }
+    let extended = style & SBS_THUMBSIZE != 0 && declared >= control_bytes(style);
+    let Some(enabled) = with_bar(hwnd, |bar| unsafe { bar.apply_control_data(params.control.cast(), extended) })
+    else { return false; };
+    if let Some(enabled) = enabled { enable_window(thread, hwnd, u32::from(enabled)); }
+    repaint(thread, hwnd);
+    true
 }
 
 struct Layout {
@@ -308,6 +356,14 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         }
         WM_PAINT => { paint(thread, hwnd); 0 }
         WM_QUERYDLGCODE => 0x80,
+        WM_QUERYWINDOWPARAMS => {
+            let Some(params) = (unsafe { (first as *mut WindowParams).as_mut() }) else { return 0; };
+            usize::from(query_params(thread, hwnd, params))
+        }
+        WM_SETWINDOWPARAMS => {
+            let Some(params) = (unsafe { (first as *const WindowParams).as_ref() }) else { return 0; };
+            usize::from(set_params(thread, hwnd, params))
+        }
         WM_MOUSEMOVE | WM_BUTTON1DOWN | WM_BUTTON1UP | WM_BUTTON1DBLCLK => interact(thread, hwnd, message, first),
         WM_TIMER if first as u16 == TID_SCROLL => interact(thread, hwnd, message, 0),
         SBM_QUERYPOS => with_bar(hwnd, |bar| bar.position as usize).unwrap_or(0),
