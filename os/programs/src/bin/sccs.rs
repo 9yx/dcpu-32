@@ -23,6 +23,8 @@ mod edit;
 mod prs;
 #[path = "sccs/rmdel.rs"]
 mod rmdel;
+#[path = "sccs/status.rs"]
+mod status;
 #[path = "sccs/pending.rs"]
 mod pending;
 #[path = "sccs/layout.rs"]
@@ -83,7 +85,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     let Some(command) = args.next() else { return front_usage(); };
-    if (real_user || matches!(command, b"admin" | b"rmdel")) && drop_effective_credentials().is_err() {
+    if (real_user || matches!(command, b"admin" | b"check" | b"info" | b"rmdel" | b"tell")) && drop_effective_credentials().is_err() {
         diagnostic(NAME, b"", b"cannot switch to real user and group IDs");
         return 1;
     }
@@ -109,6 +111,9 @@ fn run(start: &Startup<'_>) -> i32 {
         b"admin" => admin::run(start, layout, args),
         b"delta" => delta::run(start, layout, args),
         b"prs" | b"print" => prs::run(layout, args),
+        b"info" => status::run(layout, status::Mode::Info, args),
+        b"tell" => status::run(layout, status::Mode::Tell, args),
+        b"check" => status::run(layout, status::Mode::Check, args),
         b"rmdel" => rmdel::run(layout, args),
         b"sact" => pending::sact(layout, args),
         b"unget" => pending::unget(layout, args),
@@ -118,7 +123,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn front_usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|delta|edit|get|print|prs|rmdel|sact|unget|val|what} ...");
+    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|delta|edit|get|info|print|prs|rmdel|sact|tell|unget|val|what} ...");
     2
 }
 

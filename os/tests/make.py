@@ -1509,6 +1509,57 @@ $ exit 0
 console: stopped
 """
 
+sccs_status_script = br"""set -e
+cd /tmp
+/bin/mkdir -p repo/src/history SCCS
+/bin/sccs -d repo -p history admin -n src/branch src/trunk src/idle
+echo '1.1 1.1.1.1 alice 10/01/01 00:00:00' > repo/src/history/p.branch
+/bin/printf '%s\n' '1.1 1.2 alice 10/01/01 00:00:00' '1.1 1.1.2.1 bob 10/01/01 00:00:00' > repo/src/history/p.trunk
+echo '1.1 1.2 alice 10/01/01 00:00:00' > repo/src/history/p.orphan
+/bin/sccs -d repo -p history info src
+/bin/sccs -d repo -p history info -b -u alice src
+/bin/sccs -d repo -p history info -b -ubob src
+/bin/sccs -d repo -p history tell src
+/bin/sccs -d repo -p history tell -u bob src
+status=0
+/bin/sccs -d repo -p history check -u alice src || status=$?
+test "$status" -eq 1
+/bin/sccs -d repo -p history check -u absent src > empty-output
+test ! -s empty-output
+/bin/sccs -p /tmp/repo/src/history tell -b
+/bin/sccs -d repo -p history tell -U src > foreign-only
+test ! -s foreign-only
+/bin/sccs admin -n current
+/bin/sccs edit -s current
+/bin/sccs tell -U
+/bin/sccs unget -s current
+/bin/sccs check -U > empty-output
+test ! -s empty-output
+echo broken > repo/src/history/p.idle
+status=0
+/bin/sccs -d repo -p history info -u absent src > bad-output 2>/dev/null || status=$?
+test "$status" -eq 1
+test ! -s bad-output
+echo sccs-status-ok
+"""
+sccs_status_expected = b"""$ /bin/sh /sccs-status-checks
+      branch: being edited: 1.1 1.1.1.1 alice 10/01/01 00:00:00
+       trunk: being edited: 1.1 1.2 alice 10/01/01 00:00:00
+       trunk: being edited: 1.1 1.1.2.1 bob 10/01/01 00:00:00
+       trunk: being edited: 1.1 1.2 alice 10/01/01 00:00:00
+Nothing being edited (on trunk) by bob
+branch
+trunk
+trunk
+      branch: being edited: 1.1 1.1.1.1 alice 10/01/01 00:00:00
+       trunk: being edited: 1.1 1.2 alice 10/01/01 00:00:00
+trunk
+current
+sccs-status-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1543,6 +1594,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-status-checks", sccs_status_script),
             ("sccs-layout-checks", sccs_layout_script),
             ("etc/passwd", b"builder:x:900:900:Builder:/tmp/repo:/bin/sh\n"),
             ("sccs-prs-checks", sccs_prs_script), ("s.prs", sccs_prs_history),
@@ -1615,6 +1667,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-status-checks\nexit 0\n", sccs_status_expected),
         (b"/bin/sh /sccs-layout-checks\nexit 0\n", sccs_layout_expected),
         (b"/bin/sh /sccs-prs-checks\nexit 0\n", sccs_prs_expected),
         (b"/bin/sh /sccs-rmdel-checks\nexit 0\n", sccs_rmdel_expected),

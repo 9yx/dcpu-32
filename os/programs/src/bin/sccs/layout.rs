@@ -36,6 +36,14 @@ impl Layout<'_> {
             return Ok((self.rooted(path).into_owned(), working.to_vec(), module));
         }
 
+        let (parent, _) = split_path(path);
+        let mut history = self.history_directory(parent);
+        history.extend_from_slice(b"s.");
+        history.extend_from_slice(module);
+        Ok((history, working.to_vec(), module))
+    }
+
+    pub fn history_directory(self, working_directory: &[u8]) -> Vec<u8> {
         let mut history = Vec::new();
         if self.directory.starts_with(b"/") {
             // An absolute history directory can also be specified as an s. prefix.
@@ -46,15 +54,12 @@ impl Layout<'_> {
             };
             append_directory(&mut history, directory);
         } else {
-            let rooted = self.rooted(path);
-            let (parent, _) = split_path(&rooted);
-            history.extend_from_slice(parent);
+            append_directory(&mut history, &self.rooted(working_directory));
             append_directory(&mut history, self.directory);
         }
-        history.extend_from_slice(b"s.");
-        history.extend_from_slice(module);
-        Ok((history, working.to_vec(), module))
+        history
     }
+
 }
 
 pub(super) fn project_root(project: &[u8]) -> Result<Vec<u8>, Error> {

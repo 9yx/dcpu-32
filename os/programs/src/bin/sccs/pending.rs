@@ -131,12 +131,7 @@ fn list(layout: Layout<'_>, path: &[u8], heading: bool) -> Result<(), Error> {
     let (history, _, _) = layout.paths(path)?;
     access(&history, R_OK).map_err(|_| b"cannot read SCCS history".as_slice())?;
     let pending = edit::auxiliary(&history, b"p.")?;
-    match lstat(&pending) {
-        Err(ENOENT) => return Ok(()),
-        Err(_) => return Err(b"cannot stat SCCS checkout reservations"),
-        Ok(_) => (),
-    }
-    let (_, bytes) = snapshot(&pending)?;
+    let (_, bytes) = snapshot_if_present(&pending)?;
     let checkouts: Vec<_> = records(&bytes).collect::<Result<_, _>>()?;
     if heading && !checkouts.is_empty() { print(&[b"\n", path, b":\n"])?; }
     for checkout in checkouts {
@@ -232,7 +227,7 @@ fn readable_history(path: &[u8]) -> bool {
         && stat(path).is_ok_and(|info| info.st_mode & S_IFMT == S_IFREG) && access(path, R_OK).is_ok()
 }
 
-fn directory_histories(path: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+pub(super) fn directory_histories(path: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC).map_err(|_| b"cannot open SCCS directory".as_slice())?;
     let result = (|| {
         let parent = if path.ends_with(b"/") { path.to_vec() } else { joined(path, b"/") };
