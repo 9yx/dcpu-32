@@ -3987,6 +3987,7 @@ fn check_standard_window(
     check_flash_window(entry, api, thread, hab, frame, title)?;
     check_frame_max_position(entry, thread, frame, client)?;
     check_frame_state_changes(entry, thread, hab, frame)?;
+    check_saved_frame_positions(entry, thread, hab)?;
     check_frame_min_position(entry, thread, hab, frame, client)?;
     check_titlebar(entry, api, thread, hab, frame, title)?;
     check_queued_accelerators(entry, api, thread, hab, frame, client)?;
@@ -4378,6 +4379,87 @@ fn check_frame_state_changes(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+type SaveWindowPos = unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32;
+static FRAME_SAVE: AtomicUsize = AtomicUsize::new(0);
+static FRAME_SAVE_PROC: AtomicUsize = AtomicUsize::new(0);
+static FRAME_SAVE_TARGET: AtomicUsize = AtomicUsize::new(0);
+static FRAME_SAVE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn save_owned_positions(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usize, second: usize) -> usize {
+    if msg == dcpu32_win_user::pmwin::WM_ADJUSTFRAMEPOS {
+        let save: SaveWindowPos = unsafe { core::mem::transmute(FRAME_SAVE.load(Relaxed)) };
+        let request = unsafe { (first as *const WindowPos).read() };
+        let positions = [WindowPos {
+            window: FRAME_SAVE_TARGET.load(Relaxed) as u32, flags: SWP_MOVE,
+            x: request.x + 6, y: request.y + 9, ..WindowPos::default()
+        }];
+        if unsafe { save(thread, second as u32, core::ptr::null(), 0) } == 1
+            && unsafe { save(thread, second as u32, positions.as_ptr(), 1) } == 1
+            && unsafe { save(thread, second as u32, positions.as_ptr(), 1) } == 0
+        {
+            FRAME_SAVE_HANDLE.store(second, Relaxed);
+        }
+    }
+    let previous: WindowProc = unsafe { core::mem::transmute(FRAME_SAVE_PROC.load(Relaxed)) };
+    previous(thread, hwnd, msg, first, second)
+}
+
+#[inline(never)]
+fn check_saved_frame_positions(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    let save: SaveWindowPos = unsafe { core::mem::transmute(entry(285, b"WINSAVEWINDOWPOS")?) };
+    let terminate_system: extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry(272, b"WINTERMINATESYSTEM")?) };
+    let profiler_control: extern "C" fn(u32) = unsafe { core::mem::transmute(entry(509, b"WINPROFCONTROL")?) };
+    if terminate_system() != 1 || terminate_system() != 1 { return Err(line!()); }
+    profiler_control(0);
+    profiler_control(u32::MAX);
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(6, b"WINCREATEWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let batch: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+
+    let make = |owner| CreateWindow {
+        presentation: core::ptr::null(), control: core::ptr::null(), id: 740 + u32::from(owner != 0),
+        behind: HWND_TOP, owner, height: 10, width: 10, y: 0, x: 0, style: 0,
+        text: core::ptr::null(), class: dcpu32_win_user::pmwin::WC_FRAME as *const u8, parent: HWND_DESKTOP,
+    };
+    let frame = unsafe { create(thread, &make(0)) };
+    let owned = unsafe { create(thread, &make(frame)) };
+    if frame == 0 || owned == 0 || unsafe { save(thread, 0, core::ptr::null(), 0) } != 0 {
+        return Err(line!());
+    }
+    FRAME_SAVE.store(save as usize, Relaxed);
+    FRAME_SAVE_TARGET.store(owned as usize, Relaxed);
+    let previous = subclass(frame, Some(save_owned_positions)).ok_or(line!())?;
+    FRAME_SAVE_PROC.store(previous as usize, Relaxed);
+    let requested = WindowPos { window: frame, flags: SWP_MOVE, x: 130, y: 70, ..WindowPos::default() };
+    let mut position = WindowPos::default();
+    if set(thread, &requested) != 1 || query(thread, owned, Some(&mut position)) != 1
+        || (position.x, position.y) != (136, 79)
+        || FRAME_SAVE_HANDLE.load(Relaxed) == 0
+        || unsafe { save(thread, FRAME_SAVE_HANDLE.load(Relaxed) as u32, core::ptr::null(), 0) } != 0
+    { return Err(line!()); }
+
+    let moved = WindowPos { x: 155, y: 95, ..requested };
+    if unsafe { batch(thread, hab, &moved, 1) } != 1 || query(thread, owned, Some(&mut position)) != 1
+        || (position.x, position.y) != (161, 104)
+    { return Err(line!()); }
+    FRAME_SAVE_TARGET.store(0, Relaxed);
+    let rejected = WindowPos { x: 41, y: 44, ..moved };
+    if set(thread, &rejected) != 0 || query(thread, frame, Some(&mut position)) != 1
+        || (position.x, position.y) != (155, 95)
+        || subclass(frame, Some(previous)).is_none() || destroy(thread, owned) != 1 || destroy(thread, frame) != 1
+    { return Err(line!()); }
     Ok(())
 }
 

@@ -1558,6 +1558,13 @@ pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &Windo
     let Some(previous) = current_window_position(thread, request.window) else { return 0; };
     let Some(mut change) = prepare_position(thread, request, previous) else { return 0; };
     if change.changed == 0 { return u32::from(thread.window_proc(request.window).is_some()); }
+    if let Some(saved) = collect_saved_positions(thread, &change) {
+        let mut batch = dcpu32_user::allocator::Buffer::new();
+        if batch.extend(&[change]).is_err() || !append_saved_positions(thread, change, &saved, &mut batch) {
+            return 0;
+        }
+        return apply_prepared_positions(thread, queue, &mut batch);
+    }
     if current_window_position(thread, request.window) != Some(previous) { return 0; }
     let committed = match change.frame {
         wire::PmFramePlacement::Unchanged => commit_position(thread, change.position, change.redraw, change.behind()),
@@ -1620,13 +1627,22 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
         let Some(prepared) = prepare_position(thread, record, previous) else { return 0; };
         if changes.extend(&[prepared]).is_err() { return 0; }
     }
-    if queue_descriptor(thread) != Some(queue)
-        || originals[..distinct].iter().any(|previous| current_window_position(thread, previous.window) != Some(*previous))
-    {
+    for index in 0..changes.len() {
+        let change = changes[index];
+        if let Some(saved) = collect_saved_positions(thread, &change) {
+            if !append_saved_positions(thread, change, &saved, &mut changes) { return 0; }
+        }
+    }
+    apply_prepared_positions(thread, queue, &mut changes)
+}
+
+fn apply_prepared_positions(thread: &mut Thread<'_>, queue: (u32, i32), changes: &mut [PreparedPosition]) -> u32 {
+    if queue_descriptor(thread) != Some(queue) || changes.iter().any(|change| {
+        current_window_position(thread, change.previous.window) != Some(change.previous)
+    }) {
         return 0;
     }
-
-    if !write_final_positions(thread, queue, &changes) { return 0; }
+    if !write_final_positions(thread, queue, changes) { return 0; }
     for change in changes.iter_mut() {
         if !change.sync_committed(thread) { return 0; }
     }
@@ -1634,6 +1650,51 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
         notify_position(thread, change.position, change.previous, change.changed, change.style);
     }
     1
+}
+
+fn collect_saved_positions(thread: &mut Thread<'_>, frame: &PreparedPosition) -> Option<alloc::vec::Vec<WindowPos>> {
+    use dcpu32_win_user::pmwin::WM_ADJUSTFRAMEPOS;
+    let hwnd = frame.position.window;
+    let adjustments = SWP_MOVE | SWP_SIZE | SWP_SHOW | SWP_HIDE | FRAME_STATE_FLAGS;
+    if frame.changed & adjustments == 0 || frame::class_prefix(thread, hwnd) != *b"#1\0\0" {
+        return None;
+    }
+    let position = WindowPos { flags: frame.changed, ..frame.position };
+    thread.collect_frame_positions(|thread, handle| {
+        call_local_window(thread, hwnd, WM_ADJUSTFRAMEPOS, core::ptr::from_ref(&position) as usize, handle as usize);
+    })
+}
+
+fn append_saved_positions(
+    thread: &mut Thread<'_>, frame: PreparedPosition, saved: &[WindowPos],
+    changes: &mut dcpu32_user::allocator::Buffer<PreparedPosition>,
+) -> bool {
+    use dcpu32_win_user::pmwin::QW_PARENT;
+
+    let parent = query_window(thread, frame.position.window, QW_PARENT, 0);
+    if parent == 0 || changes.len().saturating_add(saved.len()) > u16::MAX as usize { return false; }
+    for record in saved {
+        if record.window == frame.position.window || query_window(thread, record.window, QW_PARENT, 0) != parent {
+            return false;
+        }
+        let previous = changes.iter().find(|change| change.position.window == record.window)
+            .map(|change| change.previous).or_else(|| current_window_position(thread, record.window));
+        let Some(change) = previous.and_then(|previous| prepare_position(thread, record, previous)) else { return false; };
+        if changes.extend(&[change]).is_err() { return false; }
+    }
+    true
+}
+
+pub(super) unsafe extern "C" fn save_window_pos(
+    thread: &mut Thread<'_>, handle: u32, positions: *const WindowPos, count: u16,
+) -> u32 {
+    let positions = if count == 0 {
+        &[]
+    } else {
+        if positions.is_null() { return 0; }
+        unsafe { core::slice::from_raw_parts(positions, usize::from(count)) }
+    };
+    u32::from(thread.save_frame_positions(handle, positions))
 }
 
 fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[PreparedPosition]) -> bool {
@@ -2349,7 +2410,7 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 
 pub(super) fn local_frame_message(id: u32) -> bool {
     use dcpu32_win_user::pmwin::{WM_CALCFRAMERECT, WM_FORMATFRAME, WM_QUERYBORDERSIZE, WM_QUERYTRACKINFO, WM_TRANSLATEACCEL};
-    matches!(id, WM_ADJUSTWINDOWPOS | WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE
+    matches!(id, WM_ADJUSTWINDOWPOS | dcpu32_win_user::pmwin::WM_ADJUSTFRAMEPOS | WM_CALCFRAMERECT | WM_FORMATFRAME | WM_QUERYBORDERSIZE
         | WM_QUERYTRACKINFO | WM_TRANSLATEACCEL)
 }
 

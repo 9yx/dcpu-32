@@ -48,6 +48,12 @@ PMWIN 本地堆使用进程拥有的存储空间，并保持稳定的平坦基�
 
 FSRSemEnter 和 FSRSemLeave 使用调用方拥有的 FsrSemaphore。同一 PID 和 TID 可以递归获取。FsrSemaphore::new 选择阻塞等待或立即尝试。放在共享内存中的信号量可供多个进程使用。FSRSemExit 释放当前进程的所有持有层级。FSRSemCheck 在未持有时返回全一，当前线程持有时返回零，其他情况返回持有者标识。AABAllocReg 在首次调用 AABGetReg 或 AABSetReg 前分配连续索引。寄存器值按 POSIX 线程隔离，初始值为零，AABSetReg 返回原值。
 
+WinSaveWindowPos 在处理 WM_ADJUSTFRAMEPOS 时暂存窗口位置数组。框架窗口过程接收临时句柄，最多提交一个非空数组。WinSetWindowPos 和 WinSetMultWindowPos 将框架位置与同一父窗口下暂存的窗口位置放在同一批 9P 请求中应用。
+
+在 4.99 版中，WinTerminateSystem 直接返回成功，WinProfControl 返回时不处理参数。
+
+WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector 和 _WinSetErrorInfo 是 16 位内部入口。它们保存或恢复 x86 执行状态、检查段选择子或记录分段堆栈。这些入口超出原生 DCPU-32 ABI 的范围。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

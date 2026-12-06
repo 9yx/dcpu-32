@@ -271,6 +271,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     allocate_thread_registers: thread_registers::allocate,
     get_thread_register: thread_registers::get,
     set_thread_register: thread_registers::set,
+    save_window_pos: window::save_window_pos,
     sync_start_program,
     debug_break,
     engine_process_control,

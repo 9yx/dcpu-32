@@ -46,6 +46,12 @@ PMWIN local heaps use process-owned storage with a stable flat base address. Win
 
 FSRSemEnter and FSRSemLeave use a caller-owned FsrSemaphore with recursive PID and TID ownership. FsrSemaphore::new selects blocking or immediate acquisition. A semaphore in shared RAM can be used by multiple processes. FSRSemExit releases all acquisitions held by the calling process. FSRSemCheck returns all bits set when free, zero for the current thread, or the owner identity in the native return word. AABAllocReg reserves consecutive register indices before the first AABGetReg or AABSetReg call. The POSIX thread-specific register values start at zero, and AABSetReg returns the previous value.
 
+WinSaveWindowPos stages a window-position array during WM_ADJUSTFRAMEPOS. A frame procedure receives a temporary handle and may submit one nonempty array. WinSetWindowPos and WinSetMultWindowPos apply the frame and saved sibling positions in the same 9P batch.
+
+In build 4.99, WinTerminateSystem returns success directly and WinProfControl returns without acting on its argument.
+
+WinCatch, WinThrow, ValidateSelector, GetScreenSelector, IdentifyCodeSelector and _WinSetErrorInfo are 16-bit internals. They capture or restore x86 execution state, inspect segment selectors, or record the segmented stack. They are outside the native DCPU-32 ABI.
+
 The graphics service allocates HWNDs for object windows via `/dev/pmqueue` and associates them with the HMQ. The application registers a private class via WinRegisterClass and reads its description via WinQueryClassInfo. WinCreateWindow creates an object window from the registered class and calls its window procedure with WM_CREATE and WM_ADJUSTWINDOWPOS. WinQueryWindowPos returns the resulting geometry. WinDispatchMsg passes a message from the QMSG to the window procedure and returns its result. WinDestroyWindow notifies the parent and children via WM_DESTROY. The service revokes the HWNDs of the subtree and deletes messages addressed to it.
 
 WinPostMsg directs a message to the window's queue, and with a zero HWND uses the current thread's queue. WinGetMsg and WinPeekMsg select messages of the specified window and its child windows. WinCreateWindow supports private classes without additional class data, object windows, desktop windows and child windows in the same thread.

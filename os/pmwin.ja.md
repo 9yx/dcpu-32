@@ -48,6 +48,12 @@ PMWIN のローカルヒープはプロセスが所有する記憶領域を使�
 
 FSRSemEnter と FSRSemLeave は呼び出し側が所有する FsrSemaphore を使います。同じ PID と TID は再帰的に取得できます。FsrSemaphore::new で待機するか即時取得を試みるかを指定します。共有メモリに置いたセマフォは複数のプロセスで使えます。FSRSemExit は呼び出し元プロセスの取得をすべて解除します。FSRSemCheck は未取得なら全ビットが 1、現在のスレッドが所有していれば 0、それ以外なら所有者の識別子を返します。AABAllocReg は最初の AABGetReg または AABSetReg の前に連続したインデックスを確保します。値は POSIX スレッドごとにゼロで初期化され、AABSetReg は前の値を返します。
 
+WinSaveWindowPos は WM_ADJUSTFRAMEPOS の処理中にウィンドウ位置の配列を一時保存します。フレームウィンドウ手続きは一時ハンドルを受け取り、空でない配列を 1 回登録できます。WinSetWindowPos と WinSetMultWindowPos はフレームと同じ親を持つウィンドウの位置を 1 つの 9P バッチで適用します。
+
+4.99 ビルドでは WinTerminateSystem は直ちに成功を返し、WinProfControl は引数を処理せずに戻ります。
+
+WinCatch、WinThrow、ValidateSelector、GetScreenSelector、IdentifyCodeSelector、_WinSetErrorInfo は 16 ビット環境の内部エントリです。x86 の実行状態、セグメントセレクター、またはセグメント化されたスタックを扱います。これらのエントリはネイティブ DCPU-32 ABI の対象外です。
+
 グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。

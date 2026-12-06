@@ -30,6 +30,25 @@ unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;
 }
 
+/// A nonempty array must contain count readable WindowPos records.
+#[link_section = ".text.os2.285"]
+#[no_mangle]
+pub unsafe extern "C" fn WINSAVEWINDOWPOS(
+    thread: &mut Thread<'_>, handle: u32, positions: *const WindowPos, count: u16,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.save_window_pos)(thread, handle, positions, count) }
+}
+
+#[link_section = ".text.os2.272"]
+#[no_mangle]
+pub extern "C" fn WINTERMINATESYSTEM() -> u32 {
+    1
+}
+
+#[link_section = ".text.os2.509"]
+#[no_mangle]
+pub extern "C" fn WINPROFCONTROL(_command: u32) {}
+
 #[link_section = ".text.os2.274"]
 #[no_mangle]
 pub extern "C" fn WINMSGSEMWAIT(thread: &mut Thread<'_>, descriptor: i32, timeout_ms: i32) -> u32 {

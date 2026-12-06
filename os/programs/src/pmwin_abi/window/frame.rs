@@ -410,7 +410,7 @@ pub(super) fn prepare_frame_position(
     Some(frame)
 }
 
-fn class_prefix(thread: &Thread<'_>, hwnd: u32) -> [u8; 4] {
+pub(super) fn class_prefix(thread: &Thread<'_>, hwnd: u32) -> [u8; 4] {
     let mut name = [0; 4];
     if hwnd != 0 {
         unsafe { query_class_name(thread, hwnd, name.len() as i16, name.as_mut_ptr()); }

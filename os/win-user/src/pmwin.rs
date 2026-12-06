@@ -11,6 +11,7 @@ pub use track::*;
 mod hooks;
 pub use hooks::*;
 mod frame;
+mod frame_position;
 pub use frame::{
     CreateStdWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
     FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, STANDARD_FRAME_CONTROL_CAPACITY,
@@ -256,6 +257,7 @@ pub struct Thread<'a> {
     clipboard: Option<QueueLease>,
     clipboard_render: Option<(u32, u16)>,
     windows: window::Windows,
+    frame_position_save: Option<frame_position::FramePositionSave>,
     resolve_window_proc: Option<fn(u32) -> Option<WindowProc>>,
 }
 
@@ -273,7 +275,7 @@ impl<'a> Thread<'a> {
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
-            windows: window::Windows::new(), resolve_window_proc: None,
+            windows: window::Windows::new(), frame_position_save: None, resolve_window_proc: None,
         }
     }
 
@@ -793,6 +795,7 @@ pub struct QueueApi {
     pub allocate_thread_registers: extern "C" fn(u16) -> u16,
     pub get_thread_register: extern "C" fn(u16) -> u32,
     pub set_thread_register: extern "C" fn(u16, u32) -> u32,
+    pub save_window_pos: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32,
     pub sync_start_program: extern "C" fn(&SyncProgram<'_>) -> u32,
     pub debug_break: extern "C" fn(),
     pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,
