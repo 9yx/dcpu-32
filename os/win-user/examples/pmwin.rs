@@ -21,6 +21,8 @@ mod engine_blt;
 mod engine_dc;
 #[path = "pmwin/keyboard.rs"]
 mod keyboard;
+#[path = "pmwin/heap.rs"]
+mod heap;
 
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;

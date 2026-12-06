@@ -12,6 +12,7 @@ use dcpu32_gpi::{
 };
 use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineString, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
+use dcpu32_win_user::pmwin::{HeapOptions, NativeHeap};
 use dcpu32_win_user::pmwin::{KeyboardLayout, KeyboardScanTable, ScanTableKind};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
@@ -248,6 +249,13 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_fill_pattern,
     engine_set_pointer: window::pointer::set_engine,
     engine_take_bounds,
+    create_heap,
+    destroy_heap,
+    available_heap_memory,
+    allocate_heap_memory,
+    resize_heap_memory,
+    free_heap_memory,
+    lock_heap,
     msg_semaphore_wait,
     translate_keyboard_message,
     load_character_table,
@@ -426,6 +434,36 @@ extern "C" fn query_scan_table<'a>(
 
 extern "C" fn scan_id_from_virtual_key(layout: &KeyboardLayout<'_>, key: u16) -> u16 {
     layout.scan_id(key)
+}
+
+extern "C" fn create_heap(options: &HeapOptions, out: &mut Option<NativeHeap>) -> u32 {
+    if out.is_some() { return 0; }
+    *out = NativeHeap::new(options);
+    u32::from(out.is_some())
+}
+
+extern "C" fn destroy_heap(out: &mut Option<NativeHeap>) -> u32 {
+    u32::from(out.take().is_none())
+}
+
+extern "C" fn available_heap_memory(heap: Option<&mut NativeHeap>, compact: u32) -> usize {
+    heap.map_or(usize::MAX, |heap| heap.largest_free(compact != 0))
+}
+
+extern "C" fn allocate_heap_memory(heap: Option<&mut NativeHeap>, size: usize) -> u32 {
+    heap.map_or(0, |heap| heap.allocate(size))
+}
+
+extern "C" fn resize_heap_memory(heap: Option<&mut NativeHeap>, block: u32, old: usize, new: usize) -> u32 {
+    heap.map_or(0, |heap| heap.resize(block, old, new))
+}
+
+extern "C" fn free_heap_memory(heap: Option<&mut NativeHeap>, block: u32, size: usize) -> u32 {
+    if heap.is_some_and(|heap| heap.release(block, size)) { 0 } else { block }
+}
+
+extern "C" fn lock_heap(heap: Option<&mut NativeHeap>) -> *mut u8 {
+    heap.map_or(core::ptr::null_mut(), NativeHeap::base_address)
 }
 
 extern "C" fn msg_semaphore_wait(

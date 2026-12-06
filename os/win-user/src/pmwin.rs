@@ -27,6 +27,8 @@ mod accelerator;
 pub use accelerator::AccelTable;
 mod text_resource;
 pub use text_resource::{substitute_strings, TextResource};
+mod heap;
+pub use heap::{HeapOptions, NativeHeap, HEAP_MOVEABLE, HEAP_VALIDATE_SIZE};
 mod keyboard;
 pub use keyboard::{
     KeyComposition, KeyboardCharacterTable, KeyboardDeadKey, KeyboardLayout, KeyboardScanTable, KeyboardTranslation, ScanTableKind,
@@ -758,6 +760,13 @@ pub struct QueueApi {
     ) -> i32,
     pub engine_set_pointer: extern "C" fn(Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, Option<&dcpu32_gpi::Point>) -> i32,
     pub engine_take_bounds: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::Rect) -> i32,
+    pub create_heap: extern "C" fn(&HeapOptions, &mut Option<NativeHeap>) -> u32,
+    pub destroy_heap: extern "C" fn(&mut Option<NativeHeap>) -> u32,
+    pub available_heap_memory: extern "C" fn(Option<&mut NativeHeap>, u32) -> usize,
+    pub allocate_heap_memory: extern "C" fn(Option<&mut NativeHeap>, usize) -> u32,
+    pub resize_heap_memory: extern "C" fn(Option<&mut NativeHeap>, u32, usize, usize) -> u32,
+    pub free_heap_memory: extern "C" fn(Option<&mut NativeHeap>, u32, usize) -> u32,
+    pub lock_heap: extern "C" fn(Option<&mut NativeHeap>) -> *mut u8,
     pub msg_semaphore_wait: extern "C" fn(&mut Thread<'_>, &MsgSemaphoreWait<'_>, &mut u16) -> u32,
     pub translate_keyboard_message: extern "C" fn(
         &mut KeyboardTranslation, &KeyboardLayout<'_>, &KeyboardCharacterTable, &KeyboardComposition<'_>, &mut Message,

@@ -44,6 +44,8 @@ WinVkeyGlyphCharXlate 使用所选虚拟键表、字形表和字符表转换原�
 
 WinMsgSemWait 和 WinMsgMuxSemWait 等待调用方信号量清除时变为可读的 POSIX 描述符。事件保留给其消费者，等待期间通过 9P 队列端点处理其他线程的同步 PM 消息。多路等待最多接受 15 个描述符，并返回从零开始的索引。
 
+PMWIN 本地堆使用进程拥有的存储空间，并保持稳定的平坦基址。WinCreateHeap 接受初始大小、增长量和上限。WinLockHeap 返回基址，原生堆按分配句柄解析当前字节范围。WinAvailMem 返回最大可用块的大小，并可合并空闲块或压缩可移动堆。WinReallocMem 通过独立分配扩展块并保留原有字节。适用大小验证时，WinFreeMem 会核对传入的大小。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

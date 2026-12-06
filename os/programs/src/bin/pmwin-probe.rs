@@ -790,6 +790,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     check_scan_tables(&entry)?;
     check_character_tables(&entry)?;
     check_key_translation(&entry)?;
+    check_local_heap(&entry)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -5012,6 +5013,77 @@ fn check_detailed_error(
         || free(thread, first) != 1 || free(thread, first) != 0
         || unsafe { *second } != info || free(thread, second) != 1
     {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_local_heap(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{HeapOptions, NativeHeap, HEAP_MOVEABLE, HEAP_VALIDATE_SIZE};
+
+    let create: extern "C" fn(&HeapOptions, &mut Option<NativeHeap>) -> u32 =
+        unsafe { core::mem::transmute(entry(225, b"WINCREATEHEAP")?) };
+    let destroy: extern "C" fn(&mut Option<NativeHeap>) -> u32 =
+        unsafe { core::mem::transmute(entry(226, b"WINDESTROYHEAP")?) };
+    let available: extern "C" fn(Option<&mut NativeHeap>, u32, usize) -> usize =
+        unsafe { core::mem::transmute(entry(227, b"WINAVAILMEM")?) };
+    let allocate: extern "C" fn(Option<&mut NativeHeap>, usize) -> u32 =
+        unsafe { core::mem::transmute(entry(228, b"WINALLOCMEM")?) };
+    let resize: extern "C" fn(Option<&mut NativeHeap>, u32, usize, usize) -> u32 =
+        unsafe { core::mem::transmute(entry(229, b"WINREALLOCMEM")?) };
+    let release: extern "C" fn(Option<&mut NativeHeap>, u32, usize) -> u32 =
+        unsafe { core::mem::transmute(entry(230, b"WINFREEMEM")?) };
+    let base: extern "C" fn(Option<&mut NativeHeap>) -> *mut u8 =
+        unsafe { core::mem::transmute(entry(231, b"WINLOCKHEAP")?) };
+
+    let mut slot = None;
+    let options = HeapOptions { initial: 4096, limit: 8192, growth: 512, flags: 0 };
+    if create(&options, &mut slot) != 1 || create(&options, &mut slot) != 0
+        || available(slot.as_mut(), 0, usize::MAX) != 4096 || available(None, 0, 0) != usize::MAX
+    {
+        return Err(line!());
+    }
+    let heap = slot.as_mut().ok_or(line!())?;
+    let origin = base(Some(heap));
+    let block = allocate(Some(heap), 8);
+    let extent = heap.payload_range(block).ok_or(line!())?;
+    if origin.is_null() || origin.addr() % 4 != 0 || available(Some(heap), 0, 0) != 4088 {
+        return Err(line!());
+    }
+    unsafe { origin.add(extent.start).cast::<u16>().write(0x96a3) };
+    let changed = resize(Some(heap), block, 8, 72);
+    let grown = heap.payload_range(changed).ok_or(line!())?;
+    let locked = base(Some(heap));
+    if locked != origin || grown.start == extent.start || heap.payload_range(block).is_some()
+        || unsafe { locked.add(grown.start).cast::<u16>().read() } != 0x96a3
+        || release(Some(heap), changed, 71) != changed || release(Some(heap), changed, 72) != 0
+        || available(Some(heap), 1, 0) != 4096
+    {
+        return Err(line!());
+    }
+    let large = allocate(Some(heap), 6000);
+    if large == 0 || base(Some(heap)) != origin || allocate(Some(heap), 8192) != 0
+        || destroy(&mut slot) != 0 || destroy(&mut slot) == 0 || !base(slot.as_mut()).is_null()
+    {
+        return Err(line!());
+    }
+
+    let options = HeapOptions { initial: 48, limit: 48, growth: 0, flags: HEAP_MOVEABLE | HEAP_VALIDATE_SIZE };
+    if create(&options, &mut slot) != 1 { return Err(line!()); }
+    let heap = slot.as_mut().ok_or(line!())?;
+    let first = allocate(Some(heap), 8);
+    let second = allocate(Some(heap), 8);
+    let last = allocate(Some(heap), 24);
+    let before = heap.payload_range(second).ok_or(line!())?;
+    heap.bytes()[before.clone()].copy_from_slice(b"movable!");
+    if last == 0 || release(Some(heap), first, 8) != 0 || available(Some(heap), 0, 0) != 8
+        || available(Some(heap), 1, 0) != 16
+    {
+        return Err(line!());
+    }
+    let after = heap.payload_range(second).ok_or(line!())?;
+    if before.start == after.start || &heap.bytes()[after] != b"movable!" || destroy(&mut slot) != 0 {
         return Err(line!());
     }
     Ok(())
