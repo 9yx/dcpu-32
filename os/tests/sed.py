@@ -55,6 +55,14 @@ cases = (
     (b"localedef -i /collation -f UTF-8 /tmp/sed-locale >/dev/null && "
      br"""printf 'ch\nc\n' | LOCPATH=/tmp LC_COLLATE=sed-locale sed 's/^[[.ch.]]$/X/'""",
      b"X\nc\n", 0),
+    (r"""printf 'é🙂a!\n' | LC_ALL=C.UTF-8 sed 'y/é🙂a/🙂éB/'""".encode(), "🙂éB!\n".encode(), 0),
+    (r"""printf 'ééx\n' | LC_ALL=C.UTF-8 sed 'y/é/Z/'""".encode(), b"ZZx\n", 0),
+    (r"""printf 'a\nb\n' | LC_ALL=C.UTF-8 sed 'N;y/\n/é/'""".encode(), "aéb\n".encode(), 0),
+    (r"""printf 'a§n\n' | LC_ALL=C.UTF-8 sed 'y§a\§n§XYz§'""".encode(), b"XYz\n", 0),
+    (r"""LC_ALL=C.UTF-8 sed 'y/é/xy/' /empty""".encode(), invalid, 1),
+    (r"""printf 'é¿x\néx\n' | LC_ALL=C.UTF-8 sed 's¿é\¿x¿Y\¿¿'""".encode(), "Y¿\néx\n".encode(), 0),
+    (r"""printf 'a🙂b\nax\n' | LC_ALL=C.UTF-8 sed -n '\🙂[🙂]🙂p'""".encode(), "a🙂b\n".encode(), 0),
+    (br'''printf '\300\301\n' | LC_ALL=ru_RU.CP1251 sed "y/$(printf '\300\301')/XY/"''', b"XY\n", 0),
 )
 
 files = {
@@ -99,7 +107,7 @@ with TemporaryDirectory() as directory:
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "350000000", "--ram-mib", "16",
+            [emulator, "run", image, "420000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events], capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout[-300:])

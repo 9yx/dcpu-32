@@ -2,7 +2,7 @@
 use alloc::vec::Vec;
 use dcpu32_user::{
     EINVAL, ENOMEM, EOVERFLOW,
-    encoding::case::CaseMapping,
+    encoding::{case::CaseMapping, conversion::LocaleCodeset},
     ffi::locale_regex_class,
     locale_data::collation::CollationRecord,
     regex::{CaptureRegex, CompileError, Syntax},
@@ -49,6 +49,11 @@ pub(super) struct Substitution {
     pub(super) file: Option<usize>,
 }
 
+pub(super) enum Translation {
+    Bytes(Vec<u8>),
+    Utf8(Vec<(char, char)>),
+}
+
 pub(super) enum Command<'a> {
     Group(usize),
     Label,
@@ -57,7 +62,7 @@ pub(super) enum Command<'a> {
     Read(&'a [u8]),
     Write(usize),
     Substitute(Substitution),
-    Translate(Vec<u8>),
+    Translate(Translation),
     Simple(u8),
 }
 
@@ -69,10 +74,11 @@ pub(super) struct Program<'a> {
 
 pub(super) fn compile<'a>(
     source: &'a [u8], extended: bool, case: CaseMapping, collation: Option<CollationRecord<'static>>,
+    codeset: LocaleCodeset,
 ) -> Result<Program<'a>, u32> {
     Parser {
         rest: source, syntax: if extended { Syntax::Extended { minimal: false } } else { Syntax::Basic },
-        case, collation,
+        case, collation, codeset,
         program: Program { instructions: Vec::new(), regexes: Vec::new(), outputs: Vec::new() },
         groups: Vec::new(), labels: Vec::new(),
     }.parse()
@@ -83,6 +89,7 @@ struct Parser<'a> {
     syntax: Syntax,
     case: CaseMapping,
     collation: Option<CollationRecord<'static>>,
+    codeset: LocaleCodeset,
     program: Program<'a>,
     groups: Vec<usize>,
     labels: Vec<(&'a [u8], usize)>,
@@ -182,7 +189,7 @@ impl<'a> Parser<'a> {
             }
             Some(b'/') => {
                 self.rest = &self.rest[1..];
-                self.regex(b'/').map(|value| Some(Address::Regex(value)))
+                self.regex(b"/").map(|value| Some(Address::Regex(value)))
             }
             Some(b'\\') => {
                 self.rest = &self.rest[1..];
@@ -198,17 +205,25 @@ impl<'a> Parser<'a> {
         let regex = self.regex(delimiter)?;
         let mut replacement = Vec::new();
         loop {
-            let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
-            self.rest = rest;
-            if byte == delimiter {
+            if let Some(rest) = self.rest.strip_prefix(delimiter) {
+                self.rest = rest;
                 break;
             }
+            let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
+            self.rest = rest;
             let item = match byte {
                 b'&' => Replacement::Capture(0),
                 b'\\' => {
+                    if let Some(rest) = self.rest.strip_prefix(delimiter) {
+                        self.rest = rest;
+                        for &byte in delimiter {
+                            push(&mut replacement, Replacement::Byte(byte))?;
+                        }
+                        continue;
+                    }
                     let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
                     self.rest = rest;
-                    if byte != delimiter && byte.is_ascii_digit() {
+                    if byte.is_ascii_digit() {
                         Replacement::Capture(usize::from(byte - b'0'))
                     } else {
                         Replacement::Byte(byte)
@@ -252,10 +267,26 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
-    fn translation(&mut self) -> Result<Vec<u8>, u32> {
+    fn translation(&mut self) -> Result<Translation, u32> {
         let delimiter = self.delimiter()?;
         let source = self.translation_string(delimiter)?;
         let dest = self.translation_string(delimiter)?;
+        if self.codeset.name() == LocaleCodeset::UTF8.name() && !(source.is_ascii() && dest.is_ascii()) {
+            let source = core::str::from_utf8(&source).map_err(|_| EINVAL)?;
+            let dest = core::str::from_utf8(&dest).map_err(|_| EINVAL)?;
+            if source.chars().count() != dest.chars().count() {
+                return Err(EINVAL);
+            }
+            let mut pairs = Vec::new();
+            for pair in source.chars().zip(dest.chars()) {
+                push(&mut pairs, pair)?;
+            }
+            pairs.sort_unstable_by_key(|&(from, _)| from);
+            if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(EINVAL);
+            }
+            return Ok(Translation::Utf8(pairs));
+        }
         if source.len() != dest.len() {
             return Err(EINVAL);
         }
@@ -265,22 +296,28 @@ impl<'a> Parser<'a> {
         for (from, to) in source.into_iter().zip(dest) {
             alphabet[usize::from(from)] = to;
         }
-        Ok(alphabet)
+        Ok(Translation::Bytes(alphabet))
     }
 
-    fn translation_string(&mut self, delimiter: u8) -> Result<Vec<u8>, u32> {
+    fn translation_string(&mut self, delimiter: &[u8]) -> Result<Vec<u8>, u32> {
         let mut bytes = Vec::new();
         loop {
-            let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
-            self.rest = rest;
-            if byte == delimiter {
+            if let Some(rest) = self.rest.strip_prefix(delimiter) {
+                self.rest = rest;
                 return Ok(bytes);
             }
+            let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
+            self.rest = rest;
             let value = match byte {
                 b'\\' => {
+                    if let Some(rest) = self.rest.strip_prefix(delimiter) {
+                        self.rest = rest;
+                        extend(&mut bytes, delimiter)?;
+                        continue;
+                    }
                     let (&escaped, rest) = self.rest.split_first().ok_or(EINVAL)?;
                     self.rest = rest;
-                    if escaped == b'n' && escaped != delimiter { b'\n' } else { escaped }
+                    if escaped == b'n' { b'\n' } else { escaped }
                 }
                 b'\n' => return Err(EINVAL),
                 byte => byte,
@@ -289,13 +326,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn regex(&mut self, delimiter: u8) -> Result<Option<usize>, u32> {
+    fn regex(&mut self, delimiter: &[u8]) -> Result<Option<usize>, u32> {
         let mut bytes = Vec::new();
         let mut bracket = false;
         let mut leading = false;
-        while let Some((&byte, rest)) = self.rest.split_first() {
-            self.rest = rest;
-            if byte == delimiter && !bracket {
+        while !self.rest.is_empty() {
+            if let Some(rest) = self.rest.strip_prefix(delimiter).filter(|_| !bracket) {
+                self.rest = rest;
                 if bytes.is_empty() {
                     return Ok(None);
                 }
@@ -310,19 +347,26 @@ impl<'a> Parser<'a> {
                 push(&mut self.program.regexes, regex)?;
                 return Ok(Some(index));
             }
+            let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
+            self.rest = rest;
             if byte == b'\n' {
                 return Err(EINVAL);
             }
             if byte == b'\\' {
-                let (&escaped, rest) = self.rest.split_first().ok_or(EINVAL)?;
-                self.rest = rest;
-                if escaped == b'n' && escaped != delimiter {
-                    push(&mut bytes, b'\n')?;
-                } else {
-                    if escaped != delimiter || b".[*^$\\()+?{|".contains(&delimiter) {
+                if let Some(rest) = self.rest.strip_prefix(delimiter) {
+                    self.rest = rest;
+                    if delimiter.len() == 1 && b".[*^$\\()+?{|".contains(&delimiter[0]) {
                         push(&mut bytes, b'\\')?;
                     }
-                    push(&mut bytes, escaped)?;
+                    extend(&mut bytes, delimiter)?;
+                } else {
+                    let (&escaped, rest) = self.rest.split_first().ok_or(EINVAL)?;
+                    self.rest = rest;
+                    if escaped == b'n' {
+                        push(&mut bytes, b'\n')?;
+                    } else {
+                        extend(&mut bytes, &[b'\\', escaped])?;
+                    }
                 }
                 leading = false;
                 continue;
@@ -390,13 +434,14 @@ impl<'a> Parser<'a> {
         Ok(text)
     }
 
-    fn delimiter(&mut self) -> Result<u8, u32> {
-        let (&byte, rest) = self.rest.split_first().ok_or(EINVAL)?;
+    fn delimiter(&mut self) -> Result<&'a [u8], u32> {
+        let &byte = self.rest.first().ok_or(EINVAL)?;
         if matches!(byte, b'\\' | b'\n') {
             return Err(EINVAL);
         }
+        let (delimiter, rest) = self.rest.split_at(self.codeset.first_character_width(self.rest));
         self.rest = rest;
-        Ok(byte)
+        Ok(delimiter)
     }
 
     fn number(&mut self) -> Result<u64, u32> {

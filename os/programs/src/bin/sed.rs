@@ -79,7 +79,8 @@ fn run(start: &Startup<'_>) -> i32 {
     let collation = locale_name_from_environment(LC_COLLATE, |name| start.environment_value(name))
         .and_then(|name| named_collation(name).ok())
         .and_then(|profile| profile.pattern_record());
-    let program = match script::compile(&source, extended, locale_regex_case(), collation) {
+    let codeset = ctype_codeset();
+    let program = match script::compile(&source, extended, locale_regex_case(), collation, codeset) {
         Ok(program) => program,
         Err(EINVAL) => return report(b"", b"invalid editing script"),
         Err(_) => return report(b"", b"cannot compile editing script"),
@@ -91,7 +92,7 @@ fn run(start: &Startup<'_>) -> i32 {
             return report(path, b"cannot open script output file");
         }
     }
-    let result = execute::run(&program, silent || source.starts_with(b"#n"), ctype_codeset(), &mut io);
+    let result = execute::run(&program, silent || source.starts_with(b"#n"), codeset, &mut io);
     if result.and(io.finish()).is_err() {
         let message = if result == Err(EINVAL) { b"invalid editing operation".as_slice() }
             else { b"cannot read input or write output" };

@@ -303,7 +303,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `uuencode -m file file >file.uue` 使用名称和访问权限将二进制数据编码为 Base64。没有 `-m` 时，使用历史格式。`uudecode -o restored file.uue` 恢复字节和访问权限，而 `-o -` 和 `-o /dev/stdout` 将字节输出到 stdout。解码器在打开输出文件之前验证整个块，并将验证结果保存在内存中。[编码器](src/bin/uuencode.rs) · [解码器](src/bin/uudecode.rs) · [客户机检查](../tests/uuencode.py)
 
-`sed -n -E 's/^([^:]+):.*$/\1/p' file` 运行流编辑器。脚本可以作为参数传递，由参数 `-e` 和 `-f` 组装，或与 stdin 一起使用。支持地址范围、带捕获的 BRE/ERE 替换、分支、保持缓冲区以及命令 `r` 和 `w`。输入文件形成单一的行流。正则表达式根据 `LC_CTYPE` 处理字符解码、字符类和大小写，并根据 `LC_COLLATE` 处理排序元素。全局替换在空匹配后前进一个完整字符。[入口点](src/bin/sed.rs) · [解析](src/bin/sed/script.rs) · [执行](src/bin/sed/execute.rs) · [客户机检查](../tests/sed.py) · [POSIX.1-2024 sed](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html)
+`sed -n -E 's/^([^:]+):.*$/\1/p' file` 运行流编辑器。脚本可以作为参数传递，由参数 `-e` 和 `-f` 组装，或与 stdin 一起使用。支持地址范围、带捕获的 BRE/ERE 替换、分支、保持缓冲区以及命令 `r` 和 `w`。输入文件形成单一的行流。正则表达式根据 `LC_CTYPE` 处理字符解码、字符类和大小写，并根据 `LC_COLLATE` 处理排序元素。全局替换在空匹配后前进一个完整字符。`y` 命令逐字符转换。地址、替换和字符转换可以使用多字节分隔符。[入口点](src/bin/sed.rs) · [解析](src/bin/sed/script.rs) · [执行](src/bin/sed/execute.rs) · [客户机检查](../tests/sed.py) · [POSIX.1-2024 sed](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html)
 
 `diff -u before after` 比较两个文件并带上下文打印更改。支持普通输出、上下文格式 `-c/-C` 和 `-u/-U`、编辑器命令输出 `-e/-f`、空白比较 `-b` 和目录遍历 `-r`。返回代码在匹配时为 0，在有差异时为 1，在出错时为 2。该实用程序将所比较的一对文件的内容保存在内存中。[入口点](src/bin/diff.rs) · [算法](src/bin/diff/changes.rs) · [格式](src/bin/diff/render.rs) · [客户机检查](../tests/diff.py) · [POSIX.1-2024 diff](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/diff.html)
 

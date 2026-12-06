@@ -4,10 +4,10 @@ use core::{mem, ops::Range};
 use dcpu32_programs::io::number;
 use dcpu32_user::{
     EINVAL, ENOMEM, EOVERFLOW,
-    encoding::conversion::LocaleCodeset,
+    encoding::{case::CaseMapping, conversion::LocaleCodeset},
     regex::{CaptureError, CaptureMatcher, MatchOptions},
 };
-use super::script::{Address, Command, Instruction, Program, Replacement, Substitution, extend, push};
+use super::script::{Address, Command, Instruction, Program, Replacement, Substitution, Translation, extend, push};
 
 pub(super) trait Io {
     fn next(&mut self, line: &mut Vec<u8>) -> Result<bool, u32>;
@@ -94,11 +94,12 @@ impl State<'_> {
                             }
                         }
                     }
-                    Command::Translate(alphabet) => {
+                    Command::Translate(Translation::Bytes(alphabet)) => {
                         for byte in &mut self.pattern {
                             *byte = alphabet[usize::from(*byte)];
                         }
                     }
+                    Command::Translate(Translation::Utf8(pairs)) => self.translate_utf8(pairs)?,
                     Command::Simple(b'd') => {
                         deleted = true;
                         break;
@@ -230,6 +231,31 @@ impl State<'_> {
         }
         let (index, remembered) = self.previous.ok_or(EINVAL)?;
         Ok((index, remembered || ignore_case))
+    }
+
+    fn translate_utf8(&mut self, pairs: &[(char, char)]) -> Result<(), u32> {
+        self.scratch.clear();
+        let mut input = self.pattern.as_slice();
+        let mut encoded = [0; 4];
+        while !input.is_empty() {
+            let (width, replacement) = match CaseMapping::UTF8.decode(input) {
+                Some((character, width)) => {
+                    let replacement = pairs.binary_search_by_key(&character, |&(from, _)| from)
+                        .ok().map(|index| pairs[index].1);
+                    (width, replacement)
+                }
+                None => (1, None),
+            };
+            let (bytes, rest) = input.split_at(width);
+            let output = match replacement {
+                Some(character) => character.encode_utf8(&mut encoded).as_bytes(),
+                None => bytes,
+            };
+            extend(&mut self.scratch, output)?;
+            input = rest;
+        }
+        mem::swap(&mut self.pattern, &mut self.scratch);
+        Ok(())
     }
 
     fn substitute(&mut self, spec: &Substitution, regexes: &[dcpu32_user::regex::CaptureRegex]) -> Result<bool, u32> {
