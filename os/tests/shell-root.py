@@ -139,6 +139,15 @@ fold_cases = (
     (b"printf abcd | fold -w3", b"abc\nd"),
     (b"fold -w0; echo $?", b"fold: usage: fold [-bs] [-w width] [file ...]\n1\n"),
 )
+fold_locale_cases = (
+    (rb"printf 'a\347\225\214b\n' | LC_ALL=C.UTF-8 fold -w3", "a界\nb\n".encode()),
+    (rb"printf 'a\314\201b\n' | LC_ALL=C.UTF-8 fold -w1", "a\u0301\nb\n".encode()),
+    (rb"printf '\303\251x\n' | LC_ALL=C.UTF-8 fold -bw2", "é\nx\n".encode()),
+)
+fold_locale_break_cases = (
+    (rb"printf 'a\342\200\203bc\n' | LC_ALL=C.UTF-8 fold -sw3", "a\u2003\nbc\n".encode()),
+    (rb"printf 'ab\b\347\225\214x\n' | LC_ALL=C.UTF-8 fold -w3", "ab\b界\nx\n".encode()),
+)
 fold_control_cases = (
     (rb"printf 'abcd\bXY\n' | fold -w4 >/tmp/f", b""),
     (rb"printf 'abcd\bX\nY\n' >/tmp/f-expected", b""),
@@ -154,6 +163,12 @@ fold_stream_cases = (
 )
 fold_long_cases = (
     (rb"printf '%8193s\n' x | fold -bw4096 | wc -l", b"3\n"),
+)
+fold_boundary_cases = (
+    (rb"printf '%4095s\347\225\214z\n' x >/tmp/fb", b""),
+    (rb"printf '%4095s\n\347\225\214z\n' x >/tmp/fe", b""),
+    (b"for arg in -w4096 -bw4096; do LC_ALL=C.UTF-8 fold $arg /tmp/fb | cmp - /tmp/fe; echo $?; done",
+     b"0\n0\n"),
 )
 
 expand_cases = (
@@ -339,7 +354,8 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(comm_cases), command_session(comm_pipe_cases),
                                command_session(comm_closed_stdin), command_session(comm_long_cases),
                                command_session(sync_cases), command_session(cat_unbuffered_cases), command_session(fold_cases), command_session(fold_stream_cases),
-                               command_session(fold_control_cases), command_session(fold_long_cases),
+                               command_session(fold_control_cases), command_session(fold_locale_cases), command_session(fold_long_cases),
+                               command_session(fold_locale_break_cases), command_session(fold_boundary_cases),
                                command_session(expand_cases), command_session(unexpand_cases),
                                command_session(join_cases), command_session(join_pipe_cases),
                                command_session(tr_cases), command_session(tr_binary_cases),

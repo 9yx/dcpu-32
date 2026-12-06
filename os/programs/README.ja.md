@@ -295,7 +295,7 @@ XSI makefile の `.SCCS_GET` は、同じ場所に `SCCS/s.ソース名` があ�
 
 `tabs` は stdout 端末上の VT510 および xterm のハードウェアタブストップを設定する。引数なしのコマンドは 8 位置ごとにタブを設定し、`tabs -0` はそれらをクリアする。`tabs '1,10 +10 +10'` は絶対位置と増分を設定する。XSI テンプレートと `-T` または `TERM` による端末選択がサポートされる。リストは制御シーケンスが送信される前に端末幅を考慮して完全に検証される。[コード](src/bin/tabs.rs) · [ゲストチェック](../tests/tabs-command.py) · [POSIX tabs](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tabs.html)
 
-`fold -sw 40 file` は最後の適切なスペースまたはタブの後で長い行を折り返す。デフォルトの幅は 80 桁で、`-b` はバイト数を数える。C ロケールでは、タブは最も近い 8 桁位置に進み、バックスペースは位置を左に移動し、キャリッジリターンはそれをリセットする。`-s` なしでは、ユーティリティは入力をブロック単位で処理し、行の終わりより前に完全な出力ブロックをパイプラインの下流に渡すことがある。[エントリポイント](src/bin/fold.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/fold.html)
+`fold -sw 40 file` は`LC_CTYPE` で定義された最後の空白文字の直後で長い行を折り返す。デフォルトの幅はロケールの文字幅に従った 80 桁。`-b` は文字を分割せずにバイト数を数える。桁数モードでは、タブは最も近い 8 桁位置に進み、バックスペースは位置を左に移動し、キャリッジリターンはそれをリセットする。`-s` なしでは、ユーティリティは入力をブロック単位で処理し、行の終わりより前に完全な出力ブロックをパイプラインの下流に渡すことがある。[エントリポイント](src/bin/fold.rs) · [ゲストチェック](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/fold.html)
 
 `split -b 1k input /tmp/part-` はファイルを `/tmp/part-aa` から始まる 1024 バイトの部分に分割します。`-l` は行数を設定し、`-a` は英字サフィックスの長さを変更します。入力 `-` は stdin を意味します。空の入力ではファイルは生成されません。サフィックスを使い果たすと、ユーティリティは書き込まれた部分を保持し、エラーを返します。[Entry point](src/bin/split.rs) · [POSIX split](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/split.html)
 

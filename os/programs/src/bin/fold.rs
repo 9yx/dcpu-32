@@ -7,7 +7,11 @@ extern crate alloc;
 mod lines;
 
 use core::num::NonZeroUsize;
-use dcpu32_programs::{fold::Fold, io::{diagnostic, input}, startup::Startup};
+use dcpu32_programs::{fold::{Character, Fold}, io::{diagnostic, input}, startup::Startup};
+use dcpu32_user::{
+    ffi::{__dcpu_mb_cur_max, btowc, iswblank, mbrtowc, select_environment_ctype, wcwidth, MbState},
+    read,
+};
 use lines::{BufferedOutput, LineReader};
 
 dcpu32_programs::entry!(run);
@@ -39,6 +43,26 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
 
+    let _ = unsafe { select_environment_ctype() };
+    let multibyte = __dcpu_mb_cur_max() > 1;
+    let single_byte = core::array::from_fn::<_, 256, _>(|byte| {
+        character(btowc(byte as i32), 1, options)
+    });
+    let decode = |input: &[u8]| {
+        let byte = input[0];
+        if !multibyte || byte.is_ascii() {
+            return Some(single_byte[usize::from(byte)]);
+        }
+        let mut value = 0;
+        let mut state = MbState::default();
+        let width = unsafe { mbrtowc(&mut value, input.as_ptr().cast(), input.len(), &mut state) };
+        match width {
+            n if n == usize::MAX - 1 => None,
+            usize::MAX => Some(Character::UNDECODED),
+            width => Some(character(value as u32, width, options)),
+        }
+    };
+
     let default = args.peek().is_none();
     let mut output = BufferedOutput::new(1);
     let mut output_failed = false;
@@ -47,21 +71,26 @@ fn run(start: &Startup<'_>) -> i32 {
         let result = input(path, |fd| {
             if !options.spaces {
                 let mut position = None;
-                let mut block = [0; 4096];
+                const BLOCK: usize = 4096;
+                let mut block = [0; BLOCK + 3];
+                let mut pending = 0;
                 loop {
-                    let count = dcpu32_user::read(fd, &mut block)?;
+                    let count = read(fd, &mut block[pending..pending + BLOCK])?;
+                    let end = pending + count;
+                    let consumed = options.hard_wrap(&block[..end], &mut position, count == 0, &decode, |part| {
+                        emit(&mut output, &mut output_failed, part)
+                    })?;
                     if count == 0 {
                         return Ok(());
                     }
-                    options.hard_wrap(&block[..count], &mut position, |part| {
-                        emit(&mut output, &mut output_failed, part)
-                    })?;
+                    block.copy_within(consumed..end, 0);
+                    pending = end - consumed;
                 }
             }
             let mut reader = LineReader::new();
             while let Some((mut line, terminated)) = reader.next_record(fd)? {
                 while !line.is_empty() {
-                    let split = options.break_at(line);
+                    let split = options.break_at(line, &decode);
                     let (segment, remainder) = line.split_at(split);
                     emit(&mut output, &mut output_failed, segment)?;
                     if !remainder.is_empty() {
@@ -88,6 +117,14 @@ fn run(start: &Startup<'_>) -> i32 {
         return 1;
     }
     i32::from(failed)
+}
+
+fn character(value: u32, bytes: usize, options: Fold) -> Character {
+    Character {
+        bytes,
+        columns: if options.bytes { 0 } else { usize::try_from(wcwidth(value as i32)).unwrap_or(1) },
+        blank: options.spaces && iswblank(value) != 0,
+    }
 }
 
 fn emit(output: &mut BufferedOutput, failed: &mut bool, bytes: &[u8]) -> Result<(), u32> {

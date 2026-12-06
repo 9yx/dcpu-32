@@ -295,7 +295,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `tabs` 在 stdout 终端上配置 VT510 和 xterm 的硬件制表位。不带参数的命令每八个位置设置制表符，而 `tabs -0` 清除它们。`tabs '1,10 +10 +10'` 设置绝对位置和增量。支持 XSI 模板以及通过 `-T` 或 `TERM` 选择终端。在发送控制序列之前，会考虑终端宽度对列表进行全面验证。[代码](src/bin/tabs.rs) · [客户机检查](../tests/tabs-command.py) · [POSIX tabs](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tabs.html)
 
-`fold -sw 40 file` 在最后一个合适的空格或制表符之后换行长行。默认宽度为 80 列，而 `-b` 按字节计数。在 C 区域设置中，制表符前进到最近的八列位置，退格将位置左移，回车将其重置。没有 `-s` 时，该实用程序按块处理输入，并可能在行结束之前将完整的输出块沿管道向下传递。[入口点](src/bin/fold.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/fold.html)
+`fold -sw 40 file` 在最后一个符合 `LC_CTYPE` 的空白字符之后折行。默认宽度按区域设置的字符显示宽度计算，为 80 列。`-b` 按字节计数并保持字符完整。按列计数时，制表符前进到最近的八列位置，退格将位置左移，回车将其重置。没有 `-s` 时，该实用程序按块处理输入，并可能在行结束之前将完整的输出块沿管道向下传递。[入口点](src/bin/fold.rs) · [客户机检查](../tests/shell-root.py) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/fold.html)
 
 `split -b 1k input /tmp/part-` 将文件拆分为 1024 字节的部分，从 `/tmp/part-aa` 开始。`-l` 设置行数，而 `-a` 更改字母后缀的长度。输入 `-` 表示 stdin。空输入产生零个文件。当后缀耗尽时，该实用程序保留已写入的部分并返回错误。[入口点](src/bin/split.rs) · [POSIX split](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/split.html)
 
