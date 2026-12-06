@@ -44,6 +44,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs get -e` reserves the next SID in a p-file and writes an owner-writable copy with keywords preserved. A history supports simultaneous checkouts of different base revisions. Create it with `admin -fj` to allow multiple checkouts from the same base. An explicit `s.` path uses a working file in the current directory. Use `delta -r` or `unget -r` to select a pending SID when several reservations match.
 
+`sccs create file...` stores existing working files in new SCCS v4 histories. It saves each original as `,file` and installs the initial revision as a read-only working copy with expanded keywords. It accepts the history initialization options from `admin`. Existing histories and backup files are protected from replacement. With a configured project layout, the backup remains beside the named input and the working copy is installed in the current directory.
+
 `sccs admin -i[source] [-r release] [-b] [-fb] [-fj] [-tdescription] [-ycomment] history` creates an SCCS v4 history with an initial revision. Omit the attached source name to read stdin. `sccs admin -n history...` creates empty initial revisions. Existing histories are protected from replacement.
 
 `sccs delta [-nps] [-g list] [-m list] [-r sid] [-ycomment] history...` commits a pending checkout. It writes the changed lines to the SCCS v4 weave, preserves earlier revisions, and removes the working file unless `-n` is set. `-p` prints the normal line-by-line diff. Use `-sp` to print the diff without the activity summary. `-g list` stores the SIDs to ignore when retrieving the new revision.

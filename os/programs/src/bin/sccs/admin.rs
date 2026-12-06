@@ -1,9 +1,12 @@
 //! Initialize an SCCS history through the guest POSIX filesystem.
 use alloc::{format, vec::Vec};
+use core::iter::Peekable;
 
-use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
+use dcpu32_programs::{io::{diagnostic, input, write_all}, startup::Startup};
 
-use super::{edit, history::{self, initial_history, InitialDelta, MrPolicy}, mr, Layout, pending, publish_file, read_file, snapshot, Error, NAME};
+use dcpu32_user::{ENOENT, PATH_MAX, link, lstat, realpath, stat::Stat, unlink};
+
+use super::{edit, history::{self, initial_history, InitialDelta, MrPolicy}, mr, Layout, joined, pending, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -29,44 +32,7 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
         }
         return pending::visit(layout, &paths, |layout, path, _| validate(layout, path, mode == b"-z"));
     }
-    let mut options = Options::default();
-    while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
-        if option == b"--" { break; }
-        let mut flags = &option[1..];
-        while let Some((&flag, rest)) = flags.split_first() {
-            flags = rest;
-            match flag {
-                b'n' => options.create = true,
-                b'b' => options.binary = true,
-                b'f' => {
-                    let value = if rest.is_empty() { args.next() } else { Some(rest) };
-                    match value {
-                        Some(b"b") => options.branches = true,
-                        Some(b"j") => options.joint = true,
-                        Some([b'v', program @ ..]) => options.policy.validator = Some(program),
-                        Some([b't', kind @ ..]) => options.policy.kind = kind,
-                        _ => return usage(),
-                    }
-                    break;
-                }
-                b'i' => { options.source = Some(if rest.is_empty() { b"-" } else { rest }); break; }
-                b't' if !rest.is_empty() => { options.description = Some(rest); break; }
-                b'y' => { options.comment = Some(rest); break; }
-                b'r' | b'm' => {
-                    let argument = if rest.is_empty() { args.next() } else { Some(rest) };
-                    if flag == b'm' {
-                        if argument.is_none() { return usage(); }
-                        options.requests = argument;
-                    } else {
-                        options.release = argument.and_then(release);
-                        if options.release.is_none() { return usage(); }
-                    }
-                    break;
-                }
-                _ => return usage(),
-            }
-        }
-    }
+    let Some(options) = parse(&mut args) else { return usage(); };
     let Some(first) = args.next() else { return usage(); };
     if (!options.create && options.source.is_none())
         || (options.source.is_none() && options.release.is_some())
@@ -91,6 +57,75 @@ pub(super) fn run<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterat
             1
         }
     }
+}
+
+pub(super) fn create<'a>(start: &Startup<'a>, layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| matches!(*arg, b"-h" | b"-z")) {
+        return run(start, layout, args);
+    }
+    let Some(options) = parse(&mut args) else { return create_usage(); };
+    let Some(first) = args.next() else { return create_usage(); };
+    if options.source.is_some() && args.peek().is_some() { return create_usage(); }
+    let create = match Create::prepare(start, &options) {
+        Ok(create) => create,
+        Err(message) => { diagnostic(NAME, first, message); return 1; }
+    };
+    let mut failed = false;
+    for path in core::iter::once(first).chain(args) {
+        if let Err(message) = create.install(start, layout, &options, path) {
+            diagnostic(NAME, path, message);
+            failed = true;
+        }
+    }
+    i32::from(failed)
+}
+
+fn create_usage() -> i32 {
+    diagnostic(NAME, b"", b"usage: sccs create [-b] [-f flag] [-i[source]] [-m list] [-r release] [-tdescription] [-ycomment] file...");
+    2
+}
+
+fn parse<'a>(args: &mut Peekable<impl Iterator<Item = &'a [u8]>>) -> Option<Options<'a>> {
+    let mut options = Options::default();
+    while let Some(option) = args.next_if(|argument| argument.starts_with(b"-") && argument.len() > 1) {
+        if option == b"--" { break; }
+        let mut flags = &option[1..];
+        while let Some((&flag, rest)) = flags.split_first() {
+            flags = rest;
+            match flag {
+                b'n' => options.create = true,
+                b'b' => options.binary = true,
+                b'f' => {
+                    let value = if rest.is_empty() { args.next() } else { Some(rest) };
+                    match value {
+                        Some(b"b") => options.branches = true,
+                        Some(b"j") => options.joint = true,
+                        Some([b'v', program @ ..]) => options.policy.validator = Some(program),
+                        Some([b't', kind @ ..]) => options.policy.kind = kind,
+                        _ => return None,
+                    }
+                    break;
+                }
+                b'i' => { options.source = Some(if rest.is_empty() { b"-" } else { rest }); break; }
+                b't' if !rest.is_empty() => { options.description = Some(rest); break; }
+                b'y' => { options.comment = Some(rest); break; }
+                b'r' | b'm' => {
+                    let argument = if rest.is_empty() { args.next() } else { Some(rest) };
+                    if flag == b'm' {
+                        if argument.is_none() { return None; }
+                        options.requests = argument;
+                    } else {
+                        options.release = argument.and_then(release);
+                        if options.release.is_none() { return None; }
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(options)
 }
 
 fn usage() -> i32 {
@@ -150,13 +185,96 @@ impl Create {
 
     fn write(&self, start: &Startup<'_>, layout: Layout<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {
         let (history_path, working, _) = layout.paths(path)?;
-        let requests = mr::validate(start, &working, options.policy, options.requests)?;
-        let contents = initial_history(InitialDelta {
+        let contents = self.archive(start, options, &working, &self.source)?;
+        publish_file(&history_path, &contents, None, 0o444)
+            .map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+    }
+
+    fn archive(
+        &self, start: &Startup<'_>, options: &Options<'_>, working: &[u8], source: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let requests = mr::validate(start, working, options.policy, options.requests)?;
+        initial_history(InitialDelta {
             sid: self.sid.as_bytes(), timestamp: &self.timestamp, author: &self.author, comment: &self.comment,
-            description: &self.description, source: &self.source, binary: options.binary,
+            description: &self.description, source, binary: options.binary,
             branches: options.branches, joint: options.joint,
             policy: options.policy, requests: &requests,
-        })?;
-        publish_file(&history_path, &contents, None, 0o444).map_err(|_| b"cannot create history without replacing an existing file".as_slice())
+        })
     }
+
+    fn install(&self, start: &Startup<'_>, layout: Layout<'_>, options: &Options<'_>, path: &[u8]) -> Result<(), Error> {
+        let (history_path, working, module) = layout.paths(path)?;
+        let (_, operand_name) = split_path(path);
+        let source_path = if operand_name.starts_with(b"s.") { &working } else { path };
+        edit::locked(&history_path, || {
+            let (original, working_bytes) = snapshot(source_path)?;
+            let in_place = same_path(source_path, &working)?;
+            let source = if options.source.is_some() { &self.source } else { &working_bytes };
+            let archive = self.archive(start, options, &working, source)?;
+            let revision = history::decode(&archive, &history::Selection::default(), module, true, None)?;
+
+            let (parent, name) = split_path(source_path);
+            let mut backup = joined(parent, b",");
+            backup.extend_from_slice(name);
+            if !same_file(source_path, original) { return Err(b"SCCS source changed before backup"); }
+            link(source_path, &backup).map_err(|_| b"cannot save original without replacing an existing backup".as_slice())?;
+            let saved = lstat(&backup).map_err(|_| b"cannot verify saved SCCS source".as_slice())?;
+            if !same_source(original, saved) || !same_file(source_path, saved) {
+                return Err(b"SCCS source changed while saving original");
+            }
+            if publish_file(&history_path, &archive, None, 0o444).is_err() {
+                undo_backup(source_path, &backup, saved)?;
+                return Err(b"cannot create history without replacing an existing file");
+            }
+            let published = publish_file(&working, &revision.text, in_place.then_some(saved), 0o444);
+            if let Err(message) = published {
+                rollback_publication(&history_path, &archive)?;
+                undo_backup(source_path, &backup, saved)?;
+                return Err(message);
+            }
+            if !in_place && (!same_file(source_path, saved) || unlink(source_path).is_err()) {
+                rollback_publication(&working, &revision.text)?;
+                rollback_publication(&history_path, &archive)?;
+                undo_backup(source_path, &backup, saved)?;
+                return Err(b"cannot remove original after saving SCCS backup");
+            }
+            let lines = revision.text.split_inclusive(|&byte| byte == b'\n').count();
+            write_all(1, revision.id)
+                .and_then(|()| write_all(1, format!("\n{lines} lines\n").as_bytes()))
+                .map_err(|_| b"cannot report created SCCS revision".as_slice())
+        })
+    }
+}
+
+fn same_path(source: &[u8], working: &[u8]) -> Result<bool, Error> {
+    if source == working { return Ok(true); }
+    match lstat(working) {
+        Err(ENOENT) => return Ok(false),
+        Err(_) => return Err(b"cannot check SCCS working file"),
+        Ok(_) => (),
+    }
+    let mut source_buffer = [0; PATH_MAX];
+    let mut working_buffer = [0; PATH_MAX];
+    let source = realpath(source, &mut source_buffer).map_err(|_| b"cannot resolve SCCS source".as_slice())?;
+    let working = realpath(working, &mut working_buffer).map_err(|_| b"cannot resolve SCCS working file".as_slice())?;
+    if source == working { Ok(true) } else { Err(b"SCCS working file already exists") }
+}
+
+fn same_source(before: Stat, after: Stat) -> bool {
+    // Creating the backup hard link changes link count and ctime.
+    (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtim)
+        == (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtim)
+}
+
+fn undo_backup(working: &[u8], backup: &[u8], saved: Stat) -> Result<(), Error> {
+    if !same_file(working, saved) || !same_file(backup, saved) {
+        return Err(b"SCCS source changed; original backup retained");
+    }
+    unlink(backup).map_err(|_| b"cannot remove temporary SCCS backup".as_slice())
+}
+
+fn rollback_publication(path: &[u8], published: &[u8]) -> Result<(), Error> {
+    let (info, actual) = snapshot(path).map_err(|_| b"cannot verify new SCCS file for rollback".as_slice())?;
+    if actual != published || !same_file(path, info) { return Err(b"SCCS file changed before rollback"); }
+    unlink(path).map_err(|_| b"cannot roll back newly created SCCS file".as_slice())
 }

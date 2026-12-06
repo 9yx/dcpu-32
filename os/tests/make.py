@@ -1748,6 +1748,61 @@ $ exit 0
 console: stopped
 """
 
+sccs_create_script = br"""set -e
+cd /tmp
+/bin/mkdir -p SCCS repo/src/history src
+echo 'source %I%' > source
+/bin/sccs create -r3 -yinitial source
+test "$(/bin/cat source)" = 'source 3.1'
+test "$(/bin/cat ,source)" = 'source %I%'
+test "$(/bin/sccs prs -d ':I: :C:' source)" = '3.1 initial'
+/bin/sccs get -s source
+test ! -e SCCS/p.source
+test ! -e SCCS/z.source
+echo local-data > taken
+/bin/sccs admin -n -yoriginal taken
+if /bin/sccs create -yreplace taken 2>/dev/null; then exit 70; fi
+test "$(/bin/cat taken)" = local-data
+test "$(/bin/sccs prs -d ':C:' taken)" = original
+test ! -e ,taken
+test ! -e SCCS/z.taken
+echo working-data > blocked
+echo backup-data > ,blocked
+if /bin/sccs create blocked 2>/dev/null; then exit 71; fi
+test "$(/bin/cat blocked)" = working-data
+test "$(/bin/cat ,blocked)" = backup-data
+test ! -e SCCS/s.blocked
+test ! -e SCCS/z.blocked
+echo 'widget %I%' > src/widget
+/bin/sccs -d repo -p history create -ywidget src/widget
+test "$(/bin/cat widget)" = 'widget 1.1'
+test ! -e src/widget
+test "$(/bin/cat src/,widget)" = 'widget %I%'
+test "$(/bin/sccs -d repo -p history get -sp src/widget)" = 'widget 1.1'
+if /bin/sccs create nonexistent 2>/dev/null; then exit 72; fi
+test ! -e SCCS/s.nonexistent
+/bin/sccs clean
+/bin/sccs -d repo -p history clean src
+echo rollback-data > src/readonly
+cd /
+if error=$(/bin/sccs -p /tmp/repo/src/history create /tmp/src/readonly 2>&1); then exit 73; fi
+test "$error" = 'sccs: /tmp/src/readonly: cannot create working file'
+test "$(/bin/cat /tmp/src/readonly)" = rollback-data
+test ! -e /tmp/src/,readonly
+test ! -e /tmp/repo/src/history/s.readonly
+test ! -e /tmp/repo/src/history/z.readonly
+echo sccs-create-ok
+"""
+sccs_create_expected = b"""$ /bin/sh /sccs-create-checks
+3.1
+1 lines
+1.1
+1 lines
+sccs-create-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1782,6 +1837,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-create-checks", sccs_create_script),
             ("sccs-diffs-checks", sccs_diffs_script),
             ("sccs-clean-checks", sccs_clean_script),
             ("sccs-unedit-checks", sccs_unedit_script),
@@ -1859,6 +1915,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-create-checks\nexit 0\n", sccs_create_expected),
         (b"/bin/sh /sccs-diffs-checks\nexit 0\n", sccs_diffs_expected),
         (b"/bin/sh /sccs-clean-checks\nexit 0\n", sccs_clean_expected),
         (b"/bin/sh /sccs-unedit-checks\nexit 0\n", sccs_unedit_expected),
