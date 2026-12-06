@@ -2161,6 +2161,9 @@ unified=$(/bin/sccs diffs -U0 s.doc)
 case "$unified" in *'@@ -1 +1 @@'*'-all: ; @echo validated'*'+all: ; @echo changed'*) ;; *) exit 71 ;; esac
 pages=$(/bin/sccs diffs -l s.doc)
 case "$pages" in *'Page 1'*'1c1'*'> all: ; @echo changed'*) ;; *) exit 72 ;; esac
+/bin/printf 'all:\342\200\203; @echo validated\343\200\200\n' > doc
+localized=$(LC_ALL=C.UTF-8 /bin/sccs diffs -bs s.doc)
+case "$localized" in *'Files s.doc and doc are identical') ;; *) exit 75 ;; esac
 echo 'all:  ; @echo validated  ' > doc
 /bin/sccs diffs -bsh s.doc
 /bin/cp /keyword-history s.keyword

@@ -19,6 +19,7 @@ use dcpu32_programs::{io::{diagnostic, input}, startup::Startup};
 use dcpu32_user::{
     EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOMEM, EINTR, O_CLOEXEC, O_DIRECTORY,
     O_RDONLY, PATH_MAX, allocator::Buffer, close, dirent::DirEntry, fstat,
+    encoding::case::CaseMapping,
     open, read, read_dir, stat, stat::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG, Stat, Timespec},
     time::{CLOCK_REALTIME, clock_gettime},
 };
@@ -55,6 +56,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     };
     let mut diff = Diff {
+        ctype: compare::whitespace_locale(options.space),
         options, output: BufferedOutput::new(1),
     };
     let result = diff.compare(left, right);
@@ -121,6 +123,7 @@ fn parse<'a>(start: &'a Startup<'a>) -> Result<(&'a [u8], &'a [u8], Options<'a>)
 
 struct Diff<'a> {
     options: Options<'a>,
+    ctype: Option<CaseMapping>,
     output: BufferedOutput,
 }
 
@@ -148,7 +151,7 @@ impl Diff<'_> {
         }
         let a_bytes = input(left, read_file)?;
         let b_bytes = input(right, read_file)?;
-        let difference = compare::files(&a_bytes, &b_bytes, self.options.format, self.options.space)?;
+        let difference = compare::files(&a_bytes, &b_bytes, self.options.format, self.ctype)?;
         if matches!(difference, Difference::Same) { return Ok(false); }
         if nested {
             self.command(left, right)?;

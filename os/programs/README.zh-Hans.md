@@ -305,7 +305,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `sed -n -E 's/^([^:]+):.*$/\1/p' file` 运行流编辑器。脚本可以作为参数传递，由参数 `-e` 和 `-f` 组装，或与 stdin 一起使用。支持地址范围、带捕获的 BRE/ERE 替换、分支、保持缓冲区以及命令 `r` 和 `w`。输入文件形成单一的行流。正则表达式根据 `LC_CTYPE` 处理字符解码、字符类和大小写，并根据 `LC_COLLATE` 处理排序元素。全局替换在空匹配后前进一个完整字符。`y` 命令逐字符转换。地址、替换和字符转换可以使用多字节分隔符。`l` 命令保留当前编码的可打印字符，并按显示列折行。[入口点](src/bin/sed.rs) · [解析](src/bin/sed/script.rs) · [执行](src/bin/sed/execute.rs) · [客户机检查](../tests/sed.py) · [POSIX.1-2024 sed](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sed.html)
 
-`diff -u before after` 比较两个文件并带上下文打印更改。支持普通输出、上下文格式 `-c/-C` 和 `-u/-U`、编辑器命令输出 `-e/-f`、空白比较 `-b` 和目录遍历 `-r`。返回代码在匹配时为 0，在有差异时为 1，在出错时为 2。该实用程序将所比较的一对文件的内容保存在内存中。[入口点](src/bin/diff.rs) · [算法](src/bin/diff/changes.rs) · [格式](src/bin/diff/render.rs) · [客户机检查](../tests/diff.py) · [POSIX.1-2024 diff](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/diff.html)
+`diff -u before after` 比较两个文件并带上下文打印更改。支持普通输出、上下文格式 `-c/-C` 和 `-u/-U`、编辑器命令输出 `-e/-f`、按 `LC_CTYPE` 比较空白字符的 `-b` 和目录遍历 `-r`。返回代码在匹配时为 0，在有差异时为 1，在出错时为 2。该实用程序将所比较的一对文件的内容保存在内存中。[入口点](src/bin/diff.rs) · [算法](src/bin/diff/changes.rs) · [格式](src/bin/diff/render.rs) · [客户机检查](../tests/diff.py) · [POSIX.1-2024 diff](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/diff.html)
 
 `diff -u before after | patch target` 将更改应用于客户机文件。`patch` 读取普通格式和上下文格式 `diff`（包括统一格式），以及由 `diff -e` 创建的脚本。该实用程序按上下文搜索偏移块，将未应用的块保存到 `.rej`，并使用参数 `-b` 将原始文件保存到 `.orig`。结果通过同一目录中的临时文件发布。补丁和处理后文本的中间版本保存在内存中。[入口点](src/bin/patch.rs) · [格式](src/bin/patch/parse.rs) · [应用](src/bin/patch/apply.rs) · [客户机检查](../tests/patch.py) · [POSIX.1-2024 patch](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/patch.html)
 

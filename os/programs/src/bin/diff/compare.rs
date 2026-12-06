@@ -1,6 +1,10 @@
 //! Compare bytes and share diff formatting between commands.
 use alloc::vec::Vec;
-use dcpu32_user::stat::Timespec;
+use dcpu32_user::{
+    encoding::case::CaseMapping,
+    ffi::{iswspace, locale_regex_case, select_environment_ctype},
+    stat::Timespec,
+};
 
 use super::{changes::{self, Change, push}, lines::BufferedOutput, render::{self, File, Format}};
 
@@ -10,8 +14,15 @@ pub(super) enum Difference<'a> {
     Text { before: Vec<&'a [u8]>, after: Vec<&'a [u8]>, edits: Vec<Change> },
 }
 
+pub(super) fn whitespace_locale(enabled: bool) -> Option<CaseMapping> {
+    enabled.then(|| {
+        let _ = unsafe { select_environment_ctype() };
+        locale_regex_case()
+    })
+}
+
 pub(super) fn files<'a>(
-    before: &'a [u8], after: &'a [u8], format: Format, space: bool,
+    before: &'a [u8], after: &'a [u8], format: Format, ctype: Option<CaseMapping>,
 ) -> Result<Difference<'a>, u32> {
     if before == after { return Ok(Difference::Same); }
     let ed = matches!(format, Format::Ed | Format::Forward);
@@ -20,7 +31,7 @@ pub(super) fn files<'a>(
     let before = file_lines(before)?;
     let after = file_lines(after)?;
     let edits = changes::between(before.len(), after.len(), |i, j| {
-        if space { equal_blanks(before[i], after[j]) } else { before[i] == after[j] }
+        before[i] == after[j] || ctype.is_some_and(|ctype| equal_blanks(before[i], after[j], ctype))
     })?;
     if edits.is_empty() { Ok(Difference::Same) } else { Ok(Difference::Text { before, after, edits }) }
 }
@@ -56,27 +67,34 @@ fn file_lines(bytes: &[u8]) -> Result<Vec<&[u8]>, u32> {
     Ok(lines)
 }
 
-fn whitespace(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == 11
-}
-
-fn equal_blanks(before: &[u8], after: &[u8]) -> bool {
+fn equal_blanks(before: &[u8], after: &[u8], ctype: CaseMapping) -> bool {
     let a = before.strip_suffix(b"\n");
     let b = after.strip_suffix(b"\n");
     if a.is_some() != b.is_some() {
         return false;
     }
-    normalized(a.unwrap_or(before)).eq(normalized(b.unwrap_or(after)))
+    normalized(a.unwrap_or(before), ctype).eq(normalized(b.unwrap_or(after), ctype))
 }
 
-fn normalized(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
-    let end = bytes.iter().rposition(|&byte| !whitespace(byte)).map_or(0, |index| index + 1);
-    let mut was_space = false;
-    bytes[..end].iter().filter_map(move |&byte| {
-        let space = whitespace(byte);
-        let repeated = space && was_space;
-        was_space = space;
-        (!repeated).then_some(if space { b' ' } else { byte })
+// An empty slice represents a run of whitespace before a non-space character.
+fn normalized(mut bytes: &[u8], ctype: CaseMapping) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        let mut space = false;
+        while !bytes.is_empty() {
+            let (width, is_space) = ctype.decode(bytes)
+                .map_or((1, false), |(ch, width)| (width, iswspace(ch as u32) != 0));
+            if is_space {
+                space = true;
+                bytes = &bytes[width..];
+            } else if space {
+                return Some(b"".as_slice());
+            } else {
+                let (character, rest) = bytes.split_at(width);
+                bytes = rest;
+                return Some(character);
+            }
+        }
+        None
     })
 }
 

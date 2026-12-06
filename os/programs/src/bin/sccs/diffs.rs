@@ -2,7 +2,7 @@
 use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
-use dcpu32_user::{EINTR, close, dup2, execvp_iter, exit, fork, pipe, waitpid};
+use dcpu32_user::{EINTR, close, dup2, encoding::case::CaseMapping, execvp_iter, exit, fork, pipe, waitpid};
 
 use super::{
     Error, Layout, NAME, compare::{self, Difference}, history::{self, Selection, report::Date},
@@ -76,17 +76,18 @@ pub(super) fn run<'a>(
     }
     let files: Vec<_> = args.collect();
     if files.is_empty() { return usage(); }
-    pending::visit(layout, &files, |layout, file, _| compare_file(start, layout, file, &options))
+    let ctype = compare::whitespace_locale(options.space);
+    pending::visit(layout, &files, |layout, file, _| compare_file(start, layout, file, &options, ctype))
 }
 
 fn compare_file(
-    start: &Startup<'_>, layout: Layout<'_>, file: &[u8], options: &Options<'_>,
+    start: &Startup<'_>, layout: Layout<'_>, file: &[u8], options: &Options<'_>, ctype: Option<CaseMapping>,
 ) -> Result<(), Error> {
     let (path, working, module) = layout.paths(file)?;
     let (archive_stat, archive) = snapshot(&path)?;
     let (working_stat, bytes) = snapshot(&working)?;
     let revision = history::decode(&archive, &options.selection, module, history::Keywords::Raw, None)?;
-    let difference = compare::files(&revision.text, &bytes, options.format, options.space)
+    let difference = compare::files(&revision.text, &bytes, options.format, ctype)
         .map_err(|_| b"cannot compare SCCS revision and working file".as_slice())?;
     for part in [b"\n------- ".as_slice(), &working, b" -------\n"] {
         write_all(1, part).map_err(|_| b"cannot write SCCS differences".as_slice())?;
