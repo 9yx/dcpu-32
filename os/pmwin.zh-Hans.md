@@ -104,6 +104,8 @@ WinDrawText 使用当前 GPI 字体，在世界坐标矩形内排版一行文字
 
 WinTrackRect 使用鼠标或方向键移动轮廓或调整其大小。TRACKINFO 指定边界、网格、边框宽度和键盘步长。Enter 确认矩形，Escape 取消操作。图形服务负责鼠标捕获，并在窗口像素之上合成 XOR 轮廓。WinShowTrackRect 维护嵌套隐藏计数，可通过 SV_TRACKRECTLEVEL 查询。传入窗口 HPS 时，还会应用其裁剪。
 
+WinSetHook 和 WinReleaseHook 管理当前线程消息队列中的应用程序 HK_MSGFILTER。WinCallMsgFilter 优先调用最后注册的回调，遇到第一个非零返回值即停止。模态对话框和跟踪操作分别以 MSGF_DIALOGBOX 和 MSGF_TRACK 调用同一过滤链。销毁队列会清除其过滤器。系统级钩子、DLL 回调和其他钩子类型仍待实现。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

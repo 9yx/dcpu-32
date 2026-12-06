@@ -2,7 +2,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use dcpu32_gpi::{Gpi, GpiError};
-use dcpu32_win_user::{pmwin::{RectTracking, Thread, TrackInfo, HWND_DESKTOP, TF_SETPOINTERPOS,
+use dcpu32_win_user::{pmwin::{RectTracking, Thread, TrackInfo, HWND_DESKTOP, MSGF_TRACK, TF_SETPOINTERPOS,
     TF_VALIDATETRACKRECT, WM_CHAR, WM_QUIT}, Point};
 
 use super::{desktop_result, dispatch_message, map_window_points, query_pointer_pos, queue_descriptor,
@@ -51,7 +51,12 @@ pub(crate) extern "C" fn track_rect(
         let mut pointer = initial;
         paint_frame(fd, info.track)?;
         loop {
-            let message = receive(thread, anchor, 0, 0, 0, wire::GET, true, None)?;
+            let mut message = receive(thread, anchor, 0, 0, 0, wire::GET, true, None)?;
+            if !matches!(message.id, WM_QUIT) && message.id != u32::from(wire::CANCEL_TRACK_RECT_MESSAGE)
+                && thread.call_message_filters(&mut message, MSGF_TRACK)
+            {
+                continue;
+            }
             match message.id {
                 WM_QUIT => {
                     quit = Some(message);

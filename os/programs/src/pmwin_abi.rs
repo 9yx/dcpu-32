@@ -13,6 +13,7 @@ use dcpu32_win_user::Point;
 
 mod atoms;
 mod draw_text;
+mod hooks;
 mod clipboard;
 mod window;
 
@@ -182,6 +183,9 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     draw_text: draw_text::draw_text,
     track_rect: window::track::track_rect,
     show_track_rect: window::track::show_track_rect,
+    set_hook: hooks::set_hook,
+    release_hook: hooks::release_hook,
+    call_msg_filter: hooks::call_msg_filter,
 };
 
 fn device_rect(rect: RectL) -> Rect {

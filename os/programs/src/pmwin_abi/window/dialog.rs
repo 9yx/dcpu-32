@@ -75,9 +75,15 @@ fn dispatch_modal(thread: &mut Thread<'_>, hwnd: u32, focus: u32) -> u16 {
         set_focus(thread, HWND_DESKTOP, focus);
     }
     while running(thread, hwnd) {
-        let Some(message) = receive(thread, anchor, 0, 0, 0, wire::GET_WITH_SOURCE, true, Some(hwnd)) else {
+        let Some(mut message) = receive(thread, anchor, 0, 0, 0, wire::GET_WITH_SOURCE, true, Some(hwnd)) else {
             break;
         };
+        if message.id != WM_QUIT
+            && (thread.call_message_filters(&mut message, dcpu32_win_user::pmwin::MSGF_DIALOGBOX)
+                || !running(thread, hwnd))
+        {
+            continue;
+        }
         if message.id == WM_QUIT {
             dismiss(thread, hwnd, DID_CANCEL);
             post_window(thread, message.window, WM_QUIT as u16, message.param1, message.param2);

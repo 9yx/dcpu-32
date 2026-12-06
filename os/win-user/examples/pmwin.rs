@@ -958,6 +958,32 @@ pub extern "C" fn WINSHOWTRACKRECT(hwnd: u32, show: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.show_track_rect)(hwnd, show) }
 }
 
+#[link_section = ".text.os2.109"]
+#[no_mangle]
+pub extern "C" fn WINSETHOOK(
+    thread: &mut Thread<'_>, anchor: u32, queue: u32, kind: i32,
+    procedure: Option<dcpu32_win_user::pmwin::MessageFilterHook>, module: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_hook)(thread, anchor, queue, kind, procedure, module) }
+}
+
+#[link_section = ".text.os2.110"]
+#[no_mangle]
+pub extern "C" fn WINRELEASEHOOK(
+    thread: &mut Thread<'_>, anchor: u32, queue: u32, kind: i32,
+    procedure: Option<dcpu32_win_user::pmwin::MessageFilterHook>, module: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.release_hook)(thread, anchor, queue, kind, procedure, module) }
+}
+
+#[link_section = ".text.os2.73"]
+#[no_mangle]
+pub extern "C" fn WINCALLMSGFILTER(
+    thread: &mut Thread<'_>, anchor: u32, message: Option<&mut Message>, code: u32,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.call_msg_filter)(thread, anchor, message, code) }
+}
+
 #[link_section = ".text.os2.268"]
 #[no_mangle]
 pub unsafe extern "C" fn WINDRAWBITMAP(

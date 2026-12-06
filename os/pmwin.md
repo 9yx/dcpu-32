@@ -102,6 +102,8 @@ WinDrawText formats one line within a world-coordinate rectangle using the curre
 
 WinTrackRect moves or resizes an outline with the mouse or arrow keys. TRACKINFO supplies the limits, grid, border widths and keyboard steps. Enter accepts the rectangle and Escape cancels. The graphics service owns the capture and composites the XOR outline independently of the underlying window pixels. WinShowTrackRect keeps a nested hide count, available through SV_TRACKRECTLEVEL. A supplied window HPS supplies additional clipping.
 
+WinSetHook and WinReleaseHook manage application HK_MSGFILTER callbacks on the current thread’s message queue. WinCallMsgFilter invokes the newest callback first and stops at the first nonzero return. Modal dialogs and tracking call the same chain with MSGF_DIALOGBOX and MSGF_TRACK. Destroying the queue discards its filters. System-wide hooks, callbacks in DLLs and other hook types are pending.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

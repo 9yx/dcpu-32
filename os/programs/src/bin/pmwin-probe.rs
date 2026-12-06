@@ -2424,7 +2424,19 @@ fn check_modal_dialog(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
     hab: u32, owner: u32, template: &[u8],
 ) -> Result<(), u32> {
-    use dcpu32_win_user::pmwin::{DID_CANCEL, DID_ERROR, WM_COMMAND, WM_QUIT};
+    use dcpu32_win_user::pmwin::{MessageFilterHook, DID_CANCEL, DID_ERROR, HK_MSGFILTER, HMQ_CURRENT,
+        MSGF_DIALOGBOX, WM_COMMAND, WM_QUIT};
+
+    extern "C" fn filter_dialog(_: &mut Thread<'_>, _: u32, message: &mut Message, code: u32) -> u32 {
+        if code == MSGF_DIALOGBOX && message.id == 0x44f {
+            message.id = 0x450;
+        }
+        0
+    }
+
+    type Hook = extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageFilterHook>, u32) -> u32;
+    let set_hook: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release_hook: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
 
     let create: CreateDialog = unsafe { core::mem::transmute(entry(123, b"WINCREATEDLG")?) };
     let process: extern "C" fn(&mut Thread<'_>, u32) -> u16 =
@@ -2445,9 +2457,12 @@ fn check_modal_dialog(
         create(thread, HWND_DESKTOP, owner, Some(modal_probe_proc), template.as_ptr(), template.len(), 0x1234)
     };
     let dialog = new_dialog(thread);
-    if dialog == 0 || (api.post)(thread, owner, 0x450, 0x44, 0) != 1
+    if dialog == 0 || set_hook(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter_dialog), 0) != 1
+        || (api.post)(thread, owner, 0x44f, 0x44, 0) != 1
         || (api.post)(thread, dialog, WM_COMMAND as u16, 0x1234, 1) != 1
-        || process(thread, dialog) != 0x1234 || visible(thread, dialog) != 0 || enabled(thread, owner) != 1
+        || process(thread, dialog) != 0x1234
+        || release_hook(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter_dialog), 0) != 1
+        || visible(thread, dialog) != 0 || enabled(thread, owner) != 1
         || MODAL_OWNER_DISABLED.load(Relaxed) != 1 || MODAL_UNRELATED.load(Relaxed) != 0x44
         || process(thread, dialog) != 0x1234 || destroy(thread, dialog) != 1
     {
@@ -4108,7 +4123,74 @@ fn check_window_state(
     let parent = new_window(thread, HWND_DESKTOP, 31, 0);
     let child = new_window(thread, parent, 32, 0);
     check_cached_window_ps(&entry, dc_api, thread, parent, child)?;
-    check_track_rect(&entry, thread)
+    check_tracking_filters(&entry, thread)
+}
+
+static TRACK_FILTER_KEYS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn first_message_filter(_: &mut Thread<'_>, _: u32, message: &mut Message, code: u32) -> u32 {
+    if matches!(code, 0x500 | 0x501) {
+        message.param1 = message.param1 * 10 + 1;
+    }
+    0
+}
+
+extern "C" fn last_message_filter(_: &mut Thread<'_>, _: u32, message: &mut Message, code: u32) -> u32 {
+    use dcpu32_win_user::pmwin::{MSGF_TRACK, WM_CHAR};
+
+    if code == MSGF_TRACK && message.id == WM_CHAR && message.param1 & 0x42 == 2 {
+        match message.param2 >> 16 {
+            0x17 => { TRACK_FILTER_KEYS.fetch_or(1, Relaxed); }
+            0x08 => { TRACK_FILTER_KEYS.fetch_or(2, Relaxed); }
+            0x0f => { TRACK_FILTER_KEYS.fetch_or(4, Relaxed); }
+            _ => {}
+        }
+    }
+    if matches!(code, 0x500 | 0x501) {
+        message.param1 = message.param1 * 10 + 2;
+    }
+    u32::from(code == 0x501)
+}
+
+#[inline(never)]
+fn check_tracking_filters(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{MessageFilterHook, HK_MSGFILTER, HMQ_CURRENT};
+
+    type Hook = extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageFilterHook>, u32) -> u32;
+    let set: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let call: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(73, b"WINCALLMSGFILTER")?) };
+    let anchor = thread.anchor();
+    let mut message = Message::default();
+    if call(thread, anchor, Some(&mut message), 0x500) != 0
+        || set(thread, anchor, HMQ_CURRENT, HK_MSGFILTER, Some(first_message_filter), 0) != 1
+        || set(thread, anchor, HMQ_CURRENT, HK_MSGFILTER, Some(last_message_filter), 0) != 1
+        || call(thread, anchor, Some(&mut message), 0x500) != 0 || message.param1 != 21
+    {
+        return Err(line!());
+    }
+    message.param1 = 0;
+    if call(thread, anchor, Some(&mut message), 0x501) != 1 || message.param1 != 2 {
+        return Err(line!());
+    }
+    TRACK_FILTER_KEYS.store(0, Relaxed);
+    check_track_rect(entry, thread)?;
+    if TRACK_FILTER_KEYS.load(Relaxed) != 7
+        || release(thread, anchor, HMQ_CURRENT, HK_MSGFILTER, Some(last_message_filter), 0) != 1
+        || release(thread, anchor, HMQ_CURRENT, HK_MSGFILTER, Some(last_message_filter), 0) != 0
+    {
+        return Err(line!());
+    }
+    message.param1 = 0;
+    if call(thread, anchor, Some(&mut message), 0x501) != 0 || message.param1 != 1
+        || release(thread, anchor, HMQ_CURRENT, HK_MSGFILTER, Some(first_message_filter), 0) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
 }
 
 #[inline(never)]
