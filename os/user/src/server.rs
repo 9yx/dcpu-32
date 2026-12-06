@@ -134,6 +134,17 @@ enum InternetOperation {
 }
 
 impl InternetOperation {
+    fn readiness_mask(self) -> Option<i16> {
+        use crate::poll::{POLLERR, POLLHUP, POLLOUT, READ_EVENTS};
+        let events = match self {
+            Self::Accept(_) | Self::Stream(network::StreamRequest::Receive { .. })
+            | Self::Datagram(network::DatagramRequest::Receive { .. }) => READ_EVENTS,
+            Self::Stream(network::StreamRequest::Send { .. }) => POLLOUT,
+            Self::Connect | Self::Datagram(network::DatagramRequest::Send { .. }) => return None,
+        };
+        Some(events | POLLERR | POLLHUP)
+    }
+
     fn pending_errno(self) -> u32 {
         match self {
             Self::Accept(_) | Self::Stream(_) | Self::Datagram(_) => crate::EAGAIN,
@@ -1145,7 +1156,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                 let args = AcceptRequest { size: request[3] as usize, flags };
                 let result = Self::accept_internet(
                     &mut process.descriptors, &mut self.files, &mut self.network, handle,
-                    args, |bytes| copy_output(caller, bytes),
+                    args, |bytes| copy_output(caller, bytes), || Ok(()),
                 );
                 (InternetOperation::Accept(args), End::Read, result)
             } else {
@@ -1773,11 +1784,13 @@ impl<'a, D: BlockDevice> Server<'a, D> {
     fn accept_internet(
         descriptors: &mut Descriptors, files: &mut OpenFiles, network: &mut Option<&mut dyn NetworkPort>,
         handle: u8, args: AcceptRequest, mut copy: impl FnMut(&[u8]) -> Result<(), u32>,
+        mut admit: impl FnMut() -> Result<(), u32>,
     ) -> Message {
         let Some(network) = network else { return [crate::ENODEV, 0, 0, 0]; };
         let mut length = 0;
         let result = descriptors.internet_socket(SocketKind::Stream, args.flags, files, || {
             network.accept(handle, &mut |peer| {
+                admit()?;
                 crate::socket::with_internet_bytes(peer, |bytes| {
                     length = bytes.len() as u32;
                     let count = args.size.min(bytes.len());
@@ -1933,11 +1946,27 @@ impl<'a, D: BlockDevice> Server<'a, D> {
             }
             if let Some(wait) = transfer.internet_wait.as_mut() {
                 let caller = transfer.endpoint;
+                let attributed = !matches!(wait.operation, InternetOperation::Datagram(network::DatagramRequest::Send { .. }));
+                let mut selected = None;
+                let mut admit = || !attributed || *selected.get_or_insert_with(|| (self.deferred_cpu_client)(caller));
                 let reply = match *now.get_or_insert_with(self.poll_clock) {
                     Ok(now) => {
                         let expired = wait.expires.is_some_and(|expires| now >= expires);
                         if !expired && now < wait.retry_at {
                             continue;
+                        }
+                        if let Some(mask) = wait.operation.readiness_mask() {
+                            let ready = expired || self.network.as_mut().is_none_or(|network| {
+                                network.events(wait.handle).map_or(true, |events| events & mask != 0)
+                            });
+                            // Accept still checks descriptor availability when the listen queue is empty.
+                            if !ready && !matches!(wait.operation, InternetOperation::Accept(_)) {
+                                wait.retry_at = now.saturating_add(INTERNET_POLL_US);
+                                continue;
+                            }
+                            if ready && !admit() {
+                                continue;
+                            }
                         }
                         let mut interrupted = false;
                         let reply = match wait.operation {
@@ -1952,6 +1981,7 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                                         interrupted = result == Err(crate::EAGAIN);
                                         result
                                     },
+                                    || if admit() { Ok(()) } else { Err(crate::EAGAIN) },
                                 ))
                             }
                             InternetOperation::Connect => Self::internet_connect_status(&mut self.network, wait.handle),
@@ -1973,6 +2003,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                             },
                         };
                         if interrupted || (!expired && reply[0] == wait.operation.pending_errno()) {
+                            if selected == Some(true) {
+                                (self.deferred_cpu_client)(0);
+                            }
                             wait.retry_at = now.saturating_add(INTERNET_POLL_US);
                             continue;
                         }
@@ -1980,6 +2013,9 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                     }
                     Err(errno) => [errno, 0, 0, 0],
                 };
+                if !admit() {
+                    continue;
+                }
                 transfer.clear_internet_wait(&mut self.files);
                 self.pending_io &= !(1 << slot);
                 self.next_pending = (slot + 1) % MAX_TASKS;

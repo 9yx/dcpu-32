@@ -472,6 +472,14 @@ mod guest {
     }
 
     fn run() -> i32 {
+        use dcpu32_user::{process::{set_scheduling, SchedParam, SCHED_OTHER, SCHED_SPORADIC}, time::Timespec};
+        assert_eq!(set_scheduling(0, Some(SCHED_SPORADIC), SchedParam {
+            sched_priority: 9,
+            sched_ss_low_priority: 2,
+            sched_ss_repl_period: Timespec::new(0, 20_000_000),
+            sched_ss_init_budget: Timespec::new(0, 2_000_000),
+            sched_ss_max_repl: 4,
+        }), Ok(SCHED_OTHER));
         let socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
         let remote = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 1), 32000);
