@@ -2240,18 +2240,30 @@ printf '%d|%#06X|%u|%c\n' 12bad 42 -1 AZ >/tmp/numeric
 check-cwd --arguments "$?"
 cat /tmp/numeric
 check-cwd --arguments "$(printf '%s\n' inner)"
+utf8=$(printf '\303\251')
+cp1251=$(printf '\300')
+LC_ALL=C.UTF-8 printf '%d|%x\n' "'$utf8" "\"$utf8"
+LC_ALL=C printf '%d\n' "'$utf8"
+LC_ALL=ru_RU.CP1251 printf '%d\n' "'$cp1251"
+LC_ALL=C.UTF-8 printf '%c%.1s' "$utf8" "$utf8" >/tmp/locale-bytes
+check-cwd --same-file-bytes /locale-bytes /tmp/locale-bytes && printf 'locale byte fields matched\n'
+partial=$(printf '\303')
+LC_ALL=C.UTF-8 printf '%d|%d\n' "'$partial" 7 2>/tmp/locale-error
+check-cwd --arguments "$?"
 """
             printf_volume = temp / "printf.ustar"
             printf_programs = {name: programs[name] for name in ("bin/sh", "bin/cat", "bin/check-cwd")}
             printf_programs["bin/printf"] = (args.bins / "printf").read_bytes()
             disk(printf_volume, printf_programs, {
                 "printf-main": printf_main, "expected": b"A%\0[     a\0\xff", "wide": b"|" + b" " * 599 + b"X|",
+                "locale-bytes": b"\xc3\xc3",
             })
             commands = b"sh /printf-main\nexit\n"
             events.write_text("".join(f"0 rx {byte}\n" for byte in commands))
             expected = (b"$ sh /printf-main\nthree:007:%\n:002:%\none|wo|16\ntail||00\n-value\n"
                         b"binary output matched\nwide output matched\nprintf: 12bad: invalid number\n[1]\n"
-                        b"12|0X002A|18446744073709551615|A\n[inner]\n$ exit\n")
+                        b"12|0X002A|18446744073709551615|A\n[inner]\n233|e9\n195\n192\n"
+                        b"locale byte fields matched\n0|7\n[1]\n$ exit\n")
             for image in shell_images:
                 expect(run(image, printf_volume, 155_000_000, "--events", events), expected)
             print("POSIX printf passed with numbered formats, binary output, wide fields and numeric diagnostics")

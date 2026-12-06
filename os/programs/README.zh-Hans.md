@@ -211,7 +211,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `tail [-f] [-c число|-n число] [файл]` 输出最后几个字节或行。默认情况下，输出最后十行。`+` 符号从开头指定位置开始输出，从一计数。没有文件且使用操作数 `-` 时，命令读取 stdin。`-f` 标志在常规文件或命名 FIFO 的打开描述符上等待新数据。对于 stdin 上的管道或 FIFO，此标志被忽略。[代码](src/bin/tail.rs) · [客户机检查](../tests/tail.py)
 
-`printf format [argument ...]` 在 C 区域设置中输出字符串、字节和 64 位整数。例如，`printf '%2$s %1$04d\n' 7 ready` 输出 `ready 0007`。该格式对剩余参数重复。`%b` 解析参数中的转义序列，其中的 `\c` 终止输出。尚不支持浮点数格式和通过 `*` 指定宽度。[格式化代码](src/printf.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html)
+`printf format [argument ...]` 输出字符串、字节和 64 位整数。以引号开头的数值参数按 `LC_CTYPE` 转换为字符编码值（例如 UTF-8 中的 `é` 为 `233`）。例如，`printf '%2$s %1$04d\n' 7 ready` 输出 `ready 0007`。该格式对剩余参数重复。`%b` 解析参数中的转义序列，其中的 `\c` 终止输出。尚不支持浮点数格式和通过 `*` 指定宽度。[格式化代码](src/printf.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/printf.html)
 
 `chmod [-R] mode file...` 更改文件权限。掩码可以用八进制数字指定，例如 `0640`，也可以用动作指定，例如 `u=rw,g=u,o-rwx`。在不含 `u`、`g`、`o` 或 `a` 的动作中，会考虑 `umask`。可以传入带前导减号的模式，如 `chmod -x file`，或采用可移植形式 `chmod -- -x file`。使用 `-R` 时，目录权限在其内容的权限之后更改。该工具会跟随作为操作数指定的符号链接，并跳过树内的符号链接。递归遍历最多持有两个目录描述符，并可处理长度超过 `PATH_MAX` 的嵌套路径。[入口点](src/bin/chmod.rs) · [权限解析](src/file_mode.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/chmod.html) · [客户机检查](../tests/chmod.py)
 

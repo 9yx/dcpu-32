@@ -1,4 +1,4 @@
-//! POSIX printf utility formatting over byte strings in the C locale.
+//! POSIX printf utility formatting over byte strings.
 use dcpu32_user::format::Field;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -14,6 +14,14 @@ type Output<'a> = dyn FnMut(&[u8]) -> Result<(), Error> + 'a;
 pub fn format(
     format: &[u8], arguments: &[&[u8]], output: &mut Output<'_>,
     invalid: &mut dyn FnMut(&[u8]),
+) -> Result<bool, Error> {
+    format_with_character_value(format, arguments, byte_value, output, invalid)
+}
+
+/// Format with the caller's codeset for integer operands beginning with a quote.
+pub fn format_with_character_value(
+    format: &[u8], arguments: &[&[u8]], character_value: fn(&[u8]) -> Option<u32>,
+    output: &mut Output<'_>, invalid: &mut dyn FnMut(&[u8]),
 ) -> Result<bool, Error> {
     let mut base = 0;
     let mut valid = true;
@@ -39,7 +47,7 @@ pub fn format(
                     let index = spec.position.map_or(consumed, |position| position - 1);
                     consumed = consumed.max(index + 1);
                     let arg = arguments.get(base + index).copied().unwrap_or_default();
-                    if spec.write(arg, output, &mut |arg| {
+                    if spec.write_with_character_value(arg, character_value, output, &mut |arg| {
                         invalid(arg);
                         valid = false;
                     })? {
@@ -137,6 +145,13 @@ impl Spec {
     pub fn write(
         self, arg: &[u8], output: &mut Output<'_>, invalid: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, Error> {
+        self.write_with_character_value(arg, byte_value, output, invalid)
+    }
+
+    fn write_with_character_value(
+        self, arg: &[u8], character_value: fn(&[u8]) -> Option<u32>,
+        output: &mut Output<'_>, invalid: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, Error> {
         match self.kind {
             b'b' => return escaped_field(self, arg, output),
             b'c' => text_field(self, &arg[..arg.len().min(1)], output)?,
@@ -145,13 +160,17 @@ impl Spec {
                 text_field(self, &arg[..count], output)?;
             }
             _ => {
-                let number = Integer::parse(arg, matches!(self.kind, b'd' | b'i'));
+                let number = Integer::parse(arg, matches!(self.kind, b'd' | b'i'), character_value);
                 if !number.valid { invalid(arg); }
                 number_field(self, number, output)?;
             }
         }
         Ok(false)
     }
+}
+
+fn byte_value(input: &[u8]) -> Option<u32> {
+    input.first().copied().map(u32::from)
 }
 
 fn take_decimal(input: &mut &[u8]) -> Result<usize, Error> {
@@ -178,17 +197,18 @@ struct Integer {
 }
 
 impl Integer {
-    fn parse(input: &[u8], signed: bool) -> Self {
+    fn parse(input: &[u8], signed: bool, character_value: fn(&[u8]) -> Option<u32>) -> Self {
         if input.is_empty() {
             return Self { value: 0, negative: false, valid: true };
         }
         let white = input.iter().take_while(|&&byte| matches!(byte, b' ' | b'\t'..=b'\r')).count();
         let mut text = &input[white..];
         if let [b'\'' | b'"', rest @ ..] = text {
+            let value = character_value(rest);
             return Self {
-                value: rest.first().copied().unwrap_or_default() as u64,
+                value: u64::from(value.unwrap_or_default()),
                 negative: false,
-                valid: !rest.is_empty(),
+                valid: value.is_some(),
             };
         }
         let negative = text.starts_with(b"-");
