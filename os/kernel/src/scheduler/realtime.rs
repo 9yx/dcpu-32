@@ -218,7 +218,7 @@ impl Kernel {
     // established by deliver() when the broker accepts the request.
     pub(super) fn sporadic_admission(&self) -> Option<usize> {
         self.realtime_queue.broker_admission.filter(|&slot| {
-            self.reply_owner[SERVER].is_none() && self.deferred_cpu_client().is_none() && self.queued_for_broker(slot)
+            self.reply_owner[SERVER].is_none() && self.deferred_client().is_none() && self.queued_for_broker(slot)
         })
     }
 
@@ -230,8 +230,12 @@ impl Kernel {
         })
     }
 
-    fn deferred_cpu_client(&self) -> Option<usize> {
+    fn deferred_client(&self) -> Option<usize> {
         self.realtime_queue.broker_deferred.and_then(|pid| self.ready_deferred_slot(pid))
+    }
+
+    fn deferred_cpu_client(&self) -> Option<usize> {
+        self.deferred_client().filter(|&slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC)
     }
 
     pub(super) fn set_deferred_cpu_client(&mut self, caller: u32) -> bool {
@@ -239,13 +243,14 @@ impl Kernel {
             self.realtime_queue.broker_deferred = None;
             return true;
         }
-        if self.reply_owner[SERVER].is_some() || self.deferred_cpu_client().is_some() {
+        if self.reply_owner[SERVER].is_some() || self.deferred_client().is_some() {
             return false;
         }
-        let Some(slot) = self.ready_deferred_slot(caller) else { return false };
-        if self.tasks[slot].scheduling.policy == SCHED_SPORADIC {
-            self.realtime_queue.broker_deferred = Some(caller);
+        if self.ready_deferred_slot(caller).is_none() {
+            return false;
         }
+        // Keep the selection if the blocked client changes scheduling policy.
+        self.realtime_queue.broker_deferred = Some(caller);
         true
     }
 
@@ -267,7 +272,7 @@ impl Kernel {
     fn sporadic_execution_ready(&self, slot: usize) -> bool {
         let task = &self.tasks[slot];
         task.runnable()
-            || (self.reply_owner[SERVER].is_none() && self.deferred_cpu_client().is_none() && self.tasks[SERVER].runnable()
+            || (self.reply_owner[SERVER].is_none() && self.deferred_client().is_none() && self.tasks[SERVER].runnable()
                 && self.queued_for_broker(slot))
             || (!task.stopped && matches!(task.state, State::AwaitingReply | State::DeferredReply { .. })
                 && backend_slots(self.services).chain([SERVER]).any(|executor| {
@@ -370,7 +375,7 @@ impl Kernel {
         let mut best = ((0, core::cmp::Reverse(0)), None);
         let mut service_rank = (0, core::cmp::Reverse(0));
         let mut admission = None;
-        let active_client = self.reply_owner[SERVER].or_else(|| self.deferred_cpu_client());
+        let active_client = self.reply_owner[SERVER].or_else(|| self.deferred_client());
         let active_sporadic = active_client.is_some_and(|slot| self.tasks[slot].scheduling.policy == SCHED_SPORADIC);
         while remaining != 0 {
             let slot = remaining.trailing_zeros() as usize;
@@ -835,6 +840,43 @@ mod tests {
         assert_eq!(kernel.current, 3);
         kernel.tasks[CLIENT].state = State::DeferredReply { restart: false };
         assert_eq!(kernel.service_cpu_client(SERVER), None);
+    }
+
+    #[test]
+    fn deferred_9p_work_adopts_sporadic_budget_when_selected_client_changes_policy() {
+        use crate::scheduler::Receive;
+        use dcpu32_os_abi::{
+            process::{SCHEDULING_INFO, SCHED_DEFERRED_CPU}, ARCHIVE_PID, CALL_EXCHANGE_BUFFER, DEFER_REPLY,
+        };
+
+        let mut kernel = sporadic_syscall_kernel();
+        let pid = kernel.tasks[CLIENT].pid;
+        for service in [SERVER, ARCHIVE_SLOT] {
+            kernel.tasks[service].state = State::Receiving(Receive::Plain);
+        }
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        account_ipc_trap(&mut kernel, DEFER_REPLY, pid, [0; 4], 105, 107);
+        assert_eq!(kernel.current, SERVER);
+        kernel.set_scheduling(CLIENT, Scheduling::NORMAL, false);
+        for slot in [3, 4] {
+            kernel.tasks[slot].state = State::Sleeping;
+        }
+        account_ipc_trap(&mut kernel, SCHEDULING_INFO, SCHED_DEFERRED_CPU, [pid, 0, 0, 0], 108, 109);
+        assert_eq!(kernel.tasks[SERVER].frame.payload()[0], 1);
+        assert_eq!(kernel.service_cpu_client(SERVER), None);
+        account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 110, 112);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.service_cpu_client(ARCHIVE_SLOT), Some(SERVER));
+
+        let params = SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 17, period_us: 40 };
+        kernel.set_scheduling(CLIENT, Scheduling::sporadic(11, params).unwrap(), false);
+        kernel.rotate();
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.service_cpu_client(ARCHIVE_SLOT), Some(CLIENT));
+        assert_eq!(kernel.dispatch_quantum(), 17);
+        kernel.account_trap(115, false);
+        assert_eq!(kernel.dispatch_quantum(), 14);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 10);
     }
 
     #[test]
