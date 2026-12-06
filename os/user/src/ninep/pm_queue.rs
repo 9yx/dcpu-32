@@ -87,7 +87,10 @@ pub const POSITION_WINDOW_BATCH: u32 = 77;
 pub const BEGIN_POSITION_BATCH: u32 = 78;
 pub const POSITION_BATCH_CHUNK: [u8; 8] = select(0, 0, 79);
 pub const CANCEL_POSITION_BATCH: [u8; 8] = select(0, 0, 80);
-pub const POSITION_FIELDS_BYTES: usize = 28;
+pub use crate::session_windows::PmFramePlacement;
+pub const LEGACY_POSITION_FIELDS_BYTES: usize = 28;
+pub const POSITION_FIELDS_BYTES: usize = 36;
+pub const POSITION_RECORDS_PER_WRITE: usize = (dcpu32_os_abi::IO_BUFFER_MAX - 24 - 8) / POSITION_FIELDS_BYTES;
 pub const POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, POSITION_WINDOW_BATCH);
 pub const SET_WINDOW_PARENT: u32 = 81;
 pub const PREPARE_WINDOW_DESTROY: u32 = 82;
@@ -121,6 +124,7 @@ pub const SCROLL_WINDOW: u32 = 109;
 pub const SCROLL_PAINT_SCOPE: u32 = 110;
 pub const QUERY_PARENT_SIZE: u32 = 111;
 pub const RESERVE_ICON_POSITION: u32 = 112;
+pub const FRAME_POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, 113);
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;
@@ -311,10 +315,20 @@ pub fn start_timer(window: u32, id: u16, milliseconds: u32) -> [u8; 16] {
 }
 
 pub fn position_fields(
-    window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32,
+    window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32, frame: PmFramePlacement,
 ) -> [u8; POSITION_FIELDS_BYTES] {
     let mut out = [0; POSITION_FIELDS_BYTES];
-    let flags = u32::from(visible) | (u32::from(redraw) << 1);
+    let mode = match frame {
+        PmFramePlacement::Unchanged => 0,
+        PmFramePlacement::Maximize(restore) => {
+            for (field, value) in out[28..].chunks_exact_mut(2).zip(restore) {
+                field.copy_from_slice(&value.to_le_bytes());
+            }
+            4
+        }
+        PmFramePlacement::Restore => 8,
+    };
+    let flags = u32::from(visible) | (u32::from(redraw) << 1) | mode;
     let words = [flags, window, bounds[0] as u32, bounds[1] as u32, bounds[2] as u32, bounds[3] as u32, behind];
     for (field, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *field = value.to_le_bytes();
@@ -323,11 +337,11 @@ pub fn position_fields(
 }
 
 pub fn position_window(window: u32, bounds: [i32; 4], visible: bool, redraw: bool, behind: u32) -> [u8; 32] {
-    let fields = position_fields(window, bounds, visible, redraw, behind);
+    let fields = position_fields(window, bounds, visible, redraw, behind, PmFramePlacement::Unchanged);
     let mut out = [0; 32];
     out[..4].copy_from_slice(&fields[..4]);
     out[4..8].copy_from_slice(&POSITION_WINDOW.to_le_bytes());
-    out[8..].copy_from_slice(&fields[4..]);
+    out[8..].copy_from_slice(&fields[4..28]);
     out
 }
 
@@ -596,9 +610,30 @@ pub(super) struct RegionUpload {
     pub rectangles: RecordUpload<UPDATE_REGION_RECTANGLE>,
 }
 
+struct PositionUpload {
+    legacy: bool,
+    records: RecordUpload<POSITION_FIELDS_BYTES>,
+}
+
+impl PositionUpload {
+    fn append(&mut self, bytes: &[u8]) -> Result<bool, u32> {
+        if !self.legacy { return self.records.append(bytes); }
+        let (records, tail) = bytes.as_chunks::<LEGACY_POSITION_FIELDS_BYTES>();
+        if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
+        let mut complete = false;
+        for record in records {
+            if u32::from_le_bytes(record[..4].try_into().unwrap()) > 3 { return Err(EINVAL); }
+            let mut extended = [0; POSITION_FIELDS_BYTES];
+            extended[..LEGACY_POSITION_FIELDS_BYTES].copy_from_slice(record);
+            complete = self.records.append(&extended)?;
+        }
+        Ok(complete)
+    }
+}
+
 pub(super) struct Queues {
     queues: [Option<Queue>; QUEUES],
-    position_uploads: [Option<RecordUpload<POSITION_FIELDS_BYTES>>; QUEUES],
+    position_uploads: [Option<PositionUpload>; QUEUES],
     region_uploads: [Option<RegionUpload>; QUEUES],
     paint_scopes: [Option<RecordUpload<4>>; QUEUES],
     damage_regions: [Option<(crate::session_windows::PmDamage, bool)>; QUEUES],
@@ -747,14 +782,14 @@ impl Queues {
     }
 
     pub fn begin_position_batch(
-        &mut self, handle: u32, count: u16, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
+        &mut self, handle: u32, count: u16, legacy: bool, allocate: fn(usize) -> Result<crate::SharedRam, u32>,
     ) -> Result<(), u32> {
         self.owner_for_window_request(handle)?;
         if count == 0 { return Err(EINVAL); }
         let index = self.index(handle)?;
         self.position_uploads[index] = None;
         let storage = allocate(usize::from(count) * POSITION_FIELDS_BYTES)?;
-        self.position_uploads[index] = Some(RecordUpload { storage, received: 0 });
+        self.position_uploads[index] = Some(PositionUpload { legacy, records: RecordUpload { storage, received: 0 } });
         Ok(())
     }
 
@@ -763,7 +798,7 @@ impl Queues {
         let index = self.index(handle)?;
         let slot = &mut self.position_uploads[index];
         match slot.as_mut().ok_or(ENOENT)?.append(bytes) {
-            Ok(true) => Ok(slot.take()),
+            Ok(true) => Ok(slot.take().map(|upload| upload.records)),
             Ok(false) => Ok(None),
             Err(error) => {
                 *slot = None;

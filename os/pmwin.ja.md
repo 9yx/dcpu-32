@@ -46,6 +46,8 @@ WinGetMaxPosition はグラフィックス 9P サービスから親ウィンド�
 
 WinGetMinPosition は、同じ親を持つフレームの間でアイコンの位置を一度のグラフィックス 9P リクエストで予約する。画面座標が指定された場合はデスクトップのグリッドで探索の開始位置を選び、予約済みなら空き位置まで探索する。空き位置がなければ失敗を返す。成功時は QWS_XMINIMIZE と QWS_YMINIMIZE を書き込み、最小化スタイルを設定し、位置と大きさを SWP に返す。フレームの移動と最小化アイコンの描画は別の操作で行う。
 
+WinSetWindowPos と WinSetMultWindowPos は、標準フレームの SWP_MAXIMIZE と SWP_RESTORE に対応する。最大化では通常時の矩形を QWS の復元用フィールドに保存し、WinGetMaxPosition で新しい位置とサイズを求める。復元ではアプリケーションによる変更も含めて、保存された値を読み取る。SWP_MOVE や SWP_SIZE を明示した場合は、対応する位置やサイズに入力値を使う。WM_MINMAXFRAME のハンドラーは既定の処理を抑止できる。グラフィックス 9P サービスは位置とフレームの状態を反映する前に一括レコードを検証する。
+
 WinSetPointerPos と WinQueryPointerPos はグラフィックスサービスのポインタ位置を使用する。座標は画面の左下隅から測定される。WinSetPointerPos はそれらを画面の端にクランプし、現在のポインタ拘束領域を考慮する。
 
 WinWindowFromID は直接の子の中を検索し、ID が一致する場合、現在の Z オーダーで最上位のウィンドウを返す。WinBeginEnumWindows は子の元の順序を保持する。HWND がゼロの場合はデスクトップウィンドウを選択する。WinGetNextWindow は破棄された HWND をスキップし、WinLockWindow が FALSE で呼び出されるまで返された各ウィンドウをロックする。ゼロの結果の後、次の呼び出しは同じスナップショットの走査を再開する。グラフィックスサービスはセッションごとに最大 16 個のスナップショットを保存する。WinEndEnumWindows はスナップショットを解放する。プロセス終了はそのスナップショットとロックを解放する。

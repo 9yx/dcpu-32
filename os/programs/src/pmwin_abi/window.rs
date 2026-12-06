@@ -9,7 +9,7 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     FC_NOLOSEFOCUS, FC_NOLOSESELECTION, FC_NOSETFOCUS, FC_NOSETSELECTION,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
-    SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
+    SWP_MAXIMIZE, SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
     QW_PARENT, WM_ACTIVATE, WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_FOCUSCHANGE,
     WM_MOVE, WM_PAINT, WM_SETFOCUS, WM_SETSELECTION, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
@@ -48,8 +48,10 @@ const PRIVATE_OBJECT_CLASS_STYLES: u32 = CLASS_WINDOW_STYLES | 0x0001 | 0x0004 |
 const CS_MOVENOTIFY: u32 = 0x0001;
 const CS_SIZEREDRAW: u32 = 0x0004;
 const WS_VISIBLE: u32 = 0x8000_0000;
+const WS_MAXIMIZED: u32 = 0x0080_0000;
 const PLACEMENT_FLAGS: u32 = SWP_SIZE | SWP_MOVE | SWP_ZORDER;
 const CHANGE_FLAGS: u32 = PLACEMENT_FLAGS | SWP_SHOW | SWP_HIDE;
+const FRAME_STATE_FLAGS: u32 = SWP_MAXIMIZE | SWP_RESTORE;
 
 struct Class {
     name: [u8; CLASS_NAME_LIMIT],
@@ -661,7 +663,8 @@ fn current_window_position(thread: &Thread<'_>, hwnd: u32) -> Option<WindowPos> 
     let mut position = thread.window_position(hwnd)?;
     let style = query_window_data(thread, hwnd, -2, 4)?;
     let visibility = if style & WS_VISIBLE != 0 { SWP_SHOW } else { SWP_HIDE };
-    position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
+    let state = if style & WS_MAXIMIZED != 0 { SWP_MAXIMIZE } else { SWP_RESTORE };
+    position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE | FRAME_STATE_FLAGS)) | visibility | state;
     Some(position)
 }
 
@@ -1210,6 +1213,7 @@ struct PreparedPosition {
     changed: u32,
     style: u32,
     redraw: bool,
+    frame: wire::PmFramePlacement,
 }
 
 impl PreparedPosition {
@@ -1220,8 +1224,9 @@ impl PreparedPosition {
 
 fn prepare_position(thread: &mut Thread<'_>, request: &WindowPos, previous: WindowPos) -> Option<PreparedPosition> {
     let hwnd = request.window;
-    if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW) != 0
+    if request.flags & !(CHANGE_FLAGS | SWP_NOADJUST | SWP_NOREDRAW | FRAME_STATE_FLAGS) != 0
         || request.flags & (SWP_SHOW | SWP_HIDE) == (SWP_SHOW | SWP_HIDE)
+        || request.flags & FRAME_STATE_FLAGS == FRAME_STATE_FLAGS
     {
         return None;
     }
@@ -1233,8 +1238,15 @@ fn prepare_position(thread: &mut Thread<'_>, request: &WindowPos, previous: Wind
             change = *request;
         }
     }
+    let frame = if change.flags & FRAME_STATE_FLAGS == 0 { wire::PmFramePlacement::Unchanged }
+        else { frame::prepare_frame_position(thread, hwnd, &mut change, previous)? };
     let mut position = previous;
-    let mut changed = 0;
+    let mut changed = match frame {
+        wire::PmFramePlacement::Unchanged => 0,
+        wire::PmFramePlacement::Maximize(_) => SWP_MAXIMIZE,
+        wire::PmFramePlacement::Restore => SWP_RESTORE,
+    };
+    if changed != 0 { position.flags = (position.flags & !FRAME_STATE_FLAGS) | changed; }
     if change.flags & SWP_MOVE != 0 && (change.x, change.y) != (previous.x, previous.y) {
         position.x = change.x;
         position.y = change.y;
@@ -1254,7 +1266,7 @@ fn prepare_position(thread: &mut Thread<'_>, request: &WindowPos, previous: Wind
     let visibility = change.flags & (SWP_SHOW | SWP_HIDE);
     if visibility == (SWP_SHOW | SWP_HIDE) { return None; }
     if visibility != 0 && visibility & previous.flags == 0 {
-        position.flags = (previous.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
+        position.flags = (position.flags & !(SWP_SHOW | SWP_HIDE)) | visibility;
         changed |= visibility;
     }
     if changed & SWP_SIZE != 0 && style & CS_SIZEREDRAW == 0 {
@@ -1265,19 +1277,21 @@ fn prepare_position(thread: &mut Thread<'_>, request: &WindowPos, previous: Wind
         call_local_window(thread, hwnd, WM_CALCVALIDRECTS,
             &mut old as *mut RectL as usize, &mut new as *mut RectL as usize);
     }
-    Some(PreparedPosition { position, previous, changed, style, redraw: change.flags & SWP_NOREDRAW == 0 })
+    Some(PreparedPosition { position, previous, changed, style, redraw: change.flags & SWP_NOREDRAW == 0, frame })
 }
 
 pub(super) extern "C" fn set_window_pos(thread: &mut Thread<'_>, request: &WindowPos) -> u32 {
-    if queue_descriptor(thread).is_none() { return 0; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
     let Some(previous) = current_window_position(thread, request.window) else { return 0; };
     let Some(change) = prepare_position(thread, request, previous) else { return 0; };
     if change.changed == 0 { return u32::from(thread.window_proc(request.window).is_some()); }
-    if current_window_position(thread, request.window) != Some(previous)
-        || !commit_position(thread, change.position, change.redraw, change.behind())
-    {
-        return 0;
-    }
+    if current_window_position(thread, request.window) != Some(previous) { return 0; }
+    let committed = match change.frame {
+        wire::PmFramePlacement::Unchanged => commit_position(thread, change.position, change.redraw, change.behind()),
+        _ => write_final_positions(thread, queue, core::slice::from_ref(&change))
+            && thread.set_window_position(change.position.window, change.position),
+    };
+    if !committed { return 0; }
     notify_position(thread, change.position, previous, change.changed, change.style);
     1
 }
@@ -1331,29 +1345,7 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
         return 0;
     }
 
-    let streaming = records.len() > WINDOW_CAPACITY;
-    if streaming && write_record(queue.1, &wire::window_request(records.len() as u16, 0, wire::BEGIN_POSITION_BATCH, 0)).is_err() {
-        return 0;
-    }
-    let header = if streaming { wire::POSITION_BATCH_CHUNK } else { wire::POSITION_BATCH_HEADER };
-    let mut request = [0; wire::POSITION_BATCH_HEADER.len() + WINDOW_CAPACITY * wire::POSITION_FIELDS_BYTES];
-    request[..header.len()].copy_from_slice(&header);
-    for chunk in changes.chunks(WINDOW_CAPACITY) {
-        let mut length = header.len();
-        for change in chunk {
-            let position = change.position;
-            let fields = wire::position_fields(
-                position.window, [position.x, position.y, position.width, position.height],
-                position.flags & SWP_SHOW != 0, change.redraw, change.behind(),
-            );
-            request[length..length + fields.len()].copy_from_slice(&fields);
-            length += fields.len();
-        }
-        if write_visibility_change(thread, queue, &request[..length]).is_err() {
-            if streaming { let _ = write_record(queue.1, &wire::CANCEL_POSITION_BATCH); }
-            return 0;
-        }
-    }
+    if !write_final_positions(thread, queue, &changes) { return 0; }
     for change in changes.iter() {
         thread.set_window_position(change.position.window, change.position);
     }
@@ -1361,6 +1353,33 @@ fn set_window_positions(thread: &mut Thread<'_>, records: &[WindowPos]) -> u32 {
         notify_position(thread, change.position, change.previous, change.changed, change.style);
     }
     1
+}
+
+fn write_final_positions(thread: &Thread<'_>, queue: (u32, i32), changes: &[PreparedPosition]) -> bool {
+    let streaming = changes.len() > wire::POSITION_RECORDS_PER_WRITE;
+    if streaming && write_record(queue.1, &wire::window_request(changes.len() as u16, 1, wire::BEGIN_POSITION_BATCH, 0)).is_err() {
+        return false;
+    }
+    let header = if streaming { wire::POSITION_BATCH_CHUNK } else { wire::FRAME_POSITION_BATCH_HEADER };
+    let mut request = [0; wire::POSITION_BATCH_HEADER.len() + wire::POSITION_RECORDS_PER_WRITE * wire::POSITION_FIELDS_BYTES];
+    request[..header.len()].copy_from_slice(&header);
+    for chunk in changes.chunks(wire::POSITION_RECORDS_PER_WRITE) {
+        let mut length = header.len();
+        for change in chunk {
+            let position = change.position;
+            let fields = wire::position_fields(
+                position.window, [position.x, position.y, position.width, position.height],
+                position.flags & SWP_SHOW != 0, change.redraw, change.behind(), change.frame,
+            );
+            request[length..length + fields.len()].copy_from_slice(&fields);
+            length += fields.len();
+        }
+        if write_visibility_change(thread, queue, &request[..length]).is_err() {
+            if streaming { let _ = write_record(queue.1, &wire::CANCEL_POSITION_BATCH); }
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) extern "C" fn show_window(thread: &mut Thread<'_>, hwnd: u32, show: u32) -> u32 {

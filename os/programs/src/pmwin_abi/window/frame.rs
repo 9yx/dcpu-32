@@ -4,8 +4,10 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    QW_PARENT, SWP_MOVE, SWP_SIZE, WM_FLASHWINDOW, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
+    QW_PARENT, SWP_MAXIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
+    WM_MINMAXFRAME, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
+use dcpu32_user::ninep::pm_queue::PmFramePlacement;
 use dcpu32_win_user::Point;
 
 use super::{
@@ -58,6 +60,10 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         WM_FOCUSCHANGE => {
             super::frame_focus_change(thread, hwnd, first, second as u32);
             0
+        }
+        WM_MINMAXFRAME => {
+            let client = window_from_id(thread, hwnd, FID_CLIENT);
+            super::call_local_window(thread, client, message, first, second)
         }
         WM_ACTIVATE | WM_SETFOCUS | WM_SETSELECTION => {
             let client = window_from_id(thread, hwnd, FID_CLIENT);
@@ -200,6 +206,46 @@ pub(in crate::pmwin_abi) extern "C" fn get_max_position(
     output.height = height;
     output.flags |= SWP_MOVE | SWP_SIZE;
     1
+}
+
+pub(super) fn prepare_frame_position(
+    thread: &mut Thread<'_>, hwnd: u32, change: &mut WindowPos, previous: WindowPos,
+) -> Option<PmFramePlacement> {
+    let action = change.flags & super::FRAME_STATE_FLAGS;
+    if class_prefix(thread, hwnd) != *b"#1\0\0" { return None; }
+    let maximized = previous.flags & SWP_MAXIMIZE != 0;
+    let frame = match action {
+        SWP_MAXIMIZE if !maximized => {
+            let mut normal = [previous.x, previous.y, previous.width, previous.height];
+            if change.flags & SWP_MOVE != 0 { normal[..2].copy_from_slice(&[change.x, change.y]); }
+            if change.flags & SWP_SIZE != 0 { normal[2..].copy_from_slice(&[change.width, change.height]); }
+            let [x, y, width, height] = normal.map(i16::try_from);
+            let (Ok(x), Ok(y), Ok(width), Ok(height)) = (x, y, width, height) else { return None; };
+            if width < 0 || height < 0 || get_max_position(thread, hwnd, Some(change)) == 0 { return None; }
+            PmFramePlacement::Maximize([x, y, width, height])
+        }
+        SWP_RESTORE if maximized => {
+            if change.flags & SWP_MOVE == 0 {
+                let xy = query_window_data(thread, hwnd, 12, 4)?;
+                change.x = i32::from(xy as i16);
+                change.y = i32::from((xy >> 16) as i16);
+            }
+            if change.flags & SWP_SIZE == 0 {
+                let size = query_window_data(thread, hwnd, 16, 4)?;
+                change.width = i32::from(size as i16);
+                change.height = i32::from((size >> 16) as i16);
+            }
+            change.flags |= SWP_MOVE | SWP_SIZE;
+            PmFramePlacement::Restore
+        }
+        SWP_MAXIMIZE | SWP_RESTORE => return Some(PmFramePlacement::Unchanged),
+        _ => return None,
+    };
+    if super::call_local_window(thread, hwnd, WM_MINMAXFRAME, core::ptr::from_mut(change) as usize, 0) != 0 {
+        change.flags = 0;
+        return Some(PmFramePlacement::Unchanged);
+    }
+    Some(frame)
 }
 
 fn class_prefix(thread: &Thread<'_>, hwnd: u32) -> [u8; 4] {

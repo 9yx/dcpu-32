@@ -164,6 +164,15 @@ use crate::{EAGAIN, EBUSY, EINVAL, ENOENT, ENOSPC, EOVERFLOW, EPERM, SharedRam};
 pub const USER_SESSION_WINDOW_LIMIT: usize = 128;
 pub(crate) const PM_CLASS_BYTES: usize = 256;
 pub(crate) const HWND_THREADCAPTURE: u32 = 5;
+
+#[derive(Clone, Copy, Default)]
+pub enum PmFramePlacement {
+    #[default]
+    Unchanged,
+    Maximize([i16; 4]),
+    Restore,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PmPlacement {
     pub window: u32,
@@ -171,6 +180,7 @@ pub(crate) struct PmPlacement {
     pub visible: bool,
     pub redraw: bool,
     pub behind: u32,
+    pub frame: PmFramePlacement,
 }
 
 pub(crate) const MAX_WINDOWS: usize = USER_SESSION_WINDOW_LIMIT;
@@ -443,6 +453,9 @@ const PM_CLIP_SIBLINGS: u32 = 1 << 28;
 const PM_PARENT_CLIP: u32 = 1 << 27;
 const PM_SYNC_PAINT: u32 = 1 << 25;
 const PM_MINIMIZED: u32 = 1 << 24;
+const PM_MAXIMIZED: u32 = 1 << 23;
+const RESTORE_POSITION: i16 = 12;
+const RESTORE_SIZE: i16 = 16;
 const MINIMIZED_POSITION: i16 = 20;
 
 fn pm_clip(rect: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
@@ -1482,11 +1495,11 @@ impl SessionWindows {
         pm_clip([x, y, x.saturating_add(width), y.saturating_add(height)], clip)
     }
 
-    fn pm_invalidate_exposure(&mut self, hwnd: u32, old: PmWindow, new: PmWindow) -> Result<(), u32> {
+    fn pm_invalidate_exposure(&mut self, hwnd: u32, old: PmWindow, new: PmWindow) {
         let old_cover = self.pm_parent_coverage(old);
         let new_cover = self.pm_parent_coverage(new);
         if let Some(exposed) = old_cover.and_then(|cover| pm_uncovered(cover, new_cover)) {
-            self.invalidate_pm_window(old.parent, exposed)?;
+            self.invalidate_pm_placement(old.parent, exposed);
         }
 
         let [x, y, width, height] = new.bounds;
@@ -1495,11 +1508,10 @@ impl SessionWindows {
         if let Some([l, b, r, t]) = new_cover.filter(|_| moved && old.visible) {
             let old_local = old_cover.map(|[l, b, r, t]| [l - old_x, b - old_y, r - old_x, t - old_y]);
             if let Some([l, b, r, t]) = pm_uncovered([l - x, b - y, r - x, t - y], old_local) {
-                self.invalidate_pm_window(hwnd, [l, b, r, t])?;
-                self.invalidate_pm_window(old.parent, [l + x, b + y, r + x, t + y])?;
+                self.invalidate_pm_placement(hwnd, [l, b, r, t]);
+                self.invalidate_pm_placement(old.parent, [l + x, b + y, r + x, t + y]);
             }
         }
-        Ok(())
     }
 
     pub(crate) fn position_pm_batch(
@@ -1507,9 +1519,11 @@ impl SessionWindows {
     ) -> Result<(), u32> {
         let first = batch.clone().next().ok_or(EINVAL)??;
         let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
+        let mut seen = [None; MAX_WINDOWS];
         for placement in batch.clone() {
             let placement = placement?;
-            let window = self.pm_window(placement.window).ok_or(ENOENT)?;
+            let slot = self.pm_slot(placement.window).ok_or(ENOENT)?;
+            let window = self.windows[slot].unwrap().pm.unwrap();
             if window.queue != queue { return Err(EPERM); }
             if window.parent != parent || placement.bounds[2] < 0 || placement.bounds[3] < 0 {
                 return Err(EINVAL);
@@ -1520,11 +1534,39 @@ impl SessionWindows {
             {
                 return Err(EINVAL);
             }
+            let changes_frame = !matches!(placement.frame, PmFramePlacement::Unchanged);
+            if seen[slot].is_some_and(|earlier| earlier || changes_frame) { return Err(EINVAL); }
+            seen[slot] = Some(changes_frame);
+            if changes_frame {
+                if self.pm_class_name(placement.window) != Some(b"#1") { return Err(EINVAL); }
+                if matches!(placement.frame, PmFramePlacement::Maximize([_, _, width, height]) if width < 0 || height < 0) {
+                    return Err(EINVAL);
+                }
+                self.pm_data_range(slot, RESTORE_POSITION, 4)?;
+                self.pm_data_range(slot, RESTORE_SIZE, 4)?;
+            }
         }
         for placement in batch {
-            let PmPlacement { window, bounds, visible, redraw, behind } = placement?;
+            let PmPlacement { window, bounds, visible, redraw, behind, frame } = placement?;
             self.position_pm(window, bounds, visible, redraw, behind)?;
+            self.apply_pm_frame_placement(window, frame)?;
         }
+        Ok(())
+    }
+
+    fn apply_pm_frame_placement(&mut self, hwnd: u32, frame: PmFramePlacement) -> Result<(), u32> {
+        let style = match frame {
+            PmFramePlacement::Unchanged => return Ok(()),
+            PmFramePlacement::Maximize(restore) => {
+                let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
+                let (data, offset) = self.pm_data_range(slot, RESTORE_POSITION, 4)?;
+                data.write(offset, restore.map(i16::to_le_bytes).as_flattened());
+                PM_MAXIMIZED
+            }
+            PmFramePlacement::Restore => 0,
+        };
+        let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        window.style = (window.style & !(PM_MAXIMIZED | PM_MINIMIZED)) | style;
         Ok(())
     }
 
@@ -1571,13 +1613,22 @@ impl SessionWindows {
         self.pm_damage[slot].clip(client);
         if visible && redraw && (resized || moved_root_window || !old.visible || behind != 0) {
             if let Some(bounds) = pm_clip(client, client) {
-                self.invalidate_pm_window(hwnd, bounds)?;
+                self.invalidate_pm_placement(hwnd, bounds);
             }
         }
         if redraw {
-            self.pm_invalidate_exposure(hwnd, old, self.pm_window(hwnd).unwrap())?;
+            self.pm_invalidate_exposure(hwnd, old, self.pm_window(hwnd).unwrap());
         }
         Ok(())
+    }
+
+    fn invalidate_pm_placement(&mut self, hwnd: u32, rect: [i32; 4]) {
+        if self.invalidate_pm_window(hwnd, rect).is_ok() { return; }
+        if let Some(slot) = self.pm_slot(hwnd) {
+            // A committed placement can still repaint conservatively when region storage is exhausted.
+            let damage = &mut self.pm_damage[slot];
+            *damage = PmDamage::Rectangle(damage.bounds().map_or(rect, |old| pm_union(old, rect)));
+        }
     }
 
     fn invalidate_pm_window(&mut self, hwnd: u32, rect: [i32; 4]) -> Result<(), u32> {
@@ -3489,6 +3540,29 @@ mod tests {
             parent, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
         }).unwrap();
         assert_eq!(windows.reserve_pm_icon_position(10, nested, Some([120, 45]), [640, 350], icon), Ok([106, 14, 32, 32]));
+    }
+
+    #[test]
+    fn pm_batch_validates_frame_state_before_saving_restore_geometry() {
+        let mut windows = SessionWindows::new();
+        let frame = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+        }).unwrap();
+        let maximize = PmPlacement {
+            window: frame, bounds: [-4, -4, 648, 358],
+            frame: PmFramePlacement::Maximize([84, 90, 160, 120]), ..PmPlacement::default()
+        };
+        assert_eq!(windows.position_pm_batch(20, [Ok(maximize), Ok(PmPlacement::default())].into_iter()), Err(ENOENT));
+        assert_eq!(windows.query_pm_data(frame, RESTORE_POSITION, 4), Ok(0));
+        assert_eq!(windows.query_pm_data(frame, -2, 4), Ok(0));
+        assert_eq!(windows.position_pm_batch(20, core::iter::once(Ok(maximize))), Ok(()));
+        assert_eq!(windows.query_pm_data(frame, RESTORE_POSITION, 2), Ok(84));
+        assert_eq!(windows.query_pm_data(frame, RESTORE_SIZE, 2), Ok(160));
+        assert_eq!(windows.query_pm_data(frame, -2, 4), Ok(PM_MAXIMIZED));
+        let restore = PmPlacement { bounds: [84, 90, 160, 120], frame: PmFramePlacement::Restore, ..maximize };
+        assert_eq!(windows.position_pm_batch(20, core::iter::once(Ok(restore))), Ok(()));
+        assert_eq!(windows.query_pm_data(frame, -2, 4), Ok(0));
+        assert_eq!(windows.pm_window(frame).unwrap().bounds, [84, 90, 160, 120]);
     }
 
     #[test]

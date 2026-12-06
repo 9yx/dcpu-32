@@ -46,6 +46,8 @@ WinGetMaxPosition 通过图形 9P 服务读取父窗口的当前大小，并在�
 
 WinGetMinPosition 通过一次图形 9P 请求在同一父窗口的框架之间预留图标位置。可选的屏幕坐标用于选择桌面网格中的起始位置，已占用时继续寻找。所有位置均已占用时返回失败。成功时写入 QWS_XMINIMIZE 和 QWS_YMINIMIZE，设置最小化样式位，并将图标位置和尺寸写入 SWP。移动窗口和绘制最小化图标属于后续操作。
 
+WinSetWindowPos 和 WinSetMultWindowPos 支持标准框架的 SWP_MAXIMIZE 和 SWP_RESTORE。最大化时将常规矩形保存到 QWS 恢复字段，并使用 WinGetMaxPosition 计算新位置。恢复时读取这些字段，包括应用程序所做的修改。显式指定 SWP_MOVE 或 SWP_SIZE 时，使用传入的位置或尺寸。WM_MINMAXFRAME 处理程序可以取消默认操作。图形 9P 服务在应用位置和框架状态前验证整批记录。
+
 WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。
 
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。

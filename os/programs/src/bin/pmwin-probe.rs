@@ -1394,6 +1394,7 @@ fn check_standard_window(
     check_frame_layout_messages(entry, thread, frame, client)?;
     check_flash_window(entry, api, thread, hab, frame, title)?;
     check_frame_max_position(entry, thread, frame, client)?;
+    check_frame_state_changes(entry, thread, hab, frame)?;
     check_frame_min_position(entry, thread, frame)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
@@ -1405,6 +1406,83 @@ fn check_standard_window(
     request.client_class = core::ptr::null();
     let frame = unsafe { create(thread, &request) };
     if frame == 0 || client != 0 || find(thread, frame, FID_CLIENT) != 0 || destroy(thread, frame) != 1 {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+extern "C" fn suppress_frame_state(
+    _: &mut Thread<'_>, _: u32, message: u32, _: usize, _: usize,
+) -> usize {
+    usize::from(message == dcpu32_win_user::pmwin::WM_MINMAXFRAME)
+}
+
+#[inline(never)]
+fn check_frame_state_changes(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hab: u32, frame: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::ninep::{HGC_HEIGHT, HGC_WIDTH};
+    use dcpu32_win_user::pmwin::{CreateStdWindow, SWP_MAXIMIZE, SWP_RESTORE};
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let batch: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let word: extern "C" fn(&Thread<'_>, u32, i16) -> u16 =
+        unsafe { core::mem::transmute(entry(29, b"WINQUERYWINDOWUSHORT")?) };
+    let data: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    const WS_MAXIMIZED: u32 = 0x0080_0000;
+    let sibling = unsafe { create(thread, &CreateStdWindow {
+        parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
+        title: core::ptr::null(), client_style: 0, module: 0, id: 76, client: core::ptr::null_mut(),
+    }) };
+    let maximize = WindowPos {
+        window: frame, flags: SWP_MAXIMIZE | SWP_MOVE | SWP_SIZE | SWP_NOADJUST,
+        x: 84, y: 90, width: 160, height: 120, ..WindowPos::default()
+    };
+    let invalid = WindowPos { window: sibling, flags: SWP_ZORDER | SWP_NOADJUST, behind: u32::MAX,
+        ..WindowPos::default() };
+    let mut before = WindowPos::default();
+    let mut after = WindowPos::default();
+    if sibling == 0 || query(thread, frame, Some(&mut before)) != 1
+        || unsafe { batch(thread, hab, [maximize, invalid].as_ptr(), 2) } != 0
+        || query(thread, frame, Some(&mut after)) != 1 || after != before
+        || data(thread, frame, -2) & WS_MAXIMIZED != 0 || word(thread, frame, 12) != 0
+    {
+        return Err(line!());
+    }
+    let Some(previous) = subclass(frame, Some(suppress_frame_state)) else { return Err(line!()); };
+    if set(thread, &maximize) != 1 || query(thread, frame, Some(&mut after)) != 1 || after != before
+        || subclass(frame, Some(previous)).is_none()
+        || set(thread, &maximize) != 1 || query(thread, frame, Some(&mut after)) != 1
+        || (after.x, after.y, after.width, after.height) != (-4, -4, HGC_WIDTH as i32 + 8, HGC_HEIGHT as i32 + 8)
+        || after.flags & SWP_MAXIMIZE == 0 || data(thread, frame, -2) & WS_MAXIMIZED == 0
+        || [12, 14, 16, 18].map(|index| word(thread, frame, index)) != [84, 90, 160, 120]
+    {
+        return Err(line!());
+    }
+    let restore = WindowPos { window: frame, flags: SWP_RESTORE | SWP_MOVE | SWP_NOADJUST,
+        x: 52, y: 70, ..WindowPos::default() };
+    let maximize_sibling = WindowPos { window: sibling, flags: SWP_MAXIMIZE | SWP_NOADJUST, ..WindowPos::default() };
+    if unsafe { batch(thread, hab, [restore, maximize_sibling].as_ptr(), 2) } != 1
+        || query(thread, frame, Some(&mut after)) != 1
+        || (after.x, after.y, after.width, after.height) != (52, 70, 160, 120)
+        || after.flags & SWP_RESTORE == 0 || data(thread, frame, -2) & WS_MAXIMIZED != 0
+        || query(thread, sibling, Some(&mut after)) != 1
+        || (after.x, after.y, after.width, after.height) != (0, 0, HGC_WIDTH as i32, HGC_HEIGHT as i32)
+        || data(thread, sibling, -2) & WS_MAXIMIZED == 0
+        || set(thread, &WindowPos { window: sibling, flags: SWP_RESTORE | SWP_NOADJUST, ..WindowPos::default() }) != 1
+        || query(thread, sibling, Some(&mut after)) != 1
+        || (after.x, after.y, after.width, after.height) != (0, 0, 0, 0)
+        || destroy(thread, sibling) != 1
+    {
         return Err(line!());
     }
     Ok(())

@@ -31,6 +31,7 @@ pub const WM_FLASHWINDOW: u32 = 0x0040;
 pub const WM_FORMATFRAME: u32 = 0x0041;
 pub const WM_UPDATEFRAME: u32 = 0x0042;
 pub const WM_FOCUSCHANGE: u32 = 0x0043;
+pub const WM_MINMAXFRAME: u32 = 0x0046;
 pub const WM_QUERYBORDERSIZE: u32 = 0x004d;
 pub const FC_NOSETFOCUS: u16 = 0x0001;
 pub const FC_NOLOSEFOCUS: u16 = 0x0002;
@@ -50,6 +51,7 @@ pub const SWP_SHOW: u32 = 8;
 pub const SWP_HIDE: u32 = 0x0010;
 pub const SWP_NOREDRAW: u32 = 0x0020;
 pub const SWP_NOADJUST: u32 = 0x0040;
+pub const SWP_MAXIMIZE: u32 = 0x0800;
 pub const SWP_RESTORE: u32 = 0x1000;
 
 pub type WindowProc = extern "C" fn(&mut Thread<'_>, u32, u32, usize, usize) -> usize;
