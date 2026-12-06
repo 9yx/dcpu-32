@@ -7,7 +7,11 @@ pub const HMQ_CURRENT: u32 = 1;
 pub const HK_SENDMSG: i32 = 0;
 pub const HK_INPUT: i32 = 1;
 pub const HK_MSGFILTER: i32 = 2;
+pub const HK_HELP: i32 = 5;
 pub const HK_DESTROYWINDOW: i32 = 16;
+pub const HLPM_FRAME: i32 = -1;
+pub const HLPM_WINDOW: i32 = -2;
+pub const HLPM_MENU: i32 = -3;
 pub const MSGF_DIALOGBOX: u32 = 1;
 pub const MSGF_MESSAGEBOX: u32 = 2;
 pub const MSGF_DDEPOSTMSG: u32 = 3;
@@ -19,6 +23,7 @@ pub type MessageFilterHook = MessageHook;
 pub type HookProcedure = unsafe extern "C" fn();
 pub type SendMessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut SendHookMessage, u32);
 pub type DestroyWindowHook = extern "C" fn(&mut Thread<'_>, u32, u32, u32);
+pub type HelpHook = extern "C" fn(&mut Thread<'_>, u32, i32, u32, u32, Option<&mut super::RectL>) -> u32;
 
 pub const PM_MODEL_2X: u32 = 1;
 
@@ -145,6 +150,25 @@ impl Thread<'_> {
             hook(self, self.anchor, window, 0);
             upper = serial - 1;
         }
+    }
+
+    pub fn install_help_hook(&mut self, hook: HelpHook) -> bool {
+        self.queue != 0 && self.help_hooks.install(hook)
+    }
+
+    pub fn release_help_hook(&mut self, hook: HelpHook) -> bool {
+        self.help_hooks.release(|registered| core::ptr::fn_addr_eq(registered, hook))
+    }
+
+    pub fn call_help_hooks(
+        &mut self, mode: i32, topic: u32, subtopic: u32, mut position: Option<&mut super::RectL>,
+    ) -> bool {
+        let mut upper = self.help_hooks.last;
+        while let Some((serial, hook)) = self.help_hooks.next(upper) {
+            if hook(self, self.anchor, mode, topic, subtopic, position.as_deref_mut()) != 0 { return true; }
+            upper = serial - 1;
+        }
+        false
     }
 }
 

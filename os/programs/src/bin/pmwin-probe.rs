@@ -986,6 +986,39 @@ type SendHookEntry = extern "C" fn(
 type DestroyHookEntry = extern "C" fn(
     &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::DestroyWindowHook>, u32,
 ) -> u32;
+type HelpHookEntry = extern "C" fn(
+    &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::HelpHook>, u32,
+) -> u32;
+
+static HELP_TRACE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn help_spare(_: &mut Thread<'_>, _: u32, _: i32, _: u32, _: u32, _: Option<&mut RectL>) -> u32 {
+    HELP_TRACE.fetch_or(0x80, Relaxed);
+    0
+}
+
+extern "C" fn help_capture(
+    thread: &mut Thread<'_>, anchor: u32, mode: i32, topic: u32, subtopic: u32, mut rect: Option<&mut RectL>,
+) -> u32 {
+    use dcpu32_win_user::pmwin::{HLPM_FRAME, HLPM_MENU, HLPM_WINDOW};
+    let bit = match (anchor == thread.anchor(), mode, topic, subtopic) {
+        (true, -4, 0x135, 0x26) if rect.as_deref() == Some(&RectL::new(15, 20, 45, 50)) => {
+            rect.as_mut().unwrap().right = 46;
+            0x10
+        }
+        (true, -4, 0x246, 0x37) if rect.is_none() => 0x20,
+        (true, _, _, _) if rect.is_some_and(|r| r.left < r.right && r.bottom < r.top) => match (mode, topic, subtopic) {
+            (HLPM_WINDOW, 0x23a, 7) => 1,
+            (HLPM_WINDOW, 0x23a, 8) => 2,
+            (HLPM_FRAME, _, u32::MAX) => 4,
+            (HLPM_MENU, _, 100) => 8,
+            _ => 0x80,
+        },
+        _ => 0x80,
+    };
+    HELP_TRACE.fetch_or(bit, Relaxed);
+    1
+}
 
 extern "C" fn check_destroy_hook_window(thread: &mut Thread<'_>, anchor: u32, hwnd: u32, reserved: u32) {
     if hwnd != REPARENT_DESTROY_TARGET.load(Relaxed) { return; }
@@ -1242,7 +1275,7 @@ fn check_message_box(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
     hab: u32,
 ) -> Result<(), u32> {
-    use dcpu32_win_user::pmwin::{MessageHook, HK_MSGFILTER, HMQ_CURRENT, MSGF_MESSAGEBOX};
+    use dcpu32_win_user::pmwin::{MessageHook, HK_HELP, HK_MSGFILTER, HMQ_CURRENT, MSGF_MESSAGEBOX, WM_COMMAND, WM_HELP};
 
     type Hook = extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<MessageHook>, u32) -> u32;
     type Find = extern "C" fn(&Thread<'_>, u32, u16) -> u32;
@@ -1257,13 +1290,13 @@ fn check_message_box(
         if msg.id != 0x4ab || code != MSGF_MESSAGEBOX { return 0; }
         let probe = unsafe { &mut *(msg.param1 as *mut Probe) };
         probe.window = (probe.find)(thread, HWND_DESKTOP, 0x23a);
-        let system = msg.param2 == 0x0f;
+        let system = matches!(msg.param2, 0x0f | 0x100);
         let default = if system { 1 } else { 7 };
         let button = (probe.find)(thread, probe.window, default);
         probe.observed = probe.window != 0 && button != 0 && (probe.enabled)(thread, probe.owner) == 0
             && (probe.focus)(thread, HWND_DESKTOP, 0) == button
             && (probe.sys_modal)(thread, HWND_DESKTOP, 0) == if system { probe.window } else { 0 };
-        if probe.observed && !system {
+        if probe.observed && msg.param2 == 0x1e {
             let mut damage = RectL::EMPTY;
             (probe.send)(thread, probe.window, WM_PAINT as u16, 0, 0);
             (probe.send)(thread, button, WM_PAINT as u16, 0, 0);
@@ -1272,9 +1305,12 @@ fn check_message_box(
         }
         probe.code = code;
         msg.window = probe.window;
-        msg.id = if probe.window == 0 { WM_QUIT } else { dcpu32_win_user::pmwin::WM_CHAR };
-        msg.param1 = 2;
-        msg.param2 <<= 16;
+        (msg.id, msg.param1, msg.param2) = match (probe.window, msg.param2) {
+            (0, _) => (WM_QUIT, 0, 0),
+            (_, 0x20) => (WM_HELP, 0, 3),
+            (_, 0x100) => (WM_COMMAND, 8, 1),
+            (_, key) => (dcpu32_win_user::pmwin::WM_CHAR, 2, key << 16),
+        };
         0
     }
 
@@ -1282,6 +1318,10 @@ fn check_message_box(
         unsafe { core::mem::transmute(entry(139, b"WINMESSAGEBOX")?) };
     let set: Hook = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
     let release: Hook = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let set_help: HelpHookEntry = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release_help: HelpHookEntry = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    let call_help: extern "C" fn(&mut Thread<'_>, i32, u32, u32, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(288, b"WINCALLHELPHOOK")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
     let show: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(13, b"WINSHOWWINDOW")?) };
@@ -1302,19 +1342,38 @@ fn check_message_box(
     if owner == 0 { return Err(line!()); }
     if show(thread, owner, 1) != 1 { return Err(line!()); }
     if set(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 { return Err(line!()); }
-    for (style, key, answer) in [(0x0114, 0x1e, 7), (0x5001, 0x0f, 2)] {
+    HELP_TRACE.store(0, Relaxed);
+    if set_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_spare), 0) != 1
+        || set_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_capture), 0) != 1
+    {
+        return Err(line!());
+    }
+    let mut bounds = RectL::new(15, 20, 45, 50);
+    if call_help(thread, -4, 0x135, 0x26, Some(&mut bounds)) != 1 || bounds.right != 46
+        || call_help(thread, -4, 0x246, 0x37, None) != 1 || HELP_TRACE.load(Relaxed) != 0x30
+    {
+        return Err(line!());
+    }
+    HELP_TRACE.store(0, Relaxed);
+    for (style, help, key, answer, trace) in [(0x2114, 0x20, 0x1e, 7, 1), (0x7001, 0x100, 0x0f, 2, 3)] {
         probe.observed = false;
-        if (api.post)(thread, 0, 0x4ab, core::ptr::from_mut(&mut probe) as usize as u32, key) != 1 {
+        let probe_pointer = core::ptr::from_mut(&mut probe) as usize as u32;
+        if (api.post)(thread, 0, 0x4ab, probe_pointer, help) != 1
+            || (api.post)(thread, 0, 0x4ab, probe_pointer, key) != 1
+        {
             return Err(line!());
         }
         let result = unsafe { msgbox(thread, HWND_DESKTOP, owner, c"Choose an option.\nSecond line.".as_ptr().cast(),
             core::ptr::null(), 0x23a, style) };
         if result != answer { return Err(line!()); }
-        if !probe.observed || probe.code != MSGF_MESSAGEBOX { return Err(line!()); }
+        if !probe.observed || probe.code != MSGF_MESSAGEBOX || HELP_TRACE.load(Relaxed) != trace { return Err(line!()); }
         if (probe.enabled)(thread, owner) != 1 || (probe.sys_modal)(thread, HWND_DESKTOP, 0) != 0
             || (probe.find)(thread, HWND_DESKTOP, 0x23a) != 0 { return Err(line!()); }
     }
-    if release(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 || destroy(thread, owner) != 1 {
+    if release_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_capture), 0) != 1
+        || release_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_spare), 0) != 1
+        || release(thread, hab, HMQ_CURRENT, HK_MSGFILTER, Some(filter), 0) != 1 || destroy(thread, owner) != 1
+    {
         return Err(line!());
     }
     Ok(())
@@ -2351,8 +2410,8 @@ fn check_menu_tracking(
     hab: u32, frame: u32, menu: u32, popup: u32,
 ) -> Result<(), u32> {
     use dcpu32_win_user::pmwin::{
-        MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEMATTR, MM_STARTMENUMODE, OBJECT_WINDOW, WM_CHAR,
-        WM_COMMAND, WM_INITMENU, WM_MENUSELECT,
+        HK_HELP, HMQ_CURRENT, MM_QUERYSELITEMID, MM_SELECTITEM, MM_SETITEMATTR, MM_STARTMENUMODE, OBJECT_WINDOW, WM_CHAR,
+        WM_COMMAND, WM_HELP, WM_INITMENU, WM_MENUSELECT,
     };
 
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
@@ -2377,6 +2436,8 @@ fn check_menu_tracking(
         unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
     let map: unsafe extern "C" fn(&Thread<'_>, u32, u32, *mut Point, i32) -> u32 =
         unsafe { core::mem::transmute(entry(36, b"WINMAPWINDOWPOINTS")?) };
+    let set_help: HelpHookEntry = unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) };
+    let release_help: HelpHookEntry = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
 
     static FRAME_PROC: AtomicUsize = AtomicUsize::new(0);
     static ALLOW: AtomicU32 = AtomicU32::new(0);
@@ -2408,8 +2469,11 @@ fn check_menu_tracking(
     POPUP.store(popup, Relaxed);
     INIT_POPUP.store(0, Relaxed);
     SEND.store(send as usize, Relaxed);
+    HELP_TRACE.store(0, Relaxed);
     let mut msg = Message::default();
     if focus(thread, HWND_DESKTOP, frame) != 1
+        || set_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_capture), 0) != 1
+        || send(thread, frame, WM_HELP as u16, 0, 3) != 1 || HELP_TRACE.load(Relaxed) != 4
         || send(thread, popup, MM_SETITEMATTR as u16, 100, 0xc000) != 1
         || post(thread, menu, MM_STARTMENUMODE as u16, 0, 0) != 1
         || peek(thread, hab, Some(&mut msg), menu, MM_STARTMENUMODE as u16, MM_STARTMENUMODE as u16, PM_REMOVE) != 1
@@ -2429,6 +2493,14 @@ fn check_menu_tracking(
         || send(thread, popup, MM_QUERYSELITEMID as u16, 0, 0) != 100
         || send(thread, menu, WM_CHAR as u16, 2, 0x08_0000) != 1
         || PROPOSED.load(Relaxed) != 100 || command(thread, &mut msg) != 0 || visible(thread, popup) != 1
+    {
+        return Err(line!());
+    }
+    peek(thread, hab, Some(&mut msg), menu, WM_CHAR as u16, WM_CHAR as u16, PM_REMOVE);
+    write_all(1, b"native PMWIN menu help key\n").map_err(|_| line!())?;
+    if get(thread, hab, Some(&mut msg), menu, WM_CHAR as u16, WM_CHAR as u16) != 1
+        || msg.id != WM_HELP || dispatch(thread, hab, Some(&msg)) != 1 || HELP_TRACE.load(Relaxed) != 12
+        || release_help(thread, hab, HMQ_CURRENT, HK_HELP, Some(help_capture), 0) != 1
     {
         return Err(line!());
     }

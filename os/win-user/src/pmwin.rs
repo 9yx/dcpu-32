@@ -219,6 +219,7 @@ pub struct Thread<'a> {
     input_hooks: hooks::HookChain<MessageHook>,
     send_hooks: hooks::HookChain<SendMessageHook>,
     destroy_window_hooks: hooks::HookChain<DestroyWindowHook>,
+    help_hooks: hooks::HookChain<HelpHook>,
     message_filters: hooks::HookChain<MessageHook>,
     capacity: usize,
     len: usize,
@@ -239,6 +240,7 @@ impl<'a> Thread<'a> {
             input_hooks: hooks::HookChain::default(),
             send_hooks: hooks::HookChain::default(),
             destroy_window_hooks: hooks::HookChain::default(),
+            help_hooks: hooks::HookChain::default(),
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
@@ -379,6 +381,7 @@ impl<'a> Thread<'a> {
         self.input_hooks.clear();
         self.send_hooks.clear();
         self.destroy_window_hooks.clear();
+        self.help_hooks.clear();
         self.message_filters.clear();
         self.len = 0;
         self.windows = window::Windows::new();
@@ -640,4 +643,5 @@ pub struct QueueApi {
     pub release_hook: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, i32, Option<HookProcedure>, u32) -> u32,
     pub call_msg_filter: extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32) -> u32,
     pub message_box: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, *const u8, *const u8, u32, u32) -> u32,
+    pub call_help_hook: extern "C" fn(&mut Thread<'_>, i32, u32, u32, Option<&mut RectL>) -> u32,
 }

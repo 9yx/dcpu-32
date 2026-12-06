@@ -22,6 +22,7 @@ pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
+pub(super) mod help;
 pub(super) mod message_box;
 pub(super) mod menu;
 pub(super) mod track;
@@ -1721,6 +1722,7 @@ pub(super) extern "C" fn def_window_proc(
 ) -> usize {
     match id {
         dcpu32_win_user::pmwin::WM_MENUSELECT => return 1,
+        dcpu32_win_user::pmwin::WM_HELP => return help::default_window(thread, hwnd, first, second),
         dcpu32_win_user::pmwin::WM_CHAR if menu::tracking::activate_for_child(thread, hwnd, first, second) => return 1,
         WM_FOCUSCHANGE => {
             let parent = session_window(query_window(thread, hwnd, QW_PARENT, 0));

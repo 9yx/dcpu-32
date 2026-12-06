@@ -1,6 +1,7 @@
 use dcpu32_user::allocator::Buffer;
 use dcpu32_win_user::pmwin::{
-    AccelTable, Message, Thread, HWND_DESKTOP, WM_QUERYACCELTABLE, WM_SETACCELTABLE, WM_TRANSLATEACCEL,
+    AccelTable, Message, Thread, HWND_DESKTOP, WM_CHAR, WM_HELP,
+    WM_QUERYACCELTABLE, WM_SETACCELTABLE, WM_TRANSLATEACCEL,
 };
 
 use super::{queue_descriptor, read_resource_module, WINDOWS};
@@ -73,7 +74,13 @@ pub(in crate::pmwin_abi) fn translate_input(thread: &mut Thread<'_>, message: &m
     let active = super::query_active_window(thread, HWND_DESKTOP, 0);
     let destination = if thread.window_proc(active).is_some() { active } else { target };
     if destination != target && translate_at_window(thread, destination, message) { return; }
-    translate_message(thread.queue_accelerator(), destination, message);
+    if translate_message(thread.queue_accelerator(), destination, message) { return; }
+    // The default system accelerator handles unmodified F1 after application tables.
+    if message.id == WM_CHAR && message.param1 & 0x7a == 2 && message.param2 >> 16 == 0x20 {
+        message.id = WM_HELP;
+        message.param1 = 0;
+        message.param2 = 3;
+    }
 }
 
 fn translate_at_window(thread: &mut Thread<'_>, window: u32, message: &mut Message) -> bool {

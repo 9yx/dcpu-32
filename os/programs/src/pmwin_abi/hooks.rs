@@ -1,5 +1,5 @@
-use dcpu32_win_user::pmwin::{DestroyWindowHook, HookProcedure, Message, MessageHook, MessageHookKind,
-    SendMessageHook, Thread, HK_DESTROYWINDOW, HK_INPUT, HK_MSGFILTER, HK_SENDMSG, HMQ_CURRENT};
+use dcpu32_win_user::pmwin::{DestroyWindowHook, HelpHook, HookProcedure, Message, MessageHook, MessageHookKind,
+    SendMessageHook, Thread, HK_DESTROYWINDOW, HK_HELP, HK_INPUT, HK_MSGFILTER, HK_SENDMSG, HMQ_CURRENT};
 
 use super::owner;
 
@@ -7,6 +7,7 @@ enum LocalHook {
     Message(MessageHookKind, MessageHook),
     Send(SendMessageHook),
     DestroyWindow(DestroyWindowHook),
+    Help(HelpHook),
 }
 
 // The exported hook entry points require a callback with the signature
@@ -34,6 +35,7 @@ unsafe fn local_hook(
         (HK_DESTROYWINDOW, Some(procedure), 0) => {
             Some(LocalHook::DestroyWindow(unsafe { core::mem::transmute(procedure) }))
         }
+        (HK_HELP, Some(procedure), 0) => Some(LocalHook::Help(unsafe { core::mem::transmute(procedure) })),
         _ => {
             thread.record_error(0x0008_1019, &[c"The hook requires an application message hook procedure."]);
             None
@@ -49,6 +51,7 @@ pub(super) unsafe extern "C" fn set_hook(
         Some(LocalHook::Message(kind, procedure)) => thread.install_message_hook(kind, procedure),
         Some(LocalHook::Send(procedure)) => thread.install_send_hook(procedure),
         Some(LocalHook::DestroyWindow(procedure)) => thread.install_destroy_window_hook(procedure),
+        Some(LocalHook::Help(procedure)) => thread.install_help_hook(procedure),
         None => false,
     })
 }
@@ -61,6 +64,7 @@ pub(super) unsafe extern "C" fn release_hook(
         Some(LocalHook::Message(kind, procedure)) => thread.release_message_hook(kind, procedure),
         Some(LocalHook::Send(procedure)) => thread.release_send_hook(procedure),
         Some(LocalHook::DestroyWindow(procedure)) => thread.release_destroy_window_hook(procedure),
+        Some(LocalHook::Help(procedure)) => thread.release_help_hook(procedure),
         None => false,
     })
 }

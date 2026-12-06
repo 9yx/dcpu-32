@@ -1,6 +1,6 @@
 use dcpu32_win_user::{
     pmwin::{
-        MenuItemInfo, RectL, Thread, WindowPos, FID_SYSMENU, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, QW_OWNER, QW_PARENT,
+        MenuItemInfo, RectL, Thread, WindowPos, FID_SYSMENU, HLPM_MENU, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, QW_OWNER, QW_PARENT,
         SWP_MOVE, SWP_NOADJUST, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WINDOW_CAPACITY, WM_COMMAND,
         WM_HELP, WM_INITMENU, WM_MENUEND, WM_MENUSELECT, WM_SYSCOMMAND,
     },
@@ -361,6 +361,7 @@ pub(super) fn key(thread: &mut Thread<'_>, hwnd: u32, flags: usize, key: usize) 
     if flags & KC_KEYUP != 0 { return 1; }
     let menu = current(root);
     let key_id = (key >> 16) as u16;
+    if key_id == 0x20 { return help(thread, menu); }
     if let Some(index) = find_mnemonic(menu, key as u8) {
         return choose(thread, root, menu, index, true, false);
     }
@@ -389,6 +390,21 @@ pub(super) fn key(thread: &mut Thread<'_>, hwnd: u32, flags: usize, key: usize) 
         }
     }
     1
+}
+
+pub(super) fn help(thread: &mut Thread<'_>, hwnd: u32) -> usize {
+    let menu = active_root(hwnd).map_or(hwnd, current);
+    let topic = u32::from(query_window_ushort(thread, menu, QWS_ID));
+    let mut bounds = RectL::EMPTY;
+    if query_window_rect(thread, menu, Some(&mut bounds)) == 0 { return 0; }
+    let bar = paint::actionbar(thread, menu);
+    let height = paint::row_height();
+    let (subtopic, area) = WINDOWS.with_table(|table| {
+        let items = items(table, menu)?;
+        let (item, rect) = paint::layout(items, bounds, bar, height).nth(selected(items)?)?;
+        Some((u32::from(item.info.id), rect))
+    }).flatten().unwrap_or((u32::MAX, bounds));
+    usize::from(super::super::help::call(thread, HLPM_MENU, topic, subtopic, menu, Some(area)))
 }
 
 fn hit(thread: &Thread<'_>, root: u32, source: u32, first: usize) -> Option<(u32, usize)> {

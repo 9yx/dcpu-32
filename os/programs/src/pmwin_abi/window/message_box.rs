@@ -4,7 +4,7 @@ use dcpu32_user::{allocator::Buffer, ninep::{HGC_HEIGHT, HGC_WIDTH}};
 use dcpu32_win_user::{pmwin::{
     ClassInfo, CreateWindow, FrameCreateData, Paint, RectL, Thread, TrackInfo, WindowPos, DID_ERROR,
     DP_NORMAL, DT_CENTER, DT_MNEMONIC, DT_VCENTER, DT_WORDBREAK, FID_SYSMENU, HWND_DESKTOP, HWND_TOP,
-    QW_OWNER, QW_PARENT, SWP_MOVE, TF_ALLINBOUNDARY, TF_MOVE, WM_CHAR, WM_COMMAND, WM_HELP, WM_PAINT,
+    HLPM_WINDOW, QW_OWNER, QW_PARENT, SWP_MOVE, TF_ALLINBOUNDARY, TF_MOVE, WM_CHAR, WM_COMMAND, WM_HELP, WM_PAINT,
     WM_SYSCOMMAND,
 }, Point};
 
@@ -185,7 +185,7 @@ extern "C" fn box_proc(thread: &mut Thread<'_>, hwnd: u32, msg: u32, first: usiz
     match msg {
         WM_PAINT => paint_box(thread, hwnd),
         WM_COMMAND => choose(thread, hwnd, first as u16),
-        WM_HELP => choose(thread, hwnd, MBID_HELP),
+        WM_HELP => request_context_help(thread, hwnd),
         WM_CLOSE => close_box(thread, hwnd),
         WM_SYSCOMMAND if first as u16 == SC_CLOSE => close_box(thread, hwnd),
         WM_SYSCOMMAND if first as u16 == SC_MOVE => {
@@ -209,17 +209,36 @@ fn close_box(thread: &mut Thread<'_>, hwnd: u32) -> usize {
 
 fn choose(thread: &mut Thread<'_>, hwnd: u32, id: u16) -> usize {
     if id == 0 { return 0; }
-    let Some(help_id) = with_dialog(hwnd, |state| {
+    let Some((help_id, control)) = with_dialog(hwnd, |state| {
         let box_ = state.message_box.as_ref()?;
-        box_.buttons.iter().any(|&(button, _)| button == id).then_some(box_.help_id)
+        let (_, control) = box_.buttons.iter().find(|&&(button, _)| button == id)?;
+        Some((box_.help_id, *control))
     }).flatten() else { return 0; };
     if id == MBID_HELP {
-        let owner = super::query_window(thread, hwnd, QW_OWNER, 0);
-        super::super::send_window(thread, owner, WM_HELP as u16, help_id as usize, 0);
-        1
+        request_help(thread, hwnd, help_id, id, control)
     } else {
         dialog::dismiss(thread, hwnd, id) as usize
     }
+}
+
+fn request_context_help(thread: &mut Thread<'_>, hwnd: u32) -> usize {
+    let focus = super::query_focus(thread, HWND_DESKTOP, 0);
+    let Some((topic, id, control)) = with_dialog(hwnd, |state| {
+        let box_ = state.message_box.as_ref()?;
+        let &(_, help) = box_.buttons.iter().find(|&&(id, _)| id == MBID_HELP)?;
+        let (id, control) = box_.buttons.iter().copied().find(|&(_, window)| window != 0 && window == focus)
+            .unwrap_or((MBID_HELP, help));
+        Some((box_.help_id, id, control))
+    }).flatten() else { return 0; };
+    request_help(thread, hwnd, topic, id, control)
+}
+
+fn request_help(thread: &mut Thread<'_>, hwnd: u32, topic: u32, id: u16, control: u32) -> usize {
+    if !super::help::call(thread, HLPM_WINDOW, topic, u32::from(id), control, None) {
+        let owner = super::query_window(thread, hwnd, QW_OWNER, 0);
+        super::super::send_window(thread, owner, WM_HELP as u16, topic as usize, 0);
+    }
+    1
 }
 
 fn handle_key(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
@@ -234,7 +253,7 @@ fn handle_key(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -
     match key {
         0x08 | 0x1e => choose(thread, hwnd, buttons[index].0),
         0x0f => choose(thread, hwnd, MBID_CANCEL),
-        0x20 => choose(thread, hwnd, MBID_HELP),
+        0x20 => request_context_help(thread, hwnd),
         0x06 | 0x07 | 0x15 | 0x17 => {
             let step = if matches!(key, 0x07 | 0x15) { len - 1 } else { 1 };
             super::set_focus(thread, HWND_DESKTOP, buttons[(index + step) % len].1) as usize

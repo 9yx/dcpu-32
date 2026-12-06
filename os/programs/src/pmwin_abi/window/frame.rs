@@ -72,6 +72,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             if client == 0 { return 0; }
             super::super::send_window(thread, client, message as u16, first, second)
         }
+        dcpu32_win_user::pmwin::WM_HELP => super::help::frame(thread, hwnd, first, second),
         dcpu32_win_user::pmwin::WM_INITMENU | dcpu32_win_user::pmwin::WM_MENUSELECT |
         dcpu32_win_user::pmwin::WM_MENUEND | dcpu32_win_user::pmwin::WM_DRAWITEM |
         dcpu32_win_user::pmwin::WM_MEASUREITEM => {

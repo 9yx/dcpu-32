@@ -1367,3 +1367,11 @@ pub unsafe extern "C" fn WINMESSAGEBOX(
 ) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.message_box)(thread, parent, owner, text, caption, id, style) }
 }
+
+#[link_section = ".text.os2.288"]
+#[no_mangle]
+pub extern "C" fn WINCALLHELPHOOK(
+    thread: &mut Thread<'_>, mode: i32, topic: u32, subtopic: u32, position: Option<&mut RectL>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.call_help_hook)(thread, mode, topic, subtopic, position) }
+}
