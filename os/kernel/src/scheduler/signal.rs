@@ -866,8 +866,7 @@ impl Kernel {
             }
             result = Ok(());
             if number != 0 && task.alive() {
-                let recipient = self.process_signal_recipient(slot, signal_bit(number).expect("validated signal"));
-                self.queue_signal_scoped(recipient, number, origin, true).expect("validated signal");
+                self.queue_process_signal(slot, number, 0, origin).expect("validated signal");
             }
         }
         if self.deferred_interrupts != 0 {
@@ -1037,16 +1036,24 @@ impl Kernel {
         if bit == 0 {
             return Ok(());
         }
-        let recipient = self.process_signal_recipient(leader, bit);
+        let recipient = self.process_signal_recipient(leader, bit, 0);
         self.queue_signal_from(recipient, operation as i32, origin)
     }
 
-    fn process_signal_recipient(&self, leader: usize, bit: u32) -> usize {
+    pub(super) fn queue_process_signal(
+        &mut self, leader: usize, number: i32, excluded_waiters: u32, origin: SignalOrigin,
+    ) -> Result<(), u32> {
+        let bit = signal_bit(number).ok_or(EINVAL)?;
+        let recipient = self.process_signal_recipient(leader, bit, excluded_waiters);
+        self.queue_signal_scoped(recipient, number, origin, true)
+    }
+
+    fn process_signal_recipient(&self, leader: usize, bit: u32, excluded_waiters: u32) -> usize {
         let pid = self.tasks[leader].process_id;
-        self.tasks[..self.slot_end].iter().position(|task| {
-            task.process_id == pid && task.thread_alive()
+        self.tasks[..self.slot_end].iter().enumerate().find(|&(slot, task)| {
+            excluded_waiters & (1 << slot) == 0 && task.process_id == pid && task.thread_alive()
                 && matches!(task.state, State::WaitingSignal(SignalWait::Accept { set, .. }) if set & bit != 0)
-        }).or_else(|| {
+        }).map(|(slot, _)| slot).or_else(|| {
             self.tasks[..self.slot_end].iter().position(|task| {
                 task.process_id == pid && task.thread_alive() && task.signals.mask & bit == 0
             })

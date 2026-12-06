@@ -107,8 +107,9 @@ impl Kernel {
                 if let State::WaitingSignal(SignalWait::Accept { set, info }) = self.tasks[slot].state {
                     // An alarm due no later than the wait must be seen even
                     // when one clock sample crosses both deadlines.
-                    if self.alarming & (1 << slot) != 0 && self.alarm_time[slot] <= before {
-                        self.fire_alarm(slot);
+                    let leader = self.tasks[slot].leader_slot();
+                    if self.alarming & (1 << leader) != 0 && self.alarm_time[leader] <= before {
+                        self.fire_alarm(leader, sleep);
                     }
                     let past_deadline = elapsed.saturating_sub(before);
                     self.expire_timers(
@@ -131,7 +132,7 @@ impl Kernel {
             alarms &= alarms - 1;
             self.alarm_time[slot] = self.alarm_time[slot].saturating_sub(elapsed);
             if self.alarm_time[slot] == 0 {
-                self.fire_alarm(slot);
+                self.fire_alarm(slot, 0);
             }
         }
         if self.event_delay() == Some(0) {
@@ -146,9 +147,20 @@ impl Kernel {
         }
     }
 
-    fn fire_alarm(&mut self, slot: usize) {
-        self.alarming &= !(1 << slot);
-        self.queue_signal(slot, SIGALRM).expect("valid alarm signal");
+    fn fire_alarm(&mut self, leader: usize, mut unsampled_waits: u32) {
+        self.alarming &= !(1 << leader);
+        // A waiter may still be in the sleep table even though its timeout
+        // precedes the alarm. This scan uses the waits' pre-sample durations.
+        let mut expired_before_alarm = 0;
+        while unsampled_waits != 0 {
+            let slot = unsampled_waits.trailing_zeros() as usize;
+            unsampled_waits &= unsampled_waits - 1;
+            if self.sleep_time[slot] < self.alarm_time[leader] {
+                expired_before_alarm |= 1 << slot;
+            }
+        }
+        self.queue_process_signal(leader, SIGALRM, expired_before_alarm, super::signal::SignalOrigin::KERNEL)
+            .expect("valid alarm signal");
         if self.deferred_interrupts != 0 {
             self.wake_posix_receiver();
         }
@@ -237,17 +249,18 @@ impl Kernel {
     }
 
     pub(super) fn set_alarm(&mut self, slot: usize, seconds: u32) {
-        let bit = 1 << slot;
+        let leader = self.tasks[slot].leader_slot();
+        let bit = 1 << leader;
         let previous = if self.alarming & bit == 0 {
             0
         } else {
-            self.alarm_time[slot].div_ceil(MICROS_PER_SECOND) as u32
+            self.alarm_time[leader].div_ceil(MICROS_PER_SECOND) as u32
         };
         if seconds == 0 {
             self.alarming &= !bit;
         } else {
             self.alarming |= bit;
-            self.alarm_time[slot] = u64::from(seconds) * MICROS_PER_SECOND;
+            self.alarm_time[leader] = u64::from(seconds) * MICROS_PER_SECOND;
         }
         self.tasks[slot].frame.complete(0, 0, [previous, 0, 0, 0]);
     }
@@ -305,6 +318,35 @@ impl Kernel {
 mod tests {
     use super::*;
     use dcpu32_os_abi::signal::{signal_bit, SIG_BLOCK, SIGMASK, SI_KERNEL};
+
+    #[test]
+    fn workers_share_one_alarm_and_receivers_are_selected_at_its_deadline() {
+        let set = signal_bit(SIGALRM).unwrap();
+        let mut kernel = Kernel::new();
+        kernel.start(&[
+            [0x2000, 0x400000, 0xa000], [0x3000, 0x400000, 0xb000],
+            [0x2000, 0x400000, 0xc000], [0x2000, 0x400000, 0xd000],
+        ], 0);
+        let (leader, later, earlier) = (0, 2, 3);
+        for slot in [leader, later, earlier] {
+            kernel.tasks[slot].process_id = kernel.tasks[leader].pid;
+            kernel.current = slot;
+            kernel.signal_call(SIGMASK, SIG_BLOCK, [set, 1, 0, 0]);
+        }
+        kernel.set_alarm(later, 2);
+        kernel.set_alarm(earlier, 1);
+        assert_eq!(kernel.tasks[earlier].frame.payload()[0], 2);
+        assert_eq!(kernel.alarming, 1 << leader);
+
+        // Visit the later deadline first when one sample crosses both waits.
+        kernel.wait_for_pending_signal(later, set, true, Ok(Some(1_000_001)));
+        kernel.wait_for_pending_signal(earlier, set, true, Ok(Some(999_999)));
+        kernel.sample_clock(1_000_010);
+        assert_eq!(kernel.tasks[later].frame.payload(), [SIGALRM as u32, SI_KERNEL as u32, 0, 0]);
+        assert_eq!(kernel.tasks[earlier].frame.payload()[0], EAGAIN);
+        assert_eq!(kernel.alarming, 0);
+        assert_eq!(kernel.sleeping, 0);
+    }
 
     #[test]
     fn one_clock_sample_resolves_signal_and_timeout_in_deadline_order() {
