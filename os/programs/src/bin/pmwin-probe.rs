@@ -999,6 +999,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     let mut thread = Thread::new(&mut buffer);
     let (hab, hmq, local) = test.create_object(&mut thread);
     if local == 0 || send(&mut thread, local, 0x483, 5, 6) != 11 { return Err(line!()); }
+    check_frame_class(&entry, test, &mut thread, hab)?;
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1077,6 +1078,50 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_window_state(entry, test, &mut thread, hab)?;
     if destroy(&mut thread, hmq) != 1 || dcpu32_user::close(input).is_err() || dcpu32_user::close(report).is_err() {
         return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_frame_class(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{ClassInfo, WC_FRAME};
+    let query: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<&mut ClassInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(5, b"WINQUERYCLASSINFO")?) };
+    let class_name: unsafe extern "C" fn(&Thread<'_>, u32, i16, *mut u8) -> u32 =
+        unsafe { core::mem::transmute(entry(4, b"WINQUERYCLASSNAME")?) };
+    let calc: extern "C" fn(&mut Thread<'_>, u32, Option<&mut RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(143, b"WINCALCFRAMERECT")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let inputs = [
+        (WC_FRAME as usize as *const u8, 0, RectL::new(16, 24, 88, 101), RectL::new(4, 16, 92, 139)),
+        (c"#1".as_ptr().cast(), 0x110, RectL::new(15, 25, 85, 100), RectL::new(5, 15, 95, 140)),
+    ];
+    for (class, style, client, outer) in inputs {
+        let mut info = ClassInfo::default();
+        if unsafe { query(thread, hab, class, Some(&mut info)) } != 1
+            || info.proc.is_none() || info.style != 0x1200_0038 || info.window_data != 74
+        {
+            return Err(line!());
+        }
+        let hwnd = unsafe { (api.create_window)(thread, &CreateWindow {
+            presentation: core::ptr::null(), control: core::ptr::null(), id: 21, behind: HWND_TOP,
+            owner: 0, height: 100, width: 100, y: 8, x: 8, style, text: c"Frame".as_ptr().cast(),
+            class, parent: HWND_DESKTOP,
+        }) };
+        let mut name = [0; 3];
+        let mut rect = RectL::new(10, 20, 90, 120);
+        if hwnd == 0 || unsafe { class_name(thread, hwnd, 3, name.as_mut_ptr()) } != 2 || &name != b"#1\0"
+            || calc(thread, hwnd, Some(&mut rect), 1) != 1 || rect != client
+        {
+            return Err(line!());
+        }
+        rect = RectL::new(10, 20, 90, 120);
+        if calc(thread, hwnd, Some(&mut rect), 0) != 1 || rect != outer || destroy(thread, hwnd) != 1 {
+            return Err(line!());
+        }
     }
     Ok(())
 }

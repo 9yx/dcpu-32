@@ -40,6 +40,8 @@ WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。
 
+内置类 WC_FRAME 接受类常量和名称 "#1"。其矩形计算使用系统设置中的边框、标题栏和对齐尺寸。使用 FRAMECDATA 创建窗口、创建框架控件及其布局仍待实现。
+
 WinMultWindowFromIDs 为每个 ID 返回最底层的窗口，并统计所有匹配的直接子窗口，包括重复项。WinRegisterClass 允许指定每个窗口数据的大小。图形服务存储它直到 HWND 被销毁，并检查 USHORT、ULONG 和 WinSetWindowBits 掩码的字节偏移边界。QWS_ID 更改搜索树中的 ID。QWL_STYLE 与窗口可见性相关。QWL_HMQ 可读。通过 QWL_HMQ 重新分配队列仍未确定。
 
 移动、缩小、隐藏或销毁子窗口会使父窗口的暴露部分无效。在不调整大小的情况下移动时，子窗口先前被裁剪的部分如果落在可见区域内，也会变为无效。SWP_NOREDRAW 抑制由位置和可见性变化引起的无效化。

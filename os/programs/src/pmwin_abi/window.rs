@@ -15,6 +15,8 @@ use dcpu32_win_user::Point;
 
 use super::{owner, queue_record, queue_reply, read, wire, write_record};
 
+mod frame;
+
 const CLASS_NAME_LIMIT: usize = wire::CLASS_NAME_BYTES - 1;
 const CLASS_LIMIT: usize = 32;
 const CLASS_WINDOW_STYLES: u32 = 0x2000_0000 | 0x1000_0000 | 0x0800_0000 | 0x0400_0000 | 0x0200_0000;
@@ -89,6 +91,9 @@ impl WindowRegistry {
 }
 
 unsafe fn class_name<'a>(name: *const u8) -> Option<&'a [u8]> {
+    if name as usize == dcpu32_win_user::pmwin::WC_FRAME as usize {
+        return Some(frame::CLASS_NAME);
+    }
     if name.is_null() || (0xffff_0000..=u32::MAX as usize).contains(&(name as usize)) {
         return None;
     }
@@ -688,6 +693,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
+    if name == frame::CLASS_NAME { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -709,12 +715,17 @@ fn private_class(name: &[u8]) -> Option<ClassInfo> {
     }).flatten()
 }
 
+fn window_class(name: &[u8]) -> Option<ClassInfo> {
+    if name == frame::CLASS_NAME { return Some(frame::CLASS); }
+    private_class(name)
+}
+
 pub(super) unsafe extern "C" fn query_class_info(
     thread: &Thread<'_>, anchor: u32, name: *const u8, output: Option<&mut ClassInfo>,
 ) -> u32 {
     if !thread.valid_anchor(anchor) { return 0; }
     let (Some(name), Some(output)) = (unsafe { class_name(name) }, output) else { return 0; };
-    let Some(info) = private_class(name) else { return 0; };
+    let Some(info) = window_class(name) else { return 0; };
     *output = info;
     1
 }
@@ -1041,7 +1052,7 @@ pub(super) unsafe extern "C" fn create_window(thread: &mut Thread<'_>, create: &
     }
     let Some((_, queue)) = queue_descriptor(thread) else { return 0; };
     let Some(name) = (unsafe { class_name(create.class) }) else { return 0; };
-    let Some(class) = private_class(name) else { return 0; };
+    let Some(class) = window_class(name) else { return 0; };
     let Some(proc) = class.proc else { return 0; };
 
     let parent = match create.parent {
@@ -1799,6 +1810,7 @@ pub(super) extern "C" fn destroy_window(thread: &mut Thread<'_>, hwnd: u32) -> u
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {
     if !thread.valid_anchor(anchor) || queue_descriptor(thread).is_none() { return 0; }
     let Some(message) = message else { return 0; };
+    if message.id == dcpu32_win_user::pmwin::WM_CALCFRAMERECT { return 0; }
     let Some(proc) = thread.window_proc(message.window) else { return 0; };
     proc(thread, message.window, message.id, message.param1 as usize, message.param2 as usize)
 }

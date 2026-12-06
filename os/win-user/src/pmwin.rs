@@ -4,6 +4,8 @@ use crate::Point;
 
 mod rect;
 pub use rect::RectL;
+mod frame;
+pub use frame::{FrameInsets, FS_BORDER, FS_DLGBORDER, FS_NOBYTEALIGN, WC_FRAME};
 mod window;
 pub use window::*;
 mod paint;
