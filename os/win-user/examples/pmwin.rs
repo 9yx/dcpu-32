@@ -23,6 +23,8 @@ mod engine_dc;
 mod keyboard;
 #[path = "pmwin/heap.rs"]
 mod heap;
+#[path = "pmwin/thread_support.rs"]
+mod thread_support;
 
 unsafe extern "C" {
     static DCPU32_PMWIN_QUEUE: QueueApi;

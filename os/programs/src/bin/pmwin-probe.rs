@@ -791,6 +791,7 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     check_character_tables(&entry)?;
     check_key_translation(&entry)?;
     check_local_heap(&entry)?;
+    check_fsr_semaphores(&entry)?;
     check_queue_info(&entry, &thread, queue, dcpu32_user::pthread::thread_self())?;
     check_logical_key_table(&entry, &thread)?;
     expect!(query_version(anchor) == 0x0000_0a0a);
@@ -5015,6 +5016,94 @@ fn check_detailed_error(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+type FsrCall = unsafe extern "C" fn(*const dcpu32_win_user::pmwin::FsrSemaphoreHandle) -> u32;
+type FsrCheck = unsafe extern "C" fn(*const dcpu32_win_user::pmwin::FsrSemaphoreHandle) -> u64;
+
+struct FsrProbe {
+    enter: FsrCall,
+    leave: FsrCall,
+    exit: FsrCall,
+    check: FsrCheck,
+    owner: u64,
+    get_register: extern "C" fn(u16) -> u32,
+    set_register: extern "C" fn(u16, u32) -> u32,
+    register: u16,
+    nonblocking: dcpu32_programs::FsrSemaphore,
+    blocking: dcpu32_programs::FsrSemaphore,
+    waiting: AtomicUsize,
+}
+
+unsafe extern "C" fn fsr_probe_worker(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let probe = unsafe { &*argument.cast::<FsrProbe>() };
+    let nonblocking = probe.nonblocking.as_handle();
+    let blocking = probe.blocking.as_handle();
+    let transferred = unsafe {
+        (probe.check)(nonblocking) == probe.owner && (probe.enter)(nonblocking) == 121
+            && (probe.leave)(nonblocking) == dcpu32_user::EPERM
+            && (probe.exit)(nonblocking) == 0 && (probe.check)(nonblocking) == u64::MAX
+    };
+    probe.waiting.store(1, core::sync::atomic::Ordering::Release);
+    let isolated = (probe.get_register)(probe.register) == 0
+        && (probe.set_register)(probe.register, 0x11ac_41de) == 0
+        && (probe.get_register)(probe.register) == 0x11ac_41de;
+    let waited = unsafe {
+        (probe.enter)(blocking) == 0 && (probe.check)(blocking) == 0
+            && (probe.leave)(blocking) == 0
+    };
+    probe.waiting.store(2, core::sync::atomic::Ordering::Release);
+    core::ptr::without_provenance_mut(usize::from(!transferred || !isolated || !waited))
+}
+
+#[inline(never)]
+fn check_fsr_semaphores(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use core::sync::atomic::Ordering::Acquire;
+    let allocate_registers: extern "C" fn(u16) -> u16 =
+        unsafe { core::mem::transmute(entry(255, b"AABALLOCREG")?) };
+    let register = allocate_registers(2);
+    if register == 0 || allocate_registers(3) != register + 2 { return Err(line!()); }
+    let mut probe = FsrProbe {
+        enter: unsafe { core::mem::transmute(entry(251, b"FSRSEMENTER")?) },
+        leave: unsafe { core::mem::transmute(entry(252, b"FSRSEMLEAVE")?) },
+        exit: unsafe { core::mem::transmute(entry(253, b"FSRSEMEXIT")?) },
+        check: unsafe { core::mem::transmute(entry(254, b"FSRSEMCHECK")?) },
+        get_register: unsafe { core::mem::transmute(entry(256, b"AABGETREG")?) },
+        set_register: unsafe { core::mem::transmute(entry(257, b"AABSETREG")?) },
+        register,
+        owner: u64::from(dcpu32_user::pthread::thread_self()),
+        nonblocking: dcpu32_programs::FsrSemaphore::new(false),
+        blocking: dcpu32_programs::FsrSemaphore::new(true),
+        waiting: AtomicUsize::new(0),
+    };
+    if (probe.get_register)(register) != 0 || (probe.set_register)(register, 0xcafe_beef) != 0
+        || (probe.set_register)(register, 0x91e2_b775) != 0xcafe_beef || allocate_registers(1) != 0
+    { return Err(line!()); }
+    let nonblocking = probe.nonblocking.as_handle();
+    let blocking = probe.blocking.as_handle();
+    if unsafe {
+        (probe.check)(blocking) != u64::MAX || (probe.enter)(nonblocking) != 0
+            || (probe.enter)(nonblocking) != 0 || (probe.enter)(blocking) != 0
+            || (probe.enter)(blocking) != 0 || (probe.leave)(blocking) != 0
+            || (probe.check)(blocking) != 0
+    } { return Err(line!()); }
+
+    let mut tid = 0;
+    let argument = core::ptr::from_mut(&mut probe).cast();
+    if unsafe { dcpu32_user::ffi::pthread_create(&mut tid, core::ptr::null(), fsr_probe_worker, argument) } != 0 {
+        return Err(line!());
+    }
+    while probe.waiting.load(Acquire) == 0 { let _ = dcpu32_user::process::sched_yield(); }
+    let _ = dcpu32_user::process::sched_yield();
+    let still_waiting = probe.waiting.load(Acquire) == 1;
+    let released = unsafe { (probe.leave)(probe.blocking.as_handle()) };
+    let joined = dcpu32_user::pthread::thread_join(tid);
+    if !still_waiting || released != 0 || joined != Ok(0)
+        || (probe.get_register)(register) != 0x91e2_b775
+        || (probe.get_register)(register + 1) != 0
+        || unsafe { (probe.check)(probe.blocking.as_handle()) } != u64::MAX
+    { return Err(line!()); }
     Ok(())
 }
 

@@ -25,6 +25,7 @@ mod hooks;
 mod clipboard;
 mod code_page;
 mod queue_proc;
+mod thread_registers;
 mod window;
 
 pub(super) static QUEUE_API: QueueApi = QueueApi {
@@ -263,6 +264,13 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     set_scan_table,
     query_scan_table,
     scan_id_from_virtual_key,
+    fsr_semaphore_enter: crate::pmwin_semaphore::enter,
+    fsr_semaphore_leave: crate::pmwin_semaphore::leave,
+    fsr_semaphore_exit: crate::pmwin_semaphore::exit,
+    fsr_semaphore_check: crate::pmwin_semaphore::check,
+    allocate_thread_registers: thread_registers::allocate,
+    get_thread_register: thread_registers::get,
+    set_thread_register: thread_registers::set,
     sync_start_program,
     debug_break,
     engine_process_control,

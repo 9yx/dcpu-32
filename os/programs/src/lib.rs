@@ -54,6 +54,10 @@ pub mod gpi_files;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 mod pmwin_abi;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
+mod pmwin_semaphore;
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
+pub use pmwin_semaphore::FsrSemaphore;
+#[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_window_dc;
 #[cfg(all(target_arch = "dcpu32", feature = "graphics"))]
 pub mod gpi_printer;

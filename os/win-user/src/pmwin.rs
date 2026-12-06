@@ -29,6 +29,12 @@ mod text_resource;
 pub use text_resource::{substitute_strings, TextResource};
 mod heap;
 pub use heap::{HeapOptions, NativeHeap, HEAP_MOVEABLE, HEAP_VALIDATE_SIZE};
+
+/// Opaque pointer to a caller-owned native semaphore using the guest POSIX runtime.
+#[repr(C)]
+pub struct FsrSemaphoreHandle {
+    private: [u8; 0],
+}
 mod keyboard;
 pub use keyboard::{
     KeyComposition, KeyboardCharacterTable, KeyboardDeadKey, KeyboardLayout, KeyboardScanTable, KeyboardTranslation, ScanTableKind,
@@ -780,6 +786,13 @@ pub struct QueueApi {
         &KeyboardLayout<'a>, u16, &mut Option<&'a KeyboardScanTable>,
     ) -> i32,
     pub scan_id_from_virtual_key: extern "C" fn(&KeyboardLayout<'_>, u16) -> u16,
+    pub fsr_semaphore_enter: unsafe extern "C" fn(*const FsrSemaphoreHandle) -> u32,
+    pub fsr_semaphore_leave: unsafe extern "C" fn(*const FsrSemaphoreHandle) -> u32,
+    pub fsr_semaphore_exit: unsafe extern "C" fn(*const FsrSemaphoreHandle) -> u32,
+    pub fsr_semaphore_check: unsafe extern "C" fn(*const FsrSemaphoreHandle) -> u64,
+    pub allocate_thread_registers: extern "C" fn(u16) -> u16,
+    pub get_thread_register: extern "C" fn(u16) -> u32,
+    pub set_thread_register: extern "C" fn(u16, u32) -> u32,
     pub sync_start_program: extern "C" fn(&SyncProgram<'_>) -> u32,
     pub debug_break: extern "C" fn(),
     pub engine_process_control: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, u32, u32) -> i32,

@@ -46,6 +46,8 @@ WinMsgSemWait と WinMsgMuxSemWait はセマフォが解除されて読み取り
 
 PMWIN のローカルヒープはプロセスが所有する記憶領域を使い、フラットなベースアドレスを維持します。WinCreateHeap は初期サイズ、増分、上限を受け取ります。WinLockHeap はベースアドレスを返し、ネイティブヒープは割り当てハンドルから現在のバイト範囲を求めます。WinAvailMem は最大の空きブロックを返し、空きブロックを結合したり、移動可能なヒープを圧縮したりできます。WinReallocMem は元のバイトを保持しながら別の領域に拡張します。サイズ検証が有効な場合、WinFreeMem は指定されたサイズを照合します。
 
+FSRSemEnter と FSRSemLeave は呼び出し側が所有する FsrSemaphore を使います。同じ PID と TID は再帰的に取得できます。FsrSemaphore::new で待機するか即時取得を試みるかを指定します。共有メモリに置いたセマフォは複数のプロセスで使えます。FSRSemExit は呼び出し元プロセスの取得をすべて解除します。FSRSemCheck は未取得なら全ビットが 1、現在のスレッドが所有していれば 0、それ以外なら所有者の識別子を返します。AABAllocReg は最初の AABGetReg または AABSetReg の前に連続したインデックスを確保します。値は POSIX スレッドごとにゼロで初期化され、AABSetReg は前の値を返します。
+
 グラフィックスサービスは `/dev/pmqueue` を介してオブジェクトウィンドウ用の HWND を割り当て、それらを HMQ に関連付けます。アプリケーションは WinRegisterClass を介してプライベートクラスを登録し、WinQueryClassInfo を介してその記述を読み取ります。WinCreateWindow は登録されたクラスからオブジェクトウィンドウを作成し、WM_CREATE と WM_ADJUSTWINDOWPOS を伴ってそのウィンドウプロシージャを呼び出します。WinQueryWindowPos は結果のジオメトリを返します。WinDispatchMsg は QMSG からのメッセージをウィンドウプロシージャに渡し、その結果を返します。WinDestroyWindow は WM_DESTROY を介して親と子に通知します。サービスはサブツリーの HWND を取り消し、それに宛てられたメッセージを削除します。
 
 WinPostMsg はメッセージをウィンドウのキューに送り、HWND がゼロの場合は現在のスレッドのキューを使用します。WinGetMsg と WinPeekMsg は、指定されたウィンドウとその子ウィンドウのメッセージを選択します。WinCreateWindow は、追加のクラスデータを持たないプライベートクラス、オブジェクトウィンドウ、デスクトップウィンドウ、同じスレッド内の子ウィンドウをサポートします。
