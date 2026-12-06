@@ -1,9 +1,10 @@
 use core::ffi::c_void;
 use dcpu32_user::{
-    close, exit, ffi, fork, pipe, process::{sched_yield, snapshot_long, ProcessStatus, WaitChannel, MAX_TASKS}, read,
+    close, exit, ffi, fork, pipe, read,
+    process::{sched_yield, set_scheduling, snapshot_long, ProcessStatus, SchedParam, WaitChannel, MAX_TASKS, SCHED_OTHER, SCHED_SPORADIC},
     signal::{kill, sigaction, SigAction, SA_RESTART, SIGUSR1},
     sysv_message::{self as queue, IPC_NOWAIT, IPC_PRIVATE, MSG_NOERROR},
-    waitpid, write, E2BIG, EAGAIN, EINTR, EINVAL,
+    time::Timespec, waitpid, write, E2BIG, EAGAIN, EINTR, EINVAL,
 };
 use dcpu32_user::message_queue::{EIDRM, ENOMSG};
 
@@ -46,28 +47,36 @@ pub(super) fn check() {
     assert_eq!(queue::status(id).unwrap().byte_limit, 1);
     assert_eq!(queue::msgsnd(id, 1, b"a", 0), Ok(()));
     assert_eq!(queue::msgsnd(id, 1, b"b", IPC_NOWAIT), Err(EAGAIN));
-    with_child(
+    with_sporadic_child(
         || assert_eq!(queue::msgsnd(id, 3, b"b", 0), Ok(())),
         |_| assert_eq!(queue::msgrcv(id, 0, &mut bytes, 0), Ok((1, 1))),
     );
     assert_eq!(queue::msgrcv(id, 0, &mut bytes, IPC_NOWAIT), Ok((3, 1)));
     assert_eq!(bytes[0], b'b');
 
+    with_sporadic_child(
+        || {
+            let mut received = [0; 1];
+            assert_eq!(queue::msgrcv(id, 7, &mut received, 0), Ok((7, 1)));
+            assert_eq!(&received, b"c");
+        },
+        |_| assert_eq!(queue::msgsnd(id, 7, b"c", 0), Ok(())),
+    );
     let previous = sigaction(SIGUSR1, Some(SigAction::handler(ignore, 0, SA_RESTART))).unwrap();
     queue::msgsnd(id, 1, b"a", 0).unwrap();
-    with_child(
+    with_sporadic_child(
         || assert_eq!(queue::msgsnd(id, 1, b"b", 0), Err(EINTR)),
         |child| assert_eq!(kill(child, SIGUSR1), Ok(())),
     );
     assert_eq!(queue::msgrcv(id, 0, &mut bytes, IPC_NOWAIT), Ok((1, 1)));
     assert_eq!(bytes[0], b'a');
-    with_child(
+    with_sporadic_child(
         || assert_eq!(queue::msgrcv(id, 0, &mut [0], 0), Err(EINTR)),
         |child| assert_eq!(kill(child, SIGUSR1), Ok(())),
     );
     sigaction(SIGUSR1, Some(previous)).unwrap();
     assert_eq!(queue::status(id).unwrap().message_count, 0);
-    with_child(
+    with_sporadic_child(
         || assert_eq!(queue::msgrcv(id, 0, &mut [0], 0), Err(EIDRM)),
         |_| assert_eq!(unsafe { ffi::msgctl(id, 0, core::ptr::null_mut()) }, 0),
     );
@@ -75,6 +84,19 @@ pub(super) fn check() {
 }
 
 extern "C" fn ignore(_: i32) {}
+
+fn with_sporadic_child(child_operation: impl FnOnce(), parent_operation: impl FnOnce(i32)) {
+    with_child(|| {
+        assert_eq!(set_scheduling(0, Some(SCHED_SPORADIC), SchedParam {
+            sched_priority: 9,
+            sched_ss_low_priority: 2,
+            sched_ss_repl_period: Timespec::new(0, 20_000_000),
+            sched_ss_init_budget: Timespec::new(0, 2_000_000),
+            sched_ss_max_repl: 4,
+        }), Ok(SCHED_OTHER));
+        child_operation();
+    }, parent_operation);
+}
 
 pub(super) fn with_child(child_operation: impl FnOnce(), parent_operation: impl FnOnce(i32)) {
     let (ready, announce) = pipe().unwrap();

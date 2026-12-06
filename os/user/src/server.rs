@@ -1970,10 +1970,18 @@ impl<'a, D: BlockDevice> Server<'a, D> {
                         self.pending_io &= !(1 << slot);
                         continue;
                     };
-                    if let Some(reply) = queues.resume(slot, owner.credentials, copy_output) {
+                    let mut bound = false;
+                    let reply = queues.resume(slot, owner.credentials, || {
+                        bound = (self.deferred_cpu_client)(caller);
+                        bound
+                    }, copy_output);
+                    if let Some(reply) = reply {
                         self.pending_io &= !(1 << slot);
                         self.next_pending = (slot + 1) % MAX_TASKS;
                         return Some((caller, reply));
+                    }
+                    if bound {
+                        (self.deferred_cpu_client)(0);
                     }
                     continue;
                 }

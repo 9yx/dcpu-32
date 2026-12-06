@@ -104,7 +104,7 @@ impl MessageQueueService {
                 Err(errno) => return Some(reply(Err(errno))),
             };
             let wait = Wait { endpoint, process, operation };
-            let result = self.attempt(slot, caller, wait, flags & SYSV_NOWAIT != 0, false, write);
+            let result = self.attempt(slot, caller, wait, flags & SYSV_NOWAIT != 0, None, write);
             if result.is_none() {
                 self.pending[slot] = Some(wait);
             }
@@ -163,46 +163,54 @@ impl MessageQueueService {
     }
 
     pub(super) fn resume(
-        &mut self, slot: usize, credentials: Credentials, write: fn(u32, &[u8]) -> Result<(), u32>,
+        &mut self, slot: usize, credentials: Credentials, mut admit: impl FnMut() -> bool,
+        write: fn(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
         let wait = self.pending[slot]?;
         let caller = self.caller(wait.process, credentials);
-        let result = self.attempt(slot, caller, wait, false, true, write)?;
+        let result = self.attempt(slot, caller, wait, false, Some(&mut admit), write)?;
         self.pending[slot] = None;
         Some(result)
     }
 
     fn attempt(
-        &mut self, slot: usize, caller: Caller, wait: Wait, nowait: bool, deferred: bool,
-        write: fn(u32, &[u8]) -> Result<(), u32>,
+        &mut self, slot: usize, caller: Caller, wait: Wait, nowait: bool,
+        mut admit: Option<&mut dyn FnMut() -> bool>, write: fn(u32, &[u8]) -> Result<(), u32>,
     ) -> Option<Message> {
-        let mut copied = false;
-        let mut deliver = |bytes: &[u8]| {
-            copied = true;
-            write(wait.endpoint, bytes)
+        let deferred = admit.is_some();
+        let mut transfer_started = false;
+        let mut begin_transfer = || {
+            transfer_started = true;
+            if admit.as_mut().is_none_or(|admit| admit()) { Ok(()) } else { Err(EAGAIN) }
         };
         let (unavailable, result) = match wait.operation {
             Operation::Send { id, kind, length } => {
                 let input = &self.input[slot][SEND_HEADER..length];
                 // A deferred copy succeeds only while the caller still owns
                 // an active grant. Publish the message only after that check.
-                let result = self.queues.send_with(id, caller, kind, input, || deliver(&[0]));
+                let result = self.queues.send_with(id, caller, kind, input, || {
+                    begin_transfer()?;
+                    write(wait.endpoint, &[0])
+                });
                 (EAGAIN, result.map(|()| 0))
             }
             Operation::Receive { id, kind, capacity, truncate } => {
                 let output = &mut self.input[slot];
                 let result = self.queues.receive(id, caller, kind, capacity, truncate, |kind, bytes| {
+                    begin_transfer()?;
                     output[..4].copy_from_slice(&kind.to_le_bytes());
                     output[4..4 + bytes.len()].copy_from_slice(bytes);
-                    deliver(&output[..4 + bytes.len()])
+                    write(wait.endpoint, &output[..4 + bytes.len()])
                 });
                 (ENOMSG, result)
             }
         };
         match result {
-            Err(EAGAIN) if deferred && copied => None, // A pending cancellation owns the reply.
-            Err(errno) if !copied && !nowait && errno == unavailable => None,
-            Err(EINVAL) if deferred && !copied => Some(reply(Err(EIDRM))),
+            Err(EAGAIN) if deferred && transfer_started => None,
+            Err(errno) if !transfer_started && !nowait && errno == unavailable => None,
+            // Terminal errors can be ready without reaching the transfer callback.
+            _ if !transfer_started && admit.is_some_and(|admit| !admit()) => None,
+            Err(EINVAL) if deferred && !transfer_started => Some(reply(Err(EIDRM))),
             result => Some(reply(result)),
         }
     }
@@ -216,5 +224,89 @@ fn reply(result: Result<usize, u32>) -> Message {
     match result {
         Ok(value) => [0, value as u32, 0, 0],
         Err(errno) => [errno, 0, 0, 0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{archive::NoDisk, server::Server};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    #[test]
+    fn deferred_queue_receive_requires_budget_and_a_live_grant() {
+        static ID: AtomicU32 = AtomicU32::new(0);
+        static ADMITTED: AtomicBool = AtomicBool::new(false);
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        static SELECTIONS: AtomicU32 = AtomicU32::new(0);
+        static RELEASES: AtomicU32 = AtomicU32::new(0);
+        static DELIVERIES: AtomicU32 = AtomicU32::new(0);
+
+        let mut queues = MessageQueueService::new(|| Ok(Timespec::default()));
+        let mut server = Server::with_disk(NoDisk, |_, _| unreachable!())
+            .with_input_copy(|endpoint, input| {
+                input[..4].copy_from_slice(&ID.load(Relaxed).to_le_bytes());
+                match endpoint {
+                    1 => input[4..].copy_from_slice(&[7, 0, 0, 0, b'x']),
+                    3 => input[4..].copy_from_slice(&[7, 0, 0, 0, 1, 0, 0, 0]),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .with_buffer_copy(|endpoint, bytes| match endpoint {
+                1 => {
+                    assert_eq!(bytes, &[0]);
+                    Ok(())
+                }
+                3 => {
+                    assert_eq!(bytes, &[7, 0, 0, 0, b'x']);
+                    DELIVERIES.fetch_add(1, Relaxed);
+                    if INTERRUPTED.load(Relaxed) { Err(EAGAIN) } else { Ok(()) }
+                }
+                _ => unreachable!(),
+            })
+            .with_deferred_cpu_client(|endpoint| {
+                if endpoint == 0 {
+                    RELEASES.fetch_add(1, Relaxed);
+                    return true;
+                }
+                assert_eq!(endpoint, 3);
+                SELECTIONS.fetch_add(1, Relaxed);
+                ADMITTED.load(Relaxed)
+            });
+        server.install_message_queues(&mut queues);
+        let call = |server: &mut Server<'_, NoDisk>, endpoint, request| {
+            server.request_for_process(endpoint, 1, request, |_| unreachable!(), |_| unreachable!())
+        };
+        let Some([0, id, 0, 0]) = call(&mut server, 1, [SYSV_MSG_GET, 0, 0o600, 0]) else {
+            panic!("queue creation failed");
+        };
+        ID.store(id, Relaxed);
+        let receive = [SYSV_MSG_RECEIVE, 12, 0, 12];
+        assert_eq!(call(&mut server, 3, receive), None);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTIONS.load(Relaxed), 0);
+
+        assert_eq!(call(&mut server, 1, [SYSV_MSG_SEND, 9, 0, 9]), Some([0; 4]));
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(SELECTIONS.load(Relaxed), 1);
+        assert_eq!(DELIVERIES.load(Relaxed), 0);
+
+        ADMITTED.store(true, Relaxed);
+        INTERRUPTED.store(true, Relaxed);
+        assert_eq!(server.next_pipe_reply(), None);
+        assert_eq!(RELEASES.load(Relaxed), 1);
+        assert_eq!(DELIVERIES.load(Relaxed), 1);
+        INTERRUPTED.store(false, Relaxed);
+        assert_eq!(server.next_pipe_reply(), Some((3, [0, 1, 0, 0])));
+        assert_eq!(DELIVERIES.load(Relaxed), 2);
+
+        assert_eq!(call(&mut server, 3, receive), None);
+        assert_eq!(call(&mut server, 1, [SYSV_MSG_REMOVE, id, 0, 0]), Some([0; 4]));
+        ADMITTED.store(false, Relaxed);
+        assert_eq!(server.next_pipe_reply(), None);
+        ADMITTED.store(true, Relaxed);
+        assert_eq!(server.next_pipe_reply(), Some((3, [EIDRM, 0, 0, 0])));
+        assert_eq!(DELIVERIES.load(Relaxed), 2);
     }
 }

@@ -500,8 +500,9 @@ fn run() -> i32 {
     check_child_signals();
     check_waitid();
     check_atfork();
-    check_process_limit();
+    // The message-queue probe configures schedulers before the UID quota test drops privileges.
     message_queues::check();
+    check_process_limit();
     semaphore_sets::check();
     named_queues::check();
     let result = b"fork and waitpid ok\n";
