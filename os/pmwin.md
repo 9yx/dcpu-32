@@ -38,13 +38,15 @@ WinSetActiveWindow resolves the target's frame and restores its saved focus, usi
 
 WinIsThreadActive returns true when the active frame belongs to the thread identified by the calling anchor. It queries activation through the graphics 9P service without taking a window lock.
 
-WinFlashWindow sends WM_FLASHWINDOW synchronously and returns the window procedure’s result. The standard frame alternates its title bar, or the exposed frame area if it has no title bar, on a 500 ms PM queue timer and requests the desktop alarm for the first five flashes. Stopping cancels the timer and restores ordinary painting. Flashing minimized icon text requires minimized-window rendering.
+WinFlashWindow sends WM_FLASHWINDOW synchronously and returns the window procedure’s result. The standard frame alternates its title bar, or the exposed frame area if it has no title bar, on a 500 ms PM queue timer and requests the desktop alarm for the first five flashes. Stopping cancels the timer and restores ordinary painting. A minimized frame flashes the caption of its default icon.
 
 WinGetMaxPosition reads the current parent size from the graphics 9P service and expands it by the standard frame border on each side. It adds SWP_MOVE and SWP_SIZE to the supplied flags and fills in the position and size fields. The call leaves the frame geometry as it was.
 
 WinGetMinPosition reserves an icon position among sibling frames in a single graphics 9P request. An optional screen point selects the starting cell in the desktop grid, and the search advances if another frame has reserved it. The call returns false when every cell is occupied. Success writes QWS_XMINIMIZE and QWS_YMINIMIZE, sets the minimized style bit, and returns the position and icon size in SWP. Moving the frame and drawing its minimized icon are separate operations.
 
 WinSetWindowPos and WinSetMultWindowPos apply SWP_MAXIMIZE and SWP_RESTORE to standard frames. Maximizing saves the normal rectangle in the QWS restore words and uses WinGetMaxPosition for the new geometry. Restoring reads those words, including changes made by the application. Explicit SWP_MOVE or SWP_SIZE values override the corresponding saved fields. The WM_MINMAXFRAME handler can suppress the default transition. The graphics 9P service validates placement records before applying the frame state and geometry.
+
+SWP_MINIMIZE applies the icon placement through the same batch, including reservations from WinGetMinPosition. While minimized, the frame draws a default icon and caption, and its children are effectively hidden. Restoring shows the children according to their own visibility settings.
 
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 

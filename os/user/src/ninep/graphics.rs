@@ -1515,10 +1515,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         let flags = u32::from_le_bytes(flags);
         let frame = match flags & !3 {
             0 => PmFramePlacement::Unchanged,
-            4 => {
+            mode @ (4 | 12) => {
                 let [x, y] = restore_xy.as_chunks::<2>().0 else { unreachable!() };
                 let [width, height] = restore_size.as_chunks::<2>().0 else { unreachable!() };
-                PmFramePlacement::Maximize([*x, *y, *width, *height].map(i16::from_le_bytes))
+                let restore = [*x, *y, *width, *height].map(i16::from_le_bytes);
+                if mode == 12 { PmFramePlacement::Minimize(restore) } else { PmFramePlacement::Maximize(restore) }
             }
             8 => PmFramePlacement::Restore,
             _ => return Err(EINVAL),
@@ -1746,7 +1747,9 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             if records.is_empty() || !tail.is_empty() { return Err(EINVAL); }
             self.pm_queues.owner_for_window_request(queue)?;
             self.windows.pm_visibility_change(queue)?;
-            self.windows.position_pm_batch(queue, records.iter().map(Self::decode_pm_placement))?;
+            let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+            let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
+            self.windows.position_pm_batch_with_icons(queue, records.iter().map(Self::decode_pm_placement), screen, icon)?;
             self.redraw_child_layers(false);
             return Ok(bytes.len());
         }
@@ -1772,7 +1775,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         if let Some(fields) = bytes.strip_prefix(&pm_queue::POSITION_BATCH_CHUNK) {
             self.windows.pm_visibility_change(queue)?;
             if let Some(upload) = self.pm_queues.append_positions(queue, fields)? {
-                self.windows.position_pm_batch(queue, upload.records().map(|record| Self::decode_pm_placement(&record)))?;
+                let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+                let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
+                self.windows.position_pm_batch_with_icons(
+                    queue, upload.records().map(|record| Self::decode_pm_placement(&record)), screen, icon,
+                )?;
                 self.redraw_child_layers(false);
             }
             return Ok(bytes.len());
@@ -2139,6 +2146,20 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                         window, i16::from_le_bytes(*index), usize::from(u16::from_le_bytes(*bytes)),
                     )?;
                     self.pm_queues.set_reply(queue, value);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_APPLIED_PLACEMENT && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    let ([x, y, width, height], style) = self.windows.pm_placement(window).ok_or(ENOENT)?;
+                    self.pm_queues.set_placement_reply(queue, [style, x as u32, y as u32, width as u32, height as u32]);
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::PREVIEW_ICON_POSITION && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+                    let icon = [self.pm_sys_value(38), self.pm_sys_value(39)];
+                    let bounds = self.windows.plan_pm_icon_position(window, screen, icon, &[])?;
+                    self.pm_queues.set_rect_reply(queue, bounds);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::WINDOWS_FROM_IDS {

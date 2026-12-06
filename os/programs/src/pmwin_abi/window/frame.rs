@@ -4,7 +4,7 @@ use dcpu32_win_user::pmwin::{
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
     STANDARD_FRAME_CONTROL_CAPACITY, WINDOW_CAPACITY, WM_ACTIVATE, WM_FOCUSCHANGE, WM_FORMATFRAME,
     WM_PAINT, WM_QUERYBORDERSIZE, WM_QUERYFRAMECTLCOUNT, WM_SETFOCUS, WM_SETSELECTION,
-    QW_PARENT, SWP_MAXIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
+    QW_PARENT, SWP_MAXIMIZE, SWP_MINIMIZE, SWP_MOVE, SWP_RESTORE, SWP_SIZE, WM_FLASHWINDOW,
     WM_MINMAXFRAME, WM_SETWINDOWPARAMS, WM_SIZE, WM_TIMER, WM_UPDATEFRAME, WPM_CCHTEXT, WPM_TEXT,
 };
 use dcpu32_user::ninep::pm_queue::PmFramePlacement;
@@ -95,9 +95,10 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             0
         }
         WM_PAINT => {
-            let inverted = flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0)
-                && window_from_id(thread, hwnd, FID_SYSMENU + 1) == 0;
-            paint_control(thread, hwnd, false, inverted)
+            let iconic = minimized(thread, hwnd);
+            let title = window_from_id(thread, hwnd, FID_SYSMENU + 1);
+            let inverted = (iconic || title == 0) && flash_phase(thread, hwnd).is_some_and(|phase| phase % 2 != 0);
+            paint_control(thread, hwnd, iconic.then_some(if title == 0 { hwnd } else { title }), inverted, iconic)
         }
         WM_CALCFRAMERECT if first != 0 => {
             let style = query_window_ulong(thread, hwnd, -2);
@@ -153,11 +154,15 @@ fn set_flashing(thread: &Thread<'_>, frame: u32, start: bool) -> bool {
 fn paint_flash_phase(thread: &Thread<'_>, frame: u32, phase: u16) -> bool {
     if set_window_ushort(thread, frame, FLASH_PHASE_OFFSET, phase) == 0 { return false; }
     let title = window_from_id(thread, frame, FID_SYSMENU + 1);
-    super::invalidate_rect(thread, if title == 0 { frame } else { title }, None, 0);
+    super::invalidate_rect(thread, if title == 0 || minimized(thread, frame) { frame } else { title }, None, 0);
     if phase % 2 != 0 && phase < AUDIBLE_FLASH_PHASES {
         super::alarm(HWND_DESKTOP, 1);
     }
     true
+}
+
+fn minimized(thread: &Thread<'_>, hwnd: u32) -> bool {
+    thread.window_position(hwnd).is_some_and(|position| position.flags & SWP_MINIMIZE != 0)
 }
 
 fn frame_flags(thread: &Thread<'_>, hwnd: u32) -> Option<u32> {
@@ -213,18 +218,35 @@ pub(super) fn prepare_frame_position(
 ) -> Option<PmFramePlacement> {
     let action = change.flags & super::FRAME_STATE_FLAGS;
     if class_prefix(thread, hwnd) != *b"#1\0\0" { return None; }
-    let maximized = previous.flags & SWP_MAXIMIZE != 0;
+    let previous_mode = previous.flags & super::FRAME_STATE_FLAGS;
     let frame = match action {
-        SWP_MAXIMIZE if !maximized => {
-            let mut normal = [previous.x, previous.y, previous.width, previous.height];
+        SWP_MAXIMIZE | SWP_MINIMIZE if action != previous_mode => {
+            let mut normal = if previous_mode == SWP_RESTORE {
+                [previous.x, previous.y, previous.width, previous.height]
+            } else {
+                let xy = query_window_data(thread, hwnd, 12, 4)?;
+                let size = query_window_data(thread, hwnd, 16, 4)?;
+                [xy as i16, (xy >> 16) as i16, size as i16, (size >> 16) as i16].map(i32::from)
+            };
             if change.flags & SWP_MOVE != 0 { normal[..2].copy_from_slice(&[change.x, change.y]); }
             if change.flags & SWP_SIZE != 0 { normal[2..].copy_from_slice(&[change.width, change.height]); }
             let [x, y, width, height] = normal.map(i16::try_from);
             let (Ok(x), Ok(y), Ok(width), Ok(height)) = (x, y, width, height) else { return None; };
-            if width < 0 || height < 0 || get_max_position(thread, hwnd, Some(change)) == 0 { return None; }
-            PmFramePlacement::Maximize([x, y, width, height])
+            if width < 0 || height < 0 { return None; }
+            if action == SWP_MINIMIZE {
+                use dcpu32_user::ninep::pm_queue as wire;
+                let request = wire::window_request(0, 0, wire::PREVIEW_ICON_POSITION, hwnd);
+                let bounds = super::window_query::<16>(thread, &request)?;
+                let [left, bottom, cx, cy] = bounds.as_chunks::<4>().0 else { unreachable!() };
+                [change.x, change.y, change.width, change.height] = [*left, *bottom, *cx, *cy].map(i32::from_le_bytes);
+                change.flags |= SWP_MOVE | SWP_SIZE;
+                PmFramePlacement::Minimize([x, y, width, height])
+            } else {
+                if get_max_position(thread, hwnd, Some(change)) == 0 { return None; }
+                PmFramePlacement::Maximize([x, y, width, height])
+            }
         }
-        SWP_RESTORE if maximized => {
+        SWP_RESTORE if previous_mode != SWP_RESTORE => {
             if change.flags & SWP_MOVE == 0 {
                 let xy = query_window_data(thread, hwnd, 12, 4)?;
                 change.x = i32::from(xy as i16);
@@ -238,12 +260,15 @@ pub(super) fn prepare_frame_position(
             change.flags |= SWP_MOVE | SWP_SIZE;
             PmFramePlacement::Restore
         }
-        SWP_MAXIMIZE | SWP_RESTORE => return Some(PmFramePlacement::Unchanged),
+        SWP_MAXIMIZE | SWP_MINIMIZE | SWP_RESTORE => return Some(PmFramePlacement::Unchanged),
         _ => return None,
     };
     if super::call_local_window(thread, hwnd, WM_MINMAXFRAME, core::ptr::from_mut(change) as usize, 0) != 0 {
         change.flags = 0;
         return Some(PmFramePlacement::Unchanged);
+    }
+    if matches!(frame, PmFramePlacement::Minimize(_)) {
+        change.flags &= !(SWP_MOVE | SWP_SIZE);
     }
     Some(frame)
 }
@@ -313,6 +338,7 @@ fn format_frame_message(thread: &mut Thread<'_>, hwnd: u32, first: usize, second
 }
 
 fn reformat_frame(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+    if minimized(thread, hwnd) { return true; }
     let Some(proc) = thread.window_proc(hwnd) else { return false; };
     let capacity = usize::from(proc(thread, hwnd, WM_QUERYFRAMECTLCOUNT, 0, 0) as u16);
     if capacity > WINDOW_CAPACITY { return false; }
@@ -366,7 +392,7 @@ fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     set_window_positions(thread, &children[..count]) == 1
 }
 
-fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool, inverted: bool) -> usize {
+fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool) -> usize {
     use super::alloc::boxed::Box;
 
     let mut slot = Box::write(Box::new_uninit(), dcpu32_gpi::device::CachedWindowPs::default());
@@ -375,12 +401,20 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool, inverted: bool) ->
     if super::begin_paint(thread, hwnd, &mut paint, Some(&mut area)) != 0 {
         if let Some(ps) = paint.try_presentation_space() {
             super::super::fill_rect(Some(ps), Some(&area), -14);
-            if title {
-                with_title(hwnd, |text| {
-                    let _ = ps.char_string_at(dcpu32_gpi::Point::new(4, 4), None, text);
+            if iconic {
+                super::super::fill_rect(Some(ps), Some(&RectL::new(8, 12, 24, 28)), -1);
+                super::super::fill_rect(Some(ps), Some(&RectL::new(9, 13, 23, 24)), -2);
+            }
+            if let Some(title) = title {
+                let baseline = if iconic { dcpu32_gpi::Point::new(2, 1) } else { dcpu32_gpi::Point::new(4, 4) };
+                with_title(title, |text| {
+                    let _ = ps.char_string_at(baseline, None, text);
                 });
             }
-            if inverted { super::super::invert_rect(Some(ps), Some(&area)); }
+            if inverted {
+                if iconic { area.top = area.top.min(10); }
+                if area.top > area.bottom { super::super::invert_rect(Some(ps), Some(&area)); }
+            }
         }
         super::end_paint(thread, &mut paint);
     } else {
@@ -390,7 +424,7 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool, inverted: bool) ->
 }
 
 extern "C" fn control_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, false, false) }
+    if message == WM_PAINT { paint_control(thread, hwnd, None, false, false) }
     else { super::def_window_proc(thread, hwnd, message, first, second) }
 }
 
@@ -398,7 +432,7 @@ extern "C" fn title_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first
     if message != WM_PAINT { return super::def_window_proc(thread, hwnd, message, first, second); }
     let frame = query_window(thread, hwnd, QW_PARENT, 0);
     let inverted = flash_phase(thread, frame).is_some_and(|phase| phase % 2 != 0);
-    paint_control(thread, hwnd, true, inverted)
+    paint_control(thread, hwnd, Some(hwnd), inverted, false)
 }
 
 pub(super) fn title_params(

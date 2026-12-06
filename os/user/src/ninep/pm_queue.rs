@@ -125,6 +125,9 @@ pub const SCROLL_PAINT_SCOPE: u32 = 110;
 pub const QUERY_PARENT_SIZE: u32 = 111;
 pub const RESERVE_ICON_POSITION: u32 = 112;
 pub const FRAME_POSITION_BATCH_HEADER: [u8; 8] = select(0, 0, 113);
+pub const QUERY_APPLIED_PLACEMENT: u32 = 114;
+pub const APPLIED_PLACEMENT_BYTES: usize = 20;
+pub const PREVIEW_ICON_POSITION: u32 = 115;
 pub const SCROLL_WINDOW_BYTES: usize = 56;
 pub const SW_SCROLLCHILDREN: u32 = 1;
 pub const SW_INVALIDATERGN: u32 = 2;
@@ -320,11 +323,11 @@ pub fn position_fields(
     let mut out = [0; POSITION_FIELDS_BYTES];
     let mode = match frame {
         PmFramePlacement::Unchanged => 0,
-        PmFramePlacement::Maximize(restore) => {
+        PmFramePlacement::Maximize(restore) | PmFramePlacement::Minimize(restore) => {
             for (field, value) in out[28..].chunks_exact_mut(2).zip(restore) {
                 field.copy_from_slice(&value.to_le_bytes());
             }
-            4
+            if matches!(frame, PmFramePlacement::Minimize(_)) { 12 } else { 4 }
         }
         PmFramePlacement::Restore => 8,
     };
@@ -450,6 +453,7 @@ enum Reply {
     Pair([u32; 2]),
     Rect([i32; 4]),
     QueueInfo([u32; 5]),
+    Placement([u32; 5]),
     Destroy(u32),
     Window(WindowReply),
     AtomName,
@@ -476,6 +480,7 @@ impl Reply {
             Self::Word(_) | Self::Destroy(_) => 4,
             Self::Pair(_) => 8,
             Self::QueueInfo(_) => QUEUE_INFO_BYTES,
+            Self::Placement(_) => APPLIED_PLACEMENT_BYTES,
             Self::Rect(_) => 16,
             Self::Window(WindowReply::ChildIds { .. }) => CHILD_IDS_BYTES,
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
@@ -510,7 +515,7 @@ impl Reply {
                 output.copy_from_slice(key_states);
                 return Ok(output.len());
             }
-            Self::QueueInfo(info) => {
+            Self::QueueInfo(info) | Self::Placement(info) => {
                 for (field, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(info) {
                     *field = value.to_le_bytes();
                 }
@@ -1056,6 +1061,11 @@ impl Queues {
     pub fn set_rect_reply(&mut self, handle: u32, rect: [i32; 4]) {
         let slot = self.index(handle).unwrap();
         self.queues[slot].as_mut().unwrap().reply = Some(Reply::Rect(rect));
+    }
+
+    pub fn set_placement_reply(&mut self, handle: u32, placement: [u32; 5]) {
+        let slot = self.index(handle).unwrap();
+        self.queues[slot].as_mut().unwrap().reply = Some(Reply::Placement(placement));
     }
 
     pub fn request(&mut self, handle: u32, bytes: &[u8], window: u32) -> Result<usize, u32> {

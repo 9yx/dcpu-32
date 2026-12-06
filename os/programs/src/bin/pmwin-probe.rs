@@ -1395,7 +1395,7 @@ fn check_standard_window(
     check_flash_window(entry, api, thread, hab, frame, title)?;
     check_frame_max_position(entry, thread, frame, client)?;
     check_frame_state_changes(entry, thread, hab, frame)?;
-    check_frame_min_position(entry, thread, frame)?;
+    check_frame_min_position(entry, thread, hab, frame, client)?;
     if destroy(thread, frame) != 1 || find(thread, HWND_DESKTOP, 73) != 0 { return Err(line!()); }
 
     request.client_class = c"MissingClient".as_ptr().cast();
@@ -1490,9 +1490,10 @@ fn check_frame_state_changes(
 
 #[inline(never)]
 fn check_frame_min_position(
-    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, frame: u32,
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    hab: u32, frame: u32, client: u32,
 ) -> Result<(), u32> {
-    use dcpu32_win_user::pmwin::CreateStdWindow;
+    use dcpu32_win_user::pmwin::{CreateStdWindow, SWP_MINIMIZE, SWP_RESTORE};
     let get: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>, Option<&Point>) -> u32 =
         unsafe { core::mem::transmute(entry(146, b"WINGETMINPOSITION")?) };
     let query: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
@@ -1504,6 +1505,13 @@ fn check_frame_min_position(
     let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
         unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let set: SetWindowPos = unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let batch: unsafe extern "C" fn(&mut Thread<'_>, u32, *const WindowPos, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(9, b"WINSETMULTWINDOWPOS")?) };
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    let subclass: extern "C" fn(u32, Option<WindowProc>) -> Option<WindowProc> =
+        unsafe { core::mem::transmute(entry(37, b"WINSUBCLASSWINDOW")?) };
     let sibling = unsafe { create(thread, &CreateStdWindow {
         parent: HWND_DESKTOP, style: 0, flags: &0, client_class: core::ptr::null(),
         title: core::ptr::null(), client_style: 0, module: 0, id: 75, client: core::ptr::null_mut(),
@@ -1525,12 +1533,92 @@ fn check_frame_min_position(
         || data(thread, frame, -2) & 0x0100_0000 == 0
         || get(thread, sibling, Some(&mut output), Some(&point)) != 1
         || (output.x, output.y, output.width, output.height) != (204, 114, 32, 32)
-        || destroy(thread, sibling) != 1
     {
         return Err(line!());
     }
     let mut after = WindowPos::default();
     if query(thread, frame, Some(&mut after)) != 1 || after != before { return Err(line!()); }
+    let placements = [frame, sibling].map(|window| WindowPos {
+        window, flags: SWP_MINIMIZE | SWP_NOADJUST, ..WindowPos::default()
+    });
+    let Some(previous) = subclass(frame, Some(observe_minimize)) else { return Err(line!()); };
+    MINIMIZE_ORIGINAL.store(previous as usize, Relaxed);
+    MINIMIZE_PREVIEW.store(0, Relaxed);
+    if visible(thread, client) != 1 || unsafe { batch(thread, hab, placements.as_ptr(), 2) } != 1
+        || MINIMIZE_PREVIEW.load(Relaxed) != (155 | (114 << 16))
+        || subclass(frame, Some(previous)).is_none()
+        || query(thread, frame, Some(&mut after)) != 1 || after.flags & SWP_MINIMIZE == 0
+        || (after.x, after.y, after.width, after.height) != (155, 114, 32, 32)
+        || visible(thread, frame) != 1 || visible(thread, client) != 0
+    {
+        return Err(line!());
+    }
+    check_minimized_paint(entry, thread, frame, Point::new(after.x, after.y))?;
+    if query(thread, sibling, Some(&mut after)) != 1 || after.flags & SWP_MINIMIZE == 0
+        || (after.x, after.y, after.width, after.height) != (204, 114, 32, 32)
+        || set(thread, &WindowPos { window: frame, flags: SWP_RESTORE | SWP_NOADJUST, ..WindowPos::default() }) != 1
+        || query(thread, frame, Some(&mut after)) != 1 || after != before || visible(thread, client) != 1
+        || destroy(thread, sibling) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+static MINIMIZE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static MINIMIZE_PREVIEW: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn observe_minimize(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    use dcpu32_win_user::pmwin::{SWP_MINIMIZE, WM_MINMAXFRAME};
+    if message == WM_MINMAXFRAME && first != 0 {
+        let position = unsafe { &*(first as *const WindowPos) };
+        if position.flags & SWP_MINIMIZE != 0 && (position.width, position.height) == (32, 32) {
+            MINIMIZE_PREVIEW.store(u32::from(position.x as u16) | (u32::from(position.y as u16) << 16), Relaxed);
+        }
+    }
+    let original: WindowProc = unsafe { core::mem::transmute(MINIMIZE_ORIGINAL.load(Relaxed)) };
+    original(thread, hwnd, message, first, second)
+}
+
+#[inline(never)]
+fn check_minimized_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    frame: u32, origin: Point,
+) -> Result<(), u32> {
+    use dcpu32_gpi::device::CachedWindowPs;
+    let get: extern "C" fn(u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(42, b"WINGETSCREENPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let flash: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(144, b"WINFLASHWINDOW")?) };
+    let mut slot = cached_ps_storage();
+    let mut pixels = || {
+        let screen = get(HWND_DESKTOP, Some(&mut slot));
+        let ps = slot.presentation().ok_or(line!())?;
+        let samples = [(1, 0), (8, 18), (12, 18)].map(|(x, y)| {
+            ps.pel_at(dcpu32_gpi::Point::new(origin.x + x, origin.y + y))
+        });
+        if screen.is_null() || release(screen, Some(&mut slot)) != 1 || samples.iter().any(Result::is_err) {
+            return Err(line!());
+        }
+        Ok(samples)
+    };
+    if update(thread, frame) != 1 { return Err(line!()); }
+    let before = pixels()?;
+    if before[1] == before[2] || flash(thread, frame, 1) != 1 || update(thread, frame) != 1 {
+        return Err(line!());
+    }
+    let during = pixels()?;
+    if during[0] == before[0] || during[1..] != before[1..]
+        || flash(thread, frame, 0) != 1 || update(thread, frame) != 1 || pixels()? != before
+    {
+        return Err(line!());
+    }
     Ok(())
 }
 

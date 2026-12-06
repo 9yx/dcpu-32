@@ -40,13 +40,15 @@ WinSetActiveWindow 查找目标窗口所属的框架并恢复保存的焦点。�
 
 活动框架属于使用自身 HAB 发起调用的线程时，WinIsThreadActive 返回真。状态通过图形 9P 服务查询，且不会锁定窗口。
 
-WinFlashWindow 同步发送 WM_FLASHWINDOW，并返回窗口过程的结果。标准框架使用间隔为 500 毫秒的 PM 队列定时器反转标题栏，无标题栏时反转框架的可见区域。前五次闪烁请求桌面提示音。停止时取消定时器并恢复正常绘制。最小化图标文字闪烁依赖于最小化窗口的绘制支持。
+WinFlashWindow 同步发送 WM_FLASHWINDOW，并返回窗口过程的结果。标准框架使用间隔为 500 毫秒的 PM 队列定时器反转标题栏，无标题栏时反转框架的可见区域。前五次闪烁请求桌面提示音。停止时取消定时器并恢复正常绘制。最小化框架会闪烁默认图标的标题。
 
 WinGetMaxPosition 通过图形 9P 服务读取父窗口的当前大小，并在四周各扩展一个标准边框的宽度。调用向已有标志添加 SWP_MOVE 和 SWP_SIZE，填入位置和尺寸字段，保持窗口的实际几何位置和大小不变。
 
 WinGetMinPosition 通过一次图形 9P 请求在同一父窗口的框架之间预留图标位置。可选的屏幕坐标用于选择桌面网格中的起始位置，已占用时继续寻找。所有位置均已占用时返回失败。成功时写入 QWS_XMINIMIZE 和 QWS_YMINIMIZE，设置最小化样式位，并将图标位置和尺寸写入 SWP。移动窗口和绘制最小化图标属于后续操作。
 
 WinSetWindowPos 和 WinSetMultWindowPos 支持标准框架的 SWP_MAXIMIZE 和 SWP_RESTORE。最大化时将常规矩形保存到 QWS 恢复字段，并使用 WinGetMaxPosition 计算新位置。恢复时读取这些字段，包括应用程序所做的修改。显式指定 SWP_MOVE 或 SWP_SIZE 时，使用传入的位置或尺寸。WM_MINMAXFRAME 处理程序可以取消默认操作。图形 9P 服务在应用位置和框架状态前验证整批记录。
+
+SWP_MINIMIZE 通过同一批处理应用图标位置，并沿用 WinGetMinPosition 的预留位置。最小化时，框架绘制默认图标及标题，并隐藏子窗口。恢复后，子窗口按各自的可见性设置显示。
 
 WinSetPointerPos 和 WinQueryPointerPos 使用图形服务的指针位置。坐标从屏幕左下角测量。WinSetPointerPos 将它们钳制到屏幕边缘，并考虑当前的指针限制区域。
 

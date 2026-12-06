@@ -170,6 +170,7 @@ pub enum PmFramePlacement {
     #[default]
     Unchanged,
     Maximize([i16; 4]),
+    Minimize([i16; 4]),
     Restore,
 }
 
@@ -249,6 +250,7 @@ struct PmWindow {
     bounds: [i32; 4],
     visible: bool,
     positioned: bool,
+    iconified: bool,
     paint_generation: u64,
     destroy_registrations: u16,
 }
@@ -655,7 +657,7 @@ impl SessionWindows {
         let id = self.reserve(process)?;
         let slot = self.windows.iter().position(|window| window.is_some_and(|window| window.id == id)).unwrap();
         self.windows[slot].as_mut().unwrap().pm =
-            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, positioned: false,
+            Some(PmWindow { queue, parent, owner, child_id, style, bounds: [0; 4], visible: false, positioned: false, iconified: false,
                 paint_generation: 0, destroy_registrations: 0 });
         self.pm_data[slot] = data;
         self.pm_classes[slot].fill(0);
@@ -759,6 +761,12 @@ impl SessionWindows {
         self.pm_client_size(self.pm_window(hwnd)?.parent, desktop)
     }
 
+    pub(crate) fn pm_placement(&self, hwnd: u32) -> Option<([i32; 4], u32)> {
+        let pm = self.pm_window(hwnd)?;
+        let style = if pm.iconified { (pm.style & !PM_MAXIMIZED) | PM_MINIMIZED } else { pm.style & !PM_MINIMIZED };
+        Some((pm.bounds, style))
+    }
+
     pub(crate) fn reserve_pm_icon_position(
         &mut self, process: u32, hwnd: u32, preferred: Option<[i32; 2]>, screen: [i32; 2], icon: [i32; 2],
     ) -> Result<[i32; 4], u32> {
@@ -766,8 +774,24 @@ impl SessionWindows {
         let window = self.windows[slot].ok_or(ENOENT)?;
         if window.process != process { return Err(EPERM); }
         if self.pm_class_name(hwnd) != Some(b"#1") { return Err(EINVAL); }
-        let parent = window.pm.unwrap().parent;
+        let position = self.find_pm_icon_position(hwnd, preferred, screen, icon, &[])?;
+        self.store_pm_icon_position(slot, position)?;
+        self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap().style |= PM_MINIMIZED;
+        Ok(position)
+    }
+
+    fn store_pm_icon_position(&self, slot: usize, [x, y, ..]: [i32; 4]) -> Result<(), u32> {
         let (data, offset) = self.pm_data_range(slot, MINIMIZED_POSITION, 4)?;
+        let disk_position = [x as i16, y as i16].map(i16::to_le_bytes);
+        data.write(offset, disk_position.as_flattened());
+        Ok(())
+    }
+
+    fn find_pm_icon_position(
+        &self, hwnd: u32, preferred: Option<[i32; 2]>, screen: [i32; 2], icon: [i32; 2],
+        planned: &[Option<[i32; 4]>],
+    ) -> Result<[i32; 4], u32> {
+        let parent = self.pm_window(hwnd).ok_or(ENOENT)?.parent;
         if icon.into_iter().zip(screen).any(|(image, extent)| image <= 0 || image > extent) {
             return Err(ENOSPC);
         }
@@ -785,22 +809,35 @@ impl SessionWindows {
             start = row * columns + column;
         }
         let cells = columns * rows;
-        let position = (0..cells.min(MAX_WINDOWS as i64)).find_map(|advance| {
+        (0..cells.min(2 * MAX_WINDOWS as i64)).find_map(|advance| {
             let cell = (start + advance) % cells;
             let x = (origin[0] + cell % columns * step[0]) as i16;
             let y = (origin[1] + cell / columns * step[1]) as i16;
             let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
-            let taken = self.pm_children(parent).any(|(sibling, pm)| {
+            let taken = planned.iter().flatten().any(|position| position[..2] == [i32::from(x), i32::from(y)])
+                || self.pm_children(parent).any(|(sibling, pm)| {
                 let handle = sibling.id | PM_HWND;
-                handle != hwnd && pm.style & PM_MINIMIZED != 0
-                    && self.query_pm_data(handle, MINIMIZED_POSITION, 4) == Ok(packed)
+                handle != hwnd && (
+                    pm.iconified && pm.bounds[..2] == [i32::from(x), i32::from(y)]
+                    || pm.style & PM_MINIMIZED != 0 && self.query_pm_data(handle, MINIMIZED_POSITION, 4) == Ok(packed)
+                )
             });
-            (!taken).then_some((x, y, packed))
-        }).ok_or(ENOSPC)?;
-        let (x, y, packed) = position;
-        data.write(offset, &packed.to_le_bytes());
-        self.windows[slot].as_mut().unwrap().pm.as_mut().unwrap().style |= PM_MINIMIZED;
-        Ok([i32::from(x), i32::from(y), icon[0], icon[1]])
+            (!taken).then_some([i32::from(x), i32::from(y), icon[0], icon[1]])
+        }).ok_or(ENOSPC)
+    }
+
+    pub(crate) fn plan_pm_icon_position(
+        &self, hwnd: u32, screen: [i32; 2], icon: [i32; 2], planned: &[Option<[i32; 4]>],
+    ) -> Result<[i32; 4], u32> {
+        let window = self.pm_window(hwnd).ok_or(ENOENT)?;
+        if self.pm_class_name(hwnd) != Some(b"#1") { return Err(EINVAL); }
+        let preferred = if window.style & PM_MINIMIZED != 0 {
+            let point = self.query_pm_data(hwnd, MINIMIZED_POSITION, 4)?;
+            Some([i32::from(point as i16), i32::from((point >> 16) as i16)])
+        } else {
+            None
+        };
+        self.find_pm_icon_position(hwnd, preferred, screen, icon, planned)
     }
 
     fn pm_children(&self, parent: u32) -> impl Iterator<Item = (&Window, PmWindow)> {
@@ -1049,6 +1086,7 @@ impl SessionWindows {
             absolute
         };
         if !contains(screen, absolute) { return None; }
+        if self.pm_window(hwnd).is_some_and(|window| window.iconified) { return Some(hwnd); }
 
         self.windows.iter().flatten().filter_map(|window| {
             let candidate = window.id | PM_HWND;
@@ -1236,7 +1274,7 @@ impl SessionWindows {
         let mut depth = 0;
         while hwnd != ancestor {
             let window = self.pm_window(hwnd)?;
-            if !window.visible { return None; }
+            if !window.visible || (depth != 0 && window.iconified) { return None; }
             let [x, y, width, height] = window.bounds.map(i64::from);
             let [left, bottom, right, top] = clip;
             let bounds = [left.max(0), bottom.max(0), right.min(width), top.min(height)];
@@ -1248,6 +1286,7 @@ impl SessionWindows {
             hwnd = window.parent;
             depth += 1;
         }
+        if depth != 0 && self.pm_window(ancestor).is_some_and(|window| window.iconified) { return None; }
         Some(PmSurfacePlacement { depth, top_left, clip })
     }
 
@@ -1278,8 +1317,9 @@ impl SessionWindows {
     }
 
     pub(crate) fn pm_visible(&self, mut hwnd: u32) -> bool {
+        let initial = hwnd;
         while let Some(window) = self.pm_window(hwnd) {
-            if !window.visible { return false; }
+            if !window.visible || (hwnd != initial && window.iconified) { return false; }
             hwnd = window.parent;
         }
         match hwnd {
@@ -1398,6 +1438,7 @@ impl SessionWindows {
 
     pub(crate) fn pm_activation_target(&self, requested: u32) -> Result<u32, u32> {
         let frame = self.pm_parent_frame(requested).ok_or(ENOENT)?;
+        if self.pm_window(frame).is_some_and(|window| window.iconified) { return Ok(frame); }
         let saved = self.query_pm_data(frame, 24, 4).unwrap_or_default();
         if saved != 0 && self.pm_in_subtree(frame, saved) {
             return Ok(saved);
@@ -1517,9 +1558,17 @@ impl SessionWindows {
     pub(crate) fn position_pm_batch(
         &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
     ) -> Result<(), u32> {
+        self.position_pm_batch_with_icons(queue, batch, [0; 2], [0; 2])
+    }
+
+    pub(crate) fn position_pm_batch_with_icons(
+        &mut self, queue: u32, batch: impl Iterator<Item = Result<PmPlacement, u32>> + Clone,
+        screen: [i32; 2], icon: [i32; 2],
+    ) -> Result<(), u32> {
         let first = batch.clone().next().ok_or(EINVAL)??;
         let parent = self.pm_window(first.window).ok_or(ENOENT)?.parent;
         let mut seen = [None; MAX_WINDOWS];
+        let mut planned_icons = [None; MAX_WINDOWS];
         for placement in batch.clone() {
             let placement = placement?;
             let slot = self.pm_slot(placement.window).ok_or(ENOENT)?;
@@ -1539,17 +1588,30 @@ impl SessionWindows {
             seen[slot] = Some(changes_frame);
             if changes_frame {
                 if self.pm_class_name(placement.window) != Some(b"#1") { return Err(EINVAL); }
-                if matches!(placement.frame, PmFramePlacement::Maximize([_, _, width, height]) if width < 0 || height < 0) {
+                if matches!(placement.frame, PmFramePlacement::Maximize([_, _, width, height])
+                    | PmFramePlacement::Minimize([_, _, width, height]) if width < 0 || height < 0) {
                     return Err(EINVAL);
                 }
                 self.pm_data_range(slot, RESTORE_POSITION, 4)?;
                 self.pm_data_range(slot, RESTORE_SIZE, 4)?;
             }
+            if matches!(placement.frame, PmFramePlacement::Minimize(_)) {
+                self.pm_data_range(slot, MINIMIZED_POSITION, 4)?;
+                planned_icons[slot] = Some(self.plan_pm_icon_position(
+                    placement.window, screen, icon, &planned_icons,
+                )?);
+            }
         }
         for placement in batch {
             let PmPlacement { window, bounds, visible, redraw, behind, frame } = placement?;
+            let slot = self.pm_slot(window).ok_or(ENOENT)?;
+            let bounds = planned_icons[slot].unwrap_or(bounds);
             self.position_pm(window, bounds, visible, redraw, behind)?;
             self.apply_pm_frame_placement(window, frame)?;
+            if let Some(position) = planned_icons[slot] { self.store_pm_icon_position(slot, position)?; }
+            if visible && redraw && !matches!(frame, PmFramePlacement::Unchanged) && bounds[2] > 0 && bounds[3] > 0 {
+                self.invalidate_pm_placement(window, [0, 0, bounds[2], bounds[3]]);
+            }
         }
         Ok(())
     }
@@ -1557,15 +1619,16 @@ impl SessionWindows {
     fn apply_pm_frame_placement(&mut self, hwnd: u32, frame: PmFramePlacement) -> Result<(), u32> {
         let style = match frame {
             PmFramePlacement::Unchanged => return Ok(()),
-            PmFramePlacement::Maximize(restore) => {
+            PmFramePlacement::Maximize(restore) | PmFramePlacement::Minimize(restore) => {
                 let slot = self.pm_slot(hwnd).ok_or(ENOENT)?;
                 let (data, offset) = self.pm_data_range(slot, RESTORE_POSITION, 4)?;
                 data.write(offset, restore.map(i16::to_le_bytes).as_flattened());
-                PM_MAXIMIZED
+                if matches!(frame, PmFramePlacement::Minimize(_)) { PM_MINIMIZED } else { PM_MAXIMIZED }
             }
             PmFramePlacement::Restore => 0,
         };
         let window = self.pm_window_mut(hwnd).ok_or(ENOENT)?;
+        window.iconified = style == PM_MINIMIZED;
         window.style = (window.style & !(PM_MAXIMIZED | PM_MINIMIZED)) | style;
         Ok(())
     }
@@ -3563,6 +3626,40 @@ mod tests {
         assert_eq!(windows.position_pm_batch(20, core::iter::once(Ok(restore))), Ok(()));
         assert_eq!(windows.query_pm_data(frame, -2, 4), Ok(0));
         assert_eq!(windows.pm_window(frame).unwrap().bounds, [84, 90, 160, 120]);
+    }
+
+    #[test]
+    fn pm_batch_minimize_reserves_distinct_icons_and_hides_descendants() {
+        let mut windows = SessionWindows::new();
+        let frame = |windows: &mut SessionWindows| windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+        }).unwrap();
+        let first = frame(&mut windows);
+        let second = frame(&mut windows);
+        let child = windows.reserve_pm(10, 20, first, 0).unwrap();
+        let normal = [10, 20, 100, 80];
+        windows.position_pm(first, normal, true, false, 0).unwrap();
+        windows.position_pm(child, [1, 1, 70, 60], true, false, 0).unwrap();
+        let placements = [first, second].map(|window| Ok(PmPlacement {
+            window, bounds: normal, visible: true, frame: PmFramePlacement::Minimize([10, 20, 100, 80]),
+            ..PmPlacement::default()
+        }));
+        assert_eq!(windows.plan_pm_icon_position(first, [640, 350], [32, 32], &[]), Ok([8, 14, 32, 32]));
+        assert_eq!(windows.query_pm_data(first, -2, 4), Ok(PM_VISIBLE));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [45, 50], [32, 32]), Err(ENOSPC));
+        assert_eq!(windows.pm_placement(first), Some((normal, PM_VISIBLE)));
+        assert!(windows.pm_visible(child));
+        assert_eq!(windows.position_pm_batch_with_icons(20, placements.into_iter(), [640, 350], [32, 32]), Ok(()));
+        assert_eq!(windows.pm_placement(first), Some(([8, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
+        assert_eq!(windows.pm_placement(second), Some(([57, 14, 32, 32], PM_VISIBLE | PM_MINIMIZED)));
+        assert!(windows.pm_surface_placement(first).is_some());
+        assert!(!windows.pm_visible(child));
+        assert!(windows.pm_surface_placement(child).is_none());
+        let restore = PmPlacement { window: first, bounds: normal, visible: true, frame: PmFramePlacement::Restore,
+            ..PmPlacement::default() };
+        assert_eq!(windows.position_pm_batch(20, core::iter::once(Ok(restore))), Ok(()));
+        assert!(windows.pm_visible(child));
+        assert!(windows.pm_surface_placement(child).is_some());
     }
 
     #[test]

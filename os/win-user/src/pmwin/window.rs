@@ -51,6 +51,7 @@ pub const SWP_SHOW: u32 = 8;
 pub const SWP_HIDE: u32 = 0x0010;
 pub const SWP_NOREDRAW: u32 = 0x0020;
 pub const SWP_NOADJUST: u32 = 0x0040;
+pub const SWP_MINIMIZE: u32 = 0x0400;
 pub const SWP_MAXIMIZE: u32 = 0x0800;
 pub const SWP_RESTORE: u32 = 0x1000;
 
