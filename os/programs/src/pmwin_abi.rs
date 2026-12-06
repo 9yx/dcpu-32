@@ -5,7 +5,7 @@ use dcpu32_user::{
     pthread::thread_self, read, write, EAGAIN, EINTR, EIO, O_CLOEXEC, O_RDWR, O_WRONLY,
 };
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, pmgre::ClipRegionEdit, region::RegionHandle, Gpi, MixMode, Rect};
-use dcpu32_win_user::pmwin::{Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
+use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineTextOperation, Message, MessageHookKind, PostStamp, QueueApi, QueueLease, RectL,
     SendHookMessage, Thread, PM_MODEL_2X, PM_NOREMOVE, PM_REMOVE, WM_QUIT};
 use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::pmwin::{DB_AREAATTRS, DB_AREAMIXMODE, DB_DESTINVERT, DB_DLGBORDER, DB_INTERIOR,
@@ -226,6 +226,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_clip_edit,
     engine_clip_query,
     engine_clip_select,
+    engine_text,
 };
 
 extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {
@@ -238,6 +239,62 @@ extern "C" fn engine_clip_edit<'a>(ps: &mut Gpi<'a>, request: &ClipRegionEdit<'a
 
 extern "C" fn engine_clip_select<'a>(ps: &mut Gpi<'a>, next: Option<&'a RegionHandle>) -> i32 {
     ps.select_owned_clip_region(next).map_or(0, |kind| kind as i32)
+}
+
+extern "C" fn engine_text(ps: &mut Gpi<'_>, operation: &mut EngineTextOperation<'_>) -> i32 {
+    use dcpu32_gpi::pmgre;
+    let read = |bytes: &[u8], offset| i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    match operation {
+        EngineTextOperation::Draw(at, bytes) => ps.draw_status(|ps| {
+            crate::gpi_window_dc::select_system_font(ps)?;
+            ps.set_position(*at)?;
+            ps.char_string(None, bytes)
+        }).unwrap_or(0),
+        EngineTextOperation::SetColors(foreground, background) => {
+            let _ = pmgre::gre_entry6(ps, 1, *foreground, 0, 0, pmgre::SET_ATTRIBUTE);
+            pmgre::gre_entry6(ps, 2, *background, 0, 0, pmgre::SET_ATTRIBUTE).unwrap_or(0)
+        }
+        EngineTextOperation::GetColors(out) => {
+            let mut bundle = [0; 8];
+            if pmgre::gre_entry6_query(ps, 2, 3, &mut bundle, 0, pmgre::QUERY_ATTRS).is_err() { return 0; }
+            let (foreground, background) = (read(&bundle, 0), read(&bundle, 4));
+            **out = [if foreground == -3 { 7 } else { foreground }, if background == -3 { 0 } else { background }];
+            1
+        }
+        EngineTextOperation::Extent(bytes, out) => {
+            if bytes.is_empty() {
+                **out = dcpu32_gpi::Point::default();
+                return 1;
+            }
+            let mut box_points = [dcpu32_gpi::Point::default(); 5];
+            if crate::gpi_window_dc::select_system_font(ps).is_err()
+                || ps.query_text_box(None, bytes, &mut box_points).is_err()
+            {
+                return 0;
+            }
+            let Some(width) = box_points[2].x.checked_sub(box_points[0].x) else { return 0; };
+            let Some(height) = box_points[0].y.checked_sub(box_points[1].y) else { return 0; };
+            **out = dcpu32_gpi::Point::new(width, height);
+            1
+        }
+        EngineTextOperation::FontAttributes(out) => {
+            let mut metrics = [0; 116];
+            if crate::gpi_window_dc::select_system_font(ps).is_err()
+                || ps.current_font_metrics(&mut metrics).is_err()
+            {
+                return 0;
+            }
+            **out = EngineFontAttributes {
+                average_width: read(&metrics, 100),
+                maximum_increment: read(&metrics, 104),
+                baseline_extent: read(&metrics, 112),
+                maximum_ascender: read(&metrics, 76),
+                maximum_descender: read(&metrics, 80),
+                external_leading: read(&metrics, 96),
+            };
+            1
+        }
+    }
 }
 
 fn device_rect(rect: RectL) -> Rect {

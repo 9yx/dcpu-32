@@ -5968,6 +5968,7 @@ fn check_window_state(
     check_window_dc_overdraw(&entry, thread, dc_api.open, root, child)?;
     check_engine_regions(&entry, dc_api.open, root, child)?;
     check_engine_clip(&entry, dc_api.open, child)?;
+    check_engine_text(&entry)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8041,7 +8042,7 @@ fn check_engine_regions(
 
     // Keep the region operation's stack independent of the window regression.
     // The resolved function pointers and window handles are process-wide.
-    run_engine_region_probe(move || {
+    run_engine_probe(move || {
         let initial = Rect::new(10, 20, 40, 60);
         let mut foreign_region = Box::write(Box::new_uninit(), None);
         with_window_raster(open, other_window, |ps| {
@@ -8090,7 +8091,7 @@ fn check_engine_regions(
     })
 }
 
-fn run_engine_region_probe<F: FnOnce() -> Result<(), u32> + Send + 'static>(visit: F) -> Result<(), u32> {
+fn run_engine_probe<F: FnOnce() -> Result<(), u32> + Send + 'static>(visit: F) -> Result<(), u32> {
     unsafe extern "C" fn run<F: FnOnce() -> Result<(), u32>>(argument: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         let visit = unsafe { Box::from_raw(argument.cast::<F>()) };
         core::ptr::without_provenance_mut(visit().err().unwrap_or(0) as usize)
@@ -8148,7 +8149,7 @@ fn check_engine_clip(
     let bounds: extern "C" fn(&mut Gpi<'_>, &RegionHandle, &mut Rect) -> i32 =
         unsafe { core::mem::transmute(entry(515, b"ENGGETRGNBOX")?) };
 
-    run_engine_region_probe(move || {
+    run_engine_probe(move || {
         let mut implicit = Box::write(Box::new_uninit(), None);
         let mut explicit = Box::write(Box::new_uninit(), None);
         let mut offscreen = Box::write(Box::new_uninit(), None);
@@ -8206,6 +8207,72 @@ fn check_engine_clip(
         {
             return Err(line!());
         }
+        device.destroy(None).map_err(|_| line!())
+    })
+}
+
+#[inline(never)]
+fn check_engine_text(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        DeviceContext, Gpi, Point, Rgb,
+    };
+    use dcpu32_win_user::pmwin::{EngineFontAttributes, EngineString};
+
+    let draw: extern "C" fn(&mut Gpi<'_>, &Point, &EngineString<'_>) -> i32 =
+        unsafe { core::mem::transmute(entry(519, b"ENGTEXTOUT")?) };
+    let set_colors: extern "C" fn(&mut Gpi<'_>, i32, i32) -> i32 =
+        unsafe { core::mem::transmute(entry(544, b"ENGSETTEXTCOLORS")?) };
+    let colors: extern "C" fn(&mut Gpi<'_>, &mut [i32; 2]) -> i32 =
+        unsafe { core::mem::transmute(entry(545, b"ENGGETTEXTCOLORS")?) };
+    let extent: extern "C" fn(&mut Gpi<'_>, &EngineString<'_>, &mut Point) -> i32 =
+        unsafe { core::mem::transmute(entry(546, b"ENGGETTEXTEXTENT")?) };
+    let font: extern "C" fn(&mut Gpi<'_>, &mut EngineFontAttributes) -> i32 =
+        unsafe { core::mem::transmute(entry(547, b"ENGGETFONTATTRIBUTES")?) };
+
+    run_engine_probe(move || {
+        let mut pixels = [0; 32 * 24];
+        let mut bitmap_bytes = [0; 4 * 24];
+        let mut bitmap_colors = [Rgb::BLACK, Rgb::WHITE];
+        let mut storage = paint_storage();
+        let dc = NativeDc::default();
+        let context = DeviceContext::memory(&mut pixels, 32, 24, &[Rgb::BLACK, Rgb::WHITE]).map_err(|_| line!())?;
+        let mut device = NativeDevice::new(context, &dc, &mut storage).map_err(|_| line!())?;
+        let ps = device.create(Point::new(32, 24), PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let format = BitmapInfo { width: 32, height: 24, bits: 1 };
+        let mut bitmap = Some(ps.create_bitmap(format, None, &mut bitmap_bytes, &mut bitmap_colors).map_err(|_| line!())?);
+        ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
+
+        let mut attributes = EngineFontAttributes::default();
+        let mut pair = [0; 2];
+        let text = EngineString { bytes: b"AB" };
+        let mut size = Point::new(-1, -1);
+        if colors(ps, &mut pair) != 1 || pair != [7, 0]
+            || set_colors(ps, i32::MIN, 2) != 1 || colors(ps, &mut pair) != 1 || pair != [7, 2]
+            || set_colors(ps, 1, 2) != 1 || colors(ps, &mut pair) != 1 || pair != [1, 2]
+            || set_colors(ps, -2, 0) != 1 || colors(ps, &mut pair) != 1 || pair != [-2, 0]
+            || font(ps, &mut attributes) != 1
+            || attributes != (EngineFontAttributes {
+                average_width: 8, maximum_increment: 8, baseline_extent: 14,
+                maximum_ascender: 11, maximum_descender: 3, external_leading: 0,
+            })
+            || extent(ps, &EngineString { bytes: b"" }, &mut size) != 1 || size != Point::default()
+            || extent(ps, &EngineString { bytes: b"A" }, &mut size) != 1 || size != Point::new(8, 14)
+            || extent(ps, &text, &mut size) != 1 || size != Point::new(16, 14)
+            || draw(ps, &Point::new(4, 8), &text) != 1 || ps.position() != Point::new(20, 8)
+        {
+            return Err(line!());
+        }
+        let mut scans = [0; 4 * 24];
+        let mut palette = [Rgb::BLACK; 2];
+        if ps.query_bitmap_bits(0, 24, 1, &mut palette, &mut scans) != Ok(24)
+            || palette != [Rgb::BLACK, Rgb::WHITE]
+            || scans.iter().all(|byte| *byte == 0)
+            || scans.chunks_exact(4).any(|row| row[0] & 0xf0 != 0 || row[2] & 0x0f != 0 || row[3] != 0)
+        {
+            return Err(line!());
+        }
+        ps.set_bitmap(&mut bitmap).map_err(|_| line!())?;
         device.destroy(None).map_err(|_| line!())
     })
 }

@@ -18,6 +18,8 @@ EngCreateRectRgn、EngSetRectRgn、EngOffsetRgn、EngGetRgnBox、EngRectInRegion
 
 EngGetClipBox、EngIntersectClipRect 和 EngExcludeClipRect 使用设备坐标，包含右边界和上边界。裁剪区域为空时，EngGetClipBox 返回全零边界。未选择区域时，调用方为第一次矩形编辑提供区域句柄。EngGetClipRgn 返回选中的区域，EngSetClipRgn 在替换或清除选择时释放原句柄。返回的复杂度描述实际裁剪区域，该区域遵循图形服务通过 9P 提供的窗口可见性。
 
+EngTextOut 使用选中的 GPI 字体从指定位置绘制文本。EngSetTextColors 设置前景色和背景色，EngGetTextColors 读取字符颜色。EngGetTextExtent 返回 GPI 文本框的宽度和高度。EngGetFontAttributes 返回当前字体度量中的六项数值。原生文本调用通过 EngineString 接收字节切片。 未选择字体时，演示空间使用系统字体。
+
 图形服务通过 `/dev/pmqueue` 为对象窗口分配 HWND，并将其与 HMQ 关联。应用程序通过 WinRegisterClass 注册私有类，并通过 WinQueryClassInfo 读取其描述。WinCreateWindow 从已注册类创建对象窗口，并用 WM_CREATE 和 WM_ADJUSTWINDOWPOS 调用其窗口过程。WinQueryWindowPos 返回结果几何形状。WinDispatchMsg 将 QMSG 中的消息传递给窗口过程并返回其结果。WinDestroyWindow 通过 WM_DESTROY 通知父窗口和子窗口。服务撤销子树的 HWND，并删除发往它的消息。
 
 WinPostMsg 将消息定向到窗口的队列，HWND 为零时使用当前线程的队列。WinGetMsg 和 WinPeekMsg 选择指定窗口及其子窗口的消息。WinCreateWindow 支持无附加类数据的私有类、对象窗口、桌面窗口以及同一线程中的子窗口。

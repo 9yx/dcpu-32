@@ -721,4 +721,29 @@ pub struct QueueApi {
     pub engine_clip_select: for<'a> extern "C" fn(
         &mut dcpu32_gpi::Gpi<'a>, Option<&'a dcpu32_gpi::region::RegionHandle>,
     ) -> i32,
+    pub engine_text: extern "C" fn(&mut dcpu32_gpi::Gpi<'_>, &mut EngineTextOperation<'_>) -> i32,
+}
+
+#[repr(C)]
+pub struct EngineString<'a> {
+    pub bytes: &'a [u8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineFontAttributes {
+    pub average_width: i32,
+    pub maximum_increment: i32,
+    pub baseline_extent: i32,
+    pub maximum_ascender: i32,
+    pub maximum_descender: i32,
+    pub external_leading: i32,
+}
+
+pub enum EngineTextOperation<'a> {
+    Draw(dcpu32_gpi::Point, &'a [u8]),
+    SetColors(i32, i32),
+    GetColors(&'a mut [i32; 2]),
+    Extent(&'a [u8], &'a mut dcpu32_gpi::Point),
+    FontAttributes(&'a mut EngineFontAttributes),
 }
