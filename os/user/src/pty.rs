@@ -101,6 +101,7 @@ pub enum PtyControl {
     Drain,
     SendBreak,
     TakeEvents,
+    AttributesDrainReady,
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +207,7 @@ impl Pair {
                     self.drain()?;
                 }
             }
+            PtyControl::AttributesDrainReady => self.drain()?,
             // A byte stream has no serial line on which to transmit a break.
             PtyControl::SendBreak => (),
             PtyControl::TakeEvents => {

@@ -156,9 +156,15 @@ void _start(void) {
     pthread_attr_t attrs;
     check(pthread_attr_init(&attrs) == 0);
     check(pthread_attr_setinheritsched(&attrs, PTHREAD_EXPLICIT_SCHED) == 0);
-    check(pthread_attr_setschedpolicy(&attrs, SCHED_FIFO) == 0);
-    priority.sched_priority = 2;
-    check(pthread_attr_setschedparam(&attrs, &priority) == 0);
+    check(pthread_attr_setschedpolicy(&attrs, SCHED_SPORADIC) == 0);
+    struct sched_param sporadic = {
+        .sched_priority = 9,
+        .sched_ss_low_priority = 2,
+        .sched_ss_repl_period = { .tv_nsec = 20000000 },
+        .sched_ss_init_budget = { .tv_nsec = 2000000 },
+        .sched_ss_max_repl = 4,
+    };
+    check(pthread_attr_setschedparam(&attrs, &sporadic) == 0);
 
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     check(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
@@ -174,7 +180,7 @@ void _start(void) {
     check(close(master) == 0);
     check(pthread_attr_destroy(&attrs) == 0);
 
-    static const char ok[] = "pty-drain ok\n";
+    static const char ok[] = "pthread-pty-drain ok\n";
     check(write(STDOUT_FILENO, ok, sizeof(ok) - 1) == sizeof(ok) - 1);
     _Exit(0);
 }

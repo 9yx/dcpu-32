@@ -621,6 +621,7 @@ impl<N: Copy> Connection<N> {
                     Some(9) => PtyControl::Drain,
                     Some(10) => PtyControl::SendBreak,
                     Some(11) => PtyControl::TakeEvents,
+                    Some(12) => PtyControl::AttributesDrainReady,
                     _ => return Err(EINVAL),
                 };
                 if !body.done() || payload.len() < 4 { return Err(EINVAL); }

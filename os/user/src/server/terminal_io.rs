@@ -731,9 +731,22 @@ impl<D: BlockDevice> Server<'_, D> {
                 }
                 TerminalDrain::Pty { index, change } => {
                     let node = self.files.file_ref(index).node;
-                    let result = check_pty_change(self.terminal_control, caller, node, true)
-                        .and_then(|()| TerminalDrain::complete_pty(&mut self.fs, node, change));
+                    let operation = if change.is_some() {
+                        crate::pty::PtyControl::AttributesDrainReady
+                    } else {
+                        crate::pty::PtyControl::Drain
+                    };
+                    let ready = check_pty_change(self.terminal_control, caller, node, true)
+                        .and_then(|()| self.fs.pty_control(node, operation).map(|_| ()));
+                    if ready == Err(EAGAIN) || !(self.deferred_cpu_client)(caller) {
+                        continue;
+                    }
+                    let result = ready.and_then(|()| match change {
+                        Some(change) => TerminalDrain::complete_pty(&mut self.fs, node, Some(change)),
+                        None => Ok(()),
+                    });
                     if result == Err(EAGAIN) {
+                        (self.deferred_cpu_client)(0);
                         continue;
                     }
                     result

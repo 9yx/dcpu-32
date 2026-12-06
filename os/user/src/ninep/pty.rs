@@ -365,6 +365,28 @@ mod tests {
         assert_eq!(client.read(master, 12, &mut bytes), Ok(6));
         assert_eq!(&bytes[..6], b"output");
 
+        use crate::termios::{ECHO, ICANON, TCSADRAIN, TCOOFF, TCOON};
+        let raw = client.pty_attrs(slave, None).unwrap();
+        let cooked = crate::termios::Termios { c_lflag: ICANON | ECHO, ..raw };
+        client.pty_attrs(slave, Some((crate::termios::TCSANOW, cooked))).unwrap();
+        assert_eq!(client.pty_control(slave, PtyControl::Flow { action: TCOOFF }), Ok(0));
+        assert_eq!(client.write(master, 0, b"x\n"), Ok(2));
+        assert_eq!(client.pty_control(master, PtyControl::Drain), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::Drain), Err(EAGAIN));
+        for file in [master, slave] {
+            assert_eq!(client.pty_control(file, PtyControl::AttributesDrainReady), Err(EAGAIN));
+            assert_eq!(client.pty_attrs(file, Some((TCSADRAIN, raw))), Err(EAGAIN));
+        }
+        assert_eq!(client.pty_attrs(slave, None), Ok(cooked));
+        assert_eq!(client.pty_control(slave, PtyControl::Flow { action: TCOON }), Ok(0));
+        assert_eq!(client.pty_control(master, PtyControl::AttributesDrainReady), Ok(0));
+        assert_eq!(client.pty_control(slave, PtyControl::AttributesDrainReady), Ok(0));
+        assert_eq!(client.read(master, 0, &mut bytes), Ok(2));
+        assert_eq!(&bytes[..2], b"x\n");
+        assert_eq!(client.read(slave, 0, &mut bytes), Ok(2));
+        assert_eq!(&bytes[..2], b"x\n");
+        assert_eq!(client.pty_attrs(master, Some((TCSADRAIN, raw))), Ok(raw));
+
         let block = [0x5a; 256];
         let blocks = crate::pipe::CAPACITY / block.len();
         for _ in 0..blocks {
