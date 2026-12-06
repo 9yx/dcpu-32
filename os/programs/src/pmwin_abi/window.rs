@@ -9,7 +9,8 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateWindow, Message, Paint, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_BOTTOM, HWND_DESKTOP, HWND_OBJECT, HWND_TOP, OBJECT_WINDOW, SWP_HIDE, SWP_MOVE, SWP_NOADJUST,
     SWP_NOREDRAW, SWP_RESTORE, SWP_SHOW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS,
-    WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_MOVE, WM_SETFOCUS, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    QW_PARENT, WM_ACTIVATE, WM_CALCVALIDRECTS, WM_CREATE, WM_DESTROY, WM_ENABLE, WM_FOCUSCHANGE,
+    WM_MOVE, WM_PAINT, WM_SETFOCUS, WM_SETSELECTION, WM_SHOW, WM_SIZE, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -147,10 +148,6 @@ pub(super) extern "C" fn subclass_window(hwnd: u32, proc: Option<WindowProc>) ->
         let entry = table.procedures.iter_mut().flatten().find(|entry| entry.hwnd == hwnd)?;
         Some(core::mem::replace(&mut entry.proc, proc))
     }).flatten()
-}
-
-extern "C" fn default_object_proc(_: &mut Thread<'_>, _: u32, _: u32, _: usize, _: usize) -> usize {
-    0
 }
 
 pub(super) fn queue_descriptor(thread: &Thread<'_>) -> Option<(u32, i32)> {
@@ -703,7 +700,7 @@ pub(super) unsafe extern "C" fn register_class(
         let Some(slot) = classes.iter_mut().find(|class| class.is_none()) else { return false; };
         let mut bytes = [0; CLASS_NAME_LIMIT];
         bytes[..name.len()].copy_from_slice(name);
-        let info = ClassInfo { proc: Some(proc.unwrap_or(default_object_proc)), style, window_data };
+        let info = ClassInfo { proc: Some(proc.unwrap_or(def_window_proc)), style, window_data };
         *slot = Some(Class { name: bytes, len: name.len(), info });
         true
     }).unwrap_or(false))
@@ -1421,6 +1418,20 @@ pub(super) extern "C" fn query_focus(thread: &Thread<'_>, desktop: u32, lock: u3
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
 }
 
+pub(super) extern "C" fn query_active_window(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    let request = wire::window_request(u16::from(lock != 0), 0, wire::QUERY_ACTIVE_WINDOW, session_window(desktop));
+    window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+pub(super) extern "C" fn set_active_window(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
+    if session_window(desktop) != HWND_DESKTOP { return 0; }
+    let Some(queue) = queue_descriptor(thread) else { return 0; };
+    let begin = wire::window_request(0, 0, wire::BEGIN_ACTIVATION, session_window(target));
+    let Some(reply) = queue_record::<8>(queue.1, &begin) else { return 0; };
+    let [previous, target] = *reply.as_chunks::<4>().0 else { unreachable!() };
+    change_focus(thread, queue, u32::from_le_bytes(previous), u32::from_le_bytes(target))
+}
+
 pub(super) extern "C" fn set_capture(thread: &Thread<'_>, desktop: u32, target: u32) -> u32 {
     let request = wire::window_relation(wire::SET_CAPTURE, session_window(desktop), session_window(target));
     window_query(thread, &request).map(u32::from_le_bytes).unwrap_or_default()
@@ -1450,16 +1461,62 @@ pub(super) extern "C" fn set_focus(thread: &mut Thread<'_>, desktop: u32, target
     };
     let begin = wire::window_request(0, 0, wire::BEGIN_FOCUS, target);
     let Some(previous) = queue_reply(queue.1, &begin) else { return 0; };
+    change_focus(thread, queue, previous, target)
+}
+
+fn change_focus(thread: &mut Thread<'_>, queue: (u32, i32), previous: u32, target: u32) -> u32 {
     if previous == target { return 1; }
-    if previous != 0 { super::send_window(thread, previous, WM_SETFOCUS as u16, target as usize, 0); }
+    if previous != 0 { super::send_window(thread, previous, WM_FOCUSCHANGE as u16, target as usize, 0); }
     if queue_descriptor(thread) != Some(queue) { return 0; }
     let commit = wire::window_request(0, 0, wire::COMMIT_FOCUS, target);
     let committed = queue_reply(queue.1, &commit) == Some(1);
-    if committed && target != 0 { super::send_window(thread, target, WM_SETFOCUS as u16, previous as usize, 1); }
+    if committed && target != 0 { super::send_window(thread, target, WM_FOCUSCHANGE as u16, previous as usize, 1); }
     if queue_descriptor(thread) == Some(queue) {
         let _ = write_record(queue.1, &wire::window_request(0, 0, wire::END_FOCUS, 0));
     }
     u32::from(committed)
+}
+
+fn focus_notifications(thread: &mut Thread<'_>, hwnd: u32, other: usize, gaining: bool) {
+    if !gaining { super::send_window(thread, hwnd, WM_SETFOCUS as u16, other, 0); }
+    super::send_window(thread, hwnd, WM_SETSELECTION as u16, usize::from(gaining), 0);
+    if gaining { super::send_window(thread, hwnd, WM_SETFOCUS as u16, other, 1); }
+}
+
+pub(super) extern "C" fn def_window_proc(
+    thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize,
+) -> usize {
+    match id {
+        WM_FOCUSCHANGE => {
+            let parent = session_window(query_window(thread, hwnd, QW_PARENT, 0));
+            if parent > HWND_OBJECT {
+                super::send_window(thread, parent, WM_FOCUSCHANGE as u16, first, second);
+            } else if query_focus(thread, HWND_DESKTOP, 0) == hwnd && hwnd != 0 {
+                focus_notifications(thread, hwnd, first, second as u16 != 0);
+            }
+        }
+        WM_PAINT => { validate_rect(thread, hwnd, None, 0); }
+        _ => {}
+    }
+    0
+}
+
+fn frame_focus_change(thread: &mut Thread<'_>, frame: u32, other: usize, getting_focus: bool) {
+    let request = wire::window_relation(wire::APPLY_FRAME_FOCUS, frame, u32::from(getting_focus));
+    let Some(reply) = window_query::<8>(thread, &request) else { return; };
+    let [focused, changed] = *reply.as_chunks::<4>().0 else { unreachable!() };
+    let focused = u32::from_le_bytes(focused);
+    let activation_changed = changed != [0; 4];
+    if !getting_focus { focus_notifications(thread, focused, other, false); }
+    if activation_changed {
+        if getting_focus {
+            set_window_pos(thread, &WindowPos {
+                window: frame, flags: SWP_ZORDER, behind: HWND_TOP, ..WindowPos::default()
+            });
+        }
+        super::send_window(thread, frame, WM_ACTIVATE as u16, usize::from(getting_focus), focused as usize);
+    }
+    if getting_focus { focus_notifications(thread, focused, other, true); }
 }
 
 pub(super) extern "C" fn enable_window(thread: &mut Thread<'_>, hwnd: u32, enable: u32) -> u32 {

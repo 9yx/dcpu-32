@@ -10,7 +10,7 @@ use dcpu32_win_user::pmwin::{
     ClipboardBuffer, ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, RectL, Thread, WindowPos, WindowProc, DESKTOP_WINDOW,
     HWND_DESKTOP, HWND_OBJECT, HWND_TOP, PM_REMOVE, QW_BOTTOM, QW_FRAMEOWNER, QW_NEXT, QW_OWNER, QW_PARENT, QW_PREV, QW_TOP,
     SWP_MOVE, SWP_NOADJUST, SWP_NOREDRAW, SWP_SIZE, SWP_ZORDER, WM_ADJUSTWINDOWPOS, WM_CREATE, WM_DESTROY, WM_ENABLE,
-    WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_PAINT, WM_QUIT, WM_FOCUSCHANGE, WM_SHOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 use dcpu32_win_user::Point;
 
@@ -117,7 +117,7 @@ extern "C" fn window_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, firs
             ENABLE_TRACE.store((ENABLE_TRACE.load(Relaxed) << 4) | marker, Release);
             0
         }
-        WM_SETFOCUS => {
+        WM_FOCUSCHANGE => {
             let address = FOCUS_QUERY.load(Acquire);
             if address == 0 { return 0; }
             let query: QueryFocus = unsafe { core::mem::transmute(address) };
@@ -1006,6 +1006,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, &mut thread)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
+    check_active_window(&entry, &mut thread, hab)?;
 
     let mut receiver = 0;
     let arg = (&mut test as *mut SendTest).cast();
@@ -1086,6 +1087,88 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         return Err(line!());
     }
     Ok(())
+}
+
+#[inline(never)]
+fn check_active_window(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::CreateStdWindow;
+    let register: unsafe extern "C" fn(&Thread<'_>, u32, *const u8, Option<WindowProc>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(3, b"WINREGISTERCLASS")?) };
+    let default = entry(178, b"WINDEFWINDOWPROC")?;
+    let create: unsafe extern "C" fn(&mut Thread<'_>, &CreateStdWindow) -> u32 =
+        unsafe { core::mem::transmute(entry(140, b"WINCREATESTDWINDOW")?) };
+    let activate: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(79, b"WINSETACTIVEWINDOW")?) };
+    let active: QueryFocus = unsafe { core::mem::transmute(entry(80, b"WINQUERYACTIVEWINDOW")?) };
+    let focus: QueryFocus = unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    let set_focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let lock: LockWindow = unsafe { core::mem::transmute(entry(38, b"WINLOCKWINDOW")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let data: extern "C" fn(&Thread<'_>, u32, i16) -> u32 =
+        unsafe { core::mem::transmute(entry(31, b"WINQUERYWINDOWULONG")?) };
+    let relation: extern "C" fn(&Thread<'_>, u32, u16, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(25, b"WINQUERYWINDOW")?) };
+    let name = c"ActiveClient".as_ptr().cast();
+    DEFAULT_FOCUS_PROC.store(default as usize, Relaxed);
+    if unsafe { register(thread, hab, name, Some(active_client_proc), 0, 0) } != 1 {
+        return Err(line!());
+    }
+
+    let flags = 0;
+    let new_frame = |thread: &mut Thread<'_>, client: &mut u32| unsafe {
+        create(thread, &CreateStdWindow {
+            parent: HWND_DESKTOP, style: 0, flags: &flags, client_class: name,
+            title: core::ptr::null(), client_style: 0, module: 0, id: 21, client,
+        })
+    };
+    let mut first_client = 0;
+    let mut second_client = 0;
+    let first = new_frame(thread, &mut first_client);
+    let second = new_frame(thread, &mut second_client);
+    ACTIVE_TRACE.store(0, Relaxed);
+    if [first, second, first_client, second_client].contains(&0)
+        || activate(thread, HWND_DESKTOP, first) != 1 || focus(thread, HWND_DESKTOP, 0) != first_client
+        || active(thread, DESKTOP_WINDOW, 1) != first || lock(thread, first, 0) != first
+        || relation(thread, HWND_DESKTOP, QW_TOP, 0) != first
+        || data(thread, first, 24) != first_client || ACTIVE_TRACE.load(Relaxed) != 0x13
+    {
+        return Err(line!());
+    }
+    if activate(thread, HWND_DESKTOP, second_client) != 1 || focus(thread, HWND_DESKTOP, 0) != second_client
+        || active(thread, HWND_DESKTOP, 0) != second || ACTIVE_TRACE.load(Relaxed) != 0x134213
+    {
+        return Err(line!());
+    }
+    if set_focus(thread, HWND_DESKTOP, first) != 1 || data(thread, first, 24) != first
+        || activate(thread, HWND_DESKTOP, second_client) != 1 || activate(thread, HWND_DESKTOP, first_client) != 1
+        || focus(thread, HWND_DESKTOP, 0) != first || activate(thread, HWND_DESKTOP, HWND_OBJECT) != 0
+        || set_focus(thread, HWND_DESKTOP, 0) != 1 || active(thread, HWND_DESKTOP, 0) != 0
+        || destroy(thread, second) != 1 || destroy(thread, first) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+static DEFAULT_FOCUS_PROC: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_TRACE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn active_client_proc(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
+    use dcpu32_win_user::pmwin::{WM_ACTIVATE, WM_SETFOCUS};
+    let event = match id {
+        WM_FOCUSCHANGE => {
+            let proc: WindowProc = unsafe { core::mem::transmute(DEFAULT_FOCUS_PROC.load(Relaxed)) };
+            return proc(thread, hwnd, id, first, second);
+        }
+        WM_ACTIVATE => if first != 0 { 1 } else { 2 },
+        WM_SETFOCUS => if second != 0 { 3 } else { 4 },
+        _ => return window_proc(thread, hwnd, id, first, second),
+    };
+    ACTIVE_TRACE.store((ACTIVE_TRACE.load(Relaxed) << 4) | event, Relaxed);
+    0
 }
 
 #[inline(never)]

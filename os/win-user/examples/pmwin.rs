@@ -703,6 +703,24 @@ pub extern "C" fn WINQUERYFOCUS(thread: &Thread<'_>, desktop: u32, lock: u32) ->
     unsafe { (DCPU32_PMWIN_QUEUE.query_focus)(thread, desktop, lock) }
 }
 
+#[link_section = ".text.os2.79"]
+#[no_mangle]
+pub extern "C" fn WINSETACTIVEWINDOW(thread: &mut Thread<'_>, desktop: u32, target: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.set_active_window)(thread, desktop, target) }
+}
+
+#[link_section = ".text.os2.80"]
+#[no_mangle]
+pub extern "C" fn WINQUERYACTIVEWINDOW(thread: &Thread<'_>, desktop: u32, lock: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_active_window)(thread, desktop, lock) }
+}
+
+#[link_section = ".text.os2.178"]
+#[no_mangle]
+pub extern "C" fn WINDEFWINDOWPROC(thread: &mut Thread<'_>, hwnd: u32, id: u32, first: usize, second: usize) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.def_window_proc)(thread, hwnd, id, first, second) }
+}
+
 #[link_section = ".text.os2.95"]
 #[no_mangle]
 pub extern "C" fn WINSETPOINTERPOS(thread: &Thread<'_>, desktop: u32, x: i16, y: i16) -> u32 {

@@ -32,7 +32,9 @@ WinIsWindowEnabled はウィンドウ自身の WS_DISABLED ビットを読み取
 
 WinEnableWindowUpdate は WM_SHOW なしでウィンドウとそのサブツリーの可視性を変更する。アプリケーションウィンドウの可視性を復元するとき、グラフィックスサービスはそのクライアント領域全体を無効化する。デスクトップが非表示の間、そのサーフェスは出力に参加しない。
 
-WinSetFocus はデスクトップ内のフォーカスを変更し、同期的に WM_SETFOCUS を送信する。フォーカス喪失通知では WinQueryFocus はまだ以前の HWND を返し、フォーカス獲得通知では既に新しいものを返す。ウィンドウの破棄は WM_DESTROY の前にフォーカスを解除する。要求に応じて、WinQueryFocus は返された HWND をロックする。ウィンドウのアクティブ化とフォーカスを介したハードウェア入力の配信はまだ未解決である。
+WinSetFocus はデスクトップ内のフォーカスを変更し、WM_FOCUSCHANGE を同期的に送る。フォーカス喪失時には WinQueryFocus が以前の HWND を返し、獲得時には新しい HWND を返す。破棄されるウィンドウは WM_DESTROY の前にフォーカスを失う。WinQueryFocus は返した HWND をロックできる。
+
+WinSetActiveWindow は対象ウィンドウのフレームを特定し、保存されたフォーカスを復元する。最初のアクティブ化時は FID_CLIENT またはフレーム自体がフォーカスを得る。WinQueryActiveWindow はアクティブなフレームをロックできる。標準フレームと WinDefWindowProc は WM_FOCUSCHANGE を処理し、WM_ACTIVATE、WM_SETSELECTION、WM_SETFOCUS を送る。WinDefWindowProc は WM_PAINT の更新領域も検証する。その他の既定メッセージは今後の実装項目である。グラフィックスサービスはフォーカス、表示状態、有効状態、モーダルウィンドウに従ってハードウェアのキー入力を配信する。
 
 WinSetPointerPos と WinQueryPointerPos はグラフィックスサービスのポインタ位置を使用する。座標は画面の左下隅から測定される。WinSetPointerPos はそれらを画面の端にクランプし、現在のポインタ拘束領域を考慮する。
 

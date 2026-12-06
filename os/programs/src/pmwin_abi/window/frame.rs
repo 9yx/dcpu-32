@@ -2,7 +2,8 @@ use dcpu32_win_user::pmwin::{
     ClassInfo, CreateStdWindow, CreateWindow, FrameControls, FrameCreateData, FrameInsets, FrameMetrics,
     RectL, Thread, WindowPos, FID_CLIENT, FID_SIZEBORDER, FID_SYSMENU, FS_BORDER, FS_DLGBORDER,
     FS_NOBYTEALIGN, FS_SIZEBORDER, WindowParams, HWND_BOTTOM, HWND_DESKTOP, HWND_TOP, WC_FRAME, WM_CALCFRAMERECT,
-    WM_PAINT, WM_SETWINDOWPARAMS, WM_SIZE, WPM_CCHTEXT, WPM_TEXT,
+    WM_ACTIVATE, WM_FOCUSCHANGE, WM_PAINT, WM_SETFOCUS, WM_SETSELECTION, WM_SETWINDOWPARAMS,
+    WM_SIZE, WPM_CCHTEXT, WPM_TEXT,
 };
 
 use super::{
@@ -46,6 +47,15 @@ const FRAME_FLAGS_PRESENT: u32 = 1 << 31;
 
 extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
+        WM_FOCUSCHANGE => {
+            super::frame_focus_change(thread, hwnd, first, second as u16 != 0);
+            0
+        }
+        WM_ACTIVATE | WM_SETFOCUS | WM_SETSELECTION => {
+            let client = window_from_id(thread, hwnd, FID_CLIENT);
+            if client != 0 { super::super::send_window(thread, client, message as u16, first, second); }
+            0
+        }
         WM_SIZE if frame_flags(thread, hwnd).is_some() => {
             position_controls(thread, hwnd);
             0
@@ -198,12 +208,14 @@ fn paint_control(thread: &Thread<'_>, hwnd: u32, title: bool) -> usize {
     0
 }
 
-extern "C" fn control_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, _: usize, _: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, false) } else { 0 }
+extern "C" fn control_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    if message == WM_PAINT { paint_control(thread, hwnd, false) }
+    else { super::def_window_proc(thread, hwnd, message, first, second) }
 }
 
-extern "C" fn title_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, _: usize, _: usize) -> usize {
-    if message == WM_PAINT { paint_control(thread, hwnd, true) } else { 0 }
+extern "C" fn title_proc(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    if message == WM_PAINT { paint_control(thread, hwnd, true) }
+    else { super::def_window_proc(thread, hwnd, message, first, second) }
 }
 
 pub(super) fn title_params(

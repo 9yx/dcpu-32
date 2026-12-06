@@ -1967,11 +1967,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                     self.pm_queues.set_reply(queue, 1);
                     return Ok(record.len());
                 }
-                if operation == pm_queue::QUERY_FOCUS && window == 1 && u32::from_le_bytes(range) <= 1 {
+                if matches!(operation, pm_queue::QUERY_FOCUS | pm_queue::QUERY_ACTIVE_WINDOW)
+                    && window == 1 && u32::from_le_bytes(range) <= 1
+                {
                     let process = self.pm_queues.query_process(queue)?;
-                    let focused = self.windows.pm_focus();
-                    if focused != 0 && range[0] != 0 { self.lock_pm_window(process, focused, true)?; }
-                    self.pm_queues.set_reply(queue, focused);
+                    let result = if operation == pm_queue::QUERY_FOCUS { self.windows.pm_focus() }
+                        else { self.windows.pm_active_window() };
+                    if result != 0 && range[0] != 0 { self.lock_pm_window(process, result, true)?; }
+                    self.pm_queues.set_reply(queue, result);
                     return Ok(record.len());
                 }
                 if operation == pm_queue::QUERY_ENABLED && range == [0; 4] {
@@ -2140,6 +2143,18 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                             1
                         };
                         self.pm_queues.set_reply(queue, reply);
+                        return Ok(record.len());
+                    }
+                    pm_queue::BEGIN_ACTIVATION if range == [0; 4] => {
+                        let target = self.windows.pm_activation_target(window)?;
+                        if Self::pm_destruction_pending(&self.pm_queues, &self.windows, target) { return Err(EBUSY); }
+                        let previous = self.windows.begin_pm_focus(process, queue, target)?;
+                        self.pm_queues.set_pair_reply(queue, [previous, target]);
+                        return Ok(record.len());
+                    }
+                    pm_queue::APPLY_FRAME_FOCUS if u32::from_le_bytes(range) <= 1 => {
+                        let result = self.windows.apply_pm_frame_focus(queue, window, range[0] != 0)?;
+                        self.pm_queues.set_pair_reply(queue, result);
                         return Ok(record.len());
                     }
                     pm_queue::END_FOCUS if range == [0; 4] && window == 0 => {

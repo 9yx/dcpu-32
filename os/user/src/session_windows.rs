@@ -572,6 +572,7 @@ pub(crate) struct SessionWindows {
     pm_update_lock: Option<PmUpdateLock>,
     pm_visibility_lock: Option<(u32, u32, NonZeroU32)>,
     pm_focus: u32,
+    pm_active: u32,
     pm_paint_generation: u64,
     pm_focus_change: Option<PmFocusChange>,
     pm_locks: [Option<PmWindowLock>; MAX_WINDOWS],
@@ -597,7 +598,7 @@ impl SessionWindows {
             pm_desktop_damage: PmDamage::Empty,
             pm_classes: [[0; PM_CLASS_BYTES]; MAX_WINDOWS], pm_root_enabled: [true; 2], pm_root_visible: [true, false],
             pm_update_lock: None, pm_visibility_lock: None,
-            pm_focus: 0, pm_focus_change: None, pm_paint_generation: 0,
+            pm_focus: 0, pm_active: 0, pm_focus_change: None, pm_paint_generation: 0,
             pm_locks: [None; MAX_WINDOWS],
             pm_enumerations: [const { None }; PM_ENUMERATIONS], next_pm_enumeration: 1,
             stack: [None; MAX_WINDOWS], next: 1, next_sibling_order: 1, focus: None, system_modal: None,
@@ -1309,6 +1310,56 @@ impl SessionWindows {
         self.pm_focus
     }
 
+    pub(crate) fn pm_active_window(&self) -> u32 {
+        self.pm_active
+    }
+
+    fn repair_pm_focus(&mut self) {
+        if !self.pm_exists(self.pm_focus) {
+            self.pm_focus = 0;
+            self.pm_active = 0;
+        }
+        if !self.pm_exists(self.pm_active) { self.pm_active = 0; }
+    }
+
+    fn pm_parent_frame(&self, mut hwnd: u32) -> Option<u32> {
+        while let Some(window) = self.pm_window(hwnd) {
+            if self.pm_class_name(hwnd) == Some(b"#1") { return Some(hwnd); }
+            hwnd = window.parent;
+        }
+        None
+    }
+
+    pub(crate) fn pm_activation_target(&self, requested: u32) -> Result<u32, u32> {
+        let frame = self.pm_parent_frame(requested).ok_or(ENOENT)?;
+        let saved = self.query_pm_data(frame, 24, 4).unwrap_or_default();
+        if saved != 0 && self.pm_in_subtree(frame, saved) {
+            return Ok(saved);
+        }
+        Ok(self.pm_window_from_id(frame, 0x8008).unwrap_or(frame))
+    }
+
+    /// Apply a frame's default focus processing during the serialized focus change.
+    pub(crate) fn apply_pm_frame_focus(&mut self, queue: u32, frame: u32, gaining: bool) -> Result<[u32; 2], u32> {
+        let change = self.pm_focus_change.filter(|change| change.committed == gaining).ok_or(EPERM)?;
+        let focus = self.pm_focus;
+        if self.pm_queue(frame) != Some(queue) || self.pm_parent_frame(focus) != Some(frame) {
+            return Err(EPERM);
+        }
+        let mut changed = false;
+        if gaining {
+            let slot = self.pm_slot(frame).ok_or(ENOENT)?;
+            let (data, offset) = self.pm_data_range(slot, 24, 4)?;
+            data.write(offset, &focus.to_le_bytes());
+            changed = self.pm_active != frame;
+            self.pm_active = frame;
+        } else if self.pm_active == frame && self.pm_parent_frame(change.target) != Some(frame) {
+            self.pm_active = 0;
+            changed = true;
+        }
+        Ok([focus, u32::from(changed)])
+    }
+
     pub(crate) fn begin_pm_focus(&mut self, process: u32, queue: u32, target: u32) -> Result<u32, u32> {
         if self.pm_focus_change.is_some() { return Err(EBUSY); }
         if target != 0 && !self.pm_in_subtree(1, target) { return Err(ENOENT); }
@@ -1816,7 +1867,11 @@ impl SessionWindows {
                 if entry.is_some_and(|lease| lease.window == hwnd) { *entry = None; }
             }
             self.pm_damage[slot] = PmDamage::Empty;
-            if self.pm_focus == hwnd { self.pm_focus = 0; }
+            if self.pm_focus == hwnd {
+                self.pm_focus = 0;
+                self.pm_active = 0;
+            }
+            if self.pm_active == hwnd { self.pm_active = 0; }
             if self.pm_capture().is_some_and(|(_, window)| window == hwnd) {
                 self.capture = None;
             }
@@ -1869,7 +1924,7 @@ impl SessionWindows {
             self.release_pm(hwnd);
         }
         if self.pm_focus_change.is_some_and(|change| change.queue == queue) { self.pm_focus_change = None; }
-        if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
+        self.repair_pm_focus();
         self.replace_lost_pm_modal();
         self.reap_pm_locks(None);
         scope
@@ -2977,7 +3032,7 @@ impl SessionWindows {
             }
         }
         if self.pm_focus_change.is_some_and(|change| change.process == process) { self.pm_focus_change = None; }
-        if !self.pm_exists(self.pm_focus) { self.pm_focus = 0; }
+        self.repair_pm_focus();
         self.replace_lost_pm_modal();
         self.reap_pm_locks(Some(process));
         if self.pm_update_lock.is_some_and(|lock| lock.process == process || !self.pm_exists(lock.window)) {
@@ -2999,6 +3054,37 @@ impl SessionWindows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_activation_follows_authorized_default_focus_processing() {
+        let mut windows = SessionWindows::new();
+        let frame = windows.reserve_pm_configured(10, 20, PmWindowSpec {
+            parent: 1, class: b"#1", data: Some(SharedRam::allocate(74).unwrap()), ..PmWindowSpec::default()
+        }).unwrap();
+        let client = windows.reserve_pm(10, 20, frame, 0x8008).unwrap();
+        let sibling = windows.reserve_pm(10, 20, frame, 0x8010).unwrap();
+        let other = windows.reserve_pm(11, 21, 1, 0).unwrap();
+        assert_eq!(windows.pm_activation_target(frame), Ok(client));
+        assert_eq!(windows.pm_activation_target(other), Err(ENOENT));
+        assert_eq!(windows.begin_pm_focus(10, 20, sibling), Ok(0));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, true), Err(EPERM));
+        assert_eq!(windows.commit_pm_focus(20, sibling), Ok(()));
+        assert_eq!(windows.pm_active_window(), 0);
+        assert_eq!(windows.apply_pm_frame_focus(21, frame, true), Err(EPERM));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, true), Ok([sibling, 1]));
+        assert_eq!(windows.pm_active_window(), frame);
+        assert_eq!(windows.query_pm_data(frame, 24, 4), Ok(sibling));
+        assert_eq!(windows.end_pm_focus(20), Ok(()));
+
+        assert_eq!(windows.begin_pm_focus(11, 21, other), Ok(sibling));
+        assert_eq!(windows.apply_pm_frame_focus(20, frame, false), Ok([sibling, 1]));
+        assert_eq!(windows.pm_active_window(), 0);
+        assert_eq!(windows.commit_pm_focus(21, other), Ok(()));
+        assert_eq!(windows.end_pm_focus(21), Ok(()));
+        assert_eq!(windows.pm_activation_target(client), Ok(sibling));
+        windows.release_pm(sibling);
+        assert_eq!(windows.pm_activation_target(frame), Ok(client));
+    }
 
     #[test]
     fn pm_focus_is_published_between_notifications_and_cleared_on_teardown() {

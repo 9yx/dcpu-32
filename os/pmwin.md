@@ -30,7 +30,9 @@ WinIsWindowEnabled reads the window's own WS_DISABLED bit. WinEnableWindow chang
 
 WinEnableWindowUpdate changes the visibility of a window and its subtree without WM_SHOW. When restoring the visibility of an application window, the graphics service invalidates its entire client area. While the desktop is hidden, its surfaces do not participate in output.
 
-WinSetFocus changes the focus within the desktop and synchronously sends WM_SETFOCUS. On a focus-loss notification, WinQueryFocus still returns the previous HWND, while on a focus-gain notification it already returns the new one. Destroying a window removes the focus before WM_DESTROY. On request, WinQueryFocus locks the returned HWND. Window activation and delivery of hardware input via focus remain open.
+WinSetFocus changes focus within the desktop and synchronously sends WM_FOCUSCHANGE. WinQueryFocus returns the previous HWND during the loss callback and the new HWND during the gain callback. A window loses focus before WM_DESTROY. WinQueryFocus can lock the returned HWND.
+
+WinSetActiveWindow resolves the target's frame and restores its saved focus, using FID_CLIENT or the frame itself on first activation. WinQueryActiveWindow can lock the active frame. Standard frames and WinDefWindowProc process WM_FOCUSCHANGE and dispatch WM_ACTIVATE, WM_SETSELECTION and WM_SETFOCUS. WinDefWindowProc also validates WM_PAINT damage. Further default messages remain open. The graphics service routes hardware keys by focus, visibility, enabled state and the active modal window.
 
 WinSetPointerPos and WinQueryPointerPos use the graphics service pointer position. Coordinates are measured from the lower-left corner of the screen. WinSetPointerPos clamps them to the screen edges and takes the current pointer confinement region into account.
 
