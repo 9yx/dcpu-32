@@ -734,6 +734,10 @@ pub struct QueueApi {
     pub engine_bitmap_parameters: extern "C" fn(
         Option<&dcpu32_gpi::bitmap::Bitmap<'_>>, &mut dcpu32_gpi::bitmap::BitmapInfo,
     ) -> i32,
+    pub engine_blt: unsafe extern "C" fn(
+        &mut dcpu32_gpi::Gpi<'_>, &mut dcpu32_gpi::pmgre::BlitSource<'_, '_>,
+        *const dcpu32_gpi::Point, i32, i32, u32,
+    ) -> i32,
 }
 
 #[repr(C)]

@@ -236,6 +236,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     engine_bitmap_select: crate::gpi_files::set_bitmap,
     engine_bitmap_scans,
     engine_bitmap_parameters,
+    engine_blt: crate::gpi_files::bit_blt,
 };
 
 extern "C" fn engine_clip_query<'a>(ps: &Gpi<'a>) -> Option<&'a RegionHandle> {

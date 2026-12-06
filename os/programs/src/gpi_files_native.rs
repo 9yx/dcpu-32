@@ -1451,7 +1451,7 @@ extern "C" fn segment_wc_bit_blt<'a>(
     ps.draw_status(|ps| segments.wc_bit_blt(ps, bitmap, *points, rop, options)).unwrap_or(0)
 }
 
-unsafe extern "C" fn bit_blt(
+pub(crate) unsafe extern "C" fn bit_blt(
     ps: &mut Gpi<'_>, source: &mut BlitSource<'_, '_>, points: *const Point, count: i32, rop: i32, options: u32,
 ) -> i32 {
     let Ok(rop) = u8::try_from(rop) else { return 0; };

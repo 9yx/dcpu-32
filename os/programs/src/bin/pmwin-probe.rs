@@ -5970,6 +5970,7 @@ fn check_window_state(
     check_engine_clip(&entry, dc_api.open, child)?;
     check_engine_text(&entry)?;
     check_engine_bitmap(&entry)?;
+    check_engine_blits(&entry)?;
     check_scroll_children(&entry, thread, root, child)?;
     let move_child = |thread: &mut Thread<'_>, x, flags| set_pos(thread, &WindowPos {
         flags: SWP_MOVE | SWP_NOADJUST | flags, x, window: child, ..WindowPos::default()
@@ -8349,6 +8350,75 @@ fn check_engine_bitmap(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) ->
             return Err(line!());
         }
         device.destroy(None).map_err(|_| line!())
+    })
+}
+
+#[inline(never)]
+fn check_engine_blits(entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_gpi::{
+        bitmap::BitmapInfo, device::{NativeDc, NativeDevice, GPIA_ASSOC, GPIF_LONG, PU_PELS},
+        pmgre::BlitSource, DeviceContext, Gpi, Point, Rect, Rgb,
+    };
+
+    let copy: extern "C" fn(&mut Gpi<'_>, &mut BlitSource<'_, '_>, &Rect, &Point, u8) -> i32 =
+        unsafe { core::mem::transmute(entry(539, b"ENGBITBLT")?) };
+    let pattern: extern "C" fn(&mut Gpi<'_>, &Rect, u8) -> i32 =
+        unsafe { core::mem::transmute(entry(540, b"ENGPATBLT")?) };
+
+    run_engine_probe(move || {
+        let colors = [Rgb::BLACK, Rgb::WHITE];
+        let input = [0x80, 0x04, 0x20, 0x01, 0xaa, 0x55, 0xaa, 0x55];
+        let rect = Rect::new(0, 0, 32, 2);
+        let origin = Point::new(0, 0);
+        let size = Point::new(32, 2);
+        let format = BitmapInfo { width: 32, height: 2, bits: 1 };
+        let mut source_pels = [0; 64];
+        let mut source_bytes = [0; 8];
+        let mut source_colors = [Rgb::BLACK; 2];
+        let mut source_storage = paint_storage();
+        let source_dc = NativeDc::default();
+        let source_context = DeviceContext::memory(&mut source_pels, 32, 2, &colors).map_err(|_| line!())?;
+        let mut source_device = NativeDevice::new(source_context, &source_dc, &mut source_storage).map_err(|_| line!())?;
+        let source = source_device.create(size, PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let mut source_bitmap = Some(source.create_bitmap(format, Some((&input, &colors)), &mut source_bytes, &mut source_colors)
+            .map_err(|_| line!())?);
+        source.set_bitmap(&mut source_bitmap).map_err(|_| line!())?;
+
+        let mut target_pels = [0; 64];
+        let mut target_bytes = [0; 8];
+        let mut target_colors = [Rgb::BLACK; 2];
+        let mut target_storage = paint_storage();
+        let target_dc = NativeDc::default();
+        let target_context = DeviceContext::memory(&mut target_pels, 32, 2, &colors).map_err(|_| line!())?;
+        let mut target_device = NativeDevice::new(target_context, &target_dc, &mut target_storage).map_err(|_| line!())?;
+        let target = target_device.create(size, PU_PELS | GPIF_LONG | GPIA_ASSOC).map_err(|_| line!())?;
+        let mut target_bitmap = Some(target.create_bitmap(format, None, &mut target_bytes, &mut target_colors).map_err(|_| line!())?);
+        target.set_bitmap(&mut target_bitmap).map_err(|_| line!())?;
+
+        let mut output = [0; 8];
+        let mut palette = colors;
+        if copy(target, &mut BlitSource::Surface(Some(source)), &rect, &origin, 0xcc) != 1
+            || target.query_bitmap_bits(0, 2, 1, &mut palette, &mut output) != Ok(2) || output != input
+            || pattern(target, &rect, 0xcc) != 0
+            || target.query_bitmap_bits(0, 2, 1, &mut palette, &mut output) != Ok(2) || output != input
+        {
+            return Err(line!());
+        }
+        let mut scratch = [0; 64];
+        if copy(target, &mut BlitSource::WithinTarget(&mut scratch[..63]), &Rect::new(1, 0, 32, 2), &origin, 0xcc) != 0
+            || target.query_bitmap_bits(0, 2, 1, &mut palette, &mut output) != Ok(2) || output != input
+            || copy(target, &mut BlitSource::WithinTarget(&mut scratch), &Rect::new(1, 0, 32, 2), &origin, 0xcc) != 1
+            || target.query_bitmap_bits(0, 2, 1, &mut palette, &mut output) != Ok(2)
+            || output != [0xc0, 0x02, 0x10, 0x00, 0xd5, 0x2a, 0xd5, 0x2a]
+            || pattern(target, &rect, 0xff) != 1
+            || target.query_bitmap_bits(0, 2, 1, &mut palette, &mut output) != Ok(2) || output != [0xff; 8]
+        {
+            return Err(line!());
+        }
+        target.set_bitmap(&mut target_bitmap).map_err(|_| line!())?;
+        source.set_bitmap(&mut source_bitmap).map_err(|_| line!())?;
+        target_device.destroy(None).map_err(|_| line!())?;
+        source_device.destroy(None).map_err(|_| line!())
     })
 }
 
