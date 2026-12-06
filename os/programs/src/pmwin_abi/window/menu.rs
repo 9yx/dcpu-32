@@ -5,12 +5,13 @@ use dcpu32_win_user::pmwin::{
     MM_DELETEITEM, MM_INSERTITEM, MM_ITEMIDFROMPOSITION, MM_ITEMPOSITIONFROMID, MM_QUERYITEM,
     MM_QUERYITEMATTR, MM_QUERYITEMCOUNT, MM_QUERYITEMTEXT, MM_QUERYITEMTEXTLENGTH, MM_REMOVEITEM,
     MM_SETITEM, MM_SETITEMATTR, MM_SETITEMHANDLE, MM_SETITEMTEXT, OBJECT_WINDOW, QW_OWNER, QW_PARENT,
+    FID_SYSMENU, WM_PAINT, WM_UPDATEFRAME,
 };
 
 use super::{
     alloc::vec::Vec,
     create_named_window, def_window_proc, destroy_window, invalidate_rect, query_window,
-    queue_descriptor, read_resource_module, set_owner, show_window, ProcessWindows, WINDOWS,
+    queue_descriptor, read_resource_module, set_owner, show_window, window_from_id, ProcessWindows, WINDOWS,
 };
 
 pub(super) const CLASS_NAME: &[u8] = b"#4";
@@ -19,6 +20,8 @@ const MIS_TEXT: u16 = 1;
 const MIS_SUBMENU: u16 = 0x0010;
 const MENU_ATTRIBUTES: u16 = 0xf000;
 const MID_ERROR: usize = u16::MAX as usize;
+
+pub(super) mod paint;
 
 pub(super) struct Item {
     info: MenuItemInfo,
@@ -154,6 +157,7 @@ fn find_position(table: &ProcessWindows, hwnd: u32, id: u16, nested: bool) -> Op
 
 pub(super) extern "C" fn procedure(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     match message {
+        WM_PAINT => paint::paint(thread, hwnd),
         MM_INSERTITEM => insert(thread, hwnd, first, second),
         MM_DELETEITEM | MM_REMOVEITEM => remove(thread, hwnd, first, message == MM_DELETEITEM),
         MM_SETITEM => replace(thread, hwnd, first, second),
@@ -260,7 +264,7 @@ fn renumber(items: &mut [Item], start: usize) {
     }
 }
 
-fn insert(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
+fn insert(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
     let Some(info) = read_item(first) else { return MID_ERROR; };
     let Some(text) = read_text(if info.style & MIS_TEXT != 0 { second } else { 0 }) else { return MID_ERROR; };
     let Some(index) = edit_menu(hwnd, |items| {
@@ -277,7 +281,7 @@ fn insert(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize 
         if info.submenu != 0 { set_owner(thread, info.submenu, previous_owner); }
         return MID_ERROR;
     }
-    invalidate_rect(thread, hwnd, None, 0);
+    redraw(thread, hwnd, true);
     index
 }
 
@@ -306,11 +310,11 @@ fn remove(thread: &mut Thread<'_>, hwnd: u32, first: usize, delete: bool) -> usi
             }).unwrap_or_default();
         }
     }
-    invalidate_rect(thread, menu, None, 0);
+    redraw(thread, menu, true);
     count
 }
 
-fn replace(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
+fn replace(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize {
     let Some(mut info) = read_item(second) else { return 0; };
     let Some((menu, index)) = position(hwnd, info.id, (first >> 16) as u16 != 0) else { return 0; };
     let Some(old) = edit_menu(menu, |items| items[index].info) else { return 0; };
@@ -325,11 +329,11 @@ fn replace(thread: &Thread<'_>, hwnd: u32, first: usize, second: usize) -> usize
         if info.submenu != 0 && info.submenu != old.submenu { set_owner(thread, info.submenu, previous_owner); }
         return 0;
     }
-    invalidate_rect(thread, menu, None, 0);
+    redraw(thread, menu, true);
     1
 }
 
-fn update(thread: &Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+fn update(thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
     let nested = message == MM_SETITEMATTR && (first >> 16) as u16 != 0;
     let Some((menu, index)) = position(hwnd, first as u16, nested) else { return 0; };
     let updated = edit_menu(menu, |items| {
@@ -349,6 +353,16 @@ fn update(thread: &Thread<'_>, hwnd: u32, message: u32, first: usize, second: us
         }
         true
     }).unwrap_or(false);
-    if updated { invalidate_rect(thread, menu, None, 0); }
+    if updated { redraw(thread, menu, message == MM_SETITEMTEXT); }
     usize::from(updated)
+}
+
+fn redraw(thread: &mut Thread<'_>, menu: u32, layout_changed: bool) {
+    if layout_changed {
+        let frame = query_window(thread, menu, QW_PARENT, 0);
+        if frame != 0 && window_from_id(thread, frame, FID_SYSMENU + 3) == menu {
+            super::super::send_window(thread, frame, WM_UPDATEFRAME as u16, 4, 0);
+        }
+    }
+    invalidate_rect(thread, menu, None, 0);
 }

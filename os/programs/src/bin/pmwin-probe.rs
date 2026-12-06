@@ -1538,7 +1538,11 @@ fn check_menu_construction(
         let attached = find(thread, another_frame, FID_SYSMENU + 3);
         if attached == 0 || send(thread, attached, MM_QUERYITEMCOUNT, 0, 0) != 2
             || send(thread, attached, MM_QUERYITEM, 1, core::ptr::from_mut(&mut item) as usize) != 1
-            || destroy(thread, another_frame) != 1 || exists(thread, hab, item.submenu) != 0
+        {
+            return Err(line!());
+        }
+        check_menu_paint(entry, thread, another_frame, attached)?;
+        if destroy(thread, another_frame) != 1 || exists(thread, hab, item.submenu) != 0
             || destroy(thread, frame) != 1 || exists(thread, hab, loaded) != 0
         {
             return Err(line!());
@@ -1549,6 +1553,59 @@ fn check_menu_construction(
     let removed = unlink(path);
     result?;
     if closed.is_err() || removed.is_err() { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_menu_paint(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &mut Thread<'_>,
+    frame: u32, menu: u32,
+) -> Result<(), u32> {
+    use dcpu32_gpi::device::CachedWindowPs;
+    use dcpu32_win_user::pmwin::SWP_SHOW;
+
+    let set: extern "C" fn(&mut Thread<'_>, &WindowPos) -> u32 =
+        unsafe { core::mem::transmute(entry(8, b"WINSETWINDOWPOS")?) };
+    let position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32 =
+        unsafe { core::mem::transmute(entry(10, b"WINQUERYWINDOWPOS")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+    let get: extern "C" fn(u32, u32, u32, Option<&mut CachedWindowPs<'_>>) -> *mut () =
+        unsafe { core::mem::transmute(entry(279, b"WINGETCLIPPS")?) };
+    let release: extern "C" fn(*const (), Option<&mut CachedWindowPs<'_>>) -> u32 =
+        unsafe { core::mem::transmute(entry(44, b"WINRELEASEPS")?) };
+
+    let mut slot = cached_ps_storage();
+    let mut single_row = 0;
+    for (width, rows) in [(96, 1), (18, 2)] {
+        let frame_pos = WindowPos {
+            flags: SWP_MOVE | SWP_SIZE | SWP_SHOW | SWP_ZORDER | SWP_NOADJUST,
+            window: frame, x: 400, y: 25, width, height: 80, behind: HWND_TOP, ..WindowPos::default()
+        };
+        let mut bar = WindowPos::default();
+        if set(thread, &frame_pos) != 1 || position(thread, menu, Some(&mut bar)) != 1
+            || bar.width != width || bar.height < 12
+        {
+            return Err(line!());
+        }
+        if rows == 1 { single_row = bar.height; }
+        if bar.height != rows * single_row || invalidate(thread, menu, None, 0) != 1 {
+            return Err(line!());
+        }
+        send(thread, menu, WM_PAINT as u16, 0, 0);
+        let hps = get(menu, 0, 0, Some(&mut slot));
+        if hps.is_null() { return Err(line!()); }
+        let ps = slot.presentation().ok_or(line!())?;
+        let bottom = bar.height - single_row;
+        let background = ps.pel_at(dcpu32_gpi::Point::new(0, bottom + 2)).map_err(|_| line!())?;
+        let text_pixels = (bottom..bar.height).any(|y| (4..12).any(|x| {
+            ps.pel_at(dcpu32_gpi::Point::new(x, y)).is_ok_and(|color| color != background)
+        }));
+        if release(hps, Some(&mut slot)) != 1 || !text_pixels {
+            return Err(line!());
+        }
+    }
     Ok(())
 }
 

@@ -394,12 +394,15 @@ fn layout(
     let min_max_width = if flags.is_some_and(|value| (value & FCF_MINMAX).count_ones() == 1) {
         metric(33) / 2
     } else { metric(33) };
+    let menu_width = frame.right.saturating_sub(frame.left).saturating_sub(border[0].saturating_mul(2));
+    let menu_height = metric(35);
     let metrics = FrameMetrics {
         border,
         title_height: metric(30),
         system_menu_width: control_extent(thread, system_menu, 26),
         min_max_width: control_extent(thread, min_max, min_max_width),
-        menu_height: control_extent(thread, menu_bar, metric(35)),
+        menu_height: super::menu::paint::bar_height(menu_bar, menu_width, menu_height)
+            .unwrap_or_else(|| control_extent(thread, menu_bar, menu_height)),
         vertical_scroll_width: metric(22),
         horizontal_scroll_height: metric(23),
     };

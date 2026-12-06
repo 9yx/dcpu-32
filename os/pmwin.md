@@ -184,7 +184,7 @@ WinProcessDlg dispatches the existing PM message queue while the dialog is modal
 
 The Rust PM menu parser reads version 0 templates from bytes or from NE resources of type RT_MENU. It retains each submenu's code page, reads the packed item flags and labels, and checks nested lengths and item counts before returning the template.
 
-WinCreateMenu creates a PM menu from a sized template. WinLoadMenu reads the template from a POSIX descriptor without changing the file offset. The parent owns the menu, and each submenu is an object window owned by its containing menu. FCF_MENU attaches the resource as a standard frame control. Local synchronous menu messages query, insert and edit items. MM_REMOVEITEM detaches the submenu and leaves its window alive. MM_DELETEITEM destroys the submenu. Menu rendering and tracking remain open.
+WinCreateMenu creates a PM menu from a sized template. WinLoadMenu reads the template from a POSIX descriptor without changing the file offset. The parent owns the menu, and each submenu is an object window owned by its containing menu. FCF_MENU attaches the resource as a standard frame control. Local synchronous menu messages query, insert and edit items. MM_REMOVEITEM detaches the submenu and leaves its window alive. MM_DELETEITEM destroys the submenu. GPI draws menu labels, mnemonics and separators. The frame allows additional rows when the menu bar is narrow. Bitmap and owner-drawn items, menu tracking, and command delivery remain open.
 
 The Rust PM dialog template reader validates OS/2 NE RT_DIALOG resources, including the tree of entries and the offsets to class names, text, and control data. It exposes items in template order and preserves text bytes in the original code page.
 
