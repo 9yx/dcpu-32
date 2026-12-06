@@ -10,7 +10,7 @@ use dcpu32_win_user::{pmwin::{
 
 use super::{
     button, call_local_window, create_window_with_resources, destroy_window, dispatch_message, enable_window,
-    enum_dialog_item, frame, is_child, is_window_enabled, is_window_visible, query_focus, query_window,
+    entry_field, enum_dialog_item, frame, is_child, is_window_enabled, is_window_visible, query_focus, query_window,
     query_window_ulong, read_resource_module,
     register_dialog, set_focus, show_window, static_control, store_title, subclass_window, text_buffer,
     text_resource, window_from_id, with_dialog, CLASS_NAME_LIMIT, WM_CREATE,
@@ -343,6 +343,11 @@ fn create_item(
 
     let frame_data;
     let button_data;
+    if matches!(item.class, DialogClass::System(6) | DialogClass::Named(b"#6"))
+        && item.control_data.is_some_and(|data| data.len() < entry_field::CONTROL_BYTES)
+    {
+        return 0;
+    }
     let control = if matches!(item.class, DialogClass::System(1)) {
         let flags = match item.control_data {
             Some(data) => {

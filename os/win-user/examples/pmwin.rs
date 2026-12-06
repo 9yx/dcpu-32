@@ -1391,3 +1391,11 @@ pub extern "C" fn WINSTATICWNDPROC(
 ) -> usize {
     unsafe { (DCPU32_PMWIN_QUEUE.static_proc)(thread, hwnd, message, first, second) }
 }
+
+#[link_section = ".text.os2.183"]
+#[no_mangle]
+pub extern "C" fn WINEDITWNDPROC(
+    thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize,
+) -> usize {
+    unsafe { (DCPU32_PMWIN_QUEUE.edit_proc)(thread, hwnd, message, first, second) }
+}

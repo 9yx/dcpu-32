@@ -22,6 +22,7 @@ pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
 pub(super) mod dialog;
+pub(super) mod entry_field;
 pub(super) mod button;
 mod control_bitmap;
 pub(super) mod static_control;
@@ -81,6 +82,7 @@ struct WindowProcedure {
     button: Option<button::State>,
     button_image: Option<button::Image>,
     static_image: Option<static_control::Image>,
+    entry_field: Option<entry_field::EntryField>,
     menu: Option<alloc::vec::Vec<menu::Item>>,
     menu_tracking: Option<menu::tracking::Tracking>,
     menu_owner_callback: bool,
@@ -202,6 +204,7 @@ fn remember_window_proc(hwnd: u32, queue_fd: i32, proc: WindowProc) -> bool {
             button: None,
             button_image: None,
             static_image: None,
+            entry_field: None,
             menu: core::ptr::fn_addr_eq(proc, menu::procedure as WindowProc).then(alloc::vec::Vec::new),
             menu_tracking: None,
             menu_owner_callback: false,
@@ -836,7 +839,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if matches!(name, b"#1" | b"#3" | b"#5") { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5" | b"#6") { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -857,6 +860,7 @@ fn system_class_name(class: usize) -> Option<&'static [u8]> {
         0xffff_0003 => Some(b"#3"),
         0xffff_0004 => Some(menu::CLASS_NAME),
         0xffff_0005 => Some(b"#5"),
+        0xffff_0006 => Some(b"#6"),
         _ => None,
     }
 }
@@ -874,6 +878,7 @@ fn window_class(name: &[u8]) -> Option<ClassInfo> {
         b"#3" => return Some(button::CLASS),
         b"#4" => return Some(menu::CLASS),
         b"#5" => return Some(static_control::CLASS),
+        b"#6" => return Some(entry_field::CLASS),
         _ => (),
     }
     private_class(name)
@@ -2256,7 +2261,9 @@ pub(super) fn local_frame_message(id: u32) -> bool {
 }
 
 pub(super) fn local_control_message(id: u32) -> bool {
-    menu::local_pointer_message(id) || static_control::local_pointer_message(id)
+    use dcpu32_win_user::pmwin::{WM_QUERYWINDOWPARAMS, WM_SETWINDOWPARAMS};
+    matches!(id, WM_QUERYWINDOWPARAMS | WM_SETWINDOWPARAMS)
+        || menu::local_pointer_message(id) || static_control::local_pointer_message(id)
 }
 
 pub(super) extern "C" fn dispatch_message(thread: &mut Thread<'_>, anchor: u32, message: Option<&Message>) -> usize {

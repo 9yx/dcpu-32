@@ -648,4 +648,5 @@ pub struct QueueApi {
     pub call_help_hook: extern "C" fn(&mut Thread<'_>, i32, u32, u32, Option<&mut RectL>) -> u32,
     pub button_proc: WindowProc,
     pub static_proc: WindowProc,
+    pub edit_proc: WindowProc,
 }

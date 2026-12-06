@@ -118,6 +118,8 @@ The standard button procedure (WinButtonWndProc) handles BM_CLICK, check and hig
 
 WinStaticWndProc draws formatted text and mnemonics as well as group boxes, solid rectangles, frames and halftones. Geometric controls return HT_TRANSPARENT when queried with WM_HITTEST.
 
+WC_ENTRYFIELD uses WinEditWndProc for single-line editing. ENTRYFDATA initializes the text limit and selection. The control supports byte-offset selections, change queries, read-only and insert modes, keyboard and mouse editing, and CF_TEXT clipboard transfers.
+
 For physical pointer input, the graphics service sends WM_HITTEST to windows whose class has CS_HITTEST. A transparent result continues hit testing behind that window. Pointer capture takes precedence and the delivered message retains the original event coordinates and time.
 
 Static image controls display NE bitmap and icon resources loaded by WinLoadDlg or system icons selected by resource number. SM_SETHANDLE and SM_QUERYHANDLE use synchronous process-local handles. WM_ADJUSTWINDOWPOS sizes the control to its image.

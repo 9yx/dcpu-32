@@ -120,6 +120,8 @@ HK_HELP 按后注册者优先的顺序调用当前消息队列的帮助钩子，
 
 WinStaticWndProc 绘制格式化文本、助记符、分组框、填充矩形、边框和半色调图形。几何控件在收到 WM_HITTEST 时返回 HT_TRANSPARENT。
 
+WC_ENTRYFIELD 使用 WinEditWndProc 编辑单行文本。ENTRYFDATA 设置文本长度上限及初始选区。控件支持按字节偏移选择文本、查询修改状态、只读和插入模式、键盘和鼠标编辑，以及通过剪贴板传输 CF_TEXT。
+
 处理物理指针输入时，图形服务向带有 CS_HITTEST 的窗口发送 WM_HITTEST。收到 HT_TRANSPARENT 后，服务继续检查该窗口后方的窗口。指针捕获优先，投递的消息保留原始事件的坐标和时间。
 
 静态图像控件显示 WinLoadDlg 从 NE 资源加载的位图和图标，也可以按资源编号显示系统图标。SM_SETHANDLE 和 SM_QUERYHANDLE 同步使用进程本地句柄。WM_ADJUSTWINDOWPOS 根据图像调整控件大小。

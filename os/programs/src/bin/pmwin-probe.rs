@@ -1183,6 +1183,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_static_controls(&entry, test, &mut thread, local)?;
     check_static_images(&entry, test, &mut thread, local)?;
     check_static_pointer(&entry, test, &mut thread, hab, local)?;
+    check_entry_field(&entry, test, &mut thread, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
@@ -1427,6 +1428,64 @@ fn check_static_pointer(
     if (api.get)(thread, hab, Some(&mut message), 0, 0x71, 0x71) != 1
         || message.window != below || message.param1 != 0x0005_000c
         || destroy(thread, above) != 1 || destroy(thread, below) != 1
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_entry_field(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    owner: u32,
+) -> Result<(), u32> {
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(183, b"WINEDITWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let query: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16 =
+        unsafe { core::mem::transmute(entry(17, b"WINQUERYWINDOWTEXT")?) };
+    let set: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8) -> u32 =
+        unsafe { core::mem::transmute(entry(16, b"WINSETWINDOWTEXT")?) };
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let empty: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(113, b"WINEMPTYCLIPBRD")?) };
+    let control = [8u16, 6, 1, 3];
+    let window = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: control.as_ptr().cast(), id: 52, behind: HWND_TOP,
+        owner, height: 22, width: 58, y: 80, x: 90, style: 0x8002_000c,
+        text: c"ABCDE".as_ptr().cast(), class: 0xffff_0006usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    let mut buffer = [0; 12];
+    if window == 0 || standard(thread, window, 0x3a, 0, 0) != 1
+        || send(thread, window, 0x141, 0, 0) != 0x0003_0001
+        || send(thread, window, 0x145, 0, 0) != 1
+        || send(thread, window, dcpu32_win_user::pmwin::WM_CHAR as u16, 0x0001_0001, b'x' as usize) != 1
+        || send(thread, window, 0x140, 0, 0) != 1
+        || send(thread, window, 0x140, 0, 0) != 0
+        || unsafe { query(thread, window, 12, buffer.as_mut_ptr()) } != 4
+        || &buffer[..5] != b"AxDE\0"
+    {
+        return Err(line!());
+    }
+    if send(thread, window, 0x147, 0, 0) != 1
+        || send(thread, window, dcpu32_win_user::pmwin::WM_CHAR as u16, 0x0001_0001, b'y' as usize) != 0
+        || unsafe { query(thread, window, 12, buffer.as_mut_ptr()) } != 6
+        || &buffer[..7] != b"AxBCDE\0"
+        || send(thread, window, 0x140, 0, 0) != 0
+        || send(thread, window, 0x142, 0xffff_0000, 0) != 1
+        || send(thread, window, 0x141, 0, 0) != 0x0006_0000
+    {
+        return Err(line!());
+    }
+    if send(thread, window, 0x14b, 1, 0) != 0 || send(thread, window, 0x14a, 0, 0) != 1
+        || send(thread, window, 0x146, 0, 0) != 0 || send(thread, window, 0x14b, 0, 0) != 1
+        || send(thread, window, 0x144, 0, 0) != 1
+        || unsafe { query(thread, window, 12, buffer.as_mut_ptr()) } != 0 || buffer[0] != 0
+        || send(thread, window, 0x143, 8, 0) != 1
+        || unsafe { set(thread, window, c"12345678".as_ptr().cast()) } != 1
+        || send(thread, window, 0x149, 2, 0) != 1 || send(thread, window, 0x148, 0, 0) != 2
+        || update(thread, window) != 1 || empty(thread, 0) != 1 || destroy(thread, window) != 1
     {
         return Err(line!());
     }
