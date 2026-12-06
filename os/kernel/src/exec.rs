@@ -99,10 +99,9 @@ pub(super) fn load(
     for position in header.table.step_by(PROGRAM_HEADER_BYTES) {
         read(position, &mut program_header)?;
         let Some(segment) = Segment::decode(&program_header)? else { continue; };
-        let Segment { offset, address: va, file_size, memory_size: size, flags, alignment: align } = segment;
+        segment.file_alignment()?;
+        let Segment { offset, address: va, file_size, memory_size: size, flags, .. } = segment;
         if va < previous_va
-            || (align > 1 && !align.is_power_of_two())
-            || (va ^ offset) & (align.max(PAGE) - 1) != 0
             || flags & !7 != 0
             || (flags & 2 != 0 && flags != 6)
             || file_size > size

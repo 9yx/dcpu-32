@@ -200,17 +200,19 @@ impl ExecTransfer {
         let mut identity = executable_access(stat, credentials)?;
         identity.mode = fs.exec_mode(file, identity.mode)?;
         let file_size = u64::try_from(stat.st_size).map_err(|_| ENOMEM)?;
-        let size = if file_size <= image.len() as u64 {
-            file_size as usize
+        let file_length = u32::try_from(file_size).unwrap_or(u32::MAX);
+        let layout = if file_size <= image.len() as u64 {
+            dcpu32_os_abi::elf::Staging::prefix(file_length)
         } else {
-            dcpu32_os_abi::elf::required_prefix(
-                u32::try_from(file_size).unwrap_or(u32::MAX),
-                |offset, bytes| fs.read_image(file, u64::from(offset), bytes),
-            )? as usize
+            dcpu32_os_abi::elf::Staging::plan(file_length, |offset, bytes| {
+                fs.read_image(file, u64::from(offset), bytes)
+            })?
         };
+        let size = layout.size();
         let mut load = |buffer: &mut [u8]| {
-            let elf = buffer.get_mut(..size).ok_or(ENOMEM)?;
-            fs.read_image(file, 0, elf)?;
+            let elf = layout.fill(file_length, buffer, |offset, bytes| {
+                fs.read_image(file, u64::from(offset), bytes)
+            })?;
             prepare(elf, args)
         };
         if let Some(elf) = image.get_mut(..size) {

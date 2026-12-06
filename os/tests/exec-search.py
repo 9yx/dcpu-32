@@ -56,14 +56,19 @@ with tempfile.TemporaryDirectory() as tmp:
             entry.size, entry.mode = len(data), mode
             archive.addfile(entry, io.BytesIO(data))
 
-        # A non-loadable tail must not consume any guest staging RAM.
-        with (Path(tmp) / "padded").open("w+b") as padded:
-            padded.write(large)
-            padded.truncate(40 * 1024 * 1024)
-            padded.seek(0)
-            entry = tarfile.TarInfo("bin/padded")
+        # A gap between load segments and a non-loadable tail both exceed guest RAM.
+        with (Path(tmp) / "sparse").open("w+b") as sparse:
+            gap_end = 36 * 1024 * 1024
+            metadata = large[:offset]
+            struct.pack_into("<I", metadata, table + count * 32 + 4, gap_end)
+            sparse.write(metadata)
+            sparse.seek(gap_end)
+            sparse.write(memoryview(large)[offset:])
+            sparse.truncate(40 * 1024 * 1024)
+            sparse.seek(0)
+            entry = tarfile.TarInfo("bin/sparse")
             entry.size, entry.mode = 40 * 1024 * 1024, 0o755
-            archive.addfile(entry, padded)
+            archive.addfile(entry, sparse)
 
     for image in images:
         result = subprocess.run(
@@ -73,4 +78,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == 0, result
         assert result.stdout == b"exec family ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("POSIX exec family passed with a 40 MiB file and a 1 MiB load prefix, ENOMEM rollback, PATH and C argv/envp")
+print("POSIX exec family passed with a 40 MiB sparse ELF, ENOMEM rollback, PATH and C argv/envp")

@@ -125,10 +125,10 @@ fn parent() {
         let _ = os::fexecve(fd, large_args, &[]);
     });
     replace(75, || {
-        let _ = execve(b"/bin/padded", large_args, &[]);
+        let _ = execve(b"/bin/sparse", large_args, &[]);
     });
     replace(75, || {
-        let fd = os::open(b"/bin/padded", O_EXEC).unwrap();
+        let fd = os::open(b"/bin/sparse", O_EXEC).unwrap();
         let _ = os::fexecve(fd, large_args, &[]);
     });
     argument_limit();

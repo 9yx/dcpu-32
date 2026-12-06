@@ -2,6 +2,9 @@
 
 use core::ops::Range;
 
+mod staging;
+pub use staging::Staging;
+
 pub const HEADER_BYTES: usize = 52;
 pub const PROGRAM_HEADER_BYTES: usize = 32;
 pub const ENOEXEC: u32 = 8;
@@ -82,26 +85,16 @@ impl Segment {
     pub fn file_end(&self, length: u32) -> Result<u32, u32> {
         self.offset.checked_add(self.file_size).filter(|&end| end <= length).ok_or(EINVAL)
     }
-}
 
-/// Length of the prefix containing the program header table and all loadable file data.
-pub fn required_prefix(
-    length: u32, mut read: impl FnMut(u32, &mut [u8]) -> Result<(), u32>,
-) -> Result<u32, u32> {
-    let mut table = Header::read(length, &mut read)?.table;
-    let mut end = table.end.max(HEADER_BYTES as u32);
-    let mut headers = [0; 512];
-    while table.start < table.end {
-        let count = ((table.end - table.start) as usize).min(headers.len());
-        read(table.start, &mut headers[..count])?;
-        for header in headers[..count].chunks_exact(PROGRAM_HEADER_BYTES) {
-            if let Some(segment) = Segment::decode(header.try_into().unwrap())? {
-                end = end.max(segment.file_end(length)?);
-            }
+    pub fn file_alignment(&self) -> Result<u32, u32> {
+        let alignment = self.alignment.max(crate::vm::PAGE_SIZE);
+        if (self.alignment > 1 && !self.alignment.is_power_of_two())
+            || (self.offset ^ self.address) & (alignment - 1) != 0
+        {
+            return Err(EINVAL);
         }
-        table.start += count as u32;
+        Ok(alignment)
     }
-    Ok(end)
 }
 
 #[cfg(test)]
@@ -123,12 +116,12 @@ mod tests {
         file[56..60].copy_from_slice(&4096u32.to_le_bytes());
         file[68..72].copy_from_slice(&64u32.to_le_bytes());
         file[88..92].copy_from_slice(&u32::MAX.to_le_bytes()); // PT_NULL carries no data.
-        let inspect = |length, file: &[u8]| required_prefix(length, |offset, bytes| {
+        let inspect = |length, file: &[u8]| Staging::plan(length, |offset, bytes| {
             let offset = offset as usize;
             bytes.copy_from_slice(&file[offset..offset + bytes.len()]);
             Ok(())
         });
-        assert_eq!(inspect(8 << 20, &file), Ok(4160));
+        assert_eq!(inspect(8 << 20, &file), Ok(Staging::prefix(4160)));
         assert_eq!(inspect(4159, &file), Err(EINVAL));
         assert_eq!(inspect(HEADER_BYTES as u32, &file), Err(EINVAL));
         assert_eq!(inspect(4, b"text"), Err(ENOEXEC));
