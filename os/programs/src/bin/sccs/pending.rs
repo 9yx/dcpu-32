@@ -7,7 +7,7 @@ use dcpu32_user::{
     dirent::DirEntry, lstat, open, read_dir, stat, stat::{S_IFMT, S_IFREG, Stat}, unlink,
 };
 
-use super::{edit, history::{Selection, full_sid}, joined, Layout, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
+use super::{edit, history::{self, Selection, full_sid}, joined, Layout, publish_file, read_file, same_file, snapshot, split_path, Error, NAME};
 
 pub(super) struct Checkout<'a> {
     pub base: &'a [u8],
@@ -39,6 +39,26 @@ pub(super) fn replace(path: &[u8], original: Option<Stat>, bytes: &[u8]) -> Resu
     }
     let mode = original.map_or(0o644, |info| info.st_mode & 0o777);
     publish_file(path, bytes, original, mode)
+}
+
+pub(super) fn replace_then(
+    path: &[u8], original: Option<Stat>, before: &[u8], after: &[u8],
+    action: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    replace(path, original, after)?;
+    let Err(error) = action() else { return Ok(()); };
+    let (current, actual) = snapshot_if_present(path)
+        .map_err(|_| b"cannot read SCCS reservations for rollback".as_slice())?;
+    if actual != after || current.is_none() != after.is_empty() {
+        return Err(b"SCCS checkout reservations changed before rollback");
+    }
+    let restored = if let Some(original) = original {
+        publish_file(path, before, current, original.st_mode & 0o777)
+    } else {
+        replace(path, current, b"")
+    };
+    restored.map_err(|_| b"cannot roll back SCCS checkout reservations".as_slice())?;
+    Err(error)
 }
 
 fn parse(line: &[u8]) -> Result<Checkout<'_>, Error> {
@@ -115,6 +135,53 @@ pub(super) fn unget<'a>(layout: Layout<'_>, args: impl Iterator<Item = &'a [u8]>
             print(&[&cancelled, b"\n"])?;
         }
         Ok(())
+    })
+}
+
+pub(super) fn unedit<'a>(layout: Layout<'_>, mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+    const USAGE: &[u8] = b"usage: sccs unedit file...";
+    let first = args.next();
+    let files: Vec<_> = if first == Some(b"--".as_slice()) {
+        args.collect()
+    } else {
+        let files: Vec<_> = first.into_iter().chain(args).collect();
+        if files.iter().any(|file| file.starts_with(b"-") && file.len() > 1) { return usage(USAGE); }
+        files
+    };
+    if files.is_empty() { return usage(USAGE); }
+    let author = match edit::identity() {
+        Ok(author) => author,
+        Err(message) => { diagnostic(NAME, b"", message); return 1; }
+    };
+    visit(layout, &files, |layout, file, _| restore(layout, file, &author))
+}
+
+fn restore(layout: Layout<'_>, path: &[u8], author: &[u8]) -> Result<(), Error> {
+    let (history, working, module) = layout.paths(path)?;
+    edit::locked(&history, || {
+        let pending = edit::auxiliary(&history, b"p.")?;
+        let (original, reservations) = snapshot_if_present(&pending)?;
+        let mut remaining = Vec::new();
+        for checkout in records(&reservations) {
+            let checkout = checkout?;
+            if checkout.author != author { remaining.extend_from_slice(checkout.line); }
+        }
+        if remaining.len() == reservations.len() {
+            return Err(b"no SCCS checkout belongs to the current user");
+        }
+
+        let (_, archive) = snapshot(&history)?;
+        let revision = history::decode(&archive, &Selection::default(), module, true, None)?;
+        let working_info = match lstat(&working) {
+            Ok(info) if info.st_mode & S_IFMT == S_IFREG => Some(info),
+            Ok(_) => return Err(b"refusing to replace a non-regular SCCS working file"),
+            Err(ENOENT) => None,
+            Err(_) => return Err(b"cannot stat SCCS working file"),
+        };
+        replace_then(&pending, original, &reservations, &remaining, || {
+            publish_file(&working, &revision.text, working_info, 0o444)
+        })?;
+        print(&[revision.id, b"\n"])
     })
 }
 

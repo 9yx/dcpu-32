@@ -116,6 +116,7 @@ fn run(start: &Startup<'_>) -> i32 {
         b"check" => status::run(layout, status::Mode::Check, args),
         b"rmdel" => rmdel::run(layout, args),
         b"sact" => pending::sact(layout, args),
+        b"unedit" => pending::unedit(layout, args),
         b"unget" => pending::unget(layout, args),
         b"val" => val::run(layout, args),
         _ => front_usage(),
@@ -123,7 +124,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn front_usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|delta|edit|get|info|print|prs|rmdel|sact|tell|unget|val|what} ...");
+    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|delta|edit|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
     2
 }
 

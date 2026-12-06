@@ -58,6 +58,8 @@ For XSI makefiles, `.SCCS_GET` can recover a missing or older source when `SCCS/
 
 `sccs info` lists checkout reservations, `sccs tell` prints each checked-out filename once, and `sccs check` returns 1 when a matching checkout exists. Use `-b` to select trunk revisions, `-u user` to select an editor, or `-U` for the current editor. An optional directory operand selects the subdirectory whose histories are checked.
 
+`sccs unedit file...` cancels the caller’s reservations for each file and restores the current revision as a read-only working copy with expanded keywords. The successful command discards local changes. If restoring the working copy fails, its checkout reservations are restored.
+
 `sccs sact file...` lists pending checkouts. `sccs unget [-ns] [-r sid] file...` cancels a checkout belonging to the caller. Use `-n` to keep the edited file. Both commands accept directory operands or a list of history paths on stdin with `-`.
 
 `cmp [-l|-s] file1 file2` compares two files, or a file and standard input if one of the operands is `-`. By default, it prints the position of the first difference, counting bytes and lines from one. `-l` lists the differing byte pairs in octal form. `-s` suppresses output. The return code is 0 on match, 1 on difference, 2 on error. [Code](src/bin/cmp.rs) · [Guest check](../tests/cmp.py)

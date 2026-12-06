@@ -6,7 +6,7 @@ use dcpu32_user::{
     getpid, getuid, stat::Stat, time::{clock_gettime, CLOCK_REALTIME}, unlink,
 };
 
-use super::{history, joined, pending, publish_file, snapshot, split_path, Error};
+use super::{history, joined, pending, publish_file, split_path, Error};
 
 pub(super) fn identity() -> Result<Vec<u8>, Error> {
     let uid = getuid().map_err(|_| b"cannot read user ID".as_slice())?;
@@ -61,15 +61,7 @@ pub(super) fn reserve(
         }
     }
     line.push(b'\n');
-    pending::replace(path, original, &line)?;
-    if let Err(error) = output() {
-        let (updated, actual) = snapshot(path)?;
-        if actual != line { return Err(b"SCCS checkout reservations changed before rollback"); }
-        pending::replace(path, Some(updated), reservations)
-            .map_err(|_| b"cannot roll back failed SCCS checkout".as_slice())?;
-        return Err(error);
-    }
-    Ok(())
+    pending::replace_then(path, original, reservations, &line, output)
 }
 
 pub(super) fn auxiliary(path: &[u8], tag: &[u8]) -> Result<Vec<u8>, Error> {

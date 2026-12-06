@@ -1560,6 +1560,64 @@ $ exit 0
 console: stopped
 """
 
+sccs_unedit_script = br"""set -e
+cd /tmp
+/bin/mkdir -p repo/src/history elsewhere
+echo 'initial %I%' > initial
+/bin/sccs -d repo -p history admin -fb -iinitial src/doc
+/bin/sccs -d repo -p history edit -s src/doc
+echo 'latest %I%' > doc
+/bin/sccs -d repo -p history delta -sysecond src/doc
+/bin/sccs -d repo -p history edit -s -r1.1 src/doc
+set -- $(/bin/sccs -d repo -p history sact src/doc)
+echo "1.2 1.3 $3 10/01/01 00:00:00" >> repo/src/history/p.doc
+echo '1.2 1.4 foreign 10/01/01 00:00:00' > foreign
+/bin/cat foreign >> repo/src/history/p.doc
+echo local-change > doc
+/bin/sccs -d repo -p history unedit src/doc
+test "$(/bin/cat doc)" = 'latest 1.2'
+/bin/cmp foreign repo/src/history/p.doc
+/bin/sccs -d repo -p history get -s src/doc
+if /bin/sccs -d repo -p history unedit src/doc 2>/dev/null; then exit 71; fi
+/bin/cmp foreign repo/src/history/p.doc
+test "$(/bin/cat doc)" = 'latest 1.2'
+/bin/sccs -d repo -p history admin -n src/empty
+/bin/sccs -d repo -p history edit -s src/empty
+cd elsewhere
+/bin/sccs unedit /tmp/repo/src/history/s.empty
+test -f empty
+test ! -s empty
+test ! -e /tmp/repo/src/history/p.empty
+cd /tmp
+/bin/sccs -d repo -p history admin -iinitial src/rollback
+/bin/sccs -d repo -p history edit -s src/rollback
+/bin/cp repo/src/history/p.rollback rollback-reservation
+cd /
+if error=$(/bin/sccs -d /tmp/repo -p history unedit src/rollback 2>&1); then exit 72; fi
+test "$error" = 'sccs: src/rollback: cannot create working file'
+/bin/cmp /rollback /expected-unedit-rollback
+/bin/cmp /tmp/rollback-reservation /tmp/repo/src/history/p.rollback
+test ! -e /tmp/repo/src/history/z.rollback
+cd /tmp
+/bin/sccs -d repo -p history admin -iinitial src/corrupt
+/bin/sccs -d repo -p history edit -s src/corrupt
+echo local-change > corrupt
+/bin/cp repo/src/history/p.corrupt corrupt-reservation
+/bin/chmod u+w repo/src/history/s.corrupt
+/bin/cp /s.bad-sum repo/src/history/s.corrupt
+if /bin/sccs -d repo -p history unedit src/corrupt 2>/dev/null; then exit 73; fi
+/bin/cmp corrupt-reservation repo/src/history/p.corrupt
+test "$(/bin/cat corrupt)" = local-change
+echo sccs-unedit-ok
+"""
+sccs_unedit_expected = b"""$ /bin/sh /sccs-unedit-checks
+1.2
+1.1
+sccs-unedit-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1594,6 +1652,8 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-unedit-checks", sccs_unedit_script),
+            ("rollback", b"existing working copy\n"), ("expected-unedit-rollback", b"existing working copy\n"),
             ("sccs-status-checks", sccs_status_script),
             ("sccs-layout-checks", sccs_layout_script),
             ("etc/passwd", b"builder:x:900:900:Builder:/tmp/repo:/bin/sh\n"),
@@ -1667,6 +1727,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-unedit-checks\nexit 0\n", sccs_unedit_expected),
         (b"/bin/sh /sccs-status-checks\nexit 0\n", sccs_status_expected),
         (b"/bin/sh /sccs-layout-checks\nexit 0\n", sccs_layout_expected),
         (b"/bin/sh /sccs-prs-checks\nexit 0\n", sccs_prs_expected),
