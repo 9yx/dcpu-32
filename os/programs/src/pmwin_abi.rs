@@ -161,6 +161,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     substitute_strings: window::text_resource::substitute_strings,
     set_last_error,
     get_last_error,
+    get_error_info,
+    free_error_info,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -205,6 +207,14 @@ extern "C" fn set_last_error(thread: &Thread<'_>, _anchor: u32, error: u32) -> u
 
 extern "C" fn get_last_error(thread: &Thread<'_>, _anchor: u32) -> u32 {
     thread.take_last_error()
+}
+
+extern "C" fn get_error_info(thread: &Thread<'_>, _anchor: u32) -> *mut dcpu32_win_user::pmwin::ErrorInfo {
+    thread.error_info()
+}
+
+extern "C" fn free_error_info(thread: &Thread<'_>, info: *const dcpu32_win_user::pmwin::ErrorInfo) -> u32 {
+    u32::from(thread.free_error_info(info))
 }
 
 extern "C" fn initialize(thread: &mut Thread<'_>, options: u32) -> u32 {

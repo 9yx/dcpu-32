@@ -22,6 +22,8 @@ mod accelerator;
 pub use accelerator::AccelTable;
 mod text_resource;
 pub use text_resource::{substitute_strings, TextResource};
+mod error;
+pub use error::ErrorInfo;
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -154,6 +156,7 @@ pub struct Thread<'a> {
     last_handle: u32,
     anchor: u32,
     last_error: Cell<u32>,
+    error_details: error::ErrorDetails,
     queue: u32,
     queue_accelerator: u32,
     capacity: usize,
@@ -170,7 +173,8 @@ pub struct Thread<'a> {
 impl<'a> Thread<'a> {
     pub fn new(messages: &'a mut [Message]) -> Self {
         Self {
-            messages, last_handle: 0, anchor: 0, last_error: Cell::new(0), queue: 0, queue_accelerator: 0,
+            messages, last_handle: 0, anchor: 0, last_error: Cell::new(0),
+            error_details: error::ErrorDetails::default(), queue: 0, queue_accelerator: 0,
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
             windows: window::Windows::new(), resolve_window_proc: None,
@@ -205,6 +209,20 @@ impl<'a> Thread<'a> {
     /// Return and clear the thread's error ID.
     pub fn take_last_error(&self) -> u32 {
         self.set_last_error(0)
+    }
+
+    /// Record a PM failure for both the numeric and detailed error queries.
+    pub fn record_error(&self, error: u32, messages: &'static [&'static core::ffi::CStr]) {
+        self.set_last_error(error);
+        self.error_details.record(error, messages);
+    }
+
+    pub fn error_info(&self) -> *mut ErrorInfo {
+        self.error_details.get()
+    }
+
+    pub fn free_error_info(&self, info: *const ErrorInfo) -> bool {
+        self.error_details.free(info)
     }
 
     pub fn valid_anchor(&self, anchor: u32) -> bool {
@@ -513,4 +531,6 @@ pub struct QueueApi {
     pub substitute_strings: unsafe extern "C" fn(&mut Thread<'_>, u32, *const u8, i16, *mut u8) -> i16,
     pub set_last_error: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
     pub get_last_error: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub get_error_info: extern "C" fn(&Thread<'_>, u32) -> *mut ErrorInfo,
+    pub free_error_info: extern "C" fn(&Thread<'_>, *const ErrorInfo) -> u32,
 }

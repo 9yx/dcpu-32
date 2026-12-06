@@ -74,6 +74,8 @@ WinSubstituteStrings 通过发送 WM_SUBSTITUTESTRING 展开 %0 到 %9，数字�
 
 WinSetLastError 替换 PM 线程的 32 位错误 ID，并返回原值。WinGetLastError 返回保存的值并将其清除。即使 HAB 为零，两者也使用调用线程的状态。WinQueryWindowPos 在 HWND 无效时记录错误级别的 PMERR_INVALID_HWND。
 
+WinGetErrorInfo 返回一个新分配的块，其中包含当前 PM 线程最近的详细诊断。原生头部字段为 32 位。消息表存放相对块起点的 16 位偏移。读取或替换数值错误代码会保留详细诊断。WinFreeErrorInfo 释放调用线程拥有的块。WinQueryWindowPos 记录 PMERR_INVALID_HWND 时提供三条消息。
+
 WinWindowFromID 在直接子窗口中搜索，当 ID 匹配时，返回当前 Z 序中最顶层的窗口。WinBeginEnumWindows 保留子窗口的原始顺序。零 HWND 选择桌面窗口。WinGetNextWindow 跳过已销毁的 HWND，并锁定每个返回的窗口，直到以 FALSE 调用 WinLockWindow。在零结果之后，下一次调用重新开始遍历同一快照。图形服务每个会话最多存储 16 个快照。WinEndEnumWindows 释放快照。进程终止释放其快照和锁。
 
 WinCalcFrameRect 向目标窗口过程发送 WM_CALCFRAMERECT，在框架矩形和客户区矩形之间转换。跨消息队列调用时，图形 9P 服务把矩形的副本传给接收方，即使窗口过程返回 FALSE，也会返回修改后的矩形。

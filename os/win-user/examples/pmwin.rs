@@ -1209,3 +1209,15 @@ pub extern "C" fn WINSETLASTERROR(thread: &Thread<'_>, anchor: u32, error: u32) 
 pub extern "C" fn WINGETLASTERROR(thread: &Thread<'_>, anchor: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.get_last_error)(thread, anchor) }
 }
+
+#[link_section = ".text.os2.244"]
+#[no_mangle]
+pub extern "C" fn WINGETERRORINFO(thread: &Thread<'_>, anchor: u32) -> *mut dcpu32_win_user::pmwin::ErrorInfo {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_error_info)(thread, anchor) }
+}
+
+#[link_section = ".text.os2.245"]
+#[no_mangle]
+pub extern "C" fn WINFREEERRORINFO(thread: &Thread<'_>, info: *const dcpu32_win_user::pmwin::ErrorInfo) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.free_error_info)(thread, info) }
+}

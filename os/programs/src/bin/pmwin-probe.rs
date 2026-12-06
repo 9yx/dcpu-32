@@ -837,10 +837,8 @@ fn check(dll: &NativeModule<'_>) -> Result<(), u32> {
     expect!(parent != 0 && hwnd != 0 && parent != hwnd);
     PARENT_WINDOW.store(parent, Relaxed);
     let mut position = WindowPos::default();
-    let get_last_error: GetLastError = unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
-    expect!(query_window_pos(&thread, 0, Some(&mut position)) == 0);
+    check_detailed_error(&entry, &thread, anchor, query_window_pos)?;
     expect!(query_window_pos(&thread, hwnd, Some(&mut position)) == 1);
-    expect!(get_last_error(&thread, anchor) == 0x0008_1001 && get_last_error(&thread, 0) == 0);
     expect!((position.x, position.y, position.width, position.height) == (-2, 8, 30, 20));
     expect!(position.flags == 0x1017 && position.window == hwnd && position.reserved == [0; 2]);
     expect!(create_hwnd(&mut thread, HWND_OBJECT, 99) == 0);
@@ -2041,6 +2039,66 @@ fn check_substitute_strings(substitute: SubstituteStrings, thread: &mut Thread<'
         || output[0] != 0
         || unsafe { substitute(thread, hwnd, source, 0, output.as_mut_ptr().add(5)) } != 0
         || output[5] != b'!'
+    {
+        return Err(line!());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_detailed_error(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>, anchor: u32,
+    query_position: extern "C" fn(&Thread<'_>, u32, Option<&mut WindowPos>) -> u32,
+) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::ErrorInfo;
+    let set: SetLastError = unsafe { core::mem::transmute(entry(242, b"WINSETLASTERROR")?) };
+    let get: GetLastError = unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) };
+    let details: extern "C" fn(&Thread<'_>, u32) -> *mut ErrorInfo =
+        unsafe { core::mem::transmute(entry(244, b"WINGETERRORINFO")?) };
+    let free: extern "C" fn(&Thread<'_>, *const ErrorInfo) -> u32 =
+        unsafe { core::mem::transmute(entry(245, b"WINFREEERRORINFO")?) };
+    if !details(thread, anchor).is_null() || free(thread, core::ptr::null()) != 0 {
+        return Err(line!());
+    }
+    set(thread, anchor, 0x0002_1003);
+    if !details(thread, anchor).is_null() || get(thread, anchor) != 0x0002_1003 {
+        return Err(line!());
+    }
+    let mut position = WindowPos::default();
+    if query_position(thread, 0, Some(&mut position)) != 0 { return Err(line!()); }
+    let first = details(thread, anchor);
+    if get(thread, anchor) != 0x0008_1001 || get(thread, 0) != 0 {
+        return Err(line!());
+    }
+    set(thread, 0, 0x0002_1003);
+    let second = details(thread, 0);
+    if first.is_null() || second.is_null() || first == second || get(thread, anchor) != 0x0002_1003 {
+        return Err(line!());
+    }
+    let info = unsafe { *first };
+    if info != (ErrorInfo { fixed_bytes: 20, error: 0x0008_1001, detail_count: 3, message_offsets: 24, binary_data: 20 })
+        || unsafe { *second } != info
+    {
+        return Err(line!());
+    }
+    let base = first.cast::<u8>();
+    let offsets = unsafe { base.add(info.message_offsets as usize).cast::<u16>() };
+    let binary_bytes = unsafe { base.add(info.binary_data as usize).cast::<u32>().read() };
+    let messages = [
+        c"WIN00001E The window handle is invalid.",
+        c"WinQueryWindowPos could not find this window.",
+        c"Use the handle of an existing window.",
+    ];
+    for (index, expected) in messages.into_iter().enumerate() {
+        let offset = unsafe { offsets.add(index).read() } as usize;
+        if unsafe { core::ffi::CStr::from_ptr(base.add(offset).cast()) } != expected {
+            return Err(line!());
+        }
+    }
+    let foreign = Thread::new(&mut []);
+    if binary_bytes != 0 || !details(&foreign, anchor).is_null() || free(&foreign, first) != 0
+        || free(thread, first) != 1 || free(thread, first) != 0
+        || unsafe { *second } != info || free(thread, second) != 1
     {
         return Err(line!());
     }

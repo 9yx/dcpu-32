@@ -2146,7 +2146,12 @@ pub(super) extern "C" fn query_window_pos(thread: &Thread<'_>, hwnd: u32, output
     if queue_descriptor(thread).is_none() { return 0; }
     let Some(output) = output else { return 0; };
     let Some(position) = thread.window_position(hwnd) else {
-        thread.set_last_error(0x0008_1001); // SEVERITY_ERROR | PMERR_INVALID_HWND
+        // SEVERITY_ERROR and PMERR_INVALID_HWND.
+        thread.record_error(0x0008_1001, &[
+            c"WIN00001E The window handle is invalid.",
+            c"WinQueryWindowPos could not find this window.",
+            c"Use the handle of an existing window.",
+        ]);
         return 0;
     };
     let Some(position) = read_applied_position(thread, position) else { return 0; };
