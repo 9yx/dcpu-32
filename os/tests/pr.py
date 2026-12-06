@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 emulator, direct, ninep, binaries = sys.argv[1:]
-script = br"""pr -t -2 -l2 '-s|' /alpha
+script = r"""pr -t -2 -l2 '-s|' /alpha
 printf 'across\n'
 pr -at2 -l2 '-s|' /alpha
 printf 'merge\n'
@@ -29,6 +29,13 @@ printf 'single-width\n'
 pr -t -w3 /long
 printf 'multi-width\n'
 pr -at2 '-s|' -w7 /long
+printf 'localized columns\n'
+LC_ALL=C.UTF-8 pr -at2 '-s|' -w7 /wide
+LC_ALL=C LC_CTYPE=C.UTF-8 pr -at2 '-s|' -w7 /wide
+LC_ALL=C.UTF-8 pr -at2 '-s界' '-n界1' -w11 /alpha
+printf 'localized tabs\n'
+LC_ALL=C.UTF-8 pr -t '-e·4' /expand
+LC_ALL=C.UTF-8 pr -t '-i·4' /compress
 printf 'double\n'
 pr -dt /short
 printf 'header\n'
@@ -37,18 +44,23 @@ printf 'localized headers\n'
 TZ=UTC0 LC_TIME=ru_RU.UTF-8 pr -F -l12 -h report /short
 localedef -i /russian-time.src -f CP1251 /tmp/timefmt >/dev/null
 TZ=EST5 LOCPATH=/tmp LC_TIME=timefmt pr -F -l12 -h report /short
+LOCPATH=/tmp LC_CTYPE=timefmt pr -at2 '-s|' -w7 /cyrillic
 printf 'empty\n'
 pr /empty
 printf 'quiet\n'
 pr -rt /missing /short
 printf 'quiet-status:%s\n' "$?"
-"""
+""".encode()
 fixtures = {
     "checks": script,
     "alpha": b"a1\na2\na3\na4\na5\n",
     "short": b"b1\n",
     "empty": b"",
     "long": b"abcdef\nuvwxyz\n",
+    "wide": "界a\u0301\x01b\néxyZ\n".encode(),
+    "expand": "界·x\n".encode(),
+    "compress": "界  x\n".encode(),
+    "cyrillic": "абвг\nдежз\n".encode("cp1251"),
     "russian-time.src": b'LC_TIME\ncopy "ru_RU.UTF-8"\nEND LC_TIME\n',
 }
 expected = b"""$ sh /checks
@@ -85,6 +97,13 @@ abcdef
 uvwxyz
 multi-width
 abc|uvw
+localized columns
+WIDE_COLUMNS
+POSIX_LOCALE_COLUMNS
+NUMBER_COLUMNS
+localized tabs
+EXPAND_COLUMNS
+COMPRESS_COLUMNS
 double
 b1
 
@@ -108,13 +127,25 @@ MONTH_CP1251 31 19:00 1969 report Page 1
 
 
 b1
-\x0cempty
+\x0cCYRILLIC_COLUMNS
+empty
 quiet
 b1
 quiet-status:1
 $ exit
 console: stopped
-""".replace(b"MONTH_UTF8", "янв.".encode()).replace(b"MONTH_CP1251", "дек.".encode("cp1251"))
+"""
+for token, data in {
+    b"MONTH_UTF8": "янв.".encode(),
+    b"MONTH_CP1251": "дек.".encode("cp1251"),
+    b"WIDE_COLUMNS": "界a\u0301\x01|éxy".encode(),
+    b"POSIX_LOCALE_COLUMNS": "界a\u0301\x01b|éxyZ".encode(),
+    b"NUMBER_COLUMNS": "1界a界2界a\n3界a界4界a\n5界a".encode(),
+    b"EXPAND_COLUMNS": "界  x".encode(),
+    b"COMPRESS_COLUMNS": "界·x".encode(),
+    b"CYRILLIC_COLUMNS": "абв|деж".encode("cp1251"),
+}.items():
+    expected = expected.replace(token, data)
 
 
 def add(archive, name, data, mode=0o644):

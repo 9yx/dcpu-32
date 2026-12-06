@@ -2,13 +2,13 @@ use alloc::vec::Vec;
 use dcpu32_user::{EINVAL, ENOMEM, EOVERFLOW};
 
 #[derive(Clone, Copy)]
-pub(super) struct Tabs {
-    pub byte: u8,
+pub(super) struct Tabs<'a> {
+    pub marker: &'a [u8],
     pub gap: usize,
 }
 
-impl Tabs {
-    pub const DEFAULT: Self = Self { byte: b'\t', gap: 8 };
+impl Tabs<'_> {
+    pub const DEFAULT: Self = Self { marker: b"\t", gap: 8 };
 
     fn advance(self, position: usize) -> usize {
         self.gap - position % self.gap
@@ -24,14 +24,14 @@ pub(super) struct Options<'a> {
     pub form_feed: bool,
     pub header: Option<&'a [u8]>,
     pub length: usize,
-    pub input_tabs: Option<Tabs>,
-    pub output_tabs: Option<Tabs>,
-    pub numbers: Option<(u8, usize)>,
+    pub input_tabs: Option<Tabs<'a>>,
+    pub output_tabs: Option<Tabs<'a>>,
+    pub numbers: Option<(&'a [u8], usize)>,
     pub offset: usize,
     pub pause_each: bool,
     pub pause_first: bool,
     pub quiet: bool,
-    pub separator: Option<u8>,
+    pub separator: Option<&'a [u8]>,
     pub plain: bool,
     pub width: Option<usize>,
 }
@@ -48,6 +48,8 @@ impl Default for Options<'_> {
 }
 
 pub(super) trait Io {
+    /// Return the length in bytes and the display width of the leading character.
+    fn character(&self, bytes: &[u8]) -> (usize, usize);
     fn line(&mut self, stream: usize) -> Result<Option<&[u8]>, u32>;
     fn write(&mut self, bytes: &[u8]) -> Result<(), u32>;
     fn pause(&mut self) -> Result<(), u32>;
@@ -64,16 +66,18 @@ pub(super) fn format(
     let rows = (body / stride).max(1);
     let multiple = columns > 1;
     let width = options.width.unwrap_or(if options.separator.is_some() { 512 } else { 72 });
-    let reserved = if multiple && options.merge {
-        number_width(options.numbers)
-    } else {
-        0
-    };
+    let number = number_width(io, options.numbers);
     let column_width = if multiple {
-        let available = width.checked_sub(reserved + columns - 1).ok_or(EINVAL)?;
+        let separator = match options.separator {
+            None | Some(b"\t") => 1,
+            Some(marker) => io.character(marker).1,
+        };
+        let reserved = if options.merge { number } else { 0 };
+        let available = (columns - 1).checked_mul(separator)
+            .and_then(|separators| width.checked_sub(separators))
+            .and_then(|remaining| remaining.checked_sub(reserved)).ok_or(EINVAL)?;
         let width = available / columns;
-        let number = if options.merge { 0 } else { number_width(options.numbers) };
-        if width <= number { return Err(EINVAL); }
+        if width <= if options.merge { 0 } else { number } { return Err(EINVAL); }
         width
     } else {
         usize::MAX
@@ -167,14 +171,14 @@ fn write_row(
             let slot = index(col);
             let line = page.get(slot).and_then(Option::as_deref);
             let numbers = if options.merge { None } else { options.numbers };
-            let mut used = number_width(numbers);
+            let mut used = number_width(io, numbers);
             if let Some(line) = line {
                 append_number(&mut output, numbers, first_line + slot as u64, multiple)?;
-                used += append_text(&mut output, line, input_tabs, width - used)?;
+                used += append_text(io, &mut output, line, input_tabs, width - used)?;
             }
             if col < last {
                 if let Some(separator) = options.separator {
-                    push(&mut output, separator)?;
+                    append(&mut output, separator)?;
                 } else {
                     spaces(&mut output, width - used + 1)?;
                 }
@@ -202,72 +206,72 @@ fn cell_index(count: usize, columns: usize, across: bool, row: usize, column: us
     column * base + column.min(extra) + row
 }
 
-fn number_width(numbers: Option<(u8, usize)>) -> usize {
+fn number_width(io: &impl Io, numbers: Option<(&[u8], usize)>) -> usize {
     numbers.map_or(0, |(separator, digits)| {
-        digits + if separator == b'\t' { Tabs::DEFAULT.advance(digits) } else { 1 }
+        digits + if separator == b"\t" { Tabs::DEFAULT.advance(digits) } else { io.character(separator).1 }
     })
 }
 
 fn append_number(
-    output: &mut Vec<u8>, numbers: Option<(u8, usize)>, number: u64, multiple: bool,
+    output: &mut Vec<u8>, numbers: Option<(&[u8], usize)>, number: u64, multiple: bool,
 ) -> Result<(), u32> {
     if let Some((separator, width)) = numbers {
         let mut buffer = [0; 20];
         let number = dcpu32_programs::io::number(number, &mut buffer);
         spaces(output, width.saturating_sub(number.len()))?;
         append(output, &number[number.len().saturating_sub(width)..])?;
-        if multiple && separator == b'\t' {
+        if multiple && separator == b"\t" {
             spaces(output, Tabs::DEFAULT.advance(width))?;
         } else {
-            push(output, separator)?;
+            append(output, separator)?;
         }
     }
     Ok(())
 }
 
 fn append_text(
-    output: &mut Vec<u8>, text: &[u8], tabs: Option<Tabs>, width: usize,
+    io: &impl Io, output: &mut Vec<u8>, mut text: &[u8], tabs: Option<Tabs<'_>>, width: usize,
 ) -> Result<usize, u32> {
     let mut position = 0;
-    for &byte in text {
-        if let Some(tabs) = tabs.filter(|tabs| tabs.byte == byte || byte == b'\t') {
-            let tabs = if tabs.byte == byte { tabs } else { Tabs::DEFAULT };
+    while !text.is_empty() {
+        let (bytes, columns) = io.character(text);
+        let character = &text[..bytes];
+        text = &text[bytes..];
+        if let Some(tabs) = tabs.filter(|tabs| tabs.marker == character || character == b"\t") {
+            let tabs = if tabs.marker == character { tabs } else { Tabs::DEFAULT };
             let count = tabs.advance(position).min(width - position);
             spaces(output, count)?;
             position += count;
-            if position == width { break; }
             continue;
         }
-        let count = visual_width(byte, position);
+        let count = visual_width(character, columns, position);
         if count > width - position { break; }
-        push(output, byte)?;
+        append(output, character)?;
         position += count;
     }
     Ok(position)
 }
 
-fn visual_width(byte: u8, position: usize) -> usize {
-    match byte {
-        b'\t' => Tabs::DEFAULT.advance(position),
-        b' '..=b'~' => 1,
-        _ => 0,
-    }
+fn visual_width(character: &[u8], columns: usize, position: usize) -> usize {
+    if character == b"\t" { Tabs::DEFAULT.advance(position) } else { columns }
 }
 
-fn write_tabbed(io: &mut impl Io, mut row: &[u8], tabs: Tabs) -> Result<(), u32> {
+fn write_tabbed(io: &mut impl Io, mut row: &[u8], tabs: Tabs<'_>) -> Result<(), u32> {
     let mut position = 0;
     while !row.is_empty() {
         let end = row.iter().position(|&byte| byte == b' ').unwrap_or(row.len());
-        let (prefix, rest) = row.split_at(end);
+        let (mut prefix, rest) = row.split_at(end);
         io.write(prefix)?;
-        for &byte in prefix {
-            position += visual_width(byte, position);
+        while !prefix.is_empty() {
+            let (bytes, columns) = io.character(prefix);
+            position += visual_width(&prefix[..bytes], columns, position);
+            prefix = &prefix[bytes..];
         }
         let mut count = rest.iter().take_while(|&&byte| byte == b' ').count();
         row = &rest[count..];
         while count >= tabs.advance(position) {
             let advance = tabs.advance(position);
-            io.write(&[tabs.byte])?;
+            io.write(tabs.marker)?;
             count -= advance;
             position += advance;
         }
@@ -303,8 +307,4 @@ fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
     output.try_reserve(bytes.len()).map_err(|_| ENOMEM)?;
     output.extend_from_slice(bytes);
     Ok(())
-}
-
-fn push(output: &mut Vec<u8>, byte: u8) -> Result<(), u32> {
-    append(output, &[byte])
 }

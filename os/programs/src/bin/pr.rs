@@ -20,6 +20,8 @@ use dcpu32_programs::{
 use dcpu32_user::{
     EINTR, EINVAL, ENOMEM, O_RDONLY, close, fstat, isatty, open,
     calendar::{TimeLocale, format::format_localized},
+    encoding::case::CaseMapping,
+    ffi::{locale_regex_case, select_environment_ctype, wcwidth},
     signal::{SIGINT, SigAction, raise, sigaction},
     time::{CLOCK_REALTIME, clock_gettime},
 };
@@ -67,9 +69,16 @@ struct GuestIo<'a> {
     stdin: &'a mut LineReader,
     output: &'a mut BufferedOutput,
     terminal: bool,
+    ctype: CaseMapping,
 }
 
 impl Io for GuestIo<'_> {
+    fn character(&self, bytes: &[u8]) -> (usize, usize) {
+        self.ctype.decode(bytes).map_or((1, 0), |(ch, length)| {
+            (length, usize::try_from(wcwidth(ch as i32)).unwrap_or(0))
+        })
+    }
+
     fn line(&mut self, stream: usize) -> Result<Option<&[u8]>, u32> {
         check_interrupt()?;
         let Some(source) = &mut self.sources[stream] else { return Ok(None); };
@@ -108,7 +117,9 @@ impl Io for GuestIo<'_> {
 }
 
 fn run(start: &Startup<'_>) -> i32 {
-    let Some((options, mut paths)) = parse(start) else {
+    let _ = unsafe { select_environment_ctype() };
+    let ctype = locale_regex_case();
+    let Some((options, mut paths)) = parse(start, ctype) else {
         diagnostic(b"pr", b"", b"usage: pr [+page] [-column] [-adfFmprt] [-e[char][gap]] [-h header] [-i[char][gap]] [-l lines] [-n[char][width]] [-o offset] [-s[char]] [-w width] [file ...]");
         return 2;
     };
@@ -152,7 +163,7 @@ fn run(start: &Startup<'_>) -> i32 {
             sources.push(source.ok());
         }
         let columns = sources.len();
-        let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal };
+        let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal, ctype };
         if columns != 0 && format(&mut io, &options, columns, None, b"", timezone, locale).is_err() {
             report(b"", b"cannot format or write input", false);
         }
@@ -169,7 +180,7 @@ fn run(start: &Startup<'_>) -> i32 {
             let fd = source.fd;
             let title = if fd.is_some() { path } else { b"" };
             let mut sources = [Some(source)];
-            let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal };
+            let mut io = GuestIo { sources: &mut sources, output: &mut output, stdin: &mut stdin, terminal, ctype };
             if format(&mut io, &options, options.columns, fd, title, timezone, locale).is_err() {
                 report(path, b"cannot format or write input", false);
                 break;
@@ -210,7 +221,7 @@ fn format(
     layout::format(io, options, columns, options.header.unwrap_or(title), &date)
 }
 
-fn parse<'a>(start: &Startup<'a>) -> Option<(Options<'a>, Vec<&'a [u8]>)> {
+fn parse<'a>(start: &Startup<'a>, ctype: CaseMapping) -> Option<(Options<'a>, Vec<&'a [u8]>)> {
     let mut options = Options::default();
     let mut args = start.operands().peekable();
     while let Some(word) = args.next_if(|word| word.len() > 1 && matches!(word[0], b'-' | b'+')) {
@@ -245,25 +256,23 @@ fn parse<'a>(start: &Startup<'a>) -> Option<(Options<'a>, Vec<&'a [u8]>)> {
                     break;
                 }
                 b'e' | b'i' | b'n' => {
-                    let (byte, digits) = match rest.split_first() {
-                        Some((&byte, rest)) if !byte.is_ascii_digit() => (byte, rest),
-                        _ => (b'\t', rest),
+                    let (marker, digits) = match rest.first() {
+                        Some(byte) if !byte.is_ascii_digit() => rest.split_at(ctype.decode(rest)?.1),
+                        _ => (b"\t".as_slice(), rest),
                     };
                     let width = if digits.is_empty() { 0 } else { unsigned(digits)? };
-                    let tabs = Tabs { byte, gap: if width == 0 { 8 } else { width } };
+                    let tabs = Tabs { marker, gap: if width == 0 { 8 } else { width } };
                     match flag {
                         b'e' => options.input_tabs = Some(tabs),
                         b'i' => options.output_tabs = Some(tabs),
-                        _ => options.numbers = Some((byte, if width == 0 { 5 } else { width })),
+                        _ => options.numbers = Some((marker, if width == 0 { 5 } else { width })),
                     }
                     break;
                 }
                 b's' => {
-                    options.separator = Some(match rest {
-                        [] => b'\t',
-                        [byte] => *byte,
-                        _ => return None,
-                    });
+                    options.separator = Some(if rest.is_empty() { b"\t" }
+                        else if ctype.decode(rest)?.1 == rest.len() { rest }
+                        else { return None; });
                     break;
                 }
                 b'0'..=b'9' => {
