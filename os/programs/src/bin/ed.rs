@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[path = "common/escaped_line.rs"]
+mod escaped_line;
 #[path = "common/atomic_file.rs"]
 mod atomic_file;
 #[path = "ed/editor.rs"]

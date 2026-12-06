@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[path = "common/escaped_line.rs"]
+mod escaped_line;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;

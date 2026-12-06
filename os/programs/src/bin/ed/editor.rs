@@ -1087,27 +1087,10 @@ fn number_line(io: &mut impl Io, value: usize) -> Result<()> {
 
 fn list(io: &mut impl Io, bytes: &[u8]) -> Result<()> {
     let mut output = Vec::new();
-    let mut column = 0;
-    for &byte in bytes {
-        let octal = [b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)];
-        let repr: &[u8] = match byte {
-            b'\\' => b"\\\\",
-            7 => b"\\a",
-            8 => b"\\b",
-            b'\t' => b"\\t",
-            11 => b"\\v",
-            12 => b"\\f",
-            b'\r' => b"\\r",
-            b' '..=b'~' => core::slice::from_ref(&byte),
-            _ => &octal,
-        };
-        if column + repr.len() > 71 {
-            output.extend_from_slice(b"\\\n");
-            column = 0;
-        }
-        output.extend_from_slice(repr);
-        column += repr.len();
-    }
-    output.extend_from_slice(b"$\n");
+    super::escaped_line::write(bytes, 71, true, |chunk| {
+        output.try_reserve(chunk.len()).map_err(|_| "cannot prepare line output")?;
+        output.extend_from_slice(chunk);
+        Ok(())
+    })?;
     io.output(&output)
 }

@@ -61,6 +61,12 @@ printf 'cp1251:%s\n' "$?"
 localedef -i /collation -f UTF-8 /tmp/ed-locale >/dev/null &&
     LOCPATH=/tmp LC_COLLATE=ed-locale ed -s /collated < /collated-edit
 printf 'collation:%s\n' "$?"
+LC_ALL=C.UTF-8 ed -s /list-utf8 < /list-all
+printf 'list-utf8:%s\n' "$?"
+LC_ALL=ru_RU.CP1251 ed -s /cp1251 < /list-last
+printf 'list-cp1251:%s\n' "$?"
+LC_ALL=C LC_CTYPE=ru_RU.CP1251 ed -s /cp1251 < /list-last
+printf 'list-C:%s\n' "$?"
 """
 fixtures = {
     "checks": script,
@@ -81,6 +87,9 @@ Q
     "collated-edit": b"g/^[[.ch.]]$/p\nQ\n",
     "collation": b'LC_COLLATE\ncollating-element <ch> from "ch"\n'
                  b'order_start\n<c>\n<h>\n<ch>\nUNDEFINED\norder_end\nEND LC_COLLATE\n',
+    "list-utf8": "é$\t\n\u0085\n".encode() + ("界" * 36 + "\n").encode(),
+    "list-all": b",l\nQ\n",
+    "list-last": b"$l\nQ\n",
     "launch-failure": b"E !echo " + b"x" * 6000 + b"\nw\nq\n",
     "large": (b"x" * 511 + b"\n") * 18,
     "shell-escape": br"""!echo %
@@ -412,7 +421,9 @@ preserved:0
 undo-after-write:1
 created-empty:0
 """ + "Ж🙂\nЖ🙂\né🙂\n🙂-Ж\n-é-🙂-\ns§tart\nutf8:0\n".encode() + (
-    b"\xc0\ncp1251:0\nch\ncollation:0\n$ exit\nconsole: stopped\n"
+    b"\xc0\ncp1251:0\nch\ncollation:0\n"
+    + ("é\\$\\t$\n\\302\\205$\n" + "界" * 35 + "\\\n界$\n").encode()
+    + b"list-utf8:0\n\xc0$\nlist-cp1251:0\n\\300$\nlist-C:0\n$ exit\nconsole: stopped\n"
 )
 
 

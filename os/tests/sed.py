@@ -68,6 +68,7 @@ cases = (
     (r"""printf 'é\n' | LC_ALL=C LC_CTYPE=C.UTF-8 sed -n l""".encode(), b"\\303\\251$\n", 0),
     (br"""printf 'x\302\205\377\n' | LC_ALL=C.UTF-8 sed -n l""", b"x\\302\\205\\377$\n", 0),
     (br"""printf 'a\nb\n' | LC_ALL=C.UTF-8 sed -n 'N;l'""", b"a\\012b$\n", 0),
+    (br"""printf 'x$\n' | sed -n l""", b"x$$\n", 0),
     (f"printf '{'界' * 35}\\n' | LC_ALL=C.UTF-8 sed -n l".encode(),
      ("界" * 34 + "\\\n界$\n").encode(), 0),
 )
