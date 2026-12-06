@@ -21,6 +21,7 @@ mod frame;
 pub(super) mod pointer;
 pub(super) mod accelerator;
 pub(super) mod text_resource;
+pub(super) mod dialog;
 pub(super) use frame::{create_frame_controls, create_std_window, format_frame, get_max_position, procedure as frame_window_proc};
 
 pub(super) extern "C" fn get_min_position(
@@ -155,8 +156,8 @@ fn read_resource_module(fd: i32) -> Option<alloc::vec::Vec<u8>> {
 }
 
 unsafe fn class_name<'a>(name: *const u8) -> Option<&'a [u8]> {
-    if name as usize == dcpu32_win_user::pmwin::WC_FRAME as usize {
-        return Some(frame::CLASS_NAME);
+    if let Some(name) = system_class_name(name as usize) {
+        return Some(name);
     }
     if name.is_null() || (0xffff_0000..=u32::MAX as usize).contains(&(name as usize)) {
         return None;
@@ -780,7 +781,7 @@ pub(super) unsafe extern "C" fn register_class(
         return 0;
     }
     let Some(name) = (unsafe { class_name(name) }) else { return 0; };
-    if name == frame::CLASS_NAME { return 0; }
+    if matches!(name, b"#1" | b"#3" | b"#5") { return 0; }
     u32::from(WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
         if classes.iter().flatten().any(|class| &class.name[..class.len] == name) {
@@ -795,6 +796,15 @@ pub(super) unsafe extern "C" fn register_class(
     }).unwrap_or(false))
 }
 
+fn system_class_name(class: usize) -> Option<&'static [u8]> {
+    match class {
+        0xffff_0001 => Some(frame::CLASS_NAME),
+        0xffff_0003 => Some(b"#3"),
+        0xffff_0005 => Some(b"#5"),
+        _ => None,
+    }
+}
+
 fn private_class(name: &[u8]) -> Option<ClassInfo> {
     WINDOWS.with_table(|table| {
         let classes = &mut table.classes;
@@ -803,7 +813,12 @@ fn private_class(name: &[u8]) -> Option<ClassInfo> {
 }
 
 fn window_class(name: &[u8]) -> Option<ClassInfo> {
-    if name == frame::CLASS_NAME { return Some(frame::CLASS); }
+    match name {
+        b"#1" => return Some(frame::CLASS),
+        b"#3" => return Some(dialog::BUTTON_CLASS),
+        b"#5" => return Some(dialog::STATIC_CLASS),
+        _ => (),
+    }
     private_class(name)
 }
 

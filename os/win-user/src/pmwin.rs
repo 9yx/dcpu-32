@@ -25,7 +25,7 @@ pub use text_resource::{substitute_strings, TextResource};
 mod error;
 pub use error::ErrorInfo;
 mod dialog;
-pub use dialog::{DialogClass, DialogItem, DialogTemplate};
+pub use dialog::{dialog_point, DialogClass, DialogItem, DialogTemplate};
 
 pub const PM_REMOVE: u32 = 1;
 pub const BMSG_POST: u16 = 0;
@@ -39,6 +39,7 @@ pub const WM_PAINT: u32 = 0x0023;
 pub const WM_COMMAND: u32 = 0x0020;
 pub const WM_SYSCOMMAND: u32 = 0x0021;
 pub const WM_HELP: u32 = 0x0022;
+pub const WM_INITDLG: u32 = 0x003b;
 pub const WM_SUBSTITUTESTRING: u32 = 0x003c;
 pub const WM_SETACCELTABLE: u32 = 0x0049;
 pub const WM_QUERYACCELTABLE: u32 = 0x004a;
@@ -535,4 +536,6 @@ pub struct QueueApi {
     pub get_last_error: extern "C" fn(&Thread<'_>, u32) -> u32,
     pub get_error_info: extern "C" fn(&Thread<'_>, u32) -> *mut ErrorInfo,
     pub free_error_info: extern "C" fn(&Thread<'_>, *const ErrorInfo) -> u32,
+    pub create_dialog: unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32,
+    pub load_dialog: extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u32,
 }

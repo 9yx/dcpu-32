@@ -122,3 +122,10 @@ impl<'a> DialogTemplate<'a> {
 fn word(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
+
+/// PM's system font has an eight-pixel character cell.
+pub fn dialog_point(point: crate::Point, to_pixels: bool) -> crate::Point {
+    let (numerator, denominator) = if to_pixels { (8, 4) } else { (4, 8) };
+    crate::Point::new((i32::from(point.x as i16) * numerator + denominator / 2) / denominator,
+        (i32::from(point.y as i16) * 8 + 4) / 8)
+}

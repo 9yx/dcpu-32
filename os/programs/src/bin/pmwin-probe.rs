@@ -1061,6 +1061,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_frame_class(&entry, test, &mut thread, hab)?;
     check_frame_format(&entry, test, &mut thread)?;
     check_standard_window(&entry, test, &mut thread, hab)?;
+    check_dialog_construction(&entry, test, &mut thread, hab)?;
     check_frame_control_factory(&entry, test, &mut thread)?;
     check_active_window(&entry, &mut thread, hab)?;
     (test.get_last_error)(&thread, hab);
@@ -1406,6 +1407,128 @@ fn check_frame_control_factory(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+static DIALOG_TRACE: AtomicU32 = AtomicU32::new(0);
+static DIALOG_ROOT: AtomicU32 = AtomicU32::new(0);
+static DIALOG_FOCUS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn dialog_probe_proc(_thread: &mut Thread<'_>, hwnd: u32, message: u32, first: usize, second: usize) -> usize {
+    use dcpu32_win_user::pmwin::{WM_INITDLG, WM_SUBSTITUTESTRING};
+
+    match message {
+        WM_SUBSTITUTESTRING if first == 0 && second == 0 => {
+            DIALOG_ROOT.store(hwnd, Relaxed);
+            DIALOG_TRACE.store(1, Relaxed);
+            c"ready".as_ptr() as usize
+        }
+        WM_INITDLG if second == 0x1234 && DIALOG_TRACE.load(Relaxed) == 1 => {
+            DIALOG_TRACE.store(2, Relaxed);
+            DIALOG_FOCUS.store(first as u32, Relaxed);
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[inline(never)]
+fn check_dialog_construction(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>, hab: u32,
+) -> Result<(), u32> {
+    use dcpu32_user::{close, lseek, open_mode, unlink, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, SEEK_CUR};
+    use dcpu32_win_user::pmwin::WM_COMMAND;
+
+    type CreateDialog = unsafe extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, *const u8, usize, usize) -> u32;
+    type LoadDialog = extern "C" fn(&mut Thread<'_>, u32, u32, Option<WindowProc>, i32, u16, usize) -> u32;
+    let create: CreateDialog = unsafe { core::mem::transmute(entry(123, b"WINCREATEDLG")?) };
+    let load: LoadDialog = unsafe { core::mem::transmute(entry(122, b"WINLOADDLG")?) };
+    let find: extern "C" fn(&Thread<'_>, u32, u16) -> u32 =
+        unsafe { core::mem::transmute(entry(19, b"WINWINDOWFROMID")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let text: unsafe extern "C" fn(&mut Thread<'_>, u32, i16, *mut u8) -> i16 =
+        unsafe { core::mem::transmute(entry(17, b"WINQUERYWINDOWTEXT")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+
+    let mut template = [0; 126];
+    let word = |bytes: &mut [u8], offset: usize, value: u16| {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    for (offset, value) in [(0, 126), (4, 850), (6, 14), (8, 1), (10, u16::MAX),
+        (16, 2), (20, 1), (30, 12), (32, 12), (34, 120), (36, 56), (38, 200),
+        (50, 5), (52, 4), (54, 104), (60, 6), (62, 32), (64, 55), (66, 12), (68, 13),
+        (80, 3), (82, 2), (84, 109), (90, 6), (92, 8), (94, 38), (96, 12), (98, 14),
+    ] {
+        word(&mut template, offset, value);
+    }
+    template[26..30].copy_from_slice(&0x8000_0000_u32.to_le_bytes());
+    template[56..60].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    template[86..90].copy_from_slice(&0x8001_0001_u32.to_le_bytes());
+    template[104..108].copy_from_slice(b"[%0]");
+    template[109..111].copy_from_slice(b"OK");
+
+    DIALOG_TRACE.store(0, Relaxed);
+    let dialog = unsafe { create(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), template.as_ptr(), template.len(), 0x1234) };
+    if dialog == 0 { return Err(line!()); }
+    let label = find(thread, dialog, 13);
+    let button = find(thread, dialog, 14);
+    let mut caption = [0; 16];
+    let visible: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(15, b"WINISWINDOWVISIBLE")?) };
+    if visible(thread, dialog) != 1 || label == 0 || button == 0 || DIALOG_FOCUS.load(Relaxed) != button || DIALOG_TRACE.load(Relaxed) != 2
+        || unsafe { text(thread, label, 16, caption.as_mut_ptr()) } != 7 || &caption[..8] != b"[ready]\0"
+    {
+        return Err(line!());
+    }
+    send(thread, button, 0x72, 0, 0);
+    let mut message = Message::default();
+    if (api.peek)(thread, hab, Some(&mut message), dialog, WM_COMMAND as u16, WM_COMMAND as u16, PM_REMOVE) != 1
+        || message.param1 != 14 || destroy(thread, dialog) != 1
+    {
+        return Err(line!());
+    }
+
+    let mut module = [0; 286];
+    module[..2].copy_from_slice(b"MZ");
+    module[60] = 64;
+    module[64..66].copy_from_slice(b"NE");
+    for (offset, value) in [(28, 1), (34, 64), (36, 72), (38, 76), (50, 4), (52, 1)] {
+        word(&mut module, 64 + offset, value);
+    }
+    module[64 + 54] = 1;
+    word(&mut module, 128, 10);
+    word(&mut module, 130, 126);
+    word(&mut module, 136, 4);
+    word(&mut module, 138, 200);
+    module[160..].copy_from_slice(&template);
+    let path = b"/tmp/pmwin-dialog.ne";
+    let fd = open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600).map_err(|_| line!())?;
+    let result = (|| {
+        write_all(fd, &module).map_err(|_| line!())?;
+        let loaded = load(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), fd, 200, 0x1234);
+        if loaded == 0 || find(thread, loaded, 13) == 0 || DIALOG_TRACE.load(Relaxed) != 2
+            || load(thread, HWND_DESKTOP, 0, None, fd, 201, 0) != 0
+            || lseek(fd, 0, SEEK_CUR) != Ok(module.len() as i64) || destroy(thread, loaded) != 1
+        {
+            return Err(line!());
+        }
+        Ok(())
+    })();
+    let closed = close(fd);
+    let removed = unlink(path);
+    result?;
+    if closed.is_err() || removed.is_err() { return Err(line!()); }
+
+    word(&mut template, 80, 127);
+    DIALOG_TRACE.store(0, Relaxed);
+    if unsafe { create(thread, HWND_DESKTOP, 0, Some(dialog_probe_proc), template.as_ptr(), template.len(), 0x1234) } != 0
+        || DIALOG_TRACE.load(Relaxed) != 1
+    {
+        return Err(line!());
+    }
+    let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    if is_window(thread, hab, DIALOG_ROOT.load(Relaxed)) != 0 { return Err(line!()); }
     Ok(())
 }
 

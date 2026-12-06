@@ -529,14 +529,7 @@ pub unsafe extern "C" fn WINMAPDLGPOINTS(
     if (count != 0 && points.is_null()) || WINISWINDOW(thread, 0, dialog) == 0 { return 0; }
     if count == 0 { return 1; }
 
-    // The PM display's system font has an eight-pixel character cell.
-    let map = |point: &Point| {
-        let scale = |value: i32, numerator: i32, denominator: i32| {
-            (i32::from(value as i16) * numerator + denominator / 2) / denominator
-        };
-        let (x_num, x_den) = if to_pixels != 0 { (8, 4) } else { (4, 8) };
-        Point::new(scale(point.x, x_num, x_den), scale(point.y, 8, 8))
-    };
+    let map = |point: &Point| dcpu32_win_user::pmwin::dialog_point(*point, to_pixels != 0);
     let points = unsafe { core::slice::from_raw_parts_mut(points, usize::from(count)) };
     if points.iter().map(map).any(|point| i16::try_from(point.x).is_err() || i16::try_from(point.y).is_err()) {
         return 0;
@@ -1220,4 +1213,24 @@ pub extern "C" fn WINGETERRORINFO(thread: &Thread<'_>, anchor: u32) -> *mut dcpu
 #[no_mangle]
 pub extern "C" fn WINFREEERRORINFO(thread: &Thread<'_>, info: *const dcpu32_win_user::pmwin::ErrorInfo) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.free_error_info)(thread, info) }
+}
+
+/// # Safety
+/// The template points to size readable bytes for the duration of this call.
+#[link_section = ".text.os2.123"]
+#[no_mangle]
+pub unsafe extern "C" fn WINCREATEDLG(
+    thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
+    template: *const u8, size: usize, parameters: usize,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_dialog)(thread, parent, owner, procedure, template, size, parameters) }
+}
+
+#[link_section = ".text.os2.122"]
+#[no_mangle]
+pub extern "C" fn WINLOADDLG(
+    thread: &mut Thread<'_>, parent: u32, owner: u32, procedure: Option<WindowProc>,
+    descriptor: i32, id: u16, parameters: usize,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.load_dialog)(thread, parent, owner, procedure, descriptor, id, parameters) }
 }

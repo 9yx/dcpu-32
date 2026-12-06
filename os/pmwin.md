@@ -178,6 +178,8 @@ WinQueryWindowPtr and WinSetWindowPtr read and write pointer values in the reser
 
 WinMapDlgPoints converts dialog coordinates to pixels and back. For PM mode with the system font 8×8, the horizontal unit equals a quarter of the character cell width, and the vertical unit equals an eighth of its height.
 
+WinCreateDlg reads a template from a native byte buffer. WinLoadDlg reads it from an OS/2 NE resource through a borrowed POSIX descriptor and preserves the file offset. Both create the window tree through the graphics 9P service, expand substitution markers before WM_INITDLG, and roll back failed construction. Registered classes and the built-in WC_FRAME, WC_STATIC, and WC_BUTTON classes are available for this path.
+
 The Rust PM dialog template reader validates OS/2 NE RT_DIALOG resources, including the tree of entries and the offsets to class names, text, and control data. It exposes items in template order and preserves text bytes in the original code page.
 
 WinEnumDlgItem enumerates the immediate children of a dialog in Z-order. The starting HWND may belong to a nested window. The graphics service locks the selected HWND if necessary during the lookup operation.

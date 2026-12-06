@@ -163,6 +163,8 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     get_last_error,
     get_error_info,
     free_error_info,
+    create_dialog: window::dialog::create,
+    load_dialog: window::dialog::load,
 };
 
 fn device_rect(rect: RectL) -> Rect {

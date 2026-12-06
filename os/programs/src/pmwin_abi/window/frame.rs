@@ -418,7 +418,7 @@ fn position_controls(thread: &mut Thread<'_>, hwnd: u32) -> bool {
     set_window_positions(thread, &children[..count]) == 1
 }
 
-fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool) -> usize {
+pub(super) fn paint_control(thread: &Thread<'_>, hwnd: u32, title: Option<u32>, inverted: bool, iconic: bool) -> usize {
     use super::alloc::boxed::Box;
 
     let icon = if iconic {
@@ -482,6 +482,12 @@ pub(super) fn title_params(
         return None;
     };
     if title == 0 { return Some(false); }
+    control_text_params(thread, title, message, params)
+}
+
+pub(super) fn control_text_params(
+    thread: &Thread<'_>, title: u32, message: u32, params: &mut WindowParams,
+) -> Option<bool> {
     if message == WM_SETWINDOWPARAMS {
         let bytes = if params.text.is_null() {
             &[][..]
