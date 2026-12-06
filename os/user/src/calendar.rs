@@ -6,6 +6,11 @@ pub(crate) mod locale;
 pub mod parse;
 pub mod template;
 mod zone;
+mod zonefile;
+#[cfg(target_arch = "dcpu32")]
+mod zoneinfo;
+#[cfg(target_arch = "dcpu32")]
+pub use zoneinfo::load_named_zone;
 pub use locale::{MONTHS, TimeLocale};
 pub use zone::TimeZone;
 

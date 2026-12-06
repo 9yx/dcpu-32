@@ -1,25 +1,27 @@
 //! POSIX TZ rules without access to the environment or filesystem.
 
+use super::zonefile::Tzif;
 use super::{civil_from_days, days_from_civil, leap, month_length, SECONDS_PER_DAY as DAY};
 
 pub struct TimeZone<'a> {
     standard: (i64, &'a str),
     daylight: Option<(i64, &'a str, Rule, Rule)>,
+    table: Option<Tzif<'a>>,
 }
 
 impl<'a> TimeZone<'a> {
-    pub const UTC: Self = Self { standard: (0, "UTC"), daylight: None };
+    pub const UTC: Self = Self { standard: (0, "UTC"), daylight: None, table: None };
 
     /// Parse a POSIX TZ string or a supported special zone name.
     pub fn parse(mut input: &'a [u8]) -> Option<Self> {
-        if input == b"GMT" { return Some(Self { standard: (0, "GMT"), daylight: None }); }
+        if input == b"GMT" { return Some(Self { standard: (0, "GMT"), daylight: None, table: None }); }
         if matches!(input, b"" | b"UTC" | b":UTC" | b"Etc/UTC") {
             return Some(Self::UTC);
         }
         let name = abbreviation(&mut input)?;
         let standard = (clock_value(&mut input, 24)?, name);
         if input.is_empty() {
-            return Some(Self { standard, daylight: None });
+            return Some(Self { standard, daylight: None, table: None });
         }
         let name = abbreviation(&mut input)?;
         let daylight = if matches!(input.first(), Some(b'+' | b'-' | b'0'..=b'9')) {
@@ -40,7 +42,22 @@ impl<'a> TimeZone<'a> {
             }
             (start, end)
         };
-        Some(Self { standard, daylight: Some((daylight, name, start, end)) })
+        Some(Self { standard, daylight: Some((daylight, name, start, end)), table: None })
+    }
+
+    /// Read a TZif file compiled without leap-second corrections.
+    /// The table and its footer borrow the original file buffer.
+    pub fn from_tzif(bytes: &'a [u8]) -> Option<Self> {
+        let table = Tzif::parse(bytes)?;
+        let mut zone = if table.footer.is_empty() {
+            let (west, name, _) = table.latest().find(|&(_, _, dst)| !dst)
+                .unwrap_or_else(|| table.at(i64::MAX));
+            Self { standard: (west, name), daylight: None, table: None }
+        } else {
+            Self::parse(table.footer)?
+        };
+        zone.table = Some(table);
+        Some(zone)
     }
 
     pub fn offset_at(&self, utc: i64) -> i64 {
@@ -49,11 +66,19 @@ impl<'a> TimeZone<'a> {
 
     /// Standard and daylight abbreviations, and seconds west of UTC in standard time.
     pub fn standard_info(&self) -> (&'a str, Option<&'a str>, i64) {
-        (self.standard.1, self.daylight.map(|(_, name, _, _)| name), self.standard.0)
+        let daylight = self.daylight.map(|(_, name, _, _)| name).or_else(|| {
+            self.table.as_ref()?.latest().find(|&(_, _, dst)| dst).map(|(_, name, _)| name)
+        });
+        (self.standard.1, daylight, self.standard.0)
     }
 
     /// Return seconds west of UTC, the abbreviation, and whether DST is active.
     pub fn at(&self, utc: i64) -> (i64, &'a str, bool) {
+        if let Some(table) = &self.table {
+            if table.footer.is_empty() || !table.after_last_transition(utc) {
+                return table.at(utc);
+            }
+        }
         let Some((daylight, name, start, end)) = self.daylight else {
             return (self.standard.0, self.standard.1, false);
         };
@@ -76,6 +101,18 @@ impl<'a> TimeZone<'a> {
     /// standard offset in a gap.
     pub fn resolve_wall_time(&self, local: i64, dst: Option<bool>) -> Option<i64> {
         let standard = local.checked_add(self.standard.0);
+        if let Some(table) = &self.table {
+            if let Some(utc) = self.table_wall_time(table, local, dst) {
+                return Some(utc);
+            }
+            if let Some((before, after)) = table.gap(local) {
+                let offset = match dst {
+                    Some(hint) if hint == after.2 && hint != before.2 => after.0,
+                    _ => before.0,
+                };
+                return local.checked_add(offset);
+            }
+        }
         let Some((daylight, _, _, _)) = self.daylight else { return standard };
         match dst {
             Some(false) => standard,
@@ -86,6 +123,9 @@ impl<'a> TimeZone<'a> {
 
     /// Resolve a local timestamp, choosing the earlier instant in an overlap.
     pub fn to_utc(&self, local: i64) -> Option<i64> {
+        if let Some(table) = &self.table {
+            return self.table_wall_time(table, local, None);
+        }
         let standard = local.checked_add(self.standard.0);
         let Some((offset, _, _, _)) = self.daylight else { return standard };
         let standard = standard.filter(|&time| self.offset_at(time) == self.standard.0);
@@ -94,6 +134,19 @@ impl<'a> TimeZone<'a> {
             (Some(standard), Some(daylight)) => Some(standard.min(daylight)),
             _ => standard.or(daylight),
         }
+    }
+
+    fn table_wall_time(&self, table: &Tzif<'_>, local: i64, hint: Option<bool>) -> Option<i64> {
+        table.types().map(|(west, _, dst)| (west, dst))
+            .chain(core::iter::once((self.standard.0, false)))
+            .chain(self.daylight.map(|(west, _, _, _)| (west, true)))
+            .filter(|&(_, dst)| hint.is_none_or(|hint| hint == dst))
+            .filter_map(|(west, dst)| {
+                let utc = local.checked_add(west)?;
+                let (actual_west, _, actual_dst) = self.at(utc);
+                (west == actual_west && dst == actual_dst).then_some(utc)
+            })
+            .min()
     }
 }
 
