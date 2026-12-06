@@ -12,6 +12,10 @@ mod changes;
 #[path = "common/lines.rs"]
 #[allow(dead_code)]
 mod lines;
+#[path = "diff/compare.rs"]
+mod compare;
+#[path = "sccs/diffs.rs"]
+mod diffs;
 #[path = "diff/render.rs"]
 #[allow(dead_code)]
 mod render;
@@ -87,7 +91,7 @@ fn run(start: &Startup<'_>) -> i32 {
         }
     }
     let Some(command) = args.next() else { return front_usage(); };
-    if (real_user || matches!(command, b"admin" | b"check" | b"clean" | b"info" | b"rmdel" | b"tell")) && drop_effective_credentials().is_err() {
+    if (real_user || matches!(command, b"admin" | b"check" | b"clean" | b"diffs" | b"info" | b"rmdel" | b"tell")) && drop_effective_credentials().is_err() {
         diagnostic(NAME, b"", b"cannot switch to real user and group IDs");
         return 1;
     }
@@ -111,6 +115,7 @@ fn run(start: &Startup<'_>) -> i32 {
     match command {
         b"get" | b"edit" => run_get(start, layout, args, command == b"edit"),
         b"admin" => admin::run(start, layout, args),
+        b"diffs" => diffs::run(start, layout, args),
         b"delta" => delta::run(start, layout, args),
         b"prs" | b"print" => prs::run(layout, args),
         b"info" => status::run(layout, status::Mode::Info, args),
@@ -127,7 +132,7 @@ fn run(start: &Startup<'_>) -> i32 {
 }
 
 fn front_usage() -> i32 {
-    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|clean|delta|edit|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
+    diagnostic(NAME, b"", b"usage: sccs [-r] [-d root] [-p directory] {admin|check|clean|delta|diffs|edit|get|info|print|prs|rmdel|sact|tell|unedit|unget|val|what} ...");
     2
 }
 

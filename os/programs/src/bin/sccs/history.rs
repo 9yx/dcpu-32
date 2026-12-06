@@ -53,6 +53,8 @@ pub(super) struct Selection<'a> {
     pub revision: Option<&'a [u8]>,
     pub include: Option<&'a [u8]>,
     pub exclude: Option<&'a [u8]>,
+    pub cutoff: Option<report::Date>,
+    pub top: bool,
 }
 
 pub(super) struct Edit<'a> {
@@ -634,9 +636,24 @@ fn decode_revision<'a>(
     } else {
         0
     };
-    let (&selected, delta) = deltas.iter().filter(|(_, delta)| {
-        !delta.removed && (new_release != 0 || delta.sid[..count] == prefix[..count]) && (count >= 3 || delta.sid[2] == 0)
-    }).max_by_key(|(_, delta)| delta.sid).ok_or(b"SCCS revision not found".as_slice())?;
+    let mut ranked = None;
+    let mut selected = 0;
+    for (&serial, delta) in &deltas {
+        if delta.removed || (new_release == 0 && delta.sid[..count] != prefix[..count])
+            || (!selection.top && count < 3 && delta.sid[2] != 0)
+        {
+            continue;
+        }
+        if let Some(cutoff) = selection.cutoff {
+            if report::Date::from_delta(delta)? > cutoff { continue; }
+        }
+        let rank = if selection.top { [serial, 0, 0, 0] } else { delta.sid };
+        if ranked.is_none_or(|previous| rank > previous) {
+            selected = serial;
+            ranked = Some(rank);
+        }
+    }
+    let delta = deltas.get(&selected).ok_or(b"SCCS revision not found".as_slice())?;
     let next = if let Some(edit) = edit {
         let mut reserved = Vec::new();
         for &(base, next) in edit.reserved {
@@ -658,6 +675,16 @@ fn decode_revision<'a>(
     applied.retain(|serial| !excluded.contains(serial));
     let included = listed_deltas(&deltas, selection.include)?;
     applied.extend(included.iter().copied());
+    if let Some(cutoff) = selection.cutoff {
+        let eligible = applied.iter().copied().filter_map(|serial| {
+            match report::Date::from_delta(&deltas[&serial]) {
+                Ok(date) if date <= cutoff => Some(Ok(serial)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).collect::<Result<BTreeSet<_>, _>>()?;
+        applied = eligible;
+    }
     let mut trace = if let Some(new) = trace {
         excluded.retain(|serial| !included.contains(serial));
         Some(Trace {

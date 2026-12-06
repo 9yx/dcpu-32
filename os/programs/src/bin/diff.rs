@@ -8,6 +8,8 @@ extern crate alloc;
 mod lines;
 #[path = "diff/changes.rs"]
 mod changes;
+#[path = "diff/compare.rs"]
+mod compare;
 #[path = "diff/render.rs"]
 mod render;
 
@@ -22,7 +24,8 @@ use dcpu32_user::{
 };
 use changes::push;
 use lines::BufferedOutput;
-use render::{File, Format};
+use compare::{Difference, decimal};
+use render::Format;
 
 dcpu32_programs::entry!(run);
 
@@ -116,16 +119,6 @@ fn parse<'a>(start: &'a Startup<'a>) -> Result<(&'a [u8], &'a [u8], Options<'a>)
     Ok((left, right, options))
 }
 
-fn decimal(bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    bytes.iter().try_fold(0usize, |value, &byte| {
-        let digit = byte.checked_sub(b'0').filter(|&digit| digit < 10)?;
-        value.checked_mul(10)?.checked_add(usize::from(digit))
-    })
-}
-
 struct Diff<'a> {
     options: Options<'a>,
     output: BufferedOutput,
@@ -155,35 +148,17 @@ impl Diff<'_> {
         }
         let a_bytes = input(left, read_file)?;
         let b_bytes = input(right, read_file)?;
-        if *a_bytes == *b_bytes {
-            return Ok(false);
-        }
-        let ed = matches!(self.options.format, Format::Ed | Format::Forward);
-        let nontext = |bytes: &[u8]| bytes.contains(&0) || (ed && !bytes.is_empty() && !bytes.ends_with(b"\n"));
-        if nontext(&a_bytes) || nontext(&b_bytes) {
-            if nested {
-                self.command(left, right)?;
-            }
-            self.print(&[b"Binary files ", left, b" and ", right, b" differ\n"])?;
-            return Ok(true);
-        }
-        let a_lines = file_lines(&a_bytes)?;
-        let b_lines = file_lines(&b_bytes)?;
-        let edits = changes::between(a_lines.len(), b_lines.len(), |i, j| {
-            let before = a_lines[i];
-            let after = b_lines[j];
-            if self.options.space { equal_blanks(before, after) } else { before == after }
-        })?;
-        if edits.is_empty() {
-            return Ok(false);
-        }
+        let difference = compare::files(&a_bytes, &b_bytes, self.options.format, self.options.space)?;
+        if matches!(difference, Difference::Same) { return Ok(false); }
         if nested {
             self.command(left, right)?;
         }
-        let context = matches!(self.options.format, Format::Context(_) | Format::Unified(_));
-        let a = File { name: left, stamp: stamp(left, a, context)?, lines: &a_lines };
-        let b = File { name: right, stamp: stamp(right, b, context)?, lines: &b_lines };
-        render::write(&mut self.output, self.options.format, self.options.timezone, a, b, &edits)?;
+        let context = matches!(self.options.format, Format::Context(_) | Format::Unified(_))
+            && matches!(difference, Difference::Text { .. });
+        difference.write(
+            &mut self.output, self.options.format, self.options.timezone,
+            (left, stamp(left, a, context)?), (right, stamp(right, b, context)?),
+        )?;
         Ok(true)
     }
 
@@ -361,36 +336,4 @@ fn read_file(fd: i32) -> Result<Buffer<u8>, u32> {
             Err(error) => return Err(error),
         }
     }
-}
-
-fn file_lines(bytes: &[u8]) -> Result<Vec<&[u8]>, u32> {
-    let mut lines = Vec::new();
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        push(&mut lines, line)?;
-    }
-    Ok(lines)
-}
-
-fn whitespace(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == 11
-}
-
-fn equal_blanks(before: &[u8], after: &[u8]) -> bool {
-    let a = before.strip_suffix(b"\n");
-    let b = after.strip_suffix(b"\n");
-    if a.is_some() != b.is_some() {
-        return false;
-    }
-    normalized(a.unwrap_or(before)).eq(normalized(b.unwrap_or(after)))
-}
-
-fn normalized(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
-    let end = bytes.iter().rposition(|&byte| !whitespace(byte)).map_or(0, |index| index + 1);
-    let mut was_space = false;
-    bytes[..end].iter().filter_map(move |&byte| {
-        let space = whitespace(byte);
-        let repeated = space && was_space;
-        was_space = space;
-        (!repeated).then_some(if space { b' ' } else { byte })
-    })
 }

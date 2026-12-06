@@ -23,7 +23,21 @@ impl Date {
         Self::validate(date)
     }
 
-    fn from_delta(delta: &Delta<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn get_cutoff(value: &[u8]) -> Result<Self, DecodeError> {
+        let pieces = value.split(|byte| !byte.is_ascii_digit()).filter(|part| !part.is_empty())
+            .flat_map(|part| part.chunks(2));
+        let mut compact = [0; 12];
+        let mut count = 0;
+        for piece in pieces {
+            let pair = compact.get_mut(count..count + 2).ok_or(FORMAT)?;
+            if piece.len() == 1 { pair.copy_from_slice(&[b'0', piece[0]]); }
+            else { pair.copy_from_slice(piece); }
+            count += 2;
+        }
+        Self::cutoff(&compact[..count])
+    }
+
+    pub(super) fn from_delta(delta: &Delta<'_>) -> Result<Self, DecodeError> {
         let mut date = [0; 6];
         let mut fields = delta.date.split(|&byte| byte == b'/').chain(delta.time.split(|&byte| byte == b':'));
         let yyyy = fields.next().ok_or(FORMAT)?;

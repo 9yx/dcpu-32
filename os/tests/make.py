@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs, cmp = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir, sccs, cmp, pr = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -1672,6 +1672,82 @@ $ exit 0
 console: stopped
 """
 
+sccs_diffs_script = br"""set -e
+cd /tmp
+/bin/cp /s.prs s.doc
+echo 'all: ; @echo changed' > doc
+/bin/sccs diffs s.doc
+/bin/sccs diffs -c '25/12/31 00:00:00' s.doc
+/bin/sccs diffs -e -r1.1 s.doc
+context=$(/bin/sccs diffs -C s.doc)
+case "$context" in *'*** s.doc'*'--- doc'*'! all: ; @echo validated'*) ;; *) exit 70 ;; esac
+unified=$(/bin/sccs diffs -U0 s.doc)
+case "$unified" in *'@@ -1 +1 @@'*'-all: ; @echo validated'*'+all: ; @echo changed'*) ;; *) exit 71 ;; esac
+pages=$(/bin/sccs diffs -l s.doc)
+case "$pages" in *'Page 1'*'1c1'*'> all: ; @echo changed'*) ;; *) exit 72 ;; esac
+echo 'all:  ; @echo validated  ' > doc
+/bin/sccs diffs -bsh s.doc
+/bin/cp /keyword-history s.keyword
+echo 'all: ; @echo %I%' > keyword
+/bin/sccs diffs -s s.keyword
+/bin/cp /s.selection s.selection
+echo base > selection
+echo branch >> selection
+/bin/sccs diffs -s -tr1.1 s.selection
+/bin/sccs diffs -s -r1.1 -i1.1.1.1 s.selection
+echo base > selection
+/bin/sccs diffs -s -r1.1.1.1 -x1.1.1.1 s.selection
+/bin/cp /s.binary s.binary
+/bin/cp /binary-first binary
+/bin/sccs diffs s.binary
+test "$(/bin/cat doc)" = 'all:  ; @echo validated  '
+test ! -e p.doc
+test ! -e z.doc
+if /bin/sccs diffs -r9.9 s.doc 2>/dev/null; then exit 73; fi
+if /bin/sccs diffs -c250229 s.doc 2>/dev/null; then exit 74; fi
+echo sccs-diffs-ok
+"""
+sccs_diffs_expected = b"""$ /bin/sh /sccs-diffs-checks
+
+------- doc -------
+1c1
+< all: ; @echo validated
+---
+> all: ; @echo changed
+
+------- doc -------
+1c1
+< all: ; @echo old-history
+---
+> all: ; @echo changed
+
+------- doc -------
+1c
+all: ; @echo changed
+.
+
+------- doc -------
+Files s.doc and doc are identical
+
+------- keyword -------
+Files s.keyword and keyword are identical
+
+------- selection -------
+Files s.selection and selection are identical
+
+------- selection -------
+Files s.selection and selection are identical
+
+------- selection -------
+Files s.selection and selection are identical
+
+------- binary -------
+Binary files s.binary and binary differ
+sccs-diffs-ok
+$ exit 0
+console: stopped
+"""
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -1684,7 +1760,7 @@ with TemporaryDirectory() as temporary:
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
                            ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir),
-                           ("sccs", sccs), ("cmp", cmp)):
+                           ("sccs", sccs), ("cmp", cmp), ("pr", pr)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -1706,6 +1782,7 @@ with TemporaryDirectory() as temporary:
             ("sccs-delta-checks", sccs_delta_script),
             ("sccs-unget-checks", sccs_unget_script),
             ("sccs-joint-checks", sccs_joint_script),
+            ("sccs-diffs-checks", sccs_diffs_script),
             ("sccs-clean-checks", sccs_clean_script),
             ("sccs-unedit-checks", sccs_unedit_script),
             ("rollback", b"existing working copy\n"), ("expected-unedit-rollback", b"existing working copy\n"),
@@ -1782,6 +1859,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /sccs-delta-checks\nexit 0\n", sccs_delta_expected),
         (b"/bin/sh /sccs-unget-checks\nexit 0\n", sccs_unget_expected),
         (b"/bin/sh /sccs-joint-checks\nexit 0\n", sccs_joint_expected),
+        (b"/bin/sh /sccs-diffs-checks\nexit 0\n", sccs_diffs_expected),
         (b"/bin/sh /sccs-clean-checks\nexit 0\n", sccs_clean_expected),
         (b"/bin/sh /sccs-unedit-checks\nexit 0\n", sccs_unedit_expected),
         (b"/bin/sh /sccs-status-checks\nexit 0\n", sccs_status_expected),
