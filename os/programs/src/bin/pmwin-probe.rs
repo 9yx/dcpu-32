@@ -1439,6 +1439,8 @@ fn check_entry_field(
     entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
     owner: u32,
 ) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::{CursorInfo, CURSOR_FLASH, CURSOR_FRAME};
+
     let standard: WindowProc = unsafe { core::mem::transmute(entry(183, b"WINEDITWNDPROC")?) };
     let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
@@ -1450,6 +1452,10 @@ fn check_entry_field(
         unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
     let empty: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
         unsafe { core::mem::transmute(entry(113, b"WINEMPTYCLIPBRD")?) };
+    let focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let caret: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(101, b"WINQUERYCURSORINFO")?) };
     let control = [8u16, 6, 1, 3];
     let window = unsafe { (api.create_window)(thread, &CreateWindow {
         presentation: core::ptr::null(), control: control.as_ptr().cast(), id: 52, behind: HWND_TOP,
@@ -1485,7 +1491,27 @@ fn check_entry_field(
         || send(thread, window, 0x143, 8, 0) != 1
         || unsafe { set(thread, window, c"12345678".as_ptr().cast()) } != 1
         || send(thread, window, 0x149, 2, 0) != 1 || send(thread, window, 0x148, 0, 0) != 2
-        || update(thread, window) != 1 || empty(thread, 0) != 1 || destroy(thread, window) != 1
+        || update(thread, window) != 1 || empty(thread, 0) != 1
+    {
+        return Err(line!());
+    }
+    let mut cursor = CursorInfo::default();
+    if send(thread, window, 0x142, 0, 0) != 1 || focus(thread, HWND_DESKTOP, window) != 1
+        || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.window != window
+        || cursor.size.x != 1 || cursor.flags != CURSOR_FLASH
+    {
+        return Err(line!());
+    }
+    let first = cursor.position;
+    if send(thread, window, 0x142, 0x0001_0001, 0) != 1
+        || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.position.x <= first.x
+        || send(thread, window, 0x14c, 0, 0) != 1
+        || caret(HWND_DESKTOP, Some(&mut cursor)) != 1 || cursor.size.x <= 1
+        || cursor.flags != CURSOR_FLASH | CURSOR_FRAME
+        || send(thread, window, 0x142, 0x0002_0000, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 0
+        || send(thread, window, 0x142, 0, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 1
+        || focus(thread, HWND_DESKTOP, 0) != 1 || caret(HWND_DESKTOP, Some(&mut cursor)) != 0
+        || destroy(thread, window) != 1
     {
         return Err(line!());
     }
@@ -3426,6 +3452,26 @@ fn check_dialog_construction(
     let is_window: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
         unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
     if is_window(thread, hab, DIALOG_ROOT.load(Relaxed)) != 0 { return Err(line!()); }
+
+    word(&mut template, 50, 6);
+    word(&mut template, 80, 3);
+    template[56..60].copy_from_slice(&0x8002_0014_u32.to_le_bytes());
+    template[104..108].copy_from_slice(b"ABCD");
+    let dialog = unsafe { create(thread, HWND_DESKTOP, 0, None, template.as_ptr(), template.len(), 0) };
+    if dialog == 0 { return Err(line!()); }
+    let field = find(thread, dialog, 13);
+    let button = find(thread, dialog, 14);
+    let focus: extern "C" fn(&mut Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(77, b"WINSETFOCUS")?) };
+    let focused: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(78, b"WINQUERYFOCUS")?) };
+    if field == 0 || button == 0 || focus(thread, HWND_DESKTOP, field) != 1
+        || send(thread, field, 0x143, 5, 0) != 1 || send(thread, field, 0x142, 0x0004_0004, 0) != 1
+        || send(thread, field, dcpu32_win_user::pmwin::WM_CHAR as u16, 1, b'E' as usize) != 1
+        || focused(thread, HWND_DESKTOP, 0) != button || destroy(thread, dialog) != 1
+    {
+        return Err(line!());
+    }
     Ok(())
 }
 

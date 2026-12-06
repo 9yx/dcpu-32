@@ -4,21 +4,24 @@ use dcpu32_gpi::Gpi;
 use dcpu32_user::allocator::Buffer;
 use dcpu32_win_user::pmwin::{
     ClassInfo, ClipboardBuffer, ClipboardInput, ClipboardOutput, CreateWindow, Paint, RectL, Thread,
-    WindowParams, CFI_POINTER, DT_VCENTER, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
+    WindowParams, CFI_POINTER, CURSOR_FLASH, CURSOR_FRAME, CURSOR_SETPOS, DT_VCENTER, HWND_DESKTOP, QW_OWNER, WM_CHAR, WM_CREATE,
     WM_ENABLE, WM_PAINT, WM_QUERYDLGCODE, WM_QUERYWINDOWPARAMS, WM_SETFOCUS, WM_SETWINDOWPARAMS,
-    WM_SIZE, WPM_TEXT,
+    WM_SHOW, WM_SIZE, WPM_TEXT,
 };
+use dcpu32_win_user::Point;
 
 use super::{
-    alloc::boxed::Box, begin_paint, dialog, end_paint, frame, invalidate_rect, is_window_enabled,
-    query_capture, query_window, query_window_rect, query_window_ulong, query_window_ushort,
-    set_capture, set_focus, set_window_bits, WINDOWS,
+    alloc::boxed::Box, begin_paint, create_cursor, destroy_cursor, dialog, end_paint, frame,
+    invalidate_rect, is_window_enabled, is_window_visible, query_capture, query_focus, query_window,
+    query_window_rect, query_window_ulong, query_window_ushort, set_capture, set_focus, set_window_bits,
+    show_cursor, WINDOWS,
 };
 use super::super::{clipboard, draw_border, draw_text, fill_rect, send_window};
 
 const ES_ALIGN: u32 = 3;
 const ES_AUTOSCROLL: u32 = 4;
 const ES_MARGIN: u32 = 8;
+const ES_AUTOTAB: u32 = 0x10;
 const ES_READONLY: u32 = 0x20;
 const ES_UNREADABLE: u32 = 0x80;
 const EM_QUERYCHANGED: u32 = 0x0140;
@@ -40,6 +43,7 @@ const EN_CHANGE: u16 = 4;
 const EN_SCROLL: u16 = 8;
 const EN_MEMERROR: u16 = 16;
 const EN_OVERFLOW: u16 = 32;
+const EN_INSERTMODETOGGLE: u16 = 64;
 const WM_CONTROL: u16 = 0x30;
 const WM_MOUSEMOVE: u32 = 0x70;
 const WM_BUTTON1DOWN: u32 = 0x71;
@@ -61,6 +65,15 @@ pub(super) struct EntryField {
     changed: bool,
     focused: bool,
     insert: bool,
+    caret: Option<Caret>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Caret {
+    position: Point,
+    size: Point,
+    clip: RectL,
+    flags: u32,
 }
 
 impl EntryField {
@@ -127,7 +140,7 @@ fn initialize(hwnd: u32, control: usize, create: &CreateWindow) -> bool {
         else { return false; };
         window.entry_field = Some(EntryField {
             anchor: anchor.min(title.len()), cursor: cursor.min(title.len()), first: 0, limit,
-            changed: false, focused: false, insert: true,
+            changed: false, focused: false, insert: true, caret: None,
         });
         window.title = Some(title);
         true
@@ -151,7 +164,64 @@ fn refresh(thread: &mut Thread<'_>, hwnd: u32) {
     let columns = ((width - 2 * side).max(0) / cell).max(1) as usize;
     let scrolled = with_entry(hwnd, |field, _| field.visible_first(columns, style)).unwrap_or(false);
     invalidate_rect(thread, hwnd, None, 0);
+    update_caret(thread, hwnd, style);
     if scrolled { notify(thread, hwnd, EN_SCROLL); }
+}
+
+fn caret_geometry(thread: &Thread<'_>, hwnd: u32, style: u32) -> Option<Caret> {
+    let mut bounds = RectL::EMPTY;
+    if query_window_rect(thread, hwnd, Some(&mut bounds)) == 0 { return None; }
+    let margin = if style & ES_MARGIN != 0 { 2 } else { 0 };
+    let clip = RectL::new(margin, margin, bounds.right - margin, bounds.top - margin);
+    if clip.right <= clip.left || clip.top <= clip.bottom { return None; }
+    let cell = crate::gpi_window_dc::system_font_cell();
+    with_entry(hwnd, |field, text| {
+        if !field.selection().is_empty() || field.cursor < field.first { return None; }
+        let start = text_origin(style, bounds.right, text.len(), cell.x);
+        let x = start + (field.cursor - field.first) as i32 * cell.x;
+        if x >= clip.right { return None; }
+        let y = ((bounds.top - cell.y) / 2).max(clip.bottom);
+        let width = if field.insert { 1 } else { cell.x };
+        Some(Caret {
+            position: Point::new(x, y),
+            size: Point::new(width, cell.y.min(clip.top - y)),
+            clip,
+            flags: CURSOR_FLASH | if field.insert { 0 } else { CURSOR_FRAME },
+        })
+    }).flatten()
+}
+
+#[inline(never)]
+fn update_caret(thread: &Thread<'_>, hwnd: u32, style: u32) {
+    let Some((focused, previous)) = with_entry(hwnd, |field, _| (field.focused, field.caret))
+    else { return; };
+    let next = if focused && is_window_visible(thread, hwnd) != 0 && is_window_enabled(thread, hwnd) != 0 {
+        caret_geometry(thread, hwnd, style)
+    } else { None };
+    if next == previous { return; }
+    let applied = match next {
+        Some(caret) => {
+            let moved = previous.is_some_and(|old| {
+                old.size == caret.size && old.clip == caret.clip && old.flags == caret.flags
+                    && create_cursor(thread, hwnd, &caret.position, &caret.size, CURSOR_SETPOS, None) != 0
+            });
+            if moved {
+                Some(caret)
+            } else if create_cursor(thread, hwnd, &caret.position, &caret.size, caret.flags, Some(&caret.clip)) == 0 {
+                None
+            } else if show_cursor(thread, hwnd, 1) != 0 {
+                Some(caret)
+            } else {
+                destroy_cursor(thread, hwnd);
+                None
+            }
+        }
+        None => {
+            destroy_cursor(thread, hwnd);
+            None
+        }
+    };
+    with_entry(hwnd, |field, _| field.caret = applied);
 }
 
 enum EditRange<'a> {
@@ -247,6 +317,8 @@ fn character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize, st
             }
             0x1a if style & ES_READONLY == 0 => {
                 with_entry(hwnd, |field, _| field.insert = !field.insert);
+                update_caret(thread, hwnd, style);
+                notify(thread, hwnd, EN_INSERTMODETOGGLE);
                 return 1;
             }
             _ => {}
@@ -258,7 +330,15 @@ fn character(thread: &mut Thread<'_>, hwnd: u32, first: usize, second: usize, st
     {
         let buffer = [byte as u8; 255];
         let repeat = ((first >> 16) as u8).max(1) as usize;
-        return usize::from(replace(thread, hwnd, EditRange::Overtype, &buffer[..repeat]));
+        let tab = style & ES_AUTOTAB != 0 && with_entry(hwnd, |field, text| {
+            field.focused && field.cursor == text.len() && field.selection().is_empty()
+                && text.len() + repeat == field.limit
+        }).unwrap_or(false);
+        let changed = replace(thread, hwnd, EditRange::Overtype, &buffer[..repeat]);
+        if changed && tab && query_focus(thread, HWND_DESKTOP, 0) == hwnd {
+            dialog::forward_character(thread, hwnd, VIRTUAL, 0x0006_0000);
+        }
+        return usize::from(changed);
     }
     dialog::forward_character(thread, hwnd, first, second)
 }
@@ -317,7 +397,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
         }
         WM_QUERYDLGCODE => 1,
         WM_PAINT => paint(thread, hwnd),
-        WM_ENABLE | WM_SIZE => { refresh(thread, hwnd); 0 }
+        WM_ENABLE | WM_SHOW | WM_SIZE => { refresh(thread, hwnd); 0 }
         WM_SETFOCUS => {
             let focused = second as u16 != 0;
             if with_entry(hwnd, |field, _| core::mem::replace(&mut field.focused, focused)) == Some(!focused) {
@@ -366,6 +446,7 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
                 return 0;
             }
             invalidate_rect(thread, hwnd, None, 0);
+            update_caret(thread, hwnd, style);
             notify(thread, hwnd, EN_SCROLL);
             1
         }
@@ -378,9 +459,13 @@ pub(in crate::pmwin_abi) extern "C" fn procedure(
             refresh(thread, hwnd);
             usize::from(previous)
         }
-        EM_SETINSERTMODE => with_entry(hwnd, |field, _| {
-            usize::from(core::mem::replace(&mut field.insert, first as u16 != 0))
-        }).unwrap_or(0),
+        EM_SETINSERTMODE => {
+            let previous = with_entry(hwnd, |field, _| {
+                usize::from(core::mem::replace(&mut field.insert, first as u16 != 0))
+            }).unwrap_or(0);
+            update_caret(thread, hwnd, query_window_ulong(thread, hwnd, -2));
+            previous
+        }
         EM_CLEAR if query_window_ulong(thread, hwnd, -2) & ES_READONLY == 0 => {
             usize::from(replace(thread, hwnd, EditRange::Selection, &[]))
         }
@@ -466,13 +551,5 @@ fn paint_text(thread: &Thread<'_>, ps: &mut Gpi<'_>, bounds: RectL, style: u32, 
         let selected_rect = RectL { left: start + from as i32 * cell.x, right: start + to as i32 * cell.x, ..bounds };
         fill_rect(Some(ps), Some(&selected_rect), WINDOW_TEXT);
         write(ps, selected_rect, &shown[from..to], WINDOW, WINDOW_TEXT);
-    } else if selected.is_empty() && (first..=end).contains(&field.cursor) {
-        let x = start + (field.cursor - first) as i32 * cell.x;
-        let bottom = ((bounds.top - cell.y) / 2).max(0);
-        if x < bounds.right {
-            let width = if field.insert { 1 } else { cell.x };
-            let cursor = RectL::new(x, bottom, (x + width).min(bounds.right), (bottom + cell.y).min(bounds.top));
-            fill_rect(Some(ps), Some(&cursor), WINDOW_TEXT);
-        }
     }
 }
