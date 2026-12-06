@@ -15,6 +15,7 @@ use super::{
     USER_EVENT_RDEV, USER_KEYBOARD_RDEV, USER_SEND_RDEV,
 };
 use crate::{
+    session_windows::cursor::{self, Cursor, CursorShape},
     clipboard::{
         pm_format, pm_only, pm_storage_format, ClipboardOwner, WM_ASKCBFORMATNAME, WM_CHANGECBCHAIN, WM_DESTROYCLIPBOARD, WM_DRAWCLIPBOARD,
         WM_HSCROLLCLIPBOARD, WM_PAINTCLIPBOARD, WM_RENDERFORMAT, WM_SIZECLIPBOARD, WM_VSCROLLCLIPBOARD,
@@ -413,6 +414,10 @@ pub struct GraphicsExport<'a, D> {
     pm_system_colors: SystemColors,
     pm_desktop_notifications: [Option<DesktopNotification>; CALL_SLOTS],
     pm_window_dc_reads: [Option<PmWindowDcRead>; crate::session_windows::PM_WINDOW_DC_SLOTS],
+    pm_cursor: Cursor,
+    pm_cursor_overlay: Option<(dcpu32_gdi::Rect, u32)>,
+    pm_cursor_clip: dcpu32_gdi::Region,
+    pm_cursor_deadline: Option<u64>,
     pm_text_transfers: [Option<PmTextTransfer>; CALL_SLOTS],
     system_menu_flags: [u32; SYSTEM_MENU_FLAG_COUNT],
     system_menu_labels: [Option<([u8; SYSTEM_MENU_LABEL_BYTES], u8)>; SYSTEM_MENU_FLAG_COUNT],
@@ -816,6 +821,10 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             pm_system_colors: SystemColors::new(),
             pm_desktop_notifications: [None; CALL_SLOTS],
             pm_window_dc_reads: [None; crate::session_windows::PM_WINDOW_DC_SLOTS],
+            pm_cursor: Cursor::new(),
+            pm_cursor_overlay: None,
+            pm_cursor_clip: dcpu32_gdi::Region::EMPTY,
+            pm_cursor_deadline: None,
             pm_text_transfers: [const { None }; CALL_SLOTS],
             system_menu_flags: [0; SYSTEM_MENU_FLAG_COUNT],
             system_menu_labels: [None; SYSTEM_MENU_FLAG_COUNT],
@@ -866,6 +875,44 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     pub const fn with_child_layers(mut self, layers: &'a mut ChildLayers) -> Self {
         self.child_layers = Some(layers);
         self
+    }
+
+    pub fn pm_cursor_deadline(&self) -> Option<u64> { self.pm_cursor_deadline }
+
+    /// Remove the overlay before processing a request that may read or replace visible pels.
+    pub fn erase_pm_cursor_overlay(&mut self) {
+        if let Some((shape, flags)) = self.pm_cursor_overlay.take() {
+            xor_pm_cursor(&mut self.display, &self.pm_cursor_clip, shape, flags);
+        }
+    }
+
+    pub fn compose_pm_cursor_overlay(&mut self) {
+        use dcpu32_gdi::Rect;
+        use super::pm_window_dc::{PSF_CLIPCHILDREN, PSF_CLIPSIBLINGS};
+
+        self.pm_cursor_deadline = None;
+        if self.pm_cursor_overlay.is_some() || !self.display.graphics_mode() { return; }
+        let Some(cursor) = self.pm_cursor.shape() else { return; };
+        if self.pm_queues.paint_hides_cursor(cursor.window) { return; }
+        let Ok(now) = (self.message_clock)() else { return; };
+        let (visible, deadline) = self.pm_cursor.phase(now, self.caret_blink_time);
+        self.pm_cursor_deadline = deadline;
+        if !visible { return; }
+        let screen = [HGC_WIDTH as i32, HGC_HEIGHT as i32];
+        let Ok(geometry) = self.windows.pm_window_dc_geometry(cursor.window, true,
+            Some(PSF_CLIPCHILDREN | PSF_CLIPSIBLINGS), screen, &mut self.pm_cursor_clip) else { return; };
+        let [ox, oy] = geometry.origin;
+        let [x, y, width, height] = cursor.bounds;
+        let [x, y] = [x.saturating_add(ox), y.saturating_add(oy)];
+        let shape = Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
+        self.pm_cursor_clip.intersect_rect(shape);
+        if let Some([l, b, r, t]) = cursor.clip {
+            self.pm_cursor_clip.intersect_rect(Rect::new(l.saturating_add(ox), b.saturating_add(oy),
+                r.saturating_add(ox), t.saturating_add(oy)));
+        }
+        if self.pm_cursor_clip.rectangles().is_empty() { return; }
+        xor_pm_cursor(&mut self.display, &self.pm_cursor_clip, shape, cursor.flags);
+        self.pm_cursor_overlay = Some((shape, cursor.flags));
     }
 
     fn redraw_child_layers(&mut self, force: bool) {
@@ -1271,6 +1318,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn discard_pm_queue_windows(&mut self, queue: u32) {
+        self.pm_cursor.remove_queue(queue);
         for hwnd in self.windows.reset_pm_queue(queue).into_iter().take_while(|&hwnd| hwnd != 0) {
             self.pm_queues.discard_window(hwnd);
             self.calls.remove_window(hwnd);
@@ -1283,6 +1331,7 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
         self.windows.expose_pm_parent(window)?;
         let children = self.windows.pm_window_snapshot(window, true)?;
         for hwnd in children.into_iter().rev().filter(|&hwnd| hwnd != 0).chain(core::iter::once(window)) {
+            self.pm_cursor.remove_window(hwnd);
             self.pm_queues.discard_window(hwnd);
             self.calls.remove_window(hwnd);
             self.windows.release_pm(hwnd);
@@ -1483,6 +1532,23 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
     }
 
     fn pm_queue_request(&mut self, queue: u32, bytes: &[u8]) -> Result<usize, u32> {
+        if let Ok(record) = <&[u8; pm_queue::CREATE_CURSOR_BYTES]>::try_from(bytes) {
+            let [op, window, x, y, w, h, flags, clipped, l, b, r, t] = record.as_chunks::<4>().0 else { unreachable!() };
+            if u32::from_le_bytes(*op) == pm_queue::CREATE_CURSOR {
+                self.pm_queues.owner_for_window_request(queue)?;
+                let window = u32::from_le_bytes(*window);
+                if window != 1 && self.windows.pm_queue(window) != Some(queue) { return Err(EPERM); }
+                let clip = match u32::from_le_bytes(*clipped) {
+                    0 => None,
+                    1 => Some([*l, *b, *r, *t].map(i32::from_le_bytes)),
+                    _ => return Err(EINVAL),
+                };
+                let shape = CursorShape { window, bounds: [*x, *y, *w, *h].map(i32::from_le_bytes),
+                    clip, flags: u32::from_le_bytes(*flags) };
+                self.pm_cursor.create(queue, shape, [self.pm_sys_value(26), self.pm_sys_value(27)], (self.message_clock)()?)?;
+                return Ok(bytes.len());
+            }
+        }
         if let Some((header, payload)) = bytes.split_first_chunk::<{pm_queue::TEXT_REQUEST_BYTES}>() {
             let [token, operation, offset, length] = header.as_chunks::<4>().0 else { unreachable!() };
             if operation == &pm_queue::WRITE_WINDOW_TEXT_CHUNK.to_le_bytes() {
@@ -1714,6 +1780,29 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 let [range, operation, window] = *record.as_chunks::<4>().0 else { unreachable!() };
                 let operation = u32::from_le_bytes(operation);
                 let window = u32::from_le_bytes(window);
+                if operation == pm_queue::SUPPRESS_PAINT_CURSOR {
+                    let owner = u32::from_le_bytes(range);
+                    if !matches!(window, 1 | 2) && self.windows.pm_queue(window) != Some(owner) {
+                        return Err(EPERM);
+                    }
+                    self.pm_queues.hold_paint_cursor(queue, owner, window)?;
+                    return Ok(record.len());
+                }
+                if operation == pm_queue::QUERY_CURSOR && range == [0; 4] {
+                    self.pm_queues.query_process(queue)?;
+                    if window != 1 { return Err(EINVAL); }
+                    let shape = self.pm_cursor.shape().ok_or(ENOENT)?;
+                    let [x, y, w, h] = shape.bounds;
+                    let [l, b, r, t] = shape.clip.unwrap_or_default();
+                    let mut reply = [0; pm_queue::CURSOR_INFO_BYTES];
+                    for (dst, word) in reply.as_chunks_mut::<4>().0.iter_mut().zip([
+                        shape.window, x as u32, y as u32, w as u32, h as u32, shape.flags, l as u32, b as u32, r as u32, t as u32,
+                    ]) {
+                        *dst = word.to_le_bytes();
+                    }
+                    self.pm_queues.set_window_reply(queue, pm_queue::WindowReply::CursorInfo(reply));
+                    return Ok(record.len());
+                }
                 if matches!(operation, pm_queue::QUERY_UPDATE_REGION | pm_queue::QUERY_EXCLUDED_DAMAGE) && range == [0; 4] {
                     self.pm_queues.query_process(queue)?;
                     let whole = operation == pm_queue::QUERY_EXCLUDED_DAMAGE
@@ -2009,6 +2098,14 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
                 }
                 let process = self.pm_queues.owner_for_window_request(queue)?;
                 match operation {
+                    pm_queue::DESTROY_CURSOR if range == [0; 4] => {
+                        self.pm_cursor.destroy(queue, window)?;
+                        return Ok(record.len());
+                    }
+                    pm_queue::SHOW_CURSOR if u32::from_le_bytes(range) <= 1 => {
+                        self.pm_cursor.show(queue, window, range[0] != 0, (self.message_clock)()?)?;
+                        return Ok(record.len());
+                    }
                     pm_queue::QUERY_QUEUE_STATUS if window == 1 && range == [0; 4] => {
                         let now = self.pm_queue_time(queue)?;
                         let paint = self.windows.pending_pm_paint(queue);
@@ -2528,9 +2625,11 @@ impl<'a, D: FrameSink> GraphicsExport<'a, D> {
             9 => self.caret_blink_time as i32,
             20 | 36 => HGC_WIDTH as i32,
             21 => HGC_HEIGHT as i32,
+            26 | 27 => 1,
             37 => HGC_HEIGHT as i32 - self.pm_system_values.query(30),
             43 => if self.pointer_output.is_some() { 3 } else { 0 },
             44 => i32::from(self.pointer_output.is_none()),
+            45 => self.pm_cursor.level().min(i32::MAX as u32) as i32,
             47 => pm_queue::TIMERS as i32,
             48 => i32::from(self.pointer_output.is_some()),
             _ => self.pm_system_values.query(index),
@@ -2816,6 +2915,23 @@ pub enum GraphicsNode {
     SentCall(u8),
 }
 
+
+fn xor_pm_cursor(display: &mut impl FrameSink, clip: &dcpu32_gdi::Region, shape: dcpu32_gdi::Rect, flags: u32) {
+    let mut row = [0; HGC_STRIDE];
+    for rect in clip.rectangles() {
+        for y in rect.top..rect.bottom {
+            let scanline = HGC_HEIGHT - 1 - y as usize;
+            display.read_visible_row(scanline, &mut row);
+            for x in rect.left..rect.right {
+                let edge = x == shape.left || x == shape.right - 1 || y == shape.top || y == shape.bottom - 1;
+                let frame = flags & cursor::FRAME == 0 || edge;
+                let shade = flags & cursor::HALFTONE == 0 || (x ^ y) & 1 == 0;
+                if frame && shade { row[x as usize / 8] ^= 0x80 >> (x as usize % 8); }
+            }
+            display.write_visible_row(scanline, &row);
+        }
+    }
+}
 
 impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
     type Node = GraphicsNode;
@@ -3558,6 +3674,10 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                             }
                             self.windows.validate_pm(window, false)?;
                             Ok(size)
+                        }
+                        pm_queue::WindowReply::CursorInfo(info) => {
+                            output[..info.len()].copy_from_slice(&info);
+                            Ok(info.len())
                         }
                         pm_queue::WindowReply::DestroyScope(root) | pm_queue::WindowReply::UpdateScope(root) => {
                             let windows = if matches!(request, pm_queue::WindowReply::DestroyScope(pm_queue::WHOLE_QUEUE_SCOPE)) {
@@ -5057,6 +5177,7 @@ impl<D: FrameSink> Tree for GraphicsExport<'_, D> {
                     self.system_menu_uploads.fill_with(|| None);
                     self.modifier_scans = [0x80; 2];
                     self.caret_blink_time = 500;
+                    self.pm_cursor = Cursor::new();
                     self.caret_blink_revision = self.caret_blink_revision.wrapping_add(1).max(1);
                     self.caret_blink_changed_at = ((self.message_clock)().unwrap_or_default() / 1_000) as u32;
                     while let Some(process) = self.windows.first_process() {
@@ -5504,6 +5625,59 @@ mod tests {
         }
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::QUERY_POINTER_POS, 0)), Err(EINVAL));
         assert_eq!(export.write(fd, 0, &pm_queue::window_request(0, 0, pm_queue::SET_POINTER_POS, pm_queue::HWND_OBJECT)), Err(EINVAL));
+    }
+
+    #[test]
+    fn pm_cursor_restores_pels_on_hide_paint_blink_and_teardown() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(1_000);
+        let visible = Cell::new((0, 0));
+        let enabled = Cell::new(true);
+        let mut export = GraphicsExport::new(Probe {
+            visible: &visible, enabled: &enabled, graphics: true, staging: [0; HGC_FRAME_BYTES],
+        }, || Ok(NOW.load(Ordering::Relaxed)));
+        let owner = export.open_io(GraphicsNode::PmQueue, O_RDWR, 10).unwrap();
+        export.write(owner, 0, &pm_queue::bind(5, 2)).unwrap();
+        let mut queue = [0; 4];
+        export.read(owner, 0, &mut queue).unwrap();
+        let queue = u32::from_le_bytes(queue);
+        let window = export.windows.reserve_pm(10, queue, 1, 0).unwrap();
+        export.windows.position_pm(window, [4, 2, 20, 20], true, true, 0).unwrap();
+        let create = [pm_queue::CREATE_CURSOR, window, 0, 0, 4, 3, cursor::FRAME | cursor::FLASH,
+            1, 0, 0, 3, 3].map(u32::to_le_bytes).concat();
+        assert_eq!(export.write(owner, 0, &create), Ok(create.len()));
+        assert_eq!(export.pm_sys_value(45), 1);
+        let show = pm_queue::window_request(1, 0, pm_queue::SHOW_CURSOR, window);
+        assert_eq!(export.write(owner, 0, &show), Ok(show.len()));
+        assert!(export.write(owner, 0, &show).is_err());
+        let scanline = HGC_HEIGHT - 3;
+        let mut row = [0; HGC_STRIDE];
+        row[0] = 0xa0;
+        export.display.write_visible_row(scanline, &row);
+        export.compose_pm_cursor_overlay();
+        export.display.read_visible_row(scanline, &mut row);
+        assert_eq!(row[0], 0xae);
+        assert_eq!(export.pm_cursor_deadline(), Some(501_000));
+        export.erase_pm_cursor_overlay();
+        let guard = export.open_io(GraphicsNode::PmQueue, O_RDWR, 10).unwrap();
+        let suppress = pm_queue::window_relation(pm_queue::SUPPRESS_PAINT_CURSOR, window, queue);
+        assert_eq!(export.write(guard, 0, &suppress), Ok(suppress.len()));
+        export.compose_pm_cursor_overlay();
+        export.display.read_visible_row(scanline, &mut row);
+        assert_eq!(row[0], 0xa0);
+        assert_eq!(export.pm_sys_value(45), 0);
+        export.close(guard);
+        export.compose_pm_cursor_overlay();
+        export.display.read_visible_row(scanline, &mut row);
+        assert_eq!(row[0], 0xae);
+        export.erase_pm_cursor_overlay();
+        NOW.store(501_000, Ordering::Relaxed);
+        export.compose_pm_cursor_overlay();
+        export.display.read_visible_row(scanline, &mut row);
+        assert_eq!(row[0], 0xa0);
+        assert_eq!(export.pm_cursor_deadline(), Some(1_001_000));
+        export.close(owner);
+        assert!(export.pm_cursor.shape().is_none());
     }
 
     #[test]

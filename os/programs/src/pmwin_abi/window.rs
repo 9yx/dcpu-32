@@ -240,6 +240,51 @@ pub(super) extern "C" fn query_sys_value(desktop: u32, index: i16) -> i32 {
     desktop_result(&request).unwrap_or_default() as i32
 }
 
+pub(super) extern "C" fn create_cursor(
+    thread: &Thread<'_>, hwnd: u32, position: &Point, size: &Point, flags: u32, clip: Option<&RectL>,
+) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let rect = clip.copied().unwrap_or_default();
+    let mut record = [0; wire::CREATE_CURSOR_BYTES];
+    for (field, value) in record.as_chunks_mut::<4>().0.iter_mut().zip([
+        wire::CREATE_CURSOR, session_window(hwnd), position.x as u32, position.y as u32, size.x as u32, size.y as u32,
+        flags, u32::from(clip.is_some()), rect.left as u32, rect.bottom as u32, rect.right as u32, rect.top as u32,
+    ]) {
+        *field = value.to_le_bytes();
+    }
+    u32::from(write_record(fd, &record).is_ok())
+}
+
+pub(super) extern "C" fn destroy_cursor(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let request = wire::window_request(0, 0, wire::DESTROY_CURSOR, session_window(hwnd));
+    u32::from(write_record(fd, &request).is_ok())
+}
+
+pub(super) extern "C" fn show_cursor(thread: &Thread<'_>, hwnd: u32, show: u32) -> u32 {
+    let Some((_, fd)) = queue_descriptor(thread) else { return 0; };
+    let request = wire::window_request(u16::from(show != 0), 0, wire::SHOW_CURSOR, session_window(hwnd));
+    u32::from(write_record(fd, &request).is_ok())
+}
+
+pub(super) extern "C" fn query_cursor(desktop: u32, output: Option<&mut dcpu32_win_user::pmwin::CursorInfo>) -> u32 {
+    let Some(output) = output else { return 0; };
+    let Ok(fd) = open(wire::PATH, O_RDWR | O_CLOEXEC) else { return 0; };
+    let request = wire::window_request(0, 0, wire::QUERY_CURSOR, session_window(desktop));
+    let reply = queue_record::<{wire::CURSOR_INFO_BYTES}>(fd, &request);
+    let _ = close(fd);
+    let Some(reply) = reply else { return 0; };
+    let [window, x, y, w, h, flags, l, b, r, t] = *reply.as_chunks::<4>().0 else { unreachable!() };
+    *output = dcpu32_win_user::pmwin::CursorInfo {
+        window: public_window(u32::from_le_bytes(window)),
+        position: Point::new(i32::from_le_bytes(x), i32::from_le_bytes(y)),
+        size: Point::new(i32::from_le_bytes(w), i32::from_le_bytes(h)),
+        flags: u32::from_le_bytes(flags),
+        clip: RectL::new(i32::from_le_bytes(l), i32::from_le_bytes(b), i32::from_le_bytes(r), i32::from_le_bytes(t)),
+    };
+    1
+}
+
 pub(super) extern "C" fn set_sys_value(desktop: u32, index: i16, value: i32) -> u32 {
     let mut request = [0; 16];
     request[..12].copy_from_slice(&wire::window_relation(wire::SET_SYS_VALUE, session_window(desktop), i32::from(index) as u32));
@@ -1614,6 +1659,17 @@ pub(super) extern "C" fn begin_paint(
     if !paint.prepare(|slot| crate::gpi_window_dc::open_cached_ps(hwnd, None, slot).is_ok()) {
         return 0;
     }
+    let Ok(guard) = open(wire::PATH, O_RDWR | O_CLOEXEC) else {
+        paint.cancel_preparation();
+        return 0;
+    };
+    let request = wire::window_relation(wire::SUPPRESS_PAINT_CURSOR, hwnd, queue);
+    if write_record(guard, &request).is_err() {
+        let _ = close(guard);
+        paint.cancel_preparation();
+        return 0;
+    }
+    paint.hold_paint_cursor(guard, |fd| { let _ = close(fd); });
     let bounds = begin_prepared_paint(thread, queue, fd, hwnd, paint);
     let Some(bounds) = bounds else {
         paint.cancel_preparation();

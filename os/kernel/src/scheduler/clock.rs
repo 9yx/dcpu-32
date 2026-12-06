@@ -1,8 +1,8 @@
 //! Clock and deadline policy. The board adapter supplies the epoch and timer samples.
-use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, SERVER};
+use super::{Context, Kernel, Receive, SignalWait, State, B, EAGAIN, EINVAL, EPERM, EX, GRAPHICS_SLOT, SERVER};
 use dcpu32_os_abi::{
     signal::{SIGALRM, SIGWAIT_INFO}, ALARM, CLOCK_MONOTONIC_US, CLOCK_SET_REALTIME_US, CLOCK_SLEEP_US,
-    network_slot, process::SNAPSHOT, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
+    network_slot, process::SNAPSHOT, BOOT_GRAPHICS, FORK_CALLER, PROCESS_CPU_CLOCK, PROCESS_TIMES, RECEIVE_DEADLINE, RECEIVE_EVENT,
     sync::{NO_DEADLINE, RELEASE_WORD, WAIT_WORD, WAIT_WORD_RELEASE, WAKE_WORD},
     RECEIVE_REALTIME_DEADLINE, TIMER_CREATE, TIMER_GETOVERRUN, TIMER_SET_ABSOLUTE, TIMER_SET_RELATIVE,
 };
@@ -55,7 +55,8 @@ impl Kernel {
     }
 
     pub fn has_deadlines(&self) -> bool {
-        self.groups.deadline(self.clock_elapsed).is_some() || self.sleeping() || self.alarming != 0 || self.event_wait().is_some() || self.network_wait().is_some()
+        self.groups.deadline(self.clock_elapsed).is_some() || self.sleeping() || self.alarming != 0
+            || self.event_wait().is_some() || self.backend_waits().into_iter().any(|wait| wait.is_some())
     }
 
     fn event_wait(&self) -> Option<Receive> {
@@ -66,12 +67,17 @@ impl Kernel {
         }
     }
 
-    fn network_wait(&self) -> Option<(usize, u64)> {
-        let slot = network_slot(self.services)?;
-        match self.tasks[slot].state {
-            State::Receiving(Receive::Until(deadline)) => Some((slot, deadline)),
-            _ => None,
-        }
+    fn backend_waits(&self) -> [Option<(usize, u64)>; 2] {
+        [
+            network_slot(self.services),
+            (self.services & BOOT_GRAPHICS != 0).then_some(GRAPHICS_SLOT),
+        ].map(|slot| {
+            let slot = slot?;
+            match self.tasks[slot].state {
+                State::Receiving(Receive::Until(deadline)) => Some((slot, deadline)),
+                _ => None,
+            }
+        })
     }
 
     pub fn select_after_idle(&mut self, write: impl FnMut(u32, u32, &[u8]) -> Result<(), u32>) -> *mut Context {
@@ -130,7 +136,7 @@ impl Kernel {
                 self.receive(SERVER, mode);
             }
         }
-        if let Some((slot, deadline)) = self.network_wait() {
+        for (slot, deadline) in self.backend_waits().into_iter().flatten() {
             if deadline <= self.clock_elapsed {
                 self.receive(slot, Receive::Until(deadline));
             }
@@ -168,7 +174,7 @@ impl Kernel {
         if let Some(event_delay) = self.event_delay() {
             delay = delay.min(event_delay);
         }
-        if let Some((_, deadline)) = self.network_wait() {
+        for (_, deadline) in self.backend_waits().into_iter().flatten() {
             delay = delay.min(deadline.saturating_sub(self.clock_elapsed));
         }
         self.timers.delay(self.clock_elapsed, self.realtime, delay) as u32

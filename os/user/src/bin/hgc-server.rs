@@ -5,7 +5,7 @@ use dcpu32_os_abi::{IO_BUFFER_MAX, SERVER_PID};
 use dcpu32_user::{
     copy_from_caller, copy_to_caller,
     ninep::{ChildLayers, FrameSink, GraphicsExport, Session, HGC_STRIDE, USER_CLIPBOARD_PAINT_MAX},
-    receive, reply,
+    receive, receive_event_until, reply, ServerEvent,
     time::monotonic_micros,
     EAGAIN, EIO, EPERM, GRAPHICS_PROCESS_RESET,
 };
@@ -272,7 +272,17 @@ fn run() -> i32 {
     }
     let mut input = [0; IO_BUFFER_MAX];
     let mut output = [0; IO_BUFFER_MAX];
-    while let Some((caller, [request, origin, _, capacity])) = receive() {
+    loop {
+        let event = match session.export_mut().pm_cursor_deadline() {
+            Some(deadline) => receive_event_until(false, Some(deadline)),
+            None => receive().map(|(caller, request)| ServerEvent::Call(caller, request)),
+        };
+        let Some(event) = event else { break; };
+        session.export_mut().erase_pm_cursor_overlay();
+        let ServerEvent::Call(caller, [request, origin, _, capacity]) = event else {
+            session.export_mut().compose_pm_cursor_overlay();
+            continue;
+        };
         let request = request as usize;
         let capacity = capacity as usize;
         let result = if caller != SERVER_PID {
@@ -325,6 +335,7 @@ fn run() -> i32 {
                 })
                 .and_then(|size| copy_to_caller(caller, &output[..size]).map(|()| size as u32))
         };
+        session.export_mut().compose_pm_cursor_overlay();
         let words = match result {
             Ok(size) => [0, size, 0, 0],
             Err(errno) => [errno, 0, 0, 0],

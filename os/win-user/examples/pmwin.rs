@@ -4,6 +4,7 @@
 use dcpu32_win_user::pmwin::{ClipboardInput, ClipboardOutput, ClassInfo, CreateWindow, Message, Paint, PostStamp, QueueApi, RectL, Thread, WindowPos, WindowProc};
 use dcpu32_gpi::Gpi;
 use dcpu32_win_user::Point;
+use dcpu32_win_user::pmwin::CursorInfo;
 
 #[path = "pmwin/rects.rs"]
 mod rects;
@@ -16,6 +17,32 @@ unsafe extern "C" {
 #[no_mangle]
 pub extern "C" fn WINQUERYDESKTOPWINDOW(thread: &Thread<'_>, anchor: u32, device: u32) -> u32 {
     unsafe { (DCPU32_PMWIN_QUEUE.query_desktop_window)(thread, anchor, device) }
+}
+
+#[link_section = ".text.os2.98"]
+#[no_mangle]
+pub extern "C" fn WINCREATECURSOR(
+    thread: &Thread<'_>, hwnd: u32, position: &Point, size: &Point, flags: u32, clip: Option<&RectL>,
+) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.create_cursor)(thread, hwnd, position, size, flags, clip) }
+}
+
+#[link_section = ".text.os2.99"]
+#[no_mangle]
+pub extern "C" fn WINDESTROYCURSOR(thread: &Thread<'_>, hwnd: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.destroy_cursor)(thread, hwnd) }
+}
+
+#[link_section = ".text.os2.100"]
+#[no_mangle]
+pub extern "C" fn WINSHOWCURSOR(thread: &Thread<'_>, hwnd: u32, show: u32) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.show_cursor)(thread, hwnd, show) }
+}
+
+#[link_section = ".text.os2.101"]
+#[no_mangle]
+pub extern "C" fn WINQUERYCURSORINFO(desktop: u32, output: Option<&mut CursorInfo>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.query_cursor)(desktop, output) }
 }
 
 #[link_section = ".text.os2.2"]

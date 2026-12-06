@@ -8,6 +8,8 @@ extern crate alloc;
 use alloc::vec::Vec as DamageBuffer;
 
 pub(crate) mod atoms;
+#[cfg(feature = "graphics")]
+pub(crate) mod cursor;
 pub(crate) mod settings {
     const SPEAKER_PIT_HZ: u32 = 1_193_182;
 

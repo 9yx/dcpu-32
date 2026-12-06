@@ -19,7 +19,22 @@ pub const WM_QUIT: u32 = 0x002a;
 pub const WM_TIMER: u32 = 0x0024;
 pub const WM_PAINT: u32 = 0x0023;
 pub const KEY_STATE_BYTES: usize = 256;
+pub const CURSOR_SOLID: u32 = 0;
+pub const CURSOR_HALFTONE: u32 = 1;
+pub const CURSOR_FRAME: u32 = 2;
+pub const CURSOR_FLASH: u32 = 4;
+pub const CURSOR_SETPOS: u32 = 0x8000;
 const DEFAULT_QUEUE_SIZE: usize = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorInfo {
+    pub window: u32,
+    pub position: Point,
+    pub size: Point,
+    pub flags: u32,
+    pub clip: RectL,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -416,4 +431,8 @@ pub struct QueueApi {
     pub release_ps: extern "C" fn(*const (), Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> u32,
     pub get_clip_ps: extern "C" fn(u32, u32, u32, Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut (),
     pub get_screen_ps: extern "C" fn(u32, Option<&mut dcpu32_gpi::device::CachedWindowPs<'_>>) -> *mut (),
+    pub create_cursor: extern "C" fn(&Thread<'_>, u32, &Point, &Point, u32, Option<&RectL>) -> u32,
+    pub destroy_cursor: extern "C" fn(&Thread<'_>, u32) -> u32,
+    pub show_cursor: extern "C" fn(&Thread<'_>, u32, u32) -> u32,
+    pub query_cursor: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32,
 }

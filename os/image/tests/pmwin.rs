@@ -16,6 +16,9 @@ fn loads_presentation_manager_queue_api_over_9p() {
     let mut child_painted = false;
     let mut pressed = false;
     let mut released = false;
+    let mut cursor_samples = Vec::new();
+    let mut flash_initial = None;
+    let mut flashed = false;
     // Bound cross-process calls, pixel checks, and multi-page update regions.
     for _ in 0..225_000 {
         let (steps, _) = machine.run(2048);
@@ -53,8 +56,39 @@ fn loads_presentation_manager_queue_api_over_9p() {
             child_painted = true;
         }
         let success = b"native PMWIN queue passed\n";
+        if let Some(marker) = [
+            &b"native PMWIN cursor visible\n"[..],
+            &b"native PMWIN cursor painting\n"[..],
+            &b"native PMWIN cursor restored\n"[..],
+        ].get(cursor_samples.len()) {
+            if output.windows(marker.len()).any(|line| line == *marker) {
+                let frame = machine.bus.hgc().unwrap().frame();
+                let index = (frame.height - 1 - 8) * frame.width + 8;
+                let samples = (frame.pixels[index], frame.pixels[index + 3]);
+                if cursor_samples.len() == 1 {
+                    let (inside, outside) = cursor_samples[0];
+                    assert_ne!(inside, samples.0);
+                    assert_eq!(outside, samples.1);
+                } else if cursor_samples.len() == 2 {
+                    assert_eq!(cursor_samples[0], samples);
+                }
+                cursor_samples.push(samples);
+            }
+        }
+        let flashing = b"native PMWIN cursor flashing\n";
+        let flash_done = b"native PMWIN cursor flash complete\n";
+        if !flashed && output.windows(flashing.len()).any(|line| line == flashing)
+            && !output.windows(flash_done.len()).any(|line| line == flash_done)
+        {
+            let frame = machine.bus.hgc().unwrap().frame();
+            let index = (frame.height - 1 - 8) * frame.width + 8;
+            let initial = flash_initial.get_or_insert(frame.pixels[index]);
+            flashed = frame.pixels[index] != *initial;
+        }
         if output.windows(success.len()).any(|line| line == success) {
             assert!(released && child_painted);
+            assert_eq!(cursor_samples.len(), 3);
+            assert!(flashed);
             let frame = machine.bus.hgc().unwrap().frame();
             let offset = (frame.height - 30 - 60) * frame.width + 20;
             assert_eq!(frame.pixels[offset], frame.pixels[offset + 1]);

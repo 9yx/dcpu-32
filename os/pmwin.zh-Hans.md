@@ -76,6 +76,8 @@ WinGetClipPS 为临时 HPS 指定显式裁剪规则。与 4.99 版相同，Z 顺
 
 WinGetScreenPS 使用调用方提供的 `CachedWindowPs` 打开覆盖整个显示区域的临时 HPS，接受 HWND_DESKTOP 或桌面窗口句柄。该 HPS 的绘制区域覆盖顶层窗口。锁定桌面更新会暂停绘制。WinReleasePS 释放租约。
 
+WinCreateCursor、WinShowCursor、WinQueryCursorInfo 和 WinDestroyCursor 通过图形 9P 服务管理文本光标。光标初始隐藏。显示或隐藏操作会调整可见性计数，可通过 WinQuerySysValue 查询。光标支持实心、半色调、边框和闪烁样式。WinBeginPaint 暂时隐藏所属窗口的光标，WinEndPaint 恢复光标，计数保持原值。
+
 原生 GPI 窗口光栅适配器将调用方持有的 HDC 与该流关联。适配器在绘制和查询可见性时刷新客户区裁剪，并将相邻写入合并为扫描线片段。客户区尺寸改变时，呈现空间保留其页面设置。
 
 窗口 HDC 读取客户区裁剪范围内当前显示的像素。如果裁剪规则允许绘制覆盖子窗口或同级窗口，绘制结果会立即出现在屏幕上。下一次合成时会恢复被覆盖窗口保存的像素。

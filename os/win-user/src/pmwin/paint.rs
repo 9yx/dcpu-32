@@ -11,6 +11,12 @@ struct Painting {
     saved: i32,
 }
 
+struct CursorGuard(i32, fn(i32));
+
+impl Drop for CursorGuard {
+    fn drop(&mut self) { (self.1)(self.0); }
+}
+
 enum PaintTarget<'ps, 'pixels> {
     Supplied(&'ps mut Gpi<'pixels>),
     Cached { slot: &'ps mut CachedWindowPs<'pixels>, acquired: bool },
@@ -20,16 +26,17 @@ enum PaintTarget<'ps, 'pixels> {
 pub struct Paint<'ps, 'pixels> {
     target: PaintTarget<'ps, 'pixels>,
     active: Option<Painting>,
+    cursor: Option<CursorGuard>,
 }
 
 impl<'ps, 'pixels> Paint<'ps, 'pixels> {
     pub fn new(ps: &'ps mut Gpi<'pixels>) -> Self {
-        Self { target: PaintTarget::Supplied(ps), active: None }
+        Self { target: PaintTarget::Supplied(ps), active: None, cursor: None }
     }
 
     /// Ask WinBeginPaint to open a temporary HPS in this empty slot.
     pub fn cached(slot: &'ps mut CachedWindowPs<'pixels>) -> Self {
-        Self { target: PaintTarget::Cached { slot, acquired: false }, active: None }
+        Self { target: PaintTarget::Cached { slot, acquired: false }, active: None, cursor: None }
     }
 
     /// The supplied HPS, or the temporary HPS between WinBeginPaint and WinEndPaint.
@@ -66,7 +73,13 @@ impl<'ps, 'pixels> Paint<'ps, 'pixels> {
                     }
                 }
             }
+            self.cursor = None;
         }
+    }
+
+    /// Keep a service descriptor open through painting, releasing its cursor guard on drop.
+    pub fn hold_paint_cursor(&mut self, fd: i32, close: fn(i32)) {
+        self.cursor = Some(CursorGuard(fd, close));
     }
 
     pub fn begin(&mut self, queue: u32, window: u32, take_damage: impl FnOnce() -> Option<RectL>) -> Option<RectL> {

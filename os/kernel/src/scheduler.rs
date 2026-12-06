@@ -1867,7 +1867,9 @@ impl Kernel {
                 }
             }
             (2, receiver) if self.is_service(receiver) => self.receive(receiver, Receive::Plain),
-            (RECEIVE_EVENT, receiver) if network_slot(self.services) == Some(receiver) => {
+            (RECEIVE_EVENT, receiver) if network_slot(self.services) == Some(receiver)
+                || receiver == GRAPHICS_SLOT && self.services & BOOT_GRAPHICS != 0 =>
+            {
                 let [interest, lo, hi, zero] = frame.payload();
                 if interest != RECEIVE_DEADLINE || frame.regs[A] != 0 || zero != 0 {
                     return self.tasks[receiver].error(EINVAL);
@@ -2845,6 +2847,21 @@ mod tests {
         assert_eq!(kernel.tasks[backend].frame.regs[EX], u32::MAX);
         assert!(kernel.tasks[backend].runnable());
         assert!(!kernel.has_deadlines());
+    }
+
+    #[test]
+    fn graphics_backend_receives_calls_and_monotonic_deadlines() {
+        let mut kernel = boot_four_with_services(BOOT_GRAPHICS);
+        kernel.sample_clock(10);
+        run(&mut kernel, GRAPHICS_SLOT, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 30, 0, 0]);
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].state, State::Receiving(Receive::Until(30)));
+        assert_eq!(kernel.timer_delay(), 20);
+        kernel.sample_clock(30);
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload(), [0, EVENT_DEADLINE, 0, 0]);
+        run(&mut kernel, GRAPHICS_SLOT, RECEIVE_EVENT, 0, [RECEIVE_DEADLINE, 40, 0, 0]);
+        run(&mut kernel, SERVER, CALL_EXCHANGE_BUFFER, GRAPHICS_PID, [7, 42, 0x60000, 128]);
+        assert_eq!(kernel.tasks[GRAPHICS_SLOT].frame.payload(), [7, 42, 0, 128]);
+        assert_eq!(kernel.reply_owner[GRAPHICS_SLOT], Some(SERVER));
     }
 
     #[test]

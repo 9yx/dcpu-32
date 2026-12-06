@@ -106,6 +106,13 @@ pub const LOCK_VIS_REGIONS: u32 = 94;
 pub const WAIT_VIS_REGIONS: u32 = 95;
 pub const QUERY_WINDOW_DC: u32 = 96;
 pub const WINDOW_FROM_DC: u32 = 97;
+pub const CREATE_CURSOR: u32 = 98;
+pub const DESTROY_CURSOR: u32 = 99;
+pub const SHOW_CURSOR: u32 = 100;
+pub const QUERY_CURSOR: u32 = 101;
+pub const SUPPRESS_PAINT_CURSOR: u32 = 102;
+pub const CREATE_CURSOR_BYTES: usize = 48;
+pub const CURSOR_INFO_BYTES: usize = 40;
 pub const ENTIRE_WINDOW_DAMAGE: u32 = 1 << 31;
 pub const WHOLE_UPDATE_REGION: u16 = u16::MAX;
 pub const WHOLE_QUEUE_SCOPE: u32 = 1;
@@ -375,6 +382,7 @@ struct Queue {
     reply: Option<Reply>,
     selection: Option<Selection>,
     destroy_scope: u32,
+    cursor_paint: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +405,7 @@ pub(super) enum WindowReply {
     UpdateScope(u32),
     SyncPaintScope,
     PaintDamage(u32),
+    CursorInfo([u8; CURSOR_INFO_BYTES]),
     DamageRegionPage(usize),
     WindowTextChunk { token: u32, offset: usize, length: usize },
 }
@@ -412,6 +421,7 @@ impl Reply {
             Self::Window(WindowReply::ClassName(_)) => CLASS_NAME_BYTES,
             Self::Window(WindowReply::DestroyScope(_) | WindowReply::UpdateScope(_) | WindowReply::SyncPaintScope) => WINDOW_SCOPE_BYTES,
             Self::Window(WindowReply::PaintDamage(_)) => 4,
+            Self::Window(WindowReply::CursorInfo(_)) => CURSOR_INFO_BYTES,
             Self::Window(WindowReply::DamageRegionPage(_)) => UPDATE_REGION_HEADER,
             Self::Window(WindowReply::WindowTextChunk { length, .. }) => length,
             Self::AtomName => ATOM_NAME_BYTES,
@@ -570,7 +580,7 @@ impl Queues {
         let handle = self.last_handle.checked_add(1).ok_or(ENOSPC)?;
         *slot = Some(Queue { handle, process, thread: 0, capacity: 0, observed: self.last_sequence,
             observed_time: None, status_seen: QueueStatusSeen::default(),
-            handle_pending: false, reply: None, selection: None, destroy_scope: 0 });
+            handle_pending: false, reply: None, selection: None, destroy_scope: 0, cursor_paint: None });
         self.last_handle = handle;
         Ok(handle)
     }
@@ -672,6 +682,21 @@ impl Queues {
         let queue = self.queues[self.index(handle)?].ok_or(EBADF)?;
         if queue.handle_pending || queue.reply.is_some() { return Err(EINVAL); }
         Ok(queue.process)
+    }
+
+    pub fn hold_paint_cursor(&mut self, handle: u32, owner: u32, window: u32) -> Result<(), u32> {
+        let process = self.owner_for_window_request(owner)?;
+        let slot = self.index(handle)?;
+        let guard = self.queues[slot].as_mut().ok_or(EBADF)?;
+        if guard.process != process || guard.thread != 0 || guard.cursor_paint.is_some() {
+            return Err(EINVAL);
+        }
+        guard.cursor_paint = Some(window);
+        Ok(())
+    }
+
+    pub fn paint_hides_cursor(&self, window: u32) -> bool {
+        self.queues.iter().flatten().any(|guard| guard.cursor_paint == Some(window))
     }
 
     pub fn begin_position_batch(

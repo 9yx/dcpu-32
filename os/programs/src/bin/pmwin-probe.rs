@@ -1375,6 +1375,7 @@ fn check_window_state(
     }
     let dc_window = new_window(thread, HWND_DESKTOP, 31, 0);
     check_window_dc_handles(dc_api, thread, dc_window, destroy)?;
+    check_text_cursor(&entry, thread)?;
     let hidden = unsafe {
         (api.create_window)(thread, &CreateWindow {
             presentation: core::ptr::null(), control: 33usize as *const _, id: 33, behind: HWND_TOP,
@@ -2761,6 +2762,87 @@ fn check_raster_paint(
     resize.width = 20;
     resize.height = 20;
     if set_pos(thread, &resize) != 1 { return Err(line!()); }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_text_cursor(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, thread: &Thread<'_>,
+) -> Result<(), u32> {
+    use dcpu32_user::time::{nanosleep, Timespec};
+    use dcpu32_win_user::{pmwin::{CursorInfo, CURSOR_FLASH, CURSOR_SETPOS}, Point};
+
+    let create: extern "C" fn(&Thread<'_>, u32, &Point, &Point, u32, Option<&RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(98, b"WINCREATECURSOR")?) };
+    let destroy: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(99, b"WINDESTROYCURSOR")?) };
+    let show: extern "C" fn(&Thread<'_>, u32, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(100, b"WINSHOWCURSOR")?) };
+    let query: extern "C" fn(u32, Option<&mut CursorInfo>) -> u32 =
+        unsafe { core::mem::transmute(entry(101, b"WINQUERYCURSORINFO")?) };
+    let sys_value: extern "C" fn(u32, i16) -> i32 =
+        unsafe { core::mem::transmute(entry(149, b"WINQUERYSYSVALUE")?) };
+    let set_sys_value: extern "C" fn(u32, i16, i32) -> u32 =
+        unsafe { core::mem::transmute(entry(150, b"WINSETSYSVALUE")?) };
+    let begin: extern "C" fn(&Thread<'_>, u32, &mut Paint<'_, '_>, Option<&mut RectL>) -> u32 =
+        unsafe { core::mem::transmute(entry(45, b"WINBEGINPAINT")?) };
+    let end: extern "C" fn(&Thread<'_>, &mut Paint<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(46, b"WINENDPAINT")?) };
+    let invalidate: extern "C" fn(&Thread<'_>, u32, Option<&RectL>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(47, b"WININVALIDATERECT")?) };
+
+    let mut info = CursorInfo::default();
+    let start = Point::new(8, 8);
+    if query(HWND_DESKTOP, Some(&mut info)) != 0
+        || create(thread, HWND_DESKTOP, &start, &Point::default(), 0, None) != 1
+        || query(DESKTOP_WINDOW, Some(&mut info)) != 1
+        || info.window != DESKTOP_WINDOW || info.position != start || info.size != Point::new(1, 1)
+        || info.clip != RectL::EMPTY || sys_value(HWND_DESKTOP, 45) != 1
+    {
+        return Err(line!());
+    }
+    let clip = RectL::new(8, 8, 11, 12);
+    if create(thread, DESKTOP_WINDOW, &start, &Point::new(4, 4), 0, Some(&clip)) != 1
+        || create(thread, HWND_DESKTOP, &start, &Point::new(9, 9), CURSOR_SETPOS, None) != 1
+        || query(HWND_DESKTOP, Some(&mut info)) != 1 || info.size != Point::new(4, 4) || info.clip != clip
+        || show(thread, HWND_DESKTOP, 1) != 1 || show(thread, HWND_DESKTOP, 1) != 0
+        || sys_value(HWND_DESKTOP, 45) != 0
+    {
+        return Err(line!());
+    }
+    let sample = |marker| -> Result<(), u32> {
+        write_all(1, marker).map_err(|_| line!())?;
+        nanosleep(Timespec::new(0, 40_000_000), None).map_err(|_| line!())
+    };
+    sample(b"native PMWIN cursor visible\n")?;
+    let mut slot = cached_ps_storage();
+    let mut paint = Paint::cached(&mut slot);
+    let far = RectL::new(60, 60, 70, 70);
+    if invalidate(thread, HWND_DESKTOP, Some(&far), 0) != 1
+        || begin(thread, HWND_DESKTOP, &mut paint, None) != 1
+        || sys_value(HWND_DESKTOP, 45) != 0
+    {
+        return Err(line!());
+    }
+    sample(b"native PMWIN cursor painting\n")?;
+    if end(thread, &mut paint) != 1 { return Err(line!()); }
+    sample(b"native PMWIN cursor restored\n")?;
+    if destroy(thread, DESKTOP_WINDOW) != 1 || query(HWND_DESKTOP, Some(&mut info)) != 0 {
+        return Err(line!());
+    }
+    let old_rate = sys_value(HWND_DESKTOP, 9);
+    if set_sys_value(HWND_DESKTOP, 9, 25) != 1
+        || create(thread, HWND_DESKTOP, &start, &Point::new(4, 4), CURSOR_FLASH, Some(&clip)) != 1
+        || show(thread, HWND_DESKTOP, 1) != 1
+    {
+        return Err(line!());
+    }
+    write_all(1, b"native PMWIN cursor flashing\n").map_err(|_| line!())?;
+    nanosleep(Timespec::new(0, 150_000_000), None).map_err(|_| line!())?;
+    write_all(1, b"native PMWIN cursor flash complete\n").map_err(|_| line!())?;
+    if destroy(thread, HWND_DESKTOP) != 1 || set_sys_value(HWND_DESKTOP, 9, old_rate) != 1 {
+        return Err(line!());
+    }
     Ok(())
 }
 

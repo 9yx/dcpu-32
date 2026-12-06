@@ -74,6 +74,8 @@ WinGetClipPS uses an explicit clipping profile for its temporary HPS. In build 4
 
 WinGetScreenPS opens a temporary HPS for the whole display in `CachedWindowPs` storage. Pass HWND_DESKTOP or the desktop window handle. Top-level windows do not clip the screen HPS. A desktop update lock suppresses drawing, and WinReleasePS returns the lease.
 
+WinCreateCursor, WinShowCursor, WinQueryCursorInfo and WinDestroyCursor manage the desktop text cursor through the graphics 9P service. The cursor starts hidden. Show and hide update its visibility count, and WinQuerySysValue exposes that count. The cursor can be solid, halftone, framed or flashing. WinBeginPaint temporarily suppresses the cursor of its window and WinEndPaint restores it without changing the count.
+
 The native GPI window raster adapter associates a caller-owned HDC with this stream. It refreshes the client clip at drawing and visibility queries and groups adjacent writes into spans. A presentation space keeps its page settings when the client grows or shrinks.
 
 Window DC reads sample the displayed pixels inside the client clip. When the clip allows a window to draw over a child or sibling, the drawing appears immediately on the screen. A subsequent composition restores the covered window’s stored pixels.
