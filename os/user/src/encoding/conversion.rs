@@ -81,6 +81,8 @@ const CODESETS: &[(&[&[u8]], Encoding)] = &[
     (&[b"KOI8-R", b"KOI8R", b"CSKOI8R"], Encoding::SingleByte(Charmap::Koi8R)),
     (&[b"CP866", b"IBM866", b"866", b"CSIBM866"], Encoding::SingleByte(Charmap::Cp866)),
     (&[b"ISO-8859-5", b"ISO8859-5", b"CYRILLIC", b"ISO-IR-144", b"CSISOLATINCYRILLIC"], Encoding::SingleByte(Charmap::Iso8859_5)),
+    (&[b"WINDOWS-1252", b"CP1252", b"CSWINDOWS1252"], Encoding::SingleByte(Charmap::Windows1252)),
+    (&[b"ISO-8859-15", b"ISO8859-15", b"ISO_8859-15", b"LATIN-9", b"LATIN9", b"CSISO885915"], Encoding::SingleByte(Charmap::Iso8859_15)),
 ];
 
 #[derive(Clone, Copy)]

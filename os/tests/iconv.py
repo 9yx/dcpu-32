@@ -14,6 +14,8 @@ legacy_encodings = (
     (b"CSKOI8R", "koi8-r"),
     (b"IBM866", "cp866"),
     (b"ISO-IR-144", "iso8859-5"),
+    (b"CP1252", "cp1252"),
+    (b"LATIN-9", "iso8859-15"),
 )
 
 checks = (
@@ -21,7 +23,8 @@ checks = (
      b"UTF-16LE\nUTF16LE\nUTF-16BE\nUTF16BE\nUTF-32LE\nUTF32LE\nUTF-32BE\nUTF32BE\n"
      b"WINDOWS-1251\nCP1251\nKOI8-R\nKOI8R\nCSKOI8R\n"
      b"CP866\nIBM866\n866\nCSIBM866\nISO-8859-5\nISO8859-5\n"
-     b"CYRILLIC\nISO-IR-144\nCSISOLATINCYRILLIC\nUTF-16\nUTF16\nUTF-32\nUTF32\n"),
+     b"CYRILLIC\nISO-IR-144\nCSISOLATINCYRILLIC\nWINDOWS-1252\nCP1252\nCSWINDOWS1252\n"
+     b"ISO-8859-15\nISO8859-15\nISO_8859-15\nLATIN-9\nLATIN9\nCSISO885915\nUTF-16\nUTF16\nUTF-32\nUTF32\n"),
     (b"iconv -tUTF-8 /latin1 >/tmp/out && cmp -s /tmp/out /utf8 && echo expanded", b"expanded\n"),
     (b"iconv -futf8 /boundary >/tmp/out && cmp -s /tmp/out /decoded && echo boundary", b"boundary\n"),
     (b"cat /latin1 | iconv -t UTF-8 >/tmp/out && cmp -s /tmp/out /utf8 && echo pipe", b"pipe\n"),
@@ -67,6 +70,7 @@ checks = (
      b"cmp -s /tmp/out /utf32-marked-replacement && echo utf32-marked-replacement",
      b"status=1\nutf32-marked-replacement\n"),
     (b"iconv -s -f CP1251 -t UTF-8 /undefined; echo status=$?", b"A?Bstatus=1\n"),
+    (b"iconv -s -f CP1252 -t UTF-8 /cp1252-undefined; echo status=$?", b"A?????Bstatus=1\n"),
     (b"iconv -s -f UTF-8 -t UTF-16BE /truncated >/tmp/out; echo status=$?; "
      b"cmp -s /tmp/out /utf16-replacement && echo replacement", b"status=1\nreplacement\n"),
     (b"iconv -cs -f UTF-8 -t ASCII /missing; echo status=$?",
@@ -126,10 +130,12 @@ with tempfile.TemporaryDirectory() as work:
             "continuation-byte-only": b"\xe2",
             "utf32-marked-replacement": "\ufeff?".encode("utf-32-be"),
             "undefined": b"A\x98B",
+            "cp1252-undefined": b"A\x81\x8d\x8f\x90\x9dB",
         }.items():
             add(name, data, 0o644)
         for _, codec in legacy_encodings:
-            data = bytes(byte for byte in range(256) if codec != "cp1251" or byte != 0x98)
+            undefined = {"cp1251": b"\x98", "cp1252": b"\x81\x8d\x8f\x90\x9d"}.get(codec, b"")
+            data = bytes(byte for byte in range(256) if byte not in undefined)
             add(codec, data, 0o644)
             add(f"{codec}-utf8", data.decode(codec).encode(), 0o644)
 

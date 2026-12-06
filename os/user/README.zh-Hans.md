@@ -839,7 +839,7 @@ C 语言中的客户机应用程序从 `<setjmp.h>` 获取 `setjmp`、`longjmp`�
 
 `wcwidth` 和 `wcswidth` 使用当前 `LC_CTYPE` 的列宽表。从 `WIDTH` 或 `WIDTH_DEFAULT` 编译的记录可以通过 `LOCPATH=/tmp LC_CTYPE=example` 或将其名称传递给 `newlocale` 来选择。空字符占用零列，控制字符和其他不可打印字符会产生 `-1`。[记录格式](src/locale_data/width.rs) · [客户机检查](../tests/localedef.py)
 
-`iconv_open("UTF-8", "ISO-8859-1")` 打开从 POSIX 区域设置编码到 UTF-8 的转换。支持 UTF-8、UTF-16LE、UTF-16BE、ISO-8859-1、ASCII、Windows-1251、KOI8-R、CP866 和 ISO-8859-5 的所有组合。Windows-1251 中的字节 `0x98` 未定义，在普通转换期间产生 `EILSEQ`。对于 UTF-16，字节顺序由编码名称设置，U+FEFF 作为普通字符传递。使用 `E2BIG` 或 `EINVAL` 时，函数将输入游标保留在第一个未处理的字符处。应用程序可以提供下一个输出缓冲区或完成不完整的输入序列。使用空输入指针调用会重置转换器而不产生输出。空字符作为普通字符转换。
+`iconv_open("UTF-8", "ISO-8859-1")` 打开从 POSIX 区域设置编码到 UTF-8 的转换。支持 UTF-8、UTF-16LE、UTF-16BE、ISO-8859-1、ASCII、Windows-1251、KOI8-R、CP866、ISO-8859-5、Windows-1252 和 ISO-8859-15 的所有组合。Windows-1251 中的字节 `0x98` 未定义，在普通转换期间产生 `EILSEQ`。对于 UTF-16，字节顺序由编码名称设置，U+FEFF 作为普通字符传递。使用 `E2BIG` 或 `EINVAL` 时，函数将输入游标保留在第一个未处理的字符处。应用程序可以提供下一个输出缓冲区或完成不完整的输入序列。使用空输入指针调用会重置转换器而不产生输出。空字符作为普通字符转换。
 
 如果输出编码不包含某个字符，默认输出 `?`。后缀 `//TRANSLIT` 将常见拉丁字母和符号替换为近似 ASCII 表示，例如用 `EUR` 替换 `€`。后缀 `//NON_IDENTICAL_DISCARD` 和 `//IGNORE` 跳过无法表示的字符，`//IGNORE` 还会在下一个有效字符之前跳过无效字节。成功调用返回没有精确表示的输入字符数。句柄通过调用 `iconv_close()` 释放。[C 头文件](include/iconv.h) · [实现](src/ffi/iconv.rs) · [POSIX iconv](https://pubs.opengroup.org/onlinepubs/9799919799/functions/iconv.html)
 

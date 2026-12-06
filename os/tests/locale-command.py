@@ -70,6 +70,12 @@ LC_ALL=ru_RU.CP1251 rm -i /tmp/confirm-legacy </cp1251-no
 test -f /tmp/confirm-legacy
 LC_ALL=ru_RU.CP1251 rm -i /tmp/confirm-legacy </cp1251-yes
 test ! -e /tmp/confirm-legacy
+for codeset in WINDOWS-1252 ISO-8859-15; do
+    localedef -f "$codeset" -i de_DE /tmp/de-western
+    LOCPATH=/tmp LC_ALL=de-western locale -k charmap d_fmt currency_symbol
+    LOCPATH=/tmp LC_ALL=de-western iconv -f UTF-8 /western-currency
+    rm -r /tmp/de-western
+done
 locale -ck LC_NUMERIC charmap
 locale -ck abday day abmon am_pm t_fmt d_t_fmt ab_alt_mon era
 locale -k currency_symbol mon_grouping frac_digits int_n_sign_posn
@@ -153,6 +159,8 @@ KOI8-R
 CP866
 ISO-8859-5
 ASCII
+WINDOWS-1252
+ISO-8859-15
 /usr/share/i18n/charmaps/US-ASCII
 LC_NUMERIC
 LC_CTYPE
@@ -272,7 +280,12 @@ expected = expected.replace(
     + messages.encode()
     + b"LC_MONETARY\nLC_MESSAGES\nLC_CTYPE\n" + (money + messages).encode("KOI8-R")
     + b'LC_MONETARY\nLC_MESSAGES\nLC_CTYPE\ncurrency_symbol=""\nyesexpr="^[yY]"\nnoexpr="^[nN]"\n'
-    + b"rm: remove /tmp/confirm-legacy? rm: remove /tmp/confirm-legacy? ",
+    + b"rm: remove /tmp/confirm-legacy? rm: remove /tmp/confirm-legacy? "
+    + b"".join(
+        b"LC_CTYPE\nLC_COLLATE\nLC_NUMERIC\nLC_MONETARY\nLC_TIME\nLC_MESSAGES\n"
+        + f'charmap="{codeset}"\nd_fmt="%d.%m.%Y"\ncurrency_symbol="€"\n€\n'.encode(codeset)
+        for codeset in ("WINDOWS-1252", "ISO-8859-15")
+    ),
 )
 
 
@@ -299,7 +312,7 @@ with TemporaryDirectory() as directory:
             "locale-fallback/shadowed", "locale-catalog/mixed", "locale-fallback/mixed",
         ):
             add(archive, directory)
-        for name in ("sh", "locale", "printf", "date", "localedef", "sort", "grep", "rm"):
+        for name in ("sh", "locale", "printf", "date", "localedef", "sort", "grep", "rm", "iconv"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         charmap = "usr/share/i18n/charmaps/US-ASCII"
         add(archive, charmap, (Path(__file__).resolve().parents[1] / "rootfs" / charmap).read_bytes())
@@ -332,11 +345,12 @@ with TemporaryDirectory() as directory:
             b'LC_MONETARY\ncopy "C"\nEND LC_MONETARY\nLC_MESSAGES\ncopy "C"\nEND LC_MESSAGES\n')
         add(archive, "cp1251-yes", "Да\n".encode("CP1251"))
         add(archive, "cp1251-no", "Нет\n".encode("CP1251"))
+        add(archive, "western-currency", "€\n".encode())
         add(archive, "checks", script)
     events.write_text("".join(f"0 rx {byte}\n" for byte in b"sh /checks\nexit\n"))
     for image in direct, ninep:
         result = subprocess.run(
-            [emulator, "run", image, "1200000000", "--ram-mib", "16",
+            [emulator, "run", image, "1600000000", "--ram-mib", "16",
              "--disk-ro", volume, "--events", events, "--rtc-us", "1704164645000000"], capture_output=True, timeout=60,
         )
         assert result.returncode == 0 and b"Halted " in result.stderr, (image, result.stderr, result.stdout)

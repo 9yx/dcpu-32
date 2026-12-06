@@ -100,7 +100,7 @@ impl Builtin {
             Self::Cyrillic(Charmap::Koi8R) => c"ru_RU.KOI8-R",
             Self::Cyrillic(Charmap::Cp866) => c"ru_RU.CP866",
             Self::Cyrillic(Charmap::Iso8859_5) => c"ru_RU.ISO-8859-5",
-            Self::Cyrillic(Charmap::Latin1 | Charmap::Utf8 | Charmap::Ascii) => unreachable!(),
+            Self::Cyrillic(_) => unreachable!(),
         }
     }
 

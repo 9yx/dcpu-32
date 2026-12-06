@@ -9,6 +9,22 @@ pub(in crate::encoding) struct SingleByte {
 }
 
 impl SingleByte {
+    const fn latin1_with(changes: &[(u8, u16)]) -> Self {
+        let mut upper = [0; 128];
+        let mut index = 0;
+        while index < upper.len() {
+            upper[index] = 0x80 + index as u16;
+            index += 1;
+        }
+        index = 0;
+        while index < changes.len() {
+            let (byte, scalar) = changes[index];
+            upper[(byte - 0x80) as usize] = scalar;
+            index += 1;
+        }
+        Self::new(upper)
+    }
+
     const fn new(upper: [u16; 128]) -> Self {
         // Sort offsets at compile time so encoding never scans the full table.
         let mut sorted = [0; 128];
@@ -48,6 +64,24 @@ impl SingleByte {
         Some(0x80 + self.sorted[index])
     }
 }
+
+// https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1252.TXT
+pub(in crate::encoding) static WINDOWS_1252: SingleByte = SingleByte::latin1_with(&[
+    (0x80, 0x20ac), (0x81, UNDEFINED), (0x82, 0x201a), (0x83, 0x0192),
+    (0x84, 0x201e), (0x85, 0x2026), (0x86, 0x2020), (0x87, 0x2021),
+    (0x88, 0x02c6), (0x89, 0x2030), (0x8a, 0x0160), (0x8b, 0x2039),
+    (0x8c, 0x0152), (0x8d, UNDEFINED), (0x8e, 0x017d), (0x8f, UNDEFINED),
+    (0x90, UNDEFINED), (0x91, 0x2018), (0x92, 0x2019), (0x93, 0x201c),
+    (0x94, 0x201d), (0x95, 0x2022), (0x96, 0x2013), (0x97, 0x2014),
+    (0x98, 0x02dc), (0x99, 0x2122), (0x9a, 0x0161), (0x9b, 0x203a),
+    (0x9c, 0x0153), (0x9d, UNDEFINED), (0x9e, 0x017e), (0x9f, 0x0178),
+]);
+
+// https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-15.TXT
+pub(in crate::encoding) static ISO_8859_15: SingleByte = SingleByte::latin1_with(&[
+    (0xa4, 0x20ac), (0xa6, 0x0160), (0xa8, 0x0161), (0xb4, 0x017d),
+    (0xb8, 0x017e), (0xbc, 0x0152), (0xbd, 0x0153), (0xbe, 0x0178),
+]);
 
 // https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1251.TXT
 pub(in crate::encoding) static WINDOWS_1251: SingleByte = SingleByte::new([
