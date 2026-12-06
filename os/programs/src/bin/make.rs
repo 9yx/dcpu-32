@@ -11,14 +11,17 @@ mod archive;
 mod description;
 #[path = "make/jobserver.rs"]
 mod jobserver;
+#[path = "make/signals.rs"]
+mod signals;
 
 use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
-use dcpu32_user::{close, open, open_mode, read, spawn::{posix_spawn, FileActions}, stat, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
+use dcpu32_user::{close, open, open_mode, read, spawn::{posix_spawn, FileActions}, stat, stat::{S_IFDIR, S_IFMT}, unlink, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
 
 use build::{Options, Port, Timestamp};
 use jobserver::JobServer;
+use signals::Signals;
 use description::{archive_member, split, Automatic, Description, Origin};
 
 dcpu32_programs::entry!(run);
@@ -208,11 +211,26 @@ fn run(start: &Startup<'_>) -> i32 {
         .filter(|entry| !entry.starts_with(b"MAKEFLAGS=") && !entry.starts_with(b"DCPU32_MAKE_JOBSERVER="))
         .collect();
     environment.push(&makeflags);
-    let mut port = Guest { environment, shell: Vec::new(), jobserver };
-    if !load_description(&mut description, &invocation, &mut port) {
+    let signals = match Signals::install() {
+        Ok(signals) => signals,
+        Err(_) => {
+            diagnostic(NAME, b"", b"cannot initialize signal handling");
+            return 2;
+        }
+    };
+    let remove_targets = !(invocation.options.dry_run || invocation.options.question || invocation.dump);
+    let mut port = Guest {
+        environment, shell: Vec::new(), jobserver, signals, remove_targets, reported_interrupt: false,
+    };
+    let status = run_build(&mut description, &mut invocation, &mut port);
+    port.signals.finish(status, port.reported_interrupt)
+}
+
+fn run_build(description: &mut Description, invocation: &mut Invocation, port: &mut Guest<'_>) -> i32 {
+    if !load_description(description, invocation, port) {
         return 2;
     }
-    if invocation.dump && dump_description(&description).is_err() {
+    if invocation.dump && dump_description(description).is_err() {
         return 2;
     }
     if invocation.goals.is_empty() {
@@ -223,11 +241,11 @@ fn run(start: &Startup<'_>) -> i32 {
             return 2;
         }
     }
-    if port.select_shell(&description).is_err() {
+    if port.select_shell(description).is_err() {
         diagnostic(NAME, b"SHELL", b"invalid shell path");
         return 2;
     }
-    build::run(&description, &invocation.goals, &invocation.options, &mut port)
+    build::run(description, &invocation.goals, &invocation.options, port)
 }
 
 fn load_description(description: &mut Description, invocation: &Invocation, port: &mut Guest<'_>) -> bool {
@@ -283,6 +301,7 @@ fn parse_description(description: &mut Description, path: &[u8], data: &[u8], op
         let closed = close(fd);
         data.and_then(|data| closed.map(|()| Some(data))).map_err(|_| b"cannot read include file".as_slice())
     });
+    if port.signals.interrupted() { return false; }
     if let Err(description::FileError { mut path, line, message }) = result {
         let mut digits = [0; 20];
         path.push(b':');
@@ -321,6 +340,9 @@ struct Guest<'a> {
     environment: Vec<&'a [u8]>,
     shell: Vec<u8>,
     jobserver: Option<JobServer>,
+    signals: Signals,
+    remove_targets: bool,
+    reported_interrupt: bool,
 }
 
 impl Guest<'_> {
@@ -353,30 +375,53 @@ impl Port for Guest<'_> {
     fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()> {
         let mode = if ignore_failure { b"-c".as_slice() } else { b"-ec" };
         let args = [self.shell.as_slice(), mode, recipe];
+        let attrs = Some(self.signals.spawn_attributes());
         match &self.jobserver {
             Some(server) if recursive => {
                 let entry = server.environment();
                 let mut environment = self.environment.clone();
                 environment.push(&entry);
-                posix_spawn(&self.shell, None, None, &args, &environment)
+                posix_spawn(&self.shell, None, attrs, &args, &environment)
             }
             Some(server) => {
                 let mut actions = FileActions::new();
                 server.close_in_child(&mut actions).map_err(|_| ())?;
-                posix_spawn(&self.shell, Some(&actions), None, &args, &self.environment)
+                posix_spawn(&self.shell, Some(&actions), attrs, &args, &self.environment)
             }
-            None => posix_spawn(&self.shell, None, None, &args, &self.environment),
+            None => posix_spawn(&self.shell, None, attrs, &args, &self.environment),
         }.map_err(|_| ())
     }
 
-    fn wait(&mut self) -> Result<(i32, bool), ()> {
+    fn wait(&mut self) -> Result<Option<(i32, bool)>, ()> {
+        self.signals.wait().map_err(|_| ())
+    }
+
+    fn forward_interrupt(&mut self, pid: i32) {
+        self.signals.forward(pid);
+    }
+
+    fn wait_for_interrupted(&mut self, pid: i32) -> bool {
         loop {
-            match waitpid(-1, 0) {
-                Ok((pid, status)) => return Ok((pid, status == 0)),
+            match waitpid(pid, 0) {
+                Ok(_) => return true,
                 Err(EINTR) => (),
-                Err(_) => return Err(()),
+                Err(_) => return false,
             }
         }
+    }
+
+    fn remove_interrupted(&mut self, target: &[u8], original: Option<Timestamp>) {
+        if !self.remove_targets || archive_member(target).is_some() { return; }
+        let Ok(current) = stat(target) else { return; };
+        if current.st_mode & S_IFMT == S_IFDIR || original == Some((current.st_mtim.tv_sec, current.st_mtim.tv_nsec)) {
+            return;
+        }
+        match unlink(target) {
+            Ok(()) => self.diagnostic(target, b"removed incomplete target after interruption"),
+            Err(ENOENT) => return,
+            Err(_) => self.diagnostic(target, b"cannot remove incomplete target after interruption"),
+        }
+        self.reported_interrupt = true;
     }
 
     fn take_token(&mut self) -> Result<bool, ()> {

@@ -214,6 +214,64 @@ echo parallel-ok
 """
 parallel_expected = b"$ . /parallel-checks\nparallel-ok\n$ exit 0\nconsole: stopped\n"
 
+interrupt_rules = b""".POSIX:
+all: /tmp/incomplete /tmp/precious /tmp/phony .WAIT skipped
+.PRECIOUS: /tmp/precious
+.PHONY: /tmp/phony force
+/tmp/incomplete: force
+	@echo partial > /tmp/incomplete; : > /tmp/incomplete-ready; while test -f /tmp/incomplete; do :; done
+/tmp/precious:
+	@: > /tmp/precious; while test -f /tmp/precious; do :; done
+/tmp/phony:
+	@: > /tmp/phony; while test -f /tmp/phony; do :; done
+skipped:
+	@: > /tmp/skipped
+/tmp/dry-interrupt:
+	+@: > /tmp/dry-interrupt; while test -f /tmp/dry-interrupt; do :; done
+ignored:
+	@: > /tmp/ignore-ready; while ! test -f /tmp/ignore-release; do :; done
+"""
+interrupt_script = b"""set -e
+/bin/touch -t 200101010000 /tmp/incomplete
+/bin/make -j3 -f /interrupt.mk all 2>/tmp/diagnostics &
+runner=$!
+while ! test -f /tmp/incomplete-ready || ! test -f /tmp/precious || ! test -f /tmp/phony; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 38; else test "$?" -eq 2; fi
+test ! -f /tmp/incomplete
+test -f /tmp/precious
+test -f /tmp/phony
+test ! -f /tmp/skipped
+/bin/cat /tmp/diagnostics
+/bin/make -sn -f /interrupt.mk /tmp/dry-interrupt &
+runner=$!
+while ! test -f /tmp/dry-interrupt; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 39; else test "$?" -eq 143; fi
+test -f /tmp/dry-interrupt
+/bin/make -sf /interrupt.mk -f /precious.mk /tmp/protected &
+runner=$!
+while ! test -f /tmp/protected; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 40; else test "$?" -eq 143; fi
+test -f /tmp/protected
+(trap '' TERM; exec /bin/make -f /interrupt.mk ignored) &
+runner=$!
+while ! test -f /tmp/ignore-ready; do :; done
+kill -s TERM "$runner"
+: > /tmp/ignore-release
+wait "$runner"
+echo interrupt-ok
+"""
+interrupt_expected = b"\n".join([
+    b"$ /bin/sh /interrupt-checks",
+    b"make: /tmp/incomplete: removed incomplete target after interruption",
+    b"interrupt-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -239,6 +297,9 @@ with TemporaryDirectory() as temporary:
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
+            ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
+            ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
+             b"/tmp/protected: ; @: > /tmp/protected; while test -f /tmp/protected; do :; done\n"),
         ):
             entry = tarfile.TarInfo(name)
             entry.size = len(contents)
@@ -247,15 +308,16 @@ with TemporaryDirectory() as temporary:
         (b". /checks\nexit 0\n", expected),
         (b". /archive-checks\nexit 0\n", archive_expected),
         (b". /parallel-checks\nexit 0\n", parallel_expected),
+        (b"/bin/sh /interrupt-checks\nexit 0\n", interrupt_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
             result = run(
-                [emulator, "run", image, "250000000", "--ram-mib", "32",
+                [emulator, "run", image, "300000000", "--ram-mib", "32",
                  "--disk-ro", str(disk), "--events", str(events), "--rtc-us", "1262304000000000"],
                 capture_output=True, timeout=30,
             )
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options and parallel recipes passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes and interruption passed in both profiles")

@@ -10,7 +10,10 @@ pub(super) trait Port {
     fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()>;
     fn echo(&mut self, recipe: &[u8]) -> Result<(), ()>;
     fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()>;
-    fn wait(&mut self) -> Result<(i32, bool), ()>;
+    fn wait(&mut self) -> Result<Option<(i32, bool)>, ()>;
+    fn forward_interrupt(&mut self, pid: i32);
+    fn wait_for_interrupted(&mut self, pid: i32) -> bool;
+    fn remove_interrupted(&mut self, target: &[u8], original: Option<Timestamp>);
     fn take_token(&mut self) -> Result<bool, ()>;
     fn return_token(&mut self) -> Result<(), ()>;
     fn touch(&mut self, target: &[u8], quiet: bool) -> Result<(), ()>;
@@ -88,7 +91,20 @@ pub(super) fn run(description: &Description, goals: &[Vec<u8>], options: &Option
             }
         }
         if build.jobs.is_empty() { break; }
-        failed |= build.reap().is_err();
+        match build.port.wait() {
+            Ok(Some((pid, success))) => failed |= build.reap(pid, success).is_err(),
+            Ok(None) => {
+                build.cancel();
+                return 2;
+            }
+            Err(()) => {
+                build.port.diagnostic(b"", b"cannot wait for recipe processes");
+                while let Some(job) = build.jobs.pop() {
+                    let _ = build.finish(job, Err(()));
+                }
+                return 2;
+            }
+        }
     }
     if failed { 2 } else { i32::from(options.question && out_of_date) }
 }
@@ -367,18 +383,23 @@ impl<'a, P: Port> Build<'a, P> {
         result.map(|()| ResultStamp { stamp: job.stamp, updated: true })
     }
 
-    fn reap(&mut self) -> Result<(), ()> {
-        let (pid, success) = match self.port.wait() {
-            Ok(result) => result,
-            Err(()) => {
-                self.port.diagnostic(b"", b"cannot wait for recipe processes");
-                while let Some(job) = self.jobs.pop() {
-                    self.state.insert(job.target.clone(), State::Finished(Err(())));
-                    let _ = self.finish(job, Err(()));
-                }
-                return Err(());
+    fn cancel(&mut self) {
+        for job in &self.jobs {
+            self.port.forward_interrupt(job.pid);
+        }
+        while let Some(job) = self.jobs.pop() {
+            if self.port.wait_for_interrupted(job.pid)
+                && !self.description.precious_all
+                && !self.special(b".PRECIOUS", &job.target, false)
+                && !self.special(b".PHONY", &job.target, false)
+            {
+                self.port.remove_interrupted(&job.target, job.stamp);
             }
-        };
+            let _ = self.finish(job, Err(()));
+        }
+    }
+
+    fn reap(&mut self, pid: i32, success: bool) -> Result<(), ()> {
         let Some(index) = self.jobs.iter().position(|job| job.pid == pid) else { return Ok(()); };
         let mut job = self.jobs.swap_remove(index);
         let result = if success || job.ignore {
