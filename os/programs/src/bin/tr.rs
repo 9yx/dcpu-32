@@ -8,7 +8,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{EINTR, read};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let _ = unsafe { dcpu32_user::ffi::select_environment_ctype() };

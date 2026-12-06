@@ -8,7 +8,7 @@ use dcpu32_user::{
     sysv_message as message, sysv_semaphore as semaphore, sysv_shared_memory as memory,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const PRIVATE: u32 = message::IPC_CREAT | message::IPC_EXCL | 0o600;
 const PUBLIC: u32 = message::IPC_CREAT | message::IPC_EXCL | 0o644;

@@ -6,7 +6,7 @@ use dcpu32_user::{fstat, read, stat::{S_IFIFO, S_IFMT, S_IFREG}};
 
 const NAME: &[u8] = b"cat";
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();

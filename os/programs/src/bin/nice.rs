@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::diagnostic, priority::parse_increment, startup::Startup};
 use dcpu32_user::{execvp_iter, resource::nice, ENOENT, ENOTDIR, EPERM};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();

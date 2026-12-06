@@ -3,7 +3,7 @@
 
 use dcpu32_programs::{startup::Startup, test_command};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let name = match start.name().unwrap_or_default().rsplit(|&byte| byte == b'/').next() {

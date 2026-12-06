@@ -8,7 +8,7 @@ use dcpu32_user::{
     file_usage::{CURRENT_DIRECTORY, OPEN, ROOT_DIRECTORY, snapshot},
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"fuser";
 

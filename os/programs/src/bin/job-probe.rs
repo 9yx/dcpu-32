@@ -9,7 +9,7 @@ use dcpu32_user::signal::{
 use dcpu32_user::termios::{ECHO, ICANON, TCSANOW};
 use dcpu32_user::{getpgid, getpgrp, getppid, read, tcgetattr, tcgetpgrp, tcsetattr};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     match start.operands().next() {

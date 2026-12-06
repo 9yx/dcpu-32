@@ -7,7 +7,7 @@ use dcpu32_user::{
     sysv_semaphore as semaphore, sysv_shared_memory as memory, waitpid,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const CREATE: u32 = message::IPC_CREAT | message::IPC_EXCL | 0o666;
 

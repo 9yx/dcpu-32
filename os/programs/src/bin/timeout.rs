@@ -14,7 +14,7 @@ use dcpu32_user::{
     EAGAIN, EINTR, ENOENT, ENOTDIR, EOVERFLOW, ESRCH, WCONTINUED, WNOHANG, WUNTRACED,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"timeout";
 const MICROS_PER_SECOND: u64 = 1_000_000;

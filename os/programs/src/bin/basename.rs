@@ -8,7 +8,7 @@ use dcpu32_programs::{
 
 use dcpu32_user::path_component::last_component;
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn basename<'a>(path: &'a [u8], suffix: &[u8]) -> &'a [u8] {
     let Some(name) = last_component(path) else {

@@ -7,7 +7,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{EOVERFLOW, read};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const TABLE: [u32; 256] = crc_table();
 

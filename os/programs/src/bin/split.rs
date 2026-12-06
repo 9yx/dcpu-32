@@ -15,7 +15,7 @@ use dcpu32_user::{
     config::{PC_NAME_MAX, fpathconf}, stat::Stat,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();

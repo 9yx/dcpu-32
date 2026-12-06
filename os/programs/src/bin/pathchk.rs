@@ -8,7 +8,7 @@ use dcpu32_user::{
     O_CLOEXEC, O_SEARCH, PATH_MAX,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const POSIX_PATH_MAX: usize = 256;
 const POSIX_NAME_MAX: usize = 14;

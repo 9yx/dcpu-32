@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::{diagnostic, number, write_all}, startup::Startup};
 use dcpu32_user::{config, EINVAL};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const PROFILE: &[u8] = b"DCPU32_ILP32_OFFBIG";
 

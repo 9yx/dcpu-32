@@ -10,7 +10,7 @@ use dcpu32_user::{
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, EACCES,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands();

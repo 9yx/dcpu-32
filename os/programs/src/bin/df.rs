@@ -7,7 +7,7 @@ use dcpu32_user::{
     EACCES, EIO, ENOENT, EOVERFLOW,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {

@@ -7,7 +7,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{EOVERFLOW, read};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"cmp";
 const BUFFER: usize = 4096;

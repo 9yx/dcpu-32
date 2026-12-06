@@ -3,7 +3,7 @@
 
 use dcpu32_programs::{ownership, startup::Startup};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     ownership::run(start, true)

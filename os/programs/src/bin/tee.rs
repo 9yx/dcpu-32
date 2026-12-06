@@ -12,7 +12,7 @@ use dcpu32_user::{
 const NAME: &[u8] = b"tee";
 static WRITING_OPERAND: AtomicBool = AtomicBool::new(false);
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();

@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{EACCES, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, PATH_MAX, readlink};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     let mut args = start.operands().peekable();

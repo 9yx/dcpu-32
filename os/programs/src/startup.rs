@@ -68,8 +68,16 @@ mod tests {
     }
 }
 
+/// Install the guest process entry point and panic handler.
+/// Use `entry!(run; allocator)` to register the standard guest allocator.
 #[macro_export]
 macro_rules! entry {
+    ($run:path; allocator $(, $report_panic:path)?) => {
+        #[global_allocator]
+        static ALLOCATOR: dcpu32_user::allocator::Allocator = dcpu32_user::allocator::Allocator;
+
+        $crate::entry!($run $(, $report_panic)?);
+    };
     ($run:path $(, $report_panic:path)?) => {
         #[no_mangle]
         unsafe extern "C" fn _start(block: *const dcpu32_guest::StartBlock) -> ! {

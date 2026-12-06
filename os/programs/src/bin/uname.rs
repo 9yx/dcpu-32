@@ -7,7 +7,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::utsname::{uname, Utsname};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn run(start: &Startup<'_>) -> i32 {
     const OPTIONS: &[u8] = b"snrvm";

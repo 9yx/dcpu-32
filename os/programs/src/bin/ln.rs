@@ -9,7 +9,7 @@ use dcpu32_user::{
     stat::{Stat, S_IFDIR, S_IFMT},
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 #[derive(Default)]
 struct Options {

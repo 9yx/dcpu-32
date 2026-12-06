@@ -8,7 +8,7 @@ use dcpu32_programs::{
 };
 use dcpu32_user::{tcgetwinsize, termios::WinSize};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 enum Stops<'a> {
     Every(usize),

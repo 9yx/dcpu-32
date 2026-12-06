@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::{input, number, write_all}, startup::Startup};
 use dcpu32_user::{chdir, execve, exit, fork, mkdir, read, rmdir, waitpid, ENOENT};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn check_device_copy() -> i32 {
     use dcpu32_user::{

@@ -4,7 +4,7 @@
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::curses::terminfo::Terminal;
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"tput";
 

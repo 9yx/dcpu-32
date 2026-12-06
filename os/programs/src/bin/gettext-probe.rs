@@ -11,7 +11,7 @@ use dcpu32_user::ffi::{
     LC_MESSAGES, LC_MESSAGES_MASK,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn check(pointer: *const c_char, expected: &[u8]) {
     assert!(!pointer.is_null());

@@ -5,7 +5,7 @@ use core::{fmt::{self, Write}, str};
 use dcpu32_programs::{io::{diagnostic, write_all}, startup::Startup};
 use dcpu32_user::{tcgetattr, tcgetwinsize, tcsetattr, tcsetwinsize, termios::*};
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const MODES: [&[(&str, u32)]; 3] = [
     &[("icrnl", ICRNL), ("igncr", IGNCR), ("inlcr", INLCR), ("istrip", ISTRIP), ("inpck", INPCK),

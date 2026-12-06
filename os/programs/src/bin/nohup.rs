@@ -9,7 +9,7 @@ use dcpu32_user::{
     PATH_MAX,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 const NAME: &[u8] = b"nohup";
 const OUTPUT: &[u8] = b"nohup.out";

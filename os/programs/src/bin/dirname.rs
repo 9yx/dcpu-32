@@ -7,7 +7,7 @@ use dcpu32_programs::{
     startup::Startup,
 };
 
-dcpu32_programs::entry!(run);
+dcpu32_programs::entry!(run; allocator);
 
 fn dirname(path: &[u8]) -> &[u8] {
     parent_component(path).unwrap_or(if path.starts_with(b"/") { b"/" } else { b"." })
