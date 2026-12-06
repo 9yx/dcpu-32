@@ -97,7 +97,7 @@ pub fn line(
             }
         }
         Mode::Fields { delimiter, suppress_undelimited } => {
-            let mut fields = crate::fields::split(line, Some(delimiter));
+            let mut fields = crate::fields::split(line, crate::fields::Separator::Explicit(delimiter));
             let first = fields.next().unwrap();
             let Some(second) = fields.next() else {
                 if suppress_undelimited {

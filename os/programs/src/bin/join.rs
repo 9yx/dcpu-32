@@ -7,6 +7,8 @@ extern crate alloc;
 mod lines;
 #[path = "common/collation.rs"]
 mod collation;
+#[path = "common/display.rs"]
+mod display;
 #[path = "common/field_separator.rs"]
 mod field_separator;
 
@@ -15,7 +17,7 @@ use core::cmp::Ordering;
 use dcpu32_programs::{
     comm::Column,
     io::{diagnostic, input},
-    join::{Field, Layout, field_index},
+    join::{Field, Layout, field_index, projection_fields},
     startup::Startup,
 };
 use dcpu32_user::{EBADF, ENOMEM};
@@ -34,6 +36,7 @@ fn run(start: &Startup<'_>) -> i32 {
     let mut empty = b"".as_slice();
     let mut pairs = true;
     let mut unmatched = [false; 2];
+    let mut decoder = None;
     while let Some(option) = args.next_if(|word| word.len() > 1 && word[0] == b'-') {
         if option == b"--" {
             break;
@@ -60,7 +63,8 @@ fn run(start: &Startup<'_>) -> i32 {
             b't' if field_separator::is_character(value) => separator = Some(value),
             b'o' => {
                 let previous = projection.len();
-                for token in value.split(|byte| matches!(byte, b',' | b' ' | b'\t')).filter(|word| !word.is_empty()) {
+                let decode = decoder.get_or_insert_with(|| display::from_environment(false, true));
+                for token in projection_fields(value, decode) {
                     let Some(field) = Field::parse(token) else { return usage() };
                     if projection.try_reserve(1).is_err() {
                         diagnostic(b"join", b"", b"cannot store field list");
@@ -82,7 +86,11 @@ fn run(start: &Startup<'_>) -> i32 {
         return usage();
     }
 
-    let layout = Layout { separator, keys, projection: &projection, empty };
+    if separator.is_none() {
+        decoder.get_or_insert_with(|| display::from_environment(false, true));
+    }
+    let decode = |bytes: &[u8]| decoder.as_ref().and_then(|decode| decode(bytes));
+    let layout = Layout { separator, keys, projection: &projection, empty, decode: &decode };
     let collate = collation::from_environment(start);
     let result = input(left, |left| input(right, |right| {
         if left == right {

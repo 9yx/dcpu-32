@@ -391,7 +391,7 @@ USTAR、PAX、および CPIO アーカイブの書き込みおよび展開時に
 
 `tr '[:lower:]' '[:upper:]'` は C ロケールで stdin を大文字に変換します。ユーティリティは置換文字列内の範囲、クラス、8 進コード、および繰り返しを理解します。`-d` は選択されたバイトを削除し、`-c` および `-C` は最初のセットの補集合を選択し、`-s` は変換後の繰り返しを圧縮します。短い置換文字列の場合、その最後のバイトが繰り返されます。[エントリポイント](src/bin/tr.rs) · [POSIX tr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html)
 
-`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` はすでにソートされたレコードを 3 番目のフィールドで照合し、キーと名前を出力します。繰り返されるキーは、入力順にすべてのレコードペアを生成します。`-a` は指定されたファイルの一致しない行を含め、`-v` はそれらのみを保持し、`-e` は `-o` を介して選択された空のフィールドを埋めます。キーの比較には `sort` と同じ `LC_COLLATE` の順序を使います。バイト列が異なっていても、照合順序で等しいキーは一致します。`-t` は入出力の区切りに `LC_CTYPE` の 1 文字を使い、隣接する区切り文字の間にある空のフィールドを保持します。 [エントリポイント](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
+`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` はすでにソートされたレコードを 3 番目のフィールドで照合し、キーと名前を出力します。繰り返されるキーは、入力順にすべてのレコードペアを生成します。`-a` は指定されたファイルの一致しない行を含め、`-v` はそれらのみを保持し、`-e` は `-o` を介して選択された空のフィールドを埋めます。キーの比較には `sort` と同じ `LC_COLLATE` の順序を使います。バイト列が異なっていても、照合順序で等しいキーは一致します。既定では `LC_CTYPE` の連続する空白文字で入力フィールドを区切り、出力ではスペース 1 文字で区切ります。`-o` のリストではカンマやロケールの空白文字を使えます。`-t` は入出力の区切りに `LC_CTYPE` の 1 文字を使い、隣接する区切り文字の間にある空のフィールドを保持します。 [エントリポイント](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
 
 `tsort [-w] [file]` はファイルまたは標準入力から名前のペアを読み取ります。例えば、`printf 'headers objects\nobjects program\n' | tsort` は `headers`、`objects`、および `program` を別々の行に出力します。循環時には、コマンドはそのノードを stderr に列挙し、出力を続けます。`-w` オプションは検出された循環の数を最大 124 で返します。ステータス 125 は入力、出力、および引数エラーのために予約されています。[ユーティリティ](src/bin/tsort.rs) · [アルゴリズム](src/bin/tsort/graph.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tsort.html)
 

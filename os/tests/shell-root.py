@@ -218,6 +218,18 @@ join_pipe_cases = (
     (b"join -o 1.0 /etc/passwd /etc/group; echo $?",
      b"join: usage: join [-a file|-v file] [-e string] [-o list] [-t char] [-1 field] [-2 field] file1 file2\n1\n"),
 )
+join_locale_cases = (
+    (rb"printf 'a\342\200\203L\n' >/tmp/a; printf 'a\tR\n' >/tmp/b", b""),
+    (b"LC_CTYPE=C.UTF-8 join /tmp/a /tmp/b", b"a L R\n"),
+    (b"LC_ALL=C LC_CTYPE=C.UTF-8 join /tmp/a /tmp/b", b""),
+    ("printf 'a││L\\n' >/tmp/a; printf 'a│R\\n' | LC_ALL=C.UTF-8 join -t '│' /tmp/a -".encode(),
+     "a││L│R\n".encode()),
+)
+join_locale_sort_cases = (
+    (rb"printf 'L\342\200\203b\n\tX\342\200\203 \ta\342\200\203\n' >/tmp/a; printf 'a A\nb B\n' >/tmp/b", b""),
+    ("LC_CTYPE=C.UTF-8 sort -b -k2,2 /tmp/a | LC_CTYPE=C.UTF-8 join -1 2 -o '0\u20031.1,2.2' - /tmp/b".encode(),
+     b"a X A\nb L B\n"),
+)
 
 tr_cases = (
     (b"tr '[:lower:]' '[:upper:]' </etc/passwd", b"ROOT:*:0:0:ROOT:/ROOT:/BIN/SH\n"),
@@ -377,6 +389,7 @@ with tempfile.TemporaryDirectory() as directory:
                                command_session(expand_locale_cases), command_session(unexpand_locale_cases),
                                command_session(unexpand_locale_limits),
                                command_session(join_cases), command_session(join_pipe_cases),
+                               command_session(join_locale_cases), command_session(join_locale_sort_cases),
                                command_session(tr_cases), command_session(tr_binary_cases),
                                command_session(od_cases), command_session(od_pipe_cases),
                                command_session(nl_cases), command_session(nl_page_cases),

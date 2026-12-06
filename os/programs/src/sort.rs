@@ -4,7 +4,7 @@ pub const PATHNAME_ORDER_OPTION: &[u8] = b"--dcpu32-pathname-order";
 
 use core::{cmp::Ordering, ops::Range};
 use dcpu32_user::encoding::conversion::LocaleCodeset;
-use crate::tabs::Character;
+use crate::fields::{self, Decode, Separator};
 
 const BLANKS: u8 = 1 << 0;
 const DICTIONARY: u8 = 1 << 1;
@@ -128,7 +128,7 @@ impl Key {
         let bounds = |position: Position, skip: bool| {
             let mut field = order.field_range(line, position.field);
             if skip {
-                field.start += order.span(&line[field.clone()], true);
+                field.start += fields::blank_span(&line[field.clone()], true, order.decode);
             }
             field
         };
@@ -204,7 +204,7 @@ pub struct Order<'a> {
     pub unique: bool,
     pub collate: &'a Collate<'a>,
     pub codeset: LocaleCodeset,
-    pub decode: &'a dyn Fn(&[u8]) -> Option<Character>,
+    pub decode: &'a Decode<'a>,
     pub numeric: NumericSymbols<'a>,
     pub text: Option<&'a dyn TextKeyOrder>,
 }
@@ -214,24 +214,14 @@ impl Order<'_> {
         self.text.map_or(Ok(()), |text| text.reserve(bytes))
     }
 
-    fn span(&self, line: &[u8], blanks: bool) -> usize {
-        let mut offset = 0;
-        while offset < line.len() {
-            let character = (self.decode)(&line[offset..]).unwrap_or(Character::UNDECODED);
-            if character.blank != blanks { break; }
-            offset += character.bytes;
-        }
-        offset
-    }
-
     fn strip_blanks<'a>(&self, line: &'a [u8]) -> &'a [u8] {
-        &line[self.span(line, true)..]
+        &line[fields::blank_span(line, true, self.decode)..]
     }
 
     fn field_range(&self, line: &[u8], field: usize) -> Range<usize> {
         let mut start = 0;
         if let Some(separator) = self.separator {
-            for (index, part) in crate::fields::split(line, Some(separator)).enumerate() {
+            for (index, part) in fields::split(line, Separator::Explicit(separator)).enumerate() {
                 let end = start + part.len();
                 if index + 1 == field {
                     return start..end;
@@ -241,8 +231,8 @@ impl Order<'_> {
             return line.len()..line.len();
         }
         for index in 1..=field {
-            let data = start + self.span(&line[start..], true);
-            let end = data + self.span(&line[data..], false);
+            let data = start + fields::blank_span(&line[start..], true, self.decode);
+            let end = data + fields::blank_span(&line[data..], false, self.decode);
             if index == field {
                 return start..end;
             }
@@ -344,6 +334,7 @@ fn digits<'a>(mut text: &'a [u8], thousands: &'a [u8]) -> impl Iterator<Item = u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tabs::Character;
 
     #[test]
     fn decimals_compare_without_bounded_arithmetic() {

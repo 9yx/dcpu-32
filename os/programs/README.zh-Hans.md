@@ -391,7 +391,7 @@ XSI makefile 中的 `.SCCS_GET` 可以在同级的 `SCCS/s.源文件` 存在时�
 
 `tr '[:lower:]' '[:upper:]'` 在 C 区域设置中将 stdin 转换为大写。该实用程序理解替换字符串中的范围、类、八进制代码和重复。`-d` 删除选定的字节，`-c` 和 `-C` 选择第一个集合的补集，`-s` 在转换后压缩重复。对于较短的替换字符串，其最后一个字节会重复。[入口点](src/bin/tr.rs) · [POSIX tr](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tr.html)
 
-`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` 按第三个字段匹配已排序的记录，并输出键和名称。重复的键按输入顺序产生所有记录对。`-a` 包含指定文件中未匹配的行，`-v` 仅保留它们，`-e` 填充通过 `-o` 选择的空字段。键比较与 `sort` 共用 `LC_COLLATE` 排序规则。排序权重相同的键会匹配，即使字节不同。`-t` 使用 `LC_CTYPE` 中的单个字符分隔输入和输出，并保留相邻分隔符之间的空字段。 [入口点](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
+`join -t : -1 3 -2 3 -o 0,1.1,2.1 /etc/passwd /etc/group` 按第三个字段匹配已排序的记录，并输出键和名称。重复的键按输入顺序产生所有记录对。`-a` 包含指定文件中未匹配的行，`-v` 仅保留它们，`-e` 填充通过 `-o` 选择的空字段。键比较与 `sort` 共用 `LC_COLLATE` 排序规则。排序权重相同的键会匹配，即使字节不同。默认按 `LC_CTYPE` 中连续的空白字符分隔输入字段，输出字段之间使用一个空格。`-o` 列表接受逗号或区域设置中的空白字符。`-t` 使用 `LC_CTYPE` 中的单个字符分隔输入和输出，并保留相邻分隔符之间的空字段。 [入口点](src/bin/join.rs) · [POSIX join](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/join.html)
 
 `tsort [-w] [file]` 从文件或标准输入读取名称对。例如，`printf 'headers objects\nobjects program\n' | tsort` 将在单独的行上输出 `headers`、`objects` 和 `program`。遇到循环时，该命令在 stderr 中列出其节点并继续输出。`-w` 选项返回检测到的循环数，最大为 124。状态 125 保留用于输入、输出和参数错误。[实用程序](src/bin/tsort.rs) · [算法](src/bin/tsort/graph.rs) · [POSIX.1-2024](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/tsort.html)
 
