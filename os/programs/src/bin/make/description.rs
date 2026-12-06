@@ -44,6 +44,7 @@ pub(super) struct Rule {
 pub(super) struct Description {
     macros: BTreeMap<Vec<u8>, Macro>,
     pub rules: BTreeMap<Vec<u8>, Rule>,
+    pub inference_rules: BTreeMap<Vec<u8>, Rule>,
     pub first_goal: Option<Vec<u8>>,
 }
 
@@ -83,6 +84,7 @@ impl ParsePort for () {
 struct PendingRule {
     targets: Vec<Vec<u8>>,
     has_recipe: bool,
+    inference: bool,
 }
 
 const INCLUDE_DEPTH: usize = 32;
@@ -143,7 +145,7 @@ impl Description {
             }
 
             let result = if recipe {
-                self.add_recipe(&pending.targets, &line[1..], &mut pending.has_recipe)
+                self.add_recipe(pending, &line[1..])
             } else {
                 let parts = strip_comment(&line);
                 if let Some((argument, optional)) = include_argument(&parts) {
@@ -170,16 +172,14 @@ impl Description {
                 }
                 pending.targets.clear();
                 pending.has_recipe = false;
-                self.parse_rule(text, &mut pending.targets, &mut pending.has_recipe, port)
+                self.parse_rule(text, pending, port)
             };
             result.map_err(fail)?;
         }
         Ok(())
     }
 
-    fn parse_rule(
-        &mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool, port: &mut impl ParsePort,
-    ) -> Result<(), ParseError> {
+    fn parse_rule(&mut self, line: &[u8], pending: &mut PendingRule, port: &mut impl ParsePort) -> Result<(), ParseError> {
         if let Some((name, operator, value)) = assignment(line) {
             let name = self.expand_fragment(name, Automatic::default(), 0, &mut Expansion::default())?;
             if !valid_macro_name(&name) {
@@ -210,43 +210,46 @@ impl Description {
             return Err(b"double-colon rules are unsupported");
         }
         let prerequisites: Vec<_> = words(dependencies).map(<[u8]>::to_vec).collect();
-        targets.extend(words(names).map(<[u8]>::to_vec));
-        if targets.is_empty() {
+        pending.targets.extend(words(names).map(<[u8]>::to_vec));
+        if pending.targets.is_empty() {
             return Err(b"rule has no targets");
         }
-        for target in &*targets {
-            if self.first_goal.is_none() && (!target.starts_with(b".") || target.contains(&b'/')) {
-                self.first_goal = Some(target.clone());
-            }
-            let rule = self.rules.entry(target.clone()).or_default();
-            if prerequisites.is_empty() && matches!(target.as_slice(), b".IGNORE" | b".SILENT" | b".PRECIOUS") {
-                rule.applies_to_all = true;
-            }
-            if target == b".SUFFIXES" && prerequisites.is_empty() {
-                rule.prerequisites.clear();
-            } else {
-                rule.prerequisites.extend(prerequisites.iter().cloned());
+        pending.inference = pending.targets.len() == 1 && prerequisites.is_empty()
+            && !special_target(&pending.targets[0]) && self.inference_name(&pending.targets[0]);
+        if pending.inference {
+            self.inference_rules.insert(pending.targets[0].clone(), Rule::default());
+        } else {
+            for target in &pending.targets {
+                if self.first_goal.is_none() && !special_target(target) {
+                    self.first_goal = Some(target.clone());
+                }
+                let rule = self.rules.entry(target.clone()).or_default();
+                if prerequisites.is_empty() && matches!(target.as_slice(), b".IGNORE" | b".SILENT" | b".PRECIOUS") {
+                    rule.applies_to_all = true;
+                }
+                if target == b".SUFFIXES" && prerequisites.is_empty() {
+                    rule.prerequisites.clear();
+                } else {
+                    rule.prerequisites.extend(prerequisites.iter().cloned());
+                }
             }
         }
         if let Some(recipe) = recipe {
-            self.add_recipe(targets, trim_left(recipe), has_recipe)?;
+            self.add_recipe(pending, trim_left(recipe))?;
         }
         Ok(())
     }
 
-    fn add_recipe(&mut self, targets: &[Vec<u8>], recipe: &[u8], has_recipe: &mut bool) -> Result<(), ParseError> {
-        for target in targets {
-            let inference = self.inference_name(target);
-            let rule = self.rules.get_mut(target).expect("parsed target");
-            if !*has_recipe && !rule.recipes.is_empty() {
-                if !inference {
-                    return Err(b"target has more than one recipe");
-                }
-                rule.recipes.clear();
+    fn add_recipe(&mut self, pending: &mut PendingRule, recipe: &[u8]) -> Result<(), ParseError> {
+        let rules = if pending.inference { &mut self.inference_rules } else { &mut self.rules };
+        for target in &pending.targets {
+            let rule = rules.get_mut(target).expect("parsed target");
+            if !pending.has_recipe && !rule.recipes.is_empty() {
+                return Err(b"target has more than one recipe");
             }
             rule.recipes.push(recipe.to_vec());
         }
-        *has_recipe = true;
+        pending.has_recipe = true;
         Ok(())
     }
 
@@ -419,16 +422,26 @@ impl Description {
         self.macros.iter().map(|(name, entry)| (name.as_slice(), entry.value.as_slice()))
     }
 
-    pub fn suffixes(&self) -> &[Vec<u8>] {
-        self.rules.get(b".SUFFIXES".as_slice()).map_or(&[], |rule| &rule.prerequisites)
+    pub fn suffixes(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        self.rules.get(b".SUFFIXES".as_slice()).map_or(&[][..], |rule| rule.prerequisites.as_slice())
+            .iter().map(Vec::as_slice)
+            .filter(|suffix| suffix.strip_prefix(b".").is_some_and(|tail| {
+                !tail.is_empty() && !tail.iter().any(|byte| matches!(byte, b'.' | b'/'))
+            }))
     }
 
     fn inference_name(&self, name: &[u8]) -> bool {
-        self.suffixes().iter().any(|prefix| {
-            name.strip_prefix(prefix.as_slice())
-                .is_some_and(|tail| tail.is_empty() || self.suffixes().iter().any(|suffix| suffix == tail))
+        self.suffixes().any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || self.suffixes().any(|suffix| suffix == tail))
         })
     }
+}
+
+fn special_target(target: &[u8]) -> bool {
+    target.starts_with(b".POSIX") || matches!(target,
+        b".DEFAULT" | b".IGNORE" | b".NOTPARALLEL" | b".PHONY" | b".PRECIOUS"
+        | b".SCCS_GET" | b".SILENT" | b".SUFFIXES" | b".WAIT")
 }
 
 pub(super) fn archive_member(target: &[u8]) -> Option<(&[u8], &[u8])> {

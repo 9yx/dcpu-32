@@ -312,21 +312,21 @@ impl<'a, P: Port> Build<'a, P> {
         let suffixes = self.description.suffixes();
         let (stem, target_suffix) = if let Some((_, member)) = archive_member(target) {
             let archive = b".a".as_slice();
-            if !suffixes.iter().any(|suffix| suffix == archive) { return None; }
+            if !suffixes.clone().any(|suffix| suffix == archive) { return None; }
             (member.strip_suffix(b".o")?, archive)
         } else {
-            let suffix = suffixes.iter().find(|suffix| target.ends_with(suffix));
+            let suffix = suffixes.clone().find(|suffix| target.ends_with(suffix));
             let name = target.rsplit(|&byte| byte == b'/').next().unwrap_or(target);
             match suffix {
-                Some(suffix) => (&target[..target.len() - suffix.len()], suffix.as_slice()),
+                Some(suffix) => (&target[..target.len() - suffix.len()], suffix),
                 None if !explicit && !name.contains(&b'.') => (target, b"".as_slice()),
                 None => return None,
             }
         };
         for source_suffix in suffixes {
-            let mut name = source_suffix.clone();
+            let mut name = source_suffix.to_vec();
             name.extend_from_slice(target_suffix);
-            let Some(rule) = self.description.rules.get(&name).filter(|rule| !rule.recipes.is_empty()) else {
+            let Some(rule) = self.description.inference_rules.get(&name).filter(|rule| !rule.recipes.is_empty()) else {
                 continue;
             };
             let mut source = stem.to_vec();

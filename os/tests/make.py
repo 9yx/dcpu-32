@@ -586,6 +586,38 @@ line_expected = b"\n".join([
     b"",
 ])
 
+goal_rules = b""".POSIX:
+.SUFFIXES:
+.SUFFIXES: .src .alt .dst
+.src.dst:
+	@echo "inferred $< -> $@"
+.alt.dst:
+	@echo unexpected-alternate
+include /dot-goal.mk
+z:
+	@echo unexpected-default
+"""
+goal_script = b"""set -e
+echo source > /tmp/goal.src
+echo alternate > /tmp/goal.alt
+/bin/make -sf /goal.mk -f /late-goal.mk
+/bin/make -sf /goal.mk -f /late-goal.mk /tmp/goal.dst
+/bin/make -sf /goal.mk -f /late-goal.mk .src.dst
+/bin/make -sf /goal.mk -f /empty-suffix.mk /tmp/goal.dst
+if /bin/make -sf /inference-only.mk 2>/dev/null; then exit 49; else test "$?" -eq 2; fi
+echo default-goals-ok
+"""
+goal_expected = b"\n".join([
+    b"$ /bin/sh /goal-checks",
+    b"selected .stamp",
+    b"inferred /tmp/goal.src -> /tmp/goal.dst",
+    b"explicit .src.dst",
+    b"default-goals-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -622,6 +654,11 @@ with TemporaryDirectory() as temporary:
             ("flags.mk", flags_rules), ("flags-child.mk", flags_child), ("flags-checks", flags_script),
             ("timestamps.mk", timestamp_rules), ("timestamp-checks", timestamp_script),
             ("line.mk", line_rules), ("line-checks", line_script),
+            ("goal.mk", goal_rules), ("goal-checks", goal_script),
+            ("dot-goal.mk", b".stamp other: ; @echo selected $@\n"),
+            ("late-goal.mk", b".src.dst: /empty.mk ; @echo explicit $@\n"),
+            ("empty-suffix.mk", b".src.dst: ;\n"),
+            ("inference-only.mk", b".POSIX:\n.SUFFIXES:\n.SUFFIXES: .src .dst\n.src.dst: ;\n"),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -643,6 +680,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /flags-checks\nexit 0\n", flags_expected),
         (b"/bin/sh /timestamp-checks\nexit 0\n", timestamp_expected),
         (b"/bin/sh /line-checks\nexit 0\n", line_expected),
+        (b"/bin/sh /goal-checks\nexit 0\n", goal_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -654,4 +692,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories and continued lines passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories, continued lines and default goals passed in both profiles")

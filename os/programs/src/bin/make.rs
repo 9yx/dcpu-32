@@ -371,7 +371,7 @@ fn dump_description(description: &Description) -> Result<(), u32> {
         write_all(1, value)?;
         write_all(1, b"\n")?;
     }
-    for (target, rule) in &description.rules {
+    for (target, rule) in description.rules.iter().chain(&description.inference_rules) {
         if rule.applies_to_all && !rule.prerequisites.is_empty() {
             write_all(1, target)?;
             write_all(1, b":\n")?;
