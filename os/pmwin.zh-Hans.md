@@ -102,6 +102,8 @@ WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图�
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。
 
+WinGetSysBitmap 根据 OS/2 1.x 的二十个系统索引创建可独立修改的 GPI 位图。DCPU-32 为窗口控件、菜单和文件视图提供自己的单色图标。调用方通过 LoadBitmap 提供像素和调色板存储，并用 GpiDeleteBitmap 释放位图。
+
 WinBeginPaint 接受一个 [Paint](win-user/src/pmwin/paint.rs)，其借用的 GPI 呈现空间大小与桌面窗口或其子窗口的客户区一致。对于内存上下文，应用程序首先选择位图，如[客户机示例](programs/src/bin/pmwin-probe.rs)中所示。通过 `/dev/pmqueue`，WinBeginPaint 获取更新区域并将绘制限制在该区域。WinEndPaint 恢复 GPI 状态，并通过 9P 和 Sysmem 以 MONO1 格式传输更改的区域。调用之间的新无效化会保留到下一次 WM_PAINT。如果传输失败，DLL 会再次使该区域无效。
 
 对于栅格 HPS，可以使用 `Paint::new` 包装已有的 GPI 表示空间，也可以通过 `Paint::cached` 传入空的 `CachedWindowPs`，由 WinBeginPaint 打开临时窗口 HPS。如果 HPS 属于另一个窗口，WinBeginPaint 会将更新区域转换到该 HPS 的坐标系，并与当前裁剪区域求交。绘制通过窗口栅格流完成。WinEndPaint 恢复传入的 HPS，并释放临时 HPS。

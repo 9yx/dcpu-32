@@ -941,6 +941,12 @@ pub extern "C" fn GPILOADBITMAP(
     unsafe { (DCPU32_PMWIN_QUEUE.load_bitmap)(thread, ps, fd, id, width, height, output) }
 }
 
+#[link_section = ".text.os2.97"]
+#[no_mangle]
+pub extern "C" fn WINGETSYSBITMAP(desktop: u32, id: u16, output: &mut LoadBitmap<'_, '_>) -> u32 {
+    unsafe { (DCPU32_PMWIN_QUEUE.get_sys_bitmap)(desktop, id, output) }
+}
+
 #[link_section = ".text.os2.233"]
 #[no_mangle]
 pub extern "C" fn WINCREATEATOMTABLE(initial_bytes: u16, buckets: u16) -> u32 {

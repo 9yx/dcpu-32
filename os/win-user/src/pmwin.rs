@@ -33,6 +33,12 @@ pub use menu::{
     MM_QUERYITEMTEXTLENGTH, MM_QUERYSELITEMID, MM_REMOVEITEM, MM_SELECTITEM, MM_SETITEM, MM_SETITEMATTR,
     MM_SETITEMHANDLE, MM_SETITEMTEXT, MM_STARTMENUMODE, MIS_BITMAP, WC_MENU,
 };
+pub use dcpu32_gpi::bitmap::system::{
+    system_bitmap_info, SBMP_BTNCORNERS, SBMP_CHECKBOXES, SBMP_CHILDSYSMENU, SBMP_DRIVE, SBMP_FILE,
+    SBMP_FOLDER, SBMP_MAXBUTTON, SBMP_MENUATTACHED, SBMP_MENUCHECK, SBMP_MINBUTTON, SBMP_PROGRAM,
+    SBMP_RESTOREBUTTON, SBMP_SBDNARROW, SBMP_SBLFARROW, SBMP_SBRGARROW, SBMP_SBUPARROW, SBMP_SIZEBOX,
+    SBMP_SYSMENU, SBMP_TREEMINUS, SBMP_TREEPLUS,
+};
 
 pub const PM_REMOVE: u32 = 1;
 pub const DBM_NORMAL: u32 = 0;
@@ -573,4 +579,5 @@ pub struct QueueApi {
     pub load_bitmap: extern "C" fn(
         &Thread<'_>, Option<&dcpu32_gpi::Gpi<'_>>, i32, u16, i32, i32, &mut dcpu32_gpi::bitmap::LoadBitmap<'_, '_>,
     ) -> u32,
+    pub get_sys_bitmap: extern "C" fn(u32, u16, &mut dcpu32_gpi::bitmap::LoadBitmap<'_, '_>) -> u32,
 }

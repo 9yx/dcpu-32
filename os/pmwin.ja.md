@@ -102,6 +102,8 @@ WinDrawBitmap は借用した GPI ビットマップの全体または一部を�
 
 GpiLoadBitmap は開いている OS/2 NE リソースモジュールから RT_BITMAP を読み取り、POSIX ファイルオフセットを保持する。GPI ビットマップは LoadBitmap が受け取った画素とパレットのバッファーを使用し、ファイルディスクリプターを閉じた後も使える。幅または高さがゼロの場合はその軸の元の寸法を保持する。読み込みが失敗した場合、バッファーと出力スロットは保持される。
 
+WinGetSysBitmap は OS/2 1.x の 20 個のシステム ID に対応し、個別に編集できる GPI ビットマップを作成する。DCPU-32 はウィンドウコントロール、メニュー、ファイル表示の独自のモノクロ図形を提供する。呼び出し側は LoadBitmap に画素とパレットの領域を渡し、GpiDeleteBitmap でビットマップを解放する。
+
 WinBeginPaint はデスクトップウィンドウまたはその子孫のクライアント領域にサイズを合わせた借用 GPI プレゼンテーション空間を持つ [Paint](win-user/src/pmwin/paint.rs) を受け入れる。メモリコンテキストの場合、アプリケーションはまず [guest example](programs/src/bin/pmwin-probe.rs) のようにビットマップを選択する。`/dev/pmqueue` を介して、WinBeginPaint は更新領域を取得し、描画をその領域に制限する。WinEndPaint は GPI 状態を復元し、変更された領域を MONO1 形式で 9P と Sysmem を介して転送する。呼び出し間の新しい無効化は次の WM_PAINT のために保持される。転送が失敗した場合、DLL はその領域を再び無効化する。
 
 ラスタ HPS には `Paint::new` で既存の GPI プレゼンテーションスペースを渡すか、`Paint::cached` で空の `CachedWindowPs` を指定して WinBeginPaint に一時 HPS を開かせる。別ウィンドウの HPS を渡した場合、WinBeginPaint は更新領域をその HPS の座標に変換して現在のクリップ領域との交差を取る。描画にはウィンドウのラスタストリームを使う。WinEndPaint は渡された HPS を復元し、一時 HPS を解放する。

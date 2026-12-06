@@ -6,7 +6,7 @@ use dcpu32_user::{
 };
 use dcpu32_gpi::{bitmap::{Bitmap, BitmapResource, LoadBitmap}, Gpi, Rect};
 use dcpu32_win_user::pmwin::{Message, PostStamp, QueueApi, QueueLease, RectL, Thread, PM_REMOVE, WM_QUIT};
-use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH};
+use dcpu32_win_user::pmwin::{DBM_HALFTONE, DBM_IMAGEATTRS, DBM_INVERT, DBM_STRETCH, DESKTOP_WINDOW, HWND_DESKTOP};
 use dcpu32_win_user::Point;
 
 mod atoms;
@@ -174,6 +174,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     create_menu: window::menu::create,
     draw_bitmap,
     load_bitmap,
+    get_sys_bitmap,
 };
 
 fn device_rect(rect: RectL) -> Rect {
@@ -249,6 +250,10 @@ extern "C" fn load_bitmap(
         return 0;
     };
     u32::from(output.initialize(ps, resource, width, height).is_ok())
+}
+
+extern "C" fn get_sys_bitmap(desktop: u32, id: u16, output: &mut LoadBitmap<'_, '_>) -> u32 {
+    u32::from(matches!(desktop, DESKTOP_WINDOW | HWND_DESKTOP) && output.initialize_system(id).is_ok())
 }
 
 fn write_record(fd: i32, record: &[u8]) -> Result<(), u32> {

@@ -3,6 +3,8 @@ use crate::{point_bounds, transform::Space, DeviceContext, Gpi, GpiError, GpiRes
 use crate::device::DriverKind;
 use dcpu32_gdi::{ColorRef, Rop3};
 
+pub mod system;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
     Or,
@@ -537,6 +539,12 @@ pub struct LoadBitmap<'call, 'storage> {
 
 impl LoadBitmap<'_, '_> {
     pub fn initialize(&mut self, ps: &Gpi<'_>, resource: BitmapResource<'_>, width: u16, height: u16) -> GpiResult<()> {
+        self.initialize_for_driver(ps.surface.driver_kind(), resource, width, height)
+    }
+
+    fn initialize_for_driver(
+        &mut self, driver: DriverKind, resource: BitmapResource<'_>, width: u16, height: u16,
+    ) -> GpiResult<()> {
         if self.slot.is_some() {
             return Err(GpiError::INVALID_PARAMETER);
         }
@@ -578,7 +586,7 @@ impl LoadBitmap<'_, '_> {
                 }
             }
         }
-        *self.slot = Some(Bitmap::from_initialized(format, palette, pixels, ps.surface.driver_kind())?);
+        *self.slot = Some(Bitmap::from_initialized(format, palette, pixels, driver)?);
         Ok(())
     }
 }

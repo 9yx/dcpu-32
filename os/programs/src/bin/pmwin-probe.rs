@@ -1606,11 +1606,50 @@ fn check_bitmap_menu_paint(
     let ps = slot.presentation().ok_or(line!())?;
     let bottom = bar.height / 2 - 10;
     let pixels = (ps.pel_at(Point::new(4, bottom)), ps.pel_at(Point::new(4, bottom + 1)));
-    let bitmap_drawing = check_draw_bitmap(entry, ps).and_then(|()| check_load_bitmap(entry, thread, ps, fd));
+    let bitmap_drawing = check_draw_bitmap(entry, ps)
+        .and_then(|()| check_load_bitmap(entry, thread, ps, fd))
+        .and_then(|()| check_system_bitmap(entry, ps));
     if release(hps, Some(&mut slot)) != 1 || !matches!(pixels, (Ok(a), Ok(b)) if a != b) {
         return Err(line!());
     }
     bitmap_drawing
+}
+
+#[inline(never)]
+fn check_system_bitmap(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, ps: &mut dcpu32_gpi::Gpi<'_>,
+) -> Result<(), u32> {
+    use dcpu32_gpi::{bitmap::{delete_bitmap, Bitmap, BitmapInfo, LoadBitmap}, Gpi, Point, Rgb};
+    use dcpu32_win_user::{pmwin::{DBM_NORMAL, DESKTOP_WINDOW, SBMP_CHECKBOXES, SBMP_MENUCHECK}, Point as PmPoint};
+
+    let get: extern "C" fn(u32, u16, &mut LoadBitmap<'_, '_>) -> u32 =
+        unsafe { core::mem::transmute(entry(97, b"WINGETSYSBITMAP")?) };
+    let draw: unsafe extern "C" fn(
+        Option<&mut Gpi<'_>>, Option<&Bitmap<'_>>, Option<&RectL>, *const PmPoint, i32, i32, u32,
+    ) -> u32 = unsafe { core::mem::transmute(entry(268, b"WINDRAWBITMAP")?) };
+    let mut pixels = [0; 64];
+    let mut palette = [Rgb::BLACK; 2];
+    let mut bitmap = None;
+    let mut output = LoadBitmap { storage: Some((&mut pixels, &mut palette)), slot: &mut bitmap };
+    if get(0, SBMP_MENUCHECK, &mut output) != 0
+        || get(HWND_DESKTOP, 14, &mut output) != 0
+        || get(HWND_DESKTOP, SBMP_CHECKBOXES, &mut output) != 0
+        || output.storage.is_none() || output.slot.is_some()
+        || get(DESKTOP_WINDOW, SBMP_MENUCHECK, &mut output) != 1
+        || output.storage.is_some()
+    {
+        return Err(line!());
+    }
+    let bit = bitmap.as_ref().ok_or(line!())?;
+    let destination = PmPoint { x: 60, y: 2 };
+    if bit.parameters() != (BitmapInfo { width: 16, height: 16, bits: 1 })
+        || unsafe { draw(Some(ps), Some(bit), None, &destination, -1, -2, DBM_NORMAL) } != 1
+        || ps.pel_at(Point::new(64, 11)) != Ok(Rgb::BLACK)
+        || ps.pel_at(Point::new(60, 2)) != Ok(Rgb::WHITE)
+    {
+        return Err(line!());
+    }
+    delete_bitmap(&mut bitmap).map_err(|_| line!())
 }
 
 #[inline(never)]

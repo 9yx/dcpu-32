@@ -84,7 +84,7 @@ pub fn system_masks(id: i16) -> Option<(Point, bool, [u8; DESKTOP_MASK_BYTES * 2
     Some((Point::new(hotspot.x * 2, hotspot.y * 2), pointer_size, masks))
 }
 
-fn outline(x: i32, y: i32, left: i32, right: i32, bottom: i32, top: i32) -> bool {
+pub(super) fn outline(x: i32, y: i32, left: i32, right: i32, bottom: i32, top: i32) -> bool {
     ((x == left || x == right) && (bottom..=top).contains(&y))
         || ((y == bottom || y == top) && (left..=right).contains(&x))
 }
@@ -105,7 +105,7 @@ fn mark(x: i32, y: i32, rows: [u8; 5]) -> bool {
     (6..=8).contains(&x) && (5..=9).contains(&y) && rows[(9 - y) as usize] & (4 >> (x - 6)) != 0
 }
 
-fn glyph(id: i16, x: i32, y: i32) -> bool {
+pub(super) fn glyph(id: i16, x: i32, y: i32) -> bool {
     if !(0..ARROW_SIDE).contains(&x) || !(0..ARROW_SIDE).contains(&y) { return false; }
     let center = (x - 7).abs();
     let vertical = (y - 7).abs();
