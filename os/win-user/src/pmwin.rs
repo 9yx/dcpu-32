@@ -649,4 +649,5 @@ pub struct QueueApi {
     pub button_proc: WindowProc,
     pub static_proc: WindowProc,
     pub edit_proc: WindowProc,
+    pub scrollbar_proc: WindowProc,
 }

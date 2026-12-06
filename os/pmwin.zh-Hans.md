@@ -126,6 +126,8 @@ WC_ENTRYFIELD 使用 WinEditWndProc 编辑单行文本。ENTRYFDATA 设置文本
 
 输入字段共享会话的 SV_INSERTMODE 设置。EM_SETINSERTMODE 返回先前的模式，Insert 键用于切换模式。
 
+独立的水平、垂直滚动条以及标准框架中的滚动条均由 WC_SCROLLBAR 使用 WinScrollBarWndProc 处理。SBCDATA 提供初始参数，SBM 消息设置滚动范围和滑块位置，SBM_SETTHUMBSIZE 设置滑块的比例大小。控件通过窗口的表示空间绘制，并向 PM 队列投递 WM_HSCROLL 或 WM_VSCROLL。按住箭头或轨道时，重复滚动使用会话设置的延时。
+
 处理物理指针输入时，图形服务向带有 CS_HITTEST 的窗口发送 WM_HITTEST。收到 HT_TRANSPARENT 后，服务继续检查该窗口后方的窗口。指针捕获优先，投递的消息保留原始事件的坐标和时间。
 
 静态图像控件显示 WinLoadDlg 从 NE 资源加载的位图和图标，也可以按资源编号显示系统图标。SM_SETHANDLE 和 SM_QUERYHANDLE 同步使用进程本地句柄。WM_ADJUSTWINDOWPOS 根据图像调整控件大小。

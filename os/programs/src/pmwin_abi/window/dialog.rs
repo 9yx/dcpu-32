@@ -348,6 +348,11 @@ fn create_item(
     {
         return 0;
     }
+    if matches!(item.class, DialogClass::System(8) | DialogClass::Named(b"#8"))
+        && item.control_data.is_some_and(|data| data.len() < super::scrollbar::control_bytes(item.style))
+    {
+        return 0;
+    }
     let control = if matches!(item.class, DialogClass::System(1)) {
         let flags = match item.control_data {
             Some(data) => {

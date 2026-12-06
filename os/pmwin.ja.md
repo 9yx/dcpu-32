@@ -126,6 +126,8 @@ WC_ENTRYFIELD は WinEditWndProc で 1 行のテキストを編集する。ENTRY
 
 入力欄はセッションの SV_INSERTMODE 設定を共有する。EM_SETINSERTMODE は変更前のモードを返し、Insert キーはモードを切り替える。
 
+WC_SCROLLBAR は、単独の水平・垂直スクロールバーと標準フレームのスクロールバーの両方で WinScrollBarWndProc を使う。初期値は SBCDATA から取得し、範囲とつまみの位置は SBM メッセージで設定する。SBM_SETTHUMBSIZE は表示部分に比例するつまみの大きさを設定する。描画にはウィンドウのプレゼンテーション・スペースを使い、WM_HSCROLL または WM_VSCROLL を PM キューにポストする。矢印やトラック上でボタンを押し続けた場合の反復間隔はセッション設定に従う。
+
 物理ポインター入力では、グラフィックスサービスは CS_HITTEST を持つウィンドウに WM_HITTEST を送る。HT_TRANSPARENT が返ると、背後のウィンドウを調べる。ポインターのキャプチャが優先され、配信メッセージには元の入力座標と時刻が保持される。
 
 静的画像コントロールは、WinLoadDlg が読み込んだ NE のビットマップとアイコン、およびリソース番号で指定したシステムアイコンを表示する。SM_SETHANDLE と SM_QUERYHANDLE はプロセス内のハンドルを同期的に扱う。WM_ADJUSTWINDOWPOS は画像に合わせてコントロールの寸法を調整する。

@@ -192,6 +192,7 @@ pub(super) static QUEUE_API: QueueApi = QueueApi {
     button_proc: window::button::procedure,
     static_proc: window::static_control::procedure,
     edit_proc: window::entry_field::procedure,
+    scrollbar_proc: window::scrollbar::procedure,
 };
 
 fn device_rect(rect: RectL) -> Rect {

@@ -1184,6 +1184,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     check_static_images(&entry, test, &mut thread, local)?;
     check_static_pointer(&entry, test, &mut thread, hab, local)?;
     check_entry_field(&entry, test, &mut thread, local)?;
+    check_scrollbar(&entry, test, &mut thread, hab, local)?;
     check_message_box(&entry, test, &mut thread, hab)?;
     check_buttons(&entry, test, &mut thread, hab)?;
     check_menu_construction(&entry, &mut thread, hab)?;
@@ -1547,6 +1548,66 @@ fn check_entry_field(
     {
         return Err(line!());
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_scrollbar(
+    entry: &impl Fn(u16, &[u8]) -> Result<*const u8, u32>, api: SendTest, thread: &mut Thread<'_>,
+    hab: u32, owner: u32,
+) -> Result<(), u32> {
+    let standard: WindowProc = unsafe { core::mem::transmute(entry(184, b"WINSCROLLBARWNDPROC")?) };
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
+    let destroy: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
+    let update: extern "C" fn(&mut Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(53, b"WINUPDATEWINDOW")?) };
+    let enabled: extern "C" fn(&Thread<'_>, u32) -> u32 =
+        unsafe { core::mem::transmute(entry(12, b"WINISWINDOWENABLED")?) };
+    let data = [10i16, 0, 10, 110, 60];
+    let bar = unsafe { (api.create_window)(thread, &CreateWindow {
+        presentation: core::ptr::null(), control: data.as_ptr().cast(), id: 54, behind: HWND_TOP,
+        owner, height: 14, width: 100, y: 140, x: 90, style: 0x8002_0000,
+        text: core::ptr::null(), class: 0xffff_0008usize as *const u8, parent: HWND_DESKTOP,
+    }) };
+    if bar == 0 || standard(thread, bar, 0x3a, 0, 0) != 0x80
+        || send(thread, bar, 0x1a3, 0, 0) != (110 << 16 | 10)
+        || send(thread, bar, 0x1a2, 0, 0) != 60
+        || send(thread, bar, 0x1a1, 200, 0) != 1 || send(thread, bar, 0x1a2, 0, 0) != 110
+        || send(thread, bar, 0x1a0, 45, 50 << 16 | 5) != 1
+        || send(thread, bar, 0x1a2, 0, 0) != 45 || send(thread, bar, 0x1a3, 0, 0) != (50 << 16 | 5)
+        || send(thread, bar, 0x1a6, 100 << 16 | 100, 0) != 1 || enabled(thread, bar) != 0
+        || send(thread, bar, 0x1a6, 100 << 16 | 20, 0) != 1 || enabled(thread, bar) != 1
+        || send(thread, bar, 0x1a0, 60, 110 << 16 | 10) != 1
+        || update(thread, bar) != 1
+    {
+        return Err(line!());
+    }
+    let mut message = Message::default();
+    for (event, first, second, expected) in [
+        (0x71, 7 << 16 | 3, 0, 1 << 16),
+        (0x24, 10, 0, 1 << 16),
+        (0x72, 7 << 16 | 3, 0, 7 << 16 | 1),
+        (0x71, 7 << 16 | 48, 0, 0),
+        (0x70, 7 << 16 | 95, 0, 5 << 16 | 110),
+        (0x72, 7 << 16 | 95, 0, 6 << 16 | 110),
+        (0x7a, 2, 0x18 << 16, 2 << 16),
+    ] {
+        send(thread, bar, event, first, second);
+        let received = (api.peek)(thread, hab, Some(&mut message), owner, 0x32, 0x32, PM_REMOVE);
+        if received != u32::from(expected != 0)
+            || received != 0 && (message.param1 != 54 || message.param2 != expected)
+        {
+            let _ = write_all(1, b"native PMWIN scrollbar expected command, received, control, parameter");
+            let mut digits = [0; 20];
+            for value in [expected, received, message.param1, message.param2] {
+                let _ = write_all(1, b" ");
+                let _ = write_all(1, number(u64::from(value), &mut digits));
+            }
+            let _ = write_all(1, b"\n");
+            return Err(line!());
+        }
+    }
+    if send(thread, bar, 0x1a2, 0, 0) != 60 || destroy(thread, bar) != 1 { return Err(line!()); }
     Ok(())
 }
 
@@ -2061,9 +2122,12 @@ fn check_frame_control_factory(
     let border = find(thread, frame, FID_SIZEBORDER);
     let title = find(thread, frame, FID_SYSMENU + 1);
     let vertical = find(thread, frame, FID_SYSMENU + 4);
+    let send: SendWindow = unsafe { core::mem::transmute(entry(61, b"WINSENDMSG")?) };
     let mut pos = WindowPos::default();
     if [frame, border, title, vertical].contains(&0) || border == frame
         || query(thread, title, Some(&mut pos)) != 1 || pos.width != 0 || pos.height != 0
+        || send(thread, vertical, 0x1a0, 12, 31 << 16) != 1
+        || send(thread, vertical, 0x1a2, 0, 0) != 12
         || find(thread, frame, FID_SYSMENU) != 0
     {
         return Err(line!());
