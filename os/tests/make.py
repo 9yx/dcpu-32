@@ -2157,6 +2157,8 @@ echo 'all: ; @echo changed' > doc
 /bin/sccs diffs -e -r1.1 s.doc
 context=$(/bin/sccs diffs -C s.doc)
 case "$context" in *'*** s.doc'*'--- doc'*'! all: ; @echo validated'*) ;; *) exit 70 ;; esac
+context=$(TZ=UTC0 LC_TIME=ru_RU.UTF-8 /bin/sccs diffs -C s.doc)
+case "$context" in *'*** s.doc 01.01.2010, 00:00:00'*'--- doc 01.01.2010, 00:00:00'*) ;; *) exit 76 ;; esac
 unified=$(/bin/sccs diffs -U0 s.doc)
 case "$unified" in *'@@ -1 +1 @@'*'-all: ; @echo validated'*'+all: ; @echo changed'*) ;; *) exit 71 ;; esac
 pages=$(/bin/sccs diffs -l s.doc)

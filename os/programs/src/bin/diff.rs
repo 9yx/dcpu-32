@@ -12,6 +12,8 @@ mod changes;
 mod compare;
 #[path = "diff/render.rs"]
 mod render;
+#[path = "common/time_locale.rs"]
+mod time_locale;
 
 use alloc::vec::Vec;
 use core::{cmp::Ordering, iter::Peekable};
@@ -55,6 +57,9 @@ fn run(start: &Startup<'_>) -> i32 {
             return 2;
         }
     };
+    if matches!(options.format, Format::Context(_)) {
+        time_locale::from_environment(start);
+    }
     let mut diff = Diff {
         ctype: compare::whitespace_locale(options.space),
         options, output: BufferedOutput::new(1),

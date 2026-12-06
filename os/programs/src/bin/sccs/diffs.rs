@@ -6,7 +6,7 @@ use dcpu32_user::{EINTR, close, dup2, encoding::case::CaseMapping, execvp_iter, 
 
 use super::{
     Error, Layout, NAME, compare::{self, Difference}, history::{self, Selection, report::Date},
-    lines::BufferedOutput, pending, render::Format, snapshot,
+    lines::BufferedOutput, pending, render::Format, snapshot, time_locale,
 };
 
 struct Options<'a> {
@@ -76,6 +76,9 @@ pub(super) fn run<'a>(
     }
     let files: Vec<_> = args.collect();
     if files.is_empty() { return usage(); }
+    if matches!(options.format, Format::Context(_)) {
+        time_locale::from_environment(start);
+    }
     let ctype = compare::whitespace_locale(options.space);
     pending::visit(layout, &files, |layout, file, _| compare_file(start, layout, file, &options, ctype))
 }

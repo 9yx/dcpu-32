@@ -19,6 +19,8 @@ mod diffs;
 #[path = "diff/render.rs"]
 #[allow(dead_code)]
 mod render;
+#[path = "common/time_locale.rs"]
+mod time_locale;
 #[path = "sccs/delta.rs"]
 mod delta;
 #[path = "sccs/edit.rs"]

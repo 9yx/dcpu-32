@@ -30,6 +30,15 @@ cases = (
                                                     b"1969-12-31 19:00:00.000000000 -0500") + uniform, 1),
     (b"diff -c /old /new", context, 1),
     (b"diff -C1 /old /new", context, 1),
+    (b"LC_TIME=ru_RU.UTF-8 diff -c /old /new",
+     context.replace(b"Thu Jan  1 00:00:00 1970", b"01.01.1970, 00:00:00"), 1),
+    (b"LC_TIME=ru_RU.UTF-8 TZ=EST5 diff -C1 /old /new",
+     context.replace(b"Thu Jan  1 00:00:00 1970", b"31.12.1969, 19:00:00"), 1),
+    (b"LC_ALL=C LC_TIME=ru_RU.UTF-8 diff -c /old /new", context, 1),
+    (b"LC_TIME=ru_RU.UTF-8 diff -u /old /new", utc + uniform, 1),
+    (b"localedef -i /time.src -f UTF-8 /tmp/diff-time >/dev/null", b"", 0),
+    (b"LOCPATH=/tmp LC_TIME=diff-time diff -c /old /new",
+     context.replace(b"Thu Jan  1 00:00:00 1970", b"1970 00:00:00"), 1),
     (b"diff -e /old /new", ed_script, 1),
     (b"diff -e /empty /dots", dot_script, 1),
     (b"diff -f /old /new", b"a0\nstart\n.\nc2\nnew\n.\nd4\na5\ntrail\n.\n", 1),
@@ -76,6 +85,7 @@ files = {
     "no-final-newline": b"\talpha beta",
     "malformed1": b"\x80\n",
     "malformed2": b"\x81\n",
+    "time.src": b'LC_TIME\nd_t_fmt "%Y%n%T"\nEND LC_TIME\n',
     "binary1": b"prefix\x00a\n",
     "binary2": b"prefix\x00b\n",
     "partial": b"partial",
@@ -104,7 +114,7 @@ with TemporaryDirectory() as directory:
             entry = tarfile.TarInfo(folder)
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             archive.addfile(entry)
-        for name in ("sh", "diff", "printf", "mkdir", "ln", "mkfifo"):
+        for name in ("sh", "diff", "printf", "mkdir", "ln", "mkfifo", "localedef"):
             add(archive, f"bin/{name}", (Path(binaries) / name).read_bytes(), 0o755)
         for name, data in files.items():
             add(archive, name, data)

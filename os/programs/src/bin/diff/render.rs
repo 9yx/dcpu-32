@@ -1,7 +1,7 @@
 //! Render a sequence of edit regions in the POSIX diff output formats.
 use core::{fmt, fmt::Write, ops::Range};
 use dcpu32_programs::{calendar::LocalTime, calendar_format, io::number};
-use dcpu32_user::{EINVAL, EIO, stat::Timespec};
+use dcpu32_user::{EINVAL, EIO, calendar::format::format_localized, ffi::time_locale, stat::Timespec};
 use super::{changes::Change, lines::BufferedOutput};
 
 #[derive(Clone, Copy)]
@@ -179,7 +179,14 @@ fn header(
         calendar_format::format(output, "%z", &clock).map_err(|_| EIO)?;
     } else {
         output.bytes(b" ")?;
-        calendar_format::format(output, "%a %b %e %T %Y", &clock).map_err(|_| EIO)?;
+        format_localized(&mut |bytes: &[u8]| {
+            // A locale format can contain line breaks, but each header occupies one line.
+            for (index, part) in bytes.split(|&byte| matches!(byte, b'\n' | b'\r')).enumerate() {
+                if index != 0 { output.bytes(b" ")?; }
+                output.bytes(part)?;
+            }
+            Ok(())
+        }, b"%c", &clock, time_locale())?;
     }
     output.bytes(b"\n")
 }

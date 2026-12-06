@@ -12,6 +12,8 @@ cp /old target && diff -u /old /new | patch target
 cmp /new target; printf 'unified:%s\n' "$?"
 cp /old target && diff -c /old /new | patch -c target
 cmp /new target; printf 'context:%s\n' "$?"
+cp /old target && LC_TIME=ru_RU.UTF-8 diff -c /old /new | patch -c target
+cmp /new target; printf 'localized-context:%s\n' "$?"
 cp /old target && diff /old /new | patch -n target
 cmp /new target; printf 'normal:%s\n' "$?"
 diff -e /empty /dots | patch -e -o listed /empty
@@ -62,6 +64,7 @@ test ! -e fresh; printf 'removed:%s\n' "$?"
 expected = b"""$ sh /checks
 unified:0
 context:0
+localized-context:0
 normal:0
 ed:0
 backup:0
