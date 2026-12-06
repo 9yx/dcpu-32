@@ -108,6 +108,8 @@ WinSetHook and WinReleaseHook also manage HK_INPUT on the current thread’s mes
 
 HK_SENDMSG runs in the sender’s thread before WinSendMsg calls a local window procedure or sends a request to another thread. It passes a mutable SMHSTRUCT with the native model and an intertask indicator. Every registered hook runs, newest first. The destination receives the resulting message.
 
+HK_DESTROYWINDOW runs on the window’s own queue after its WM_DESTROY procedure returns and while the HWND is still valid. Descendants belonging to another thread run their hooks when that thread handles the destruction notification over 9P. The reserved callback argument is zero.
+
 WinDrawBitmap draws a borrowed GPI bitmap or a subrectangle into the clipped HPS in device coordinates. It supports stretching, inversion, halftone and the current image colors for monochrome sources. It preserves the HPS attributes and current position. Pass a POINTL destination for native-size drawing and a RECTL for DBM_STRETCH.
 
 GpiLoadBitmap reads RT_BITMAP from an open OS/2 NE resource module without moving the POSIX file offset. The returned GPI bitmap uses the pixel and palette buffers supplied in LoadBitmap and can outlive the descriptor. A zero width or height keeps the original size on that axis. Failed loads preserve the caller’s buffers and output slot.

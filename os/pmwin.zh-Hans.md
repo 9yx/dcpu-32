@@ -110,6 +110,8 @@ WinSetHook 和 WinReleaseHook 还管理当前线程消息队列中的 HK_INPUT�
 
 HK_SENDMSG 在发送方线程中执行，早于 WinSendMsg 调用本地窗口过程或向其他线程发送请求。钩子收到可修改的 SMHSTRUCT，其中包含原生模型字段，另有一个跨线程发送标志。所有已注册的钩子按后注册者优先的顺序执行，接收方收到处理后的消息。
 
+HK_DESTROYWINDOW 在窗口所属线程中调用，调用时 WM_DESTROY 窗口过程已经返回，HWND 仍然有效。属于其他线程的子窗口在其线程通过 9P 处理销毁通知时调用钩子。回调的保留参数为零。
+
 WinDrawBitmap 以设备坐标在 HPS 裁剪区域内绘制借用的 GPI 位图或其子矩形。它支持缩放、反转、半色调，以及为单色源使用当前图像颜色。HPS 的属性和当前位置保持不变。 按原尺寸绘制时传入 POINTL，使用 DBM_STRETCH 时则传入 RECTL。
 
 GpiLoadBitmap 从已打开的 OS/2 NE 资源模块读取 RT_BITMAP，并保留 POSIX 文件偏移量。GPI 位图使用 LoadBitmap 提供的像素和调色板缓冲区，关闭描述符后仍可使用。宽度或高度为零时保留该轴的原始尺寸。加载失败时保留调用方的缓冲区和输出槽。

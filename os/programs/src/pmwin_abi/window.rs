@@ -1171,9 +1171,8 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
         for &window in windows.iter() {
             if queue_descriptor(thread) != Some(queue) { break; }
             send_registered_destroy(thread, queue, window);
-            if let Some(proc) = thread.window_proc(window) {
-                proc(thread, window, WM_DESTROY, 0, 0);
-            } else {
+            if queue_descriptor(thread) != Some(queue) { break; }
+            if !dispatch_window_destroy(thread, window) {
                 notify_remote_destroy(thread, queue, window);
             }
         }
@@ -1198,9 +1197,18 @@ fn release_window(thread: &mut Thread<'_>, hwnd: u32, notify: bool) -> bool {
     removed
 }
 
+fn dispatch_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> bool {
+    let Some(proc) = thread.window_proc(hwnd) else { return false; };
+    proc(thread, hwnd, WM_DESTROY, 0, 0);
+    if thread.window_proc(hwnd).is_some() {
+        thread.call_destroy_window_hooks(hwnd);
+    }
+    true
+}
+
 pub(super) fn receive_window_destroy(thread: &mut Thread<'_>, hwnd: u32) -> u32 {
     if !thread.mark_window_destruction(hwnd, &[hwnd]) { return 0; }
-    call_local_window(thread, hwnd, WM_DESTROY, 0, 0);
+    dispatch_window_destroy(thread, hwnd);
     let mut submenus = [0; dcpu32_win_user::pmwin::WINDOW_CAPACITY];
     forget_window_proc(hwnd, &mut submenus);
     thread.end_window_destruction(hwnd, true);

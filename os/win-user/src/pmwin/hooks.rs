@@ -7,6 +7,7 @@ pub const HMQ_CURRENT: u32 = 1;
 pub const HK_SENDMSG: i32 = 0;
 pub const HK_INPUT: i32 = 1;
 pub const HK_MSGFILTER: i32 = 2;
+pub const HK_DESTROYWINDOW: i32 = 16;
 pub const MSGF_DIALOGBOX: u32 = 1;
 pub const MSGF_MESSAGEBOX: u32 = 2;
 pub const MSGF_DDEPOSTMSG: u32 = 3;
@@ -17,6 +18,7 @@ pub type MessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut Message, u32) ->
 pub type MessageFilterHook = MessageHook;
 pub type HookProcedure = unsafe extern "C" fn();
 pub type SendMessageHook = extern "C" fn(&mut Thread<'_>, u32, &mut SendHookMessage, u32);
+pub type DestroyWindowHook = extern "C" fn(&mut Thread<'_>, u32, u32, u32);
 
 pub const PM_MODEL_2X: u32 = 1;
 
@@ -125,6 +127,22 @@ impl Thread<'_> {
         let mut upper = self.send_hooks.last;
         while let Some((serial, hook)) = self.send_hooks.next(upper) {
             hook(self, self.anchor, message, u32::from(intertask));
+            upper = serial - 1;
+        }
+    }
+
+    pub fn install_destroy_window_hook(&mut self, hook: DestroyWindowHook) -> bool {
+        self.queue != 0 && self.destroy_window_hooks.install(hook)
+    }
+
+    pub fn release_destroy_window_hook(&mut self, hook: DestroyWindowHook) -> bool {
+        self.destroy_window_hooks.release(|registered| core::ptr::fn_addr_eq(registered, hook))
+    }
+
+    pub fn call_destroy_window_hooks(&mut self, window: u32) {
+        let mut upper = self.destroy_window_hooks.last;
+        while let Some((serial, hook)) = self.destroy_window_hooks.next(upper) {
+            hook(self, self.anchor, window, 0);
             upper = serial - 1;
         }
     }

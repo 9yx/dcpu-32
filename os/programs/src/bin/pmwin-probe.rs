@@ -46,6 +46,8 @@ static BATCH_QUERY_POSITION: AtomicUsize = AtomicUsize::new(0);
 static BATCH_OTHER_X: AtomicU32 = AtomicU32::new(0);
 static REPARENT_DESTROY_TARGET: AtomicU32 = AtomicU32::new(0);
 static REPARENT_DESTROY_THREAD: AtomicU32 = AtomicU32::new(0);
+static REPARENT_DESTROY_HOOK: AtomicU32 = AtomicU32::new(0);
+static REPARENT_IS_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static UPDATE_PAINT_TRACE: AtomicU32 = AtomicU32::new(0);
 static UPDATE_VALIDATE: AtomicUsize = AtomicUsize::new(0);
 static POSITION_TRACE: AtomicU32 = AtomicU32::new(0);
@@ -981,6 +983,20 @@ type PeekMsg = extern "C" fn(&mut Thread<'_>, u32, Option<&mut Message>, u32, u1
 type SendHookEntry = extern "C" fn(
     &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::SendMessageHook>, u32,
 ) -> u32;
+type DestroyHookEntry = extern "C" fn(
+    &mut Thread<'_>, u32, u32, i32, Option<dcpu32_win_user::pmwin::DestroyWindowHook>, u32,
+) -> u32;
+
+extern "C" fn check_destroy_hook_window(thread: &mut Thread<'_>, anchor: u32, hwnd: u32, reserved: u32) {
+    if hwnd != REPARENT_DESTROY_TARGET.load(Relaxed) { return; }
+    let is_window: IsWindow = unsafe { core::mem::transmute(REPARENT_IS_WINDOW.load(Relaxed)) };
+    if reserved == 0 && thread.anchor() == anchor
+        && REPARENT_DESTROY_THREAD.load(Acquire) == dcpu32_user::pthread::thread_self()
+        && is_window(thread, anchor, hwnd) == 1
+    {
+        REPARENT_DESTROY_HOOK.fetch_add(1, Release);
+    }
+}
 
 static SEND_HOOK_CONTEXTS: AtomicU32 = AtomicU32::new(0);
 
@@ -1022,6 +1038,7 @@ struct SendTest {
     set_last_error: SetLastError,
     get_last_error: GetLastError,
     set_send_hook: SendHookEntry,
+    set_destroy_hook: DestroyHookEntry,
     report: i32,
 }
 
@@ -1053,6 +1070,8 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
     let (hab, hmq, hwnd) = test.create_object(&mut thread);
     let hook_installed = (test.set_send_hook)(
         &mut thread, hab, hmq, dcpu32_win_user::pmwin::HK_SENDMSG, Some(receiver_send_hook), 0,
+    ) == 1 && (test.set_destroy_hook)(
+        &mut thread, hab, hmq, dcpu32_win_user::pmwin::HK_DESTROYWINDOW, Some(check_destroy_hook_window), 0,
     ) == 1;
     let extra = test.new_object(&mut thread);
     let mut handles = [0; 12];
@@ -1073,6 +1092,8 @@ unsafe extern "C" fn send_receiver(arg: *mut core::ffi::c_void) -> *mut core::ff
 }
 
 fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<(), u32> {
+    use dcpu32_win_user::pmwin::HK_DESTROYWINDOW;
+
     let (input, report) = dcpu32_user::pipe().map_err(|_| line!())?;
     let mut test = SendTest {
         initialize: unsafe { core::mem::transmute(entry(246, b"WININITIALIZE")?) },
@@ -1084,6 +1105,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         set_last_error: unsafe { core::mem::transmute(entry(242, b"WINSETLASTERROR")?) },
         get_last_error: unsafe { core::mem::transmute(entry(243, b"WINGETLASTERROR")?) },
         set_send_hook: unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) },
+        set_destroy_hook: unsafe { core::mem::transmute(entry(109, b"WINSETHOOK")?) },
         report,
     };
     let destroy: DestroyQueue = unsafe { core::mem::transmute(entry(59, b"WINDESTROYMSGQUEUE")?) };
@@ -1147,6 +1169,9 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         unsafe { core::mem::transmute(entry(23, b"WINSETPARENT")?) };
     let destroy_window: DestroyWindow = unsafe { core::mem::transmute(entry(7, b"WINDESTROYWINDOW")?) };
     let is_window: IsWindow = unsafe { core::mem::transmute(entry(21, b"WINISWINDOW")?) };
+    let release_destroy_hook: DestroyHookEntry = unsafe { core::mem::transmute(entry(110, b"WINRELEASEHOOK")?) };
+    REPARENT_IS_WINDOW.store(is_window as usize, Relaxed);
+    REPARENT_DESTROY_HOOK.store(0, Relaxed);
     let temporary = test.new_object(&mut thread);
     if temporary == 0 || remote_child == 0
         || set_parent(&thread, remote_child, temporary, 0) != 1
@@ -1158,6 +1183,7 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     REPARENT_DESTROY_THREAD.store(0, Relaxed);
     if destroy_window(&mut thread, temporary) != 1
         || REPARENT_DESTROY_THREAD.load(Acquire) != receiver
+        || REPARENT_DESTROY_HOOK.load(Acquire) != 1
         || is_window(&thread, 0, remote_child) != 0
     {
         return Err(line!());
@@ -1175,7 +1201,8 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
     }
     REPARENT_DESTROY_TARGET.store(attached, Relaxed);
     REPARENT_DESTROY_THREAD.store(0, Relaxed);
-    if (test.post)(&mut thread, remote, 0x500, 0, 0) != 1
+    if (test.set_destroy_hook)(&mut thread, hab, hmq, HK_DESTROYWINDOW, Some(check_destroy_hook_window), 0) != 1
+        || (test.post)(&mut thread, remote, 0x500, 0, 0) != 1
         || dcpu32_user::read(input, &mut [0]) != Ok(1)
         || send(&mut thread, remote, 0x484, remote_queue as usize, 0) != 0
         || SEND_CANCELED.load(Relaxed) != 1
@@ -1184,7 +1211,18 @@ fn check_send(entry: impl Fn(u16, &[u8]) -> Result<*const u8, u32>) -> Result<()
         return Err(line!());
     }
     if REPARENT_DESTROY_THREAD.load(Acquire) != dcpu32_user::pthread::thread_self()
+        || REPARENT_DESTROY_HOOK.load(Acquire) != 2
         || is_window(&thread, 0, attached) != 0 || subclass(remote, Some(replacement_proc)).is_some()
+    {
+        return Err(line!());
+    }
+    let hooked = test.new_object(&mut thread);
+    REPARENT_DESTROY_TARGET.store(hooked, Relaxed);
+    REPARENT_DESTROY_THREAD.store(0, Relaxed);
+    if hooked == 0 || destroy_window(&mut thread, hooked) != 1
+        || REPARENT_DESTROY_HOOK.load(Acquire) != 3 || is_window(&thread, 0, hooked) != 0
+        || release_destroy_hook(&mut thread, hab, hmq, HK_DESTROYWINDOW, Some(check_destroy_hook_window), 0) != 1
+        || release_destroy_hook(&mut thread, hab, hmq, HK_DESTROYWINDOW, Some(check_destroy_hook_window), 0) != 0
     {
         return Err(line!());
     }

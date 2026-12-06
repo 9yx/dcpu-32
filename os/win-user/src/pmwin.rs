@@ -218,6 +218,7 @@ pub struct Thread<'a> {
     queue_accelerator: u32,
     input_hooks: hooks::HookChain<MessageHook>,
     send_hooks: hooks::HookChain<SendMessageHook>,
+    destroy_window_hooks: hooks::HookChain<DestroyWindowHook>,
     message_filters: hooks::HookChain<MessageHook>,
     capacity: usize,
     len: usize,
@@ -237,6 +238,7 @@ impl<'a> Thread<'a> {
             error_details: error::ErrorDetails::default(), queue: 0, queue_accelerator: 0,
             input_hooks: hooks::HookChain::default(),
             send_hooks: hooks::HookChain::default(),
+            destroy_window_hooks: hooks::HookChain::default(),
             message_filters: hooks::HookChain::default(),
             capacity: 0, len: 0, last_message: PostStamp::default(), in_send_message: false, lease: None,
             clipboard: None, clipboard_render: None,
@@ -376,6 +378,7 @@ impl<'a> Thread<'a> {
         self.queue_accelerator = 0;
         self.input_hooks.clear();
         self.send_hooks.clear();
+        self.destroy_window_hooks.clear();
         self.message_filters.clear();
         self.len = 0;
         self.windows = window::Windows::new();
