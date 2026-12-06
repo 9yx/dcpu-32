@@ -34,7 +34,7 @@ pub(super) struct Options {
 #[derive(Clone, Copy)]
 struct ResultStamp {
     stamp: Option<Timestamp>,
-    updated: bool,
+    was_outdated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +55,7 @@ struct Command {
 struct Job {
     target: Vec<u8>,
     stamp: Option<Timestamp>,
+    phony: bool,
     commands: alloc::vec::IntoIter<Result<Command, &'static [u8]>>,
     pid: i32,
     ignore: bool,
@@ -63,6 +64,7 @@ struct Job {
 
 struct Plan<'a> {
     stamp: Option<Timestamp>,
+    rechecked: bool,
     phony: bool,
     dependencies: &'a [Vec<u8>],
     recipes: &'a [Vec<u8>],
@@ -80,7 +82,7 @@ pub(super) fn run(description: &Description, goals: &[Vec<u8>], options: &Option
         if !failed || options.keep_going {
             for goal in goals {
                 match build.visit(goal, 0) {
-                    Ready(Ok(result)) => out_of_date |= result.updated,
+                    Ready(Ok(result)) => out_of_date |= result.was_outdated,
                     Ready(Err(())) => {
                         failed = true;
                         if !options.keep_going { break; }
@@ -154,7 +156,7 @@ impl<'a, P: Port> Build<'a, P> {
             return Ready(self.error(target, b"dependency nesting exceeds 128 targets"));
         }
         if target == b".WAIT" {
-            return Ready(Ok(ResultStamp { stamp: None, updated: false }));
+            return Ready(Ok(ResultStamp { stamp: None, was_outdated: false }));
         }
         let mut plan = match self.plans.remove(target).map_or_else(|| self.plan(target), Ok) {
             Ok(plan) => plan,
@@ -181,9 +183,7 @@ impl<'a, P: Port> Build<'a, P> {
             return self.error(target, b"invalid archive member target");
         }
         let phony = self.special(b".PHONY", target);
-        let stamp = if phony { None } else {
-            self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
-        };
+        let stamp = if phony { None } else { self.stat_target(target)? };
         let rule = self.description.rules.get(target);
         let inference = if phony || rule.is_some_and(|entry| !entry.recipes.is_empty()) {
             None
@@ -204,7 +204,7 @@ impl<'a, P: Port> Build<'a, P> {
         let (implicit, stem) = inference.map_or((None, None), |inferred| {
             (Some(inferred.source), Some(inferred.stem))
         });
-        Ok(Plan { stamp, phony, dependencies, recipes, next_dependency: 0, failed: false, implicit, stem })
+        Ok(Plan { stamp, rechecked: false, phony, dependencies, recipes, next_dependency: 0, failed: false, implicit, stem })
     }
 
     fn update(&mut self, target: &[u8], depth: usize, plan: &mut Plan<'a>) -> Poll<Result<ResultStamp, ()>> {
@@ -232,6 +232,19 @@ impl<'a, P: Port> Build<'a, P> {
         }
         if waiting && (!plan.failed || self.options.keep_going) { return Pending; }
         if plan.failed { return Ready(Err(())); }
+        let simulating = self.simulates_updates();
+        if !simulating && !plan.phony && !plan.rechecked
+            && dependencies.clone().any(|prerequisite| {
+                matches!(self.state.get(prerequisite), Some(State::Finished(Ok(result))) if result.was_outdated)
+            })
+        {
+            // A prerequisite's recipe may also have produced or refreshed this target.
+            plan.stamp = match self.stat_target(target) {
+                Ok(stamp) => stamp,
+                Err(()) => return Ready(Err(())),
+            };
+            plan.rechecked = true;
+        }
         let stamp = plan.stamp;
         let archive = archive_member(target);
         let mut newer = Vec::new();
@@ -239,7 +252,7 @@ impl<'a, P: Port> Build<'a, P> {
         for prerequisite in dependencies.filter(|path| path.as_slice() != b".WAIT") {
             prerequisites.push(prerequisite.as_slice());
             if let Some(State::Finished(Ok(result))) = self.state.get(prerequisite) {
-                if stamp.is_none() || result.updated
+                if stamp.is_none() || result.stamp.is_none() || (simulating && result.was_outdated)
                     || newer_stamp(result.stamp, stamp, archive.is_some() || archive_member(prerequisite).is_some())
                 {
                     if !newer.is_empty() { newer.push(b' '); }
@@ -248,10 +261,10 @@ impl<'a, P: Port> Build<'a, P> {
             }
         }
         if stamp.is_some() && newer.is_empty() {
-            return Ready(Ok(ResultStamp { stamp, updated: false }));
+            return Ready(Ok(ResultStamp { stamp, was_outdated: false }));
         }
         if plan.recipes.is_empty() {
-            return Ready(Ok(ResultStamp { stamp, updated: true }));
+            return Ready(Ok(ResultStamp { stamp, was_outdated: true }));
         }
         if self.jobs.len() >= self.limit || archive.is_some_and(|(path, _)| {
             self.jobs.iter().any(|job| archive_member(&job.target).is_some_and(|(other, _)| path == other))
@@ -274,7 +287,10 @@ impl<'a, P: Port> Build<'a, P> {
             }
         };
         let commands = self.commands(target, plan.recipes, automatic);
-        let mut job = Job { target: target.to_vec(), stamp, commands: commands.into_iter(), pid: 0, ignore: false, token };
+        let mut job = Job {
+            target: target.to_vec(), stamp, phony: plan.phony, commands: commands.into_iter(),
+            pid: 0, ignore: false, token,
+        };
         let result = if self.options.touch && !plan.phony
             && self.port.touch(target, self.options.silent || self.special(b".SILENT", target)).is_err()
         {
@@ -381,7 +397,13 @@ impl<'a, P: Port> Build<'a, P> {
         if job.token && self.port.return_token().is_err() {
             return self.error(&job.target, b"cannot return job token");
         }
-        result.map(|()| ResultStamp { stamp: job.stamp, updated: true })
+        result?;
+        let stamp = if job.phony || self.simulates_updates() {
+            job.stamp
+        } else {
+            self.stat_target(&job.target)?
+        };
+        Ok(ResultStamp { stamp, was_outdated: true })
     }
 
     fn cancel(&mut self) {
@@ -415,6 +437,14 @@ impl<'a, P: Port> Build<'a, P> {
         let complete = self.finish(job, result.map(|_| ()));
         self.state.insert(target, State::Finished(complete));
         complete.map(|_| ())
+    }
+
+    fn simulates_updates(&self) -> bool {
+        self.options.question || self.options.dry_run
+    }
+
+    fn stat_target(&mut self, target: &[u8]) -> Result<Option<Timestamp>, ()> {
+        self.port.modified(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))
     }
 
     fn special(&self, name: &[u8], target: &[u8]) -> bool {

@@ -507,6 +507,48 @@ flags_expected = b"\n".join([
     b"",
 ])
 
+timestamp_rules = b""".POSIX:
+.PHONY: /tmp/force
+all: /tmp/stable /tmp/rebuilt /tmp/side /tmp/virtual-parent /tmp/phony-parent
+/tmp/stable: /tmp/unchanged
+	@echo unexpected-stable
+/tmp/rebuilt: /tmp/changed /tmp/unchanged
+	@echo "rebuilt $?"
+/tmp/unchanged: /tmp/trigger
+	@echo checked-unchanged
+/tmp/changed: /tmp/trigger
+	@/bin/touch -t 200401010000 $@
+/tmp/side: /tmp/producer
+	@echo unexpected-side
+/tmp/producer:
+	@/bin/touch -t 200501010000 $@; /bin/touch -t 200601010000 /tmp/side
+/tmp/virtual-parent: virtual
+	@echo "missing $?"
+/tmp/phony-parent: /tmp/force
+	@echo "phony $?"
+virtual:
+"""
+timestamp_script = b"""set -e
+/bin/touch -t 200101010000 /tmp/unchanged /tmp/changed /tmp/force
+/bin/touch -t 200201010000 /tmp/trigger
+/bin/touch -t 200301010000 /tmp/stable /tmp/rebuilt /tmp/virtual-parent /tmp/phony-parent
+if /bin/make -q -f /timestamps.mk /tmp/stable; then exit 48; else test "$?" -eq 1; fi
+/bin/make -s -f /timestamps.mk all
+/bin/make -q -f /timestamps.mk /tmp/side
+echo timestamps-ok
+"""
+timestamp_expected = b"\n".join([
+    b"$ /bin/sh /timestamp-checks",
+    b"checked-unchanged",
+    b"rebuilt /tmp/changed",
+    b"missing virtual",
+    b"phony /tmp/force",
+    b"timestamps-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -541,6 +583,7 @@ with TemporaryDirectory() as temporary:
             ("special-controls.mk", b".IGNORE: unrelated\n.SILENT:\n"),
             ("named-special.mk", named_special_rules),
             ("flags.mk", flags_rules), ("flags-child.mk", flags_child), ("flags-checks", flags_script),
+            ("timestamps.mk", timestamp_rules), ("timestamp-checks", timestamp_script),
             ("directory-override.mk", b"CURDIR = from-file\n"),
             ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
@@ -560,6 +603,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /pattern-checks\nexit 0\n", pattern_expected),
         (b"/bin/sh /special-checks\nexit 0\n", special_expected),
         (b"/bin/sh /flags-checks\nexit 0\n", flags_expected),
+        (b"/bin/sh /timestamp-checks\nexit 0\n", timestamp_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
