@@ -3363,6 +3363,66 @@ mod tests {
     }
 
     #[test]
+    fn temporary_ipc_mask_claims_blocked_process_signals_before_receive() {
+        use dcpu32_os_abi::signal::{signal_bit, SIG_SETMASK, SIGUSR1, SIGUSR2};
+
+        for op in [MASKED_POSIX_CALL, MASKED_EXCHANGE_BUFFER] {
+            let mut k = boot_four();
+            let process = k.tasks[CLIENT].pid;
+            let worker = 3;
+            k.tasks[worker].process_id = process;
+            let signal = signal_bit(SIGUSR1).unwrap();
+            let temporary = signal_bit(SIGUSR2).unwrap();
+            run(&mut k, CLIENT, SIGMASK, SIG_SETMASK, [signal, 1, 0, 0]);
+            run(&mut k, worker, SIGMASK, SIG_SETMASK, [signal, 1, 0, 0]);
+            run(&mut k, CLIENT, SIGACTION, SIGUSR1 as u32, [0x500000, 0, 0, 0x500004]);
+            run(&mut k, CLIENT, KILL, process, [SIGUSR1 as u32, 0, 0, 0]);
+
+            run(&mut k, worker, op, temporary, [74, 8, 0x60000, 8]);
+            assert_eq!(k.pending_count, 0);
+            assert!(k.tasks[worker].runnable());
+            k.current = worker;
+            assert!(!k.selected(no_user_write).is_null());
+            assert_eq!(k.tasks[worker].frame.pc, 0x500000);
+            run(&mut k, worker, SIGMASK, SIG_SETMASK, [0; 4]);
+            assert_eq!(k.tasks[worker].frame.payload()[0], signal | temporary);
+            run(&mut k, worker, SIGRETURN, 0, [0; 4]);
+            assert_eq!(k.tasks[worker].frame.payload()[0], 4);
+            run(&mut k, worker, SIGMASK, SIG_SETMASK, [0; 4]);
+            assert_eq!(k.tasks[worker].frame.payload()[0], signal);
+        }
+    }
+
+    #[test]
+    fn restoring_ipc_mask_delivers_process_signal_without_changing_the_completed_result() {
+        use dcpu32_os_abi::signal::{signal_bit, SIG_SETMASK, SIGUSR1};
+
+        for op in [MASKED_POSIX_CALL, MASKED_EXCHANGE_BUFFER] {
+            let mut k = boot_four();
+            let process = k.tasks[CLIENT].pid;
+            let worker = 3;
+            k.tasks[worker].process_id = process;
+            let endpoint = k.tasks[worker].pid;
+            let signal = signal_bit(SIGUSR1).unwrap();
+            run(&mut k, CLIENT, SIGMASK, SIG_SETMASK, [signal, 1, 0, 0]);
+            run(&mut k, CLIENT, SIGACTION, SIGUSR1 as u32, [0x500000, 0, 0, 0x500004]);
+
+            run(&mut k, worker, op, signal, [74, 8, 0x60000, 8]);
+            run(&mut k, SERVER, 2, 0, [0; 4]);
+            run(&mut k, CLIENT, KILL, process, [SIGUSR1 as u32, 0, 0, 0]);
+            run(&mut k, SERVER, 3, endpoint, [0, 6, 0, 0]);
+
+            k.current = worker;
+            assert!(!k.selected(no_user_write).is_null());
+            assert_eq!(k.tasks[worker].frame.pc, 0x500000);
+            run(&mut k, worker, SIGRETURN, 0, [0; 4]);
+            assert_eq!(k.tasks[worker].frame.payload()[..2], [0, 6]);
+            run(&mut k, worker, SIGMASK, SIG_SETMASK, [0; 4]);
+            assert_eq!(k.tasks[worker].frame.payload()[0], 0);
+        }
+    }
+
+    #[test]
     fn deferred_client_buffer_requires_its_live_pid_grant_and_no_interruption() {
         let mut k = boot();
         let pid = 1;

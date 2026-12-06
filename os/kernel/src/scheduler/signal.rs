@@ -1341,17 +1341,24 @@ impl Kernel {
         }
     }
 
-    pub(super) fn restore_exchange_mask(&mut self, slot: usize) {
+    fn replace_exchange_mask_and_claim(&mut self, slot: usize, mask: u32) {
         let signals = &mut self.tasks[slot].signals;
-        if let Some(mask) = signals.exchange_mask.take() {
-            signals.replace_mask(mask);
+        let old_mask = signals.mask;
+        signals.replace_mask(mask);
+        let unblocked = old_mask & !signals.mask;
+        self.claim_blocked_process_signals(slot, unblocked);
+    }
+
+    pub(super) fn restore_exchange_mask(&mut self, slot: usize) {
+        if let Some(mask) = self.tasks[slot].signals.exchange_mask.take() {
+            self.replace_exchange_mask_and_claim(slot, mask);
         }
     }
 
     pub(super) fn mask_exchange(&mut self, slot: usize, mask: u32) {
         let signals = &mut self.tasks[slot].signals;
         signals.exchange_mask = Some(signals.mask);
-        signals.replace_mask(mask);
+        self.replace_exchange_mask_and_claim(slot, mask);
         self.interrupt_for_signal(slot);
     }
 
@@ -1371,8 +1378,8 @@ impl Kernel {
                 Some(original)
             } else {
                 // Any signal made deliverable by restoration is outside the wait.
-                task.signals.replace_mask(original);
                 task.interrupted = InterruptedCall::None;
+                self.replace_exchange_mask_and_claim(slot, original);
                 None
             }
         } else {
