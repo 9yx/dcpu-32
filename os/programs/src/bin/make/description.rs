@@ -18,6 +18,7 @@ pub(super) enum Assignment {
     DeferredAfterExpansion,
     Append,
     Conditional,
+    Shell,
 }
 
 #[derive(Default)]
@@ -63,6 +64,21 @@ pub(super) struct FileError {
     pub message: ParseError,
 }
 
+pub(super) trait ParsePort {
+    fn include(&mut self, current: &Description, path: &[u8], optional: bool) -> Result<Option<Vec<u8>>, ParseError>;
+    fn capture(&mut self, current: &Description, command: &[u8], recursive: bool) -> Result<Vec<u8>, ParseError>;
+}
+
+impl ParsePort for () {
+    fn include(&mut self, _: &Description, _: &[u8], _: bool) -> Result<Option<Vec<u8>>, ParseError> {
+        Err(b"unexpected include in built-in rules")
+    }
+
+    fn capture(&mut self, _: &Description, _: &[u8], _: bool) -> Result<Vec<u8>, ParseError> {
+        Err(b"unexpected shell assignment in built-in rules")
+    }
+}
+
 #[derive(Default)]
 struct PendingRule {
     targets: Vec<Vec<u8>>,
@@ -71,7 +87,7 @@ struct PendingRule {
 
 const INCLUDE_DEPTH: usize = 32;
 const EXPANSION_DEPTH: usize = 128;
-const EXPANSION_BYTES: usize = 1024 * 1024;
+pub(super) const EXPANSION_BYTES: usize = 1024 * 1024;
 
 impl Description {
     pub fn define(&mut self, name: &[u8], value: &[u8], origin: Origin) {
@@ -89,14 +105,14 @@ impl Description {
 
     pub fn parse(
         &mut self, path: &[u8], input: &[u8],
-        mut include: impl FnMut(&Description, &[u8], bool) -> Result<Option<Vec<u8>>, ParseError>,
+        port: &mut impl ParsePort,
     ) -> Result<(), FileError> {
-        self.parse_file(path, input, &mut PendingRule::default(), &mut alloc::vec![path.to_vec()], &mut include)
+        self.parse_file(path, input, &mut PendingRule::default(), &mut alloc::vec![path.to_vec()], port)
     }
 
     fn parse_file(
         &mut self, path: &[u8], input: &[u8], pending: &mut PendingRule, stack: &mut Vec<Vec<u8>>,
-        include: &mut impl FnMut(&Description, &[u8], bool) -> Result<Option<Vec<u8>>, ParseError>,
+        port: &mut impl ParsePort,
     ) -> Result<(), FileError> {
         let error = |line, message| FileError { path: path.to_vec(), line, message };
         if input.contains(&0) {
@@ -133,9 +149,9 @@ impl Description {
                         if stack.len() > INCLUDE_DEPTH {
                             return Err(fail(b"include nesting exceeds 32 files"));
                         }
-                        if let Some(data) = include(self, child, optional).map_err(fail)? {
+                        if let Some(data) = port.include(self, child, optional).map_err(fail)? {
                             stack.push(child.to_vec());
-                            let result = self.parse_file(child, &data, pending, stack, include);
+                            let result = self.parse_file(child, &data, pending, stack, port);
                             stack.pop();
                             result?;
                         }
@@ -148,16 +164,31 @@ impl Description {
                 }
                 pending.targets.clear();
                 pending.has_recipe = false;
-                self.parse_rule(text, &mut pending.targets, &mut pending.has_recipe)
+                self.parse_rule(text, &mut pending.targets, &mut pending.has_recipe, port)
             };
             result.map_err(fail)?;
         }
         Ok(())
     }
 
-    fn parse_rule(&mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool) -> Result<(), ParseError> {
+    fn parse_rule(
+        &mut self, line: &[u8], targets: &mut Vec<Vec<u8>>, has_recipe: &mut bool, port: &mut impl ParsePort,
+    ) -> Result<(), ParseError> {
         if let Some((name, operator, value)) = assignment(line) {
-            return self.assign(name, operator, trim_left(value), Origin::File);
+            let value = trim_left(value);
+            if operator == Assignment::Shell {
+                let (command, recursive) = self.expand_recipe(value, Automatic::default())?;
+                let output = port.capture(self, &command, recursive)?;
+                let start = output.iter().position(|&byte| !matches!(byte, b' ' | b'\t'..=b'\r')).unwrap_or(output.len());
+                let output = &output[start..];
+                let mut value = output.strip_suffix(b"\n").unwrap_or(output).to_vec();
+                for byte in &mut value {
+                    if *byte == b'\n' { *byte = b' '; }
+                }
+                self.define(name, &value, Origin::File);
+                return Ok(());
+            }
+            return self.assign(name, operator, value, Origin::File);
         }
         let (header, recipe) = split(line, b';').map_or((line, None), |(header, recipe)| (header, Some(recipe)));
         let expanded = self.expand(header, Automatic::default())?;
@@ -431,6 +462,7 @@ fn assignment(line: &[u8]) -> Option<(&[u8], Assignment, &[u8])> {
         (b":::".as_slice(), Assignment::DeferredAfterExpansion),
         (b"::", Assignment::Immediate),
         (b":", Assignment::Immediate),
+        (b"!", Assignment::Shell),
         (b"+", Assignment::Append),
         (b"?", Assignment::Conditional),
     ].into_iter().find_map(|(suffix, operator)| left.strip_suffix(suffix).map(|name| (name, operator)))

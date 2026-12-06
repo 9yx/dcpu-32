@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -305,6 +305,44 @@ macro_expected = b"\n".join([
     b"",
 ])
 
+shell_assignment_rules = br""".POSIX:
+PRINT = /bin/printf
+WORD = first
+CAPTURE != $(PRINT) '\013 \n%s\n\n tail\n\n' '$(WORD)'; $(PRINT) 'stderr stays visible\n' >&2; exit 7
+LARGE != $(PRINT) '%8193s\n' done
+DEFERRED != $(PRINT) '%s\n' '$$(LATER)'
+INCLUDE_PATH != $(PRINT) '%s\n' /capture-include.mk
+HIDDEN != : > /tmp/override-side-effect; $(PRINT) ignored
+include $(INCLUDE_PATH)
+LATER = late
+all:
+	@echo '<$(CAPTURE)>|<$(LARGE)>|<$(DEFERRED)>|<$(INCLUDED)>|<$(HIDDEN)>'
+	@test -f /tmp/override-side-effect
+"""
+silent_assignment_rules = b""".POSIX:
+SILENT != : > /tmp/assignment-ready; while test -f /tmp/assignment-ready; do :; done
+all:
+	@echo unreachable
+"""
+shell_assignment_script = b"""set -e
+/bin/make -sf /capture.mk HIDDEN=cli all
+/bin/make -sf /silent-assignment.mk all &
+runner=$!
+while ! test -f /tmp/assignment-ready; do :; done
+kill -s TERM "$runner"
+if wait "$runner"; then exit 41; else test "$?" -eq 143; fi
+echo shell-assignment-ok
+"""
+shell_assignment_expected = b"\n".join([
+    b"$ /bin/sh /capture-checks",
+    b"stderr stays visible",
+    b"<first   tail >|<done>|<late>|<included>|<cli>",
+    b"shell-assignment-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -316,7 +354,7 @@ with TemporaryDirectory() as temporary:
             entry.mode = 0o755
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
-                           ("cp", cp), ("chmod", chmod), ("ar", ar)):
+                           ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -332,6 +370,8 @@ with TemporaryDirectory() as temporary:
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
             ("macro.mk", macro_rules), ("macro-checks", macro_script),
+            ("capture.mk", shell_assignment_rules), ("capture-checks", shell_assignment_script),
+            ("silent-assignment.mk", silent_assignment_rules), ("capture-include.mk", b"INCLUDED = included\n"),
             ("precious.mk", b".PRECIOUS:\n.PRECIOUS: other\n"
              b"/tmp/protected: ; @: > /tmp/protected; while test -f /tmp/protected; do :; done\n"),
         ):
@@ -344,6 +384,7 @@ with TemporaryDirectory() as temporary:
         (b". /parallel-checks\nexit 0\n", parallel_expected),
         (b"/bin/sh /interrupt-checks\nexit 0\n", interrupt_expected),
         (b". /macro-checks\nexit 0\n", macro_expected),
+        (b"/bin/sh /capture-checks\nexit 0\n", shell_assignment_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -355,4 +396,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive members, timestamps, options, parallel recipes, interruption and command-line macros passed in both profiles")
+print("make dependencies, archive members, timestamps, options, parallel recipes, interruption and macro assignments passed in both profiles")

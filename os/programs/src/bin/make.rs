@@ -17,12 +17,19 @@ mod signals;
 use alloc::vec::Vec;
 
 use dcpu32_programs::{io::{diagnostic, input, number, write_all}, startup::Startup};
-use dcpu32_user::{close, open, open_mode, read, spawn::{posix_spawn, FileActions}, stat, stat::{S_IFDIR, S_IFMT}, unlink, utimensat, waitpid, AT_FDCWD, EINTR, ENOENT, O_CREAT, O_RDONLY, O_WRONLY};
+use dcpu32_user::{
+    close, open, open_mode, pipe2, read, unlink, utimensat, waitpid,
+    poll::{PollFd, POLLIN},
+    signal::{kill, SIGTERM},
+    spawn::{posix_spawn, FileActions},
+    stat::{S_IFDIR, S_IFMT}, stat,
+    AT_FDCWD, EINTR, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_WRONLY,
+};
 
 use build::{Options, Port, Timestamp};
 use jobserver::JobServer;
 use signals::Signals;
-use description::{archive_member, command_assignment, split, Assignment, Automatic, Description, Origin};
+use description::{archive_member, command_assignment, split, Assignment, Automatic, Description, Origin, ParsePort, EXPANSION_BYTES};
 
 dcpu32_programs::entry!(run);
 
@@ -189,9 +196,7 @@ fn run(start: &Startup<'_>) -> i32 {
         ] {
             description.define(name, value, Origin::Default);
         }
-        if description.parse(b"built-in rules", include_bytes!("make/defaults.mk"), |_, _, _| {
-            Err(b"unexpected include in built-in rules")
-        }).is_err() {
+        if description.parse(b"built-in rules", include_bytes!("make/defaults.mk"), &mut ()).is_err() {
             diagnostic(NAME, b"", b"invalid built-in rules");
             return 2;
         }
@@ -289,11 +294,17 @@ fn read_file(fd: i32) -> Result<Vec<u8>, u32> {
     }
 }
 
-fn parse_description(description: &mut Description, path: &[u8], data: &[u8], options: &Options, port: &mut Guest<'_>) -> bool {
-    let result = description.parse(path, data, |current, path, optional| {
-        port.prepare_recipes(current)?;
-        if build::remake_include(current, path, options, port).is_err() && !optional {
-            return Err(b"include rule failed".as_slice());
+struct Makefile<'port, 'env> {
+    guest: &'port mut Guest<'env>,
+    options: &'port Options,
+}
+
+impl ParsePort for Makefile<'_, '_> {
+    fn include(&mut self, current: &Description, path: &[u8], optional: bool) -> Result<Option<Vec<u8>>, &'static [u8]> {
+        self.guest.prepare_recipes(current)?;
+        let remade = build::remake_include(current, path, self.options, self.guest);
+        if self.guest.signals.interrupted() || (remade.is_err() && !optional) {
+            return Err(b"include rule failed");
         }
         let fd = match open(path, O_RDONLY) {
             Ok(fd) => fd,
@@ -306,7 +317,16 @@ fn parse_description(description: &mut Description, path: &[u8], data: &[u8], op
         let data = read_file(fd);
         let closed = close(fd);
         data.and_then(|data| closed.map(|()| Some(data))).map_err(|_| b"cannot read include file".as_slice())
-    });
+    }
+
+    fn capture(&mut self, current: &Description, command: &[u8], recursive: bool) -> Result<Vec<u8>, &'static [u8]> {
+        self.guest.prepare_recipes(current)?;
+        self.guest.capture_assignment(command, recursive)
+    }
+}
+
+fn parse_description(description: &mut Description, path: &[u8], data: &[u8], options: &Options, port: &mut Guest<'_>) -> bool {
+    let result = description.parse(path, data, &mut Makefile { guest: port, options });
     if port.signals.interrupted() { return false; }
     if let Err(description::FileError { mut path, line, message }) = result {
         let mut digits = [0; 20];
@@ -365,6 +385,89 @@ impl Guest<'_> {
         self.shell = shell;
         Ok(())
     }
+    fn spawn_shell(
+        &self, mode: &[u8], command: &[u8], recursive: bool, actions: &mut FileActions,
+    ) -> Result<i32, ()> {
+        let args = [self.shell.as_slice(), mode, command];
+        let attrs = Some(self.signals.spawn_attributes());
+        let exports = self.exports.as_ref().map_err(|message| diagnostic(NAME, b"", message))?;
+        let mut environment: Vec<_> = self.environment.iter().copied()
+            .filter(|entry| !exports.iter().any(|export| {
+                split(export, b'=').is_some_and(|(name, _)| entry.starts_with(name) && entry.get(name.len()) == Some(&b'='))
+            }))
+            .chain(exports.iter().map(Vec::as_slice))
+            .collect();
+        let mut jobserver_entry = None;
+        if let Some(server) = &self.jobserver {
+            if recursive {
+                jobserver_entry = Some(server.environment());
+            } else {
+                server.close_in_child(actions).map_err(|_| ())?;
+            }
+        }
+        if let Some(entry) = &jobserver_entry {
+            environment.push(entry);
+        }
+        posix_spawn(&self.shell, Some(actions), attrs, &args, &environment).map_err(|_| ())
+    }
+
+    fn capture_assignment(&mut self, command: &[u8], recursive: bool) -> Result<Vec<u8>, &'static [u8]> {
+        self.signals.poll_interrupt().map_err(|_| b"cannot check shell assignment signals".as_slice())?;
+        if self.signals.interrupted() { return Err(b"shell assignment interrupted"); }
+        let (reader, writer) = pipe2(O_CLOEXEC).map_err(|_| b"cannot open shell output pipe".as_slice())?;
+        let mut actions = FileActions::new();
+        let pid = actions.add_dup2(writer, 1).map_err(|_| ())
+            .and_then(|()| self.spawn_shell(b"-c", command, recursive, &mut actions));
+        let _ = close(writer);
+        let Ok(pid) = pid else {
+            let _ = close(reader);
+            return Err(b"cannot start shell assignment");
+        };
+
+        let output = self.read_assignment(reader);
+        let _ = close(reader);
+        if output.is_ok() {
+            match self.signals.wait() {
+                Ok(Some(_)) => return output,
+                Ok(None) => (),
+                Err(_) => return Err(b"cannot wait for shell assignment"),
+            }
+        }
+        if self.signals.interrupted() {
+            self.signals.forward(pid);
+        } else {
+            let _ = kill(pid, SIGTERM);
+        }
+        self.wait_for_interrupted(pid);
+        output.and(Err(b"shell assignment interrupted"))
+    }
+
+    fn read_assignment(&mut self, reader: i32) -> Result<Vec<u8>, &'static [u8]> {
+        let mut output = Vec::new();
+        let mut chunk = [0; 4096];
+        let mut fds = [PollFd::new(reader, POLLIN)];
+        loop {
+            if !self.signals.wait_readable(&mut fds).map_err(|_| b"cannot wait for shell output".as_slice())? {
+                return Err(b"shell assignment interrupted");
+            }
+            match read(reader, &mut chunk) {
+                Ok(0) => return Ok(output),
+                Ok(count) => {
+                    if count > EXPANSION_BYTES - output.len() {
+                        return Err(b"shell output is too long");
+                    }
+                    if chunk[..count].contains(&0) {
+                        return Err(b"NUL byte in shell output");
+                    }
+                    output.try_reserve(count).map_err(|_| b"cannot allocate shell output".as_slice())?;
+                    output.extend_from_slice(&chunk[..count]);
+                }
+                Err(EINTR) => (),
+                Err(_) => return Err(b"cannot read shell output"),
+            }
+        }
+    }
+
 }
 
 impl Port for Guest<'_> {
@@ -385,28 +488,7 @@ impl Port for Guest<'_> {
 
     fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()> {
         let mode = if ignore_failure { b"-c".as_slice() } else { b"-ec" };
-        let args = [self.shell.as_slice(), mode, recipe];
-        let attrs = Some(self.signals.spawn_attributes());
-        let exports = self.exports.as_ref().map_err(|message| diagnostic(NAME, b"", message))?;
-        let mut environment: Vec<_> = self.environment.iter().copied()
-            .filter(|entry| !exports.iter().any(|export| {
-                split(export, b'=').is_some_and(|(name, _)| entry.starts_with(name) && entry.get(name.len()) == Some(&b'='))
-            }))
-            .chain(exports.iter().map(Vec::as_slice))
-            .collect();
-        match &self.jobserver {
-            Some(server) if recursive => {
-                let entry = server.environment();
-                environment.push(&entry);
-                posix_spawn(&self.shell, None, attrs, &args, &environment)
-            }
-            Some(server) => {
-                let mut actions = FileActions::new();
-                server.close_in_child(&mut actions).map_err(|_| ())?;
-                posix_spawn(&self.shell, Some(&actions), attrs, &args, &environment)
-            }
-            None => posix_spawn(&self.shell, None, attrs, &args, &environment),
-        }.map_err(|_| ())
+        self.spawn_shell(mode, recipe, recursive, &mut FileActions::new())
     }
 
     fn wait(&mut self) -> Result<Option<(i32, bool)>, ()> {

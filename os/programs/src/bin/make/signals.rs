@@ -1,4 +1,7 @@
+use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+
 use dcpu32_user::{
+    poll::{ppoll, PollFd},
     signal::{
         kill, raise, sigaction, signal_bit, sigpending, sigprocmask, sigwaitinfo, SigAction, SigSet,
         SA_NOCLDWAIT, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIG_BLOCK, SIG_UNBLOCK,
@@ -6,6 +9,13 @@ use dcpu32_user::{
     spawn::{Attributes, POSIX_SPAWN_SETSIGMASK},
     waitpid, EINTR, WNOHANG,
 };
+
+const INTERRUPTS: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+static INTERRUPTED_IO: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn interrupt_io(signal: i32) {
+    INTERRUPTED_IO.store(signal, Relaxed);
+}
 
 pub(super) struct Signals {
     watched: SigSet,
@@ -19,13 +29,18 @@ impl Signals {
         let child = signal_bit(SIGCHLD).unwrap();
         let inherited_mask = sigprocmask(SIG_BLOCK, Some(child))?;
         let mut watched = 0;
-        for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
+        for signal in INTERRUPTS {
             let bit = signal_bit(signal).unwrap();
             if inherited_mask & bit == 0 && !sigaction(signal, None)?.is_ignored() {
                 watched |= bit;
             }
         }
         sigprocmask(SIG_BLOCK, Some(watched))?;
+        for signal in INTERRUPTS {
+            if watched & signal_bit(signal).unwrap() != 0 {
+                sigaction(signal, Some(SigAction::handler(interrupt_io, watched, 0)))?;
+            }
+        }
         let child_action = sigaction(SIGCHLD, None)?;
         if child_action.is_ignored() || child_action.flags & SA_NOCLDWAIT != 0 {
             sigaction(SIGCHLD, Some(SigAction::DEFAULT))?;
@@ -46,11 +61,30 @@ impl Signals {
         self.interrupt.is_some()
     }
 
-    fn poll_interrupt(&mut self) -> Result<(), u32> {
-        if self.interrupt.is_none() && sigpending()? & self.watched != 0 {
-            self.interrupt = Some(sigwaitinfo(self.watched)?.si_signo);
+    pub(super) fn poll_interrupt(&mut self) -> Result<(), u32> {
+        if self.interrupt.is_none() {
+            let handler_signal = INTERRUPTED_IO.swap(0, Relaxed);
+            if handler_signal != 0 {
+                self.interrupt = Some(handler_signal);
+            } else if sigpending()? & self.watched != 0 {
+                self.interrupt = Some(sigwaitinfo(self.watched)?.si_signo);
+            }
         }
         Ok(())
+    }
+
+    pub fn wait_readable(&mut self, fds: &mut [PollFd]) -> Result<bool, u32> {
+        loop {
+            self.poll_interrupt()?;
+            if self.interrupted() { return Ok(false); }
+            // Unblock watched signals atomically with the pipe wait. A signal
+            // that arrives after the check will run interrupt_io and wake ppoll.
+            match ppoll(fds, None, Some(self.attrs.signal_mask | self.child)) {
+                Ok(_) => return Ok(true),
+                Err(EINTR) => (),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     // Blocking SIGCHLD makes a child exit between waitpid and sigwaitinfo visible.
