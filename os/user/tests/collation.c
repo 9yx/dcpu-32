@@ -90,6 +90,17 @@ void _start(void) {
     CHECK(strcoll("ёж", "ж") < 0);
     CHECK(setlocale(LC_COLLATE, "POSIX") != NULL);
     CHECK(strcoll("ёж", "ж") > 0);
+    locale_t cp1251 = newlocale(LC_COLLATE_MASK, "ru_RU.CP1251", NULL);
+    CHECK(cp1251 != NULL);
+    CHECK(strcoll_l("\xe5", "\xb8", cp1251) < 0);
+    CHECK(strcoll_l("\xb8", "\xe6", cp1251) < 0);
+    CHECK(strxfrm_l(a, "\xb8", sizeof a, cp1251) < sizeof a);
+    CHECK(strxfrm_l(b, "\xe6", sizeof b, cp1251) < sizeof b && strcmp(a, b) < 0);
+    CHECK(wcscoll_l(yo, zh, cp1251) < 0);
+    freelocale(cp1251);
+    CHECK(setlocale(LC_COLLATE, "ru_RU.CP1251") != NULL);
+    CHECK(strcoll("\xb8", "\xe6") < 0);
+    CHECK(setlocale(LC_COLLATE, "C") != NULL);
     locale_t unicode = newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, "C.UTF-8@unicode", NULL);
     CHECK(unicode != NULL);
     CHECK(strcoll_l("ä", "z", unicode) < 0);

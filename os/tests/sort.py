@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 emulator, direct, ninep, binaries = sys.argv[1:]
 bins = Path(binaries)
+russian_codepages = ("CP1251", "KOI8-R", "CP866", "ISO-8859-5")
 
 cases = [
     (b"sort /first /second", b"alpha\nbravo\nbravo\ncharlie\ndelta\n", 0),
@@ -59,6 +60,13 @@ cases = [
     (b"LC_ALL=C.UTF-8 sort -f /long | wc -c", b"10005\n", 0),
     (b"LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nёж\nжук\n".encode(), 0),
     (b"LC_ALL=C LC_COLLATE=ru_RU.UTF-8 sort /russian", "еж\nжук\nёж\n".encode(), 0),
+    *((f"LC_COLLATE=ru_RU.{encoding} sort /ru-{encoding}".encode(),
+       "е\nё\nж\n".encode(encoding), 0) for encoding in russian_codepages),
+    (b"LC_ALL=ru_RU.CP1251 sh /cp1251-glob", b"/tmp/ru-\xe5 /tmp/ru-\xb8 /tmp/ru-\xe6\n", 0),
+    (b"localedef -f KOI8-R -i /copy-russian.src /tmp/ru-copy", b"LC_COLLATE\nLC_CTYPE\n", 0),
+    (b"LOCPATH=/tmp LC_COLLATE=ru-copy sort /ru-KOI8-R", "е\nё\nж\n".encode("KOI8-R"), 0),
+    (b"localedef -f CP1251 -i /override-russian.src /tmp/ru_RU.CP1251", b"LC_COLLATE\nLC_CTYPE\n", 0),
+    (b"LOCPATH=/tmp LC_COLLATE=ru_RU.CP1251 sort /ab", b"b\na\n", 0),
     (b"LANG=ru_RU.UTF-8 sort -u /equivalent | wc -l", b"1\n", 0),
     (b"sort -c /left", b"", 0),
     (b"sort -c /first", b"sort: /first: disorder or duplicate key at line 2\n", 1),
@@ -78,6 +86,11 @@ cases = [
 ]
 
 files = {
+    **{f"ru-{encoding}": "ж\nё\nе\n".encode(encoding) for encoding in russian_codepages},
+    "cp1251-glob": b": >/tmp/ru-\xe5; : >/tmp/ru-\xb8; : >/tmp/ru-\xe6\nset -- /tmp/ru-*\nprintf '%s\\n' \"$*\"\n",
+    "copy-russian.src": b'LC_COLLATE\ncopy "ru_RU.CP1251"\nEND LC_COLLATE\n',
+    "override-russian.src": b"LC_COLLATE\norder_start\n<b>\n<a>\nUNDEFINED\norder_end\nEND LC_COLLATE\n",
+    "ab": b"a\nb\n",
     "first": b"bravo\nalpha\n",
     "second": b"delta\nbravo\ncharlie",
     "descending1": b"z\na\n",
@@ -141,7 +154,7 @@ with TemporaryDirectory() as temporary:
         entry.type = tarfile.DIRTYPE
         entry.mode = 0o755
         archive.addfile(entry)
-        for name in ("sort", "cat", "printf", "wc", "ln", "localedef"):
+        for name in ("sh", "sort", "cat", "printf", "wc", "ln", "localedef"):
             add(archive, f"bin/{name}", (bins / name).read_bytes(), 0o755)
         for name, contents in files.items():
             add(archive, name, contents)
@@ -149,7 +162,7 @@ with TemporaryDirectory() as temporary:
 
     events.write_text("".join(f"0 rx {byte}\n" for byte in b". /checks\nexit 0\n"))
     for image in (direct, ninep):
-        result = run([emulator, "run", image, "600000000", "--ram-mib", "16",
+        result = run([emulator, "run", image, "800000000", "--ram-mib", "16",
                       "--disk-ro", volume, "--events", events], capture_output=True, timeout=30)
         assert result.returncode == 0 and b"Halted " in result.stderr, result
         assert result.stdout == expected, (image, result.stdout, expected, result.stderr)

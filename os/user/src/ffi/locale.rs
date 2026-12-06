@@ -160,13 +160,16 @@ pub fn write_builtin_locale_category<'a>(
         return record.write_encoded_record(codeset, output)
             .map(|record| Some((record, codeset))).ok_or(crate::E2BIG);
     }
+    if category == locale_data::collation::COLLATE_CATEGORY {
+        let Some(builtin) = Builtin::named_with_codepage(name) else { return Ok(None) };
+        let order = builtin_order(builtin);
+        return locale_data::collation::write_builtin_record(order, output)
+            .map(|record| Some((record, order.codeset()))).ok_or(crate::E2BIG);
+    }
     let Some(builtin) = Builtin::named(name) else { return Ok(None) };
     let locale = Locale { categories: [builtin; LC_MESSAGES as usize], ..Locale::POSIX };
     let utf8 = LocaleCodeset::UTF8;
     let record = match category {
-        locale_data::collation::COLLATE_CATEGORY => {
-            locale_data::collation::write_builtin_record(builtin_order(builtin), output)
-        }
         locale_data::MESSAGE_CATEGORY => locale.message_patterns.write_encoded_record(utf8, output),
         locale_data::MONETARY_CATEGORY => locale.monetary().write_encoded_record(utf8, output),
         locale_data::TIME_CATEGORY => locale_data::write_time_record(&locale_data::time_fields(locale.time()), utf8, output),
@@ -348,6 +351,14 @@ impl CollationProfile {
 
 static BYTE_COLLATION: CollationProfile = CollationProfile::Byte;
 static RUSSIAN_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::UTF8);
+static RUSSIAN_CP1251_COLLATION: CollationProfile =
+    CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::for_charmap(Charmap::Windows1251));
+static RUSSIAN_KOI8_R_COLLATION: CollationProfile =
+    CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::for_charmap(Charmap::Koi8R));
+static RUSSIAN_CP866_COLLATION: CollationProfile =
+    CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::for_charmap(Charmap::Cp866));
+static RUSSIAN_ISO8859_5_COLLATION: CollationProfile =
+    CollationProfile::Unicode(UnicodeOrder::Russian, LocaleCodeset::for_charmap(Charmap::Iso8859_5));
 static ROOT_COLLATION: CollationProfile = CollationProfile::Unicode(UnicodeOrder::Root, LocaleCodeset::UTF8);
 static GLOBAL_COLLATION: AtomicPtr<CollationProfile> = AtomicPtr::new(ptr::addr_of!(BYTE_COLLATION).cast_mut());
 
@@ -429,12 +440,8 @@ impl Locale {
                 let name = MessageName::new(name).ok_or(ENOENT)?;
                 self.time = Some((name, installed::time(name.bytes())?));
             }
-        } else if let Some(builtin) = Builtin::named(name) {
-            self.categories[index] = builtin;
-            self.collation = None;
         } else {
-            let name = MessageName::new(name).ok_or(ENOENT)?;
-            self.collation = Some((name, installed::collation(name.bytes())?));
+            self.select_collation(name, None)?;
         }
         Ok(())
     }
@@ -465,6 +472,25 @@ impl Locale {
         };
         self.categories[LC_NUMERIC as usize] = builtin;
         self.numeric = None;
+        Ok(())
+    }
+
+    fn select_collation(&mut self, name: &[u8], path: Option<&[u8]>) -> Result<(), u32> {
+        let builtin = if let Some(builtin) = Builtin::named(name) {
+            builtin
+        } else {
+            let key = MessageName::new(name).ok_or(ENOENT)?;
+            match installed::collation_at(key.bytes(), path) {
+                Ok(profile) => {
+                    self.collation = Some((key, profile));
+                    return Ok(());
+                }
+                Err(ENOENT) => Builtin::named_with_codepage(name).ok_or(ENOENT)?,
+                Err(error) => return Err(error),
+            }
+        };
+        self.categories[LC_COLLATE as usize] = builtin;
+        self.collation = None;
         Ok(())
     }
 
@@ -714,16 +740,20 @@ pub unsafe fn uses_russian_collation(locale: *mut Locale) -> bool {
 }
 
 fn builtin_order(builtin: Builtin) -> BuiltinOrder {
-    match builtin {
-        Builtin::Russian => BuiltinOrder::Unicode(UnicodeOrder::Russian, LocaleCodeset::UTF8),
-        Builtin::Unicode => BuiltinOrder::Unicode(UnicodeOrder::Root, LocaleCodeset::UTF8),
-        _ => BuiltinOrder::Byte,
+    match builtin_collation(builtin) {
+        CollationProfile::Unicode(order, codeset) => BuiltinOrder::Unicode(*order, *codeset),
+        CollationProfile::Byte => BuiltinOrder::Byte,
+        CollationProfile::Installed(_) => unreachable!(),
     }
 }
 
 fn builtin_collation(builtin: Builtin) -> &'static CollationProfile {
     match builtin {
         Builtin::Russian => &RUSSIAN_COLLATION,
+        Builtin::Cyrillic(Charmap::Windows1251) => &RUSSIAN_CP1251_COLLATION,
+        Builtin::Cyrillic(Charmap::Koi8R) => &RUSSIAN_KOI8_R_COLLATION,
+        Builtin::Cyrillic(Charmap::Cp866) => &RUSSIAN_CP866_COLLATION,
+        Builtin::Cyrillic(Charmap::Iso8859_5) => &RUSSIAN_ISO8859_5_COLLATION,
         Builtin::Unicode => &ROOT_COLLATION,
         _ => &BYTE_COLLATION,
     }
@@ -796,16 +826,13 @@ pub fn named_collation_at(name: &[u8], locale_path: &[u8]) -> Result<&'static Co
 }
 
 fn collation_named(name: &[u8], locale_path: Option<&[u8]>) -> Result<&'static CollationProfile, u32> {
-    if let Some(builtin) = Builtin::named(name) {
-        Ok(builtin_collation(builtin))
-    } else {
-        let name = MessageName::new(name).ok_or(ENOENT)?;
-        installed::collation_at(name.bytes(), locale_path)
-    }
+    let mut locale = Locale::POSIX;
+    locale.select_collation(name, locale_path)?;
+    Ok(locale.collation())
 }
 
 pub fn russian_collation_name(name: &CStr) -> bool {
-    matches!(Builtin::named(name.to_bytes()), Some(Builtin::Russian))
+    matches!(Builtin::named_with_codepage(name.to_bytes()), Some(Builtin::Russian | Builtin::Cyrillic(_)))
 }
 
 pub(super) fn charmap() -> Charmap {

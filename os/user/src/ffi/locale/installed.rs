@@ -130,10 +130,6 @@ pub(super) fn ctype_at(name: &[u8], search: Option<&[u8]>) -> Result<&'static su
     })?.ok_or(ENOENT)
 }
 
-pub(super) fn collation(name: &[u8]) -> Result<&'static super::CollationProfile, u32> {
-    collation_at(name, None)
-}
-
 pub(super) fn collation_at(
     name: &[u8], search: Option<&[u8]>,
 ) -> Result<&'static super::CollationProfile, u32> {
