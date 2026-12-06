@@ -167,7 +167,7 @@ impl Kernel {
                 self.realtime_tail(slot);
             }
         }
-        if self.tasks[slot].runnable() {
+        if scheduling.sporadic.is_some() && self.sporadic_execution_ready(slot) {
             if let Some((_, budget)) = self.tasks[slot].scheduling.sporadic.as_mut() {
                 budget.activate(self.clock_elapsed);
             }
@@ -681,6 +681,45 @@ mod tests {
         kernel.rotate();
         assert_eq!(kernel.current, ARCHIVE_SLOT);
         assert_eq!(kernel.dispatch_quantum(), 15);
+    }
+
+    #[test]
+    fn replacing_sporadic_budget_while_the_9p_backend_runs_preserves_order_and_charges_the_client() {
+        use crate::scheduler::{BufferOperation, Receive};
+        use dcpu32_os_abi::{sync::MUTEX_CEILING_SHIFT, ARCHIVE_PID, CALL_EXCHANGE_BUFFER};
+
+        let mut kernel = sporadic_syscall_kernel();
+        let ceiling = 20u32;
+        kernel.acquire_ceiling(CLIENT, 0x20_000, 0, ceiling, &mut |operation| match operation {
+            BufferOperation::ReadUser { output, .. } => {
+                output.copy_from_slice(&(ceiling << MUTEX_CEILING_SHIFT).to_le_bytes());
+                Ok(())
+            }
+            BufferOperation::ReleaseWord { .. } => Ok(()),
+            _ => unreachable!(),
+        });
+        assert_eq!(kernel.mutex_priority_floor(CLIENT), ceiling as u8);
+        for service in [SERVER, ARCHIVE_SLOT] {
+            kernel.tasks[service].state = State::Receiving(Receive::Plain);
+        }
+        account_ipc_trap(&mut kernel, 1, SERVER_PID, [0; 4], 102, 103);
+        account_ipc_trap(&mut kernel, CALL_EXCHANGE_BUFFER, ARCHIVE_PID, [24, 0, 0x60_000, 128], 106, 108);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.service_cpu_client(ARCHIVE_SLOT), Some(CLIENT));
+        assert_eq!(kernel.dispatch_quantum(), 7);
+
+        let order = kernel.tasks[CLIENT].scheduling.order;
+        assert_ne!(order, 0);
+        let params = SporadicParams { low_priority: 2, max_replenishments: 2, budget_us: 17, period_us: 40 };
+        kernel.set_scheduling(CLIENT, Scheduling::sporadic(11, params).unwrap(), false);
+        kernel.rotate();
+
+        assert_eq!(kernel.tasks[CLIENT].scheduling.order, order);
+        assert_eq!(kernel.current, ARCHIVE_SLOT);
+        assert_eq!(kernel.dispatch_quantum(), 17);
+        kernel.account_trap(111, false);
+        assert_eq!(kernel.dispatch_quantum(), 14);
+        assert_eq!(kernel.tasks[CLIENT].thread_cpu_us, 11);
     }
 
     #[test]
