@@ -124,6 +124,13 @@ fn parent() {
         let fd = os::open(b"/bin/large", O_EXEC).unwrap();
         let _ = os::fexecve(fd, large_args, &[]);
     });
+    replace(75, || {
+        let _ = execve(b"/bin/padded", large_args, &[]);
+    });
+    replace(75, || {
+        let fd = os::open(b"/bin/padded", O_EXEC).unwrap();
+        let _ = os::fexecve(fd, large_args, &[]);
+    });
     argument_limit();
     unsafe { environment_mutation() };
     unsafe { c_exec() };

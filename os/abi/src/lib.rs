@@ -4,6 +4,7 @@
 
 pub mod capability;
 pub mod cgroup;
+pub mod elf;
 pub mod process;
 pub mod process_control;
 pub mod seccomp;

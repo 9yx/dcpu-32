@@ -2036,13 +2036,13 @@ impl<'a, D: BlockDevice> FileSystem<'a, D> {
         self.mount_at(handle.mount())?.write_terminal(handle, input, emit)
     }
 
-    pub(crate) fn read_image(&mut self, node: Node, output: &mut [u8]) -> Result<(), u32> {
+    pub(crate) fn read_image(&mut self, node: Node, offset: u64, output: &mut [u8]) -> Result<(), u32> {
         if !matches!(node, Node::Remote(..)) {
-            return if self.read(node, 0, output)? == output.len() { Ok(()) } else { Err(crate::EIO) };
+            return if self.read(node, offset, output)? == output.len() { Ok(()) } else { Err(crate::EIO) };
         }
         let mut used = 0;
         while used < output.len() {
-            let count = self.read(node, used as u64, &mut output[used..])?;
+            let count = self.read(node, offset + used as u64, &mut output[used..])?;
             if count == 0 {
                 return Err(crate::EIO);
             }

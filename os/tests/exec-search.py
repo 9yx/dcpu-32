@@ -56,12 +56,21 @@ with tempfile.TemporaryDirectory() as tmp:
             entry.size, entry.mode = len(data), mode
             archive.addfile(entry, io.BytesIO(data))
 
+        # A non-loadable tail must not consume any guest staging RAM.
+        with (Path(tmp) / "padded").open("w+b") as padded:
+            padded.write(large)
+            padded.truncate(40 * 1024 * 1024)
+            padded.seek(0)
+            entry = tarfile.TarInfo("bin/padded")
+            entry.size, entry.mode = 40 * 1024 * 1024, 0o755
+            archive.addfile(entry, padded)
+
     for image in images:
         result = subprocess.run(
-            [emulator, "run", image, "180000000", "--ram-mib", "32", "--disk-ro", str(volume)],
+            [emulator, "run", image, "250000000", "--ram-mib", "32", "--disk-ro", str(volume)],
             capture_output=True, timeout=45,
         )
         assert result.returncode == 0, result
         assert result.stdout == b"exec family ok\nconsole: stopped\n", result
         assert b"Halted " in result.stderr, result
-print("POSIX exec family passed with 1 MiB ELF, ENOMEM rollback, PATH, script fallback, ENOEXEC, and C argv/envp")
+print("POSIX exec family passed with a 40 MiB file and a 1 MiB load prefix, ENOMEM rollback, PATH and C argv/envp")

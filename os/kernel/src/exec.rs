@@ -1,9 +1,10 @@
 //! Static DCPU32-ELF1 loading and userspace process entry layout (ABI §§5–6).
 //! The destination is private until the caller commits a successful load.
-use dcpu32_os_abi::{exec_argument_bytes, vm, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
+use dcpu32_os_abi::{elf::{Header, Segment, PROGRAM_HEADER_BYTES}, exec_argument_bytes, vm, ARG_MAX, EXEC_ARG_HEADER_BYTES, EXEC_ARG_MAX};
 use crate::scheduler::LaunchArguments;
 
-pub(super) const ENOEXEC: u32 = 8;
+#[cfg(test)]
+pub(super) use dcpu32_os_abi::elf::ENOEXEC;
 pub(super) const E2BIG: u32 = 7;
 const EINVAL: u32 = 22;
 const PAGE: u32 = vm::PAGE_SIZE;
@@ -85,37 +86,8 @@ pub(super) fn load(
     args: &[u8],
     dest: &mut impl AddressSpace,
 ) -> Result<(u32, LaunchArguments), u32> {
-    let mut header = [0; 52];
-    let bytes = header.len().min(length as usize);
-    read(0, &mut header[..bytes])?;
-    // Keep ELF files out of the command-interpreter fallback in execvp.
-    if !header[..bytes].starts_with(b"\x7fELF") {
-        return Err(ENOEXEC);
-    }
-    if bytes != header.len() {
-        return Err(EINVAL);
-    }
-    let h = &header;
-    if &h[..9] != b"\x7fELF\x01\x01\x01\x00\x00"
-        || half(h, 16) != 2
-        || half(h, 18) != 0
-        || word(h, 20) != 1
-        || word(h, 36) != 0x4443_0101
-        || half(h, 40) != 52
-        || half(h, 42) != 32
-    {
-        return Err(EINVAL);
-    }
-    let count = half(h, 44);
-    let pc = word(h, 24);
-    if count == 0 || count == u16::MAX || pc & 3 != 0 {
-        return Err(EINVAL);
-    }
-    let start = word(h, 28);
-    let end = start.checked_add(u32::from(count) * 32).ok_or(EINVAL)?;
-    if end > length {
-        return Err(EINVAL);
-    }
+    let header = Header::read(length, &mut read)?;
+    let pc = header.entry;
     let mut launch = [0u8; START_HEADER_BYTES + ARG_MAX];
     let (launch_size, argument_bytes) = start_block(args, &mut launch)?;
     let launch_end = STACK_TOP + (launch_size as u32).next_multiple_of(PAGE);
@@ -123,21 +95,11 @@ pub(super) fn load(
     let mut previous_end: u32 = 0;
     let mut previous_flags = 0;
     let mut entry_found = false;
-    let mut program_header = [0; 32];
-    for index in 0..u32::from(count) {
-        read(start + index * 32, &mut program_header)?;
-        let header = &program_header;
-        match word(header, 0) {
-            0 => continue, // PT_NULL
-            1 => (),
-            _ => return Err(EINVAL),
-        }
-        let offset = word(header, 4);
-        let va = word(header, 8);
-        let file_size = word(header, 16);
-        let size = word(header, 20);
-        let flags = word(header, 24);
-        let align = word(header, 28);
+    let mut program_header = [0; PROGRAM_HEADER_BYTES];
+    for position in header.table.step_by(PROGRAM_HEADER_BYTES) {
+        read(position, &mut program_header)?;
+        let Some(segment) = Segment::decode(&program_header)? else { continue; };
+        let Segment { offset, address: va, file_size, memory_size: size, flags, alignment: align } = segment;
         if va < previous_va
             || (align > 1 && !align.is_power_of_two())
             || (va ^ offset) & (align.max(PAGE) - 1) != 0
@@ -148,10 +110,7 @@ pub(super) fn load(
             return Err(EINVAL);
         }
         previous_va = va;
-        let file_end = offset.checked_add(file_size).ok_or(EINVAL)?;
-        if file_end > length {
-            return Err(EINVAL);
-        }
+        segment.file_end(length)?;
         if size == 0 {
             continue;
         }
