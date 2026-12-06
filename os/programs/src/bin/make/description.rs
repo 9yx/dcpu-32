@@ -43,6 +43,7 @@ pub(super) struct Rule {
 #[derive(Default)]
 pub(super) struct Description {
     macros: BTreeMap<Vec<u8>, Macro>,
+    default_sccs_rule: bool,
     pub rules: BTreeMap<Vec<u8>, Rule>,
     pub inference_rules: BTreeMap<Vec<u8>, Rule>,
     pub first_goal: Option<Vec<u8>>,
@@ -106,6 +107,12 @@ impl Description {
             return;
         }
         self.macros.insert(name.to_vec(), Macro { origin, value: value.to_vec(), immediate });
+    }
+
+    pub fn parse_defaults(&mut self, input: &[u8]) -> Result<(), FileError> {
+        self.parse(b"built-in rules", input, &mut ())?;
+        self.default_sccs_rule = self.rules.contains_key(b".SCCS_GET".as_slice());
+        Ok(())
     }
 
     pub fn parse(
@@ -223,6 +230,9 @@ impl Description {
             for target in &pending.targets {
                 if self.first_goal.is_none() && !special_target(target) {
                     self.first_goal = Some(target.clone());
+                }
+                if target == b".SCCS_GET" && core::mem::take(&mut self.default_sccs_rule) {
+                    self.rules.remove(target);
                 }
                 let rule = self.rules.entry(target.clone()).or_default();
                 if prerequisites.is_empty() && matches!(target.as_slice(), b".IGNORE" | b".SILENT" | b".PRECIOUS") {

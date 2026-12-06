@@ -1,5 +1,8 @@
 .SUFFIXES: .o .c .y .l .a .sh
 
+.SCCS_GET:
+	sccs $(SCCSFLAGS) get $(SCCSGETFLAGS) "$@"
+
 .c:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 

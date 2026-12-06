@@ -23,7 +23,7 @@ use dcpu32_user::{
     signal::{kill, SIGTERM},
     spawn::{posix_spawn, FileActions},
     stat::{S_IFDIR, S_IFMT}, stat,
-    AT_FDCWD, EINTR, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
+    AT_FDCWD, EINTR, ENOENT, ENOTDIR, O_CLOEXEC, O_CREAT, O_RDONLY, O_WRONLY, PATH_MAX,
 };
 
 use build::{Options, Port, Timestamp};
@@ -216,10 +216,11 @@ fn run(start: &Startup<'_>) -> i32 {
             (b"AR".as_slice(), b"ar".as_slice()), (b"ARFLAGS", b"-rv"),
             (b"CC", b"c17"), (b"CFLAGS", b"-O 1"), (b"LDFLAGS", b""),
             (b"YACC", b"yacc"), (b"YFLAGS", b""), (b"LEX", b"lex"), (b"LFLAGS", b""),
+            (b"SCCSFLAGS", b""), (b"SCCSGETFLAGS", b"-s"),
         ] {
             description.define(name, value, Origin::Default);
         }
-        if description.parse(b"built-in rules", include_bytes!("make/defaults.mk"), &mut ()).is_err() {
+        if description.parse_defaults(include_bytes!("make/defaults.mk")).is_err() {
             diagnostic(NAME, b"", b"invalid built-in rules");
             return 2;
         }
@@ -506,9 +507,13 @@ impl Port for Guest<'_> {
         if let Some((archive, member)) = archive_member(path) {
             return archive::modified(archive, member);
         }
+        self.file_info(path).map(|info| info.map(|(stamp, _)| stamp))
+    }
+
+    fn file_info(&mut self, path: &[u8]) -> Result<Option<(Timestamp, u32)>, ()> {
         match stat(path) {
-            Ok(info) => Ok(Some((info.st_mtim.tv_sec, info.st_mtim.tv_nsec))),
-            Err(ENOENT) => Ok(None),
+            Ok(info) => Ok(Some(((info.st_mtim.tv_sec, info.st_mtim.tv_nsec), info.st_mode))),
+            Err(ENOENT | ENOTDIR) => Ok(None),
             Err(_) => Err(()),
         }
     }

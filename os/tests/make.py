@@ -6,7 +6,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf = sys.argv[1:]
+emulator, direct, ninep, make, shell, cat, touch, echo, cp, chmod, ar, printf, mkdir = sys.argv[1:]
 rules = b""".POSIX:
 WORD = initial
 LABEL = $(WORD)
@@ -650,6 +650,58 @@ archive_inference_expected = b"\n".join([
     b"",
 ])
 
+sccs_rules = b""".POSIX:
+.SUFFIXES:
+.SUFFIXES: .src .dst
+.src.dst:
+	@/bin/cp "$<" "$@"
+.SCCS_GET:
+	@if test -f "$@"; then /bin/chmod u+w "$@"; fi
+	@/bin/cp "$(@D)/SCCS/s.$(@F)" "$@"
+	@/bin/touch -t 200201010000 "$@"
+	@/bin/chmod a-w "$@"
+all: /tmp/stale writable group-write missing.dst
+	@/bin/cat /tmp/stale writable group-write missing.dst
+"""
+sccs_script = b"""set -e
+cd /tmp
+/bin/mkdir SCCS
+echo replacement > SCCS/s.stale
+echo replacement > SCCS/s.writable
+echo replacement > SCCS/s.group-write
+echo restored > SCCS/s.missing.src
+echo unused > SCCS/s.default.src
+/bin/touch -t 200101010000 SCCS/s.stale SCCS/s.writable SCCS/s.group-write SCCS/s.missing.src
+echo stale > stale
+echo local > writable
+echo shared > group-write
+/bin/touch -t 200001010000 stale writable group-write
+/bin/chmod 444 stale
+/bin/chmod 646 writable
+/bin/chmod 464 group-write
+if /bin/make -qf /sccs.mk /tmp/stale; then exit 51; else test "$?" -eq 1; fi
+test "$(/bin/cat stale)" = stale
+/bin/make -sf /sccs.mk
+/bin/make -qf /sccs.mk /tmp/stale writable group-write missing.dst
+/bin/make -n default.src
+/bin/make -n SCCSFLAGS=-d. SCCSGETFLAGS=-p default.src
+test ! -f default.src
+echo sccs-get-ok
+"""
+sccs_expected = b"\n".join([
+    b"$ /bin/sh /sccs-checks",
+    b"replacement",
+    b"local",
+    b"shared",
+    b"restored",
+    b'sccs  get -s "default.src"',
+    b'sccs -d. get -p "default.src"',
+    b"sccs-get-ok",
+    b"$ exit 0",
+    b"console: stopped",
+    b"",
+])
+
 with TemporaryDirectory() as temporary:
     directory = Path(temporary)
     disk = directory / "make.ustar"
@@ -661,7 +713,7 @@ with TemporaryDirectory() as temporary:
             entry.mode = 0o755
             archive.addfile(entry)
         for name, path in (("make", make), ("sh", shell), ("cat", cat), ("touch", touch), ("echo", echo),
-                           ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf)):
+                           ("cp", cp), ("chmod", chmod), ("ar", ar), ("printf", printf), ("mkdir", mkdir)):
             entry = archive.gettarinfo(path, arcname=f"bin/{name}")
             entry.mode = 0o755
             with Path(path).open("rb") as program:
@@ -674,6 +726,7 @@ with TemporaryDirectory() as temporary:
             ("include-cycle.mk", b"include /include-cycle.mk\n"),
             ("archive.mk", archive_rules), ("archive-checks", archive_script),
             ("archive-inference.mk", archive_inference_rules), ("archive-inference-checks", archive_inference_script),
+            ("sccs.mk", sccs_rules), ("sccs-checks", sccs_script),
             ("parallel.mk", parallel_rules), ("sub.mk", sub_rules),
             ("serial.mk", b".NOTPARALLEL:\n"), ("parallel-checks", parallel_script),
             ("interrupt.mk", interrupt_rules), ("interrupt-checks", interrupt_script),
@@ -715,6 +768,7 @@ with TemporaryDirectory() as temporary:
         (b"/bin/sh /timestamp-checks\nexit 0\n", timestamp_expected),
         (b"/bin/sh /line-checks\nexit 0\n", line_expected),
         (b"/bin/sh /goal-checks\nexit 0\n", goal_expected),
+        (b"/bin/sh /sccs-checks\nexit 0\n", sccs_expected),
     ):
         events.write_text("".join(f"0 rx {byte}\n" for byte in session))
         for image in (direct, ninep):
@@ -726,4 +780,4 @@ with TemporaryDirectory() as temporary:
             assert result.returncode == 0 and b"Halted " in result.stderr, result
             assert result.stdout == output, (image, result.stdout, output, result.stderr)
 
-print("make dependencies, archive inference, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories, continued lines and default goals passed in both profiles")
+print("make dependencies, archive inference, SCCS source recovery, timestamps, options, parallel recipes, interruption, macro assignments, substitutions, special rules, recursive flags, working directories, continued lines and default goals passed in both profiles")

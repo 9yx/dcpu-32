@@ -8,6 +8,7 @@ pub(super) type Timestamp = (i64, i32);
 
 pub(super) trait Port {
     fn modified(&mut self, path: &[u8]) -> Result<Option<Timestamp>, ()>;
+    fn file_info(&mut self, path: &[u8]) -> Result<Option<(Timestamp, u32)>, ()>;
     fn echo(&mut self, recipe: &[u8]) -> Result<(), ()>;
     fn start(&mut self, recipe: &[u8], ignore_failure: bool, recursive: bool) -> Result<i32, ()>;
     fn wait(&mut self) -> Result<Option<(i32, bool)>, ()>;
@@ -64,6 +65,7 @@ struct Job {
 
 struct Plan<'a> {
     stamp: Option<Timestamp>,
+    recover_source: bool,
     rechecked: bool,
     phony: bool,
     dependencies: &'a [Vec<u8>],
@@ -179,18 +181,33 @@ impl<'a, P: Port> Build<'a, P> {
     }
 
     fn plan(&mut self, target: &[u8]) -> Result<Plan<'a>, ()> {
-        if archive_member(target).is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
+        let archive = archive_member(target);
+        if archive.is_none() && target.iter().any(|byte| matches!(byte, b'(' | b')')) {
             return self.error(target, b"invalid archive member target");
         }
         let phony = self.special(b".PHONY", target);
-        let stamp = if phony { None } else { self.stat_target(target)? };
+        let (stamp, mode) = if phony {
+            (None, 0)
+        } else if archive.is_some() {
+            (self.stat_target(target)?, 0)
+        } else {
+            self.port.file_info(target).map_err(|()| self.port.diagnostic(target, b"cannot stat target"))?
+                .map_or((None, 0), |(stamp, mode)| (Some(stamp), mode))
+        };
         let rule = self.description.rules.get(target);
         let inference = if phony || rule.is_some_and(|entry| !entry.recipes.is_empty()) {
             None
         } else {
             self.infer(target, rule.is_some())
         };
-        let unknown = rule.is_none() && inference.is_none() && !phony && stamp.is_none();
+        let recovery = if !phony && archive.is_none() && inference.is_none()
+            && rule.is_none_or(|entry| entry.recipes.is_empty() && entry.prerequisites.is_empty())
+        {
+            self.sccs_recovery(target, stamp, mode)
+        } else {
+            None
+        };
+        let unknown = rule.is_none() && inference.is_none() && recovery.is_none() && !phony && stamp.is_none();
         let fallback = if unknown {
             Some(self.description.rules.get(b".DEFAULT".as_slice())
                 .ok_or_else(|| self.port.diagnostic(target, b"no rule to make target"))?)
@@ -199,12 +216,25 @@ impl<'a, P: Port> Build<'a, P> {
         };
         let recipes = rule.filter(|rule| !rule.recipes.is_empty())
             .or(inference.as_ref().map(|inferred| inferred.rule))
-            .or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
+            .or(recovery).or(fallback).map_or(&[][..], |rule| rule.recipes.as_slice());
         let dependencies = rule.map_or(&[][..], |rule| rule.prerequisites.as_slice());
         let (implicit, stem) = inference.map_or((None, None), |inferred| {
             (Some(inferred.source), Some(inferred.stem))
         });
-        Ok(Plan { stamp, rechecked: false, phony, dependencies, recipes, next_dependency: 0, failed: false, implicit, stem })
+        Ok(Plan { stamp, recover_source: recovery.is_some(), rechecked: false, phony, dependencies, recipes, next_dependency: 0, failed: false, implicit, stem })
+    }
+
+    fn sccs_recovery(&mut self, target: &[u8], stamp: Option<Timestamp>, mode: u32) -> Option<&'a Rule> {
+        let rule = self.description.rules.get(b".SCCS_GET".as_slice()).filter(|rule| !rule.recipes.is_empty())?;
+        if mode & 0o222 != 0 { return None; }
+        let filename = target.iter().rposition(|&byte| byte == b'/').map_or(0, |index| index + 1);
+        let (directory, name) = target.split_at(filename);
+        if name.is_empty() { return None; }
+        let mut history = directory.to_vec();
+        history.extend_from_slice(b"SCCS/s.");
+        history.extend_from_slice(name);
+        let (history_stamp, _) = self.port.file_info(&history).ok().flatten()?;
+        newer_stamp(Some(history_stamp), stamp, false).then_some(rule)
     }
 
     fn update(&mut self, target: &[u8], depth: usize, plan: &mut Plan<'a>) -> Poll<Result<ResultStamp, ()>> {
@@ -260,7 +290,7 @@ impl<'a, P: Port> Build<'a, P> {
                 }
             }
         }
-        if stamp.is_some() && newer.is_empty() {
+        if stamp.is_some() && newer.is_empty() && !plan.recover_source {
             return Ready(Ok(ResultStamp { stamp, was_outdated: false }));
         }
         if plan.recipes.is_empty() {
@@ -333,7 +363,11 @@ impl<'a, P: Port> Build<'a, P> {
             };
             let mut source = stem.to_vec();
             source.extend_from_slice(source_suffix);
-            if source != target && self.port.modified(&source).is_ok_and(|stamp| stamp.is_some()) {
+            if source != target && match self.port.modified(&source) {
+                Ok(Some(_)) => true,
+                Ok(None) => self.sccs_recovery(&source, None, 0).is_some(),
+                Err(()) => false,
+            } {
                 return Some(Inference { source, stem: stem.to_vec(), rule });
             }
         }
