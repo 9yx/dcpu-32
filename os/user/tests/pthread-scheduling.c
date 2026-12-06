@@ -162,6 +162,55 @@ static void sporadic_start(void) {
     check(pthread_attr_destroy(&attr) == 0);
 }
 
+struct fork_schedule {
+    int process_policy;
+    int worker_policy;
+};
+
+static void *fork_with_process_schedule(void *argument) {
+    const struct fork_schedule *expected = argument;
+    struct sched_param param;
+    int policy;
+    check(pthread_getschedparam(pthread_self(), &policy, &param) == 0);
+    check(policy == expected->worker_policy && param.sched_priority == 7);
+    int barrier[2];
+    check(pipe(barrier) == 0);
+    pid_t child = fork();
+    check(child >= 0);
+    if (!child) {
+        char byte;
+        _Exit(read(barrier[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    policy = sched_getscheduler(child);
+    int parameter_status = sched_getparam(child, &param);
+    check(write(barrier[1], "x", 1) == 1);
+    int status;
+    check(waitpid(child, &status, 0) == child && status == 0);
+    check(close(barrier[0]) == 0 && close(barrier[1]) == 0);
+    check(policy == expected->process_policy);
+    check(parameter_status == 0 && param.sched_priority == 10);
+    return 0;
+}
+
+static void fork_scheduling(void) {
+    struct fork_schedule combinations[] = {{SCHED_FIFO, SCHED_RR}, {SCHED_RR, SCHED_FIFO}};
+    struct sched_param process = {10}, worker = {7};
+    pthread_attr_t attr;
+    check(pthread_attr_init(&attr) == 0);
+    check(pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0);
+    for (size_t i = 0; i < sizeof(combinations) / sizeof(combinations[0]); ++i) {
+        check(sched_setscheduler(0, combinations[i].process_policy, &process) >= 0);
+        check(pthread_attr_setschedpolicy(&attr, combinations[i].worker_policy) == 0);
+        check(pthread_attr_setschedparam(&attr, &worker) == 0);
+        pthread_t thread;
+        check(pthread_create(&thread, &attr, fork_with_process_schedule, &combinations[i]) == 0);
+        check(pthread_join(thread, 0) == 0);
+    }
+    process.sched_priority = 0;
+    check(sched_setscheduler(0, SCHED_OTHER, &process) == SCHED_RR);
+    check(pthread_attr_destroy(&attr) == 0);
+}
+
 void _start(void) {
     struct sched_param param = {-1};
     check(sched_getscheduler(0) == SCHED_OTHER);
@@ -231,6 +280,7 @@ void _start(void) {
     check(sched_getscheduler(child) == -1 && errno == ESRCH);
     realtime();
     sporadic_start();
+    fork_scheduling();
     write(1, "scheduling ok\n", 14);
     _Exit(0);
 }

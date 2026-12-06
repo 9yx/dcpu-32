@@ -1036,6 +1036,12 @@ impl Kernel {
             return self.tasks[SERVER].error(EPERM);
         }
         let leader = self.tasks[parent].leader_slot();
+        let process_schedule = self.tasks[leader].scheduling;
+        let scheduling = if !share_vm && matches!(process_schedule.policy, process_abi::SCHED_FIFO | process_abi::SCHED_RR) {
+            process_schedule
+        } else {
+            self.tasks[parent].scheduling
+        };
         let (namespace_parent, create_namespace) = match self.fork_namespace_parent(parent, new_pid) {
             Ok(selection) => selection,
             Err(errno) => return self.tasks[SERVER].error(errno),
@@ -1100,7 +1106,7 @@ impl Kernel {
             thread_cpu_us: 0,
             address_limit: self.address_limit(parent),
             nice: self.tasks[parent].nice,
-            scheduling: self.tasks[parent].scheduling.inherited(),
+            scheduling: scheduling.inherited(),
             command: self.tasks[parent].command,
             started_us: self.clock_elapsed,
             started_realtime_us: self.realtime,
@@ -2381,6 +2387,27 @@ mod tests {
         let (child, child_id) = fork(&mut kernel, sibling);
         assert_eq!(kernel.tasks[child].parent, parent);
         assert_eq!(kernel.tasks[child].process_id, child_id);
+    }
+
+    #[test]
+    fn fork_from_a_worker_inherits_the_fifo_or_round_robin_process_policy() {
+        use process_abi::{SCHED_FIFO, SCHED_RR};
+
+        for (process, worker) in [(SCHED_FIFO, SCHED_RR), (SCHED_RR, SCHED_FIFO)] {
+            let mut kernel = boot();
+            let (sibling, _) = fork(&mut kernel, CLIENT);
+            kernel.tasks[sibling].process_id = kernel.tasks[CLIENT].pid;
+            kernel.tasks[sibling].frame.root = kernel.tasks[CLIENT].frame.root;
+            kernel.set_scheduling(CLIENT, Scheduling::new(process, 10).unwrap(), false);
+            kernel.set_scheduling(sibling, Scheduling::new(worker, 7).unwrap(), false);
+
+            let (child, _) = fork(&mut kernel, sibling);
+
+            assert_eq!(kernel.tasks[child].scheduling.policy, process);
+            assert_eq!(kernel.tasks[child].scheduling.priority, 10);
+            assert_eq!(kernel.tasks[sibling].scheduling.policy, worker);
+            assert_eq!(kernel.tasks[sibling].scheduling.priority, 7);
+        }
     }
 
     #[test]
